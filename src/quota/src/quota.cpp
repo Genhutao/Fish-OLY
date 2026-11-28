@@ -11,6 +11,18 @@ constexpr double kEps = 1e-9;
 
 }   // namespace
 
+Ledger::Ledger(const Limits limits) : limits_(limits) { publish(); }
+
+void Ledger::publish() {
+    auto v = std::make_shared<PressureView>();
+    v->buckets = buckets_;   // 不可变副本；写侧单线程、读侧原子加载
+    view_.store(std::move(v), std::memory_order_release);
+}
+
+std::shared_ptr<const Ledger::PressureView> Ledger::view() const noexcept {
+    return view_.load(std::memory_order_acquire);
+}
+
 Ledger::Bucket& Ledger::bucket(const uint64_t key) { return buckets_[key]; }
 
 Ledger::Bucket* Ledger::find(const uint64_t key) {
@@ -97,6 +109,7 @@ Verdict Ledger::reserve(const uint64_t now_ms, const uint64_t principal_key,
         if (pv.code != Verdict::Code::Ok) {
             if (world_key != 0) {
                 release(0, world_key, want);   // 回滚世界预留（原子性）
+                publish();                      // 回滚也是写：同步快照
                 OLY_LOG_DEBUG(quota, "quota rollback world_key={} want={:.0f}", world_key, want);
             }
             OLY_LOG_WARN_RATE(22, 1, quota,
@@ -106,6 +119,7 @@ Verdict Ledger::reserve(const uint64_t now_ms, const uint64_t principal_key,
         }
         out = pv;
     }
+    publish();   // D8：写侧变更后发布新快照（单写者，读侧无锁）
     return out;
 }
 
@@ -128,6 +142,7 @@ void Ledger::settle(const uint64_t now_ms, const uint64_t principal_key,
     OLY_LOG_DEBUG(quota, "quota settle principal_key={} reserved={:.0f} actual={:.0f} "
                          "adjust={:.0f}",
                   principal_key, reserved, actual, delta);
+    publish();
     (void)now_ms;
 }
 
@@ -141,14 +156,18 @@ void Ledger::release(const uint64_t principal_key, const uint64_t world_key, con
         if (auto* pb = find(principal_key); pb != nullptr)
             pb->volume_used = std::max(0.0, pb->volume_used - want);
     }
+    publish();
 }
 
 float Ledger::world_pressure(const uint64_t now_ms, const uint64_t principal_key,
                              const uint64_t world_key) const {
+    // D8：读侧只读原子快照，不触碰写侧 buckets_（跨 loop 无数据竞争）。
+    const auto snap = view();
     auto pressure_of = [&](const uint64_t key, const VolumeConfig& vc) {
         if (key == 0 || vc.cap <= 0.0 || vc.window_ms == 0) return 0.0f;
-        const auto* b = find(key);
-        const double avail = b != nullptr ? volume_available(*b, now_ms, vc) : vc.cap;
+        const auto it = snap->buckets.find(key);
+        const double avail =
+            it != snap->buckets.end() ? volume_available(it->second, now_ms, vc) : vc.cap;
         return static_cast<float>(std::clamp(1.0 - avail / vc.cap, 0.0, 1.0));
     };
     const double pw = pressure_of(principal_key, limits_.volume);

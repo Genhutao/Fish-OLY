@@ -13,8 +13,10 @@
 #include "oly/quota/quota.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -122,15 +124,31 @@ public:
     std::optional<Completion> pump(uint64_t now_ms);
 
     // 饱和度 ∈ [0,1]：队列深度水位（07 §4 广播信号的本地估计；熔断开期 = 1）
+    // B10：跨线程读走原子快照（会话 loop 读），写侧仍网关域单写者。
     float saturation() const noexcept;
 
     // 熔断器状态（07 §5：状态事件进进程流属后续批；此处供测试/观测）
-    bool breaker_open() const noexcept { return breaker_ != State::Closed; }
+    bool breaker_open() const noexcept;
 
-    const Counters& counters() const noexcept { return c_; }
+    // 成本/计数快照（返回副本，读侧无锁；避免暴露内部 Counters 裸引用）
+    Counters counters() const noexcept;
 
 private:
     enum class State : uint8_t { Closed, Open, HalfOpen };
+
+    // 读侧快照（B10）：写侧变更后发布不可变观测面；读侧 O(1) 无锁。
+    struct ObservabilityView {
+        float saturation = 0.0f;
+        bool breaker_open = false;
+        Counters counters;
+    };
+    void publish();
+    std::shared_ptr<const ObservabilityView> view() const noexcept;
+    // 写侧 RAII：任一返回路径（含拒绝/丢弃）都发布观测快照
+    struct PublishOnExit {
+        Gateway& gw;
+        ~PublishOnExit() { gw.publish(); }
+    };
 
     struct Entry {
         uint64_t ref = 0;
@@ -155,6 +173,9 @@ private:
     std::deque<bool> outcomes_;
     uint64_t opened_at_ms_ = 0;
     bool probe_in_flight_ = false;
+
+    // 单写者发布、会话 loop 读（B10 原子快照读选型）
+    std::atomic<std::shared_ptr<const ObservabilityView>> view_;
 };
 
 }   // namespace oly::gateway

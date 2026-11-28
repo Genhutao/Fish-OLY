@@ -8,7 +8,9 @@
 //   = 后续批（注释即契约）。确定性：时钟由调用方注入（now_ms），无墙钟依赖。
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 
 namespace oly::quota {
@@ -43,7 +45,7 @@ struct Verdict {
 // 键控两层桶册。键由调用方派生（主体 ulid 键 / 世界内容键）。
 class Ledger {
 public:
-    explicit Ledger(Limits limits) : limits_(limits) {}
+    explicit Ledger(Limits limits);
 
     // 预留：min(主体, 世界) 逐层裁决（09 §2 任一处触顶即受限）；
     // 主/世界键为 0 = 该维度旁路（无归属请求）。
@@ -58,6 +60,7 @@ public:
 
     // 水位 ∈ [0,1]：1 − min(主体余, 世界余)/cap（饱和度闭环输入，07 §4；
     // 世界预算将尽 → 角色群体性"今日话少"）
+    // D8/E3.4：读侧走原子快照（会话 loop 跨线程读），写侧仍单写者（网关域）。
     float world_pressure(uint64_t now_ms, uint64_t principal_key, uint64_t world_key) const;
 
 private:
@@ -68,6 +71,14 @@ private:
         double volume_used = 0.0;  // 窗口已耗
         uint64_t window_start = 0; // 窗口起点
     };
+    // 读侧快照（D8）：写侧每次变更后发布一份不可变桶表副本（O(键数) 低频），
+    // 读侧 world_pressure 读快照 + 调用方 now_ms 计算，O(1) 无锁、零竞态。
+    struct PressureView {
+        std::unordered_map<uint64_t, Bucket> buckets;
+    };
+    void publish();
+    std::shared_ptr<const PressureView> view() const noexcept;
+
     Bucket& bucket(uint64_t key);
     Bucket* find(uint64_t key);
     const Bucket* find(uint64_t key) const;
@@ -78,7 +89,9 @@ private:
                      Verdict::Code on_empty);
 
     Limits limits_;
-    std::unordered_map<uint64_t, Bucket> buckets_;
+    std::unordered_map<uint64_t, Bucket> buckets_;   // 写侧独占（网关 loop 单写者）
+    // 单写者发布、会话 loop 读：原子快照实现 E3.4 的"原子快照读"选型。
+    std::atomic<std::shared_ptr<const PressureView>> view_;
 };
 
 }   // namespace oly::quota

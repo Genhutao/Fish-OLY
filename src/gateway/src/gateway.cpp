@@ -73,7 +73,36 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
 }
 
 Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger)
-    : provider_(provider), ledger_(ledger), caps_(caps) {}
+    : provider_(provider), ledger_(ledger), caps_(caps) {
+    // 初值快照（未受理任何请求）：不调用读侧 saturation()，避免读到未发布 view_
+    auto v = std::make_shared<ObservabilityView>();
+    v->saturation = 0.0f;
+    v->breaker_open = false;
+    v->counters = c_;
+    view_.store(std::move(v), std::memory_order_release);
+}
+
+void Gateway::publish() {
+    auto v = std::make_shared<ObservabilityView>();
+    // 饱和度/熔断读内部状态（写侧单写者可见），发布后读侧经快照获取
+    std::size_t cap = 0;
+    for (std::size_t i = 0; i < 4; ++i) cap += caps_.lane_depth[i];
+    const float sat = (breaker_ != State::Closed || cap == 0)
+                          ? 1.0f
+                          : std::min(1.0f, static_cast<float>(queued()) / static_cast<float>(cap));
+    v->saturation = sat;
+    v->breaker_open = breaker_ != State::Closed;
+    v->counters = c_;
+    view_.store(std::move(v), std::memory_order_release);
+}
+
+std::shared_ptr<const Gateway::ObservabilityView> Gateway::view() const noexcept {
+    return view_.load(std::memory_order_acquire);
+}
+
+bool Gateway::breaker_open() const noexcept { return view()->breaker_open; }
+
+Gateway::Counters Gateway::counters() const noexcept { return view()->counters; }
 
 bool Gateway::admit_by_breaker(const uint64_t now_ms, bool& probe) {
     probe = false;
@@ -127,6 +156,7 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
 }
 
 uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
+    PublishOnExit guard{*this};   // 含拒绝/丢弃：计数变化也须可见
     const auto lane = static_cast<std::size_t>(req.priority);
 
     // ── 熔断闸（07 §5）：开期内 P2/P3 直接拒；P0/P1 仍过（会话侧降级兜底，
@@ -187,6 +217,7 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
 }
 
 std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
+    PublishOnExit guard{*this};
     for (auto& lane : lanes_) {
         if (lane.empty()) continue;
         auto entry = std::move(lane.front());
@@ -241,11 +272,7 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
 }
 
 float Gateway::saturation() const noexcept {
-    if (breaker_ != State::Closed) return 1.0f;   // 熔断开期 = 全饱和（07 §4 反馈上调）
-    std::size_t cap = 0;
-    for (std::size_t i = 0; i < 4; ++i) cap += caps_.lane_depth[i];
-    if (cap == 0) return 1.0f;
-    return std::min(1.0f, static_cast<float>(queued()) / static_cast<float>(cap));
+    return view()->saturation;   // B10：读侧只读原子快照（写侧 submit/pump 发布）
 }
 
 std::size_t Gateway::queued() const noexcept {

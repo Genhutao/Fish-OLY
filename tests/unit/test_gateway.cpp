@@ -8,7 +8,9 @@
 #include <oly/core/id.hpp>
 #include <oly/quota/quota.hpp>
 
+#include <atomic>
 #include <string>
+#include <thread>
 
 using namespace oly;
 using namespace oly::gateway;
@@ -261,4 +263,37 @@ TEST_CASE("网关：成本台账累计（07 §7 计数雏形）", "[gateway][cos
     const auto& c = gw.counters();
     REQUIRE(c.tokens_in_total > 0);
     REQUIRE(c.tokens_out_total > 0);
+}
+
+TEST_CASE("网关：B10 原子快照读——写侧变更后读侧可见 / 并发读零竞态", "[gateway][b10]") {
+    FakeProvider prov;
+    Gateway gw(prov);
+    REQUIRE(gw.saturation() == Catch::Approx(0.0f).margin(0.001));
+    // 受理一件 → 发布快照 → 读侧见水位 > 0、计数 submitted=1
+    REQUIRE(gw.submit(make_req(Priority::P2_Ambient), 0) != 0);
+    REQUIRE(gw.saturation() > 0.0f);
+    REQUIRE(gw.counters().submitted == 1);
+    // pump 完成 → 发布快照 → submitted/completed 同步可见
+    REQUIRE(gw.pump(0).has_value());
+    REQUIRE(gw.counters().completed == 1);
+
+    // 并发：写侧反复 submit/pump，读侧只读快照；断言水位恒在 [0,1]
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad{false};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const float s = gw.saturation();
+            const auto c = gw.counters();
+            if (s < 0.0f || s > 1.0f || c.submitted < c.completed) {
+                bad.store(true, std::memory_order_relaxed);
+            }
+        }
+    });
+    for (int i = 0; i < 2000; ++i) {
+        gw.submit(make_req(Priority::P2_Ambient), 0);
+        (void)gw.pump(0);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    REQUIRE_FALSE(bad.load(std::memory_order_relaxed));
 }

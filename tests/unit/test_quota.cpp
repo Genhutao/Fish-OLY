@@ -5,6 +5,9 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <thread>
+
 using namespace oly::quota;
 
 namespace {
@@ -86,4 +89,34 @@ TEST_CASE("配额：主体触顶 → 世界预留原子回滚（不悬挂占用�
     REQUIRE(l.world_pressure(0, 0, kWorld) == Catch::Approx(0.4).margin(0.01));   // 世界回滚
     REQUIRE(l.world_pressure(0, kUser, 0) == Catch::Approx(0.8).margin(0.01));
     REQUIRE(l.reserve(0, kUser, kWorld, 10.0).code == Verdict::Code::Ok);   // 主体余恰够
+}
+
+TEST_CASE("配额：D8 原子快照读——写侧变更后读侧可见 / 并发读零竞态", "[unit][quota][d8]") {
+    Ledger l(Limits{.burst = {1e9, 1e9},
+                    .volume = {.cap = 100.0, .window_ms = 1000},
+                    .world = {.cap = 100.0, .window_ms = 1000}});
+    REQUIRE(l.world_pressure(0, kUser, kWorld) == Catch::Approx(0.0f).margin(0.01));
+    // 写侧预留 60 → 发布快照 → 读侧立即见 0.6（不读写侧 buckets_）
+    REQUIRE(l.reserve(0, kUser, kWorld, 60.0).code == Verdict::Code::Ok);
+    REQUIRE(l.world_pressure(0, kUser, kWorld) == Catch::Approx(0.6).margin(0.01));
+    // 释放 → 再发布 → 读到 0.3
+    l.release(kUser, kWorld, 30.0);
+    REQUIRE(l.world_pressure(0, kUser, kWorld) == Catch::Approx(0.3).margin(0.01));
+
+    // 并发：写侧反复预留/释放，读侧只读快照；断言值恒在 [0,1]（TSan 下验证零竞态）
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad{false};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const float p = l.world_pressure(0, kUser, kWorld);
+            if (p < 0.0f || p > 1.0f) bad.store(true, std::memory_order_relaxed);
+        }
+    });
+    for (int i = 0; i < 2000; ++i) {
+        l.reserve(0, kUser, kWorld, 1.0);
+        l.release(kUser, kWorld, 1.0);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    REQUIRE_FALSE(bad.load(std::memory_order_relaxed));
 }
