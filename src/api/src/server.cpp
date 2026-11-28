@@ -214,10 +214,16 @@ struct Server::Impl {
     explicit Impl(Server* s) : owner(s) {}
 
     Server* owner;
-    net::io_context io;
+    // E3.3 api io 池：acceptor 独占 io0；连接按序散列分片（Beast 约束：握手前
+    // 一次性迁移到目标 io，此后不迁移）；cmd 索引单写者 = io0（E2.3 亲缘）
+    std::vector<std::unique_ptr<net::io_context>> io_pool;
+    std::vector<net::executor_work_guard<net::io_context::executor_type>> guards_;
+    std::vector<std::jthread> threads;
     std::unique_ptr<tcp::acceptor> acceptor;
-    std::jthread thread;
+    uint64_t next_conn = 0;
     std::optional<uint16_t> port;
+
+    net::io_context& io0() noexcept { return *io_pool[0]; }
 
     // 私有成员桥（嵌套类可访问 Server 私有面；自由函数经由这些访问器）
     Auth& auth() noexcept { return *owner->auth_; }
@@ -270,10 +276,10 @@ struct Server::Impl {
         }
     }
 
-    // 命令索引 + 尾窗镜像登记：会话 loop 只 post（E2.3 单写者 = api io 线）
+    // 命令索引 + 尾窗镜像登记：会话 loop 只 post（E2.3 单写者 = api io0 线）
     void record(const events::EventEnvelope& e) {
         if (e.command.is_nil()) return;
-        net::post(io, [this, e] { record_on_api_(e); });
+        net::post(io0(), [this, e] { record_on_api_(e); });
     }
 
     void record_on_api_(const events::EventEnvelope& e) {
@@ -762,11 +768,15 @@ awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
 
 awaitable<void> listener(Server::Impl& impl) {
     for (;;) {
+        // E3.3 连接分片（asio server2 范式）：目标 io 的 socket 直入 async_accept——
+        // 一次成型，无句柄迁移；Beast 约束（ws 执行器 = socket 执行器，握手前定）
+        // 天然满足：连接分片键 = 连接序号，此后不迁移
         boost::system::error_code ec;
-        tcp::socket sock(impl.io);
-        co_await impl.acceptor->async_accept(sock, net::redirect_error(use_awaitable, ec));
+        auto& target = *impl.io_pool[impl.next_conn++ % impl.io_pool.size()];
+        tcp::socket peer(target);
+        co_await impl.acceptor->async_accept(peer, net::redirect_error(use_awaitable, ec));
         if (ec) break;
-        net::co_spawn(impl.io, run_conn(impl, std::move(sock)), net::detached);
+        net::co_spawn(target, run_conn(impl, std::move(peer)), net::detached);
     }
 }
 
@@ -783,12 +793,18 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     auto ipool = exec::LoopPool::create(1);
     if (!ipool) return unexpected(ipool.error());
     s->identity_pool_ = std::make_unique<exec::LoopPool>(std::move(ipool.value()));
+    s->writer_lane_ = std::make_unique<exec::WriterLane>();   // E3.1 store_writer=1
 
     auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096});
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
     s->impl_ = std::make_unique<Impl>(s.get());
+    // api io 池（E3.3）
+    const auto n = std::max<std::size_t>(1, cfg.api_io_threads);
+    for (std::size_t i = 0; i < n; ++i) {
+        s->impl_->io_pool.push_back(std::make_unique<net::io_context>());
+    }
     return s;
 }
 
@@ -802,6 +818,7 @@ session::Host& Server::bootstrap_host() {
             impl->record(e);
             impl->publish(e);
         };
+        d.writer = writer_lane_.get();   // E3.1 writer 车道（store_writer=1）
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));
@@ -820,7 +837,7 @@ Result<uint16_t> Server::start() {
     boost::system::error_code ec;
     const tcp::endpoint ep{net::ip::make_address(cfg_.bind, ec), cfg_.port};
     if (ec) return unexpected(err("api:bind", "bad bind address"));
-    impl_->acceptor = std::make_unique<tcp::acceptor>(impl_->io);
+    impl_->acceptor = std::make_unique<tcp::acceptor>(impl_->io0());
     impl_->acceptor->open(ep.protocol(), ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->acceptor->set_option(net::socket_base::reuse_address(true), ec);
@@ -830,18 +847,37 @@ Result<uint16_t> Server::start() {
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->port = impl_->acceptor->local_endpoint().port();
 
-    net::co_spawn(impl_->io, listener(*impl_), net::detached);
+    net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
     session_pool_->start();
     identity_pool_->start();
-    impl_->thread = std::jthread([this] { impl_->io.run(); });
+    for (auto& io : impl_->io_pool) {
+        impl_->guards_.emplace_back(net::make_work_guard(io->get_executor()));
+    }
+    for (auto& io : impl_->io_pool) {
+        impl_->threads.emplace_back([raw = io.get()] { raw->run(); });
+    }
     return impl_->port.value();
 }
 
 void Server::stop() noexcept {
     if (impl_ == nullptr) return;
-    impl_->io.stop();
-    if (impl_->thread.joinable()) impl_->thread.join();
+    // E3.1/E3.3 停机序：接入 io 逆序停 → join → 会话在途收尾（loop 存活）→
+    // 会话池停 → writer 车道排空收口（stores 存活至此）→ 身份池停。
+    // 收尾必须先于 pool.stop：否则在途批的完成回投与滞留事实无法落盘。
+    for (auto it = impl_->io_pool.rbegin(); it != impl_->io_pool.rend(); ++it) {
+        (*it)->stop();
+    }
+    for (auto& t : impl_->threads) {
+        if (t.joinable()) t.join();
+    }
+    impl_->threads.clear();
+    impl_->guards_.clear();
+    if (host_.has_value()) host_->quiesce();
     if (session_pool_ != nullptr) session_pool_->stop();
+    if (writer_lane_ != nullptr) {
+        writer_lane_->wait_idle();
+        writer_lane_->shutdown();
+    }
     if (identity_pool_ != nullptr) identity_pool_->stop();
 }
 

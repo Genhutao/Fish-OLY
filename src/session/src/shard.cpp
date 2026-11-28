@@ -5,7 +5,9 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/post.hpp>
 
+#include <future>
 #include <utility>
 
 namespace oly::session {
@@ -35,6 +37,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
       period_ms_(deps.tick_period_ms),
       store_root_(deps.store_root),
       snapshot_root_(deps.snapshot_root),
+      deps_writer_(deps.writer),
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)) {}
 
@@ -53,6 +56,10 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_};
+    d.writer = deps_writer_;
+    d.post_to_loop = [io = &io_](std::function<void()> fn) {   // 完成回本 loop（05 §3）
+        boost::asio::post(*io, std::move(fn));
+    };
     if (sink_) {   // 空 sink 不挂钩子：on_commit 在 append 与 clear 之间调用，
                    // 空包装器会抛 bad_function_call → 批滞留 → seq 永久失配
         d.on_commit = [sink = sink_](const std::vector<events::EventEnvelope>& facts) {
@@ -106,6 +113,7 @@ bool Shard::post(const domain::SessionId to, Command cmd, const bool background)
 }
 
 void Shard::on_beat(const uint64_t now_ms) {
+    if (stopping_.load(std::memory_order_acquire)) return;   // 停机收尾中：不再提交新批
     const auto t0 = std::chrono::steady_clock::now();
 
     pump_inbox();   // 先收交互输入（绝对优先于拍驱动，01 §3）
@@ -115,7 +123,7 @@ void Shard::on_beat(const uint64_t now_ms) {
         const auto it = sessions_.find(due);
         if (it == sessions_.end()) continue;
         (void)it->second->on_tick(now_ms);   // 槽已由分片统一摘取（避免二次消费）
-        auto dr = it->second->drain(64);     // 唤醒即批（01 §5）
+        auto dr = it->second->drain_async(64);   // 唤醒即批（E3.1：受理异步，完成回 loop）
         if (!dr) {
             OLY_LOG_ERROR(session, "session drain_fail sid_key={} code={} reg_head={}", due,
                           dr.error().code, it->second->session().head_seq);
@@ -123,7 +131,7 @@ void Shard::on_beat(const uint64_t now_ms) {
     }
     // 入站命令不必等轮式拍：有滞留即排空（交互延迟 ≤ 1 拍的兜底）
     for (auto& [key, rt] : sessions_) {
-        if (rt->pending() > 0) (void)rt->drain(64);
+        if (rt->pending() > 0) (void)rt->drain_async(64);
     }
 
     const auto ms = std::chrono::duration<double, std::milli>(
@@ -143,6 +151,15 @@ void Shard::on_beat(const uint64_t now_ms) {
 SessionRuntime* Shard::session(const domain::SessionId id) noexcept {
     const auto it = sessions_.find(SessionRuntime::key(id));
     return it == sessions_.end() ? nullptr : it->second.get();
+}
+
+void Shard::quiesce() {
+    stopping_.store(true, std::memory_order_release);   // 先关门：后续拍不再提交新批
+    for (auto& [key, rt] : sessions_) {
+        if (const auto r = rt->quiesce(); !r) {
+            OLY_LOG_ERROR(session, "session quiesce_fail sid_key={} code={}", key, r.error().code);
+        }
+    }
 }
 
 void Shard::pump_inbox() {
@@ -165,9 +182,10 @@ Result<Host> Host::create(const Deps deps) {
     Host h;
     h.pool_ = &deps.pool;
     h.period_ms_ = deps.tick_period_ms;
+    h.writer_ = deps.writer;
     for (std::size_t i = 0; i < deps.pool.size(); ++i) {
         Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
-                      deps.store_root, deps.snapshot_root, 4096, deps.sink};
+                      deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));
@@ -189,7 +207,30 @@ bool Host::post(const domain::SessionId to, Command cmd, const bool background) 
 
 void Host::start() { pool_->start(); }
 
-void Host::stop() noexcept { pool_->stop(); }
+void Host::quiesce() {
+    // E3.1 停机序①：先在各 loop 上收尾（在途批等完成 + 滞留事实直写），再停池。
+    // 逐分片 post + future 等待：保证 quiesce 与拍泵同线程、无数据竞争；
+    // 拍泵已因 stopping_ 停止提交新批，故 quiesce 后 store 不再有新写入。
+    if (quiesced_.exchange(true)) return;   // 幂等：stop 可能被重复调用
+    std::vector<std::future<void>> done;
+    done.reserve(shards_.size());
+    for (auto& sh : shards_) {
+        auto p = std::make_shared<std::promise<void>>();
+        done.push_back(p->get_future());
+        boost::asio::post(sh->io(), [raw = sh.get(), p] {
+            raw->quiesce();
+            p->set_value();
+        });
+    }
+    for (auto& f : done) f.wait();
+}
+
+void Host::stop() noexcept {
+    quiesce();           // ① 先收尾（loop 存活：完成回投可达、批可直写）
+    pool_->stop();       // ② 停池（分片析构须在其后）
+    // ③ 车道排空（默认车道形态也须收口：在途批引用本 Host 的 stores）
+    (writer_ != nullptr ? writer_ : &exec::default_writer_lane())->wait_idle();
+}
 
 SessionRuntime* Host::session(const domain::SessionId id) noexcept {
     return shard_for(id).session(id);

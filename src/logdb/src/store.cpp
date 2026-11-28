@@ -173,7 +173,7 @@ Result<BatchRecords> read_batch_records(std::FILE* f) {
     uint8_t fixed[12];   // count(u32) + first_seq(u64)
     const std::size_t n = std::fread(fixed, 1, sizeof(fixed), f);
     if (n == 0) return BatchRecords{};
-    if (n != sizeof(fixed)) return unexpected(err("logdb:corrupt", "truncated batch header"));
+    if (n != sizeof(fixed)) return unexpected(err("logdb:truncated", "truncated batch header"));
 
     codec::Decoder head({reinterpret_cast<const std::byte*>(fixed), sizeof(fixed)});
     const uint32_t count = head.u32();
@@ -183,19 +183,19 @@ Result<BatchRecords> read_batch_records(std::FILE* f) {
     region.reserve(count * 96 + 16);
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t lenbuf[4];
-        if (std::fread(lenbuf, 1, 4, f) != 4) return unexpected(err("logdb:corrupt", "truncated record length"));
+        if (std::fread(lenbuf, 1, 4, f) != 4) return unexpected(err("logdb:truncated", "truncated record length"));
         codec::Decoder ld({reinterpret_cast<const std::byte*>(lenbuf), 4});
         const uint32_t len = ld.u32();
         const auto at = region.size();
         region.resize(at + 4 + len);
         std::memcpy(region.data() + at, lenbuf, 4);
         if (len != 0 && std::fread(region.data() + at + 4, 1, len, f) != len) {
-            return unexpected(err("logdb:corrupt", "truncated record body"));
+            return unexpected(err("logdb:truncated", "truncated record body"));
         }
     }
 
     uint8_t crcbuf[4];
-    if (std::fread(crcbuf, 1, 4, f) != 4) return unexpected(err("logdb:corrupt", "truncated crc"));
+    if (std::fread(crcbuf, 1, 4, f) != 4) return unexpected(err("logdb:truncated", "truncated crc"));
     codec::Decoder cd({reinterpret_cast<const std::byte*>(crcbuf), 4});
     if (crc32c(region) != cd.u32()) return unexpected(err("logdb:corrupt", "batch crc mismatch"));
 
@@ -277,6 +277,12 @@ Result<void> SegmentStore::roll_segment(const uint64_t seg_start_seq) {
 }
 
 Result<void> SegmentStore::append(const std::span<events::EventEnvelope> batch) {
+    if (auto r = write_batch(batch, /*page_flush=*/true); !r) return r;
+    return sync();
+}
+
+Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> batch,
+                                       const bool page_flush) {
     if (batch.empty()) return {};
 
     // 1) 只读校验：seq 连续（04 §3 无空洞；seq==0 表示由存储分配）
@@ -294,9 +300,13 @@ Result<void> SegmentStore::append(const std::span<events::EventEnvelope> batch) 
         ++expected;
     }
 
-    // 2) 批次尺寸预估 → 必要时滚动（滚动失败不触碰任何链状态，写路径保持原子）
+    // 2) 批次尺寸预估（B12： CheapWireSize 上界式，不再走一遍规范编码）→ 必要时
+    //    滚动（滚动失败不触碰任何链状态，写路径保持原子）
     std::uintmax_t batch_bytes = 12;   // count(u32) + first_seq(u64)
-    for (const auto& env : batch) batch_bytes += 4 + events::canonical_bytes(env).size() + 32;
+    for (const auto& env : batch) {
+        batch_bytes += 4 + 32 + 64 + 8 + env.type.size() +
+                       (env.payload_bin.size() * 5) / 4 + 96;   // wire 上界（含帧头/CRC 冗余）
+    }
     if (cur_ == nullptr) {
         if (auto r = roll_segment(head_seq_); !r) return r;
     } else if (cur_bytes_ + batch_bytes > opts_.max_segment_bytes) {
@@ -324,16 +334,22 @@ Result<void> SegmentStore::append(const std::span<events::EventEnvelope> batch) 
     frame.u32(crc32c(records));
     const auto out = std::move(frame).take();
 
-    // 4) 落盘提交：成功返回即持久（先持久后可见，05 §3）
+    // 4) 落盘（两段式：page_flush=fflush 页缓存；fsync 由 sync() 收口）
     if (std::fwrite(out.data(), 1, out.size(), cur_.get()) != out.size()) {
         return unexpected(err("logdb:io", "short write on batch"));
     }
-    std::fflush(cur_.get());
-    if (opts_.fsync_on_commit) sync_file(cur_.get());
+    if (page_flush) std::fflush(cur_.get());
     cur_bytes_ += out.size();
 
     head_seq_ = seq;
-    committed_ = seq - 1;
+    committed_ = seq - 1;   // 游标推进 = 数据在页缓存可见；持久由 sync() 收口
+    return {};
+}
+
+Result<void> SegmentStore::sync() {
+    if (cur_ == nullptr) return {};
+    std::fflush(cur_.get());
+    if (opts_.fsync_on_commit) sync_file(cur_.get());
     return {};
 }
 
@@ -345,15 +361,27 @@ Result<std::vector<events::EventEnvelope>> SegmentStore::read_range(const uint64
     std::vector<events::EventEnvelope> out;
     out.reserve(std::min(limit, std::size_t{64}));
 
-    for (const auto& path : list_segments(dir_)) {
+    const auto segs = list_segments(dir_);
+    for (std::size_t si = 0; si < segs.size(); ++si) {
+        const auto& path = segs[si];
         auto seg = open_segment_checked(path, stream_);
         if (!seg) return unexpected(seg.error());
         const std::unique_ptr<std::FILE, FileCloser> f(seg.value().f);
 
-        // 批次循环
+        // 批次循环（末段允许尾部断批：shadow 半写/断电 → 截断读取 + WARN；
+        // 非末段 = 链中断，硬错误）
+        const bool is_last_seg = si + 1 == segs.size();
         while (out.size() < limit) {
             auto batch = read_batch_records(f.get());
-            if (!batch) return unexpected(batch.error());
+            if (!batch) {
+                // P23 容忍面：仅真截断（EOF 短读 = 半写）且在末段；CRC 不符 = 真损坏
+                if (is_last_seg && batch.error().code == "logdb:truncated") {
+                    OLY_LOG_WARN(logdb, "logdb torn_tail dir={} dropped_after_seq={}",
+                                 dir_.string(), expect_seq - 1);
+                    break;   // 完好前缀照常返回（尾部丢弃语义）
+                }
+                return unexpected(batch.error());
+            }
             if (!batch.value().has_value()) break;   // 干净 EOF，进下一段
 
             for (const auto& wire : batch.value().value()) {

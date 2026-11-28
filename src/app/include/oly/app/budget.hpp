@@ -25,16 +25,18 @@ struct ThreadBudget {
         return t;
     }
 
-    // 当前形态（M2-0）：main 保活 + api io ×1 + 会话 loop ×N + 身份 loop ×1 +
-    // 日志 writer ×1（spdlog 异步池）。E3.1 落地后 +writer 线，E3.3 后 api 列改 A。
-    [[nodiscard]] static ThreadBudget standard(const std::size_t session_loops) {
+    // 当前形态（M2-2）：main 保活 + api io ×A + 会话 loop ×N + 身份 loop ×1 +
+    // 日志 writer ×1（spdlog 异步池）+ store writer ×1（E3.1 组提交车道）。
+    [[nodiscard]] static ThreadBudget standard(const std::size_t session_loops,
+                                               const std::size_t api_io_threads) {
         ThreadBudget b;
         b.rows = {
             {"main", 1, "入口保活"},
-            {"api_io", 1, "REST/WS io_context（E3.3 后扩为 A 列）"},
+            {"api_io", api_io_threads, "REST/WS io 池（acceptor 独占 io0）"},
             {"session_loop", session_loops, "LoopPool 会话 loop"},
             {"identity_loop", 1, "身份分片 loop"},
             {"log_writer", 1, "spdlog 异步池 writer"},
+            {"store_writer", 1, "E3.1 组提交 writer 车道"},
         };
         return b;
     }
@@ -44,11 +46,12 @@ struct ThreadBudget {
     [[nodiscard]] std::vector<Row> check(
         const std::size_t main_threads, const std::size_t api_threads,
         const std::size_t session_loop_threads, const std::size_t identity_threads,
-        const std::size_t log_writer_threads) const {
+        const std::size_t log_writer_threads, const std::size_t store_writer_threads) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
             {"identity_loop", identity_threads}, {"log_writer", log_writer_threads},
+            {"store_writer", store_writer_threads},
         };
         std::vector<Row> mismatch;
         for (const auto& r : rows) {

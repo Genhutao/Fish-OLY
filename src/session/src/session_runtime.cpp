@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <utility>
 
@@ -49,6 +50,8 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.snap_dir_ = deps.snapshot_dir;
     rt.identity_ = deps.identity;
     rt.on_commit_ = deps.on_commit;
+    rt.writer_ = deps.writer;
+    rt.post_to_loop_ = deps.post_to_loop;
     rt.effective_ = config::finalize(config::Values{});
 
     // seq 0 = session.created（04 §3 流开篇；prev_hash = 创世常量）
@@ -66,6 +69,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
         return unexpected(r.error());
     }
     rt.pending_facts_.clear();
+    rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
 
     // 感知游标 = "seq ≤ 游标者已消费"；create 时所有消息（seq ≥ 1）都是新到
     rt.perceived_seq_ = rt.registry_->session(id)->head_seq - 1;
@@ -103,6 +107,9 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.snap_dir_ = deps.snapshot_dir;
     rt.identity_ = deps.identity;
     rt.on_commit_ = deps.on_commit;
+    rt.writer_ = deps.writer;
+    rt.post_to_loop_ = deps.post_to_loop;
+    rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
     rt.ticks_ = rec->ticks;
     rt.perceived_seq_ = rec->head_seq - 1;   // 锚内消息已在窗口中，后续增量才属新到
     for (const auto& cid : rec->command_ids) rt.remember(cid);
@@ -437,8 +444,13 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         }
         case CmdAction::DirectorRollback: {
             // 回滚协议（11 §4）：日志不可变 → 投影层时间线重置（快照+重放同一份代码）
+            // B8：全链读须独占 store——在途批未清零前静默重排（下一拍先于新命令）
+            if (in_flight_ != nullptr) {
+                retry_cmd_ = cmd;
+                return 0;
+            }
             const uint64_t target = cmd.read_seq;
-            if (target == 0 || target >= store_->committed_seq().value_or(0)) {
+            if (target == 0 || target >= committed_seq_) {
                 codec::Encoder p;
                 p.text("rollback:target-out-of-range");
                 emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
@@ -498,9 +510,48 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
     return produced;
 }
 
+namespace {
+
+// P23 判定表（核心层）：批 tier = 批内最弱层级。叙事/控制/审计/人工事实 = Durable
+// （收口持久）；归因/观测面（decision.recorded / autonomy.silent）= Shadow（落
+// 页缓存不收口——尾部窗口语义，崩溃最多丢尾部观测面，叙事与审计不丢）。
+exec::WriteTier tier_of(const std::vector<events::EventEnvelope>& facts) {
+    for (const auto& e : facts) {
+        if (e.type == "decision.recorded" || e.type == "autonomy.silent") {
+            return exec::WriteTier::Shadow;
+        }
+    }
+    return exec::WriteTier::Durable;
+}
+
+}   // namespace
+
 Result<uint64_t> SessionRuntime::drain(const std::size_t max_items) {
-    const auto items = queue_.drain(max_items);
+    // 阻塞形态（completion_io 空）：完成回调在本调用内收束——drain 返回即已提交
+    auto r = drain_impl(max_items, /*block=*/true);
+    return r;
+}
+
+Result<uint64_t> SessionRuntime::drain_async(const std::size_t max_items) {
+    return drain_impl(max_items, /*block=*/false);
+}
+
+Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const bool block) {
+    run_ready_completions();
+
+    // B8 静默重试（rollback 等待在途清零）：优先于新命令
     uint64_t facts = 0;
+    std::size_t budget = max_items;
+    while (retry_cmd_.has_value() && budget > 0) {
+        const auto cmd = std::move(*retry_cmd_);
+        retry_cmd_.reset();
+        auto r = admit_and_apply(cmd, exec::LaneQueue<Command>::Lane::Interactive);
+        if (!r) return unexpected(r.error());
+        facts += r.value();
+        --budget;
+    }
+
+    const auto items = queue_.drain(budget);
     for (const auto& cmd : items) {
         auto r = admit_and_apply(cmd,
                                  cmd.action == CmdAction::Tick
@@ -509,20 +560,112 @@ Result<uint64_t> SessionRuntime::drain(const std::size_t max_items) {
         if (!r) return unexpected(r.error());
         facts += r.value();
     }
-    // 一拍一提交（组提交雏形，05 §3）：本批全部事实一次落盘，成功后可见
-    if (!pending_facts_.empty()) {
-        if (const auto r = store_->append(pending_facts_); !r) return unexpected(r.error());
-        try {
-            if (on_commit_) on_commit_(pending_facts_);   // 先持久后可见（05 §3）：游标后外送
-        } catch (...) {
-            OLY_LOG_ERROR(session, "session commit_sink_threw facts={}..{} still_committed=1",
-                          pending_facts_.front().seq, pending_facts_.back().seq);
+
+    // 提交（E3.1 writer 车道）：有在途批（异步形态）→ 本批留待下一拍（协作背压：
+    // writer 慢 = 命令受理变慢 = 上游 429，内存有界）
+    if (!pending_facts_.empty() && in_flight_ == nullptr) {
+        auto slot = std::make_shared<exec::BatchSlot>();
+        slot->payload = std::make_shared<std::vector<events::EventEnvelope>>(
+            std::move(pending_facts_));
+        pending_facts_.clear();
+        slot->last_seq = slot->payload->back().seq;
+        if (post_to_loop_ != nullptr) {
+            // 异步形态：完成回调回本 loop 才 on_commit（先持久后可见，05 §3）。
+            // this 捕获安全：运行时装配迁移完成后地址不再变动（首 drain 前）。
+            // weak 捕获 slot：notify 存于 slot 自身，强捕获会成自持有环（E3.1）。
+            std::weak_ptr<exec::BatchSlot> weak = slot;
+            slot->notify = [this, weak, post = post_to_loop_] {
+                post([this, weak] {
+                    if (auto s = weak.lock()) complete_batch(s);
+                });
+            };
         }
-        OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={}", id_.str(),
-                      items.size(), facts);
+        exec::WriteBatch b{store_, tier_of(*slot->payload),
+                           static_cast<uint64_t>(std::chrono::duration_cast<
+                               std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count()),
+                           slot};
+        auto* lane = writer_ != nullptr ? writer_ : &exec::default_writer_lane();
+        if (!lane->try_submit(std::move(b))) {
+            pending_facts_ = std::move(*slot->payload);   // 车道满：保留本批，下拍重试
+            return facts;
+        }
+        in_flight_ = std::move(slot);
+        OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={} async={}",
+                      id_.str(), items.size(), facts, !block);
+        if (block) {   // 阻塞形态（测试直连）：等待 writer 落盘 + 本线程收束完成
+            auto& s = *in_flight_;
+            std::unique_lock lk(s.mu);
+            s.cv.wait(lk, [&s] { return s.done.load(std::memory_order_acquire); });
+            complete_batch(in_flight_);
+        }
+        return facts;
+    }
+    OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={}", id_.str(),
+                  items.size(), facts);
+    return facts;
+}
+
+void SessionRuntime::complete_batch(const std::shared_ptr<exec::BatchSlot>& slot) {
+    if (!slot->done) return;   // 异态防御（完成只由 writer 置位）
+    // 幂等：回投回调与 quiesce 收束可能竞逐同一 slot；只收束一次（不重复外送 on_commit）。
+    if (slot->claimed.exchange(true)) return;
+    if (!slot->ok) {
+        OLY_LOG_ERROR(session, "session write_fail sid={} code=logdb:io what={}", id_.str(),
+                      slot->error);
+    } else {
+        committed_seq_ = std::max(committed_seq_, slot->last_seq);   // 镜像游标（时序后移）
+        if (on_commit_ && slot->payload != nullptr) {
+            try {
+                on_commit_(*slot->payload);
+            } catch (...) {
+                OLY_LOG_ERROR(session, "session commit_sink_threw facts={}..{} still_committed=1",
+                              slot->payload->front().seq, slot->payload->back().seq);
+            }
+        }
+    }
+    in_flight_.reset();
+}
+
+void SessionRuntime::run_ready_completions() {
+    if (in_flight_ == nullptr) return;
+    auto& s = *in_flight_;
+    {
+        const std::lock_guard lk(s.mu);
+        if (!s.done) return;
+    }
+    complete_batch(in_flight_);
+}
+
+Result<void> SessionRuntime::quiesce() {
+    // 停机收尾（pool.stop 之前、本 loop 线程）：writer 车道仍在运行，可安全同步等待。
+    // ① 在途批：等 writer 落盘完成并收束（回投回调本线程执行，claimed 保证不重外送）。
+    if (in_flight_ != nullptr) {
+        auto& s = *in_flight_;
+        std::unique_lock lk(s.mu);
+        s.cv.wait(lk, [&s] { return s.done.load(std::memory_order_acquire); });
+        lk.unlock();
+        complete_batch(in_flight_);
+    }
+    // ② 滞留事实（车道满被拒后保留的本批，或 rollback 重试残留）：直写收口。
+    //    此时无在途批，store 独占，append = write_batch + sync 一次完成。
+    if (!pending_facts_.empty()) {
+        if (const auto r = store_->append(pending_facts_); !r) return r;
+        committed_seq_ = std::max(committed_seq_, pending_facts_.back().seq);
+        if (on_commit_) {
+            try {
+                on_commit_(pending_facts_);
+            } catch (...) {
+                OLY_LOG_ERROR(session, "session quiesce_sink_threw sid={} facts={} still_committed=1",
+                              id_.str(), pending_facts_.size());
+            }
+        }
+        OLY_LOG_DEBUG(session, "session quiesce sid={} flushed={}", id_.str(),
+                      pending_facts_.size());
         pending_facts_.clear();
     }
-    return facts;
+    return {};
 }
 
 Result<ContentId> SessionRuntime::snapshot_now() const {

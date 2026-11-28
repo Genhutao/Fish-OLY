@@ -73,6 +73,8 @@ public:
         std::size_t inbox_capacity = 4096;                           // 跨 loop 通道界（01 §4）
         // 提交外送（10 §5）：每分片一份，透传至会话运行时 on_commit
         std::function<void(const events::EventEnvelope&)> sink;
+        // E3.1 writer 车道（Host/Server 持有；空 = 默认车道）
+        exec::WriterLane* writer = nullptr;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -95,6 +97,11 @@ public:
 
     // 观测：session() 仅限 loop 内或池停止后使用
     SessionRuntime* session(domain::SessionId id) noexcept;
+
+    // 停机收尾（本 loop 线程）：逐会话等待在途批、直写滞留事实（pool.stop 之前）
+    void quiesce();
+    boost::asio::io_context& io() noexcept { return io_; }   // Host::quiesce 投递收尾任务
+
     std::size_t load() const noexcept { return sessions_.size(); }
     const BeatRing& beat_ms() const noexcept { return beat_ms_; }   // 每拍耗时(ms)，有界环形
     std::size_t wheel_size() const noexcept { return wheel_.size(); }
@@ -121,8 +128,10 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     Channel inbox_;
+    exec::WriterLane* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
+    std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
     uint64_t beats_ = 0;                  // 拍计数（DEBUG 周期汇报节拍）
     std::function<void(const events::EventEnvelope&)> sink_;
 };
@@ -130,6 +139,16 @@ private:
 // ── 宿主：N loop × N 分片 ─────────────────────────────────────────────
 class Host {
 public:
+    Host() noexcept = default;   // create() 内先默认构造再填充
+    // atomic 成员使默认移动失效；显式声明（quiesced_ 不参与移动语义）
+    Host(Host&& other) noexcept
+        : pool_(other.pool_), period_ms_(other.period_ms_),
+          shards_(std::move(other.shards_)), writer_(other.writer_),
+          quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
+    Host& operator=(Host&&) = delete;
+    Host(const Host&) = delete;
+    Host& operator=(const Host&) = delete;
+
     struct Deps {
         exec::LoopPool& pool;
         domain::DomainRegistry& registry;
@@ -138,6 +157,7 @@ public:
         std::filesystem::path store_root;
         std::filesystem::path snapshot_root;
         std::function<void(const events::EventEnvelope&)> sink;   // 提交外送（10 §5）
+        exec::WriterLane* writer = nullptr;                        // E3.1 writer 车道
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
@@ -149,7 +169,8 @@ public:
     bool post(domain::SessionId to, Command cmd, bool background = false);
 
     void start();          // 每分片挂拍泵协程 → pool.start()
-    void stop() noexcept;  // pool.stop()（分片析构须在其后）
+    void quiesce();        // 停机收尾：各 loop 同步等待在途批 + 直写滞留事实
+    void stop() noexcept;  // quiesce → pool.stop()（分片析构须在其后）
 
     std::size_t shard_count() const noexcept { return shards_.size(); }
     SessionRuntime* session(domain::SessionId id) noexcept;
@@ -164,6 +185,8 @@ private:
     exec::LoopPool* pool_ = nullptr;
     uint64_t period_ms_ = 1000;
     std::vector<std::unique_ptr<Shard>> shards_;
+    exec::WriterLane* writer_ = nullptr;   // E3.1：stop 序 wait_idle 用
+    std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
 };
 
 }   // namespace oly::session

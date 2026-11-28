@@ -12,6 +12,7 @@
 #include "oly/domain/domain.hpp"
 #include "oly/exec/lane_queue.hpp"
 #include "oly/exec/tick_wheel.hpp"
+#include "oly/exec/writer_lane.hpp"
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/autonomy.hpp"
@@ -19,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -74,6 +76,11 @@ public:
         // 身份域只读快照（01 §1 I3 例外）：非空 → 权限检查走无锁快照路径；
         // 空 → 退回注册表直查（单 loop 单写者场景）。M1 随身份流事件刷新。
         std::shared_ptr<const domain::IdentitySnapshot> identity;
+        // E3.1 writer 车道（空 = 默认车道）+ 完成派发通道（空 = 阻塞形态：
+        // 完成在 drain 调用方线程内收束——测试直连；loop 托管形态由 Shard 注入
+        // post_to_loop，完成回调回 loop 才 on_commit）
+        exec::WriterLane* writer = nullptr;
+        std::function<void(std::function<void()>)> post_to_loop;
         // 提交外送钩子（10 §5 WS 出站）：一批事实 append 成功后回调（loop 线程）。
         // 实现方须自行跨线程转发（有界队列），回调内不做阻塞 IO。
         std::function<void(const std::vector<events::EventEnvelope>&)> on_commit;
@@ -108,15 +115,35 @@ public:
     // 挂接自治驱动（角色必须在会话中）
     void attach_autonomy(domain::PrincipalId persona, std::unique_ptr<AutonomyDriver> driver);
 
-    // 处理一批：准入（幂等→权限）→ 应用 → 事实事件批量落盘。
-    // 返回本批事实数；denial 亦为事实（kind=Denied，可审计）
+    // 处理一批：准入（幂等→权限）→ 应用 → 事实事件经 writer 车道落盘。
+    // 返回本批受理的事实数（= 提交数；denial 亦为事实可审计）。
+    // E3.1 语义面（docs/14 §3 验收 ①–⑤）：阻塞形态（completion_io 空）完成回调
+    // 在本调用内收束（drain 返回即已提交，黄金断言点等价）；异步形态（loop 托管）
+    // drain 返回 = 已受理，on_commit 在完成回调回 loop 后触发——"drain ≠ 已提交"。
     Result<uint64_t> drain(std::size_t max_items);
+
+    // 异步形态（Shard::on_beat 用）：受理 + 提交，不等待完成
+    Result<uint64_t> drain_async(std::size_t max_items);
+
+    // 完成回调（writer 车道 → 本 loop）：committed 镜像推进 + on_commit 外送
+    void complete_batch(const std::shared_ptr<exec::BatchSlot>& slot);
+
+    // 停机收尾（pool.stop 之前、本 loop 线程）：等待在途批完成、把滞留事实同步落盘。
+    // 保证"已 emit 的事实 = 已持久的事实"——否则投影领先 store（黄金回放断链）。
+    Result<void> quiesce();
+
+private:
+    Result<uint64_t> drain_impl(std::size_t max_items, bool block);
+    void run_ready_completions();
+
+public:
 
     // 拍快照（05 §5）：投影 → 快照文件，返回内容哈希锚。
     // M0 同步拍；M1 换后台协程周期/定量拍，接口不变。
     Result<ContentId> snapshot_now() const;
 
-    uint64_t committed_seq() const noexcept { return store_->committed_seq().value_or(0); }
+    // E3.1 时序后移（docs/14 §3 验收 ②）：完成镜像游标（完成回调推进），非 store 读
+    uint64_t committed_seq() const noexcept { return committed_seq_; }
     std::size_t pending() const noexcept { return queue_.interactive_size() + queue_.background_size(); }
     uint64_t ticks() const noexcept { return ticks_; }
     uint64_t dropped_background() const noexcept { return queue_.dropped_background(); }
@@ -156,6 +183,11 @@ private:
     std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
     std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
     std::vector<events::EventEnvelope> pending_facts_;
+    std::shared_ptr<exec::BatchSlot> in_flight_;   // E3.1 单在途批（完成前不受理新批）
+    uint64_t committed_seq_ = 0;                   // committed 镜像（完成回调推进；时序后移语义）
+    exec::WriterLane* writer_ = nullptr;           // writer 车道（空 = 默认车道）
+    std::function<void(std::function<void()>)> post_to_loop_;   // 完成派发（空 = 阻塞形态）
+    std::optional<Command> retry_cmd_;             // rollback 静默重试（B8：在途清零前不读链）
     uint64_t perceived_seq_ = 0;                // 上一拍感知游标（新到消息的分界）
     std::filesystem::path snap_dir_;
     std::shared_ptr<const domain::IdentitySnapshot> identity_;   // 身份快照（无锁权限源）

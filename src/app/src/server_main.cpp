@@ -44,6 +44,7 @@ int main(const int argc, char** argv) {
     cfg.store_root = root_dir / "seg";
     cfg.snapshot_root = root_dir / "snap";
     cfg.session_loops = 2;
+    cfg.api_io_threads = 2;
     cfg.tick_period_ms = 100;
 
     auto srv = oly::api::Server::create(cfg);
@@ -98,8 +99,8 @@ int main(const int argc, char** argv) {
 
     // 线程预算断言（P25/E4）：启动即核对，预算外线程 = 架构回归
     {
-        const auto budget = app::ThreadBudget::standard(cfg.session_loops);
-        const auto bad = budget.check(1, 1, cfg.session_loops, 1, 1);
+        const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads);
+        const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }

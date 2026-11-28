@@ -62,6 +62,16 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/exec/include/oly/exec/session_router.hpp", "std::shared_mutex", "B9 路由表锁 → M2-3 RCU"},
         {"src/exec/src/session_router.cpp", "std::unique_lock", "B9 路由表锁守卫 → M2-3 RCU"},
         {"src/exec/src/session_router.cpp", "std::shared_lock", "B9 路由表锁守卫 → M2-3 RCU"},
+        // E3.1 writer 车道（P25 预算表 store_writer=1：专用写线程形态，非 loop 内并发）
+        {"src/exec/include/oly/exec/writer_lane.hpp", "std::mutex", "writer 车道队列（专用线程）"},
+        {"src/exec/include/oly/exec/writer_lane.hpp", "std::condition_variable", "writer 车道唤醒"},
+        {"src/exec/include/oly/exec/writer_lane.hpp", "std::thread", "writer 线（预算表登记）"},
+        {"src/exec/include/oly/exec/writer_lane.hpp", "std::lock_guard", "writer 车道队列守卫"},
+        {"src/exec/include/oly/exec/writer_lane.hpp", "std::unique_lock", "writer 车道等待"},
+        {"src/exec/include/oly/exec/writer_lane.hpp", "sleep_for", "组提交聚合窗（有界，挂起上界构成项）"},
+        // E3.1 批完成槽（writer 车道配套：提交方阻塞等待/就绪轮询）
+        {"src/session/src/session_runtime.cpp", "std::unique_lock", "批完成槽等待（E3.1 阻塞形态）"},
+        {"src/session/src/session_runtime.cpp", "std::lock_guard", "批完成槽轮询（E3.1）"},
     };
     return v;
 }

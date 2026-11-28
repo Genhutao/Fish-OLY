@@ -11,6 +11,7 @@
 #include "oly/api/auth.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
+#include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
 
@@ -28,6 +29,7 @@ struct ServerConfig {
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
     std::size_t session_loops = 2;
+    std::size_t api_io_threads = 2;   // E3.3 api io 池（acceptor 独占 io0 + 连接散列分片）
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
 };
@@ -60,6 +62,7 @@ private:
     ServerConfig cfg_;
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;
+    std::unique_ptr<exec::WriterLane> writer_lane_;   // E3.1 store_writer=1（P25 预算表）
     domain::DomainRegistry registry_;
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;

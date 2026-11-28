@@ -26,6 +26,12 @@ CMakeSettings.json
 compile_commands.json
 .clangd/
 
+# ── WorkBuddy 会话数据 ───────────────────────────────────
+.workbuddy/
+
+# ── 本地备份归档（改动前快照，不入库）────────────────────
+archive/
+
 # ── 日志与临时文件 ───────────────────────────────────────
 *.log
 *.tmp
