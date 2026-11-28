@@ -7,6 +7,7 @@ add_executable(oly_tests
     unit/test_logdb.cpp
     unit/test_log_foundation.cpp
     unit/test_writer_lane.cpp
+    unit/test_gateway_async.cpp
     unit/test_permissions.cpp
     unit/test_tick_wheel.cpp
     unit/test_lane_queue.cpp

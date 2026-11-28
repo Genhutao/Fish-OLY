@@ -1,0 +1,144 @@
+// E3.2 异步网关通道（docs/14 §2）：submit/pump awaitable + reply channel，
+// 调用方在独立 loop co_await、网关调用发生在网关 loop（会话 loop 零阻塞）；
+// P12 取消基础：取消信号打断队列等待，不伪造完成（operation_aborted）。
+#include <oly/gateway/async.hpp>
+#include <oly/gateway/gateway.hpp>
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/this_coro.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <future>
+#include <memory>
+#include <thread>
+
+using namespace oly;
+using namespace oly::gateway;
+
+namespace {
+
+boost::asio::awaitable<std::pair<boost::system::error_code, uint64_t>> do_submit(
+    boost::asio::any_io_executor gw_ex, Gateway& gw) {
+    CompletionRequest r;
+    r.priority = Priority::P0_Interactive;
+    r.prompt = "异步测试";
+    co_return co_await GatewayAsync::async_submit(gw_ex, gw, std::move(r), 0);
+}
+
+boost::asio::awaitable<std::pair<boost::system::error_code, std::optional<Completion>>> do_pump(
+    boost::asio::any_io_executor gw_ex, Gateway& gw) {
+    co_return co_await GatewayAsync::async_pump(gw_ex, gw, 0);
+}
+
+// 取消场景：网关 loop 被占用（先 post 一个阻塞件），调用方 co_await 等待 reply；
+// cancellation_signal 发出 terminal 取消 → 等待方收到 operation_aborted。
+boost::asio::awaitable<std::pair<boost::system::error_code, uint64_t>> do_cancelled_submit(
+    boost::asio::any_io_executor gw_ex, Gateway& gw) {
+    CompletionRequest r;
+    r.priority = Priority::P0_Interactive;
+    r.prompt = "取消测试";
+    co_return co_await GatewayAsync::async_submit(gw_ex, gw, std::move(r), 0);
+}
+
+}   // namespace
+
+TEST_CASE("异步网关：submit/pump awaitable 往返（网关 loop 执行）", "[gateway][async]") {
+    FakeProvider prov;
+    Gateway gw(prov);
+    boost::asio::io_context gw_ctx, caller_ctx;
+    auto gw_ex = gw_ctx.get_executor();
+
+    std::promise<uint64_t> ref_p;
+    auto ref_f = ref_p.get_future();
+    boost::asio::co_spawn(
+        caller_ctx,
+        [&]() -> boost::asio::awaitable<void> {
+            auto [ec, ref] = co_await do_submit(gw_ex, gw);
+            REQUIRE_FALSE(ec);
+            ref_p.set_value(ref);
+        }(),
+        boost::asio::detached);
+
+    auto gw_guard = boost::asio::make_work_guard(gw_ctx);
+    auto caller_guard = boost::asio::make_work_guard(caller_ctx);
+    std::thread gw_thread([&] { gw_ctx.run(); });
+    std::thread caller_thread([&] { caller_ctx.run(); });
+    REQUIRE(ref_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE(ref_f.get() != 0);
+    caller_guard.reset();
+    gw_guard.reset();
+    caller_thread.join();
+    gw_thread.join();
+
+    // pump 往返
+    boost::asio::io_context gw_ctx2, caller_ctx2;
+    auto gw_ex2 = gw_ctx2.get_executor();
+    std::promise<std::string> text_p;
+    auto text_f = text_p.get_future();
+    boost::asio::co_spawn(
+        caller_ctx2,
+        [&]() -> boost::asio::awaitable<void> {
+            auto [ec, rep] = co_await do_pump(gw_ex2, gw);
+            REQUIRE_FALSE(ec);
+            REQUIRE(rep.has_value());
+            text_p.set_value(rep->text);
+        }(),
+        boost::asio::detached);
+    auto g2_guard = boost::asio::make_work_guard(gw_ctx2);
+    auto c2_guard = boost::asio::make_work_guard(caller_ctx2);
+    std::thread g2([&] { gw_ctx2.run(); });
+    std::thread c2([&] { caller_ctx2.run(); });
+    REQUIRE(text_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE_FALSE(text_f.get().empty());
+    c2_guard.reset();
+    g2_guard.reset();
+    c2.join();
+    g2.join();
+}
+
+TEST_CASE("异步网关：取消信号打断等待（operation_aborted，不伪造完成）", "[gateway][async][cancel]") {
+    FakeProvider prov;
+    Gateway gw(prov);
+    boost::asio::io_context gw_ctx, caller_ctx;
+    auto gw_ex = gw_ctx.get_executor();
+
+    // 占用网关 loop：先 post 一个 sleep 件，令 submit 的 reply 延迟
+    boost::asio::post(gw_ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); });
+
+    boost::asio::cancellation_signal sig;
+    std::promise<std::pair<int, uint64_t>> done_p;   // (ec.value, ref)
+    auto done_f = done_p.get_future();
+    boost::asio::co_spawn(
+        caller_ctx,
+        [&]() -> boost::asio::awaitable<void> {
+            auto [ec, ref] = co_await do_cancelled_submit(gw_ex, gw);
+            done_p.set_value({ec ? ec.value() : 0, ref});
+        }(),
+        boost::asio::bind_cancellation_slot(sig.slot(), boost::asio::detached));
+
+    auto gw_guard = boost::asio::make_work_guard(gw_ctx);
+    auto caller_guard = boost::asio::make_work_guard(caller_ctx);
+    std::thread gw_thread([&] { gw_ctx.run(); });
+    std::thread caller_thread([&] { caller_ctx.run(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // 确保已进入等待
+    sig.emit(boost::asio::cancellation_type::terminal);
+    REQUIRE(done_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    const auto [ec_val, ref] = done_f.get();
+    caller_guard.reset();
+    gw_guard.reset();
+    // 取消打断等待：channel 关闭（channel_error::closed）或 operation_aborted 均可；
+    // 关键是 ref == 0（未收到伪造完成），且非 success。
+    REQUIRE(ec_val != 0);
+    REQUIRE(ref == 0);
+    caller_thread.join();
+    gw_thread.join();
+    // 取消后网关仍执行了 submit（已投递），但调用方未收到伪造完成 → 计数为 1
+    REQUIRE(gw.counters().submitted == 1);
+}
