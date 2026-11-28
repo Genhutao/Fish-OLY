@@ -24,7 +24,7 @@ constexpr uint8_t kFormat = 1;
 bool Patch::empty() const noexcept {
     return !tau_base.has_value() && !max_decisions.has_value() && !hard_cooldown.has_value() &&
            !sat_gain.has_value() && !recall_topk.has_value() && !weights.has_value() &&
-           !budgets.has_value();
+           !budgets.has_value() && !log_level.has_value() && clear_mask == 0;
 }
 
 bool touches(const Patch& p, const FieldGroup g) noexcept {
@@ -36,8 +36,9 @@ bool touches(const Patch& p, const FieldGroup g) noexcept {
                    p.weights.has_value() || p.recall_topk.has_value() ||
                    p.max_decisions.has_value();
         case FieldGroup::Ops:
-            // 操作类：回复形态/预算微调（提示板槽位再分配限内滑动）
-            return p.budgets.has_value() || p.sat_gain.has_value();
+            // 操作类：回复形态/预算微调（提示板槽位再分配限内滑动）+ 进程观测热调
+            return p.budgets.has_value() || p.sat_gain.has_value() || p.log_level.has_value() ||
+                   p.clear_mask != 0;
     }
     return false;
 }
@@ -65,6 +66,17 @@ Values apply(const Values& base, const Patch& p) {
     if (p.recall_topk.has_value()) v.recall_topk = *p.recall_topk;
     if (p.weights.has_value()) v.weights = *p.weights;
     if (p.budgets.has_value()) v.budgets = *p.budgets;
+    if (p.log_level.has_value()) v.log_level = *p.log_level;
+    // P03 "None 清除"：置位字段回退 platform 默认（显式撤销下层覆盖，后于覆盖执行）
+    const Values def{};
+    if (p.clear_mask & kFieldTauBase) v.tau_base = def.tau_base;
+    if (p.clear_mask & kFieldMaxDecisions) v.max_decisions = def.max_decisions;
+    if (p.clear_mask & kFieldHardCooldown) v.hard_cooldown = def.hard_cooldown;
+    if (p.clear_mask & kFieldSatGain) v.sat_gain = def.sat_gain;
+    if (p.clear_mask & kFieldRecallTopk) v.recall_topk = def.recall_topk;
+    if (p.clear_mask & kFieldWeights) v.weights = def.weights;
+    if (p.clear_mask & kFieldBudgets) v.budgets = def.budgets;
+    if (p.clear_mask & kFieldLogLevel) v.log_level = def.log_level;
     return v;
 }
 
@@ -75,6 +87,7 @@ Values clamp(const Values v, const Envelope& env) {
     out.hard_cooldown = std::clamp(out.hard_cooldown, 0u, env.cooldown_max);
     out.sat_gain = std::clamp(out.sat_gain, 0.0f, env.sat_gain_max);
     out.recall_topk = std::clamp(out.recall_topk, std::size_t{1}, env.recall_max);
+    out.log_level = std::min<uint8_t>(out.log_level, 5);   // trace..critical 界内（0=静默全关）
     for (std::size_t i = 0; i < kSlotCount; ++i) {
         float& b = out.budgets[i];
         b = std::clamp(b, 0.0f, env.budget_slot_max);
@@ -115,6 +128,7 @@ std::vector<std::byte> encode_values(const Values& v) {
     enc.u32(v.hard_cooldown);
     enc.u32(q4(v.sat_gain));
     enc.u32(static_cast<uint32_t>(v.recall_topk));
+    enc.u8(v.log_level);
     enc.u32(q4(v.weights.mention));
     enc.u32(q4(v.weights.topic));
     enc.u32(q4(v.weights.relation));
@@ -138,7 +152,9 @@ std::vector<std::byte> encode_patch(const Patch& p) {
     if (p.recall_topk.has_value()) mask |= 1u << 4;
     if (p.weights.has_value()) mask |= 1u << 5;
     if (p.budgets.has_value()) mask |= 1u << 6;
+    if (p.log_level.has_value()) mask |= kFieldLogLevel;
     enc.u16(mask);
+    enc.u16(p.clear_mask);
     if (p.tau_base.has_value()) enc.u32(q4(*p.tau_base));
     if (p.max_decisions.has_value()) enc.u32(*p.max_decisions);
     if (p.hard_cooldown.has_value()) enc.u32(*p.hard_cooldown);
@@ -157,6 +173,7 @@ std::vector<std::byte> encode_patch(const Patch& p) {
     if (p.budgets.has_value()) {
         for (const auto b : *p.budgets) enc.u32(q4(b));
     }
+    if (p.log_level.has_value()) enc.u8(*p.log_level);
     return std::move(enc).take();
 }
 
@@ -165,6 +182,7 @@ Patch decode_patch(const std::span<const std::byte> bytes) {
     codec::Decoder d(bytes);
     if (d.u8() != kFormat) return Patch{};
     const auto mask = d.u16();
+    p.clear_mask = d.u16();   // v2 起（P03）；v1 事件缺尾 → 0（兼容窗）
     if (mask & (1u << 0)) p.tau_base = unq4(d.u32());
     if (mask & (1u << 1)) p.max_decisions = d.u32();
     if (mask & (1u << 2)) p.hard_cooldown = d.u32();
@@ -187,7 +205,47 @@ Patch decode_patch(const std::span<const std::byte> bytes) {
         for (auto& x : b) x = unq4(d.u32());
         p.budgets = b;
     }
+    if (mask & (1u << 7)) p.log_level = d.u8();
     return d.ok() ? p : Patch{};
+}
+
+DumpView dump(const Envelope& env, const Values& baseline) {
+    DumpView out;
+    out.content_id = ContentId::from_bytes(sha256(encode_values(baseline)).bytes);
+    std::string t;
+    t += "# platform envelope\n";
+    t += "tau_floor=" + std::to_string(env.tau_floor) + "\n";
+    t += "k_max=" + std::to_string(env.k_max) + "\n";
+    t += "cooldown_max=" + std::to_string(env.cooldown_max) + "\n";
+    t += "sat_gain_max=" + std::to_string(env.sat_gain_max) + "\n";
+    t += "recall_max=" + std::to_string(env.recall_max) + "\n";
+    t += "budget_floor_identity=" + std::to_string(env.budget_floor_identity) + "\n";
+    t += "budget_floor_output=" + std::to_string(env.budget_floor_output) + "\n";
+    t += "budget_slot_max=" + std::to_string(env.budget_slot_max) + "\n";
+    t += "# baseline values\n";
+    t += "tau_base=" + std::to_string(baseline.tau_base) + "\n";
+    t += "max_decisions=" + std::to_string(baseline.max_decisions) + "\n";
+    t += "hard_cooldown=" + std::to_string(baseline.hard_cooldown) + "\n";
+    t += "sat_gain=" + std::to_string(baseline.sat_gain) + "\n";
+    t += "recall_topk=" + std::to_string(baseline.recall_topk) + "\n";
+    t += "log_level=" + std::to_string(baseline.log_level) + "\n";
+    t += "weights={";
+    t += std::to_string(baseline.weights.mention);
+    for (const auto w : {baseline.weights.topic, baseline.weights.relation,
+                         baseline.weights.reciprocity, baseline.weights.novelty,
+                         baseline.weights.urgency, baseline.weights.base_cost,
+                         baseline.weights.streak_k}) {
+        t += "," + std::to_string(w);
+    }
+    t += "}\n";
+    t += "budgets={";
+    for (std::size_t i = 0; i < kSlotCount; ++i) {
+        t += (i > 0 ? "," : "") + std::to_string(baseline.budgets[i]);
+    }
+    t += "}\n";
+    t += "content_id=" + out.content_id.str() + "\n";
+    out.text = std::move(t);
+    return out;
 }
 
 Effective platform_defaults() {

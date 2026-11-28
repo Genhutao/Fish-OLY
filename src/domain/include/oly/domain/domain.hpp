@@ -59,6 +59,16 @@ struct Member {
     uint64_t read_seq = 0;                   // 已读游标（02 §4）
 };
 
+// 消息投影条目（E2.1 消息单源，docs/14 §2）：seq/actor/text 的唯一驻留形态。
+// 感知缓冲、快照、REST/WS 外投影全部引用此处（不再各自拷贝）。
+struct Msg {
+    uint64_t seq = 0;
+    PrincipalId actor{};
+    std::string text;
+
+    friend bool operator==(const Msg&, const Msg&) = default;
+};
+
 struct Session {
     SessionId id;
     PrincipalId owner;                       // 创建者，可转让
@@ -66,7 +76,7 @@ struct Session {
     bool canon_lock = false;                 // 冻结人格类配置（08 §3）
     std::vector<Member> members;             // ≥ 2（I1）
     uint64_t head_seq = 0;                   // 会话流头（含 seq 0 = created）
-    std::vector<std::pair<uint64_t, std::string>> messages;   // 投影：seq → 文本
+    std::vector<Msg> messages;               // 投影（单源；director.injected 同构入列）
 
     Member* member(PrincipalId p) noexcept;
     const Member* member(PrincipalId p) const noexcept;

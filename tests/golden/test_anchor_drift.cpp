@@ -119,9 +119,8 @@ TEST_CASE("锚点漂移：20 人会话 30 拍无人值守不跑偏（M1 退出�
     for (std::size_t i = 0; i < kPersonas; ++i) {
         CAPTURE(i);
         std::vector<std::string> speeches;
-        for (const auto& [seq, text] : reg.session(sess)->messages) {
-            (void)seq;
-            if (text.find("【角色" + std::to_string(i) + "】") == 0) speeches.push_back(text);
+        for (const auto& m : reg.session(sess)->messages) {
+            if (m.text.find("【角色" + std::to_string(i) + "】") == 0) speeches.push_back(m.text);
         }
         REQUIRE(speeches.size() >= static_cast<std::size_t>(kTicks) - static_cast<std::size_t>(i) - 1);
         // 锚定率断言：正常角色 = 1.0（锚词恒在）；对照角色被度量识别

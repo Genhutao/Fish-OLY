@@ -104,9 +104,8 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.identity_ = deps.identity;
     rt.on_commit_ = deps.on_commit;
     rt.ticks_ = rec->ticks;
-    rt.perceived_ = std::move(rec->perceived);
     rt.perceived_seq_ = rec->head_seq - 1;   // 锚内消息已在窗口中，后续增量才属新到
-    for (const auto& cid : rec->command_ids) rt.seen_.insert(cid);
+    for (const auto& cid : rec->command_ids) rt.remember(cid);
 
     // 配置即内容（08 §1）：补丁依序回放 → 生效配置还原（确定性叙事完整）
     rt.session_values_ = config::Values{};
@@ -123,9 +122,21 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     return rt;
 }
 
+void SessionRuntime::remember(const CommandId id) {
+    if (id.is_nil() || seen_.contains(id)) return;
+    seen_.insert(id);
+    seen_order_.push_back(id);
+    // B11 无界治理：幂等窗口有界（kSeenCap）；窗口外的重投递视同新命令——
+    // 04 §5 恰一次判定的窗口语义（重放/恢复侧 command_ids 全量重建不受影响）
+    while (seen_order_.size() > kSeenCap) {
+        seen_.erase(seen_order_.front());
+        seen_order_.pop_front();
+    }
+}
+
 SessionRuntime::Enqueue SessionRuntime::enqueue(Command cmd) {
     if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
-    seen_.insert(cmd.id);
+    remember(cmd.id);
     return queue_.push(exec::LaneQueue<Command>::Lane::Interactive, std::move(cmd)) ==
                    exec::LaneQueue<Command>::Push::Ok
                ? Enqueue::Ok
@@ -134,7 +145,7 @@ SessionRuntime::Enqueue SessionRuntime::enqueue(Command cmd) {
 
 SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
     if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
-    seen_.insert(cmd.id);
+    remember(cmd.id);
     if (queue_.push(exec::LaneQueue<Command>::Lane::Background, std::move(cmd)) ==
         exec::LaneQueue<Command>::Push::BackgroundDropped) {
         OLY_LOG_WARN_RATE(42, 4, session, "session bgdrop sid={} total={}", id_.str(),
@@ -154,19 +165,21 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     ++ticks_;
     const auto* s = registry_->session(id_);
 
-        // 感知装配（06 §2：感知输入 = 事实事件与 tick）
+        // 感知装配（06 §2：感知输入 = 事实事件与 tick）。E2.1 单源：窗口直接
+        // 引用投影尾段（零拷贝驻留），新到 = 消费游标之上的尾部区间。
         TickContext ctx;
         ctx.tick = ticks_;
         ctx.now_ms = now_ms;
         ctx.stream_key = key(id_);
         ctx.registry = registry_;
         ctx.session = s;
-        if (!perceived_.empty()) {
-            const auto w = std::min<std::size_t>(kPerceiveWindow, perceived_.size());
-            ctx.window = std::span(perceived_).last(w);
-            std::size_t begin = 0;
-            while (begin < perceived_.size() && perceived_[begin].seq <= perceived_seq_) ++begin;
-            ctx.new_messages = std::span(perceived_).subspan(begin);
+        {
+            const auto& msgs = s->messages;
+            const auto w = std::min<std::size_t>(kPerceiveWindow, msgs.size());
+            ctx.window = std::span(msgs).last(w);
+            std::size_t begin = msgs.size();
+            while (begin > 0 && msgs[begin - 1].seq > perceived_seq_) --begin;
+            ctx.new_messages = std::span(msgs).subspan(begin);
         }
         perceived_seq_ = s->head_seq;   // 本拍感知消费至当前事实头
 
@@ -323,12 +336,8 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             emit_fact(events::EventKind::Fact, cmd, "message.appended", std::move(p).take());
             ++produced;
             if (s != nullptr) {
-                s->messages.emplace_back(s->head_seq - 1, cmd.text);   // 投影更新
+                s->messages.push_back(domain::Msg{s->head_seq - 1, cmd.actor, cmd.text});   // 投影更新（单源）
                 if (auto* m = s->member(cmd.actor); m != nullptr) m->read_seq = s->head_seq - 1;
-                // 感知缓冲（驱动窗口输入；非事实态，重放可重建）
-                perceived_.push_back(
-                    PerceivedMessage{s->head_seq - 1, cmd.actor, cmd.text});
-                if (perceived_.size() > kPerceiveWindow) perceived_.erase(perceived_.begin());
             }
             break;
         }
@@ -362,6 +371,12 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             }
             session_values_ = clamped;
             effective_ = config::finalize(session_values_);
+            // P03 热调通道：log_level 生效（进程全局，末写者胜；基线装载不改进程级）
+            if (effective_.values.log_level != applied_log_level_) {
+                applied_log_level_ = effective_.values.log_level;
+                log::set_level(static_cast<log::Level>(
+                    std::min<uint8_t>(applied_log_level_, 5)));
+            }
             OLY_LOG_DEBUG(config, "config accept content_id={} sid={}",
                           effective_.content_id.str(), id_.str());
             // 变更即命令事件：config.set 落会话流（载荷 = 补丁规范编码）→ 重放还原
@@ -416,9 +431,7 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             p.text(cmd.text);
             emit_fact(events::EventKind::Fact, cmd, "director.injected", std::move(p).take());
             if (auto* s2 = registry_->session(id_); s2 != nullptr) {
-                s2->messages.emplace_back(s2->head_seq - 1, cmd.text);
-                perceived_.push_back(PerceivedMessage{s2->head_seq - 1, cmd.actor, cmd.text});
-                if (perceived_.size() > kPerceiveWindow) perceived_.erase(perceived_.begin());
+                s2->messages.push_back(domain::Msg{s2->head_seq - 1, cmd.actor, cmd.text});
             }
             return 1;
         }
@@ -437,21 +450,17 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             for (const auto& e : kept.value()) max_tick = std::max(max_tick, e.tick);
             ticks_ = max_tick;
             superseded_from_ = target + 1;   // 有效时间线 = rolled_back 之后；seq 单调不复用
+            perceived_seq_ = target;         // 感知消费游标随时间线回拨（≤target 视同已消费）
             OLY_LOG_DEBUG(session, "session director op=rollback target={} sid={}", target,
                           id_.str());
-            // 投影重置：消息/感知仅保留 ≤ target（superseded 保留在日志中可审计可考古）
+            // 投影重置：消息仅保留 ≤ target（superseded 保留在日志中可审计可考古）
             const domain::Session* sk = registry_->session(id_);
             if (sk != nullptr) {
                 auto& msgs = registry_->session(id_)->messages;
                 msgs.erase(std::remove_if(msgs.begin(), msgs.end(),
-                                          [&](const auto& m) { return m.first > target; }),
+                                          [&](const domain::Msg& m) { return m.seq > target; }),
                            msgs.end());
             }
-            perceived_.erase(std::remove_if(perceived_.begin(), perceived_.end(),
-                                            [&](const PerceivedMessage& m) {
-                                                return m.seq > target;
-                                            }),
-                             perceived_.end());
             emit_fact(events::EventKind::Fact, cmd, "session.rolled_back", [&] {
                 codec::Encoder p;
                 p.u64(target);
@@ -467,7 +476,7 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             const bool exists = seq != 0 && seq < registry_->session(id_)->head_seq &&
                                 std::any_of(registry_->session(id_)->messages.begin(),
                                             registry_->session(id_)->messages.end(),
-                                            [&](const auto& m) { return m.first == seq; });
+                                            [&](const domain::Msg& m) { return m.seq == seq; });
             if (!exists) {
                 codec::Encoder p;
                 p.text("recall:seq-not-a-message");
@@ -476,12 +485,6 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             }
             recalled_.insert(seq);
             OLY_LOG_DEBUG(session, "session director op=recall seq={} sid={}", seq, id_.str());
-            // 感知窗口同步剔除（撤回后角色不再引用）
-            perceived_.erase(std::remove_if(perceived_.begin(), perceived_.end(),
-                                            [&](const PerceivedMessage& m) {
-                                                return m.seq == seq;
-                                            }),
-                             perceived_.end());
             emit_fact(events::EventKind::Fact, cmd, "message.recalled", [&] {
                 codec::Encoder p;
                 p.u64(seq);

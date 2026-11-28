@@ -40,6 +40,8 @@ namespace {
 
 constexpr std::size_t kReplayLimit = 10000;
 constexpr std::size_t kDefaultMessageLimit = 100;
+// REST 消息尾窗镜像容量（E2.2 派生缓存；深史走段存储 replay 兜底）
+constexpr std::size_t kMsgTailCap = 512;
 
 std::string id_str(const std::array<std::byte, 16>& b) { return encode_ulid(b); }
 
@@ -164,9 +166,45 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     }
 };
 
-// 命令状态（10 §4.10）：由事件流索引（幂等键同源，重放同一结果）
+// ── 事件 → 外投影唯一函数（E2.2，修 D3 双重漂移）──────────────────────
+// 订阅可见策略唯一声明处：publish 与 WS 重放共用同一张表（原 publish 全发、
+// 重放只发两类 = 漂移）。可见集 = 叙事面：created / appended / injected。
+bool stream_visible(const events::EventEnvelope& e) {
+    return e.type == "session.created" || e.type == "message.appended" ||
+           e.type == "director.injected";
+}
+
+bj::object event_to_json(const events::EventEnvelope& e, const std::string_view sid_str) {
+    bj::object f;
+    f["op"] = "event";
+    f["stream"] = "session:" + std::string(sid_str);
+    f["seq"] = e.seq;
+    f["tick"] = e.tick;
+    f["kind"] = kind_str(e.kind);
+    f["type"] = e.type;
+    f["actor"] = id_str(e.actor.bytes());
+    if (e.type == "message.appended" || e.type == "director.injected") {
+        codec::Decoder d(e.payload_bin);
+        if (e.type == "message.appended") {
+            /* actor */ (void)d.ulid();
+            f["text"] = d.text();
+        } else {
+            /* kind */ (void)d.text();   // injected：载荷 = kind + text
+            f["text"] = d.text();
+        }
+    }
+    return f;
+}
+
+// 命令状态（10 §4.10）：由事件流索引（幂等键同源，重放同一结果）。
+// E2.3 单写者：provisional 登记与事件推进全部落于 api io 线（net::post），
+// 天然串行（命令状态互斥清零，E2.3 静态检查随门禁）。B11：容量 + TTL 摊还清扫。
+constexpr std::size_t kCmdCap = 4096;
+constexpr std::size_t kCmdEventsCap = 16;
+constexpr uint64_t kCmdTtlMs = 3600'000;
 struct CmdStatus {
     std::string state = "accepted";   // provisional：受理即登记，事件到达后校准
+    uint64_t inserted_ms = 0;
     std::vector<std::pair<uint64_t, std::string>> events;
 };
 
@@ -191,9 +229,14 @@ struct Server::Impl {
     std::vector<std::shared_ptr<WsConn>> conns;
     mutable std::mutex acl_mu;
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> acl;
-    std::mutex cmd_mu;
+    // 命令状态索引 + 幂等键（E2.3：api io 线独占——record 经 net::post 入本线）
     std::unordered_map<std::string, CmdStatus> cmds;
+    std::deque<std::string> cmd_order_;                  // 插入序（FIFO 清扫）
     std::unordered_map<std::string, std::string> idem;   // Idempotency-Key → command_id
+    std::deque<std::string> idem_order_;
+    // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
+    // 深史/审计走段存储 replay）。api 线独占，无锁。
+    std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
 
     bool allowed(const domain::SessionId sid, const domain::PrincipalId who) const {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
@@ -201,22 +244,10 @@ struct Server::Impl {
         return it != acl.end() && it->second.contains(domain::ulid_key(who));
     }
 
-    // 事件外送（会话 loop 线程，05 §3 提交之后）+ 命令索引
+    // 事件外送（会话 loop 线程，05 §3 提交之后）：E2.2 统一可见策略 + 唯一 JSON 形态
     void publish(const events::EventEnvelope& e) {
-        bj::object f;
-        f["op"] = "event";
-        f["stream"] = "session:" + id_str(e.stream.id);
-        f["seq"] = e.seq;
-        f["tick"] = e.tick;
-        f["kind"] = kind_str(e.kind);
-        f["type"] = e.type;
-        f["actor"] = id_str(e.actor.bytes());
-        if (e.type == "message.appended") {
-            codec::Decoder d(e.payload_bin);
-            /* actor */ (void)d.ulid();
-            f["text"] = d.text();   // 对外投影（10 §6）；完整 schema 随 M1
-        }
-        const auto frame = bj::serialize(bj::value{std::move(f)});
+        if (!stream_visible(e)) return;
+        const auto frame = bj::serialize(bj::value{event_to_json(e, id_str(e.stream.id))});
 
         std::vector<std::shared_ptr<WsConn>> snapshot;
         {
@@ -239,12 +270,60 @@ struct Server::Impl {
         }
     }
 
+    // 命令索引 + 尾窗镜像登记：会话 loop 只 post（E2.3 单写者 = api io 线）
     void record(const events::EventEnvelope& e) {
         if (e.command.is_nil()) return;
-        const std::scoped_lock lk(cmd_mu);
+        net::post(io, [this, e] { record_on_api_(e); });
+    }
+
+    void record_on_api_(const events::EventEnvelope& e) {
         auto& st = cmds[id_str(e.command.bytes())];
+        if (st.inserted_ms == 0) {
+            st.inserted_ms = now_ms_();
+            cmd_order_.push_back(id_str(e.command.bytes()));
+        }
         st.events.emplace_back(e.seq, e.type);
+        if (st.events.size() > kCmdEventsCap) st.events.erase(st.events.begin());
         if (e.type == "cmd.denied") st.state = "denied";
+        sweep_cmds_();
+
+        // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended，撤回标记读时过滤）
+        if (e.type == "message.appended") {
+            codec::Decoder d(e.payload_bin);
+            const auto actor = d.ulid();
+            const auto text = d.text();
+            if (d.ok()) {
+                auto& tail = msg_tail_[domain::ulid_key(domain::SessionId::from_bytes(e.stream.id))];
+                tail.push_back(domain::Msg{e.seq, domain::PrincipalId::from_bytes(actor),
+                                           std::move(text)});
+                while (tail.size() > kMsgTailCap) tail.pop_front();
+            }
+        }
+    }
+
+    static uint64_t now_ms_() noexcept {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    }
+
+    // B11 摊还清扫：超容量先 TTL 后 FIFO（插入时机调用，均摊 O(1)）
+    void sweep_cmds_() {
+        if (cmds.size() <= kCmdCap && idem.size() <= kCmdCap) return;
+        const auto now = now_ms_();
+        std::erase_if(cmds, [&](const auto& kv) { return now - kv.second.inserted_ms > kCmdTtlMs; });
+        while (cmds.size() > kCmdCap) {
+            const auto it = cmds.find(cmd_order_.front());
+            cmd_order_.pop_front();
+            if (it != cmds.end()) cmds.erase(it);
+        }
+        while (idem.size() > kCmdCap) {
+            const auto it = idem.find(idem_order_.front());
+            idem_order_.pop_front();
+            if (it != idem.end()) idem.erase(it);
+        }
+        // 命令删除后命令序队列可能残留（provisional 先登记、清扫仅按需触发）
+        std::erase_if(cmd_order_, [&](const std::string& k) { return !cmds.contains(k); });
     }
 
     // 只读重放（REST 历史 / WS sync；与写端共享段文件）
@@ -376,8 +455,7 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
                 return err_res(400, "validation_failed", "text required");
             }
             const std::string idem_key{req["Idempotency-Key"]};
-            {
-                const std::scoped_lock lk(impl.cmd_mu);
+            if (!idem_key.empty()) {
                 if (const auto it = impl.idem.find(idem_key); it != impl.idem.end()) {
                     bj::object out{{"command_id", it->second}, {"replayed", true}};
                     return json_res(202, std::move(out));   // 幂等重放：同一结果
@@ -389,11 +467,16 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
             c.actor = *actor;
             c.action = session::CmdAction::SendMessage;
             c.text = bj::value_to<std::string>((*body)["text"]);
-            {
-                const std::scoped_lock lk(impl.cmd_mu);
-                if (!idem_key.empty()) impl.idem[idem_key] = id_str(cid.bytes());
-                impl.cmds[id_str(cid.bytes())].state = "accepted";
+            // provisional 登记（E2.3：api 线独占；事件推进经 net::post 同线串行）
+            if (!idem_key.empty()) {
+                impl.idem[idem_key] = id_str(cid.bytes());
+                impl.idem_order_.push_back(idem_key);
             }
+            auto& st = impl.cmds[id_str(cid.bytes())];
+            st.state = "accepted";
+            st.inserted_ms = impl.now_ms_();
+            impl.cmd_order_.push_back(id_str(cid.bytes()));
+            impl.sweep_cmds_();
             if (!host->post(*sid, std::move(c))) {
                 return err_res(429, "rate_limited", "session inbox full");
             }
@@ -401,24 +484,38 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
             return json_res(202, std::move(out));
         }
 
-        // GET /v1/sessions/{id}/messages?before_seq=&limit=（keyset）
+        // GET /v1/sessions/{id}/messages?before_seq=&limit=（E2.2：尾窗投影 O(limit)，
+        // 倒序收集；镜像缺失/深史走段存储 replay 兜底）
         if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "messages") {
-            const auto replay = impl.replay(*sid, 0, kReplayLimit);
-            if (!replay) return err_res(500, "server_overloaded", replay.error().message);
             const auto before = query_num(query, "before_seq", ~0ull);
             const auto limit = query_num(query, "limit", kDefaultMessageLimit);
             bj::array msgs;
-            for (const auto& e : replay.value()) {
-                if (e.type != "message.appended" || e.seq >= before) continue;
-                codec::Decoder d(e.payload_bin);
-                const auto actor_b = d.ulid();
-                const auto text = d.text();
-                if (!d.ok()) continue;
-                bj::object m{{"seq", e.seq},
-                             {"actor", id_str(actor_b)},
-                             {"text", text}};
-                msgs.emplace_back(std::move(m));
-                if (msgs.size() > limit) msgs.erase(msgs.begin());   // 取末尾 limit 条
+            const auto it = impl.msg_tail_.find(domain::ulid_key(*sid));
+            if (it != impl.msg_tail_.end()) {
+                const auto& tail = it->second;
+                for (auto rit = tail.rbegin(); rit != tail.rend(); ++rit) {
+                    if (rit->seq >= before) continue;
+                    bj::object m{{"seq", rit->seq},
+                                 {"actor", id_str(rit->actor.bytes())},
+                                 {"text", rit->text}};
+                    msgs.emplace_back(std::move(m));
+                    if (msgs.size() >= limit) break;
+                }
+            } else {
+                const auto replay = impl.replay(*sid, 0, kReplayLimit);
+                if (!replay) return err_res(500, "server_overloaded", replay.error().message);
+                for (const auto& e : replay.value()) {
+                    if (e.type != "message.appended" || e.seq >= before) continue;
+                    codec::Decoder d(e.payload_bin);
+                    const auto actor_b = d.ulid();
+                    const auto text = d.text();
+                    if (!d.ok()) continue;
+                    bj::object m{{"seq", e.seq},
+                                 {"actor", id_str(actor_b)},
+                                 {"text", text}};
+                    msgs.emplace_back(std::move(m));
+                    if (msgs.size() > limit) msgs.erase(msgs.begin());   // 取末尾 limit 条
+                }
             }
             bj::object out{{"messages", std::move(msgs)}};
             return json_res(200, std::move(out));
@@ -461,9 +558,12 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
             c.actor = *actor;
             c.action = session::CmdAction::AdvanceRead;
             c.read_seq = bj::value_to<uint64_t>((*body)["seq"]);
-            {
-                const std::scoped_lock lk(impl.cmd_mu);
-                impl.cmds[id_str(cid.bytes())].state = "accepted";
+            auto& st = impl.cmds[id_str(cid.bytes())];
+            st.state = "accepted";
+            if (st.inserted_ms == 0) {
+                st.inserted_ms = impl.now_ms_();
+                impl.cmd_order_.push_back(id_str(cid.bytes()));
+                impl.sweep_cmds_();
             }
             if (!host->post(*sid, std::move(c), true)) {
                 return err_res(429, "rate_limited", "session inbox full");
@@ -475,7 +575,6 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
 
     // GET /v1/commands/{command_id}（10 §4.10）
     if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "commands") {
-        const std::scoped_lock lk(impl.cmd_mu);
         const auto it = impl.cmds.find(seg[2]);
         if (it == impl.cmds.end()) {
             bj::object out{{"state", "unknown"}};
@@ -552,19 +651,9 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 uint64_t last = since;
                 if (replay) {
                     for (const auto& e : replay.value()) {
-                        if (e.type == "message.appended" || e.type == "session.created") {
-                            bj::object f{{"op", "event"},
-                                         {"stream", str},
-                                         {"seq", e.seq},
-                                         {"tick", e.tick},
-                                         {"type", e.type},
-                                         {"actor", id_str(e.actor.bytes())}};
-                            if (e.type == "message.appended") {
-                                codec::Decoder d(e.payload_bin);
-                                /* actor */ (void)d.ulid();
-                                f["text"] = d.text();
-                            }
-                            conn->post_text(bj::serialize(bj::value{std::move(f)}));
+                        if (stream_visible(e)) {   // E2.2：与 publish 同一策略 + 同一 JSON 形态
+                            conn->post_text(
+                                bj::serialize(bj::value{event_to_json(e, str.substr(8))}));
                         }
                         last = e.seq;
                     }

@@ -26,13 +26,15 @@
 namespace oly::session {
 
 struct DeliberationConfig {
-    AttentionWeights weights{};        // 特征权重（08 配置面覆盖点）
-    ScoreConfig score{};               // 阈值/冷却/K
+    // 构造期默认运行面（effective 缺席时的兜底；E2.4 单源：驱动不回写本结构，
+    // 每拍在栈上组装 view——effective 指针覆盖同名参数，热生效 = 直读）
+    AttentionWeights weights{};
+    ScoreConfig score{};
     uint32_t context_tokens = 4096;    // 提示板预算基准（模型上下文 × 预留系数在板内处理）
     std::size_t window_size = 8;       // Recent 槽取最近 N 条
     const memory::Store* memory = nullptr;   // 长期召回源（空 = Memory 槽缺席）
     std::size_t recall_limit = 4;      // Memory 槽召回上限（06 §3.0 超预算按分截）
-    const config::Effective* effective = nullptr;   // 生效配置（08 §1：每拍同步，热生效）
+    const config::Effective* effective = nullptr;   // 生效配置直读指针（08 §1；注入面）
     // ── 饱和度反馈闭环（07 §4：自治频率是控制变量，不是静态参数）────
     quota::Ledger* quota_ledger = nullptr;   // 配额册（空 = 旁路；硬墙在网关）
     ContentId world_ref{};                   // 世界内容键（世界预算第二维度，09 §2）
@@ -67,7 +69,7 @@ public:
     const std::optional<DecisionTrace>& last_trace() const noexcept { return last_trace_; }
 
 private:
-    TickOutcome degrade();   // 网关失败/拒绝 → 储备 → 沉默
+    TickOutcome degrade(const DeliberationConfig& face);   // 网关失败/拒绝 → 储备 → 沉默
 
     domain::PrincipalId persona_;
     gateway::Gateway& gw_;

@@ -48,13 +48,27 @@ struct Values {
     uint32_t hard_cooldown = 2;
     float sat_gain = 0.5f;                 // 饱和度→τ 增益（07 §4）
     std::size_t recall_topk = 4;           // Memory 槽召回上限
+    uint8_t log_level = 2;                 // 进程日志级别（P03 热调通道；平台全局，末写者胜）
     Weights weights{};
     std::array<float, kSlotCount> budgets{0.12f, 0.13f, 0.08f, 0.25f, 0.22f, 0.08f, 0.12f};
 
     friend bool operator==(const Values&, const Values&) = default;
 };
 
-// 增量补丁（变更即命令事件的载荷形态；每项独立可选）
+// patch 字段位（P03 白名单的枚举形态：白名单 = 本枚举全集 × 层级裁决表）
+enum PatchField : uint16_t {
+    kFieldTauBase = 1u << 0,
+    kFieldMaxDecisions = 1u << 1,
+    kFieldHardCooldown = 1u << 2,
+    kFieldSatGain = 1u << 3,
+    kFieldRecallTopk = 1u << 4,
+    kFieldWeights = 1u << 5,
+    kFieldBudgets = 1u << 6,
+    kFieldLogLevel = 1u << 7,
+};
+
+// 增量补丁（变更即命令事件的载荷形态；每项独立可选）。
+// clear_mask（P03 "None 清除"）：置位字段回退 platform 默认值——显式撤销下层覆盖。
 struct Patch {
     std::optional<float> tau_base;
     std::optional<uint32_t> max_decisions;
@@ -63,6 +77,8 @@ struct Patch {
     std::optional<std::size_t> recall_topk;
     std::optional<Weights> weights;
     std::optional<std::array<float, kSlotCount>> budgets;
+    std::optional<uint8_t> log_level;
+    uint16_t clear_mask = 0;               // PatchField 位集（None 清除）
 
     [[nodiscard]] bool empty() const noexcept;
     friend bool operator==(const Patch&, const Patch&) = default;
@@ -126,5 +142,13 @@ struct Layer {
 
 // 由已解析值构造生效配置（钳制 + 内容寻址）——runtime 会话层生效配置的构造通路
 [[nodiscard]] Effective finalize(Values v);
+
+// dump 视图（P03）：平台包络 + 基线值 + ContentId 的键值文本（oly dump-config 输出；
+// content_id 与 decision.recorded 归因同源——同 id 同行为的一致性锚）。
+struct DumpView {
+    std::string text;
+    ContentId content_id;
+};
+[[nodiscard]] DumpView dump(const Envelope& env, const Values& baseline);
 
 }   // namespace oly::config

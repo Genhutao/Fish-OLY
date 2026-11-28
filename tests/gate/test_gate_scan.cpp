@@ -46,6 +46,22 @@ struct Fixture {
 
 }   // namespace
 
+TEST_CASE("E2.3 静态检查：命令状态互斥引用清零", "[gate][cmd-index]") {
+    // E2.3 验收可检形态：命令状态索引单写者（api io 线）后，互斥令牌不得再现。
+    int hits = 0;
+    for (const auto& e : fs::recursive_directory_iterator(src_root())) {
+        if (!e.is_regular_file()) continue;
+        const auto ext = e.path().extension().string();
+        if (ext != ".hpp" && ext != ".cpp") continue;
+        std::ifstream f(e.path());
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.find("cmd_mu") != std::string::npos) ++hits;
+        }
+    }
+    REQUIRE(hits == 0);
+}
+
 TEST_CASE("E4 硬禁令：现仓自扫全豁免（登记制零漏网）", "[gate][self-scan]") {
     // 相对化到 "src/..."：与白名单登记路径同构（剥仓库根前缀）
     const auto hits =

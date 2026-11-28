@@ -11,8 +11,12 @@
 #include <oly/session/session_runtime.hpp>
 #include <oly/session/snapshot.hpp>
 
+#include <oly/codec/codec.hpp>
+#include <oly/core/hash.hpp>
+
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -78,7 +82,7 @@ TEST_CASE("黄金场景：快照 + 启动重放（重启不丢世界）", "[gold
     user_cmd.text = "（用户插话）两位继续。";
 
     // ── 阶段 A：创建 → 12 拍 → 快照 → 再 4 拍 ───────────────────────
-    std::vector<std::pair<uint64_t, std::string>> phase_a_messages;
+    std::vector<domain::Msg> phase_a_messages;
     {
         domain::DomainRegistry reg;
         build_world(reg);
@@ -129,7 +133,7 @@ TEST_CASE("黄金场景：快照 + 启动重放（重启不丢世界）", "[gold
     }   // store/runtime 释放（文件锁）
 
     // ── 阶段 B：recover（快照 + 补缺口）→ 幂等集 → 续演至 30 拍 ──────
-    std::vector<std::pair<uint64_t, std::string>> phase_b_messages;
+    std::vector<domain::Msg> phase_b_messages;
     {
         domain::DomainRegistry reg;
         build_world(reg);
@@ -225,4 +229,58 @@ TEST_CASE("黄金场景：快照 + 启动重放（重启不丢世界）", "[gold
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+// ── P20 版本治理（M2-1 Gate B 形态首验）：v1 快照经相邻 upcaster 读入等价 ──
+TEST_CASE("快照 v1 upcaster：旧格式读入等价（actor=nil，投影/锚不受影响）",
+          "[golden][snapshot][p20]") {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() /
+                     ("oly-snap-v1-" + UlidFactory{}.next().str());
+    fs::create_directories(dir);
+
+    // 手工编码 v1 帧：magic + ver=1 + body{seq,ticks,count,(seq,text)*} + sha256
+    codec::Encoder body;
+    body.u64(7);          // seq 锚
+    body.u64(12);         // ticks
+    body.u32(2);          // 消息数
+    body.u64(1);
+    body.text("（v1）月下之约。");
+    body.u64(3);
+    body.text("【千鹤】锚点未忘。");
+    const auto body_bytes = std::move(body).take();
+    const auto hash = sha256(body_bytes);
+
+    codec::Encoder frame;
+    const char kMagic[8] = {'O', 'L', 'Y', 'S', 'N', 'A', 'P', '1'};
+    frame.raw({reinterpret_cast<const std::byte*>(kMagic), 8});
+    frame.u16(1);   // v1
+    frame.u32(static_cast<uint32_t>(body_bytes.size()));
+    frame.content(hash.bytes);
+    auto bytes = std::move(frame).take();
+    bytes.insert(bytes.end(), body_bytes.begin(), body_bytes.end());
+
+    const auto path = dir / "snap-0000000000000007.bin";
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+
+    const auto loaded = session::load_latest_snapshot(dir);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->has_value());
+    const auto& s = loaded->value();
+    REQUIRE(s.seq == 7);
+    REQUIRE(s.ticks == 12);
+    REQUIRE(s.messages.size() == 2);
+    REQUIRE(s.messages[0].seq == 1);
+    REQUIRE(s.messages[0].text == "（v1）月下之约。");
+    REQUIRE(s.messages[1].seq == 3);
+    REQUIRE(s.messages[1].text == "【千鹤】锚点未忘。");
+    REQUIRE(s.messages[0].actor.is_nil());   // upcaster：v1 无 actor → nil（不回感知窗）
+    REQUIRE(s.body_hash == ContentId::from_bytes(hash.bytes));
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }

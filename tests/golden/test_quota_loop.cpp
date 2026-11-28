@@ -67,8 +67,8 @@ session::DeliberationConfig mention_only() {
 }
 
 struct TickInput {
-    std::vector<session::PerceivedMessage> win;
-    std::vector<session::PerceivedMessage> tail;
+    std::vector<domain::Msg> win;
+    std::vector<domain::Msg> tail;
 };
 
 TickInput callout(const std::string& text) {

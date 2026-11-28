@@ -189,8 +189,8 @@ TEST_CASE("决策降级阶梯：网关失败 → 语气储备 ×5 → 沉默事�
                                        {"储备1。", "储备2。", "储备3。", "储备4。", "储备5。"},
                                        mention_only());
 
-    std::vector<session::PerceivedMessage> buf;
-    const session::PerceivedMessage callout{1, pid_of(kRoot), "苍月千鹤，你在吗？"};
+    std::vector<domain::Msg> buf;
+    const domain::Msg callout{1, pid_of(kRoot), "苍月千鹤，你在吗？"};
     buf.push_back(callout);
 
     for (int t = 1; t <= 5; ++t) {

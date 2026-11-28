@@ -15,22 +15,16 @@
 
 namespace oly::session {
 
-// 感知缓冲条目：来自事实投影的最近消息（非事实态，重放可重建）
-struct PerceivedMessage {
-    uint64_t seq = 0;
-    domain::PrincipalId actor;
-    std::string text;
-};
-
-// 一拍的感知输入（06 §2：感知 = 事实事件与 tick；瞬态信令不入流、不参与打分）
+// 一拍的感知输入（06 §2：感知 = 事实事件与 tick；瞬态信令不入流、不参与打分）。
+// 窗口直接引用领域投影（E2.1 单源：感知缓冲已退化为投影上的索引区间，无拷贝驻留）。
 struct TickContext {
     uint64_t tick = 0;
     uint64_t now_ms = 0;             // 墙钟位（拍泵注入；配额桶/熔断时钟的确定性来源）
     uint64_t stream_key = 0;
     domain::DomainRegistry* registry = nullptr;   // 领域引用（卡片头/属主查询）
     const domain::Session* session = nullptr;
-    std::span<const PerceivedMessage> window;        // 最近窗口（供 Recent/novelty）
-    std::span<const PerceivedMessage> new_messages;  // 上一拍以来的尾部（供 mention/topic/urgency）
+    std::span<const domain::Msg> window;        // 最近窗口（供 Recent/novelty）
+    std::span<const domain::Msg> new_messages;  // 上一拍以来的尾部（供 mention/topic/urgency）
 };
 
 struct TickOutcome {

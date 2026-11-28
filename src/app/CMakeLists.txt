@@ -9,7 +9,7 @@ target_link_libraries(oly_app INTERFACE Oly::log oly_warnings)
 add_executable(oly src/main.cpp)
 target_compile_features(oly PRIVATE cxx_std_20)
 target_compile_definitions(oly PRIVATE OLY_VERSION_STRING="${PROJECT_VERSION}")
-target_link_libraries(oly PRIVATE Oly::core Oly::warnings)
+target_link_libraries(oly PRIVATE Oly::core Oly::config Oly::warnings)
 
 # oly-server：REST + WS 入口（api 模块就绪时启用；Boost::json 由 vcpkg 提供）
 find_package(Boost CONFIG QUIET COMPONENTS json)

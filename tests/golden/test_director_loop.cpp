@@ -109,9 +109,8 @@ TEST_CASE("导演/撤回 e2e：pause/step/resume + inject + recall + rollback", 
 
     const auto speech_count = [&] {
         std::size_t n = 0;
-        for (const auto& [seq, text] : reg.session(sid_of(kSess))->messages) {
-            (void)seq;
-            if (text.rfind("【千鹤】", 0) == 0) ++n;
+        for (const auto& m : reg.session(sid_of(kSess))->messages) {
+            if (m.text.rfind("【千鹤】", 0) == 0) ++n;
         }
         return n;
     };
@@ -159,8 +158,8 @@ TEST_CASE("导演/撤回 e2e：pause/step/resume + inject + recall + rollback", 
     (void)rt->drain(64);
     {
         bool injected_visible = false;
-        for (const auto& [seq, text] : reg.session(sid_of(kSess))->messages) {
-            if (text.find("夜幕落下") != std::string::npos) injected_visible = true;
+        for (const auto& m : reg.session(sid_of(kSess))->messages) {
+            if (m.text.find("夜幕落下") != std::string::npos) injected_visible = true;
         }
         REQUIRE(injected_visible);
         const auto all = store->read_range(0, 10000);
@@ -172,7 +171,7 @@ TEST_CASE("导演/撤回 e2e：pause/step/resume + inject + recall + rollback", 
     {
         const auto& msgs = reg.session(sid_of(kSess))->messages;
         REQUIRE(msgs.size() >= 2);
-        const auto recall_seq = msgs.front().first;   // 第一条用户消息
+        const auto recall_seq = msgs.front().seq;   // 第一条用户消息
         REQUIRE(rt->enqueue(director(session::CmdAction::RecallMessage, pid_of(kRoot), {}, recall_seq)) ==
                 session::SessionRuntime::Enqueue::Ok);
         (void)rt->drain(64);
@@ -196,16 +195,16 @@ TEST_CASE("导演/撤回 e2e：pause/step/resume + inject + recall + rollback", 
     {
         REQUIRE(rt->superseded_from() == kTarget + 1);   // 有效时间线 = rolled_back 之后
         const auto& msgs = reg.session(sid_of(kSess))->messages;
-        for (const auto& [seq, text] : msgs) REQUIRE(seq <= kTarget);   // 投影回退
-        const uint64_t last_retained = msgs.back().first;
+        for (const auto& m : msgs) REQUIRE(m.seq <= kTarget);   // 投影回退
+        const uint64_t last_retained = msgs.back().seq;
         // 新事件继续追加，seq 单调不复用
         REQUIRE(rt->enqueue(user_say("（回滚后）新的开始。")) ==
                 session::SessionRuntime::Enqueue::Ok);
         (void)rt->drain(64);
         const auto& after = reg.session(sid_of(kSess))->messages;   // 同一投影（引用）
         REQUIRE(after.size() == msgs.size());
-        REQUIRE(after.back().first > last_retained);   // seq 单调不复用（≥ 头部续接）
-        REQUIRE(after.back().first >= rt->superseded_from());
+        REQUIRE(after.back().seq > last_retained);   // seq 单调不复用（≥ 头部续接）
+        REQUIRE(after.back().seq >= rt->superseded_from());
 
         const auto all = store->read_range(0, 10000);
         REQUIRE(all.has_value());
@@ -213,7 +212,7 @@ TEST_CASE("导演/撤回 e2e：pause/step/resume + inject + recall + rollback", 
         // superseded 区间事件保留在日志中（append-only 纪律，可审计可考古）
         bool superseded_kept = false;
         for (const auto& e : all.value()) {
-            if (e.seq >= kTarget + 1 && e.seq < after.back().first) superseded_kept = true;
+            if (e.seq >= kTarget + 1 && e.seq < after.back().seq) superseded_kept = true;
         }
         REQUIRE(superseded_kept);
     }
@@ -225,9 +224,9 @@ TEST_CASE("导演/撤回 e2e：pause/step/resume + inject + recall + rollback", 
         auto rt2 = session::SessionRuntime::recover(sid_of(kSess), deps2, 100000);
         REQUIRE(rt2.has_value());
         REQUIRE(rt2->superseded_from() == kTarget + 1);
-        for (const auto& [seq, text] : reg.session(sid_of(kSess))->messages) {
-            REQUIRE((seq <= kTarget || text == "（回滚后）新的开始。" ||
-                     text.find("夜幕落下") != std::string::npos));
+        for (const auto& m : reg.session(sid_of(kSess))->messages) {
+            REQUIRE((m.seq <= kTarget || m.text == "（回滚后）新的开始。" ||
+                     m.text.find("夜幕落下") != std::string::npos));
         }
         const auto& live = reg.session(sid_of(kSess))->messages;
         REQUIRE(rt2->session().messages.size() == live.size());

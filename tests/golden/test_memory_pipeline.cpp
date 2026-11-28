@@ -189,10 +189,10 @@ TEST_CASE("记忆管线 e2e：会话流 → 归纳 → 覆盖 → 重建 → 决
         session::DeliberationDriver driver(pid_of(kAlice), gw, {}, mention_only(&st));
         const std::string first_text{msgs.front().text};
         const std::string last_text = "苍月千鹤，还记得锚点之约吗？";
-        std::vector<session::PerceivedMessage> win;
+        std::vector<domain::Msg> win;
         win.push_back({msgs.front().seq, pid_of(kRoot), first_text});
         win.push_back({msgs.back().seq, pid_of(kRoot), last_text});
-        std::vector<session::PerceivedMessage> tail{win.back()};
+        std::vector<domain::Msg> tail{win.back()};
 
         session::TickContext ctx;
         ctx.tick = 1;

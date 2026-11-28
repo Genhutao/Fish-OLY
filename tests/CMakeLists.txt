@@ -11,6 +11,7 @@ add_executable(oly_tests
     unit/test_lane_queue.cpp
     unit/test_loop_pool.cpp
     unit/test_session_router.cpp
+    unit/test_single_source.cpp
     unit/test_scoring.cpp
     unit/test_prompt_board.cpp
     unit/test_gateway.cpp

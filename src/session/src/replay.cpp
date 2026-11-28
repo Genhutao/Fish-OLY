@@ -10,15 +10,15 @@
 
 namespace oly::session {
 
-// 注：快照只含 (seq,text) 投影，不含 actor —— 锚前消息不回感知窗口（Recent 变薄），
-// 属 M0 已知简化；M1 快照体加入 actor（或感知缓冲独立成态）后消除。
+// 快照 v2 起 actor 随投影驻留（E2.1 单源）；v1 快照经 upcaster 读入（actor=nil，
+// 不回感知窗口的 M0 简化仅对 v1 锚前消息残留，兼容窗内自然消亡）。
 Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<SnapshotData> snap) {
     log::trace::Span span{"recover"};
     Recovered r;
     uint64_t from = 0;
     if (snap.has_value()) {
         from = snap->seq + 1;
-        r.messages = snap->messages;
+        r.messages = std::move(snap->messages);
         r.ticks = snap->ticks;
     }
 
@@ -35,10 +35,8 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
             const auto actor = d.ulid();
             auto text = d.text();
             if (!d.ok()) return unexpected(err("session:corrupt", "bad message.appended payload"));
-            const auto seq = e.seq;
-            r.messages.emplace_back(seq, text);
-            r.perceived.push_back(PerceivedMessage{seq, domain::PrincipalId::from_bytes(actor),
-                                                   r.messages.back().second});
+            r.messages.push_back(domain::Msg{e.seq, domain::PrincipalId::from_bytes(actor),
+                                             std::move(text)});
         }
         if (e.type == "config.set") {
             // 配置即内容（08 §1）：补丁事件依序折叠 → 重放自动还原历史配置；
@@ -51,8 +49,7 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
             (void)d.text();   // kind（narration/ambient）
             const auto text = d.text();
             if (d.ok()) {
-                r.messages.emplace_back(e.seq, text);
-                r.perceived.push_back(PerceivedMessage{e.seq, domain::PrincipalId::from_bytes(e.actor.bytes()), text});
+                r.messages.push_back(domain::Msg{e.seq, e.actor, std::move(text)});
             }
         }
         if (e.type == "message.recalled") {
@@ -70,18 +67,12 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
             codec::Decoder d(e.payload_bin);
             const auto target = d.u64();
             r.superseded_from = d.u64();
-            const auto cut_pair = [&](auto& vec) {   // messages: (seq, text)
+            const auto cut_pair = [&](auto& vec) {   // messages: Msg.seq
                 vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                         [&](const auto& m) { return m.first > target; }),
-                          vec.end());
-            };
-            const auto cut_pm = [&](auto& vec) {     // perceived: PerceivedMessage.seq
-                vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                         [&](const auto& m) { return m.seq > target; }),
+                                         [&](const domain::Msg& m) { return m.seq > target; }),
                           vec.end());
             };
             cut_pair(r.messages);
-            cut_pm(r.perceived);
             r.config_patches.erase(std::remove_if(r.config_patches.begin(),
                                                   r.config_patches.end(),
                                                   [&](const auto& cp) {

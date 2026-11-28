@@ -45,7 +45,7 @@ DeliberationDriver::DeliberationDriver(const domain::PrincipalId persona, gatewa
                                        std::vector<std::string> reserve, const DeliberationConfig cfg)
     : persona_(persona), gw_(gw), reserve_(std::move(reserve)), cfg_(cfg) {}
 
-TickOutcome DeliberationDriver::degrade() {
+TickOutcome DeliberationDriver::degrade(const DeliberationConfig& face) {
     TickOutcome oc;
     // 第一级：语气储备（06 §3.2）——角色依然"在说话"，fallback 标记入事件
     if (reserve_idx_ < reserve_.size()) {
@@ -55,7 +55,7 @@ TickOutcome DeliberationDriver::degrade() {
         oc.text = reserve_[reserve_idx_++];
         energy_ = std::max(0.0f, energy_ - 0.2f);
         streak_ += 1.0f;
-        cooldown_ = cfg_.score.hard_cooldown;
+        cooldown_ = face.score.hard_cooldown;
         return oc;
     }
     // 第二级：沉默事件（分数已有；06 §2.4）
@@ -66,15 +66,17 @@ TickOutcome DeliberationDriver::degrade() {
 TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
     TickOutcome oc;
 
-    // ── 配置热生效（08 §1）：每拍从生效配置同步运行面参数 ──────────
+    // ── 运行面（E2.4 单源）：栈上 view = 构造默认 ⊕ 生效配置直读；cfg_ 不回写 ──
+    DeliberationConfig face = cfg_;
+    face.score.activity_ema = activity_ema_;
     if (cfg_.effective != nullptr) {
         const auto& v = cfg_.effective->values;
-        cfg_.score.tau_base = v.tau_base;
-        cfg_.score.max_decisions = v.max_decisions;
-        cfg_.score.hard_cooldown = v.hard_cooldown;
-        cfg_.sat_gain = v.sat_gain;
-        cfg_.recall_limit = v.recall_topk;
-        cfg_.weights = session::AttentionWeights{
+        face.score.tau_base = v.tau_base;
+        face.score.max_decisions = v.max_decisions;
+        face.score.hard_cooldown = v.hard_cooldown;
+        face.sat_gain = v.sat_gain;
+        face.recall_limit = v.recall_topk;
+        face.weights = session::AttentionWeights{
             v.weights.mention, v.weights.topic, v.weights.relation, v.weights.reciprocity,
             v.weights.novelty, v.weights.urgency, v.weights.base_cost, v.weights.streak_k};
         oc.config_id = cfg_.effective->content_id;   // 08 §1：行为归因到参数值
@@ -85,16 +87,15 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
     // ── 每拍状态推进（疲惫恢复 / 冷却衰减）────────────────────────
     energy_ = std::min(1.0f, energy_ + 0.05f);
     if (cooldown_ > 0) --cooldown_;
-    cfg_.score.activity_ema = activity_ema_;
     // 饱和度反馈闭环（07 §4）：s = max(网关队列水位, 配额水位)；s ↑ → τ_speak 上调
     // → 角色自然"安静"——世界预算将尽时群体性"今日话少"，而不是报错
     float sat = gw_.saturation();
-    if (cfg_.quota_ledger != nullptr) {
-        sat = std::max(sat, cfg_.quota_ledger->world_pressure(ctx.now_ms, persona_.key(),
-                                                              cfg_.world_ref.key()));
+    if (face.quota_ledger != nullptr) {
+        sat = std::max(sat, face.quota_ledger->world_pressure(ctx.now_ms, persona_.key(),
+                                                              face.world_ref.key()));
     }
     sat = std::clamp(sat, 0.0f, 1.0f);
-    oc.tau = speak_threshold(cfg_.score) + cfg_.sat_gain * sat;
+    oc.tau = speak_threshold(face.score) + face.sat_gain * sat;
 
     // ── 感知特征（M0 派生；换型点：M1 反思管线的 presence/affinity）──
     float mention = 0.0f, urgency = 0.1f;
@@ -135,7 +136,7 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
     }
 
     // ── 估分（单候选自评，index=0；M1 会话层 O(M) 批打分见 scoring.hpp）──
-    const float att = attention_of(cfg_.weights, cfg_.score, ctx.stream_key, ctx.tick, 0, mention,
+    const float att = attention_of(face.weights, face.score, ctx.stream_key, ctx.tick, 0, mention,
                                    static_cast<float>(topic), kRelation, kReciprocity,
                                    static_cast<float>(novelty), urgency, energy_, streak_);
     oc.attention = att;
@@ -153,7 +154,7 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
         for (const auto& msg :
              ctx.window | std::views::drop(std::max<std::ptrdiff_t>(
                               0, static_cast<std::ptrdiff_t>(ctx.window.size()) -
-                                     static_cast<std::ptrdiff_t>(cfg_.window_size)))) {
+                                     static_cast<std::ptrdiff_t>(face.window_size)))) {
             in.recent.push_back(msg.text);
         }
         in.output = "以「" + std::string{name.empty() ? "角色" : name} +
@@ -162,16 +163,16 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
         // ── Memory 槽（06 §3.0 ← 02 §5.3 召回规则）：长期册无锁召回 ────
         //   scope=(本角色, 在座主体) 分册；query = 最新感知文本；at_seq = 最新感知位点
         //   （valid 时效）；写端独立单写者（归纳/审阅），读端 atomic 快照。
-        if (cfg_.memory != nullptr && ctx.session != nullptr && !ctx.window.empty()) {
+        if (face.memory != nullptr && ctx.session != nullptr && !ctx.window.empty()) {
             std::vector<domain::PrincipalId> members;
             members.reserve(ctx.session->members.size());
             for (const auto& m : ctx.session->members) members.push_back(m.principal);
-            const auto view = cfg_.memory->view();
-            if (view != nullptr && !members.empty()) {
+            const auto mem_view = face.memory->view();
+            if (mem_view != nullptr && !members.empty()) {
                 const auto& query = ctx.new_messages.empty() ? ctx.window.back().text
                                                              : ctx.new_messages.back().text;
                 std::vector<memory::Recalled> hits;
-                view->recall(persona_, members, query, ctx.window.back().seq, cfg_.recall_limit,
+                mem_view->recall(persona_, members, query, ctx.window.back().seq, face.recall_limit,
                              hits);
                 for (auto& h : hits) {
                     in.memory.emplace_back(static_cast<float>(h.importance), std::move(h.content));
@@ -181,7 +182,7 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
             }
         }
 
-        const auto board = assemble_board(cfg_.context_tokens, in);
+        const auto board = assemble_board(face.context_tokens, in);
         last_manifest_ = board.manifest;   // board_manifest（06 §3.0 可解释性）
         gateway::CompletionRequest req;
         req.priority = gateway::Priority::P2_Ambient;   // 自治发言：环境档（07 §2）
@@ -192,7 +193,7 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
         // 记账三面（07 §7）：角色消费永远归账到人（09 §6）+ 世界预算键
         req.actor = persona_;
         req.on_behalf_of = ctx.session != nullptr ? ctx.session->owner : domain::PrincipalId{};
-        req.world_ref = cfg_.world_ref;
+        req.world_ref = face.world_ref;
         if (const auto ref = gw_.submit(std::move(req), ctx.now_ms); ref != 0) {
             auto rep = gw_.pump(ctx.now_ms);
             if (rep && rep->ok) {
@@ -203,11 +204,11 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
                 oc.tokens_out = rep->tokens_out;
             }
         }
-        if (!oc.speak) return degrade();   // 超时/失败/拒绝 → 阶梯
+        if (!oc.speak) return degrade(face);   // 超时/失败/拒绝 → 阶梯
 
         energy_ = std::max(0.0f, energy_ - 0.2f);
         streak_ += 1.0f;
-        cooldown_ = cfg_.score.hard_cooldown;
+        cooldown_ = face.score.hard_cooldown;
     } else {
         // ── 沉默估分（06 §2.4）：被@沉默必记；borderline 采样 ───────
         const float scores[1] = {att};

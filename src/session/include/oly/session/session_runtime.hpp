@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -53,8 +54,11 @@ struct Command {
     std::string director_kind;             // DirectorInject：narration | ambient（scene_event M2）
 };
 
-// 感知缓冲窗口上限（非事实态，重放可重建；超限从头淘汰）
+// 感知窗口上限（投影尾段引用；E2.1 单源后无独立感知驻留）
 constexpr std::size_t kPerceiveWindow = 64;
+// 幂等窗口容量（B11 无界治理）：恰一次判定窗口有界；窗口外重投递视同新命令。
+// 重放/恢复侧 command_ids 全量重建不受此界影响（事件侧来源独立）。
+constexpr std::size_t kSeenCap = 8192;
 
 // 自治驱动句柄表：角色 → 驱动（每拍依次询问）
 using AutonomyTable = std::vector<std::pair<domain::PrincipalId, std::unique_ptr<AutonomyDriver>>>;
@@ -139,6 +143,7 @@ private:
     Result<uint64_t> admit_and_apply(const Command& cmd, exec::LaneQueue<Command>::Lane lane);
     void emit_fact(events::EventKind kind, const Command& cmd, std::string type,
                    std::vector<std::byte> payload);
+    void remember(const CommandId id);   // 幂等登记（B11：容量窗 FIFO 淘汰）
 
     domain::SessionId id_;
     domain::DomainRegistry* registry_ = nullptr;
@@ -148,15 +153,16 @@ private:
     uint64_t ticks_ = 0;
     exec::LaneQueue<Command> queue_{256, 1024};
     AutonomyTable drivers_;
-    std::unordered_set<CommandId> seen_;   // 幂等集（04 §5 恰一次准入；恢复自事件重建）
+    std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
+    std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
     std::vector<events::EventEnvelope> pending_facts_;
-    std::vector<PerceivedMessage> perceived_;   // 感知缓冲（最近 kPerceiveWindow 条）
     uint64_t perceived_seq_ = 0;                // 上一拍感知游标（新到消息的分界）
     std::filesystem::path snap_dir_;
     std::shared_ptr<const domain::IdentitySnapshot> identity_;   // 身份快照（无锁权限源）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
     config::Values session_values_{};    // 会话层解析值（config.set 依序应用；重放还原）
     config::Effective effective_{};      // 生效配置（含包络钳制 + 内容寻址 id）
+    uint8_t applied_log_level_ = 255;    // P03：已套用的进程日志级别（255 = 未套用）
     bool paused_ = false;                // 导演暂停（autonomy；full 见 frozen_）
     bool frozen_ = false;                // 只读冻结（pause full）
     std::unordered_set<uint64_t> recalled_;   // message.recalled 标记集

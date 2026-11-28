@@ -15,7 +15,8 @@ namespace oly::session {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'N', 'A', 'P', '1'};
-constexpr uint16_t kFormatVer = 1;
+constexpr uint16_t kFormatVer = 2;
+constexpr uint16_t kMinReadableVer = 1;   // P20 兼容窗下沿（v1 经 upcaster 读入）
 // magic(8) + ver(2) + body_len(4) + hash(32)
 constexpr std::size_t kFrameHeader = 8 + 2 + 4 + 32;
 
@@ -45,11 +46,43 @@ std::vector<std::byte> encode_body(const SnapshotData& s) {
     e.u64(s.seq);
     e.u64(s.ticks);
     e.u32(static_cast<uint32_t>(s.messages.size()));
-    for (const auto& [seq, text] : s.messages) {
-        e.u64(seq);
-        e.text(text);
+    for (const auto& m : s.messages) {
+        e.u64(m.seq);
+        e.ulid(m.actor.bytes());
+        e.text(m.text);
     }
     return std::move(e).take();
+}
+
+// 相邻 upcaster（P20）：v1 投影 (seq,text) → v2 (seq,actor,text)。
+// v1 无 actor（M0 简化）；置 nil——recover 侧 nil-actor 消息不回感知窗口，
+// 投影/REST 读端不受影响（快照仅加速恢复，事实链本就携带 actor）。
+domain::Msg upcast_v1_message(const uint64_t seq, std::string text) {
+    return domain::Msg{seq, domain::PrincipalId{}, std::move(text)};
+}
+
+// 解析 body：ver 分发到 upcaster 链。失败返回 false（调用方跳过取更旧）。
+bool decode_body(const uint16_t ver, const std::vector<std::byte>& body, SnapshotData& s) {
+    codec::Decoder bd(body);
+    s.seq = bd.u64();
+    s.ticks = bd.u64();
+    const uint32_t count = bd.u32();
+    s.messages.clear();
+    s.messages.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto seq = bd.u64();
+        if (ver >= 2) {
+            const auto actor = bd.ulid();
+            auto text = bd.text();
+            if (!bd.ok()) break;
+            s.messages.push_back(domain::Msg{seq, domain::PrincipalId::from_bytes(actor), std::move(text)});
+        } else {
+            auto text = bd.text();
+            if (!bd.ok()) break;
+            s.messages.push_back(upcast_v1_message(seq, std::move(text)));
+        }
+    }
+    return bd.ok() && s.messages.size() == count;
 }
 
 }   // namespace
@@ -70,13 +103,23 @@ Result<ContentId> write_snapshot(const std::filesystem::path& dir, const Snapsho
     auto out = std::move(head).take();
     out.insert(out.end(), body.begin(), body.end());
 
+    // P20 writer→finalized 两记录形态：先写 tmp（listing 不识别），后 rename 原子发布。
+    // 半写崩溃只留 .tmp 孤儿（下次拍覆盖），.bin 永远是完整帧。
     const auto path = snap_path(dir, snap.seq);
-    const std::unique_ptr<std::FILE, SnapCloser> f(std::fopen(path.string().c_str(), "wb"));
-    if (f == nullptr) return unexpected(err("snapshot:io", "cannot create " + path.string()));
-    if (std::fwrite(out.data(), 1, out.size(), f.get()) != out.size()) {
-        return unexpected(err("snapshot:io", "short write on snapshot"));
+    const auto tmp = path.string() + ".tmp";
+    {
+        const std::unique_ptr<std::FILE, SnapCloser> f(std::fopen(tmp.c_str(), "wb"));
+        if (f == nullptr) return unexpected(err("snapshot:io", "cannot create " + tmp));
+        if (std::fwrite(out.data(), 1, out.size(), f.get()) != out.size()) {
+            return unexpected(err("snapshot:io", "short write on snapshot"));
+        }
+        std::fflush(f.get());
     }
-    std::fflush(f.get());
+    std::error_code rec;
+    std::filesystem::rename(tmp, path, rec);
+    if (rec) {
+        std::filesystem::remove(tmp, rec);   // 目标存在（重拍同锚）等情形：放弃本次发布
+    }
     return hash;
 }
 
@@ -104,26 +147,16 @@ Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::
 
         codec::Decoder d(frame);
         if (std::memcmp(d.raw(8).data(), kMagic, 8) != 0) continue;
-        if (d.u16() != kFormatVer) continue;
+        const auto ver = d.u16();
+        if (ver < kMinReadableVer || ver > kFormatVer) continue;   // 兼容窗外 → 试更旧
         const uint32_t body_len = d.u32();
         const auto hash_bytes = d.content();
         std::vector<std::byte> body(body_len);
         if (std::fread(body.data(), 1, body.size(), f.get()) != body.size()) continue;
         if (sha256(body).bytes != hash_bytes) continue;   // 内容哈希锚不符 → 试更旧
 
-        codec::Decoder bd(body);
         SnapshotData s;
-        s.seq = bd.u64();
-        s.ticks = bd.u64();
-        const uint32_t count = bd.u32();
-        s.messages.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto seq = bd.u64();
-            auto text = bd.text();
-            if (!bd.ok()) break;
-            s.messages.emplace_back(seq, std::move(text));
-        }
-        if (!bd.ok() || s.messages.size() != count) continue;
+        if (!decode_body(ver, body, s)) continue;
         s.body_hash = ContentId::from_bytes(hash_bytes);
         return s;
     }

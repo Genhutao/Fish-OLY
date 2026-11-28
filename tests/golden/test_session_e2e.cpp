@@ -121,10 +121,10 @@ TEST_CASE("黄金场景：两角色 30 轮脚本对话端到端", "[golden][e2e]
     const auto& proj = reg.session(sid_of("01ARZ3NDEKTSV4RRFFQ69G5FDY"))->messages;
     REQUIRE(proj.size() == 31);   // 1 用户插话 + 30 角色轮次
     // 用户消息最先入队且交互道绝对优先（01 §3）→ 投影头部
-    REQUIRE(proj[0].second == "（用户插话）两位继续。");
-    REQUIRE(proj[1].second == "【艾尔】第1夜：光在燃烧！");    // 拍1：奇数拍 → B
-    REQUIRE(proj[2].second == "【千鹤】第1夜：月色未变。");    // 拍2：偶数拍 → A
-    REQUIRE(proj[30].second == "【千鹤】第15夜：月色未变。");  // 拍30：偶数拍 → A 收尾
+    REQUIRE(proj[0].text == "（用户插话）两位继续。");
+    REQUIRE(proj[1].text == "【艾尔】第1夜：光在燃烧！");    // 拍1：奇数拍 → B
+    REQUIRE(proj[2].text == "【千鹤】第1夜：月色未变。");    // 拍2：偶数拍 → A
+    REQUIRE(proj[30].text == "【千鹤】第15夜：月色未变。");  // 拍30：偶数拍 → A 收尾
 
     // 全量读回：哈希链逐条校验 + 事实计数（created 1 + 31 消息 + 1 denied = 33）
     auto events = store->read_range(0, 10000);
@@ -141,19 +141,19 @@ TEST_CASE("黄金场景：两角色 30 轮脚本对话端到端", "[golden][e2e]
     REQUIRE(created == 1);
 
     // 重放投影：从事件流重建消息列表 == 内存投影（事实层"重启不丢"）
-    std::vector<std::pair<uint64_t, std::string>> replayed;
+    std::vector<domain::Msg> replayed;
     for (const auto& e : *events) {
         if (e.type != "message.appended") continue;
         codec::Decoder d(e.payload_bin);
-        /* actor */ (void)d.ulid();
-        replayed.emplace_back(e.seq, d.text());
+        const auto actor = d.ulid();
+        replayed.push_back(domain::Msg{e.seq, domain::PrincipalId::from_bytes(actor), d.text()});
     }
-    REQUIRE(replayed == proj);
+    REQUIRE(replayed == proj);   // actor 同源：重放投影逐字段一致
 
     // 首事件 = created @ seq 0；用户消息 seq 与投影一致
     REQUIRE((*events)[0].type == "session.created");
     REQUIRE((*events)[0].seq == 0);
-    REQUIRE(replayed.back().first == proj[30].first);
+    REQUIRE(replayed.back().seq == proj[30].seq);
 
     pool->stop();
     std::error_code ec;

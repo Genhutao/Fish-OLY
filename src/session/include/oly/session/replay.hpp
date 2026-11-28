@@ -6,9 +6,9 @@
 
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
+#include "oly/domain/domain.hpp"
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
-#include "oly/session/autonomy.hpp"
 #include "oly/session/snapshot.hpp"
 
 #include <cstdint>
@@ -23,8 +23,7 @@ namespace oly::session {
 struct Recovered {
     uint64_t head_seq = 0;             // 下一待写 seq（= 最后已提交 + 1）
     uint64_t ticks = 0;                // 拍计数（事件 tick 最大值）
-    std::vector<std::pair<uint64_t, std::string>> messages;   // 事实投影
-    std::vector<PerceivedMessage> perceived;                  // 感知缓冲（驱动窗口用）
+    std::vector<domain::Msg> messages;                        // 事实投影（单源形态）
     std::vector<CommandId> command_ids;                       // 幂等集重建
     std::vector<std::pair<uint64_t, std::vector<std::byte>>> config_patches;   // (seq, patch)，08 §1
     std::unordered_set<uint64_t> recalled_seqs;               // message.recalled 标记集（04 §2）
