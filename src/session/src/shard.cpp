@@ -122,11 +122,20 @@ void Shard::on_beat(const uint64_t now_ms) {
         due_seen_.fetch_add(1, std::memory_order_relaxed);
         const auto it = sessions_.find(due);
         if (it == sessions_.end()) continue;
-        (void)it->second->on_tick(now_ms);   // 槽已由分片统一摘取（避免二次消费）
-        auto dr = it->second->drain_async(64);   // 唤醒即批（E3.1：受理异步，完成回 loop）
+        // E3.2：拍驱动走 async_on_tick（driver 可 co_await 网关；未绑定执行器时
+        // async_tick 回退同步 on_tick，语义不变）。co_spawn 在本 loop 上执行，
+        // 决策结果入背景道后由下一拍 pending 排空兜底（延迟 ≤ 1 拍）。
+        auto* rt = it->second.get();
+        boost::asio::co_spawn(
+            io_,
+            [rt, now_ms]() -> boost::asio::awaitable<void> {
+                (void)co_await rt->async_on_tick(now_ms);
+            }(),
+            boost::asio::detached);
+        auto dr = rt->drain_async(64);   // 唤醒即批（E3.1：受理异步，完成回 loop）
         if (!dr) {
             OLY_LOG_ERROR(session, "session drain_fail sid_key={} code={} reg_head={}", due,
-                          dr.error().code, it->second->session().head_seq);
+                          dr.error().code, rt->session().head_seq);
         }
     }
     // 入站命令不必等轮式拍：有滞留即排空（交互延迟 ≤ 1 拍的兜底）

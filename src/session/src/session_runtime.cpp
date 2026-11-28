@@ -193,57 +193,89 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
         const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
         for (auto& [persona, driver] : drivers_) {
             auto oc = driver->on_tick(ctx);
-            if (oc.speak) {
-                Command c;
-                c.id = CommandId::from_bytes(
-                    [this, persona] {   // 确定性命令 ID：hash(stream, tick, persona) —— 重放可复现
-                        oly::codec::Encoder e;
-                        e.u64(key(id_));
-                        e.u64(ticks_);
-                        e.ulid(persona.bytes());
-                        const ContentId h = sha256(e.span());
-                        std::array<std::byte, 16> out{};
-                        std::copy(h.bytes.begin(), h.bytes.begin() + 16, out.begin());
-                        return out;
-                    }());
-                c.actor = persona;
-                if (const domain::Principal* pr = registry_->principal(persona); pr != nullptr) {
-                    c.on_behalf_of = pr->owner;
-                }
-                c.action = CmdAction::SendMessage;
-                c.tick = ticks_;
-                c.text = std::move(oc.text);
-                enqueue_background(std::move(c));
-                ++produced;
-            }
-            // 沉默事件化（06 §2.4）：被@沉默必记 / borderline 采样
-            if (oc.silence_noted) {
-                codec::Encoder p;
-                p.ulid(persona.bytes());
-                p.u32(q4(oc.attention));
-                p.u32(q4(oc.tau));
-                emit_fact(events::EventKind::Notification, tick_cmd, "autonomy.silent",
-                          std::move(p).take());
-            }
-            // decision.recorded（06 §3 第 5 步雏形；ScriptedDriver 无 model 不记）
-            if (!oc.model.empty()) {
-                codec::Encoder p;
-                p.ulid(persona.bytes());
-                p.text(oc.model);
-                p.u8(oc.speak ? 1 : 0);
-                p.u8(oc.fallback ? 1 : 0);
-                p.u32(oc.tokens_in);
-                p.u32(oc.tokens_out);
-                p.u32(q4(oc.attention));
-                p.u32(q4(oc.tau));
-                p.content(oc.config_id.bytes);   // 08 §1：行为精确归因到参数值（尾部追加，读端向前兼容）
-                emit_fact(events::EventKind::Fact, tick_cmd, "decision.recorded",
-                          std::move(p).take());
-            }
+            if (oc.speak) ++produced;
+            apply_outcome(persona, oc, tick_cmd);
         }
         // 自续拍：下一拍登记（暂停 = 摘除不登记，导演 11 §2；resume/step 回填）
         if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
     return produced;
+}
+
+void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const TickOutcome& oc,
+                                   const Command& tick_cmd) {
+    if (oc.speak) {
+        Command c;
+        c.id = CommandId::from_bytes(
+            [this, persona] {   // 确定性命令 ID：hash(stream, tick, persona) —— 重放可复现
+                oly::codec::Encoder e;
+                e.u64(key(id_));
+                e.u64(ticks_);
+                e.ulid(persona.bytes());
+                const ContentId h = sha256(e.span());
+                std::array<std::byte, 16> out{};
+                std::copy(h.bytes.begin(), h.bytes.begin() + 16, out.begin());
+                return out;
+            }());
+        c.actor = persona;
+        if (const domain::Principal* pr = registry_->principal(persona); pr != nullptr) {
+            c.on_behalf_of = pr->owner;
+        }
+        c.action = CmdAction::SendMessage;
+        c.tick = ticks_;
+        c.text = oc.text;
+        enqueue_background(std::move(c));
+    }
+    if (oc.silence_noted) {
+        codec::Encoder p;
+        p.ulid(persona.bytes());
+        p.u32(q4(oc.attention));
+        p.u32(q4(oc.tau));
+        emit_fact(events::EventKind::Notification, tick_cmd, "autonomy.silent", std::move(p).take());
+    }
+    if (!oc.model.empty()) {
+        codec::Encoder p;
+        p.ulid(persona.bytes());
+        p.text(oc.model);
+        p.u8(oc.speak ? 1 : 0);
+        p.u8(oc.fallback ? 1 : 0);
+        p.u32(oc.tokens_in);
+        p.u32(oc.tokens_out);
+        p.u32(q4(oc.attention));
+        p.u32(q4(oc.tau));
+        p.content(oc.config_id.bytes);
+        emit_fact(events::EventKind::Fact, tick_cmd, "decision.recorded", std::move(p).take());
+    }
+}
+
+boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t now_ms) {
+    std::size_t produced = 0;
+    ++ticks_;
+    const auto* s = registry_->session(id_);
+
+    TickContext ctx;
+    ctx.tick = ticks_;
+    ctx.now_ms = now_ms;
+    ctx.stream_key = key(id_);
+    ctx.registry = registry_;
+    ctx.session = s;
+    {
+        const auto& msgs = s->messages;
+        const auto w = std::min<std::size_t>(kPerceiveWindow, msgs.size());
+        ctx.window = std::span(msgs).last(w);
+        std::size_t begin = msgs.size();
+        while (begin > 0 && msgs[begin - 1].seq > perceived_seq_) --begin;
+        ctx.new_messages = std::span(msgs).subspan(begin);
+    }
+    perceived_seq_ = s->head_seq;
+
+    const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
+    for (auto& [persona, driver] : drivers_) {
+        auto oc = co_await driver->async_tick(ctx);   // 网关 co_await（会话 loop 不阻塞）
+        if (oc.speak) ++produced;
+        apply_outcome(persona, oc, tick_cmd);
+    }
+    if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
+    co_return produced;
 }
 
 std::size_t SessionRuntime::advance_clock(const uint64_t now_ms) {

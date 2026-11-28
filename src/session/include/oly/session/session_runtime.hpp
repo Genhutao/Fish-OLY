@@ -17,6 +17,8 @@
 #include "oly/logdb/store.hpp"
 #include "oly/session/autonomy.hpp"
 
+#include <boost/asio/awaitable.hpp>
+
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -108,6 +110,10 @@ public:
     // 返回本拍产生的命令数
     std::size_t on_tick(uint64_t now_ms);
 
+    // E3.2：异步拍——driver->async_tick 走网关协程（会话 loop 只 co_await）。
+    // 返回本拍产生的命令数；与 on_tick 共用 outcome 应用/自续拍语义。
+    boost::asio::awaitable<std::size_t> async_on_tick(uint64_t now_ms);
+
     // 调度推进（自管模式，loop 线程调用）：wheel 到期 → 本会话拍。
     // 分片托管模式走 on_tick（轮式由分片统一摘槽，避免二次消费）。
     std::size_t advance_clock(uint64_t now_ms);
@@ -168,6 +174,9 @@ public:
 private:
     SessionRuntime() = default;
     Result<uint64_t> admit_and_apply(const Command& cmd, exec::LaneQueue<Command>::Lane lane);
+    // outcome 应用（发言→背景命令 / 沉默事件 / decision.recorded）——同步异步共享
+    void apply_outcome(domain::PrincipalId persona, const TickOutcome& oc,
+                       const Command& tick_cmd);
     void emit_fact(events::EventKind kind, const Command& cmd, std::string type,
                    std::vector<std::byte> payload);
     void remember(const CommandId id);   // 幂等登记（B11：容量窗 FIFO 淘汰）
