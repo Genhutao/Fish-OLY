@@ -28,6 +28,17 @@ float speak_threshold(const ScoreConfig& cfg) noexcept {
     return cfg.tau_base * activity_factor + cfg.mood_offset;
 }
 
+bool cheap_gate(const float mention, const float attention, const float tau,
+                const float burst) noexcept {
+    // 风险 13 旁路：被@（mention>0）必过——cheap 不得假阴性漏掉用户点名。
+    if (mention > 0.0f) return true;
+    // 预算充裕 + 注意力明显高于阈值 → 值得一次模型调用；
+    // 预算见底（burst→1）时抬高门槛，只让极强信号过闸（与"今日话少"闭环一致）。
+    const float margin = attention - tau;
+    const float need = 0.05f + 0.25f * std::clamp(burst, 0.0f, 1.0f);
+    return margin >= need;
+}
+
 float attention_of(const AttentionWeights& w, const ScoreConfig& cfg, const uint64_t stream_key,
                    const uint64_t tick, const uint32_t index, const float mention,
                    const float topic, const float relation, const float reciprocity,

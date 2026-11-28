@@ -7,6 +7,8 @@
 #include "oly/core/id.hpp"
 #include "oly/domain/domain.hpp"
 
+#include <boost/asio/awaitable.hpp>
+
 #include <cstdint>
 #include <span>
 #include <string>
@@ -31,6 +33,7 @@ struct TickOutcome {
     bool speak = false;
     bool silence_noted = false;   // 沉默事件化（06 §2.4）：autonomy.silent
     bool fallback = false;        // 语气储备兜底（06 §3.2 第一级）
+    bool cancelled = false;       // P12：在途决策被取消（断连/pause），不伪造完成
     std::string text;
     float attention = 0.0f;       // decision.recorded 雏形（M1 补全 board_manifest/引用记忆）
     float tau = 0.0f;
@@ -44,6 +47,13 @@ class AutonomyDriver {
 public:
     virtual ~AutonomyDriver() = default;
     virtual TickOutcome on_tick(const TickContext& ctx) = 0;
+
+    // E3.2：异步决策接口（网关 co_await 形态）。默认回退到同步 on_tick——
+    // ScriptedDriver / 测试座无需 io_context；覆写方（DeliberationDriver）
+    // 在独立网关 loop 上执行 provider，会话 loop 只 co_await（B2）。
+    virtual boost::asio::awaitable<TickOutcome> async_tick(const TickContext& ctx) {
+        co_return on_tick(ctx);
+    }
 };
 
 // 确定性脚本驱动：每 every 拍说一句（offset 错峰），说完即沉默。

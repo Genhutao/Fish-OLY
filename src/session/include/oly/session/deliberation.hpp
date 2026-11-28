@@ -16,7 +16,11 @@
 #include "oly/session/prompt_board.hpp"
 #include "oly/session/scoring.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
+
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -63,16 +67,44 @@ public:
 
     TickOutcome on_tick(const TickContext& ctx) override;
 
+    // E3.2：绑定网关域执行器后启用异步通路——provider 在网关 loop 执行，
+    // 本会话 loop 只 co_await（B2）。未绑定时 async_tick 回退到同步 on_tick。
+    void bind_gateway_executor(boost::asio::any_io_executor ex) noexcept {
+        gw_exec_ = std::move(ex);
+    }
+    boost::asio::awaitable<TickOutcome> async_tick(const TickContext& ctx) override;
+
+    // P12 取消：pause/断连 → 取消信号打断在途网关等待；返回 decision.attempt{cancelled}
+    void cancel_inflight();
+
     // 最近一次装配的提示板清单（06 §3.0 可解释性：槽位 token 实耗；测试/观测用）
     const BoardManifest& last_manifest() const noexcept { return last_manifest_; }
     // 最近一次决策的行动解释（11 §5：发言/沉默均可展开；审计·评测·客服共用）
     const std::optional<DecisionTrace>& last_trace() const noexcept { return last_trace_; }
 
 private:
+    // 决策中间特征（prepare 产出 / finish 消费；同步异步共享一份语义）
+    struct Features {
+        float mention = 0.0f, urgency = 0.1f;
+        float topic = 0.0f, novelty = 1.0f;
+    };
     TickOutcome degrade(const DeliberationConfig& face);   // 网关失败/拒绝 → 储备 → 沉默
+
+    // 决策前置：状态推进 + 感知估分 + cheap + 板装配 + req 构造
+    // nullopt = 不走网关（oc 已填降级/沉默）；engaged = 需网关调用
+    std::optional<gateway::CompletionRequest> prepare(const TickContext& ctx,
+                                                      DeliberationConfig& face, TickOutcome& oc,
+                                                      std::vector<uint64_t>& cited_seqs,
+                                                      Features& f);
+    // 决策后置：网关应答应用 + 状态推进 + trace + EMA（同步异步共享）
+    void finish(const TickContext& ctx, const DeliberationConfig& face,
+                const std::optional<gateway::Completion>& rep, TickOutcome& oc, const Features& f,
+                std::vector<uint64_t> cited_seqs, bool gateway_engaged);
 
     domain::PrincipalId persona_;
     gateway::Gateway& gw_;
+    boost::asio::any_io_executor gw_exec_{};   // 未连接 = 同步通路（回退 on_tick）
+    std::atomic<bool> cancel_requested_{false};   // P12：在途决策取消（断连/pause）
     DeliberationConfig cfg_;
     std::vector<std::string> reserve_;
 

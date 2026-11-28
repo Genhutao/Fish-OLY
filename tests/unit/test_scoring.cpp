@@ -120,3 +120,14 @@ TEST_CASE("估分：沉默事件化 —— 被@必记，borderline 采样确定"
     const auto s2 = collect_silences(9, 3, two, none, speak_threshold(cfg));
     REQUIRE(s1 == s2);
 }
+
+TEST_CASE("P33 cheap 判定：被@必过 / 预算紧抬高门槛 / 回退纯数值", "[unit][scoring][p33]") {
+    // 被@必过（风险 13 旁路）：即使注意力低于阈值、预算饱和也必须过闸
+    REQUIRE(cheap_gate(1.0f, 0.0f, 1.0f, 1.0f));
+    // 未被@ + 注意力刚过阈值 + 预算充裕 → 过
+    REQUIRE(cheap_gate(0.0f, 1.1f, 1.0f, 0.0f));
+    // 未被@ + 注意力仅微超阈值 + 预算饱和 → 拒（回退纯数值，不花模型）
+    REQUIRE_FALSE(cheap_gate(0.0f, 1.02f, 1.0f, 1.0f));
+    // 注意力强 + 预算饱和 → 仍过（强信号不被预算压死）
+    REQUIRE(cheap_gate(0.0f, 1.5f, 1.0f, 1.0f));
+}

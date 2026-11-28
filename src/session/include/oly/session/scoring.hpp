@@ -48,6 +48,12 @@ struct Scored {
 // 发言阈值 τ = τ_base × activity_factor + mood_offset
 float speak_threshold(const ScoreConfig& cfg) noexcept;
 
+// P33 cheap 判定（docs/14 §3 M2-2）：过阈值后的廉价预筛，决定"是否值得一次模型调用"。
+// 纯函数、确定性、零状态——失败回退纯数值（degrade），不花网关预算。
+// 风险 13 旁路：被@（mention>0）必过，避免 cheap 假阴性漏掉用户点名。
+// margin：注意力高出 τ 的相对量（>0 越明确）；burst：世界/主体预算压力 ∈[0,1]。
+bool cheap_gate(float mention, float attention, float tau, float burst) noexcept;
+
 // 单候选原始注意力（含噪声；score() 逐元素调用它，测试可精确断言）
 float attention_of(const AttentionWeights& w, const ScoreConfig& cfg, uint64_t stream_key,
                    uint64_t tick, uint32_t index, float mention, float topic, float relation,
