@@ -1,4 +1,4 @@
-oly_define_module(logdb DEPS Oly::events Oly::core)
+oly_define_module(logdb DEPS Oly::events Oly::core Oly::log)
 target_sources(oly_logdb PRIVATE
     src/store.cpp)
 if(MSVC)

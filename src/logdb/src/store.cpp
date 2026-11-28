@@ -1,6 +1,7 @@
 #include "oly/logdb/store.hpp"
 
 #include "oly/core/hash.hpp"
+#include "oly/log/log.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -252,11 +253,15 @@ Result<SegmentStore> SegmentStore::open(const std::filesystem::path& dir,
 }
 
 Result<void> SegmentStore::roll_segment(const uint64_t seg_start_seq) {
+    const bool first = cur_ == nullptr;
     cur_.reset();
     ++cur_index_;
     const auto path = seg_path(dir_, cur_index_);
     cur_.reset(std::fopen(path.string().c_str(), "wb"));
     if (cur_ == nullptr) return unexpected(err("logdb:io", "cannot create segment: " + path.string()));
+
+    OLY_LOG_DEBUG(logdb, "logdb roll index={} start_seq={} first={}", cur_index_,
+                  seg_start_seq, first);
 
     auto head = header_bytes(stream_, seg_start_seq);
     const auto body = std::move(head).take();

@@ -16,6 +16,8 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/system/system_error.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -23,6 +25,41 @@
 #include <vector>
 
 namespace oly::session {
+
+// 有界拍延迟环形（B11/E1.3）：容量固定，满则滚动覆盖——拍耗时观测数据源。
+// percentile 取样排容量副本（≤1024 元素，低频调用）；观测面另有 DEBUG 周期汇报。
+class BeatRing {
+public:
+    void push(const double ms) noexcept {
+        buf_[head_] = ms;
+        head_ = (head_ + 1) % buf_.size();
+        if (n_ < buf_.size()) ++n_;
+    }
+    std::size_t size() const noexcept { return n_; }
+    std::vector<double> snapshot() const {
+        std::vector<double> out;
+        out.reserve(n_);
+        for (std::size_t i = 0; i < n_; ++i) {
+            const std::size_t idx = (head_ + buf_.size() - n_ + i) % buf_.size();
+            out.push_back(buf_[idx]);
+        }
+        return out;
+    }
+    double percentile(double p) const {
+        if (n_ == 0) return 0.0;
+        auto v = snapshot();
+        std::sort(v.begin(), v.end());
+        const auto idx = static_cast<std::size_t>(
+            p * static_cast<double>(v.size() - 1) + 0.5);
+        return v[idx < v.size() ? idx : v.size() - 1];
+    }
+
+private:
+    static constexpr std::size_t kCap = 1024;
+    std::array<double, kCap> buf_{};
+    std::size_t head_ = 0;
+    std::size_t n_ = 0;
+};
 
 class Shard {
 public:
@@ -59,7 +96,7 @@ public:
     // 观测：session() 仅限 loop 内或池停止后使用
     SessionRuntime* session(domain::SessionId id) noexcept;
     std::size_t load() const noexcept { return sessions_.size(); }
-    const std::vector<double>& beat_ms() const noexcept { return beat_ms_; }   // 每拍耗时(ms)
+    const BeatRing& beat_ms() const noexcept { return beat_ms_; }   // 每拍耗时(ms)，有界环形
     std::size_t wheel_size() const noexcept { return wheel_.size(); }
     uint64_t due_seen() const noexcept { return due_seen_.load(std::memory_order_relaxed); }
 
@@ -84,8 +121,9 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     Channel inbox_;
-    std::vector<double> beat_ms_;
+    BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
+    uint64_t beats_ = 0;                  // 拍计数（DEBUG 周期汇报节拍）
     std::function<void(const events::EventEnvelope&)> sink_;
 };
 

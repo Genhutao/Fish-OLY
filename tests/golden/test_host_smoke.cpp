@@ -162,7 +162,7 @@ TEST_CASE("黄金冒烟：1k 会话多 loop 托管 p99 < 50ms", "[golden][smoke]
     // /Od debug 构建逐会话解释路径约为 release 2–3×，阈值按构建类型放宽（仍监控退化）
     std::vector<double> all_beats;
     for (std::size_t i = 0; i < host->shard_count(); ++i) {
-        const auto& v = host->shard(i).beat_ms();
+        const auto v = host->shard(i).beat_ms().snapshot();
         REQUIRE(v.size() >= static_cast<std::size_t>(kTicks));
         all_beats.insert(all_beats.end(), v.begin(), v.end());
     }

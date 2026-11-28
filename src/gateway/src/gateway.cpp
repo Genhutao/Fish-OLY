@@ -1,6 +1,9 @@
 #include "oly/gateway/gateway.hpp"
 
+#include "oly/log/log.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <limits>
 
 namespace oly::gateway {
@@ -95,9 +98,12 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
         if (ok) {
             breaker_ = State::Closed;   // 探测成功 → 闭合，滑窗重置
             outcomes_.clear();
+            OLY_LOG_WARN(gateway, "gw breaker state=closed reason=probe_ok");
         } else {
             breaker_ = State::Open;   // 探测失败 → 重新熔断，新冷却
             opened_at_ms_ = now_ms;
+            OLY_LOG_WARN(gateway, "gw breaker state=open reason=probe_fail cooldown_ms={}",
+                         caps_.breaker.cooldown_ms);
         }
         return;
     }
@@ -114,6 +120,8 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
             opened_at_ms_ = now_ms;
             ++c_.breaker_openings;
             outcomes_.clear();
+            OLY_LOG_WARN(gateway, "gw breaker state=open reason=ratio fails={} window={}",
+                         fails, caps_.breaker.window);
         }
     }
 }
@@ -128,6 +136,8 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
         if (lane <= 1) return 0;   // P0/P1 过闸进供应商（失败走降级阶梯）
         (lane == 2 ? c_.dropped_p2 : c_.dropped_p3) += 1;
         ++c_.breaker_dropped;
+        OLY_LOG_WARN_RATE(11, 4, gateway, "gw deny kind=breaker lane={} dropped_total={}",
+                          lane, c_.breaker_dropped);
         return 0;
     }
 
@@ -135,11 +145,15 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     if (lane <= 1) {
         if (lanes_[lane].size() >= caps_.lane_depth[lane]) {
             ++c_.rejected_hi;   // P0 永不丢：满即拒绝（调用方限流/退避）
+            OLY_LOG_WARN_RATE(12, 4, gateway, "gw deny kind=lane_full lane={} rejected_hi={}",
+                              lane, c_.rejected_hi);
             return 0;
         }
     } else {
         if (lanes_[lane].size() >= caps_.lane_depth[lane]) {
             (lane == 2 ? c_.dropped_p2 : c_.dropped_p3) += 1;
+            OLY_LOG_WARN_RATE(13, 4, gateway, "gw drop kind=lane_full lane={} p2={} p3={}",
+                              lane, c_.dropped_p2, c_.dropped_p3);
             return 0;
         }
     }
@@ -157,6 +171,9 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
             } else {
                 ++c_.quota_dropped;   // P2/P3：不硬停，会话侧降级阶梯接管
             }
+            OLY_LOG_WARN_RATE(14, 4, gateway, "gw deny kind=quota lane={} estimate={:.0f} "
+                                             "rejected_hi={} dropped_lo={}",
+                              lane, estimate, c_.quota_rejected, c_.quota_dropped);
             return 0;
         }
     }
@@ -164,6 +181,8 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     const auto ref = next_ref_++;
     lanes_[lane].push_back(Entry{ref, std::move(req), estimate, probe});
     ++c_.submitted;
+    OLY_LOG_DEBUG(gateway, "gw admit lane={} probe={} ref={} queued={}", lane, probe, ref,
+                  queued());
     return ref;
 }
 
@@ -183,12 +202,19 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
                 ledger_->release(entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
                                  entry.estimate);
             }
+            OLY_LOG_WARN(gateway, "gw expire ref={} deadline_ms={} wait_ms={}", entry.ref,
+                         entry.req.deadline_ms, now_ms - entry.req.deadline_ms);
             if (entry.probe) record_outcome(false, now_ms);
             c.ok = false;
             c.error = "gateway:deadline";
             return c;
         }
+        const auto t0 = std::chrono::steady_clock::now();
         c = provider_.complete(entry.req);
+        const auto call_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
         c.request_ref = entry.ref;
         c.provider = provider_.name();
         if (c.ok) {
@@ -197,7 +223,10 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
             c_.tokens_out_total += c.tokens_out;
         } else {
             ++c_.failed;
+            OLY_LOG_WARN(gateway, "gw fail ref={} error={} us={}", entry.ref, c.error, call_us);
         }
+        OLY_LOG_DEBUG(gateway, "gw pump ref={} ok={} tin={} tout={} us={}", entry.ref, c.ok,
+                      c.tokens_in, c.tokens_out, call_us);
         // 结算：真实用量多退少补（09 §3.2；少补容忍小幅透支）
         if (ledger_ != nullptr && entry.estimate > 0.0) {
             ledger_->settle(now_ms, entry.req.on_behalf_of.key(), entry.req.world_ref.key(),

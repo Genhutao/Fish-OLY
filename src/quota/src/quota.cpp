@@ -1,5 +1,7 @@
 #include "oly/quota/quota.hpp"
 
+#include "oly/log/log.hpp"
+
 #include <algorithm>
 
 namespace oly::quota {
@@ -56,6 +58,9 @@ Verdict Ledger::try_take(Bucket& b, const VolumeConfig& vc, const uint64_t now_m
         v.code = Verdict::Code::BurstLimited;
         v.reset_ms = now_ms + static_cast<uint64_t>(
                                 (want - br) / std::max(limits_.burst.rate_per_s, kEps) * 1000.0);
+        OLY_LOG_WARN_RATE(23, 1, quota, "quota deny kind=burst want={:.0f} avail={:.0f} "
+                                        "reset_ms={}",
+                          want, br, v.reset_ms);
         return v;
     }
     // 窗口滚动（只在成功消费时推进——失败裁决不得挪动窗口，保证重置时间稳定）
@@ -78,7 +83,11 @@ Verdict Ledger::reserve(const uint64_t now_ms, const uint64_t principal_key,
     if (world_key != 0) {
         auto& wb = bucket(world_key);
         const auto wv = try_take(wb, limits_.world, now_ms, want, Verdict::Code::WorldExhausted);
-        if (wv.code != Verdict::Code::Ok) return wv;
+        if (wv.code != Verdict::Code::Ok) {
+            OLY_LOG_WARN_RATE(21, 1, quota, "quota deny kind=world want={:.0f} reset_ms={}",
+                              want, wv.reset_ms);
+            return wv;
+        }
         out = wv;
     }
     if (principal_key != 0) {
@@ -86,7 +95,13 @@ Verdict Ledger::reserve(const uint64_t now_ms, const uint64_t principal_key,
         const auto pv =
             try_take(pb, limits_.volume, now_ms, want, Verdict::Code::VolumeExhausted);
         if (pv.code != Verdict::Code::Ok) {
-            if (world_key != 0) release(0, world_key, want);   // 回滚世界预留（原子性）
+            if (world_key != 0) {
+                release(0, world_key, want);   // 回滚世界预留（原子性）
+                OLY_LOG_DEBUG(quota, "quota rollback world_key={} want={:.0f}", world_key, want);
+            }
+            OLY_LOG_WARN_RATE(22, 1, quota,
+                              "quota deny kind=volume principal_key={} want={:.0f} reset_ms={}",
+                              principal_key, want, pv.reset_ms);
             return pv;
         }
         out = pv;
@@ -110,6 +125,9 @@ void Ledger::settle(const uint64_t now_ms, const uint64_t principal_key,
     if (principal_key != 0) {
         if (auto* pb = find(principal_key); pb != nullptr) adjust(*pb, delta);
     }
+    OLY_LOG_DEBUG(quota, "quota settle principal_key={} reserved={:.0f} actual={:.0f} "
+                         "adjust={:.0f}",
+                  principal_key, reserved, actual, delta);
     (void)now_ms;
 }
 

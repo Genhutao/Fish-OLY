@@ -1,5 +1,7 @@
 #include "oly/identity/shard.hpp"
 
+#include "oly/log/log.hpp"
+
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -29,7 +31,8 @@ Shard::~Shard() {
 bool Shard::post(Mutation m) {
     // 通道签名 = void(ec, Mutation)：消息显式携带 ec 槽位（本版 asio try_send 无计数参数）
     if (inbox_.try_send(boost::system::error_code{}, std::move(m))) return true;
-    rejected_.fetch_add(1, std::memory_order_relaxed);
+    const auto rejected = rejected_.fetch_add(1, std::memory_order_relaxed) + 1;
+    OLY_LOG_WARN_RATE(31, 4, identity, "identity post reject total={}", rejected);
     return false;
 }
 
@@ -73,7 +76,8 @@ boost::asio::awaitable<void> Shard::run() {
 }
 
 Result<void> Shard::apply(const Mutation& m) {
-    return std::visit(
+    const auto idx = m.index();
+    const auto r = std::visit(
         [this](const auto& cmd) -> Result<void> {
             using T = std::decay_t<decltype(cmd)>;
             if constexpr (std::is_same_v<T, AddPrincipalCmd>) {
@@ -93,13 +97,18 @@ Result<void> Shard::apply(const Mutation& m) {
             }
         },
         m);
+    if (r.has_value()) {   // 变更受理（E1.3 黑盒）：op = variant 槽位（0=主体…5=角色）
+        OLY_LOG_DEBUG(identity, "identity apply op={} ok=1", idx);
+    }
+    return r;
 }
 
 void Shard::publish() {
     const auto v = version_.load(std::memory_order_relaxed) + 1;
-    snapshot_.store(std::make_shared<const domain::IdentitySnapshot>(
-                        registry_.identity_snapshot(v)),
-                    std::memory_order_release);
+    auto snap = std::make_shared<const domain::IdentitySnapshot>(registry_.identity_snapshot(v));
+    OLY_LOG_DEBUG(identity, "identity publish ver={} principals={} personas={}", v,
+                  snap->principals.size(), snap->personas.size());
+    snapshot_.store(std::move(snap), std::memory_order_release);
     version_.store(v, std::memory_order_release);
 }
 

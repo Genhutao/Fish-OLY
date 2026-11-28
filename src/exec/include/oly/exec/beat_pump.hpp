@@ -1,7 +1,10 @@
 // OLY · exec —— 拍泵协程（01 §2 / §6）：loop 上的周期心跳。
 // 每拍到期回调宿主处理器（轮式调度摘槽 + 队列排空都在处理器内）。
-// 监管者纪律（01 §6）：回调异常吞掉并继续（M1 记入进程流）；取消/停止即退出。
+// 监管者纪律（01 §6）：回调异常吞掉并继续（同步旁路 ERROR 记录——黑盒观测，
+// docs/14 E1.3）；取消/停止即退出。
 #pragma once
+
+#include <oly/log/log.hpp>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
@@ -20,6 +23,7 @@ inline boost::asio::awaitable<void> beat_loop(
     std::chrono::steady_clock::duration period, std::function<void(uint64_t now_ms)> on_beat) {
     const auto t0 = std::chrono::steady_clock::now();
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+    uint64_t faults = 0;
     for (;;) {
         timer.expires_after(period);
         try {
@@ -33,7 +37,8 @@ inline boost::asio::awaitable<void> beat_loop(
         try {
             on_beat(now_ms);
         } catch (...) {
-            // 监管者（01 §6）：领域异常不杀 loop；M1 记入进程流事件
+            // 监管者（01 §6）：领域异常不杀 loop；同步旁路 ERROR（不丢）
+            OLY_LOG_ERROR(session, "beat fault total={}", ++faults);
         }
     }
 }

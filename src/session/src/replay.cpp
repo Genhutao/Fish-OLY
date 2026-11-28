@@ -2,6 +2,8 @@
 
 #include "oly/config/config.hpp"
 #include "oly/codec/codec.hpp"
+#include "oly/log/log.hpp"
+#include "oly/log/trace.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -11,6 +13,7 @@ namespace oly::session {
 // 注：快照只含 (seq,text) 投影，不含 actor —— 锚前消息不回感知窗口（Recent 变薄），
 // 属 M0 已知简化；M1 快照体加入 actor（或感知缓冲独立成态）后消除。
 Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<SnapshotData> snap) {
+    log::trace::Span span{"recover"};
     Recovered r;
     uint64_t from = 0;
     if (snap.has_value()) {
@@ -23,6 +26,8 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
     // 快照锚前的命令 ID 同样要参与恰一次判定（04 §5 跨重启）
     auto events = store.read_range(0, std::numeric_limits<std::size_t>::max());
     if (!events) return unexpected(events.error());
+    span.step("load");
+    span.attr("events", events.value().size());
 
     for (auto& e : events.value()) {
         if (e.type == "message.appended" && e.seq >= from) {
@@ -99,11 +104,15 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
     r.head_seq = events.value().empty() ? (snap.has_value() ? snap->seq + 1 : 0)
                                         : events.value().back().seq + 1;
     const uint64_t committed = store.committed_seq().value_or(0);
+    span.step("fold");
     if (r.head_seq != committed + 1) {
         return unexpected(err("session:anchor-mismatch",
                               "recovered head_seq " + std::to_string(r.head_seq) +
                                   " != committed " + std::to_string(committed) + " + 1"));
     }
+    span.attr("msgs", r.messages.size());
+    span.step("anchor");
+    span.finish(log::Module::replay);   // E1.3：recover 各阶段耗时（DEBUG 单行）
     return r;
 }
 

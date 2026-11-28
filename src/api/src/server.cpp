@@ -14,6 +14,7 @@
 
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -144,6 +145,7 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
             boost::system::error_code ec;
             ws.next_layer().close(ec);
             out.clear();
+            OLY_LOG_WARN_RATE(51, 2, api, "api ws slowdrop cap={}", cap_);
             return;
         }
         out.push_back(std::move(s));
@@ -504,7 +506,7 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
         boost::system::error_code ec;
         co_await conn->ws.async_read(conn->buf, net::redirect_error(use_awaitable, ec));
         if (ec) {
-            OLY_LOG_DEBUG("ws read end: {}", ec.message());
+            OLY_LOG_DEBUG(api, "api ws close ec={}", ec.message());
             break;
         }
 
@@ -513,7 +515,7 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
         try {
             v = bj::parse(raw);
         } catch (const std::exception& e) {
-            OLY_LOG_WARN("ws parse failed: {}", e.what());
+            OLY_LOG_WARN(api, "api ws parse_fail what={}", e.what());
             conn->buf.clear();
             continue;
         }
@@ -534,7 +536,7 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 const auto sid = SessionId::from_string(str.substr(8));
                 if (!sid.has_value()) continue;
                 if (!impl.allowed(*sid, conn->allowed_principal)) {
-                    OLY_LOG_WARN("ws subscribe denied sid={} principal={}", sid->str(),
+                    OLY_LOG_WARN(api, "api ws subscribe_deny sid={} principal={}", sid->str(),
                                  conn->allowed_principal.str());
                     continue;   // 订阅即鉴权（10 §5）
                 }
@@ -653,7 +655,17 @@ awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
             co_return;
         }
 
+        const auto t0 = std::chrono::steady_clock::now();
         auto res = handle_impl(impl, req);
+        {
+            const auto us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
+            OLY_LOG_DEBUG(api, "api req method={} target={} status={} us={}",
+                          std::string{req.method_string()}, std::string{req.target()},
+                          res.result_int(), us);
+        }
         co_await http::async_write(sock, res, net::redirect_error(use_awaitable, ec));
         if (ec) co_return;
     }

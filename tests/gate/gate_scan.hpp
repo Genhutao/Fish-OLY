@@ -1,0 +1,104 @@
+// OLY · tests/gate —— E4 硬禁令扫描（P10/P25 + P21 反向测试，docs/14 §2）。
+//   令牌 → (文件, 令牌) 白名单登记制：扫描树内任何未登记命中即违规。
+//   两类令牌：
+//     ① 禁令（std::thread / std::async / sleep_for / block_on / use_future）——
+//        运行时不得自起线程、不得阻塞等待；豁免形态见 kWhitelist 注释
+//        （beat_loop 的 async_wait 取消不涉这些令牌，属结构性豁免）。
+//     ② 锁（mutex 家族 / condition_variable / RAII 守卫）——新锁须先登记
+//        （路径 + 类型），现有三项全部排入 M2-3 RCU 清除计划（B9）。
+//   CI 形态 = 自身即测试：本扫描随 oly_tests 每次构建运行，违例即红。
+#pragma once
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace oly::gate {
+
+struct WhitelistEntry {
+    std::string path;   // 相对仓库根，'/' 分隔
+    std::string token;
+    std::string why;    // 登记理由（豁免/清除计划）
+};
+
+struct Hit {
+    std::string path;
+    int line = 0;
+    std::string token;
+};
+
+inline const std::vector<std::string>& banned_tokens() {
+    static const std::vector<std::string> v{
+        "std::thread", "std::async", "sleep_for", "block_on", "use_future",
+    };
+    return v;
+}
+
+inline const std::vector<std::string>& lock_tokens() {
+    static const std::vector<std::string> v{
+        "std::mutex", "std::shared_mutex", "std::recursive_mutex", "std::timed_mutex",
+        "std::condition_variable", "std::lock_guard", "std::unique_lock", "std::shared_lock",
+        "std::scoped_lock",
+    };
+    return v;
+}
+
+// 白名单先行登记（E4：tests 全目录不在扫描范围；以下为 src/ 全部现存豁免）
+inline const std::vector<WhitelistEntry>& whitelist() {
+    static const std::vector<WhitelistEntry> v{
+        // main 保活循环（无别处可达的进程驻留形态；M1 后随信号面收敛）
+        {"src/app/src/server_main.cpp", "sleep_for", "main 保活循环"},
+        // B9 现存锁（M2-3 RCU 家族清除计划内：auth/router 为热路径锁，
+        // server.cpp 三把为 conns/acl/cmd 快照锁——逐一把移除后逐条撤登记）
+        {"src/api/include/oly/api/auth.hpp", "std::mutex", "B9 token 表锁 → M2-3 RCU"},
+        {"src/api/include/oly/api/auth.hpp", "std::scoped_lock", "B9 token 表锁 → M2-3 RCU"},
+        {"src/api/src/server.cpp", "std::mutex", "B9 conns/acl/cmd 快照锁 → M2-3 RCU"},
+        {"src/api/src/server.cpp", "std::scoped_lock", "B9 conns/acl/cmd 快照锁 → M2-3 RCU"},
+        {"src/exec/include/oly/exec/session_router.hpp", "std::shared_mutex", "B9 路由表锁 → M2-3 RCU"},
+        {"src/exec/src/session_router.cpp", "std::unique_lock", "B9 路由表锁守卫 → M2-3 RCU"},
+        {"src/exec/src/session_router.cpp", "std::shared_lock", "B9 路由表锁守卫 → M2-3 RCU"},
+    };
+    return v;
+}
+
+inline bool whitelisted(const Hit& h) {
+    for (const auto& w : whitelist()) {
+        if (w.token == h.token && w.path == h.path) return true;
+    }
+    return false;
+}
+
+// 扫描目录树内全部 .hpp/.cpp；返回未豁免命中。path 前缀会从命中路径中剥离
+// （用于把临时夹具目录映射为登记制路径）。
+inline std::vector<Hit> scan_tree(const std::filesystem::path& root,
+                                  const std::string& strip_prefix = {}) {
+    std::vector<Hit> hits;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(root)) {
+        if (!e.is_regular_file()) continue;
+        const auto ext = e.path().extension().string();
+        if (ext != ".hpp" && ext != ".cpp") continue;
+        auto p = e.path().generic_string();
+        if (!strip_prefix.empty() && p.rfind(strip_prefix, 0) == 0) p = p.substr(strip_prefix.size());
+        if (p.starts_with('/')) p = p.substr(1);
+
+        std::ifstream f(e.path());
+        std::string line;
+        int ln = 0;
+        while (std::getline(f, line)) {
+            ++ln;
+            const auto check = [&](const std::string& tok) {
+                if (line.find(tok) != std::string::npos) hits.push_back({p, ln, tok});
+            };
+            for (const auto& t : banned_tokens()) check(t);
+            for (const auto& t : lock_tokens()) check(t);
+        }
+    }
+    return hits;
+}
+
+}   // namespace oly::gate

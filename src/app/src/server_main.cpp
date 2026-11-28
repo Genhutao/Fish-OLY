@@ -1,22 +1,43 @@
 // oly-server —— M0 开发服务器入口：装配单世界（根用户 + 一角色 + 一会话），
 // 监听 REST + WS（10）。Ctrl+C 终止（信号处理随 M1 统一接入进程流）。
 #include <oly/api/server.hpp>
+#include <oly/app/budget.hpp>
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
 #include <oly/identity/shard.hpp>
+#include <oly/log/log.hpp>
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <thread>
 
 using namespace oly;
 
+namespace {
+
+log::Level level_from_env() {
+    const char* v = std::getenv("OLY_LOG_LEVEL");
+    if (v == nullptr) return log::Level::Info;
+    const std::string s{v};
+    if (s == "trace") return log::Level::Trace;
+    if (s == "debug") return log::Level::Debug;
+    if (s == "warn") return log::Level::Warn;
+    if (s == "error") return log::Level::Error;
+    return log::Level::Info;
+}
+
+}   // namespace
+
 int main(const int argc, char** argv) {
     const uint16_t port = argc > 1 ? static_cast<uint16_t>(std::atoi(argv[1])) : 8080;
     const std::filesystem::path root_dir = argc > 2 ? argv[2] : "data";
+
+    // 观测面（E1）：级别随环境装载（M2-0 形态；热调随 M2-1 P03）
+    log::init(level_from_env(), std::getenv("OLY_LOG_FILE"));
 
     oly::api::ServerConfig cfg;
     cfg.port = port;
@@ -74,9 +95,23 @@ int main(const int argc, char** argv) {
         std::fprintf(stderr, "listen failed: %s\n", actual.error().message.c_str());
         return 1;
     }
-    std::printf("oly-server listening on 127.0.0.1:%u\n", static_cast<unsigned>(*actual));
-    std::printf("token: dev-root   session: %s\n", sid.str().c_str());
-    std::fflush(stdout);
+
+    // 线程预算断言（P25/E4）：启动即核对，预算外线程 = 架构回归
+    {
+        const auto budget = app::ThreadBudget::standard(cfg.session_loops);
+        const auto bad = budget.check(1, 1, cfg.session_loops, 1, 1);
+        for (const auto& r : budget.rows) {
+            OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
+        }
+        if (!bad.empty()) {
+            for (const auto& r : bad) {
+                OLY_LOG_CRITICAL(app, "budget mismatch thread={} actual={}", r.name, r.n);
+            }
+        }
+    }
+
+    OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root",
+                 static_cast<unsigned>(*actual), sid.str());
 
     for (;;) {
         std::this_thread::sleep_for(std::chrono::hours(1));

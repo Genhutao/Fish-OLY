@@ -1,35 +1,113 @@
-// OLY · log —— 日志门面（进程观测面，01 §1 观测/05 §8 归档的运维侧雏形）。
-// spdlog 落地后统一格式：时间戳 + 线程 id + 着色级别；模块/会话维度的结构化
-// 字段随 M1 进程流事件（11/05）接入。无 spdlog 时宏退化为空操作（裸构建仍可编译）。
+// OLY · log —— 进程观测门面（E1 观测轨道，docs/14 §2；01 §1 观测 / 05 §8 归档的运维侧）。
+//   结构（E1.1/E1.2）：每模块一个命名 logger（oly.{api,session,...}，宏实参绑定），
+//   共享一个手动构造的 spdlog thread_pool（有界队列 + overrun_oldest：满即覆盖丢老、
+//   永不阻塞调用方）；ERROR/CRITICAL 走同步旁路——自定义 routing sink 按级别分流，
+//   err+ 直写 sink（不过队列），异步队列溢出时不变量违例仍必落盘。
+//   flush 责任移交 writer 线（无 flush_on(warn)；err 旁路即写即达）。
+//   纪律（E1.4）：热路径=TRACE、生命周期=DEBUG、denial/降级=WARN（带 code）、
+//   不变量违例=ERROR（同步旁路）；高频位点过窗口限速（*_RATE 变体，key 为位点号）；
+//   禁止逐帧/逐事件正文 dump。tick/sid/seq 一律走宏实参逐条携带。
+//   级别运行时装载（M2-0：init/set_level；热调随 M2-1 P03 配置面接入）。
+//   无 spdlog 时宏退化为空操作（裸构建仍可编译）。
 #pragma once
+
+#include <cstdint>
+#include <string_view>
 
 #if defined(OLY_HAS_SPDLOG)
 #include <spdlog/spdlog.h>
-
-#define OLY_LOG_TRACE(...) SPDLOG_TRACE(__VA_ARGS__)
-#define OLY_LOG_DEBUG(...) spdlog::debug(__VA_ARGS__)
-#define OLY_LOG_INFO(...) spdlog::info(__VA_ARGS__)
-#define OLY_LOG_WARN(...) spdlog::warn(__VA_ARGS__)
-#define OLY_LOG_ERROR(...) spdlog::error(__VA_ARGS__)
-#define OLY_LOG_CRITICAL(...) spdlog::critical(__VA_ARGS__)
-#else
-
-#define OLY_LOG_TRACE(...) do {} while (0)
-#define OLY_LOG_DEBUG(...) do {} while (0)
-#define OLY_LOG_INFO(...) do {} while (0)
-#define OLY_LOG_WARN(...) do {} while (0)
-#define OLY_LOG_ERROR(...) do {} while (0)
-#define OLY_LOG_CRITICAL(...) do {} while (0)
-
 #endif
 
 namespace oly::log {
 
 enum class Level : int { Trace = 0, Debug, Info, Warn, Error, Critical, Off };
 
-// 全局初始化：stderr 控制台（着色）+ 可选轮转文件；level 之下全部静默。
-// 幂等（重复调用重设级别）。进程退出无需手工 flush（注册 atexit/sink 自理）。
+// 模块化 logger 名单（E1.2）：OLY_LOG_*(mod, ...) 的 mod 实参映射到这里。
+//   模块标签 = 归属观测面，不必与链接模块一一对应（如 config 的 admit 判定
+//   在 session 运行时落点，仍标 config——按"读日志的人"归属）。
+enum class Module : uint8_t {
+    api, session, gateway, identity, quota, memory, config, logdb, replay, app,
+};
+
+// 窗口限速放行判定（E1.4）：key = 位点编号（调用方字面量）；每窗口（1s）每 key
+// 放行前 max_per_window 条，其余丢弃并计入 stats().rate_blocked。
+// 分桶 256 固定槽位（哈希落槽，碰撞合流——日志专用粒度，无锁）。
+bool allow(uint64_t key, uint32_t max_per_window = 1) noexcept;
+
+struct Stats {
+    std::size_t queue_len = 0;        // 异步队列当前深度
+    std::size_t queue_capacity = 0;
+    uint64_t queue_overruns = 0;      // 溢出覆盖丢老计数（overrun_oldest）
+    uint64_t rate_blocked = 0;        // 限速丢弃计数
+};
+
+// 全局初始化：stderr 控制台（着色）+ 可选轮转文件（5MB × 3）。幂等（重建日志器）。
+// 级别地板：Error 之下不可被级别门静默（纪律：不变量违例必达）；Off = 全静默。
 void init(Level level = Level::Info, const char* file_path = nullptr);
+// 优雅收尾：排空异步队列并停 writer 线。之后日志静默丢弃（可再 init 复活）。
+// 不调用则由进程退出回收——退出期日志静默、err 旁路不受影响（基础设施故意常驻）。
+void shutdown() noexcept;
 void set_level(Level level) noexcept;
+Level level() noexcept;
+Stats stats() noexcept;
+
+#if defined(OLY_HAS_SPDLOG)
+
+// 内部门面：模块 logger（async 池；err+ 在其内部 routing sink 分流直写）。
+// 首用自动以 Info 控制台形态懒初始化——宏在任何初始化顺序下都安全。
+spdlog::logger* mlog(Module m) noexcept;
+// 限速位点的放行壳（先 allow 后打，两步宏展开）
+inline bool rate_ok(const uint64_t key, const uint32_t max_per_window) noexcept {
+    return allow(key, max_per_window);
+}
+
+#define OLY_LOG_TRACE(mod, ...)                                                                   \
+    do {                                                                                          \
+        if (auto* oly_l_ = ::oly::log::mlog(::oly::log::Module::mod)) oly_l_->trace(__VA_ARGS__);  \
+    } while (0)
+#define OLY_LOG_DEBUG(mod, ...)                                                                   \
+    do {                                                                                          \
+        if (auto* oly_l_ = ::oly::log::mlog(::oly::log::Module::mod)) oly_l_->debug(__VA_ARGS__);  \
+    } while (0)
+#define OLY_LOG_INFO(mod, ...)                                                                    \
+    do {                                                                                          \
+        if (auto* oly_l_ = ::oly::log::mlog(::oly::log::Module::mod)) oly_l_->info(__VA_ARGS__);   \
+    } while (0)
+#define OLY_LOG_WARN(mod, ...)                                                                    \
+    do {                                                                                          \
+        if (auto* oly_l_ = ::oly::log::mlog(::oly::log::Module::mod)) oly_l_->warn(__VA_ARGS__);   \
+    } while (0)
+// ERROR/CRITICAL：同步旁路。级别门不吞（Error 地板纪律）；队列满不影响落盘。
+#define OLY_LOG_ERROR(mod, ...)                                                                   \
+    do {                                                                                          \
+        if (auto* oly_l_ = ::oly::log::mlog(::oly::log::Module::mod)) oly_l_->error(__VA_ARGS__);  \
+    } while (0)
+#define OLY_LOG_CRITICAL(mod, ...)                                                                \
+    do {                                                                                          \
+        if (auto* oly_l_ = ::oly::log::mlog(::oly::log::Module::mod))                              \
+            oly_l_->critical(__VA_ARGS__);                                                         \
+    } while (0)
+// 高频位点限速变体（E1.4）：key = 位点号；per_window = 每窗口放行条数
+#define OLY_LOG_WARN_RATE(key, per_window, mod, ...)                                              \
+    do {                                                                                          \
+        if (::oly::log::rate_ok((key), (per_window))) OLY_LOG_WARN(mod, __VA_ARGS__);              \
+    } while (0)
+#define OLY_LOG_DEBUG_RATE(key, per_window, mod, ...)                                             \
+    do {                                                                                          \
+        if (::oly::log::rate_ok((key), (per_window))) OLY_LOG_DEBUG(mod, __VA_ARGS__);             \
+    } while (0)
+
+#else   // 无 spdlog：全空操作（实参不取值）
+
+#define OLY_LOG_TRACE(mod, ...) do {} while (0)
+#define OLY_LOG_DEBUG(mod, ...) do {} while (0)
+#define OLY_LOG_INFO(mod, ...) do {} while (0)
+#define OLY_LOG_WARN(mod, ...) do {} while (0)
+#define OLY_LOG_ERROR(mod, ...) do {} while (0)
+#define OLY_LOG_CRITICAL(mod, ...) do {} while (0)
+#define OLY_LOG_WARN_RATE(key, per_window, mod, ...) do {} while (0)
+#define OLY_LOG_DEBUG_RATE(key, per_window, mod, ...) do {} while (0)
+
+#endif
 
 }   // namespace oly::log

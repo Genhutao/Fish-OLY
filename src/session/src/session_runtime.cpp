@@ -135,10 +135,13 @@ SessionRuntime::Enqueue SessionRuntime::enqueue(Command cmd) {
 SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
     if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
     seen_.insert(cmd.id);
-    return queue_.push(exec::LaneQueue<Command>::Lane::Background, std::move(cmd)) ==
-                   exec::LaneQueue<Command>::Push::Ok
-               ? Enqueue::Ok
-               : Enqueue::Duplicate;   // 背景道丢弃已计入 dropped_
+    if (queue_.push(exec::LaneQueue<Command>::Lane::Background, std::move(cmd)) ==
+        exec::LaneQueue<Command>::Push::BackgroundDropped) {
+        OLY_LOG_WARN_RATE(42, 4, session, "session bgdrop sid={} total={}", id_.str(),
+                          queue_.dropped_background());
+        return Enqueue::Duplicate;   // 背景道丢弃已计入 dropped_
+    }
+    return Enqueue::Ok;
 }
 
 void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
@@ -240,7 +243,7 @@ void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd,
     e.stream.id = id_.bytes();
     auto* reg_sess = registry_->session(id_);
     if (reg_sess->head_seq == 1 && !reg_sess->messages.empty()) {
-        OLY_LOG_CRITICAL("seq regression sid={} sess@{:p} msgs={} ticks_={}", id_.str(),
+        OLY_LOG_CRITICAL(session, "seq regression sid={} sess@{:p} msgs={} ticks={}", id_.str(),
                          static_cast<const void*>(reg_sess), reg_sess->messages.size(), ticks_);
     }
     e.seq = reg_sess->head_seq++;
@@ -341,6 +344,7 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             // 配置即内容（08 §1）：补丁 → 包络裁决（越界拒绝写 denial）→ 应用 → 事件
             const auto patch = config::decode_patch(cmd.config_patch);
             if (patch.empty()) {
+                OLY_LOG_WARN(config, "config deny reason=decode sid={}", id_.str());
                 codec::Encoder p;
                 p.text("config:decode");
                 emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
@@ -350,6 +354,7 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             const auto clamped = config::clamp(candidate, config::Envelope{});
             if (!(candidate == clamped)) {
                 // 包络是承诺不是默认值：越界拒绝（历史 blob 越界由合并端钳制兜底）
+                OLY_LOG_WARN(config, "config deny reason=envelope sid={}", id_.str());
                 codec::Encoder p;
                 p.text("config:envelope");
                 emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
@@ -357,6 +362,8 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             }
             session_values_ = clamped;
             effective_ = config::finalize(session_values_);
+            OLY_LOG_DEBUG(config, "config accept content_id={} sid={}",
+                          effective_.content_id.str(), id_.str());
             // 变更即命令事件：config.set 落会话流（载荷 = 补丁规范编码）→ 重放还原
             emit_fact(events::EventKind::Fact, cmd, "config.set",
                       config::encode_patch(patch));
@@ -365,6 +372,8 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         case CmdAction::DirectorPause:
             paused_ = true;
             frozen_ = cmd.text == "full";   // mode 复用 text："autonomy"（默认）| "full"
+            OLY_LOG_DEBUG(session, "session director op=pause mode={} sid={}",
+                          frozen_ ? "full" : "autonomy", id_.str());
             emit_fact(events::EventKind::Fact, cmd, "director.paused", [&] {
                 codec::Encoder p;
                 p.text(frozen_ ? "full" : "autonomy");
@@ -377,11 +386,13 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             // 槽位回填，虚拟时钟从暂停点继续（不补拍，11 §2；合成拍钟 = 拍号 × 周期）
             emit_fact(events::EventKind::Fact, cmd, "director.resumed", {});
             wheel_->insert(key(id_), (ticks_ + 1) * tick_period_ms_);
+            OLY_LOG_DEBUG(session, "session director op=resume sid={}", id_.str());
             return 0;
         case CmdAction::DirectorStep: {
             // 手动投 n 拍（11 §2）：拍完维持暂停——单步调试与逐帧推演基础
             uint64_t produced_steps = 0;
             const auto n = std::clamp<uint64_t>(cmd.read_seq, 1, 16);
+            OLY_LOG_DEBUG(session, "session director op=step n={} sid={}", n, id_.str());
             emit_fact(events::EventKind::Fact, cmd, "director.step", [&] {
                 codec::Encoder p;
                 p.u32(static_cast<uint32_t>(n));
@@ -397,6 +408,9 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         case CmdAction::DirectorInject: {
             // 注入走正常感知-估分（11 §3）：角色可反应可沉默——导演推剧情，
             // 角色仍按人设行动；绝不伪装成角色发言（source=director 独立事实）
+            OLY_LOG_DEBUG(session, "session director op=inject kind={} sid={}",
+                          cmd.director_kind.empty() ? "narration" : cmd.director_kind.c_str(),
+                          id_.str());
             codec::Encoder p;
             p.text(cmd.director_kind.empty() ? std::string{"narration"} : cmd.director_kind);
             p.text(cmd.text);
@@ -423,6 +437,8 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             for (const auto& e : kept.value()) max_tick = std::max(max_tick, e.tick);
             ticks_ = max_tick;
             superseded_from_ = target + 1;   // 有效时间线 = rolled_back 之后；seq 单调不复用
+            OLY_LOG_DEBUG(session, "session director op=rollback target={} sid={}", target,
+                          id_.str());
             // 投影重置：消息/感知仅保留 ≤ target（superseded 保留在日志中可审计可考古）
             const domain::Session* sk = registry_->session(id_);
             if (sk != nullptr) {
@@ -459,6 +475,7 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
                 return 0;
             }
             recalled_.insert(seq);
+            OLY_LOG_DEBUG(session, "session director op=recall seq={} sid={}", seq, id_.str());
             // 感知窗口同步剔除（撤回后角色不再引用）
             perceived_.erase(std::remove_if(perceived_.begin(), perceived_.end(),
                                             [&](const PerceivedMessage& m) {
@@ -495,9 +512,11 @@ Result<uint64_t> SessionRuntime::drain(const std::size_t max_items) {
         try {
             if (on_commit_) on_commit_(pending_facts_);   // 先持久后可见（05 §3）：游标后外送
         } catch (...) {
-            OLY_LOG_ERROR("on_commit sink threw; facts {}..{} still committed",
+            OLY_LOG_ERROR(session, "session commit_sink_threw facts={}..{} still_committed=1",
                           pending_facts_.front().seq, pending_facts_.back().seq);
         }
+        OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={}", id_.str(),
+                      items.size(), facts);
         pending_facts_.clear();
     }
     return facts;

@@ -9,6 +9,12 @@
 #include <utility>
 
 namespace oly::session {
+namespace {
+
+// 拍延迟周期汇报节拍（E1.3 DEBUG 汇报）
+constexpr uint64_t kBeatReportEvery = 512;
+
+}   // namespace
 
 Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
     // 堆式构造：拍泵协程捕获 this，地址必须稳定
@@ -60,6 +66,7 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
     stores_.emplace(k, std::move(owned));
+    OLY_LOG_DEBUG(session, "session create sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
 
@@ -87,6 +94,7 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
     stores_.emplace(k, std::move(owned));
+    OLY_LOG_DEBUG(session, "session recover sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
 
@@ -109,8 +117,8 @@ void Shard::on_beat(const uint64_t now_ms) {
         (void)it->second->on_tick(now_ms);   // 槽已由分片统一摘取（避免二次消费）
         auto dr = it->second->drain(64);     // 唤醒即批（01 §5）
         if (!dr) {
-            OLY_LOG_ERROR("shard drain failed: {} / {} (reg_head={})", dr.error().code,
-                          dr.error().message, it->second->session().head_seq);
+            OLY_LOG_ERROR(session, "session drain_fail sid_key={} code={} reg_head={}", due,
+                          dr.error().code, it->second->session().head_seq);
         }
     }
     // 入站命令不必等轮式拍：有滞留即排空（交互延迟 ≤ 1 拍的兜底）
@@ -118,9 +126,18 @@ void Shard::on_beat(const uint64_t now_ms) {
         if (rt->pending() > 0) (void)rt->drain(64);
     }
 
-    beat_ms_.push_back(std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - t0)
-                           .count());
+    const auto ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    beat_ms_.push(ms);
+    OLY_LOG_TRACE(session, "session beat ms={:.3f} due={} sessions={}", ms,
+                  due_seen_.load(std::memory_order_relaxed), sessions_.size());
+    if (++beats_ % kBeatReportEvery == 0) {   // 周期 p99 汇报（E1.3：有界环数据源）
+        OLY_LOG_DEBUG_RATE(41, 1, session,
+                           "session beat_p99 ms={:.3f} p50={:.3f} n={} sessions={}",
+                           beat_ms_.percentile(0.99), beat_ms_.percentile(0.50),
+                           beat_ms_.size(), sessions_.size());
+    }
 }
 
 SessionRuntime* Shard::session(const domain::SessionId id) noexcept {

@@ -35,3 +35,5 @@ tmp/
 Thumbs.db
 Desktop.ini
 .DS_Store
+# ── 基准产物（机器相关，不入库；基线由各机首跑自建）────────
+bench/results/

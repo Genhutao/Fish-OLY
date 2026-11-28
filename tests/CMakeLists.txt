@@ -1,9 +1,11 @@
 add_executable(oly_tests
     support/quiet_debug.cpp
+    gate/test_gate_scan.cpp
     unit/test_ulid.cpp
     unit/test_hash.cpp
     unit/test_codec.cpp
     unit/test_logdb.cpp
+    unit/test_log_foundation.cpp
     unit/test_permissions.cpp
     unit/test_tick_wheel.cpp
     unit/test_lane_queue.cpp
@@ -40,6 +42,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::memory
     Oly::quota
     Oly::config
+    Oly::app
     Oly::session
     Oly::warnings
     Catch2::Catch2WithMain)

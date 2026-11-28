@@ -3,6 +3,7 @@
 #include "oly/codec/codec.hpp"
 #include "oly/core/error.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/log/log.hpp"
 
 #include <algorithm>
 #include <array>
@@ -97,6 +98,8 @@ std::size_t Store::submit_candidates(const std::span<const LongTermEntry> batch)
         entries_.insert(it, std::move(copy));
         ++added;
     }
+    OLY_LOG_DEBUG(memory, "mem submit n={} added={} total={}", batch.size(), added,
+                  entries_.size());
     return added;
 }
 
@@ -125,6 +128,8 @@ Result<void> Store::review(const ContentId& target, const Review& r) {
     } else {
         overlays_.insert(ov, {target, r});
     }
+    OLY_LOG_DEBUG(memory, "mem review op={} entries={} overlays={}", static_cast<int>(r.op),
+                  entries_.size(), overlays_.size());
     return {};
 }
 
@@ -134,6 +139,8 @@ void Store::publish() {
     v->entries_ = entries_;
     v->overlays_ = overlays_;
     view_.store(std::move(v), std::memory_order_release);
+    OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={}", entries_.size(),
+                  overlays_.size());
 }
 
 std::unique_ptr<Store> Store::rebuild(
@@ -167,15 +174,25 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         ContentId fp{};
     };
     std::vector<Ranked> ranked;
+    std::size_t miss_validity = 0, miss_scope = 0, miss_gate = 0;
     for (const auto& e : entries_) {
         // 时效（02 §5.2 valid）：不覆盖查询位点的候选不召回（冲突保留、以区间裁决）
-        if (!e.valid.covers(at_seq)) continue;
+        if (!e.valid.covers(at_seq)) {
+            ++miss_validity;
+            continue;
+        }
         // scope 过滤（02 §5.3）：归属主体必须在座 + 本 persona 分册——
         // 不在座主体的私密记忆不可被引用（隐私 + 相关性）
-        if (!(e.persona == persona)) continue;
+        if (!(e.persona == persona)) {
+            ++miss_scope;
+            continue;
+        }
         const bool present = std::any_of(members.begin(), members.end(),
                                          [&](const PrincipalId m) { return m == e.owner; });
-        if (!present) continue;
+        if (!present) {
+            ++miss_scope;
+            continue;
+        }
 
         const auto fp = fingerprint(e);
         const auto ov = std::lower_bound(overlays_.begin(), overlays_.end(), fp, overlay_before_fp());
@@ -213,7 +230,10 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         // 相关性闸：零关键词命中且未钉定 → 不入册（importance 只加权序，不豁免
         // 相关性；pin 是唯一强制浮现通道——人工钉定即立场）
         const bool pinned = has && ov->second.op == ReviewOp::PinImportance;
-        if (kw <= 0.0 && !pinned) continue;
+        if (kw <= 0.0 && !pinned) {
+            ++miss_gate;
+            continue;
+        }
         ranked.push_back(std::move(rk));
     }
 
@@ -224,6 +244,11 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     if (ranked.size() > limit) ranked.resize(limit);
     out.reserve(ranked.size());
     for (auto& rk : ranked) out.push_back(std::move(rk.r));
+    // 零命中归因（E1.3 黑盒）：三段漏斗计数（TRACE；读侧热路径，仅全空时一行）
+    if (out.empty() && !entries_.empty()) {
+        OLY_LOG_TRACE(memory, "mem recall miss entries={} validity={} scope={} gate={}",
+                      entries_.size(), miss_validity, miss_scope, miss_gate);
+    }
 }
 
 }   // namespace oly::memory
