@@ -28,8 +28,15 @@
 | FIX-1 | `Registry::bind` 的 CAS 重试循环内 `std::move(client_id/box)`，并发重试会插入空 key 与空 outbox | `src/remote/src/remote.cpp:29-53` | 改为每轮从原值复制 |
 | FIX-2 | `recover_session` 未接 `d.writer` / `d.post_to_loop`，恢复会话退到默认 writer 车道且完成不回本 loop | `src/session/src/shard.cpp:89-96` | 与 `create_session` 同套装配 |
 | FIX-3 | WS 重复 subscribe 无去重，`subs` 随请求线性增长并放大每帧扇出 | `src/api/src/server.cpp:840` | 按 sid 查重，重复则更新游标 |
+| FIX-4 | `load_latest_snapshot` 对不存在的快照目录返回 IO 错误，导致**从未拍过快照的会话无法重启恢复** | `src/session/src/snapshot.cpp:146` | 目录不存在视为「无快照」→ 全量重放 |
+| FIX-5 | REST 消息尾窗仅由启动后 `on_commit` 增量构建，老会话重启后首条新消息创建 key 即遮蔽历史消息 | `src/api/src/server.cpp` | 首次读从日志重建并按 seq 合并去重（`tail_rebuilt_` 标记一次） |
 
-修复后全量（含 A-EX deadline 回归）14866 断言 / 266 用例绿。
+修复后全量（含 A-EX deadline、R9 尾窗回归）14902 断言 / 267 用例绿。
+
+**构建效率修复**：`CMakePresets.json` 的三个 buildPreset 原未设 `jobs`，
+`cmake --build` 默认 `-j1` 串行驱动 Ninja——16 核机器上 CPU 几乎空闲、单次编译约 6 分钟。
+加 `"jobs": 0`（按硬件并发）后降至约 38 秒。`build/oly_fast.bat` 另加 `--parallel` 双保险
+（该脚本在忽略目录内，并行化的入库保证来自预设）。
 
 ## 2. 冗余数据源与数据格式
 
@@ -108,13 +115,16 @@
 - 建议：统一 `CanonId = ContentId`；`recover` 改为 `read_range(snap.seq+1, …)`，
   只折锚后事件。
 
-**R9 REST 消息尾窗重启后静默截断 + 撤回未过滤**（高）
+**R9 REST 消息尾窗重启后静默截断**（高，**已修 FIX-5**）
 - `msg_tail_`（`server.cpp:329`）由提交事件增量构建，重启后只含新事件；
   REST 只在 key 完全缺失时才回退日志（`server.cpp:617-643`），老会话重启后
-  `GET /messages` 返回不完整数据。
-- `server.cpp:377` 注释承诺「撤回标记读时过滤」，但全文件无 `recalled` 引用——
-  撤回消息仍被返回。
-- 建议：尾窗启动从日志重建至 512 条；撤回过滤移到唯一读函数。
+  第一条新消息创建 key 即遮蔽历史——`GET /messages` 静默截断。
+- 修复：首次读时从日志重建尾窗，与增量部分按 seq 合并去重（不能直接清空 tail，
+  长会话事件数超过 `kReplayLimit` 时 replay 覆盖不到近期消息）；`tail_rebuilt_`
+  标记每会话只重建一次。两段 Server e2e 回归（历史+增量同时可见）。
+- 附带取证：撤回事件 `message.recalled` 全仓无产生处（仅 `permissions.hpp:23`
+  枚举定义）——撤回功能尚未实现，"读时过滤"是注释里的超前承诺，非现行 bug；
+  未来接入时须在尾窗构建与 REST 读端同时加过滤。
 
 **R10 三种 64 位键字节序相反**（高）
 - `UlidId::key()` 小端前 8 字节（`id.hpp:31-37`），
@@ -313,7 +323,7 @@
 ## 6. 改造优先级
 
 1. **P0 性能**：R1/P1（会话元数据索引 + REST 读索引）；
-2. **P0 正确性**：无（当前测试全绿，无已知现行 bug）；
+2. **P0 正确性**：FIX-4（无快照目录无法恢复）与 FIX-5（尾窗重启截断）已修并有回归；
 3. **P1 非阻塞**：P3（JSON 序列化下沉）、R3（事件编码三遍合一）；
 4. **P1 上限参数化**：BYOM 三个常量、网关 kMaxInflight、凭据池分片；
 5. **P2 文档**：拆散 14 号文档，把 §4.1 融入专题文档；
@@ -342,7 +352,7 @@
 ### P0 性能
 
 - R1/P1：会话元数据派生索引 + REST 读索引（消除 `GET /sessions` 全链扫描）；
-- R9：REST 尾窗从日志重建 + 撤回过滤移到唯一读函数；
+- R9：已完成（FIX-5）；撤回事件尚未实现，接入时补过滤；
 - P5：缓存只读 SegmentStore，replay 移出 api io 线程。
 
 ### P1 正确性与非阻塞

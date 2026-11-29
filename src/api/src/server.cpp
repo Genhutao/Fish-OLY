@@ -327,6 +327,10 @@ struct Server::Impl {
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
     std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
+    // R9：尾窗仅由进程启动后的 on_commit 增量构建。老会话重启后第一条新消息
+    // 会创建 key，此后 REST 只读 tail → 历史消息静默消失。首次读时从日志重建
+    // 一次（与增量部分按 seq 合并去重），之后继续靠 on_commit 增量维护。
+    std::unordered_set<uint64_t> tail_rebuilt_;
 
     bool allowed(const domain::SessionId sid, const domain::PrincipalId who) const {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
@@ -374,7 +378,7 @@ struct Server::Impl {
         if (e.type == "cmd.denied") st.state = "denied";
         sweep_cmds_();
 
-        // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended，撤回标记读时过滤）
+        // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended。撤回事件尚未实现，未来接入时须在此处与读端同时加过滤）
         if (e.type == "message.appended") {
             codec::Decoder d(e.payload_bin);
             const auto actor = d.ulid();
@@ -614,7 +618,38 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             const auto before = query_num(query, "before_seq", ~0ull);
             const auto limit = query_num(query, "limit", kDefaultMessageLimit);
             bj::array msgs;
-            const auto it = impl.msg_tail_.find(domain::ulid_key(*sid));
+            const auto tail_key = domain::ulid_key(*sid);
+            // R9 修复：首次读把日志中的历史消息并入尾窗。不能清空 tail——
+            // 长会话事件数超过 kReplayLimit 时 replay 覆盖不到近期消息，
+            // 清空会丢掉进程启动后的增量；按 seq 合并去重才安全。
+            if (!impl.tail_rebuilt_.contains(tail_key)) {
+                const auto hist = impl.replay(*sid, 0, kReplayLimit);
+                if (!hist) return err_res(500, "server_overloaded", hist.error().message);
+                auto& tail = impl.msg_tail_[tail_key];
+                std::unordered_set<uint64_t> seen;
+                seen.reserve(tail.size() + hist.value().size());
+                for (const auto& m : tail) seen.insert(m.seq);
+                std::vector<domain::Msg> merged;
+                merged.reserve(tail.size() + hist.value().size());
+                for (const auto& e : hist.value()) {
+                    if (e.type != "message.appended" || !seen.insert(e.seq).second) continue;
+                    codec::Decoder d(e.payload_bin);
+                    const auto hist_actor = d.ulid();
+                    const auto hist_text = d.text();
+                    if (!d.ok()) continue;
+                    merged.emplace_back(domain::Msg{e.seq,
+                                                    domain::PrincipalId::from_bytes(hist_actor),
+                                                    std::move(hist_text)});
+                }
+                for (auto& m : tail) merged.push_back(std::move(m));
+                std::sort(merged.begin(), merged.end(),
+                          [](const domain::Msg& a, const domain::Msg& b) { return a.seq < b.seq; });
+                tail.clear();
+                const auto drop = merged.size() > kMsgTailCap ? merged.size() - kMsgTailCap : 0;
+                for (std::size_t i = drop; i < merged.size(); ++i) tail.push_back(std::move(merged[i]));
+                impl.tail_rebuilt_.insert(tail_key);
+            }
+            const auto it = impl.msg_tail_.find(tail_key);
             if (it != impl.msg_tail_.end()) {
                 const auto& tail = it->second;
                 for (auto rit = tail.rbegin(); rit != tail.rend(); ++rit) {

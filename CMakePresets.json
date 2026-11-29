@@ -38,9 +38,9 @@
     }
   ],
   "buildPresets": [
-    { "name": "win-debug", "configurePreset": "win-debug" },
-    { "name": "win-release", "configurePreset": "win-release" },
-    { "name": "linux-debug", "configurePreset": "linux-debug" }
+    { "name": "win-debug", "configurePreset": "win-debug", "jobs": 0 },
+    { "name": "win-release", "configurePreset": "win-release", "jobs": 0 },
+    { "name": "linux-debug", "configurePreset": "linux-debug", "jobs": 0 }
   ],
   "testPresets": [
     {

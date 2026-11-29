@@ -146,13 +146,18 @@ Result<ContentId> write_snapshot(const std::filesystem::path& dir, const Snapsho
 Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::path& dir) {
     std::vector<std::filesystem::path> files;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".bin" &&
-            entry.path().stem().string().starts_with("snap-")) {
-            files.push_back(entry.path());
+    // 目录不存在 = 从未拍过快照 = 正常「无快照」，走全量重放。
+    // 此前 directory_iterator 对缺失目录置 ec，随后被当成 IO 错误返回，
+    // 导致任何尚未拍快照的会话都无法重启恢复（R9 回归取证）。
+    if (std::filesystem::exists(dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".bin" &&
+                entry.path().stem().string().starts_with("snap-")) {
+                files.push_back(entry.path());
+            }
         }
+        if (ec) return unexpected(err("snapshot:io", ec.message()));
     }
-    if (ec) return unexpected(err("snapshot:io", ec.message()));
     if (files.empty()) return std::optional<SnapshotData>{};   // 无快照：启动走全量重放
 
     // seq 降序取最新有效；损坏/半写跳过（异步拍允许，05 §5）

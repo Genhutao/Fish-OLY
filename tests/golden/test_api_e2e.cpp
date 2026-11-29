@@ -771,3 +771,110 @@ TEST_CASE("P18/P29：契约分层 + 入口段序 + 零激活拒绝", "[golden][a
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+// R9 回归：老会话重启后，REST 尾窗必须仍含历史消息。
+// 未修复时 msg_tail_ 仅由启动后的 on_commit 增量构建——第一条新消息创建 key，
+// 此后 REST 只读 tail，历史消息静默消失。本用例两段 Server 共用 store_root，
+// 第二段 recover_session 后产生新消息，必须同时看到历史与增量。
+TEST_CASE("R9：老会话重启后 REST 尾窗含历史消息", "[golden][api][r9]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-r9-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 30;
+
+    const auto bootstrap = [&](oly::api::Server& s) {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal a;
+        a.id = persona;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(s.registry().add_principal(a).has_value());
+        REQUIRE(s.registry()
+                    .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
+                    .has_value());
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
+        REQUIRE(s.identity_shard().post(
+            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
+        s.identity_shard().drain_once();
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "庭院。";
+        sess.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        sess.members.push_back(domain::Member{persona, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        s.allow(sid, root);
+        s.auth().register_token("tok-root", root);
+    };
+    const auto post_msg = [&](const uint16_t port, const std::string& text) {
+        const auto res = http_call(port, http::verb::post,
+                                   "/v1/sessions/" + sid.str() + "/messages",
+                                   R"({"text":")" + text + R"("})",
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(res.result_int() == 202);
+        const auto v = bj::parse(http_body(res));
+        return bj::value_to<std::string>(v.at("command_id"));
+    };
+    const auto accepted = [&](const uint16_t port, const std::string& cid) {
+        return poll_until([&] {
+            const auto r = http_call(port, http::verb::get, "/v1/commands/" + cid, {},
+                                     {{"Authorization", "Bearer tok-root"}});
+            return http_body(r).find("\"accepted\"") != std::string::npos;
+        });
+    };
+    const auto messages_body = [&](const uint16_t port) {
+        const auto r = http_call(port, http::verb::get,
+                                 "/v1/sessions/" + sid.str() + "/messages", {},
+                                 {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(r.result_int() == 200);
+        return http_body(r);
+    };
+
+    uint16_t port1 = 0;
+    {
+        auto srv = oly::api::Server::create(cfg);
+        REQUIRE(srv.has_value());
+        auto& s = **srv;
+        bootstrap(s);
+        REQUIRE(s.bootstrap_host().create_session(sid, 0).has_value());
+        const auto p = s.start();
+        REQUIRE(p.has_value());
+        port1 = *p;
+        REQUIRE(accepted(port1, post_msg(port1, "历史消息R9")));
+        REQUIRE(poll_until([&] { return messages_body(port1).find("历史消息R9") != std::string::npos; }));
+        s.stop();
+    }
+
+    {
+        auto srv = oly::api::Server::create(cfg);
+        REQUIRE(srv.has_value());
+        auto& s = **srv;
+        bootstrap(s);
+        // 关键：恢复而非新建——此时 msg_tail_ 为空，历史事件只在段文件中
+        REQUIRE(s.bootstrap_host().recover_session(sid, 0).has_value());
+        const auto p = s.start();
+        REQUIRE(p.has_value());
+        REQUIRE(accepted(*p, post_msg(*p, "新消息R9")));
+
+        bool both = false;
+        REQUIRE(poll_until([&] {
+            const auto body = messages_body(*p);
+            both = body.find("历史消息R9") != std::string::npos &&
+                   body.find("新消息R9") != std::string::npos;
+            return both;
+        }));
+        CHECK(both);
+        s.stop();
+    }
+}
