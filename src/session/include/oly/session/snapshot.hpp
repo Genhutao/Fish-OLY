@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace oly::session {
@@ -26,6 +27,11 @@ struct SnapshotData {
     uint64_t ticks = 0;   // 拍计数（会话流）
     ContentId body_hash;
     std::vector<domain::Msg> messages;   // 投影（E2.1 单源形态：seq/actor/text）
+    // P31 v3：在场模式（快照态）。键 = ulid_key(principal)（与 Session::presence 同键，
+    // 8 字节前缀足够在本会话内定位，不必存完整 ULID）。
+    // 锚之后的变化由 presence.mode_changed 事件重放补上；锚之前的不重放，
+    // 所以必须随快照走，否则"独处中的角色"重启后会莫名回到社交。
+    std::vector<std::pair<uint64_t, domain::Presence>> presence;
 };
 
 // 拍快照：写 snap-{seq:016}.bin（tmp→rename 原子发布），返回内容哈希（清单锚）。

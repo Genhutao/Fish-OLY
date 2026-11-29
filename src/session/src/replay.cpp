@@ -108,8 +108,27 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
                 r.virtual_tick = skip_to;   // 绝对锚点：比逐拍累加更可信
             }
         }
-        if (e.type == "decision.recorded") {
-            // 尾部携带绝对虚拟拍号（P32 追加字段；旧读端忽略尾字节）。只作锚点，
+        // ── P31 在场模式 ──────────────────────────────────────────────
+        // presence 本身是快照态（不是事件溯源），但**迁移**写成事件，重放据此复原。
+        // 只折迁移的好处：没有"presence 全表快照"这种会随时间膨胀的载荷。
+        if (e.type == "presence.mode_changed") {
+            codec::Decoder d(e.payload_bin);
+            const auto who = d.ulid();
+            const auto mode = d.u8();
+            const auto reason = d.text();   // explain 用；同时判"休眠是否已结束"
+            const auto since = d.u64();
+            if (d.ok()) {
+                const auto pid = domain::PrincipalId::from_bytes(who);
+                r.presence[domain::ulid_key(pid)] =
+                    domain::Presence{static_cast<domain::PresenceMode>(mode), since};
+                // 任何非"进入休眠"的迁移都意味着有人把角色唤醒过 → 会话不再休眠
+                if (reason != "24h_unattended") r.dormant = false;
+            }
+        }
+        if (e.type == "world.dormant_entered") {
+            r.dormant = true;
+        }
+        if (e.type == "decision.recorded") {            // 尾部携带绝对虚拟拍号（P32 追加字段；旧读端忽略尾字节）。只作锚点，
             // 不做逐拍推算——中间被取消的拍没有 decision，推不出来也不该编造。
             codec::Decoder d(e.payload_bin);
             (void)d.ulid();      // persona

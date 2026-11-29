@@ -52,6 +52,36 @@ struct Persona {
     const CardBody& head() const noexcept { return bodies.back(); }
 };
 
+// ── P31 presence.mode（独处/休眠）──────────────────────────────────────
+// 关键取舍：presence 是**快照态**，不是新事件源——它不改变成员表、不改变会话
+// 是运行单元这一事实（I1 成员恒 ≥2）。solo 的角色仍在成员表里、仍收消息，
+// 只是不进 attention 候选集（结构性掩码，不是降权）。
+enum class PresenceMode : uint8_t { Social = 1, Solo = 2, Dormant = 3 };
+
+inline constexpr const char* presence_mode_name(const PresenceMode m) noexcept {
+    switch (m) {
+        case PresenceMode::Social: return "social";
+        case PresenceMode::Solo: return "solo";
+        case PresenceMode::Dormant: return "dormant";
+    }
+    return "social";
+}
+
+struct Presence {
+    PresenceMode mode = PresenceMode::Social;
+    uint64_t since_tick = 0;   // 进入该模式的拍（虚拟拍号；explain 展开口径）
+};
+
+// 个人时间线（P31）：独处时推进的"没有对话的生活"。由 (persona, day) 的纯函数
+// 导出（种子化漂移，不调模型、可重放），驻会话侧派生态，不进身份域写路径。
+struct PersonaTimeline {
+    uint64_t last_day = 0;        // 最近一次漂移的日序号（虚拟拍 / 一天）
+    uint8_t mood = 0;             // 0..7 情绪槽（量化：避免浮点跨平台漂移）
+    uint8_t position = 0;         // 0..7 地点槽
+    uint16_t energy_milli = 1000; // 0.4..0.9 的实际取值见 drift 实现
+    uint32_t agenda_cursor = 0;   // 独处议程推进了多少次（0 = 从未漂移）
+};
+
 // ── 会话与成员（A3：运行单元；≥2 成员）────────────────────────────────
 struct Member {
     PrincipalId principal;
@@ -77,9 +107,13 @@ struct Session {
     std::vector<Member> members;             // ≥ 2（I1）
     uint64_t head_seq = 0;                   // 会话流头（含 seq 0 = created）
     std::vector<Msg> messages;               // 投影（单源；director.injected 同构入列）
+    // P31：主体在场模式（键 = ulid_key(principal)）。缺省 = Social（不在表里也是社交）。
+    std::unordered_map<uint64_t, Presence> presence;
 
     Member* member(PrincipalId p) noexcept;
     const Member* member(PrincipalId p) const noexcept;
+    Presence presence_of(PrincipalId p) const noexcept;
+    Presence& presence_slot(PrincipalId p);
 };
 
 // ── 注册表：领域状态的唯一持有者（单写者域内使用；跨线程只读共享由上层保证）──
@@ -137,8 +171,10 @@ struct SessionAccess {
     SessionId id;
     PrincipalId owner;
     std::vector<Member> members;
+    std::unordered_map<uint64_t, Presence> presence;   // P31：在场模式随快照发布
 
     const Member* member(PrincipalId p) const noexcept;
+    PresenceMode mode_of(PrincipalId p) const noexcept;
 };
 
 // ── 身份域只读快照（01 §1：跨 loop 只有通道与只读版本化内容）────────────

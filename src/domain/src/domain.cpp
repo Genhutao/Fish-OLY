@@ -140,6 +140,7 @@ IdentitySnapshot DomainRegistry::identity_snapshot(const uint64_t version) const
         a.id = sess.id;
         a.owner = sess.owner;
         a.members = sess.members;   // 仅成员/角色（不含消息投影）
+        a.presence = sess.presence; // P31：在场模式只读随快照（会话 loop 零锁读）
         s.sessions.emplace(k, std::move(a));
     }
     return s;
@@ -152,6 +153,19 @@ const Member* SessionAccess::member(const PrincipalId p) const noexcept {
     }
     return nullptr;
 }
+
+// P31：缺省 Social（不在表里 = 正常社交），与 Session::presence_of 同语义
+PresenceMode SessionAccess::mode_of(const PrincipalId p) const noexcept {
+    const auto it = presence.find(ulid_key(p));
+    return it == presence.end() ? PresenceMode::Social : it->second.mode;
+}
+
+Presence Session::presence_of(const PrincipalId p) const noexcept {
+    const auto it = presence.find(ulid_key(p));
+    return it == presence.end() ? Presence{} : it->second;
+}
+
+Presence& Session::presence_slot(const PrincipalId p) { return presence[ulid_key(p)]; }
 
 const SessionAccess* IdentitySnapshot::session(const SessionId id) const noexcept {
     const auto it = sessions.find(ulid_key(id));

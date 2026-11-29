@@ -12,6 +12,7 @@
 #include "oly/session/snapshot.hpp"
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 #include <optional>
 #include <string>
@@ -49,6 +50,10 @@ struct Recovered {
     uint64_t virtual_tick = 0;
     uint64_t skipped_total = 0;
     uint8_t clock_scope = 0;
+    // P31 在场模式：presence 是快照态，但**迁移**有事件（presence.mode_changed）。
+    // 重放折叠迁移即可复原"谁在独处/谁已休眠"，不需要把整张表塞进每条快照。
+    std::unordered_map<uint64_t, domain::Presence> presence;
+    bool dormant = false;   // world.dormant_entered 出现过（会话整体休眠中）
 };
 
 // store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。

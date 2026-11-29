@@ -15,7 +15,7 @@ namespace oly::session {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'N', 'A', 'P', '1'};
-constexpr uint16_t kFormatVer = 2;
+constexpr uint16_t kFormatVer = 3;
 constexpr uint16_t kMinReadableVer = 1;   // P20 兼容窗下沿（v1 经 upcaster 读入）
 // magic(8) + ver(2) + body_len(4) + hash(32)
 constexpr std::size_t kFrameHeader = 8 + 2 + 4 + 32;
@@ -51,6 +51,13 @@ std::vector<std::byte> encode_body(const SnapshotData& s) {
         e.ulid(m.actor.bytes());
         e.text(m.text);
     }
+    // v3：在场模式（P31）。旧读端不认这一段，新读端按 ver 分支——相邻 upcaster 链。
+    e.u32(static_cast<uint32_t>(s.presence.size()));
+    for (const auto& [key, pr] : s.presence) {
+        e.u64(key);
+        e.u8(static_cast<uint8_t>(pr.mode));
+        e.u64(pr.since_tick);
+    }
     return std::move(e).take();
 }
 
@@ -80,6 +87,19 @@ bool decode_body(const uint16_t ver, const std::vector<std::byte>& body, Snapsho
             auto text = bd.text();
             if (!bd.ok()) break;
             s.messages.push_back(upcast_v1_message(seq, std::move(text)));
+        }
+    }
+    if (ver >= 3 && bd.ok()) {
+        const uint32_t pcount = bd.u32();
+        s.presence.clear();
+        s.presence.reserve(pcount);
+        for (uint32_t i = 0; i < pcount && bd.ok(); ++i) {
+            const auto key = bd.u64();
+            const auto mode = bd.u8();
+            const auto since = bd.u64();
+            if (!bd.ok()) break;
+            s.presence.emplace_back(
+                key, domain::Presence{static_cast<domain::PresenceMode>(mode), since});
         }
     }
     return bd.ok() && s.messages.size() == count;

@@ -48,6 +48,7 @@ enum class CmdAction : uint8_t {
     CompactBoard = 11,     // 压缩投影 [from_seq, read_seq]（P05；摘要替换原文，日志留存）
     ClockSet = 12,         // 变速（P32：read_seq = 千分比，text = session/world/principal_attributed）
     ClockFastForward = 13, // 快进（P32：read_seq = 虚拟拍增量，text = 原因；不触发模型）
+    PresenceSet = 14,      // 在场模式（P31：text = social/solo/dormant，director_kind = reason）
 };
 
 // ── P13 收件目的（inbox 边界）────────────────────────────────────────────
@@ -196,6 +197,11 @@ public:
     // P32 时钟读面（用户视图层的服务端形态）
     const VirtualClock& clock() const noexcept { return clock_; }
 
+    // P31 在场模式 / 个人时间线读面
+    domain::PresenceMode presence_of(domain::PrincipalId persona) const noexcept;
+    // 个人时间线（独处推进的派生态；无漂移记录 → nullopt，不编造"生活"）
+    std::optional<domain::PersonaTimeline> persona_timeline(domain::PrincipalId persona) const;
+
     // 处理一批：准入（幂等→权限）→ 应用 → 事实事件经 writer 车道落盘。
     // 返回本批受理的事实数（= 提交数；denial 亦为事实可审计）。
     // E3.1 语义面（docs/14 §3 验收 ①–⑤）：阻塞形态（completion_io 空）完成回调
@@ -287,6 +293,16 @@ private:
                   const TickOutcome& oc);
     void emit_step(const char* type, const Command& cmd, const StepView& view, std::string status,
                    std::string reason);
+    // P31：在场模式迁移（写 presence.mode_changed{reason}，供 explain 展开"为何切回"）。
+    // 状态本身进 Session::presence（快照态），事件只记录**迁移**，不是事件溯源。
+    void set_presence(domain::PrincipalId persona, domain::PresenceMode mode, const char* reason,
+                      const Command& cmd);
+    // P31：独处漂移（种子化、不调模型）。active=false（dormant）= 连漂移也停。
+    void advance_timeline(domain::PrincipalId persona, bool active);
+    // P31：>24h 无人值守 → world.dormant_entered（每会话一次，直到有人回来）。
+    void check_dormant(uint64_t now_ms, const Command& cmd);
+    // P31：被 @ / 被点名 → 切回 social（reason=mention）。
+    void wake_on_mention(const Command& cmd, const std::string& text);
     // P05：按日志重建投影（与 recover 同一份 fold 代码）。只在回滚跨过压缩时用——
     // 就地裁剪无法把被凝练的原文"还给"视图，重放才能（effective_view 一致性）。
     Result<void> reproject_from_log();
@@ -335,6 +351,10 @@ private:
     uint64_t last_activity_ms_ = 0;           // 最近一次"有人在动"的墙钟（P31 dormant 判据）
     bool activity_pending_ = false;           // 本批出现过用户活动（下个 turn 落 last_activity）
     bool manual_step_ = false;                // 当前 turn 由 DirectorStep 显式打开
+    // ── P31 独处 / 休眠 ─────────────────────────────────────────────
+    std::unordered_map<uint64_t, domain::PersonaTimeline> drift_;   // 派生态（纯函数导出，可重放）
+    bool dormant_ = false;                    // 已进入休眠（漂移停止；有人回来即退出）
+    bool dormant_announced_ = false;          // world.dormant_entered 只写一次
 };
 
 }   // namespace oly::session

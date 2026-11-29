@@ -102,6 +102,13 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     domain::Session* s2 = deps.registry.session(id);
     s2->head_seq = rec->head_seq;
     s2->messages = std::move(rec->messages);
+    // P31：在场模式 = 快照锚点态 + 锚后迁移事件（后者覆盖前者）
+    if (snap.has_value() && snap.value().has_value()) {
+        for (const auto& [key, pr] : snap.value()->presence) {
+            s2->presence[key] = pr;
+        }
+    }
+    for (const auto& [key, pr] : rec->presence) s2->presence[key] = pr;
 
     SessionRuntime rt;
     rt.id_ = id;
@@ -135,6 +142,8 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.frozen_ = rec->frozen;
     rt.step_trace_ = deps.step_trace;
     rt.last_activity_ms_ = now_ms;
+    rt.dormant_ = rec->dormant;              // P31：休眠态随重放复原（不重写 dormant_entered）
+    rt.dormant_announced_ = rec->dormant;
     // P32：虚拟时钟从事件流复原（rate/skipped/最后锚点）——快进的跳变必须原样
     // 回来，否则重启后"跳过两天"会被误读成"执行了两天"。
     rt.clock_.restore(rec->virtual_tick, rec->rate_milli, rec->skipped_total,
@@ -240,11 +249,22 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
         perceived_seq_ = s->head_seq;   // 本拍感知消费至当前事实头
 
         const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
+        // P31：>24h 无人值守 → 休眠（连漂移也停）。判据是墙钟，不是拍数——
+        // 拍周期可配、可暂停，墙钟才是"多久没人来"的真实口径。
+        check_dormant(now_ms, tick_cmd);
         // P08：模型可见即已记录（同步路径同构；见 async_on_tick 注释）
         ctx.record_shadow = [this, &tick_cmd](std::string type, std::vector<std::byte> payload) {
             emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
         };
         for (auto& [persona, driver] : drivers_) {
+            // P31：非 social 的主体**结构性排除**在 attention 候选集之外——连 step
+            // 都不开（不是权重调低，不是"少说两句"）。solo 推进个人时间线，
+            // dormant 连漂移都停（连"没有对话的生活"也不再发生）。
+            const auto mode = presence_of(persona);
+            if (mode != domain::PresenceMode::Social) {
+                advance_timeline(persona, mode == domain::PresenceMode::Solo);
+                continue;
+            }
             // P13：step 边界先过 pre_step（可拒绝，拒绝不占号）；step.start 记号在
             // begin_step 内、step.end 在 end_step 内（观测面可关，状态机恒在）。
             StepView view;
@@ -341,12 +361,18 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
     perceived_seq_ = s->head_seq;
 
     const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
+    check_dormant(now_ms, tick_cmd);   // P31：同同步路径
     // P08：模型可见即已记录——驱动在提交给网关之前把提示板落成 shadow 事实
     // （注入点在本拍批内、先于 decision.recorded，故崩溃后仍可回答"模型看到了什么"）
     ctx.record_shadow = [this, &tick_cmd](std::string type, std::vector<std::byte> payload) {
         emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
     };
     for (auto& [persona, driver] : drivers_) {
+        const auto mode = presence_of(persona);   // P31：同同步路径的结构性排除
+        if (mode != domain::PresenceMode::Social) {
+            advance_timeline(persona, mode == domain::PresenceMode::Solo);
+            continue;
+        }
         StepView view;
         view.turn = turn_;
         view.step = step_;
@@ -434,6 +460,99 @@ void SessionRuntime::emit_step(const char* type, const Command& cmd, const StepV
     p.text(std::move(status));
     p.text(std::move(reason));
     emit_fact(events::EventKind::Notification, cmd, type, std::move(p).take());
+}
+
+domain::PresenceMode SessionRuntime::presence_of(const domain::PrincipalId persona) const noexcept {
+    const auto* s = registry_->session(id_);
+    return s == nullptr ? domain::PresenceMode::Social : s->presence_of(persona).mode;
+}
+
+std::optional<domain::PersonaTimeline> SessionRuntime::persona_timeline(
+    const domain::PrincipalId persona) const {
+    const auto it = drift_.find(domain::ulid_key(persona));
+    if (it == drift_.end()) return std::nullopt;
+    return it->second;
+}
+
+void SessionRuntime::set_presence(const domain::PrincipalId persona, const domain::PresenceMode mode,
+                                  const char* reason, const Command& cmd) {
+    auto* s = registry_->session(id_);
+    if (s == nullptr) return;
+    auto& slot = s->presence_slot(persona);
+    if (slot.mode == mode) return;   // 幂等：重复设置不产生事件噪声
+    slot.mode = mode;
+    slot.since_tick = clock_.virtual_tick();
+    codec::Encoder p;
+    p.ulid(persona.bytes());
+    p.u8(static_cast<std::uint8_t>(mode));
+    p.text(reason);
+    p.u64(clock_.virtual_tick());
+    emit_fact(events::EventKind::Fact, cmd, "presence.mode_changed", std::move(p).take());
+    OLY_LOG_DEBUG(session, "session presence persona={} mode={} reason={} sid={}", persona.str(),
+                  domain::presence_mode_name(mode), reason, id_.str());
+}
+
+void SessionRuntime::advance_timeline(const domain::PrincipalId persona, const bool active) {
+    if (!active) return;   // dormant：连漂移也停
+    constexpr std::uint64_t kDayTicks = 86400;   // 1 虚拟拍 = 1 秒
+    const auto day = clock_.virtual_tick() / kDayTicks;
+    auto& t = drift_[domain::ulid_key(persona)];
+    if (t.agenda_cursor != 0 && t.last_day == day) return;   // 同一天只漂一次（幂等）
+    // 种子化漂移：hash(persona, day) 的纯函数——不调模型、同输入同结果，
+    // 因此"独处 24h 之后长什么样"在重放里逐字节可复现。
+    codec::Encoder e;
+    e.ulid(persona.bytes());
+    e.u64(day);
+    const auto h = sha256(e.span());
+    t.last_day = day;
+    t.mood = static_cast<std::uint8_t>(std::to_integer<std::uint32_t>(h.bytes[0]) % 8);
+    t.position = static_cast<std::uint8_t>(std::to_integer<std::uint32_t>(h.bytes[1]) % 8);
+    t.energy_milli = static_cast<std::uint16_t>(
+        400 + (std::to_integer<std::uint32_t>(h.bytes[2]) % 6) * 100);
+    ++t.agenda_cursor;
+}
+
+void SessionRuntime::check_dormant(const std::uint64_t now_ms, const Command& cmd) {
+    constexpr std::uint64_t kDormantMs = 24ull * 3600 * 1000;
+    if (dormant_) return;
+    if (now_ms < last_activity_ms_ || now_ms - last_activity_ms_ < kDormantMs) return;
+    dormant_ = true;
+    for (auto& [persona, driver] : drivers_) {
+        (void)driver;
+        set_presence(persona, domain::PresenceMode::Dormant, "24h_unattended", cmd);
+    }
+    if (!dormant_announced_) {
+        dormant_announced_ = true;
+        codec::Encoder p;
+        p.u64(last_activity_ms_);
+        p.u64(now_ms);
+        emit_fact(events::EventKind::Fact, cmd, "world.dormant_entered", std::move(p).take());
+        OLY_LOG_DEBUG(session, "session dormant entered idle_ms={} sid={}", now_ms - last_activity_ms_,
+                      id_.str());
+    }
+}
+
+void SessionRuntime::wake_on_mention(const Command& cmd, const std::string& text) {
+    // 用户回到会话：dormant 一律醒（"有人来了"），solo 只有被点名才醒
+    // （没被点名的独处角色不该因为别人说话就结束独处）。
+    for (auto& [persona, driver] : drivers_) {
+        (void)driver;
+        const auto mode = presence_of(persona);
+        if (mode == domain::PresenceMode::Dormant) {
+            set_presence(persona, domain::PresenceMode::Social, "user_entered", cmd);
+            continue;
+        }
+        if (mode != domain::PresenceMode::Solo) continue;
+        const auto* pr = registry_->persona(persona);
+        if (pr == nullptr || pr->bodies.empty()) continue;
+        const auto& name = pr->head().name;
+        if (!name.empty() && text.find(name) != std::string::npos) {
+            set_presence(persona, domain::PresenceMode::Social, "mention", cmd);
+        }
+    }
+    // 有人说话 = 会话不再无人值守（下次进入 dormant 需重新计满 24h）
+    dormant_ = false;
+    dormant_announced_ = false;
 }
 
 std::size_t SessionRuntime::advance_clock(const uint64_t now_ms) {
@@ -574,6 +693,10 @@ Result<void> SessionRuntime::check_permission(const Command& cmd, std::string& r
         case CmdAction::ClockFastForward:
             d = judge(domain::Action::ClockControl);
             break;
+        case CmdAction::PresenceSet:
+            // P31：在场模式影响"角色是否出现在 attention 候选集"，属导演权
+            d = judge(domain::Action::DirectorControl);
+            break;
         case CmdAction::Tick:
             d = Decision::ok();   // 系统事件（调度器来源）
             break;
@@ -618,6 +741,8 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 }
             }
             activity_pending_ = true;   // 有人说话 = 活动（P31 dormant 判据在下个 turn 重置）
+            // P31：用户进入会话 → dormant 醒；solo 被点名 → 醒（并写 mode_changed 供 explain）
+            wake_on_mention(cmd, cmd.text);
             break;
         }
         case CmdAction::AdvanceRead:
@@ -726,7 +851,38 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             // P31：被注入即视为"有人来了"，dormant 计时重置。
             ++context_only_;
             activity_pending_ = true;
+            // P31：inject 是导演直接推剧情 → 独处/休眠角色一律切回 social（reason=inject）
+            for (auto& [persona, driver] : drivers_) {
+                (void)driver;
+                set_presence(persona, domain::PresenceMode::Social, "inject", cmd);
+            }
+            dormant_ = false;
+            dormant_announced_ = false;
             return 1;
+        }
+        case CmdAction::PresenceSet: {
+            // P31：显式设置在场模式（运维/导演面；测试与 M3 的个人时间线 API 共用）
+            const auto mode = cmd.text == "solo"     ? domain::PresenceMode::Solo
+                            : cmd.text == "dormant"  ? domain::PresenceMode::Dormant
+                                                     : domain::PresenceMode::Social;
+            const auto reason = cmd.director_kind.empty() ? std::string{"explicit"}
+                                                          : cmd.director_kind;
+            // 目标是行为主体：未指定（nil）= 本会话所有挂驱动的角色
+            if (!cmd.on_behalf_of.is_nil()) {
+                set_presence(cmd.on_behalf_of, mode, reason.c_str(), cmd);
+            } else {
+                for (auto& [persona, driver] : drivers_) {
+                    (void)driver;
+                    set_presence(persona, mode, reason.c_str(), cmd);
+                }
+            }
+            if (mode == domain::PresenceMode::Dormant) {
+                dormant_ = true;
+            } else if (mode == domain::PresenceMode::Social) {
+                dormant_ = false;
+                dormant_announced_ = false;
+            }
+            return 0;
         }
         case CmdAction::ClockSet: {
             // ── P32 ② 导演层变速 ──────────────────────────────────────
@@ -1154,7 +1310,14 @@ Result<ContentId> SessionRuntime::snapshot_now() const {
     SnapshotData s;
     s.seq = committed_seq();
     s.ticks = ticks_;
-    if (const auto* sess = registry_->session(id_); sess != nullptr) s.messages = sess->messages;
+    if (const auto* sess = registry_->session(id_); sess != nullptr) {
+        s.messages = sess->messages;
+        // P31：在场模式随快照走（锚之前的迁移不会被重放）；排序保证字节稳定
+        s.presence.reserve(sess->presence.size());
+        for (const auto& [k, pr] : sess->presence) s.presence.emplace_back(k, pr);
+        std::sort(s.presence.begin(), s.presence.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
     return write_snapshot(snap_dir_, s);
 }
 
