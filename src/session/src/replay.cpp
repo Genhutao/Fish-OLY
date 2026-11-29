@@ -128,6 +128,15 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
         if (e.type == "world.dormant_entered") {
             r.dormant = true;
         }
+        // ── P26 Canon 版本指针 ────────────────────────────────────────
+        // 折叠最后一次切换目标即可（指针历史属观测面，恢复态只需要"现在生效的
+        // 是哪一版"）；历史 message 不携带 canon 字段，provenance 不被追改。
+        if (e.type == "canon.switched") {
+            codec::Decoder d(e.payload_bin);
+            auto target = d.text();
+            (void)d.text();   // reason（审计用）
+            if (d.ok()) r.canon = std::move(target);
+        }
         if (e.type == "decision.recorded") {            // 尾部携带绝对虚拟拍号（P32 追加字段；旧读端忽略尾字节）。只作锚点，
             // 不做逐拍推算——中间被取消的拍没有 decision，推不出来也不该编造。
             codec::Decoder d(e.payload_bin);

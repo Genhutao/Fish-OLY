@@ -297,6 +297,14 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
     {
         WsClient c1;
         c1.connect(*port, "tok-root");
+        // 确定性锚点：等第 3 条角色应答落流再订阅（避免订阅时机抖动导致重放条数不足）
+        REQUIRE(poll_until([&] {
+            const auto res = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {},
+                                       {{"Authorization", "Bearer tok-root"}});
+            return http_body(res).find("夜话3") != std::string::npos;
+        }));
+
         c1.send(bj::serialize(bj::value{bj::object{
             {"op", "subscribe"},
             {"streams", bj::array{"session:" + sid.str()}},
@@ -610,6 +618,154 @@ TEST_CASE("E3.5 扇出：按流索引投递（订阅隔离 + 退订生效）", "
     post_to(s1, "扇出-A-2");
     REQUIRE(saw_text(c1, "扇出-A-2"));
     REQUIRE(c2.read_frame(400).empty());
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// ── P18/P29：统一入口顺序 + 分层契约 ─────────────────────────────────────
+// P18：trace_id → 鉴权 → 幂等键 → schema 校验 → 资源解析 → 权限 decide → 命令入队；
+//      拒绝不解析资源、不唤醒角色（非成员 Peer 调用零会话激活）。
+// P29：/v1 stable vs /v1/experimental（显式 opt-in + stage 响应头）。
+TEST_CASE("P18/P29：契约分层 + 入口段序 + 零激活拒绝", "[golden][api-contract]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-contract-" + UlidFactory{}.next().str());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.tick_period_ms = 50;
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FCX");   // 非成员 Peer
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal a;
+        a.id = persona;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(s.registry().add_principal(a).has_value());
+        domain::Principal p;
+        p.id = peer;
+        REQUIRE(s.registry().add_principal(p).has_value());
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{p}));
+        s.identity_shard().drain_once();
+    }
+    auto& host = s.bootstrap_host();
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "月下庭院。";
+        sess.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        sess.members.push_back(domain::Member{persona, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        REQUIRE(host.create_session(sid, 0).has_value());
+    }
+    s.allow(sid, root);
+    s.auth().register_token("tok-root", root);
+    s.auth().register_token("tok-peer", peer);   // 非成员 Peer 的合法 token
+
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    // ── P29：stage 响应头 + 实验命名空间 opt-in ─────────────────────────
+    {
+        const auto res = http_call(*port, http::verb::get, "/v1/me", {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(res.result_int() == 200);
+        CHECK(std::string{res["X-OLY-Contract-Stage"]} == "stable");
+    }
+    {
+        // 无 opt-in → 412（机制层拒绝在路由之前）
+        const auto res = http_call(*port, http::verb::get, "/v1/experimental/contract");
+        CHECK(res.result_int() == 412);
+        CHECK(std::string{res["X-OLY-Contract-Stage"]} == "experimental");
+        // 显式 opt-in → 200（鉴权仍须过：实验端点不豁免 Bearer）
+        const auto ok = http_call(*port, http::verb::get, "/v1/experimental/contract", {},
+                                  {{"X-OLY-Experimental", "opt-in"},
+                                   {"Authorization", "Bearer tok-root"}});
+        CHECK(ok.result_int() == 200);
+        CHECK(std::string{ok["X-OLY-Contract-Stage"]} == "experimental");
+        // 实验命名空间未登记端点 → 404（仍属 experimental stage）
+        const auto nf = http_call(*port, http::verb::get, "/v1/experimental/nope", {},
+                                  {{"X-OLY-Experimental", "opt-in"},
+                                   {"Authorization", "Bearer tok-root"}});
+        CHECK(nf.result_int() == 404);
+        CHECK(std::string{nf["X-OLY-Contract-Stage"]} == "experimental");
+    }
+
+    // ── P18 ④：schema 校验先于资源解析（坏 body 在不存在的会话上 → 400 非 404）──
+    {
+        const auto res =
+            http_call(*port, http::verb::post, "/v1/sessions/01ARZ3NDEKTSV4RRFFQ69G5ZZZ/messages",
+                      R"({"nope":1})", {{"Authorization", "Bearer tok-root"}});
+        CHECK(res.result_int() == 400);
+    }
+
+    // ── P18 ③：幂等键先于 schema（同键 + 坏 body → 仍按重放应答）──────────
+    std::string cid;
+    {
+        const auto res = http_call(*port, http::verb::post,
+                                   "/v1/sessions/" + sid.str() + "/messages",
+                                   R"({"text":"（用户）契约。"})",   // NOLINT
+                                   {{"Authorization", "Bearer tok-root"},
+                                    {"Idempotency-Key", "p18-idem"}});
+        REQUIRE(res.result_int() == 202);
+        cid = bj::value_to<std::string>(bj::parse(http_body(res)).at("command_id"));
+    }
+    {
+        const auto res = http_call(*port, http::verb::post,
+                                   "/v1/sessions/" + sid.str() + "/messages",
+                                   R"({"broken":true})",   // NOLINT
+                                   {{"Authorization", "Bearer tok-root"},
+                                    {"Idempotency-Key", "p18-idem"}});
+        REQUIRE(res.result_int() == 202);   // 重放短路，不进 schema
+        const auto v = bj::parse(http_body(res));
+        CHECK(bj::value_to<std::string>(v.at("command_id")) == cid);
+        CHECK(bj::value_to<bool>(v.at("replayed")));
+    }
+
+    // ── P18 ⑥：非成员 Peer 调用零会话激活 ───────────────────────────────
+    uint64_t head_before = 0;
+    {
+        const auto res = http_call(*port, http::verb::get, "/v1/sessions/" + sid.str(), {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(res.result_int() == 200);
+        head_before = bj::value_to<uint64_t>(bj::parse(http_body(res)).at("head_seq"));
+    }
+    {
+        // decide 拒绝：命令登记为 denied（202 + command_id，审计面契约不变），
+        // 不入会话队列——零激活
+        const auto res = http_call(*port, http::verb::post,
+                                   "/v1/sessions/" + sid.str() + "/messages",
+                                   R"({"text":"（路人）借道发言。"})",   // NOLINT 语法合法、语义越权
+                                   {{"Authorization", "Bearer tok-peer"}});
+        REQUIRE(res.result_int() == 202);
+        const auto poll_cid = bj::value_to<std::string>(bj::parse(http_body(res)).at("command_id"));
+        CHECK(poll_until([&] {
+            const auto r2 = http_call(*port, http::verb::get, "/v1/commands/" + poll_cid, {},
+                                      {{"Authorization", "Bearer tok-root"}});
+            return http_body(r2).find("\"denied\"") != std::string::npos;
+        }));
+    }
+    {
+        const auto res = http_call(*port, http::verb::get, "/v1/sessions/" + sid.str(), {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        const auto head_after = bj::value_to<uint64_t>(bj::parse(http_body(res)).at("head_seq"));
+        CHECK(head_after == head_before);   // 会话未被激活（无事件追加）
+    }
 
     s.stop();
     std::error_code ec;

@@ -16,6 +16,7 @@
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/autonomy.hpp"
+#include "oly/session/canon.hpp"
 #include "oly/session/clock.hpp"
 #include "oly/session/tier.hpp"
 
@@ -49,6 +50,7 @@ enum class CmdAction : uint8_t {
     ClockSet = 12,         // 变速（P32：read_seq = 千分比，text = session/world/principal_attributed）
     ClockFastForward = 13, // 快进（P32：read_seq = 虚拟拍增量，text = 原因；不触发模型）
     PresenceSet = 14,      // 在场模式（P31：text = social/solo/dormant，director_kind = reason）
+    CanonSwitch = 15,      // Canon 版本指针切换（P26：text = 新 canon 内容，director_kind = reason）
 };
 
 // ── P13 收件目的（inbox 边界）────────────────────────────────────────────
@@ -152,6 +154,10 @@ public:
         // P22：当前生效制品集哈希（空 = 未接制品库）。decision.recorded 尾部记录它，
         // 使"这条决策用的是哪套代码"可审计、可定位到具体历史集合。
         std::function<ContentId()> artifact_set_hash;
+        // P26：canon 在线切换产品开关（**默认关闭**——提案裁剪：产品选择开启）。
+        // 关闭态 switch 命令直接 denial（cmd.denied / canon:switch-disabled），
+        // 事件流零影响；开启后 canon.switched 事实走会话流，重放自动复原。
+        bool canon_switch_enabled = false;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -192,6 +198,8 @@ public:
 
     // P13 生命周期读面：turn = 已打开的 turn 数；step = 当前 turn 内已执行到第几步。
     uint64_t turns() const noexcept { return turn_; }
+    // P26 观测面：canon 指针（switch 历史 / effective_at）
+    const canon::Pointer& canon_pointer() const noexcept { return canon_ptr_; }
     uint32_t current_step() const noexcept { return step_; }
     InboxCounts inbox() const noexcept {
         return InboxCounts{turn_inbox_.size(), step_inbox_.size(), context_only_};
@@ -331,6 +339,9 @@ private:
     IdentitySource identity_src_;   // 身份快照源（F3：准入时按需读取，非一次性副本）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
     std::function<ContentId()> artifact_hash_src_;   // P22：制品集哈希源（空 = 未接）
+    // P26：canon 指针（初始 = created 时的会话 canon；switch 历史随事实流复原）
+    canon::Pointer canon_ptr_{std::string{}};
+    bool canon_switch_enabled_ = false;   // 产品开关（Deps::canon_switch_enabled）
     config::Values session_values_{};    // 会话层解析值（config.set 依序应用；重放还原）
     config::Effective effective_{};      // 生效配置（含包络钳制 + 内容寻址 id）
     uint8_t applied_log_level_ = 255;    // P03：已套用的进程日志级别（255 = 未套用）

@@ -57,6 +57,9 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
     rt.step_trace_ = deps.step_trace;
+    rt.canon_switch_enabled_ = deps.canon_switch_enabled;
+    rt.canon_ptr_ = canon::Pointer{s->canon};   // P26：指针初始 = created 时 canon
+    rt.canon_ptr_.set_enabled(rt.canon_switch_enabled_);   // 产品开关同步到指针状态机
     rt.last_activity_ms_ = now_ms;
     rt.effective_ = config::finalize(config::Values{});
 
@@ -110,6 +113,11 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
         }
     }
     for (const auto& [key, pr] : rec->presence) s2->presence[key] = pr;
+    // P26：锚后发生过 canon 切换 → 注册表 canon 复原到最新目标
+    // （历史 message 不携带 canon 字段，provenance 天然不被追改；指针在下方 rt
+    // 构造后以 s2->canon 为初始——它已是最新目标）
+    const bool canon_switched = rec->canon.has_value();
+    if (canon_switched) s2->canon = *rec->canon;
 
     SessionRuntime rt;
     rt.id_ = id;
@@ -143,6 +151,10 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.paused_ = rec->paused;
     rt.frozen_ = rec->frozen;
     rt.step_trace_ = deps.step_trace;
+    rt.canon_switch_enabled_ = deps.canon_switch_enabled;
+    // P26：指针初始 = 折叠后的 canon（锚后发生过切换 → 已是最新目标）
+    rt.canon_ptr_ = canon::Pointer{s2->canon};
+    rt.canon_ptr_.set_enabled(rt.canon_switch_enabled_);   // 产品开关同步到指针状态机
     rt.last_activity_ms_ = now_ms;
     rt.dormant_ = rec->dormant;              // P31：休眠态随重放复原（不重写 dormant_entered）
     rt.dormant_announced_ = rec->dormant;
@@ -702,6 +714,10 @@ Result<void> SessionRuntime::check_permission(const Command& cmd, std::string& r
             // P31：在场模式影响"角色是否出现在 attention 候选集"，属导演权
             d = judge(domain::Action::DirectorControl);
             break;
+        case CmdAction::CanonSwitch:
+            // P26：canon 切换牵动世界观（Owner/Admin = Admin+ 档，与导演权同级）
+            d = judge(domain::Action::DirectorControl);
+            break;
         case CmdAction::Tick:
             d = Decision::ok();   // 系统事件（调度器来源）
             break;
@@ -888,6 +904,29 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 dormant_announced_ = false;
             }
             return 0;
+        }
+        case CmdAction::CanonSwitch: {
+            // ── P26 Canon 版本指针 ────────────────────────────────────
+            // 权限已过（Owner/Admin）。flag 关闭 → denial 不产生切换事实
+            // （关闭态与既有黄金流逐字节一致）。目标 = text，原因 = director_kind。
+            const auto deny = [&](const char* code) {
+                codec::Encoder p;
+                p.text(code);
+                emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
+                return 0;
+            };
+            if (!canon_switch_enabled_) return deny("canon:switch-disabled");
+            if (cmd.text.empty()) return deny("canon:empty-target");
+            // at_seq = 切换前流头；只有 seq > at_seq 的装配用新 canon
+            const auto sw = canon_ptr_.apply_switch(s->head_seq, cmd.text,
+                                                    cmd.director_kind, cmd.actor);
+            if (!sw) return deny(sw.error().code.c_str());
+            codec::Encoder p;
+            p.text(cmd.text);
+            p.text(cmd.director_kind.empty() ? std::string{"operational"} : cmd.director_kind);
+            emit_fact(events::EventKind::Fact, cmd, "canon.switched", std::move(p).take());
+            s->canon = cmd.text;   // 域投影：后续装配用新 canon（历史消息 provenance 不变）
+            return 1;
         }
         case CmdAction::ClockSet: {
             // ── P32 ② 导演层变速 ──────────────────────────────────────

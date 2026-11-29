@@ -1,4 +1,6 @@
 #include "oly/api/server.hpp"
+#include "oly/api/contract.hpp"
+#include "oly/domain/permissions.hpp"
 
 #include "oly/log/log.hpp"
 
@@ -443,8 +445,8 @@ std::optional<bj::object> body_object(const http::request<http::string_body>& re
     }
 }
 
-http::response<http::string_body> handle_impl(Server::Impl& impl,
-                                              const http::request<http::string_body>& req) {
+http::response<http::string_body> handle_route(Server::Impl& impl,
+                                               const http::request<http::string_body>& req) {
     const std::string target{req.target()};
     const auto qpos = target.find('?');
     const auto seg = split_path(std::string_view{target}.substr(0, qpos));
@@ -524,6 +526,79 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── P18 统一入口顺序（messages POST）──────────────────────────────
+    // trace_id → 鉴权（上方已过）→ 幂等键 → schema 校验 → 资源解析 →
+    // 权限 decide → 命令入队。幂等/schema 段拒绝发生在资源解析之前
+    // （拒绝时不解析资源）；decide 拒绝发生在入队之前（零会话激活）。
+    // 独立分支置于会话族解析块之前，保证段序不被 family 前置解析污染。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "messages") {
+        // ③ 幂等键先于 schema：重放短路，不解析载荷
+        const std::string idem_key{req["Idempotency-Key"]};
+        if (!idem_key.empty()) {
+            if (const auto it = impl.idem.find(idem_key); it != impl.idem.end()) {
+                bj::object out{{"command_id", it->second}, {"replayed", true}};
+                return json_res(202, std::move(out));   // 幂等重放：同一结果
+            }
+        }
+        // ④ schema 校验
+        auto body = body_object(req);
+        if (!body || !body->contains("text")) {
+            return err_res(400, "validation_failed", "text required");
+        }
+        // ⑤ 资源解析
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto* host = impl.host();
+        if (host == nullptr || host->session(*sid) == nullptr) {
+            return err_res(404, "not_found", "session not found");
+        }
+        // ⑥ 权限 decide（先于入队——非成员 Peer 调用零会话激活）。
+        // 权限源双轨（同会话准入 F3 语义）：快照内无本会话 → 注册表直查。
+        // 拒绝 = 命令登记为 denied（审计面 10 §4.10 契约不变：202 + command_id，
+        // 状态轮询见 denied），**不入会话队列**——会话不被激活、不开 turn。
+        const CommandId cid = CommandId::from_bytes(UlidFactory{}.next().bytes());
+        {
+            const auto snap = impl.identity().snapshot();
+            const auto* acc = snap->session(*sid);
+            const auto d = acc != nullptr
+                               ? domain::check(*snap, *acc, domain::Action::SendMessage, *actor)
+                               : domain::check(impl.owner->registry(), domain::Action::SendMessage,
+                                               *sid, *actor);
+            if (!d.allow) {
+                auto& st = impl.cmds[id_str(cid.bytes())];
+                st.state = "denied";
+                st.inserted_ms = impl.now_ms_();
+                impl.cmd_order_.push_back(id_str(cid.bytes()));
+                impl.sweep_cmds_();
+                bj::object out{{"command_id", id_str(cid.bytes())},
+                               {"denied", d.reason}};
+                return json_res(202, std::move(out));
+            }
+        }
+        // ⑦ 命令入队
+        session::Command c;
+        c.id = cid;
+        c.actor = *actor;
+        c.action = session::CmdAction::SendMessage;
+        c.text = bj::value_to<std::string>((*body)["text"]);
+        // provisional 登记（E2.3：api 线独占；事件推进经 net::post 同线串行）
+        if (!idem_key.empty()) {
+            impl.idem[idem_key] = id_str(cid.bytes());
+            impl.idem_order_.push_back(idem_key);
+        }
+        auto& st = impl.cmds[id_str(cid.bytes())];
+        st.state = "accepted";
+        st.inserted_ms = impl.now_ms_();
+        impl.cmd_order_.push_back(id_str(cid.bytes()));
+        impl.sweep_cmds_();
+        if (!host->post(*sid, std::move(c))) {
+            return err_res(429, "rate_limited", "session inbox full");
+        }
+        bj::object out{{"command_id", id_str(cid.bytes())}};
+        return json_res(202, std::move(out));
+    }
+
     // ── 会话族（M0：会话经引导装配存在）────────────────────────────
     if (seg.size() >= 3 && seg[1] == "sessions") {
         const auto sid = SessionId::from_string(seg[2]);
@@ -531,42 +606,6 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         auto* host = impl.host();
         if (host == nullptr || host->session(*sid) == nullptr) {
             return err_res(404, "not_found", "session not found");
-        }
-
-        // POST /v1/sessions/{id}/messages（10 §4.4：202 + command_id）
-        if (req.method() == http::verb::post && seg.size() == 4 && seg[3] == "messages") {
-            auto body = body_object(req);
-            if (!body || !body->contains("text")) {
-                return err_res(400, "validation_failed", "text required");
-            }
-            const std::string idem_key{req["Idempotency-Key"]};
-            if (!idem_key.empty()) {
-                if (const auto it = impl.idem.find(idem_key); it != impl.idem.end()) {
-                    bj::object out{{"command_id", it->second}, {"replayed", true}};
-                    return json_res(202, std::move(out));   // 幂等重放：同一结果
-                }
-            }
-            const auto cid = CommandId::from_bytes(UlidFactory{}.next().bytes());
-            session::Command c;
-            c.id = cid;
-            c.actor = *actor;
-            c.action = session::CmdAction::SendMessage;
-            c.text = bj::value_to<std::string>((*body)["text"]);
-            // provisional 登记（E2.3：api 线独占；事件推进经 net::post 同线串行）
-            if (!idem_key.empty()) {
-                impl.idem[idem_key] = id_str(cid.bytes());
-                impl.idem_order_.push_back(idem_key);
-            }
-            auto& st = impl.cmds[id_str(cid.bytes())];
-            st.state = "accepted";
-            st.inserted_ms = impl.now_ms_();
-            impl.cmd_order_.push_back(id_str(cid.bytes()));
-            impl.sweep_cmds_();
-            if (!host->post(*sid, std::move(c))) {
-                return err_res(429, "rate_limited", "session inbox full");
-            }
-            bj::object out{{"command_id", id_str(cid.bytes())}};
-            return json_res(202, std::move(out));
         }
 
         // GET /v1/sessions/{id}/messages?before_seq=&limit=（E2.2：尾窗投影 O(limit)，
@@ -674,7 +713,40 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── P29 实验命名空间（skills/plugins/Visit 等未经产品验证的端点）────
+    // stage 头由 handle_impl 统一标记；此处只提供机制验证端点。
+    if (seg.size() >= 2 && seg[1] == "experimental") {
+        if (req.method() == http::verb::get && seg.size() == 3 && seg[2] == "contract") {
+            bj::object out{{"contract_stage", "experimental"},
+                           {"opt_in_header", std::string{contract::kOptInHeader}},
+                           {"note", "experimental endpoints may break without notice"}};
+            return json_res(200, std::move(out));
+        }
+        return err_res(404, "not_found", "unknown experimental route");
+    }
+
     return err_res(404, "not_found", "unknown route");
+}
+
+// ── P18/P29 统一入口壳：trace_id → 契约分层门 → 路由 → stage 头标记 ──────
+http::response<http::string_body> handle_impl(Server::Impl& impl,
+                                              const http::request<http::string_body>& req) {
+    const std::string target{req.target()};
+    // P18 ① trace_id：入口贯穿（X-Request-ID 透传，缺省生成；P19 追踪面接续消费）
+    std::string trace_id{req["X-Request-ID"]};
+    if (trace_id.empty()) trace_id = "tr-" + UlidFactory{}.next().str();
+    // P29 实验命名空间须显式 opt-in（stable 端点不受影响）
+    const auto stage = contract::stage_of(target);
+    if (stage == contract::Stage::Experimental &&
+        !contract::opt_in(std::string_view{req["X-OLY-Experimental"]})) {
+        auto res = err_res(412, "experimental_opt_in_required",
+                           "experimental namespace requires opt-in");
+        res.set(contract::kStageHeader, contract::header_value(contract::Stage::Experimental));
+        return res;
+    }
+    auto res = handle_route(impl, req);
+    res.set(contract::kStageHeader, contract::header_value(stage));
+    return res;
 }
 
 // ── WS 协议（10 §5）─────────────────────────────────────────────────
