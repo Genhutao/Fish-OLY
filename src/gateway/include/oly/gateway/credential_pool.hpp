@@ -4,10 +4,12 @@
 // 为什么需要池：熔断是 (tier, provider) 的状态机，但运营现实是多凭据、不同冷却、
 //   亲和不串味、失败要换号而不是把整个 provider 拉黑。池把"选号"从状态机里拆出来。
 //
-// 分片（kShards）：每凭据固定属一片，选号只在**一个分片内**比 in_flight。
-//   这是"p99 与 key 数无关"的结构性依据——稳态下一次 acquire 触碰 1 片，
-//   片内候选数 = 总数/片数；只有全池冷却（罕见失败路径）才扫全部分片，
+// 分片（shards，构造期可配，默认 8）：每凭据固定属一片，选号只在**一个分片内**
+//   比 in_flight。这是"p99 与 key 数无关"的结构性依据——稳态下一次 acquire 触碰
+//   1 片，片内候选数 = 总数/片数；只有全池冷却（罕见失败路径）才扫全部分片，
 //   last_touched_shards() 把这件事变成可断言的事实。
+//   分片数应随池规模增长：小池配大分片数会让多数分片空转（白扫），
+//   大池配小分片数会让片内比较退化为全表比较。故不做编译期常量。
 //
 // RCU：候选表整册重制 → 原子换手（std::atomic<shared_ptr<const ...>>），
 //   读侧无锁；换表期间在途请求持有的下标仍指旧表——调用方须在换表后重新 acquire。
@@ -82,11 +84,15 @@ struct CredentialState {
 
 class CredentialPool {
 public:
-    static constexpr std::size_t kShards = 8;
+    // 默认分片数（原编译期常量）。部署期可按凭据总数调整——分片数应随池规模
+    // 线性增长（片内候选 = 总数/片数），小池设 8 分片等于多数分片为空转。
+    static constexpr std::size_t kDefaultShards = 8;
 
-    explicit CredentialPool(std::vector<Credential> all);
+    explicit CredentialPool(std::vector<Credential> all,
+                            std::size_t shards = kDefaultShards);
 
     std::size_t size() const noexcept { return slots_.size(); }
+    std::size_t shards() const noexcept { return shards_; }
     std::shared_ptr<const std::vector<Credential>> credentials() const noexcept {
         return creds_.load(std::memory_order_acquire);
     }
@@ -118,8 +124,9 @@ public:
     static uint64_t cooldown_for(ErrorClass cls) noexcept;
 
 private:
-    static std::size_t shard_of(std::size_t idx) noexcept { return idx % kShards; }
+    std::size_t shard_of(std::size_t idx) const noexcept { return idx % shards_; }
 
+    std::size_t shards_ = kDefaultShards;    // 分片数（构造期定容，不随换表变）
     std::vector<Credential> slots_;          // 写侧独占（网关 loop 单写者）
     std::vector<CredentialState> states_;    // 与 slots_ 对齐
     std::atomic<std::shared_ptr<const std::vector<Credential>>> creds_;

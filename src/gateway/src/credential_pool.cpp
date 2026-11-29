@@ -150,8 +150,10 @@ RetryDecision decide_retry(const ErrorInfo& err, const bool streamed, const bool
     return d;
 }
 
-CredentialPool::CredentialPool(std::vector<Credential> all)
-    : slots_(std::move(all)), states_(slots_.size()) {
+CredentialPool::CredentialPool(std::vector<Credential> all, const std::size_t shards)
+    : shards_(shards == 0 ? kDefaultShards : shards),
+      slots_(std::move(all)),
+      states_(slots_.size()) {
     auto snapshot = std::make_shared<const std::vector<Credential>>(slots_);
     creds_.store(std::move(snapshot), std::memory_order_release);
 }
@@ -184,7 +186,7 @@ std::optional<std::size_t> CredentialPool::acquire(const uint64_t now_ms) {
     // 这一片的可用号里取 in_flight 最小者；平手取 id 小者（确定性，与插入序无关）。
     const auto try_shard = [&](const std::size_t shard) -> std::optional<std::size_t> {
         std::optional<std::size_t> best;
-        for (std::size_t i = shard; i < slots_.size(); i += kShards) {
+        for (std::size_t i = shard; i < slots_.size(); i += shards_) {
             const auto& st = states_[i];
             if (st.cooldown_until > now_ms) continue;
             if (!best.has_value()) {
@@ -202,7 +204,7 @@ std::optional<std::size_t> CredentialPool::acquire(const uint64_t now_ms) {
 
     std::size_t touched = 1;
     const std::size_t start = next_shard_;
-    next_shard_ = (next_shard_ + 1) % kShards;
+    next_shard_ = (next_shard_ + 1) % shards_;
     if (auto pick = try_shard(start); pick.has_value()) {
         last_touched_ = touched;
         ++states_[*pick].in_flight;
@@ -210,8 +212,8 @@ std::optional<std::size_t> CredentialPool::acquire(const uint64_t now_ms) {
     }
     // 失败路径（当前片全冷却）：顺次试其余分片；全池无可用才返回 nullopt。
     // 这条路径在"整池被限流"时才出现，扫全表是可接受的代价。
-    for (std::size_t k = 1; k < kShards; ++k) {
-        const std::size_t shard = (start + k) % kShards;
+    for (std::size_t k = 1; k < shards_; ++k) {
+        const std::size_t shard = (start + k) % shards_;
         ++touched;
         if (auto pick = try_shard(shard); pick.has_value()) {
             last_touched_ = touched;

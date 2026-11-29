@@ -103,9 +103,11 @@ std::atomic<int> g_level{static_cast<int>(Level::Info)};
 std::atomic<uint64_t> g_rate_blocked{0};
 
 // 窗口限速（E1.4）：256 槽位，槽状态 = 窗口号<<32 | 本窗口已放行数
+// 槽数是哈希表容量（定长、无锁、热路径零分配）；窗口长度是运维语义，init 可配。
 constexpr std::size_t kRateSlots = 256;
-constexpr uint64_t kRateWindowMs = 1000;
+constexpr uint64_t kRateWindowMsDefault = 1000;
 std::array<std::atomic<uint64_t>, kRateSlots> g_rate_slots{};
+std::atomic<uint64_t> g_rate_window_ms{kRateWindowMsDefault};
 
 }   // namespace
 
@@ -114,7 +116,8 @@ bool allow(const uint64_t key, const uint32_t max_per_window) noexcept {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    const uint64_t window = now / kRateWindowMs;
+    const uint64_t wms = g_rate_window_ms.load(std::memory_order_relaxed);
+    const uint64_t window = now / wms;
     auto& slot = g_rate_slots[key % kRateSlots];
     uint64_t cur = slot.load(std::memory_order_relaxed);
     for (;;) {
@@ -140,6 +143,8 @@ Stats stats() noexcept {
     s.queue_overruns = infra().pool != nullptr ? infra().pool->overrun_counter() : 0;
     s.queue_len = infra().pool != nullptr ? infra().pool->queue_size() : 0;
     s.rate_blocked = g_rate_blocked.load(std::memory_order_relaxed);
+    s.rate_window_ms = g_rate_window_ms.load(std::memory_order_relaxed);
+    s.rate_slots = kRateSlots;
     return s;
 }
 
@@ -153,10 +158,13 @@ spdlog::logger* mlog(const Module m) noexcept {
     return l.get();
 }
 
-void init(const Level level, const char* file_path, const std::size_t queue_cap) {
+void init(const Level level, const char* file_path, const std::size_t queue_cap,
+          const uint64_t window_ms) {
     auto& in = infra();
     const auto lvl = to_spdlog(level);
     g_level.store(static_cast<int>(level), std::memory_order_relaxed);
+    g_rate_window_ms.store(window_ms == 0 ? kRateWindowMsDefault : window_ms,
+                           std::memory_order_relaxed);
 
     // 重建基础设施（幂等：init 可重复调用；池换新，旧 writer 随旧对象析构排空）
     in.pool = std::make_shared<spdlog::details::thread_pool>(

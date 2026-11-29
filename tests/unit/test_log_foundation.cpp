@@ -27,6 +27,26 @@ TEST_CASE("限速门：窗口内配额放行、超额丢弃并计数", "[log][ra
     REQUIRE(log::stats().rate_blocked == before + 1);
 }
 
+TEST_CASE("P1 限速窗口长度可配：init 生效、0 回落默认", "[log][rate][p1]") {
+    // 原实现窗口 1000ms 是编译期常量，位点噪声大的部署无法调整"多久算一个窗口"。
+    // 可证伪：旧实现下 stats().rate_window_ms 不存在（编译失败）；即便只把常量
+    // 换成员但 init 没接上，下面 require(window == 5000) 会红。
+    log::init(log::Level::Info, nullptr, 0, 5000);
+    REQUIRE(log::stats().rate_window_ms == 5000);
+    REQUIRE(log::stats().rate_slots == 256);   // 槽数仍是定长哈希容量
+
+    // 窗口内配额语义不受窗口长度影响：2 放行、第 3 条丢弃
+    REQUIRE(log::allow(200001, 2));
+    REQUIRE(log::allow(200001, 2));
+    REQUIRE_FALSE(log::allow(200001, 2));
+
+    // 0 → 回落默认 1000ms（不产生 除零）
+    log::init(log::Level::Info, nullptr, 0, 0);
+    REQUIRE(log::stats().rate_window_ms == 1000);
+    REQUIRE(log::allow(200002, 1));
+    REQUIRE_FALSE(log::allow(200002, 1));
+}
+
 TEST_CASE("stats：容量与计数可观测（异步队列 + 溢出计数）", "[log][stats]") {
     log::init(log::Level::Info);
     OLY_LOG_INFO(app, "stats probe n={}", 1);

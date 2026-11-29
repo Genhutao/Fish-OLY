@@ -123,7 +123,7 @@ TEST_CASE("P09 选号：分片轮转、in_flight 最小、冷却跳过、稳态�
         const auto idx = pool.acquire(0);
         REQUIRE(idx.has_value());
         REQUIRE(pool.last_touched_shards() == 1);
-        REQUIRE(*idx % CredentialPool::kShards == static_cast<std::size_t>(i));
+        REQUIRE(*idx % pool.shards() == static_cast<std::size_t>(i));
         pool.release(*idx);
     }
 
@@ -160,11 +160,49 @@ TEST_CASE("P09 选号：分片轮转、in_flight 最小、冷却跳过、稳态�
     CredentialPool p5(mk_pool(8));
     for (std::size_t i = 0; i < 8; ++i) p5.cool_down(i, 0, ErrorClass::Rate);
     REQUIRE_FALSE(p5.acquire(0).has_value());
-    REQUIRE(p5.last_touched_shards() == CredentialPool::kShards);
+    REQUIRE(p5.last_touched_shards() == p5.shards());
 
     // 空池：不崩、返回空
     CredentialPool empty(std::vector<Credential>{});
     REQUIRE_FALSE(empty.acquire(0).has_value());
+}
+
+TEST_CASE("P1 分片数构造期可配：片内候选随分片数变化", "[gateway][p09][p1]") {
+    // 原实现 8 是编译期常量，池规模变化时无法调整：16 号配 8 片尚可，
+    // 但 4 号配 8 片会让一半分片恒空（轮转白扫空片）。
+    // 可证伪：旧实现下 shards() 不存在（编译失败）；即便只把常量换成员但
+    // 忘了在 acquire 里用它，下面"每片 1 号"的断言会红。
+    CredentialPool wide(mk_pool(16), 16);   // 每片 1 号
+    REQUIRE(wide.size() == 16);
+    REQUIRE(wide.shards() == 16);
+    // 连续 16 次 acquire 落在 16 个不同分片（起点自增、每片恰一个号）
+    std::vector<bool> seen(16, false);
+    for (int i = 0; i < 16; ++i) {
+        const auto idx = wide.acquire(0);
+        REQUIRE(idx.has_value());
+        REQUIRE(wide.last_touched_shards() == 1);   // 稳态仍只碰 1 片
+        REQUIRE_FALSE(seen[*idx]);                  // 16 片轮转，不该重复
+        seen[*idx] = true;
+        wide.release(*idx);
+    }
+    for (const bool b : seen) REQUIRE(b);
+
+    // 分片数 > 池规模：空片跳过、不崩、仍能选出全部号
+    CredentialPool narrow(mk_pool(4), 8);   // 4 号 8 片 → 后 4 片恒空
+    REQUIRE(narrow.shards() == 8);
+    std::vector<bool> got(4, false);
+    for (int i = 0; i < 8; ++i) {
+        const auto idx = narrow.acquire(0);
+        REQUIRE(idx.has_value());
+        got[*idx] = true;
+        narrow.release(*idx);
+    }
+    for (const bool b : got) REQUIRE(b);
+
+    // 分片数 0 → 回落默认值（不产生 %0 除零）
+    CredentialPool dflt(mk_pool(4), 0);
+    REQUIRE(dflt.shards() == CredentialPool::kDefaultShards);
+    REQUIRE(dflt.acquire(0).has_value());
 }
 
 TEST_CASE("P09 换表（RCU）：同 id 冷却随迁移保留", "[gateway][p09]") {
