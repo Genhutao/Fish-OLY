@@ -55,7 +55,12 @@ find_package(Boost CONFIG QUIET)
 if(Boost_FOUND)
     add_subdirectory(src/exec)
 else()
-    message(STATUS "Boost not found - exec module disabled (vcpkg provides boost-asio)")
+    # gateway/session/api/tests 均硬依赖 Oly::exec（见各自 CMakeLists 的 DEPS）——
+    # "Boost 缺失则禁用 exec" 是假的：配置会在解析这些依赖时失败，且报错点远离真因。
+    # 改为在真因处 FAIL，避免把缺依赖误报成 "target Oly::exec not found"。
+    message(FATAL_ERROR "Boost (asio/beast/json) is a hard dependency of Oly::exec, "
+                        "Oly::gateway, Oly::session and Oly::api. "
+                        "Install via vcpkg (see docs/00) before configuring.") 
 endif()
 
 add_subdirectory(src/domain)

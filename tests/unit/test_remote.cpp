@@ -302,3 +302,23 @@ TEST_CASE("BYOM 隐私边界：转发包结构上不含密钥", "[byom][byom9]")
     CHECK(got[0].prompt == "（用户）在吗");
     CHECK(got[0].max_tokens == 64);
 }
+
+TEST_CASE("BYOM 回归：反复 bind 不丢条目（CAS 循环内 move 的防线）", "[byom][byom10]") {
+    // FIX-1 回归：bind 曾在 CAS 循环内 move 实参，并发重试时会插入空 key/空 outbox。
+    // 现在参数是按值传入、循环内从原值复制——反复 bind 每一轮都必须是完整条目。
+    Registry reg;
+    for (int i = 0; i < 200; ++i) {
+        const std::string id = "cli-" + std::to_string(i);
+        reg.bind(id, std::make_shared<Outbox>(), caps_of(false, false, false, 4096));
+    }
+    CHECK(reg.client_count() == 200);
+    for (int i = 0; i < 200; ++i) {
+        const std::string id = "cli-" + std::to_string(i);
+        CHECK(reg.find(id) != nullptr);
+        CHECK(reg.caps_of(id).has_value());
+    }
+    // 同名重连（insert_or_assign）仍只占一个条目
+    reg.bind("cli-0", std::make_shared<Outbox>(), caps_of(true, false, false, 8192));
+    CHECK(reg.client_count() == 200);
+    CHECK(reg.caps_of("cli-0")->max_context == 8192);
+}

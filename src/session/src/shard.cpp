@@ -88,6 +88,13 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
+    // 与 create_session 同一套装配：恢复会话若漏接 writer/post_to_loop，会退到
+    // default_writer_lane（失去本分片的组提交归属）且完成回调不回本 loop——
+    // 表现为恢复后的会话写路径与新建会话不一致（P25 预算表之外）。
+    d.writer = deps_writer_;
+    d.post_to_loop = [io = &io_](std::function<void()> fn) {
+        boost::asio::post(*io, std::move(fn));
+    };
     if (sink_) {   // 空 sink 不挂钩子：on_commit 在 append 与 clear 之间调用，
                    // 空包装器会抛 bad_function_call → 批滞留 → seq 永久失配
         d.on_commit = [sink = sink_](const std::vector<events::EventEnvelope>& facts) {

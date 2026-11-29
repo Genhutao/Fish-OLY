@@ -86,3 +86,12 @@ cost.recorded(actor, on_behalf_of, tier, tokens, 引用)  —— 唯一记账事
 ## 7. 商业化挂接
 
 订阅档位 = 平台对链根的 `quota.granted`；升级/降级 = 追加/替换授予事件。计费系统未来只是这棵树的一个写入方，引擎无感知。
+
+## 工程修订（原 14 号文档 §4.1 拆入）
+
+| 原冻结文本 | 现行修订 | 依据 |
+|---|---|---|
+| §2「Σ children ≤ self_limit 硬不变量」 | 改为 `allocated + leased_inflight ≤ self_limit`；借入只吃父未分配池，带过期归还 | C7 / P28 |
+
+补充：`QuotaTree` 已接入准入管线的 `QuotaLease` 阶段；BYOM 请求不占用服务端 token 预算，
+但引擎侧决策次数仍受配额约束。配置包络 Envelope 当前不可热调——见 docs/16 L5。

@@ -142,3 +142,44 @@ TEST_CASE("异步网关：取消信号打断等待（operation_aborted，不伪�
     // 取消后网关仍执行了 submit（已投递），但调用方未收到伪造完成 → 计数为 1
     REQUIRE(gw.counters().submitted == 1);
 }
+
+// A-EX 回归：网关 loop 被长任务占住时，drive 必须靠 deadline 返回 timed_out，
+// 而不是永久挂起会话协程。此前注释声称 8s 兜底但实现无 timer——本测试可证伪。
+TEST_CASE("A-EX：网关 loop 卡住时 async_submit 靠 deadline 超时返回", "[gateway-async][aex]") {
+    boost::asio::io_context gw_ctx;
+    boost::asio::io_context caller_ctx;
+    FakeProvider prov;
+    gateway::Gateway gw(prov);
+    const auto gw_ex = gw_ctx.get_executor();
+
+    // 占住网关 loop 250ms；调用方 deadline 仅 50ms → 必然先超时
+    boost::asio::post(gw_ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(250)); });
+
+    std::promise<int> done_p;   // ec.value()
+    auto done_f = done_p.get_future();
+    boost::asio::co_spawn(
+        caller_ctx,
+        [&]() -> boost::asio::awaitable<void> {
+            gateway::CompletionRequest req;
+            req.prompt = "test";
+            auto [ec, ref] = co_await gateway::GatewayAsync::async_submit(
+                gw_ex, gw, std::move(req), 0, std::chrono::milliseconds(50));
+            done_p.set_value(ec ? ec.value() : 0);
+        }(),
+        boost::asio::detached);
+
+    auto gw_guard = boost::asio::make_work_guard(gw_ctx);
+    auto caller_guard = boost::asio::make_work_guard(caller_ctx);
+    std::thread gw_thread([&] { gw_ctx.run(); });
+    std::thread caller_thread([&] { caller_ctx.run(); });
+
+    // 必须在网关占用结束(250ms)之前就返回；给 1.5s 测试上界留出调度余量
+    REQUIRE(done_f.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready);
+    const int ec_val = done_f.get();
+    CHECK(ec_val == boost::asio::error::timed_out);
+
+    caller_guard.reset();
+    gw_guard.reset();
+    gw_thread.join();
+    caller_thread.join();
+}

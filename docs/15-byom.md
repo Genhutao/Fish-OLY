@@ -33,21 +33,30 @@
 接入任何真实 HTTP provider 后，一次 `complete()` = 一次 HTTP 往返阻塞整片网关 loop。
 BYOM 更甚：客户端回包是外部事件，等待时间是秒到分钟量级，根本不能同步等。
 
-## 3. 不迁往 multichannel-gateway-cpp 的理由
+## 3. 分层借鉴 multichannel-gateway-cpp（不是整体迁移，也不是全盘拒绝）
 
 调研了该参考项目的全链条：`Task`/`CoroScheduler`/`CurlMultiEngine`/`BoundedSpScQueue`/
 `CoroSemaphore`/`when_all`/`CircuitBreakerGuard`/`DirectApiKeyChannel`，以及它的线程门禁。
 
-它是一个**无状态 HTTP 代理**：转发完即结束，没有会话域、事件溯源、配额树、扮角一致性。
-OLY 的网关是一个**有状态单写者域**：车道、熔断、配额预留结算、成本台账、`decision.recorded`
-归因，都是产品审计面的一部分。整体替换等于把这些全部丢掉。
+必须把**领域层**和**执行器层**分开看，不能因为其中一层不合适就拒绝另一层：
 
-真正该借鉴的是它的**纪律**，已吸收到 OLY：
+| 层 | 参考项目 | OLY | 裁决 |
+|---|---|---|---|
+| 领域 | 无状态 HTTP 代理：转发完即结束 | 有状态单写者域：车道、熔断、配额预留结算、成本台账、`decision.recorded` 归因 | **保留 OLY**（这些是产品审计面，迁移等于丢掉） |
+| 执行器 | 惰性 `Task` + 对称转移 + `CoroScheduler`（post 纪律） + `CurlMultiEngine` 单事件线程 + 有界 `CoroSemaphore` + `when_all` 计数闩 | `GatewayAsync::drive`：每次 tick 每角色 2× `channel`+`std::function` 分配，**无 deadline timer**，`gw_exec` 停止或 op 阻塞时会话协程无限挂起 | **采纳参考项目形态**，见 docs/16 改造项 A-EX |
+
+承认一处此前的判断错误：曾以「OLY 已用 asio + GatewayAsync，具备等价能力」为由拒绝借鉴执行器。
+审查证据（docs/16 G4）表明二者**不等价**——OLY 现行方案缺少惰性任务、对称转移、
+显式 deadline 与有界并发。这是包袱思维，已撤销。
+
+已吸收的纪律：
 
 | 参考项目纪律 | OLY 落点 |
 |---|---|
 | 回调线程只 post 就绪句柄，绝不内联 resume | `GatewayAsync::drive` + 本文 `begin/take` |
 | 提交后立即返回，结果经 sink 回投 | `LLMProvider::begin` / `take` / `abort` |
+| 惰性任务 + 对称转移（无栈增长） | **待落地**：A-EX 改造项 |
+| 显式 deadline + 有界并发 | **待落地**：A-EX 改造项（现行仅靠 `req.deadline_ms`） |
 | 数据面零临时线程、有界池投递 | E4 门禁（`gate_scan.hpp`） |
 | 每 host 独立熔断 + RAII 幂等记录 | P09 分片凭据池 + 熔断滑窗 |
 

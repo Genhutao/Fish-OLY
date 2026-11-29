@@ -201,3 +201,12 @@ struct Relationship {
 - 创建者默认 FollowHead；分享目标默认 Pin(当时版本)；公开角色被关注默认 FollowHead（可自降级 Pin）。
 - 同步流程全部是身份流事件：`card.edited → share.offered → share.accepted | share.kept`。
 - 会话内的生效版本：邀请时以**邀请者的关系绑定**初始化；Follow 会话自动前进并注入 `persona.card_changed`；Pin 会话保持到会话 Owner 手动前进。**一个会话内一个生效版本**（同室成员眼中只有一个 X）。
+
+## 工程修订（原 14 号文档 §4.1 拆入）
+
+| 原冻结文本 | 现行修订 | 依据 |
+|---|---|---|
+| §4「改世界观只能 fork」 | 新增 canon 版本指针与在线切换（`canon.switched`），**默认关闭**；历史 message 不携带 canon 字段，provenance 不被追改 | C5 / P26 |
+
+注意：现行实现的 canon 类型尚未统一为 ContentId，且恢复后指针 history 为空
+（`effective_at` 依赖 history）——见 docs/16 R8。这是已知待修项，不代表修订被撤回。

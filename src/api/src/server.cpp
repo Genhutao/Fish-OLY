@@ -837,9 +837,17 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 conn->post_text(bj::serialize(bj::value{std::move(sync)}));
                 {
                     const std::scoped_lock lk(conn->mu);
-                    auto& sub = conn->subs.emplace_back();
-                    sub.sid = sid->bytes();
-                    sub.next_seq = last + 1;
+                    // 同一连接对同一会话重复 subscribe 必须更新游标而非追加：
+                    // 否则 subs 随重复订阅线性增长，publish/signal 每帧遍历放大。
+                    auto it = std::find_if(conn->subs.begin(), conn->subs.end(),
+                                           [&](const auto& s) { return s.sid == sid->bytes(); });
+                    if (it == conn->subs.end()) {
+                        auto& sub = conn->subs.emplace_back();
+                        sub.sid = sid->bytes();
+                        sub.next_seq = last + 1;
+                    } else {
+                        it->next_seq = last + 1;   // 续订：以本次 sync 的 to_seq 为准
+                    }
                 }
                 impl.fan_attach(Server::Impl::stream_key(sid->bytes()), conn);   // E3.5
             }

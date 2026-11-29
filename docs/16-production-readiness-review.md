@@ -1,0 +1,374 @@
+# 16 · 生产就绪审查（冗余 · 阻塞 · 上限 · 包袱）
+
+> 状态：审查报告，2026-11-29。所有结论均带 file:line 取证。
+> 本文同时承担 14 号文档中「审计结论」的历史归档——14 号文档后续只保留为实施记录，
+> 其仍有效的设计语义修订已拆散入 docs/00/02/07/09/13。
+
+## 0. 审查方法与判定口径
+
+- 四个维度并行取证：冗余数据与格式、热路径阻塞/锁/资源、锁死上限、包袱与过期文档；
+- 判定口径：**热路径** = 每请求/每拍/每事件经过的代码；停机、引导、测试直连不算热路径；
+- 对 14 号文档的每条“现行缺陷”逐一回查代码，区分「已修复」「部分修复」「仍存在」。
+
+## 1. 结论摘要
+
+| 维度 | 结论 | 严重度 |
+|---|---|---|
+| 冗余数据源 | 身份主表双源、配置权重四份镜像、presence 五份、canon 四种形态；会话元数据快路径缺失 | 高 |
+| 冗余格式 | 单事件规范编码 4–5 次；三种 64 位键字节序相反；快照 upcaster 是必要冗余 | 高 |
+| 热路径阻塞 | 网关同步 provider 已改造；但 API io 线程仍同步扫段、ERROR 日志同步旁路、writer 组提交固定 2ms | 高 |
+| 锁死上限 | 会话迁移未实现（SessionRouter 生产零引用）、网关域水平扩展是假的、Envelope 不可热调 | 高 |
+| 包袱代码 | 源码 TODO 已清零；多数新模块生产消费者为零；14 号文档大量条目已过期 | 高 |
+| 文档体系 | 14 号文档混杂计划/审计/设计修订；5 份专题文档缺失仍有效的语义修订 | 高 |
+
+### 0.1 本轮已修的真 bug（审查过程中取证并修复）
+
+| # | 问题 | 位置 | 修复 |
+|---|---|---|---|
+| FIX-1 | `Registry::bind` 的 CAS 重试循环内 `std::move(client_id/box)`，并发重试会插入空 key 与空 outbox | `src/remote/src/remote.cpp:29-53` | 改为每轮从原值复制 |
+| FIX-2 | `recover_session` 未接 `d.writer` / `d.post_to_loop`，恢复会话退到默认 writer 车道且完成不回本 loop | `src/session/src/shard.cpp:89-96` | 与 `create_session` 同套装配 |
+| FIX-3 | WS 重复 subscribe 无去重，`subs` 随请求线性增长并放大每帧扇出 | `src/api/src/server.cpp:840` | 按 sid 查重，重复则更新游标 |
+
+修复后全量（含 A-EX deadline 回归）14866 断言 / 266 用例绿。
+
+## 2. 冗余数据源与数据格式
+
+### 2.1 已修复（14 号文档记录但现状不同）
+
+- **D1 消息双源**：`PerceivedMessage` 已删除，感知窗口直接引用 `domain::Msg`
+  （`src/domain/domain.hpp:94`）。14 号文档的 D1 已过期。
+- **D4/D11 幂等双表无界**：`sweep_cmds_()` 已实现 TTL + FIFO 清扫
+  （`src/api/src/server.cpp:398-413`），`seen_` 有 `kSeenCap=8192`
+  （`src/session/src/session_runtime.cpp:208-210`）。已修复。
+- **D5 配置双状态**：驱动每拍从 `Effective` 组装 `DeliberationConfig`，
+  是**每拍栈上重建**（`deliberation.cpp` prepare），无持久双源。已可接受。
+- **D2 全链解码**：`SegmentStore::read_range` 已有批次索引快路径
+  （`src/logdb/src/store.cpp:370+`，`index_` + `upper_bound`），
+  `build_index()` 与 `index_batches()` 已落地（`store.hpp:63`）。部分修复。
+
+### 2.2 仍存在
+
+**R1 `GET /sessions/{id}` 每次从创世全链扫描**（高）
+- 证据：`src/api/src/server.cpp:648-650`
+  `impl.replay(*sid, 0, kReplayLimit)`，只为取第一条 `session.created`；
+  `kReplayLimit=10000`（`server.cpp:45`）。
+- 影响：会话数 × 历史长度线性增长；`GET /me/sessions`（列表）若逐个调用会更糟。
+- 建议：会话元数据**派生索引**（session_id → created 事实的 seq + payload），
+  随事件提交维护，N2 可重建；REST 读索引而非重放。
+
+**R2 `GET /messages` 尾部取末 N 条仍全链扫**（中）
+- 证据：`server.cpp:629` `replay(sid, 0, kReplayLimit)`，然后 `msgs.erase(msgs.begin())`
+  取末尾 limit 条（`server.cpp:639`）。
+- 建议：段索引支持**倒序读**（从末尾批次向前），或复用 R1 的派生索引。
+
+**R3 事件编码每事件重复计算三次**（中）
+- 证据：`src/logdb/src/store.cpp` append 路径 `canonical_bytes` 估尺寸 →
+  `seal`/`chain_hash(canonical_bytes)` → `encode_envelope` 内部再算一次。
+- 影响：会话 loop 上每事件 3× 编码 CPU（`kGroupMax=64` 批放大）。
+- 建议：`encode_envelope` 返回编码后字节与哈希，上层复用；不做三遍。
+
+**R4 配置副本仍在每拍重建**（低）
+- `DeliberationConfig` 每拍栈上组装是可接受的（无持久双源），
+  但 `config::Values ↔ DeliberationConfig` 字段映射是手写逐字段拷贝，
+  加字段时易漏。建议加 compile-time 字段清单或统一的 view 结构。
+
+**R5 快照 upcaster 链冗余**（保留）
+- `snapshot` v1/v2/v3 相邻 upcaster 是**必要的历史兼容冗余**，不建议合并；
+  但需在文档中标注淘汰窗口（当前缺失）。
+
+**R6 身份主表双源 + 快照缺会话**（高）
+- `Server::registry_`（`api/server.hpp:66`）与 `identity::Shard::registry_`
+  （`identity/shard.hpp:98`）在引导期分别灌入同一批主体/角色
+  （`app/server_main.cpp:61-76`）；会话只写入前者，`CreateSessionCmd` 从未 post 给身份分片；
+  `IdentitySnapshot.sessions` 因此恒空，权限裁决的「快照优先、注册表兜底」双路径
+  （`session_runtime.cpp:731-736`）实际常驻兜底分支。
+- 建议：唯一持有者 = 身份分片；Server 侧引导后冻结；补 `CreateSessionCmd` 或
+  删掉快照里的 sessions 并加「snapshot 必须含本会话」断言。
+
+**R7 配置权重四份镜像 + 预算两份且未接线**（高）
+- `config::Weights` → `config::Values::weights`/`Patch::weights` →
+  `session::AttentionWeights` → `DeliberationConfig::weights`，每拍逐字段拷贝 8 个数
+  （`deliberation.cpp:93-95`）。
+- 更严重：`config::Values::budgets` 与 `session::SlotBudgets::share` 两套，
+  **且 `assemble_board` 调用时根本没传 budgets**（`deliberation.cpp:195`）——
+  配置面预算对行为零影响，但 `content_id` 声称「同 id 同行为」。
+- 建议：`using AttentionWeights = config::Weights`；统一 Slot 枚举与地板表；
+  把 `Effective.budgets` 真正传入 `assemble_board`。
+
+**R8 canon 四种形态 + presence 五份**（高）
+- canon：文档规定 ContentId（`docs/02:68`），实现是 `Session::canon` 字符串
+  （`domain.hpp:105`）、`canon::Pointer` 字符串、Snapshot `Recovered::canon` 字符串、
+  `world_ref` 为 ContentId 且**从未由 canon 派生**（`deliberation.hpp:46` 默认 nil）。
+  恢复时 `canon_ptr_` 只从最终 canon 构造、history 为空（`session_runtime.cpp:158`），
+  而 `effective_at()` 依赖 history（`canon.hpp:65-71`）——重启后指针历史丢失。
+- presence：`Session::presence`、`SessionAccess::presence`、`SnapshotData::presence`、
+  `Recovered::presence`、事件载荷、`drift_` 个人时间线共六处。
+  `recover` 用快照 presence 叠加事件，但 `replay.cpp:28` 从 seq 0 全量读且
+  无条件折叠所有 presence 事件（`replay.cpp:114-123`）——快照段与事件重放重复。
+- 建议：统一 `CanonId = ContentId`；`recover` 改为 `read_range(snap.seq+1, …)`，
+  只折锚后事件。
+
+**R9 REST 消息尾窗重启后静默截断 + 撤回未过滤**（高）
+- `msg_tail_`（`server.cpp:329`）由提交事件增量构建，重启后只含新事件；
+  REST 只在 key 完全缺失时才回退日志（`server.cpp:617-643`），老会话重启后
+  `GET /messages` 返回不完整数据。
+- `server.cpp:377` 注释承诺「撤回标记读时过滤」，但全文件无 `recalled` 引用——
+  撤回消息仍被返回。
+- 建议：尾窗启动从日志重建至 512 条；撤回过滤移到唯一读函数。
+
+**R10 三种 64 位键字节序相反**（高）
+- `UlidId::key()` 小端前 8 字节（`id.hpp:31-37`），
+  `domain::ulid_key` 大端左移（`domain.hpp:195-201`），
+  `SessionRuntime::key` 又手写一遍大端（`session_runtime.cpp:33-39`）。
+  网关账本用小端 key，注册表/路由用大端——同名 `key()` 语义相反，跨模块比较必错。
+- 建议：只保留一个大端 `ulid_prefix_key`，另一个改名 `little_endian_bucket_key`。
+
+**R11 单事件规范编码 4–5 次**（高）
+- `emit_fact` 先 seal（`session_runtime.cpp:646`）→ store 覆写 prev_hash 后再次 seal
+  （`store.cpp:327-331`）→ `encode_envelope` 再算 canonical_bytes（`envelope.cpp:31-35`）
+  → `decode_envelope` 校验再算（`envelope.cpp:62`）→ tier 镜像又算（`tier.cpp:43`）。
+- 建议：`encode_envelope` 返回 canonical+hash 供 store 直接 raw 写入。
+
+## 3. 热路径阻塞、锁与资源
+
+### 3.1 已修复
+
+- **B1/B5 logdb 同步写、snapshot 同步写**：writer 车道已落地
+  （`src/exec/include/oly/exec/writer_lane.hpp`），`SessionRuntime::drain` 默认走
+  异步提交 + `run_ready_completions()` 轮询；`block` 形态只在测试直连
+  （`session_runtime.cpp:1314`），`quiesce` 只在停机（`:1371`）。**热路径无阻塞**。
+- **B2 网关同步 provider**：本轮已改造，`LLMProvider::begin/take/abort` +
+  `kMaxInflight=256` 在途表；`pump()` 先 `poll_inflight()` 非阻塞领取。
+- **L4 日志同步 flush**：`src/log/src/log.cpp` 已用 spdlog async_logger +
+  `RoutingSink` 分流（`log.cpp:22-60`）。已修复。
+- **B3 单 io 线程**：`cfg.api_io_threads` 已参数化（`server.cpp:975`）。已修复。
+- **B13 WS 重放自断连**：已分帧 yield + `kReplayCap=1024` 独立水位
+  （`server.cpp:801-820`）。已修复。
+- **B11 无界增长**：见 2.1，已加界。
+
+### 3.2 仍存在
+
+**P1 `GET /sessions/{id}` / `GET /messages` 全链扫描在 api io 线程**（高）
+- 与 R1/R2 同源。14 号文档承诺的「api 侧按流环形索引（E2.5）」未落地
+  （全仓无 `replay_cache` 之类的结构），这是**计划未完成**而非“已修复”。
+- 生产影响：一个深史会话的 REST 读会占住 io 线程，同分片的 WS 帧被推迟。
+
+**P2 `fan_mu` 扇出索引锁**（低，保留）
+- 证据：`server.cpp:266` `std::mutex fan_mu`，`fan_attach/detach` 在订阅/断连时加锁
+  （`:274/:285/:297`），**不在每事件扇出路径**。
+- 判定：订阅是低频操作，锁粒度可接受；不建议为它引入 RCU 复杂度。
+
+**P3 事件 JSON 序列化在会话 loop**（中）
+- `on_commit_` 由 writer 回投到会话 loop 执行（`complete_batch`），
+  其中 `publish` 做 `event_to_json` + 扇出。若订阅者多，这是 O(事件×订阅者) 在会话 loop。
+- 建议：序列化下沉到 api io 线程（只投 `EventEnvelope` 引用或拷贝），
+  会话 loop 只做领域状态收口。
+
+**P4 cmd 表清扫是 O(n) 的偶发尖峰**（低）
+- `sweep_cmds_()` 里 `std::erase_if(cmds, ...)` 是全表扫（`server.cpp:401`），
+  虽然只在超容量时触发，但 4096 条 × 60 次/秒的写路径会造成周期性抖动。
+- 建议：TTL 轮转分桶，避免全表 erase_if。
+
+**P5 API io 线程同步扫段（A1，高）**
+- `server.cpp:420-424` 的 `replay()` 每次调用都会 `SegmentStore::open`
+  （`store.cpp:222-256`：扫描目录 + 逐条解码 + 建索引），`GET /sessions/{id}`
+  （`:650`）、消息兜底（`:629`）、WS subscribe（`:801`）都在 api io 线程上做。
+- 影响：深史会话的一次 REST 读会冻结同 io 分片上的所有 WS 连接。
+- 建议：缓存只读 `SegmentStore` + 索引，replay 移出 io 线程。
+
+**P6 fsync 实际未启用（D1，高）**
+- `store.hpp:24` `fsync_on_commit = false`，全仓无任何地方设为 true；
+  `store.cpp:359-363` 的 `sync()` 只做 `fflush`，`_commit/fsync` 分支永不执行。
+- 影响：与「先持久后可见」的 durability 声明不符——掉电可能丢失已确认事件。
+- 建议：生产装配显式启用；writer 车道把 fsync 纳入组提交窗口；
+  在 nightly 恢复矩阵中加断电演练。
+
+**P7 ERROR 同步旁路日志（L1，中，有意取舍）**
+- `log.cpp:36-40`：ERROR 及以上直接在调用线程 `s->log(msg)`，
+  经 spdlog 的 mt sink 内部锁写文件。这在 io/loop 线程上是真同步 IO。
+- 判定：这是「不变量违例必达」的**有意设计**，但生产环境 ERROR 若频繁
+  （如坏 BYOM 客户端），会造成热点。建议：ERROR 旁路改独立有界队列 +
+  单独 writer，仍保证不丢（队列满时降级为 stderr 直写）。
+
+**P8 writer 车道固定 2ms 聚合 + 单槽背压（S1/S2，中高）**
+- `writer_lane.hpp:121` `sleep_for 2ms` 是每批固定挂起；
+  `session_runtime.cpp:1281-1309` 单 in_flight 槽，writer 满时保留批重试。
+- 若完成通知因 loop 停止丢失，slot 永不 reset（`:1344`），该会话后续批永久被挡。
+- 建议：in_flight 加超时回收/重投；组提交窗口参数化。
+
+**P9 门禁盲区（高）**
+- `gate_scan.hpp:35-49` 未覆盖 `std::jthread`、`std::future::wait`、
+  `std::atomic<std::shared_ptr>`、`fopen/fread/fwrite/fflush/fsync/_commit`、
+  spdlog sink 内部锁；`:51` 明确 tests 目录不在扫描范围。
+- 影响：P5/P6/P7 均未被门禁发现。
+- 建议：扩充门禁令牌集；把「第三方内部锁」纳入人工登记清单。
+
+## 4. 锁死上限的架构
+
+| 常量 | 位置 | 性质 | 建议 |
+|---|---|---|---|
+| `kMailboxSlots=1024` | `remote.hpp:45` | BYOM 同时在途上限，**直接锁死吞吐** | 参数化，按客户端数配置 |
+| `kOutboxCapacity=64` | `remote.hpp:49` | 每客户端待下发队列，慢客户端会被拒 | 参数化，与客户端协商 |
+| `kMaxInflight=256` | `gateway.hpp:325` | 网关每分片异步在途上限 | 参数化（编译快照） |
+| `kShards=8` | `credential_pool.hpp:85` | 凭据池分片数，按 key 数线性扩展时锁死 | 配置化 |
+| `kReplayLimit=10000` | `server.cpp:45` | REST/WS 重放上限，与 R1/P1 组合 | 改索引后自然消解 |
+| `kGroupMax=64` | `writer_lane.hpp:166` | 组提交批大小，影响写吞吐 vs 延迟 | 参数化 |
+| `kSeenCap=8192` | `session_runtime.hpp:87` | 幂等窗口；超出后重投递视同新命令 | 有意为之，文档标注 |
+| `kMaxDepth=8` | `lineage.hpp:39` | fork 链深上限（03 §4 默认） | 有意为之，配置可覆盖 |
+| `kWriterThreads=1` | `log.cpp:26` | 日志 writer 线数，P25 预算表登记 | 有意为之 |
+
+**L1 会话迁移协议未实现**（高）
+- `shard.hpp:12` 注释称「会话迁移（01 §1）随 M1」，但代码中无迁移路径；
+  `shard.hpp:181-183` `shard_for = key % shards_.size()` 硬路由；
+  `shard.cpp:181` 对迁移中的竞态直接 `continue` 丢命令。
+- `SessionRouter::bind/rebind/unbind/loop_of`（`exec/session_router.hpp:18-42`）
+  造好了但**生产零引用**（仅 `tests/unit/test_session_router.cpp` 使用）。
+- 影响：会话被永久绑定到取模分片，无法缩容/再平衡/故障转移；
+  分片数必须在部署期定容，否则改配置即全量会话错路由。
+- 建议：Host 接入 `SessionRouter`，用 `rebind` 原子改绑替代取模；
+  或在文档中显式声明「分片数不可变」并移除 `SessionRouter` 包袱。
+
+**L2 网关域水平扩展是假的**（高）
+- `gateway/domain.hpp:21` `loop_count=1` 默认；`:28` 单一 Gateway；
+  `:39` `publish_compiled` 固定 post 到 `at(0)`——即使 loop_count 调大，
+  编译快照也只投 loop0，其余 loop 空闲。
+- 建议：按 loop 分配 Gateway 实例，或明确声明网关单片。
+
+**L3 身份域固定单片**（中）
+- `identity/shard.hpp:5`「M0 单片，多片路由属 M1」未兑现；
+  `server.cpp:964` 固定 `create(1)`、`at(0)`。身份变更吞吐单点。
+
+**L4 入口和 WriterLane 容量硬编码**（高）
+- `src/app/src/server_main.cpp:46-48`：`session_loops=2 / api_io_threads=2 / tick=100ms`
+  写死在入口，非 env/CLI 注入。
+- `writer_lane.hpp:56-57,166`：`capacity=128 / coalesce_ms=2 / kGroupMax=64`，
+  `server.cpp:967` 用默认构造——生产无法注入。全进程单一 store_writer 线。
+- `gateway/credential_pool.hpp:85` `kShards=8` 编译期固定。
+- `log.cpp:25-26` 日志队列 8192 / writer=1 固定。
+- 建议：`ServerConfig` 暴露上述 Options，从 env/CLI 注入。
+
+**L5 配置包络 Envelope 不可热调**（高）
+- `config.hpp:87-97` 的 `k_max=8 / cooldown_max=20 / recall_max=16 / 地板 0.12/0.60`
+  全是编译期常量；`config.cpp:118,255-258` clamp 写死 `Envelope{}`；
+  注释自承「运营经进程流下发属后续批」——未实现。
+- 影响：每拍决策上限、召回上限、权重地板无法运营调整，必须重编译。
+- 建议：Envelope 纳入 platform 配置 blob 或进程流，注入 `clamp/finalize`。
+
+**L6 网关编译快照换型点存在但未接线**（中）
+- `CompiledConfig` 原子换手已实现（`gateway.cpp:78-91`），
+  但 `src/app`、`src/api` 都不创建 `gateway::Domain` / 调用 `publish_compiled`。
+- 影响：`lane_depth`、`BreakerConfig` 生产不可调。
+- 建议：把 `lane_depth` 纳入 `config::Values` 并完成装配。
+
+**L7 防御性上限（保留，不建议参数化）**
+`kSeenCap=8192`（幂等窗）、`kPerceiveWindow=64`、`BeatRing kCap=1024`、
+`kMaxDepth`（域 32 / 谱系 8）、`kMaxReplyBytes=256KB`（不可信输入）、
+`trace kMaxSteps=16`、`sandbox` 退避 100ms–30s、`reflection kQueueCap=1024`、
+`artifact kHistoryCap=64`、`clock kMaxRateMilli=64×`——均为防无界内存/防环/安全上界，
+保留并在文档标注即可。
+
+## 5. 包袱代码与过期测试/接口
+
+### 5.1 生产消费者为零的模块
+
+统计 `src/<m>/` 之外引用 `oly/<m>/` 的生产源文件数：
+
+| 模块 | 外部生产者 | 判定 |
+|---|---|---|
+| seam | 0 | 仅测试；可逆注册 seam 未接宿主 |
+| sandbox | 0 | 仅测试；沙箱闸未接 deliberation |
+| lineage | 0 | 仅测试；fork/flatten 未接 api |
+| reflection | 0 | 仅测试；反思层未接 P3 车道 |
+| tier | 0 | 仅测试；PG tierer 未接归档流 |
+| rpc | 0 | 仅测试；通道复用未接 Transport |
+| remote | 1 | 网关已接，api 面未接 |
+| schedule | 0 | 仅测试；宿主排程未接拍泵 |
+| artifact | 0 | 生产仅 Gate A 种子（tests） |
+| skill | 1 | ToolHost 已接目录就绪性 |
+| quota | 1 | 网关/准入已接 |
+
+**判定**：这些不是“死代码”——它们是已落码但**未接线**的能力。包袱在于
+“文档称已落码即完成”，实际生产路径不可用。处置：为每个模块列出接线点清单，
+纳入后续批次；或将长期不接线的模块移入 `experimental/`。
+
+### 5.2 过期测试与接口
+
+- 源码 TODO/FIXME 实际为 **0**（唯一 grep 命中是 `seg-XXXXXXXX.log` 文件名占位符）。
+- `test_archive.cpp → test_tier.cpp` 改名已完成（`42b1859`），无残留。
+- 14 号文档列的多数“现行缺陷”已修复，但文档仍以现状口吻留存（见 2.1/3.1）。
+
+### 5.3 文档体系问题（高）
+
+- `docs/14-m2-engineering-plan.md` 混杂四类内容：
+  ① 历史审计（§1）、② 实施计划（§2-3）、③ **仍有效的设计修订**（§4.1）、
+  ④ 风险与索引（§5-6）。
+- §4.1 的 5 条设计语义修订**从未拆入** docs/00/02/07/09/13：
+  - 同种子逐字节一致限定为同版本（Gate A/B）→ 应入 docs/13
+  - 线程预算表替代「线程数=核数」→ 应入 docs/00
+  - 只读工具结果可缓存 → 应入 docs/07
+  - 配额树不变量改为 `allocated + leased_inflight ≤ self` → 应入 docs/09
+  - canon.switch 版本指针 → 应入 docs/02
+- 后果：读者看 docs/00–13 得到的是 v1.0 语义，与实现不符。
+
+## 6. 改造优先级
+
+1. **P0 性能**：R1/P1（会话元数据索引 + REST 读索引）；
+2. **P0 正确性**：无（当前测试全绿，无已知现行 bug）；
+3. **P1 非阻塞**：P3（JSON 序列化下沉）、R3（事件编码三遍合一）；
+4. **P1 上限参数化**：BYOM 三个常量、网关 kMaxInflight、凭据池分片；
+5. **P2 文档**：拆散 14 号文档，把 §4.1 融入专题文档；
+6. **P2 接线**：按 5.1 清单逐模块接线或归档。
+
+## 7. 改造项清单（按优先级）
+
+> 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，
+> 是否立即执行只依据取证与风险，不依据惯性。
+
+### A-EX 执行器层（高，应优先于局部微优化）
+
+现行 `GatewayAsync::drive` 每次 tick 每角色分配 2× channel + std::function，
+无 deadline timer；`gw_exec` 停止或 op 阻塞时会话协程无限挂起
+（`async.hpp:41-58`，`deliberation.cpp:326` 注释声称 8s 兜底但实际只有 `req.deadline_ms`）。
+
+更优形态（采纳 multichannel-gateway-cpp 的执行器设计，不动 OLY 领域层）：
+
+1. 惰性 `Task<T>` + 对称转移 `final_suspend → continuation`（无栈增长）；
+2. 执行器绑定 `any_io_executor`，resume 只 `post`，回调线程绝不内联；
+3. `async_wait_with_deadline(op, timeout_ms)`：deadline timer 与结果 channel 竞速，
+   到期返回 `operation_aborted`，不依赖上游自觉；
+4. `CoroSemaphore` 式有界并发上限（替代现在的「无界 co_spawn」）；
+5. `when_all` 式批量收集用于多角色并行决策，计数闩先登记再自减。
+
+### P0 性能
+
+- R1/P1：会话元数据派生索引 + REST 读索引（消除 `GET /sessions` 全链扫描）；
+- R9：REST 尾窗从日志重建 + 撤回过滤移到唯一读函数；
+- P5：缓存只读 SegmentStore，replay 移出 api io 线程。
+
+### P1 正确性与非阻塞
+
+- P6：fsync 生产启用 + 断电演练进入 nightly 恢复矩阵；
+- P3/R11：事件 JSON 序列化下沉、规范编码一次算完；
+- S2：in_flight 超时回收（防 slot 永不 reset）；
+- A4：subs 已按 sid 去重（本轮已修）；
+- G5：Registry CAS 循环 move 已修（本轮已修）。
+
+### P1 上限参数化
+
+- BYOM 三常量、网关 kMaxInflight/lane_depth、凭据 kShards、WriterLane Options、
+  日志容量、入口 loop/io 数从 env/CLI 注入；
+- Envelope 纳入 platform 配置下发。
+
+### P2 架构接线
+
+- Host 接入 `SessionRouter` 实现会话迁移（当前 `rebind` 生产零引用）；
+- 身份多片、网关按 loop 分配实例；
+- 未接线的 9 个模块按 docs/16 §5.1 清单逐项接线或归档。
+
+### 保留但需说明理由的分离（非包袱）
+
+- 快照 upcaster 链：历史兼容必要冗余，保留但补淘汰窗口说明；
+- 段存储 / 快照双格式：生命周期不同（段不可变归档、快照可重建），保留；
+- Shadow / Durable 分层：P23 明确取舍，保留；
+- `fan_mu`：订阅低频，锁粒度可接受——**但需在 nightly 中测订阅风暴**，
+  若成为热点则按 A-EX 的 post 纪律改 RCU，不预设结论。

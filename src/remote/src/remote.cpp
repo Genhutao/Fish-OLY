@@ -29,7 +29,10 @@ void Registry::bind(std::string client_id, std::shared_ptr<Outbox> box, const Ca
     for (;;) {
         auto cur = table_.load(std::memory_order_acquire);
         auto next = std::make_shared<Table>(*cur);
-        next->clients.insert_or_assign(std::move(client_id), std::make_pair(std::move(box), caps));
+        // 关键：insert_or_assign 的两个实参必须每轮重试都从**原值**复制。
+        // 若在循环内 move，首次 CAS 失败后 client_id/box 已空，重试会插入空 key
+        // 与空 outbox（并发 bind 时才触发，单测难复现）。
+        next->clients.insert_or_assign(client_id, std::make_pair(box, caps));
         auto expected = cur;
         if (table_.compare_exchange_strong(expected, std::move(next), std::memory_order_acq_rel,
                                            std::memory_order_acquire)) {
