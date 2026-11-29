@@ -28,6 +28,8 @@ add_executable(oly_tests
     unit/test_artifact.cpp
     unit/test_seam.cpp
     unit/test_schedule.cpp
+    unit/test_skill.cpp
+    unit/test_sandbox.cpp
     unit/test_config.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
@@ -51,6 +53,8 @@ target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core
     Oly::seam
+    Oly::skill
+    Oly::sandbox
     Oly::schedule
     Oly::codec
     Oly::events
