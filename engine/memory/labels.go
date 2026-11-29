@@ -1,6 +1,9 @@
 package memory
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // 18 类通用标签。演示版只保留判定最简单的 12 类，词表匹配、不是理解。
 var tagWords = map[string][]string{
@@ -19,6 +22,8 @@ var tagWords = map[string][]string{
 }
 
 // Tag 返回命中的标签 key。纯词表匹配，认得出「住院」，认不出「他说得轻描淡写」。
+// 输出排序后返回：实时与重放两条路径各自调本函数，必须得到同样的顺序，
+// 否则巩固重放一致性会在 map 迭代顺序上偶发翻车。
 func Tag(text string) []string {
 	out := make([]string, 0, 3)
 	for key, words := range tagWords {
@@ -29,5 +34,6 @@ func Tag(text string) []string {
 			}
 		}
 	}
+	sort.Strings(out)
 	return out
 }

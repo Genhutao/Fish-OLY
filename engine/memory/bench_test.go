@@ -51,6 +51,9 @@ func BenchmarkSearchMatch(b *testing.B) {
 	st := benchSeed(b, benchSlots)
 	sc := Scope{User: "bench-user", Role: "bench-role"}
 	texts := benchTexts(benchSlots)
+	// 预热：ApplyWrite 建库后槽向量是懒算的，先跑一次把全库向量算好缓存，
+	// 否则 b.N=1 的冷启动会把向量计算混进检索成本。
+	st.Search(texts[0], sc, 3, 40)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		st.Search(texts[i%len(texts)], sc, 3, 40)
@@ -72,6 +75,8 @@ func BenchmarkWriteDupScan(b *testing.B) {
 	st := benchSeed(b, benchWrite)
 	sc := Scope{User: "bench-user", Role: "bench-role"}
 	texts := benchTexts(benchWrite)
+	// 预热：同上，先把全库槽向量算好，扫描成本才是稳态的。
+	st.WriteDetailed(sc, "F", texts[0], 40, 3, nil)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		st.WriteDetailed(sc, "F", texts[i%benchWrite], 40, 3, nil)
