@@ -90,6 +90,11 @@ Decision check_impl(const Src& src, const Sess& s, const Action action, const Pr
             if (!chain && s.owner != actor) return Decision::deny("rollback is owner-only");
             return Decision::ok();
 
+        case Action::CompactBoard:
+            // 压缩替换模型可见历史（原文仍在日志里可审计），与回滚同权：Owner。
+            if (!chain && s.owner != actor) return Decision::deny("compact is owner-only");
+            return Decision::ok();
+
         case Action::EditCard: {
             // 卡片所有权链从**属主**起算（target 是卡片实体，不是权限来源）；
             // 角色自改的显式授权边随 M1 grants 接入（02 §6 ③）

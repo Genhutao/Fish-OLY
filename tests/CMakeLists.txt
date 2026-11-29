@@ -20,10 +20,12 @@ add_executable(oly_tests
     unit/test_identity_shard.cpp
     unit/test_memory_store.cpp
     unit/test_memory_temporal.cpp
+    unit/test_memory_decay.cpp
     unit/test_quota.cpp
     unit/test_config.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
+    golden/test_compact_surface.cpp
     golden/test_snapshot_replay.cpp
     golden/test_deliberation_e2e.cpp
     golden/test_memory_pipeline.cpp

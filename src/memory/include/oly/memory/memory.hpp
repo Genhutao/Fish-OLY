@@ -65,6 +65,19 @@ struct LongTermEntry {
     double confidence = 1.0;      // 置信度 [0,1]：候选自身确定性（冲突不覆盖，双条并存）
     uint64_t observed_seq = 0;    // 观测位点（同 seq 域；裁决后继是否已生效）
     MemoryId supersedes{};        // 本条取代的旧条（nil = 不取代）
+
+    // ── P34 衰减三细节（docs/14 §3 M2-4 / 提案 §4.2 P34）─────────────
+    // ① 衰减从 imp0 起算且**永不写回**：写回会让每次召回再衰减一次——越常被
+    //   召回越快遗忘（自我强化），且把读路径变成写入方，破坏"删库重建逐位一致"。
+    //   0 = 未启用衰减：按常量 importance 打分（既有条目语义不变）。
+    double initial_importance = 0.0;
+    // ② 重提刷新：最后被提及的位点（同 seq 域）。0 = 从未重提（回落 observed_seq）。
+    //   旧事被重新提起即重新变"新"——近因取 max(observed_seq, last_seq)。
+    uint64_t last_seq = 0;
+    // ③ 标签：只做**零重合保底**——正文零关键词重合时凭标签浮到册底（不被相关性闸
+    //   丢弃），但不压过任何正文命中；有正文命中时标签只加 base 的千分之一做 tie-break。
+    //   标签**不入指纹**（内容寻址只算 sources+content）：标签是元数据，改它不改实体 id。
+    std::vector<std::string> tags;
 };
 
 // 审阅覆盖操作（02 §5.4 / 03 §6：accept|edit|merge|delete|pin_importance）
@@ -101,6 +114,10 @@ struct Recalled {
     double confidence = 1.0;   // 候选置信度
     uint64_t observed_seq = 0; // 观测位点
     MemoryId superseded_by{};  // 取代本条的后继（nil = 无后继；供 explain "被哪条改写"）
+
+    // ── P34 衰减（explain 可解释性）──────────────────────────────
+    double effective_importance = 0.0;   // 衰减后实际参与打分的重要度（不写回条目）
+    uint64_t last_seq = 0;               // 最后提及时点（重提刷新；0 = 未重提）
 };
 
 // 只读快照：写端 publish 整册重制后原子换手（候选/覆盖均低频，M1-1 规模下最简一致形态）。
@@ -111,8 +128,13 @@ public:
     // P35 失效链：已被"此刻有效且已观测"的后继取代的条不召回（时间旅行语义）；
     // 打分 = Q16.16 定点五信号融合（P06：关键词 0.3 / 重要度 0.4 / 近因 0.1 /
     // 置信 0.1 / 溯源密度 0.1），整数比较降序取 limit；平分按内容指纹序（确定性）；
-    // 零重叠且未钉定（pin）不入册——importance 只加权，不豁免相关性；
+    // 零重叠且无标签且未钉定（pin）不入册——importance 只加权，不豁免相关性；
     // pin 是唯一强制浮现通道（向量双召回 → MMR 去重 = usearch 接入后的换型点）
+    //
+    // P34 三细节在打分内生效（默认关闭，历史条目行为不变，黄金逐字节一致）：
+    //   ① initial_importance>0 → 重要度信号取 imp0×衰减(at_seq−last)，**不写回**；
+    //   ② last_seq>0 → 近因信号取 max(observed_seq,last_seq)（重提刷新）；
+    //   ③ tags 命中 → 零正文重合时保底入册；有正文重合时仅 +base/1000 微调。
     //
     // N4 纪律：作用域（persona + 在座主体）是**硬过滤**，先于融合执行且不参与加权——
     // 任何权重都不得让不在座主体的记忆浮现（零泄露）。顺序在实现里逐段可读。
@@ -128,6 +150,8 @@ private:
     // 发布时整册一次算好（写侧低频），召回时不再逐候选重算 bigram（读侧每拍每角色）。
     // 被 Edit/Merge 覆盖改写内容的候选仍按改写后内容现算（覆盖极少，见 recall）。
     std::vector<std::unordered_set<uint32_t>> grams_;
+    // P34：标签二元组（与 entries_ 下标对齐；空标签 = 空集 → 零成本短路）
+    std::vector<std::unordered_set<uint32_t>> tag_grams_;
 
     // P35 派生索引（发布期一次构建，与候选册同序 → 删库重建逐位一致）：
     //   id_index_：MemoryId → entries_ 下标（走失效链需要按 id 取条目）
@@ -149,6 +173,17 @@ public:
     // 人工覆盖（02 §5.4）：by 必须 = 目标候选 owner；目标不存在 → 记"待挂"
     // （重建协议：候选恢复后覆盖自动复效——人工劳动永不丢失）。
     Result<void> review(const ContentId& target, const Review& r);
+
+    // P34 ② 重提刷新：条目被再次提及 → 记最后提及时点（只前进不后退）。
+    // 只动 last_seq 这一元数据字段，不改内容/指纹/失效链——ADD-only 纪律不受影响。
+    // 返回 false = 册内无此 id（静默忽略：重提可能指向已 GC 的旧条）。
+    bool touch(const MemoryId& id, uint64_t at_seq);
+
+    // P34 ② 回滚回退：时间线重置到 at_seq 后，所有"未来"的重提都失效——
+    // last_seq > at_seq 的条目回落（≤ observed_seq 时归零 = 取 observed_seq）。
+    // 不做此步的话，回滚后 explain 会继续显示已撤回的提及，近因分也停在未来。
+    // 返回被回退的条目数。
+    std::size_t rewind(uint64_t at_seq);
 
     // 发布只读快照（整册重制 → 原子换手；写端单线程调用）。
     void publish();

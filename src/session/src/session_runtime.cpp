@@ -4,6 +4,7 @@
 
 #include "oly/domain/permissions.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/session/prompt_board.hpp"
 #include "oly/session/replay.hpp"
 #include "oly/session/snapshot.hpp"
 
@@ -126,10 +127,44 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.effective_ = config::finalize(rt.session_values_);
     rt.recalled_ = std::move(rec->recalled_seqs);
     rt.superseded_from_ = rec->superseded_from;
+    rt.has_compaction_ = !rec->shadowed_seqs.empty();   // P05：回滚重建判据随重放复原
     rt.paused_ = rec->paused;
     rt.frozen_ = rec->frozen;
+
+    // ── P05 崩溃恢复：有 start 无 end = 上次进程死在压缩中途 ────────────
+    // 锁持久化在事件流里，必须显式清：补写一条 board.compact.recovered 并落盘
+    // （此后重放不会再判为遗留）。半途已写下的摘要消息要么已被 summary 取代、
+    // 要么作为普通消息留在流里——两种形态都由 fold 唯一决定，不需要额外修补。
+    if (rec->dangling_compaction != 0) {
+        OLY_LOG_WARN(session, "session compact recovered dangling_start={} sid={}",
+                     rec->dangling_compaction, id.str());
+        codec::Encoder p;
+        p.u64(rec->dangling_compaction);
+        rt.emit_fact(events::EventKind::Fact,
+                     Command{CommandId{}, s->owner, s->owner, CmdAction::Tick, 0, {}},
+                     "board.compact.recovered", std::move(p).take());
+        if (auto w = rt.store_->append(rt.pending_facts_); !w) return unexpected(w.error());
+        rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
+        rt.pending_facts_.clear();
+        // 恢复动作等于改了流尾：head_seq 由 emit_fact 推进，已与 store 对齐
+    }
+
     if (!rt.paused_) rt.wheel_->insert(SessionRuntime::key(id), now_ms + rt.tick_period_ms_);
     return rt;
+}
+
+Result<void> SessionRuntime::reproject_from_log() {
+    // 与 SessionRuntime::recover 走同一个 session::recover：不新造折叠规则，
+    // 否则"运行期投影"与"重启后投影"会分叉（P05 的 effective_view 承诺）。
+    // 快照不参与：回滚后的真相只能在日志里（快照可能停在压缩之后）。
+    auto rec = session::recover(*store_, std::nullopt);
+    if (!rec) return unexpected(rec.error());
+    if (auto* s = registry_->session(id_); s != nullptr) {
+        s->messages = std::move(rec->messages);
+    }
+    OLY_LOG_DEBUG(session, "session reproject after rollback msgs={} sid={}",
+                  registry_->session(id_)->messages.size(), id_.str());
+    return {};
 }
 
 void SessionRuntime::remember(const CommandId id) {
@@ -359,6 +394,9 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         case CmdAction::RecallMessage:
             d = judge(domain::Action::RecallMessage);
             break;
+        case CmdAction::CompactBoard:
+            d = judge(domain::Action::CompactBoard);
+            break;
         case CmdAction::Tick:
             d = Decision::ok();   // 系统事件（调度器来源）
             break;
@@ -533,6 +571,9 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
                 p.u64(kept.value().back().seq + 1);   // at_seq：回滚事实自身将占用的位点
                 return std::move(p).take();
             }());
+            // P05：压缩过的会话，就地裁剪无法把被凝练的原文还给视图（原文只剩日志里
+            // 那一份）——标记待重建，等本批落盘后按日志重放（索引与链已就绪）。
+            if (has_compaction_) reproject_pending_ = true;
             return 0;
         }
         case CmdAction::RecallMessage: {
@@ -559,6 +600,113 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         }
         case CmdAction::Tick:
             break;   // 拍本身无事实
+        case CmdAction::CompactBoard: {
+            // ── P05 压缩事务与 surface replace（docs/14 §3 M2-4）──────────
+            // 事务形态：start（上锁）→ 摘要 message.appended（durable）→
+            //           summary（替换声明：shadowed_seqs + 摘要消息引用）→ end（解锁）。
+            // 锁持久化在事件流里：start 落盘即锁，end 落盘才解；进程在两者之间死掉，
+            // 重启由 recover 检测遗留 start 并补写 board.compact.recovered（一次清锁）。
+            // 单写者纪律：摘要与替换在一条命令内完成，期间不装配新 board（同批串行）。
+            const auto deny = [&](const std::string& why, const char* log) {
+                codec::Encoder p;
+                p.text(why);
+                emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
+                OLY_LOG_DEBUG(session, "session compact denied {} sid={}", log, id_.str());
+                return std::uint64_t{0};
+            };
+            if (frozen_) return deny("director:frozen", "frozen");
+            if (compact_open_ != 0) return deny("compact:in-progress", "in-progress");
+            if (s == nullptr) return deny("compact:no-session", "no-session");
+            const std::uint64_t from = cmd.from_seq, to = cmd.read_seq;
+            if (to < from) return deny("compact:bad-range", "bad-range");
+
+            // 窗口 = 投影内 [from, to] 的原文（已被上次压缩移除的不在其中——
+            // 二次压缩只凝练"当前还看得见"的消息，天然幂等）。
+            // 先把 seq 与文本**拷出来**：后面要往 messages 里追加摘要（vector 重分配），
+            // 持有元素指针会在重分配后悬垂——这是压缩窗内容错乱的经典入口。
+            std::vector<std::uint64_t> win;
+            std::string text;
+            for (const auto& m : s->messages) {
+                if (m.seq < from || m.seq > to) continue;
+                win.push_back(m.seq);
+                if (!text.empty()) text += "；";
+                text += m.text;
+            }
+            if (win.empty()) return deny("compact:empty-window", "empty-window");
+
+            // ① 上锁（start 落盘即事实；崩溃检测以它为准）
+            {
+                codec::Encoder p;
+                p.u64(from);
+                p.u64(to);
+                emit_fact(events::EventKind::Fact, cmd, "board.compact.start",
+                          std::move(p).take());
+            }
+            compact_open_ = pending_facts_.back().seq;
+
+            // 摘要 = 窗口文本确定性折叠（不调模型：同窗同文本，重放零成本；
+            // provider 记 "local-fold"，真模型摘要随 P3 批化接网关后换 provider 字段）
+            constexpr std::size_t kCompactMax = 240;
+            if (text.size() > kCompactMax) {
+                std::size_t cut = kCompactMax;
+                while (cut > 0 && (static_cast<std::uint8_t>(text[cut]) & 0xC0) == 0x80) --cut;
+                text.resize(cut);
+            }
+            const std::size_t tokens = estimate_tokens_heuristic(text);
+
+            // ② 摘要消息（durable，进投影 = surface replace 的"新原文"）
+            {
+                codec::Encoder p;
+                p.ulid(cmd.actor.bytes());
+                p.text(text);
+                emit_fact(events::EventKind::Fact, cmd, "message.appended", std::move(p).take());
+            }
+            const auto sum_seq = pending_facts_.back().seq;
+            const auto sum_idx = pending_facts_.size() - 1;
+            s->messages.push_back(domain::Msg{sum_seq, cmd.actor, text});
+
+            // ③ 替换声明：被凝练的原文 seq 全量列出（重放据此 fold(append/replace)）
+            {
+                codec::Encoder p;
+                p.u32(static_cast<std::uint32_t>(win.size()));
+                for (const auto sq : win) p.u64(sq);
+                p.u64(sum_seq);
+                p.u32(static_cast<std::uint32_t>(tokens));
+                p.text("local-fold");
+                p.text("m1-1");
+                p.content(effective_.content_id.bytes);
+                emit_fact(events::EventKind::Fact, cmd, "board.compact.summary",
+                          std::move(p).take());
+            }
+
+            // ④ causes 回填：摘要消息 → summary（"这条摘要为何存在"可从事件链展开）。
+            // store 落盘时会按 prev_hash 重新 seal，此处回填只为内存视图一致。
+            {
+                auto& msg_ev = pending_facts_[sum_idx];
+                const auto& sum_hash = pending_facts_.back().hash;
+                std::array<std::byte, 16> ref{};
+                std::copy_n(sum_hash.bytes.begin(), 16, ref.begin());
+                msg_ev.causes.push_back(ref);
+                events::seal(msg_ev);
+            }
+
+            // ⑤ 投影替换：原文离开视图，摘要留下（日志全量留存，可审计可考古）
+            std::erase_if(s->messages, [&](const domain::Msg& m) {
+                return m.seq >= from && m.seq <= to;
+            });
+
+            // ⑥ 解锁
+            {
+                codec::Encoder p;
+                p.u64(sum_seq);
+                emit_fact(events::EventKind::Fact, cmd, "board.compact.end", std::move(p).take());
+            }
+            compact_open_ = 0;
+            has_compaction_ = true;
+            OLY_LOG_DEBUG(session, "session compact from={} to={} shadowed={} summary={} sid={}",
+                          from, to, win.size(), sum_seq, id_.str());
+            return 1;
+        }
     }
     return produced;
 }
@@ -651,8 +799,7 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
             std::unique_lock lk(s.mu);
             s.cv.wait(lk, [&s] { return s.done.load(std::memory_order_acquire); });
             complete_batch(in_flight_);
-        }
-        return facts;
+        }        return facts;
     }
     OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={}", id_.str(),
                   items.size(), facts);
@@ -677,7 +824,18 @@ void SessionRuntime::complete_batch(const std::shared_ptr<exec::BatchSlot>& slot
             }
         }
     }
+    // 先取 ok 再释放：slot 是对 in_flight_ 的引用，reset 后即空指针（不可再解引用）
+    const bool batch_ok = slot->ok;
     in_flight_.reset();
+    // P05：回滚跨过压缩 → 本批（含 session.rolled_back）已落盘，此时按日志重建投影：
+    // 就地裁剪无法把被凝练的原文还给视图，重放才能（effective_view 一致性）。
+    if (reproject_pending_ && batch_ok) {
+        reproject_pending_ = false;
+        if (auto r = reproject_from_log(); !r) {
+            OLY_LOG_ERROR(session, "session reproject_fail sid={} code={} what={}", id_.str(),
+                          r.error().code, r.error().message);
+        }
+    }
 }
 
 void SessionRuntime::run_ready_completions() {

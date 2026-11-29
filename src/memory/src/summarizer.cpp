@@ -15,6 +15,45 @@ std::string truncate_utf8(const std::string_view s, const std::size_t max_bytes)
     return std::string{s.substr(0, cut)};
 }
 
+// P34：第二人称改写——按"；"分段，仅替换**段首**主人称指称（用户/该用户/玩家…）为"你"。
+// 只动段首：句中"用户"可能是被讨论的第三方，全局替换会造出假事实。
+// 确定性：同输入同输出；未命中任何词表 = 原样返回（零改动）。
+std::string to_second_person(const std::string_view s, const std::vector<std::string>& terms) {
+    if (terms.empty()) return std::string{s};
+    std::string out;
+    out.reserve(s.size());
+    std::size_t pos = 0;
+    while (pos <= s.size()) {
+        // 多字节匹配（不能 find('；')：0xEF 是全角区首字节，会把"（"等误当分隔符）
+        const std::size_t sep = s.find("；", pos);
+        const std::string_view seg =
+            sep == std::string_view::npos ? s.substr(pos) : s.substr(pos, sep - pos);
+        bool replaced = false;
+        for (const auto& t : terms) {
+            if (t.empty() || seg.size() < t.size()) continue;
+            if (seg.compare(0, t.size(), t) != 0) continue;
+            // 长词优先：命中较长词后不再尝试较短同前缀词（"该用户" 不被 "用户" 截胡）
+            bool shadowed = false;
+            for (const auto& other : terms) {
+                if (other.size() > t.size() && seg.compare(0, other.size(), other) == 0) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (shadowed) continue;
+            out += "你";
+            out += seg.substr(t.size());
+            replaced = true;
+            break;
+        }
+        if (!replaced) out += seg;
+        if (sep == std::string_view::npos) break;
+        out += "；";
+        pos = sep + 3;   // "；" = 3 字节
+    }
+    return out;
+}
+
 }   // namespace
 
 std::vector<LongTermEntry> fold_messages(const SessionId session, const PrincipalId owner,
@@ -44,6 +83,14 @@ std::vector<LongTermEntry> fold_messages(const SessionId session, const Principa
         // 完整度给满（fold 只产完整窗，尾段不产册）——两者都参与 P06 定点融合。
         e.observed_seq = (end - 1)->seq;
         e.confidence = 1.0;
+        // P34 ①：衰减基准在写入侧定型（读侧只用不算改）；last_seq 起点 = 观测位点，
+        // 之后由 Store::touch 按"重提"推进。imp0 ≤ 0 = 不启用衰减。
+        if (cfg.initial_importance > 0.0) {
+            e.initial_importance = cfg.initial_importance;
+            e.last_seq = e.observed_seq;
+        }
+        // P34 ③：标签随候选落册（不入指纹；重建时同 config 产出同标签 → 逐位一致）
+        e.tags = cfg.tags;
 
         // 溯源 = 窗口内消息 seq（上限截前缀，防超长引用链；指纹随之稳定）
         e.source_seqs.reserve(std::min(cfg.window, cfg.max_sources));
@@ -57,7 +104,10 @@ std::vector<LongTermEntry> fold_messages(const SessionId session, const Principa
             if (!joined.empty()) joined += "；";
             joined += it->text;
         }
-        e.content = truncate_utf8(joined, cfg.max_content);
+        // P34：第二人称改写先于截断（截断不得把一个词切成半个）
+        e.content = truncate_utf8(
+            cfg.second_person ? to_second_person(joined, cfg.owner_terms) : joined,
+            cfg.max_content);
         out.push_back(std::move(e));
     }
     return out;

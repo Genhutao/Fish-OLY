@@ -41,6 +41,7 @@ struct RecentItem {
     std::string text;
     bool tool_call = false;     // 工具调用请求
     bool tool_result = false;   // 工具调用结果（与其配对的前置 tool_call 同进同出）
+    bool user_turn = false;     // 用户发言（P34：Memory 块紧贴最后一条用户消息之前）
 };
 
 // 一轮（P04）：index 单调递增，最大者为当前轮（当前轮永不被降级丢弃）。
@@ -64,6 +65,12 @@ struct SlotInput {
     //   ③ 当前轮保留：index 最大的一轮永不被降级丢弃（超预算也保留并如实标记）。
     // 轮序契约：rounds 按时间正序给出（index 单调递增），轮内 items 亦为正序。
     std::vector<RecentRound> rounds;
+
+    // ── P34 pre_turn 注入（docs/14 §3 M2-4）──────────────────────
+    // true = Memory 槽不再驻 system 段，而移入消息流：紧贴最后一条用户消息之前
+    // （feat 实测同一句"我叫什么"：置顶 1/8 → 紧贴发言 5/8 → 第二人称 8/8）。
+    // 默认 false：既有黄金回放逐字节不变。
+    bool memory_pre_turn = false;
 };
 
 struct BoardManifest {
@@ -71,11 +78,20 @@ struct BoardManifest {
     std::array<bool, kSlotCount> truncated{};       // 是否被降级/标记超支
     std::size_t total = 0;
     std::size_t budget = 0;                         // context × 预留系数
+    // P34：Memory 的实际落位（explain / 回滚重建按此对齐——回滚后若换了布局，
+    // 当时的提示板就再也对不上）。
+    bool memory_pre_turn = false;      // 生效的 pre_turn 布局
+    bool pre_turn_degraded = false;    // 无用户消息可挂 → 退化为 Recent 之后
 };
 
 struct Assembled {
     std::array<std::string, kSlotCount> slots;
     BoardManifest manifest;
+    // P34：pre_turn 时 Memory 块的落位载体（slots[Memory] 置空，预算仍占 Memory 槽）。
+    // recent_user 与 recent_text 对齐，标记哪条是用户发言（插在其前）。
+    std::string memory_block;
+    std::vector<std::string> recent_text;
+    std::vector<bool> recent_user;
 };
 
 // 槽位预算比例（06 §3.0 默认表；比例属配置面 08——限内滑动，Identity/Output

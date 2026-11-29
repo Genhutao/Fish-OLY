@@ -212,3 +212,78 @@ TEST_CASE("P04 平铺兼容路径：超预算丢最旧、保留最新后缀", "[
     REQUIRE(rec.find("第11句") != std::string::npos);   // 最新一句必在
     REQUIRE(rec.find("第0句") == std::string::npos);    // 最旧先出局
 }
+
+// ── P34 pre_turn（docs/14 §3 M2-4）────────────────────────────────────
+// Memory 槽从 system 段移入消息流：紧贴**最后一条用户发言**之前。
+// 三断言：① 位置正确（在 [Recent] 之后、最后一条用户发言之前）；
+//         ② 预算记账不变（仍记在 Memory 槽上，不是白送）；
+//         ③ 无用户发言可挂 → 退化到 Recent 之后并如实标记 degraded。
+
+TEST_CASE("P34 pre_turn：Memory 紧贴最后一条用户发言之前", "[session][board][p34]") {
+    SlotInput in;
+    in.identity = "你是阿绫。";
+    in.output = "只输出对白。";
+    in.memory = {{0.9f, "你喜欢安静的地方"}, {0.5f, "你在雨天容易低落"}};
+    RecentRound r0;
+    r0.index = 0;
+    r0.items.push_back({.text = "昨天去哪了", .user_turn = true});
+    r0.items.push_back({.text = "在湖边坐了一下午"});
+    RecentRound r1;
+    r1.index = 1;
+    r1.items.push_back({.text = "今天呢", .user_turn = true});
+    in.rounds = {r0, r1};
+    in.memory_pre_turn = true;
+
+    const auto b = assemble_board(4000, in);
+    REQUIRE(b.manifest.memory_pre_turn);
+    REQUIRE_FALSE(b.manifest.pre_turn_degraded);
+    // ② 预算仍记在 Memory 槽（不是移出 system 段就不算成本）
+    REQUIRE(b.manifest.used[static_cast<std::size_t>(Slot::Memory)] > 0);
+    REQUIRE(b.slots[static_cast<std::size_t>(Slot::Memory)].empty());
+
+    const auto text = render_prompt(b);
+    // ① 位置：最后一条用户发言之前，且在 [Recent] 之内（不是 system 段）
+    const auto mem = text.find("[Memory]");
+    const auto recent_hdr = text.find("[Recent]");
+    const auto last_user = text.rfind("今天呢");
+    REQUIRE(mem != std::string::npos);
+    REQUIRE(recent_hdr != std::string::npos);
+    REQUIRE(recent_hdr < mem);
+    REQUIRE(mem < last_user);
+    REQUIRE(text.find("在湖边坐了一下午") < mem);   // 更早的轮仍在 Memory 之前
+}
+
+TEST_CASE("P34 pre_turn：无用户发言 → 退化到 Recent 之后并标记", "[session][board][p34]") {
+    SlotInput in;
+    in.output = "O";
+    in.memory = {{0.9f, "你喜欢安静的地方"}};
+    RecentRound r0;
+    r0.index = 0;
+    r0.items.push_back({.text = "角色自述一"});
+    in.rounds = {r0};
+    in.memory_pre_turn = true;
+
+    const auto b = assemble_board(4000, in);
+    REQUIRE(b.manifest.memory_pre_turn);
+    REQUIRE(b.manifest.pre_turn_degraded);
+    const auto text = render_prompt(b);
+    REQUIRE(text.find("[Memory]") != std::string::npos);
+    REQUIRE(text.find("角色自述一") < text.find("[Memory]"));
+}
+
+TEST_CASE("P34 pre_turn 默认关闭：渲染与旧形态逐字节一致", "[session][board][p34]") {
+    SlotInput in;
+    in.identity = "你是阿绫。";
+    in.output = "O";
+    in.memory = {{0.9f, "你喜欢安静的地方"}};
+    RecentRound r0;
+    r0.index = 0;
+    r0.items.push_back({.text = "今天呢", .user_turn = true});
+    in.rounds = {r0};
+
+    const auto b = assemble_board(4000, in);   // memory_pre_turn 默认 false
+    REQUIRE_FALSE(b.manifest.memory_pre_turn);
+    const auto text = render_prompt(b);
+    REQUIRE(text ==
+            "[Identity]\n你是阿绫。\n[Memory]\n你喜欢安静的地方\n\n[Recent]\n今天呢\n\n[Output]\nO\n");
+}

@@ -34,6 +34,13 @@ struct Recovered {
     // P23 完整层：durable 前沿（最近一条非 shadow 事实的 seq）——shadow 保留窗锚点。
     // 恢复后必须精确复原，否则"窗口外已剪除"的判定会漂移（多报或少报剪除）。
     uint64_t durable_head = 0;
+    // P05：有效视图 = fold(append / replace)。压缩窗以 board.compact.summary 的
+    // shadowed_seqs 表达：被替换的原文从投影移除，摘要消息本身（message.appended）留下。
+    // 日志仍全量留存（可审计、可考古），重建走同一 fold → effective_view 一致。
+    std::vector<uint64_t> shadowed_seqs;
+    // P05 崩溃检测：有 start 无 end/recovered = 上次进程在压缩中途死掉。
+    // 0 = 无遗留；非 0 = 遗留 start 的 seq（调用方补写 board.compact.recovered 清锁）。
+    uint64_t dangling_compaction = 0;
 };
 
 // store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。

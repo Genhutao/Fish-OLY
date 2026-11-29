@@ -110,6 +110,46 @@ uint32_t density_q16(const std::size_t source_count) noexcept {
 // 宁可召回旧条也不静默丢事实）。
 constexpr int kSupersedeDepth = 8;
 
+// ── P34 ① 衰减（Q16.16 整数，确定性）────────────────────────────────
+// 分段线性半衰：每 kDecayHalfLife 个 seq 减半，段内线性插值（无台阶跳变），
+// 到 kDecayFloor 为止（旧事变弱但永不归零——完全遗忘是删除的职责，不是衰减的）。
+// 纯整数：同 at_seq/last_seq 逐位同值，与浮点舍入/编译器收缩无关。
+constexpr uint64_t kDecayHalfLife = 2048;
+constexpr uint32_t kDecayFloor = kQ16One / 4;   // 0.25 地板
+
+uint32_t decay_q16(const uint64_t at_seq, const uint64_t last_seq) noexcept {
+    if (at_seq <= last_seq) return kQ16One;   // 当前或未来提及 = 新鲜
+    uint64_t seg = (at_seq - last_seq) / kDecayHalfLife;
+    uint64_t rest = (at_seq - last_seq) % kDecayHalfLife;
+    uint32_t cur = kQ16One;
+    for (uint64_t i = 0; i < seg && cur > kDecayFloor; ++i) {
+        cur /= 2;
+        if (cur < kDecayFloor) cur = kDecayFloor;
+    }
+    if (rest == 0 || cur <= kDecayFloor) return cur;
+    uint32_t next = cur / 2;
+    if (next < kDecayFloor) next = kDecayFloor;
+    // cur → next 的段内线性插值（整数运算，向下取整）
+    return cur - static_cast<uint32_t>(static_cast<uint64_t>(cur - next) * rest / kDecayHalfLife);
+}
+
+// 条目的"最后提及时点"：重提过则取 last_seq，否则取观测位点（默认路径零变化）。
+uint64_t last_touch_seq(const LongTermEntry& e) noexcept {
+    return e.last_seq != 0 ? e.last_seq : e.observed_seq;
+}
+
+// 标签二元组合并（多标签拼接后取二元组：标签是短词，"甲"+"乙" 跨标签二元组
+// 不会被查询命中，噪声可忽略且便宜）
+Cgrams tag_grams_of(const std::vector<std::string>& tags) {
+    if (tags.empty()) return {};
+    std::string joined;
+    for (const auto& t : tags) {
+        if (!joined.empty()) joined += ' ';
+        joined += t;
+    }
+    return cgrams_of(joined);
+}
+
 }   // namespace
 
 ContentId fingerprint(const LongTermEntry& e) {
@@ -172,6 +212,31 @@ Result<void> Store::review(const ContentId& target, const Review& r) {
     return {};
 }
 
+bool Store::touch(const MemoryId& id, const uint64_t at_seq) {
+    // 册按指纹序（召回遍历确定性），没有 id 索引：重提是低频写（每轮最多几条），
+    // 线性扫比在写端维护第二套索引更不容易与重建协议分叉。
+    for (auto& e : entries_) {
+        if (!(e.id == id)) continue;
+        if (at_seq > e.last_seq) e.last_seq = at_seq;   // 只前进不后退
+        return true;
+    }
+    return false;
+}
+
+std::size_t Store::rewind(const uint64_t at_seq) {
+    std::size_t n = 0;
+    for (auto& e : entries_) {
+        if (e.last_seq == 0 || e.last_seq <= at_seq) continue;
+        // 回退到时间线重置点；早于观测位点的提及本就不该存在，归零（回落 observed_seq）
+        e.last_seq = at_seq > e.observed_seq ? at_seq : 0;
+        ++n;
+    }
+    if (n != 0) {
+        OLY_LOG_DEBUG(memory, "mem rewind to={} touched={}", at_seq, n);
+    }
+    return n;
+}
+
 void Store::publish() {
     // 整册重制 → 原子换手：写端低频（归纳批 / 人工审阅），读端无锁（召回每拍每角色）
     auto v = std::make_shared<View>();
@@ -180,6 +245,9 @@ void Store::publish() {
     // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）
     v->grams_.reserve(entries_.size());
     for (const auto& e : entries_) v->grams_.push_back(cgrams_of(e.content));
+    // P34 ③：标签二元组同批预计算（空标签留空集——召回侧短路，无额外分配）
+    v->tag_grams_.reserve(entries_.size());
+    for (const auto& e : entries_) v->tag_grams_.push_back(tag_grams_of(e.tags));
 
     // P35：派生索引（ADD-only 失效链的反向视图）。条目册按指纹序，构建同序遍历——
     // 删库重建得到逐位相同的索引（N2 "派生索引删库重建逐位一致"）。
@@ -336,26 +404,56 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
             grams = &encoded;
         }
         const double kw = overlap_ratio(*grams, qcg);
-        // 相关性闸：零关键词命中且未钉定 → 不入册（importance 只加权序，不豁免
-        // 相关性；pin 是唯一强制浮现通道——人工钉定即立场）
+        // P34 ③：标签重合（发布期预计算；空集短路 = 老条目零成本）
+        double tag_kw = 0.0;
+        if (i < tag_grams_.size() && !tag_grams_[i].empty()) {
+            tag_kw = overlap_ratio(tag_grams_[i], qcg);
+        }
+        // 相关性闸：零关键词命中且零标签命中且未钉定 → 不入册（importance 只加权序，
+        // 不豁免相关性；pin 是唯一强制浮现通道——人工钉定即立场）。
+        // P34 ③：标签只做**零重合保底**——凭标签可以入册，但不能压过正文命中。
         const bool pinned = has && ov->second.op == ReviewOp::PinImportance;
-        if (kw <= 0.0 && !pinned) {
+        if (kw <= 0.0 && tag_kw <= 0.0 && !pinned) {
             ++miss_gate;
             continue;
         }
 
         // ── ③ P06 定点融合（Q16.16 五信号）────────────────────────
+        // P34 ①：有 imp0 时重要度信号取"imp0 × 衰减(at−last)"且不写回条目；
+        //        无 imp0（未启用衰减的条目）沿用常量 importance —— 历史行为逐位不变。
+        // P34 ②：近因取 max(observed_seq, last_seq)：旧事被重提即重新变新。
+        const uint64_t touch_seq = last_touch_seq(e);
+        uint32_t imp_q16 = q16(r.importance);
+        if (!pinned && e.initial_importance > 0.0) {
+            imp_q16 = static_cast<uint32_t>(static_cast<uint64_t>(q16(e.initial_importance)) *
+                                            decay_q16(at_seq, touch_seq) >>
+                                            16);
+            r.effective_importance = static_cast<double>(imp_q16) / 65536.0;
+        } else {
+            r.effective_importance = r.importance;
+        }
+        r.last_seq = touch_seq;
+
         const uint64_t acc =
             static_cast<uint64_t>(kWKeyword) * q16(kw) +
-            static_cast<uint64_t>(kWImportance) * q16(r.importance) +
-            static_cast<uint64_t>(kWRecency) * recency_q16(at_seq, r.observed_seq) +
+            static_cast<uint64_t>(kWImportance) * imp_q16 +
+            static_cast<uint64_t>(kWRecency) * recency_q16(at_seq, touch_seq) +
             static_cast<uint64_t>(kWConfidence) * q16(r.confidence) +
             static_cast<uint64_t>(kWDensity) * density_q16(r.source_seqs.size());
+        uint32_t score = static_cast<uint32_t>(acc >> 16);
+        if (tag_kw > 0.0) {
+            // score = max(base, tag_score) + 1e-3·base
+            //   tag_score = 关键词权重的等价项（标签命中最多相当于一次正文命中）
+            //   微调项只做同分内的标签偏好，不改变量级
+            const uint32_t tag_score = static_cast<uint32_t>(
+                static_cast<uint64_t>(kWKeyword) * q16(tag_kw) >> 16);
+            score = std::max(score, tag_score) + score / 1000;
+        }
 
         Ranked rk;
         rk.fp = fp;
         rk.r = std::move(r);
-        rk.score = static_cast<uint32_t>(acc >> 16);
+        rk.score = score;
         ranked.push_back(std::move(rk));
     }
 

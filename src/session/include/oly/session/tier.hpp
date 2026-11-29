@@ -18,6 +18,12 @@ namespace oly::session {
 
 // 判定表（类型 → 是否观测面）。新增观测面事件类型必须在此登记，
 // 否则会被当作 Durable 收口 fsync（语义变强不危险，但丢掉了"可丢失"的承诺）。
+//
+// P05（M2-4）与提案 P23 表格的一处**有意偏离**：`board.compact.*` 归 Durable 而非 shadow。
+// 理由：压缩事件是 surface replace 的唯一凭据——summary 丢了，重放就把原文又"还"
+// 回视图，而线上早已按压缩视图产出过消息（回放分叉，P05 的 effective_view 承诺当场失效）。
+// 压缩本身是低频运维动作（一次一条），不构成事件预算压力；可丢弃的观测面
+// （prepared/attempt/silent）仍按原表。
 inline constexpr bool is_shadow_type(const std::string_view type) noexcept {
     return type == "decision.prepared" || type == "decision.recorded" ||
            type == "autonomy.silent";

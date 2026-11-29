@@ -44,6 +44,7 @@ enum class CmdAction : uint8_t {
     DirectorInject = 8,    // narration/ambient 注入（text 携带文本；正常感知-估分，11 §3）
     DirectorRollback = 9,  // 投影层时间线重置（read_seq 携带 target_seq；11 §4）
     RecallMessage = 10,    // message.recall 标记式撤回（read_seq 携带撤回 seq，04 §2）
+    CompactBoard = 11,     // 压缩投影 [from_seq, read_seq]（P05；摘要替换原文，日志留存）
 };
 
 struct Command {
@@ -54,6 +55,7 @@ struct Command {
     uint64_t tick = 0;                     // Tick 命令携带拍号
     std::string text;                      // SendMessage payload
     uint64_t read_seq = 0;                 // AdvanceRead：推进读游标目标（10 §4.3）
+    uint64_t from_seq = 0;                 // CompactBoard：压缩窗左端（含；右端 = read_seq）
     std::vector<std::byte> config_patch;   // ConfigSet：配置补丁规范编码（08 §1）
     // 导演/撤回面（11）：mode 复用 text；n/seq/target 复用 read_seq；注入文本复用 text
     std::string director_kind;             // DirectorInject：narration | ambient（scene_event M2）
@@ -173,6 +175,8 @@ public:
 
     uint64_t durable_head() const noexcept { return durable_head_; }   // durable 前沿
     ShadowWindow shadow_window() const noexcept { return ShadowWindow{shadow_span_}; }
+    // P05：压缩锁是否被持有（>0 = 上次压缩未收尾；正常路径恒 0——压缩是同步事务）
+    uint64_t compact_open() const noexcept { return compact_open_; }
 
     // E3.1 时序后移（docs/14 §3 验收 ②）：完成镜像游标（完成回调推进），非 store 读
     uint64_t committed_seq() const noexcept { return committed_seq_; }
@@ -206,6 +210,9 @@ private:
     void emit_fact(events::EventKind kind, const Command& cmd, std::string type,
                    std::vector<std::byte> payload);
     void remember(const CommandId id);   // 幂等登记（B11：容量窗 FIFO 淘汰）
+    // P05：按日志重建投影（与 recover 同一份 fold 代码）。只在回滚跨过压缩时用——
+    // 就地裁剪无法把被凝练的原文"还给"视图，重放才能（effective_view 一致性）。
+    Result<void> reproject_from_log();
 
     domain::SessionId id_;
     domain::DomainRegistry* registry_ = nullptr;
@@ -236,6 +243,9 @@ private:
     uint64_t superseded_from_ = 0;            // 回滚水位（11 §4）
     uint64_t shadow_span_ = 4096;             // P23 完整层：shadow 保留窗跨度
     uint64_t durable_head_ = 0;               // P23：durable 前沿（保留窗锚点）
+    uint64_t compact_open_ = 0;               // P05：压缩锁（start 的 seq；0 = 未压缩）
+    bool has_compaction_ = false;             // P05：本会话是否发生过压缩（回滚重建判据）
+    bool reproject_pending_ = false;          // P05：回滚跨过压缩 → 落盘后按日志重建投影
 };
 
 }   // namespace oly::session

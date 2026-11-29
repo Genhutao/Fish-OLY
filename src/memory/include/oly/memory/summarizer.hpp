@@ -19,6 +19,18 @@ struct SummarizerConfig {
     std::size_t max_content = 120;   // 候选文本上限（UTF-8 码点边界截断，不劈字）
     double base_importance = 0.3;
     std::size_t max_sources = 16;    // 溯源 seq 上限（防超长引用链）
+
+    // ── P34（docs/14 §3 M2-4 / 提案 §4.2）─────────────────────────
+    // ① 衰减基准：>0 时写入 initial_importance 与 last_seq（= observed_seq），
+    //   召回按 imp0×衰减打分且不写回；0 = 不启用（历史候选行为不变）。
+    double initial_importance = 0.0;
+    // ③ 标签：每窗候选统一挂这些标签（零重合保底通道）。标签不入指纹。
+    std::vector<std::string> tags;
+    // 第二人称改写：内容分段（"；"）的**句首主语**若命中 owner_terms 则替换为"你"。
+    // 只改句首、不做全局替换——句中引用他人时改写会造出假事实。
+    // 写入侧一次成型（重放/召回零成本；覆盖文本是人写的，不改）。
+    bool second_person = false;
+    std::vector<std::string> owner_terms{"用户", "该用户", "玩家"};
 };
 
 struct FoldedMessage {

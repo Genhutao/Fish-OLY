@@ -30,6 +30,10 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
     span.step("load");
     span.attr("events", events.value().size());
 
+    // P05：压缩窗账（summary_seq → 被凝练的原文 seq）。回滚时按 summary_seq 撤销，
+    // fold 末尾统一过滤——见循环内注释。
+    std::vector<std::pair<uint64_t, std::vector<uint64_t>>> compactions;
+
     for (auto& e : events.value()) {
         if (e.type == "message.appended" && e.seq >= from) {
             codec::Decoder d(e.payload_bin);
@@ -57,6 +61,29 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
             codec::Decoder d(e.payload_bin);
             r.recalled_seqs.insert(d.u64());
         }
+        // ── P05 压缩事务（观测面事件；投影替换由 summary 一条裁定）──────────
+        // 事务形态：start → 摘要 message.appended → summary{shadowed_seqs} → end。
+        // fold 先记账不算账：压缩窗累积成 compactions，fold 末尾统一过滤投影。
+        // 推迟的理由是回滚——回滚到压缩之前必须把被凝练的原文"还给"视图，
+        // 边读边删就还不回来了（原文只在日志里，投影已丢）。
+        if (e.type == "board.compact.start") {
+            r.dangling_compaction = e.seq;
+        }
+        if (e.type == "board.compact.end" || e.type == "board.compact.recovered") {
+            r.dangling_compaction = 0;
+        }
+        if (e.type == "board.compact.summary" && e.seq >= from) {
+            codec::Decoder d(e.payload_bin);
+            const auto n = d.u32();
+            std::vector<uint64_t> replaced;
+            replaced.reserve(n);
+            for (uint32_t i = 0; i < n && d.ok(); ++i) replaced.push_back(d.u64());
+            if (!d.ok()) {
+                return unexpected(err("session:corrupt", "bad board.compact.summary payload"));
+            }
+            compactions.emplace_back(e.seq, std::move(replaced));
+            OLY_LOG_DEBUG(replay, "fold compact seq={} window={}", e.seq, n);
+        }
         if (e.type == "director.paused" || e.type == "director.resumed") {
             codec::Decoder d(e.payload_bin);
             const auto mode = d.text();
@@ -81,6 +108,10 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
                                                   }),
                                    r.config_patches.end());
             std::erase_if(r.recalled_seqs, [&](const auto& sq) { return sq > target; });
+            // P05：回滚到压缩之前 → 撤销那次替换（原文回到视图），摘要消息本身
+            // 随上面的 cut_pair 一起出去（seq > target）。
+            std::erase_if(compactions,
+                          [&](const auto& c) { return c.first > target; });
             r.tick_seq.erase(std::remove_if(r.tick_seq.begin(), r.tick_seq.end(),
                                             [&](const auto& ts) { return ts.second > target; }),
                              r.tick_seq.end());
@@ -93,6 +124,24 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
         // P23 完整层：durable 前沿 = 最后一条非观测面事实的位点（shadow 保留窗锚点）。
         // 重放必须复原它，否则"窗口外已剪除"在多报/少报之间漂移。
         if (!is_shadow_type(e.type)) r.durable_head = e.seq;
+    }
+
+    // P05 收账：有效压缩窗 → 从投影移除被凝练的原文（摘要消息保留在流里）。
+    // 顺序无关：win 累积集与移除顺序无关；shadowed_seqs 排序后供记忆过滤（02 §5.3 规则 5）稳定。
+    {
+        std::unordered_set<uint64_t> shadowed;
+        for (const auto& [summary_seq, replaced] : compactions) {
+            (void)summary_seq;
+            for (const auto sq : replaced) shadowed.insert(sq);
+        }
+        if (!shadowed.empty()) {
+            r.shadowed_seqs.assign(shadowed.begin(), shadowed.end());
+            std::sort(r.shadowed_seqs.begin(), r.shadowed_seqs.end());
+            const auto before = r.messages.size();
+            std::erase_if(r.messages, [&](const domain::Msg& m) { return shadowed.contains(m.seq); });
+            OLY_LOG_DEBUG(replay, "fold compact replace shadowed={} msgs={}->{}", shadowed.size(),
+                          before, r.messages.size());
+        }
     }
 
     // 头游标锚定：必须严格续接完成游标（快照超前/落后于日志 = 锚不一致）

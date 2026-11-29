@@ -85,6 +85,7 @@ constexpr std::size_t kNoPair = static_cast<std::size_t>(-1);
 struct RecentFit {
     std::vector<std::string> items;   // 时间正序
     std::vector<bool> protect;        // true = 当前轮（降级循环不得丢）
+    std::vector<bool> user;           // true = 用户发言（P34 pre_turn 锚点）
 };
 
 RecentFit fit_rounds(const std::vector<RecentRound>& rounds, const std::size_t cap,
@@ -92,6 +93,7 @@ RecentFit fit_rounds(const std::vector<RecentRound>& rounds, const std::size_t c
     struct Flat {
         std::string text;
         bool current = false;
+        bool user = false;
     };
     std::vector<Flat> flat;
     std::vector<std::size_t> pair_of;   // 与 flat 对齐：配对端下标（kNoPair = 无配对）
@@ -102,7 +104,7 @@ RecentFit fit_rounds(const std::vector<RecentRound>& rounds, const std::size_t c
         const bool current = r.index == cur;
         const std::size_t base = flat.size();
         for (const auto& it : r.items) {
-            flat.push_back({it.text, current});
+            flat.push_back({it.text, current, it.user_turn});
             pair_of.push_back(kNoPair);
         }
         // 轮内配对：tool_call 与其后最近的 tool_result 互指（跨轮不配对）
@@ -138,10 +140,12 @@ RecentFit fit_rounds(const std::vector<RecentRound>& rounds, const std::size_t c
     RecentFit out;
     out.items.reserve(flat.size());
     out.protect.reserve(flat.size());
+    out.user.reserve(flat.size());
     for (std::size_t j = 0; j < flat.size(); ++j) {
         if (!keep[j]) continue;
         out.items.push_back(flat[j].text);
         out.protect.push_back(flat[j].current);
+        out.user.push_back(flat[j].user);
     }
     return out;
 }
@@ -178,10 +182,12 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
     // P04：Recent 槽（轮级装配优先；平铺输入走兼容路径，同样"丢最旧、留最新"）
     auto recent = in.recent;   // 时间正序（最旧在前）
     std::vector<bool> protect;   // 当前轮条目：降级循环不得丢（平铺路径全 false）
+    std::vector<bool> recent_user;   // P34：用户发言标记（平铺路径无从得知 → 全 false）
     if (!in.rounds.empty()) {
         auto fitted = fit_rounds(in.rounds, budget_of(Slot::Recent), count);
         recent = std::move(fitted.items);
         protect = std::move(fitted.protect);
+        recent_user = std::move(fitted.user);
     } else {
         // 兼容路径：从最新往回装到槽位预算（旧实现留最旧前缀 = 会先丢最新几条，
         // 与"超预算从最旧截"的契约相反；此处修正为保留最新后缀）。
@@ -196,6 +202,7 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
             recent.erase(recent.begin(), recent.begin() + static_cast<std::ptrdiff_t>(first));
         }
         protect.assign(recent.size(), false);
+        recent_user.assign(recent.size(), false);
     }
 
     auto skills = in.skills;
@@ -228,6 +235,7 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
         if (victim < recent.size()) {
             recent.erase(recent.begin() + static_cast<std::ptrdiff_t>(victim));
             protect.erase(protect.begin() + static_cast<std::ptrdiff_t>(victim));
+            recent_user.erase(recent_user.begin() + static_cast<std::ptrdiff_t>(victim));
             ++rec_dropped;
             continue;
         }
@@ -243,13 +251,29 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
     b.slots[static_cast<std::size_t>(Slot::Recent)] = join(recent);
     b.slots[static_cast<std::size_t>(Slot::Skills)] = join(skills);
 
+    // ── P34 pre_turn：Memory 移出 system 段，改挂消息流 ─────────────
+    // 预算记账不变（仍占 Memory 槽），只是落位变了；无用户消息可挂时退化到
+    // Recent 之后并如实标记（宁可退化为"在消息之后"，也不静默回到 system 段）。
+    if (in.memory_pre_turn && !memory.empty()) {
+        b.memory_block = join(memory);
+        b.slots[static_cast<std::size_t>(Slot::Memory)].clear();
+        b.recent_text = std::move(recent);
+        b.recent_user = std::move(recent_user);
+        m.memory_pre_turn = true;
+        const bool has_user =
+            std::any_of(b.recent_user.begin(), b.recent_user.end(), [](const bool u) { return u; });
+        m.pre_turn_degraded = !has_user;
+    }
+
     // ── manifest（board_manifest，可解释性）───────────────────────
     const auto floor_slot = [&](const Slot s) noexcept {
         return s == Slot::Identity || s == Slot::Output;
     };
     for (std::size_t i = 0; i < kSlotCount; ++i) {
         const auto slot = static_cast<Slot>(i);
-        m.used[i] = count(b.slots[i]);
+        // P34：pre_turn 时 Memory 槽文本已移出 system 段，但预算仍记在 Memory 槽上
+        m.used[i] = (slot == Slot::Memory && m.memory_pre_turn) ? count(b.memory_block)
+                                                               : count(b.slots[i]);
         m.truncated[i] = !floor_slot(slot) &&
                          (m.used[i] > budget_of(slot) ||
                           (slot == Slot::Memory && mem_dropped > 0) ||
@@ -264,14 +288,52 @@ std::string render_prompt(const Assembled& b) {
     static constexpr const char* kHeader[kSlotCount] = {
         "[Identity]", "[Canon]", "[State]", "[Memory]", "[Recent]", "[Skills]", "[Output]",
     };
-    std::string out;
-    for (std::size_t i = 0; i < kSlotCount; ++i) {
+    const auto emit = [&b](std::string& out, const std::size_t i) {
         const auto& s = b.slots[i];
-        if (s.empty()) continue;
+        if (s.empty()) return;
         out += kHeader[i];
         out += '\n';
         out += s;
         out += '\n';
+    };
+
+    std::string out;
+    if (!b.manifest.memory_pre_turn) {
+        for (std::size_t i = 0; i < kSlotCount; ++i) emit(out, i);
+        return out;
+    }
+
+    // ── P34：pre_turn 布局 ────────────────────────────────────────
+    // 次序不变，只把 Memory 块从 system 段摘出来插进 Recent 消息流：
+    //   有用户发言 → 紧贴**最后一条**用户发言之前（模型读到时它就是"刚才对我说的话"）；
+    //   无用户发言（纯自治推进）→ 退化为 Recent 之后，并在 manifest 标记 degraded。
+    std::size_t last_user = b.recent_user.size();
+    for (std::size_t j = b.recent_user.size(); j-- > 0;) {
+        if (b.recent_user[j]) {
+            last_user = j;
+            break;
+        }
+    }
+    for (std::size_t i = 0; i < kSlotCount; ++i) {
+        if (i == static_cast<std::size_t>(Slot::Recent)) {
+            // Recent 槽逐条渲染（不是整块），以便在指定位置插入 Memory；
+            // 行序与 join() 等价（每条后跟 '\n'），保证非 pre_turn 时逐字节同构
+            if (!b.recent_text.empty()) out += "[Recent]\n";
+            for (std::size_t j = 0; j < b.recent_text.size(); ++j) {
+                if (j == last_user && !b.memory_block.empty()) {
+                    out += "[Memory]\n";
+                    out += b.memory_block;
+                }
+                out += b.recent_text[j];
+                out += '\n';
+            }
+            if (last_user >= b.recent_text.size() && !b.memory_block.empty()) {
+                out += "[Memory]\n";   // 退化路径：无用户发言 → Memory 落在 Recent 之后
+                out += b.memory_block;
+            }
+            continue;
+        }
+        emit(out, i);
     }
     return out;
 }
