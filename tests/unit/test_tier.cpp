@@ -3,7 +3,7 @@
 //   committed 游标纪律（未提交不镜像）；冷段上传。
 #include <catch2/catch_test_macros.hpp>
 
-#include "oly/archive/archive.hpp"
+#include "oly/tier/tier.hpp"
 #include "oly/core/id.hpp"
 #include "oly/events/envelope.hpp"
 
@@ -12,7 +12,7 @@
 #include <vector>
 
 using namespace oly;
-using namespace oly::archive;
+using namespace oly::tier;
 using namespace oly::events;
 
 namespace {
@@ -196,5 +196,5 @@ TEST_CASE("tierer 源回滚：committed 落后于镜像游标 → 宁拒勿猜",
     fx.committed = 4;                        // 源被截断/回滚
     auto r = tierer.mirror();
     CHECK_FALSE(r.has_value());
-    CHECK(r.error().code == "archive:committed-behind");
+    CHECK(r.error().code == "tier:committed-behind");
 }
