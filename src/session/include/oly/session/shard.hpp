@@ -66,7 +66,7 @@ public:
     struct Deps {
         boost::asio::io_context& io;
         domain::DomainRegistry& registry;                            // 引导装配 + 会话投影宿主
-        std::shared_ptr<const domain::IdentitySnapshot> identity;    // 身份快照（无锁权限源）
+        IdentitySource identity;                                     // 身份快照源（F3：按需读取）
         uint64_t tick_period_ms = 1000;
         std::filesystem::path store_root;                            // 段目录 = root/<sid>
         std::filesystem::path snapshot_root;                         // 快照目录 = root/<sid>
@@ -122,7 +122,7 @@ private:
     boost::asio::io_context& io_;
     exec::TickWheel wheel_;
     domain::DomainRegistry* registry_;
-    std::shared_ptr<const domain::IdentitySnapshot> identity_;
+    IdentitySource identity_src_;   // 身份快照源（F3：透传至会话运行时，按需读取）
     uint64_t period_ms_ = 1000;
     std::filesystem::path store_root_, snapshot_root_;
     std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
@@ -152,7 +152,7 @@ public:
     struct Deps {
         exec::LoopPool& pool;
         domain::DomainRegistry& registry;
-        std::shared_ptr<const domain::IdentitySnapshot> identity;
+        IdentitySource identity;                                     // 身份快照源（F3：按需读取）
         uint64_t tick_period_ms = 1000;
         std::filesystem::path store_root;
         std::filesystem::path snapshot_root;

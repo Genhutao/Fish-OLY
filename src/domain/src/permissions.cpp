@@ -8,17 +8,21 @@ namespace {
 // 角色等级：数值小者权限高（Owner=1 < Admin=2 < Member=3）
 int rank(SessionRole r) noexcept { return static_cast<int>(r); }
 
-Decision require_member(const Session& s, PrincipalId actor, SessionRole min_role) {
+// 会话角色下限（Session / SessionAccess 同形：均暴露 member()）
+template <typename Sess>
+Decision require_member(const Sess& s, PrincipalId actor, SessionRole min_role) {
     const Member* m = s.member(actor);
     if (m == nullptr) return Decision::deny("not a member");
     if (rank(m->role) > rank(min_role)) return Decision::deny("insufficient session role");
     return Decision::ok();
 }
 
-// 三源合一（02 §6）对"注册表或身份快照"共用：① 所有权链超集（I4）
+// 三源合一（02 §6）对"注册表 / 身份快照"共用：① 所有权链超集（I4）
 // ② 会话角色层级 ③ 显式授权边（M1 接入 grants）
-template <typename Src>
-Decision check_impl(const Src& src, const Session& s, const Action action, const PrincipalId actor,
+// Sess 鸭子类型：Session（注册表直查）与 SessionAccess（快照内授权视图）同形——
+// 均暴露 owner 与 member(PrincipalId)。
+template <typename Src, typename Sess>
+Decision check_impl(const Src& src, const Sess& s, const Action action, const PrincipalId actor,
                     const PrincipalId target, const SessionRole new_role) {
     // 所有权链超集（I4）：链上主体绕过会话层级检查（仍是对象的最终控制人）
     const bool chain = in_ownership_chain(src, actor, s.owner);
@@ -108,6 +112,11 @@ Decision check(const DomainRegistry& reg, const Action action, const SessionId s
 }
 
 Decision check(const IdentitySnapshot& identity, const Session& session, const Action action,
+               const PrincipalId actor, const PrincipalId target, const SessionRole new_role) {
+    return check_impl(identity, session, action, actor, target, new_role);
+}
+
+Decision check(const IdentitySnapshot& identity, const SessionAccess& session, const Action action,
                const PrincipalId actor, const PrincipalId target, const SessionRole new_role) {
     return check_impl(identity, session, action, actor, target, new_role);
 }

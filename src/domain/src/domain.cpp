@@ -122,7 +122,28 @@ IdentitySnapshot DomainRegistry::identity_snapshot(const uint64_t version) const
     s.version = version;
     s.principals = principals_;
     s.personas = personas_;
+    s.sessions.reserve(sessions_.size());
+    for (const auto& [k, sess] : sessions_) {
+        SessionAccess a;
+        a.id = sess.id;
+        a.owner = sess.owner;
+        a.members = sess.members;   // 仅成员/角色（不含消息投影）
+        s.sessions.emplace(k, std::move(a));
+    }
     return s;
+}
+
+const Member* SessionAccess::member(const PrincipalId p) const noexcept {
+    const auto key = ulid_key(p);
+    for (const auto& m : members) {
+        if (ulid_key(m.principal) == key) return &m;
+    }
+    return nullptr;
+}
+
+const SessionAccess* IdentitySnapshot::session(const SessionId id) const noexcept {
+    const auto it = sessions.find(ulid_key(id));
+    return it == sessions.end() ? nullptr : &it->second;
 }
 
 const Principal* IdentitySnapshot::principal(const PrincipalId id) const noexcept {

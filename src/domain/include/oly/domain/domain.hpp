@@ -119,15 +119,29 @@ private:
     static uint64_t key(const SessionId& id) noexcept;
 };
 
+// ── 会话授权视图（快照内，01 §1 I3 / 修 F3）──────────────────────────
+// 权限裁决所需的最小会话态：属主 + 成员角色。**不含消息投影**——快照按发布
+// 频次整份拷贝，此处 O(会话×成员) 而非 O(消息)；投影仍由会话单写者域持有。
+// 运行期 add_member/set_role 经身份分片发布新快照 → 既有会话权限立即可见。
+struct SessionAccess {
+    SessionId id;
+    PrincipalId owner;
+    std::vector<Member> members;
+
+    const Member* member(PrincipalId p) const noexcept;
+};
+
 // ── 身份域只读快照（01 §1：跨 loop 只有通道与只读版本化内容）────────────
 // 会话侧权限检查用它替代直接读注册表 → 零锁、零共享可变状态。
 struct IdentitySnapshot {
     uint64_t version = 0;
     std::unordered_map<uint64_t, Principal> principals;
     std::unordered_map<uint64_t, Persona> personas;
+    std::unordered_map<uint64_t, SessionAccess> sessions;   // F3：成员/角色变更落权限
 
     const Principal* principal(PrincipalId id) const noexcept;
     const Persona* persona(PrincipalId id) const noexcept;
+    const SessionAccess* session(SessionId id) const noexcept;
 };
 
 // ULID 前 8 字节键（注册表/快照/会话键共用约定；PrincipalId/SessionId 通用）

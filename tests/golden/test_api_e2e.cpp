@@ -17,6 +17,7 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -370,6 +371,128 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
             REQUIRE(got);
         }
     }
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// ── F1 回归（docs/14 §1.4 / M2-3）：订阅重放自断连 ────────────────────
+// 旧形态：重放 kReplayLimit 帧同步灌入 ws_outbound_capacity=256 的出站队列，
+// 无节奏 post → 历史 >255 帧的流，新订阅必然被当慢消费者断开（sync 帧永不到达）。
+// 现形态：重放帧独立水位 + 每 kReplayChunk 帧让出 io 线程，订阅深史不断连。
+TEST_CASE("F1：>255 帧历史流订阅不断连", "[golden][api][f1]") {
+    constexpr std::size_t kMsgs = 300;   // 越过 256 水位，且需多轮分帧
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-f1-" + UlidFactory{}.next().str());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 10;   // 快拍：交互道排空快，避免投递被 429 拖慢
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5GA0");
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
+        s.identity_shard().drain_once();
+    }
+    auto& host = s.bootstrap_host();
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "长夜庭院。";
+        sess.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        sess.members.push_back(domain::Member{pid_of("01ARZ3NDEKTSV4RRFFQ69G5GB1"),
+                                              domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        REQUIRE(host.create_session(sid, 0).has_value());
+    }
+    s.allow(sid, root);
+    s.auth().register_token("tok-root", root);
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    // 灌入 kMsgs 条用户消息：交互道容量 256，须按批「投 → 等投影追平」，
+    // 否则超界命令会在 pump_inbox 被丢弃（背压语义，非本用例关注点）
+    const auto head_seq = [&]() -> uint64_t {
+        const auto res = http_call(*port, http::verb::get, "/v1/sessions/" + sid.str(), {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        if (res.result_int() != 200) return 0;
+        return bj::value_to<uint64_t>(bj::parse(http_body(res)).at("head_seq"));
+    };
+    {
+        UlidFactory cmds;
+        std::size_t posted = 0;
+        while (posted < kMsgs) {
+            const auto chunk = std::min<std::size_t>(64, kMsgs - posted);
+            for (std::size_t i = 0; i < chunk; ++i) {
+                session::Command c;
+                c.id = CommandId::from_bytes(cmds.next().bytes());
+                c.actor = root;
+                c.action = session::CmdAction::SendMessage;
+                c.text = "（用户）历史第" + std::to_string(posted + i) + "条";
+                REQUIRE(host.post(sid, std::move(c)));
+            }
+            posted += chunk;
+            // 追平：head_seq = 1(created) + posted
+            REQUIRE(poll_until([&] { return head_seq() >= posted + 1; }, 10000));
+        }
+        REQUIRE(head_seq() == kMsgs + 1);
+    }
+
+    // 订阅 since=0：重放全部历史（300 帧）后必须仍收到 sync，且连接存活
+    WsClient c;
+    c.connect(*port, "tok-root");
+    c.send(bj::serialize(bj::value{bj::object{
+        {"op", "subscribe"},
+        {"streams", bj::array{"session:" + sid.str()}},
+        {"since", bj::object{{"session:" + sid.str(), 0}}},
+    }}));
+    std::string sync;
+    std::size_t replayed = 0;
+    for (std::size_t i = 0; i < kMsgs * 4 + 200; ++i) {
+        const auto f = c.read_frame();
+        if (f.empty()) break;   // 断连/超时：sync 将为空 → 下方断言红
+        const auto v = bj::parse(f);
+        const auto op = bj::value_to<std::string>(v.at("op"));
+        if (op == "sync") {
+            sync = f;
+            break;
+        }
+        if (op == "event" && bj::value_to<std::string>(v.at("type")) == "message.appended") {
+            ++replayed;
+        }
+    }
+    REQUIRE(!sync.empty());              // 未自断连（旧实现的失败点）
+    REQUIRE(replayed == kMsgs);          // 重放无截断
+    REQUIRE(sync.find("\"to_seq\"") != std::string::npos);
+
+    // 断连后仍能收实时事件：证明订阅仍活
+    (void)http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                    R"({"text":"（用户）重放之后一条。"})",
+                    {{"Authorization", "Bearer tok-root"}, {"Idempotency-Key", "f1-live"}});
+    bool live = false;
+    for (int i = 0; i < 300 && !live; ++i) {
+        const auto f = c.read_frame();
+        if (f.empty()) continue;
+        const auto v = bj::parse(f);
+        if (bj::value_to<std::string>(v.at("op")) == "event" &&
+            bj::value_to<std::string>(v.at("type")) == "message.appended" &&
+            bj::value_to<std::string>(v.at("text")) == "（用户）重放之后一条。") {
+            live = true;
+        }
+    }
+    REQUIRE(live);
 
     s.stop();
     std::error_code ec;

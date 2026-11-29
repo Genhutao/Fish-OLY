@@ -86,9 +86,10 @@ TEST_CASE("黄金冒烟：1k 会话多 loop 托管 p99 < 50ms", "[golden][smoke]
     auto pool = exec::LoopPool::create(4);
     REQUIRE(pool.has_value());
     // 拍周期 100ms = 轮式分辨率（01 §2）；10 拍 ≈ 1s
-    // 权限快照源：与身份分片 publish 同构（引导版本 v1）
+    // 权限快照源：与身份分片 publish 同构（引导版本 v1；返回同一不可变快照）
     auto snapshot = std::make_shared<const domain::IdentitySnapshot>(reg.identity_snapshot(1));
-    session::Host::Deps hd{*pool, reg, std::move(snapshot),
+    session::IdentitySource id_src = [snap = std::move(snapshot)] { return snap; };
+    session::Host::Deps hd{*pool, reg, std::move(id_src),
                            100, store_root, snap_root};
     auto host = session::Host::create(hd);
     REQUIRE(host.has_value());

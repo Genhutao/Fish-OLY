@@ -34,7 +34,13 @@ struct Decision {
 Decision check(const DomainRegistry& reg, Action action, SessionId session, PrincipalId actor,
                PrincipalId target = PrincipalId{}, SessionRole new_role = SessionRole::Member);
 
-// 快照源：session 为会话侧投影（成员/属主属会话单写者域，不进身份快照）
+// 快照源（F3）：会话授权视图来自快照（SessionAccess），与 principals/personas 同版本——
+// 运行期 add_member/set_role 发布新快照后，既有会话的权限裁决立即可见。
+// 兼容形态：会话单写者域内直查时传注册表 Session（同形接口）。
+Decision check(const IdentitySnapshot& identity, const SessionAccess& session, Action action,
+               PrincipalId actor, PrincipalId target = PrincipalId{},
+               SessionRole new_role = SessionRole::Member);
+
 Decision check(const IdentitySnapshot& identity, const Session& session, Action action,
                PrincipalId actor, PrincipalId target = PrincipalId{},
                SessionRole new_role = SessionRole::Member);

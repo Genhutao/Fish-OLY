@@ -48,7 +48,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.wheel_ = &deps.wheel;
     rt.tick_period_ms_ = deps.tick_period_ms;
     rt.snap_dir_ = deps.snapshot_dir;
-    rt.identity_ = deps.identity;
+    rt.identity_src_ = std::move(deps.identity);
     rt.on_commit_ = deps.on_commit;
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
@@ -105,7 +105,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.wheel_ = &deps.wheel;
     rt.tick_period_ms_ = deps.tick_period_ms;
     rt.snap_dir_ = deps.snapshot_dir;
-    rt.identity_ = deps.identity;
+    rt.identity_src_ = std::move(deps.identity);
     rt.on_commit_ = deps.on_commit;
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
@@ -313,38 +313,36 @@ void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd,
 Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
                                                  const exec::LaneQueue<Command>::Lane /*lane*/) {
     // 准入（04 §5）：幂等已在入队过滤；此处权限 → 应用/拒绝。
-    // 权限源双轨：身份快照（多 loop 无锁）或注册表（单 loop 单写者直查）
+    // 权限源双轨（F3）：身份快照源按需读最新版本——快照内的 SessionAccess 与
+    // principals/personas 同版本，运行期 add_member/set_role 对既有会话立即可见
+    // （修「快照消费链断裂」）；无源/快照内无本会话 → 注册表直查（单 loop 单写者）。
+    // 每批读一次：批内权限判定取同一版本，批间自动跟进最新发布。
+    const auto snap = identity_src_ ? identity_src_() : nullptr;
+    const auto* acc = snap != nullptr ? snap->session(id_) : nullptr;
+    const auto judge = [&](const domain::Action action) {
+        return acc != nullptr ? domain::check(*snap, *acc, action, cmd.actor)
+                              : domain::check(*registry_, action, id_, cmd.actor);
+    };
     Decision d;
-    auto* s = registry_->session(id_);
     switch (cmd.action) {
         case CmdAction::SendMessage:
         case CmdAction::AdvanceRead:
-            d = identity_ != nullptr && s != nullptr
-                    ? domain::check(*identity_, *s, domain::Action::SendMessage, cmd.actor)
-                    : domain::check(*registry_, domain::Action::SendMessage, id_, cmd.actor);
+            d = judge(domain::Action::SendMessage);
             break;
         case CmdAction::ConfigSet:
-            d = identity_ != nullptr && s != nullptr
-                    ? domain::check(*identity_, *s, domain::Action::ConfigSet, cmd.actor)
-                    : domain::check(*registry_, domain::Action::ConfigSet, id_, cmd.actor);
+            d = judge(domain::Action::ConfigSet);
             break;
         case CmdAction::DirectorPause:
         case CmdAction::DirectorResume:
         case CmdAction::DirectorStep:
         case CmdAction::DirectorInject:
-            d = identity_ != nullptr && s != nullptr
-                    ? domain::check(*identity_, *s, domain::Action::DirectorControl, cmd.actor)
-                    : domain::check(*registry_, domain::Action::DirectorControl, id_, cmd.actor);
+            d = judge(domain::Action::DirectorControl);
             break;
         case CmdAction::DirectorRollback:
-            d = identity_ != nullptr && s != nullptr
-                    ? domain::check(*identity_, *s, domain::Action::Rollback, cmd.actor)
-                    : domain::check(*registry_, domain::Action::Rollback, id_, cmd.actor);
+            d = judge(domain::Action::Rollback);
             break;
         case CmdAction::RecallMessage:
-            d = identity_ != nullptr && s != nullptr
-                    ? domain::check(*identity_, *s, domain::Action::RecallMessage, cmd.actor)
-                    : domain::check(*registry_, domain::Action::RecallMessage, id_, cmd.actor);
+            d = judge(domain::Action::RecallMessage);
             break;
         case CmdAction::Tick:
             d = Decision::ok();   // 系统事件（调度器来源）
@@ -360,6 +358,8 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
     }
 
     uint64_t produced = 0;
+    // 应用面用会话单写者域的投影（消息/读游标）；授权面已在上方按快照裁决
+    auto* s = registry_->session(id_);
     switch (cmd.action) {
         case CmdAction::SendMessage: {
             if (frozen_) {

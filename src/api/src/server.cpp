@@ -40,6 +40,9 @@ namespace {
 
 constexpr std::size_t kReplayLimit = 10000;
 constexpr std::size_t kDefaultMessageLimit = 100;
+// F1：订阅重放节奏化——出站队列触及实时水位即让出 io 线程，写泵同线程完成排空；
+// 重放帧走独立上限 kReplayCap（≫ 实时 256），历史深流不再被误判慢消费者断开。
+constexpr std::size_t kReplayCap = 1024;
 // REST 消息尾窗镜像容量（E2.2 派生缓存；深史走段存储 replay 兜底）
 constexpr std::size_t kMsgTailCap = 512;
 
@@ -143,15 +146,37 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     void enqueue(std::string s) {
         if (!alive) return;
         if (out.size() >= cap_) {
-            alive = false;
-            boost::system::error_code ec;
-            ws.next_layer().close(ec);
-            out.clear();
-            OLY_LOG_WARN_RATE(51, 2, api, "api ws slowdrop cap={}", cap_);
+            drop_slow();
             return;
         }
+        push(std::move(s));
+    }
+
+    // F1：重放帧独立水位——历史补齐不按实时背压判慢消费者（订阅深流不再自断连）。
+    // 返回 false = 真追不上（超 kReplayCap），已断开。
+    bool enqueue_replay(std::string s) {
+        if (!alive) return false;
+        if (out.size() >= kReplayCap) {
+            drop_slow();
+            return false;
+        }
+        push(std::move(s));
+        return true;
+    }
+
+    void push(std::string s) {
         out.push_back(std::move(s));
         if (!sending) do_write();
+    }
+
+    void drop_slow() {
+        alive = false;
+        boost::system::error_code ec;
+        ws.next_layer().close(ec);
+        // 不清 out：在途 async_write 仍持有 out.front() 的 buffer 引用，
+        // 提前析构会让完成回调用到悬垂内存（且 pop_front 空队列 = UB）。
+        // 队列随连接对象销毁一并释放。
+        OLY_LOG_WARN_RATE(51, 2, api, "api ws slowdrop cap={} backlog={}", cap_, out.size());
     }
 
     void do_write() {
@@ -656,12 +681,30 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 const auto replay = impl.replay(*sid, since + 1, kReplayLimit);
                 uint64_t last = since;
                 if (replay) {
+                    // F1：分帧重放——出站队列触及实时水位即让出 io 线程（写泵同线程
+                    // 完成排空）；重放帧走独立上限 kReplayCap，深史不再自断连。
                     for (const auto& e : replay.value()) {
                         if (stream_visible(e)) {   // E2.2：与 publish 同一策略 + 同一 JSON 形态
-                            conn->post_text(
-                                bj::serialize(bj::value{event_to_json(e, str.substr(8))}));
+                            if (!conn->enqueue_replay(
+                                    bj::serialize(bj::value{event_to_json(e, str.substr(8))}))) {
+                                break;   // 真慢消费者（积压 > kReplayCap）：已断开
+                            }
+                            if (conn->out.size() >= conn->cap_) {
+                                co_await net::post(conn->ws.get_executor(), use_awaitable);
+                                if (!conn->alive) break;
+                            }
                         }
                         last = e.seq;
+                    }
+                    if (!conn->alive) continue;   // 已断开：不登记订阅
+                    // 重放收尾：出站回落到实时水位以下再转实时——否则补完深史后的
+                    // 第一个实时帧仍会按 256 水位被误判慢消费者（F1 半修会踩的坑）
+                    boost::system::error_code tec;
+                    net::steady_timer drain_wait(conn->ws.get_executor());
+                    for (std::size_t guard = 0;
+                         conn->alive && conn->out.size() >= conn->cap_ && guard < 500; ++guard) {
+                        drain_wait.expires_after(std::chrono::milliseconds(1));
+                        (void)co_await drain_wait.async_wait(net::redirect_error(use_awaitable, tec));
                     }
                 } else {
                     bj::object errf{{"op", "error"}, {"code", "gap_too_large"}, {"stream", str}};
@@ -812,7 +855,11 @@ Server::~Server() { stop(); }
 
 session::Host& Server::bootstrap_host() {
     if (!host_) {
-        session::Host::Deps d{*session_pool_, registry_, identity_->snapshot(),
+        // F3：传「快照源」而非一次性副本——identity 分片运行期 publish 的新快照
+        // 对既有会话立即可见（成员/角色变更经原子快照落权限）。
+        // 生命周期：identity_（成员声明先于 host_）后于 host_ 析构，源在会话生命周期内有效。
+        session::Host::Deps d{*session_pool_, registry_,
+                              [shard = identity_.get()] { return shard->snapshot(); },
                               cfg_.tick_period_ms, cfg_.store_root, cfg_.snapshot_root};
         d.sink = [impl = impl_.get()](const events::EventEnvelope& e) {
             impl->record(e);

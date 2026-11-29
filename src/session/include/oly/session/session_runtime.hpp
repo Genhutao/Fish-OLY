@@ -67,6 +67,11 @@ constexpr std::size_t kSeenCap = 8192;
 // 自治驱动句柄表：角色 → 驱动（每拍依次询问）
 using AutonomyTable = std::vector<std::pair<domain::PrincipalId, std::unique_ptr<AutonomyDriver>>>;
 
+// 身份只读快照源（F3 修复，docs/14 §1.4）：会话侧持「源」而非「一次性副本」——
+// 每次准入按需读最新版本，identity 分片运行期 publish 对既有会话立即可见。
+// 返回空指针 = 快照未就绪（退回注册表直查）。实现方须线程安全（atomic shared_ptr 读）。
+using IdentitySource = std::function<std::shared_ptr<const domain::IdentitySnapshot>()>;
+
 class SessionRuntime {
 public:
     struct Deps {
@@ -75,9 +80,10 @@ public:
         exec::TickWheel& wheel;            // 所属 loop 的中央轮式调度器
         uint64_t tick_period_ms = 1000;    // 拍周期（配置面 08，M0 常量起步）
         std::filesystem::path snapshot_dir;   // 快照目录；空 = 快照禁用（05 §5）
-        // 身份域只读快照（01 §1 I3 例外）：非空 → 权限检查走无锁快照路径；
-        // 空 → 退回注册表直查（单 loop 单写者场景）。M1 随身份流事件刷新。
-        std::shared_ptr<const domain::IdentitySnapshot> identity;
+        // 身份域只读快照源（01 §1 I3 例外）：非空 → 权限检查按需读最新快照（无锁）；
+        // 空 → 退回注册表直查（单 loop 单写者场景）。
+        // F3：此处持「源」不持副本——运行期身份变更对既有会话可见。
+        IdentitySource identity;
         // E3.1 writer 车道（空 = 默认车道）+ 完成派发通道（空 = 阻塞形态：
         // 完成在 drain 调用方线程内收束——测试直连；loop 托管形态由 Shard 注入
         // post_to_loop，完成回调回 loop 才 on_commit）
@@ -199,7 +205,7 @@ private:
     std::optional<Command> retry_cmd_;             // rollback 静默重试（B8：在途清零前不读链）
     uint64_t perceived_seq_ = 0;                // 上一拍感知游标（新到消息的分界）
     std::filesystem::path snap_dir_;
-    std::shared_ptr<const domain::IdentitySnapshot> identity_;   // 身份快照（无锁权限源）
+    IdentitySource identity_src_;   // 身份快照源（F3：准入时按需读取，非一次性副本）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
     config::Values session_values_{};    // 会话层解析值（config.set 依序应用；重放还原）
     config::Effective effective_{};      // 生效配置（含包络钳制 + 内容寻址 id）

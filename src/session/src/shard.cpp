@@ -33,7 +33,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
     : io_(deps.io),
       wheel_(),
       registry_(&deps.registry),
-      identity_(std::move(deps.identity)),
+      identity_src_(std::move(deps.identity)),
       period_ms_(deps.tick_period_ms),
       store_root_(deps.store_root),
       snapshot_root_(deps.snapshot_root),
@@ -55,7 +55,7 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     auto owned = std::make_unique<logdb::SegmentStore>(std::move(store.value()));
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
-                           identity_};
+                           identity_src_};
     d.writer = deps_writer_;
     d.post_to_loop = [io = &io_](std::function<void()> fn) {   // 完成回本 loop（05 §3）
         boost::asio::post(*io, std::move(fn));
@@ -87,7 +87,7 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     auto owned = std::make_unique<logdb::SegmentStore>(std::move(store.value()));
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
-                           identity_};
+                           identity_src_};
     if (sink_) {   // 空 sink 不挂钩子：on_commit 在 append 与 clear 之间调用，
                    // 空包装器会抛 bad_function_call → 批滞留 → seq 永久失配
         d.on_commit = [sink = sink_](const std::vector<events::EventEnvelope>& facts) {
