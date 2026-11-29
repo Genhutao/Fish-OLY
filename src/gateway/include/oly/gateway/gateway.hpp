@@ -85,6 +85,18 @@ struct BreakerConfig {
     uint64_t cooldown_ms = 30000;    // 熔断冷却（半开前静默）
 };
 
+// P11（M2-3）**编译不可变网关快照**：Caps 的不可变编译产物。
+//   · 按网关 loop 原子发布（apply_compiled），读侧单次加载即得整份一致版本——
+//     不会出现"车道深度已更新、熔断阈值仍旧值"的混搭；
+//   · 派生缓存（N2 可重建）：配置单源仍是 config::Effective（E2.4），
+//     本结构只承载编译结果与归因键，**不是第二配置源**；
+//   · source = Effective.content_id（08 §1 行为归因到参数值）；nil = 内置默认。
+struct CompiledConfig {
+    ContentId source{};
+    std::array<std::size_t, 4> lane_depth{64, 32, 128, 256};
+    BreakerConfig breaker{};
+};
+
 // 网关分片（M1-2 单分片单供应商）：4 优先级车道 + 配额硬墙 + 熔断 + 台账计数。
 // 车道语义：P0/P1 满即拒绝（背压可见）；P2/P3 满即丢（计数上浮，07 §2 削减顺序）。
 class Gateway {
@@ -133,6 +145,13 @@ public:
     // 成本/计数快照（返回副本，读侧无锁；避免暴露内部 Counters 裸引用）
     Counters counters() const noexcept;
 
+    // P11：发布新编译快照（任意线程可调；原子换手）。空指针 = 忽略。
+    // 单写者纪律：网关状态机仍只在网关 loop 被驱动，本接口只换"只读编译产物"。
+    void apply_compiled(std::shared_ptr<const CompiledConfig> cfg) noexcept;
+    std::shared_ptr<const CompiledConfig> compiled() const noexcept {
+        return config_.load(std::memory_order_acquire);
+    }
+
 private:
     enum class State : uint8_t { Closed, Open, HalfOpen };
 
@@ -163,7 +182,8 @@ private:
 
     LLMProvider& provider_;
     quota::Ledger* ledger_;
-    Caps caps_;
+    // P11：车道/熔断参数走不可变编译快照（写侧换手、读侧无锁），不再是裸字段
+    std::atomic<std::shared_ptr<const CompiledConfig>> config_;
     Counters c_;
     uint64_t next_ref_ = 1;   // 0 保留为"未受理"
     std::array<std::deque<Entry>, 4> lanes_;

@@ -73,7 +73,12 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
 }
 
 Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger)
-    : provider_(provider), ledger_(ledger), caps_(caps) {
+    : provider_(provider), ledger_(ledger) {
+    // P11：构造期把 Caps 编译成不可变快照（后续 apply_compiled 可换手）
+    auto compiled = std::make_shared<CompiledConfig>();
+    compiled->lane_depth = caps.lane_depth;
+    compiled->breaker = caps.breaker;
+    config_.store(std::move(compiled), std::memory_order_release);
     // 初值快照（未受理任何请求）：不调用读侧 saturation()，避免读到未发布 view_
     auto v = std::make_shared<ObservabilityView>();
     v->saturation = 0.0f;
@@ -82,11 +87,20 @@ Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger)
     view_.store(std::move(v), std::memory_order_release);
 }
 
+void Gateway::apply_compiled(std::shared_ptr<const CompiledConfig> cfg) noexcept {
+    if (cfg == nullptr) return;
+    config_.store(std::move(cfg), std::memory_order_release);
+    publish();   // 饱和度的分母（车道总深）随快照变化 → 观测面同步刷新
+}
+
 void Gateway::publish() {
     auto v = std::make_shared<ObservabilityView>();
     // 饱和度/熔断读内部状态（写侧单写者可见），发布后读侧经快照获取
+    const auto cfg = compiled();
     std::size_t cap = 0;
-    for (std::size_t i = 0; i < 4; ++i) cap += caps_.lane_depth[i];
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (cfg != nullptr) cap += cfg->lane_depth[i];
+    }
     const float sat = (breaker_ != State::Closed || cap == 0)
                           ? 1.0f
                           : std::min(1.0f, static_cast<float>(queued()) / static_cast<float>(cap));
@@ -107,9 +121,10 @@ Gateway::Counters Gateway::counters() const noexcept { return view()->counters; 
 bool Gateway::admit_by_breaker(const uint64_t now_ms, bool& probe) {
     probe = false;
     if (breaker_ == State::Closed) return true;
+    const auto cfg = compiled();
+    const uint64_t cooldown = cfg != nullptr ? cfg->breaker.cooldown_ms : 0;
     // 冷却期满 → 半开：放行单件探测（07 §5 半开探测恢复）
-    if (breaker_ == State::Open &&
-        now_ms - opened_at_ms_ >= caps_.breaker.cooldown_ms) {
+    if (breaker_ == State::Open && now_ms - opened_at_ms_ >= cooldown) {
         breaker_ = State::HalfOpen;
     }
     if (breaker_ == State::HalfOpen) {
@@ -122,6 +137,8 @@ bool Gateway::admit_by_breaker(const uint64_t now_ms, bool& probe) {
 }
 
 void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
+    const auto cfg = compiled();
+    const BreakerConfig bc = cfg != nullptr ? cfg->breaker : BreakerConfig{};
     if (breaker_ == State::HalfOpen) {
         probe_in_flight_ = false;
         if (ok) {
@@ -132,25 +149,24 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
             breaker_ = State::Open;   // 探测失败 → 重新熔断，新冷却
             opened_at_ms_ = now_ms;
             OLY_LOG_WARN(gateway, "gw breaker state=open reason=probe_fail cooldown_ms={}",
-                         caps_.breaker.cooldown_ms);
+                         bc.cooldown_ms);
         }
         return;
     }
     outcomes_.push_back(ok);
-    while (outcomes_.size() > caps_.breaker.window) outcomes_.pop_front();
-    if (breaker_ != State::Open && outcomes_.size() == caps_.breaker.window) {
+    while (outcomes_.size() > bc.window) outcomes_.pop_front();
+    if (breaker_ != State::Open && outcomes_.size() == bc.window) {
         std::size_t fails = 0;
         for (const auto o : outcomes_) {
             if (!o) ++fails;
         }
-        if (static_cast<double>(fails) / static_cast<double>(outcomes_.size()) >=
-            caps_.breaker.fail_ratio) {
+        if (static_cast<double>(fails) / static_cast<double>(outcomes_.size()) >= bc.fail_ratio) {
             breaker_ = State::Open;
             opened_at_ms_ = now_ms;
             ++c_.breaker_openings;
             outcomes_.clear();
-            OLY_LOG_WARN(gateway, "gw breaker state=open reason=ratio fails={} window={}",
-                         fails, caps_.breaker.window);
+            OLY_LOG_WARN(gateway, "gw breaker state=open reason=ratio fails={} window={}", fails,
+                         bc.window);
         }
     }
 }
@@ -158,6 +174,10 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
 uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     PublishOnExit guard{*this};   // 含拒绝/丢弃：计数变化也须可见
     const auto lane = static_cast<std::size_t>(req.priority);
+    // P11：本次调用取一份一致快照（车道深度与熔断参数同版本）
+    const auto cfg = compiled();
+    const std::size_t lane_cap =
+        cfg != nullptr ? cfg->lane_depth[lane] : std::size_t{0};
 
     // ── 熔断闸（07 §5）：开期内 P2/P3 直接拒；P0/P1 仍过（会话侧降级兜底，
     //    P0 永不丢）；半开探测件单件放行 ─────────────────────────────
@@ -173,14 +193,14 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
 
     // ── 车道容量（07 §2）─────────────────────────────────────────
     if (lane <= 1) {
-        if (lanes_[lane].size() >= caps_.lane_depth[lane]) {
+        if (lanes_[lane].size() >= lane_cap) {
             ++c_.rejected_hi;   // P0 永不丢：满即拒绝（调用方限流/退避）
             OLY_LOG_WARN_RATE(12, 4, gateway, "gw deny kind=lane_full lane={} rejected_hi={}",
                               lane, c_.rejected_hi);
             return 0;
         }
     } else {
-        if (lanes_[lane].size() >= caps_.lane_depth[lane]) {
+        if (lanes_[lane].size() >= lane_cap) {
             (lane == 2 ? c_.dropped_p2 : c_.dropped_p3) += 1;
             OLY_LOG_WARN_RATE(13, 4, gateway, "gw drop kind=lane_full lane={} p2={} p3={}",
                               lane, c_.dropped_p2, c_.dropped_p3);

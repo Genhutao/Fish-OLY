@@ -154,3 +154,63 @@ TEST_CASE("字节损坏在读端被发现", "[logdb]") {
     REQUIRE_FALSE(back.has_value());
     REQUIRE(back.error().code == "logdb:corrupt");
 }
+
+// ── E2.5（M2-3）：批次边界索引 → from_seq 直接 seek，跳过前置全链解码 ──
+// 正确性判据：索引路径的任意 (from, limit) 结果 == 全链读出后的切片。
+TEST_CASE("E2.5 段索引：seek 读取与全扫切片一致（含跨段与重开重建）", "[unit][logdb][e25]") {
+    const TempDir dir("index");
+    uint64_t clock = 5000;
+    oly::UlidFactory f([&] { return clock++; });
+
+    // 小段上限强制滚动：6 批 × 4 条，跨多个段文件
+    oly::logdb::StoreOptions opts;
+    opts.max_segment_bytes = 700;
+    constexpr std::size_t kBatches = 6, kPerBatch = 4, kTotal = kBatches * kPerBatch;
+
+    const auto write_all = [&](oly::logdb::SegmentStore& st) {
+        for (std::size_t b = 0; b < kBatches; ++b) {
+            std::vector<oly::events::EventEnvelope> batch;
+            for (std::size_t i = 0; i < kPerBatch; ++i) {
+                batch.push_back(make_event(f, "message.appended", b * 100 + i));
+            }
+            REQUIRE(st.append(batch).has_value());
+        }
+    };
+
+    // 参考切片：全链读出（from=0 走冷路径）
+    const auto check_all = [](oly::logdb::SegmentStore& st) {
+        auto all = st.read_range(0, kTotal + 10);
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == kTotal);
+        REQUIRE(st.index_batches() == kBatches);   // 一批一条索引（含滚动段）
+
+        for (uint64_t from = 0; from <= kTotal + 1; ++from) {
+            for (const std::size_t limit : {std::size_t{1}, std::size_t{3}, std::size_t{7},
+                                            std::size_t{1000}}) {
+                const auto got = st.read_range(from, limit);
+                REQUIRE(got.has_value());
+                std::vector<uint64_t> want;
+                for (const auto& e : all.value()) {
+                    if (e.seq >= from && want.size() < limit) want.push_back(e.seq);
+                }
+                REQUIRE(got->size() == want.size());
+                for (std::size_t i = 0; i < want.size(); ++i) {
+                    REQUIRE(got.value()[i].seq == want[i]);
+                }
+            }
+        }
+    };
+
+    {
+        auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+        REQUIRE(store.has_value());
+        write_all(*store);
+        check_all(*store);
+    }
+    // 重开：索引在 open() 全册重建（派生层），结果一致
+    {
+        auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+        REQUIRE(store.has_value());
+        check_all(*store);
+    }
+}

@@ -7,8 +7,11 @@
 #include "oly/exec/loop_pool.hpp"
 #include "oly/gateway/gateway.hpp"
 
+#include <boost/asio/post.hpp>
+
 #include <memory>
 #include <stddef.h>
+#include <utility>
 
 namespace oly::gateway {
 
@@ -27,6 +30,16 @@ public:
 
     Gateway& gateway() noexcept { return *gateway_; }
     exec::LoopPool& pool() noexcept { return pool_; }
+
+    // P11（M2-3）：编译快照按**网关 loop** 发布（07 §1 单写者域纪律）——
+    // 调用方线程只投递，不触碰网关状态机；快照本身不可变，读侧任意时刻一致。
+    // 前置：域已 start()（loop 在跑）；未启动时投递会滞留在队列（不丢，启动后生效）。
+    void publish_compiled(std::shared_ptr<const CompiledConfig> cfg) {
+        auto* gw = gateway_.get();
+        boost::asio::post(pool_.at(0), [gw, cfg = std::move(cfg)]() mutable {
+            gw->apply_compiled(std::move(cfg));
+        });
+    }
 
     void start() { pool_.start(); }
     void stop() noexcept { pool_.stop(); }

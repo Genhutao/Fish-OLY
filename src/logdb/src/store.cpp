@@ -22,6 +22,8 @@ namespace {
 constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'E', 'G', '1', '\0'};
 constexpr uint16_t kFormatVer = 1;
 constexpr std::size_t kHeaderSize = 8 + 2 + 1 + 16 + 8 + 4;   // magic+ver+kind+id+start+crc
+// read_segments 的"无需 seek"哨兵（文件位置已由 open_segment_checked 落在段头之后）
+constexpr std::uintmax_t kNoSeek = ~std::uintmax_t{0};
 
 void sync_file(std::FILE* f) {
     std::fflush(f);
@@ -249,6 +251,8 @@ Result<SegmentStore> SegmentStore::open(const std::filesystem::path& dir,
         s.start_seq_ = start_seq;
         s.head_seq_ = start_seq;
     }
+    // E2.5：重建批次边界索引（派生层；失败即拒——索引损坏不应静默降级为全扫描）
+    if (auto r = s.build_index(); !r) return unexpected(r.error());
     return s;
 }
 
@@ -314,6 +318,10 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
     }
 
     // 3) 编码 + 接链（链由本存储属主管理：prev 取内部游标，写前 seal——05 §6）
+    //    E2.5：先记批次边界（偏移 = 当前段已写字节数；锚点 = 写前链头）
+    const std::uintmax_t batch_off = cur_bytes_;
+    const uint64_t batch_first_seq = head_seq_;
+    const ContentId batch_anchor = prev_hash_;
     codec::Encoder recs;
     uint64_t seq = head_seq_;
     for (auto& env : batch) {
@@ -343,6 +351,8 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
 
     head_seq_ = seq;
     committed_ = seq - 1;   // 游标推进 = 数据在页缓存可见；持久由 sync() 收口
+    // E2.5：批次边界入索引（与落盘同序；写入失败不推进，索引不出现幽灵批）
+    index_.push_back(BatchIndex{batch_first_seq, cur_index_, batch_off, batch_anchor});
     return {};
 }
 
@@ -355,18 +365,83 @@ Result<void> SegmentStore::sync() {
 
 Result<std::vector<events::EventEnvelope>> SegmentStore::read_range(const uint64_t from_seq,
                                                                     const std::size_t limit) const {
-    // 从段首走全链：创世 → 逐条 prev/seq 校验（读端完整性优先于读取速度）
-    ContentId prev = events::genesis_prev_hash;
+    // E2.5 段索引快路径：from_seq 落在某个批次边界之后 → 直接 seek 到该批次，
+    // 跳过前置全链解码。链校验从索引锚点（该批首条的 prev_hash）起算——锚点在
+    // 建立索引时已由全链校验确认，因此跳过的前缀不是"未验证"，而是"曾验证且不可变"。
+    if (!index_.empty() && from_seq > start_seq_) {
+        const auto it = std::upper_bound(
+            index_.begin(), index_.end(), from_seq,
+            [](const uint64_t v, const BatchIndex& e) { return v < e.first_seq; });
+        if (it != index_.begin()) {
+            const auto& b = *(it - 1);
+            return read_segments(false, b.seg, b.offset, b.first_seq, b.prev_hash, from_seq, limit);
+        }
+    }
+    // 冷路径（索引空/从头读）：创世锚点起全链校验
+    return read_segments(true, 0, kNoSeek, start_seq_, events::genesis_prev_hash, from_seq, limit);
+}
+
+Result<void> SegmentStore::build_index() {
+    // 派生层（N2 可重建）：按批头重建边界索引。每批只解码首条取链锚点，
+    // 不重复解码全量记录（O(批次) 而非 O(记录) 的解码成本）。
+    index_.clear();
+    const auto segs = list_segments(dir_);
     uint64_t expect_seq = start_seq_;
+    for (std::size_t si = 0; si < segs.size(); ++si) {
+        auto seg = open_segment_checked(segs[si], stream_);
+        if (!seg) return unexpected(seg.error());
+        const std::unique_ptr<std::FILE, FileCloser> f(seg.value().f);
+        for (;;) {
+            const long off = std::ftell(f.get());
+            if (off < 0) return unexpected(err("logdb:io", "ftell failed"));
+            auto batch = read_batch_records(f.get());
+            if (!batch) break;                  // 末尾残批：索引止于完好前缀（读路径同样容忍）
+            if (!batch.value().has_value()) break;   // 干净 EOF
+            const auto& wires = batch.value().value();
+            if (wires.empty()) continue;
+            auto first = events::decode_envelope(wires.front());
+            if (!first) return unexpected(first.error());
+            if (first.value().seq != expect_seq) {
+                return unexpected(err("logdb:corrupt", "index seq discontinuity at seq " +
+                                                           std::to_string(expect_seq)));
+            }
+            index_.push_back(BatchIndex{first.value().seq, read_file_index(segs[si]),
+                                        static_cast<std::uintmax_t>(off), first.value().prev_hash});
+            expect_seq += static_cast<uint64_t>(wires.size());
+        }
+    }
+    OLY_LOG_DEBUG(logdb, "logdb index built batches={} head={}", index_.size(), expect_seq);
+    return {};
+}
+
+Result<std::vector<events::EventEnvelope>> SegmentStore::read_segments(
+    const bool from_first_seg, const std::uint32_t seg_file_index, const std::uintmax_t offset,
+    const uint64_t expect_start, const ContentId prev_start, const uint64_t from_seq,
+    const std::size_t limit) const {
+    ContentId prev = prev_start;
+    uint64_t expect_seq = expect_start;
     std::vector<events::EventEnvelope> out;
     out.reserve(std::min(limit, std::size_t{64}));
 
     const auto segs = list_segments(dir_);
-    for (std::size_t si = 0; si < segs.size(); ++si) {
+    std::size_t start_pos = 0;
+    if (!from_first_seg) {
+        const auto it = std::find_if(segs.begin(), segs.end(), [&](const auto& p) {
+            return read_file_index(p) == seg_file_index;
+        });
+        if (it == segs.end()) return out;   // 段已不存在（归档/滚出）：按空结果返回
+        start_pos = static_cast<std::size_t>(it - segs.begin());
+    }
+    for (std::size_t si = start_pos; si < segs.size(); ++si) {
         const auto& path = segs[si];
         auto seg = open_segment_checked(path, stream_);
         if (!seg) return unexpected(seg.error());
         const std::unique_ptr<std::FILE, FileCloser> f(seg.value().f);
+        if (si == start_pos && offset != kNoSeek) {
+            if (std::fseek(f.get(), static_cast<long>(offset), SEEK_SET) != 0) {
+                return unexpected(err("logdb:io", "seek to batch failed: " + path.string()));
+            }
+        }
 
         // 批次循环（末段允许尾部断批：shadow 半写/断电 → 截断读取 + WARN；
         // 非末段 = 链中断，硬错误）

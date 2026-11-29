@@ -297,3 +297,60 @@ TEST_CASE("网关：B10 原子快照读——写侧变更后读侧可见 / 并�
     reader.join();
     REQUIRE_FALSE(bad.load(std::memory_order_relaxed));
 }
+
+// ── P11（M2-3）：编译不可变网关快照 ────────────────────────────────────
+// 车道深度/熔断参数不再是裸字段，改为不可变编译产物经原子换手发布：
+// 读侧单次加载即得整份一致版本；换手后下一次调用立即按新值生效。
+TEST_CASE("P11：编译快照换手（车道深度/饱和度分母同步生效）", "[unit][gateway][p11]") {
+    FakeProvider prov;
+    Gateway gw(prov);
+    REQUIRE(gw.compiled() != nullptr);
+    REQUIRE(gw.compiled()->lane_depth[0] == 64);   // 默认编译值
+
+    auto cfg = std::make_shared<CompiledConfig>();
+    cfg->lane_depth = {1, 1, 1, 1};
+    cfg->breaker = BreakerConfig{8, 0.5, 1000};
+    gw.apply_compiled(cfg);
+    REQUIRE(gw.compiled()->lane_depth[0] == 1);
+    REQUIRE(gw.compiled()->breaker.window == 8);
+
+    // P0 车道深度 1：第二件满即拒（背压语义不变，只是深度来自快照）
+    const auto r0 = make_req(Priority::P0_Interactive);
+    REQUIRE(gw.submit(r0, 0) != 0);
+    REQUIRE(gw.submit(r0, 0) == 0);
+    REQUIRE(gw.counters().rejected_hi == 1);
+    // 饱和度分母 = 4（1/1/1/1），1 件在队 → 0.25
+    REQUIRE(gw.saturation() == Catch::Approx(0.25f).margin(0.001));
+
+    // 换手至更宽的车道：同一次调用即可见（无重启、无重建网关）
+    auto wider = std::make_shared<CompiledConfig>();
+    wider->lane_depth = {8, 8, 8, 8};
+    gw.apply_compiled(std::move(wider));
+    REQUIRE(gw.compiled()->lane_depth[0] == 8);
+    REQUIRE(gw.submit(r0, 0) != 0);
+    REQUIRE(gw.saturation() == Catch::Approx(2.0f / 32.0f).margin(0.001));
+
+    // 空指针 = 忽略（不得把配置清空）
+    gw.apply_compiled(nullptr);
+    REQUIRE(gw.compiled()->lane_depth[0] == 8);
+}
+
+// P11：域级发布通路——快照经网关 loop 投递生效（单写者域纪律）
+TEST_CASE("P11：Domain 按网关 loop 发布编译快照", "[unit][gateway][p11]") {
+    FakeProvider prov;
+    auto d = Domain::create(prov, Gateway::Caps{});
+    REQUIRE(d.has_value());
+    d->start();
+
+    auto cfg = std::make_shared<CompiledConfig>();
+    cfg->lane_depth = {2, 2, 2, 2};
+    d->publish_compiled(cfg);
+
+    bool applied = false;
+    for (int i = 0; i < 400 && !applied; ++i) {
+        applied = d->gateway().compiled()->lane_depth[0] == 2;
+        if (!applied) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(applied);
+    d->stop();
+}
