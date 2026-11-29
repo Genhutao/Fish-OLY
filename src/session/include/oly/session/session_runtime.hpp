@@ -149,6 +149,9 @@ public:
         // 可观测性。需要"逐 step 追因"的取证/调试场景把它打开即可（step 状态机本身
         // 恒在，与开关无关：turn/step 计数、pre_step 拒绝、inbox 边界都照常工作）。
         bool step_trace = false;
+        // P22：当前生效制品集哈希（空 = 未接制品库）。decision.recorded 尾部记录它，
+        // 使"这条决策用的是哪套代码"可审计、可定位到具体历史集合。
+        std::function<ContentId()> artifact_set_hash;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -327,6 +330,7 @@ private:
     std::filesystem::path snap_dir_;
     IdentitySource identity_src_;   // 身份快照源（F3：准入时按需读取，非一次性副本）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
+    std::function<ContentId()> artifact_hash_src_;   // P22：制品集哈希源（空 = 未接）
     config::Values session_values_{};    // 会话层解析值（config.set 依序应用；重放还原）
     config::Effective effective_{};      // 生效配置（含包络钳制 + 内容寻址 id）
     uint8_t applied_log_level_ = 255;    // P03：已套用的进程日志级别（255 = 未套用）

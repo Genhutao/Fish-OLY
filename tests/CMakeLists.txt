@@ -25,6 +25,7 @@ add_executable(oly_tests
     unit/test_memory_decay.cpp
     unit/test_quota.cpp
     unit/test_quota_tree.cpp
+    unit/test_artifact.cpp
     unit/test_config.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
@@ -58,6 +59,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::quota
     Oly::config
     Oly::app
+    Oly::artifact
     Oly::session
     Oly::warnings
     Catch2::Catch2WithMain)

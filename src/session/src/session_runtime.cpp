@@ -52,6 +52,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.snap_dir_ = deps.snapshot_dir;
     rt.identity_src_ = std::move(deps.identity);
     rt.on_commit_ = deps.on_commit;
+    rt.artifact_hash_src_ = deps.artifact_set_hash;
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
@@ -119,6 +120,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.snap_dir_ = deps.snapshot_dir;
     rt.identity_src_ = std::move(deps.identity);
     rt.on_commit_ = deps.on_commit;
+    rt.artifact_hash_src_ = deps.artifact_set_hash;
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
@@ -333,6 +335,9 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
         p.u32(oc.switch_count);
         // P32：绝对虚拟拍号（追加在尾部；重放取它作时钟锚点，见 replay.cpp）
         p.u64(clock_.virtual_tick());
+        // P22：artifact_set_hash（nil = 未接制品库）。重放侧按它取回历史集合，
+        // 缺制品显式失败——绝不"用当前版本解释旧决策"。
+        p.content(artifact_hash_src_ ? artifact_hash_src_().bytes : ContentId{}.bytes);
         emit_fact(events::EventKind::Fact, tick_cmd, "decision.recorded", std::move(p).take());
     }
 }
