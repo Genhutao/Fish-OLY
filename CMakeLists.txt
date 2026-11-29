@@ -36,6 +36,7 @@ endfunction()
 
 add_subdirectory(src/log)
 add_subdirectory(src/core)
+add_subdirectory(src/seam)
 add_subdirectory(src/codec)
 add_subdirectory(src/events)
 add_subdirectory(src/logdb)

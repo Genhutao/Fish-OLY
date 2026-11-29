@@ -72,6 +72,9 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // E3.1 批完成槽（writer 车道配套：提交方阻塞等待/就绪轮询）
         {"src/session/src/session_runtime.cpp", "std::unique_lock", "批完成槽等待（E3.1 阻塞形态）"},
         {"src/session/src/session_runtime.cpp", "std::lock_guard", "批完成槽轮询（E3.1）"},
+        // P02 seam（仅取 std::thread::id 做 owner loop 身份判定，绝不自起线程）
+        {"src/seam/include/oly/seam/seam.hpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
+        {"src/seam/src/seam.cpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
     };
     return v;
 }
