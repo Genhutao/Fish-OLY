@@ -50,6 +50,9 @@ func (s *server) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/users/{uid}/memory/revive", s.revive)
 	mux.HandleFunc("POST /api/v1/users/{uid}/memory/consolidate", s.consolidate)
 
+	// 人设卡库
+	s.registerCardRoutes(mux)
+
 	// 旧单世界别名 → 默认用户（迁移期兼容）
 	mux.HandleFunc("GET /api/v1/state", s.legacyState)
 	mux.HandleFunc("GET /api/v1/stream", s.legacyStream)
@@ -282,7 +285,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request) {
 	last := ""
 	send := func() bool {
 		v := u.View()
-		sig := fmt.Sprintf("%d/%d/%d/%d/%d/%v", v.Tick, v.Events, v.MessageCount, len(v.Sessions), len(v.Memory), v.Dormant)
+		sig := fmt.Sprintf("%d/%d/%d/%d/%d/%v/%d", v.Tick, v.Events, v.MessageCount, len(v.Sessions), len(v.Memory), v.Dormant, len(v.Cards))
 		if sig == last {
 			return true
 		}

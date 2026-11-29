@@ -49,7 +49,7 @@ cd client && pnpm dev
 |---|---|---|
 | GET | `/api/v1/users` | 用户列表 |
 | POST | `/api/v1/users` | 建新用户 `{name}` |
-| GET | `/api/v1/users/{uid}/state` | 整屏快照：角色、场景、日程、会话、记忆 |
+| GET | `/api/v1/users/{uid}/state` | 整屏快照：角色、卡库、场景、日程、会话、记忆 |
 | GET | `/api/v1/users/{uid}/stream` | SSE，状态一变就推 |
 | POST | `/api/v1/users/{uid}/tick` | 手动推进一分钟 |
 | POST | `/api/v1/users/{uid}/chat` | 单聊 `{personaId, text}` |
@@ -58,7 +58,38 @@ cd client && pnpm dev
 | POST | `/api/v1/users/{uid}/memory/forget` | 撤回一条成员 `{memberId}` |
 | POST | `/api/v1/users/{uid}/memory/revive` | 恢复一条成员 |
 | POST | `/api/v1/users/{uid}/memory/consolidate` | 巩固（所有角色） |
+| GET | `/api/v1/users/{uid}/cards` | 人设卡库列表 |
+| POST | `/api/v1/users/{uid}/cards` | 新建/更新卡（JSON=卡字段，id 空即新建） |
+| GET | `/api/v1/users/{uid}/cards/{cid}` | 单张卡 |
+| DELETE | `/api/v1/users/{uid}/cards/{cid}` | 删卡（已收养角色不受影响） |
+| POST | `/api/v1/users/{uid}/cards/import` | 导入 PNG/JSON 卡（酒馆 V1/V2/V3/Pygmalion/OLY），`?dry=1` 只预览 |
+| GET | `/api/v1/users/{uid}/cards/{cid}/export?fmt=` | 导出 `oly`(默认) / `st`(V2 JSON) / `png`(酒馆 PNG 卡) |
+| POST | `/api/v1/users/{uid}/cards/{cid}/adopt` | 收养成角色 `{sceneId?, greetingIndex?}` |
+| POST | `/api/v1/users/{uid}/cards/{cid}/sync` | 把卡的当前设定重新快照进已收养角色 |
 | GET | `/api/v1/health` | 服务状态 |
+
+## 人设卡（Card）
+
+角色的「设定层」与 Persona（运行态）分离：卡是库里的模板，收养（adopt）时把设定
+拍快照进 persona——之后卡删改都不影响在世角色，要跟进调 `sync`。世界书条目在
+收养时落进该角色的记忆库 F 层（refs 带 `card:` 前缀），靠 VSA 语义召回替代酒馆
+的关键词触发；`constant`（常驻蓝灯）条目不进记忆，直接进提示词。
+
+- **OLY 卡格式**（`card.go`）：酒馆 V2 字段超集 + `Anchor`（核心锚点）/`Speech`
+  （说话风格单列）。事件化：`card.created/updated/deleted`，重放重建卡库
+  （`TestCardReplayEquivalence` 守住）。
+- **导入**（`cardfile.go ParseCardInput`）：PNG（tEXt `ccv3` 优先于 `chara`，
+  大小写不敏感）、酒馆 V2/V3 JSON（spec 包裹）、V1 扁平 JSON、Pygmalion
+  （`char_name` 系）、OLY JSON。`extensions` 整包透传保留（spec 强制）。
+- **导出**：`fmt=st` 出酒馆 V2 JSON，`fmt=png` 出标准酒馆 PNG 卡（`chara` 块，
+  酒馆/RisuAI 可直接导入）；OLY 特有字段走 `extensions.oly` 回环不丢。
+- **宏**：`{{char}}`/`<BOT>` → 角色名，`{{user}}`/`<USER>` → 「你」，卡里存原文，
+  装配/开场白时才展开，导出保持原样。
+- **提示装配**（`board.go`）：卡快照角色走完整路径（人设/性格/说话风格/锚点/
+  世界观/对话示例 + system_prompt 前置 + post_history 末尾重申），旧种子角色走
+  原 identity 短路径。
+- 国产 App（猫箱/星野/Talkie 等）无导出格式，全是表单制——字段是酒馆卡子集，
+  用 OLY 表单建卡即可对齐；`POST /cards` 收的就是这些字段。
 
 ## 这一版真的做到了
 
@@ -97,3 +128,8 @@ n=95  recall@5=0.747  mrr=0.585  silence=25 clean=0.76  T1=0.70 T2=0.85 T3=0.64
   `OLY_ENDPOINT / OLY_MODEL / OLY_API_KEY` 可覆盖）。
 - **场景容量**只在计划期检查；执行期用户加入还没有挤位逻辑。
 - **漫游文案**：solo 会话的台词仍是模板。
+- **人设卡前端**：卡的 CRUD/导入导出/收养 API 都在，client/ 还没有卡片管理界面。
+- **酒馆 PNG 双 chunk**：导出只写 `chara`（V2）；酒馆官方会同时写 `ccv3`，
+  需要时在 `wrapCardPNG` 里加一段即可。
+- **V3 特有字段落库**：assets / creator_notes_multilingual / nickname 等导入时
+  随 `extensions` 保留在 `Ext`，但 OLY 卡模型还不消费它们。

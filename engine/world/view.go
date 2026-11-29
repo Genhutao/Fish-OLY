@@ -38,6 +38,7 @@ type UserView struct {
 	Budget       BudgetView           `json:"budget"`
 	Dormant      bool                 `json:"dormant"`
 	Personas     []PersonaView        `json:"personas"`
+	Cards        []Card               `json:"cards"` // 人设卡库
 	Scenes       []SceneView          `json:"scenes"`
 	DMs          map[string][]Message `json:"dms"`
 	Sessions     []SessionView        `json:"sessions"`
@@ -79,6 +80,7 @@ func (u *UserWorld) viewLocked() UserView {
 		Clock: Clock(m), Events: u.Log.Count(), Dormant: u.St.Dormant,
 		DMs:    map[string][]Message{},
 		Memory: map[string]StatsView{},
+		Cards:  []Card{},
 		Budget: BudgetView{Used: u.St.Budget, Limit: dailyBudget, Left: dailyBudget - u.St.Budget, Over: u.St.Budget >= dailyBudget},
 		Log:    u.Log.Events(24),
 	}
@@ -108,6 +110,11 @@ func (u *UserWorld) viewLocked() UserView {
 		v.Personas = append(v.Personas, pv)
 		v.DMs[pid] = u.St.RoomMessages("dm:"+pid, 30)
 		v.Memory[pid] = u.statsOf(pid)
+	}
+	for _, id := range u.St.OrderCardIDs() {
+		if c := u.St.CardOf(id); c != nil {
+			v.Cards = append(v.Cards, *c)
+		}
 	}
 	for _, sid := range u.St.SceneOrd {
 		sc := u.St.Scene(sid)

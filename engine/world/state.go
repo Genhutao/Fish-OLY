@@ -6,12 +6,21 @@ import (
 )
 
 // Persona 是角色在世界里的当前状态。设定字段来自种子，运行字段来自事件。
+// Description/Speech/Scenario/MesExample/CardID 只有收养自人设卡的角色才有
+// （收养时拍的设定快照，卡删改不影响在世角色；跟进走 persona.cardSync）。
 type Persona struct {
 	ID          string             `json:"id"`
 	Name        string             `json:"name"`
 	Avatar      string             `json:"avatar"`
 	Anchor      string             `json:"anchor"`
 	Personality string             `json:"personality"`
+	Description string             `json:"description,omitempty"` // 人设描述（卡快照）
+	Speech      string             `json:"speech,omitempty"`      // 说话风格（卡快照）
+	Scenario    string             `json:"scenario,omitempty"`    // 世界观设定（卡快照）
+	MesExample  string             `json:"mesExample,omitempty"`  // 对话示例（卡快照）
+	SystemPre   string             `json:"systemPre,omitempty"`   // 酒馆 system_prompt（前置指令，卡快照）
+	PostHistory string             `json:"postHistory,omitempty"` // 酒馆 post_history_instructions（深度约束，卡快照）
+	CardID      string             `json:"cardId,omitempty"`      // 收养自哪张卡
 	Mood        string             `json:"mood"`
 	Energy      float64            `json:"energy"`
 	Affection   float64            `json:"affection"`      // 对用户的好感
@@ -125,6 +134,8 @@ type UserState struct {
 	Epoch    time.Time                `json:"epoch"` // tick 0 = 本地 04:00
 	Personas map[string]*Persona      `json:"personas"`
 	Order    []string                 `json:"order"`
+	Cards    map[string]*Card         `json:"cards"` // 人设卡库（card.* 事件的投影）
+	CardOrd  []string                 `json:"cardOrder"`
 	Scenes   map[string]*Scene        `json:"scenes"`
 	SceneOrd []string                 `json:"sceneOrder"`
 	Messages []Message                `json:"messages"`
@@ -139,6 +150,7 @@ func NewUserState(uid string) *UserState {
 	return &UserState{
 		UserID:   uid,
 		Personas: map[string]*Persona{},
+		Cards:    map[string]*Card{},
 		Scenes:   map[string]*Scene{},
 		Plans:    map[string]map[int]*Plan{},
 		Sessions: map[string]*Session{},
@@ -158,7 +170,11 @@ func (s *UserState) Apply(e Event) {
 		p := &Persona{
 			ID: e.Actor, Name: nameOf(e), Avatar: strOf(e, "avatar"),
 			Anchor: strOf(e, "anchor"), Personality: strOf(e, "personality"),
-			Mood: strOf(e, "mood"), Energy: numOf(e, "energy", 60),
+			Description: strOf(e, "description"), Speech: strOf(e, "speech"),
+			Scenario: strOf(e, "scenario"), MesExample: strOf(e, "mesExample"),
+			SystemPre: strOf(e, "systemPre"), PostHistory: strOf(e, "postHistory"),
+			CardID: strOf(e, "cardId"),
+			Mood:   strOf(e, "mood"), Energy: numOf(e, "energy", 60),
 			Affection: numOf(e, "affection", 0), Scene: strOf(e, "scene"),
 			Activity: strOf(e, "activity"), Bond: map[string]float64{},
 		}
@@ -166,6 +182,26 @@ func (s *UserState) Apply(e Event) {
 			s.Order = append(s.Order, p.ID)
 		}
 		s.Personas[p.ID] = p
+	case "persona.cardSync":
+		p := s.Personas[e.Actor]
+		if p == nil {
+			return
+		}
+		p.CardID = strOf(e, "cardId")
+		if v := strOf(e, "name"); v != "" {
+			p.Name = v
+		}
+		p.Avatar = strOf(e, "avatar")
+		p.Anchor = strOf(e, "anchor")
+		p.Personality = strOf(e, "personality")
+		p.Description = strOf(e, "description")
+		p.Speech = strOf(e, "speech")
+		p.Scenario = strOf(e, "scenario")
+		p.MesExample = strOf(e, "mesExample")
+		p.SystemPre = strOf(e, "systemPre")
+		p.PostHistory = strOf(e, "postHistory")
+	case "card.created", "card.updated", "card.deleted":
+		applyCardEvent(s, e)
 	case "scene.created":
 		sc := &Scene{
 			ID: e.Room, Name: nameOf(e), Topic: strOf(e, "topic"),
