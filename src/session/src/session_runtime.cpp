@@ -510,6 +510,12 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
             ticks_ = max_tick;
             superseded_from_ = target + 1;   // 有效时间线 = rolled_back 之后；seq 单调不复用
             perceived_seq_ = target;         // 感知消费游标随时间线回拨（≤target 视同已消费）
+            // P34：驱动态随投影一起回退——残留 trace/manifest 会把已撤回的决策继续
+            // 当作当前归因（explain 编造），EMA/精力也会让后续拍偏离重建语义
+            for (auto& [persona, driver] : drivers_) {
+                (void)persona;
+                driver->reset_for_rollback();
+            }
             OLY_LOG_DEBUG(session, "session director op=rollback target={} sid={}", target,
                           id_.str());
             // 投影重置：消息仅保留 ≤ target（superseded 保留在日志中可审计可考古）

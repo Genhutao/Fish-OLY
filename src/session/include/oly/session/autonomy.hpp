@@ -62,6 +62,12 @@ public:
     virtual boost::asio::awaitable<TickOutcome> async_tick(const TickContext& ctx) {
         co_return on_tick(ctx);
     }
+
+    // P34（M2-4）：回滚后重建——投影按有效时间线回退时，驱动态必须一起回退，
+    // 否则"按同一 manifest 重建"不成立：残留的 trace/manifest 会把已撤回的决策
+    // 继续当作当前归因供 explain，EMA/精力也会让后续拍与首次经过时不同。
+    // 无状态驱动（ScriptedDriver 由 tick 推导）默认无操作。
+    virtual void reset_for_rollback() {}
 };
 
 // 确定性脚本驱动：每 every 拍说一句（offset 错峰），说完即沉默。

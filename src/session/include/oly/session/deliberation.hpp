@@ -74,6 +74,10 @@ public:
     }
     boost::asio::awaitable<TickOutcome> async_tick(const TickContext& ctx) override;
 
+    // P34：回滚后重建——清掉残留归因（last_trace/last_manifest）并把评分状态
+    // （精力/连击/冷却/活跃 EMA/储备游标）退回起点，使后续拍与首次经过时同构。
+    void reset_for_rollback() override;
+
     // P12 取消：pause/断连 → 取消信号打断在途网关等待；返回 decision.attempt{cancelled}
     void cancel_inflight();
 

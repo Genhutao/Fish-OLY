@@ -3,6 +3,7 @@
 #include "oly/codec/codec.hpp"
 #include "oly/core/hash.hpp"
 #include "oly/gateway/async.hpp"
+#include "oly/log/log.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -319,6 +320,20 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
 
 void DeliberationDriver::cancel_inflight() {
     cancel_requested_.store(true, std::memory_order_release);
+}
+
+void DeliberationDriver::reset_for_rollback() {
+    // 评分状态退回起点（与"首次经过该时间点"同构）：精力/连击/冷却/活跃 EMA/储备游标
+    energy_ = 1.0f;
+    streak_ = 0.0f;
+    cooldown_ = 0;
+    activity_ema_ = 0.0f;
+    reserve_idx_ = 0;
+    // 残留归因必须清掉：回滚后这些决策已不在有效时间线上，继续报告就是编造
+    last_manifest_ = BoardManifest{};
+    last_trace_.reset();
+    cancel_requested_.store(false, std::memory_order_release);
+    OLY_LOG_DEBUG(session, "session driver rollback_reset persona={}", persona_.str());
 }
 
 }   // namespace oly::session

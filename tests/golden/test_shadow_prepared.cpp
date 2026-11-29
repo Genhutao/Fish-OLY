@@ -240,3 +240,63 @@ TEST_CASE("P23 完整层：窗口外 shadow 剪除 + 恢复复原 durable 前沿
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("P34 回滚后驱动态回退：残留归因清空 + 后续拍可继续", "[golden][rollback][p34]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-p34-" + UlidFactory{}.next().str());
+    domain::DomainRegistry reg;
+    seed_world(reg);
+    auto store = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()}, 0);
+    REQUIRE(store.has_value());
+    exec::TickWheel wheel;
+    session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+
+    gateway::FakeProvider prov({"【千鹤】锚点未忘。"});
+    gateway::Gateway gw(prov);
+    auto cfg = mention_only();
+    cfg.effective = &rt->effective();
+    rt->attach_autonomy(pid_of(kAlice),
+                        std::make_unique<session::DeliberationDriver>(
+                            pid_of(kAlice), gw, std::vector<std::string>{}, cfg));
+    const auto* drv = dynamic_cast<const session::DeliberationDriver*>(
+        rt->autonomy_driver_of(pid_of(kAlice)));
+    REQUIRE(drv != nullptr);
+
+    UlidFactory ulids;
+    say(*rt, "苍月千鹤，还记得月下之约吗？", ulids);   // seq 1 = 用户消息
+    (void)rt->on_tick(1000);
+    (void)rt->drain(64);
+    REQUIRE(drv->last_trace().has_value());   // 已产生归因（回滚后这就是"残留"）
+
+    // 回滚到 seq 1：投影只保留用户消息，决策事实退出有效时间线
+    {
+        session::Command rb;
+        rb.id = CommandId::from_bytes(ulids.next().bytes());
+        rb.actor = pid_of(kRoot);
+        rb.action = session::CmdAction::DirectorRollback;
+        rb.read_seq = 1;
+        REQUIRE(rt->enqueue(rb) == session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+    }
+    REQUIRE(rt->superseded_from() == 2);
+    // 核心断言：已撤回的决策不得继续作为当前归因被 explain 读到（不编造）
+    REQUIRE_FALSE(drv->last_trace().has_value());
+    REQUIRE(drv->last_manifest().used[static_cast<std::size_t>(session::Slot::Memory)] == 0);
+
+    // 回滚后仍可继续工作：新拍照常产生 prepared（驱动态已回到起点，不是半截态）
+    (void)rt->on_tick(2000);
+    (void)rt->drain(64);
+    const auto all = store->read_range(0, 100000);
+    REQUIRE(all.has_value());
+    std::size_t prepared_total = 0;
+    for (const auto& e : all.value()) {
+        if (e.type == "decision.prepared") ++prepared_total;
+    }
+    REQUIRE(prepared_total >= 2);   // 回滚前 1 条 + 回滚后 1 条
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
