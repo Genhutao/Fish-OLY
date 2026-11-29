@@ -4,6 +4,7 @@
 
 #include "oly/domain/permissions.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/session/admission.hpp"
 #include "oly/session/prompt_board.hpp"
 #include "oly/session/replay.hpp"
 #include "oly/session/snapshot.hpp"
@@ -367,7 +368,62 @@ void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd,
 
 Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
                                                  const exec::LaneQueue<Command>::Lane /*lane*/) {
-    // 准入（04 §5）：幂等已在入队过滤；此处权限 → 应用/拒绝。
+    // 准入 = 固定七阶段管线（P01，docs/14 §3 M2-5）：
+    //   幂等 → 权限 → 配额租约 → 包络 → 社交保护 → 技能授权 → 应用
+    // 顺序与短路由 AdmissionPipeline 结构性保证（乱序注册即失败、缺阶段一律拒绝），
+    // 每阶段最多拒绝一次，下游拒绝不覆盖上游归因。
+    // 每请求一份配置快照：同一条命令的所有阶段看到同一份配置（不会"权限按旧配置、
+    // 包络按新配置"）。
+    AdmissionCtx ctx;
+    ctx.config_id = effective_.content_id;
+
+    AdmissionPipeline pipe;
+    // ① 幂等：命令 ID 去重已在入队完成（04 §5），此阶段只做事实核对
+    (void)pipe.add(StageId::Idempotency, [](AdmissionCtx&) { return true; });
+    // ② 权限（三源合一，02 §6）
+    (void)pipe.add(StageId::Permission, [this, &cmd](AdmissionCtx& c) {
+        std::string reason;
+        if (auto r = check_permission(cmd, reason); !r) {
+            c.denied = true;
+            c.denied_at = StageId::Permission;
+            c.denial_reason = std::move(reason);
+            return false;
+        }
+        return true;
+    });
+    // ③ 会话级配额租约：主体/世界预算的硬墙在网关受理口（09 §3.2），
+    //    会话层的 QuotaTree 租约（P28）接入前显式占位
+    (void)pipe.add(StageId::QuotaLease, [](AdmissionCtx&) { return true; });
+    // ④ 包络钳制：config.set 的越界校验在应用阶段执行（越界写 denial），此处占位
+    (void)pipe.add(StageId::Envelope, [](AdmissionCtx&) { return true; });
+    // ⑤ 社交保护限（P31 presence.mode 接入）
+    (void)pipe.add(StageId::SocialGuard, [](AdmissionCtx&) { return true; });
+    // ⑥ 技能速率/授权（P17 技能目录接入）
+    (void)pipe.add(StageId::SkillGrant, [](AdmissionCtx&) { return true; });
+    // ⑦ 应用（唯一产生事实的阶段）
+    (void)pipe.add(StageId::Apply, [this, &cmd](AdmissionCtx& c) {
+        auto r = apply_command(cmd);
+        if (!r) {
+            c.fatal_code = r.error().code;
+            c.fatal_message = r.error().message;
+            return false;
+        }
+        c.applied = r.value();
+        return true;
+    });
+
+    if (!pipe.run(ctx)) {
+        if (!ctx.fatal_code.empty()) return unexpected(err(ctx.fatal_code, ctx.fatal_message));
+        // 拒绝亦为事实（04 §5：denial 可审计；归因取自首个失败阶段）
+        codec::Encoder p;
+        p.text(ctx.denial_reason);
+        emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
+        return 0;
+    }
+    return ctx.applied;
+}
+
+Result<void> SessionRuntime::check_permission(const Command& cmd, std::string& reason) const {
     // 权限源双轨（F3）：身份快照源按需读最新版本——快照内的 SessionAccess 与
     // principals/personas 同版本，运行期 add_member/set_role 对既有会话立即可见
     // （修「快照消费链断裂」）；无源/快照内无本会话 → 注册表直查（单 loop 单写者）。
@@ -408,15 +464,15 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
     }
 
     if (!d.allow) {
-        // 拒绝亦为事实（04 §5：denial 事件可审计）
-        codec::Encoder p;
-        p.text(d.reason);
-        emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
-        return 0;
+        reason = d.reason;
+        return unexpected(err("session:denied", d.reason));
     }
+    return {};
+}
 
+Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
     uint64_t produced = 0;
-    // 应用面用会话单写者域的投影（消息/读游标）；授权面已在上方按快照裁决
+    // 应用面用会话单写者域的投影（消息/读游标）；授权面已在准入管线裁决
     auto* s = registry_->session(id_);
     switch (cmd.action) {
         case CmdAction::SendMessage: {

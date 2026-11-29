@@ -16,6 +16,7 @@ add_executable(oly_tests
     unit/test_single_source.cpp
     unit/test_scoring.cpp
     unit/test_prompt_board.cpp
+    unit/test_admission.cpp
     unit/test_gateway.cpp
     unit/test_credential_pool.cpp
     unit/test_identity_shard.cpp
@@ -23,6 +24,7 @@ add_executable(oly_tests
     unit/test_memory_temporal.cpp
     unit/test_memory_decay.cpp
     unit/test_quota.cpp
+    unit/test_quota_tree.cpp
     unit/test_config.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp

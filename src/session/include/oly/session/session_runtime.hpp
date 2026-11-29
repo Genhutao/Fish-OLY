@@ -204,6 +204,10 @@ public:
 private:
     SessionRuntime() = default;
     Result<uint64_t> admit_and_apply(const Command& cmd, exec::LaneQueue<Command>::Lane lane);
+    // P01 准入管线（docs/14 §3 M2-5）：权限判定与应用分别成为独立阶段。
+    // check_permission：三源合一裁决（拒绝 → reason）；apply_command：唯一产生事实的路径。
+    Result<void> check_permission(const Command& cmd, std::string& reason) const;
+    Result<uint64_t> apply_command(const Command& cmd);
     // outcome 应用（发言→背景命令 / 沉默事件 / decision.recorded）——同步异步共享
     void apply_outcome(domain::PrincipalId persona, const TickOutcome& oc,
                        const Command& tick_cmd);

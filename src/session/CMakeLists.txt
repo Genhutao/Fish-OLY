@@ -3,6 +3,7 @@ if(MSVC)
     target_compile_definitions(oly_session PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 target_sources(oly_session PRIVATE
+    src/admission.cpp
     src/session_runtime.cpp
     src/shard.cpp
     src/scoring.cpp
