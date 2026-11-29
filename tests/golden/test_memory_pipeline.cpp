@@ -217,3 +217,43 @@ TEST_CASE("记忆管线 e2e：会话流 → 归纳 → 覆盖 → 重建 → 决
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+// ── E2.6（M2-3）：召回预计算不遮蔽覆盖 ──────────────────────────────────
+// 预计算把候选原文的码点二元组在发布期算好（召回不再逐候选重算）；但 Edit/Merge
+// 覆盖会改写内容，命中集合必须按**改写后**文本现算——否则编辑过的记忆将召回不到。
+TEST_CASE("E2.6：Edit 覆盖改写内容后按改写文本命中", "[golden][memory][e26]") {
+    const auto root = pid_of(kRoot);
+    const auto alice = pid_of(kAlice);
+
+    memory::LongTermEntry e;
+    e.owner = root;
+    e.persona = alice;
+    e.source_seqs = {1, 2};
+    e.kind = memory::EntryKind::Summary;
+    e.content = "庭院里静悄悄，无人开口。";   // 原文不含查询词
+    e.importance = 0.3;
+    e.valid = memory::TimeRange{0, 1000};
+
+    memory::Store st;
+    std::vector<memory::LongTermEntry> batch{e};
+    REQUIRE(st.submit_candidates(batch) == 1);
+    st.publish();
+
+    const PrincipalId in_room[] = {root, alice};
+    std::vector<memory::Recalled> hits;
+    st.view()->recall(alice, in_room, "星空", 99, 10, hits);
+    REQUIRE(hits.empty());   // 原文无命中 → 相关性闸拒绝
+
+    memory::Review r;
+    r.op = memory::ReviewOp::Edit;
+    r.by = root;
+    r.content = "星空下的约定。（主人修订）";
+    REQUIRE(st.review(memory::fingerprint(e), r).has_value());
+    st.publish();
+
+    hits.clear();
+    st.view()->recall(alice, in_room, "星空", 99, 10, hits);
+    REQUIRE(hits.size() == 1);
+    REQUIRE(hits[0].content == "星空下的约定。（主人修订）");
+    REQUIRE(hits[0].reviewed);
+}

@@ -138,6 +138,9 @@ void Store::publish() {
     auto v = std::make_shared<View>();
     v->entries_ = entries_;
     v->overlays_ = overlays_;
+    // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）
+    v->grams_.reserve(entries_.size());
+    for (const auto& e : entries_) v->grams_.push_back(cgrams_of(e.content));
     view_.store(std::move(v), std::memory_order_release);
     OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={}", entries_.size(),
                   overlays_.size());
@@ -175,7 +178,8 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     };
     std::vector<Ranked> ranked;
     std::size_t miss_validity = 0, miss_scope = 0, miss_gate = 0;
-    for (const auto& e : entries_) {
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const auto& e = entries_[i];
         // 时效（02 §5.2 valid）：不覆盖查询位点的候选不召回（冲突保留、以区间裁决）
         if (!e.valid.covers(at_seq)) {
             ++miss_validity;
@@ -225,7 +229,16 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         rk.fp = fp;
         rk.r = std::move(r);
         // 关键词召回 + importance 加权（等权折半；MMR 去重/向量重排 = 换型点）
-        const double kw = overlap_ratio(cgrams_of(rk.r.content), qcg);
+        // E2.6：内容二元组取发布期预计算值；仅当 Edit/Merge 改写内容时现算
+        // （覆盖极少；下标越界时也回落到现算，保证与 entries_ 不对齐也不出错）
+        Cgrams encoded{};
+        const Cgrams* grams = i < grams_.size() ? &grams_[i] : nullptr;
+        if (grams == nullptr ||
+            (has && (ov->second.op == ReviewOp::Edit || ov->second.op == ReviewOp::Merge))) {
+            encoded = cgrams_of(rk.r.content);
+            grams = &encoded;
+        }
+        const double kw = overlap_ratio(*grams, qcg);
         rk.score = 0.5 * kw + 0.5 * std::clamp(rk.r.importance, 0.0, 1.0);
         // 相关性闸：零关键词命中且未钉定 → 不入册（importance 只加权序，不豁免
         // 相关性；pin 是唯一强制浮现通道——人工钉定即立场）

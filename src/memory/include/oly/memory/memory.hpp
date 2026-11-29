@@ -14,10 +14,12 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -101,6 +103,10 @@ private:
     friend class Store;
     std::vector<LongTermEntry> entries_;                          // 候选全册（指纹序稳定）
     std::vector<std::pair<ContentId, Review>> overlays_;          // 覆盖册（含待挂：目标未生成）
+    // E2.6 召回预计算（docs/14 §2）：与 entries_ 下标对齐的码点二元组集合。
+    // 发布时整册一次算好（写侧低频），召回时不再逐候选重算 bigram（读侧每拍每角色）。
+    // 被 Edit/Merge 覆盖改写内容的候选仍按改写后内容现算（覆盖极少，见 recall）。
+    std::vector<std::unordered_set<uint32_t>> grams_;
 };
 
 // 长期记忆册（单写者）：归纳候选批写入 + 人工覆盖 + 原子快照发布。
