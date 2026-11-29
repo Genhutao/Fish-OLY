@@ -40,6 +40,10 @@ std::vector<LongTermEntry> fold_messages(const SessionId session, const Principa
         e.kind = EntryKind::Summary;
         e.importance = cfg.base_importance;
         e.valid = TimeRange{begin->seq, ~0ull};   // 开放右端：候选有效至今（时效冲突裁决随事实抽取批）
+        // P35 双时态：观测位点 = 本窗末条 seq（归纳读到这里才成册）；置信度按窗口
+        // 完整度给满（fold 只产完整窗，尾段不产册）——两者都参与 P06 定点融合。
+        e.observed_seq = (end - 1)->seq;
+        e.confidence = 1.0;
 
         // 溯源 = 窗口内消息 seq（上限截前缀，防超长引用链；指纹随之稳定）
         e.source_seqs.reserve(std::min(cfg.window, cfg.max_sources));

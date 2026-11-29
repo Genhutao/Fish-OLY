@@ -71,6 +71,45 @@ auto overlay_before_fp() {
     return [](const std::pair<ContentId, Review>& o, const ContentId& k) { return o.first < k; };
 }
 
+// ── P06 定点化融合（Q16.16，docs/14 §3 M2-4）─────────────────────────
+// 五信号权重 0.3 / 0.4 / 0.1 / 0.1 / 0.1（关键词 / 重要度 / 近因 / 置信 / 溯源密度）。
+// 定点整数累加：与浮点累加顺序、编译器 FMA 收缩、平台 rounding 无关——同一输入
+// 得到逐位相同的名次，这是"回放逐字节一致"的数值基础（浮点只出现在"信号 → Q16"
+// 的一次量化里，输入相同时量化结果确定）。
+// 权重和为 1.0：19661+26214+6554+6553+6554 = 65536（0.1 的两项差 1 ulp，收尾对齐）。
+constexpr uint32_t kQ16One = 1u << 16;
+constexpr uint32_t kWKeyword = 19661;      // 0.3 关键词重叠
+constexpr uint32_t kWImportance = 26214;   // 0.4 重要度（含 pin 钉定值）
+constexpr uint32_t kWRecency = 6554;       // 0.1 近因
+constexpr uint32_t kWConfidence = 6553;    // 0.1 置信度
+constexpr uint32_t kWDensity = 6554;       // 0.1 溯源密度
+
+// [0,1] 的实数 → Q16.16（四舍五入）。越界钳制：信号必须归一化后才可融合。
+uint32_t q16(const double x) noexcept {
+    const double c = x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x);
+    return static_cast<uint32_t>(c * static_cast<double>(kQ16One) + 0.5);
+}
+
+// 近因：观测位点距今超过 kRecencyWindow 即归零；纯整数运算（不引入浮点）。
+constexpr uint64_t kRecencyWindow = 512;
+uint32_t recency_q16(const uint64_t at_seq, const uint64_t observed_seq) noexcept {
+    if (at_seq <= observed_seq) return kQ16One;   // 当前或未来观测 = 最新
+    const uint64_t delta = at_seq - observed_seq;
+    if (delta >= kRecencyWindow) return 0;
+    return static_cast<uint32_t>((kRecencyWindow - delta) * kQ16One / kRecencyWindow);
+}
+
+// 溯源密度：折叠窗口内消息数越多 → 该册越"有据"（4 条及以上即满）。
+constexpr std::size_t kDensityFull = 4;
+uint32_t density_q16(const std::size_t source_count) noexcept {
+    const std::size_t n = source_count > kDensityFull ? kDensityFull : source_count;
+    return static_cast<uint32_t>(n * kQ16One / kDensityFull);
+}
+
+// 失效链最长追踪深度（环防御：人为构造 A←B←A 时到深度即止，按"未抑制"保守处理，
+// 宁可召回旧条也不静默丢事实）。
+constexpr int kSupersedeDepth = 8;
+
 }   // namespace
 
 ContentId fingerprint(const LongTermEntry& e) {
@@ -141,9 +180,39 @@ void Store::publish() {
     // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）
     v->grams_.reserve(entries_.size());
     for (const auto& e : entries_) v->grams_.push_back(cgrams_of(e.content));
+
+    // P35：派生索引（ADD-only 失效链的反向视图）。条目册按指纹序，构建同序遍历——
+    // 删库重建得到逐位相同的索引（N2 "派生索引删库重建逐位一致"）。
+    v->id_index_.clear();
+    v->succ_.clear();
+    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
+        v->id_index_.emplace(v->entries_[i].id, i);
+    }
+    for (const auto& e : v->entries_) {
+        if (e.supersedes.is_nil()) continue;
+        auto it = v->succ_.find(e.supersedes);
+        if (it == v->succ_.end()) {
+            v->succ_.emplace(e.supersedes, e.id);
+            continue;
+        }
+        // 同一旧条被多条声明取代：取观测位点更大者；同位点取 uid 更大者（确定性裁决，
+        // 与投递顺序无关——先到先得会引入投递序依赖）。
+        const auto prev = v->id_index_.find(it->second);
+        if (prev == v->id_index_.end()) {
+            it->second = e.id;
+            continue;
+        }
+        const auto& cur = v->entries_[prev->second];
+        if (e.observed_seq > cur.observed_seq ||
+            (e.observed_seq == cur.observed_seq && cur.id < e.id)) {
+            it->second = e.id;
+        }
+    }
+
+    const auto edges = v->succ_.size();
     view_.store(std::move(v), std::memory_order_release);
-    OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={}", entries_.size(),
-                  overlays_.size());
+    OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={} supersede_edges={}",
+                  entries_.size(), overlays_.size(), edges);
 }
 
 std::unique_ptr<Store> Store::rebuild(
@@ -171,15 +240,35 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         if (ov.op == ReviewOp::Merge) absorbed.push_back(ov.merge_with);
     }
 
+    // P35：失效链裁决（时间旅行语义）——顺着后继链看"查询位点此刻是否已有有效后继"。
+    // 后继必须已观测（observed_seq ≤ at_seq）才可能取代；若该后继在 at_seq 已失效，
+    // 继续上溯（更后面的后继若有效，同样意味着旧事实已过时）。链过长/成环 → 保守
+    // 判为"未抑制"：宁可召回旧条，也不静默丢事实。
+    const auto superseded_at = [&](const LongTermEntry& e) {
+        MemoryId cur = e.id;
+        for (int depth = 0; depth < kSupersedeDepth; ++depth) {
+            const auto edge = succ_.find(cur);
+            if (edge == succ_.end()) return false;
+            const auto slot = id_index_.find(edge->second);
+            if (slot == id_index_.end()) return false;
+            const auto& next = entries_[slot->second];
+            if (next.observed_seq > at_seq) return false;   // 未来事实不污染过去
+            if (next.valid.covers(at_seq)) return true;     // 此刻已被有效后继取代
+            cur = next.id;                                  // 后继此刻无效 → 继续上溯
+        }
+        return false;
+    };
+
     struct Ranked {
         Recalled r;
-        double score = 0.0;
+        uint32_t score = 0;   // Q16.16 定点分（整型比较 → 逐位可比）
         ContentId fp{};
     };
     std::vector<Ranked> ranked;
-    std::size_t miss_validity = 0, miss_scope = 0, miss_gate = 0;
+    std::size_t miss_validity = 0, miss_scope = 0, miss_gate = 0, miss_superseded = 0;
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const auto& e = entries_[i];
+        // ── ① N4 硬过滤：作用域（先于一切融合，不参与加权）─────────────
         // 时效（02 §5.2 valid）：不覆盖查询位点的候选不召回（冲突保留、以区间裁决）
         if (!e.valid.covers(at_seq)) {
             ++miss_validity;
@@ -206,6 +295,11 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
                         [&](const MemoryId m) { return m == e.id; })) {
             continue;   // 已并入他条
         }
+        // ── ② P35 失效链：不参与融合，硬裁决（被有效后继取代即不召回）──
+        if (superseded_at(e)) {
+            ++miss_superseded;
+            continue;
+        }
 
         Recalled r;
         r.id = e.id;
@@ -218,28 +312,30 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         r.content = e.content;
         r.importance = e.importance;
         r.generation = e.generation;
+        r.confidence = e.confidence;
+        r.observed_seq = e.observed_seq;
         if (has) {
             const auto& o = ov->second;
             r.reviewed = true;
             if (o.op == ReviewOp::Edit || o.op == ReviewOp::Merge) r.content = o.content;
             if (o.op == ReviewOp::PinImportance) r.importance = o.importance;
         }
+        // 未被抑制但已有后继（后继尚未观测 / 此刻无效）→ 带上改写者指针：
+        // 召回结果仍是旧条，explain 可展示"将于更晚位点被改写"。
+        if (const auto edge = succ_.find(e.id); edge != succ_.end()) {
+            r.superseded_by = edge->second;
+        }
 
-        Ranked rk;
-        rk.fp = fp;
-        rk.r = std::move(r);
-        // 关键词召回 + importance 加权（等权折半；MMR 去重/向量重排 = 换型点）
-        // E2.6：内容二元组取发布期预计算值；仅当 Edit/Merge 改写内容时现算
+        // 内容二元组取发布期预计算值；仅当 Edit/Merge 改写内容时现算
         // （覆盖极少；下标越界时也回落到现算，保证与 entries_ 不对齐也不出错）
         Cgrams encoded{};
         const Cgrams* grams = i < grams_.size() ? &grams_[i] : nullptr;
         if (grams == nullptr ||
             (has && (ov->second.op == ReviewOp::Edit || ov->second.op == ReviewOp::Merge))) {
-            encoded = cgrams_of(rk.r.content);
+            encoded = cgrams_of(r.content);
             grams = &encoded;
         }
         const double kw = overlap_ratio(*grams, qcg);
-        rk.score = 0.5 * kw + 0.5 * std::clamp(rk.r.importance, 0.0, 1.0);
         // 相关性闸：零关键词命中且未钉定 → 不入册（importance 只加权序，不豁免
         // 相关性；pin 是唯一强制浮现通道——人工钉定即立场）
         const bool pinned = has && ov->second.op == ReviewOp::PinImportance;
@@ -247,20 +343,33 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
             ++miss_gate;
             continue;
         }
+
+        // ── ③ P06 定点融合（Q16.16 五信号）────────────────────────
+        const uint64_t acc =
+            static_cast<uint64_t>(kWKeyword) * q16(kw) +
+            static_cast<uint64_t>(kWImportance) * q16(r.importance) +
+            static_cast<uint64_t>(kWRecency) * recency_q16(at_seq, r.observed_seq) +
+            static_cast<uint64_t>(kWConfidence) * q16(r.confidence) +
+            static_cast<uint64_t>(kWDensity) * density_q16(r.source_seqs.size());
+
+        Ranked rk;
+        rk.fp = fp;
+        rk.r = std::move(r);
+        rk.score = static_cast<uint32_t>(acc >> 16);
         ranked.push_back(std::move(rk));
     }
 
     std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) {
-        if (a.score != b.score) return a.score > b.score;   // 分数降序
+        if (a.score != b.score) return a.score > b.score;   // 定点降序（与浮点误差无关）
         return a.fp < b.fp;                                 // 平分按指纹序（确定性）
     });
     if (ranked.size() > limit) ranked.resize(limit);
     out.reserve(ranked.size());
     for (auto& rk : ranked) out.push_back(std::move(rk.r));
-    // 零命中归因（E1.3 黑盒）：三段漏斗计数（TRACE；读侧热路径，仅全空时一行）
+    // 零命中归因（E1.3 黑盒）：四段漏斗计数（TRACE；读侧热路径，仅全空时一行）
     if (out.empty() && !entries_.empty()) {
-        OLY_LOG_TRACE(memory, "mem recall miss entries={} validity={} scope={} gate={}",
-                      entries_.size(), miss_validity, miss_scope, miss_gate);
+        OLY_LOG_TRACE(memory, "mem recall miss entries={} validity={} scope={} gate={} superseded={}",
+                      entries_.size(), miss_validity, miss_scope, miss_gate, miss_superseded);
     }
 }
 

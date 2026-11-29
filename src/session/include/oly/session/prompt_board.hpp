@@ -4,6 +4,8 @@
 //   超预算降级顺序 Memory → Recent → Skills；Canon/State 不到万不得已不动。
 // 每槽位实际 token 数入 manifest（可解释性；M1 写入 decision.recorded.board_manifest）。
 // 估算器可换型（M1 接真分词器 / 模型侧计数）。
+// P04（M2-4）：Recent 槽支持轮级装配——按轮取舍、工具调用成对、当前轮恒保留，
+//   见 SlotInput::rounds 的三不变量。
 #pragma once
 
 #include <array>
@@ -34,12 +36,34 @@ std::size_t estimate_tokens_heuristic(std::string_view s) noexcept;
 
 using TokenEstimator = std::function<std::size_t(std::string_view)>;
 
+// 轮内条目（P04）：工具调用与结果须成对——装配截断不得把一对劈开。
+struct RecentItem {
+    std::string text;
+    bool tool_call = false;     // 工具调用请求
+    bool tool_result = false;   // 工具调用结果（与其配对的前置 tool_call 同进同出）
+};
+
+// 一轮（P04）：index 单调递增，最大者为当前轮（当前轮永不被降级丢弃）。
+struct RecentRound {
+    uint32_t index = 0;
+    std::vector<RecentItem> items;   // 轮内时间正序
+};
+
 // 装配输入（分数/优先级的排序契约见 assemble_board 内实现）
 struct SlotInput {
     std::string identity, canon, state, output;                  // 地板/高优槽（整块放入）
     std::vector<std::pair<float, std::string>> memory;           // {score, text}，分数降序取舍
     std::vector<std::string> recent;                             // 时间正序，超预算从最旧截
     std::vector<std::pair<uint32_t, std::string>> skills;        // {priority(1 最高), text}
+
+    // ── P04 轮级装配（docs/14 §3 M2-4）────────────────────────────
+    // 非空时优先于 recent：Recent 槽按"轮"取舍，而非逐条裁前缀。
+    // 三不变量由装配端强制（不依赖调用方自觉）：
+    //   ① 地板槽 token 不降：Identity/Output 整块放入，任何预算下 used 恒等输入全量；
+    //   ② 工具成对：tool_call 与配对 tool_result 同进同出（不留孤儿调用/孤儿结果）；
+    //   ③ 当前轮保留：index 最大的一轮永不被降级丢弃（超预算也保留并如实标记）。
+    // 轮序契约：rounds 按时间正序给出（index 单调递增），轮内 items 亦为正序。
+    std::vector<RecentRound> rounds;
 };
 
 struct BoardManifest {

@@ -124,3 +124,91 @@ TEST_CASE("提示板：确定性 + 渲染槽序", "[session][board]") {
     REQUIRE(pos_id < pos_canon);
     REQUIRE(pos_canon < pos_out);
 }
+
+// ── P04 轮级装配（docs/14 §3 M2-4）：三不变量 ──────────────────────────
+TEST_CASE("P04 ① 地板槽 token 不降：任何预算下 used 恒等输入全量", "[session][board][p04]") {
+    SlotInput in;
+    in.identity = repeated("锚", 120);
+    in.output = repeated("约", 90);
+    in.canon = "规则。";
+
+    // 预算从"远不够"到"充裕"：地板槽的用量与截断标记都不随预算变化
+    const auto full_id = estimate_tokens_heuristic(in.identity);
+    const auto full_out = estimate_tokens_heuristic(in.output);
+    for (const std::size_t ctx : {std::size_t{10}, std::size_t{100}, std::size_t{100000}}) {
+        const auto b = assemble_board(ctx, in);
+        REQUIRE(b.manifest.used[static_cast<std::size_t>(Slot::Identity)] == full_id);
+        REQUIRE(b.manifest.used[static_cast<std::size_t>(Slot::Output)] == full_out);
+        REQUIRE_FALSE(b.manifest.truncated[static_cast<std::size_t>(Slot::Identity)]);
+        REQUIRE_FALSE(b.manifest.truncated[static_cast<std::size_t>(Slot::Output)]);
+    }
+    // 超小预算：地板不可截 → 总量如实超支（"降级不许动地板"的可证伪形态）
+    const auto tiny = assemble_board(10, in);
+    REQUIRE(tiny.manifest.total > tiny.manifest.budget);
+}
+
+TEST_CASE("P04 ②③ 工具成对 + 当前轮保留（超预算也不丢）", "[session][board][p04]") {
+    SlotInput in;
+    in.identity = "A";
+    in.output = "O";
+    // 轮 0：普通历史；轮 1：工具调用/结果对；轮 2：当前轮
+    RecentRound r0;
+    r0.index = 0;
+    r0.items.push_back({.text = "旧问"});
+    r0.items.push_back({.text = "旧答"});
+    RecentRound r1;
+    r1.index = 1;
+    r1.items.push_back({.text = "查询天气", .tool_call = true});
+    r1.items.push_back({.text = "晴", .tool_result = true});
+    RecentRound r2;
+    r2.index = 2;   // 当前轮
+    r2.items.push_back({.text = "当前问"});
+    in.rounds = {r0, r1, r2};
+
+    const auto b = assemble_board(40, in);   // 总预算 32；Recent 槽 ≈ 7 token
+    const auto& rec = b.slots[static_cast<std::size_t>(Slot::Recent)];
+
+    // ③ 当前轮保留：用户刚说的话不许因降级消失
+    REQUIRE(rec.find("当前问") != std::string::npos);
+    // ② 工具成对：结果装得下、调用装不下时，调用被闭包一起带入（不留孤儿结果）
+    REQUIRE(rec.find("查询天气") != std::string::npos);
+    REQUIRE(rec.find("晴") != std::string::npos);
+    // 最旧的历史轮先出局（"丢最旧"）
+    REQUIRE(rec.find("旧问") == std::string::npos);
+    REQUIRE(rec.find("旧答") == std::string::npos);
+    // 不变量优先于软预算：超支如实标记，而不是悄悄丢当前轮
+    REQUIRE(b.manifest.truncated[static_cast<std::size_t>(Slot::Recent)]);
+    // 时间正序：调用在结果之前、结果在当前轮之前
+    REQUIRE(rec.find("查询天气") < rec.find("晴"));
+    REQUIRE(rec.find("晴") < rec.find("当前问"));
+}
+
+TEST_CASE("P04 ② 负向：整对装不下则整对一起丢（不得只留调用）", "[session][board][p04]") {
+    SlotInput in;
+    in.output = "O";
+    RecentRound r0;
+    r0.index = 0;
+    r0.items.push_back({.text = std::string{"调用"} + std::string(40, 'x'), .tool_call = true});
+    r0.items.push_back({.text = "结果一", .tool_result = true});
+    RecentRound r1;
+    r1.index = 1;   // 当前轮
+    r1.items.push_back({.text = "当前问"});
+    in.rounds = {r0, r1};
+
+    const auto b = assemble_board(40, in);
+    const auto& rec = b.slots[static_cast<std::size_t>(Slot::Recent)];
+    REQUIRE(rec.find("当前问") != std::string::npos);
+    // 调用本身超出预算 → 对与结果一并出局（不存在"调用留着、结果没了"的形态）
+    REQUIRE(rec.find("xxxx") == std::string::npos);
+    REQUIRE(rec.find("结果一") == std::string::npos);
+}
+
+TEST_CASE("P04 平铺兼容路径：超预算丢最旧、保留最新后缀", "[session][board][p04]") {
+    SlotInput in;
+    in.output = "O";
+    for (int i = 0; i < 12; ++i) in.recent.push_back("第" + std::to_string(i) + "句");
+    const auto b = assemble_board(40, in);   // Recent 槽 ≈ 7 token
+    const auto& rec = b.slots[static_cast<std::size_t>(Slot::Recent)];
+    REQUIRE(rec.find("第11句") != std::string::npos);   // 最新一句必在
+    REQUIRE(rec.find("第0句") == std::string::npos);    // 最旧先出局
+}

@@ -19,6 +19,7 @@ add_executable(oly_tests
     unit/test_gateway.cpp
     unit/test_identity_shard.cpp
     unit/test_memory_store.cpp
+    unit/test_memory_temporal.cpp
     unit/test_quota.cpp
     unit/test_config.cpp
     golden/test_replay_seed.cpp

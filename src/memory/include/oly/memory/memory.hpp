@@ -5,8 +5,9 @@
 //   默认候选即生效（无人值守世界自治可引用），覆盖仅作人工修正面。
 // M1-1 进程内单写者形态（同身份分片纪律）：写端（归纳/审阅）单线程，
 //   读端经 atomic shared_ptr<const View> 无锁召回；候选派生自确定性归纳器（summarizer.hpp）。
-// 换型点（注释即契约）：usearch 向量召回 / PG 归档（05 §8）/ superseded 区间排除
-//   （11 §4 回滚语义）/ 归纳 worker 池与身份流 memory.review 事件化（03 §6）。
+// 换型点（注释即契约）：usearch 向量召回 / PG 归档（05 §8）/
+//   归纳 worker 池与身份流 memory.review 事件化（03 §6）。
+// （superseded 区间排除 = P35 失效链，M2-4 已落码，见 LongTermEntry::supersedes）
 #pragma once
 
 #include "oly/core/id.hpp"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -54,6 +56,15 @@ struct LongTermEntry {
     double importance = 0.0;
     TimeRange valid{};                    // 冲突不覆盖，保留时效
     int generation = 0;                   // 归纳管线代数（重建按代整批重算）
+
+    // ── P35 双时态（docs/14 §3 M2-4）─────────────────────────────
+    // ADD-only 失效链：既有条目一律不可变，新条目用 supersedes 指向被取代的旧条；
+    // 反向 superseded_by 不落条目，由 View 在发布期派生（删库重建逐位一致）。
+    // 时间旅行语义：后继"尚未观测"或"在查询位点已失效"时，旧条仍然权威——
+    // 回看历史/回滚不被未来事实污染。
+    double confidence = 1.0;      // 置信度 [0,1]：候选自身确定性（冲突不覆盖，双条并存）
+    uint64_t observed_seq = 0;    // 观测位点（同 seq 域；裁决后继是否已生效）
+    MemoryId supersedes{};        // 本条取代的旧条（nil = 不取代）
 };
 
 // 审阅覆盖操作（02 §5.4 / 03 §6：accept|edit|merge|delete|pin_importance）
@@ -85,6 +96,11 @@ struct Recalled {
     double importance = 0.0;   // PinImportance 钉定后生效重要度
     bool reviewed = false;     // 是否存在人工覆盖
     int generation = 0;
+
+    // ── P35 双时态（派生自候选 + 发布期后继索引）──────────────────
+    double confidence = 1.0;   // 候选置信度
+    uint64_t observed_seq = 0; // 观测位点
+    MemoryId superseded_by{};  // 取代本条的后继（nil = 无后继；供 explain "被哪条改写"）
 };
 
 // 只读快照：写端 publish 整册重制后原子换手（候选/覆盖均低频，M1-1 规模下最简一致形态）。
@@ -92,9 +108,14 @@ class View {
 public:
     // 召回（02 §5.3）：scope=(persona, P) 且 P ∈ members 才出册——不在座主体的
     // 私密记忆不可被引用（隐私 + 相关性）；Deleted 不召回；valid 不覆盖 at_seq 不召回；
-    // 打分 = 关键词重叠（bigram 粗筛，同 06 §2.2 词汇相关度）+ importance 加权，
-    // 分数降序取 limit；零重叠且未钉定（pin）不入册——importance 只加权，不豁免
-    // 相关性；pin 是唯一强制浮现通道（向量双召回 → MMR 去重 = usearch 接入后的换型点）
+    // P35 失效链：已被"此刻有效且已观测"的后继取代的条不召回（时间旅行语义）；
+    // 打分 = Q16.16 定点五信号融合（P06：关键词 0.3 / 重要度 0.4 / 近因 0.1 /
+    // 置信 0.1 / 溯源密度 0.1），整数比较降序取 limit；平分按内容指纹序（确定性）；
+    // 零重叠且未钉定（pin）不入册——importance 只加权，不豁免相关性；
+    // pin 是唯一强制浮现通道（向量双召回 → MMR 去重 = usearch 接入后的换型点）
+    //
+    // N4 纪律：作用域（persona + 在座主体）是**硬过滤**，先于融合执行且不参与加权——
+    // 任何权重都不得让不在座主体的记忆浮现（零泄露）。顺序在实现里逐段可读。
     void recall(const PrincipalId persona, std::span<const PrincipalId> members,
                 std::string_view query, uint64_t at_seq, std::size_t limit,
                 std::vector<Recalled>& out) const;
@@ -107,6 +128,13 @@ private:
     // 发布时整册一次算好（写侧低频），召回时不再逐候选重算 bigram（读侧每拍每角色）。
     // 被 Edit/Merge 覆盖改写内容的候选仍按改写后内容现算（覆盖极少，见 recall）。
     std::vector<std::unordered_set<uint32_t>> grams_;
+
+    // P35 派生索引（发布期一次构建，与候选册同序 → 删库重建逐位一致）：
+    //   id_index_：MemoryId → entries_ 下标（走失效链需要按 id 取条目）
+    //   succ_    ：被取代条 → 取代它的条（同一旧条被多条声明取代时，取观测位点
+    //              更大者，同点取 uid 更大者——确定性裁决，与投递顺序无关）
+    std::map<MemoryId, std::size_t> id_index_;
+    std::map<MemoryId, MemoryId> succ_;
 };
 
 // 长期记忆册（单写者）：归纳候选批写入 + 人工覆盖 + 原子快照发布。

@@ -73,6 +73,79 @@ std::string join(const auto& items) {
     return acc;
 }
 
+// ── P04 轮级装配（docs/14 §3 M2-4）──────────────────────────────────
+// 把"轮"展开成条目序列后从最新往回装（超预算丢最旧），并强制三条不变量：
+//   ① 地板槽不在本函数管辖（装配端整块放入，used 恒等输入全量）；
+//   ② 工具成对：tool_call 与其后最近的 tool_result 互指，同进同出——劈开的一对
+//      没有语义（模型看到"调用无结果"会重试，看到"结果无调用"会困惑）；
+//   ③ 当前轮保留：index 最大的一轮无条件整轮保留（不吃预算上限），
+//      超支由 manifest.truncated 如实标记，而不是悄悄丢掉用户刚说的话。
+constexpr std::size_t kNoPair = static_cast<std::size_t>(-1);
+
+struct RecentFit {
+    std::vector<std::string> items;   // 时间正序
+    std::vector<bool> protect;        // true = 当前轮（降级循环不得丢）
+};
+
+RecentFit fit_rounds(const std::vector<RecentRound>& rounds, const std::size_t cap,
+                     const TokenEstimator& count) {
+    struct Flat {
+        std::string text;
+        bool current = false;
+    };
+    std::vector<Flat> flat;
+    std::vector<std::size_t> pair_of;   // 与 flat 对齐：配对端下标（kNoPair = 无配对）
+
+    uint32_t cur = 0;
+    for (const auto& r : rounds) cur = std::max(cur, r.index);   // 当前轮 = index 最大者
+    for (const auto& r : rounds) {
+        const bool current = r.index == cur;
+        const std::size_t base = flat.size();
+        for (const auto& it : r.items) {
+            flat.push_back({it.text, current});
+            pair_of.push_back(kNoPair);
+        }
+        // 轮内配对：tool_call 与其后最近的 tool_result 互指（跨轮不配对）
+        std::size_t pending = kNoPair;
+        for (std::size_t j = base; j < flat.size(); ++j) {
+            const auto& it = r.items[j - base];
+            if (it.tool_call) {
+                pending = j;
+            } else if (it.tool_result && pending != kNoPair) {
+                pair_of[j] = pending;
+                pair_of[pending] = j;
+                pending = kNoPair;
+            }
+        }
+    }
+
+    std::vector<bool> keep(flat.size(), false);
+    std::size_t used = 0;
+    for (std::size_t j = flat.size(); j-- > 0;) {
+        if (keep[j]) continue;   // 已由配对闭包带入
+        const auto t = count(flat[j].text);
+        // ③ 当前轮保留：不吃预算上限（invariant 优先于软预算）
+        if (!flat[j].current && used + t > cap) continue;
+        keep[j] = true;
+        used += t;
+        // ② 工具成对：对端一起进；整对略超预算也保留（劈开即语义损坏）
+        if (pair_of[j] != kNoPair && !keep[pair_of[j]]) {
+            keep[pair_of[j]] = true;
+            used += count(flat[pair_of[j]].text);
+        }
+    }
+
+    RecentFit out;
+    out.items.reserve(flat.size());
+    out.protect.reserve(flat.size());
+    for (std::size_t j = 0; j < flat.size(); ++j) {
+        if (!keep[j]) continue;
+        out.items.push_back(flat[j].text);
+        out.protect.push_back(flat[j].current);
+    }
+    return out;
+}
+
 }   // namespace
 
 Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
@@ -102,8 +175,28 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
                      [](const auto& a, const auto& b2) { return a.first > b2.first; });   // 分数降序
     memory.resize(fit_prefix(memory, budget_of(Slot::Memory), count));
 
+    // P04：Recent 槽（轮级装配优先；平铺输入走兼容路径，同样"丢最旧、留最新"）
     auto recent = in.recent;   // 时间正序（最旧在前）
-    recent.resize(fit_prefix(recent, budget_of(Slot::Recent), count));
+    std::vector<bool> protect;   // 当前轮条目：降级循环不得丢（平铺路径全 false）
+    if (!in.rounds.empty()) {
+        auto fitted = fit_rounds(in.rounds, budget_of(Slot::Recent), count);
+        recent = std::move(fitted.items);
+        protect = std::move(fitted.protect);
+    } else {
+        // 兼容路径：从最新往回装到槽位预算（旧实现留最旧前缀 = 会先丢最新几条，
+        // 与"超预算从最旧截"的契约相反；此处修正为保留最新后缀）。
+        if (!recent.empty()) {
+            std::size_t used = 0, first = recent.size();
+            for (std::size_t j = recent.size(); j-- > 0;) {
+                const auto t = count(recent[j]);
+                if (used + t > budget_of(Slot::Recent)) break;
+                used += t;
+                first = j;
+            }
+            recent.erase(recent.begin(), recent.begin() + static_cast<std::ptrdiff_t>(first));
+        }
+        protect.assign(recent.size(), false);
+    }
 
     auto skills = in.skills;
     std::stable_sort(skills.begin(), skills.end(),
@@ -111,6 +204,7 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
     skills.resize(fit_prefix(skills, budget_of(Slot::Skills), count));
 
     // ── 全局降级循环（06 §3.0 顺序）：Memory（丢分数最低）→ Recent（丢最旧）→ Skills（丢最低优先级）
+    // P04：Recent 侧只丢"非当前轮"的条目——当前轮保留是硬不变量，不吃降级顺序。
     const auto total_of = [&] {
         std::size_t t = 0;
         for (const auto& s : b.slots) t += count(s);
@@ -122,15 +216,27 @@ Assembled assemble_board(const std::size_t context_tokens, const SlotInput& in,
         if (!memory.empty()) {
             memory.pop_back();
             ++mem_dropped;
-        } else if (!recent.empty()) {
-            recent.erase(recent.begin());
+            continue;
+        }
+        std::size_t victim = recent.size();   // 最旧的"可丢"条目（跳过受保护的当前轮）
+        for (std::size_t j = 0; j < protect.size(); ++j) {
+            if (!protect[j]) {
+                victim = j;
+                break;
+            }
+        }
+        if (victim < recent.size()) {
+            recent.erase(recent.begin() + static_cast<std::ptrdiff_t>(victim));
+            protect.erase(protect.begin() + static_cast<std::ptrdiff_t>(victim));
             ++rec_dropped;
-        } else if (!skills.empty()) {
+            continue;
+        }
+        if (!skills.empty()) {
             skills.pop_back();
             ++skl_dropped;
-        } else {
-            break;   // 只剩地板/高优槽：比例表下不出现；Canon/State 超支仅标记不截（M1 细化）
+            continue;
         }
+        break;   // 只剩地板/高优槽 + 当前轮：比例表下不出现；Canon/State 超支仅标记不截
     }
 
     b.slots[static_cast<std::size_t>(Slot::Memory)] = join(memory);
