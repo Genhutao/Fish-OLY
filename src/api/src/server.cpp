@@ -950,6 +950,10 @@ Result<uint16_t> Server::start() {
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->port = impl_->acceptor->local_endpoint().port();
 
+    // F2（M2-3）：引导装配完成 → 冻结身份主表。此后运行时身份/成员/卡片变更一律
+    // 经身份分片受理并以原子快照落到会话侧权限（F3），主表静默直写路径关闭。
+    registry_.freeze_identity();
+
     net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
     session_pool_->start();
     identity_pool_->start();

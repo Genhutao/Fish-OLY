@@ -53,15 +53,15 @@ inline const std::vector<WhitelistEntry>& whitelist() {
     static const std::vector<WhitelistEntry> v{
         // main 保活循环（无别处可达的进程驻留形态；M1 后随信号面收敛）
         {"src/app/src/server_main.cpp", "sleep_for", "main 保活循环"},
-        // B9 现存锁（M2-3 RCU 家族清除计划内：auth/router 为热路径锁，
-        // server.cpp 三把为 conns/acl/cmd 快照锁——逐一把移除后逐条撤登记）
-        {"src/api/include/oly/api/auth.hpp", "std::mutex", "B9 token 表锁 → M2-3 RCU"},
-        {"src/api/include/oly/api/auth.hpp", "std::scoped_lock", "B9 token 表锁 → M2-3 RCU"},
-        {"src/api/src/server.cpp", "std::mutex", "B9 conns/acl/cmd 快照锁 → M2-3 RCU"},
-        {"src/api/src/server.cpp", "std::scoped_lock", "B9 conns/acl/cmd 快照锁 → M2-3 RCU"},
-        {"src/exec/include/oly/exec/session_router.hpp", "std::shared_mutex", "B9 路由表锁 → M2-3 RCU"},
-        {"src/exec/src/session_router.cpp", "std::unique_lock", "B9 路由表锁守卫 → M2-3 RCU"},
-        {"src/exec/src/session_router.cpp", "std::shared_lock", "B9 路由表锁守卫 → M2-3 RCU"},
+        // B9 现存锁（M2-3 RCU 家族清除计划内：server.cpp 两把为 acl/fan 快照锁，
+        // 逐一把移除后逐条撤登记）
+        // auth/router 已改 RCU（读侧原子快照无锁）；余下为写侧 COW 串行化
+        {"src/api/include/oly/api/auth.hpp", "std::mutex", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
+        {"src/api/include/oly/api/auth.hpp", "std::scoped_lock", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
+        {"src/api/src/server.cpp", "std::mutex", "B9 acl/fan 快照锁 → M2-3 RCU"},
+        {"src/api/src/server.cpp", "std::scoped_lock", "B9 acl/fan 快照锁 → M2-3 RCU"},
+        {"src/exec/include/oly/exec/session_router.hpp", "std::mutex", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
+        {"src/exec/src/session_router.cpp", "std::scoped_lock", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         // E3.1 writer 车道（P25 预算表 store_writer=1：专用写线程形态，非 loop 内并发）
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::mutex", "writer 车道队列（专用线程）"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::condition_variable", "writer 车道唤醒"},

@@ -35,7 +35,12 @@ uint64_t DomainRegistry::key(const PrincipalId& id) noexcept { return ulid_key(i
 
 uint64_t DomainRegistry::key(const SessionId& id) noexcept { return ulid_key(id); }
 
+Result<void> DomainRegistry::frozen_error() {
+    return unexpected(err("domain:frozen", "identity table is frozen after bootstrap"));
+}
+
 Result<void> DomainRegistry::add_principal(Principal p) {
+    if (identity_frozen_) return frozen_error();
     const uint64_t k = key(p.id);
     if (principals_.contains(k)) return unexpected(err("domain:exists", "principal already exists"));
     principals_.emplace(k, std::move(p));
@@ -52,6 +57,7 @@ const Principal* DomainRegistry::principal(const PrincipalId id) const noexcept 
 }
 
 Result<void> DomainRegistry::add_persona(const PrincipalId id, const PrincipalId owner, CardBody body) {
+    if (identity_frozen_) return frozen_error();
     const uint64_t k = key(id);
     if (personas_.contains(k)) return unexpected(err("domain:exists", "persona already exists"));
     Persona p;
@@ -67,6 +73,9 @@ Result<void> DomainRegistry::add_persona(const PrincipalId id, const PrincipalId
 }
 
 Result<uint64_t> DomainRegistry::publish_card(const PrincipalId persona, CardBody body) {
+    if (identity_frozen_) {
+        return unexpected(err("domain:frozen", "identity table is frozen after bootstrap"));
+    }
     auto* p = this->persona(persona);
     if (p == nullptr) return unexpected(err("domain:not-found", "persona not found"));
     CardRef ref;
@@ -83,6 +92,7 @@ Persona* DomainRegistry::persona(const PrincipalId id) noexcept {
 }
 
 Result<void> DomainRegistry::create_session(Session s) {
+    if (identity_frozen_) return frozen_error();
     const uint64_t k = key(s.id);
     if (sessions_.contains(k)) return unexpected(err("domain:exists", "session already exists"));
     if (s.members.size() < 2) return unexpected(err("domain:invalid", "session needs >= 2 members (I1)"));
@@ -101,6 +111,7 @@ const Session* DomainRegistry::session(const SessionId id) const noexcept {
 }
 
 Result<void> DomainRegistry::add_member(const SessionId sid, const PrincipalId who, const SessionRole role) {
+    if (identity_frozen_) return frozen_error();
     auto* s = session(sid);
     if (s == nullptr) return unexpected(err("domain:not-found", "session not found"));
     if (s->member(who) != nullptr) return unexpected(err("domain:exists", "already a member"));
@@ -109,6 +120,7 @@ Result<void> DomainRegistry::add_member(const SessionId sid, const PrincipalId w
 }
 
 Result<void> DomainRegistry::set_role(const SessionId sid, const PrincipalId who, const SessionRole role) {
+    if (identity_frozen_) return frozen_error();
     auto* s = session(sid);
     if (s == nullptr) return unexpected(err("domain:not-found", "session not found"));
     auto* m = s->member(who);

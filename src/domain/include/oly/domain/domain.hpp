@@ -107,6 +107,13 @@ public:
     // 会话 loop 经 atomic shared_ptr 无锁读取。version 随发布递增。
     IdentitySnapshot identity_snapshot(uint64_t version) const;
 
+    // F2（M2-3，docs/14 §2 E3.4）：引导装配完成后冻结身份主表。
+    // 运行时身份/成员/卡片变更一律经身份分片受理，再以原子快照落到会话侧权限
+    // （见 F3 的 IdentitySource）。冻结后主表变更返回 domain:frozen 显式错误，
+    // 不再静默写入；**会话投影**（messages/head_seq/read_seq）不属主表，不受影响。
+    void freeze_identity() noexcept { identity_frozen_ = true; }
+    bool identity_frozen() const noexcept { return identity_frozen_; }
+
     std::size_t principal_count() const noexcept { return principals_.size(); }
     std::size_t session_count() const noexcept { return sessions_.size(); }
 
@@ -114,6 +121,9 @@ private:
     std::unordered_map<uint64_t, Principal> principals_;   // ULID 前 8 字节作键
     std::unordered_map<uint64_t, Persona> personas_;
     std::unordered_map<uint64_t, Session> sessions_;
+    bool identity_frozen_ = false;   // F2：引导后只读（会话投影不受限）
+
+    [[nodiscard]] static Result<void> frozen_error();
 
     static uint64_t key(const PrincipalId& id) noexcept;
     static uint64_t key(const SessionId& id) noexcept;

@@ -135,3 +135,48 @@ TEST_CASE("身份快照源与注册表源裁决等价（01 §1 只读内容路�
     REQUIRE(can_interact(w.reg, w.stranger, w.persona) ==
             can_interact(*snap, w.stranger, w.persona));
 }
+
+// ── F2（M2-3）：引导装配后身份主表只读 ─────────────────────────────────
+// 运行时身份/成员/卡片变更必须经身份分片受理并以原子快照落权限（F3）；
+// 主表静默直写路径关闭。会话投影（messages/head_seq/read_seq）不属主表，不受限。
+TEST_CASE("F2：冻结后身份主表拒绝写入，会话投影仍可推进", "[domain][perm][f2]") {
+    World w;
+    REQUIRE_FALSE(w.reg.identity_frozen());
+
+    w.reg.freeze_identity();
+    REQUIRE(w.reg.identity_frozen());
+
+    // 六类主表变更全部显式拒绝（不再静默写入）
+    Principal extra;
+    extra.id = UlidId<TagPrincipal>::from_string("01ARZ3NDEKTSV4RRFFQ69G5ZZZ").value();
+    extra.owner = w.root;
+    const auto added = w.reg.add_principal(extra);
+    REQUIRE_FALSE(added.has_value());
+    REQUIRE(added.error().code == "domain:frozen");
+
+    REQUIRE_FALSE(w.reg.add_persona(w.stranger, w.root, CardBody{"x", "y", ""}).has_value());
+    REQUIRE_FALSE(w.reg.publish_card(w.persona, CardBody{"x2", "y2", ""}).has_value());
+
+    Session sess;
+    sess.id = UlidId<TagSession>::from_string("01ARZ3NDEKTSV4RRFFQ69G5ZW0").value();
+    sess.owner = w.root;
+    sess.members.push_back(Member{w.root, SessionRole::Owner, 0});
+    sess.members.push_back(Member{w.stranger, SessionRole::Member, 0});
+    const auto created = w.reg.create_session(sess);
+    REQUIRE_FALSE(created.has_value());
+    REQUIRE(created.error().code == "domain:frozen");
+
+    REQUIRE_FALSE(w.reg.add_member(w.sid, w.stranger, SessionRole::Member).has_value());
+    REQUIRE_FALSE(w.reg.set_role(w.sid, w.persona, SessionRole::Admin).has_value());
+
+    // 主表读数不变（冻结拒绝是原子的：不产生半截状态）
+    REQUIRE(w.reg.principal_count() == 3);
+    REQUIRE(w.reg.session(w.sid)->member(w.stranger) == nullptr);
+    REQUIRE(w.reg.session(w.sid)->member(w.persona)->role == SessionRole::Member);
+
+    // 会话投影仍可写（会话单写者域；不属身份主表）
+    auto* s = w.reg.session(w.sid);
+    s->head_seq += 1;
+    s->messages.push_back(Msg{s->head_seq - 1, w.persona, "冻结后仍可发言"});
+    REQUIRE(s->messages.size() == 1);
+}

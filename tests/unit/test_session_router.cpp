@@ -24,7 +24,7 @@ TEST_CASE("路由表：bind / loop_of / rebind / unbind 语义", "[exec][router]
     REQUIRE(r.size() == 0);
 }
 
-TEST_CASE("路由表：并发读写冒烟（白名单 rwlock）", "[exec][router]") {
+TEST_CASE("路由表：并发读写冒烟（E3.4 RCU：读侧无锁快照）", "[exec][router]") {
     oly::exec::SessionRouter r;
     for (uint64_t k = 0; k < 64; ++k) r.bind(k, 0);
 

@@ -1,11 +1,15 @@
 // OLY · exec —— 会话路由表（01 §1/§9）：session → loop 分片映射。
-// 这是进程白名单中唯一允许的锁（shared_mutex）：仅世界创建/迁移时触碰，读多写少。
+// E3.4 RCU 家族（docs/14 §2，B9）：M2-3 前为 shared_mutex 保护；现改为
+//   · 写侧：COW——持写锁复制新表、改绑后原子发布（仅世界创建/迁移时触碰）
+//   · 读侧：原子快照无锁查找（loop_of/size 均为读热路径）
 // 迁移协议本体（快照+重放）在会话运行时（05 §6）；此处只维护映射的原子切换。
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <stddef.h>
 #include <unordered_map>
 
@@ -28,8 +32,13 @@ public:
     std::size_t size() const;
 
 private:
-    mutable std::shared_mutex mu_;
-    std::unordered_map<uint64_t, std::size_t> table_;
+    using Table = std::unordered_map<uint64_t, std::size_t>;
+
+    // 取写侧副本（调用方须持 write_mu_）
+    std::shared_ptr<Table> mutable_copy() const;
+
+    mutable std::mutex write_mu_;                              // 仅 bind/rebind/unbind
+    std::atomic<std::shared_ptr<const Table>> view_{};          // 读侧原子快照
 };
 
 }   // namespace oly::exec
