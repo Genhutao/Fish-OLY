@@ -355,6 +355,62 @@ TEST_CASE("P11：Domain 按网关 loop 发布编译快照", "[unit][gateway][p11
     d->stop();
 }
 
+// P2 接线：域多实例分片——loop_count 调大必须真的多实例，否则水平扩展是假的
+TEST_CASE("P2：Domain 多实例分片——每 loop 一个 Gateway，各自独立状态", "[unit][gateway][p2]") {
+    FakeProvider prov;
+    auto d = Domain::create(prov, Gateway::Caps{}, {.loop_count = 2});
+    REQUIRE(d.has_value());
+    REQUIRE(d->shards() == 2);
+    REQUIRE(d->pool().size() == 2);
+
+    // 两个分片是**不同**实例（可证伪：改造前 loop_count=2 也只有 1 个 Gateway，
+    // 此处 gateway_at(0)/(1) 同址，计数会被对方看到）
+    Gateway& g0 = d->gateway_at(0);
+    Gateway& g1 = d->gateway_at(1);
+    REQUIRE(&g0 != &g1);
+
+    // 分片键路由同一取模纪律：0 与 2 落同片，1 落另一片
+    REQUIRE(&d->gateway_for(0) == &g0);
+    REQUIRE(&d->gateway_for(1) == &g1);
+    REQUIRE(&d->gateway_for(2) == &g0);
+    REQUIRE(&d->gateway_for(3) == &g1);
+
+    // 状态隔离：只往 0 号分片提交并 pump，1 号分片计数器必须纹丝不动
+    const auto ref = g0.submit(make_req(Priority::P0_Interactive, "分片内容"));
+    REQUIRE(ref != 0);
+    REQUIRE(g1.counters().submitted == 0);
+    const auto c = g0.pump(0);
+    REQUIRE(c.has_value());
+    REQUIRE(c->ok);
+    REQUIRE(g0.counters().completed == 1);
+    REQUIRE(g1.counters().completed == 0);
+    REQUIRE(prov.calls() == 1);
+}
+
+// P2 接线：编译快照广播到全部 loop——非 0 号分片不得继续用旧配置
+TEST_CASE("P2：Domain 编译快照广播到全部分片", "[unit][gateway][p2]") {
+    FakeProvider prov;
+    auto d = Domain::create(prov, Gateway::Caps{}, {.loop_count = 2});
+    REQUIRE(d.has_value());
+    d->start();
+
+    auto cfg = std::make_shared<CompiledConfig>();
+    cfg->lane_depth = {3, 3, 3, 3};
+    d->publish_compiled(cfg);
+
+    auto applied = [&d]() {
+        return d->gateway_at(0).compiled()->lane_depth[0] == 3 &&
+               d->gateway_at(1).compiled()->lane_depth[0] == 3;
+    };
+    bool ok = false;
+    for (int i = 0; i < 400 && !ok; ++i) {
+        ok = applied();
+        if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(ok);
+    d->stop();
+}
+
 // ── P07 能力净化（docs/14 §3 M2-4）：三档能力 + fail-closed ─────────────
 TEST_CASE("P07 能力净化：三档 Provider stats 与网关裁决一致", "[unit][gateway][p07]") {
     FakeProvider prov;

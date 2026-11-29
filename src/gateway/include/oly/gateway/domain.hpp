@@ -10,6 +10,8 @@
 #include <boost/asio/post.hpp>
 
 #include <memory>
+#include <string>
+#include <vector>
 #include <stddef.h>
 #include <utility>
 
@@ -23,33 +25,51 @@ public:
 
     static Result<Domain> create(LLMProvider& provider, const Gateway::Caps caps,
                                  const Deps deps = {}) {
+        if (deps.loop_count == 0) return unexpected(err("gateway:config", "loop_count must be >= 1"));
         auto pool = exec::LoopPool::create(deps.loop_count);
         if (!pool) return unexpected(pool.error());
-        return Domain(std::move(pool.value()), std::make_unique<Gateway>(provider, caps));
+        // 每 loop 一个 Gateway 实例（07 §1：领域状态绑分片，单写者域）。
+        // 此前只建一个实例、快照只投 loop0——loop_count 调大也是假的水平扩展。
+        std::vector<std::unique_ptr<Gateway>> gws;
+        gws.reserve(deps.loop_count);
+        for (std::size_t i = 0; i < deps.loop_count; ++i) {
+            gws.push_back(std::make_unique<Gateway>(provider, caps));
+        }
+        return Domain(std::move(pool.value()), std::move(gws));
     }
 
-    Gateway& gateway() noexcept { return *gateway_; }
+    // 单实例访问（loop_count == 1 的兼容面；多实例请用 gateway_at/key 路由）
+    Gateway& gateway() noexcept { return *gateways_.front(); }
     exec::LoopPool& pool() noexcept { return pool_; }
+    std::size_t shards() const noexcept { return gateways_.size(); }
 
-    // P11（M2-3）：编译快照按**网关 loop** 发布（07 §1 单写者域纪律）——
-    // 调用方线程只投递，不触碰网关状态机；快照本身不可变，读侧任意时刻一致。
-    // 前置：域已 start()（loop 在跑）；未启动时投递会滞留在队列（不丢，启动后生效）。
+    // 按分片键取 Gateway（会话/角色 key 决定归属 loop，与 Shard 同一取模纪律）
+    Gateway& gateway_at(const std::size_t index) noexcept {
+        return *gateways_[index % gateways_.size()];
+    }
+    Gateway& gateway_for(const uint64_t key) noexcept {
+        return gateway_at(static_cast<std::size_t>(key));
+    }
+
+    // P11（M2-3）：编译快照按**每个网关 loop** 发布（07 §1 单写者域纪律）——
+    // 调用方线程只投递，不触碰网关状态机；快照不可变，读侧任意时刻一致。
+    // 多实例时必须广播到全部 loop，否则非 0 号分片继续用旧配置。
     void publish_compiled(std::shared_ptr<const CompiledConfig> cfg) {
-        auto* gw = gateway_.get();
-        boost::asio::post(pool_.at(0), [gw, cfg = std::move(cfg)]() mutable {
-            gw->apply_compiled(std::move(cfg));
-        });
+        for (std::size_t i = 0; i < gateways_.size(); ++i) {
+            auto* gw = gateways_[i].get();
+            boost::asio::post(pool_.at(i), [gw, cfg]() { gw->apply_compiled(cfg); });
+        }
     }
 
     void start() { pool_.start(); }
     void stop() noexcept { pool_.stop(); }
 
 private:
-    Domain(exec::LoopPool&& pool, std::unique_ptr<Gateway> gateway)
-        : pool_(std::move(pool)), gateway_(std::move(gateway)) {}
+    Domain(exec::LoopPool&& pool, std::vector<std::unique_ptr<Gateway>> gateways)
+        : pool_(std::move(pool)), gateways_(std::move(gateways)) {}
 
     exec::LoopPool pool_;
-    std::unique_ptr<Gateway> gateway_;
+    std::vector<std::unique_ptr<Gateway>> gateways_;
 };
 
 }   // namespace oly::gateway

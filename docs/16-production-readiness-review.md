@@ -361,6 +361,13 @@
 | 日志队列容量参数化 | `log::init(level, file, queue_cap)`（0 = 默认 8192），洪峰可按日志量调大避免 overrun_oldest 丢日志 | 全量绿 |
 | P6 断电演练用例 | 固化半写截断的显式契约：① 半写文件 `open` **拒绝**（写端不跨损坏续写，`store.cpp:120` 设计意图）；② 截尾修复到完整批边界后 `open` 成功、前缀可读、可续写；③ 读端 `read_range` 末段宽松与 open 严格的分工。断言可证伪：放宽 open 校验判据 1 即红 | 16 断言新增，全量绿 |
 
+### 6.4 第五批改造完成记录
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| 网关域多实例分片 | `gateway::Domain` 原为单 `unique_ptr<Gateway>`：`loop_count` 调大只是多起空 loop，编译快照只投 loop0，"水平扩展"是假的。改为 `vector<unique_ptr<Gateway>>`，每 loop 一实例，新增 `shards()` / `gateway_at(i)` / `gateway_for(key)`（与会话 Shard 同一取模纪律），`publish_compiled` 广播全部 loop（否则非 0 号分片继续用旧配置） | 2 用例 17 断言新增；可证伪：旧实现下 `&gateway_at(0) == &gateway_at(1)`、`g1.counters().submitted` 会被 g0 的提交污染 |
+| 网关域分片测试 | ① `loop_count=2` → `shards()==2` 且两实例不同址，`gateway_for(0/2)` 同片、`gateway_for(1/3)` 同片；状态隔离（只投 g0，g1 计数器纹丝不动）；② 快照广播后两个分片都取到 `lane_depth==3` | 全量绿（14936 断言 / 270 用例） |
+
 ## 7. 改造项清单（按优先级）
 
 > 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，
@@ -404,8 +411,10 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 
 - **会话迁移**：`SessionRouter::rebind` 生产零引用；`Shard::shard_for = key % 分片数`
   硬路由，迁移中丢命令（`shard.cpp:181`）。分片数因此必须部署期定容。
-- **网关域实例化**：`gateway::Domain` 有代码无生产实例；编译快照只投 `loop0`，
-  `loop_count` 调大也只有一个 loop 有 gateway（水平扩展是假的）。
+- **网关域实例化**：~~`gateway::Domain` 有代码无生产实例；编译快照只投 `loop0`，
+  `loop_count` 调大也只有一个 loop 有 gateway（水平扩展是假的）~~ 分片形态已修
+  （§6.4，每 loop 一实例 + 广播 + 路由）；**仍缺** `server_main` 的 `Domain` 实例化
+  （需 `LLMProvider` 的真实 HTTP 客户端，随 DeliberationDriver 接线一并做）。
 - **身份多片**：`identity::Shard` 单分片绑 loop0；`CreateSessionCmd`/`AddMemberCmd`/
   `SetRoleCmd`/`PublishCardCmd` 定义但生产只 post `AddPrincipal`/`AddPersona`
   → 身份快照的 `sessions` 恒空，权限裁决常走注册表兜底。
