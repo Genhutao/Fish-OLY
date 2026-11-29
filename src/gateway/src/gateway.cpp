@@ -73,7 +73,7 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
 }
 
 Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger)
-    : provider_(provider), ledger_(ledger) {
+    : provider_(provider), ledger_(ledger), provider_caps_(provider.caps()) {
     // P11：构造期把 Caps 编译成不可变快照（后续 apply_compiled 可换手）
     auto compiled = std::make_shared<CompiledConfig>();
     compiled->lane_depth = caps.lane_depth;
@@ -173,6 +173,31 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
 
 uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     PublishOnExit guard{*this};   // 含拒绝/丢弃：计数变化也须可见
+
+    // ── P07 能力闸（净化，fail-closed）─────────────────────────────
+    // 先于熔断/车道/配额：不该送的调用不占任何资源，也不靠提示词兜底。
+    // 任一所需能力 Unavailable → 拒；至少一项 Partial → 受理但记降级档
+    // （工具/JSON 输出需调用方自行校验；Unavailable 绝不"试试看"）。
+    if (req.need.any()) {
+        bool denied = false, partial = false;
+        for (std::size_t k = 0; k < kCapCount; ++k) {
+            if (!req.need.want[k]) continue;
+            const auto lv = provider_caps_.level[k];
+            if (lv == CapLevel::Unavailable) {
+                denied = true;
+            } else if (lv == CapLevel::Partial) {
+                partial = true;
+            }
+        }
+        if (denied) {
+            ++c_.capability_denied;
+            OLY_LOG_WARN_RATE(14, 4, gateway, "gw deny kind=capability prio={} denied_total={}",
+                              static_cast<int>(req.priority), c_.capability_denied);
+            return 0;
+        }
+        (partial ? c_.capability_partial : c_.capability_full) += 1;
+    }
+
     const auto lane = static_cast<std::size_t>(req.priority);
     // P11：本次调用取一份一致快照（车道深度与熔断参数同版本）
     const auto cfg = compiled();

@@ -354,3 +354,76 @@ TEST_CASE("P11：Domain 按网关 loop 发布编译快照", "[unit][gateway][p11
     REQUIRE(applied);
     d->stop();
 }
+
+// ── P07 能力净化（docs/14 §3 M2-4）：三档能力 + fail-closed ─────────────
+TEST_CASE("P07 能力净化：三档 Provider stats 与网关裁决一致", "[unit][gateway][p07]") {
+    FakeProvider prov;
+    ProviderCaps caps;
+    caps.set(CapKind::Tools, CapLevel::Full);
+    caps.set(CapKind::Json, CapLevel::Partial);
+    caps.set(CapKind::Vision, CapLevel::Unavailable);
+    prov.set_caps(caps);
+
+    Gateway gw(prov);
+    // 网关取的是 provider 自述：三档逐一相同（不重排、不漏项、不擅自放宽）
+    REQUIRE(gw.provider_caps() == caps);
+    for (const auto k : {CapKind::Tools, CapKind::Json, CapKind::Vision}) {
+        REQUIRE(gw.provider_caps().of(k) == caps.of(k));
+    }
+
+    CompletionRequest base;
+    base.prompt = "一句台词。";
+    base.deadline_ms = 1000;
+
+    // Full → 受理，记 full 档
+    {
+        auto r = base;
+        r.need.need(CapKind::Tools);
+        REQUIRE(gw.submit(std::move(r), 0) != 0);
+        REQUIRE(gw.counters().capability_full == 1);
+        REQUIRE(gw.counters().capability_partial == 0);
+        REQUIRE(gw.counters().capability_denied == 0);
+    }
+    // Partial → 受理，记降级档（工具/JSON 输出由调用方校验）
+    {
+        auto r = base;
+        r.need.need(CapKind::Json);
+        REQUIRE(gw.submit(std::move(r), 0) != 0);
+        REQUIRE(gw.counters().capability_partial == 1);
+    }
+    // Unavailable → 不受理（fail-closed，绝不"试试看"）
+    {
+        auto r = base;
+        r.need.need(CapKind::Vision);
+        REQUIRE(gw.submit(std::move(r), 0) == 0);
+        REQUIRE(gw.counters().capability_denied == 1);
+    }
+    // 混合（Full + Unavailable）→ 仍拒：任一不可用即不送
+    {
+        auto r = base;
+        r.need.need(CapKind::Tools);
+        r.need.need(CapKind::Vision);
+        REQUIRE(gw.submit(std::move(r), 0) == 0);
+        REQUIRE(gw.counters().capability_denied == 2);
+    }
+    // 无能力声明 → 既有行为不变（不计任何能力档）
+    {
+        auto r = base;
+        REQUIRE(gw.submit(std::move(r), 0) != 0);
+        REQUIRE(gw.counters().capability_full == 1);
+        REQUIRE(gw.counters().capability_partial == 1);
+        REQUIRE(gw.counters().capability_denied == 2);
+    }
+    // 未声明的 provider（默认全 Unavailable）：任何能力要求都拒
+    {
+        FakeProvider bare;
+        Gateway g2(bare);
+        auto r = base;
+        r.need.need(CapKind::Json);
+        REQUIRE(g2.submit(std::move(r), 0) == 0);
+        REQUIRE(g2.counters().capability_denied == 1);
+        // 无要求仍可用（净化只作用于"声明了需求"的调用）
+        auto plain = base;
+        REQUIRE(g2.submit(std::move(plain), 0) != 0);
+    }
+}

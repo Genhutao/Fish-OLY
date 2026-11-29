@@ -27,6 +27,36 @@ namespace oly::gateway {
 // 优先级（07 §2）：挤兑自底向上削减，P0 永不丢（满即拒绝 = 背压，不静默丢弃）
 enum class Priority : uint8_t { P0_Interactive = 0, P1_Drama, P2_Ambient, P3_Summary };
 
+// ── P07 能力净化（docs/14 §3 M2-4）───────────────────────────────────
+// 能力是三档事实，不是提示词里的祈祷：
+//   Unavailable = 绝不送（fail-closed）；Partial = 可送但按降级形态记账
+//   （工具/JSON 输出需调用方自行校验）；Full = 原样送。
+enum class CapLevel : uint8_t { Unavailable = 0, Partial = 1, Full = 2 };
+enum class CapKind : uint8_t { Tools = 0, Json = 1, Vision = 2, Count = 3 };
+constexpr std::size_t kCapCount = static_cast<std::size_t>(CapKind::Count);
+
+struct ProviderCaps {
+    std::array<CapLevel, kCapCount> level{CapLevel::Unavailable, CapLevel::Unavailable,
+                                          CapLevel::Unavailable};
+    constexpr CapLevel of(const CapKind k) const noexcept {
+        return level[static_cast<std::size_t>(k)];
+    }
+    constexpr void set(const CapKind k, const CapLevel v) noexcept {
+        level[static_cast<std::size_t>(k)] = v;
+    }
+    friend constexpr bool operator==(const ProviderCaps&, const ProviderCaps&) = default;
+};
+
+// 请求侧声明"本次要用到哪些能力"。空 = 无要求（默认，既有调用方行为不变）。
+struct CapNeed {
+    std::array<bool, kCapCount> want{false, false, false};
+    constexpr void need(const CapKind k) noexcept { want[static_cast<std::size_t>(k)] = true; }
+    constexpr bool has(const CapKind k) const noexcept {
+        return want[static_cast<std::size_t>(k)];
+    }
+    constexpr bool any() const noexcept { return want[0] || want[1] || want[2]; }
+};
+
 struct CompletionRequest {
     Priority priority = Priority::P2_Ambient;
     std::string prompt;
@@ -37,6 +67,8 @@ struct CompletionRequest {
     PrincipalId actor{};            // 消费主体（角色）
     PrincipalId on_behalf_of{};     // 归账主体（会话归属用户）；0 = 不记账
     ContentId world_ref{};          // 世界内容键（世界预算第二维度，09 §2）；nil = 旁路
+    // P07：本次调用所需能力（空 = 无要求）。净化在网关受理口裁决，不靠提示词兜底。
+    CapNeed need{};
 };
 
 struct Completion {
@@ -51,11 +83,14 @@ struct Completion {
 
 // 供应商适配器（07 §1）。M0–M1：同步 complete，网关在其调用线程驱动；
 // M1 协程化后此接口换 awaitable 形态，适配器是稳定的换型位点。
+// P07：能力由 provider 自述（caps），网关在受理口按三档裁决。
 class LLMProvider {
 public:
     virtual ~LLMProvider() = default;
     virtual std::string name() const = 0;
     virtual Completion complete(const CompletionRequest& req) = 0;
+    // 能力自述（默认全 Unavailable：不声明 = 不支持，净化方向 fail-closed）
+    virtual ProviderCaps caps() const { return ProviderCaps{}; }
 };
 
 // 确定性假供应商（13 §2 确定性闸门的座驾）：
@@ -68,6 +103,10 @@ public:
 
     std::string name() const override { return "fake"; }
     Completion complete(const CompletionRequest& req) override;
+    ProviderCaps caps() const override { return caps_; }
+
+    // P07：测试座显式声明能力档位（默认全 Unavailable = 不支持）
+    void set_caps(const ProviderCaps c) noexcept { caps_ = c; }
 
     uint64_t calls() const noexcept { return calls_; }
 
@@ -76,6 +115,7 @@ private:
     uint64_t fail_from_;
     uint64_t calls_ = 0;
     std::size_t next_ = 0;
+    ProviderCaps caps_{};
 };
 
 // 熔断器参数（07 §5）：滑窗失败率超阈 → 熔断；冷却期满 → 半开放一件探测。
@@ -123,6 +163,10 @@ public:
         // 成本台账（07 §7 计数雏形；事件形态属进程流批）
         uint64_t tokens_in_total = 0;
         uint64_t tokens_out_total = 0;
+        // P07 能力净化（三档统计，与 provider.caps() 同源）：
+        uint64_t capability_full = 0;      // 所声明能力全 Full → 原样送
+        uint64_t capability_partial = 0;   // 至少一项 Partial → 降级形态受理
+        uint64_t capability_denied = 0;    // 任一所需能力 Unavailable → fail-closed 拒
     };
 
     explicit Gateway(LLMProvider& provider, Caps caps = {}, quota::Ledger* ledger = nullptr);
@@ -144,6 +188,10 @@ public:
 
     // 成本/计数快照（返回副本，读侧无锁；避免暴露内部 Counters 裸引用）
     Counters counters() const noexcept;
+
+    // P07：网关受理所用的能力快照（构造时取自 provider.caps()，之后不变）。
+    // 三档统计与它同源——"provider 自述 / 网关裁决 / 计数"三者可对账。
+    ProviderCaps provider_caps() const noexcept { return provider_caps_; }
 
     // P11：发布新编译快照（任意线程可调；原子换手）。空指针 = 忽略。
     // 单写者纪律：网关状态机仍只在网关 loop 被驱动，本接口只换"只读编译产物"。
@@ -182,6 +230,7 @@ private:
 
     LLMProvider& provider_;
     quota::Ledger* ledger_;
+    ProviderCaps provider_caps_{};   // P07：构造时取自 provider.caps()（能力是静态事实）
     // P11：车道/熔断参数走不可变编译快照（写侧换手、读侧无锁），不再是裸字段
     std::atomic<std::shared_ptr<const CompiledConfig>> config_;
     Counters c_;
