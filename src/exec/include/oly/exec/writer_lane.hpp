@@ -102,6 +102,19 @@ public:
     }
     uint64_t overflows() const noexcept { return overflows_.load(std::memory_order_relaxed); }
 
+    // 组提交观测（E3.1 摊销率的生产读数）：groups = 收口的组数，batches = 组内批总数，
+    // syncs = 实际 fsync 次数。摊销率 = batches / syncs，运维据此判断聚合窗是否偏小
+    // （≈1 说明每批各自 fsync，聚合窗没起作用）或容量是否该调。
+    struct Stats {
+        uint64_t groups = 0;
+        uint64_t batches = 0;
+        uint64_t syncs = 0;
+    };
+    Stats stats() const noexcept {
+        std::lock_guard lk(stats_mu_);
+        return stats_;
+    }
+
 private:
     void run() {
         std::vector<WriteBatch> group;
@@ -156,6 +169,12 @@ private:
                     }
                 }
             }
+            {
+                std::lock_guard lk(stats_mu_);
+                ++stats_.groups;
+                stats_.batches += group.size();
+                stats_.syncs += touched.size();
+            }
             // 3) 先持久后可见：收口后才派发完成（notify → 提交方 loop 才 on_commit）
             for (auto& b : group) {
                 if (b.slot == nullptr) continue;
@@ -184,6 +203,8 @@ private:
     bool stopping_ = false;
     bool busy_ = false;
     std::atomic<uint64_t> overflows_{0};
+    mutable std::mutex stats_mu_;
+    Stats stats_;
 };
 
 // 进程级默认车道（E3.1 单一写线；测试/直连 SessionRuntime 共用；故意常驻不析构
