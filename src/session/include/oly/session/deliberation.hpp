@@ -101,6 +101,12 @@ private:
                 const std::optional<gateway::Completion>& rep, TickOutcome& oc, const Features& f,
                 std::vector<uint64_t> cited_seqs, bool gateway_engaged);
 
+    // P08（M2-4）：模型可见即已记录——把即将提交给网关的提示板以 shadow 事实落盘。
+    // 载荷 = tick + 提示板字节摘要 + manifest（used/truncated/total/budget）：
+    // 同一 seq 重放必须得到同一摘要（"板字节一致"的可证伪形态）。
+    // ctx.record_shadow 为空（测试座/未托管）时静默跳过——行为不变。
+    void record_prepared(const TickContext& ctx, const Assembled& board);
+
     domain::PrincipalId persona_;
     gateway::Gateway& gw_;
     boost::asio::any_io_executor gw_exec_{};   // 未连接 = 同步通路（回退 on_tick）

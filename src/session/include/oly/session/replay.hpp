@@ -31,6 +31,9 @@ struct Recovered {
     uint64_t superseded_from = 0;                             // 回滚水位（11 §4；0 = 未回滚）
     bool paused = false;                                      // director.paused（11 §2）
     bool frozen = false;                                      // pause full（只读冻结）
+    // P23 完整层：durable 前沿（最近一条非 shadow 事实的 seq）——shadow 保留窗锚点。
+    // 恢复后必须精确复原，否则"窗口外已剪除"的判定会漂移（多报或少报剪除）。
+    uint64_t durable_head = 0;
 };
 
 // store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。

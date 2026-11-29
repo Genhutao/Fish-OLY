@@ -118,22 +118,26 @@ TEST_CASE("决策 e2e：点名 → 提示板 → 网关 → speak + decision.rec
                      ("oly-golden-dlbr-" + UlidFactory{}.next().str());
     const auto all = run_scene(dir / "seg");
 
-    // 事件序列：created(0) → 用户(1) → decision.A(2) → decision.B(3) → 消息 A(4) → 消息 B(5)
-    // decision 先于其派生命令的消息事实 —— 因果序（04：命令由决策事件派生）
-    REQUIRE(all.size() == 6);
+    // 事件序列：created(0) → 用户(1) → [prepared.A, recorded.A] → [prepared.B, recorded.B]
+    //            → 消息 A(6) → 消息 B(7)
+    // P08：prepared 先于 recorded（模型可见即已记录——网关应答丢失时仍可回答
+    // "模型看到了什么"）；decision 先于其派生命令的消息事实 —— 因果序（04：命令由决策派生）
+    REQUIRE(all.size() == 8);
     REQUIRE(all[0].type == "session.created");
     REQUIRE(all[1].type == "message.appended");
-    REQUIRE(all[2].type == "decision.recorded");
+    REQUIRE(all[2].type == "decision.prepared");
     REQUIRE(all[3].type == "decision.recorded");
-    REQUIRE(all[4].type == "message.appended");
-    REQUIRE(all[5].type == "message.appended");
+    REQUIRE(all[4].type == "decision.prepared");
+    REQUIRE(all[5].type == "decision.recorded");
+    REQUIRE(all[6].type == "message.appended");
+    REQUIRE(all[7].type == "message.appended");
 
-    REQUIRE(all[2].tick == 1);
     REQUIRE(all[3].tick == 1);
+    REQUIRE(all[5].tick == 1);
 
     // 消息事实载荷：actor + text（用户 → 千鹤 → 艾尔）
     {
-        codec::Decoder d(all[4].payload_bin);
+        codec::Decoder d(all[6].payload_bin);
         const auto actor = d.ulid();
         const auto text = d.text();
         REQUIRE(d.ok());
@@ -141,7 +145,7 @@ TEST_CASE("决策 e2e：点名 → 提示板 → 网关 → speak + decision.rec
         REQUIRE(text == "【千鹤】花开一瞬。");
     }
     {
-        codec::Decoder d(all[5].payload_bin);
+        codec::Decoder d(all[7].payload_bin);
         const auto actor = d.ulid();
         const auto text = d.text();
         REQUIRE(d.ok());
@@ -151,7 +155,7 @@ TEST_CASE("决策 e2e：点名 → 提示板 → 网关 → speak + decision.rec
 
     // decision.recorded 载荷：persona, model, speak, fallback, tokens_in, tokens_out, att, tau
     {
-        codec::Decoder d(all[2].payload_bin);
+        codec::Decoder d(all[3].payload_bin);
         const auto actor = d.ulid();
         const auto model = d.text();
         const auto speak = d.u8();

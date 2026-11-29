@@ -52,6 +52,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.on_commit_ = deps.on_commit;
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
+    rt.shadow_span_ = deps.shadow_span;
     rt.effective_ = config::finalize(config::Values{});
 
     // seq 0 = session.created（04 §3 流开篇；prev_hash = 创世常量）
@@ -109,7 +110,9 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.on_commit_ = deps.on_commit;
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
+    rt.shadow_span_ = deps.shadow_span;
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
+    rt.durable_head_ = rec->durable_head;   // P23：保留窗锚点随重放复原
     rt.ticks_ = rec->ticks;
     rt.perceived_seq_ = rec->head_seq - 1;   // 锚内消息已在窗口中，后续增量才属新到
     for (const auto& cid : rec->command_ids) rt.remember(cid);
@@ -191,6 +194,10 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
         perceived_seq_ = s->head_seq;   // 本拍感知消费至当前事实头
 
         const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
+        // P08：模型可见即已记录（同步路径同构；见 async_on_tick 注释）
+        ctx.record_shadow = [this, &tick_cmd](std::string type, std::vector<std::byte> payload) {
+            emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
+        };
         for (auto& [persona, driver] : drivers_) {
             auto oc = driver->on_tick(ctx);
             if (oc.speak) ++produced;
@@ -269,6 +276,11 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
     perceived_seq_ = s->head_seq;
 
     const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
+    // P08：模型可见即已记录——驱动在提交给网关之前把提示板落成 shadow 事实
+    // （注入点在本拍批内、先于 decision.recorded，故崩溃后仍可回答"模型看到了什么"）
+    ctx.record_shadow = [this, &tick_cmd](std::string type, std::vector<std::byte> payload) {
+        emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
+    };
     for (auto& [persona, driver] : drivers_) {
         auto oc = co_await driver->async_tick(ctx);   // 网关 co_await（会话 loop 不阻塞）
         if (oc.speak) ++produced;
@@ -307,6 +319,9 @@ void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd,
     e.type = std::move(type);
     e.payload_bin = std::move(payload);
     events::seal(e);   // store 会续接 prev_hash（链属主，05 §3）
+    // P23 完整层：durable 前沿 = 最后一条非观测面事实（shadow 保留窗锚点）。
+    // 注意此处用 e.seq（分配后、入批前）——shadow 事件不推进前沿。
+    if (!is_shadow_type(e.type)) durable_head_ = e.seq;
     pending_facts_.push_back(std::move(e));
 }
 
@@ -545,13 +560,12 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
 namespace {
 
 // P23 判定表（核心层）：批 tier = 批内最弱层级。叙事/控制/审计/人工事实 = Durable
-// （收口持久）；归因/观测面（decision.recorded / autonomy.silent）= Shadow（落
-// 页缓存不收口——尾部窗口语义，崩溃最多丢尾部观测面，叙事与审计不丢）。
+// （收口持久）；归因/观测面（decision.prepared / decision.recorded / autonomy.silent）
+// = Shadow（落页缓存不收口——尾部窗口语义，崩溃最多丢尾部观测面，叙事与审计不丢）。
+// 类型表集中在 tier.hpp（P23 完整层的保留窗读面共用同一判定，避免两处漂移）。
 exec::WriteTier tier_of(const std::vector<events::EventEnvelope>& facts) {
     for (const auto& e : facts) {
-        if (e.type == "decision.recorded" || e.type == "autonomy.silent") {
-            return exec::WriteTier::Shadow;
-        }
+        if (is_shadow_type(e.type)) return exec::WriteTier::Shadow;
     }
     return exec::WriteTier::Durable;
 }
@@ -698,6 +712,34 @@ Result<void> SessionRuntime::quiesce() {
         pending_facts_.clear();
     }
     return {};
+}
+
+SessionRuntime::ShadowRead SessionRuntime::read_window(const uint64_t from_seq,
+                                                       const std::size_t limit) const {
+    ShadowRead out;
+    const auto win = shadow_window();
+    out.prune_before = win.prune_before(durable_head_);
+    const auto got = store_->read_range(from_seq, limit);
+    if (!got) {
+        // 读失败不编造：返回空集（调用方按错误语义处理），不臆造 trace
+        OLY_LOG_WARN(session, "session shadow_read fail sid={} code={}", id_.str(),
+                     got.error().code);
+        return out;
+    }
+    out.events.reserve(got.value().size());
+    for (const auto& e : got.value()) {
+        if (is_shadow_type(e.type) && win.pruned(e.seq, durable_head_)) {
+            ++out.pruned_shadow;
+            out.shadow_pruned = true;
+            continue;   // 出窗观测面：不返回
+        }
+        out.events.push_back(e);
+    }
+    if (out.shadow_pruned) {
+        OLY_LOG_DEBUG(session, "session shadow_pruned sid={} before={} n={}", id_.str(),
+                      out.prune_before, out.pruned_shadow);
+    }
+    return out;
 }
 
 Result<ContentId> SessionRuntime::snapshot_now() const {

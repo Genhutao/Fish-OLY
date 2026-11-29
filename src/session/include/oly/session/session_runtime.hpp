@@ -16,6 +16,7 @@
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/autonomy.hpp"
+#include "oly/session/tier.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -92,6 +93,9 @@ public:
         // 提交外送钩子（10 §5 WS 出站）：一批事实 append 成功后回调（loop 线程）。
         // 实现方须自行跨线程转发（有界队列），回调内不做阻塞 IO。
         std::function<void(const std::vector<events::EventEnvelope>&)> on_commit;
+        // P23 完整层：shadow 保留窗（docs/14 §3 M2-4；锚 = durable 前沿）。
+        // 窗口外的 shadow 观测面在读取时剪除（explain 标 shadow_pruned，不编造）。
+        uint64_t shadow_span = 4096;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -154,6 +158,22 @@ public:
     // M0 同步拍；M1 换后台协程周期/定量拍，接口不变。
     Result<ContentId> snapshot_now() const;
 
+    // ── P23 完整层：shadow 保留窗（explain / 审计读面）─────────────────
+    // 窗口 = [durable 前沿 − span, ∞)；窗口内的 shadow 观测面正常返回，
+    // 窗口外的视为已剪除：不返回、不猜测，仅置 shadow_pruned 并给出计数
+    // （"窗口外不编造"：宁可承认那段观测面已不可考，也不臆造 trace）。
+    struct ShadowRead {
+        std::vector<events::EventEnvelope> events;   // 窗口内可读事实（时间正序）
+        bool shadow_pruned = false;                  // 本段是否发生剪除（explain 标记）
+        std::size_t pruned_shadow = 0;               // 被剪除的 shadow 条数（审计计数）
+        uint64_t prune_before = 0;                   // 剪除位界（< 此值即已出窗）
+    };
+    // 读 [from_seq, …) 至多 limit 条。须在 loop 线程或停机后调用（与 store 读同一纪律）。
+    ShadowRead read_window(uint64_t from_seq, std::size_t limit) const;
+
+    uint64_t durable_head() const noexcept { return durable_head_; }   // durable 前沿
+    ShadowWindow shadow_window() const noexcept { return ShadowWindow{shadow_span_}; }
+
     // E3.1 时序后移（docs/14 §3 验收 ②）：完成镜像游标（完成回调推进），非 store 读
     uint64_t committed_seq() const noexcept { return committed_seq_; }
     std::size_t pending() const noexcept { return queue_.interactive_size() + queue_.background_size(); }
@@ -214,6 +234,8 @@ private:
     bool frozen_ = false;                // 只读冻结（pause full）
     std::unordered_set<uint64_t> recalled_;   // message.recalled 标记集
     uint64_t superseded_from_ = 0;            // 回滚水位（11 §4）
+    uint64_t shadow_span_ = 4096;             // P23 完整层：shadow 保留窗跨度
+    uint64_t durable_head_ = 0;               // P23：durable 前沿（保留窗锚点）
 };
 
 }   // namespace oly::session

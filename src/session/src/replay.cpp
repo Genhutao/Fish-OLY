@@ -4,6 +4,7 @@
 #include "oly/codec/codec.hpp"
 #include "oly/log/log.hpp"
 #include "oly/log/trace.hpp"
+#include "oly/session/tier.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -89,6 +90,9 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
         r.tick_seq.emplace_back(e.tick, e.seq);
         if (e.tick > r.ticks) r.ticks = e.tick;
         if (!e.command.is_nil()) r.command_ids.push_back(e.command);
+        // P23 完整层：durable 前沿 = 最后一条非观测面事实的位点（shadow 保留窗锚点）。
+        // 重放必须复原它，否则"窗口外已剪除"在多报/少报之间漂移。
+        if (!is_shadow_type(e.type)) r.durable_head = e.seq;
     }
 
     // 头游标锚定：必须严格续接完成游标（快照超前/落后于日志 = 锚不一致）

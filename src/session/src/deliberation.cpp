@@ -1,5 +1,7 @@
 #include "oly/session/deliberation.hpp"
 
+#include "oly/codec/codec.hpp"
+#include "oly/core/hash.hpp"
 #include "oly/gateway/async.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -189,6 +191,7 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::prepare(
     }
     const auto board = assemble_board(face.context_tokens, in);
     last_manifest_ = board.manifest;
+    record_prepared(ctx, board);   // P08：模型可见即已记录（提交网关之前，shadow 层）
 
     gateway::CompletionRequest req;
     req.priority = gateway::Priority::P2_Ambient;
@@ -200,6 +203,26 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::prepare(
     req.on_behalf_of = ctx.session != nullptr ? ctx.session->owner : domain::PrincipalId{};
     req.world_ref = face.world_ref;
     return req;
+}
+
+// ── P08：模型可见即已记录 ────────────────────────────────────────────
+void DeliberationDriver::record_prepared(const TickContext& ctx, const Assembled& board) {
+    if (!ctx.record_shadow) return;   // 未接线（测试座/自管）：行为不变
+    const auto prompt = render_prompt(board);
+    const auto digest = sha256(std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(prompt.data()), prompt.size()));
+    codec::Encoder p;
+    p.u64(ctx.tick);
+    p.content(digest.bytes);   // 板字节摘要：同 seq 重放必须同摘要
+    for (std::size_t i = 0; i < kSlotCount; ++i) {
+        p.u32(static_cast<uint32_t>(board.manifest.used[i]));
+    }
+    for (std::size_t i = 0; i < kSlotCount; ++i) {
+        p.u8(board.manifest.truncated[i] ? 1 : 0);
+    }
+    p.u32(static_cast<uint32_t>(board.manifest.total));
+    p.u32(static_cast<uint32_t>(board.manifest.budget));
+    ctx.record_shadow("decision.prepared", std::move(p).take());
 }
 
 // ── 决策后置：网关应答应用 + 状态推进 + trace + EMA ───────────────────

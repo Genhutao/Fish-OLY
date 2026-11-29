@@ -9,7 +9,9 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <utility>
@@ -27,6 +29,12 @@ struct TickContext {
     const domain::Session* session = nullptr;
     std::span<const domain::Msg> window;        // 最近窗口（供 Recent/novelty）
     std::span<const domain::Msg> new_messages;  // 上一拍以来的尾部（供 mention/topic/urgency）
+
+    // P08（M2-4 记忆目标态）：模型可见即已记录。
+    // 驱动在调用模型之前，把"即将交给模型的提示板"以 shadow 事实落盘——模型调用
+    // 失败、崩溃或被取消时，仍能回答"模型当时看到了什么"（审计/复现/回归归因）。
+    // 空 = 未接线（测试座/自管形态）：驱动跳过记录，行为不变。
+    std::function<void(std::string type, std::vector<std::byte> payload)> record_shadow;
 };
 
 struct TickOutcome {
