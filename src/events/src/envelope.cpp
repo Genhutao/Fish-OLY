@@ -28,9 +28,22 @@ std::vector<std::byte> canonical_bytes(const EventEnvelope& e) {
 
 void seal(EventEnvelope& e) { e.hash = chain_hash(e.prev_hash, canonical_bytes(e)); }
 
+void seal_with_canonical(EventEnvelope& e, std::vector<std::byte>& canonical_out) {
+    canonical_out = canonical_bytes(e);
+    e.hash = chain_hash(e.prev_hash, canonical_out);
+}
+
 std::vector<std::byte> encode_envelope(const EventEnvelope& e) {
     codec::Encoder enc;
     enc.raw(canonical_bytes(e));
+    enc.content(e.hash.bytes);
+    return std::move(enc).take();
+}
+
+std::vector<std::byte> encode_envelope(const EventEnvelope& e,
+                                       const std::span<const std::byte> canonical) {
+    codec::Encoder enc;
+    enc.raw(canonical);
     enc.content(e.hash.bytes);
     return std::move(enc).take();
 }

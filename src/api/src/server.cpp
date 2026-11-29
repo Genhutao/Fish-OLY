@@ -341,11 +341,16 @@ struct Server::Impl {
     // 事件外送（会话 loop 线程，05 §3 提交之后）：E2.2 统一可见策略 + 唯一 JSON 形态
     void publish(const events::EventEnvelope& e) {
         if (!stream_visible(e)) return;
-        const auto frame = bj::serialize(bj::value{event_to_json(e, id_str(e.stream.id))});
 
         // E3.5：按 stream 二级索引扇出——只触达该流订阅者（O(订阅者)）
+        // P3：先取目标，零订阅者直接返回——此前无条件先做 event_to_json +
+        // bj::serialize（会话 loop 线程上的分配 + 与 io 线程争用），
+        // 而绝大多数事件没有订阅者，属纯浪费。有目标才序列化一次共享 frame。
         const auto key = stream_key(e.stream.id);
-        for (auto& conn : fan_targets(key)) {
+        auto targets = fan_targets(key);
+        if (targets.empty()) return;
+        const auto frame = bj::serialize(bj::value{event_to_json(e, id_str(e.stream.id))});
+        for (auto& conn : targets) {
             bool hit = false;
             {
                 const std::scoped_lock lk(conn->mu);
@@ -680,28 +685,27 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return json_res(200, std::move(out));
         }
 
-        // GET /v1/sessions/{id}（created 事实 → 元数据）
+        // GET /v1/sessions/{id}（会话元数据）
+        // R1：此前从段存储 replay 创世事件取 canon/members、从末条取 head_seq——
+        // open() 的 scan_existing 全链解码一遍 + read_range 再解码一遍，一次读
+        // 两次全链 O(历史长度)。registry.Session 是领域状态唯一持有者：
+        // canon/members/head_seq 均实时维护（emit_fact 里 head_seq++），直接 O(1) 读。
+        // 语义更优：返回当前态（canon.switched / 成员变更后的真实状态），
+        // 而非创建时快照；owner 为创建者（当前无转让命令，与 created.actor 同源）。
         if (req.method() == http::verb::get && seg.size() == 3) {
-            const auto replay = impl.replay(*sid, 0, kReplayLimit);
-            if (!replay || replay->empty() || replay->front().type != "session.created") {
-                return err_res(404, "not_found", "session stream empty");
-            }
-            const auto& created = replay->front();
-            codec::Decoder d(created.payload_bin);
-            const auto canon = d.text();
-            const auto count = d.u32();
+            const auto* sess = impl.owner->registry().session(*sid);
+            if (sess == nullptr) return err_res(404, "not_found", "session not found");
             bj::array members;
-            for (uint32_t i = 0; i < count && d.ok(); ++i) {
-                const auto m = d.ulid();
-                const auto role = d.u8();
-                bj::object mm{{"principal_id", id_str(m)}, {"role", role}};
-                members.emplace_back(std::move(mm));
+            members.reserve(sess->members.size());
+            for (const auto& m : sess->members) {
+                members.emplace_back(bj::object{{"principal_id", id_str(m.principal.bytes())},
+                                                {"role", static_cast<uint64_t>(m.role)}});
             }
             bj::object out{{"session_id", sid->str()},
-                           {"owner", id_str(created.actor.bytes())},
-                           {"canon", canon},
+                           {"owner", id_str(sess->owner.bytes())},
+                           {"canon", sess->canon},
                            {"members", std::move(members)},
-                           {"head_seq", replay->back().seq + 1}};
+                           {"head_seq", sess->head_seq}};
             return json_res(200, std::move(out));
         }
 

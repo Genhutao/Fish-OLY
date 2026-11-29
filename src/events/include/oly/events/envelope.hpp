@@ -50,8 +50,15 @@ std::vector<std::byte> canonical_bytes(const EventEnvelope& e);
 // 计算 hash（写路径在插入前调用——05 §6：链在写入前算好）。
 void seal(EventEnvelope& e);
 
+// R11：seal + encode 合并路径——二者对同一 canonical 编码，分开调用会算两遍。
+// seal_with_canonical 计算 hash 并把 canonical 输出复用；encode_envelope 重载
+// 直接用该 canonical，不再重算。仅用于 seal→encode 紧邻的批量写路径。
+void seal_with_canonical(EventEnvelope& e, std::vector<std::byte>& canonical_out);
+
 // 段文件记录形态：canonical + hash。
 std::vector<std::byte> encode_envelope(const EventEnvelope& e);
+std::vector<std::byte> encode_envelope(const EventEnvelope& e,
+                                       std::span<const std::byte> canonical);
 
 // 解码并校验本事件哈希（跨事件链校验由读端持有 prev 进行）。
 Result<EventEnvelope> decode_envelope(std::span<const std::byte> wire);

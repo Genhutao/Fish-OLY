@@ -14,10 +14,10 @@
 
 | 维度 | 结论 | 严重度 |
 |---|---|---|
-| 冗余数据源 | 身份主表双源、配置权重四份镜像、presence 五份、canon 四种形态；会话元数据快路径缺失 | 高 |
-| 冗余格式 | 单事件规范编码 4–5 次；三种 64 位键字节序相反；快照 upcaster 是必要冗余 | 高 |
-| 热路径阻塞 | 网关同步 provider 已改造；但 API io 线程仍同步扫段、ERROR 日志同步旁路、writer 组提交固定 2ms | 高 |
-| 锁死上限 | 会话迁移未实现（SessionRouter 生产零引用）、网关域水平扩展是假的、Envelope 不可热调 | 高 |
+| 冗余数据源 | 身份主表双源、配置权重四份镜像、presence 五份、canon 四种形态；**会话元数据快路径已修（R1，O(1) 读 registry）** | 中 |
+| 冗余格式 | **单事件规范编码已合并为一次（R11）**；三种 64 位键字节序相反；快照 upcaster 是必要冗余 | 中 |
+| 热路径阻塞 | 网关同步 provider 已改造、publish 零订阅者跳过序列化（P3）；API io 线程仍同步扫段（R5/P5 部分）、ERROR 日志同步旁路、writer 组提交固定 2ms | 中 |
+| 锁死上限 | 会话迁移未实现（SessionRouter 生产零引用）、网关域水平扩展是假的、Envelope 不可热调；**入口 loop/io 数已 env 参数化** | 高 |
 | 包袱代码 | 源码 TODO 已清零；多数新模块生产消费者为零；14 号文档大量条目已过期 | 高 |
 | 文档体系 | 14 号文档混杂计划/审计/设计修订；5 份专题文档缺失仍有效的语义修订 | 高 |
 
@@ -328,6 +328,17 @@
 4. **P1 上限参数化**：BYOM 三个常量、网关 kMaxInflight、凭据池分片；
 5. **P2 文档**：拆散 14 号文档，把 §4.1 融入专题文档；
 6. **P2 接线**：按 5.1 清单逐模块接线或归档。
+
+### 6.1 第二批改造完成记录
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| R1 会话元数据 O(链长) 读 | `GET /sessions/{id}` 改读 `registry.Session`（唯一持有者，`head_seq` 在 `emit_fact` 实时递增），O(1) 零读盘；返回当前态（canon 切换/成员变更后真实状态）比创建时快照更优；同时消除 created 事件与 registry 的冗余 | 全量绿 |
+| P3 publish 零订阅者序列化 | 先取扇出目标，空则直接返回——此前无条件 `event_to_json` + `bj::serialize`（会话 loop 线程分配、与 io 争用），绝大多数事件无订阅者 | 全量绿 |
+| R11 事件规范编码单次化 | `seal_with_canonical` + `encode_envelope(e, canonical)` 重载，store 批量写每条只算一次 canonical（此前 seal 与 encode 各算一遍） | 哈希链 golden 全绿、逐字节兼容 |
+| S2 in_flight 超时回收 | **无需改造，原判过期**：`run_ready_completions()`（`session_runtime.cpp:1255/1356`）已在每拍 drain 入口轮询 `slot->done`（writer 置位），notify 的 post 丢失也能收束 | 取证确认 |
+| 入口 loop/io 参数化 | `OLY_SESSION_LOOPS` / `OLY_API_IO_THREADS` / `OLY_TICK_MS` 环境注入（带范围校验），默认仍 2/2/100ms | 编译绿 |
+| BYOM 上限参数化 | 主要项已参数化：`Broker(slots=kMailboxSlots)` 构造可配；`kOutboxCapacity`/`kMaxReplyBytes` 是防御性上界，保留编译期常量 | 取证确认 |
 
 ## 7. 改造项清单（按优先级）
 

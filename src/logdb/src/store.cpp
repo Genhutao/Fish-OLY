@@ -327,8 +327,11 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
     for (auto& env : batch) {
         env.seq = seq++;
         env.prev_hash = prev_hash_;
-        seal(env);
-        const auto wire = encode_envelope(env);
+        // R11：此前 seal() 与 encode_envelope() 各算一遍相同 canonical——
+        // 批量写每条省一次全字段编码（hash 链语义不变）。
+        std::vector<std::byte> canonical;
+        events::seal_with_canonical(env, canonical);
+        const auto wire = encode_envelope(env, canonical);
         recs.u32(static_cast<uint32_t>(wire.size()));
         recs.raw(wire);
         prev_hash_ = env.hash;

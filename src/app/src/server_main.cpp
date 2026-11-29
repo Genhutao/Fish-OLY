@@ -30,6 +30,19 @@ log::Level level_from_env() {
     return log::Level::Info;
 }
 
+// 部署期容量从环境注入（P1 上限参数化）：入口不再写死 loop/io 数。
+// 返回 default 当变量缺失/非法/越界；上界防御防止误配拉起海量线程。
+std::size_t size_from_env(const char* name, const std::size_t def,
+                          const std::size_t lo, const std::size_t hi) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return def;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    if (end == v || *end != '\0') return def;
+    if (n < lo || n > hi) return def;
+    return static_cast<std::size_t>(n);
+}
+
 }   // namespace
 
 int main(const int argc, char** argv) {
@@ -43,9 +56,10 @@ int main(const int argc, char** argv) {
     cfg.port = port;
     cfg.store_root = root_dir / "seg";
     cfg.snapshot_root = root_dir / "snap";
-    cfg.session_loops = 2;
-    cfg.api_io_threads = 2;
-    cfg.tick_period_ms = 100;
+    // 部署期定容（docs/16 L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
+    cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
+    cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
+    cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
 
     auto srv = oly::api::Server::create(cfg);
     if (!srv.has_value()) {
