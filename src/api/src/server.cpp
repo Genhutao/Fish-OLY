@@ -12,10 +12,12 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -256,8 +258,63 @@ struct Server::Impl {
     session::Host* host() noexcept { return owner->host_.has_value() ? &*owner->host_ : nullptr; }
     const ServerConfig& cfg() const noexcept { return owner->cfg_; }
 
-    std::mutex mu;   // conns 快照
-    std::vector<std::shared_ptr<WsConn>> conns;
+    // E3.4/E3.5 扇出（docs/14 §2）：stream → 连接集二级索引——publish/signal 只触达
+    // 订阅者（O(订阅者)），不再每次事件广播全连接（原 O(全部连接) + 逐连接加锁）。
+    // 值用 weak_ptr：连接生命周期由 run_ws 协程帧持有，此处只做索引不做保活。
+    std::mutex fan_mu;
+    std::unordered_map<uint64_t, std::vector<std::weak_ptr<WsConn>>> fan;
+
+    static uint64_t stream_key(const std::array<std::byte, 16>& id) {
+        return domain::ulid_key(domain::SessionId::from_bytes(id));
+    }
+
+    // 登记（订阅成功）：同连接同流去重，顺手清理已失效弱引用
+    void fan_attach(const uint64_t key, const std::shared_ptr<WsConn>& c) {
+        const std::scoped_lock lk(fan_mu);
+        auto& v = fan[key];
+        std::erase_if(v, [](const std::weak_ptr<WsConn>& w) { return w.expired(); });
+        const bool already = std::any_of(v.begin(), v.end(), [&](const std::weak_ptr<WsConn>& w) {
+            const auto p = w.lock();
+            return p != nullptr && p.get() == c.get();
+        });
+        if (!already) v.push_back(c);
+    }
+
+    void fan_detach(const uint64_t key, const std::shared_ptr<WsConn>& c) {
+        const std::scoped_lock lk(fan_mu);
+        const auto it = fan.find(key);
+        if (it == fan.end()) return;
+        std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+            const auto p = w.lock();
+            return p == nullptr || p.get() == c.get();
+        });
+        if (it->second.empty()) fan.erase(it);
+    }
+
+    // 连接关闭：从所有流的索引中摘除（并清掉已失效项）
+    void fan_detach_all(const std::shared_ptr<WsConn>& c) {
+        const std::scoped_lock lk(fan_mu);
+        for (auto it = fan.begin(); it != fan.end();) {
+            std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+                const auto p = w.lock();
+                return p == nullptr || p.get() == c.get();
+            });
+            it = it->second.empty() ? fan.erase(it) : std::next(it);
+        }
+    }
+
+    // 扇出目标快照（锁外投递，避免持锁做序列化/IO 排布）
+    std::vector<std::shared_ptr<WsConn>> fan_targets(const uint64_t key) {
+        std::vector<std::shared_ptr<WsConn>> out;
+        const std::scoped_lock lk(fan_mu);
+        const auto it = fan.find(key);
+        if (it == fan.end()) return out;
+        out.reserve(it->second.size());
+        for (const auto& w : it->second) {
+            if (auto p = w.lock()) out.push_back(std::move(p));
+        }
+        return out;
+    }
     mutable std::mutex acl_mu;
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> acl;
     // 命令状态索引 + 幂等键（E2.3：api io 线独占——record 经 net::post 入本线）
@@ -280,12 +337,9 @@ struct Server::Impl {
         if (!stream_visible(e)) return;
         const auto frame = bj::serialize(bj::value{event_to_json(e, id_str(e.stream.id))});
 
-        std::vector<std::shared_ptr<WsConn>> snapshot;
-        {
-            const std::scoped_lock lk(mu);
-            snapshot = conns;
-        }
-        for (auto& conn : snapshot) {
+        // E3.5：按 stream 二级索引扇出——只触达该流订阅者（O(订阅者)）
+        const auto key = stream_key(e.stream.id);
+        for (auto& conn : fan_targets(key)) {
             bool hit = false;
             {
                 const std::scoped_lock lk(conn->mu);
@@ -626,12 +680,6 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
 // ── WS 协议（10 §5）─────────────────────────────────────────────────
 
 awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
-    // 注册进连接表
-    {
-        const std::scoped_lock lk(impl.mu);
-        impl.conns.push_back(conn);
-    }
-
     for (;;) {
         boost::system::error_code ec;
         co_await conn->ws.async_read(conn->buf, net::redirect_error(use_awaitable, ec));
@@ -715,19 +763,31 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                                 {"from_seq", since + 1},
                                 {"to_seq", last}};
                 conn->post_text(bj::serialize(bj::value{std::move(sync)}));
-                const std::scoped_lock lk(conn->mu);
-                auto& sub = conn->subs.emplace_back();
-                sub.sid = sid->bytes();
-                sub.next_seq = last + 1;
+                {
+                    const std::scoped_lock lk(conn->mu);
+                    auto& sub = conn->subs.emplace_back();
+                    sub.sid = sid->bytes();
+                    sub.next_seq = last + 1;
+                }
+                impl.fan_attach(Server::Impl::stream_key(sid->bytes()), conn);   // E3.5
             }
         } else if (op == "unsubscribe" && msg.contains("streams")) {
-            const std::scoped_lock lk(conn->mu);
+            {
+                const std::scoped_lock lk(conn->mu);
+                for (const auto& s : msg["streams"].as_array()) {
+                    const auto str = bj::value_to<std::string>(s);
+                    if (!str.starts_with("session:")) continue;
+                    const auto sid = SessionId::from_string(str.substr(8));
+                    if (!sid.has_value()) continue;
+                    std::erase_if(conn->subs,
+                                  [&](const Sub& sub) { return sub.sid == sid->bytes(); });
+                }
+            }
             for (const auto& s : msg["streams"].as_array()) {
                 const auto str = bj::value_to<std::string>(s);
                 if (!str.starts_with("session:")) continue;
                 const auto sid = SessionId::from_string(str.substr(8));
-                if (!sid.has_value()) continue;
-                std::erase_if(conn->subs, [&](const Sub& sub) { return sub.sid == sid->bytes(); });
+                if (sid.has_value()) impl.fan_detach(Server::Impl::stream_key(sid->bytes()), conn);
             }
         } else if (op == "signal" && msg.contains("stream")) {
             // 瞬态信令（01 §4.1）：零持久化、不占 seq、不重放
@@ -737,20 +797,18 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                                                        : std::string{"typing"}}};
             if (msg.contains("payload")) f["payload"] = msg["payload"];
             const auto frame = bj::serialize(bj::value{std::move(f)});
-            std::vector<std::shared_ptr<WsConn>> snapshot;
-            {
-                const std::scoped_lock lk(impl.mu);
-                snapshot = impl.conns;
-            }
-            for (auto& other : snapshot) {
+            // E3.5：瞬态信令同样按 stream 索引投递（仅该流订阅者，O(订阅者)）
+            const auto stream_str = bj::value_to<std::string>(msg["stream"]);
+            if (!stream_str.starts_with("session:")) continue;
+            const auto sig_sid = SessionId::from_string(stream_str.substr(8));
+            if (!sig_sid.has_value()) continue;
+            for (auto& other : impl.fan_targets(Server::Impl::stream_key(sig_sid->bytes()))) {
                 if (other.get() == conn.get()) continue;
                 bool hit = false;
                 {
                     const std::scoped_lock lk(other->mu);
                     for (const auto& sub : other->subs) {
-                        if (msg.contains("stream") &&
-                            bj::value_to<std::string>(msg["stream"]) ==
-                                "session:" + id_str(sub.sid)) {
+                        if (sub.sid == sig_sid->bytes()) {
                             hit = true;
                             break;
                         }
@@ -765,10 +823,8 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
         }
     }
 
-    const std::scoped_lock lk(impl.mu);
-    std::erase_if(impl.conns, [&](const auto& c) { return c.get() == conn.get(); });
+    impl.fan_detach_all(conn);   // E3.5：从所有流的扇出索引摘除
 }
-
 awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
     beast::flat_buffer buf;
     for (;;) {

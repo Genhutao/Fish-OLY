@@ -498,3 +498,120 @@ TEST_CASE("F1：>255 帧历史流订阅不断连", "[golden][api][f1]") {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+// ── E3.5 扇出（docs/14 §2）：stream → 连接集二级索引 ────────────────────
+// 原实现每条事件广播全部连接（O(全部)）并逐连接加锁；现按 stream 索引只触达
+// 订阅者（O(订阅者)）。本用例锁定语义面：跨流不串扰、退订即失效。
+TEST_CASE("E3.5 扇出：按流索引投递（订阅隔离 + 退订生效）", "[golden][api][fanout]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-fanout-" + UlidFactory{}.next().str());
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 10;
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5JA0");
+    const auto mate = pid_of("01ARZ3NDEKTSV4RRFFQ69G5JB1");
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal m;
+        m.id = mate;
+        m.kind = domain::PrincipalKind::Persona;
+        m.owner = root;
+        REQUIRE(s.registry().add_principal(m).has_value());
+        REQUIRE(s.registry()
+                    .add_persona(mate, root, domain::CardBody{"苍月千鹤", "锚", ""})
+                    .has_value());
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{m}));
+        s.identity_shard().drain_once();
+    }
+    auto& host = s.bootstrap_host();
+    const auto s1 = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    const auto s2 = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    for (const auto sid : {s1, s2}) {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "月下庭院。";
+        sess.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        sess.members.push_back(domain::Member{mate, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        REQUIRE(host.create_session(sid, 0).has_value());
+        s.allow(sid, root);
+    }
+    s.auth().register_token("tok-root", root);
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const auto subscribe = [](WsClient& c, const SessionId& sid) {
+        c.send(bj::serialize(bj::value{bj::object{
+            {"op", "subscribe"},
+            {"streams", bj::array{"session:" + sid.str()}},
+            {"since", bj::object{{"session:" + sid.str(), 0}}},
+        }}));
+    };
+    const auto drain_sync = [](WsClient& c) {
+        for (int i = 0; i < 60; ++i) {
+            const auto f = c.read_frame(2000);
+            if (f.empty()) return false;
+            if (f.find("\"sync\"") != std::string::npos) return true;
+        }
+        return false;
+    };
+    const auto saw_text = [](WsClient& c, const std::string& want) {
+        for (int i = 0; i < 40; ++i) {
+            const auto f = c.read_frame(500);
+            if (f.empty()) continue;
+            if (f.find(want) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    WsClient c1, c2, c3;
+    c1.connect(*port, "tok-root");
+    c2.connect(*port, "tok-root");
+    c3.connect(*port, "tok-root");
+    subscribe(c1, s1);
+    subscribe(c2, s1);
+    subscribe(c3, s2);   // 只订阅 S2
+    REQUIRE(drain_sync(c1));
+    REQUIRE(drain_sync(c2));
+    REQUIRE(drain_sync(c3));
+
+    UlidFactory cmds;
+    const auto post_to = [&](const SessionId& sid, const std::string& text) {
+        session::Command c;
+        c.id = CommandId::from_bytes(cmds.next().bytes());
+        c.actor = root;
+        c.action = session::CmdAction::SendMessage;
+        c.text = text;
+        REQUIRE(host.post(sid, std::move(c)));
+    };
+
+    // ① S1 发言：S1 的两个订阅者收到，S2 的订阅者不得收到（跨流不串扰）
+    post_to(s1, "扇出-A-1");
+    REQUIRE(saw_text(c1, "扇出-A-1"));
+    REQUIRE(saw_text(c2, "扇出-A-1"));
+    REQUIRE(c3.read_frame(400).empty());
+
+    // ② c2 退订 S1：同一事件不再触达 c2
+    c2.send(bj::serialize(bj::value{bj::object{
+        {"op", "unsubscribe"},
+        {"streams", bj::array{"session:" + s1.str()}},
+    }}));
+    post_to(s1, "扇出-A-2");
+    REQUIRE(saw_text(c1, "扇出-A-2"));
+    REQUIRE(c2.read_frame(400).empty());
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
