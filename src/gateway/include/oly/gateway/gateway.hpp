@@ -10,6 +10,7 @@
 #include "oly/core/hash.hpp"
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
+#include "oly/gateway/credential_pool.hpp"
 #include "oly/quota/quota.hpp"
 
 #include <array>
@@ -79,6 +80,13 @@ struct Completion {
     std::string provider;
     uint32_t tokens_in = 0;
     uint32_t tokens_out = 0;
+    // P19 五态（docs/14 §3 M2-5）：错误分桶 + 精确二级类型。
+    // 成功也记 field（class=Success, type="ok"），让"五态之和 = 完成数"恒成立。
+    ErrorClass error_class = ErrorClass::Success;
+    std::string error_type;
+    // P09：本条完成经历了几次换号（0 = 一次成功/失败，未换）
+    uint32_t switch_count = 0;
+    uint64_t credential_id = 0;   // 实际服务的凭据（cost.recorded 归因；0 = 未用池）
 };
 
 // 供应商适配器（07 §1）。M0–M1：同步 complete，网关在其调用线程驱动；
@@ -107,6 +115,10 @@ public:
 
     // P07：测试座显式声明能力档位（默认全 Unavailable = 不支持）
     void set_caps(const ProviderCaps c) noexcept { caps_ = c; }
+    // P09/P19：自定义失败文本（重试矩阵与五态分桶的注入点）。空 = 默认 "fake:failed#N"
+    void set_error_text(std::string text) { error_text_ = std::move(text); }
+    // 前 n 次调用失败、之后成功（同号重试/换号重试的演练形态）
+    void set_fail_first(const uint64_t n) noexcept { fail_first_n_ = n; }
 
     uint64_t calls() const noexcept { return calls_; }
 
@@ -116,6 +128,8 @@ private:
     uint64_t calls_ = 0;
     std::size_t next_ = 0;
     ProviderCaps caps_{};
+    std::string error_text_;
+    uint64_t fail_first_n_ = 0;
 };
 
 // 熔断器参数（07 §5）：滑窗失败率超阈 → 熔断；冷却期满 → 半开放一件探测。
@@ -167,9 +181,20 @@ public:
         uint64_t capability_full = 0;      // 所声明能力全 Full → 原样送
         uint64_t capability_partial = 0;   // 至少一项 Partial → 降级形态受理
         uint64_t capability_denied = 0;    // 任一所需能力 Unavailable → fail-closed 拒
+        // P19 五态（成功 + 四类失败 + 其他；按完成件计，和 = completed + failed）：
+        std::array<uint64_t, kErrorClassCount> error_class{};
+        // P09 凭据池：
+        uint64_t credential_acquired = 0;    // 成功选号次数
+        uint64_t credential_exhausted = 0;   // 全池冷却 → 拒（P0/P1）或丢（P2/P3）
+        uint64_t retried = 0;                // 进入重试的次数
+        uint64_t switched = 0;               // 实际换号次数
+        uint64_t cooldown_applied = 0;       // 失败号被打入冷却的次数
     };
 
-    explicit Gateway(LLMProvider& provider, Caps caps = {}, quota::Ledger* ledger = nullptr);
+    // pool = 凭据池（空 = 单适配器形态，既有行为逐位不变）。
+    // 池存在时：受理会选号（acquire），pump 失败按 P09 矩阵决定换号/冷却/重试。
+    explicit Gateway(LLMProvider& provider, Caps caps = {}, quota::Ledger* ledger = nullptr,
+                     CredentialPool* pool = nullptr);
 
     // 受理：返回 request_ref；0 = 未受理（车道满 / 配额耗尽 / 熔断丢弃）。
     // now_ms：配额桶与熔断冷却的时钟（调用方注入，确定性）。
@@ -222,14 +247,21 @@ private:
         CompletionRequest req;
         double estimate = 0.0;   // 预留量（结算/释放基准）
         bool probe = false;      // 半开探测件
+        // P09：本件占用的凭据下标（无池 = nullopt；有池时受理即占 in_flight，
+        // 完成/换号/到期都必须 release，否则池被永久占位）
+        std::optional<std::size_t> cred;
     };
 
     std::size_t queued() const noexcept;
     void record_outcome(bool ok, uint64_t now_ms);
     bool admit_by_breaker(uint64_t now_ms, bool& probe);
+    // P09：选号（无池 = nullopt 且不改语义）；空表/全冷却 → 让调用方按 exhausted 拒
+    std::optional<std::size_t> acquire_credential(uint64_t now_ms);
+    LLMProvider& provider_of(const std::optional<std::size_t>& cred) noexcept;
 
     LLMProvider& provider_;
     quota::Ledger* ledger_;
+    CredentialPool* pool_ = nullptr;   // P09（空 = 单适配器形态）
     ProviderCaps provider_caps_{};   // P07：构造时取自 provider.caps()（能力是静态事实）
     // P11：车道/熔断参数走不可变编译快照（写侧换手、读侧无锁），不再是裸字段
     std::atomic<std::shared_ptr<const CompiledConfig>> config_;

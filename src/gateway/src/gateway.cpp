@@ -51,9 +51,9 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
     c.request_ref = req.trace;   // M0：以 trace 回带，网关 pump 会覆写为真 ref
     c.tokens_in = rough_tokens(req.prompt);
     const auto n = calls_++;
-    if (n >= fail_from_) {
+    if (n < fail_first_n_ || n >= fail_from_) {
         c.ok = false;
-        c.error = "fake:failed#" + std::to_string(n);
+        c.error = error_text_.empty() ? "fake:failed#" + std::to_string(n) : error_text_;
         return c;
     }
     if (next_ < scripted_.size()) {
@@ -72,8 +72,9 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
     return c;
 }
 
-Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger)
-    : provider_(provider), ledger_(ledger), provider_caps_(provider.caps()) {
+Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger,
+                 CredentialPool* pool)
+    : provider_(provider), ledger_(ledger), pool_(pool), provider_caps_(provider.caps()) {
     // P11：构造期把 Caps 编译成不可变快照（后续 apply_compiled 可换手）
     auto compiled = std::make_shared<CompiledConfig>();
     compiled->lane_depth = caps.lane_depth;
@@ -171,6 +172,19 @@ void Gateway::record_outcome(const bool ok, const uint64_t now_ms) {
     }
 }
 
+std::optional<std::size_t> Gateway::acquire_credential(const uint64_t now_ms) {
+    if (pool_ == nullptr) return std::nullopt;
+    return pool_->acquire(now_ms);
+}
+
+LLMProvider& Gateway::provider_of(const std::optional<std::size_t>& cred) noexcept {
+    if (pool_ == nullptr || !cred.has_value()) return provider_;
+    const auto creds = pool_->credentials();
+    if (creds == nullptr || *cred >= creds->size()) return provider_;
+    auto* p = (*creds)[*cred].provider;
+    return p != nullptr ? *p : provider_;
+}
+
 uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     PublishOnExit guard{*this};   // 含拒绝/丢弃：计数变化也须可见
 
@@ -233,6 +247,26 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
         }
     }
 
+    // ── P09 选号（凭据池）───────────────────────────────────────────
+    // 先于配额：拿不到号就不该占配额（否则配额被"发不出去的请求"扣住）。
+    // 池内全冷却 = 暂时无可用上游：按车道语义拒绝/丢弃，并计数（不静默）。
+    std::optional<std::size_t> cred;
+    if (pool_ != nullptr) {
+        cred = acquire_credential(now_ms);
+        if (!cred.has_value()) {
+            ++c_.credential_exhausted;
+            if (lane <= 1) {
+                ++c_.rejected_hi;
+            } else {
+                (lane == 2 ? c_.dropped_p2 : c_.dropped_p3) += 1;
+            }
+            OLY_LOG_WARN_RATE(15, 4, gateway, "gw deny kind=pool_exhausted lane={} total={}", lane,
+                              c_.credential_exhausted);
+            return 0;
+        }
+        ++c_.credential_acquired;
+    }
+
     // ── 配额硬墙（09 §3.2 预留-结算；09 §5 差异化耗尽语义）─────────
     double estimate = 0.0;
     if (ledger_ != nullptr &&
@@ -241,6 +275,7 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
         const auto v = ledger_->reserve(now_ms, req.on_behalf_of.key(), req.world_ref.key(),
                                         estimate);
         if (v.code != quota::Verdict::Code::Ok) {
+            if (pool_ != nullptr && cred.has_value()) pool_->release(*cred);   // 不占号
             if (lane <= 1) {
                 ++c_.quota_rejected;   // P0 硬失败（quota_exhausted 结构化错误原料）
             } else {
@@ -254,7 +289,7 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     }
 
     const auto ref = next_ref_++;
-    lanes_[lane].push_back(Entry{ref, std::move(req), estimate, probe});
+    lanes_[lane].push_back(Entry{ref, std::move(req), estimate, probe, cred});
     ++c_.submitted;
     OLY_LOG_DEBUG(gateway, "gw admit lane={} probe={} ref={} queued={}", lane, probe, ref,
                   queued());
@@ -274,6 +309,7 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
         if (entry.req.deadline_ms != 0 && now_ms >= entry.req.deadline_ms) {
             // 到期回收：失败应答，预留随 deadline 释放（无悬挂占用，07 §3）
             ++c_.expired;
+            if (pool_ != nullptr && entry.cred.has_value()) pool_->release(*entry.cred);
             if (ledger_ != nullptr && entry.estimate > 0.0) {
                 ledger_->release(entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
                                  entry.estimate);
@@ -283,23 +319,99 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
             if (entry.probe) record_outcome(false, now_ms);
             c.ok = false;
             c.error = "gateway:deadline";
+            c.error_class = ErrorClass::Other;
+            c.error_type = "deadline";
             return c;
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        c = provider_.complete(entry.req);
-        const auto call_us = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t0)
-                .count());
-        c.request_ref = entry.ref;
-        c.provider = provider_.name();
+
+        // ── P09 调用 + 换号重试 ─────────────────────────────────────
+        // 矩阵决定"换号/刷新/截断/放弃"；已推流形态一律不换（本形态无流式，
+        // streamed 恒 false；流式接入后由适配器回带 wrote_any）。
+        // 上限 kMaxSwitch：重试与换号都是放大故障的手段，必须封顶。
+        constexpr uint32_t kMaxSwitch = 2;
+        uint32_t switches = 0;
+        uint64_t call_us = 0;
+        for (;;) {
+            auto& target = provider_of(entry.cred);
+            const auto t0 = std::chrono::steady_clock::now();
+            c = target.complete(entry.req);
+            call_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
+            c.request_ref = entry.ref;
+            c.provider = target.name();
+            if (entry.cred.has_value() && pool_ != nullptr) {
+                const auto creds = pool_->credentials();
+                if (creds != nullptr && *entry.cred < creds->size()) {
+                    c.credential_id = (*creds)[*entry.cred].id;
+                }
+            }
+            if (c.ok) break;
+
+            const auto info = classify_error(c.error);
+            const auto decision = decide_retry(info, /*streamed=*/false);
+            const bool have_cred = pool_ != nullptr && entry.cred.has_value();
+            if (have_cred && decision.cooldown_ms > 0) {
+                pool_->cool_down(*entry.cred, now_ms, info.cls);
+                ++c_.cooldown_applied;
+            }
+            if (!decision.retry || switches >= kMaxSwitch) break;
+
+            // 释放旧占位（重试要么换新号，要么原号重新占位）
+            if (have_cred) pool_->release(*entry.cred);
+
+            if (decision.switch_key) {
+                if (!have_cred) break;   // 无池形态没有号可换
+                pool_->note_switch(*entry.cred);
+                ++c_.switched;
+                auto next = pool_->acquire(now_ms);
+                if (!next.has_value()) {
+                    entry.cred.reset();   // 全池冷却：保留失败结果，不再重试
+                    break;
+                }
+                entry.cred = next;
+            } else {
+                if (decision.truncate) {
+                    // 同号截断：上下文过长换号无济于事（模型窗口一样大）
+                    std::size_t half = entry.req.prompt.size() / 2;
+                    while (half > 0 &&
+                           (static_cast<unsigned char>(entry.req.prompt[half]) & 0xC0) == 0x80) {
+                        --half;   // UTF-8 边界回退，不劈字
+                    }
+                    entry.req.prompt.resize(half);
+                }
+                // refresh_token / 同号重试：原号重新占位（不重新选号）
+                if (have_cred) pool_->hold(*entry.cred);
+            }
+            ++switches;
+            ++c_.retried;
+            OLY_LOG_WARN(gateway, "gw retry ref={} cls={} type={} switch={} try={}", entry.ref,
+                         error_class_name(info.cls), info.type, decision.switch_key, switches);
+        }
+        c.switch_count = switches;
+
+        // 五态归档（成功也记：五态之和 = completed + failed）
+        if (c.ok) {
+            c.error_class = ErrorClass::Success;
+            c.error_type = "ok";
+        } else {
+            const auto info = classify_error(c.error);
+            c.error_class = info.cls;
+            c.error_type = info.type;
+        }
+        ++c_.error_class[static_cast<std::size_t>(c.error_class)];
+
+        if (pool_ != nullptr && entry.cred.has_value()) pool_->release(*entry.cred);
+
         if (c.ok) {
             ++c_.completed;
             c_.tokens_in_total += c.tokens_in;
             c_.tokens_out_total += c.tokens_out;
         } else {
             ++c_.failed;
-            OLY_LOG_WARN(gateway, "gw fail ref={} error={} us={}", entry.ref, c.error, call_us);
+            OLY_LOG_WARN(gateway, "gw fail ref={} error={} cls={} us={} switch={}", entry.ref,
+                         c.error, error_class_name(c.error_class), call_us, c.switch_count);
         }
         OLY_LOG_DEBUG(gateway, "gw pump ref={} ok={} tin={} tout={} us={}", entry.ref, c.ok,
                       c.tokens_in, c.tokens_out, call_us);

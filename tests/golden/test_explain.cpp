@@ -145,6 +145,10 @@ TEST_CASE("行动解释 e2e：decision.recorded ↔ DecisionTrace 同源归因",
         const auto att = static_cast<float>(d.u32()) / 10000.0f;
         const auto tau = static_cast<float>(d.u32()) / 10000.0f;
         const auto cid = d.content();
+        // P19：五态 + err_type + 换号次数（explain 展开到"为什么失败/换了几个号"）
+        const auto err_cls = d.u8();
+        const auto err_type = d.text();
+        const auto switches = d.u32();
         REQUIRE(d.ok());
 
         REQUIRE(actor == pid_of(kAlice).bytes());
@@ -156,6 +160,9 @@ TEST_CASE("行动解释 e2e：decision.recorded ↔ DecisionTrace 同源归因",
         REQUIRE(t.attention == Catch::Approx(att).margin(0.0001f));   // 同源
         REQUIRE(t.tau == Catch::Approx(tau).margin(0.0001f));
         REQUIRE(t.config_id == ContentId::from_bytes(cid));           // 生效配置归因
+        REQUIRE(err_cls == static_cast<uint8_t>(t.error_class));      // 五态同源
+        REQUIRE(err_type == t.error_type);
+        REQUIRE(switches == t.switch_count);
     }
 
     // 特征表 / 提示板清单 / 引用记忆溯源（11 §5 全量可展开）

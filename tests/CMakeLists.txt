@@ -17,6 +17,7 @@ add_executable(oly_tests
     unit/test_scoring.cpp
     unit/test_prompt_board.cpp
     unit/test_gateway.cpp
+    unit/test_credential_pool.cpp
     unit/test_identity_shard.cpp
     unit/test_memory_store.cpp
     unit/test_memory_temporal.cpp

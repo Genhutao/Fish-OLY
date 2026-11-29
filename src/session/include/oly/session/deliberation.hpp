@@ -57,6 +57,10 @@ struct DecisionTrace {
     BoardManifest manifest{};                  // board_manifest（06 §3.0 可解释性）
     std::vector<uint64_t> cited_seqs;          // 引用记忆的溯源 seq（02 §5.3 provenance）
     ContentId config_id{};                     // 生效配置（08 §1）
+    // P19：网关五态 + 精确 err_type + 换号次数（explain 展开到"这次为什么失败/换了几个号"）
+    gateway::ErrorClass error_class = gateway::ErrorClass::Success;
+    std::string error_type;
+    uint32_t switch_count = 0;
 };
 
 class DeliberationDriver final : public AutonomyDriver {

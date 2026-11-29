@@ -243,6 +243,18 @@ void DeliberationDriver::finish(const TickContext& ctx, const DeliberationConfig
     } else if (gateway_engaged && !oc.cancelled) {
         oc = degrade(face);   // 网关失败/拒绝 → 阶梯（取消/未 engaged 不伪造降级）
     }
+    // P19：五态归因先落到 outcome（degrade 会重置 oc，所以必须在降级之后填）——
+    // 失败原因与"换了几个号"是 explain 的原料，不是日志专用信息。
+    if (rep.has_value()) {
+        oc.error_class = rep->error_class;
+        oc.error_type = rep->error_type;
+        oc.switch_count = rep->switch_count;
+    } else if (gateway_engaged && !oc.cancelled) {
+        // 受理即被拒（配额/池冷却/车道满）：没有适配器结果，但"为什么没走通"必须明确，
+        // 否则 explain 会把拒绝显示成沉默。
+        oc.error_class = gateway::ErrorClass::Other;
+        oc.error_type = "gateway_rejected";
+    }
     if (oc.speak || oc.silence_noted || oc.cancelled) {
         DecisionTrace t;
         t.tick = ctx.tick;
@@ -261,6 +273,9 @@ void DeliberationDriver::finish(const TickContext& ctx, const DeliberationConfig
         t.manifest = last_manifest_;
         t.cited_seqs = std::move(cited_seqs);
         t.config_id = oc.config_id;
+        t.error_class = oc.error_class;
+        t.error_type = oc.error_type;
+        t.switch_count = oc.switch_count;
         last_trace_ = std::move(t);
     }
     activity_ema_ = 0.9f * activity_ema_ + 0.1f * (oc.speak ? 1.0f : 0.0f);

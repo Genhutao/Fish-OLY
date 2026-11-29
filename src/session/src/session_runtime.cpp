@@ -285,6 +285,11 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
         p.u32(q4(oc.attention));
         p.u32(q4(oc.tau));
         p.content(oc.config_id.bytes);
+        // P19：五态 + err_type + 换号次数（追加在尾部：不改既有字段偏移，
+        // 旧读端忽略尾字节即可；explain 与新读端按此展开"为什么失败/换了几个号"）
+        p.u8(static_cast<std::uint8_t>(oc.error_class));
+        p.text(oc.error_type);
+        p.u32(oc.switch_count);
         emit_fact(events::EventKind::Fact, tick_cmd, "decision.recorded", std::move(p).take());
     }
 }

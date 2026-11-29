@@ -6,6 +6,7 @@
 
 #include "oly/core/id.hpp"
 #include "oly/domain/domain.hpp"
+#include "oly/gateway/credential_pool.hpp"   // P19 五态（轻量头：不含 asio/供应商实现）
 
 #include <boost/asio/awaitable.hpp>
 
@@ -49,6 +50,11 @@ struct TickOutcome {
     uint32_t tokens_in = 0;
     uint32_t tokens_out = 0;
     ContentId config_id{};        // 生效配置 ContentId（08 §1：行为精确归因到参数值）
+    // P19 五态观测（docs/14 §3 M2-5）：网关失败分桶 + 精确二级类型 + 换号次数。
+    // 成功也记（class=Success, type="ok"）——"五态之和 = 完成数"在 explain 侧可对账。
+    gateway::ErrorClass error_class = gateway::ErrorClass::Success;
+    std::string error_type;
+    uint32_t switch_count = 0;
 };
 
 class AutonomyDriver {
