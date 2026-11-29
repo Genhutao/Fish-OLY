@@ -32,6 +32,10 @@ struct ServerConfig {
     std::size_t api_io_threads = 2;   // E3.3 api io 池（acceptor 独占 io0 + 连接散列分片）
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
+    // 组提交车道（P1 上限参数化：此前硬编码 128/2ms）。capacity 满即拒批
+    // → 会话拍间重试；coalesce_ms 是聚合窗（挂起时长上界构成项）。
+    std::size_t writer_capacity = 128;
+    uint32_t writer_coalesce_ms = 2;
 };
 
 class Server {

@@ -48,7 +48,10 @@ struct Stats {
 
 // 全局初始化：stderr 控制台（着色）+ 可选轮转文件（5MB × 3）。幂等（重建日志器）。
 // 级别地板：Error 之下不可被级别门静默（纪律：不变量违例必达）；Off = 全静默。
-void init(Level level = Level::Info, const char* file_path = nullptr);
+// queue_cap：异步队列容量（有界，满则 overrun_oldest 丢旧日志）。
+// 0 = 用默认 8192。部署期可按日志量调大，避免洪峰丢日志。
+void init(Level level = Level::Info, const char* file_path = nullptr,
+          std::size_t queue_cap = 0);
 // 优雅收尾：排空异步队列并停 writer 线。之后日志静默丢弃（可再 init 复活）。
 // 不调用则由进程退出回收——退出期日志静默、err 旁路不受影响（基础设施故意常驻）。
 void shutdown() noexcept;

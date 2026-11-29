@@ -153,13 +153,14 @@ spdlog::logger* mlog(const Module m) noexcept {
     return l.get();
 }
 
-void init(const Level level, const char* file_path) {
+void init(const Level level, const char* file_path, const std::size_t queue_cap) {
     auto& in = infra();
     const auto lvl = to_spdlog(level);
     g_level.store(static_cast<int>(level), std::memory_order_relaxed);
 
     // 重建基础设施（幂等：init 可重复调用；池换新，旧 writer 随旧对象析构排空）
-    in.pool = std::make_shared<spdlog::details::thread_pool>(kQueueCap, kWriterThreads);
+    in.pool = std::make_shared<spdlog::details::thread_pool>(
+        queue_cap == 0 ? kQueueCap : queue_cap, kWriterThreads);
     in.direct.clear();
     auto stderr_sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
     stderr_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [t:%t] [%n] %^%l%$: %v");

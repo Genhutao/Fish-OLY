@@ -214,3 +214,61 @@ TEST_CASE("E2.5 段索引：seek 读取与全扫切片一致（含跨段与重�
         check_all(*store);
     }
 }
+
+
+// ── P6 断电演练：半写截断的显式契约 ────────────────────────────────
+// 设计意图（store.cpp:120 注释）：open 全链校验，任何损坏即拒——写端不跨损坏续写；
+// 「残批丢弃/截尾修复属恢复矩阵，交由运维显式决策」。
+// 本用例把该契约固化为可证伪断言，避免日后有人「顺手放宽」open 而不自知：
+//   1) 半写（尾部截断）文件 → open 拒绝（不静默接受脏数据）；
+//   2) 截尾修复到完整批边界后 → open 成功、完好前缀可读、可继续续写；
+//   3) 读端 read_range 对末段残缺宽松（返回完好前缀），与 open 的严格分工不冲突。
+TEST_CASE("P6 断电演练：半写文件 open 拒绝，截尾修复后可用", "[logdb][p6]") {
+    const TempDir dir("torn");
+    oly::UlidFactory f([] { return 7; });
+
+    std::filesystem::path seg;
+    uintmax_t good_bytes = 0;
+    {
+        auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0);
+        REQUIRE(store.has_value());
+        std::vector<oly::events::EventEnvelope> first;
+        for (uint64_t i = 1; i <= 4; ++i) first.push_back(make_event(f, "first", i));
+        REQUIRE(store->append(first).has_value());   // 含 fsync 收口
+        for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
+            if (entry.path().extension() == ".log") seg = entry.path();
+        }
+        REQUIRE(!seg.empty());
+        good_bytes = std::filesystem::file_size(seg);   // 4 条完整批的字节边界
+
+        // 再追加第 5 条但不 fsync（模拟「断电时正在写」的半写：数据未必全落盘）
+        std::vector<oly::events::EventEnvelope> tail;
+        tail.push_back(make_event(f, "half", 5));
+        // 直接 write_batch + 不 sync：页缓存里有、磁盘可能只有一半
+        REQUIRE(store->write_batch(tail, false).has_value());
+    }   // store 析构：若未 sync，末尾批就是不完整的
+
+    const auto full = std::filesystem::file_size(seg);
+    std::filesystem::resize_file(seg, full - 16);   // 强制半写（断电态）
+
+    // 判据 1：open 拒绝——写端不跨损坏续写
+    auto rejected = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0);
+    REQUIRE_FALSE(rejected.has_value());
+
+    // 判据 2：运维截尾修复到完整批边界 → open 成功、前缀可读、可续写
+    std::filesystem::resize_file(seg, good_bytes);
+    auto fixed = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0);
+    REQUIRE(fixed.has_value());
+    auto readable = fixed->read_range(0, 100);
+    REQUIRE(readable.has_value());
+    REQUIRE(readable->size() == 4);
+    for (std::size_t i = 0; i < readable->size(); ++i) REQUIRE(readable.value()[i].seq == i);
+
+    std::vector<oly::events::EventEnvelope> more;
+    more.push_back(make_event(f, "after", 5));
+    REQUIRE(fixed->append(more).has_value());
+    auto reread = fixed->read_range(0, 200);
+    REQUIRE(reread.has_value());
+    REQUIRE(reread->size() == 5);
+    REQUIRE(reread->back().seq == 4);   // 续写后 seq 连续（0..4）
+}

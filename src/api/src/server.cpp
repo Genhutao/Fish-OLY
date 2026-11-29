@@ -1106,7 +1106,11 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     auto ipool = exec::LoopPool::create(1);
     if (!ipool) return unexpected(ipool.error());
     s->identity_pool_ = std::make_unique<exec::LoopPool>(std::move(ipool.value()));
-    s->writer_lane_ = std::make_unique<exec::WriterLane>();   // E3.1 store_writer=1
+    // E3.1 store_writer=1；容量/聚合窗从配置注入（P1 参数化）
+    exec::WriterLane::Options wopt;
+    wopt.capacity = cfg.writer_capacity;
+    wopt.coalesce_ms = cfg.writer_coalesce_ms;
+    s->writer_lane_ = std::make_unique<exec::WriterLane>(wopt);
 
     auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096});
     if (!shard) return unexpected(shard.error());

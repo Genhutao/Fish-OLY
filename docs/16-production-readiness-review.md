@@ -353,51 +353,73 @@
 **publish 热路径锁状态**：会话 loop 线程上 `fan_targets`（无锁 RCU）+ 游标 CAS（无锁）+ 共享帧（零拷贝），
 `conn->mu` 仅用于 subs 增删（低频）。此前每事件每订阅者持锁 + 逐连接字符串拷贝的争用已消除。
 
+### 6.3 第四批改造完成记录
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| `WriterLane::Options` 注入 | `ServerConfig` 增 `writer_capacity` / `writer_coalesce_ms`（原硬编码 128/2ms），`Server::create` 注入车道 | 全量绿 |
+| 日志队列容量参数化 | `log::init(level, file, queue_cap)`（0 = 默认 8192），洪峰可按日志量调大避免 overrun_oldest 丢日志 | 全量绿 |
+| P6 断电演练用例 | 固化半写截断的显式契约：① 半写文件 `open` **拒绝**（写端不跨损坏续写，`store.cpp:120` 设计意图）；② 截尾修复到完整批边界后 `open` 成功、前缀可读、可续写；③ 读端 `read_range` 末段宽松与 open 严格的分工。断言可证伪：放宽 open 校验判据 1 即红 | 16 断言新增，全量绿 |
+
 ## 7. 改造项清单（按优先级）
 
 > 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，
 > 是否立即执行只依据取证与风险，不依据惯性。
+> **已完成项见 §6.1 / §6.2，此处只列未完成项。**
 
-### A-EX 执行器层（高，应优先于局部微优化）
+### 已完成（备查）
 
-现行 `GatewayAsync::drive` 每次 tick 每角色分配 2× channel + std::function，
-无 deadline timer；`gw_exec` 停止或 op 阻塞时会话协程无限挂起
-（`async.hpp:41-58`，`deliberation.cpp:326` 注释声称 8s 兜底但实际只有 `req.deadline_ms`）。
+R1 元数据 O(1) 读、P3 零订阅者跳过序列化、R11 编码单次化、P5 replay 缓存、
+P6 fsync 生产启用、fan 表 RCU、游标原子化、共享帧零拷贝、入口容量参数化、
+R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 
-更优形态（采纳 multichannel-gateway-cpp 的执行器设计，不动 OLY 领域层）：
+### A-EX 执行器层（高，剩余 4 项）
 
-1. 惰性 `Task<T>` + 对称转移 `final_suspend → continuation`（无栈增长）；
-2. 执行器绑定 `any_io_executor`，resume 只 `post`，回调线程绝不内联；
-3. `async_wait_with_deadline(op, timeout_ms)`：deadline timer 与结果 channel 竞速，
-   到期返回 `operation_aborted`，不依赖上游自觉；
-4. `CoroSemaphore` 式有界并发上限（替代现在的「无界 co_spawn」）；
-5. `when_all` 式批量收集用于多角色并行决策，计数闩先登记再自减。
+已落地第 3 项（`GatewayAsync::drive` 加 steady_timer 竞速 + 8s deadline）。
+剩余：
 
-### P0 性能
+1. 惰性 `Task<T>` + 对称转移（消除每 tick 每角色 2× channel + std::function 分配）；
+2. 执行器绑定 `any_io_executor`，resume 只 `post`，回调线程绝不内联（现 drive 已遵守）；
+3. `CoroSemaphore` 式有界并发上限（替代无界 `co_spawn`）；
+4. `when_all` 批量收集用于多角色并行决策。
 
-- R1/P1：会话元数据派生索引 + REST 读索引（消除 `GET /sessions` 全链扫描）；
-- R9：已完成（FIX-5）；撤回事件尚未实现，接入时补过滤；
-- P5：缓存只读 SegmentStore，replay 移出 api io 线程。
+### P1 剩余正确性与非阻塞
 
-### P1 正确性与非阻塞
+- ~~P6 断电演练~~ 已完成（§6.3）：半写拒绝 + 截尾修复契约已固化为用例；
+- **S7 恢复会话装配**（FIX-2 已修 writer/post_to_loop，但缺高层回归）：
+  `Shard::recover_session` 的完整路径无 e2e 覆盖，仅 R9 间接验证；
+- **P8 ERROR 日志同步旁路**：刻意取舍（不变量违例必达），保留；
+  仅需在 nightly 观测 ERROR 频率，确认不成为生产热点。
 
-- P6：fsync 生产启用 + 断电演练进入 nightly 恢复矩阵；
-- P3/R11：事件 JSON 序列化下沉、规范编码一次算完；
-- S2：in_flight 超时回收（防 slot 永不 reset）；
-- A4：subs 已按 sid 去重（本轮已修）；
-- G5：Registry CAS 循环 move 已修（本轮已修）。
+### P1 剩余上限参数化
 
-### P1 上限参数化
+- 网关 `kMaxInflight`/`kMaxSwitch`/`lane_depth`：编译期常量，CompiledConfig
+  换型点已实现但**生产未装配**（`gateway::Domain` 无生产实例）；
+- 凭据池 `kShards=8`：固定分片，宜构造参数化；
+- ~~`WriterLane::Options` 注入~~ 已完成（§6.3）；
+- ~~日志队列容量~~ 已完成（§6.3）；限速槽（256/1000ms）仍为常量；
+- `config::Envelope`：全编译期常量，"运营经进程流下发"未实现（`config.hpp:87` 自承）。
 
-- BYOM 三常量、网关 kMaxInflight/lane_depth、凭据 kShards、WriterLane Options、
-  日志容量、入口 loop/io 数从 env/CLI 注入；
-- Envelope 纳入 platform 配置下发。
+### P2 架构接线（最大剩余项）
 
-### P2 架构接线
+- **会话迁移**：`SessionRouter::rebind` 生产零引用；`Shard::shard_for = key % 分片数`
+  硬路由，迁移中丢命令（`shard.cpp:181`）。分片数因此必须部署期定容。
+- **网关域实例化**：`gateway::Domain` 有代码无生产实例；编译快照只投 `loop0`，
+  `loop_count` 调大也只有一个 loop 有 gateway（水平扩展是假的）。
+- **身份多片**：`identity::Shard` 单分片绑 loop0；`CreateSessionCmd`/`AddMemberCmd`/
+  `SetRoleCmd`/`PublishCardCmd` 定义但生产只 post `AddPrincipal`/`AddPersona`
+  → 身份快照的 `sessions` 恒空，权限裁决常走注册表兜底。
+- **9 个未接线模块**（seam/sandbox/lineage/reflection/relation/rpc/schedule/
+  artifact/tier）：均有 CMake + 测试，生产消费者为零。逐项决定：接线或标 experimental。
+- **ToolHost 生产 attach 为 0**：`deliberation.hpp:92` 未接，工具能力生产未启用。
 
-- Host 接入 `SessionRouter` 实现会话迁移（当前 `rebind` 生产零引用）；
-- 身份多片、网关按 loop 分配实例；
-- 未接线的 9 个模块按 docs/16 §5.1 清单逐项接线或归档。
+### 其余取证项（低优先，待评估）
+
+- 三种 64 位键字节序相反（R10）：`UlidId::key()` 小端 vs `domain::ulid_key` 大端，
+  跨模块比较必错；应统一为一个大端 `ulid_prefix_key`。
+- 配置权重四份镜像（R2）：`config::Weights` → `Values` → `AttentionWeights` →
+  `DeliberationConfig`，每拍逐字段拷贝；宜让 scoring 直接吃 `config::Weights`。
+- 15 个零调用函数（`*_name()` 类枚举转字符串）：接诊断日志或删除。
 
 ### 保留但需说明理由的分离（非包袱）
 
