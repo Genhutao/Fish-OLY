@@ -1,4 +1,6 @@
-oly_define_module(session DEPS Oly::domain Oly::events Oly::logdb Oly::exec Oly::gateway Oly::memory Oly::quota Oly::config Oly::log Oly::codec)
+oly_define_module(session DEPS Oly::domain Oly::events Oly::logdb Oly::exec Oly::gateway Oly::memory Oly::quota Oly::config Oly::tool Oly::skill Oly::log Oly::codec)
+target_sources(oly_session PRIVATE
+    src/toolhost.cpp)
 if(MSVC)
     target_compile_definitions(oly_session PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()

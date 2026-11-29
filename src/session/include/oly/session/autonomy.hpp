@@ -7,6 +7,7 @@
 #include "oly/core/id.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/gateway/credential_pool.hpp"   // P19 五态（轻量头：不含 asio/供应商实现）
+#include "oly/tool/tool_gate.hpp"            // P15/P17：回文闸结果随 TickOutcome 携带
 
 #include <boost/asio/awaitable.hpp>
 
@@ -56,6 +57,12 @@ struct TickOutcome {
     gateway::ErrorClass error_class = gateway::ErrorClass::Success;
     std::string error_type;
     uint32_t switch_count = 0;
+
+    // P15/P17：回文闸结果（未接宿主 / 声明空 / 目录未就绪 = 恒空）。
+    // accepted = 过三道闸可入命令队列的调用（ToolInvoke 走 NextStep）；
+    // dropped  = 坏调用（调用方落 tool_call.dropped shadow 事实，零入队）。
+    std::vector<tool::ToolCall> tool_calls;
+    std::vector<tool::DroppedCall> tool_dropped;
 };
 
 class AutonomyDriver {

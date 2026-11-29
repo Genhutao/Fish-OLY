@@ -84,3 +84,25 @@ Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && cte
 | **记忆管线 memory（M1-1）** | 长期册 = 内容寻址候选 × 审阅覆盖（accept/edit/merge/delete/pin，归属校验）；召回规则（scope 隐私/时效两轴/码点相关性闸/打分排序）；确定性批化归纳（同流逐字节同候选）；重建协议（重跑归纳 → 指纹重挂覆盖，人工劳动永不丢失）；决策驱动 Memory 槽真召回 + board_manifest 可断言 |
 
 M0 退出标准（13 §1）已齐备：API 最小集 + 1k 会话冒烟 + 全量测试绿。M0-3..M0-6 一并推送。
+
+## 基准曲线（P30，bench/results/）
+
+CI 小规格（每批必跑，oly_bench；Debug 构建，绝对值随档位浮动，看相对变化）：
+
+| 负载 | p99 (µs) | 说明 |
+|---|---|---|
+| logdb.append（批 64） | ~11,000 | 31 批 × 64 事件组提交面 |
+| codec.hash | ~204 | 规范编码 + SHA-256 单事件 |
+| memory.recall（千册） | ~135 | 相关性闸 + 定点融合 + 排序 |
+| wheel.advance（512 键） | ~3,300 | 轮式调度整拍推进 |
+
+Nightly 中规格（，落 bench/results/nightly.json）：
+
+| 负载 | 当前值 | 门禁 |
+|---|---|---|
+| nightly.memory.recall（两万册） | p99 ~1.9ms | 观测面（L3 规模上限档） |
+| nightly.logdb.10k_events_s | ~8k events/s（Debug） | L4 目标 10k 起步（Release 达标；Debug 含逐事件编码+seal） |
+| nightly.trace.p99_delta | <5%（A/B 交错 500 样本） | E1.4 门禁：TRACE 开关守卫开销 |
+| nightly.trace.fired | p99 ~240µs | 观测面：TRACE 逐次触发的发射成本（非门禁） |
+
+发布门禁全规格（L1 100k WS / L4 200k events/s / L5 多凭据）随 M3 接入。

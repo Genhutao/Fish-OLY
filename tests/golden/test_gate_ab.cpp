@@ -5,8 +5,10 @@
 //     都会在这里红——这正是 P06 定点化与 P08 prepared 落盘的风险面。
 //   Gate B（tests/golden/test_snapshot_replay.cpp）= 旧格式经相邻 upcaster 读入等价，
 //     M2-1 起已作为"形态首验"执行；本文件不重复，只做分层登记。
-//   artifact_set_hash：P22（制品热重载）落地前取常量空占位——它不是哈希，
-//     而是"制品集合尚未可知"的显式标注；P22 落地后种子扩全并重基线（规划 §3 注 ④）。
+//   artifact_set_hash：P22 落地后种子扩全（规划 §3 注 ④）——两次独立运行
+//     各构造同一份制品集（内容寻址同哈希），decision.recorded 携带真实哈希，
+//     逐字节一致验收覆盖到"决策用的哪套代码"维度。
+#include <oly/artifact/artifact.hpp>
 #include <oly/codec/codec.hpp>
 #include <oly/core/id.hpp>
 #include <oly/domain/domain.hpp>
@@ -31,8 +33,29 @@ using namespace oly;
 
 namespace {
 
-// P22 落地前：制品集合不可知 → 常量占位（禁止在这里写"看起来像哈希"的假值）
-constexpr std::string_view kArtifactSetHash = "p22-pending";
+// P22 已落地：种子扩全（规划 §3 注 ④）——Gate A 的两次独立运行各自构造
+// **同一份**制品集（内容寻址 → 同哈希），decision.recorded 尾部携带真实
+// artifact_set_hash。逐字节一致验收现在覆盖到"决策用的哪套代码"这一维度。
+ContentId fixed_cid(unsigned char seed) {
+    std::array<std::byte, 32> b{};
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        b[i] = static_cast<std::byte>(seed + static_cast<unsigned char>(i));
+    }
+    return ContentId::from_bytes(b);
+}
+
+artifact::ArtifactSet prod_set() {
+    artifact::Artifact tool;
+    tool.id = fixed_cid(0xA0);
+    tool.kind = artifact::ArtifactKind::Tool;
+    tool.version = artifact::Version{1, 0, 0};
+    tool.signature = "sig:gate-a-tool";
+    artifact::ArtifactSet s;
+    s.generation = 1;
+    s.items.push_back(std::move(tool));
+    (void)artifact::compute_set_hash(s);
+    return s;
+}
 
 domain::PrincipalId pid_of(std::string_view s) {
     return domain::PrincipalId::from_string(s).value();
@@ -65,6 +88,9 @@ RunResult run_once(domain::DomainRegistry& reg, const std::filesystem::path& dir
     REQUIRE(store.has_value());
     exec::TickWheel wheel;
     session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    // P22 后种子扩全：真实制品集哈希源（两次独立运行同集合同哈希）
+    artifact::ArtifactHost host(prod_set(), /*enabled=*/true);
+    deps.artifact_set_hash = [&host] { return host.current_hash(); };
     auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
     REQUIRE(rt.has_value());
 
@@ -110,9 +136,6 @@ RunResult run_once(domain::DomainRegistry& reg, const std::filesystem::path& dir
 }   // namespace
 
 TEST_CASE("P24 Gate A：同一输入两次独立运行事件流逐字节一致", "[golden][gate][p24]") {
-    // 制品集合占位：P22 未落地，这里必须仍是常量（不允许悄悄填真哈希）
-    static_assert(kArtifactSetHash == "p22-pending");
-
     const auto base = std::filesystem::temp_directory_path() /
                       ("oly-gate-a-" + UlidFactory{}.next().str());
 

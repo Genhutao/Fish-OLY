@@ -51,6 +51,7 @@ enum class CmdAction : uint8_t {
     ClockFastForward = 13, // 快进（P32：read_seq = 虚拟拍增量，text = 原因；不触发模型）
     PresenceSet = 14,      // 在场模式（P31：text = social/solo/dormant，director_kind = reason）
     CanonSwitch = 15,      // Canon 版本指针切换（P26：text = 新 canon 内容，director_kind = reason）
+    ToolInvoke = 16,       // 工具调用（P15/P17：text = 工具名，director_kind = args JSON；NextStep）
 };
 
 // ── P13 收件目的（inbox 边界）────────────────────────────────────────────
@@ -154,6 +155,12 @@ public:
         // P22：当前生效制品集哈希（空 = 未接制品库）。decision.recorded 尾部记录它，
         // 使"这条决策用的是哪套代码"可审计、可定位到具体历史集合。
         std::function<ContentId()> artifact_set_hash;
+
+        // P28：会话级配额租约源（准入 QuotaLease 阶段）。空 = 旁路（既有黄金流
+        // 不变）。语义 = 准入时按 UTF-8 字节成本 consume（单写者纪律下无在途
+        // 超卖，无需 reserve/commit 两段）；树侧 quota:exhausted → 本阶段 denial。
+        // actor 由装配方映射到树节点（root/子节点由部署拓扑决定）。
+        std::function<Result<void>(domain::PrincipalId actor, std::uint64_t cost)> quota_consume;
         // P26：canon 在线切换产品开关（**默认关闭**——提案裁剪：产品选择开启）。
         // 关闭态 switch 命令直接 denial（cmd.denied / canon:switch-disabled），
         // 事件流零影响；开启后 canon.switched 事实走会话流，重放自动复原。
@@ -339,6 +346,8 @@ private:
     IdentitySource identity_src_;   // 身份快照源（F3：准入时按需读取，非一次性副本）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
     std::function<ContentId()> artifact_hash_src_;   // P22：制品集哈希源（空 = 未接）
+    std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume_;
+                                                             // P28：准入配额租约源（空 = 旁路）
     // P26：canon 指针（初始 = created 时的会话 canon；switch 历史随事实流复原）
     canon::Pointer canon_ptr_{std::string{}};
     bool canon_switch_enabled_ = false;   // 产品开关（Deps::canon_switch_enabled）

@@ -41,6 +41,8 @@ add_executable(oly_tests
     golden/test_turn_step_clock.cpp
     golden/test_presence.cpp
     golden/test_canon_switch.cpp
+    golden/test_quota_admission.cpp
+    golden/test_toolhost.cpp
     golden/test_compact_surface.cpp
     golden/test_snapshot_replay.cpp
     golden/test_deliberation_e2e.cpp

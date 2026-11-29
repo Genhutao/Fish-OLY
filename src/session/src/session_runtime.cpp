@@ -53,6 +53,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.identity_src_ = std::move(deps.identity);
     rt.on_commit_ = deps.on_commit;
     rt.artifact_hash_src_ = deps.artifact_set_hash;
+    rt.quota_consume_ = deps.quota_consume;   // P28：准入配额租约源
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
@@ -129,6 +130,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.identity_src_ = std::move(deps.identity);
     rt.on_commit_ = deps.on_commit;
     rt.artifact_hash_src_ = deps.artifact_set_hash;
+    rt.quota_consume_ = deps.quota_consume;   // P28：准入配额租约源
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
@@ -321,6 +323,47 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
         c.tick = ticks_;
         c.text = oc.text;
         enqueue_background(std::move(c));
+
+        // ── P15/P17：回文闸结果落账 ──────────────────────────────────
+        // dropped = shadow 事实（诊断面，零入队——坏调用不烧执行预算）；
+        // accepted = ToolInvoke 命令走 NextStep（工具结果回填本步收尾消费）。
+        for (std::size_t i = 0; i < oc.tool_dropped.size(); ++i) {
+            const auto& dr = oc.tool_dropped[i];
+            codec::Encoder p;
+            p.ulid(persona.bytes());
+            p.text(dr.call.name);
+            p.u32(static_cast<uint32_t>(dr.reason));
+            p.u64(static_cast<uint64_t>(i));
+            emit_fact(events::EventKind::Notification, tick_cmd, "tool_call.dropped",
+                      std::move(p).take());
+        }
+        for (std::size_t i = 0; i < oc.tool_calls.size(); ++i) {
+            const auto& call = oc.tool_calls[i];
+            Command tc;
+            // 确定性命令 ID：hash(stream, tick, persona, "tool", 序号)——重放可复现
+            tc.id = CommandId::from_bytes([this, persona, i] {
+                oly::codec::Encoder e;
+                e.u64(key(id_));
+                e.u64(ticks_);
+                e.ulid(persona.bytes());
+                e.text("tool");
+                e.u64(static_cast<uint64_t>(i));
+                const ContentId h = sha256(e.span());
+                std::array<std::byte, 16> out{};
+                std::copy(h.bytes.begin(), h.bytes.begin() + 16, out.begin());
+                return out;
+            }());
+            tc.actor = persona;
+            if (const domain::Principal* pr = registry_->principal(persona); pr != nullptr) {
+                tc.on_behalf_of = pr->owner;
+            }
+            tc.action = CmdAction::ToolInvoke;
+            tc.tick = ticks_;
+            tc.text = call.name;            // ToolInvoke 载荷约定：text = 工具名
+            tc.director_kind = call.args_json;   // director_kind = 规范化 args JSON
+            tc.inbox_target = InboxTarget::NextStep;
+            enqueue_background(std::move(tc));
+        }
     }
     if (oc.silence_noted) {
         codec::Encoder p;
@@ -632,9 +675,25 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         }
         return true;
     });
-    // ③ 会话级配额租约：主体/世界预算的硬墙在网关受理口（09 §3.2），
-    //    会话层的 QuotaTree 租约（P28）接入前显式占位
-    (void)pipe.add(StageId::QuotaLease, [](AdmissionCtx&) { return true; });
+    // ③ 会话级配额租约（P28）：配额树的会话侧节点在准入时按成本扣减。
+    //    未接树（Deps::quota_consume 空）= 旁路，既有黄金流不变。
+    //    成本模型（确定性）：SendMessage 按 UTF-8 字节计——确定性重放的关键是
+    //    成本只依赖命令本身，不依赖时钟/缓存状态；管理面动作零成本
+    //    （说话预算不约束导演/时钟等控制面）。
+    //    拒绝归因 quota:lease-denied：树侧具体原因（exhausted/no_headroom）
+    //    是部署面细节，会话层只统一"租约未获批"。
+    (void)pipe.add(StageId::QuotaLease, [this, &cmd](AdmissionCtx& c) {
+        if (!quota_consume_) return true;
+        if (cmd.action != CmdAction::SendMessage) return true;
+        if (auto r = quota_consume_(cmd.actor, static_cast<std::uint64_t>(cmd.text.size()));
+            !r) {
+            c.denied = true;
+            c.denied_at = StageId::QuotaLease;
+            c.denial_reason = "quota:lease-denied";
+            return false;
+        }
+        return true;
+    });
     // ④ 包络钳制：config.set 的越界校验在应用阶段执行（越界写 denial），此处占位
     (void)pipe.add(StageId::Envelope, [](AdmissionCtx&) { return true; });
     // ⑤ 社交保护限（P31 presence.mode 接入）
@@ -678,6 +737,7 @@ Result<void> SessionRuntime::check_permission(const Command& cmd, std::string& r
     Decision d;
     switch (cmd.action) {
         case CmdAction::SendMessage:
+        case CmdAction::ToolInvoke:   // P15/P17：成员级；实际可调用集由宿主声明闸收窄
         case CmdAction::AdvanceRead:
             d = judge(domain::Action::SendMessage);
             break;
@@ -1043,6 +1103,18 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
         }
         case CmdAction::Tick:
             break;   // 拍本身无事实
+        case CmdAction::ToolInvoke: {
+            // ── P15/P17 工具宿主：过闸调用的事实化 ─────────────────────
+            // text = 工具名，director_kind = 规范化 args JSON。事实只声明
+            // "已受理这个调用"，不伪造执行结果——结果由执行器（M3）经
+            // tool.result 事件回填；声明闸在回文侧已收窄可入队集合。
+            codec::Encoder p;
+            p.ulid(cmd.actor.bytes());
+            p.text(cmd.text);
+            p.text(cmd.director_kind);
+            emit_fact(events::EventKind::Fact, cmd, "tool_call.invoked", std::move(p).take());
+            break;
+        }
         case CmdAction::CompactBoard: {
             // ── P05 压缩事务与 surface replace（docs/14 §3 M2-4）──────────
             // 事务形态：start（上锁）→ 摘要 message.appended（durable）→

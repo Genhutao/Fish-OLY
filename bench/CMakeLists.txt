@@ -6,6 +6,7 @@ target_link_libraries(oly_bench PRIVATE
     Oly::core
     Oly::codec
     Oly::events
+    Oly::log
     Oly::logdb
     Oly::exec
     Oly::memory

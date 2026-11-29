@@ -1,5 +1,7 @@
 #include "oly/session/deliberation.hpp"
 
+#include "oly/session/toolhost.hpp"
+
 #include "oly/codec/codec.hpp"
 #include "oly/core/hash.hpp"
 #include "oly/gateway/async.hpp"
@@ -234,6 +236,16 @@ void DeliberationDriver::finish(const TickContext& ctx, const DeliberationConfig
     if (rep && rep->ok) {
         oc.speak = true;
         oc.text = rep->text;
+        // P15/P17：回文过工具闸（宿主未接 / 目录未就绪 / 声明空 = 不裁决）。
+        // oc.text 保存完整回文（message.appended 逐字节不变——工具调用本就
+        // 写在围栏块里，是消息的一部分；闸只决定哪些调用可入命令队列）。
+        if (tool_host_ != nullptr && tool_host_->tools_ready() && tool_host_->has_decls()) {
+            tool::ToolGate gate = tool_host_->begin_turn();
+            gate.feed(rep->text);
+            auto gr = gate.finish_turn();
+            oc.tool_calls = std::move(gr.accepted);
+            oc.tool_dropped = std::move(gr.dropped);
+        }
         oc.model = rep->provider;
         oc.tokens_in = rep->tokens_in;
         oc.tokens_out = rep->tokens_out;

@@ -9,6 +9,7 @@ namespace oly::domain {
 
 enum class Action : uint8_t {
     SendMessage,     // 会话成员
+    ToolInvoke,      // 会话成员（P15/P17：过工具闸的声明内调用；执行器 M3）
     ReadSession,     // 会话成员
     AddMember,       // Admin+，且目标可交互（Visibility 裁决）
     RemoveMember,    // Admin+；不能移除 Owner

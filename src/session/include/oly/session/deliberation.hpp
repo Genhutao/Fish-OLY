@@ -29,6 +29,8 @@
 
 namespace oly::session {
 
+class ToolHost;   // P15/P17：工具宿主（toolhost.hpp；此头只持指针不展开）
+
 struct DeliberationConfig {
     // 构造期默认运行面（effective 缺席时的兜底；E2.4 单源：驱动不回写本结构，
     // 每拍在栈上组装 view——effective 指针覆盖同名参数，热生效 = 直读）
@@ -85,6 +87,10 @@ public:
     // P12 取消：pause/断连 → 取消信号打断在途网关等待；返回 decision.attempt{cancelled}
     void cancel_inflight() override;
 
+    // P15/P17 工具宿主挂接（非拥有；空 = 不启用闸，回文零裁决——既有黄金流不变）。
+    // 就绪性（目录 complete + 声明非空）在每拍裁决时现查——目录刷新发生在拍间。
+    void attach_tool_host(ToolHost* host) { tool_host_ = host; }
+
     // 最近一次装配的提示板清单（06 §3.0 可解释性：槽位 token 实耗；测试/观测用）
     const BoardManifest& last_manifest() const noexcept { return last_manifest_; }
     // 最近一次决策的行动解释（11 §5：发言/沉默均可展开；审计·评测·客服共用）
@@ -130,6 +136,7 @@ private:
     std::size_t reserve_idx_ = 0;
     BoardManifest last_manifest_{};
     std::optional<DecisionTrace> last_trace_;
+    ToolHost* tool_host_ = nullptr;   // P15/P17：工具宿主（空 = 不启用闸）
 };
 
 }   // namespace oly::session

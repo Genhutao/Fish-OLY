@@ -29,6 +29,7 @@ Decision check_impl(const Src& src, const Sess& s, const Action action, const Pr
 
     switch (action) {
         case Action::SendMessage:
+        case Action::ToolInvoke:   // P15/P17：声明闸与工具宿主在会话层收窄实际可调用集
         case Action::ReadSession:
             if (chain) return Decision::ok();
             if (s.member(actor) == nullptr) return Decision::deny("not a member");
