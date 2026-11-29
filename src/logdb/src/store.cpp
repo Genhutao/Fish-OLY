@@ -25,13 +25,15 @@ constexpr std::size_t kHeaderSize = 8 + 2 + 1 + 16 + 8 + 4;   // magic+ver+kind+
 // read_segments 的"无需 seek"哨兵（文件位置已由 open_segment_checked 落在段头之后）
 constexpr std::uintmax_t kNoSeek = ~std::uintmax_t{0};
 
-void sync_file(std::FILE* f) {
-    std::fflush(f);
+// P6：fsync 失败（磁盘满/IO 错误）意味着「已持久」的承诺破裂，必须上抛而非静默。
+Result<void> sync_file(std::FILE* f) {
+    if (std::fflush(f) != 0) return unexpected(err("logdb:io", "fflush failed"));
 #ifdef _WIN32
-    (void)_commit(_fileno(f));
+    if (_commit(_fileno(f)) != 0) return unexpected(err("logdb:io", "commit failed"));
 #else
-    (void)::fsync(::fileno(f));
+    if (::fsync(::fileno(f)) != 0) return unexpected(err("logdb:io", "fsync failed"));
 #endif
+    return {};
 }
 
 std::filesystem::path seg_path(const std::filesystem::path& dir, const uint32_t index) {
@@ -361,8 +363,8 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
 
 Result<void> SegmentStore::sync() {
     if (cur_ == nullptr) return {};
-    std::fflush(cur_.get());
-    if (opts_.fsync_on_commit) sync_file(cur_.get());
+    if (opts_.fsync_on_commit) return sync_file(cur_.get());
+    std::fflush(cur_.get());   // 未启用 fsync：仅页缓存可见（压测/易失场景）
     return {};
 }
 

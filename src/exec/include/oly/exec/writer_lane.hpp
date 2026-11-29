@@ -144,7 +144,18 @@ private:
                 b.slot->error = r.has_value() ? std::string{} : r.error().message;
             }
             // 2) 组提交收口：每 store 恰一次 fsync（Durable 语义；Shadow 随后继收口）
-            for (auto* s : touched) (void)s->sync();
+            // P6：fsync 失败（磁盘满/IO 错误）必须让该 store 上的批判为失败——
+            // 否则上层以为已持久。此前 (void) 丢弃返回值，崩溃即丢已应答事件。
+            for (auto* s : touched) {
+                const auto r = s->sync();
+                if (r) continue;
+                for (auto& b : group) {
+                    if (b.slot != nullptr && b.store == s) {
+                        b.slot->ok = false;
+                        b.slot->error = r.error().message;
+                    }
+                }
+            }
             // 3) 先持久后可见：收口后才派发完成（notify → 提交方 loop 才 on_commit）
             for (auto& b : group) {
                 if (b.slot == nullptr) continue;

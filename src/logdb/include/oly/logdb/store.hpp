@@ -21,7 +21,9 @@ namespace oly::logdb {
 
 struct StoreOptions {
     std::uintmax_t max_segment_bytes = 128ull << 20;   // 128MB/段（05 §2）
-    bool fsync_on_commit = false;                      // 组提交窗口由上层 writer 协程控制
+    // P6：默认持久化。此前默认 false 且全仓无处置真——「先持久后可见」的声明
+    // 与实现不符（崩溃即丢已应答事件）。压测/易失场景可显式关闭。
+    bool fsync_on_commit = true;
 };
 
 class SegmentStore {

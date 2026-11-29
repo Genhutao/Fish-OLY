@@ -340,6 +340,19 @@
 | 入口 loop/io 参数化 | `OLY_SESSION_LOOPS` / `OLY_API_IO_THREADS` / `OLY_TICK_MS` 环境注入（带范围校验），默认仍 2/2/100ms | 编译绿 |
 | BYOM 上限参数化 | 主要项已参数化：`Broker(slots=kMailboxSlots)` 构造可配；`kOutboxCapacity`/`kMaxReplyBytes` 是防御性上界，保留编译期常量 | 取证确认 |
 
+### 6.2 第三批改造完成记录（锁竞争消除专场）
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| P5 replay 缓存只读 store | 此前每次 `replay` 都 `SegmentStore::open`（扫目录 + 全链解码 + 建索引）——messages 兜底/WS subscribe 在 api io 线程同步读盘。缓存实例（`read_range` 为 const 且每次读自开独立 FILE*，无共享可变状态），**RCU 表读侧零锁**，未命中才 CAS 换表插入 | 全量绿 |
+| P6 fsync 生产启用 | `fsync_on_commit` 默认改 true（此前默认 false 且全仓无处置真——"先持久后可见"声明与实现不符）；`sync_file` 返回 fsync 错误而非 `(void)` 丢弃；writer 组提交 fsync 失败把该 store 上批判为失败 | 全量绿（15.5s） |
+| fan 表 RCU | publish/signal 的 `fan_targets` 原每事件持 `fan_mu`；改为 RCU 原子快照，读侧无锁，写侧（订阅/断连，低频）CAS 换表 | 扇出隔离/E3.5 全绿 |
+| 订阅游标原子化 | `Sub::next_seq` 改 `std::atomic<uint64_t>`，`subs` 改 `shared_ptr` 容器（指针稳定）；publish 锁内只取指针、锁外 CAS 推进游标——**消除每事件每订阅者的 `conn->mu` 持锁** | 全量绿 |
+| 扇出零拷贝共享帧 | `post_shared_frame(shared_ptr<const string>)`：同一 frame 投给 N 个订阅者不再逐连接拷贝整串；publish 与 signal 两条扇出路径均改用 | 全量绿 |
+
+**publish 热路径锁状态**：会话 loop 线程上 `fan_targets`（无锁 RCU）+ 游标 CAS（无锁）+ 共享帧（零拷贝），
+`conn->mu` 仅用于 subs 增删（低频）。此前每事件每订阅者持锁 + 逐连接字符串拷贝的争用已消除。
+
 ## 7. 改造项清单（按优先级）
 
 > 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，

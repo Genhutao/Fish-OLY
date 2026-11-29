@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <deque>
@@ -123,7 +124,9 @@ http::response<http::string_body> err_res(const unsigned status, std::string cod
 // ── WS 连接（出站有界队列；单 io 线程序列化写）────────────────────────
 struct Sub {
     std::array<std::byte, 16> sid{};
-    uint64_t next_seq = 0;
+    // 游标由 publish 在会话 loop 线程推进、io 线程读（重放/重订阅回填）——
+    // 原子免除每事件每订阅者的 conn->mu 争用（热路径零锁）。
+    std::atomic<uint64_t> next_seq{0};
 };
 
 struct WsConn : std::enable_shared_from_this<WsConn> {
@@ -132,8 +135,10 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     beast::websocket::stream<tcp::socket> ws;
     beast::flat_buffer buf;
     domain::PrincipalId allowed_principal{};   // 订阅即鉴权（10 §5）
-    std::mutex mu;                    // subs：io 线程写、发布线程读
-    std::vector<Sub> subs;
+    std::mutex mu;                    // subs 增删（低频）：io 线程写、发布线程读
+    // shared_ptr 容器：Sub 含原子成员不可拷贝/移动，且 publish 需在锁外
+    // 稳定访问——指针稳定即可无锁推进 next_seq。
+    std::vector<std::shared_ptr<Sub>> subs;
     std::deque<std::string> out;      // io 线程独占
     bool sending = false;
     bool alive = true;
@@ -144,6 +149,15 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
         net::post(ws.get_executor(),
                   [self = shared_from_this(), s = std::move(s)]() mutable {
                       self->enqueue(std::move(s));
+                  });
+    }
+
+    // 扇出共享帧：同一 frame 投给 N 个订阅者时不逐连接拷贝整串（减少锁竞争窗口
+    // 外的分配与内存压力；帧不可变，shared_ptr 拷贝即引用计数）。
+    void post_shared_frame(std::shared_ptr<const std::string> frame) {
+        net::post(ws.get_executor(),
+                  [self = shared_from_this(), f = std::move(frame)]() mutable {
+                      if (self->alive) self->enqueue(std::string{*f});
                   });
     }
 
@@ -263,8 +277,12 @@ struct Server::Impl {
     // E3.4/E3.5 扇出（docs/14 §2）：stream → 连接集二级索引——publish/signal 只触达
     // 订阅者（O(订阅者)），不再每次事件广播全连接（原 O(全部连接) + 逐连接加锁）。
     // 值用 weak_ptr：连接生命周期由 run_ws 协程帧持有，此处只做索引不做保活。
-    std::mutex fan_mu;
-    std::unordered_map<uint64_t, std::vector<std::weak_ptr<WsConn>>> fan;
+    // RCU（与 auth/replay_stores 同模式）：publish/signal 的 fan_targets 在每事件热路径，
+    // 原每次加 fan_mu；改为读侧无锁原子快照，写侧（订阅/断连，低频）CAS 换表。
+    struct FanTable {
+        std::unordered_map<uint64_t, std::vector<std::weak_ptr<WsConn>>> m;
+    };
+    std::atomic<std::shared_ptr<const FanTable>> fan_{std::make_shared<const FanTable>()};
 
     static uint64_t stream_key(const std::array<std::byte, 16>& id) {
         return domain::ulid_key(domain::SessionId::from_bytes(id));
@@ -272,45 +290,74 @@ struct Server::Impl {
 
     // 登记（订阅成功）：同连接同流去重，顺手清理已失效弱引用
     void fan_attach(const uint64_t key, const std::shared_ptr<WsConn>& c) {
-        const std::scoped_lock lk(fan_mu);
-        auto& v = fan[key];
-        std::erase_if(v, [](const std::weak_ptr<WsConn>& w) { return w.expired(); });
-        const bool already = std::any_of(v.begin(), v.end(), [&](const std::weak_ptr<WsConn>& w) {
-            const auto p = w.lock();
-            return p != nullptr && p.get() == c.get();
-        });
-        if (!already) v.push_back(c);
+        for (;;) {
+            const auto cur = fan_.load(std::memory_order_acquire);
+            auto next = std::make_shared<FanTable>(*cur);
+            auto& v = next->m[key];
+            std::erase_if(v, [](const std::weak_ptr<WsConn>& w) { return w.expired(); });
+            const bool already = std::any_of(v.begin(), v.end(), [&](const std::weak_ptr<WsConn>& w) {
+                const auto p = w.lock();
+                return p != nullptr && p.get() == c.get();
+            });
+            if (already) return;   // 已登记且已清理失效项：可直接返回（读侧看到的是旧表，无副作用）
+            v.push_back(c);
+            auto expected = cur;
+            if (fan_.compare_exchange_strong(expected, std::move(next),
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return;
+            }
+        }
     }
 
     void fan_detach(const uint64_t key, const std::shared_ptr<WsConn>& c) {
-        const std::scoped_lock lk(fan_mu);
-        const auto it = fan.find(key);
-        if (it == fan.end()) return;
-        std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
-            const auto p = w.lock();
-            return p == nullptr || p.get() == c.get();
-        });
-        if (it->second.empty()) fan.erase(it);
+        for (;;) {
+            const auto cur = fan_.load(std::memory_order_acquire);
+            auto it = cur->m.find(key);
+            if (it == cur->m.end()) return;
+            auto next = std::make_shared<FanTable>(*cur);
+            auto& v = next->m[key];
+            std::erase_if(v, [&](const std::weak_ptr<WsConn>& w) {
+                const auto p = w.lock();
+                return p == nullptr || p.get() == c.get();
+            });
+            if (v.empty()) next->m.erase(key);
+            auto expected = cur;
+            if (fan_.compare_exchange_strong(expected, std::move(next),
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return;
+            }
+        }
     }
 
     // 连接关闭：从所有流的索引中摘除（并清掉已失效项）
     void fan_detach_all(const std::shared_ptr<WsConn>& c) {
-        const std::scoped_lock lk(fan_mu);
-        for (auto it = fan.begin(); it != fan.end();) {
-            std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
-                const auto p = w.lock();
-                return p == nullptr || p.get() == c.get();
-            });
-            it = it->second.empty() ? fan.erase(it) : std::next(it);
+        for (;;) {
+            const auto cur = fan_.load(std::memory_order_acquire);
+            auto next = std::make_shared<FanTable>(*cur);
+            for (auto it = next->m.begin(); it != next->m.end();) {
+                std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+                    const auto p = w.lock();
+                    return p == nullptr || p.get() == c.get();
+                });
+                it = it->second.empty() ? next->m.erase(it) : std::next(it);
+            }
+            auto expected = cur;
+            if (fan_.compare_exchange_strong(expected, std::move(next),
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return;
+            }
         }
     }
 
     // 扇出目标快照（锁外投递，避免持锁做序列化/IO 排布）
     std::vector<std::shared_ptr<WsConn>> fan_targets(const uint64_t key) {
+        const auto snap = fan_.load(std::memory_order_acquire);   // 无锁读（热路径）
+        const auto it = snap->m.find(key);
+        if (it == snap->m.end()) return {};
         std::vector<std::shared_ptr<WsConn>> out;
-        const std::scoped_lock lk(fan_mu);
-        const auto it = fan.find(key);
-        if (it == fan.end()) return out;
         out.reserve(it->second.size());
         for (const auto& w : it->second) {
             if (auto p = w.lock()) out.push_back(std::move(p));
@@ -331,6 +378,18 @@ struct Server::Impl {
     // 会创建 key，此后 REST 只读 tail → 历史消息静默消失。首次读时从日志重建
     // 一次（与增量部分按 seq 合并去重），之后继续靠 on_commit 增量维护。
     std::unordered_set<uint64_t> tail_rebuilt_;
+    // P5：replay 此前每次都 SegmentStore::open——扫目录 + 全链解码校验 + 建索引，
+    // 一次 GET/messages 兜底/WS subscribe 就是 O(历史长度) 的同步读盘（在 api io 线程）。
+    // 缓存只读 store 实例：read_range 是 const 且每次读自开独立 FILE*（无共享可变状态），
+    // 可跨线程共享。缓存实例的 index_ 滞后于写端新批次 → read_range 走冷路径全链读，
+    // 结果正确（list_segments 每读重扫目录，新段可见），只是少了 seek 快路径。
+    // RCU 表（与 auth/artifact/credential_pool 同模式）：读侧无锁原子快照，
+    // 未命中才 CAS 换表插入——热读路径零锁竞争。
+    struct ReplayStores {
+        std::unordered_map<uint64_t, std::shared_ptr<logdb::SegmentStore>> m;
+    };
+    mutable std::atomic<std::shared_ptr<const ReplayStores>> replay_stores_{
+        std::make_shared<const ReplayStores>()};
 
     bool allowed(const domain::SessionId sid, const domain::PrincipalId who) const {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
@@ -349,20 +408,31 @@ struct Server::Impl {
         const auto key = stream_key(e.stream.id);
         auto targets = fan_targets(key);
         if (targets.empty()) return;
-        const auto frame = bj::serialize(bj::value{event_to_json(e, id_str(e.stream.id))});
+        auto frame = std::make_shared<const std::string>(
+            bj::serialize(bj::value{event_to_json(e, id_str(e.stream.id))}));
         for (auto& conn : targets) {
-            bool hit = false;
+            // 锁内只找匹配订阅并取指针（增删保护）；游标推进在锁外原子 CAS，
+            // 避免持 conn->mu 做比较交换（原实现每事件每订阅者持锁）。
+            std::shared_ptr<Sub> match;
             {
                 const std::scoped_lock lk(conn->mu);
-                for (auto& sub : conn->subs) {
-                    if (sub.sid == e.stream.id && e.seq >= sub.next_seq) {
-                        sub.next_seq = e.seq + 1;
-                        hit = true;
+                for (const auto& sub : conn->subs) {
+                    if (sub->sid == e.stream.id) {
+                        match = sub;
                         break;
                     }
                 }
             }
-            if (hit) conn->post_text(frame);
+            if (match == nullptr) continue;
+            uint64_t cur = match->next_seq.load(std::memory_order_acquire);
+            while (e.seq >= cur) {
+                if (match->next_seq.compare_exchange_weak(cur, e.seq + 1,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                    conn->post_shared_frame(frame);
+                    break;
+                }
+            }
         }
     }
 
@@ -423,13 +493,33 @@ struct Server::Impl {
     }
 
     // 只读重放（REST 历史 / WS sync；与写端共享段文件）
+    // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
     Result<std::vector<events::EventEnvelope>> replay(const domain::SessionId sid,
                                                       const uint64_t from,
                                                       const std::size_t limit) const {
-        auto store = logdb::SegmentStore::open(
+        const auto key = domain::ulid_key(sid);
+        {
+            const auto snap = replay_stores_.load(std::memory_order_acquire);   // 无锁读
+            const auto it = snap->m.find(key);
+            if (it != snap->m.end()) return it->second->read_range(from, limit);
+        }
+        auto opened = logdb::SegmentStore::open(
             owner->cfg_.store_root / sid.str(),
             events::StreamRef{events::StreamKind::Session, sid.bytes()}, 0);
-        if (!store) return unexpected(store.error());
+        if (!opened) return unexpected(opened.error());
+        auto store = std::make_shared<logdb::SegmentStore>(std::move(opened.value()));
+        // CAS 换表（并发首开只会多重 open 一次，最终同值实例；读侧始终看到完整表）
+        for (;;) {
+            const auto cur = replay_stores_.load(std::memory_order_acquire);
+            auto next = std::make_shared<ReplayStores>(*cur);
+            next->m.insert_or_assign(key, store);
+            auto expected = cur;
+            if (replay_stores_.compare_exchange_strong(expected, std::move(next),
+                                                      std::memory_order_acq_rel,
+                                                      std::memory_order_acquire)) {
+                break;
+            }
+        }
         return store->read_range(from, limit);
     }
 };
@@ -879,13 +969,15 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                     // 同一连接对同一会话重复 subscribe 必须更新游标而非追加：
                     // 否则 subs 随重复订阅线性增长，publish/signal 每帧遍历放大。
                     auto it = std::find_if(conn->subs.begin(), conn->subs.end(),
-                                           [&](const auto& s) { return s.sid == sid->bytes(); });
+                                           [&](const auto& s) { return s->sid == sid->bytes(); });
                     if (it == conn->subs.end()) {
-                        auto& sub = conn->subs.emplace_back();
-                        sub.sid = sid->bytes();
-                        sub.next_seq = last + 1;
+                        auto sub = std::make_shared<Sub>();
+                        sub->sid = sid->bytes();
+                        sub->next_seq.store(last + 1, std::memory_order_release);
+                        conn->subs.push_back(std::move(sub));
                     } else {
-                        it->next_seq = last + 1;   // 续订：以本次 sync 的 to_seq 为准
+                        (*it)->next_seq.store(last + 1,
+                                              std::memory_order_release);   // 续订：以本次 sync 的 to_seq 为准
                     }
                 }
                 impl.fan_attach(Server::Impl::stream_key(sid->bytes()), conn);   // E3.5
@@ -899,7 +991,9 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                     const auto sid = SessionId::from_string(str.substr(8));
                     if (!sid.has_value()) continue;
                     std::erase_if(conn->subs,
-                                  [&](const Sub& sub) { return sub.sid == sid->bytes(); });
+                                  [&](const std::shared_ptr<Sub>& sub) {
+                                      return sub->sid == sid->bytes();
+                                  });
                 }
             }
             for (const auto& s : msg["streams"].as_array()) {
@@ -915,7 +1009,8 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                          {"type", msg.contains("type") ? bj::value_to<std::string>(msg["type"])
                                                        : std::string{"typing"}}};
             if (msg.contains("payload")) f["payload"] = msg["payload"];
-            const auto frame = bj::serialize(bj::value{std::move(f)});
+            auto frame = std::make_shared<const std::string>(
+                bj::serialize(bj::value{std::move(f)}));
             // E3.5：瞬态信令同样按 stream 索引投递（仅该流订阅者，O(订阅者)）
             const auto stream_str = bj::value_to<std::string>(msg["stream"]);
             if (!stream_str.starts_with("session:")) continue;
@@ -927,13 +1022,13 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 {
                     const std::scoped_lock lk(other->mu);
                     for (const auto& sub : other->subs) {
-                        if (sub.sid == sig_sid->bytes()) {
+                        if (sub->sid == sig_sid->bytes()) {
                             hit = true;
                             break;
                         }
                     }
                 }
-                if (hit) other->post_text(frame);
+                if (hit) other->post_shared_frame(frame);
             }
         }
         } catch (...) {
