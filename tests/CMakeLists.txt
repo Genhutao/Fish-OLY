@@ -29,6 +29,7 @@ add_executable(oly_tests
     golden/test_memory_pipeline.cpp
     golden/test_memory_quality.cpp
     golden/test_shadow_prepared.cpp
+    golden/test_gate_ab.cpp
     golden/test_quota_loop.cpp
     golden/test_config_loop.cpp
     golden/test_director_loop.cpp
