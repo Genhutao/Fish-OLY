@@ -181,8 +181,9 @@ func TotalConsolidate(reps []memory.ConsolidateReport) memory.ConsolidateReport 
 }
 
 // SearchMemory 检索某角色的记忆（只在该角色库内，C7）。
+// 召回带两级标签过滤：先匹配创建用户，再匹配角色。
 func (u *UserWorld) SearchMemory(pid, q string, k int) []memory.Hit {
-	return u.MemOf(pid).Search(q, k, u.Day()+1)
+	return u.MemOf(pid).Search(q, memory.Scope{User: u.ID, Role: pid}, k, u.Day()+1)
 }
 
 // SlotsOf 返回某角色的槽视图（给 UI 撤回/恢复）。

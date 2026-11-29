@@ -102,7 +102,7 @@ func Run(st *memory.Store, qs []Question, nowDay int, k int) Report {
 	clean := 0
 
 	for _, q := range qs {
-		hits := st.Search(q.Text, k, nowDay)
+		hits := st.Search(q.Text, memory.Scope{}, k, nowDay)
 		refs := map[string]bool{}
 		for _, h := range hits {
 			for _, r := range h.Refs {

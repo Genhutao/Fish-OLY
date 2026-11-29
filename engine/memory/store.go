@@ -28,6 +28,14 @@ const (
 	nearSim = 0.55
 )
 
+// Scope 是记忆的归属标签：User 标记创建用户，Role 标记创建时的角色。
+// 召回先按 User 硬过滤（必须匹配才可召回），再按 Role 过滤，最后才做相似度打分；
+// 空值 = 不过滤（评测与兼容路径）。
+type Scope struct {
+	User string `json:"user,omitempty"`
+	Role string `json:"role,omitempty"`
+}
+
 // Member 是一条不可变的记忆。槽向量由成员重算，所以撤销就是「改状态 + 重算」。
 type Member struct {
 	ID    string   `json:"id"`
@@ -36,10 +44,14 @@ type Member struct {
 	Imp   float64  `json:"imp"`
 	W     float64  `json:"w"`
 	Refs  []string `json:"refs,omitempty"`
-	State string   `json:"state"` // active | forgotten
+	User  string   `json:"user,omitempty"` // 创建者用户标签
+	Role  string   `json:"role,omitempty"` // 创建时角色标签
+	State string   `json:"state"`          // active | forgotten
 }
 
 // Slot 是一组近重复记忆。它不含「真相」，只有成员。
+// User/Role 是槽的归属标签，以首条成员为准，只补空不覆盖——
+// 同一用户世界内同角色一库，槽内归属恒一致；召回时按槽级标签硬过滤。
 type Slot struct {
 	ID      string   `json:"id"`
 	Layer   string   `json:"layer"`
@@ -49,6 +61,8 @@ type Slot struct {
 	Imp0    float64  `json:"imp0"`
 	Hits    int      `json:"hits"`
 	Tags    []string `json:"tags"`
+	User    string   `json:"user,omitempty"`
+	Role    string   `json:"role,omitempty"`
 
 	cache Vec
 	dirty bool
@@ -123,6 +137,8 @@ type Hit struct {
 	Score  float64  `json:"score"`
 	Tags   []string `json:"tags,omitempty"`
 	Refs   []string `json:"refs,omitempty"`
+	User   string   `json:"user,omitempty"`
+	Role   string   `json:"role,omitempty"`
 }
 
 // Store 是一层记忆库。
@@ -174,15 +190,16 @@ type WriteResult struct {
 	W        float64 `json:"w"`
 }
 
-// Write 保持旧签名，给测试与评测用。
+// Write 保持旧签名，给测试与评测用（不带归属标签）。
 func (st *Store) Write(layer, text string, day int, imp float64, refs []string) (string, string) {
-	r := st.WriteDetailed(layer, text, day, imp, refs)
+	r := st.WriteDetailed(Scope{}, layer, text, day, imp, refs)
 	return r.SlotID, r.Action
 }
 
 // WriteDetailed 写入一条记忆。动作 ∈ {new, merge, append, dup}。
 // merge / append 的区别只在成员权重，写入路径不再改写槽向量。
-func (st *Store) WriteDetailed(layer, text string, day int, imp float64, refs []string) WriteResult {
+// sc 会落到成员与槽上：不同归属（user/role）的槽即使文本相近也不得并入。
+func (st *Store) WriteDetailed(sc Scope, layer, text string, day int, imp float64, refs []string) WriteResult {
 	if imp <= 0 {
 		imp = 3
 	}
@@ -194,6 +211,10 @@ func (st *Store) WriteDetailed(layer, text string, day int, imp float64, refs []
 	var target *Slot
 	best := -1.0
 	for _, s := range st.layerSlot(layer) {
+		// 归属隔离：只并入同 user/role（或未打标的旧槽）的槽。
+		if scopeConflict(s, sc) {
+			continue
+		}
 		sim := Sim(v, s.Vec())
 		if sim > best {
 			best, target = sim, s
@@ -207,12 +228,12 @@ func (st *Store) WriteDetailed(layer, text string, day int, imp float64, refs []
 	}
 
 	if target != nil && best > st.MergeSim && len(target.active()) < maxBindings {
-		m := st.addMember(target, text, day, imp, 1.0, refs)
+		m := st.addMember(target, sc, text, day, imp, 1.0, refs)
 		st.Merges++
 		return WriteResult{SlotID: target.ID, MemberID: m.ID, Action: "merge", W: 1.0}
 	}
 	if target != nil && best > st.NearSim && len(target.active()) < maxBindings {
-		m := st.addMember(target, text, day, imp, 0.25, refs)
+		m := st.addMember(target, sc, text, day, imp, 0.25, refs)
 		st.Appends++
 		return WriteResult{SlotID: target.ID, MemberID: m.ID, Action: "append", W: 0.25}
 	}
@@ -224,11 +245,14 @@ func (st *Store) WriteDetailed(layer, text string, day int, imp float64, refs []
 		LastDay: day,
 		Imp0:    imp,
 		Tags:    Tag(text),
+		User:    sc.User,
+		Role:    sc.Role,
 		dirty:   true,
 	}
 	member := Member{
 		ID: newID("mem"), Text: text, Day: day,
 		Imp: imp, W: 1, Refs: refs, State: "active",
+		User: sc.User, Role: sc.Role,
 	}
 	slot.Members = []Member{member}
 	st.slots[slot.ID] = slot
@@ -236,15 +260,35 @@ func (st *Store) WriteDetailed(layer, text string, day int, imp float64, refs []
 	return WriteResult{SlotID: slot.ID, MemberID: member.ID, Action: "new", W: 1}
 }
 
-func (st *Store) addMember(s *Slot, text string, day int, imp, w float64, refs []string) Member {
+// scopeConflict 判断槽的归属标签与写入 scope 是否冲突。
+// 未打标的槽（旧数据/评测）与任何 scope 都兼容。
+func scopeConflict(s *Slot, sc Scope) bool {
+	if sc.User != "" && s.User != "" && s.User != sc.User {
+		return true
+	}
+	if sc.Role != "" && s.Role != "" && s.Role != sc.Role {
+		return true
+	}
+	return false
+}
+
+func (st *Store) addMember(s *Slot, sc Scope, text string, day int, imp, w float64, refs []string) Member {
 	m := Member{
 		ID: newID("mem"), Text: text, Day: day,
 		Imp: imp, W: w, Refs: refs, State: "active",
+		User: sc.User, Role: sc.Role,
 	}
 	s.Members = append(s.Members, m)
 	s.LastDay = maxInt(s.LastDay, day)
 	if imp > s.Imp0 {
 		s.Imp0 = imp
+	}
+	// 槽归属以首条成员为准，只补空不覆盖。
+	if s.User == "" {
+		s.User = sc.User
+	}
+	if s.Role == "" {
+		s.Role = sc.Role
 	}
 	s.dirty = true
 	for _, t := range Tag(text) {
@@ -256,7 +300,9 @@ func (st *Store) addMember(s *Slot, text string, day int, imp, w float64, refs [
 }
 
 // Search 分层独立 top-k，再按分数合并。标签只做「词面零重合」时的保底。
-func (st *Store) Search(query string, k int, nowDay int) []Hit {
+// sc 是两级召回门槛：① user 硬过滤，必须匹配创建用户，否则一律不可召回；
+// ② user 命中后再按 role 过滤，召回对应角色的记忆。空值 = 不过滤。
+func (st *Store) Search(query string, sc Scope, k, nowDay int) []Hit {
 	if k <= 0 {
 		k = 3
 	}
@@ -269,6 +315,14 @@ func (st *Store) Search(query string, k int, nowDay int) []Hit {
 
 	for _, layer := range Layers {
 		for _, s := range st.layerSlot(layer) {
+			// ① user 硬门槛：不匹配创建用户的记忆不可召回（未打标的槽只在空 scope 下可见）。
+			if sc.User != "" && s.User != sc.User {
+				continue
+			}
+			// ② role 过滤：user 命中后限定到对应角色。
+			if sc.Role != "" && s.Role != sc.Role {
+				continue
+			}
 			sim := Sim(qv, s.Vec())
 			age := float64(maxInt(0, nowDay-s.LastDay))
 			strength := 30 * clamp(s.Imp0, 0.8, 4)
@@ -292,6 +346,7 @@ func (st *Store) Search(query string, k int, nowDay int) []Hit {
 			out = append(out, Hit{
 				SlotID: s.ID, Layer: s.Layer, Text: s.text(),
 				Score: score, Tags: s.Tags, Refs: s.refs(),
+				User: s.User, Role: s.Role,
 			})
 		}
 	}
@@ -365,6 +420,8 @@ type SlotView struct {
 	LastDay int      `json:"lastDay"`
 	Imp0    float64  `json:"imp0"`
 	Tags    []string `json:"tags"`
+	User    string   `json:"user,omitempty"`
+	Role    string   `json:"role,omitempty"`
 	Vec     string   `json:"vec"`
 }
 
@@ -377,7 +434,7 @@ func (st *Store) Slots() []SlotView {
 		out = append(out, SlotView{
 			ID: s.ID, Layer: s.Layer, Text: s.text(), Members: s.Members,
 			Hits: s.Hits, Day: s.Day, LastDay: s.LastDay, Imp0: s.Imp0,
-			Tags: s.Tags, Vec: st.fingerprintLocked(s),
+			Tags: s.Tags, User: s.User, Role: s.Role, Vec: st.fingerprintLocked(s),
 		})
 	}
 	return out
@@ -475,6 +532,13 @@ func (st *Store) Consolidate(nowDay int) ConsolidateReport {
 				if b.Imp0 > a.Imp0 {
 					a.Imp0 = b.Imp0
 				}
+				// 归属标签只补空：同库内 user/role 恒一致，这里只是防御旧槽未打标的情况。
+				if a.User == "" {
+					a.User = b.User
+				}
+				if a.Role == "" {
+					a.Role = b.Role
+				}
 				for _, t := range b.Tags {
 					if !contains(a.Tags, t) {
 						a.Tags = append(a.Tags, t)
@@ -569,7 +633,8 @@ func (st *Store) Reset() {
 
 // ApplyWrite 用事件里带的显式 id 落一条成员。
 // id 必须来自事件，不能在这里重新生成——否则重放两次得到两个不同的库。
-func (st *Store) ApplyWrite(slotID, memberID, layer, text string, day int, imp, w float64, refs []string) {
+// sc 是归属标签（world 层从事件 Data 取，旧事件缺失时回退 uid/pid）。
+func (st *Store) ApplyWrite(sc Scope, slotID, memberID, layer, text string, day int, imp, w float64, refs []string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if w <= 0 {
@@ -582,7 +647,7 @@ func (st *Store) ApplyWrite(slotID, memberID, layer, text string, day int, imp, 
 	if !ok {
 		s = &Slot{
 			ID: slotID, Layer: layer, Day: day, LastDay: day,
-			Imp0: imp, Tags: Tag(text), dirty: true,
+			Imp0: imp, Tags: Tag(text), User: sc.User, Role: sc.Role, dirty: true,
 		}
 		st.slots[slotID] = s
 		st.order = append(st.order, slotID)
@@ -595,10 +660,17 @@ func (st *Store) ApplyWrite(slotID, memberID, layer, text string, day int, imp, 
 	s.Members = append(s.Members, Member{
 		ID: memberID, Text: text, Day: day, Imp: imp, W: w,
 		Refs: refs, State: "active",
+		User: sc.User, Role: sc.Role,
 	})
 	s.LastDay = maxInt(s.LastDay, day)
 	if imp > s.Imp0 {
 		s.Imp0 = imp
+	}
+	if s.User == "" {
+		s.User = sc.User
+	}
+	if s.Role == "" {
+		s.Role = sc.Role
 	}
 	for _, t := range Tag(text) {
 		if !contains(s.Tags, t) {
@@ -641,6 +713,13 @@ func (st *Store) ApplyConsolidate(rep ConsolidateReport) {
 		dst.LastDay = maxInt(dst.LastDay, src.LastDay)
 		if src.Imp0 > dst.Imp0 {
 			dst.Imp0 = src.Imp0
+		}
+		// 归属标签与实时 Consolidate 同步补齐，保证重放逐位一致。
+		if dst.User == "" {
+			dst.User = src.User
+		}
+		if dst.Role == "" {
+			dst.Role = src.Role
 		}
 		// tags 必须与实时 Consolidate 同步合并，否则重放后的槽标签偏少、打分走样。
 		for _, t := range src.Tags {

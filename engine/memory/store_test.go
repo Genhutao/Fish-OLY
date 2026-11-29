@@ -62,7 +62,7 @@ func TestForgetKeepsSiblings(t *testing.T) {
 		t.Fatalf("期望 1 活跃 1 撤回，实际 %+v", s)
 	}
 	// 槽还在，检索仍然能命中剩下的那条。
-	hits := st.Search("旧书店 猫", 3, 1)
+	hits := st.Search("旧书店 猫", Scope{}, 3, 1)
 	if len(hits) == 0 {
 		t.Fatal("撤掉一条成员后，槽不应该整个消失")
 	}
@@ -89,15 +89,16 @@ func TestLayerIsolation(t *testing.T) {
 	}
 }
 
-// 巩固合并后，实时路径与重放路径必须产出完全相同的槽（含 tags）。
+// 巩固合并后，实时路径与重放路径必须产出完全相同的槽（含 tags 与 user/role 归属）。
 // tags 参与检索打分，两边不一致会让重启后的分数漂移。
 func TestConsolidateReplayConsistency(t *testing.T) {
 	seed := func(st *Store) *Store {
 		// 用事件重放路径造两个同文本的槽（重放不做相似度归并），
 		// 巩固时它们的向量相同，必然触发合并。
-		st.ApplyWrite("slot-a", "mem-a1", "F", "我妈住院了，是高血压", 1, 3.5, 1, []string{"f1"})
-		st.ApplyWrite("slot-b", "mem-b1", "F", "我妈住院了，是高血压", 1, 3.5, 1, []string{"f2"})
-		st.ApplyWrite("slot-c", "mem-c1", "E", "昨天在旧书店避雨", 1, 3, 1, nil)
+		sc := Scope{User: "u1", Role: "p1"}
+		st.ApplyWrite(sc, "slot-a", "mem-a1", "F", "我妈住院了，是高血压", 1, 3.5, 1, []string{"f1"})
+		st.ApplyWrite(sc, "slot-b", "mem-b1", "F", "我妈住院了，是高血压", 1, 3.5, 1, []string{"f2"})
+		st.ApplyWrite(sc, "slot-c", "mem-c1", "E", "昨天在旧书店避雨", 1, 3, 1, nil)
 		return st
 	}
 	live := seed(NewStore())
@@ -127,5 +128,114 @@ func TestConsolidateReplayConsistency(t *testing.T) {
 				t.Fatalf("tags 内容不一致: live=%v replay=%v", lv.Tags, rv.Tags)
 			}
 		}
+		// 归属标签也要与实时路径一致
+		if lv.User != rv.User || lv.Role != rv.Role {
+			t.Fatalf("user/role 不一致: live=(%s,%s) replay=(%s,%s)", lv.User, lv.Role, rv.User, rv.Role)
+		}
+		if lv.User != "u1" || lv.Role != "p1" {
+			t.Fatalf("巩固合并不该丢归属标签，实际 (%s,%s)", lv.User, lv.Role)
+		}
+	}
+}
+
+// ── 归属标签：user 硬门槛 + role 二级过滤 ─────────────────────────────────
+
+// user 标签是召回的硬门槛：同库里别的用户写的记忆，user 不匹配就一律不可召回。
+func TestUserGateBlocksCrossUserRecall(t *testing.T) {
+	st := NewStore()
+	a := Scope{User: "alice", Role: "p-a"}
+	b := Scope{User: "bob", Role: "p-b"}
+	st.WriteDetailed(a, "F", "我喜欢在深夜写代码，越晚越清醒", 1, 4, nil)
+	st.WriteDetailed(b, "F", "我养了一只叫团子的橘猫", 1, 4, nil)
+
+	// 各自能召回自己的记忆，且 Hit 自带归属。
+	hitsA := st.Search("深夜写代码", a, 5, 1)
+	if len(hitsA) == 0 || hitsA[0].User != "alice" {
+		t.Fatalf("alice 应召回自己的记忆并带 user 标签，实际 %+v", hitsA)
+	}
+	hitsB := st.Search("团子的橘猫", b, 5, 1)
+	if len(hitsB) == 0 || hitsB[0].User != "bob" {
+		t.Fatalf("bob 应召回自己的记忆并带 user 标签，实际 %+v", hitsB)
+	}
+
+	// 硬门槛：user 不匹配时，对方的内容即使精确命中也一律不出现。
+	for _, h := range st.Search("深夜写代码", b, 5, 1) {
+		if h.User != "bob" {
+			t.Fatalf("bob 不应召回别人的记忆，实际 %+v", h)
+		}
+	}
+	for _, h := range st.Search("团子的橘猫", a, 5, 1) {
+		if h.User != "alice" {
+			t.Fatalf("alice 不应召回别人的记忆，实际 %+v", h)
+		}
+	}
+}
+
+// role 过滤在 user 命中后进行：只召回对应角色的记忆，不回退到同用户其他角色。
+func TestRoleGateAfterUserMatch(t *testing.T) {
+	st := NewStore()
+	u := "alice"
+	st.WriteDetailed(Scope{User: u, Role: "p-chizuru"}, "F", "我最喜欢雨夜屋檐下的滴水声", 1, 4, nil)
+	st.WriteDetailed(Scope{User: u, Role: "p-el"}, "F", "我最讨厌别人乱动我的工具箱", 1, 4, nil)
+
+	// user + role 都匹配：只出对应角色。
+	hits := st.Search("雨夜屋檐下的滴水声", Scope{User: u, Role: "p-chizuru"}, 5, 1)
+	if len(hits) == 0 || hits[0].Role != "p-chizuru" {
+		t.Fatalf("应召回 p-chizuru 的记忆，实际 %+v", hits)
+	}
+	for _, h := range st.Search("乱动我的工具箱", Scope{User: u, Role: "p-chizuru"}, 5, 1) {
+		if h.Role != "p-chizuru" {
+			t.Fatalf("role 不匹配时不应回退到其他角色的记忆，实际 %+v", h)
+		}
+	}
+
+	// 只给 user 不给 role：该用户所有角色的记忆都可见。
+	roles := map[string]bool{}
+	for _, q := range []string{"雨夜屋檐下的滴水声", "乱动我的工具箱"} {
+		for _, h := range st.Search(q, Scope{User: u}, 5, 1) {
+			roles[h.Role] = true
+		}
+	}
+	if !roles["p-chizuru"] || !roles["p-el"] {
+		t.Fatalf("user 匹配、role 不设限时应可见所有角色，实际 %v", roles)
+	}
+}
+
+// 标签要贯通写入的各条路径（new/merge/dup），且跨 user 的相近文本永不并槽。
+func TestScopePropagatesToSlotsAndHits(t *testing.T) {
+	st := NewStore()
+	sc := Scope{User: "alice", Role: "p-a"}
+	r1 := st.WriteDetailed(sc, "F", "我对花生过敏，吃了会起疹子", 1, 4, nil)
+	if r1.Action != "new" {
+		t.Fatalf("首条应为 new，实际 %s", r1.Action)
+	}
+
+	// 近重复文本：merge 或 append，都必须留在同归属的槽里、带上标签。
+	r2 := st.WriteDetailed(sc, "F", "我对花生过敏，吃了会起疹子，很痒", 1, 4, nil)
+	if r2.SlotID != r1.SlotID || (r2.Action != "merge" && r2.Action != "append") {
+		t.Fatalf("近重复应并入同槽，实际 %+v", r2)
+	}
+
+	// 完全相同：dup 不加成员，槽标签不变。
+	r3 := st.WriteDetailed(sc, "F", "我对花生过敏，吃了会起疹子", 1, 4, nil)
+	if r3.Action != "dup" {
+		t.Fatalf("重复文本应为 dup，实际 %s", r3.Action)
+	}
+
+	for _, sv := range st.Slots() {
+		if sv.User != "alice" || sv.Role != "p-a" {
+			t.Fatalf("槽归属标签丢了，实际 (%s,%s)", sv.User, sv.Role)
+		}
+		for _, m := range sv.Members {
+			if m.User != "alice" || m.Role != "p-a" {
+				t.Fatalf("成员归属标签丢了，实际 (%s,%s)", m.User, m.Role)
+			}
+		}
+	}
+
+	// 跨 user 的相近（甚至相同）文本：不得并入 alice 的槽。
+	rb := st.WriteDetailed(Scope{User: "bob", Role: "p-b"}, "F", "我对花生过敏，吃了会起疹子", 1, 4, nil)
+	if rb.Action != "new" || rb.SlotID == r1.SlotID {
+		t.Fatalf("跨 user 的相近文本不该并入别人的槽，实际 %+v", rb)
 	}
 }

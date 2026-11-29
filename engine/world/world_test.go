@@ -180,6 +180,17 @@ func TestPairSessionMemoryTwoSides(t *testing.T) {
 	if ht == gt {
 		t.Fatalf("两端记忆文本相同，没有按视角写")
 	}
+	// 归属标签：写入就带 user/role，各角色落各自的标签
+	for _, sv := range u.MemOf(h).Slots() {
+		if sv.User != u.ID || sv.Role != h {
+			t.Fatalf("host 槽归属标签错: (%s,%s) 期望 (%s,%s)", sv.User, sv.Role, u.ID, h)
+		}
+	}
+	for _, sv := range u.MemOf(g).Slots() {
+		if sv.User != u.ID || sv.Role != g {
+			t.Fatalf("guest 槽归属标签错: (%s,%s) 期望 (%s,%s)", sv.User, sv.Role, u.ID, g)
+		}
+	}
 }
 
 func TestReplayEquivalence(t *testing.T) {
@@ -222,7 +233,8 @@ func worldSig(u *UserWorld) string {
 		st := u.MemOf(pid).Stats()
 		s += fmt.Sprintf(" %s:members=%d,active=%d", pid, st.Members, st.Active)
 		for _, sv := range u.MemOf(pid).Slots() {
-			s += "|" + sv.ID + ":" + sv.Vec
+			// 归属标签也进指纹：重放补标不一致会在这里炸出来。
+			s += "|" + sv.ID + ":" + sv.Vec + ":" + sv.User + ":" + sv.Role
 		}
 		// 计划 intents 状态
 		if pl := u.St.PlanOf(pid, day); pl != nil {
@@ -270,5 +282,65 @@ func TestVisitNotMetWritesNote(t *testing.T) {
 	// 访客要有记忆
 	if u.MemOf("p-chizuru").Stats().Members < 3 {
 		t.Fatal("访客没写「没见到」记忆")
+	}
+}
+
+// 旧格式的 memory.remember 事件（没有 user/role 字段）重放后必须补上归属标签：
+// user 回退到世界主人 uid，role 回退到事件解析出的角色——老用户重启不失忆。
+func TestOldMemoryEventsGetOwnerTags(t *testing.T) {
+	u := newTestWorld(t)
+	pids := u.St.OrderPersonaIDs()
+	if len(pids) < 2 {
+		t.Fatal("测试世界应有两个角色")
+	}
+
+	// ① 带 personaId 但没有 user/role：user 回退 uid，role 回退 pid。
+	u.applyMemoryEvent(Event{Type: "memory.remember", Data: map[string]any{
+		"personaId": pids[0], "slotId": "slot-old-1", "memberId": "mem-old-1", "layer": "F",
+		"text": "用户喜欢在清晨喝手冲咖啡", "day": 1, "imp": 3, "w": 1,
+		"refs": []string{"chat"}, "action": "new",
+	}})
+
+	// ② 旧单世界版连 personaId 都没有：广播给所有角色继承，各自落各自的 role 标签。
+	u.applyMemoryEvent(Event{Type: "memory.remember", Data: map[string]any{
+		"slotId": "slot-old-2", "memberId": "mem-old-2", "layer": "F",
+		"text": "用户的老猫叫团子", "day": 1, "imp": 3, "w": 1, "action": "new",
+	}})
+
+	findSlot := func(pid, slotID string) *memory.SlotView {
+		for i := range u.MemOf(pid).Slots() {
+			if sv := u.MemOf(pid).Slots()[i]; sv.ID == slotID {
+				return &sv
+			}
+		}
+		return nil
+	}
+
+	sv := findSlot(pids[0], "slot-old-1")
+	if sv == nil {
+		t.Fatal("旧事件没有重放进对应角色的库")
+	}
+	if sv.User != u.ID || sv.Role != pids[0] {
+		t.Fatalf("旧事件补标错误: (%s,%s) 期望 (%s,%s)", sv.User, sv.Role, u.ID, pids[0])
+	}
+	for _, pid := range pids {
+		sv2 := findSlot(pid, "slot-old-2")
+		if sv2 == nil {
+			t.Fatalf("广播事件没有继承到角色 %s", pid)
+		}
+		if sv2.User != u.ID || sv2.Role != pid {
+			t.Fatalf("广播事件补标错误: 角色 %s 得到 (%s,%s)", pid, sv2.User, sv2.Role)
+		}
+	}
+
+	// 补标之后必须可召回：两级过滤（user → role）不能挡住自己的旧记忆。
+	hits := u.MemOf(pids[0]).Search("清晨手冲咖啡", memory.Scope{User: u.ID, Role: pids[0]}, 5, u.Day()+1)
+	if len(hits) == 0 {
+		t.Fatal("补标后的旧记忆在两级过滤下不可召回")
+	}
+	for _, h := range hits {
+		if h.User != u.ID || h.Role != pids[0] {
+			t.Fatalf("Hit 归属标签错误: (%s,%s)", h.User, h.Role)
+		}
 	}
 }

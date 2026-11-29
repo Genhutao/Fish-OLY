@@ -384,7 +384,7 @@ func (u *UserWorld) runSession(sess *Session, tick, m int, backfill bool) {
 	p := u.St.Persona(best)
 	room := u.St.Scene(sess.SceneID)
 	history := ClipRecent(u.St.RoomMessages(sess.SceneID, 10), 8, 700)
-	hits := u.MemOf(best).Search(u.lastSceneText(sess.SceneID), 2, u.Day()+1)
+	hits := u.MemOf(best).Search(u.lastSceneText(sess.SceneID), memory.Scope{User: u.ID, Role: best}, 2, u.Day()+1)
 	system, memBlock := Assemble(*p, room, hits, 80)
 	peer := peerID(sess, best)
 	userText := fmt.Sprintf("（场景进行中，以「%s」的身份自然地说一句，不要长篇大论。）", p.Name)
@@ -536,15 +536,16 @@ func (u *UserWorld) closeSession(sess *Session, backfill bool) {
 	}})
 }
 
-// rememberFor 给指定角色的记忆库写入并落事件（事件里带 personaId，重放才知道写谁）。
+// rememberFor 给指定角色的记忆库写入并落事件（事件里带 personaId 与 user/role 标签，重放才知道写谁、归谁）。
 func (u *UserWorld) rememberFor(pid, layer, text string, day int, imp float64, refs []string) {
-	r := u.MemOf(pid).WriteDetailed(layer, text, day, imp, refs)
+	r := u.MemOf(pid).WriteDetailed(memory.Scope{User: u.ID, Role: pid}, layer, text, day, imp, refs)
 	if r.Action == "dup" {
 		return
 	}
 	u.append(Event{Type: "memory.remember", Data: map[string]any{
 		"personaId": pid, "slotId": r.SlotID, "memberId": r.MemberID, "layer": layer,
 		"text": text, "day": day, "imp": imp, "w": r.W, "refs": refs, "action": r.Action,
+		"user": u.ID, "role": pid,
 	}})
 }
 
@@ -625,9 +626,22 @@ func (u *UserWorld) applyMemoryEvent(ev Event) {
 
 func (u *UserWorld) applyMemoryEventFor(pid string, ev Event) {
 	mem := u.MemOf(pid)
+	// 归属标签：优先取事件里的 user/role；旧事件没有就回退
+	// 「本世界的主人 + 该角色」（用户世界本就属于一个 uid，角色继承共同经历时各自落各自的标签）。
+	sc := memory.Scope{
+		User: str(ev.Data["user"]),
+		Role: str(ev.Data["role"]),
+	}
+	if sc.User == "" {
+		sc.User = u.ID
+	}
+	if sc.Role == "" {
+		sc.Role = pid
+	}
 	switch ev.Type {
 	case "memory.remember":
 		mem.ApplyWrite(
+			sc,
 			str(ev.Data["slotId"]), str(ev.Data["memberId"]), str(ev.Data["layer"]),
 			str(ev.Data["text"]), int(num(ev.Data["day"])), num(ev.Data["imp"]), num(ev.Data["w"]),
 			strs(ev.Data["refs"]),
