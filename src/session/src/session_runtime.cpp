@@ -55,6 +55,8 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
+    rt.step_trace_ = deps.step_trace;
+    rt.last_activity_ms_ = now_ms;
     rt.effective_ = config::finalize(config::Values{});
 
     // seq 0 = session.created（04 §3 流开篇；prev_hash = 创世常量）
@@ -131,6 +133,12 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.has_compaction_ = !rec->shadowed_seqs.empty();   // P05：回滚重建判据随重放复原
     rt.paused_ = rec->paused;
     rt.frozen_ = rec->frozen;
+    rt.step_trace_ = deps.step_trace;
+    rt.last_activity_ms_ = now_ms;
+    // P32：虚拟时钟从事件流复原（rate/skipped/最后锚点）——快进的跳变必须原样
+    // 回来，否则重启后"跳过两天"会被误读成"执行了两天"。
+    rt.clock_.restore(rec->virtual_tick, rec->rate_milli, rec->skipped_total,
+                      static_cast<ClockScope>(rec->clock_scope));
 
     // ── P05 崩溃恢复：有 start 无 end = 上次进程死在压缩中途 ────────────
     // 锁持久化在事件流里，必须显式清：补写一条 board.compact.recovered 并落盘
@@ -208,13 +216,15 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
 
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     std::size_t produced = 0;
-    ++ticks_;
+    open_turn(now_ms, manual_step_);
+    manual_step_ = false;
     const auto* s = registry_->session(id_);
 
         // 感知装配（06 §2：感知输入 = 事实事件与 tick）。E2.1 单源：窗口直接
         // 引用投影尾段（零拷贝驻留），新到 = 消费游标之上的尾部区间。
         TickContext ctx;
         ctx.tick = ticks_;
+        ctx.virtual_tick = clock_.virtual_tick();
         ctx.now_ms = now_ms;
         ctx.stream_key = key(id_);
         ctx.registry = registry_;
@@ -235,7 +245,17 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
             emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
         };
         for (auto& [persona, driver] : drivers_) {
+            // P13：step 边界先过 pre_step（可拒绝，拒绝不占号）；step.start 记号在
+            // begin_step 内、step.end 在 end_step 内（观测面可关，状态机恒在）。
+            StepView view;
+            view.turn = turn_;
+            view.step = step_;
+            view.persona = persona;
+            view.virtual_tick = clock_.virtual_tick();
+            view.paused = paused_;
+            if (!begin_step(persona, tick_cmd, view)) continue;
             auto oc = driver->on_tick(ctx);
+            end_step(persona, tick_cmd, view, oc);
             if (oc.speak) ++produced;
             apply_outcome(persona, oc, tick_cmd);
         }
@@ -291,17 +311,21 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
         p.u8(static_cast<std::uint8_t>(oc.error_class));
         p.text(oc.error_type);
         p.u32(oc.switch_count);
+        // P32：绝对虚拟拍号（追加在尾部；重放取它作时钟锚点，见 replay.cpp）
+        p.u64(clock_.virtual_tick());
         emit_fact(events::EventKind::Fact, tick_cmd, "decision.recorded", std::move(p).take());
     }
 }
 
 boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t now_ms) {
     std::size_t produced = 0;
-    ++ticks_;
+    open_turn(now_ms, manual_step_);
+    manual_step_ = false;
     const auto* s = registry_->session(id_);
 
     TickContext ctx;
     ctx.tick = ticks_;
+    ctx.virtual_tick = clock_.virtual_tick();
     ctx.now_ms = now_ms;
     ctx.stream_key = key(id_);
     ctx.registry = registry_;
@@ -323,12 +347,93 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
         emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
     };
     for (auto& [persona, driver] : drivers_) {
+        StepView view;
+        view.turn = turn_;
+        view.step = step_;
+        view.persona = persona;
+        view.virtual_tick = clock_.virtual_tick();
+        view.paused = paused_;
+        if (!begin_step(persona, tick_cmd, view)) continue;
         auto oc = co_await driver->async_tick(ctx);   // 网关 co_await（会话 loop 不阻塞）
+        end_step(persona, tick_cmd, view, oc);
         if (oc.speak) ++produced;
         apply_outcome(persona, oc, tick_cmd);
     }
     if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
     co_return produced;
+}
+
+void SessionRuntime::open_turn(const uint64_t now_ms, const bool manual) {
+    ++ticks_;
+    ++turn_;
+    step_ = 0;                 // 新 turn：步号从 0 起（被 reject 的步不占号，见 begin_step）
+    manual_step_ = manual;
+    if (activity_pending_) {
+        last_activity_ms_ = now_ms;
+        activity_pending_ = false;
+    }
+    // 收件边界（P13）：turn 打开 = next_turn 收件被消费。context_only 永不在此消费
+    // ——它只进装配，不推动生命周期（inject 的叙事不该"叫醒"角色）。
+    turn_inbox_.clear();
+    // P32：一个物理拍 = rate 个虚拟拍（物理频率不变，只是"每拍走多远"可变）
+    clock_.on_physical_ticks(1);
+}
+
+bool SessionRuntime::begin_step(const domain::PrincipalId persona, const Command& tick_cmd,
+                                const StepView& base) {
+    (void)persona;
+    // pre_step waterfall：拒绝 = 本次不执行、不消耗步号（"拒绝不是执行"）。
+    // 拒绝原因落 step.end{rejected}，调用方下次拿到的还是同一个步号。
+    if (pre_step_) {
+        const auto v = pre_step_(base);
+        if (!v.proceed) {
+            emit_step("step.end", tick_cmd, base, "rejected",
+                      v.reason.empty() ? "pre_step" : v.reason);
+            return false;
+        }
+    }
+    step_inbox_.clear();   // 本步开工：next_step 收件被消费
+    if (step_trace_) {
+        codec::Encoder p;
+        p.u64(base.turn);
+        p.u32(base.step);
+        p.ulid(base.persona.bytes());
+        p.u64(base.virtual_tick);
+        p.u8(base.paused ? 1 : 0);
+        emit_fact(events::EventKind::Notification, tick_cmd, "step.start", std::move(p).take());
+    }
+    ++step_;
+    return true;
+}
+
+void SessionRuntime::end_step(const domain::PrincipalId persona, const Command& tick_cmd,
+                              const StepView& view, const TickOutcome& oc) {
+    (void)persona;
+    if (!step_trace_) return;
+    codec::Encoder p;
+    p.u64(view.turn);
+    p.u32(view.step);
+    p.ulid(view.persona.bytes());
+    p.u64(view.virtual_tick);
+    p.text(oc.cancelled ? "cancelled" : "ok");
+    p.u8(oc.speak ? 1 : 0);
+    p.u8(oc.fallback ? 1 : 0);
+    emit_fact(events::EventKind::Notification, tick_cmd, "step.end", std::move(p).take());
+}
+
+void SessionRuntime::emit_step(const char* type, const Command& cmd, const StepView& view,
+                               std::string status, std::string reason) {
+    // 观测面开关（Deps::step_trace）：默认关，理由见头文件——默认落盘会让既有黄金流
+    // 的 seq 布局整体平移，锚哈希被迫重新基线化（削弱 Gate A）。
+    if (!step_trace_) return;
+    codec::Encoder p;
+    p.u64(view.turn);
+    p.u32(view.step);
+    p.ulid(view.persona.bytes());
+    p.u64(view.virtual_tick);
+    p.text(std::move(status));
+    p.text(std::move(reason));
+    emit_fact(events::EventKind::Notification, cmd, type, std::move(p).take());
 }
 
 std::size_t SessionRuntime::advance_clock(const uint64_t now_ms) {
@@ -458,6 +563,17 @@ Result<void> SessionRuntime::check_permission(const Command& cmd, std::string& r
         case CmdAction::CompactBoard:
             d = judge(domain::Action::CompactBoard);
             break;
+        case CmdAction::ClockSet:
+            // P32 ②：本会话变速 = 导演权（Admin+）；world / principal_attributed
+            // 会牵动同 Canon 的他人会话 → 走 ClockControl（当前同为 Admin+，但
+            // 拒绝原因与后续跨会话传播检查在此分叉）。
+            d = (cmd.text.empty() || cmd.text == "session")
+                    ? judge(domain::Action::DirectorControl)
+                    : judge(domain::Action::ClockControl);
+            break;
+        case CmdAction::ClockFastForward:
+            d = judge(domain::Action::ClockControl);
+            break;
         case CmdAction::Tick:
             d = Decision::ok();   // 系统事件（调度器来源）
             break;
@@ -489,9 +605,19 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             emit_fact(events::EventKind::Fact, cmd, "message.appended", std::move(p).take());
             ++produced;
             if (s != nullptr) {
-                s->messages.push_back(domain::Msg{s->head_seq - 1, cmd.actor, cmd.text});   // 投影更新（单源）
-                if (auto* m = s->member(cmd.actor); m != nullptr) m->read_seq = s->head_seq - 1;
+                const auto seq = s->head_seq - 1;
+                s->messages.push_back(domain::Msg{seq, cmd.actor, cmd.text});   // 投影更新（单源）
+                if (auto* m = s->member(cmd.actor); m != nullptr) m->read_seq = seq;
+                // P13 收件边界：消息按目的进入不同消费点。投影一致（都是同一条消息），
+                // 差别只在"谁来取它"——next_turn 等 turn 打开，next_step 等本步收尾，
+                // context_only 谁也不取（只进装配）。
+                switch (cmd.inbox_target) {
+                    case InboxTarget::NextTurn: turn_inbox_.push_back(seq); break;
+                    case InboxTarget::NextStep: step_inbox_.push_back(seq); break;
+                    case InboxTarget::ContextOnly: ++context_only_; break;
+                }
             }
+            activity_pending_ = true;   // 有人说话 = 活动（P31 dormant 判据在下个 turn 重置）
             break;
         }
         case CmdAction::AdvanceRead:
@@ -540,6 +666,13 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
         case CmdAction::DirectorPause:
             paused_ = true;
             frozen_ = cmd.text == "full";   // mode 复用 text："autonomy"（默认）| "full"
+            // P13：暂停 = 不开新 turn + 取消在途 step（11 §2）。两条缺一不可——
+            // 只摘槽的话，已经在飞的那一步还会落一条 decision.recorded，
+            // 于是"暂停后世界还在动"（半截结果）。
+            for (auto& [persona, driver] : drivers_) {
+                (void)persona;
+                driver->cancel_inflight();
+            }
             OLY_LOG_DEBUG(session, "session director op=pause mode={} sid={}",
                           frozen_ ? "full" : "autonomy", id_.str());
             emit_fact(events::EventKind::Fact, cmd, "director.paused", [&] {
@@ -567,7 +700,10 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 return std::move(p).take();
             }());
             for (uint64_t i = 0; i < n; ++i) {
-                // 合成拍钟（确定性）：拍号 × 周期；paused 下 on_tick 不自续登记
+                // 合成拍钟（确定性）：拍号 × 周期；paused 下 on_tick 不自续登记。
+                // P13：step(n) = 显式开 n 个 turn（不是"补跑 n 拍"——暂停期间
+                // 没有时间流逝，这 n 个 turn 是被导演逐个点开的）。
+                manual_step_ = true;
                 (void)on_tick(ticks_ * tick_period_ms_ + tick_period_ms_);
                 ++produced_steps;
             }
@@ -586,7 +722,53 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             if (auto* s2 = registry_->session(id_); s2 != nullptr) {
                 s2->messages.push_back(domain::Msg{s2->head_seq - 1, cmd.actor, cmd.text});
             }
+            // P13：注入 = context_only（叙事进上下文，但不"叫醒"角色、不开 turn）；
+            // P31：被注入即视为"有人来了"，dormant 计时重置。
+            ++context_only_;
+            activity_pending_ = true;
             return 1;
+        }
+        case CmdAction::ClockSet: {
+            // ── P32 ② 导演层变速 ──────────────────────────────────────
+            // read_seq = 千分比（4000 = 4×）；text = 作用域。变速不产生拍、
+            // 不改拍频、不新增调度器——只改"每物理拍走多远"（余数进位见 VirtualClock）。
+            const auto scope = cmd.text == "world" ? ClockScope::World
+                              : cmd.text == "principal_attributed"
+                                  ? ClockScope::PrincipalAttributed
+                                  : ClockScope::Session;
+            const auto rate = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(cmd.read_seq, VirtualClock::kMaxRateMilli));
+            const auto old = clock_.set_rate(rate, scope);
+            OLY_LOG_DEBUG(session, "session clock set_rate {}->{} scope={} sid={}", old,
+                          clock_.rate_milli(), clock_scope_name(scope), id_.str());
+            codec::Encoder p;
+            p.u32(clock_.rate_milli());
+            p.u8(static_cast<std::uint8_t>(scope));
+            p.u8(static_cast<std::uint8_t>(ClockScope::Session));   // 保留位：旧作用域
+            p.u32(old);
+            emit_fact(events::EventKind::Fact, cmd, "clock.set_rate", std::move(p).take());
+            return 0;
+        }
+        case CmdAction::ClockFastForward: {
+            // ── P32 ③ 用户视图层快进 ──────────────────────────────────
+            // 跳变而非逐拍补算：两天的虚拟时间若真的跑两天决策，既烧钱又改世界线。
+            // 所以只推进虚拟时钟并记 clock.skipped，**一拍都不执行**。
+            const auto delta = cmd.read_seq;
+            if (delta == 0) {
+                codec::Encoder p;
+                p.text("clock:zero-delta");
+                emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
+                return 0;
+            }
+            const auto [from, to] = clock_.fast_forward(delta);
+            OLY_LOG_DEBUG(session, "session clock fast_forward {}->{} reason={} sid={}", from, to,
+                          cmd.text, id_.str());
+            codec::Encoder p;
+            p.u64(from);
+            p.u64(to);
+            p.text(cmd.text.empty() ? std::string{"user_fast_forward"} : cmd.text);
+            emit_fact(events::EventKind::Fact, cmd, "clock.skipped", std::move(p).take());
+            return 0;
         }
         case CmdAction::DirectorRollback: {
             // 回滚协议（11 §4）：日志不可变 → 投影层时间线重置（快照+重放同一份代码）

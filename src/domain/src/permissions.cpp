@@ -79,6 +79,15 @@ Decision check_impl(const Src& src, const Sess& s, const Action action, const Pr
             }
             return Decision::ok();
 
+        case Action::ClockControl:
+            // P32 ②：变速作用域可能是 world / principal_attributed（会牵动同 Canon 的
+            // 他人会话与归属主体）→ 一律 Admin+ 审批；纯 session 作用域由调用方
+            // 先按 DirectorControl 放行（Owner/Admin 均可），不重复收窄。
+            if (!chain) {
+                if (const auto d = require_member(s, actor, SessionRole::Admin); !d.allow) return d;
+            }
+            return Decision::ok();
+
         case Action::ConfigSet:
         case Action::RecallMessage:
             if (!chain) {

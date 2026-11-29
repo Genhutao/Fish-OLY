@@ -15,6 +15,7 @@ enum class Action : uint8_t {
     SetRole,         // Owner；不能改动 Owner 自身
     TransferSession, // Owner
     DirectorControl, // Admin+（pause/step/inject/schedule，11 §1）
+    ClockControl,    // Admin+（P32：变速作用域含他人成员时的审批门栏；session 作用域 Owner 即可）
     Rollback,        // Owner（11 §1）
     CompactBoard,    // Owner：压缩投影（改模型可见历史 = 与回滚同级的书写权）
     ConfigSet,       // Admin+（会话级配置，08 §2）；包络钳制在准入点执行

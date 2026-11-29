@@ -24,6 +24,7 @@ namespace oly::session {
 // 窗口直接引用领域投影（E2.1 单源：感知缓冲已退化为投影上的索引区间，无拷贝驻留）。
 struct TickContext {
     uint64_t tick = 0;
+    uint64_t virtual_tick = 0;       // P32：虚拟拍号（∫rate dt）；tick 仍是物理拍号
     uint64_t now_ms = 0;             // 墙钟位（拍泵注入；配额桶/熔断时钟的确定性来源）
     uint64_t stream_key = 0;
     domain::DomainRegistry* registry = nullptr;   // 领域引用（卡片头/属主查询）
@@ -74,6 +75,11 @@ public:
     // 继续当作当前归因供 explain，EMA/精力也会让后续拍与首次经过时不同。
     // 无状态驱动（ScriptedDriver 由 tick 推导）默认无操作。
     virtual void reset_for_rollback() {}
+
+    // P13/P12：导演暂停 → 取消在途决策（不开新 turn 的语义落在会话侧；
+    // 已在飞的那一步必须收口，否则 pause 之后照样落一条 decision.recorded）。
+    // 默认无操作（同步驱动没有"在途"概念）。
+    virtual void cancel_inflight() {}
 };
 
 // 确定性脚本驱动：每 every 拍说一句（offset 错峰），说完即沉默。

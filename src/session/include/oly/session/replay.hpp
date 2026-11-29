@@ -41,6 +41,14 @@ struct Recovered {
     // P05 崩溃检测：有 start 无 end/recovered = 上次进程在压缩中途死掉。
     // 0 = 无遗留；非 0 = 遗留 start 的 seq（调用方补写 board.compact.recovered 清锁）。
     uint64_t dangling_compaction = 0;
+    // P32 虚拟时钟：rate 由 clock.set_rate 折叠、skipped 由 clock.skipped 折叠；
+    // virtual_tick 取**最近一条携带绝对虚拟拍号的事件**（clock.skipped / decision.recorded
+    // 尾部）。恢复语义是"从最后锚点继续"，不是"逐拍重算"——虚拟时间不需要在重启时
+    // 精确到拍，但快进留下的跳变必须原样复原（否则 2 天的跳过会被当成 2 天的执行）。
+    uint32_t rate_milli = 1000;
+    uint64_t virtual_tick = 0;
+    uint64_t skipped_total = 0;
+    uint8_t clock_scope = 0;
 };
 
 // store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。

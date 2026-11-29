@@ -16,6 +16,7 @@
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/autonomy.hpp"
+#include "oly/session/clock.hpp"
 #include "oly/session/tier.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -45,6 +46,19 @@ enum class CmdAction : uint8_t {
     DirectorRollback = 9,  // 投影层时间线重置（read_seq 携带 target_seq；11 §4）
     RecallMessage = 10,    // message.recall 标记式撤回（read_seq 携带撤回 seq，04 §2）
     CompactBoard = 11,     // 压缩投影 [from_seq, read_seq]（P05；摘要替换原文，日志留存）
+    ClockSet = 12,         // 变速（P32：read_seq = 千分比，text = session/world/principal_attributed）
+    ClockFastForward = 13, // 快进（P32：read_seq = 虚拟拍增量，text = 原因；不触发模型）
+};
+
+// ── P13 收件目的（inbox 边界）────────────────────────────────────────────
+// 消息不是"进队列就跑"：它必须说明自己属于哪个生命周期层。三种目的对应
+// 三个消费点，边界之外的消息**不改变** turn 计数——这是 pause 期间消息堆积
+// 而"不自动开新 turn"的结构性依据（不是靠 if 判暂停，而是靠消费者只在
+// turn 打开时取 next_turn 队列）。
+enum class InboxTarget : std::uint8_t {
+    NextTurn = 0,    // 默认：下一个 turn 打开时消费（用户发言 / 成员消息）
+    NextStep = 1,    // 当前 turn 的下一个 step 消费（工具结果、导演旁白）
+    ContextOnly = 2, // 只进装配上下文，永不单独开 turn（director.inject 的叙事）
 };
 
 struct Command {
@@ -59,6 +73,7 @@ struct Command {
     std::vector<std::byte> config_patch;   // ConfigSet：配置补丁规范编码（08 §1）
     // 导演/撤回面（11）：mode 复用 text；n/seq/target 复用 read_seq；注入文本复用 text
     std::string director_kind;             // DirectorInject：narration | ambient（scene_event M2）
+    InboxTarget inbox_target = InboxTarget::NextTurn;   // P13：收件目的（不改变投影，只改消费点）
 };
 
 // 感知窗口上限（投影尾段引用；E2.1 单源后无独立感知驻留）
@@ -66,6 +81,35 @@ constexpr std::size_t kPerceiveWindow = 64;
 // 幂等窗口容量（B11 无界治理）：恰一次判定窗口有界；窗口外重投递视同新命令。
 // 重放/恢复侧 command_ids 全量重建不受此界影响（事件侧来源独立）。
 constexpr std::size_t kSeenCap = 8192;
+
+// ── P13 turn / step 生命周期 ────────────────────────────────────────────
+// turn = 一次"该说话了"的开场（多角色各走自己的 step）；step = 一次装配+网关+工具批。
+// 二者是**状态**（可被 pre_step 拒绝而不消耗编号），事件轨迹（step.start/end）是
+// 可选观测面——见 Deps::step_trace 的取舍说明。
+struct StepView {
+    uint64_t turn = 0;                  // turn 序号（1 起）
+    uint32_t step = 0;                  // turn 内 step 序号（0 起；被拒绝的 step 不占号）
+    domain::PrincipalId persona{};      // 本 step 的行动者
+    uint64_t virtual_tick = 0;          // P32：虚拟拍号（噪声种子/审计用）
+    bool paused = false;                // 手动 step 或导演暂停下的显式推进
+};
+
+// pre_step waterfall（P13）：可拒绝本次 step。拒绝 = 该 step 不执行、不消耗编号、
+// 记一条 step.end{rejected}；下一次尝试仍是同一个 step 号（"拒绝不是执行"）。
+struct PreStepVerdict {
+    bool proceed = true;
+    std::string reason;   // 拒绝原因（进 step.end，可审计；不编造执行结果）
+};
+
+using PreStepHook = std::function<PreStepVerdict(const StepView&)>;
+
+// 收件计数（P13 读面）：三个消费点各自的待处理量。
+// context_only 只有计数没有队列——它永不"被消费"，只是持续可见（inject 的叙事）。
+struct InboxCounts {
+    uint64_t next_turn = 0;
+    uint64_t next_step = 0;
+    uint64_t context_only = 0;
+};
 
 // 自治驱动句柄表：角色 → 驱动（每拍依次询问）
 using AutonomyTable = std::vector<std::pair<domain::PrincipalId, std::unique_ptr<AutonomyDriver>>>;
@@ -98,6 +142,12 @@ public:
         // P23 完整层：shadow 保留窗（docs/14 §3 M2-4；锚 = durable 前沿）。
         // 窗口外的 shadow 观测面在读取时剪除（explain 标 shadow_pruned，不编造）。
         uint64_t shadow_span = 4096;
+        // P13：step.start/step.end 观测面（shadow 事实）开关。
+        // **默认关**是有意取舍：这两个事件一旦默认落盘，每条既有黄金流的 seq 布局
+        // 都会平移，锚哈希与逐字节断言全部要重新基线化——那是削弱 Gate A，不是增强
+        // 可观测性。需要"逐 step 追因"的取证/调试场景把它打开即可（step 状态机本身
+        // 恒在，与开关无关：turn/step 计数、pre_step 拒绝、inbox 边界都照常工作）。
+        bool step_trace = false;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -132,6 +182,19 @@ public:
 
     // 挂接自治驱动（角色必须在会话中）
     void attach_autonomy(domain::PrincipalId persona, std::unique_ptr<AutonomyDriver> driver);
+
+    // P13：pre_step waterfall（可拒绝本次 step）。空 = 全部放行。
+    void set_pre_step(PreStepHook hook) { pre_step_ = std::move(hook); }
+
+    // P13 生命周期读面：turn = 已打开的 turn 数；step = 当前 turn 内已执行到第几步。
+    uint64_t turns() const noexcept { return turn_; }
+    uint32_t current_step() const noexcept { return step_; }
+    InboxCounts inbox() const noexcept {
+        return InboxCounts{turn_inbox_.size(), step_inbox_.size(), context_only_};
+    }
+
+    // P32 时钟读面（用户视图层的服务端形态）
+    const VirtualClock& clock() const noexcept { return clock_; }
 
     // 处理一批：准入（幂等→权限）→ 应用 → 事实事件经 writer 车道落盘。
     // 返回本批受理的事实数（= 提交数；denial 亦为事实可审计）。
@@ -214,6 +277,16 @@ private:
     void emit_fact(events::EventKind kind, const Command& cmd, std::string type,
                    std::vector<std::byte> payload);
     void remember(const CommandId id);   // 幂等登记（B11：容量窗 FIFO 淘汰）
+    // P13：turn 开场（消费 next_turn 收件、推进虚拟时钟、清 step 计数）。
+    // manual = 导演 step 显式推进（paused 下唯一合法开场路径）。
+    void open_turn(uint64_t now_ms, bool manual);
+    // P13：单步前置（pre_step 裁决 + 步号分配 + step.start）。false = 被拒（已记 end）。
+    bool begin_step(domain::PrincipalId persona, const Command& tick_cmd,
+                    const StepView& base);
+    void end_step(domain::PrincipalId persona, const Command& tick_cmd, const StepView& view,
+                  const TickOutcome& oc);
+    void emit_step(const char* type, const Command& cmd, const StepView& view, std::string status,
+                   std::string reason);
     // P05：按日志重建投影（与 recover 同一份 fold 代码）。只在回滚跨过压缩时用——
     // 就地裁剪无法把被凝练的原文"还给"视图，重放才能（effective_view 一致性）。
     Result<void> reproject_from_log();
@@ -250,6 +323,18 @@ private:
     uint64_t compact_open_ = 0;               // P05：压缩锁（start 的 seq；0 = 未压缩）
     bool has_compaction_ = false;             // P05：本会话是否发生过压缩（回滚重建判据）
     bool reproject_pending_ = false;          // P05：回滚跨过压缩 → 落盘后按日志重建投影
+    // ── P13 生命周期 / P32 时钟 ──────────────────────────────────────
+    uint64_t turn_ = 0;                       // 已打开的 turn 数
+    uint32_t step_ = 0;                       // 当前 turn 内已执行的 step 数（被拒不占号）
+    PreStepHook pre_step_;                    // 空 = 全部放行
+    std::deque<uint64_t> turn_inbox_;         // 待 next_turn 消费的消息 seq
+    std::deque<uint64_t> step_inbox_;         // 待 next_step 消费的消息 seq
+    uint64_t context_only_ = 0;               // 只进上下文的消息计数（永不消费）
+    bool step_trace_ = false;                 // step.start/end 观测面开关（Deps::step_trace）
+    VirtualClock clock_;                      // 虚拟时钟（物理拍不动，拍内走多远可调）
+    uint64_t last_activity_ms_ = 0;           // 最近一次"有人在动"的墙钟（P31 dormant 判据）
+    bool activity_pending_ = false;           // 本批出现过用户活动（下个 turn 落 last_activity）
+    bool manual_step_ = false;                // 当前 turn 由 DirectorStep 显式打开
 };
 
 }   // namespace oly::session

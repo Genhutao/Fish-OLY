@@ -90,6 +90,43 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
             r.paused = e.type == "director.paused";
             r.frozen = r.paused && mode == "full";
         }
+        // ── P32 虚拟时钟 ──────────────────────────────────────────────
+        // 变速只影响"每拍走多远"，不产生拍；快进是显式跳变，必须原样复原，
+        // 否则重启后"跳过两天"会被当成"执行了两天"（模型调用记录会对不上账）。
+        if (e.type == "clock.set_rate") {
+            codec::Decoder d(e.payload_bin);
+            r.rate_milli = d.u32();
+            r.clock_scope = d.u8();
+        }
+        if (e.type == "clock.skipped") {
+            codec::Decoder d(e.payload_bin);
+            const auto skip_from = d.u64();
+            const auto skip_to = d.u64();
+            (void)d.text();   // reason（审计用，恢复态不需要）
+            if (d.ok()) {
+                r.skipped_total += skip_to > skip_from ? skip_to - skip_from : 0;
+                r.virtual_tick = skip_to;   // 绝对锚点：比逐拍累加更可信
+            }
+        }
+        if (e.type == "decision.recorded") {
+            // 尾部携带绝对虚拟拍号（P32 追加字段；旧读端忽略尾字节）。只作锚点，
+            // 不做逐拍推算——中间被取消的拍没有 decision，推不出来也不该编造。
+            codec::Decoder d(e.payload_bin);
+            (void)d.ulid();      // persona
+            (void)d.text();      // model
+            (void)d.u8();
+            (void)d.u8();
+            (void)d.u32();
+            (void)d.u32();
+            (void)d.u32();
+            (void)d.u32();
+            (void)d.content();   // config_id
+            (void)d.u8();        // P19 error_class
+            (void)d.text();      // P19 err_type
+            (void)d.u32();       // P19 switch_count
+            const auto vt = d.u64();
+            if (d.ok()) r.virtual_tick = vt;
+        }
         if (e.type == "session.rolled_back") {
             // 回滚 = 投影层时间线重置（11 §4）：superseded 区间保留日志、不进投影
             codec::Decoder d(e.payload_bin);

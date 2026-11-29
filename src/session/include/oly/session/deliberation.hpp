@@ -83,7 +83,7 @@ public:
     void reset_for_rollback() override;
 
     // P12 取消：pause/断连 → 取消信号打断在途网关等待；返回 decision.attempt{cancelled}
-    void cancel_inflight();
+    void cancel_inflight() override;
 
     // 最近一次装配的提示板清单（06 §3.0 可解释性：槽位 token 实耗；测试/观测用）
     const BoardManifest& last_manifest() const noexcept { return last_manifest_; }
