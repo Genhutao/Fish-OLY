@@ -59,7 +59,7 @@ struct Infra {
     std::shared_ptr<spdlog::details::thread_pool> pool;
     std::shared_ptr<spdlog::sinks::dist_sink_mt> backend;   // writer 线侧目标
     std::vector<spdlog::sink_ptr> direct;                   // err 旁路目标（调用线程侧）
-    std::array<std::shared_ptr<spdlog::logger>, std::size_t(Module::app) + 1> loggers{};
+    std::array<std::shared_ptr<spdlog::logger>, std::size_t(Module::Count)> loggers{};
 };
 
 Infra& infra() {
@@ -93,6 +93,8 @@ constexpr const char* module_name(const Module m) noexcept {
         case Module::replay: return "oly.replay";
         case Module::tool: return "oly.tool";
         case Module::app: return "oly.app";
+        case Module::remote: return "oly.remote";
+        case Module::Count: break;   // 哨兵：不可达（default 兜底）
     }
     return "oly";
 }

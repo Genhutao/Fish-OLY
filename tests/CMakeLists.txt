@@ -26,6 +26,7 @@ add_executable(oly_tests
     unit/test_quota.cpp
     unit/test_quota_tree.cpp
     unit/test_artifact.cpp
+    unit/test_remote.cpp
     unit/test_seam.cpp
     unit/test_schedule.cpp
     unit/test_skill.cpp
@@ -81,6 +82,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::config
     Oly::app
     Oly::artifact
+    Oly::remote
     Oly::session
     Oly::warnings
     Catch2::Catch2WithMain)

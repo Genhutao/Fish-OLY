@@ -25,8 +25,13 @@ enum class Level : int { Trace = 0, Debug, Info, Warn, Error, Critical, Off };
 // 模块化 logger 名单（E1.2）：OLY_LOG_*(mod, ...) 的 mod 实参映射到这里。
 //   模块标签 = 归属观测面，不必与链接模块一一对应（如 config 的 admit 判定
 //   在 session 运行时落点，仍标 config——按"读日志的人"归属）。
+// 日志域。Count 是**末项哨兵**：所有按域索引的定长表一律以它定长——
+// 新增域只需插在本行之前，不会出现"表比枚举短"的越界（历史坑：曾有表用
+// Module::app + 1 定长，新域加在 app 之后就踩了边界）。
 enum class Module : uint8_t {
     api, session, gateway, identity, quota, memory, config, logdb, replay, tool, app,
+    remote,
+    Count,
 };
 
 // 窗口限速放行判定（E1.4）：key = 位点编号（调用方字面量）；每窗口（1s）每 key

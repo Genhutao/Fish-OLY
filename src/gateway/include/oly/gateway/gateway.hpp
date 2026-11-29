@@ -12,6 +12,7 @@
 #include "oly/core/result.hpp"
 #include "oly/gateway/credential_pool.hpp"
 #include "oly/quota/quota.hpp"
+#include "oly/remote/remote.hpp"
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,14 @@ namespace oly::gateway {
 
 // 优先级（07 §2）：挤兑自底向上削减，P0 永不丢（满即拒绝 = 背压，不静默丢弃）
 enum class Priority : uint8_t { P0_Interactive = 0, P1_Drama, P2_Ambient, P3_Summary };
+
+// 模型调用的执行方（见 CompletionRequest::route）。
+// 裁剪：只有两档，不做"按请求混用"之外的第三种（如"先本地后远端升级"）——
+// 那会在重试语义上产生无法归因的作者切换。
+enum class RouteKind : uint8_t {
+    Gateway = 0,   // 服务器内置 provider（网关代执行，密钥在服务器侧）
+    Remote = 1,    // 客户端自带模型（服务器只转发请求包、收客户端回包）
+};
 
 // ── P07 能力净化（docs/14 §3 M2-4）───────────────────────────────────
 // 能力是三档事实，不是提示词里的祈祷：
@@ -70,6 +79,16 @@ struct CompletionRequest {
     ContentId world_ref{};          // 世界内容键（世界预算第二维度，09 §2）；nil = 旁路
     // P07：本次调用所需能力（空 = 无要求）。净化在网关受理口裁决，不靠提示词兜底。
     CapNeed need{};
+
+    // ── BYOM 路径选择（RouteKind::Remote 时才看下面三项）────────────────
+    // route = Gateway（默认）= 服务器内置 provider，行为与既有逐位一致。
+    // route = Remote        = 交给发起者的客户端执行，服务器只转发/收包。
+    // 这条字段是"谁执行模型调用"的唯一开关——它不改变受理/配额/裁剪/记账任何
+    // 一步，只改变 pump 里"结果从哪儿来"。
+    RouteKind route = RouteKind::Gateway;
+    SessionId byom_session{};        // Remote：归属会话（回包校验的一环）
+    std::string byom_client_id;      // Remote：发起客户端实例（回包必须同源）
+    std::string byom_model_id;       // Remote：客户端侧模型标识（服务器不解其义）
 };
 
 struct Completion {
@@ -87,11 +106,26 @@ struct Completion {
     // P09：本条完成经历了几次换号（0 = 一次成功/失败，未换）
     uint32_t switch_count = 0;
     uint64_t credential_id = 0;   // 实际服务的凭据（cost.recorded 归因；0 = 未用池）
+    // BYOM：本条结果由客户端执行（route=Remote）。false = 服务器内置 provider。
+    // 归因必需——"这条回复是谁的模型产出的"在审计与计费上必须可区分。
+    bool remote = false;
 };
 
-// 供应商适配器（07 §1）。M0–M1：同步 complete，网关在其调用线程驱动；
-// M1 协程化后此接口换 awaitable 形态，适配器是稳定的换型位点。
+// 供应商适配器（07 §1）。
 // P07：能力由 provider 自述（caps），网关在受理口按三档裁决。
+//
+// ── 同步 vs 异步（关键）──────────────────────────────────────────────
+// complete() 是**同步**接口：调用线程一直阻塞到上游返回。它对 FakeProvider
+// （纯函数）成立，对任何真实 HTTP 上游都是灾难——网关 pump 在网关 loop 上
+// 调用它，等于把整个分片的会话停在一个 HTTP 往返上。
+//
+// 因此真实适配器必须实现 begin/take 这对非阻塞接口：
+//   begin(req, ref) → true 表示已受理并开始 IO，结果稍后经 take 领取；
+//   take(ref)       → 已到货则返回完成件，未到货返回 nullopt（**绝不等待**）。
+// 默认 begin 返回 false = 不支持异步，网关回退同步 complete（既有行为不变）。
+//
+// 纪律（对齐参考网关的 resume 纪律）：begin 只做"登记 + 启动"，绝不在其中
+// 等待网络；IO 完成由 IO 线程写入结果槽，take 只做无锁读取。
 class LLMProvider {
 public:
     virtual ~LLMProvider() = default;
@@ -99,6 +133,13 @@ public:
     virtual Completion complete(const CompletionRequest& req) = 0;
     // 能力自述（默认全 Unavailable：不声明 = 不支持，净化方向 fail-closed）
     virtual ProviderCaps caps() const { return ProviderCaps{}; }
+
+    // 异步受理：false = 本适配器不支持异步（网关回退同步 complete）。
+    virtual bool begin(const CompletionRequest& /*req*/, uint64_t /*ref*/) { return false; }
+    // 非阻塞领取：nullopt = 尚未完成。仅对 begin 返回 true 的 ref 有意义。
+    virtual std::optional<Completion> take(uint64_t /*ref*/) { return std::nullopt; }
+    // 放弃一件在途（取消/超时回收）。默认无操作。
+    virtual void abort(uint64_t /*ref*/) {}
 };
 
 // 确定性假供应商（13 §2 确定性闸门的座驾）：
@@ -189,6 +230,15 @@ public:
         uint64_t retried = 0;                // 进入重试的次数
         uint64_t switched = 0;               // 实际换号次数
         uint64_t cooldown_applied = 0;       // 失败号被打入冷却的次数
+        // BYOM（route=Remote）：转发出站 / 回包到货 / 超时回收
+        uint64_t remote_submitted = 0;
+        uint64_t remote_completed = 0;
+        uint64_t remote_timed_out = 0;
+        uint64_t remote_rejected = 0;   // 客户端未连/队列满/坏请求（网关受理口即拒）
+        // 异步在途（provider begin/take）
+        uint64_t async_started = 0;     // begin 成功次数（含重试重投）
+        uint64_t async_completed = 0;
+        uint64_t async_aborted = 0;     // 在途到期回收
     };
 
     // pool = 凭据池（空 = 单适配器形态，既有行为逐位不变）。
@@ -225,6 +275,13 @@ public:
         return config_.load(std::memory_order_acquire);
     }
 
+    // ── BYOM 接线（remote 模块）────────────────────────────────────────
+    // 注入转发中介（空 = BYOM 关闭：route=Remote 的请求在受理口被拒，绝不
+    // 悄悄改走服务器模型——那会让用户以为用自己的模型、实际花我们的钱）。
+    // 非拥有指针；生命周期由装配方保证覆盖网关存活期。
+    void attach_remote(remote::Broker* broker) noexcept { remote_ = broker; }
+    remote::Broker* remote_broker() const noexcept { return remote_; }
+
 private:
     enum class State : uint8_t { Closed, Open, HalfOpen };
 
@@ -258,13 +315,44 @@ private:
     // P09：选号（无池 = nullopt 且不改语义）；空表/全冷却 → 让调用方按 exhausted 拒
     std::optional<std::size_t> acquire_credential(uint64_t now_ms);
     LLMProvider& provider_of(const std::optional<std::size_t>& cred) noexcept;
+    // BYOM：远程件的受理与领取（均只在网关 loop 被调用，单写者无锁）
+    uint64_t submit_remote(CompletionRequest& req, std::size_t lane, uint64_t now_ms);
+    std::optional<Completion> pump_remote(uint64_t now_ms);
+
+    // ── 异步在途（provider begin/take 形态）──────────────────────────
+    // 这是"网关 loop 永不等网络"的落点：pump 只 begin（不等待）+ poll（领取
+    // 已到货）。同时在途上界 kMaxInflight——无界在途等于把队列搬到内存里。
+    static constexpr std::size_t kMaxInflight = 256;
+    // 重试/换号上限（两条路线共用）：重试与换号都是放大故障的手段，必须封顶。
+    static constexpr uint32_t kMaxSwitch = 2;
+    struct InFlight {
+        Entry entry;
+        LLMProvider* provider = nullptr;
+        uint64_t started_ms = 0;
+        uint32_t switches = 0;
+    };
+    std::optional<Completion> poll_inflight(uint64_t now_ms);
+    // 统一结算（两条路线共用：结果怎么来的不改变结果怎么记账）
+    Completion settle(Entry& entry, Completion c, uint64_t now_ms, uint64_t call_us);
+
+    // 旁挂记账：broker 只管 routing（谁发的、发到哪），账目原料（归账主体、
+    // 世界键、预留量、车道）留在网关侧——两者的生命周期与所有者不同。
+    struct RemoteMeta {
+        PrincipalId on_behalf_of{};
+        ContentId world_ref{};
+        double estimate = 0.0;
+        std::size_t lane = 0;
+    };
 
     LLMProvider& provider_;
     quota::Ledger* ledger_;
+    remote::Broker* remote_ = nullptr;   // BYOM 中介（空 = 关闭）
     CredentialPool* pool_ = nullptr;   // P09（空 = 单适配器形态）
     ProviderCaps provider_caps_{};   // P07：构造时取自 provider.caps()（能力是静态事实）
     // P11：车道/熔断参数走不可变编译快照（写侧换手、读侧无锁），不再是裸字段
     std::atomic<std::shared_ptr<const CompiledConfig>> config_;
+    std::map<uint64_t, RemoteMeta> remote_meta_;   // 网关 loop 单写者
+    std::map<uint64_t, InFlight> in_flight_;        // 异步在途（网关 loop 单写者）
     Counters c_;
     uint64_t next_ref_ = 1;   // 0 保留为"未受理"
     std::array<std::deque<Entry>, 4> lanes_;

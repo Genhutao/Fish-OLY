@@ -188,6 +188,16 @@ LLMProvider& Gateway::provider_of(const std::optional<std::size_t>& cred) noexce
 uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
     PublishOnExit guard{*this};   // 含拒绝/丢弃：计数变化也须可见
 
+    // ── BYOM 分流：执行方是客户端 → 走远程路线 ─────────────────────────
+    // 位置在能力闸之前：远程件的能力自述来自客户端声明，不来自服务器 provider，
+    // 拿服务器 provider 的 caps 去裁决等于问错了对象。
+    // 路线分流**不**绕过任何后续闸门（车道/熔断/配额/P09 无号），那些在
+    // submit_remote 里按同一顺序重放一遍。
+    if (req.route == RouteKind::Remote) {
+        const auto lane_r = static_cast<std::size_t>(req.priority);
+        return submit_remote(req, lane_r, now_ms);
+    }
+
     // ── P07 能力闸（净化，fail-closed）─────────────────────────────
     // 先于熔断/车道/配额：不该送的调用不占任何资源，也不靠提示词兜底。
     // 任一所需能力 Unavailable → 拒；至少一项 Partial → 受理但记降级档
@@ -298,6 +308,16 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
 
 std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
     PublishOnExit guard{*this};
+
+    // ── BYOM 优先领取：远程件不占车道队列，到货即可交付 ────────────────
+    // 先于车道扫描：远程件的等待发生在客户端，越早取回越省服务器内存
+    // （pending 表条目）。poll 是纯查询——无到货、无超时就返回 nullopt，
+    // **绝不在这里等待**（等一次就把整片网关 loop 拖死）。
+    if (auto r = pump_remote(now_ms); r.has_value()) return r;
+
+    // ── 在途异步件领取（同样绝不等待）────────────────────────────────
+    if (auto r = poll_inflight(now_ms); r.has_value()) return r;
+
     for (auto& lane : lanes_) {
         if (lane.empty()) continue;
         auto entry = std::move(lane.front());
@@ -324,11 +344,28 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
             return c;
         }
 
+        // ── 异步适配器：只 begin，不等结果 ──────────────────────────────
+        // 队列深度允许同时在途多件（kMaxInflight）；本拍 begin 后立刻返回
+        // nullopt，真正的完成由后续拍的 poll_inflight 领回。这是"网关 loop
+        // 永不等网络"的唯一实现路径——begin 必须自己保证不等待。
+        {
+            auto& target = provider_of(entry.cred);
+            if (in_flight_.size() < kMaxInflight && target.begin(entry.req, entry.ref)) {
+                InFlight f;
+                f.entry = std::move(entry);
+                f.provider = &target;
+                f.started_ms = now_ms;
+                in_flight_.emplace(f.entry.ref, std::move(f));
+                ++c_.async_started;
+                OLY_LOG_DEBUG(gateway, "gw begin ref={} inflight={}", entry.ref,
+                              in_flight_.size());
+                return std::nullopt;   // 本拍已推进一件，但没有可交付结果
+            }
+        }
+
         // ── P09 调用 + 换号重试 ─────────────────────────────────────
         // 矩阵决定"换号/刷新/截断/放弃"；已推流形态一律不换（本形态无流式，
         // streamed 恒 false；流式接入后由适配器回带 wrote_any）。
-        // 上限 kMaxSwitch：重试与换号都是放大故障的手段，必须封顶。
-        constexpr uint32_t kMaxSwitch = 2;
         uint32_t switches = 0;
         uint64_t call_us = 0;
         for (;;) {
@@ -390,46 +427,343 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
                          error_class_name(info.cls), info.type, decision.switch_key, switches);
         }
         c.switch_count = switches;
-
-        // 五态归档（成功也记：五态之和 = completed + failed）
-        if (c.ok) {
-            c.error_class = ErrorClass::Success;
-            c.error_type = "ok";
-        } else {
-            const auto info = classify_error(c.error);
-            c.error_class = info.cls;
-            c.error_type = info.type;
-        }
-        ++c_.error_class[static_cast<std::size_t>(c.error_class)];
-
-        if (pool_ != nullptr && entry.cred.has_value()) pool_->release(*entry.cred);
-
-        if (c.ok) {
-            ++c_.completed;
-            c_.tokens_in_total += c.tokens_in;
-            c_.tokens_out_total += c.tokens_out;
-        } else {
-            ++c_.failed;
-            OLY_LOG_WARN(gateway, "gw fail ref={} error={} cls={} us={} switch={}", entry.ref,
-                         c.error, error_class_name(c.error_class), call_us, c.switch_count);
-        }
-        OLY_LOG_DEBUG(gateway, "gw pump ref={} ok={} tin={} tout={} us={}", entry.ref, c.ok,
-                      c.tokens_in, c.tokens_out, call_us);
-        // 结算：真实用量多退少补（09 §3.2；少补容忍小幅透支）
-        if (ledger_ != nullptr && entry.estimate > 0.0) {
-            ledger_->settle(now_ms, entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
-                            entry.estimate,
-                            static_cast<double>(c.tokens_in) + c.tokens_out);
-        }
-        // 熔断滑窗只记供应商结果（deadline 不算供应商失败）
-        record_outcome(c.ok, now_ms);
-        return c;
+        return settle(entry, std::move(c), now_ms, call_us);
     }
     return std::nullopt;
 }
 
+// 在途异步件领取。绝不等待：取不到就返回 nullopt（本拍无可交付）。
+// 到期件在这里回收（abort + 结算失败），与同步路径的 deadline 语义一致。
+std::optional<Completion> Gateway::poll_inflight(const uint64_t now_ms) {
+    if (in_flight_.empty()) return std::nullopt;
+
+    for (auto it = in_flight_.begin(); it != in_flight_.end(); ++it) {
+        auto& f = it->second;
+
+        // ① 到期：先 abort 再结算（告知适配器别再写这个槽）
+        if (f.entry.req.deadline_ms != 0 && now_ms >= f.entry.req.deadline_ms) {
+            if (f.provider != nullptr) f.provider->abort(f.entry.ref);
+            Completion c;
+            c.request_ref = f.entry.ref;
+            c.provider = f.provider != nullptr ? f.provider->name() : provider_.name();
+            c.ok = false;
+            c.error = "gateway:deadline";
+            c.error_class = ErrorClass::Other;
+            c.error_type = "deadline";
+            ++c_.expired;
+            if (pool_ != nullptr && f.entry.cred.has_value()) pool_->release(*f.entry.cred);
+            if (ledger_ != nullptr && f.entry.estimate > 0.0) {
+                ledger_->release(f.entry.req.on_behalf_of.key(), f.entry.req.world_ref.key(),
+                                 f.entry.estimate);
+            }
+            if (f.entry.probe) record_outcome(false, now_ms);
+            OLY_LOG_WARN(gateway, "gw expire kind=async ref={} inflight={}", f.entry.ref,
+                         in_flight_.size());
+            Entry e = std::move(f.entry);
+            in_flight_.erase(it);
+            ++c_.async_aborted;
+            return settle(e, std::move(c), now_ms, 0);
+        }
+
+        // ② 取结果（非阻塞）。未到货 → 继续看下一件（不等待、不插队）。
+        auto got = f.provider != nullptr ? f.provider->take(f.entry.ref) : std::nullopt;
+        if (!got.has_value()) continue;
+
+        Completion c = std::move(*got);
+        c.request_ref = f.entry.ref;
+        if (f.provider != nullptr && c.provider.empty()) c.provider = f.provider->name();
+        if (f.entry.cred.has_value() && pool_ != nullptr) {
+            const auto creds = pool_->credentials();
+            if (creds != nullptr && *f.entry.cred < creds->size()) {
+                c.credential_id = (*creds)[*f.entry.cred].id;
+            }
+        }
+
+        // ③ 失败重试：仍在异步面内完成（换号后重新 begin，不切换回同步）。
+        //    与同步路径同一矩阵、同一上限——只是"等待"从不发生在网关 loop 上。
+        if (!c.ok) {
+            const auto info = classify_error(c.error);
+            const auto decision = decide_retry(info, /*streamed=*/false);
+            const bool have_cred = pool_ != nullptr && f.entry.cred.has_value();
+            if (have_cred && decision.cooldown_ms > 0) {
+                pool_->cool_down(*f.entry.cred, now_ms, info.cls);
+                ++c_.cooldown_applied;
+            }
+            if (decision.retry && f.switches < kMaxSwitch) {
+                if (have_cred) pool_->release(*f.entry.cred);
+                bool can_retry = true;
+                if (decision.switch_key) {
+                    if (!have_cred) {
+                        can_retry = false;   // 无池形态没有号可换
+                    } else {
+                        pool_->note_switch(*f.entry.cred);
+                        ++c_.switched;
+                        auto next = pool_->acquire(now_ms);
+                        if (!next.has_value()) {
+                            f.entry.cred.reset();
+                            can_retry = false;
+                        } else {
+                            f.entry.cred = next;
+                        }
+                    }
+                } else {
+                    if (decision.truncate) {
+                        std::size_t half = f.entry.req.prompt.size() / 2;
+                        while (half > 0 && (static_cast<unsigned char>(
+                                                f.entry.req.prompt[half]) & 0xC0) == 0x80) {
+                            --half;
+                        }
+                        f.entry.req.prompt.resize(half);
+                    }
+                    if (have_cred) pool_->hold(*f.entry.cred);
+                }
+                if (can_retry) {
+                    auto& t = provider_of(f.entry.cred);
+                    if (t.begin(f.entry.req, f.entry.ref)) {
+                        f.provider = &t;
+                        f.started_ms = now_ms;
+                        ++f.switches;
+                        ++c_.retried;
+                        ++c_.async_started;
+                        OLY_LOG_WARN(gateway, "gw retry kind=async ref={} cls={} type={} "
+                                              "switch={} try={}",
+                                     f.entry.ref, error_class_name(info.cls), info.type,
+                                     decision.switch_key, f.switches);
+                        continue;   // 同一件已重新在途，别结算
+                    }
+                }
+            }
+            c.switch_count = f.switches;
+        } else {
+            c.switch_count = f.switches;
+        }
+
+        Entry e = std::move(f.entry);
+        in_flight_.erase(it);
+        ++c_.async_completed;
+        return settle(e, std::move(c), now_ms, 0);
+    }
+    return std::nullopt;
+}
+
+// 统一结算：五态归档 / 释放号 / 计数 / 配额结算 / 熔断滑窗。
+// 同步与异步两条路径共用——"结果怎么来的"不改变"结果怎么记账"。
+Completion Gateway::settle(Entry& entry, Completion c, const uint64_t now_ms,
+                           const uint64_t call_us) {
+    // 五态归档（成功也记：五态之和 = completed + failed）
+    if (c.ok) {
+        c.error_class = ErrorClass::Success;
+        c.error_type = "ok";
+    } else {
+        const auto info = classify_error(c.error);
+        c.error_class = info.cls;
+        c.error_type = info.type;
+    }
+    ++c_.error_class[static_cast<std::size_t>(c.error_class)];
+
+    if (pool_ != nullptr && entry.cred.has_value()) pool_->release(*entry.cred);
+
+    if (c.ok) {
+        ++c_.completed;
+        c_.tokens_in_total += c.tokens_in;
+        c_.tokens_out_total += c.tokens_out;
+    } else {
+        ++c_.failed;
+        OLY_LOG_WARN(gateway, "gw fail ref={} error={} cls={} us={} switch={}", entry.ref,
+                     c.error, error_class_name(c.error_class), call_us, c.switch_count);
+    }
+    OLY_LOG_DEBUG(gateway, "gw pump ref={} ok={} tin={} tout={} us={}", entry.ref, c.ok,
+                  c.tokens_in, c.tokens_out, call_us);
+    // 结算：真实用量多退少补（09 §3.2；少补容忍小幅透支）
+    if (ledger_ != nullptr && entry.estimate > 0.0) {
+        ledger_->settle(now_ms, entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
+                        entry.estimate, static_cast<double>(c.tokens_in) + c.tokens_out);
+    }
+    // 熔断滑窗只记供应商结果（deadline 不算供应商失败）
+    record_outcome(c.ok, now_ms);
+    return c;
+}
+
 float Gateway::saturation() const noexcept {
     return view()->saturation;   // B10：读侧只读原子快照（写侧 submit/pump 发布）
+}
+
+// ── BYOM：远程路线 ──────────────────────────────────────────────────────
+// 受理。与内置路线共享车道/熔断/配额三道闸（顺序一致，便于对账），但：
+//   · 无 P09 选号（客户端自己的密钥，服务器无号可选）；
+//   · 能力闸换成**客户端自述**（Caps），不是 provider.caps()；
+//   · 记录不落 lanes_（远程件不进队列：它的"队列"是客户端的 outbox）。
+uint64_t Gateway::submit_remote(CompletionRequest& req, const std::size_t lane,
+                                const uint64_t now_ms) {
+    if (remote_ == nullptr) {
+        ++c_.remote_rejected;
+        OLY_LOG_WARN_RATE(33, 4, gateway, "gw deny kind=byom_disabled lane={} total={}", lane,
+                          c_.remote_rejected);
+        return 0;   // BYOM 未接线：绝不悄悄改走服务器模型
+    }
+
+    // ── 能力闸（客户端自述，fail-closed）───────────────────────────────
+    if (req.need.any()) {
+        const auto caps = remote_->registry().caps_of(req.byom_client_id);
+        if (!caps.has_value()) {
+            ++c_.remote_rejected;
+            return 0;   // 客户端未注册 = 能力未知 = 不支持
+        }
+        bool denied = false, partial = false;
+        if (req.need.has(CapKind::Tools)) {
+            if (!caps->tools) denied = true;
+        }
+        if (req.need.has(CapKind::Json)) {
+            if (!caps->json) denied = true;
+        }
+        if (req.need.has(CapKind::Vision)) {
+            if (!caps->vision) denied = true;
+        }
+        // 上下文：未声明按 0 处理 → 任何非空需求都算不足（宁拒不猜）。
+        // 只做**下限**判断（够不够装下 prompt），不做"留多少给自己"的猜测。
+        if (caps->max_context < req.prompt.size() / 4 + req.max_tokens) partial = true;
+        if (denied) {
+            ++c_.capability_denied;
+            ++c_.remote_rejected;
+            OLY_LOG_WARN_RATE(34, 4, gateway, "gw deny kind=capability remote client={}",
+                              req.byom_client_id);
+            return 0;
+        }
+        (partial ? c_.capability_partial : c_.capability_full) += 1;
+    }
+
+    // ── 熔断闸（按车道语义，同内置）───────────────────────────────────
+    bool probe = false;
+    if (!admit_by_breaker(now_ms, probe)) {
+        if (lane <= 1) return 0;
+        (lane == 2 ? c_.dropped_p2 : c_.dropped_p3) += 1;
+        ++c_.breaker_dropped;
+        return 0;
+    }
+
+    // ── 车道容量（远程件占**入口**额度但不入队）────────────────────────
+    // 远程件的"在途"由 broker 的 pending 表计量，这里只做与内置一致的入口背压：
+    // 车道满 = 系统整体过载（不分来源），就地拒绝让调用方退避。
+    const auto cfg = compiled();
+    const std::size_t lane_cap = cfg != nullptr ? cfg->lane_depth[lane] : std::size_t{0};
+    if (queued() >= lane_cap && lane <= 1) {
+        ++c_.rejected_hi;
+        return 0;
+    }
+
+    // ── 配额硬墙（预留-结算语义完全同内置）─────────────────────────────
+    double estimate = 0.0;
+    if (ledger_ != nullptr && (req.on_behalf_of.key() != 0 || req.world_ref.key() != 0)) {
+        estimate = static_cast<double>(rough_tokens(req.prompt)) + req.max_tokens;
+        const auto v =
+            ledger_->reserve(now_ms, req.on_behalf_of.key(), req.world_ref.key(), estimate);
+        if (v.code != quota::Verdict::Code::Ok) {
+            if (lane <= 1) {
+                ++c_.quota_rejected;
+            } else {
+                ++c_.quota_dropped;
+            }
+            ++c_.remote_rejected;
+            return 0;
+        }
+    }
+
+    // ── 登记（ref 由本网关统一分配：两条路线共用一个序号空间）──────────
+    const auto ref = next_ref_++;
+    // deadline：客户端不给自己也必须有上限（否则 pending 表无界）
+    const uint64_t deadline =
+        req.deadline_ms != 0 ? req.deadline_ms : now_ms + remote::kDefaultDeadlineMs;
+
+    remote::Route route;
+    route.session = req.byom_session;
+    route.principal = req.actor;
+    route.client_id = req.byom_client_id;
+
+    const auto rc = remote_->open(ref, std::move(route), std::move(req.byom_model_id),
+                                  std::move(req.prompt), req.max_tokens, deadline, now_ms);
+    if (rc != remote::Broker::Open::Ok) {
+        ++c_.remote_rejected;
+        // 配额已预留但请求未发 → 立刻释放（不留悬挂占用）
+        if (ledger_ != nullptr && estimate > 0.0) {
+            ledger_->release(req.on_behalf_of.key(), req.world_ref.key(), estimate);
+        }
+        return 0;
+    }
+
+    // 远程件的记账原料留在这里（broker 只持 routing，不持账目）：
+    // 用一张旁挂表按 ref 保存，pump_remote 结算时取回。
+    remote_meta_.emplace(ref, RemoteMeta{req.on_behalf_of, req.world_ref, estimate,
+                                         static_cast<std::size_t>(lane)});
+    ++c_.submitted;
+    ++c_.remote_submitted;
+    OLY_LOG_DEBUG(gateway, "gw admit kind=byom lane={} ref={} client={}", lane, ref,
+                  remote_meta_.empty() ? "" : req.byom_client_id);
+    return ref;
+}
+
+std::optional<Completion> Gateway::pump_remote(const uint64_t now_ms) {
+    if (remote_ == nullptr) return std::nullopt;
+    auto settled = remote_->poll(now_ms);
+    if (!settled.has_value()) return std::nullopt;
+
+    const auto it = remote_meta_.find(settled->ref);
+    // 旁挂表缺条目 = 已结算（不该发生：poll 与 settle 在同一 loop 单写者）
+    if (it == remote_meta_.end()) return std::nullopt;
+    const auto meta = it->second;
+    remote_meta_.erase(it);
+
+    Completion c;
+    c.request_ref = settled->ref;
+    c.provider = "remote";
+    c.remote = true;
+    c.error_class = gateway::ErrorClass::Success;
+    c.error_type = "ok";
+
+    if (settled->timed_out) {
+        c.ok = false;
+        c.error = "byom:timeout";
+        c.error_class = ErrorClass::Other;
+        c.error_type = "timeout";
+        ++c_.remote_timed_out;
+    } else {
+        c.ok = settled->reply.ok;
+        c.text = std::move(settled->reply.text);
+        c.error = std::move(settled->reply.error);
+        c.tokens_in = settled->reply.tokens_in;
+        c.tokens_out = settled->reply.tokens_out;
+        if (!c.ok) {
+            // 客户端回包的错误文本按不可信输入分类（复用同一分桶，便于对账）
+            const auto info = classify_error(c.error);
+            c.error_class = info.cls;
+            c.error_type = info.type;
+        } else {
+            ++c_.remote_completed;
+        }
+    }
+
+    ++c_.error_class[static_cast<std::size_t>(c.error_class)];
+    if (c.ok) {
+        ++c_.completed;
+        c_.tokens_in_total += c.tokens_in;
+        c_.tokens_out_total += c.tokens_out;
+    } else {
+        ++c_.failed;
+        OLY_LOG_WARN(gateway, "gw fail kind=byom ref={} error={} cls={} waited_ms={}",
+                     c.request_ref, c.error, error_class_name(c.error_class),
+                     settled->waited_ms);
+    }
+
+    // 结算（同内置：多退少补）
+    if (ledger_ != nullptr && meta.estimate > 0.0) {
+        ledger_->settle(now_ms, meta.on_behalf_of.key(), meta.world_ref.key(), meta.estimate,
+                        static_cast<double>(c.tokens_in) + c.tokens_out);
+    }
+    // 熔断滑窗：BYOM 的失败是**客户端侧**的（模型不可达/密钥错），与服务器
+    // provider 的可用性无关 → 不计入熔断（否则用户的坏密钥能让所有人的流量降档）。
+    // 成功同样不记（避免远程成功掩盖内置 provider 的真实故障率）。
+    OLY_LOG_DEBUG(gateway, "gw pump kind=byom ref={} ok={} tin={} tout={}", c.request_ref, c.ok,
+                  c.tokens_in, c.tokens_out);
+    return c;
 }
 
 std::size_t Gateway::queued() const noexcept {
