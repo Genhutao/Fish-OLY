@@ -26,7 +26,7 @@ enum class Level : int { Trace = 0, Debug, Info, Warn, Error, Critical, Off };
 //   模块标签 = 归属观测面，不必与链接模块一一对应（如 config 的 admit 判定
 //   在 session 运行时落点，仍标 config——按"读日志的人"归属）。
 enum class Module : uint8_t {
-    api, session, gateway, identity, quota, memory, config, logdb, replay, app,
+    api, session, gateway, identity, quota, memory, config, logdb, replay, tool, app,
 };
 
 // 窗口限速放行判定（E1.4）：key = 位点编号（调用方字面量）；每窗口（1s）每 key

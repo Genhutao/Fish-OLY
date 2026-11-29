@@ -91,6 +91,7 @@ constexpr const char* module_name(const Module m) noexcept {
         case Module::config: return "oly.config";
         case Module::logdb: return "oly.logdb";
         case Module::replay: return "oly.replay";
+        case Module::tool: return "oly.tool";
         case Module::app: return "oly.app";
     }
     return "oly";

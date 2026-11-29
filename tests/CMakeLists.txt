@@ -59,6 +59,12 @@ target_link_libraries(oly_tests PRIVATE
     Catch2::Catch2WithMain)
 add_test(NAME oly.all COMMAND oly_tests)
 
+# tool 闸口/缓存（tool 模块就绪时纳入；Boost::json 门控）
+if(TARGET Oly::tool)
+    target_sources(oly_tests PRIVATE unit/test_tool_gate.cpp unit/test_tool_cache.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::tool)
+endif()
+
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
     target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp unit/test_auth.cpp)
