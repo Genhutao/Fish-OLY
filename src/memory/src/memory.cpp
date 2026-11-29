@@ -298,9 +298,15 @@ std::unique_ptr<Store> Store::rebuild(
 
 void View::recall(const PrincipalId persona, const std::span<const PrincipalId> members,
                   const std::string_view query, const uint64_t at_seq, const std::size_t limit,
-                  std::vector<Recalled>& out) const {
+                  std::vector<Recalled>& out, const CandidateProposer* relation) const {
     out.clear();
     const auto qcg = cgrams_of(query);
+
+    // P35 关系路提案集（可选；默认 nullptr 零开销）。提案按下标（entries_ 指纹序）。
+    std::unordered_set<std::size_t> proposed;
+    if (relation != nullptr) {
+        for (const auto idx : (*relation)(query)) proposed.insert(idx);
+    }
 
     // 合并对端册：overlay(A)={Merge, merge_with=B} → B 隐藏、A 出合并文本（02 §5.4 merge）
     std::vector<MemoryId> absorbed;
@@ -409,11 +415,13 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         if (i < tag_grams_.size() && !tag_grams_[i].empty()) {
             tag_kw = overlap_ratio(tag_grams_[i], qcg);
         }
-        // 相关性闸：零关键词命中且零标签命中且未钉定 → 不入册（importance 只加权序，
-        // 不豁免相关性；pin 是唯一强制浮现通道——人工钉定即立场）。
+        // 相关性闸：零关键词命中且零标签命中且未钉定且关系路未提案 → 不入册
+        // （importance 只加权序，不豁免相关性；pin 是唯一强制浮现通道——人工钉定
+        // 即立场；关系路提案与标签同构，是第二保底通道）。
         // P34 ③：标签只做**零重合保底**——凭标签可以入册，但不能压过正文命中。
         const bool pinned = has && ov->second.op == ReviewOp::PinImportance;
-        if (kw <= 0.0 && tag_kw <= 0.0 && !pinned) {
+        const bool relation_hit = proposed.contains(i);
+        if (kw <= 0.0 && tag_kw <= 0.0 && !pinned && !relation_hit) {
             ++miss_gate;
             continue;
         }
@@ -448,6 +456,11 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
             const uint32_t tag_score = static_cast<uint32_t>(
                 static_cast<uint64_t>(kWKeyword) * q16(tag_kw) >> 16);
             score = std::max(score, tag_score) + score / 1000;
+        }
+        if (relation_hit) {
+            // 关系路保底：正文/标签零重合的事实凭实体命中入册；微调只做同量级
+            // 内偏好（与标签 +1e-3 同构），不注入第 6 信号——五信号名次保持逐位稳定。
+            score += score / 1000;
         }
 
         Ranked rk;

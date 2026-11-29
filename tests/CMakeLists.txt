@@ -30,6 +30,10 @@ add_executable(oly_tests
     unit/test_schedule.cpp
     unit/test_skill.cpp
     unit/test_sandbox.cpp
+    unit/test_relation.cpp
+    unit/test_reflection.cpp
+    unit/test_archive.cpp
+    unit/test_rpc.cpp
     unit/test_lineage.cpp
     unit/test_config.cpp
     golden/test_replay_seed.cpp
@@ -67,6 +71,10 @@ target_link_libraries(oly_tests PRIVATE
     Oly::identity
     Oly::gateway
     Oly::memory
+    Oly::relation
+    Oly::reflection
+    Oly::archive
+    Oly::rpc
     Oly::quota
     Oly::config
     Oly::app

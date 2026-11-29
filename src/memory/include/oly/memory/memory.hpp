@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -138,9 +139,23 @@ public:
     //
     // N4 纪律：作用域（persona + 在座主体）是**硬过滤**，先于融合执行且不参与加权——
     // 任何权重都不得让不在座主体的记忆浮现（零泄露）。顺序在实现里逐段可读。
+    //
+    // P35 关系路（M2 可选召回通道，提案 §4.2"混合三路"第三路）：`relation` 非空时，
+    //   提案闭包按查询返回候选下标集（entries_ 指纹序）。提案语义 = 与 P34 ③ 标签
+    //   **同构的零重合保底**：凭实体命中可以越过相关性闸入册（正文零重合的事实
+    //   仍可被关系路召回），但只加 base/1000 微调做同量级内 tie-break——五信号
+    //   融合本身不动（往融合里加第 6 信号会改变全部既有名次，破坏黄金逐字节一致）。
+    //   nullptr（默认）= 关闭，既有召回路径逐位不变。
+    using CandidateProposer = std::function<std::vector<std::size_t>(std::string_view query)>;
     void recall(const PrincipalId persona, std::span<const PrincipalId> members,
                 std::string_view query, uint64_t at_seq, std::size_t limit,
-                std::vector<Recalled>& out) const;
+                std::vector<Recalled>& out,
+                const CandidateProposer* relation = nullptr) const;
+
+    // 关系路派生索引与外部归档的读面：候选册发布期冻结（指纹序稳定遍历，
+    // N2"派生索引删库重建逐位一致"的确定性前提）。只读暴露，不改不可变纪律。
+    std::size_t entry_count() const noexcept { return entries_.size(); }
+    const LongTermEntry& entry_at(std::size_t i) const noexcept { return entries_[i]; }
 
 private:
     friend class Store;
