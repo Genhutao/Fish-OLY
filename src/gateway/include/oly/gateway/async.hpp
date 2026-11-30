@@ -111,6 +111,39 @@ public:
         co_return co_await drive<std::optional<Completion>>(
             std::move(gw_exec), [&gw, now_ms] { return gw.pump(now_ms); }, timeout);
     }
+
+    // 一次往返完成「受理 + 驱动」（A-EX 项 1：消除每拍每角色 2× 往返）。
+    // 语义等价于 async_submit 后紧跟 async_pump，但只在网关 loop 上走一趟：
+    // 此前每次 drive 都新分配一个 channel、一个协程帧和一份 std::function，
+    // 两趟就是两倍；而"提交后立刻驱动"本来就是同一个原子动作（同步通路
+    // `submit(); pump();` 也是连着写的），拆成两趟没有任何语义收益。
+    //
+    // rejected = 网关不受理（ref==0），此时 result 为空且 ec 为空——调用方按
+    // "拒绝"分支处理，不要当成超时。
+    struct RoundTrip {
+        ErrorCode ec;                          // 超时/取消/取消后端错误
+        bool rejected = false;                 // 网关不受理（含配额/熔断/能力拒）
+        std::optional<Completion> result;      // 受理并完成时非空
+    };
+
+    static boost::asio::awaitable<RoundTrip> async_submit_pump(
+        boost::asio::any_io_executor gw_exec, Gateway& gw, CompletionRequest req,
+        uint64_t now_ms,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{0}) {
+        auto [ec, r] = co_await drive<RoundTrip>(
+            std::move(gw_exec),
+            [&gw, req = std::move(req), now_ms]() mutable {
+                RoundTrip out;
+                if (gw.submit(std::move(req), now_ms) == 0) {
+                    out.rejected = true;   // 不受理：不驱动（同同步通路语义）
+                    return out;
+                }
+                out.result = gw.pump(now_ms);
+                return out;
+            },
+            timeout);
+        co_return r;
+    }
 };
 
 }   // namespace oly::gateway

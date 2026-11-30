@@ -133,6 +133,19 @@ void Shard::on_beat(const uint64_t now_ms) {
         // async_tick 回退同步 on_tick，语义不变）。co_spawn 在本 loop 上执行，
         // 决策结果入背景道后由下一拍 pending 排空兜底（延迟 ≤ 1 拍）。
         auto* rt = it->second.get();
+        // A-EX 项 3（有界并发）：**不需要额外守卫**——不重入已由自续登记位置保证。
+        //
+        // 审查原判是「每拍到点就 co_spawn，驱动等网关 8s 而周期 100ms → 同一会话
+        // 堆叠在飞 tick 协程」。取证推翻了这个判断：`async_on_tick` 的自续登记在
+        // **尾部**（全部 co_await 结束后才 `wheel_->insert`），所以在飞期间该 key
+        // 根本不在轮式索引里，`advance()` 不会返回它 → 物理上不可能 spawn 第二拍。
+        // 实测（tests/golden/test_beat_backpressure.cpp）：慢驱动 300ms + 周期 50ms
+        // 下 ticks 恒等于 due（约 11），而非跟墙钟发散的 ~70。
+        //
+        // 故此处**不加 tick_in_flight 跳拍分支**：那条分支永远走不到（实测停用它
+        // 后用例仍全绿），加了就是无覆盖的死代码。真正的风险是「把自续登记提前到
+        // spawn 之前」（看似更及时），那会立刻引入堆叠——该不变量已由上述用例钉住
+        // （`due == ticks`），任何改动把它破坏都会红。
         boost::asio::co_spawn(
             io_,
             [rt, now_ms]() -> boost::asio::awaitable<void> {

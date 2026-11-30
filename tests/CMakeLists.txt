@@ -8,6 +8,7 @@ add_executable(oly_tests
     unit/test_log_foundation.cpp
     unit/test_writer_lane.cpp
     unit/test_gateway_async.cpp
+    unit/test_gateway_async_roundtrip.cpp
     unit/test_permissions.cpp
     unit/test_tick_wheel.cpp
     unit/test_lane_queue.cpp
@@ -58,7 +59,8 @@ add_executable(oly_tests
     golden/test_anchor_drift.cpp
     golden/test_identity_live.cpp
     golden/test_host_smoke.cpp
-    golden/test_s7_recover.cpp)
+    golden/test_s7_recover.cpp
+    golden/test_beat_backpressure.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core

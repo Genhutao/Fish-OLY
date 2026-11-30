@@ -323,19 +323,17 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
     std::optional<gateway::Completion> rep;
     if (req.has_value()) {
         // E3.2：submit/pump 在网关 loop 执行，会话 loop 只 co_await（B2）。
-        // deadline 兜底等待上界（8s，A-EX 已真正实现：GatewayAsync::drive 的
-        // steady_timer 竞速）；P12 取消标志在完成后检查——不伪造 speak。
-        // 到期/取消都走同一收口：oc.cancelled=true，绝不伪造完成或静默丢弃。
+        // A-EX 项 1：受理 + 驱动合并为**一次**往返（原为 async_submit 后
+        // async_pump，两次 drive = 两个 channel + 两个协程帧 + 两份 std::function
+        // 分配，而"提交后立刻驱动"本就是同一个原子动作）。
+        // deadline 兜底等待上界（8s，GatewayAsync::drive 的 steady_timer 竞速）；
+        // P12 取消标志在完成后检查——不伪造 speak。
+        // 到期/取消/拒绝都走同一收口：oc.cancelled=true，绝不伪造完成或静默丢弃。
         constexpr auto kGatewayWait = std::chrono::milliseconds{8000};
-        auto [ec1, ref] = co_await gateway::GatewayAsync::async_submit(
+        auto trip = co_await gateway::GatewayAsync::async_submit_pump(
             gw_exec_, gw_, std::move(*req), ctx.now_ms, kGatewayWait);
-        bool cancelled = static_cast<bool>(ec1);
-        if (!cancelled && ref != 0) {
-            auto [ec2, pumped] = co_await gateway::GatewayAsync::async_pump(
-                gw_exec_, gw_, ctx.now_ms, kGatewayWait);
-            if (ec2) cancelled = true;
-            else rep = std::move(pumped);
-        }
+        bool cancelled = static_cast<bool>(trip.ec);
+        if (!cancelled && !trip.rejected) rep = std::move(trip.result);
         // P12：断连/pause 期间发出的取消 → 丢弃应答，不伪造完成
         if (cancel_requested_.load(std::memory_order_acquire)) cancelled = true;
         if (cancelled) {
