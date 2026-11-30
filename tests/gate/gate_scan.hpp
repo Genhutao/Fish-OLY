@@ -34,7 +34,9 @@ struct Hit {
 
 inline const std::vector<std::string>& banned_tokens() {
     static const std::vector<std::string> v{
-        "std::thread", "std::async", "sleep_for", "block_on", "use_future",
+        // jthread 与 thread 同样是线程创建——只禁 thread 会留"换个类型绕过门禁"的洞
+        // （参考项目 C1M_THREAD_GATE F2：热路径不得随请求增长线程，与类型无关）。
+        "std::thread", "std::jthread", "std::async", "sleep_for", "block_on", "use_future",
     };
     return v;
 }
@@ -53,6 +55,10 @@ inline const std::vector<WhitelistEntry>& whitelist() {
     static const std::vector<WhitelistEntry> v{
         // main 保活循环（无别处可达的进程驻留形态；M1 后随信号面收敛）
         {"src/app/src/server_main.cpp", "sleep_for", "main 保活循环"},
+        // 固定线程预算角色：LoopPool N 个 reactor + API server 的 asio 线程。
+        // 与"禁止随请求增长线程"不冲突——数量由装配期定容，不随并发增长。
+        {"src/exec/include/oly/exec/loop_pool.hpp", "std::jthread", "LoopPool reactor 线程（预算表 N）"},
+        {"src/api/src/server.cpp", "std::jthread", "API asio 线程（预算表定容）"},
         // B9 现存锁（M2-3 RCU 家族清除计划内：server.cpp 两把为 acl/fan 快照锁，
         // 逐一把移除后逐条撤登记）
         // auth/router 已改 RCU（读侧原子快照无锁）；余下为写侧 COW 串行化

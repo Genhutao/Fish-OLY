@@ -128,10 +128,13 @@
    - B2 写侧：`WriterLane` 组提交摊销率（batches/syncs）、队列溢出率、fsync 耗时；
    - B3 全链条：多会话 × 多分片 × 真实召回 × 提交落地，记录 p50/p99 拍延迟。
    - 输出统一 `WARN` 行，供改造前后对比；**不设阈值直到有基线**。
-2. **线程门禁脚本**（仿 `c1m_thread_gate.py`）：
-   - 登记常驻线程角色（LoopPool N、WriterLane 1、未来的 ComputePool M）；
-   - 禁止热路径出现未登记 `std::thread` / `jthread` / `detach()`；
-   - 反向测试：注入一个 per-request 线程，门禁必须红。
+2. **线程门禁（已有，扩展之）**：项目已有 `tests/gate/gate_scan.hpp` +
+   `test_gate_scan.cpp`（令牌白名单 + 内嵌测试 + 反向测试），形态等价于
+   参考项目的 `c1m_thread_gate.py`，**不另造脚本**。本轮已补一个真实缺口：
+   `std::jthread` 原先未被禁（换个类型即可绕过），现与 `std::thread` 一并禁止，
+   仅 `LoopPool` N 个 reactor 与 API asio 线程按路径登记。
+   - 后续：ComputePool 线程加入预算白名单；`detach()` 纳入禁令；
+   - 反向测试已覆盖 thread / jthread / async / sleep_for / 新锁五类。
 3. **关键指标**：召回耗时、postings 命中比、publish 耗时、writer 摊销率、
    每拍 CPU 占比、线程数按角色。先落到 DEBUG 周期日志，后续接 `/metrics`。
 

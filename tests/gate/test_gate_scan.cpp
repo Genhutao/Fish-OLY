@@ -86,6 +86,14 @@ TEST_CASE("P21 反向测试：违规注入必红", "[gate][reverse]") {
         REQUIRE(hits[0].token == "std::thread");
         REQUIRE_FALSE(oly::gate::whitelisted(hits[0]));
     }
+    SECTION("std::jthread 同样禁止（换类型不算合规）") {
+        Fixture fx{"jthr"};
+        fx.write("a.cpp", "std::jthread worker([]{});\n");
+        const auto hits = oly::gate::scan_tree(fx.dir, fx.dir.generic_string());
+        REQUIRE(hits.size() == 1);
+        REQUIRE(hits[0].token == "std::jthread");
+        REQUIRE_FALSE(oly::gate::whitelisted(hits[0]));
+    }
     SECTION("std::async 与阻塞等待") {
         Fixture fx{"async"};
         fx.write("a.cpp", "auto f = std::async([]{ return 1; });\nblock_on(f);\n");
@@ -124,7 +132,6 @@ TEST_CASE("P21 反向测试：合规形态零误报", "[gate][reverse]") {
              "#include <thread>\n"   // 头依赖不构成自起线程
              "struct Ok {\n"
              "    std::atomic<uint64_t> v{0};\n"
-             "    std::jthread worker;   // 预算表登记形态（P25）\n"
              "};\n");
     const auto hits = oly::gate::scan_tree(fx.dir, fx.dir.generic_string());
     REQUIRE(hits.empty());
