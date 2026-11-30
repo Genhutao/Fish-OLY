@@ -267,12 +267,14 @@
 - `log.cpp:25-26` 日志队列 8192 / writer=1 固定。
 - 建议：`ServerConfig` 暴露上述 Options，从 env/CLI 注入。
 
-**L5 配置包络 Envelope 不可热调**（高）
-- `config.hpp:87-97` 的 `k_max=8 / cooldown_max=20 / recall_max=16 / 地板 0.12/0.60`
-  全是编译期常量；`config.cpp:118,255-258` clamp 写死 `Envelope{}`；
-  注释自承「运营经进程流下发属后续批」——未实现。
-- 影响：每拍决策上限、召回上限、权重地板无法运营调整，必须重编译。
-- 建议：Envelope 纳入 platform 配置 blob 或进程流，注入 `clamp/finalize`。
+**L5 配置包络 Envelope 不可热调**（高）——**已参数化（§6.11）**
+- 原状：`config.hpp:87-97` 的 `k_max=8 / cooldown_max=20 / recall_max=16 / 地板 0.12/0.60`
+  是 `Envelope` 的成员默认值；`config.cpp:118,255-258` 的 `clamp/finalize/merge`
+  内部一律写死 `Envelope{}`，`session_runtime.cpp:844` 预检同样写死——注入面为零。
+- 处置：`merge`/`finalize` 增可选 `Envelope` 参数（默认 `Envelope{}`，既有调用点零改动）；
+  `SessionRuntime::Deps` 与 `Shard::Deps`/`Host::Deps` 增 `envelope` 字段透传；
+  `SessionRuntime` 存 `envelope_`，**预检与 finalize 共用同一份**。
+- 剩余：运营下发通道（进程流 / platform blob 解析到 `Envelope`）仍属装配层，未做。
 
 **L6 网关编译快照换型点存在但未接线**（中）
 - `CompiledConfig` 原子换手已实现（`gateway.cpp:78-91`），
@@ -438,6 +440,12 @@
 |---|---|---|
 | 网关 `kMaxInflight`/`kMaxSwitch` 参数化 | 两个 `static constexpr` 常量移入 `CompiledConfig`（`max_inflight`/`max_switch`），`Caps` 增同名成员带默认值，`apply_compiled` 可热调。消费点三处改为读本次调用的快照（`pump` 新增一次 `compiled()`；`poll_inflight` 新增一次）。**附带修掉一个真实缺陷**：原代码在途打满时 `begin` 那段只是一个独立块，拦不住就往下面的同步 `complete()` 落——网关 loop 会阻塞在网络上，直接违反"`pump` 绝不等待网络"这条硬约束。修复为「打满则件放回队列头 + 返回 nullopt」，仅当 `begin()` 返回 false（provider 不支持异步）才允许下沉同步路径 | 新增 `AsyncProvider` 探针（`begin` 只登记、`take` 由测试显式放货）+ 2 用例：① `max_inflight=2` 时前两拍填满在途，第 3/4 拍 `begin` 次数不增且 `pump` 返回空（此前会同步完成、返回非空），队列件不丢不拒（`rejected_hi`/`dropped_p2`/`dropped_p3` 全 0），放行一件后 downtream 才继续 begin；热调到 4 后立即生效。② `max_switch=0` 时一次失败即终结（`retried==0`、无第二次 begin），热调到 2 后失败会重新 begin（`retried>=1`）。**反向验证已做**：撤掉 throttle 分支 → `REQUIRE_FALSE(gw.pump(1).has_value())` 按预测变红 |
 | 覆盖缺口订正 | 该异步在途路径此前**全库零用例覆盖**（`FakeProvider` 是同步的，从不走 `begin/take`），所以这个阻塞缺陷在硬编码常量下就已存在却无人察觉。这次参数化顺带把它钉死 | — |
+
+### 6.11 第十二批改造完成记录（平台包络 Envelope 可注入）
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| L5 包络热调 | `Envelope` 结构本身早就有全部字段，问题只是**注入面为零**：`clamp` 收 `Envelope` 却无人传入，`merge`/`finalize` 内部一律写死 `Envelope{}`，会话层 `ConfigSet` 预检同样写死。处置：`merge`/`finalize` 增可选 `Envelope` 参数（默认 `Envelope{}`，既有调用点零改动）；`SessionRuntime::Deps`、`Shard::Deps`、`Host::Deps` 增 `envelope` 字段并逐层透传（均置于**末尾**以保持既有位置聚合初始化）；`SessionRuntime` 存 `envelope_`，**预检与 finalize 共用同一份**。剩余仅运营下发通道（进程流/blob → `Envelope`），属装配层 | ① `tests/unit/test_config.cpp` 新增用例：同一份越界输入在默认包络下钳到 `8/16/0.05`、在注入紧包络下钳到 `2/4/0.20`，且 `content_id` 不同；`merge` 同样接受注入；界内值原样通过（注入是"换承诺边界"不是"一律收紧"）。② `tests/golden/test_config_loop.cpp` 新增 e2e：注入 `tau_floor=0.20`/`k_max=4` 后，`τ=0.10` 与 `max_decisions=8` 两次**各留一条 `config:envelope` denial**（不静默），`τ=0.5` 在界内受理生效，重启恢复用同一包络重放出同 `content_id`。**反向验证已做**：把会话预检改回 `Envelope{}` → `REQUIRE(tau_base == 1.0f)` 变红（实测 `0.2f`），正是"越界被静默钳制、既不拒绝也不留 denial"这个缺陷的真实表现 |
 
 ## 7. 改造项清单（按优先级）
 

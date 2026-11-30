@@ -58,7 +58,8 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.canon_ptr_ = canon::Pointer{s->canon};   // P26：指针初始 = created 时 canon
     rt.canon_ptr_.set_enabled(rt.canon_switch_enabled_);   // 产品开关同步到指针状态机
     rt.last_activity_ms_ = now_ms;
-    rt.effective_ = config::finalize(config::Values{});
+    rt.envelope_ = deps.envelope;
+    rt.effective_ = config::finalize(config::Values{}, rt.envelope_);
 
     // seq 0 = session.created（04 §3 流开篇；prev_hash = 创世常量）
     codec::Encoder p;
@@ -130,6 +131,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.writer_ = deps.writer;
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
+    rt.envelope_ = deps.envelope;
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
     rt.durable_head_ = rec->durable_head;   // P23：保留窗锚点随重放复原
     rt.ticks_ = rec->ticks;
@@ -142,7 +144,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
         (void)seq;
         rt.session_values_ = config::apply(rt.session_values_, config::decode_patch(raw));
     }
-    rt.effective_ = config::finalize(rt.session_values_);
+    rt.effective_ = config::finalize(rt.session_values_, rt.envelope_);
     rt.recalled_ = std::move(rec->recalled_seqs);
     rt.superseded_from_ = rec->superseded_from;
     rt.has_compaction_ = !rec->shadowed_seqs.empty();   // P05：回滚重建判据随重放复原
@@ -841,7 +843,7 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 return 0;
             }
             const auto candidate = config::apply(session_values_, patch);
-            const auto clamped = config::clamp(candidate, config::Envelope{});
+            const auto clamped = config::clamp(candidate, envelope_);
             if (!(candidate == clamped)) {
                 // 包络是承诺不是默认值：越界拒绝（历史 blob 越界由合并端钳制兜底）
                 OLY_LOG_WARN(config, "config deny reason=envelope sid={}", id_.str());
@@ -851,7 +853,7 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 return 0;
             }
             session_values_ = clamped;
-            effective_ = config::finalize(session_values_);
+            effective_ = config::finalize(session_values_, envelope_);
             // P03 热调通道：log_level 生效（进程全局，末写者胜；基线装载不改进程级）
             if (effective_.values.log_level != applied_log_level_) {
                 applied_log_level_ = effective_.values.log_level;

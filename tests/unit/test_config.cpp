@@ -1,6 +1,7 @@
 // 单元：配置面（08）——分层合并 / 包络钳制 / 三级自调 / 规范编码 / canon_lock。
 #include <oly/config/config.hpp>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <oly/core/id.hpp>
@@ -125,4 +126,55 @@ TEST_CASE("配置：规范编码——同输入逐字节同输出 / 事件往返
     const auto eff = platform_defaults();
     const auto again = finalize(eff.values);
     REQUIRE(eff.content_id == again.content_id);
+}
+
+// ── 平台包络可注入（08 §2；L5 热调）────────────────────────────────────
+// 包络此前是进程内常量：clamp/finalize/merge 内部一律写死 Envelope{}，
+// 运营无法调整每拍决策上限、召回上限、权重地板，必须重编译。
+// 现改为可注入，且**同一调用链必须用同一份**——否则预检放行、finalize
+// 静默钳制，越界既不被拒也不被记录。
+TEST_CASE("包络：finalize/merge 可注入自定义包络", "[unit][config]") {
+    const Envelope def{};
+    REQUIRE(def.k_max == 8);
+    REQUIRE(def.recall_max == 16);
+
+    Envelope tight;
+    tight.k_max = 2;              // 运营收紧：每拍最多 2 条决策
+    tight.recall_max = 4;
+    tight.tau_floor = 0.20f;
+
+    // 默认包络：越界值被钳到默认上限
+    Values v{};
+    v.max_decisions = 999;
+    v.recall_topk = 999;
+    v.tau_base = 0.0001f;
+    const auto d = finalize(v);
+    REQUIRE(d.values.max_decisions == 8);
+    REQUIRE(d.values.recall_topk == 16);
+    REQUIRE(d.values.tau_base == 0.05f);
+
+    // 注入的紧包络：同一份输入被钳到更小的界
+    const auto t = finalize(v, tight);
+    REQUIRE(t.values.max_decisions == 2);
+    REQUIRE(t.values.recall_topk == 4);
+    REQUIRE(t.values.tau_base == 0.20f);
+    // 归因键随之不同（参数值变了 → 内容 id 必须变）
+    REQUIRE(d.content_id != t.content_id);
+
+    // merge 同样接受注入（合并端兜底钳制用同一份包络）
+    Patch wild;
+    wild.max_decisions = 999;
+    const Layer layers[] = {Layer{wild}};
+    REQUIRE(merge(layers).values.max_decisions == 8);
+    REQUIRE(merge(layers, tight).values.max_decisions == 2);
+
+    // 括在包络内的值不受影响（注入不是"一律收紧"，而是"换了承诺边界"）
+    Values ok{};
+    ok.max_decisions = 2;
+    ok.recall_topk = 4;
+    ok.tau_base = 0.30f;
+    const auto passthrough = finalize(ok, tight);
+    REQUIRE(passthrough.values.max_decisions == 2);
+    REQUIRE(passthrough.values.recall_topk == 4);
+    REQUIRE(passthrough.values.tau_base == Catch::Approx(0.30f));
 }

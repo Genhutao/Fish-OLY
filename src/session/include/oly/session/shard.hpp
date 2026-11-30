@@ -75,6 +75,8 @@ public:
         std::function<void(const events::EventEnvelope&)> sink;
         // E3.1 writer 车道（Host/Server 持有；空 = 默认车道）
         exec::WriterLane* writer = nullptr;
+        // 平台包络（08 §2）：追加在末尾以保持既有位置初始化不变
+        config::Envelope envelope{};
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -129,6 +131,7 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     Channel inbox_;
     exec::WriterLane* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
+    config::Envelope envelope_{};               // 平台包络（08 §2）：透传至每个会话运行时
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
     std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
@@ -158,6 +161,7 @@ public:
         std::filesystem::path snapshot_root;
         std::function<void(const events::EventEnvelope&)> sink;   // 提交外送（10 §5）
         exec::WriterLane* writer = nullptr;                        // E3.1 writer 车道
+        config::Envelope envelope{};                               // 平台包络（08 §2）
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

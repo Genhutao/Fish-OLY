@@ -165,6 +165,11 @@ public:
         // 关闭态 switch 命令直接 denial（cmd.denied / canon:switch-disabled），
         // 事件流零影响；开启后 canon.switched 事实走会话流，重放自动复原。
         bool canon_switch_enabled = false;
+        // 平台包络（08 §2）：配置钳制与越界裁决的承诺边界。缺省 = 进程内常量；
+        // 生产装配点注入运营下发值。**同一会话的预检与 finalize 必须用同一份**
+        // （否则预检放行、finalize 静默钳制，越界既不被拒也不被记录）。
+        // 置于末尾：保持既有位置聚合初始化不变。
+        config::Envelope envelope{};
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -353,6 +358,7 @@ private:
     bool canon_switch_enabled_ = false;   // 产品开关（Deps::canon_switch_enabled）
     config::Values session_values_{};    // 会话层解析值（config.set 依序应用；重放还原）
     config::Effective effective_{};      // 生效配置（含包络钳制 + 内容寻址 id）
+    config::Envelope envelope_{};        // 平台包络（装配注入；预检与 finalize 共用）
     uint8_t applied_log_level_ = 255;    // P03：已套用的进程日志级别（255 = 未套用）
     bool paused_ = false;                // 导演暂停（autonomy；full 见 frozen_）
     bool frozen_ = false;                // 只读冻结（pause full）

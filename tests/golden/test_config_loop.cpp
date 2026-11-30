@@ -204,3 +204,85 @@ TEST_CASE("配置闭环 e2e：热生效 / 包络拒绝 / 行为归因 / 重放�
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+// 包络可注入（08 §2；L5）：装配注入的包络必须同时作用于「预检」与「finalize」。
+// 若两处用了不同包络，越界补丁会被预检放行、再被 finalize 静默钳制——
+// 既不拒绝也不留 denial 事件，运营看到的是"设置成功"而实际值被悄悄改掉。
+TEST_CASE("配置闭环：注入的包络同时约束预检与 finalize", "[golden][config]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-golden-env-" + UlidFactory{}.next().str());
+    domain::DomainRegistry reg;
+    build_world(reg);
+    auto store = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()}, 0);
+    REQUIRE(store.has_value());
+
+    exec::TickWheel wheel;
+    session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    config::Envelope tight;
+    tight.tau_floor = 0.20f;   // 收紧下界：τ 低于 0.20 一律拒
+    tight.k_max = 4;           // 每拍决策上限收到 4
+    deps.envelope = tight;
+
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+    // 初始生效配置已按注入包络钳制（platform 基线 τ=1.0 在界内，不受影响）
+    REQUIRE(rt->effective().values.tau_base == 1.0f);
+
+    // ① 越下界：τ=0.10 < 0.20 → 拒绝（默认包络下这是合法值）
+    {
+        config::Patch p;
+        p.tau_base = 0.10f;
+        REQUIRE(rt->enqueue(config_cmd(pid_of(kRoot), p)) ==
+                session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+        REQUIRE(rt->effective().values.tau_base == 1.0f);   // 未被静默改成 0.20
+    }
+
+    // ② 越上界：max_decisions=8 ≤ 默认 8，但 > 注入的 4 → 拒绝
+    {
+        config::Patch p;
+        p.max_decisions = 8;
+        REQUIRE(rt->enqueue(config_cmd(pid_of(kRoot), p)) ==
+                session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+        REQUIRE(rt->effective().values.max_decisions == 2);   // 仍是 platform 基线
+    }
+
+    // ③ 界内：τ=0.5 → 受理并生效（注入不是"一律拒绝"）
+    {
+        config::Patch p;
+        p.tau_base = 0.5f;
+        REQUIRE(rt->enqueue(config_cmd(pid_of(kRoot), p)) ==
+                session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+        REQUIRE(rt->effective().values.tau_base == 0.5f);
+    }
+
+    // 事件流：两次越界必须各留一条 config:envelope denial（不静默）
+    {
+        const auto all = store->read_range(0, 10000);
+        REQUIRE(all.has_value());
+        std::size_t denials = 0;
+        for (const auto& e : all.value()) {
+            if (e.type != "cmd.denied") continue;
+            codec::Decoder d(e.payload_bin);
+            if (d.text() == "config:envelope") ++denials;
+        }
+        REQUIRE(denials == 2);
+    }
+
+    // 重启恢复必须用同一份包络重放，否则生效配置会与运行期分歧
+    {
+        exec::TickWheel wheel2;
+        session::SessionRuntime::Deps deps2{reg, *store, wheel2, 1000, {}};
+        deps2.envelope = tight;
+        auto rt2 = session::SessionRuntime::recover(sid_of(kSess), deps2, 100000);
+        REQUIRE(rt2.has_value());
+        REQUIRE(rt2->effective().values.tau_base == 0.5f);
+        REQUIRE(rt2->effective().content_id == rt->effective().content_id);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

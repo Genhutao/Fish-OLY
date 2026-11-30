@@ -130,7 +130,8 @@ struct Layer {
 
 // 分层合并（08 §1）：自底向上 platform → world → session → persona；
 // world 层 canon_lock=true 时跳过 session/persona 层（多人世界行为一致性）。
-[[nodiscard]] Effective merge(std::span<const Layer> bottom_up);
+[[nodiscard]] Effective merge(std::span<const Layer> bottom_up,
+                              const Envelope& env = Envelope{});
 
 // 规范编码（同输入逐字节同输出）：values → ContentId（行为归因）；patch → 事件载荷
 [[nodiscard]] std::vector<std::byte> encode_values(const Values& v);
@@ -140,8 +141,10 @@ struct Layer {
 // 默认层（platform 基线 = Values 默认值；不产 patch）
 [[nodiscard]] Effective platform_defaults();
 
-// 由已解析值构造生效配置（钳制 + 内容寻址）——runtime 会话层生效配置的构造通路
-[[nodiscard]] Effective finalize(Values v);
+// 由已解析值构造生效配置（钳制 + 内容寻址）——runtime 会话层生效配置的构造通路。
+// env 缺省 = 进程内常量包络；生产装配点可注入运营下发的包络（08 §2）。
+// **同一调用链上的 merge/finalize/clamp 必须用同一份 env**，否则预检与钳制会分歧。
+[[nodiscard]] Effective finalize(Values v, const Envelope& env = Envelope{});
 
 // dump 视图（P03）：平台包络 + 基线值 + ContentId 的键值文本（oly dump-config 输出；
 // content_id 与 decision.recorded 归因同源——同 id 同行为的一致性锚）。

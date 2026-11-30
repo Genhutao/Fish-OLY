@@ -106,7 +106,7 @@ Values clamp(const Values v, const Envelope& env) {
     return out;
 }
 
-Effective merge(const std::span<const Layer> bottom_up) {
+Effective merge(const std::span<const Layer> bottom_up, const Envelope& env) {
     Values v{};   // platform 基线
     bool locked = false;
     for (const auto& layer : bottom_up) {
@@ -115,7 +115,7 @@ Effective merge(const std::span<const Layer> bottom_up) {
         locked = layer.canon_lock;
     }
     Effective out;
-    out.values = clamp(v, Envelope{});
+    out.values = clamp(v, env);
     out.content_id = ContentId::from_bytes(sha256(encode_values(out.values)).bytes);
     return out;
 }
@@ -252,9 +252,9 @@ Effective platform_defaults() {
     return finalize(Values{});
 }
 
-Effective finalize(Values v) {
+Effective finalize(Values v, const Envelope& env) {
     Effective out;
-    out.values = clamp(v, Envelope{});
+    out.values = clamp(v, env);
     out.content_id = ContentId::from_bytes(sha256(encode_values(out.values)).bytes);
     return out;
 }
