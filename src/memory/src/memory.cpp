@@ -252,6 +252,36 @@ void Store::publish() {
     v->fps_.reserve(entries_.size());
     for (const auto& e : entries_) v->fps_.push_back(fingerprint(e));
 
+    // ── 发布期倒排（读侧热点根因）────────────────────────────────────
+    // 把"每候选一次 bigram 集合比对"翻转为"按查询 bigram 取候选"。
+    // 内容与标签共用一张表：相关性闸只看重合有无，打分仍分别读 grams_/tag_grams_，
+    // 因此同一候选仍按同一分数排序——索引只改变枚举方式，不改变判定。
+    v->postings_.clear();
+    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
+        const auto idx = static_cast<uint32_t>(i);
+        for (const auto g : v->grams_[i]) v->postings_[g].push_back(idx);
+        for (const auto g : v->tag_grams_[i]) v->postings_[g].push_back(idx);
+    }
+    for (auto& [g, idxs] : v->postings_) {
+        std::sort(idxs.begin(), idxs.end());
+        idxs.erase(std::unique(idxs.begin(), idxs.end()), idxs.end());
+    }
+    // 零重合保底通道：改写过正文的候选发布期 grams_ 已失效，必须兜底纳入现算；
+    // pin 的候选无条件放行。两者都从覆盖册按指纹索引，待挂覆盖（目标未生成）跳过。
+    v->rewritten_.clear();
+    v->pinned_.clear();
+    for (const auto& [fp, ov] : v->overlays_) {
+        if (ov.op != ReviewOp::Edit && ov.op != ReviewOp::Merge &&
+            ov.op != ReviewOp::PinImportance) {
+            continue;
+        }
+        const auto it = std::lower_bound(v->fps_.begin(), v->fps_.end(), fp);
+        if (it == v->fps_.end() || !(*it == fp)) continue;   // 待挂覆盖
+        const auto idx = static_cast<uint32_t>(it - v->fps_.begin());
+        if (ov.op == ReviewOp::PinImportance) v->pinned_.push_back(idx);
+        else v->rewritten_.push_back(idx);
+    }
+
     // P35：派生索引（ADD-only 失效链的反向视图）。条目册按指纹序，构建同序遍历——
     // 删库重建得到逐位相同的索引（N2 "派生索引删库重建逐位一致"）。
     v->id_index_.clear();
@@ -343,7 +373,27 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     };
     std::vector<Ranked> ranked;
     std::size_t miss_validity = 0, miss_scope = 0, miss_gate = 0, miss_superseded = 0;
-    for (std::size_t i = 0; i < entries_.size(); ++i) {
+
+    // ── 候选枚举（倒排）──────────────────────────────────────────────
+    // 全量扫描的条件是"重合>0 或 pin 或关系提案"，因此等价的候选集就是：
+    //   查询二元组postings ∪ 改写条目 ∪ pin 条目 ∪ 关系提案。
+    // 枚举后逐个走**完全相同的**硬过滤与五信号融合（下方循环未改），
+    // 故输出逐位不变；只是不再为"零重合且未钉定"的条目付扫描成本。
+    std::vector<uint32_t> cand;
+    for (const auto g : qcg) {
+        const auto it = postings_.find(g);
+        if (it != postings_.end()) {
+            cand.insert(cand.end(), it->second.begin(), it->second.end());
+        }
+    }
+    cand.insert(cand.end(), rewritten_.begin(), rewritten_.end());
+    cand.insert(cand.end(), pinned_.begin(), pinned_.end());
+    for (const auto idx : proposed) cand.push_back(static_cast<uint32_t>(idx));
+    std::sort(cand.begin(), cand.end());
+    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+
+    for (const auto i32 : cand) {
+        const std::size_t i = i32;
         const auto& e = entries_[i];
         // ── ① N4 硬过滤：作用域（先于一切融合，不参与加权）─────────────
         // 时效（02 §5.2 valid）：不覆盖查询位点的候选不召回（冲突保留、以区间裁决）

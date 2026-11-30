@@ -2,14 +2,20 @@
 //
 // 本文件**不设性能阈值**——在没有改造前后对比数据前设阈值是拍脑袋。
 // 它的职责是：① 用足够规模的数据构造出真实热点；② 记录当前耗时供对比；
-// ③ 钉住语义正确性，确保后续索引改造（map → 排序 vector）没有绕过判定逻辑。
+// ③ 钉住语义正确性，确保后续索引改造（倒排索引）没有绕过判定逻辑。
+//
+// 并发基线：多 loop 同时召回是生产常态（每分片每拍每角色一次），
+// 共享的只有 Store 的原子快照指针与 View 的只读数据——理论零锁。
+// 本文件记录多线程吞吐，验证这个"理论零锁"是否真的成立。
 #include <oly/core/id.hpp>
 #include <oly/memory/memory.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace oly;
@@ -123,4 +129,45 @@ TEST_CASE("规模基线：失效链查询的正确性（索引改造的语义护
         REQUIRE(h.id != a.id);
         REQUIRE(h.id != b.id);
     }
+}
+
+TEST_CASE("并发基线：多 loop 同时召回的吞吐", "[unit][memory][scale][concurrent]") {
+    constexpr std::size_t kN = 10000;
+    constexpr int kThreads = 4;
+    constexpr int kRounds = 40;
+
+    auto batch = make_batch(kN);
+    memory::Store st;
+    REQUIRE(st.submit_candidates(batch) == kN);
+    st.publish();
+    // 一个 View 被多线程共享：recall 是 const，唯一共享写是 view_ 的原子读。
+    const auto view = st.view();
+
+    const PrincipalId room[] = {kOwner};
+    static const char* kQueries[] = {"古井", "石阶", "铜铃", "苔痕"};
+    std::atomic<std::size_t> sink{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            const auto query = kQueries[t % 4];
+            std::vector<memory::Recalled> hits;
+            for (int r = 0; r < kRounds; ++r) {
+                view->recall(kPersona, room, query, 20000, 5, hits);
+                // 语义护栏：查询词唯一 → 命中内容必须逐条等于查询词
+                for (const auto& h : hits) REQUIRE(h.content == query);
+                sink.fetch_add(hits.size(), std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0);
+
+    REQUIRE(sink.load() > 0);
+    WARN("concurrent recall baseline: n=" << kN << " threads=" << kThreads
+         << " rounds_each=" << kRounds << " total_us=" << elapsed.count()
+         << " per_call_us=" << (elapsed.count() / (kThreads * kRounds)));
 }

@@ -1,0 +1,199 @@
+# 18 · 全链条性能与并发改造计划
+
+> 本文是**统一的改造计划**，取代散落在 `16-production-readiness-review.md`、
+> `17-memory-persona-proposal.md` 中的执行顺序表述。前文保留为取证与提案档案，
+> 本文只回答：**当前事实是什么、按什么顺序改、每步怎么证明改对了**。
+>
+> 触发：用户要求面向「相当规模的用户并发」打磨性能——不只召回，而是全链条；
+> 减少串行、阻塞与锁竞争，采用更高性能但不损害功能性的算法，
+> 适当引入计算线程池与异步，参考 `multichannel-gateway-cpp` 的性能设计。
+>
+> 纪律（沿用 17 §0.0 的血泪）：**先量后改；测量用例必须覆盖被测对象；
+> 实施受阻是设计判断有误的信号；生产消费者为零的代码不构成现行缺陷。**
+
+---
+
+## 0. 一句话结论
+
+读侧热点（召回）已完成两轮根本改造并实测 10.7×（91.7ms → 8.6ms）；
+**下一阶段真正的瓶颈不在单条算法，而在线程归属**——CPU 密集工作仍跑在 reactor
+（会话 loop）上，且所有会话的持久提交共用**一条 writer 线程**。
+参考项目的核心纪律「reactor 不跑 CPU、固定线程预算、少锁状态、有界队列」在我方
+**只做了一半**。计划按 Wave 0–5 推进，先固化测量与门禁，再做 CPU offload 和写侧分片。
+
+---
+
+## 1. 参考项目取证：`multichannel-gateway-cpp`
+
+来源：`docs/C1M_THREAD_GATE.md`、`docs/C1M_PRODUCTION_GATEWAY_ARCH.md`、
+`include/core/async/compute_pool.hpp`、`include/core/pool/fixed_pool_work.hpp`。
+
+### 1.1 可直接采纳的设计
+
+| 设计 | 参考项目形态 | 我方映射 |
+|---|---|---|
+| **线程门禁** | `c1m_thread_gate.py`：数据面禁止随请求增长 `std::thread`；常驻线程登记角色与预算 | 我方目前无门禁；`LoopPool` N + `WriterLane` 1 是固定预算，但无脚本防回归 |
+| **reactor 禁止阻塞** | Asio reactor 只做 I/O、短临界区、dispatch；禁阻塞 syscall、长锁、大 JSON、sleep | 我方会话 loop 跑召回、SHA、提示板装配、replay fold、`publish()` 全册重制 |
+| **CPU offload** | `ComputePool` 固定 M 线程、有界队列、`try_submit` 满即拒 + 调用方内联回退；`co_await await_compute` 完事后 `post` 回原 strand | 我方无计算池；CPU 工作侵占 reactor |
+| **少锁状态** | RCU（`atomic<shared_ptr<const T>>`）、atomic 计数、分片锁 + 极短临界区；禁持锁 I/O/扫全表 | 我方已有 fan 表/配置/凭据池 RCU、计数 atomic；方向一致，缺全局纪律 |
+| **有界队列背压** | 队列满 → 快速拒绝，不阻塞、不无限排队 | 我方 `WriterLane`/`LaneQueue` 已有；方向一致 |
+| **缓冲池化** | 固定大小 read buffer 池，禁每连接无限 `string` 膨胀 | 我方每拍栈上组装 `TickContext`、提示板字符串，尚未池化 |
+| **基准分层** | B0 功能 / B1 连接 / B2 在飞 / B3 真上游 / B4 过载 / B5 混沌 / B6 回归；关键指标＋延迟预算 | 我方只有单点规模用例，缺全链条分层基准与指标 |
+
+### 1.2 不采纳（附理由）
+
+- **per-connection strand**：我方领域状态按会话绑 loop，已由分片提供同等串行性，
+  再叠 strand 是多余层。
+- **CurlMulti 单线程上游**：我方网关 provider 是接口，真实 HTTP 接线尚未做（16 §7 P2）；
+  届时按 provider 实现选 IO 模型，不预先绑定 curl。
+- **把 TLS/连接管理搬进引擎**：职责边界不同，我方接入层在 `api` 模块。
+
+---
+
+## 2. 我方全链条审计（当前事实）
+
+| 环节 | 线程归属 | 串行/阻塞/锁 | 证据 | 评级 |
+|---|---|---|---|---|
+| `LoopPool` | N × io_context | thread-per-core，会话绑分片；无跨片锁 | `loop_pool.hpp`、`shard.hpp` | ✅ 健康 |
+| 会话状态 | 单片单写者 | 每会话状态只被属主 loop 改 | `session_runtime.cpp:811` 等投影直写 | ✅ 健康 |
+| `DomainRegistry` | 引导期写、运行期读 + 属主 loop 改本会话 | 结构不重建；各 loop 改不同 `Session` | `domain.hpp:135` | ✅ 健康 |
+| 记忆 `Store` | 单写者 + RCU 读 | `view()` 原子读、View 不可变；`publish()` 全册 O(N) 重制 | `memory.hpp:211-224`、`memory.cpp:240` | ⚠️ 写侧重 |
+| 召回 | 会话 loop（reactor） | 曾 O(N) 全册扫描 → **已改倒排**；仍占 reactor | 本轮实测 §3 | ⚠️ CPU 在 reactor |
+| 网关 | 会话 loop + 可选网关 loop | 同步/异步双路；`pump` 纯轮询不等待 | `gateway.cpp:311` | ✅ 健康（生产未接线） |
+| `WriterLane` | **全局单线程** | 队列 mutex（短）；每 store 一次 fsync 串在这一线程；`coalesce_ms=2` 固定 sleep | `writer_lane.hpp:53-208` | 🔴 全局串行点 |
+| 日志 | spdlog 异步 | `null_mutex` routing sink | `src/log` | ✅ 健康 |
+| 计算线程池 | **不存在** | SHA/二元组/提示板/replay/publish 全在 reactor | 全库 `std::thread` 仅 3 处 | 🔴 结构性缺口 |
+| 内存/缓冲 | 每拍栈上组装 | 无对象池；高频小串分配 | `deliberation.cpp:160-199` | ⚠️ 次要 |
+
+**判断**：读侧算法已根本改善；剩余瓶颈是**线程归属与写侧并发**，不是再调某个哈希函数。
+
+---
+
+## 3. 已完成（本轮，待提交）
+
+### 3.1 指纹发布期预计算
+- 热点：每候选一次 SHA-256（`fingerprint(e)`）。
+- 改造：发布期算 `fps_`，召回只读；与 `grams_` 同构。
+- 实测（1 万条 / 50 轮，Debug）：**91.7ms → 34.9ms（2.63×）**；反向验证 94.8ms。
+
+### 3.2 发布期倒排索引
+- 热点：即便去掉 SHA，召回仍遍历全册，4 线程并发只是 4 倍排队、无锁竞争。
+- 改造：发布期建 `bigram → 候选下标` 倒排（内容＋标签共用），召回只枚举命中候选；
+  改写/钉定/关系提案三路兜底并入。**判定逻辑一行未改**，输出逐位一致。
+- 实测（同一用例，Debug）：
+  - 单次：**34.2ms → 8.6ms（4×）**
+  - 4 线程 × 40 轮：**5.44s → 1.27s（4.3×）**
+  - 全量 16019 断言 / 291 用例绿（起点 15090 / 277）。
+- 累计读侧：**91.7ms → 8.6ms（10.7×）**。
+
+> 这两项证明：测量用例覆盖被测对象后，改造收益可复现、可反向证伪。
+
+---
+
+## 4. 遗留与撤销清单（一次整理清楚）
+
+### 4.1 已撤销（判断有误，勿再拾起）
+| 项 | 撤销理由 |
+|---|---|
+| C1 压缩 tool-pair 可切性 | 装配层 `prompt_board` 已有配对约束；压缩窗口是纯文本 `Msg`，物理上切裂不了 |
+| C2 压缩缩水闸 | 纯截断摘要下是伪命题；落地要改两个黄金用例才过 → 判断有误的信号 |
+| P2 驱动态进事件流 | 生产零 `attach_autonomy`；实施时事件数 8→16 破坏逐字节基线。改为「生产接线契约」 |
+| M0 失效链 map → vector | 实测无收益（91.7→95.3ms）；测量用例无失效链，改的东西没被调用 |
+
+### 4.2 保留契约（不是当前缺陷，接线前必须处理）
+- **P2 驱动态**：`energy = f(ticks, decision.recorded)` 派生重算，零新增事件。
+- **C3 KV cache 前缀稳定**：摘要输入构造为对话真前缀（接线 LLM 时落地）。
+- **C4 摘要事实覆盖**：`shadowed_seqs` 已保可追溯；补齐"尾部事实不丢"的语义校验。
+
+### 4.3 原计划未完成（继续有效）
+- `16 §7` P2 架构接线：`server_main` 的 `gateway::Domain` 实例化、`SessionRouter::rebind`
+  会话迁移、身份多片 + `Shard` 持注册表引用、9 个未接线模块、`ToolHost` 生产 attach。
+- `16 §7` P1：`config::Values` → `Gateway::Caps` 装配、运营下发通道（Envelope 已可注入，
+  入口未注入）。
+- `17 §4`：P1 角色一致性可测、P3 关系事件化、M2 乘法闸、M3 分层存储；向量检索保持推迟。
+- 15 个零调用 `*_name()`：接诊断日志或删除。
+
+---
+
+## 5. 改造计划（Wave 0–5）
+
+> 每一波都有：**目标 / 做法 / 判据 / 反向验证**。不设拍脑袋阈值；阈值来自 Release 实测基线。
+
+### Wave 0 — 固化测量与门禁（先做，成本低、防回退）
+
+1. **全链条分层基准**（扩展 `tests/unit/test_memory_scale.cpp` + 新建
+   `tests/golden/test_fullchain_scale.cpp`）：
+   - B0 功能：全量用例绿；
+   - B1 读侧：召回单线程/并发吞吐与命中语义；
+   - B2 写侧：`WriterLane` 组提交摊销率（batches/syncs）、队列溢出率、fsync 耗时；
+   - B3 全链条：多会话 × 多分片 × 真实召回 × 提交落地，记录 p50/p99 拍延迟。
+   - 输出统一 `WARN` 行，供改造前后对比；**不设阈值直到有基线**。
+2. **线程门禁脚本**（仿 `c1m_thread_gate.py`）：
+   - 登记常驻线程角色（LoopPool N、WriterLane 1、未来的 ComputePool M）；
+   - 禁止热路径出现未登记 `std::thread` / `jthread` / `detach()`；
+   - 反向测试：注入一个 per-request 线程，门禁必须红。
+3. **关键指标**：召回耗时、postings 命中比、publish 耗时、writer 摊销率、
+   每拍 CPU 占比、线程数按角色。先落到 DEBUG 周期日志，后续接 `/metrics`。
+
+**判据**：基准可重复运行、门禁自检通过；任何后续 Wave 的收益必须在这套基准上复现。
+
+### Wave 1 — CPU offload（结构性缺口，最高价值）
+
+1. 新增 `exec::ComputePool`：固定 M 线程、有界队列、`try_submit` 满即拒 +
+   调用方内联回退（照参考项目形态，不引入新依赖）。
+2. 新增 `co_await` 适配器：工作完成 `post` 回发起方 loop，保证单写者域不被破坏。
+3. 首批 offload（按实测 CPU 占比排序）：
+   - `View::recall`（纯函数 + 不可变 View，天然可并行）；
+   - `Store::publish()` 的重制阶段（发布期 O(N)，写侧低频但会阻塞 loop）；
+   - 提示板渲染 / SHA 摘要（若 profiling 显示占比显著）。
+4. **不 offload**：任何会写会话状态的工作（保持单写者域）。
+
+**判据**：全链条 p99 下降且语义逐字节不变；反向验证——强制内联执行时收益消失。
+
+### Wave 2 — 写侧并发：WriterLane 分片
+
+1. 现状：`WriterLane` 全局 1 线程；每 store 一次 fsync 串在该线程；
+   `coalesce_ms=2` 固定 sleep 给每批加 2ms 延迟地板。
+2. 改造：按 store 归属分 N 条 lane，每 store 固定一条 → **per-store 顺序不变**；
+   跨 store 并行 fsync。容量与背压语义逐条保持。
+3. `coalesce_ms` 改为「首到等待、后续立即成组」的自适应策略，避免空闲时 2ms 地板。
+
+**判据**：多会话并发提交吞吐提升、per-store 事件序逐位不变、P6 fsync 失败契约仍绿；
+反向验证——退回单 lane 时收益消失。
+
+### Wave 3 — 发布与内存
+
+1. `Store::publish()` 增量 COW：候选批只追加增量 postings / fps，结构共享未变部分；
+   保持"删库重建逐位一致"（N2）与确定性。
+2. 缓冲池化：每拍 `TickContext`、提示板中间串使用 arena/对象池，降低高并发分配压力。
+3. 评估分层存储（17 §1.4 M3）：仅当实测内存曲线证明需要时做。
+
+### Wave 4 — 语义与角色连贯性
+
+- C3 KV cache 前缀稳定、C4 摘要事实覆盖（随 LLM 接线落地）；
+- P1 角色一致性可测（用真实 bad case 建集，不用偏袒词法的测试集）；
+- P3 关系事件化（真实感核心资产）。
+
+### Wave 5 — 架构接线（16 §7 P2，最大剩余项）
+
+- `server_main` 真实 HTTP provider + `DeliberationDriver` 接线（同时落地 P2 驱动态派生重算契约）；
+- `SessionRouter::rebind` 会话迁移、身份多片 + `Shard` 持注册表引用；
+- 9 个未接线模块逐项决定接线或标 experimental；`ToolHost` 生产 attach。
+
+---
+
+## 6. 验收标准
+
+- **功能**：全量用例绿，逐字节基线不破（历史黄金流是回归探针）。
+- **语义**：任何索引/池化改造都不得改变排序、分数、事件序；以既有用例＋新语义护栏证明。
+- **性能**：每 Wave 在同一基准上有可复现收益，且反向验证按预测退化。
+- **并发**：线程数不随会话/请求增长；无热路径临时线程；无锁内 I/O、锁内扫全表。
+
+---
+
+## 7. 与其他文档的关系
+
+- `16-production-readiness-review.md`：架构债取证档案；本文 §4.3 继承其 §7。
+- `17-memory-persona-proposal.md`：记忆/角色提案档案；本文 §3 固化其已落地部分，
+  §4.2 继承其契约项。
+- 本文是**执行顺序的唯一权威**；后续变更先改本文，再同步前文。

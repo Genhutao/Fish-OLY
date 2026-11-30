@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -172,6 +173,20 @@ private:
     // 发布期算一次、召回只读——与 grams_ 完全同构的写侧/读侧分工。
     // 规模实测（1 万条 / 50 轮，Debug）：91.7ms → 34.9ms，2.63×；语义逐位不变。
     std::vector<ContentId> fps_;
+
+    // 发布期倒排表：码点二元组 → 命中该二元的候选下标（升序、无重复）。
+    // 内容二元组与标签二元组共用一张表——相关性闸只看"有无重合"，
+    // 打分仍分别读 grams_/tag_grams_，因此名次逐位不变。
+    // 召回从"遍历全册"变为"只枚举查询二元组命中的候选"：
+    //   全量扫描 O(N)；倒排枚举 O(命中数 + 查询二元组数)。
+    // 4 线程并发实测：无锁竞争但每线程仍付全册成本 → 根因是扫描本身。
+    std::unordered_map<uint32_t, std::vector<uint32_t>> postings_;
+    // 零重合保底通道的候选下标（发布期从覆盖册推算，与 entries_ 同序）：
+    //   rewritten_：Edit/Merge 改写正文 → grams_ 不再代表实际内容，须兜底纳入现算；
+    //   pinned_   ：PinImportance → 无重合也放行。
+    //  relation 提案在召回期按 proposer 结果动态并入，不进快照。
+    std::vector<uint32_t> rewritten_;
+    std::vector<uint32_t> pinned_;
 
     // P35 派生索引（发布期一次构建，与候选册同序 → 删库重建逐位一致）：
     //   id_index_：MemoryId → entries_ 下标（走失效链需要按 id 取条目）
