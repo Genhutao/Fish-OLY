@@ -483,3 +483,171 @@ TEST_CASE("P07 能力净化：三档 Provider stats 与网关裁决一致", "[un
         REQUIRE(g2.submit(std::move(plain), 0) != 0);
     }
 }
+
+// ── 异步在途（provider begin/take）与两个上限的可调性 ─────────────────
+// 此前 kMaxInflight / kMaxSwitch 是硬编码常量，且**全库零用例覆盖**
+// （FakeProvider 是同步的，从不走 begin/take）。参数化后补上覆盖。
+namespace {
+
+// 可控异步供应商：begin 只登记（绝不等待），take 由测试显式放货。
+class AsyncProvider final : public LLMProvider {
+public:
+    struct Slot {
+        uint64_t ref = 0;
+        bool done = false;
+        bool fail = false;
+    };
+
+    std::string name() const override { return "async"; }
+    Completion complete(const CompletionRequest& req) override {
+        // 同步兜底：不应被走到（begin 恒返回 true）
+        Completion c;
+        c.ok = true;
+        c.text = req.prompt;
+        return c;
+    }
+    ProviderCaps caps() const override { return ProviderCaps{}; }
+
+    bool begin(const CompletionRequest& /*req*/, uint64_t ref) override {
+        ++begins;
+        slots.push_back(Slot{ref, false, false});
+        return true;
+    }
+    std::optional<Completion> take(uint64_t ref) override {
+        for (auto& s : slots) {
+            if (s.ref != ref || !s.done) continue;
+            s.done = false;   // 单次交付
+            Completion c;
+            c.request_ref = ref;
+            c.provider = "async";
+            c.ok = !s.fail;
+            if (!s.fail) c.text = "ok";
+            else {
+                // context_too_long：decide_retry 走 truncate 分支（同号截断重投），
+                // 不依赖凭据池即可真正重试——是 max_switch 封顶的干净注入面。
+                // （Upstream/Rate/Quota 走 switch_key，无池时 can_retry=false 不会重投）
+                c.error = "async:context_too_long";
+                c.error_class = ErrorClass::Other;
+                c.error_type = "context_too_long";
+            }
+            return c;
+        }
+        return std::nullopt;
+    }
+    void abort(uint64_t ref) override {
+        for (auto& s : slots) {
+            if (s.ref == ref) s.done = true;
+        }
+    }
+
+    // 让某 ref 交付（ok 或失败）
+    void deliver(uint64_t ref, bool ok = true) {
+        for (auto& s : slots) {
+            if (s.ref == ref) {
+                s.done = true;
+                s.fail = !ok;
+                return;
+            }
+        }
+    }
+    std::size_t pending() const {
+        std::size_t n = 0;
+        for (const auto& s : slots) n += s.done ? 0 : 1;
+        return n;
+    }
+
+    std::size_t begins = 0;
+    std::vector<Slot> slots;
+};
+
+}   // namespace
+
+TEST_CASE("P1：在途上限 max_inflight 可参数化并经编译快照热调", "[unit][gateway][p1]") {
+    AsyncProvider prov;
+    Gateway::Caps caps;
+    caps.lane_depth = {16, 16, 16, 16};
+    caps.max_inflight = 2;   // 只允许 2 件同时在途
+    Gateway gw(prov, caps);
+
+    REQUIRE(gw.compiled()->max_inflight == 2);
+
+    // 投 4 件 P0。pump 每拍只推进一件队列件（begin 后立刻返回 nullopt）。
+    // 前 2 拍填满在途；之后每拍 begin 都被 max_inflight 拦住，队列件原样留着。
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(gw.submit(make_req(Priority::P0_Interactive), 0) != 0);
+    }
+    REQUIRE(gw.counters().submitted == 4);
+
+    REQUIRE_FALSE(gw.pump(1).has_value());   // begin#1 → 在途 1
+    REQUIRE(prov.begins == 1);
+    REQUIRE_FALSE(gw.pump(1).has_value());   // begin#2 → 在途 2（满）
+    REQUIRE(prov.begins == 2);
+    REQUIRE(gw.counters().async_started == 2);
+
+    // 在途已满：再两拍 begin 都被上限拦住 → begin 次数不增、无结果
+    REQUIRE_FALSE(gw.pump(1).has_value());
+    REQUIRE_FALSE(gw.pump(1).has_value());
+    REQUIRE(prov.begins == 2);
+    REQUIRE(gw.counters().async_started == 2);
+    // 关键：被拦住的件仍在队列里，没有丢弃/拒绝（上限是"缓一缓"不是"丢掉"）
+    REQUIRE(gw.counters().rejected_hi == 0);
+    REQUIRE(gw.counters().dropped_p2 == 0);
+    REQUIRE(gw.counters().dropped_p3 == 0);
+
+    // 放行一件 → 下一次 pump 先经 poll_inflight 交付它，在途降到 1
+    prov.deliver(prov.slots[0].ref, true);
+    const auto c0 = gw.pump(2);
+    REQUIRE(c0.has_value());
+    REQUIRE(c0->ok);
+    REQUIRE(gw.counters().completed == 1);
+
+    // 腾出位置后，下一拍才允许 begin 队列中的下一件（上限管"在途"非"总量"）
+    REQUIRE_FALSE(gw.pump(2).has_value());
+    REQUIRE(prov.begins == 3);
+
+    // 热调上限：换手到 4 → 立刻可再塞三件
+    auto wide = std::make_shared<CompiledConfig>();
+    wide->lane_depth = {16, 16, 16, 16};
+    wide->max_inflight = 4;
+    gw.apply_compiled(std::move(wide));
+    REQUIRE(gw.compiled()->max_inflight == 4);
+}
+
+TEST_CASE("P1：换号上限 max_switch 可参数化并经编译快照热调", "[unit][gateway][p1]") {
+    // 失败 → 重试 → 再失败 … 的重试链必须封顶，否则故障被放大
+    AsyncProvider prov;
+    Gateway::Caps caps;
+    caps.lane_depth = {16, 16, 16, 16};
+    caps.max_switch = 0;   // 不重试：一次失败即终结
+    Gateway gw(prov, caps);
+
+    REQUIRE(gw.compiled()->max_switch == 0);
+
+    REQUIRE(gw.submit(make_req(Priority::P0_Interactive), 0) != 0);
+    REQUIRE_FALSE(gw.pump(1).has_value());   // begin，进在途
+    REQUIRE(prov.begins == 1);
+
+    // 失败交付：max_switch=0 → 不重投，直接终局失败
+    prov.deliver(prov.slots[0].ref, false);
+    const auto c = gw.pump(2);
+    REQUIRE(c.has_value());
+    REQUIRE_FALSE(c->ok);
+    REQUIRE(gw.counters().failed == 1);
+    REQUIRE(gw.counters().retried == 0);      // 一次都没重试
+    REQUIRE(prov.begins == 1);                // 也没有第二次 begin
+
+    // 热调：放宽到 2 → 同一个网关下次失败会重试
+    auto loose = std::make_shared<CompiledConfig>();
+    loose->lane_depth = {16, 16, 16, 16};
+    loose->max_switch = 2;
+    gw.apply_compiled(std::move(loose));
+    REQUIRE(gw.compiled()->max_switch == 2);
+
+    REQUIRE(gw.submit(make_req(Priority::P0_Interactive), 0) != 0);
+    REQUIRE_FALSE(gw.pump(3).has_value());   // begin#2
+    REQUIRE(prov.begins == 2);
+    prov.deliver(prov.slots[1].ref, false);
+    gw.pump(4);   // 失败 → 重试（重新 begin）
+    REQUIRE(gw.counters().retried >= 1);
+    REQUIRE(prov.begins > 2);   // 确实重新投了
+}

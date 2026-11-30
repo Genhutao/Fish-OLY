@@ -279,6 +279,9 @@
   但 `src/app`、`src/api` 都不创建 `gateway::Domain` / 调用 `publish_compiled`。
 - 影响：`lane_depth`、`BreakerConfig` 生产不可调。
 - 建议：把 `lane_depth` 纳入 `config::Values` 并完成装配。
+- **进展（§6.10）**：`max_inflight` / `max_switch` 已从硬编码常量移入
+  `CompiledConfig`（可热调），并顺带修掉一个真实阻塞缺陷——在途打满时会回落
+  到同步 `complete()` 阻塞网关 loop。剩余仅 `config::Values` → `Caps` 的装配。
 
 **L7 防御性上限（保留，不建议参数化）**
 `kSeenCap=8192`（幂等窗）、`kPerceiveWindow=64`、`BeatRing kCap=1024`、
@@ -428,6 +431,13 @@
 > 两侧键都非零，且**差异只在 `byte[0]`**：BE 下 `byte[0]` 落 bit56（主导，保序），
 > LE 下 `byte[0]` 落 bit0（对手方 `byte[7]` 的增益在 bit56，故 LE 反序）。
 > 「断言写'应当是什么'」在这里救了一次——错误的期望值当场暴露，而不是留到生产。
+
+### 6.10 第十一批改造完成记录（网关在途/换号上限参数化 + 一个真实阻塞缺陷）
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| 网关 `kMaxInflight`/`kMaxSwitch` 参数化 | 两个 `static constexpr` 常量移入 `CompiledConfig`（`max_inflight`/`max_switch`），`Caps` 增同名成员带默认值，`apply_compiled` 可热调。消费点三处改为读本次调用的快照（`pump` 新增一次 `compiled()`；`poll_inflight` 新增一次）。**附带修掉一个真实缺陷**：原代码在途打满时 `begin` 那段只是一个独立块，拦不住就往下面的同步 `complete()` 落——网关 loop 会阻塞在网络上，直接违反"`pump` 绝不等待网络"这条硬约束。修复为「打满则件放回队列头 + 返回 nullopt」，仅当 `begin()` 返回 false（provider 不支持异步）才允许下沉同步路径 | 新增 `AsyncProvider` 探针（`begin` 只登记、`take` 由测试显式放货）+ 2 用例：① `max_inflight=2` 时前两拍填满在途，第 3/4 拍 `begin` 次数不增且 `pump` 返回空（此前会同步完成、返回非空），队列件不丢不拒（`rejected_hi`/`dropped_p2`/`dropped_p3` 全 0），放行一件后 downtream 才继续 begin；热调到 4 后立即生效。② `max_switch=0` 时一次失败即终结（`retried==0`、无第二次 begin），热调到 2 后失败会重新 begin（`retried>=1`）。**反向验证已做**：撤掉 throttle 分支 → `REQUIRE_FALSE(gw.pump(1).has_value())` 按预测变红 |
+| 覆盖缺口订正 | 该异步在途路径此前**全库零用例覆盖**（`FakeProvider` 是同步的，从不走 `begin/take`），所以这个阻塞缺陷在硬编码常量下就已存在却无人察觉。这次参数化顺带把它钉死 | — |
 
 ## 7. 改造项清单（按优先级）
 

@@ -79,6 +79,8 @@ Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger,
     auto compiled = std::make_shared<CompiledConfig>();
     compiled->lane_depth = caps.lane_depth;
     compiled->breaker = caps.breaker;
+    compiled->max_inflight = caps.max_inflight;
+    compiled->max_switch = caps.max_switch;
     config_.store(std::move(compiled), std::memory_order_release);
     // 初值快照（未受理任何请求）：不调用读侧 saturation()，避免读到未发布 view_
     auto v = std::make_shared<ObservabilityView>();
@@ -309,6 +311,9 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
 std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
     PublishOnExit guard{*this};
 
+    // P11：本次 pump 取一份一致快照（在途上限与换号上限同版本）
+    const auto cfg = compiled();
+
     // ── BYOM 优先领取：远程件不占车道队列，到货即可交付 ────────────────
     // 先于车道扫描：远程件的等待发生在客户端，越早取回越省服务器内存
     // （pending 表条目）。poll 是纯查询——无到货、无超时就返回 nullopt，
@@ -345,12 +350,13 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
         }
 
         // ── 异步适配器：只 begin，不等结果 ──────────────────────────────
-        // 队列深度允许同时在途多件（kMaxInflight）；本拍 begin 后立刻返回
+        // 队列深度允许同时在途多件（cfg->max_inflight）；本拍 begin 后立刻返回
         // nullopt，真正的完成由后续拍的 poll_inflight 领回。这是"网关 loop
         // 永不等网络"的唯一实现路径——begin 必须自己保证不等待。
         {
             auto& target = provider_of(entry.cred);
-            if (in_flight_.size() < kMaxInflight && target.begin(entry.req, entry.ref)) {
+            const std::size_t inflight_cap = cfg != nullptr ? cfg->max_inflight : 0;
+            if (in_flight_.size() < inflight_cap && target.begin(entry.req, entry.ref)) {
                 InFlight f;
                 f.entry = std::move(entry);
                 f.provider = &target;
@@ -360,6 +366,17 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
                 OLY_LOG_DEBUG(gateway, "gw begin ref={} inflight={}", entry.ref,
                               in_flight_.size());
                 return std::nullopt;   // 本拍已推进一件，但没有可交付结果
+            }
+
+            // 在途已满：本拍不再推进。**必须把件放回队列头并返回**——
+            // 若落到下面的同步 complete()，网关 loop 会阻塞在网络上，
+            // 正是这条纪律要消除的行为（07 §3）。begin 返回 false（不支持
+            // 异步的 provider）才允许下沉到同步路径。
+            if (in_flight_.size() >= inflight_cap) {
+                lane.push_front(std::move(entry));
+                OLY_LOG_DEBUG(gateway, "gw throttle kind=inflight inflight={} cap={}",
+                              in_flight_.size(), inflight_cap);
+                return std::nullopt;
             }
         }
 
@@ -393,7 +410,8 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
                 pool_->cool_down(*entry.cred, now_ms, info.cls);
                 ++c_.cooldown_applied;
             }
-            if (!decision.retry || switches >= kMaxSwitch) break;
+            const uint32_t switch_cap = cfg != nullptr ? cfg->max_switch : 0;
+            if (!decision.retry || switches >= switch_cap) break;
 
             // 释放旧占位（重试要么换新号，要么原号重新占位）
             if (have_cred) pool_->release(*entry.cred);
@@ -436,6 +454,10 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
 // 到期件在这里回收（abort + 结算失败），与同步路径的 deadline 语义一致。
 std::optional<Completion> Gateway::poll_inflight(const uint64_t now_ms) {
     if (in_flight_.empty()) return std::nullopt;
+
+    // 换号上限：本次领取内的重试用同一份编译快照（07 §3）
+    const auto cfg = compiled();
+    const uint32_t switch_cap = cfg != nullptr ? cfg->max_switch : 0;
 
     for (auto it = in_flight_.begin(); it != in_flight_.end(); ++it) {
         auto& f = it->second;
@@ -489,7 +511,7 @@ std::optional<Completion> Gateway::poll_inflight(const uint64_t now_ms) {
                 pool_->cool_down(*f.entry.cred, now_ms, info.cls);
                 ++c_.cooldown_applied;
             }
-            if (decision.retry && f.switches < kMaxSwitch) {
+            if (decision.retry && f.switches < switch_cap) {
                 if (have_cred) pool_->release(*f.entry.cred);
                 bool can_retry = true;
                 if (decision.switch_key) {

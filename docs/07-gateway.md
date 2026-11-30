@@ -86,5 +86,9 @@ cost.recorded(actor, on_behalf_of, tier, provider, tokens{in,out},
   `pump()` 绝不等待网络——这是生产硬约束（E4 门禁）。
 - 自带模型（BYOM）走 `RouteKind::Remote`，与内置路线共用受理/配额/结算，
   但失败不计入熔断滑窗（用户的坏密钥不能让所有人的流量降档）。
-- lane_depth / 熔断窗 / 在途上限当前是编译期常量，CompiledConfig 换型点已实现但
-  生产未装配——见 docs/16 L6。
+- lane_depth / 熔断窗 / 在途上限 / 换号上限均已纳入 `CompiledConfig`（编译快照），
+  可经 `apply_compiled` 原子换手热调；生产装配（`config::Values` → Caps）尚未接线，
+  见 docs/16 L6。
+- **在途上限的语义**：打满时本拍**不推进**（件放回队列头，返回 nullopt），
+  绝不回落到同步 `complete()`——否则网关 loop 会阻塞在网络上，违反上面那条硬约束。
+  仅当 `begin()` 返回 false（provider 不支持异步）才允许下沉到同步路径。

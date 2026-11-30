@@ -190,6 +190,10 @@ struct CompiledConfig {
     ContentId source{};
     std::array<std::size_t, 4> lane_depth{64, 32, 128, 256};
     BreakerConfig breaker{};
+    // 在途上限：无界在途等于把队列搬进内存里（07 §3）。随快照换手可热调。
+    std::size_t max_inflight = 256;
+    // 重试/换号上限（两条路线共用）：重试与换号都是放大故障的手段，必须封顶。
+    uint32_t max_switch = 2;
 };
 
 // 网关分片（M1-2 单分片单供应商）：4 优先级车道 + 配额硬墙 + 熔断 + 台账计数。
@@ -199,6 +203,8 @@ public:
     struct Caps {
         std::array<std::size_t, 4> lane_depth{64, 32, 128, 256};
         BreakerConfig breaker{};
+        std::size_t max_inflight = 256;   // 编译快照可换手（apply_compiled）
+        uint32_t max_switch = 2;
     };
 
     struct Counters {
@@ -321,10 +327,8 @@ private:
 
     // ── 异步在途（provider begin/take 形态）──────────────────────────
     // 这是"网关 loop 永不等网络"的落点：pump 只 begin（不等待）+ poll（领取
-    // 已到货）。同时在途上界 kMaxInflight——无界在途等于把队列搬到内存里。
-    static constexpr std::size_t kMaxInflight = 256;
-    // 重试/换号上限（两条路线共用）：重试与换号都是放大故障的手段，必须封顶。
-    static constexpr uint32_t kMaxSwitch = 2;
+    // 已到货）。在途上限与换号上限见 CompiledConfig::max_inflight / max_switch
+    // （编译快照，可经 apply_compiled 热调；07 §3）。
     struct InFlight {
         Entry entry;
         LLMProvider* provider = nullptr;
