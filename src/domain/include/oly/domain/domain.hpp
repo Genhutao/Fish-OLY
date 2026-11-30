@@ -190,14 +190,11 @@ struct IdentitySnapshot {
     const SessionAccess* session(SessionId id) const noexcept;
 };
 
-// ULID 前 8 字节键（注册表/快照/会话键共用约定；PrincipalId/SessionId 通用）
+// ULID 前 8 字节键（注册表/快照/会话键共用约定；PrincipalId/SessionId 通用）。
+// 唯一实现在 core/id.hpp：be64_key（大端，保字节序）——别名仅为既有调用点兼容。
 template <typename Tag>
 inline uint64_t ulid_key(const UlidId<Tag>& id) noexcept {
-    uint64_t k = 0;
-    for (std::size_t i = 0; i < 8; ++i) {
-        k = (k << 8) | std::to_integer<uint64_t>(id.bytes()[i]);
-    }
-    return k;
+    return be64_key(id.bytes().data());
 }
 
 // 所有权链（02 §6 ①）：actor ∈ target 的创建链（含 target 自身）→ 全权

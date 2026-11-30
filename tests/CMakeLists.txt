@@ -2,6 +2,7 @@ add_executable(oly_tests
     support/quiet_debug.cpp
     gate/test_gate_scan.cpp
     unit/test_ulid.cpp
+    unit/test_key_order.cpp
     unit/test_hash.cpp
     unit/test_codec.cpp
     unit/test_logdb.cpp

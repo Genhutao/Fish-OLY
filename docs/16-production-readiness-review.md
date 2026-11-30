@@ -126,12 +126,22 @@
   枚举定义）——撤回功能尚未实现，"读时过滤"是注释里的超前承诺，非现行 bug；
   未来接入时须在尾窗构建与 REST 读端同时加过滤。
 
-**R10 三种 64 位键字节序相反**（高）
-- `UlidId::key()` 小端前 8 字节（`id.hpp:31-37`），
+**R10 三种 64 位键字节序相反**（高）——**已收敛（§6.9）**
+- 原状：`UlidId::key()` 小端前 8 字节（`id.hpp:31-37`），
   `domain::ulid_key` 大端左移（`domain.hpp:195-201`），
   `SessionRuntime::key` 又手写一遍大端（`session_runtime.cpp:33-39`）。
-  网关账本用小端 key，注册表/路由用大端——同名 `key()` 语义相反，跨模块比较必错。
-- 建议：只保留一个大端 `ulid_prefix_key`，另一个改名 `little_endian_bucket_key`。
+- 取证结论修正：逐处穷举消费者后确认**各体系内部自洽、无跨用**——配额台账
+  `principal_key`/`world_key` 全程只喂小端 `.key()`；注册表/ACL/msg_tail/drift
+  全程只喂大端 `ulid_key`；会话分片/轮式定时器全程只用 `SessionRuntime::key()`。
+  故**不是活 bug**，而是"多份镜像必然漂移"的结构隐患（同 R2 类）。
+- 处置：两种字节序**都保留**（各自语义正当——LE 用于不要求保序的散列键，
+  BE 用于需键序==字节序的轮式遍历），但把实现收敛为 `core/id.hpp` 的唯一对
+  `le64_key` / `be64_key`；`UlidId::key`、`ContentId::key`、`domain::ulid_key`
+  （保留为转发别名）、`SessionRuntime::key` 四处全部转发。
+- 钉死：`tests/unit/test_key_order.cpp` 六用例 20 断言——两序取值各自正确、
+  互为字节反转、四派生键逐位一致、nil 恒 0、BE 保序/LE 反序反证。
+  反向验证已做：把 `SessionRuntime::key` 改回手写小端 → `== kBe` 断言变红
+  （实测 `0x0807060504030201`，预期 `0x0102030405060708`）。
 
 **R11 单事件规范编码 4–5 次**（高）
 - `emit_fact` 先 seal（`session_runtime.cpp:646`）→ store 覆写 prev_hash 后再次 seal
@@ -407,6 +417,18 @@
 > 版本语义变更：快照版本现从 v1 起（v1 = 空视图），此前从 v0 起（首个变更为 v1）。
 > 既有断言已同步更新为"v1 + N 次成功变更"。
 
+### 6.9 第十批改造完成记录（R10 64 位桶键单一实现）
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| R10 键字节序镜��� | 全库曾有**三份手写实现、两种字节序**：`UlidId::key()`/`ContentId::key()` 小端；`domain::ulid_key` 大端；`SessionRuntime::key()` 又手写一遍大端。逐处穷举消费者后确认**各体系内部自洽、无跨用**——配额台账只喂小端 `.key()`，注册表/ACL/msg_tail/drift/presence 只喂大端 `ulid_key`，会话分片与轮式定时器只用 `SessionRuntime::key()`。故**不是活 bug**，是"多份镜像必然漂移"的结构隐患（同 R2 类）。处置：两种字节序**都保留**（语义各自正当：LE 用于不要求保序的散列键、BE 用于要求键序==字节序的轮式遍历），但把组装收敛为 `core/id.hpp` 的唯一对 `le64_key`/`be64_key`；四处派生键全部转发，`domain::ulid_key` 降为转发别名（不破坏既有调用点）。附带收益：`ulid_key` 语义下沉到轻头文件，不再依赖重量级 `domain.hpp` | 新增 `tests/unit/test_key_order.cpp`（6 用例 / 20 断言）：① 两序样本取值各自正确且互异；② 互为字节反转；③ `UlidId`/`ContentId` 同约定、nil 恒 0；④ `ulid_key` 与 `SessionRuntime::key` 逐位相等且不等于 `.key()`；⑤ BE 保序 + LE 反序的双向反证（差异放 `byte[0]`：BE 保序、LE 反序）。**反向验证已做**：把 `SessionRuntime::key` 改回手写小端 → `== kBe` 断言按预测变红（实测 `0x0807060504030201`，预期 `0x0102030405060708`） |
+
+> 反证样本的踩坑记录：初版反证用「全零 vs `byte[0]=1`」断言 `le64 > le64`，
+> 实际 `0 > 1` 失败——因为全零侧键恒为 0，不可能大于任何键。正确的反证必须让
+> 两侧键都非零，且**差异只在 `byte[0]`**：BE 下 `byte[0]` 落 bit56（主导，保序），
+> LE 下 `byte[0]` 落 bit0（对手方 `byte[7]` 的增益在 bit56，故 LE 反序）。
+> 「断言写'应当是什么'」在这里救了一次——错误的期望值当场暴露，而不是留到生产。
+
 ## 7. 改造项清单（按优先级）
 
 > 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，
@@ -481,8 +503,9 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 
 ### 其余取证项（低优先，待评估）
 
-- 三种 64 位键字节序相反（R10）：`UlidId::key()` 小端 vs `domain::ulid_key` 大端，
-  跨模块比较必错；应统一为一个大端 `ulid_prefix_key`。
+- ~~三种 64 位键字节序相反（R10）~~ **已完成（§6.9）**：取证修正为非活 bug（各体系
+  自洽），处置为保留两序但收敛到 `core/id.hpp` 的 `le64_key`/`be64_key` 唯一实现，
+  四处派生键全转发，`test_key_order.cpp` 钉死。
 - 配置权重四份镜像（R2）：`config::Weights` → `Values` → `AttentionWeights` →
   `DeliberationConfig`，每拍逐字段拷贝；宜让 scoring 直接吃 `config::Weights`。
 - 15 个零调用函数（`*_name()` 类枚举转字符串）：接诊断日志或删除。

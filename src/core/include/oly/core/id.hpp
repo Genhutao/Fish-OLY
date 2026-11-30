@@ -14,6 +14,32 @@
 
 namespace oly {
 
+// —— 64 位桶键的唯一实现 ——
+// 全库所有「把定长标识前 8 字节压成 uint64」的派生键（配额台账主体/世界键、
+// 域注册表表键、在场表键、会话分片键、轮式定时器键）都必须走这里。
+// 曾有三份手写实现且字节序相反（ulid 小端 / ulid_key 大端 / SessionRuntime::key 大端）；
+// 各体系内部自洽故不是活 bug，但多份镜像必然漂移（05 §R10），已收敛为单一定义。
+
+// 首个 8 字节按小端组装（byte[0] 落最低位）。
+// 取值：任何「只是要个稳定 64 位散列键」的场合——不要求字典序保序。
+inline uint64_t le64_key(const std::byte* p) noexcept {
+    uint64_t k = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        k |= static_cast<uint64_t>(std::to_integer<uint8_t>(p[i])) << (8 * i);
+    }
+    return k;
+}
+
+// 首个 8 字节按大端组装（byte[7] 落最低位）——与字节串的字典序同序。
+// 取值：需要「键序 == 字节序」的场合（轮式定时器按 key 排序遍历等）。
+inline uint64_t be64_key(const std::byte* p) noexcept {
+    uint64_t k = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        k = (k << 8) | std::to_integer<uint64_t>(p[i]);
+    }
+    return k;
+}
+
 template <typename Tag>
 class UlidId {
 public:
@@ -27,14 +53,8 @@ public:
     const Ulid::Bytes& bytes() const noexcept { return bytes_; }
     std::string str() const { return encode_ulid(bytes_); }
     bool is_nil() const noexcept { return bytes_ == Ulid::Bytes{}; }
-    // 64 位桶键（前 8 字节 LE）：配额/路由等键控表的派生键
-    uint64_t key() const noexcept {
-        uint64_t k = 0;
-        for (std::size_t i = 0; i < 8; ++i) {
-            k |= static_cast<uint64_t>(std::to_integer<uint8_t>(bytes_[i])) << (8 * i);
-        }
-        return k;
-    }
+    // 64 位桶键（前 8 字节 LE）：配额等键控表的派生键（不要求保序）
+    uint64_t key() const noexcept { return le64_key(bytes_.data()); }
 
     friend bool operator==(const UlidId&, const UlidId&) = default;
     friend auto operator<=>(const UlidId&, const UlidId&) = default;
@@ -70,13 +90,7 @@ struct ContentId {
     std::string str() const;   // 64 位小写 hex
 
     // 64 位桶键（前 8 字节 LE）：世界预算等键控表的派生键
-    uint64_t key() const noexcept {
-        uint64_t k = 0;
-        for (std::size_t i = 0; i < 8; ++i) {
-            k |= static_cast<uint64_t>(std::to_integer<uint8_t>(bytes[i])) << (8 * i);
-        }
-        return k;
-    }
+    uint64_t key() const noexcept { return le64_key(bytes.data()); }
 
     friend bool operator==(const ContentId&, const ContentId&) = default;
     friend auto operator<=>(const ContentId&, const ContentId&) = default;

@@ -31,11 +31,7 @@ uint32_t q4(const float v) noexcept {   // 定点 4 位小数（attention/tau �
 }   // namespace
 
 uint64_t SessionRuntime::key(const domain::SessionId id) noexcept {
-    uint64_t k = 0;
-    for (std::size_t i = 0; i < 8; ++i) {
-        k = (k << 8) | std::to_integer<uint64_t>(id.bytes()[i]);
-    }
-    return k;
+    return be64_key(id.bytes().data());   // 唯一实现见 core/id.hpp
 }
 
 Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const Deps deps,
