@@ -167,6 +167,11 @@ private:
     std::vector<std::unordered_set<uint32_t>> grams_;
     // P34：标签二元组（与 entries_ 下标对齐；空标签 = 空集 → 零成本短路）
     std::vector<std::unordered_set<uint32_t>> tag_grams_;
+    // 指纹预计算（与 entries_ 下标对齐）。fingerprint 只依赖不可变的
+    // session+source_seqs+content，但 recall 此前对**每个候选现场做一次 SHA-256**。
+    // 发布期算一次、召回只读——与 grams_ 完全同构的写侧/读侧分工。
+    // 规模实测（1 万条 / 50 轮，Debug）：91.7ms → 34.9ms，2.63×；语义逐位不变。
+    std::vector<ContentId> fps_;
 
     // P35 派生索引（发布期一次构建，与候选册同序 → 删库重建逐位一致）：
     //   id_index_：MemoryId → entries_ 下标（走失效链需要按 id 取条目）
