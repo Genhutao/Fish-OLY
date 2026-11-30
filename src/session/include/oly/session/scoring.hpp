@@ -3,23 +3,19 @@
 // —— 打分状态不进快照，任意时刻可由事件流重导出（05 §5）。
 #pragma once
 
+#include <oly/config/config.hpp>
+
 #include <cstdint>
 #include <span>
 #include <vector>
 
 namespace oly::session {
 
-// 特征权重与成本参数（06 §2.2 特征表；数值属配置面 08，M0 常量起步）
-struct AttentionWeights {
-    float mention = 1.6f;      // 被@/被引用/被回复
-    float topic = 0.8f;        // 词汇重叠（BM25-lite 粗筛）
-    float relation = 0.6f;     // affinity[X][author]（M1 反思管线更新）
-    float reciprocity = 0.5f;  // 近期互转
-    float novelty = 0.4f;      // 1 − 与近期窗口相似度（抑制复读刷屏）
-    float urgency = 1.2f;      // 导演注入 > 用户消息 > 环境
-    float base_cost = 0.5f;    // 发言成本基线
-    float streak_k = 0.35f;    // 连续发言成本斜率
-};
+// 特征权重与成本参数（06 §2.2 特征表；数值属配置面 08）。
+// **不是独立结构**：直接是 config::Weights 的别名——此前这里有一份 8 字段逐字段
+// 镜像，与 config::Weights 默认值完全相同，每拍还要手工展开拷贝一次；两份定义
+// 迟早漂移（加字段只改一处）。打分内核只是读字段，没有理由持有自己的副本类型。
+using AttentionWeights = config::Weights;
 
 // 每拍配置（阈值校准 06 §2.3；每次调用完整给定，无隐藏状态）
 struct ScoreConfig {

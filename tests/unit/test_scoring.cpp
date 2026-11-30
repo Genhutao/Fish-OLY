@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <type_traits>
 
 using namespace oly::session;
 
@@ -130,4 +131,35 @@ TEST_CASE("P33 cheap 判定：被@必过 / 预算紧抬高门槛 / 回退纯数�
     REQUIRE_FALSE(cheap_gate(0.0f, 1.02f, 1.0f, 1.0f));
     // 注意力强 + 预算饱和 → 仍过（强信号不被预算压死）
     REQUIRE(cheap_gate(0.0f, 1.5f, 1.0f, 1.0f));
+}
+
+// 权重类型同源（R2）：打分内核的 AttentionWeights 就是 config::Weights 的别名。
+// 此处曾有一份 8 字段逐字段镜像（默认值全同），每拍还要手工展开拷贝一次；
+// 两份定义迟早漂移。用 static_assert 钉成类型同一性——若谁把它改回独立结构，
+// 这条断言在编译期即红，而不是等到某天两个默认值悄悄不同。
+TEST_CASE("权重：AttentionWeights 与 config::Weights 同源", "[unit][scoring][r2]") {
+    static_assert(std::is_same_v<AttentionWeights, oly::config::Weights>,
+                  "AttentionWeights 必须是 config::Weights 的别名，不得另立镜像");
+
+    // 默认值仍与打分内核的历史期望一致（数值本身是 06 §2.2 的标定结果）
+    const AttentionWeights w{};
+    REQUIRE(w.mention == Catch::Approx(1.6f));
+    REQUIRE(w.topic == Catch::Approx(0.8f));
+    REQUIRE(w.relation == Catch::Approx(0.6f));
+    REQUIRE(w.reciprocity == Catch::Approx(0.5f));
+    REQUIRE(w.novelty == Catch::Approx(0.4f));
+    REQUIRE(w.urgency == Catch::Approx(1.2f));
+    REQUIRE(w.base_cost == Catch::Approx(0.5f));
+    REQUIRE(w.streak_k == Catch::Approx(0.35f));
+
+    // 与 config 侧默认值逐字段相等（同一份定义，理应恒等）
+    const oly::config::Weights cw{};
+    REQUIRE(w.mention == cw.mention);
+    REQUIRE(w.topic == cw.topic);
+    REQUIRE(w.relation == cw.relation);
+    REQUIRE(w.reciprocity == cw.reciprocity);
+    REQUIRE(w.novelty == cw.novelty);
+    REQUIRE(w.urgency == cw.urgency);
+    REQUIRE(w.base_cost == cw.base_cost);
+    REQUIRE(w.streak_k == cw.streak_k);
 }

@@ -90,9 +90,7 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::prepare(
         face.score.hard_cooldown = v.hard_cooldown;
         face.sat_gain = v.sat_gain;
         face.recall_limit = v.recall_topk;
-        face.weights = session::AttentionWeights{
-            v.weights.mention, v.weights.topic, v.weights.relation, v.weights.reciprocity,
-            v.weights.novelty, v.weights.urgency, v.weights.base_cost, v.weights.streak_k};
+        face.weights = v.weights;   // 同类型（AttentionWeights = config::Weights 别名）
         oc.config_id = cfg_.effective->content_id;
     }
 

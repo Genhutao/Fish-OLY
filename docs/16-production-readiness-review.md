@@ -447,6 +447,13 @@
 |---|---|---|
 | L5 包络热调 | `Envelope` 结构本身早就有全部字段，问题只是**注入面为零**：`clamp` 收 `Envelope` 却无人传入，`merge`/`finalize` 内部一律写死 `Envelope{}`，会话层 `ConfigSet` 预检同样写死。处置：`merge`/`finalize` 增可选 `Envelope` 参数（默认 `Envelope{}`，既有调用点零改动）；`SessionRuntime::Deps`、`Shard::Deps`、`Host::Deps` 增 `envelope` 字段并逐层透传（均置于**末尾**以保持既有位置聚合初始化）；`SessionRuntime` 存 `envelope_`，**预检与 finalize 共用同一份**。剩余仅运营下发通道（进程流/blob → `Envelope`），属装配层 | ① `tests/unit/test_config.cpp` 新增用例：同一份越界输入在默认包络下钳到 `8/16/0.05`、在注入紧包络下钳到 `2/4/0.20`，且 `content_id` 不同；`merge` 同样接受注入；界内值原样通过（注入是"换承诺边界"不是"一律收紧"）。② `tests/golden/test_config_loop.cpp` 新增 e2e：注入 `tau_floor=0.20`/`k_max=4` 后，`τ=0.10` 与 `max_decisions=8` 两次**各留一条 `config:envelope` denial**（不静默），`τ=0.5` 在界内受理生效，重启恢复用同一包络重放出同 `content_id`。**反向验证已做**：把会话预检改回 `Envelope{}` → `REQUIRE(tau_base == 1.0f)` 变红（实测 `0.2f`），正是"越界被静默钳制、既不拒绝也不留 denial"这个缺陷的真实表现 |
 
+### 6.12 第十三批改造完成记录（权重镜像收敛 R2 + 拍背压用例去抖）
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| R2 权重镜像 | `session::AttentionWeights` 是 `config::Weights` 的 8 字段逐字段镜像（默认值全同），唯一作用是给打分内核一个同布局类型；每拍 `deliberation.cpp:93` 还手工展开拷一次。处置：`AttentionWeights` 改为 `using AttentionWeights = config::Weights;`，拷贝点降为 `face.weights = v.weights;`。`session` 模块本就依赖 `Oly::config`，无新增依赖；打分内核只读字段，无需自己的副本类型 | 新增 `tests/unit/test_scoring.cpp` 用例：`static_assert(is_same_v<AttentionWeights, config::Weights>)` + 8 个默认值逐一校验（数值仍是 06 §2.2 的标定结果）+ 与 `config::Weights{}` 逐字段恒等。全量断言数不变（15181），证明是纯等价收敛。**反向验证已做**：把别名改回独立结构 → 两层同时按预测失败：① `deliberation.cpp:93` C2679（类型不兼容）；② `test_scoring.cpp:141` C2338（`static_assert` 文案正是"必须是 config::Weights 的别名"） |
+| 拍背压用例偶发红 | 全量连跑时偶现 `test_beat_backpressure` 的 `due == ticks` 失败一次。取证：`on_beat` 先 `advance()`（`due++`）再 `co_spawn`，而 `ticks_` 递增在协程内的 `open_turn`；`stop()` 恰好落在"已摘到到期键、协程未跑到 open_turn"这一瞬间时 `due == ticks + 1`。**这不是重入**——稳定态恒等，只在停机边界多一。处置：断言放宽为停机边界容差 1 并写明理由 | **反向验证已做**：把自续登记从 `async_on_tick` 尾部挪到拍首（真实制造堆叠）→ `probe ticks=62 due=62`，第 144 行的物理上界断言 `ticks <= kWindowMs/kDriveMs + 4`（16）按预测变红。注意此时 `due == ticks` 仍成立——印证"不重入"的判据是**上界**而非 `due==ticks`，故容差修正没有放松真正的检测力。连跑三次稳定（`ticks=11 due=11`） |
+
 ## 7. 改造项清单（按优先级）
 
 > 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，
@@ -487,14 +494,18 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 
 ### P1 剩余上限参数化
 
-- 网关 `kMaxInflight`/`kMaxSwitch`/`lane_depth`：编译期常量，CompiledConfig
-  换型点已实现但**生产未装配**（`gateway::Domain` 无生产实例）；
+- ~~网关 `kMaxInflight`/`kMaxSwitch`~~ 已完成（§6.10，移入 `CompiledConfig` 可热调，
+  并修掉一个"在途打满回落同步阻塞"的缺陷）；`lane_depth` 早已在 `CompiledConfig` 里。
+  **仍缺**：`gateway::Domain` 无生产实例（`server_main` 不创建）；`config::Values`
+  → `Gateway::Caps` 的装配未做。
 - ~~凭据池 `kShards=8`~~ 已完成（§6.5，构造参数 + 0 回落默认）；
 - ~~`WriterLane::Options` 注入~~ 已完成（§6.3）；
 - ~~日志队列容量~~ 已完成（§6.3）；~~限速窗口（1000ms）~~ 已完成（§6.5，
   槽数 256 保留定长——哈希容量非语义参数，热路径不许分配）；仍为常量的只剩
   `kRateSlots`（有意保留）；
-- `config::Envelope`：全编译期常量，"运营经进程流下发"未实现（`config.hpp:87` 自承）。
+- ~~`config::Envelope`~~ **已完成（§6.11）**：`merge`/`finalize` 可注入，
+  `SessionRuntime::Deps` 至 `Host::Deps` 逐层透传，预检与 finalize 共用同一份。
+  **仍缺**：运营下发通道（进程流 / platform blob → `Envelope`）。
 
 ### P2 架构接线（最大剩余项）
 
@@ -524,8 +535,10 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 - ~~三种 64 位键字节序相反（R10）~~ **已完成（§6.9）**：取证修正为非活 bug（各体系
   自洽），处置为保留两序但收敛到 `core/id.hpp` 的 `le64_key`/`be64_key` 唯一实现，
   四处派生键全转发，`test_key_order.cpp` 钉死。
-- 配置权重四份镜像（R2）：`config::Weights` → `Values` → `AttentionWeights` →
-  `DeliberationConfig`，每拍逐字段拷贝；宜让 scoring 直接吃 `config::Weights`。
+- 配置权重四份镜像（R2）——**已收敛（§6.12）**：`session::AttentionWeights` 改为
+  `config::Weights` 的别名，每拍的 8 字段手工展开拷贝降为一次整体赋值，
+  `static_assert` 钉死类型同一性。剩余 `Values` → `DeliberationConfig` 两层
+  仍按拍取值，但已无重复定义。
 - 15 个零调用函数（`*_name()` 类枚举转字符串）：接诊断日志或删除。
 
 ### 保留但需说明理由的分离（非包袱）
