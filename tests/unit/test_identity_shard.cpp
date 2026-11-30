@@ -27,7 +27,12 @@ TEST_CASE("身份分片：变更受理 → 快照发布（同步直驱，不依�
     exec::LoopPool pool = exec::LoopPool::create(1).take();   // 不 start：用 drain_once 直驱
     auto shard = Shard::create({pool.at(0), 64}).take();
 
-    REQUIRE(shard->snapshot_version() == 0);
+    // 契约：快照从创建起恒非空（v1 空视图）——不是"存在但未初始化"。
+    // 此前初值是空指针，API 侧 4 处 `snapshot()->xxx` 在首条 mutation 落地前
+    // 会解引用空指针。空快照是可用的：表为空，version=1。
+    REQUIRE(shard->snapshot_version() == 1);
+    REQUIRE(shard->snapshot() != nullptr);
+    REQUIRE(shard->snapshot()->principals.empty());
 
     domain::Principal r;
     r.id = r.owner = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
@@ -43,7 +48,7 @@ TEST_CASE("身份分片：变更受理 → 快照发布（同步直驱，不依�
     shard->drain_once();   // 泵一批（run() 协程未运行，测试直驱等价）
 
     REQUIRE(shard->applied() == 3);
-    REQUIRE(shard->snapshot_version() == 3);
+    REQUIRE(shard->snapshot_version() == 4);   // v1 空视图 + 3 次变更
     const auto snap = shard->snapshot();
     REQUIRE(snap->principals.size() == 2);
     REQUIRE(snap->personas.size() == 1);   // Persona 与 Principal 分表
@@ -75,7 +80,9 @@ TEST_CASE("身份分片：通道满即拒（背压计数）+ 会话命令受理"
     shard->drain_once();   // 第 2 条（重复主体）应用失败：applied 不计，但快照不发布无效版本
     shard->drain_once();
     REQUIRE(shard->applied() == 1);
-    REQUIRE(shard->snapshot_version() == 1);
+    // 版本 = v1 空视图 + 1 次成功变更（重复主体应用失败，不发布无效版本）
+    REQUIRE(shard->snapshot_version() == 2);
+    REQUIRE(shard->snapshot() != nullptr);
     REQUIRE(shard->snapshot()->principals.size() == 1);
 }
 

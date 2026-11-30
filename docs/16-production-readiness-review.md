@@ -398,6 +398,15 @@
 > 若跳过反向验证，此处会留下约 20 行永不执行的防御代码，并在文档里留下一个错误的
 > "已修复堆叠缺陷"记录。
 
+### 6.8 第九批改造完成记录（身份快照空指针窗口修复）
+
+| 项 | 处置 | 验证 |
+|---|---|---|
+| 身份快照恒非空 | `identity::Shard::create` 此前**不发布初始快照**（`snapshot_{}` 初值为空指针），只有第一条变更落地才发布。于是「`Server::create` 之后、身份分片 drain 之前」窗口内，API 侧 4 处直接解引用 `identity().snapshot()->xxx` 的路径（`POST /v1/auth/tokens`、`GET /v1/me`、`GET /v1/personas/{id}`、`POST /v1/sessions/{id}/messages` 的权限 decide）全部会空指针崩溃。修复：`create` 末尾发布 v1 空快照，把「快照从创建起恒非空」变成结构契约——读者永远拿到一份可用的一致视图（空表 + `version=1`），而非"存在但未初始化"的中间态 | 新增 `tests/golden/test_identity_snapshot_ready.cpp`（5 断言）：分片层断言 `snapshot() != nullptr && version >= 1`；API 层直接打 `GET /v1/me` 断言 200 + `identity_known:false`（令牌有效但主体未进快照 = 空视图的正确语义）。**反向验证已做**：撤掉 `publish()` 后该用例在 `REQUIRE(snap != nullptr)` 处按预测原因变红（`0000000000000000 != nullptr`） |
+
+> 版本语义变更：快照版本现从 v1 起（v1 = 空视图），此前从 v0 起（首个变更为 v1）。
+> 既有断言已同步更新为"v1 + N 次成功变更"。
+
 ## 7. 改造项清单（按优先级）
 
 > 纪律：不因「过往这么设计」而保留次优实现。每条都给出更优形态，
@@ -458,6 +467,14 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 - **身份多片**：`identity::Shard` 单分片绑 loop0；`CreateSessionCmd`/`AddMemberCmd`/
   `SetRoleCmd`/`PublishCardCmd` 定义但生产只 post `AddPrincipal`/`AddPersona`
   → 身份快照的 `sessions` 恒空，权限裁决常走注册表兜底。
+  **取证补注（§6.8 之后）**：① 快照空指针窗口已修（§6.8），恒非空；
+  ② 双轨兜底（快照无本会话 → 注册表直查）本身是**正确设计**而非缺陷——
+  注册表是单写者域内权威态，快照只是跨 loop 的只读镜像。真正的缺口是
+  ③ `identity::Shard` 内嵌**独立** `DomainRegistry`（`shard.hpp:98`），与会话域
+  不是同一份——所以即便投递 `CreateSessionCmd`，快照 `sessions` 也只反映身份域
+  自己那份表。要让快照与权威注册表一致，须把 Shard 改为持注册表引用（结构性改动，
+  与"身份多片按 principal hash 路由"一并做）。
+  ④ 多片路由未做：单片 + 单 loop 是 M0 形态，`01 §1` 的多片属 M1。
 - **9 个未接线模块**（seam/sandbox/lineage/reflection/relation/rpc/schedule/
   artifact/tier）：均有 CMake + 测试，生产消费者为零。逐项决定：接线或标 experimental。
 - **ToolHost 生产 attach 为 0**：`deliberation.hpp:92` 未接，工具能力生产未启用。

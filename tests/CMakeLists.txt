@@ -60,7 +60,8 @@ add_executable(oly_tests
     golden/test_identity_live.cpp
     golden/test_host_smoke.cpp
     golden/test_s7_recover.cpp
-    golden/test_beat_backpressure.cpp)
+    golden/test_beat_backpressure.cpp
+    golden/test_identity_snapshot_ready.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core

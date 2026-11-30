@@ -16,6 +16,12 @@ namespace oly::identity {
 Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
     // 堆式构造：协程帧捕获 this，对象地址必须稳定（禁止移动语义）
     std::unique_ptr<Shard> s(new Shard(deps, Channel(deps.io.get_executor(), deps.channel_capacity)));
+    // 契约：**快照从创建起恒非空**。此前 snapshot_ 初值是空指针，只有第一条
+    // mutation 落地才发布——于是「create 之后、drain 之前」的任何读都是空指针，
+    // 而 API 侧 4 处（tokens/me/personas/send）直接 `snapshot()->xxx` 解引用，
+    // 空快照即崩溃。发布 v1 空快照把这个窗口彻底消掉：读者永远拿到一份可用的
+    // 一致视图（version=1，空表），而不是"存在但未初始化"的中间态。
+    s->publish();
     boost::asio::co_spawn(deps.io, s->run(), boost::asio::detached);
     return s;
 }
