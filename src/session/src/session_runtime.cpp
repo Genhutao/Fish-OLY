@@ -28,6 +28,24 @@ uint32_t q4(const float v) noexcept {   // 定点 4 位小数（attention/tau �
     return static_cast<uint32_t>(std::max(0.0f, v) * 10000.0f);
 }
 
+// 记忆折叠（确定性）：同输入同输出，只依赖消息文本与顺序。
+// 用途 = 角色挂驱动时把会话历史折成一条 Summary 入册（M1 形态的"场景记忆"）。
+// 截断按字节上限，且不切开 UTF-8 续字节（否则入册内容不是合法文本）。
+std::string fold_for_memory(const std::vector<domain::Msg>& msgs, const std::size_t cap = 512) {
+    std::string out;
+    for (const auto& m : msgs) {
+        if (m.text.empty()) continue;
+        const std::size_t add = (out.empty() ? 0 : 3) + m.text.size();   // "；" 占 3 字节
+        if (out.size() + add > cap) break;
+        if (!out.empty()) out += "；";
+        out += m.text;
+    }
+    std::size_t cut = out.size();
+    while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+    out.resize(cut);
+    return out;
+}
+
 }   // namespace
 
 uint64_t SessionRuntime::key(const domain::SessionId id) noexcept {
@@ -59,6 +77,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.canon_ptr_.set_enabled(rt.canon_switch_enabled_);   // 产品开关同步到指针状态机
     rt.last_activity_ms_ = now_ms;
     rt.envelope_ = deps.envelope;
+    rt.memory_ = deps.memory;
     rt.effective_ = config::finalize(config::Values{}, rt.envelope_);
 
     // seq 0 = session.created（04 §3 流开篇；prev_hash = 创世常量）
@@ -132,6 +151,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.post_to_loop_ = deps.post_to_loop;
     rt.shadow_span_ = deps.shadow_span;
     rt.envelope_ = deps.envelope;
+    rt.memory_ = deps.memory;
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
     rt.durable_head_ = rec->durable_head;   // P23：保留窗锚点随重放复原
     rt.ticks_ = rec->ticks;
@@ -253,6 +273,30 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
         }
     }
     drivers_.emplace_back(persona, std::move(driver));
+
+    // 记忆重建（M1 形态）：记忆是事实流的确定性派生，不单独持久化。
+    // 角色挂上驱动时把**本会话历史**折成一条 Summary 入册——装配期单线程执行，
+    // 无并发；同一段历史重复折叠得同一条指纹，submit 幂等，不会重复入册。
+    // 未接记忆册（测试/直连形态）时整段跳过，行为与旧实现一致。
+    if (memory_ == nullptr) return;
+    const auto* sess = registry_->session(id_);
+    if (sess == nullptr || sess->messages.empty()) return;
+
+    memory::LongTermEntry e;
+    e.session = id_;
+    e.persona = persona;
+    const auto* pr = registry_->principal(persona);
+    e.owner = pr != nullptr ? pr->owner : persona;
+    e.kind = memory::EntryKind::Summary;
+    e.source_seqs.reserve(sess->messages.size());
+    for (const auto& m : sess->messages) e.source_seqs.push_back(m.seq);
+    e.content = fold_for_memory(sess->messages);
+    if (e.content.empty()) return;
+    e.importance = 0.3f;
+    e.observed_seq = sess->messages.back().seq;
+    e.valid = memory::TimeRange{sess->messages.front().seq, ~0ull};
+    (void)memory_->submit_candidates(std::span{&e, 1});
+    memory_->publish();   // 召回读的是发布后的不可变 View
 }
 
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {

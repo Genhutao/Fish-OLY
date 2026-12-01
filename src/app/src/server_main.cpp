@@ -204,9 +204,13 @@ int main(const int argc, char** argv) {
     // 否则 provider 跑在别的 loop 上，"绑定"只是把执行器换了个地址。
     {
         const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();
+        // 记忆面接线：驱动按 config.memory 读召回；角色挂驱动时运行时会把它在本
+        // 会话的历史折成一条 Summary 入册（记忆 = 事实流的确定性派生，不单独持久化）。
+        session::DeliberationConfig dcfg;
+        dcfg.memory = &s.memory();
         auto driver = std::make_unique<session::DeliberationDriver>(
             persona_pid, gw_domain.gateway_at(gi),
-            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"});
+            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);
         driver->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
         driver->attach_compute_pool(compute.get());
         if (!host.attach_autonomy(sid, persona_pid, std::move(driver))) {

@@ -328,15 +328,35 @@ Wave 1 建了 `ComputePool`，但**生产零实例**——召回仍在会话 loo
 | `SessionRouter::rebind` | **experimental（暂不接）** | 全库零消费者（`grep` 无引用）。接线需配套"分片过载检测 + 冻结/切换协议"；触发条件 = 实测分片负载偏斜且迁移收益 > 冻结成本 |
 | 身份多片 | **暂不接** | 当前单进程世界规模（<1k 主体）下单分片不是瓶颈。触发条件 = 身份写吞吐或快照体积成为瓶颈；届时按 principal 路由 + snapshot 合并 |
 | `ToolHost` 生产 attach | **experimental（暂不接）** | 缺执行器（M3 换型点）。现在接线只会把模型文本转成**没人执行的命令**，比不接更糟。触发条件 = 工具执行器落地 |
-| `reflection` + `memory` | **下一功能缺口（优先）** | 生产无 `memory::Store` 实例、无 `FactExtractor` 实现 → 记忆子系统在部署形态下**完全惰性**（召回永远空）。需要 P3 车道上的批化抽取 + Store 归属装配，属独立一批 |
+| `reflection` + `memory` | **已接线（M1 形态，见 §5.5）** | 生产原无 `Store` 实例、无 extractor → 召回永远空。现按"记忆 = 事实流的确定性派生"落地：角色挂驱动时折叠历史入册，召回立即可见 |
 | 15 个零调用 `*_name()` | 低优先 | 接诊断日志或删除，收尾项 |
 
-**5.6 待做**
+**5.6 记忆面接线（✅ M1 形态）**
 
-- `reflection`/`memory` 生产装配（见上，最大功能缺口）；
-- 周期快照（当前只有停机快照；周期化需要 beats 触发 + 走 `compute_pool` offload，
-  热路径写盘仍禁止）；
-- 收尾：零调用函数、`[gateway-async]` 负载下偶发 5s 超时。
+病根：`memory::Store` 生产零实例、`DeliberationConfig::memory` 永远为空 —— 召回
+永远返回空，"检索优化"没有对象。
+
+设计原则：**记忆是事实流的确定性派生，不单独持久化**（否则又是"两套真相"）。
+落地：
+
+- `Server` 持有 `memory::Store`（跨会话共享），经 `Host::Deps → Shard::Deps →
+  SessionRuntime::Deps` 透传；驱动 `config.memory` 接同一实例（召回读发布后的 View）；
+- **入册时机 = 角色挂驱动**：把本会话历史按确定性规则折成一条 `Summary`
+  （`kind=Summary`、`source_seqs` 全量溯源、`observed_seq`=尾 seq、importance 0.3），
+  `submit_candidates` + `publish`。装配期单线程，无并发；同历史折叠得同指纹 → 幂等；
+- 同时修掉恢复路径漏接 `envelope` 的老问题（恢复会话此前用默认包络做钳制，
+  运营下发的包络对"重启后的会话"失效）。
+
+**已知边界（下一批）**：① 还没有 LLM/规则 FactExtraction（SPO 事实尚未抽取，只有
+场景摘要）；② 只在挂驱动时折叠一次，运行期新对话需按轮次增量入册（要 offload +
+单飞守卫，避免与 loop 竞争）；③ 记忆册不落盘，重启后靠"重放 + 折叠"重建
+（确定性成立，但长历史启动成本随 N 增长，届时需快照承载）。
+
+**5.7 待做**
+
+- 运行期增量反思（P3 车道批化抽取 + offload + 单飞守卫）；
+- 周期快照（当前只有停机快照）；
+- 收尾：零调用 `*_name()`、`[gateway-async]` 负载下偶发 5s 超时。
 
 ---
 

@@ -1162,6 +1162,7 @@ session::Host& Server::bootstrap_host() {
             impl->publish(e);
         };
         d.writer = writer_lane_.get();   // E3.1 writer 车道（store_writer=1）
+        d.memory = &memory_;             // 长期记忆册（跨会话共享）
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));

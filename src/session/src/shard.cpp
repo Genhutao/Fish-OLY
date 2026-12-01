@@ -49,6 +49,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
       snapshot_root_(deps.snapshot_root),
       deps_writer_(deps.writer),
       envelope_(deps.envelope),
+      memory_(deps.memory),
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)) {}
 
@@ -68,6 +69,7 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
     d.envelope = envelope_;
+    d.memory = memory_;
     d.writer = deps_writer_;
     d.post_to_loop = [io = &io_](std::function<void()> fn) {   // 完成回本 loop（05 §3）
         boost::asio::post(*io, std::move(fn));
@@ -104,6 +106,10 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     // default_writer_lane（失去本分片的组提交归属）且完成回调不回本 loop——
     // 表现为恢复后的会话写路径与新建会话不一致（P25 预算表之外）。
     d.writer = deps_writer_;
+    // 此前恢复路径漏了 envelope：恢复后的会话用默认包络做钳制，与新建会话不一致
+    // （运营下发的包络对"重启后的会话"失效）。与 create_session 对齐。
+    d.envelope = envelope_;
+    d.memory = memory_;
     d.post_to_loop = [io = &io_](std::function<void()> fn) {
         boost::asio::post(*io, std::move(fn));
     };
@@ -230,7 +236,7 @@ Result<Host> Host::create(const Deps deps) {
     for (std::size_t i = 0; i < deps.pool.size(); ++i) {
         Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
-                      deps.envelope};
+                      deps.envelope, deps.memory};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

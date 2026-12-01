@@ -11,6 +11,7 @@
 #include "oly/api/auth.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
+#include "oly/memory/memory.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
@@ -48,6 +49,8 @@ public:
     domain::DomainRegistry& registry() noexcept { return registry_; }
     Auth& auth() noexcept { return *auth_; }
     identity::Shard& identity_shard() noexcept { return *identity_; }
+    // 长期记忆册（跨会话共享；记忆是事实流的确定性派生，不单独持久化）
+    memory::Store& memory() noexcept { return memory_; }
     session::Host& bootstrap_host();   // 装配多 loop 会话宿主（幂等）
     void allow(domain::SessionId sid, domain::PrincipalId who);   // 订阅 ACL 登记
 
@@ -70,6 +73,7 @@ private:
     domain::DomainRegistry registry_;
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;
+    memory::Store memory_;
     std::unique_ptr<Auth> auth_;
 };
 

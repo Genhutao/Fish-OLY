@@ -15,6 +15,7 @@
 #include "oly/exec/writer_lane.hpp"
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
+#include "oly/memory/memory.hpp"
 #include "oly/session/autonomy.hpp"
 #include "oly/session/canon.hpp"
 #include "oly/session/clock.hpp"
@@ -170,6 +171,9 @@ public:
         // （否则预检放行、finalize 静默钳制，越界既不被拒也不被记录）。
         // 置于末尾：保持既有位置聚合初始化不变。
         config::Envelope envelope{};
+        // 长期记忆册（跨会话共享，装配方持有；空 = 记忆面关闭——测试/直连形态）。
+        // 记忆是事实流的**确定性派生**，不单独持久化：角色挂驱动时按历史折叠入册。
+        memory::Store* memory = nullptr;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -340,6 +344,7 @@ private:
     AutonomyTable drivers_;
     // P2：快照里的驱动态（键 = ulid_key），恢复期装载、attach_autonomy 时回灌。
     std::vector<std::pair<uint64_t, ScoringState>> restored_scoring_;
+    memory::Store* memory_ = nullptr;   // 长期记忆册（空 = 记忆面关闭）
     std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
     std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
     std::vector<events::EventEnvelope> pending_facts_;
