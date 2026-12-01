@@ -312,8 +312,13 @@
 | `src/session/src/session_runtime.cpp:1312,1369` | `BatchSlot` cv 等待 | ⚠️ 仅阻塞形态 `drain()`（测试/直连）；生产走 `drain_async`。保留但需在文档标注 |
 | `GatewayAsync::drive` deadline timer | 应答后不 cancel | ✅ **已修**（§5.1）：完成即撤销 |
 | `DeliberationDriver` 召回 | 曾在会话 loop 内联 O(N) | ✅ **已修**（Wave 1）：`ComputePool` offload，池满内联回退 |
-| `Store::publish()` 全册重制 | 反射批触发，O(N) | ⏳ Wave 3：若 profiling 显示阻塞反射 loop，改增量 COW 或 offload |
+| `Store::publish()` 全册重制 | 反射批触发，O(N) | ⏳ 未接线（生产零调用）；接线时**不得在会话 loop 直跑**，走增量 COW 或计算池 |
+| `SessionRuntime::snapshot_now()` | 同步写快照文件 | ⏳ 未接线（仅测试调用）；接线时必须走 writer 线程/后台，禁止在 reactor 写盘 |
+| `ReflectionHost::run_pending()` | 归纳批 + `publish` | ⏳ 未接线；接线时作为后台任务，不占会话/网关 loop |
 | `assemble_board` / `render_prompt` | 每拍每角色，CPU + 分配 | ⏳ 评估：量大时纳入 Wave 3 缓冲池化 |
+
+**门禁覆盖**：`tests/gate` 已把「捕获型协程 lambda」加入禁令（反向测试必红），
+与 `std::thread`/`std::jthread`/`sleep_for`/`block_on` 同级；新增代码若犯规则构建红。
 
 ### 8.3 每 Wave 的验收清单
 

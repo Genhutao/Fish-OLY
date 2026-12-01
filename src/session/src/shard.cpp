@@ -17,9 +17,10 @@ namespace {
 constexpr uint64_t kBeatReportEvery = 512;
 
 // 单会话一拍 = 一个协程。**必须是自由函数按值收参，不能写成捕获型协程 lambda**：
-// `co_spawn(io, [rt, now]() -> awaitable<void>{...}(), detached)` 里那个临时 lambda
-// 在 co_spawn 表达式结束后就销毁，而协程帧保存的是指向它的 `this`——O2 下踩内存
-// （Release 独有 SIGSEGV 的根因）。按值参数会被拷进协程帧，生命周期与帧一致。
+// 捕获型 lambda 作为 co_spawn 的实参时是临时对象，表达式结束后即销毁；协程帧
+// 保存的是指向它的 `this`——协程恢复时通过悬垂 `this` 读捕获变量，O2 下踩内存
+// （Release 独有 SIGSEGV 的根因，详见 docs/18 §8）。按值参数会被拷进协程帧，
+// 生命周期与帧一致。门禁令牌见 tests/gate/gate_scan.hpp。
 boost::asio::awaitable<void> tick_session(SessionRuntime* rt, const uint64_t now_ms) {
     (void)co_await rt->async_on_tick(now_ms);
 }

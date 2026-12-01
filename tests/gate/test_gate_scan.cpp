@@ -86,6 +86,14 @@ TEST_CASE("P21 反向测试：违规注入必红", "[gate][reverse]") {
         REQUIRE(hits[0].token == "std::thread");
         REQUIRE_FALSE(oly::gate::whitelisted(hits[0]));
     }
+    SECTION("捕获型协程 lambda（Release 悬垂根因）") {
+        Fixture fx{"coro"};
+        fx.write("a.cpp", "auto c = [&]() -> awaitable<void> { co_return; };\n");
+        const auto hits = oly::gate::scan_tree(fx.dir, fx.dir.generic_string());
+        REQUIRE(hits.size() == 1);
+        REQUIRE(hits[0].token == "]() -> awaitable");
+        REQUIRE_FALSE(oly::gate::whitelisted(hits[0]));
+    }
     SECTION("std::jthread 同样禁止（换类型不算合规）") {
         Fixture fx{"jthr"};
         fx.write("a.cpp", "std::jthread worker([]{});\n");

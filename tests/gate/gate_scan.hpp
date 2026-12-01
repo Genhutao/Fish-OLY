@@ -37,6 +37,11 @@ inline const std::vector<std::string>& banned_tokens() {
         // jthread 与 thread 同样是线程创建——只禁 thread 会留"换个类型绕过门禁"的洞
         // （参考项目 C1M_THREAD_GATE F2：热路径不得随请求增长线程，与类型无关）。
         "std::thread", "std::jthread", "std::async", "sleep_for", "block_on", "use_future",
+        // 捕获型协程 lambda：临时 lambda 在 co_spawn 表达式后销毁，协程帧的 this
+        // 悬垂 → O2 踩内存（Release 独有 SIGSEGV 的根因，docs/18 §5.1/§8）。
+        // 协程一律自由函数按值收参。令牌取"lambda 收尾 + 返回 awaitable"的相邻形态。
+        "]() -> awaitable", "]() mutable -> awaitable",
+        "]() -> boost::asio::awaitable", "]() mutable -> boost::asio::awaitable",
     };
     return v;
 }
