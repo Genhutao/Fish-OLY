@@ -89,6 +89,19 @@ public:
     // P12 取消：pause/断连 → 取消信号打断在途网关等待；返回 decision.attempt{cancelled}
     void cancel_inflight() override;
 
+    // P2：驱动态随快照物化（docs/18 §5.3）。这四个数影响成本项、硬闸、τ 校准，
+    // 且 energy 会写进提示板 state 槽——跨重启丢它们等于产出不同的 prompt。
+    bool export_scoring(ScoringState& out) const override {
+        out = ScoringState{energy_, streak_, cooldown_, activity_ema_};
+        return true;
+    }
+    void import_scoring(const ScoringState& in) override {
+        energy_ = in.energy;
+        streak_ = in.streak;
+        cooldown_ = in.cooldown;
+        activity_ema_ = in.activity_ema;
+    }
+
     // P15/P17 工具宿主挂接（非拥有；空 = 不启用闸，回文零裁决——既有黄金流不变）。
     // 就绪性（目录 complete + 声明非空）在每拍裁决时现查——目录刷新发生在拍间。
     void attach_tool_host(ToolHost* host) { tool_host_ = host; }

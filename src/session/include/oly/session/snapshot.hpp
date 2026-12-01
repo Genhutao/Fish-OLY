@@ -12,6 +12,7 @@
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
 #include "oly/domain/domain.hpp"
+#include "oly/session/scoring_state.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -32,6 +33,10 @@ struct SnapshotData {
     // 锚之后的变化由 presence.mode_changed 事件重放补上；锚之前的不重放，
     // 所以必须随快照走，否则"独处中的角色"重启后会莫名回到社交。
     std::vector<std::pair<uint64_t, domain::Presence>> presence;
+    // v4：角色驱动态（P2）。键 = ulid_key(principal)，按 key 升序写（字节稳定）。
+    // 这些数不可从事实流重算（见 scoring_state.hpp 头注），不随快照走就等于
+    // "重启后角色满血"——决策成本项与提示板 state 槽会一起变，产出的 prompt 也不同。
+    std::vector<std::pair<uint64_t, ScoringState>> scoring;
 };
 
 // 拍快照：写 snap-{seq:016}.bin（tmp→rename 原子发布），返回内容哈希（清单锚）。

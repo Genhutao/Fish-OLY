@@ -4,6 +4,7 @@
 #include "oly/core/hash.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -15,7 +16,7 @@ namespace oly::session {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'N', 'A', 'P', '1'};
-constexpr uint16_t kFormatVer = 3;
+constexpr uint16_t kFormatVer = 4;
 constexpr uint16_t kMinReadableVer = 1;   // P20 兼容窗下沿（v1 经 upcaster 读入）
 // magic(8) + ver(2) + body_len(4) + hash(32)
 constexpr std::size_t kFrameHeader = 8 + 2 + 4 + 32;
@@ -57,6 +58,16 @@ std::vector<std::byte> encode_body(const SnapshotData& s) {
         e.u64(key);
         e.u8(static_cast<uint8_t>(pr.mode));
         e.u64(pr.since_tick);
+    }
+    // v4：角色驱动态（P2）。浮点用 IEEE754 位型直写（不引入新的编码约定，
+    // 也不参与事件哈希链——快照只做恢复加速，写读两端同一编译器族）。
+    e.u32(static_cast<uint32_t>(s.scoring.size()));
+    for (const auto& [key, st] : s.scoring) {
+        e.u64(key);
+        e.u32(std::bit_cast<uint32_t>(st.energy));
+        e.u32(std::bit_cast<uint32_t>(st.streak));
+        e.u32(st.cooldown);
+        e.u32(std::bit_cast<uint32_t>(st.activity_ema));
     }
     return std::move(e).take();
 }
@@ -100,6 +111,21 @@ bool decode_body(const uint16_t ver, const std::vector<std::byte>& body, Snapsho
             if (!bd.ok()) break;
             s.presence.emplace_back(
                 key, domain::Presence{static_cast<domain::PresenceMode>(mode), since});
+        }
+    }
+    if (ver >= 4 && bd.ok()) {
+        const uint32_t scount = bd.u32();
+        s.scoring.clear();
+        s.scoring.reserve(scount);
+        for (uint32_t i = 0; i < scount && bd.ok(); ++i) {
+            const auto key = bd.u64();
+            ScoringState st;
+            st.energy = std::bit_cast<float>(bd.u32());
+            st.streak = std::bit_cast<float>(bd.u32());
+            st.cooldown = bd.u32();
+            st.activity_ema = std::bit_cast<float>(bd.u32());
+            if (!bd.ok()) break;
+            s.scoring.emplace_back(key, st);
         }
     }
     return bd.ok() && s.messages.size() == count;

@@ -7,6 +7,7 @@ add_executable(oly_tests
     unit/test_codec.cpp
     unit/test_logdb.cpp
     unit/test_compute_pool.cpp
+    unit/test_http_provider.cpp
     unit/test_deliberation_offload.cpp
     unit/test_writer_pool.cpp
     unit/test_log_foundation.cpp
@@ -53,6 +54,9 @@ add_executable(oly_tests
     golden/test_compact_surface.cpp
     golden/test_snapshot_replay.cpp
     golden/test_deliberation_e2e.cpp
+    golden/test_autonomy_assembly.cpp
+    golden/test_session_recover_host.cpp
+    golden/test_scoring_snapshot.cpp
     golden/test_memory_pipeline.cpp
     golden/test_memory_quality.cpp
     golden/test_shadow_prepared.cpp

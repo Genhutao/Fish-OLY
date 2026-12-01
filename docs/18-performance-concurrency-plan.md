@@ -230,9 +230,95 @@ Debug 全量 301 用例绿、Release 两轮无 SIGSEGV。
 
 ### Wave 5 — 架构接线（16 §7 P2，最大剩余项）
 
-- `server_main` 真实 HTTP provider + `DeliberationDriver` 接线（同时落地 P2 驱动态派生重算契约）；
+**5.0 自治装配面（✅ 已完成）**
+
+此前 `attach_autonomy` 全库**只有测试直连 SessionRuntime 调用**：`Host`/`Shard`/`Server`
+没有任何入口，于是生产进程里会话只落用户消息、角色从不发言——整条决策链在部署形态下
+等于不存在（这不是"性能问题"，是"功能不存在"）。
+
+- `Shard::attach_autonomy` / `Host::attach_autonomy`：按会话 key 路由到归属分片，
+  成员校验在分片侧做（给非成员挂驱动会产出无权限发言，宁可拒）；引导期调用。
+- `server_main`：装配 `gateway::Domain`（独立 loop 池 + 每 loop 一 Gateway），
+  按会话 key 选 gateway 并绑定**同一 loop** 的 executor（不同源＝绑定无效），
+  再挂 `DeliberationDriver`。开发种子用 `FakeProvider`（确定性座驾）。
+- 线程预算表新增 `gateway_loop` 行（默认 0 = 未装配，接线后传实际分片数）。
+
+**顺带查出两个真缺陷（均为"没接线就没人发现"）**
+
+1. **感知游标差一**（`session_runtime.cpp`，同步 + 异步两处）
+   `perceived_seq_` 语义是"已消费到哪条消息"，却直接赋 `s->head_seq`（= 下一个 seq）。
+   后果：赶在拍前落地的那条消息 seq 恰等于游标，`seq > 游标` 恒假 → **它永远进不了
+   感知窗口**，角色对用户刚说的话无反应（且只在"消息晚于上一次拍"时复现，黄金用例
+   因总在首拍前排空而躲过）。修法：游标取**本拍窗口尾消息的 seq**（顺带消除
+   "跨度快照 vs 头部新读"的竞态）。回归闸见 `test_autonomy_assembly`（断言 mention=1）。
+
+2. **拍泵时钟域**（装配文档化）：`beat_pump` 的 `now_ms` 是"相对泵启动的毫秒"，
+   不是 epoch。`create_session` 传 epoch 会把首拍登记到轮式窗口外的遥远未来——
+   现象是轮里有键（`wheel=1`）却一拍都不到期（`due_seen=0`）。已写入用例注释与
+   `attach` 装配说明。
+
+**5.1 真实 HTTP 供应商（✅ 已完成）**
+
+`gateway::HttpLLMProvider`（OpenAI 兼容 `chat/completions`）：
+
+- **异步契约**：`begin()` 登记在途 + `post` 启动，立刻返回；往返在自有 IO 线程
+  （预算表 `llm_io`）完成，结果写结果槽；`take()` 只做加锁取出，**绝不等待**。
+  同步 `complete()` 明确返回 `async_only` 错误——绝不自旋，否则等于把 reactor 停住。
+- **失败不静默**：状态码 → 五态分桶（401/403→Auth，402→Quota，429→Rate，
+  5xx→Upstream）；空正文、坏 JSON、看门狗超时各落独立 `error_type`。
+  空文本按失败处理（否则会落一条空消息污染投影）。
+- **传输纪律**：仅明文 HTTP，TLS 由本机 sidecar 终结（vcpkg 无 OpenSSL）；
+  `api_key` 只发回环/可信内网。看门狗按整条往返计时（连接/写/读统一上界）。
+- **装配**：`OLY_LLM_HOST` 存在即启用，`OLY_LLM_PORT/TARGET/MODEL/KEY/IO_THREADS`
+  可选；未设置则用 `FakeProvider`（开发种子）。`abort` 后结果不复活（不伪造完成）。
+
+用例 `test_http_provider`：本机回环 beast 服务器做被测上游——成功路径（文本 + token
+用量 + 取走即删）、503 分桶、abort 不复活、同步面拒绝对话。
+
+**5.2 会话恢复生产接线（✅ 已完成）**
+
+`server_main` 原先每次启动都 `create_session` + 新 ULID：段存储里躺着历史，注册表
+却没有那个 id —— 重启等于把上次的会话变成永久孤儿。
+
+- 稳定世界标识：sid 落到 `<root>/world.txt`，有则复用、无则生成（换世界才删）。
+- 有历史段 → `recover_session`（快照 + 补重放），否则 `create_session`。
+  **二者互斥**：对已有段再 create 会重复写 `session.created`，seq 与投影立刻错位。
+- 恢复前必须先把 canon/成员装配进注册表（recover 只回放事实流，不写世界设定）。
+- 启动日志给出 `world session=<id> mode=fresh|resume`，运维一眼能看出这次是续还是新开。
+
+用例 `test_session_recover_host`：三段式——建会话写一条 → 新 Host 同目录恢复
+（消息回来、committed_seq 对齐）→ 续写第二条（序号连续，写路径没退到默认车道）
+→ 事实流里 `session.created` 恰好一条。
+
+**5.3 P2 驱动态跨重启一致（✅ 已完成：快照 v4 承载）**
+
+驱动态（`energy/streak/cooldown/activity_ema`）是**累加量**：每拍 `+0.05`（钳 1.0）、
+发言 `-0.2`。而事实流里只有"engaged 决策"与"沉默事件"，**纯静默拍不落事实**，
+presence 非 Social 的拍也不推进能量 → 缺"每拍"这一维，**无法从事实流精确重算**。
+（先前"每拍判档写 `persona.state`"的实现已撤销：事件 8→16、基线整体平移。）
+
+落地形态：**驱动态进快照（v4）**，不新增任何事件。
+
+- `ScoringState` 独立成头（快照与驱动都引用，互不拉对方依赖）；
+- 驱动接口加 `export_scoring/import_scoring`（默认 false = 脚本座无驱动态，
+  快照不为它写条目，恢复也不给它编状态）；
+- 快照 v4 在 presence 段后追加 `(key, energy, streak, cooldown, activity_ema)`，
+  浮点按 IEEE754 位型直写（字节稳定、恢复即原值，不是"接近"）；
+- 恢复期装载到运行时的 `restored_scoring_`，`attach_autonomy` 时按 persona 回灌
+  （顺序原因：驱动是装配方在恢复**之后**才挂上来的）。
+
+触发点：**停机拍快照**（`Shard::quiesce` 逐会话 `snapshot_now`）。这是唯一
+"没有流量、可以安心写文件"的时刻——热路径写盘才是要禁的。快照失败只告警：
+它是恢复加速，缺了退回全量重放，不能因拍快照失败让停机卡住。
+
+用例 `test_scoring_snapshot`：跑几拍到 energy<1 → 停机 → 新 Host 恢复后挂**新**驱动
+→ 断言 `after == before`（逐位相等）且 <1.0；同时断言快照文件确实产出。
+
+**5.4 待做**
+
 - `SessionRouter::rebind` 会话迁移、身份多片 + `Shard` 持注册表引用；
-- 9 个未接线模块逐项决定接线或标 experimental；`ToolHost` 生产 attach。
+- 9 个未接线模块逐项决定接线或标 experimental；`ToolHost` 生产 attach；
+- 上述 §5.3（`snapshot_now` offload → 驱动态进快照）。
 
 ---
 

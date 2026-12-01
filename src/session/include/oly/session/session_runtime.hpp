@@ -338,6 +338,8 @@ private:
     uint64_t ticks_ = 0;
     exec::LaneQueue<Command> queue_{256, 1024};
     AutonomyTable drivers_;
+    // P2：快照里的驱动态（键 = ulid_key），恢复期装载、attach_autonomy 时回灌。
+    std::vector<std::pair<uint64_t, ScoringState>> restored_scoring_;
     std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
     std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
     std::vector<events::EventEnvelope> pending_facts_;

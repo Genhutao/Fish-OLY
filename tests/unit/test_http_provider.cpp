@@ -1,0 +1,164 @@
+// HTTP 供应商（OpenAI 兼容）的异步契约：begin 不阻塞、take 非阻塞、取走即删、
+// abort 后不复活。用本机回环 beast 服务器做被测上游——不依赖外网，结果确定。
+#include <oly/gateway/http_provider.hpp>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/socket_base.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <optional>
+#include <string>
+#include <thread>
+
+using namespace oly;
+
+namespace {
+
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+using tcp = net::ip::tcp;
+
+// 极简回环 HTTP 服务器：固定应答体，非阻塞 accept 轮询（Windows 上从别的线程
+// close 监听套接字不会唤醒阻塞中的 accept，只能轮询）。
+class LoopbackServer {
+public:
+    LoopbackServer(std::string body, const unsigned status)
+        : acc_(io_), body_(std::move(body)), status_(status) {
+        const tcp::endpoint ep{net::ip::make_address("127.0.0.1"), 0};
+        acc_.open(ep.protocol());
+        acc_.set_option(net::socket_base::reuse_address(true));
+        acc_.bind(ep);
+        acc_.listen(8);
+        acc_.non_blocking(true);
+    }
+
+    ~LoopbackServer() {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+    }
+
+    unsigned short port() const { return acc_.local_endpoint().port(); }
+
+    void start() { thread_ = std::thread([this] { serve(); }); }
+
+private:
+    void serve() {
+        while (!stop_.load()) {
+            boost::system::error_code ec;
+            tcp::socket s(io_);
+            acc_.accept(s, ec);
+            if (ec) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            beast::flat_buffer buf;
+            http::request<http::string_body> req;
+            http::read(s, buf, req, ec);
+            if (ec) continue;
+            http::response<http::string_body> res{static_cast<http::status>(status_), 11};
+            res.set(http::field::content_type, "application/json");
+            res.body() = body_;
+            res.prepare_payload();
+            http::write(s, res, ec);
+            s.shutdown(tcp::socket::shutdown_send, ec);
+        }
+    }
+
+    net::io_context io_;
+    tcp::acceptor acc_;
+    std::string body_;
+    unsigned status_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+std::optional<gateway::Completion> poll_take(gateway::HttpLLMProvider& p, const uint64_t ref,
+                                             const std::chrono::milliseconds cap) {
+    const auto deadline = std::chrono::steady_clock::now() + cap;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (auto c = p.take(ref); c.has_value()) return c;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return std::nullopt;
+}
+
+}   // namespace
+
+TEST_CASE("HTTP 供应商：begin/take 成功路径（文本 + token 用量）", "[gateway][http]") {
+    LoopbackServer srv(
+        R"({"choices":[{"message":{"content":"【千鹤】花开一瞬。"}}],)"
+        R"("usage":{"prompt_tokens":7,"completion_tokens":3}})",
+        200);
+    srv.start();
+
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = std::chrono::milliseconds(2000);
+    auto prov_r = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(prov_r.has_value());
+    auto& prov = **prov_r;
+
+    gateway::CompletionRequest req;
+    req.prompt = "苍月千鹤。";
+    req.max_tokens = 64;
+    REQUIRE(prov.begin(req, 7));   // 受理即返回，不等网络
+
+    const auto got = poll_take(prov, 7, std::chrono::milliseconds(3000));
+    REQUIRE(got.has_value());
+    REQUIRE(got->ok);
+    REQUIRE(got->text == "【千鹤】花开一瞬。");
+    REQUIRE(got->provider == "http");
+    REQUIRE(got->tokens_in == 7);
+    REQUIRE(got->tokens_out == 3);
+    REQUIRE_FALSE(prov.take(7).has_value());   // 取走即删（不重复交付）
+}
+
+TEST_CASE("HTTP 供应商：非 2xx 落五态分桶而非沉默", "[gateway][http]") {
+    LoopbackServer srv(R"({"error":"overloaded"})", 503);
+    srv.start();
+
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = std::chrono::milliseconds(2000);
+    auto prov = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(prov.has_value());
+
+    gateway::CompletionRequest req;
+    req.prompt = "x";
+    REQUIRE((*prov)->begin(req, 11));
+    const auto got = poll_take(**prov, 11, std::chrono::milliseconds(3000));
+    REQUIRE(got.has_value());
+    REQUIRE_FALSE(got->ok);
+    REQUIRE(got->error_type == "503");
+    REQUIRE(got->error_class == gateway::ErrorClass::Upstream);
+}
+
+TEST_CASE("HTTP 供应商：abort 之后不复活，同步面明确拒绝", "[gateway][http]") {
+    LoopbackServer srv(R"({"choices":[{"message":{"content":"迟到"}}]})", 200);
+    srv.start();
+
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = std::chrono::milliseconds(2000);
+    auto prov = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(prov.has_value());
+
+    gateway::CompletionRequest req;
+    req.prompt = "x";
+    REQUIRE((*prov)->begin(req, 21));
+    (*prov)->abort(21);
+    // 给上游足够时间回包：即便它回来了，也不该出现在槽里
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    REQUIRE_FALSE((*prov)->take(21).has_value());
+
+    const auto sync = (*prov)->complete(req);
+    REQUIRE_FALSE(sync.ok);
+    REQUIRE(sync.error_type == "async_only");
+}

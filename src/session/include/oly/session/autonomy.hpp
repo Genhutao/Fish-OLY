@@ -7,6 +7,7 @@
 #include "oly/core/id.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/gateway/credential_pool.hpp"   // P19 五态（轻量头：不含 asio/供应商实现）
+#include "oly/session/scoring_state.hpp"     // P2：驱动态随快照物化
 #include "oly/tool/tool_gate.hpp"            // P15/P17：回文闸结果随 TickOutcome 携带
 
 #include <boost/asio/awaitable.hpp>
@@ -76,6 +77,12 @@ public:
     virtual boost::asio::awaitable<TickOutcome> async_tick(const TickContext& ctx) {
         co_return on_tick(ctx);
     }
+
+    // P2：驱动态的导出/回灌（随快照物化，见 docs/18 §5.3）。
+    // 默认 false = 本驱动无驱动态（脚本座/测试座）——快照不为它写条目，
+    // 恢复时也不会给它编一个"满血"状态。
+    virtual bool export_scoring(ScoringState& /*out*/) const { return false; }
+    virtual void import_scoring(const ScoringState& /*in*/) {}
 
     // P34（M2-4）：回滚后重建——投影按有效时间线回退时，驱动态必须一起回退，
     // 否则"按同一 manifest 重建"不成立：残留的 trace/manifest 会把已撤回的决策

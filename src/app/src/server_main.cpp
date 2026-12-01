@@ -5,15 +5,21 @@
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
+#include <oly/gateway/domain.hpp>
+#include <oly/gateway/http_provider.hpp>
 #include <oly/identity/shard.hpp>
 #include <oly/log/log.hpp>
+#include <oly/session/deliberation.hpp>
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace oly;
 
@@ -68,6 +74,48 @@ int main(const int argc, char** argv) {
     }
     auto& s = **srv;
 
+    // 供应商（07 §1）：`OLY_LLM_HOST` 存在 → 真实 HTTP（OpenAI 兼容）；
+    // 否则确定性假供应商（开发种子 / 黄金场景同一座驾）。
+    // HTTP 适配器只走异步 begin/take：往返在自有 IO 线程，网关 loop 零阻塞（§8）。
+    // 明文 HTTP 是有意选择——TLS 由本机 sidecar 终结，见 http_provider.hpp。
+    std::unique_ptr<gateway::LLMProvider> provider;
+    std::size_t llm_io_threads = 0;
+    const char* const llm_host = std::getenv("OLY_LLM_HOST");
+    if (llm_host != nullptr && *llm_host != '\0') {
+        const auto io_threads = size_from_env("OLY_LLM_IO_THREADS", 1, 1, 8);
+        gateway::HttpLLMProvider::Config hc;
+        hc.host = llm_host;
+        hc.io_threads = io_threads;
+        if (const char* v = std::getenv("OLY_LLM_PORT"); v != nullptr && *v != '\0') hc.port = v;
+        if (const char* v = std::getenv("OLY_LLM_TARGET"); v != nullptr && *v != '\0') {
+            hc.target = v;
+        }
+        if (const char* v = std::getenv("OLY_LLM_MODEL"); v != nullptr && *v != '\0') hc.model = v;
+        if (const char* v = std::getenv("OLY_LLM_KEY"); v != nullptr) hc.api_key = v;
+        auto p = gateway::HttpLLMProvider::create(std::move(hc));
+        if (!p.has_value()) {
+            std::fprintf(stderr, "llm provider create failed: %s\n", p.error().message.c_str());
+            return 1;
+        }
+        provider = std::move(*p);
+        llm_io_threads = io_threads;
+    } else {
+        provider = std::make_unique<gateway::FakeProvider>(
+            std::vector<std::string>{"（千鹤抬眼，桂影落在她袖口）…你来了。",
+                                     "……庭前的灯，我留着。"});
+    }
+
+    // 网关域（07 §1）：模型流量唯一入口，独立 loop 池 + 每 loop 一个 Gateway 实例。
+    gateway::Domain::Deps gdeps;
+    gdeps.loop_count = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
+    auto domain_r = gateway::Domain::create(*provider, gateway::Gateway::Caps{}, gdeps);
+    if (!domain_r.has_value()) {
+        std::fprintf(stderr, "gateway domain create failed: %s\n",
+                     domain_r.error().message.c_str());
+        return 1;
+    }
+    auto& gw_domain = *domain_r;
+
     // 引导世界：根用户 + 角色 + 单会话
     const auto root_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto persona_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
@@ -91,7 +139,26 @@ int main(const int argc, char** argv) {
     }
 
     auto& host = s.bootstrap_host();
-    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+
+    // 世界标识（稳定 sid 是"能恢复"的前提）：每次启动都新生成 ULID，等于把上次的
+    // 会话变成永远找不到的孤儿——段存储里躺着历史，注册表却没有这个 id。
+    // 所以 sid 落到 <root>/world.txt：有则复用，无则生成。换世界才删这个文件。
+    SessionId sid{};
+    bool sid_known = false;
+    {
+        std::ifstream in(root_dir / "world.txt");
+        std::string text;
+        if (in && std::getline(in, text) && !text.empty()) {
+            if (auto p = SessionId::from_string(text); p.has_value()) {
+                sid = *p;
+                sid_known = true;
+            }
+        }
+    }
+    if (!sid_known) sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+
+    // 注册表是域态唯一源：落 canon/成员必须在恢复**之前**（recover 只回放事实流，
+    // 不写注册表里的世界设定）。
     {
         domain::Session sess;
         sess.id = sid;
@@ -100,10 +167,44 @@ int main(const int argc, char** argv) {
         sess.members.push_back(domain::Member{root_pid, domain::SessionRole::Owner, 0});
         sess.members.push_back(domain::Member{persona_pid, domain::SessionRole::Member, 0});
         (void)s.registry().create_session(sess);
-        (void)host.create_session(sid, 0);
     }
+
+    // 有历史段 → 恢复（快照 + 补重放）；否则新建。二者只能选一个：对已有段再
+    // create 会重复写 session.created，seq 与投影立刻错位。
+    const bool resumable = std::filesystem::exists(cfg.store_root / sid.str());
+    auto opened = resumable ? host.recover_session(sid, 0) : host.create_session(sid, 0);
+    if (!opened.has_value()) {
+        std::fprintf(stderr, "session open failed (%s): %s / %s\n",
+                     resumable ? "resume" : "fresh", opened.error().code.c_str(),
+                     opened.error().message.c_str());
+        return 1;
+    }
+    if (!sid_known) {
+        std::error_code ec;
+        std::filesystem::create_directories(root_dir, ec);
+        std::ofstream out(root_dir / "world.txt", std::ios::trunc);
+        out << sid.str() << "\n";
+    }
+    OLY_LOG_INFO(app, "world session={} mode={}", sid.str(),
+                 resumable ? "resume" : "fresh");
     s.allow(sid, root_pid);
     s.auth().register_token("dev-root", root_pid);
+
+    // 自治装配（06 §1）：这是 attach_autonomy 的**生产入口**——此前全库只有测试调用，
+    // 决策链在生产里等于不存在（会话只落用户消息，角色从不发言）。
+    // 网关分片与 executor 必须同源：按会话 key 选 gateway，再配同一 loop 的 executor；
+    // 否则 provider 跑在别的 loop 上，"绑定"只是把执行器换了个地址。
+    {
+        const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();
+        auto driver = std::make_unique<session::DeliberationDriver>(
+            persona_pid, gw_domain.gateway_at(gi),
+            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"});
+        driver->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
+        if (!host.attach_autonomy(sid, persona_pid, std::move(driver))) {
+            OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
+        }
+    }
+    gw_domain.start();
 
     const auto actual = s.start();
     if (!actual.has_value()) {
@@ -113,8 +214,10 @@ int main(const int argc, char** argv) {
 
     // 线程预算断言（P25/E4）：启动即核对，预算外线程 = 架构回归
     {
-        const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads);
-        const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1);
+        const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads,
+                                                       gdeps.loop_count, llm_io_threads);
+        const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
+                                     gdeps.loop_count, llm_io_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }

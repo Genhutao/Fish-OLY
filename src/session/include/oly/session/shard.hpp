@@ -100,6 +100,12 @@ public:
     // 观测：session() 仅限 loop 内或池停止后使用
     SessionRuntime* session(domain::SessionId id) noexcept;
 
+    // 自治装配（06 §1 生产入口）：把决策驱动挂到本分片内会话的角色上。
+    // 引导期调用（池未启动）。返回 false = 会话不在本分片 / 运行时未创建 /
+    // 该 principal 不是会话成员（非成员挂驱动会产生无权限发言，宁可拒）。
+    bool attach_autonomy(domain::SessionId id, domain::PrincipalId persona,
+                         std::unique_ptr<AutonomyDriver> driver);
+
     // 停机收尾（本 loop 线程）：逐会话等待在途批、直写滞留事实（pool.stop 之前）
     void quiesce();
     boost::asio::io_context& io() noexcept { return io_; }   // Host::quiesce 投递收尾任务
@@ -178,6 +184,11 @@ public:
 
     std::size_t shard_count() const noexcept { return shards_.size(); }
     SessionRuntime* session(domain::SessionId id) noexcept;
+
+    // 自治装配的生产入口：按会话 key 路由到归属分片（与 post/session 同一取模纪律），
+    // 调用方无需知道分片拓扑。引导期调用。
+    bool attach_autonomy(domain::SessionId id, domain::PrincipalId persona,
+                         std::unique_ptr<AutonomyDriver> driver);
     const Shard& shard(std::size_t i) const noexcept { return *shards_[i]; }
     Shard& shard_mut(std::size_t i) noexcept { return *shards_[i]; }   // 测试手动拍驱动
 

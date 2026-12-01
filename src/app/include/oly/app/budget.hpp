@@ -27,8 +27,12 @@ struct ThreadBudget {
 
     // 当前形态（M2-2）：main 保活 + api io ×A + 会话 loop ×N + 身份 loop ×1 +
     // 日志 writer ×1（spdlog 异步池）+ store writer ×1（E3.1 组提交车道）。
+    // gateway_loop / llm_io 默认 0：网关域与真实供应商未装配（M0 开发服务器形态）；
+    // 接线后传实际值（HTTP 供应商的往返在自有 IO 线程上，网关 loop 零阻塞）。
     [[nodiscard]] static ThreadBudget standard(const std::size_t session_loops,
-                                               const std::size_t api_io_threads) {
+                                               const std::size_t api_io_threads,
+                                               const std::size_t gateway_loops = 0,
+                                               const std::size_t llm_io_threads = 0) {
         ThreadBudget b;
         b.rows = {
             {"main", 1, "入口保活"},
@@ -37,6 +41,8 @@ struct ThreadBudget {
             {"identity_loop", 1, "身份分片 loop"},
             {"log_writer", 1, "spdlog 异步池 writer"},
             {"store_writer", 1, "E3.1 组提交 writer 车道"},
+            {"gateway_loop", gateway_loops, "网关分片 loop（模型流量唯一入口）"},
+            {"llm_io", llm_io_threads, "HTTP 供应商往返 IO（网关 loop 零阻塞）"},
         };
         return b;
     }
@@ -46,12 +52,14 @@ struct ThreadBudget {
     [[nodiscard]] std::vector<Row> check(
         const std::size_t main_threads, const std::size_t api_threads,
         const std::size_t session_loop_threads, const std::size_t identity_threads,
-        const std::size_t log_writer_threads, const std::size_t store_writer_threads) const {
+        const std::size_t log_writer_threads, const std::size_t store_writer_threads,
+        const std::size_t gateway_threads = 0, const std::size_t llm_io_threads = 0) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
             {"identity_loop", identity_threads}, {"log_writer", log_writer_threads},
-            {"store_writer", store_writer_threads},
+            {"store_writer", store_writer_threads}, {"gateway_loop", gateway_threads},
+            {"llm_io", llm_io_threads},
         };
         std::vector<Row> mismatch;
         for (const auto& r : rows) {

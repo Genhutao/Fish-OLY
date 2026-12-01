@@ -83,6 +83,12 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/exec/src/compute_pool.cpp", "std::thread", "计算池 worker 启动/容量探测"},
         {"src/exec/src/compute_pool.cpp", "std::lock_guard", "计算池队列守卫"},
         {"src/exec/src/compute_pool.cpp", "std::unique_lock", "计算池等待"},
+        // 真实 HTTP 供应商：自有 IO 线程做上游往返（网关 loop 零阻塞）。
+        // 线程数由装配期定容（预算表 llm_io），不随请求增长。
+        {"src/gateway/include/oly/gateway/http_provider.hpp", "std::thread", "HTTP 供应商 IO 线程（预算表 llm_io）"},
+        {"src/gateway/src/http_provider.cpp", "std::thread", "HTTP 供应商 IO 线程启动"},
+        {"src/gateway/src/http_provider.cpp", "std::mutex", "供应商结果槽守卫"},
+        {"src/gateway/src/http_provider.cpp", "std::lock_guard", "供应商结果槽守卫"},
         // E3.1 writer 车道（P25 预算表 store_writer=1：专用写线程形态，非 loop 内并发）
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::mutex", "writer 车道队列（专用线程）"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::condition_variable", "writer 车道唤醒"},

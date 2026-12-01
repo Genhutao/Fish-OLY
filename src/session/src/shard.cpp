@@ -7,6 +7,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
 
+#include <algorithm>
 #include <future>
 #include <utility>
 
@@ -193,6 +194,14 @@ void Shard::quiesce() {
     for (auto& [key, rt] : sessions_) {
         if (const auto r = rt->quiesce(); !r) {
             OLY_LOG_ERROR(session, "session quiesce_fail sid_key={} code={}", key, r.error().code);
+            continue;
+        }
+        // 停机拍快照：这是唯一"没有流量、可以安心做文件写"的时刻，所以不走 offload
+        // （热路径写盘才是要禁的）。失败只告警：快照是恢复加速，缺了退回全量重放，
+        // 不能因为拍快照失败而让停机卡住。
+        if (const auto snap = rt->snapshot_now(); !snap) {
+            OLY_LOG_WARN(session, "snapshot_at_quiesce_fail sid_key={} code={}", key,
+                         snap.error().code);
         }
     }
 }
@@ -270,6 +279,28 @@ void Host::stop() noexcept {
 
 SessionRuntime* Host::session(const domain::SessionId id) noexcept {
     return shard_for(id).session(id);
+}
+
+// 自治装配：成员校验在分片侧做（注册表是域态唯一源，投影里的 members 即权限源）。
+// 拒绝非成员 = 防止给"不在会话里的人"挂驱动，那会产出一条无权限的发言事实。
+bool Shard::attach_autonomy(const domain::SessionId id, const domain::PrincipalId persona,
+                            std::unique_ptr<AutonomyDriver> driver) {
+    auto* rt = session(id);
+    if (rt == nullptr || driver == nullptr) return false;
+    const auto* sess = registry_ != nullptr ? registry_->session(id) : nullptr;
+    if (sess == nullptr) return false;
+    const bool member = std::any_of(sess->members.begin(), sess->members.end(),
+                                    [persona](const domain::Member& m) {
+                                        return m.principal == persona;
+                                    });
+    if (!member) return false;
+    rt->attach_autonomy(persona, std::move(driver));
+    return true;
+}
+
+bool Host::attach_autonomy(const domain::SessionId id, const domain::PrincipalId persona,
+                           std::unique_ptr<AutonomyDriver> driver) {
+    return shard_for(id).attach_autonomy(id, persona, std::move(driver));
 }
 
 }   // namespace oly::session

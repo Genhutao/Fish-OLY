@@ -146,6 +146,13 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     }
     rt.effective_ = config::finalize(rt.session_values_, rt.envelope_);
     rt.recalled_ = std::move(rec->recalled_seqs);
+    // P2：驱动态快照态（锚点值）。驱动由装配方在恢复**之后**挂上来，
+    // 所以先存在这里，attach_autonomy 时按 persona 原位回灌。
+    if (snap.has_value() && snap.value().has_value()) {
+        rt.restored_scoring_ = snap.value()->scoring;
+        std::sort(rt.restored_scoring_.begin(), rt.restored_scoring_.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
     rt.superseded_from_ = rec->superseded_from;
     rt.has_compaction_ = !rec->shadowed_seqs.empty();   // P05：回滚重建判据随重放复原
     rt.paused_ = rec->paused;
@@ -234,6 +241,17 @@ SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
 
 void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
                                      std::unique_ptr<AutonomyDriver> driver) {
+    // P2：恢复过来的驱动态按 persona 回灌（只回灌有快照条目的角色；
+    // 无条目 = 该角色当时没有驱动态，保持驱动自身初值，不臆造）。
+    if (driver != nullptr && !restored_scoring_.empty()) {
+        const auto key = domain::ulid_key(persona);
+        for (const auto& [k, st] : restored_scoring_) {
+            if (k == key) {
+                driver->import_scoring(st);
+                break;
+            }
+        }
+    }
     drivers_.emplace_back(persona, std::move(driver));
 }
 
@@ -259,8 +277,12 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
             std::size_t begin = msgs.size();
             while (begin > 0 && msgs[begin - 1].seq > perceived_seq_) --begin;
             ctx.new_messages = std::span(msgs).subspan(begin);
+            // 游标只推进到**本拍真正看到的最后一条消息**。原实现取 s->head_seq
+            // （= 下一个 seq），比已消费位置大 1：赶在拍前落地的那条消息 seq 恰等于
+            // 游标，`seq > 游标` 恒假 → 它永远进不了感知窗口（角色对刚说的话无反应）。
+            // 用窗口尾 seq 而不是 head_seq，还顺带消除「跨度快照 vs 头部新读」的竞态。
+            perceived_seq_ = msgs.empty() ? 0 : msgs.back().seq;
         }
-        perceived_seq_ = s->head_seq;   // 本拍感知消费至当前事实头
 
         const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
         // P31：>24h 无人值守 → 休眠（连漂移也停）。判据是墙钟，不是拍数——
@@ -415,8 +437,9 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
         std::size_t begin = msgs.size();
         while (begin > 0 && msgs[begin - 1].seq > perceived_seq_) --begin;
         ctx.new_messages = std::span(msgs).subspan(begin);
+        // 同同步路径：游标 = 本拍看到的最后一条消息 seq（不是 head_seq，见上）
+        perceived_seq_ = msgs.empty() ? 0 : msgs.back().seq;
     }
-    perceived_seq_ = s->head_seq;
 
     const Command tick_cmd{CommandId{}, s->owner, s->owner, CmdAction::Tick, ticks_, {}};
     check_dormant(now_ms, tick_cmd);   // P31：同同步路径
@@ -1432,6 +1455,17 @@ Result<ContentId> SessionRuntime::snapshot_now() const {
         std::sort(s.presence.begin(), s.presence.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
     }
+    // P2：驱动态随快照物化。不写这一段，恢复后角色就是"满血"——成本项与提示板
+    // state 槽一起变，产出的 prompt 与停机前不同（docs/18 §5.3）。
+    s.scoring.reserve(drivers_.size());
+    for (const auto& [pid, driver] : drivers_) {
+        ScoringState st;
+        if (driver != nullptr && driver->export_scoring(st)) {
+            s.scoring.emplace_back(domain::ulid_key(pid), st);
+        }
+    }
+    std::sort(s.scoring.begin(), s.scoring.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
     return write_snapshot(snap_dir_, s);
 }
 
