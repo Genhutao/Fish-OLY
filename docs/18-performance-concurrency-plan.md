@@ -320,6 +320,23 @@
 **门禁覆盖**：`tests/gate` 已把「捕获型协程 lambda」加入禁令（反向测试必红），
 与 `std::thread`/`std::jthread`/`sleep_for`/`block_on` 同级；新增代码若犯规则构建红。
 
+### 8.4 待修：`test_api_e2e` 重放偶发 256 vs 300
+
+Release 全量偶发失败（单独重跑 3 次全绿），断言的实测量恰好是 **256**，
+等于 WS 实时出站水位 `cap_`（`server.cpp:49` 注释「实时 256」）；重放帧本应走
+`kReplayCap=1024`，且 `since=0` 应补 300 条。**根因未定论**，两个候选：
+
+1. **同步帧撞实时水位**：重放后、发 `sync` 前的排空循环上限 500×1ms
+   （`server.cpp:952-957`）；负载下排空超时后 `sync` 走 `enqueue`，`out.size()>=cap_`
+   触发 `drop_slow()`。但该路径下 `sync` 自身会被丢，与「sync 非空」的观测不符，需复现确认；
+2. **replay 缓存索引滞后**：`replay()` 复用缓存只读 store（`server.cpp:499-504`），
+   其 `index_` 是打开时的快照；`read_range(0,10000)` 若按旧索引边界返回，
+   可能只给到 256 条。
+
+待办：加 `replaying` 标志区分重放/实时水位（候选 1）；或让缓存 store 的
+`read_range` 在索引滞后时强制冷路径全链读（候选 2）。修前**不改断言**
+（`replayed == kMsgs` 是真实契约，改断言会掩盖丢帧）。
+
 ### 8.3 每 Wave 的验收清单
 
 - [ ] 新增/修改路径上无 §8.1 四类问题（逐行 review + grep 取证）；
