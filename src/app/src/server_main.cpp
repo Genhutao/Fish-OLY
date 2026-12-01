@@ -5,6 +5,7 @@
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
+#include <oly/exec/compute_pool.hpp>
 #include <oly/gateway/domain.hpp>
 #include <oly/gateway/http_provider.hpp>
 #include <oly/identity/shard.hpp>
@@ -66,6 +67,13 @@ int main(const int argc, char** argv) {
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
+
+    // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
+    // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
+    // 此前该池只有测试在用，生产零实例——等于"offload 能力建好了但没人插电"。
+    const auto compute_threads = size_from_env("OLY_COMPUTE_THREADS", 2, 1, 64);
+    auto compute = exec::ComputePool::create(
+        exec::ComputePool::Options{compute_threads, 1024});
 
     auto srv = oly::api::Server::create(cfg);
     if (!srv.has_value()) {
@@ -200,6 +208,7 @@ int main(const int argc, char** argv) {
             persona_pid, gw_domain.gateway_at(gi),
             std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"});
         driver->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
+        driver->attach_compute_pool(compute.get());
         if (!host.attach_autonomy(sid, persona_pid, std::move(driver))) {
             OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
         }
@@ -215,9 +224,10 @@ int main(const int argc, char** argv) {
     // 线程预算断言（P25/E4）：启动即核对，预算外线程 = 架构回归
     {
         const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads,
-                                                       gdeps.loop_count, llm_io_threads);
+                                                       gdeps.loop_count, llm_io_threads,
+                                                       compute_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
-                                     gdeps.loop_count, llm_io_threads);
+                                     gdeps.loop_count, llm_io_threads, compute_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }

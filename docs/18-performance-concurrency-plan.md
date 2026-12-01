@@ -314,11 +314,29 @@ presence 非 Social 的拍也不推进能量 → 缺"每拍"这一维，**无法
 用例 `test_scoring_snapshot`：跑几拍到 energy<1 → 停机 → 新 Host 恢复后挂**新**驱动
 → 断言 `after == before`（逐位相等）且 <1.0；同时断言快照文件确实产出。
 
-**5.4 待做**
+**5.4 CPU offload 生产装配（✅ 已完成）**
 
-- `SessionRouter::rebind` 会话迁移、身份多片 + `Shard` 持注册表引用；
-- 9 个未接线模块逐项决定接线或标 experimental；`ToolHost` 生产 attach；
-- 上述 §5.3（`snapshot_now` offload → 驱动态进快照）。
+Wave 1 建了 `ComputePool`，但**生产零实例**——召回仍在会话 loop 上内联执行，
+等于"能力建好没插电"。现在 `server_main` 按 `OLY_COMPUTE_THREADS`（默认 2）建池，
+驱动 `attach_compute_pool`，池满由 `await_compute` 内联回退（有界降级，不排队）；
+预算表增 `compute_pool` 行，线程数装配期定容。
+
+**5.5 其余接线项：逐项决定（不接线也要说清为什么）**
+
+| 项 | 决定 | 依据 / 触发条件 |
+|---|---|---|
+| `SessionRouter::rebind` | **experimental（暂不接）** | 全库零消费者（`grep` 无引用）。接线需配套"分片过载检测 + 冻结/切换协议"；触发条件 = 实测分片负载偏斜且迁移收益 > 冻结成本 |
+| 身份多片 | **暂不接** | 当前单进程世界规模（<1k 主体）下单分片不是瓶颈。触发条件 = 身份写吞吐或快照体积成为瓶颈；届时按 principal 路由 + snapshot 合并 |
+| `ToolHost` 生产 attach | **experimental（暂不接）** | 缺执行器（M3 换型点）。现在接线只会把模型文本转成**没人执行的命令**，比不接更糟。触发条件 = 工具执行器落地 |
+| `reflection` + `memory` | **下一功能缺口（优先）** | 生产无 `memory::Store` 实例、无 `FactExtractor` 实现 → 记忆子系统在部署形态下**完全惰性**（召回永远空）。需要 P3 车道上的批化抽取 + Store 归属装配，属独立一批 |
+| 15 个零调用 `*_name()` | 低优先 | 接诊断日志或删除，收尾项 |
+
+**5.6 待做**
+
+- `reflection`/`memory` 生产装配（见上，最大功能缺口）；
+- 周期快照（当前只有停机快照；周期化需要 beats 触发 + 走 `compute_pool` offload，
+  热路径写盘仍禁止）；
+- 收尾：零调用函数、`[gateway-async]` 负载下偶发 5s 超时。
 
 ---
 

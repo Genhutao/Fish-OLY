@@ -32,7 +32,8 @@ struct ThreadBudget {
     [[nodiscard]] static ThreadBudget standard(const std::size_t session_loops,
                                                const std::size_t api_io_threads,
                                                const std::size_t gateway_loops = 0,
-                                               const std::size_t llm_io_threads = 0) {
+                                               const std::size_t llm_io_threads = 0,
+                                               const std::size_t compute_threads = 0) {
         ThreadBudget b;
         b.rows = {
             {"main", 1, "入口保活"},
@@ -43,6 +44,7 @@ struct ThreadBudget {
             {"store_writer", 1, "E3.1 组提交 writer 车道"},
             {"gateway_loop", gateway_loops, "网关分片 loop（模型流量唯一入口）"},
             {"llm_io", llm_io_threads, "HTTP 供应商往返 IO（网关 loop 零阻塞）"},
+            {"compute_pool", compute_threads, "CPU offload（召回等纯计算，满即内联回退）"},
         };
         return b;
     }
@@ -53,13 +55,14 @@ struct ThreadBudget {
         const std::size_t main_threads, const std::size_t api_threads,
         const std::size_t session_loop_threads, const std::size_t identity_threads,
         const std::size_t log_writer_threads, const std::size_t store_writer_threads,
-        const std::size_t gateway_threads = 0, const std::size_t llm_io_threads = 0) const {
+        const std::size_t gateway_threads = 0, const std::size_t llm_io_threads = 0,
+        const std::size_t compute_threads = 0) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
             {"identity_loop", identity_threads}, {"log_writer", log_writer_threads},
             {"store_writer", store_writer_threads}, {"gateway_loop", gateway_threads},
-            {"llm_io", llm_io_threads},
+            {"llm_io", llm_io_threads}, {"compute_pool", compute_threads},
         };
         std::vector<Row> mismatch;
         for (const auto& r : rows) {
