@@ -359,7 +359,14 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
                 {"streams", bj::array{"session:" + sid.str()}},
                 {"since", bj::object{{"session:" + sid.str(), 0}}},
             }}));
-            (void)c2.read_frame();   // 首帧（流静止后为 sync）
+            // 必须等 c2 完成重放（收到 sync = 订阅已登记）再发 signal。
+            // 只读一帧是错的：本会话有 300 条历史，首帧是 event 而非 sync；
+            // 此时订阅尚未登记，signal 会丢失（负载越高越容易踩，属测试假设错误）。
+            for (int i = 0; i < 200; ++i) {
+                const auto f = c2.read_frame();
+                if (f.empty()) break;
+                if (f.find("\"op\":\"sync\"") != std::string::npos) break;
+            }
 
             c1.send(bj::serialize(bj::value{bj::object{
                 {"op", "signal"},
