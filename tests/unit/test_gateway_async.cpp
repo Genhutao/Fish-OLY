@@ -1,6 +1,10 @@
 // E3.2 异步网关通道（docs/14 §2）：submit/pump awaitable + reply channel，
 // 调用方在独立 loop co_await、网关调用发生在网关 loop（会话 loop 零阻塞）；
 // P12 取消基础：取消信号打断队列等待，不伪造完成（operation_aborted）。
+//
+// ⚠️ 协程写法纪律：**不得用捕获型协程 lambda**（理由见 roundtrip 文件头注释）。
+// 所有协程一律自由函数按值收参；需要引用的长寿命对象（Gateway）显式传引用，
+// 且调用方保证 join 在对象析构之前。
 #include <oly/gateway/async.hpp>
 #include <oly/gateway/gateway.hpp>
 
@@ -10,7 +14,6 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
-#include <boost/asio/this_coro.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -18,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <thread>
+#include <utility>
 
 using namespace oly;
 using namespace oly::gateway;
@@ -47,6 +51,37 @@ boost::asio::awaitable<std::pair<boost::system::error_code, uint64_t>> do_cancel
     co_return co_await GatewayAsync::async_submit(gw_ex, gw, std::move(r), 0);
 }
 
+// ── 四个测试协程（按值收参，不用捕获 lambda）─────────────────────────
+boost::asio::awaitable<void> submit_trip(boost::asio::any_io_executor gw_ex, Gateway& gw,
+                                         std::shared_ptr<std::promise<uint64_t>> ref_p) {
+    auto [ec, ref] = co_await do_submit(gw_ex, gw);
+    REQUIRE_FALSE(ec);
+    ref_p->set_value(ref);
+}
+
+boost::asio::awaitable<void> pump_trip(boost::asio::any_io_executor gw_ex, Gateway& gw,
+                                       std::shared_ptr<std::promise<std::string>> text_p) {
+    auto [ec, rep] = co_await do_pump(gw_ex, gw);
+    REQUIRE_FALSE(ec);
+    REQUIRE(rep.has_value());
+    text_p->set_value(rep->text);
+}
+
+boost::asio::awaitable<void> cancel_trip(boost::asio::any_io_executor gw_ex, Gateway& gw,
+                                         std::shared_ptr<std::promise<std::pair<int, uint64_t>>> done_p) {
+    auto [ec, ref] = co_await do_cancelled_submit(gw_ex, gw);
+    done_p->set_value({ec ? ec.value() : 0, ref});
+}
+
+boost::asio::awaitable<void> deadline_trip(boost::asio::any_io_executor gw_ex, Gateway& gw,
+                                           std::shared_ptr<std::promise<int>> done_p) {
+    CompletionRequest req;
+    req.prompt = "test";
+    auto [ec, ref] = co_await GatewayAsync::async_submit(
+        gw_ex, gw, std::move(req), 0, std::chrono::milliseconds(50));
+    done_p->set_value(ec ? ec.value() : 0);
+}
+
 }   // namespace
 
 TEST_CASE("异步网关：submit/pump awaitable 往返（网关 loop 执行）", "[gateway][async]") {
@@ -55,16 +90,9 @@ TEST_CASE("异步网关：submit/pump awaitable 往返（网关 loop 执行）",
     boost::asio::io_context gw_ctx, caller_ctx;
     auto gw_ex = gw_ctx.get_executor();
 
-    std::promise<uint64_t> ref_p;
-    auto ref_f = ref_p.get_future();
-    boost::asio::co_spawn(
-        caller_ctx,
-        [&]() -> boost::asio::awaitable<void> {
-            auto [ec, ref] = co_await do_submit(gw_ex, gw);
-            REQUIRE_FALSE(ec);
-            ref_p.set_value(ref);
-        }(),
-        boost::asio::detached);
+    auto ref_p = std::make_shared<std::promise<uint64_t>>();
+    auto ref_f = ref_p->get_future();
+    boost::asio::co_spawn(caller_ctx, submit_trip(gw_ex, gw, ref_p), boost::asio::detached);
 
     auto gw_guard = boost::asio::make_work_guard(gw_ctx);
     auto caller_guard = boost::asio::make_work_guard(caller_ctx);
@@ -80,17 +108,9 @@ TEST_CASE("异步网关：submit/pump awaitable 往返（网关 loop 执行）",
     // pump 往返
     boost::asio::io_context gw_ctx2, caller_ctx2;
     auto gw_ex2 = gw_ctx2.get_executor();
-    std::promise<std::string> text_p;
-    auto text_f = text_p.get_future();
-    boost::asio::co_spawn(
-        caller_ctx2,
-        [&]() -> boost::asio::awaitable<void> {
-            auto [ec, rep] = co_await do_pump(gw_ex2, gw);
-            REQUIRE_FALSE(ec);
-            REQUIRE(rep.has_value());
-            text_p.set_value(rep->text);
-        }(),
-        boost::asio::detached);
+    auto text_p = std::make_shared<std::promise<std::string>>();
+    auto text_f = text_p->get_future();
+    boost::asio::co_spawn(caller_ctx2, pump_trip(gw_ex2, gw, text_p), boost::asio::detached);
     auto g2_guard = boost::asio::make_work_guard(gw_ctx2);
     auto c2_guard = boost::asio::make_work_guard(caller_ctx2);
     std::thread g2([&] { gw_ctx2.run(); });
@@ -110,17 +130,13 @@ TEST_CASE("异步网关：取消信号打断等待（operation_aborted，不伪�
     auto gw_ex = gw_ctx.get_executor();
 
     // 占用网关 loop：先 post 一个 sleep 件，令 submit 的 reply 延迟
-    boost::asio::post(gw_ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); });
+    boost::asio::post(gw_ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); });
 
     boost::asio::cancellation_signal sig;
-    std::promise<std::pair<int, uint64_t>> done_p;   // (ec.value, ref)
-    auto done_f = done_p.get_future();
+    auto done_p = std::make_shared<std::promise<std::pair<int, uint64_t>>>();
+    auto done_f = done_p->get_future();
     boost::asio::co_spawn(
-        caller_ctx,
-        [&]() -> boost::asio::awaitable<void> {
-            auto [ec, ref] = co_await do_cancelled_submit(gw_ex, gw);
-            done_p.set_value({ec ? ec.value() : 0, ref});
-        }(),
+        caller_ctx, cancel_trip(gw_ex, gw, done_p),
         boost::asio::bind_cancellation_slot(sig.slot(), boost::asio::detached));
 
     auto gw_guard = boost::asio::make_work_guard(gw_ctx);
@@ -155,18 +171,9 @@ TEST_CASE("A-EX：网关 loop 卡住时 async_submit 靠 deadline 超时返回",
     // 占住网关 loop 250ms；调用方 deadline 仅 50ms → 必然先超时
     boost::asio::post(gw_ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(250)); });
 
-    std::promise<int> done_p;   // ec.value()
-    auto done_f = done_p.get_future();
-    boost::asio::co_spawn(
-        caller_ctx,
-        [&]() -> boost::asio::awaitable<void> {
-            gateway::CompletionRequest req;
-            req.prompt = "test";
-            auto [ec, ref] = co_await gateway::GatewayAsync::async_submit(
-                gw_ex, gw, std::move(req), 0, std::chrono::milliseconds(50));
-            done_p.set_value(ec ? ec.value() : 0);
-        }(),
-        boost::asio::detached);
+    auto done_p = std::make_shared<std::promise<int>>();   // ec.value()
+    auto done_f = done_p->get_future();
+    boost::asio::co_spawn(caller_ctx, deadline_trip(gw_ex, gw, done_p), boost::asio::detached);
 
     auto gw_guard = boost::asio::make_work_guard(gw_ctx);
     auto caller_guard = boost::asio::make_work_guard(caller_ctx);
@@ -180,6 +187,6 @@ TEST_CASE("A-EX：网关 loop 卡住时 async_submit 靠 deadline 超时返回",
 
     caller_guard.reset();
     gw_guard.reset();
-    gw_thread.join();
     caller_thread.join();
+    gw_thread.join();
 }

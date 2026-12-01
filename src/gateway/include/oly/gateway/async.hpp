@@ -42,8 +42,13 @@ public:
     // A-EX：timeout_ms != 0 时启动 deadline timer 竞速。此前调用方注释声称
     // "deadline 兜底等待上界 8s"，但实现里根本没有 timer——网关 loop 若卡住，
     // 会话协程永久挂起。现在显式实现；0 = 不限（保留旧调用方行为）。
-    // timer 协程独立 co_spawn，到期只 close channel（不内联 resume 主协程）——
-    // 对齐参考网关的 resume 纪律。
+    // deadline 用 shared_ptr 定时器 + 普通 handler（**不是**协程 lambda）：
+    //   · 协程 lambda 捕获的 timer 属于临时 lambda 对象，co_spawn 表达式结束后即悬垂
+    //     （C++20 协程 lambda 的经典生命周期坑，O2 下会踩内存）；
+    //   · handler 形态把 timer 的存活交给 shared_ptr，语义更直白；
+    //   · 应答到达后**必须 cancel**——否则定时器还会持有 io_context 工作整整 8s，
+    //     空转排队（实测：同 loop 连续两次决策被硬生生拉开 8 秒）。
+    // 到期只 close channel（不内联 resume 主协程）——对齐参考网关的 resume 纪律。
     template <typename T>
     static boost::asio::awaitable<std::pair<ErrorCode, T>> drive(
         boost::asio::any_io_executor gw_exec, std::function<T()> op,
@@ -59,20 +64,15 @@ public:
             (void)ch->try_send(ec, value);   // 满/取消关闭 → 丢弃（不伪造完成）
         });
 
+        std::shared_ptr<boost::asio::steady_timer> timer;
         if (timeout.count() > 0) {
-            boost::asio::co_spawn(
-                ex,
-                [timer = boost::asio::steady_timer(ex, timeout), ch, expired]() mutable
-                    -> boost::asio::awaitable<void> {
-                    ErrorCode tec;
-                    co_await timer.async_wait(boost::asio::redirect_error(
-                        boost::asio::use_awaitable, tec));
-                    if (!tec) {
-                        *expired = true;
-                        ch->close();   // 唤醒 receive；绝不在这里 resume 主协程
-                    }
-                },
-                boost::asio::detached);
+            timer = std::make_shared<boost::asio::steady_timer>(ex, timeout);
+            timer->async_wait([timer, ch, expired](const ErrorCode& tec) {
+                if (!tec) {
+                    *expired = true;
+                    ch->close();   // 唤醒 receive；绝不在这里 resume 主协程
+                }
+            });
         }
 
         ErrorCode ec;
@@ -84,8 +84,11 @@ public:
                 boost::asio::use_awaitable, ec));
         } catch (const boost::system::system_error&) {
             // cancellation_slot 触发：asio 抛 operation_aborted；转为错误返回
+            if (timer) timer->cancel();
             co_return std::make_pair(ErrorCode(boost::asio::error::operation_aborted), T{});
         }
+        // 应答/取消已收口：撤销 deadline，别让它继续持有 loop 的工作。
+        if (timer) timer->cancel();
         if (*expired) {
             co_return std::make_pair(ErrorCode(boost::asio::error::timed_out), T{});
         }

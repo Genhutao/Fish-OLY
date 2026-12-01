@@ -10,6 +10,7 @@
 
 #include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
+#include "oly/exec/compute_pool.hpp"
 #include "oly/gateway/gateway.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/session/autonomy.hpp"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -91,6 +93,11 @@ public:
     // 就绪性（目录 complete + 声明非空）在每拍裁决时现查——目录刷新发生在拍间。
     void attach_tool_host(ToolHost* host) { tool_host_ = host; }
 
+    // Wave 1：CPU offload 池（非拥有；空 = 召回在会话 loop 内联执行）。
+    // 只用于**纯计算**（召回是只读不可变 View + 值语义入参）；装配/状态推进
+    // 仍在本 loop——单写者域不被破坏。
+    void attach_compute_pool(exec::ComputePool* pool) noexcept { compute_ = pool; }
+
     // 最近一次装配的提示板清单（06 §3.0 可解释性：槽位 token 实耗；测试/观测用）
     const BoardManifest& last_manifest() const noexcept { return last_manifest_; }
     // 最近一次决策的行动解释（11 §5：发言/沉默均可展开；审计·评测·客服共用）
@@ -104,12 +111,29 @@ private:
     };
     TickOutcome degrade(const DeliberationConfig& face);   // 网关失败/拒绝 → 储备 → 沉默
 
-    // 决策前置：状态推进 + 感知估分 + cheap + 板装配 + req 构造
-    // nullopt = 不走网关（oc 已填降级/沉默）；engaged = 需网关调用
-    std::optional<gateway::CompletionRequest> prepare(const TickContext& ctx,
-                                                      DeliberationConfig& face, TickOutcome& oc,
-                                                      std::vector<uint64_t>& cited_seqs,
-                                                      Features& f);
+    // 召回入参（值语义 + 不可变快照：可安全跨线程投计算池）。
+    // 把"读会话态"与"跑召回"分开：前者在会话 loop，后者可 offload。
+    struct RecallInputs {
+        std::shared_ptr<const memory::View> view;
+        domain::PrincipalId persona;
+        std::vector<domain::PrincipalId> members;
+        std::string query;
+        uint64_t at_seq = 0;
+        std::size_t limit = 0;
+    };
+    // 纯函数：只读 view，不碰任何会话状态（计算池的安全前提）。
+    static std::vector<memory::Recalled> run_recall(const RecallInputs& in);
+    // 本拍是否需要召回 + 入参（不触发召回本身）。
+    std::optional<RecallInputs> recall_inputs(const TickContext& ctx,
+                                              const DeliberationConfig& face) const;
+
+    // 决策前置（一）：状态推进 + 感知估分 + 闸门。false = 本拍不装配板
+    // （oc 已填降级/沉默，finish 仍须调用）。
+    bool evaluate(const TickContext& ctx, DeliberationConfig& face, TickOutcome& oc, Features& f);
+    // 决策前置（二）：板装配 + req 构造（召回结果由调用方给——同步内联或异步池化）。
+    std::optional<gateway::CompletionRequest> assemble(
+        const TickContext& ctx, const DeliberationConfig& face,
+        std::vector<memory::Recalled>& hits, std::vector<uint64_t>& cited_seqs);
     // 决策后置：网关应答应用 + 状态推进 + trace + EMA（同步异步共享）
     void finish(const TickContext& ctx, const DeliberationConfig& face,
                 const std::optional<gateway::Completion>& rep, TickOutcome& oc, const Features& f,
@@ -137,6 +161,7 @@ private:
     BoardManifest last_manifest_{};
     std::optional<DecisionTrace> last_trace_;
     ToolHost* tool_host_ = nullptr;   // P15/P17：工具宿主（空 = 不启用闸）
+    exec::ComputePool* compute_ = nullptr;   // Wave 1：CPU offload（空 = 内联召回）
 };
 
 }   // namespace oly::session

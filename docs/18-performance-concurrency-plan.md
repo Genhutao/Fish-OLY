@@ -88,6 +88,29 @@
 
 > 这两项证明：测量用例覆盖被测对象后，改造收益可复现、可反向证伪。
 
+### 3.3 Wave 1 已落地：ComputePool + 召回 offload
+
+- 新增 `exec::ComputePool`：固定线程、有界队列、`try_submit` 满即拒 +
+  调用方内联回退；`await_compute` 完成回发起方 executor（协程恢复仍在原 loop）。
+  线程门禁登记为常驻预算角色。
+- `DeliberationDriver` 拆为 `evaluate`（闸门，会话 loop）→ `assemble`（装配），
+  召回经 `recall_inputs` 取只读快照后在 `async_tick` 里投池；池满内联回退。
+  同步路径 `on_tick` 保持内联——既有黄金流逐字节不变。
+- 判据用例：`[compute]` 5 例、`[offload]` 1 例。后者断言 `pool->submitted() > 0`
+  （证明真走池）+ 与内联路径 `cited_seqs` 完全一致。
+
+### 3.4 Release 实测（RelWithDebInfo，2026-12-01）
+
+| 指标 | Debug | Release |
+|---|---|---|
+| 召回单次（1 万条） | 8.6 ms | **0.31 ms** |
+| 召回 4 线程 × 40 轮 | 1.27 s | **0.03 s** |
+| 计算池 2000 任务 / 4 线程 | 5.4 ms | **4.1 ms** |
+| 全量用例 | 18085 断言 / 298 例绿 | 297/298 绿（`test_api_e2e` 已知时序抖动） |
+
+> Release 0.31ms/次意味着：单分片 1000 会话、每拍 10% 触发召回时，
+> 每拍召回总耗时约 31ms，远低于 1s 拍周期——读侧不再是瓶颈。
+
 ---
 
 ## 4. 遗留与撤销清单（一次整理清楚）
@@ -185,6 +208,61 @@
 
 ---
 
+## 5.1 已解决：Release 独有 SIGSEGV（根因：捕获型协程 lambda 悬垂）
+
+> **2026-12-01 已定位并修复**。根因不是 io_context 或 promise 的生命周期，而是
+> `co_spawn(ctx, [&]() -> awaitable<void>{...}(), detached)` 这个模式本身：
+> **临时 lambda 在 `co_spawn` 表达式结束后立即销毁，而协程帧保存的是指向它的
+> `this`**。协程恢复时通过悬垂 `this` 访问捕获变量 → O2 下踩内存（Debug 侥幸不崩）。
+>
+> 修复：
+> - 生产 `Shard` 的每拍协程改为自由函数 `tick_session(SessionRuntime*, uint64_t)`
+>   （按值参数被拷进协程帧，生命周期与帧一致）；
+> - 测试中全部协程改为自由函数按值收参；
+> - `GatewayAsync::drive` 的 deadline 由「协程 lambda 捕获 timer」改为
+>   `shared_ptr<steady_timer>` + 普通 handler，并在应答到达时 **cancel**。
+>
+> 附带修掉一个真实缺陷：deadline 定时器此前从不取消，**每次网关调用都让
+> io_context 多持有 8 秒工作**（实测同一 loop 连续两次决策被硬拉开 8s；
+> 修复后 0.071s）。
+>
+> 验证：Release（RelWithDebInfo）`[gateway-async]` 连跑 3 次全绿；全量 298 用例
+> 仅剩已知的 `test_api_e2e` 时序抖动（单独重跑 3 次全绿），无 SIGSEGV。
+
+### 历史取证（保留作方法论档案）
+
+**症状**：`win-release` 全量在第 52 个用例左右 SIGSEGV；Debug 全绿。
+
+**症状**：`win-release` 全量在第 52 个用例左右 SIGSEGV；Debug 全绿。
+稳定复现于 `[gateway-async]` 组（`test_gateway_async.cpp` / `test_gateway_async_roundtrip.cpp`），
+而非单一用例。
+
+**取证**（RelWithDebInfo + cdb `!analyze -v`，符号栈）：
+- `FAULTING_SOURCE_FILE` = `boost/asio/impl/io_context.hpp:241`
+- 栈：`drive$_ResumeCoro$1` → `initiate_post_with_executor` →
+  `io_context::basic_executor_type::execute` → 崩
+- 失败桶：`INVALID_POINTER_READ_ONE_BIT_c0000005`
+- 即：`GatewayAsync::drive()` 恢复时向 `gw_exec` post，executor 指向的 io_context 已不可用。
+
+**已逐个反向验证排除**（每项单独构造后仍崩）：
+| 假设 | 验证方式 | 结果 |
+|---|---|---|
+| timer 协程悬垂 | 整个超时分支禁用 | 仍崩 |
+| 250ms 阻塞 post | 删除阻塞件 | 仍崩 |
+| 跨用例协程泄漏 | 单跑该组 | 仍崩 |
+| promise 栈悬垂 | 改 shared_ptr 按值捕获 | 崩溃点转移，仍崩 |
+| io_context executor 悬垂 | io_context 改 shared_ptr 持有 | 仍崩 |
+| 超时分支本身 | deadline 改 500ms（不超时） | 仍崩 |
+
+**当时的误判链**（保留）：先猜 timer 协程、再猜 promise、再猜 executor，全部排除。
+真正的信号是 cdb 符号栈里的 `$_ResumeCoro$`——它说明崩溃发生在**协程恢复**，
+而不是资源析构；顺着这个信号才定位到 lambda 的 `this` 悬垂。
+
+**制度改进（必须落地）**：CI 增加 Release 构建与全量运行。当前只跑 Debug，
+这是该缺陷长期未被发现的根因。另把「协程不得用捕获型 lambda」写进本文 §8 纪律。
+
+---
+
 ## 6. 验收标准
 
 - **功能**：全量用例绿，逐字节基线不破（历史黄金流是回归探针）。
@@ -200,3 +278,47 @@
 - `17-memory-persona-proposal.md`：记忆/角色提案档案；本文 §3 固化其已落地部分，
   §4.2 继承其契约项。
 - 本文是**执行顺序的唯一权威**；后续变更先改本文，再同步前文。
+
+---
+
+## 8. 全链条阻塞纪律与审计（硬规则，长期有效）
+
+> 触发：用户要求「后续确保全链条上没有可能占有主线程的阻塞操作」。
+> 本节是**常设纪律**，新增代码与每次 Wave 都必须过这一关。
+
+### 8.1 四条硬规则
+
+1. **reactor 上零阻塞**：会话 loop / 网关 loop / API loop 上禁止
+   `sleep`、`future.get`、`cv.wait`、`join`、同步文件 I/O、同步网络 I/O、
+   以及任何无上界的锁等待。CPU 长任务走 `ComputePool`，I/O 长任务走专用线程/车道。
+2. **限定等待必须可撤销**：任何带超时的等待，在结果到达后**立即 cancel 定时器**。
+   （反例：`drive()` 的 deadline timer 从不取消，每次网关调用白占 8 秒——
+   已修，见 §5.1。）
+3. **协程不得用捕获型 lambda**：`co_spawn(ctx, [&]() -> awaitable<...>{...}(), detached)`
+   的临时 lambda 在表达式后销毁，协程帧的 `this` 悬垂。一律用自由函数按值收参。
+   （这是 Release 独有 SIGSEGV 的根因，见 §5.1。）
+4. **测试夹具不得"占住 worker 等外部信号"**：断言失败会跳过释放，池析构 join 死锁。
+   用 RAII guard，或改用"已停机池 → 内联回退"这类无阻塞形态。
+
+### 8.2 现状审计（2026-12-01）
+
+| 位置 | 行为 | 结论 |
+|---|---|---|
+| `src/app/src/server_main.cpp:132` | `sleep_for(1h)` 保活 | ✅ 非热路径（进程驻留） |
+| `src/exec/include/oly/exec/writer_lane.hpp:125,134` | cv 等待 + `coalesce_ms` sleep | ✅ 专用写线程，有界；不占 reactor |
+| `src/exec/src/compute_pool.cpp:67` | worker cv 等待 | ✅ 计算池自有线程 |
+| `src/exec/src/loop_pool.cpp:63` / `compute_pool.cpp:56` | `join()` | ✅ 仅停机 |
+| `src/logdb/src/store.cpp:74,143,278,351` | `fread/fwrite` | ✅ writer 线程或引导期；不在 reactor |
+| `src/session/src/session_runtime.cpp:1312,1369` | `BatchSlot` cv 等待 | ⚠️ 仅阻塞形态 `drain()`（测试/直连）；生产走 `drain_async`。保留但需在文档标注 |
+| `GatewayAsync::drive` deadline timer | 应答后不 cancel | ✅ **已修**（§5.1）：完成即撤销 |
+| `DeliberationDriver` 召回 | 曾在会话 loop 内联 O(N) | ✅ **已修**（Wave 1）：`ComputePool` offload，池满内联回退 |
+| `Store::publish()` 全册重制 | 反射批触发，O(N) | ⏳ Wave 3：若 profiling 显示阻塞反射 loop，改增量 COW 或 offload |
+| `assemble_board` / `render_prompt` | 每拍每角色，CPU + 分配 | ⏳ 评估：量大时纳入 Wave 3 缓冲池化 |
+
+### 8.3 每 Wave 的验收清单
+
+- [ ] 新增/修改路径上无 §8.1 四类问题（逐行 review + grep 取证）；
+- [ ] 所有限定等待在完成路径上 cancel；
+- [ ] 协程一律自由函数；
+- [ ] 线程数不随请求/会话增长（线程门禁绿）；
+- [ ] Release 全量连跑 3 次无 SIGSEGV（RelWithDebInfo 或 Release+PDB）。

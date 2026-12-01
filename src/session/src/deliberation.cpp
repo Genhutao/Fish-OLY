@@ -75,11 +75,10 @@ TickOutcome DeliberationDriver::degrade(const DeliberationConfig& face) {
     return oc;
 }
 
-// ── 决策前置：构造运行面 view + 状态推进 + 感知估分 + cheap + 板装配 + req ──
-// 返回 optional<req>：nullopt = 不走网关（oc 已填降级/沉默）；engaged = 需网关调用。
-std::optional<gateway::CompletionRequest> DeliberationDriver::prepare(
-    const TickContext& ctx, DeliberationConfig& face, TickOutcome& oc,
-    std::vector<uint64_t>& cited_seqs, Features& f) {
+// ── 决策前置（一）：构造运行面 view + 状态推进 + 感知估分 + cheap 闸 ──
+// false = 本拍不装配板（oc 已填降级/沉默）；true = 需装配并调网关。
+bool DeliberationDriver::evaluate(const TickContext& ctx, DeliberationConfig& face,
+                                  TickOutcome& oc, Features& f) {
     // 运行面（E2.4 单源）
     face = cfg_;
     face.score.activity_ema = activity_ema_;
@@ -146,15 +145,54 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::prepare(
     const bool cheap_ok = cheap_gate(f.mention, att, oc.tau, sat);
     if (att >= oc.tau && cooldown_ == 0 && !cheap_ok) {
         oc = degrade(face);
-        return std::nullopt;
+        return false;
     }
     if (att < oc.tau || cooldown_ != 0) {
         const float scores[1] = {att};
         const float mentioned[1] = {f.mention};
         oc.silence_noted = !collect_silences(ctx.stream_key, ctx.tick, scores, mentioned, oc.tau)
                                 .empty();
-        return std::nullopt;
+        return false;
     }
+    return true;
+}
+
+// ── 召回入参：只在会话 loop 读，不触发召回本身 ──────────────────────
+std::optional<DeliberationDriver::RecallInputs> DeliberationDriver::recall_inputs(
+    const TickContext& ctx, const DeliberationConfig& face) const {
+    if (face.memory == nullptr || ctx.session == nullptr || ctx.window.empty()) return std::nullopt;
+    std::vector<domain::PrincipalId> members;
+    members.reserve(ctx.session->members.size());
+    for (const auto& m : ctx.session->members) members.push_back(m.principal);
+    if (members.empty()) return std::nullopt;
+    auto view = face.memory->view();
+    if (view == nullptr) return std::nullopt;
+
+    RecallInputs in;
+    in.view = std::move(view);
+    in.persona = persona_;
+    in.members = std::move(members);
+    // query 取最后一个新消息；无新消息则取窗尾（与内联路径逐字一致）
+    in.query = ctx.new_messages.empty() ? ctx.window.back().text : ctx.new_messages.back().text;
+    in.at_seq = ctx.window.back().seq;
+    in.limit = face.recall_limit;
+    return in;
+}
+
+// ── 纯函数召回：只读不可变 View + 值语义入参 → 可安全跨线程 ─────────
+std::vector<memory::Recalled> DeliberationDriver::run_recall(const RecallInputs& in) {
+    std::vector<memory::Recalled> hits;
+    if (in.view == nullptr) return hits;
+    in.view->recall(in.persona, in.members, in.query, in.at_seq, in.limit, hits);
+    return hits;
+}
+
+// ── 决策前置（二）：板装配 + req 构造（召回结果由调用方给）────────────
+std::optional<gateway::CompletionRequest> DeliberationDriver::assemble(
+    const TickContext& ctx, const DeliberationConfig& face,
+    std::vector<memory::Recalled>& hits, std::vector<uint64_t>& cited_seqs) {
+    const auto* p = ctx.registry != nullptr ? ctx.registry->persona(persona_) : nullptr;
+    const auto name = p != nullptr ? std::string_view(p->head().name) : std::string_view{};
 
     // 装配提示板
     SlotInput in;
@@ -173,22 +211,10 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::prepare(
     }
     in.output = "以「" + std::string{name.empty() ? "角色" : name} +
                 "」的口吻，输出一句符合场景的中文短句；只输出台词本身。";
-    if (face.memory != nullptr && ctx.session != nullptr && !ctx.window.empty()) {
-        std::vector<domain::PrincipalId> members;
-        members.reserve(ctx.session->members.size());
-        for (const auto& m : ctx.session->members) members.push_back(m.principal);
-        const auto mem_view = face.memory->view();
-        if (mem_view != nullptr && !members.empty()) {
-            const auto& query = ctx.new_messages.empty() ? ctx.window.back().text
-                                                         : ctx.new_messages.back().text;
-            std::vector<memory::Recalled> hits;
-            mem_view->recall(persona_, members, query, ctx.window.back().seq, face.recall_limit,
-                             hits);
-            for (auto& h : hits) {
-                in.memory.emplace_back(static_cast<float>(h.importance), std::move(h.content));
-                cited_seqs.insert(cited_seqs.end(), h.source_seqs.begin(), h.source_seqs.end());
-            }
-        }
+    // 召回结果由调用方给：同步路径内联算，异步路径来自计算池（结果同一份语义）。
+    for (auto& h : hits) {
+        in.memory.emplace_back(static_cast<float>(h.importance), std::move(h.content));
+        cited_seqs.insert(cited_seqs.end(), h.source_seqs.begin(), h.source_seqs.end());
     }
     const auto board = assemble_board(face.context_tokens, in);
     last_manifest_ = board.manifest;
@@ -296,7 +322,13 @@ TickOutcome DeliberationDriver::on_tick(const TickContext& ctx) {
     DeliberationConfig face;
     std::vector<uint64_t> cited;
     Features f;
-    auto req = prepare(ctx, face, oc, cited, f);
+    std::optional<gateway::CompletionRequest> req;
+    if (evaluate(ctx, face, oc, f)) {
+        // 同步通路：召回内联（无计算池时就是这条路径，语义与旧 prepare 逐字一致）
+        std::vector<memory::Recalled> hits;
+        if (const auto ri = recall_inputs(ctx, face); ri.has_value()) hits = run_recall(*ri);
+        req = assemble(ctx, face, hits, cited);
+    }
     const bool engaged = req.has_value();
     std::optional<gateway::Completion> rep;
     if (req.has_value()) {
@@ -316,7 +348,22 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
     DeliberationConfig face;
     std::vector<uint64_t> cited;
     Features f;
-    auto req = prepare(ctx, face, oc, cited, f);
+    std::optional<gateway::CompletionRequest> req;
+    if (evaluate(ctx, face, oc, f)) {
+        std::vector<memory::Recalled> hits;
+        if (const auto ri = recall_inputs(ctx, face); ri.has_value()) {
+            if (compute_ != nullptr) {
+                // Wave 1：召回是纯函数 + 不可变 View → 投计算池，会话 loop 在
+                // 召回期间可服务其他会话；池满时 await_compute 内联回退（有界降级）。
+                RecallInputs in = *ri;
+                hits = co_await exec::await_compute(
+                    *compute_, [in = std::move(in)] { return run_recall(in); });
+            } else {
+                hits = run_recall(*ri);
+            }
+        }
+        req = assemble(ctx, face, hits, cited);
+    }
     const bool engaged = req.has_value();
     std::optional<gateway::Completion> rep;
     if (req.has_value()) {

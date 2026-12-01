@@ -16,6 +16,14 @@ namespace {
 // 拍延迟周期汇报节拍（E1.3 DEBUG 汇报）
 constexpr uint64_t kBeatReportEvery = 512;
 
+// 单会话一拍 = 一个协程。**必须是自由函数按值收参，不能写成捕获型协程 lambda**：
+// `co_spawn(io, [rt, now]() -> awaitable<void>{...}(), detached)` 里那个临时 lambda
+// 在 co_spawn 表达式结束后就销毁，而协程帧保存的是指向它的 `this`——O2 下踩内存
+// （Release 独有 SIGSEGV 的根因）。按值参数会被拷进协程帧，生命周期与帧一致。
+boost::asio::awaitable<void> tick_session(SessionRuntime* rt, const uint64_t now_ms) {
+    (void)co_await rt->async_on_tick(now_ms);
+}
+
 }   // namespace
 
 Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
@@ -148,12 +156,7 @@ void Shard::on_beat(const uint64_t now_ms) {
         // 后用例仍全绿），加了就是无覆盖的死代码。真正的风险是「把自续登记提前到
         // spawn 之前」（看似更及时），那会立刻引入堆叠——该不变量已由上述用例钉住
         // （`due == ticks`），任何改动把它破坏都会红。
-        boost::asio::co_spawn(
-            io_,
-            [rt, now_ms]() -> boost::asio::awaitable<void> {
-                (void)co_await rt->async_on_tick(now_ms);
-            }(),
-            boost::asio::detached);
+        boost::asio::co_spawn(io_, tick_session(rt, now_ms), boost::asio::detached);
         auto dr = rt->drain_async(64);   // 唤醒即批（E3.1：受理异步，完成回 loop）
         if (!dr) {
             OLY_LOG_ERROR(session, "session drain_fail sid_key={} code={} reg_head={}", due,

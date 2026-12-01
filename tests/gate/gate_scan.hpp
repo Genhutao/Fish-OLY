@@ -68,6 +68,16 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/api/src/server.cpp", "std::scoped_lock", "B9 acl/fan 快照锁 → M2-3 RCU"},
         {"src/exec/include/oly/exec/session_router.hpp", "std::mutex", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/exec/src/session_router.cpp", "std::scoped_lock", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
+        // Wave 1 计算池：固定 M 线程（预算表 compute_pool_size），有界队列 + 内联回退。
+        // 与"禁止随请求增长线程"不冲突——线程数装配期定容。
+        {"src/exec/include/oly/exec/compute_pool.hpp", "std::thread", "计算池 worker（预算表 M）"},
+        {"src/exec/include/oly/exec/compute_pool.hpp", "std::mutex", "计算池队列守卫"},
+        {"src/exec/include/oly/exec/compute_pool.hpp", "std::condition_variable", "计算池唤醒"},
+        {"src/exec/include/oly/exec/compute_pool.hpp", "std::lock_guard", "计算池队列守卫"},
+        {"src/exec/include/oly/exec/compute_pool.hpp", "std::unique_lock", "计算池等待"},
+        {"src/exec/src/compute_pool.cpp", "std::thread", "计算池 worker 启动/容量探测"},
+        {"src/exec/src/compute_pool.cpp", "std::lock_guard", "计算池队列守卫"},
+        {"src/exec/src/compute_pool.cpp", "std::unique_lock", "计算池等待"},
         // E3.1 writer 车道（P25 预算表 store_writer=1：专用写线程形态，非 loop 内并发）
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::mutex", "writer 车道队列（专用线程）"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::condition_variable", "writer 车道唤醒"},
