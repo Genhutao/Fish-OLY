@@ -8,6 +8,7 @@ add_executable(oly_tests
     unit/test_logdb.cpp
     unit/test_compute_pool.cpp
     unit/test_deliberation_offload.cpp
+    unit/test_writer_pool.cpp
     unit/test_log_foundation.cpp
     unit/test_writer_lane.cpp
     unit/test_gateway_async.cpp

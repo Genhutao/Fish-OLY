@@ -1106,11 +1106,13 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     auto ipool = exec::LoopPool::create(1);
     if (!ipool) return unexpected(ipool.error());
     s->identity_pool_ = std::make_unique<exec::LoopPool>(std::move(ipool.value()));
-    // E3.1 store_writer=1；容量/聚合窗从配置注入（P1 参数化）
-    exec::WriterLane::Options wopt;
-    wopt.capacity = cfg.writer_capacity;
-    wopt.coalesce_ms = cfg.writer_coalesce_ms;
-    s->writer_lane_ = std::make_unique<exec::WriterLane>(wopt);
+    // Wave 2：按 store 分片的写池。容量/聚合窗沿用 P1 参数化配置；
+    // lanes 由 WriterPool::Options 定容（0 = 2）——同一 store 恒定路由，
+    // 单 store 事件序不变，跨 store fsync 并行。
+    exec::WriterPool::Options wopt;
+    wopt.lane.capacity = cfg.writer_capacity;
+    wopt.lane.coalesce_ms = cfg.writer_coalesce_ms;
+    s->writer_lane_ = std::make_unique<exec::WriterPool>(wopt);
 
     auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096});
     if (!shard) return unexpected(shard.error());

@@ -111,6 +111,27 @@
 > Release 0.31ms/次意味着：单分片 1000 会话、每拍 10% 触发召回时，
 > 每拍召回总耗时约 31ms，远低于 1s 拍周期——读侧不再是瓶颈。
 
+### 3.5 Wave 2 已落地：WriterLane 按 store 分片
+
+- 新增 `WriterSink` 抽象 + `WriterPool`：按 store 指针恒定路由，
+  **同一 store 恒落同一 lane**（单 store 事件序与单 lane 逐位一致），跨 store fsync 并行。
+  `SessionRuntime`/`Shard`/`Server` 只依赖 `WriterSink*`，换实现不改上层。
+- lane 选择用 `((ptr>>4) 混合黄金比) % N`，避免对齐导致低位恒 0 把 store 全压到一条 lane。
+- 组提交窗改为**仅当队列已空才等待**：burst 已在队列里就立即成组，
+  低负载才付 `coalesce_ms` 摊销（消除每次提交固定 2ms 延迟地板）。
+- 背压语义不变：lane 满即拒，调用方保留批重试（测试用重试循环镜像生产形态）。
+
+实测（8 store × 80 批，Debug / Release）：
+
+| lanes | Debug | Release |
+|---|---|---|
+| 1 | 58.6 ms | 24.2 ms |
+| 2 | 43.8 ms | 17.7 ms（1.37×） |
+| 4 | 45.6 ms | **14.7 ms（1.65×）** |
+
+默认 4 条 lane（Release 收益最大；磁盘弱的部署可调小）。单 store 顺序用例
+（`[writer][pool]`）逐位断言 type/seq 顺序不变。
+
 ---
 
 ## 4. 遗留与撤销清单（一次整理清楚）
@@ -176,16 +197,16 @@
 
 **判据**：全链条 p99 下降且语义逐字节不变；反向验证——强制内联执行时收益消失。
 
-### Wave 2 — 写侧并发：WriterLane 分片
+### Wave 2 — 写侧并发：WriterLane 分片（✅ 已完成，见 §3.5）
 
 1. 现状：`WriterLane` 全局 1 线程；每 store 一次 fsync 串在该线程；
    `coalesce_ms=2` 固定 sleep 给每批加 2ms 延迟地板。
 2. 改造：按 store 归属分 N 条 lane，每 store 固定一条 → **per-store 顺序不变**；
    跨 store 并行 fsync。容量与背压语义逐条保持。
-3. `coalesce_ms` 改为「首到等待、后续立即成组」的自适应策略，避免空闲时 2ms 地板。
+3. `coalesce_ms` 改为「队列已有存货立即成组，空闲才等待」的自适应策略。
 
-**判据**：多会话并发提交吞吐提升、per-store 事件序逐位不变、P6 fsync 失败契约仍绿；
-反向验证——退回单 lane 时收益消失。
+**结果**：Release 1→4 lane 24.2ms → 14.7ms（1.65×）；单 store 顺序逐位不变；
+Debug 全量 301 用例绿、Release 两轮无 SIGSEGV。
 
 ### Wave 3 — 发布与内存
 

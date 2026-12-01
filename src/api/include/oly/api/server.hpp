@@ -66,7 +66,7 @@ private:
     ServerConfig cfg_;
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;
-    std::unique_ptr<exec::WriterLane> writer_lane_;   // E3.1 store_writer=1（P25 预算表）
+    std::unique_ptr<exec::WriterPool> writer_lane_;   // Wave 2：按 store 分片的写池
     domain::DomainRegistry registry_;
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;

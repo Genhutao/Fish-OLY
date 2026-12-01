@@ -138,7 +138,7 @@ public:
         // E3.1 writer 车道（空 = 默认车道）+ 完成派发通道（空 = 阻塞形态：
         // 完成在 drain 调用方线程内收束——测试直连；loop 托管形态由 Shard 注入
         // post_to_loop，完成回调回 loop 才 on_commit）
-        exec::WriterLane* writer = nullptr;
+        exec::WriterSink* writer = nullptr;
         std::function<void(std::function<void()>)> post_to_loop;
         // 提交外送钩子（10 §5 WS 出站）：一批事实 append 成功后回调（loop 线程）。
         // 实现方须自行跨线程转发（有界队列），回调内不做阻塞 IO。
@@ -343,7 +343,7 @@ private:
     std::vector<events::EventEnvelope> pending_facts_;
     std::shared_ptr<exec::BatchSlot> in_flight_;   // E3.1 单在途批（完成前不受理新批）
     uint64_t committed_seq_ = 0;                   // committed 镜像（完成回调推进；时序后移语义）
-    exec::WriterLane* writer_ = nullptr;           // writer 车道（空 = 默认车道）
+    exec::WriterSink* writer_ = nullptr;           // writer 车道（空 = 默认车道）
     std::function<void(std::function<void()>)> post_to_loop_;   // 完成派发（空 = 阻塞形态）
     std::optional<Command> retry_cmd_;             // rollback 静默重试（B8：在途清零前不读链）
     uint64_t perceived_seq_ = 0;                // 上一拍感知游标（新到消息的分界）

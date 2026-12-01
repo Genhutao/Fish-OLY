@@ -27,6 +27,9 @@ namespace oly::exec {
 // P23 持久性层级（核心层；判定表 = session 侧 tier_of 批分类）
 enum class WriteTier : uint8_t { Durable, Shadow };
 
+class WriterLane;
+class WriterPool;
+
 struct BatchSlot {
     std::mutex mu;
     std::condition_variable cv;
@@ -50,7 +53,18 @@ struct WriteBatch {
     std::shared_ptr<BatchSlot> slot;
 };
 
-class WriterLane {
+// 提交面接口：单车道（WriterLane）与多车道（WriterPool）同形，
+// 会话运行时只依赖这一面——换实现不改上层。
+class WriterSink {
+public:
+    virtual ~WriterSink() = default;
+    // 满即拒：false = 在途上界已满（提交方保留批、拍间重试）
+    virtual bool try_submit(WriteBatch b) = 0;
+    // 排空：既有批全部收口（stores 须存活至此返回）
+    virtual void wait_idle() = 0;
+};
+
+class WriterLane final : public WriterSink {
 public:
     struct Options {
         std::size_t capacity = 128;   // 在途批上界（背压面）
@@ -65,7 +79,7 @@ public:
     WriterLane& operator=(const WriterLane&) = delete;
 
     // 满即拒：false = 在途上界已满（提交方保留批、拍间重试）；true = 已受理
-    bool try_submit(WriteBatch b) {
+    bool try_submit(WriteBatch b) override {
         {
             std::lock_guard lk(mu_);
             if (stopping_ || q_.size() >= opt_.capacity) {
@@ -80,7 +94,7 @@ public:
 
     // 排空：既有批全部收口（stores 须存活至此返回）。停机序：先停提交方 loop，
     // 再 wait_idle（无新批进入），随后方可析构 store 属主。
-    void wait_idle() {
+    void wait_idle() override {
         std::unique_lock lk(mu_);
         cv_idle_.wait(lk, [&] { return (stopping_ || q_.empty()) && !busy_; });
     }
@@ -129,8 +143,15 @@ private:
                 group.push_back(std::move(q_.front()));
                 q_.pop_front();
             }
-            // 组提交聚合窗（有界 = 挂起时长上界构成项）：聚拢更多就绪批
-            if (opt_.coalesce_ms > 0) {
+            // 组提交聚合窗：**仅当队列已空**才等待。已有存货说明 burst 正在到来，
+            // 立即成组即可；空闲时才等 coalesce_ms 摊薄 fsync——否则每次提交都白
+            // 吃 2ms 延迟地板，低负载交互首当其冲（Wave 2 修正）。
+            bool backlog = false;
+            {
+                std::lock_guard lk(mu_);
+                backlog = !q_.empty();
+            }
+            if (!backlog && opt_.coalesce_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(opt_.coalesce_ms));
             }
             {
@@ -205,6 +226,41 @@ private:
     std::atomic<uint64_t> overflows_{0};
     mutable std::mutex stats_mu_;
     Stats stats_;
+};
+
+// ── 多车道写池（Wave 2，docs/18 §5）──────────────────────────────────
+// 全局单写线的问题：所有 store 的 fsync 串在同一线程，会话一多就排队。
+// 分片原则：**按 store 恒定路由**——同一 store 恒落同一 lane，故该 store 的事件
+// 顺序与单 lane 逐位一致；跨 store 的 fsync 并行。每 lane 独立有界队列与背压，
+// 某 store 打满只影响本 lane。线程门禁登记为固定预算角色（lanes 装配期定容）。
+class WriterPool final : public WriterSink {
+public:
+    struct Options {
+        std::size_t lanes = 0;         // 0 = 4（Release 实测 1.65×；磁盘弱的环境可调小）
+        WriterLane::Options lane{};    // 单 lane 容量/聚合窗
+    };
+    struct Stats {
+        uint64_t groups = 0;
+        uint64_t batches = 0;
+        uint64_t syncs = 0;
+        uint64_t overflows = 0;
+    };
+
+    explicit WriterPool(Options opt = {});
+    ~WriterPool() override;
+    WriterPool(const WriterPool&) = delete;
+    WriterPool& operator=(const WriterPool&) = delete;
+
+    bool try_submit(WriteBatch b) override;
+    void wait_idle() override;
+    void shutdown() noexcept;   // 幂等；wait_idle 后调用
+
+    std::size_t lanes() const noexcept { return lanes_.size(); }
+    Stats stats() const noexcept;
+
+private:
+    std::size_t lane_of(const logdb::SegmentStore* store) const noexcept;
+    std::vector<std::unique_ptr<WriterLane>> lanes_;
 };
 
 // 进程级默认车道（E3.1 单一写线；测试/直连 SessionRuntime 共用；故意常驻不析构

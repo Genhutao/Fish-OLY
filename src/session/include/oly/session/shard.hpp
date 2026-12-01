@@ -74,7 +74,7 @@ public:
         // 提交外送（10 §5）：每分片一份，透传至会话运行时 on_commit
         std::function<void(const events::EventEnvelope&)> sink;
         // E3.1 writer 车道（Host/Server 持有；空 = 默认车道）
-        exec::WriterLane* writer = nullptr;
+        exec::WriterSink* writer = nullptr;
         // 平台包络（08 §2）：追加在末尾以保持既有位置初始化不变
         config::Envelope envelope{};
     };
@@ -130,7 +130,7 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     Channel inbox_;
-    exec::WriterLane* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
+    exec::WriterSink* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
     config::Envelope envelope_{};               // 平台包络（08 §2）：透传至每个会话运行时
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
@@ -160,7 +160,7 @@ public:
         std::filesystem::path store_root;
         std::filesystem::path snapshot_root;
         std::function<void(const events::EventEnvelope&)> sink;   // 提交外送（10 §5）
-        exec::WriterLane* writer = nullptr;                        // E3.1 writer 车道
+        exec::WriterSink* writer = nullptr;                        // E3.1 writer 车道
         config::Envelope envelope{};                               // 平台包络（08 §2）
     };
 
@@ -189,7 +189,7 @@ private:
     exec::LoopPool* pool_ = nullptr;
     uint64_t period_ms_ = 1000;
     std::vector<std::unique_ptr<Shard>> shards_;
-    exec::WriterLane* writer_ = nullptr;   // E3.1：stop 序 wait_idle 用
+    exec::WriterSink* writer_ = nullptr;   // E3.1：stop 序 wait_idle 用
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
 };
 
