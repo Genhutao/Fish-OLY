@@ -437,13 +437,17 @@ TEST_CASE("F1：>255 帧历史流订阅不断连", "[golden][api][f1]") {
     const auto port = s.start();
     REQUIRE(port.has_value());
 
-    // 灌入 kMsgs 条用户消息：交互道容量 256，须按批「投 → 等投影追平」，
-    // 否则超界命令会在 pump_inbox 被丢弃（背压语义，非本用例关注点）
-    const auto head_seq = [&]() -> uint64_t {
+    // 灌入 kMsgs 条用户消息：交互道容量 256，须按批「投 → 等追平」，
+    // 否则超界命令会在 pump_inbox 被丢弃（背压语义，非本用例关注点）。
+    //
+    // 追平必须等 **committed_seq**（已落盘边界），不能等 head_seq（投影值）：
+    // 投影在 emit_fact 即前进，最后一批尚未 fsync；此时订阅重放读日志会少几帧
+    // （实测差 44 = 最后一批 64 未落盘的一部分）。这正是「先持久后可见」的判据。
+    const auto committed_seq = [&]() -> uint64_t {
         const auto res = http_call(*port, http::verb::get, "/v1/sessions/" + sid.str(), {},
                                    {{"Authorization", "Bearer tok-root"}});
         if (res.result_int() != 200) return 0;
-        return bj::value_to<uint64_t>(bj::parse(http_body(res)).at("head_seq"));
+        return bj::value_to<uint64_t>(bj::parse(http_body(res)).at("committed_seq"));
     };
     {
         UlidFactory cmds;
@@ -459,10 +463,10 @@ TEST_CASE("F1：>255 帧历史流订阅不断连", "[golden][api][f1]") {
                 REQUIRE(host.post(sid, std::move(c)));
             }
             posted += chunk;
-            // 追平：head_seq = 1(created) + posted
-            REQUIRE(poll_until([&] { return head_seq() >= posted + 1; }, 10000));
+            // 追平到**持久**边界：committed_seq = 1(created) + posted
+            REQUIRE(poll_until([&] { return committed_seq() >= posted + 1; }, 10000));
         }
-        REQUIRE(head_seq() == kMsgs + 1);
+        REQUIRE(committed_seq() == kMsgs + 1);
     }
 
     // 订阅 since=0：重放全部历史（300 帧）后必须仍收到 sync，且连接存活

@@ -374,6 +374,11 @@ struct Server::Impl {
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
     std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
+    // 已提交游标（**下一个** seq）：只在 on_commit 之后推进（sink → record_on_api_），
+    // 供外部读取"持久化到哪"。区别于 registry.Session::head_seq（投影值，
+    // emit_fact 即前进，先于落盘）——REST 暴露两者，客户端要"看到了就一定能重放"
+    // 时用 committed_seq（05 §3 先持久后可见）。api 线独占，无锁。
+    std::unordered_map<uint64_t, uint64_t> committed_next_;
     // R9：尾窗仅由进程启动后的 on_commit 增量构建。老会话重启后第一条新消息
     // 会创建 key，此后 REST 只读 tail → 历史消息静默消失。首次读时从日志重建
     // 一次（与增量部分按 seq 合并去重），之后继续靠 on_commit 增量维护。
@@ -452,6 +457,13 @@ struct Server::Impl {
         if (st.events.size() > kCmdEventsCap) st.events.erase(st.events.begin());
         if (e.type == "cmd.denied") st.state = "denied";
         sweep_cmds_();
+
+        // 已提交游标：本回调在 writer 落盘 + 收口之后才被调用（05 §3），
+        // 故 seq+1 是"持久化边界"，可安全作为外部追平判据。
+        {
+            auto& c = committed_next_[domain::ulid_key(domain::SessionId::from_bytes(e.stream.id))];
+            if (e.seq + 1 > c) c = e.seq + 1;
+        }
 
         // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended。撤回事件尚未实现，未来接入时须在此处与读端同时加过滤）
         if (e.type == "message.appended") {
@@ -791,11 +803,19 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 members.emplace_back(bj::object{{"principal_id", id_str(m.principal.bytes())},
                                                 {"role", static_cast<uint64_t>(m.role)}});
             }
+            // head_seq = 投影值（含未落盘）；committed_seq = 已持久边界。
+            // 两者之差 = 在途批。客户端要"读到的历史一定能重放"时用后者。
+            uint64_t committed = sess->head_seq;
+            if (const auto it = impl.committed_next_.find(domain::ulid_key(*sid));
+                it != impl.committed_next_.end()) {
+                committed = it->second;
+            }
             bj::object out{{"session_id", sid->str()},
                            {"owner", id_str(sess->owner.bytes())},
                            {"canon", sess->canon},
                            {"members", std::move(members)},
-                           {"head_seq", sess->head_seq}};
+                           {"head_seq", sess->head_seq},
+                           {"committed_seq", committed}};
             return json_res(200, std::move(out));
         }
 
