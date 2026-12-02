@@ -33,6 +33,10 @@ public:
 
     void start();            // 启动 worker 线程（幂等；重复调用无副作用）
     void stop() noexcept;    // 停止全部事件循环并 join（幂等）
+    // 是否已启动（stop 后仍为 true——它描述"线程是否起过"，不是"是否在跑"）。
+    // 停机序需要它：池没起过就**没有 loop 线程**，此时往 io post 任务再等 future
+    // 会永远等不到（无执行者），只能内联执行。
+    bool started() const noexcept { return running_.load(std::memory_order_acquire); }
 
 private:
     LoopPool() = default;

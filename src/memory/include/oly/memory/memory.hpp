@@ -232,6 +232,22 @@ public:
     // 发布只读快照（整册重制 → 原子换手；写端单线程调用）。
     void publish();
 
+    // ── 容量治理（docs/18 §5.6 边界③）────────────────────────────────
+    // 残窗每追加一条消息就入册一条新指纹（旧条靠失效链隐藏），册随消息线性增长。
+    // R1 让 publish 不再为失效条付成本，但**内存**仍是 O(消息数)。这里给上界：
+    // 条目数超过 capacity 时，从**失效条**里按 observed_seq 由旧到新丢弃（丢到
+    // 3/4 容量，避免每追加一条就触发一次）。活跃条目一条不丢——那是当前记忆。
+    //
+    // 失效条是"时间旅行"的考古层，GC 后只保证**保留窗内**可回看：窗外回看会少召回
+    // （绝不错误召回）。丢弃必须沿失效链**从最旧端成段丢弃**：若丢掉新条而留下旧条，
+    // 旧条失去取代者就会"复活"进召回——这是 GC 唯一的正确性陷阱，见实现。
+    //
+    // capacity = 0 关闭（默认：测试/直连形态行为不变）。
+    void set_capacity(std::size_t capacity) noexcept { capacity_ = capacity; }
+    std::size_t capacity() const noexcept { return capacity_; }
+    // 立即治理到 max_entries 以下；返回丢弃条数。publish 会在超容量时自动调用。
+    std::size_t collect(std::size_t max_entries);
+
     std::shared_ptr<const View> view() const noexcept { return view_.load(std::memory_order_acquire); }
 
     std::size_t candidate_count() const noexcept { return entries_.size(); }
@@ -245,6 +261,7 @@ public:
 private:
     std::vector<LongTermEntry> entries_;   // 指纹升序（稳定遍历 → 确定性召回）
     std::vector<std::pair<ContentId, Review>> overlays_;
+    std::size_t capacity_ = 0;             // 条目数上界（0 = 不限）
     std::atomic<std::shared_ptr<const View>> view_;
 };
 

@@ -110,6 +110,69 @@ uint32_t density_q16(const std::size_t source_count) noexcept {
 // 宁可召回旧条也不静默丢事实）。
 constexpr int kSupersedeDepth = 8;
 
+// 失效链派生：id → 下标；被取代条 → 取代它的条；最大观测位点。
+// publish（建 View）与 collect（容量治理）共用同一套判据——两处各写一份必然漂移，
+// 而"哪条算失效"一旦在两处不一致，GC 就会丢掉活跃条或留下会复活的旧条。
+void build_supersede_index(const std::vector<LongTermEntry>& entries,
+                           std::map<MemoryId, std::size_t>& id_index,
+                           std::map<MemoryId, MemoryId>& succ, uint64_t& max_observed) {
+    id_index.clear();
+    succ.clear();
+    max_observed = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        id_index.emplace(entries[i].id, i);
+        max_observed = std::max(max_observed, entries[i].observed_seq);
+    }
+    for (const auto& e : entries) {
+        if (e.supersedes.is_nil()) continue;
+        auto it = succ.find(e.supersedes);
+        if (it == succ.end()) {
+            succ.emplace(e.supersedes, e.id);
+            continue;
+        }
+        // 同一旧条被多条声明取代：取观测位点更大者；同位点取 uid 更大者（确定性裁决，
+        // 与投递顺序无关——先到先得会引入投递序依赖）。
+        const auto prev = id_index.find(it->second);
+        if (prev == id_index.end()) {
+            it->second = e.id;
+            continue;
+        }
+        const auto& cur = entries[prev->second];
+        if (e.observed_seq > cur.observed_seq ||
+            (e.observed_seq == cur.observed_seq && cur.id < e.id)) {
+            it->second = e.id;
+        }
+    }
+}
+
+// 从给定观测点判失效：沿后继链，后继已观测且此刻有效 → 旧条失效。
+// alive[i] == false 表示条目 i 在当前观测点被有效后继取代（时间旅行时仍权威）。
+std::vector<bool> mark_dormant(const std::vector<LongTermEntry>& entries,
+                               const std::map<MemoryId, std::size_t>& id_index,
+                               const std::map<MemoryId, MemoryId>& succ,
+                               const uint64_t max_observed) {
+    std::vector<bool> alive(entries.size(), true);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        MemoryId cur = entries[i].id;
+        bool dead = false;
+        for (int depth = 0; depth < kSupersedeDepth; ++depth) {
+            const auto edge = succ.find(cur);
+            if (edge == succ.end()) break;
+            const auto slot = id_index.find(edge->second);
+            if (slot == id_index.end()) break;
+            const auto& next = entries[slot->second];
+            if (next.observed_seq > max_observed) break;
+            if (next.valid.covers(max_observed)) {
+                dead = true;
+                break;
+            }
+            cur = next.id;
+        }
+        if (dead) alive[i] = false;
+    }
+    return alive;
+}
+
 // ── P34 ① 衰减（Q16.16 整数，确定性）────────────────────────────────
 // 分段线性半衰：每 kDecayHalfLife 个 seq 减半，段内线性插值（无台阶跳变），
 // 到 kDecayFloor 为止（旧事变弱但永不归零——完全遗忘是删除的职责，不是衰减的）。
@@ -237,7 +300,68 @@ std::size_t Store::rewind(const uint64_t at_seq) {
     return n;
 }
 
+std::size_t Store::collect(const std::size_t max_entries) {
+    if (max_entries == 0 || entries_.size() <= max_entries) return 0;
+
+    std::map<MemoryId, std::size_t> id_index;
+    std::map<MemoryId, MemoryId> succ;
+    uint64_t max_obs = 0;
+    build_supersede_index(entries_, id_index, succ, max_obs);
+    const auto alive = mark_dormant(entries_, id_index, succ, max_obs);
+
+    // 候选 = 失效条，按 (observed_seq, id) 升序：旧的最先丢，位点相同按 id 定序
+    // （确定性）。活跃条绝不进候选——那是当前记忆，丢了就是失忆。
+    std::vector<std::size_t> victims;
+    victims.reserve(entries_.size());
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (!alive[i]) victims.push_back(i);
+    }
+    std::sort(victims.begin(), victims.end(), [&](const std::size_t a, const std::size_t b) {
+        const auto& ea = entries_[a];
+        const auto& eb = entries_[b];
+        if (ea.observed_seq != eb.observed_seq) return ea.observed_seq < eb.observed_seq;
+        return ea.id < eb.id;
+    });
+
+    std::size_t need = entries_.size() - max_entries;
+    std::unordered_set<MemoryId> dropped;
+    dropped.reserve(need);
+    std::vector<char> drop(entries_.size(), 0);
+    std::size_t removed = 0;
+    for (const auto v : victims) {
+        if (need == 0) break;
+        const auto& e = entries_[v];
+        // 正确性陷阱：丢掉"取代者"而留下被取代的旧条 → 旧条失去取代者，下次发布
+        // 就会以"无后继"身份**复活**进召回（旧事重新变成当前事实）。故只允许沿
+        // 失效链**从最旧端成段丢弃**：候选自身取代的目标必须已被丢弃。
+        if (!e.supersedes.is_nil() && !dropped.contains(e.supersedes)) continue;
+        drop[v] = 1;
+        dropped.insert(e.id);
+        --need;
+        ++removed;
+    }
+    if (removed == 0) return 0;   // 无可安全丢弃（链头即活跃条）：宁可超容量也不复活旧条
+
+    std::vector<LongTermEntry> kept;
+    kept.reserve(entries_.size() - removed);
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (drop[i] == 0) kept.push_back(std::move(entries_[i]));
+    }
+    entries_ = std::move(kept);
+    return removed;
+}
+
 void Store::publish() {
+    // 容量治理：超上界先丢最旧的**失效**条（活跃条不动），丢到 3/4 容量留滞回，
+    // 避免每追加一条就整册重排一次。
+    if (capacity_ != 0 && entries_.size() > capacity_) {
+        const auto cut = collect(capacity_ * 3 / 4);
+        if (cut != 0) {
+            OLY_LOG_DEBUG(memory, "mem collect dropped={} total={} cap={}", cut,
+                          entries_.size(), capacity_);
+        }
+    }
+
     // 整册重制 → 原子换手：写端低频（归纳批 / 人工审阅），读端无锁（召回每拍每角色）
     auto v = std::make_shared<View>();
     v->entries_ = entries_;
@@ -251,51 +375,14 @@ void Store::publish() {
     v->id_index_.clear();
     v->succ_.clear();
     v->max_observed_seq_ = 0;
-    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
-        v->id_index_.emplace(v->entries_[i].id, i);
-        v->max_observed_seq_ = std::max(v->max_observed_seq_, v->entries_[i].observed_seq);
-    }
-    for (const auto& e : v->entries_) {
-        if (e.supersedes.is_nil()) continue;
-        auto it = v->succ_.find(e.supersedes);
-        if (it == v->succ_.end()) {
-            v->succ_.emplace(e.supersedes, e.id);
-            continue;
-        }
-        // 同一旧条被多条声明取代：取观测位点更大者；同位点取 uid 更大者（确定性裁决，
-        // 与投递顺序无关——先到先得会引入投递序依赖）。
-        const auto prev = v->id_index_.find(it->second);
-        if (prev == v->id_index_.end()) {
-            it->second = e.id;
-            continue;
-        }
-        const auto& cur = v->entries_[prev->second];
-        if (e.observed_seq > cur.observed_seq ||
-            (e.observed_seq == cur.observed_seq && cur.id < e.id)) {
-            it->second = e.id;
-        }
-    }
+    build_supersede_index(v->entries_, v->id_index_, v->succ_, v->max_observed_seq_);
 
     // 从当前观测点判失效（与 recall 的 superseded_at 同逻辑，at_seq = 最大观测点）。
     v->dormant_.clear();
-    std::vector<bool> alive(v->entries_.size(), true);
-    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
-        MemoryId cur = v->entries_[i].id;
-        bool dead = false;
-        for (int depth = 0; depth < kSupersedeDepth; ++depth) {
-            const auto edge = v->succ_.find(cur);
-            if (edge == v->succ_.end()) break;
-            const auto slot = v->id_index_.find(edge->second);
-            if (slot == v->id_index_.end()) break;
-            const auto& next = v->entries_[slot->second];
-            if (next.observed_seq > v->max_observed_seq_) break;
-            if (next.valid.covers(v->max_observed_seq_)) { dead = true; break; }
-            cur = next.id;
-        }
-        if (dead) {
-            alive[i] = false;
-            v->dormant_.push_back(static_cast<uint32_t>(i));
-        }
+    const auto alive =
+        mark_dormant(v->entries_, v->id_index_, v->succ_, v->max_observed_seq_);
+    for (std::size_t i = 0; i < alive.size(); ++i) {
+        if (!alive[i]) v->dormant_.push_back(static_cast<uint32_t>(i));
     }
 
     // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）。

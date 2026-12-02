@@ -17,6 +17,10 @@ namespace {
 // 拍延迟周期汇报节拍（E1.3 DEBUG 汇报）
 constexpr uint64_t kBeatReportEvery = 512;
 
+// 停机收尾的单分片等待上界（秒）。正常路径是毫秒级（等一次在途批落盘）；
+// 超时只可能意味着 loop 卡住，此时报 ERROR 继续停机——绝不把"杀不掉进程"当默认行为。
+constexpr int kQuiesceWaitS = 10;
+
 // 单会话一拍 = 一个协程。**必须是自由函数按值收参，不能写成捕获型协程 lambda**：
 // 捕获型 lambda 作为 co_spawn 的实参时是临时对象，表达式结束后即销毁；协程帧
 // 保存的是指向它的 `this`——协程恢复时通过悬垂 `this` 读捕获变量，O2 下踩内存
@@ -316,12 +320,19 @@ void Host::start() { pool_->start(); }
 
 void Host::quiesce() {
     // E3.1 停机序①：先在各 loop 上收尾（在途批等完成 + 滞留事实直写），再停池。
-    // 逐分片 post + future 等待：保证 quiesce 与拍泵同线程、无数据竞争；
+    // 逐分片 post + future 等待：保证 quiesce 与拍泵同线程、无数据竞争。
     // 拍泵已因 stopping_ 停止提交新批，故 quiesce 后 store 不再有新写入。
     if (quiesced_.exchange(true)) return;   // 幂等：stop 可能被重复调用
+    const bool running = pool_ != nullptr && pool_->started();
+    // 池没起过 = 没有 loop 线程：往 io post 任务再等 future 会**永远等不到执行者**
+    // （停机期最典型的自我死锁）。此时内联收尾——没有并发，语义等价。
     std::vector<std::future<void>> done;
     done.reserve(shards_.size());
     for (auto& sh : shards_) {
+        if (!running) {
+            sh->quiesce();
+            continue;
+        }
         auto p = std::make_shared<std::promise<void>>();
         done.push_back(p->get_future());
         boost::asio::post(sh->io(), [raw = sh.get(), p] {
@@ -329,7 +340,15 @@ void Host::quiesce() {
             p->set_value();
         });
     }
-    for (auto& f : done) f.wait();
+    for (auto& f : done) {
+        // 有限等待：停机路径上的无限等待等于"杀不掉进程"（现场只能强杀，日志全丢）。
+        // 超时说明 loop 被卡住（在途批等不到完成 / post 进不去），必须**大声报错**再
+        // 继续停机——静默挂起比数据风险更难查。
+        if (f.wait_for(std::chrono::seconds(kQuiesceWaitS)) != std::future_status::ready) {
+            OLY_LOG_ERROR(session, "session quiesce_timeout shards={} waited_s={}",
+                          shards_.size(), kQuiesceWaitS);
+        }
+    }
 }
 
 void Host::stop() noexcept {

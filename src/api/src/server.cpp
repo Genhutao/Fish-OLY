@@ -1138,6 +1138,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
+    // 记忆册容量治理：残窗每消息入册一条新指纹（旧条靠失效链隐藏），册随消息线性
+    // 增长。给上界后 publish 会先丢最旧的**失效**条（活跃记忆一条不动）。
+    s->memory_.set_capacity(cfg.memory_max_entries);
     // 关系路派生索引：写者线程在每次 publish 后从新 View 整册重建，原子换手。
     // 读端（召回）拿 shared_ptr 快照——索引的 proposer 捕获 this，必须活过整次召回。
     s->memory_writer_.set_on_publish(

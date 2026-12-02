@@ -75,6 +75,8 @@ int main(const int argc, char** argv) {
     cfg.snapshot_period_ms =
         static_cast<uint32_t>(size_from_env("OLY_SNAPSHOT_MS", 30000, 0, 86400000));
     cfg.snapshot_keep = size_from_env("OLY_SNAPSHOT_KEEP", 3, 1, 64);
+    // 记忆册条目上界（0 = 不限）：超出时丢最旧的失效条
+    cfg.memory_max_entries = size_from_env("OLY_MEMORY_MAX_ENTRIES", 200000, 0, 10000000);
 
     // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。

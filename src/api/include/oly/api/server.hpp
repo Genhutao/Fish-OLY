@@ -49,6 +49,9 @@ struct ServerConfig {
     // （最新一份损坏时仍可回退，同时避免磁盘随拍数单调增长）。
     uint32_t snapshot_period_ms = 30000;
     std::size_t snapshot_keep = 3;
+    // 记忆册条目上界（0 = 不限）：超界时丢最旧的失效条（残窗链的考古层），
+    // 活跃条与保留窗内的时间旅行不受影响。
+    std::size_t memory_max_entries = 200000;
 };
 
 class Server {
