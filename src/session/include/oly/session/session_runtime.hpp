@@ -19,6 +19,7 @@
 #include "oly/memory/memory_writer.hpp"
 #include "oly/session/autonomy.hpp"
 #include "oly/session/memory_reflection.hpp"
+#include "oly/tool/tool_executor.hpp"
 #include "oly/session/canon.hpp"
 #include "oly/session/clock.hpp"
 #include "oly/session/tier.hpp"
@@ -180,6 +181,11 @@ public:
         // 测试/直连形态不变）；窗口切分参数与重建路径共用同一份策略。
         memory::MemoryWriter* memory_writer = nullptr;
         ReflectionPolicy reflection_policy{};
+        // P15/P17 执行器（空 = 只落 invoked 事实、不执行——旧形态）。
+        // 非空时 ToolInvoke 过沙箱强制点执行，结果连发 tool.result 事实。
+        // 结果投递复用上方 post_to_loop（保持单写者域：事实只在 loop 上 emit）。
+        tool::ToolExecutor* tool_executor = nullptr;
+        std::shared_ptr<sandbox::Backend> tool_backend;   // 空 = 执行一律 fail-closed
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -356,6 +362,9 @@ private:
     memory::Store* memory_ = nullptr;   // 长期记忆册（空 = 记忆面关闭）
     memory::MemoryWriter* memory_writer_ = nullptr;   // 空 = 同步装配形态
     ReflectionPolicy reflection_policy_{};
+    tool::ToolExecutor* tool_executor_ = nullptr;     // 空 = 只落 invoked 事实
+    std::shared_ptr<sandbox::Backend> tool_backend_;  // 执行策略后端（空 = fail-closed）
+    uint64_t now_ms_ = 0;                             // 最近一拍位点（强制点 now_ms）
     // 每个挂载 persona 一条游标。pending 非空 = 上拍写者队列满、批保留待重试
     // （游标不前进 → 窗口不丢；满只是一个拍级延迟，不是数据丢失）。
     struct ReflectionCursor {

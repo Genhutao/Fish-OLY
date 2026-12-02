@@ -52,6 +52,8 @@ Shard::Shard(const Deps deps, Channel&& ch)
       memory_(deps.memory),
       memory_writer_(deps.memory_writer),
       reflection_policy_(deps.reflection_policy),
+      tool_executor_(deps.tool_executor),
+      tool_backend_(deps.tool_backend),
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)) {}
 
@@ -74,6 +76,8 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     d.memory = memory_;
     d.memory_writer = memory_writer_;
     d.reflection_policy = reflection_policy_;
+    d.tool_executor = tool_executor_;
+    d.tool_backend = tool_backend_;
     d.writer = deps_writer_;
     d.post_to_loop = [io = &io_](std::function<void()> fn) {   // 完成回本 loop（05 §3）
         boost::asio::post(*io, std::move(fn));
@@ -116,6 +120,8 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     d.memory = memory_;
     d.memory_writer = memory_writer_;
     d.reflection_policy = reflection_policy_;
+    d.tool_executor = tool_executor_;
+    d.tool_backend = tool_backend_;
     d.post_to_loop = [io = &io_](std::function<void()> fn) {
         boost::asio::post(*io, std::move(fn));
     };
@@ -242,7 +248,8 @@ Result<Host> Host::create(const Deps deps) {
     for (std::size_t i = 0; i < deps.pool.size(); ++i) {
         Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
-                      deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy};
+                      deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
+                      deps.tool_executor, deps.tool_backend};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

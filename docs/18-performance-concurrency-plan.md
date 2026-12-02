@@ -391,9 +391,23 @@ M1 的边界是"只在挂驱动时折一次"——之后所有新对话都不入
 
 - 周期快照（当前只有停机快照）；
 - 记忆册 GC：失效链尾部压缩（残窗会随每条消息产生新条目）；
-- 工具执行闭环：`ToolInvoke` 已落 `tool_call.invoked` 事实但缺执行器回填
-  `tool.result`（与 sandbox 强制点合并补）；
+- ~~工具执行闭环：~~ **已完成（见 §5.8）**；
 - 收尾：零调用 `*_name()`、`[gateway-async]` 负载下偶发 5s 超时。
+
+**5.8 工具执行闭环（✅ 已完成）**
+
+`ToolInvoke` 此前只落 `tool_call.invoked` 事实、没有执行器，`sandbox::Gate`
+生产零消费者——工具能力在生产等于不存在。补齐：
+
+- `tool::ToolRegistry`：按 (name, version) 注册确定性 `ExecFn`（纯值语义，
+  无 IO 阻塞——IO 型工具由实现方异步化后喂结果，是换型点）；
+- `tool::ToolExecutor::run`：先过 sandbox 强制点（无后端 / Partial+Reject /
+  熔断 → fail-closed，**绝不裸跑**），再查注册实现，失败显式 `code`；
+- `SessionRuntime::Deps` 注入执行器 + 后端；`ToolInvoke` 落 invoked 事实后
+  连发 `tool.result`（成功带结果文本，失败带归因码）——不留孤儿调用，
+  与提示板 P04 的 tool_call/tool_result 配对契约对齐。事实只在 loop 上 emit，
+  单写者域不变；执行是同步纯函数，零新线程、零锁竞争。
+- 生产未装配执行器时退化为旧形态（只落 invoked），既有黄金流逐字节不变。
 
 ---
 

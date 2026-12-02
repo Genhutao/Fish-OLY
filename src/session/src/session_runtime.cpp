@@ -79,6 +79,8 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.envelope_ = deps.envelope;
     rt.memory_ = deps.memory;
     rt.memory_writer_ = deps.memory_writer;
+    rt.tool_executor_ = deps.tool_executor;
+    rt.tool_backend_ = deps.tool_backend;
     rt.reflection_policy_ = deps.reflection_policy;
     rt.effective_ = config::finalize(config::Values{}, rt.envelope_);
 
@@ -155,6 +157,8 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.envelope_ = deps.envelope;
     rt.memory_ = deps.memory;
     rt.memory_writer_ = deps.memory_writer;
+    rt.tool_executor_ = deps.tool_executor;
+    rt.tool_backend_ = deps.tool_backend;
     rt.reflection_policy_ = deps.reflection_policy;
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
     rt.durable_head_ = rec->durable_head;   // P23：保留窗锚点随重放复原
@@ -365,6 +369,7 @@ void SessionRuntime::maybe_reflect() {
 
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     std::size_t produced = 0;
+    now_ms_ = now_ms;   // 工具强制点位点（拍域；同步 drain 形态下 0 = 无退避窗）
     maybe_reflect();   // 新完整窗口 → 增量入册（非阻塞投递，不占 loop 做 publish）
     open_turn(now_ms, manual_step_);
     manual_step_ = false;
@@ -1243,6 +1248,22 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             p.text(cmd.text);
             p.text(cmd.director_kind);
             emit_fact(events::EventKind::Fact, cmd, "tool_call.invoked", std::move(p).take());
+
+            // ── P15/P17 执行闭环（sandbox 强制点 + 结果事件化）─────────
+            // 执行器是纯函数（无 IO 阻塞）：同 (name,args,policy) 同结果、可重放；
+            // 沙箱无后端 / Partial+Reject / 熔断 → fail-closed，只落失败事件。
+            // 失败也发 tool.result（ok=false）——不留孤儿调用：闸已放行但执行被拒
+            // 必须显式归因，供 explain 与提示板配对消费。
+            if (tool_executor_ != nullptr) {
+                const tool::ToolCall call{cmd.text, cmd.director_kind};
+                const auto outcome = tool_executor_->run(call, id_.str(), now_ms_, tool_backend_);
+                codec::Encoder r;
+                r.text(cmd.text);            // tool name（与 invoked 配对）
+                r.ulid(cmd.actor.bytes());
+                r.u8(outcome.ok ? 1 : 0);
+                r.text(outcome.ok ? outcome.text : outcome.code);
+                emit_fact(events::EventKind::Fact, cmd, "tool.result", std::move(r).take());
+            }
             break;
         }
         case CmdAction::CompactBoard: {

@@ -82,6 +82,8 @@ public:
         // M2 运行期反思写者（空 = 同步装配形态）与窗口策略（两路径共用）
         memory::MemoryWriter* memory_writer = nullptr;
         ReflectionPolicy reflection_policy{};
+        tool::ToolExecutor* tool_executor = nullptr;
+        std::shared_ptr<sandbox::Backend> tool_backend;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -146,6 +148,8 @@ private:
     memory::Store* memory_ = nullptr;           // 长期记忆册（透传至会话运行时）
     memory::MemoryWriter* memory_writer_ = nullptr;   // M2 反思单写者
     ReflectionPolicy reflection_policy_{};
+    tool::ToolExecutor* tool_executor_ = nullptr;
+    std::shared_ptr<sandbox::Backend> tool_backend_;
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
     std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
@@ -179,6 +183,8 @@ public:
         memory::Store* memory = nullptr;                           // 长期记忆册（跨会话共享）
         memory::MemoryWriter* memory_writer = nullptr;             // M2 反思单写者
         ReflectionPolicy reflection_policy{};                      // 窗口策略
+        tool::ToolExecutor* tool_executor = nullptr;               // P15/P17 执行器
+        std::shared_ptr<sandbox::Backend> tool_backend;            // 沙箱后端
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
