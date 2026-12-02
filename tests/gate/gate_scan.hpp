@@ -99,6 +99,17 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // E3.1 批完成槽（writer 车道配套：提交方阻塞等待/就绪轮询）
         {"src/session/src/session_runtime.cpp", "std::unique_lock", "批完成槽等待（E3.1 阻塞形态）"},
         {"src/session/src/session_runtime.cpp", "std::lock_guard", "批完成槽轮询（E3.1）"},
+        // M2 记忆册单写者（预算表 memory_writer=1）：submit+publish 整册重制
+        // 挪出会话 loop；有界队列满即拒、提交方保留批下拍重试（不丢窗口）。
+        // 固定 1 线程，不随请求/会话增长——与"禁止热路径自起线程"不冲突。
+        {"src/memory/include/oly/memory/memory_writer.hpp", "std::mutex", "记忆册写者队列守卫"},
+        {"src/memory/include/oly/memory/memory_writer.hpp", "std::condition_variable", "记忆册写者唤醒"},
+        {"src/memory/include/oly/memory/memory_writer.hpp", "std::thread", "记忆册单写者（预算表 memory_writer）"},
+        {"src/memory/include/oly/memory/memory_writer.hpp", "std::lock_guard", "记忆册队列守卫"},
+        {"src/memory/include/oly/memory/memory_writer.hpp", "std::unique_lock", "记忆册写者等待"},
+        {"src/memory/src/memory_writer.cpp", "std::thread", "记忆册单写者启动"},
+        {"src/memory/src/memory_writer.cpp", "std::lock_guard", "记忆册队列守卫"},
+        {"src/memory/src/memory_writer.cpp", "std::unique_lock", "记忆册写者等待"},
         // P02 seam（仅取 std::thread::id 做 owner loop 身份判定，绝不自起线程）
         {"src/seam/include/oly/seam/seam.hpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
         {"src/seam/src/seam.cpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},

@@ -16,7 +16,9 @@
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/memory/memory.hpp"
+#include "oly/memory/memory_writer.hpp"
 #include "oly/session/autonomy.hpp"
+#include "oly/session/memory_reflection.hpp"
 #include "oly/session/canon.hpp"
 #include "oly/session/clock.hpp"
 #include "oly/session/tier.hpp"
@@ -174,6 +176,10 @@ public:
         // 长期记忆册（跨会话共享，装配方持有；空 = 记忆面关闭——测试/直连形态）。
         // 记忆是事实流的**确定性派生**，不单独持久化：角色挂驱动时按历史折叠入册。
         memory::Store* memory = nullptr;
+        // M2 运行期增量反思：submit+publish 走专用单写者（空 = 装配期同步入册，
+        // 测试/直连形态不变）；窗口切分参数与重建路径共用同一份策略。
+        memory::MemoryWriter* memory_writer = nullptr;
+        ReflectionPolicy reflection_policy{};
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -333,6 +339,9 @@ private:
     // P05：按日志重建投影（与 recover 同一份 fold 代码）。只在回滚跨过压缩时用——
     // 就地裁剪无法把被凝练的原文"还给"视图，重放才能（effective_view 一致性）。
     Result<void> reproject_from_log();
+    // M2：每拍 O(1) 检查是否跨过新的完整窗口；是则只折增量窗口并投写者。
+    // 写者队列满时保留批、下拍重试（非阻塞，不推进游标）。
+    void maybe_reflect();
 
     domain::SessionId id_;
     domain::DomainRegistry* registry_ = nullptr;
@@ -345,6 +354,18 @@ private:
     // P2：快照里的驱动态（键 = ulid_key），恢复期装载、attach_autonomy 时回灌。
     std::vector<std::pair<uint64_t, ScoringState>> restored_scoring_;
     memory::Store* memory_ = nullptr;   // 长期记忆册（空 = 记忆面关闭）
+    memory::MemoryWriter* memory_writer_ = nullptr;   // 空 = 同步装配形态
+    ReflectionPolicy reflection_policy_{};
+    // 每个挂载 persona 一条游标。pending 非空 = 上拍写者队列满、批保留待重试
+    // （游标不前进 → 窗口不丢；满只是一个拍级延迟，不是数据丢失）。
+    struct ReflectionCursor {
+        domain::PrincipalId persona{};
+        std::size_t full = 0;             // 已产出的完整窗口数
+        std::size_t last_tail_count_ = 0; // 上次折叠时的残窗消息数
+        MemoryId tail{};                  // 残窗失效链尾
+        std::vector<memory::LongTermEntry> pending;
+    };
+    std::vector<ReflectionCursor> reflection_;
     std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
     std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
     std::vector<events::EventEnvelope> pending_facts_;

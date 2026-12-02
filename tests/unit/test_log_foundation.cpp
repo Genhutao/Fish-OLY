@@ -84,11 +84,17 @@ TEST_CASE("P19 带界 Span：阶段/属性容量固定，超界 truncated 计数
 
 TEST_CASE("P25 线程预算表：总额核对 + 失配定位", "[app][budget]") {
     const auto b = app::ThreadBudget::standard(2, 2);
-    REQUIRE(b.total() == 8);   // main+2×api+2×session+identity+log_writer+store_writer
+    REQUIRE(b.total() == 9);   // main+2×api+2×session+identity+log_writer+store_writer+memory_writer
     REQUIRE(b.check(1, 2, 2, 1, 1, 1).empty());
 
     const auto bad = b.check(1, 2, 3, 1, 1, 1);   // 会话 loop 超编
     REQUIRE(bad.size() == 1);
     REQUIRE(bad[0].name == "session_loop");
     REQUIRE(bad[0].n == 3);
+
+    // M2 记忆册单写者同样纳入预算：多起一条线要能定位到行，不能只当背景线程。
+    const auto bad_writer = b.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 2);
+    REQUIRE(bad_writer.size() == 1);
+    REQUIRE(bad_writer[0].name == "memory_writer");
+    REQUIRE(bad_writer[0].n == 2);
 }

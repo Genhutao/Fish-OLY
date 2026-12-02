@@ -79,6 +79,9 @@ public:
         config::Envelope envelope{};
         // 长期记忆册（跨会话共享，Server 持有；空 = 记忆面关闭）
         memory::Store* memory = nullptr;
+        // M2 运行期反思写者（空 = 同步装配形态）与窗口策略（两路径共用）
+        memory::MemoryWriter* memory_writer = nullptr;
+        ReflectionPolicy reflection_policy{};
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -141,6 +144,8 @@ private:
     exec::WriterSink* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
     config::Envelope envelope_{};               // 平台包络（08 §2）：透传至每个会话运行时
     memory::Store* memory_ = nullptr;           // 长期记忆册（透传至会话运行时）
+    memory::MemoryWriter* memory_writer_ = nullptr;   // M2 反思单写者
+    ReflectionPolicy reflection_policy_{};
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
     std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
@@ -172,6 +177,8 @@ public:
         exec::WriterSink* writer = nullptr;                        // E3.1 writer 车道
         config::Envelope envelope{};                               // 平台包络（08 §2）
         memory::Store* memory = nullptr;                           // 长期记忆册（跨会话共享）
+        memory::MemoryWriter* memory_writer = nullptr;             // M2 反思单写者
+        ReflectionPolicy reflection_policy{};                      // 窗口策略
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

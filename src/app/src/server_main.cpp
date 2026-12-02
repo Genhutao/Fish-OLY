@@ -231,7 +231,7 @@ int main(const int argc, char** argv) {
                                                        gdeps.loop_count, llm_io_threads,
                                                        compute_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
-                                     gdeps.loop_count, llm_io_threads, compute_threads);
+                                     gdeps.loop_count, llm_io_threads, compute_threads, 1);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }

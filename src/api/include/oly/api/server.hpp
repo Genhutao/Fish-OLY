@@ -12,6 +12,7 @@
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
 #include "oly/memory/memory.hpp"
+#include "oly/memory/memory_writer.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
@@ -74,6 +75,8 @@ private:
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;
     memory::Store memory_;
+    // 声明在 memory_ 之后 → 析构先于 store（writer 停机 join 时 store 仍存活）。
+    memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
 };
 

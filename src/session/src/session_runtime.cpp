@@ -28,24 +28,6 @@ uint32_t q4(const float v) noexcept {   // 定点 4 位小数（attention/tau �
     return static_cast<uint32_t>(std::max(0.0f, v) * 10000.0f);
 }
 
-// 记忆折叠（确定性）：同输入同输出，只依赖消息文本与顺序。
-// 用途 = 角色挂驱动时把会话历史折成一条 Summary 入册（M1 形态的"场景记忆"）。
-// 截断按字节上限，且不切开 UTF-8 续字节（否则入册内容不是合法文本）。
-std::string fold_for_memory(const std::vector<domain::Msg>& msgs, const std::size_t cap = 512) {
-    std::string out;
-    for (const auto& m : msgs) {
-        if (m.text.empty()) continue;
-        const std::size_t add = (out.empty() ? 0 : 3) + m.text.size();   // "；" 占 3 字节
-        if (out.size() + add > cap) break;
-        if (!out.empty()) out += "；";
-        out += m.text;
-    }
-    std::size_t cut = out.size();
-    while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
-    out.resize(cut);
-    return out;
-}
-
 }   // namespace
 
 uint64_t SessionRuntime::key(const domain::SessionId id) noexcept {
@@ -78,6 +60,8 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.last_activity_ms_ = now_ms;
     rt.envelope_ = deps.envelope;
     rt.memory_ = deps.memory;
+    rt.memory_writer_ = deps.memory_writer;
+    rt.reflection_policy_ = deps.reflection_policy;
     rt.effective_ = config::finalize(config::Values{}, rt.envelope_);
 
     // seq 0 = session.created（04 §3 流开篇；prev_hash = 创世常量）
@@ -152,6 +136,8 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.shadow_span_ = deps.shadow_span;
     rt.envelope_ = deps.envelope;
     rt.memory_ = deps.memory;
+    rt.memory_writer_ = deps.memory_writer;
+    rt.reflection_policy_ = deps.reflection_policy;
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
     rt.durable_head_ = rec->durable_head;   // P23：保留窗锚点随重放复原
     rt.ticks_ = rec->ticks;
@@ -274,33 +260,81 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
     }
     drivers_.emplace_back(persona, std::move(driver));
 
-    // 记忆重建（M1 形态）：记忆是事实流的确定性派生，不单独持久化。
-    // 角色挂上驱动时把**本会话历史**折成一条 Summary 入册——装配期单线程执行，
-    // 无并发；同一段历史重复折叠得同一条指纹，submit 幂等，不会重复入册。
+    // 记忆重建（M2）：与运行期增量共用 reflect_memory 纯函数。按**消息条数**
+    // 切完整窗口 → 挂驱动折全量历史、运行期只折新增窗口，两路径逐位同构
+    // （重启重建出的册 == 重启前的册；记忆是事实流的确定性派生）。
     // 未接记忆册（测试/直连形态）时整段跳过，行为与旧实现一致。
     if (memory_ == nullptr) return;
     const auto* sess = registry_->session(id_);
-    if (sess == nullptr || sess->messages.empty()) return;
+    if (sess == nullptr) return;
 
-    memory::LongTermEntry e;
-    e.session = id_;
-    e.persona = persona;
-    const auto* pr = registry_->principal(persona);
-    e.owner = pr != nullptr ? pr->owner : persona;
-    e.kind = memory::EntryKind::Summary;
-    e.source_seqs.reserve(sess->messages.size());
-    for (const auto& m : sess->messages) e.source_seqs.push_back(m.seq);
-    e.content = fold_for_memory(sess->messages);
-    if (e.content.empty()) return;
-    e.importance = 0.3f;
-    e.observed_seq = sess->messages.back().seq;
-    e.valid = memory::TimeRange{sess->messages.front().seq, ~0ull};
-    (void)memory_->submit_candidates(std::span{&e, 1});
-    memory_->publish();   // 召回读的是发布后的不可变 View
+    // 空历史也必须建游标：否则"先挂驱动、后产生对话"的生产形态下，运行期
+    // 新消息永远进不了反思（记忆面再次永久惰性）。这是 M1 接线时埋下的坑。
+    ReflectionCursor c{persona, full_windows(sess->messages.size(), reflection_policy_), 0, {}, {}};
+    c.last_tail_count_ = sess->messages.size() - c.full * reflection_policy_.window_msgs;
+    if (!sess->messages.empty()) {
+        const auto* pr = registry_->principal(persona);
+        const auto owner = pr != nullptr ? pr->owner : persona;
+        auto batch = rebuild_reflection(sess->messages, id_, persona, owner, reflection_policy_);
+        if (memory_writer_ != nullptr) {
+            // 重建也走同一条单写者路径（不留第二套并发假设）。满 → 保留批，
+            // 由后续 maybe_reflect 重试；不阻塞装配、不丢窗口。
+            if (!batch.empty() && !memory_writer_->try_submit(batch)) c.pending = std::move(batch);
+        } else if (!batch.empty()) {
+            // 无写者：装配期同步形态（测试直连），行为与 M1 一致。
+            (void)memory_->submit_candidates(batch);
+            memory_->publish();   // 召回读的是发布后的不可变 View
+        }
+    }
+    reflection_.push_back(std::move(c));
+}
+
+void SessionRuntime::maybe_reflect() {
+    if (memory_ == nullptr || reflection_.empty() || reflection_policy_.window_msgs == 0) return;
+    const auto* sess = registry_->session(id_);
+    if (sess == nullptr) return;
+    const auto full = full_windows(sess->messages.size(), reflection_policy_);
+
+    for (auto& c : reflection_) {
+        // 上拍被写者拒绝的批先重试：游标尚未前进，它对应同一批窗口。
+        if (!c.pending.empty()) {
+            if (!memory_writer_->try_submit(c.pending)) continue;
+            c.pending.clear();
+        }
+        // 消息数不变 → 无需重折（残窗内容未变，指纹相同）。
+        if (full == c.full && sess->messages.size() ==
+                              (c.full * reflection_policy_.window_msgs +
+                               c.last_tail_count_)) {
+            continue;
+        }
+        const auto* pr = registry_->principal(c.persona);
+        const auto owner = pr != nullptr ? pr->owner : c.persona;
+        auto r = reflect_memory(sess->messages, id_, c.persona, owner,
+                                reflection_policy_, c.full, c.tail);
+        auto commit = [&] {
+            c.full = full;
+            c.tail = r.tail_id;
+            c.last_tail_count_ = sess->messages.size() - full * reflection_policy_.window_msgs;
+        };
+        if (r.entries.empty()) { commit(); continue; }
+        if (memory_writer_ == nullptr) {
+            // 同步形态：测试/直连，无写者时保持"新对话即时入册"旧语义。
+            (void)memory_->submit_candidates(r.entries);
+            memory_->publish();
+            commit();
+            continue;
+        }
+        if (!memory_writer_->try_submit(r.entries)) {
+            c.pending = std::move(r.entries);   // 满 → 保留，下拍重试
+            continue;
+        }
+        commit();
+    }
 }
 
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     std::size_t produced = 0;
+    maybe_reflect();   // 新完整窗口 → 增量入册（非阻塞投递，不占 loop 做 publish）
     open_turn(now_ms, manual_step_);
     manual_step_ = false;
     const auto* s = registry_->session(id_);

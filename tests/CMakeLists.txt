@@ -58,6 +58,7 @@ add_executable(oly_tests
     golden/test_session_recover_host.cpp
     golden/test_scoring_snapshot.cpp
     golden/test_memory_wiring.cpp
+    golden/test_reflection_runtime.cpp
     golden/test_memory_pipeline.cpp
     golden/test_memory_quality.cpp
     golden/test_shadow_prepared.cpp
