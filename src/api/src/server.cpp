@@ -1173,6 +1173,16 @@ session::Host& Server::bootstrap_host() {
         d.writer = writer_lane_.get();   // E3.1 writer 车道（store_writer=1）
         d.memory = &memory_;             // 长期记忆册（跨会话共享）
         d.memory_writer = &memory_writer_;   // M2：submit+publish 走专用单写者
+        // R2 周期快照：写盘走专用单写者（loop 侧只做值捕获）。
+        if (cfg_.snapshot_period_ms != 0) {
+            if (!snapshot_writer_) {
+                session::SnapshotWriter::Options so;
+                so.keep = cfg_.snapshot_keep;
+                snapshot_writer_ = std::make_unique<session::SnapshotWriter>(so);
+            }
+            d.snapshot_writer = snapshot_writer_.get();
+            d.snapshot_period_ms = cfg_.snapshot_period_ms;
+        }
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));
@@ -1231,6 +1241,8 @@ void Server::stop() noexcept {
     impl_->threads.clear();
     impl_->guards_.clear();
     if (host_.has_value()) host_->quiesce();
+    // R2：quiesce 拍的快照也在写者队列里——先排空再停池，确保文件已落盘。
+    if (snapshot_writer_ != nullptr) snapshot_writer_->wait_idle();
     if (session_pool_ != nullptr) session_pool_->stop();
     if (writer_lane_ != nullptr) {
         writer_lane_->wait_idle();

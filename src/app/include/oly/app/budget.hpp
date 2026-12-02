@@ -46,6 +46,7 @@ struct ThreadBudget {
             {"llm_io", llm_io_threads, "HTTP 供应商往返 IO（网关 loop 零阻塞）"},
             {"compute_pool", compute_threads, "CPU offload（召回等纯计算，满即内联回退）"},
             {"memory_writer", 1, "M2 记忆册单写者（submit+publish 不占会话 loop）"},
+            {"snapshot_writer", 1, "R2 周期快照单写者（编码+哈希+落盘不占会话 loop）"},
         };
         return b;
     }
@@ -57,7 +58,8 @@ struct ThreadBudget {
         const std::size_t session_loop_threads, const std::size_t identity_threads,
         const std::size_t log_writer_threads, const std::size_t store_writer_threads,
         const std::size_t gateway_threads = 0, const std::size_t llm_io_threads = 0,
-        const std::size_t compute_threads = 0, const std::size_t memory_writer_threads = 1) const {
+        const std::size_t compute_threads = 0, const std::size_t memory_writer_threads = 1,
+        const std::size_t snapshot_writer_threads = 1) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
@@ -65,6 +67,7 @@ struct ThreadBudget {
             {"store_writer", store_writer_threads}, {"gateway_loop", gateway_threads},
             {"llm_io", llm_io_threads}, {"compute_pool", compute_threads},
             {"memory_writer", memory_writer_threads},
+            {"snapshot_writer", snapshot_writer_threads},
         };
         std::vector<Row> mismatch;
         for (const auto& r : rows) {

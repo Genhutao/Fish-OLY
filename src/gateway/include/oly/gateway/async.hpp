@@ -6,7 +6,9 @@
 #pragma once
 
 #include "oly/gateway/gateway.hpp"
+#include "oly/log/log.hpp"
 
+#include <atomic>
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -77,6 +79,7 @@ public:
 
         ErrorCode ec;
         T value{};
+        const auto t0 = std::chrono::steady_clock::now();   // R8 埋点：等待耗时归因
         try {
             // channel<void(ErrorCode,T)> + redirect_error：第一个参数（ErrorCode）
             // 被重定向到 ec，use_awaitable 的返回值即 T（真正的 reply 值）。
@@ -85,15 +88,26 @@ public:
         } catch (const boost::system::system_error&) {
             // cancellation_slot 触发：asio 抛 operation_aborted；转为错误返回
             if (timer) timer->cancel();
+            note_wait(t0, timeout, "aborted");
             co_return std::make_pair(ErrorCode(boost::asio::error::operation_aborted), T{});
         }
         // 应答/取消已收口：撤销 deadline，别让它继续持有 loop 的工作。
         if (timer) timer->cancel();
+        note_wait(t0, timeout, *expired ? "timed_out" : "done");
         if (*expired) {
             co_return std::make_pair(ErrorCode(boost::asio::error::timed_out), T{});
         }
         if (ec) co_return std::make_pair(ec, T{});
         co_return std::make_pair(ErrorCode{}, std::move(value));
+    }
+
+    // R8 埋点：一次异步往返等多久。此前 `[gateway-async]` 偶发"5s 才返回"只有
+    // 体感没有证据——不知道是网关 loop 被占、caller loop 饿死，还是 deadline 没生效。
+    // 超过 kSlowTripMs 记一条 WARN（含 timeout 配置与收口原因），把猜测变成可查的日志；
+    // 计数器供诊断读面/后续断言使用。埋点只在慢路径写日志，正常路径零额外开销。
+    static constexpr std::int64_t kSlowTripMs = 1000;
+    static std::uint64_t slow_trips() noexcept {
+        return slow_trips_.load(std::memory_order_relaxed);
     }
 
     // 异步受理：返回 (ec, ref)；ref==0 表示网关拒绝（同同步语义）
@@ -147,6 +161,21 @@ public:
             timeout);
         co_return r;
     }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    static void note_wait(const Clock::time_point t0, const std::chrono::milliseconds timeout,
+                          const char* how) {
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        if (ms < kSlowTripMs) return;
+        slow_trips_.fetch_add(1, std::memory_order_relaxed);
+        OLY_LOG_WARN(gateway, "gw async trip slow ms={} timeout_ms={} how={}", ms,
+                     static_cast<long long>(timeout.count()), how);
+    }
+
+    inline static std::atomic<std::uint64_t> slow_trips_{0};
 };
 
 }   // namespace oly::gateway

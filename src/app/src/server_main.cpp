@@ -71,6 +71,10 @@ int main(const int argc, char** argv) {
     // 真正"运行期热调"需要运营下发通道 → 走 apply_compiled（R4）。
     cfg.gw_max_inflight = size_from_env("OLY_GW_MAX_INFLIGHT", 256, 1, 1u << 20);
     cfg.gw_max_switch = static_cast<uint32_t>(size_from_env("OLY_GW_MAX_SWITCH", 2, 0, 64));
+    // R2 周期快照（0 = 关闭，只留停机快照）；keep = 每会话保留份数
+    cfg.snapshot_period_ms =
+        static_cast<uint32_t>(size_from_env("OLY_SNAPSHOT_MS", 30000, 0, 86400000));
+    cfg.snapshot_keep = size_from_env("OLY_SNAPSHOT_KEEP", 3, 1, 64);
 
     // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
@@ -239,7 +243,8 @@ int main(const int argc, char** argv) {
                                                        gdeps.loop_count, llm_io_threads,
                                                        compute_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
-                                     gdeps.loop_count, llm_io_threads, compute_threads, 1);
+                                     gdeps.loop_count, llm_io_threads, compute_threads, 1,
+                                     cfg.snapshot_period_ms != 0 ? 1 : 0);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }

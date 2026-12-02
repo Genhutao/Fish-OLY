@@ -17,6 +17,7 @@
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
+#include "oly/session/snapshot_writer.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -44,6 +45,10 @@ struct ServerConfig {
     // 在途上限无界 = 队列搬进内存；重试/换号是放大故障的手段，必须封顶。
     std::size_t gw_max_inflight = 256;
     uint32_t gw_max_switch = 2;
+    // R2 周期快照：period = 0 关闭（只留停机快照）。keep = 每会话保留份数
+    // （最新一份损坏时仍可回退，同时避免磁盘随拍数单调增长）。
+    uint32_t snapshot_period_ms = 30000;
+    std::size_t snapshot_keep = 3;
 };
 
 class Server {
@@ -84,6 +89,9 @@ private:
     domain::DomainRegistry registry_;
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;
+    // R2 周期快照写者：声明在 host_ 之后 → 析构先于 host_（分片析构不再触达它）。
+    // 停机序里 Server::stop 会先 wait_idle 排空队列（含 quiesce 拍的那批）。
+    std::unique_ptr<session::SnapshotWriter> snapshot_writer_;
     memory::Store memory_;
     // 声明先于 writer：析构逆序保证 writer 先 join，索引后消亡。
     std::atomic<std::shared_ptr<const relation::RelationIndex>> relation_index_{

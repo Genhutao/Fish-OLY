@@ -82,6 +82,16 @@ boost::asio::awaitable<void> deadline_trip(boost::asio::any_io_executor gw_ex, G
     done_p->set_value(ec ? ec.value() : 0);
 }
 
+boost::asio::awaitable<void> slow_trip(boost::asio::any_io_executor gw_ex, Gateway& gw,
+                                      std::shared_ptr<std::promise<void>> done_p) {
+    CompletionRequest req;
+    req.prompt = "慢往返";
+    auto [ec, ref] = co_await GatewayAsync::async_submit(gw_ex, gw, std::move(req), 0);
+    REQUIRE_FALSE(ec);
+    REQUIRE(ref != 0);
+    done_p->set_value();
+}
+
 }   // namespace
 
 TEST_CASE("异步网关：submit/pump awaitable 往返（网关 loop 执行）", "[gateway][async]") {
@@ -189,4 +199,37 @@ TEST_CASE("A-EX：网关 loop 卡住时 async_submit 靠 deadline 超时返回",
     gw_guard.reset();
     caller_thread.join();
     gw_thread.join();
+}
+
+// R8 埋点自检：慢往返必须**可观测**（计数 + WARN 归因）。
+// 防的是"偶发 5s 只有体感没有证据"：网关 loop 被占满时，无 deadline 的调用会
+// 一直等到占位结束——这条用例让等待必然超过 kSlowTripMs，断言计数确实增长。
+TEST_CASE("R8 埋点：慢往返计数并给出归因", "[gateway-async][aex][slow]") {
+    const auto before = GatewayAsync::slow_trips();
+
+    boost::asio::io_context gw_ctx, caller_ctx;
+    FakeProvider prov;
+    gateway::Gateway gw(prov);
+    const auto gw_ex = gw_ctx.get_executor();
+
+    // 占住网关 loop 1.2s（> kSlowTripMs=1000）；调用方无 deadline → 必然等满
+    boost::asio::post(gw_ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(1200)); });
+
+    auto done_p = std::make_shared<std::promise<void>>();
+    auto done_f = done_p->get_future();
+    boost::asio::co_spawn(caller_ctx, slow_trip(gw_ex, gw, done_p), boost::asio::detached);
+
+    auto gw_guard = boost::asio::make_work_guard(gw_ctx);
+    auto caller_guard = boost::asio::make_work_guard(caller_ctx);
+    std::thread gw_thread([&] { gw_ctx.run(); });
+    std::thread caller_thread([&] { caller_ctx.run(); });
+
+    REQUIRE(done_f.wait_for(std::chrono::seconds(6)) == std::future_status::ready);
+
+    caller_guard.reset();
+    gw_guard.reset();
+    caller_thread.join();
+    gw_thread.join();
+
+    REQUIRE(GatewayAsync::slow_trips() > before);   // 埋点确实记到了这次慢往返
 }

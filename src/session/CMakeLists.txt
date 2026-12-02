@@ -13,4 +13,5 @@ target_sources(oly_session PRIVATE
     src/prompt_board.cpp
     src/deliberation.cpp
     src/snapshot.cpp
+    src/snapshot_writer.cpp
     src/replay.cpp)

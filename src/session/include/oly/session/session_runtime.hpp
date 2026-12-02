@@ -18,6 +18,7 @@
 #include "oly/memory/memory.hpp"
 #include "oly/memory/memory_writer.hpp"
 #include "oly/session/autonomy.hpp"
+#include "oly/session/snapshot.hpp"
 #include "oly/session/memory_reflection.hpp"
 #include "oly/tool/tool_executor.hpp"
 #include "oly/session/canon.hpp"
@@ -265,8 +266,16 @@ private:
 public:
 
     // 拍快照（05 §5）：投影 → 快照文件，返回内容哈希锚。
-    // M0 同步拍；M1 换后台协程周期/定量拍，接口不变。
     Result<ContentId> snapshot_now() const;
+
+    // R2 周期快照的 loop 侧半边：只捕获投影值副本（O(N) memcpy，无哈希无 IO），
+    // 编码/落盘交给 SnapshotWriter 的专用单写者。分片按预算轮转调用本方法，
+    // 使单拍成本与会话数无关（docs/18 §5.7 R2）。
+    SnapshotData capture_snapshot() const;
+    // 自上次拍快照以来是否有新提交（无进展不重复写，避免空转盘）。
+    bool snapshot_pending() const noexcept { return committed_seq_ > snapshot_mark_; }
+    void mark_snapshot(const uint64_t seq) noexcept { snapshot_mark_ = seq; }
+    const std::filesystem::path& snapshot_dir() const noexcept { return snap_dir_; }
 
     // ── P23 完整层：shadow 保留窗（explain / 审计读面）─────────────────
     // 窗口 = [durable 前沿 − span, ∞)；窗口内的 shadow 观测面正常返回，
@@ -386,6 +395,7 @@ private:
     std::optional<Command> retry_cmd_;             // rollback 静默重试（B8：在途清零前不读链）
     uint64_t perceived_seq_ = 0;                // 上一拍感知游标（新到消息的分界）
     std::filesystem::path snap_dir_;
+    uint64_t snapshot_mark_ = 0;   // 上次投递周期快照时的提交位点（无进展则跳过）
     IdentitySource identity_src_;   // 身份快照源（F3：准入时按需读取，非一次性副本）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
     std::function<ContentId()> artifact_hash_src_;   // P22：制品集哈希源（空 = 未接）

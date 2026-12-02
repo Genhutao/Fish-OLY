@@ -11,6 +11,7 @@
 #include "oly/exec/tick_wheel.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/session_runtime.hpp"
+#include "oly/session/snapshot_writer.hpp"
 
 #include <boost/asio/experimental/channel.hpp>
 #include <boost/asio/io_context.hpp>
@@ -84,6 +85,10 @@ public:
         ReflectionPolicy reflection_policy{};
         tool::ToolExecutor* tool_executor = nullptr;
         std::shared_ptr<sandbox::Backend> tool_backend;
+        // R2 周期快照：写盘走 Host/Server 持有的专用单写者（空 = 周期快照关闭，
+        // 仅保留停机快照）。period = 0 同样关闭——测试与直连形态保持旧行为。
+        SnapshotWriter* snapshot_writer = nullptr;
+        uint32_t snapshot_period_ms = 0;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -134,6 +139,10 @@ private:
 
     void pump_inbox();
 
+    // R2 周期快照扫描：每 period 起一轮，逐拍按预算轮转（单拍成本与会话数无关）。
+    // 只在 loop 线程调用（读投影 + 读 committed 位点）。
+    void sweep_snapshots(uint64_t now_ms);
+
     boost::asio::io_context& io_;
     exec::TickWheel wheel_;
     domain::DomainRegistry* registry_;
@@ -150,6 +159,11 @@ private:
     ReflectionPolicy reflection_policy_{};
     tool::ToolExecutor* tool_executor_ = nullptr;
     std::shared_ptr<sandbox::Backend> tool_backend_;
+    SnapshotWriter* snapshot_writer_ = nullptr;   // R2：周期快照写盘（空 = 关闭）
+    uint32_t snapshot_period_ms_ = 0;             // 0 = 关闭周期快照
+    uint64_t next_snapshot_ms_ = 0;               // 下一轮扫描起点（拍域）
+    std::vector<uint64_t> snapshot_ring_;         // 本轮轮转序（会话键，升序=确定性）
+    std::size_t snapshot_cursor_ = 0;
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
     std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
@@ -185,6 +199,8 @@ public:
         ReflectionPolicy reflection_policy{};                      // 窗口策略
         tool::ToolExecutor* tool_executor = nullptr;               // P15/P17 执行器
         std::shared_ptr<sandbox::Backend> tool_backend;            // 沙箱后端
+        SnapshotWriter* snapshot_writer = nullptr;                 // R2 周期快照单写者
+        uint32_t snapshot_period_ms = 0;                           // 0 = 关闭周期快照
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

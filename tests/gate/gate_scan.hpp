@@ -110,6 +110,16 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/memory/src/memory_writer.cpp", "std::thread", "记忆册单写者启动"},
         {"src/memory/src/memory_writer.cpp", "std::lock_guard", "记忆册队列守卫"},
         {"src/memory/src/memory_writer.cpp", "std::unique_lock", "记忆册写者等待"},
+        // R2 周期快照单写者（预算表 snapshot_writer=1）：编码/SHA-256/落盘/保留策略
+        // 全部挪出会话 loop（loop 只做值捕获）；有界队列丢最旧、绝不回压 loop。
+        {"src/session/include/oly/session/snapshot_writer.hpp", "std::mutex", "快照写者队列守卫"},
+        {"src/session/include/oly/session/snapshot_writer.hpp", "std::condition_variable", "快照写者唤醒/排空"},
+        {"src/session/include/oly/session/snapshot_writer.hpp", "std::thread", "快照单写者（预算表 snapshot_writer）"},
+        {"src/session/include/oly/session/snapshot_writer.hpp", "std::lock_guard", "快照队列守卫"},
+        {"src/session/include/oly/session/snapshot_writer.hpp", "std::unique_lock", "快照写者等待"},
+        {"src/session/src/snapshot_writer.cpp", "std::thread", "快照单写者启动"},
+        {"src/session/src/snapshot_writer.cpp", "std::lock_guard", "快照队列守卫"},
+        {"src/session/src/snapshot_writer.cpp", "std::unique_lock", "快照写者等待"},
         // P02 seam（仅取 std::thread::id 做 owner loop 身份判定，绝不自起线程）
         {"src/seam/include/oly/seam/seam.hpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
         {"src/seam/src/seam.cpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},

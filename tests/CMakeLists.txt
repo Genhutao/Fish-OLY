@@ -12,6 +12,7 @@ add_executable(oly_tests
     unit/test_writer_pool.cpp
     unit/test_log_foundation.cpp
     unit/test_writer_lane.cpp
+    unit/test_snapshot_writer.cpp
     unit/test_tool_executor.cpp
     unit/test_gateway_async.cpp
     unit/test_gateway_async_roundtrip.cpp
@@ -56,6 +57,7 @@ add_executable(oly_tests
     golden/test_tool_execution.cpp
     golden/test_compact_surface.cpp
     golden/test_snapshot_replay.cpp
+    golden/test_snapshot_periodic.cpp
     golden/test_deliberation_e2e.cpp
     golden/test_autonomy_assembly.cpp
     golden/test_session_recover_host.cpp

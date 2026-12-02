@@ -1576,8 +1576,7 @@ SessionRuntime::ShadowRead SessionRuntime::read_window(const uint64_t from_seq,
     return out;
 }
 
-Result<ContentId> SessionRuntime::snapshot_now() const {
-    if (snap_dir_.empty()) return unexpected(err("session:snapshot-off", "snapshot dir not set"));
+SnapshotData SessionRuntime::capture_snapshot() const {
     SnapshotData s;
     s.seq = committed_seq();
     s.ticks = ticks_;
@@ -1600,7 +1599,12 @@ Result<ContentId> SessionRuntime::snapshot_now() const {
     }
     std::sort(s.scoring.begin(), s.scoring.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
-    return write_snapshot(snap_dir_, s);
+    return s;
+}
+
+Result<ContentId> SessionRuntime::snapshot_now() const {
+    if (snap_dir_.empty()) return unexpected(err("session:snapshot-off", "snapshot dir not set"));
+    return write_snapshot(snap_dir_, capture_snapshot());
 }
 
 const AutonomyDriver* SessionRuntime::autonomy_driver_of(

@@ -54,6 +54,8 @@ Shard::Shard(const Deps deps, Channel&& ch)
       reflection_policy_(deps.reflection_policy),
       tool_executor_(deps.tool_executor),
       tool_backend_(deps.tool_backend),
+      snapshot_writer_(deps.snapshot_writer),
+      snapshot_period_ms_(deps.snapshot_period_ms),
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)) {}
 
@@ -194,11 +196,51 @@ void Shard::on_beat(const uint64_t now_ms) {
     beat_ms_.push(ms);
     OLY_LOG_TRACE(session, "session beat ms={:.3f} due={} sessions={}", ms,
                   due_seen_.load(std::memory_order_relaxed), sessions_.size());
+    sweep_snapshots(now_ms);
     if (++beats_ % kBeatReportEvery == 0) {   // 周期 p99 汇报（E1.3：有界环数据源）
         OLY_LOG_DEBUG_RATE(41, 1, session,
                            "session beat_p99 ms={:.3f} p50={:.3f} n={} sessions={}",
                            beat_ms_.percentile(0.99), beat_ms_.percentile(0.50),
                            beat_ms_.size(), sessions_.size());
+    }
+}
+
+// R2 周期快照：每 period 起一轮扫描，逐拍只提交 kSnapshotsPerSweep 份。
+// 为什么按拍轮转而不是"所有会话一起拍"：捕获是 O(该会话投影) 的 memcpy，若同一拍
+// 对全部会话做，单拍耗时就随会话数线性上升（正是 1k→100k 曲线要平坦的那个量）。
+// 轮转把成本摊平：单拍上界 = 预算 × 单个会话投影，与会话总数无关。
+void Shard::sweep_snapshots(const uint64_t now_ms) {
+    constexpr std::size_t kSnapshotsPerSweep = 1;
+    if (snapshot_writer_ == nullptr || snapshot_period_ms_ == 0) return;
+
+    if (snapshot_cursor_ >= snapshot_ring_.size()) {
+        if (now_ms < next_snapshot_ms_) return;
+        // 新起一轮：键集排序后轮转（确定性序，重启/任意拍点得到的扫描序一致）
+        snapshot_ring_.clear();
+        snapshot_ring_.reserve(sessions_.size());
+        for (const auto& [k, rt] : sessions_) snapshot_ring_.push_back(k);
+        std::sort(snapshot_ring_.begin(), snapshot_ring_.end());
+        snapshot_cursor_ = 0;
+        next_snapshot_ms_ = now_ms + snapshot_period_ms_;
+        if (snapshot_ring_.empty()) return;
+    }
+
+    std::size_t budget = kSnapshotsPerSweep;
+    while (budget-- > 0 && snapshot_cursor_ < snapshot_ring_.size()) {
+        const auto k = snapshot_ring_[snapshot_cursor_++];
+        const auto it = sessions_.find(k);
+        if (it == sessions_.end()) continue;
+        auto* rt = it->second.get();
+        if (!rt->snapshot_pending()) continue;   // 无新提交：不写空快照（省盘省 IO）
+        auto data = rt->capture_snapshot();       // 值副本，无哈希无 IO
+        const auto seq = data.seq;
+        if (!snapshot_writer_->try_post(rt->snapshot_dir(), std::move(data))) {
+            // 队列满（写者跟不上）：不推进位点，本轮停手，下一轮重试。
+            // 快照是加速器 —— 这里绝不等待、绝不回压会话 loop。
+            --snapshot_cursor_;
+            break;
+        }
+        rt->mark_snapshot(seq);
     }
 }
 
@@ -249,7 +291,8 @@ Result<Host> Host::create(const Deps deps) {
         Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
                       deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
-                      deps.tool_executor, deps.tool_backend};
+                      deps.tool_executor, deps.tool_backend, deps.snapshot_writer,
+                      deps.snapshot_period_ms};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

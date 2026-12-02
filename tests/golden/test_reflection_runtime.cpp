@@ -164,7 +164,9 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
     hd.reflection_policy = rp;
     auto host = session::Host::create(hd);
     REQUIRE(host.has_value());
-    REQUIRE(host->create_session(sid, 0).has_value());
+    auto created = host->create_session(sid, 0);
+    REQUIRE(created.has_value());
+    auto* rt = *created;
 
     gateway::FakeProvider prov({"【千鹤】嗯。"});
     gateway::Gateway gw(prov);
@@ -174,8 +176,11 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
         pid_of(kAlice), gw, std::vector<std::string>{"……"}, cfg);
     const bool attached = host->attach_autonomy(sid, pid_of(kAlice), std::move(drv));
     REQUIRE(attached);
-    host->start();
 
+    // 单写者纪律：SessionRuntime 归 loop 独占。本用例**不启动拍泵**，改在测试线程
+    // 上直接驱动拍（自管模式）。此前既 start() 又手动 on_tick，等于两个线程同时
+    // 驱动同一运行时——那是数据竞争，实测偶发 SIGSEGV。
+    uint64_t now = 0;
     auto emit = [&](std::string text, uint64_t n) {
         char buf[32];
         // ULID 固定 26 字符 Crockford Base32：24 字符前缀 + 2 位序号。
@@ -186,27 +191,29 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
         c.actor = pid_of(kRoot);
         c.action = session::CmdAction::SendMessage;
         c.text = std::move(text);
-        REQUIRE(host->post(sid, c));
+        REQUIRE(rt->enqueue(std::move(c)) == session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+    };
+    auto tick = [&](const uint64_t step) {
+        now += step;
+        (void)rt->advance_clock(now);   // 轮式到期 → on_tick → maybe_reflect
+        (void)rt->drain(64);
     };
 
     // 第一个完整窗口 → 增量入册（写者线程发布，召回无锁读立即可见）。
-    // 显式驱动拍：拍泵 now_ms 是「相对泵启动」域，与 create_session(0) 传参
-    // 在本夹具里未对齐；生产由轮式调度自动触发，这里只验证反思机制本身。
     emit("青石上落了一片桂叶。", 1);
     emit("她说今晚不必点灯。", 2);
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));   // 等 drain 把消息落进投影
-    host->session(sid)->on_tick(1000);
+    tick(50);
     REQUIRE(wait_recall(store, "桂叶"));
     REQUIRE(writer.published() >= 1);
 
     // 第二个完整窗口 → 新消息同样入册，旧窗口仍在（不同时段场景互不取代）
     emit("夜风起了。", 3);
     emit("远处的钟响了一声。", 4);
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    host->session(sid)->on_tick(1100);
+    tick(50);
     REQUIRE(wait_recall(store, "夜风"));
 
-    host->stop();
+    (void)rt->quiesce();   // 单线程收尾：滞留事实直写（池未启动，不走 Host::quiesce）
     writer.wait_idle();
     REQUIRE(store.candidate_count() >= 2);
 }
