@@ -1,5 +1,7 @@
 #include "oly/tool/tool_executor.hpp"
 
+#include "oly/log/log.hpp"
+
 #include <utility>
 
 namespace oly::tool {
@@ -28,7 +30,14 @@ ExecOutcome ToolExecutor::run(const ToolCall& call, const std::string_view sessi
     // ① sandbox 强制点在前：fail-closed，绝不先执行后判。
     sandbox::Decision decision = gate_.check(
         sandbox::Request{std::string(session_id), call.name}, backend, now_ms);
-    if (!decision.allowed) return {false, {}, std::move(decision.code)};
+    if (!decision.allowed) {
+        // 归因展开到"为什么被拒"（enforcement/source 是拒绝语义的一部分，
+        // 只看 code 分不清"策略不允许"与"后端不可用"）。
+        OLY_LOG_DEBUG(tool, "tool deny name={} code={} enforcement={} source={}", call.name,
+                      decision.code, sandbox::enforcement_name(decision.enforcement),
+                      sandbox::policy_source_name(decision.source));
+        return {false, {}, std::move(decision.code)};
+    }
 
     // ② 精确名字+版本查找（声明的版本随调用，避免工具升级后跑旧实现）。
     //    args 只做存在性校验：规范化 JSON 由闸产出，具体 schema 归实现方。

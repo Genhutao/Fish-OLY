@@ -67,6 +67,10 @@ int main(const int argc, char** argv) {
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
+    // 网关上限（R3）：部署期定容。此前恒传 Caps{} 默认值，部署侧无法调。
+    // 真正"运行期热调"需要运营下发通道 → 走 apply_compiled（R4）。
+    cfg.gw_max_inflight = size_from_env("OLY_GW_MAX_INFLIGHT", 256, 1, 1u << 20);
+    cfg.gw_max_switch = static_cast<uint32_t>(size_from_env("OLY_GW_MAX_SWITCH", 2, 0, 64));
 
     // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
@@ -116,7 +120,10 @@ int main(const int argc, char** argv) {
     // 网关域（07 §1）：模型流量唯一入口，独立 loop 池 + 每 loop 一个 Gateway 实例。
     gateway::Domain::Deps gdeps;
     gdeps.loop_count = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
-    auto domain_r = gateway::Domain::create(*provider, gateway::Gateway::Caps{}, gdeps);
+    gateway::Gateway::Caps gw_caps;
+    gw_caps.max_inflight = cfg.gw_max_inflight;
+    gw_caps.max_switch = cfg.gw_max_switch;
+    auto domain_r = gateway::Domain::create(*provider, gw_caps, gdeps);
     if (!domain_r.has_value()) {
         std::fprintf(stderr, "gateway domain create failed: %s\n",
                      domain_r.error().message.c_str());

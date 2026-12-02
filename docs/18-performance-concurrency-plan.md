@@ -394,15 +394,15 @@ M1 的边界是"只在挂驱动时折一次"——之后所有新对话都不入
 
 | # | 项 | 类型 | 触发条件 / 判据 | 形态 |
 |---|---|---|---|---|
-| R1 | 记忆册有效视图（publish 只索引未被永久取代的条目） | 性能（自引入） | **无条件**——残窗使册随消息线性增长，publish 成本单调上升 | 见 §5.9 |
+| ~~R1~~ | ~~记忆册有效视图~~ | 性能（自引入） | **✅ 已完成（§5.9）** | publish 成本 ∝ 有效数 |
 | R2 | 周期快照（停机外定期快照，写盘走后台） | 功能（崩溃恢复） | 长会话重放 > 200ms 实测（当前 ~0.5ms/千条，未到） | 值拷贝快照数据 + 后台单写者 |
-| R3 | Gateway `Caps` 装配（`config::Values` → 网关上限） | 配置功能 | 运营需要热调 `kMaxInflight`/`kMaxSwitch` | 装配期注入 `CompiledConfig` |
+| ~~R3~~ | ~~Gateway `Caps` 装配~~ | 配置功能 | **✅ 已完成**：`ServerConfig::gw_max_*` + `OLY_GW_MAX_*` 环境变量 → `Domain::create`；运行期热调仍待 R4 | 部署期定容 |
 | R4 | 运营下发通道（`Envelope` 从进程流/blob 注入） | 配置功能 | 多租户部署（当前 env 单份） | 启动期读 blob → `Host::Deps` |
 | R5 | 身份多片 + 会话迁移 | 架构 | **实测分片偏斜**且迁移收益 > 冻结成本；当前世界 <1k 主体 | 结构性改造（Shard 持注册表引用） |
 | R6 | 角色一致性可测（真实 bad case 建集） | 质量 | 有真实 bad case（不造偏袒词法集） | 记录而非阻断（P1 投影） |
 | R7 | C3 KV 前缀稳定 / C4 摘要事实覆盖 | 质量 | 接真实 LLM 后（当前 FakeProvider 无 KV cache） | 装配契约 + 语义校验 |
 | R8 | `[gateway-async]` 高负载偶发 5s | 稳定性 | 复现 ≥1/1000（当前偶发，单独跑不复现） | 先加计时埋点定位 |
-| R9 | 零调用 `*_name()` 收尾 | 收尾 | 无条件（低优先） | 接诊断日志或删除 |
+| R9 | 零调用 `*_name()` 收尾 | 收尾 | **部分完成**：`drop_reason_name` / `enforcement_name` / `policy_source_name` 已接工具拒绝与丢弃日志；`kind_name`/`state_name`/`reload_error_name`（artifact）、`time_type_name`/`task_kind_name`（schedule）、`hook_kind_name`（seam）属**未接线模块的 API**，随 R2/R5 接线启用——删了会让这些模块的诊断面残缺 | 接日志或保留（注明） |
 | R10 | 记忆册落盘（当前重启全量重建） | 功能 | 重建耗时 > 启动预算（同 R2 门槛） | 候选册快照 + 覆盖层 |
 
 **执行顺序**：R1（本批）→ R2/R3 → R4 → R8（取证优先）→ R5/R6/R7（条件触发）

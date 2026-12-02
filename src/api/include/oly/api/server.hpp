@@ -40,6 +40,10 @@ struct ServerConfig {
     // → 会话拍间重试；coalesce_ms 是聚合窗（挂起时长上界构成项）。
     std::size_t writer_capacity = 128;
     uint32_t writer_coalesce_ms = 2;
+    // 网关上限（R3：此前 server_main 恒传 Caps{} 默认值，部署期无法定容）。
+    // 在途上限无界 = 队列搬进内存；重试/换号是放大故障的手段，必须封顶。
+    std::size_t gw_max_inflight = 256;
+    uint32_t gw_max_switch = 2;
 };
 
 class Server {

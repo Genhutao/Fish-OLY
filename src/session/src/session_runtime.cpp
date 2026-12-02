@@ -463,6 +463,10 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
         // accepted = ToolInvoke 命令走 NextStep（工具结果回填本步收尾消费）。
         for (std::size_t i = 0; i < oc.tool_dropped.size(); ++i) {
             const auto& dr = oc.tool_dropped[i];
+            // 事件载荷只用稳定数值（回放兼容）；人读归因走日志（丢弃原因枚举转字符串，
+            // 否则运维只能看到裸数字）。
+            OLY_LOG_DEBUG(session, "tool drop name={} reason={} sid={}", dr.call.name,
+                          tool::drop_reason_name(dr.reason), id_.str());
             codec::Encoder p;
             p.ulid(persona.bytes());
             p.text(dr.call.name);
