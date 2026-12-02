@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -30,6 +31,11 @@ public:
     struct Options {
         std::size_t capacity = 256;   // 在途批上界（背压面）
     };
+
+    // 发布后钩子（writer 线程调用，回调只读 View）：派生索引（关系路倒排）随
+    // View 换手重建并原子发布。空 = 不重建。回调不得做阻塞 IO。
+    using OnPublish = std::function<void(const View&)>;
+    void set_on_publish(OnPublish cb) { on_publish_ = std::move(cb); }
 
     explicit MemoryWriter(Store& store, Options opt = {});
     ~MemoryWriter();
@@ -65,6 +71,7 @@ private:
     std::atomic<std::uint64_t> published_{0};
     std::atomic<std::uint64_t> accepted_{0};
     std::atomic<std::uint64_t> overflows_{0};
+    OnPublish on_publish_;   // 装配期设置，运行期只读（writer 线程）
 };
 
 }   // namespace oly::memory

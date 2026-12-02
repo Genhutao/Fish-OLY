@@ -9,6 +9,7 @@
 #include <oly/gateway/gateway.hpp>
 #include <oly/memory/memory.hpp>
 #include <oly/memory/memory_writer.hpp>
+#include <oly/relation/relation.hpp>
 #include <oly/session/deliberation.hpp>
 #include <oly/session/memory_reflection.hpp>
 #include <oly/session/shard.hpp>
@@ -208,6 +209,48 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
     host->stop();
     writer.wait_idle();
     REQUIRE(store.candidate_count() >= 2);
+}
+
+TEST_CASE("关系路：命名提及抽取为 Fact，倒排可重建并召回", "[golden][memory][relation][reflection]") {
+    const auto sid = sid_of(kSess);
+    const auto root = pid_of(kRoot), persona = pid_of(kAlice);
+    std::vector<domain::Msg> msgs;
+    add_msg(msgs, 1, "苍月千鹤今天到过庭院。");
+    add_msg(msgs, 2, "她说起桂叶落了一地。");
+
+    const session::RelationName names[]{{root, root.str()}, {persona, "苍月千鹤"}};
+    const auto facts = session::extract_relation_facts(msgs, sid, root, persona, names);
+    REQUIRE(facts.size() == 1);   // 仅第 1 条消息点名；第 2 条的"她"不是名字
+    REQUIRE(facts.front().kind == memory::EntryKind::Fact);
+    REQUIRE(facts.front().content == root.str() + "|mentions|苍月千鹤");
+    REQUIRE(facts.front().source_seqs == std::vector<uint64_t>{1});
+    REQUIRE(facts.front().observed_seq == 1);
+
+    // 确定性：同输入两次抽取逐位相同。
+    const auto again = session::extract_relation_facts(msgs, sid, root, persona, names);
+    REQUIRE(again.size() == facts.size());
+    REQUIRE(same_entry(again.front(), facts.front()));
+
+    // 入册 → 发布 → 关系倒排重建（N2：删库重建逐位一致）。
+    memory::Store store;
+    REQUIRE(store.submit_candidates(facts) == 1);
+    store.publish();
+    const auto view = store.view();
+    REQUIRE(view != nullptr);
+    relation::RelationIndex idx, idx2;
+    idx.rebuild(*view);
+    idx2.rebuild(*view);
+    REQUIRE(idx.entity_count() == idx2.entity_count());
+    REQUIRE(idx.total_postings() == idx2.total_postings());
+    REQUIRE(idx.total_postings() >= 2);   // subject 与 object 双侧入倒排
+
+    // 关系路提案：查询命中实体 → 该 Fact 可越过相关性闸入册，propagator 与标签同构。
+    std::vector<memory::Recalled> hits;
+    const auto proposer = idx.proposer();
+    const domain::PrincipalId rooms[]{root};
+    view->recall(persona, rooms, "苍月千鹤", 100, 8, hits, &proposer);
+    REQUIRE_FALSE(hits.empty());
+    REQUIRE(hits.front().content == facts.front().content);
 }
 
 TEST_CASE("写者：满即拒保留原批，不阻塞调用方", "[golden][memory][reflection][backpressure]") {

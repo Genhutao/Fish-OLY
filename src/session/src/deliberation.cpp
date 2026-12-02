@@ -170,6 +170,7 @@ std::optional<DeliberationDriver::RecallInputs> DeliberationDriver::recall_input
 
     RecallInputs in;
     in.view = std::move(view);
+    if (face.relation_source) in.relation = face.relation_source();
     in.persona = persona_;
     in.members = std::move(members);
     // query 取最后一个新消息；无新消息则取窗尾（与内联路径逐字一致）
@@ -183,7 +184,14 @@ std::optional<DeliberationDriver::RecallInputs> DeliberationDriver::recall_input
 std::vector<memory::Recalled> DeliberationDriver::run_recall(const RecallInputs& in) {
     std::vector<memory::Recalled> hits;
     if (in.view == nullptr) return hits;
-    in.view->recall(in.persona, in.members, in.query, in.at_seq, in.limit, hits);
+    if (in.relation != nullptr) {
+        // 关系路提案只豁免相关性闸（与标签同构的零重合保底），不改五信号融合。
+        // proposer 捕获 index 的 this——shared_ptr 在 RecallInputs 里活过整次召回。
+        const auto proposer = in.relation->proposer();
+        in.view->recall(in.persona, in.members, in.query, in.at_seq, in.limit, hits, &proposer);
+    } else {
+        in.view->recall(in.persona, in.members, in.query, in.at_seq, in.limit, hits);
+    }
     return hits;
 }
 

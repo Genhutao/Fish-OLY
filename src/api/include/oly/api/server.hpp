@@ -13,10 +13,12 @@
 #include "oly/exec/loop_pool.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/memory/memory_writer.hpp"
+#include "oly/relation/relation.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -52,6 +54,10 @@ public:
     identity::Shard& identity_shard() noexcept { return *identity_; }
     // 长期记忆册（跨会话共享；记忆是事实流的确定性派生，不单独持久化）
     memory::Store& memory() noexcept { return memory_; }
+    // 关系路派生索引快照（随 View 换手在写者线程重建；无锁读）。
+    std::shared_ptr<const relation::RelationIndex> relation() const noexcept {
+        return relation_index_.load(std::memory_order_acquire);
+    }
     session::Host& bootstrap_host();   // 装配多 loop 会话宿主（幂等）
     void allow(domain::SessionId sid, domain::PrincipalId who);   // 订阅 ACL 登记
 
@@ -75,6 +81,9 @@ private:
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;
     memory::Store memory_;
+    // 声明先于 writer：析构逆序保证 writer 先 join，索引后消亡。
+    std::atomic<std::shared_ptr<const relation::RelationIndex>> relation_index_{
+        std::make_shared<const relation::RelationIndex>()};
     // 声明在 memory_ 之后 → 析构先于 store（writer 停机 join 时 store 仍存活）。
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;

@@ -121,4 +121,48 @@ std::vector<memory::LongTermEntry> rebuild_reflection(const std::vector<domain::
     return out;
 }
 
+std::vector<memory::LongTermEntry> extract_relation_facts(
+    const std::span<const domain::Msg> msgs, const domain::SessionId& session,
+    const domain::PrincipalId owner, const domain::PrincipalId persona,
+    const std::span<const RelationName> names) {
+    std::vector<memory::LongTermEntry> out;
+    if (msgs.empty() || names.empty()) return out;
+
+    // 按名字字节长降序、同长按 principal 字典序——最长匹配优先，顺序确定。
+    struct Entry { RelationName rn; };
+    std::vector<Entry> dict;
+    dict.reserve(names.size());
+    for (const auto& n : names) {
+        if (!n.name.empty()) dict.push_back({n});
+    }
+    std::sort(dict.begin(), dict.end(), [](const Entry& a, const Entry& b) {
+        if (a.rn.name.size() != b.rn.name.size()) return a.rn.name.size() > b.rn.name.size();
+        return a.rn.id < b.rn.id;
+    });
+
+    for (const auto& m : msgs) {
+        if (m.text.empty()) continue;
+        auto actor = std::find_if(dict.begin(), dict.end(),
+                                  [&](const Entry& e) { return e.rn.id == m.actor; });
+        if (actor == dict.end()) continue;   // 发言者无名字 → 不成文（不臆造）
+        for (const auto& e : dict) {
+            if (e.rn.id == m.actor) continue;            // 自指不算关系
+            if (m.text.find(e.rn.name) == std::string::npos) continue;
+            memory::LongTermEntry f;
+            f.session = session;
+            f.owner = owner;
+            f.persona = persona;
+            f.kind = memory::EntryKind::Fact;
+            f.content = actor->rn.name + "|mentions|" + e.rn.name;   // canonical SPO
+            f.source_seqs.push_back(m.seq);
+            f.observed_seq = m.seq;
+            f.valid = memory::TimeRange{m.seq, ~0ull};
+            f.importance = 0.4f;
+            f.id = id_of(f);
+            out.push_back(std::move(f));
+        }
+    }
+    return out;
+}
+
 }   // namespace oly::session

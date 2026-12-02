@@ -362,6 +362,7 @@ private:
         domain::PrincipalId persona{};
         std::size_t full = 0;             // 已产出的完整窗口数
         std::size_t last_tail_count_ = 0; // 上次折叠时的残窗消息数
+        std::size_t fact_count_ = 0;      // 已抽取关系事实的消息数（增量游标）
         MemoryId tail{};                  // 残窗失效链尾
         std::vector<memory::LongTermEntry> pending;
     };

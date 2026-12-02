@@ -13,6 +13,7 @@
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace oly::session {
@@ -26,6 +27,23 @@ namespace {
 
 uint32_t q4(const float v) noexcept {   // 定点 4 位小数（attention/tau 入事实载荷）
     return static_cast<uint32_t>(std::max(0.0f, v) * 10000.0f);
+}
+
+// 关系抽取的实体字典：persona 用卡片名（模型与用户可见），其余成员用 ULID。
+// 没有可识别名字的成员不臆造别名——名字缺省者不参与命名提及关系。
+std::vector<RelationName> relation_names(const domain::Session& sess,
+                                         domain::DomainRegistry& reg) {
+    std::vector<RelationName> out;
+    out.reserve(sess.members.size());
+    for (const auto& m : sess.members) {
+        const auto* card = reg.persona(m.principal);
+        if (card != nullptr && !card->head().name.empty()) {
+            out.push_back({m.principal, card->head().name});
+        } else {
+            out.push_back({m.principal, m.principal.str()});
+        }
+    }
+    return out;
 }
 
 }   // namespace
@@ -270,12 +288,18 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
 
     // 空历史也必须建游标：否则"先挂驱动、后产生对话"的生产形态下，运行期
     // 新消息永远进不了反思（记忆面再次永久惰性）。这是 M1 接线时埋下的坑。
-    ReflectionCursor c{persona, full_windows(sess->messages.size(), reflection_policy_), 0, {}, {}};
+    ReflectionCursor c{persona, full_windows(sess->messages.size(), reflection_policy_), 0, 0, {}, {}};
     c.last_tail_count_ = sess->messages.size() - c.full * reflection_policy_.window_msgs;
     if (!sess->messages.empty()) {
         const auto* pr = registry_->principal(persona);
         const auto owner = pr != nullptr ? pr->owner : persona;
         auto batch = rebuild_reflection(sess->messages, id_, persona, owner, reflection_policy_);
+        // 确定性 SPO：把所有历史的命名提及折成 Fact 条目（关系路召回的唯一数据源）。
+        auto facts = extract_relation_facts(sess->messages, id_, owner, persona,
+                                            relation_names(*sess, *registry_));
+        batch.insert(batch.end(), std::make_move_iterator(facts.begin()),
+                     std::make_move_iterator(facts.end()));
+        c.fact_count_ = sess->messages.size();
         if (memory_writer_ != nullptr) {
             // 重建也走同一条单写者路径（不留第二套并发假设）。满 → 保留批，
             // 由后续 maybe_reflect 重试；不阻塞装配、不丢窗口。
@@ -311,9 +335,16 @@ void SessionRuntime::maybe_reflect() {
         const auto owner = pr != nullptr ? pr->owner : c.persona;
         auto r = reflect_memory(sess->messages, id_, c.persona, owner,
                                 reflection_policy_, c.full, c.tail);
+        // 增量 Fact：只扫上次之后的新消息（subspan 零拷贝），同指纹由 Store 幂等去重。
+        auto facts = extract_relation_facts(std::span(sess->messages).subspan(c.fact_count_),
+                                            id_, owner, c.persona,
+                                            relation_names(*sess, *registry_));
+        r.entries.insert(r.entries.end(), std::make_move_iterator(facts.begin()),
+                         std::make_move_iterator(facts.end()));
         auto commit = [&] {
             c.full = full;
             c.tail = r.tail_id;
+            c.fact_count_ = sess->messages.size();
             c.last_tail_count_ = sess->messages.size() - full * reflection_policy_.window_msgs;
         };
         if (r.entries.empty()) { commit(); continue; }

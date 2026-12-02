@@ -1138,6 +1138,15 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
+    // 关系路派生索引：写者线程在每次 publish 后从新 View 整册重建，原子换手。
+    // 读端（召回）拿 shared_ptr 快照——索引的 proposer 捕获 this，必须活过整次召回。
+    s->memory_writer_.set_on_publish(
+        [holder = &s->relation_index_](const memory::View& view) {
+            auto next = std::make_shared<relation::RelationIndex>();
+            next->rebuild(view);
+            holder->store(std::shared_ptr<const relation::RelationIndex>(std::move(next)),
+                          std::memory_order_release);
+        });
     s->impl_ = std::make_unique<Impl>(s.get());
     // api io 池（E3.3）
     const auto n = std::max<std::size_t>(1, cfg.api_io_threads);

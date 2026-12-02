@@ -208,6 +208,7 @@ int main(const int argc, char** argv) {
         // 会话的历史折成一条 Summary 入册（记忆 = 事实流的确定性派生，不单独持久化）。
         session::DeliberationConfig dcfg;
         dcfg.memory = &s.memory();
+        dcfg.relation_source = [&s] { return s.relation(); };   // 关系路召回（只读快照）
         auto driver = std::make_unique<session::DeliberationDriver>(
             persona_pid, gw_domain.gateway_at(gi),
             std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);

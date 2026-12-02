@@ -59,6 +59,8 @@ void MemoryWriter::run() {
         if (!batch.empty() && store_.submit_candidates(batch) != 0) {
             store_.publish();
             published_.fetch_add(1, std::memory_order_relaxed);
+            // 派生索引只读新 View，在写者线程重建 → 无锁读端拿原子快照即可。
+            if (on_publish_) on_publish_(*store_.view());
         }
 
         {

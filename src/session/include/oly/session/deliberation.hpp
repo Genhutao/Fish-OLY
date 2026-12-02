@@ -13,6 +13,7 @@
 #include "oly/exec/compute_pool.hpp"
 #include "oly/gateway/gateway.hpp"
 #include "oly/memory/memory.hpp"
+#include "oly/relation/relation.hpp"
 #include "oly/session/autonomy.hpp"
 #include "oly/session/prompt_board.hpp"
 #include "oly/session/scoring.hpp"
@@ -41,6 +42,9 @@ struct DeliberationConfig {
     uint32_t context_tokens = 4096;    // 提示板预算基准（模型上下文 × 预留系数在板内处理）
     std::size_t window_size = 8;       // Recent 槽取最近 N 条
     const memory::Store* memory = nullptr;   // 长期召回源（空 = Memory 槽缺席）
+    // 关系路派生索引源（空 = 第三路关闭）。返回不可变快照：索引随 View 换手
+    // 在写者线程重建，读侧拿 shared_ptr 跨过整次召回（proposer 捕获 this）。
+    std::function<std::shared_ptr<const relation::RelationIndex>()> relation_source;
     std::size_t recall_limit = 4;      // Memory 槽召回上限（06 §3.0 超预算按分截）
     const config::Effective* effective = nullptr;   // 生效配置直读指针（08 §1；注入面）
     // ── 饱和度反馈闭环（07 §4：自治频率是控制变量，不是静态参数）────
@@ -128,6 +132,7 @@ private:
     // 把"读会话态"与"跑召回"分开：前者在会话 loop，后者可 offload。
     struct RecallInputs {
         std::shared_ptr<const memory::View> view;
+        std::shared_ptr<const relation::RelationIndex> relation;   // 空 = 关系路关闭
         domain::PrincipalId persona;
         std::vector<domain::PrincipalId> members;
         std::string query;
