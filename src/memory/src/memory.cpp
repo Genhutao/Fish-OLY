@@ -242,52 +242,18 @@ void Store::publish() {
     auto v = std::make_shared<View>();
     v->entries_ = entries_;
     v->overlays_ = overlays_;
-    // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）
-    v->grams_.reserve(entries_.size());
-    for (const auto& e : entries_) v->grams_.push_back(cgrams_of(e.content));
-    // P34 ③：标签二元组同批预计算（空标签留空集——召回侧短路，无额外分配）
-    v->tag_grams_.reserve(entries_.size());
-    for (const auto& e : entries_) v->tag_grams_.push_back(tag_grams_of(e.tags));
-    // 指纹在发布期算一次：recall 每拍每角色，此前每候选现场 SHA-256。
-    v->fps_.reserve(entries_.size());
-    for (const auto& e : entries_) v->fps_.push_back(fingerprint(e));
 
-    // ── 发布期倒排（读侧热点根因）────────────────────────────────────
-    // 把"每候选一次 bigram 集合比对"翻转为"按查询 bigram 取候选"。
-    // 内容与标签共用一张表：相关性闸只看重合有无，打分仍分别读 grams_/tag_grams_，
-    // 因此同一候选仍按同一分数排序——索引只改变枚举方式，不改变判定。
-    v->postings_.clear();
-    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
-        const auto idx = static_cast<uint32_t>(i);
-        for (const auto g : v->grams_[i]) v->postings_[g].push_back(idx);
-        for (const auto g : v->tag_grams_[i]) v->postings_[g].push_back(idx);
-    }
-    for (auto& [g, idxs] : v->postings_) {
-        std::sort(idxs.begin(), idxs.end());
-        idxs.erase(std::unique(idxs.begin(), idxs.end()), idxs.end());
-    }
-    // 零重合保底通道：改写过正文的候选发布期 grams_ 已失效，必须兜底纳入现算；
-    // pin 的候选无条件放行。两者都从覆盖册按指纹索引，待挂覆盖（目标未生成）跳过。
-    v->rewritten_.clear();
-    v->pinned_.clear();
-    for (const auto& [fp, ov] : v->overlays_) {
-        if (ov.op != ReviewOp::Edit && ov.op != ReviewOp::Merge &&
-            ov.op != ReviewOp::PinImportance) {
-            continue;
-        }
-        const auto it = std::lower_bound(v->fps_.begin(), v->fps_.end(), fp);
-        if (it == v->fps_.end() || !(*it == fp)) continue;   // 待挂覆盖
-        const auto idx = static_cast<uint32_t>(it - v->fps_.begin());
-        if (ov.op == ReviewOp::PinImportance) v->pinned_.push_back(idx);
-        else v->rewritten_.push_back(idx);
-    }
-
-    // P35：派生索引（ADD-only 失效链的反向视图）。条目册按指纹序，构建同序遍历——
-    // 删库重建得到逐位相同的索引（N2 "派生索引删库重建逐位一致"）。
+    // ── R1 有效视图：先在"当前观测点"标出已被有效后继取代的条目 ──────────
+    // 顺序要求：id_index_/succ_ 必须先建好（下面判断 dead 要用）。
+    // 判据与 recall 的 superseded_at 同构：沿后继链，后继已观测且此刻有效 → 旧条失效。
+    // 失效条不进索引（publish 成本 O(有效数)）；时间旅行查询（at_seq 早于最大观测点）
+    // 再按 dormant_ 补扫（rare，见 recall）。
     v->id_index_.clear();
     v->succ_.clear();
+    v->max_observed_seq_ = 0;
     for (std::size_t i = 0; i < v->entries_.size(); ++i) {
         v->id_index_.emplace(v->entries_[i].id, i);
+        v->max_observed_seq_ = std::max(v->max_observed_seq_, v->entries_[i].observed_seq);
     }
     for (const auto& e : v->entries_) {
         if (e.supersedes.is_nil()) continue;
@@ -308,6 +274,76 @@ void Store::publish() {
             (e.observed_seq == cur.observed_seq && cur.id < e.id)) {
             it->second = e.id;
         }
+    }
+
+    // 从当前观测点判失效（与 recall 的 superseded_at 同逻辑，at_seq = 最大观测点）。
+    v->dormant_.clear();
+    std::vector<bool> alive(v->entries_.size(), true);
+    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
+        MemoryId cur = v->entries_[i].id;
+        bool dead = false;
+        for (int depth = 0; depth < kSupersedeDepth; ++depth) {
+            const auto edge = v->succ_.find(cur);
+            if (edge == v->succ_.end()) break;
+            const auto slot = v->id_index_.find(edge->second);
+            if (slot == v->id_index_.end()) break;
+            const auto& next = v->entries_[slot->second];
+            if (next.observed_seq > v->max_observed_seq_) break;
+            if (next.valid.covers(v->max_observed_seq_)) { dead = true; break; }
+            cur = next.id;
+        }
+        if (dead) {
+            alive[i] = false;
+            v->dormant_.push_back(static_cast<uint32_t>(i));
+        }
+    }
+
+    // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）。
+    // 失效条目留空：publish 不为它们付 SHA-256/bigram 成本，recall 时间旅行时现算。
+    v->grams_.resize(entries_.size());
+    v->tag_grams_.resize(entries_.size());
+    v->fps_.resize(entries_.size());
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (!alive[i]) continue;
+        v->grams_[i] = cgrams_of(entries_[i].content);
+        v->tag_grams_[i] = tag_grams_of(entries_[i].tags);
+        v->fps_[i] = fingerprint(entries_[i]);
+    }
+
+    // ── 发布期倒排（读侧热点根因）────────────────────────────────────
+    // 把"每候选一次 bigram 集合比对"翻转为"按查询 bigram 取候选"。
+    // 内容与标签共用一张表：相关性闸只看重合有无，打分仍分别读 grams_/tag_grams_，
+    // 因此同一候选仍按同一分数排序——索引只改变枚举方式，不改变判定。
+    v->postings_.clear();
+    for (std::size_t i = 0; i < v->entries_.size(); ++i) {
+        if (!alive[i]) continue;   // 失效条不进倒排（时间旅行走 dormant_ 补扫）
+        const auto idx = static_cast<uint32_t>(i);
+        for (const auto g : v->grams_[i]) v->postings_[g].push_back(idx);
+        for (const auto g : v->tag_grams_[i]) v->postings_[g].push_back(idx);
+    }
+    for (auto& [g, idxs] : v->postings_) {
+        std::sort(idxs.begin(), idxs.end());
+        idxs.erase(std::unique(idxs.begin(), idxs.end()), idxs.end());
+    }
+    // 零重合保底通道：改写过正文的候选发布期 grams_ 已失效，必须兜底纳入现算；
+    // pin 的候选无条件放行。两者都从覆盖册按指纹索引，待挂覆盖（目标未生成）跳过。
+    v->rewritten_.clear();
+    v->pinned_.clear();
+    for (const auto& [fp, ov] : v->overlays_) {
+        if (ov.op != ReviewOp::Edit && ov.op != ReviewOp::Merge &&
+            ov.op != ReviewOp::PinImportance) {
+            continue;
+        }
+        // 指纹只在 alive 条目上有效（dead 留 nil）→ 线性查 alive 匹配。
+        // 覆盖册通常为空（无人审阅），这条路径在常态零开销。
+        std::size_t hit = v->entries_.size();
+        for (std::size_t i = 0; i < v->entries_.size(); ++i) {
+            if (alive[i] && v->fps_[i] == fp) { hit = i; break; }
+        }
+        if (hit == v->entries_.size()) continue;   // 待挂覆盖 / 目标已失效
+        const auto idx = static_cast<uint32_t>(hit);
+        if (ov.op == ReviewOp::PinImportance) v->pinned_.push_back(idx);
+        else v->rewritten_.push_back(idx);
     }
 
     const auto edges = v->succ_.size();
@@ -389,6 +425,11 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     cand.insert(cand.end(), rewritten_.begin(), rewritten_.end());
     cand.insert(cand.end(), pinned_.begin(), pinned_.end());
     for (const auto idx : proposed) cand.push_back(static_cast<uint32_t>(idx));
+    // R1 时间旅行慢路径：查询位点早于当前最大观测点 → 失效条（dormant_）当时
+    // 可能仍权威，必须补扫。常态召回 at_seq = 最新位点，此分支零成本。
+    if (at_seq < max_observed_seq_) {
+        cand.insert(cand.end(), dormant_.begin(), dormant_.end());
+    }
     std::sort(cand.begin(), cand.end());
     cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
 
@@ -414,8 +455,10 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
             continue;
         }
 
-        // 读发布期预计算指纹（消除每候选一次 SHA-256，规模实测 2.5×）
-        const auto fp = i < fps_.size() ? fps_[i] : fingerprint(e);
+        // 读发布期预计算指纹（消除每候选一次 SHA-256，规模实测 2.5×）。
+        // R1：失效条（dormant_）发布期留空 → 时间旅行补扫时现算。
+        const bool precomputed = i < fps_.size() && !fps_[i].is_nil();
+        const auto fp = precomputed ? fps_[i] : fingerprint(e);
         const auto ov = std::lower_bound(overlays_.begin(), overlays_.end(), fp, overlay_before_fp());
         const bool has = ov != overlays_.end() && ov->first == fp;
         if (has && ov->second.op == ReviewOp::Delete) continue;   // 删除不召回
@@ -457,7 +500,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         // 内容二元组取发布期预计算值；仅当 Edit/Merge 改写内容时现算
         // （覆盖极少；下标越界时也回落到现算，保证与 entries_ 不对齐也不出错）
         Cgrams encoded{};
-        const Cgrams* grams = i < grams_.size() ? &grams_[i] : nullptr;
+        const Cgrams* grams = precomputed ? &grams_[i] : nullptr;
         if (grams == nullptr ||
             (has && (ov->second.op == ReviewOp::Edit || ov->second.op == ReviewOp::Merge))) {
             encoded = cgrams_of(r.content);

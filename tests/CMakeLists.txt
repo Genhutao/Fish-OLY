@@ -29,6 +29,7 @@ add_executable(oly_tests
     unit/test_identity_shard.cpp
     unit/test_memory_store.cpp
     unit/test_memory_temporal.cpp
+    unit/test_memory_view.cpp
     unit/test_memory_scale.cpp
     unit/test_memory_decay.cpp
     unit/test_quota.cpp

@@ -157,6 +157,9 @@ public:
     // N2"派生索引删库重建逐位一致"的确定性前提）。只读暴露，不改不可变纪律。
     std::size_t entry_count() const noexcept { return entries_.size(); }
     const LongTermEntry& entry_at(std::size_t i) const noexcept { return entries_[i]; }
+    // R1 有效视图观测面：当前观测点下已被有效后继取代的条目数。这些条目不进
+    // 召回索引（publish 成本 ∝ 有效数），但仍在 entries_ 供时间旅行。
+    std::size_t dormant_count() const noexcept { return dormant_.size(); }
 
 private:
     friend class Store;
@@ -187,6 +190,12 @@ private:
     //  relation 提案在召回期按 proposer 结果动态并入，不进快照。
     std::vector<uint32_t> rewritten_;
     std::vector<uint32_t> pinned_;
+    // R1 有效视图：在**当前观测点**已被有效后继取代的条目下标（升序）。
+    // 这些条目仍留在 entries_（P35 时间旅行：回看早于取代位点时仍权威），但
+    // 不进 grams_/fps_/postings_ —— publish 成本与"有效条目数"成正比，而非全册。
+    // 残窗每消息入册会让册线性增长；不这样做的话热点是 publish 的整册 SHA-256。
+    std::vector<uint32_t> dormant_;
+    uint64_t max_observed_seq_ = 0;   // 条目最大 observed_seq（时间旅行慢路径判据）
 
     // P35 派生索引（发布期一次构建，与候选册同序 → 删库重建逐位一致）：
     //   id_index_：MemoryId → entries_ 下标（走失效链需要按 id 取条目）
