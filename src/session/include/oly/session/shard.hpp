@@ -152,6 +152,10 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     Channel inbox_;
+    // 通道操作序列化：asio `experimental::channel` 非线程安全，而 inbox_ 天生跨线程
+    // （生产者 = REST/其他 loop 线程的 try_send，消费者 = 本 loop 的 pump_inbox）。
+    // 并发改同一份内部队列 = UB（可能丢消息/损坏链表）。只锁"状态转移"，不跨 await。
+    mutable std::mutex inbox_mu_;
     exec::WriterSink* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
     config::Envelope envelope_{};               // 平台包络（08 §2）：透传至每个会话运行时
     memory::Store* memory_ = nullptr;           // 长期记忆册（透传至会话运行时）

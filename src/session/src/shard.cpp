@@ -150,7 +150,9 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
 
 bool Shard::post(const domain::SessionId to, Command cmd, const bool background) {
     // 线程安全受理（有界，满即拒 = 背压 01 §4）；通道签名 void(ec, Delivery)：
-    // 消息显式携带 ec 槽位（本版 asio try_send 无计数参数）
+    // 消息显式携带 ec 槽位（本版 asio try_send 无计数参数）。
+    // 投递与 pump_inbox 的接收互斥：channel 非线程安全（见 inbox_mu_ 注释）。
+    const std::lock_guard lk(inbox_mu_);
     return inbox_.try_send(boost::system::error_code{},
                            Delivery{to, std::move(cmd), background});
 }
@@ -272,10 +274,16 @@ void Shard::quiesce() {
 
 void Shard::pump_inbox() {
     Delivery d;
-    while (inbox_.try_receive([&](boost::system::error_code, Delivery v) {
-        d = std::move(v);
-        return true;
-    })) {
+    for (;;) {
+        bool got = false;
+        {
+            const std::lock_guard lk(inbox_mu_);   // 与 post() 的投递互斥
+            got = inbox_.try_receive([&](boost::system::error_code, Delivery v) {
+                d = std::move(v);
+                return true;
+            });
+        }
+        if (!got) break;
         const auto it = sessions_.find(SessionRuntime::key(d.sid));
         if (it == sessions_.end()) continue;   // 路由竞态（迁移中）：M1 迁移协议处理
         const auto r = d.background ? it->second->enqueue_background(std::move(d.cmd))

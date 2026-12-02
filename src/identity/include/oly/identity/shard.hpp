@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <variant>
 
@@ -95,6 +96,13 @@ private:
 
     boost::asio::io_context& io_;
     Channel inbox_;
+    // 通道操作序列化（关键）：asio `experimental::channel` **不是线程安全的**，
+    // 而本通道天生跨线程用——生产者是 REST/其他 loop 线程（try_send），消费者是
+    // 本分片 loop（run() 里 async_receive 登记）。两者并发改同一份内部链表时，
+    // 实测后果不是崩溃而是**丢唤醒**：消息躺在队列里、泵协程却停在等待上，
+    // 表现为 applied() 长时间落后（偶发 `applied==1` 而非 2）。
+    // 解法 = 只把**通道状态转移**（登记/投递）互斥起来，绝不跨 co_await 持锁。
+    mutable std::mutex ch_mu_;
     domain::DomainRegistry registry_;
     std::atomic<std::shared_ptr<const domain::IdentitySnapshot>> snapshot_{};   // 空初版
     std::atomic<uint64_t> version_{0};

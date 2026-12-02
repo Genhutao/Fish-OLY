@@ -5,8 +5,10 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <mutex>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -35,8 +37,12 @@ Shard::~Shard() {
 }
 
 bool Shard::post(Mutation m) {
-    // 通道签名 = void(ec, Mutation)：消息显式携带 ec 槽位（本版 asio try_send 无计数参数）
-    if (inbox_.try_send(boost::system::error_code{}, std::move(m))) return true;
+    // 通道签名 = void(ec, Mutation)：消息显式携带 ec 槽位（本版 asio try_send 无计数参数）。
+    // 投递与 run() 的接收登记互斥（channel 非线程安全，见头文件 ch_mu_ 注释）。
+    {
+        std::lock_guard lk(ch_mu_);
+        if (inbox_.try_send(boost::system::error_code{}, std::move(m))) return true;
+    }
     const auto rejected = rejected_.fetch_add(1, std::memory_order_relaxed) + 1;
     OLY_LOG_WARN_RATE(31, 4, identity, "identity post reject total={}", rejected);
     return false;
@@ -44,10 +50,16 @@ bool Shard::post(Mutation m) {
 
 void Shard::drain_once() {
     Mutation m;
-    while (inbox_.try_receive([&](boost::system::error_code, Mutation v) {
-        m = std::move(v);
-        return true;
-    })) {
+    for (;;) {
+        bool got = false;
+        {
+            std::lock_guard lk(ch_mu_);
+            got = inbox_.try_receive([&](boost::system::error_code, Mutation v) {
+                m = std::move(v);
+                return true;
+            });
+        }
+        if (!got) break;
         if (apply(m).has_value()) {
             applied_.fetch_add(1, std::memory_order_relaxed);
             publish();
@@ -58,21 +70,37 @@ void Shard::drain_once() {
 boost::asio::awaitable<void> Shard::run() {
     for (;;) {
         Mutation m;
-        try {
-            m = co_await inbox_.async_receive(boost::asio::use_awaitable);
-        } catch (const boost::system::system_error&) {
-            co_return;   // 通道关闭 / io 停止
+        // 只在**登记接收者**时持锁，await 之前释放（跨 co_await 持锁 = 自杀）。
+        {
+            boost::system::error_code ec;
+            auto op = [&] {
+                std::lock_guard lk(ch_mu_);
+                return inbox_.async_receive(
+                    boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+            }();
+            try {
+                m = co_await std::move(op);
+            } catch (const boost::system::system_error&) {
+                co_return;   // 通道关闭 / io 停止
+            }
+            if (ec) co_return;
         }
         // 唤醒即批（01 §5）：收一件后非阻塞清空余量
         if (apply(m).has_value()) {
             applied_.fetch_add(1, std::memory_order_relaxed);
             publish();
         }
-        Mutation next;
-        while (inbox_.try_receive([&](boost::system::error_code, Mutation v) {
-            next = std::move(v);
-            return true;
-        })) {
+        for (;;) {
+            Mutation next;
+            bool got = false;
+            {
+                std::lock_guard lk(ch_mu_);
+                got = inbox_.try_receive([&](boost::system::error_code, Mutation v) {
+                    next = std::move(v);
+                    return true;
+                });
+            }
+            if (!got) break;
             if (apply(next).has_value()) {
                 applied_.fetch_add(1, std::memory_order_relaxed);
                 publish();

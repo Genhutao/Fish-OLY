@@ -120,6 +120,14 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/session/src/snapshot_writer.cpp", "std::thread", "快照单写者启动"},
         {"src/session/src/snapshot_writer.cpp", "std::lock_guard", "快照队列守卫"},
         {"src/session/src/snapshot_writer.cpp", "std::unique_lock", "快照写者等待"},
+        // 通道状态转移互斥（asio experimental::channel **非线程安全**，而这两个通道
+        // 天生跨线程：生产者是其他 loop/API 线程，消费者是本 loop）。
+        // 只保护"登记接收者 / 投递"这一瞬，绝不跨 co_await 持锁 —— 不加会丢唤醒
+        // （实测 [compute] 标签约半数运行挂起、identity applied 落后）。
+        {"src/identity/include/oly/identity/shard.hpp", "std::mutex", "身份受理通道状态转移互斥"},
+        {"src/identity/src/shard.cpp", "std::lock_guard", "身份受理通道投递/接收登记"},
+        {"src/session/include/oly/session/shard.hpp", "std::mutex", "会话受理通道状态转移互斥"},
+        {"src/session/src/shard.cpp", "std::lock_guard", "会话受理通道投递/接收"},
         // P02 seam（仅取 std::thread::id 做 owner loop 身份判定，绝不自起线程）
         {"src/seam/include/oly/seam/seam.hpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
         {"src/seam/src/seam.cpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},

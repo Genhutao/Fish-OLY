@@ -116,10 +116,13 @@ TEST_CASE("P2：停机快照承载驱动态，恢复后回灌而非满血", "[go
 
         const auto* d = host->session(sid)->autonomy_driver_of(pid_of(kAlice));
         REQUIRE(d != nullptr);
+        // 读数必须在**停机之后**：拍泵线程还在推进 energy，测试线程此刻导出的
+        // 可能是"再过一拍之前"的旧值，而 quiesce 写进快照的是更新后的值——
+        // 两者不等就会偶发 `after != before`（实测过）。停机后无并发，读的才是
+        // 快照里那一份。
+        host->stop();   // quiesce → 逐会话写快照（此后无并发驱动）
         REQUIRE(d->export_scoring(before));
         REQUIRE(before.energy < 1.0f);   // 真的消耗过，否则下面的断言没有区分力
-
-        host->stop();   // quiesce → 逐会话写快照
     }
 
     for (const auto& e : std::filesystem::directory_iterator(snaps / sid.str())) {

@@ -61,9 +61,15 @@ public:
         auto expired = std::make_shared<bool>(false);
 
         boost::asio::post(gw_exec, [ch, op = std::move(op)]() mutable {
-            ErrorCode ec;
             T value = op();
-            (void)ch->try_send(ec, value);   // 满/取消关闭 → 丢弃（不伪造完成）
+            // ⚠️ asio `experimental::channel` 不是线程安全的：投递值必须发生在
+            // channel 自己的 executor（调用方 loop）上。此前在网关线程直接 try_send，
+            // 与调用方的 async_receive 登记竞态 → 偶发丢唤醒（协程永远等不到回复，
+            // 表现为"5s 才回"或整例挂起）。计算仍在网关 loop，只有发送回投一次。
+            boost::asio::post(ch->get_executor(), [ch, value = std::move(value)]() mutable {
+                ErrorCode ec;
+                (void)ch->try_send(ec, std::move(value));   // 满/取消关闭 → 丢弃
+            });
         });
 
         std::shared_ptr<boost::asio::steady_timer> timer;

@@ -476,15 +476,24 @@ M1 的边界是"只在挂驱动时折一次"——之后所有新对话都不入
 **仍未收口（有证据、待查）**：随后又观察到两类独立偶发，均在**全量上下文**里出现、
 单独跑 40 轮不复现，判断为负载/线程泄漏放大而非逻辑错误：
 
-1. 全量偶发挂起（`timeout 300` 命中退出码 124）。挂起前最后完整用例是
-   `test_beat_backpressure`（probe `ticks=11 due=11` 通过），随后日志里仍有**上一批
-   用例遗留线程**在打 `[oly.gateway]`/`[oly.quota]` 日志——与 docs §8.2 记录的
-   "测试资源未 RAII、泄漏 server 线程污染后续用例"同源。
-2. `test_identity_shard` 真线程用例偶发 `applied()==1`（预期 2）：2s 轮询窗被吃满后
-   `pool.stop()` 丢弃了尚未消费的第二条 mutation。40 轮单跑不复现 → 与同上负载相关。
+1. ~~全量偶发挂起（`timeout` 命中退出码 124）~~ **已定位并修复**：根因是
+   `await_compute` 在 worker 线程直接 `ch->try_send`，而 asio `experimental::channel`
+   **不是线程安全的**——与调用方 loop 上 `async_receive` 的登记竞态，后果不是崩溃而是
+   **丢唤醒**：协程永等不到结果，`io_context::run()` 不返回。用线程泄漏探针
+   （`OLY_TEST_THREAD_PROBE=1`）把挂起钉到用例名后，`[compute]` 单跑复现率约 **50%**。
+   修法：计算仍在 worker，**发送 post 回 channel 自己的 executor**（同一 executor 上
+   串行）。同类隐患一并修掉：`GatewayAsync::drive`（同样的跨线程 try_send，正是
+   "5s 才回"的来源）与 session/identity 的受理通道（加锁只保护"登记/投递"这一瞬，
+   绝不跨 `co_await` 持锁）。修后 `[compute]`/`[identity]`/`[gateway-async]` 各 30 轮、
+   全量 4 轮零挂起。
+2. `test_identity_shard` 真线程用例偶发 `applied()==1`（预期 2）：同上——受理通道丢
+   唤醒，消息躺在队列里泵协程却停在等待上。已随通道序列化修复。
+3. `test_scoring_snapshot` 偶发 `after != before`：测试线程在拍泵仍在推进时导出
+   `before`，与 quiesce 写进快照的那一份不是同一时刻。已改为**停机后**再导出。
 
-下一步（已排入）：给测试夹具加**泄漏检测**（用例结束时断言线程数/活跃 server 归零），
-先消除污染源再判断这两条是否自然消失——在污染条件下改生产代码等于对着噪声调参。
+**教训**（已写入纪律）：`asio::experimental::channel` 的线程安全边界是"同一 executor"，
+不是"内部有锁"。凡"跨线程生产者 + 协程消费者"的通道，发送必须回投到 channel 的
+executor；这一步多一次 post，换掉的是一类不可复现的挂起。
 
 **5.11 R11 记忆册容量治理（✅ 已完成）**
 

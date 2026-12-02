@@ -16,6 +16,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/channel.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -101,14 +102,24 @@ boost::asio::awaitable<std::invoke_result_t<F>> await_compute(ComputePool& pool,
 
     const bool accepted = pool.try_submit([ch, job]() mutable {
         if (!job->has_value()) return;
+        // ⚠️ asio `experimental::channel` **不是线程安全的**：所有改内部状态的操作
+        // （登记接收者 / 投递值）必须序列化在同一 executor 上。此前 worker 线程直接
+        // `try_send`，与调用方 loop 上 `async_receive` 的登记形成竞态 —— 实测结果不是
+        // 报错而是**丢唤醒**：协程永远等不到结果，`io_context::run()` 不返回（[compute]
+        // 标签下约半数运行挂起）。故：计算在 worker 上做，**发送 post 回 channel 的
+        // executor**（调用方 loop）串行执行。多一次 post 的代价远小于一次挂起。
         if constexpr (std::is_void_v<R>) {
             (**job)();
             job->reset();
-            (void)ch->try_send(boost::system::error_code{});
+            auto ex2 = ch->get_executor();
+            boost::asio::post(ex2, [ch] { (void)ch->try_send(boost::system::error_code{}); });
         } else {
-            R r = (**job)();
+            auto r = std::make_shared<R>((**job)());
             job->reset();
-            (void)ch->try_send(boost::system::error_code{}, std::move(r));
+            auto ex2 = ch->get_executor();
+            boost::asio::post(ex2, [ch, r] {
+                (void)ch->try_send(boost::system::error_code{}, std::move(*r));
+            });
         }
     });
     if (!accepted) {

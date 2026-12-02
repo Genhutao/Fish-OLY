@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -139,15 +140,20 @@ TEST_CASE("R2：运行期周期快照落盘，崩溃后仅凭它恢复", "[golde
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
 
-        // 周期快照出现（不是停机快照：此刻尚未 quiesce），且已覆盖全部消息
+        // 周期快照出现（不是停机快照：此刻尚未 quiesce），且已覆盖全部消息。
+        // 只读一次并留住那份数据：先"探测"再"重新读一遍"会留下窗口（两次读之间
+        // 写者可能又拍了新的一份），断言就会对着两份不同的快照做比较。
+        std::optional<session::SnapshotData> snapped;
         REQUIRE(wait_for([&] {
             const auto latest = session::load_latest_snapshot(side);
-            return latest.has_value() && latest->has_value() &&
-                   latest->value().messages.size() >= static_cast<std::size_t>(kMsgs);
+            if (!latest.has_value() || !latest->has_value()) return false;
+            if (latest->value().messages.size() < static_cast<std::size_t>(kMsgs)) return false;
+            if (latest->value().seq < static_cast<std::uint64_t>(kMsgs)) return false;
+            snapped = latest->value();
+            return true;
         }));
-        const auto latest = session::load_latest_snapshot(side);
-        REQUIRE(latest->has_value());
-        snap_anchor = latest->value().seq;
+        REQUIRE(snapped.has_value());
+        snap_anchor = snapped->seq;
         REQUIRE(snap_anchor >= static_cast<std::uint64_t>(kMsgs));
 
         // 保留策略：拍了好几轮，目录里仍只有 keep 份
