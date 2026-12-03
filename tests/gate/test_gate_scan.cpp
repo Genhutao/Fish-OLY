@@ -130,6 +130,28 @@ TEST_CASE("P21 反向测试：违规注入必红", "[gate][reverse]") {
         REQUIRE(hits[0].token == "std::mutex");
         REQUIRE_FALSE(oly::gate::whitelisted(hits[0]));
     }
+    SECTION("P9 同步 IO：loop 上 fopen/fwrite/fsync 必红") {
+        // 段存储之外任何人直接碰 C 文件 API，都绕过 writer 车道的组提交与背压。
+        Fixture fx{"sync-io"};
+        fx.write("a.cpp",
+                 "void f() {\n"
+                 "    std::FILE* p = std::fopen(\"x\", \"wb\");\n"
+                 "    std::fwrite(\"a\", 1, 1, p);\n"
+                 "    ::fsync(3);\n"
+                 "}\n");
+        const auto hits = oly::gate::scan_tree(fx.dir, fx.dir.generic_string());
+        REQUIRE(hits.size() == 3);
+        bool saw_open = false, saw_write = false, saw_sync = false;
+        for (const auto& h : hits) {
+            saw_open |= h.token == "std::fopen(";
+            saw_write |= h.token == "std::fwrite(";
+            saw_sync |= h.token == "fsync(";
+            REQUIRE_FALSE(oly::gate::whitelisted(h));
+        }
+        REQUIRE(saw_open);
+        REQUIRE(saw_write);
+        REQUIRE(saw_sync);
+    }
 }
 
 TEST_CASE("P21 反向测试：合规形态零误报", "[gate][reverse]") {
@@ -137,9 +159,12 @@ TEST_CASE("P21 反向测试：合规形态零误报", "[gate][reverse]") {
     fx.write("ok.hpp",
              "// jthread 由 LoopPool/Server 管理（预算表内）；协程经 channel 受理。\n"
              "#include <atomic>\n"
+             "#include <memory>\n"
              "#include <thread>\n"   // 头依赖不构成自起线程
              "struct Ok {\n"
              "    std::atomic<uint64_t> v{0};\n"
+             // RCU 读侧无锁快照是本仓的正当模式（14 处）：不是违规，不该被门禁误伤
+             "    std::atomic<std::shared_ptr<const int>> snap{};\n"
              "};\n");
     const auto hits = oly::gate::scan_tree(fx.dir, fx.dir.generic_string());
     REQUIRE(hits.empty());

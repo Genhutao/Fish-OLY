@@ -231,12 +231,19 @@
 - 若完成通知因 loop 停止丢失，slot 永不 reset（`:1344`），该会话后续批永久被挡。
 - 建议：in_flight 加超时回收/重投；组提交窗口参数化。
 
-**P9 门禁盲区（高）**
-- `gate_scan.hpp:35-49` 未覆盖 `std::jthread`、`std::future::wait`、
-  `std::atomic<std::shared_ptr>`、`fopen/fread/fwrite/fflush/fsync/_commit`、
-  spdlog sink 内部锁；`:51` 明确 tests 目录不在扫描范围。
-- 影响：P5/P6/P7 均未被门禁发现。
-- 建议：扩充门禁令牌集；把「第三方内部锁」纳入人工登记清单。
+**P9 门禁盲区（高）——同步 IO 已覆盖（R25），其中一条原判有误**
+- `gate_scan.hpp` 已覆盖 `std::jthread`（与 `std::thread` 同禁）。
+- **纠正**：原建议把 `std::atomic<std::shared_ptr>` 纳入盲区是**误判**——它是本仓显式的
+  RCU 读侧无锁快照模式（auth/gateway/memory/sandbox/quota 等 14 处），禁它等于禁掉
+  无锁读，把正确设计当成违规。真正的盲区是「同步 IO 没人管」，不是「原子快照」。
+- **已加令牌（R25）**：`std::fopen(` / `std::fwrite(` / `std::fread(` / `std::fflush(` /
+  `fsync(` / `_commit(`——在 loop/io 线程直接落盘会绕过 writer 车道的组提交与背压。
+  白名单只登记 `src/logdb/src/store.cpp`（段存储唯一 IO 属主）与
+  `src/session/src/snapshot.cpp`（快照单写者线程调用）。反向用例：注入三连
+  fopen/fwrite/fsync 必红（3 条命中）；反向验证：删一条白名单 → 自检报
+  `stray fsync( at src/logdb/src/store.cpp:34`。
+- 仍待办：`std::future::wait`（形态太泛，需先定可判据的写法）、spdlog sink 内部锁
+  （第三方，只能人工登记）、tests 目录不在扫描范围（有意，避免测试夹具被误伤）。
 
 ## 4. 锁死上限的架构
 

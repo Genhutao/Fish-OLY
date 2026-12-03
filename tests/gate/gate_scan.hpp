@@ -42,6 +42,13 @@ inline const std::vector<std::string>& banned_tokens() {
         // 协程一律自由函数按值收参。令牌取"lambda 收尾 + 返回 awaitable"的相邻形态。
         "]() -> awaitable", "]() mutable -> awaitable",
         "]() -> boost::asio::awaitable", "]() mutable -> boost::asio::awaitable",
+        // P9 同步 IO：在 loop/io 线程上 fopen/fwrite/fsync 是**真阻塞**，且绕过了
+        // writer 车道的组提交与背压。段存储与快照落盘是仅有的合法属主（白名单登记）。
+        // docs/16 曾把 atomic<shared_ptr> 也列为"门禁盲区"——**不加令牌**：那是本仓
+        // 显式的 RCU 读侧无锁快照模式（auth/gateway/memory 等 14 处），禁它等于禁掉
+        // 无锁读，是把正确设计当成违规。盲区是"同步 IO 没人管"，不是"原子快照"。
+        "std::fopen(", "std::fwrite(", "std::fread(", "std::fflush(",
+        "fsync(", "_commit(",
     };
     return v;
 }
@@ -104,6 +111,19 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::lock_guard", "writer 车道队列守卫"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::unique_lock", "writer 车道等待"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "sleep_for", "组提交聚合窗（有界，挂起上界构成项）"},
+        // P9 同步 IO 属主：段存储是唯一落盘/读盘者（组提交、CRC、滚动、链校验）。
+        // 其它模块要落盘必须经 store 或 writer 车道——谁在 loop 上 fopen 谁就是盲区。
+        {"src/logdb/src/store.cpp", "std::fopen(", "段存储唯一落盘/读盘属主"},
+        {"src/logdb/src/store.cpp", "std::fwrite(", "段存储写路径（组帧+CRC）"},
+        {"src/logdb/src/store.cpp", "std::fread(", "段存储读路径（open/read_range）"},
+        {"src/logdb/src/store.cpp", "std::fflush(", "段存储 page_flush（两段式第一段）"},
+        {"src/logdb/src/store.cpp", "fsync(", "段存储持久化收口（sync）"},
+        {"src/logdb/src/store.cpp", "_commit(", "Windows 持久化收口（_commit）"},
+        // 快照落盘：tmp 写入 + rename；由 SnapshotWriter 单写者线程调用，不在会话 loop。
+        {"src/session/src/snapshot.cpp", "std::fopen(", "快照落盘/装载（tmp+rename）"},
+        {"src/session/src/snapshot.cpp", "std::fwrite(", "快照落盘（单写者线程）"},
+        {"src/session/src/snapshot.cpp", "std::fflush(", "快照落盘（单写者线程）"},
+        {"src/session/src/snapshot.cpp", "std::fread(", "快照装载（恢复路径）"},
         // E3.1 批完成槽（writer 车道配套：提交方阻塞等待/就绪轮询）
         {"src/session/src/session_runtime.cpp", "std::unique_lock", "批完成槽等待（E3.1 阻塞形态）"},
         {"src/session/src/session_runtime.cpp", "std::lock_guard", "批完成槽轮询（E3.1）"},
