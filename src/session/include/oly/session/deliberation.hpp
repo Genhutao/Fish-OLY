@@ -50,6 +50,9 @@ struct DeliberationConfig {
     // 技能目录（P17；空 = Skills 槽缺席）。只读**完整快照**：目录不完整时整槽退避
     // ——宁可告诉模型"没有技能"，也不给它一份半截清单去猜名字。
     const skill::Catalog* skill_catalog = nullptr;
+    // 运行期旋钮的快照源（R19 热调）；空 = 进程内默认。每次装配取一份值快照，
+    // 不在整轮决策中途重读——否则同一拍的 deadline/max_tokens 会前后不一致。
+    std::function<config::Runtime()> runtime_source;
     const config::Effective* effective = nullptr;   // 生效配置直读指针（08 §1；注入面）
     // ── 饱和度反馈闭环（07 §4：自治频率是控制变量，不是静态参数）────
     quota::Ledger* quota_ledger = nullptr;   // 配额册（空 = 旁路；硬墙在网关）

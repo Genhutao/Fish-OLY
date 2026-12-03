@@ -650,6 +650,161 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/config —— 当前运行时快照（运维先看清再改）。
+    if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "config") {
+        const auto rt = impl.owner->runtime_snapshot();
+        bj::object out{
+            {"revision", impl.owner->config_revision()},
+            {"runtime", bj::object{{"deadline_ms", rt.deadline_ms},
+                                   {"max_tokens", rt.max_tokens},
+                                   {"tool_cache_capacity", rt.tool_cache_capacity},
+                                   {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
+            {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
+                                   {"max_switch", impl.owner->gw_max_switch()}}}};
+        return json_res(200, std::move(out));
+    }
+
+    // PATCH /v1/config —— 运行期旋钮热调（平台 Owner）。
+    // 纪律：① 未知键 400（写错键名不得静默）；② 坏值整体拒绝，revision 不动；
+    // ③ 成功仅换不可变快照，网关改动经 Domain 广播到各 loop（API 线程不碰状态机）。
+    if (req.method() == http::verb::patch && seg.size() == 2 && seg[1] == "config") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "platform config is owner-only");
+        }
+        auto body = body_object(req);
+        if (!body) return err_res(400, "validation_failed", "json object required");
+        config::RuntimePatch rp;
+        std::optional<std::size_t> inflight;
+        std::optional<uint32_t> switch_n;
+        for (const auto& [key, val] : *body) {
+            const std::string k{key};
+            auto u64 = [&](uint64_t& dst) -> bool {
+                if (!val.is_number() || val.to_number<double>() < 0) return false;
+                const auto d = val.to_number<double>();
+                if (d > static_cast<double>(~uint64_t{0})) return false;
+                dst = static_cast<uint64_t>(d);
+                return true;
+            };
+            uint64_t n = 0;
+            if (k == "deadline_ms") {
+                if (!u64(n)) return err_res(400, "validation_failed", "bad deadline_ms");
+                rp.deadline_ms = n;
+            } else if (k == "max_tokens") {
+                if (!u64(n) || n > ~uint32_t{0})
+                    return err_res(400, "validation_failed", "bad max_tokens");
+                rp.max_tokens = static_cast<uint32_t>(n);
+            } else if (k == "tool_cache_capacity") {
+                if (!u64(n) || n > ~std::size_t{0})
+                    return err_res(400, "validation_failed", "bad tool_cache_capacity");
+                rp.tool_cache_capacity = static_cast<std::size_t>(n);
+            } else if (k == "tool_cache_ttl_ms") {
+                if (!u64(n)) return err_res(400, "validation_failed", "bad ttl");
+                rp.tool_cache_ttl_ms = n;
+            } else if (k == "gw_max_inflight") {
+                if (!u64(n) || n > ~std::size_t{0})
+                    return err_res(400, "validation_failed", "bad gw_max_inflight");
+                inflight = static_cast<std::size_t>(n);
+            } else if (k == "gw_max_switch") {
+                if (!u64(n) || n > ~uint32_t{0})
+                    return err_res(400, "validation_failed", "bad gw_max_switch");
+                switch_n = static_cast<uint32_t>(n);
+            } else {
+                return err_res(400, "validation_failed", "unknown config key: " + k);
+            }
+        }
+        // 两族改动要么都合法要么都不生效（先全量校验、后提交）。
+        if (!rp.empty()) {
+            auto r = impl.owner->apply_runtime_patch(rp);
+            if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
+        }
+        if (inflight.has_value() || switch_n.has_value()) {
+            auto r = impl.owner->apply_gateway_caps(inflight.value_or(impl.owner->gw_max_inflight()),
+                                                    switch_n.value_or(impl.owner->gw_max_switch()));
+            if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
+        }
+        const auto rt = impl.owner->runtime_snapshot();
+        return json_res(200, bj::object{
+            {"revision", impl.owner->config_revision()},
+            {"runtime", bj::object{{"deadline_ms", rt.deadline_ms},
+                                   {"max_tokens", rt.max_tokens},
+                                   {"tool_cache_capacity", rt.tool_cache_capacity},
+                                   {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
+            {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
+                                   {"max_switch", impl.owner->gw_max_switch()}}}});
+    }
+
+    // GET /v1/sandbox —— 强制点当前状态（能力位/后端/策略版本），运维读面。
+    if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "sandbox") {
+        auto& gate = impl.owner->sandbox_gate();
+        const auto name = gate.backend_name();
+        const auto backend = impl.owner->sandbox_backends().get(name);
+        bj::array reg;
+        for (const auto& n : impl.owner->sandbox_backends().names()) reg.push_back(bj::string_view{n});
+        bj::object out{{"backend", name},
+                       {"available", backend != nullptr && backend->available()},
+                       {"enforcement", backend == nullptr
+                                           ? "none"
+                                           : sandbox::enforcement_name(backend->enforcement())},
+                       {"capabilities", backend == nullptr
+                                            ? "none"
+                                            : sandbox::capability_names(backend->capabilities())},
+                       {"partial_action", sandbox::partial_action_name(gate.partial_action())},
+                       {"policy_revision", gate.policy_revision()},
+                       {"registered", std::move(reg)}};
+        return json_res(200, std::move(out));
+    }
+
+    // POST /v1/sandbox/backend —— 选择宿主已注册的后端（不能凭 REST 声明能力）
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "sandbox" &&
+        seg[2] == "backend") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "sandbox backend is owner-only");
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("name") || !(*body)["name"].is_string()) {
+            return err_res(400, "validation_failed", "name required");
+        }
+        const std::string name{bj::value_to<std::string>((*body)["name"])};
+        auto r = impl.owner->sandbox_gate().select_backend(impl.owner->sandbox_backends(), name);
+        if (!r.has_value()) return err_res(404, "not_found", r.error().message);
+        return json_res(200, bj::object{{"backend", name}});
+    }
+
+    // PATCH /v1/sandbox —— 部署默认策略 / Partial 处置热调（COW 原子换手）
+    if (req.method() == http::verb::patch && seg.size() == 2 && seg[1] == "sandbox") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "sandbox policy is owner-only");
+        }
+        auto body = body_object(req);
+        if (!body) return err_res(400, "validation_failed", "json object required");
+        for (const auto& [key, val] : *body) {
+            const std::string k{key};
+            if (k == "partial_action") {
+                if (!val.is_string()) return err_res(400, "validation_failed", "bad partial_action");
+                const auto s = bj::value_to<std::string>(val);
+                if (s == "reject") impl.owner->sandbox_gate().set_partial_action(sandbox::PartialAction::Reject);
+                else if (s == "warn") impl.owner->sandbox_gate().set_partial_action(sandbox::PartialAction::Warn);
+                else return err_res(400, "validation_failed", "bad partial_action");
+            } else if (k == "workspace_root" || k == "cpu_ms") {
+                // 部署策略整体换手：先取一份不可变副本，改完一次性 COW 提交。
+                auto p = impl.owner->sandbox_gate().deployment_default();
+                if (k == "workspace_root") {
+                    if (!val.is_string())
+                        return err_res(400, "validation_failed", "bad workspace_root");
+                    p.workspace_root = bj::value_to<std::string>(val);
+                } else {
+                    if (!val.is_number() || val.to_number<double>() < 0)
+                        return err_res(400, "validation_failed", "bad cpu_ms");
+                    p.limits.cpu_ms = static_cast<uint64_t>(val.to_number<double>());
+                }
+                impl.owner->sandbox_gate().set_deployment_default(p);
+            } else {
+                return err_res(400, "validation_failed", "unknown sandbox key: " + k);
+            }
+        }
+        return json_res(200, bj::object{{"policy_revision", impl.owner->sandbox_gate().policy_revision()}});
+    }
+
     // POST /v1/personas —— 创建（主体 + 卡片 v1，经身份分片异步受理）
     if (req.method() == http::verb::post && seg.size() == 2 && seg[1] == "personas") {
         auto body = body_object(req);
@@ -1293,6 +1448,38 @@ awaitable<void> listener(Server::Impl& impl) {
 
 // ── Server 装配 ─────────────────────────────────────────────────────
 
+Result<void> Server::apply_runtime_patch(const config::RuntimePatch& patch) {
+    // CAS 保证并发 PATCH 不互相覆盖（后写者基于最新快照再应用补丁）。
+    for (;;) {
+        auto old = runtime_.load(std::memory_order_acquire);
+        auto next = config::apply_runtime(*old, patch);
+        if (!next.has_value()) return unexpected(next.error());
+        auto candidate = std::make_shared<const config::Runtime>(std::move(*next));
+        if (runtime_.compare_exchange_weak(old, candidate, std::memory_order_release,
+                                           std::memory_order_acquire)) {
+            tool_host_.cache().configure(candidate->tool_cache_capacity,
+                                         candidate->tool_cache_ttl_ms);
+            config_revision_.fetch_add(1, std::memory_order_release);
+            return {};
+        }
+    }
+}
+
+Result<void> Server::apply_gateway_caps(const std::size_t max_inflight,
+                                        const uint32_t max_switch) {
+    if (max_inflight == 0 || max_inflight > (1u << 20) || max_switch > 64) {
+        return unexpected(err("config:bad-runtime", "gateway caps out of range"));
+    }
+    auto compiled = std::make_shared<gateway::CompiledConfig>();
+    compiled->max_inflight = max_inflight;
+    compiled->max_switch = max_switch;
+    if (gateway_sink_) gateway_sink_(std::move(compiled));
+    gw_max_inflight_.store(max_inflight, std::memory_order_relaxed);
+    gw_max_switch_.store(max_switch, std::memory_order_relaxed);
+    config_revision_.fetch_add(1, std::memory_order_release);
+    return {};
+}
+
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     std::unique_ptr<Server> s(new Server());
     s->cfg_ = cfg;
@@ -1314,6 +1501,12 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
+    // R19 运行期快照：装配期一块儿定下来，之后只经 apply_* 原子换手。
+    s->runtime_.store(std::make_shared<const config::Runtime>(cfg.runtime),
+                      std::memory_order_release);
+    s->gw_max_inflight_.store(cfg.gw_max_inflight, std::memory_order_relaxed);
+    s->gw_max_switch_.store(cfg.gw_max_switch, std::memory_order_relaxed);
+    s->platform_owner_ = cfg.platform_owner;
     // 工具面默认装配（P15/P17）：内置确定性工具注册 + 向 ToolHost 声明。
     // 此前三者（registry/executor/host）在生产**全为零实例**，模型拿到的声明集为空，
     // 工具能力在部署形态下等于不存在。现在至少 text.echo / world.clock / tool.list

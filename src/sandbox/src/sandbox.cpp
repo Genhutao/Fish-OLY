@@ -1,6 +1,7 @@
 #include "oly/sandbox/sandbox.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace oly::sandbox {
 
@@ -29,83 +30,204 @@ const char* policy_source_name(const PolicySource s) {
     return "unknown";
 }
 
-Gate::Gate(Policy deployment_default, const PartialAction partial_action)
-    : default_(std::move(deployment_default)), partial_action_(partial_action) {}
+std::string capability_names(const Capability c) {
+    // 固定顺序 = 稳定文本（审计日志/REST 读面的可比性）
+    std::string out;
+    auto add = [&](const char* n, const bool on) {
+        if (!on) return;
+        if (!out.empty()) out += ",";
+        out += n;
+    };
+    add("fs_read", has_all(c, Capability::FsRead));
+    add("fs_write", has_all(c, Capability::FsWrite));
+    add("net", has_all(c, Capability::Net));
+    add("process", has_all(c, Capability::Process));
+    add("env", has_all(c, Capability::Env));
+    return out.empty() ? std::string{"none"} : out;
+}
+
+// ── BackendRegistry：读无锁，写 COW ───────────────────────────────────
+bool BackendRegistry::register_backend(const std::string name,
+                                       const std::shared_ptr<Backend> backend) {
+    if (name.empty() || backend == nullptr) return false;
+    std::lock_guard lk(write_mu_);
+    auto next = std::make_shared<Map>(*map_.load(std::memory_order_acquire));
+    (*next)[name] = backend;
+    map_.store(std::move(next), std::memory_order_release);
+    return true;
+}
+
+bool BackendRegistry::remove(const std::string& name) {
+    std::lock_guard lk(write_mu_);
+    auto next = std::make_shared<Map>(*map_.load(std::memory_order_acquire));
+    if (next->erase(name) == 0) return false;
+    map_.store(std::move(next), std::memory_order_release);
+    return true;
+}
+
+std::shared_ptr<Backend> BackendRegistry::get(const std::string& name) const {
+    const auto snap = map_.load(std::memory_order_acquire);
+    const auto it = snap->find(name);
+    return it == snap->end() ? nullptr : it->second;
+}
+
+std::vector<std::string> BackendRegistry::names() const {
+    std::vector<std::string> out;
+    const auto snap = map_.load(std::memory_order_acquire);
+    out.reserve(snap->size());
+    for (const auto& [k, v] : *snap) out.push_back(k);
+    return out;
+}
+
+std::size_t BackendRegistry::size() const {
+    return map_.load(std::memory_order_acquire)->size();
+}
+
+// ── Gate ──────────────────────────────────────────────────────────────
+Gate::Gate(const Policy deployment_default, const PartialAction partial_action) {
+    auto snap = std::make_shared<PolicySet>();
+    snap->default_policy = deployment_default;
+    snap->partial = partial_action;
+    policies_.store(std::move(snap), std::memory_order_release);
+    binding_.store(std::make_shared<const Binding>(), std::memory_order_release);
+}
+
+void Gate::mutate_policy(const std::function<void(PolicySet&)>& fn) {
+    std::lock_guard lk(policy_write_mu_);
+    auto next = std::make_shared<PolicySet>(*policies_.load(std::memory_order_acquire));
+    fn(*next);
+    policies_.store(std::move(next), std::memory_order_release);
+    policy_revision_.fetch_add(1, std::memory_order_release);
+}
 
 Result<void> Gate::approve_explicit(const Policy& p) {
-    if (p.session_id.empty())
-        return unexpected(err("sandbox:bad-policy", "显式批准缺 session_id"));
-    if (p.workspace_root.empty())
-        return unexpected(err("sandbox:bad-policy", "显式批准缺 workspace_root"));
-    explicit_[p.session_id] = p;
+    if (p.session_id.empty() || p.workspace_root.empty())
+        return unexpected(err("sandbox:bad-policy", "explicit approval needs session+workspace"));
+    mutate_policy([&](PolicySet& s) { s.explicit_policies[p.session_id] = p; });
     return {};
 }
 
 Result<void> Gate::remember_session(const Policy& p) {
-    if (p.session_id.empty())
-        return unexpected(err("sandbox:bad-policy", "会话策略缺 session_id"));
-    if (p.workspace_root.empty())
-        return unexpected(err("sandbox:bad-policy", "会话策略缺 workspace_root"));
-    recent_[p.session_id] = p;
+    if (p.session_id.empty() || p.workspace_root.empty())
+        return unexpected(err("sandbox:bad-policy", "session policy needs session+workspace"));
+    mutate_policy([&](PolicySet& s) { s.recent_policies[p.session_id] = p; });
     return {};
 }
 
-Result<Gate::Resolved> Gate::resolve(const Request& req) const {
-    // 显式批准 > 会话最近 > 部署默认
-    if (const auto it = explicit_.find(req.session_id); it != explicit_.end())
-        return Resolved{it->second, PolicySource::ExplicitApproval};
-    if (const auto it = recent_.find(req.session_id); it != recent_.end())
-        return Resolved{it->second, PolicySource::SessionRecent};
-    return Resolved{default_, PolicySource::DeploymentDefault};
+void Gate::set_deployment_default(const Policy& p) {
+    mutate_policy([&](PolicySet& s) { s.default_policy = p; });
+}
+
+void Gate::set_partial_action(const PartialAction a) {
+    mutate_policy([&](PolicySet& s) { s.partial = a; });
+}
+
+Result<void> Gate::select_backend(const BackendRegistry& registry, const std::string& name) {
+    auto backend = registry.get(name);
+    if (backend == nullptr)
+        return unexpected(err("sandbox:no-backend", "backend not registered by host: " + name));
+    auto next = std::make_shared<Binding>();
+    next->name = name;
+    next->backend = std::move(backend);
+    binding_.store(std::move(next), std::memory_order_release);
+    return {};
+}
+
+void Gate::clear_backend() noexcept {
+    binding_.store(std::make_shared<const Binding>(), std::memory_order_release);
+}
+
+Gate::Resolved Gate::resolve(const PolicySet& snap, const Request& req) const noexcept {
+    // 显式批准 > 会话最近 > 部署默认（unordered_map：O(1) 期望、无遍历）
+    if (const auto it = snap.explicit_policies.find(req.session_id);
+        it != snap.explicit_policies.end()) return {it->second, PolicySource::ExplicitApproval};
+    if (const auto it = snap.recent_policies.find(req.session_id);
+        it != snap.recent_policies.end()) return {it->second, PolicySource::SessionRecent};
+    return {snap.default_policy, PolicySource::DeploymentDefault};
+}
+
+Decision Gate::decide(const Request& req, const PolicySet& snap,
+                      const std::shared_ptr<Backend>& backend, const std::string& backend_name,
+                      const uint64_t now_ms) const {
+    // ① 熔断：连续失败达阈值后，冷却窗内直接拒绝（指数退避）
+    const auto next = next_attempt_ms_.load(std::memory_order_relaxed);
+    if (next != 0 && now_ms < next) {
+        return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
+                        Capability::None, backend_name, "sandbox:breaker-open"};
+    }
+
+    // ② 后端 fail-closed：无后端 / 不可用 → 拒绝，绝不裸跑
+    if (backend == nullptr || !backend->available()) {
+        return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
+                        Capability::None, backend_name, "sandbox:unavailable"};
+    }
+
+    // ③ 能力位裁决：工具所需能力必须全被后端覆盖（最小必要原则）
+    const auto caps = backend->capabilities();
+    if (!has_all(caps, req.required)) {
+        return Decision{false, backend->enforcement(), PolicySource::DeploymentDefault,
+                        caps, backend_name, "sandbox:capability-denied"};
+    }
+
+    // ④ 策略解析（三级来源）——来源随 Decision 归因，不能丢
+    const auto resolved = resolve(snap, req);
+
+    // ⑤ 部分强制处置：Reject 拒绝；Warn 显式携带 Partial（不得静默放行）
+    const auto enforcement = backend->enforcement();
+    if (enforcement == Enforcement::Partial) {
+        if (snap.partial == PartialAction::Reject) {
+            return Decision{false, Enforcement::Partial, resolved.source,
+                            caps, backend_name, "sandbox:partial-rejected"};
+        }
+        return Decision{true, Enforcement::Partial, resolved.source,
+                        caps, backend_name, "sandbox:partial-warned"};
+    }
+
+    // ⑥ Full：允许（策略来源随 Decision 归因）
+    consecutive_crashes_.store(0, std::memory_order_relaxed);
+    next_attempt_ms_.store(0, std::memory_order_relaxed);
+    return Decision{true, Enforcement::Full, resolved.source, caps, backend_name, {}};
+}
+
+Decision Gate::check(const Request& req, const uint64_t now_ms) const {
+    const auto snap = policies_.load(std::memory_order_acquire);
+    const auto binding = binding_.load(std::memory_order_acquire);
+    return decide(req, *snap, binding->backend, binding->name, now_ms);
 }
 
 Decision Gate::check(const Request& req, const std::shared_ptr<Backend>& backend,
-                     const uint64_t now_ms) {
-    // ① 熔断：连续失败达到阈值后，冷却窗内直接拒绝（指数退避）
-    if (breaker_open(now_ms))
-        return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
-                        "sandbox:breaker-open"};
-
-    // ② 后端 fail-closed：无后端 / 后端不可用 → 拒绝，绝不裸跑
-    if (backend == nullptr || !backend->available())
-        return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
-                        "sandbox:unavailable"};
-
-    // ③ 策略解析（三级来源）
-    auto r = resolve(req);
-    if (!r)
-        return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
-                        "sandbox:bad-policy"};
-
-    // ④ 部分强制处置：Reject 拒绝；Warn 显式携带 Partial（不得静默放行）
-    if (backend->enforcement() == Enforcement::Partial) {
-        if (partial_action_ == PartialAction::Reject)
-            return Decision{false, Enforcement::Partial, r->source, "sandbox:partial-rejected"};
-        return Decision{true, Enforcement::Partial, r->source, "sandbox:partial-warned"};
-    }
-
-    // ⑤ Full：允许（策略来源随 Decision 归因）
-    consecutive_crashes_ = 0;       // 半开成功即闭合
-    next_attempt_ms_ = 0;
-    return Decision{true, Enforcement::Full, r->source, {}};
+                     const uint64_t now_ms) const {
+    const auto snap = policies_.load(std::memory_order_acquire);
+    return decide(req, *snap, backend, {}, now_ms);
 }
 
 void Gate::on_backend_crash(const uint64_t now_ms) {
-    ++consecutive_crashes_;
-    // 第 n 次连续崩溃 → 退避 100·2^(n-1)，上界 30s
-    const std::uint32_t n = std::min<std::uint32_t>(consecutive_crashes_, 11);
-    const std::uint64_t backoff = std::min<std::uint64_t>(
-        kBackoffBaseMs << (n - 1), kBackoffCapMs);
-    next_attempt_ms_ = now_ms + backoff;
+    const auto n = std::min<uint32_t>(consecutive_crashes_.fetch_add(1) + 1, 11);
+    const auto backoff = std::min<uint64_t>(kBackoffBaseMs << (n - 1), kBackoffCapMs);
+    next_attempt_ms_.store(now_ms + backoff, std::memory_order_relaxed);
+    (void)kBreakThreshold;   // 阈值语义保留在文档/观测面（连续次数可见）
 }
 
 bool Gate::breaker_open(const uint64_t now_ms) const {
-    return next_attempt_ms_ != 0 && now_ms < next_attempt_ms_;
+    const auto next = next_attempt_ms_.load(std::memory_order_relaxed);
+    return next != 0 && now_ms < next;
 }
 
 void Gate::reset_breaker() noexcept {
-    consecutive_crashes_ = 0;
-    next_attempt_ms_ = 0;
+    consecutive_crashes_.store(0, std::memory_order_relaxed);
+    next_attempt_ms_.store(0, std::memory_order_relaxed);
+}
+
+PartialAction Gate::partial_action() const {
+    return policies_.load(std::memory_order_acquire)->partial;
+}
+
+std::string Gate::backend_name() const {
+    return binding_.load(std::memory_order_acquire)->name;
+}
+
+Policy Gate::deployment_default() const {
+    return policies_.load(std::memory_order_acquire)->default_policy;
 }
 
 }   // namespace oly::sandbox

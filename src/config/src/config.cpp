@@ -306,4 +306,38 @@ Result<void> validate_envelope(const Envelope& env) {
     return {};
 }
 
+bool RuntimePatch::empty() const noexcept {
+    return !deadline_ms.has_value() && !max_tokens.has_value() &&
+           !tool_cache_capacity.has_value() && !tool_cache_ttl_ms.has_value();
+}
+
+Result<Runtime> apply_runtime(const Runtime& base, const RuntimePatch& patch) {
+    Runtime out = base;
+    if (patch.deadline_ms.has_value()) {
+        if (*patch.deadline_ms == 0 || *patch.deadline_ms > 600'000) {
+            return unexpected(err("config:bad-runtime", "deadline_ms must be in (0,600000]"));
+        }
+        out.deadline_ms = *patch.deadline_ms;
+    }
+    if (patch.max_tokens.has_value()) {
+        if (*patch.max_tokens == 0 || *patch.max_tokens > 8192) {
+            return unexpected(err("config:bad-runtime", "max_tokens must be in (0,8192]"));
+        }
+        out.max_tokens = *patch.max_tokens;
+    }
+    if (patch.tool_cache_capacity.has_value()) {
+        if (*patch.tool_cache_capacity > 1'000'000) {
+            return unexpected(err("config:bad-runtime", "tool_cache_capacity too large"));
+        }
+        out.tool_cache_capacity = *patch.tool_cache_capacity;
+    }
+    if (patch.tool_cache_ttl_ms.has_value()) {
+        if (*patch.tool_cache_ttl_ms == 0 || *patch.tool_cache_ttl_ms > 86'400'000) {
+            return unexpected(err("config:bad-runtime", "tool_cache_ttl_ms out of range"));
+        }
+        out.tool_cache_ttl_ms = *patch.tool_cache_ttl_ms;
+    }
+    return out;
+}
+
 }   // namespace oly::config

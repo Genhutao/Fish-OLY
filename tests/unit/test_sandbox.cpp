@@ -5,7 +5,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <filesystem>
+#include <memory>
+#include <thread>
+#include <vector>
 
 using namespace oly;
 using namespace oly::sandbox;
@@ -140,4 +144,91 @@ TEST_CASE("P16 崩溃指数退避 + 连续失败熔断 + 半开恢复", "[p16]")
     for (int i = 0; i < 12; ++i) gate.on_backend_crash(0);
     CHECK(gate.breaker_open(29999));
     CHECK_FALSE(gate.breaker_open(30000));
+}
+
+TEST_CASE("能力位：按最小必要裁决，缺能力显式拒绝（通用性）", "[sandbox][cap]") {
+    class ReadOnlyBackend final : public Backend {
+    public:
+        Enforcement enforcement() const override { return Enforcement::Full; }
+        bool available() const override { return true; }
+        Capability capabilities() const override { return Capability::FsRead; }
+    };
+    Gate gate(make_policy("s"));
+    auto ro = std::make_shared<ReadOnlyBackend>();
+
+    auto a = req("s", "note.read");
+    a.required = Capability::FsRead;
+    const auto allowed = gate.check(a, ro, 0);
+    REQUIRE(allowed.allowed);
+    REQUIRE(has_all(allowed.granted, Capability::FsRead));
+    REQUIRE_FALSE(has_all(allowed.granted, Capability::Net));
+
+    auto b = req("s", "web.fetch");
+    b.required = Capability::FsRead | Capability::Net;
+    const auto denied = gate.check(b, ro, 0);
+    REQUIRE_FALSE(denied.allowed);
+    REQUIRE(denied.code == "sandbox:capability-denied");
+    REQUIRE(denied.granted == Capability::FsRead);
+
+    // 稳定文本（审计/GET 读面可比）
+    REQUIRE(capability_names(Capability::None) == "none");
+    REQUIRE(capability_names(Capability::FsRead | Capability::Net) == "fs_read,net");
+}
+
+TEST_CASE("后端注册表：只接受宿主注册过的名字（扩展性）", "[sandbox][cap]") {
+    Gate gate(make_policy("s"));
+    BackendRegistry reg;
+    auto full = std::make_shared<FakeBackend>(Enforcement::Full);
+    REQUIRE(reg.register_backend("host-job", full));
+    REQUIRE(reg.size() == 1);
+    REQUIRE_FALSE(reg.register_backend("", full));   // 空名非法
+
+    // REST 不能凭空声明后端：未注册的名字一律拒绝
+    REQUIRE_FALSE(gate.select_backend(reg, "made-up").has_value());
+    REQUIRE(gate.backend_name().empty());
+    REQUIRE(gate.select_backend(reg, "host-job").has_value());
+    REQUIRE(gate.backend_name() == "host-job");
+
+    const auto d = gate.check(req("s"), 0);   // 热路径走已选后端
+    REQUIRE(d.allowed);
+    REQUIRE(d.backend_name == "host-job");
+
+    // 蓝绿换手：注册表移除后，已选中的后端仍由 Gate 持引用跑完在途调用
+    reg.remove("host-job");
+    REQUIRE(gate.backend_name() == "host-job");
+    REQUIRE(gate.check(req("s"), 0).allowed);
+    REQUIRE_FALSE(gate.select_backend(reg, "host-job").has_value());  // 再选则失败
+}
+
+TEST_CASE("COW 快照：热调与并发 check 不互相污染（性能）", "[sandbox][cap]") {
+    Gate gate(make_policy("s"));
+    auto full = std::make_shared<FakeBackend>(Enforcement::Full);
+    BackendRegistry reg;
+    REQUIRE(reg.register_backend("full", full));
+    REQUIRE(gate.select_backend(reg, "full").has_value());
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> denied{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            for (int i = 0; i < 2000 && !stop.load(std::memory_order_relaxed); ++i) {
+                auto r = req("s", "note.read");
+                r.required = Capability::FsRead;
+                if (!gate.check(r, 0).allowed) denied.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (int i = 0; i < 200; ++i) {
+        auto p = gate.deployment_default();
+        p.limits.cpu_ms = static_cast<uint64_t>(i);
+        gate.set_deployment_default(p);
+        gate.set_partial_action(i % 2 == 0 ? PartialAction::Reject : PartialAction::Warn);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& th : readers) th.join();
+
+    REQUIRE(denied.load() == 0);                 // 快照换手不制造"半份策略"
+    REQUIRE(gate.policy_revision() >= 400);      // 每次换手都计数（可观测）
+    REQUIRE(gate.deployment_default().limits.cpu_ms == 199);
 }

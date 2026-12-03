@@ -156,6 +156,30 @@ struct Layer {
 //     （地板锁死后若仍超过 1，clamp 无论怎么缩都无解）。
 [[nodiscard]] Result<void> validate_envelope(const Envelope& env);
 
+// ── 运行期旋钮（R19 热重载面）────────────────────────────────────────
+// 与 Values 分开的理由：Values 是**行为语义**的一部分，进 ContentId 归因；
+// Runtime 是**执行资源/超时**的运营参数，变化不应改写 decision.recorded 的行为锚。
+// 两者都走"不可变快照 + 原子换手"，但只有 Runtime 允许进程内热调。
+struct Runtime {
+    uint64_t deadline_ms = 8000;            // 单次模型请求的总预算
+    uint32_t max_tokens = 128;              // 单次回复上限
+    std::size_t tool_cache_capacity = 64;   // P27 只读结果缓存条目数
+    uint64_t tool_cache_ttl_ms = 60'000;    // P27 缓存有效期
+    friend bool operator==(const Runtime&, const Runtime&) = default;
+};
+
+struct RuntimePatch {
+    std::optional<uint64_t> deadline_ms;
+    std::optional<uint32_t> max_tokens;
+    std::optional<std::size_t> tool_cache_capacity;
+    std::optional<uint64_t> tool_cache_ttl_ms;
+    [[nodiscard]] bool empty() const noexcept;
+};
+
+// 应用补丁：只接受**自洽**的旋钮（0 上限/负预算没有合理语义）。坏补丁整体拒绝，
+// 不做"部分生效"——半份配置比没有配置危险。
+[[nodiscard]] Result<Runtime> apply_runtime(const Runtime& base, const RuntimePatch& patch);
+
 // dump 视图（P03）：平台包络 + 基线值 + ContentId 的键值文本（oly dump-config 输出；
 // content_id 与 decision.recorded 归因同源——同 id 同行为的一致性锚）。
 struct DumpView {

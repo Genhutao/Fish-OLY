@@ -242,10 +242,11 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::assemble(
     record_prepared(ctx, board);   // P08：模型可见即已记录（提交网关之前，shadow 层）
 
     gateway::CompletionRequest req;
+    const auto rt = face.runtime_source ? face.runtime_source() : config::Runtime{};
     req.priority = gateway::Priority::P2_Ambient;
     req.prompt = render_prompt(board);
-    req.max_tokens = 128;
-    req.deadline_ms = ctx.now_ms + 8000;
+    req.max_tokens = rt.max_tokens;
+    req.deadline_ms = ctx.now_ms + rt.deadline_ms;
     req.trace = ctx.tick;
     req.actor = persona_;
     req.on_behalf_of = ctx.session != nullptr ? ctx.session->owner : domain::PrincipalId{};

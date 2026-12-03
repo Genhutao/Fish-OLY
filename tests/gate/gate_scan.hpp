@@ -89,6 +89,14 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/gateway/src/http_provider.cpp", "std::thread", "HTTP 供应商 IO 线程启动"},
         {"src/gateway/src/http_provider.cpp", "std::mutex", "供应商结果槽守卫"},
         {"src/gateway/src/http_provider.cpp", "std::lock_guard", "供应商结果槽守卫"},
+        // R19 sandbox：COW 不可变快照 + 原子换手；写锁只保护写写竞争，
+        // check() 热路径 atomic_load + 哈希/位运算，零锁（扩展性/性能）。
+        {"src/sandbox/include/oly/sandbox/sandbox.hpp", "std::mutex", "策略/后端表写侧 COW 守卫"},
+        {"src/sandbox/src/sandbox.cpp", "std::lock_guard", "写侧短临界区"},
+        // R19 工具缓存：ToolHost 跨会话 loop 共享，热调线程改写容量/TTL 与
+        // 会话 loop 的 get/put 可能并发 → 单一短临界区；不跨 co_await、不自起线程。
+        {"src/tool/include/oly/tool/tool_gate.hpp", "std::mutex", "工具缓存共享守卫"},
+        {"src/tool/src/tool_gate.cpp", "std::lock_guard", "工具缓存短临界区"},
         // E3.1 writer 车道（P25 预算表 store_writer=1：专用写线程形态，非 loop 内并发）
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::mutex", "writer 车道队列（专用线程）"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::condition_variable", "writer 车道唤醒"},

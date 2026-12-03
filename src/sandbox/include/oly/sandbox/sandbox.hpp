@@ -1,34 +1,30 @@
 // OLY · sandbox —— 逐调用沙箱策略与 fail-closed（P16，docs/14 §3 M2-7；
 // 提案 12 §3/§7 / dsh sandbox 模式与强制完整性）。
 //
-// 问题：没有"策略逐调用携带"与"部分强制"概念——工具调用要么全裸跑，
-// 要么静默降级，出错面不可归因。
+// 三条设计原则（2026-12-04 重做）：
+//   ① 通用性：后端能力从 Full/Partial 二分升级为**能力位**（文件读/写、网络、
+//      进程、环境变量）。工具声明"本次调用需要哪些能力"，门只放行"后端覆盖
+//      且策略允许"的集合——一个只读文件工具不必因为有网络后端就被当成全能。
+//   ② 扩展性：后端宿主在装配期按名字注册实现，热调时只做**选择/换手**；
+//      REST 不能凭空声明能力（那等于用口头承诺代替隔离，是安全剧场）。
+//   ③ 性能：热路径只读两份 atomic<shared_ptr<const T>>（策略快照 + 当前后端），
+//      无锁查表、能力位与；写路径 copy-on-write 整份快照并原子换手，
+//      所以"热调"不会让正在进行的调用看到半份配置。
 //
-// 设计落点：
-//   · SandboxPolicy{workspace_root, extra_writable_roots, session_id, limits}
-//     每次 tools/call 前解析，来源优先级：**显式批准 > 会话最近 > 部署默认**。
-//   · 后端只声明能力：enforcement ∈ {Full, Partial} + available()。
-//     Partial 后端按配置 partial_action 处置：Reject（Windows 默认，风险 3）
-//     或 Warn——两条路都**不得静默放行**：Warn 的 Decision.enforcement=Partial
-//     显式携带，调用方必须记录（Full 才是唯一可静默的形态）。
-//   · **无后端 / 后端不可用 → SANDBOX_UNAVAILABLE fail-closed**：拒绝调用，
-//     绝不裸跑。
-//   · limits 对齐 cpu/memory/file_size/open_files/processes（0 = 不限）。
-//   · 插件（后端宿主）崩溃：指数退避（base 100ms，2^n，上界 30s），
-//     连续失败达阈值熔断（open），冷却期满半开——一次成功即闭合归零。
-//   · 宿主蓝绿替换（P22）保证后端升级不断连：Gate 只持 shared_ptr<Backend>，
-//     换后端 = 换指针，在途请求持旧引用跑完。
-//
-// 线程契约：Gate 属一个 loop（同 OlyContext 约定），串行访问零锁。
+// fail-closed 不变：无后端 / 后端不可用 / 缺能力 / 熔断 → 显式拒绝，绝不裸跑。
 #pragma once
 
 #include "oly/core/result.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace oly::sandbox {
@@ -41,6 +37,27 @@ const char* partial_action_name(PartialAction a);
 
 enum class PolicySource : uint8_t { ExplicitApproval = 1, SessionRecent = 2, DeploymentDefault = 3 };
 const char* policy_source_name(PolicySource s);
+
+// 能力位（可组合）：工具按最小必要声明，门按位裁决。
+enum class Capability : uint32_t {
+    None = 0,
+    FsRead = 1u << 0,
+    FsWrite = 1u << 1,
+    Net = 1u << 2,
+    Process = 1u << 3,
+    Env = 1u << 4,
+    All = FsRead | FsWrite | Net | Process | Env,
+};
+constexpr Capability operator|(const Capability a, const Capability b) noexcept {
+    return static_cast<Capability>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+constexpr Capability operator&(const Capability a, const Capability b) noexcept {
+    return static_cast<Capability>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+constexpr bool has_all(const Capability have, const Capability need) noexcept {
+    return (have & need) == need;
+}
+std::string capability_names(Capability c);   // 稳定文本（审计/GET 读面）
 
 struct Limits {
     uint64_t cpu_ms = 0;         // 0 = 不限（真钳制由后端执行；模块只携带）
@@ -60,68 +77,119 @@ struct Policy {
 struct Request {
     std::string session_id;
     std::string tool_name;
+    Capability required = Capability::None;   // 最小必要能力；默认无系统调用面
 };
 
 struct Decision {
     bool allowed = false;
     Enforcement enforcement = Enforcement::Full;
     PolicySource source = PolicySource::DeploymentDefault;
-    std::string code;    // 拒绝/告警码：sandbox:unavailable / sandbox:partial-rejected /
-                         // sandbox:breaker-open / sandbox:bad-policy（允许时为空）
+    Capability granted = Capability::None;    // 本次实际授予（归因，不参与裁决）
+    std::string backend_name;                 // 空 = 无后端（拒绝）
+    std::string code;    // 拒绝/告警码：sandbox:unavailable / sandbox:capability-denied …
 };
 
 // 后端抽象：宿主实现（Windows Job Object / Linux namespaces…）。蓝绿替换 =
-// 换 shared_ptr，Gate 不感知。
+// 换 shared_ptr，Gate 不感知。capabilities() 是**宿主代码声明**的能力事实，
+// 不是 REST 可以改的配置——这条边界是 fail-closed 能成立的前提。
 class Backend {
 public:
     virtual ~Backend() = default;
     virtual Enforcement enforcement() const = 0;
     virtual bool available() const = 0;
+    // 默认按 enforcement 推导：Full=全部，Partial=只读文件（最保守的可验证子集）
+    virtual Capability capabilities() const {
+        return enforcement() == Enforcement::Full ? Capability::All : Capability::FsRead;
+    }
+};
+
+// 宿主后端注册表：装配期注册、运行期只允许按名字选择。
+// 读侧 atomic_load（无锁）；写侧 COW 整张表（热调不打断在途调用）。
+class BackendRegistry {
+public:
+    bool register_backend(std::string name, std::shared_ptr<Backend> backend);
+    bool remove(const std::string& name);
+    std::shared_ptr<Backend> get(const std::string& name) const;
+    std::vector<std::string> names() const;
+    std::size_t size() const;
+
+private:
+    using Map = std::map<std::string, std::shared_ptr<Backend>>;
+    std::atomic<std::shared_ptr<const Map>> map_{std::make_shared<const Map>()};
+    mutable std::mutex write_mu_;   // 只保护写写竞争；读侧完全无锁
 };
 
 class Gate {
 public:
-    // deployment_default：部署默认策略（兜底）；partial_action：Windows 默认 Reject（风险 3）
     explicit Gate(Policy deployment_default = {}, PartialAction partial_action = PartialAction::Reject);
 
     // ── 策略登记（来源三级）────────────────────────────────────────────
-    // 显式批准：用户/管理面逐会话批准（覆盖会话最近）。空 workspace_root 拒绝。
     Result<void> approve_explicit(const Policy& p);
-    // 会话最近批准（显式未登记时的次选）。
     Result<void> remember_session(const Policy& p);
+    // R19 热调：部署默认 / Partial 处置整体换手（COW，读侧零锁）
+    void set_deployment_default(const Policy& p);
+    void set_partial_action(PartialAction a);
+
+    // ── 后端管理（只选宿主注册过的名字）────────────────────────────────
+    Result<void> select_backend(const BackendRegistry& registry, const std::string& name);
+    void clear_backend() noexcept;
 
     // ── 每次 tools/call 前的强制点 ─────────────────────────────────────
-    Decision check(const Request& req, const std::shared_ptr<Backend>& backend, uint64_t now_ms);
+    // 热路径：读策略快照 + 当前后端快照，无锁查表 + 位运算。
+    Decision check(const Request& req, uint64_t now_ms) const;
+    // 兼容/测试形态：显式指定后端（不查注册表），语义与上面完全一致。
+    Decision check(const Request& req, const std::shared_ptr<Backend>& backend,
+                   uint64_t now_ms) const;
 
-    // ── 崩溃退避与熔断（后端宿主崩溃时由宿主回调）──────────────────────
+    // ── 崩溃退避与熔断 ─────────────────────────────────────────────────
     void on_backend_crash(uint64_t now_ms);
-    // 熔断当前是否打开（now_ms 在冷却窗内 → true）
     bool breaker_open(uint64_t now_ms) const;
-    // 半开成功（check 通过一次）自动闭合归零；手动复位留给测试/运维
     void reset_breaker() noexcept;
 
     // 观测面
-    std::uint32_t consecutive_crashes() const noexcept { return consecutive_crashes_; }
-    PartialAction partial_action() const noexcept { return partial_action_; }
+    uint32_t consecutive_crashes() const noexcept {
+        return consecutive_crashes_.load(std::memory_order_relaxed);
+    }
+    PartialAction partial_action() const;
+    std::string backend_name() const;
+    Policy deployment_default() const;
+    std::size_t policy_revision() const noexcept {
+        return policy_revision_.load(std::memory_order_acquire);
+    }
 
 private:
+    struct PolicySet {
+        Policy default_policy;
+        PartialAction partial = PartialAction::Reject;
+        std::unordered_map<std::string, Policy> explicit_policies;
+        std::unordered_map<std::string, Policy> recent_policies;
+    };
+    struct Binding {
+        std::string name;
+        std::shared_ptr<Backend> backend;
+    };
+
     struct Resolved {
         Policy policy;
         PolicySource source = PolicySource::DeploymentDefault;
     };
-    Result<Resolved> resolve(const Request& req) const;
+    Resolved resolve(const PolicySet& snap, const Request& req) const noexcept;
+    Decision decide(const Request& req, const PolicySet& snap,
+                    const std::shared_ptr<Backend>& backend, const std::string& backend_name,
+                    uint64_t now_ms) const;
+    void mutate_policy(const std::function<void(PolicySet&)>& fn);
 
-    Policy default_;
-    PartialAction partial_action_;
-    std::map<std::string, Policy> explicit_;     // 显式批准（覆盖会话最近）
-    std::map<std::string, Policy> recent_;       // 会话最近
+    std::atomic<std::shared_ptr<const PolicySet>> policies_;
+    std::atomic<std::shared_ptr<const Binding>> binding_;
+    mutable std::mutex policy_write_mu_;
+    std::atomic<std::size_t> policy_revision_{0};
 
-    // 崩溃退避（毫秒）：base 100ms，2^n，上界 30s；连续 5 次熔断
-    std::uint32_t consecutive_crashes_ = 0;
-    std::uint64_t next_attempt_ms_ = 0;   // 0 = 不在退避窗
-    static constexpr std::uint32_t kBreakThreshold = 5;
-    static constexpr std::uint64_t kBackoffBaseMs = 100;
-    static constexpr std::uint64_t kBackoffCapMs = 30000;
+    // 熔断计数全原子：热路径不与写路径共享可变状态
+    mutable std::atomic<uint32_t> consecutive_crashes_{0};
+    mutable std::atomic<uint64_t> next_attempt_ms_{0};
+    static constexpr uint32_t kBreakThreshold = 5;
+    static constexpr uint64_t kBackoffBaseMs = 100;
+    static constexpr uint64_t kBackoffCapMs = 30000;
 };
 
 }   // namespace oly::sandbox

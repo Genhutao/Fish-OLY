@@ -215,7 +215,20 @@ GateResult ToolGate::finish_turn() {
 ToolCache::ToolCache(const std::size_t capacity, const uint64_t ttl_ms)
     : capacity_(capacity == 0 ? 1 : capacity), ttl_ms_(ttl_ms) {}
 
+void ToolCache::configure(const std::size_t capacity, const uint64_t ttl_ms) {
+    std::lock_guard lk(mu_);
+    capacity_ = capacity == 0 ? 1 : capacity;
+    ttl_ms_ = ttl_ms;
+    // 缩容立即生效（最久未用先走），不等待自然淘汰
+    while (map_.size() > capacity_) {
+        map_.erase(order_.back());
+        order_.pop_back();
+        ++stats_.evictions;
+    }
+}
+
 std::optional<CacheEntry> ToolCache::get(const CacheKey& key, const uint64_t now_ms) {
+    std::lock_guard lk(mu_);
     if (!enabled_) {
         ++stats_.misses;   // 关闭态也计数：开关的效果必须可观测
         return std::nullopt;
@@ -239,6 +252,7 @@ std::optional<CacheEntry> ToolCache::get(const CacheKey& key, const uint64_t now
 }
 
 void ToolCache::put(const CacheKey& key, CacheEntry entry, const uint64_t now_ms) {
+    std::lock_guard lk(mu_);
     if (!enabled_) return;
     if (entry.stored_ms == 0) entry.stored_ms = now_ms;
     const auto it = map_.find(key);
@@ -272,10 +286,12 @@ void ToolCache::erase_all_for(const std::string& tool_id) {
 }
 
 void ToolCache::invalidate(const InvalidateReason why, const std::string_view tool_id) {
+    std::lock_guard lk(mu_);
     if (why == InvalidateReason::ToolUpgrade && !tool_id.empty()) {
         erase_all_for(std::string{tool_id});
     } else {
-        clear();
+        map_.clear();
+        order_.clear();
     }
     ++stats_.invalidations;
     OLY_LOG_DEBUG(tool, "tool cache invalidate reason={} size={}",
@@ -283,11 +299,23 @@ void ToolCache::invalidate(const InvalidateReason why, const std::string_view to
 }
 
 void ToolCache::invalidate_tool(const std::string_view tool_id) {
+    std::lock_guard lk(mu_);
     erase_all_for(std::string{tool_id});
     ++stats_.invalidations;
 }
 
-void ToolCache::clear() noexcept {
+ToolCache::Stats ToolCache::stats() const {
+    std::lock_guard lk(mu_);
+    return stats_;
+}
+
+std::size_t ToolCache::size() const {
+    std::lock_guard lk(mu_);
+    return map_.size();
+}
+
+void ToolCache::clear() {
+    std::lock_guard lk(mu_);
     map_.clear();
     order_.clear();
 }

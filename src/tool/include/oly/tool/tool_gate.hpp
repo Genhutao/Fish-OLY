@@ -21,11 +21,13 @@
 #pragma once
 
 #include "oly/core/id.hpp"
+#include "oly/sandbox/sandbox.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -46,6 +48,8 @@ struct ToolDecl {
     uint32_t version = 1;         // 主版本（升级 → 缓存失效）
     bool pure_readonly = false;   // P27：唯一可缓存的类型
     Isolation isolation = Isolation::External;   // 默认要求沙箱
+    // 最小必要能力：外部工具由宿主按实现声明，内置纯工具默认 None。
+    sandbox::Capability required_caps = sandbox::Capability::None;
     friend bool operator==(const ToolDecl&, const ToolDecl&) = default;
 };
 
@@ -170,6 +174,10 @@ public:
     // 可缓存性由声明决定：写类工具永不缓存（put 直接拒绝并计 bypass）
     static bool cacheable(const ToolDecl& d) noexcept { return d.pure_readonly; }
 
+    // 热调（R19）：容量/TTL 从服务器运行时快照改写。ToolHost 跨会话 loop 共享，
+    // 写可能来自 API 线程、读写可能来自会话 loop → 所有访问必须走同一把锁。
+    void configure(std::size_t capacity, uint64_t ttl_ms);
+
     std::optional<CacheEntry> get(const CacheKey& key, uint64_t now_ms);
     void put(const CacheKey& key, CacheEntry entry, uint64_t now_ms);
 
@@ -177,13 +185,14 @@ public:
     void invalidate(InvalidateReason why, std::string_view tool_id = {});
     void invalidate_tool(std::string_view tool_id);
 
-    Stats stats() const noexcept { return stats_; }
-    std::size_t size() const noexcept { return map_.size(); }
-    void clear() noexcept;
+    Stats stats() const;
+    std::size_t size() const;
+    void clear();
 
 private:
     void erase_all_for(const std::string& tool_id);
 
+    mutable std::mutex mu_;
     std::size_t capacity_;
     uint64_t ttl_ms_;
     bool enabled_ = true;

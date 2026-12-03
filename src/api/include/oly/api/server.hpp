@@ -12,9 +12,11 @@
 #include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
+#include "oly/gateway/gateway.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/memory/memory_writer.hpp"
 #include "oly/relation/relation.hpp"
+#include "oly/sandbox/sandbox.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
@@ -26,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -60,6 +63,11 @@ struct ServerConfig {
     // **同一份**包络贯穿会话预检与 finalize——两处取不同源会让"承诺边界"与
     // "实际钳制"分歧（§6.11 的教训）。
     config::Envelope envelope{};
+    // 运行期旋钮（R19）：原子快照热调，不进 ContentId（资源参数 ≠ 行为语义）。
+    config::Runtime runtime{};
+    // 平台配置Owner：热调是平台级动作，不挂在任何会话上。在正式世界级授权面
+    // 落地前，显式指定引导 root 为唯一持有者（不靠"随便哪个会话的 Owner"兜底）。
+    std::optional<domain::PrincipalId> platform_owner{};
     // 技能清单（部署下发，OLY_SKILLS_FILE；空 = Skills 槽缺席）。
     // 只描述"模型能调用什么"，不伪造实现：清单里的技能必须有对应工具声明，
     // 否则模型会按清单去调用不存在的工具。
@@ -83,6 +91,35 @@ public:
     tool::ToolRegistry& tool_registry() noexcept { return tool_registry_; }
     // 技能目录（只读；生产挂着 StaticProvider 时快照恒完整）
     const skill::Catalog& skill_catalog() const noexcept { return skill_catalog_; }
+
+    // ── 热重载面（R19）────────────────────────────────────────────────
+    // 一次 load = 一份一致视图；会话 loop 每拍只取一次快照（无锁、无部分生效）。
+    config::Runtime runtime_snapshot() const {
+        return *runtime_.load(std::memory_order_acquire);
+    }
+    uint64_t config_revision() const noexcept {
+        return config_revision_.load(std::memory_order_acquire);
+    }
+    // 网关广播口由 server_main 在 Domain 装配后注入；API 线程只投递，
+    // 绝不触碰网关状态机（07 §1 单写者域纪律）。
+    void set_gateway_config_sink(
+        std::function<void(std::shared_ptr<const gateway::CompiledConfig>)> sink) {
+        gateway_sink_ = std::move(sink);
+    }
+    // 坏补丁整体拒绝，revision 不动；成功则原子换手 + 同步工具缓存/网关广播。
+    Result<void> apply_runtime_patch(const config::RuntimePatch& patch);
+    Result<void> apply_gateway_caps(std::size_t max_inflight, uint32_t max_switch);
+    std::size_t gw_max_inflight() const noexcept {
+        return gw_max_inflight_.load(std::memory_order_relaxed);
+    }
+    uint32_t gw_max_switch() const noexcept {
+        return gw_max_switch_.load(std::memory_order_relaxed);
+    }
+    bool is_platform_owner(const domain::PrincipalId who) const noexcept {
+        return platform_owner_.has_value() && *platform_owner_ == who;
+    }
+    sandbox::Gate& sandbox_gate() noexcept { return sandbox_gate_; }
+    sandbox::BackendRegistry& sandbox_backends() noexcept { return sandbox_backends_; }
     // 关系路派生索引快照（随 View 换手在写者线程重建；无锁读）。
     std::shared_ptr<const relation::RelationIndex> relation() const noexcept {
         return relation_index_.load(std::memory_order_acquire);
@@ -121,10 +158,19 @@ private:
     // （Isolation::InProcess），部署清单进来的工具默认 External——没有沙箱后端时
     // 一律 fail-closed，不会因为"忘了接后端"就裸跑。
     tool::ToolRegistry tool_registry_;
-    sandbox::Gate tool_gate_;
-    tool::ToolExecutor tool_executor_{tool_registry_, tool_gate_};
+    // 唯一沙箱强制点：工具执行与 REST 热调共用同一 Gate（策略/后端换手可见）
+    sandbox::BackendRegistry sandbox_backends_;
+    sandbox::Gate sandbox_gate_;
+    tool::ToolExecutor tool_executor_{tool_registry_, sandbox_gate_};
     session::ToolHost tool_host_;
     skill::Catalog skill_catalog_;   // 部署清单来源；空表 = 目录可用但无技能
+    std::atomic<std::shared_ptr<const config::Runtime>> runtime_{
+        std::make_shared<const config::Runtime>()};
+    std::atomic<uint64_t> config_revision_{0};
+    std::atomic<std::size_t> gw_max_inflight_{256};
+    std::atomic<uint32_t> gw_max_switch_{2};
+    std::function<void(std::shared_ptr<const gateway::CompiledConfig>)> gateway_sink_;
+    std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
 };

@@ -135,6 +135,7 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
     cfg.snapshot_root = dir / "snap";
     cfg.session_loops = 2;
     cfg.tick_period_ms = 50;
+    cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     auto srv = oly::api::Server::create(cfg);
     REQUIRE(srv.has_value());
     auto& s = **srv;
@@ -227,6 +228,61 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
     {
         const auto res = http_call(*port, http::verb::get, "/v1/tools", {});
         REQUIRE(res.result_int() == 401);   // 同上：读面也要 token
+    }
+    {
+        // R19 热调：PATCH → 原子快照 → GET 读到新值，revision 前进。
+        const auto before = http_call(*port, http::verb::get, "/v1/config", {},
+                                      {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(before.result_int() == 200);
+        REQUIRE(http_body(before).find("\"deadline_ms\":8000") != std::string::npos);
+
+        const auto patched = http_call(
+            *port, http::verb::patch, "/v1/config",
+            R"({"deadline_ms":3000,"max_tokens":64,"gw_max_inflight":512})",
+            {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(patched.result_int() == 200);
+        const auto body = http_body(patched);
+        REQUIRE(body.find("\"deadline_ms\":3000") != std::string::npos);
+        REQUIRE(body.find("\"max_tokens\":64") != std::string::npos);
+        REQUIRE(body.find("\"max_inflight\":512") != std::string::npos);
+        const bool revision_ok = body.find("\"revision\":1") != std::string::npos ||
+                                 body.find("\"revision\":2") != std::string::npos;
+        REQUIRE(revision_ok);
+
+        const auto after = http_call(*port, http::verb::get, "/v1/config", {},
+                                     {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(http_body(after).find("\"deadline_ms\":3000") != std::string::npos);
+
+        // 坏补丁整体拒绝：unknown key 与越界值都不改 revision / 不改快照
+        const auto bad = http_call(*port, http::verb::patch, "/v1/config",
+                                   R"({"deadline_ms":0})",
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(bad.result_int() == 400);
+        const auto typo = http_call(*port, http::verb::patch, "/v1/config",
+                                    R"({"deadline_mx":3000})",
+                                    {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(typo.result_int() == 400);
+        const auto after2 = http_call(*port, http::verb::get, "/v1/config", {},
+                                      {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(http_body(after2).find("\"deadline_ms\":3000") != std::string::npos);
+    }
+    {
+        // R19 sandbox 读面/热调：能力位可读、REST 不能凭空声明后端
+        const auto get = http_call(*port, http::verb::get, "/v1/sandbox", {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(get.result_int() == 200);
+        REQUIRE(http_body(get).find("\"backend\":\"\"") != std::string::npos);
+        const auto patch = http_call(*port, http::verb::patch, "/v1/sandbox",
+                                     R"({"partial_action":"warn","cpu_ms":1000})",
+                                     {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(patch.result_int() == 200);
+        const auto bad = http_call(*port, http::verb::post, "/v1/sandbox/backend",
+                                   R"({"name":"made-up"})",
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(bad.result_int() == 404);   // 宿主没注册过 → 拒绝（不靠口头承诺）
+        const auto noauth = http_call(*port, http::verb::patch, "/v1/sandbox",
+                                      R"({"partial_action":"warn"})");
+        REQUIRE(noauth.result_int() == 401);
     }
 
     // ── REST：消息投递（幂等重放）+ 命令状态轮询 ──────────────────

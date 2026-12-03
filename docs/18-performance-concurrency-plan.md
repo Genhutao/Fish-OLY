@@ -718,6 +718,39 @@ provider 也没有 refresh，`Catalog` 全库零实例——Skills 槽恒空，�
 {"complete":true,"skills":[{"name":"courtyard.sweep",...}]}
 ```
 
+**5.19 R19 可配置项扩展与热重载接口（✅ 已完成）**
+
+**配置面**：新增 `config::Runtime`（`deadline_ms / max_tokens / tool_cache_capacity /
+tool_cache_ttl_ms`）。它**刻意不进 `Values`/ContentId**——Values 是行为语义（写进
+`decision.recorded` 的归因锚），Runtime 是资源/超时参数，热调不该改写行为归因。
+
+- `GET /v1/config`：revision + runtime + gateway 上限，一次 load 得到一致视图；
+- `PATCH /v1/config`：平台 Owner 专用；**未知键/坏值 400 且 revision 不动**
+  （"写错键名静默忽略"等于没配）；成功则 CAS 原子换手 + 同步工具缓存容量/TTL；
+- 网关改动经 `Domain::publish_compiled` **广播到每个 loop**，API 线程只投递，
+  不触碰网关状态机（07 §1 单写者纪律）。实测 PATCH 后 `revision=2`、
+  `deadline_ms=4000`、`gw_max_switch=3` 立即生效。
+- 消费点：`DeliberationDriver::assemble` 每轮从 `runtime_source` 取**一份**值快照
+  （同一拍的 deadline/max_tokens 不会前后不一致）。
+- 顺带修掉一个潜伏竞态：`ToolHost` 跨会话 loop 共享，`ToolCache` 此前零锁；
+  热调线程改容量/TTL 与会话 loop 的 get/put 会并发 → 单一短临界区（门禁登记）。
+
+**sandbox 按三原则重做**：
+
+| 原则 | 落地 |
+|---|---|
+| 通用性 | `Capability` 位（fs_read/fs_write/net/process/env）取代 Full/Partial 二分；工具声明最小必要能力，门按位裁决，缺能力 `sandbox:capability-denied` 显式拒绝 |
+| 扩展性 | `BackendRegistry` 宿主按名字注册实现；REST 只能**选择**已注册后端，不能凭空声明能力（否则是安全剧场）。Gate 持 current binding，`check()` 零锁读，蓝绿换手在途仍持旧引用 |
+| 性能 | 策略与后端各一份 `atomic<shared_ptr<const T>>`；写侧 COW 整份换手、读侧 `atomic_load` + `unordered_map` + 位与；熔断计数全原子。4 线程 × 2000 次 check 同时 400 次策略换手，拒绝数 0 |
+
+`GET /v1/sandbox` 暴露 `{backend, available, enforcement, capabilities, partial_action,
+policy_revision, registered}`；`POST /v1/sandbox/backend {"name":...}` 选宿主后端；
+`PATCH /v1/sandbox` 热调部署策略与 Partial 处置。生产默认**零注册后端**——
+External 工具继续 fail-closed，不做"口头 Full"的假后端。
+
+验证：全量 22093 断言 / 344 用例绿；e2e 覆盖 PATCH→GET、坏补丁/未知键 400、
+sandbox 404（未注册名字）、401；门禁登记新增 3 处锁；server 冒烟三条路径符合预期。
+
 **5.8 工具执行闭环（✅ 已完成）**
 
 `ToolInvoke` 此前只落 `tool_call.invoked` 事实、没有执行器，`sandbox::Gate`

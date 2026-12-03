@@ -58,7 +58,8 @@ ExecOutcome ToolExecutor::run(const ToolCall& call, const std::string_view sessi
     // ② 外部工具：sandbox 强制点在前，fail-closed，绝不先执行后判。
     if (entry->decl.isolation == Isolation::External) {
         sandbox::Decision decision = gate_.check(
-            sandbox::Request{std::string(session_id), call.name}, backend, now_ms);
+            sandbox::Request{std::string(session_id), call.name, entry->decl.required_caps},
+            backend, now_ms);
         if (!decision.allowed) {
             // 归因展开到"为什么被拒"（enforcement/source 是拒绝语义的一部分，
             // 只看 code 分不清"策略不允许"与"后端不可用"）。

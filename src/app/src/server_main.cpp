@@ -158,6 +158,8 @@ int main(const int argc, char** argv) {
     cfg.port = port;
     cfg.store_root = root_dir / "seg";
     cfg.snapshot_root = root_dir / "snap";
+    // R19 平台配置 Owner：引导 root（无世界级授权面前的显式持有者）
+    cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     // 部署期定容（docs/16 L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
@@ -344,6 +346,7 @@ int main(const int argc, char** argv) {
         session::DeliberationConfig dcfg;
         dcfg.memory = &s.memory();
         dcfg.skill_catalog = &s.skill_catalog();   // Skills 槽（P17 目录快照）
+        dcfg.runtime_source = [&s] { return s.runtime_snapshot(); };   // R19 热调快照
         dcfg.relation_source = [&s] { return s.relation(); };   // 关系路召回（只读快照）
         auto driver = std::make_unique<session::DeliberationDriver>(
             persona_pid, gw_domain.gateway_at(gi),
@@ -357,6 +360,10 @@ int main(const int argc, char** argv) {
             OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
         }
     }
+    // R19 热调：API 线程只投递编译快照，网关状态仍归各自 loop（单写者域不破）。
+    s.set_gateway_config_sink([&gw_domain](auto cfg) {
+        gw_domain.publish_compiled(std::move(cfg));
+    });
     gw_domain.start();
 
     const auto actual = s.start();
