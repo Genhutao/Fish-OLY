@@ -124,9 +124,12 @@
   presence 折叠是**纯赋值**（`r.presence[key] = Presence{...}`），快照叠加 + 全量折叠
   幂等，重复只付 CPU 不产生错值。→ 改 `read_range(snap.seq+1, …)` 会让幂等集缺锚前
   命令，反而引入"重启后可重复提交"的真 bug。**不采纳该建议。**
-- `world_ref` 仍**零赋值点**（`deliberation.hpp:65` 默认 nil）→ 配额世界维永远旁路。
-  键语义有两种候选：canon 内容 ID（`docs/02:68` 的说法）或世界/会话 ID；两者对
-  "切换 canon 是否重置世界预算"给出相反结论，**需拍板**，不擅自选。
+- `world_ref` **已接线（R24）**：`DeliberationDriver::world_ref_of` 从 `ctx.session->canon`
+  派生（`sha256(canon)`），缓存按 canon 字符串比较失效。语义由 `docs/09:31` 已定——
+  「世界 = 同 canon 会话族」——故不存在"两选一"：切换 canon 即换世界、预算周期重置，
+  这是定义而非副作用；显式注入 `cfg.world_ref` 仍优先（测试/直连可钉死）；空 canon = nil
+  旁路（不把"没写世界观"的会话合并成一个假世界）。值同时进 `DecisionTrace::world_ref`
+  （归因原料，不只是喂网关）。
 
 **R9 REST 消息尾窗重启后静默截断**（高，**已修 FIX-5**）
 - `msg_tail_`（`server.cpp:329`）由提交事件增量构建，重启后只含新事件；
@@ -209,12 +212,11 @@
 - 影响：深史会话的一次 REST 读会冻结同 io 分片上的所有 WS 连接。
 - 建议：缓存只读 `SegmentStore` + 索引，replay 移出 io 线程。
 
-**P6 fsync 实际未启用（D1，高）**
-- `store.hpp:24` `fsync_on_commit = false`，全仓无任何地方设为 true；
-  `store.cpp:359-363` 的 `sync()` 只做 `fflush`，`_commit/fsync` 分支永不执行。
-- 影响：与「先持久后可见」的 durability 声明不符——掉电可能丢失已确认事件。
-- 建议：生产装配显式启用；writer 车道把 fsync 纳入组提交窗口；
-  在 nightly 恢复矩阵中加断电演练。
+**P6 fsync 实际未启用（D1，高）——已修（§6 注册表；本段为原始取证存档）**
+- 原状：`fsync_on_commit = false`，全仓无处置真；`sync()` 只 `fflush`。
+- 现状：`StoreOptions::fsync_on_commit` 默认 **true**，`sync_file` 返回 fsync 错误而非
+  `(void)` 丢弃；writer 组提交把 fsync 纳入聚合窗。断电演练契约已固化为用例
+  （半写拒绝 / 截尾修复）。本段仅存档"曾经的声明与实际不符"这一事实。
 
 **P7 ERROR 同步旁路日志（L1，中，有意取舍）**
 - `log.cpp:36-40`：ERROR 及以上直接在调用线程 `s->log(msg)`，
@@ -261,11 +263,11 @@
 - 建议：Host 接入 `SessionRouter`，用 `rebind` 原子改绑替代取模；
   或在文档中显式声明「分片数不可变」并移除 `SessionRouter` 包袱。
 
-**L2 网关域水平扩展是假的**（高）
-- `gateway/domain.hpp:21` `loop_count=1` 默认；`:28` 单一 Gateway；
-  `:39` `publish_compiled` 固定 post 到 `at(0)`——即使 loop_count 调大，
-  编译快照也只投 loop0，其余 loop 空闲。
-- 建议：按 loop 分配 Gateway 实例，或明确声明网关单片。
+**L2 网关域水平扩展是假的（高）——已修（R19/C1；本段为原始取证存档）**
+- 原状：`loop_count=1` 默认、单一 Gateway、`publish_compiled` 固定 post 到 `at(0)`。
+- 现状：`Domain::create` 按 `loop_count` **每 loop 一个 Gateway**，`publish_compiled`
+  广播到全部 loop；`gateway_at(key)`/`gateway_for(key)` 提供与 Shard 同纪律的取模路由；
+  `OLY_GATEWAY_LOOPS` 从装配注入。C1 的配额册在各实例间共享（配额是全局资源）。
 
 **L3 身份域固定单片**（中）
 - `identity/shard.hpp:5`「M0 单片，多片路由属 M1」未兑现；

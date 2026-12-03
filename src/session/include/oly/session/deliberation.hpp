@@ -78,6 +78,9 @@ struct DecisionTrace {
     BoardManifest manifest{};                  // board_manifest（06 §3.0 可解释性）
     std::vector<uint64_t> cited_seqs;          // 引用记忆的溯源 seq（02 §5.3 provenance）
     ContentId config_id{};                     // 生效配置（08 §1）
+    // 本次花费归属的世界键（09 §2：世界 = 同 canon 会话族）。
+    // 记在 trace 里而不是只喂网关：世界预算是"为什么这么说/为什么安静"的归因原料之一。
+    ContentId world_ref{};
     // P19：网关五态 + 精确 err_type + 换号次数（explain 展开到"这次为什么失败/换了几个号"）
     gateway::ErrorClass error_class = gateway::ErrorClass::Success;
     std::string error_type;
@@ -181,6 +184,12 @@ private:
     boost::asio::any_io_executor gw_exec_{};   // 未连接 = 同步通路（回退 on_tick）
     std::atomic<bool> cancel_requested_{false};   // P12：在途决策取消（断连/pause）
     DeliberationConfig cfg_;
+
+    // 世界键派生（09 §2）：canon 的 ContentId。canon 不变则复用缓存，
+    // 免得每拍对整段 canon 做 SHA-256。归会话 loop 单写者，无竞争。
+    ContentId world_ref_of(const TickContext& ctx);
+    std::string canon_seen_;
+    ContentId world_seen_{};
     std::vector<std::string> reserve_;
 
     // 每主体评分状态（不进快照；重放重导出）

@@ -77,11 +77,32 @@ TickOutcome DeliberationDriver::degrade(const DeliberationConfig& face) {
 
 // ── 决策前置（一）：构造运行面 view + 状态推进 + 感知估分 + cheap 闸 ──
 // false = 本拍不装配板（oc 已填降级/沉默）；true = 需装配并调网关。
+// 世界键 = canon 的内容 ID（09 §2：世界 = 同 canon 会话族）。
+// 三个语义后果，都是设计意图而非副作用：
+//   ① 同 canon 的不同会话共享世界预算（"会话族"的字面含义）；
+//   ② 切换 canon 即换世界 → 预算周期重置（改世界观不是改一句话）；
+//   ③ 空 canon = 无世界 → nil 旁路（不把"没写世界观"的会话全算成一个世界）。
+// 缓存只为省 SHA-256：canon 是冻结内容，不变就不重算。
+ContentId DeliberationDriver::world_ref_of(const TickContext& ctx) {
+    if (!cfg_.world_ref.is_nil()) return cfg_.world_ref;
+    if (ctx.session == nullptr || ctx.session->canon.empty()) return {};
+    if (ctx.session->canon != canon_seen_) {
+        canon_seen_ = ctx.session->canon;
+        world_seen_ = sha256(std::as_bytes(
+            std::span<const char>(canon_seen_.data(), canon_seen_.size())));
+    }
+    return world_seen_;
+}
+
 bool DeliberationDriver::evaluate(const TickContext& ctx, DeliberationConfig& face,
                                   TickOutcome& oc, Features& f) {
     // 运行面（E2.4 单源）
     face = cfg_;
     face.score.activity_ema = activity_ema_;
+    // 世界键：canon 派生（09 §2：世界 = 同 canon 会话族）。
+    // 不派生的话 face.world_ref 恒 nil → 世界维预算**永远旁路**，配置了也不生效，
+    // 而配额读面会显示"满额"——又一个"配了不接线"的断点。显式注入优先（测试/直连）。
+    if (face.world_ref.is_nil()) face.world_ref = world_ref_of(ctx);
     if (cfg_.effective != nullptr) {
         const auto& v = cfg_.effective->values;
         face.score.tau_base = v.tau_base;
@@ -334,6 +355,7 @@ void DeliberationDriver::finish(const TickContext& ctx, const DeliberationConfig
         t.manifest = last_manifest_;
         t.cited_seqs = std::move(cited_seqs);
         t.config_id = oc.config_id;
+        t.world_ref = face.world_ref;
         t.error_class = oc.error_class;
         t.error_type = oc.error_type;
         t.switch_count = oc.switch_count;

@@ -42,6 +42,7 @@
 |---|---|---|---|
 | C1 ✅ | B6 配额水位只读 + `degraded_reason` | 无 | 已完成：`Ledger::levels()` + `GET /v1/quota` + `OLY_QUOTA_*` 装配；反向：读面常数化 → 6 条断言按预测红 |
 | C2 ✅ | B5 explain 读面 | 无 | 已完成：`session::explain_command`（纯函数折叠）+ `GET /v1/sessions/{sid}/explain`；反向：伪造"字段已解出" → 用例按预测红 |
+| C3 ✅ | 世界键 derive（`world_ref` 零赋值） | C1 | 已完成：`world_ref_of` 从 canon 派生（`docs/09:31` 已定义「世界 = 同 canon 会话族」）；同 canon 共享 / 换 canon 换世界 / 空 canon 旁路 / 显式注入优先，四判据各有断言；反向：撤派生 → `!(wa.is_nil())` 按预测红 |
 
 > C2 实现形态（结构决策的结论）：解释**不是另存调试日志**，而是把事件流按 `command_id`
 > 聚合解码——`decision.recorded`（14 字段，尾部追加字段可缺）/ `presence.mode_changed`
