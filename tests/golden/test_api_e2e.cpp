@@ -207,6 +207,27 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         REQUIRE(res.result_int() == 200);
         REQUIRE(http_body(res).find("苍月千鹤") != std::string::npos);
     }
+    {
+        // 工具面读面：装配是否真的把工具挂上，外部可核验（否则只能读代码/翻日志）
+        const auto res = http_call(*port, http::verb::get, "/v1/tools", {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(res.result_int() == 200);
+        const auto body = http_body(res);
+        REQUIRE(body.find("\"ready\":true") != std::string::npos);
+        REQUIRE(body.find("text.echo") != std::string::npos);
+        REQUIRE(body.find("in_process") != std::string::npos);
+    }
+    {
+        // 技能读面：只列模型面（user_invocable / layer 不混进来）
+        const auto res = http_call(*port, http::verb::get, "/v1/skills", {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(res.result_int() == 200);
+        REQUIRE(http_body(res).find("\"complete\":true") != std::string::npos);
+    }
+    {
+        const auto res = http_call(*port, http::verb::get, "/v1/tools", {});
+        REQUIRE(res.result_int() == 401);   // 同上：读面也要 token
+    }
 
     // ── REST：消息投递（幂等重放）+ 命令状态轮询 ──────────────────
     std::string cmd1;

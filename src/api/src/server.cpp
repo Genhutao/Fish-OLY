@@ -615,6 +615,41 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/tools —— 模型可见的工具声明（P15/P17 运维读面）。
+    // 为什么需要：工具面是否真的启用，此前只能靠日志或读代码判断；装配错了
+    // （声明为空、目录不完整）外部看不出来。这里把"模型能拿到什么"直接暴露。
+    if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "tools") {
+        bj::object out;
+        out["ready"] = impl.owner->tool_host().tools_ready();
+        bj::array arr;
+        for (const auto& d : impl.owner->tool_host().decls()) {
+            arr.push_back(bj::object{{"name", d.name},
+                                     {"version", d.version},
+                                     {"pure_readonly", d.pure_readonly},
+                                     {"isolation", d.isolation == tool::Isolation::InProcess
+                                                       ? "in_process"
+                                                       : "external"}});
+        }
+        out["tools"] = std::move(arr);
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/skills —— 模型可见技能清单（P17 目录快照的 model_view）。
+    // 只列模型面：user_invocable / layer 属用户面，混进来会让运维误判模型视野。
+    if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "skills") {
+        const auto& snap = impl.owner->skill_catalog().cached();
+        bj::object out;
+        out["complete"] = snap.complete;
+        bj::array arr;
+        for (const auto& k : skill::Catalog::model_view(snap)) {
+            arr.push_back(bj::object{{"name", k.name},
+                                     {"description", k.description},
+                                     {"when_to_use", k.when_to_use}});
+        }
+        out["skills"] = std::move(arr);
+        return json_res(200, std::move(out));
+    }
+
     // POST /v1/personas —— 创建（主体 + 卡片 v1，经身份分片异步受理）
     if (req.method() == http::verb::post && seg.size() == 2 && seg[1] == "personas") {
         auto body = body_object(req);

@@ -698,6 +698,26 @@ provider 也没有 refresh，`Catalog` 全库零实例——Skills 槽恒空，�
 - 冒烟：`OLY_SKILLS_FILE` 合法 → `skills loaded: 1` + listening；键名手误 → 拒绝启动。
 - 全量 22044 断言 / 341 用例绿。
 
+**5.18 工具/技能运维读面（✅ 已完成）**
+
+装配是否真的把工具挂上了，此前只能读代码或翻日志——"模型能拿到什么"在外部不可核验，
+装配错了（声明为空、目录不完整）也看不出来。
+
+- `GET /v1/tools`：`{ready, tools:[{name, version, pure_readonly, isolation}]}`；
+  `ready` 直接暴露目录门结论（目录不完整 → 工具面整体退避，这里一眼看到）。
+- `GET /v1/skills`：`{complete, skills:[{name, description, when_to_use}]}`，
+  只列 `model_view`（模型面），`user_invocable`/`layer` 不混进来——否则运维会误判
+  模型视野。
+- 两个读面都要 token（401 分支已在 e2e 钉住）。
+
+`test_api_e2e` 新增断言：`ready:true` + `text.echo` + `in_process`、`complete:true`、
+无 token 401。冒烟实测输出：
+
+```
+{"ready":true,"tools":[{"name":"text.echo",...}]}
+{"complete":true,"skills":[{"name":"courtyard.sweep",...}]}
+```
+
 **5.8 工具执行闭环（✅ 已完成）**
 
 `ToolInvoke` 此前只落 `tool_call.invoked` 事实、没有执行器，`sandbox::Gate`
