@@ -178,3 +178,68 @@ TEST_CASE("包络：finalize/merge 可注入自定义包络", "[unit][config]") 
     REQUIRE(passthrough.values.recall_topk == 4);
     REQUIRE(passthrough.values.tau_base == Catch::Approx(0.30f));
 }
+
+TEST_CASE("R4 包络校验：只拦自相矛盾，坏配置不静默放行", "[config][envelope]") {
+    REQUIRE(config::validate_envelope(config::Envelope{}).has_value());
+
+    auto bad = [](auto mutate) {
+        config::Envelope e;
+        mutate(e);
+        return !config::validate_envelope(e).has_value();
+    };
+    REQUIRE(bad([](auto& e) { e.tau_floor = 0.0f; }));
+    REQUIRE(bad([](auto& e) { e.tau_floor = 1.5f; }));
+    REQUIRE(bad([](auto& e) { e.k_max = 0; }));
+    REQUIRE(bad([](auto& e) { e.recall_max = 0; }));
+    REQUIRE(bad([](auto& e) { e.budget_slot_max = 0.0f; }));
+    REQUIRE(bad([](auto& e) { e.budget_slot_max = 1.5f; }));
+    REQUIRE(bad([](auto& e) {
+        e.budget_floor_identity = 0.7f;
+        e.budget_floor_output = 0.7f;
+    }));
+    REQUIRE(bad([](auto& e) {
+        e.budget_slot_max = 0.3f;
+        e.budget_floor_identity = 0.4f;
+    }));
+
+    // 边界：地板之和恰好 1 合法（此时自由槽归零，见下一条用例）
+    auto edge = config::Envelope{};
+    edge.budget_floor_identity = 0.12f;
+    edge.budget_floor_output = 0.88f;
+    edge.budget_slot_max = 1.0f;
+    REQUIRE(config::validate_envelope(edge).has_value());
+}
+
+TEST_CASE("R4 预算不变量：地板钉死时 Σbudgets 仍不超过 1", "[config][envelope]") {
+    // 对抗包络：两块地板各 0.49，其余五槽各要 1.0（总需求远超 1）。
+    // 旧实现"整体除以 sum 再抬地板"会让和回到 > 1；精确让出必须收敛到 ≤ 1。
+    config::Envelope env;
+    env.budget_slot_max = 1.0f;
+    env.budget_floor_identity = 0.49f;
+    env.budget_floor_output = 0.49f;
+    REQUIRE(config::validate_envelope(env).has_value());
+
+    Values v{};
+    v.budgets = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const auto eff = config::finalize(v, env);
+    float sum = 0.0f;
+    for (const auto b : eff.values.budgets) sum += b;
+    REQUIRE(sum <= 1.0f + 1e-5f);
+    // 地板是下限：压缩后每槽都不得低于地板，且高于地板的槽仍保留相对排序
+    REQUIRE(eff.values.budgets[config::kIdentity] >= 0.49f);
+    REQUIRE(eff.values.budgets[config::kOutput] >= 0.49f);
+    REQUIRE(eff.values.budgets[config::kIdentity] > eff.values.budgets[config::kMemory]);
+
+    // 同输入同输出（让出算法不得引入顺序依赖）
+    Values v2{};
+    v2.budgets = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    REQUIRE(config::finalize(v2, env).content_id == eff.content_id);
+
+    // 地板真正“钉死”的形态：全部低于地板时地板原样生效（既有语义不变）
+    config::Envelope pinned = config::Envelope{};
+    Values low{};
+    low.budgets = {0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+    const auto eff2 = config::finalize(low, pinned);
+    REQUIRE(eff2.values.budgets[config::kIdentity] == pinned.budget_floor_identity);
+    REQUIRE(eff2.values.budgets[config::kOutput] == pinned.budget_floor_output);
+}

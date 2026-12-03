@@ -95,13 +95,33 @@ Values clamp(const Values v, const Envelope& env) {
     // 地板锁死（平台承诺，任何配置层不可越——06 §3.0 / 08 §2）
     out.budgets[kIdentity] = std::max(out.budgets[kIdentity], env.budget_floor_identity);
     out.budgets[kOutput] = std::max(out.budgets[kOutput], env.budget_floor_output);
-    // 预算和 > 1 → 等比缩回（地板保持，超出者等比让出）
-    float sum = 0.0f;
-    for (const auto b : out.budgets) sum += b;
-    if (sum > 1.0f) {
-        for (auto& b : out.budgets) b /= sum;
-        out.budgets[kIdentity] = std::max(out.budgets[kIdentity], env.budget_floor_identity);
-        out.budgets[kOutput] = std::max(out.budgets[kOutput], env.budget_floor_output);
+    // 预算和 > 1 → 按"可让出余量"比例压缩：地板是**下限**（高于地板的槽才让出）。
+    // 原实现"整体除以 sum 再抬地板"可能缩完仍 > 1（两槽都被抬到地板时必然如此），
+    // 使 "Σbudgets ≤ 1" 这条不变量被包络本身破坏。
+    // 精确解一步到位：need = 超出量，excess = Σ(b_i - floor_i)。need ≥ excess →
+    // 全部压到地板（校验保证 Σfloor ≤ 1）；否则各槽按自身余量占比让出。
+    // 迭代只为兜住浮点残差，最多两轮收敛。
+    for (std::size_t guard = 0; guard < 2; ++guard) {
+        float sum = 0.0f;
+        for (const auto b : out.budgets) sum += b;
+        if (sum <= 1.0f) break;
+        float excess = 0.0f;
+        for (std::size_t i = 0; i < kSlotCount; ++i) {
+            const float floor_i = i == kIdentity   ? env.budget_floor_identity
+                                  : i == kOutput   ? env.budget_floor_output
+                                                   : 0.0f;
+            excess += std::max(0.0f, out.budgets[i] - floor_i);
+        }
+        if (excess <= 0.0f) break;   // 已全在地板（包络自身越界，校验应已拦住）
+        const float need = sum - 1.0f;
+        for (std::size_t i = 0; i < kSlotCount; ++i) {
+            const float floor_i = i == kIdentity   ? env.budget_floor_identity
+                                  : i == kOutput   ? env.budget_floor_output
+                                                   : 0.0f;
+            const float room = std::max(0.0f, out.budgets[i] - floor_i);
+            if (room <= 0.0f) continue;
+            out.budgets[i] -= need >= excess ? room : room / excess * need;
+        }
     }
     return out;
 }
@@ -257,6 +277,33 @@ Effective finalize(Values v, const Envelope& env) {
     out.values = clamp(v, env);
     out.content_id = ContentId::from_bytes(sha256(encode_values(out.values)).bytes);
     return out;
+}
+
+Result<void> validate_envelope(const Envelope& env) {
+    if (!(env.tau_floor > 0.0f && env.tau_floor <= 1.0f)) {
+        return unexpected(err("config:bad-envelope", "tau_floor must be in (0,1]"));
+    }
+    if (env.k_max < 1) {
+        return unexpected(err("config:bad-envelope", "k_max must be >= 1"));
+    }
+    if (env.recall_max < 1) {
+        return unexpected(err("config:bad-envelope", "recall_max must be >= 1"));
+    }
+    if (!(env.budget_slot_max > 0.0f && env.budget_slot_max <= 1.0f)) {
+        return unexpected(err("config:bad-envelope", "budget_slot_max must be in (0,1]"));
+    }
+    if (env.budget_floor_identity < 0.0f || env.budget_floor_output < 0.0f ||
+        env.budget_floor_identity > env.budget_slot_max ||
+        env.budget_floor_output > env.budget_slot_max) {
+        return unexpected(err("config:bad-envelope", "budget floor out of [0,slot_max]"));
+    }
+    if (env.budget_floor_identity + env.budget_floor_output > 1.0f) {
+        return unexpected(err("config:bad-envelope", "budget floors sum > 1"));
+    }
+    if (!(env.sat_gain_max >= 0.0f)) {
+        return unexpected(err("config:bad-envelope", "sat_gain_max must be >= 0"));
+    }
+    return {};
 }
 
 }   // namespace oly::config

@@ -146,6 +146,16 @@ struct Layer {
 // **同一调用链上的 merge/finalize/clamp 必须用同一份 env**，否则预检与钳制会分歧。
 [[nodiscard]] Effective finalize(Values v, const Envelope& env = Envelope{});
 
+// R4 运营下发面：包络合法性校验（唯一入口）。坏包络必须**启动失败**，不得
+// 静默钳制——钳制只该用于"历史 blob 越界兜底"，不能用来掩盖运营配置写错。
+// 判据只收"自相矛盾"：
+//   · tau_floor ∈ (0,1]：0 = 取消防刷屏承诺；>1 = τ_base 恒被抬到不可能命中；
+//   · k_max ≥ 1：每拍零决策 = 会话永不发声；
+//   · recall_max ≥ 1：召回上限 0 与"Memory 槽存在"矛盾；
+//   · budget_slot_max ∈ (0,1]；两块地板 ∈ [0,slot_max] 且**地板之和 ≤ 1**
+//     （地板锁死后若仍超过 1，clamp 无论怎么缩都无解）。
+[[nodiscard]] Result<void> validate_envelope(const Envelope& env);
+
 // dump 视图（P03）：平台包络 + 基线值 + ContentId 的键值文本（oly dump-config 输出；
 // content_id 与 decision.recorded 归因同源——同 id 同行为的一致性锚）。
 struct DumpView {

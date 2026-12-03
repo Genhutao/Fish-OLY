@@ -9,6 +9,7 @@
 #pragma once
 
 #include "oly/api/auth.hpp"
+#include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
 #include "oly/memory/memory.hpp"
@@ -52,6 +53,10 @@ struct ServerConfig {
     // 记忆册条目上界（0 = 不限）：超界时丢最旧的失效条（残窗链的考古层），
     // 活跃条与保留窗内的时间旅行不受影响。
     std::size_t memory_max_entries = 200000;
+    // R4 运营下发：平台包络（启动期从 OLY_ENVELOPE_FILE 读入，缺省 = 进程内常量）。
+    // **同一份**包络贯穿会话预检与 finalize——两处取不同源会让"承诺边界"与
+    // "实际钳制"分歧（§6.11 的教训）。
+    config::Envelope envelope{};
 };
 
 class Server {

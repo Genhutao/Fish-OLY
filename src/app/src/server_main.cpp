@@ -18,9 +18,13 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
+
+#include <boost/json.hpp>
 
 using namespace oly;
 
@@ -50,6 +54,52 @@ std::size_t size_from_env(const char* name, const std::size_t def,
     return static_cast<std::size_t>(n);
 }
 
+// R4 运营下发通道：平台包络从文件注入（`OLY_ENVELOPE_FILE`，JSON 对象）。
+// 纪律：**不认识的键 = 启动失败**。运营配置里写错一个键名，静默忽略就等于
+// "以为收紧了实际没收紧"——这类错误在事故里最难查，宁可起不来。
+// 缺文件/坏 JSON/坏值一律返回错误文本，由调用方退出非零。
+std::optional<std::string> load_envelope(const std::filesystem::path& path,
+                                        config::Envelope& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "cannot open " + path.string();
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    boost::system::error_code ec;
+    const auto jv = boost::json::parse(text, ec);
+    if (ec) return std::string("bad json: ") + ec.message();
+    if (!jv.is_object()) return "envelope must be a json object";
+    for (const auto& [key, val] : jv.as_object()) {
+        const std::string k{key};
+        auto num = [&](const char* name, auto& dst) -> std::optional<std::string> {
+            if (!val.is_number()) return std::string(name) + " must be a number";
+            if constexpr (std::is_floating_point_v<std::decay_t<decltype(dst)>>) {
+                dst = static_cast<std::decay_t<decltype(dst)>>(val.to_number<double>());
+            } else {
+                const auto d = val.to_number<double>();
+                if (d < 0 || d != static_cast<double>(static_cast<std::uint64_t>(d))) {
+                    return std::string(name) + " must be a non-negative integer";
+                }
+                dst = static_cast<std::decay_t<decltype(dst)>>(d);
+            }
+            return std::nullopt;
+        };
+        std::optional<std::string> e;
+        if (k == "tau_floor") e = num("tau_floor", out.tau_floor);
+        else if (k == "k_max") e = num("k_max", out.k_max);
+        else if (k == "cooldown_max") e = num("cooldown_max", out.cooldown_max);
+        else if (k == "sat_gain_max") e = num("sat_gain_max", out.sat_gain_max);
+        else if (k == "recall_max") e = num("recall_max", out.recall_max);
+        else if (k == "budget_floor_identity") e = num("budget_floor_identity", out.budget_floor_identity);
+        else if (k == "budget_floor_output") e = num("budget_floor_output", out.budget_floor_output);
+        else if (k == "budget_slot_max") e = num("budget_slot_max", out.budget_slot_max);
+        else return "unknown envelope key: " + k;
+        if (e) return e;
+    }
+    if (auto v = config::validate_envelope(out); !v.has_value()) {
+        return v.error().message;
+    }
+    return std::nullopt;
+}
+
 }   // namespace
 
 int main(const int argc, char** argv) {
@@ -77,6 +127,22 @@ int main(const int argc, char** argv) {
     cfg.snapshot_keep = size_from_env("OLY_SNAPSHOT_KEEP", 3, 1, 64);
     // 记忆册条目上界（0 = 不限）：超出时丢最旧的失效条
     cfg.memory_max_entries = size_from_env("OLY_MEMORY_MAX_ENTRIES", 200000, 0, 10000000);
+    // R4 运营下发通道：包络从文件注入（缺省 = 进程内常量包络）。
+    // 与内部写死的 Envelope{} 相比，这条通道让"平台承诺边界"可以由运营侧下发，
+    // 而不必改编译产物。坏配置直接启动失败（见 load_envelope 的纪律）。
+    if (const char* env_file = std::getenv("OLY_ENVELOPE_FILE");
+        env_file != nullptr && *env_file != '\0') {
+        if (auto e = load_envelope(env_file, cfg.envelope); e.has_value()) {
+            std::fprintf(stderr, "envelope rejected (%s): %s\n", env_file, e->c_str());
+            return 1;
+        }
+        std::fprintf(stderr,
+                     "envelope loaded: tau_floor=%.3f k_max=%u slot_max=%.3f floors=%.3f/%.3f\n",
+                     static_cast<double>(cfg.envelope.tau_floor), cfg.envelope.k_max,
+                     static_cast<double>(cfg.envelope.budget_slot_max),
+                     static_cast<double>(cfg.envelope.budget_floor_identity),
+                     static_cast<double>(cfg.envelope.budget_floor_output));
+    }
 
     // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
