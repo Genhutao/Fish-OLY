@@ -422,7 +422,7 @@ M1 的边界是"只在挂驱动时折一次"——之后所有新对话都不入
 > ① 沙箱后端（External 工具才能真正可用，当前全部 fail-closed）；
 > ② 压缩轮级切分 + 真模型摘要（随 P3 LLM 批化）；
 > ③ `lineage` fork（REST + 父链重放，多分支会话的前置）；
-> ④ `skill` 目录 provider（把 Dormant 转 Wired：模型可见技能清单）；
+> ~~④ `skill` 目录 provider~~ **已完成（§5.17）**：`OLY_SKILLS_FILE` + StaticProvider 进 Skills 槽；
 > ⑤ R10 记忆册落盘（纯启动加速）；⑥ R5/R6/R7（条件触发）。
 
 **5.9 R1 记忆册有效视图（✅ 已完成）**
@@ -632,7 +632,7 @@ docs/16 §7 要求对这 9 个模块"逐项决定：接线或标 experimental"�
 |---|---|---|
 | `sandbox` | **Wired** | 工具执行强制点：`ToolExecutor` 先过 `Gate`，后端缺席 fail-closed |
 | `relation` | **Wired** | 关系路召回：`View::recall` 第三路 + 写者线程重建倒排 |
-| `skill` | **Dormant** | 目录门已就位（`ToolHost::attach_catalog`），生产未挂 provider |
+| `skill` | **Wired** | 目录 → 提示板 Skills 槽（`OLY_SKILLS_FILE` + StaticProvider，§5.17） |
 | `seam` | Experimental | 注册生命周期/撤销序：无热更入口 |
 | `lineage` | Experimental | fork/flatten：无 REST 入口与父链重放 |
 | `rpc` | Experimental | 跨节点通道：单节点部署 |
@@ -672,6 +672,31 @@ docs/16 §7 要求对这 9 个模块"逐项决定：接线或标 experimental"�
 **仍未做**（docs/17 §4 的原始目标）：按**轮**切分并强制保留"最新一整轮"。
 现在的边界是消息级，比轮级弱；等真模型摘要（P3 批化）接线时一并做——纯截断下
 "保留最后一轮"只是换截断方向，真正需要轮级结构的是 LLM 摘要的输入构造。
+
+**5.17 技能目录接线：Dormant → Wired（✅ 已完成）**
+
+`skill` 此前是 Dormant：目录门（`ToolHost::attach_catalog`）代码就位，但生产既没有
+provider 也没有 refresh，`Catalog` 全库零实例——Skills 槽恒空，模型不知道有什么能力。
+
+三块补齐：
+
+1. **`skill::StaticProvider`**：部署清单/内置表这类"已知全集"的来源。与包目录/MCP
+   的区别是**没有发现动作**——`list()` 恒成功，因此目录快照必然 `complete`，
+   不会因为一次抖动让整个工具面退避。空表也是合法输入（没配技能 ≠ 目录损坏）。
+2. **`OLY_SKILLS_FILE`** 下发（JSON 数组）：`{name, description?, when_to_use?,
+   model_invocable?, user_invocable?}`。与包络同纪律——**未知键 = 启动失败**
+   （`nmae` 这类手误会让模型看到一份空清单却不报错）。
+3. **接进提示板**：`DeliberationConfig::skill_catalog` → `assemble()` 只读**完整快照**
+   的 `model_view`（过滤 `model_invocable=false`），渲染为 `name：description（when）`
+   进 Skills 槽；不完整则整槽缺席。
+
+验证：
+- `test_skill_prompt`：① 空表 refresh 仍 `complete` 且 `visible` 为空（不假装有）；
+  ② **课程级闭环**——清单里放一条可见技能 + 一条 `model_invocable=false`，跑一拍后
+  从捕获型 provider 拿到模型**真实收到的 prompt**：可见技能名与描述在，运维专用那条
+  不在（证明目录→驱动→提示板这段胶水真的通了，而不是"目录里有东西"）。
+- 冒烟：`OLY_SKILLS_FILE` 合法 → `skills loaded: 1` + listening；键名手误 → 拒绝启动。
+- 全量 22044 断言 / 341 用例绿。
 
 **5.8 工具执行闭环（✅ 已完成）**
 

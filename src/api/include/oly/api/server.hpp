@@ -60,6 +60,10 @@ struct ServerConfig {
     // **同一份**包络贯穿会话预检与 finalize——两处取不同源会让"承诺边界"与
     // "实际钳制"分歧（§6.11 的教训）。
     config::Envelope envelope{};
+    // 技能清单（部署下发，OLY_SKILLS_FILE；空 = Skills 槽缺席）。
+    // 只描述"模型能调用什么"，不伪造实现：清单里的技能必须有对应工具声明，
+    // 否则模型会按清单去调用不存在的工具。
+    std::vector<skill::Skill> skills{};
 };
 
 class Server {
@@ -77,6 +81,8 @@ public:
     // 工具面：声明集合 + 执行器（生产 attach 的入口；空声明集 = 工具面关闭）
     session::ToolHost& tool_host() noexcept { return tool_host_; }
     tool::ToolRegistry& tool_registry() noexcept { return tool_registry_; }
+    // 技能目录（只读；生产挂着 StaticProvider 时快照恒完整）
+    const skill::Catalog& skill_catalog() const noexcept { return skill_catalog_; }
     // 关系路派生索引快照（随 View 换手在写者线程重建；无锁读）。
     std::shared_ptr<const relation::RelationIndex> relation() const noexcept {
         return relation_index_.load(std::memory_order_acquire);
@@ -118,6 +124,7 @@ private:
     sandbox::Gate tool_gate_;
     tool::ToolExecutor tool_executor_{tool_registry_, tool_gate_};
     session::ToolHost tool_host_;
+    skill::Catalog skill_catalog_;   // 部署清单来源；空表 = 目录可用但无技能
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
 };

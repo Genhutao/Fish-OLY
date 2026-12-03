@@ -1286,6 +1286,15 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     for (auto& decl : tool::register_builtin_tools(s->tool_registry_)) {
         s->tool_host_.declare(std::move(decl));
     }
+    // 技能目录（P17）：部署清单 → StaticProvider（无发现动作 → 快照恒完整）。
+    // 挂到 ToolHost 后目录门生效：快照不完整时工具面整体退避（宁缺毋假）。
+    // 清单为空也走同一条路——"没配技能"是合法状态，不是目录损坏。
+    {
+        auto provider = std::make_shared<skill::StaticProvider>(cfg.skills);
+        s->skill_catalog_.attach(skill::Layer::Builtin, 0, "deployment", std::move(provider));
+        (void)s->skill_catalog_.refresh();   // StaticProvider 恒成功 → complete=true
+        s->tool_host_.attach_catalog(&s->skill_catalog_);
+    }
     // 记忆册容量治理：残窗每消息入册一条新指纹（旧条靠失效链隐藏），册随消息线性
     // 增长。给上界后 publish 会先丢最旧的**失效**条（活跃记忆一条不动）。
     s->memory_.set_capacity(cfg.memory_max_entries);

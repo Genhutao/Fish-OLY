@@ -17,6 +17,7 @@
 #include "oly/session/autonomy.hpp"
 #include "oly/session/prompt_board.hpp"
 #include "oly/session/scoring.hpp"
+#include "oly/skill/skill.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -46,6 +47,9 @@ struct DeliberationConfig {
     // 在写者线程重建，读侧拿 shared_ptr 跨过整次召回（proposer 捕获 this）。
     std::function<std::shared_ptr<const relation::RelationIndex>()> relation_source;
     std::size_t recall_limit = 4;      // Memory 槽召回上限（06 §3.0 超预算按分截）
+    // 技能目录（P17；空 = Skills 槽缺席）。只读**完整快照**：目录不完整时整槽退避
+    // ——宁可告诉模型"没有技能"，也不给它一份半截清单去猜名字。
+    const skill::Catalog* skill_catalog = nullptr;
     const config::Effective* effective = nullptr;   // 生效配置直读指针（08 §1；注入面）
     // ── 饱和度反馈闭环（07 §4：自治频率是控制变量，不是静态参数）────
     quota::Ledger* quota_ledger = nullptr;   // 配额册（空 = 旁路；硬墙在网关）

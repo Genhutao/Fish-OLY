@@ -35,8 +35,8 @@ struct Module {
 constexpr Module kModules[] = {
     {"sandbox", Status::Wired, "工具执行强制点：ToolExecutor 先过 Gate，后端缺席 fail-closed"},
     {"relation", Status::Wired, "关系路召回：Deliberation 第三路（View::recall + proposer）"},
-    {"skill", Status::Dormant,
-     "目录门已就位（ToolHost::attach_catalog），生产未挂 provider——挂上即生效"},
+    {"skill", Status::Wired,
+     "目录 → 提示板 Skills 槽：StaticProvider（OLY_SKILLS_FILE）+ ToolHost 目录门"},
     {"seam", Status::Experimental, "注册生命周期/撤销序：无热更入口，随制品热重载接线"},
     {"lineage", Status::Experimental, "fork/flatten：无 REST 入口与父链重放，随多分支会话接线"},
     {"rpc", Status::Experimental, "跨节点通道：单节点部署，随集群形态接线"},

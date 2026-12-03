@@ -84,4 +84,15 @@ std::vector<Skill> Catalog::user_view(const Snapshot& snap) {
     return out;
 }
 
+Result<std::vector<Skill>> StaticProvider::list() {
+    return skills_;   // 无发现动作：恒成功（complete 由目录层据此判定）
+}
+
+Result<Skill> StaticProvider::get(const std::string_view name) {
+    for (const auto& s : skills_) {
+        if (s.name == name) return s;
+    }
+    return unexpected(err("skill:not-found", "skill not in static table"));
+}
+
 }   // namespace oly::skill

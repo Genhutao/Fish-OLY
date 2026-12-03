@@ -219,6 +219,19 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::assemble(
     }
     in.output = "以「" + std::string{name.empty() ? "角色" : name} +
                 "」的口吻，输出一句符合场景的中文短句；只输出台词本身。";
+    // Skills 槽（P17）：只喂**完整快照**的模型可见视图（过滤 model_invocable=false
+    // 与 ToolRestriction）。目录不完整 → 整槽缺席：宁可没有清单，也不给半截清单。
+    if (face.skill_catalog != nullptr) {
+        const auto& snap = face.skill_catalog->cached();
+        if (snap.complete) {
+            for (const auto& k : skill::Catalog::model_view(snap)) {
+                std::string line = k.name;
+                if (!k.description.empty()) line += "：" + k.description;
+                if (!k.when_to_use.empty()) line += "（" + k.when_to_use + "）";
+                in.skills.emplace_back(1u, std::move(line));
+            }
+        }
+    }
     // 召回结果由调用方给：同步路径内联算，异步路径来自计算池（结果同一份语义）。
     for (auto& h : hits) {
         in.memory.emplace_back(static_cast<float>(h.importance), std::move(h.content));

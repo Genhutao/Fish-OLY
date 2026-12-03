@@ -72,6 +72,21 @@ struct Snapshot {
     std::vector<Skill> visible;      // 按层决胜后的可见集（name 升序稳定）
 };
 
+// 静态表 provider：部署清单（OLY_SKILLS_FILE）/ 内置表这类"已知全集"的来源。
+// 与包目录/MCP 的区别是**没有发现动作**：list 恒成功且恒定，因此目录快照必然
+// complete——不会因为一次网络抖动让整个工具面退避。
+// 空表也是合法输入（部署未配置技能 ≠ 目录不完整）。
+class StaticProvider final : public SkillProvider {
+public:
+    explicit StaticProvider(std::vector<Skill> skills) : skills_(std::move(skills)) {}
+
+    Result<std::vector<Skill>> list() override;
+    Result<Skill> get(std::string_view name) override;
+
+private:
+    std::vector<Skill> skills_;
+};
+
 class Catalog {
 public:
     // 挂 provider：同层可多个（rank 决胜）；layer/rank 决定遮蔽关系。

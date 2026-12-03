@@ -11,6 +11,7 @@
 #include <oly/identity/shard.hpp>
 #include <oly/log/log.hpp>
 #include <oly/session/deliberation.hpp>
+#include <oly/skill/skill.hpp>
 
 #include <chrono>
 #include <cstdio>
@@ -100,6 +101,50 @@ std::optional<std::string> load_envelope(const std::filesystem::path& path,
     return std::nullopt;
 }
 
+// 技能清单（OLY_SKILLS_FILE）：JSON 数组，元素
+// {name, description?, when_to_use?, model_invocable?, user_invocable?}。
+// 与包络同纪律：**未知键 = 启动失败**（写错键名等于"以为声明了实际没有"）。
+std::optional<std::string> load_skills(const std::filesystem::path& path,
+                                      std::vector<skill::Skill>& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "cannot open " + path.string();
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    boost::system::error_code ec;
+    const auto jv = boost::json::parse(text, ec);
+    if (ec) return std::string("bad json: ") + ec.message();
+    if (!jv.is_array()) return "skills must be a json array";
+    out.clear();
+    for (const auto& item : jv.as_array()) {
+        if (!item.is_object()) return "skill entry must be an object";
+        skill::Skill k;
+        for (const auto& [key, val] : item.as_object()) {
+            const std::string f{key};
+            auto str = [&](const char* name, std::string& dst) -> std::optional<std::string> {
+                if (!val.is_string()) return std::string(name) + " must be a string";
+                dst = std::string(val.as_string());
+                return std::nullopt;
+            };
+            auto boolean = [&](const char* name, bool& dst) -> std::optional<std::string> {
+                if (!val.is_bool()) return std::string(name) + " must be a boolean";
+                dst = val.as_bool();
+                return std::nullopt;
+            };
+            std::optional<std::string> e;
+            if (f == "name") e = str("name", k.name);
+            else if (f == "description") e = str("description", k.description);
+            else if (f == "when_to_use") e = str("when_to_use", k.when_to_use);
+            else if (f == "model_invocable") e = boolean("model_invocable", k.model_invocable);
+            else if (f == "user_invocable") e = boolean("user_invocable", k.user_invocable);
+            else return "unknown skill key: " + f;
+            if (e) return e;
+        }
+        if (k.name.empty()) return "skill entry without name";
+        k.layer = skill::Layer::Builtin;
+        out.push_back(std::move(k));
+    }
+    return std::nullopt;
+}
+
 }   // namespace
 
 int main(const int argc, char** argv) {
@@ -142,6 +187,17 @@ int main(const int argc, char** argv) {
                      static_cast<double>(cfg.envelope.budget_slot_max),
                      static_cast<double>(cfg.envelope.budget_floor_identity),
                      static_cast<double>(cfg.envelope.budget_floor_output));
+    }
+
+    // 技能清单下发（P17）：把"模型能调用什么"从代码里挪到部署配置。
+    // 与包络同纪律——坏配置启动失败，不静默降级成"没有技能"。
+    if (const char* skills_file = std::getenv("OLY_SKILLS_FILE");
+        skills_file != nullptr && *skills_file != '\0') {
+        if (auto e = load_skills(skills_file, cfg.skills); e.has_value()) {
+            std::fprintf(stderr, "skills rejected (%s): %s\n", skills_file, e->c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "skills loaded: %zu\n", cfg.skills.size());
     }
 
     // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
@@ -287,6 +343,7 @@ int main(const int argc, char** argv) {
         // 会话的历史折成一条 Summary 入册（记忆 = 事实流的确定性派生，不单独持久化）。
         session::DeliberationConfig dcfg;
         dcfg.memory = &s.memory();
+        dcfg.skill_catalog = &s.skill_catalog();   // Skills 槽（P17 目录快照）
         dcfg.relation_source = [&s] { return s.relation(); };   // 关系路召回（只读快照）
         auto driver = std::make_unique<session::DeliberationDriver>(
             persona_pid, gw_domain.gateway_at(gi),
