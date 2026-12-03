@@ -70,6 +70,15 @@ session::Command user_say(const std::string& text) {
     return c;
 }
 
+session::Command persona_say(const std::string& text) {
+    session::Command c;
+    c.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
+    c.actor = pid_of(kAlice);
+    c.action = session::CmdAction::SendMessage;
+    c.text = text;
+    return c;
+}
+
 session::Command compact(const domain::PrincipalId actor, const uint64_t from, const uint64_t to) {
     session::Command c;
     c.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
@@ -324,6 +333,51 @@ TEST_CASE("P05 拒绝路径：非 owner / 空窗 / 冻结", "[golden][compact]")
     (void)rt->drain(64);
     REQUIRE(count_type(*store, "board.compact.start") == 0);
     REQUIRE(message_texts(reg).size() == 1);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("P05 压缩：摘要按完整轮截断，不把一问一答拆开", "[golden][compact]") {
+    // 轮级优先于消息级：四段（问1/答1/问2/答2）拼接 269 字节 > 240。
+    // 轮1 = 问1(20) + 分隔符 + 答1(100) = 123；轮2 结束在 269。
+    // 按轮截断 → 只保留完整轮1（123）；按消息截断则会留下轮2 的问2（146）。
+    const auto dir = temp_dir();
+    domain::DomainRegistry reg;
+    build_world(reg);
+    auto store = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()}, 0);
+    REQUIRE(store.has_value());
+    exec::TickWheel wheel;
+    session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+
+    const std::string q1 = "问甲" + std::string(14, 'q');    // 6 + 14 = 20 字节
+    const std::string a1 = "答甲" + std::string(94, 'a');    // 6 + 94 = 100
+    const std::string q2 = "问乙" + std::string(14, 'Q');    // 20
+    const std::string a2 = "答乙" + std::string(114, 'A');   // 120
+    REQUIRE(q1.size() == 20);
+    REQUIRE(a1.size() == 100);
+    REQUIRE(q2.size() == 20);
+    REQUIRE(a2.size() == 120);
+
+    REQUIRE(rt->enqueue(user_say(q1)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(persona_say(a1)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(user_say(q2)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(persona_say(a2)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+    REQUIRE(rt->enqueue(compact(pid_of(kRoot), 1, 4)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+
+    const auto after = message_texts(reg);
+    REQUIRE(after.size() == 1);
+    const std::string& sum = after.front();
+    REQUIRE(sum == q1 + "；" + a1);            // 恰好完整轮1
+    REQUIRE(sum.size() == 123);
+    // 轮2 任何片段都不出现——否则就是"我问了乙但摘要说没问"
+    REQUIRE(sum.find("问乙") == std::string::npos);
+    REQUIRE(sum.find("答乙") == std::string::npos);
+
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }

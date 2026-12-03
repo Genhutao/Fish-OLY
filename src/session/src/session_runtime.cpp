@@ -1389,15 +1389,26 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             // 先把 seq 与文本**拷出来**：后面要往 messages 里追加摘要（vector 重分配），
             // 持有元素指针会在重分配后悬垂——这是压缩窗内容错乱的经典入口。
             std::vector<std::uint64_t> win;
-            std::vector<std::size_t> bounds;   // 每条消息结束处的字节偏移（截断只用整条）
+            std::vector<std::size_t> bounds;      // 每条消息结束处偏移（截断只用整条）
+            std::vector<std::size_t> round_ends;  // 每个**完整轮**结束处偏移（不含分隔符）
             std::string text;
+            // 轮边界：owner 消息开启一轮，直到下一条 owner 消息之前。窗口可能从"半轮"
+            // （上文的角色消息）开始，它不属于任何完整轮——截断优先丢弃它，而不是把
+            // 一问一答拆成两半。
+            bool round_open = false;
             for (const auto& m : s->messages) {
                 if (m.seq < from || m.seq > to) continue;
+                const bool is_user = (m.actor == s->owner);
+                if (is_user && round_open) {
+                    round_ends.push_back(text.size());   // 上一轮在此闭合（不含分隔符）
+                }
                 win.push_back(m.seq);
                 if (!text.empty()) text += "；";
                 text += m.text;
                 bounds.push_back(text.size());
+                if (is_user) round_open = true;
             }
+            if (round_open) round_ends.push_back(text.size());   // 末轮闭合
             if (win.empty()) return deny("compact:empty-window", "empty-window");
 
             // ① 上锁（start 落盘即事实；崩溃检测以它为准）
@@ -1413,14 +1424,20 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             // 摘要 = 窗口文本确定性折叠（不调模型：同窗同文本，重放零成本；
             // provider 记 "local-fold"，真模型摘要随 P3 批化接网关后换 provider 字段）
             //
-            // 截断只在**整条消息边界**上做：字节级硬切会从句子中间劈开
-            // （"……她说今晚不必点"），摘要读起来像损坏，且丢掉语义单元。
-            // 宁可少留一句，不劈半句。首条自身就超限时才退化为 UTF-8 安全字节截断。
+            // 截断按三级粒度降档（宁可少留，不劈语义单元）：
+            //   ① **完整轮**边界——不把一问一答拆成两半（连贯性）；
+            //   ② 一轮都塞不下时退到整条消息边界——至少保留一条完整消息；
+            //   ③ 首条自身就超限才退化为 UTF-8 安全字节截断。
             constexpr std::size_t kCompactMax = 240;
             if (text.size() > kCompactMax) {
                 std::size_t cut = 0;
-                for (const auto b : bounds) {
+                for (const auto b : round_ends) {
                     if (b <= kCompactMax) cut = b;
+                }
+                if (cut == 0) {
+                    for (const auto b : bounds) {
+                        if (b <= kCompactMax) cut = b;
+                    }
                 }
                 if (cut == 0) {
                     cut = kCompactMax;
