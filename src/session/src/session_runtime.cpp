@@ -1389,12 +1389,14 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             // 先把 seq 与文本**拷出来**：后面要往 messages 里追加摘要（vector 重分配），
             // 持有元素指针会在重分配后悬垂——这是压缩窗内容错乱的经典入口。
             std::vector<std::uint64_t> win;
+            std::vector<std::size_t> bounds;   // 每条消息结束处的字节偏移（截断只用整条）
             std::string text;
             for (const auto& m : s->messages) {
                 if (m.seq < from || m.seq > to) continue;
                 win.push_back(m.seq);
                 if (!text.empty()) text += "；";
                 text += m.text;
+                bounds.push_back(text.size());
             }
             if (win.empty()) return deny("compact:empty-window", "empty-window");
 
@@ -1410,10 +1412,20 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
 
             // 摘要 = 窗口文本确定性折叠（不调模型：同窗同文本，重放零成本；
             // provider 记 "local-fold"，真模型摘要随 P3 批化接网关后换 provider 字段）
+            //
+            // 截断只在**整条消息边界**上做：字节级硬切会从句子中间劈开
+            // （"……她说今晚不必点"），摘要读起来像损坏，且丢掉语义单元。
+            // 宁可少留一句，不劈半句。首条自身就超限时才退化为 UTF-8 安全字节截断。
             constexpr std::size_t kCompactMax = 240;
             if (text.size() > kCompactMax) {
-                std::size_t cut = kCompactMax;
-                while (cut > 0 && (static_cast<std::uint8_t>(text[cut]) & 0xC0) == 0x80) --cut;
+                std::size_t cut = 0;
+                for (const auto b : bounds) {
+                    if (b <= kCompactMax) cut = b;
+                }
+                if (cut == 0) {
+                    cut = kCompactMax;
+                    while (cut > 0 && (static_cast<std::uint8_t>(text[cut]) & 0xC0) == 0x80) --cut;
+                }
                 text.resize(cut);
             }
             const std::size_t tokens = estimate_tokens_heuristic(text);

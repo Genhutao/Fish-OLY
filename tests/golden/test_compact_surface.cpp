@@ -327,3 +327,41 @@ TEST_CASE("P05 拒绝路径：非 owner / 空窗 / 冻结", "[golden][compact]")
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("P05 压缩：摘要超限按整条消息截断，不从句子中间劈开", "[golden][compact]") {
+    // 三句各 90 字节 → 拼接 276 字节 > 240 上限。旧实现硬切在 240，会切开第二句；
+    // 现在只能停在"两条消息的边界"（183 字节），宁可少留一句。
+    const auto dir = temp_dir();
+    domain::DomainRegistry reg;
+    build_world(reg);
+    auto store = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()}, 0);
+    REQUIRE(store.has_value());
+    exec::TickWheel wheel;
+    session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+
+    const std::string a = "甲" + std::string(87, 'x');   // 3 + 87 = 90 字节
+    const std::string b = "乙" + std::string(87, 'y');
+    const std::string c = "丙" + std::string(87, 'z');
+    for (const auto* s : {&a, &b, &c}) {
+        REQUIRE(rt->enqueue(user_say(*s)) == session::SessionRuntime::Enqueue::Ok);
+    }
+    (void)rt->drain(64);
+    REQUIRE(rt->enqueue(compact(pid_of(kRoot), 1, 3)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+
+    const auto after = message_texts(reg);
+    REQUIRE(after.size() == 1);
+    const std::string& sum = after.front();
+    // 整条边界截断：恰好是前两条 + 分隔符（90 + 3 + 90 = 183）
+    REQUIRE(sum == a + "；" + b);
+    REQUIRE(sum.size() == 183);
+    // 反证：绝不能出现第三句的片段，也不能出现第二句被切一半的尾缀
+    REQUIRE(sum.find("丙") == std::string::npos);
+    REQUIRE(sum.find('z') == std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
