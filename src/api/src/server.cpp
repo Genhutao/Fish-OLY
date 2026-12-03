@@ -1279,6 +1279,13 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
+    // 工具面默认装配（P15/P17）：内置确定性工具注册 + 向 ToolHost 声明。
+    // 此前三者（registry/executor/host）在生产**全为零实例**，模型拿到的声明集为空，
+    // 工具能力在部署形态下等于不存在。现在至少 text.echo / world.clock / tool.list
+    // 可用——更重要的是把"清单 → 声明 → 闸 → 执行 → 事实回填"这条链在装配期接通。
+    for (auto& decl : tool::register_builtin_tools(s->tool_registry_)) {
+        s->tool_host_.declare(std::move(decl));
+    }
     // 记忆册容量治理：残窗每消息入册一条新指纹（旧条靠失效链隐藏），册随消息线性
     // 增长。给上界后 publish 会先丢最旧的**失效**条（活跃记忆一条不动）。
     s->memory_.set_capacity(cfg.memory_max_entries);
@@ -1316,6 +1323,10 @@ session::Host& Server::bootstrap_host() {
         };
         d.writer = writer_lane_.get();   // E3.1 writer 车道（store_writer=1）
         d.envelope = cfg_.envelope;      // R4 运营下发包络（预检与 finalize 共用）
+        // 工具执行面：声明集合来自 ToolHost（内置 + 未来清单）；沙箱后端暂缺 →
+        // 外部工具 fail-closed（内置 InProcess 工具不受影响）。
+        d.tool_executor = &tool_executor_;
+        d.tool_backend = nullptr;
         d.memory = &memory_;             // 长期记忆册（跨会话共享）
         d.memory_writer = &memory_writer_;   // M2：submit+publish 走专用单写者
         // R2 周期快照：写盘走专用单写者（loop 侧只做值捕获）。

@@ -529,9 +529,13 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
   自己那份表。要让快照与权威注册表一致，须把 Shard 改为持注册表引用（结构性改动，
   与"身份多片按 principal hash 路由"一并做）。
   ④ 多片路由未做：单片 + 单 loop 是 M0 形态，`01 §1` 的多片属 M1。
-- **9 个未接线模块**（seam/sandbox/lineage/reflection/relation/rpc/schedule/
-  artifact/tier）：均有 CMake + 测试，生产消费者为零。逐项决定：接线或标 experimental。
-- **ToolHost 生产 attach 为 0**：`deliberation.hpp:92` 未接，工具能力生产未启用。
+- **未接线模块**（seam/lineage/reflection/rpc/schedule/artifact/tier）：均有 CMake +
+  测试，生产消费者为零。**已接**：`sandbox`（工具执行强制点，18 §5.8/§5.14）、
+  `relation`（关系路召回，18 §5.12）、`reflection`（语义并入会话反思，
+  18 §5.6——独立 `ReflectionHost` 仍是零消费者，见 §7 处置）。
+  其余 7 个逐项决定见 18 §5.15。
+- ~~**ToolHost 生产 attach 为 0**~~ **已接（18 §5.14）**：`Server` 持 registry/executor/host，
+  内置工具（echo/clock/list）随装配启用；外部工具默认 fail-closed（沙箱后端待接）。
 
 ### 其余取证项（低优先，待评估）
 

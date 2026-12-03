@@ -8,4 +8,5 @@ endif()
 oly_define_module(tool DEPS Oly::core Oly::log Oly::sandbox Boost::json)
 target_sources(oly_tool PRIVATE
     src/tool_gate.cpp
+    src/builtin_tools.cpp
     src/tool_executor.cpp)

@@ -2,6 +2,7 @@
 
 #include "oly/log/log.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace oly::tool {
@@ -10,15 +11,36 @@ std::string ToolRegistry::key_of(const ToolDecl& d) {
     return d.name + "@" + std::to_string(d.version);
 }
 
-bool ToolRegistry::add(const ToolDecl decl, ExecFn fn) {
+bool ToolRegistry::add(ToolDecl decl, ExecFn fn) {
     if (decl.name.empty() || decl.version == 0 || !fn) return false;
-    fns_[key_of(decl)] = std::move(fn);
+    // key 必须先算：`m[key] = Entry{std::move(decl), …}` 里右侧先求值，
+    // 等轮到 key_of 时 decl 已被移空（所有工具都落到 "@1" 同一个键上）。
+    std::string key = key_of(decl);
+    entries_[std::move(key)] = Entry{std::move(decl), std::move(fn)};
     return true;
 }
 
-const ExecFn* ToolRegistry::find(const ToolDecl& decl) const noexcept {
-    const auto it = fns_.find(key_of(decl));
-    return it == fns_.end() ? nullptr : &it->second;
+const ToolRegistry::Entry* ToolRegistry::find(const std::string_view name) const noexcept {
+    // 同名多版本：取最高版本（确定性——与注册顺序无关）。
+    // 不用 "name@" 前缀哈希再遍历：unordered_map 遍历序不稳定，会按插入顺序抖动。
+    const Entry* best = nullptr;
+    const std::string prefix = std::string(name) + "@";
+    for (const auto& [k, e] : entries_) {
+        if (k.size() <= prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
+        if (best == nullptr || e.decl.version > best->decl.version) best = &e;
+    }
+    return best;
+}
+
+std::vector<ToolDecl> ToolRegistry::decls() const {
+    std::vector<ToolDecl> out;
+    out.reserve(entries_.size());
+    for (const auto& [k, e] : entries_) out.push_back(e.decl);
+    std::sort(out.begin(), out.end(), [](const ToolDecl& a, const ToolDecl& b) {
+        if (a.name != b.name) return a.name < b.name;
+        return a.version < b.version;
+    });
+    return out;
 }
 
 ToolExecutor::ToolExecutor(ToolRegistry& registry, sandbox::Gate& gate)
@@ -27,33 +49,34 @@ ToolExecutor::ToolExecutor(ToolRegistry& registry, sandbox::Gate& gate)
 ExecOutcome ToolExecutor::run(const ToolCall& call, const std::string_view session_id,
                               const uint64_t now_ms,
                               const std::shared_ptr<sandbox::Backend>& backend) const {
-    // ① sandbox 强制点在前：fail-closed，绝不先执行后判。
-    sandbox::Decision decision = gate_.check(
-        sandbox::Request{std::string(session_id), call.name}, backend, now_ms);
-    if (!decision.allowed) {
-        // 归因展开到"为什么被拒"（enforcement/source 是拒绝语义的一部分，
-        // 只看 code 分不清"策略不允许"与"后端不可用"）。
-        OLY_LOG_DEBUG(tool, "tool deny name={} code={} enforcement={} source={}", call.name,
-                      decision.code, sandbox::enforcement_name(decision.enforcement),
-                      sandbox::policy_source_name(decision.source));
-        return {false, {}, std::move(decision.code)};
+    // ① 先查声明：未注册工具连隔离形态都不知道，任何"先执行后判"都无意义。
+    const auto* entry = registry_.find(call.name);
+    if (entry == nullptr) return {false, {}, "tool:unknown"};
+
+    sandbox::PolicySource source = sandbox::PolicySource::DeploymentDefault;
+
+    // ② 外部工具：sandbox 强制点在前，fail-closed，绝不先执行后判。
+    if (entry->decl.isolation == Isolation::External) {
+        sandbox::Decision decision = gate_.check(
+            sandbox::Request{std::string(session_id), call.name}, backend, now_ms);
+        if (!decision.allowed) {
+            // 归因展开到"为什么被拒"（enforcement/source 是拒绝语义的一部分，
+            // 只看 code 分不清"策略不允许"与"后端不可用"）。
+            OLY_LOG_DEBUG(tool, "tool deny name={} code={} enforcement={} source={}",
+                          call.name, decision.code,
+                          sandbox::enforcement_name(decision.enforcement),
+                          sandbox::policy_source_name(decision.source));
+            return {false, {}, std::move(decision.code)};
+        }
+        source = decision.source;
     }
 
-    // ② 精确名字+版本查找（声明的版本随调用，避免工具升级后跑旧实现）。
-    //    args 只做存在性校验：规范化 JSON 由闸产出，具体 schema 归实现方。
-    ToolDecl decl{call.name, 1, false};
-    // 版本从调用里解析不可靠（args 是 JSON）；注册表按 name 精确匹配声明版本，
-    // 由宿主在声明时钉定——执行器只接受该名字的注册实现。
-    const ExecFn* fn = nullptr;
-    for (const auto& [k, f] : registry_.functions()) {
-        if (k.rfind(call.name + "@", 0) == 0) { fn = &f; break; }
-    }
-    if (fn == nullptr) return {false, {}, "tool:unknown"};
+    // ③ 参数面只做存在性校验：规范化 JSON 由闸产出，具体 schema 归实现方。
     if (call.args_json.empty()) return {false, {}, "tool:bad-args"};
 
-    return (*fn)(call, decision.source == sandbox::PolicySource::DeploymentDefault
-                           ? sandbox::Policy{}
-                           : sandbox::Policy{});   // 策略载荷由后端执行；执行面只消费决策
+    const ExecContext ctx{std::string(session_id), now_ms};
+    (void)source;   // 策略载荷由后端执行；执行面只消费"是否允许"
+    return entry->fn(call, ctx);
 }
 
 }   // namespace oly::tool

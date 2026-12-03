@@ -11,4 +11,8 @@ target_sources(oly_api PRIVATE
     src/server.cpp)
 if(MSVC)
     target_compile_definitions(oly_api PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)
+    # server.cpp 是单编译单元的整条装配链（REST 全路由 + 宿主装配 + 记忆/工具面），
+    # 模板实例化节数已超 COFF 上限（C1128）。/bigobj 是 MSVC 的对应开关，
+    # 不拆分文件是因为拆开会让"装配顺序"分散到多处，反而更难审计。
+    target_compile_options(oly_api PRIVATE /bigobj)
 endif()

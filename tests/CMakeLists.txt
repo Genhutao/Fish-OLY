@@ -15,6 +15,7 @@ add_executable(oly_tests
     unit/test_writer_lane.cpp
     unit/test_snapshot_writer.cpp
     unit/test_tool_executor.cpp
+    unit/test_builtin_tools.cpp
     unit/test_gateway_async.cpp
     unit/test_gateway_async_roundtrip.cpp
     unit/test_permissions.cpp
@@ -119,7 +120,7 @@ endif()
 
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
-    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp unit/test_auth.cpp)
+    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp unit/test_auth.cpp unit/test_tool_wiring.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::api)
     if(MSVC)
         target_compile_definitions(oly_tests PRIVATE _WIN32_WINNT=0x0601)

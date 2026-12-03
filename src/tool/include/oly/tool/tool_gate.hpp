@@ -34,11 +34,18 @@
 
 namespace oly::tool {
 
+// 执行隔离形态（P16 沙箱强制点的适用面）。**默认 External = 必须过沙箱**：
+// 任何从部署清单/技能包/MCP 进来的工具都是外部的，未声明隔离就等于"要求隔离"，
+// 后端缺席时 fail-closed。`InProcess` 只能由**代码注册点**声明（内置纯函数工具），
+// 清单永远无法声明它——否则清单里写错一个字段就把沙箱承诺关掉了。
+enum class Isolation : uint8_t { External = 1, InProcess = 2 };
+
 // ── 声明（ToolStep 的输入）────────────────────────────────────────────
 struct ToolDecl {
     std::string name;
     uint32_t version = 1;         // 主版本（升级 → 缓存失效）
     bool pure_readonly = false;   // P27：唯一可缓存的类型
+    Isolation isolation = Isolation::External;   // 默认要求沙箱
     friend bool operator==(const ToolDecl&, const ToolDecl&) = default;
 };
 

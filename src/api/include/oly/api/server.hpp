@@ -19,6 +19,9 @@
 #include "oly/identity/shard.hpp"
 #include "oly/session/shard.hpp"
 #include "oly/session/snapshot_writer.hpp"
+#include "oly/session/toolhost.hpp"
+#include "oly/tool/builtin_tools.hpp"
+#include "oly/tool/tool_executor.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -71,6 +74,9 @@ public:
     identity::Shard& identity_shard() noexcept { return *identity_; }
     // 长期记忆册（跨会话共享；记忆是事实流的确定性派生，不单独持久化）
     memory::Store& memory() noexcept { return memory_; }
+    // 工具面：声明集合 + 执行器（生产 attach 的入口；空声明集 = 工具面关闭）
+    session::ToolHost& tool_host() noexcept { return tool_host_; }
+    tool::ToolRegistry& tool_registry() noexcept { return tool_registry_; }
     // 关系路派生索引快照（随 View 换手在写者线程重建；无锁读）。
     std::shared_ptr<const relation::RelationIndex> relation() const noexcept {
         return relation_index_.load(std::memory_order_acquire);
@@ -105,6 +111,13 @@ private:
     std::atomic<std::shared_ptr<const relation::RelationIndex>> relation_index_{
         std::make_shared<const relation::RelationIndex>()};
     // 声明在 memory_ 之后 → 析构先于 store（writer 停机 join 时 store 仍存活）。
+    // 工具面（P15/P17）：生产默认启用。内置工具是**代码注册的纯函数**
+    // （Isolation::InProcess），部署清单进来的工具默认 External——没有沙箱后端时
+    // 一律 fail-closed，不会因为"忘了接后端"就裸跑。
+    tool::ToolRegistry tool_registry_;
+    sandbox::Gate tool_gate_;
+    tool::ToolExecutor tool_executor_{tool_registry_, tool_gate_};
+    session::ToolHost tool_host_;
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
 };

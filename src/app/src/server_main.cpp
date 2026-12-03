@@ -293,6 +293,9 @@ int main(const int argc, char** argv) {
             std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);
         driver->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
         driver->attach_compute_pool(compute.get());
+        // 工具面（P17）：把服务器装配的声明集合挂到驱动上——不挂的话驱动侧
+        // `tool_host_ == nullptr`，模型即使写出合法 ```tool 块也永远不会被裁决/执行。
+        driver->attach_tool_host(&s.tool_host());
         if (!host.attach_autonomy(sid, persona_pid, std::move(driver))) {
             OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
         }

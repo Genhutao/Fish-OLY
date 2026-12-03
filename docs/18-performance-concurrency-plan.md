@@ -574,6 +574,43 @@ target（内容指纹），而指纹是发布期内部量；没有读面，人�
 验证：`[config]` 127 断言绿；全量 21963 断言 / 330 用例绿；冒烟三条路径
 （合法加载 → listening、键名手误 → `unknown envelope key`、地板越界 → 拒绝）全部符合预期。
 
+**5.14 工具面生产启用（✅ 已完成）**
+
+§5.8 让执行闭环"能跑"，但**生产进程一个工具都没注册**：`server_main` 没有
+`attach_tool_host`，`Server` 没有 registry/executor/host 实例，`skill::Catalog`
+零消费者。现象是模型即使写出合法 ```tool 块，也没有声明集、没有执行器——工具能力
+在部署形态下等于不存在（docs/16 §7 记的"ToolHost 生产 attach 为 0"）。
+
+三块补齐：
+
+1. **隔离形态进声明**：`ToolDecl::isolation ∈ {External, InProcess}`，**默认 External**。
+   清单/技能包/MCP 进来的工具一律要求沙箱；`InProcess` 只能由**代码注册点**声明
+   （内置纯函数，无文件/网络/进程系统调用面）。这样"清单里写错一个字段就关掉沙箱"
+   在类型上不可能发生。执行器按声明分流：External 先过 `sandbox::Gate`（后端缺席
+   即 fail-closed），InProcess 跳过策略点但仍在名字+版本约束下。
+2. **内置工具集**（`tool/builtin_tools.cpp`）：`text.echo` / `world.clock` /
+   `tool.list`。全部 `pure_readonly + InProcess`，结果只依赖 `(args, 拍位点)`，
+   可重放、可 offload。值不是"有个工具能用"，而是把装配链在生产接通。
+3. **装配**：`Server` 持 `tool_registry_ / tool_gate_ / tool_executor_ / tool_host_`，
+   `create()` 里注册并声明内置工具；`Host::Deps.tool_executor` 指向它；
+   `server_main` 把 `tool_host()` 挂到每个驱动上。
+
+顺带修掉一个我自己引入的真 bug：`entries_[key_of(decl)] = Entry{std::move(decl), …}`
+里**赋值右侧先求值**，等轮到 `key_of` 时 `decl` 已被移空——三个工具全塌到 `"@1"`
+同一个键上（表现为"注册成功但调用全 unknown"）。`test_builtin_tools` 用
+`entries().size() == 3` + 逐个 `find` 钉死。
+
+验证：
+- `test_builtin_tools`：清单稳定、无后端可执行、坏参数显式失败、外部工具同表仍 fail-closed；
+- `test_tool_execution` 新增生产形态用例：内置工具 + **无沙箱后端** → `tool.result`
+  真的回填了回显内容（这条是"生产工具面是否真的活着"的守门人）；
+- `test_tool_wiring`：`Server::create` 后声明非空、`tools_ready()`、每个声明都能找到实现；
+- 全量 21997 断言 / 335 用例绿；`oly-server` 冒烟正常。
+
+边界（有意）：External 工具**仍然一个都没有**——沙箱后端（Windows Job Object /
+Linux namespaces）尚未实现，所以清单工具会 fail-closed。这是正确形态：宁可拒绝，
+不裸跑；接后端是独立批次，不影响内置面。
+
 **5.8 工具执行闭环（✅ 已完成）**
 
 `ToolInvoke` 此前只落 `tool_call.invoked` 事实、没有执行器，`sandbox::Gate`

@@ -6,15 +6,21 @@
 // 纯值语义——compute 池可以安全 offload，同输入同输出可重放。
 //
 // fail-closed 纪律：未注册工具 / 沙箱拒绝 → 显式 error，绝不执行也不伪造结果。
+// 隔离面按声明分流（见 tool_gate.hpp 的 Isolation）：
+//   · External（默认）：**先过 sandbox 强制点**，后端缺席即 SANDBOX_UNAVAILABLE；
+//   · InProcess：仅限代码注册的内置纯函数（无文件/网络/进程系统调用面），
+//     跳过策略点但仍在注册表里受名字+版本约束。清单无法声明 InProcess。
 #pragma once
 
 #include "oly/sandbox/sandbox.hpp"
 #include "oly/tool/tool_gate.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace oly::tool {
 
@@ -24,24 +30,37 @@ struct ExecOutcome {
     std::string code;      // 失败码（sandbox:unavailable / tool:unknown / tool:bad-args …）
 };
 
+// 执行上下文：只用纯值，保证 offload 到计算线程后仍然可重放。
+struct ExecContext {
+    std::string session_id;
+    uint64_t now_ms = 0;    // 拍时钟（不是墙钟：重放时同一拍位点得到同一结果）
+};
+
 // 执行函数：确定性、无 IO 阻塞（IO 由实现方异步化后再喂结果）。
-using ExecFn = std::function<ExecOutcome(const ToolCall&, const sandbox::Policy&)>;
+using ExecFn = std::function<ExecOutcome(const ToolCall&, const ExecContext&)>;
 
 class ToolRegistry {
 public:
+    struct Entry {
+        ToolDecl decl;
+        ExecFn fn;
+    };
+
     // 同 (name,version) 覆盖声明。返回 false = 名字/版本非法。
     bool add(ToolDecl decl, ExecFn fn);
 
-    // 查找（精确 name + version）。空 = 未注册。
-    const ExecFn* find(const ToolDecl& decl) const noexcept;
-    const std::unordered_map<std::string, ExecFn>& functions() const noexcept { return fns_; }
+    // 查找：按名字取**最高已注册版本**（版本随声明钉定，调用方不传版本——
+    // args 是 JSON，从里面猜版本不可靠）。空 = 未注册。
+    const Entry* find(std::string_view name) const noexcept;
+    const std::unordered_map<std::string, Entry>& entries() const noexcept { return entries_; }
+    std::vector<ToolDecl> decls() const;
 
 private:
-    std::unordered_map<std::string, ExecFn> fns_;   // key = name + "@" + version
+    std::unordered_map<std::string, Entry> entries_;   // key = name + "@" + version
     static std::string key_of(const ToolDecl& d);
 };
 
-// 强制点：在 registry 执行前逐调用过 sandbox::Gate。
+// 强制点：在 registry 执行前逐调用过 sandbox::Gate（External 隔离）。
 // backend 空 / 不可用 → SANDBOX_UNAVAILABLE fail-closed（绝不裸跑）。
 class ToolExecutor {
 public:

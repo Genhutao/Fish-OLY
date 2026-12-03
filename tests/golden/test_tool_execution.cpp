@@ -10,6 +10,7 @@
 #include <oly/session/deliberation.hpp>
 #include <oly/session/session_runtime.hpp>
 #include <oly/session/toolhost.hpp>
+#include <oly/tool/builtin_tools.hpp>
 #include <oly/tool/tool_executor.hpp>
 #include <oly/tool/tool_gate.hpp>
 
@@ -138,7 +139,7 @@ TEST_CASE("执行闭环：Full 后端 + 已注册工具 → tool.result 回填",
     Fixture fx({"【千鹤】\n```tool\n{\"name\":\"weather.lookup\",\"args\":{\"city\":\"杭州\"}}\n```"});
     tool::ToolRegistry reg;
     REQUIRE(reg.add(tool::ToolDecl{"weather.lookup", 1, true},
-                    [](const tool::ToolCall&, const sandbox::Policy&) {
+                    [](const tool::ToolCall&, const tool::ExecContext&) {
                         return tool::ExecOutcome{true, "晴 23C", {}};
                     }));
     sandbox::Gate gate;
@@ -169,7 +170,7 @@ TEST_CASE("执行闭环：沙箱无后端 → fail-closed 失败事件，绝不�
     tool::ToolRegistry reg;
     bool ran = false;
     REQUIRE(reg.add(tool::ToolDecl{"weather.lookup", 1, true},
-                    [&](const tool::ToolCall&, const sandbox::Policy&) {
+                    [&](const tool::ToolCall&, const tool::ExecContext&) {
                         ran = true;
                         return tool::ExecOutcome{true, "不该执行", {}};
                     }));
@@ -191,4 +192,33 @@ TEST_CASE("执行闭环：沙箱无后端 → fail-closed 失败事件，绝不�
     const auto all = dump(*fx.store);
     CHECK(count_type(all, "tool.result") == 1);
     CHECK(payload_of(all, "tool.result").find("sandbox:unavailable") != std::string::npos);
+}
+
+TEST_CASE("生产形态：内置工具 + 无沙箱后端 → 仍可执行并回填结果", "[toolhost][executor][builtin]") {
+    // 这条钉的是"生产默认工具面"：内置工具是代码注册的 InProcess 纯函数，
+    // 没有沙箱后端（当前生产事实）也必须能跑；否则工具面"接好了"却全是死的。
+    Fixture fx({"【千鹤】\n```tool\n{\"name\":\"text.echo\",\"args\":{\"text\":\"青石\"}}\n```"});
+    tool::ToolRegistry reg;
+    for (auto& d : tool::register_builtin_tools(reg)) fx.host.declare(std::move(d));
+    sandbox::Gate gate;
+    tool::ToolExecutor exec(reg, gate);
+
+    auto deps = fx.deps();
+    deps.tool_executor = &exec;
+    deps.tool_backend = nullptr;   // 生产现状：沙箱后端尚未接入
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+    auto drv = std::make_unique<session::DeliberationDriver>(
+        pid_of(kAlice), fx.gw, std::vector<std::string>{}, mention_only());
+    drv->attach_tool_host(&fx.host);
+    rt->attach_autonomy(pid_of(kAlice), std::move(drv));
+
+    run_round(*rt);
+
+    const auto all = dump(*fx.store);
+    CHECK(count_type(all, "tool_call.invoked") == 1);
+    CHECK(count_type(all, "tool.result") == 1);
+    const auto payload = payload_of(all, "tool.result");
+    CHECK(payload.find("text.echo") != std::string::npos);
+    CHECK(payload.find("青石") != std::string::npos);   // 回显内容真的回来了
 }

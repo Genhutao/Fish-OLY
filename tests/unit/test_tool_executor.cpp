@@ -26,9 +26,10 @@ private:
 
 tool::ToolRegistry registry_with_echo() {
     tool::ToolRegistry r;
-    REQUIRE(r.add(tool::ToolDecl{"echo", 1, true}, [](const tool::ToolCall& c, const sandbox::Policy&) {
-        return tool::ExecOutcome{true, c.args_json, {}};
-    }));
+    REQUIRE(r.add(tool::ToolDecl{"echo", 1, true},
+                  [](const tool::ToolCall& c, const tool::ExecContext&) {
+                      return tool::ExecOutcome{true, c.args_json, {}};
+                  }));
     return r;
 }
 
