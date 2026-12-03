@@ -205,12 +205,15 @@
   虽然只在超容量时触发，但 4096 条 × 60 次/秒的写路径会造成周期性抖动。
 - 建议：TTL 轮转分桶，避免全表 erase_if。
 
-**P5 API io 线程同步扫段（A1，高）**
-- `server.cpp:420-424` 的 `replay()` 每次调用都会 `SegmentStore::open`
-  （`store.cpp:222-256`：扫描目录 + 逐条解码 + 建索引），`GET /sessions/{id}`
-  （`:650`）、消息兜底（`:629`）、WS subscribe（`:801`）都在 api io 线程上做。
-- 影响：深史会话的一次 REST 读会冻结同 io 分片上的所有 WS 连接。
-- 建议：缓存只读 `SegmentStore` + 索引，replay 移出 io 线程。
+**P5 API io 线程同步扫段（A1，高）——open 已缓存，io 线程内执行仍在**
+- 原状：`replay()` 每次调用都 `SegmentStore::open`（扫目录 + 逐条解码 + 建索引），
+  `GET /sessions/{id}`、消息兜底、WS subscribe 都在 api io 线程上做。
+- 已修部分：`replay_stores_`（`atomic<shared_ptr<const ReplayStores>>`，CAS COW）按
+  sid 缓存已打开的 store；命中即 `read_range`，不再二次 open。
+  **缓存安全性已核**：`read_range` 每次 `list_segments(dir_)` 重新列目录并顺序读到
+  EOF，所以①新追加批次可见②轮转后的新段可见；陈旧索引只多付解码成本，不截断。
+- 仍在：replay 本身仍在 io 线程执行（P1 的真问题）。深史会话的一次 REST 读会推迟
+  同分片的 WS 帧——需要"读窗口缓存/倒序索引"才能移出，属计划项而非遗漏。
 
 **P6 fsync 实际未启用（D1，高）——已修（§6 注册表；本段为原始取证存档）**
 - 原状：`fsync_on_commit = false`，全仓无处置真；`sync()` 只 `fflush`。
@@ -225,11 +228,17 @@
   （如坏 BYOM 客户端），会造成热点。建议：ERROR 旁路改独立有界队列 +
   单独 writer，仍保证不丢（队列满时降级为 stderr 直写）。
 
-**P8 writer 车道固定 2ms 聚合 + 单槽背压（S1/S2，中高）**
-- `writer_lane.hpp:121` `sleep_for 2ms` 是每批固定挂起；
-  `session_runtime.cpp:1281-1309` 单 in_flight 槽，writer 满时保留批重试。
-- 若完成通知因 loop 停止丢失，slot 永不 reset（`:1344`），该会话后续批永久被挡。
-- 建议：in_flight 加超时回收/重投；组提交窗口参数化。
+**P8 writer 车道固定 2ms 聚合 + 单槽背压（S1/S2，中高）——"永久被挡"原判有误**
+- 聚合窗：`coalesce_ms` 默认 2ms，且**只在队列空闲时**才等（有积压立即成组），
+  不是"每批固定挂起 2ms"。参数在 `WriterLane::Options` 里，可注入。
+- 单槽背压：`in_flight_` 确为单槽；但"完成通知丢失 → 永久被挡"**不成立**——
+  `drain_impl` 开头调 `run_ready_completions()`，轮询 `slot->done` 收束。
+  只要会话还在收命令（tick 泵在跑），下一拍必然收束。
+- **已补测试（R26）**：`test_drain_polling.cpp` 用"post 被丢弃"模拟通知丢失，
+  钉住四条判据（镜像不推进 / 数据已落盘 / 下拍收束 / 单槽可再受理）。
+  反向验证：删掉 `run_ready_completions()` → `0 == 1` 按预测红。
+- 仍在：`done` 依赖 writer 线程存活；writer 整体卡死时轮询也救不了（属进程健康，
+  需独立看门狗，不在单会话层解决）。`coalesce_ms` 与容量尚未从 `ServerConfig` 注入（L4）。
 
 **P9 门禁盲区（高）——同步 IO 已覆盖（R25），其中一条原判有误**
 - `gate_scan.hpp` 已覆盖 `std::jthread`（与 `std::thread` 同禁）。
