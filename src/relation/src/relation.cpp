@@ -22,18 +22,17 @@ std::string fact_text(const std::string_view subject, const std::string_view pre
 
 namespace {
 
-// 拆 canonical "S|P|O"；不合法格式返回 false（两段分隔符恰好一个，段非空）。
+// 语法契约只有一份：解析交给 memory::parse_fact_shape（与 fact_text 互为逆运算）。
+// 此前本模块自带一份私有解析——两份实现必然漂移（memory.cpp:113 的同类教训），
+// 故收敛到结构层。
 bool parse_fact(const std::string_view content, std::string_view& subject,
                 std::string_view& predicate, std::string_view& object) {
-    const auto p1 = content.find('|');
-    if (p1 == std::string_view::npos) return false;
-    const auto p2 = content.find('|', p1 + 1);
-    if (p2 == std::string_view::npos) return false;
-    if (content.find('|', p2 + 1) != std::string_view::npos) return false;
-    subject = content.substr(0, p1);
-    predicate = content.substr(p1 + 1, p2 - p1 - 1);
-    object = content.substr(p2 + 1);
-    return !subject.empty() && !predicate.empty() && !object.empty();
+    const auto sh = memory::parse_fact_shape(content);
+    if (!sh.parsed) return false;
+    subject = sh.subject;
+    predicate = sh.predicate;
+    object = sh.object;
+    return true;
 }
 
 void add_posting(std::map<std::string, std::vector<std::size_t>>& postings,

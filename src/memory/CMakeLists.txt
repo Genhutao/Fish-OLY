@@ -2,5 +2,6 @@
 oly_define_module(memory DEPS Oly::core Oly::codec Oly::log)
 target_sources(oly_memory PRIVATE
     src/memory.cpp
+    src/fact_shape.cpp
     src/memory_writer.cpp
     src/summarizer.cpp)

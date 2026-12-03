@@ -271,3 +271,48 @@ TEST_CASE("背景道满：丢新件计数（绝不反压）", "[reflection]") {
     CHECK(host.counters().dropped == 5);     // 优雅降级计数
     CHECK(host.pending() == ReflectionHost::kQueueCap);
 }
+
+namespace {
+
+// 抽取器变体：谓词由词表决定语义——mentions 是 multi（历史提及并存），
+// 旧实现会对它一刀切取代，把"多次提及"挤成一条。
+class MentionsExtractor final : public FactExtractor {
+public:
+    Result<std::vector<SpoFact>> extract(std::span<const Segment> batch) override {
+        std::vector<SpoFact> out;
+        for (const auto& seg : batch) {
+            out.push_back(SpoFact{seg.text, "mentions", "桂树", 0.9});
+        }
+        return out;
+    }
+};
+
+}   // namespace
+
+TEST_CASE("B1 谓词基数：multi 谓词不生成取代边（历史提及并存）", "[reflection][shape]") {
+    ReflectionHost host;
+    MentionsExtractor ex;
+    Store store;
+
+    REQUIRE(host.push(extract_task("千鹤", 1, 10)));
+    (void)host.run_pending(store, ex, 4, 100);
+    store.publish();
+    REQUIRE(store.candidate_count() == 1);
+
+    // 第二轮同 (owner,persona,S,P) —— 旧实现在这里必然 supersedes 第一条
+    REQUIRE(host.push(extract_task("千鹤", 11, 20)));
+    (void)host.run_pending(store, ex, 4, 200);
+    store.publish();
+
+    CHECK(store.candidate_count() == 2);
+    CHECK(host.counters().superseded == 0);          // 一条取代边都不该有
+    for (std::size_t i = 0; i < store.view()->entry_count(); ++i) {
+        CHECK(store.view()->entry_at(i).supersedes.is_nil());
+    }
+    CHECK(store.view()->dormant_count() == 0);       // 两条都权威
+
+    // 结构读面看到两条并存（与谓词词表一致）
+    const PrincipalId room[] = {kOwner};
+    const auto hits = store.view()->as_of("千鹤", "mentions", kPersona, room, 200);
+    CHECK(hits.size() == 2);
+}

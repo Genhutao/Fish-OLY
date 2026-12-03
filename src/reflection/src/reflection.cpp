@@ -28,25 +28,11 @@ void ReflectionHost::set_rule_handler(const Kind kind, RuleHandler h) {
 MemoryId ReflectionHost::find_supersede_target(
     const memory::View& view, const PrincipalId owner, const PrincipalId persona,
     const std::string_view subject, const std::string_view predicate) const {
-    // 扫候选册（指纹序）：同归属/分册 + Fact + 同 S/P + 至今有效（开放右端）
-    // 的既有事实。已被取代的旧事实也会命中——取链尾最新的即可（取代链成链时
-    // 新事实应指向链尾，中间节点由 View 的 succ_ 派生自然处理）。
-    MemoryId best{};
-    for (std::size_t i = 0; i < view.entry_count(); ++i) {
-        const auto& e = view.entry_at(i);
-        if (e.kind != memory::EntryKind::Fact) continue;
-        if (!(e.owner == owner) || !(e.persona == persona)) continue;
-        if (e.valid.to_seq != ~0ull) continue;   // 封闭区间 = 已过时，不取代
-        const auto p1 = e.content.find('|');
-        if (p1 == std::string::npos) continue;
-        const auto p2 = e.content.find('|', p1 + 1);
-        if (p2 == std::string::npos) continue;
-        const std::string_view s(e.content.data(), p1);
-        const std::string_view p(e.content.data() + p1 + 1, p2 - p1 - 1);
-        if (s != subject || p != predicate) continue;
-        best = e.id;   // 指纹序最后一条 = 最新（确定性，与投递顺序无关）
-    }
-    return best;
+    // 链尾裁决下沉到 View 的结构索引（B1）：by_sp_ 的下标列表 = entries_ 指纹序的
+    // 升序子序列，倒序首个匹配即旧实现"全册扫描取最后一条"的同一结果，
+    // 但成本从 O(N) 降到 O(hits)。判据（Fact / 同归属分册 / 同 S,P / 至今有效）
+    // 全部收在 View::latest_by_sp 一处，避免两处各写一份。
+    return view.latest_by_sp(owner, persona, subject, predicate);
 }
 
 namespace {
@@ -185,9 +171,12 @@ std::size_t ReflectionHost::run_pending(memory::Store& store, FactExtractor& ext
                                          m.source_seqs.end());
                 }
                 // P35 取代：同 (owner,persona,S,P) 的既有有效事实 → supersedes
+                // **由谓词词表裁决基数**（B1）：multi 谓词（mentions/met/knows…）
+                // 多条并存，绝不取代——旧实现对所有谓词一刀切，会把"多次提及"的
+                // 历史挤成一条，等于静默改写记忆。single 与未登记谓词沿用取代语义。
                 // view 可能为空（store 尚未首次发布）：空册 = 无取代目标
                 MemoryId target{};
-                if (view) {
+                if (view && memory::supersedes_by_cardinality(f.predicate)) {
                     target = find_supersede_target(*view, key.owner, key.persona,
                                                    f.subject, f.predicate);
                 }

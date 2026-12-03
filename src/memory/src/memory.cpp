@@ -462,6 +462,32 @@ void Store::publish() {
         if (ov.importance.has_value()) v->pinned_.push_back(idx);
     }
 
+    // ── B1 结构层：结构 = 语法，只从**生效文本**派生 ────────────────────
+    // 公理 A1/A2：不写回条目、不进指纹、不新增事件；索引纯派生，删库重建逐位一致。
+    // 只收 alive 条（与 grams_ 同纪律）。输入取"覆盖后生效文本"——编辑改写了什么，
+    // 结构就描述什么，否则会出现"结构还在描述被改掉的旧事实"（V4/V10）。
+    v->shapes_.assign(entries_.size(), FactShape{});
+    v->by_sp_.clear();
+    v->by_entity_.clear();
+    v->structured_ = 0;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (!alive[i]) continue;
+        std::string_view text = entries_[i].content;
+        if (const auto* ov = v->overlay_for(i); ov != nullptr && ov->content.has_value()) {
+            text = *ov->content;
+        }
+        const auto sh = parse_fact_shape(text);
+        v->shapes_[i] = sh;
+        if (!sh.parsed) continue;
+        ++v->structured_;
+        const auto idx = static_cast<uint32_t>(i);
+        v->by_sp_[{std::string(sh.subject), std::string(sh.predicate)}].push_back(idx);
+        v->by_entity_[std::string(sh.subject)].push_back(idx);
+        if (sh.object != sh.subject) {   // 自指事实只记一次实体
+            v->by_entity_[std::string(sh.object)].push_back(idx);
+        }
+    }
+
     const auto edges = v->succ_.size();
     view_.store(std::move(v), std::memory_order_release);
     OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={} supersede_edges={}",
@@ -509,24 +535,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         if (ov.merge_with.has_value()) absorbed.push_back(*ov.merge_with);
     }
 
-    // P35：失效链裁决（时间旅行语义）——顺着后继链看"查询位点此刻是否已有有效后继"。
-    // 后继必须已观测（observed_seq ≤ at_seq）才可能取代；若该后继在 at_seq 已失效，
-    // 继续上溯（更后面的后继若有效，同样意味着旧事实已过时）。链过长/成环 → 保守
-    // 判为"未抑制"：宁可召回旧条，也不静默丢事实。
-    const auto superseded_at = [&](const LongTermEntry& e) {
-        MemoryId cur = e.id;
-        for (int depth = 0; depth < kSupersedeDepth; ++depth) {
-            const auto edge = succ_.find(cur);
-            if (edge == succ_.end()) return false;
-            const auto slot = id_index_.find(edge->second);
-            if (slot == id_index_.end()) return false;
-            const auto& next = entries_[slot->second];
-            if (next.observed_seq > at_seq) return false;   // 未来事实不污染过去
-            if (next.valid.covers(at_seq)) return true;     // 此刻已被有效后继取代
-            cur = next.id;                                  // 后继此刻无效 → 继续上溯
-        }
-        return false;
-    };
+    // P35 失效链裁决见 View::superseded_at（与结构读面共用一份实现）。
 
     struct Ranked {
         Recalled r;
@@ -593,7 +602,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
             continue;   // 已并入他条
         }
         // ── ② P35 失效链：不参与融合，硬裁决（被有效后继取代即不召回）──
-        if (superseded_at(e)) {
+        if (superseded_at(e, at_seq)) {
             ++miss_superseded;
             continue;
         }
@@ -705,6 +714,144 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         OLY_LOG_TRACE(memory, "mem recall miss entries={} validity={} scope={} gate={} superseded={}",
                       entries_.size(), miss_validity, miss_scope, miss_gate, miss_superseded);
     }
+}
+
+// ── 结构层（B1）────────────────────────────────────────────────────────
+// 所有结构读面都复用 recall 的硬过滤与失效链判据：结构是召回语义的投影，
+// 不是第二套真相源。任何"另写一份"都会在下一次语义修正时分叉。
+
+bool View::superseded_at(const LongTermEntry& e, const uint64_t at_seq) const noexcept {
+    MemoryId cur = e.id;
+    for (int depth = 0; depth < kSupersedeDepth; ++depth) {
+        const auto edge = succ_.find(cur);
+        if (edge == succ_.end()) return false;
+        const auto slot = id_index_.find(edge->second);
+        if (slot == id_index_.end()) return false;
+        const auto& next = entries_[slot->second];
+        if (next.observed_seq > at_seq) return false;   // 未来事实不污染过去
+        if (next.valid.covers(at_seq)) return true;     // 此刻已被有效后继取代
+        cur = next.id;                                  // 后继此刻无效 → 继续上溯
+    }
+    return false;
+}
+
+bool View::structural_visible(const std::size_t i, const PrincipalId persona,
+                              const std::span<const PrincipalId> members, const uint64_t at_seq,
+                              const std::vector<MemoryId>& absorbed) const {
+    const auto& e = entries_[i];
+    if (!e.valid.covers(at_seq)) return false;
+    if (!(e.persona == persona)) return false;
+    const bool present = std::any_of(members.begin(), members.end(),
+                                     [&](const PrincipalId m) { return m == e.owner; });
+    if (!present) return false;
+    // 覆盖：删除 / 并入都不算权威取值（与 recall ① 同源）
+    const bool precomputed = i < fps_.size() && !fps_[i].is_nil();
+    const auto fp = precomputed ? fps_[i] : fingerprint(e);
+    const auto ov = std::lower_bound(overlays_.begin(), overlays_.end(), fp, overlay_before_fp());
+    if (ov != overlays_.end() && ov->first == fp && ov->second.deleted) return false;
+    if (std::any_of(absorbed.begin(), absorbed.end(),
+                    [&](const MemoryId m) { return m == e.id; })) {
+        return false;
+    }
+    return !superseded_at(e, at_seq);
+}
+
+FactShape View::shape_for(const std::size_t i) const {
+    if (i < shapes_.size() && shapes_[i].parsed) return shapes_[i];
+    const auto& e = entries_[i];
+    if (i < fps_.size() && !fps_[i].is_nil()) {
+        if (const auto* ov = overlay_for(i); ov != nullptr && ov->content.has_value()) {
+            return parse_fact_shape(*ov->content);
+        }
+        return parse_fact_shape(e.content);
+    }
+    // 失效条：发布期没算指纹/形状 → 现场算（时间旅行慢路径，覆盖极少）
+    const auto fp = fingerprint(e);
+    const auto it = std::lower_bound(overlays_.begin(), overlays_.end(), fp, overlay_before_fp());
+    if (it != overlays_.end() && it->first == fp && it->second.content.has_value()) {
+        return parse_fact_shape(*it->second.content);
+    }
+    return parse_fact_shape(e.content);
+}
+
+std::vector<std::size_t> View::as_of(const std::string_view subject,
+                                     const std::string_view predicate, const PrincipalId persona,
+                                     const std::span<const PrincipalId> members,
+                                     const uint64_t at_seq) const {
+    std::vector<MemoryId> absorbed;
+    for (const auto& [fp, ov] : overlays_) {
+        (void)fp;
+        if (ov.merge_with.has_value()) absorbed.push_back(*ov.merge_with);
+    }
+
+    std::vector<std::size_t> out;
+    const std::pair<std::string, std::string> key{std::string(subject), std::string(predicate)};
+    if (const auto it = by_sp_.find(key); it != by_sp_.end()) {
+        for (const auto idx : it->second) {
+            if (structural_visible(idx, persona, members, at_seq, absorbed)) {
+                out.push_back(idx);
+            }
+        }
+    }
+    // 时间旅行慢路径：失效条不进索引，但 at_seq 当时可能仍权威（与 recall 同构）
+    if (at_seq < max_observed_seq_) {
+        for (const auto idx32 : dormant_) {
+            const auto idx = static_cast<std::size_t>(idx32);
+            const auto sh = shape_for(idx);
+            if (!sh.parsed || sh.subject != subject || sh.predicate != predicate) continue;
+            if (structural_visible(idx, persona, members, at_seq, absorbed)) out.push_back(idx);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::vector<std::size_t> View::entries_with_entity(const std::string_view entity,
+                                                   const PrincipalId persona,
+                                                   const std::span<const PrincipalId> members,
+                                                   const uint64_t at_seq) const {
+    std::vector<MemoryId> absorbed;
+    for (const auto& [fp, ov] : overlays_) {
+        (void)fp;
+        if (ov.merge_with.has_value()) absorbed.push_back(*ov.merge_with);
+    }
+
+    std::vector<std::size_t> out;
+    if (const auto it = by_entity_.find(std::string(entity)); it != by_entity_.end()) {
+        for (const auto idx : it->second) {
+            if (structural_visible(idx, persona, members, at_seq, absorbed)) out.push_back(idx);
+        }
+    }
+    if (at_seq < max_observed_seq_) {
+        for (const auto idx32 : dormant_) {
+            const auto idx = static_cast<std::size_t>(idx32);
+            const auto sh = shape_for(idx);
+            if (!sh.parsed || (sh.subject != entity && sh.object != entity)) continue;
+            if (structural_visible(idx, persona, members, at_seq, absorbed)) out.push_back(idx);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+MemoryId View::latest_by_sp(const PrincipalId owner, const PrincipalId persona,
+                            const std::string_view subject,
+                            const std::string_view predicate) const {
+    const std::pair<std::string, std::string> key{std::string(subject), std::string(predicate)};
+    const auto it = by_sp_.find(key);
+    if (it == by_sp_.end()) return {};
+    // 下标列表 = entries_ 指纹序的升序子序列 → 倒序首个匹配即"指纹序最后一条"，
+    // 与旧的全册扫描等价（旧实现见 reflection.cpp 历史版本），成本 O(hits)。
+    for (auto r = it->second.rbegin(); r != it->second.rend(); ++r) {
+        const auto& e = entries_[*r];
+        if (!(e.owner == owner) || !(e.persona == persona)) continue;
+        if (e.kind != EntryKind::Fact) continue;
+        if (e.valid.to_seq != ~0ull) continue;   // 封闭区间 = 已过时，不取代
+        return e.id;
+    }
+    return {};
 }
 
 }   // namespace oly::memory

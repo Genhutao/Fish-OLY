@@ -12,6 +12,7 @@
 
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
+#include "oly/memory/fact_shape.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -239,6 +240,41 @@ public:
         return OverlayState::Active;
     }
 
+    // ── 结构层读面（B1：结构 = 语法，docs/19 §2）───────────────────────
+    // 形状与 entries_ 下标对齐；非 SPO 文本（Summary）parsed=false。只读投影，
+    // 生命周期随 View：视图内的 string_view 指向本 View 的 entries_/overlays_，
+    // 两者装配后不再变更（publish 后整册冻结）。
+    FactShape shape_at(const std::size_t i) const noexcept {
+        return i < shapes_.size() ? shapes_[i] : FactShape{};
+    }
+    // 当前观测点下进入结构索引的条数（= 可解析的 alive Fact 数，观测用）。
+    std::size_t structured_count() const noexcept { return structured_; }
+    // 实体字典规模（S 与 O 双侧；观测用）。
+    std::size_t entity_key_count() const noexcept { return by_entity_.size(); }
+    // 谓词键规模（观测用）。
+    std::size_t predicate_key_count() const noexcept { return by_sp_.size(); }
+
+    // 结构查询：at_seq 位点上 (S,P) 的权威取值集（候选下标，升序）。
+    // 判据与 recall **同源**（scope + valid + 删除/并入 + 失效链），不另写一套：
+    //   任何结构读面都是召回语义的投影，两处各写必然漂移（memory.cpp:113 的教训）。
+    // 时间旅行：at_seq 早于当前最大观测点时补扫 dormant_（与 recall 慢路径同构）。
+    // 带 persona/members 是硬要求（N4 零泄露）：结构查询不得绕过作用域。
+    std::vector<std::size_t> as_of(std::string_view subject, std::string_view predicate,
+                                   PrincipalId persona, std::span<const PrincipalId> members,
+                                   uint64_t at_seq) const;
+
+    // 实体命中（S 或 O 双侧）的候选下标，作用域/时效/覆盖/失效链过滤同 as_of。
+    std::vector<std::size_t> entries_with_entity(std::string_view entity, PrincipalId persona,
+                                                 std::span<const PrincipalId> members,
+                                                 uint64_t at_seq) const;
+
+    // 同 (owner, persona, S, P) 的**链尾**事实 id（nil = 无目标）。
+    // 供 supersede 裁决：取代链成链时新事实应指向链尾，中间节点由 succ_ 派生。
+    // 与旧实现（全册 O(N) 扫描取指纹序最后一条）等价——by_sp_ 的下标列表本身
+    // 就是 entries_ 指纹序的升序子序列，故"取最后一条"= 倒序首个匹配。
+    MemoryId latest_by_sp(PrincipalId owner, PrincipalId persona, std::string_view subject,
+                          std::string_view predicate) const;
+
 private:
     friend class Store;
     // 按条目下标取覆盖（无覆盖/失效条/越界 → nullptr）。读面低频，不进召回热路径。
@@ -250,6 +286,23 @@ private:
                                          });
         return (it != overlays_.end() && it->first == fps_[i]) ? &it->second : nullptr;
     }
+
+    // P35 失效链裁决（时间旅行语义）：顺着后继链看"查询位点此刻是否已有有效后继"。
+    // 后继必须已观测（observed_seq ≤ at_seq）才可能取代；若该后继在 at_seq 已失效，
+    // 继续上溯（更后面的后继若有效，同样意味着旧事实已过时）。链过长/成环 → 保守
+    // 判为"未抑制"：宁可召回旧条，也不静默丢事实。
+    // 召回与结构读面**共用这一份**（两处各写必然漂移）。
+    bool superseded_at(const LongTermEntry& e, uint64_t at_seq) const noexcept;
+
+    // 结构读面的下标是否可见：作用域（persona + 在座 owner）+ valid + 未删除/未并入
+    // + 未被有效后继取代。与 recall 的 ①② 硬过滤逐条对应。
+    bool structural_visible(std::size_t i, PrincipalId persona,
+                            std::span<const PrincipalId> members, uint64_t at_seq,
+                            const std::vector<MemoryId>& absorbed) const;
+
+    // 取某下标的结构形状。alive 条走发布期预计算结果；失效条（时间旅行补扫）现算：
+    // 指纹留空 → 现场算指纹找覆盖，再解析生效文本（覆盖极少，慢路径可接受）。
+    FactShape shape_for(std::size_t i) const;
 
     std::vector<LongTermEntry> entries_;                          // 候选全册（指纹序稳定）
     std::vector<std::pair<ContentId, Overlay>> overlays_;         // 覆盖册折叠态（含待挂）
@@ -291,6 +344,17 @@ private:
     //              更大者，同点取 uid 更大者——确定性裁决，与投递顺序无关）
     std::map<MemoryId, std::size_t> id_index_;
     std::map<MemoryId, MemoryId> succ_;
+
+    // B1 结构层（发布期派生，只读投影——不写回条目、不进指纹、不新增事件）：
+    //   shapes_    ：与 entries_ 下标对齐的解析结果（失效条留 parsed=false）
+    //   by_sp_     ：(S,P) → 候选下标；map 保证字典序确定遍历（N2 重建一致）
+    //   by_entity_ ：实体（S 与 O 双侧）→ 候选下标；O 与 S 相同时只记一次
+    // 只收 alive 条目：与 grams_/fps_ 同纪律，publish 成本 ∝ 有效数。
+    // string_view 指向本 View 的 entries_/overlays_（装配后不再变更，见 U7）。
+    std::vector<FactShape> shapes_;
+    std::map<std::pair<std::string, std::string>, std::vector<uint32_t>> by_sp_;
+    std::map<std::string, std::vector<uint32_t>> by_entity_;
+    std::size_t structured_ = 0;
 };
 
 // 长期记忆册（单写者）：归纳候选批写入 + 人工覆盖 + 原子快照发布。
