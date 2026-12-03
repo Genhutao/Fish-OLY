@@ -611,6 +611,40 @@ target（内容指纹），而指纹是发布期内部量；没有读面，人�
 Linux namespaces）尚未实现，所以清单工具会 fail-closed。这是正确形态：宁可拒绝，
 不裸跑；接后端是独立批次，不影响内置面。
 
+**5.15 未接线模块的逐项裁决（✅ 已成表并上门禁）**
+
+docs/16 §7 要求对这 9 个模块"逐项决定：接线或标 experimental"。本轮把它变成
+**机器化裁决**，而不是文档里的一句口头结论——`tests/gate/test_module_status.cpp`
+扫描 `src/`（排除模块自身目录）统计生产 include，并对三态各设一条硬判据：
+
+| 模块 | 状态 | 依据 |
+|---|---|---|
+| `sandbox` | **Wired** | 工具执行强制点：`ToolExecutor` 先过 `Gate`，后端缺席 fail-closed |
+| `relation` | **Wired** | 关系路召回：`View::recall` 第三路 + 写者线程重建倒排 |
+| `skill` | **Dormant** | 目录门已就位（`ToolHost::attach_catalog`），生产未挂 provider |
+| `seam` | Experimental | 注册生命周期/撤销序：无热更入口 |
+| `lineage` | Experimental | fork/flatten：无 REST 入口与父链重放 |
+| `rpc` | Experimental | 跨节点通道：单节点部署 |
+| `schedule` | Experimental | 宿主级排程：缺 caller-driven 后台车道调用方 |
+| `artifact` | Experimental | 版本化制品：内置工具是纯函数，无热重载需求 |
+| `tier` | Experimental | PG 归档分层：部署无 PG |
+| `reflection` | Experimental | LLM 批化抽取框架；确定性抽取已并入会话反思（§5.6） |
+
+判据（三态各一条，反向测试覆盖）：
+
+- **Experimental 必须零生产引用**——有人引用却没改状态，门禁红（防"文档说没接线，
+  实际生产已经在依赖"）；
+- **Wired/Dormant 必须有生产引用**——防"接了没插电"（代码在、生产不用）；
+- **必须有理由**——空理由等于没裁决。
+
+反向测试构造迷你仓库注入两类违规 + 一类合规形态，断言"报错集合 == 预期"。
+现仓自扫通过，说明这张表与代码事实一致（不是抄文档）。
+
+`reflection` 特别说明：它的 `ReflectionHost`（FactExtraction/RelationUpdate 框架）
+仍是零消费者，而实际在跑的是 `session::memory_reflection` 的确定性抽取。**不删**
+——LLM 批化抽取（P3 车道）接线时它是现成的落点；但必须承认当前是"两套形状、
+一套在用"，所以标 Experimental 而不是 Wired。
+
 **5.8 工具执行闭环（✅ 已完成）**
 
 `ToolInvoke` 此前只落 `tool_call.invoked` 事实、没有执行器，`sandbox::Gate`

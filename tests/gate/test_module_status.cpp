@@ -1,0 +1,160 @@
+// 模块状态门禁（docs/16 §7 "9 个未接线模块：接线或标 experimental" 的机器化裁决）。
+//
+// 为什么需要：文档里写"未接线"会过期——有人接了线忘记改文档，或者有人让生产路径
+// 依赖了一个被标 experimental 的模块。两种漂移都只能靠扫描源码发现。
+//
+// 三态（比"接了/没接"更诚实）：
+//   Wired        — 生产路径确实 include 且功能生效；**必须**有生产引用。
+//   Dormant      — 依赖可达（生产 include 存在），但功能未实例化；**必须**有引用，
+//                  且注明缺什么（否则就是"接了没插电"，文档会撒谎）。
+//   Experimental — 生产零引用；**必须**零引用（一旦有人引用，状态就该改）。
+//
+// 反向测试：构造迷你仓库，注入"experimental 被引用"与"wired 无引用"两类违规，
+// 断言判定集合与预期一致（与既有 gate_scan 同纪律：不漏报、零误报）。
+#include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+enum class Status { Wired, Dormant, Experimental };
+
+struct Module {
+    const char* name;
+    Status status;
+    const char* note;
+};
+
+// 唯一的裁决表。改状态 = 改这张表（并让门禁通过），不靠注释口头约定。
+constexpr Module kModules[] = {
+    {"sandbox", Status::Wired, "工具执行强制点：ToolExecutor 先过 Gate，后端缺席 fail-closed"},
+    {"relation", Status::Wired, "关系路召回：Deliberation 第三路（View::recall + proposer）"},
+    {"skill", Status::Dormant,
+     "目录门已就位（ToolHost::attach_catalog），生产未挂 provider——挂上即生效"},
+    {"seam", Status::Experimental, "注册生命周期/撤销序：无热更入口，随制品热重载接线"},
+    {"lineage", Status::Experimental, "fork/flatten：无 REST 入口与父链重放，随多分支会话接线"},
+    {"rpc", Status::Experimental, "跨节点通道：单节点部署，随集群形态接线"},
+    {"schedule", Status::Experimental, "宿主级排程：缺 caller-driven 后台车道调用方"},
+    {"artifact", Status::Experimental, "版本化制品：内置工具为纯函数，无热重载需求"},
+    {"tier", Status::Experimental, "PG 归档分层：部署无 PG，冷存是换型点"},
+    {"reflection", Status::Experimental,
+     "LLM 批化抽取框架：确定性抽取已并入 session 反思（18 §5.6），本模块待真实 LLM"},
+};
+
+// 仓库根定位：自 cwd 逐级上寻（与 gate_scan 同法，避开非 ASCII 路径）。
+const fs::path& repo_root() {
+    static const fs::path p = [] {
+        auto cwd = fs::current_path();
+        for (int i = 0; i < 8; ++i, cwd = cwd.parent_path()) {
+            std::error_code ec;
+            if (fs::exists(cwd / "src" / "log" / "CMakeLists.txt", ec)) return cwd;
+            if (cwd == cwd.parent_path()) break;
+        }
+        return fs::path{};
+    }();
+    return p;
+}
+
+// 生产引用 = src/ 下除该模块自身目录以外的 include `oly/<name>/`
+std::vector<std::string> production_refs(const fs::path& src, const std::string_view name) {
+    std::vector<std::string> out;
+    const std::string needle = "oly/" + std::string(name) + "/";
+    const fs::path own = src / std::string(name);
+    std::error_code ec;
+    if (!fs::exists(src, ec)) return out;
+    for (auto it = fs::recursive_directory_iterator(src, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (!it->is_regular_file()) continue;
+        const auto& p = it->path();
+        if (p.extension() != ".hpp" && p.extension() != ".cpp") continue;
+        // 自身目录与 tests 目录不算生产引用
+        if (p.native().rfind(own.native(), 0) == 0) continue;
+        std::ifstream f(p, std::ios::binary);
+        if (!f) continue;
+        const std::string body((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+        if (body.find(needle) != std::string::npos) out.push_back(p.string());
+    }
+    return out;
+}
+
+std::vector<std::string> audit(const fs::path& src, const Module* mods, const std::size_t n) {
+    std::vector<std::string> bad;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& m = mods[i];
+        const auto refs = production_refs(src, m.name);
+        const std::string where = std::string(m.name) + " (" + m.note + ")";
+        if (m.status == Status::Experimental && !refs.empty()) {
+            bad.push_back("experimental module referenced from production: " + where +
+                          " <- " + refs.front());
+        }
+        if (m.status != Status::Experimental && refs.empty()) {
+            bad.push_back("wired/dormant module has no production reference: " + where);
+        }
+        if (m.note == nullptr || *m.note == '\0') {
+            bad.push_back("module status without rationale: " + std::string(m.name));
+        }
+    }
+    return bad;
+}
+
+}   // namespace
+
+TEST_CASE("模块状态门禁：现仓与裁决表一致", "[gate][module-status]") {
+    const auto root = repo_root() / "src";
+    REQUIRE_FALSE(root.empty());
+    const auto bad = audit(root, kModules, std::size(kModules));
+    if (!bad.empty()) {
+        for (const auto& b : bad) UNSCOPED_INFO(b);
+        FAIL("module status drift (see docs/18 §5.15)");
+    }
+}
+
+TEST_CASE("模块状态门禁：反向测试（违规必报、合规不误报）", "[gate][module-status]") {
+    const fs::path dir = fs::temp_directory_path() / "oly-modstatus-rev";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src" / "moda", ec);
+    fs::create_directories(dir / "src" / "modb", ec);
+    fs::create_directories(dir / "src" / "app", ec);
+    { std::ofstream(dir / "src" / "moda" / "a.hpp") << "#pragma once\n"; }
+    { std::ofstream(dir / "src" / "modb" / "b.hpp") << "#pragma once\n"; }
+    // app 引用了 moda（experimental）与 modb（wired）
+    {
+        std::ofstream f(dir / "src" / "app" / "main.cpp");
+        f << "#include \"oly/moda/a.hpp\"\n#include \"oly/modb/b.hpp\"\n";
+    }
+
+    const Module exp_ref[] = {
+        {"moda", Status::Experimental, "不该被生产引用"},
+        {"modb", Status::Wired, "被生产引用"},
+    };
+    auto bad = audit(dir / "src", exp_ref, 2);
+    REQUIRE(bad.size() == 1);
+    REQUIRE(bad.front().find("experimental module referenced") != std::string::npos);
+
+    // wired 但无人引用 → 报"接了没插电"（modc 在生产里根本不存在）
+    const Module wired_no_ref[] = {{"modc", Status::Wired, "被引用"}};
+    bad = audit(dir / "src", wired_no_ref, 1);
+    REQUIRE(bad.size() == 1);
+    REQUIRE(bad.front().find("no production reference") != std::string::npos);
+
+    // 合规形态：experimental 零引用 + wired 有引用 → 零误报
+    const Module ok[] = {
+        {"moda", Status::Wired, "有引用"},
+        {"modb", Status::Wired, "有引用"},
+    };
+    REQUIRE(audit(dir / "src", ok, 2).empty());
+
+    // 自身目录不算生产引用（模块内部互相 include 是正常的）
+    const Module self_only[] = {{"moda", Status::Experimental, "自引用不算"}};
+    REQUIRE(audit(dir / "src", self_only, 1).size() == 1);   // 被 app 引用，仍应报
+    fs::remove_all(dir, ec);
+}
