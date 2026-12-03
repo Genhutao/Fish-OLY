@@ -199,6 +199,23 @@ public:
         return it != overlays_.end() && it->first == fps_[i];
     }
 
+    // 生效文本 / 重要度（候选 × 覆盖）。读面必须展示审阅结果，否则"改了看不见"——
+    // 与 state 三态是同一类缺口（D3 的延伸）。返回视图内存储的引用，生命周期随 View。
+    std::string_view effective_content_at(const std::size_t i) const noexcept {
+        if (i >= entries_.size()) return {};
+        if (const auto* ov = overlay_for(i); ov != nullptr && ov->content.has_value()) {
+            return *ov->content;
+        }
+        return entries_[i].content;
+    }
+    double effective_importance_at(const std::size_t i) const noexcept {
+        if (i >= entries_.size()) return 0.0;
+        if (const auto* ov = overlay_for(i); ov != nullptr && ov->importance.has_value()) {
+            return *ov->importance;
+        }
+        return entries_[i].importance;
+    }
+
     // 覆盖状态（R21 读面三态）：active / deleted / merged。
     // 合并对端只能扫覆盖册（absorbed 由 merge_with 派生）；只读面低频调用，
     // 不进召回热路径。越界/无覆盖 = active。
@@ -224,6 +241,16 @@ public:
 
 private:
     friend class Store;
+    // 按条目下标取覆盖（无覆盖/失效条/越界 → nullptr）。读面低频，不进召回热路径。
+    const Overlay* overlay_for(const std::size_t i) const noexcept {
+        if (i >= fps_.size() || fps_[i].is_nil()) return nullptr;
+        const auto it = std::lower_bound(overlays_.begin(), overlays_.end(), fps_[i],
+                                         [](const auto& a, const ContentId& b) {
+                                             return a.first < b;
+                                         });
+        return (it != overlays_.end() && it->first == fps_[i]) ? &it->second : nullptr;
+    }
+
     std::vector<LongTermEntry> entries_;                          // 候选全册（指纹序稳定）
     std::vector<std::pair<ContentId, Overlay>> overlays_;         // 覆盖册折叠态（含待挂）
     // E2.6 召回预计算（docs/14 §2）：与 entries_ 下标对齐的码点二元组集合。

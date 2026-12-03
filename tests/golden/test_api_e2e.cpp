@@ -6,6 +6,7 @@
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
+#include <oly/memory/memory.hpp>
 #include <oly/session/autonomy.hpp>
 
 #include <catch2/catch_approx.hpp>
@@ -965,4 +966,117 @@ TEST_CASE("R9：老会话重启后 REST 尾窗含历史消息", "[golden][api][r
         CHECK(both);
         s.stop();
     }
+}
+
+TEST_CASE("API e2e：记忆审阅 restore 闭环（state 三态可观测）", "[golden][api][memory]") {
+    // A1 验收：REST 能调 restore；读面 state 依次 active/deleted/active。
+    // 这是 B4 的运维半边——核心语义已由 test_memory_review 钉死，此处只证
+    // "外部客户端能看见删除效果并把它救回来"。
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-review-" + UlidFactory{}.next().str());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 50;
+    cfg.platform_owner = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal a;
+        a.id = persona;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(s.registry().add_principal(a).has_value());
+        REQUIRE(s.registry()
+                    .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
+                    .has_value());
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
+        REQUIRE(s.identity_shard().post(
+            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
+        s.identity_shard().drain_once();
+    }
+    auto& host = s.bootstrap_host();
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "月下庭院。";
+        sess.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        sess.members.push_back(domain::Member{persona, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        REQUIRE(host.create_session(sid, 0).has_value());
+    }
+
+    // 注入一条候选到跨会话共享的记忆册
+    memory::LongTermEntry e;
+    e.owner = root;
+    e.persona = persona;
+    e.session = sid;
+    e.kind = memory::EntryKind::Summary;
+    e.content = "青石上落了一片桂叶";
+    e.importance = 0.5;
+    e.source_seqs = {1};
+    e.observed_seq = 1;
+    e.valid = memory::TimeRange{1, ~0ull};
+    REQUIRE(s.memory().submit_candidates(std::span{&e, 1}) == 1);
+    s.memory().publish();
+    const auto target = memory::fingerprint(e);
+
+    s.allow(sid, root);
+    s.auth().register_token("tok-root", root);
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const std::string base = "/v1/sessions/" + sid.str() + "/memory";
+    auto post_review = [&](const std::string& op, const std::string& extra) {
+        return http_call(*port, http::verb::post, base + "/reviews",
+                         "{\"target\":\"" + target.str() + "\",\"op\":\"" + op + "\"" + extra +
+                             "}",
+                         {{"Authorization", "Bearer tok-root"}});
+    };
+    auto get_state = [&]() -> std::string {
+        const auto res = http_call(*port, http::verb::get, base, {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        const auto v = bj::parse(http_body(res));
+        const auto& items = v.at("items").as_array();
+        if (items.empty()) return "";
+        return bj::value_to<std::string>(items.at(0).at("state"));
+    };
+
+    // edit：修订文本生效
+    REQUIRE(post_review("edit", ",\"content\":\"青石上落了一片干枯的桂叶\"").result_int() == 202);
+    REQUIRE(poll_until([&] { return get_state() == "active"; }));
+
+    // delete：读面必须看得见（旧实现只返回 active，运营无法验证删除）
+    REQUIRE(post_review("delete", "").result_int() == 202);
+    REQUIRE(poll_until([&] { return get_state() == "deleted"; }));
+
+    // restore：救回，内容仍是修订版（REST 层也走字段级折叠）
+    REQUIRE(post_review("restore", "").result_int() == 202);
+    REQUIRE(poll_until([&] { return get_state() == "active"; }));
+    {
+        const auto res = http_call(*port, http::verb::get, base, {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(http_body(res).find("青石上落了一片干枯的桂叶") != std::string::npos);
+    }
+
+    // 坏 op → 400；无 token → 401
+    REQUIRE(post_review("resurrect", "").result_int() == 400);
+    REQUIRE(http_call(*port, http::verb::get, base, {}, {}).result_int() == 401);
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

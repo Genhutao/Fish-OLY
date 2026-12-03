@@ -890,9 +890,11 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 bj::object row;
                 row["target"] = view->fingerprint_at(i).str();
                 row["id"] = id_str(e.id.bytes());
-                row["content"] = e.content;
+                // 生效值（候选 × 覆盖）：审阅改了文本/重要度，读面就要看见改后的，
+                // 否则运营只能靠召回猜"我的编辑到底生效没有"。
+                row["content"] = std::string(view->effective_content_at(i));
                 row["kind"] = static_cast<uint64_t>(e.kind);
-                row["importance"] = e.importance;
+                row["importance"] = view->effective_importance_at(i);
                 row["observed_seq"] = e.observed_seq;
                 row["reviewed"] = view->reviewed_at(i);
                 // R21 读面三态：运营必须能看见"删了/并了"的效果，否则审阅闭环
