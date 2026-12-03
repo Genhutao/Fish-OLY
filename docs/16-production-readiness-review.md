@@ -95,7 +95,14 @@
 - 建议：唯一持有者 = 身份分片；Server 侧引导后冻结；补 `CreateSessionCmd` 或
   删掉快照里的 sessions 并加「snapshot 必须含本会话」断言。
 
-**R7 配置权重四份镜像 + 预算两份且未接线**（高）
+**R7 配置权重四份镜像 + 预算两份且未接线**（高，**已修 R22**）
+- 修复（R22）：`DeliberationConfig::budgets` 承接 `config::Values::budgets`，每拍随配置
+  快照取用，并**真正传入** `assemble_board`（此前调用点连参数都没给，配置面预算对行为
+  零影响，`content_id` 却会变——"同 id 同行为"是假话）。地板/上限仍由 `clamp_budgets`
+  统一裁决，配置不得击穿 Identity/Output 地板。反向验证：撤掉传参 → Recent/Memory
+  落位 18/15 不变 → 用例按预测红。
+- 权重镜像此前已收敛（`AttentionWeights` 即 `config::Weights` 别名）。
+
 - `config::Weights` → `config::Values::weights`/`Patch::weights` →
   `session::AttentionWeights` → `DeliberationConfig::weights`，每拍逐字段拷贝 8 个数
   （`deliberation.cpp:93-95`）。

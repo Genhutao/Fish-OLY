@@ -90,6 +90,9 @@ bool DeliberationDriver::evaluate(const TickContext& ctx, DeliberationConfig& fa
         face.sat_gain = v.sat_gain;
         face.recall_limit = v.recall_topk;
         face.weights = v.weights;   // 同类型（AttentionWeights = config::Weights 别名）
+        // R7：槽位预算也是配置面的一部分，每拍随快照取用（与 weights 同一纪律）。
+        // 不传的话"改预算"对提示板零影响——content_id 却会变，归因就成了假的。
+        face.budgets.share = v.budgets;
         oc.config_id = cfg_.effective->content_id;
     }
 
@@ -237,7 +240,7 @@ std::optional<gateway::CompletionRequest> DeliberationDriver::assemble(
         in.memory.emplace_back(static_cast<float>(h.importance), std::move(h.content));
         cited_seqs.insert(cited_seqs.end(), h.source_seqs.begin(), h.source_seqs.end());
     }
-    const auto board = assemble_board(face.context_tokens, in);
+    const auto board = assemble_board(face.context_tokens, in, {}, face.budgets);
     last_manifest_ = board.manifest;
     record_prepared(ctx, board);   // P08：模型可见即已记录（提交网关之前，shadow 层）
 

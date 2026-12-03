@@ -169,3 +169,55 @@ TEST_CASE("召回 offload：异步路径走计算池且结果与内联一致", "
 
     pool->shutdown();
 }
+
+namespace {
+
+std::size_t used_of(const session::BoardManifest& m, const session::Slot s) {
+    return m.used[static_cast<std::size_t>(s)];
+}
+
+}   // namespace
+
+TEST_CASE("R7 配置面预算：Values::budgets 真的决定提示板分配", "[unit][session][trace]") {
+    // 可证伪判据：改 budgets 必须改变板的实际分配。
+    // 此前 assemble 没把 budgets 传进 assemble_board → 配置面预算对行为零影响，
+    // 而 content_id 仍然会变（"同 id 同行为"于是变成假话）。
+    domain::DomainRegistry reg;
+    build_world(reg);
+    memory::Store mem;
+    seed_memory(mem);
+
+    std::vector<domain::Msg> msgs{domain::Msg{1, pid_of(kRoot), "苍月千鹤，古井还在吗？"}};
+    const auto tctx = make_ctx(reg, msgs);
+
+    gateway::FakeProvider prov({"【千鹤】还在。"});
+    gateway::Gateway gw(prov);
+
+    // 基线：默认预算 → Recent / Memory 都有落位
+    std::size_t base_recent = 0;
+    {
+        auto cfg = cfg_with(&mem);
+        session::DeliberationDriver drv(pid_of(kAlice), gw, {"……"}, cfg);
+        (void)drv.on_tick(tctx);
+        const auto& m = drv.last_manifest();
+        base_recent = used_of(m, session::Slot::Recent);
+        REQUIRE(base_recent > 0);
+        REQUIRE(used_of(m, session::Slot::Memory) > 0);
+        REQUIRE(used_of(m, session::Slot::Identity) > 0);
+    }
+
+    // 把 Recent / Memory 的份额压到 0 → 两槽装不进任何内容（地板槽不受影响）
+    {
+        auto cfg = cfg_with(&mem);
+        cfg.budgets.share[static_cast<std::size_t>(session::Slot::Recent)] = 0.0f;
+        cfg.budgets.share[static_cast<std::size_t>(session::Slot::Memory)] = 0.0f;
+        session::DeliberationDriver drv(pid_of(kAlice), gw, {"……"}, cfg);
+        (void)drv.on_tick(tctx);
+        const auto& m = drv.last_manifest();
+        CHECK(used_of(m, session::Slot::Recent) == 0);
+        CHECK(used_of(m, session::Slot::Memory) == 0);
+        CHECK(used_of(m, session::Slot::Recent) < base_recent);   // 真的变小，不是巧合归零
+        // 地板槽由 clamp_budgets 保底：配置不得击穿（否则身份/输出会被挤掉）
+        CHECK(used_of(m, session::Slot::Identity) > 0);
+    }
+}

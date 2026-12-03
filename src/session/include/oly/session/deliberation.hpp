@@ -41,6 +41,12 @@ struct DeliberationConfig {
     AttentionWeights weights{};
     ScoreConfig score{};
     uint32_t context_tokens = 4096;    // 提示板预算基准（模型上下文 × 预留系数在板内处理）
+    // R7：提示板槽位预算（配置面覆盖点）。此前 assemble_board 调用**没传 budgets**，
+    // 于是 config::Values::budgets 对行为零影响，而 content_id 仍声称"同 id 同行为"
+    // ——这是"配了不生效"的典型：配置面承诺与实际钳制分叉。
+    // 地板（Identity/Output）与上限（kSlotMax）由 assemble_board 内的 clamp_budgets
+    // 统一裁决，这里只承载值，不重复校验。
+    SlotBudgets budgets{};
     std::size_t window_size = 8;       // Recent 槽取最近 N 条
     const memory::Store* memory = nullptr;   // 长期召回源（空 = Memory 槽缺席）
     // 关系路派生索引源（空 = 第三路关闭）。返回不可变快照：索引随 View 换手
