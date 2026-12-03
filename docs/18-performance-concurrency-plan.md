@@ -537,7 +537,13 @@ a、b 两条（不是"丢最旧 2 条"），且 GC 后当前召回只有 c、回
 验证（`test_memory_review`）：① 编辑覆盖立刻改变召回文本且 `reviewed=true`；
 ② 重启（新 Store + 同目录恢复）后覆盖只可能来自事实重放，重新入册同一条候选即自动
 复效；③ 成员（非 Owner）审阅被拒，`cmd.denied` 落事实、覆盖层不产生。
-冒烟：`POST …/memory/reviews` 合法载荷 202 带 command_id，坏 target 400。
+冒烟：`POST …/memory/reviews` 合法载荷 202 带 command_id，坏 target 400；`GET
+…/memory` 200 返回候选（含 target/id/content/reviewed/source_seqs），无 token 401。
+
+**读面（同批补齐）**：`GET /v1/sessions/{sid}/memory?persona=&limit=` —— 审阅要
+target（内容指纹），而指纹是发布期内部量；没有读面，人工修正就无法落地。只列
+**当前有效**条目（被取代的属时间旅行考古层，不进人工面，避免把历史残影当现状审阅）。
+`View::fingerprint_at / active_at / reviewed_at` 三个只读访问器即为此面，不改召回语义。
 
 **仍未做（明确边界）**：没有"列出候选/召回 explain"的读面——审阅面的 target 目前
 要由调用方自己持有内容指纹（浏览器侧应配合后续的 memory read API）。候选条目本身

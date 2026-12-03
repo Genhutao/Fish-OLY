@@ -13,6 +13,7 @@
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -160,6 +161,26 @@ public:
     // R1 有效视图观测面：当前观测点下已被有效后继取代的条目数。这些条目不进
     // 召回索引（publish 成本 ∝ 有效数），但仍在 entries_ 供时间旅行。
     std::size_t dormant_count() const noexcept { return dormant_.size(); }
+
+    // ── 候选读面（REST 列表 / 审阅前取 target）─────────────────────────
+    // 审阅需要"内容指纹"作为 target，而指纹是发布期算好的内部量——没有读面，
+    // 调用方就只能猜。这里只暴露不可变量的只读投影，不改变召回语义。
+    const ContentId& fingerprint_at(const std::size_t i) const noexcept { return fps_[i]; }
+    // 当前观测点是否仍然权威（被后继取代的条目不进列表：它们属时间旅行考古层）
+    bool active_at(const std::size_t i) const noexcept {
+        const auto it = std::lower_bound(dormant_.begin(), dormant_.end(),
+                                         static_cast<uint32_t>(i));
+        return it == dormant_.end() || *it != static_cast<uint32_t>(i);
+    }
+    // 是否存在人工覆盖（reviewed 标记，与 recall 的 Recalled::reviewed 同源）
+    bool reviewed_at(const std::size_t i) const noexcept {
+        if (i >= fps_.size()) return false;
+        const auto it = std::lower_bound(overlays_.begin(), overlays_.end(), fps_[i],
+                                         [](const auto& a, const ContentId& b) {
+                                             return a.first < b;
+                                         });
+        return it != overlays_.end() && it->first == fps_[i];
+    }
 
 private:
     friend class Store;

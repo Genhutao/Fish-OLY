@@ -658,6 +658,64 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── GET /v1/sessions/{sid}/memory —— 候选列表（审阅面的读半边）────────
+    // 审阅要 target（内容指纹），而指纹是发布期内部量；没有这个读面，人工修正
+    // 就无法落地（只能靠服务端日志猜）。只返回**当前有效**条目（被取代的属
+    // 时间旅行考古层，不进人工面，避免把历史残影当现状审阅）。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "memory") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        {
+            const auto snap = impl.identity().snapshot();
+            const auto* acc = snap->session(*sid);
+            const auto d = acc != nullptr
+                               ? domain::check(*snap, *acc, domain::Action::ReadSession, *actor)
+                               : domain::check(impl.owner->registry(), domain::Action::ReadSession,
+                                               *sid, *actor);
+            if (!d.allow) return err_res(403, "forbidden", d.reason);
+        }
+        // 可选过滤：persona（默认全部成员）+ limit（默认 50，上限 200）
+        std::optional<domain::PrincipalId> persona;
+        {
+            // query 解析沿用既有 query_num 的"键=值"约定（不含 URL 解码：persona 是
+            // ULID 定宽字母表，limit 是纯数字，两者都不需要转义）。
+            const std::string pkey = "persona=";
+            if (const auto pos = query.find(pkey); pos != std::string_view::npos) {
+                const auto end = query.find('&', pos);
+                persona = parse_pid(query.substr(pos + pkey.size(), end - pos - pkey.size()));
+            }
+        }
+        std::size_t limit = static_cast<std::size_t>(query_num(query, "limit", 50));
+        limit = limit == 0 ? 50 : std::min<std::size_t>(limit, 200);
+        const auto view = impl.owner->memory().view();
+        bj::array items;
+        std::size_t taken = 0;
+        if (view != nullptr) {
+            for (std::size_t i = 0; i < view->entry_count() && taken < limit; ++i) {
+                if (!view->active_at(i)) continue;
+                const auto& e = view->entry_at(i);
+                if (!(e.session == *sid)) continue;
+                if (persona.has_value() && !(e.persona == *persona)) continue;
+                bj::object row;
+                row["target"] = view->fingerprint_at(i).str();
+                row["id"] = id_str(e.id.bytes());
+                row["content"] = e.content;
+                row["kind"] = static_cast<uint64_t>(e.kind);
+                row["importance"] = e.importance;
+                row["observed_seq"] = e.observed_seq;
+                row["reviewed"] = view->reviewed_at(i);
+                bj::array seqs;
+                for (const auto s : e.source_seqs) seqs.push_back(s);
+                row["source_seqs"] = std::move(seqs);
+                items.push_back(std::move(row));
+                ++taken;
+            }
+        }
+        bj::object out{{"items", std::move(items)}, {"count", taken}};
+        return json_res(200, std::move(out));
+    }
+
     // ── POST /v1/sessions/{sid}/memory/reviews —— 长期记忆人工审阅（02 §5.4）──
     // 覆盖层是**人工劳动**：不做就地改库，而是落一条 memory.reviewed 事实（可重放），
     // 效果由记忆单写者应用到 Store。重启后重放该事实，覆盖按内容指纹自动复效。

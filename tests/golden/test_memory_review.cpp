@@ -151,6 +151,10 @@ TEST_CASE("记忆审阅：编辑覆盖落事实、立刻生效，且重启后自
         const auto view = store.view();
         REQUIRE(view != nullptr);
         REQUIRE(view->entry_count() == 1);
+        // 读面：审阅面靠这三项拿到 target、判断现状、标记已审
+        REQUIRE(view->active_at(0));
+        REQUIRE(view->fingerprint_at(0) == target);
+        REQUIRE(view->reviewed_at(0));
         const PrincipalId rooms[]{pid_of(kRoot)};
         std::vector<memory::Recalled> hits;
         view->recall(pid_of(kAlice), rooms, "桂叶", 2, 4, hits);
