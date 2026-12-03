@@ -113,6 +113,8 @@ target_link_libraries(oly_tests PRIVATE
     Oly::session
     Oly::warnings
     Catch2::Catch2WithMain)
+# support/ 下的共用头（memory_eval.hpp 等）：评测与回归闸共用一份实现。
+target_include_directories(oly_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME oly.all COMMAND oly_tests)
 
 # tool 闸口/缓存（tool 模块就绪时纳入；Boost::json 门控）
