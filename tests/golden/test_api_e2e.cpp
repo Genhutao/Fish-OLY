@@ -1137,6 +1137,17 @@ TEST_CASE("API e2e：配额水位读面（C1）——读面必须反映真实配
         CHECK(bj::value_to<double>(v.at("volume").at("available")) == Catch::Approx(100.0));
         CHECK_FALSE(bj::value_to<bool>(v.at("volume").at("limited")));
         CHECK(bj::value_to<std::string>(v.at("degraded_reason")).empty());
+        // 未指定世界键 → 世界维必须标 enabled=false（否则"满额"会被误读成"预算没花"）
+        CHECK_FALSE(bj::value_to<bool>(v.at("world").at("enabled")));
+    }
+
+    // 指定世界键后才查询世界维（读面不得替调用方假设世界身份）
+    {
+        const auto res = http_call(*port, http::verb::get, path + "&world=" + root.str(), {},
+                                   auth);
+        REQUIRE(res.result_int() == 200);
+        const auto v = bj::parse(http_body(res));
+        CHECK(bj::value_to<bool>(v.at("world").at("enabled")));
     }
 
     // ② 耗尽该主体：读面必须跟着变（这正是"读面接的是真账本"的证据）

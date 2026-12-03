@@ -677,7 +677,10 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             out["degraded_reason"] = "quota:not-configured";
             return json_res(200, std::move(out));
         }
-        // principal 缺省 = 只读世界维（键 0 = 该维度旁路，与 Ledger 键语义一致）
+        // principal / world 缺省 = 该维度不查询（键 0 = 维度旁路，与 Ledger 键语义一致）。
+        // 世界维必须显式给键：配额册里世界键由网关从请求的 world_ref 取，
+        // 这里若硬编码 0，配置了世界预算的部署会读到"available=cap 满额"——
+        // 那是撒谎（实际是"没有查询这个键"）。enabled 字段把两者分开。
         domain::PrincipalId who{};
         if (const auto pos = query.find("principal="); pos != std::string_view::npos) {
             const auto end = query.find('&', pos);
@@ -686,8 +689,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                                        : end - pos - 10);
             if (const auto p = parse_pid(raw); p.has_value()) who = *p;
         }
+        domain::PrincipalId world{};
+        if (const auto pos = query.find("world="); pos != std::string_view::npos) {
+            const auto end = query.find('&', pos);
+            const auto raw = query.substr(pos + 6, end == std::string_view::npos
+                                                      ? std::string_view::npos
+                                                      : end - pos - 6);
+            if (const auto p = parse_pid(raw); p.has_value()) world = *p;
+        }
         const auto lv = ledger->levels(impl.owner->quota_now_ms(),
-                                       who.is_nil() ? 0 : domain::ulid_key(who), 0);
+                                       who.is_nil() ? 0 : domain::ulid_key(who),
+                                       world.is_nil() ? 0 : domain::ulid_key(world));
         out["principal"] = who.is_nil() ? std::string{} : who.str();
         out["burst"] = bj::object{{"available", lv.burst_available},
                                   {"capacity", lv.burst_capacity},
@@ -695,7 +707,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["volume"] = bj::object{{"available", lv.volume_available},
                                    {"capacity", lv.volume_capacity},
                                    {"limited", lv.volume_limited}};
-        out["world"] = bj::object{{"available", lv.world_available},
+        out["world"] = bj::object{{"enabled", !world.is_nil()},
+                                  {"available", lv.world_available},
                                   {"capacity", lv.world_capacity},
                                   {"limited", lv.world_limited}};
         out["pressure"] = lv.pressure;
