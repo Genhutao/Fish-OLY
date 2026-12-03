@@ -910,3 +910,50 @@ sandbox 404（未注册名字）、401；门禁登记新增 3 处锁；server �
 - [ ] 协程一律自由函数；
 - [ ] 线程数不随请求/会话增长（线程门禁绿）；
 - [ ] Release 全量连跑 3 次无 SIGSEGV（RelWithDebInfo 或 Release+PDB）。
+
+## 9. R20 执行契约与隔离边界（2026-12-04）
+
+### 9.1 隔离的三层分解（决策：不接进程后端）
+
+"隔离"此前被混为三种需求，逐层裁决后只留一层需要进程边界：
+
+| 层 | 威胁 | 现有防线 | 进程边界 |
+|---|---|---|---|
+| 输入 | 模型伪造/刷调用、未声明工具 | ToolGate 三道闸（已接线闭环） | 不需要 |
+| 能力 | 只读工具被诱导写、路径越界 | Gate 能力位 + 三级策略 + **执行契约 confine_path** | 不需要 |
+| 代码 | 外部工具实现恶意 syscall | 生产零外部工具，External 全 fail-closed | 需要，但当前无负载 |
+
+**"必须隔离"的严格触发条件**：① 接入不可信外部代码（MCP / 第三方插件 / 用户
+技能包，其实现可任意 syscall）；② 需要硬 CPU/内存钳制防 DoS。两者任一出现之前，
+进程后端保持未接——这是 fail-closed 的正确形态，不是能力缺失。用户长期纪律
+（`.workbuddy/memory/MEMORY.md`）：线程不膨胀、尽量保持单一进程、除必须隔离外
+不引入进程。
+
+### 9.2 执行契约：判定到强制的最后一环（已落地）
+
+R19 的 `sandbox::Decision` 只有"放行/拒绝"一位：`granted` 标为"归因，不参与裁决"，
+`policy` 从未下传执行面——判定完即丢弃。这是安全剧场：策略说 workspace 是 `D:/ws`，
+工具实现却根本不知道这个约束。R20 补齐：
+
+- `Decision` 新增 `policy` 载荷：允许路径必带（Partial+Warn 同样必带），拒绝路径必空；
+- `sandbox::confine_path(raw, decision, for_write)`：纯词法计算（不 stat、不解析符号
+  链接），按规范化后是否落在 `workspace_root` / `extra_writable_roots` 内裁决，并按
+  `granted` 能力位检查读写。可 offload、可重放；
+- `ExecContext` 新增 `sandbox_decision`；`ToolExecutor::run` 随上下文下传判定；
+  InProcess 工具显式"允许 + 零能力"，防止纯函数被误当文件工具。
+
+**语义判据而非表象**：区内含 `..` 的合法路径（`notes/../a.txt`）不误伤，越界的
+`../outside.txt` 拒绝。反向验证：把 `within(base)` 改为无条件 true 后越界断言按预测
+变红，恢复后全量绿。符号链接逃逸由工作区部署纪律保证（区内不放指向外部的链接），
+不属 `confine_path` 承诺。
+
+### 9.3 工具执行 offload：取证后不接（先量后改）
+
+`apply_command:1304` 在会话 loop 同步执行工具曾被视为性能缺口。取证推翻：三个内置
+工具都是纯函数——echo = JSON 解析 + 回显，clock = `to_string`，list = 遍历三项——
+执行为微秒级；投池 + post 回 loop 的线程切换开销同量级或更大，属**负收益**而非
+"未到阈值"。
+
+真实触发条件（到点再接，复用已有 `exec::ComputePool` + `await_compute`，不改
+`apply_command` 的同步语义）：出现 CPU 密集型工具（大文本变换 / 批量哈希），或 IO
+工具由实现方异步化后需要喂结果时，按实测 p99 决定是否 offload。当前保持同步执行。

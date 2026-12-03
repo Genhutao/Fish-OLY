@@ -53,11 +53,13 @@ ExecOutcome ToolExecutor::run(const ToolCall& call, const std::string_view sessi
     const auto* entry = registry_.find(call.name);
     if (entry == nullptr) return {false, {}, "tool:unknown"};
 
-    sandbox::PolicySource source = sandbox::PolicySource::DeploymentDefault;
+    // 强制点判定随上下文下传：判定不再是"放行/拒绝"一位，
+    // granted + policy 必须在执行面落地（confine_path），否则就是安全剧场。
+    sandbox::Decision decision;
 
     // ② 外部工具：sandbox 强制点在前，fail-closed，绝不先执行后判。
     if (entry->decl.isolation == Isolation::External) {
-        sandbox::Decision decision = gate_.check(
+        decision = gate_.check(
             sandbox::Request{std::string(session_id), call.name, entry->decl.required_caps},
             backend, now_ms);
         if (!decision.allowed) {
@@ -69,14 +71,16 @@ ExecOutcome ToolExecutor::run(const ToolCall& call, const std::string_view sessi
                           sandbox::policy_source_name(decision.source));
             return {false, {}, std::move(decision.code)};
         }
-        source = decision.source;
+    } else {
+        // InProcess 纯函数：代码注册点已承诺无系统调用面，跳过门但显式标记
+        // "允许 + 零能力"，避免执行面误把它当有文件系统权限的工具。
+        decision.allowed = true;
     }
 
     // ③ 参数面只做存在性校验：规范化 JSON 由闸产出，具体 schema 归实现方。
     if (call.args_json.empty()) return {false, {}, "tool:bad-args"};
 
-    const ExecContext ctx{std::string(session_id), now_ms};
-    (void)source;   // 策略载荷由后端执行；执行面只消费"是否允许"
+    const ExecContext ctx{std::string(session_id), now_ms, std::move(decision)};
     return entry->fn(call, ctx);
 }
 

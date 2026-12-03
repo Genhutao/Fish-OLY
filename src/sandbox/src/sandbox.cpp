@@ -46,6 +46,40 @@ std::string capability_names(const Capability c) {
     return out.empty() ? std::string{"none"} : out;
 }
 
+// 执行面路径强制（R20）：判定出的 policy/granted 在这里才真正落地。
+// 纯词法计算——不 stat、不解析符号链接，故可 offload、可重放。
+// 符号链接逃逸属工作区部署纪律（区内不放指向外部的链接），不是本函数承诺。
+Result<std::filesystem::path> confine_path(const std::string& raw, const Decision& decision,
+                                           const bool for_write) {
+    namespace fs = std::filesystem;
+    if (!decision.allowed)
+        return unexpected(err("sandbox:denied", "decision not allowed"));
+    if (raw.empty() || decision.policy.workspace_root.empty())
+        return unexpected(err("sandbox:path-outside-workspace", "empty path or workspace"));
+    if (!has_all(decision.granted, Capability::FsRead))
+        return unexpected(err("sandbox:capability-denied", "fs_read not granted"));
+    if (for_write && !has_all(decision.granted, Capability::FsWrite))
+        return unexpected(err("sandbox:capability-denied", "fs_write not granted"));
+
+    const fs::path base = decision.policy.workspace_root.lexically_normal();
+    const fs::path p{raw};
+    const fs::path full = (p.is_absolute() ? p : base / p).lexically_normal();
+
+    const auto within = [&full](const fs::path& root) {
+        const fs::path nr = root.lexically_normal();
+        const auto rel = full.lexically_relative(nr);
+        // 同一路径与"异根无法相对"都返回空路径——用完全相等区分：
+        // 相等才是区内（根本身合法），否则就是越界。
+        if (rel.empty()) return full == nr;
+        return rel.begin()->string() != "..";
+    };
+    if (within(base)) return full;
+    for (const auto& extra : decision.policy.extra_writable_roots) {
+        if (within(extra)) return full;
+    }
+    return unexpected(err("sandbox:path-outside-workspace", raw));
+}
+
 // ── BackendRegistry：读无锁，写 COW ───────────────────────────────────
 bool BackendRegistry::register_backend(const std::string name,
                                        const std::shared_ptr<Backend> backend) {
@@ -153,20 +187,20 @@ Decision Gate::decide(const Request& req, const PolicySet& snap,
     const auto next = next_attempt_ms_.load(std::memory_order_relaxed);
     if (next != 0 && now_ms < next) {
         return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
-                        Capability::None, backend_name, "sandbox:breaker-open"};
+                        Capability::None, backend_name, "sandbox:breaker-open", {}};
     }
 
     // ② 后端 fail-closed：无后端 / 不可用 → 拒绝，绝不裸跑
     if (backend == nullptr || !backend->available()) {
         return Decision{false, Enforcement::Full, PolicySource::DeploymentDefault,
-                        Capability::None, backend_name, "sandbox:unavailable"};
+                        Capability::None, backend_name, "sandbox:unavailable", {}};
     }
 
     // ③ 能力位裁决：工具所需能力必须全被后端覆盖（最小必要原则）
     const auto caps = backend->capabilities();
     if (!has_all(caps, req.required)) {
         return Decision{false, backend->enforcement(), PolicySource::DeploymentDefault,
-                        caps, backend_name, "sandbox:capability-denied"};
+                        caps, backend_name, "sandbox:capability-denied", {}};
     }
 
     // ④ 策略解析（三级来源）——来源随 Decision 归因，不能丢
@@ -177,16 +211,18 @@ Decision Gate::decide(const Request& req, const PolicySet& snap,
     if (enforcement == Enforcement::Partial) {
         if (snap.partial == PartialAction::Reject) {
             return Decision{false, Enforcement::Partial, resolved.source,
-                            caps, backend_name, "sandbox:partial-rejected"};
+                            caps, backend_name, "sandbox:partial-rejected", {}};
         }
+        // Warn 放行：必须带上策略载荷，执行面才能强制（不能"口头 Partial"）
         return Decision{true, Enforcement::Partial, resolved.source,
-                        caps, backend_name, "sandbox:partial-warned"};
+                        caps, backend_name, "sandbox:partial-warned", resolved.policy};
     }
 
-    // ⑥ Full：允许（策略来源随 Decision 归因）
+    // ⑥ Full：允许（策略来源与载荷随 Decision 一起交给执行面）
     consecutive_crashes_.store(0, std::memory_order_relaxed);
     next_attempt_ms_.store(0, std::memory_order_relaxed);
-    return Decision{true, Enforcement::Full, resolved.source, caps, backend_name, {}};
+    return Decision{true, Enforcement::Full, resolved.source, caps, backend_name, {},
+                    resolved.policy};
 }
 
 Decision Gate::check(const Request& req, const uint64_t now_ms) const {

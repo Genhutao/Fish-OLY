@@ -34,6 +34,10 @@ struct ExecOutcome {
 struct ExecContext {
     std::string session_id;
     uint64_t now_ms = 0;    // 拍时钟（不是墙钟：重放时同一拍位点得到同一结果）
+    // 强制点判定结果：granted 能力与策略载荷在这里交给工具实现做执行面强制
+    // （sandbox::confine_path）。InProcess 内置工具为"允许 + None 能力"——
+    // 它们无系统调用面，无需策略载荷；这也防止纯函数被误当成文件工具。
+    sandbox::Decision sandbox_decision;
 };
 
 // 执行函数：确定性、无 IO 阻塞（IO 由实现方异步化后再喂结果）。

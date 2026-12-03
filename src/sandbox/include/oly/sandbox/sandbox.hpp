@@ -87,7 +87,18 @@ struct Decision {
     Capability granted = Capability::None;    // 本次实际授予（归因，不参与裁决）
     std::string backend_name;                 // 空 = 无后端（拒绝）
     std::string code;    // 拒绝/告警码：sandbox:unavailable / sandbox:capability-denied …
+    // 本次解析出的策略载荷（workspace_root / extra_writable_roots / limits）。
+    // 判定不再是终点：执行面据此强制路径白名单与资源上限。
+    // 拒绝路径上为空——根本不会执行，无需载荷。
+    Policy policy;
 };
+
+// 执行面路径强制：把参数路径按词法约束到本次策略允许的根内。
+// 纯计算（lexically_normal，不碰文件系统）——保持 ExecFn 可 offload / 可重放；
+// 符号链接逃逸由工作区部署纪律保证（区内不放指向外部的链接）。
+// 返回规范化后的绝对路径；越界 / 未授权写 → sandbox:path-outside-workspace。
+Result<std::filesystem::path> confine_path(const std::string& raw, const Decision& decision,
+                                           bool for_write = false);
 
 // 后端抽象：宿主实现（Windows Job Object / Linux namespaces…）。蓝绿替换 =
 // 换 shared_ptr，Gate 不感知。capabilities() 是**宿主代码声明**的能力事实，

@@ -16,6 +16,7 @@ add_executable(oly_tests
     unit/test_writer_lane.cpp
     unit/test_snapshot_writer.cpp
     unit/test_tool_executor.cpp
+    unit/test_exec_contract.cpp
     unit/test_skill_prompt.cpp
     unit/test_builtin_tools.cpp
     unit/test_gateway_async.cpp
