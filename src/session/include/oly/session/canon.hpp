@@ -73,6 +73,22 @@ public:
     const std::string& initial() const noexcept { return initial_; }
     const std::vector<SwitchRecord>& history() const noexcept { return history_; }   // 永不删
 
+    // 恢复：用事件流折叠出的（初始 canon + 完整历史）重建指针。
+    // **与产品开关无关**——恢复不是切换动作，关闭态的历史也必须复原，
+    // 否则重启后 effective_at 会对任何 seq 都返回最新 canon（时间旅行篡改叙事）。
+    // 位点必须严格递增（effective_at 的哨兵前提）；不满足说明事件流损坏，
+    // 整批拒绝而不是塞进去——宁缺不猜。
+    Result<void> restore(std::string initial, std::vector<SwitchRecord> history) {
+        for (std::size_t i = 1; i < history.size(); ++i) {
+            if (history[i].at_seq <= history[i - 1].at_seq) {
+                return unexpected(err("canon:bad-history", "switch history not increasing"));
+            }
+        }
+        initial_ = std::move(initial);
+        history_ = std::move(history);
+        return {};
+    }
+
 private:
     std::string initial_;
     std::vector<SwitchRecord> history_;

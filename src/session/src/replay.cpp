@@ -35,6 +35,13 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
     std::vector<std::pair<uint64_t, std::vector<uint64_t>>> compactions;
 
     for (auto& e : events.value()) {
+        if (e.type == "session.created") {
+            // 流开篇（seq 0）带初始 canon：它是 Pointer 的 initial_，
+            // 不折的话"早于第一次切换"的位点无从解释（R8）。
+            codec::Decoder d(e.payload_bin);
+            auto canon0 = d.text();
+            if (d.ok()) r.canon_initial = std::move(canon0);
+        }
         if (e.type == "message.appended" && e.seq >= from) {
             codec::Decoder d(e.payload_bin);
             const auto actor = d.ulid();
@@ -155,8 +162,16 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
         if (e.type == "canon.switched") {
             codec::Decoder d(e.payload_bin);
             auto target = d.text();
-            (void)d.text();   // reason（审计用）
-            if (d.ok()) r.canon = std::move(target);
+            auto reason = d.text();
+            if (!d.ok()) continue;   // 载荷坏：不猜（宁可历史缺一条，也不写错位点）
+            // P26+（R8）：位点随载荷走。旧事件没有该字段（d.ok() 会失败）→
+            // 退化用 e.seq-1（切换事件的写入 seq 前一位），同批多事件时略有偏差，
+            // 但比"没有历史"准确得多；有字段时精确。
+            const auto at_field = d.u64();
+            const uint64_t at_seq = d.ok() ? at_field : (e.seq > 0 ? e.seq - 1 : 0);
+            r.canon = target;
+            r.canon_history.push_back(
+                canon::SwitchRecord{at_seq, std::move(target), std::move(reason), e.actor});
         }
         if (e.type == "decision.recorded") {            // 尾部携带绝对虚拟拍号（P32 追加字段；旧读端忽略尾字节）。只作锚点，
             // 不做逐拍推算——中间被取消的拍没有 decision，推不出来也不该编造。

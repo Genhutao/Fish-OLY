@@ -112,18 +112,21 @@
 - 建议：`using AttentionWeights = config::Weights`；统一 Slot 枚举与地板表；
   把 `Effective.budgets` 真正传入 `assemble_board`。
 
-**R8 canon 四种形态 + presence 五份**（高）
-- canon：文档规定 ContentId（`docs/02:68`），实现是 `Session::canon` 字符串
-  （`domain.hpp:105`）、`canon::Pointer` 字符串、Snapshot `Recovered::canon` 字符串、
-  `world_ref` 为 ContentId 且**从未由 canon 派生**（`deliberation.hpp:46` 默认 nil）。
-  恢复时 `canon_ptr_` 只从最终 canon 构造、history 为空（`session_runtime.cpp:158`），
-  而 `effective_at()` 依赖 history（`canon.hpp:65-71`）——重启后指针历史丢失。
-- presence：`Session::presence`、`SessionAccess::presence`、`SnapshotData::presence`、
-  `Recovered::presence`、事件载荷、`drift_` 个人时间线共六处。
-  `recover` 用快照 presence 叠加事件，但 `replay.cpp:28` 从 seq 0 全量读且
-  无条件折叠所有 presence 事件（`replay.cpp:114-123`）——快照段与事件重放重复。
-- 建议：统一 `CanonId = ContentId`；`recover` 改为 `read_range(snap.seq+1, …)`，
-  只折锚后事件。
+**R8 canon 四种形态 + presence 五份**（高，**canon 指针历史已修 R23；其余取证后判定不需要改**）
+- canon 指针历史（**已修 R23**）：`recover` 此前只从最终 canon 构造 `Pointer`，`history`
+  为空 → `effective_at(旧 seq)` 对所有 seq 都返回最新 canon，**回看历史等于篡改叙事**；
+  且 `apply_switch` 的位点递增校验形同虚设（可回写更早 at_seq）。修法：`replay` 折
+  `session.created` 取初始 canon、折 `canon.switched` 累积完整历史（`Recovered::canon_initial`
+  + `canon_history`），`Pointer::restore` 校验严格递增后整批复原；切换位点随载荷携带
+  （尾字节追加 `u64`，旧事件退化为 `e.seq-1`）。
+- `Replayed` 全流读（`replay.cpp` 的 `read_range(0, …)`）**不是缺陷**：幂等集与 config
+  补丁必须折全流（04 §5 跨重启恰一次判定、回滚剔除），这是语义要求，不是遗漏；
+  presence 折叠是**纯赋值**（`r.presence[key] = Presence{...}`），快照叠加 + 全量折叠
+  幂等，重复只付 CPU 不产生错值。→ 改 `read_range(snap.seq+1, …)` 会让幂等集缺锚前
+  命令，反而引入"重启后可重复提交"的真 bug。**不采纳该建议。**
+- `world_ref` 仍**零赋值点**（`deliberation.hpp:65` 默认 nil）→ 配额世界维永远旁路。
+  键语义有两种候选：canon 内容 ID（`docs/02:68` 的说法）或世界/会话 ID；两者对
+  "切换 canon 是否重置世界预算"给出相反结论，**需拍板**，不擅自选。
 
 **R9 REST 消息尾窗重启后静默截断**（高，**已修 FIX-5**）
 - `msg_tail_`（`server.cpp:329`）由提交事件增量构建，重启后只含新事件；

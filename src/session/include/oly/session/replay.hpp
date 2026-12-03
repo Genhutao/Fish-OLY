@@ -10,6 +10,7 @@
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/memory/memory.hpp"
+#include "oly/session/canon.hpp"
 #include "oly/session/snapshot.hpp"
 
 #include <cstdint>
@@ -58,6 +59,12 @@ struct Recovered {
     // P26：锚后发生过 canon 切换 → 最后一次切换目标（无切换 = nullopt）。
     // 恢复方据此把注册表 canon 复原到最新目标（历史 message 不携带 canon 字段）。
     std::optional<std::string> canon;
+    // R8：**初始 canon**（session.created 的开篇载荷）。只记"最新目标"是不够的——
+    // Pointer 需要 initial 才能回答"早于第一次切换的 seq 当时是什么 canon"。
+    std::string canon_initial;
+    // R8：完整切换历史（at_seq / target / reason / by）。恢复必须复原它，
+    // 否则 history 为空 → effective_at 对任何 seq 都返回最新 canon。
+    std::vector<canon::SwitchRecord> canon_history;
 
     // 记忆审阅（memory.reviewed）：人工覆盖层。恢复期以"待挂覆盖"入册——候选由
     // attach 时的反思重算产出，覆盖按内容指纹自动挂接（02 §5.4 重建协议：

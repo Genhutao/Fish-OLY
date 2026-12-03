@@ -205,6 +205,14 @@ TEST_CASE("P26 开启态：30 轮跨切换，历史 provenance 不变，回放�
     REQUIRE(rt2.has_value());
     CHECK(fx.reg.session(sid_of(kSess))->canon == "秋日庭院。落叶满阶。");
     CHECK(rt2->canon_pointer().effective_at(1 << 20) == "秋日庭院。落叶满阶。");
+    // 恢复必须同时复原**切换历史**：history 为空时 effective_at 对任何 seq 都返回
+    // 最新 canon → 回看历史位点会被解释成"当时就是新 canon"，时间旅行篡改叙事。
+    REQUIRE(rt2->canon_pointer().history().size() == 1);
+    CHECK(rt2->canon_pointer().effective_at(rt2->canon_pointer().history()[0].at_seq) ==
+          "月下庭院。");   // 位点本身仍属旧 canon（seq > at_seq 才用新的）
+    CHECK(rt2->canon_pointer().effective_at(rt2->canon_pointer().history()[0].at_seq + 1) ==
+          "秋日庭院。落叶满阶。");
+    CHECK(rt2->canon_pointer().initial() == "月下庭院。");   // 初始版本来自 session.created
     const auto& msgs = fx.reg.session(sid_of(kSess))->messages;
     CHECK(msgs.size() == 30);
     CHECK(msgs.front().text.starts_with("（用户）前"));

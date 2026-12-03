@@ -187,8 +187,16 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.frozen_ = rec->frozen;
     rt.step_trace_ = deps.step_trace;
     rt.canon_switch_enabled_ = deps.canon_switch_enabled;
-    // P26：指针初始 = 折叠后的 canon（锚后发生过切换 → 已是最新目标）
-    rt.canon_ptr_ = canon::Pointer{s2->canon};
+    // R8：指针 = **初始 canon + 完整切换历史**（事件流折叠），不是"最新目标"。
+    // 只填最新值会让 effective_at 对任何 seq 都返回新 canon——回看历史等于篡改叙事；
+    // 且 apply_switch 的位点递增校验在 history 空时形同虚设（可回写更早的 at_seq）。
+    // canon_initial 缺失（极旧存储没有 session.created 载荷）→ 回退用当前投影值。
+    {
+        const std::string initial = rec->canon_initial.empty() ? s2->canon : rec->canon_initial;
+        if (auto rr = rt.canon_ptr_.restore(initial, rec->canon_history); !rr) {
+            return unexpected(rr.error());
+        }
+    }
     rt.canon_ptr_.set_enabled(rt.canon_switch_enabled_);   // 产品开关同步到指针状态机
     rt.last_activity_ms_ = now_ms;
     rt.dormant_ = rec->dormant;              // P31：休眠态随重放复原（不重写 dormant_entered）
@@ -1164,6 +1172,9 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             codec::Encoder p;
             p.text(cmd.text);
             p.text(cmd.director_kind.empty() ? std::string{"operational"} : cmd.director_kind);
+            // R8：切换位点随载荷走。只靠事件 seq 无法精确复原"seq > at_seq 才用新
+            // canon"的边界（同批多事件时事件 seq-1 可能晚于实际 at_seq）。
+            p.u64(s->head_seq);
             emit_fact(events::EventKind::Fact, cmd, "canon.switched", std::move(p).take());
             s->canon = cmd.text;   // 域投影：后续装配用新 canon（历史消息 provenance 不变）
             return 1;
