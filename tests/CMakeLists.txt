@@ -67,6 +67,7 @@ add_executable(oly_tests
     golden/test_memory_wiring.cpp
     golden/test_reflection_runtime.cpp
     golden/test_memory_pipeline.cpp
+    golden/test_memory_review.cpp
     golden/test_memory_quality.cpp
     golden/test_shadow_prepared.cpp
     golden/test_gate_ab.cpp

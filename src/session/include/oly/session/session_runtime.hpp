@@ -57,6 +57,7 @@ enum class CmdAction : uint8_t {
     PresenceSet = 14,      // 在场模式（P31：text = social/solo/dormant，director_kind = reason）
     CanonSwitch = 15,      // Canon 版本指针切换（P26：text = 新 canon 内容，director_kind = reason）
     ToolInvoke = 16,       // 工具调用（P15/P17：text = 工具名，director_kind = args JSON；NextStep）
+    ReviewMemory = 17,     // 长期记忆人工审阅（02 §5.4 覆盖层；text = 修订文本）
 };
 
 // ── P13 收件目的（inbox 边界）────────────────────────────────────────────
@@ -82,6 +83,16 @@ struct Command {
     std::vector<std::byte> config_patch;   // ConfigSet：配置补丁规范编码（08 §1）
     // 导演/撤回面（11）：mode 复用 text；n/seq/target 复用 read_seq；注入文本复用 text
     std::string director_kind;             // DirectorInject：narration | ambient（scene_event M2）
+    // 记忆审阅载荷（ReviewMemory）：目标 = 候选内容指纹（ContentId），Merge 的对端同理。
+    // 不用 text/read_seq 复用的理由：这里有 32 字节定宽 id + 枚举 + 浮点，
+    // 挤进文本字段会让"事实载荷"变成隐式编码，重放端无法自证。
+    struct MemoryReview {
+        ContentId target{};                // 目标候选（= fingerprint(entry) 全 32 字节）
+        MemoryId merge_with{};             // Merge 对端（条目 id：指纹前 16 字节，与 Recalled.id 同源）
+        memory::ReviewOp op = memory::ReviewOp::Accept;
+        double importance = 0.0;           // PinImportance 的钉定值
+    };
+    MemoryReview memory_review;
     InboxTarget inbox_target = InboxTarget::NextTurn;   // P13：收件目的（不改变投影，只改消费点）
 };
 
@@ -353,6 +364,8 @@ private:
     void wake_on_mention(const Command& cmd, const std::string& text);
     // P05：按日志重建投影（与 recover 同一份 fold 代码）。只在回滚跨过压缩时用——
     // 就地裁剪无法把被凝练的原文"还给"视图，重放才能（effective_view 一致性）。
+    void flush_pending_reviews();
+
     Result<void> reproject_from_log();
     // M2：每拍 O(1) 检查是否跨过新的完整窗口；是则只折增量窗口并投写者。
     // 写者队列满时保留批、下拍重试（非阻塞，不推进游标）。
@@ -385,6 +398,9 @@ private:
         std::vector<memory::LongTermEntry> pending;
     };
     std::vector<ReflectionCursor> reflection_;
+    // 写者队列满时被拒的记忆审阅（事实已落，效果留待下拍重试）——不丢人工劳动，
+    // 也不为一次审阅阻塞会话 loop。正常路径恒空。
+    std::vector<std::pair<ContentId, memory::Review>> pending_reviews_;
     std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
     std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
     std::vector<events::EventEnvelope> pending_facts_;

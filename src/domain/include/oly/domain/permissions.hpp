@@ -21,6 +21,7 @@ enum class Action : uint8_t {
     CompactBoard,    // Owner：压缩投影（改模型可见历史 = 与回滚同级的书写权）
     ConfigSet,       // Admin+（会话级配置，08 §2）；包络钳制在准入点执行
     RecallMessage,   // Admin+（message.recall 标记式撤回，04 §2；作者自撤 M2 放宽）
+    ReviewMemory,    // Owner：长期记忆人工审阅（02 §5.4 覆盖层；人工劳动与回滚同级）
     EditCard,        // 卡片所有权链（角色自改走显式授权边，M1 接入 grants）
 };
 

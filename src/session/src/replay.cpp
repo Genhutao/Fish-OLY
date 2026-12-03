@@ -131,6 +131,27 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
         // ── P26 Canon 版本指针 ────────────────────────────────────────
         // 折叠最后一次切换目标即可（指针历史属观测面，恢复态只需要"现在生效的
         // 是哪一版"）；历史 message 不携带 canon 字段，provenance 不被追改。
+        // ── 记忆审阅（memory.reviewed）：人工覆盖层 ─────────────────────
+        // 只记账不改候选：覆盖的目标是**内容指纹**，而候选由 attach 时的反思重算
+        // 产出——此刻强行应用会变成"对空册审阅"。交给恢复方作为待挂覆盖入册。
+        if (e.type == "memory.reviewed") {
+            codec::Decoder d(e.payload_bin);
+            const auto target = d.content();
+            const auto op = d.u8();
+            const auto by = d.ulid();
+            auto content = d.text();
+            const auto merge_with = d.ulid();
+            const auto imp_bits = d.u64();
+            if (d.ok()) {
+                memory::Review rv;
+                rv.op = static_cast<memory::ReviewOp>(op);
+                rv.by = domain::PrincipalId::from_bytes(by);
+                rv.content = std::move(content);
+                rv.merge_with = MemoryId::from_bytes(merge_with);
+                rv.importance = std::bit_cast<double>(imp_bits);
+                r.reviews.emplace_back(ContentId::from_bytes(target), std::move(rv));
+            }
+        }
         if (e.type == "canon.switched") {
             codec::Decoder d(e.payload_bin);
             auto target = d.text();

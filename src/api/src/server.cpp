@@ -101,6 +101,27 @@ std::optional<domain::PrincipalId> parse_pid(const std::string_view s) {
     return domain::PrincipalId::from_string(s);
 }
 
+// 定宽 hex → 字节（记忆审阅用）：ContentId = 64 hex（32B），MemoryId = 32 hex（16B）。
+// 不用 ULID 文本形式：这两个 id 是**内容指纹**，不是时间序 id，ULID 编解码会丢掉首字符约束。
+template <std::size_t N>
+std::optional<std::array<std::byte, N>> parse_hex_fixed(const std::string_view s) {
+    if (s.size() != N * 2) return std::nullopt;
+    std::array<std::byte, N> out{};
+    const auto nib = [](const char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < N; ++i) {
+        const int hi = nib(s[i * 2]);
+        const int lo = nib(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        out[i] = static_cast<std::byte>((hi << 4) | lo);
+    }
+    return out;
+}
+
 http::response<http::string_body> json_res(const unsigned status, bj::object body) {
     http::response<http::string_body> res{static_cast<http::status>(status), 11};
     res.set(http::field::server, "oly");
@@ -635,6 +656,68 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                                                : domain::Visibility::Private)},
                        {"owner", id_str(persona->owner.bytes())}};
         return json_res(200, std::move(out));
+    }
+
+    // ── POST /v1/sessions/{sid}/memory/reviews —— 长期记忆人工审阅（02 §5.4）──
+    // 覆盖层是**人工劳动**：不做就地改库，而是落一条 memory.reviewed 事实（可重放），
+    // 效果由记忆单写者应用到 Store。重启后重放该事实，覆盖按内容指纹自动复效。
+    // 权限：会话 Owner（改的是"角色记得什么"，跨会话长期生效，与压缩/回滚同级）。
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[1] == "sessions" &&
+        seg[3] == "memory" && seg[4] == "reviews") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto* host = impl.host();
+        if (host == nullptr || host->session(*sid) == nullptr) {
+            return err_res(404, "not_found", "session not found");
+        }
+        {
+            // 权限源双轨（与 messages 一致）：快照优先，缺则注册表直查
+            const auto snap = impl.identity().snapshot();
+            const auto* acc = snap->session(*sid);
+            const auto d = acc != nullptr
+                               ? domain::check(*snap, *acc, domain::Action::ReviewMemory, *actor)
+                               : domain::check(impl.owner->registry(),
+                                               domain::Action::ReviewMemory, *sid, *actor);
+            if (!d.allow) return err_res(403, "forbidden", d.reason);
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("target")) {
+            return err_res(400, "validation_failed", "target required (64-hex 内容指纹)");
+        }
+        const auto target_fp =
+            parse_hex_fixed<32>(bj::value_to<std::string>((*body)["target"]));
+        if (!target_fp) return err_res(400, "validation_failed", "bad target");
+        const auto op_s =
+            body->contains("op") ? bj::value_to<std::string>((*body)["op"]) : std::string{"accept"};
+        std::optional<memory::ReviewOp> op;
+        if (op_s == "accept") op = memory::ReviewOp::Accept;
+        else if (op_s == "edit") op = memory::ReviewOp::Edit;
+        else if (op_s == "merge") op = memory::ReviewOp::Merge;
+        else if (op_s == "delete") op = memory::ReviewOp::Delete;
+        else if (op_s == "pin") op = memory::ReviewOp::PinImportance;
+        if (!op.has_value()) return err_res(400, "validation_failed", "bad op");
+
+        session::Command c;
+        c.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
+        c.actor = *actor;
+        c.action = session::CmdAction::ReviewMemory;
+        c.memory_review.target = ContentId::from_bytes(*target_fp);
+        c.memory_review.op = *op;
+        if (body->contains("content")) c.text = bj::value_to<std::string>((*body)["content"]);
+        if (body->contains("merge_with")) {
+            const auto m = parse_hex_fixed<16>(bj::value_to<std::string>((*body)["merge_with"]));
+            if (!m) return err_res(400, "validation_failed", "bad merge_with");
+            c.memory_review.merge_with = MemoryId::from_bytes(*m);
+        }
+        if (body->contains("importance")) {
+            c.memory_review.importance = bj::value_to<double>((*body)["importance"]);
+        }
+        const auto cid = id_str(c.id.bytes());
+        if (!host->post(*sid, std::move(c))) {
+            return err_res(429, "rate_limited", "session busy");
+        }
+        bj::object out{{"command_id", cid}};
+        return json_res(202, std::move(out));
     }
 
     // ── P18 统一入口顺序（messages POST）──────────────────────────────

@@ -9,6 +9,7 @@
 #include "oly/domain/domain.hpp"
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
+#include "oly/memory/memory.hpp"
 #include "oly/session/snapshot.hpp"
 
 #include <cstdint>
@@ -57,6 +58,11 @@ struct Recovered {
     // P26：锚后发生过 canon 切换 → 最后一次切换目标（无切换 = nullopt）。
     // 恢复方据此把注册表 canon 复原到最新目标（历史 message 不携带 canon 字段）。
     std::optional<std::string> canon;
+
+    // 记忆审阅（memory.reviewed）：人工覆盖层。恢复期以"待挂覆盖"入册——候选由
+    // attach 时的反思重算产出，覆盖按内容指纹自动挂接（02 §5.4 重建协议：
+    // 人工劳动永不丢失，与候选产出顺序无关）。
+    std::vector<std::pair<ContentId, memory::Review>> reviews;
 };
 
 // store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。

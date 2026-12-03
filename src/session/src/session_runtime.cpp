@@ -198,6 +198,24 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.clock_.restore(rec->virtual_tick, rec->rate_milli, rec->skipped_total,
                       static_cast<ClockScope>(rec->clock_scope));
 
+    // 记忆审阅重放（02 §5.4）：作为**待挂覆盖**交给记忆册。候选要等 attach 时的
+    // 反思重算才产出，所以此刻只登记覆盖；publish 由写者/attach 后的路径统一做。
+    // 走写者队列而不是就地 publish：publish 是整册重制，属单写者域。
+    if (rt.memory_ != nullptr && !rec->reviews.empty()) {
+        for (const auto& [target, rv] : rec->reviews) {
+            if (rt.memory_writer_ != nullptr) {
+                if (!rt.memory_writer_->try_review(target, rv)) {
+                    rt.pending_reviews_.emplace_back(target, rv);
+                }
+            } else {
+                (void)rt.memory_->review(target, rv);
+            }
+        }
+        if (rt.memory_writer_ == nullptr) rt.memory_->publish();
+        OLY_LOG_DEBUG(session, "session recovered_reviews sid={} n={}", id.str(),
+                      rec->reviews.size());
+    }
+
     // ── P05 崩溃恢复：有 start 无 end = 上次进程死在压缩中途 ────────────
     // 锁持久化在事件流里，必须显式清：补写一条 board.compact.recovered 并落盘
     // （此后重放不会再判为遗留）。半途已写下的摘要消息要么已被 summary 取代、
@@ -317,6 +335,24 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
     reflection_.push_back(std::move(c));
 }
 
+// 被写者拒绝的审阅重试：事实已经落盘（memory.reviewed），效果（覆盖层）只是
+// 晚一拍生效——绝不因为一次队列满就丢掉人工修订。
+void SessionRuntime::flush_pending_reviews() {
+    if (pending_reviews_.empty() || memory_ == nullptr) return;
+    if (memory_writer_ == nullptr) {
+        for (auto& [target, r] : pending_reviews_) (void)memory_->review(target, r);
+        memory_->publish();
+        pending_reviews_.clear();
+        return;
+    }
+    std::size_t still = 0;
+    for (auto& pr : pending_reviews_) {
+        if (memory_writer_->try_review(pr.first, pr.second)) continue;
+        pending_reviews_[still++] = std::move(pr);   // 仍满：压紧保留，下拍再来
+    }
+    pending_reviews_.resize(still);
+}
+
 void SessionRuntime::maybe_reflect() {
     if (memory_ == nullptr || reflection_.empty() || reflection_policy_.window_msgs == 0) return;
     const auto* sess = registry_->session(id_);
@@ -371,6 +407,7 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     std::size_t produced = 0;
     now_ms_ = now_ms;   // 工具强制点位点（拍域；同步 drain 形态下 0 = 无退避窗）
     maybe_reflect();   // 新完整窗口 → 增量入册（非阻塞投递，不占 loop 做 publish）
+    flush_pending_reviews();   // 上拍被写者拒绝的审阅：重试（事实已落，效果不丢）
     open_turn(now_ms, manual_step_);
     manual_step_ = false;
     const auto* s = registry_->session(id_);
@@ -917,6 +954,10 @@ Result<void> SessionRuntime::check_permission(const Command& cmd, std::string& r
             // P26：canon 切换牵动世界观（Owner/Admin = Admin+ 档，与导演权同级）
             d = judge(domain::Action::DirectorControl);
             break;
+        case CmdAction::ReviewMemory:
+            // 记忆审阅改的是"角色记得什么"，跨会话长期生效 → Owner（见 permissions）
+            d = judge(domain::Action::ReviewMemory);
+            break;
         case CmdAction::Tick:
             d = Decision::ok();   // 系统事件（调度器来源）
             break;
@@ -1269,6 +1310,59 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 emit_fact(events::EventKind::Fact, cmd, "tool.result", std::move(r).take());
             }
             break;
+        }
+        case CmdAction::ReviewMemory: {
+            // ── 记忆审阅（02 §5.4 覆盖层 = 人工劳动）────────────────────
+            // 校验先于事实：非法载荷落 cmd.denied（可审计），不产生半截覆盖。
+            const auto& mr = cmd.memory_review;
+            const char* why = nullptr;
+            if (mr.target.is_nil()) {
+                why = "review:target-required";
+            } else if (mr.op == memory::ReviewOp::Edit && cmd.text.empty()) {
+                why = "review:content-required";
+            } else if (mr.op == memory::ReviewOp::Merge && mr.merge_with.is_nil()) {
+                why = "review:merge-target-required";
+            } else if (mr.op == memory::ReviewOp::PinImportance &&
+                       (mr.importance < 0.0 || mr.importance > 1.0)) {
+                why = "review:importance-range";
+            }
+            if (why != nullptr) {
+                codec::Encoder p;
+                p.text(why);
+                emit_fact(events::EventKind::Denied, cmd, "cmd.denied", std::move(p).take());
+                return 0;
+            }
+
+            memory::Review r;
+            r.op = mr.op;
+            r.by = cmd.actor;
+            r.content = cmd.text;
+            r.merge_with = mr.merge_with;
+            r.importance = mr.importance;
+
+            // 事实先落：审阅是人工劳动，必须可重放（重启后覆盖层自动复效）。
+            // 完整载荷进事实（目标/op/修订文本/合并端/重要度），重放端不需要读命令侧状态。
+            {
+                codec::Encoder p;
+                p.content(mr.target.bytes);
+                p.u8(static_cast<uint8_t>(mr.op));
+                p.ulid(cmd.actor.bytes());
+                p.text(cmd.text);
+                p.ulid(mr.merge_with.bytes());
+                p.u64(std::bit_cast<uint64_t>(mr.importance));
+                emit_fact(events::EventKind::Fact, cmd, "memory.reviewed", std::move(p).take());
+            }
+            if (memory_ == nullptr) return 0;   // 记忆面关闭：事实照写（重放时可补应用）
+            // 效果由单写者应用（publish 是整册重制，不占 loop）；满则留待下拍重试。
+            if (memory_writer_ == nullptr) {
+                (void)memory_->review(mr.target, r);
+                memory_->publish();
+                return 0;
+            }
+            if (!memory_writer_->try_review(mr.target, r)) {
+                pending_reviews_.emplace_back(mr.target, std::move(r));
+            }
+            return 0;
         }
         case CmdAction::CompactBoard: {
             // ── P05 压缩事务与 surface replace（docs/14 §3 M2-4）──────────

@@ -47,6 +47,11 @@ public:
     // 因 move 而把批掏空（那是"满即拒+重试"纪律的命门）。
     bool try_submit(const std::vector<LongTermEntry>& batch);
 
+    // 记忆审阅（覆盖层）：与候选同走单写者——review 之后必须 publish 才可见，
+    // 而 publish 是整册重制（O(有效条) 的 SHA-256/bigram/倒排），不能落在会话 loop。
+    // 返回 false = 队列满/已停机，调用方保留（事实已落，下拍重试）。
+    bool try_review(const ContentId& target, const Review& r);
+
     // 排空：停机序 = 先停提交方 loop → wait_idle → 析构 store 属主。
     void wait_idle();
     void shutdown() noexcept;
@@ -59,12 +64,21 @@ public:
 private:
     void run();
 
+    // 队列条目：候选批 或 单条审阅（两类工作都要 publish，故同队列 = 同一单写者）。
+    struct Item {
+        enum class Kind : std::uint8_t { Batch = 0, Review = 1 };
+        Kind kind = Kind::Batch;
+        std::vector<LongTermEntry> batch;
+        ContentId target{};
+        Review review{};
+    };
+
     Store& store_;
     const Options opt_;
     mutable std::mutex mu_;   // queued() 为 const 观测面
     std::condition_variable cv_pop_;
     std::condition_variable cv_idle_;
-    std::deque<std::vector<LongTermEntry>> q_;
+    std::deque<Item> q_;
     std::thread worker_;
     bool stopping_ = false;
     bool busy_ = false;

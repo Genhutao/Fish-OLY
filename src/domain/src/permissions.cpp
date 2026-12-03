@@ -105,6 +105,13 @@ Decision check_impl(const Src& src, const Sess& s, const Action action, const Pr
             if (!chain && s.owner != actor) return Decision::deny("compact is owner-only");
             return Decision::ok();
 
+        case Action::ReviewMemory:
+            // 记忆审阅改的是"角色记得什么"（覆盖层 = 人工劳动，重建后仍复效）。
+            // 与压缩/回滚同权：Owner。记忆是长期事实的派生，误改影响跨会话，
+            // 不能下放给 Admin（Admin 管当下会话，不管角色的长期记忆）。
+            if (!chain && s.owner != actor) return Decision::deny("memory review is owner-only");
+            return Decision::ok();
+
         case Action::EditCard: {
             // 卡片所有权链从**属主**起算（target 是卡片实体，不是权限来源）；
             // 角色自改的显式授权边随 M1 grants 接入（02 §6 ③）
