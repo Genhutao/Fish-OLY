@@ -16,9 +16,9 @@
 
 | 序 | 项 | 前置 | 验收 |
 |---|---|---|---|
-| A1 | REST restore 的 e2e 断言（state 三态） | 无 | POST edit→delete→restore 后 GET，`state` 依次 active/deleted/active；401/403 |
-| A2 | B3 评测集扩展：分题型 + 近义改写不硬卡 + 棘轮基线 | 无 | 语料为编译期常量头；题型分值表；反向：语料退化时指标红 |
-| A3 | 质量指标函数共用（评测与生产闸同一份实现） | A2 | 两处调用同一函数，数值一致 |
+| ✅ A1 | REST restore 的 e2e 断言（state 三态） | 无 | 已完成 `4d64ee5`：edit/delete/restore → state 三态；读面改用生效值 |
+| ✅ A2 | B3 评测集扩展：分题型 + 近义改写不硬卡 | 无 | 已完成 `5a23b31`：lexical 24 条 / silence / paraphrase 只记录 |
+| ✅ A3 | 质量指标函数共用 | A2 | 已完成：`support/memory_eval.hpp` 共用；limit=5 口径用例 + 反向验证 |
 
 > A2 的形态按 `docs/20 §3.2`：**否决** jsonl 读文件（CI 无路径依赖），
 > 语料编译进测试；**否决** "近义改写硬卡"（会逼出违反可重放的向量路）。
