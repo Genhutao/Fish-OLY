@@ -41,7 +41,16 @@
 | 序 | 项 | 前置 | 验收 |
 |---|---|---|---|
 | C1 ✅ | B6 配额水位只读 + `degraded_reason` | 无 | 已完成：`Ledger::levels()` + `GET /v1/quota` + `OLY_QUOTA_*` 装配；反向：读面常数化 → 6 条断言按预测红 |
-| C2 | B5 explain 读面（**当前无 REST 挂载点**，需先定结构） | 结构决策 | 命令解释含 presence 归因 |
+| C2 ✅ | B5 explain 读面 | 无 | 已完成：`session::explain_command`（纯函数折叠）+ `GET /v1/sessions/{sid}/explain`；反向：伪造"字段已解出" → 用例按预测红 |
+
+> C2 实现形态（结构决策的结论）：解释**不是另存调试日志**，而是把事件流按 `command_id`
+> 聚合解码——`decision.recorded`（14 字段，尾部追加字段可缺）/ `presence.mode_changed`
+> （mode + reason + virtual_tick）/ `cmd.denied`（reason）。三条纪律：
+> ① 只读事件流，不碰会话 loop 私有态（`last_trace` 是当前拍私有，跨线程读即竞争）；
+> ② 字段缺失必须显式标 `has_outcome_fields=false`，否则读端会把"缺失"当成
+> "error_class=0 成功、换号 0 次"——那是编造；
+> ③ `since/limit` 扫描窗口必须回传 `truncated`，让"没扫到"与"什么都没发生"分得开。
+> 未做：按 seq/tick 的审计式全流 dump（那是审计工具，不是读面）。
 
 > C1 取证结论（此前排期低估）：配额**从未被实例化**——网关 `Gateway(provider, caps, ledger)` 与
 > 准入 `Deps::quota_consume` 都有完整实现，但生产永远传 `nullptr`，等于配额面不存在。

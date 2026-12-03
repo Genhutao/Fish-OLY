@@ -1158,3 +1158,103 @@ TEST_CASE("API e2e：配额水位读面（C1）——读面必须反映真实配
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("API e2e：命令解释读面（C2）——鉴权/参数/未命中三态", "[golden][api][explain]") {
+    // 归因解码的正确性由 [explain] 单测钉死；这里只验读面的**边界**：
+    // 谁能看、参数不全会怎样、没扫到与"没有归因"是否被区分。
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-explain-" + UlidFactory{}.next().str());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 50;
+    cfg.platform_owner = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto stranger = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FCX");
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal a;
+        a.id = persona;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(s.registry().add_principal(a).has_value());
+        REQUIRE(s.registry()
+                    .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
+                    .has_value());
+        domain::Principal x;
+        x.id = x.owner = stranger;   // 非会话成员
+        REQUIRE(s.registry().add_principal(x).has_value());
+        for (const auto& p : {r, a, x}) {
+            REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{p}));
+        }
+        REQUIRE(s.identity_shard().post(
+            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
+        s.identity_shard().drain_once();
+    }
+    auto& host = s.bootstrap_host();
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "月下庭院。";
+        sess.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        sess.members.push_back(domain::Member{persona, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        REQUIRE(host.create_session(sid, 0).has_value());
+    }
+
+    s.allow(sid, root);
+    s.auth().register_token("tok-root", root);
+    s.auth().register_token("tok-stranger", stranger);
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const std::string base = "/v1/sessions/" + sid.str() + "/explain";
+    const auto root_h = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer tok-root"}};
+    const auto stranger_h = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer tok-stranger"}};
+    const std::string any_cid = "01ARZ3NDEKTSV4RRFFQ69G5FZZ";
+
+    // ① 未鉴权 → 401
+    CHECK(http_call(*port, http::verb::get, base + "?command_id=" + any_cid, {}, {})
+              .result_int() == 401);
+
+    // ② 参数缺失/非法 → 400（解释的单位是命令，不给目标就不该返回全流）
+    CHECK(http_call(*port, http::verb::get, base, {}, root_h).result_int() == 400);
+    CHECK(http_call(*port, http::verb::get, base + "?command_id=not-a-ulid", {}, root_h)
+              .result_int() == 400);
+
+    // ③ 非成员 → 403（解释会暴露决策/在场归因，不是公开面）
+    CHECK(http_call(*port, http::verb::get, base + "?command_id=" + any_cid, {}, stranger_h)
+              .result_int() == 403);
+
+    // ④ 成员 + 不存在的命令 → 200 且 found=false，并给出扫描窗口
+    //    （"没这个命令"与"扫不到"必须分得开：truncated 标注扫描边界）
+    {
+        const auto res =
+            http_call(*port, http::verb::get, base + "?command_id=" + any_cid, {}, root_h);
+        REQUIRE(res.result_int() == 200);
+        const auto v = bj::parse(http_body(res));
+        CHECK_FALSE(bj::value_to<bool>(v.at("found")));
+        CHECK(bj::value_to<std::string>(v.at("command_id")) == any_cid);
+        CHECK(v.at("scanned").as_object().contains("truncated"));
+        CHECK(v.at("scanned").as_object().contains("count"));
+        CHECK(v.at("timeline").as_array().empty());
+    }
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

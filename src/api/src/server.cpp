@@ -7,6 +7,7 @@
 #include "oly/codec/codec.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/logdb/store.hpp"
+#include "oly/session/explain.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -884,6 +885,94 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                                                ? snap->principal(*pid)->visibility
                                                                : domain::Visibility::Private)},
                        {"owner", id_str(persona->owner.bytes())}};
+        return json_res(200, std::move(out));
+    }
+
+    // ── GET /v1/sessions/{sid}/explain —— 命令解释（C2）──────────────────
+    // 为什么需要：决策失败/沉默时，外部只能看到"没说话"或"被拒"，看不到
+    // "为什么"（在场模式迁移、模型选择、错误分类、拒绝原因）。这些归因**已在
+    // 事件流里**（decision.recorded / presence.mode_changed / cmd.denied），
+    // 读面只是按 command_id 聚合解码——不新增第二真相源。
+    // since/limit 是扫描窗口：truncated=true 表示"可能还有更早事件没扫到"，
+    // 宁可承认没扫全，也不让 found=false 被误读成"什么都没发生"。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "explain") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        {
+            const auto snap = impl.identity().snapshot();
+            const auto* acc = snap->session(*sid);
+            const auto d = acc != nullptr
+                               ? domain::check(*snap, *acc, domain::Action::ReadSession, *actor)
+                               : domain::check(impl.owner->registry(), domain::Action::ReadSession,
+                                               *sid, *actor);
+            if (!d.allow) return err_res(403, "forbidden", d.reason);
+        }
+        // command_id 必需：解释的单位是"一条命令"。无目标的 explain 等于全流 dump，
+        // 那是审计工具的职责，不该混进读面。
+        CommandId cid{};
+        {
+            const auto pos = query.find("command_id=");
+            if (pos == std::string_view::npos) {
+                return err_res(400, "validation_failed", "command_id required");
+            }
+            const auto end = query.find('&', pos);
+            const auto raw = query.substr(pos + 11, end == std::string_view::npos
+                                                       ? std::string_view::npos
+                                                       : end - pos - 11);
+            const auto parsed = CommandId::from_string(raw);
+            if (!parsed.has_value()) {
+                return err_res(400, "validation_failed", "bad command id");
+            }
+            cid = *parsed;
+        }
+        const uint64_t since = query_num(query, "since", 1);
+        std::size_t limit = static_cast<std::size_t>(query_num(query, "limit", 1000));
+        limit = limit == 0 ? 1000 : std::min<std::size_t>(limit, 5000);
+
+        auto events = impl.replay(*sid, since == 0 ? 1 : since, limit);
+        if (!events) return err_res(500, "replay_failed", events.error().message);
+        const auto exp = session::explain_command(std::span{*events}, cid);
+
+        bj::array timeline;
+        for (const auto& t : exp.timeline) {
+            timeline.push_back(bj::object{{"seq", t.seq}, {"tick", t.tick}, {"type", t.type}});
+        }
+        bj::object out;
+        out["command_id"] = cid.str();
+        out["found"] = exp.found;
+        out["scanned"] = bj::object{{"since", since == 0 ? 1 : since},
+                                    {"count", (*events).size()},
+                                    {"truncated", (*events).size() >= limit}};
+        out["timeline"] = std::move(timeline);
+        if (exp.has_presence) {
+            out["presence"] = bj::object{{"mode", exp.presence.mode},   // 数值保留（枚举可扩展）
+                                         {"mode_name", exp.presence.mode_name},
+                                         {"reason", exp.presence.reason},
+                                         {"virtual_tick", exp.presence.virtual_tick}};
+        }
+        if (exp.has_decision) {
+            bj::object d{{"model", exp.decision.model},
+                         {"speak", exp.decision.speak},
+                         {"fallback", exp.decision.fallback},
+                         {"tokens_in", exp.decision.tokens_in},
+                         {"tokens_out", exp.decision.tokens_out},
+                         {"attention", exp.decision.attention},
+                         {"tau", exp.decision.tau},
+                         {"config_id", exp.decision.config_id.str()},
+                         {"error_class", exp.decision.error_class},
+                         {"error_type", exp.decision.error_type},
+                         {"switch_count", exp.decision.switch_count},
+                         {"virtual_tick", exp.decision.virtual_tick}};
+            // 追加字段是否存在必须显式标出，否则读端会把"字段缺失"当成
+            // "error_class=0（成功）、换了 0 次号"——那是编造，不是解释。
+            d["has_outcome_fields"] = exp.decision.has_outcome_fields;
+            if (!exp.decision.artifact_set_hash.is_nil()) {
+                d["artifact_set_hash"] = exp.decision.artifact_set_hash.str();
+            }
+            out["decision"] = std::move(d);
+        }
+        if (exp.has_denial) out["denial"] = bj::object{{"reason", exp.denial.reason}};
         return json_res(200, std::move(out));
     }
 
