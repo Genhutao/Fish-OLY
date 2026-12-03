@@ -60,6 +60,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
       tool_backend_(deps.tool_backend),
       snapshot_writer_(deps.snapshot_writer),
       snapshot_period_ms_(deps.snapshot_period_ms),
+      quota_consume_(std::move(deps.quota_consume)),
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)) {}
 
@@ -84,6 +85,7 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     d.reflection_policy = reflection_policy_;
     d.tool_executor = tool_executor_;
     d.tool_backend = tool_backend_;
+    d.quota_consume = quota_consume_;   // C1：准入早退（空 = 旁路）
     d.writer = deps_writer_;
     d.post_to_loop = [io = &io_](std::function<void()> fn) {   // 完成回本 loop（05 §3）
         boost::asio::post(*io, std::move(fn));
@@ -128,6 +130,7 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     d.reflection_policy = reflection_policy_;
     d.tool_executor = tool_executor_;
     d.tool_backend = tool_backend_;
+    d.quota_consume = quota_consume_;   // C1：与 create_session 对齐（恢复路径不得漏接）
     d.post_to_loop = [io = &io_](std::function<void()> fn) {
         boost::asio::post(*io, std::move(fn));
     };
@@ -304,7 +307,7 @@ Result<Host> Host::create(const Deps deps) {
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
                       deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
                       deps.tool_executor, deps.tool_backend, deps.snapshot_writer,
-                      deps.snapshot_period_ms};
+                      deps.snapshot_period_ms, deps.quota_consume};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

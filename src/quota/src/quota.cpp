@@ -175,4 +175,65 @@ float Ledger::world_pressure(const uint64_t now_ms, const uint64_t principal_key
     return static_cast<float>(std::max(pw, ww));
 }
 
+Levels Ledger::levels(const uint64_t now_ms, const uint64_t principal_key,
+                      const uint64_t world_key) const {
+    // D8：只读原子快照。**不消费、不 publish**——读面不得改变配额状态。
+    const auto snap = view();
+    Levels out;
+    out.burst_capacity = limits_.burst.burst;
+    out.volume_capacity = limits_.volume.cap;
+    out.world_capacity = limits_.world.cap;
+
+    const auto bucket_of = [&](const uint64_t key) -> const Bucket* {
+        if (key == 0) return nullptr;
+        const auto it = snap->buckets.find(key);
+        return it == snap->buckets.end() ? nullptr : &it->second;
+    };
+    const auto* pb = bucket_of(principal_key);
+    const auto* wb = bucket_of(world_key);
+
+    // 突发：未播种 = 满桶。把"还没用过"读成"已耗尽"会让运营误判限流。
+    out.burst_available = (pb == nullptr || !pb->seeded) ? limits_.burst.burst
+                                                         : burst_available(*pb, now_ms);
+
+    const auto window_avail = [&](const Bucket* b, const VolumeConfig& vc) {
+        if (vc.cap <= 0.0 || vc.window_ms == 0) return vc.cap;   // 未启用
+        if (b == nullptr) return vc.cap;                          // 首用 = 满额
+        return volume_available(*b, now_ms, vc);
+    };
+    const auto enabled = [](const VolumeConfig& vc) {
+        return vc.cap > 0.0 && vc.window_ms > 0;
+    };
+    out.volume_available = window_avail(pb, limits_.volume);
+    out.world_available = window_avail(wb, limits_.world);
+
+    out.volume_limited = enabled(limits_.volume) && pb != nullptr && out.volume_available <= kEps;
+    out.world_limited = enabled(limits_.world) && wb != nullptr && out.world_available <= kEps;
+    const bool burst_on = limits_.burst.rate_per_s > 0.0 && limits_.burst.burst > 0.0;
+    out.burst_limited = burst_on && out.burst_available <= kEps;
+
+    // 恢复时刻：受限维度里最早的那个（运营真正要的是"什么时候能再发"）。
+    // 突发维按"回满一桶"计（读面没有 want，不能沿用 try_take 的按需公式）。
+    uint64_t reset = 0;
+    const auto push = [&reset](const uint64_t at) {
+        if (at == 0) return;
+        reset = (reset == 0 || at < reset) ? at : reset;
+    };
+    if (out.burst_limited) {
+        push(now_ms + static_cast<uint64_t>((limits_.burst.burst - out.burst_available) /
+                                            std::max(limits_.burst.rate_per_s, kEps) * 1000.0));
+    }
+    if (out.volume_limited && pb != nullptr) {
+        push(pb->window_start + ((now_ms - pb->window_start) / limits_.volume.window_ms + 1) *
+                                    limits_.volume.window_ms);
+    }
+    if (out.world_limited && wb != nullptr) {
+        push(wb->window_start + ((now_ms - wb->window_start) / limits_.world.window_ms + 1) *
+                                    limits_.world.window_ms);
+    }
+    out.reset_ms = reset;
+    out.pressure = world_pressure(now_ms, principal_key, world_key);
+    return out;
+}
+
 }   // namespace oly::quota

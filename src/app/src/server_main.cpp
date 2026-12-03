@@ -10,6 +10,7 @@
 #include <oly/gateway/http_provider.hpp>
 #include <oly/identity/shard.hpp>
 #include <oly/log/log.hpp>
+#include <oly/quota/quota.hpp>
 #include <oly/session/deliberation.hpp>
 #include <oly/skill/skill.hpp>
 
@@ -174,6 +175,38 @@ int main(const int argc, char** argv) {
     cfg.snapshot_keep = size_from_env("OLY_SNAPSHOT_KEEP", 3, 1, 64);
     // 记忆册条目上界（0 = 不限）：超出时丢最旧的失效条
     cfg.memory_max_entries = size_from_env("OLY_MEMORY_MAX_ENTRIES", 200000, 0, 10000000);
+    // C1 配额（全 0 = 关闭，默认关：既有部署行为不变）。此前配额模块**从未被实例化**
+    // ——网关/准入都有代码路径，但生产永远拿到 nullptr，等于配额面不存在。
+    // 主体维 = volume（每主体窗口预算），世界维 = world（全局预算，第二维度），
+    // burst = 突发桶（防瞬时挤兑）。网关是唯一写侧（预留-结算），Server 只读水位。
+    const auto quota_num = [](const char* name, const double def) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || *v == '\0') return def;
+        char* end = nullptr;
+        const double d = std::strtod(v, &end);
+        return (end != v && d >= 0.0) ? d : def;
+    };
+    quota::Limits quota_limits;
+    quota_limits.burst.rate_per_s = quota_num("OLY_QUOTA_RATE", 0.0);
+    quota_limits.burst.burst = quota_num("OLY_QUOTA_BURST", 0.0);
+    quota_limits.volume.cap = quota_num("OLY_QUOTA_CAP", 0.0);
+    quota_limits.volume.window_ms =
+        static_cast<uint64_t>(quota_num("OLY_QUOTA_WINDOW_MS", 0.0));
+    quota_limits.world.cap = quota_num("OLY_QUOTA_WORLD_CAP", 0.0);
+    quota_limits.world.window_ms =
+        static_cast<uint64_t>(quota_num("OLY_QUOTA_WORLD_WINDOW_MS", 0.0));
+    std::unique_ptr<quota::Ledger> quota_ledger;
+    if (quota_limits.volume.cap > 0.0 || quota_limits.world.cap > 0.0 ||
+        quota_limits.burst.rate_per_s > 0.0) {
+        quota_ledger = std::make_unique<quota::Ledger>(quota_limits);
+        cfg.quota_ledger = quota_ledger.get();   // 生命周期覆盖 Server 与网关域
+        std::fprintf(stderr, "quota enabled: burst=%.0f/%.0fs volume=%.0f/%llums world=%.0f/%llums\n",
+                     quota_limits.burst.burst, quota_limits.burst.rate_per_s,
+                     quota_limits.volume.cap,
+                     static_cast<unsigned long long>(quota_limits.volume.window_ms),
+                     quota_limits.world.cap,
+                     static_cast<unsigned long long>(quota_limits.world.window_ms));
+    }
     // R4 运营下发通道：包络从文件注入（缺省 = 进程内常量包络）。
     // 与内部写死的 Envelope{} 相比，这条通道让"平台承诺边界"可以由运营侧下发，
     // 而不必改编译产物。坏配置直接启动失败（见 load_envelope 的纪律）。
@@ -250,6 +283,7 @@ int main(const int argc, char** argv) {
     // 网关域（07 §1）：模型流量唯一入口，独立 loop 池 + 每 loop 一个 Gateway 实例。
     gateway::Domain::Deps gdeps;
     gdeps.loop_count = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
+    gdeps.ledger = cfg.quota_ledger;   // C1：配额册的唯一写侧（预留-结算）
     gateway::Gateway::Caps gw_caps;
     gw_caps.max_inflight = cfg.gw_max_inflight;
     gw_caps.max_switch = cfg.gw_max_switch;

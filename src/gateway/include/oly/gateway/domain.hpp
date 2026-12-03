@@ -21,6 +21,9 @@ class Domain {
 public:
     struct Deps {
         std::size_t loop_count = 1;   // 07 §8：分片数按目标世界数线性扩展
+        // C1 配额册（外部持有）：网关是配额册的**唯一写侧**（预留-结算-释放）。
+        // nullptr = 旁路（既有行为不变）。所有分片共用同一册——配额是全局资源。
+        quota::Ledger* ledger = nullptr;
     };
 
     static Result<Domain> create(LLMProvider& provider, const Gateway::Caps caps,
@@ -33,7 +36,7 @@ public:
         std::vector<std::unique_ptr<Gateway>> gws;
         gws.reserve(deps.loop_count);
         for (std::size_t i = 0; i < deps.loop_count; ++i) {
-            gws.push_back(std::make_unique<Gateway>(provider, caps));
+            gws.push_back(std::make_unique<Gateway>(provider, caps, deps.ledger));
         }
         return Domain(std::move(pool.value()), std::move(gws));
     }

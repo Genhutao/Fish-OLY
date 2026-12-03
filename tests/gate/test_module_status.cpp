@@ -45,6 +45,11 @@ constexpr Module kModules[] = {
     {"tier", Status::Experimental, "PG 归档分层：部署无 PG，冷存是换型点"},
     {"reflection", Status::Experimental,
      "LLM 批化抽取框架：确定性抽取已并入 session 反思（18 §5.6），本模块待真实 LLM"},
+    // C1：配额册此前**从未被实例化**（网关/准入都有代码，生产却永远拿 nullptr）。
+    // 现在装配面就位（OLY_QUOTA_* 定容 → 网关唯一写侧 + 准入读水位早退 + GET /v1/quota），
+    // 但默认不配置 = 旁路，故记 Dormant 而非 Wired（"代码在跑"与"功能生效"不是一回事）。
+    {"quota", Status::Dormant,
+     "配额：OLY_QUOTA_* 未配置则不实例化（默认旁路）；网关预留-结算为唯一写侧"},
 };
 
 // 仓库根定位：自 cwd 逐级上寻（与 gate_scan 同法，避开非 ASCII 路径）。

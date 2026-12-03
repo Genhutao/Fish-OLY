@@ -89,6 +89,9 @@ public:
         // 仅保留停机快照）。period = 0 同样关闭——测试与直连形态保持旧行为。
         SnapshotWriter* snapshot_writer = nullptr;
         uint32_t snapshot_period_ms = 0;
+        // C1 准入配额早退（空 = 旁路，既有黄金流不变）。只读水位判定，
+        // 不写配额册——写侧唯一属网关（预留-结算）。
+        std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -168,6 +171,8 @@ private:
     uint64_t next_snapshot_ms_ = 0;               // 下一轮扫描起点（拍域）
     std::vector<uint64_t> snapshot_ring_;         // 本轮轮转序（会话键，升序=确定性）
     std::size_t snapshot_cursor_ = 0;
+    // C1 准入配额早退（空 = 旁路）
+    std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume_;
     BeatRing beat_ms_;
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
     std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
@@ -205,6 +210,8 @@ public:
         std::shared_ptr<sandbox::Backend> tool_backend;            // 沙箱后端
         SnapshotWriter* snapshot_writer = nullptr;                 // R2 周期快照单写者
         uint32_t snapshot_period_ms = 0;                           // 0 = 关闭周期快照
+        // C1 准入配额早退（空 = 旁路）
+        std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

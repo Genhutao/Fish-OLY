@@ -7,6 +7,7 @@
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
 #include <oly/memory/memory.hpp>
+#include <oly/quota/quota.hpp>
 #include <oly/session/autonomy.hpp>
 
 #include <catch2/catch_approx.hpp>
@@ -1075,6 +1076,83 @@ TEST_CASE("API e2e：记忆审阅 restore 闭环（state 三态可观测）", "[
     // 坏 op → 400；无 token → 401
     REQUIRE(post_review("resurrect", "").result_int() == 400);
     REQUIRE(http_call(*port, http::verb::get, base, {}, {}).result_int() == 401);
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("API e2e：配额水位读面（C1）——读面必须反映真实配额册", "[golden][api][quota]") {
+    // C1 验收：配额能拦住请求，但"还剩多少/为什么被拦/何时恢复"必须外部可见。
+    // 反向验证见下：把读面改成常数 0 → 本用例按预测变红。
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-quota-" + UlidFactory{}.next().str());
+
+    // 主体窗口 100 / 长窗口（测试期内不滚动）；世界维关闭。
+    quota::Limits limits;
+    limits.burst = {.rate_per_s = 1e6, .burst = 1e6};
+    limits.volume = {.cap = 100.0, .window_ms = 3'600'000};
+    limits.world = {.cap = 0.0, .window_ms = 0};
+    quota::Ledger ledger(limits);
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 50;
+    cfg.platform_owner = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    cfg.quota_ledger = &ledger;
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
+        s.identity_shard().drain_once();
+    }
+    s.auth().register_token("tok-root", root);
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const std::string path = "/v1/quota?principal=" + root.str();
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer tok-root"}};
+
+    const auto get_quota = [&]() {
+        const auto res = http_call(*port, http::verb::get, path, {}, auth);
+        REQUIRE(res.result_int() == 200);
+        return bj::parse(http_body(res));
+    };
+
+    // ① 未消费：装配可见、容量正确、未受限（把"还没用过"读成"已耗尽"会误导运营）
+    {
+        const auto v = get_quota();
+        CHECK(bj::value_to<bool>(v.at("enabled")));
+        CHECK(bj::value_to<double>(v.at("volume").at("capacity")) == Catch::Approx(100.0));
+        CHECK(bj::value_to<double>(v.at("volume").at("available")) == Catch::Approx(100.0));
+        CHECK_FALSE(bj::value_to<bool>(v.at("volume").at("limited")));
+        CHECK(bj::value_to<std::string>(v.at("degraded_reason")).empty());
+    }
+
+    // ② 耗尽该主体：读面必须跟着变（这正是"读面接的是真账本"的证据）
+    REQUIRE(ledger.reserve(s.quota_now_ms(), domain::ulid_key(root), 0, 100.0).code ==
+            quota::Verdict::Code::Ok);
+    {
+        const auto v = get_quota();
+        CHECK(bj::value_to<double>(v.at("volume").at("available")) == Catch::Approx(0.0));
+        CHECK(bj::value_to<bool>(v.at("volume").at("limited")));
+        CHECK(bj::value_to<std::string>(v.at("degraded_reason")) == "quota:volume-exhausted");
+        CHECK(bj::value_to<uint64_t>(v.at("reset_ms")) > 0);   // 何时恢复必须可读
+        CHECK(bj::value_to<float>(v.at("pressure")) == Catch::Approx(1.0));
+    }
+
+    // ③ 未带 token → 401（读面不得成为未鉴权的资源探测口）
+    CHECK(http_call(*port, http::verb::get, path, {}, {}).result_int() == 401);
 
     s.stop();
     std::error_code ec;

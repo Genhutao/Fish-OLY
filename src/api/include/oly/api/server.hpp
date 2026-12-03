@@ -15,6 +15,7 @@
 #include "oly/gateway/gateway.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/memory/memory_writer.hpp"
+#include "oly/quota/quota.hpp"
 #include "oly/relation/relation.hpp"
 #include "oly/sandbox/sandbox.hpp"
 #include "oly/exec/writer_lane.hpp"
@@ -72,6 +73,12 @@ struct ServerConfig {
     // 只描述"模型能调用什么"，不伪造实现：清单里的技能必须有对应工具声明，
     // 否则模型会按清单去调用不存在的工具。
     std::vector<skill::Skill> skills{};
+
+    // C1 配额册（外部持有，生命周期须覆盖 Server）：nullptr = 旁路（默认，
+    // 既有行为不变）。配额是**跨会话共享**的资源域，故由装配方（server_main）持有，
+    // Server 只借用它做两件事：准入早退（读水位，不写）+ `GET /v1/quota` 读面。
+    // 真正的强制执行在网关（预留-结算），那是配额册的**唯一写侧**（单写者）。
+    quota::Ledger* quota_ledger = nullptr;
 };
 
 class Server {
@@ -133,6 +140,13 @@ public:
 
     const ServerConfig& config() const noexcept { return cfg_; }
 
+    // C1 配额读面（运维用）：nullptr = 未装配（读面返回 enabled=false）。
+    quota::Ledger* quota_ledger() const noexcept { return quota_; }
+    // 配额时钟位点（ms）：与会话拍域同一基准（会话以启动为 0 建立拍轮）。
+    // 读面与准入早退都从这里取时间，绝不各自取时钟——两处不同源会让
+    // "窗口重置时刻"与"实际窗口起点"分叉，读面立刻开始撒谎。
+    uint64_t quota_now_ms() const noexcept;
+
     struct Impl;   // http/ws 状态（public 仅为自由函数具名；成员全私有）
     std::unique_ptr<Impl> impl_;
 
@@ -173,6 +187,8 @@ private:
     std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
+    quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
+    uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
 };
 
 }   // namespace oly::api

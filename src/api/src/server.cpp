@@ -664,6 +664,45 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/quota —— 配额水位读面（C1）。
+    // 为什么需要：配额能拦住请求，但拦了之后外部看不到"还剩多少、何时恢复、
+    // 为什么被拦"，运营只能靠猜。levels() 只读快照（不消费、不写），故本端点
+    // 可以随时被轮询而不会改变配额状态。
+    if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "quota") {
+        bj::object out;
+        auto* ledger = impl.owner->quota_ledger();
+        out["enabled"] = ledger != nullptr;
+        if (ledger == nullptr) {
+            out["degraded_reason"] = "quota:not-configured";
+            return json_res(200, std::move(out));
+        }
+        // principal 缺省 = 只读世界维（键 0 = 该维度旁路，与 Ledger 键语义一致）
+        domain::PrincipalId who{};
+        if (const auto pos = query.find("principal="); pos != std::string_view::npos) {
+            const auto end = query.find('&', pos);
+            const auto raw = query.substr(pos + 10, end == std::string_view::npos
+                                                       ? std::string_view::npos
+                                                       : end - pos - 10);
+            if (const auto p = parse_pid(raw); p.has_value()) who = *p;
+        }
+        const auto lv = ledger->levels(impl.owner->quota_now_ms(),
+                                       who.is_nil() ? 0 : domain::ulid_key(who), 0);
+        out["principal"] = who.is_nil() ? std::string{} : who.str();
+        out["burst"] = bj::object{{"available", lv.burst_available},
+                                  {"capacity", lv.burst_capacity},
+                                  {"limited", lv.burst_limited}};
+        out["volume"] = bj::object{{"available", lv.volume_available},
+                                   {"capacity", lv.volume_capacity},
+                                   {"limited", lv.volume_limited}};
+        out["world"] = bj::object{{"available", lv.world_available},
+                                  {"capacity", lv.world_capacity},
+                                  {"limited", lv.world_limited}};
+        out["pressure"] = lv.pressure;
+        out["reset_ms"] = lv.reset_ms;
+        out["degraded_reason"] = std::string(lv.degraded_reason());
+        return json_res(200, std::move(out));
+    }
+
     // PATCH /v1/config —— 运行期旋钮热调（平台 Owner）。
     // 纪律：① 未知键 400（写错键名不得静默）；② 坏值整体拒绝，revision 不动；
     // ③ 成功仅换不可变快照，网关改动经 Domain 广播到各 loop（API 线程不碰状态机）。
@@ -1493,6 +1532,13 @@ Result<void> Server::apply_gateway_caps(const std::size_t max_inflight,
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     std::unique_ptr<Server> s(new Server());
     s->cfg_ = cfg;
+    // C1：配额册外部持有，Server 只借用（不拥有）。时钟锚放在装配点，
+    // 使 quota_now_ms() 与会话拍域（自启动 0 起算）同一基准。
+    s->quota_ = cfg.quota_ledger;
+    s->boot_ms_ = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
     auto pool = exec::LoopPool::create(cfg.session_loops);
     if (!pool) return unexpected(pool.error());
     s->session_pool_ = std::make_unique<exec::LoopPool>(std::move(pool.value()));
@@ -1556,6 +1602,14 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
 
 Server::~Server() { stop(); }
 
+uint64_t Server::quota_now_ms() const noexcept {
+    const auto now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    return now >= boot_ms_ ? now - boot_ms_ : 0;
+}
+
 session::Host& Server::bootstrap_host() {
     if (!host_) {
         // F3：传「快照源」而非一次性副本——identity 分片运行期 publish 的新快照
@@ -1576,6 +1630,21 @@ session::Host& Server::bootstrap_host() {
         d.tool_backend = nullptr;
         d.memory = &memory_;             // 长期记忆册（跨会话共享）
         d.memory_writer = &memory_writer_;   // M2：submit+publish 走专用单写者
+        // C1 准入早退：只读水位，**不 reserve**——配额册的唯一写侧是网关单写者，
+        // 会话 loop 若在这里 reserve 就变成多写者（跨 loop 数据竞争）。
+        // 语义上这也是对的：早退只是"挡在门口看一眼"，真实扣减归网关预留-结算。
+        if (quota_ != nullptr) {
+            d.quota_consume = [this](const domain::PrincipalId actor,
+                                     const std::uint64_t cost) -> Result<void> {
+                (void)cost;   // 早退不按量计，只看当前窗口是否已耗尽
+                const auto lv =
+                    quota_->levels(quota_now_ms(), domain::ulid_key(actor), 0);
+                if (lv.volume_limited) {
+                    return unexpected(err("quota:volume-exhausted", "admission early-exit"));
+                }
+                return {};
+            };
+        }
         // R2 周期快照：写盘走专用单写者（loop 侧只做值捕获）。
         if (cfg_.snapshot_period_ms != 0) {
             if (!snapshot_writer_) {

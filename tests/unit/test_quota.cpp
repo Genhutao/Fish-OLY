@@ -120,3 +120,72 @@ TEST_CASE("配额：D8 原子快照读——写侧变更后读侧可见 / 并发
     reader.join();
     REQUIRE_FALSE(bad.load(std::memory_order_relaxed));
 }
+
+TEST_CASE("配额水位读面：余量/重置/降级原因，且读路径零副作用", "[unit][quota]") {
+    Ledger l(Limits{.burst = {.rate_per_s = 1000.0, .burst = 1000.0},
+                    .volume = {.cap = 100.0, .window_ms = 1000},
+                    .world = {.cap = 50.0, .window_ms = 2000}});
+
+    // 首用：没有 bucket ≠ 已耗尽——必须回报满额（否则运营会把"还没跑过"读成"被限流"）
+    {
+        const auto lv = l.levels(0, kUser, kWorld);
+        REQUIRE(lv.volume_available == Catch::Approx(100.0));
+        REQUIRE(lv.world_available == Catch::Approx(50.0));
+        REQUIRE(lv.burst_available == Catch::Approx(1000.0));
+        REQUIRE_FALSE(lv.limited());
+        REQUIRE(std::string(lv.degraded_reason()).empty());
+    }
+
+    // 世界维 cap=50 小于请求 60 → 世界先触顶（09 §2 min 语义）；主体维仍有余量
+    REQUIRE(l.reserve(0, kUser, 0, 60.0).code == Verdict::Code::Ok);
+    {
+        const auto lv = l.levels(0, kUser, 0);
+        REQUIRE(lv.volume_available == Catch::Approx(40.0));
+        REQUIRE_FALSE(lv.volume_limited);
+        REQUIRE_FALSE(lv.limited());
+    }
+    Ledger w(Limits{.burst = {.rate_per_s = 1000.0, .burst = 1000.0},
+                    .volume = {.cap = 1000.0, .window_ms = 1000},
+                    .world = {.cap = 50.0, .window_ms = 2000}});
+    REQUIRE(w.reserve(0, kUser, kWorld, 50.0).code == Verdict::Code::Ok);
+    {
+        const auto lv = w.levels(0, kUser, kWorld);
+        REQUIRE(lv.world_available == Catch::Approx(0.0));
+        REQUIRE(lv.world_limited);
+        REQUIRE(std::string(lv.degraded_reason()) == "quota:world-exhausted");
+        REQUIRE(lv.reset_ms == 2000);   // 世界窗口下一轮
+    }
+
+    // 读零副作用：连续读不改变任何状态
+    const auto a = w.levels(0, kUser, kWorld);
+    const auto b = w.levels(0, kUser, kWorld);
+    REQUIRE(a.volume_available == Catch::Approx(b.volume_available));
+    REQUIRE(a.world_available == Catch::Approx(b.world_available));
+    REQUIRE(a.limited() == b.limited());
+}
+
+TEST_CASE("配额水位：窗口滚动后恢复、主体维归因优先于突发", "[unit][quota]") {
+    Ledger l(Limits{.burst = {.rate_per_s = 1.0, .burst = 10.0},
+                    .volume = {.cap = 10.0, .window_ms = 1000},
+                    .world = {.cap = 0.0, .window_ms = 0}});   // 世界维未启用
+    REQUIRE(l.reserve(0, kUser, 0, 10.0).code == Verdict::Code::Ok);
+    {
+        const auto lv = l.levels(0, kUser, 0);
+        REQUIRE(lv.volume_limited);   // 窗口耗尽
+        REQUIRE(lv.burst_limited);    // 突发桶也见底
+        REQUIRE(std::string(lv.degraded_reason()) == "quota:volume-exhausted");   // 归因确定
+        REQUIRE(lv.reset_ms == 1000);
+    }
+    {
+        const auto lv = l.levels(1000, kUser, 0);   // 窗口滚动 + 突发按速率回复
+        REQUIRE(lv.volume_available == Catch::Approx(10.0));
+        REQUIRE_FALSE(lv.volume_limited);
+        REQUIRE_FALSE(lv.limited());
+    }
+    {
+        // 世界维未启用时不得报 world_limited（否则读面永远显示降级）
+        const auto lv = l.levels(0, kUser, kWorld);
+        REQUIRE(lv.world_capacity == 0.0);
+        REQUIRE_FALSE(lv.world_limited);
+    }
+}

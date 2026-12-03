@@ -42,6 +42,31 @@ struct Verdict {
     uint64_t reset_ms = 0;     // 受限时下一窗口起点（retry-after 原料）
 };
 
+// 只读水位快照（C1）：运营读面要回答"现在能不能发、为什么不能、什么时候恢复"。
+// 全部来自 D8 的原子快照 + 调用方 now_ms 推导——**不消费、不写入**，读路径零副作用。
+// 缺 bucket = 首用：按满额回报（与写侧"满桶起步"一致，避免把"还没用过"读成"已耗尽"）。
+struct Levels {
+    double burst_available = 0.0;    // 突发桶余量（token）
+    double burst_capacity = 0.0;
+    double volume_available = 0.0;   // 主体维窗口余量
+    double volume_capacity = 0.0;
+    double world_available = 0.0;    // 世界维窗口余量（0 容量 = 未启用）
+    double world_capacity = 0.0;
+    float pressure = 0.0f;           // max(主体, 世界) 饱和度 ∈ [0,1]（与 world_pressure 同源）
+    uint64_t reset_ms = 0;           // 最早窗口重置位点（0 = 无窗口/未受限）
+    bool volume_limited = false;     // 主体维已耗尽
+    bool world_limited = false;      // 世界维已耗尽
+    bool burst_limited = false;      // 突发桶已空（速率恢复中）
+    bool limited() const noexcept { return volume_limited || world_limited || burst_limited; }
+    // 降级原因（读面 degraded_reason）：空 = 正常。
+    const char* degraded_reason() const noexcept {
+        if (world_limited) return "quota:world-exhausted";
+        if (volume_limited) return "quota:volume-exhausted";
+        if (burst_limited) return "quota:burst-limited";
+        return "";
+    }
+};
+
 // 键控两层桶册。键由调用方派生（主体 ulid 键 / 世界内容键）。
 class Ledger {
 public:
@@ -62,6 +87,11 @@ public:
     // 世界预算将尽 → 角色群体性"今日话少"）
     // D8/E3.4：读侧走原子快照（会话 loop 跨线程读），写侧仍单写者（网关域）。
     float world_pressure(uint64_t now_ms, uint64_t principal_key, uint64_t world_key) const;
+
+    // 只读水位（C1）：同一快照推导三处余量 + 重置位点 + 降级原因。
+    // 与 world_pressure 共用 volume_available/burst_available 的判据——
+    // 两处各写一份必然漂移（水位读面与召回裁决必须同源）。
+    Levels levels(uint64_t now_ms, uint64_t principal_key, uint64_t world_key) const;
 
 private:
     struct Bucket {
