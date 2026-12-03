@@ -247,3 +247,92 @@ TEST_CASE("记忆审阅：非 Owner 被拒（denied 事实，覆盖层不产生�
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("记忆审阅：Edit→Delete→Restore 重启后仍保修订（字段级可重放）",
+          "[golden][memory][review]") {
+    // 证伪"restore = 移除覆盖键"方案：若那样实现，重启后 Delete 事实重放会
+    // 让删除复活，且 Edit 的修订早已被整条替换冲掉。字段级折叠 + 显式 Restore
+    // 两条事实各自只写自己的位，重放后 deleted=false 且 content 仍是修订版。
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-review-restore-" + UlidFactory{}.next().str());
+    const auto seg = dir / "seg";
+    const auto snaps = dir / "snap";
+    const auto sid = sid_of(kSess);
+
+    domain::DomainRegistry reg;
+    build_world(reg);
+
+    memory::Store store;
+    memory::MemoryWriter writer(store);
+    const auto entry = candidate("青石上落了一片桂叶", 2);
+    REQUIRE(store.submit_candidates(std::span{&entry, 1}) == 1);
+    store.publish();
+    const auto target = memory::fingerprint(entry);
+
+    {
+        auto pool = exec::LoopPool::create(1);
+        REQUIRE(pool.has_value());
+        session::Host::Deps hd{*pool, reg, snapshot_of(reg), 50, seg, snaps};
+        hd.memory = &store;
+        hd.memory_writer = &writer;
+        auto host = session::Host::create(hd);
+        REQUIRE(host.has_value());
+        auto created = host->create_session(sid, 0);
+        REQUIRE(created.has_value());
+        auto* rt = *created;
+
+        // 改 → 删 → 救回：三条事实依次落盘
+        REQUIRE(rt->enqueue(review_cmd(pid_of(kRoot), target, memory::ReviewOp::Edit,
+                                       "青石上落了一片干枯的桂叶"))
+                == session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+        REQUIRE(rt->enqueue(review_cmd(pid_of(kRoot), target, memory::ReviewOp::Delete, ""))
+                == session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+        REQUIRE(rt->enqueue(review_cmd(pid_of(kRoot), target, memory::ReviewOp::Restore, ""))
+                == session::SessionRuntime::Enqueue::Ok);
+        (void)rt->drain(64);
+        writer.wait_idle();
+
+        REQUIRE(count_type(*rt, "memory.reviewed") == 3);
+        const PrincipalId rooms[]{pid_of(kRoot)};
+        std::vector<memory::Recalled> hits;
+        store.view()->recall(pid_of(kAlice), rooms, "桂叶", 2, 4, hits);
+        REQUIRE(hits.size() == 1);
+        REQUIRE(hits.front().content == "青石上落了一片干枯的桂叶");
+        (void)rt->quiesce();
+    }
+
+    // 重启：新 Store 只从事实重放
+    {
+        memory::Store fresh;
+        memory::MemoryWriter writer2(fresh);
+        auto pool = exec::LoopPool::create(1);
+        REQUIRE(pool.has_value());
+        session::Host::Deps hd{*pool, reg, snapshot_of(reg), 50, seg, snaps};
+        hd.memory = &fresh;
+        hd.memory_writer = &writer2;
+        auto host = session::Host::create(hd);
+        REQUIRE(host.has_value());
+        auto rr = host->recover_session(sid, 0);
+        REQUIRE(rr.has_value());
+        REQUIRE(*rr != nullptr);
+        auto* rt = *rr;
+        writer2.wait_idle();
+
+        // 同一条候选重新入册 → 重放出的覆盖按指纹挂接
+        REQUIRE(fresh.submit_candidates(std::span{&entry, 1}) == 1);
+        fresh.publish();
+        const PrincipalId rooms[]{pid_of(kRoot)};
+        std::vector<memory::Recalled> hits;
+        fresh.view()->recall(pid_of(kAlice), rooms, "桂叶", 2, 4, hits);
+        REQUIRE(hits.size() == 1);                                  // 删除没有复活
+        REQUIRE(hits.front().content == "青石上落了一片干枯的桂叶");   // 修订仍在
+        REQUIRE(hits.front().reviewed);
+        (void)rt->quiesce();
+    }
+
+    writer.shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

@@ -895,6 +895,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 row["importance"] = e.importance;
                 row["observed_seq"] = e.observed_seq;
                 row["reviewed"] = view->reviewed_at(i);
+                // R21 读面三态：运营必须能看见"删了/并了"的效果，否则审阅闭环
+                // 只有能力、没有可运维性（此前面板看不见 deleted/merged）。
+                switch (view->state_at(i)) {
+                    case memory::OverlayState::Deleted: row["state"] = "deleted"; break;
+                    case memory::OverlayState::Merged: row["state"] = "merged"; break;
+                    case memory::OverlayState::Active: row["state"] = "active"; break;
+                }
                 bj::array seqs;
                 for (const auto s : e.source_seqs) seqs.push_back(s);
                 row["source_seqs"] = std::move(seqs);
@@ -943,6 +950,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         else if (op_s == "merge") op = memory::ReviewOp::Merge;
         else if (op_s == "delete") op = memory::ReviewOp::Delete;
         else if (op_s == "pin") op = memory::ReviewOp::PinImportance;
+        else if (op_s == "restore") op = memory::ReviewOp::Restore;
         if (!op.has_value()) return err_res(400, "validation_failed", "bad op");
 
         session::Command c;

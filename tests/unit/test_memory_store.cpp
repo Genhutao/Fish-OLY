@@ -97,7 +97,9 @@ TEST_CASE("记忆册：候选幂等 / 覆盖 / 重建", "[unit][memory]") {
         REQUIRE(hits.size() == 1);
     }
 
-    // ── latest-wins：pin 覆盖 delete → 复活 + 钉定重要度 ─────────
+    // ── 位域叠加：pin 只改重要度，不隐式复活（复活是显式 Restore）──────
+    // 旧实现是"整条替换"：任何新 op 都会把 delete 冲掉，于是 pin 意外复活条目。
+    // R21 起每 op 只写自己的位——pin 与 delete 正交，叠加而非覆盖。
     {
         memory::Review r;
         r.op = memory::ReviewOp::PinImportance;
@@ -109,9 +111,23 @@ TEST_CASE("记忆册：候选幂等 / 覆盖 / 重建", "[unit][memory]") {
     {
         std::vector<memory::Recalled> hits;
         st.view()->recall(kPersona, in_room, "月下 桂影", 99, 10, hits);
+        REQUIRE(hits.size() == 1);   // b 仍被删除：pin 不复活
+        REQUIRE(hits[0].content == "月下初见，锚点之约。（修订）");
+    }
+    // 显式 Restore → 复活；pin 的重要度原样保留（两种人工劳动可叠加）
+    {
+        memory::Review r;
+        r.op = memory::ReviewOp::Restore;
+        r.by = b.owner;
+        REQUIRE(st.review(memory::fingerprint(b), r).has_value());
+    }
+    st.publish();
+    {
+        std::vector<memory::Recalled> hits;
+        st.view()->recall(kPersona, in_room, "月下 桂影", 99, 10, hits);
         REQUIRE(hits.size() == 2);
         REQUIRE(hits[0].content == "桂影下共饮，约定再会。");   // pin 0.9 → b 反超居首
-        REQUIRE(hits[0].importance == 0.9);
+        REQUIRE(hits[0].importance == 0.9);                    // 复活后 pin 仍在
         REQUIRE(hits[1].content == "月下初见，锚点之约。（修订）");
     }
 
@@ -197,4 +213,95 @@ TEST_CASE("归纳器：确定性折叠 / 追加不改早前窗口", "[unit][memo
 
     // 码点边界：中文 3 字节/字——截点必落在字符边界（3 的倍数或短于上限）
     REQUIRE((c1[0].content.size() % 3 == 0 || c1[0].content.size() < 30));
+}
+
+TEST_CASE("记忆覆盖：Edit→Delete→Restore 保修订（字段级叠加）", "[unit][memory][review]") {
+    // D1 的直接证明：旧实现"整条替换"，Delete 会冲掉 Edit 的修订，Restore 只能退回原文。
+    // 字段级折叠后，Delete 只置 deleted 位、不动 content，Restore 只清位——
+    // 三种人工劳动可叠加，恢复后内容仍是修订版。
+    memory::Store st;
+    const auto a = cand("月下初见，谈及锚点。", 1, 0.5);
+    REQUIRE(st.submit_candidates(std::vector<memory::LongTermEntry>{a}) == 1);
+    st.publish();
+    const auto fa = memory::fingerprint(a);
+    const PrincipalId in_room[] = {kOwner};
+
+    memory::Review e;
+    e.op = memory::ReviewOp::Edit;
+    e.by = a.owner;
+    e.content = "修订版：月下初见。";
+    REQUIRE(st.review(fa, e).has_value());
+    memory::Review d;
+    d.op = memory::ReviewOp::Delete;
+    d.by = a.owner;
+    REQUIRE(st.review(fa, d).has_value());
+    st.publish();
+    {
+        std::vector<memory::Recalled> hits;
+        st.view()->recall(kPersona, in_room, "月下 初见", 99, 10, hits);
+        REQUIRE(hits.empty());                                   // 删除不召回
+        REQUIRE(st.view()->state_at(0) == memory::OverlayState::Deleted);
+    }
+
+    memory::Review r;
+    r.op = memory::ReviewOp::Restore;
+    r.by = a.owner;
+    REQUIRE(st.review(fa, r).has_value());
+    st.publish();
+    {
+        std::vector<memory::Recalled> hits;
+        st.view()->recall(kPersona, in_room, "月下 初见", 99, 10, hits);
+        REQUIRE(hits.size() == 1);
+        REQUIRE(hits[0].content == "修订版：月下初见。");          // 修订未丢（D1 修正）
+        REQUIRE(hits[0].reviewed);
+        REQUIRE(st.view()->state_at(0) == memory::OverlayState::Active);
+    }
+}
+
+TEST_CASE("记忆覆盖：Edit 与 Pin 正交叠加 / Merge 对端三态", "[unit][memory][review]") {
+    memory::Store st;
+    const auto a = cand("桂影下共饮。", 1, 0.3);
+    const auto b = cand("再会之约，记下。", 5, 0.3);
+    const std::vector<memory::LongTermEntry> batch{a, b};
+    REQUIRE(st.submit_candidates(batch) == 2);
+    st.publish();
+    const auto fa = memory::fingerprint(a);
+    const auto fb = memory::fingerprint(b);
+    const PrincipalId in_room[] = {kOwner};
+
+    // Edit 改文本 + Pin 钉重要度：两种正交劳动同时生效（旧实现会互相清空）
+    memory::Review e;
+    e.op = memory::ReviewOp::Edit;
+    e.by = a.owner;
+    e.content = "桂影下共饮，约定再会。（修订）";
+    REQUIRE(st.review(fa, e).has_value());
+    memory::Review p;
+    p.op = memory::ReviewOp::PinImportance;
+    p.by = a.owner;
+    p.importance = 0.9;
+    REQUIRE(st.review(fa, p).has_value());
+    // 定位册目：submit 时按内容寻址赋 id，外部 b.id 仍是 nil，须从视图取
+    std::size_t ia = 0, ib = 0;
+    for (std::size_t i = 0; i < st.view()->entry_count(); ++i) {
+        if (st.view()->fingerprint_at(i) == fa) ia = i;
+        if (st.view()->fingerprint_at(i) == fb) ib = i;
+    }
+    // Merge b → a：b 为对端，应隐藏且读面 state=merged
+    memory::Review m;
+    m.op = memory::ReviewOp::Merge;
+    m.by = a.owner;
+    m.content = "桂影下共饮，约定再会。（合并）";
+    m.merge_with = st.view()->entry_at(ib).id;
+    REQUIRE(st.review(fa, m).has_value());
+    st.publish();
+
+    std::vector<memory::Recalled> hits;
+    st.view()->recall(kPersona, in_room, "桂影 共饮 再会 记下", 99, 10, hits);
+    REQUIRE(hits.size() == 1);                               // b 被并入 → 不召回
+    REQUIRE(hits[0].content == "桂影下共饮，约定再会。（合并）");   // merge 文本覆盖 edit
+    REQUIRE(hits[0].importance == 0.9);                      // pin 未被 merge 清掉
+
+    // 读面三态：a=active（merge 主条），b=merged（对端）
+    REQUIRE(st.view()->state_at(ia) == memory::OverlayState::Active);
+    REQUIRE(st.view()->state_at(ib) == memory::OverlayState::Merged);
 }

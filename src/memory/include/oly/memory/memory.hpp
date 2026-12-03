@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -84,7 +85,7 @@ struct LongTermEntry {
 };
 
 // 审阅覆盖操作（02 §5.4 / 03 §6：accept|edit|merge|delete|pin_importance）
-enum class ReviewOp : uint8_t { Accept, Edit, Merge, Delete, PinImportance };
+enum class ReviewOp : uint8_t { Accept, Edit, Merge, Delete, PinImportance, Restore };
 
 // 一条覆盖记录（03 §6 事件形态 memory.reviewed 的 M1-1 内存驻留；身份流事件化随落库批）
 struct Review {
@@ -94,6 +95,22 @@ struct Review {
     MemoryId merge_with{};    // Merge 的对端候选（合并后对端隐藏）
     double importance = 0.0;  // PinImportance 的钉定值
 };
+
+// 覆盖册的**折叠态**（R21）：一条候选可叠加多种人工劳动（改文本 / 钉重要度 / 删除）。
+// 位域而非互斥 op —— 否则 Edit→Delete→Restore 会因"整条替换"丢掉修订，
+// Edit→Pin 会互相清空（两种正交的劳动不能共存）。
+// 由 Review 事实按"只写自己的位"折叠（memory.cpp fold_review），可重放：
+// 同一事实序列无论分几批到达，折叠结果逐位相同。
+struct Overlay {
+    bool deleted = false;                 // 生命周期位（Delete 置；Restore/Accept 清）
+    std::optional<std::string> content;   // Edit / Merge 改写文本
+    std::optional<MemoryId> merge_with;   // Merge 对端
+    std::optional<double> importance;     // PinImportance
+    ReviewOp last_op{};                   // 归因（读面 / explain）
+};
+
+// 覆盖状态（读面三态，映射 REST `state`）：active / deleted / merged。
+enum class OverlayState : uint8_t { Active = 0, Deleted = 1, Merged = 2 };
 
 // 重建匹配键（03 §6）：sources + content 的规范哈希——归纳重跑产出逐字节同候选，
 // 覆盖即可重新挂接（人工劳动永不丢失）。
@@ -182,10 +199,33 @@ public:
         return it != overlays_.end() && it->first == fps_[i];
     }
 
+    // 覆盖状态（R21 读面三态）：active / deleted / merged。
+    // 合并对端只能扫覆盖册（absorbed 由 merge_with 派生）；只读面低频调用，
+    // 不进召回热路径。越界/无覆盖 = active。
+    OverlayState state_at(const std::size_t i) const noexcept {
+        if (i >= entries_.size()) return OverlayState::Active;
+        if (i < fps_.size() && !fps_[i].is_nil()) {
+            const auto it = std::lower_bound(overlays_.begin(), overlays_.end(), fps_[i],
+                                             [](const auto& a, const ContentId& b) {
+                                                 return a.first < b;
+                                             });
+            if (it != overlays_.end() && it->first == fps_[i] && it->second.deleted) {
+                return OverlayState::Deleted;
+            }
+        }
+        for (const auto& [fp, ov] : overlays_) {
+            (void)fp;
+            if (ov.merge_with.has_value() && *ov.merge_with == entries_[i].id) {
+                return OverlayState::Merged;
+            }
+        }
+        return OverlayState::Active;
+    }
+
 private:
     friend class Store;
     std::vector<LongTermEntry> entries_;                          // 候选全册（指纹序稳定）
-    std::vector<std::pair<ContentId, Review>> overlays_;          // 覆盖册（含待挂：目标未生成）
+    std::vector<std::pair<ContentId, Overlay>> overlays_;         // 覆盖册折叠态（含待挂）
     // E2.6 召回预计算（docs/14 §2）：与 entries_ 下标对齐的码点二元组集合。
     // 发布时整册一次算好（写侧低频），召回时不再逐候选重算 bigram（读侧每拍每角色）。
     // 被 Edit/Merge 覆盖改写内容的候选仍按改写后内容现算（覆盖极少，见 recall）。
@@ -281,7 +321,7 @@ public:
 
 private:
     std::vector<LongTermEntry> entries_;   // 指纹升序（稳定遍历 → 确定性召回）
-    std::vector<std::pair<ContentId, Review>> overlays_;
+    std::vector<std::pair<ContentId, Overlay>> overlays_;
     std::size_t capacity_ = 0;             // 条目数上界（0 = 不限）
     std::atomic<std::shared_ptr<const View>> view_;
 };

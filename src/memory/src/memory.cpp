@@ -68,7 +68,36 @@ auto entry_before_fp() {
     return [](const LongTermEntry& e, const ContentId& k) { return fingerprint(e) < k; };
 }
 auto overlay_before_fp() {
-    return [](const std::pair<ContentId, Review>& o, const ContentId& k) { return o.first < k; };
+    return [](const std::pair<ContentId, Overlay>& o, const ContentId& k) { return o.first < k; };
+}
+
+// R21：把一条审阅事实折叠进覆盖态——**只写自己的位**，不清别的位。
+// 这是"改文本 / 钉重要度 / 删除"三种正交劳动能叠加的唯一实现形态，
+// 也是 Edit→Delete→Restore 不丢修订的前提（整条替换会把 content 覆盖掉）。
+// 同一事实序列无论到达顺序/分批，折叠结果逐位相同（可重放）。
+void fold_review(Overlay& ov, const Review& r) {
+    switch (r.op) {
+        case ReviewOp::Accept:
+        case ReviewOp::Restore:
+            ov.deleted = false;   // 显式确认 / 撤销删除：只清生命周期位
+            break;
+        case ReviewOp::Edit:
+            ov.content = r.content;
+            ov.deleted = false;
+            break;
+        case ReviewOp::Merge:
+            ov.content = r.content;
+            ov.merge_with = r.merge_with;
+            ov.deleted = false;
+            break;
+        case ReviewOp::Delete:
+            ov.deleted = true;    // 不动 content / importance：删了还能原样救回
+            break;
+        case ReviewOp::PinImportance:
+            ov.importance = r.importance;
+            break;
+    }
+    ov.last_op = r.op;
 }
 
 // ── P06 定点化融合（Q16.16，docs/14 §3 M2-4）─────────────────────────
@@ -263,12 +292,14 @@ Result<void> Store::review(const ContentId& target, const Review& r) {
     if (r.op == ReviewOp::PinImportance && (r.importance < 0.0 || r.importance > 1.0)) {
         return unexpected(err("memory:validation", "importance out of range"));
     }
-    // 同目标重复覆盖 = 修正（latest-wins，键 = 指纹）
+    // 同目标叠加覆盖 = 折叠（键 = 指纹，每 op 只写自己的位——不是整条替换）
     const auto ov = std::lower_bound(overlays_.begin(), overlays_.end(), target, overlay_before_fp());
     if (ov != overlays_.end() && ov->first == target) {
-        ov->second = r;
+        fold_review(ov->second, r);
     } else {
-        overlays_.insert(ov, {target, r});
+        Overlay folded;
+        fold_review(folded, r);
+        overlays_.insert(ov, {target, std::move(folded)});
     }
     OLY_LOG_DEBUG(memory, "mem review op={} entries={} overlays={}", static_cast<int>(r.op),
                   entries_.size(), overlays_.size());
@@ -417,10 +448,8 @@ void Store::publish() {
     v->rewritten_.clear();
     v->pinned_.clear();
     for (const auto& [fp, ov] : v->overlays_) {
-        if (ov.op != ReviewOp::Edit && ov.op != ReviewOp::Merge &&
-            ov.op != ReviewOp::PinImportance) {
-            continue;
-        }
+        // 位域判断：改写与钉定可叠加（一条候选可同时占两条通道）。
+        if (!ov.content.has_value() && !ov.importance.has_value()) continue;
         // 指纹只在 alive 条目上有效（dead 留 nil）→ 线性查 alive 匹配。
         // 覆盖册通常为空（无人审阅），这条路径在常态零开销。
         std::size_t hit = v->entries_.size();
@@ -429,8 +458,8 @@ void Store::publish() {
         }
         if (hit == v->entries_.size()) continue;   // 待挂覆盖 / 目标已失效
         const auto idx = static_cast<uint32_t>(hit);
-        if (ov.op == ReviewOp::PinImportance) v->pinned_.push_back(idx);
-        else v->rewritten_.push_back(idx);
+        if (ov.content.has_value()) v->rewritten_.push_back(idx);
+        if (ov.importance.has_value()) v->pinned_.push_back(idx);
     }
 
     const auto edges = v->succ_.size();
@@ -444,10 +473,20 @@ std::unique_ptr<Store> Store::rebuild(
     const std::span<const std::pair<ContentId, Review>> overlays) {
     auto s = std::make_unique<Store>();
     (void)s->submit_candidates(candidates);
-    // 覆盖全量携带：匹配不上的保留待挂——候选恢复后自动复效（02 §5.4 人工劳动永不丢失）
-    s->overlays_.assign(overlays.begin(), overlays.end());
-    std::sort(s->overlays_.begin(), s->overlays_.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
+    // 覆盖按**事实顺序**逐条折叠（同指纹可能多条：Edit→Delete→Restore，不能整条替换）。
+    // 匹配不上的保留待挂——候选恢复后自动复效（02 §5.4 人工劳动永不丢失）。
+    s->overlays_.clear();
+    for (const auto& [fp, r] : overlays) {
+        const auto it = std::lower_bound(s->overlays_.begin(), s->overlays_.end(), fp,
+                                         overlay_before_fp());
+        if (it != s->overlays_.end() && it->first == fp) {
+            fold_review(it->second, r);
+        } else {
+            Overlay folded;
+            fold_review(folded, r);
+            s->overlays_.insert(it, {fp, std::move(folded)});
+        }
+    }
     s->publish();
     return s;
 }
@@ -467,7 +506,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     // 合并对端册：overlay(A)={Merge, merge_with=B} → B 隐藏、A 出合并文本（02 §5.4 merge）
     std::vector<MemoryId> absorbed;
     for (const auto& [fp, ov] : overlays_) {
-        if (ov.op == ReviewOp::Merge) absorbed.push_back(ov.merge_with);
+        if (ov.merge_with.has_value()) absorbed.push_back(*ov.merge_with);
     }
 
     // P35：失效链裁决（时间旅行语义）——顺着后继链看"查询位点此刻是否已有有效后继"。
@@ -548,7 +587,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         const auto fp = precomputed ? fps_[i] : fingerprint(e);
         const auto ov = std::lower_bound(overlays_.begin(), overlays_.end(), fp, overlay_before_fp());
         const bool has = ov != overlays_.end() && ov->first == fp;
-        if (has && ov->second.op == ReviewOp::Delete) continue;   // 删除不召回
+        if (has && ov->second.deleted) continue;   // 删除不召回
         if (std::any_of(absorbed.begin(), absorbed.end(),
                         [&](const MemoryId m) { return m == e.id; })) {
             continue;   // 已并入他条
@@ -575,8 +614,8 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         if (has) {
             const auto& o = ov->second;
             r.reviewed = true;
-            if (o.op == ReviewOp::Edit || o.op == ReviewOp::Merge) r.content = o.content;
-            if (o.op == ReviewOp::PinImportance) r.importance = o.importance;
+            if (o.content.has_value()) r.content = *o.content;
+            if (o.importance.has_value()) r.importance = *o.importance;
         }
         // 未被抑制但已有后继（后继尚未观测 / 此刻无效）→ 带上改写者指针：
         // 召回结果仍是旧条，explain 可展示"将于更晚位点被改写"。
@@ -589,7 +628,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         Cgrams encoded{};
         const Cgrams* grams = precomputed ? &grams_[i] : nullptr;
         if (grams == nullptr ||
-            (has && (ov->second.op == ReviewOp::Edit || ov->second.op == ReviewOp::Merge))) {
+            (has && ov->second.content.has_value())) {
             encoded = cgrams_of(r.content);
             grams = &encoded;
         }
@@ -603,7 +642,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         // （importance 只加权序，不豁免相关性；pin 是唯一强制浮现通道——人工钉定
         // 即立场；关系路提案与标签同构，是第二保底通道）。
         // P34 ③：标签只做**零重合保底**——凭标签可以入册，但不能压过正文命中。
-        const bool pinned = has && ov->second.op == ReviewOp::PinImportance;
+        const bool pinned = has && ov->second.importance.has_value();
         const bool relation_hit = proposed.contains(i);
         if (kw <= 0.0 && tag_kw <= 0.0 && !pinned && !relation_hit) {
             ++miss_gate;
