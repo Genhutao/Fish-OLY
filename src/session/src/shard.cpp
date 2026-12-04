@@ -162,6 +162,7 @@ bool Shard::post(const domain::SessionId to, Command cmd, const bool background)
 
 void Shard::on_beat(const uint64_t now_ms) {
     if (stopping_.load(std::memory_order_acquire)) return;   // 停机收尾中：不再提交新批
+    last_beat_ms_ = now_ms;   // D1：新会话时间锚 = 本分片拍域当前时刻（单调）
     const auto t0 = std::chrono::steady_clock::now();
 
     pump_inbox();   // 先收交互输入（绝对优先于拍驱动，01 §3）
@@ -330,6 +331,22 @@ Result<SessionRuntime*> Host::create_session(const domain::SessionId id, const u
 
 Result<SessionRuntime*> Host::recover_session(const domain::SessionId id, const uint64_t now_ms) {
     return shard_for(id).recover_session(id, now_ms);
+}
+
+bool Shard::schedule_create_session(const domain::SessionId id) {
+    boost::asio::post(io_, [this, id, now = last_beat_ms_] {
+        if (sessions_.contains(SessionRuntime::key(id))) return;   // 幂等
+        const auto r = create_session(id, now);
+        if (!r) {
+            OLY_LOG_WARN(session, "runtime create on demand failed sid={} err={}",
+                         id.str(), r.error().message);
+        }
+    });
+    return true;
+}
+
+bool Host::schedule_create_session(const domain::SessionId id) {
+    return shard_for(id).schedule_create_session(id);
 }
 
 bool Host::post(const domain::SessionId to, Command cmd, const bool background) {

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <variant>
 
@@ -60,6 +61,9 @@ public:
         // D0（docs/22 决策）：权威表由 Server 持有，分片只持引用。
         // 空 = 兼容形态（单测直连）；生产必须注入，否则仍是双源。
         domain::DomainRegistry* authority = nullptr;
+        // D1：会话创建在身份分片 apply+publish 之后触发，用于把会话 runtime
+        // 装配异步投递到所属会话 loop（跨 loop 单写者域，不由 API 线程直建）。
+        std::function<void(const domain::Session&)> on_session_applied;
     };
 
     // 在 deps.io 上 co_spawn 泵协程（须在 io 运行前入队或由其他线程触发均可）。
@@ -89,6 +93,12 @@ public:
     // 仅应在 Server::start() 冻结之前调用；分片自己 apply 时会自动 publish。
     void publish_now() { publish(); }
 
+    // D1：装配期设置 / 析构前清除。只在 loop 内读取，设置在池启动前完成。
+    void set_session_applied_hook(
+        std::function<void(const domain::Session&)> hook) {
+        session_applied_ = std::move(hook);
+    }
+
     boost::asio::io_context& io() const noexcept { return io_; }
 
 private:
@@ -99,6 +109,8 @@ private:
     boost::asio::awaitable<void> run();
 
     Result<void> apply(const Mutation& m);
+    // D1：apply 成功后统一收口——计数 + 发布快照 + 会话建立回调（按此顺序）。
+    void after_apply(const Mutation& m);
     void publish();
 
     boost::asio::io_context& io_;
@@ -124,6 +136,7 @@ private:
     std::atomic<uint64_t> version_{0};
     std::atomic<uint64_t> applied_{0};
     std::atomic<uint64_t> rejected_{0};
+    std::function<void(const domain::Session&)> session_applied_;
 };
 
 }   // namespace oly::identity

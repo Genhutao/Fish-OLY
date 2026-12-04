@@ -972,6 +972,72 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, bj::object{{"policy_revision", impl.owner->sandbox_gate().policy_revision()}});
     }
 
+    // POST /v1/sessions —— 运行期建会话（D1：API 校验 + 身份分片单写 + 回调装配）
+    // API 线程绝不直写注册表：权威表冻结后只有身份分片通路合法（D0）。
+    if (req.method() == http::verb::post && seg.size() == 2 && seg[1] == "sessions") {
+        auto body = body_object(req);
+        if (!body || !body->contains("canon") || !(*body)["canon"].is_string() ||
+            !body->contains("members") || !(*body)["members"].is_array()) {
+            return err_res(400, "validation_failed", "canon and members required");
+        }
+        std::string canon = bj::value_to<std::string>((*body)["canon"]);
+        if (canon.empty()) return err_res(400, "validation_failed", "canon required");
+        const auto& arr = (*body)["members"].as_array();
+        if (arr.size() < 2) return err_res(400, "validation_failed", "members >= 2 required");
+
+        const auto snap = impl.identity().snapshot();
+        domain::Session sess;
+        sess.id = domain::SessionId::from_bytes(UlidFactory{}.next().bytes());
+        sess.owner = *actor;
+        sess.canon = std::move(canon);
+        if (body->contains("canon_lock") && (*body)["canon_lock"].is_bool())
+            sess.canon_lock = (*body)["canon_lock"].as_bool();
+
+        bool actor_owner = false;
+        std::vector<uint64_t> seen;
+        seen.reserve(arr.size());
+        for (const auto& mv : arr) {
+            if (!mv.is_object() || !mv.as_object().contains("principal_id") ||
+                !mv.as_object().contains("role"))
+                return err_res(400, "validation_failed", "member needs principal_id and role");
+            const auto pid = parse_pid(bj::value_to<std::string>(
+                mv.as_object().at("principal_id")));
+            if (!pid) return err_res(400, "validation_failed", "bad member principal_id");
+            if (snap->principal(*pid) == nullptr && snap->persona(*pid) == nullptr)
+                return err_res(400, "validation_failed", "member principal not found");
+            const auto key = domain::ulid_key(*pid);
+            if (std::find(seen.begin(), seen.end(), key) != seen.end())
+                return err_res(400, "validation_failed", "duplicate member");
+            seen.push_back(key);
+
+            domain::SessionRole role = domain::SessionRole::Member;
+            const auto& rv = mv.as_object().at("role");
+            if (rv.is_string()) {
+                const auto rs = rv.as_string();
+                if (rs == "owner") role = domain::SessionRole::Owner;
+                else if (rs == "admin") role = domain::SessionRole::Admin;
+                else if (rs == "member") role = domain::SessionRole::Member;
+                else return err_res(400, "validation_failed", "bad member role");
+            } else if (rv.is_number()) {
+                const auto n = rv.to_number<uint64_t>();
+                if (n < 1 || n > 3) return err_res(400, "validation_failed", "bad member role");
+                role = static_cast<domain::SessionRole>(n);
+            } else {
+                return err_res(400, "validation_failed", "bad member role");
+            }
+            if (*pid == *actor && role == domain::SessionRole::Owner) actor_owner = true;
+            sess.members.push_back(domain::Member{*pid, role, 0});
+        }
+        if (!actor_owner)
+            return err_res(403, "forbidden", "creator must be an Owner member");
+
+        if (!impl.identity().post(identity::CreateSessionCmd{sess}))
+            return err_res(429, "rate_limited", "identity shard busy");
+        // 202：与 POST /v1/personas 同语义；runtime 装配由身份分片回调异步完成。
+        return json_res(202, bj::object{{"session_id", sess.id.str()},
+                                        {"state", "accepted"}});
+    }
+
     // POST /v1/personas —— 创建（主体 + 卡片 v1，经身份分片异步受理）
     if (req.method() == http::verb::post && seg.size() == 2 && seg[1] == "personas") {
         auto body = body_object(req);
@@ -2002,7 +2068,11 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     return s;
 }
 
-Server::~Server() { stop(); }
+Server::~Server() {
+    // D1：先摘掉指向 host_ 的回调，避免身份 loop 残留协程在 host_ 析构后触碰它。
+    if (identity_) identity_->set_session_applied_hook({});
+    stop();
+}
 
 uint64_t Server::quota_now_ms() const noexcept {
     const auto now = static_cast<uint64_t>(
@@ -2060,6 +2130,12 @@ session::Host& Server::bootstrap_host() {
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));
+        // D1：身份 apply→publish 之后回调本 loop 装配（跨 loop 投递，不阻塞身份分片）。
+        // 生命周期：host_ 声明后于 identity_，析构逆序；Server 析构会先清 hook。
+        identity_->set_session_applied_hook(
+            [host = &*host_](const domain::Session& s) {
+                (void)host->schedule_create_session(s.id);
+            });
     }
     return *host_;
 }

@@ -109,6 +109,10 @@ public:
     // 跨 loop 受理（线程安全，满即拒 = 背压）：会话必须归属本分片
     bool post(domain::SessionId to, Command cmd, bool background = false);
 
+    // D1：运行期建会话 —— 把装配投递到本分片 loop 执行（调用方线程安全，
+    // 不等待完成）。返回 true = 已投递；重复 id 在 loop 内幂等跳过。
+    bool schedule_create_session(domain::SessionId id);
+
     // 拍（beat_loop 驱动，loop 线程）：入站转投 → 轮式到期 advance+drain → 滞留排空
     void on_beat(uint64_t now_ms);
 
@@ -177,6 +181,7 @@ private:
     std::atomic<uint64_t> due_seen_{0};   // 诊断：累计摘到的到期键数
     std::atomic<bool> stopping_{false};   // quiesce 后停止拍驱动（不再提交新批）
     uint64_t beats_ = 0;                  // 拍计数（DEBUG 周期汇报节拍）
+    uint64_t last_beat_ms_ = 0;           // D1：本分片拍域当前时刻（新会话时间锚）
     std::function<void(const events::EventEnvelope&)> sink_;
 };
 
@@ -219,6 +224,8 @@ public:
     // 引导期（start 前）：注册表须已含会话领域态
     Result<SessionRuntime*> create_session(domain::SessionId id, uint64_t now_ms);
     Result<SessionRuntime*> recover_session(domain::SessionId id, uint64_t now_ms);
+    // D1：按会话 key 路由，把装配投递到归属 loop（异步、幂等）。
+    bool schedule_create_session(domain::SessionId id);
 
     bool post(domain::SessionId to, Command cmd, bool background = false);
 

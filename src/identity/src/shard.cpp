@@ -29,7 +29,8 @@ Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
 }
 
 Shard::Shard(const Deps deps, Channel&& ch)
-    : io_(deps.io), inbox_(std::move(ch)), authority_(deps.authority) {}
+    : io_(deps.io), inbox_(std::move(ch)), authority_(deps.authority),
+      session_applied_(std::move(deps.on_session_applied)) {}
 
 Shard::~Shard() {
     // 生命周期契约：io 停止（pool.stop()）先于分片析构；泵协程捕获 this，
@@ -61,8 +62,7 @@ void Shard::drain_once() {
         }
         if (!got) break;
         if (apply(m).has_value()) {
-            applied_.fetch_add(1, std::memory_order_relaxed);
-            publish();
+            after_apply(m);
         }
     }
 }
@@ -87,8 +87,7 @@ boost::asio::awaitable<void> Shard::run() {
         }
         // 唤醒即批（01 §5）：收一件后非阻塞清空余量
         if (apply(m).has_value()) {
-            applied_.fetch_add(1, std::memory_order_relaxed);
-            publish();
+            after_apply(m);
         }
         for (;;) {
             Mutation next;
@@ -102,10 +101,20 @@ boost::asio::awaitable<void> Shard::run() {
             }
             if (!got) break;
             if (apply(next).has_value()) {
-                applied_.fetch_add(1, std::memory_order_relaxed);
-                publish();
+                after_apply(next);
             }
         }
+    }
+}
+
+void Shard::after_apply(const Mutation& m) {
+    applied_.fetch_add(1, std::memory_order_relaxed);
+    publish();
+    // D1：先发布再回调——会话 runtime 装配读身份快照时，新会话权限已可见。
+    // 只在 CreateSessionCmd 成功路径触发；身份分片 loop 内调用，不阻塞 API 线程。
+    if (const auto* c = std::get_if<CreateSessionCmd>(&m);
+        c != nullptr && session_applied_) {
+        session_applied_(c->session);
     }
 }
 
