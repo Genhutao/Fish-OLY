@@ -588,9 +588,12 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 ### P1 剩余上限参数化
 
 - ~~网关 `kMaxInflight`/`kMaxSwitch`~~ 已完成（§6.10，移入 `CompiledConfig` 可热调，
-  并修掉一个"在途打满回落同步阻塞"的缺陷）；`lane_depth` 早已在 `CompiledConfig` 里。
-  **仍缺**：`gateway::Domain` 无生产实例（`server_main` 不创建）；`config::Values`
-  → `Gateway::Caps` 的装配未做。
+  并修掉一个"在途打满回落同步阻塞"的缺陷）；`lane_depth` / `BreakerConfig` 均在
+  `CompiledConfig` 里可热调（R28/R29），归因键 `source` 也已真值化（R30）。
+  **已不成立**：`gateway::Domain` 已在 `server_main` 实例化（按会话 key 选 gateway、同 loop
+  executor、真实 HTTP 供应商或 FakeProvider，docs/18 §5.0/§5.1）。
+  **仍缺**：`config::Values` → `Gateway::Caps` 的自动装配 —— 两者是**不同参数域**（Values =
+  会话行为语义，Caps = 资源上限），强行合并会让归因失真；见 docs/18 §5.7 R30。
 - ~~凭据池 `kShards=8`~~ 已完成（§6.5，构造参数 + 0 回落默认）；
 - ~~`WriterLane::Options` 注入~~ 已完成（§6.3）；
 - ~~日志队列容量~~ 已完成（§6.3）；~~限速窗口（1000ms）~~ 已完成（§6.5，
@@ -604,10 +607,9 @@ R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
 
 - **会话迁移**：`SessionRouter::rebind` 生产零引用；`Shard::shard_for = key % 分片数`
   硬路由，迁移中丢命令（`shard.cpp:181`）。分片数因此必须部署期定容。
-- **网关域实例化**：~~`gateway::Domain` 有代码无生产实例；编译快照只投 `loop0`，
-  `loop_count` 调大也只有一个 loop 有 gateway（水平扩展是假的）~~ 分片形态已修
-  （§6.4，每 loop 一实例 + 广播 + 路由）；**仍缺** `server_main` 的 `Domain` 实例化
-  （需 `LLMProvider` 的真实 HTTP 客户端，随 DeliberationDriver 接线一并做）。
+- **网关域实例化**：~~有代码无生产实例 / 水平扩展是假的~~ **已完成**（§6.4 分片形态 +
+  docs/18 §5.0/§5.1：`server_main` 按 `OLY_LLM_HOST` 建 `HttpLLMProvider`，否则 `FakeProvider`；
+  `Domain::create` + 按会话选 gateway + 同 loop executor + `attach_autonomy`）。
 - **身份多片**：`identity::Shard` 单分片绑 loop0；`CreateSessionCmd`/`AddMemberCmd`/
   `SetRoleCmd`/`PublishCardCmd` 定义但生产只 post `AddPrincipal`/`AddPersona`
   → 身份快照的 `sessions` 恒空，权限裁决常走注册表兜底。
