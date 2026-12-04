@@ -252,6 +252,10 @@ private:
     std::unique_ptr<Auth> auth_;
     quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
     uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
+    // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——
+    // host_->quiesce() / pool->stop() 会被重入，记忆册写两遍、快照写两遍。
+    // 生产者也可能只靠析构停机（测试/嵌入形态），两种形态都必须只收尾一次。
+    std::atomic<bool> stopped_{false};
 };
 
 }   // namespace oly::api

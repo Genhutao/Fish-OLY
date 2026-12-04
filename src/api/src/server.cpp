@@ -1990,6 +1990,7 @@ Result<uint16_t> Server::start() {
 }
 
 void Server::stop() noexcept {
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
     if (impl_ == nullptr) return;
     // E3.1/E3.3 停机序：接入 io 逆序停 → join → 会话在途收尾（loop 存活）→
     // 会话池停 → writer 车道排空收口（stores 存活至此）→ 身份池停。

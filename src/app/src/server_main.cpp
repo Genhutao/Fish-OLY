@@ -1,5 +1,7 @@
 // oly-server —— M0 开发服务器入口：装配单世界（根用户 + 一角色 + 一会话），
-// 监听 REST + WS（10）。Ctrl+C 终止（信号处理随 M1 统一接入进程流）。
+// 监听 REST + WS（10）。Ctrl+C 走**优雅停机**（见 main 末尾）：先 quiesce 再停池。
+//   为什么不能直接被杀：停机是唯一"无写入"的时刻 —— 停机快照、记忆册落盘、
+//   在途批落盘都发生在那里。被杀 = 下次启动全量重放（能恢复，但快照与落盘具静默失效）。
 #include <oly/api/server.hpp>
 #include <oly/app/budget.hpp>
 #include <oly/core/id.hpp>
@@ -14,7 +16,9 @@
 #include <oly/session/deliberation.hpp>
 #include <oly/skill/skill.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -145,6 +149,15 @@ std::optional<std::string> load_skills(const std::filesystem::path& path,
     }
     return std::nullopt;
 }
+
+}   // namespace
+
+namespace {
+
+// 信号处理器里只能置位（不能分配/锁/日志）——真正的收尾在 main 的循环里做。
+// `std::signal` 而非 sigaction：这个形态跨 Windows/Linux 一致，Ctrl+C 两边都能捕获。
+std::atomic<bool> g_stop_requested{false};
+void on_stop_signal(int) { g_stop_requested.store(true); }
 
 }   // namespace
 
@@ -456,7 +469,21 @@ int main(const int argc, char** argv) {
     OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root",
                  static_cast<unsigned>(*actual), sid.str());
 
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::hours(1));
+        if (g_stop_requested.load(std::memory_order_relaxed)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+
+    // 优雅停机序（与 Server::stop 的内部顺序对齐）：
+    //   ① 先停接入面（不再进新请求）→ ② 会话/写者收尾（在途批落盘、停机快照、
+    //   记忆册落盘）→ ③ 再停网关与计算池。网关在会话之后停：它还可能有在途往返，
+    //   而会话收尾不依赖网关完成。
+    OLY_LOG_INFO(app, "app stop requested -> graceful shutdown");
+    s.stop();
+    gw_domain.stop();
+    compute->shutdown();
+    OLY_LOG_INFO(app, "app stopped");
+    return 0;
 }

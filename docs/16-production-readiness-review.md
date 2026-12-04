@@ -43,6 +43,20 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 | R10 记忆册落盘 | ✅ `memory::save/load_memory_dump` + `Store::export_entries/adopt/covered_seq` | 纯加速：缺失/损坏/旧版一律退回重放 |
 | — 记忆写者成组发布 | ✅ `MemoryWriter` 一次排空所有在卷工作后只 publish 一次 | 启动期 N 会话的 O(N²) 整册重制 → O(1) 次 |
 
+**同批次后续取证又挖出两个真缺陷**（都是"测试路径全绿、生产路径静默失效"型）：
+
+1. **异步 tick 漏了记忆面三件事**（`session_runtime.cpp`）：生产分片走 `async_on_tick`，
+   而 `maybe_reflect` / `flush_pending_reviews` / `now_ms_` 只挂在同步 `on_tick` 上。
+   结果：运行期记忆增量在真实服务里**完全不触发**，R10 的落盘加速永远没有输入。
+   同步测试（含 `test_reflection_runtime`）全绿，因为测试驱动的是另一条路径。
+   已修：两路径逐字同构；新增 `test_async_tick_memory` 走 `co_await async_on_tick` 钉死。
+2. **`Server::stop()` 非幂等**：`main` 显式 `stop()` 后析构还会再调一次，
+   停机快照/记忆册各写两遍，`host_->quiesce()` 与池 `stop()` 也重入。
+   已修：`std::atomic<bool> stopped_` 在 `stop()` 入口 exchange 早退。
+
+运维面补了一条 `mem attach sid=... msgs=N full_windows=N` INFO：此前"记忆面静默不工作"
+与"真的没有历史"在日志上完全一样，无法从外部区分。
+
 
 ## 1. 结论摘要
 

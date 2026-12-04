@@ -76,12 +76,17 @@
 | ✅ E6 | R9 零调用 `*_name()`（6 个）清理 | 无 | 全仓 `grep` 零引用；所属模块（artifact/schedule/seam）生产零消费者 |
 | ✅ E7 | R10 记忆册落盘（启动加速） | 无 | `test_memory_persist`（往返/导出指纹/采用后名次/坏文件） + `test_memory_dump_recover`（重启后册不变、挂驱动只提交 ≤1 条、续写后残窗不并存） |
 | ✅ E8 | 记忆写者成组发布（O(N²) → O(1)） | 无 | 一次排空再 publish；`published()` 计数语义不变（现有用例 `>=1` 仍绿） |
+| ✅ E9 | 异步 tick 记忆面同构（生产路径） | E7 | `test_async_tick_memory` 走 `co_await async_on_tick`：异步路径同样 `mem submit/publish`；真实服务端冒烟停机落盘 `mem.bin` |
+| ✅ E10 | `Server::stop()` 幂等 | 无 | 显式 stop + 析构重入只收尾一次；冒烟日志 `mem dump saved` 只出现一次 |
 
-两个真缺陷是在做 E7/E8 时顺手挖出来的（都是"没人跑过就没人发现"型）：
+三个真缺陷是在做 E7–E10 时顺手挖出来的（都是"没人跑过就没人发现"型）：
 
 1. **MemoryWriter 逐条 publish** → 启动期 N 个会话各一次整册重制。不是"优化余地"，而是 O(N²) 的崩塔形曲线。
 2. **`covered_seq` 必须同时看 `last_seq`** —— 重提刷新会把 `last_seq` 推到 `observed_seq` 之后，
    只看 `observed_seq` 会把"已折到位"误判为"没折完"。
+3. **异步 tick 与同步 tick 分叉**（E9）—— 记忆增量只挂在同步路径上，生产走异步路径时
+   记忆面永久静默。这暴露出一条通用纪律：**同语义的同步/异步双路径必须有共享前缀或
+   对拍用例**，否则"测试全绿"只证明其中一条活着；本次用"两路径逐字同构 + 异步专项用例"收口。
 
 ## Wave D · 架构前置（最重，最后）
 

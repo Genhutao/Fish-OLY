@@ -316,6 +316,11 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
     const auto* sess = registry_->session(id_);
     if (sess == nullptr) return;
 
+    // 这条 INFO 是运维面：挂驱动时必须能看到"折了多少历史 / 是否被落盘加速"。
+    // 没有它时，"记忆面静默不工作"与"真的没有历史"在日志上完全一样。
+    OLY_LOG_INFO(session, "mem attach sid={} persona={} msgs={} full_windows={}",
+                 id_.str(), persona.str(), sess->messages.size(),
+                 full_windows(sess->messages.size(), reflection_policy_));
     // 空历史也必须建游标：否则"先挂驱动、后产生对话"的生产形态下，运行期
     // 新消息永远进不了反思（记忆面再次永久惰性）。这是 M1 接线时埋下的坑。
     ReflectionCursor c{persona, full_windows(sess->messages.size(), reflection_policy_), 0, 0, {}, {}};
@@ -606,6 +611,11 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
 
 boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t now_ms) {
     std::size_t produced = 0;
+    now_ms_ = now_ms;   // 工具强制点位点：与同步 on_tick 同构（漏掉会让强制点恒为 0）
+    // 生产走的是这条异步路径。以下两拍必须与同步 on_tick 逐字同构，否则
+    // 记忆增量/审阅重试在生产环境静默失效——测试走同步路径永远看不出来。
+    maybe_reflect();
+    flush_pending_reviews();
     open_turn(now_ms, manual_step_);
     manual_step_ = false;
     const auto* s = registry_->session(id_);
