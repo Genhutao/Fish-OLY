@@ -216,10 +216,14 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 
 ### 3.2 仍存在
 
-**P1 `GET /sessions/{id}` / `GET /messages` 全链扫描在 api io 线程**（高）
-- 与 R1/R2 同源。14 号文档承诺的「api 侧按流环形索引（E2.5）」未落地
-  （全仓无 `replay_cache` 之类的结构），这是**计划未完成**而非“已修复”。
-- 生产影响：一个深史会话的 REST 读会占住 io 线程，同分片的 WS 帧被推迟。
+**P1 `GET /sessions/{id}` / `GET /messages` 全链扫描在 api io 线程**——**已收口（R13）**
+- 元数据读已为 O(1)（R1，直读 registry）；消息首读改走
+  `SegmentStore::read_tail`（按批次索引倒走，只解码尾部若干批），
+  不再从创世解码到 `kReplayLimit`；之后的读走尾窗镜像 O(limit)。
+- 14 号文档承诺的「api 侧按流环形索引（E2.5）」未单独建立，而是用了更短的路：
+  尾读不需要完整循环索引，只需批次边界（已有，E2.5 落地于段存储）。
+- 残留界限：`?before_seq=` 要求看很久以前的页时，仍在走尾窗/全量回退（深史分页
+  属新读面，不是这条的范围）。
 
 **P2 `fan_mu` 扇出索引锁**（低，保留）
 - 证据：`server.cpp:266` `std::mutex fan_mu`，`fan_attach/detach` 在订阅/断连时加锁
