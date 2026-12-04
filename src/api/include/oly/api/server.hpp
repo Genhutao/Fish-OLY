@@ -26,6 +26,7 @@
 #include "oly/tool/builtin_tools.hpp"
 #include "oly/tool/tool_executor.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -53,6 +54,9 @@ struct ServerConfig {
     // 在途上限无界 = 队列搬进内存；重试/换号是放大故障的手段，必须封顶。
     std::size_t gw_max_inflight = 256;
     uint32_t gw_max_switch = 2;
+    // 车道深度（L6）：P0/P1 满即拒（背压可见），P2/P3 满即丢（计数上浮）。
+    // 只从 CompiledConfig 读、不预分配队列 → 可热调（PATCH /v1/config）。
+    std::array<std::size_t, 4> gw_lane_depth{64, 32, 128, 256};
     // R2 周期快照：period = 0 关闭（只留停机快照）。keep = 每会话保留份数
     // （最新一份损坏时仍可回退，同时避免磁盘随拍数单调增长）。
     uint32_t snapshot_period_ms = 30000;
@@ -112,15 +116,26 @@ public:
     void set_gateway_config_sink(
         std::function<void(std::shared_ptr<const gateway::CompiledConfig>)> sink) {
         gateway_sink_ = std::move(sink);
+        // 装配后立即同步一次：网关用 Caps 构造的初始快照与本对象持有的
+        // gw_compiled_ 必须一致，否则第一次 PATCH 会以"旧的 lane_depth"覆盖网关。
+        if (gateway_sink_) gateway_sink_(gw_compiled_.load(std::memory_order_acquire));
     }
     // 坏补丁整体拒绝，revision 不动；成功则原子换手 + 同步工具缓存/网关广播。
     Result<void> apply_runtime_patch(const config::RuntimePatch& patch);
+    // 网关能力热调。**基于当前快照 COW**：只改传入的字段，lane_depth / breaker /
+    // source 原样保留——旧实现每次新建 CompiledConfig 只填两字段，其余被静默重置
+    // 成默认值（"热调一次，别的配置被回滚"）。
     Result<void> apply_gateway_caps(std::size_t max_inflight, uint32_t max_switch);
+    Result<void> apply_gateway_caps(std::size_t max_inflight, uint32_t max_switch,
+                                    const std::array<std::size_t, 4>& lane_depth);
     std::size_t gw_max_inflight() const noexcept {
-        return gw_max_inflight_.load(std::memory_order_relaxed);
+        return gw_compiled_.load(std::memory_order_acquire)->max_inflight;
     }
     uint32_t gw_max_switch() const noexcept {
-        return gw_max_switch_.load(std::memory_order_relaxed);
+        return gw_compiled_.load(std::memory_order_acquire)->max_switch;
+    }
+    std::array<std::size_t, 4> gw_lane_depth() const noexcept {
+        return gw_compiled_.load(std::memory_order_acquire)->lane_depth;
     }
     bool is_platform_owner(const domain::PrincipalId who) const noexcept {
         return platform_owner_.has_value() && *platform_owner_ == who;
@@ -181,8 +196,10 @@ private:
     std::atomic<std::shared_ptr<const config::Runtime>> runtime_{
         std::make_shared<const config::Runtime>()};
     std::atomic<uint64_t> config_revision_{0};
-    std::atomic<std::size_t> gw_max_inflight_{256};
-    std::atomic<uint32_t> gw_max_switch_{2};
+    // 网关编译快照的唯一真相源（RCU：读侧无锁，写侧 COW）。max_inflight /
+    // max_switch / lane_depth 全从这里读，避免三个原子各自漂移。
+    std::atomic<std::shared_ptr<const gateway::CompiledConfig>> gw_compiled_{
+        std::make_shared<const gateway::CompiledConfig>()};
     std::function<void(std::shared_ptr<const gateway::CompiledConfig>)> gateway_sink_;
     std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};

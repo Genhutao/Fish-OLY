@@ -307,14 +307,20 @@
   `SessionRuntime` 存 `envelope_`，**预检与 finalize 共用同一份**。
 - 剩余：运营下发通道（进程流 / platform blob 解析到 `Envelope`）仍属装配层，未做。
 
-**L6 网关编译快照换型点存在但未接线**（中）
-- `CompiledConfig` 原子换手已实现（`gateway.cpp:78-91`），
-  但 `src/app`、`src/api` 都不创建 `gateway::Domain` / 调用 `publish_compiled`。
-- 影响：`lane_depth`、`BreakerConfig` 生产不可调。
-- 建议：把 `lane_depth` 纳入 `config::Values` 并完成装配。
-- **进展（§6.10）**：`max_inflight` / `max_switch` 已从硬编码常量移入
-  `CompiledConfig`（可热调），并顺带修掉一个真实阻塞缺陷——在途打满时会回落
-  到同步 `complete()` 阻塞网关 loop。剩余仅 `config::Values` → `Caps` 的装配。
+**L6 网关编译快照换型点存在但未接线**（中）——**已接线（R28）**
+- 原状：`CompiledConfig` 换手已实现，但 `src/app`/`src/api` 不创建 `Domain`、
+  不调 `publish_compiled`，`lane_depth` / `BreakerConfig` 生产不可调。
+- 现状：`Domain` 由 `server_main` 创建，`set_gateway_config_sink` 注入广播口
+  （注入时立即下发一次，保证网关与 `Server::gw_compiled_` 一致）；`lane_depth`
+  已可配——`OLY_GW_LANE_P0..P3` 装配期注入，`PATCH /v1/config` 的
+  `gw_lane_p0..p3` 热调，`GET /v1/config` 读面返回。
+- **顺带修掉一个静默回滚缺陷**：`apply_gateway_caps` 旧实现每次
+  `make_shared<CompiledConfig>()` 只填 `max_inflight`/`max_switch`，`lane_depth`
+  与 `breaker` 回落默认值——"改了一个旋钮，另一个被改了"。现改为基于当前快照
+  COW（`atomic<shared_ptr<const CompiledConfig>>` 为唯一真相源，取代原先三个
+  各自漂移的原子成员）。反向验证：还原旧实现 → 车道被打回 `{64,32,128,256}`，
+  用例按预测红（`test_gateway_caps.cpp`）。
+- 仍未做：`BreakerConfig` 的装配与热调（下一步候选，与 lane 同形态）。
 
 **L7 防御性上限（保留，不建议参数化）**
 `kSeenCap=8192`（幂等窗）、`kPerceiveWindow=64`、`BeatRing kCap=1024`、

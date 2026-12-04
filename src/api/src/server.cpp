@@ -526,6 +526,13 @@ struct Server::Impl {
         std::erase_if(cmd_order_, [&](const std::string& k) { return !cmds.contains(k); });
     }
 
+    // 车道深度读面（P0..P3 顺序即优先级，与 Gateway::Caps::lane_depth 同序）
+    bj::array lane_json() const {
+        bj::array a;
+        for (const auto v : owner->gw_lane_depth()) a.emplace_back(v);
+        return a;
+    }
+
     // 只读重放（REST 历史 / WS sync；与写端共享段文件）
     // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
     Result<std::vector<events::EventEnvelope>> replay(const domain::SessionId sid,
@@ -661,7 +668,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                    {"tool_cache_capacity", rt.tool_cache_capacity},
                                    {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
             {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
-                                   {"max_switch", impl.owner->gw_max_switch()}}}};
+                                   {"max_switch", impl.owner->gw_max_switch()},
+                                   {"lane_depth", impl.lane_json()}}}};
         return json_res(200, std::move(out));
     }
 
@@ -729,6 +737,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         config::RuntimePatch rp;
         std::optional<std::size_t> inflight;
         std::optional<uint32_t> switch_n;
+        // 车道深度逐条可调；未出现的那条保持当前值（部分热调不得重置其余车道）。
+        std::array<std::size_t, 4> lanes = impl.owner->gw_lane_depth();
+        bool lanes_touched = false;
         for (const auto& [key, val] : *body) {
             const std::string k{key};
             auto u64 = [&](uint64_t& dst) -> bool {
@@ -761,6 +772,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 if (!u64(n) || n > ~uint32_t{0})
                     return err_res(400, "validation_failed", "bad gw_max_switch");
                 switch_n = static_cast<uint32_t>(n);
+            } else if (k == "gw_lane_p0" || k == "gw_lane_p1" || k == "gw_lane_p2" ||
+                       k == "gw_lane_p3") {
+                if (!u64(n) || n > ~std::size_t{0})
+                    return err_res(400, "validation_failed", "bad " + k);
+                lanes[static_cast<std::size_t>(k.back() - '0')] = static_cast<std::size_t>(n);
+                lanes_touched = true;
             } else {
                 return err_res(400, "validation_failed", "unknown config key: " + k);
             }
@@ -770,9 +787,10 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             auto r = impl.owner->apply_runtime_patch(rp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
         }
-        if (inflight.has_value() || switch_n.has_value()) {
+        if (inflight.has_value() || switch_n.has_value() || lanes_touched) {
             auto r = impl.owner->apply_gateway_caps(inflight.value_or(impl.owner->gw_max_inflight()),
-                                                    switch_n.value_or(impl.owner->gw_max_switch()));
+                                                    switch_n.value_or(impl.owner->gw_max_switch()),
+                                                    lanes);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
         }
         const auto rt = impl.owner->runtime_snapshot();
@@ -783,7 +801,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                    {"tool_cache_capacity", rt.tool_cache_capacity},
                                    {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
             {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
-                                   {"max_switch", impl.owner->gw_max_switch()}}}});
+                                   {"max_switch", impl.owner->gw_max_switch()},
+                                   {"lane_depth", impl.lane_json()}}}});
     }
 
     // GET /v1/sandbox —— 强制点当前状态（能力位/后端/策略版本），运维读面。
@@ -1618,17 +1637,39 @@ Result<void> Server::apply_runtime_patch(const config::RuntimePatch& patch) {
 
 Result<void> Server::apply_gateway_caps(const std::size_t max_inflight,
                                         const uint32_t max_switch) {
+    return apply_gateway_caps(max_inflight, max_switch, gw_lane_depth());
+}
+
+Result<void> Server::apply_gateway_caps(const std::size_t max_inflight,
+                                        const uint32_t max_switch,
+                                        const std::array<std::size_t, 4>& lane_depth) {
     if (max_inflight == 0 || max_inflight > (1u << 20) || max_switch > 64) {
         return unexpected(err("config:bad-runtime", "gateway caps out of range"));
     }
-    auto compiled = std::make_shared<gateway::CompiledConfig>();
-    compiled->max_inflight = max_inflight;
-    compiled->max_switch = max_switch;
-    if (gateway_sink_) gateway_sink_(std::move(compiled));
-    gw_max_inflight_.store(max_inflight, std::memory_order_relaxed);
-    gw_max_switch_.store(max_switch, std::memory_order_relaxed);
-    config_revision_.fetch_add(1, std::memory_order_release);
-    return {};
+    for (const auto d : lane_depth) {
+        // 车道深度 0 = 该优先级永不受理（P0 静默拒全部请求）——不是"关闭车道"的
+        // 合法表达，是配置错误。上界防"把队列搬进内存"。
+        if (d == 0 || d > (1u << 20)) {
+            return unexpected(err("config:bad-runtime", "lane depth out of range"));
+        }
+    }
+    // COW：基于当前快照复制，只改这三个字段。source / breaker 原样保留——
+    // 旧实现每次新建 CompiledConfig，热调一次就把装配期的其它配置静默回滚。
+    std::shared_ptr<const gateway::CompiledConfig> cur =
+        gw_compiled_.load(std::memory_order_acquire);
+    for (;;) {
+        auto next = std::make_shared<gateway::CompiledConfig>(*cur);
+        next->max_inflight = max_inflight;
+        next->max_switch = max_switch;
+        next->lane_depth = lane_depth;
+        if (gw_compiled_.compare_exchange_strong(cur, next, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+            if (gateway_sink_) gateway_sink_(std::move(next));
+            config_revision_.fetch_add(1, std::memory_order_release);
+            return {};
+        }
+        // CAS 失败：cur 已更新为最新值，重试（上面的复制用新 cur，不会丢别人的改动）
+    }
 }
 
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
@@ -1662,8 +1703,16 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     // R19 运行期快照：装配期一块儿定下来，之后只经 apply_* 原子换手。
     s->runtime_.store(std::make_shared<const config::Runtime>(cfg.runtime),
                       std::memory_order_release);
-    s->gw_max_inflight_.store(cfg.gw_max_inflight, std::memory_order_relaxed);
-    s->gw_max_switch_.store(cfg.gw_max_switch, std::memory_order_relaxed);
+    // 网关编译快照：装配期定下完整一份（含 lane_depth），之后只经 COW 换手。
+    // 这是 max_inflight / max_switch / lane_depth 的**唯一真相源**——分散成三个
+    // 原子会各自漂移，热调时容易只改一个、把另一个忘掉。
+    {
+        auto gw_cfg = std::make_shared<gateway::CompiledConfig>();
+        gw_cfg->max_inflight = cfg.gw_max_inflight;
+        gw_cfg->max_switch = cfg.gw_max_switch;
+        gw_cfg->lane_depth = cfg.gw_lane_depth;
+        s->gw_compiled_.store(std::move(gw_cfg), std::memory_order_release);
+    }
     s->platform_owner_ = cfg.platform_owner;
     // 工具面默认装配（P15/P17）：内置确定性工具注册 + 向 ToolHost 声明。
     // 此前三者（registry/executor/host）在生产**全为零实例**，模型拿到的声明集为空，

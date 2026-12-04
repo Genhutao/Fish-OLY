@@ -51,6 +51,7 @@ add_executable(oly_tests
     unit/test_explain.cpp
     unit/test_world_ref.cpp
     unit/test_drain_polling.cpp
+    unit/test_gateway_caps.cpp
     unit/test_relation.cpp
     unit/test_reflection.cpp
     unit/test_tier.cpp

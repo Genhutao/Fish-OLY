@@ -179,6 +179,12 @@ int main(const int argc, char** argv) {
     // 真正"运行期热调"需要运营下发通道 → 走 apply_compiled（R4）。
     cfg.gw_max_inflight = size_from_env("OLY_GW_MAX_INFLIGHT", 256, 1, 1u << 20);
     cfg.gw_max_switch = static_cast<uint32_t>(size_from_env("OLY_GW_MAX_SWITCH", 2, 0, 64));
+    // 车道深度（L6）：P0/P1 满即拒、P2/P3 满即丢。逐条可调——不同部署的
+    // 优先级构成不同（叙事型部署吃 P2，交互型部署吃 P0/P1）。
+    cfg.gw_lane_depth = {size_from_env("OLY_GW_LANE_P0", 64, 1, 1u << 20),
+                         size_from_env("OLY_GW_LANE_P1", 32, 1, 1u << 20),
+                         size_from_env("OLY_GW_LANE_P2", 128, 1, 1u << 20),
+                         size_from_env("OLY_GW_LANE_P3", 256, 1, 1u << 20)};
     // R2 周期快照（0 = 关闭，只留停机快照）；keep = 每会话保留份数
     cfg.snapshot_period_ms =
         static_cast<uint32_t>(size_from_env("OLY_SNAPSHOT_MS", 30000, 0, 86400000));
@@ -297,6 +303,7 @@ int main(const int argc, char** argv) {
     gateway::Gateway::Caps gw_caps;
     gw_caps.max_inflight = cfg.gw_max_inflight;
     gw_caps.max_switch = cfg.gw_max_switch;
+    gw_caps.lane_depth = cfg.gw_lane_depth;
     auto domain_r = gateway::Domain::create(*provider, gw_caps, gdeps);
     if (!domain_r.has_value()) {
         std::fprintf(stderr, "gateway domain create failed: %s\n",
