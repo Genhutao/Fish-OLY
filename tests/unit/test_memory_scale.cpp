@@ -125,10 +125,11 @@ TEST_CASE("规模基线：失效链查询的正确性（索引改造的语义护
     hits.clear();
     st.view()->recall(kPersona, room, c.content, c.observed_seq + 1, 20, hits);
     REQUIRE_FALSE(hits.empty());
-    for (const auto& h : hits) {
-        REQUIRE(h.id != a.id);
-        REQUIRE(h.id != b.id);
-    }
+    // 聚合断言而非逐条：命中条数不是本用例的契约，逐条断言会让**断言计数**
+    // 随命中数浮动（同一提交两次跑出不同总数），掩盖真正的退化。
+    bool no_suppressed = true;
+    for (const auto& h : hits) no_suppressed &= (h.id != a.id && h.id != b.id);
+    REQUIRE(no_suppressed);
 }
 
 TEST_CASE("并发基线：多 loop 同时召回的吞吐", "[unit][memory][scale][concurrent]") {
@@ -156,8 +157,13 @@ TEST_CASE("并发基线：多 loop 同时召回的吞吐", "[unit][memory][scale
             std::vector<memory::Recalled> hits;
             for (int r = 0; r < kRounds; ++r) {
                 view->recall(kPersona, room, query, 20000, 5, hits);
-                // 语义护栏：查询词唯一 → 命中内容必须逐条等于查询词
-                for (const auto& h : hits) REQUIRE(h.content == query);
+                // 语义护栏：查询词唯一 → 命中内容必须逐条等于查询词。
+                // 聚合成 1 条断言：逐条断言会让断言总数随命中数浮动，
+                // 而"命中数变少"本身应该由下面的非空断言暴露，不是靠少几条断言。
+                bool all_match = true;
+                for (const auto& h : hits) all_match &= (h.content == query);
+                REQUIRE(all_match);
+                REQUIRE_FALSE(hits.empty());
                 sink.fetch_add(hits.size(), std::memory_order_relaxed);
             }
         });

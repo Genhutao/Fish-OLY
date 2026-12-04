@@ -153,7 +153,11 @@ int main(const int argc, char** argv) {
     const std::filesystem::path root_dir = argc > 2 ? argv[2] : "data";
 
     // 观测面（E1）：级别随环境装载（M2-0 形态；热调随 M2-1 P03）
-    log::init(level_from_env(), std::getenv("OLY_LOG_FILE"));
+    // 日志队列与限速窗（L4 剩余项）：默认值与 log.cpp 常量一致，部署期可调。
+    // 队列满时丢**最旧**日志（有界内存优先），所以洪峰前调大才是正确用法。
+    log::init(level_from_env(), std::getenv("OLY_LOG_FILE"),
+              size_from_env("OLY_LOG_QUEUE_CAP", 8192, 256, 1u << 20),
+              size_from_env("OLY_LOG_WINDOW_MS", 1000, 0, 600000));
 
     oly::api::ServerConfig cfg;
     cfg.port = port;
@@ -165,6 +169,12 @@ int main(const int argc, char** argv) {
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
+    // L4 剩余项：writer 车道容量与组提交聚合窗。容量满 = try_submit 拒绝 →
+    // 会话保留本批下拍重试（协作背压，不丢窗口）；聚合窗只在队列空闲时生效，
+    // 调大省 fsync 但增加单批延迟。默认值与原硬编码一致。
+    cfg.writer_capacity = size_from_env("OLY_WRITER_CAPACITY", 128, 2, 8192);
+    cfg.writer_coalesce_ms =
+        static_cast<uint32_t>(size_from_env("OLY_WRITER_COALESCE_MS", 2, 0, 1000));
     // 网关上限（R3）：部署期定容。此前恒传 Caps{} 默认值，部署侧无法调。
     // 真正"运行期热调"需要运营下发通道 → 走 apply_compiled（R4）。
     cfg.gw_max_inflight = size_from_env("OLY_GW_MAX_INFLIGHT", 256, 1, 1u << 20);
