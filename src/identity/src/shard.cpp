@@ -24,6 +24,8 @@ Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
     // 空快照即崩溃。发布 v1 空快照把这个窗口彻底消掉：读者永远拿到一份可用的
     // 一致视图（version=1，空表），而不是"存在但未初始化"的中间态。
     s->publish();
+    // D2：谱系从创建起恒非空（与身份快照同纪律），避免读侧空指针分支。
+    s->lineage_.store(std::make_shared<lineage::Lineage>(), std::memory_order_release);
     boost::asio::co_spawn(deps.io, s->run(), boost::asio::detached);
     return s;
 }
@@ -111,10 +113,20 @@ void Shard::after_apply(const Mutation& m) {
     applied_.fetch_add(1, std::memory_order_relaxed);
     publish();
     // D1：先发布再回调——会话 runtime 装配读身份快照时，新会话权限已可见。
-    // 只在 CreateSessionCmd 成功路径触发；身份分片 loop 内调用，不阻塞 API 线程。
-    if (const auto* c = std::get_if<CreateSessionCmd>(&m);
-        c != nullptr && session_applied_) {
-        session_applied_(c->session);
+    // 只在会话建立成功路径触发；身份分片 loop 内调用，不阻塞 API 线程。
+    if (const auto* c = std::get_if<CreateSessionCmd>(&m); c != nullptr) {
+        if (session_applied_) session_applied_(c->session);
+        // D2：新建会话默认登记为谱系根（canon 用自身 id 占位——M0 世界观是文本，
+        // P26 指针模型落地后由 canon 指针替换）。fork 节点由 ForkSessionCmd 登记。
+        if (const auto lin = lineage_.load(std::memory_order_acquire);
+            lin != nullptr && lin->node(c->session.id) == std::nullopt) {
+            auto next = std::make_shared<lineage::Lineage>(*lin);
+            if (next->register_root(c->session.id, c->session.id).has_value())
+                lineage_.store(std::move(next), std::memory_order_release);
+        }
+    } else if (const auto* f = std::get_if<ForkSessionCmd>(&m); f != nullptr) {
+        // fork 已经在 apply 内登记谱系；这里只装配新会话 runtime。
+        if (session_applied_) session_applied_(f->session);
     }
 }
 
@@ -137,6 +149,33 @@ Result<void> Shard::apply(const Mutation& m) {
                 return registry().shard_add_member(cmd.session, cmd.who, cmd.role);
             } else if constexpr (std::is_same_v<T, SetRoleCmd>) {
                 return registry().shard_set_role(cmd.session, cmd.who, cmd.role);
+            } else if constexpr (std::is_same_v<T, ForkSessionCmd>) {
+                // D2：谱系先校验（不写未来 / 深度 / 兄弟隔离），通过后才写权威表；
+                // 任一步失败都不发布任何新状态——不留孤儿分支。
+                auto next = std::make_shared<lineage::Lineage>(
+                    *lineage_.load(std::memory_order_acquire));
+                // API 已按会话的真实提交边界校验 offset；这里把水位带到父节点，
+                // 否则 lineage 的 committed 恒为 0，所有 fork 都会被"不写未来"拒。
+                // 只在 offset 更大时推进（单调），不引入第二个水位真相源。
+                if (const auto parent_node = next->node(cmd.parent);
+                    parent_node.has_value() && parent_node->committed_seq < cmd.offset_seq) {
+                    const auto ar = next->advance(cmd.parent, cmd.offset_seq);
+                    if (!ar) return unexpected(ar.error());
+                }
+                const auto fr = next->fork(cmd.parent, cmd.offset_seq, cmd.session.id,
+                                           std::nullopt, cmd.sandbox);
+                if (!fr) return unexpected(fr.error());
+                if (const auto cr = registry().shard_create_session(cmd.session); !cr)
+                    return unexpected(cr.error());
+                lineage_.store(std::move(next), std::memory_order_release);
+                return {};
+            } else if constexpr (std::is_same_v<T, DiscardBranchCmd>) {
+                auto next = std::make_shared<lineage::Lineage>(
+                    *lineage_.load(std::memory_order_acquire));
+                const auto dr = next->discard(cmd.branch);
+                if (!dr) return unexpected(dr.error());
+                lineage_.store(std::move(next), std::memory_order_release);
+                return {};
             }
         },
         m);

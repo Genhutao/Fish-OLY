@@ -430,7 +430,8 @@ M1 的边界是"只在挂驱动时折一次"——之后所有新对话都不入
 > **下一步优先级**（按"功能不存在 > 质量 > 启动加速"）：
 > ① 沙箱后端（External 工具才能真正可用，当前全部 fail-closed）；
 > ② 压缩轮级切分 + 真模型摘要（随 P3 LLM 批化）；
-> ③ `lineage` fork（REST + 父链重放，多分支会话的前置）；
+> ~~③ `lineage` fork（REST + 父链重放，多分支会话的前置）~~ **已完成（D2）**：
+> `POST /v1/sessions/{id}/fork` `/discard` + `GET /lineage`，父链历史只读继承；
 > ~~④ `skill` 目录 provider~~ **已完成（§5.17）**：`OLY_SKILLS_FILE` + StaticProvider 进 Skills 槽；
 > ⑤ R10 记忆册落盘（纯启动加速）；⑥ R5/R6/R7（条件触发）。
 
@@ -693,7 +694,7 @@ docs/16 §7 要求对这 9 个模块"逐项决定：接线或标 experimental"�
 | `relation` | **Wired** | 关系路召回：`View::recall` 第三路 + 写者线程重建倒排 |
 | `skill` | **Wired** | 目录 → 提示板 Skills 槽（`OLY_SKILLS_FILE` + StaticProvider，§5.17） |
 | `seam` | Experimental | 注册生命周期/撤销序：无热更入口 |
-| `lineage` | Experimental | fork/flatten：无 REST 入口与父链重放 |
+| `lineage` | **Wired** | D2 fork/discard/lineage REST + 父链只读重放投影（记忆召回过滤仍无消费者） |
 | `rpc` | Experimental | 跨节点通道：单节点部署 |
 | `schedule` | Experimental | 宿主级排程：缺 caller-driven 后台车道调用方 |
 | `artifact` | Experimental | 版本化制品：内置工具是纯函数，无热重载需求 |

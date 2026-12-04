@@ -97,7 +97,8 @@ add_executable(oly_tests
     golden/test_beat_backpressure.cpp
     golden/test_identity_snapshot_ready.cpp
     golden/test_identity_authority.cpp
-    golden/test_runtime_session_create.cpp)
+    golden/test_runtime_session_create.cpp
+    golden/test_lineage_fork_e2e.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core

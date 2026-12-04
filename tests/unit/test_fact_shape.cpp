@@ -110,6 +110,19 @@ TEST_CASE("B1 词表：multi 谓词不得取代，single/未登记沿用取代",
     CHECK(memory::predicate_spec("mentions")->temporal == memory::Temporality::Instant);
 }
 
+TEST_CASE("U4 词表不可被 canon 改写：叙事文本永不成为谓词表键", "[unit][memory][shape][u4]") {
+    // 裁决（docs/22 §2）：谓词表是代码常量，canon 只能引用既有谓词。
+    // 若将来有人把 canon 里的自然语言谓词注册进表，下面的断言会立刻红。
+    CHECK(memory::predicate_spec("喜欢") == nullptr);
+    CHECK(memory::predicate_spec("月下庭院，石上落桂叶。") == nullptr);
+    // 解析未登记谓词只产出只读投影，不向词表写入任何条目。
+    const auto canon_fact = memory::parse_fact_shape("小明|喜欢|爬山");
+    REQUIRE(canon_fact.parsed);
+    CHECK(memory::predicate_spec(canon_fact.predicate) == nullptr);
+    // 已知常量名仍可解析：防"为了拦 canon 把整张表清空"这种假通过。
+    CHECK(memory::predicate_spec("mentions") != nullptr);
+}
+
 TEST_CASE("B1 索引：只为 alive 建，as_of 与召回同源（V2/V5）", "[unit][memory][shape]") {
     memory::Store st;
     auto old_fact = fact("千鹤|located_at|东厢", 1);

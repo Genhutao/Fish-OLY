@@ -423,6 +423,10 @@ struct Server::Impl {
     std::deque<std::string> idem_order_;
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
+    // D2：尾窗由 api io0 的 record_on_api_ 写、任意 api io 线程的 GET /messages 读。
+    // 谱系读面拼接父会话尾窗后竞争窗口放大（实测 deque 并发 push 导致 SIGSEGV），
+    // 故派生层读写统一由本锁保护（不跨 await、不持锁做磁盘 IO）。
+    mutable std::mutex tail_mu_;
     std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
     // 撤回标记（docs/22 决策）：与 msg_tail_ 同一派生层，由提交事件流增量维护 +
     // 首读从日志重建。REST 消息对象带 recalled=true，客户端据此隐藏；原文仍在
@@ -522,23 +526,33 @@ struct Server::Impl {
         // 消息尾窗镜像（E2.2 派生缓存）+ 撤回标记（docs/22 决策）。
         // 两者同源于提交事件流：appended 建尾窗、recalled 记 target_seq；
         // REST 带 recalled=true，WS 已下发 target_seq，两条读路一致。
-        if (e.type == "message.recalled") {
-            codec::Decoder d(e.payload_bin);
-            const auto target = d.u64();
-            if (d.ok()) {
-                const auto key = domain::ulid_key(domain::SessionId::from_bytes(e.stream.id));
-                recalled_by_session_[key].insert(target);
+        if (e.type == "message.appended" || e.type == "message.recalled") {
+            const std::scoped_lock lk(tail_mu_);
+            const auto sid_e = domain::SessionId::from_bytes(e.stream.id);
+            // D2：fork 子会话的自有 seq 从 0 起；对外读面映射到父链位点之后。
+            // 只改读投影，事实流里的 seq 保持原值（单一真相源）。
+            uint64_t base = 0;
+            if (owner != nullptr) {
+                const auto lin = owner->identity_shard().lineage_snapshot();
+                if (const auto nd = lin->node(sid_e);
+                    nd.has_value() && nd->origin.parent != sid_e) {
+                    base = nd->origin.offset_seq;
+                }
             }
-        }
-        if (e.type == "message.appended") {
-            codec::Decoder d(e.payload_bin);
-            const auto actor = d.ulid();
-            const auto text = d.text();
-            if (d.ok()) {
-                auto& tail = msg_tail_[domain::ulid_key(domain::SessionId::from_bytes(e.stream.id))];
-                tail.push_back(domain::Msg{e.seq, domain::PrincipalId::from_bytes(actor),
-                                           std::move(text)});
-                while (tail.size() > kMsgTailCap) tail.pop_front();
+            if (e.type == "message.recalled") {
+                codec::Decoder d(e.payload_bin);
+                const auto target = d.u64();
+                if (d.ok()) recalled_by_session_[domain::ulid_key(sid_e)].insert(base + target);
+            } else {
+                codec::Decoder d(e.payload_bin);
+                const auto actor = d.ulid();
+                const auto text = d.text();
+                if (d.ok()) {
+                    auto& tail = msg_tail_[domain::ulid_key(sid_e)];
+                    tail.push_back(domain::Msg{base + e.seq, domain::PrincipalId::from_bytes(actor),
+                                               std::move(text)});
+                    while (tail.size() > kMsgTailCap) tail.pop_front();
+                }
             }
         }
     }
@@ -972,6 +986,106 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, bj::object{{"policy_revision", impl.owner->sandbox_gate().policy_revision()}});
     }
 
+    // ── D2 谱系面：fork / discard / 读面 ────────────────────────────
+    // fork = 新会话 + 父链只读继承；事件不复制（重放链由 lineage 段表达）。
+    if (seg.size() == 4 && seg[1] == "sessions" &&
+        (seg[3] == "fork" || seg[3] == "discard")) {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        // 谱系节点先判：fork 需要父会话运行时（读 canon/成员），但封存冲突
+        // 比"运行时还没装配"更根本——否则刚 discard 的分支会误报 404。
+        // discard 只动谱系节点，其 runtime 异步装配，不作存在性前置条件。
+        const auto lin = impl.identity().lineage_snapshot();
+        const auto node = lin->node(*sid);
+        if (node == std::nullopt)
+            return err_res(404, "not_found", "session not in lineage");
+        if (seg[3] == "fork") {
+            if (node->sealed) return err_res(409, "conflict", "parent sealed");
+            auto* h = impl.host();
+            if (h == nullptr || h->session(*sid) == nullptr)
+                return err_res(404, "not_found", "session not found");
+        }
+        const auto snap = impl.identity().snapshot();
+        const auto* acc = snap->session(*sid);
+        const auto d = acc != nullptr
+                           ? domain::check(*snap, *acc, domain::Action::DirectorControl, *actor)
+                           : domain::check(impl.owner->registry(),
+                                           domain::Action::DirectorControl, *sid, *actor);
+        if (!d.allow) return err_res(403, "forbidden", d.reason);
+        if (seg[3] == "discard") {
+            if (!impl.identity().post(identity::DiscardBranchCmd{*sid}))
+                return err_res(429, "rate_limited", "identity shard busy");
+            return json_res(202, bj::object{{"session_id", sid->str()},
+                                            {"state", "discard_accepted"}});
+        }
+
+        auto body = body_object(req);
+        if (!body) return err_res(400, "validation_failed", "json body required");
+        uint64_t offset = node->committed_seq;
+        if (body->contains("offset_seq") && (*body)["offset_seq"].is_number())
+            offset = static_cast<uint64_t>((*body)["offset_seq"].to_number<double>());
+        // 封存优先于位点校验：否则从 sealed 分支用继承前缀内的 offset 分叉
+        // 会先撞 400 位点错误，掩盖"分支已封存"这个更根本的冲突。
+        if (node->sealed)
+            return err_res(409, "conflict", "parent sealed");
+        if (node->origin.parent != *sid && offset <= node->origin.offset_seq)
+            return err_res(400, "validation_failed", "fork point inside inherited prefix");
+        if (node->depth >= lineage::kMaxDepth)
+            return err_res(400, "validation_failed", "lineage depth limit");
+
+        const auto* parent = impl.owner->registry().session(*sid);
+        if (parent == nullptr) return err_res(404, "not_found", "parent session gone");
+        // "不写未来"按真实提交边界（存储已落盘位点）判，而不是 lineage 节点水位。
+        uint64_t committed = parent->head_seq;
+        if (const auto ci = impl.committed_next_.find(domain::ulid_key(*sid));
+            ci != impl.committed_next_.end()) {
+            committed = ci->second;
+        }
+        if (offset > committed)
+            return err_res(400, "validation_failed", "fork point beyond committed watermark");
+        domain::Session child;
+        child.id = domain::SessionId::from_bytes(UlidFactory{}.next().bytes());
+        child.owner = *actor;
+        child.canon = parent->canon;
+        child.canon_lock = parent->canon_lock;
+        if (body->contains("canon") && (*body)["canon"].is_string())
+            child.canon = bj::value_to<std::string>((*body)["canon"]);
+        child.members = parent->members;             // 父链只读继承角色
+        for (auto& m : child.members) m.read_seq = 0;
+        const bool sandbox = body->contains("sandbox") && (*body)["sandbox"].is_bool() &&
+                             (*body)["sandbox"].as_bool();
+        if (!impl.identity().post(identity::ForkSessionCmd{*sid, offset, child, sandbox}))
+            return err_res(429, "rate_limited", "identity shard busy");
+        return json_res(202, bj::object{{"session_id", child.id.str()},
+                                        {"parent_id", sid->str()},
+                                        {"offset_seq", offset},
+                                        {"state", "accepted"}});
+    }
+
+    // GET /v1/sessions/{id}/lineage —— 谱系节点 + 重放链（只读投影）
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "lineage") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto lin = impl.identity().lineage_snapshot();
+        const auto node = lin->node(*sid);
+        if (node == std::nullopt) return err_res(404, "not_found", "session not in lineage");
+        bj::array chain;
+        for (const auto& sg : lin->replay_chain(*sid)) {
+            chain.emplace_back(bj::object{{"session_id", sg.session.str()},
+                                          {"from_seq", sg.from_seq},
+                                          {"to_seq", sg.to_seq}});
+        }
+        bj::object out{{"session_id", node->id.str()},
+                       {"parent_id", node->origin.parent.str()},
+                       {"offset_seq", node->origin.offset_seq},
+                       {"committed_seq", node->committed_seq},
+                       {"depth", node->depth},
+                       {"sandbox", node->sandbox},
+                       {"sealed", node->sealed},
+                       {"chain", std::move(chain)}};
+        return json_res(200, std::move(out));
+    }
+
     // POST /v1/sessions —— 运行期建会话（D1：API 校验 + 身份分片单写 + 回调装配）
     // API 线程绝不直写注册表：权威表冻结后只有身份分片通路合法（D0）。
     if (req.method() == http::verb::post && seg.size() == 2 && seg[1] == "sessions") {
@@ -1395,35 +1509,39 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             // 批次索引倒着走）代替从创世读到 kReplayLimit 的全链解码。
             // 记录预算耗尽（truncated）时回退到原全链路径：宁可慢一次，
             // 不能把"截断的尾窗"当成完整历史（读端无法区分）。
-            if (!impl.tail_rebuilt_.contains(tail_key)) {
+            // 冷启动尾读是磁盘 IO：必须在锁外做完，只有合并派生层时才持锁，
+            // 否则一次 replay 会卡住 api io0 的 record_on_api_ 写入。
+            bool need_rebuild = false;
+            {
+                const std::scoped_lock probe(impl.tail_mu_);
+                need_rebuild = !impl.tail_rebuilt_.contains(tail_key);
+            }
+            std::vector<events::EventEnvelope> hist_env;
+            bool hist_truncated = false;
+            if (need_rebuild) {
                 auto hist = impl.replay_tail(*sid, kMsgTailCap);
                 if (!hist) return err_res(500, "server_overloaded", hist.error().message);
-                std::vector<events::EventEnvelope> hist_env;
-                if (hist.value().truncated) {
+                hist_truncated = hist.value().truncated;
+                if (hist_truncated) {
                     auto full = impl.replay(*sid, 0, kReplayLimit);
                     if (!full) return err_res(500, "server_overloaded", full.error().message);
                     hist_env = std::move(full.value());
-                    auto& rec = impl.recalled_by_session_[tail_key];
-                    for (const auto& e : hist_env) {
-                        if (e.type != "message.recalled") continue;
-                        codec::Decoder d(e.payload_bin);
-                        const auto rec_seq = d.u64();
-                        if (d.ok()) rec.insert(rec_seq);
-                    }
                 } else {
                     hist_env = std::move(hist.value().events);
                 }
+            }
+            const std::scoped_lock tail_lock(impl.tail_mu_);
+            if (need_rebuild && !impl.tail_rebuilt_.contains(tail_key)) {
                 // 撤回标记与尾窗同批重建：老会话重启后 REST 也必须知道哪些消息被撤回。
                 // 尾读按时间倒着取，可能漏掉更早的 recalled（超出 kMsgTailCap 的窗口）；
                 // 这时与尾窗一样回退到全链，保证"REST 标记 == 整段事实流"。
-                if (!hist.value().truncated) {
-                    auto& rec = impl.recalled_by_session_[tail_key];
-                    for (const auto& e : hist_env) {
-                        if (e.type != "message.recalled") continue;
-                        codec::Decoder d(e.payload_bin);
-                        const auto rec_seq = d.u64();
-                        if (d.ok()) rec.insert(rec_seq);
-                    }
+                // 两条分支（尾读 / 全链）的 recalled 都来自同一 hist_env，合并一遍即可。
+                auto& rec = impl.recalled_by_session_[tail_key];
+                for (const auto& e : hist_env) {
+                    if (e.type != "message.recalled") continue;
+                    codec::Decoder d(e.payload_bin);
+                    const auto rec_seq = d.u64();
+                    if (d.ok()) rec.insert(rec_seq);
                 }
                 auto& tail = impl.msg_tail_[tail_key];
                 std::unordered_set<uint64_t> seen;
@@ -1440,6 +1558,38 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     merged.emplace_back(domain::Msg{e.seq,
                                                     domain::PrincipalId::from_bytes(hist_actor),
                                                     std::move(hist_text)});
+                }
+                // D2：fork 节点的父链前缀不复制事件——读面从 API 层已有的
+                // 内存尾窗拼接祖先段（零 IO、零段存储并发读），位点映射到链上。
+                // 兄弟支只取自己祖先链上的段，互不污染。
+                const auto lin = impl.identity().lineage_snapshot();
+                if (const auto nd = lin->node(*sid);
+                    nd.has_value() && nd->origin.parent != *sid) {
+                    for (const auto& sg : lin->replay_chain(*sid)) {
+                        if (sg.session == *sid) continue;   // 自有段已由 replay_tail 覆盖
+                        const auto pit = impl.msg_tail_.find(domain::ulid_key(sg.session));
+                        if (pit == impl.msg_tail_.end()) continue;
+                        const uint64_t base = sg.from_seq - 1;
+                        // 先快照：msg_tail_ 由 api io0 写、本请求可能在别的 io 线程，
+                        // 直接跨线程遍历 deque 会撞上并发 push 导致迭代器悬垂。
+                        const std::vector<domain::Msg> parent_msgs(
+                            pit->second.begin(), pit->second.end());
+                        for (const auto& pm : parent_msgs) {
+                            if (pm.seq < sg.from_seq || pm.seq > sg.to_seq) continue;
+                            merged.emplace_back(domain::Msg{base + pm.seq, pm.actor, pm.text});
+                        }
+                        const auto rit = impl.recalled_by_session_.find(
+                            domain::ulid_key(sg.session));
+                        if (rit != impl.recalled_by_session_.end()) {
+                            const std::vector<uint64_t> parent_recalled(
+                                rit->second.begin(), rit->second.end());
+                            auto& rec_set = impl.recalled_by_session_[tail_key];
+                            for (const auto rseq : parent_recalled) {
+                                if (rseq >= sg.from_seq && rseq <= sg.to_seq)
+                                    rec_set.insert(base + rseq);
+                            }
+                        }
+                    }
                 }
                 for (auto& m : tail) merged.push_back(std::move(m));
                 std::sort(merged.begin(), merged.end(),

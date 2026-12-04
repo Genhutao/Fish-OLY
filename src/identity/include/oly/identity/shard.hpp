@@ -7,6 +7,7 @@
 
 #include "oly/core/result.hpp"
 #include "oly/domain/domain.hpp"
+#include "oly/lineage/lineage.hpp"
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/channel.hpp>
@@ -49,9 +50,19 @@ struct SetRoleCmd {
     domain::PrincipalId who;
     domain::SessionRole role;
 };
+// D2：fork = 谱系节点 + 权威会话插入（同一 Mutation，单写者 loop 内原子完成）。
+struct ForkSessionCmd {
+    domain::SessionId parent;
+    uint64_t offset_seq = 0;
+    domain::Session session;          // 新会话（成员由父链继承，事件不复制）
+    bool sandbox = false;
+};
+struct DiscardBranchCmd {
+    domain::SessionId branch;
+};
 
 using Mutation = std::variant<AddPrincipalCmd, AddPersonaCmd, PublishCardCmd, CreateSessionCmd,
-                              AddMemberCmd, SetRoleCmd>;
+                              AddMemberCmd, SetRoleCmd, ForkSessionCmd, DiscardBranchCmd>;
 
 class Shard {
 public:
@@ -99,6 +110,11 @@ public:
         session_applied_ = std::move(hook);
     }
 
+    // D2：谱系只读投影。原子 shared_ptr，读侧无锁；写侧仅本分片 loop。
+    std::shared_ptr<const lineage::Lineage> lineage_snapshot() const noexcept {
+        return lineage_.load(std::memory_order_acquire);
+    }
+
     boost::asio::io_context& io() const noexcept { return io_; }
 
 private:
@@ -129,6 +145,8 @@ private:
     domain::DomainRegistry& registry() noexcept {
         return authority_ != nullptr ? *authority_ : owned_registry_;
     }
+    // D2：fork 的谱系登记与会话插入共用本 loop；COW 发布保证读者只看完整谱系。
+    std::atomic<std::shared_ptr<const lineage::Lineage>> lineage_{};
     const domain::DomainRegistry& registry() const noexcept {
         return authority_ != nullptr ? *authority_ : owned_registry_;
     }
