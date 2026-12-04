@@ -351,12 +351,6 @@ int main(const int argc, char** argv) {
         (void)s.registry().add_principal(a);
         (void)s.registry().add_persona(persona_pid, root_pid, domain::CardBody{"苍月千鹤", "锚", ""});
 
-        // 身份分片同镜像（快照路径权限源；drain_once 直驱，池未启动前完成）
-        (void)s.identity_shard().post(identity::AddPrincipalCmd{r});
-        (void)s.identity_shard().post(identity::AddPrincipalCmd{a});
-        (void)s.identity_shard().post(
-            identity::AddPersonaCmd{persona_pid, root_pid, domain::CardBody{"苍月千鹤", "锚", ""}});
-        s.identity_shard().drain_once();
     }
 
     auto& host = s.bootstrap_host();
@@ -389,6 +383,10 @@ int main(const int argc, char** argv) {
         sess.members.push_back(domain::Member{persona_pid, domain::SessionRole::Member, 0});
         (void)s.registry().create_session(sess);
     }
+    // D0：分片持有权威注册表引用，镜像灌入已移除（镜像 = 第二真相源）。
+    // 所有引导写入（主体/角色/会话）完成后发布一版快照——否则快照缺会话，
+    // 权限裁决又会退回注册表兜底。冻结由 Server::start() 在引导之后执行。
+    s.identity_shard().publish_now();
 
     // 有历史段 → 恢复（快照 + 补重放）；否则新建。二者只能选一个：对已有段再
     // create 会重复写 session.created，seq 与投影立刻错位。

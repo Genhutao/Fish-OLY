@@ -29,7 +29,7 @@ Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
 }
 
 Shard::Shard(const Deps deps, Channel&& ch)
-    : io_(deps.io), inbox_(std::move(ch)) {}
+    : io_(deps.io), inbox_(std::move(ch)), authority_(deps.authority) {}
 
 Shard::~Shard() {
     // 生命周期契约：io 停止（pool.stop()）先于分片析构；泵协程捕获 this，
@@ -115,19 +115,19 @@ Result<void> Shard::apply(const Mutation& m) {
         [this](const auto& cmd) -> Result<void> {
             using T = std::decay_t<decltype(cmd)>;
             if constexpr (std::is_same_v<T, AddPrincipalCmd>) {
-                return registry_.add_principal(cmd.principal);
+                return registry().shard_add_principal(cmd.principal);
             } else if constexpr (std::is_same_v<T, AddPersonaCmd>) {
-                return registry_.add_persona(cmd.id, cmd.owner, cmd.body);
+                return registry().shard_add_persona(cmd.id, cmd.owner, cmd.body);
             } else if constexpr (std::is_same_v<T, PublishCardCmd>) {
-                const auto r = registry_.publish_card(cmd.persona, cmd.body);
+                const auto r = registry().shard_publish_card(cmd.persona, cmd.body);
                 if (!r) return unexpected(r.error());
                 return {};
             } else if constexpr (std::is_same_v<T, CreateSessionCmd>) {
-                return registry_.create_session(cmd.session);
+                return registry().shard_create_session(cmd.session);
             } else if constexpr (std::is_same_v<T, AddMemberCmd>) {
-                return registry_.add_member(cmd.session, cmd.who, cmd.role);
+                return registry().shard_add_member(cmd.session, cmd.who, cmd.role);
             } else if constexpr (std::is_same_v<T, SetRoleCmd>) {
-                return registry_.set_role(cmd.session, cmd.who, cmd.role);
+                return registry().shard_set_role(cmd.session, cmd.who, cmd.role);
             }
         },
         m);
@@ -139,7 +139,7 @@ Result<void> Shard::apply(const Mutation& m) {
 
 void Shard::publish() {
     const auto v = version_.load(std::memory_order_relaxed) + 1;
-    auto snap = std::make_shared<const domain::IdentitySnapshot>(registry_.identity_snapshot(v));
+    auto snap = std::make_shared<const domain::IdentitySnapshot>(registry().identity_snapshot(v));
     OLY_LOG_DEBUG(identity, "identity publish ver={} principals={} personas={}", v,
                   snap->principals.size(), snap->personas.size());
     snapshot_.store(std::move(snap), std::memory_order_release);

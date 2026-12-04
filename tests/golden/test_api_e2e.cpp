@@ -158,11 +158,7 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
                     .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
                     .has_value());
 
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
-        REQUIRE(s.identity_shard().post(
-            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -495,8 +491,7 @@ TEST_CASE("F1：>255 帧历史流订阅不断连", "[golden][api][f1]") {
         domain::Principal r;
         r.id = r.owner = root;
         REQUIRE(s.registry().add_principal(r).has_value());
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -627,9 +622,7 @@ TEST_CASE("E3.5 扇出：按流索引投递（订阅隔离 + 退订生效）", "
         REQUIRE(s.registry()
                     .add_persona(mate, root, domain::CardBody{"苍月千鹤", "锚", ""})
                     .has_value());
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{m}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto s1 = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -746,10 +739,7 @@ TEST_CASE("P18/P29：契约分层 + 入口段序 + 零激活拒绝", "[golden][a
         domain::Principal p;
         p.id = peer;
         REQUIRE(s.registry().add_principal(p).has_value());
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{p}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -892,11 +882,7 @@ TEST_CASE("R9：老会话重启后 REST 尾窗含历史消息", "[golden][api][r
         REQUIRE(s.registry()
                     .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
                     .has_value());
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
-        REQUIRE(s.identity_shard().post(
-            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
         domain::Session sess;
         sess.id = sid;
         sess.owner = root;
@@ -1001,11 +987,7 @@ TEST_CASE("API e2e：记忆审阅 restore 闭环（state 三态可观测）", "[
         REQUIRE(s.registry()
                     .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
                     .has_value());
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{a}));
-        REQUIRE(s.identity_shard().post(
-            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -1112,8 +1094,7 @@ TEST_CASE("API e2e：配额水位读面（C1）——读面必须反映真实配
         domain::Principal r;
         r.id = r.owner = root;
         REQUIRE(s.registry().add_principal(r).has_value());
-        REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{r}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     s.auth().register_token("tok-root", root);
     const auto port = s.start();
@@ -1205,12 +1186,7 @@ TEST_CASE("API e2e：命令解释读面（C2）——鉴权/参数/未命中三�
         domain::Principal x;
         x.id = x.owner = stranger;   // 非会话成员
         REQUIRE(s.registry().add_principal(x).has_value());
-        for (const auto& p : {r, a, x}) {
-            REQUIRE(s.identity_shard().post(oly::identity::AddPrincipalCmd{p}));
-        }
-        REQUIRE(s.identity_shard().post(
-            oly::identity::AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", ""}}));
-        s.identity_shard().drain_once();
+        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());

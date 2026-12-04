@@ -424,6 +424,10 @@ struct Server::Impl {
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
     std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
+    // 撤回标记（docs/22 决策）：与 msg_tail_ 同一派生层，由提交事件流增量维护 +
+    // 首读从日志重建。REST 消息对象带 recalled=true，客户端据此隐藏；原文仍在
+    // 段存储中，审计可查（永远不物理删除）。api 线独占，无锁。
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> recalled_by_session_;
     // 已提交游标（**下一个** seq）：只在 on_commit 之后推进（sink → record_on_api_），
     // 供外部读取"持久化到哪"。区别于 registry.Session::head_seq（投影值，
     // emit_fact 即前进，先于落盘）——REST 暴露两者，客户端要"看到了就一定能重放"
@@ -515,8 +519,17 @@ struct Server::Impl {
             if (e.seq + 1 > c) c = e.seq + 1;
         }
 
-        // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended。撤回经 WS 帧 target_seq
-        // 下发由客户端隐藏；REST 历史端点是否需要 recalled 标记见 docs/22 的决策项）
+        // 消息尾窗镜像（E2.2 派生缓存）+ 撤回标记（docs/22 决策）。
+        // 两者同源于提交事件流：appended 建尾窗、recalled 记 target_seq；
+        // REST 带 recalled=true，WS 已下发 target_seq，两条读路一致。
+        if (e.type == "message.recalled") {
+            codec::Decoder d(e.payload_bin);
+            const auto target = d.u64();
+            if (d.ok()) {
+                const auto key = domain::ulid_key(domain::SessionId::from_bytes(e.stream.id));
+                recalled_by_session_[key].insert(target);
+            }
+        }
         if (e.type == "message.appended") {
             codec::Decoder d(e.payload_bin);
             const auto actor = d.ulid();
@@ -1324,8 +1337,27 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     auto full = impl.replay(*sid, 0, kReplayLimit);
                     if (!full) return err_res(500, "server_overloaded", full.error().message);
                     hist_env = std::move(full.value());
+                    auto& rec = impl.recalled_by_session_[tail_key];
+                    for (const auto& e : hist_env) {
+                        if (e.type != "message.recalled") continue;
+                        codec::Decoder d(e.payload_bin);
+                        const auto rec_seq = d.u64();
+                        if (d.ok()) rec.insert(rec_seq);
+                    }
                 } else {
                     hist_env = std::move(hist.value().events);
+                }
+                // 撤回标记与尾窗同批重建：老会话重启后 REST 也必须知道哪些消息被撤回。
+                // 尾读按时间倒着取，可能漏掉更早的 recalled（超出 kMsgTailCap 的窗口）；
+                // 这时与尾窗一样回退到全链，保证"REST 标记 == 整段事实流"。
+                if (!hist.value().truncated) {
+                    auto& rec = impl.recalled_by_session_[tail_key];
+                    for (const auto& e : hist_env) {
+                        if (e.type != "message.recalled") continue;
+                        codec::Decoder d(e.payload_bin);
+                        const auto rec_seq = d.u64();
+                        if (d.ok()) rec.insert(rec_seq);
+                    }
                 }
                 auto& tail = impl.msg_tail_[tail_key];
                 std::unordered_set<uint64_t> seen;
@@ -1359,12 +1391,29 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     bj::object m{{"seq", rit->seq},
                                  {"actor", id_str(rit->actor.bytes())},
                                  {"text", rit->text}};
+                    const auto rec = impl.recalled_by_session_.find(tail_key);
+                    if (rec != impl.recalled_by_session_.end() &&
+                        rec->second.contains(rit->seq)) {
+                        m["recalled"] = true;   // 原文保留在段存储，客户端隐藏即可
+                    }
                     msgs.emplace_back(std::move(m));
                     if (msgs.size() >= limit) break;
                 }
             } else {
                 const auto replay = impl.replay(*sid, 0, kReplayLimit);
                 if (!replay) return err_res(500, "server_overloaded", replay.error().message);
+                // 与尾窗同语义：无尾窗缓存时从本次 replay 直接收撤回标记。
+                const auto rec = impl.recalled_by_session_.find(tail_key);
+                auto is_recalled = [&](uint64_t seq) {
+                    if (rec != impl.recalled_by_session_.end() && rec->second.contains(seq))
+                        return true;
+                    for (const auto& e : replay.value()) {
+                        if (e.type != "message.recalled") continue;
+                        codec::Decoder d(e.payload_bin);
+                        if (d.u64() == seq) return true;
+                    }
+                    return false;
+                };
                 for (const auto& e : replay.value()) {
                     if (e.type != "message.appended" || e.seq >= before) continue;
                     codec::Decoder d(e.payload_bin);
@@ -1374,6 +1423,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     bj::object m{{"seq", e.seq},
                                  {"actor", id_str(actor_b)},
                                  {"text", text}};
+                    if (is_recalled(e.seq)) m["recalled"] = true;
                     msgs.emplace_back(std::move(m));
                     if (msgs.size() > limit) msgs.erase(msgs.begin());   // 取末尾 limit 条
                 }
@@ -1436,8 +1486,61 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             if (!host->post(*sid, std::move(c), true)) {
                 return err_res(429, "rate_limited", "session inbox full");
             }
-            bj::object out{{"command_id", id_str(cid.bytes())}};
+            bj::object out{{"command_id", id_str(cid.bytes())},
+                           {"state", "accepted"}};
             return json_res(202, std::move(out));
+        }
+
+        // POST /v1/sessions/{id}/director —— 导演命令统一入口（docs/22 决策）。
+        // 权限不在 API 线程裁决：命令 post 到会话 loop 后，SessionRuntime 的
+        // `judge()` 按 CmdAction 走 DirectorControl/RecallMessage/Rollback 等动作，
+        // 拒绝落成 cmd.denied 事实（可审计）。API 只做 schema 校验与幂等登记。
+        if (req.method() == http::verb::post && seg.size() == 4 && seg[3] == "director") {
+            auto body = body_object(req);
+            if (!body || !body->contains("op")) {
+                return err_res(400, "validation_failed", "op required");
+            }
+            const auto op = bj::value_to<std::string>((*body)["op"]);
+            session::Command c;
+            c.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
+            c.actor = *actor;
+            if (op == "pause") {
+                c.action = session::CmdAction::DirectorPause;
+                c.text = body->contains("mode")
+                             ? bj::value_to<std::string>((*body)["mode"]) : "autonomy";
+                if (c.text != "autonomy" && c.text != "full")
+                    return err_res(400, "validation_failed", "mode must be autonomy|full");
+            } else if (op == "resume") {
+                c.action = session::CmdAction::DirectorResume;
+            } else if (op == "step") {
+                if (!body->contains("n")) return err_res(400, "validation_failed", "n required");
+                const auto n = bj::value_to<std::uint64_t>((*body)["n"]);
+                if (n == 0 || n > 64) return err_res(400, "validation_failed", "n out of range");
+                c.action = session::CmdAction::DirectorStep;
+                c.read_seq = n;
+            } else if (op == "inject") {
+                if (!body->contains("text")) return err_res(400, "validation_failed", "text required");
+                c.action = session::CmdAction::DirectorInject;
+                c.text = bj::value_to<std::string>((*body)["text"]);
+                c.director_kind = body->contains("kind")
+                                      ? bj::value_to<std::string>((*body)["kind"]) : "narration";
+                if (c.director_kind != "narration" && c.director_kind != "ambient")
+                    return err_res(400, "validation_failed", "kind must be narration|ambient");
+            } else if (op == "rollback") {
+                if (!body->contains("to_seq")) return err_res(400, "validation_failed", "to_seq required");
+                c.action = session::CmdAction::DirectorRollback;
+                c.read_seq = bj::value_to<std::uint64_t>((*body)["to_seq"]);
+            } else if (op == "recall") {
+                if (!body->contains("seq")) return err_res(400, "validation_failed", "seq required");
+                c.action = session::CmdAction::RecallMessage;
+                c.read_seq = bj::value_to<std::uint64_t>((*body)["seq"]);
+            } else {
+                return err_res(400, "validation_failed", "unknown director op");
+            }
+            auto* dir_host = impl.host();
+            if (dir_host == nullptr || !dir_host->post(*sid, std::move(c)))
+                return err_res(429, "rate_limited", "session queue full");
+            return json_res(202, bj::object{{"state", "accepted"}});
         }
     }
 
@@ -1820,7 +1923,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     wopt.lane.group_max = cfg.writer_group_max;
     s->writer_lane_ = std::make_unique<exec::WriterPool>(wopt);
 
-    auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096});
+    // D0：分片直接持有 Server 的权威注册表——"两份表"从结构上消失。
+    // 成员声明序：registry_ 在 identity_ 之前，析构逆序保证引用有效。
+    auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096, &s->registry_});
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();

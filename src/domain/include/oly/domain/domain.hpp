@@ -148,10 +148,29 @@ public:
     void freeze_identity() noexcept { identity_frozen_ = true; }
     bool identity_frozen() const noexcept { return identity_frozen_; }
 
+    // D0（docs/22）：分片写通路。冻结只禁止**绕过分片**的直写；
+    // 经分片的变更是运行期唯一合法写入口，不受 frozen 影响。
+    // 语义校验（重复/不存在/成员数）与直写完全一致——只是少了"引导期"门禁。
+    // 调用方只有 identity::Shard；不得在 API/会话 loop 直接调用。
+    Result<void> shard_add_principal(Principal p);
+    Result<void> shard_add_persona(PrincipalId id, PrincipalId owner, CardBody body);
+    Result<uint64_t> shard_publish_card(PrincipalId persona, CardBody body);
+    Result<void> shard_create_session(Session s);
+    Result<void> shard_add_member(SessionId sid, PrincipalId who, SessionRole role);
+    Result<void> shard_set_role(SessionId sid, PrincipalId who, SessionRole role);
+
     std::size_t principal_count() const noexcept { return principals_.size(); }
     std::size_t session_count() const noexcept { return sessions_.size(); }
 
 private:
+    // 直写与分片写共用的语义实现（不含 frozen 检查，见 shard_* 入口）。
+    Result<void> add_principal_impl(Principal p);
+    Result<void> add_persona_impl(PrincipalId id, PrincipalId owner, CardBody body);
+    Result<uint64_t> publish_card_impl(PrincipalId persona, CardBody body);
+    Result<void> create_session_impl(Session s);
+    Result<void> add_member_impl(SessionId sid, PrincipalId who, SessionRole role);
+    Result<void> set_role_impl(SessionId sid, PrincipalId who, SessionRole role);
+
     std::unordered_map<uint64_t, Principal> principals_;   // ULID 前 8 字节作键
     std::unordered_map<uint64_t, Persona> personas_;
     std::unordered_map<uint64_t, Session> sessions_;

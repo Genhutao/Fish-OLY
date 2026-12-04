@@ -57,6 +57,9 @@ public:
     struct Deps {
         boost::asio::io_context& io;
         std::size_t channel_capacity = 4096;   // 有界：满即拒（01 §4 背压点）
+        // D0（docs/22 决策）：权威表由 Server 持有，分片只持引用。
+        // 空 = 兼容形态（单测直连）；生产必须注入，否则仍是双源。
+        domain::DomainRegistry* authority = nullptr;
     };
 
     // 在 deps.io 上 co_spawn 泵协程（须在 io 运行前入队或由其他线程触发均可）。
@@ -82,6 +85,10 @@ public:
     // 泵（供测试直驱；生产由 co_spawn 驱动）：清空通道内全部待处理变更并发布
     void drain_once();
 
+    // D0：引导期写入权威表后主动发布一版快照（原镜像灌入被移除）。
+    // 仅应在 Server::start() 冻结之前调用；分片自己 apply 时会自动 publish。
+    void publish_now() { publish(); }
+
     boost::asio::io_context& io() const noexcept { return io_; }
 
 private:
@@ -103,7 +110,16 @@ private:
     // 表现为 applied() 长时间落后（偶发 `applied==1` 而非 2）。
     // 解法 = 只把**通道状态转移**（登记/投递）互斥起来，绝不跨 co_await 持锁。
     mutable std::mutex ch_mu_;
-    domain::DomainRegistry registry_;
+    // D0：权威表引用优先；空时退回自有副本（测试直连形态）。
+    // 引用不是所有权——Server 的 registry_ 生命期覆盖本分片（成员声明序保证）。
+    domain::DomainRegistry* authority_;
+    domain::DomainRegistry owned_registry_;
+    domain::DomainRegistry& registry() noexcept {
+        return authority_ != nullptr ? *authority_ : owned_registry_;
+    }
+    const domain::DomainRegistry& registry() const noexcept {
+        return authority_ != nullptr ? *authority_ : owned_registry_;
+    }
     std::atomic<std::shared_ptr<const domain::IdentitySnapshot>> snapshot_{};   // 空初版
     std::atomic<uint64_t> version_{0};
     std::atomic<uint64_t> applied_{0};
