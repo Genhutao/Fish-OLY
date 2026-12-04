@@ -162,6 +162,7 @@ func TestPairSessionMemoryTwoSides(t *testing.T) {
 	}
 	u.St.Sessions[sess.ID] = sess
 	u.closeSession(sess, false)
+	u.FlushPending() // 收尾记忆先进暂存，提交后才进槽表
 
 	gm := u.MemOf(g).Stats()
 	hm := u.MemOf(h).Stats()
@@ -270,6 +271,7 @@ func TestVisitNotMetWritesNote(t *testing.T) {
 	u := newTestWorld(t)
 	// 造一个必然失败的 visit：target 的计划不存在（用不存在的 pid）
 	u.noteNotMet("p-chizuru", "p-el", 1)
+	u.FlushPending() // 访客记忆先进暂存，提交后才进槽表
 	found := false
 	for _, ev := range u.Log.Events(0) {
 		if ev.Type == "message.created" && ev.Actor == "system" {

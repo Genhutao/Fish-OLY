@@ -63,6 +63,7 @@ type StatsView struct {
 	Dups      int               `json:"dups"`
 	Merges    int               `json:"merges"`
 	Appends   int               `json:"appends"`
+	Pending   int               `json:"pending"` // 暂存库未提交条数（备份时才进 VSA）
 	SlotsList []memory.SlotView `json:"slotsList,omitempty"`
 }
 
@@ -75,13 +76,14 @@ func (u *UserWorld) View() UserView {
 
 func (u *UserWorld) viewLocked() UserView {
 	day, m := u.Day(), u.TickOfDay()
+	limit := u.dayBudget(day)
 	v := UserView{
 		ID: u.ID, Tick: u.St.Tick, Day: day, TickOfDay: m,
 		Clock: Clock(m), Events: u.Log.Count(), Dormant: u.St.Dormant,
 		DMs:    map[string][]Message{},
 		Memory: map[string]StatsView{},
 		Cards:  []Card{},
-		Budget: BudgetView{Used: u.St.Budget, Limit: dailyBudget, Left: dailyBudget - u.St.Budget, Over: u.St.Budget >= dailyBudget},
+		Budget: BudgetView{Used: u.St.Budget, Limit: limit, Left: limit - u.St.Budget, Over: u.St.Budget >= limit},
 		Log:    u.Log.Events(24),
 	}
 	if u.Gen != nil {
@@ -169,6 +171,7 @@ func (u *UserWorld) statsOf(pid string) StatsView {
 	return StatsView{
 		Slots: st.Slots, Members: st.Members, Active: st.Active, Forgotten: st.Forgotten,
 		Writes: st.Writes, Dups: st.Dups, Merges: st.Merges, Appends: st.Appends,
+		Pending: u.PendingCountOf(pid),
 		SlotsList: mem.Slots(),
 	}
 }
@@ -188,9 +191,11 @@ func TotalConsolidate(reps []memory.ConsolidateReport) memory.ConsolidateReport 
 }
 
 // SearchMemory 检索某角色的记忆（只在该角色库内，C7）。
-// 召回带两级标签过滤：先匹配创建用户，再匹配角色。
+// 召回带两级标签过滤：先匹配创建用户，再匹配角色；已提交 VSA + 暂存条目合并。
 func (u *UserWorld) SearchMemory(pid, q string, k int) []memory.Hit {
-	return u.MemOf(pid).Search(q, memory.Scope{User: u.ID, Role: pid}, k, u.Day()+1)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.searchMemoryFor(pid, q, k)
 }
 
 // SlotsOf 返回某角色的槽视图（给 UI 撤回/恢复）。

@@ -24,9 +24,8 @@ func (u *UserWorld) DMChat(ctx context.Context, personaID, text string) ChatResu
 	u.append(Event{Type: "message.created", Room: roomID, Actor: "user", Text: text,
 		Data: map[string]any{"id": newMsgID(u, roomID), "name": "我"}})
 
-	mem := u.MemOf(personaID)
-	// 两级召回：先限定创建用户，再限定到该角色自己的记忆（C7）。
-	hits := mem.Search(text, memory.Scope{User: u.ID, Role: personaID}, 3, u.Day()+1)
+	// 两级召回（user→role）合并版：已提交 VSA + 暂存条目一起打分。
+	hits := u.searchMemoryFor(personaID, text, 3)
 	room := &Room{ID: roomID, Name: "对话 · " + p.Name, Topic: ""}
 	system, memBlock := Assemble(*p, room, hits, 120)
 
@@ -46,18 +45,11 @@ func (u *UserWorld) DMChat(ctx context.Context, personaID, text string) ChatResu
 
 	action := ""
 	if layer, imp, ok := shouldRemember(text); ok {
-		r := mem.WriteDetailed(memory.Scope{User: u.ID, Role: personaID}, layer, text, u.Day()+1, imp, []string{"chat"})
-		if r.Action != "dup" {
-			u.append(Event{Type: "memory.remember", Data: map[string]any{
-				"personaId": personaID, "slotId": r.SlotID, "memberId": r.MemberID,
-				"layer": layer, "text": text, "day": u.Day() + 1, "imp": imp,
-				"w": r.W, "refs": []string{"chat"}, "action": r.Action,
-				"user": u.ID, "role": personaID,
-			}})
-			action = r.Action
-		}
+		// 进暂存库，备份时才提交进 VSA 并落 memory.remember 事件。
+		// 具体动作（new/merge/append）要等提交时才知道，这里只报 pending。
+		u.addPending(personaID, layer, text, u.Day()+1, imp, []string{"chat"})
+		action = "pending"
 	}
-	u.SaveMemory(personaID)
 	return ChatResult{Reply: reply, Mock: mock, Hits: hits, MemBlock: memBlock, Remember: action}
 }
 
@@ -134,8 +126,7 @@ func (u *UserWorld) SceneChat(ctx context.Context, sceneID, text string) ChatRes
 		if p == nil {
 			continue
 		}
-		mem := u.MemOf(c.id)
-		hits := mem.Search(text, memory.Scope{User: u.ID, Role: c.id}, 2, u.Day()+1)
+		hits := u.searchMemoryFor(c.id, text, 2)
 		system, memBlock := Assemble(*p, sc, hits, 80)
 		out, mock, err := u.Gen.Reply(ctx, GenerateRequest{
 			Persona: *p, Room: sc, System: system, MemBlock: memBlock,

@@ -235,7 +235,8 @@ func (u *UserWorld) AdoptCard(cardID, sceneID string, greetingIdx int) (string, 
 		if len(en.Keys) > 0 {
 			text = strings.Join(en.Keys, "、") + "：" + en.Content
 		}
-		u.rememberFor(pid, "F", text, u.Day()+1, 3.5, []string{"card:" + c.ID})
+		// 世界书是既定事实，直写 VSA（收养后必须立刻可召回，不进暂存）。
+		u.rememberForNow(pid, "F", text, u.Day()+1, 3.5, []string{"card:" + c.ID})
 	}
 	return pid, nil
 }

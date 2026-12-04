@@ -28,15 +28,45 @@ cd client && pnpm dev
 ## 多用户模型（v0.3 落地版）
 
 - **User → World**：一个用户一个世界。数据在 `data/<uid>/`：`events.jsonl`（唯一真相）+
-  `memory-<persona>.json`（缓存，可删，靠事件重放重建）。
+  `memory-<persona>.json`（缓存，可删，靠事件重放重建）+ `memory-pending.jsonl`（记忆暂存库，
+  备份时才提交进 VSA）。server 级设置在 `data/server.json`。
 - **日计划**：每角色每天 6-10 段 intent（种子 = H(user, persona, day)，可重放），
   一天 1440 tick，tick 0 对应本地 04:00。
 - **计划期交集**：串门在计划阶段对表（±60 tick 微调，重叠 ≥20 才成立）；
   成立 → pair 会话；不成 → 留信 + 访客写「没见到」。
 - **在场（C1）**：自由时间窗切块认领，一个角色任一 tick 只属于一个会话（有单测）。
-- **执行**：每用户一个调度协程，10 秒对齐一次应到 tick；solo 只漂状态（模板），
-  pair 每 5 tick 按 attention 决定谁开口；会话结束两端各写 K/E 记忆 + 关系边 ±0.25。
-- **预算（C5）**：每用户每天 40 次自主模型调用，超了自动降级模板（degraded），不阻塞世界。
+- **执行（后台时间自动刷新）**：每用户一个调度协程，每秒醒来按设置间隔把世界时间对齐到
+  现实时间（默认 10s 一次）；间隔、单次推进上限（等效限速）、开关都在 server 设置里改，
+  改完即时生效。solo 只漂状态（模板），pair 每 5 tick 按 attention 决定谁开口；
+  会话结束两端各写 K/E 记忆 + 关系边 ±0.25。
+- **预算（C5）**：每日事件（自主模型调用）上限由 server 设置给出（默认 40），当天实际
+  上限按 uid+日期 种子随机落在 [1/4 上限, 上限]——每天繁忙度不同，同一天重放/重启一致；
+  超预算自动降级模板（degraded），不阻塞世界。
+- **快进（C8）**：断档 ≤3 天按模板补会话（backfilled）；>3 天写 `world.dormant`，
+  只补日程与位置，不补内容（dormant 判定不受推进限幅影响）。
+- **记忆边界（C7）**：记忆按 persona 分库，跨角色/跨用户互不可见。
+
+## 记忆暂存与备份回滚
+
+情景/对话类记忆**不直接写 VSA**，先写暂存库（内存队列 + `memory-pending.jsonl`）；
+召回时暂存条目与已提交记忆一起打分（Hit 带 `pending:true`），所以不因暂存而滞后。
+种子记忆、卡库世界书、撤回/巩固仍直写（既定事实与管理动作）。
+
+**备份 = 记忆提交点**：每次备份先把暂存逐条提交进 VSA 并落 `memory.remember` 事件
+（dup 幂等兜底），再快照数据目录到 `data/.backups/<时间戳>/<uid>/`（暂存文件不进快照）。
+恢复备份 = 该用户的 VSA 与世界时间拨回备份点（原目录挪 `data/.trash/` 可捞回），
+**未提交的暂存保留**。默认每 6 小时一轮、保留 7 轮，间隔/轮数/开关在 server 设置改。
+
+## server 设置（data/server.json）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `autoRefresh.enabled/intervalSec/maxTicks` | true / 10 / 0 | 后台时间自动刷新；maxTicks=单次推进限幅，0=不限 |
+| `backup.enabled/hours/keep` | true / 6 / 7 | 定时备份节奏与保留轮数 |
+| `dailyEventCap` | 40 | 每日事件上限（当天实际值按种子取 [1/4 上限, 上限]） |
+
+管理台「设置」页或 `PUT /api/admin/settings` 修改，落盘 + 即时生效（不重启）。
+启动旗标 `-auto-tick=false` 只作为首次默认值。
 - **快进（C8）**：断档 ≤3 天按模板补会话（backfilled）；>3 天写 `world.dormant`，
   只补日程与位置，不补内容。
 - **记忆边界（C7）**：记忆按 persona 分库，跨角色/跨用户互不可见。
@@ -67,6 +97,52 @@ cd client && pnpm dev
 | POST | `/api/v1/users/{uid}/cards/{cid}/adopt` | 收养成角色 `{sceneId?, greetingIndex?}` |
 | POST | `/api/v1/users/{uid}/cards/{cid}/sync` | 把卡的当前设定重新快照进已收养角色 |
 | GET | `/api/v1/health` | 服务状态 |
+
+## 管理台（web/admin）
+
+服务端专用控制台，内嵌二进制（无 client/dist 时 `/` 直接落到 `/admin/`）。
+极简扁平风：1px 边框两档灰阶一个强调色，动效只有 hover 变色；浅/深主题可切。
+八个模块（设置/备份页不自动轮询，其余按各自节奏轮询，页面隐藏时暂停）：
+
+| 页面 | 内容 |
+|---|---|
+| 总览 | 规模卡片（用户/角色/记忆成员含暂存/消息/事件）、宿主与进程健康条、全用户世界表（记忆列带撤回/暂存徽标）、跨用户最近事件流 |
+| 用户管理 | 建用户、删用户（目录搬 `data/.trash/` 可捞回，default 不可删）、详情抽屉、手动推进 |
+| 角色管理 | 在世角色（直建/直改设定层，`persona.updated` 只动设定不动运行态）+ 人设卡库（新建/编辑/导入预览/导出 oly·ST·PNG/收养/同步/删除） |
+| 记忆管理 | 全局槽浏览（成员级撤回/恢复、暂存计数徽标）、跨用户语义检索、一键巩固 |
+| 数据统计 | 事件类型直方图（按 events.jsonl 精确计数，带 mtime 缓存）、消息/日、会话状态、预算、Top 角色 |
+| 系统状态 | 进程（堆/GC/goroutine/RSS/rusage）、宿主（CPU/内存/swap/负载）、磁盘、各用户数据占用、模型接入、运行参数摘要（server.json 只读回显）、CPU/内存历史 |
+| 备份 | 备份列表（用户/大小）、立即备份、按用户恢复（确认弹窗）、删除 |
+| 设置 | 后台自动刷新（开关/间隔/单次限幅）、备份节奏（间隔/保留轮数）、每日事件上限 |
+
+管理面 API（无鉴权，只该跑在可信网络/本机）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/admin/overview` | 总览：服务器摘要 + 用户行 + 最近事件 |
+| GET | `/api/admin/system` | 进程 / 宿主 / 磁盘 / 数据目录占用 |
+| GET | `/api/admin/stats` | 全局统计（事件直方图走文件扫描缓存） |
+| GET | `/api/admin/users/{uid}` | 用户详情（世界快照 + 数据占用） |
+| DELETE | `/api/admin/users/{uid}` | 删用户（数据搬进 `data/.trash/`） |
+| GET | `/api/admin/personas` | 跨用户角色清单 |
+| POST | `/api/admin/users/{uid}/personas` | 直建角色（`persona.created` 事件） |
+| PATCH | `/api/admin/users/{uid}/personas/{pid}` | 改角色设定层（`persona.updated` 事件，空字段保持原值） |
+| GET | `/api/admin/memory/slots?uid=&personaId=` | 全局记忆浏览（槽 + 成员，不含向量） |
+| GET | `/api/admin/memory/search?uid=&q=&k=` | 全局检索（uid 缺省 = 所有用户） |
+| POST | `/api/admin/memory/forget` | 撤回 `{uid, memberId}` |
+| POST | `/api/admin/memory/revive` | 恢复 `{uid, memberId}` |
+| POST | `/api/admin/memory/consolidate` | 巩固 `{uid}`（uid=all 跑全部用户） |
+| GET | `/api/admin/settings` | server 设置（server.json 视图） |
+| PUT | `/api/admin/settings` | 改设置（校验 + 落盘 + 即时生效） |
+| GET | `/api/admin/backups` | 备份列表 + 当前备份配置 |
+| POST | `/api/admin/backups` | 手动备份（先提交暂存记忆再快照） |
+| POST | `/api/admin/backups/{id}/restore` | `{uid}` 回滚该用户到备份点 |
+| DELETE | `/api/admin/backups/{id}` | 删一轮备份 |
+
+宿主资源采集（`systeminfo.go`）纯标准库：Linux 读 `/proc`；新版 macOS 把
+`kern.cp_time` 等内核计数器藏掉了、stdlib `syscall` 对整型键只回原始字节，
+所以 darwin 用少量 CLI 采样（`vm_stat` / `ps` / `sysctl -n`，2 秒缓存），
+全机 CPU% 是近似值。Linux 侧全部精确。
 
 ## 人设卡（Card）
 
@@ -128,7 +204,8 @@ n=95  recall@5=0.747  mrr=0.585  silence=25 clean=0.76  T1=0.70 T2=0.85 T3=0.64
   `OLY_ENDPOINT / OLY_MODEL / OLY_API_KEY` 可覆盖）。
 - **场景容量**只在计划期检查；执行期用户加入还没有挤位逻辑。
 - **漫游文案**：solo 会话的台词仍是模板。
-- **人设卡前端**：卡的 CRUD/导入导出/收养 API 都在，client/ 还没有卡片管理界面。
+- **client/ 的卡片管理界面**：管理台（web/admin）已有完整的卡 CRUD/导入导出/收养；
+  正式客户端 client/ 还没有（纯 UI 活，API 形状已定死）。
 - **酒馆 PNG 双 chunk**：导出只写 `chara`（V2）；酒馆官方会同时写 `ccv3`，
   需要时在 `wrapCardPNG` 里加一段即可。
 - **V3 特有字段落库**：assets / creator_notes_multilingual / nickname 等导入时

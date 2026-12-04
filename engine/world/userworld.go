@@ -3,18 +3,21 @@ package world
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"oly/engine/memory"
 )
 
-// dailyBudget：每用户每天自主发言的模型调用上限（C5 预算先行）。
-const dailyBudget = 40
+// defaultDailyCap：每日事件（自主模型调用）上限的默认值。真实上限由 server
+// 设置给出，每天再按 uid+日期 的种子随机落在 [1/4 上限, 上限] 区间（C5 预算先行）。
+const defaultDailyCap = 40
 
 // UserWorld = 事件日志 + 投影 + 每角色一个记忆库 + 生成器。
 // 同一用户的 tick / chat / 记忆操作全部串行在 mu 上（v0.3 §04）。
@@ -25,8 +28,11 @@ type UserWorld struct {
 	Mem   map[string]*memory.Store // personaID → 记忆库
 	Gen   Generator
 	dir   string
-	mu    sync.Mutex // 串行化该用户的一切变更
-	memMu sync.Mutex // 只保护 map 本身
+	sc    *Scheduler     // 反引：读每日事件上限等模拟参数（测试里可为 nil）
+	mu    sync.Mutex     // 串行化该用户的一切变更
+	memMu sync.Mutex     // 只保护 map 本身
+
+	pending []PendingEntry // 记忆暂存队列（备份时提交进 VSA），受 mu 保护
 }
 
 func (u *UserWorld) Day() int       { return DayOf(u.St.Tick) }
@@ -46,23 +52,71 @@ func (u *UserWorld) append(ev Event) Event {
 type Scheduler struct {
 	mu       sync.Mutex
 	worlds   map[string]*UserWorld
+	stops    map[string]chan struct{} // 每用户一个停机信号（管理端删用户用）
 	DataDir  string
 	TickStep time.Duration // 1 tick = 多长真实时间；默认 1m，演示可压到秒级
 	newGen   Generator     // 新建世界时挂的生成器
 	stop     chan struct{}
 	wg       sync.WaitGroup
+
+	// 模拟参数（server 设置运行时可改，atomic 读取，见 SetAutoRefresh 等）。
+	arEnabled   atomic.Bool
+	arIntervalMs atomic.Int64
+	arMaxTicks  atomic.Int64
+	dailyCap    atomic.Int64
 }
 
 func NewScheduler(dataDir string, tickStep time.Duration) *Scheduler {
 	if tickStep <= 0 {
 		tickStep = time.Minute
 	}
-	return &Scheduler{
+	sc := &Scheduler{
 		worlds:   map[string]*UserWorld{},
+		stops:    map[string]chan struct{}{},
 		DataDir:  dataDir,
 		TickStep: tickStep,
 		stop:     make(chan struct{}),
 	}
+	// 默认值 = 旧行为：每 10s 对齐现实时间、单次不限幅、每日上限 40。
+	sc.SetAutoRefresh(true, 10*time.Second, 0)
+	sc.SetDailyEventCap(defaultDailyCap)
+	return sc
+}
+
+// SetAutoRefresh 设置后台时间自动刷新：开关、刷新间隔（<=0 取 10s）、
+// 单次最多推进 tick（0=不限幅）。
+func (sc *Scheduler) SetAutoRefresh(enabled bool, interval time.Duration, maxTicks int) {
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	sc.arEnabled.Store(enabled)
+	sc.arIntervalMs.Store(int64(interval / time.Millisecond))
+	sc.arMaxTicks.Store(int64(maxTicks))
+}
+
+// SetDailyEventCap 设置每日事件（自主模型调用）上限（<=0 回退默认）。
+func (sc *Scheduler) SetDailyEventCap(n int) {
+	if n <= 0 {
+		n = defaultDailyCap
+	}
+	sc.dailyCap.Store(int64(n))
+}
+
+// DailyCap 当前每日事件上限（server 设置视图用）。
+func (sc *Scheduler) DailyCap() int { return sc.dailyEventCap() }
+
+func (sc *Scheduler) autoRefresh() (bool, time.Duration, int) {
+	return sc.arEnabled.Load(),
+		time.Duration(sc.arIntervalMs.Load()) * time.Millisecond,
+		int(sc.arMaxTicks.Load())
+}
+
+func (sc *Scheduler) dailyEventCap() int {
+	n := int(sc.dailyCap.Load())
+	if n <= 0 {
+		return defaultDailyCap
+	}
+	return n
 }
 
 // World 取（或建）一个用户世界：开日志 → 重放 → 记忆重放 → 生成今日计划 → 起调度协程。
@@ -82,7 +136,7 @@ func (sc *Scheduler) World(uid string) (*UserWorld, error) {
 	}
 	st := NewUserState(uid)
 	u := &UserWorld{
-		ID: uid, Log: log, St: st, dir: dir,
+		ID: uid, Log: log, St: st, dir: dir, sc: sc,
 		Mem: map[string]*memory.Store{}, Gen: sc.newGen,
 	}
 
@@ -97,9 +151,12 @@ func (sc *Scheduler) World(uid string) (*UserWorld, error) {
 		u.applyMemoryEvent(ev)
 	}
 	u.ensurePlans(u.Day())
+	u.loadPending()
 	sc.worlds[uid] = u
+	stop := make(chan struct{})
+	sc.stops[uid] = stop
 	sc.wg.Add(1)
-	go sc.run(u)
+	go sc.run(u, stop)
 	return u, nil
 }
 
@@ -118,19 +175,108 @@ func (sc *Scheduler) Shutdown() {
 	sc.wg.Wait()
 }
 
-// run 是每用户一个的调度协程：每 10 秒对齐一次应到 tick（v0.3 §04）。
-func (sc *Scheduler) run(u *UserWorld) {
+// run 是每用户一个的调度协程：每秒醒来一次，到设置的刷新间隔就把世界时间
+// 对齐到现实时间（后台时间自动刷新）。间隔、单次推进限幅、开关都来自
+// server 设置，运行时改了立刻生效（v0.3 §04）。
+func (sc *Scheduler) run(u *UserWorld, stop chan struct{}) {
 	defer sc.wg.Done()
-	t := time.NewTicker(10 * time.Second)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	var last time.Time
 	for {
 		select {
 		case <-sc.stop:
 			return
+		case <-stop:
+			return
 		case <-t.C:
-			u.AdvanceTo(realTick(u.St.Epoch, sc.TickStep), false)
+			en, iv, mx := sc.autoRefresh()
+			if !en || iv <= 0 {
+				continue
+			}
+			now := time.Now()
+			if now.Sub(last) < iv {
+				continue
+			}
+			last = now
+			u.AdvanceToCapped(realTick(u.St.Epoch, sc.TickStep), mx, false)
 		}
 	}
+}
+
+// StopWorld 摘下一个用户世界：停掉它的调度协程并从容器里移除。
+// 数据目录不动（管理端删除用户时先调这个再搬目录）。
+func (sc *Scheduler) StopWorld(uid string) bool {
+	sc.mu.Lock()
+	_, ok := sc.worlds[uid]
+	stop, hasStop := sc.stops[uid]
+	delete(sc.worlds, uid)
+	delete(sc.stops, uid)
+	sc.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if hasStop {
+		close(stop)
+	}
+	return true
+}
+
+// SnapshotUser 把用户世界提交暂存记忆并拷贝数据目录到 dst。
+// 活世界持 u.mu 顺序做「flush → 拷贝」，与写入互斥，快照必然一致；
+// 不在跑的世界直接拷目录。暂存文件不进快照（恢复后未提交变动保留）。
+func (sc *Scheduler) SnapshotUser(uid, dst string) (int64, error) {
+	sc.mu.Lock()
+	u, live := sc.worlds[uid]
+	sc.mu.Unlock()
+	if !live {
+		return CopyDir(filepath.Join(sc.DataDir, uid), dst, map[string]bool{PendingFileName: true})
+	}
+	return u.snapshotTo(dst)
+}
+
+func (u *UserWorld) snapshotTo(dst string) (int64, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, pid := range u.flushPendingLocked() { // 备份点 = 一次记忆提交
+		u.SaveMemory(pid)
+	}
+	return CopyDir(u.dir, dst, map[string]bool{PendingFileName: true})
+}
+
+// CopyDir 拷贝 src 目录下的常规文件到 dst（不递归子目录，skip 按文件名跳过）。
+// 返回拷贝的总字节数。
+func CopyDir(src, dst string, skip map[string]bool) (int64, error) {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, en := range entries {
+		if en.IsDir() || skip[en.Name()] {
+			continue
+		}
+		in, err := os.Open(filepath.Join(src, en.Name()))
+		if err != nil {
+			return total, err
+		}
+		out, err := os.Create(filepath.Join(dst, en.Name()))
+		if err != nil {
+			in.Close()
+			return total, err
+		}
+		n, err := io.Copy(out, in)
+		in.Close()
+		out.Close()
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // realTick 由 epoch（tick 0 = 本地 04:00 附近的世界起点）换算当前应到的绝对 tick。
@@ -186,9 +332,10 @@ func (u *UserWorld) seed() {
 		Data: map[string]any{"id": "seed-msg-1", "name": "系统"}})
 
 	// 两条「历史记忆」：用户偏好写进每个角色的库（C7：各记各的）。
+	// 种子是既定事实，直写 VSA（不进暂存）。
 	for _, p := range personas {
-		u.rememberFor(p.id, "E", "用户说过喜欢在夜里听雨声，说那样容易睡着。", 1, 3.2, []string{"seed"})
-		u.rememberFor(p.id, "R", "用户不喜欢别人替他做决定。", 1, 3.8, []string{"seed"})
+		u.rememberForNow(p.id, "E", "用户说过喜欢在夜里听雨声，说那样容易睡着。", 1, 3.2, []string{"seed"})
+		u.rememberForNow(p.id, "R", "用户不喜欢别人替他做决定。", 1, 3.8, []string{"seed"})
 	}
 }
 
@@ -238,6 +385,19 @@ func intentsToAny(list []Intent) []any {
 func (u *UserWorld) AdvanceTo(target int, backfill bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.advanceLocked(target, backfill)
+}
+
+// AdvanceToCapped 限幅推进：正常追赶单次最多前进 maxTicks 拍（0=不限幅）。
+// 断层判定仍用原始 target——落后超过 3 天照旧走 dormant 快进，限幅不拦它，
+// 只约束「一口气追平」的爆发（等效限速，长间隔后分多次补齐）。
+func (u *UserWorld) AdvanceToCapped(target, maxTicks int, backfill bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	gap := target - u.St.Tick
+	if maxTicks > 0 && gap > maxTicks && gap <= 3*TicksPerDay {
+		target = u.St.Tick + maxTicks
+	}
 	u.advanceLocked(target, backfill)
 }
 
@@ -369,9 +529,11 @@ func (u *UserWorld) runSession(sess *Session, tick, m int, backfill bool) {
 		return
 	}
 
-	// 预算先行（C5）：超预算 → degraded，只出模板。
-	if backfill || u.St.Budget >= dailyBudget || u.Gen == nil || !u.Gen.Real() {
-		if u.St.Budget >= dailyBudget || backfill {
+	// 预算先行（C5）：每日上限由 uid+日 种子随机（有上限，server 设置可改），
+	// 超预算 → degraded，只出模板。
+	limit := u.dayBudget(DayOf(tick))
+	if backfill || u.St.Budget >= limit || u.Gen == nil || !u.Gen.Real() {
+		if u.St.Budget >= limit || backfill {
 			u.append(Event{Type: "session.progress", Data: map[string]any{
 				"id": sess.ID, "nextTick": float64(m), "degraded": true, "said": float64(sess.Said),
 			}})
@@ -384,7 +546,7 @@ func (u *UserWorld) runSession(sess *Session, tick, m int, backfill bool) {
 	p := u.St.Persona(best)
 	room := u.St.Scene(sess.SceneID)
 	history := ClipRecent(u.St.RoomMessages(sess.SceneID, 10), 8, 700)
-	hits := u.MemOf(best).Search(u.lastSceneText(sess.SceneID), memory.Scope{User: u.ID, Role: best}, 2, u.Day()+1)
+	hits := u.searchMemoryFor(best, u.lastSceneText(sess.SceneID), 2)
 	system, memBlock := Assemble(*p, room, hits, 80)
 	peer := peerID(sess, best)
 	userText := fmt.Sprintf("（场景进行中，以「%s」的身份自然地说一句，不要长篇大论。）", p.Name)
@@ -536,8 +698,35 @@ func (u *UserWorld) closeSession(sess *Session, backfill bool) {
 	}})
 }
 
-// rememberFor 给指定角色的记忆库写入并落事件（事件里带 personaId 与 user/role 标签，重放才知道写谁、归谁）。
+// dayBudget 今日事件（自主模型调用）上限：由 uid+日期 的种子随机，落在
+// [1/4 上限, 上限] 区间——每天的繁忙度不同，同一天重放/重启结果一致。
+// 上限来自 server 设置（UserWorld.sc 为 nil 时，如测试直构，回退默认值）。
+func (u *UserWorld) dayBudget(day int) int {
+	limit := defaultDailyCap
+	if u.sc != nil {
+		limit = u.sc.dailyEventCap()
+	}
+	floor := limit / 4
+	if floor < 1 {
+		floor = 1
+	}
+	if limit <= floor {
+		return limit
+	}
+	seed := hashSeed(u.ID, "day-budget", fmt.Sprint(day))
+	return floor + int(seed%uint64(limit-floor+1))
+}
+
+// rememberFor 把一条情景记忆写进暂存库（调用方持 u.mu）。
+// 备份时才由 flush 提交进 VSA 并落事件——事件里带 personaId 与 user/role 标签，
+// 重放才知道写谁、归谁。
 func (u *UserWorld) rememberFor(pid, layer, text string, day int, imp float64, refs []string) {
+	u.addPending(pid, layer, text, day, imp, refs)
+}
+
+// rememberForNow 直写 VSA 并落事件：种子记忆、卡库世界书这类「既定事实」
+// 不走暂存（事件流本身就是它们的可回滚历史，且收养后必须立刻可召回）。
+func (u *UserWorld) rememberForNow(pid, layer, text string, day int, imp float64, refs []string) {
 	r := u.MemOf(pid).WriteDetailed(memory.Scope{User: u.ID, Role: pid}, layer, text, day, imp, refs)
 	if r.Action == "dup" {
 		return
@@ -689,4 +878,75 @@ func (u *UserWorld) LoadAllMemories() {
 	for _, pid := range u.St.OrderPersonaIDs() {
 		u.LoadMemory(pid)
 	}
+}
+
+// ── 管理端：角色直建 / 直改 ───────────────────────────────────────────────
+
+// PersonaUpdate 是改角色设定的载荷：空字段保持原值，运行态不受影响。
+type PersonaUpdate struct {
+	Name        string `json:"name"`
+	Avatar      string `json:"avatar"`
+	Anchor      string `json:"anchor"`
+	Personality string `json:"personality"`
+	Description string `json:"description"`
+	Speech      string `json:"speech"`
+	Scenario    string `json:"scenario"`
+	MesExample  string `json:"mesExample"`
+	SystemPre   string `json:"systemPre"`
+	PostHistory string `json:"postHistory"`
+}
+
+// CreatePersona 直接建一个在世角色（管理端快捷建卡之外的入口）。
+// 与收养走同一条 persona.created 事件，重放语义一致。
+func (u *UserWorld) CreatePersona(name, avatar, anchor, personality, scene string) (*Persona, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if name == "" {
+		return nil, fmt.Errorf("角色名不能为空")
+	}
+	if scene == "" {
+		if ids := u.St.SceneIDs(); len(ids) > 0 {
+			scene = ids[0]
+		}
+	} else if u.St.Scene(scene) == nil {
+		return nil, fmt.Errorf("场景不存在: %s", scene)
+	}
+	pid := "p-" + randHex(6)
+	u.append(Event{Type: "persona.created", Actor: pid, Data: map[string]any{
+		"name": name, "avatar": avatar, "anchor": anchor,
+		"personality": personality, "scene": scene,
+		"mood": "calm", "energy": 70.0, "affection": 0.0, "activity": "刚走进这里",
+	}})
+	return u.St.Persona(pid), nil
+}
+
+// UpdatePersona 改角色设定层字段（persona.updated 事件，空字段不动原值）。
+func (u *UserWorld) UpdatePersona(pid string, up PersonaUpdate) (*Persona, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.St.Persona(pid) == nil {
+		return nil, fmt.Errorf("角色不存在: %s", pid)
+	}
+	data := map[string]any{}
+	for k, v := range map[string]string{
+		"name": up.Name, "avatar": up.Avatar, "anchor": up.Anchor,
+		"personality": up.Personality, "description": up.Description,
+		"speech": up.Speech, "scenario": up.Scenario, "mesExample": up.MesExample,
+		"systemPre": up.SystemPre, "postHistory": up.PostHistory,
+	} {
+		if v != "" {
+			data[k] = v
+		}
+	}
+	u.append(Event{Type: "persona.updated", Actor: pid, Data: data})
+	return u.St.Persona(pid), nil
+}
+
+// RecentMessages 返回内存里的最近消息窗口（600 条上限，管理端统计用）。
+func (u *UserWorld) RecentMessages() []Message {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := make([]Message, len(u.St.Messages))
+	copy(out, u.St.Messages)
+	return out
 }

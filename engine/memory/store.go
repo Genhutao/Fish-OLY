@@ -139,6 +139,8 @@ type Hit struct {
 	Refs   []string `json:"refs,omitempty"`
 	User   string   `json:"user,omitempty"`
 	Role   string   `json:"role,omitempty"`
+	// Pending=true 表示来自暂存库：还没提交进槽表，备份时才固化。
+	Pending bool `json:"pending,omitempty"`
 }
 
 // Store 是一层记忆库。

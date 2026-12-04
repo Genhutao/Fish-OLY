@@ -182,6 +182,27 @@ func (s *UserState) Apply(e Event) {
 			s.Order = append(s.Order, p.ID)
 		}
 		s.Personas[p.ID] = p
+	case "persona.updated":
+		// 管理端改设定层字段：只动给出的键，运行态（心情/精力/好感/位置）不碰。
+		p := s.Personas[e.Actor]
+		if p == nil {
+			return
+		}
+		set := func(key string, dst *string) {
+			if v := strOf(e, key); v != "" {
+				*dst = v
+			}
+		}
+		set("name", &p.Name)
+		set("avatar", &p.Avatar)
+		set("anchor", &p.Anchor)
+		set("personality", &p.Personality)
+		set("description", &p.Description)
+		set("speech", &p.Speech)
+		set("scenario", &p.Scenario)
+		set("mesExample", &p.MesExample)
+		set("systemPre", &p.SystemPre)
+		set("postHistory", &p.PostHistory)
 	case "persona.cardSync":
 		p := s.Personas[e.Actor]
 		if p == nil {

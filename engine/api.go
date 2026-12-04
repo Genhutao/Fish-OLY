@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"oly/engine/runtime"
@@ -26,10 +27,13 @@ func (g runtimeClient) Real() bool    { return g.c.Real() }
 
 // server 挂所有路由。世界按用户隔离，路由都带 {uid}。
 type server struct {
-	sc   *world.Scheduler
-	gen  runtimeClient
-	reg  *userRegistry
-	data string
+	sc       *world.Scheduler
+	gen      runtimeClient
+	reg      *userRegistry
+	data     string
+	settings *settingsStore // server 设置（nil = 测试里未接设置页）
+	stopBackup chan struct{} // 备份循环停机信号（main 里起循环才需要）
+	backupMu   sync.Mutex   // 手动/自动备份串行化
 }
 
 // runtimeClient / userRegistry 由 main.go 提供（见 main.go）。
@@ -52,6 +56,9 @@ func (s *server) register(mux *http.ServeMux) {
 
 	// 人设卡库
 	s.registerCardRoutes(mux)
+
+	// 管理面（web/admin）
+	s.registerAdminRoutes(mux)
 
 	// 旧单世界别名 → 默认用户（迁移期兼容）
 	mux.HandleFunc("GET /api/v1/state", s.legacyState)
@@ -350,7 +357,7 @@ func withCORS(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

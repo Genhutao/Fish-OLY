@@ -18,7 +18,7 @@ import (
 	"oly/engine/world"
 )
 
-//go:embed web/index.html
+//go:embed web/admin
 var webFS embed.FS
 
 func main() {
@@ -40,40 +40,50 @@ func main() {
 	reg := newUserRegistry(*data)
 	reg.EnsureDefault()
 
+	// server 设置：server.json 缺失时以 -auto-tick 作自动刷新的首次默认值落盘。
+	sets := loadServerSettings(filepath.Join(*data, "server.json"), *autoTick)
 	sc := world.NewScheduler(*data, *tickStep)
-	if !*autoTick {
-		_ = sc // 协程仍会起，但 realTick 只在 AdvanceTo 里推进；关掉时钟用 -tick-step 1h 也能近似关闭
-	}
+	sets.apply(sc)
 
 	client := runtime.NewClient(*data)
 	sc.SetGenerator(runtimeClient{client})
-	log.Printf("model=%s · tick-step=%s", client.Label(), *tickStep)
+	st := sets.Get()
+	log.Printf("model=%s · tick-step=%s · 自动刷新=%v(%ds, 单次限%d tick) · 备份=%v(%dh×%d轮) · 每日事件上限=%d",
+		client.Label(), *tickStep, st.AutoRefresh.Enabled, st.AutoRefresh.IntervalSec, st.AutoRefresh.MaxTicks,
+		st.Backup.Enabled, st.Backup.Hours, st.Backup.Keep, st.DailyEventCap)
 
 	// 迁移：旧单世界数据在 data/ 根上（events.jsonl），搬到 default/ 下。
 	migrateLegacyWorld(*data)
 
-	s := &server{sc: sc, gen: runtimeClient{client}, reg: reg, data: *data}
+	s := &server{
+		sc: sc, gen: runtimeClient{client}, reg: reg, data: *data,
+		settings: sets, stopBackup: make(chan struct{}),
+	}
 	mux := http.NewServeMux()
 	s.register(mux)
+	go s.backupLoop()
 
 	webDir := resolveWeb(*web)
 	if webDir != "" {
 		mux.Handle("/", spa(webDir))
-		log.Printf("前端: %s", webDir)
+		log.Printf("前端: %s（管理台: /admin/）", webDir)
 	} else {
-		sub, err := fs.Sub(webFS, "web")
+		sub, err := fs.Sub(webFS, "web/admin")
 		if err != nil {
-			log.Fatalf("内嵌前端损坏: %v", err)
+			log.Fatalf("内嵌管理台损坏: %v", err)
 		}
-		mux.Handle("/console/", http.StripPrefix("/console/", http.FileServer(http.FS(sub))))
+		mux.Handle("/admin/", http.StripPrefix("/admin/", http.FileServer(http.FS(sub))))
+		mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/admin/", http.StatusTemporaryRedirect)
+		})
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" {
-				http.Redirect(w, r, "/console/", http.StatusTemporaryRedirect)
+				http.Redirect(w, r, "/admin/", http.StatusTemporaryRedirect)
 				return
 			}
 			http.NotFound(w, r)
 		})
-		log.Printf("前端: 内嵌控制台（client/dist 还没构建）")
+		log.Printf("前端: 内嵌管理台（client/dist 还没构建）")
 	}
 
 	log.Printf("OLY 世界引擎（多用户） → http://%s", *addr)

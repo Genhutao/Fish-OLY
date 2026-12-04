@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OLY 世界引擎 · 服务端控制台</title>
+<link rel="stylesheet" href="admin.css">
+</head>
+<body>
+
+<aside class="side">
+  <div class="brand">
+    <div class="brand-name">OLY <em>世界引擎</em></div>
+    <div class="brand-sub">SERVER CONSOLE</div>
+  </div>
+  <nav id="nav">
+    <a href="#/overview" data-nav="overview">总览</a>
+    <a href="#/users" data-nav="users">用户管理</a>
+    <a href="#/personas" data-nav="personas">角色管理</a>
+    <a href="#/memory" data-nav="memory">记忆管理</a>
+    <a href="#/stats" data-nav="stats">数据统计</a>
+    <a href="#/system" data-nav="system">系统状态</a>
+    <a href="#/backups" data-nav="backups">备份</a>
+    <a href="#/settings" data-nav="settings">设置</a>
+  </nav>
+  <div class="side-foot">
+    <div class="foot-row"><span id="foot-model">…</span></div>
+    <div class="foot-row dim" id="foot-uptime">—</div>
+    <button id="theme-toggle" class="ghost-btn" type="button">切换主题</button>
+  </div>
+</aside>
+
+<main class="main">
+  <header class="top">
+    <h1 id="page-title">总览</h1>
+    <div class="top-right">
+      <label class="auto-ref"><input type="checkbox" id="auto-refresh" checked> 自动刷新</label>
+      <button class="ghost-btn" id="btn-refresh" type="button">刷新</button>
+    </div>
+  </header>
+  <div id="page" class="page"></div>
+</main>
+
+<div id="toast" class="toast"></div>
+<div id="modal-root" class="modal-root" hidden>
+  <div class="modal-mask" id="modal-mask"></div>
+  <div class="modal-card" id="modal-card"></div>
+</div>
+
+<script src="admin.js"></script>
+</body>
+</html>
