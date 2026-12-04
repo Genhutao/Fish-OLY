@@ -78,6 +78,7 @@
 | ✅ E8 | 记忆写者成组发布（O(N²) → O(1)） | 无 | 一次排空再 publish；`published()` 计数语义不变（现有用例 `>=1` 仍绿） |
 | ✅ E9 | 异步 tick 记忆面同构（生产路径） | E7 | `test_async_tick_memory` 走 `co_await async_on_tick`：异步路径同样 `mem submit/publish`；真实服务端冒烟停机落盘 `mem.bin` |
 | ✅ E10 | `Server::stop()` 幂等 | 无 | 显式 stop + 析构重入只收尾一次；冒烟日志 `mem dump saved` 只出现一次 |
+| ✅ E11 | 调查暴露缺陷收口：事件协议统一 / 撤回帧 / 静默丢 | 无 | docs/04 事件表按代码订正；WS 下发 `message.recalled{target_seq}`（`test_event_projection`）；`shard.cpp` 路由失配改限流 WARN；01/05 迁移承诺更新 |
 
 三个真缺陷是在做 E7–E10 时顺手挖出来的（都是"没人跑过就没人发现"型）：
 
@@ -118,5 +119,5 @@ D1 → D2
 ## 本轮执行顺序
 
 A1 → A2 → A3 →（视情况）B1 第一阶段。
-（2026-12-05：A/B1/C1–C3/E1–E10 全部落地；剩下的 B2/B3/D0/D1/D2/L1/L3 均需**产品或架构拍板**，
+（2026-12-05：A/B1/C1–C3/E1–E11 全部落地；剩下的 B2/B3/D0/D1/D2/L1/L3 均需**产品或架构拍板**，
 不属于"可直接开工"的范围。完整清单与推荐值见 `22-decisions.md`。）

@@ -60,6 +60,7 @@ add_executable(oly_tests
     unit/test_lineage.cpp
     unit/test_config.cpp
     unit/test_values_mapping.cpp
+    unit/test_event_projection.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
     golden/test_turn_step_clock.cpp

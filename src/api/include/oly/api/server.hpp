@@ -11,6 +11,7 @@
 #include "oly/api/auth.hpp"
 #include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
+#include "oly/events/envelope.hpp"
 #include "oly/exec/loop_pool.hpp"
 #include "oly/gateway/gateway.hpp"
 #include "oly/memory/memory.hpp"
@@ -29,6 +30,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <boost/json/object.hpp>
+
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -36,6 +39,12 @@
 #include <string>
 
 namespace oly::api {
+
+// 对外投影策略（docs/10 §6）：publish 与 WS 重放共用同一判定 + 同一帧形态。
+// 暴露为自由函数是为了让"哪些事件下发、帧里带什么"可被单元测试钉住——
+// 撤回事件曾因漏进可见表而出现"写了、重放了、客户端永远收不到"的静默缺陷。
+bool stream_visible(const events::EventEnvelope& e);
+boost::json::object event_to_json(const events::EventEnvelope& e, std::string_view sid_str);
 
 struct ServerConfig {
     std::string bind = "127.0.0.1";

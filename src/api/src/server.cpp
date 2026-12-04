@@ -251,36 +251,6 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     }
 };
 
-// ── 事件 → 外投影唯一函数（E2.2，修 D3 双重漂移）──────────────────────
-// 订阅可见策略唯一声明处：publish 与 WS 重放共用同一张表（原 publish 全发、
-// 重放只发两类 = 漂移）。可见集 = 叙事面：created / appended / injected。
-bool stream_visible(const events::EventEnvelope& e) {
-    return e.type == "session.created" || e.type == "message.appended" ||
-           e.type == "director.injected";
-}
-
-bj::object event_to_json(const events::EventEnvelope& e, const std::string_view sid_str) {
-    bj::object f;
-    f["op"] = "event";
-    f["stream"] = "session:" + std::string(sid_str);
-    f["seq"] = e.seq;
-    f["tick"] = e.tick;
-    f["kind"] = kind_str(e.kind);
-    f["type"] = e.type;
-    f["actor"] = id_str(e.actor.bytes());
-    if (e.type == "message.appended" || e.type == "director.injected") {
-        codec::Decoder d(e.payload_bin);
-        if (e.type == "message.appended") {
-            /* actor */ (void)d.ulid();
-            f["text"] = d.text();
-        } else {
-            /* kind */ (void)d.text();   // injected：载荷 = kind + text
-            f["text"] = d.text();
-        }
-    }
-    return f;
-}
-
 // 命令状态（10 §4.10）：由事件流索引（幂等键同源，重放同一结果）。
 // E2.3 单写者：provisional 登记与事件推进全部落于 api io 线（net::post），
 // 天然串行（命令状态互斥清零，E2.3 静态检查随门禁）。B11：容量 + TTL 摊还清扫。
@@ -296,6 +266,42 @@ struct CmdStatus {
 };
 
 }   // namespace
+
+// ── 事件 → 外投影唯一函数（E2.2，修 D3 双重漂移）──────────────────────
+// 订阅可见策略唯一声明处：publish 与 WS 重放共用同一张表（原 publish 全发、
+// 重放只发两类 = 漂移）。可见集 = 叙事面：created / appended / injected / recalled。
+// docs/10 §6 契约：message.recalled 必须以对外帧下发，客户端据此隐藏原消息、
+// 审计留痕。此前漏在此表 = 撤回事件写了、重放记了、客户端永远不知道。
+bool stream_visible(const events::EventEnvelope& e) {
+    return e.type == "session.created" || e.type == "message.appended" ||
+           e.type == "director.injected" || e.type == "message.recalled";
+}
+
+bj::object event_to_json(const events::EventEnvelope& e, const std::string_view sid_str) {
+    bj::object f;
+    f["op"] = "event";
+    f["stream"] = "session:" + std::string(sid_str);
+    f["seq"] = e.seq;
+    f["tick"] = e.tick;
+    f["kind"] = kind_str(e.kind);
+    f["type"] = e.type;
+    f["actor"] = id_str(e.actor.bytes());
+    if (e.type == "message.appended" || e.type == "director.injected" ||
+        e.type == "message.recalled") {
+        codec::Decoder d(e.payload_bin);
+        if (e.type == "message.appended") {
+            /* actor */ (void)d.ulid();
+            f["text"] = d.text();
+        } else if (e.type == "message.recalled") {
+            // 载荷 = u64(target_seq)：没有它客户端无法隐藏原消息，帧等于白发。
+            f["target_seq"] = d.u64();
+        } else {
+            /* kind */ (void)d.text();   // injected：载荷 = kind + text
+            f["text"] = d.text();
+        }
+    }
+    return f;
+}
 
 struct Server::Impl {
     explicit Impl(Server* s) : owner(s) {}
@@ -509,7 +515,8 @@ struct Server::Impl {
             if (e.seq + 1 > c) c = e.seq + 1;
         }
 
-        // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended。撤回事件尚未实现，未来接入时须在此处与读端同时加过滤）
+        // 消息尾窗镜像（E2.2 派生缓存；REST 只展 appended。撤回经 WS 帧 target_seq
+        // 下发由客户端隐藏；REST 历史端点是否需要 recalled 标记见 docs/22 的决策项）
         if (e.type == "message.appended") {
             codec::Decoder d(e.payload_bin);
             const auto actor = d.ulid();

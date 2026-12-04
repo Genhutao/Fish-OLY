@@ -30,12 +30,21 @@ struct CommandEvent {
 
 ## 2. 动作清单（M0–M2 范围）
 
-| 域 | 动作 |
-|---|---|
-| 会话域 | message.append / message.react / **message.recall**（撤回=标记，不删除） / **read.advance**（读游标推进） / member.add / member.remove / role.set / session.transfer / session.archive / session.fork / session.migrate / meta.set（名称/公告） |
-| 身份域 | card.edit / card.propose / card.approve / share.offer / share.accept / binding.set / grant.set / relationship.set / quota.allocate / config.set / memory.review |
-| 系统域 | tick / gateway.reply / tiering.checkpoint / director.pause / director.step / director.inject / director.rollback |
-| 扩展 | skill.install / skill.equip / plugin.call（M2） |
+> **命名纪律**：`EventEnvelope::type` 是自由字符串，代码是唯一权威。实际产生的
+> 一律用**过去式**（`appended`/`recalled`/`reviewed`/`injected`）；本文早期版本的
+> 祈使式（`append`/`recall`/`review`/`inject`）与代码不符，已按代码订正。
+> "规划中"一列是曾经列入但代码零产生处的动作，不要当成已实现能力。
+
+| 域 | 已实现（代码字面量为准） | 规划中（清单有、代码无） |
+|---|---|---|
+| 会话域 | `session.created`、`message.appended`、`message.recalled`、`session.rolled_back`、`canon.switched`、`presence.mode_changed`、`autonomy.silent`、`world.dormant_entered`、`clock.set_rate`、`clock.skipped`、`cmd.denied`、`board.compact.{start,summary,end}`、`step.{start,end}`、`decision.recorded`、`memory.reviewed`、`config.set`、`director.{paused,resumed,injected,step}`、`tool_call.{invoked,dropped}`、`tool.result` | `message.react`、`read.advance`、`member.{add,remove}`、`role.set`、`session.{transfer,archive,fork,migrate}`、`meta.set` |
+| 身份域 | 身份变更走 `card.*`/`relationship.set` 的事件化仍在规划；当前 `memory.reviewed` 与 `config.set` 落在会话流 | `card.{edit,propose,approve}`、`share.{offer,accept}`、`binding.set`、`grant.set`、`relationship.set`、`quota.allocate` |
+| 系统域 | `director.{paused,resumed,injected,step}`、`session.rolled_back`（见会话域） | `tick`（内部拍，非落盘事件）、`gateway.reply`、`tiering.checkpoint`、`director.rollback`（已落为 `session.rolled_back`） |
+| 扩展 | — | `skill.{install,equip}`、`plugin.call` |
+
+> `session.migrate` 曾在本表与 `docs/01 §1` 分别写成 `session.migrate` / `session.migrated`，
+> 两者代码都零产生处。L1 已决定暂缓（docs/22），统一保留 `session.migrate` 作为
+> 未来事件名，但在实现前**不得**在文档中把它写成已支持。
 
 ## 3. 事件包络（完整规格）
 

@@ -288,7 +288,16 @@ void Shard::pump_inbox() {
         }
         if (!got) break;
         const auto it = sessions_.find(SessionRuntime::key(d.sid));
-        if (it == sessions_.end()) continue;   // 路由竞态（迁移中）：M1 迁移协议处理
+        if (it == sessions_.end()) {
+            // 分片路由是纯函数 key % N，正常路径下会话必然在本分片。
+            // 落到这里 = 路由与会话归属已脱节（错误 / 过期投递 / 未来迁移竞态）。
+            // L1 动态迁移暂缓：既然没有协议会"合法地"造成这种状态，就不能
+            // 用注释把它粉饰成"等协议处理"——静默丢命令必须变成可见故障。
+            OLY_LOG_WARN_RATE(91, 4, session,
+                              "session post no local shard sid={} bg={} dropped",
+                              d.sid.str(), d.background);
+            continue;
+        }
         const auto r = d.background ? it->second->enqueue_background(std::move(d.cmd))
                                     : it->second->enqueue(std::move(d.cmd));
         (void)r;

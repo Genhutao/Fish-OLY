@@ -194,7 +194,7 @@ WS  /v1/stream
 | 内部事件 | 对外帧 | 说明 |
 |---|---|---|
 | message.appended | `message` | 含 kind/meta/reply_to；AI 发言附 `causality.actor` |
-| message.recalled | `message.recalled` | 撤回标记；客户端同步隐藏原消息，审计保留 |
+| message.recalled | `message.recalled{target_seq}` | ✅ 已接线：帧带 `target_seq`（撤回消息的 seq），客户端据此隐藏原消息、审计保留；REST 历史是否带标记待定（docs/22） |
 | persona.spoke | 同 message | 附 `explain_ref`（可展开"为什么说"） |
 | persona.silenced | `presence.hesitated` | 仅被@沉默的必记类 |
 | decision.recorded | 不直接下发 | 经 `explain` 端点按需取（含 attention/引用/配置版本/成本） |

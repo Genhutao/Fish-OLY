@@ -180,9 +180,10 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 - 修复：首次读时从日志重建尾窗，与增量部分按 seq 合并去重（不能直接清空 tail，
   长会话事件数超过 `kReplayLimit` 时 replay 覆盖不到近期消息）；`tail_rebuilt_`
   标记每会话只重建一次。两段 Server e2e 回归（历史+增量同时可见）。
-- 附带取证：撤回事件 `message.recalled` 全仓无产生处（仅 `permissions.hpp:23`
-  枚举定义）——撤回功能尚未实现，"读时过滤"是注释里的超前承诺，非现行 bug；
-  未来接入时须在尾窗构建与 REST 读端同时加过滤。
+- 附带取证（**已订正**）：撤回事件 `message.recalled` 已实现——`session_runtime.cpp`
+  产生、`replay.cpp` 记入 `recalled_seqs`、WS 对外帧带 `target_seq`（docs/10 §6）。
+  本条原始取证"全仓无产生处"是当时的快照，现已过期。REST 历史端点是否要带
+  recalled 标记仍属待定（docs/22）。
 
 **R10 三种 64 位键字节序相反**（高）——**已收敛（§6.9）**
 - 原状：`UlidId::key()` 小端前 8 字节（`id.hpp:31-37`），
