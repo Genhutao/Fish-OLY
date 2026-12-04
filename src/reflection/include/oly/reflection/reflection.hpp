@@ -9,6 +9,10 @@
 //   ③ 产出落 P35 失效链：抽取事实 → LongTermEntry{kind=Fact, canonical SPO}
 //     → memory::Store::submit_candidates；同 (owner,persona,S,P) 的既有有效
 //     事实 → 新条 supersedes 旧条 id（确定性取代规则，ADD-only，不改历史）。
+// 【接线状态】本模块生产**零消费者**（2026-12-05 核实：`grep oly/reflection` 只命中自身）。
+//   "抽取 → submit_candidates"在本模块内部确实已实现，但生产路径上走的是
+//   `session::extract_relation_facts`（确定性命名提及，不调 LLM）。两者不是同一件事：
+//   本模块承接的是 **LLM 批化抽取**，需真实供应商接入 —— 那一步还没发生。
 // 确定性纪律：抽取结果是"已记录的外部输入"（06 §5）——同一批分段喂同一
 //   extractor 得同一事实集；宿主的取代裁决只依赖候选册的确定序（指纹序），
 //   与投递顺序无关。

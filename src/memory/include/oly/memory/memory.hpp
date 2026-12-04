@@ -350,7 +350,9 @@ private:
     //   by_sp_     ：(S,P) → 候选下标；map 保证字典序确定遍历（N2 重建一致）
     //   by_entity_ ：实体（S 与 O 双侧）→ 候选下标；O 与 S 相同时只记一次
     // 只收 alive 条目：与 grams_/fps_ 同纪律，publish 成本 ∝ 有效数。
-    // string_view 指向本 View 的 entries_/overlays_（装配后不再变更，见 U7）。
+    // string_view 只指向**本 View 自己的** entries_/overlays_（docs/19 U7 已写死的前提）：
+    // View 是不可变快照，装配完成后两个容器都不再改写（新一轮 publish = 另一个 View
+    // 实例，不会原地拓展已发布的那份）。想"就地更新册目"的改动会把它们变成悬垂引用。
     std::vector<FactShape> shapes_;
     std::map<std::pair<std::string, std::string>, std::vector<uint32_t>> by_sp_;
     std::map<std::string, std::vector<uint32_t>> by_entity_;
