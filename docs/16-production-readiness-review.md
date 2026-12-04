@@ -13,6 +13,26 @@
 - 判定口径：**热路径** = 每请求/每拍/每事件经过的代码；停机、引导、测试直连不算热路径；
 - 对 14 号文档的每条“现行缺陷”逐一回查代码，区分「已修复」「部分修复」「仍存在」。
 
+## 0.1 当前真实剩余（2026-12-04 逐条核实，优先读这一节）
+
+本文写于 2026-11-29，其后多轮改造已修掉大部分条目。**核实后仍成立的只有下表几项**；
+其余 R/L/P 段落保留为「原始取证 + 修复结论」的存档。**不要照着标题直接开工**——
+多个标题里的"仍存在"已是过期描述（正文已标已修），照它改会重复劳动甚至改错。
+
+| 项 | 现状 | 性质 |
+|---|---|---|
+| R6 身份主表双源 | `IdentitySnapshot.sessions` 恒空，权限裁决常驻"注册表兜底"分支 | **需架构裁决**（会话主表归谁 = D0） |
+| L1 会话迁移 | `SessionRouter` 生产零引用；分片数在部署期定容，改配置即错路由 | 大工程，需单独排期 |
+| L3 身份域单片 | 固定 `create(1)`，身份变更吞吐单点 | 中工程（身份路由改造） |
+| P1 首次读在 io 线程 | `GET /messages` 首读重放一次（`kReplayLimit`），之后走尾窗 O(limit) | 需倒序索引或异步化 |
+| P7 ERROR 同步旁路 | err+ 在调用线程直写（文件 sink 内部锁），不变量违例必达的**有意取舍** | 洪峰下有热点 |
+| L4 剩余 | `credential_pool kShards=8`、writer `kGroupMax=64` 仍是编译期常量 | 低 |
+| P4 cmd 清扫 | 超容量才触发，语义正确；全表 `erase_if` 是偶发尖峰 | 低 |
+| P2 `fan_mu` / L7 防御上限 / R5 upcaster | 有意保留（低频锁、安全上界、历史兼容） | 不需要改 |
+
+已核实**已修**、不必再看正文标题的：R1、R2（尾窗缓解）、R3、R7、R8（canon 历史）、
+R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
+
 ## 1. 结论摘要
 
 | 维度 | 结论 | 严重度 |
@@ -58,24 +78,23 @@
 
 ### 2.2 仍存在
 
-**R1 `GET /sessions/{id}` 每次从创世全链扫描**（高）
-- 证据：`src/api/src/server.cpp:648-650`
-  `impl.replay(*sid, 0, kReplayLimit)`，只为取第一条 `session.created`；
-  `kReplayLimit=10000`（`server.cpp:45`）。
-- 影响：会话数 × 历史长度线性增长；`GET /me/sessions`（列表）若逐个调用会更糟。
-- 建议：会话元数据**派生索引**（session_id → created 事实的 seq + payload），
-  随事件提交维护，N2 可重建；REST 读索引而非重放。
+**R1 `GET /sessions/{id}` 每次从创世全链扫描**（高）——**已修（本段为原始取证存档）**
+- 原状：`replay(*sid, 0, kReplayLimit)` 只为取第一条 `session.created`。
+- 现状：直接读 `registry.Session`（领域状态唯一持有者，canon/members/head_seq 实时
+  维护），O(1)。语义也更准（返回 canon 切换/成员变更后的当前态，而非创世态）。
+  代码注释即以 "R1：" 标注该修复。
 
-**R2 `GET /messages` 尾部取末 N 条仍全链扫**（中）
-- 证据：`server.cpp:629` `replay(sid, 0, kReplayLimit)`，然后 `msgs.erase(msgs.begin())`
-  取末尾 limit 条（`server.cpp:639`）。
-- 建议：段索引支持**倒序读**（从末尾批次向前），或复用 R1 的派生索引。
+**R2 `GET /messages` 尾部取末 N 条仍全链扫**（中）——**已缓解（尾窗），首次读仍重放一次**
+- 原状：每次 `replay(sid, 0, kReplayLimit)` 再 `erase(begin())` 取末尾。
+- 现状：R9 引入 `msg_tail_` 尾窗镜像，命中即 O(limit) 倒序取；只有**会话首次读**
+  重建尾窗时重放一次（`tail_rebuilt_` 每会话只标记一次），之后不再扫。
+  仍未做：段存储倒序读（末窗超出 `kMsgTailCap=512` 且未重建时，单次成本仍为
+  `kReplayLimit` 条解码）。
 
-**R3 事件编码每事件重复计算三次**（中）
-- 证据：`src/logdb/src/store.cpp` append 路径 `canonical_bytes` 估尺寸 →
-  `seal`/`chain_hash(canonical_bytes)` → `encode_envelope` 内部再算一次。
-- 影响：会话 loop 上每事件 3× 编码 CPU（`kGroupMax=64` 批放大）。
-- 建议：`encode_envelope` 返回编码后字节与哈希，上层复用；不做三遍。
+**R3 事件编码每事件重复计算三次**（中）——**已修（同 R11，本段为存档）**
+- 原状：`canonical_bytes` 估尺寸 → `seal`/`chain_hash(canonical_bytes)` →
+  `encode_envelope` 内部再算一次。
+- 现状：见 R11（`encode_envelope(env, canonical)` 重载复用同一次规范编码）。
 
 **R4 配置副本仍在每拍重建**（低）
 - `DeliberationConfig` 每拍栈上组装是可接受的（无持久双源），
@@ -159,11 +178,13 @@
   反向验证已做：把 `SessionRuntime::key` 改回手写小端 → `== kBe` 断言变红
   （实测 `0x0807060504030201`，预期 `0x0102030405060708`）。
 
-**R11 单事件规范编码 4–5 次**（高）
-- `emit_fact` 先 seal（`session_runtime.cpp:646`）→ store 覆写 prev_hash 后再次 seal
-  （`store.cpp:327-331`）→ `encode_envelope` 再算 canonical_bytes（`envelope.cpp:31-35`）
-  → `decode_envelope` 校验再算（`envelope.cpp:62`）→ tier 镜像又算（`tier.cpp:43`）。
-- 建议：`encode_envelope` 返回 canonical+hash 供 store 直接 raw 写入。
+**R11 单事件规范编码 4–5 次**（高）——**已修（本段为原始取证存档）**
+- 原状：`emit_fact` seal → store 覆写 prev_hash 再 seal → `encode_envelope` 再算
+  `canonical_bytes` → `decode_envelope` 校验再算 → tier 镜像又算。
+- 现状：`store.cpp` 的 append 路径改为 `encode_envelope(env, canonical)` 重载，
+  seal 与编码**共用同一次** `canonical_bytes`（代码注释即以 "R11：" 标注）。
+  剩余：`decode_envelope` 的校验重算属读侧（无法省——校验就是要重算），
+  tier 镜像复用同一批字节。
 
 ## 3. 热路径阻塞、锁与资源
 
