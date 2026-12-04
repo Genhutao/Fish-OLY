@@ -94,4 +94,5 @@ cost.recorded(actor, on_behalf_of, tier, tokens, 引用)  —— 唯一记账事
 | §2「Σ children ≤ self_limit 硬不变量」 | 改为 `allocated + leased_inflight ≤ self_limit`；借入只吃父未分配池，带过期归还 | C7 / P28 |
 
 补充：`QuotaTree` 已接入准入管线的 `QuotaLease` 阶段；BYOM 请求不占用服务端 token 预算，
-但引擎侧决策次数仍受配额约束。配置包络 Envelope 当前不可热调——见 docs/16 L5。
+但引擎侧决策次数仍受配额约束。Envelope 的 `merge`/`finalize` 已可注入（R11），
+运营下发入口仍未接——见 docs/16 §6.11。

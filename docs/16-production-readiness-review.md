@@ -101,7 +101,7 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
   （`src/logdb/src/store.cpp:370+`，`index_` + `upper_bound`），
   `build_index()` 与 `index_batches()` 已落地（`store.hpp:63`）。部分修复。
 
-### 2.2 仍存在
+### 2.2 历史取证（逐条标注状态；当前真实剩余只看 §0.1）
 
 **R1 `GET /sessions/{id}` 每次从创世全链扫描**（高）——**已修（本段为原始取证存档）**
 - 原状：`replay(*sid, 0, kReplayLimit)` 只为取第一条 `session.created`。
@@ -113,20 +113,20 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 - 原状：每次 `replay(sid, 0, kReplayLimit)` 再 `erase(begin())` 取末尾。
 - 现状：R9 引入 `msg_tail_` 尾窗镜像，命中即 O(limit) 倒序取；只有**会话首次读**
   重建尾窗时重放一次（`tail_rebuilt_` 每会话只标记一次），之后不再扫。
-  仍未做：段存储倒序读（末窗超出 `kMsgTailCap=512` 且未重建时，单次成本仍为
-  `kReplayLimit` 条解码）。
+  已修（R13）：段存储 `read_tail` 按批次索引倒走，首读不再全链解码；
+  尾窗未命中时回退 `read_range`，成本上界与旧路径相同。
 
 **R3 事件编码每事件重复计算三次**（中）——**已修（同 R11，本段为存档）**
 - 原状：`canonical_bytes` 估尺寸 → `seal`/`chain_hash(canonical_bytes)` →
   `encode_envelope` 内部再算一次。
 - 现状：见 R11（`encode_envelope(env, canonical)` 重载复用同一次规范编码）。
 
-**R4 配置副本仍在每拍重建**（低）
+**R4 配置副本仍在每拍重建**（低，**已收口**：`apply_effective_values` 唯一映射点 + 字段台账用例）
 - `DeliberationConfig` 每拍栈上组装是可接受的（无持久双源），
   但 `config::Values ↔ DeliberationConfig` 字段映射是手写逐字段拷贝，
   加字段时易漏。建议加 compile-time 字段清单或统一的 view 结构。
 
-**R5 快照 upcaster 链冗余**（保留）
+**R5 快照 upcaster 链冗余**（保留，**已补淘汰窗口**：头注判据 + `session.snapshot.upcast` WARN）
 - `snapshot` v1/v2/v3 相邻 upcaster 是**必要的历史兼容冗余**，不建议合并；
   但需在文档中标注淘汰窗口（当前缺失）。
 
@@ -150,11 +150,9 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 - `config::Weights` → `config::Values::weights`/`Patch::weights` →
   `session::AttentionWeights` → `DeliberationConfig::weights`，每拍逐字段拷贝 8 个数
   （`deliberation.cpp:93-95`）。
-- 更严重：`config::Values::budgets` 与 `session::SlotBudgets::share` 两套，
-  **且 `assemble_board` 调用时根本没传 budgets**（`deliberation.cpp:195`）——
-  配置面预算对行为零影响，但 `content_id` 声称「同 id 同行为」。
-- 建议：`using AttentionWeights = config::Weights`；统一 Slot 枚举与地板表；
-  把 `Effective.budgets` 真正传入 `assemble_board`。
+- 上述两项均已收口（R22/R2）：预算随配置快照传入 `assemble_board`，
+  `AttentionWeights` 改为 `config::Weights` 别名。保留本段原始取证只为解释
+  「为什么 content_id 一度说谎」——同 id 不同行为的根因是配置未下传执行面。
 
 **R8 canon 四种形态 + presence 五份**（高，**canon 指针历史已修 R23；其余取证后判定不需要改**）
 - canon 指针历史（**已修 R23**）：`recover` 此前只从最终 canon 构造 `Pointer`，`history`
@@ -228,7 +226,7 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
   （`server.cpp:801-820`）。已修复。
 - **B11 无界增长**：见 2.1，已加界。
 
-### 3.2 仍存在
+### 3.2 历史取证（逐条标注状态；当前真实剩余只看 §0.1）
 
 **P1 `GET /sessions/{id}` / `GET /messages` 全链扫描在 api io 线程**——**已收口（R13）**
 - 元数据读已为 O(1)（R1，直读 registry）；消息首读改走
@@ -250,7 +248,7 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 - 建议：序列化下沉到 api io 线程（只投 `EventEnvelope` 引用或拷贝），
   会话 loop 只做领域状态收口。
 
-**P4 cmd 表清扫是 O(n) 的偶发尖峰**（低）
+**P4 cmd 表清扫是 O(n) 的偶发尖峰**（低，**已修 R14**：队首逐条常驻扫，每次 ≤64 条）
 - `sweep_cmds_()` 里 `std::erase_if(cmds, ...)` 是全表扫（`server.cpp:401`），
   虽然只在超容量时触发，但 4096 条 × 60 次/秒的写路径会造成周期性抖动。
 - 建议：TTL 轮转分桶，避免全表 erase_if。
@@ -262,8 +260,9 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
   sid 缓存已打开的 store；命中即 `read_range`，不再二次 open。
   **缓存安全性已核**：`read_range` 每次 `list_segments(dir_)` 重新列目录并顺序读到
   EOF，所以①新追加批次可见②轮转后的新段可见；陈旧索引只多付解码成本，不截断。
-- 仍在：replay 本身仍在 io 线程执行（P1 的真问题）。深史会话的一次 REST 读会推迟
-  同分片的 WS 帧——需要"读窗口缓存/倒序索引"才能移出，属计划项而非遗漏。
+- 已修（R13）：首读取 `read_tail`，不再全链重放；后续读走尾窗镜像。
+  `replay()` 保留给需要全流的语义（幂等集 / 配置补丁 / 回滚），它仍在 io 线程，
+  但这是**语义要求**，不是性能遗漏（见 R8 的同类辨析）。
 
 **P6 fsync 实际未启用（D1，高）——已修（§6 注册表；本段为原始取证存档）**
 - 原状：`fsync_on_commit = false`，全仓无处置真；`sync()` 只 `fflush`。
@@ -287,8 +286,9 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 - **已补测试（R26）**：`test_drain_polling.cpp` 用"post 被丢弃"模拟通知丢失，
   钉住四条判据（镜像不推进 / 数据已落盘 / 下拍收束 / 单槽可再受理）。
   反向验证：删掉 `run_ready_completions()` → `0 == 1` 按预测红。
-- 仍在：`done` 依赖 writer 线程存活；writer 整体卡死时轮询也救不了（属进程健康，
-  需独立看门狗，不在单会话层解决）。`coalesce_ms` 与容量尚未从 `ServerConfig` 注入（L4）。
+  仍在：`done` 依赖 writer 线程存活；writer 整体卡死时轮询也救不了（属进程健康，
+  需独立看门狗，不在单会话层解决）。`coalesce_ms` / 容量 / `group_max` 已从
+  `ServerConfig` 注入（L4 + R15），本句旧状态作废。
 
 **P9 门禁盲区（高）——同步 IO 已覆盖（R25），其中一条原判有误**
 - `gate_scan.hpp` 已覆盖 `std::jthread`（与 `std::thread` 同禁）。
@@ -311,9 +311,9 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 | `kMailboxSlots=1024` | `remote.hpp:45` | BYOM 同时在途上限，**直接锁死吞吐** | 参数化，按客户端数配置 |
 | `kOutboxCapacity=64` | `remote.hpp:49` | 每客户端待下发队列，慢客户端会被拒 | 参数化，与客户端协商 |
 | `kMaxInflight=256` | `gateway.hpp:325` | 网关每分片异步在途上限 | 参数化（编译快照） |
-| `kShards=8` | `credential_pool.hpp:85` | 凭据池分片数，按 key 数线性扩展时锁死 | 配置化 |
-| `kReplayLimit=10000` | `server.cpp:45` | REST/WS 重放上限，与 R1/P1 组合 | 改索引后自然消解 |
-| `kGroupMax=64` | `writer_lane.hpp:166` | 组提交批大小，影响写吞吐 vs 延迟 | 参数化 |
+| ~~`kShards=8`~~ | `credential_pool.hpp` | 已改为构造参数（§6.5） | 已完成 |
+| `kReplayLimit=10000` | `server.cpp` | 全流读预算；首读已走 `read_tail`（R13） | 保留：幂等集/回滚语义仍需全流 |
+| ~~`kGroupMax=64`~~ | `writer_lane.hpp` | 已改为 `Options::group_max`（R15） | 已完成 |
 | `kSeenCap=8192` | `session_runtime.hpp:87` | 幂等窗口；超出后重投递视同新命令 | 有意为之，文档标注 |
 | `kMaxDepth=8` | `lineage.hpp:39` | fork 链深上限（03 §4 默认） | 有意为之，配置可覆盖 |
 | `kWriterThreads=1` | `log.cpp:26` | 日志 writer 线数，P25 预算表登记 | 有意为之 |
@@ -408,14 +408,14 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 | 模块 | 外部生产者 | 判定 |
 |---|---|---|
 | seam | 0 | 仅测试；可逆注册 seam 未接宿主 |
-| sandbox | 0 | 仅测试；沙箱闸未接 deliberation |
+| sandbox | 已接 | 工具执行强制点（18 §5.8/§5.14）；进程后端仍 fail-closed（有意） |
 | lineage | 0 | 仅测试；fork/flatten 未接 api |
-| reflection | 0 | 仅测试；反思层未接 P3 车道 |
+| reflection | 已接 | 语义并入会话反思（18 §5.6）；独立 `ReflectionHost` 仍零消费者 |
 | tier | 0 | 仅测试；PG tierer 未接归档流 |
 | rpc | 0 | 仅测试；通道复用未接 Transport |
 | remote | 1 | 网关已接，api 面未接 |
-| schedule | 0 | 仅测试；宿主排程未接拍泵 |
-| artifact | 0 | 生产仅 Gate A 种子（tests） |
+| schedule | 0 | 仅测试；`*_name()` 枚举转字符串已删（R9） |
+| artifact | 0 | 仅测试；`*_name()` 已删（R9） |
 | skill | 1 | ToolHost 已接目录就绪性 |
 | quota | 1 | 网关/准入已接 |
 
@@ -434,15 +434,20 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 - `docs/14-m2-engineering-plan.md` 混杂四类内容：
   ① 历史审计（§1）、② 实施计划（§2-3）、③ **仍有效的设计修订**（§4.1）、
   ④ 风险与索引（§5-6）。
-- §4.1 的 5 条设计语义修订**从未拆入** docs/00/02/07/09/13：
+- §4.1 的 5 条设计语义修订**已拆入** docs/00/02/07/09/13（各文档末尾
+  「工程修订（原 14 号文档 §4.1 拆入）」段）：
   - 同种子逐字节一致限定为同版本（Gate A/B）→ 应入 docs/13
   - 线程预算表替代「线程数=核数」→ 应入 docs/00
   - 只读工具结果可缓存 → 应入 docs/07
   - 配额树不变量改为 `allocated + leased_inflight ≤ self` → 应入 docs/09
   - canon.switch 版本指针 → 应入 docs/02
-- 后果：读者看 docs/00–13 得到的是 v1.0 语义，与实现不符。
+- 历史后果（已消除）：拆分前读者看 docs/00–13 得到的是 v1.0 语义；
+  拆分后以各专题文档的「工程修订」段为准，docs/14 §4.1 仅作历史源。
 
 ## 6. 改造优先级
+
+> 下方 §6.1–§6.13 是**历史批次存档**（每批的原始取证与反向验证）。
+> 当前状态以 §0.1 与 §7 为准；不要按这些小节的标题判断现存缺口。
 
 1. **P0 性能**：R1/P1（会话元数据索引 + REST 读索引）；
 2. **P0 正确性**：FIX-4（无快照目录无法恢复）与 FIX-5（尾窗重启截断）已修并有回归；
@@ -569,9 +574,7 @@ R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
 
 ### 已完成（备查）
 
-R1 元数据 O(1) 读、P3 零订阅者跳过序列化、R11 编码单次化、P5 replay 缓存、
-P6 fsync 生产启用、fan 表 RCU、游标原子化、共享帧零拷贝、入口容量参数化、
-R9 尾窗重建、S2（原判过期，已有轮询兜底）、A4、G5。
+见 §6.1–§6.13 十三批存档与 docs/21 Wave A–E。此处不再逐项复述。
 
 ### A-EX 执行器层（高，剩余 3 项）
 

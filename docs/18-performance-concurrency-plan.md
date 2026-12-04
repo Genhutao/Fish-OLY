@@ -1,8 +1,8 @@
 # 18 · 全链条性能与并发改造计划
 
-> 本文是**统一的改造计划**，取代散落在 `16-production-readiness-review.md`、
-> `17-memory-persona-proposal.md` 中的执行顺序表述。前文保留为取证与提案档案，
-> 本文只回答：**当前事实是什么、按什么顺序改、每步怎么证明改对了**。
+> 本文是**性能与并发改造的实施档案**（Wave 0–5 的取证、做法、判据、反向验证）。
+> 当前执行顺序与剩余项以 `21-dev-schedule.md` 为准；本文的"计划"部分是历史记录，
+> 不要按小节标题判断现存缺口（已完成项正文已逐条标注）。
 >
 > 触发：用户要求面向「相当规模的用户并发」打磨性能——不只召回，而是全链条；
 > 减少串行、阻塞与锁竞争，采用更高性能但不损害功能性的算法，
@@ -15,11 +15,10 @@
 
 ## 0. 一句话结论
 
-读侧热点（召回）已完成两轮根本改造并实测 10.7×（91.7ms → 8.6ms）；
-**下一阶段真正的瓶颈不在单条算法，而在线程归属**——CPU 密集工作仍跑在 reactor
-（会话 loop）上，且所有会话的持久提交共用**一条 writer 线程**。
-参考项目的核心纪律「reactor 不跑 CPU、固定线程预算、少锁状态、有界队列」在我方
-**只做了一半**。计划按 Wave 0–5 推进，先固化测量与门禁，再做 CPU offload 和写侧分片。
+读侧热点（召回）经两轮根本改造实测 10.7×（91.7ms → 8.6ms，Release 0.31ms）；
+Wave 0–5 的主体已落地：ComputePool 召回 offload、WriterLane 按 store 分片、
+同步 IO 纳入门禁、尾读与记忆册落盘。当前剩余项见 `21-dev-schedule.md`，
+本文保留各 Wave 的原始判据与反向验证作为防回退档案。
 
 ---
 
@@ -69,7 +68,7 @@
 
 ---
 
-## 3. 已完成（本轮，待提交）
+## 3. 已完成（实施记录，均已提交）
 
 ### 3.1 指纹发布期预计算
 - 热点：每候选一次 SHA-256（`fingerprint(e)`）。
@@ -149,19 +148,24 @@
 - **C3 KV cache 前缀稳定**：摘要输入构造为对话真前缀（接线 LLM 时落地）。
 - **C4 摘要事实覆盖**：`shadowed_seqs` 已保可追溯；补齐"尾部事实不丢"的语义校验。
 
-### 4.3 原计划未完成（继续有效）
-- `16 §7` P2 架构接线：`server_main` 的 `gateway::Domain` 实例化、`SessionRouter::rebind`
-  会话迁移、身份多片 + `Shard` 持注册表引用、9 个未接线模块、`ToolHost` 生产 attach。
-- `16 §7` P1：`config::Values` → `Gateway::Caps` 装配、运营下发通道（Envelope 已可注入，
-  入口未注入）。
-- `17 §4`：P1 角色一致性可测、P3 关系事件化、M2 乘法闸、M3 分层存储；向量检索保持推迟。
-- 15 个零调用 `*_name()`：接诊断日志或删除。
+### 4.3 原计划未完成（逐条标注现状）
+- ~~`gateway::Domain` 实例化~~ **已完成**（§5.0/§5.1）：`server_main` 按 `OLY_LLM_HOST`
+  建 HTTP/Fake provider，`Domain::create` + 按会话选 gateway + 同 loop executor。
+- ~~`ToolHost` 生产 attach~~ **已完成**（§5.14）：内置工具随装配启用，外部工具 fail-closed。
+- ~~15 个零调用 `*_name()`~~ **已完成（R9）**：artifact ×3 / schedule ×2 / seam ×1 已删。
+- **仍缺**：`SessionRouter::rebind` 会话迁移、身份多片 + `Shard` 持注册表引用、
+  其余未接线模块（见 16 §7 / 21 Wave D，均需架构裁决）。
+- **仍缺**：`config::Values` → `Gateway::Caps` 自动装配（两者是不同参数域，见 R30）、
+  运营下发通道（Envelope 已可注入，入口未注入）。
+- `17 §4` 的 P1/P3/M2/M3 与向量检索均属提案，保持推迟；当前以 21 Wave A–E 为准。
 
 ---
 
-## 5. 改造计划（Wave 0–5）
+## 5. 改造记录（Wave 0–5）
 
 > 每一波都有：**目标 / 做法 / 判据 / 反向验证**。不设拍脑袋阈值；阈值来自 Release 实测基线。
+> 这是**实施档案**：已完成的小节标题仍保留当时的编号与措辞，正文逐条标注了最终状态。
+> 当前剩余项只看 `21-dev-schedule.md`。
 
 ### Wave 0 — 固化测量与门禁（先做，成本低、防回退）
 
@@ -889,10 +893,10 @@ sandbox 404（未注册名字）、401；门禁登记新增 3 处锁；server �
 
 ## 7. 与其他文档的关系
 
-- `16-production-readiness-review.md`：架构债取证档案；本文 §4.3 继承其 §7。
+- `16-production-readiness-review.md`：架构债取证档案；当前剩余项以 `21-dev-schedule.md` 与 `22-decisions.md` 为准。
 - `17-memory-persona-proposal.md`：记忆/角色提案档案；本文 §3 固化其已落地部分，
   §4.2 继承其契约项。
-- 本文是**执行顺序的唯一权威**；后续变更先改本文，再同步前文。
+- 执行顺序的权威已迁至 `21-dev-schedule.md`；本文是性能判据与反向验证的档案。
 
 ---
 
@@ -927,7 +931,7 @@ sandbox 404（未注册名字）、401；门禁登记新增 3 处锁；server �
 | `src/session/src/session_runtime.cpp:1312,1369` | `BatchSlot` cv 等待 | ⚠️ 仅阻塞形态 `drain()`（测试/直连）；生产走 `drain_async`。保留但需在文档标注 |
 | `GatewayAsync::drive` deadline timer | 应答后不 cancel | ✅ **已修**（§5.1）：完成即撤销 |
 | `DeliberationDriver` 召回 | 曾在会话 loop 内联 O(N) | ✅ **已修**（Wave 1）：`ComputePool` offload，池满内联回退 |
-| `Store::publish()` 全册重制 | 反射批触发，O(N) | ⏳ 未接线（生产零调用）；接线时**不得在会话 loop 直跑**，走增量 COW 或计算池 |
+| ~~`Store::publish()` 全册重制~~ | 反射批触发，O(N) | ✅ **已修（R17）**：MemoryWriter 一次排空后只 publish 一次；且异步 tick 已接 `maybe_reflect`（生产路径） |
 | `SessionRuntime::snapshot_now()` | 同步写快照文件 | ⏳ 未接线（仅测试调用）；接线时必须走 writer 线程/后台，禁止在 reactor 写盘 |
 | `ReflectionHost::run_pending()` | 归纳批 + `publish` | ⏳ 未接线；接线时作为后台任务，不占会话/网关 loop |
 | `assemble_board` / `render_prompt` | 每拍每角色，CPU + 分配 | ⏳ 评估：量大时纳入 Wave 3 缓冲池化 |

@@ -208,5 +208,5 @@ struct Relationship {
 |---|---|---|
 | §4「改世界观只能 fork」 | 新增 canon 版本指针与在线切换（`canon.switched`），**默认关闭**；历史 message 不携带 canon 字段，provenance 不被追改 | C5 / P26 |
 
-注意：现行实现的 canon 类型尚未统一为 ContentId，且恢复后指针 history 为空
-（`effective_at` 依赖 history）——见 docs/16 R8。这是已知待修项，不代表修订被撤回。
+注意：canon 指针历史已由 R23 修复——`replay` 折 `session.created` 与 `canon.switched`
+还原完整 `history`，`Pointer::restore` 校验位点严格递增。canon 类型统一仍是后续项。
