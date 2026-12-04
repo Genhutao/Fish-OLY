@@ -8,6 +8,7 @@
 #include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/logdb/store.hpp"
+#include "oly/memory/memory_persist.hpp"
 #include "oly/session/explain.hpp"
 
 #include <boost/asio.hpp>
@@ -286,6 +287,8 @@ bj::object event_to_json(const events::EventEnvelope& e, const std::string_view 
 constexpr std::size_t kCmdCap = 4096;
 constexpr std::size_t kCmdEventsCap = 16;
 constexpr uint64_t kCmdTtlMs = 3600'000;
+// P4：每次清扫的固定预算（摊还而非一次性扫全表）。
+constexpr std::size_t kCmdSweepBudget = 64;
 struct CmdStatus {
     std::string state = "accepted";   // provisional：受理即登记，事件到达后校准
     uint64_t inserted_ms = 0;
@@ -526,23 +529,28 @@ struct Server::Impl {
                                          .count());
     }
 
-    // B11 摊还清扫：超容量先 TTL 后 FIFO（插入时机调用，均摊 O(1)）
+    // B11 摊还清扫（P4 细化：不再全表 erase_if）。
+    // 原实现"超容量即对全表 erase_if + 全队列 erase_if"——一次请求里
+    // 扫 4096 项并重建队列，是偶发尖峰（而它恰好发生在用户请求路径上）。
+    // cmd_order_ 是插入序，且 inserted_ms 沿它单调不减 ⇒ 从队首弹就是
+    // TTL 顺序，碰到首条未过期即可停。每次只处理 kCmdSweepBudget 条，
+    // 总成本不变但被摊平到 O(1)/次；残留项在弹出时顺手回收。
     void sweep_cmds_() {
-        if (cmds.size() <= kCmdCap && idem.size() <= kCmdCap) return;
         const auto now = now_ms_();
-        std::erase_if(cmds, [&](const auto& kv) { return now - kv.second.inserted_ms > kCmdTtlMs; });
-        while (cmds.size() > kCmdCap) {
+        for (std::size_t n = 0; n < kCmdSweepBudget && !cmd_order_.empty(); ++n) {
             const auto it = cmds.find(cmd_order_.front());
-            cmd_order_.pop_front();
+            const bool expired =
+                it != cmds.end() && now - it->second.inserted_ms > kCmdTtlMs;
+            if (!expired && cmds.size() <= kCmdCap) break;   // 队首未过期且不超容
             if (it != cmds.end()) cmds.erase(it);
+            cmd_order_.pop_front();   // 队列残项（被容量扫掉的 id）就地回收
         }
-        while (idem.size() > kCmdCap) {
+        for (std::size_t n = 0; n < kCmdSweepBudget && !idem_order_.empty() && idem.size() > kCmdCap;
+             ++n) {
             const auto it = idem.find(idem_order_.front());
             idem_order_.pop_front();
             if (it != idem.end()) idem.erase(it);
         }
-        // 命令删除后命令序队列可能残留（provisional 先登记、清扫仅按需触发）
-        std::erase_if(cmd_order_, [&](const std::string& k) { return !cmds.contains(k); });
     }
 
     // 车道深度读面（P0..P3 顺序即优先级，与 Gateway::Caps::lane_depth 同序）
@@ -559,16 +567,15 @@ struct Server::Impl {
                           {"cooldown_ms", b.cooldown_ms}};
     }
 
-    // 只读重放（REST 历史 / WS sync；与写端共享段文件）
+    // 只读 store 取用（REST 历史 / WS sync；与写端共享段文件）
     // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
-    Result<std::vector<events::EventEnvelope>> replay(const domain::SessionId sid,
-                                                      const uint64_t from,
-                                                      const std::size_t limit) const {
+    Result<std::shared_ptr<logdb::SegmentStore>> replay_store(
+        const domain::SessionId sid) const {
         const auto key = domain::ulid_key(sid);
         {
             const auto snap = replay_stores_.load(std::memory_order_acquire);   // 无锁读
             const auto it = snap->m.find(key);
-            if (it != snap->m.end()) return it->second->read_range(from, limit);
+            if (it != snap->m.end()) return it->second;
         }
         auto opened = logdb::SegmentStore::open(
             owner->cfg_.store_root / sid.str(),
@@ -578,16 +585,35 @@ struct Server::Impl {
         // CAS 换表（并发首开只会多重 open 一次，最终同值实例；读侧始终看到完整表）
         for (;;) {
             const auto cur = replay_stores_.load(std::memory_order_acquire);
+            if (const auto hit = cur->m.find(key); hit != cur->m.end()) {
+                return hit->second;   // 并存首开：用先入表者（二者结果都对，只是索引新旧不同）
+            }
             auto next = std::make_shared<ReplayStores>(*cur);
             next->m.insert_or_assign(key, store);
             auto expected = cur;
             if (replay_stores_.compare_exchange_strong(expected, std::move(next),
                                                       std::memory_order_acq_rel,
                                                       std::memory_order_acquire)) {
-                break;
+                return store;
             }
         }
-        return store->read_range(from, limit);
+    }
+
+    Result<std::vector<events::EventEnvelope>> replay(const domain::SessionId sid,
+                                                      const uint64_t from,
+                                                      const std::size_t limit) const {
+        const auto store = replay_store(sid);
+        if (!store) return unexpected(store.error());
+        return store.value()->read_range(from, limit);
+    }
+
+    // P1 尾读：首读尾窗只需"最后 N 条消息"，不必从创世解码到 kReplayLimit。
+    // 记录预算与旧路径对齐（≤ kReplayLimit），保证任何情况下都不会比改造前更慢。
+    Result<logdb::SegmentStore::TailRead> replay_tail(const domain::SessionId sid,
+                                                     const std::size_t limit) const {
+        const auto store = replay_store(sid);
+        if (!store) return unexpected(store.error());
+        return store.value()->read_tail(~0ull, limit, "message.appended", kReplayLimit);
     }
 };
 
@@ -1279,16 +1305,28 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             // R9 修复：首次读把日志中的历史消息并入尾窗。不能清空 tail——
             // 长会话事件数超过 kReplayLimit 时 replay 覆盖不到近期消息，
             // 清空会丢掉进程启动后的增量；按 seq 合并去重才安全。
+            // P1：重建只需"最后 kMsgTailCap 条消息"——用尾读（按
+            // 批次索引倒着走）代替从创世读到 kReplayLimit 的全链解码。
+            // 记录预算耗尽（truncated）时回退到原全链路径：宁可慢一次，
+            // 不能把"截断的尾窗"当成完整历史（读端无法区分）。
             if (!impl.tail_rebuilt_.contains(tail_key)) {
-                const auto hist = impl.replay(*sid, 0, kReplayLimit);
+                auto hist = impl.replay_tail(*sid, kMsgTailCap);
                 if (!hist) return err_res(500, "server_overloaded", hist.error().message);
+                std::vector<events::EventEnvelope> hist_env;
+                if (hist.value().truncated) {
+                    auto full = impl.replay(*sid, 0, kReplayLimit);
+                    if (!full) return err_res(500, "server_overloaded", full.error().message);
+                    hist_env = std::move(full.value());
+                } else {
+                    hist_env = std::move(hist.value().events);
+                }
                 auto& tail = impl.msg_tail_[tail_key];
                 std::unordered_set<uint64_t> seen;
-                seen.reserve(tail.size() + hist.value().size());
+                seen.reserve(tail.size() + hist_env.size());
                 for (const auto& m : tail) seen.insert(m.seq);
                 std::vector<domain::Msg> merged;
-                merged.reserve(tail.size() + hist.value().size());
-                for (const auto& e : hist.value()) {
+                merged.reserve(tail.size() + hist_env.size());
+                for (const auto& e : hist_env) {
                     if (e.type != "message.appended" || !seen.insert(e.seq).second) continue;
                     codec::Decoder d(e.payload_bin);
                     const auto hist_actor = d.ulid();
@@ -1772,6 +1810,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     exec::WriterPool::Options wopt;
     wopt.lane.capacity = cfg.writer_capacity;
     wopt.lane.coalesce_ms = cfg.writer_coalesce_ms;
+    wopt.lane.group_max = cfg.writer_group_max;
     s->writer_lane_ = std::make_unique<exec::WriterPool>(wopt);
 
     auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096});
@@ -1815,6 +1854,24 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     // 记忆册容量治理：残窗每消息入册一条新指纹（旧条靠失效链隐藏），册随消息线性
     // 增长。给上界后 publish 会先丢最旧的**失效**条（活跃记忆一条不动）。
     s->memory_.set_capacity(cfg.memory_max_entries);
+    // R10 记忆册落盘（启动加速）：有快照就直接采用，不再把整段历史重新折一遍。
+    // 失败/缺失/损坏 → 退回重放。此处只 WARN 不报错：它是加速器，
+    // 不是启动前提（拿它当硬依赖会让"文件丢了"变成"服务起不来"）。
+    const std::filesystem::path mem_dump = cfg.memory_dump_path.empty()
+                                                ? cfg.store_root.parent_path() / "memory" / "mem.bin"
+                                                : cfg.memory_dump_path;
+    s->cfg_.memory_dump_path = mem_dump;
+    {
+        auto dump = memory::load_memory_dump(mem_dump);
+        if (!dump) {
+            OLY_LOG_WARN(memory, "mem dump load failed path={} -> full replay",
+                         mem_dump.string());
+        } else if (dump.value().has_value()) {
+            const auto n = dump.value()->items.size();
+            s->memory_.adopt(std::move(dump.value()->items));
+            OLY_LOG_INFO(memory, "mem dump adopted entries={}", n);
+        }
+    }
     // 关系路派生索引：写者线程在每次 publish 后从新 View 整册重建，原子换手。
     // 读端（召回）拿 shared_ptr 快照——索引的 proposer 捕获 this，必须活过整次召回。
     s->memory_writer_.set_on_publish(
@@ -1946,6 +2003,21 @@ void Server::stop() noexcept {
     impl_->threads.clear();
     impl_->guards_.clear();
     if (host_.has_value()) host_->quiesce();
+    // R10 记忆册落盘：停机是唯一"无写入"的时刻（不会与写者线程争夺）。
+    // 失败只告警：下次启动退回重放，不能因为它卡住停机。
+    if (!cfg_.memory_dump_path.empty() && memory_.candidate_count() != 0) {
+        // 必须先排空记忆写者：册的末尾几批可能还在它的队列里。
+        // 它本身不归 session/ writer 车道管，本处必须显式等待，
+        // 否则落盘的册比实际少一截——下次启动不会错（covered 不成立就全量重折），
+        // 但加速白做了。
+        memory_writer_.wait_idle();
+        auto items = memory_.export_entries();
+        if (const auto r = memory::save_memory_dump(cfg_.memory_dump_path, items); !r) {
+            OLY_LOG_WARN(memory, "mem dump save failed code={}", r.error().code);
+        } else {
+            OLY_LOG_INFO(memory, "mem dump saved entries={}", items.size());
+        }
+    }
     // R2：quiesce 拍的快照也在写者队列里——先排空再停池，确保文件已落盘。
     if (snapshot_writer_ != nullptr) snapshot_writer_->wait_idle();
     if (session_pool_ != nullptr) session_pool_->stop();

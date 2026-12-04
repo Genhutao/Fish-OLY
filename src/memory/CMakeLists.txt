@@ -4,4 +4,9 @@ target_sources(oly_memory PRIVATE
     src/memory.cpp
     src/fact_shape.cpp
     src/memory_writer.cpp
+    src/memory_persist.cpp
     src/summarizer.cpp)
+
+if(MSVC)
+    target_compile_definitions(oly_memory PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()

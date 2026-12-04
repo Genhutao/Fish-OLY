@@ -50,6 +50,9 @@ struct ServerConfig {
     // → 会话拍间重试；coalesce_ms 是聚合窗（挂起时长上界构成项）。
     std::size_t writer_capacity = 128;
     uint32_t writer_coalesce_ms = 2;
+    // 单组批数上界（L4 剩余：原编译期常量 64）。组越大 fsync 摊销越好，
+    // 但搬队列持锁越久；与 capacity 解耦——capacity 是背压面，group_max 是批面。
+    std::size_t writer_group_max = 64;
     // 网关上限（R3：此前 server_main 恒传 Caps{} 默认值，部署期无法定容）。
     // 在途上限无界 = 队列搬进内存；重试/换号是放大故障的手段，必须封顶。
     std::size_t gw_max_inflight = 256;
@@ -69,6 +72,11 @@ struct ServerConfig {
     // 记忆册条目上界（0 = 不限）：超界时丢最旧的失效条（残窗链的考古层），
     // 活跃条与保留窗内的时间旅行不受影响。
     std::size_t memory_max_entries = 200000;
+    // R10 记忆册落盘（启动加速）：盘上文件的路径。空 = 不落盘（测试/直连形态）。
+    // 装配置时留空会由 `store_root` 的父目录派生（<root>/memory/mem.bin）。
+    // 册仍是**事实流的确定性派生**，这份文件只是重算结果的缓存：缺失/损坏/版本
+    // 超窗一律退回重放，绝不改变语义。
+    std::filesystem::path memory_dump_path;
     // R4 运营下发：平台包络（启动期从 OLY_ENVELOPE_FILE 读入，缺省 = 进程内常量）。
     // **同一份**包络贯穿会话预检与 finalize——两处取不同源会让"承诺边界"与
     // "实际钳制"分歧（§6.11 的教训）。

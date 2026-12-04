@@ -66,6 +66,15 @@ struct DeliberationConfig {
     float sat_gain = 0.5f;                   // τ_speak 随饱和度上调增益：预算将尽 → 群体"今日话少"
 };
 
+// ── 08 §1：生效配置 → 运行面（**唯一映射点**）────────────────
+// 为什么要抽成独立函数而不在 evaluate() 里直接拷：
+//   配置面的承诺是"同 id 同行为"——如果某个
+//   Values 字段没有在此接线，改它只会改 content_id、行为不变，
+//   归因就是假的。集中在这里 + 用例逐字段探针（test_values_mapping），
+//   新增字段时至少会在一处可见地面对完整清单。
+// log_level 不在此映射：它是进程全局日志级别（末写者胜），不属会话行为面。
+void apply_effective_values(const config::Values& v, DeliberationConfig& face);
+
 // 行动解释（11 §5 的内核形态）：一次决策（发言或被记沉默）的全部归因原料。
 // API 端点（10 §4.8）后续批经 runtime 组装下发；本形态供测试/审计/可观测。
 struct DecisionTrace {

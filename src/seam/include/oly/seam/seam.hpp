@@ -46,7 +46,6 @@ namespace oly::seam {
 // 三类分发通道：observe 观察者（结果只记录不阻断）；waterfall 策略链
 // （逐钩子改写值，任一钩子可短路）；serial 串行链（导演停止点，stop 停链）。
 enum class HookKind : uint8_t { Observe = 1, Waterfall = 2, Serial = 3 };
-const char* hook_kind_name(HookKind k);
 
 struct HookOutcome {
     bool modified = false;   // waterfall：改写了 value

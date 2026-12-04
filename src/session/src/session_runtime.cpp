@@ -320,6 +320,30 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
     // 新消息永远进不了反思（记忆面再次永久惰性）。这是 M1 接线时埋下的坑。
     ReflectionCursor c{persona, full_windows(sess->messages.size(), reflection_policy_), 0, 0, {}, {}};
     c.last_tail_count_ = sess->messages.size() - c.full * reflection_policy_.window_msgs;
+    // R10 启动加速：册里已折到本会话末条消息 ⇒ 历史已在册（落盘恢复），
+    // 不必重折。此时只需把**残窗**折一次（< window_msgs 条）就能恢复游标链尾
+    // （tail_id 是下一个残窗 supersedes 的目标）。否则后续增量会断链——新残窗
+    // 不取代旧残窗，两条同时活着，召回会拿到两份"当前场景"。
+    const bool covered =
+        !sess->messages.empty() && memory_->covered_seq(id_, persona) >= sess->messages.back().seq;
+    if (covered) {
+        const auto* pr = registry_->principal(persona);
+        const auto owner = pr != nullptr ? pr->owner : persona;
+        auto tail = reflect_memory(sess->messages, id_, persona, owner, reflection_policy_,
+                                   c.full, {});
+        c.tail = tail.tail_id;
+        c.fact_count_ = sess->messages.size();
+        if (!tail.entries.empty()) {
+            if (memory_writer_ != nullptr) {
+                if (!memory_writer_->try_submit(tail.entries)) c.pending = std::move(tail.entries);
+            } else {
+                (void)memory_->submit_candidates(tail.entries);
+                memory_->publish();
+            }
+        }
+        reflection_.push_back(std::move(c));
+        return;
+    }
     if (!sess->messages.empty()) {
         const auto* pr = registry_->principal(persona);
         const auto owner = pr != nullptr ? pr->owner : persona;

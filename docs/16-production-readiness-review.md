@@ -24,14 +24,25 @@
 | R6 身份主表双源 | `IdentitySnapshot.sessions` 恒空，权限裁决常驻"注册表兜底"分支 | **需架构裁决**（会话主表归谁 = D0） |
 | L1 会话迁移 | `SessionRouter` 生产零引用；分片数在部署期定容，改配置即错路由 | 大工程，需单独排期 |
 | L3 身份域单片 | 固定 `create(1)`，身份变更吞吐单点 | 中工程（身份路由改造） |
-| P1 首次读在 io 线程 | `GET /messages` 首读重放一次（`kReplayLimit`），之后走尾窗 O(limit) | 需倒序索引或异步化 |
 | P7 ERROR 同步旁路 | err+ 在调用线程直写（文件 sink 内部锁），不变量违例必达的**有意取舍** | 洪峰下有热点 |
-| L4 剩余 | `credential_pool kShards=8`、writer `kGroupMax=64` 仍是编译期常量 | 低 |
-| P4 cmd 清扫 | 超容量才触发，语义正确；全表 `erase_if` 是偶发尖峰 | 低 |
-| P2 `fan_mu` / L7 防御上限 / R5 upcaster | 有意保留（低频锁、安全上界、历史兼容） | 不需要改 |
+| P2 `fan_mu` / L7 防御上限 | 有意保留（低频锁、安全上界） | 不需要改 |
 
 已核实**已修**、不必再看正文标题的：R1、R2（尾窗缓解）、R3、R7、R8（canon 历史）、
 R9、R10、R11、P3、P5、P6、P8、P9（同步 IO）、L2、L5、L6。
+
+**2026-12-05 本轮已清八项**（每项都有正向验收；详见 docs/18 §5.7 R13–R17）：
+
+| 项 | 结论 | 形态 |
+|---|---|---|
+| P1 首次读在 io 线程 | ✅ `SegmentStore::read_tail`：按批次索引**倒着**走，首读只解码尾部若干批 | 记录预算与旧路径对齐（≤ kReplayLimit），消耗尽即回退全链 |
+| P4 cmd 清扫 | ✅ 队首逐条常驻扫（每次 ≤ 64 条），不再全表 `erase_if` | 总成本不变，尖峰被摊平 |
+| L4 剩余 | ✅ writer `group_max` 可配（`OLY_WRITER_GROUP_MAX`）；`credential_pool` 写时已是构造参数 | 参数化收尾 |
+| R5 upcaster 淘汰窗口 | ✅ 头注写明判据与动作；load 命中旧版发 `session.snapshot.upcast` WARN | 淘汰从"永远留着"变成"有取证渠道" |
+| R4 配置字段映射 | ✅ `apply_effective_values` 唯一映射点 + 字段台账用例（`test_values_mapping`） | 字段数变化会直接报错 |
+| R9 零调用 `*_name()` | ✅ 6 个（artifact ×3 / schedule ×2 / seam ×1）已删 | 所属模块生产零消费者，接线时按需重建 |
+| R10 记忆册落盘 | ✅ `memory::save/load_memory_dump` + `Store::export_entries/adopt/covered_seq` | 纯加速：缺失/损坏/旧版一律退回重放 |
+| — 记忆写者成组发布 | ✅ `MemoryWriter` 一次排空所有在卷工作后只 publish 一次 | 启动期 N 会话的 O(N²) 整册重制 → O(1) 次 |
+
 
 ## 1. 结论摘要
 

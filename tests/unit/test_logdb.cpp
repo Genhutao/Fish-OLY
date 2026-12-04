@@ -272,3 +272,69 @@ TEST_CASE("P6 断电演练：半写文件 open 拒绝，截尾修复后可用", 
     REQUIRE(reread->size() == 5);
     REQUIRE(reread->back().seq == 4);   // 续写后 seq 连续（0..4）
 }
+
+TEST_CASE("P1 尾读：只解码末尾若干批，窗口与全量切片逐位一致", "[unit][logdb][tail]") {
+    const TempDir dir("tail");
+    oly::UlidFactory f([] { return 77; });
+
+    oly::logdb::StoreOptions opts;
+    opts.max_segment_bytes = 512;   // 强制多段：跨段倒走也要正确
+    auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+    REQUIRE(store.has_value());
+
+    // 30 批 × 3 条 = 90 条；其中第 3 条为 message.appended，其余为 tick（模拟真实事件构成）
+    for (int b = 0; b < 30; ++b) {
+        std::vector<oly::events::EventEnvelope> batch;
+        batch.push_back(make_event(f, "message.appended", static_cast<uint64_t>(b * 3 + 1)));
+        batch.push_back(make_event(f, "tick", static_cast<uint64_t>(b * 3 + 2)));
+        batch.push_back(make_event(f, "tick", static_cast<uint64_t>(b * 3 + 3)));
+        REQUIRE(store->append(batch).has_value());
+    }
+    auto all = store->read_range(0, 1000);
+    REQUIRE(all.has_value());
+    REQUIRE(all->size() == 90);
+
+    // ① 不限类型：最后 5 条 == 全量的末尾 5 条（逐位：seq + hash）
+    auto tail = store->read_tail(~0ull, 5);
+    REQUIRE(tail.has_value());
+    REQUIRE_FALSE(tail->truncated);
+    REQUIRE(tail->events.size() == 5);
+    for (std::size_t i = 0; i < 5; ++i) {
+        const auto& want = (*all)[all->size() - 5 + i];
+        REQUIRE(tail->events[i].seq == want.seq);
+        REQUIRE(tail->events[i].hash == want.hash);
+    }
+
+    // ② 类型过滤：最后 4 条 message.appended（每批恰 1 条 → 跨 4 批倒走）
+    auto msgs = store->read_tail(~0ull, 4, "message.appended");
+    REQUIRE(msgs.has_value());
+    REQUIRE(msgs->events.size() == 4);
+    REQUIRE(msgs->events.back().seq == 87);   // 第 30 批的首条（b=29 → 87；seq 从 0 起）
+    REQUIRE(msgs->events.front().seq == 78);  // b=26 → 78
+    for (const auto& e : msgs->events) REQUIRE(e.type == "message.appended");
+
+    // ③ before_seq 是**排他**上界：窗口必须整体早于它
+    auto before = store->read_tail(10, 100);
+    REQUIRE(before.has_value());
+    REQUIRE(before->events.size() == 10);   // seq 0..9
+    REQUIRE(before->events.back().seq == 9);
+    REQUIRE(before->events.front().seq == 0);
+
+    // ④ 记录预算：给 3 条预算即停，并显式置 truncated（"没读完" ≠ "没有更多"）
+    auto budgeted = store->read_tail(~0ull, 100, {}, 3);
+    REQUIRE(budgeted.has_value());
+    REQUIRE(budgeted->truncated);
+    REQUIRE(budgeted->events.size() == 3);
+
+    // ⑤ 重开后（索引重建）尾读与内存实例一致
+    // 已有流：start_seq 传**该流创世起点**（0），续写位置由 open 自行扫描决定
+    auto reopened = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+    INFO("reopen error: " << (reopened.has_value() ? std::string{} : reopened.error().message));
+    REQUIRE(reopened.has_value());
+    auto again = reopened->read_tail(~0ull, 5);
+    REQUIRE(again.has_value());
+    REQUIRE(again->events.size() == 5);
+    for (std::size_t i = 0; i < 5; ++i) {
+        REQUIRE(again->events[i].hash == tail->events[i].hash);
+    }
+}

@@ -2,6 +2,7 @@
 
 #include "oly/codec/codec.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/log/log.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -206,6 +207,13 @@ Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::
         if (std::fread(body.data(), 1, body.size(), f.get()) != body.size()) continue;
         if (sha256(body).bytes != hash_bytes) continue;   // 内容哈希锚不符 → 试更旧
 
+        // R5 淘汰窗口可观测点：命中旧版即说明部署目录里还有旧格式。
+        // 这条 WARN 不是"出了问题"，而是淘汰判据的取证渠道：
+        // 连续一个发布周期为零 → 可以提高 kMinReadableVer 并删掉对应分支。
+        if (ver < kFormatVer) {
+            OLY_LOG_WARN(session, "session.snapshot.upcast from=v{} to=v{} path={}",
+                         ver, kFormatVer, path.filename().string());
+        }
         SnapshotData s;
         if (!decode_body(ver, body, s)) continue;
         s.body_hash = ContentId::from_bytes(hash_bytes);

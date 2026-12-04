@@ -41,10 +41,8 @@
 namespace oly::schedule {
 
 enum class TimeType : uint8_t { AtTick = 1, EveryTicks = 2 };
-const char* time_type_name(TimeType t);
 
 enum class TaskKind : uint8_t { Command = 1, Read = 2 };
-const char* task_kind_name(TaskKind k);
 
 struct Timing {
     TimeType type = TimeType::AtTick;

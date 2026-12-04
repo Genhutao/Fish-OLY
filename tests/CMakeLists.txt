@@ -36,6 +36,7 @@ add_executable(oly_tests
     unit/test_memory_store.cpp
     unit/test_memory_temporal.cpp
     unit/test_memory_view.cpp
+    unit/test_memory_persist.cpp
     unit/test_memory_gc.cpp
     unit/test_fact_shape.cpp
     unit/test_memory_scale.cpp
@@ -58,6 +59,7 @@ add_executable(oly_tests
     unit/test_rpc.cpp
     unit/test_lineage.cpp
     unit/test_config.cpp
+    unit/test_values_mapping.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
     golden/test_turn_step_clock.cpp
@@ -77,6 +79,7 @@ add_executable(oly_tests
     golden/test_reflection_runtime.cpp
     golden/test_memory_pipeline.cpp
     golden/test_memory_review.cpp
+    golden/test_memory_dump_recover.cpp
     golden/test_memory_quality.cpp
     golden/test_shadow_prepared.cpp
     golden/test_gate_ab.cpp

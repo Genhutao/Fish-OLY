@@ -175,6 +175,9 @@ int main(const int argc, char** argv) {
     cfg.writer_capacity = size_from_env("OLY_WRITER_CAPACITY", 128, 2, 8192);
     cfg.writer_coalesce_ms =
         static_cast<uint32_t>(size_from_env("OLY_WRITER_COALESCE_MS", 2, 0, 1000));
+    // L4 剩余项：单组批数上界（原编译期常量 64）。与 capacity 解耦——capacity 是
+    // 背压面（在途批上界），group_max 是批面（一次搬多少 / 一次 fsync 摊多少）。
+    cfg.writer_group_max = size_from_env("OLY_WRITER_GROUP_MAX", 64, 1, 8192);
     // 网关上限（R3）：部署期定容。此前恒传 Caps{} 默认值，部署侧无法调。
     // 真正"运行期热调"需要运营下发通道 → 走 apply_compiled（R4）。
     cfg.gw_max_inflight = size_from_env("OLY_GW_MAX_INFLIGHT", 256, 1, 1u << 20);

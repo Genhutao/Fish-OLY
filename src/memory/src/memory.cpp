@@ -256,6 +256,7 @@ ContentId fingerprint(const LongTermEntry& e) {
 
 std::size_t Store::submit_candidates(const std::span<const LongTermEntry> batch) {
     std::size_t added = 0;
+    submitted_ += batch.size();
     for (const auto& e : batch) {
         const auto fp = fingerprint(e);
         // 幂等：同指纹候选只记一次（归纳重跑 / 批重投递不产生重复册目）
@@ -492,6 +493,38 @@ void Store::publish() {
     view_.store(std::move(v), std::memory_order_release);
     OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={} supersede_edges={}",
                   entries_.size(), overlays_.size(), edges);
+}
+
+std::vector<std::pair<ContentId, LongTermEntry>> Store::export_entries() const {
+    std::vector<std::pair<ContentId, LongTermEntry>> out;
+    out.reserve(entries_.size());
+    for (const auto& e : entries_) out.emplace_back(fingerprint(e), e);
+    return out;
+}
+
+void Store::adopt(std::vector<std::pair<ContentId, LongTermEntry>> items) {
+    // 按指纹升序插入 + 同指纹去重：与 submit_candidates 的不变量逐条一致
+    // （entries_ 恒按指纹升序 → 遍历顺序确定 → 召回名次与重建路径一致）。
+    // 不重算指纹：落盘时写的就是 fingerprint()，文件本身带 body 哈希保完整性。
+    for (auto& [fp, e] : items) {
+        const auto it = std::lower_bound(entries_.begin(), entries_.end(), fp, entry_before_fp());
+        if (it != entries_.end() && fingerprint(*it) == fp) continue;
+        entries_.insert(it, std::move(e));
+    }
+    publish();
+    OLY_LOG_DEBUG(memory, "mem adopt entries={} overlays={}", entries_.size(), overlays_.size());
+}
+
+uint64_t Store::covered_seq(const SessionId session, const PrincipalId persona) const {
+    // 册里该 (会话, persona) 的最大观测位点 = 已折到的历史位置。
+    // 失效条也算（它们同样"折过"）；不看覆盖层——覆盖层不改观测位点。
+    uint64_t hi = 0;
+    for (const auto& e : entries_) {
+        if (e.session.bytes() != session.bytes() || !(e.persona == persona)) continue;
+        hi = std::max(hi, e.observed_seq);
+        if (e.last_seq > hi) hi = e.last_seq;
+    }
+    return hi;
 }
 
 std::unique_ptr<Store> Store::rebuild(

@@ -403,6 +403,10 @@ public:
     std::shared_ptr<const View> view() const noexcept { return view_.load(std::memory_order_acquire); }
 
     std::size_t candidate_count() const noexcept { return entries_.size(); }
+    // 累计提交条数（含被去重的）：观测"本次装配到底折了多少条"的直接读数。
+    // R10 加速路径只提交残窗（≤ 1 条），全量重建则是整段历史——两者
+    // 最终册内容相同，只能用这个计数器区分"快路径真的生效了"。
+    std::size_t submitted() const noexcept { return submitted_; }
     std::size_t overlay_count() const noexcept { return overlays_.size(); }
 
     // 重建协议（02 §5.4 / 03 §6）：归纳重跑的新候选 + 既有覆盖 → 新 Store。
@@ -410,10 +414,28 @@ public:
     static std::unique_ptr<Store> rebuild(std::span<const LongTermEntry> candidates,
                                           std::span<const std::pair<ContentId, Review>> overlays);
 
+    // ── R10 册落盘（docs/18 §5.7：启动加速，不是第二真相源）────────
+    // 导出 = **全册**（含失效条：时间旅行回看要它们）+ 逐条指纹。
+    // 指纹跟着走是为了加载时不必重算 SHA-256；正确性由"写读同一编解码
+    // + 往返用例逐位校验"保证，而不是靠运行时重算兜底。
+    // 导出不会做 publish（只读）；落盘时机在停机确定无写入。
+    std::vector<std::pair<ContentId, LongTermEntry>> export_entries() const;
+
+    // 装配期采用已落盘册（指纹由调用方给出）：按指纹序插入、同指纹去重，
+    // 然后整册 publish 一次。与 submit_candidates 的序不变量一致
+    // （entries_ 按指纹升序→重建逐位一致照旧成立）。
+    void adopt(std::vector<std::pair<ContentId, LongTermEntry>> items);
+
+    // 覆盖判定（R10）：该会话 × 该 persona 在册里的最大观测位点。
+    // 会话末条消息的 seq ≤ 它 ⇒ 整段历史已折过（可跳过重放）。
+    // 不另存水位表：多一份水位就多一份可能与册不一致的状态。
+    uint64_t covered_seq(SessionId session, PrincipalId persona) const;
+
 private:
     std::vector<LongTermEntry> entries_;   // 指纹升序（稳定遍历 → 确定性召回）
     std::vector<std::pair<ContentId, Overlay>> overlays_;
     std::size_t capacity_ = 0;             // 条目数上界（0 = 不限）
+    std::size_t submitted_ = 0;            // 累计提交条数（观测面；单写者，无需原子）
     std::atomic<std::shared_ptr<const View>> view_;
 };
 

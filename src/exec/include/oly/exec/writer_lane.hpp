@@ -69,6 +69,10 @@ public:
     struct Options {
         std::size_t capacity = 128;   // 在途批上界（背压面）
         uint32_t coalesce_ms = 2;     // 组提交聚合窗（挂起时长上界构成项）
+        // 单组批数上界（L4 剩余）：原为编译期常量 64。它同时是"持锁搬队列"的
+        // 时长上界——一组越大，单次 sync 摊销越好，但搬队列时持 mu_ 越久（提交方
+        // 在 try_submit 上等待）。规模大的部署（批多、store 少）可调大换取更少 fsync。
+        std::size_t group_max = 64;
     };
 
     explicit WriterLane(Options opt = {}) : opt_(opt) {
@@ -156,7 +160,7 @@ private:
             }
             {
                 std::lock_guard lk(mu_);
-                while (!q_.empty() && group.size() < kGroupMax) {
+                while (!q_.empty() && group.size() < opt_.group_max) {
                     group.push_back(std::move(q_.front()));
                     q_.pop_front();
                 }
@@ -214,7 +218,6 @@ private:
         }
     }
 
-    static constexpr std::size_t kGroupMax = 64;
     Options opt_;
     mutable std::mutex mu_;
     std::condition_variable cv_pop_;

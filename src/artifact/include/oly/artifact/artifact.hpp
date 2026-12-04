@@ -45,7 +45,6 @@ std::optional<Version> parse_version(std::string_view text);
 std::string to_string(const Version& v);
 
 enum class ArtifactKind : uint8_t { Tool = 1, Hook = 2, Llm = 3, Skill = 4, Render = 5 };
-const char* kind_name(ArtifactKind k);
 
 // 兼容范围：同 major 且 minor ≥ min_minor 才能在线替换（跨 major = 结构性变更）
 struct CompatRange {
@@ -79,7 +78,6 @@ struct ArtifactSet {
 ContentId compute_set_hash(ArtifactSet& set);
 
 enum class ReloadState : uint8_t { Idle, Prepare, Drain, Swap, Verify, Commit };
-const char* state_name(ReloadState s);
 
 enum class ReloadError : uint8_t {
     None = 0,
@@ -91,7 +89,6 @@ enum class ReloadError : uint8_t {
     NotPrepared,    // 状态机乱序
     VerifyFailed,   // 健康检查失败（已自动回滚）
 };
-const char* reload_error_name(ReloadError e);
 
 // 提交产物（runtime.artifact.activated 的载荷原料）
 struct Activation {

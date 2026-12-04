@@ -124,6 +124,12 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/session/src/snapshot.cpp", "std::fwrite(", "快照落盘（单写者线程）"},
         {"src/session/src/snapshot.cpp", "std::fflush(", "快照落盘（单写者线程）"},
         {"src/session/src/snapshot.cpp", "std::fread(", "快照装载（恢复路径）"},
+        // R10 记忆册落盘：写路径只在**停机**（quiesce 后、无写入），
+        // 读路径只在**装配期**（任何会话起来之前）。都不在会话 loop / 请求路径上。
+        {"src/memory/src/memory_persist.cpp", "std::fopen(", "记忆册落盘/装载（启停机各一次）"},
+        {"src/memory/src/memory_persist.cpp", "std::fwrite(", "记忆册写入（tmp+rename）"},
+        {"src/memory/src/memory_persist.cpp", "std::fflush(", "记忆册写入收尾"},
+        {"src/memory/src/memory_persist.cpp", "std::fread(", "记忆册装载（装配期）"},
         // E3.1 批完成槽（writer 车道配套：提交方阻塞等待/就绪轮询）
         {"src/session/src/session_runtime.cpp", "std::unique_lock", "批完成槽等待（E3.1 阻塞形态）"},
         {"src/session/src/session_runtime.cpp", "std::lock_guard", "批完成槽轮询（E3.1）"},

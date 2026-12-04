@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -384,6 +385,84 @@ Result<std::vector<events::EventEnvelope>> SegmentStore::read_range(const uint64
     }
     // 冷路径（索引空/从头读）：创世锚点起全链校验
     return read_segments(true, 0, kNoSeek, start_seq_, events::genesis_prev_hash, from_seq, limit);
+}
+
+Result<SegmentStore::TailRead> SegmentStore::read_tail(const uint64_t before_seq,
+                                                       const std::size_t limit,
+                                                       const std::string_view type_filter,
+                                                       const std::size_t record_budget) const {
+    TailRead out;
+    if (limit == 0 || index_.empty()) return out;
+    const std::size_t budget =
+        record_budget != 0 ? record_budget : std::min<std::size_t>(limit * 32, 10'000);
+
+    // 起始批：最后一个 first_seq < before_seq 的批次（before_seq = ~0 → 末批）。
+    auto it = std::lower_bound(index_.begin(), index_.end(), before_seq,
+                               [](const BatchIndex& e, const uint64_t v) {
+                                   return e.first_seq < v;
+                               });
+    std::size_t i = it == index_.begin() ? 0 : static_cast<std::size_t>(it - index_.begin()) - 1;
+
+    const auto segs = list_segments(dir_);
+    std::unique_ptr<std::FILE, FileCloser> f;   // 当前段（同段连续批复用，免逐批 open+校头）
+    uint32_t seg_no = std::numeric_limits<uint32_t>::max();
+    std::size_t decoded = 0;
+    std::vector<events::EventEnvelope> batch_env;
+    for (;;) {
+        const auto& bi = index_[i];
+        if (f == nullptr || bi.seg != seg_no) {
+            const auto sit = std::find_if(segs.begin(), segs.end(), [&](const auto& p) {
+                return read_file_index(p) == bi.seg;
+            });
+            if (sit == segs.end()) break;   // 段已滚出（归档/清理）：尾窗到此为止
+            auto seg = open_segment_checked(*sit, stream_);
+            if (!seg) return unexpected(seg.error());
+            f.reset(seg.value().f);
+            seg_no = bi.seg;
+        }
+        if (std::fseek(f.get(), static_cast<long>(bi.offset), SEEK_SET) != 0) {
+            return unexpected(err("logdb:io", "seek to batch failed"));
+        }
+        auto batch = read_batch_records(f.get());
+        if (!batch) return unexpected(batch.error());
+        if (!batch.value().has_value()) break;   // 该批已不可读（截断/滚出）：止于完好前缀
+
+        // 批内逐条校验（seq 递增 + prev_hash 相接）；批首锚点来自索引（建索引时
+        // 已全链校验），因此跳过的前缀是"曾验证且不可变"，不是未验证。
+        ContentId prev = bi.prev_hash;
+        uint64_t expect = bi.first_seq;
+        batch_env.clear();
+        for (const auto& wire : batch.value().value()) {
+            auto env = events::decode_envelope(wire);
+            if (!env) return unexpected(env.error());
+            if (env.value().seq != expect || env.value().prev_hash != prev) {
+                return unexpected(err("logdb:corrupt", "chain/seq discontinuity at seq " +
+                                                           std::to_string(expect)));
+            }
+            prev = env.value().hash;
+            ++expect;
+            batch_env.push_back(std::move(env.value()));
+        }
+        decoded += batch_env.size();
+        // 倒序收集（越后越新）：收满 limit 后截断，最后整体反转即升序窗口。
+        for (auto rit = batch_env.rbegin(); rit != batch_env.rend(); ++rit) {
+            if (rit->seq >= before_seq) continue;
+            if (!type_filter.empty() && rit->type != type_filter) continue;
+            out.events.push_back(std::move(*rit));
+        }
+        if (out.events.size() >= limit) {
+            out.events.resize(limit);
+            break;
+        }
+        if (i == 0) break;
+        if (decoded >= budget) {
+            out.truncated = true;   // 预算耗尽 ≠ 没有更多：调用方自行决定兜底
+            break;
+        }
+        --i;
+    }
+    std::reverse(out.events.begin(), out.events.end());
+    return out;
 }
 
 Result<void> SegmentStore::build_index() {

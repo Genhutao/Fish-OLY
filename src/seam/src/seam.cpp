@@ -4,15 +4,6 @@
 
 namespace oly::seam {
 
-const char* hook_kind_name(const HookKind k) {
-    switch (k) {
-        case HookKind::Observe: return "observe";
-        case HookKind::Waterfall: return "waterfall";
-        case HookKind::Serial: return "serial";
-    }
-    return "unknown";
-}
-
 // ── Scope ───────────────────────────────────────────────────────────────
 
 Scope::Scope(std::string key, const Scope* parent, const void* owner)

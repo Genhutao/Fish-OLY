@@ -4,22 +4,6 @@
 
 namespace oly::schedule {
 
-const char* time_type_name(const TimeType t) {
-    switch (t) {
-        case TimeType::AtTick: return "at_tick";
-        case TimeType::EveryTicks: return "every_ticks";
-    }
-    return "unknown";
-}
-
-const char* task_kind_name(const TaskKind k) {
-    switch (k) {
-        case TaskKind::Command: return "command";
-        case TaskKind::Read: return "read";
-    }
-    return "unknown";
-}
-
 namespace {
 
 // 校验 timing：EveryTicks 必须带正间隔（0 间隔 = 事件风暴，拒绝）。

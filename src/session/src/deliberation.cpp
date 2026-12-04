@@ -94,6 +94,26 @@ ContentId DeliberationDriver::world_ref_of(const TickContext& ctx) {
     return world_seen_;
 }
 
+// 08 §1：生效配置的行为面映射（字段台账——每行一个 Values 字段）：
+//   tau_base       → face.score.tau_base
+//   max_decisions  → face.score.max_decisions
+//   hard_cooldown  → face.score.hard_cooldown
+//   sat_gain       → face.sat_gain
+//   recall_topk    → face.recall_limit
+//   weights        → face.weights（同类型别名）
+//   budgets        → face.budgets.share（地板/上限由 assemble_board 的
+//                     clamp_budgets 统一裁决，此处不重复校验）
+//   log_level      → 无（进程全局，不属行为面）
+void apply_effective_values(const config::Values& v, DeliberationConfig& face) {
+    face.score.tau_base = v.tau_base;
+    face.score.max_decisions = v.max_decisions;
+    face.score.hard_cooldown = v.hard_cooldown;
+    face.sat_gain = v.sat_gain;
+    face.recall_limit = v.recall_topk;
+    face.weights = v.weights;
+    face.budgets.share = v.budgets;
+}
+
 bool DeliberationDriver::evaluate(const TickContext& ctx, DeliberationConfig& face,
                                   TickOutcome& oc, Features& f) {
     // 运行面（E2.4 单源）
@@ -104,16 +124,7 @@ bool DeliberationDriver::evaluate(const TickContext& ctx, DeliberationConfig& fa
     // 而配额读面会显示"满额"——又一个"配了不接线"的断点。显式注入优先（测试/直连）。
     if (face.world_ref.is_nil()) face.world_ref = world_ref_of(ctx);
     if (cfg_.effective != nullptr) {
-        const auto& v = cfg_.effective->values;
-        face.score.tau_base = v.tau_base;
-        face.score.max_decisions = v.max_decisions;
-        face.score.hard_cooldown = v.hard_cooldown;
-        face.sat_gain = v.sat_gain;
-        face.recall_limit = v.recall_topk;
-        face.weights = v.weights;   // 同类型（AttentionWeights = config::Weights 别名）
-        // R7：槽位预算也是配置面的一部分，每拍随快照取用（与 weights 同一纪律）。
-        // 不传的话"改预算"对提示板零影响——content_id 却会变，归因就成了假的。
-        face.budgets.share = v.budgets;
+        apply_effective_values(cfg_.effective->values, face);
         oc.config_id = cfg_.effective->content_id;
     }
 

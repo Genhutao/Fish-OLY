@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace oly::logdb {
@@ -60,6 +61,26 @@ public:
     // P23 容忍面：末段尾部断批（shadow 半写/断电）→ 截断读取 + WARN（完好前缀
     // 照常返回）；非末段链损坏仍为硬错误。
     Result<std::vector<events::EventEnvelope>> read_range(uint64_t from_seq, std::size_t limit) const;
+
+    // ── 尾读（docs/16 §0.1 P1）───────────────────────────────────────
+    // 取 seq < before_seq 的**最后**至多 limit 条，按 seq 升序返回；
+    // type_filter 非空时只收该事件类型（空 = 不限）。
+    // 与 read_range 的差别：read_range 的 limit 是"从 from 起的**前** N 条"，
+    // 要"最后 N 条"就得先知道头 seq —— 那正是本函数要避免的全链扫描。
+    // 做法：按批次索引**从尾部倒着**逐批解码，凑够 limit 条即停；每批一次 seek
+    // （同段内复用 FILE*），批内逐条校验 seq 递增与 prev_hash 相接，批首锚点
+    // 取自索引（建索引时已全链校验）。
+    // 索引可能滞后于写端（只读实例 open 后不再增长）——滞后只意味着**少读到最新
+    // 几批**，绝不是读到错的：调用方本就以内存尾窗并集补齐（见 R9 首读重建）。
+    // record_budget = 最多解码的记录数（0 = min(limit*32, 10000)）：防"几乎没有
+    // 消息事件的会话"退化成全量扫。耗尽即返回已得窗口并置 truncated。
+    struct TailRead {
+        std::vector<events::EventEnvelope> events;   // 升序
+        bool truncated = false;                      // 记录预算耗尽（≠"没有更多"）
+    };
+    Result<TailRead> read_tail(uint64_t before_seq, std::size_t limit,
+                               std::string_view type_filter = {},
+                               std::size_t record_budget = 0) const;
 
     // 索引规模（观测/基准用；派生层，N2 可重建）
     std::size_t index_batches() const noexcept { return index_.size(); }

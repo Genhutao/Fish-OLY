@@ -45,43 +45,6 @@ std::string to_string(const Version& v) {
            std::to_string(v.patch);
 }
 
-const char* kind_name(const ArtifactKind k) {
-    switch (k) {
-        case ArtifactKind::Tool: return "tool";
-        case ArtifactKind::Hook: return "hook";
-        case ArtifactKind::Llm: return "llm";
-        case ArtifactKind::Skill: return "skill";
-        case ArtifactKind::Render: return "render";
-    }
-    return "unknown";
-}
-
-const char* state_name(const ReloadState s) {
-    switch (s) {
-        case ReloadState::Idle: return "idle";
-        case ReloadState::Prepare: return "prepare";
-        case ReloadState::Drain: return "drain";
-        case ReloadState::Swap: return "swap";
-        case ReloadState::Verify: return "verify";
-        case ReloadState::Commit: return "commit";
-    }
-    return "unknown";
-}
-
-const char* reload_error_name(const ReloadError e) {
-    switch (e) {
-        case ReloadError::None: return "none";
-        case ReloadError::Disabled: return "artifact:disabled";
-        case ReloadError::ReplayLocked: return "artifact:replay-locked";
-        case ReloadError::RateLimited: return "artifact:rate-limited";
-        case ReloadError::BadSet: return "artifact:bad-set";
-        case ReloadError::InFlight: return "artifact:in-flight";
-        case ReloadError::NotPrepared: return "artifact:not-prepared";
-        case ReloadError::VerifyFailed: return "artifact:verify-failed";
-    }
-    return "artifact:unknown";
-}
-
 const Artifact* ArtifactSet::find(const ArtifactKind kind, const ContentId& id) const noexcept {
     for (const auto& a : items) {
         if (a.kind == kind && a.id == id) return &a;
