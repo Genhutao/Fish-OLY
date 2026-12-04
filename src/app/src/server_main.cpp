@@ -185,6 +185,12 @@ int main(const int argc, char** argv) {
                          size_from_env("OLY_GW_LANE_P1", 32, 1, 1u << 20),
                          size_from_env("OLY_GW_LANE_P2", 128, 1, 1u << 20),
                          size_from_env("OLY_GW_LANE_P3", 256, 1, 1u << 20)};
+    // 熔断阈值（L6 剩余）：window / fail_ratio / cooldown。默认值与 BreakerConfig 一致。
+    cfg.gw_breaker_window = size_from_env("OLY_GW_BREAKER_WINDOW", 16, 1, 4096);
+    cfg.gw_breaker_fail_ratio =
+        static_cast<double>(size_from_env("OLY_GW_BREAKER_FAIL_PCT", 50, 0, 100)) / 100.0;
+    cfg.gw_breaker_cooldown_ms =
+        size_from_env("OLY_GW_BREAKER_COOLDOWN_MS", 30000, 0, 600000);
     // R2 周期快照（0 = 关闭，只留停机快照）；keep = 每会话保留份数
     cfg.snapshot_period_ms =
         static_cast<uint32_t>(size_from_env("OLY_SNAPSHOT_MS", 30000, 0, 86400000));
@@ -304,6 +310,9 @@ int main(const int argc, char** argv) {
     gw_caps.max_inflight = cfg.gw_max_inflight;
     gw_caps.max_switch = cfg.gw_max_switch;
     gw_caps.lane_depth = cfg.gw_lane_depth;
+    gw_caps.breaker.window = cfg.gw_breaker_window;
+    gw_caps.breaker.fail_ratio = cfg.gw_breaker_fail_ratio;
+    gw_caps.breaker.cooldown_ms = cfg.gw_breaker_cooldown_ms;
     auto domain_r = gateway::Domain::create(*provider, gw_caps, gdeps);
     if (!domain_r.has_value()) {
         std::fprintf(stderr, "gateway domain create failed: %s\n",

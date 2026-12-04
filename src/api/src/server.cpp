@@ -20,6 +20,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <iterator>
 #include <mutex>
@@ -532,6 +533,13 @@ struct Server::Impl {
         for (const auto v : owner->gw_lane_depth()) a.emplace_back(v);
         return a;
     }
+    // 熔断阈值读面：运维要能看清"现在按什么阈值熔断"，否则调完不知道基线。
+    bj::object breaker_json() const {
+        const auto b = owner->gw_breaker();
+        return bj::object{{"window", b.window},
+                          {"fail_ratio", b.fail_ratio},
+                          {"cooldown_ms", b.cooldown_ms}};
+    }
 
     // 只读重放（REST 历史 / WS sync；与写端共享段文件）
     // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
@@ -669,7 +677,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                    {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
             {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
                                    {"max_switch", impl.owner->gw_max_switch()},
-                                   {"lane_depth", impl.lane_json()}}}};
+                                   {"lane_depth", impl.lane_json()},
+                                   {"breaker", impl.breaker_json()}}}};
         return json_res(200, std::move(out));
     }
 
@@ -735,6 +744,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         auto body = body_object(req);
         if (!body) return err_res(400, "validation_failed", "json object required");
         config::RuntimePatch rp;
+        Server::GatewayCapsPatch gp;
         std::optional<std::size_t> inflight;
         std::optional<uint32_t> switch_n;
         // 车道深度逐条可调；未出现的那条保持当前值（部分热调不得重置其余车道）。
@@ -747,6 +757,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 const auto d = val.to_number<double>();
                 if (d > static_cast<double>(~uint64_t{0})) return false;
                 dst = static_cast<uint64_t>(d);
+                return true;
+            };
+            auto dbl = [&](double& dst) -> bool {
+                if (!val.is_number()) return false;
+                const auto d = val.to_number<double>();
+                if (!std::isfinite(d)) return false;   // NaN/Inf 不是合法阈值
+                dst = d;
                 return true;
             };
             uint64_t n = 0;
@@ -778,6 +795,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     return err_res(400, "validation_failed", "bad " + k);
                 lanes[static_cast<std::size_t>(k.back() - '0')] = static_cast<std::size_t>(n);
                 lanes_touched = true;
+            } else if (k == "gw_breaker_window") {
+                if (!u64(n)) return err_res(400, "validation_failed", "bad breaker window");
+                gp.breaker_window = static_cast<std::size_t>(n);
+            } else if (k == "gw_breaker_cooldown_ms") {
+                if (!u64(n)) return err_res(400, "validation_failed", "bad breaker cooldown");
+                gp.breaker_cooldown_ms = n;
+            } else if (k == "gw_breaker_fail_ratio") {
+                double ratio = 0.0;
+                if (!dbl(ratio))
+                    return err_res(400, "validation_failed", "bad breaker fail_ratio");
+                gp.breaker_fail_ratio = ratio;
             } else {
                 return err_res(400, "validation_failed", "unknown config key: " + k);
             }
@@ -787,10 +815,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             auto r = impl.owner->apply_runtime_patch(rp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
         }
-        if (inflight.has_value() || switch_n.has_value() || lanes_touched) {
-            auto r = impl.owner->apply_gateway_caps(inflight.value_or(impl.owner->gw_max_inflight()),
-                                                    switch_n.value_or(impl.owner->gw_max_switch()),
-                                                    lanes);
+        // 解析完成后再组装补丁：车道只给出现的那几条，其余保持当前值。
+        if (lanes_touched) gp.lane_depth = lanes;
+        if (inflight.has_value()) gp.max_inflight = *inflight;
+        if (switch_n.has_value()) gp.max_switch = *switch_n;
+        if (!gp.empty()) {
+            auto r = impl.owner->apply_gateway_caps(gp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
         }
         const auto rt = impl.owner->runtime_snapshot();
@@ -802,7 +832,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                    {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
             {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
                                    {"max_switch", impl.owner->gw_max_switch()},
-                                   {"lane_depth", impl.lane_json()}}}});
+                                   {"lane_depth", impl.lane_json()},
+                                   {"breaker", impl.breaker_json()}}}});
     }
 
     // GET /v1/sandbox —— 强制点当前状态（能力位/后端/策略版本），运维读面。
@@ -1635,40 +1666,67 @@ Result<void> Server::apply_runtime_patch(const config::RuntimePatch& patch) {
     }
 }
 
-Result<void> Server::apply_gateway_caps(const std::size_t max_inflight,
-                                        const uint32_t max_switch) {
-    return apply_gateway_caps(max_inflight, max_switch, gw_lane_depth());
-}
+Result<void> Server::apply_gateway_caps(const GatewayCapsPatch& patch) {
+    if (patch.empty()) return {};   // 空补丁 = 不改（不算 revision）
 
-Result<void> Server::apply_gateway_caps(const std::size_t max_inflight,
-                                        const uint32_t max_switch,
-                                        const std::array<std::size_t, 4>& lane_depth) {
-    if (max_inflight == 0 || max_inflight > (1u << 20) || max_switch > 64) {
-        return unexpected(err("config:bad-runtime", "gateway caps out of range"));
-    }
-    for (const auto d : lane_depth) {
-        // 车道深度 0 = 该优先级永不受理（P0 静默拒全部请求）——不是"关闭车道"的
-        // 合法表达，是配置错误。上界防"把队列搬进内存"。
-        if (d == 0 || d > (1u << 20)) {
-            return unexpected(err("config:bad-runtime", "lane depth out of range"));
-        }
-    }
-    // COW：基于当前快照复制，只改这三个字段。source / breaker 原样保留——
+    // COW：基于当前快照复制，只改出现的字段。source / 未提及字段原样保留——
     // 旧实现每次新建 CompiledConfig，热调一次就把装配期的其它配置静默回滚。
+    // 校验在循环内做：CAS 失败重试时 cur 已变，校验参数也要按新基线重判。
     std::shared_ptr<const gateway::CompiledConfig> cur =
         gw_compiled_.load(std::memory_order_acquire);
     for (;;) {
         auto next = std::make_shared<gateway::CompiledConfig>(*cur);
-        next->max_inflight = max_inflight;
-        next->max_switch = max_switch;
-        next->lane_depth = lane_depth;
+        if (patch.max_inflight) {
+            if (*patch.max_inflight == 0 || *patch.max_inflight > (1u << 20)) {
+                return unexpected(err("config:bad-runtime", "max_inflight out of range"));
+            }
+            next->max_inflight = *patch.max_inflight;
+        }
+        if (patch.max_switch) {
+            if (*patch.max_switch > 64) {
+                return unexpected(err("config:bad-runtime", "max_switch out of range"));
+            }
+            next->max_switch = *patch.max_switch;
+        }
+        if (patch.lane_depth) {
+            for (const auto d : *patch.lane_depth) {
+                // 车道深度 0 = 该优先级永不受理（P0 静默拒全部请求）——不是
+                // "关闭车道"的合法表达，是配置错误。上界防"把队列搬进内存"。
+                if (d == 0 || d > (1u << 20)) {
+                    return unexpected(err("config:bad-runtime", "lane depth out of range"));
+                }
+            }
+            next->lane_depth = *patch.lane_depth;
+        }
+        if (patch.breaker_window) {
+            if (*patch.breaker_window == 0 || *patch.breaker_window > 4096) {
+                return unexpected(err("config:bad-runtime", "breaker window out of range"));
+            }
+            next->breaker.window = *patch.breaker_window;
+        }
+        if (patch.breaker_fail_ratio) {
+            const double r = *patch.breaker_fail_ratio;
+            // 写成 !(r >= 0 && r <= 1) 而非 r < 0 || r > 1：后者对 NaN 全部为假，
+            // 会让 NaN 静默穿过校验，之后所有失败率比较都恒假 → 熔断永不触发。
+            if (!(r >= 0.0 && r <= 1.0)) {
+                return unexpected(
+                    err("config:bad-runtime", "breaker fail_ratio out of range"));
+            }
+            next->breaker.fail_ratio = r;
+        }
+        if (patch.breaker_cooldown_ms) {
+            if (*patch.breaker_cooldown_ms > 600'000) {
+                return unexpected(err("config:bad-runtime", "breaker cooldown out of range"));
+            }
+            next->breaker.cooldown_ms = *patch.breaker_cooldown_ms;
+        }
         if (gw_compiled_.compare_exchange_strong(cur, next, std::memory_order_acq_rel,
                                                  std::memory_order_acquire)) {
             if (gateway_sink_) gateway_sink_(std::move(next));
             config_revision_.fetch_add(1, std::memory_order_release);
             return {};
         }
-        // CAS 失败：cur 已更新为最新值，重试（上面的复制用新 cur，不会丢别人的改动）
+        // CAS 失败：cur 已更新为最新值，重试（复制用新 cur，不会丢别人的改动）
     }
 }
 
@@ -1711,6 +1769,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         gw_cfg->max_inflight = cfg.gw_max_inflight;
         gw_cfg->max_switch = cfg.gw_max_switch;
         gw_cfg->lane_depth = cfg.gw_lane_depth;
+        gw_cfg->breaker.window = cfg.gw_breaker_window;
+        gw_cfg->breaker.fail_ratio = cfg.gw_breaker_fail_ratio;
+        gw_cfg->breaker.cooldown_ms = cfg.gw_breaker_cooldown_ms;
         s->gw_compiled_.store(std::move(gw_cfg), std::memory_order_release);
     }
     s->platform_owner_ = cfg.platform_owner;

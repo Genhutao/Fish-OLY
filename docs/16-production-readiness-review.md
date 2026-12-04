@@ -320,7 +320,19 @@
   COW（`atomic<shared_ptr<const CompiledConfig>>` 为唯一真相源，取代原先三个
   各自漂移的原子成员）。反向验证：还原旧实现 → 车道被打回 `{64,32,128,256}`，
   用例按预测红（`test_gateway_caps.cpp`）。
-- 仍未做：`BreakerConfig` 的装配与热调（下一步候选，与 lane 同形态）。
+- **熔断阈值也已接线（R29）**：`window` / `fail_ratio` / `cooldown_ms` 走同一 COW
+  通道——`OLY_GW_BREAKER_WINDOW`、`OLY_GW_BREAKER_FAIL_PCT`（百分数，避免浮点 env 解析）、
+  `OLY_GW_BREAKER_COOLDOWN_MS` 装配期注入；`PATCH /v1/config` 的
+  `gw_breaker_window` / `gw_breaker_fail_ratio` / `gw_breaker_cooldown_ms` 热调；
+  `GET /v1/config` 返回当前阈值。
+- 补丁结构：`apply_gateway_caps` 改收 `GatewayCapsPatch`（optional 字段），
+  保留两参/三参重载转发。理由：字段会继续长，位置参数超过 4 个就会出现
+  "哪个是哪个"的调用错误。
+- 校验细节：`fail_ratio` 用 `!(r >= 0 && r <= 1)` 而非 `r < 0 || r > 1`——后者对
+  NaN 全为假，NaN 会静默穿过校验，之后失败率比较恒假 → 熔断永不触发。
+  反向验证：注释掉 `next->breaker.window` 赋值 → 热调断言按预测红（24 ≠ 32）。
+- 仍未做：`config::Effective` 作为配置单源（当前 `ServerConfig` 直接承接，尚未
+  与 `content_id` 归因打通——`CompiledConfig::source` 仍为 nil）。
 
 **L7 防御性上限（保留，不建议参数化）**
 `kSeenCap=8192`（幂等窗）、`kPerceiveWindow=64`、`BeatRing kCap=1024`、

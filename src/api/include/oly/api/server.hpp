@@ -57,6 +57,11 @@ struct ServerConfig {
     // 车道深度（L6）：P0/P1 满即拒（背压可见），P2/P3 满即丢（计数上浮）。
     // 只从 CompiledConfig 读、不预分配队列 → 可热调（PATCH /v1/config）。
     std::array<std::size_t, 4> gw_lane_depth{64, 32, 128, 256};
+    // 熔断阈值（L6 剩余）：window = 滑窗样本数，fail_ratio = 触发失败率，
+    // cooldown_ms = 半开前静默。默认值与 gateway::BreakerConfig 一致。
+    std::size_t gw_breaker_window = 16;
+    double gw_breaker_fail_ratio = 0.5;
+    uint64_t gw_breaker_cooldown_ms = 30000;
     // R2 周期快照：period = 0 关闭（只留停机快照）。keep = 每会话保留份数
     // （最新一份损坏时仍可回退，同时避免磁盘随拍数单调增长）。
     uint32_t snapshot_period_ms = 30000;
@@ -122,12 +127,38 @@ public:
     }
     // 坏补丁整体拒绝，revision 不动；成功则原子换手 + 同步工具缓存/网关广播。
     Result<void> apply_runtime_patch(const config::RuntimePatch& patch);
-    // 网关能力热调。**基于当前快照 COW**：只改传入的字段，lane_depth / breaker /
-    // source 原样保留——旧实现每次新建 CompiledConfig 只填两字段，其余被静默重置
-    // 成默认值（"热调一次，别的配置被回滚"）。
-    Result<void> apply_gateway_caps(std::size_t max_inflight, uint32_t max_switch);
+    // 网关能力热调补丁：只改出现的字段，其余保持当前值。
+    // 用结构而非长参数表：字段会继续长（lane/breaker/inflight/switch…），
+    // 位置参数一旦超过 4 个就会出现"哪个是哪个"的调用错误。
+    struct GatewayCapsPatch {
+        std::optional<std::size_t> max_inflight;
+        std::optional<uint32_t> max_switch;
+        std::optional<std::array<std::size_t, 4>> lane_depth;
+        std::optional<std::size_t> breaker_window;
+        std::optional<double> breaker_fail_ratio;
+        std::optional<uint64_t> breaker_cooldown_ms;
+        bool empty() const noexcept {
+            return !max_inflight && !max_switch && !lane_depth && !breaker_window &&
+                   !breaker_fail_ratio && !breaker_cooldown_ms;
+        }
+    };
+    // **基于当前快照 COW**：只改传入的字段，其它原样保留——旧实现每次新建
+    // CompiledConfig 只填两字段，其余被静默重置成默认值。
+    Result<void> apply_gateway_caps(const GatewayCapsPatch& patch);
+    Result<void> apply_gateway_caps(std::size_t max_inflight, uint32_t max_switch) {
+        GatewayCapsPatch p;
+        p.max_inflight = max_inflight;
+        p.max_switch = max_switch;
+        return apply_gateway_caps(p);
+    }
     Result<void> apply_gateway_caps(std::size_t max_inflight, uint32_t max_switch,
-                                    const std::array<std::size_t, 4>& lane_depth);
+                                    const std::array<std::size_t, 4>& lane_depth) {
+        GatewayCapsPatch p;
+        p.max_inflight = max_inflight;
+        p.max_switch = max_switch;
+        p.lane_depth = lane_depth;
+        return apply_gateway_caps(p);
+    }
     std::size_t gw_max_inflight() const noexcept {
         return gw_compiled_.load(std::memory_order_acquire)->max_inflight;
     }
@@ -136,6 +167,9 @@ public:
     }
     std::array<std::size_t, 4> gw_lane_depth() const noexcept {
         return gw_compiled_.load(std::memory_order_acquire)->lane_depth;
+    }
+    gateway::BreakerConfig gw_breaker() const noexcept {
+        return gw_compiled_.load(std::memory_order_acquire)->breaker;
     }
     bool is_platform_owner(const domain::PrincipalId who) const noexcept {
         return platform_owner_.has_value() && *platform_owner_ == who;

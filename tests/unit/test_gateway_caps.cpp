@@ -15,6 +15,7 @@
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -60,6 +61,10 @@ TEST_CASE("网关能力热调：COW 保留未改字段，越界整体拒绝", "[
     cfg.gw_lane_depth = {7, 8, 9, 10};
     cfg.gw_max_inflight = 100;
     cfg.gw_max_switch = 3;
+    // 熔断阈值也用非默认值（默认 16/0.5/30000 同样会让"被重置"看不出来）
+    cfg.gw_breaker_window = 24;
+    cfg.gw_breaker_fail_ratio = 0.25;
+    cfg.gw_breaker_cooldown_ms = 5000;
 
     auto srv = api::Server::create(cfg);
     REQUIRE(srv.has_value());
@@ -70,21 +75,54 @@ TEST_CASE("网关能力热调：COW 保留未改字段，越界整体拒绝", "[
     REQUIRE(s.gw_lane_depth() == kLanes);
     REQUIRE(s.gw_max_inflight() == 100);
     REQUIRE(s.gw_max_switch() == 3);
+    REQUIRE(s.gw_breaker().window == 24);
+    REQUIRE(s.gw_breaker().fail_ratio == Catch::Approx(0.25));
+    REQUIRE(s.gw_breaker().cooldown_ms == 5000);
 
     const auto rev0 = s.config_revision();
-    // ② 只改在途上限：车道深度必须逐位不变（旧实现在此红：被重置成 64/32/128/256）
+    // ② 只改在途上限：车道深度与熔断阈值必须逐位不变
+    //    （旧实现在此红：被重置成 64/32/128/256 + 16/0.5/30000）
     REQUIRE(s.apply_gateway_caps(200, 3).has_value());
     REQUIRE(s.gw_max_inflight() == 200);
     REQUIRE(s.gw_lane_depth() == kLanes);
+    REQUIRE(s.gw_breaker().window == 24);
+    REQUIRE(s.gw_breaker().fail_ratio == Catch::Approx(0.25));
+    REQUIRE(s.gw_breaker().cooldown_ms == 5000);
     REQUIRE(s.config_revision() == rev0 + 1);
 
-    // ③ 改车道：其它字段不动
+    // ③ 熔断补丁：只改出现的字段（其余保持当前值）
+    {
+        api::Server::GatewayCapsPatch p;
+        p.breaker_window = 32;
+        REQUIRE(s.apply_gateway_caps(p).has_value());
+        REQUIRE(s.gw_breaker().window == 32);
+        REQUIRE(s.gw_breaker().fail_ratio == Catch::Approx(0.25));   // 未提及 → 不变
+        REQUIRE(s.gw_breaker().cooldown_ms == 5000);
+        REQUIRE(s.gw_max_inflight() == 200);
+        REQUIRE(s.gw_lane_depth() == kLanes);
+    }
+
+    // ④ 改车道：其它字段不动
     REQUIRE(s.apply_gateway_caps(200, 3, std::array<std::size_t, 4>{1, 2, 3, 4}).has_value());
     REQUIRE(s.gw_lane_depth() == std::array<std::size_t, 4>{1, 2, 3, 4});
     REQUIRE(s.gw_max_inflight() == 200);
     REQUIRE(s.gw_max_switch() == 3);
+    REQUIRE(s.gw_breaker().window == 32);
 
-    // ④ 坏补丁整体拒绝：值不变、revision 不动
+    // ⑤ 边界值合法：fail_ratio = 0（永不熔断）与 1（全失败才熔断）
+    for (const double r : {0.0, 1.0}) {
+        api::Server::GatewayCapsPatch p;
+        p.breaker_fail_ratio = r;
+        REQUIRE(s.apply_gateway_caps(p).has_value());
+        REQUIRE(s.gw_breaker().fail_ratio == Catch::Approx(r));
+    }
+    {   // 恢复一个中间值，供后续越界断言对比"没被改动"
+        api::Server::GatewayCapsPatch p;
+        p.breaker_fail_ratio = 0.5;
+        REQUIRE(s.apply_gateway_caps(p).has_value());
+    }
+
+    // ⑥ 坏补丁整体拒绝：值不变、revision 不动
     const auto rev1 = s.config_revision();
     REQUIRE_FALSE(s.apply_gateway_caps(200, 3, std::array<std::size_t, 4>{0, 2, 3, 4}).has_value());
     REQUIRE_FALSE(s.apply_gateway_caps(200, 3,
@@ -92,8 +130,28 @@ TEST_CASE("网关能力热调：COW 保留未改字段，越界整体拒绝", "[
                       .has_value());
     REQUIRE_FALSE(s.apply_gateway_caps(0, 3).has_value());
     REQUIRE_FALSE(s.apply_gateway_caps(200, 65).has_value());
+    {
+        api::Server::GatewayCapsPatch p;
+        p.breaker_window = 0;   // 0 样本 = 无法判定失败率
+        REQUIRE_FALSE(s.apply_gateway_caps(p).has_value());
+        p = {};
+        p.breaker_window = 4097;
+        REQUIRE_FALSE(s.apply_gateway_caps(p).has_value());
+        p = {};
+        p.breaker_fail_ratio = -0.01;
+        REQUIRE_FALSE(s.apply_gateway_caps(p).has_value());
+        p = {};
+        p.breaker_fail_ratio = 1.01;
+        REQUIRE_FALSE(s.apply_gateway_caps(p).has_value());
+        p = {};
+        p.breaker_cooldown_ms = 600'001;
+        REQUIRE_FALSE(s.apply_gateway_caps(p).has_value());
+    }
     REQUIRE(s.config_revision() == rev1);
     REQUIRE(s.gw_lane_depth() == std::array<std::size_t, 4>{1, 2, 3, 4});
     REQUIRE(s.gw_max_inflight() == 200);
     REQUIRE(s.gw_max_switch() == 3);
+    REQUIRE(s.gw_breaker().window == 32);
+    REQUIRE(s.gw_breaker().fail_ratio == Catch::Approx(0.5));
+    REQUIRE(s.gw_breaker().cooldown_ms == 5000);
 }
