@@ -46,6 +46,61 @@ struct TempDir {
 
 }   // namespace
 
+TEST_CASE("网关配置归因：source 只由配置内容决定（同配置同 id）", "[unit][api][config]") {
+    // 08 §1 "同 id 同行为" 在网关侧的落点：source 是编译快照的指纹。
+    // 判据：① 同配置 → 同 source（即便数据目录不同）；② 任一字段变 → source 变；
+    // ③ 装配后非 nil（nil 是"内置默认"的语义，不该出现在显式装配后）。
+    const TempDir dir_a("src-a");
+    const TempDir dir_b("src-b");
+
+    api::ServerConfig cfg_a;
+    cfg_a.port = 0;
+    cfg_a.store_root = dir_a.path / "seg";
+    cfg_a.snapshot_root = dir_a.path / "snap";
+    cfg_a.session_loops = 1;
+    cfg_a.tick_period_ms = 50;
+    cfg_a.platform_owner = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+
+    auto cfg_b = cfg_a;   // 同配置，只是目录不同
+    cfg_b.store_root = dir_b.path / "seg";
+    cfg_b.snapshot_root = dir_b.path / "snap";
+
+    auto a = api::Server::create(cfg_a);
+    auto b = api::Server::create(cfg_b);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    REQUIRE_FALSE((**a).gw_source().is_nil());
+    REQUIRE((**a).gw_source() == (**b).gw_source());
+
+    // 任一字段变 → 指纹变（lane / breaker / inflight 各验一次）
+    auto cfg_lane = cfg_a;
+    cfg_lane.gw_lane_depth = {1, 2, 3, 4};
+    auto c = api::Server::create(cfg_lane);
+    REQUIRE(c.has_value());
+    REQUIRE((**c).gw_source() != (**a).gw_source());
+
+    auto cfg_brk = cfg_a;
+    cfg_brk.gw_breaker_fail_ratio = 0.25;
+    auto d = api::Server::create(cfg_brk);
+    REQUIRE(d.has_value());
+    REQUIRE((**d).gw_source() != (**a).gw_source());
+
+    auto cfg_inf = cfg_a;
+    cfg_inf.gw_max_inflight = 512;
+    auto e = api::Server::create(cfg_inf);
+    REQUIRE(e.has_value());
+    REQUIRE((**e).gw_source() != (**a).gw_source());
+
+    // 热调同样换 source：改回同值 → 回到同一指纹（配置内容的函数，不是计数器）
+    auto& s = **a;
+    const auto src0 = s.gw_source();
+    REQUIRE(s.apply_gateway_caps(512, 2).has_value());
+    REQUIRE(s.gw_source() == (**e).gw_source());
+    REQUIRE(s.gw_source() != src0);
+    REQUIRE(s.apply_gateway_caps(256, 2).has_value());
+    REQUIRE(s.gw_source() == src0);
+}
+
 TEST_CASE("网关能力热调：COW 保留未改字段，越界整体拒绝", "[unit][api][config]") {
     const TempDir dir("cow");
 

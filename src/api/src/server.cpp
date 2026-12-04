@@ -5,6 +5,7 @@
 #include "oly/log/log.hpp"
 
 #include "oly/codec/codec.hpp"
+#include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/explain.hpp"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -54,6 +56,22 @@ constexpr std::size_t kReplayCap = 1024;
 constexpr std::size_t kMsgTailCap = 512;
 
 std::string id_str(const std::array<std::byte, 16>& b) { return encode_ulid(b); }
+
+// 网关编译快照的归因指纹（08 §1：同 id 同行为）。
+// **不用 config::Effective::content_id**：那是会话语义参数（tau/weights/budgets）
+// 的归因键，与网关的资源上限不是同一组参数。用它标 Caps 会让"两份不同 lane_depth
+// 得到同一个 source"——归因就成了假的，比没有归因更糟。
+// 规范化编码 + SHA-256：同配置同字节 → 同 ContentId；任一字段变 → 变。
+ContentId gateway_source(const gateway::CompiledConfig& c) {
+    codec::Encoder e;
+    e.u64(c.max_inflight);
+    e.u32(c.max_switch);
+    for (const auto d : c.lane_depth) e.u64(d);
+    e.u64(c.breaker.window);
+    e.u64(std::bit_cast<uint64_t>(c.breaker.fail_ratio));   // 位表示：避开文本格式化差异
+    e.u64(c.breaker.cooldown_ms);
+    return sha256(e.span());
+}
 
 std::string kind_str(const events::EventKind k) {
     switch (k) {
@@ -1720,6 +1738,8 @@ Result<void> Server::apply_gateway_caps(const GatewayCapsPatch& patch) {
             }
             next->breaker.cooldown_ms = *patch.breaker_cooldown_ms;
         }
+        // 归因键随字段一起算：source 是"这份配置的指纹"，不是外部传入的标签。
+        next->source = gateway_source(*next);
         if (gw_compiled_.compare_exchange_strong(cur, next, std::memory_order_acq_rel,
                                                  std::memory_order_acquire)) {
             if (gateway_sink_) gateway_sink_(std::move(next));
@@ -1772,6 +1792,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         gw_cfg->breaker.window = cfg.gw_breaker_window;
         gw_cfg->breaker.fail_ratio = cfg.gw_breaker_fail_ratio;
         gw_cfg->breaker.cooldown_ms = cfg.gw_breaker_cooldown_ms;
+        gw_cfg->source = gateway_source(*gw_cfg);
         s->gw_compiled_.store(std::move(gw_cfg), std::memory_order_release);
     }
     s->platform_owner_ = cfg.platform_owner;

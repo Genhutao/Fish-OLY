@@ -331,8 +331,16 @@
 - 校验细节：`fail_ratio` 用 `!(r >= 0 && r <= 1)` 而非 `r < 0 || r > 1`——后者对
   NaN 全为假，NaN 会静默穿过校验，之后失败率比较恒假 → 熔断永不触发。
   反向验证：注释掉 `next->breaker.window` 赋值 → 热调断言按预测红（24 ≠ 32）。
-- 仍未做：`config::Effective` 作为配置单源（当前 `ServerConfig` 直接承接，尚未
-  与 `content_id` 归因打通——`CompiledConfig::source` 仍为 nil）。
+- **归因键已接（R30）**：`CompiledConfig::source` 此前是零读写的占位字段，注释写
+  "= Effective.content_id"却从无人填。现改为 `sha256(规范化 Caps)`（`gateway_source`）：
+  同配置同字节 → 同 ContentId，任一字段变 → 变（含热调）。
+  **刻意不借用 `config::Effective::content_id`**：那是会话语义参数
+  （tau/weights/budgets）的归因键，与网关资源上限不是同一组参数——用它标 Caps 会让
+  "两份不同 `lane_depth` 得到同一个 source"，归因变成假的，比没有归因更糟。
+  反向验证：指纹漏掉 lane/breaker → "改字段 source 必变"按预测红。
+- 仍未做：`config::Values` 与网关 Caps 的**参数面统一**（当前 Caps 由 `ServerConfig`
+  承接，Values 只管会话语义）。这不是漏接，是两者本属不同参数域；若将来要把网关
+  资源上限也纳入运营下发，再引入一份 `GatewayValues` 并复用同一归因机制。
 
 **L7 防御性上限（保留，不建议参数化）**
 `kSeenCap=8192`（幂等窗）、`kPerceiveWindow=64`、`BeatRing kCap=1024`、

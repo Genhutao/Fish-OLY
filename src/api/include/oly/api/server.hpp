@@ -171,6 +171,10 @@ public:
     gateway::BreakerConfig gw_breaker() const noexcept {
         return gw_compiled_.load(std::memory_order_acquire)->breaker;
     }
+    // 网关配置归因指纹（08 §1：同 id 同行为）。
+    ContentId gw_source() const noexcept {
+        return gw_compiled_.load(std::memory_order_acquire)->source;
+    }
     bool is_platform_owner(const domain::PrincipalId who) const noexcept {
         return platform_owner_.has_value() && *platform_owner_ == who;
     }
