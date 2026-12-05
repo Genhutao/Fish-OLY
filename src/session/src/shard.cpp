@@ -1,5 +1,8 @@
 #include "oly/session/shard.hpp"
 
+#include "oly/session/handoff.hpp"
+#include "oly/session/migration.hpp"
+
 #include "oly/replica/replica.hpp"
 #include "oly/tier/service.hpp"
 #include "oly/tier/tier.hpp"
@@ -85,7 +88,9 @@ Shard::Shard(const Deps deps, Channel&& ch)
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)),
       tier_(deps.tier),
-      replica_(deps.replica) {}
+      replica_(deps.replica),
+      rebuild_driver_(deps.rebuild_driver),
+      rebuild_pre_step_(deps.rebuild_pre_step) {}
 
 Shard::~Shard() {
     // 生命周期契约：pool.stop() 先于分片析构；拍泵协程捕获 this，通道随 io 一并消亡
@@ -303,6 +308,116 @@ bool Shard::drop_session(const domain::SessionId id) {
     return removed;
 }
 
+Result<std::string> Shard::export_handoff_sync(const domain::SessionId id,
+                                                const domain::PrincipalId actor) {
+    const uint64_t k = SessionRuntime::key(id);
+    auto* rt = session(id);
+    if (rt == nullptr) return unexpected(err("session:handoff-missing", "session not resident"));
+
+    // 在途批/待落事实不可跨节点搬：完成回调绑在本 loop，搬过去没人收束。
+    if (auto q = rt->quiesce(); !q) return unexpected(q.error());
+    // begin_migration 落 out 事实并冻结，返回完整运行态（含驱动对象指针）。
+    // target_loop = 0：跨节点没有"目标分片号"语义，审计里只表意"交出到本地以外"。
+    auto plan = rt->begin_migration(0, actor);
+    if (!plan) return unexpected(plan.error());
+
+    // 事件流副本：从本分片的 store 读全流（含刚落盘的 out 事实）。
+    auto it = stores_.find(k);
+    if (it == stores_.end()) return unexpected(err("session:handoff-no-store", "store missing"));
+    const auto head = it->second->head_seq();
+    auto events = it->second->read_range(0, static_cast<std::size_t>(head));
+    if (!events) return unexpected(events.error());
+
+    handoff::State h;
+    h.plan = std::move(plan.value());
+    h.source_digest = h.plan.state_digest;   // 源侧完整指纹（含驱动身份）
+    h.drivers = handoff::driver_identities(h.plan.state);
+    h.pre_step = static_cast<bool>(h.plan.state.pre_step);
+    h.events = std::move(events.value());
+
+    const auto raw = handoff::encode(h);
+    // 摘除源 runtime/store：与 L1 同进程迁移同序（先 runtime 后 store）。
+    drop_session(id);
+    return handoff::to_text(raw);
+}
+
+Result<void> Shard::import_handoff_sync(const domain::SessionId id, const std::string_view text,
+                                        const domain::PrincipalId actor) {
+    const uint64_t k = SessionRuntime::key(id);
+    if (sessions_.contains(k)) {
+        return unexpected(err("session:handoff-exists", "target already holds the session"));
+    }
+    const auto raw = handoff::from_text(text);
+    if (!raw) return unexpected(err("session:handoff-text", "bad handoff payload text"));
+    auto h = handoff::decode(*raw);
+    if (!h) return unexpected(err("session:handoff-decode", "corrupt or mismatched payload"));
+    if (h->events.empty()) return unexpected(err("session:handoff-no-events", "empty event stream"));
+
+    // 重建段存储：逐条走复制写路径（验证 seq 连续 + prev_hash 接链 + hash 一致），
+    // 绝不用 append 自行重封链——那会把分叉"自愈"成两份各自合法的不同副本。
+    auto store = logdb::SegmentStore::open(
+        store_root_ / id.str(), events::StreamRef{events::StreamKind::Session, id.bytes()}, 0);
+    if (!store) return unexpected(store.error());
+    if (store->head_seq() != 0) {
+        return unexpected(err("session:handoff-dirty", "target store not empty"));
+    }
+    if (auto w = store->append_replicated(h->events, /*fsync_tail=*/true); !w) return w;
+    auto owned = std::make_shared<logdb::SegmentStore>(std::move(store.value()));
+
+    // 重建装配物：源侧对象指针不可跨进程传递，按身份表在目标侧重建同构对象。
+    // 任一 mounted 驱动无法重建 → 显式失败，绝不静默接受"会话活着但没人说话"。
+    for (auto& [pid, drv] : h->plan.state.drivers) {
+        drv = rebuild_driver_ != nullptr ? rebuild_driver_(pid) : nullptr;
+        if (drv == nullptr) {
+            return unexpected(err("session:handoff-driver", "cannot rebuild driver for persona"));
+        }
+    }
+    if (h->pre_step) {
+        h->plan.state.pre_step = rebuild_pre_step_ != nullptr ? rebuild_pre_step_() : nullptr;
+        if (!h->plan.state.pre_step) {
+            return unexpected(err("session:handoff-prestep", "cannot rebuild pre-step hook"));
+        }
+    }
+    // 完整指纹核对：重建后的装配物身份必须与源侧逐字相同（含驱动身份表）。
+    if (migration::digest_migratable(h->plan.state) != h->source_digest) {
+        return unexpected(err("session:handoff-identity", "rebuilt assembly identity mismatch"));
+    }
+
+    // 用重建的 store 装配 runtime（与 recover_session 同一套，避免写路径退化）。
+    SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
+                           identity_src_};
+    d.writer = deps_writer_;
+    d.envelope = envelope_;
+    d.memory = memory_;
+    d.memory_writer = memory_writer_;
+    d.reflection_policy = reflection_policy_;
+    d.tool_executor = tool_executor_;
+    d.tool_backend = tool_backend_;
+    d.quota_consume = quota_consume_;
+    d.post_to_loop = [io = &io_](std::function<void()> fn) { boost::asio::post(*io, std::move(fn)); };
+    if (sink_) {
+        d.on_commit = [sink = sink_](const std::vector<events::EventEnvelope>& facts) {
+            for (const auto& e : facts) sink(e);
+        };
+    }
+    auto rt = SessionRuntime::recover(id, d, beat_now_ms());
+    if (!rt) return unexpected(rt.error());
+    auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
+    auto* target = up.get();
+
+    // finish_migration 做 import + 落 in 事实（digest 正是上面核对过的那份）。
+    const uint32_t from_loop = 0;   // 跨节点：源节点标识不在本地 loop 域
+    if (auto fin = target->finish_migration(std::move(h->plan.state), from_loop, actor); !fin) {
+        return fin;
+    }
+    sessions_.emplace(k, std::move(up));
+    stores_.emplace(k, owned);
+    resident_.insert(k);
+    attach_tier(id, owned);
+    attach_replica(id, owned);
+    return {};
+}
+
 void Shard::attach_tier(const domain::SessionId id,
                         const std::shared_ptr<logdb::SegmentStore>& store) {
     if (tier_ == nullptr) return;
@@ -393,7 +508,8 @@ Result<Host> Host::create(const Deps deps) {
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
                       deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
                       deps.tool_executor, deps.tool_backend, deps.snapshot_writer,
-                      deps.snapshot_period_ms, deps.quota_consume, deps.tier, deps.replica};
+                      deps.snapshot_period_ms, deps.quota_consume, deps.tier, deps.replica,
+                      deps.rebuild_driver, deps.rebuild_pre_step};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));
@@ -562,6 +678,28 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
             }
             done(Result<void>{});
         });
+    });
+    return true;
+}
+
+bool Host::export_handoff(const domain::SessionId id, const domain::PrincipalId actor,
+                          std::function<void(Result<std::string>)> done) {
+    if (shards_.empty()) return false;
+    Shard& src = shard_for(id);
+    boost::asio::post(src.io(), [&src, id, actor, done = std::move(done)]() mutable {
+        done(src.export_handoff_sync(id, actor));
+    });
+    return true;
+}
+
+bool Host::import_handoff(const domain::SessionId id, std::string text,
+                          const domain::PrincipalId actor,
+                          std::function<void(Result<void>)> done) {
+    if (shards_.empty()) return false;
+    Shard& dst = shard_for(id);
+    boost::asio::post(dst.io(), [&dst, id, text = std::move(text), actor,
+                                 done = std::move(done)]() mutable {
+        done(dst.import_handoff_sync(id, text, actor));
     });
     return true;
 }

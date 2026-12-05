@@ -104,10 +104,14 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
   引导令牌或平台 Owner 人类令牌；服务令牌仍不能换人类令牌。空 = M0 开发兼容。
 - 公网暴露：非 loopback 绑定必须显式 `plaintext_allowed=true`，否则 start() 返回
   `api:plaintext-exposed`——"TLS 由 sidecar 终结"变成可执行纪律。
-- 跨节点**会话迁移**：传输格式层已就绪（`src/session/handoff.hpp`：规范编解码 +
-  可传输字段指纹 + 驱动身份表；篡改/尾随字节即拒，单测覆盖）。**未完**：装配层
-  （源侧在 loop 线程导出 → RPC 送目标 → 目标侧 recover + 重建同构驱动后 import）。
-  它以"重放恢复"冒充完整迁移是不诚实的——运行态队列/时钟/驱动必须显式搬运。
+- 跨节点**会话迁移**（`src/session/handoff.hpp` + `POST /v1/sessions/{id}/handoff`）：
+  完整垂直切片已闭环。交接单 **self-contained**：带事件流副本（含源侧 migrate.out 事实）
+  + 可传输运行态（幂等集/两队列/反射游标/审阅/生命周期/时钟/时间点/感知分界）
+  + 装配物身份表 + 完整指纹；目标侧用 `append_replicated` 验证而不重封链地重建 store，
+  按身份表重建驱动（无法重建即拒）、指纹逐字核对后才落 in 事实。源侧 quiesce →
+  begin_migration（out 事实 + 冻结）→ 封单 → 摘除；RPC `session.handoff` 送目标，
+  双面确认（out/in 事实 digest 相同、目标 resident、历史零丢失、目标可继续写）。
+  不是"重放恢复"冒充迁移——运行态队列/时钟/驱动都显式搬运/重建。
 
 **开放 API 速率面 + 独立审计**（M2 开放 API 收口）：`RateLimiter` 用 GCRA 单原子 CAS
 （tat = 理论到达时间，容忍 = (burst-1)×emission——写成 burst×emission 会多放一次），按令牌

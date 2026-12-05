@@ -42,6 +42,11 @@
 - 复制批量载荷（`src/replica`）：u32 count + (u32 len + `encode_envelope` 原文)*。每帧自带
   hash（`decode_envelope` 校验），截断/错位由长度与逐帧校验发现，不再叠 crc——链本身就是
   完整性证明。帧数上界 `kMaxBatchFrames` 在分配前挡住"4 字节 count 换巨量内存"的坏包。
+- 跨节点交接载荷（`src/session/handoff.cpp`）：状态字段序与 `digest_migratable` 同源，
+  附可传输字段指纹（不含策略对象）+ 源侧完整指纹（含驱动身份）；事件流副本用段记录
+  wire 附带，目标侧逐条验哈希 + `append_replicated` 验链。cutoff 必须指向流尾（out 事实
+  自身 seq），漂移即拒。目标按身份表重建驱动后完整指纹必须与源侧逐字相同——这是
+  "会话活着但没人说话"这道静默故障的唯一硬闸。
 - 复制收包侧**验证而不重封链**（`SegmentStore::append_replicated`）：`write_batch` 是本存储
   作属主、按自己游标重封；复制路径必须验证（seq 显式连续、prev_hash 接上本地链头、hash
   与规范字节一致），否则两侧链一旦分叉，分歧会被"自愈"成两份各自合法、内容不同的副本。

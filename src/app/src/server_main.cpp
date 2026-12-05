@@ -495,6 +495,27 @@ int main(const int argc, char** argv) {
             OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
         }
     }
+    // 跨节点交接（目标侧）：按源侧身份表重建同构驱动。装配物工厂捕获本节点的
+    // gateway/工具宿主/计算池——这些在 Server::create 之后才可用，故装配期注入。
+    // 工厂返回 nullptr = 无法重建 → import 显式拒绝，绝不静默接受"会话活着但没人说话"。
+    s.set_handoff_rebuilder([&gw_domain, &s, compute = compute.get()](
+                                const domain::PrincipalId persona)
+                                -> std::unique_ptr<session::AutonomyDriver> {
+        const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();
+        session::DeliberationConfig dcfg;
+        dcfg.memory = &s.memory();
+        dcfg.skill_catalog = &s.skill_catalog();
+        dcfg.runtime_source = [&s] { return s.runtime_snapshot(); };
+        dcfg.relation_source = [&s] { return s.relation(); };
+        auto drv = std::make_unique<session::DeliberationDriver>(
+            persona, gw_domain.gateway_at(gi),
+            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);
+        drv->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
+        drv->attach_compute_pool(compute);
+        drv->attach_tool_host(&s.tool_host());
+        return drv;
+    });
+
     // R19 热调：API 线程只投递编译快照，网关状态仍归各自 loop（单写者域不破）。
     s.set_gateway_config_sink([&gw_domain](auto cfg) {
         gw_domain.publish_compiled(std::move(cfg));

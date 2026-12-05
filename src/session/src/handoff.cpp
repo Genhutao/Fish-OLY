@@ -2,10 +2,12 @@
 
 #include "oly/codec/codec.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/events/envelope.hpp"
 #include "oly/session/migration.hpp"
 
 #include <bit>
 #include <cstddef>
+#include <string>
 
 namespace oly::session::handoff {
 
@@ -108,6 +110,7 @@ std::vector<std::byte> encode(const State& s) {
     const auto& st = s.plan.state;
     e.u64(s.plan.cutoff_seq);
     e.content(transport_digest(st).bytes);
+    e.content(s.source_digest.bytes);
 
     // 幂等集（有序）
     e.u32(static_cast<uint32_t>(st.seen.size()));
@@ -163,6 +166,11 @@ std::vector<std::byte> encode(const State& s) {
         e.u8(d.mounted ? 1 : 0);
     }
     e.u8(s.pre_step ? 1 : 0);
+    // 事件流副本（含源侧 migrate.out 事实）：目标侧据此重建段存储。
+    // 每条用段记录 wire（canonical+hash），decode_envelope 会校验单条哈希；
+    // 链连续性与 prev_hash 由目标侧 append_replicated 逐条验证。
+    e.u32(static_cast<uint32_t>(s.events.size()));
+    for (const auto& ev : s.events) e.bytes(events::encode_envelope(ev));
     return std::move(e).take();
 }
 
@@ -171,6 +179,7 @@ std::optional<State> decode(std::span<const std::byte> raw) {
     State s;
     s.plan.cutoff_seq = d.u64();
     s.plan.state_digest.bytes = d.content();
+    s.source_digest.bytes = d.content();
 
     auto& st = s.plan.state;
     const auto seen_n = d.u32();
@@ -227,13 +236,53 @@ std::optional<State> decode(std::span<const std::byte> raw) {
         s.drivers.push_back(DriverIdentity{domain::PrincipalId::from_bytes(d.ulid()), d.u8() != 0});
     }
     s.pre_step = d.u8() != 0;
+    // 事件流副本：逐条解码并校验单条哈希（链校验留给目标侧 append_replicated）
+    const auto ev_n = d.u32();
+    for (uint32_t i = 0; i < ev_n && d.ok(); ++i) {
+        auto ev = events::decode_envelope(d.bytes());
+        if (!ev) return std::nullopt;
+        s.events.push_back(std::move(ev.value()));
+    }
     if (!d.ok() || d.remaining() != 0) return std::nullopt;
 
     // 端到端核对：解码出的状态重算指纹必须与载荷内逐字相同。
     // 指纹只覆盖关键字段，驱动身份表另行核对（调用方负责）。
     const auto recomputed = transport_digest(st);
     if (recomputed != s.plan.state_digest) return std::nullopt;
+    // cut off 必须指向流副本内的最后一条（即源侧 out 事实），否则两侧锚点漂移
+    if (ev_n != 0 && s.plan.cutoff_seq != s.events.back().seq) return std::nullopt;
     return s;
+}
+
+std::string to_text(std::span<const std::byte> raw) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (const auto b : raw) {
+        const auto v = std::to_integer<uint8_t>(b);
+        out.push_back(kHex[v >> 4]);
+        out.push_back(kHex[v & 0x0F]);
+    }
+    return out;
+}
+
+std::optional<std::vector<std::byte>> from_text(std::string_view text) {
+    if (text.size() % 2 != 0) return std::nullopt;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<std::byte> out;
+    out.reserve(text.size() / 2);
+    for (std::size_t i = 0; i < text.size(); i += 2) {
+        const int hi = nibble(text[i]);
+        const int lo = nibble(text[i + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        out.push_back(static_cast<std::byte>((hi << 4) | lo));
+    }
+    return out;
 }
 
 }   // namespace oly::session::handoff

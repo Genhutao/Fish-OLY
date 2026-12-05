@@ -68,6 +68,16 @@ struct ServerConfig {
     // M0 公开签发口收口：非空 = 引导期预共享令牌，POST /v1/auth/tokens 必须带它
     // 或已签发的平台 Owner 人类令牌；空 = M0 开发兼容（文档标注为已知缺口）。
     std::string bootstrap_token;
+    // M2 跨节点交接：非空 = 目标节点标识（本节点在 REST 受理 handoff 后用 RPC
+    // 把 self-contained 交接单送过去）。目标侧需装配 handoff_listen=true 收包。
+    std::string handoff_peer_node;
+    std::string handoff_peer_host = "127.0.0.1";
+    uint16_t handoff_peer_port = 0;
+    bool handoff_listen = false;
+    uint16_t handoff_listen_port = 0;
+    // 目标侧重建驱动（空 = 只接受无装配物的会话；有驱动则显式拒绝）
+    std::function<std::unique_ptr<session::AutonomyDriver>(domain::PrincipalId)> rebuild_driver;
+    std::function<session::PreStepHook()> rebuild_pre_step;
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
     std::size_t session_loops = 2;
@@ -313,6 +323,22 @@ public:
     // RPC 传输观测（空 = 未装配发送面）：连接复用是否真的发生可量化。
     std::optional<rpc::TcpStats> rpc_stats() const noexcept;
     std::size_t rpc_pool_size() const noexcept { return cfg_.rpc_connections_per_node; }
+
+    // ── 跨节点会话交接（M2）────────────────────────────────────────────
+    // 装配期注入（start 前）：目标侧重建策略对象的工厂捕获 gateway/工具宿主等
+    // 运行期依赖——这些对象在 Server::create 之后才可用，故提供 setter。
+    void set_handoff_rebuilder(
+        std::function<std::unique_ptr<session::AutonomyDriver>(domain::PrincipalId)> f,
+        std::function<session::PreStepHook()> p = {}) {
+        cfg_.rebuild_driver = std::move(f);
+        cfg_.rebuild_pre_step = std::move(p);
+    }
+    bool handoff_send_enabled() const noexcept { return handoff_transport_ != nullptr; }
+    uint16_t handoff_port() const noexcept { return handoff_port_; }
+    // 供测试/运维直接驱动一次端到端交接（源导出 → RPC → 目标导入）。
+    Result<void> run_handoff(domain::SessionId id, domain::PrincipalId actor);
+    // 交接 RPC handler（挂在 handoff TcpServer 上）。
+    rpc::Handler make_handoff_handler();
     // 收包侧观测：已建流 + 各自持久游标（备份节点"我收到了什么"）。
     std::vector<std::pair<std::string, std::optional<std::uint64_t>>> replica_received() const;
     std::filesystem::path replica_root() const;
@@ -387,6 +413,10 @@ private:
     std::unique_ptr<rpc::TcpServer> replica_server_;
     std::unique_ptr<replica::ReplicaService> replica_;
     uint16_t replica_port_ = 0;
+    // 跨节点交接：发送 transport + 收包 server（各绑自身 endpoint，不借 replica）。
+    std::unique_ptr<rpc::TcpTransport> handoff_transport_;
+    std::unique_ptr<rpc::TcpServer> handoff_server_;
+    uint16_t handoff_port_ = 0;
     quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
     uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
     // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——

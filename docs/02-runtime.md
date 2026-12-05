@@ -118,6 +118,9 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
            sink 行数；`enabled=false` = 该部署未启用归档）
            GET /v1/replica/status（复制读面，owner-only：发送侧每流 source/mirrored/lag
            + 收包侧已建流与持久游标；`ship_enabled`/`receive_enabled` 两角色独立）
+           POST /v1/sessions/{id}/handoff（跨节点会话交接，owner-only + admin scope；
+           源导出 self-contained 交接单 → RPC 送目标 → 目标重建后落 in 事实；
+           需要 handoff_peer_node/port 装配发送面、目标 handoff_listen=true）
            POST /v1/replica/sync（手动追平一轮，owner-only + admin scope；
            与复制线同一条 pass，不另写一套同步逻辑）
            GET /v1/rpc/status（传输读面，owner-only：calls/failures + 物理建连数 /

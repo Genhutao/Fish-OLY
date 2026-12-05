@@ -108,6 +108,9 @@ public:
         // 主备复制（空 = 不复制）：会话流在创建/恢复时登记、摘除时注销。
         // 与归档同一条读面纪律（只读 durable 游标 + read_range），不参与写路径。
         replica::ReplicaService* replica = nullptr;
+        // 跨节点交接：目标侧按身份表重建策略对象（见 Host::Deps 同名注释）。
+        std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver;
+        std::function<PreStepHook()> rebuild_pre_step;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -160,6 +163,13 @@ public:
     // 拍域当前时刻（loop 线程读；迁移在目标 loop 上给新实例定时间锚）。
     // 注意与 beat_ms()（拍耗时环形）区分。
     uint64_t beat_now_ms() const noexcept { return last_beat_ms_; }
+
+    // 跨节点交接（仅 loop 线程调用）：
+    //   export_handoff_sync：quiesce → out 事实 → 封载荷（含事件流副本）→ 摘除源 runtime；
+    //   import_handoff_sync：重建段存储 → recover → 按身份表重建驱动 → in 事实。
+    Result<std::string> export_handoff_sync(domain::SessionId id, domain::PrincipalId actor);
+    Result<void> import_handoff_sync(domain::SessionId id, std::string_view text,
+                                     domain::PrincipalId actor);
 
     std::size_t load() const noexcept { return sessions_.size(); }
     const BeatRing& beat_ms() const noexcept { return beat_ms_; }   // 每拍耗时(ms)，有界环形
@@ -231,6 +241,8 @@ private:
     std::function<void(const events::EventEnvelope&)> sink_;
     tier::TierService* tier_ = nullptr;   // 归档服务（空 = 关闭）
     replica::ReplicaService* replica_ = nullptr;   // 复制服务（空 = 不复制）
+    std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver_;
+    std::function<PreStepHook()> rebuild_pre_step_;
 };
 
 // ── 宿主：N loop × N 分片 ─────────────────────────────────────────────
@@ -269,6 +281,10 @@ public:
         std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume;
         tier::TierService* tier = nullptr;   // 归档服务（空 = 关闭）
         replica::ReplicaService* replica = nullptr;   // 复制服务（空 = 不复制）
+        // 跨节点交接：目标侧按身份表重建策略对象（源侧对象指针不可跨进程传递）。
+        // 返回 nullptr = 该 persona 无法重建 → 交接显式失败，绝不静默接受"活着但没人说话"。
+        std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver;
+        std::function<PreStepHook()> rebuild_pre_step;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
@@ -329,6 +345,15 @@ public:
     // 返回 false = 未受理（目标即当前归属 / 会话不存在 / 分片号越界）。
     bool migrate_session(domain::SessionId id, std::size_t target_shard,
                          domain::PrincipalId actor, std::function<void(Result<void>)> done);
+
+    // ── M2 跨节点交接（异步，跨 loop）─────────────────────────────────
+    // 源 loop：封 self-contained 交接单（含事件流副本）→ 摘除；done 在源 loop 线程执行。
+    // 调用方把 text 经 RPC 送目标后调 import_handoff。
+    bool export_handoff(domain::SessionId id, domain::PrincipalId actor,
+                        std::function<void(Result<std::string>)> done);
+    // 目标 loop：重建 store + 运行态 + 装配物 → 落 in 事实。done 在目标 loop 线程执行。
+    bool import_handoff(domain::SessionId id, std::string text, domain::PrincipalId actor,
+                        std::function<void(Result<void>)> done);
 
     // 自治装配的生产入口：按会话路由（与 post/session 同一条路由：优先查表、
     // 未绑定回落取模）投到归属分片，调用方无需知道分片拓扑。引导期调用。

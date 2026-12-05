@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdio>
 #include <deque>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -2342,6 +2343,32 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(202, std::move(out));
     }
 
+    // ── POST /v1/sessions/{id}/handoff —— 跨节点会话交接（平台 Owner）──
+    // 源导出 self-contained 交接单（含事件流副本）→ RPC 送目标 → 目标重建后落 in 事实。
+    // 同步等待远端回执（有界 30s），因为"交接成功"必须有目标侧确认——
+    // 与同进程 migrate 的 202 只受理不同，跨节点必须给出明确的双面状态。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "handoff") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "session handoff is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        if (!impl.owner->handoff_send_enabled()) {
+            return err_res(503, "unavailable", "handoff peer not configured");
+        }
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto r = impl.owner->run_handoff(*sid, *actor);
+        if (!r) return err_res(502, "handoff_failed", r.error().code + ": " + r.error().message);
+        bj::object out;
+        out["accepted"] = true;
+        out["session_id"] = sid->str();
+        out["target_node"] = impl.cfg().handoff_peer_node;
+        return json_res(200, std::move(out));
+    }
+
     // ── POST /v1/sessions/{id}/recover —— 把只在磁盘上的会话拉回运行态 ──
     // 两个真实用途：
     //   ① 迁移失败（目标 recover 失败）——out 事实已落、源已摘除，会话停在磁盘；
@@ -3668,6 +3695,8 @@ session::Host& Server::bootstrap_host() {
         }
         d.tier = tier_.get();   // 归档登记（空 = 关闭）：创建/恢复会话时挂读面
         d.replica = replica_.get();   // 复制登记（空 = 不复制）：同样只挂持久读面
+        d.rebuild_driver = cfg_.rebuild_driver;     // 跨节点交接：目标侧重建装配物
+        d.rebuild_pre_step = cfg_.rebuild_pre_step;
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));
@@ -3691,6 +3720,69 @@ bool is_loopback_bind(const std::string& host) {
     return host == "127.0.0.1" || host == "::1" || host == "localhost";
 }
 }   // namespace
+
+rpc::Handler Server::make_handoff_handler() {
+    return [this](const rpc::Request& req) -> Result<rpc::Response> {
+        if (req.method != "session.handoff") {
+            return rpc::Response{404, "no such handoff endpoint"};
+        }
+        if (!host_.has_value()) {
+            return rpc::Response{503, "session host not assembled"};
+        }
+        // 载荷是纯文本（sid 由调用方 REST 负责校验；这里只做格式底线）。
+        if (req.payload.empty() || req.payload.size() > (16u << 20)) {
+            return rpc::Response{400, "bad handoff payload size"};
+        }
+        // 目标会话 id：交接载荷内不含 sid（sid 在 REST 路由层作为 query 参数送）。
+        // 这里约定 payload = "<sid-hex>\n<actor-hex>\n<handoff-text>"。
+        const auto nl1 = req.payload.find('\n');
+        if (nl1 == std::string::npos) return rpc::Response{400, "bad handoff frame"};
+        const auto nl2 = req.payload.find('\n', nl1 + 1);
+        if (nl2 == std::string::npos) return rpc::Response{400, "bad handoff frame"};
+        const auto sid = domain::SessionId::from_string(req.payload.substr(0, nl1));
+        const auto actor = domain::PrincipalId::from_string(req.payload.substr(nl1 + 1, nl2 - nl1 - 1));
+        if (!sid.has_value() || !actor.has_value()) {
+            return rpc::Response{400, "bad handoff ids"};
+        }
+        auto p = std::make_shared<std::promise<Result<void>>>();
+        auto fut = p->get_future();
+        const bool accepted = host_->import_handoff(
+            *sid, req.payload.substr(nl2 + 1), *actor,
+            [p](Result<void> r) mutable { p->set_value(std::move(r)); });
+        if (!accepted) return rpc::Response{409, "handoff not accepted"};
+        if (fut.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            return rpc::Response{504, "handoff import timeout"};
+        }
+        auto r = fut.get();
+        if (!r) return rpc::Response{500, r.error().code + ": " + r.error().message};
+        return rpc::Response{200, "ok"};
+    };
+}
+
+Result<void> Server::run_handoff(const domain::SessionId id, const domain::PrincipalId actor) {
+    if (!host_.has_value() || handoff_transport_ == nullptr) {
+        return unexpected(err("api:handoff-unavailable", "no host or handoff transport"));
+    }
+    auto p = std::make_shared<std::promise<Result<std::string>>>();
+    auto fut = p->get_future();
+    const bool accepted = host_->export_handoff(
+        id, actor,
+        [p](Result<std::string> r) mutable { p->set_value(std::move(r)); });
+    if (!accepted) return unexpected(err("api:handoff-not-accepted", "not resident or no shard"));
+    if (fut.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+        return unexpected(err("api:handoff-timeout", "export timed out"));
+    }
+    auto text = fut.get();
+    if (!text) return unexpected(text.error());
+    std::string payload = id.str() + "\n" + actor.str() + "\n" + std::move(text.value());
+    rpc::Channel ch(*handoff_transport_);
+    auto r = ch.call(cfg_.handoff_peer_node, "session.handoff", payload);
+    if (!r) return unexpected(r.error());
+    if (r->status != 200) {
+        return unexpected(err("api:handoff-peer", "status=" + std::to_string(r->status) + ": " + r->payload));
+    }
+    return {};
+}
 
 Result<uint16_t> Server::start() {
     if (impl_->port.has_value()) return impl_->port.value();
@@ -3729,6 +3821,24 @@ Result<uint16_t> Server::start() {
         replica_port_ = bound.value();
         OLY_LOG_INFO(api, "replica listening port={}",
                      static_cast<unsigned>(replica_port_));
+    }
+
+    // 跨节点交接：发送端 transport + 收包端 server（各自独立 endpoint）。
+    if (!cfg_.handoff_peer_node.empty() && cfg_.handoff_peer_port != 0) {
+        rpc::TcpOptions hop;
+        hop.connect_timeout_ms = cfg_.rpc_connect_timeout_ms;
+        hop.io_timeout_ms = cfg_.rpc_io_timeout_ms;
+        hop.max_connections_per_node = cfg_.rpc_connections_per_node;
+        handoff_transport_ = std::make_unique<rpc::TcpTransport>(hop);
+        handoff_transport_->attach_node(cfg_.handoff_peer_node, cfg_.handoff_peer_host,
+                                        cfg_.handoff_peer_port);
+    }
+    if (cfg_.handoff_listen) {
+        handoff_server_ = std::make_unique<rpc::TcpServer>(impl_->io0(), make_handoff_handler());
+        auto bound = handoff_server_->listen(cfg_.bind, cfg_.handoff_listen_port);
+        if (!bound) return unexpected(bound.error());
+        handoff_port_ = bound.value();
+        OLY_LOG_INFO(api, "handoff listening port={}", static_cast<unsigned>(handoff_port_));
     }
 
     net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
@@ -3828,6 +3938,7 @@ void Server::stop() noexcept {
     // 备份侧未收口的页缓存由持久游标在下次启动续接（发送侧重发 = 幂等跳过）。
     if (replica_server_ != nullptr) replica_server_->stop();
     if (replica_ != nullptr) replica_->stop();
+    if (handoff_server_ != nullptr) handoff_server_->stop();
     if (host_.has_value()) host_->quiesce();
     // R10 记忆册落盘：停机是唯一"无写入"的时刻（不会与写者线程争夺）。
     // 失败只告警：下次启动退回重放，不能因为它卡住停机。
