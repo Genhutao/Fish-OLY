@@ -109,7 +109,8 @@ add_executable(oly_tests
     golden/test_lineage_fork_e2e.cpp
     golden/test_tier_archive_e2e.cpp
     golden/test_service_token_e2e.cpp
-    golden/test_replica_takeover_e2e.cpp)
+    golden/test_replica_takeover_e2e.cpp
+    golden/test_api_rate_e2e.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core
@@ -151,7 +152,7 @@ endif()
 
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
-    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp unit/test_auth.cpp unit/test_tool_wiring.cpp)
+    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::api)
     if(MSVC)
         target_compile_definitions(oly_tests PRIVATE _WIN32_WINNT=0x0601)

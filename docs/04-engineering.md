@@ -29,6 +29,9 @@
 - 跨节点线格式（`src/rpc/tcp.hpp`）：u32be 帧长 + 定长头（version/status/method_len/body_len）
   + method/body。超限/版本不符即刻断开（不为坏帧分配无界内存）；业务失败走 `status`，
   传输失败才是 Transport error——与 Local/Loop 契约逐字一致。
+- 开放 API 速率/审计面（`src/api/api_guard.hpp`）：限流 = GCRA 单原子 CAS 状态（tat），
+  按令牌指纹定容分桶；审计 = 定容环形 + 原子 `shared_ptr<const Entry>`（RCU 家族）。
+  两者都无新锁/线程、内存装配期定容；审计剥 query 与凭据原文（安全面默认最小暴露）。
 - 连接池（`src/rpc/tcp.hpp`）：每节点连接槽数由 `rpc_connections_per_node` 装配期定容，
   槽内 `timed_mutex` 只串行化"同一 io_context 的同步往返"（不跨 co_await、不自起线程）；
   优先复用已连接槽，全忙才有界等待 → `rpc:pool-busy`，不排队增长。出错即关 socket 并标断开，

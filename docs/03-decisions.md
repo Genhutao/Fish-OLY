@@ -92,6 +92,13 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 **主备段复制**（`src/replica`：`Shipper` 是传输 seam，真实现 = `rpc::Channel`，测试可注入"传输失败/游标超前"；发送侧每轮先要备份的 **durable 游标**再读源 durable 前缀，单轮单批（吞吐 = `batch_rows`/`interval_ms`），游标只由备份推进——三态可证伪：未收口 → 重发（幂等）、收口 → 零重发、失败 → 不推进且错误可见；收包侧幂等三态：整批已存在 → 直接成功、部分重叠 → 只追加尾部、中间缺口/链分叉 → 显式失败；`Receiver` 的游标查询**不建目录**（问一句不该多出一个空副本），重启后从段存储派生游标；`GET /v1/replica/status` + `POST /v1/replica/sync` owner-only；预算表 `replica=1`（启用时），收包 handler 跑 rpc 线程只做页缓存 append、收口由复制线 `sync_all` 推进——"回执 ≠ 持久"在这里是显式两段。反向验证：①不向备份要游标（本地推进）→ 未收口重发用例按预测红；②收包改用 `append` 重封链 → 分叉被静默接受，`REQUIRE_FALSE(split.has_value())` 红；③收包即刻 fsync（回执当持久）→ 持久游标用例红）。
 
+**开放 API 速率面 + 独立审计**（M2 开放 API 收口）：`RateLimiter` 用 GCRA 单原子 CAS
+（tat = 理论到达时间，容忍 = (burst-1)×emission——写成 burst×emission 会多放一次），按令牌
+指纹定容分桶（装配期 `OLY_API_RATE_SLOTS`，槽满 = `rate:table-full` 而非扩容）；`rate_per_s=0`
+= 不限流（既有部署行为不变）。`ApiAudit` 定容环形 + 原子 `shared_ptr` 槽（RCU 家族，无新锁/
+线程），每次请求一条：method/path（剥 query）/status/裁决/令牌指纹/主体，**不记凭据原文**。
+`GET /v1/auth/audit` owner-only + admin scope。反证：关掉入口限流判定 → 429 断言按预测红。
+
 **RPC 连接复用**（`TcpTransport` 每节点固定 N 个连接槽，`rpc_connections_per_node` 装配期定容；
 优先复用已连接槽，全忙才有界等待，超时 = `rpc:pool-busy`——不随请求增长连接/线程；
 出错即关 socket 并标槽断开，下一次 call 自动另连。**传输层不自动重试业务**：请求幂等性只有
@@ -129,7 +136,7 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 | M2 开放 | 推演 | flatten 校验、沙盒试演 | fork / discard / lineage REST（D2）；`memory_visible` 已接入 REST 记忆列表硬过滤，召回内部 scope 仍待接 |
 | M2 开放 | 身份同步 | `share.offered` / `share.accepted`、binding 通知 | `persona.card_changed` 事件与 `persona.updated` 投影已接；分享/绑定协议零实现 |
 | M2 开放 | 技能开放 | 插件宿主（MCP 形态）、清单签名 | 技能目录 `StaticProvider` + `SkillCatalog` + ToolHost 接线已接（快照恒完整） |
-| M2 开放 | 开放 API | 只读 + 显式回复网关（独立审计与速率面） | **scope 限定的服务令牌已接**：`read`/`reply`/`admin` 三层、owner-only 签发、不可自我繁殖、迁移/恢复需 admin；未完成：M0 公开签发口收口（OAuth/密码外接）、按令牌限流与独立审计读面 |
+| M2 开放 | 开放 API | 只读 + 显式回复网关（独立审计与速率面） | **scope 限定的服务令牌已接**：`read`/`reply`/`admin` 三层、owner-only 签发、不可自我繁殖、迁移/恢复需 admin；未完成：M0 公开签发口收口（OAuth/密码外接）。**按令牌限流 + 独立审计读面已接**：GCRA 单原子按令牌指纹定容分桶、定容审计环去敏、owner-only + admin 读面 |
 | M2 开放 | 归档层 | 真实 PG sink、历史深查询、冷段对象存储 | **已装配**：`FileSink`（PG 同接口的换型实现）+ 归档线（预算表 archive）+ 会话/进程流登记 + `GET /v1/tier/status`；只镜像 durable 前缀、按流游标、重启零重发（e2e 证伪）。未完成：libpq 实例、按归档查询的深史 REST、冷段上传（接口在位、无生产者） |
 | M2 开放 | 多节点 | TLS、多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。未完成：TLS、多路复用（一连接多在途请求）、跨节点会话迁移。连接复用已接：每节点定容连接槽 +
 陈旧检测/重连 + 传输层不重放业务 + `GET /v1/rpc/status`（反证三组覆盖）。`src/remote` BYOM 转发层已实现 |

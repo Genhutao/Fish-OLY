@@ -9,6 +9,7 @@
 #pragma once
 
 #include "oly/api/auth.hpp"
+#include "oly/api/api_guard.hpp"
 #include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/events/envelope.hpp"
@@ -64,6 +65,10 @@ struct ServerConfig {
     std::filesystem::path snapshot_root = "data/snap";
     std::size_t session_loops = 2;
     std::size_t api_io_threads = 2;   // E3.3 api io 池（acceptor 独占 io0 + 连接散列分片）
+    // 开放 API 速率面（M2）：rate_per_s = 0 = 不限流（既有形态不变）；
+    // slots 装配期定容、审计环容量定容——都不随请求增长。
+    RateConfig api_rate{};
+    std::size_t api_audit_capacity = 512;
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
     // 组提交车道。capacity 满即拒批
@@ -273,6 +278,11 @@ public:
     void stop() noexcept;
 
     const ServerConfig& config() const noexcept { return cfg_; }
+    // 限流/审计读面（运维与测试）：限流器恒在（rate=0 时 Disabled 放行），
+    // 审计环恒在（每次请求一条，含被拒与匿名）。
+    RateLimiter& rate_limiter() noexcept { return *rate_limiter_; }
+    ApiAudit& api_audit() noexcept { return *api_audit_; }
+    uint64_t api_now_us() const noexcept;
 
     // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
     // 未启用的部署：enabled=false、run_tier_once()==0、status 空表——
@@ -355,6 +365,8 @@ private:
     std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
+    std::unique_ptr<RateLimiter> rate_limiter_;
+    std::unique_ptr<ApiAudit> api_audit_;
     // 归档（声明序：sink 先于服务 → 析构时服务先停，sink 后走）。
     // 两者都声明在 impl_ 之后 → 先于 impl_（进程流）析构，服务不会读已亡的流。
     std::unique_ptr<tier::FileSink> tier_sink_;

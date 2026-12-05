@@ -29,6 +29,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <deque>
 #include <iterator>
 #include <mutex>
@@ -484,6 +485,8 @@ struct Server::Impl {
     identity::Shard& identity() noexcept { return *owner->identity_; }
     session::Host* host() noexcept { return owner->host_.has_value() ? &*owner->host_ : nullptr; }
     const ServerConfig& cfg() const noexcept { return owner->cfg_; }
+    RateLimiter& rate_limiter() noexcept { return owner->rate_limiter(); }
+    ApiAudit& api_audit() noexcept { return owner->api_audit(); }
 
     // E3.4/E3.5 扇出（docs/04-engineering.md）：stream → 连接集二级索引——publish/signal 只触达
     // 订阅者（O(订阅者)），不再每次事件广播全连接（原 O(全部连接) + 逐连接加锁）。
@@ -877,6 +880,23 @@ struct Server::Impl {
 
 namespace {
 
+// 把一次请求记入独立审计面：选取"谁/怎么调用/结果"，绝不写 Authorization 原文。
+void audit_request(Server::Impl& impl, const http::request<http::string_body>& req,
+                   const std::optional<api::Credential>& cred, const uint64_t fp,
+                   const std::string_view decision, const unsigned status) {
+    api::AuditEntry e;
+    e.at_ms = impl.owner->api_now_us() / 1000;
+    e.token_fp = fp;
+    if (cred.has_value()) e.principal = domain::ulid_key(cred->principal);
+    e.method = std::string{req.method_string()};
+    const std::string target{req.target()};
+    const auto qpos = target.find('?');   // query 里可能带回调 URL/密钥 → 不记
+    e.path = target.substr(0, qpos);
+    e.decision = decision;
+    e.status = status;
+    impl.api_audit().record(std::move(e));
+}
+
 std::optional<api::Credential> auth_credential(Server::Impl& impl,
                                                const http::request<http::string_body>& req) {
     const auto bearer = bearer_of(req[http::field::authorization]);
@@ -1176,6 +1196,58 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             streams.push_back(std::move(e));
         }
         out["streams"] = std::move(streams);
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/auth/audit —— 独立审计读面（平台 Owner）：每次 HTTP 请求一条，
+    // 方法/路径/status/裁决/令牌指纹/主体。与 process/events（进程级事实）不同，
+    // 这里只记 API 访问面，且**不记凭据原文**（query 也剥掉，避免回调 URL 泄密）。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "auth" &&
+        seg[2] == "audit") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "api audit is owner-only");
+        if (admin_scope_denied(*cred))
+            return err_res(403, "insufficient_scope", "scope admin required");
+        std::size_t limit = 64;
+        if (const auto p = query.find("limit="); p != std::string_view::npos) {
+            const auto raw = query.substr(p + 6);
+            const auto comma = raw.find('&');
+            const auto text = std::string{raw.substr(0, comma)};
+            try {
+                const auto v = std::stoull(text);
+                if (v > 0 && v <= 512) limit = static_cast<std::size_t>(v);
+            } catch (...) {
+                return err_res(400, "bad_request", "invalid limit");
+            }
+        }
+        bj::object out;
+        out["recorded"] = impl.api_audit().recorded();
+        out["capacity"] = static_cast<uint64_t>(impl.api_audit().capacity());
+        const auto& rc = impl.rate_limiter().config();
+        out["rate_per_s"] = rc.rate_per_s;
+        out["burst"] = rc.burst;
+        out["admitted"] = impl.rate_limiter().admitted();
+        out["limited"] = impl.rate_limiter().limited();
+        out["table_full"] = impl.rate_limiter().table_full();
+        bj::array rows;
+        for (const auto& e : impl.api_audit().snapshot(limit)) {
+            bj::object row;
+            row["seq"] = e->seq;
+            row["at_ms"] = e->at_ms;
+            row["token_fp"] = e->token_fp == 0 ? std::string{} : [&] {
+                char buf[17];
+                std::snprintf(buf, sizeof(buf), "%016llx",
+                              static_cast<unsigned long long>(e->token_fp));
+                return std::string{buf};
+            }();
+            if (e->principal != 0) row["principal"] = e->principal;
+            row["method"] = e->method;
+            row["path"] = e->path;
+            row["decision"] = e->decision;
+            row["status"] = static_cast<uint64_t>(e->status);
+            rows.push_back(std::move(row));
+        }
+        out["entries"] = std::move(rows);
         return json_res(200, std::move(out));
     }
 
@@ -2996,6 +3068,28 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         res.set(contract::kStageHeader, contract::header_value(contract::Stage::Experimental));
         return res;
     }
+    // 按令牌限流（M2 开放 API）：在路由之前统一裁决。未知/缺失 bearer 不受限——
+    // 没有凭据就没有"按令牌"可言；伪造 token 的滥用由 401 与审计面承接。
+    const auto bearer = api::bearer_of(req[http::field::authorization]);
+    const uint64_t fp = bearer.has_value() ? api::token_fingerprint(*bearer) : 0;
+    std::optional<api::Credential> gate_cred;
+    if (bearer.has_value()) gate_cred = impl.auth().credential(*bearer);
+    std::string decision = "anonymous";
+    if (gate_cred.has_value()) {
+        const auto verdict = impl.rate_limiter().admit(fp, impl.owner->api_now_us());
+        if (verdict.code == api::RateVerdict::Code::Limited) decision = "rate_limited";
+        else if (verdict.code == api::RateVerdict::Code::TableFull) decision = "table_full";
+        else decision = "admit";
+        if (verdict.limited()) {
+            auto res = err_res(429, "rate_limited", "token rate limit exceeded; retry later");
+            res.set(http::field::retry_after, std::to_string(verdict.retry_after_ms));
+            audit_request(impl, req, gate_cred, fp, decision, 429);
+            return res;
+        }
+    } else if (bearer.has_value()) {
+        decision = "unknown_token";
+    }
+
     // 统一异常边界：handle_route 里 bj::value_to<T> 对类型不匹配的 JSON 值会抛
     // boost::system::system_error（如 {"principal_id":123}）。不捕获则异常穿到
     // co_spawn(detached) 协程外 → std::terminate 整个进程。畸形请求只能得到 500，
@@ -3012,6 +3106,7 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         }
     }();
     res.set(contract::kStageHeader, contract::header_value(stage));
+    audit_request(impl, req, gate_cred, fp, decision, res.result_int());
     return res;
 }
 
@@ -3387,6 +3482,8 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         gw_cfg->source = gateway_source(*gw_cfg);
         s->gw_compiled_.store(std::move(gw_cfg), std::memory_order_release);
     }
+    s->rate_limiter_ = std::make_unique<RateLimiter>(cfg.api_rate);
+    s->api_audit_ = std::make_unique<ApiAudit>(cfg.api_audit_capacity);
     s->platform_owner_ = cfg.platform_owner;
     // 工具面默认装配（P15/P17）：内置确定性工具注册 + 向 ToolHost 声明。
     // 三者（registry/executor/host）必须在生产装配，否则模型拿到的声明集为空，
@@ -3647,6 +3744,15 @@ std::string Server::tier_last_error() const {
 
 std::filesystem::path Server::tier_path() const {
     return tier_sink_ != nullptr ? tier_sink_->path() : std::filesystem::path{};
+}
+
+uint64_t Server::api_now_us() const noexcept {
+    const auto now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const auto boot = boot_ms_ * 1000;
+    return now >= boot ? now - boot : 0;
 }
 
 std::optional<rpc::TcpStats> Server::rpc_stats() const noexcept {

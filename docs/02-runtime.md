@@ -112,6 +112,8 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
            部分字段补丁；202 = 已发表+广播排入，完成判据 = 读面 applied == true）
            GET/PATCH /v1/config · GET /v1/config/history（gateway 段在同一补丁内）
            GET /v1/process/events?since=&limit=（进程流审计，owner-only）
+           GET /v1/auth/audit?limit=（开放 API 独立审计读面，owner-only + admin scope：
+           每次 HTTP 请求的 method/path/status/裁决/令牌指纹/主体；query 与凭据原文不落盘）
            GET /v1/tier/status（归档读面，owner-only：每流 committed/mirrored/lag +
            sink 行数；`enabled=false` = 该部署未启用归档）
            GET /v1/replica/status（复制读面，owner-only：发送侧每流 source/mirrored/lag
@@ -151,6 +153,8 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
 | persona.card_changed | `persona.updated` | 附 diff 摘要与版本 |
 | memory.updated / cost.recorded | 不下发 | 内部审计面 |
 | config.patched（进程流） | 不下发 | owner-only `GET /v1/process/events` 审计；append-only + 哈希链 |
+| （API 面）按令牌限流 | 不下发 | M2 开放 API：GCRA 单原子 CAS，按令牌指纹定容分桶（装配期 slots），突发耗尽 → 429 `rate_limited` + `Retry-After`；`rate_per_s=0` = 不限流（兼容既有形态）。无新锁/线程，不随请求增长内存 |
+| （API 面）独立审计 | 不下发 | 每次请求一条定容环形记录（原子槽快照），裁决/状态/令牌指纹/主体；与进程流审计分工：后者记进程级事实，前者记访问面。读面 `GET /v1/auth/audit`，owner-only + admin scope |
 | （全部流）归档镜像 | 不下发 | L2 归档：只镜像**已持久收口**前缀（durable 游标），按流游标对齐、跨重启零重发；运维看 `GET /v1/tier/status` |
 | （会话流）主备复制 | 不下发 | M2 多节点数据面：只送 durable 前缀，发送侧不存本地游标（每轮向备份要游标），收包侧验证而不重封链；源/备份游标与 lag 看 `GET /v1/replica/status`。跨节点走 rpc 帧，不产生对外事件；每节点连接槽装配期定容，复用计数看 `GET /v1/rpc/status` |
 | envelope.applied（进程流） | 不下发 | 平台承诺边界变更：revision + 字段名 + 内容指纹（不记值）；与 config.patched 分开，因为"动了旋钮"与"改了承诺"审计价值不同 |

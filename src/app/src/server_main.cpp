@@ -181,6 +181,13 @@ int main(const int argc, char** argv) {
     // 部署期定容（docs/04-engineering.md L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
+    // 开放 API 速率面（M2）：rate_per_s = 0 = 不限流（兼容既有部署）。
+    // 指纹表槽数装配期定容，审计环定容——都不随请求增长。
+    cfg.api_rate.rate_per_s =
+        static_cast<double>(size_from_env("OLY_API_RATE_PER_S", 0, 0, 1000000));
+    cfg.api_rate.burst = static_cast<double>(size_from_env("OLY_API_RATE_BURST", 0, 1, 1000000));
+    cfg.api_rate.slots = size_from_env("OLY_API_RATE_SLOTS", 4096, 1, 1u << 20);
+    cfg.api_audit_capacity = size_from_env("OLY_API_AUDIT_CAP", 512, 1, 1u << 16);
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
     // L4 剩余项：writer 车道容量与组提交聚合窗。容量满 = try_submit 拒绝 →
     // 会话保留本批下拍重试（协作背压，不丢窗口）；聚合窗只在队列空闲时生效，
