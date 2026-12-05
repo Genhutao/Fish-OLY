@@ -8,7 +8,7 @@
 |---|---|
 | [01-architecture.md](docs/01-architecture.md) | 系统架构：公理、线程模型、单写者域、领域对象、事件与存储 |
 | [02-runtime.md](docs/02-runtime.md) | 运行时子系统：自治、网关、配置、配额、API、导演、技能、BYOM |
-| [03-decisions.md](docs/03-decisions.md) | 已敲定的决策与当前状态；触发式项的条件 |
+| [03-decisions.md](docs/03-decisions.md) | 决策结果与状态；§22 保留全部未完成规划（触发条件、执行形态、验收标准） |
 | [04-engineering.md](docs/04-engineering.md) | 工程纪律、执行契约、阻塞规则、性能基线、测试体系 |
 | [05-memory.md](docs/05-memory.md) | 记忆系统：候选 × 覆盖 × 结构化 × 召回 × 重建 |
 
@@ -59,7 +59,7 @@ Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && cte
 
 ## 当前状态
 
-- 架构 D0（身份主表归属）/ D1（运行时建会话）/ D2（lineage fork）已完成；L1 会话迁移否决、L3 身份多片暂缓。
+- 架构 D0（身份主表归属）/ D1（运行时建会话）/ D2（lineage fork）已完成；L1 会话迁移否决、L3 身份多片暂缓。未完成规划（M2 开放 / M3 生态 / 触发式决策）见 [03-decisions.md §22](docs/03-decisions.md)。
 - REST + WS API、导演命令、explain、配额、沙箱执行契约、记忆结构化与册落盘全部接线。
 - 全量测试：**391 用例 / 22,297 断言全绿**，含黄金回放与门禁反向验证。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。
