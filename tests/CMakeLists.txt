@@ -55,6 +55,7 @@ add_executable(oly_tests
     unit/test_rcu_key_set.cpp
     unit/test_envelope_rollout.cpp
     unit/test_migrate_state.cpp
+    unit/test_handoff.cpp
     unit/test_world_ref.cpp
     unit/test_drain_polling.cpp
     unit/test_gateway_caps.cpp

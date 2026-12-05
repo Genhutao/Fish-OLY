@@ -16,4 +16,5 @@ target_sources(oly_session PRIVATE
     src/snapshot_writer.cpp
     src/replay.cpp
     src/explain.cpp
-    src/migration.cpp)
+    src/migration.cpp
+    src/handoff.cpp)

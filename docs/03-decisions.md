@@ -104,8 +104,10 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
   引导令牌或平台 Owner 人类令牌；服务令牌仍不能换人类令牌。空 = M0 开发兼容。
 - 公网暴露：非 loopback 绑定必须显式 `plaintext_allowed=true`，否则 start() 返回
   `api:plaintext-exposed`——"TLS 由 sidecar 终结"变成可执行纪律。
-- 跨节点**会话迁移**仍是 M2 未完项：它要搬运运行态（队列/时钟/驱动），与已落地的
-  replica 段副本接管不是同一件事；不在本批以"重放恢复"冒充完整迁移。
+- 跨节点**会话迁移**：传输格式层已就绪（`src/session/handoff.hpp`：规范编解码 +
+  可传输字段指纹 + 驱动身份表；篡改/尾随字节即拒，单测覆盖）。**未完**：装配层
+  （源侧在 loop 线程导出 → RPC 送目标 → 目标侧 recover + 重建同构驱动后 import）。
+  它以"重放恢复"冒充完整迁移是不诚实的——运行态队列/时钟/驱动必须显式搬运。
 
 **开放 API 速率面 + 独立审计**（M2 开放 API 收口）：`RateLimiter` 用 GCRA 单原子 CAS
 （tat = 理论到达时间，容忍 = (burst-1)×emission——写成 burst×emission 会多放一次），按令牌
