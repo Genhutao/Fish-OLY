@@ -979,9 +979,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             }
             arr.push_back(std::move(o));
         }
+        const auto committed = impl.process_stream_->committed_seq();
         bj::object out;
         out["count"] = static_cast<uint64_t>(arr.size());
-        out["committed_seq"] = impl.process_stream_->committed_seq();
+        out["committed_seq"] = committed;
+        // truncated：还有更晚的事件没读进来（客户端应带 since=count+since 续读）。
+        // 用 committed 判定而非"count==limit"：恰好读满但已到流尾不算 truncated。
+        out["truncated"] = committed >= since + static_cast<uint64_t>(arr.size());
         out["events"] = std::move(arr);
         return json_res(200, std::move(out));
     }
@@ -1489,6 +1493,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     // GET /v1/personas/{id}/versions[/seq] —— 卡片版本历史（docs/02 §路由表承诺）。
     // versions 只增、回滚 = 指针移动，故历史是可审计的只读投影；取单版本用
     // seq 精确定位（不存在 = 404，不退回 head —— 那会把"要历史"读成"当前"）。
+    // 可见性：与 GET /v1/personas/{id} 只暴露 name 不同，这里含卡片正文
+    // （core_anchor/description）——敏感度更高，必须限制在所有权链内或可交互者，
+    // 否则私有角色的设定对任意登录用户可见（越权读取）。
     if (req.method() == http::verb::get && (seg.size() == 4 || seg.size() == 5) &&
         seg[1] == "personas" && seg[3] == "versions") {
         const auto pid = parse_pid(seg[2]);
@@ -1496,6 +1503,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto snap = impl.identity().snapshot();
         const auto* persona = snap->persona(*pid);
         if (persona == nullptr) return err_res(404, "not_found", "persona not found");
+        if (!domain::in_ownership_chain(*snap, *actor, persona->owner) &&
+            !domain::can_interact(*snap, *actor, *pid))
+            return err_res(403, "forbidden", "card body not visible to caller");
         if (seg.size() == 5) {
             uint64_t seq = 0;
             const auto [ptr, ec] = std::from_chars(seg[4].data(), seg[4].data() + seg[4].size(), seq);
@@ -1721,7 +1731,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 
         bj::object out;
         out["session_id"] = sid->str();
-        out["at_seq"] = rec->head_seq - 1;   // 实际折到的最后 seq（夹到流尾后）
+        // 实际折到的最后 seq；空流 head_seq=0 时不得减出下溢（UINT64_MAX）。
+        out["at_seq"] = rec->head_seq == 0 ? 0 : rec->head_seq - 1;
         out["head_seq"] = rec->head_seq;
         out["state"] = state;
         out["paused"] = rec->paused;
@@ -2463,7 +2474,21 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         res.set(contract::kStageHeader, contract::header_value(contract::Stage::Experimental));
         return res;
     }
-    auto res = handle_route(impl, req);
+    // 统一异常边界：handle_route 里 bj::value_to<T> 对类型不匹配的 JSON 值会抛
+    // boost::system::system_error（如 {"principal_id":123}）。不捕获则异常穿到
+    // co_spawn(detached) 协程外 → std::terminate 整个进程。畸形请求只能得到 500，
+    // 绝不能让一次坏输入打垮服务（DoS 面）。bad_alloc 等也兜底成 500，不静默。
+    auto res = [&]() -> http::response<http::string_body> {
+        try {
+            return handle_route(impl, req);
+        } catch (const std::exception& e) {
+            OLY_LOG_WARN(api, "api handler exception target={} what={}", target, e.what());
+            return err_res(500, "internal_error", "request failed");
+        } catch (...) {
+            OLY_LOG_WARN(api, "api handler unknown exception target={}", target);
+            return err_res(500, "internal_error", "request failed");
+        }
+    }();
     res.set(contract::kStageHeader, contract::header_value(stage));
     return res;
 }

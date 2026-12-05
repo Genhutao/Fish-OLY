@@ -9,8 +9,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace oly;
@@ -114,4 +116,47 @@ TEST_CASE("process：append → replay 往返 + 只读拒绝 + 重启不丢", "[
         REQUIRE(after->size() == 3);
         CHECK((*after)[2].seq == 2);
     }
+}
+
+TEST_CASE("process：多线程 append + replay 并发不崩、计数自洽", "[unit][process]") {
+    // 证伪"同一 store 实例被 append 改 index_ 与 read_range 读 index_ 并发"的 UB：
+    // 修复前是数据竞争（ASan/TSan 可报，甚至崩溃）；修复后读写同锁串行、结果确定。
+    TempDir dir{"concurrency"};
+    auto ps = process::ProcessStream::open(dir.path);
+    REQUIRE(ps.has_value());
+    auto& stream = *ps;
+
+    std::atomic<int> appended{0};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 4; ++t) {
+        writers.emplace_back([&stream, &appended, t] {
+            for (int i = 0; i < 50; ++i) {
+                if (stream.append_config_patched(mk(static_cast<uint64_t>(t * 50 + i),
+                                                   "runtime", {"k"}))
+                        .has_value()) {
+                    appended.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    // 读线程与写线程并发：若读未持锁，索引/游标竞争会崩或读到半提交。
+    std::thread reader([&stream] {
+        for (int i = 0; i < 200; ++i) {
+            (void)stream.replay(0, 16);
+            (void)stream.committed_seq();
+        }
+    });
+    for (auto& w : writers) w.join();
+    reader.join();
+
+    CHECK(appended.load() == 200);
+    CHECK(stream.committed_seq() == 199);   // 200 条，seq 0..199 连续无空洞
+    const auto all = stream.replay(0, 1000);
+    REQUIRE(all.has_value());
+    CHECK(all->size() == 200);
+    bool contiguous = true;
+    for (std::size_t i = 0; i < all->size(); ++i) {
+        if ((*all)[i].seq != i) contiguous = false;
+    }
+    CHECK(contiguous);   // seq 0..199 连续无空洞、无重复（并发下仍自洽）
 }

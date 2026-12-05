@@ -6,8 +6,11 @@
 // （events::seal），因此同一套段存储/校验逻辑复用，不引入第二套真相源。
 //
 // 纪律：
-//   ① 线程不膨胀：不建线程；append 用短临界区 mutex 串行（进程级低频写），
-//      读侧打开独立只读 store 实例（见 read_only），无锁。
+//   ① 线程不膨胀：不建线程。**读写共用一把短临界区 mutex 串行**——同一个
+//      SegmentStore 实例的 append 会修改内部 index_/head_seq_/committed_，
+//      而 read_range/committed_seq 读它们；多线程 API io 池并发访问同一实例
+//      会造成数据竞争 UB。故 replay/committed_seq 与 append 同锁（进程流是
+//      低频运维面，串行代价可忽略；若将来需要高并发读，再拆独立只读实例）。
 //   ② 事实不可变：config.patched 事实记录"谁在何时改了哪些键"，不记值
 //      （值是配置内容，可能敏感；revision 是内容指纹锚）。重放只读事实，
 //      绝不重新执行热调。
@@ -69,12 +72,11 @@ public:
     // 追加一条 config.patched 事实，返回分配的 seq（写者实例才有）。
     Result<uint64_t> append_config_patched(const ConfigPatched& v);
 
-    // 按位点读事件（含全链哈希校验，由 store 保证）；since 为起始 seq。
+    // 按位点读事件（含全链哈希校验，由 store 保证）；与 append 互斥。
     Result<std::vector<events::EventEnvelope>> replay(uint64_t since, std::size_t limit) const;
 
-    uint64_t committed_seq() const noexcept {
-        return store_ != nullptr ? store_->committed_seq().value_or(0) : 0;
-    }
+    // 已提交到的最后 seq（与 replay 同锁，避免读到 append 中途的 committed_）。
+    uint64_t committed_seq() const;
 
 private:
     ProcessStream() = default;

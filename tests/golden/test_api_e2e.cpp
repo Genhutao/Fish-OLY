@@ -189,6 +189,8 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
     s.allow(sid, persona);
     s.auth().register_token("tok-root", root);
     s.auth().register_token("tok-persona", persona);
+    // 链外、对私有 persona 不可交互的第三方：验证 versions 正文读面的越权拒绝。
+    s.auth().register_token("tok-newbie", pid_of("01ARZ3NDEKTSV4RRFFQ69G5FDZ"));
 
     const auto port = s.start();
     REQUIRE(port.has_value());
@@ -328,6 +330,11 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         CHECK(http_call(*port, http::verb::get,
                         "/v1/personas/" + persona.str() + "/versions/9999", {}, hdr)
                   .result_int() == 404);
+        // 越权：链外且对私有 persona 不可交互的 newbie 读正文 → 403（不泄露 core_anchor）
+        CHECK(http_call(*port, http::verb::get,
+                        "/v1/personas/" + persona.str() + "/versions", {},
+                        {{"Authorization", "Bearer tok-newbie"}})
+                  .result_int() == 403);
 
         // quotas/me：固定 token 主体，缺配也须显式降级而非静默
         const auto qm = http_call(*port, http::verb::get, "/v1/quotas/me", {}, hdr);
@@ -395,6 +402,16 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
                         members_url + "/" + root.str() + "/role",
                         R"({"role":"member"})", ph).result_int() == 403);
 
+        // DoS 防线：JSON 值类型错（数字冒充字符串）会让 bj::value_to 抛异常。
+        // 修复前会穿到协程外 terminate 整个进程；修复后必须只回 500，服务不死。
+        // 这一条能跑过本身就是"进程没被一次坏请求打垮"的证据。
+        CHECK(http_call(*port, http::verb::post, members_url,
+                        R"({"principal_id":123,"role":"member"})", rh).result_int() == 500);
+        CHECK(http_call(*port, http::verb::put,
+                        members_url + "/" + persona.str() + "/role",
+                        R"({"role":{"nested":1}})", rh).result_int() == 500);
+        // 崩溃未发生后，服务仍正常响应（后续大段用例继续跑即证）。
+
         // 发布卡片：owner(root) 发布 persona 新卡片，版本数 +1
         const auto vb = http_call(*port, http::verb::get,
                                   "/v1/personas/" + persona.str() + "/versions", {}, rh);
@@ -445,10 +462,18 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         CHECK(http_call(*port, http::verb::get, "/v1/process/events", {},
                         {{"Authorization", "Bearer tok-persona"}}).result_int() == 403);
         CHECK(http_call(*port, http::verb::get, "/v1/process/events", {}).result_int() == 401);
-        // since 过滤：从末位点之后读，应为空
+        // since 过滤：从末位点之后读，应为空且非 truncated
         const auto tail = http_call(*port, http::verb::get, "/v1/process/events?since=9999", {}, rh);
         REQUIRE(tail.result_int() == 200);
-        CHECK(bj::value_to<uint64_t>(bj::parse(http_body(tail)).at("count")) == 0);
+        const auto tv = bj::parse(http_body(tail));
+        CHECK(bj::value_to<uint64_t>(tv.at("count")) == 0);
+        CHECK_FALSE(bj::value_to<bool>(tv.at("truncated")));
+        // limit=1：还有更多事件 → truncated=true（客户端据此续读，不再静默截断）
+        const auto one = http_call(*port, http::verb::get, "/v1/process/events?limit=1", {}, rh);
+        REQUIRE(one.result_int() == 200);
+        const auto ov = bj::parse(http_body(one));
+        CHECK(bj::value_to<uint64_t>(ov.at("count")) == 1);
+        CHECK(bj::value_to<bool>(ov.at("truncated")));
     }
     {
         // R19 sandbox 读面/热调：能力位可读、REST 不能凭空声明后端

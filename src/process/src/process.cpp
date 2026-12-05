@@ -96,7 +96,7 @@ Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
 Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t since,
                                                                   const std::size_t limit) const {
     if (store_ == nullptr) return unexpected(err("process:not-open", "process stream not open"));
-    // read_range 的 limit 是"从 since 起的前 N 条"；取上限后由调用方截 since 之前的。
+    std::lock_guard<std::mutex> lk(append_mu_);   // 与 append 互斥（防 index_ 并发读写）
     auto events = store_->read_range(since, limit == 0 ? 1 : limit);
     if (!events) return unexpected(events.error());
     std::vector<events::EventEnvelope> out;
@@ -106,6 +106,12 @@ Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t 
         out.push_back(std::move(e));
     }
     return out;
+}
+
+uint64_t ProcessStream::committed_seq() const {
+    if (store_ == nullptr) return 0;
+    std::lock_guard<std::mutex> lk(append_mu_);   // 与 append 互斥（committed_ 非原子）
+    return store_->committed_seq().value_or(0);
 }
 
 }   // namespace oly::process
