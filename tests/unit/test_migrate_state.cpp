@@ -15,6 +15,7 @@
 #include <oly/exec/lane_queue.hpp>
 #include <oly/exec/tick_wheel.hpp>
 #include <oly/logdb/store.hpp>
+#include <oly/session/migration.hpp>
 #include <oly/session/session_runtime.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -238,4 +239,113 @@ TEST_CASE("LaneQueue 迁移导入：非空目标与超容量都拒绝", "[unit][
     CHECK(back.first == std::vector<int>{1, 2});
     CHECK(back.second == std::vector<int>{3});
     CHECK(q.interactive_size() == 2);
+}
+
+// ── 迁移窗口（05 §6）：两条事实 + 跨 store 实例接管 ─────────────────────────
+// 这是真实的迁移形态：源 loop 关闭后**换一个 SegmentStore 实例**接管同一目录，
+// 而不是两个 runtime 共享同一个 store（同实例并发读写是 UB，也不是生产形态）。
+TEST_CASE("迁移窗口：out/in 事实与跨实例接管", "[unit][session][migrate-window]") {
+    auto w = make_world();
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-migwin-" + UlidFactory{}.next().str());
+
+    session::MigrationPlan plan;
+    std::vector<CommandId> ids;
+    {
+        auto store_a = logdb::SegmentStore::open(
+            dir, events::StreamRef{events::StreamKind::Session, w.sess.bytes()}, 0);
+        REQUIRE(store_a.has_value());
+        exec::TickWheel wheel;
+        session::SessionRuntime::Deps deps{w.reg, *store_a, wheel, 1000, {}};
+        auto src = session::SessionRuntime::create(w.sess, deps, 0);
+        REQUIRE(src.has_value());
+
+        for (int i = 0; i < 2; ++i) {
+            auto c = send_cmd(w.root, "窗口内" + std::to_string(i));
+            ids.push_back(c.id);
+            REQUIRE(src->enqueue(std::move(c)) == session::SessionRuntime::Enqueue::Ok);
+        }
+
+        auto p = src->begin_migration(3, w.root);
+        REQUIRE(p.has_value());
+        plan = std::move(*p);
+
+        // 交出后冻结：再受理返回 Migrated（区别于 Duplicate——调用方应转投新落点）
+        CHECK(src->migrating());
+        auto late = send_cmd(w.root, "太晚了");
+        CHECK(src->enqueue(std::move(late)) == session::SessionRuntime::Enqueue::Migrated);
+        CHECK(src->enqueue_background(send_cmd(w.root, "背景也晚")) ==
+              session::SessionRuntime::Enqueue::Migrated);
+        // 冻结后 drain 不再执行任何排队命令（否则会在新落点之外被消费一次）
+        const auto frozen = src->drain(16);
+        REQUIRE(frozen.has_value());
+        CHECK(*frozen == 0);
+        // 窗口不可重入：再导出即"交出一个已经交出的状态"
+        const auto again = src->begin_migration(4, w.root);
+        REQUIRE_FALSE(again.has_value());
+        CHECK(again.error().code == "session:migrate-twice");
+    }   // store_a / src 在此析构
+
+    const auto digest = plan.state_digest;
+    const auto cutoff = plan.cutoff_seq;
+
+    auto store_b = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, w.sess.bytes()}, 0);
+    REQUIRE(store_b.has_value());
+    {
+        const auto ev = store_b->read_range(0, 1000);
+        REQUIRE(ev.has_value());
+        REQUIRE(ev->size() == 2);
+        CHECK((*ev)[0].type == "session.created");
+        CHECK((*ev)[1].type == session::migration::kMigrateOut);
+        // 审计事实不带 command id：不能污染重放侧的幂等集
+        CHECK((*ev)[1].command.is_nil());
+        const auto p = session::migration::decode_out((*ev)[1].payload_bin);
+        REQUIRE(p.has_value());
+        CHECK(p->target_loop == 3);
+        CHECK(p->cutoff_seq == cutoff);
+        CHECK(p->state_digest == digest);
+    }
+
+    // 目标实例：同目录新 store 恢复（replay 不认识 migrate 事件 → 投影无污染）
+    exec::TickWheel wheel2;
+    session::SessionRuntime::Deps deps2{w.reg, *store_b, wheel2, 1000, {}};
+    auto dst = session::SessionRuntime::recover(w.sess, deps2, 0);
+    REQUIRE(dst.has_value());
+    CHECK(w.reg.session(w.sess)->messages.empty());   // 迁移事实不进消息投影
+
+    REQUIRE(dst->finish_migration(std::move(plan.state), 0, w.root).has_value());
+
+    // in 事实：cutoff 与 digest 必须与 out 逐字相同（不同即搬错）
+    {
+        const auto ev = store_b->read_range(0, 1000);
+        REQUIRE(ev.has_value());
+        REQUIRE(ev->size() == 3);
+        CHECK((*ev)[2].type == session::migration::kMigrateIn);
+        CHECK((*ev)[2].command.is_nil());
+        const auto p = session::migration::decode_in((*ev)[2].payload_bin);
+        REQUIRE(p.has_value());
+        CHECK(p->from_loop == 0);
+        CHECK(p->cutoff_seq == cutoff);
+        CHECK(p->state_digest == digest);
+    }
+
+    // 零重复：搬过来的命令 id 仍被幂等集挡下
+    for (const auto& id : ids) {
+        auto dup = send_cmd(w.root, "重投");
+        dup.id = id;
+        CHECK(dst->enqueue(std::move(dup)) == session::SessionRuntime::Enqueue::Duplicate);
+    }
+    // 零丢失：接管后排空，消息按原序入投影
+    const auto drained = dst->drain(16);
+    REQUIRE(drained.has_value());
+    CHECK(*drained >= 2);
+    const auto& msgs = w.reg.session(w.sess)->messages;
+    REQUIRE(msgs.size() == 2);
+    CHECK(msgs[0].text == "窗口内0");
+    CHECK(msgs[1].text == "窗口内1");
+    CHECK_FALSE(dst->migrating());   // 目标侧是新落点，不是"已交出"
+
+    // 流尾继续前进：created(0) + out(1) + in(2) + 两条 message(3,4)
+    CHECK(store_b->committed_seq().value_or(0) >= 2);
 }

@@ -160,6 +160,16 @@ struct MigratableState {
     uint64_t perceived_seq = 0;
 };
 
+// ── L1 迁移窗口的交接单（05 §6 / 03 §4）────────────────────────────────
+// export 的产物 + 内容指纹。两侧用同一个 state_digest 核对"搬的是同一份状态"——
+// 迁移失败最常见的形态不是崩，而是**悄悄搬错/搬漏**：事件流照样能重放，
+// 只有队列里的命令丢了。指纹让这种失败变成可断言的事实，而不是事后排查。
+struct MigrationPlan {
+    MigratableState state;
+    uint64_t cutoff_seq = 0;   // 源交出时的最后已提交 seq（out/in 事实的共同锚）
+    ContentId state_digest;    // MigratableState 关键字段指纹（migration::digest_migratable）
+};
+
 // ── P13 turn / step 生命周期 ────────────────────────────────────────────
 // turn = 一次"该说话了"的开场（多角色各走自己的 step）；step = 一次装配+网关+工具批。
 // 二者是**状态**（可被 pre_step 拒绝而不消耗编号），事件轨迹（step.start/end）是
@@ -269,8 +279,9 @@ public:
     SessionRuntime(SessionRuntime&&) noexcept = default;
     SessionRuntime& operator=(SessionRuntime&&) = delete;
 
-    // 交互入口：交互道（满 → 调用方限流 429；幂等重复 → Duplicate 丢弃，04 §5）
-    enum class Enqueue : uint8_t { Ok, Duplicate, InteractiveFull };
+    // 交互入口：交互道（满 → 调用方限流 429；幂等重复 → Duplicate 丢弃，04 §5；
+    // 迁移冻结 → Migrated 拒绝——语义区别于 Duplicate，调用方应转投新落点而非重试同一实例）
+    enum class Enqueue : uint8_t { Ok, Duplicate, InteractiveFull, Migrated };
     Enqueue enqueue(Command cmd);
 
     // 背景/自治入口：满即丢（降级），幂等同样生效
@@ -336,6 +347,24 @@ public:
     // 都无法自证，这是"零重复"的另一半。
     Result<void> import_migratable(MigratableState state);
 
+    // ── L1 迁移窗口（05 §6 / 03 §4）：源交出 → 目标接管 ─────────────────
+    // 源侧：导出状态 + 落 `session.migrate.out` 事实 + **冻结**。冻结之后再受理
+    // 任何命令就是双写（源与目标同时写同一条流），故 enqueue 返回 Migrated、
+    // drain/on_tick 不再执行。前置同 export（无在途、无待落盘事实）。
+    // 返回交接单：目标侧用 state_digest 核对"搬的是同一份状态"。
+    Result<MigrationPlan> begin_migration(std::uint32_t target_loop,
+                                         domain::PrincipalId actor);
+
+    // 目标侧（刚 recover 的实例）：import 状态 + 落 `session.migrate.in` 事实。
+    // 顺序是**先 import（含全量校验）、后落事实**：import 不过则事件不落，不谎报
+    // 迁移成功；落事实失败则返回 error 并已在日志标 ERROR——迁移窗口不可半开，
+    // 调用方应停机而不是重试（重试会被"目标非干净"拒绝）。
+    Result<void> finish_migration(MigratableState state, std::uint32_t from_loop,
+                                  domain::PrincipalId actor);
+
+    // 迁移窗口读面：true = 本实例已交出状态，只应被回收，不再驱动。
+    bool migrating() const noexcept { return migrated_; }
+
     // 完成回调（writer 车道 → 本 loop）：committed 镜像推进 + on_commit 外送
     void complete_batch(const std::shared_ptr<exec::BatchSlot>& slot);
 
@@ -346,6 +375,9 @@ public:
 private:
     Result<uint64_t> drain_impl(std::size_t max_items, bool block);
     void run_ready_completions();
+    // 迁移窗口：把待落盘事实**立即同步**落盘（不经 writer 车道——车道是拍内高频
+    // 路径，运维事实没有排队理由；调用点均已确认无在途批，单写者不被打破）。
+    Result<void> commit_pending_now();
 
 public:
 
@@ -511,6 +543,8 @@ private:
     uint64_t last_activity_ms_ = 0;           // 最近一次"有人在动"的墙钟（P31 dormant 判据）
     bool activity_pending_ = false;           // 本批出现过用户活动（下个 turn 落 last_activity）
     bool manual_step_ = false;                // 当前 turn 由 DirectorStep 显式打开
+    // L1 迁移窗口：状态已交出，本实例不再受理命令、不再驱动（只待回收）。
+    bool migrated_ = false;
     // ── P31 独处 / 休眠 ─────────────────────────────────────────────
     std::unordered_map<uint64_t, domain::PersonaTimeline> drift_;   // 派生态（纯函数导出，可重放）
     bool dormant_ = false;                    // 已进入休眠（漂移停止；有人回来即退出）

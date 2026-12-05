@@ -5,6 +5,7 @@
 #include "oly/domain/permissions.hpp"
 #include "oly/core/hash.hpp"
 #include "oly/session/admission.hpp"
+#include "oly/session/migration.hpp"
 #include "oly/session/prompt_board.hpp"
 #include "oly/session/replay.hpp"
 #include "oly/session/snapshot.hpp"
@@ -274,6 +275,9 @@ void SessionRuntime::remember(const CommandId id) {
 }
 
 SessionRuntime::Enqueue SessionRuntime::enqueue(Command cmd) {
+    // 迁移窗口：已交出状态，再受理就是双写（源与目标同时写同一条流）。
+    // 与 Duplicate 区分开——调用方应转投新落点，而不是当作重复命令静默丢弃。
+    if (migrated_) return Enqueue::Migrated;
     if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
     remember(cmd.id);
     return queue_.push(exec::LaneQueue<Command>::Lane::Interactive, std::move(cmd)) ==
@@ -283,6 +287,7 @@ SessionRuntime::Enqueue SessionRuntime::enqueue(Command cmd) {
 }
 
 SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
+    if (migrated_) return Enqueue::Migrated;
     if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
     remember(cmd.id);
     if (queue_.push(exec::LaneQueue<Command>::Lane::Background, std::move(cmd)) ==
@@ -442,6 +447,8 @@ void SessionRuntime::maybe_reflect() {
 }
 
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
+    // 迁移窗口：不再驱动——自治拍若继续产出命令，会落在这条已交出的流上。
+    if (migrated_) return 0;
     std::size_t produced = 0;
     now_ms_ = now_ms;   // 工具强制点位点（拍域；同步 drain 形态下 0 = 无退避窗）
     maybe_reflect();   // 新完整窗口 → 增量入册（非阻塞投递，不占 loop 做 publish）
@@ -1614,6 +1621,9 @@ Result<uint64_t> SessionRuntime::drain_async(const std::size_t max_items) {
 }
 
 Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const bool block) {
+    // 迁移窗口：状态已交出，本实例只待回收——执行排队命令会让它们在新落点之外
+    // 被消费一次（重复）。
+    if (migrated_) return uint64_t{0};
     run_ready_completions();
 
     // B8 静默重试（rollback 等待在途清零）：优先于新命令
@@ -1688,6 +1698,12 @@ Result<MigratableState> SessionRuntime::export_migratable() const {
     if (in_flight_ != nullptr) {
         return unexpected(err("session:migrate-in-flight",
                               "in-flight batch must settle before export"));
+    }
+    // 待落盘事实也不可搬：它们的 seq 已在源侧分配，搬过去会与目标侧的
+    // session.migrate.in 事实争同一个 seq（append 的连续性校验会直接失败）。
+    if (!pending_facts_.empty()) {
+        return unexpected(err("session:migrate-unsettled",
+                              "pending facts must be flushed before export"));
     }
     MigratableState st;
     st.seen.assign(seen_order_.begin(), seen_order_.end());
@@ -1780,6 +1796,95 @@ Result<void> SessionRuntime::import_migratable(MigratableState state) {
     OLY_LOG_INFO(session, "session migrate sid={} seen={} queued={} facts={} perceived={}", id_.str(),
                  seen_order_.size(), queue_.interactive_size() + queue_.background_size(),
                  pending_facts_.size(), perceived_seq_);
+    return {};
+}
+
+Result<void> SessionRuntime::commit_pending_now() {
+    if (pending_facts_.empty()) return {};
+    std::vector<events::EventEnvelope> batch = std::move(pending_facts_);
+    pending_facts_.clear();
+    // 直接走 store（不经 writer 车道）：调用点都在迁移窗口内、且已确认无在途批，
+    // 单写者不被打破；返回前必须已落盘，否则"交出状态"没有对应的审计事实。
+    if (auto r = store_->append(batch); !r) return unexpected(r.error());
+    committed_seq_ = store_->committed_seq().value_or(committed_seq_);
+    return {};
+}
+
+Result<MigrationPlan> SessionRuntime::begin_migration(const std::uint32_t target_loop,
+                                                     const domain::PrincipalId actor) {
+    if (migrated_) {
+        return unexpected(err("session:migrate-twice", "session already handed over"));
+    }
+    auto st = export_migratable();
+    if (!st) return unexpected(st.error());
+
+    MigrationPlan plan;
+    plan.state = std::move(*st);
+    plan.state_digest = migration::digest_migratable(plan.state);
+    // cutoff = 迁移窗口的**流尾**，也就是即将写入的 out 事实自身的 seq。
+    // 不能取"emit 前的 committed"（那是 out 的前一条），否则目标侧回显时
+    // （emit in 之前读 committed）会与源侧差 1，两侧载荷永远对不上。
+    plan.cutoff_seq = store_->committed_seq().value_or(0) + 1;
+
+    // out 事实：id 留 nil，不污染幂等集（重放只把非 nil command 收进 command_ids）。
+    // 属内部审计面，不外送 WS——订阅者关心的是会话内容，不是它被搬到哪个分片。
+    const migration::OutPayload payload{plan.cutoff_seq, target_loop, plan.state_digest};
+    Command cmd{};
+    cmd.actor = actor;
+    cmd.tick = now_ms_;
+    emit_fact(events::EventKind::Fact, cmd, migration::kMigrateOut,
+              migration::encode_out(payload));
+    // 自检：emit 分配的 seq 必须等于交接单里承诺的 cutoff（同一条流、单写者，
+    // 不一致 = 有别的写入者插进来，迁移窗口已被破坏，必须停而不是继续）。
+    if (pending_facts_.empty() || pending_facts_.back().seq != plan.cutoff_seq) {
+        pending_facts_.clear();
+        return unexpected(err("session:migrate-seq-drift",
+                              "out fact seq does not match the promised cutoff"));
+    }
+    auto w = commit_pending_now();
+    if (!w) {
+        // 落盘失败 = 迁移没有可审计的起点：不冻结核，让调用方重试（此时状态尚未交出）。
+        return unexpected(w.error());
+    }
+    migrated_ = true;   // 冻结：此后受理即双写
+    OLY_LOG_INFO(session,
+                 "session migrate out sid={} cutoff={} target_loop={} seen={} queued={} digest={}",
+                 id_.str(), plan.cutoff_seq, target_loop, plan.state.seen.size(),
+                 plan.state.queued_interactive.size() + plan.state.queued_background.size(),
+                 plan.state_digest.str().substr(0, 16));
+    return plan;
+}
+
+Result<void> SessionRuntime::finish_migration(MigratableState state, const std::uint32_t from_loop,
+                                             const domain::PrincipalId actor) {
+    if (migrated_) {
+        return unexpected(err("session:migrate-twice", "session already handed over"));
+    }
+    // 指纹先算：import 会消费 state，而 in 事实要带的正是这份指纹。
+    const ContentId digest = migration::digest_migratable(state);
+    auto r = import_migratable(std::move(state));
+    if (!r) return unexpected(r.error());   // 校验不过 → 事件不落，不谎报迁移成功
+
+    // cutoff 取 store 的当前提交位点：此时它应仍等于源侧 out 的 cutoff（迁移窗口内
+    // 无人写这条流）。两侧载荷逐字相同 = 审计能直接断言"搬的是同一段历史"。
+    const migration::InPayload payload{store_->committed_seq().value_or(0), from_loop, digest};
+    Command cmd{};
+    cmd.actor = actor;
+    cmd.tick = now_ms_;
+    emit_fact(events::EventKind::Fact, cmd, migration::kMigrateIn, migration::encode_in(payload));
+    auto w = commit_pending_now();
+    if (!w) {
+        // 状态已搬、事实未落：这是迁移窗口里唯一不可恢复的半个状态（窗口不可半开）。
+        // 明确 ERROR 并原样返回——调用方应停机排查，而不是重试（会被目标非干净拒绝）。
+        OLY_LOG_ERROR(session, "session migrate in_fact_fail sid={} code={} what={}", id_.str(),
+                      w.error().code, w.error().message);
+        return unexpected(w.error());
+    }
+    OLY_LOG_INFO(session,
+                 "session migrate in sid={} cutoff={} from_loop={} seen={} queued={} digest={}",
+                 id_.str(), payload.cutoff_seq, from_loop, seen_order_.size(),
+                 queue_.interactive_size() + queue_.background_size(),
+                 digest.str().substr(0, 16));
     return {};
 }
 
