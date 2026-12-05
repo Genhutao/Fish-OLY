@@ -84,7 +84,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 审计裁决：确定性只守护「事实流权威 + 同版本可重放 + 单写者域」，不否决只读投影、外部输入事实化或运维热调。落地顺序为：只读读面/投影 → 外部输入事实化 → 迁移事实与路由投影。「工程量」「生产零消费者」不再是推迟理由；没有读面才导致无消费者，属循环论证。
 
-**本轮已落地（原触发项）**：C4 保留最新完整轮 + C2 缩水观测；U3 别名常量与 B2 结构查询规范化；`Store::publish` 派生缓存复用；召回 explain 读面与谱系 `memory_visible` 硬过滤；空根会话位点 0 fork 修复；`decision.recorded` 的 BYOM / 网关来源归因尾字段（`request_ref` / `remote` / `credential_id`）与 explain 读面；配置运维读面（`GET /v1/configs/envelope` 生效包络、`GET /v1/config/history` 谁在何时改了哪些键，有界 RCU、非真相源）；时间旅行 `GET /v1/sessions/{id}/state?at_seq=`（`recover_at` 与启动恢复共用同一 fold）；文档承诺的四个只读路由全部补齐（`GET /v1/me/sessions`、`/v1/personas/{id}/versions[/seq]`、`/v1/quotas/me`、`/v1/sessions/{id}/members`，均从身份快照/配额册派生）；三个身份写路由补齐（`PUT /v1/personas/{id}/card`、`POST /v1/sessions/{id}/members`、`PUT /v1/sessions/{id}/members/{pid}/role`，经身份分片异步生效，权限裁决沿用 domain::check）。
+**本轮已落地（原触发项）**：C4 保留最新完整轮 + C2 缩水观测；U3 别名常量与 B2 结构查询规范化；`Store::publish` 派生缓存复用；召回 explain 读面与谱系 `memory_visible` 硬过滤；空根会话位点 0 fork 修复；`decision.recorded` 的 BYOM / 网关来源归因尾字段（`request_ref` / `remote` / `credential_id`）与 explain 读面；配置运维读面（`GET /v1/configs/envelope` 生效包络、`GET /v1/config/history` 谁在何时改了哪些键，有界 RCU、非真相源）；时间旅行 `GET /v1/sessions/{id}/state?at_seq=`（`recover_at` 与启动恢复共用同一 fold）；文档承诺的四个只读路由全部补齐（`GET /v1/me/sessions`、`/v1/personas/{id}/versions[/seq]`、`/v1/quotas/me`、`/v1/sessions/{id}/members`，均从身份快照/配额册派生）；三个身份写路由补齐（`PUT /v1/personas/{id}/card`、`POST /v1/sessions/{id}/members`、`PUT /v1/sessions/{id}/members/{pid}/role`，经身份分片异步生效，权限裁决沿用 domain::check）；进程流基础设施（`src/process` 模块 + `config.patched` 事实 + `GET /v1/process/events` owner-only 审计读面，append-only + 哈希链、跨重启可审计）。
 
 ### 1. 触发式决策细则
 
@@ -101,7 +101,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 | U2 LLM 事实持久化 | 红用例证实重启丢失 | LLM 抽取结果必须落事件流（`memory.extracted`），不进派生缓存；与 B3 题型同批验证 | 派生缓存重启即丢，且不可重放 |
 | U3 别名清单（已落地） | 出现同实体异名 | `relation::kAliases` 编译期常量，精确匹配；禁止 LLM 运行期猜测 | 运行期猜测不可确定性重放；常量表可审计 |
 | C2 压缩缩水闸（观测已落地） | C4 真摘要落地后升级为阻断闸 | `board.compact.summary` 尾部追加 before/after/facts_total/facts_kept/provider | 当前只告警不阻断；纯截断阶段设硬闸会误伤黄金用例 |
-| 运营下发通道 | 出现真实运营形态 | Envelope 的 `merge` / `finalize` 已可注入，只接进程流 / platform blob 入口 | 提前接空入口等于造一个没人用的协议 |
+| 运营下发通道 | 出现真实运营形态 | 启动期 `OLY_ENVELOPE_FILE` 文件注入已接；进程流基础设施已落地（`config.patched`）；运行期 envelope 下发入口仍待接 | 提前接空入口等于造一个没人用的协议 |
 | L3 身份多片 | 身份变更吞吐实测成为瓶颈且定位到单片写入 | 先按 principal 分区权威表，再 hash 路由；快照 = 各分区合并的只读投影，version 由单一序列分配 | D0 单一权威表与多片写权限冲突，不得先分片后改表 |
 
 ### 2. 路线图未完成范围

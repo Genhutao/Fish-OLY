@@ -1,0 +1,106 @@
+// 进程流基础设施：append → replay 往返、载荷编解码、只读实例拒绝写。
+//
+// 判据（可证伪）：
+//   ① config.patched 载荷逐字段编解码一致（revision/actor/scope/keys）；
+//   ② append 分配连续 seq，replay 只读到 > since 的事件；
+//   ③ 只读实例 append 被拒（不静默写进）；
+//   ④ 重开（模拟重启）后 stream id 恒定、哈希链校验通过、事件不丢。
+#include <oly/process/process.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <string>
+#include <vector>
+
+using namespace oly;
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const std::string& tag)
+        : path(std::filesystem::temp_directory_path() /
+               ("oly-process-" + tag + "-" + UlidFactory{}.next().str())) {}
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+process::ConfigPatched mk(const uint64_t rev, const std::string& scope,
+                          std::vector<std::string> keys) {
+    process::ConfigPatched v;
+    v.revision = rev;
+    v.actor = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    v.scope = scope;
+    v.keys = std::move(keys);
+    return v;
+}
+
+}   // namespace
+
+TEST_CASE("process：config.patched 载荷编解码逐字段一致", "[unit][process]") {
+    const auto v = mk(42, "gateway", {"gw_max_inflight", "gw_lane_p0"});
+    const auto encoded = process::encode_config_patched(v);
+    const auto decoded = process::decode_config_patched(encoded);
+    REQUIRE(decoded.has_value());
+    CHECK(decoded->revision == 42);
+    CHECK(decoded->actor == v.actor);
+    CHECK(decoded->scope == "gateway");
+    REQUIRE(decoded->keys.size() == 2);
+    CHECK(decoded->keys[0] == "gw_max_inflight");
+    CHECK(decoded->keys[1] == "gw_lane_p0");
+
+    // 坏载荷：宁缺不猜
+    std::vector<std::byte> broken{std::byte{0x01}, std::byte{0x02}};
+    CHECK_FALSE(process::decode_config_patched(broken).has_value());
+}
+
+TEST_CASE("process：append → replay 往返 + 只读拒绝 + 重启不丢", "[unit][process]") {
+    TempDir dir{"roundtrip"};
+    {
+        auto ps = process::ProcessStream::open(dir.path);
+        REQUIRE(ps.has_value());
+        CHECK(ps->committed_seq() == 0);
+
+        const auto s1 = ps->append_config_patched(mk(1, "runtime", {"deadline_ms"}));
+        REQUIRE(s1.has_value());
+        CHECK(*s1 == 0);   // 进程流首条 seq = 0（与会话流创世一致）
+        const auto s2 = ps->append_config_patched(mk(2, "gateway", {"gw_max_switch"}));
+        REQUIRE(s2.has_value());
+        CHECK(*s2 == 1);
+        CHECK(ps->committed_seq() == 1);
+    }
+
+    // 只读实例：replay 可读全链，append 被拒
+    {
+        auto ro = process::ProcessStream::open_read_only(dir.path);
+        REQUIRE(ro.has_value());
+        const auto all = ro->replay(0, 100);
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 2);
+        CHECK((*all)[0].type == process::kConfigPatched);
+        CHECK((*all)[0].seq == 0);
+        CHECK((*all)[1].seq == 1);
+        const auto tail = ro->replay(1, 100);
+        REQUIRE(tail.has_value());
+        REQUIRE(tail->size() == 1);
+        CHECK((*tail)[0].seq == 1);
+        CHECK_FALSE(ro->append_config_patched(mk(3, "runtime", {})).has_value());
+    }
+
+    // 重开（模拟重启）：同一 stream id、事件不丢、哈希链校验通过
+    {
+        auto reopened = process::ProcessStream::open(dir.path);
+        REQUIRE(reopened.has_value());
+        CHECK(reopened->committed_seq() == 1);
+        const auto all = reopened->replay(0, 100);
+        REQUIRE(all.has_value());
+        REQUIRE(all->size() == 2);
+        const auto d = process::decode_config_patched((*all)[1].payload_bin);
+        REQUIRE(d.has_value());
+        CHECK(d->revision == 2);
+        CHECK(d->scope == "gateway");
+    }
+}

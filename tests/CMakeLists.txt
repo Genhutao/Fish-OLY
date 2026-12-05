@@ -51,6 +51,7 @@ add_executable(oly_tests
     unit/test_sandbox.cpp
     unit/test_explain.cpp
     unit/test_replay_at.cpp
+    unit/test_process.cpp
     unit/test_world_ref.cpp
     unit/test_drain_polling.cpp
     unit/test_gateway_caps.cpp
@@ -111,6 +112,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::codec
     Oly::events
     Oly::logdb
+    Oly::process
     Oly::exec
     Oly::domain
     Oly::identity

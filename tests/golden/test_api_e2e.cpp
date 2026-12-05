@@ -414,6 +414,43 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
                         R"({})", rh).result_int() == 400);
     }
     {
+        // 进程流审计读面：PATCH config 已落两条 config.patched 事实（runtime + gateway）。
+        // 可证伪：事实存在、scope/keys/revision 正确、owner-only 鉴权、坏补丁不产事实。
+        const auto rh = std::vector<std::pair<std::string, std::string>>{
+            {"Authorization", "Bearer tok-root"}};
+        const auto pe = http_call(*port, http::verb::get, "/v1/process/events", {}, rh);
+        REQUIRE(pe.result_int() == 200);
+        const auto pv = bj::parse(http_body(pe));
+        CHECK(bj::value_to<uint64_t>(pv.at("count")) >= 2);
+        bool saw_runtime = false, saw_gateway = false;
+        for (const auto& e : pv.at("events").as_array()) {
+            CHECK(bj::value_to<std::string>(e.at("type")) == "config.patched");
+            CHECK_FALSE(bj::value_to<std::string>(e.at("hash")).empty());
+            const auto scope = bj::value_to<std::string>(e.at("scope"));
+            if (scope == "runtime") {
+                saw_runtime = true;
+                bool has_deadline = false, has_typo = false;
+                for (const auto& k : e.at("keys").as_array()) {
+                    const auto name = bj::value_to<std::string>(k);
+                    if (name == "deadline_ms") has_deadline = true;
+                    if (name == "deadline_mx") has_typo = true;   // 坏补丁的键
+                }
+                CHECK(has_deadline);
+                CHECK_FALSE(has_typo);   // 坏补丁 400，不得落成事实
+            } else if (scope == "gateway") saw_gateway = true;
+        }
+        CHECK(saw_runtime);
+        CHECK(saw_gateway);
+        // 非 platform owner 读审计面 → 403
+        CHECK(http_call(*port, http::verb::get, "/v1/process/events", {},
+                        {{"Authorization", "Bearer tok-persona"}}).result_int() == 403);
+        CHECK(http_call(*port, http::verb::get, "/v1/process/events", {}).result_int() == 401);
+        // since 过滤：从末位点之后读，应为空
+        const auto tail = http_call(*port, http::verb::get, "/v1/process/events?since=9999", {}, rh);
+        REQUIRE(tail.result_int() == 200);
+        CHECK(bj::value_to<uint64_t>(bj::parse(http_body(tail)).at("count")) == 0);
+    }
+    {
         // R19 sandbox 读面/热调：能力位可读、REST 不能凭空声明后端
         const auto get = http_call(*port, http::verb::get, "/v1/sandbox", {},
                                    {{"Authorization", "Bearer tok-root"}});

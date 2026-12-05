@@ -9,6 +9,7 @@
 #include "oly/core/ulid.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/memory/memory_persist.hpp"
+#include "oly/process/process.hpp"
 #include "oly/session/explain.hpp"
 #include "oly/session/replay.hpp"
 
@@ -545,6 +546,9 @@ struct Server::Impl {
     static constexpr std::size_t kConfigHistoryCap = 64;
     mutable std::atomic<std::shared_ptr<const ConfigHistory>> config_history_{
         std::make_shared<const ConfigHistory>()};
+    // 进程流：config.patched 等进程级事实的 append-only 存储（只读内存历史
+    // config_history_ 之外的**持久审计面**）。装配期打开，单写者由内部 mutex 保证。
+    std::unique_ptr<process::ProcessStream> process_stream_;
     void record_config_change(const ConfigChange& change) {
         auto cur = config_history_.load(std::memory_order_acquire);
         for (;;) {
@@ -563,6 +567,20 @@ struct Server::Impl {
             }
             // CAS 失败：cur 已被刷新为最新值，带着新快照重试；change 是 const 引用，
             // 不会被消费，故重试安全。
+        }
+    }
+    // 进程流事实：配置热调的持久审计面（与内存 config_history_ 并存——
+    // 前者可跨重启审计，后者是低开销运维读面）。append 失败只告警：
+    // 热调本身已生效（runtime_/gw_compiled_ 已换手），不因审计写失败回滚。
+    void record_config_fact(const ConfigChange& change) {
+        if (process_stream_ == nullptr) return;
+        process::ConfigPatched v;
+        v.revision = change.revision;
+        v.actor = domain::PrincipalId::from_string(change.actor).value_or(domain::PrincipalId{});
+        v.scope = change.scope;
+        v.keys = change.keys;
+        if (auto r = process_stream_->append_config_patched(v); !r) {
+            OLY_LOG_WARN(config, "process append config.patched failed: {}", r.error().message);
         }
     }
 
@@ -927,6 +945,47 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/process/events —— 进程流审计读面（平台 Owner）。
+    // 与 config/history 的区别：后者是内存有界读面，这里是跨重启持久的
+    // append-only 事实流（哈希链校验由 store 保证），可审计"谁改了配置的哪些键"。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "process" &&
+        seg[2] == "events") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "process audit is owner-only");
+        if (impl.process_stream_ == nullptr)
+            return err_res(500, "process_unavailable", "process stream not open");
+        const uint64_t since = query_num(query, "since", 0);
+        std::size_t limit = static_cast<std::size_t>(query_num(query, "limit", 100));
+        limit = limit == 0 ? 100 : std::min<std::size_t>(limit, 1000);
+        auto events = impl.process_stream_->replay(since, limit);
+        if (!events) return err_res(500, "replay_failed", events.error().message);
+        bj::array arr;
+        for (const auto& e : *events) {
+            bj::object o;
+            o["seq"] = e.seq;
+            o["type"] = e.type;
+            o["actor"] = e.actor.str();
+            o["hash"] = e.hash.str();
+            if (e.type == process::kConfigPatched) {
+                if (auto v = process::decode_config_patched(e.payload_bin); v.has_value()) {
+                    bj::array keys;
+                    for (const auto& k : v->keys) keys.push_back(bj::string_view{k});
+                    o["revision"] = v->revision;
+                    o["scope"] = v->scope;
+                    o["keys"] = std::move(keys);
+                } else {
+                    o["payload_corrupt"] = true;   // 校验失败如实标出，不猜
+                }
+            }
+            arr.push_back(std::move(o));
+        }
+        bj::object out;
+        out["count"] = static_cast<uint64_t>(arr.size());
+        out["committed_seq"] = impl.process_stream_->committed_seq();
+        out["events"] = std::move(arr);
+        return json_res(200, std::move(out));
+    }
+
     // GET /v1/configs/envelope —— 实际生效的平台包络（docs/02 §路由表承诺）。
     // 包络从 OLY_ENVELOPE_FILE 启动期注入，之后不可热调，故这里读的就是生效值；
     // 暴露出来让运营能核对"承诺边界"与"实际钳制"同源（同一份 envelope）。
@@ -1116,8 +1175,10 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!rp.empty()) {
             auto r = impl.owner->apply_runtime_patch(rp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
-            impl.record_config_change({impl.owner->config_revision(), impl.wall_ms(),
-                                       actor->str(), "runtime", std::move(rt_keys)});
+            Server::Impl::ConfigChange change{impl.owner->config_revision(), impl.wall_ms(),
+                                              actor->str(), "runtime", std::move(rt_keys)};
+            impl.record_config_change(change);
+            impl.record_config_fact(change);   // 进程流持久审计面
         }
         // 解析完成后再组装补丁：车道只给出现的那几条，其余保持当前值。
         if (lanes_touched) gp.lane_depth = lanes;
@@ -1126,8 +1187,10 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!gp.empty()) {
             auto r = impl.owner->apply_gateway_caps(gp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
-            impl.record_config_change({impl.owner->config_revision(), impl.wall_ms(),
-                                       actor->str(), "gateway", std::move(gw_keys)});
+            Server::Impl::ConfigChange change{impl.owner->config_revision(), impl.wall_ms(),
+                                              actor->str(), "gateway", std::move(gw_keys)};
+            impl.record_config_change(change);
+            impl.record_config_fact(change);   // 进程流持久审计面
         }
         const auto rt = impl.owner->runtime_snapshot();
         return json_res(200, bj::object{
@@ -2803,6 +2866,12 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                           std::memory_order_release);
         });
     s->impl_ = std::make_unique<Impl>(s.get());
+    // 进程流基础设施：装配期打开（目录 <store_root>/process，流 id 由目录哈希定）。
+    // 失败即 fail-fast——进程级审计事实是必备能力，不静默降级成"没有进程流"。
+    auto ps = process::ProcessStream::open(cfg.store_root / "process");
+    if (!ps) return unexpected(ps.error());
+    s->impl_->process_stream_ =
+        std::make_unique<process::ProcessStream>(std::move(ps.value()));
     // api io 池（E3.3）
     const auto n = std::max<std::size_t>(1, cfg.api_io_threads);
     for (std::size_t i = 0; i < n; ++i) {

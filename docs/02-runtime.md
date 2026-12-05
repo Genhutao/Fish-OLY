@@ -99,6 +99,7 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
            POST /v1/sessions/{id}/memory/reviews
 配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
            GET /v1/configs/envelope · GET/PATCH /v1/config · GET /v1/config/history（gateway 段在同一补丁内）
+           GET /v1/process/events?since=&limit=（进程流审计，owner-only）
 配额       GET /v1/quota · GET /v1/quotas/me · PUT /v1/quotas/me/allocations
 导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain/{event_id}
 技能       GET /v1/skills · GET /v1/tools
@@ -121,6 +122,7 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
 | member.* / role.* | `membership` | |
 | persona.card_changed | `persona.updated` | 附 diff 摘要与版本 |
 | memory.updated / cost.recorded | 不下发 | 内部审计面 |
+| config.patched（进程流） | 不下发 | owner-only `GET /v1/process/events` 审计；append-only + 哈希链 |
 | director.* | `director` | source=director，房间可见 |
 
 瞬态信令（typing / online）零持久化、不占 seq、不重放。

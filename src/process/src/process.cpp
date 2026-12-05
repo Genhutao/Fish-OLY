@@ -1,0 +1,129 @@
+#include "oly/process/process.hpp"
+
+#include "oly/core/hash.hpp"
+#include "oly/core/ulid.hpp"
+#include "oly/log/log.hpp"
+
+#include <algorithm>
+#include <limits>
+
+namespace oly::process {
+namespace {
+
+// 进程节点流 id：装配期生成一次并随 store 目录固定（单进程形态；跨实例用
+// 不同 store_root 隔离）。这里不引入配置字段——进程流的身份由存储目录界定。
+events::StreamRef make_stream(const std::filesystem::path& dir) {
+    events::StreamRef s;
+    s.kind = events::StreamKind::Process;
+    // 目录名的哈希作流 id：同一 store_root 恒定，避免重启换 id 导致链断裂。
+    const auto path = dir.string();
+    const auto h = sha256(std::span<const std::byte>{
+        reinterpret_cast<const std::byte*>(path.data()), path.size()});
+    s.id = std::array<std::byte, 16>{};
+    std::copy_n(h.bytes.begin(), 16, s.id.begin());
+    return s;
+}
+
+}   // namespace
+
+std::vector<std::byte> encode_config_patched(const ConfigPatched& v) {
+    codec::Encoder e;
+    e.u64(v.revision);
+    e.ulid(v.actor.bytes());
+    e.text(v.scope);
+    e.u32(static_cast<uint32_t>(v.keys.size()));
+    for (const auto& k : v.keys) e.text(k);
+    return std::move(e).take();
+}
+
+std::optional<ConfigPatched> decode_config_patched(const std::span<const std::byte> payload) {
+    codec::Decoder d(payload);
+    ConfigPatched out;
+    out.revision = d.u64();
+    const auto actor = d.ulid();
+    out.actor = domain::PrincipalId::from_bytes(actor);
+    out.scope = d.text();
+    const auto n = d.u32();
+    if (!d.ok() || n > 4096) return std::nullopt;   // 防御：键数上界，防损坏载荷爆内存
+    out.keys.reserve(n);
+    for (uint32_t i = 0; i < n && d.ok(); ++i) out.keys.push_back(d.text());
+    if (!d.ok()) return std::nullopt;
+    return out;
+}
+
+namespace {
+// open 后从流尾推导下一条 seq（空流 = 0）。committed_seq 在空流时也可能是 0，
+// 无法区分"没有事件"与"事件 0"，故以实际读回的事件为准。
+Result<uint64_t> derive_next_seq(const logdb::SegmentStore& store) {
+    auto ev = store.read_range(0, std::numeric_limits<std::size_t>::max());
+    if (!ev) return unexpected(ev.error());
+    return ev->empty() ? 0 : ev->back().seq + 1;
+}
+}   // namespace
+
+Result<ProcessStream> ProcessStream::open(const std::filesystem::path& dir) {
+    ProcessStream ps;
+    ps.stream_ = make_stream(dir);
+    auto s = logdb::SegmentStore::open(dir, ps.stream_, 0);
+    if (!s) return unexpected(s.error());
+    ps.store_ = std::make_unique<logdb::SegmentStore>(std::move(*s));
+    auto next = derive_next_seq(*ps.store_);
+    if (!next) return unexpected(next.error());
+    ps.next_seq_ = *next;
+    ps.writable_ = true;
+    return ps;
+}
+
+Result<ProcessStream> ProcessStream::open_read_only(const std::filesystem::path& dir) {
+    ProcessStream ps;
+    ps.stream_ = make_stream(dir);
+    auto s = logdb::SegmentStore::open(dir, ps.stream_, 0);
+    if (!s) return unexpected(s.error());
+    ps.store_ = std::make_unique<logdb::SegmentStore>(std::move(*s));
+    auto next = derive_next_seq(*ps.store_);
+    if (!next) return unexpected(next.error());
+    ps.next_seq_ = *next;
+    ps.writable_ = false;
+    return ps;
+}
+
+Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
+    if (!writable_ || store_ == nullptr)
+        return unexpected(err("process:read-only", "process stream opened read-only"));
+    std::lock_guard<std::mutex> lk(append_mu_);   // 进程级单写者短临界区
+
+    events::EventEnvelope e;
+    e.stream = stream_;
+    e.seq = next_seq_;   // 装配期从流尾推导；append 会校验连续
+    e.tick = 0;                                        // 进程流无会话拍
+    e.kind = events::EventKind::Fact;
+    e.command = CommandId::from_bytes(UlidFactory{}.next().bytes());
+    e.actor = v.actor;
+    e.type = std::string{kConfigPatched};
+    e.payload_bin = encode_config_patched(v);
+    events::seal(e);
+
+    std::vector<events::EventEnvelope> batch;
+    batch.push_back(std::move(e));
+    const auto seq = batch.front().seq;
+    if (auto r = store_->append(batch); !r) return unexpected(r.error());
+    ++next_seq_;
+    return seq;
+}
+
+Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t since,
+                                                                  const std::size_t limit) const {
+    if (store_ == nullptr) return unexpected(err("process:not-open", "process stream not open"));
+    // read_range 的 limit 是"从 since 起的前 N 条"；取上限后由调用方截 since 之前的。
+    auto events = store_->read_range(since, limit == 0 ? 1 : limit);
+    if (!events) return unexpected(events.error());
+    std::vector<events::EventEnvelope> out;
+    out.reserve(events->size());
+    for (auto& e : *events) {
+        if (e.seq < since) continue;
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+}   // namespace oly::process

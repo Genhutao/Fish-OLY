@@ -165,6 +165,11 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // P02 seam（仅取 std::thread::id 做 owner loop 身份判定，绝不自起线程）
         {"src/seam/include/oly/seam/seam.hpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
         {"src/seam/src/seam.cpp", "std::thread", "P02 owner loop 身份（仅 thread::id）"},
+        // 进程流：进程级低频写者短临界区（不建线程）
+        {"src/process/include/oly/process/process.hpp", "std::mutex", "进程流 append 单写者短临界区"},
+        {"src/process/include/oly/process/process.hpp", "std::lock_guard", "进程流 move 赋值守卫"},
+        {"src/process/src/process.cpp", "std::mutex", "进程流 append 单写者锁类型"},
+        {"src/process/src/process.cpp", "std::lock_guard", "进程流 append 短临界区"},
     };
     return v;
 }
