@@ -12,9 +12,12 @@
 #include <boost/asio/completion_condition.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace oly::rpc {
 
@@ -171,16 +174,86 @@ bool timed_read_exact(boost::asio::io_context& ioc, boost::asio::ip::tcp::socket
     return !ec;
 }
 
+void bump_stat(std::atomic<TcpStats>& s, std::uint64_t TcpStats::* const field,
+               const std::uint64_t delta = 1) {
+    auto cur = s.load(std::memory_order_relaxed);
+    for (;;) {
+        auto next = cur;
+        next.*field += delta;
+        if (s.compare_exchange_weak(cur, next, std::memory_order_relaxed,
+                                    std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+// 池槽守卫：try_lock_for 成功后由析构无条件解锁；不跨异步边界（sync call）。
+struct SlotGuard {
+    std::timed_mutex* mu = nullptr;
+    SlotGuard() = default;
+    explicit SlotGuard(std::timed_mutex& m, const std::chrono::milliseconds wait) : mu(&m) {
+        held_ = mu->try_lock_for(wait);
+    }
+    SlotGuard(const SlotGuard&) = delete;
+    SlotGuard& operator=(const SlotGuard&) = delete;
+    SlotGuard(SlotGuard&& other) noexcept : mu(other.mu), held_(other.held_) {
+        other.mu = nullptr;
+        other.held_ = false;
+    }
+    SlotGuard& operator=(SlotGuard&& other) noexcept {
+        if (this == &other) return *this;
+        if (held_) mu->unlock();
+        mu = other.mu;
+        held_ = other.held_;
+        other.mu = nullptr;
+        other.held_ = false;
+        return *this;
+    }
+    ~SlotGuard() {
+        if (held_) mu->unlock();
+    }
+    explicit operator bool() const noexcept { return held_; }
+    bool held_ = false;
+};
+
 }   // namespace
 
-// ── TcpTransport ────────────────────────────────────────────────────────
+// ── TcpTransport 连接池 ────────────────────────────────────────────────
+
+struct TcpTransport::Conn {
+    boost::asio::io_context ioc;
+    boost::asio::ip::tcp::socket sock{ioc};
+    std::timed_mutex mu;   // 槽串行：同一 ioc 绝不被两线程并发 run
+    bool connected = false;
+};
+
+struct TcpTransport::Pool {
+    std::vector<std::unique_ptr<Conn>> slots;
+    std::atomic<std::size_t> next{0};   // 轮转起点；拿不到就顺序试下一槽
+    explicit Pool(const std::size_t n) {
+        slots.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) slots.push_back(std::make_unique<Conn>());
+    }
+};
 
 void TcpTransport::attach_node(std::string node, std::string host, const uint16_t port) {
-    const Node n{std::move(host), port};
+    const std::string key = node;   // CAS 可能重试：键必须保留到成功为止
+    const Node n{std::move(host), port, nullptr};
     for (;;) {
         auto expected = view_.load(std::memory_order_acquire);
         auto next = std::make_shared<Table>(*expected);
-        next->insert_or_assign(node, n);
+        const auto old = next->find(key);
+        if (old != next->end() && old->second.host == n.host && old->second.port == n.port) {
+            // endpoint 未变：保留连接池（运维重复登记不该把池打散）
+            auto kept = n;
+            kept.pool = old->second.pool;
+            next->insert_or_assign(key, std::move(kept));
+        } else {
+            auto fresh = n;
+            fresh.pool = std::make_shared<Pool>(
+                std::max<std::size_t>(1, opt_.max_connections_per_node));
+            next->insert_or_assign(key, std::move(fresh));
+        }
         if (view_.compare_exchange_weak(expected, std::move(next), std::memory_order_release,
                                         std::memory_order_acquire)) {
             return;
@@ -208,14 +281,18 @@ std::optional<TcpTransport::Node> TcpTransport::node_of(const std::string_view t
     return it->second;
 }
 
+TcpStats TcpTransport::stats() const noexcept {
+    return stats_.load(std::memory_order_relaxed);
+}
+
 Result<Response> TcpTransport::call(const std::string_view target, const Request& req) {
     const auto node = node_of(target);
     if (!node.has_value()) {
         return unexpected(err("rpc:no-route", "节点未注册: " + std::string(target)));
     }
-    calls_.fetch_add(1, std::memory_order_relaxed);
+    bump_stat(stats_, &TcpStats::calls);
     const auto fail = [this](const char* code, std::string msg) -> Result<Response> {
-        failures_.fetch_add(1, std::memory_order_relaxed);
+        bump_stat(stats_, &TcpStats::failures);
         return unexpected(err(code, std::move(msg)));
     };
 
@@ -226,38 +303,101 @@ Result<Response> TcpTransport::call(const std::string_view target, const Request
     const auto address = boost::asio::ip::make_address(node->host, ec);
     if (ec) return fail("rpc:node-down", "bad node address: " + node->host);
 
-    boost::asio::io_context ioc;
-    boost::asio::ip::tcp::socket sock(ioc);
-    const boost::asio::ip::tcp::endpoint ep{address, node->port};
-    if (!timed_connect(ioc, sock, ep, opt_.connect_timeout_ms)) {
-        return fail("rpc:node-down", "connect failed: " + node->host + ":" +
-                                         std::to_string(node->port));
+    Pool& pool = *node->pool;
+    // 槽选择纪律（三段互不重叠；每段开始时 guard 必为空，绝不对自己已持有的
+    // timed_mutex 再 try_lock——那是标准未定义行为）：
+    // ① 非阻塞找**已连接**槽：顺序调用必然复用同一条 socket（轮转起点会把
+    //    第二次调用分到新槽，"复用"就成了假象）；
+    // ② 没有已连接槽 → 非阻塞拿一个空闲新槽；
+    // ③ 全忙 → 才按有界时间等待，超时 = pool-busy（不排队增长）。
+    Conn* conn = nullptr;
+    SlotGuard guard;
+    for (std::size_t i = 0; i < pool.slots.size() && conn == nullptr; ++i) {
+        SlotGuard g(pool.slots[i]->mu, std::chrono::milliseconds{0});
+        if (g && pool.slots[i]->connected) {
+            conn = pool.slots[i].get();
+            guard = std::move(g);
+        }
     }
-    if (!timed_write(ioc, sock, frame.value(), opt_.io_timeout_ms)) {
+    if (conn == nullptr) {
+        for (std::size_t i = 0; i < pool.slots.size() && conn == nullptr; ++i) {
+            SlotGuard g(pool.slots[i]->mu, std::chrono::milliseconds{0});
+            if (g) {
+                conn = pool.slots[i].get();
+                guard = std::move(g);
+            }
+        }
+    }
+    if (conn == nullptr) {
+        const auto start = pool.next.fetch_add(1, std::memory_order_relaxed) % pool.slots.size();
+        for (std::size_t i = 0; i < pool.slots.size() && conn == nullptr; ++i) {
+            const auto idx = (start + i) % pool.slots.size();
+            SlotGuard g(pool.slots[idx]->mu,
+                        std::chrono::milliseconds(opt_.connection_wait_ms));
+            if (g) {
+                conn = pool.slots[idx].get();
+                guard = std::move(g);
+            }
+        }
+    }
+    if (conn == nullptr) {
+        bump_stat(stats_, &TcpStats::pool_busy);
+        return fail("rpc:pool-busy", "connection pool exhausted: " + std::string(target));
+    }
+
+    const bool reused = conn->connected;
+    auto drop = [&] {
+        boost::system::error_code ignored;
+        conn->sock.close(ignored);
+        conn->connected = false;
+        if (reused) bump_stat(stats_, &TcpStats::stale_drops);
+    };
+
+    const boost::asio::ip::tcp::endpoint ep{address, node->port};
+    if (!reused) {
+        if (!timed_connect(conn->ioc, conn->sock, ep, opt_.connect_timeout_ms)) {
+            drop();
+            return fail("rpc:node-down", "connect failed: " + node->host + ":" +
+                                             std::to_string(node->port));
+        }
+        conn->connected = true;
+        bump_stat(stats_, &TcpStats::connections_created);
+    }
+
+    if (!timed_write(conn->ioc, conn->sock, frame.value(), opt_.io_timeout_ms)) {
+        drop();
         return fail("rpc:node-down", "write failed or timed out");
     }
     char hdr[kHeaderBytes];
-    if (!timed_read_exact(ioc, sock, hdr, kHeaderBytes, opt_.io_timeout_ms)) {
+    if (!timed_read_exact(conn->ioc, conn->sock, hdr, kHeaderBytes, opt_.io_timeout_ms)) {
+        drop();
         return fail("rpc:node-down", "read header failed or timed out");
     }
     const auto len = get_u32(hdr);
     if (len == 0 || len > opt_.max_frame_bytes) {
+        drop();
         return fail("rpc:bad-frame", "frame length out of range: " + std::to_string(len));
     }
     std::string payload(len, '\0');
-    if (!timed_read_exact(ioc, sock, payload.data(), payload.size(), opt_.io_timeout_ms)) {
+    if (!timed_read_exact(conn->ioc, conn->sock, payload.data(), payload.size(),
+                          opt_.io_timeout_ms)) {
+        drop();
         return fail("rpc:node-down", "read body failed or timed out");
     }
     const auto decoded = decode_frame(payload);
-    if (!decoded.has_value()) return fail("rpc:bad-frame", decoded.error().message);
+    if (!decoded.has_value()) {
+        drop();
+        return fail("rpc:bad-frame", decoded.error().message);
+    }
+    if (reused) bump_stat(stats_, &TcpStats::reuses);
     // 业务错误走 status：传输层成功、业务失败——与 Local/Loop 契约逐字一致。
     return Response{decoded->status, std::move(decoded->body)};
 }
 
 // ── TcpServer ───────────────────────────────────────────────────────────
 
-TcpServer::TcpServer(boost::asio::io_context& io, Handler handler)
-    : io_(io), handler_(std::move(handler)), acceptor_(io) {}
+TcpServer::TcpServer(boost::asio::io_context& io, Handler handler, TcpOptions opt)
+    : io_(io), handler_(std::move(handler)), acceptor_(io), opt_(std::move(opt)) {}
 
 Result<uint16_t> TcpServer::listen(const std::string_view host, const uint16_t port) {
     boost::system::error_code ec;
@@ -295,7 +435,8 @@ boost::asio::awaitable<void> TcpServer::accept_loop() {
 boost::asio::awaitable<void> TcpServer::serve(boost::asio::ip::tcp::socket sock) {
     using namespace boost::asio;
     boost::system::error_code ignored;
-    for (;;) {   // 单连接可承载多次往返（客户端当前一 call 一连接）
+    uint32_t served = 0;
+    for (;;) {   // 单连接可承载多次往返（客户端连接池复用同一 socket）
         char hdr[kHeaderBytes];
         boost::system::error_code ec;
         co_await async_read(sock, buffer(hdr, kHeaderBytes),
@@ -325,6 +466,11 @@ boost::asio::awaitable<void> TcpServer::serve(boost::asio::ip::tcp::socket sock)
         co_await async_write(sock, buffer(out.value()),
                              redirect_error(use_awaitable, ec));
         if (ec) break;
+        ++served;
+        if (opt_.max_requests_per_connection != 0 &&
+            served >= opt_.max_requests_per_connection) {
+            break;   // 滚动重启/均衡重连：回执已写出去，客户端下次 call 自行另连
+        }
     }
     sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
     sock.close(ignored);

@@ -153,7 +153,10 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/replica/src/service.cpp", "std::thread", "复制线启动"},
         {"src/replica/src/service.cpp", "std::scoped_lock", "注册表/状态短临界区"},
         {"src/replica/src/service.cpp", "std::unique_lock", "复制线按间隔等待（可中断）"},
-        // 快照落盘：tmp 写入 + rename；由 SnapshotWriter 单写者线程调用，不在会话 loop。
+        // RPC 连接池：每槽 timed_mutex 只串行化"同一 io_context 的同步往返"，
+        // 数量装配期定容（rpc_connections_per_node），不随请求增长；不跨 co_await。
+        {"src/rpc/include/oly/rpc/tcp.hpp", "std::timed_mutex", "连接池槽串行（定容）"},
+        {"src/rpc/src/tcp.cpp", "std::timed_mutex", "连接池槽 try_lock_for"},
         {"src/session/src/snapshot.cpp", "std::fopen(", "快照落盘/装载（tmp+rename）"},
         {"src/session/src/snapshot.cpp", "std::fwrite(", "快照落盘（单写者线程）"},
         {"src/session/src/snapshot.cpp", "std::fflush(", "快照落盘（单写者线程）"},

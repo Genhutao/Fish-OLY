@@ -15,6 +15,7 @@
 #include <atomic>
 #include <memory>
 #include <chrono>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,13 +32,14 @@ struct ServerFixture {
     std::thread runner;
     std::atomic<int> served{0};
 
-    std::unique_ptr<TcpServer> make_server() {
-        return std::make_unique<TcpServer>(ioc, [this](const Request& req) -> Result<Response> {
-            served.fetch_add(1, std::memory_order_relaxed);
-            if (req.method == "boom") return Response{409, "business:conflict"};
-            if (req.payload == "fail") return unexpected(err("rpc:handler", "handler broke"));
-            return Response{200, "ack:" + req.payload};
-        });
+    std::unique_ptr<TcpServer> make_server(TcpOptions opt = {}) {
+        return std::make_unique<TcpServer>(
+            ioc, [this](const Request& req) -> Result<Response> {
+                served.fetch_add(1, std::memory_order_relaxed);
+                if (req.method == "boom") return Response{409, "business:conflict"};
+                if (req.payload == "fail") return unexpected(err("rpc:handler", "handler broke"));
+                return Response{200, "ack:" + req.payload};
+            }, std::move(opt));
     }
 
     void start() {
@@ -158,6 +160,12 @@ TEST_CASE("TCP 传输：并发往返不串帧", "[rpc][tcp]") {
     CHECK(f.served.load() == kThreads * kCalls);
     CHECK(t.calls() == static_cast<std::uint64_t>(kThreads * kCalls));
     CHECK(t.failures() == 0);
+    // 池纪律：4 槽定容，连接数绝不随 80 次调用增长；其余往返都走复用。
+    const auto st = t.stats();
+    CHECK(st.connections_created >= 1);
+    CHECK(st.connections_created <= kThreads);
+    CHECK(st.reuses + st.connections_created == kThreads * kCalls);
+    CHECK(st.stale_drops == 0);
 
     srv->stop();
     f.stop();
@@ -197,4 +205,114 @@ TEST_CASE("TCP 传输：坏帧（超界长度）被拒绝且服务继续可用",
 
     srv->stop();
     f.stop();
+}
+
+
+TEST_CASE("TCP 连接复用：同一节点多次往返只建一次连接", "[rpc][tcp][pool]") {
+    ServerFixture f;
+    auto srv = f.make_server();
+    const auto port = srv->listen("127.0.0.1", 0);
+    REQUIRE(port.has_value());
+    f.start();
+
+    TcpOptions opt = fast_timeouts();
+    opt.max_connections_per_node = 2;
+    TcpTransport t(opt);
+    t.attach_node("n", "127.0.0.1", *port);
+    for (int i = 0; i < 6; ++i) {
+        const auto r = t.call("n", Request{"m", std::to_string(i)});
+        REQUIRE(r.has_value());
+        CHECK(r->payload == "ack:" + std::to_string(i));
+    }
+    const auto st = t.stats();
+    CHECK(st.calls == 6);
+    CHECK(st.connections_created == 1);   // 顺序调用永远落在第 0 槽
+    CHECK(st.reuses == 5);
+    CHECK(st.failures == 0);
+    CHECK(st.pool_busy == 0);
+
+    srv->stop();
+    f.stop();
+}
+
+TEST_CASE("TCP 连接复用：服务端轮换连接后，陈旧连接失败一次、下次自动重连",
+          "[rpc][tcp][pool]") {
+    ServerFixture f;
+    TcpOptions so = fast_timeouts();
+    so.max_requests_per_connection = 1;   // 每次回执后关闭：制造陈旧连接
+    auto srv = f.make_server(so);
+    const auto port = srv->listen("127.0.0.1", 0);
+    REQUIRE(port.has_value());
+    f.start();
+
+    TcpTransport t(fast_timeouts());
+    t.attach_node("n", "127.0.0.1", *port);
+    const auto first = t.call("n", Request{"m", "1"});
+    REQUIRE(first.has_value());
+
+    // 第 2 次：写可能成功（内核缓冲），但读撞 EOF → 传输错误；**不自动重放业务**。
+    const auto stale = t.call("n", Request{"m", "2"});
+    CHECK_FALSE(stale.has_value());
+    CHECK(stale.error().code == "rpc:node-down");
+    CHECK(t.stats().stale_drops == 1);
+
+    // 第 3 次：槽已标断开 → 重新建连，业务继续（没有半途静默重试）。
+    const auto third = t.call("n", Request{"m", "3"});
+    REQUIRE(third.has_value());
+    CHECK(third->payload == "ack:3");
+    const auto st = t.stats();
+    CHECK(st.connections_created == 2);
+    CHECK(st.reuses == 0);       // 唯一一次复用尝试失败，不计成功复用
+    CHECK(st.failures == 1);
+
+    srv->stop();
+    f.stop();
+}
+
+TEST_CASE("TCP 连接池满：装配期定容，拿不到槽立即报 pool-busy（不自起线程/不排队增长）",
+          "[rpc][tcp][pool]") {
+    boost::asio::io_context ioc;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto got = entered.get_future();
+    auto go = release.get_future();
+    std::atomic<bool> once{false};
+    TcpServer srv(ioc, [&](const Request& req) -> Result<Response> {
+        if (!once.exchange(true)) {
+            entered.set_value();
+            go.wait();   // 占住服务端 io 线程 → 客户端 call 卡在读回执
+        }
+        return Response{200, "ack:" + req.payload};
+    });
+    const auto port = srv.listen("127.0.0.1", 0);
+    REQUIRE(port.has_value());
+    boost::asio::executor_work_guard work(boost::asio::make_work_guard(ioc));
+    std::thread runner([&] { ioc.run(); });
+
+    TcpOptions opt = fast_timeouts();
+    opt.max_connections_per_node = 1;
+    opt.connection_wait_ms = 30;
+    TcpTransport t(opt);
+    t.attach_node("n", "127.0.0.1", *port);
+
+    std::promise<void> done;
+    auto finished = done.get_future();
+    std::thread first([&] {
+        (void)t.call("n", Request{"slow", "x"});
+        done.set_value();
+    });
+    REQUIRE(got.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
+    const auto busy = t.call("n", Request{"m", "y"});
+    CHECK_FALSE(busy.has_value());
+    CHECK(busy.error().code == "rpc:pool-busy");
+    CHECK(t.stats().pool_busy == 1);
+
+    release.set_value();
+    REQUIRE(finished.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    first.join();
+    srv.stop();
+    work.reset();
+    ioc.stop();
+    runner.join();
 }

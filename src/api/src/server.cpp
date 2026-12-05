@@ -1179,6 +1179,28 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/rpc/status —— 传输观测（平台 Owner）：calls/failures 是传输层计数，
+    // connections_created / reuses 则把"连接复用"变成可证伪事实（否则只有成功数，
+    // 分不清是一次连接多次往返还是每次新建）。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "rpc" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "rpc status is owner-only");
+        bj::object out;
+        const auto st = impl.owner->rpc_stats();
+        out["enabled"] = st.has_value();
+        out["pool_size"] = static_cast<uint64_t>(impl.owner->rpc_pool_size());
+        if (st.has_value()) {
+            out["calls"] = st->calls;
+            out["failures"] = st->failures;
+            out["connections_created"] = st->connections_created;
+            out["reuses"] = st->reuses;
+            out["pool_busy"] = st->pool_busy;
+            out["stale_drops"] = st->stale_drops;
+        }
+        return json_res(200, std::move(out));
+    }
+
     // POST /v1/replica/sync —— 手动追平一轮（运维）：与复制线**同一条 pass**，
     // 不另写一套"同步逻辑"（两套实现必然漂移，且只有一套会被测到）。
     if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "replica" &&
@@ -3446,7 +3468,13 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                                                    : cfg.replica_root;
         s->replica_receiver_ = std::make_unique<replica::Receiver>(root);
         if (!cfg.replica_peer_node.empty()) {
-            s->replica_transport_ = std::make_unique<rpc::TcpTransport>();
+            rpc::TcpOptions ropt;
+            ropt.connect_timeout_ms = cfg.rpc_connect_timeout_ms;
+            ropt.io_timeout_ms = cfg.rpc_io_timeout_ms;
+            ropt.connection_wait_ms = cfg.rpc_connection_wait_ms;
+            ropt.max_connections_per_node =
+                std::max<std::size_t>(1, cfg.rpc_connections_per_node);
+            s->replica_transport_ = std::make_unique<rpc::TcpTransport>(ropt);
             s->replica_transport_->attach_node(cfg.replica_peer_node, cfg.replica_peer_host,
                                                cfg.replica_peer_port);
             s->replica_shipper_ = std::make_unique<RpcShipperImpl>(*s->replica_transport_,
@@ -3619,6 +3647,11 @@ std::string Server::tier_last_error() const {
 
 std::filesystem::path Server::tier_path() const {
     return tier_sink_ != nullptr ? tier_sink_->path() : std::filesystem::path{};
+}
+
+std::optional<rpc::TcpStats> Server::rpc_stats() const noexcept {
+    if (replica_transport_ == nullptr) return std::nullopt;
+    return replica_transport_->stats();
 }
 
 std::size_t Server::run_replica_once() {

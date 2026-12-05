@@ -43,7 +43,8 @@ constexpr Module kModules[] = {
     {"rpc", Status::Wired,
      "跨节点通道：Local/Loop/TCP 三种 Transport 共用同一 Handler/Channel；TCP 有并发/"
      "大载荷/坏帧测试。生产接线 = 复制数据面（OLY_REPLICA_PEER/LISTEN 存在时 TcpTransport/"
-     "TcpServer 上线）；未配置复制的单节点部署零往返"},
+     "TcpServer 上线）；每节点连接槽装配期定容 + 陈旧重连 + rpc status 观测；"
+     "未配置复制的单节点部署零往返"},
     {"replica", Status::Wired,
      "主备复制：发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标）；收包侧验证"
      "而不重封链（append_replicated）；GET /v1/replica/status + POST /v1/replica/sync；"

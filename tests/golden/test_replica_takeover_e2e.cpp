@@ -220,6 +220,15 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
         durable_before = row->source;
         CHECK(p.replica_last_error().empty());
 
+        // 连接复用必须可量化：多轮追平只建 1 条连接，其余都是 reuses。
+        const auto net = p.rpc_stats();
+        REQUIRE(net.has_value());
+        CHECK(net->calls >= 2);
+        CHECK(net->connections_created == 1);
+        CHECK(net->reuses == net->calls - 1);
+        CHECK(net->failures == 0);
+        CHECK(net->pool_busy == 0);
+
         // 备份侧：收到的流与持久游标（"我收到了什么"必须可查）
         const auto received = (*backup)->replica_received();
         REQUIRE(received.size() == 1);
@@ -234,10 +243,20 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
         CHECK(status.body().find(sess_key) != std::string::npos);
         CHECK(status.body().find("\"lag\":0") != std::string::npos);
 
+        const auto net_status = http_call(*port, http::verb::get, "/v1/rpc/status", {},
+                                          {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(net_status.result_int() == 200);
+        CHECK(net_status.body().find("\"enabled\":true") != std::string::npos);
+        CHECK(net_status.body().find("\"connections_created\":1") != std::string::npos);
+        CHECK(net_status.body().find("\"reuses\":") != std::string::npos);
+
         p.auth().register_token("tok-persona", persona);
         const auto denied = http_call(*port, http::verb::get, "/v1/replica/status", {},
                                       {{"Authorization", "Bearer tok-persona"}});
         CHECK(denied.result_int() == 403);
+        const auto net_denied = http_call(*port, http::verb::get, "/v1/rpc/status", {},
+                                          {{"Authorization", "Bearer tok-persona"}});
+        CHECK(net_denied.result_int() == 403);
 
         // 手动追平口与复制线同一条 pass（owner + admin scope）
         const auto sync = http_call(*port, http::verb::post, "/v1/replica/sync", "{}",

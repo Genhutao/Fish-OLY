@@ -19,6 +19,7 @@
 #include "oly/quota/quota.hpp"
 #include "oly/relation/relation.hpp"
 #include "oly/replica/replica.hpp"
+#include "oly/rpc/tcp.hpp"
 #include "oly/sandbox/sandbox.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
@@ -126,6 +127,11 @@ struct ServerConfig {
     std::filesystem::path replica_root;                   // 空 = <store_root>/../replica
     uint32_t replica_interval_ms = 1000;                  // 复制线周期（0 = 只手动追平）
     std::size_t replica_batch_rows = 512;                 // 单批记录数
+    // 复制传输连接池（装配期定容；每节点连接槽数上限，不随并发增长）。
+    std::size_t rpc_connections_per_node = 4;
+    uint32_t rpc_connect_timeout_ms = 1000;
+    uint32_t rpc_io_timeout_ms = 10000;
+    uint32_t rpc_connection_wait_ms = 100;
 
     // 技能清单（部署下发，OLY_SKILLS_FILE；空 = Skills 槽缺席）。
     // 只描述"模型能调用什么"，不伪造实现：清单里的技能必须有对应工具声明，
@@ -287,6 +293,9 @@ public:
     std::vector<replica::StreamStatus> replica_status() const;
     std::string replica_last_error() const;
     std::string replica_peer() const noexcept { return cfg_.replica_peer_node; }
+    // RPC 传输观测（空 = 未装配发送面）：连接复用是否真的发生可量化。
+    std::optional<rpc::TcpStats> rpc_stats() const noexcept;
+    std::size_t rpc_pool_size() const noexcept { return cfg_.rpc_connections_per_node; }
     // 收包侧观测：已建流 + 各自持久游标（备份节点"我收到了什么"）。
     std::vector<std::pair<std::string, std::optional<std::uint64_t>>> replica_received() const;
     std::filesystem::path replica_root() const;
