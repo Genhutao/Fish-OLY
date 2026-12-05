@@ -411,6 +411,12 @@ public:
     std::size_t submitted() const noexcept { return submitted_; }
     std::size_t overlay_count() const noexcept { return overlays_.size(); }
 
+    // 只读观测：本次 publish 实际重算的**有效条目**数。
+    // 计数对象 = 缓存未命中/失效而重新生成 bigram / tag-bigram / 指纹 /
+    // 结构形状偏移的条目；复用缓存与倒排等索引容器的确定性重建不计。
+    // 每次 publish 开头清零（统计"某次 publish"，不是累计值）；单写者，无锁。
+    std::size_t derived_recomputations() const noexcept { return derived_recomputations_; }
+
     // 重建协议（02 §5.4 / 03 §6）：归纳重跑的新候选 + 既有覆盖 → 新 Store。
     // 覆盖原册全量携带（匹配不上的保留待挂）。纯函数：不触碰 this。
     static std::unique_ptr<Store> rebuild(std::span<const LongTermEntry> candidates,
@@ -434,8 +440,48 @@ public:
     uint64_t covered_seq(SessionId session, PrincipalId persona) const;
 
 private:
+    // ── 发布期派生缓存（写端单线程；只驻 Store，不进 View，不改事件协议）──────
+    // 键 = 候选内容指纹（提交期算一次）+ 生效内容/重要度/标签/覆盖位。
+    // 这些就是发布期派生的全部输入：Edit/Merge 改文 → gram/形状重算；
+    // Pin 改重要度 → 键变即重算；标签变 → tag gram 重算；删除/并入 → 键变。
+    // last_seq / initial_importance 只影响召回期打分（现场算），不进键——
+    // touch() 不该把整条派生打回重算。缓存缺失/不一致一律退化为重算。
+    struct DerivedKey {
+        ContentId candidate_fp{};
+        std::string effective_content;
+        double effective_importance = 0.0;
+        EntryKind kind = EntryKind::Summary;
+        std::vector<std::string> tags;
+        bool deleted = false;
+        std::optional<MemoryId> merge_with;
+        friend bool operator==(const DerivedKey&, const DerivedKey&) = default;
+    };
+    struct DerivedShape {
+        // 形状文本不跨快照持有：只存相对"生效文本"的偏移，发布期在 View 自己的
+        // entries_/overlays_ 上重取 string_view（避免旧册被换下后悬垂）。
+        std::size_t subject_off = 0, subject_len = 0;
+        std::size_t predicate_off = 0, predicate_len = 0;
+        std::size_t object_off = 0, object_len = 0;
+        ObjType otype = ObjType::Literal;
+        bool parsed = false;
+    };
+    struct DerivedValue {
+        std::unordered_set<uint32_t> grams;
+        std::unordered_set<uint32_t> tag_grams;
+        ContentId fp{};                 // 必须 == DerivedKey::candidate_fp；否则判损坏重算
+        DerivedShape shape{};
+    };
+    struct DerivedKeyHash {
+        std::size_t operator()(const DerivedKey& k) const noexcept;
+    };
+
     std::vector<LongTermEntry> entries_;   // 指纹升序（稳定遍历 → 确定性召回）
     std::vector<std::pair<ContentId, Overlay>> overlays_;
+    // 与 entries_ 对齐的候选指纹：提交期算出，只为派生缓存键服务；
+    // 不是第二真相源——长度失配时 publish 全量重算兜底。
+    std::vector<ContentId> candidate_fps_;
+    std::unordered_map<DerivedKey, DerivedValue, DerivedKeyHash> derived_cache_;
+    std::size_t derived_recomputations_ = 0;   // 本次 publish 实际重算条数
     std::size_t capacity_ = 0;             // 条目数上界（0 = 不限）
     std::size_t submitted_ = 0;            // 累计提交条数（观测面；单写者，无需原子）
     std::atomic<std::shared_ptr<const View>> view_;

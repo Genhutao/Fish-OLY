@@ -27,6 +27,20 @@ const char* Z = "01ARZ3NDEKTSV4RRFFQ69G5FM9";
 
 }   // namespace
 
+TEST_CASE("fork：空根会话可从位点 0 分叉，非根继承前缀仍拒绝", "[lineage]") {
+    Lineage lin;
+    REQUIRE(lin.register_root(sid(A), sid(A)).has_value());
+    // 根没有继承段：位点 0 必须可 fork（REST 乐观 202 后 apply 不得静默失败）。
+    const auto child = lin.fork(sid(A), 0, sid(B));
+    REQUIRE(child.has_value());
+    CHECK(child->depth == 1);
+    CHECK(child->committed_seq == 0);
+    // 非根分支的继承前缀仍不可再分叉，否则会重复祖先历史。
+    const auto into_prefix = lin.fork(sid(B), 0, sid(C));
+    REQUIRE_FALSE(into_prefix.has_value());
+    CHECK(into_prefix.error().code == "lineage:fork-into-prefix");
+}
+
 TEST_CASE("fork：位点校验 + 深度上限 + 不写未来", "[lineage]") {
     Lineage lin;
     REQUIRE(lin.register_root(sid(A), sid(A)).has_value());

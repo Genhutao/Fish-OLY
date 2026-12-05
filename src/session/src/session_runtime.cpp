@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <iterator>
+#include <string_view>
 #include <utility>
 
 namespace oly::session {
@@ -1434,26 +1435,35 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             // 先把 seq 与文本**拷出来**：后面要往 messages 里追加摘要（vector 重分配），
             // 持有元素指针会在重分配后悬垂——这是压缩窗内容错乱的经典入口。
             std::vector<std::uint64_t> win;
-            std::vector<std::size_t> bounds;      // 每条消息结束处偏移（截断只用整条）
-            std::vector<std::size_t> round_ends;  // 每个**完整轮**结束处偏移（不含分隔符）
+            std::vector<std::size_t> bounds;   // 每条消息结束处偏移（原文本）
+            std::vector<std::size_t> starts;   // 每条消息开始处偏移（UTF-8 边界）
+            struct RoundSpan { std::size_t start; std::size_t end; };
+            std::vector<RoundSpan> rounds;     // 完整轮 [start,end)
             std::string text;
+            constexpr std::string_view kSep = "；";
             // 轮边界：owner 消息开启一轮，直到下一条 owner 消息之前。窗口可能从"半轮"
-            // （上文的角色消息）开始，它不属于任何完整轮——截断优先丢弃它，而不是把
+            // （上文的角色消息）开始，它不属于任何完整轮——截断时优先丢弃它，而不是把
             // 一问一答拆成两半。
             bool round_open = false;
+            std::size_t round_start = 0;
             for (const auto& m : s->messages) {
                 if (m.seq < from || m.seq > to) continue;
                 const bool is_user = (m.actor == s->owner);
                 if (is_user && round_open) {
-                    round_ends.push_back(text.size());   // 上一轮在此闭合（不含分隔符）
+                    rounds.push_back({round_start, text.size()});   // 分隔符尚未写入
                 }
+                if (!text.empty()) text += kSep;
+                const std::size_t msg_start = text.size();
+                starts.push_back(msg_start);
                 win.push_back(m.seq);
-                if (!text.empty()) text += "；";
                 text += m.text;
                 bounds.push_back(text.size());
-                if (is_user) round_open = true;
+                if (is_user) {
+                    round_start = msg_start;
+                    round_open = true;
+                }
             }
-            if (round_open) round_ends.push_back(text.size());   // 末轮闭合
+            if (round_open) rounds.push_back({round_start, text.size()});   // 末轮闭合
             if (win.empty()) return deny("compact:empty-window", "empty-window");
 
             // ① 上锁（start 落盘即事实；崩溃检测以它为准）
@@ -1469,27 +1479,43 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             // 摘要 = 窗口文本确定性折叠（不调模型：同窗同文本，重放零成本；
             // provider 记 "local-fold"，真模型摘要随 P3 批化接网关后换 provider 字段）
             //
-            // 截断按三级粒度降档（宁可少留，不劈语义单元）：
-            //   ① **完整轮**边界——不把一问一答拆成两半（连贯性）；
-            //   ② 一轮都塞不下时退到整条消息边界——至少保留一条完整消息；
-            //   ③ 首条自身就超限才退化为 UTF-8 安全字节截断。
+            // 截断按三级粒度降档，始终取**后缀**（最新内容优先，docs/03 §22.3）：
+            //   ① 从尾向头扩张后缀，保留所有能塞进上限的连续完整轮；
+            //   ② 一轮都塞不下（末轮自身超限）→ 退到最新若干完整消息；
+            //   ③ 单条消息自身超限 → UTF-8 安全字节后缀（跳续字节，落到首字节）。
             constexpr std::size_t kCompactMax = 240;
-            if (text.size() > kCompactMax) {
-                std::size_t cut = 0;
-                for (const auto b : round_ends) {
-                    if (b <= kCompactMax) cut = b;
+            const std::size_t before_bytes = text.size();
+            const std::size_t kNoCut = before_bytes;
+            std::size_t keep_start = 0;
+            if (before_bytes > kCompactMax) {
+                keep_start = kNoCut;
+                // 从尾向头扩张后缀：只要仍塞得下就继续往前吞一轮，第一次塞不下即可停
+                // （更早轮的 start 只会更小、后缀只会更长）。
+                for (auto it = rounds.rbegin(); it != rounds.rend(); ++it) {
+                    if (before_bytes - it->start > kCompactMax) break;
+                    keep_start = it->start;
                 }
-                if (cut == 0) {
-                    for (const auto b : bounds) {
-                        if (b <= kCompactMax) cut = b;
+                if (keep_start == kNoCut) {
+                    for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
+                        if (before_bytes - *it > kCompactMax) break;
+                        keep_start = *it;
                     }
                 }
-                if (cut == 0) {
-                    cut = kCompactMax;
-                    while (cut > 0 && (static_cast<std::uint8_t>(text[cut]) & 0xC0) == 0x80) --cut;
+                if (keep_start == kNoCut) {
+                    keep_start = before_bytes - kCompactMax;
+                    while (keep_start < before_bytes &&
+                           (static_cast<std::uint8_t>(text[keep_start]) & 0xC0) == 0x80) {
+                        ++keep_start;
+                    }
                 }
-                text.resize(cut);
+                text.erase(0, keep_start);
             }
+            // facts_kept = 与保留后缀有交集的窗口消息数（字节级截断也记那条消息）。
+            std::size_t facts_kept = 0;
+            for (std::size_t i = 0; i < win.size(); ++i) {
+                if (starts[i] >= keep_start || bounds[i] > keep_start) ++facts_kept;
+            }
+            const std::size_t after_bytes = text.size();
             const std::size_t tokens = estimate_tokens_heuristic(text);
 
             // ② 摘要消息（durable，进投影 = surface replace 的"新原文"）
@@ -1513,6 +1539,12 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
                 p.text("local-fold");
                 p.text("m1-1");
                 p.content(effective_.content_id.bytes);
+                // 缩水观测：追加在既有字段之后，旧读端只读前缀即可忽略尾字节。
+                p.u64(static_cast<std::uint64_t>(before_bytes));
+                p.u64(static_cast<std::uint64_t>(after_bytes));
+                p.u32(static_cast<std::uint32_t>(win.size()));   // facts_total
+                p.u32(static_cast<std::uint32_t>(facts_kept));
+                p.text("local-fold");                            // provider
                 emit_fact(events::EventKind::Fact, cmd, "board.compact.summary",
                           std::move(p).take());
             }

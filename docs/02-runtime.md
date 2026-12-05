@@ -40,7 +40,7 @@ submit 预估预留 → 响应多退少补 → 取消 / deadline 释放。配额
 
 ### 5. 熔断与降档
 
-滑窗失败率触发开断，冷却期满半开单件探测恢复；按错误分桶（auth/rate/timeout/other）决定重试与切路。配置经 `PATCH /v1/config/gateway` 热调，COW + CAS 换手；`source` 字段区分手动 PATCH 与配置派生。
+滑窗失败率触发开断，冷却期满半开单件探测恢复；按错误分桶（auth/rate/timeout/other）决定重试与切路。配置经 `PATCH /v1/config` 的 gateway 段热调，COW + CAS 换手；`source` 字段区分手动 PATCH 与配置派生。
 
 ### 6. 成本台账
 
@@ -95,9 +95,10 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
            PUT  /v1/sessions/{id}/read
 消息       POST/GET /v1/sessions/{id}/messages · GET /v1/sessions/{id}/events
            POST /v1/messages/{id}:recall
-记忆       GET/POST /v1/memories · PATCH /v1/memories/{id} · POST /v1/memories:search
+记忆       GET /v1/sessions/{id}/memory · GET /v1/sessions/{id}/memory/explain
+           POST /v1/sessions/{id}/memory/reviews
 配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
-           GET /v1/configs/envelope · GET/PATCH /v1/config · GET/PATCH /v1/config/gateway
+           GET /v1/configs/envelope · GET/PATCH /v1/config（gateway 段在同一补丁内）
 配额       GET /v1/quota · GET /v1/quotas/me · PUT /v1/quotas/me/allocations
 导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain/{event_id}
 技能       GET /v1/skills · GET /v1/tools

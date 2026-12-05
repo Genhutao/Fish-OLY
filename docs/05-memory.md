@@ -30,7 +30,7 @@
 
 ### 3. 召回
 
-三路召回：关系路（`relation` 倒排）· 记忆路（长期册）· 事实路。`View::recall` 按 scope 隐私 / 时效两轴、码点相关性闸与定点融合排序；不新增第四路，而是把第三路泛化。查询侧约束解析确定性、零外部依赖。记忆条目可经 `GET /v1/memories` 与 `POST /v1/memories:search` 读面检视。
+三路召回：关系路（`relation` 倒排）· 记忆路（长期册）· 事实路。`View::recall` 按 scope 隐私 / 时效两轴、码点相关性闸与定点融合排序；不新增第四路，而是把第三路泛化。查询侧约束解析确定性、零外部依赖。记忆条目可经 `GET /v1/sessions/{id}/memory` 检视，召回解释走 `GET /v1/sessions/{id}/memory/explain`（复用同一 `View::recall`，不另写打分）。
 
 ## 20 · 评审裁决与失效链
 

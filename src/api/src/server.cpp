@@ -84,6 +84,37 @@ std::string kind_str(const events::EventKind k) {
     return "fact";
 }
 
+std::string_view overlay_state_name(const memory::OverlayState s) noexcept {
+    switch (s) {
+        case memory::OverlayState::Deleted: return "deleted";
+        case memory::OverlayState::Merged: return "merged";
+        case memory::OverlayState::Active: return "active";
+    }
+    return "active";
+}
+
+// 召回结果只有 MemoryId；target（内容指纹）是审阅用的键，从同一份不可变 View
+// 按下标取，绝不在这里重算指纹——读面与审阅面必须指向同一个 target。
+std::optional<std::size_t> entry_index_of(const memory::View& view,
+                                          const MemoryId& id) {
+    for (std::size_t i = 0; i < view.entry_count(); ++i) {
+        if (view.entry_at(i).id == id) return i;
+    }
+    return std::nullopt;
+}
+
+// 同一分叉家族的根：候选列表要把"祖先可见/旁支不可见"做成可观测，先得
+// 圈定比较范围——只数同根家族里的旁支，不把无关会话的条目误计入。
+std::optional<SessionId> lineage_root(const lineage::Lineage& lin, const SessionId id) {
+    auto node = lin.node(id);
+    if (!node.has_value()) return std::nullopt;
+    while (node->origin.parent != node->id) {
+        node = lin.node(node->origin.parent);
+        if (!node.has_value()) return std::nullopt;
+    }
+    return node->id;
+}
+
 std::vector<std::string> split_path(const std::string_view path) {
     std::vector<std::string> seg;
     std::size_t i = 0;
@@ -114,6 +145,48 @@ uint64_t query_num(const std::string_view query, const std::string_view key,
             if (res.ec == std::errc()) return v;
             return fallback;
         }
+    }
+    return fallback;
+}
+
+// query 文本值（explain 的 query 可能含中文/%xx）：仅做 x-www-form-urlencoded
+// 的最小解码。没这项，读面会把 "%E6%A1%82" 原样交给召回，永远零命中。
+std::string query_string(const std::string_view query, const std::string_view key,
+                         std::string fallback = {}) {
+    const std::string needle = std::string{key} + "=";
+    std::size_t pos = 0;
+    while ((pos = query.find(needle, pos)) != std::string_view::npos) {
+        const bool clean_head = pos == 0 || query[pos - 1] == '&';
+        const std::size_t begin = pos + needle.size();
+        if (!clean_head) {
+            pos = begin;
+            continue;
+        }
+        const auto end = query.find('&', begin);
+        const auto raw = query.substr(begin, end == std::string_view::npos
+                                                ? std::string_view::npos
+                                                : end - begin);
+        std::string out;
+        out.reserve(raw.size());
+        const auto hex = [](const char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '%' && i + 2 < raw.size()) {
+                const int hi = hex(raw[i + 1]);
+                const int lo = hex(raw[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(raw[i] == '+' ? ' ' : raw[i]);
+        }
+        return out;
     }
     return fallback;
 }
@@ -1283,6 +1356,96 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── GET /v1/sessions/{sid}/memory/explain —— 召回解释读面（P1）────────
+    // docs/02-runtime.md 与 docs/05-memory.md 都承诺可检视召回，但此前只有
+    // 候选列表 / 命令解释，没有"这条为什么被召回"。这里**只装配入参并投影结果**：
+    // persona/members/query/at_seq/limit 与 proposer 完全按 DeliberationDriver::
+    // run_recall 的形态交给 View::recall，不在 API 层重写打分或过滤。
+    // at_seq 缺省 = 当前（~0ull）；limit 缺省 10，上限 200；truncated 只说明
+    // 召回窗口是否触顶，不把"谱系过滤掉"误报成"没触顶"。
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[1] == "sessions" &&
+        seg[3] == "memory" && seg[4] == "explain") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto snap = impl.identity().snapshot();
+        const auto* acc = snap->session(*sid);
+        {
+            const auto d = acc != nullptr
+                               ? domain::check(*snap, *acc, domain::Action::ReadSession, *actor)
+                               : domain::check(impl.owner->registry(), domain::Action::ReadSession,
+                                               *sid, *actor);
+            if (!d.allow) return err_res(403, "forbidden", d.reason);
+        }
+        const std::string query_text = query_string(query, "query");
+        if (query_text.empty())
+            return err_res(400, "validation_failed", "query required");
+        std::size_t limit = static_cast<std::size_t>(query_num(query, "limit", 10));
+        limit = limit == 0 ? 10 : std::min<std::size_t>(limit, 200);
+        const uint64_t at_seq = query_num(query, "at_seq", ~0ull);
+
+        // persona 与 members 与会话 loop 的 RecallInputs 同源：优先身份快照里的
+        // 会话成员，persona 取第一个角色成员（可用 ?persona= 显式指定）。
+        std::vector<domain::PrincipalId> members;
+        std::optional<domain::PrincipalId> persona = parse_pid(query_string(query, "persona"));
+        const auto collect_members = [&](const auto& ms) {
+            for (const auto& m : ms) {
+                members.push_back(m.principal);
+                if (!persona.has_value() && snap->persona(m.principal) != nullptr)
+                    persona = m.principal;
+            }
+        };
+        if (acc != nullptr) collect_members(acc->members);
+        else if (const auto* reg_sess = impl.owner->registry().session(*sid);
+                 reg_sess != nullptr) {
+            collect_members(reg_sess->members);
+        }
+        if (members.empty()) return err_res(404, "not_found", "session not found");
+        if (!persona.has_value()) persona = members.front();
+
+        std::vector<memory::Recalled> hits;
+        const auto view = impl.owner->memory().view();
+        if (view != nullptr) {
+            // 与 DeliberationDriver::run_recall 完全相同的 proposer 装配：
+            // relation 快照非空才把 proposer 传进去，否则传 nullptr（零开销路径）。
+            // shared_ptr 与 std::function 都在本次 call 期间存活（proposer 捕获 this）。
+            const auto rel = impl.owner->relation();
+            std::optional<memory::View::CandidateProposer> proposer;
+            if (rel != nullptr) proposer.emplace(rel->proposer());
+            view->recall(*persona, members, query_text, at_seq, limit, hits,
+                         proposer.has_value() ? &*proposer : nullptr);
+        }
+        const bool truncated = hits.size() >= limit;
+
+        // 谱系硬过滤与候选列表同一谓词：viewer 的祖先链 ∪ 自身可见，旁支不可见。
+        const auto lin = impl.identity().lineage_snapshot();
+        const bool lineage_on = lin != nullptr && lin->size() > 0;
+        bj::array items;
+        for (const auto& h : hits) {
+            if (lineage_on && !lin->memory_visible(*sid, h.session)) continue;
+            bj::object row;
+            const auto idx = view != nullptr ? entry_index_of(*view, h.id) : std::nullopt;
+            row["target"] = idx.has_value() ? view->fingerprint_at(*idx).str() : std::string{};
+            row["id"] = id_str(h.id.bytes());
+            row["content"] = std::string{h.content};   // 覆盖后生效值
+            row["observed_seq"] = h.observed_seq;
+            row["state"] = std::string{idx.has_value()
+                                           ? overlay_state_name(view->state_at(*idx))
+                                           : std::string_view{"active"}};
+            row["active"] = idx.has_value() ? view->active_at(*idx) : false;
+            row["reviewed"] = h.reviewed;
+            row["source_seqs"] = bj::array{};
+            auto& seqs = row["source_seqs"].as_array();
+            for (const auto s : h.source_seqs) seqs.push_back(s);
+            items.push_back(std::move(row));
+        }
+        bj::object out{{"query", query_text},
+                       {"at_seq", at_seq},
+                       {"count", items.size()},
+                       {"truncated", truncated},
+                       {"items", std::move(items)}};
+        return json_res(200, std::move(out));
+    }
+
     // ── GET /v1/sessions/{sid}/memory —— 候选列表（审阅面的读半边）────────
     // 审阅要 target（内容指纹），而指纹是发布期内部量；没有这个读面，人工修正
     // 就无法落地（只能靠服务端日志猜）。只返回**当前有效**条目（被取代的属
@@ -1313,6 +1476,14 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         }
         std::size_t limit = static_cast<std::size_t>(query_num(query, "limit", 50));
         limit = limit == 0 ? 50 : std::min<std::size_t>(limit, 200);
+        // D2 谱系硬过滤（只读）：祖先链（含自身）可见，旁支不可见。
+        // 空谱系（引导期未登记任何会话）维持原样只看本会话——那是"还没有谱系"，
+        // 不是"所有会话都不可见"。有谱系时读面扩到祖先链：同根家族的旁支条目
+        // 被 memory_visible 剔除并计数；别家谱系/未登记来源仍不进入本读面。
+        const auto lin = impl.identity().lineage_snapshot();
+        const bool lineage_on = lin != nullptr && lin->size() > 0;
+        const auto root = lineage_on ? lineage_root(*lin, *sid) : std::nullopt;
+        std::size_t lineage_filtered = 0;
         const auto view = impl.owner->memory().view();
         bj::array items;
         std::size_t taken = 0;
@@ -1320,9 +1491,19 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             for (std::size_t i = 0; i < view->entry_count() && taken < limit; ++i) {
                 if (!view->active_at(i)) continue;
                 const auto& e = view->entry_at(i);
-                if (!(e.session == *sid)) continue;
                 if (persona.has_value() && !(e.persona == *persona)) continue;
+                if (lineage_on && root.has_value()) {
+                    const auto e_root = lineage_root(*lin, e.session);
+                    if (!e_root.has_value() || !(*e_root == *root)) continue;
+                    if (!lin->memory_visible(*sid, e.session)) {
+                        ++lineage_filtered;
+                        continue;
+                    }
+                } else if (!(e.session == *sid)) {
+                    continue;
+                }
                 bj::object row;
+                row["session"] = e.session.str();
                 row["target"] = view->fingerprint_at(i).str();
                 row["id"] = id_str(e.id.bytes());
                 // 生效值（候选 × 覆盖）：审阅改了文本/重要度，读面就要看见改后的，
@@ -1346,7 +1527,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 ++taken;
             }
         }
-        bj::object out{{"items", std::move(items)}, {"count", taken}};
+        bj::object out{{"items", std::move(items)},
+                       {"count", taken},
+                       {"lineage_filtered", lineage_filtered}};
         return json_res(200, std::move(out));
     }
 

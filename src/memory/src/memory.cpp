@@ -244,6 +244,23 @@ Cgrams tag_grams_of(const std::vector<std::string>& tags) {
 
 }   // namespace
 
+// 派生缓存键哈希：只用于进程内 unordered_map 分桶，不持久化、不参与任何
+// 指纹/名次裁决（View 的排序仍走 ContentId 全序），故不影响重放确定性。
+std::size_t Store::DerivedKeyHash::operator()(const Store::DerivedKey& k) const noexcept {
+    std::size_t h = std::hash<ContentId>{}(k.candidate_fp);
+    const auto mix = [&h](const std::size_t x) noexcept {
+        h ^= x + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    mix(std::hash<std::string>{}(k.effective_content));
+    mix(std::hash<double>{}(k.effective_importance));
+    mix(std::hash<uint8_t>{}(static_cast<uint8_t>(k.kind)));
+    mix(k.tags.size());
+    for (const auto& t : k.tags) mix(std::hash<std::string>{}(t));
+    mix(std::hash<bool>{}(k.deleted));
+    mix(k.merge_with.has_value() ? std::hash<MemoryId>{}(*k.merge_with) : 0u);
+    return h;
+}
+
 ContentId fingerprint(const LongTermEntry& e) {
     // 规范字节（03 §6：sources + content）＝ 会话 ULID ‖ 溯源数 u32 ‖ 各溯源 seq u64 ‖ 内容
     codec::Encoder enc;
@@ -255,19 +272,27 @@ ContentId fingerprint(const LongTermEntry& e) {
 }
 
 std::size_t Store::submit_candidates(const std::span<const LongTermEntry> batch) {
+    // 派生缓存索引失配（只可能是实现缺陷/损坏）→ 重算兜底，绝不带着错位键运行。
+    if (candidate_fps_.size() != entries_.size()) {
+        candidate_fps_.clear();
+        candidate_fps_.reserve(entries_.size());
+        for (const auto& e : entries_) candidate_fps_.push_back(fingerprint(e));
+    }
     std::size_t added = 0;
     submitted_ += batch.size();
     for (const auto& e : batch) {
         const auto fp = fingerprint(e);
         // 幂等：同指纹候选只记一次（归纳重跑 / 批重投递不产生重复册目）
         const auto it = std::lower_bound(entries_.begin(), entries_.end(), fp, entry_before_fp());
-        if (it != entries_.end() && fingerprint(*it) == fp) continue;
+        const auto pos = static_cast<std::size_t>(it - entries_.begin());
+        if (it != entries_.end() && candidate_fps_[pos] == fp) continue;
         LongTermEntry copy = e;
         // 内容寻址 id = 指纹前 16 字节（02 §1 二元结构：实体 id 即内容寻址）
         Ulid::Bytes idb{};
         std::copy_n(fp.bytes.begin(), 16, idb.begin());
         copy.id = MemoryId::from_bytes(idb);
         entries_.insert(it, std::move(copy));
+        candidate_fps_.insert(candidate_fps_.begin() + static_cast<std::ptrdiff_t>(pos), fp);
         ++added;
     }
     OLY_LOG_DEBUG(memory, "mem submit n={} added={} total={}", batch.size(), added,
@@ -334,6 +359,11 @@ std::size_t Store::rewind(const uint64_t at_seq) {
 
 std::size_t Store::collect(const std::size_t max_entries) {
     if (max_entries == 0 || entries_.size() <= max_entries) return 0;
+    if (candidate_fps_.size() != entries_.size()) {
+        candidate_fps_.clear();
+        candidate_fps_.reserve(entries_.size());
+        for (const auto& e : entries_) candidate_fps_.push_back(fingerprint(e));
+    }
 
     std::map<MemoryId, std::size_t> id_index;
     std::map<MemoryId, MemoryId> succ;
@@ -376,14 +406,22 @@ std::size_t Store::collect(const std::size_t max_entries) {
 
     std::vector<LongTermEntry> kept;
     kept.reserve(entries_.size() - removed);
+    std::vector<ContentId> kept_fps;
+    kept_fps.reserve(entries_.size() - removed);
     for (std::size_t i = 0; i < entries_.size(); ++i) {
-        if (drop[i] == 0) kept.push_back(std::move(entries_[i]));
+        if (drop[i] == 0) {
+            kept.push_back(std::move(entries_[i]));
+            kept_fps.push_back(candidate_fps_[i]);
+        }
     }
     entries_ = std::move(kept);
+    candidate_fps_ = std::move(kept_fps);
     return removed;
 }
 
 void Store::publish() {
+    derived_recomputations_ = 0;   // 统计"本次 publish"，不是累计值
+
     // 容量治理：超上界先丢最旧的**失效**条（活跃条不动），丢到 3/4 容量留滞回，
     // 避免每追加一条就整册重排一次。
     if (capacity_ != 0 && entries_.size() > capacity_) {
@@ -392,6 +430,12 @@ void Store::publish() {
             OLY_LOG_DEBUG(memory, "mem collect dropped={} total={} cap={}", cut,
                           entries_.size(), capacity_);
         }
+    }
+    // 派生索引与册失配（实现缺陷/损坏）→ 全量重算兜底，不带错位键运行。
+    if (candidate_fps_.size() != entries_.size()) {
+        candidate_fps_.clear();
+        candidate_fps_.reserve(entries_.size());
+        for (const auto& e : entries_) candidate_fps_.push_back(fingerprint(e));
     }
 
     // 整册重制 → 原子换手：写端低频（归纳批 / 人工审阅），读端无锁（召回每拍每角色）
@@ -417,16 +461,93 @@ void Store::publish() {
         if (!alive[i]) v->dormant_.push_back(static_cast<uint32_t>(i));
     }
 
-    // E2.6：候选内容的码点二元组在此一次算好（与 entries_ 下标对齐）。
-    // 失效条目留空：publish 不为它们付 SHA-256/bigram 成本，recall 时间旅行时现算。
+    // E2.6：码点二元组 / 标签二元组 / 指纹 / 结构形状只在**缓存未命中**时重算。
+    // 键 = 候选内容指纹 + 生效文本/重要度/标签/覆盖位；命中即复用，代价只剩
+    // 把派生集合拷进本 View（索引容器仍按指纹序逐条装配 → N2 逐位一致）。
+    // 失效条目留空：publish 不为它们付派生成本，recall 时间旅行时现算。
     v->grams_.resize(entries_.size());
     v->tag_grams_.resize(entries_.size());
     v->fps_.resize(entries_.size());
+    v->shapes_.assign(entries_.size(), FactShape{});
+
+    // 形状只缓存"相对生效文本的偏移"：string_view 必须指向 View 自己的存储，
+    // 绝不能把上一册的 entries_/overlays_ 指针带进新快照（悬垂）。
+    auto shape_offsets = [](const std::string_view text) {
+        DerivedShape s{};
+        const FactShape sh = parse_fact_shape(text);
+        if (!sh.parsed) return s;
+        s.subject_off = static_cast<std::size_t>(sh.subject.data() - text.data());
+        s.subject_len = sh.subject.size();
+        s.predicate_off = static_cast<std::size_t>(sh.predicate.data() - text.data());
+        s.predicate_len = sh.predicate.size();
+        s.object_off = static_cast<std::size_t>(sh.object.data() - text.data());
+        s.object_len = sh.object.size();
+        s.otype = sh.otype;
+        s.parsed = true;
+        return s;
+    };
+    auto materialize_shape = [](const DerivedShape& s, const std::string_view text) {
+        FactShape out;
+        if (!s.parsed) return out;
+        out.subject = text.substr(s.subject_off, s.subject_len);
+        out.predicate = text.substr(s.predicate_off, s.predicate_len);
+        out.object = text.substr(s.object_off, s.object_len);
+        out.otype = s.otype;
+        out.parsed = true;
+        return out;
+    };
+    auto offsets_valid = [](const DerivedShape& s, const std::string_view text) {
+        if (!s.parsed) return true;
+        const auto n = text.size();
+        const auto fits = [n](const std::size_t off, const std::size_t len) {
+            return off <= n && len <= n - off;
+        };
+        return fits(s.subject_off, s.subject_len) &&
+               fits(s.predicate_off, s.predicate_len) &&
+               fits(s.object_off, s.object_len);
+    };
+
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         if (!alive[i]) continue;
-        v->grams_[i] = cgrams_of(entries_[i].content);
-        v->tag_grams_[i] = tag_grams_of(entries_[i].tags);
-        v->fps_[i] = fingerprint(entries_[i]);
+        const auto& cand_fp = candidate_fps_[i];
+        // 生效文本从 View 自己的副本取：缓存命中时形状偏移可直接落到这份存储上。
+        std::string_view text = v->entries_[i].content;
+        double eff_importance = v->entries_[i].importance;
+        bool deleted = false;
+        std::optional<MemoryId> merge;
+        const auto ovit = std::lower_bound(v->overlays_.begin(), v->overlays_.end(),
+                                           cand_fp, overlay_before_fp());
+        if (ovit != v->overlays_.end() && ovit->first == cand_fp) {
+            const auto& ov = ovit->second;
+            deleted = ov.deleted;
+            merge = ov.merge_with;
+            if (ov.content.has_value()) text = *ov.content;
+            if (ov.importance.has_value()) eff_importance = *ov.importance;
+        }
+
+        DerivedKey key{cand_fp, std::string(text), eff_importance, v->entries_[i].kind,
+                       v->entries_[i].tags, deleted, merge};
+        const auto found = derived_cache_.find(key);
+        const DerivedValue* derived = nullptr;
+        if (found != derived_cache_.end() && found->second.fp == cand_fp &&
+            offsets_valid(found->second.shape, text)) {
+            derived = &found->second;
+        } else {
+            // 缺失 / 指纹不符 / 偏移越界 = 缓存损坏 → 重算并覆盖（唯一恢复路径）。
+            DerivedValue fresh;
+            fresh.fp = cand_fp;                  // 不再对条目重跑 SHA-256
+            fresh.grams = cgrams_of(text);
+            fresh.tag_grams = tag_grams_of(v->entries_[i].tags);
+            fresh.shape = shape_offsets(text);
+            auto& slot = derived_cache_[key];    // key 已构造；operator[] 复制一份
+            slot = std::move(fresh);
+            derived = &slot;
+            ++derived_recomputations_;
+        }
+        v->grams_[i] = derived->grams;
+        v->tag_grams_[i] = derived->tag_grams;
+        v->fps_[i] = derived->fp;
+        v->shapes_[i] = materialize_shape(derived->shape, text);
     }
 
     // ── 发布期倒排（读侧热点根因）────────────────────────────────────
@@ -465,20 +586,14 @@ void Store::publish() {
 
     // ── B1 结构层：结构 = 语法，只从**生效文本**派生 ────────────────────
     // 公理 A1/A2：不写回条目、不进指纹、不新增事件；索引纯派生，删库重建逐位一致。
-    // 只收 alive 条（与 grams_ 同纪律）。输入取"覆盖后生效文本"——编辑改写了什么，
-    // 结构就描述什么，否则会出现"结构还在描述被改掉的旧事实"（V4/V10）。
-    v->shapes_.assign(entries_.size(), FactShape{});
+    // 只收 alive 条（与 grams_ 同纪律）。形状已在上方按缓存键装配好（同一份派生），
+    // 这里只按指纹序建 by_sp_/by_entity_ —— 不重解析、不另算一份。
     v->by_sp_.clear();
     v->by_entity_.clear();
     v->structured_ = 0;
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         if (!alive[i]) continue;
-        std::string_view text = entries_[i].content;
-        if (const auto* ov = v->overlay_for(i); ov != nullptr && ov->content.has_value()) {
-            text = *ov->content;
-        }
-        const auto sh = parse_fact_shape(text);
-        v->shapes_[i] = sh;
+        const auto sh = v->shapes_[i];
         if (!sh.parsed) continue;
         ++v->structured_;
         const auto idx = static_cast<uint32_t>(i);
@@ -491,8 +606,8 @@ void Store::publish() {
 
     const auto edges = v->succ_.size();
     view_.store(std::move(v), std::memory_order_release);
-    OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={} supersede_edges={}",
-                  entries_.size(), overlays_.size(), edges);
+    OLY_LOG_DEBUG(memory, "mem publish entries={} overlays={} supersede_edges={} recomputed={}",
+                  entries_.size(), overlays_.size(), edges, derived_recomputations_);
 }
 
 std::vector<std::pair<ContentId, LongTermEntry>> Store::export_entries() const {
@@ -506,10 +621,17 @@ void Store::adopt(std::vector<std::pair<ContentId, LongTermEntry>> items) {
     // 按指纹升序插入 + 同指纹去重：与 submit_candidates 的不变量逐条一致
     // （entries_ 恒按指纹升序 → 遍历顺序确定 → 召回名次与重建路径一致）。
     // 不重算指纹：落盘时写的就是 fingerprint()，文件本身带 body 哈希保完整性。
+    if (candidate_fps_.size() != entries_.size()) {
+        candidate_fps_.clear();
+        candidate_fps_.reserve(entries_.size());
+        for (const auto& e : entries_) candidate_fps_.push_back(fingerprint(e));
+    }
     for (auto& [fp, e] : items) {
         const auto it = std::lower_bound(entries_.begin(), entries_.end(), fp, entry_before_fp());
-        if (it != entries_.end() && fingerprint(*it) == fp) continue;
+        const auto pos = static_cast<std::size_t>(it - entries_.begin());
+        if (it != entries_.end() && candidate_fps_[pos] == fp) continue;
         entries_.insert(it, std::move(e));
+        candidate_fps_.insert(candidate_fps_.begin() + static_cast<std::ptrdiff_t>(pos), fp);
     }
     publish();
     OLY_LOG_DEBUG(memory, "mem adopt entries={} overlays={}", entries_.size(), overlays_.size());

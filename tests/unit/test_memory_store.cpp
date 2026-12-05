@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,27 @@ memory::LongTermEntry cand(const std::string& content, const uint64_t seq0,
     e.source_seqs = {seq0, seq0 + 1, seq0 + 2};
     e.valid = memory::TimeRange{seq0, ~0ull};
     return e;
+}
+
+// 逐位比较召回投影（含 explain/衰减字段）——用于证明缓存复用没改任何读面值。
+bool same_recalled(const std::vector<memory::Recalled>& a,
+                   const std::vector<memory::Recalled>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!(a[i].id == b[i].id) || !(a[i].owner == b[i].owner) ||
+            !(a[i].persona == b[i].persona) || !(a[i].session == b[i].session) ||
+            a[i].source_seqs != b[i].source_seqs || a[i].card_version != b[i].card_version ||
+            a[i].kind != b[i].kind || a[i].content != b[i].content ||
+            a[i].importance != b[i].importance || a[i].reviewed != b[i].reviewed ||
+            a[i].generation != b[i].generation || a[i].confidence != b[i].confidence ||
+            a[i].observed_seq != b[i].observed_seq ||
+            !(a[i].superseded_by == b[i].superseded_by) ||
+            a[i].effective_importance != b[i].effective_importance ||
+            a[i].last_seq != b[i].last_seq) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }   // namespace
@@ -304,4 +326,103 @@ TEST_CASE("记忆覆盖：Edit 与 Pin 正交叠加 / Merge 对端三态", "[uni
     // 读面三态：a=active（merge 主条），b=merged（对端）
     REQUIRE(st.view()->state_at(ia) == memory::OverlayState::Active);
     REQUIRE(st.view()->state_at(ib) == memory::OverlayState::Merged);
+}
+
+TEST_CASE("发布派生缓存：追加只重算新条 / 覆盖改文只重算该条", "[unit][memory][publish]") {
+    memory::Store st;
+    constexpr std::size_t kN = 12;
+    std::vector<memory::LongTermEntry> batch;
+    batch.reserve(kN + 1);
+    for (std::size_t i = 0; i < kN; ++i) {
+        batch.push_back(cand("锚点记录 " + std::to_string(i) + "：月下初见。", 1,
+                             0.10 + 0.01 * static_cast<double>(i)));
+    }
+    REQUIRE(st.submit_candidates(batch) == kN);
+    st.publish();
+    REQUIRE(st.derived_recomputations() == kN);       // 冷 publish：每条都算一次
+    const auto v1 = st.view();
+    REQUIRE(v1 != nullptr);
+    REQUIRE(v1->entry_count() == kN);
+
+    const PrincipalId in_room[] = {kOwner};
+    std::vector<memory::Recalled> top1;
+    v1->recall(kPersona, in_room, "锚点", 999, 5, top1);
+    REQUIRE(top1.size() == 5);
+
+    std::vector<ContentId> fps1;
+    fps1.reserve(kN);
+    for (std::size_t i = 0; i < kN; ++i) fps1.push_back(v1->fingerprint_at(i));
+
+    // 追加一条不带查询词的候选：只有它触发派生，旧条目全部命中缓存
+    const auto appended = cand("新增一条，夜色如水。", 1, 0.01);
+    const std::vector<memory::LongTermEntry> one{appended};
+    REQUIRE(st.submit_candidates(one) == 1);
+    st.publish();
+    REQUIRE(st.derived_recomputations() == 1);
+    const auto v2 = st.view();
+    REQUIRE(v2->entry_count() == kN + 1);
+
+    // 指纹序：旧条目逐位保留，新增条只插入一处（N2 确定性）
+    std::vector<ContentId> fps2;
+    fps2.reserve(kN + 1);
+    for (std::size_t i = 0; i < v2->entry_count(); ++i) fps2.push_back(v2->fingerprint_at(i));
+    const auto fp_new = memory::fingerprint(appended);
+    const auto it_new = std::find(fps2.begin(), fps2.end(), fp_new);
+    REQUIRE(it_new != fps2.end());
+    fps2.erase(it_new);
+    REQUIRE(fps2 == fps1);
+
+    // 索引计数：新增 Summary 不改变结构层/失效集
+    REQUIRE(v2->structured_count() == v1->structured_count());
+    REQUIRE(v2->entity_key_count() == v1->entity_key_count());
+    REQUIRE(v2->predicate_key_count() == v1->predicate_key_count());
+    REQUIRE(v2->dormant_count() == v1->dormant_count());
+
+    // 召回 top-N 逐位一致（含打分/指纹序/explain 字段）
+    std::vector<memory::Recalled> top2;
+    v2->recall(kPersona, in_room, "锚点", 999, 5, top2);
+    REQUIRE(same_recalled(top1, top2));
+
+    // 删库重建：全量路径与增量缓存路径逐位一致（N2）
+    std::vector<memory::LongTermEntry> all = batch;
+    all.push_back(appended);
+    const std::vector<std::pair<ContentId, memory::Review>> no_overlays;
+    const auto rebuilt = memory::Store::rebuild(all, no_overlays);
+    REQUIRE(rebuilt->view()->entry_count() == v2->entry_count());
+    for (std::size_t i = 0; i < v2->entry_count(); ++i) {
+        REQUIRE(rebuilt->view()->fingerprint_at(i) == v2->fingerprint_at(i));
+    }
+    std::vector<memory::Recalled> top_rebuilt;
+    rebuilt->view()->recall(kPersona, in_room, "锚点", 999, 5, top_rebuilt);
+    REQUIRE(same_recalled(top2, top_rebuilt));
+
+    // 覆盖改文：只有目标条键变 → 只重算 1 条，且读面生效值立刻改变
+    std::size_t target = 0;
+    for (std::size_t i = 0; i < v2->entry_count(); ++i) {
+        if (v2->fingerprint_at(i) == fps1.front()) { target = i; break; }
+    }
+    const std::string old_text(v2->effective_content_at(target));
+    const std::string edited = "修订锚点：月下再会。";
+    memory::Review r;
+    r.op = memory::ReviewOp::Edit;
+    r.by = kOwner;
+    r.content = edited;
+    REQUIRE(st.review(fps1.front(), r).has_value());
+    st.publish();
+    REQUIRE(st.derived_recomputations() == 1);
+    const auto v3 = st.view();
+    REQUIRE(v3->effective_content_at(target) == edited);
+    REQUIRE(v3->effective_content_at(target) != old_text);
+
+    std::vector<memory::Recalled> hits_new;
+    v3->recall(kPersona, in_room, "再会", 999, 5, hits_new);
+    REQUIRE(hits_new.size() == 1);
+    REQUIRE(hits_new[0].id == v2->entry_at(target).id);
+    REQUIRE(hits_new[0].content == edited);
+    // 旧词不再命中该条：grams 确实随生效文本重算，不是沿用旧派生
+    std::vector<memory::Recalled> hits_old;
+    v3->recall(kPersona, in_room, "初见", 999, 5, hits_old);
+    REQUIRE(std::none_of(hits_old.begin(), hits_old.end(), [&](const auto& h) {
+        return h.id == v2->entry_at(target).id;
+    }));
 }

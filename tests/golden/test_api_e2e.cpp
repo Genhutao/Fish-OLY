@@ -1245,3 +1245,186 @@ TEST_CASE("API e2e：命令解释读面（C2）——鉴权/参数/未命中三�
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("API e2e：记忆召回解释读面 + 谱系硬过滤（P1）", "[golden][api][memory][readface]") {
+    // docs/02-runtime.md 承诺了召回解释读面；这里用真实 Beast 客户端证伪：
+    // ① explain 的每项必须由 View::recall 产出且字段齐全；
+    // ② memory 列表把同根旁支剔除并让 lineage_filtered 增加。
+    // 反向验证：删掉服务端 lineage 过滤，② 的 count/filtered/sibling 断言必红。
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-readface-" + UlidFactory{}.next().str());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.session_loops = 1;
+    cfg.tick_period_ms = 50;
+    cfg.platform_owner = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    auto srv = oly::api::Server::create(cfg);
+    REQUIRE(srv.has_value());
+    auto& s = **srv;
+
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal a;
+        a.id = persona;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(s.registry().add_principal(a).has_value());
+        REQUIRE(s.registry()
+                    .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
+                    .has_value());
+        s.identity_shard().publish_now();
+    }
+    s.bootstrap_host();
+    s.auth().register_token("tok-root", root);
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+    const auto hdr = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer tok-root"}};
+
+    // 会话必须经身份分片创建，才会登记进 lineage_snapshot（D2）。
+    auto create_session = [&](const std::string& canon) -> SessionId {
+        const std::string body =
+            R"({"canon":")" + canon + R"(","members":[)" +
+            R"({"principal_id":")" + root.str() + R"(","role":"owner"},)" +
+            R"({"principal_id":")" + persona.str() + R"(","role":"member"}]})";
+        const auto res = http_call(*port, http::verb::post, "/v1/sessions", body, hdr);
+        REQUIRE(res.result_int() == 202);
+        const auto v = bj::parse(http_body(res));
+        const auto id = SessionId::from_string(bj::value_to<std::string>(v.at("session_id")));
+        REQUIRE(id.has_value());
+        REQUIRE(poll_until([&] {
+            const auto snap = s.identity_shard().snapshot();
+            const auto lin = s.identity_shard().lineage_snapshot();
+            return snap != nullptr && snap->session(*id) != nullptr && lin != nullptr &&
+                   lin->node(*id).has_value();
+        }));
+        return *id;
+    };
+    auto fork_session = [&](const SessionId parent) -> SessionId {
+        SessionId child{};
+        // 身份分片已发布但 runtime 可能还没装配；fork 端点 404 时重试。
+        const bool accepted = poll_until([&] {
+            const auto res = http_call(*port, http::verb::post,
+                                       "/v1/sessions/" + parent.str() + "/fork", "{}", hdr);
+            if (res.result_int() != 202) return false;
+            const auto v = bj::parse(http_body(res));
+            const auto id = SessionId::from_string(bj::value_to<std::string>(v.at("session_id")));
+            if (!id.has_value()) return false;
+            child = *id;
+            return true;
+        });
+        REQUIRE(accepted);
+        REQUIRE(poll_until([&] {
+            const auto lin = s.identity_shard().lineage_snapshot();
+            return lin != nullptr && lin->node(child).has_value();
+        }));
+        return child;
+    };
+    auto make_entry = [&](const SessionId where, const std::string& content,
+                          const uint64_t seq) {
+        memory::LongTermEntry e;
+        e.owner = root;
+        e.persona = persona;
+        e.session = where;
+        e.kind = memory::EntryKind::Summary;
+        e.content = content;   // alpha / bravo / zulu：两两无公共二元组
+        e.importance = 0.5;
+        e.source_seqs = {seq};
+        e.observed_seq = seq;
+        e.valid = memory::TimeRange{1, ~0ull};
+        return e;
+    };
+    auto get_list = [&](const std::string& base) -> bj::object {
+        const auto res = http_call(*port, http::verb::get, base, {}, hdr);
+        REQUIRE(res.result_int() == 200);
+        const auto v = bj::parse(http_body(res));
+        return v.as_object();
+    };
+
+    const auto root_sid = create_session("月下庭院。");
+    const auto self_sid = fork_session(root_sid);
+    const auto sibling_sid = fork_session(root_sid);
+
+    const auto alpha = make_entry(root_sid, "alpha", 1);
+    const auto bravo = make_entry(self_sid, "bravo", 2);
+    std::vector<memory::LongTermEntry> first{alpha, bravo};
+    REQUIRE(s.memory().submit_candidates(std::span<const memory::LongTermEntry>{first}) == 2);
+    s.memory().publish();
+    const auto alpha_target = memory::fingerprint(alpha).str();
+
+    const std::string self_base = "/v1/sessions/" + self_sid.str() + "/memory";
+    {
+        // 祖先链可见：未引入旁支时，本分支看到 root + self 两条，过滤计数为 0。
+        const auto before = get_list(self_base);
+        CHECK(bj::value_to<uint64_t>(before.at("count")) == 2);
+        CHECK(bj::value_to<uint64_t>(before.at("lineage_filtered")) == 0);
+    }
+
+    const auto zulu = make_entry(sibling_sid, "zulu", 3);
+    REQUIRE(s.memory().submit_candidates(std::span{&zulu, 1}) == 1);
+    s.memory().publish();
+    {
+        const auto after = get_list(self_base);
+        CHECK(bj::value_to<uint64_t>(after.at("count")) == 2);
+        CHECK(bj::value_to<uint64_t>(after.at("lineage_filtered")) == 1);
+        const std::string body = bj::serialize(bj::value{after});
+        CHECK(body.find("alpha") != std::string::npos);   // 祖先仍可见
+        CHECK(body.find("bravo") != std::string::npos);   // 自身仍可见
+        CHECK(body.find("zulu") == std::string::npos);    // 旁支不可见（去过滤必红）
+    }
+
+    const std::string explain_base = self_base + "/explain";
+    {
+        const auto res = http_call(
+            *port, http::verb::get,
+            explain_base + "?query=alpha&limit=10&at_seq=100", {}, hdr);
+        REQUIRE(res.result_int() == 200);
+        const auto v = bj::parse(http_body(res));
+        const auto& obj = v.as_object();
+        CHECK(bj::value_to<std::string>(obj.at("query")) == "alpha");
+        CHECK(bj::value_to<uint64_t>(obj.at("at_seq")) == 100);
+        const auto& items = obj.at("items").as_array();
+        REQUIRE(items.size() == 1);
+        CHECK(bj::value_to<uint64_t>(obj.at("count")) == items.size());
+        CHECK_FALSE(bj::value_to<bool>(obj.at("truncated")));
+        const auto& item = items.at(0).as_object();
+        for (const char* key : {"target", "id", "content", "observed_seq", "state",
+                                "active", "reviewed", "source_seqs"}) {
+            CHECK(item.contains(key));   // 8 个字段缺一即红
+        }
+        CHECK(bj::value_to<std::string>(item.at("target")) == alpha_target);
+        CHECK_FALSE(bj::value_to<std::string>(item.at("id")).empty());
+        CHECK(bj::value_to<std::string>(item.at("content")) == "alpha");
+        CHECK(bj::value_to<uint64_t>(item.at("observed_seq")) == 1);
+        CHECK(bj::value_to<std::string>(item.at("state")) == "active");
+        CHECK(bj::value_to<bool>(item.at("active")));
+        CHECK_FALSE(bj::value_to<bool>(item.at("reviewed")));
+        CHECK(item.at("source_seqs").as_array().size() == 1);
+    }
+    {
+        // explain 走同一谱系谓词：旁支召回命中也不能越界可见。
+        const auto res = http_call(
+            *port, http::verb::get,
+            explain_base + "?query=zulu&limit=10&at_seq=100", {}, hdr);
+        REQUIRE(res.result_int() == 200);
+        const auto v = bj::parse(http_body(res));
+        CHECK(bj::value_to<uint64_t>(v.as_object().at("count")) == 0);
+        CHECK(v.as_object().at("items").as_array().empty());
+    }
+    {
+        // 未鉴权仍 401：读面沿用 session memory 的权限校验。
+        CHECK(http_call(*port, http::verb::get, explain_base + "?query=alpha", {}, {})
+                  .result_int() == 401);
+    }
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

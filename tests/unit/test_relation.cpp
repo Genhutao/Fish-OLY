@@ -184,3 +184,78 @@ TEST_CASE("P35 关系路：字典最长匹配与多实体并集提案", "[p35rel
     CHECK(idx.entities_in("爬山俱乐部").size() == 1);
     CHECK_FALSE(ids.empty());
 }
+
+TEST_CASE("P35 关系路：显式别名常量表（U3）——异名与规范名逐位同果", "[p35rel]") {
+    // 可证伪：别名只能来自常量表；未登记者原样返回，不做前缀/字符级猜测。
+    bool table_has_pairs = false;
+    for (const auto& spec : kAliases) {
+        if (spec.alias == "北平" && spec.canonical == "北京") table_has_pairs = true;
+    }
+    CHECK(table_has_pairs);                                       //  1
+    CHECK(normalize_entity("北平") == "北京");                     //  2
+    CHECK(normalize_entity("魔都") == "上海");                     //  3
+    CHECK(normalize_entity("北京") == "北京");                     //  4 规范名幂等
+    CHECK(normalize_entity("北京市") == "北京市");                 //  5 不做前缀猜测
+    CHECK(normalize_entity("京东") == "京东");                     //  6 未登记原样返回
+
+    Store store;
+    auto f1 = fact("小明|住在|北京");
+    auto f2 = fact("小明|住在|上海");
+    auto f3 = fact("北平|是|直辖市");   // 事实正文保留异名：canonical 文本不改写
+    (void)store.submit_candidates(std::span{&f1, 1});
+    (void)store.submit_candidates(std::span{&f2, 1});
+    (void)store.submit_candidates(std::span{&f3, 1});
+    store.publish();
+    auto view = store.view();
+    REQUIRE(view->entry_count() == 3);                             //  7
+
+    // canonical "S|P|O" 文本本身不被改写（rebuild 只读投影，不改 memory）。
+    bool kept_alias_text = false;
+    bool rewrote_to_canonical = false;
+    for (std::size_t i = 0; i < view->entry_count(); ++i) {
+        if (view->entry_at(i).content == "北平|是|直辖市") kept_alias_text = true;
+        if (view->entry_at(i).content == "北京|是|直辖市") rewrote_to_canonical = true;
+    }
+    CHECK(kept_alias_text);                                        //  8
+    CHECK_FALSE(rewrote_to_canonical);                             //  9
+    CHECK(fact_text("北平", "是", "直辖市") == "北平|是|直辖市");   // 10
+
+    RelationIndex idx;
+    idx.rebuild(*view);
+    CHECK(idx.entity_count() == 4);       // 小明/北京/上海/直辖市（异名并入北京）// 11
+    CHECK(idx.total_postings() == 6);     // 2+2+2                                // 12
+
+    std::vector<std::size_t> expected;
+    for (std::size_t i = 0; i < view->entry_count(); ++i) {
+        const auto& c = view->entry_at(i).content;
+        if (c == "小明|住在|北京" || c == "北平|是|直辖市") expected.push_back(i);
+    }
+    const auto by_canonical = idx.propose("北京");
+    const auto by_alias = idx.propose("北平");
+    REQUIRE(by_canonical == expected);                             // 13
+    CHECK(by_alias == by_canonical);                               // 14 逐位相等
+    CHECK(idx.entities_in("北平") == idx.entities_in("北京"));     // 15
+    CHECK(idx.propose("魔都") == idx.propose("上海"));             // 16
+    CHECK(idx.entities_in("魔都") == idx.entities_in("上海"));     // 17
+    CHECK(idx.propose("北平魔都") == idx.propose("北京上海"));     // 18 多别名逐位同果
+    CHECK(idx.entities_in("北平魔都") == idx.entities_in("北京上海")); // 19
+
+    // 未知别名不凭空命中（无常量声明 ⇒ 无学习、无字符级猜测）
+    CHECK(idx.entities_in("京东").empty());                        // 20
+    CHECK(idx.propose("京东").empty());                            // 21
+
+    // N2：rebuild 两次逐位一致（倒排键规范化后仍按 map 序 + 下标升序）
+    RelationIndex again;
+    again.rebuild(*view);
+    CHECK(again.entity_count() == idx.entity_count());             // 22
+    CHECK(again.total_postings() == idx.total_postings());         // 23
+    for (const std::string_view q : {"北平", "北京", "魔都", "上海", "京东", "北平魔都"}) {
+        CHECK(again.entities_in(q) == idx.entities_in(q));         // 24-29
+        CHECK(again.propose(q) == idx.propose(q));                 // 30-35
+    }
+    bool rewrote_after_rebuild = false;
+    for (std::size_t i = 0; i < view->entry_count(); ++i) {
+        if (view->entry_at(i).content == "北京|是|直辖市") rewrote_after_rebuild = true;
+    }
+    CHECK_FALSE(rewrote_after_rebuild);                            // 36
+}

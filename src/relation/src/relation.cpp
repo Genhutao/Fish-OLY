@@ -20,6 +20,13 @@ std::string fact_text(const std::string_view subject, const std::string_view pre
     return out;
 }
 
+std::string normalize_entity(const std::string_view entity) {
+    for (const AliasSpec& spec : kAliases) {
+        if (entity == spec.alias) return std::string(spec.canonical);
+    }
+    return std::string(entity);   // 未登记别名原样返回（不猜前缀、不学习）
+}
+
 namespace {
 
 // 语法契约只有一份：解析交给 memory::parse_fact_shape（与 fact_text 互为逆运算）。
@@ -61,9 +68,10 @@ void RelationIndex::rebuild(const memory::View& view) {
         if (e.kind != memory::EntryKind::Fact) continue;
         std::string_view s, p, o;
         if (!parse_fact(e.content, s, p, o)) continue;
-        add_posting(postings_, total_, s, i);   // 主语实体
-        add_posting(postings_, total_, o, i);   // 宾语实体（谓词不入字典：
-                                                // 关系词表是查询意图，不是实体）
+        // 倒排键先规范化：异名与规范名共用同一条 posting（逐位同果）。
+        add_posting(postings_, total_, normalize_entity(s), i);   // 主语实体
+        add_posting(postings_, total_, normalize_entity(o), i);   // 宾语实体（谓词不入字典：
+                                                                   // 关系词表是查询意图，不是实体）
     }
 }
 
@@ -74,11 +82,24 @@ std::vector<std::string> RelationIndex::entities_in(const std::string_view query
     // Aho-Corasick 是规模化换型点（注释即契约）。
     for (std::size_t pos = 0; pos < query.size();) {
         std::size_t best_len = 0;
+        std::string hit;
+        // ① 规范实体字典最长匹配（规范名优先：不把规范名内部字串当别名改写）。
         for (const auto& [entity, list] : postings_) {
             (void)list;
             if (entity.size() > best_len && entity.size() <= query.size() - pos &&
                 query.compare(pos, entity.size(), entity) == 0) {
                 best_len = entity.size();
+                hit = entity;
+            }
+        }
+        // ② 常量别名表最长匹配（严格更长才覆盖规范命中）：对命中的别名
+        //    子串调用与 rebuild() 同一个 normalize_entity() 取规范名。
+        //    只认显式声明的整条别名，不做前缀猜测或运行期学习。
+        for (const AliasSpec& spec : kAliases) {
+            if (spec.alias.size() > best_len && spec.alias.size() <= query.size() - pos &&
+                query.compare(pos, spec.alias.size(), spec.alias) == 0) {
+                best_len = spec.alias.size();
+                hit = normalize_entity(query.substr(pos, best_len));
             }
         }
         if (best_len == 0) {
@@ -92,7 +113,6 @@ std::vector<std::string> RelationIndex::entities_in(const std::string_view query
             pos += step;
             continue;
         }
-        const std::string hit(query.substr(pos, best_len));
         if (out.empty() || out.back() != hit) out.push_back(hit);   // 去重（连续同实体）
         pos += best_len;
     }
@@ -103,7 +123,8 @@ std::vector<std::size_t> RelationIndex::propose(const std::string_view query) co
     // 并集 + 升序：各倒排表本身升序且不跨表有序 → 归并后排序去重。
     std::vector<std::size_t> out;
     for (const auto& entity : entities_in(query)) {
-        const auto it = postings_.find(entity);
+        // 与 rebuild() 共用规范化（命中结果已是规范名，此处幂等）：异名/规范名同果。
+        const auto it = postings_.find(normalize_entity(entity));
         if (it == postings_.end()) continue;
         out.insert(out.end(), it->second.begin(), it->second.end());
     }

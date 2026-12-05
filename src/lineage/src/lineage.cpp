@@ -40,7 +40,11 @@ Result<Node> Lineage::fork(const SessionId parent, const uint64_t offset_seq,
         return unexpected(err("lineage:too-deep", "重放链深度超限（03 §4）"));
     if (offset_seq > it->second.committed_seq)
         return unexpected(err("lineage:future-offset", "分叉位点越过父已提交水位（不写未来）"));
-    if (offset_seq <= it->second.origin.offset_seq)
+    // 继承前缀只属于非根分支：根会话 origin.offset_seq=0 但没有继承段，
+    // 空根在位点 0 分叉是合法形态。否则 REST 乐观 202 后 apply 必失败，
+    // 谱系节点永不出现（静默失败）。
+    if (it->second.origin.parent != parent &&
+        offset_seq <= it->second.origin.offset_seq)
         return unexpected(err("lineage:fork-into-prefix",
                               "分叉位点落在父的继承前缀内——那段历史属于祖先，应直接 fork 祖先"));
 

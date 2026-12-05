@@ -339,8 +339,8 @@ TEST_CASE("P05 拒绝路径：非 owner / 空窗 / 冻结", "[golden][compact]")
 
 TEST_CASE("P05 压缩：摘要按完整轮截断，不把一问一答拆开", "[golden][compact]") {
     // 轮级优先于消息级：四段（问1/答1/问2/答2）拼接 269 字节 > 240。
-    // 轮1 = 问1(20) + 分隔符 + 答1(100) = 123；轮2 结束在 269。
-    // 按轮截断 → 只保留完整轮1（123）；按消息截断则会留下轮2 的问2（146）。
+    // 轮1 = 问1(20) + 分隔符(3) + 答1(100) = 123；轮2 = 问2(20) + 3 + 答2(120) = 143。
+    // 从尾向头保留**最新完整轮2**（143）；保留最早轮1 属旧缺陷，必须红。
     const auto dir = temp_dir();
     domain::DomainRegistry reg;
     build_world(reg);
@@ -372,19 +372,21 @@ TEST_CASE("P05 压缩：摘要按完整轮截断，不把一问一答拆开", "[
     const auto after = message_texts(reg);
     REQUIRE(after.size() == 1);
     const std::string& sum = after.front();
-    REQUIRE(sum == q1 + "；" + a1);            // 恰好完整轮1
-    REQUIRE(sum.size() == 123);
-    // 轮2 任何片段都不出现——否则就是"我问了乙但摘要说没问"
-    REQUIRE(sum.find("问乙") == std::string::npos);
-    REQUIRE(sum.find("答乙") == std::string::npos);
+    REQUIRE(sum == q2 + "；" + a2);            // 恰好最新完整轮2
+    REQUIRE(sum.size() == 143);
+    // 轮1 任何片段都不出现——否则就是"最新一轮被丢掉，摘要留了旧问旧答"
+    REQUIRE(sum.find("问甲") == std::string::npos);
+    REQUIRE(sum.find("答甲") == std::string::npos);
+    REQUIRE(sum.find("问乙") != std::string::npos);
+    REQUIRE(sum.find("答乙") != std::string::npos);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
 
 TEST_CASE("P05 压缩：摘要超限按整条消息截断，不从句子中间劈开", "[golden][compact]") {
-    // 三句各 90 字节 → 拼接 276 字节 > 240 上限。旧实现硬切在 240，会切开第二句；
-    // 现在只能停在"两条消息的边界"（183 字节），宁可少留一句。
+    // 三句各 90 字节 → 拼接 276 字节 > 240 上限。末轮（单条消息）自身可容纳，
+    // 从尾向头停在"最新两条消息的边界"（183 字节）；保留最早两条属旧缺陷。
     const auto dir = temp_dir();
     domain::DomainRegistry reg;
     build_world(reg);
@@ -409,12 +411,141 @@ TEST_CASE("P05 压缩：摘要超限按整条消息截断，不从句子中间�
     const auto after = message_texts(reg);
     REQUIRE(after.size() == 1);
     const std::string& sum = after.front();
-    // 整条边界截断：恰好是前两条 + 分隔符（90 + 3 + 90 = 183）
-    REQUIRE(sum == a + "；" + b);
+    // 整条边界截断：恰好是最新两条 + 分隔符（90 + 3 + 90 = 183）
+    REQUIRE(sum == b + "；" + c);
     REQUIRE(sum.size() == 183);
-    // 反证：绝不能出现第三句的片段，也不能出现第二句被切一半的尾缀
-    REQUIRE(sum.find("丙") == std::string::npos);
-    REQUIRE(sum.find('z') == std::string::npos);
+    // 反证：绝不能出现最早句的片段，也不能出现次新句被切一半的尾缀
+    REQUIRE(sum.find("甲") == std::string::npos);
+    REQUIRE(sum.find('x') == std::string::npos);
+    REQUIRE(sum.find("乙") != std::string::npos);
+    REQUIRE(sum.find("丙") != std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("P05 压缩：保留最新完整轮后缀并记录缩水观测（反证最早轮）", "[golden][compact]") {
+    const auto dir = temp_dir();
+    domain::DomainRegistry reg;
+    build_world(reg);
+    auto store = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()}, 0);
+    REQUIRE(store.has_value());
+    exec::TickWheel wheel;
+    session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+
+    // 三轮：甲/乙各 20+3+20=43 字节，丙 100+3+100=203 字节；全文 295 > 240。
+    // 最新两轮合起来 249 > 240，故只有"最新一轮后缀"(203) 可容纳；
+    // 旧实现保留最早轮(43)，本用例必红——这就是可证伪点。
+    const std::string q1 = "标记甲" + std::string(11, 'a');
+    const std::string a1 = "标记甲" + std::string(11, 'b');
+    const std::string q2 = "标记乙" + std::string(11, 'c');
+    const std::string a2 = "标记乙" + std::string(11, 'd');
+    const std::string q3 = "标记丙" + std::string(91, 'P');
+    const std::string a3 = "标记丙" + std::string(91, 'Q');
+    REQUIRE(q1.size() == 20);
+    REQUIRE(a1.size() == 20);
+    REQUIRE(q2.size() == 20);
+    REQUIRE(a2.size() == 20);
+    REQUIRE(q3.size() == 100);
+    REQUIRE(a3.size() == 100);
+    const std::size_t before = q1.size() + 3 + a1.size() + 3 + q2.size() + 3 + a2.size() + 3 +
+                               q3.size() + 3 + a3.size();
+    REQUIRE(before == 295);
+
+    REQUIRE(rt->enqueue(user_say(q1)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(persona_say(a1)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(user_say(q2)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(persona_say(a2)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(user_say(q3)) == session::SessionRuntime::Enqueue::Ok);
+    REQUIRE(rt->enqueue(persona_say(a3)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+    REQUIRE(rt->enqueue(compact(pid_of(kRoot), 1, 6)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+
+    const auto after = message_texts(reg);
+    REQUIRE(after.size() == 1);
+    const std::string& sum = after.front();
+    REQUIRE(sum == q3 + "；" + a3);   // 分隔符计入，恰好最新完整轮
+    REQUIRE(sum.size() == 203);
+    REQUIRE(sum.find("标记甲") == std::string::npos);
+    REQUIRE(sum.find("标记乙") == std::string::npos);
+    REQUIRE(sum.find("标记丙") != std::string::npos);
+
+    // 尾部观测字段：旧字段照旧解码，再从剩余字节解 before/after/facts/provider。
+    const auto all = store->read_range(0, 4096);
+    REQUIRE(all.has_value());
+    bool obs_seen = false;
+    for (const auto& e : all.value()) {
+        if (e.type != "board.compact.summary") continue;
+        codec::Decoder d(e.payload_bin);
+        const auto n = d.u32();
+        REQUIRE(d.ok());
+        REQUIRE(n == 6);
+        for (uint32_t i = 0; i < n; ++i) (void)d.u64();
+        (void)d.u64();      // sum_seq
+        (void)d.u32();      // tokens
+        (void)d.text();     // 旧 provider
+        (void)d.text();     // model
+        (void)d.content();  // content_id
+        REQUIRE(d.ok());
+        const auto before_bytes = d.u64();
+        const auto after_bytes = d.u64();
+        const auto facts_total = d.u32();
+        const auto facts_kept = d.u32();
+        const auto provider = d.text();
+        REQUIRE(d.ok());
+        REQUIRE(before_bytes == before);
+        REQUIRE(after_bytes == sum.size());
+        REQUIRE(after_bytes <= before_bytes);
+        REQUIRE(facts_total == 6);
+        REQUIRE(facts_kept == 2);
+        REQUIRE(provider == "local-fold");
+        obs_seen = true;
+    }
+    REQUIRE(obs_seen);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("P05 压缩：单条超限消息从 UTF-8 首字节切后缀", "[golden][compact]") {
+    const auto dir = temp_dir();
+    domain::DomainRegistry reg;
+    build_world(reg);
+    auto store = logdb::SegmentStore::open(
+        dir, events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()}, 0);
+    REQUIRE(store.has_value());
+    exec::TickWheel wheel;
+    session::SessionRuntime::Deps deps{reg, *store, wheel, 1000, {}};
+    auto rt = session::SessionRuntime::create(sid_of(kSess), deps, 0);
+    REQUIRE(rt.has_value());
+
+    // 100 个三字节汉字 + 1 个 ASCII = 301 字节；候选起点 61 落在汉字续字节上，
+    // 必须前跳到下一个首字节 63，留下 79 汉字 + 'x' = 238 字节，不切出非法序列。
+    std::string big;
+    for (int i = 0; i < 100; ++i) big += "甲";
+    big += 'x';
+    REQUIRE(big.size() == 301);
+    REQUIRE((big.size() - 240) % 3 != 0);
+
+    REQUIRE(rt->enqueue(user_say(big)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+    REQUIRE(rt->enqueue(compact(pid_of(kRoot), 1, 1)) == session::SessionRuntime::Enqueue::Ok);
+    (void)rt->drain(64);
+
+    const auto after = message_texts(reg);
+    REQUIRE(after.size() == 1);
+    const std::string& sum = after.front();
+    std::string expect;
+    for (int i = 0; i < 79; ++i) expect += "甲";
+    expect += 'x';
+    REQUIRE(sum == expect);
+    REQUIRE(sum.size() == 238);
+    REQUIRE(sum.size() <= 240);
+    REQUIRE(sum.compare(0, 3, "甲") == 0);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
