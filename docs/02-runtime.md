@@ -78,12 +78,17 @@ submit 预估预留 → 响应多退少补 → 取消 / deadline 释放。配额
 
 ### 1. 总则
 
-HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事件确认经 WS 或 `GET /v1/commands/{command_id}` 轮询。幂等键与命令查询同源：同一 `Idempotency-Key` 重试永远返回同一结果。错误包含 code / message / retryable。
+HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令牌；服务令牌读方法要
+`read`、写会话内容要 `reply`、平台运维动作要 `admin`，缺则 403 `insufficient_scope`）；写操作返回 `202 {command_id}`，事件确认经 WS 或 `GET /v1/commands/{command_id}` 轮询。幂等键与命令查询同源：同一 `Idempotency-Key` 重试永远返回同一结果。错误包含 code / message / retryable。
 
 ### 2. 端点
 
 ```
-认证       POST /v1/auth/tokens · GET /v1/me
+认证       POST /v1/auth/tokens（M0 公开签发：主体存在即签发，引导期用）
+           POST /v1/auth/service-tokens（M2 开放：平台 Owner 签发 scope 限定的服务令牌）
+           GET /v1/me
+           ── 凭据两类：人类令牌（权限全由域裁决）/ 服务令牌（scope = read|reply|admin，
+              逐层收紧不互相隐含；服务令牌不能是平台 Owner、不能签发任何令牌）
 角色       GET/POST /v1/personas · GET /v1/personas/{id}/versions[/seq]
            PUT /v1/personas/{id}/card · POST /v1/personas/{id}:share/:offer
            PUT /v1/relationships/{persona_id} · GET/PUT /v1/personas/{id}/grants

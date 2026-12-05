@@ -810,11 +810,23 @@ struct Server::Impl {
 
 namespace {
 
-std::optional<domain::PrincipalId> auth_actor(Server::Impl& impl,
-                                              const http::request<http::string_body>& req) {
+std::optional<api::Credential> auth_credential(Server::Impl& impl,
+                                               const http::request<http::string_body>& req) {
     const auto bearer = bearer_of(req[http::field::authorization]);
     if (!bearer.has_value()) return std::nullopt;
-    return impl.auth().resolve(*bearer);
+    return impl.auth().credential(*bearer);
+}
+
+std::optional<domain::PrincipalId> auth_actor(Server::Impl& impl,
+                                              const http::request<http::string_body>& req) {
+    const auto c = auth_credential(impl, req);
+    return c.has_value() ? std::optional<domain::PrincipalId>{c->principal} : std::nullopt;
+}
+
+// 平台运维动作（迁移/恢复）：服务令牌必须显式带 admin scope。
+// 人类令牌不在此限——权限仍由 owner/成员裁决说了算。
+bool admin_scope_denied(const api::Credential& c) {
+    return c.is_service() && !c.allows(api::kScopeAdmin);
 }
 
 std::optional<bj::object> body_object(const http::request<http::string_body>& req) {
@@ -839,6 +851,18 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     // ── POST /v1/auth/tokens（10 §4.1；M0 = 主体存在即签发）──────────
     if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "auth" &&
         seg[2] == "tokens") {
+        // M0 兼容：本端点历史上不要求鉴权（引导期签发）。但请求若**带了**服务令牌，
+        // 必须拒绝——否则一次 scope=read 的泄露就能换成全权人类令牌。
+        // （"公开签发"本身是 M0 已知缺口，见 docs/03 §22；收口随 OAuth 接入。）
+        // 注意：本端点本就**不鉴权**，未知/过期 bearer 不是失败条件（引导期客户端
+        // 常拿着旧 token 来换新的）；只有"已解析为服务凭据"才拒绝。
+        if (const auto bearer = bearer_of(req[http::field::authorization]);
+            bearer.has_value()) {
+            const auto issuer = impl.auth().credential(*bearer);
+            if (issuer.has_value() && issuer->is_service()) {
+                return err_res(403, "forbidden", "service tokens cannot issue tokens");
+            }
+        }
         auto body = body_object(req);
         if (!body || !body->contains("principal_id")) {
             return err_res(400, "validation_failed", "principal_id required");
@@ -853,9 +877,69 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── POST /v1/auth/service-tokens（M2 开放 API：scope 限定的第三方令牌）──
+    // 发起者必须是人类且平台 Owner（签发服务凭据是平台级动作）。
+    // 主体不得是平台 Owner——"可粘贴的令牌绕过运维面"不该存在。
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "auth" &&
+        seg[2] == "service-tokens") {
+        const auto issuer = auth_credential(impl, req);
+        if (!issuer.has_value()) return err_res(401, "unauthorized", "missing or unknown token");
+        if (issuer->is_service()) {
+            return err_res(403, "forbidden", "service tokens cannot issue tokens");
+        }
+        if (!impl.owner->is_platform_owner(issuer->principal)) {
+            return err_res(403, "forbidden", "service token issuance is owner-only");
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("principal_id") || !body->contains("scopes")) {
+            return err_res(400, "validation_failed", "principal_id and scopes required");
+        }
+        const auto pid = parse_pid(bj::value_to<std::string>((*body)["principal_id"]));
+        if (!pid || impl.identity().snapshot()->principal(*pid) == nullptr) {
+            return err_res(404, "not_found", "principal not found");
+        }
+        if (impl.owner->is_platform_owner(*pid)) {
+            return err_res(400, "validation_failed", "service token cannot bind platform owner");
+        }
+        const auto& arr = (*body)["scopes"];
+        if (!arr.is_array() || arr.as_array().empty()) {
+            return err_res(400, "validation_failed", "scopes must be a non-empty array");
+        }
+        std::uint32_t scopes = 0;
+        bj::array echo;
+        for (const auto& v : arr.as_array()) {
+            if (!v.is_string()) return err_res(400, "validation_failed", "scope must be a string");
+            const std::string name{v.as_string()};
+            const auto bit = api::scope_from_name(name);
+            if (!bit.has_value()) {
+                return err_res(400, "validation_failed", "unknown scope: " + name);
+            }
+            scopes |= *bit;
+            echo.push_back(bj::string_view{name});
+        }
+        const auto token = "svc-" + UlidFactory{}.next().str();
+        impl.auth().register_service_token(token, *pid, scopes);
+        bj::object out;
+        out["token"] = token;
+        out["principal_id"] = pid->str();
+        out["kind"] = "service";
+        out["scopes"] = std::move(echo);
+        return json_res(200, std::move(out));
+    }
+
     // ── 鉴权门槛（以下端点全部需要 Bearer）─────────────────────────
-    const auto actor = auth_actor(impl, req);
-    if (!actor.has_value()) return err_res(401, "unauthorized", "missing or unknown token");
+    // 服务令牌的 scope 门槛在这里统一裁决：读方法要 read，其它要 reply。
+    // 平台运维动作（迁移/恢复）在各自路由再查 admin——scope 逐层收紧，不互相隐含。
+    const auto cred = auth_credential(impl, req);
+    if (!cred.has_value()) return err_res(401, "unauthorized", "missing or unknown token");
+    const bool read_method = req.method() == http::verb::get ||
+                             req.method() == http::verb::head ||
+                             req.method() == http::verb::options;
+    if (!cred->allows(read_method ? api::kScopeRead : api::kScopeReply)) {
+        return err_res(403, "insufficient_scope",
+                       read_method ? "scope read required" : "scope reply required");
+    }
+    const std::optional<domain::PrincipalId> actor = cred->principal;
 
     // GET /v1/me
     if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "me") {
@@ -1986,9 +2070,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     // 202 的语义是"已排入"，完成判据只有 route 读面 —— 不在这里假装知道结果。
     if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
         seg[3] == "migrate") {
-        // 跨分片搬会话是全局运维动作（影响别人的 loop 负载），只给平台 Owner。
+        // 跨分片搬会话是全局运维动作（影响别人的 loop 负载），只给平台 Owner；
+        // 服务令牌另需 admin scope（read/reply 的第三方集成不该能搬会话）。
         if (!impl.owner->is_platform_owner(*actor)) {
             return err_res(403, "forbidden", "session migration is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
         }
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
@@ -2042,6 +2130,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         // 恢复会把会话拉进某个 loop 的内存与拍域——与迁移同级的全局运维动作。
         if (!impl.owner->is_platform_owner(*actor)) {
             return err_res(403, "forbidden", "session recovery is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
         }
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
