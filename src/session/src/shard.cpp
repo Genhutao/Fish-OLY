@@ -30,6 +30,23 @@ boost::asio::awaitable<void> tick_session(SessionRuntime* rt, const uint64_t now
     (void)co_await rt->async_on_tick(now_ms);
 }
 
+// 迁移窗口标记：构造置位、析构清除。两个阶段（源 loop / 目标 loop）的 lambda
+// 共持同一个实例，最后一持者销毁时清除——失败路径因此不必逐个 done 前手工
+// erase（漏一处就会留下永久的"搬迁中"，客户端永远重试不成功）。
+struct MigrationMark {
+    std::shared_ptr<exec::RcuKeySet> set;
+    uint64_t key = 0;
+    MigrationMark(std::shared_ptr<exec::RcuKeySet> s, const uint64_t k)
+        : set(std::move(s)), key(k) {
+        if (set != nullptr) (void)set->insert(key);
+    }
+    ~MigrationMark() {
+        if (set != nullptr) (void)set->erase(key);
+    }
+    MigrationMark(const MigrationMark&) = delete;
+    MigrationMark& operator=(const MigrationMark&) = delete;
+};
+
 }   // namespace
 
 Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
@@ -103,6 +120,7 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
     stores_.emplace(k, std::move(owned));
+    resident_.insert(k);   // 驻留读面：此后任意线程可见"在这一片"
     OLY_LOG_DEBUG(session, "session create sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -147,6 +165,7 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
     stores_.emplace(k, std::move(owned));
+    resident_.insert(k);
     OLY_LOG_DEBUG(session, "session recover sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -264,6 +283,7 @@ bool Shard::drop_session(const domain::SessionId id) {
     // 顺序不可交换：runtime 持有 store 指针与完成回调，先析构 runtime 才能安全释放 store。
     const bool removed = sessions_.erase(k) > 0;
     stores_.erase(k);
+    if (removed) resident_.erase(k);   // 与 sessions_ 同步摘除驻留标记
     // 轮转扫描序里可能残留本键：sweep 找不到 session 会跳过，下一轮重建即自然剔除。
     return removed;
 }
@@ -324,6 +344,7 @@ Result<Host> Host::create(const Deps deps) {
     // 路由表在装配期就存在（哪怕最终一条绑定都没有）：引导期 bind 与取模同值，
     // 迁移后才分叉。shared_ptr 让迁移链可以安全捕获它而不绑 Host 生命周期。
     h.router_ = std::make_shared<exec::SessionRouter>();
+    h.migrating_ = std::make_shared<exec::RcuKeySet>();
     for (std::size_t i = 0; i < deps.pool.size(); ++i) {
         Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
@@ -358,6 +379,34 @@ std::size_t Host::route_count() const noexcept {
     return router_ != nullptr ? router_->size() : 0;
 }
 
+bool Host::resident(const domain::SessionId id) const noexcept {
+    if (shards_.empty()) return false;
+    const uint64_t k = SessionRuntime::key(id);
+    // 与 shard_for 同一条路由纪律（优先查表、未绑定回落取模），只是 const 化：
+    // 读面必须看到与投递**同一个**归属，否则会在迁移后短暂指错分片。
+    std::size_t idx = k % shards_.size();
+    if (router_ != nullptr) {
+        const auto bound = router_->loop_of(k);
+        if (bound.has_value() && *bound < shards_.size()) idx = *bound;
+    }
+    return shards_[idx]->resident(k);
+}
+
+bool Host::is_migrating(const domain::SessionId id) const noexcept {
+    return migrating_ != nullptr && migrating_->contains(SessionRuntime::key(id));
+}
+
+bool Host::recover_async(const domain::SessionId id,
+                         std::function<void(Result<void>)> done) {
+    if (shards_.empty() || done == nullptr) return false;
+    Shard& sh = shard_for(id);
+    boost::asio::post(sh.io(), [&sh, id, done = std::move(done)]() mutable {
+        auto rt = sh.recover_session(id, sh.beat_now_ms());
+        done(rt ? Result<void>{} : unexpected(rt.error()));
+    });
+    return true;
+}
+
 bool Shard::schedule_create_session(const domain::SessionId id) {
     boost::asio::post(io_, [this, id, now = last_beat_ms_] {
         if (sessions_.contains(SessionRuntime::key(id))) return;   // 幂等
@@ -389,9 +438,10 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
     Shard* src = shards_[from].get();
     Shard* dst = shards_[target_shard].get();
     auto router = router_;   // 捕获副本：迁移途中 Host 被销毁也不会留下悬垂引用
+    auto migrating = migrating_;   // 同上：窗口标记的生命周期不绑 Host
 
     // ── 阶段 1（源 loop）：导出 → 落 out 事实 → 冻结 → 摘除 → 改绑 ──
-    boost::asio::post(src->io(), [src, dst, router, id, k, target_shard, from, actor,
+    boost::asio::post(src->io(), [src, dst, router, migrating, id, k, target_shard, from, actor,
                                   done = std::move(done)]() mutable {
         auto* rt = src->session(id);
         if (rt == nullptr) {
@@ -412,19 +462,25 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
             done(unexpected(plan.error()));
             return;
         }
+        // 窗口从"要改绑"这一刻开始：先置标记、再改绑，读面与写路径都不会看到
+        // "路由已指目标、却没人说正在搬"的空档。
+        auto mark = std::make_shared<MigrationMark>(migrating, k);
         // 先改绑、再摘除：摘除到目标就绪之间 post 会投到目标并因会话缺失失败
-        // （调用方重试）；反过来则会继续投进已冻结的源，命令凭空消失。
+        // （调用方据 migrating 标记得到 409 重试）；反过来则会继续投进已冻结
+        // 的源，命令凭空消失。
         (void)router->rebind(k, target_shard);
         src->drop_session(id);   // 释放 store：目标才能打开同一目录
 
         auto holder = std::make_shared<MigrationPlan>(std::move(plan.value()));
         // ── 阶段 2（目标 loop）：恢复 → 导入 → 落 in 事实 ──
-        boost::asio::post(dst->io(), [dst, id, from, actor, holder,
+        boost::asio::post(dst->io(), [dst, id, from, actor, holder, mark,
                                       done = std::move(done)]() mutable {
             auto rt2 = dst->recover_session(id, dst->beat_now_ms());
             if (!rt2) {
                 // 事件流仍在磁盘：这是"内存丢失、可再恢复"，不是数据丢失。
-                // 明确 ERROR——本入口不自动重试（重试策略属运维面）。
+                // 明确 ERROR——本入口不自动重试（重试策略属运维面：
+                // 此刻 mark 随本 lambda 析构，route 读面显示"不驻留且不在搬"，
+                // 运维走 POST /v1/sessions/{id}/recover 即可）。
                 OLY_LOG_ERROR(session, "session migrate recover_fail sid={} code={} what={}",
                               id.str(), rt2.error().code, rt2.error().message);
                 done(unexpected(rt2.error()));

@@ -8,6 +8,7 @@
 
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
+#include "oly/exec/rcu_key_set.hpp"
 #include "oly/exec/session_router.hpp"
 #include "oly/exec/tick_wheel.hpp"
 #include "oly/logdb/store.hpp"
@@ -117,8 +118,11 @@ public:
     // 拍（beat_loop 驱动，loop 线程）：入站转投 → 轮式到期 advance+drain → 滞留排空
     void on_beat(uint64_t now_ms);
 
-    // 观测：session() 仅限 loop 内或池停止后使用
+    // 观测：session() 仅限 loop 内或池停止后使用（跨线程读其状态 = data race）
     SessionRuntime* session(domain::SessionId id) noexcept;
+
+    // 驻留判定：任意线程安全（RCU 快照）。迁移窗口内目标分片尚未 recover 时为 false。
+    bool resident(uint64_t key) const noexcept { return resident_.contains(key); }
 
     // 自治装配（06 §1 生产入口）：把决策驱动挂到本分片内会话的角色上。
     // 引导期调用（池未启动）。返回 false = 会话不在本分片 / 运行时未创建 /
@@ -168,6 +172,10 @@ private:
     std::filesystem::path store_root_, snapshot_root_;
     std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
+    // 驻留读面（任意线程可查）：sessions_ 是 loop 独占容器，跨线程直接查就是
+    // data race。COW 集合在创建/恢复/摘除时更新（写者恒为本 loop，单写者），
+    // 读侧无锁。它是**投影**——真相仍是 sessions_，集合只服务"在不在这一片"。
+    exec::RcuKeySet resident_;
     Channel inbox_;
     // 通道操作序列化：asio `experimental::channel` 非线程安全，而 inbox_ 天生跨线程
     // （生产者 = REST/其他 loop 线程的 try_send，消费者 = 本 loop 的 pump_inbox）。
@@ -204,6 +212,7 @@ public:
         : pool_(other.pool_), period_ms_(other.period_ms_),
           shards_(std::move(other.shards_)), writer_(other.writer_),
           router_(std::move(other.router_)),
+          migrating_(std::move(other.migrating_)),
           quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
     Host& operator=(Host&&) = delete;
     Host(const Host&) = delete;
@@ -245,6 +254,9 @@ public:
     void stop() noexcept;  // quiesce → pool.stop()（分片析构须在其后）
 
     std::size_t shard_count() const noexcept { return shards_.size(); }
+
+    // 会话运行时指针：**仅限本分片 loop 线程**（或 pool 已停之后）。跨线程读它
+    // 的状态（哪怕是 != nullptr）都是 data race——判断"在不在这一片"用 resident()。
     SessionRuntime* session(domain::SessionId id) noexcept;
 
     // ── L1 路由读面（01 §9）──────────────────────────────────────────
@@ -252,6 +264,22 @@ public:
     // 读侧走路由表的原子快照，任意线程可调（运维/审计读面用）。
     std::optional<std::size_t> loop_of(domain::SessionId id) const noexcept;
     std::size_t route_count() const noexcept;
+
+    // 会话是否真在某分片上跑着。任意线程可调（驻留集合是 RCU 快照）。
+    // 与 loop_of 的区别：loop_of 说"路由指向哪"，resident 说"那儿真有运行时"。
+    // 两者在迁移窗口内会短暂分叉（bound 已改指目标、目标尚未 recover）。
+    bool resident(domain::SessionId id) const noexcept;
+
+    // 是否正处于迁移窗口（源已交出、目标尚未接管）。任意线程可调。
+    // 用它而不是 resident/loop_of 推导：搬迁失败后窗口已关，会话"不驻留但不在搬"，
+    // 该状态应引导运维去 recover，而不是让客户端无限重试。
+    bool is_migrating(domain::SessionId id) const noexcept;
+
+    // 运维恢复：把只在磁盘上的会话拉回运行态（按路由落到归属分片）。
+    // 与 recover_session 的区别：后者要求调用方在**该分片的 loop 线程**上；本方法
+    // 自己投递，供运维面/懒加载使用。done 在分片 loop 线程执行。
+    // 返回 false = 未投递（分片不可达）。
+    bool recover_async(domain::SessionId id, std::function<void(Result<void>)> done);
 
     // ── L1 迁移入口（运行期，跨 loop 异步）──────────────────────────
     // 源 loop：begin_migration（落 out 事实 + 冻结）→ 摘除 runtime/store → 改绑；
@@ -297,6 +325,9 @@ private:
     // 会话 → 分片映射表（01 §9）。shared_ptr：迁移链跨 loop 捕获，生命周期须
     // 独立于 Host（Host 在迁移途中被销毁也不会留下悬垂引用）。
     std::shared_ptr<exec::SessionRouter> router_;
+    // 迁移窗口集合（多写者：源 loop 置位、目标 loop 清除）。同样 shared_ptr——
+    // 迁移链要在 Host 已销毁的情况下仍能正确清除自己置的位。
+    std::shared_ptr<exec::RcuKeySet> migrating_;
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
 };
 

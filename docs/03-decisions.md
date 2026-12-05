@@ -152,4 +152,10 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 **L1 迁移运维入口**（`GET /v1/sessions/{id}/route` 读面：`bound`/`resident`/`migrating` —— 迁移异步，这是唯一完成判据；`POST /v1/sessions/{id}/migrate` owner-only，202 只表示"已排入"，不伪造结果；跨分片搬会话影响他人 loop 负载，故不开放给普通成员；失败只在日志与"out 有 in 无"的事实对比里可见）。
 
+**L1 收尾（读面与失败路径）**：
+- **驻留读面去竞争**：`sessions_` 是 loop 独占容器，API 层跨线程读它（哪怕是 `!= nullptr`）是 data race。新增 `exec::RcuKeySet`（COW + 原子快照，多写者 CAS），`Shard` 在创建/恢复/摘除时维护、`Host::resident()` 经同一条路由查询。`Shard::session()` 收窄为"仅 loop 线程或池已停"。
+- **迁移窗口精确化**：`migrating` 由协议自己置位/清除（RAII mark 覆盖全部失败路径），不再用 `bound && !resident` 推导——搬迁失败后窗口已关，那是"该 recover"而非"请重试"。受理前置据此区分 `409 session_migrating`（可重试）与 `404 not resident`。
+- **运维恢复入口**：`POST /v1/sessions/{id}/recover`（owner-only，202 只受理）。迁移失败、或未来懒加载，都把只在磁盘的会话拉回运行态；已驻留 409、窗口未关 409、不存在 404。
+- **预算核算**：迁移只改"会话落在哪个 loop"，不改分片数、不改线程数（线程数 = 分片数，装配期定容）。用例显式断言 `shard_count`/`pool.size()` 迁移前后不变。
+
 **L1 迁移装配物搬运**（`MigratableState` 增加 `drivers` / `pre_step`：驱动是策略对象、不绑会话 loop，但它是"谁会主动开口"的唯一来源——不搬则目标侧会话静默活着（事件流完好、队列也在，只是没人说话）；导入走 `mount_driver` 而非整表赋值，保证驱动态按 persona 回灌（否则等于"满血重启"）；指纹纳入驱动身份表使"驱动没搬"可断言；`migrate_session` 源 loop 先 `quiesce` 排空本会话——运维"恰好赶上一拍在途"不应成为迁移失败的理由）。多节点复制属 M2 开放域，与迁移可并行但不互为前置。

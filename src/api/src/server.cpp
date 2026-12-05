@@ -238,6 +238,25 @@ http::response<http::string_body> err_res(const unsigned status, std::string cod
     return json_res(status, std::move(body));
 }
 
+// 会话受理前置：必须真在某分片上驻留。返回空 = 可继续；有值 = 直接作为应答返回。
+//
+// 为什么要区分两种"不驻留"：
+//   · 迁移窗口内（源已交出、目标尚未 recover）——命令**没被受理**，调用方重试即可；
+//   · 其它（从未创建 / 迁移失败后停在磁盘）——重试永远不会成功，404/409 都不该
+//     让客户端无限循环；后者应引导运维走 recover 入口。
+// 早前统一回 404（"session not found"）把这两种混为一谈，迁移窗口内的命令会
+// 被客户端当作永久失败而丢弃。
+std::optional<http::response<http::string_body>> deny_unresident(session::Host* host,
+                                                                const domain::SessionId sid) {
+    if (host == nullptr) return err_res(503, "unavailable", "session host not assembled");
+    if (host->resident(sid)) return std::nullopt;
+    if (host->is_migrating(sid)) {
+        return err_res(409, "session_migrating", "session is migrating; retry shortly");
+    }
+    return err_res(404, "not_found", "session not resident");
+}
+
+
 // ── WS 连接（出站有界队列；单 io 线程序列化写）────────────────────────
 struct Sub {
     std::array<std::byte, 16> sid{};
@@ -1795,15 +1814,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         auto* host = impl.host();
         if (host == nullptr) return err_res(503, "unavailable", "session host not assembled");
         const auto shard = host->loop_of(*sid);
-        const bool resident = host->session(*sid) != nullptr;
+        const bool resident = host->resident(*sid);
         bj::object out;
         out["session_id"] = sid->str();
         out["shard_count"] = static_cast<uint64_t>(host->shard_count());
         out["bound"] = shard.has_value();
         if (shard.has_value()) out["shard"] = static_cast<uint64_t>(*shard);
         out["resident"] = resident;
-        // 迁移窗口（已改绑但目标尚未恢复）：命令此时会被拒，重试即可
-        out["migrating"] = shard.has_value() && !resident;
+        // 迁移窗口由迁移协议自己置位/清除，不由 bound&&!resident 推导：
+        // 搬迁失败后窗口已关（不驻留、也不在搬），那是"该 recover"而不是"请重试"。
+        const bool migrating = host->is_migrating(*sid);
+        out["migrating"] = migrating;
         return json_res(200, std::move(out));
     }
 
@@ -1853,6 +1874,48 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["session_id"] = sid_str;
         if (from.has_value()) out["from_shard"] = static_cast<uint64_t>(*from);
         out["target_shard"] = static_cast<uint64_t>(target_shard_idx);
+        out["note"] = "completion is observable via GET /v1/sessions/{id}/route";
+        return json_res(202, std::move(out));
+    }
+
+    // ── POST /v1/sessions/{id}/recover —— 把只在磁盘上的会话拉回运行态 ──
+    // 两个真实用途：
+    //   ① 迁移失败（目标 recover 失败）——out 事实已落、源已摘除，会话停在磁盘；
+    //   ② 未来的懒加载——不随启动期全量 recover。
+    // 只受理不等待（recover 要打开段存储 + 全量 fold，不能占住 API 线程）；
+    // 完成判据同样是 route 读面（resident 转 true）。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "recover") {
+        // 恢复会把会话拉进某个 loop 的内存与拍域——与迁移同级的全局运维动作。
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "session recovery is owner-only");
+        }
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto* host = impl.host();
+        if (host == nullptr) return err_res(503, "unavailable", "session host not assembled");
+        if (host->resident(*sid)) {
+            return err_res(409, "conflict", "session already resident");
+        }
+        if (host->is_migrating(*sid)) {
+            // 窗口未关就抢恢复，等于让两个 loop 同时打开同一目录的段存储。
+            return err_res(409, "session_migrating", "session is migrating; retry shortly");
+        }
+        const auto snap = impl.identity().snapshot();
+        if (snap->session(*sid) == nullptr) {
+            return err_res(404, "not_found", "session not found");
+        }
+        const std::string sid_str = sid->str();
+        const bool accepted = host->recover_async(*sid, [sid_str](Result<void> r) {
+            if (!r) {
+                OLY_LOG_WARN(api, "session recover failed sid={} code={} what={}", sid_str,
+                             r.error().code, r.error().message);
+            }
+        });
+        if (!accepted) return err_res(503, "unavailable", "recovery not accepted");
+        bj::object out;
+        out["accepted"] = true;
+        out["session_id"] = sid_str;
         out["note"] = "completion is observable via GET /v1/sessions/{id}/route";
         return json_res(202, std::move(out));
     }
@@ -2104,9 +2167,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
-        if (host == nullptr || host->session(*sid) == nullptr) {
-            return err_res(404, "not_found", "session not found");
-        }
+        if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
         {
             // 权限源双轨（与 messages 一致）：快照优先，缺则注册表直查
             const auto snap = impl.identity().snapshot();
@@ -2182,9 +2243,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
-        if (host == nullptr || host->session(*sid) == nullptr) {
-            return err_res(404, "not_found", "session not found");
-        }
+        if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
         // ⑥ 权限 decide（先于入队——非成员 Peer 调用零会话激活）。
         // 权限源双轨（同会话准入 F3 语义）：快照内无本会话 → 注册表直查。
         // 拒绝 = 命令登记为 denied（审计面 10 §4.10 契约不变：202 + command_id，
@@ -2236,9 +2295,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
-        if (host == nullptr || host->session(*sid) == nullptr) {
-            return err_res(404, "not_found", "session not found");
-        }
+        if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
 
         // GET /v1/sessions/{id}/messages?before_seq=&limit=（E2.2：尾窗投影 O(limit)，
         // 倒序收集；镜像缺失/深史走段存储 replay 兜底）

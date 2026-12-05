@@ -15,9 +15,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <string>
 #include <thread>
@@ -29,6 +31,16 @@ namespace {
 
 domain::PrincipalId pid_of(std::string_view s) {
     return domain::PrincipalId::from_string(s).value();
+}
+
+// 测试专用等待：条件只用**读面**判定（resident/is_migrating 都是 RCU 快照）。
+// 绝不在等待里读运行时状态——那是与被测 loop 的 data race。
+bool wait_until(const std::function<bool()>& fn, const int tries = 300) {
+    for (int i = 0; i < tries; ++i) {
+        if (fn()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
 }
 
 }   // namespace
@@ -110,10 +122,19 @@ TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][mi
 
     // ── 路由与归属都真的换了 ──────────────────────────────────────
     CHECK(host->loop_of(sess).value_or(999) == target);
-    CHECK(host->shard_mut(*from).session(sess) == nullptr);
-    REQUIRE(host->shard_mut(target).session(sess) != nullptr);
+    // 驻留判定走 RCU 读面（跨线程读 sessions_ 是 data race，测试也不例外）
+    const auto key = session::SessionRuntime::key(sess);
+    CHECK_FALSE(host->shard(*from).resident(key));
+    REQUIRE(host->shard(target).resident(key));
+    // 窗口已关：搬迁完成后不该残留"正在搬"
+    CHECK_FALSE(host->is_migrating(sess));
+    CHECK(host->resident(sess));
     CHECK(host->shard(*from).load() == load_from_before - 1);
     CHECK(host->shard(target).load() == load_target_before + 1);
+    // 预算表核算：迁移只改"会话落在哪个 loop"，不改分片数，也不改线程数
+    // （线程数 = 分片数，装配期定容）。这条断言防的是"随手把迁移实现成扩缩容"。
+    CHECK(host->shard_count() == 4);
+    CHECK(pool->size() == 4);
 
     // ── 新落点确实能受理命令（不是"搬过去了但接不上"）──────────────
     // 注意：运行期不读 registry 投影（loop 线程正在写），留到 stop() 后断言。
@@ -177,4 +198,106 @@ TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][mi
         // out 在 in 之前（先交出、后接管）
         CHECK(out_ev->seq < in_ev->seq);
     }
+}
+
+// 运维恢复（L1 剩余项）：迁移失败或停机后，会话只在磁盘——事件流完好、内存态没了。
+// 本用例把会话从运行态摘除（模拟该状态），再用运维入口拉回来，断言"磁盘能重建"。
+TEST_CASE("运维恢复：只在磁盘的会话可被拉回运行态", "[golden][migrate][host][recover]") {
+    const auto root_dir = std::filesystem::temp_directory_path() /
+                          ("oly-recover-host-" + UlidFactory{}.next().str());
+    const auto store_root = root_dir / "seg";
+    const auto snap_root = root_dir / "snap";
+
+    domain::DomainRegistry reg;
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto alice = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sess = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FDY").value();
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(reg.add_principal(r).has_value());
+        // I1：会话至少两名成员（不能自言自语）；恢复只需成员表，不挂驱动。
+        domain::Principal a;
+        a.id = alice;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(reg.add_principal(a).has_value());
+        domain::Session s;
+        s.id = sess;
+        s.owner = root;
+        s.canon = "月下庭院。";
+        s.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        s.members.push_back(domain::Member{alice, domain::SessionRole::Member, 0});
+        REQUIRE(reg.create_session(s).has_value());
+    }
+
+    auto pool = exec::LoopPool::create(2);
+    REQUIRE(pool.has_value());
+    auto snapshot = std::make_shared<const domain::IdentitySnapshot>(reg.identity_snapshot(1));
+    session::IdentitySource id_src = [snap = std::move(snapshot)] { return snap; };
+    session::Host::Deps hd{*pool, reg, std::move(id_src), 50, store_root, snap_root};
+    auto host = session::Host::create(hd);
+    REQUIRE(host.has_value());
+    REQUIRE(host->create_session(sess, 0).has_value());
+    const auto shard_idx = host->loop_of(sess);
+    REQUIRE(shard_idx.has_value());
+
+    host->start();
+    // 先产生一条已落盘的消息：恢复后必须能从事件流重建它（证明复的是磁盘上的历史）
+    session::Command c;
+    c.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
+    c.actor = root;
+    c.action = session::CmdAction::SendMessage;
+    c.text = "恢复前的消息";
+    REQUIRE(host->post(sess, c));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // ── 摘除运行时与段存储 = 会话"只在磁盘"（迁移失败后就是这个状态）──
+    {
+        session::Shard* sh = &host->shard_mut(*shard_idx);
+        std::promise<void> p;
+        auto f = p.get_future();
+        boost::asio::post(sh->io(), [sh, &p, sess] {
+            (void)sh->drop_session(sess);
+            p.set_value();
+        });
+        REQUIRE(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    }
+    CHECK_FALSE(host->resident(sess));
+    // 关键区分：不驻留**但不是**在搬——读面必须给出这个差别，否则客户端会把它
+    // 当作"迁移中"无限重试，而实际该走运维恢复。
+    CHECK_FALSE(host->is_migrating(sess));
+    CHECK(host->loop_of(sess) == shard_idx);   // 路由仍在（磁盘归属未变）
+
+    // ── 运维恢复 ──────────────────────────────────────────────────
+    std::atomic<bool> finished{false};
+    std::atomic<bool> recovered{false};
+    REQUIRE(host->recover_async(sess, [&](Result<void> r) {
+        recovered.store(r.has_value());
+        finished.store(true);
+    }));
+    REQUIRE(wait_until([&] { return finished.load(); }));
+    CHECK(recovered.load());
+    CHECK(host->resident(sess));
+    CHECK_FALSE(host->is_migrating(sess));
+
+    // 已驻留再恢复 = 失败可见（底层不静默忽略：报 session:exists，由 REST 层
+    // 翻译成 409；若底层静默成功，运维就无从知道"这次恢复什么也没做"）
+    std::atomic<bool> again_done{false};
+    std::atomic<bool> again_ok{true};
+    (void)host->recover_async(sess, [&](Result<void> r) {
+        again_ok.store(r.has_value());
+        again_done.store(true);
+    });
+    REQUIRE(wait_until([&] { return again_done.load(); }));
+    CHECK_FALSE(again_ok.load());
+
+    host->stop();
+
+    // 恢复后投影含恢复前已落盘的消息（从事件流重放，不是内存残留）
+    bool found = false;
+    for (const auto& m : reg.session(sess)->messages) {
+        if (m.text == "恢复前的消息") found = true;
+    }
+    CHECK(found);
 }

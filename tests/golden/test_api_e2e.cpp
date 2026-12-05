@@ -743,6 +743,16 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         CHECK(http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
                         R"({"text":"迁移之后还在吗？"})", rh)
                   .result_int() == 202);
+
+        // 运维恢复入口：门禁与"已驻留"竞态都必须是显式失败
+        const std::string rec_url = "/v1/sessions/" + sid.str() + "/recover";
+        CHECK(http_call(*port, http::verb::post, rec_url, "{}", ph).result_int() == 403);
+        // 已驻留 → 409：恢复会打开同一目录的段存储，与运行中的实例互斥
+        CHECK(http_call(*port, http::verb::post, rec_url, "{}", rh).result_int() == 409);
+        // 不存在的会话 → 404（不是 409：没有"可恢复的东西"）
+        CHECK(http_call(*port, http::verb::post,
+                        "/v1/sessions/01ARZ3NDEKTSV4RRFFQ69G5FZZ/recover", "{}", rh)
+                  .result_int() == 404);
     }
 
     s.stop();

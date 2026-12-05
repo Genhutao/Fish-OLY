@@ -98,6 +98,9 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
            GET /v1/sessions/{id}/route（归属分片：bound/resident/migrating）
            POST /v1/sessions/{id}/migrate（跨分片迁移，owner-only，202 只受理；
            完成判据 = route 读面的 shard/resident）
+           POST /v1/sessions/{id}/recover（把只在磁盘的会话拉回运行态，owner-only）
+           ── 受理语义：会话不驻留时区分 409 session_migrating（可重试）与
+              404 not resident（真不存在，或迁移失败后停在磁盘 → 走 recover）
 记忆       GET /v1/sessions/{id}/memory · GET /v1/sessions/{id}/memory/explain
            POST /v1/sessions/{id}/memory/reviews
 配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
