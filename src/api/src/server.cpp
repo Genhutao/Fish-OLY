@@ -964,6 +964,31 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/tier/status —— 归档读面（平台 Owner）：每流（会话/进程）的
+    // durable 游标、已入档游标与 lag，外加 sink 行数。运维据此判断"归档追平没有"，
+    // 而不是假定 202/启动成功就等于归档在跑。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "tier" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "tier status is owner-only");
+        bj::object out;
+        out["enabled"] = impl.owner->tier_enabled();
+        out["rows"] = impl.owner->tier_rows();
+        out["last_error"] = impl.owner->tier_last_error();
+        if (impl.owner->tier_enabled()) out["sink"] = impl.owner->tier_path().string();
+        bj::array streams;
+        for (const auto& st : impl.owner->tier_status()) {
+            bj::object e;
+            e["stream"] = st.stream;
+            e["lag"] = st.lag;
+            if (st.committed.has_value()) e["committed"] = *st.committed;
+            if (st.mirrored.has_value()) e["mirrored"] = *st.mirrored;
+            streams.push_back(std::move(e));
+        }
+        out["streams"] = std::move(streams);
+        return json_res(200, std::move(out));
+    }
+
     // GET /v1/process/events —— 进程流审计读面（平台 Owner）。
     // 与 config/history 的区别：后者是内存有界读面，这里是跨重启持久的
     // append-only 事实流（哈希链校验由 store 保证），可审计"谁改了配置的哪些键"。
@@ -3182,6 +3207,26 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!ps) return unexpected(ps.error());
     s->impl_->process_stream_ =
         std::make_unique<process::ProcessStream>(std::move(ps.value()));
+    // 归档装配（M2 开放·归档层）：目录空 = 关闭；启用即 fail-fast（归档配置写错
+    // 不该静默降级成"没有归档"，否则运维以为历史在，事故时才发现没有）。
+    // 进程流是唯一"单写者 + 线程安全读面"的流，装配期直接登记；会话流由各分片在
+    // 创建/恢复时登记（shard::attach_tier），迁移摘除时注销。
+    if (!cfg.tier_dir.empty()) {
+        auto sink = tier::FileSink::open(cfg.tier_dir);
+        if (!sink) return unexpected(sink.error());
+        s->tier_sink_ = std::move(sink.value());
+        tier::TierService::Options to;
+        to.tierer.batch_rows = cfg.tier_batch_rows;
+        to.interval_ms = cfg.tier_interval_ms;
+        s->tier_ = std::make_unique<tier::TierService>(*s->tier_sink_, to);
+        auto* ps_stream = s->impl_->process_stream_.get();
+        tier::EventSource src;
+        src.committed_seq = [ps_stream] { return ps_stream->durable_seq(); };
+        src.read_range = [ps_stream](const uint64_t from, const std::size_t limit) {
+            return ps_stream->replay(from, limit);
+        };
+        s->tier_->attach(tier::stream_key(ps_stream->stream()), std::move(src));
+    }
     // api io 池（E3.3）
     const auto n = std::max<std::size_t>(1, cfg.api_io_threads);
     for (std::size_t i = 0; i < n; ++i) {
@@ -3251,6 +3296,7 @@ session::Host& Server::bootstrap_host() {
             d.snapshot_writer = snapshot_writer_.get();
             d.snapshot_period_ms = cfg_.snapshot_period_ms;
         }
+        d.tier = tier_.get();   // 归档登记（空 = 关闭）：创建/恢复会话时挂读面
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));
@@ -3290,6 +3336,8 @@ Result<uint16_t> Server::start() {
     registry_.freeze_identity();
 
     net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
+    // 归档线先起（它只读 durable 游标，不参与写路径；早起来早追平）。
+    if (tier_ != nullptr) tier_->start();
     session_pool_->start();
     identity_pool_->start();
     for (auto& io : impl_->io_pool) {
@@ -3299,6 +3347,26 @@ Result<uint16_t> Server::start() {
         impl_->threads.emplace_back([raw = io.get()] { raw->run(); });
     }
     return impl_->port.value();
+}
+
+std::size_t Server::run_tier_once() {
+    return tier_ != nullptr ? tier_->run_once() : 0;
+}
+
+std::vector<tier::StreamStatus> Server::tier_status() const {
+    return tier_ != nullptr ? tier_->status() : std::vector<tier::StreamStatus>{};
+}
+
+std::uint64_t Server::tier_rows() const noexcept {
+    return tier_sink_ != nullptr ? tier_sink_->rows() : 0;
+}
+
+std::string Server::tier_last_error() const {
+    return tier_ != nullptr ? tier_->last_error() : std::string{};
+}
+
+std::filesystem::path Server::tier_path() const {
+    return tier_sink_ != nullptr ? tier_sink_->path() : std::filesystem::path{};
 }
 
 void Server::stop() noexcept {
@@ -3315,6 +3383,9 @@ void Server::stop() noexcept {
     }
     impl_->threads.clear();
     impl_->guards_.clear();
+    // 归档线在 host 收尾之前停：停机序里不该再起一轮可能很长的归档 pass；
+    // 未镜像的尾段由 sink 游标在下次启动续接（零重发/零丢失）。
+    if (tier_ != nullptr) tier_->stop();
     if (host_.has_value()) host_->quiesce();
     // R10 记忆册落盘：停机是唯一"无写入"的时刻（不会与写者线程争夺）。
     // 失败只告警：下次启动退回重放，不能因为它卡住停机。

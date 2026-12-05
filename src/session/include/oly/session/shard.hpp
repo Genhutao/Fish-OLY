@@ -27,6 +27,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace oly::tier {
+class TierService;
+}   // namespace oly::tier
+
 namespace oly::session {
 
 // 有界拍延迟环形（B11/E1.3）：容量固定，满则滚动覆盖——拍耗时观测数据源。
@@ -94,6 +98,9 @@ public:
         // C1 准入配额早退（空 = 旁路，既有黄金流不变）。只读水位判定，
         // 不写配额册——写侧唯一属网关（预留-结算）。
         std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume;
+        // 归档服务（空 = 关闭）：会话流在创建/恢复时登记、摘除时注销。
+        // 只登记读面（durable 游标 + read_range），不参与写路径。
+        tier::TierService* tier = nullptr;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -168,13 +175,20 @@ private:
     // 只在 loop 线程调用（读投影 + 读 committed 位点）。
     void sweep_snapshots(uint64_t now_ms);
 
+    // 归档登记（创建/恢复时）：把该会话的只读读面交给归档服务。
+    // 只在 loop 线程调用；tier_ == nullptr 时是 no-op（归档未装配）。
+    void attach_tier(domain::SessionId id, const std::shared_ptr<logdb::SegmentStore>& store);
+
     boost::asio::io_context& io_;
     exec::TickWheel wheel_;
     domain::DomainRegistry* registry_;
     IdentitySource identity_src_;   // 身份快照源（F3：透传至会话运行时，按需读取）
     uint64_t period_ms_ = 1000;
     std::filesystem::path store_root_, snapshot_root_;
-    std::unordered_map<uint64_t, std::unique_ptr<logdb::SegmentStore>> stores_;
+    // shared_ptr：归档服务登记同一实例的只读面（durable 游标 + read_range）。
+    // 用 shared_ptr 而不是裸引用：迁移摘除/会话析构可能发生在归档 pass 中途——
+    // 在途 mirror 持有一份所有权，读到的是"这一代"段存储，不会悬垂。
+    std::unordered_map<uint64_t, std::shared_ptr<logdb::SegmentStore>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     // 驻留读面（任意线程可查）：sessions_ 是 loop 独占容器，跨线程直接查就是
     // data race。COW 集合在创建/恢复/摘除时更新（写者恒为本 loop，单写者），
@@ -205,6 +219,7 @@ private:
     uint64_t beats_ = 0;                  // 拍计数（DEBUG 周期汇报节拍）
     uint64_t last_beat_ms_ = 0;           // D1：本分片拍域当前时刻（新会话时间锚）
     std::function<void(const events::EventEnvelope&)> sink_;
+    tier::TierService* tier_ = nullptr;   // 归档服务（空 = 关闭）
 };
 
 // ── 宿主：N loop × N 分片 ─────────────────────────────────────────────
@@ -241,6 +256,7 @@ public:
         uint32_t snapshot_period_ms = 0;                           // 0 = 关闭周期快照
         // C1 准入配额早退（空 = 旁路）
         std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume;
+        tier::TierService* tier = nullptr;   // 归档服务（空 = 关闭）
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

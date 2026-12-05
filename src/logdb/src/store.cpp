@@ -256,6 +256,10 @@ Result<SegmentStore> SegmentStore::open(const std::filesystem::path& dir,
     }
     // E2.5：重建批次边界索引（派生层；失败即拒——索引损坏不应静默降级为全扫描）
     if (auto r = s.build_index(); !r) return unexpected(r.error());
+    // 盘上已存在的记录即持久记录：三个读面投影与写者状态对齐后发布。
+    s.publish_cursors();
+    s.durable_proj_.store(s.committed_.has_value() ? *s.committed_ : kNoSeq,
+                          std::memory_order_release);
     return s;
 }
 
@@ -357,15 +361,28 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
 
     head_seq_ = seq;
     committed_ = seq - 1;   // 游标推进 = 数据在页缓存可见；持久由 sync() 收口
+    // 跨线程读面：先发布游标再入索引（读侧以 committed 为上界，不会读到
+    // "已可见但未入索引"的批——入索引紧随其后，落后也只影响 seek 快路径）。
+    publish_cursors();
     // E2.5：批次边界入索引（与落盘同序；写入失败不推进，索引不出现幽灵批）
-    index_.push_back(BatchIndex{batch_first_seq, cur_index_, batch_off, batch_anchor});
+    {
+        const std::unique_lock lk(*index_mu_);
+        index_.push_back(BatchIndex{batch_first_seq, cur_index_, batch_off, batch_anchor});
+    }
     return {};
 }
 
 Result<void> SegmentStore::sync() {
     if (cur_ == nullptr) return {};
-    if (opts_.fsync_on_commit) return sync_file(cur_.get());
-    std::fflush(cur_.get());   // 未启用 fsync：仅页缓存可见（压测/易失场景）
+    const auto fl = [this]() -> Result<void> {
+        if (opts_.fsync_on_commit) return sync_file(cur_.get());
+        std::fflush(cur_.get());   // 未启用 fsync：仅页缓存可见（压测/易失场景）
+        return {};
+    };
+    if (auto r = fl(); !r) return r;
+    // 持久游标推进：只有收口成功的记录才允许归档镜像消费。
+    durable_proj_.store(committed_.has_value() ? *committed_ : kNoSeq,
+                        std::memory_order_release);
     return {};
 }
 
@@ -374,14 +391,21 @@ Result<std::vector<events::EventEnvelope>> SegmentStore::read_range(const uint64
     // E2.5 段索引快路径：from_seq 落在某个批次边界之后 → 直接 seek 到该批次，
     // 跳过前置全链解码。链校验从索引锚点（该批首条的 prev_hash）起算——锚点在
     // 建立索引时已由全链校验确认，因此跳过的前缀不是"未验证"，而是"曾验证且不可变"。
-    if (!index_.empty() && from_seq > start_seq_) {
-        const auto it = std::upper_bound(
-            index_.begin(), index_.end(), from_seq,
-            [](const uint64_t v, const BatchIndex& e) { return v < e.first_seq; });
-        if (it != index_.begin()) {
-            const auto& b = *(it - 1);
-            return read_segments(false, b.seg, b.offset, b.first_seq, b.prev_hash, from_seq, limit);
+    // 索引快照在锁内只取一条锚点（拷贝出锁），磁盘读取不持锁——写者的 push_back
+    // 只被这一瞬阻塞，而不是整整一次读盘。
+    std::optional<BatchIndex> anchor;
+    {
+        const std::shared_lock lk(*index_mu_);
+        if (!index_.empty() && from_seq > start_seq_) {
+            const auto it = std::upper_bound(
+                index_.begin(), index_.end(), from_seq,
+                [](const uint64_t v, const BatchIndex& e) { return v < e.first_seq; });
+            if (it != index_.begin()) anchor = *(it - 1);
         }
+    }
+    if (anchor.has_value()) {
+        return read_segments(false, anchor->seg, anchor->offset, anchor->first_seq,
+                             anchor->prev_hash, from_seq, limit);
     }
     // 冷路径（索引空/从头读）：创世锚点起全链校验
     return read_segments(true, 0, kNoSeek, start_seq_, events::genesis_prev_hash, from_seq, limit);
@@ -391,6 +415,9 @@ Result<SegmentStore::TailRead> SegmentStore::read_tail(const uint64_t before_seq
                                                        const std::size_t limit,
                                                        const std::string_view type_filter,
                                                        const std::size_t record_budget) const {
+    // 读侧可能来自其它线程（REST 历史/归档镜像）：索引遍历全程持共享锁。
+    // 持锁不做长任务（只解码到凑满窗口即返回），写者 push_back 的等待有界。
+    const std::shared_lock index_lk(*index_mu_);
     TailRead out;
     if (limit == 0 || index_.empty()) return out;
     const std::size_t budget =
@@ -468,7 +495,8 @@ Result<SegmentStore::TailRead> SegmentStore::read_tail(const uint64_t before_seq
 Result<void> SegmentStore::build_index() {
     // 派生层（N2 可重建）：按批头重建边界索引。每批只解码首条取链锚点，
     // 不重复解码全量记录（O(批次) 而非 O(记录) 的解码成本）。
-    index_.clear();
+    // open() 期单线程调用，但重建也可能是运维动作 → 独占写锁保护。
+    std::vector<BatchIndex> built;
     const auto segs = list_segments(dir_);
     uint64_t expect_seq = start_seq_;
     for (std::size_t si = 0; si < segs.size(); ++si) {
@@ -489,12 +517,16 @@ Result<void> SegmentStore::build_index() {
                 return unexpected(err("logdb:corrupt", "index seq discontinuity at seq " +
                                                            std::to_string(expect_seq)));
             }
-            index_.push_back(BatchIndex{first.value().seq, read_file_index(segs[si]),
-                                        static_cast<std::uintmax_t>(off), first.value().prev_hash});
+            built.push_back(BatchIndex{first.value().seq, read_file_index(segs[si]),
+                                       static_cast<std::uintmax_t>(off), first.value().prev_hash});
             expect_seq += static_cast<uint64_t>(wires.size());
         }
     }
-    OLY_LOG_DEBUG(logdb, "logdb index built batches={} head={}", index_.size(), expect_seq);
+    {
+        const std::unique_lock lk(*index_mu_);
+        index_ = std::move(built);
+    }
+    OLY_LOG_DEBUG(logdb, "logdb index built batches={} head={}", index_batches(), expect_seq);
     return {};
 }
 
@@ -519,7 +551,17 @@ Result<std::vector<events::EventEnvelope>> SegmentStore::read_segments(
     for (std::size_t si = start_pos; si < segs.size(); ++si) {
         const auto& path = segs[si];
         auto seg = open_segment_checked(path, stream_);
-        if (!seg) return unexpected(seg.error());
+        if (!seg) {
+            // 末段容忍（与 P23 尾部断批同纪律）：滚动中的新段可能只写了半截段头，
+            // 读侧与写侧并发时就会撞上。它不是"已封存数据损坏"，而是"尾部还没长好"——
+            // 照样返回已读到的完好前缀；非末段仍是硬错误（中间缺段 = 真损坏）。
+            if (si + 1 == segs.size()) {
+                OLY_LOG_WARN(logdb, "logdb tail_segment_incomplete dir={} seg={}",
+                             dir_.string(), path.string());
+                break;
+            }
+            return unexpected(seg.error());
+        }
         const std::unique_ptr<std::FILE, FileCloser> f(seg.value().f);
         if (si == start_pos && offset != kNoSeek) {
             if (std::fseek(f.get(), static_cast<long>(offset), SEEK_SET) != 0) {

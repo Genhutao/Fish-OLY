@@ -86,6 +86,8 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 **本轮已落地（原触发项）**：C4 保留最新完整轮 + C2 缩水观测；U3 别名常量与 B2 结构查询规范化；`Store::publish` 派生缓存复用；召回 explain 读面与谱系 `memory_visible` 硬过滤；空根会话位点 0 fork 修复；`decision.recorded` 的 BYOM / 网关来源归因尾字段（`request_ref` / `remote` / `credential_id`）与 explain 读面；配置运维读面（`GET /v1/configs/envelope` 生效包络、`GET /v1/config/history` 谁在何时改了哪些键，有界 RCU、非真相源）；时间旅行 `GET /v1/sessions/{id}/state?at_seq=`（`recover_at` 与启动恢复共用同一 fold）；文档承诺的四个只读路由全部补齐（`GET /v1/me/sessions`、`/v1/personas/{id}/versions[/seq]`、`/v1/quotas/me`、`/v1/sessions/{id}/members`，均从身份快照/配额册派生）；三个身份写路由补齐（`PUT /v1/personas/{id}/card`、`POST /v1/sessions/{id}/members`、`PUT /v1/sessions/{id}/members/{pid}/role`，经身份分片异步生效，权限裁决沿用 domain::check）；进程流基础设施（`src/process` 模块 + `config.patched` 事实 + `GET /v1/process/events` owner-only 审计读面，append-only + 哈希链、跨重启可审计）；**L1 迁移前置：可交接状态显式化**（`MigratableState` 只装事件流与快照都不含的纯内存态，`export_migratable` 拒绝在途批、`import_migratable` 先全量校验后一次提交并重算 committed 镜像；`LaneQueue` 分道导出/导入；`ReflectionCursor` 提升到命名空间级；零丢失零重复证伪测试）。
 
+**归档层装配**（`src/tier` 从"实现了没装配"变为生产路径：`FileSink` 是 PG sink 的换型实现——append-only 行式归档、游标从文件内容派生（不存第二份元数据）、尾部半行打开时截断、坏行打开失败；`TierService` 注册表 + 归档线（预算表 `archive=1`，只在启用时存在；不借会话 loop/api io/compute 池）；装配面默认 `<root>/tier`（`OLY_TIER_DIR` 可关/改），会话流在分片创建/恢复时登记、迁移摘除时注销，进程流装配期登记；**只镜像 `durable` 前缀**（`SegmentStore::durable_seq()` 在 sync 收口后推进，与 `committed` 区分），跨线程读面（`read_range`/`read_tail`/`index_batches`）走索引读写锁 + 游标原子投影；`GET /v1/tier/status` owner-only 读面；e2e 覆盖"消息/配置热调入档 + 重启零重发"）。
+
 **L1 迁移窗口协议**（`session.migrate.out` / `.in` 两条事实；`MigrationPlan` 带 `state_digest` 供两侧核对；`begin_migration` 导出+落事实+冻结源，冻结后 `enqueue` 返回 `Enqueue::Migrated`、`drain/on_tick` 不再执行；`finish_migration` 先全量校验 import、后落 in 事实，两侧 cutoff/digest 必须逐字相同；跨 store 实例接管测试 + 反向验证）。
 
 **L1 装配层接线**（`SessionRouter` 接入 Host：`Host::create` 建表、引导期 bind 与 M0 取模同值故行为不变、路由优先查表回落取模；`Host::migrate_session` 是唯一 rebind 入口，跨 loop 异步两阶段 —— 源 loop 导出+落 out 事实+冻结+`drop_session` 摘除 runtime/store 后改绑，目标 loop `recover_session`+`finish_migration`；`loop_of`/`route_count` 只读读面；`tests/golden/test_session_migrate_host.cpp` 覆盖路由/归属/新落点受理/两条事实与反向验证）。
@@ -116,7 +118,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 | M2 开放 | 身份同步 | `share.offered` / `share.accepted`、binding 通知 | `persona.card_changed` 事件与 `persona.updated` 投影已接；分享/绑定协议零实现 |
 | M2 开放 | 技能开放 | 插件宿主（MCP 形态）、清单签名 | 技能目录 `StaticProvider` + `SkillCatalog` + ToolHost 接线已接（快照恒完整） |
 | M2 开放 | 开放 API | 第三方 service token（scope 限定）、只读 + 显式回复网关 | 现有 token 鉴权（`token → principal`，无 scope/kind）与 REST / WS |
-| M2 开放 | 归档层 | PG sink 实例装配、历史深查询、冷段对象存储 | `src/tier` 已实现（PG mirror 接口 + `mirrored_seq` 游标对齐 + 冷段占位），**未装配到 server_main** |
+| M2 开放 | 归档层 | 真实 PG sink、历史深查询、冷段对象存储 | **已装配**：`FileSink`（PG 同接口的换型实现）+ 归档线（预算表 archive）+ 会话/进程流登记 + `GET /v1/tier/status`；只镜像 durable 前缀、按流游标、重启零重发（e2e 证伪）。未完成：libpq 实例、按归档查询的深史 REST、冷段上传（接口在位、无生产者） |
 | M2 开放 | 多节点 | 真 TCP/TLS 传输、primary-backup 段复制、跨节点迁移 | `src/rpc` 通道换型点（Local/Loop transport 共享同一 handler 与调用面）、`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | 配额账本与水位读面 |

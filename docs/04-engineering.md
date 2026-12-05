@@ -20,7 +20,8 @@
 
 ### 4. 阻塞纪律（硬规则）
 
-- reactor 线程零阻塞 IO：磁盘走 writer 车道，模型走网关异步通道，归档走 tiering 池；
+- reactor 线程零阻塞 IO：磁盘走 writer 车道，模型走网关异步通道，归档走归档线（预算表 `archive=1`，
+  只在启用归档时存在；不借会话 loop（阻塞拍）、不借 api io（阻塞请求）、不借 compute 池（其契约是纯计算））；
 - 限定等待完成后立即 cancel，无无界等待；
 - 协程禁止捕获悬垂 lambda（Release 独有 SIGSEGV 的根因即捕获型协程 lambda 悬垂）；
 - 派生层锁内只做内存操作，磁盘 IO 与 replay 一律在锁外；

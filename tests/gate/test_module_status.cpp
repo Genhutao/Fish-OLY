@@ -43,7 +43,9 @@ constexpr Module kModules[] = {
     {"rpc", Status::Experimental, "跨节点通道：单节点部署，随集群形态接线"},
     {"schedule", Status::Experimental, "宿主级排程：缺 caller-driven 后台车道调用方"},
     {"artifact", Status::Experimental, "版本化制品：内置工具为纯函数，无热重载需求"},
-    {"tier", Status::Experimental, "PG 归档分层：部署无 PG，冷存是换型点"},
+    {"tier", Status::Wired,
+     "归档层：文件 sink（PG/对象存储是换型点）+ 归档线（预算表 archive=1）+ GET /v1/tier/status；"
+     "只镜像 durable 前缀，不在写/恢复路径"},
     {"reflection", Status::Experimental,
      "LLM 批化抽取框架：确定性抽取已并入 session 反思（18 §5.6），本模块待真实 LLM"},
     // C1：配额册此前**从未被实例化**（网关/准入都有代码，生产却永远拿 nullptr）。

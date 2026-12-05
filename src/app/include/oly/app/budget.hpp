@@ -33,7 +33,8 @@ struct ThreadBudget {
                                                const std::size_t api_io_threads,
                                                const std::size_t gateway_loops = 0,
                                                const std::size_t llm_io_threads = 0,
-                                               const std::size_t compute_threads = 0) {
+                                               const std::size_t compute_threads = 0,
+                                               const std::size_t archive_threads = 0) {
         ThreadBudget b;
         b.rows = {
             {"main", 1, "入口保活"},
@@ -47,6 +48,7 @@ struct ThreadBudget {
             {"compute_pool", compute_threads, "CPU offload（召回等纯计算，满即内联回退）"},
             {"memory_writer", 1, "M2 记忆册单写者（submit+publish 不占会话 loop）"},
             {"snapshot_writer", 1, "R2 周期快照单写者（编码+哈希+落盘不占会话 loop）"},
+            {"archive", archive_threads, "归档线（tier 启用时 1；I/O 面，不借 loop/io/compute）"},
         };
         return b;
     }
@@ -59,7 +61,8 @@ struct ThreadBudget {
         const std::size_t log_writer_threads, const std::size_t store_writer_threads,
         const std::size_t gateway_threads = 0, const std::size_t llm_io_threads = 0,
         const std::size_t compute_threads = 0, const std::size_t memory_writer_threads = 1,
-        const std::size_t snapshot_writer_threads = 1) const {
+        const std::size_t snapshot_writer_threads = 1,
+        const std::size_t archive_threads = 0) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
@@ -68,6 +71,7 @@ struct ThreadBudget {
             {"llm_io", llm_io_threads}, {"compute_pool", compute_threads},
             {"memory_writer", memory_writer_threads},
             {"snapshot_writer", snapshot_writer_threads},
+            {"archive", archive_threads},
         };
         std::vector<Row> mismatch;
         for (const auto& r : rows) {

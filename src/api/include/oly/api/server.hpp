@@ -24,6 +24,8 @@
 #include "oly/session/shard.hpp"
 #include "oly/session/snapshot_writer.hpp"
 #include "oly/session/toolhost.hpp"
+#include "oly/tier/file_sink.hpp"
+#include "oly/tier/service.hpp"
 #include "oly/tool/builtin_tools.hpp"
 #include "oly/tool/tool_executor.hpp"
 
@@ -95,6 +97,12 @@ struct ServerConfig {
     // 平台配置Owner：热调是平台级动作，不挂在任何会话上。在正式世界级授权面
     // 落地前，显式指定引导 root 为唯一持有者（不靠"随便哪个会话的 Owner"兜底）。
     std::optional<domain::PrincipalId> platform_owner{};
+    // 归档（M2 开放·归档层）：目录空 = 关闭。启用时装配文件 sink + 归档线
+    // （预算表 archive=1），只镜像**已持久收口**的前缀（durable 游标），
+    // 不在写/恢复关键路径上。PG sink 是同一接口的换型实现。
+    std::filesystem::path tier_dir;
+    uint32_t tier_interval_ms = 1000;    // 归档线轮询间隔（0 = 只手动 run_tier_once）
+    std::size_t tier_batch_rows = 512;   // 单批镜像行数（批次摊销）
     // 技能清单（部署下发，OLY_SKILLS_FILE；空 = Skills 槽缺席）。
     // 只描述"模型能调用什么"，不伪造实现：清单里的技能必须有对应工具声明，
     // 否则模型会按清单去调用不存在的工具。
@@ -236,6 +244,16 @@ public:
 
     const ServerConfig& config() const noexcept { return cfg_; }
 
+    // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
+    // 未启用的部署：enabled=false、run_tier_once()==0、status 空表——
+    // 与"启用了但还没东西可镜像"区分得开。
+    bool tier_enabled() const noexcept { return tier_ != nullptr; }
+    std::size_t run_tier_once();                     // 一轮镜像（与归档线同一 pass 路径）
+    std::vector<tier::StreamStatus> tier_status() const;
+    std::uint64_t tier_rows() const noexcept;
+    std::string tier_last_error() const;
+    std::filesystem::path tier_path() const;
+
     // C1 配额读面（运维用）：nullptr = 未装配（读面返回 enabled=false）。
     quota::Ledger* quota_ledger() const noexcept { return quota_; }
     // 配额时钟位点（ms）：与会话拍域同一基准（会话以启动为 0 建立拍轮）。
@@ -291,6 +309,10 @@ private:
     std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
+    // 归档（声明序：sink 先于服务 → 析构时服务先停，sink 后走）。
+    // 两者都声明在 impl_ 之后 → 先于 impl_（进程流）析构，服务不会读已亡的流。
+    std::unique_ptr<tier::FileSink> tier_sink_;
+    std::unique_ptr<tier::TierService> tier_;
     quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
     uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
     // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——

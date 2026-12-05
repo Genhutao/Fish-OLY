@@ -9,11 +9,15 @@
 #include "oly/events/envelope.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -34,8 +38,46 @@ public:
                                      events::StreamRef stream,
                                      uint64_t start_seq,
                                      StoreOptions options = {});
-    SegmentStore(SegmentStore&&) noexcept = default;
-    SegmentStore& operator=(SegmentStore&&) noexcept = default;
+    // 移动语义手写：游标投影是 std::atomic（不可移动/复制），默认移动会被删除；
+    // 而 open() 返回值与分片搬 store 都依赖移动。索引锁是 unique_ptr（可移动）。
+    SegmentStore(SegmentStore&& o) noexcept
+        : dir_(std::move(o.dir_)),
+          stream_(o.stream_),
+          opts_(o.opts_),
+          start_seq_(o.start_seq_),
+          head_seq_(o.head_seq_),
+          committed_(o.committed_),
+          prev_hash_(o.prev_hash_),
+          cur_(std::move(o.cur_)),
+          cur_bytes_(o.cur_bytes_),
+          cur_index_(o.cur_index_),
+          head_proj_(o.head_proj_.load(std::memory_order_relaxed)),
+          committed_proj_(o.committed_proj_.load(std::memory_order_relaxed)),
+          durable_proj_(o.durable_proj_.load(std::memory_order_relaxed)),
+          index_mu_(std::move(o.index_mu_)),
+          index_(std::move(o.index_)) {}
+    SegmentStore& operator=(SegmentStore&& o) noexcept {
+        if (this == &o) return *this;
+        dir_ = std::move(o.dir_);
+        stream_ = o.stream_;
+        opts_ = o.opts_;
+        start_seq_ = o.start_seq_;
+        head_seq_ = o.head_seq_;
+        committed_ = o.committed_;
+        prev_hash_ = o.prev_hash_;
+        cur_ = std::move(o.cur_);
+        cur_bytes_ = o.cur_bytes_;
+        cur_index_ = o.cur_index_;
+        head_proj_.store(o.head_proj_.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+        committed_proj_.store(o.committed_proj_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+        durable_proj_.store(o.durable_proj_.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+        index_mu_ = std::move(o.index_mu_);
+        index_ = std::move(o.index_);
+        return *this;
+    }
     ~SegmentStore() = default;
     SegmentStore(const SegmentStore&) = delete;
     SegmentStore& operator=(const SegmentStore&) = delete;
@@ -53,11 +95,22 @@ public:
     Result<void> sync();
 
     // 完成游标（05 §3：由它驱动发布与应答）。空 = 尚无已提交记录。
-    std::optional<uint64_t> committed_seq() const noexcept { return committed_; }
+    // 跨线程可读（归档/读面）：返回值来自写者发布的原子投影，不是 plain 成员。
+    std::optional<uint64_t> committed_seq() const noexcept {
+        return unpack(committed_proj_.load(std::memory_order_acquire));
+    }
+
+    // 持久游标：sync() 收口之后才推进（committed 在 write_batch 时就已推进，
+    // 两者在页缓存与磁盘之间有一段窗口）。归档只允许消费**已收口**前缀——
+    // "drain ≠ 已提交"在这里的字面含义：镜像了未 fsync 的记录，崩溃后会留下
+    // 归档里有、事实流里没有的尾段。
+    std::optional<uint64_t> durable_seq() const noexcept {
+        return unpack(durable_proj_.load(std::memory_order_acquire));
+    }
 
     // 写端下一条待写 seq（append 用 stream 分配时的权威来源）。空流 = start_seq。
     // 只读、无副作用；调用方据此构造 envelope.seq，避免自行推导造成双源漂移。
-    uint64_t head_seq() const noexcept { return head_seq_; }
+    uint64_t head_seq() const noexcept { return head_proj_.load(std::memory_order_acquire); }
 
     // 从 from_seq（含）读取至多 limit 条。**E2.5 段索引快路径**：索引命中的
     // from_seq 直接 seek 到所属批次，跳过前置全链解码（链校验从索引锚点起算——
@@ -87,7 +140,10 @@ public:
                                std::size_t record_budget = 0) const;
 
     // 索引规模（观测/基准用；派生层，N2 可重建）
-    std::size_t index_batches() const noexcept { return index_.size(); }
+    std::size_t index_batches() const noexcept {
+        const std::shared_lock lk(*index_mu_);
+        return index_.size();
+    }
 
 private:
     SegmentStore() = default;
@@ -116,6 +172,18 @@ private:
         void operator()(std::FILE* f) const noexcept;
     };
 
+    // 游标投影的哨兵：seq 是真实数据域（0..UINT64_MAX-1），留最后一位表示"尚无记录"。
+    static constexpr uint64_t kNoSeq = std::numeric_limits<uint64_t>::max();
+    static std::optional<uint64_t> unpack(const uint64_t v) noexcept {
+        return v == kNoSeq ? std::nullopt : std::optional<uint64_t>{v};
+    }
+    // 发布游标：写者（唯一）改完 plain 成员后调用；release 保证此前写入可见。
+    void publish_cursors() noexcept {
+        head_proj_.store(head_seq_, std::memory_order_release);
+        committed_proj_.store(committed_.has_value() ? *committed_ : kNoSeq,
+                              std::memory_order_release);
+    }
+
     std::filesystem::path dir_;
     events::StreamRef stream_{};
     StoreOptions opts_{};
@@ -126,6 +194,17 @@ private:
     std::unique_ptr<std::FILE, FileCloser> cur_;   // 当前写段
     std::uintmax_t cur_bytes_ = 0;
     uint32_t cur_index_ = 0;
+    // 读侧（REST 历史 / 归档镜像）可能来自其它线程：plain 成员只归写者线程所有，
+    // 跨线程读面一律走下面三个原子投影（单写者发布，读侧无锁）。
+    std::atomic<uint64_t> head_proj_{0};
+    std::atomic<uint64_t> committed_proj_{kNoSeq};
+    std::atomic<uint64_t> durable_proj_{kNoSeq};
+    // 批次索引：写者 push_back（可能重分配）与读侧遍历并发 = UB。
+    // 读少写多 → 读写锁（读共享/写独占），只护索引，不护文件 I/O。
+    // unique_ptr 而非值成员：SegmentStore 必须保持可移动（open 返回、分片搬 store），
+    // 而 shared_mutex 不可移动。索引本就是派生层，这点间接成本无意义优化。
+    mutable std::unique_ptr<std::shared_mutex> index_mu_ =
+        std::make_unique<std::shared_mutex>();
     std::vector<BatchIndex> index_;   // E2.5：批次边界索引（按 first_seq 升序）
 };
 

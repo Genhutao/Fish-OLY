@@ -1,5 +1,8 @@
 #include "oly/session/shard.hpp"
 
+#include "oly/tier/service.hpp"
+#include "oly/tier/tier.hpp"
+
 #include "oly/exec/beat_pump.hpp"
 #include "oly/log/log.hpp"
 
@@ -79,7 +82,8 @@ Shard::Shard(const Deps deps, Channel&& ch)
       snapshot_period_ms_(deps.snapshot_period_ms),
       quota_consume_(std::move(deps.quota_consume)),
       inbox_(std::move(ch)),
-      sink_(std::move(deps.sink)) {}
+      sink_(std::move(deps.sink)),
+      tier_(deps.tier) {}
 
 Shard::~Shard() {
     // 生命周期契约：pool.stop() 先于分片析构；拍泵协程捕获 this，通道随 io 一并消亡
@@ -92,7 +96,7 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     auto store = logdb::SegmentStore::open(
         store_root_ / id.str(), events::StreamRef{events::StreamKind::Session, id.bytes()}, 0);
     if (!store) return unexpected(store.error());
-    auto owned = std::make_unique<logdb::SegmentStore>(std::move(store.value()));
+    auto owned = std::make_shared<logdb::SegmentStore>(std::move(store.value()));
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
@@ -119,8 +123,9 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
-    stores_.emplace(k, std::move(owned));
+    stores_.emplace(k, owned);
     resident_.insert(k);   // 驻留读面：此后任意线程可见"在这一片"
+    attach_tier(id, owned);   // 归档登记（空服务 = no-op）
     OLY_LOG_DEBUG(session, "session create sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -132,7 +137,7 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     auto store = logdb::SegmentStore::open(
         store_root_ / id.str(), events::StreamRef{events::StreamKind::Session, id.bytes()}, 0);
     if (!store) return unexpected(store.error());
-    auto owned = std::make_unique<logdb::SegmentStore>(std::move(store.value()));
+    auto owned = std::make_shared<logdb::SegmentStore>(std::move(store.value()));
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
@@ -164,8 +169,9 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
-    stores_.emplace(k, std::move(owned));
+    stores_.emplace(k, owned);
     resident_.insert(k);
+    attach_tier(id, owned);   // 恢复同样可归档（重启后从 sink 游标续接）
     OLY_LOG_DEBUG(session, "session recover sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -280,12 +286,31 @@ SessionRuntime* Shard::session(const domain::SessionId id) noexcept {
 
 bool Shard::drop_session(const domain::SessionId id) {
     const uint64_t k = SessionRuntime::key(id);
+    // 先注销归档：在途 mirror 已持有 store 的 shared_ptr，注销后仍能安全读完本代段存储。
+    if (tier_ != nullptr) {
+        (void)tier_->detach(tier::stream_key(
+            events::StreamRef{events::StreamKind::Session, id.bytes()}));
+    }
     // 顺序不可交换：runtime 持有 store 指针与完成回调，先析构 runtime 才能安全释放 store。
     const bool removed = sessions_.erase(k) > 0;
     stores_.erase(k);
     if (removed) resident_.erase(k);   // 与 sessions_ 同步摘除驻留标记
     // 轮转扫描序里可能残留本键：sweep 找不到 session 会跳过，下一轮重建即自然剔除。
     return removed;
+}
+
+void Shard::attach_tier(const domain::SessionId id,
+                        const std::shared_ptr<logdb::SegmentStore>& store) {
+    if (tier_ == nullptr) return;
+    tier::EventSource src;
+    // 只镜像已收口前缀：committed 在页缓存可见时就推进，归档要的是 durable。
+    src.committed_seq = [st = store] { return st->durable_seq(); };
+    src.read_range = [st = store](const uint64_t from, const std::size_t limit) {
+        return st->read_range(from, limit);
+    };
+    tier_->attach(
+        tier::stream_key(events::StreamRef{events::StreamKind::Session, id.bytes()}),
+        std::move(src));
 }
 
 void Shard::quiesce() {
@@ -350,7 +375,7 @@ Result<Host> Host::create(const Deps deps) {
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
                       deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
                       deps.tool_executor, deps.tool_backend, deps.snapshot_writer,
-                      deps.snapshot_period_ms, deps.quota_consume};
+                      deps.snapshot_period_ms, deps.quota_consume, deps.tier};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

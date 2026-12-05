@@ -5,8 +5,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -337,4 +340,82 @@ TEST_CASE("P1 尾读：只解码末尾若干批，窗口与全量切片逐位一
     for (std::size_t i = 0; i < 5; ++i) {
         REQUIRE(again->events[i].hash == tail->events[i].hash);
     }
+}
+
+TEST_CASE("持久游标：committed 先于 sync 推进，durable 只在收口后推进", "[logdb][durable]") {
+    const TempDir dir("durable");
+    uint64_t clock = 5000;
+    oly::UlidFactory f([&] { return clock++; });
+    auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0);
+    REQUIRE(store.has_value());
+
+    std::vector<oly::events::EventEnvelope> b1;
+    for (uint64_t i = 0; i < 4; ++i) b1.push_back(make_event(f, "message.appended", i));
+    REQUIRE(store->append(b1).has_value());
+    CHECK(store->committed_seq() == std::optional<uint64_t>{3});
+    CHECK(store->durable_seq() == std::optional<uint64_t>{3});   // append = 落盘+收口
+
+    std::vector<oly::events::EventEnvelope> b2;
+    for (uint64_t i = 0; i < 4; ++i) b2.push_back(make_event(f, "message.appended", 100 + i));
+    REQUIRE(store->write_batch(b2, /*page_flush=*/true).has_value());
+    CHECK(store->committed_seq() == std::optional<uint64_t>{7});   // 可见
+    CHECK(store->durable_seq() == std::optional<uint64_t>{3});     // 未收口 → 不可归档
+
+    REQUIRE(store->sync().has_value());
+    CHECK(store->durable_seq() == std::optional<uint64_t>{7});
+
+    // 重开：盘上记录数即持久前缀
+    auto reopened = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0);
+    REQUIRE(reopened.has_value());
+    CHECK(reopened->committed_seq() == std::optional<uint64_t>{7});
+    CHECK(reopened->durable_seq() == std::optional<uint64_t>{7});
+}
+
+TEST_CASE("跨线程读面：写者 append 与读者 read_range 并发（索引/游标无撕裂）",
+          "[logdb][concurrency]") {
+    const TempDir dir("concurrent");
+    uint64_t clock = 9000;
+    oly::UlidFactory f([&] { return clock++; });
+    auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0);
+    REQUIRE(store.has_value());
+
+    constexpr uint64_t kBatches = 120;
+    constexpr uint64_t kPer = 4;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> bad{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            // 与写者并发：索引在追加、磁盘在增长——不得撕裂/失败/读到错序
+            auto r = store->read_range(0, 100000);
+            if (!r.has_value()) {
+                bad.fetch_add(1);
+                continue;
+            }
+            uint64_t expect = 0;
+            for (const auto& e : r.value()) {
+                if (e.seq != expect) {
+                    bad.fetch_add(1);
+                    break;
+                }
+                ++expect;
+            }
+            (void)store->durable_seq();
+            (void)store->index_batches();
+        }
+    });
+    for (uint64_t b = 0; b < kBatches; ++b) {
+        std::vector<oly::events::EventEnvelope> batch;
+        for (uint64_t i = 0; i < kPer; ++i) {
+            batch.push_back(make_event(f, "message.appended", b * kPer + i));
+        }
+        REQUIRE(store->append(batch).has_value());
+    }
+    stop.store(true);
+    reader.join();
+
+    CHECK(bad.load() == 0);
+    auto all = store->read_range(0, 100000);
+    REQUIRE(all.has_value());
+    CHECK(all->size() == kBatches * kPer);
+    CHECK(store->durable_seq() == std::optional<uint64_t>{kBatches * kPer - 1});
 }

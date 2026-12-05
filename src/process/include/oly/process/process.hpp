@@ -102,6 +102,13 @@ public:
     // 已提交到的最后 seq（与 replay 同锁，避免读到 append 中途的 committed_）。
     uint64_t committed_seq() const;
 
+    // 已持久收口的最后 seq（空 = 尚无记录）。归档镜像只允许消费这个前缀——
+    // committed 在页缓存可见时就推进，durable 要等 sync 收口。
+    std::optional<uint64_t> durable_seq() const;
+
+    // 流标识（归档 sink 的游标键用；与 store 内一致）。
+    const events::StreamRef& stream() const noexcept { return stream_; }
+
 private:
     ProcessStream() = default;
     // 进程事实的统一写入：单写者短临界区 + seq 取 store 写端游标 + 哈希链 seal。

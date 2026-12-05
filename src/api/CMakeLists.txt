@@ -6,7 +6,7 @@ if(NOT TARGET Boost::json)
     return()
 endif()
 
-oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::events Oly::logdb Oly::session Oly::process Oly::log Boost::json)
+oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::events Oly::logdb Oly::session Oly::process Oly::tier Oly::log Boost::json)
 target_sources(oly_api PRIVATE
     src/server.cpp)
 if(MSVC)

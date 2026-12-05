@@ -149,4 +149,10 @@ uint64_t ProcessStream::committed_seq() const {
     return store_->committed_seq().value_or(0);
 }
 
+std::optional<uint64_t> ProcessStream::durable_seq() const {
+    if (store_ == nullptr) return std::nullopt;
+    // 游标投影是原子的（store 单写者发布，读侧无锁）；与 append 不构成数据竞争。
+    return store_->durable_seq();
+}
+
 }   // namespace oly::process

@@ -245,6 +245,17 @@ int main(const int argc, char** argv) {
                      quota_limits.world.cap,
                      static_cast<unsigned long long>(quota_limits.world.window_ms));
     }
+    // 归档（M2 开放·归档层）：默认 <root>/tier 启用文件 sink（PG sink 的换型实现）。
+    // 目录空 = 关闭；`OLY_TIER_DIR` 显式给空串可关闭（测试/易失形态）。
+    cfg.tier_interval_ms = static_cast<uint32_t>(
+        size_from_env("OLY_TIER_INTERVAL_MS", 1000, 0, 3600000));
+    cfg.tier_batch_rows = size_from_env("OLY_TIER_BATCH_ROWS", 512, 1, 65536);
+    if (const char* tier_env = std::getenv("OLY_TIER_DIR");
+        tier_env != nullptr && *tier_env != '\0') {
+        cfg.tier_dir = tier_env;
+    } else {
+        cfg.tier_dir = root_dir / "tier";
+    }
     // R4 运营下发通道：包络从文件注入（缺省 = 进程内常量包络）。
     // 与内部写死的 Envelope{} 相比，这条通道让"平台承诺边界"可以由运营侧下发，
     // 而不必改编译产物。坏配置直接启动失败（见 load_envelope 的纪律）。
@@ -448,12 +459,13 @@ int main(const int argc, char** argv) {
 
     // 线程预算断言（P25/E4）：启动即核对，预算外线程 = 架构回归
     {
+        const std::size_t archive_threads = cfg.tier_dir.empty() ? 0 : 1;
         const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads,
                                                        gdeps.loop_count, llm_io_threads,
-                                                       compute_threads);
+                                                       compute_threads, archive_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
-                                     cfg.snapshot_period_ms != 0 ? 1 : 0);
+                                     cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -464,6 +476,12 @@ int main(const int argc, char** argv) {
         }
     }
 
+    if (!cfg.tier_dir.empty()) {
+        OLY_LOG_INFO(app, "tier archive enabled dir={} interval_ms={} batch={}",
+                     cfg.tier_dir.string(), cfg.tier_interval_ms, cfg.tier_batch_rows);
+    } else {
+        OLY_LOG_WARN(app, "tier archive disabled（OLY_TIER_DIR 为空）");
+    }
     OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root",
                  static_cast<unsigned>(*actual), sid.str());
 

@@ -107,6 +107,8 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
            部分字段补丁；202 = 已发表+广播排入，完成判据 = 读面 applied == true）
            GET/PATCH /v1/config · GET /v1/config/history（gateway 段在同一补丁内）
            GET /v1/process/events?since=&limit=（进程流审计，owner-only）
+           GET /v1/tier/status（归档读面，owner-only：每流 committed/mirrored/lag +
+           sink 行数；`enabled=false` = 该部署未启用归档）
            （未接：GET/PUT /v1/configs/{scope}、DELETE /v1/configs/{scope}/{key}）
 配额       GET /v1/quota · GET /v1/quotas/me
            （未接：PUT /v1/quotas/me/allocations）
@@ -138,6 +140,7 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
 | persona.card_changed | `persona.updated` | 附 diff 摘要与版本 |
 | memory.updated / cost.recorded | 不下发 | 内部审计面 |
 | config.patched（进程流） | 不下发 | owner-only `GET /v1/process/events` 审计；append-only + 哈希链 |
+| （全部流）归档镜像 | 不下发 | L2 归档：只镜像**已持久收口**前缀（durable 游标），按流游标对齐、跨重启零重发；运维看 `GET /v1/tier/status` |
 | envelope.applied（进程流） | 不下发 | 平台承诺边界变更：revision + 字段名 + 内容指纹（不记值）；与 config.patched 分开，因为"动了旋钮"与"改了承诺"审计价值不同 |
 | session.migrate.out / .in | 不下发 | 迁移审计面：cutoff_seq + loop + state_digest（out/in 两侧须逐字相同）；重放按未知事件忽略，不改投影 |
 | director.* | `director` | source=director，房间可见 |

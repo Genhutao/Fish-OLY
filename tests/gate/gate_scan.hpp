@@ -119,6 +119,29 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/logdb/src/store.cpp", "std::fflush(", "段存储 page_flush（两段式第一段）"},
         {"src/logdb/src/store.cpp", "fsync(", "段存储持久化收口（sync）"},
         {"src/logdb/src/store.cpp", "_commit(", "Windows 持久化收口（_commit）"},
+        // 索引读侧并发面（归档/历史读面跨线程读段存储）：读共享/写独占。
+        // 只护批次索引（写者 append-only，读者只取锚点/窗口），不护文件 I/O；
+        // 游标另有原子投影，读侧零锁。写者临界区 = 一次 push_back。
+        {"src/logdb/include/oly/logdb/store.hpp", "std::shared_mutex", "批次索引读写面（读共享）"},
+        {"src/logdb/src/store.cpp", "std::shared_lock", "索引读侧共享锁（read_range/read_tail）"},
+        {"src/logdb/include/oly/logdb/store.hpp", "std::shared_lock", "index_batches 读面（共享锁）"},
+        {"src/logdb/src/store.cpp", "std::unique_lock", "索引写侧独占（append/build_index）"},
+        // 归档 sink（PG 的换型实现）：文件 sink 是归档面唯一落盘者，跑在归档线上
+        // （archive=1，预算表登记），不在 loop/io 线程上；锁只护 staging 与游标表。
+        {"src/tier/src/file_sink.cpp", "std::fopen(", "归档 sink 唯一落盘属主（归档线）"},
+        {"src/tier/src/file_sink.cpp", "std::fwrite(", "归档 sink 批次追加"},
+        {"src/tier/src/file_sink.cpp", "std::fread(", "归档 sink 打开时扫描游标"},
+        {"src/tier/src/file_sink.cpp", "std::fflush(", "归档 sink 批次收口"},
+        {"src/tier/include/oly/tier/file_sink.hpp", "std::mutex", "归档 sink staging/游标表"},
+        {"src/tier/src/file_sink.cpp", "std::scoped_lock", "归档 sink staging/游标表"},
+        // 归档线：固定 1（预算表 archive，启用时），与 memory_writer/snapshot_writer
+        // 同形态——是 I/O 面，跑在 loop 上会阻塞拍，跑在 compute 池违反其"纯计算"契约。
+        {"src/tier/include/oly/tier/service.hpp", "std::thread", "归档线（预算表 archive）"},
+        {"src/tier/include/oly/tier/service.hpp", "std::mutex", "注册表/状态缓存 + pass 串行化"},
+        {"src/tier/include/oly/tier/service.hpp", "std::condition_variable", "归档线等待间隔"},
+        {"src/tier/src/service.cpp", "std::thread", "归档线启动"},
+        {"src/tier/src/service.cpp", "std::scoped_lock", "注册表/状态短临界区"},
+        {"src/tier/src/service.cpp", "std::unique_lock", "归档线按间隔等待（可中断）"},
         // 快照落盘：tmp 写入 + rename；由 SnapshotWriter 单写者线程调用，不在会话 loop。
         {"src/session/src/snapshot.cpp", "std::fopen(", "快照落盘/装载（tmp+rename）"},
         {"src/session/src/snapshot.cpp", "std::fwrite(", "快照落盘（单写者线程）"},

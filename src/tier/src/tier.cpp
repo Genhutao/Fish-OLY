@@ -10,13 +10,26 @@ namespace {
 constexpr char kHex[] = "0123456789abcdef";
 }   // namespace
 
-Tierer::Tierer(EventSource src, PgSink& sink, const TiererOptions opts)
-    : src_(std::move(src)), sink_(sink), opts_(opts) {}
+std::string stream_key(const events::StreamRef& stream) {
+    std::string out;
+    out.reserve(4 + stream.id.size() * 2);
+    out += std::to_string(static_cast<int>(stream.kind));
+    out.push_back(':');
+    for (const auto b : stream.id) {
+        const auto v = std::to_integer<uint8_t>(b);
+        out.push_back(kHex[v >> 4]);
+        out.push_back(kHex[v & 0x0F]);
+    }
+    return out;
+}
+
+Tierer::Tierer(EventSource src, PgSink& sink, std::string stream, const TiererOptions opts)
+    : src_(std::move(src)), sink_(sink), stream_(std::move(stream)), opts_(opts) {}
 
 Result<void> Tierer::sync_from_sink() {
-    const auto remote = sink_.last_mirrored_seq();
+    const auto remote = sink_.last_mirrored_seq(stream_);
     if (!remote.has_value()) {
-        // sink 尚无镜像：保持本地游标（本地是属主状态，sink 只是投影）。
+        // sink 尚无该流镜像：保持本地游标（本地是属主状态，sink 只是投影）。
         return {};
     }
     // 对齐：取 max(本地, sink)——sink 落后（commit 未收口）时从本地续推；
@@ -30,14 +43,7 @@ MirrorRow to_row(const events::EventEnvelope& e) {
     // 查询侧负责——归档镜像保持"原样保存、不做 schema 投影"的边界纪律）。
     MirrorRow r;
     r.seq = e.seq;
-    // 流标识：kind 数字 + ULID 文本（归档镜像保原样；解析是查询侧职责）
-    r.stream = std::to_string(static_cast<int>(e.stream.kind));
-    r.stream += ':';
-    for (const auto b : e.stream.id) {
-        const auto v = std::to_integer<uint8_t>(b);
-        r.stream.push_back(kHex[v >> 4]);
-        r.stream.push_back(kHex[v & 0x0F]);
-    }
+    r.stream = stream_key(e.stream);
     r.type = e.type;
     r.ts_ms = static_cast<uint64_t>(e.wall_ms);
     const auto canon = events::canonical_bytes(e);
@@ -53,20 +59,23 @@ MirrorRow to_row(const events::EventEnvelope& e) {
 Result<std::size_t> Tierer::mirror() {
     (void)sync_from_sink();
     const auto committed = src_.committed_seq();
-    if (!committed.has_value()) return 0;   // 尚无已提交记录
+    if (!committed.has_value()) return 0;   // 尚无已持久记录
 
-    const uint64_t from = mirrored_.has_value() ? *mirrored_ + 1 : 1;
-    if (*committed + 1 < from) {
+    // seq 域从 0 起（会话/进程流创世即 seq=0）：空游标 → 从 0 读。
+    if (mirrored_.has_value() && *committed < *mirrored_) {
         return unexpected(err("tier:committed-behind",
-                              "committed 游标落后于镜像游标（源被回滚？宁拒勿猜）"));
+                              "持久游标落后于镜像游标（源被回滚？宁拒勿猜）"));
     }
-    const uint64_t lag_now = *committed + 1 - from;
+    const uint64_t from = mirrored_.has_value() ? *mirrored_ + 1 : 0;
+    // 未镜像记录数：seq 连续无空洞 → committed - 已镜像上界。
+    const uint64_t seen = mirrored_.has_value() ? *mirrored_ + 1 : 0;
+    const uint64_t lag_now = *committed + 1 - seen;
     if (lag_now < opts_.min_lag_to_run) return 0;
 
     auto records = src_.read_range(from, opts_.batch_rows);
     if (!records.has_value()) return unexpected(records.error());
-    // completed-cursor 纪律：源可能返回超过 committed 的记录（读面未裁剪）——
-    // 只镜像 committed 及之前（未提交记录对 tierer 不可见：drain ≠ 已提交）。
+    // completed-cursor 纪律：源可能返回超过持久游标的记录（读面未裁剪）——
+    // 只镜像已收口前缀（未收口记录对 tierer 不可见：drain ≠ 已提交）。
     std::vector<events::EventEnvelope> visible;
     visible.reserve(records->size());
     for (auto& e : *records) {
@@ -80,7 +89,7 @@ Result<std::size_t> Tierer::mirror() {
     rows.reserve(records->size());
     for (const auto& e : *records) rows.push_back(to_row(e));
 
-    // 批量 COPY 三段式；任一步失败 → 整批丢弃、游标不动（05 §8：PG 不可用
+    // 批量 COPY 三段式；任一步失败 → 整批丢弃、游标不动（05 §8：归档不可用
     // 只影响归档，镜像重试等价——源记录不可变，重投幂等）。
     if (const auto b = sink_.begin_copy(); !b.has_value()) return unexpected(b.error());
     if (const auto c = sink_.copy(rows); !c.has_value()) return unexpected(c.error());
@@ -95,7 +104,8 @@ std::size_t Tierer::mirror_cold_segments() {
     std::size_t n = 0;
     for (const auto& [name, bytes] : src_.cold_segments()) {
         // 去重下界 = 本轮计数；真实 sink 幂等（同名段重复上传覆盖同键）。
-        if (sink_.attach_cold_segment(name, std::span{bytes.data(), bytes.size()})
+        if (sink_.attach_cold_segment(stream_, name,
+                                      std::span{bytes.data(), bytes.size()})
                 .has_value()) {
             ++n;
         }
@@ -107,8 +117,8 @@ std::size_t Tierer::mirror_cold_segments() {
 uint64_t Tierer::lag() const noexcept {
     const auto committed = src_.committed_seq();
     if (!committed.has_value()) return 0;
-    if (!mirrored_.has_value()) return *committed;
-    return *committed > *mirrored_ ? *committed - *mirrored_ : 0;
+    const uint64_t seen = mirrored_.has_value() ? *mirrored_ + 1 : 0;
+    return *committed + 1 > seen ? *committed + 1 - seen : 0;
 }
 
 }   // namespace oly::tier
