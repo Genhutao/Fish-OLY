@@ -98,7 +98,7 @@ TEST_CASE("归档装配 e2e：会话/进程流镜像、owner 读面、重启零�
     const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
     const std::string sess_key =
-        tier::stream_key(events::StreamRef{events::StreamKind::Session, sid.bytes()});
+        events::stream_key(events::StreamRef{events::StreamKind::Session, sid.bytes()});
 
     oly::api::ServerConfig cfg;
     cfg.store_root = dir.path / "seg";

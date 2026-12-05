@@ -10,19 +10,6 @@ namespace {
 constexpr char kHex[] = "0123456789abcdef";
 }   // namespace
 
-std::string stream_key(const events::StreamRef& stream) {
-    std::string out;
-    out.reserve(4 + stream.id.size() * 2);
-    out += std::to_string(static_cast<int>(stream.kind));
-    out.push_back(':');
-    for (const auto b : stream.id) {
-        const auto v = std::to_integer<uint8_t>(b);
-        out.push_back(kHex[v >> 4]);
-        out.push_back(kHex[v & 0x0F]);
-    }
-    return out;
-}
-
 Tierer::Tierer(EventSource src, PgSink& sink, std::string stream, const TiererOptions opts)
     : src_(std::move(src)), sink_(sink), stream_(std::move(stream)), opts_(opts) {}
 
@@ -43,7 +30,7 @@ MirrorRow to_row(const events::EventEnvelope& e) {
     // 查询侧负责——归档镜像保持"原样保存、不做 schema 投影"的边界纪律）。
     MirrorRow r;
     r.seq = e.seq;
-    r.stream = stream_key(e.stream);
+    r.stream = events::stream_key(e.stream);
     r.type = e.type;
     r.ts_ms = static_cast<uint64_t>(e.wall_ms);
     const auto canon = events::canonical_bytes(e);

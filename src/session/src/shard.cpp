@@ -1,5 +1,6 @@
 #include "oly/session/shard.hpp"
 
+#include "oly/replica/replica.hpp"
 #include "oly/tier/service.hpp"
 #include "oly/tier/tier.hpp"
 
@@ -83,7 +84,8 @@ Shard::Shard(const Deps deps, Channel&& ch)
       quota_consume_(std::move(deps.quota_consume)),
       inbox_(std::move(ch)),
       sink_(std::move(deps.sink)),
-      tier_(deps.tier) {}
+      tier_(deps.tier),
+      replica_(deps.replica) {}
 
 Shard::~Shard() {
     // 生命周期契约：pool.stop() 先于分片析构；拍泵协程捕获 this，通道随 io 一并消亡
@@ -125,7 +127,8 @@ Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const 
     sessions_.emplace(k, std::move(up));
     stores_.emplace(k, owned);
     resident_.insert(k);   // 驻留读面：此后任意线程可见"在这一片"
-    attach_tier(id, owned);   // 归档登记（空服务 = no-op）
+    attach_tier(id, owned);      // 归档登记（空服务 = no-op）
+    attach_replica(id, owned);   // 复制登记（空服务 = no-op）
     OLY_LOG_DEBUG(session, "session create sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -171,7 +174,8 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
     sessions_.emplace(k, std::move(up));
     stores_.emplace(k, owned);
     resident_.insert(k);
-    attach_tier(id, owned);   // 恢复同样可归档（重启后从 sink 游标续接）
+    attach_tier(id, owned);      // 恢复同样可归档（重启后从 sink 游标续接）
+    attach_replica(id, owned);   // 恢复同样可复制（游标从备份侧派生）
     OLY_LOG_DEBUG(session, "session recover sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -286,11 +290,11 @@ SessionRuntime* Shard::session(const domain::SessionId id) noexcept {
 
 bool Shard::drop_session(const domain::SessionId id) {
     const uint64_t k = SessionRuntime::key(id);
-    // 先注销归档：在途 mirror 已持有 store 的 shared_ptr，注销后仍能安全读完本代段存储。
-    if (tier_ != nullptr) {
-        (void)tier_->detach(tier::stream_key(
-            events::StreamRef{events::StreamKind::Session, id.bytes()}));
-    }
+    // 先注销归档/复制：在途 pass 已持有 store 的 shared_ptr，注销后仍能安全读完
+    // 本代段存储（不会悬垂，也不会把"已摘除的会话"继续往外送）。
+    const auto key = events::stream_key(events::StreamRef{events::StreamKind::Session, id.bytes()});
+    if (tier_ != nullptr) (void)tier_->detach(key);
+    if (replica_ != nullptr) (void)replica_->detach(key);
     // 顺序不可交换：runtime 持有 store 指针与完成回调，先析构 runtime 才能安全释放 store。
     const bool removed = sessions_.erase(k) > 0;
     stores_.erase(k);
@@ -309,7 +313,21 @@ void Shard::attach_tier(const domain::SessionId id,
         return st->read_range(from, limit);
     };
     tier_->attach(
-        tier::stream_key(events::StreamRef{events::StreamKind::Session, id.bytes()}),
+        events::stream_key(events::StreamRef{events::StreamKind::Session, id.bytes()}),
+        std::move(src));
+}
+
+void Shard::attach_replica(const domain::SessionId id,
+                           const std::shared_ptr<logdb::SegmentStore>& store) {
+    if (replica_ == nullptr) return;
+    replica::StreamSource src;
+    // 只送已收口前缀（与归档同一条判据）：页缓存里有、盘上没有的记录不得进入副本。
+    src.durable_seq = [st = store] { return st->durable_seq(); };
+    src.read_range = [st = store](const uint64_t from, const std::size_t limit) {
+        return st->read_range(from, limit);
+    };
+    replica_->attach(
+        events::stream_key(events::StreamRef{events::StreamKind::Session, id.bytes()}),
         std::move(src));
 }
 
@@ -375,7 +393,7 @@ Result<Host> Host::create(const Deps deps) {
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
                       deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
                       deps.tool_executor, deps.tool_backend, deps.snapshot_writer,
-                      deps.snapshot_period_ms, deps.quota_consume, deps.tier};
+                      deps.snapshot_period_ms, deps.quota_consume, deps.tier, deps.replica};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

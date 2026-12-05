@@ -18,6 +18,7 @@
 #include "oly/memory/memory_writer.hpp"
 #include "oly/quota/quota.hpp"
 #include "oly/relation/relation.hpp"
+#include "oly/replica/replica.hpp"
 #include "oly/sandbox/sandbox.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/identity/shard.hpp"
@@ -39,6 +40,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
+
+namespace oly::rpc {
+class TcpTransport;
+class TcpServer;
+}   // namespace oly::rpc
 
 namespace oly::api {
 
@@ -103,6 +111,22 @@ struct ServerConfig {
     std::filesystem::path tier_dir;
     uint32_t tier_interval_ms = 1000;    // 归档线轮询间隔（0 = 只手动 run_tier_once）
     std::size_t tier_batch_rows = 512;   // 单批镜像行数（批次摊销）
+    // 主备复制（M2 多节点·数据面）：**两个角色独立配置**——"往哪送"与"从哪接"是
+    // 两件不同的事，用一个"主/备"开关表达会强迫运维二选一（而双向/多副本拓扑合法）。
+    //   发送（primary）：peer_node 非空 → 逐流把**已持久前缀**送到该节点；
+    //   收包（backup） ：listen = true → 接受副本；落盘布局 = 段存储原样，
+    //                    接管 = 把 replica_root 当 store_root 起一次恢复。
+    //                    listen_port = 0 表示临时端口（测试/同机多实例）。
+    // 发送侧不存本地游标（每轮向备份要 durable 游标），收包侧验证而不重封链。
+    std::string replica_peer_node;                        // 空 = 不发送
+    std::string replica_peer_host = "127.0.0.1";
+    uint16_t replica_peer_port = 0;
+    bool replica_listen = false;                          // true = 接受副本
+    uint16_t replica_listen_port = 0;                     // 0 = 临时端口
+    std::filesystem::path replica_root;                   // 空 = <store_root>/../replica
+    uint32_t replica_interval_ms = 1000;                  // 复制线周期（0 = 只手动追平）
+    std::size_t replica_batch_rows = 512;                 // 单批记录数
+
     // 技能清单（部署下发，OLY_SKILLS_FILE；空 = Skills 槽缺席）。
     // 只描述"模型能调用什么"，不伪造实现：清单里的技能必须有对应工具声明，
     // 否则模型会按清单去调用不存在的工具。
@@ -254,6 +278,19 @@ public:
     std::string tier_last_error() const;
     std::filesystem::path tier_path() const;
 
+    // ── 复制读面 / 手动追平（运维与测试）────────────────────────────────
+    // 发送面是否存在（备份角色没有它：连 shipper 都不建）
+    bool replica_ship_enabled() const noexcept { return replica_shipper_ != nullptr; }
+    bool replica_receive_enabled() const noexcept { return replica_receiver_ != nullptr; }
+    uint16_t replica_port() const noexcept { return replica_port_; }
+    std::size_t run_replica_once();                  // 一轮（与复制线同一 pass 路径）
+    std::vector<replica::StreamStatus> replica_status() const;
+    std::string replica_last_error() const;
+    std::string replica_peer() const noexcept { return cfg_.replica_peer_node; }
+    // 收包侧观测：已建流 + 各自持久游标（备份节点"我收到了什么"）。
+    std::vector<std::pair<std::string, std::optional<std::uint64_t>>> replica_received() const;
+    std::filesystem::path replica_root() const;
+
     // C1 配额读面（运维用）：nullptr = 未装配（读面返回 enabled=false）。
     quota::Ledger* quota_ledger() const noexcept { return quota_; }
     // 配额时钟位点（ms）：与会话拍域同一基准（会话以启动为 0 建立拍轮）。
@@ -313,6 +350,15 @@ private:
     // 两者都声明在 impl_ 之后 → 先于 impl_（进程流）析构，服务不会读已亡的流。
     std::unique_ptr<tier::FileSink> tier_sink_;
     std::unique_ptr<tier::TierService> tier_;
+    // 复制（声明序 = 依赖序）：传输/收包 → 发送适配 → 服务。析构逆序先停服务，
+    // 传输与收包仍在，在途 call 不会打到已亡对象。Shipper 走基类 unique_ptr
+    // （虚析构）：具体实现是 server.cpp 的本地类型，头文件不必认识它。
+    std::unique_ptr<rpc::TcpTransport> replica_transport_;
+    std::unique_ptr<replica::Shipper> replica_shipper_;
+    std::unique_ptr<replica::Receiver> replica_receiver_;
+    std::unique_ptr<rpc::TcpServer> replica_server_;
+    std::unique_ptr<replica::ReplicaService> replica_;
+    uint16_t replica_port_ = 0;
     quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
     uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
     // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——

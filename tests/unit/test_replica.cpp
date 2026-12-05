@@ -1,0 +1,379 @@
+// 主备复制（M2 多节点·数据面）单测。
+// 验收（每条都对应一条可证伪的实现承诺）：
+//   ① 批量编解码：逐帧 hash 校验；截断/越界/坏帧/尾随字节一律拒绝；
+//   ② 收包：重发幂等（回包丢失后的重投不该变成 seq-mismatch）、缺口显式失败、
+//      链分叉拒绝（不"自愈"成两份各自合法的副本）；
+//   ③ 发送：游标只认**备份的持久游标**（未收口 → 重发而不是推进）、失败不推进、
+//      追平后零重发；
+//   ④ 重启：游标从盘上派生（零重发）；备份比源新 → 显式错误（不猜）。
+#include <catch2/catch_test_macros.hpp>
+
+#include "oly/core/id.hpp"
+#include "oly/core/ulid.hpp"
+#include "oly/events/envelope.hpp"
+#include "oly/logdb/store.hpp"
+#include "oly/replica/replica.hpp"
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace oly;
+using namespace oly::replica;
+using namespace oly::events;
+
+namespace {
+
+const SessionId kSid = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FDY").value();
+const SessionId kOther = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FEZ").value();
+
+std::string key_of(const SessionId& sid) {
+    return events::stream_key(StreamRef{StreamKind::Session, sid.bytes()});
+}
+
+EventEnvelope make_event(const uint64_t seq, const SessionId& sid = kSid) {
+    EventEnvelope e;
+    e.stream = StreamRef{StreamKind::Session, sid.bytes()};
+    e.seq = seq;
+    e.type = "message.appended";
+    e.wall_ms = 1000 + static_cast<int64_t>(seq);
+    return e;
+}
+
+// 从 prev 起手工接一条链：复制收包侧必须看到**已封链**的记录（生产上这些记录
+// 来自源段存储的 read_range）。未接链的 envelope 会被判 chain-mismatch。
+std::vector<EventEnvelope> make_chain(const ContentId& prev, const uint64_t first_seq,
+                                      const uint64_t n) {
+    std::vector<EventEnvelope> out;
+    ContentId head = prev;
+    for (uint64_t i = 0; i < n; ++i) {
+        EventEnvelope e = make_event(first_seq + i);
+        e.prev_hash = head;
+        seal(e);
+        head = e.hash;
+        out.push_back(e);
+    }
+    return out;
+}
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const std::string& tag)
+        : path(std::filesystem::temp_directory_path() /
+               ("oly-replica-" + tag + "-" + UlidFactory{}.next().str())) {}
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::shared_ptr<logdb::SegmentStore> make_store(const std::filesystem::path& dir,
+                                                const SessionId& sid = kSid) {
+    auto st = logdb::SegmentStore::open(dir / sid.str(),
+                                        StreamRef{StreamKind::Session, sid.bytes()}, 0);
+    REQUIRE(st.has_value());
+    return std::make_shared<logdb::SegmentStore>(std::move(st.value()));
+}
+
+void append_n(const std::shared_ptr<logdb::SegmentStore>& st, const uint64_t first,
+              const uint64_t n) {
+    std::vector<EventEnvelope> batch;
+    for (uint64_t i = 0; i < n; ++i) batch.push_back(make_event(first + i));
+    REQUIRE(st->append(batch).has_value());
+}
+
+StreamSource source_of(const std::shared_ptr<logdb::SegmentStore>& st) {
+    StreamSource s;
+    s.durable_seq = [st] { return st->durable_seq(); };
+    s.read_range = [st](const uint64_t from, const std::size_t limit) {
+        return st->read_range(from, limit);
+    };
+    return s;
+}
+
+// 同进程的备份面（等价 rpc::LocalTransport 这一档）：cursor/append 直调收包侧。
+class LoopShipper final : public Shipper {
+public:
+    explicit LoopShipper(Receiver& r) : r_(r) {}
+    Result<std::optional<uint64_t>> durable_cursor(const std::string_view stream) override {
+        return r_.durable_cursor(stream);
+    }
+    Result<void> append(const std::string_view stream, const std::string_view payload) override {
+        if (fail_next > 0) {
+            --fail_next;
+            return unexpected(err("test:down", "injected transport failure"));
+        }
+        const auto r = r_.append(stream, payload);
+        if (!r) return unexpected(r.error());
+        return {};
+    }
+    int fail_next = 0;
+
+private:
+    Receiver& r_;
+};
+
+// 游标可控的备份面（用来构造"备份比源新"的分叉形态）。
+class FixedCursorShipper final : public Shipper {
+public:
+    explicit FixedCursorShipper(const std::optional<uint64_t> cur) : cur_(cur) {}
+    Result<std::optional<uint64_t>> durable_cursor(std::string_view) override { return cur_; }
+    Result<void> append(std::string_view, std::string_view) override { return {}; }
+    std::optional<uint64_t> cur_;
+};
+
+const StreamStatus* find_status(const std::vector<StreamStatus>& v, const std::string_view key) {
+    for (const auto& s : v) {
+        if (s.stream == key) return &s;
+    }
+    return nullptr;
+}
+
+}   // namespace
+
+TEST_CASE("批量载荷：往返一致；截断/越界/坏帧/尾随字节一律拒绝", "[replica][batch]") {
+    const auto batch = make_chain(genesis_prev_hash, 0, 3);
+
+    const std::string payload = encode_batch(batch);
+    const auto back = decode_batch(payload);
+    REQUIRE(back.has_value());
+    REQUIRE(back.value().size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(back.value()[i].seq == i);
+        CHECK(back.value()[i].hash == batch[i].hash);   // 逐帧 hash 由 decode 校验
+        CHECK(back.value()[i].prev_hash == batch[i].prev_hash);
+        CHECK(back.value()[i].type == "message.appended");
+    }
+
+    // ① 截断：少一个字节 → 帧长度与剩余不符
+    const auto cut = decode_batch(std::string_view(payload).substr(0, payload.size() - 1));
+    CHECK_FALSE(cut.has_value());
+
+    // ② 尾随字节：不是"忽略多余"，而是拒绝（帧边界必须精确）
+    const auto trailing = decode_batch(payload + std::string(1, 'x'));
+    CHECK_FALSE(trailing.has_value());
+
+    // ③ 坏帧：改一个 payload 字节（hash 与规范字节不再一致）
+    std::string tampered = payload;
+    tampered[tampered.size() - 3] = static_cast<char>(0x7F);
+    CHECK_FALSE(decode_batch(tampered).has_value());
+
+    // ④ 空载荷 / 巨量 count：不得分配无界内存
+    CHECK_FALSE(decode_batch("").has_value());
+    std::string bomb(4, '\0');
+    bomb[0] = static_cast<char>(0xFF);
+    bomb[1] = static_cast<char>(0xFF);
+    bomb[2] = static_cast<char>(0xFF);
+    bomb[3] = static_cast<char>(0xFF);
+    CHECK_FALSE(decode_batch(bomb).has_value());
+}
+
+TEST_CASE("收包：幂等重发、缺口失败、分叉拒绝、持久游标只在收口后推进",
+          "[replica][receiver]") {
+    const TempDir dir("recv");
+    Receiver recv(dir.path);
+    const auto key = key_of(kSid);
+
+    const auto whole = make_chain(genesis_prev_hash, 0, 5);   // 一条完整链 0..4
+    const std::vector<EventEnvelope> first(whole.begin(), whole.begin() + 3);
+    // 收包只到页缓存：committed 前进，durable 不动（发送侧只认 durable）
+    REQUIRE(recv.append(key, encode_batch(first)).has_value());
+    CHECK(recv.durable_cursor(key) == std::nullopt);
+    REQUIRE(recv.store(key) != nullptr);
+    CHECK(recv.store(key)->committed_seq() == std::optional<uint64_t>{2});
+
+    REQUIRE(recv.sync_all().has_value());
+    CHECK(recv.durable_cursor(key) == std::optional<uint64_t>{2});
+
+    // 重发同一批（回包丢失后的重投）：幂等，不重复、不报错
+    REQUIRE(recv.append(key, encode_batch(first)).has_value());
+    CHECK(recv.store(key)->committed_seq() == std::optional<uint64_t>{2});
+    CHECK(recv.streams().size() == 1);
+
+    // 部分重叠：只追加尾部（尾部首条的 prev_hash 必须接上本地链头）
+    const std::vector<EventEnvelope> more(whole.begin() + 2, whole.end());   // seq 2,3,4
+    REQUIRE(recv.append(key, encode_batch(more)).has_value());
+    CHECK(recv.store(key)->committed_seq() == std::optional<uint64_t>{4});
+
+    // 缺口：跳过 seq=5 直接送 6 → 显式失败（复制里没有"本地补一条"）
+    auto gap_batch = make_chain(whole.back().hash, 6, 1);   // 跳到 6（缺 5）
+    const auto gap = recv.append(key, encode_batch(gap_batch));
+    REQUIRE_FALSE(gap.has_value());
+    CHECK(gap.error().code == "replica:seq-mismatch");
+
+    // 分叉：seq 正确、prev_hash 接不上本地链头 → 拒绝（而不是静默重封成另一条链）
+    EventEnvelope fork = make_event(5);
+    fork.prev_hash = genesis_prev_hash;   // 人为打断链
+    seal(fork);
+    const auto split = recv.append(key, encode_batch(std::vector<EventEnvelope>{fork}));
+    REQUIRE_FALSE(split.has_value());
+    CHECK(split.error().code == "replica:chain-mismatch");
+
+    // 非会话流显式拒绝（本批只复制会话流）
+    const auto sealed_one = make_chain(genesis_prev_hash, 0, 1);
+    const auto unsupported = recv.append(events::stream_key(StreamRef{StreamKind::Process, {}}),
+                                         encode_batch(sealed_one));
+    REQUIRE_FALSE(unsupported.has_value());
+    CHECK(unsupported.error().code == "replica:unsupported-stream");
+}
+
+TEST_CASE("发送：只认备份持久游标——未收口重发、收口后零重发、失败不推进",
+          "[replica][service]") {
+    const TempDir dir("ship");
+    auto src = make_store(dir.path / "src");
+    append_n(src, 0, 4);   // 源 durable = 3
+
+    Receiver recv(dir.path / "backup");
+    LoopShipper shipper(recv);
+    ReplicaService::Options opt;
+    opt.interval_ms = 0;   // 手动 pass（测试要确定性）
+    opt.batch_rows = 2;    // 单轮单批：一轮最多 2 条（游标只认备份持久值）
+    ReplicaService svc(&shipper, opt);
+    const auto key = key_of(kSid);
+    svc.attach(key, source_of(src));
+
+    // 本轮送第一批（0..1）
+    CHECK(svc.run_once() == 2);
+    // 备份未收口 → 持久游标仍空 → 下一轮**从原处重发同一窗口**（幂等，不是推进）。
+    // 这一条是纪律②的可证伪面：若改成按本地游标推进，这里会返回 0 且备份缺一段。
+    CHECK(svc.run_once() == 2);
+    CHECK(recv.store(key)->committed_seq() == std::optional<uint64_t>{1});
+
+    // 备份收口 → 游标推进 → 下一轮从 2 起
+    REQUIRE(recv.sync_all().has_value());
+    CHECK(recv.durable_cursor(key) == std::optional<uint64_t>{1});
+    CHECK(svc.run_once() == 2);
+    REQUIRE(recv.sync_all().has_value());
+    CHECK(recv.durable_cursor(key) == std::optional<uint64_t>{3});
+    CHECK(svc.run_once() == 0);   // 追平 → 零重发
+    {
+        const auto st = svc.status();
+        const auto* row = find_status(st, key);
+        REQUIRE(row != nullptr);
+        CHECK(row->source == std::optional<uint64_t>{3});
+        CHECK(row->mirrored == std::optional<uint64_t>{3});
+        CHECK(row->lag == 0);
+    }
+
+    // 源增长 → 只送增量
+    append_n(src, 4, 2);
+    CHECK(svc.run_once() == 2);
+    REQUIRE(recv.sync_all().has_value());
+    CHECK(svc.run_once() == 0);
+    CHECK(recv.store(key)->committed_seq() == std::optional<uint64_t>{5});
+
+    // 传输失败：游标不推进、错误可见；恢复后从原处重试（零丢失）
+    append_n(src, 6, 2);
+    shipper.fail_next = 1;
+    CHECK(svc.run_once() == 0);
+    CHECK_FALSE(svc.last_error().empty());
+    {
+        const auto st = svc.status();
+        const auto* row = find_status(st, key);
+        REQUIRE(row != nullptr);
+        CHECK(row->lag == 2);   // 两条未确认
+    }
+    CHECK(svc.run_once() == 2);
+    REQUIRE(recv.sync_all().has_value());
+    CHECK(svc.run_once() == 0);
+    CHECK(recv.store(key)->committed_seq() == std::optional<uint64_t>{7});
+}
+
+TEST_CASE("发送只吃持久前缀：页缓存可见但未收口的记录不得进入副本",
+          "[replica][durable]") {
+    const TempDir dir("durable");
+    auto src = make_store(dir.path / "src");
+    std::vector<EventEnvelope> batch;
+    batch.push_back(make_event(0));
+    batch.push_back(make_event(1));
+    // 两段式写：页缓存可见（committed 推进），但**没有收口**（durable 不动）。
+    REQUIRE(src->write_batch(batch, /*page_flush=*/true).has_value());
+    CHECK(src->committed_seq() == std::optional<uint64_t>{1});
+    CHECK(src->durable_seq() == std::nullopt);
+
+    Receiver recv(dir.path / "backup");
+    LoopShipper shipper(recv);
+    ReplicaService::Options opt;
+    opt.interval_ms = 0;
+    ReplicaService svc(&shipper, opt);
+    const auto key = key_of(kSid);
+    svc.attach(key, source_of(src));
+
+    // ① 没有持久前缀 → 一条都不送；② 只是"问一句游标"不会在备份上建出空副本
+    CHECK(svc.run_once() == 0);
+    CHECK(recv.store(key) == nullptr);
+    CHECK(recv.streams().empty());
+
+    // 收口之后才允许进入副本（否则崩溃会留下"归档/副本里有、事实流里没有"的尾段）
+    REQUIRE(src->sync().has_value());
+    CHECK(svc.run_once() == 2);
+    REQUIRE(recv.sync_all().has_value());
+    CHECK(recv.durable_cursor(key) == std::optional<uint64_t>{1});
+}
+
+TEST_CASE("重启：备份游标从盘上派生（零重发）；备份超前 → 显式错误", "[replica][restart]") {
+    const TempDir dir("restart");
+    auto src = make_store(dir.path / "src");
+    append_n(src, 0, 5);   // durable = 4
+
+    const auto key = key_of(kSid);
+    {
+        Receiver recv(dir.path / "backup");
+        LoopShipper shipper(recv);
+        ReplicaService::Options opt;
+        opt.interval_ms = 0;
+        ReplicaService svc(&shipper, opt);
+        svc.attach(key, source_of(src));
+        CHECK(svc.run_once() == 5);
+        REQUIRE(recv.sync_all().has_value());
+        CHECK(recv.durable_cursor(key) == std::optional<uint64_t>{4});
+    }
+
+    // 新实例（= 备份进程重启）：游标从段存储派生，已镜像区间零重发
+    Receiver fresh(dir.path / "backup");
+    CHECK(fresh.durable_cursor(key) == std::optional<uint64_t>{4});
+    LoopShipper shipper2(fresh);
+    ReplicaService::Options opt2;
+    opt2.interval_ms = 0;
+    ReplicaService svc2(&shipper2, opt2);
+    svc2.attach(key, source_of(src));
+    CHECK(svc2.run_once() == 0);
+
+    // 链逐字一致：备份读回的 hash 与源相同（分叉会在读时被链校验抓住）
+    const auto from_src = src->read_range(0, 16);
+    const auto from_bak = fresh.store(key)->read_range(0, 16);
+    REQUIRE(from_src.has_value());
+    REQUIRE(from_bak.has_value());
+    REQUIRE(from_src->size() == from_bak->size());
+    for (std::size_t i = 0; i < from_src->size(); ++i) {
+        CHECK((*from_src)[i].hash == (*from_bak)[i].hash);
+        CHECK((*from_src)[i].seq == (*from_bak)[i].seq);
+    }
+
+    // 备份比源新：分叉或接错节点 → 不猜、不下传、显式报错
+    FixedCursorShipper ahead(std::optional<uint64_t>{9});
+    ReplicaService::Options opt3;
+    opt3.interval_ms = 0;
+    ReplicaService svc3(&ahead, opt3);
+    svc3.attach(key, source_of(src));
+    CHECK(svc3.run_once() == 0);
+    CHECK(svc3.last_error().find("replica:cursor-ahead") != std::string::npos);
+}
+
+TEST_CASE("流键：生成与解析同源（复制/归档/观测共用一份格式）", "[replica][key]") {
+    const auto key = key_of(kSid);
+    const auto back = events::parse_stream_key(key);
+    REQUIRE(back.has_value());
+    CHECK(back.value().kind == StreamKind::Session);
+    CHECK(back.value().id == kSid.bytes());
+    CHECK(events::stream_key(back.value()) == key);   // 往返闭合
+
+    CHECK_FALSE(events::parse_stream_key("").has_value());
+    CHECK_FALSE(events::parse_stream_key("1").has_value());
+    CHECK_FALSE(events::parse_stream_key("9:00").has_value());
+    CHECK_FALSE(events::parse_stream_key("1:zz").has_value());
+    CHECK_FALSE(events::parse_stream_key("1:" + std::string(32, 'Z')).has_value());   // 非 hex
+    CHECK(key != key_of(kOther));
+}

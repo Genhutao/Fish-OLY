@@ -78,4 +78,55 @@ Result<EventEnvelope> decode_envelope(const std::span<const std::byte> wire) {
     return e;
 }
 
+namespace {
+constexpr char kHex[] = "0123456789abcdef";
+
+int hex_val(const char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+}   // namespace
+
+std::string stream_key(const StreamRef& stream) {
+    std::string out;
+    out.reserve(4 + stream.id.size() * 2);
+    out += std::to_string(static_cast<int>(stream.kind));
+    out.push_back(':');
+    for (const auto b : stream.id) {
+        const auto v = std::to_integer<uint8_t>(b);
+        out.push_back(kHex[v >> 4]);
+        out.push_back(kHex[v & 0x0F]);
+    }
+    return out;
+}
+
+Result<StreamRef> parse_stream_key(const std::string_view key) {
+    const auto colon = key.find(':');
+    if (colon == std::string_view::npos || colon != 1) {
+        return unexpected(err("events:bad-stream-key", "stream key must be kind:hex-id"));
+    }
+    const int k = key[0] - '0';
+    if (k != static_cast<int>(StreamKind::Session) && k != static_cast<int>(StreamKind::Identity) &&
+        k != static_cast<int>(StreamKind::Process)) {
+        return unexpected(err("events:bad-stream-key", "unknown stream kind"));
+    }
+    const auto hex = key.substr(colon + 1);
+    if (hex.size() != 32) {
+        return unexpected(err("events:bad-stream-key", "stream id must be 32 hex chars"));
+    }
+    StreamRef out;
+    out.kind = static_cast<StreamKind>(k);
+    for (std::size_t i = 0; i < out.id.size(); ++i) {
+        const int hi = hex_val(hex[2 * i]);
+        const int lo = hex_val(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            return unexpected(err("events:bad-stream-key", "stream id is not hex"));
+        }
+        out.id[i] = static_cast<std::byte>((hi << 4) | lo);
+    }
+    return out;
+}
+
 }   // namespace oly::events

@@ -40,9 +40,14 @@ constexpr Module kModules[] = {
     {"seam", Status::Experimental, "注册生命周期/撤销序：无热更入口，随制品热重载接线"},
     {"lineage", Status::Wired,
      "D2 fork/discard/lineage REST + 父链只读重放投影（记忆召回过滤仍无消费者）"},
-    {"rpc", Status::Experimental,
-     "跨节点通道：Local/Loop/TCP 三种 Transport 已实现且 TCP 有并发/大载荷/坏帧测试；"
-     "单节点部署不装配（生产零引用），随集群形态接入 server_main"},
+    {"rpc", Status::Wired,
+     "跨节点通道：Local/Loop/TCP 三种 Transport 共用同一 Handler/Channel；TCP 有并发/"
+     "大载荷/坏帧测试。生产接线 = 复制数据面（OLY_REPLICA_PEER/LISTEN 存在时 TcpTransport/"
+     "TcpServer 上线）；未配置复制的单节点部署零往返"},
+    {"replica", Status::Wired,
+     "主备复制：发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标）；收包侧验证"
+     "而不重封链（append_replicated）；GET /v1/replica/status + POST /v1/replica/sync；"
+     "接管 = 用 replica_root 当 store_root 起恢复（e2e 有 kill 演练）"},
     {"schedule", Status::Experimental, "宿主级排程：缺 caller-driven 后台车道调用方"},
     {"artifact", Status::Experimental, "版本化制品：内置工具为纯函数，无热重载需求"},
     {"tier", Status::Wired,

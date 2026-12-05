@@ -28,9 +28,10 @@
 
 namespace oly::tier {
 
-// 流的归档标识（PG events.stream 列 / 文件行第二列）：kind 数字 + ':' + id 十六进制。
-// 与 MirrorRow::stream 同源，sink 游标按此键索引。
-std::string stream_key(const events::StreamRef& stream);
+// 流的归档标识（PG events.stream 列 / 文件行第二列）= events::stream_key
+// （kind 数字 + ':' + id 十六进制）。格式的唯一属主在 events：归档键、复制键、
+// 进程流观测键共用一份，生成与解析同源。本模块不再自带同名函数——它会让
+// "stream_key(e.stream)" 这类未限定调用同时命中两个声明（ADL 引入 events 那份）。
 
 // 镜像行（PG events 表一行；05 §8.2 表草案的字段裁剪版）。
 struct MirrorRow {

@@ -94,6 +94,20 @@ public:
     Result<void> write_batch(std::span<events::EventEnvelope> batch, bool page_flush);
     Result<void> sync();
 
+    // 复制接入（M2 主备）：吸收**对端已封链**的记录。与 append 的差别是判据方向：
+    //   append     = 本存储是链的**属主**：按自己的游标给 seq、按自己的链头重封；
+    //   replicated = 本存储是**从属**：验证对端记录（seq 显式连续、prev_hash 接上
+    //                本地链头、hash 与规范字节逐字一致），任一不符整批拒绝。
+    // 为什么不能复用 append：append 会静默改写 env.seq / env.prev_hash 再重封——两侧
+    // 链一旦分叉，分歧会被"自愈"成两份各自合法、内容不同的副本。那是复制里最难查的
+    // 故障（两边都能重放、都对不上，且没有任何一方报错）。
+    // fsync_tail = false 仅用于"回执不等于持久"的路径（复制收包：页缓存可见即应答，
+    // 持久游标由复制线另行 sync 推进；发送侧只认持久游标，不会因此丢事件）。
+    // 参数用 span<events::EventEnvelope>（非 const）与 append 同形：本函数不改写元素，
+    // 但 MSVC 14.51 在 out-of-class 定义上无法匹配类内的 span<const T> 参数声明
+    // （C2511，实测；同类成员用 span<T> 即通过）。改回 const 需要一个能匹配的编译器。
+    Result<void> append_replicated(std::span<events::EventEnvelope> batch, bool fsync_tail);
+
     // 完成游标（05 §3：由它驱动发布与应答）。空 = 尚无已提交记录。
     // 跨线程可读（归档/读面）：返回值来自写者发布的原子投影，不是 plain 成员。
     std::optional<uint64_t> committed_seq() const noexcept {
@@ -159,6 +173,14 @@ private:
 
     Result<void> roll_segment(uint64_t seg_start_seq);
     Result<void> build_index();
+    // 已封链批次的公共写段（write_batch 与 append_replicated 共用）：尺寸预估 →
+    // 必要时滚动 → 组帧 → 落盘 → 游标/索引。wires 与 batch 同序等长，调用方保证
+    // seq 从 first_seq 起连续；new_head 是本批末条 hash（成功后才接链——失败不推进，
+    // 存储不会停在"链头已前进、盘上却没有对应记录"的半状态）。
+    Result<void> write_sealed(uint64_t first_seq, const ContentId& anchor,
+                              const ContentId& new_head,
+                              std::span<const events::EventEnvelope> batch,
+                              std::vector<std::vector<std::byte>> wires, bool page_flush);
     // 从段文件序号 seg_file_index 的 offset 起读（from_first_seg = 从首段起；
     // offset == kNoSeek 表示文件位置已在段头之后）
     Result<std::vector<events::EventEnvelope>> read_segments(bool from_first_seg,

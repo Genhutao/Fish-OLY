@@ -6,7 +6,8 @@
 //   Transport 是唯一可换点：LocalTransport（同进程直调，单盒零开销形态）与
 //   LoopTransport（远端参照：载荷深拷贝过"线"+ 目标节点 FIFO 串行队列，
 //   与段 writer 单写者契约同构）共享同一业务 handler 与调用面。
-//   真实 RPC（TCP/TLS、outbox→总线）是 M3 换型点。
+//   真 TCP 传输已实现（tcp.hpp：长度前缀帧 + 超时 + 坏帧断开），生产接线 = 复制数据面；
+//   TLS、连接复用/多路复用与 outbox→总线仍是换型点。
 // 确定性：call 全程同步、无时钟读取——同输入同输出，黄金可回放。
 //   异步化（协程化）是规模化换型点，注释即契约。
 #pragma once

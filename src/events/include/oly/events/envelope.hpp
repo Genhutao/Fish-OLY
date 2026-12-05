@@ -44,6 +44,11 @@ struct EventEnvelope {
 
 inline constexpr ContentId genesis_prev_hash{};   // 创世常量（04 §3）
 
+// 流标识文本形（"kind:hex-id"）：归档键、复制键、进程流观测键共用**这一份**格式。
+// 生成与解析必须同源——各写一份的后果是"归档能查、复制认不出"这类静默缺口。
+std::string stream_key(const StreamRef& stream);
+Result<StreamRef> parse_stream_key(std::string_view key);
+
 // 规范字节：全字段定序编码，**不含** hash。哈希链只算它。
 std::vector<std::byte> canonical_bytes(const EventEnvelope& e);
 

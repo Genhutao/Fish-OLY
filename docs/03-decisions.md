@@ -90,6 +90,8 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 **归档层装配**（`src/tier` 从"实现了没装配"变为生产路径：`FileSink` 是 PG sink 的换型实现——append-only 行式归档、游标从文件内容派生（不存第二份元数据）、尾部半行打开时截断、坏行打开失败；`TierService` 注册表 + 归档线（预算表 `archive=1`，只在启用时存在；不借会话 loop/api io/compute 池）；装配面默认 `<root>/tier`（`OLY_TIER_DIR` 可关/改），会话流在分片创建/恢复时登记、迁移摘除时注销，进程流装配期登记；**只镜像 `durable` 前缀**（`SegmentStore::durable_seq()` 在 sync 收口后推进，与 `committed` 区分），跨线程读面（`read_range`/`read_tail`/`index_batches`）走索引读写锁 + 游标原子投影；`GET /v1/tier/status` owner-only 读面；e2e 覆盖"消息/配置热调入档 + 重启零重发"）。
 
+**主备段复制**（`src/replica`：`Shipper` 是传输 seam，真实现 = `rpc::Channel`，测试可注入"传输失败/游标超前"；发送侧每轮先要备份的 **durable 游标**再读源 durable 前缀，单轮单批（吞吐 = `batch_rows`/`interval_ms`），游标只由备份推进——三态可证伪：未收口 → 重发（幂等）、收口 → 零重发、失败 → 不推进且错误可见；收包侧幂等三态：整批已存在 → 直接成功、部分重叠 → 只追加尾部、中间缺口/链分叉 → 显式失败；`Receiver` 的游标查询**不建目录**（问一句不该多出一个空副本），重启后从段存储派生游标；`GET /v1/replica/status` + `POST /v1/replica/sync` owner-only；预算表 `replica=1`（启用时），收包 handler 跑 rpc 线程只做页缓存 append、收口由复制线 `sync_all` 推进——"回执 ≠ 持久"在这里是显式两段。反向验证：①不向备份要游标（本地推进）→ 未收口重发用例按预测红；②收包改用 `append` 重封链 → 分叉被静默接受，`REQUIRE_FALSE(split.has_value())` 红；③收包即刻 fsync（回执当持久）→ 持久游标用例红）。
+
 **L1 迁移窗口协议**（`session.migrate.out` / `.in` 两条事实；`MigrationPlan` 带 `state_digest` 供两侧核对；`begin_migration` 导出+落事实+冻结源，冻结后 `enqueue` 返回 `Enqueue::Migrated`、`drain/on_tick` 不再执行；`finish_migration` 先全量校验 import、后落 in 事实，两侧 cutoff/digest 必须逐字相同；跨 store 实例接管测试 + 反向验证）。
 
 **L1 装配层接线**（`SessionRouter` 接入 Host：`Host::create` 建表、引导期 bind 与 M0 取模同值故行为不变、路由优先查表回落取模；`Host::migrate_session` 是唯一 rebind 入口，跨 loop 异步两阶段 —— 源 loop 导出+落 out 事实+冻结+`drop_session` 摘除 runtime/store 后改绑，目标 loop `recover_session`+`finish_migration`；`loop_of`/`route_count` 只读读面；`tests/golden/test_session_migrate_host.cpp` 覆盖路由/归属/新落点受理/两条事实与反向验证）。
@@ -121,7 +123,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 | M2 开放 | 技能开放 | 插件宿主（MCP 形态）、清单签名 | 技能目录 `StaticProvider` + `SkillCatalog` + ToolHost 接线已接（快照恒完整） |
 | M2 开放 | 开放 API | 只读 + 显式回复网关（独立审计与速率面） | **scope 限定的服务令牌已接**：`read`/`reply`/`admin` 三层、owner-only 签发、不可自我繁殖、迁移/恢复需 admin；未完成：M0 公开签发口收口（OAuth/密码外接）、按令牌限流与独立审计读面 |
 | M2 开放 | 归档层 | 真实 PG sink、历史深查询、冷段对象存储 | **已装配**：`FileSink`（PG 同接口的换型实现）+ 归档线（预算表 archive）+ 会话/进程流登记 + `GET /v1/tier/status`；只镜像 durable 前缀、按流游标、重启零重发（e2e 证伪）。未完成：libpq 实例、按归档查询的深史 REST、冷段上传（接口在位、无生产者） |
-| M2 开放 | 多节点 | TLS、连接复用/多路复用、primary-backup 段复制、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。未装配：单节点部署无消费者（模块状态仍 experimental）；TLS 与连接复用是明确换型点；`src/remote` BYOM 转发层已实现 |
+| M2 开放 | 多节点 | TLS、连接复用/多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。未完成：TLS、连接复用/多路复用、跨节点会话迁移；`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | 配额账本与水位读面 |
 | M3 生态 | 串门 | Visit 协议：访客令牌、公开场景切片、回归摘要、审计 | — |
@@ -162,7 +164,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 - **运维恢复入口**：`POST /v1/sessions/{id}/recover`（owner-only，202 只受理）。迁移失败、或未来懒加载，都把只在磁盘的会话拉回运行态；已驻留 409、窗口未关 409、不存在 404。
 - **预算核算**：迁移只改"会话落在哪个 loop"，不改分片数、不改线程数（线程数 = 分片数，装配期定容）。用例显式断言 `shard_count`/`pool.size()` 迁移前后不变。
 
-**L1 迁移装配物搬运**（`MigratableState` 增加 `drivers` / `pre_step`：驱动是策略对象、不绑会话 loop，但它是"谁会主动开口"的唯一来源——不搬则目标侧会话静默活着（事件流完好、队列也在，只是没人说话）；导入走 `mount_driver` 而非整表赋值，保证驱动态按 persona 回灌（否则等于"满血重启"）；指纹纳入驱动身份表使"驱动没搬"可断言；`migrate_session` 源 loop 先 `quiesce` 排空本会话——运维"恰好赶上一拍在途"不应成为迁移失败的理由）。多节点复制属 M2 开放域，与迁移可并行但不互为前置。
+**L1 迁移装配物搬运**（`MigratableState` 增加 `drivers` / `pre_step`：驱动是策略对象、不绑会话 loop，但它是"谁会主动开口"的唯一来源——不搬则目标侧会话静默活着（事件流完好、队列也在，只是没人说话）；导入走 `mount_driver` 而非整表赋值，保证驱动态按 persona 回灌（否则等于"满血重启"）；指纹纳入驱动身份表使"驱动没搬"可断言；`migrate_session` 源 loop 先 `quiesce` 排空本会话——运维"恰好赶上一拍在途"不应成为迁移失败的理由）。多节点复制属 M2 开放域，与迁移可并行但不互为前置（复制数据面已落地：接管判据是"已镜像前缀零丢失"，未镜像尾段的 RPO = 一个复制周期；跨节点**会话迁移**仍待做，它要的是"搬运行态"而不是"同步段副本"）。
 
 **R4 运行期包络下发（运营通道收口）**：
 - 包络从"启动期常量 + 每个 runtime 一份拷贝"改为 **`Server` 原子快照**（`EnvelopeState{revision, env}` 一体快照，内容与代数不撕裂）；`envelope()` 读侧无锁，写侧仅 `publish_envelope` 一处 CAS。

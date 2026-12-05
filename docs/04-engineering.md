@@ -10,6 +10,12 @@
 
 ### 2. 并发与线程预算
 
+复制有两个锁，都只护"内存表"不护 I/O：`Receiver` 的注册表锁（流 → 段存储）与每流的
+小锁（同一 `FILE*` 的 append / sync 两个入口必须串行，但一条流不该拖住其它流）；
+`ReplicaService` 的 pass 锁与注册表锁（锁序 pass → 注册表，与 `TierService` 同法）。
+发送侧**不持有游标状态**：每轮向备份要一遍持久游标，因此不存在"本地游标该不该前进"
+这类需要两端协商的状态——这类状态正是漂移的来源。
+
 线程数由装配期预算表定容（`OLY_WRITER_GROUP_MAX` 等），不随会话数 / QPS / 请求增长。默认单进程；仅在不可信外部代码（MCP、第三方插件、用户技能包）或需要硬 CPU / 内存钳制防 DoS 时才引入进程边界。当前 sandbox 进程后端**未接**，External 工具保持 fail-closed。性能 offload 走固定 M 线程的 `exec::ComputePool`，结果 post 回原 loop。
 
 ### 3. 允许的锁与 COW
@@ -23,8 +29,18 @@
 - 跨节点线格式（`src/rpc/tcp.hpp`）：u32be 帧长 + 定长头（version/status/method_len/body_len）
   + method/body。超限/版本不符即刻断开（不为坏帧分配无界内存）；业务失败走 `status`，
   传输失败才是 Transport error——与 Local/Loop 契约逐字一致。
+- 复制批量载荷（`src/replica`）：u32 count + (u32 len + `encode_envelope` 原文)*。每帧自带
+  hash（`decode_envelope` 校验），截断/错位由长度与逐帧校验发现，不再叠 crc——链本身就是
+  完整性证明。帧数上界 `kMaxBatchFrames` 在分配前挡住"4 字节 count 换巨量内存"的坏包。
+- 复制收包侧**验证而不重封链**（`SegmentStore::append_replicated`）：`write_batch` 是本存储
+  作属主、按自己游标重封；复制路径必须验证（seq 显式连续、prev_hash 接上本地链头、hash
+  与规范字节一致），否则两侧链一旦分叉，分歧会被"自愈"成两份各自合法、内容不同的副本。
+  同类纪律：`fsync_tail=false` 只用于"回执不等于持久"的收包路径。
 - reactor 线程零阻塞 IO：磁盘走 writer 车道，模型走网关异步通道，归档走归档线（预算表 `archive=1`，
   只在启用归档时存在；不借会话 loop（阻塞拍）、不借 api io（阻塞请求）、不借 compute 池（其契约是纯计算））；
+  复制走复制线（预算表 `replica=1`，任一角色启用即有；发送追平与备份收口都在这一条线上）。
+  收包的 rpc handler 跑在 api io 上，只做页缓存 append（不 fsync）——**io 线程上不做磁盘收口**，
+  持久游标由复制线推进；这也是"回执 ≠ 持久"的代码形态。
 - 限定等待完成后立即 cancel，无无界等待；
 - 协程禁止捕获悬垂 lambda（Release 独有 SIGSEGV 的根因即捕获型协程 lambda 悬垂）；
 - 派生层锁内只做内存操作，磁盘 IO 与 replay 一律在锁外；

@@ -419,3 +419,79 @@ TEST_CASE("跨线程读面：写者 append 与读者 read_range 并发（索引/
     CHECK(all->size() == kBatches * kPer);
     CHECK(store->durable_seq() == std::optional<uint64_t>{kBatches * kPer - 1});
 }
+
+TEST_CASE("复制接入：验证对端已封链记录（seq/prev_hash/hash），不重封", "[logdb][replica]") {
+    const TempDir dir("replicated");
+    uint64_t clock = 7000;
+    oly::UlidFactory f([&] { return clock++; });
+    auto primary = oly::logdb::SegmentStore::open(dir.path / "primary", make_stream(), 0);
+    REQUIRE(primary.has_value());
+    std::vector<oly::events::EventEnvelope> batch;
+    for (uint64_t i = 0; i < 3; ++i) {
+        batch.push_back(make_event(f, "message.appended", i));
+    }
+    REQUIRE(primary->append(batch).has_value());
+    auto sealed = primary->read_range(0, 10);   // 非 const：append_replicated 的 span 形参
+    REQUIRE(sealed.has_value());
+    REQUIRE(sealed->size() == 3);
+
+    // ① seq 缺口：不是"本地补一条"，而是整批拒绝
+    {
+        auto bad = *sealed;
+        bad[1].seq = 5;
+        auto st = oly::logdb::SegmentStore::open(dir.path / "gap", make_stream(), 0);
+        REQUIRE(st.has_value());
+        const auto r = st->append_replicated(bad, /*fsync_tail=*/false);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == "replica:seq-mismatch");
+        CHECK(st->committed_seq() == std::nullopt);   // 一条都没进
+    }
+
+    // ② 链断裂：prev_hash 接不上本地链头 → 拒绝（不能静默重封成另一条链）
+    {
+        auto bad = *sealed;
+        bad[1].prev_hash = oly::events::genesis_prev_hash;
+        auto st = oly::logdb::SegmentStore::open(dir.path / "chain", make_stream(), 0);
+        REQUIRE(st.has_value());
+        const auto r = st->append_replicated(bad, /*fsync_tail=*/false);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == "replica:chain-mismatch");
+        CHECK(st->committed_seq() == std::nullopt);
+    }
+
+    // ③ hash 与规范字节不一致（内容被改过）→ 拒绝
+    {
+        auto bad = *sealed;
+        bad[0].type = "forged.event";   // 未重算 hash
+        auto st = oly::logdb::SegmentStore::open(dir.path / "hash", make_stream(), 0);
+        REQUIRE(st.has_value());
+        const auto r = st->append_replicated(bad, /*fsync_tail=*/false);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == "replica:hash-mismatch");
+    }
+
+    // ④ 正常接入：记录原样落盘（seq/hash 与源逐字相同），回执不推进持久游标
+    {
+        auto st = oly::logdb::SegmentStore::open(dir.path / "replica", make_stream(), 0);
+        REQUIRE(st.has_value());
+        REQUIRE(st->append_replicated(*sealed, /*fsync_tail=*/false).has_value());
+        CHECK(st->committed_seq() == std::optional<uint64_t>{2});
+        CHECK(st->durable_seq() == std::nullopt);   // 页缓存可见 ≠ 已持久
+        REQUIRE(st->sync().has_value());
+        CHECK(st->durable_seq() == std::optional<uint64_t>{2});
+
+        const auto back = st->read_range(0, 10);
+        REQUIRE(back.has_value());
+        REQUIRE(back->size() == 3);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK((*back)[i].hash == (*sealed)[i].hash);
+            CHECK((*back)[i].seq == (*sealed)[i].seq);
+            CHECK((*back)[i].type == (*sealed)[i].type);
+        }
+
+        // 重开（= 备份重启）：链与游标都从盘上派生
+        auto again = oly::logdb::SegmentStore::open(dir.path / "replica", make_stream(), 0);
+        REQUIRE(again.has_value());
+        CHECK(again->durable_seq() == std::optional<uint64_t>{2});
+    }
+}

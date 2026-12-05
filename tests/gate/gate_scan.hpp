@@ -142,6 +142,17 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/tier/src/service.cpp", "std::thread", "归档线启动"},
         {"src/tier/src/service.cpp", "std::scoped_lock", "注册表/状态短临界区"},
         {"src/tier/src/service.cpp", "std::unique_lock", "归档线按间隔等待（可中断）"},
+        // 复制：收包/发送共用一条线（预算表 replica，启用时）。收包侧的流锁只护
+        // "同一 FILE* 的两个入口"（append/sync），注册表锁只护 map，都不护文件 I/O。
+        {"src/replica/include/oly/replica/replica.hpp", "std::mutex",
+         "收包流锁 + 复制线 pass/注册/错误"},
+        {"src/replica/include/oly/replica/replica.hpp", "std::condition_variable",
+         "复制线等待间隔"},
+        {"src/replica/include/oly/replica/replica.hpp", "std::thread", "复制线（预算表 replica）"},
+        {"src/replica/src/receiver.cpp", "std::scoped_lock", "收包注册表/流收口"},
+        {"src/replica/src/service.cpp", "std::thread", "复制线启动"},
+        {"src/replica/src/service.cpp", "std::scoped_lock", "注册表/状态短临界区"},
+        {"src/replica/src/service.cpp", "std::unique_lock", "复制线按间隔等待（可中断）"},
         // 快照落盘：tmp 写入 + rename；由 SnapshotWriter 单写者线程调用，不在会话 loop。
         {"src/session/src/snapshot.cpp", "std::fopen(", "快照落盘/装载（tmp+rename）"},
         {"src/session/src/snapshot.cpp", "std::fwrite(", "快照落盘（单写者线程）"},

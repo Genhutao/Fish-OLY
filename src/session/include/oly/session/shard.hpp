@@ -31,6 +31,10 @@ namespace oly::tier {
 class TierService;
 }   // namespace oly::tier
 
+namespace oly::replica {
+class ReplicaService;
+}   // namespace oly::replica
+
 namespace oly::session {
 
 // 有界拍延迟环形（B11/E1.3）：容量固定，满则滚动覆盖——拍耗时观测数据源。
@@ -101,6 +105,9 @@ public:
         // 归档服务（空 = 关闭）：会话流在创建/恢复时登记、摘除时注销。
         // 只登记读面（durable 游标 + read_range），不参与写路径。
         tier::TierService* tier = nullptr;
+        // 主备复制（空 = 不复制）：会话流在创建/恢复时登记、摘除时注销。
+        // 与归档同一条读面纪律（只读 durable 游标 + read_range），不参与写路径。
+        replica::ReplicaService* replica = nullptr;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -179,6 +186,9 @@ private:
     // 只在 loop 线程调用；tier_ == nullptr 时是 no-op（归档未装配）。
     void attach_tier(domain::SessionId id, const std::shared_ptr<logdb::SegmentStore>& store);
 
+    // 复制登记：把该会话的持久读面交给复制服务（空服务 = no-op）。
+    void attach_replica(domain::SessionId id, const std::shared_ptr<logdb::SegmentStore>& store);
+
     boost::asio::io_context& io_;
     exec::TickWheel wheel_;
     domain::DomainRegistry* registry_;
@@ -220,6 +230,7 @@ private:
     uint64_t last_beat_ms_ = 0;           // D1：本分片拍域当前时刻（新会话时间锚）
     std::function<void(const events::EventEnvelope&)> sink_;
     tier::TierService* tier_ = nullptr;   // 归档服务（空 = 关闭）
+    replica::ReplicaService* replica_ = nullptr;   // 复制服务（空 = 不复制）
 };
 
 // ── 宿主：N loop × N 分片 ─────────────────────────────────────────────
@@ -257,6 +268,7 @@ public:
         // C1 准入配额早退（空 = 旁路）
         std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume;
         tier::TierService* tier = nullptr;   // 归档服务（空 = 关闭）
+        replica::ReplicaService* replica = nullptr;   // 复制服务（空 = 不复制）
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

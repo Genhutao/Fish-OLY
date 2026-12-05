@@ -256,6 +256,49 @@ int main(const int argc, char** argv) {
     } else {
         cfg.tier_dir = root_dir / "tier";
     }
+    // 主备复制（M2 多节点·数据面）：两个角色分别由环境变量开启。
+    //   OLY_REPLICA_PEER=node:host:port → 本节点作为主，向该节点送持久前缀；
+    //   OLY_REPLICA_LISTEN=port        → 本节点作为备，接受副本（落 <root>/replica）。
+    // 缺省都不开（单节点形态零复制流量）。同步/异步语义见 replica.hpp：
+    // 异步复制的 RPO = 一个 replica_interval_ms。
+    cfg.replica_interval_ms =
+        static_cast<uint32_t>(size_from_env("OLY_REPLICA_INTERVAL_MS", 1000, 0, 3600000));
+    cfg.replica_batch_rows = size_from_env("OLY_REPLICA_BATCH_ROWS", 512, 1, 65536);
+    if (const char* peer_env = std::getenv("OLY_REPLICA_PEER");
+        peer_env != nullptr && *peer_env != '\0') {
+        // 形如 "node@host:port"（node 是 rpc 节点名，host:port 是对方副本端口）。
+        const std::string spec{peer_env};
+        const auto at = spec.find('@');
+        const auto colon = spec.rfind(':');
+        if (at == std::string::npos || colon == std::string::npos || colon < at) {
+            std::fprintf(stderr, "bad OLY_REPLICA_PEER (want node@host:port): %s\n",
+                         spec.c_str());
+            return 1;
+        }
+        cfg.replica_peer_node = spec.substr(0, at);
+        cfg.replica_peer_host = spec.substr(at + 1, colon - at - 1);
+        cfg.replica_peer_port = static_cast<uint16_t>(std::atoi(spec.c_str() + colon + 1));
+        if (cfg.replica_peer_node.empty() || cfg.replica_peer_host.empty() ||
+            cfg.replica_peer_port == 0) {
+            std::fprintf(stderr, "bad OLY_REPLICA_PEER (want node@host:port): %s\n",
+                         spec.c_str());
+            return 1;
+        }
+    }
+    // OLY_REPLICA_LISTEN=port（0 = 临时端口）→ 本节点接受副本；未设置 = 不接受。
+    if (const char* listen_env = std::getenv("OLY_REPLICA_LISTEN");
+        listen_env != nullptr && *listen_env != '\0') {
+        cfg.replica_listen = true;
+        cfg.replica_listen_port = static_cast<uint16_t>(
+            size_from_env("OLY_REPLICA_LISTEN", 0, 0, 65535));
+    }
+    if (const char* rroot = std::getenv("OLY_REPLICA_DIR");
+        rroot != nullptr && *rroot != '\0') {
+        cfg.replica_root = rroot;
+    } else {
+        cfg.replica_root = root_dir / "replica";
+    }
+
     // R4 运营下发通道：包络从文件注入（缺省 = 进程内常量包络）。
     // 与内部写死的 Envelope{} 相比，这条通道让"平台承诺边界"可以由运营侧下发，
     // 而不必改编译产物。坏配置直接启动失败（见 load_envelope 的纪律）。
@@ -460,12 +503,17 @@ int main(const int argc, char** argv) {
     // 线程预算断言（P25/E4）：启动即核对，预算外线程 = 架构回归
     {
         const std::size_t archive_threads = cfg.tier_dir.empty() ? 0 : 1;
+        // 复制线：任一角色启用即有 1 条（备份也需要它推进收口）。
+        const std::size_t replica_threads =
+            (cfg.replica_listen || !cfg.replica_peer_node.empty()) ? 1 : 0;
         const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads,
                                                        gdeps.loop_count, llm_io_threads,
-                                                       compute_threads, archive_threads);
+                                                       compute_threads, archive_threads,
+                                                       replica_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
-                                     cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads);
+                                     cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
+                                     replica_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -481,6 +529,12 @@ int main(const int argc, char** argv) {
                      cfg.tier_dir.string(), cfg.tier_interval_ms, cfg.tier_batch_rows);
     } else {
         OLY_LOG_WARN(app, "tier archive disabled（OLY_TIER_DIR 为空）");
+    }
+    if (cfg.replica_listen || !cfg.replica_peer_node.empty()) {
+        OLY_LOG_INFO(app, "replica enabled peer={} listen={} root={} interval_ms={}",
+                     cfg.replica_peer_node.empty() ? std::string{"-"} : cfg.replica_peer_node,
+                     static_cast<unsigned>(cfg.replica_listen_port),
+                     cfg.replica_root.string(), cfg.replica_interval_ms);
     }
     OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root",
                  static_cast<unsigned>(*actual), sid.str());

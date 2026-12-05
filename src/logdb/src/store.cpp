@@ -311,63 +311,128 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
         ++expected;
     }
 
-    // 2) 批次尺寸预估（B12： CheapWireSize 上界式，不再走一遍规范编码）→ 必要时
-    //    滚动（滚动失败不触碰任何链状态，写路径保持原子）
-    std::uintmax_t batch_bytes = 12;   // count(u32) + first_seq(u64)
-    for (const auto& env : batch) {
-        batch_bytes += 4 + 32 + 64 + 8 + env.type.size() +
-                       (env.payload_bin.size() * 5) / 4 + 96;   // wire 上界（含帧头/CRC 冗余）
-    }
-    if (cur_ == nullptr) {
-        if (auto r = roll_segment(head_seq_); !r) return r;
-    } else if (cur_bytes_ + batch_bytes > opts_.max_segment_bytes) {
-        if (auto r = roll_segment(head_seq_); !r) return r;
-    }
-
-    // 3) 编码 + 接链（链由本存储属主管理：prev 取内部游标，写前 seal——05 §6）
-    //    E2.5：先记批次边界（偏移 = 当前段已写字节数；锚点 = 写前链头）
-    const std::uintmax_t batch_off = cur_bytes_;
-    const uint64_t batch_first_seq = head_seq_;
-    const ContentId batch_anchor = prev_hash_;
-    codec::Encoder recs;
+    // 2) 编码 + 接链（链由本存储属主管理：prev 取内部游标，写前 seal——05 §6）。
+    //    链头推进推迟到落盘成功之后（见 write_sealed 的 new_head）。
+    std::vector<std::vector<std::byte>> wires;
+    wires.reserve(batch.size());
+    ContentId head = prev_hash_;
+    const ContentId anchor = prev_hash_;
     uint64_t seq = head_seq_;
     for (auto& env : batch) {
         env.seq = seq++;
-        env.prev_hash = prev_hash_;
+        env.prev_hash = head;
         // seal() 与 encode_envelope() 必须共用一份 canonical 编码——
         // 批量写每条省一次全字段编码（hash 链语义不变）。
         std::vector<std::byte> canonical;
         events::seal_with_canonical(env, canonical);
-        const auto wire = encode_envelope(env, canonical);
-        recs.u32(static_cast<uint32_t>(wire.size()));
-        recs.raw(wire);
-        prev_hash_ = env.hash;
+        head = env.hash;
+        wires.push_back(encode_envelope(env, canonical));
+    }
+    return write_sealed(head_seq_, anchor, head, batch, std::move(wires), page_flush);
+}
+
+Result<void> SegmentStore::append_replicated(std::span<events::EventEnvelope> batch,
+                                            bool fsync_tail) {
+    if (batch.empty()) return {};
+
+    // 1) 只读校验：seq 必须**显式**连续。这里不接受"seq==0 表示由存储分配"——
+    //    复制里没有"本地补一条"这回事：对端少送一条必须是错误，不能是新记录。
+    uint64_t expected = head_seq_;
+    for (const auto& env : batch) {
+        if (env.seq != expected) {
+            return unexpected(err("replica:seq-mismatch",
+                                  "expected seq " + std::to_string(expected) + ", got " +
+                                      std::to_string(env.seq)));
+        }
+        ++expected;
+    }
+
+    // 2) 逐条验证 + 组帧：prev_hash 必须接上本地链头，hash 必须与规范字节一致。
+    //    decode_envelope 已验一回 hash；这里再验一次是防"绕过解码的内存注入"
+    //    （同进程内直接把解好的 envelope 递进来时，链的自洽性只有这一步在管）。
+    std::vector<std::vector<std::byte>> wires;
+    wires.reserve(batch.size());
+    ContentId prev = prev_hash_;
+    for (const auto& env : batch) {
+        if (!(env.prev_hash == prev)) {
+            return unexpected(err("replica:chain-mismatch",
+                                  "prev_hash does not continue local chain at seq " +
+                                      std::to_string(env.seq)));
+        }
+        events::EventEnvelope tmp = env;
+        std::vector<std::byte> canonical;
+        events::seal_with_canonical(tmp, canonical);
+        if (!(tmp.hash == env.hash)) {
+            return unexpected(err("replica:hash-mismatch",
+                                  "sealed hash differs from record at seq " +
+                                      std::to_string(env.seq)));
+        }
+        prev = env.hash;
+        wires.push_back(encode_envelope(env, canonical));
+    }
+
+    if (auto r = write_sealed(head_seq_, prev_hash_, prev, batch, std::move(wires),
+                              /*page_flush=*/true);
+        !r) {
+        return r;
+    }
+    // 回执语义由调用方选定：fsync_tail=false → 只到页缓存（复制收包，持久由复制线推进）。
+    if (fsync_tail) return sync();
+    return {};
+}
+
+Result<void> SegmentStore::write_sealed(const uint64_t first_seq, const ContentId& anchor,
+                                        const ContentId& new_head,
+                                        const std::span<const events::EventEnvelope> batch,
+                                        std::vector<std::vector<std::byte>> wires,
+                                        const bool page_flush) {
+    if (batch.empty()) return {};
+
+    // 批次尺寸（用实际 wire 长度：已编码完，不必再上界估算）→ 必要时滚动。
+    // 滚动失败不触碰任何链状态，写路径保持原子。
+    std::uintmax_t batch_bytes = 16;   // count(u32) + first_seq(u64) + crc(u32)
+    for (const auto& w : wires) batch_bytes += 4 + w.size();
+    if (cur_ == nullptr) {
+        if (auto r = roll_segment(first_seq); !r) return r;
+    } else if (cur_bytes_ + batch_bytes > opts_.max_segment_bytes) {
+        if (auto r = roll_segment(first_seq); !r) return r;
+    }
+
+    // E2.5：先记批次边界（偏移 = 当前段已写字节数；锚点 = 写前链头）
+    const std::uintmax_t batch_off = cur_bytes_;
+
+    codec::Encoder recs;
+    for (const auto& w : wires) {
+        recs.u32(static_cast<uint32_t>(w.size()));
+        recs.raw(w);
     }
     const auto records = std::move(recs).take();
 
     codec::Encoder frame;
     frame.u32(static_cast<uint32_t>(batch.size()));
-    frame.u64(head_seq_);
+    frame.u64(first_seq);
     frame.raw(records);
     frame.u32(crc32c(records));
     const auto out = std::move(frame).take();
 
-    // 4) 落盘（两段式：page_flush=fflush 页缓存；fsync 由 sync() 收口）
+    // 落盘（两段式：page_flush=fflush 页缓存；fsync 由 sync() 收口）
     if (std::fwrite(out.data(), 1, out.size(), cur_.get()) != out.size()) {
         return unexpected(err("logdb:io", "short write on batch"));
     }
     if (page_flush) std::fflush(cur_.get());
     cur_bytes_ += out.size();
 
-    head_seq_ = seq;
-    committed_ = seq - 1;   // 游标推进 = 数据在页缓存可见；持久由 sync() 收口
+    // 落盘成功后才接链/推游标：失败不留下"链头已前进、盘上无记录"的半状态。
+    prev_hash_ = new_head;
+    head_seq_ = first_seq + batch.size();
+    committed_ = head_seq_ - 1;   // 游标推进 = 数据在页缓存可见；持久由 sync() 收口
     // 跨线程读面：先发布游标再入索引（读侧以 committed 为上界，不会读到
     // "已可见但未入索引"的批——入索引紧随其后，落后也只影响 seek 快路径）。
     publish_cursors();
     // E2.5：批次边界入索引（与落盘同序；写入失败不推进，索引不出现幽灵批）
     {
         const std::unique_lock lk(*index_mu_);
-        index_.push_back(BatchIndex{batch_first_seq, cur_index_, batch_off, batch_anchor});
+        index_.push_back(BatchIndex{first_seq, cur_index_, batch_off, anchor});
     }
     return {};
 }

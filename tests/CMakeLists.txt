@@ -63,6 +63,7 @@ add_executable(oly_tests
     unit/test_tier.cpp
     unit/test_rpc.cpp
     unit/test_rpc_tcp.cpp
+    unit/test_replica.cpp
     unit/test_lineage.cpp
     unit/test_config.cpp
     unit/test_values_mapping.cpp
@@ -107,7 +108,8 @@ add_executable(oly_tests
     golden/test_runtime_session_create.cpp
     golden/test_lineage_fork_e2e.cpp
     golden/test_tier_archive_e2e.cpp
-    golden/test_service_token_e2e.cpp)
+    golden/test_service_token_e2e.cpp
+    golden/test_replica_takeover_e2e.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core

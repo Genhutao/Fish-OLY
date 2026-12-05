@@ -10,6 +10,9 @@
 #include "oly/logdb/store.hpp"
 #include "oly/memory/memory_persist.hpp"
 #include "oly/process/process.hpp"
+#include "oly/replica/replica.hpp"
+#include "oly/rpc/rpc.hpp"
+#include "oly/rpc/tcp.hpp"
 #include "oly/session/explain.hpp"
 #include "oly/session/replay.hpp"
 
@@ -57,6 +60,70 @@ constexpr std::size_t kDefaultMessageLimit = 100;
 constexpr std::size_t kReplayCap = 1024;
 // REST 消息尾窗镜像容量（E2.2 派生缓存；深史走段存储 replay 兜底）
 constexpr std::size_t kMsgTailCap = 512;
+
+// ── 复制 ↔ rpc 适配（唯一把传输与复制语义接起来的代码）──────────────────
+// 端点：replica.append / replica.cursor，流键挂在 method 尾（"replica.append:1:<hex>"）。
+// 流是路由的一部分：日志与抓包一眼能看出"哪条流在跑"，不必先解 body。
+bool split_endpoint(std::string_view method, std::string_view prefix, std::string_view& stream) {
+    if (method.size() <= prefix.size() + 1) return false;
+    if (method.compare(0, prefix.size(), prefix) != 0) return false;
+    if (method[prefix.size()] != ':') return false;
+    stream = method.substr(prefix.size() + 1);
+    return true;
+}
+
+// 发送适配：Channel 是唯一调用面（Local/Loop/TCP 换传输不改复制语义）。
+class RpcShipperImpl final : public replica::Shipper {
+public:
+    RpcShipperImpl(rpc::Transport& t, std::string peer) : ch_(t), peer_(std::move(peer)) {}
+
+    Result<std::optional<uint64_t>> durable_cursor(const std::string_view stream) override {
+        const std::string method = std::string(replica::kCursorMethod) + ":" + std::string(stream);
+        const auto r = ch_.call(peer_, method, {});
+        if (!r) return unexpected(r.error());
+        if (r->status != 200) return unexpected(err("replica:cursor-failed", r->payload));
+        if (r->payload.empty() || r->payload == "-") return std::optional<uint64_t>{};
+        uint64_t v = 0;
+        const auto [ptr, ec] =
+            std::from_chars(r->payload.data(), r->payload.data() + r->payload.size(), v);
+        if (ec != std::errc{} || ptr != r->payload.data() + r->payload.size()) {
+            return unexpected(err("replica:bad-cursor", r->payload));
+        }
+        return v;
+    }
+
+    Result<void> append(const std::string_view stream, const std::string_view payload) override {
+        const std::string method = std::string(replica::kAppendMethod) + ":" + std::string(stream);
+        const auto r = ch_.call(peer_, method, payload);
+        if (!r) return unexpected(r.error());
+        if (r->status != 200) {
+            return unexpected(err("replica:append-failed", r->payload));
+        }
+        return {};
+    }
+
+private:
+    rpc::Channel ch_;
+    std::string peer_;
+};
+
+// 收包 handler：只做页缓存 append（不 fsync —— 不能在 io 线程上 fsync）；
+// 业务失败走 status 返回，不抛（Transport 的 5xx 语义 = 传输成功、业务失败）。
+rpc::Handler make_replica_handler(replica::Receiver& recv) {
+    return [&recv](const rpc::Request& req) -> Result<rpc::Response> {
+        std::string_view stream;
+        if (split_endpoint(req.method, replica::kCursorMethod, stream)) {
+            const auto cur = recv.durable_cursor(stream);
+            return rpc::Response{200, cur.has_value() ? std::to_string(*cur) : std::string{"-"}};
+        }
+        if (split_endpoint(req.method, replica::kAppendMethod, stream)) {
+            const auto r = recv.append(stream, req.payload);
+            if (!r) return rpc::Response{500, r.error().code + ": " + r.error().message};
+            return rpc::Response{200, std::to_string(r.value())};
+        }
+        return rpc::Response{404, "no such replica endpoint"};
+    };
+}
 
 std::string id_str(const std::array<std::byte, 16>& b) { return encode_ulid(b); }
 
@@ -1070,6 +1137,60 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             streams.push_back(std::move(e));
         }
         out["streams"] = std::move(streams);
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/replica/status —— 复制读面（平台 Owner）：发送侧每流的源/备份游标与
+    // lag，收包侧"我收到了哪些流、各自持久到哪"。运维据此判断"副本跟上没有"，
+    // 而不是假定"配了 peer 就等于在复制"（配置存在 ≠ 行为发生）。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "replica" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "replica status is owner-only");
+        bj::object out;
+        out["ship_enabled"] = impl.owner->replica_ship_enabled();
+        out["receive_enabled"] = impl.owner->replica_receive_enabled();
+        if (impl.owner->replica_ship_enabled()) {
+            out["peer"] = impl.owner->replica_peer();
+            out["last_error"] = impl.owner->replica_last_error();
+        }
+        if (impl.owner->replica_receive_enabled()) {
+            out["listen_port"] = static_cast<uint64_t>(impl.owner->replica_port());
+            out["root"] = impl.owner->replica_root().string();
+            bj::array got;
+            for (const auto& [key, cur] : impl.owner->replica_received()) {
+                bj::object e;
+                e["stream"] = key;
+                if (cur.has_value()) e["durable"] = *cur;
+                got.push_back(std::move(e));
+            }
+            out["received"] = std::move(got);
+        }
+        bj::array streams;
+        for (const auto& st : impl.owner->replica_status()) {
+            bj::object e;
+            e["stream"] = st.stream;
+            e["lag"] = st.lag;
+            if (st.source.has_value()) e["source"] = *st.source;
+            if (st.mirrored.has_value()) e["mirrored"] = *st.mirrored;
+            streams.push_back(std::move(e));
+        }
+        out["streams"] = std::move(streams);
+        return json_res(200, std::move(out));
+    }
+
+    // POST /v1/replica/sync —— 手动追平一轮（运维）：与复制线**同一条 pass**，
+    // 不另写一套"同步逻辑"（两套实现必然漂移，且只有一套会被测到）。
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "replica" &&
+        seg[2] == "sync") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "replica sync is owner-only");
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        const auto sent = impl.owner->run_replica_once();
+        bj::object out;
+        out["sent"] = static_cast<uint64_t>(sent);
         return json_res(200, std::move(out));
     }
 
@@ -3316,8 +3437,33 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         src.read_range = [ps_stream](const uint64_t from, const std::size_t limit) {
             return ps_stream->replay(from, limit);
         };
-        s->tier_->attach(tier::stream_key(ps_stream->stream()), std::move(src));
+        s->tier_->attach(events::stream_key(ps_stream->stream()), std::move(src));
     }
+    // 主备复制装配（M2 多节点·数据面）：两个角色独立，都没有 = 关闭。
+    // 收包/发送/复制线三者都在这里定型；监听在 start()（此时才拿得到端口）。
+    if (cfg.replica_listen || !cfg.replica_peer_node.empty()) {
+        const auto root = cfg.replica_root.empty() ? cfg.store_root.parent_path() / "replica"
+                                                   : cfg.replica_root;
+        s->replica_receiver_ = std::make_unique<replica::Receiver>(root);
+        if (!cfg.replica_peer_node.empty()) {
+            s->replica_transport_ = std::make_unique<rpc::TcpTransport>();
+            s->replica_transport_->attach_node(cfg.replica_peer_node, cfg.replica_peer_host,
+                                               cfg.replica_peer_port);
+            s->replica_shipper_ = std::make_unique<RpcShipperImpl>(*s->replica_transport_,
+                                                                  cfg.replica_peer_node);
+        }
+        replica::ReplicaService::Options ro;
+        ro.batch_rows = std::max<std::size_t>(1, cfg.replica_batch_rows);
+        ro.interval_ms = cfg.replica_interval_ms;
+        ro.receiver = s->replica_receiver_.get();   // 备份角色：每轮先把收到的收口
+        ro.peer = cfg.replica_peer_node;
+        s->replica_ = std::make_unique<replica::ReplicaService>(s->replica_shipper_.get(), ro);
+        OLY_LOG_INFO(api, "replica wired peer={} listen={} root={} interval_ms={}",
+                     cfg.replica_peer_node.empty() ? std::string{"-"} : cfg.replica_peer_node,
+                     cfg.replica_listen ? static_cast<unsigned>(cfg.replica_listen_port) : 0u,
+                     root.string(), cfg.replica_interval_ms);
+    }
+
     // api io 池（E3.3）
     const auto n = std::max<std::size_t>(1, cfg.api_io_threads);
     for (std::size_t i = 0; i < n; ++i) {
@@ -3388,6 +3534,7 @@ session::Host& Server::bootstrap_host() {
             d.snapshot_period_ms = cfg_.snapshot_period_ms;
         }
         d.tier = tier_.get();   // 归档登记（空 = 关闭）：创建/恢复会话时挂读面
+        d.replica = replica_.get();   // 复制登记（空 = 不复制）：同样只挂持久读面
         auto h = session::Host::create(d);
         if (!h) throw std::runtime_error("bootstrap_host failed: " + h.error().message);
         host_.emplace(std::move(h.value()));
@@ -3426,9 +3573,23 @@ Result<uint16_t> Server::start() {
     // 经身份分片受理并以原子快照落到会话侧权限（F3），主表静默直写路径关闭。
     registry_.freeze_identity();
 
+    // 复制收包服务：绑在 api io0 上（不自起线程）。handler 只做页缓存 append，
+    // 收口由复制线 sync_all 推进——io 线程上不做 fsync。
+    if (replica_receiver_ != nullptr && cfg_.replica_listen) {
+        replica_server_ = std::make_unique<rpc::TcpServer>(
+            impl_->io0(), make_replica_handler(*replica_receiver_));
+        auto bound = replica_server_->listen(cfg_.bind, cfg_.replica_listen_port);
+        if (!bound) return unexpected(bound.error());   // 绑不上 = 装配失败，不静默降级
+        replica_port_ = bound.value();
+        OLY_LOG_INFO(api, "replica listening port={}",
+                     static_cast<unsigned>(replica_port_));
+    }
+
     net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
     // 归档线先起（它只读 durable 游标，不参与写路径；早起来早追平）。
     if (tier_ != nullptr) tier_->start();
+    // 复制线同理：发送侧只送已持久前缀；备份侧它负责把收到的页缓存收口。
+    if (replica_ != nullptr) replica_->start();
     session_pool_->start();
     identity_pool_->start();
     for (auto& io : impl_->io_pool) {
@@ -3460,6 +3621,32 @@ std::filesystem::path Server::tier_path() const {
     return tier_sink_ != nullptr ? tier_sink_->path() : std::filesystem::path{};
 }
 
+std::size_t Server::run_replica_once() {
+    return replica_ != nullptr ? replica_->run_once() : 0;
+}
+
+std::vector<replica::StreamStatus> Server::replica_status() const {
+    return replica_ != nullptr ? replica_->status() : std::vector<replica::StreamStatus>{};
+}
+
+std::string Server::replica_last_error() const {
+    return replica_ != nullptr ? replica_->last_error() : std::string{};
+}
+
+std::vector<std::pair<std::string, std::optional<std::uint64_t>>> Server::replica_received()
+    const {
+    std::vector<std::pair<std::string, std::optional<std::uint64_t>>> out;
+    if (replica_receiver_ == nullptr) return out;
+    for (const auto& key : replica_receiver_->streams()) {
+        out.emplace_back(key, replica_receiver_->durable_cursor(key));
+    }
+    return out;
+}
+
+std::filesystem::path Server::replica_root() const {
+    return replica_receiver_ != nullptr ? replica_receiver_->root() : std::filesystem::path{};
+}
+
 void Server::stop() noexcept {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
     if (impl_ == nullptr) return;
@@ -3477,6 +3664,10 @@ void Server::stop() noexcept {
     // 归档线在 host 收尾之前停：停机序里不该再起一轮可能很长的归档 pass；
     // 未镜像的尾段由 sink 游标在下次启动续接（零重发/零丢失）。
     if (tier_ != nullptr) tier_->stop();
+    // 复制同理：先停接新副本（acceptor），再停线（在途 pass 跑完再 join）。
+    // 备份侧未收口的页缓存由持久游标在下次启动续接（发送侧重发 = 幂等跳过）。
+    if (replica_server_ != nullptr) replica_server_->stop();
+    if (replica_ != nullptr) replica_->stop();
     if (host_.has_value()) host_->quiesce();
     // R10 记忆册落盘：停机是唯一"无写入"的时刻（不会与写者线程争夺）。
     // 失败只告警：下次启动退回重放，不能因为它卡住停机。
