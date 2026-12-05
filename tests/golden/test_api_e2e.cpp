@@ -303,6 +303,58 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         REQUIRE(body.find("\"cooldown_max\":20") != std::string::npos);
     }
     {
+        // R4 运行期包络下发：202 只表示"已发表并排入广播"，全量生效由读面判定。
+        // 可证伪点：值真的变了、applied 真的到 true、坏包络真的被拒且不改动当前值。
+        const std::vector<std::pair<std::string, std::string>> rh{
+            {"Authorization", "Bearer tok-root"}};
+        const std::vector<std::pair<std::string, std::string>> ph{
+            {"Authorization", "Bearer tok-persona"}};
+        const std::string env_url = "/v1/configs/envelope";
+
+        // 非平台 Owner：承诺边界是全局参数，不开放给普通主体
+        CHECK(http_call(*port, http::verb::put, env_url, R"({"k_max":4})", ph).result_int() ==
+              403);
+        // 未知字段：拼错的键必须当场暴露，不静默忽略
+        CHECK(http_call(*port, http::verb::put, env_url, R"({"k_mx":4})", rh).result_int() == 400);
+        // 自相矛盾的包络：tau_floor 必须在 (0,1]
+        CHECK(http_call(*port, http::verb::put, env_url, R"({"tau_floor":0})", rh).result_int() ==
+              400);
+        // 空补丁：没有要改的东西，不产生空洞的 revision
+        CHECK(http_call(*port, http::verb::put, env_url, "{}", rh).result_int() == 400);
+
+        const auto put = http_call(*port, http::verb::put, env_url, R"({"k_max":4})", rh);
+        REQUIRE(put.result_int() == 202);
+        const auto pv = bj::parse(http_body(put));
+        CHECK(bj::value_to<uint64_t>(pv.at("revision")) == 1);
+        CHECK_FALSE(bj::value_to<bool>(pv.at("applied")));   // 广播未完成，不假装生效
+
+        // 完成判据：读面 applied 转为 true，且值确实换了（不是只改了代数）
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::get, env_url, {}, rh);
+            if (r.result_int() != 200) return false;
+            const auto v = bj::parse(http_body(r));
+            return bj::value_to<uint64_t>(v.at("revision")) == 1 &&
+                   bj::value_to<bool>(v.at("applied"));
+        }));
+        {
+            const auto v = bj::parse(http_body(http_call(*port, http::verb::get, env_url, {}, rh)));
+            CHECK(bj::value_to<uint64_t>(v.at("k_max")) == 4);
+            CHECK(bj::value_to<uint64_t>(v.at("applied_revision")) == 1);
+            CHECK(bj::value_to<uint64_t>(v.at("shard_count")) >= 1);
+            // 未触及的字段保持原值（补丁语义，不是"漏传当 0"）
+            CHECK(bj::value_to<uint64_t>(v.at("cooldown_max")) == 20);
+            CHECK(bj::value_to<double>(v.at("budget_slot_max")) > 0.0);
+        }
+        // 坏包络被拒时当前包络不变（revision 不前进、值不回退）
+        CHECK(http_call(*port, http::verb::put, env_url, R"({"tau_floor":5})", rh).result_int() ==
+              400);
+        {
+            const auto v = bj::parse(http_body(http_call(*port, http::verb::get, env_url, {}, rh)));
+            CHECK(bj::value_to<uint64_t>(v.at("revision")) == 1);
+            CHECK(bj::value_to<uint64_t>(v.at("k_max")) == 4);
+        }
+    }
+    {
         // 文档承诺的四个只读路由（docs/02 §路由表）：全部从身份快照/配额册派生，
         // 不新增第二真相源。可证伪点：数据必须与引导态一致、缺 token 401。
         const auto hdr = std::vector<std::pair<std::string, std::string>>{
@@ -439,25 +491,42 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         REQUIRE(pe.result_int() == 200);
         const auto pv = bj::parse(http_body(pe));
         CHECK(bj::value_to<uint64_t>(pv.at("count")) >= 2);
-        bool saw_runtime = false, saw_gateway = false;
+        bool saw_runtime = false, saw_gateway = false, saw_envelope = false;
         for (const auto& e : pv.at("events").as_array()) {
-            CHECK(bj::value_to<std::string>(e.at("type")) == "config.patched");
             CHECK_FALSE(bj::value_to<std::string>(e.at("hash")).empty());
-            const auto scope = bj::value_to<std::string>(e.at("scope"));
-            if (scope == "runtime") {
-                saw_runtime = true;
-                bool has_deadline = false, has_typo = false;
-                for (const auto& k : e.at("keys").as_array()) {
-                    const auto name = bj::value_to<std::string>(k);
-                    if (name == "deadline_ms") has_deadline = true;
-                    if (name == "deadline_mx") has_typo = true;   // 坏补丁的键
+            const auto type = bj::value_to<std::string>(e.at("type"));
+            if (type == "config.patched") {
+                const auto scope = bj::value_to<std::string>(e.at("scope"));
+                if (scope == "runtime") {
+                    saw_runtime = true;
+                    bool has_deadline = false, has_typo = false;
+                    for (const auto& k : e.at("keys").as_array()) {
+                        const auto name = bj::value_to<std::string>(k);
+                        if (name == "deadline_ms") has_deadline = true;
+                        if (name == "deadline_mx") has_typo = true;   // 坏补丁的键
+                    }
+                    CHECK(has_deadline);
+                    CHECK_FALSE(has_typo);   // 坏补丁 400，不得落成事实
+                } else if (scope == "gateway") {
+                    saw_gateway = true;
                 }
-                CHECK(has_deadline);
-                CHECK_FALSE(has_typo);   // 坏补丁 400，不得落成事实
-            } else if (scope == "gateway") saw_gateway = true;
+            } else if (type == "envelope.applied") {
+                // 包络下发事实：字段名 + 内容指纹（不记值），与 config.patched 分开
+                saw_envelope = true;
+                CHECK(bj::value_to<uint64_t>(e.at("revision")) == 1);
+                CHECK_FALSE(bj::value_to<std::string>(e.at("digest")).empty());
+                bool has_kmax = false;
+                for (const auto& k : e.at("keys").as_array()) {
+                    if (bj::value_to<std::string>(k) == "k_max") has_kmax = true;
+                }
+                CHECK(has_kmax);
+            } else {
+                FAIL("unexpected process fact type: " << type);
+            }
         }
         CHECK(saw_runtime);
         CHECK(saw_gateway);
+        CHECK(saw_envelope);
         // 非 platform owner 读审计面 → 403
         CHECK(http_call(*port, http::verb::get, "/v1/process/events", {},
                         {{"Authorization", "Bearer tok-persona"}}).result_int() == 403);

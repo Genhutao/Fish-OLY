@@ -51,6 +51,27 @@ std::optional<ConfigPatched> decode_config_patched(std::span<const std::byte> pa
 
 inline constexpr std::string_view kConfigPatched = "config.patched";
 
+// envelope.applied 载荷：revision(u64) | actor(ulid) | digest(u64) | keys(u32 + text…)
+//
+// 与 config.patched 分开的理由：那条回答"运行期旋钮谁动了"，这条回答"平台承诺
+// 边界被谁改成了什么"。envelope 是**钳制边界**（地板锁死、每拍决策上限），改它
+// 等于改平台对外的承诺——审计价值与旋钮不同，不该混在同一种事实里。
+//
+// 记 keys（字段名）与 digest（包络规范文本的 sha256 前缀），不记完整值：
+// 与 config.patched 同一纪律（值不落审计面），而 digest 足以回答"两次 revision
+// 承诺是否相同"，运维排查时不必翻完整配置。
+struct EnvelopeApplied {
+    uint64_t revision = 0;
+    domain::PrincipalId actor{};
+    uint64_t digest = 0;               // sha256(envelope_text) 前 8 字节，大端
+    std::vector<std::string> keys;     // 本补丁触及的字段名（不记值）
+};
+
+std::vector<std::byte> encode_envelope_applied(const EnvelopeApplied& v);
+std::optional<EnvelopeApplied> decode_envelope_applied(std::span<const std::byte> payload);
+
+inline constexpr std::string_view kEnvelopeApplied = "envelope.applied";
+
 // 进程流：装配期打开一个 store（进程节点 ULID 作流 id）。
 class ProcessStream {
 public:
@@ -72,6 +93,9 @@ public:
     // 追加一条 config.patched 事实，返回分配的 seq（写者实例才有）。
     Result<uint64_t> append_config_patched(const ConfigPatched& v);
 
+    // 追加一条 envelope.applied 事实（平台承诺边界变更），返回分配的 seq。
+    Result<uint64_t> append_envelope_applied(const EnvelopeApplied& v);
+
     // 按位点读事件（含全链哈希校验，由 store 保证）；与 append 互斥。
     Result<std::vector<events::EventEnvelope>> replay(uint64_t since, std::size_t limit) const;
 
@@ -80,6 +104,10 @@ public:
 
 private:
     ProcessStream() = default;
+    // 进程事实的统一写入：单写者短临界区 + seq 取 store 写端游标 + 哈希链 seal。
+    // 载荷编解码由各事实自己的 encode_* 负责，这里只管"落成一条事件"。
+    Result<uint64_t> append_fact(std::string_view type, domain::PrincipalId actor,
+                                 std::vector<std::byte> payload);
     std::unique_ptr<logdb::SegmentStore> store_;
     events::StreamRef stream_;
     bool writable_ = false;

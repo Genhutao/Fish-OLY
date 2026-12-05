@@ -103,15 +103,24 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
               404 not resident（真不存在，或迁移失败后停在磁盘 → 走 recover）
 记忆       GET /v1/sessions/{id}/memory · GET /v1/sessions/{id}/memory/explain
            POST /v1/sessions/{id}/memory/reviews
-配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
-           GET /v1/configs/envelope · GET/PATCH /v1/config · GET /v1/config/history（gateway 段在同一补丁内）
+配置       GET/PUT /v1/configs/envelope（R4 运行期下发平台包络，owner-only，
+           部分字段补丁；202 = 已发表+广播排入，完成判据 = 读面 applied == true）
+           GET/PATCH /v1/config · GET /v1/config/history（gateway 段在同一补丁内）
            GET /v1/process/events?since=&limit=（进程流审计，owner-only）
-配额       GET /v1/quota · GET /v1/quotas/me · PUT /v1/quotas/me/allocations
-导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain/{event_id}
+           （未接：GET/PUT /v1/configs/{scope}、DELETE /v1/configs/{scope}/{key}）
+配额       GET /v1/quota · GET /v1/quotas/me
+           （未接：PUT /v1/quotas/me/allocations）
+导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain?command_id=
+           （解释的单位是**命令**不是事件：按 command_id 聚合 decision.recorded /
+              presence.mode_changed / cmd.denied，since&limit 限定扫描窗口）
 技能       GET /v1/skills · GET /v1/tools
 沙箱       GET/POST/PATCH /v1/sandbox
 命令       GET /v1/commands/{command_id}
 ```
+
+标注"未接"的路由是规划项：调用会返回 404，不要按文档假设它们存在。这份表只列
+**已实现**的路由加显式的未接标注——把规划项写成已完成，会让接入方按不存在的协议
+写代码，比缺失更难排查。
 
 ### 3. WebSocket
 
@@ -129,6 +138,7 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
 | persona.card_changed | `persona.updated` | 附 diff 摘要与版本 |
 | memory.updated / cost.recorded | 不下发 | 内部审计面 |
 | config.patched（进程流） | 不下发 | owner-only `GET /v1/process/events` 审计；append-only + 哈希链 |
+| envelope.applied（进程流） | 不下发 | 平台承诺边界变更：revision + 字段名 + 内容指纹（不记值）；与 config.patched 分开，因为"动了旋钮"与"改了承诺"审计价值不同 |
 | session.migrate.out / .in | 不下发 | 迁移审计面：cutoff_seq + loop + state_digest（out/in 两侧须逐字相同）；重放按未知事件忽略，不改投影 |
 | director.* | `director` | source=director，房间可见 |
 

@@ -995,6 +995,20 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 } else {
                     o["payload_corrupt"] = true;   // 校验失败如实标出，不猜
                 }
+            } else if (e.type == process::kEnvelopeApplied) {
+                if (auto v = process::decode_envelope_applied(e.payload_bin); v.has_value()) {
+                    bj::array keys;
+                    for (const auto& k : v->keys) keys.push_back(bj::string_view{k});
+                    o["revision"] = v->revision;
+                    // digest 用十六进制：运维比对"两次承诺是否同一份"时按字符串比
+                    std::array<char, 17> hex{};
+                    std::snprintf(hex.data(), hex.size(), "%016llx",
+                                  static_cast<unsigned long long>(v->digest));
+                    o["digest"] = std::string{hex.data()};
+                    o["keys"] = std::move(keys);
+                } else {
+                    o["payload_corrupt"] = true;
+                }
             }
             arr.push_back(std::move(o));
         }
@@ -1010,11 +1024,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     }
 
     // GET /v1/configs/envelope —— 实际生效的平台包络（docs/02 §路由表承诺）。
-    // 包络从 OLY_ENVELOPE_FILE 启动期注入，之后不可热调，故这里读的就是生效值；
     // 暴露出来让运营能核对"承诺边界"与"实际钳制"同源（同一份 envelope）。
+    // revision / applied_revision 是下发判据：== 才表示**全部分片**都已按新边界
+    // 重钳制；< 表示广播还在路上（读面如实给出，不假装同步生效）。
     if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "configs" &&
         seg[2] == "envelope") {
-        const config::Envelope& env = impl.owner->envelope();
+        const config::Envelope env = impl.owner->envelope();
         bj::object out;
         out["tau_floor"] = static_cast<double>(env.tau_floor);
         out["k_max"] = static_cast<uint64_t>(env.k_max);
@@ -1024,7 +1039,120 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["budget_floor_identity"] = static_cast<double>(env.budget_floor_identity);
         out["budget_floor_output"] = static_cast<double>(env.budget_floor_output);
         out["budget_slot_max"] = static_cast<double>(env.budget_slot_max);
+        const uint64_t rev = impl.owner->envelope_revision();
+        const uint64_t applied = impl.owner->envelope_applied_revision();
+        out["revision"] = rev;
+        out["applied_revision"] = applied;
+        out["applied"] = applied >= rev;   // 0/0（启动期初值）也算已生效
+        out["shard_count"] = static_cast<uint64_t>(
+            impl.host() != nullptr ? impl.host()->shard_count() : 0);
         return json_res(200, std::move(out));
+    }
+
+    // PUT /v1/configs/envelope —— 运行期下发平台包络（平台 Owner）。
+    //
+    // 语义是**部分字段补丁**：只出现的那几个字段生效，其余保持当前——与
+    // PATCH /v1/config 一致（运维改一个旋钮不必回传整份配置，避免"漏传被当 0"）。
+    // 未知字段一律 400，不静默忽略（拼错的键必须当场暴露）。
+    //
+    // 202 = 已发表 + 广播已排入，**不是**全量生效；完成判据是 GET 读面的
+    // applied == true。这样做是因为广播要逐分片进 loop，不能占住 API 线程同步等。
+    if (req.method() == http::verb::put && seg.size() == 3 && seg[1] == "configs" &&
+        seg[2] == "envelope") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "envelope rollout is owner-only");
+        }
+        auto body = body_object(req);
+        if (!body) return err_res(400, "validation_failed", "json body required");
+        // 以当前生效值作基底：补丁只覆盖出现的字段，其余保持不变。
+        config::Envelope env = impl.owner->envelope();
+        std::vector<std::string> keys;
+        for (const auto& [k, v] : *body) {
+            const std::string key{k};
+            if (key == "tau_floor") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad tau_floor");
+                env.tau_floor = static_cast<float>(v.to_number<double>());
+            } else if (key == "k_max") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad k_max");
+                const double n = v.to_number<double>();
+                if (n < 0.0 || n > 4096.0 || n != static_cast<double>(static_cast<uint64_t>(n)))
+                    return err_res(400, "validation_failed", "bad k_max");
+                env.k_max = static_cast<uint32_t>(n);
+            } else if (key == "cooldown_max") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad cooldown_max");
+                const double n = v.to_number<double>();
+                if (n < 0.0 || n > 1e6 || n != static_cast<double>(static_cast<uint64_t>(n)))
+                    return err_res(400, "validation_failed", "bad cooldown_max");
+                env.cooldown_max = static_cast<uint32_t>(n);
+            } else if (key == "sat_gain_max") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad sat_gain_max");
+                env.sat_gain_max = static_cast<float>(v.to_number<double>());
+            } else if (key == "recall_max") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad recall_max");
+                const double n = v.to_number<double>();
+                if (n < 0.0 || n > 4096.0 || n != static_cast<double>(static_cast<uint64_t>(n)))
+                    return err_res(400, "validation_failed", "bad recall_max");
+                env.recall_max = static_cast<std::size_t>(n);
+            } else if (key == "budget_floor_identity") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad floor_identity");
+                env.budget_floor_identity = static_cast<float>(v.to_number<double>());
+            } else if (key == "budget_floor_output") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad floor_output");
+                env.budget_floor_output = static_cast<float>(v.to_number<double>());
+            } else if (key == "budget_slot_max") {
+                if (!v.is_number()) return err_res(400, "validation_failed", "bad slot_max");
+                env.budget_slot_max = static_cast<float>(v.to_number<double>());
+            } else {
+                return err_res(400, "validation_failed", "unknown envelope key: " + key);
+            }
+            keys.push_back(key);
+        }
+        if (keys.empty()) return err_res(400, "validation_failed", "empty patch");
+
+        auto pub = impl.owner->publish_envelope(env);
+        if (!pub.has_value())
+            return err_res(400, "validation_failed", pub.error().message);
+        const uint64_t revision = *pub;
+
+        // 广播到各分片：先换分片包络（此后创建/恢复的会话即用新边界），再让
+        // 每个已有会话按新边界重钳制。完成时记账 applied_revision。
+        auto* host = impl.host();
+        if (host != nullptr) {
+            if (!host->apply_envelope(env, [owner = impl.owner, revision] {
+                    owner->note_envelope_applied(revision);
+                })) {
+                // 未装配 Host：没有会话需要重钳制，直接视为已生效（读面不撒谎）。
+                impl.owner->note_envelope_applied(revision);
+            }
+        } else {
+            impl.owner->note_envelope_applied(revision);
+        }
+
+        // 审计事实：谁在何时把承诺边界改成了什么（记字段名 + 内容指纹，不记值）。
+        if (impl.process_stream_ != nullptr) {
+            const std::string text = config::envelope_text(env);
+            const auto digest_id = sha256(std::span<const std::byte>{
+                reinterpret_cast<const std::byte*>(text.data()), text.size()});
+            uint64_t digest = 0;
+            for (std::size_t i = 0; i < 8; ++i) {
+                digest = (digest << 8) | static_cast<uint64_t>(digest_id.bytes[i]);
+            }
+            if (auto r = impl.process_stream_->append_envelope_applied(
+                    process::EnvelopeApplied{revision, *actor, digest, keys});
+                !r) {
+                OLY_LOG_WARN(api, "envelope fact append failed rev={} code={} what={}", revision,
+                             r.error().code, r.error().message);
+            }
+        }
+
+        bj::array key_arr;
+        for (const auto& k : keys) key_arr.push_back(bj::string{k});
+        bj::object out;
+        out["revision"] = revision;
+        out["applied"] = false;   // 广播已排入，尚未全量生效（读面轮询 applied）
+        out["keys"] = std::move(key_arr);
+        out["note"] = "poll GET /v1/configs/envelope until applied == true";
+        return json_res(202, std::move(out));
     }
 
     // GET /v1/quota —— 配额水位读面（C1）。
@@ -2847,6 +2975,22 @@ awaitable<void> listener(Server::Impl& impl) {
 
 // ── Server 装配 ─────────────────────────────────────────────────────
 
+Result<uint64_t> Server::publish_envelope(const config::Envelope& env) {
+    // 校验先于换手：坏包络必须保持原状并报错，不能钳制到"能接受"（那是让运营
+    // 以为改成功了）。校验判据只有"自相矛盾"，见 config::validate_envelope。
+    if (auto v = config::validate_envelope(env); !v) return unexpected(v.error());
+    // CAS：并发下发时后写者基于最新快照递增，代数不会回退、内容与代数不撕裂。
+    for (;;) {
+        auto old = envelope_.load(std::memory_order_acquire);
+        auto next = std::make_shared<const EnvelopeState>(
+            EnvelopeState{old->revision + 1, env});
+        if (envelope_.compare_exchange_weak(old, next, std::memory_order_release,
+                                            std::memory_order_acquire)) {
+            return next->revision;
+        }
+    }
+}
+
 Result<void> Server::apply_runtime_patch(const config::RuntimePatch& patch) {
     // CAS 保证并发 PATCH 不互相覆盖（后写者基于最新快照再应用补丁）。
     for (;;) {
@@ -2933,6 +3077,12 @@ Result<void> Server::apply_gateway_caps(const GatewayCapsPatch& patch) {
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     std::unique_ptr<Server> s(new Server());
     s->cfg_ = cfg;
+    // 包络初值 = 启动期注入值（OLY_ENVELOPE_FILE 或默认）；此后只经运维面变更。
+    // 已应用代数 = 0（初值不需要"应用"：各分片装配时用的就是它）。
+    s->envelope_.store(std::make_shared<const Server::EnvelopeState>(
+                           Server::EnvelopeState{0, cfg.envelope}),
+                       std::memory_order_release);
+    s->envelope_applied_revision_.store(0, std::memory_order_release);
     // C1：配额册外部持有，Server 只借用（不拥有）。时钟锚放在装配点，
     // 使 quota_now_ms() 与会话拍域（自启动 0 起算）同一基准。
     s->quota_ = cfg.quota_ledger;
@@ -3067,7 +3217,9 @@ session::Host& Server::bootstrap_host() {
             impl->publish(e);
         };
         d.writer = writer_lane_.get();   // E3.1 writer 车道（store_writer=1）
-        d.envelope = cfg_.envelope;      // R4 运营下发包络（预检与 finalize 共用）
+        // 包络取**当前快照**而非 cfg_：若 Host 在运行期下发之后才装配（如懒加载
+        // 形态），装配期值已过时——直接读快照，装配与会话钳制才不会用两套边界。
+        d.envelope = envelope();
         // 工具执行面：声明集合来自 ToolHost（内置 + 未来清单）；沙箱后端暂缺 →
         // 外部工具 fail-closed（内置 InProcess 工具不受影响）。
         d.tool_executor = &tool_executor_;

@@ -27,7 +27,7 @@
 | 触发 | U2 LLM 事实重启丢失 | 暂缓 | 先写红用例取证 |
 | 触发 | U3 别名清单 | 已完成 | `kAliases` 编译期常量表；rebuild/查询共用规范化，禁止运行期猜测 |
 | 触发 | C2 压缩缩水闸 | 观测已落地 | `board.compact.summary` 尾部带 before/after/facts 字段；真摘要接入后才升级为阻断闸 |
-| 触发 | 运营下发通道 | 启动期已接 | `OLY_ENVELOPE_FILE` 文件注入 + 坏配置启动失败；运行期下发事实仍待接 |
+| 触发 | 运营下发通道 | 已完成（启动期 + 运行期） | `OLY_ENVELOPE_FILE` 注入 + 坏配置启动失败；运行期 `PUT /v1/configs/envelope`（owner-only，部分字段补丁），广播逐分片重钳制，`envelope.applied` 事实入进程流 |
 | 触发 | 召回 explain 读面 | 已完成 | `GET /v1/sessions/{id}/memory/explain` 复用 `View::recall`，无第二套打分 |
 | 保留 | SessionRouter | 重开待排期 | 装配期 bind + 只读路由面；rebind 仅显式运维调用，不等于启用 L1 |
 | 保留 | P2 fan_mu / L7 上限 | 否决改造 | 订阅低频锁、安全上界，改造无收益 |
@@ -105,7 +105,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 | U2 LLM 事实持久化 | 红用例证实重启丢失 | LLM 抽取结果必须落事件流（`memory.extracted`），不进派生缓存；与 B3 题型同批验证 | 派生缓存重启即丢，且不可重放 |
 | U3 别名清单（已落地） | 出现同实体异名 | `relation::kAliases` 编译期常量，精确匹配；禁止 LLM 运行期猜测 | 运行期猜测不可确定性重放；常量表可审计 |
 | C2 压缩缩水闸（观测已落地） | C4 真摘要落地后升级为阻断闸 | `board.compact.summary` 尾部追加 before/after/facts_total/facts_kept/provider | 当前只告警不阻断；纯截断阶段设硬闸会误伤黄金用例 |
-| 运营下发通道 | 出现真实运营形态 | 启动期 `OLY_ENVELOPE_FILE` 文件注入已接；进程流基础设施已落地（`config.patched`）；运行期 envelope 下发入口仍待接 | 提前接空入口等于造一个没人用的协议 |
+| 运营下发通道 | 出现真实运营形态 | 启动期 `OLY_ENVELOPE_FILE` 注入 + 运行期 `PUT /v1/configs/envelope` 均已接：校验先于换手（坏包络保持原状并报错）、广播逐分片重钳制既有会话、`envelope.applied` 入进程流、读面 `applied` 为唯一完成判据 | 提前接空入口等于造一个没人用的协议 |
 | L3 身份多片 | 身份变更吞吐实测成为瓶颈且定位到单片写入 | 先按 principal 分区权威表，再 hash 路由；快照 = 各分区合并的只读投影，version 由单一序列分配 | D0 单一权威表与多片写权限冲突，不得先分片后改表 |
 
 ### 2. 路线图未完成范围
@@ -113,11 +113,11 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 | 阶段 | 范围 | 未完成内容 | 已覆盖部分 |
 |---|---|---|---|
 | M2 开放 | 推演 | flatten 校验、沙盒试演 | fork / discard / lineage REST（D2）；`memory_visible` 已接入 REST 记忆列表硬过滤，召回内部 scope 仍待接 |
-| M2 开放 | 身份同步 | `share.offered` / `share.accepted`、binding 通知、`persona.card_changed` | — |
-| M2 开放 | 技能开放 | 插件宿主（MCP 形态）、签名 | 技能目录 `StaticProvider` + ToolHost 接线 |
-| M2 开放 | 开放 API | 第三方 service token、只读 + 显式回复网关 | 现有 token 鉴权与 REST / WS |
-| M2 开放 | 归档层 | PG tierer、历史深查询、冷段对象存储 | 段存储 + 尾读 |
-| M2 开放 | 多节点 | shard 迁移跨节点、primary-backup 段复制 | — |
+| M2 开放 | 身份同步 | `share.offered` / `share.accepted`、binding 通知 | `persona.card_changed` 事件与 `persona.updated` 投影已接；分享/绑定协议零实现 |
+| M2 开放 | 技能开放 | 插件宿主（MCP 形态）、清单签名 | 技能目录 `StaticProvider` + `SkillCatalog` + ToolHost 接线已接（快照恒完整） |
+| M2 开放 | 开放 API | 第三方 service token（scope 限定）、只读 + 显式回复网关 | 现有 token 鉴权（`token → principal`，无 scope/kind）与 REST / WS |
+| M2 开放 | 归档层 | PG sink 实例装配、历史深查询、冷段对象存储 | `src/tier` 已实现（PG mirror 接口 + `mirrored_seq` 游标对齐 + 冷段占位），**未装配到 server_main** |
+| M2 开放 | 多节点 | 真 TCP/TLS 传输、primary-backup 段复制、跨节点迁移 | `src/rpc` 通道换型点（Local/Loop transport 共享同一 handler 与调用面）、`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | 配额账本与水位读面 |
 | M3 生态 | 串门 | Visit 协议：访客令牌、公开场景切片、回归摘要、审计 | — |
@@ -159,3 +159,12 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 - **预算核算**：迁移只改"会话落在哪个 loop"，不改分片数、不改线程数（线程数 = 分片数，装配期定容）。用例显式断言 `shard_count`/`pool.size()` 迁移前后不变。
 
 **L1 迁移装配物搬运**（`MigratableState` 增加 `drivers` / `pre_step`：驱动是策略对象、不绑会话 loop，但它是"谁会主动开口"的唯一来源——不搬则目标侧会话静默活着（事件流完好、队列也在，只是没人说话）；导入走 `mount_driver` 而非整表赋值，保证驱动态按 persona 回灌（否则等于"满血重启"）；指纹纳入驱动身份表使"驱动没搬"可断言；`migrate_session` 源 loop 先 `quiesce` 排空本会话——运维"恰好赶上一拍在途"不应成为迁移失败的理由）。多节点复制属 M2 开放域，与迁移可并行但不互为前置。
+
+**R4 运行期包络下发（运营通道收口）**：
+- 包络从"启动期常量 + 每个 runtime 一份拷贝"改为 **`Server` 原子快照**（`EnvelopeState{revision, env}` 一体快照，内容与代数不撕裂）；`envelope()` 读侧无锁，写侧仅 `publish_envelope` 一处 CAS。
+- `PUT /v1/configs/envelope`（owner-only，202 只受理）：**部分字段补丁**（只出现的那几个字段生效，其余保持）、未知字段 400、空补丁 400；校验走 `config::validate_envelope`（**校验先于换手**，坏包络保持原状并报错，不钳制到能接受）。
+- **既有会话立即重钳制**：`SessionRuntime::rebind_envelope` 对 `session_values_` 重新 clamp + finalize。只对新会话生效等于把世界劈成两套边界，而读面显示"已下发"——这是最坏的一种静默失效；用例专门覆盖这一点（收窄后 `max_decisions` 4→2、内容寻址 id 变化、再放宽不把会话旋钮偷换成包络值）。
+- `Shard::apply_envelope` 同时换分片包络（此后创建/恢复的会话即用新边界），`Host::apply_envelope` 逐分片投递、全部分片完成后回调。
+- **完成判据是代数而非计数**：`envelope_applied_revision` 存放"已全量应用到的代数"，读面 `applied = (applied_revision >= revision)`。用单个原子避免"revision 已换、applied 还是上一代满值"的撕裂。
+- 审计：`envelope.applied` 进进程流（revision + actor + 字段名 + 内容指纹，不记值）。与 `config.patched` **分成两种事实**——"谁动了旋钮"与"谁改了平台承诺"审计价值不同，混成一种会让审计面无法区分。
+- 反向验证：去掉 `rebind_envelope` 的重算 → 3 处断言按预测红（既有会话仍是 4/6，正是"只对新会话生效"）。

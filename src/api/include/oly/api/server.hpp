@@ -133,9 +133,32 @@ public:
     uint64_t config_revision() const noexcept {
         return config_revision_.load(std::memory_order_acquire);
     }
-    // 生效的平台包络（启动期从 OLY_ENVELOPE_FILE 注入，之后不可热调）。
-    // 与会话预检/finalize 取的是同一份 cfg_.envelope——读面不会与实际钳制分歧。
-    const config::Envelope& envelope() const noexcept { return cfg_.envelope; }
+    // 生效的平台包络 + 其代数（同一份不可变快照：分开存会出现"内容已换、代数未换"
+    // 的撕裂，运维看到的 revision 与钳制边界就不是一对）。
+    struct EnvelopeState {
+        uint64_t revision = 0;
+        config::Envelope env{};
+    };
+    config::Envelope envelope() const noexcept {
+        return envelope_.load(std::memory_order_acquire)->env;
+    }
+    // 包络发表代数与"全量生效"判据：下发是异步广播，"202 已排入"不等于生效。
+    // applied_revision 存放**已全量应用到的代数**——用代数而非计数，天然无撕裂。
+    uint64_t envelope_revision() const noexcept {
+        return envelope_.load(std::memory_order_acquire)->revision;
+    }
+    uint64_t envelope_applied_revision() const noexcept {
+        return envelope_applied_revision_.load(std::memory_order_acquire);
+    }
+    // 运行期发表新包络（引擎层职责：校验 + 原子换手 + 代数递增）。
+    // 广播到各分片由运维接线负责（引擎不持有 Host），全部分片完成后调
+    // note_envelope_applied。失败不改变当前包络——"校验不过就保持原状"比
+    // "钳制到能接受"诚实（后者会让运营以为改成功了）。
+    Result<uint64_t> publish_envelope(const config::Envelope& env);
+    // 全量生效记账：参数是该次发表的代数（= 读到的那份快照的 revision）。
+    void note_envelope_applied(uint64_t revision) noexcept {
+        envelope_applied_revision_.store(revision, std::memory_order_release);
+    }
     // 网关广播口由 server_main 在 Domain 装配后注入；API 线程只投递，
     // 绝不触碰网关状态机（07 §1 单写者域纪律）。
     void set_gateway_config_sink(
@@ -254,6 +277,12 @@ private:
     std::atomic<std::shared_ptr<const config::Runtime>> runtime_{
         std::make_shared<const config::Runtime>()};
     std::atomic<uint64_t> config_revision_{0};
+    // 平台包络的原子快照（R4 运行期下发）：读侧（预检/finalize/读面）无锁；
+    // 写侧仅 publish_envelope 一处 COW 换手。启动期初值 = cfg_.envelope
+    // （OLY_ENVELOPE_FILE 注入或默认值），此后只经运维面变更。
+    std::atomic<std::shared_ptr<const EnvelopeState>> envelope_{
+        std::make_shared<const EnvelopeState>()};
+    std::atomic<uint64_t> envelope_applied_revision_{0};
     // 网关编译快照的唯一真相源（RCU：读侧无锁，写侧 COW）。max_inflight /
     // max_switch / lane_depth 全从这里读，避免三个原子各自漂移。
     std::atomic<std::shared_ptr<const gateway::CompiledConfig>> gw_compiled_{

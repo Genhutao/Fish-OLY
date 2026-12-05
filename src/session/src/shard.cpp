@@ -407,6 +407,29 @@ bool Host::recover_async(const domain::SessionId id,
     return true;
 }
 
+void Shard::apply_envelope(const config::Envelope& env) {
+    envelope_ = env;   // 先换分片包络：此后创建/恢复的会话直接用新边界
+    for (auto& [key, rt] : sessions_) {
+        rt->rebind_envelope(env);
+    }
+}
+
+bool Host::apply_envelope(const config::Envelope env, std::function<void()> done) {
+    if (shards_.empty() || done == nullptr) return false;
+    // 计数用 shared_ptr：done 可能在本调用返回后才被最后一个分片调用。
+    auto pending = std::make_shared<std::atomic<std::size_t>>(shards_.size());
+    for (auto& sh : shards_) {
+        Shard* p = sh.get();   // 不能捕获循环引用变量：循环结束即悬垂
+        boost::asio::post(p->io(), [p, env, pending, done] {
+            p->apply_envelope(env);
+            // acq_rel + 返回值判断：只有"减到 0 的那一个"回调，且其前的所有写入
+            // （各分片已完成钳制）对回调方可见。
+            if (pending->fetch_sub(1, std::memory_order_acq_rel) == 1) done();
+        });
+    }
+    return true;
+}
+
 bool Shard::schedule_create_session(const domain::SessionId id) {
     boost::asio::post(io_, [this, id, now = last_beat_ms_] {
         if (sessions_.contains(SessionRuntime::key(id))) return;   // 幂等

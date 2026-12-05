@@ -118,6 +118,10 @@ public:
     // 拍（beat_loop 驱动，loop 线程）：入站转投 → 轮式到期 advance+drain → 滞留排空
     void on_beat(uint64_t now_ms);
 
+    // 运行期包络下发（loop 线程）：换本分片包络 + 本分片全部会话按新边界重钳制。
+    // 分片包络也要换，否则此后创建/恢复的会话仍用旧承诺——新老会话两套边界。
+    void apply_envelope(const config::Envelope& env);
+
     // 观测：session() 仅限 loop 内或池停止后使用（跨线程读其状态 = data race）
     SessionRuntime* session(domain::SessionId id) noexcept;
 
@@ -280,6 +284,12 @@ public:
     // 自己投递，供运维面/懒加载使用。done 在分片 loop 线程执行。
     // 返回 false = 未投递（分片不可达）。
     bool recover_async(domain::SessionId id, std::function<void(Result<void>)> done);
+
+    // 运行期包络下发（任意线程可调）：逐分片投递，**全部分片**应用完后回调 done。
+    // 完成判据由此派生（applied_shards == shard_count）——下发是异步的，调用方
+    // 不应假定"202 就是全量生效"。
+    // 返回 false = 无分片（未装配）。
+    bool apply_envelope(config::Envelope env, std::function<void()> done);
 
     // ── L1 迁移入口（运行期，跨 loop 异步）──────────────────────────
     // 源 loop：begin_migration（落 out 事实 + 冻结）→ 摘除 runtime/store → 改绑；

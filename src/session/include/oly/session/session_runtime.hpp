@@ -384,6 +384,15 @@ public:
     // 保证"已 emit 的事实 = 已持久的事实"——否则投影领先 store（黄金回放断链）。
     Result<void> quiesce();
 
+    // 运行期包络下发（本 loop 线程）：换包络并按新边界重算生效配置。
+    //
+    // 为什么必须重算而不是"对后续生效"：包络是**钳制边界**（tau_floor / k_max /
+    // 召回上限 / 预算地板）。只对新会话生效等于把同一个世界劈成两套边界——老会话
+    // 继续用已被撤销的承诺，而读面显示"已下发"，这是最坏的一种静默失效。
+    // 因此这里对既有 session_values_ 重新 clamp + finalize（内容寻址 id 随之变化，
+    // decision.recorded 的归因立刻反映新边界）。
+    void rebind_envelope(config::Envelope env);
+
 private:
     Result<uint64_t> drain_impl(std::size_t max_items, bool block);
     void run_ready_completions();

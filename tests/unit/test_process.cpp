@@ -160,3 +160,46 @@ TEST_CASE("process：多线程 append + replay 并发不崩、计数自洽", "[u
     }
     CHECK(contiguous);   // seq 0..199 连续无空洞、无重复（并发下仍自洽）
 }
+
+TEST_CASE("进程事实：envelope.applied 载荷往返与跨事实类型共存", "[unit][process]") {
+    TempDir dir{"envelope-fact"};
+    auto ps = process::ProcessStream::open(dir.path);
+    REQUIRE(ps.has_value());
+
+    // 两类进程事实写同一条流：config.patched（运行期旋钮）与 envelope.applied
+    // （平台承诺边界）。它们必须各有自己的 type 与载荷——混成一种会让审计面
+    // 无法区分"谁动了旋钮"和"谁改了承诺"。
+    const auto c = ps->append_config_patched(mk(1, "runtime", {"deadline_ms"}));
+    REQUIRE(c.has_value());
+
+    process::EnvelopeApplied ea;
+    ea.revision = 7;
+    ea.actor = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    ea.digest = 0x0123456789ABCDEFull;
+    ea.keys = {"k_max", "recall_max"};
+    const auto e = ps->append_envelope_applied(ea);
+    REQUIRE(e.has_value());
+    CHECK(*c == 0);
+    CHECK(*e == 1);   // seq 接续：两类事实共享同一条哈希链
+
+    auto ro = process::ProcessStream::open_read_only(dir.path);
+    REQUIRE(ro.has_value());
+    const auto all = ro->replay(0, 100);
+    REQUIRE(all.has_value());
+    REQUIRE(all->size() == 2);
+    CHECK((*all)[0].type == process::kConfigPatched);
+    CHECK((*all)[1].type == process::kEnvelopeApplied);
+
+    const auto d = process::decode_envelope_applied((*all)[1].payload_bin);
+    REQUIRE(d.has_value());
+    CHECK(d->revision == 7);
+    CHECK(d->actor == ea.actor);
+    CHECK(d->digest == ea.digest);
+    REQUIRE(d->keys.size() == 2);
+    CHECK(d->keys[0] == "k_max");
+    CHECK(d->keys[1] == "recall_max");
+
+    // 坏载荷返回 nullopt（宁缺不猜），且键数上界生效（包络只有 8 个字段）
+    const std::vector<std::byte> empty;
+    CHECK_FALSE(process::decode_envelope_applied(empty).has_value());
+}

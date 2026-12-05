@@ -1945,6 +1945,15 @@ void SessionRuntime::run_ready_completions() {
     complete_batch(in_flight_);
 }
 
+void SessionRuntime::rebind_envelope(config::Envelope env) {
+    envelope_ = env;
+    // 收窄边界时已生效的值可能越界：clamp 立即把它们拉回承诺范围内。
+    // 注意这不撤销历史 config.set——那时它合法，只是现在的边界更严；语义是
+    // "承诺变了，生效视图跟着变"，与"拒绝新写入"是两件事。
+    session_values_ = config::clamp(session_values_, envelope_);
+    effective_ = config::finalize(session_values_, envelope_);
+}
+
 Result<void> SessionRuntime::quiesce() {
     // 停机收尾（pool.stop 之前、本 loop 线程）：writer 车道仍在运行，可安全同步等待。
     // ① 在途批：等 writer 落盘完成并收束（回投回调本线程执行，claimed 保证不重外送）。

@@ -50,6 +50,31 @@ std::optional<ConfigPatched> decode_config_patched(const std::span<const std::by
     return out;
 }
 
+std::vector<std::byte> encode_envelope_applied(const EnvelopeApplied& v) {
+    codec::Encoder e;
+    e.u64(v.revision);
+    e.ulid(v.actor.bytes());
+    e.u64(v.digest);
+    e.u32(static_cast<uint32_t>(v.keys.size()));
+    for (const auto& k : v.keys) e.text(k);
+    return std::move(e).take();
+}
+
+std::optional<EnvelopeApplied> decode_envelope_applied(const std::span<const std::byte> payload) {
+    codec::Decoder d(payload);
+    EnvelopeApplied out;
+    out.revision = d.u64();
+    const auto actor = d.ulid();
+    out.actor = domain::PrincipalId::from_bytes(actor);
+    out.digest = d.u64();
+    const auto n = d.u32();
+    if (!d.ok() || n > 64) return std::nullopt;   // 包络只有 8 个字段：上界远小于 config 的键数
+    out.keys.reserve(n);
+    for (uint32_t i = 0; i < n && d.ok(); ++i) out.keys.push_back(d.text());
+    if (!d.ok()) return std::nullopt;
+    return out;
+}
+
 Result<ProcessStream> ProcessStream::open(const std::filesystem::path& dir) {
     ProcessStream ps;
     ps.stream_ = make_stream(dir);
@@ -70,7 +95,9 @@ Result<ProcessStream> ProcessStream::open_read_only(const std::filesystem::path&
     return ps;
 }
 
-Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
+Result<uint64_t> ProcessStream::append_fact(const std::string_view type,
+                                            const domain::PrincipalId actor,
+                                            std::vector<std::byte> payload) {
     if (!writable_ || store_ == nullptr)
         return unexpected(err("process:read-only", "process stream opened read-only"));
     std::lock_guard<std::mutex> lk(append_mu_);   // 进程级单写者短临界区
@@ -81,9 +108,9 @@ Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
     e.tick = 0;                   // 进程流无会话拍
     e.kind = events::EventKind::Fact;
     e.command = CommandId::from_bytes(UlidFactory{}.next().bytes());
-    e.actor = v.actor;
-    e.type = std::string{kConfigPatched};
-    e.payload_bin = encode_config_patched(v);
+    e.actor = actor;
+    e.type = std::string{type};
+    e.payload_bin = std::move(payload);
     events::seal(e);
 
     std::vector<events::EventEnvelope> batch;
@@ -91,6 +118,14 @@ Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
     const auto seq = batch.front().seq;
     if (auto r = store_->append(batch); !r) return unexpected(r.error());
     return seq;   // store 内部 head_seq_ 已随 append 前进，本类不缓存
+}
+
+Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
+    return append_fact(kConfigPatched, v.actor, encode_config_patched(v));
+}
+
+Result<uint64_t> ProcessStream::append_envelope_applied(const EnvelopeApplied& v) {
+    return append_fact(kEnvelopeApplied, v.actor, encode_envelope_applied(v));
 }
 
 Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t since,

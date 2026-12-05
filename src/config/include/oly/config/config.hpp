@@ -156,6 +156,11 @@ struct Layer {
 //     （地板锁死后若仍超过 1，clamp 无论怎么缩都无解）。
 [[nodiscard]] Result<void> validate_envelope(const Envelope& env);
 
+// 包络的规范文本编码（字段名升序、定点格式）。用途有三：dump 读面、下发事实
+// 的内容指纹（audit 里比对"两次 revision 的承诺是否相同"）、测试断言的可读 diff。
+// 单独抽出来的理由：三处必须用**同一份**编码，否则指纹比的是两段不同格式的文本。
+[[nodiscard]] std::string envelope_text(const Envelope& env);
+
 // ── 运行期旋钮（R19 热重载面）────────────────────────────────────────
 // 与 Values 分开的理由：Values 是**行为语义**的一部分，进 ContentId 归因；
 // Runtime 是**执行资源/超时**的运营参数，变化不应改写 decision.recorded 的行为锚。

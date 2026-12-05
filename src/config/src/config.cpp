@@ -232,16 +232,7 @@ Patch decode_patch(const std::span<const std::byte> bytes) {
 DumpView dump(const Envelope& env, const Values& baseline) {
     DumpView out;
     out.content_id = ContentId::from_bytes(sha256(encode_values(baseline)).bytes);
-    std::string t;
-    t += "# platform envelope\n";
-    t += "tau_floor=" + std::to_string(env.tau_floor) + "\n";
-    t += "k_max=" + std::to_string(env.k_max) + "\n";
-    t += "cooldown_max=" + std::to_string(env.cooldown_max) + "\n";
-    t += "sat_gain_max=" + std::to_string(env.sat_gain_max) + "\n";
-    t += "recall_max=" + std::to_string(env.recall_max) + "\n";
-    t += "budget_floor_identity=" + std::to_string(env.budget_floor_identity) + "\n";
-    t += "budget_floor_output=" + std::to_string(env.budget_floor_output) + "\n";
-    t += "budget_slot_max=" + std::to_string(env.budget_slot_max) + "\n";
+    std::string t = envelope_text(env);
     t += "# baseline values\n";
     t += "tau_base=" + std::to_string(baseline.tau_base) + "\n";
     t += "max_decisions=" + std::to_string(baseline.max_decisions) + "\n";
@@ -279,8 +270,21 @@ Effective finalize(Values v, const Envelope& env) {
     return out;
 }
 
-Result<void> validate_envelope(const Envelope& env) {
-    if (!(env.tau_floor > 0.0f && env.tau_floor <= 1.0f)) {
+std::string envelope_text(const Envelope& env) {
+    std::string t;
+    t += "# platform envelope\n";
+    t += "tau_floor=" + std::to_string(env.tau_floor) + "\n";
+    t += "k_max=" + std::to_string(env.k_max) + "\n";
+    t += "cooldown_max=" + std::to_string(env.cooldown_max) + "\n";
+    t += "sat_gain_max=" + std::to_string(env.sat_gain_max) + "\n";
+    t += "recall_max=" + std::to_string(env.recall_max) + "\n";
+    t += "budget_floor_identity=" + std::to_string(env.budget_floor_identity) + "\n";
+    t += "budget_floor_output=" + std::to_string(env.budget_floor_output) + "\n";
+    t += "budget_slot_max=" + std::to_string(env.budget_slot_max) + "\n";
+    return t;
+}
+
+Result<void> validate_envelope(const Envelope& env) {    if (!(env.tau_floor > 0.0f && env.tau_floor <= 1.0f)) {
         return unexpected(err("config:bad-envelope", "tau_floor must be in (0,1]"));
     }
     if (env.k_max < 1) {
