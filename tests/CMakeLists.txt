@@ -62,6 +62,7 @@ add_executable(oly_tests
     unit/test_reflection.cpp
     unit/test_tier.cpp
     unit/test_rpc.cpp
+    unit/test_rpc_tcp.cpp
     unit/test_lineage.cpp
     unit/test_config.cpp
     unit/test_values_mapping.cpp

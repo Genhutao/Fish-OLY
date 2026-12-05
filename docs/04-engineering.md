@@ -20,6 +20,9 @@
 
 ### 4. 阻塞纪律（硬规则）
 
+- 跨节点线格式（`src/rpc/tcp.hpp`）：u32be 帧长 + 定长头（version/status/method_len/body_len）
+  + method/body。超限/版本不符即刻断开（不为坏帧分配无界内存）；业务失败走 `status`，
+  传输失败才是 Transport error——与 Local/Loop 契约逐字一致。
 - reactor 线程零阻塞 IO：磁盘走 writer 车道，模型走网关异步通道，归档走归档线（预算表 `archive=1`，
   只在启用归档时存在；不借会话 loop（阻塞拍）、不借 api io（阻塞请求）、不借 compute 池（其契约是纯计算））；
 - 限定等待完成后立即 cancel，无无界等待；
