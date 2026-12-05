@@ -263,6 +263,33 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         const auto after2 = http_call(*port, http::verb::get, "/v1/config", {},
                                       {{"Authorization", "Bearer tok-root"}});
         REQUIRE(http_body(after2).find("\"deadline_ms\":3000") != std::string::npos);
+
+        // 配置热调历史读面：上面那次成功 PATCH 记两条（runtime / gateway 各一），
+        // 两条坏补丁不得入历史。keys 只记键名不记值，actor 是平台 Owner。
+        const auto hist = http_call(*port, http::verb::get, "/v1/config/history", {},
+                                    {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(hist.result_int() == 200);
+        const auto hbody = http_body(hist);
+        REQUIRE(hbody.find("\"count\":2") != std::string::npos);
+        REQUIRE(hbody.find("\"scope\":\"runtime\"") != std::string::npos);
+        REQUIRE(hbody.find("\"scope\":\"gateway\"") != std::string::npos);
+        REQUIRE(hbody.find("\"deadline_ms\"") != std::string::npos);
+        REQUIRE(hbody.find("\"gw_max_inflight\"") != std::string::npos);
+        REQUIRE(hbody.find(root.str()) != std::string::npos);   // actor 可归因
+        // keys 只记键名：runtime 条形如 ["deadline_ms","max_tokens"]，
+        // 若把值也记进去会出现 "deadline_ms":3000 之类，这里确保没有值字段。
+        REQUIRE(hbody.find("\"deadline_ms\":3000") == std::string::npos);
+    }
+    {
+        // 平台包络读面（docs/02 §路由表承诺）：暴露实际生效的包络，
+        // 运营可核对"承诺边界"与"实际钳制"同源。缺省包络 k_max=8。
+        const auto res = http_call(*port, http::verb::get, "/v1/configs/envelope", {},
+                                   {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(res.result_int() == 200);
+        const auto body = http_body(res);
+        REQUIRE(body.find("\"k_max\":8") != std::string::npos);
+        REQUIRE(body.find("\"budget_floor_identity\"") != std::string::npos);
+        REQUIRE(body.find("\"cooldown_max\":20") != std::string::npos);
     }
     {
         // R19 sandbox 读面/热调：能力位可读、REST 不能凭空声明后端

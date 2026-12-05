@@ -98,7 +98,7 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
 记忆       GET /v1/sessions/{id}/memory · GET /v1/sessions/{id}/memory/explain
            POST /v1/sessions/{id}/memory/reviews
 配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
-           GET /v1/configs/envelope · GET/PATCH /v1/config（gateway 段在同一补丁内）
+           GET /v1/configs/envelope · GET/PATCH /v1/config · GET /v1/config/history（gateway 段在同一补丁内）
 配额       GET /v1/quota · GET /v1/quotas/me · PUT /v1/quotas/me/allocations
 导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain/{event_id}
 技能       GET /v1/skills · GET /v1/tools

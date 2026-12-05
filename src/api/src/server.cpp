@@ -527,6 +527,44 @@ struct Server::Impl {
     mutable std::atomic<std::shared_ptr<const ReplayStores>> replay_stores_{
         std::make_shared<const ReplayStores>()};
 
+    // 配置热调历史（运维读面）：回答"谁在何时把哪个旋钮改成了什么"。
+    // 这是**只读观测**，不是运行时真相源——生效值仍只有 runtime_ / gw_compiled_
+    // 两处原子快照；历史丢一条不影响行为，故用有界 RCU（读无锁、写 CAS），
+    // 容量装配期定容，不随请求增长。revision 由 Server 分配，是内容指纹锚。
+    struct ConfigChange {
+        uint64_t revision = 0;
+        uint64_t at_ms = 0;                 // 墙钟（运维观测，不进确定性事实流）
+        std::string actor;                  // 平台 Owner 的 principal id
+        std::string scope;                  // "runtime" / "gateway"
+        std::vector<std::string> keys;      // 本补丁触及的键名（不记值，避免敏感配置外泄）
+    };
+    struct ConfigHistory {
+        std::vector<ConfigChange> entries;   // 旧 → 新
+    };
+    static constexpr std::size_t kConfigHistoryCap = 64;
+    mutable std::atomic<std::shared_ptr<const ConfigHistory>> config_history_{
+        std::make_shared<const ConfigHistory>()};
+    void record_config_change(const ConfigChange& change) {
+        auto cur = config_history_.load(std::memory_order_acquire);
+        for (;;) {
+            auto next = std::make_shared<ConfigHistory>(*cur);
+            next->entries.push_back(change);   // 每次重试都从入参副本构造，不用 move
+            if (next->entries.size() > kConfigHistoryCap) {
+                next->entries.erase(next->entries.begin(),
+                                    next->entries.begin() +
+                                        static_cast<std::ptrdiff_t>(next->entries.size() -
+                                                                    kConfigHistoryCap));
+            }
+            if (config_history_.compare_exchange_weak(cur, std::move(next),
+                                                      std::memory_order_release,
+                                                      std::memory_order_acquire)) {
+                return;
+            }
+            // CAS 失败：cur 已被刷新为最新值，带着新快照重试；change 是 const 引用，
+            // 不会被消费，故重试安全。
+        }
+    }
+
     bool allowed(const domain::SessionId sid, const domain::PrincipalId who) const {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
         const auto it = acl.find(domain::ulid_key(sid));
@@ -633,6 +671,12 @@ struct Server::Impl {
     static uint64_t now_ms_() noexcept {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    }
+    // 墙钟毫秒（Unix epoch）：仅用于运维读面的"何时"展示，不进确定性事实流。
+    static uint64_t wall_ms() noexcept {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
                                          .count());
     }
 
@@ -833,6 +877,48 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/config/history —— 配置热调历史（运维读面）：谁在何时改了哪些键。
+    // 只读 RCU 快照；历史不是运行时真相源（生效值只有 runtime_/gw_compiled_），
+    // 故可被裁剪、丢失不影响行为。entries 旧→新，容量固定 kConfigHistoryCap。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "config" &&
+        seg[2] == "history") {
+        const auto hist = impl.config_history_.load(std::memory_order_acquire);
+        bj::array arr;
+        for (const auto& c : hist->entries) {
+            bj::array keys;
+            for (const auto& k : c.keys) keys.push_back(bj::string_view{k});
+            bj::object e;
+            e["revision"] = c.revision;
+            e["at_ms"] = c.at_ms;
+            e["actor"] = c.actor;
+            e["scope"] = c.scope;
+            e["keys"] = std::move(keys);
+            arr.push_back(std::move(e));
+        }
+        bj::object out;
+        out["count"] = static_cast<uint64_t>(arr.size());
+        out["entries"] = std::move(arr);
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/configs/envelope —— 实际生效的平台包络（docs/02 §路由表承诺）。
+    // 包络从 OLY_ENVELOPE_FILE 启动期注入，之后不可热调，故这里读的就是生效值；
+    // 暴露出来让运营能核对"承诺边界"与"实际钳制"同源（同一份 envelope）。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "configs" &&
+        seg[2] == "envelope") {
+        const config::Envelope& env = impl.owner->envelope();
+        bj::object out;
+        out["tau_floor"] = static_cast<double>(env.tau_floor);
+        out["k_max"] = static_cast<uint64_t>(env.k_max);
+        out["cooldown_max"] = static_cast<uint64_t>(env.cooldown_max);
+        out["sat_gain_max"] = static_cast<double>(env.sat_gain_max);
+        out["recall_max"] = static_cast<uint64_t>(env.recall_max);
+        out["budget_floor_identity"] = static_cast<double>(env.budget_floor_identity);
+        out["budget_floor_output"] = static_cast<double>(env.budget_floor_output);
+        out["budget_slot_max"] = static_cast<double>(env.budget_slot_max);
+        return json_res(200, std::move(out));
+    }
+
     // GET /v1/quota —— 配额水位读面（C1）。
     // 为什么需要：配额能拦住请求，但拦了之后外部看不到"还剩多少、何时恢复、
     // 为什么被拦"，运营只能靠猜。levels() 只读快照（不消费、不写），故本端点
@@ -896,6 +982,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!body) return err_res(400, "validation_failed", "json object required");
         config::RuntimePatch rp;
         Server::GatewayCapsPatch gp;
+        std::vector<std::string> rt_keys, gw_keys;   // 本补丁触及的键名（历史读面原料）
         std::optional<std::size_t> inflight;
         std::optional<uint32_t> switch_n;
         // 车道深度逐条可调；未出现的那条保持当前值（部分热调不得重置其余车道）。
@@ -921,42 +1008,52 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             if (k == "deadline_ms") {
                 if (!u64(n)) return err_res(400, "validation_failed", "bad deadline_ms");
                 rp.deadline_ms = n;
+                rt_keys.push_back(k);
             } else if (k == "max_tokens") {
                 if (!u64(n) || n > ~uint32_t{0})
                     return err_res(400, "validation_failed", "bad max_tokens");
                 rp.max_tokens = static_cast<uint32_t>(n);
+                rt_keys.push_back(k);
             } else if (k == "tool_cache_capacity") {
                 if (!u64(n) || n > ~std::size_t{0})
                     return err_res(400, "validation_failed", "bad tool_cache_capacity");
                 rp.tool_cache_capacity = static_cast<std::size_t>(n);
+                rt_keys.push_back(k);
             } else if (k == "tool_cache_ttl_ms") {
                 if (!u64(n)) return err_res(400, "validation_failed", "bad ttl");
                 rp.tool_cache_ttl_ms = n;
+                rt_keys.push_back(k);
             } else if (k == "gw_max_inflight") {
                 if (!u64(n) || n > ~std::size_t{0})
                     return err_res(400, "validation_failed", "bad gw_max_inflight");
                 inflight = static_cast<std::size_t>(n);
+                gw_keys.push_back(k);
             } else if (k == "gw_max_switch") {
                 if (!u64(n) || n > ~uint32_t{0})
                     return err_res(400, "validation_failed", "bad gw_max_switch");
                 switch_n = static_cast<uint32_t>(n);
+                gw_keys.push_back(k);
             } else if (k == "gw_lane_p0" || k == "gw_lane_p1" || k == "gw_lane_p2" ||
                        k == "gw_lane_p3") {
                 if (!u64(n) || n > ~std::size_t{0})
                     return err_res(400, "validation_failed", "bad " + k);
                 lanes[static_cast<std::size_t>(k.back() - '0')] = static_cast<std::size_t>(n);
                 lanes_touched = true;
+                gw_keys.push_back(k);
             } else if (k == "gw_breaker_window") {
                 if (!u64(n)) return err_res(400, "validation_failed", "bad breaker window");
                 gp.breaker_window = static_cast<std::size_t>(n);
+                gw_keys.push_back(k);
             } else if (k == "gw_breaker_cooldown_ms") {
                 if (!u64(n)) return err_res(400, "validation_failed", "bad breaker cooldown");
                 gp.breaker_cooldown_ms = n;
+                gw_keys.push_back(k);
             } else if (k == "gw_breaker_fail_ratio") {
                 double ratio = 0.0;
                 if (!dbl(ratio))
                     return err_res(400, "validation_failed", "bad breaker fail_ratio");
                 gp.breaker_fail_ratio = ratio;
+                gw_keys.push_back(k);
             } else {
                 return err_res(400, "validation_failed", "unknown config key: " + k);
             }
@@ -965,6 +1062,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!rp.empty()) {
             auto r = impl.owner->apply_runtime_patch(rp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
+            impl.record_config_change({impl.owner->config_revision(), impl.wall_ms(),
+                                       actor->str(), "runtime", std::move(rt_keys)});
         }
         // 解析完成后再组装补丁：车道只给出现的那几条，其余保持当前值。
         if (lanes_touched) gp.lane_depth = lanes;
@@ -973,6 +1072,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!gp.empty()) {
             auto r = impl.owner->apply_gateway_caps(gp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
+            impl.record_config_change({impl.owner->config_revision(), impl.wall_ms(),
+                                       actor->str(), "gateway", std::move(gw_keys)});
         }
         const auto rt = impl.owner->runtime_snapshot();
         return json_res(200, bj::object{

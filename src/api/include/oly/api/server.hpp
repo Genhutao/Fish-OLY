@@ -133,6 +133,9 @@ public:
     uint64_t config_revision() const noexcept {
         return config_revision_.load(std::memory_order_acquire);
     }
+    // 生效的平台包络（启动期从 OLY_ENVELOPE_FILE 注入，之后不可热调）。
+    // 与会话预检/finalize 取的是同一份 cfg_.envelope——读面不会与实际钳制分歧。
+    const config::Envelope& envelope() const noexcept { return cfg_.envelope; }
     // 网关广播口由 server_main 在 Domain 装配后注入；API 线程只投递，
     // 绝不触碰网关状态机（07 §1 单写者域纪律）。
     void set_gateway_config_sink(
