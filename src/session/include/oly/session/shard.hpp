@@ -8,6 +8,7 @@
 
 #include "oly/domain/domain.hpp"
 #include "oly/exec/loop_pool.hpp"
+#include "oly/exec/session_router.hpp"
 #include "oly/exec/tick_wheel.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/session/session_runtime.hpp"
@@ -129,6 +130,15 @@ public:
     void quiesce();
     boost::asio::io_context& io() noexcept { return io_; }   // Host::quiesce 投递收尾任务
 
+    // 迁移窗口专用（loop 线程调用）：摘除会话与其段存储。
+    // 顺序必须是**先 runtime 后 store**——runtime 持有 store 指针，反序即悬垂引用。
+    // 返回 false = 本分片没有该会话（幂等，不视为错误）。
+    bool drop_session(domain::SessionId id);
+
+    // 拍域当前时刻（loop 线程读；迁移在目标 loop 上给新实例定时间锚）。
+    // 注意与 beat_ms()（拍耗时环形）区分。
+    uint64_t beat_now_ms() const noexcept { return last_beat_ms_; }
+
     std::size_t load() const noexcept { return sessions_.size(); }
     const BeatRing& beat_ms() const noexcept { return beat_ms_; }   // 每拍耗时(ms)，有界环形
     std::size_t wheel_size() const noexcept { return wheel_.size(); }
@@ -193,6 +203,7 @@ public:
     Host(Host&& other) noexcept
         : pool_(other.pool_), period_ms_(other.period_ms_),
           shards_(std::move(other.shards_)), writer_(other.writer_),
+          router_(std::move(other.router_)),
           quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
     Host& operator=(Host&&) = delete;
     Host(const Host&) = delete;
@@ -236,22 +247,56 @@ public:
     std::size_t shard_count() const noexcept { return shards_.size(); }
     SessionRuntime* session(domain::SessionId id) noexcept;
 
-    // 自治装配的生产入口：按会话 key 路由到归属分片（与 post/session 同一取模纪律），
-    // 调用方无需知道分片拓扑。引导期调用。
+    // ── L1 路由读面（01 §9）──────────────────────────────────────────
+    // 会话归属分片：来自路由表；未绑定 → nullopt（调用方按取模回落）。
+    // 读侧走路由表的原子快照，任意线程可调（运维/审计读面用）。
+    std::optional<std::size_t> loop_of(domain::SessionId id) const noexcept;
+    std::size_t route_count() const noexcept;
+
+    // ── L1 迁移入口（运行期，跨 loop 异步）──────────────────────────
+    // 源 loop：begin_migration（落 out 事实 + 冻结）→ 摘除 runtime/store → 改绑；
+    // 目标 loop：recover（同目录新 store 实例）→ finish_migration（import + 落 in 事实）。
+    //
+    // 窗口内该会话不可受理新命令（源已冻结、目标尚未 recover）——这是迁移的
+    // 固有语义，不是缺陷：调用方看到 post 失败应重试到目标就绪，而不是回到源。
+    // done 在**目标 loop 线程**执行，调用方自行转投。
+    // 返回 false = 未受理（目标即当前归属 / 会话不存在 / 分片号越界）。
+    bool migrate_session(domain::SessionId id, std::size_t target_shard,
+                         domain::PrincipalId actor, std::function<void(Result<void>)> done);
+
+    // 自治装配的生产入口：按会话路由（与 post/session 同一条路由：优先查表、
+    // 未绑定回落取模）投到归属分片，调用方无需知道分片拓扑。引导期调用。
     bool attach_autonomy(domain::SessionId id, domain::PrincipalId persona,
                          std::unique_ptr<AutonomyDriver> driver);
     const Shard& shard(std::size_t i) const noexcept { return *shards_[i]; }
     Shard& shard_mut(std::size_t i) noexcept { return *shards_[i]; }   // 测试手动拍驱动
 
 private:
+    // 路由：优先查路由表（迁移会改它），未绑定回落 M0 取模（确定性零锁）。
+    // 两者在"未迁移"时结果完全一致——bind 用的就是同一个取模值。
     Shard& shard_for(domain::SessionId id) noexcept {
-        return *shards_[SessionRuntime::key(id) % shards_.size()];
+        const uint64_t k = SessionRuntime::key(id);
+        std::size_t idx = k % shards_.size();
+        if (router_ != nullptr) {
+            const auto bound = router_->loop_of(k);
+            if (bound.has_value() && *bound < shards_.size()) idx = *bound;
+        }
+        return *shards_[idx];
+    }
+    // 引导期绑定（仅当未绑定）：集合与取模同值时无副作用；迁移过的会话不被覆盖。
+    void note_route(domain::SessionId id) noexcept {
+        if (router_ == nullptr) return;
+        const uint64_t k = SessionRuntime::key(id);
+        if (!router_->loop_of(k).has_value()) (void)router_->bind(k, k % shards_.size());
     }
 
     exec::LoopPool* pool_ = nullptr;
     uint64_t period_ms_ = 1000;
     std::vector<std::unique_ptr<Shard>> shards_;
     exec::WriterSink* writer_ = nullptr;   // E3.1：stop 序 wait_idle 用
+    // 会话 → 分片映射表（01 §9）。shared_ptr：迁移链跨 loop 捕获，生命周期须
+    // 独立于 Host（Host 在迁移途中被销毁也不会留下悬垂引用）。
+    std::shared_ptr<exec::SessionRouter> router_;
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
 };
 

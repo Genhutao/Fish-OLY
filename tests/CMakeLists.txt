@@ -96,6 +96,7 @@ add_executable(oly_tests
     golden/test_anchor_drift.cpp
     golden/test_identity_live.cpp
     golden/test_host_smoke.cpp
+    golden/test_session_migrate_host.cpp
     golden/test_s7_recover.cpp
     golden/test_beat_backpressure.cpp
     golden/test_identity_snapshot_ready.cpp

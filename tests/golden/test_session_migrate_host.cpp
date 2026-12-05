@@ -1,0 +1,159 @@
+// L1 迁移装配层（01 §9 / docs/03 §4）：运行期跨分片交接 + 路由改绑。
+//
+// 这是迁移协议在**真实多 loop** 下的形态（协议本体已在 test_migrate_state 覆盖）：
+//   源 loop：begin_migration（落 out 事实 + 冻结）→ 摘除 runtime/store → 改绑
+//   目标 loop：recover（同目录新 store 实例）→ finish_migration（import + 落 in 事实）
+// 断言重心是"装配层没撒谎"：路由真的改了、会话真的换分片了、命令在新落点执行、
+// 事件流里两条事实的 cutoff/digest 两侧逐字相同。
+#include <oly/core/ulid.hpp>
+#include <oly/domain/domain.hpp>
+#include <oly/events/envelope.hpp>
+#include <oly/exec/loop_pool.hpp>
+#include <oly/logdb/store.hpp>
+#include <oly/session/migration.hpp>
+#include <oly/session/shard.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <future>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace oly;
+
+namespace {
+
+domain::PrincipalId pid_of(std::string_view s) {
+    return domain::PrincipalId::from_string(s).value();
+}
+
+}   // namespace
+
+TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][migrate][host]") {
+    const auto root_dir = std::filesystem::temp_directory_path() /
+                          ("oly-migrate-host-" + UlidFactory{}.next().str());
+    const auto store_root = root_dir / "seg";
+    const auto snap_root = root_dir / "snap";
+
+    domain::DomainRegistry reg;
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto alice = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sess = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FDY").value();
+    {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(reg.add_principal(r).has_value());
+        domain::Principal a;
+        a.id = alice;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(reg.add_principal(a).has_value());
+        REQUIRE(reg.add_persona(alice, root, domain::CardBody{"苍月千鹤", "锚", ""}).has_value());
+        domain::Session s;
+        s.id = sess;
+        s.owner = root;
+        s.canon = "月下庭院。";
+        s.members.push_back(domain::Member{root, domain::SessionRole::Owner, 0});
+        s.members.push_back(domain::Member{alice, domain::SessionRole::Member, 0});
+        REQUIRE(reg.create_session(s).has_value());
+    }
+
+    auto pool = exec::LoopPool::create(4);
+    REQUIRE(pool.has_value());
+    auto snapshot = std::make_shared<const domain::IdentitySnapshot>(reg.identity_snapshot(1));
+    session::IdentitySource id_src = [snap = std::move(snapshot)] { return snap; };
+    session::Host::Deps hd{*pool, reg, std::move(id_src), 50, store_root, snap_root};
+    auto host = session::Host::create(hd);
+    REQUIRE(host.has_value());
+    REQUIRE(host->shard_count() == 4);
+
+    REQUIRE(host->create_session(sess, 0).has_value());
+    // 装配期绑定 = M0 取模（两者同值，故 bind 无行为差异）
+    const auto from = host->loop_of(sess);
+    REQUIRE(from.has_value());
+    CHECK(*from == session::SessionRuntime::key(sess) % 4);
+    CHECK(host->route_count() == 1);
+
+    const std::size_t target = (*from + 2) % 4;
+    const auto load_from_before = host->shard(*from).load();
+    const auto load_target_before = host->shard(target).load();
+
+    host->start();
+
+    // 同分片迁移 = 未受理（不是错误，是"无需迁移"）
+    CHECK_FALSE(host->migrate_session(sess, *from, root, [](Result<void>) {}));
+
+    // ── 跨分片迁移：等 done（在目标 loop 线程执行）──────────────────
+    std::promise<std::pair<bool, std::string>> pr;
+    auto fut = pr.get_future();
+    REQUIRE(host->migrate_session(sess, target, root,
+                                  [&pr](Result<void> r) {
+                                      pr.set_value({r.has_value(),
+                                                    r.has_value() ? std::string{}
+                                                                  : r.error().code});
+                                  }));
+    REQUIRE(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    const auto [ok, code] = fut.get();
+    INFO("migrate error code: " << code);
+    REQUIRE(ok);
+
+    // ── 路由与归属都真的换了 ──────────────────────────────────────
+    CHECK(host->loop_of(sess).value_or(999) == target);
+    CHECK(host->shard_mut(*from).session(sess) == nullptr);
+    REQUIRE(host->shard_mut(target).session(sess) != nullptr);
+    CHECK(host->shard(*from).load() == load_from_before - 1);
+    CHECK(host->shard(target).load() == load_target_before + 1);
+
+    // ── 新落点确实能受理命令（不是"搬过去了但接不上"）──────────────
+    // 注意：运行期不读 registry 投影（loop 线程正在写），留到 stop() 后断言。
+    session::Command cmd;
+    cmd.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
+    cmd.actor = root;
+    cmd.action = session::CmdAction::SendMessage;
+    cmd.text = "迁移之后还在吗？";
+    REQUIRE(host->post(sess, cmd));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));   // 等目标分片拍泵受理
+
+    host->stop();
+
+    REQUIRE(!reg.session(sess)->messages.empty());
+    CHECK(reg.session(sess)->messages.back().text == "迁移之后还在吗？");
+
+    // ── 事件流：created + out + message + in（顺序由事实决定）────────
+    {
+        auto store = logdb::SegmentStore::open(
+            store_root / sess.str(),
+            events::StreamRef{events::StreamKind::Session, sess.bytes()}, 0);
+        REQUIRE(store.has_value());
+        const auto all = store->read_range(0, 10000);
+        REQUIRE(all.has_value());
+        uint64_t expect = 0;
+        for (const auto& e : all.value()) REQUIRE(e.seq == expect++);
+
+        const events::EventEnvelope* out_ev = nullptr;
+        const events::EventEnvelope* in_ev = nullptr;
+        for (const auto& e : all.value()) {
+            if (e.type == session::migration::kMigrateOut) out_ev = &e;
+            if (e.type == session::migration::kMigrateIn) in_ev = &e;
+        }
+        REQUIRE(out_ev != nullptr);
+        REQUIRE(in_ev != nullptr);
+        CHECK(out_ev->command.is_nil());   // 审计事实不污染幂等集
+        CHECK(in_ev->command.is_nil());
+        const auto po = session::migration::decode_out(out_ev->payload_bin);
+        const auto pi = session::migration::decode_in(in_ev->payload_bin);
+        REQUIRE(po.has_value());
+        REQUIRE(pi.has_value());
+        CHECK(po->target_loop == target);
+        CHECK(pi->from_loop == *from);
+        // 两侧 cutoff/digest 逐字相同 = "搬的是同一段历史"
+        CHECK(po->cutoff_seq == pi->cutoff_seq);
+        CHECK(po->state_digest == pi->state_digest);
+        // out 在 in 之前（先交出、后接管）
+        CHECK(out_ev->seq < in_ev->seq);
+    }
+}

@@ -259,6 +259,15 @@ SessionRuntime* Shard::session(const domain::SessionId id) noexcept {
     return it == sessions_.end() ? nullptr : it->second.get();
 }
 
+bool Shard::drop_session(const domain::SessionId id) {
+    const uint64_t k = SessionRuntime::key(id);
+    // 顺序不可交换：runtime 持有 store 指针与完成回调，先析构 runtime 才能安全释放 store。
+    const bool removed = sessions_.erase(k) > 0;
+    stores_.erase(k);
+    // 轮转扫描序里可能残留本键：sweep 找不到 session 会跳过，下一轮重建即自然剔除。
+    return removed;
+}
+
 void Shard::quiesce() {
     stopping_.store(true, std::memory_order_release);   // 先关门：后续拍不再提交新批
     for (auto& [key, rt] : sessions_) {
@@ -312,6 +321,9 @@ Result<Host> Host::create(const Deps deps) {
     h.pool_ = &deps.pool;
     h.period_ms_ = deps.tick_period_ms;
     h.writer_ = deps.writer;
+    // 路由表在装配期就存在（哪怕最终一条绑定都没有）：引导期 bind 与取模同值，
+    // 迁移后才分叉。shared_ptr 让迁移链可以安全捕获它而不绑 Host 生命周期。
+    h.router_ = std::make_shared<exec::SessionRouter>();
     for (std::size_t i = 0; i < deps.pool.size(); ++i) {
         Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
@@ -326,11 +338,24 @@ Result<Host> Host::create(const Deps deps) {
 }
 
 Result<SessionRuntime*> Host::create_session(const domain::SessionId id, const uint64_t now_ms) {
-    return shard_for(id).create_session(id, now_ms);
+    auto r = shard_for(id).create_session(id, now_ms);
+    if (r) note_route(id);
+    return r;
 }
 
 Result<SessionRuntime*> Host::recover_session(const domain::SessionId id, const uint64_t now_ms) {
-    return shard_for(id).recover_session(id, now_ms);
+    auto r = shard_for(id).recover_session(id, now_ms);
+    if (r) note_route(id);
+    return r;
+}
+
+std::optional<std::size_t> Host::loop_of(const domain::SessionId id) const noexcept {
+    if (router_ == nullptr) return std::nullopt;
+    return router_->loop_of(SessionRuntime::key(id));
+}
+
+std::size_t Host::route_count() const noexcept {
+    return router_ != nullptr ? router_->size() : 0;
 }
 
 bool Shard::schedule_create_session(const domain::SessionId id) {
@@ -351,6 +376,64 @@ bool Host::schedule_create_session(const domain::SessionId id) {
 
 bool Host::post(const domain::SessionId to, Command cmd, const bool background) {
     return shard_for(to).post(to, std::move(cmd), background);
+}
+
+bool Host::migrate_session(const domain::SessionId id, const std::size_t target_shard,
+                           const domain::PrincipalId actor,
+                           std::function<void(Result<void>)> done) {
+    if (router_ == nullptr || target_shard >= shards_.size()) return false;
+    const uint64_t k = SessionRuntime::key(id);
+    const std::size_t from = router_->loop_of(k).value_or(k % shards_.size());
+    if (from >= shards_.size() || from == target_shard) return false;   // 已在目标 / 不可达
+
+    Shard* src = shards_[from].get();
+    Shard* dst = shards_[target_shard].get();
+    auto router = router_;   // 捕获副本：迁移途中 Host 被销毁也不会留下悬垂引用
+
+    // ── 阶段 1（源 loop）：导出 → 落 out 事实 → 冻结 → 摘除 → 改绑 ──
+    boost::asio::post(src->io(), [src, dst, router, id, k, target_shard, from, actor,
+                                  done = std::move(done)]() mutable {
+        auto* rt = src->session(id);
+        if (rt == nullptr) {
+            done(unexpected(err("session:migrate-missing", "session not on its shard")));
+            return;
+        }
+        auto plan = rt->begin_migration(static_cast<uint32_t>(target_shard), actor);
+        if (!plan) {
+            // out 事实未落 = 迁移没有起点，会话保持原状（不冻结核），可安全重试
+            done(unexpected(plan.error()));
+            return;
+        }
+        // 先改绑、再摘除：摘除到目标就绪之间 post 会投到目标并因会话缺失失败
+        // （调用方重试）；反过来则会继续投进已冻结的源，命令凭空消失。
+        (void)router->rebind(k, target_shard);
+        src->drop_session(id);   // 释放 store：目标才能打开同一目录
+
+        auto holder = std::make_shared<MigrationPlan>(std::move(plan.value()));
+        // ── 阶段 2（目标 loop）：恢复 → 导入 → 落 in 事实 ──
+        boost::asio::post(dst->io(), [dst, id, from, actor, holder,
+                                      done = std::move(done)]() mutable {
+            auto rt2 = dst->recover_session(id, dst->beat_now_ms());
+            if (!rt2) {
+                // 事件流仍在磁盘：这是"内存丢失、可再恢复"，不是数据丢失。
+                // 明确 ERROR——本入口不自动重试（重试策略属运维面）。
+                OLY_LOG_ERROR(session, "session migrate recover_fail sid={} code={} what={}",
+                              id.str(), rt2.error().code, rt2.error().message);
+                done(unexpected(rt2.error()));
+                return;
+            }
+            auto fin = (*rt2)->finish_migration(std::move(holder->state),
+                                                static_cast<uint32_t>(from), actor);
+            if (!fin) {
+                OLY_LOG_ERROR(session, "session migrate finish_fail sid={} code={} what={}",
+                              id.str(), fin.error().code, fin.error().message);
+                done(unexpected(fin.error()));
+                return;
+            }
+            done(Result<void>{});
+        });
+    });
+    return true;
 }
 
 void Host::start() { pool_->start(); }

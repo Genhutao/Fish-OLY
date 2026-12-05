@@ -88,6 +88,8 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 **L1 迁移窗口协议**（`session.migrate.out` / `.in` 两条事实；`MigrationPlan` 带 `state_digest` 供两侧核对；`begin_migration` 导出+落事实+冻结源，冻结后 `enqueue` 返回 `Enqueue::Migrated`、`drain/on_tick` 不再执行；`finish_migration` 先全量校验 import、后落 in 事实，两侧 cutoff/digest 必须逐字相同；跨 store 实例接管测试 + 反向验证）。
 
+**L1 装配层接线**（`SessionRouter` 接入 Host：`Host::create` 建表、引导期 bind 与 M0 取模同值故行为不变、路由优先查表回落取模；`Host::migrate_session` 是唯一 rebind 入口，跨 loop 异步两阶段 —— 源 loop 导出+落 out 事实+冻结+`drop_session` 摘除 runtime/store 后改绑，目标 loop `recover_session`+`finish_migration`；`loop_of`/`route_count` 只读读面；`tests/golden/test_session_migrate_host.cpp` 覆盖路由/归属/新落点受理/两条事实与反向验证）。
+
 ### 1. 触发式决策细则
 
 | 项 | 触发条件 | 执行形态 | 验收 / 不做的后果 |
@@ -146,4 +148,4 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 ### 4. 迁移批次的前提（L1 已重开）
 
-审计结论：`session.migrate.*` 事实 + cutoff + 路由投影可以在不复制事件、不破坏确定性的前提下实现；「确定性不允许迁移」不成立。L1 排入第三批，前提是：可交接状态（命令队列、`seen_`、pending facts、in-flight、reflection / review pending、`perceived_seq_`）显式化——**已落地**（`MigratableState` + `export_migratable` / `import_migratable`，见 §22）；`session.migrate` 事件名与载荷统一——**已落地**（`session.migrate.out` / `.in`，载荷 = cutoff_seq + loop + `state_digest`，两侧逐字相同才可断言"搬的是同一段历史"；`begin_migration` 落事实后冻结源、`finish_migration` 先 import 后落事实）；有「迁移窗口零丢失零重复」证伪测试——**已落地**（`tests/unit/test_migrate_state.cpp`：跨 store 实例接管、冻结后 `Enqueue::Migrated`、两条事实 seq/digest 核对、含反向验证）；预算表允许分片数受控变化——**待核**（`exec` 线程/分片预算表在装配期定容，迁移只改映射不改分片数）。`SessionRouter` 同批装配期 bind + 只读路由读面，rebind 仅显式运维调用——**待接**（协议未调用 rebind；`SessionRouter` 的 bind/rebind/unbind 与 RCU 读面已就绪，缺的是 Shard 装配层接线）。多节点复制属 M2 开放域，与迁移可并行但不互为前置。
+审计结论：`session.migrate.*` 事实 + cutoff + 路由投影可以在不复制事件、不破坏确定性的前提下实现；「确定性不允许迁移」不成立。L1 排入第三批，前提是：可交接状态（命令队列、`seen_`、pending facts、in-flight、reflection / review pending、`perceived_seq_`）显式化——**已落地**（`MigratableState` + `export_migratable` / `import_migratable`，见 §22）；`session.migrate` 事件名与载荷统一——**已落地**（`session.migrate.out` / `.in`，载荷 = cutoff_seq + loop + `state_digest`，两侧逐字相同才可断言"搬的是同一段历史"；`begin_migration` 落事实后冻结源、`finish_migration` 先 import 后落事实）；有「迁移窗口零丢失零重复」证伪测试——**已落地**（`tests/unit/test_migrate_state.cpp`：跨 store 实例接管、冻结后 `Enqueue::Migrated`、两条事实 seq/digest 核对、含反向验证）；预算表允许分片数受控变化——**待核**（`exec` 线程/分片预算表在装配期定容，迁移只改映射不改分片数）。`SessionRouter` 同批装配期 bind + 只读路由读面，rebind 仅显式运维调用——**已落地**（`Host::create` 建路由表、`create_session`/`recover_session` 引导期 bind 且与取模同值不改变行为；`Host::migrate_session` 是唯一 rebind 入口：源 loop 导出+落 out 事实+冻结+摘除 runtime/store 后改绑，目标 loop recover+import+落 in 事实；`loop_of`/`route_count` 只读读面走路由表原子快照，任意线程可查）。多节点复制属 M2 开放域，与迁移可并行但不互为前置。
