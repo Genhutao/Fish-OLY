@@ -157,8 +157,6 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         REQUIRE(s.registry()
                     .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
                     .has_value());
-
-        s.identity_shard().publish_now();   // D0：权威表单一写入后发布快照
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -178,6 +176,9 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         rt.value()->attach_autonomy(persona,
                                     std::make_unique<session::ScriptedDriver>(lines, 1, 0));
     }
+    // D0：全部引导写入（主体/角色/卡片/会话）完成后一次性发布快照——
+    // 早期版本在 create_session 之前 publish，快照缺会话，读面会漏掉它。
+    s.identity_shard().publish_now();
     s.allow(sid, root);
     s.auth().register_token("tok-root", root);
 
@@ -290,6 +291,57 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         REQUIRE(body.find("\"k_max\":8") != std::string::npos);
         REQUIRE(body.find("\"budget_floor_identity\"") != std::string::npos);
         REQUIRE(body.find("\"cooldown_max\":20") != std::string::npos);
+    }
+    {
+        // 文档承诺的四个只读路由（docs/02 §路由表）：全部从身份快照/配额册派生，
+        // 不新增第二真相源。可证伪点：数据必须与引导态一致、缺 token 401。
+        const auto hdr = std::vector<std::pair<std::string, std::string>>{
+            {"Authorization", "Bearer tok-root"}};
+
+        // me/sessions：root 拥有引导的会话
+        const auto ms = http_call(*port, http::verb::get, "/v1/me/sessions", {}, hdr);
+        REQUIRE(ms.result_int() == 200);
+        const auto msv = bj::parse(http_body(ms));
+        CHECK(bj::value_to<uint64_t>(msv.at("count")) >= 1);
+        CHECK(http_body(ms).find(sid.str()) != std::string::npos);
+        CHECK(http_call(*port, http::verb::get, "/v1/me/sessions", {}).result_int() == 401);
+
+        // personas/{id}/versions[/seq]：卡片版本历史
+        const auto vs = http_call(*port, http::verb::get,
+                                  "/v1/personas/" + persona.str() + "/versions", {}, hdr);
+        REQUIRE(vs.result_int() == 200);
+        const auto vsv = bj::parse(http_body(vs));
+        CHECK(bj::value_to<uint64_t>(vsv.at("count")) >= 1);
+        const auto v1 = http_call(*port, http::verb::get,
+                                  "/v1/personas/" + persona.str() + "/versions/1", {}, hdr);
+        REQUIRE(v1.result_int() == 200);
+        CHECK(http_body(v1).find("苍月千鹤") != std::string::npos);
+        // 不存在的版本：404，不退回 head（否则"要历史"被读成"当前"）
+        CHECK(http_call(*port, http::verb::get,
+                        "/v1/personas/" + persona.str() + "/versions/9999", {}, hdr)
+                  .result_int() == 404);
+
+        // quotas/me：固定 token 主体，缺配也须显式降级而非静默
+        const auto qm = http_call(*port, http::verb::get, "/v1/quotas/me", {}, hdr);
+        REQUIRE(qm.result_int() == 200);
+        // 装配没接配额册时显式降级（enabled=false），不伪造一个 principal 水位；
+        // 接了则必须按 token 主体查（principal 字段存在）。
+        const auto qmv = bj::parse(http_body(qm));
+        if (bj::value_to<bool>(qmv.at("enabled"))) {
+            CHECK(http_body(qm).find(root.str()) != std::string::npos);
+        } else {
+            CHECK(http_body(qm).find("degraded_reason") != std::string::npos);
+        }
+
+        // sessions/{id}/members：成员表与引导态一致（root owner + persona member）
+        const auto mb = http_call(*port, http::verb::get,
+                                  "/v1/sessions/" + sid.str() + "/members", {}, hdr);
+        REQUIRE(mb.result_int() == 200);
+        const auto mbv = bj::parse(http_body(mb));
+        CHECK(bj::value_to<uint64_t>(mbv.at("count")) == 2);
+        CHECK(http_body(mb).find(persona.str()) != std::string::npos);
+        CHECK(http_call(*port, http::verb::get,
+                        "/v1/sessions/" + sid.str() + "/members", {}).result_int() == 401);
     }
     {
         // R19 sandbox 读面/热调：能力位可读、REST 不能凭空声明后端

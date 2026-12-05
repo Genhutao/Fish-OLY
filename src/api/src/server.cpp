@@ -827,6 +827,31 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/me/sessions —— 当前主体可见的会话（docs/02 §路由表承诺）。
+    // 可见 = 拥有该会话，或是其成员；身份快照是只读投影，零副作用。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "me" &&
+        seg[2] == "sessions") {
+        const auto snap = impl.identity().snapshot();
+        bj::array arr;
+        for (const auto& [sid_key, acc] : snap->sessions) {
+            (void)sid_key;
+            const bool owner = acc.owner == *actor;
+            const bool member = acc.member(*actor) != nullptr;
+            if (!owner && !member) continue;
+            bj::object so;
+            so["session_id"] = acc.id.str();
+            so["owner"] = acc.owner.str();
+            so["relation"] = owner ? std::string{"owner"} : std::string{"member"};
+            so["members"] = static_cast<uint64_t>(acc.members.size());
+            arr.push_back(std::move(so));
+        }
+        bj::object out;
+        out["principal_id"] = actor->str();
+        out["count"] = static_cast<uint64_t>(arr.size());
+        out["sessions"] = std::move(arr);
+        return json_res(200, std::move(out));
+    }
+
     // GET /v1/tools —— 模型可见的工具声明（P15/P17 运维读面）。
     // 工具面启用状态由读面暴露；装配错了
     // （声明为空、目录不完整）外部看不出来。这里把"模型能拿到什么"直接暴露。
@@ -966,6 +991,34 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                                   {"available", lv.world_available},
                                   {"capacity", lv.world_capacity},
                                   {"limited", lv.world_limited}};
+        out["pressure"] = lv.pressure;
+        out["reset_ms"] = lv.reset_ms;
+        out["degraded_reason"] = std::string(lv.degraded_reason());
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/quotas/me —— 当前主体的配额水位（docs/02 §路由表承诺）。
+    // 与 GET /v1/quota?principal= 同源：固定为 token 主体，不消费、不写入。
+    // 世界维缺省不查（键 0 = 旁路），如需查世界维用 GET /v1/quota?world=。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "quotas" &&
+        seg[2] == "me") {
+        auto* ledger = impl.owner->quota_ledger();
+        if (ledger == nullptr) {
+            bj::object degraded;
+            degraded["enabled"] = false;
+            degraded["degraded_reason"] = "quota:not-configured";
+            return json_res(200, std::move(degraded));
+        }
+        const auto lv = ledger->levels(impl.owner->quota_now_ms(), domain::ulid_key(*actor), 0);
+        bj::object out;
+        out["enabled"] = true;
+        out["principal"] = actor->str();
+        out["burst"] = bj::object{{"available", lv.burst_available},
+                                  {"capacity", lv.burst_capacity},
+                                  {"limited", lv.burst_limited}};
+        out["volume"] = bj::object{{"available", lv.volume_available},
+                                   {"capacity", lv.volume_capacity},
+                                   {"limited", lv.volume_limited}};
         out["pressure"] = lv.pressure;
         out["reset_ms"] = lv.reset_ms;
         out["degraded_reason"] = std::string(lv.degraded_reason());
@@ -1370,6 +1423,53 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/personas/{id}/versions[/seq] —— 卡片版本历史（docs/02 §路由表承诺）。
+    // versions 只增、回滚 = 指针移动，故历史是可审计的只读投影；取单版本用
+    // seq 精确定位（不存在 = 404，不退回 head —— 那会把"要历史"读成"当前"）。
+    if (req.method() == http::verb::get && (seg.size() == 4 || seg.size() == 5) &&
+        seg[1] == "personas" && seg[3] == "versions") {
+        const auto pid = parse_pid(seg[2]);
+        if (!pid) return err_res(400, "validation_failed", "bad id");
+        const auto snap = impl.identity().snapshot();
+        const auto* persona = snap->persona(*pid);
+        if (persona == nullptr) return err_res(404, "not_found", "persona not found");
+        if (seg.size() == 5) {
+            uint64_t seq = 0;
+            const auto [ptr, ec] = std::from_chars(seg[4].data(), seg[4].data() + seg[4].size(), seq);
+            if (ec != std::errc{} || seq == 0)
+                return err_res(400, "validation_failed", "bad version seq");
+            std::size_t idx = 0;
+            bool found = false;
+            for (; idx < persona->versions.size(); ++idx) {
+                if (persona->versions[idx].seq == seq) { found = true; break; }
+            }
+            if (!found) return err_res(404, "not_found", "version not found");
+            return json_res(200, bj::object{{"persona_id", pid->str()},
+                                            {"seq", seq},
+                                            {"content", persona->versions[idx].content.str()},
+                                            {"name", persona->bodies[idx].name},
+                                            {"core_anchor", persona->bodies[idx].core_anchor},
+                                            {"description", persona->bodies[idx].description}});
+        }
+        bj::array arr;
+        for (std::size_t i = 0; i < persona->versions.size(); ++i) {
+            const auto& v = persona->versions[i];
+            const auto& b = persona->bodies[i];
+            bj::object vo;
+            vo["seq"] = v.seq;
+            vo["content"] = v.content.str();
+            vo["name"] = b.name;
+            vo["core_anchor"] = b.core_anchor;
+            vo["description"] = b.description;
+            arr.push_back(std::move(vo));
+        }
+        bj::object out;
+        out["persona_id"] = pid->str();
+        out["count"] = static_cast<uint64_t>(arr.size());
+        out["versions"] = std::move(arr);
+        return json_res(200, std::move(out));
+    }
+
     // ── GET /v1/sessions/{sid}/explain —— 命令解释（C2）──────────────────
     // 为什么需要：决策失败/沉默时，外部只能看到"没说话"或"被拒"，看不到
     // "为什么"（在场模式迁移、模型选择、错误分类、拒绝原因）。这些归因**已在
@@ -1542,6 +1642,37 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["presence"] = std::move(pres);
         out["messages"] = std::move(msgs);
         out["truncated"] = rec->messages.size() > limit;
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/sessions/{sid}/members —— 会话成员与角色（docs/02 §路由表承诺）。
+    // 数据源是身份只读快照（F3：成员/角色变更经分片发布），与权限裁决同源。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "members") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto snap = impl.identity().snapshot();
+        const auto* acc = snap->session(*sid);
+        if (acc == nullptr) return err_res(404, "not_found", "session not found");
+        const auto d = domain::check(*snap, *acc, domain::Action::ReadSession, *actor);
+        if (!d.allow) return err_res(403, "forbidden", d.reason);
+        bj::array arr;
+        for (const auto& m : acc->members) {
+            bj::object mo;
+            mo["principal_id"] = m.principal.str();
+            mo["role"] = static_cast<uint64_t>(m.role);   // 枚举可扩展，数值保留
+            mo["read_seq"] = m.read_seq;
+            const auto it = acc->presence.find(domain::ulid_key(m.principal));
+            if (it != acc->presence.end()) {
+                mo["mode"] = domain::presence_mode_name(it->second.mode);
+            }
+            arr.push_back(std::move(mo));
+        }
+        bj::object out;
+        out["session_id"] = sid->str();
+        out["owner"] = acc->owner.str();
+        out["count"] = static_cast<uint64_t>(arr.size());
+        out["members"] = std::move(arr);
         return json_res(200, std::move(out));
     }
 
