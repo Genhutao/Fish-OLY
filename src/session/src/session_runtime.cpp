@@ -1683,6 +1683,106 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
     return facts;
 }
 
+Result<MigratableState> SessionRuntime::export_migratable() const {
+    // 在途批不可搬：完成回调绑定在源 loop，搬过去要么重复落盘、要么没人收束。
+    if (in_flight_ != nullptr) {
+        return unexpected(err("session:migrate-in-flight",
+                              "in-flight batch must settle before export"));
+    }
+    MigratableState st;
+    st.seen.assign(seen_order_.begin(), seen_order_.end());
+    auto lanes = queue_.export_lanes();
+    st.queued_interactive = std::move(lanes.first);
+    st.queued_background = std::move(lanes.second);
+    st.pending_facts = pending_facts_;
+    st.reflection = reflection_;
+    st.pending_reviews = pending_reviews_;
+    st.retry_cmd = retry_cmd_;
+    st.turn_inbox = turn_inbox_;
+    st.step_inbox = step_inbox_;
+    st.context_only = context_only_;
+    st.turn = turn_;
+    st.step = step_;
+    st.manual_step = manual_step_;
+    st.clock = clock_;   // 整体值拷贝：restore() 会丢千分比余数，时间轴会漂
+    st.now_ms = now_ms_;
+    st.last_activity_ms = last_activity_ms_;
+    st.activity_pending = activity_pending_;
+    st.perceived_seq = perceived_seq_;
+    return st;
+}
+
+Result<void> SessionRuntime::import_migratable(MigratableState state) {
+    // ── 阶段一：全量校验（只读；任一项不过都不动目标）────────────────
+    if (in_flight_ != nullptr) {
+        return unexpected(err("session:migrate-target-busy", "target has an in-flight batch"));
+    }
+    if (!queue_.empty() || !pending_facts_.empty() || !pending_reviews_.empty() ||
+        retry_cmd_.has_value()) {
+        return unexpected(err("session:migrate-target-dirty",
+                              "target already holds unsettled work"));
+    }
+    for (const auto& c : reflection_) {
+        if (!c.pending.empty()) {
+            return unexpected(err("session:migrate-target-dirty",
+                                  "target already holds pending reflection batches"));
+        }
+    }
+    if (state.seen.size() > kSeenCap) {
+        return unexpected(err("session:migrate-overflow", "seen set exceeds kSeenCap"));
+    }
+    {
+        std::unordered_set<CommandId> uniq;
+        uniq.reserve(state.seen.size());
+        for (const auto& id : state.seen) {
+            if (id.is_nil()) {
+                return unexpected(err("session:migrate-bad-id", "nil command id in seen set"));
+            }
+            if (!uniq.insert(id).second) {
+                return unexpected(err("session:migrate-bad-id", "duplicate command id in seen set"));
+            }
+        }
+    }
+    if (state.queued_interactive.size() > queue_.interactive_capacity() ||
+        state.queued_background.size() > queue_.background_capacity()) {
+        return unexpected(err("session:migrate-overflow", "queued commands exceed lane capacity"));
+    }
+    if (state.clock.rate_milli() < VirtualClock::kMinRateMilli ||
+        state.clock.rate_milli() > VirtualClock::kMaxRateMilli) {
+        return unexpected(err("session:migrate-bad-clock", "clock rate out of range"));
+    }
+
+    // ── 阶段二：提交（校验全过才动目标；半搬比不搬更糟）──────────────
+    if (!queue_.import_lanes(std::move(state.queued_interactive),
+                             std::move(state.queued_background))) {
+        return unexpected(err("session:migrate-queue-reject", "lane import rejected"));
+    }
+    seen_.clear();
+    seen_order_.assign(state.seen.begin(), state.seen.end());
+    for (const auto& id : seen_order_) (void)seen_.insert(id);
+    pending_facts_ = std::move(state.pending_facts);
+    reflection_ = std::move(state.reflection);
+    pending_reviews_ = std::move(state.pending_reviews);
+    retry_cmd_ = std::move(state.retry_cmd);
+    turn_inbox_ = std::move(state.turn_inbox);
+    step_inbox_ = std::move(state.step_inbox);
+    context_only_ = state.context_only;
+    turn_ = state.turn;
+    step_ = state.step;
+    manual_step_ = state.manual_step;
+    clock_ = state.clock;
+    now_ms_ = state.now_ms;
+    last_activity_ms_ = state.last_activity_ms;
+    activity_pending_ = state.activity_pending;
+    perceived_seq_ = state.perceived_seq;
+    // committed 镜像不搬：store 才是权威（迁移后落点也可能换）。
+    committed_seq_ = store_->committed_seq().value_or(0);
+    OLY_LOG_INFO(session, "session migrate sid={} seen={} queued={} facts={} perceived={}", id_.str(),
+                 seen_order_.size(), queue_.interactive_size() + queue_.background_size(),
+                 pending_facts_.size(), perceived_seq_);
+    return {};
+}
+
 void SessionRuntime::complete_batch(const std::shared_ptr<exec::BatchSlot>& slot) {
     if (!slot->done) return;   // 异态防御（完成只由 writer 置位）
     // 幂等：回投回调与 quiesce 收束可能竞逐同一 slot；只收束一次（不重复外送 on_commit）。

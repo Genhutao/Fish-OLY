@@ -102,6 +102,64 @@ constexpr std::size_t kPerceiveWindow = 64;
 // 重放/恢复侧 command_ids 全量重建不受此界影响（事件侧来源独立）。
 constexpr std::size_t kSeenCap = 8192;
 
+// ── 记忆抽取游标（P2/M2，随会话走）──────────────────────────────────────
+// 搬到命名空间级（原为 SessionRuntime 私有嵌套）：它是**可交接状态**的一部分，
+// 迁移口径必须能在类型层面被看见，而不是靠 friend 或逐字段手抄。
+// pending 非空 = 上拍写者队列满、批保留待重试（游标不前进 → 窗口不丢）。
+struct ReflectionCursor {
+    domain::PrincipalId persona{};
+    std::size_t full = 0;             // 已产出的完整窗口数
+    std::size_t last_tail_count_ = 0; // 上次折叠时的残窗消息数
+    std::size_t fact_count_ = 0;      // 已抽取关系事实的消息数（增量游标）
+    MemoryId tail{};                  // 残窗失效链尾
+    std::vector<memory::LongTermEntry> pending;
+};
+
+// ── L1 迁移：可交接状态的显式边界（docs/03 §4 前提；05 §6）──────────────
+//
+// 只装「事件流与快照都不含」的纯内存态。凡能从快照 + 重放复原的
+// （messages / presence / scoring / canon / config / paused / frozen /
+// recalled / superseded_from / drift / dormant / ticks / durable_head）
+// 一律**不进**本结构——否则迁移就成了第二真相源：两边不一致时无从裁决，
+// 而"迁移后行为与迁移前不同"恰恰是最难排查的一类问题。
+//
+// committed_seq 也刻意不装：它只是 store 的镜像，导入时从 store 重读即可；
+// 装进来就等于接受"镜像可能与权威值不同步"这个不存在的自由度。
+struct MigratableState {
+    // 幂等集：已落盘部分能由 command_ids 重放复原，但**入队即登记**
+    // （SessionRuntime::enqueue）的未落盘 id 只存在内存里。整体搬运并保
+    // 登记序——FIFO 淘汰（kSeenCap）决定了"哪些 id 还在窗口内"，顺序即语义。
+    std::vector<CommandId> seen;                  // 按登记序（最旧在前）
+    // 待处理命令：分道保序（交互满 = 拒收、背景满 = 丢新件，语义相反不可混并）。
+    std::vector<Command> queued_interactive;
+    std::vector<Command> queued_background;
+    // 已构造、未落盘的事实（写者队列满时保留的批）。丢了就是事实缺失。
+    std::vector<events::EventEnvelope> pending_facts;
+    // 记忆抽取游标与未投递的批（丢 pending = 摘要丢失；丢游标 = 重算或漏算）。
+    std::vector<ReflectionCursor> reflection;
+    // 写者队列满时被拒的记忆审阅（事实已落，效果待重试）：人工劳动不可丢。
+    std::vector<std::pair<ContentId, memory::Review>> pending_reviews;
+    // 回滚静默重试（B8：在途清零前不读链）。
+    std::optional<Command> retry_cmd;
+    // P13 生命周期位置：inbox 是"待消费消息 seq"，不是投影（重放不含它）。
+    std::deque<uint64_t> turn_inbox;
+    std::deque<uint64_t> step_inbox;
+    uint64_t context_only = 0;
+    uint64_t turn = 0;
+    uint32_t step = 0;
+    bool manual_step = false;
+    // 虚拟时钟：整体值拷贝（含千分比余数 acc_）。用 restore() 会丢 acc_，
+    // 变速累计的时间轴在迁移后会与源侧漂移。
+    VirtualClock clock;
+    // 时间点：now_ms 是最近一拍位点；last_activity/activity_pending 是 P31
+    // dormant 判据与"本批有用户活动"标记——都不在事件流里。
+    uint64_t now_ms = 0;
+    uint64_t last_activity_ms = 0;
+    bool activity_pending = false;
+    // 感知分界：seq ≤ perceived_seq 视为已消费。丢了会把旧消息当新到再喂一遍。
+    uint64_t perceived_seq = 0;
+};
+
 // ── P13 turn / step 生命周期 ────────────────────────────────────────────
 // turn = 一次"该说话了"的开场（多角色各走自己的 step）；step = 一次装配+网关+工具批。
 // 二者是**状态**（可被 pre_step 拒绝而不消耗编号），事件轨迹（step.start/end）是
@@ -263,6 +321,21 @@ public:
     // 异步形态（Shard::on_beat 用）：受理 + 提交，不等待完成
     Result<uint64_t> drain_async(std::size_t max_items);
 
+    // ── L1 迁移：可交接状态的搬运（03 §4 前提 / 05 §6）────────────────
+    // 导出（不破坏源）：只读快照当前纯内存态。
+    // 前置 = **无在途批**。在途批的完成回调绑定在源 loop 上：跨 loop 搬运既可能
+    // 重复落盘（目标侧把同批再写一遍），又可能丢回调（源侧已摘槽、没人收束）。
+    // "零重复"由这里拒绝来保证，而不是靠调用方记得先等——拒绝是一条可重试的
+    // error，不是静默降级。
+    Result<MigratableState> export_migratable() const;
+
+    // 导入到**刚恢复**的目标实例：先全量校验、后一次性提交（与配置补丁同一纪律：
+    // 中途失败不得留下"半搬"的会话）。committed 镜像从 store 重读，不搬。
+    // 前置 = 目标没有未落盘态（两车道空、pending_facts / reflection.pending /
+    // pending_reviews 空、无在途、无 retry）——合并进非空目标会让顺序与幂等
+    // 都无法自证，这是"零重复"的另一半。
+    Result<void> import_migratable(MigratableState state);
+
     // 完成回调（writer 车道 → 本 loop）：committed 镜像推进 + on_commit 外送
     void complete_batch(const std::shared_ptr<exec::BatchSlot>& slot);
 
@@ -389,14 +462,7 @@ private:
     uint64_t now_ms_ = 0;                             // 最近一拍位点（强制点 now_ms）
     // 每个挂载 persona 一条游标。pending 非空 = 上拍写者队列满、批保留待重试
     // （游标不前进 → 窗口不丢；满只是一个拍级延迟，不是数据丢失）。
-    struct ReflectionCursor {
-        domain::PrincipalId persona{};
-        std::size_t full = 0;             // 已产出的完整窗口数
-        std::size_t last_tail_count_ = 0; // 上次折叠时的残窗消息数
-        std::size_t fact_count_ = 0;      // 已抽取关系事实的消息数（增量游标）
-        MemoryId tail{};                  // 残窗失效链尾
-        std::vector<memory::LongTermEntry> pending;
-    };
+    // 记忆抽取游标（ReflectionCursor 已提升到命名空间级：迁移口径的类型基础）
     std::vector<ReflectionCursor> reflection_;
     // 写者队列满时被拒的记忆审阅（事实已落，效果留待下拍重试）——不丢人工劳动，
     // 也不为一次审阅阻塞会话 loop。正常路径恒空。
