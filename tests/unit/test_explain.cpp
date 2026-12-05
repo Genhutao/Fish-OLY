@@ -39,8 +39,10 @@ CommandId cid_of(const char* s) {
 
 uint32_t q4(const float v) { return static_cast<uint32_t>(v * 10000.0f); }
 
-// 与写端 session_runtime.cpp 的编码顺序严格一致（前 9 字段 + 追加 5 字段）。
-std::vector<std::byte> decision_payload(const bool with_outcome_fields) {
+// 与写端 session_runtime.cpp 的编码顺序严格一致（前 9 字段 + 追加 5 字段 + 来源 3 字段）。
+// with_source_fields 默认关闭：保留"只有五态字段的旧事件"这一形态用于反向验证。
+std::vector<std::byte> decision_payload(const bool with_outcome_fields,
+                                        const bool with_source_fields = false) {
     codec::Encoder p;
     p.ulid(PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value().bytes());
     p.text("fake-model-7b");
@@ -59,6 +61,11 @@ std::vector<std::byte> decision_payload(const bool with_outcome_fields) {
         p.u32(3);   // switch_count
         p.u64(4242);
         p.content(ContentId{}.bytes);   // artifact_set_hash: nil
+    }
+    if (with_source_fields) {
+        p.u64(998877);   // request_ref
+        p.u8(1);         // remote: true = BYOM 客户端执行
+        p.u64(42);       // credential_id
     }
     return std::move(p).take();
 }
@@ -81,7 +88,7 @@ TEST_CASE("C2 解释：三类事件按 command_id 聚合解码", "[unit][session
         mk(other, 1, "message.appended", {}),   // 别的命令：必须被忽略
         mk(cid, 2, "presence.mode_changed", std::move(pp).take()),
         mk(cid, 3, "cmd.denied", std::move(pd).take()),
-        mk(cid, 4, "decision.recorded", decision_payload(true)),
+        mk(cid, 4, "decision.recorded", decision_payload(true, true)),
     };
 
     const auto exp = session::explain_command(std::span{evs}, cid);
@@ -115,6 +122,11 @@ TEST_CASE("C2 解释：三类事件按 command_id 聚合解码", "[unit][session
     CHECK(exp.decision.switch_count == 3);
     CHECK(exp.decision.virtual_tick == 4242);
     CHECK(exp.decision.artifact_set_hash.is_nil());
+    // BYOM / 网关来源归因（第四批尾字段）逐字段解出
+    CHECK(exp.decision.has_source_fields);
+    CHECK(exp.decision.request_ref == 998877);
+    CHECK(exp.decision.remote);
+    CHECK(exp.decision.credential_id == 42);
 }
 
 TEST_CASE("C2 解释：追加字段缺失的旧事件不得伪造成功态", "[unit][session][explain]") {
@@ -131,6 +143,23 @@ TEST_CASE("C2 解释：追加字段缺失的旧事件不得伪造成功态", "[u
     CHECK_FALSE(exp.decision.has_outcome_fields);
     CHECK(exp.decision.error_type.empty());
     CHECK(exp.decision.switch_count == 0);
+}
+
+TEST_CASE("C2 解释：来源尾字段缺失不污染五态、不编造 BYOM 归因", "[unit][session][explain]") {
+    const auto cid = cid_of("01ARZ3NDEKTSV4RRFFQ69G5FAA");
+    // 形态一：五态齐全、但没有来源尾字段（较早的事件）。
+    std::vector<events::EventEnvelope> old_evs{
+        mk(cid, 1, "decision.recorded", decision_payload(true, false)),
+    };
+    const auto old_exp = session::explain_command(std::span{old_evs}, cid);
+    REQUIRE(old_exp.has_decision);
+    CHECK(old_exp.decision.has_outcome_fields);     // 五态完好
+    CHECK_FALSE(old_exp.decision.has_source_fields); // 来源缺失，独立标记
+    CHECK(old_exp.decision.request_ref == 0);         // 缺失 = 默认，不编造
+    CHECK_FALSE(old_exp.decision.remote);
+    CHECK(old_exp.decision.credential_id == 0);
+    // 关键回归点：若解码器读完来源字段后才统一判 has_outcome_fields，
+    // 来源字段缺失会把本例的五态标记一并带成 false——上面那条断言即证伪。
 }
 
 TEST_CASE("C2 解释：损坏载荷宁可缺失，不猜", "[unit][session][explain]") {

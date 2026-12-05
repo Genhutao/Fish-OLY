@@ -59,6 +59,13 @@ struct TickOutcome {
     std::string error_type;
     uint32_t switch_count = 0;
 
+    // BYOM / 网关来源归因：外部应答的不确定性必须落成事实（docs/03 §2）。
+    // 三字段取自 Completion，随 decision.recorded 尾部落盘；重放只读事实，
+    // 绝不重新发起模型请求。credential_id=0 表示网关内置路径未用凭据池。
+    uint64_t request_ref = 0;    // 网关请求号（BYOM 回包与 submit 的关联键）
+    bool remote = false;         // true = 客户端执行（BYOM），false = 服务器内置 provider
+    uint64_t credential_id = 0;  // 实际服务的凭据（成本归因）
+
     // P15/P17：回文闸结果（未接宿主 / 声明空 / 目录未就绪 = 恒空）。
     // accepted = 过三道闸可入命令队列的调用（ToolInvoke 走 NextStep）；
     // dropped  = 坏调用（调用方落 tool_call.dropped shadow 事实，零入队）。

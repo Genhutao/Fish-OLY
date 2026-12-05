@@ -1350,6 +1350,14 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             if (!exp.decision.artifact_set_hash.is_nil()) {
                 d["artifact_set_hash"] = exp.decision.artifact_set_hash.str();
             }
+            // BYOM / 网关来源归因：独立于五态标记，缺失不得编造（否则老事件
+            // 会被误读成"request_ref=0 的内置路径成功"）。
+            d["has_source_fields"] = exp.decision.has_source_fields;
+            if (exp.decision.has_source_fields) {
+                d["request_ref"] = exp.decision.request_ref;
+                d["remote"] = exp.decision.remote;
+                d["credential_id"] = exp.decision.credential_id;
+            }
             out["decision"] = std::move(d);
         }
         if (exp.has_denial) out["denial"] = bj::object{{"reason", exp.denial.reason}};

@@ -606,6 +606,13 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
         // P22：artifact_set_hash（nil = 未接制品库）。重放侧按它取回历史集合，
         // 缺制品显式失败——绝不"用当前版本解释旧决策"。
         p.content(artifact_hash_src_ ? artifact_hash_src_().bytes : ContentId{}.bytes);
+        // BYOM / 网关来源归因（追加字段；旧读端忽略尾字节即可）：
+        // request_ref(u64) | remote(u8) | credential_id(u64)。
+        // 外部应答不可重放，只能记事实：重放时据此回答"这条回复是谁的模型、
+        // 经哪条网关请求产出"，绝不重新发起请求。
+        p.u64(oc.request_ref);
+        p.u8(oc.remote ? 1 : 0);
+        p.u64(oc.credential_id);
         emit_fact(events::EventKind::Fact, tick_cmd, "decision.recorded", std::move(p).take());
     }
 }

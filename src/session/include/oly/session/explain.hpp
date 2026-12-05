@@ -39,6 +39,11 @@ struct DecisionAttribution {
     uint32_t switch_count = 0;
     uint64_t virtual_tick = 0;
     ContentId artifact_set_hash{};
+    // ── BYOM / 网关来源归因（第四批追加字段）：旧事件可能没有，缺则保持默认 ──
+    bool has_source_fields = false;    // 是否成功解出来源尾字段（独立于五态标记）
+    uint64_t request_ref = 0;          // 网关请求号（BYOM 回包关联键）
+    bool remote = false;               // true = 客户端执行（BYOM）
+    uint64_t credential_id = 0;        // 实际服务凭据（0 = 未用池 / 未知）
 };
 
 // 在场模式迁移（presence.mode_changed）：mode + 人类可读原因 + 绝对虚拟拍号。

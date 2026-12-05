@@ -35,6 +35,14 @@ std::optional<DecisionAttribution> decode_decision(const std::vector<std::byte>&
     out.virtual_tick = d.u64();
     out.artifact_set_hash.bytes = d.content();
     out.has_outcome_fields = d.ok();
+
+    // 第四批追加字段（BYOM / 网关来源）：与五态**独立**标记。旧事件到这里就结束，
+    // 读失败只意味着"没有来源归因"，绝不回写 has_outcome_fields——否则会把
+    // 一条有完整五态、只是较老的决策误标成"字段缺失"。
+    out.request_ref = d.u64();
+    out.remote = d.u8() != 0;
+    out.credential_id = d.u64();
+    out.has_source_fields = d.ok();
     return out;
 }
 

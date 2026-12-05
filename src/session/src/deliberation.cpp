@@ -342,6 +342,11 @@ void DeliberationDriver::finish(const TickContext& ctx, const DeliberationConfig
         oc.error_class = rep->error_class;
         oc.error_type = rep->error_type;
         oc.switch_count = rep->switch_count;
+        // BYOM / 网关来源归因随五态一起落 outcome（degrade 重置后填，避免丢失）。
+        // 失败应答也有 request_ref / remote——"这条失败是谁的路径"同样要可解释。
+        oc.request_ref = rep->request_ref;
+        oc.remote = rep->remote;
+        oc.credential_id = rep->credential_id;
     } else if (gateway_engaged && !oc.cancelled) {
         // 受理即被拒（配额/池冷却/车道满）：没有适配器结果，但"为什么没走通"必须明确，
         // 否则 explain 会把拒绝显示成沉默。
