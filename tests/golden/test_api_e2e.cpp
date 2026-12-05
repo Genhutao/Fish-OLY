@@ -157,6 +157,12 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         REQUIRE(s.registry()
                     .add_persona(persona, root, domain::CardBody{"苍月千鹤", "锚", ""})
                     .has_value());
+        // 加成员写路由的目标：Public 可见，供 AddMember 的 Visibility 裁决通过。
+        domain::Principal nb;
+        nb.id = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FDZ");
+        nb.owner = root;
+        nb.visibility = domain::Visibility::Public;
+        REQUIRE(s.registry().add_principal(nb).has_value());
     }
     auto& host = s.bootstrap_host();
     const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -180,7 +186,9 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
     // 早期版本在 create_session 之前 publish，快照缺会话，读面会漏掉它。
     s.identity_shard().publish_now();
     s.allow(sid, root);
+    s.allow(sid, persona);
     s.auth().register_token("tok-root", root);
+    s.auth().register_token("tok-persona", persona);
 
     const auto port = s.start();
     REQUIRE(port.has_value());
@@ -342,6 +350,68 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         CHECK(http_body(mb).find(persona.str()) != std::string::npos);
         CHECK(http_call(*port, http::verb::get,
                         "/v1/sessions/" + sid.str() + "/members", {}).result_int() == 401);
+    }
+    {
+        // 文档承诺的三个写路由：发布卡片 / 加成员 / 改角色，经身份分片异步生效。
+        // 可证伪点：成功写后快照可见、越权拒绝、非法参数 400。
+        const auto rh = std::vector<std::pair<std::string, std::string>>{
+            {"Authorization", "Bearer tok-root"}};
+        const auto ph = std::vector<std::pair<std::string, std::string>>{
+            {"Authorization", "Bearer tok-persona"}};
+        const auto members_url = "/v1/sessions/" + sid.str() + "/members";
+
+        // 改角色：owner(root) 把 persona 提升为 Admin，快照角色随之更新
+        const auto role = http_call(*port, http::verb::put,
+                                    members_url + "/" + persona.str() + "/role",
+                                    R"({"role":"admin"})", rh);
+        REQUIRE(role.result_int() == 202);
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::get, members_url, {}, rh);
+            const auto v = bj::parse(http_body(r));
+            for (const auto& m : v.at("members").as_array()) {
+                if (bj::value_to<std::string>(m.at("principal_id")) == persona.str())
+                    return bj::value_to<uint64_t>(m.at("role")) == 2;   // Admin
+            }
+            return false;
+        }));
+        // 非法角色 400（不静默降级为 Member）
+        CHECK(http_call(*port, http::verb::put,
+                        members_url + "/" + persona.str() + "/role",
+                        R"({"role":"superuser"})", rh).result_int() == 400);
+
+        // 加成员：Admin+(persona 现为 Admin) 加一个新主体成功
+        const auto newbie = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FDZ");
+        const auto add = http_call(*port, http::verb::post, members_url,
+                                   R"({"principal_id":")" + newbie.str() + R"(","role":"member"})",
+                                   ph);
+        REQUIRE(add.result_int() == 202);
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::get, members_url, {}, rh);
+            return http_body(r).find(newbie.str()) != std::string::npos;
+        }));
+        // 越权：刚加的 Member 无 token；用 persona(Admin) 改角色给 owner → 403
+        // （SetRole 限 Owner，Admin 不能动 Owner）
+        CHECK(http_call(*port, http::verb::put,
+                        members_url + "/" + root.str() + "/role",
+                        R"({"role":"member"})", ph).result_int() == 403);
+
+        // 发布卡片：owner(root) 发布 persona 新卡片，版本数 +1
+        const auto vb = http_call(*port, http::verb::get,
+                                  "/v1/personas/" + persona.str() + "/versions", {}, rh);
+        const auto before_n = bj::value_to<uint64_t>(bj::parse(http_body(vb)).at("count"));
+        const auto card = http_call(*port, http::verb::put,
+                                    "/v1/personas/" + persona.str() + "/card",
+                                    R"({"name":"苍月千鹤·新","core_anchor":"新锚"})", rh);
+        REQUIRE(card.result_int() == 202);
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::get,
+                                     "/v1/personas/" + persona.str() + "/versions", {}, rh);
+            return bj::value_to<uint64_t>(bj::parse(http_body(r)).at("count")) == before_n + 1;
+        }));
+        // 非法 body 400
+        CHECK(http_call(*port, http::verb::put,
+                        "/v1/personas/" + persona.str() + "/card",
+                        R"({})", rh).result_int() == 400);
     }
     {
         // R19 sandbox 读面/热调：能力位可读、REST 不能凭空声明后端

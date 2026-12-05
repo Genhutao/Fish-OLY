@@ -1470,6 +1470,35 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // PUT /v1/personas/{id}/card —— 发布卡片新版本（docs/02 §路由表承诺）。
+    // 卡片只增版本、回滚 = 指针移动；写路径经身份分片（D0：唯一合法入口），
+    // API 线程只裁决权限 + 投递，不直写权威表。
+    if (req.method() == http::verb::put && seg.size() == 4 && seg[1] == "personas" &&
+        seg[3] == "card") {
+        const auto pid = parse_pid(seg[2]);
+        if (!pid) return err_res(400, "validation_failed", "bad id");
+        const auto snap = impl.identity().snapshot();
+        const auto* persona = snap->persona(*pid);
+        if (persona == nullptr) return err_res(404, "not_found", "persona not found");
+        // EditCard 裁决：卡片所有权链从属主起算（与 permissions.cpp 的 EditCard 分支同判据）。
+        if (!domain::in_ownership_chain(*snap, *actor, persona->owner))
+            return err_res(403, "forbidden", "outside card ownership chain");
+        auto body = body_object(req);
+        if (!body || !body->contains("name"))
+            return err_res(400, "validation_failed", "name required");
+        domain::CardBody card{bj::value_to<std::string>((*body)["name"]),
+                              body->contains("core_anchor")
+                                  ? bj::value_to<std::string>((*body)["core_anchor"])
+                                  : std::string{},
+                              body->contains("description")
+                                  ? bj::value_to<std::string>((*body)["description"])
+                                  : std::string{}};
+        if (!impl.identity().post(identity::PublishCardCmd{*pid, std::move(card)}))
+            return err_res(429, "rate_limited", "identity shard busy");
+        return json_res(202, bj::object{{"persona_id", pid->str()},
+                                        {"card_publish", "accepted"}});
+    }
+
     // ── GET /v1/sessions/{sid}/explain —— 命令解释（C2）──────────────────
     // 为什么需要：决策失败/沉默时，外部只能看到"没说话"或"被拒"，看不到
     // "为什么"（在场模式迁移、模型选择、错误分类、拒绝原因）。这些归因**已在
@@ -1674,6 +1703,67 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["count"] = static_cast<uint64_t>(arr.size());
         out["members"] = std::move(arr);
         return json_res(200, std::move(out));
+    }
+
+    // 角色字符串解析：owner/admin/member 三值，非法返回 nullopt（不静默降级为 Member）。
+    auto parse_role = [](const std::string_view s) -> std::optional<domain::SessionRole> {
+        if (s == "owner") return domain::SessionRole::Owner;
+        if (s == "admin") return domain::SessionRole::Admin;
+        if (s == "member") return domain::SessionRole::Member;
+        return std::nullopt;
+    };
+
+    // POST /v1/sessions/{id}/members —— 加成员（docs/02 §路由表承诺）。
+    // 权限：Admin+，且目标可交互（Visibility）；决策经 domain::check，
+    // 写经身份分片（D0），API 线程不直写权威表。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "members") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto body = body_object(req);
+        if (!body || !body->contains("principal_id") || !body->contains("role"))
+            return err_res(400, "validation_failed", "principal_id and role required");
+        const auto who = parse_pid(bj::value_to<std::string>((*body)["principal_id"]));
+        if (!who) return err_res(400, "validation_failed", "bad principal_id");
+        const auto role = parse_role(bj::value_to<std::string>((*body)["role"]));
+        if (!role) return err_res(400, "validation_failed", "bad role");
+        const auto snap = impl.identity().snapshot();
+        const auto* acc = snap->session(*sid);
+        const auto d = acc != nullptr
+                           ? domain::check(*snap, *acc, domain::Action::AddMember, *actor, *who)
+                           : domain::check(impl.owner->registry(), domain::Action::AddMember, *sid,
+                                           *actor, *who);
+        if (!d.allow) return err_res(403, "forbidden", d.reason);
+        if (!impl.identity().post(identity::AddMemberCmd{*sid, *who, *role}))
+            return err_res(429, "rate_limited", "identity shard busy");
+        return json_res(202, bj::object{{"session_id", sid->str()},
+                                        {"member_add", "accepted"}});
+    }
+
+    // PUT /v1/sessions/{id}/members/{pid}/role —— 改角色（docs/02 §路由表承诺）。
+    // 权限：Owner，且不能改动 Owner 自身（permissions.cpp SetRole 裁决）。
+    if (req.method() == http::verb::put && seg.size() == 6 && seg[1] == "sessions" &&
+        seg[3] == "members" && seg[5] == "role") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto who = parse_pid(seg[4]);
+        if (!who) return err_res(400, "validation_failed", "bad principal_id");
+        auto body = body_object(req);
+        if (!body || !body->contains("role"))
+            return err_res(400, "validation_failed", "role required");
+        const auto role = parse_role(bj::value_to<std::string>((*body)["role"]));
+        if (!role) return err_res(400, "validation_failed", "bad role");
+        const auto snap = impl.identity().snapshot();
+        const auto* acc = snap->session(*sid);
+        const auto d = acc != nullptr
+                           ? domain::check(*snap, *acc, domain::Action::SetRole, *actor, *who, *role)
+                           : domain::check(impl.owner->registry(), domain::Action::SetRole, *sid,
+                                           *actor, *who, *role);
+        if (!d.allow) return err_res(403, "forbidden", d.reason);
+        if (!impl.identity().post(identity::SetRoleCmd{*sid, *who, *role}))
+            return err_res(429, "rate_limited", "identity shard busy");
+        return json_res(202, bj::object{{"session_id", sid->str()},
+                                        {"role_change", "accepted"}});
     }
 
     // ── GET /v1/sessions/{sid}/memory/explain —— 召回解释读面（P1）────────
