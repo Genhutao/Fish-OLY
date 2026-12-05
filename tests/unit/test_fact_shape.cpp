@@ -1,4 +1,4 @@
-// 单元：结构层（B1，docs/19 §2）—— canonical S|P|O 解析、谓词词表、发布期派生索引、
+// 单元：结构层（B1，docs/05-memory.md）—— canonical S|P|O 解析、谓词词表、发布期派生索引、
 // as_of 结构查询（与召回同源的失效链判据）、时间旅行补扫、作用域零泄露、重建确定性。
 //
 // 核心纪律：结构是**只读投影**。不写回条目、不进指纹、不新增事件——
@@ -111,7 +111,7 @@ TEST_CASE("B1 词表：multi 谓词不得取代，single/未登记沿用取代",
 }
 
 TEST_CASE("U4 词表不可被 canon 改写：叙事文本永不成为谓词表键", "[unit][memory][shape][u4]") {
-    // 裁决（docs/22 §2）：谓词表是代码常量，canon 只能引用既有谓词。
+    // 裁决（docs/03-decisions.md）：谓词表是代码常量，canon 只能引用既有谓词。
     // 若将来有人把 canon 里的自然语言谓词注册进表，下面的断言会立刻红。
     CHECK(memory::predicate_spec("喜欢") == nullptr);
     CHECK(memory::predicate_spec("月下庭院，石上落桂叶。") == nullptr);

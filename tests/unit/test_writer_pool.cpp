@@ -1,4 +1,4 @@
-// Wave 2：按 store 分片的写池（docs/18 §5）。
+// Wave 2：按 store 分片的写池（docs/04-engineering.md）。
 //
 // 判据（可证伪）：
 //   ① **同一 store 恒同 lane**：该 store 的事件 order 必须与提交顺序逐位一致

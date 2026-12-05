@@ -22,7 +22,7 @@ namespace oly::logdb {
 
 struct StoreOptions {
     std::uintmax_t max_segment_bytes = 128ull << 20;   // 128MB/段（05 §2）
-    // P6：默认持久化。此前默认 false 且全仓无处置真——「先持久后可见」的声明
+    // 默认持久化。「先持久后可见」的声明
     // 与实现不符（崩溃即丢已应答事件）。压测/易失场景可显式关闭。
     bool fsync_on_commit = true;
 };
@@ -42,7 +42,7 @@ public:
 
     // 追加一批：分配/校验 seq → 逐条接链 seal → 组帧 + CRC → 落盘（可选 fsync）。
     // envelope.seq == 0 时由存储分配；否则必须等于预期头 seq。
-    // E3.1（docs/14 §2）：本入口 = 直接提交面（bootstrap/同步调用方）——返回成功
+    // E3.1（docs/04-engineering.md）：本入口 = 直接提交面（bootstrap/同步调用方）——返回成功
     // 即已持久。writer 车道走 write_batch + sync 两段式（组提交摊销 fsync）。
     Result<void> append(std::span<events::EventEnvelope> batch);
 
@@ -62,7 +62,7 @@ public:
     // 照常返回）；非末段链损坏仍为硬错误。
     Result<std::vector<events::EventEnvelope>> read_range(uint64_t from_seq, std::size_t limit) const;
 
-    // ── 尾读（docs/16 §0.1 P1）───────────────────────────────────────
+    // ── 尾读（docs/04-engineering.md P1）───────────────────────────────────────
     // 取 seq < before_seq 的**最后**至多 limit 条，按 seq 升序返回；
     // type_filter 非空时只收该事件类型（空 = 不限）。
     // 与 read_range 的差别：read_range 的 limit 是"从 from 起的**前** N 条"，

@@ -330,7 +330,7 @@ Result<void> SegmentStore::write_batch(const std::span<events::EventEnvelope> ba
     for (auto& env : batch) {
         env.seq = seq++;
         env.prev_hash = prev_hash_;
-        // R11：此前 seal() 与 encode_envelope() 各算一遍相同 canonical——
+        // seal() 与 encode_envelope() 必须共用一份 canonical 编码——
         // 批量写每条省一次全字段编码（hash 链语义不变）。
         std::vector<std::byte> canonical;
         events::seal_with_canonical(env, canonical);

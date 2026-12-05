@@ -870,7 +870,7 @@ void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd,
 
 Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
                                                  const exec::LaneQueue<Command>::Lane /*lane*/) {
-    // 准入 = 固定七阶段管线（P01，docs/14 §3 M2-5）：
+    // 准入 = 固定七阶段管线：
     //   幂等 → 权限 → 配额租约 → 包络 → 社交保护 → 技能授权 → 应用
     // 顺序与短路由 AdmissionPipeline 结构性保证（乱序注册即失败、缺阶段一律拒绝），
     // 每阶段最多拒绝一次，下游拒绝不覆盖上游归因。
@@ -1410,7 +1410,7 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             return 0;
         }
         case CmdAction::CompactBoard: {
-            // ── P05 压缩事务与 surface replace（docs/14 §3 M2-4）──────────
+            // ── 压缩事务与 surface replace ────────────────────────────────────────────
             // 事务形态：start（上锁）→ 摘要 message.appended（durable）→
             //           summary（替换声明：shadowed_seqs + 摘要消息引用）→ end（解锁）。
             // 锁持久化在事件流里：start 落盘即锁，end 落盘才解；进程在两者之间死掉，
@@ -1757,7 +1757,7 @@ SnapshotData SessionRuntime::capture_snapshot() const {
                   [](const auto& a, const auto& b) { return a.first < b.first; });
     }
     // P2：驱动态随快照物化。不写这一段，恢复后角色就是"满血"——成本项与提示板
-    // state 槽一起变，产出的 prompt 与停机前不同（docs/18 §5.3）。
+    // state 槽一起变，产出的 prompt 与停机前不同（docs/04-engineering.md）。
     s.scoring.reserve(drivers_.size());
     for (const auto& [pid, driver] : drivers_) {
         ScoringState st;

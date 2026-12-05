@@ -100,7 +100,7 @@ void fold_review(Overlay& ov, const Review& r) {
     ov.last_op = r.op;
 }
 
-// ── P06 定点化融合（Q16.16，docs/14 §3 M2-4）─────────────────────────
+// ── 定点化融合（Q16.16）─────────────────────────────────────────────────────────
 // 五信号权重 0.3 / 0.4 / 0.1 / 0.1 / 0.1（关键词 / 重要度 / 近因 / 置信 / 溯源密度）。
 // 定点整数累加：与浮点累加顺序、编译器 FMA 收缩、平台 rounding 无关——同一输入
 // 得到逐位相同的名次，这是"回放逐字节一致"的数值基础（浮点只出现在"信号 → Q16"
@@ -556,7 +556,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     out.clear();
     const auto qcg = cgrams_of(query);
 
-    // P35 关系路提案集（可选；默认 nullptr 零开销）。提案按下标（entries_ 指纹序）。
+    // 关系路命中集（可选；默认 nullptr 零开销），按下标（entries_ 指纹序）。
     std::unordered_set<std::size_t> proposed;
     if (relation != nullptr) {
         for (const auto idx : (*relation)(query)) proposed.insert(idx);
@@ -579,8 +579,8 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     std::size_t miss_validity = 0, miss_scope = 0, miss_gate = 0, miss_superseded = 0;
 
     // ── 候选枚举（倒排）──────────────────────────────────────────────
-    // 全量扫描的条件是"重合>0 或 pin 或关系提案"，因此等价的候选集就是：
-    //   查询二元组postings ∪ 改写条目 ∪ pin 条目 ∪ 关系提案。
+    // 全量扫描的条件是"重合>0 或 pin 或关系路命中"，因此等价的候选集就是：
+    //   查询二元组postings ∪ 改写条目 ∪ pin 条目 ∪ 关系路命中。
     // 枚举后逐个走**完全相同的**硬过滤与五信号融合（下方循环未改），
     // 故输出逐位不变；只是不再为"零重合且未钉定"的条目付扫描成本。
     std::vector<uint32_t> cand;
@@ -593,7 +593,7 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
     cand.insert(cand.end(), rewritten_.begin(), rewritten_.end());
     cand.insert(cand.end(), pinned_.begin(), pinned_.end());
     for (const auto idx : proposed) cand.push_back(static_cast<uint32_t>(idx));
-    // R1 时间旅行慢路径：查询位点早于当前最大观测点 → 失效条（dormant_）当时
+    // 时间旅行慢路径：查询位点早于当前最大观测点 → 失效条（dormant_）当时
     // 可能仍权威，必须补扫。常态召回 at_seq = 最新位点，此分支零成本。
     if (at_seq < max_observed_seq_) {
         cand.insert(cand.end(), dormant_.begin(), dormant_.end());
@@ -680,9 +680,9 @@ void View::recall(const PrincipalId persona, const std::span<const PrincipalId> 
         if (i < tag_grams_.size() && !tag_grams_[i].empty()) {
             tag_kw = overlap_ratio(tag_grams_[i], qcg);
         }
-        // 相关性闸：零关键词命中且零标签命中且未钉定且关系路未提案 → 不入册
+        // 相关性闸：零关键词命中且零标签命中且未钉定且关系路未命中 → 不入册
         // （importance 只加权序，不豁免相关性；pin 是唯一强制浮现通道——人工钉定
-        // 即立场；关系路提案与标签同构，是第二保底通道）。
+        // 即立场；关系路命中与标签同构，是第二保底通道）。
         // P34 ③：标签只做**零重合保底**——凭标签可以入册，但不能压过正文命中。
         const bool pinned = has && ov->second.importance.has_value();
         const bool relation_hit = proposed.contains(i);

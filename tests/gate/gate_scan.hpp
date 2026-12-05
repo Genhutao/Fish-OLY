@@ -1,4 +1,4 @@
-// OLY · tests/gate —— E4 硬禁令扫描（P10/P25 + P21 反向测试，docs/14 §2）。
+// OLY · tests/gate —— E4 硬禁令扫描（P10/P25 + P21 反向测试，docs/04-engineering.md）。
 //   令牌 → (文件, 令牌) 白名单登记制：扫描树内任何未登记命中即违规。
 //   两类令牌：
 //     ① 禁令（std::thread / std::async / sleep_for / block_on / use_future）——
@@ -38,13 +38,13 @@ inline const std::vector<std::string>& banned_tokens() {
         // （参考项目 C1M_THREAD_GATE F2：热路径不得随请求增长线程，与类型无关）。
         "std::thread", "std::jthread", "std::async", "sleep_for", "block_on", "use_future",
         // 捕获型协程 lambda：临时 lambda 在 co_spawn 表达式后销毁，协程帧的 this
-        // 悬垂 → O2 踩内存（Release 独有 SIGSEGV 的根因，docs/18 §5.1/§8）。
+        // 悬垂 → O2 踩内存（Release 独有 SIGSEGV 的根因，docs/04-engineering.md/§8）。
         // 协程一律自由函数按值收参。令牌取"lambda 收尾 + 返回 awaitable"的相邻形态。
         "]() -> awaitable", "]() mutable -> awaitable",
         "]() -> boost::asio::awaitable", "]() mutable -> boost::asio::awaitable",
         // P9 同步 IO：在 loop/io 线程上 fopen/fwrite/fsync 是**真阻塞**，且绕过了
         // writer 车道的组提交与背压。段存储与快照落盘是仅有的合法属主（白名单登记）。
-        // docs/16 曾把 atomic<shared_ptr> 也列为"门禁盲区"——**不加令牌**：那是本仓
+        // docs/04-engineering.md 曾把 atomic<shared_ptr> 也列为"门禁盲区"——**不加令牌**：那是本仓
         // 显式的 RCU 读侧无锁快照模式（auth/gateway/memory 等 14 处），禁它等于禁掉
         // 无锁读，是把正确设计当成违规。盲区是"同步 IO 没人管"，不是"原子快照"。
         "std::fopen(", "std::fwrite(", "std::fread(", "std::fflush(",

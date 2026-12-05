@@ -40,7 +40,7 @@
 
 namespace oly::api {
 
-// 对外投影策略（docs/10 §6）：publish 与 WS 重放共用同一判定 + 同一帧形态。
+// 对外投影策略（docs/02-runtime.md）：publish 与 WS 重放共用同一判定 + 同一帧形态。
 // 暴露为自由函数是为了让"哪些事件下发、帧里带什么"可被单元测试钉住——
 // 撤回事件曾因漏进可见表而出现"写了、重放了、客户端永远收不到"的静默缺陷。
 bool stream_visible(const events::EventEnvelope& e);
@@ -55,14 +55,14 @@ struct ServerConfig {
     std::size_t api_io_threads = 2;   // E3.3 api io 池（acceptor 独占 io0 + 连接散列分片）
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
-    // 组提交车道（P1 上限参数化：此前硬编码 128/2ms）。capacity 满即拒批
+    // 组提交车道。capacity 满即拒批
     // → 会话拍间重试；coalesce_ms 是聚合窗（挂起时长上界构成项）。
     std::size_t writer_capacity = 128;
     uint32_t writer_coalesce_ms = 2;
     // 单组批数上界（L4 剩余：原编译期常量 64）。组越大 fsync 摊销越好，
     // 但搬队列持锁越久；与 capacity 解耦——capacity 是背压面，group_max 是批面。
     std::size_t writer_group_max = 64;
-    // 网关上限（R3：此前 server_main 恒传 Caps{} 默认值，部署期无法定容）。
+    // 网关上限（部署期定容）。
     // 在途上限无界 = 队列搬进内存；重试/换号是放大故障的手段，必须封顶。
     std::size_t gw_max_inflight = 256;
     uint32_t gw_max_switch = 2;
@@ -226,7 +226,7 @@ private:
     ServerConfig cfg_;
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;
-    std::unique_ptr<exec::WriterPool> writer_lane_;   // Wave 2：按 store 分片的写池
+    std::unique_ptr<exec::WriterPool> writer_lane_;   // 按 store 分片的写池
     domain::DomainRegistry registry_;
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;

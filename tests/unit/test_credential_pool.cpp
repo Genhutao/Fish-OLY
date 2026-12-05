@@ -1,4 +1,4 @@
-// P09 凭据池与重试决策矩阵 + P19 五态错误观测（docs/14 §3 M2-5 / 提案 §4.3）。
+// P09 凭据池与重试决策矩阵 + P19 五态错误观测（docs/04-engineering.md M2-5 / 提案 §4.3）。
 // 四块验收：
 //   ① 五态分类：success/auth/rate/quota/upstream/other + 精确 err_type；
 //   ② 决策矩阵：auth→刷凭据；rate/quota/5xx→换号；context 过长→同号截断；

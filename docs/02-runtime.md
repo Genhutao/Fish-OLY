@@ -1,0 +1,149 @@
+# OLY 世界引擎 · 运行时子系统
+
+自治、网关、配置、配额、API、导演、技能与自带模型。本文只描述当前实现与对外契约；架构总览见 [01-architecture.md](01-architecture.md)，已敲定取舍见 [03-decisions.md](03-decisions.md)。
+
+## 06 · 自治引擎
+
+### 1. 感知与估分
+
+确定性纯数值内核：注意力评分 `attention` 由 mention / topic / novelty / urgency / relation 等信号定点融合（Q16.16），阈值校准 + 硬冷却；种子 = `hash(stream_id, tick)`，同一拍重演得同一序列。沉默经 `collect_silences` 显式接收生效阈值后采样入流——**沉默也是行动**。
+
+### 2. 决策协议
+
+一次 Deliberation = 感知 → 估分 → 提示板装配 → 网关调用 → 工具循环 → speak / silence。提示板按槽位与 token 预算装配（Identity / Output 地板锁定，降级序 Memory → Recent → Skills），产出 `board_manifest` 记录各槽位实际 token。`decision.recorded` 与发言逐位同源，是 explain 的唯一原料。
+
+### 3. 反思管线
+
+背景车道滞后容忍：事实抽取与关系更新由会话反思驱动（确定性抽取已并入运行时）；独立的 LLM 批化 `reflection` 模块当前零生产消费者，保留为换型点而不造空接口。
+
+### 4. 可观测性
+
+每次决策可经 `GET /v1/sessions/{id}/explain` 展开：attention 分数与阈值 / 特征表 / 生效配置 ContentId / 卡片版本 / 引用记忆及其 seq / board_manifest / 模型 tier / token / 成本 / 因果链。发言与被记沉默共用同一份归因原料。
+
+## 07 · 模型网关
+
+### 1. 域结构
+
+`LLMProvider` 适配器接口 + 确定性 `FakeProvider`（开发与黄金回放）。网关跑在独立 loop 池，调用线程与等待分离；异步通道 `submit/pump` 以 `awaitable` 暴露。BYOM 的 HTTP 适配器以非阻塞形式接入，见 §15。
+
+### 2. 优先级与削减
+
+P0 交互 / P1 重要背景 / P2 常规背景 / P3 低优。提交侧按优先级车道有界；过载自底削减（P3→P2），P0 永不丢。deadline 超时回收预留。
+
+### 3. 预留-结算
+
+submit 预估预留 → 响应多退少补 → 取消 / deadline 释放。配额与网关同域裁决，避免跨 loop 记账竞争。
+
+### 4. 饱和度闭环
+
+τ_speak 随 `max(网关队列水位, 配额水位)` 上调：预算将尽时角色群体性「今日话少」，而非报错。沉默采集与决策共用上调后的 τ。
+
+### 5. 熔断与降档
+
+滑窗失败率触发开断，冷却期满半开单件探测恢复；按错误分桶（auth/rate/timeout/other）决定重试与切路。配置经 `PATCH /v1/config/gateway` 热调，COW + CAS 换手；`source` 字段区分手动 PATCH 与配置派生。
+
+### 6. 成本台账
+
+按 tier / 世界 / 角色聚合计数与 token，供配额与 explain 使用。
+
+## 08 · 配置面
+
+### 1. 形态
+
+配置即内容：`config::Values` 规范编码 → ContentId，同 id 同行为。分层合并 platform → world → session → persona，下层覆盖上层。平台包络承诺写入越界拒绝 + 合并端防御钳制，Identity / Output 槽位地板锁死，预算和超 1 等比缩回。
+
+### 2. 自调分类
+
+人格类仅创建者；操作类创建者或 `tune_self` 授权；world 层 `canon_lock` 时下层覆盖整体失效。`config.set` 入会话流，下一拍生效，恢复时按序回放还原。
+
+### 3. 与参数域的边界
+
+`config::Values`（行为语义）与 `gateway::CompiledConfig`（资源上限）是**两个参数域，不自动合并**——合并会让配额与熔断归因把行为变更误记为资源变更。需要时由装配方显式转换并标记来源。
+
+## 09 · 配额与限流
+
+### 1. 资源总账
+
+两层桶：突发 token-bucket + 体量固定窗；主体 / 世界双维，`min` 裁决，主体失败原子回滚。配额树对偶于权限树：子节点分配之和 ≤ 父节点。
+
+### 2. 执行点与耗尽语义
+
+网关提交与会话准入是两处硬墙。P0 交互硬失败；P2 / P3 拒绝走降级阶梯。`GET /v1/quota` 暴露只读水位（levels）与降级原因；准入只读水位，绝不 reserve——预留只在网关唯一写侧。
+
+### 3. 记账
+
+预留-结算-释放全程可解释；成本按 tier / 世界 / 角色聚合，`source` 归因键区分配置来源。未配置 `OLY_QUOTA_*` 时配额模块不实例化（默认旁路）。
+
+## 10 · API 契约
+
+### 1. 总则
+
+HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事件确认经 WS 或 `GET /v1/commands/{command_id}` 轮询。幂等键与命令查询同源：同一 `Idempotency-Key` 重试永远返回同一结果。错误包含 code / message / retryable。
+
+### 2. 端点
+
+```
+认证       POST /v1/auth/tokens · GET /v1/me
+角色       GET/POST /v1/personas · GET /v1/personas/{id}/versions[/seq]
+           PUT /v1/personas/{id}/card · POST /v1/personas/{id}:share/:offer
+           PUT /v1/relationships/{persona_id} · GET/PUT /v1/personas/{id}/grants
+会话       POST /v1/sessions · GET /v1/me/sessions · GET/PATCH /v1/sessions/{id}
+           POST /v1/sessions/{id}/members · PUT …/members/{pid}/role
+           POST /v1/sessions/{id}:transfer/:archive
+           POST /v1/sessions/{id}/fork · POST /v1/sessions/{id}/discard
+           GET  /v1/sessions/{id}/lineage
+           PUT  /v1/sessions/{id}/read
+消息       POST/GET /v1/sessions/{id}/messages · GET /v1/sessions/{id}/events
+           POST /v1/messages/{id}:recall
+记忆       GET/POST /v1/memories · PATCH /v1/memories/{id} · POST /v1/memories:search
+配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
+           GET /v1/configs/envelope · GET/PATCH /v1/config · GET/PATCH /v1/config/gateway
+配额       GET /v1/quota · GET /v1/quotas/me · PUT /v1/quotas/me/allocations
+导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain/{event_id}
+技能       GET /v1/skills · GET /v1/tools
+沙箱       GET/POST/PATCH /v1/sandbox
+命令       GET /v1/commands/{command_id}
+```
+
+### 3. WebSocket
+
+`WS /v1/stream`：上行 `subscribe/unsubscribe/ping/signal`；下行 `sync`（续传范围）/ `event`（对外投影帧）/ `pong` / `error`。重连带 `since` 先补齐段再转实时；游标缺段返回 `gap_too_large` + REST 回退指引。每订阅者有界缓冲，持续超限即断开并携带 `last_seq`。心跳 30s，两周期无响应断开。订阅即鉴权。
+
+### 4. 对外投影
+
+| 内部事件 | 对外帧 | 说明 |
+|---|---|---|
+| message.appended | `message` | AI 发言附 `causality.actor` |
+| message.recalled | `message.recalled{target_seq}` | 帧带 target_seq；REST 历史带 `recalled: true` |
+| persona.silenced | `presence.hesitated` | 仅被@沉默的必记类 |
+| decision.recorded | 不下发 | 经 explain 按需取 |
+| member.* / role.* | `membership` | |
+| persona.card_changed | `persona.updated` | 附 diff 摘要与版本 |
+| memory.updated / cost.recorded | 不下发 | 内部审计面 |
+| director.* | `director` | source=director，房间可见 |
+
+瞬态信令（typing / online）零持久化、不占 seq、不重放。
+
+## 11 · 导演控制
+
+导演 = 世界控制者，全部操作是命令事件（source=Director），同准入、同审计。
+
+```
+POST /v1/sessions/{id}/director
+  {op:"pause", mode:"autonomy"|"full"} · {op:"resume"} · {op:"step", n:1..16}
+  {op:"set_rate", r:0.25..16} · {op:"inject", payload:{…}}
+  {op:"rollback", target_seq|target_tick, reason?}
+  {op:"recall", target_seq}           // 标记性撤回
+```
+
+`pause(autonomy)` 摘轮槽、用户仍可发言；`pause(full)` 只读冻结、拒绝用户命令；`resume` 回填不补拍；`step(n)` 可在暂停态投拍并保持暂停。注入走正常感知-估分：导演推剧情，角色仍按人设行动。`rollback` 是投影层时间线重置——cancel 在途决策、快照+重放重建 target、写 `session.rolled_back`，日志不删、seq 单调不复用，superseded 区间可审计但记忆不召回。非法 op 返回 400。
+
+## 12 · 技能与插件
+
+技能包是版本化、可授权的提示与工具集合；目录 provider 从 `OLY_SKILLS_FILE` 读完整快照，不完整则工具面退避。`GET /v1/skills` / `GET /v1/tools` 暴露装配结果（ready = 目录门结论）。
+
+工具声明 `isolation`：InProcess 仅限代码注册点，显式允许但零能力；External 必须由 sandbox Gate 裁决，生产默认零后端 → fail-closed。执行契约：Decision.policy 下传执行面，`confine_path` 做词法路径强制，按能力位校验读写；区内 `..` 不误伤，越界拒绝。内置工具为微秒级纯函数，不做线程池 offload。
+
+## 15 · 自带模型与网关非阻塞化
+
+Provider 由宿主注册、REST 只能选择；凭据池按 client 分槽，回复按 client 匹配，池满显式拒绝。HTTP 往返不阻塞 reactor：`submit` 投递、`pump` 回收，超时与取消槽覆盖每一次外部等待。分层借鉴成熟网关项目的多通道队列形态，不作整体迁移。

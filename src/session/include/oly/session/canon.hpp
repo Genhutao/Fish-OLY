@@ -1,10 +1,10 @@
-// OLY · session · canon —— Canon 版本指针与在线切换（P26，docs/14 §3 M2-7；
-// 提案 §4.6 P26 / dsh fork 存父前缀 / 03 §4 已具备祖先链与绑定封存）。
+// OLY · session · canon —— Canon 版本指针与在线切换（docs/01-architecture.md；
+// 父链继承与祖先链见 docs/01-architecture.md。
 //
 // 问题：Canon 不可变是对的，但"改世界观只能 fork"把一次运营规则更新变成
 // 世界分裂。
 //
-// 设计落点（提案原文）：
+// 设计约束：
 //   · Canon 仍是不可变 blob：切换**不产生新 canon 内容**，只移动指针。
 //   · 会话持 `canon_cid` **指针**：`canon.switched{target, reason, at_seq, by}`
 //     （Owner/Admin 权限在准入管线裁决——本模块只管指针状态机与生效语义）。

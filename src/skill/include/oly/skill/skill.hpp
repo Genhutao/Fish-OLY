@@ -1,5 +1,5 @@
-// OLY · skill —— 技能目录分层与调用策略（P17，docs/14 §3 M2-7；
-// 提案 12 §5 / dsh skills Provider 注册表）。
+// OLY · skill —— 技能目录分层与调用策略（docs/02-runtime.md；
+// 目录 provider 注册表见 docs/02-runtime.md。
 //
 // 问题：技能来源（内置 / 世界包 / 角色包 / 会话临时 / MCP）没有统一目录模型：
 // 发现失败怎么办、部分结果能不能信、同名技能听谁的、模型能看到什么。

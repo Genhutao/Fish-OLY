@@ -7,7 +7,7 @@
 //   读端经 atomic shared_ptr<const View> 无锁召回；候选派生自确定性归纳器（summarizer.hpp）。
 // 换型点（注释即契约）：usearch 向量召回 / PG 归档（05 §8）/
 //   归纳 worker 池与身份流 memory.review 事件化（03 §6）。
-// （superseded 区间排除 = P35 失效链，M2-4 已落码，见 LongTermEntry::supersedes）
+// （superseded 区间排除 = 失效链，见 LongTermEntry::supersedes）
 #pragma once
 
 #include "oly/core/id.hpp"
@@ -62,7 +62,7 @@ struct LongTermEntry {
     TimeRange valid{};                    // 冲突不覆盖，保留时效
     int generation = 0;                   // 归纳管线代数（重建按代整批重算）
 
-    // ── P35 双时态（docs/14 §3 M2-4）─────────────────────────────
+    // ── 双时态（docs/05-memory.md）──────────────────────────────────────────────
     // ADD-only 失效链：既有条目一律不可变，新条目用 supersedes 指向被取代的旧条；
     // 反向 superseded_by 不落条目，由 View 在发布期派生（删库重建逐位一致）。
     // 时间旅行语义：后继"尚未观测"或"在查询位点已失效"时，旧条仍然权威——
@@ -71,7 +71,7 @@ struct LongTermEntry {
     uint64_t observed_seq = 0;    // 观测位点（同 seq 域；裁决后继是否已生效）
     MemoryId supersedes{};        // 本条取代的旧条（nil = 不取代）
 
-    // ── P34 衰减三细节（docs/14 §3 M2-4 / 提案 §4.2 P34）─────────────
+    // ── 衰减三细节 ──────────────────────────────────────────────────────────────
     // ① 衰减从 imp0 起算且**永不写回**：写回会让每次召回再衰减一次——越常被
     //   召回越快遗忘（自我强化），且把读路径变成写入方，破坏"删库重建逐位一致"。
     //   0 = 未启用衰减：按常量 importance 打分（既有条目语义不变）。
@@ -160,8 +160,8 @@ public:
     // N4 纪律：作用域（persona + 在座主体）是**硬过滤**，先于融合执行且不参与加权——
     // 任何权重都不得让不在座主体的记忆浮现（零泄露）。顺序在实现里逐段可读。
     //
-    // P35 关系路（M2 可选召回通道，提案 §4.2"混合三路"第三路）：`relation` 非空时，
-    //   提案闭包按查询返回候选下标集（entries_ 指纹序）。提案语义 = 与 P34 ③ 标签
+    // 关系路（可选召回通道）：`relation` 非空时，
+    //   闭包按查询返回候选下标集（entries_ 指纹序），与标签
     //   **同构的零重合保底**：凭实体命中可以越过相关性闸入册（正文零重合的事实
     //   仍可被关系路召回），但只加 base/1000 微调做同量级内 tie-break——五信号
     //   融合本身不动（往融合里加第 6 信号会改变全部既有名次，破坏黄金逐字节一致）。
@@ -240,7 +240,7 @@ public:
         return OverlayState::Active;
     }
 
-    // ── 结构层读面（B1：结构 = 语法，docs/19 §2）───────────────────────
+    // ── 结构层读面（B1：结构 = 语法，docs/05-memory.md）───────────────────────
     // 形状与 entries_ 下标对齐；非 SPO 文本（Summary）parsed=false。只读投影，
     // 生命周期随 View：视图内的 string_view 指向本 View 的 entries_/overlays_，
     // 两者装配后不再变更（publish 后整册冻结）。
@@ -306,14 +306,14 @@ private:
 
     std::vector<LongTermEntry> entries_;                          // 候选全册（指纹序稳定）
     std::vector<std::pair<ContentId, Overlay>> overlays_;         // 覆盖册折叠态（含待挂）
-    // E2.6 召回预计算（docs/14 §2）：与 entries_ 下标对齐的码点二元组集合。
+    // E2.6 召回预计算（docs/04-engineering.md）：与 entries_ 下标对齐的码点二元组集合。
     // 发布时整册一次算好（写侧低频），召回时不再逐候选重算 bigram（读侧每拍每角色）。
     // 被 Edit/Merge 覆盖改写内容的候选仍按改写后内容现算（覆盖极少，见 recall）。
     std::vector<std::unordered_set<uint32_t>> grams_;
     // P34：标签二元组（与 entries_ 下标对齐；空标签 = 空集 → 零成本短路）
     std::vector<std::unordered_set<uint32_t>> tag_grams_;
     // 指纹预计算（与 entries_ 下标对齐）。fingerprint 只依赖不可变的
-    // session+source_seqs+content，但 recall 此前对**每个候选现场做一次 SHA-256**。
+    // session+source_seqs+content，但 recall 不能在每次召回时对候选重算 SHA-256。
     // 发布期算一次、召回只读——与 grams_ 完全同构的写侧/读侧分工。
     // 规模实测（1 万条 / 50 轮，Debug）：91.7ms → 34.9ms，2.63×；语义逐位不变。
     std::vector<ContentId> fps_;
@@ -328,7 +328,7 @@ private:
     // 零重合保底通道的候选下标（发布期从覆盖册推算，与 entries_ 同序）：
     //   rewritten_：Edit/Merge 改写正文 → grams_ 不再代表实际内容，须兜底纳入现算；
     //   pinned_   ：PinImportance → 无重合也放行。
-    //  relation 提案在召回期按 proposer 结果动态并入，不进快照。
+    //  relation 结果在召回期按 proposer 动态并入，不进快照。
     std::vector<uint32_t> rewritten_;
     std::vector<uint32_t> pinned_;
     // R1 有效视图：在**当前观测点**已被有效后继取代的条目下标（升序）。
@@ -350,7 +350,7 @@ private:
     //   by_sp_     ：(S,P) → 候选下标；map 保证字典序确定遍历（N2 重建一致）
     //   by_entity_ ：实体（S 与 O 双侧）→ 候选下标；O 与 S 相同时只记一次
     // 只收 alive 条目：与 grams_/fps_ 同纪律，publish 成本 ∝ 有效数。
-    // string_view 只指向**本 View 自己的** entries_/overlays_（docs/19 U7 已写死的前提）：
+    // string_view 只指向**本 View 自己的** entries_/overlays_（docs/05-memory.md U7 已写死的前提）：
     // View 是不可变快照，装配完成后两个容器都不再改写（新一轮 publish = 另一个 View
     // 实例，不会原地拓展已发布的那份）。想"就地更新册目"的改动会把它们变成悬垂引用。
     std::vector<FactShape> shapes_;
@@ -386,7 +386,7 @@ public:
     // 发布只读快照（整册重制 → 原子换手；写端单线程调用）。
     void publish();
 
-    // ── 容量治理（docs/18 §5.6 边界③）────────────────────────────────
+    // ── 容量治理（docs/04-engineering.md 边界③）────────────────────────────────
     // 残窗每追加一条消息就入册一条新指纹（旧条靠失效链隐藏），册随消息线性增长。
     // R1 让 publish 不再为失效条付成本，但**内存**仍是 O(消息数)。这里给上界：
     // 条目数超过 capacity 时，从**失效条**里按 observed_seq 由旧到新丢弃（丢到
@@ -416,7 +416,7 @@ public:
     static std::unique_ptr<Store> rebuild(std::span<const LongTermEntry> candidates,
                                           std::span<const std::pair<ContentId, Review>> overlays);
 
-    // ── R10 册落盘（docs/18 §5.7：启动加速，不是第二真相源）────────
+    // ── R10 册落盘（docs/04-engineering.md：启动加速，不是第二真相源）────────
     // 导出 = **全册**（含失效条：时间旅行回看要它们）+ 逐条指纹。
     // 指纹跟着走是为了加载时不必重算 SHA-256；正确性由"写读同一编解码
     // + 往返用例逐位校验"保证，而不是靠运行时重算兜底。

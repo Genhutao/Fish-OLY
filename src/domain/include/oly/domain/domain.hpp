@@ -89,7 +89,7 @@ struct Member {
     uint64_t read_seq = 0;                   // 已读游标（02 §4）
 };
 
-// 消息投影条目（E2.1 消息单源，docs/14 §2）：seq/actor/text 的唯一驻留形态。
+// 消息投影条目（E2.1 消息单源，docs/04-engineering.md）：seq/actor/text 的唯一驻留形态。
 // 感知缓冲、快照、REST/WS 外投影全部引用此处（不再各自拷贝）。
 struct Msg {
     uint64_t seq = 0;
@@ -141,14 +141,14 @@ public:
     // 会话 loop 经 atomic shared_ptr 无锁读取。version 随发布递增。
     IdentitySnapshot identity_snapshot(uint64_t version) const;
 
-    // F2（M2-3，docs/14 §2 E3.4）：引导装配完成后冻结身份主表。
+    // 引导装配完成后冻结身份主表直写（docs/01-architecture.md）。
     // 运行时身份/成员/卡片变更一律经身份分片受理，再以原子快照落到会话侧权限
     // （见 F3 的 IdentitySource）。冻结后主表变更返回 domain:frozen 显式错误，
     // 不再静默写入；**会话投影**（messages/head_seq/read_seq）不属主表，不受影响。
     void freeze_identity() noexcept { identity_frozen_ = true; }
     bool identity_frozen() const noexcept { return identity_frozen_; }
 
-    // D0（docs/22）：分片写通路。冻结只禁止**绕过分片**的直写；
+    // D0（docs/03-decisions.md）：分片写通路。冻结只禁止**绕过分片**的直写；
     // 经分片的变更是运行期唯一合法写入口，不受 frozen 影响。
     // 语义校验（重复/不存在/成员数）与直写完全一致——只是少了"引导期"门禁。
     // 调用方只有 identity::Shard；不得在 API/会话 loop 直接调用。

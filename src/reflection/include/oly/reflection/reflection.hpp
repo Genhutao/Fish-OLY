@@ -1,5 +1,5 @@
 // OLY · reflection —— 反思管线框架（06 §4 背景车道，滞后容忍）+ LLM 批化抽取。
-// 提案映射（docs/14 §3 M2-7 / 提案 §6 M2 行）：
+// 模块定位（docs/02-runtime.md）：
 //   ① Reflection 层：反思任务的统一调度框架——任务分类、批化合并、确定性规则
 //     任务与 LLM 任务分道，宿主不自转线程（调用方在 background 车道闲时驱动，
 //     同 ScheduleHost 的 caller-driven 形态）。

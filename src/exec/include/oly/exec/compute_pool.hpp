@@ -1,4 +1,4 @@
-// OLY · exec —— 计算池（18 §5 Wave 1）：固定 M 线程承接 CPU 密集、无状态工作，
+// OLY · exec —— 计算池：固定 M 线程承接 CPU 密集、无状态工作，
 // 把 reactor（会话 loop / 网关 loop）从"边跑 I/O 边做重计算"里解放出来。
 //
 // 纪律（对齐参考项目 compute_pool）：
@@ -103,7 +103,7 @@ boost::asio::awaitable<std::invoke_result_t<F>> await_compute(ComputePool& pool,
     const bool accepted = pool.try_submit([ch, job]() mutable {
         if (!job->has_value()) return;
         // ⚠️ asio `experimental::channel` **不是线程安全的**：所有改内部状态的操作
-        // （登记接收者 / 投递值）必须序列化在同一 executor 上。此前 worker 线程直接
+        // （登记接收者 / 投递值）必须序列化在同一 executor 上。worker 线程直接
         // `try_send`，与调用方 loop 上 `async_receive` 的登记形成竞态 —— 实测结果不是
         // 报错而是**丢唤醒**：协程永远等不到结果，`io_context::run()` 不返回（[compute]
         // 标签下约半数运行挂起）。故：计算在 worker 上做，**发送 post 回 channel 的

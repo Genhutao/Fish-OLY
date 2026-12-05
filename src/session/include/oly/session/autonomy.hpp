@@ -34,7 +34,7 @@ struct TickContext {
     std::span<const domain::Msg> window;        // 最近窗口（供 Recent/novelty）
     std::span<const domain::Msg> new_messages;  // 上一拍以来的尾部（供 mention/topic/urgency）
 
-    // P08（M2-4 记忆目标态）：模型可见即已记录。
+    // 模型可见即已记录。
     // 驱动在调用模型之前，把"即将交给模型的提示板"以 shadow 事实落盘——模型调用
     // 失败、崩溃或被取消时，仍能回答"模型当时看到了什么"（审计/复现/回归归因）。
     // 空 = 未接线（测试座/自管形态）：驱动跳过记录，行为不变。
@@ -53,7 +53,7 @@ struct TickOutcome {
     uint32_t tokens_in = 0;
     uint32_t tokens_out = 0;
     ContentId config_id{};        // 生效配置 ContentId（08 §1：行为精确归因到参数值）
-    // P19 五态观测（docs/14 §3 M2-5）：网关失败分桶 + 精确二级类型 + 换号次数。
+    // 五态观测：网关失败分桶 + 精确二级类型 + 换号次数。
     // 成功也记（class=Success, type="ok"）——"五态之和 = 完成数"在 explain 侧可对账。
     gateway::ErrorClass error_class = gateway::ErrorClass::Success;
     std::string error_type;
@@ -78,13 +78,13 @@ public:
         co_return on_tick(ctx);
     }
 
-    // P2：驱动态的导出/回灌（随快照物化，见 docs/18 §5.3）。
+    // P2：驱动态的导出/回灌（随快照物化，见 docs/04-engineering.md）。
     // 默认 false = 本驱动无驱动态（脚本座/测试座）——快照不为它写条目，
     // 恢复时也不会给它编一个"满血"状态。
     virtual bool export_scoring(ScoringState& /*out*/) const { return false; }
     virtual void import_scoring(const ScoringState& /*in*/) {}
 
-    // P34（M2-4）：回滚后重建——投影按有效时间线回退时，驱动态必须一起回退，
+    // 回滚后重建——投影按有效时间线回退时，驱动态必须一起回退，
     // 否则"按同一 manifest 重建"不成立：残留的 trace/manifest 会把已撤回的决策
     // 继续当作当前归因供 explain，EMA/精力也会让后续拍与首次经过时不同。
     // 无状态驱动（ScriptedDriver 由 tick 推导）默认无操作。

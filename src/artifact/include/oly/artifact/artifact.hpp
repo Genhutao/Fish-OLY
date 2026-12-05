@@ -1,4 +1,4 @@
-// OLY · artifact —— 版本化制品与热重载协议（P22，docs/14 §3 M2-6）。
+// OLY · artifact —— 版本化制品与热重载协议（docs/01-architecture.md）。
 //
 // 真正的问题不是"能不能换代码"，而是两个：
 //   ① 替换后**旧事件还能不能用旧代码重放**？→ 制品内容寻址 + artifact_set_hash

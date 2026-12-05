@@ -165,7 +165,7 @@ int main(const int argc, char** argv) {
     const uint16_t port = argc > 1 ? static_cast<uint16_t>(std::atoi(argv[1])) : 8080;
     const std::filesystem::path root_dir = argc > 2 ? argv[2] : "data";
 
-    // 观测面（E1）：级别随环境装载（M2-0 形态；热调随 M2-1 P03）
+    // 观测面：日志级别随环境装载
     // 日志队列与限速窗（L4 剩余项）：默认值与 log.cpp 常量一致，部署期可调。
     // 队列满时丢**最旧**日志（有界内存优先），所以洪峰前调大才是正确用法。
     log::init(level_from_env(), std::getenv("OLY_LOG_FILE"),
@@ -178,7 +178,7 @@ int main(const int argc, char** argv) {
     cfg.snapshot_root = root_dir / "snap";
     // R19 平台配置 Owner：引导 root（无世界级授权面前的显式持有者）
     cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
-    // 部署期定容（docs/16 L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
+    // 部署期定容（docs/04-engineering.md L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
@@ -191,7 +191,7 @@ int main(const int argc, char** argv) {
     // L4 剩余项：单组批数上界（原编译期常量 64）。与 capacity 解耦——capacity 是
     // 背压面（在途批上界），group_max 是批面（一次搬多少 / 一次 fsync 摊多少）。
     cfg.writer_group_max = size_from_env("OLY_WRITER_GROUP_MAX", 64, 1, 8192);
-    // 网关上限（R3）：部署期定容。此前恒传 Caps{} 默认值，部署侧无法调。
+    // 网关上限：部署期定容，可按 CPU 与负载调整。
     // 真正"运行期热调"需要运营下发通道 → 走 apply_compiled（R4）。
     cfg.gw_max_inflight = size_from_env("OLY_GW_MAX_INFLIGHT", 256, 1, 1u << 20);
     cfg.gw_max_switch = static_cast<uint32_t>(size_from_env("OLY_GW_MAX_SWITCH", 2, 0, 64));
@@ -213,7 +213,7 @@ int main(const int argc, char** argv) {
     cfg.snapshot_keep = size_from_env("OLY_SNAPSHOT_KEEP", 3, 1, 64);
     // 记忆册条目上界（0 = 不限）：超出时丢最旧的失效条
     cfg.memory_max_entries = size_from_env("OLY_MEMORY_MAX_ENTRIES", 200000, 0, 10000000);
-    // C1 配额（全 0 = 关闭，默认关：既有部署行为不变）。此前配额模块**从未被实例化**
+    // 配额（全 0 = 关闭，默认关）：配额模块必须显式实例化，否则准入与网关读不到水位，
     // ——网关/准入都有代码路径，但生产永远拿到 nullptr，等于配额面不存在。
     // 主体维 = volume（每主体窗口预算），世界维 = world（全局预算，第二维度），
     // burst = 突发桶（防瞬时挤兑）。网关是唯一写侧（预留-结算），Server 只读水位。
@@ -273,9 +273,9 @@ int main(const int argc, char** argv) {
         std::fprintf(stderr, "skills loaded: %zu\n", cfg.skills.size());
     }
 
-    // CPU offload 池（Wave 1）：召回等纯计算在会话 loop 之外执行；池满由调用方
+    // CPU offload 池：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
-    // 此前该池只有测试在用，生产零实例——等于"offload 能力建好了但没人插电"。
+    // 生产必须注入该池，否则 offload 能力不生效。
     const auto compute_threads = size_from_env("OLY_COMPUTE_THREADS", 2, 1, 64);
     auto compute = exec::ComputePool::create(
         exec::ComputePool::Options{compute_threads, 1024});
@@ -409,7 +409,7 @@ int main(const int argc, char** argv) {
     s.allow(sid, root_pid);
     s.auth().register_token("dev-root", root_pid);
 
-    // 自治装配（06 §1）：这是 attach_autonomy 的**生产入口**——此前全库只有测试调用，
+    // 自治装配（02-runtime.md §06）：这是 attach_autonomy 的生产入口——
     // 决策链在生产里等于不存在（会话只落用户消息，角色从不发言）。
     // 网关分片与 executor 必须同源：按会话 key 选 gateway，再配同一 loop 的 executor；
     // 否则 provider 跑在别的 loop 上，"绑定"只是把执行器换了个地址。

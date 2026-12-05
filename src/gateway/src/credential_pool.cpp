@@ -253,7 +253,7 @@ CredentialState CredentialPool::state(const std::size_t idx) const noexcept {
 }
 
 uint64_t CredentialPool::cooldown_for(const ErrorClass cls) noexcept {
-    // 分半衰期（提案 §7 深化条）：限流/配额冷却长（桶恢复慢），上游 5xx 短（抖动），
+    // 分半衰期：限流/配额冷却长（桶恢复慢），上游 5xx 短（抖动），
     // 鉴权最长（等人工续期，但保留半衰以免永久拉黑）。
     switch (cls) {
         case ErrorClass::Rate: return 60'000;

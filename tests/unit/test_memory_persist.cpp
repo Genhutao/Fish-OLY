@@ -1,4 +1,4 @@
-// 单元：记忆册落盘（docs/18 §5.7 R10）——往返逐位一致 / 覆盖判定 / 坏文件退回。
+// 单元：记忆册落盘（docs/04-engineering.md R10）——往返逐位一致 / 覆盖判定 / 坏文件退回。
 #include <oly/core/id.hpp>
 #include <oly/memory/memory.hpp>
 #include <oly/memory/memory_persist.hpp>

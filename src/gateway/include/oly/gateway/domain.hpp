@@ -32,7 +32,7 @@ public:
         auto pool = exec::LoopPool::create(deps.loop_count);
         if (!pool) return unexpected(pool.error());
         // 每 loop 一个 Gateway 实例（07 §1：领域状态绑分片，单写者域）。
-        // 此前只建一个实例、快照只投 loop0——loop_count 调大也是假的水平扩展。
+        // 必须按 loop 数建实例并各自发布快照，否则多 loop 只是假的水平扩展。
         std::vector<std::unique_ptr<Gateway>> gws;
         gws.reserve(deps.loop_count);
         for (std::size_t i = 0; i < deps.loop_count; ++i) {
@@ -54,7 +54,7 @@ public:
         return gateway_at(static_cast<std::size_t>(key));
     }
 
-    // P11（M2-3）：编译快照按**每个网关 loop** 发布（07 §1 单写者域纪律）——
+    // 编译快照按每个网关 loop 发布（单写者域纪律）——
     // 调用方线程只投递，不触碰网关状态机；快照不可变，读侧任意时刻一致。
     // 多实例时必须广播到全部 loop，否则非 0 号分片继续用旧配置。
     void publish_compiled(std::shared_ptr<const CompiledConfig> cfg) {

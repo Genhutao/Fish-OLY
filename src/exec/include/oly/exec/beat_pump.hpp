@@ -1,7 +1,7 @@
 // OLY · exec —— 拍泵协程（01 §2 / §6）：loop 上的周期心跳。
 // 每拍到期回调宿主处理器（轮式调度摘槽 + 队列排空都在处理器内）。
 // 监管者纪律（01 §6）：回调异常吞掉并继续（同步旁路 ERROR 记录——黑盒观测，
-// docs/14 E1.3）；取消/停止即退出。
+// docs/04-engineering.md E1.3）；取消/停止即退出。
 #pragma once
 
 #include <oly/log/log.hpp>

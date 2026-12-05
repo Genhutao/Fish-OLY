@@ -1,4 +1,4 @@
-// P05 压缩事务锁与 surface replace（docs/14 §3 M2-4 / 提案 §4.2 P05）。
+// P05 压缩事务锁与 surface replace（docs/04-engineering.md M2-4 / 提案 §4.2 P05）。
 //   事务：start（上锁）→ 摘要 message.appended（durable）→ summary{shadowed_seqs} → end（解锁）。
 //   有效视图 effective_view = fold(append / replace)：原文离场、摘要留下，日志全量留存。
 //   三条验收：

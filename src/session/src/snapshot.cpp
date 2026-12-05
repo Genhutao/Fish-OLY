@@ -18,7 +18,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'N', 'A', 'P', '1'};
 constexpr uint16_t kFormatVer = 4;
-constexpr uint16_t kMinReadableVer = 1;   // P20 兼容窗下沿（v1 经 upcaster 读入）
+constexpr uint16_t kMinReadableVer = 1;   // 兼容窗下沿（v1 经 upcaster 读入）
 // magic(8) + ver(2) + body_len(4) + hash(32)
 constexpr std::size_t kFrameHeader = 8 + 2 + 4 + 32;
 
@@ -73,8 +73,8 @@ std::vector<std::byte> encode_body(const SnapshotData& s) {
     return std::move(e).take();
 }
 
-// 相邻 upcaster（P20）：v1 投影 (seq,text) → v2 (seq,actor,text)。
-// v1 无 actor（M0 简化）；置 nil——recover 侧 nil-actor 消息不回感知窗口，
+// 相邻 upcaster：v1 投影 (seq,text) → v2 (seq,actor,text)。
+// v1 无 actor；置 nil——recover 侧 nil-actor 消息不回感知窗口，
 // 投影/REST 读端不受影响（快照仅加速恢复，事实链本就携带 actor）。
 domain::Msg upcast_v1_message(const uint64_t seq, std::string text) {
     return domain::Msg{seq, domain::PrincipalId{}, std::move(text)};
@@ -174,7 +174,7 @@ Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::
     std::vector<std::filesystem::path> files;
     std::error_code ec;
     // 目录不存在 = 从未拍过快照 = 正常「无快照」，走全量重放。
-    // 此前 directory_iterator 对缺失目录置 ec，随后被当成 IO 错误返回，
+    // 缺失目录不是 IO 错误，directory_iterator 的 ec 必须先判目录存在，
     // 导致任何尚未拍快照的会话都无法重启恢复（R9 回归取证）。
     if (std::filesystem::exists(dir, ec)) {
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -207,7 +207,7 @@ Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::
         if (std::fread(body.data(), 1, body.size(), f.get()) != body.size()) continue;
         if (sha256(body).bytes != hash_bytes) continue;   // 内容哈希锚不符 → 试更旧
 
-        // R5 淘汰窗口可观测点：命中旧版即说明部署目录里还有旧格式。
+        // 淘汰窗口可观测点：命中旧版即说明部署目录里还有旧格式。
         // 这条 WARN 不是"出了问题"，而是淘汰判据的取证渠道：
         // 连续一个发布周期为零 → 可以提高 kMinReadableVer 并删掉对应分支。
         if (ver < kFormatVer) {

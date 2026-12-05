@@ -1,4 +1,4 @@
-// 对外投影协议（docs/10 §6）的可证伪钉子。
+// 对外投影协议（docs/02-runtime.md）的可证伪钉子。
 //
 // 缺陷背景：`message.recalled` 在会话层产生、在 replay 层记录，但 API 的
 // `stream_visible` 漏了它——"写了、重放了、客户端永远收不到"。这类跨层
@@ -30,7 +30,7 @@ events::EventEnvelope make(const std::string& type) {
 TEST_CASE("WS 投影：撤回事件可见且帧带 target_seq", "[unit][api][projection]") {
     namespace bj = boost::json;
 
-    // docs/10 §6 列明的叙事面四类都必须下发。
+    // docs/02-runtime.md 列明的叙事面四类都必须下发。
     for (const char* t : {"session.created", "message.appended", "director.injected",
                           "message.recalled"}) {
         REQUIRE(api::stream_visible(make(t)));

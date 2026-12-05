@@ -1,4 +1,4 @@
-// P24 Gate A / Gate B 双层门禁（docs/14 §3 M2-4）。
+// P24 Gate A / Gate B 双层门禁（docs/04-engineering.md M2-4）。
 //   Gate A（本文件）= 确定性重放闸：同一输入两次独立运行（不同目录、不同 Store 实例），
 //     事件流必须逐字节一致（seq / type / command / payload / 链哈希），且折叠出的
 //     投影（消息序列 + 拍计数）逐项相同。任何浮点累加序、容器遍历序、时间戳泄漏

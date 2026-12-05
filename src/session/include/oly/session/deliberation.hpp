@@ -41,7 +41,7 @@ struct DeliberationConfig {
     AttentionWeights weights{};
     ScoreConfig score{};
     uint32_t context_tokens = 4096;    // 提示板预算基准（模型上下文 × 预留系数在板内处理）
-    // R7：提示板槽位预算（配置面覆盖点）。此前 assemble_board 调用**没传 budgets**，
+    // 提示板槽位预算（配置面覆盖点）。assemble_board 必须传入 budgets，
     // 于是 config::Values::budgets 对行为零影响，而 content_id 仍声称"同 id 同行为"
     // ——这是"配了不生效"的典型：配置面承诺与实际钳制分叉。
     // 地板（Identity/Output）与上限（kSlotMax）由 assemble_board 内的 clamp_budgets
@@ -118,7 +118,7 @@ public:
     // P12 取消：pause/断连 → 取消信号打断在途网关等待；返回 decision.attempt{cancelled}
     void cancel_inflight() override;
 
-    // P2：驱动态随快照物化（docs/18 §5.3）。这四个数影响成本项、硬闸、τ 校准，
+    // P2：驱动态随快照物化（docs/04-engineering.md）。这四个数影响成本项、硬闸、τ 校准，
     // 且 energy 会写进提示板 state 槽——跨重启丢它们等于产出不同的 prompt。
     bool export_scoring(ScoringState& out) const override {
         out = ScoringState{energy_, streak_, cooldown_, activity_ema_};
@@ -135,7 +135,7 @@ public:
     // 就绪性（目录 complete + 声明非空）在每拍裁决时现查——目录刷新发生在拍间。
     void attach_tool_host(ToolHost* host) { tool_host_ = host; }
 
-    // Wave 1：CPU offload 池（非拥有；空 = 召回在会话 loop 内联执行）。
+    // CPU offload 池（非拥有；空 = 召回在会话 loop 内联执行）。
     // 只用于**纯计算**（召回是只读不可变 View + 值语义入参）；装配/状态推进
     // 仍在本 loop——单写者域不被破坏。
     void attach_compute_pool(exec::ComputePool* pool) noexcept { compute_ = pool; }
@@ -182,7 +182,7 @@ private:
                 const std::optional<gateway::Completion>& rep, TickOutcome& oc, const Features& f,
                 std::vector<uint64_t> cited_seqs, bool gateway_engaged);
 
-    // P08（M2-4）：模型可见即已记录——把即将提交给网关的提示板以 shadow 事实落盘。
+    // 模型可见即已记录——把即将提交给网关的提示板以 shadow 事实落盘。
     // 载荷 = tick + 提示板字节摘要 + manifest（used/truncated/total/budget）：
     // 同一 seq 重放必须得到同一摘要（"板字节一致"的可证伪形态）。
     // ctx.record_shadow 为空（测试座/未托管）时静默跳过——行为不变。
@@ -210,7 +210,7 @@ private:
     BoardManifest last_manifest_{};
     std::optional<DecisionTrace> last_trace_;
     ToolHost* tool_host_ = nullptr;   // P15/P17：工具宿主（空 = 不启用闸）
-    exec::ComputePool* compute_ = nullptr;   // Wave 1：CPU offload（空 = 内联召回）
+    exec::ComputePool* compute_ = nullptr;   // CPU offload（空 = 内联召回）
 };
 
 }   // namespace oly::session

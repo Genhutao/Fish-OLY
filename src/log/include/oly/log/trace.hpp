@@ -1,4 +1,4 @@
-// OLY · log::trace —— 带界追踪骨架（P19，docs/14 §2 E5 裁决形态）。
+// OLY · log::trace —— 带界追踪骨架（P19，docs/04-engineering.md E5 裁决形态）。
 //   栈式 Span：阶段（step）与属性（attr）容量固定，超界置 truncated 并计数——
 //   不扩张、不退化为无界；finish() 输出单行 DEBUG key=value（tick/sid 等维度
 //   由调用方以 attr 携带）。不引第三方 tracing 框架；M3 视需要换型。

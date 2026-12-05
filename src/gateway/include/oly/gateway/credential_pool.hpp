@@ -1,5 +1,5 @@
 // OLY · gateway —— 凭据池与重试决策矩阵（P09）+ 五态错误观测（P19）
-//   docs/14 §3 M2-5；提案 §4.3 P09 / §4.3 P19。
+//   实现细节见 docs/02-runtime.md。
 //
 // 为什么需要池：熔断是 (tier, provider) 的状态机，但运营现实是多凭据、不同冷却、
 //   亲和不串味、失败要换号而不是把整个 provider 拉黑。池把"选号"从状态机里拆出来。
@@ -14,7 +14,7 @@
 // RCU：候选表整册重制 → 原子换手（std::atomic<shared_ptr<const ...>>），
 //   读侧无锁；换表期间在途请求持有的下标仍指旧表——调用方须在换表后重新 acquire。
 //
-// 裁剪：不做跨号续写同一条回复（提案 §4.3 裁剪条款）。换号只发生在
+// 不做跨号续写同一条回复。换号只发生在
 //   decision.prepared 之前；已推流（streamed）一律不换号，交给 P12 降级阶梯。
 #pragma once
 
@@ -65,7 +65,7 @@ struct RetryDecision {
 // streamed = 已向客户端推过内容：此时换号等于换一条回复的作者（语义断裂），
 // 一律不换号、不重试——由 P12 发瞬态 partial_error 并按降级阶梯收尾。
 // via_proxy = 网络错误经由全局代理：换号无效（同一出口），仍可换号重试一次
-// 之外没有收益 → 决策为不重试（提案矩阵"network+全局代理→换 key 无效"）。
+// 之外没有收益 → 不重试（network + 全局代理场景下换 key 无效）。
 RetryDecision decide_retry(const ErrorInfo& err, bool streamed, bool via_proxy = false);
 
 // ── 凭据 ───────────────────────────────────────────────────────────────

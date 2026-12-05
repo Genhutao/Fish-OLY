@@ -1,4 +1,4 @@
-// OLY · exec —— writer 车道（E3.1 组提交 + fsync 摊销，docs/14 §2；P25 预算表项
+// OLY · exec —— writer 车道（组提交 + fsync 摊销，docs/04-engineering.md；预算表项
 // store_writer=1）。会话 loop 只把批 move 进有界队列：满即拒（提交方保留批、
 // 拍间重试 = 协作背压，不阻塞 loop、不无界占内存）；writer 线成组 append，
 // 每 store 恰一次 sync 收口（fsync 摊销）；完成后置 slot 并派发 notify
@@ -69,7 +69,7 @@ public:
     struct Options {
         std::size_t capacity = 128;   // 在途批上界（背压面）
         uint32_t coalesce_ms = 2;     // 组提交聚合窗（挂起时长上界构成项）
-        // 单组批数上界（L4 剩余）：原为编译期常量 64。它同时是"持锁搬队列"的
+        // 单组批数上界（可配）。它同时是"持锁搬队列"的
         // 时长上界——一组越大，单次 sync 摊销越好，但搬队列时持 mu_ 越久（提交方
         // 在 try_submit 上等待）。规模大的部署（批多、store 少）可调大换取更少 fsync。
         std::size_t group_max = 64;
@@ -149,7 +149,7 @@ private:
             }
             // 组提交聚合窗：**仅当队列已空**才等待。已有存货说明 burst 正在到来，
             // 立即成组即可；空闲时才等 coalesce_ms 摊薄 fsync——否则每次提交都白
-            // 吃 2ms 延迟地板，低负载交互首当其冲（Wave 2 修正）。
+            // 避免低负载交互被延迟地板拖慢。
             bool backlog = false;
             {
                 std::lock_guard lk(mu_);
@@ -183,7 +183,7 @@ private:
             }
             // 2) 组提交收口：每 store 恰一次 fsync（Durable 语义；Shadow 随后继收口）
             // P6：fsync 失败（磁盘满/IO 错误）必须让该 store 上的批判为失败——
-            // 否则上层以为已持久。此前 (void) 丢弃返回值，崩溃即丢已应答事件。
+            // 否则上层以为已持久；必须检查返回值，崩溃不得丢已应答事件。
             for (auto* s : touched) {
                 const auto r = s->sync();
                 if (r) continue;
@@ -231,7 +231,7 @@ private:
     Stats stats_;
 };
 
-// ── 多车道写池（Wave 2，docs/18 §5）──────────────────────────────────
+// ── 多车道写池（docs/04-engineering.md）────────────────────────────────────────
 // 全局单写线的问题：所有 store 的 fsync 串在同一线程，会话一多就排队。
 // 分片原则：**按 store 恒定路由**——同一 store 恒落同一 lane，故该 store 的事件
 // 顺序与单 lane 逐位一致；跨 store 的 fsync 并行。每 lane 独立有界队列与背压，

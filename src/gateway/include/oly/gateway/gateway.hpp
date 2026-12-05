@@ -37,7 +37,7 @@ enum class RouteKind : uint8_t {
     Remote = 1,    // 客户端自带模型（服务器只转发请求包、收客户端回包）
 };
 
-// ── P07 能力净化（docs/14 §3 M2-4）───────────────────────────────────
+// ── 能力净化 ───────────────────────────────────────────────────────────────────────
 // 能力是三档事实，不是提示词里的祈祷：
 //   Unavailable = 绝不送（fail-closed）；Partial = 可送但按降级形态记账
 //   （工具/JSON 输出需调用方自行校验）；Full = 原样送。
@@ -99,7 +99,7 @@ struct Completion {
     std::string provider;
     uint32_t tokens_in = 0;
     uint32_t tokens_out = 0;
-    // P19 五态（docs/14 §3 M2-5）：错误分桶 + 精确二级类型。
+    // 五态：错误分桶 + 精确二级类型。
     // 成功也记 field（class=Success, type="ok"），让"五态之和 = 完成数"恒成立。
     ErrorClass error_class = ErrorClass::Success;
     std::string error_type;
@@ -180,7 +180,7 @@ struct BreakerConfig {
     uint64_t cooldown_ms = 30000;    // 熔断冷却（半开前静默）
 };
 
-// P11（M2-3）**编译不可变网关快照**：Caps 的不可变编译产物。
+// **编译不可变网关快照**：Caps 的不可变编译产物。
 //   · 按网关 loop 原子发布（apply_compiled），读侧单次加载即得整份一致版本——
 //     不会出现"车道深度已更新、熔断阈值仍旧值"的混搭；
 //   · 派生缓存（N2 可重建）：配置单源仍是 config::Effective（E2.4），

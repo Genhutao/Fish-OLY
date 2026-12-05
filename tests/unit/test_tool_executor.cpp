@@ -1,4 +1,4 @@
-// 工具执行闭环（docs/16 §7 ToolHost 生产 attach / sandbox 强制点）。
+// 工具执行闭环（docs/04-engineering.md ToolHost 生产 attach / sandbox 强制点）。
 // 验收：未注册 → fail-closed；沙箱无后端 → unavailable（绝不裸跑）；
 // Partia l+Reject → 拒绝；Full + 注册 → 结果可回填；确定性（同输入同输出）。
 #include <oly/sandbox/sandbox.hpp>

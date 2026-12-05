@@ -1,4 +1,4 @@
-// A-EX 项 3：拍在飞时**不重入**——tick 协程不堆叠（docs/16 §7 A-EX 项 3）。
+// A-EX 项 3：拍在飞时**不重入**——tick 协程不堆叠（docs/04-engineering.md A-EX 项 3）。
 //
 // 审查原判：「Shard::on_beat 每拍到点就 co_spawn，异步驱动等网关（上界 8s）
 // 而周期只有 100ms → 同一会话堆叠多个在飞 tick 协程，状态机被重入」。

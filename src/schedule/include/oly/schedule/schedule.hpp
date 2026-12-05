@@ -1,4 +1,4 @@
-// OLY · schedule —— 宿主级持久排程（P14，docs/14 §3 M2-6；提案 11 §3 / dsh schedule）。
+// OLY · schedule —— 宿主级持久排程（docs/04-engineering.md）。
 //
 // 问题：11 §3 的 schedule 是**会话投影**（排程表挂在投影上，随回滚/归档走）；
 // 宿主级的定时任务（会话归档、迁移、跨会话剧本）没有归属、回执、追赶语义。

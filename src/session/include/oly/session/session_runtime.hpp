@@ -134,7 +134,7 @@ struct InboxCounts {
 // 自治驱动句柄表：角色 → 驱动（每拍依次询问）
 using AutonomyTable = std::vector<std::pair<domain::PrincipalId, std::unique_ptr<AutonomyDriver>>>;
 
-// 身份只读快照源（F3 修复，docs/14 §1.4）：会话侧持「源」而非「一次性副本」——
+// 身份只读快照源（F3 修复，docs/04-engineering.md）：会话侧持「源」而非「一次性副本」——
 // 每次准入按需读最新版本，identity 分片运行期 publish 对既有会话立即可见。
 // 返回空指针 = 快照未就绪（退回注册表直查）。实现方须线程安全（atomic shared_ptr 读）。
 using IdentitySource = std::function<std::shared_ptr<const domain::IdentitySnapshot>()>;
@@ -159,7 +159,7 @@ public:
         // 提交外送钩子（10 §5 WS 出站）：一批事实 append 成功后回调（loop 线程）。
         // 实现方须自行跨线程转发（有界队列），回调内不做阻塞 IO。
         std::function<void(const std::vector<events::EventEnvelope>&)> on_commit;
-        // P23 完整层：shadow 保留窗（docs/14 §3 M2-4；锚 = durable 前沿）。
+        // shadow 保留窗（锚 = durable 前沿）。
         // 窗口外的 shadow 观测面在读取时剪除（explain 标 shadow_pruned，不编造）。
         uint64_t shadow_span = 4096;
         // P13：step.start/step.end 观测面（shadow 事实）开关。
@@ -177,7 +177,7 @@ public:
         // 超卖，无需 reserve/commit 两段）；树侧 quota:exhausted → 本阶段 denial。
         // actor 由装配方映射到树节点（root/子节点由部署拓扑决定）。
         std::function<Result<void>(domain::PrincipalId actor, std::uint64_t cost)> quota_consume;
-        // P26：canon 在线切换产品开关（**默认关闭**——提案裁剪：产品选择开启）。
+        // canon 在线切换产品开关（默认关闭）。
         // 关闭态 switch 命令直接 denial（cmd.denied / canon:switch-disabled），
         // 事件流零影响；开启后 canon.switched 事实走会话流，重放自动复原。
         bool canon_switch_enabled = false;
@@ -255,7 +255,7 @@ public:
 
     // 处理一批：准入（幂等→权限）→ 应用 → 事实事件经 writer 车道落盘。
     // 返回本批受理的事实数（= 提交数；denial 亦为事实可审计）。
-    // E3.1 语义面（docs/14 §3 验收 ①–⑤）：阻塞形态（completion_io 空）完成回调
+    // E3.1 语义面（docs/04-engineering.md 验收 ①–⑤）：阻塞形态（completion_io 空）完成回调
     // 在本调用内收束（drain 返回即已提交，黄金断言点等价）；异步形态（loop 托管）
     // drain 返回 = 已受理，on_commit 在完成回调回 loop 后触发——"drain ≠ 已提交"。
     Result<uint64_t> drain(std::size_t max_items);
@@ -281,7 +281,7 @@ public:
 
     // R2 周期快照的 loop 侧半边：只捕获投影值副本（O(N) memcpy，无哈希无 IO），
     // 编码/落盘交给 SnapshotWriter 的专用单写者。分片按预算轮转调用本方法，
-    // 使单拍成本与会话数无关（docs/18 §5.7 R2）。
+    // 使单拍成本与会话数无关（docs/04-engineering.md R2）。
     SnapshotData capture_snapshot() const;
     // 自上次拍快照以来是否有新提交（无进展不重复写，避免空转盘）。
     bool snapshot_pending() const noexcept { return committed_seq_ > snapshot_mark_; }
@@ -306,7 +306,7 @@ public:
     // P05：压缩锁是否被持有（>0 = 上次压缩未收尾；正常路径恒 0——压缩是同步事务）
     uint64_t compact_open() const noexcept { return compact_open_; }
 
-    // E3.1 时序后移（docs/14 §3 验收 ②）：完成镜像游标（完成回调推进），非 store 读
+    // E3.1 时序后移（docs/04-engineering.md 验收 ②）：完成镜像游标（完成回调推进），非 store 读
     uint64_t committed_seq() const noexcept { return committed_seq_; }
     std::size_t pending() const noexcept { return queue_.interactive_size() + queue_.background_size(); }
     uint64_t ticks() const noexcept { return ticks_; }
@@ -332,7 +332,7 @@ public:
 private:
     SessionRuntime() = default;
     Result<uint64_t> admit_and_apply(const Command& cmd, exec::LaneQueue<Command>::Lane lane);
-    // P01 准入管线（docs/14 §3 M2-5）：权限判定与应用分别成为独立阶段。
+    // 准入管线：权限判定与应用分别是独立阶段。
     // check_permission：三源合一裁决（拒绝 → reason）；apply_command：唯一产生事实的路径。
     Result<void> check_permission(const Command& cmd, std::string& reason) const;
     Result<uint64_t> apply_command(const Command& cmd);

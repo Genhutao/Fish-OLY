@@ -1,4 +1,4 @@
-// 黄金场景：QuotaTree 接入准入 QuotaLease 阶段（P28 收尾接线，docs/14 §3 M2-5）。
+// 黄金场景：QuotaTree 接入准入 QuotaLease 阶段（P28 收尾接线，docs/04-engineering.md M2-5）。
 //   验收：额度内消息照常入队；超限 → cmd.denied 恰一次（QuotaLease 归因）且
 //   零 message.appended；额度归还（repay/expire）后恢复；未接树 = 旁路（既有
 //   黄金流不变）；管理面动作（导演/时钟）零成本不受配额约束。

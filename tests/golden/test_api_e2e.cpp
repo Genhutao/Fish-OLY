@@ -467,7 +467,7 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
     std::filesystem::remove_all(dir, ec);
 }
 
-// ── F1 回归（docs/14 §1.4 / M2-3）：订阅重放自断连 ────────────────────
+// ── F1 回归（docs/04-engineering.md / M2-3）：订阅重放自断连 ────────────────────
 // 旧形态：重放 kReplayLimit 帧同步灌入 ws_outbound_capacity=256 的出站队列，
 // 无节奏 post → 历史 >255 帧的流，新订阅必然被当慢消费者断开（sync 帧永不到达）。
 // 现形态：重放帧独立水位 + 每 kReplayChunk 帧让出 io 线程，订阅深史不断连。
@@ -592,7 +592,7 @@ TEST_CASE("F1：>255 帧历史流订阅不断连", "[golden][api][f1]") {
     std::filesystem::remove_all(dir, ec);
 }
 
-// ── E3.5 扇出（docs/14 §2）：stream → 连接集二级索引 ────────────────────
+// ── E3.5 扇出（docs/04-engineering.md）：stream → 连接集二级索引 ────────────────────
 // 原实现每条事件广播全部连接（O(全部)）并逐连接加锁；现按 stream 索引只触达
 // 订阅者（O(订阅者)）。本用例锁定语义面：跨流不串扰、退订即失效。
 TEST_CASE("E3.5 扇出：按流索引投递（订阅隔离 + 退订生效）", "[golden][api][fanout]") {

@@ -69,7 +69,7 @@ public:
     struct Deps {
         boost::asio::io_context& io;
         std::size_t channel_capacity = 4096;   // 有界：满即拒（01 §4 背压点）
-        // D0（docs/22 决策）：权威表由 Server 持有，分片只持引用。
+        // D0（docs/03-decisions.md 决策）：权威表由 Server 持有，分片只持引用。
         // 空 = 兼容形态（单测直连）；生产必须注入，否则仍是双源。
         domain::DomainRegistry* authority = nullptr;
         // D1：会话创建在身份分片 apply+publish 之后触发，用于把会话 runtime

@@ -1,4 +1,4 @@
-// 模块状态门禁（docs/16 §7 "9 个未接线模块：接线或标 experimental" 的机器化裁决）。
+// 模块状态门禁（docs/04-engineering.md "9 个未接线模块：接线或标 experimental" 的机器化裁决）。
 //
 // 为什么需要：文档里写"未接线"会过期——有人接了线忘记改文档，或者有人让生产路径
 // 依赖了一个被标 experimental 的模块。两种漂移都只能靠扫描源码发现。
@@ -119,7 +119,7 @@ TEST_CASE("模块状态门禁：现仓与裁决表一致", "[gate][module-status
     const auto bad = audit(root, kModules, std::size(kModules));
     if (!bad.empty()) {
         for (const auto& b : bad) UNSCOPED_INFO(b);
-        FAIL("module status drift (see docs/18 §5.15)");
+        FAIL("module status drift (see docs/04-engineering.md)");
     }
 }
 

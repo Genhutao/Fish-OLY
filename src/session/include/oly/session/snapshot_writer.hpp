@@ -1,4 +1,4 @@
-// OLY · session —— 周期快照写者（R2，docs/18 §5.7）。
+// OLY · session —— 周期快照写者（R2，docs/04-engineering.md）。
 //
 // 为什么需要它：周期快照的**写盘**是 O(N) 编码 + SHA-256 + 文件 IO。若留在会话
 // loop 上，就成了与 M2 的 submit/publish 同类的全链条阻塞点——一个长会话拍快照

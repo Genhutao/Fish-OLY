@@ -1,4 +1,4 @@
-// 工具面生产装配（docs/16 §7 "ToolHost 生产 attach 为 0" 的回归闸）。
+// 工具面生产装配（docs/04-engineering.md "ToolHost 生产 attach 为 0" 的回归闸）。
 // 只断言"装配完成后工具面是活的"——不重复测执行语义（见 test_builtin_tools）。
 // 有人删掉 Server::create 里的注册/声明，这条会红。
 #include <oly/api/server.hpp>

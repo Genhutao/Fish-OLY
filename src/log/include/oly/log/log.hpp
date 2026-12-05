@@ -1,4 +1,4 @@
-// OLY · log —— 进程观测门面（E1 观测轨道，docs/14 §2；01 §1 观测 / 05 §8 归档的运维侧）。
+// OLY · log —— 进程观测门面（E1 观测轨道，docs/04-engineering.md；01 §1 观测 / 05 §8 归档的运维侧）。
 //   结构（E1.1/E1.2）：每模块一个命名 logger（oly.{api,session,...}，宏实参绑定），
 //   共享一个手动构造的 spdlog thread_pool（有界队列 + overrun_oldest：满即覆盖丢老、
 //   永不阻塞调用方）；ERROR/CRITICAL 走同步旁路——自定义 routing sink 按级别分流，
@@ -7,7 +7,7 @@
 //   纪律（E1.4）：热路径=TRACE、生命周期=DEBUG、denial/降级=WARN（带 code）、
 //   不变量违例=ERROR（同步旁路）；高频位点过窗口限速（*_RATE 变体，key 为位点号）；
 //   禁止逐帧/逐事件正文 dump。tick/sid/seq 一律走宏实参逐条携带。
-//   级别运行时装载（M2-0：init/set_level；热调随 M2-1 P03 配置面接入）。
+//   级别运行时装载（init / set_level）。
 //   无 spdlog 时宏退化为空操作（裸构建仍可编译）。
 #pragma once
 

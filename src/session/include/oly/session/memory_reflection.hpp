@@ -1,4 +1,4 @@
-// OLY · session —— 运行期增量反思（docs/18 §5.6 M2）。
+// OLY · session —— 运行期增量反思（docs/04-engineering.md M2）。
 //
 // 设计要点（为什么不能"每 N 拍折一次"）：
 //   记忆是事实流的**确定性派生**，不单独持久化。若按墙钟/拍数触发折叠，
@@ -57,10 +57,10 @@ std::size_t full_windows(std::size_t msg_count, const ReflectionPolicy& policy) 
 
 // ── 确定性 SPO 事实抽取（不调 LLM）────────────────────────────────────
 // 关系路（relation::RelationIndex）只吃 EntryKind::Fact 的 canonical "S|P|O"
-// 条目；此前册里一条 Fact 都没有 → 倒排恒空 → 召回第三路永远不工作。
+// 册里必须有 Fact 条目，否则倒排恒空、召回第三路不工作。
 // 抽取规则刻意保持确定性、可重放：逐条消息做**成员名最长匹配扫描**（中文无
 // 分词依赖），命中即产一条 "A|mentions|B" 事实，溯源钉在该消息 seq。
-// 不做情感极性/ affinity 数值——那是模型推断，不可确定性重放（docs/17 §5）；
+// 不做情感极性/ affinity 数值——那是模型推断，不可确定性重放（docs/05-memory.md）；
 // "谁在什么时候提过谁"本身是可审计的叙事事实，且足以让关系路浮现。
 struct RelationName {
     PrincipalId id{};

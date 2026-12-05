@@ -1,14 +1,14 @@
-// OLY · session —— 快照协议（05 §5 / P20 版本治理，docs/14 §2）：每流一快照文件。
+// OLY · session —— 快照协议（05 §5 / P20 版本治理，docs/04-engineering.md）：每流一快照文件。
 //   文件 = [magic "OLYSNAP1"][u16 ver][u32 body_len][32B sha256(body)][body]
 //     body v1 = {u64 seq}{u64 ticks}{u32 count}{(u64 seq,text)*}
 //     body v2 = {u64 seq}{u64 ticks}{u32 count}{(u64 seq,ulid actor,text)*}
 //   版本治理（P20 M1 形态）：相邻 upcaster 链（v1→v2，actor 未知置 nil——锚前消息
 //   不回感知窗口的 M0 简化随 v2 消除）；写端 = tmp 文件 → rename 原子发布
 //   （"writer→finalized" 两记录；released = 读端 upcaster 兼容窗内退役旧版）。
-//   全量元数据记录（manifest 日志）随 PG 归档层（M2-4+）接入。
+//   全量元数据记录（manifest 日志）由 PG 归档层承载。
 //   落后于 head 永远合法（重放补缺口）；损坏/半写跳过取更旧；全部损坏 → 全量重放兜底。
 //
-//   ── R5 枚举淘汰窗口（docs/16 §2.2 R5）─────────────────────────
+//   ── R5 枚举淘汰窗口（docs/04-engineering.md R5）─────────────────────────
 //   相邻 upcaster 是**必要**的历史兼容冗余（不能合并，不能删一半），但它
 //   **不是永久**的：每一条升级分支都是一份需要长期维护的代码路径。淘汰判据与动作：
 //     ① 判据（可观测）：上报告 `session.snapshot.upcast` WARN （load 命中时打印

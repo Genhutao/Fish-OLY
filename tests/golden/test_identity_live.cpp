@@ -1,4 +1,4 @@
-// F3 黄金（docs/14 §1.4 / M2-3）：identity 快照消费链修复。
+// F3 黄金（docs/04-engineering.md / M2-3）：identity 快照消费链修复。
 // 旧形态：bootstrap 取一次 snapshot() → Shard move → Runtime 再拷，运行期 publish
 // 的新快照永远到不了已运行会话（权限检查只用固定副本）。
 // 现形态：会话侧持「源」，每次准入按需读最新版本；快照内含 SessionAccess

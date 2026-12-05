@@ -1,4 +1,4 @@
-// OLY · tool —— 工具执行面（P15/P17 执行器换型点；docs/16 §7 ToolHost 生产 attach）。
+// OLY · tool —— 工具执行面（P15/P17 执行器换型点；docs/04-engineering.md ToolHost 生产 attach）。
 //
 // 为什么是"纯函数 + 注册表"：工具闸已把可入队调用收窄成可判定集合，执行器只负责
 // 把 (name, args_json) 变成确定性结果文本。IO 型工具（HTTP/文件）不该在会话 loop

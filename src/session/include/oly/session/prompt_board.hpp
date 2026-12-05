@@ -4,7 +4,7 @@
 //   超预算降级顺序 Memory → Recent → Skills；Canon/State 不到万不得已不动。
 // 每槽位实际 token 数入 manifest（可解释性；M1 写入 decision.recorded.board_manifest）。
 // 估算器可换型（M1 接真分词器 / 模型侧计数）。
-// P04（M2-4）：Recent 槽支持轮级装配——按轮取舍、工具调用成对、当前轮恒保留，
+// Recent 槽支持轮级装配——按轮取舍、工具调用成对、当前轮恒保留，
 //   见 SlotInput::rounds 的三不变量。
 #pragma once
 
@@ -57,7 +57,7 @@ struct SlotInput {
     std::vector<std::string> recent;                             // 时间正序，超预算从最旧截
     std::vector<std::pair<uint32_t, std::string>> skills;        // {priority(1 最高), text}
 
-    // ── P04 轮级装配（docs/14 §3 M2-4）────────────────────────────
+    // ── 轮级装配 ────────────────────────────────────────────────────────────────
     // 非空时优先于 recent：Recent 槽按"轮"取舍，而非逐条裁前缀。
     // 三不变量由装配端强制（不依赖调用方自觉）：
     //   ① 地板槽 token 不降：Identity/Output 整块放入，任何预算下 used 恒等输入全量；
@@ -66,7 +66,7 @@ struct SlotInput {
     // 轮序契约：rounds 按时间正序给出（index 单调递增），轮内 items 亦为正序。
     std::vector<RecentRound> rounds;
 
-    // ── P34 pre_turn 注入（docs/14 §3 M2-4）──────────────────────
+    // ── pre_turn 注入 ───────────────────────────────────────────────────────────
     // true = Memory 槽不再驻 system 段，而移入消息流：紧贴最后一条用户消息之前
     // （feat 实测同一句"我叫什么"：置顶 1/8 → 紧贴发言 5/8 → 第二人称 8/8）。
     // 默认 false：既有黄金回放逐字节不变。

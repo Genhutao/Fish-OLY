@@ -1,4 +1,4 @@
-// P17 工具执行闭环（docs/16 §7）：过闸调用 → sandbox 强制点 → 执行 → tool.result 事实回填。
+// P17 工具执行闭环（docs/04-engineering.md）：过闸调用 → sandbox 强制点 → 执行 → tool.result 事实回填。
 // 纪律：失败也事件化（不留孤儿调用）；沙箱无后端 fail-closed 绝不裸跑；结果可归因。
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>

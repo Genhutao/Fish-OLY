@@ -1,4 +1,4 @@
-// 黄金场景：presence.mode 独处 + 个人时间线（P31，docs/14 §3 M2-6）。
+// 黄金场景：presence.mode 独处 + 个人时间线（P31，docs/04-engineering.md M2-6）。
 // 四条验收：成员恒 ≥2 / solo 不在 attention 候选集 / 漂移可重放 / 被 @ 切换入 explain。
 // 24h 无人值守用注入时钟虚拟加速（不 sleep、不真等一天）。
 #include <oly/codec/codec.hpp>

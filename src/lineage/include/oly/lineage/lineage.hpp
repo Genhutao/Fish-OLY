@@ -1,5 +1,5 @@
 // OLY · lineage —— 会话分叉谱系：fork/flatten + 沙盒试演 + 祖先链记忆过滤
-// （M2-7 开放面；docs/03 §4/§5，dsh fork 存父前缀）。
+// 谱系开放面：fork 保存父链前缀（docs/01-architecture.md）。
 //
 // 模型（03 §4）：
 //   fork(S, offset E, canon') → S'：S'.parent = (S, E)；S' 只存自有事件；

@@ -1,4 +1,4 @@
-// OLY · memory —— 记忆册专用单写者（docs/18 §5.6 M2）。
+// OLY · memory —— 记忆册专用单写者（docs/04-engineering.md M2）。
 //
 // 为什么需要它：运行期反思把新对话折进册，若 submit + publish 在会话 loop 内联，
 // publish 是**整册重制**（逐条 SHA-256 + bigram/倒排 + 失效链派生），册越大越慢，

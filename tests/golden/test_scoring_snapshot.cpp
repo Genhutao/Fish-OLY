@@ -1,4 +1,4 @@
-// P2：驱动态跨重启一致（docs/18 §5.3）。
+// P2：驱动态跨重启一致（docs/04-engineering.md）。
 //
 // 驱动态（energy/streak/cooldown/activity_ema）是累加量，事实流里没有"每拍"这一维
 // （纯静默拍不落事实、非 Social 拍不推进能量），所以**无法重算**，只能随快照物化。

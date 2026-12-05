@@ -1,4 +1,4 @@
-// S7 恢复会话装配的高层回归（docs/16 §7 P1 正确性项）。
+// S7 恢复会话装配的高层回归（docs/04-engineering.md P1 正确性项）。
 //
 // recover_session 与 create_session 是两条独立装配路径（shard.cpp:57 与 :89）。
 // 此前修过「恢复会话漏接 writer/post_to_loop」，其后果不是崩溃而是**静默降级**：

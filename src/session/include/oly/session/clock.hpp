@@ -1,4 +1,4 @@
-// OLY · session —— 虚拟时钟（P32 三层解耦，docs/14 §3 M2-6）。
+// OLY · session —— 虚拟时钟（docs/01-architecture.md）。
 //
 // 三层结构（关键：只有第 ② 层是本文件，另两层刻意"不存在新机制"）：
 //   ① 物理层 = loop 的中央 TickWheel（固定 tick_period，01 §2）。**不存在 per-user

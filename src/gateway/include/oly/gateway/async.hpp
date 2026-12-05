@@ -1,4 +1,4 @@
-// OLY · gateway —— E3.2 异步网关通道（docs/14 §2）：submit/pump 的 awaitable
+// OLY · gateway —— E3.2 异步网关通道（docs/04-engineering.md）：submit/pump 的 awaitable
 // 形态 + reply channel。会话 loop 只 co_await，不再同步驱动 provider（B2）；
 // provider 调用发生在绑定的网关 io_context（独立 loop），会话 loop 零阻塞。
 // P12 取消矩阵基础：每次异步操作带 cancellation_slot——取消/断连/pause 可打断
@@ -41,7 +41,7 @@ public:
     // 网关域闭包：在 exec 上串行驱动 Gateway；返回 reply channel 的接收端。
     // 用 shared_ptr 捕获，保证取消后闭包存活到网关执行完毕（不悬挂）。
     //
-    // A-EX：timeout_ms != 0 时启动 deadline timer 竞速。此前调用方注释声称
+    // timeout_ms != 0 时启动 deadline timer 竞速。调用方必须
     // "deadline 兜底等待上界 8s"，但实现里根本没有 timer——网关 loop 若卡住，
     // 会话协程永久挂起。现在显式实现；0 = 不限（保留旧调用方行为）。
     // deadline 用 shared_ptr 定时器 + 普通 handler（**不是**协程 lambda）：
@@ -63,7 +63,7 @@ public:
         boost::asio::post(gw_exec, [ch, op = std::move(op)]() mutable {
             T value = op();
             // ⚠️ asio `experimental::channel` 不是线程安全的：投递值必须发生在
-            // channel 自己的 executor（调用方 loop）上。此前在网关线程直接 try_send，
+            // channel 自己的 executor（调用方 loop）上。在网关线程直接 try_send 会
             // 与调用方的 async_receive 登记竞态 → 偶发丢唤醒（协程永远等不到回复，
             // 表现为"5s 才回"或整例挂起）。计算仍在网关 loop，只有发送回投一次。
             boost::asio::post(ch->get_executor(), [ch, value = std::move(value)]() mutable {
@@ -107,7 +107,7 @@ public:
         co_return std::make_pair(ErrorCode{}, std::move(value));
     }
 
-    // R8 埋点：一次异步往返等多久。此前 `[gateway-async]` 偶发"5s 才返回"只有
+    // 埋点：记录一次异步往返的等待时长，便于定位长尾调用。
     // 体感没有证据——不知道是网关 loop 被占、caller loop 饿死，还是 deadline 没生效。
     // 超过 kSlowTripMs 记一条 WARN（含 timeout 配置与收口原因），把猜测变成可查的日志；
     // 计数器供诊断读面/后续断言使用。埋点只在慢路径写日志，正常路径零额外开销。
@@ -137,9 +137,8 @@ public:
 
     // 一次往返完成「受理 + 驱动」（A-EX 项 1：消除每拍每角色 2× 往返）。
     // 语义等价于 async_submit 后紧跟 async_pump，但只在网关 loop 上走一趟：
-    // 此前每次 drive 都新分配一个 channel、一个协程帧和一份 std::function，
-    // 两趟就是两倍；而"提交后立刻驱动"本来就是同一个原子动作（同步通路
-    // `submit(); pump();` 也是连着写的），拆成两趟没有任何语义收益。
+    // 每次 drive 都要分配 channel、协程帧与 std::function，而"提交后立刻驱动"
+    // 本就是同一个原子动作（同步通路 `submit(); pump();` 亦连写），拆两趟无收益。
     //
     // rejected = 网关不受理（ref==0），此时 result 为空且 ec 为空——调用方按
     // "拒绝"分支处理，不要当成超时。

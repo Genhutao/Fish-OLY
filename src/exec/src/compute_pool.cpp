@@ -1,4 +1,4 @@
-// OLY · exec —— 计算池实现（18 §5 Wave 1）。
+// OLY · exec —— 计算池实现。
 #include "oly/exec/compute_pool.hpp"
 
 #include <algorithm>

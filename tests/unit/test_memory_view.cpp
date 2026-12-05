@@ -1,4 +1,4 @@
-// R1 有效视图（docs/18 §5.9）：失效条目退出召回索引（publish 成本 ∝ 有效数），
+// R1 有效视图（docs/04-engineering.md）：失效条目退出召回索引（publish 成本 ∝ 有效数），
 // 但仍在 entries_ 供时间旅行；早于取代位点的查询走 dormant_ 补扫。
 #include <oly/memory/memory.hpp>
 

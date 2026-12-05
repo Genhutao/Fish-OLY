@@ -1,4 +1,4 @@
-// P28 配额租约再平衡（docs/14 §3 M2-5 / 提案 §4.3 P28）。
+// P28 配额租约再平衡（docs/04-engineering.md M2-5 / 提案 §4.3 P28）。
 // 不变量：granted + leased_out ≤ self_limit（借入只能吃父的未分配池，不透支）。
 // 验收：
 //   ① 授予用尽 → 借入被拒（quota:no_headroom），兄弟的授予上限不受影响；

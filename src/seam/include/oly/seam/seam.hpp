@@ -1,4 +1,4 @@
-// OLY · seam —— 可逆注册与能力 seam（P02，docs/14 §3 M2-6；提案 12 §8 +
+// OLY · seam —— 可逆注册与能力 seam（docs/04-engineering.md；
 // dsh Service/Provider/Consumer + effect() 逆 disposer + Scope.dispose）。
 //
 // 问题：三个扩展点（工具 / 钩子 / LLM 适配）没有注册生命周期——卸载、热更时
@@ -17,10 +17,10 @@
 //   · 跨 loop 撤销：非 owner 线程析构时，撤销链打包成 move-only 任务投递回
 //     原 loop 执行（绝不跨 loop 摸共享状态）。
 //   · install() 事务：插件级批量注册，任一失败整体回滚——失败插件不影响兄弟。
-//   · 分发三通道（提案 12 §8）：observe（观察，只通知）/ waterfall（可改写、
+//   · 分发三通道：observe（观察，只通知）/ waterfall（可改写、
 //     可短路策略）/ serial（导演停止点，stop 即停链）。
 //
-// 裁剪（提案原文）：不采纳的是"无版本、无 drain 的任意代码替换"，不是热重载
+// 不采纳的是"无版本、无 drain 的任意代码替换"，不是热重载
 // 本身。进程内代码更新只允许经 P22 制品热重载发布；本 seam 只管注册表条目
 // 的生命周期，不管代码装载。
 #pragma once

@@ -1,7 +1,7 @@
 // OLY · gateway —— OpenAI 兼容 HTTP 供应商（异步 begin/take 形态）。
 //
 // 为什么必须异步：网关 pump 在网关 loop 上执行，同步 `complete()` 会把整个分片的
-// 会话停在一个 HTTP 往返上（docs/18 §8 硬规则：reactor 零阻塞）。本适配器
+// 会话停在一个 HTTP 往返上（docs/04-engineering.md 硬规则：reactor 零阻塞）。本适配器
 // `begin()` 只登记 + 启动 IO 即返回，结果由自有 IO 线程写入结果槽，`take()` 非阻塞取。
 //
 // 传输：**仅明文 HTTP**。本部署形态把 TLS 终结交给本机 sidecar（nginx/envoy 反代到

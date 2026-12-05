@@ -1,4 +1,4 @@
-// E3.2 异步网关通道（docs/14 §2）：submit/pump awaitable + reply channel，
+// E3.2 异步网关通道（docs/04-engineering.md）：submit/pump awaitable + reply channel，
 // 调用方在独立 loop co_await、网关调用发生在网关 loop（会话 loop 零阻塞）；
 // P12 取消基础：取消信号打断队列等待，不伪造完成（operation_aborted）。
 //

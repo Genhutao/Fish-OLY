@@ -1,4 +1,4 @@
-// P27 只读工具结果缓存与 provenance（docs/14 §3 M2-5 / 提案 §4.3 P27）。
+// P27 只读工具结果缓存与 provenance（docs/04-engineering.md M2-5 / 提案 §4.3 P27）。
 //   ① 只有 pure_readonly 的工具可缓存（写类永不缓存）；
 //   ② Key 含 canon/card_version/工具版本 → 任一失效事件后必然不命中；
 //   ③ 受控开关：关闭时零命中、零落库（但计数照走，开关效果可观测）；

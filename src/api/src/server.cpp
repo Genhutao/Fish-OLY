@@ -270,8 +270,8 @@ struct CmdStatus {
 // ── 事件 → 外投影唯一函数（E2.2，修 D3 双重漂移）──────────────────────
 // 订阅可见策略唯一声明处：publish 与 WS 重放共用同一张表（原 publish 全发、
 // 重放只发两类 = 漂移）。可见集 = 叙事面：created / appended / injected / recalled。
-// docs/10 §6 契约：message.recalled 必须以对外帧下发，客户端据此隐藏原消息、
-// 审计留痕。此前漏在此表 = 撤回事件写了、重放记了、客户端永远不知道。
+// docs/02-runtime.md 契约：message.recalled 必须以对外帧下发，客户端据此隐藏原消息、
+// 撤回标记进入同一派生层，保证 REST 与 WS 读面一致。
 bool stream_visible(const events::EventEnvelope& e) {
     return e.type == "session.created" || e.type == "message.appended" ||
            e.type == "director.injected" || e.type == "message.recalled";
@@ -324,7 +324,7 @@ struct Server::Impl {
     session::Host* host() noexcept { return owner->host_.has_value() ? &*owner->host_ : nullptr; }
     const ServerConfig& cfg() const noexcept { return owner->cfg_; }
 
-    // E3.4/E3.5 扇出（docs/14 §2）：stream → 连接集二级索引——publish/signal 只触达
+    // E3.4/E3.5 扇出（docs/04-engineering.md）：stream → 连接集二级索引——publish/signal 只触达
     // 订阅者（O(订阅者)），不再每次事件广播全连接（原 O(全部连接) + 逐连接加锁）。
     // 值用 weak_ptr：连接生命周期由 run_ws 协程帧持有，此处只做索引不做保活。
     // RCU（与 auth/replay_stores 同模式）：publish/signal 的 fan_targets 在每事件热路径，
@@ -428,7 +428,7 @@ struct Server::Impl {
     // 故派生层读写统一由本锁保护（不跨 await、不持锁做磁盘 IO）。
     mutable std::mutex tail_mu_;
     std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
-    // 撤回标记（docs/22 决策）：与 msg_tail_ 同一派生层，由提交事件流增量维护 +
+    // 撤回标记（docs/03-decisions.md 决策）：与 msg_tail_ 同一派生层，由提交事件流增量维护 +
     // 首读从日志重建。REST 消息对象带 recalled=true，客户端据此隐藏；原文仍在
     // 段存储中，审计可查（永远不物理删除）。api 线独占，无锁。
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> recalled_by_session_;
@@ -441,7 +441,7 @@ struct Server::Impl {
     // 会创建 key，此后 REST 只读 tail → 历史消息静默消失。首次读时从日志重建
     // 一次（与增量部分按 seq 合并去重），之后继续靠 on_commit 增量维护。
     std::unordered_set<uint64_t> tail_rebuilt_;
-    // P5：replay 此前每次都 SegmentStore::open——扫目录 + 全链解码校验 + 建索引，
+    // replay 结果按 (stream, 范围) 缓存，避免重复扫目录与全链解码校验，
     // 一次 GET/messages 兜底/WS subscribe 就是 O(历史长度) 的同步读盘（在 api io 线程）。
     // 缓存只读 store 实例：read_range 是 const 且每次读自开独立 FILE*（无共享可变状态），
     // 可跨线程共享。缓存实例的 index_ 滞后于写端新批次 → read_range 走冷路径全链读，
@@ -465,7 +465,7 @@ struct Server::Impl {
         if (!stream_visible(e)) return;
 
         // E3.5：按 stream 二级索引扇出——只触达该流订阅者（O(订阅者)）
-        // P3：先取目标，零订阅者直接返回——此前无条件先做 event_to_json +
+        // 先取目标，零订阅者直接返回，避免无谓的 event_to_json +
         // bj::serialize（会话 loop 线程上的分配 + 与 io 线程争用），
         // 而绝大多数事件没有订阅者，属纯浪费。有目标才序列化一次共享 frame。
         const auto key = stream_key(e.stream.id);
@@ -523,7 +523,7 @@ struct Server::Impl {
             if (e.seq + 1 > c) c = e.seq + 1;
         }
 
-        // 消息尾窗镜像（E2.2 派生缓存）+ 撤回标记（docs/22 决策）。
+        // 消息尾窗镜像（E2.2 派生缓存）+ 撤回标记（docs/03-decisions.md 决策）。
         // 两者同源于提交事件流：appended 建尾窗、recalled 记 target_seq；
         // REST 带 recalled=true，WS 已下发 target_seq，两条读路一致。
         if (e.type == "message.appended" || e.type == "message.recalled") {
@@ -710,7 +710,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     }
 
     // GET /v1/tools —— 模型可见的工具声明（P15/P17 运维读面）。
-    // 为什么需要：工具面是否真的启用，此前只能靠日志或读代码判断；装配错了
+    // 工具面启用状态由读面暴露；装配错了
     // （声明为空、目录不完整）外部看不出来。这里把"模型能拿到什么"直接暴露。
     if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "tools") {
         bj::object out;
@@ -1333,7 +1333,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 row["observed_seq"] = e.observed_seq;
                 row["reviewed"] = view->reviewed_at(i);
                 // R21 读面三态：运营必须能看见"删了/并了"的效果，否则审阅闭环
-                // 只有能力、没有可运维性（此前面板看不见 deleted/merged）。
+                // 展示审阅后的真实状态（deleted / merged）。
                 switch (view->state_at(i)) {
                     case memory::OverlayState::Deleted: row["state"] = "deleted"; break;
                     case memory::OverlayState::Merged: row["state"] = "merged"; break;
@@ -1649,7 +1649,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         }
 
         // GET /v1/sessions/{id}（会话元数据）
-        // R1：此前从段存储 replay 创世事件取 canon/members、从末条取 head_seq——
+        // 会话元数据直接读权威注册表，O(1) 且反映 canon 切换后的当前态；
         // open() 的 scan_existing 全链解码一遍 + read_range 再解码一遍，一次读
         // 两次全链 O(历史长度)。registry.Session 是领域状态唯一持有者：
         // canon/members/head_seq 均实时维护（emit_fact 里 head_seq++），直接 O(1) 读。
@@ -1707,7 +1707,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return json_res(202, std::move(out));
         }
 
-        // POST /v1/sessions/{id}/director —— 导演命令统一入口（docs/22 决策）。
+        // POST /v1/sessions/{id}/director —— 导演命令统一入口（docs/03-decisions.md 决策）。
         // 权限不在 API 线程裁决：命令 post 到会话 loop 后，SessionRuntime 的
         // `judge()` 按 CmdAction 走 DirectorControl/RecallMessage/Rollback 等动作，
         // 拒绝落成 cmd.denied 事实（可审计）。API 只做 schema 校验与幂等登记。
@@ -2130,7 +2130,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     auto ipool = exec::LoopPool::create(1);
     if (!ipool) return unexpected(ipool.error());
     s->identity_pool_ = std::make_unique<exec::LoopPool>(std::move(ipool.value()));
-    // Wave 2：按 store 分片的写池。容量/聚合窗沿用 P1 参数化配置；
+    // 按 store 分片的写池，容量与聚合窗由部署配置注入；
     // lanes 由 WriterPool::Options 定容（0 = 2）——同一 store 恒定路由，
     // 单 store 事件序不变，跨 store fsync 并行。
     exec::WriterPool::Options wopt;
@@ -2164,7 +2164,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     }
     s->platform_owner_ = cfg.platform_owner;
     // 工具面默认装配（P15/P17）：内置确定性工具注册 + 向 ToolHost 声明。
-    // 此前三者（registry/executor/host）在生产**全为零实例**，模型拿到的声明集为空，
+    // 三者（registry/executor/host）必须在生产装配，否则模型拿到的声明集为空，
     // 工具能力在部署形态下等于不存在。现在至少 text.echo / world.clock / tool.list
     // 可用——更重要的是把"清单 → 声明 → 闸 → 执行 → 事实回填"这条链在装配期接通。
     for (auto& decl : tool::register_builtin_tools(s->tool_registry_)) {
@@ -2311,7 +2311,7 @@ Result<uint16_t> Server::start() {
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->port = impl_->acceptor->local_endpoint().port();
 
-    // F2（M2-3）：引导装配完成 → 冻结身份主表。此后运行时身份/成员/卡片变更一律
+    // 引导装配完成 → 冻结身份主表直写。此后运行时身份/成员/卡片变更一律
     // 经身份分片受理并以原子快照落到会话侧权限（F3），主表静默直写路径关闭。
     registry_.freeze_identity();
 

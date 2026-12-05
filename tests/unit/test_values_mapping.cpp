@@ -1,4 +1,4 @@
-// 单元：08 §1 配置面 → 行为面映射（docs/16 §2.2 R4）
+// 单元：08 §1 配置面 → 行为面映射（docs/04-engineering.md R4）
 //
 // 为什么值得一条用例：Values 的承诺是「同 content_id 同行为」。若某字段没有在
 // apply_effective_values 里接线，改它只会改 content_id、行为不变——归因变成假话，

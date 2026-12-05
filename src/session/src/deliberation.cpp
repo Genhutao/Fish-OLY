@@ -220,7 +220,7 @@ std::vector<memory::Recalled> DeliberationDriver::run_recall(const RecallInputs&
     std::vector<memory::Recalled> hits;
     if (in.view == nullptr) return hits;
     if (in.relation != nullptr) {
-        // 关系路提案只豁免相关性闸（与标签同构的零重合保底），不改五信号融合。
+        // 关系路命中只豁免相关性闸（与标签同构的零重合保底），不改五信号融合。
         // proposer 捕获 index 的 this——shared_ptr 在 RecallInputs 里活过整次召回。
         const auto proposer = in.relation->proposer();
         in.view->recall(in.persona, in.members, in.query, in.at_seq, in.limit, hits, &proposer);
@@ -411,7 +411,7 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
         std::vector<memory::Recalled> hits;
         if (const auto ri = recall_inputs(ctx, face); ri.has_value()) {
             if (compute_ != nullptr) {
-                // Wave 1：召回是纯函数 + 不可变 View → 投计算池，会话 loop 在
+                // 召回是纯函数 + 不可变 View → 投计算池，会话 loop 在
                 // 召回期间可服务其他会话；池满时 await_compute 内联回退（有界降级）。
                 RecallInputs in = *ri;
                 hits = co_await exec::await_compute(
@@ -426,7 +426,7 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
     std::optional<gateway::Completion> rep;
     if (req.has_value()) {
         // E3.2：submit/pump 在网关 loop 执行，会话 loop 只 co_await（B2）。
-        // A-EX 项 1：受理 + 驱动合并为**一次**往返（原为 async_submit 后
+        // 受理 + 驱动合并为**一次**往返（async_submit 后再单独驱动会
         // async_pump，两次 drive = 两个 channel + 两个协程帧 + 两份 std::function
         // 分配，而"提交后立刻驱动"本就是同一个原子动作）。
         // deadline 兜底等待上界（8s，GatewayAsync::drive 的 steady_timer 竞速）；

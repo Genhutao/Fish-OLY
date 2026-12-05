@@ -20,7 +20,7 @@ struct SummarizerConfig {
     double base_importance = 0.3;
     std::size_t max_sources = 16;    // 溯源 seq 上限（防超长引用链）
 
-    // ── P34（docs/14 §3 M2-4 / 提案 §4.2）─────────────────────────
+    // ── 衰减参数 ───────────────────────────────────────────────────────────────
     // ① 衰减基准：>0 时写入 initial_importance 与 last_seq（= observed_seq），
     //   召回按 imp0×衰减打分且不写回；0 = 不启用（历史候选行为不变）。
     double initial_importance = 0.0;

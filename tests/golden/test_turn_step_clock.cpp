@@ -1,5 +1,5 @@
 // 黄金场景：turn/step 生命周期与 inbox 边界（P13）+ 虚拟时钟三层解耦（P32）
-//   docs/14 §3 M2-6 验收：pause/step/inject/rollback 四场景中与本批相关的三项
+//   docs/04-engineering.md M2-6 验收：pause/step/inject/rollback 四场景中与本批相关的三项
 //   （pause 不开新 turn、step(n) 显式开 n 个 turn、取消后无半截 decision.recorded）
 //   + set_rate(4) → pause → step(3) → resume → fast_forward(2d) 全序列。
 //

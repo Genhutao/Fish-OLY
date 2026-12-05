@@ -125,7 +125,7 @@ TEST_CASE("提示板：确定性 + 渲染槽序", "[session][board]") {
     REQUIRE(pos_canon < pos_out);
 }
 
-// ── P04 轮级装配（docs/14 §3 M2-4）：三不变量 ──────────────────────────
+// ── P04 轮级装配（docs/04-engineering.md M2-4）：三不变量 ──────────────────────────
 TEST_CASE("P04 ① 地板槽 token 不降：任何预算下 used 恒等输入全量", "[session][board][p04]") {
     SlotInput in;
     in.identity = repeated("锚", 120);
@@ -213,7 +213,7 @@ TEST_CASE("P04 平铺兼容路径：超预算丢最旧、保留最新后缀", "[
     REQUIRE(rec.find("第0句") == std::string::npos);    // 最旧先出局
 }
 
-// ── P34 pre_turn（docs/14 §3 M2-4）────────────────────────────────────
+// ── P34 pre_turn（docs/04-engineering.md M2-4）────────────────────────────────────
 // Memory 槽从 system 段移入消息流：紧贴**最后一条用户发言**之前。
 // 三断言：① 位置正确（在 [Recent] 之后、最后一条用户发言之前）；
 //         ② 预算记账不变（仍记在 Memory 槽上，不是白送）；

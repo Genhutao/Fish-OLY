@@ -1,4 +1,4 @@
-// OLY · app —— 线程预算表（P25，docs/14 §2 E4/E3.3）：进程线程构成唯一声明处。
+// OLY · app —— 线程预算表（P25，docs/04-engineering.md E4/E3.3）：进程线程构成唯一声明处。
 //   新增常驻线程须先登记此表并在 Server::start 后通过启动断言——预算外线程
 //   一律视为架构回归（线程数不随会话数增长，是 1k→100k 曲线平坦的前提）。
 //   表值随 E3.3/E3.1 演进（api io 池 A 列、writer 线列已在位）。
@@ -25,7 +25,7 @@ struct ThreadBudget {
         return t;
     }
 
-    // 当前形态（M2-2）：main 保活 + api io ×A + 会话 loop ×N + 身份 loop ×1 +
+    // 线程构成：main 保活 + api io ×A + 会话 loop ×N + 身份 loop ×1 +
     // 日志 writer ×1（spdlog 异步池）+ store writer ×1（E3.1 组提交车道）。
     // gateway_loop / llm_io 默认 0：网关域与真实供应商未装配（M0 开发服务器形态）；
     // 接线后传实际值（HTTP 供应商的往返在自有 IO 线程上，网关 loop 零阻塞）。

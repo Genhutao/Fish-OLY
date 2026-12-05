@@ -1,4 +1,4 @@
-// M2-1 单源化验收测试（docs/14 §3）：
+// M2-1 单源化验收测试（docs/04-engineering.md）：
 //   P03 配置白名单/dump 三用例（越界钳制 / 非法类型拒 / None 清除）+ clear 线形
 //   + dump ContentId 与 decision 归因同源 + B11 幂等窗口容量界。
 #include <oly/config/config.hpp>

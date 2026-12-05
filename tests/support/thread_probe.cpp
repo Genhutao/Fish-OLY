@@ -1,4 +1,4 @@
-// 线程泄漏探针（docs/18 §8.2）：只在 OLY_TEST_THREAD_PROBE=1 时工作。
+// 线程泄漏探针（docs/04-engineering.md）：只在 OLY_TEST_THREAD_PROBE=1 时工作。
 //
 // 为什么需要：全量跑出现过"偶发挂起 + 偶发断言失败（identity applied=1）"，两者都
 // 单独跑 40 轮不复现——典型的**用例间污染**：某个用例没停掉 server/host/池，泄漏的

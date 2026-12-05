@@ -1,4 +1,4 @@
-// E3.4 RCU（docs/14 §2，B9）：api token 表的读侧无锁语义。
+// E3.4 RCU（docs/04-engineering.md，B9）：api token 表的读侧无锁语义。
 // 写侧 COW（签发低频：复制 → 插入 → 原子发布），读侧原子快照 + 透明比较查找。
 #include <oly/api/auth.hpp>
 

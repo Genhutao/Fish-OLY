@@ -1,4 +1,4 @@
-// OLY · tier —— PG 归档分层器（05 §8，提案 §6 M2 行"PG tierer"）。
+// OLY · tier —— PG 归档分层器（docs/01-architecture.md）。
 // 边界纪律（05 §8.1）：
 //   PG 只做归档镜像与查询面——不在写关键路径、不在恢复路径、不是运行时真相。
 //   tierer 在 writer 完成游标**之后**异步转投：滞后秒–分钟级；PG 不可用只让

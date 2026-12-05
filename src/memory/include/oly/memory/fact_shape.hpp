@@ -1,13 +1,13 @@
 // OLY · memory · 结构层（B1：结构 = 语法）
 //
-// 裁决（docs/19 §2）：结构不写成条目字段、不新增事件、不进指纹——
+// 裁决（docs/05-memory.md）：结构不写成条目字段、不新增事件、不进指纹——
 //   "类型"落在 Fact 条目的 canonical 文本 `S|P|O` 上，由**代码里的谓词词表**
 //   声明元数据（基数/时态/宾语类），解析结果只在 View 发布期派生为只读索引。
 //   理由：候选条目唯一持久载体是内容文本本身（指纹 = session ‖ sources ‖ content），
 //   任何驻内存字段重启即丢，写回条目则破坏"删库重建逐位一致"（公理 A1/A2）。
 //
 // 语法契约与 relation 模块共用一份：`parse_fact_shape` 是 `relation::fact_text`
-//   的逆运算。此前 relation.cpp 自带一份私有解析——两份必然漂移（memory.cpp:113
+//   的逆运算。relation.cpp 不另起私有解析——两份实现必然漂移（memory.cpp:113
 //   已吃过同类教训），故收敛到此处。
 #pragma once
 

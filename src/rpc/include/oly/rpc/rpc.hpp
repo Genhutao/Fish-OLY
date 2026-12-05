@@ -1,6 +1,6 @@
-// OLY · rpc —— 跨节点通道复用 seam（05 §7，提案 §6 M2 行"多节点 RPC 复用
+// OLY · rpc —— 跨节点通道复用 seam（docs/01-architecture.md）
 // channel 往返"）。
-// 提案路线：跨节点请求 = **现有 channel 往返换 RPC 传输层，业务协程不变**。
+// 跨节点请求 = **现有 channel 往返换 RPC 传输层，业务协程不变**。
 // 本模块是这句话的代码化：
 //   业务协程只依赖 Channel::call(node, method, payload)——一个纯值往返；
 //   Transport 是唯一可换点：LocalTransport（同进程直调，单盒零开销形态）与

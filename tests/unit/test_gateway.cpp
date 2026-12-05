@@ -411,7 +411,7 @@ TEST_CASE("P2：Domain 编译快照广播到全部分片", "[unit][gateway][p2]"
     d->stop();
 }
 
-// ── P07 能力净化（docs/14 §3 M2-4）：三档能力 + fail-closed ─────────────
+// ── P07 能力净化（docs/04-engineering.md M2-4）：三档能力 + fail-closed ─────────────
 TEST_CASE("P07 能力净化：三档 Provider stats 与网关裁决一致", "[unit][gateway][p07]") {
     FakeProvider prov;
     ProviderCaps caps;

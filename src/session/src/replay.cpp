@@ -11,8 +11,8 @@
 
 namespace oly::session {
 
-// 快照 v2 起 actor 随投影驻留（E2.1 单源）；v1 快照经 upcaster 读入（actor=nil，
-// 不回感知窗口的 M0 简化仅对 v1 锚前消息残留，兼容窗内自然消亡）。
+// actor 随投影驻留（单源）；v1 快照经 upcaster 读入（actor=nil，
+// 不回感知窗口的简化仅对 v1 锚前消息残留，兼容窗内自然消亡）。
 Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<SnapshotData> snap) {
     log::trace::Span span{"recover"};
     Recovered r;

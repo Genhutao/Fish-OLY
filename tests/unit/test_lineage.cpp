@@ -1,4 +1,4 @@
-// M2-7 开放面：fork/flatten + 沙盒试演 + 祖先链记忆过滤的验收测试（docs/03 §4/§5）。
+// M2-7 开放面：fork/flatten + 沙盒试演 + 祖先链记忆过滤的验收测试（docs/01-architecture.md/§5）。
 // 验收：分叉推演可撤回 + flatten 校验 + 祖先链过滤。
 #include <oly/lineage/lineage.hpp>
 

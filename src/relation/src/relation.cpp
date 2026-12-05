@@ -23,7 +23,7 @@ std::string fact_text(const std::string_view subject, const std::string_view pre
 namespace {
 
 // 语法契约只有一份：解析交给 memory::parse_fact_shape（与 fact_text 互为逆运算）。
-// 此前本模块自带一份私有解析——两份实现必然漂移（memory.cpp:113 的同类教训），
+// 本模块不另起私有解析——两份实现必然漂移（memory.cpp:113 的同类教训），
 // 故收敛到结构层。
 bool parse_fact(const std::string_view content, std::string_view& subject,
                 std::string_view& predicate, std::string_view& object) {

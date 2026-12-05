@@ -1,5 +1,5 @@
-// OLY · sandbox —— 逐调用沙箱策略与 fail-closed（P16，docs/14 §3 M2-7；
-// 提案 12 §3/§7 / dsh sandbox 模式与强制完整性）。
+// OLY · sandbox —— 逐调用沙箱策略与 fail-closed（docs/04-engineering.md；
+// 执行契约见 docs/04-engineering.md。
 //
 // 三条设计原则（2026-12-04 重做）：
 //   ① 通用性：后端能力从 Full/Partial 二分升级为**能力位**（文件读/写、网络、
