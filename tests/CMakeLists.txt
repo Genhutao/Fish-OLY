@@ -50,6 +50,7 @@ add_executable(oly_tests
     unit/test_skill.cpp
     unit/test_sandbox.cpp
     unit/test_explain.cpp
+    unit/test_replay_at.cpp
     unit/test_world_ref.cpp
     unit/test_drain_polling.cpp
     unit/test_gateway_caps.cpp

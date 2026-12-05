@@ -94,7 +94,7 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
            GET  /v1/sessions/{id}/lineage
            PUT  /v1/sessions/{id}/read
 消息       POST/GET /v1/sessions/{id}/messages · GET /v1/sessions/{id}/events
-           POST /v1/messages/{id}:recall
+           GET /v1/sessions/{id}/state?at_seq=（时间旅行投影）· POST /v1/messages/{id}:recall
 记忆       GET /v1/sessions/{id}/memory · GET /v1/sessions/{id}/memory/explain
            POST /v1/sessions/{id}/memory/reviews
 配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}

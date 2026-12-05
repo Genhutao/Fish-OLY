@@ -13,15 +13,25 @@ namespace oly::session {
 
 // actor 随投影驻留（单源）；v1 快照经 upcaster 读入（actor=nil，
 // 不回感知窗口的简化仅对 v1 锚前消息残留，兼容窗内自然消亡）。
-Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<SnapshotData> snap) {
-    log::trace::Span span{"recover"};
+namespace {
+
+// 唯一的 fold 实现：recover() 与 recover_at() 都走这里，保证"恢复态"与
+// "历史投影"逐字节同源。at_seq 为空 = 常规恢复（带快照、锚校验）；
+// 非空 = 时间旅行（忽略快照、只折 seq<=at_seq、不锚校验）。
+Result<Recovered> recover_impl(logdb::SegmentStore& store,
+                               const std::optional<SnapshotData>& snap,
+                               const std::optional<uint64_t> upto) {
+    log::trace::Span span{upto.has_value() ? "recover_at" : "recover"};
     Recovered r;
     uint64_t from = 0;
-    if (snap.has_value()) {
+    // 时间旅行忽略快照：快照是"当前"投影，含 upto 之后的消息/在场，折进去会
+    // 把未来态混进历史答案。upto 模式一律从创世全量 fold。
+    if (snap.has_value() && !upto.has_value()) {
         from = snap->seq + 1;
         r.messages = std::move(snap->messages);
         r.ticks = snap->ticks;
     }
+    const uint64_t upper = upto.value_or(std::numeric_limits<uint64_t>::max());
 
     // 全流读回（读端本就自创世走全链校验）：投影只折锚后事件，幂等集折全流 ——
     // 快照锚前的命令 ID 同样要参与恰一次判定（04 §5 跨重启）
@@ -35,6 +45,8 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
     std::vector<std::pair<uint64_t, std::vector<uint64_t>>> compactions;
 
     for (auto& e : events.value()) {
+        // 时间旅行截断：事件按 seq 升序，越过 at_seq 即停（后续字段全部不折）。
+        if (e.seq > upper) break;
         if (e.type == "session.created") {
             // 流开篇（seq 0）带初始 canon：它是 Pointer 的 initial_，
             // 不折的话"早于第一次切换"的位点无从解释（R8）。
@@ -246,19 +258,42 @@ Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<Snapsh
     }
 
     // 头游标锚定：必须严格续接完成游标（快照超前/落后于日志 = 锚不一致）
-    r.head_seq = events.value().empty() ? (snap.has_value() ? snap->seq + 1 : 0)
-                                        : events.value().back().seq + 1;
+    // 时间旅行例外：历史位点本就落后于完成游标，head 取"实际折到的最后 seq + 1"，
+    // 不做 committed 校验——否则任何 at_seq < 流尾都会被误判为锚不一致。
     const uint64_t committed = store.committed_seq().value_or(0);
-    span.step("fold");
-    if (r.head_seq != committed + 1) {
-        return unexpected(err("session:anchor-mismatch",
-                              "recovered head_seq " + std::to_string(r.head_seq) +
-                                  " != committed " + std::to_string(committed) + " + 1"));
+    if (upto.has_value()) {
+        // 折到的最后一条 = 第一个 > upper 的事件的位点的前一位；用 events 里
+        // <= upper 的最大 seq（升序，故是 break 前的最后一条）算 head。
+        uint64_t last_folded = 0;
+        for (const auto& e : events.value()) {
+            if (e.seq > upper) break;
+            last_folded = e.seq;
+        }
+        r.head_seq = last_folded + 1;
+    } else {
+        r.head_seq = events.value().empty() ? (snap.has_value() ? snap->seq + 1 : 0)
+                                            : events.value().back().seq + 1;
+        span.step("fold");
+        if (r.head_seq != committed + 1) {
+            return unexpected(err("session:anchor-mismatch",
+                                  "recovered head_seq " + std::to_string(r.head_seq) +
+                                      " != committed " + std::to_string(committed) + " + 1"));
+        }
     }
     span.attr("msgs", r.messages.size());
     span.step("anchor");
     span.finish(log::Module::replay);   // E1.3：recover 各阶段耗时（DEBUG 单行）
     return r;
+}
+
+}   // namespace
+
+Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<SnapshotData> snap) {
+    return recover_impl(store, snap, std::nullopt);
+}
+
+Result<Recovered> recover_at(logdb::SegmentStore& store, const uint64_t at_seq) {
+    return recover_impl(store, std::nullopt, at_seq);
 }
 
 }   // namespace oly::session

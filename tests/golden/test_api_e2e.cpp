@@ -407,6 +407,29 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
             return http_body(res).find("夜话3") != std::string::npos;
         }));
 
+        // 时间旅行 state 读面：at_seq=0（创世）必须没有消息，当前态必须有消息。
+        // 这是对"截断复用同一 fold"的可证伪断言——若 at_seq 被忽略，历史态会
+        // 显示当前消息，本用例必红。
+        {
+            const auto base = "/v1/sessions/" + sid.str() + "/state";
+            const auto genesis = http_call(*port, http::verb::get, base + "?at_seq=0", {},
+                                           {{"Authorization", "Bearer tok-root"}});
+            REQUIRE(genesis.result_int() == 200);
+            const auto gv = bj::parse(http_body(genesis));
+            REQUIRE(gv.at("messages").as_array().empty());
+            CHECK(bj::value_to<std::string>(gv.at("canon_initial")) == "月下庭院。");
+
+            const auto now = http_call(*port, http::verb::get, base, {},
+                                       {{"Authorization", "Bearer tok-root"}});
+            REQUIRE(now.result_int() == 200);
+            const auto nv = bj::parse(http_body(now));
+            CHECK_FALSE(nv.at("messages").as_array().empty());
+            CHECK(bj::value_to<uint64_t>(nv.at("head_seq")) > 1);
+
+            // 鉴权：缺 token → 401
+            CHECK(http_call(*port, http::verb::get, base, {}).result_int() == 401);
+        }
+
         c1.send(bj::serialize(bj::value{bj::object{
             {"op", "subscribe"},
             {"streams", bj::array{"session:" + sid.str()}},

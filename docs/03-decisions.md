@@ -84,7 +84,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 审计裁决：确定性只守护「事实流权威 + 同版本可重放 + 单写者域」，不否决只读投影、外部输入事实化或运维热调。落地顺序为：只读读面/投影 → 外部输入事实化 → 迁移事实与路由投影。「工程量」「生产零消费者」不再是推迟理由；没有读面才导致无消费者，属循环论证。
 
-**本轮已落地（原触发项）**：C4 保留最新完整轮 + C2 缩水观测；U3 别名常量与 B2 结构查询规范化；`Store::publish` 派生缓存复用；召回 explain 读面与谱系 `memory_visible` 硬过滤；空根会话位点 0 fork 修复；`decision.recorded` 的 BYOM / 网关来源归因尾字段（`request_ref` / `remote` / `credential_id`）与 explain 读面；配置运维读面（`GET /v1/configs/envelope` 生效包络、`GET /v1/config/history` 谁在何时改了哪些键，有界 RCU、非真相源）。
+**本轮已落地（原触发项）**：C4 保留最新完整轮 + C2 缩水观测；U3 别名常量与 B2 结构查询规范化；`Store::publish` 派生缓存复用；召回 explain 读面与谱系 `memory_visible` 硬过滤；空根会话位点 0 fork 修复；`decision.recorded` 的 BYOM / 网关来源归因尾字段（`request_ref` / `remote` / `credential_id`）与 explain 读面；配置运维读面（`GET /v1/configs/envelope` 生效包络、`GET /v1/config/history` 谁在何时改了哪些键，有界 RCU、非真相源）；时间旅行 `GET /v1/sessions/{id}/state?at_seq=`（`recover_at` 与启动恢复共用同一 fold）。
 
 ### 1. 触发式决策细则
 
@@ -140,7 +140,7 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 | 惰性 `Task<T>` | 真实压测数据 | 一次往返合并已把每 tick 两次分配降为一次；无数据不重写协程类型 |
 | `when_all` 多角色并行 | 不做 | 同会话多角色 step 共享序号，并行打乱 `decision.recorded` 顺序；跨会话并行由分片 × loop 提供 |
 | ERROR / `fan_mu` 观测 | nightly | 观测 ERROR 频率与订阅风暴；成为热点再改异步 / RCU，不预设结论 |
-| 时间旅行 / 考古视图 | 需要历史查询 | `state` 先三态，枚举可扩展到第四态 `superseded`；加值不破坏兼容 |
+| 时间旅行 / 考古视图（已落地） | `GET /v1/sessions/{id}/state?at_seq=` | 复用 `recover_at` 的同一 fold（从创世折到 seq<=at_seq、忽略快照未来态、跳过 committed 锚校验）；三态 active/paused/frozen + 第四态 superseded，加值不破坏兼容 |
 
 ### 4. 迁移批次的前提（L1 已重开）
 

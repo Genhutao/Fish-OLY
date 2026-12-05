@@ -75,4 +75,12 @@ struct Recovered {
 // store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。
 Result<Recovered> recover(logdb::SegmentStore& store, std::optional<SnapshotData> snap);
 
+// 时间旅行 / 考古视图：只折 seq <= at_seq 的事实，得到该位点的历史投影。
+// 与 recover() **共用同一 fold**（只读投影不是第二真相源）：从创世读全链、
+// 忽略快照（快照是当前态，含 at_seq 之后的内容）、seq > at_seq 的事件不折，
+// 末尾不做 committed 锚校验（历史位点本就落后于完成游标）。
+// at_seq 超出完成游标时夹到尾部（= 当前态）；这是"要历史但没有那么远"的诚实降级。
+// 返回的 head_seq = 实际折到的最后 seq + 1（= at_seq+1 或流尾+1）。
+Result<Recovered> recover_at(logdb::SegmentStore& store, uint64_t at_seq);
+
 }   // namespace oly::session

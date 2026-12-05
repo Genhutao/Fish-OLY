@@ -10,6 +10,7 @@
 #include "oly/logdb/store.hpp"
 #include "oly/memory/memory_persist.hpp"
 #include "oly/session/explain.hpp"
+#include "oly/session/replay.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -1462,6 +1463,85 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             out["decision"] = std::move(d);
         }
         if (exp.has_denial) out["denial"] = bj::object{{"reason", exp.denial.reason}};
+        return json_res(200, std::move(out));
+    }
+
+    // ── GET /v1/sessions/{sid}/state?at_seq= —— 时间旅行 / 考古读面（§22）──
+    // 回答"在 seq=N 时会话是什么状态"。投影来自 recover_at——与启动恢复共用
+    // 同一 fold，不是第二真相源：只读、不触碰 loop、不改事实流。
+    // at_seq 缺省 = 流尾（当前态）；超出流尾夹到尾部（诚实降级，不报错）。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "state") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        {
+            const auto snap = impl.identity().snapshot();
+            const auto* acc = snap->session(*sid);
+            const auto d = acc != nullptr
+                               ? domain::check(*snap, *acc, domain::Action::ReadSession, *actor)
+                               : domain::check(impl.owner->registry(), domain::Action::ReadSession,
+                                               *sid, *actor);
+            if (!d.allow) return err_res(403, "forbidden", d.reason);
+        }
+        const uint64_t at_seq = query_num(query, "at_seq", ~0ull);
+        std::size_t limit = static_cast<std::size_t>(query_num(query, "limit", 200));
+        limit = limit == 0 ? 200 : std::min<std::size_t>(limit, 2000);
+        auto store = impl.replay_store(*sid);
+        if (!store) return err_res(500, "replay_failed", store.error().message);
+        auto rec = session::recover_at(*store.value(), at_seq);
+        if (!rec) return err_res(500, "replay_failed", rec.error().message);
+
+        // state：三态 + 第四态 superseded（可扩展枚举，加值不破坏兼容）。
+        // superseded 由回滚水位派生：回滚在 at_seq 之前发生且位点在其后。
+        const char* state = "active";
+        if (rec->frozen) state = "frozen";
+        else if (rec->paused) state = "paused";
+        else if (rec->superseded_from > 0 && rec->head_seq > rec->superseded_from) state = "superseded";
+
+        // canon：从该位点的历史派生（不用"当前 canon"解释过去，P22 教训）。
+        std::string canon = rec->canon_initial;
+        for (const auto& sw : rec->canon_history) {
+            if (sw.at_seq < rec->head_seq && sw.at_seq <= at_seq) canon = sw.target;
+        }
+
+        bj::array msgs;
+        std::size_t emitted = 0;
+        for (const auto& m : rec->messages) {
+            if (emitted++ >= limit) break;
+            bj::object mo;
+            mo["seq"] = m.seq;
+            mo["actor"] = m.actor.str();
+            mo["text"] = m.text;
+            msgs.push_back(std::move(mo));
+        }
+
+        // presence 的键是 ulid_key（8 字节前缀压缩），不可逆回 ULID 字符串——
+        // 如实暴露数值键，不伪造 principal id。
+        bj::array pres;
+        for (const auto& [key, p] : rec->presence) {
+            bj::object po;
+            po["key"] = key;
+            po["mode"] = static_cast<uint64_t>(p.mode);
+            po["mode_name"] = domain::presence_mode_name(p.mode);
+            po["since"] = p.since_tick;
+            pres.push_back(std::move(po));
+        }
+
+        bj::object out;
+        out["session_id"] = sid->str();
+        out["at_seq"] = rec->head_seq - 1;   // 实际折到的最后 seq（夹到流尾后）
+        out["head_seq"] = rec->head_seq;
+        out["state"] = state;
+        out["paused"] = rec->paused;
+        out["frozen"] = rec->frozen;
+        out["dormant"] = rec->dormant;
+        out["superseded_from"] = rec->superseded_from;
+        out["canon"] = canon;
+        out["canon_initial"] = rec->canon_initial;
+        out["virtual_tick"] = rec->virtual_tick;
+        out["presence"] = std::move(pres);
+        out["messages"] = std::move(msgs);
+        out["truncated"] = rec->messages.size() > limit;
         return json_res(200, std::move(out));
     }
 
