@@ -398,6 +398,14 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
             done(unexpected(err("session:migrate-missing", "session not on its shard")));
             return;
         }
+        // 先排空本会话：迁移搬不了在途批（完成回调绑在本 loop）与待落盘事实
+        // （seq 已分配，搬过去会与 in 事实相撞）。quiesce 等的是 writer 的 done
+        // 标志（不是回投），且自己收束完成——不会与本 loop 互等。
+        // 不排空的话，运维"恰好赶上一拍"就会失败——那是运维不可控的运气问题。
+        if (auto q = rt->quiesce(); !q) {
+            done(unexpected(q.error()));
+            return;
+        }
         auto plan = rt->begin_migration(static_cast<uint32_t>(target_shard), actor);
         if (!plan) {
             // out 事实未落 = 迁移没有起点，会话保持原状（不冻结核），可安全重试

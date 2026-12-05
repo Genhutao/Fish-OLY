@@ -110,6 +110,15 @@ ContentId digest_migratable(const MigratableState& s) {
     e.u64(s.last_activity_ms);
     e.u8(s.activity_pending ? 1 : 0);
     e.u64(s.perceived_seq);
+    // 装配物：驱动身份表。策略对象内部状态无法规范化编码（各实现自定义），
+    // 但"哪些角色该主动开口"完全决定迁移后的行为——丢了不会崩，只会静默。
+    // 所以数量与身份必须进指纹，让"驱动没搬"成为可断言的失败。
+    e.u32(static_cast<uint32_t>(s.drivers.size()));
+    for (const auto& [pid, drv] : s.drivers) {
+        e.ulid(pid.bytes());
+        e.u8(drv != nullptr ? 1 : 0);
+    }
+    e.u8(s.pre_step ? 1 : 0);
     const auto bytes = std::move(e).take();
     return sha256(bytes);
 }

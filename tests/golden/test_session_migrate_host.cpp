@@ -72,6 +72,11 @@ TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][mi
     REQUIRE(host->shard_count() == 4);
 
     REQUIRE(host->create_session(sess, 0).has_value());
+    // 装配期挂驱动（不随 Shard deps 走，必须随迁移一起搬）
+    std::vector<std::string> lines;
+    for (int i = 1; i <= 8; ++i) lines.push_back("第" + std::to_string(i) + "句");
+    REQUIRE(host->attach_autonomy(sess, alice,
+                                  std::make_unique<session::ScriptedDriver>(lines, 1, 0)));
     // 装配期绑定 = M0 取模（两者同值，故 bind 无行为差异）
     const auto from = host->loop_of(sess);
     REQUIRE(from.has_value());
@@ -83,6 +88,8 @@ TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][mi
     const auto load_target_before = host->shard(target).load();
 
     host->start();
+    // 先让脚本驱动说几句（迁移时游标已有进度，迁移后才能验证"接续"而非"重头"）
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
 
     // 同分片迁移 = 未受理（不是错误，是"无需迁移"）
     CHECK_FALSE(host->migrate_session(sess, *from, root, [](Result<void>) {}));
@@ -116,12 +123,26 @@ TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][mi
     cmd.action = session::CmdAction::SendMessage;
     cmd.text = "迁移之后还在吗？";
     REQUIRE(host->post(sess, cmd));
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));   // 等目标分片拍泵受理
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));   // 等目标分片拍泵受理 + 驱动续演
 
     host->stop();
 
-    REQUIRE(!reg.session(sess)->messages.empty());
-    CHECK(reg.session(sess)->messages.back().text == "迁移之后还在吗？");
+    // ── 驱动随状态一起搬：迁移后角色继续按脚本**接续**发言 ─────────────
+    // 这是本批的核心断言：若装配物没搬，目标侧没有任何 driver，迁移后不会再
+    // 产生一条新消息（事件流完好、队列也在，只是"没人说话"）；若驱动从头上
+    // 开始，会出现重复的"第1句"——两种失败都会让下面的顺序断言红。
+    std::vector<std::string> spoken;
+    bool has_user = false;
+    for (const auto& m : reg.session(sess)->messages) {
+        if (m.text.rfind("第", 0) == 0) spoken.push_back(m.text);
+        if (m.text == "迁移之后还在吗？") has_user = true;
+    }
+    CHECK(has_user);
+    REQUIRE(spoken.size() >= 4);   // 迁移前若干句 + 迁移后至少一句
+    for (std::size_t i = 0; i < spoken.size() && i < lines.size(); ++i) {
+        CAPTURE(i, spoken[i]);
+        CHECK(spoken[i] == lines[i]);   // 严格按脚本序（重复/中断都会暴露）
+    }
 
     // ── 事件流：created + out + message + in（顺序由事实决定）────────
     {

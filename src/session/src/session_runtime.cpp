@@ -299,8 +299,8 @@ SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
     return Enqueue::Ok;
 }
 
-void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
-                                     std::unique_ptr<AutonomyDriver> driver) {
+void SessionRuntime::mount_driver(const domain::PrincipalId persona,
+                                  std::unique_ptr<AutonomyDriver> driver) {
     // P2：恢复过来的驱动态按 persona 回灌（只回灌有快照条目的角色；
     // 无条目 = 该角色当时没有驱动态，保持驱动自身初值，不臆造）。
     if (driver != nullptr && !restored_scoring_.empty()) {
@@ -313,6 +313,11 @@ void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
         }
     }
     drivers_.emplace_back(persona, std::move(driver));
+}
+
+void SessionRuntime::attach_autonomy(const domain::PrincipalId persona,
+                                     std::unique_ptr<AutonomyDriver> driver) {
+    mount_driver(persona, std::move(driver));
 
     // 记忆重建（M2）：与运行期增量共用 reflect_memory 纯函数。按**消息条数**
     // 切完整窗口 → 挂驱动折全量历史、运行期只折新增窗口，两路径逐位同构
@@ -1734,7 +1739,7 @@ Result<void> SessionRuntime::import_migratable(MigratableState state) {
         return unexpected(err("session:migrate-target-busy", "target has an in-flight batch"));
     }
     if (!queue_.empty() || !pending_facts_.empty() || !pending_reviews_.empty() ||
-        retry_cmd_.has_value()) {
+        retry_cmd_.has_value() || !drivers_.empty() || pre_step_) {
         return unexpected(err("session:migrate-target-dirty",
                               "target already holds unsettled work"));
     }
@@ -1780,6 +1785,10 @@ Result<void> SessionRuntime::import_migratable(MigratableState state) {
     reflection_ = std::move(state.reflection);
     pending_reviews_ = std::move(state.pending_reviews);
     retry_cmd_ = std::move(state.retry_cmd);
+    // 装配物逐个挂回（走 mount_driver 而不是整表赋值：驱动态要按 persona 回灌，
+    // 否则迁移后的角色等于"满血重启"，与 P2 的确定性要求冲突）。
+    for (auto& [pid, drv] : state.drivers) mount_driver(pid, std::move(drv));
+    pre_step_ = std::move(state.pre_step);
     turn_inbox_ = std::move(state.turn_inbox);
     step_inbox_ = std::move(state.step_inbox);
     context_only_ = state.context_only;
@@ -1820,6 +1829,9 @@ Result<MigrationPlan> SessionRuntime::begin_migration(const std::uint32_t target
 
     MigrationPlan plan;
     plan.state = std::move(*st);
+    // 装配物一起交出：驱动是"谁会主动开口"的唯一来源，不搬 = 目标侧静默活着。
+    plan.state.drivers = std::move(drivers_);
+    plan.state.pre_step = std::move(pre_step_);
     plan.state_digest = migration::digest_migratable(plan.state);
     // cutoff = 迁移窗口的**流尾**，也就是即将写入的 out 事实自身的 seq。
     // 不能取"emit 前的 committed"（那是 out 的前一条），否则目标侧回显时
@@ -1843,7 +1855,10 @@ Result<MigrationPlan> SessionRuntime::begin_migration(const std::uint32_t target
     }
     auto w = commit_pending_now();
     if (!w) {
-        // 落盘失败 = 迁移没有可审计的起点：不冻结核，让调用方重试（此时状态尚未交出）。
+        // 落盘失败 = 迁移没有可审计的起点：不冻结、并把装配物搬回源侧，
+        // 否则一次磁盘抖动就会让会话原地丢掉全部驱动（活着但没人说话）。
+        drivers_ = std::move(plan.state.drivers);
+        pre_step_ = std::move(plan.state.pre_step);
         return unexpected(w.error());
     }
     migrated_ = true;   // 冻结：此后受理即双写

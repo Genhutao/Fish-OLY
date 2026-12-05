@@ -115,6 +115,37 @@ struct ReflectionCursor {
     std::vector<memory::LongTermEntry> pending;
 };
 
+// ── P13 turn / step 生命周期 ────────────────────────────────────────────
+// turn = 一次"该说话了"的开场（多角色各走自己的 step）；step = 一次装配+网关+工具批。
+// 二者是**状态**（可被 pre_step 拒绝而不消耗编号），事件轨迹（step.start/end）是
+// 可选观测面——见 Deps::step_trace 的取舍说明。
+struct StepView {
+    uint64_t turn = 0;                  // turn 序号（1 起）
+    uint32_t step = 0;                  // turn 内 step 序号（0 起；被拒绝的 step 不占号）
+    domain::PrincipalId persona{};      // 本 step 的行动者
+    uint64_t virtual_tick = 0;          // P32：虚拟拍号（噪声种子/审计用）
+    bool paused = false;                // 手动 step 或导演暂停下的显式推进
+};
+
+// pre_step waterfall（P13）：可拒绝本次 step。拒绝 = 该 step 不执行、不消耗编号、
+// 记一条 step.end{rejected}；下一次尝试仍是同一个 step 号（"拒绝不是执行"）。
+struct PreStepVerdict {
+    bool proceed = true;
+    std::string reason;   // 拒绝原因（进 step.end，可审计；不编造执行结果）
+};
+
+using PreStepHook = std::function<PreStepVerdict(const StepView&)>;
+// 收件计数（P13 读面）：三个消费点各自的待处理量。
+// context_only 只有计数没有队列——它永不"被消费"，只是持续可见（inject 的叙事）。
+struct InboxCounts {
+    uint64_t next_turn = 0;
+    uint64_t next_step = 0;
+    uint64_t context_only = 0;
+};
+
+// 自治驱动句柄表：角色 → 驱动（每拍依次询问）
+using AutonomyTable = std::vector<std::pair<domain::PrincipalId, std::unique_ptr<AutonomyDriver>>>;
+
 // ── L1 迁移：可交接状态的显式边界（docs/03 §4 前提；05 §6）──────────────
 //
 // 只装「事件流与快照都不含」的纯内存态。凡能从快照 + 重放复原的
@@ -158,7 +189,18 @@ struct MigratableState {
     bool activity_pending = false;
     // 感知分界：seq ≤ perceived_seq 视为已消费。丢了会把旧消息当新到再喂一遍。
     uint64_t perceived_seq = 0;
+    // ── 装配期挂载物 ────────────────────────────────────────────────
+    // 驱动是**策略对象**（不绑会话 loop：async_tick 由会话 loop co_await，驱动
+    // 自己在网关执行器上跑），但它是"这会话该由谁主动开口"的唯一来源。
+    // 不搬的后果不是崩溃，而是目标侧会话**活着但没人说话**——事件流完好、
+    // 队列也搬了，唯独没有任何角色会主动发言，且日志里看不出异常。
+    // 同理 pre_step hook（准入前置逻辑，搬丢了等于换了套准入规则）。
+    AutonomyTable drivers;
+    PreStepHook pre_step;
 };
+
+
+
 
 // ── L1 迁移窗口的交接单（05 §6 / 03 §4）────────────────────────────────
 // export 的产物 + 内容指纹。两侧用同一个 state_digest 核对"搬的是同一份状态"——
@@ -170,37 +212,8 @@ struct MigrationPlan {
     ContentId state_digest;    // MigratableState 关键字段指纹（migration::digest_migratable）
 };
 
-// ── P13 turn / step 生命周期 ────────────────────────────────────────────
-// turn = 一次"该说话了"的开场（多角色各走自己的 step）；step = 一次装配+网关+工具批。
-// 二者是**状态**（可被 pre_step 拒绝而不消耗编号），事件轨迹（step.start/end）是
-// 可选观测面——见 Deps::step_trace 的取舍说明。
-struct StepView {
-    uint64_t turn = 0;                  // turn 序号（1 起）
-    uint32_t step = 0;                  // turn 内 step 序号（0 起；被拒绝的 step 不占号）
-    domain::PrincipalId persona{};      // 本 step 的行动者
-    uint64_t virtual_tick = 0;          // P32：虚拟拍号（噪声种子/审计用）
-    bool paused = false;                // 手动 step 或导演暂停下的显式推进
-};
 
-// pre_step waterfall（P13）：可拒绝本次 step。拒绝 = 该 step 不执行、不消耗编号、
-// 记一条 step.end{rejected}；下一次尝试仍是同一个 step 号（"拒绝不是执行"）。
-struct PreStepVerdict {
-    bool proceed = true;
-    std::string reason;   // 拒绝原因（进 step.end，可审计；不编造执行结果）
-};
 
-using PreStepHook = std::function<PreStepVerdict(const StepView&)>;
-
-// 收件计数（P13 读面）：三个消费点各自的待处理量。
-// context_only 只有计数没有队列——它永不"被消费"，只是持续可见（inject 的叙事）。
-struct InboxCounts {
-    uint64_t next_turn = 0;
-    uint64_t next_step = 0;
-    uint64_t context_only = 0;
-};
-
-// 自治驱动句柄表：角色 → 驱动（每拍依次询问）
-using AutonomyTable = std::vector<std::pair<domain::PrincipalId, std::unique_ptr<AutonomyDriver>>>;
 
 // 身份只读快照源（F3 修复，docs/04-engineering.md）：会话侧持「源」而非「一次性副本」——
 // 每次准入按需读最新版本，identity 分片运行期 publish 对既有会话立即可见。
@@ -301,7 +314,6 @@ public:
 
     // 挂接自治驱动（角色必须在会话中）
     void attach_autonomy(domain::PrincipalId persona, std::unique_ptr<AutonomyDriver> driver);
-
     // P13：pre_step waterfall（可拒绝本次 step）。空 = 全部放行。
     void set_pre_step(PreStepHook hook) { pre_step_ = std::move(hook); }
 
@@ -378,6 +390,9 @@ private:
     // 迁移窗口：把待落盘事实**立即同步**落盘（不经 writer 车道——车道是拍内高频
     // 路径，运维事实没有排队理由；调用点均已确认无在途批，单写者不被打破）。
     Result<void> commit_pending_now();
+    // 只挂驱动 + 回灌驱动态，不触发记忆重建。attach_autonomy = mount + 重建；
+    // 迁移导入走 mount——历史记忆已由源侧折好（册跨会话共享），重建只会白跑一遍。
+    void mount_driver(domain::PrincipalId persona, std::unique_ptr<AutonomyDriver> driver);
 
 public:
 
