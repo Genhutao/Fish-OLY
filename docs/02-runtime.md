@@ -124,6 +124,10 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
            成功复用数 / 池满 / 陈旧摘除；`enabled=false` = 本节点无发送面）
            （未接：GET/PUT /v1/configs/{scope}、DELETE /v1/configs/{scope}/{key}）
 配额       GET /v1/quota · GET /v1/quotas/me
+安全收口   POST /v1/auth/tokens 需要 bootstrap_token 或平台 Owner 人类令牌
+           （cfg.bootstrap_token 非空时；空 = M0 开发兼容）
+           非 loopback 绑定必须 cfg.plaintext_allowed=true（TLS 由 sidecar 终结；
+           进程内 TLS 见 RPC 传输的 tls_ctx 装配）
            （未接：PUT /v1/quotas/me/allocations）
 导演       POST /v1/sessions/{id}/director · GET /v1/sessions/{id}/explain?command_id=
            （解释的单位是**命令**不是事件：按 command_id 聚合 decision.recorded /

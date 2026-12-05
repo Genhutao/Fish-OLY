@@ -938,13 +938,21 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     // ── POST /v1/auth/tokens（10 §4.1；M0 = 主体存在即签发）──────────
     if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "auth" &&
         seg[2] == "tokens") {
-        // M0 兼容：本端点历史上不要求鉴权（引导期签发）。但请求若**带了**服务令牌，
-        // 必须拒绝——否则一次 scope=read 的泄露就能换成全权人类令牌。
-        // （"公开签发"本身是 M0 已知缺口，见 docs/03 §22；收口随 OAuth 接入。）
-        // 注意：本端点本就**不鉴权**，未知/过期 bearer 不是失败条件（引导期客户端
-        // 常拿着旧 token 来换新的）；只有"已解析为服务凭据"才拒绝。
-        if (const auto bearer = bearer_of(req[http::field::authorization]);
-            bearer.has_value()) {
+        // 签发口收口：配置了 bootstrap_token 的形态必须凭引导令牌或已签发的
+        // 平台 Owner 人类令牌；空配置 = M0 开发兼容（引导期无凭据可签发）。
+        // 服务令牌永远不能换人类令牌（scope=read 泄露不能升级为全权）。
+        const auto bearer = bearer_of(req[http::field::authorization]);
+        if (!impl.cfg().bootstrap_token.empty()) {
+            if (!bearer.has_value()) {
+                return err_res(401, "unauthorized", "bootstrap token required");
+            }
+            const bool bootstrap = *bearer == impl.cfg().bootstrap_token;
+            const auto issuer = impl.auth().credential(*bearer);
+            if (!bootstrap && (!issuer.has_value() || issuer->is_service() ||
+                               !impl.owner->is_platform_owner(issuer->principal))) {
+                return err_res(403, "forbidden", "bootstrap token or platform owner required");
+            }
+        } else if (bearer.has_value()) {
             const auto issuer = impl.auth().credential(*bearer);
             if (issuer.has_value() && issuer->is_service()) {
                 return err_res(403, "forbidden", "service tokens cannot issue tokens");
@@ -3678,9 +3686,22 @@ void Server::allow(const domain::SessionId sid, const domain::PrincipalId who) {
     impl_->acl[domain::ulid_key(sid)].insert(domain::ulid_key(who));
 }
 
+namespace {
+bool is_loopback_bind(const std::string& host) {
+    return host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+}   // namespace
+
 Result<uint16_t> Server::start() {
     if (impl_->port.has_value()) return impl_->port.value();
 
+    // 公网暴露 fail-fast：非 loopback 必须显式 plaintext_allowed（TLS 由 sidecar
+    // 终结的部署契约）。没有这道闸，"生产裸奔"只能靠文档祈祷。
+    if (!cfg_.plaintext_allowed && !is_loopback_bind(cfg_.bind)) {
+        return unexpected(err("api:plaintext-exposed",
+                              "non-loopback bind requires plaintext_allowed=true "
+                              "(terminate TLS at sidecar)"));
+    }
     boost::system::error_code ec;
     const tcp::endpoint ep{net::ip::make_address(cfg_.bind, ec), cfg_.port};
     if (ec) return unexpected(err("api:bind", "bad bind address"));

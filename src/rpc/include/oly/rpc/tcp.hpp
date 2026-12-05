@@ -1,35 +1,35 @@
-// OLY · rpc —— 真 TCP 传输（M2 多节点的换型实现）。
+// OLY · rpc —— 真 TCP 传输（M2 多节点的换型实现，TLS + 多路复用收口）。
 // 与 Local/Loop 共用**同一** Handler 与 Channel 调用面：业务协程仍然只做
 //   ch.call(node, method, payload)
 // 换的是 Transport 实现，不是调用形态（01 §9「通道往返换传输层」的字面义务）。
 //
-// 线格式（长度前缀 + 定长头，便于坏帧即刻拒绝而不是读到不存在的边界）：
+// 线格式 v2（长度前缀 + 定长头）：
 //   frame  = u32be payload_len | payload
-//   payload= u8 version(=1) | u32be status | u32be method_len | u32be body_len |
-//            method bytes | body bytes
-// 上限：单帧 ≤ 8 MiB、method ≤ 4096 B（超限 = 坏帧，直接断开，不分配无界内存）。
+//   payload= u8 version(=2) | u32be request_id | u32be status |
+//            u32be method_len | u32be body_len | method bytes | body bytes
+// 上限：单帧 ≤ 8 MiB、method ≤ 4096 B（坏帧即刻断开，不分配无界内存）。
+//
+// 多路复用：帧带 request_id，单连接支持**多在途**。call() 仍是同步语义；
+// call_many() 在一条连接流水线发出 N 个请求、按 id 匹配应答——吞吐不再受
+// "一连接一次往返"的 RTT 串行限制。request_id = 0 保留给旧 v1 兼容。
 //
 // 传输语义与 Local/Loop 一致：
-//   · 节点未注册 → `rpc:no-route`（传输层错误，不是业务错误）；
-//   · 业务失败 → Response.status（跨节点错误契约不变）；
+//   · 节点未注册 → `rpc:no-route`；业务失败 → Response.status；
 //   · 连接失败/读超时/坏帧 → `rpc:node-down` / `rpc:bad-frame`（Transport error）；
 //   · 连接池满 → `rpc:pool-busy`（装配期定容，不随请求增长）。
-// 连接复用：每节点固定 N 个连接槽（TcpOptions::max_connections_per_node），
-// 槽按序检查、同时只服务一次 call（io_context 不跨线程并发 run）。连接出错即
-// 关闭并从池中标记断开——**不自动重试业务**：请求是否幂等只有业务层知道，
-// 传输层偷偷重放会把"没收到回执"变成"执行了两次"。调用方按 Transport error
-// 自行重试（replica 的段复制本就是幂等三态）。
-// 尚未做（明确的换型点）：TLS（公网前排 sidecar 终结）、多路复用（一连接多
-// 在途请求，需要请求 id）、异步化（协程化后 call 变 awaitable）。
+// 连接出错即关 socket 并标断开——**不自动重试业务**（幂等性属业务层）。
+// TLS：ctx 非空 → OpenSSL ssl::stream（成熟实现），握手有独立超时；
+// 空 = 明文（仅 loopback/sidecar 终结形态）。不引入新线程。
 #pragma once
 
 #include "oly/core/result.hpp"
 #include "oly/rpc/rpc.hpp"
+#include "oly/rpc/tls.hpp"
 
-#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ssl/context.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -45,20 +45,19 @@
 namespace oly::rpc {
 
 struct TcpOptions {
-    uint32_t connect_timeout_ms = 1000;   // 建连上界（不可达节点不该拖住调用方）
-    uint32_t io_timeout_ms = 10000;       // 单次读写上界（往返预算）
-    uint32_t connection_wait_ms = 100;    // 连接池拿槽上界（0 = 拿不到立即失败）
+    uint32_t connect_timeout_ms = 1000;
+    uint32_t io_timeout_ms = 10000;
+    uint32_t handshake_timeout_ms = 3000;
+    uint32_t connection_wait_ms = 100;
     std::size_t max_frame_bytes = 8u << 20;
-    // 每节点连接槽数，**装配期定容**：与线程预算同理，不随并发/请求增长。
-    std::size_t max_connections_per_node = 4;
-    // 服务端：单连接最多服务多少次请求后关闭（0 = 不限）。用于滚动重启/均衡
-    // 重连；客户端把读到的 EOF 当陈旧连接，下一次 call 自动另起连接。
-    uint32_t max_requests_per_connection = 0;
+    std::size_t max_connections_per_node = 4;   // 装配期定容
+    uint32_t max_requests_per_connection = 0;   // 0 = 不限（滚动重连用）
+    // TLS 上下文（shared_ptr 共享、装配期建一次）：客户端 make_client_tls，
+    // 服务端 make_server_tls。空 = 明文。
+    std::shared_ptr<boost::asio::ssl::context> tls_ctx;
 };
 
-// 传输观测：calls/failures 只数"真正走到线上的调用"（no-route 不计）。
-// connections_created 是物理建连次数；reused 是命中已有连接并成功往返的次数。
-// 两者之差可证"连接复用真的发生"——否则 202/成功数不能说明池在工作。
+// 传输观测（原子聚合，读侧无锁）。
 struct TcpStats {
     std::uint64_t calls = 0;
     std::uint64_t failures = 0;
@@ -66,22 +65,24 @@ struct TcpStats {
     std::uint64_t reuses = 0;
     std::uint64_t pool_busy = 0;
     std::uint64_t stale_drops = 0;
+    std::uint64_t pipelined = 0;
+    std::uint64_t tls_handshakes = 0;
 };
 
-// 客户端传输：节点表 COW 发布，读侧无锁（节点数量小、装配期定型）。
 class TcpTransport final : public Transport {
 public:
-    explicit TcpTransport(TcpOptions opt = {}) : opt_(opt) {}
+    explicit TcpTransport(TcpOptions opt = {}) : opt_(std::move(opt)) {}
 
-    // 登记节点（装配期/运维期，低频）。同名覆盖同 endpoint 保留连接池；
-    // endpoint 改变则整池作废（在途 call 持 shared_ptr，仍安全用完本代）。
     void attach_node(std::string node, std::string host, uint16_t port);
     bool detach_node(std::string_view node);
 
     Result<Response> call(std::string_view target, const Request& req) override;
+    // 多路复用：一条连接流水线发 N 个请求，按 request_id 匹配应答。
+    // 返回顺序与输入一致；业务错误走 Response.status，不混入 Transport error。
+    Result<std::vector<Response>> call_many(std::string_view target,
+                                            const std::vector<Request>& reqs);
 
     TcpStats stats() const noexcept;
-    // 兼容旧读面：调用数与传输失败数（不含业务 4xx/5xx——那是成功的往返）。
     std::uint64_t calls() const noexcept { return stats().calls; }
     std::uint64_t failures() const noexcept { return stats().failures; }
 
@@ -97,13 +98,11 @@ private:
     std::optional<Node> node_of(std::string_view target) const;
 
     TcpOptions opt_;
-    std::atomic<std::shared_ptr<const Table>> view_{
-        std::make_shared<const Table>()};
-    std::atomic<TcpStats> stats_{};   // 读侧无锁（原子聚合，字段各自独立）
+    std::atomic<std::shared_ptr<const Table>> view_{std::make_shared<const Table>()};
+    std::atomic<TcpStats> stats_{};
 };
 
-// 服务端：绑定调用方提供的 io_context（不自起线程，符合线程预算纪律）。
-// 生命周期：本对象必须活过 io_context.run()（accept 协程捕获 this）。
+// 服务端：绑定调用方 io_context（不自起线程）。对象必须活过 io_context.run()。
 class TcpServer {
 public:
     TcpServer(boost::asio::io_context& io, Handler handler, TcpOptions opt = {});
@@ -111,10 +110,7 @@ public:
     TcpServer(const TcpServer&) = delete;
     TcpServer& operator=(const TcpServer&) = delete;
 
-    // 同步完成 open/bind/listen，然后把 accept 协程挂到 io 上。
-    // port = 0 → 临时端口（测试/同机多实例）。
     Result<uint16_t> listen(std::string_view host, uint16_t port);
-
     void stop() noexcept;
 
 private:

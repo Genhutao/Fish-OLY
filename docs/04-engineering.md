@@ -29,6 +29,9 @@
 - 跨节点线格式（`src/rpc/tcp.hpp`）：u32be 帧长 + 定长头（version/status/method_len/body_len）
   + method/body。超限/版本不符即刻断开（不为坏帧分配无界内存）；业务失败走 `status`，
   传输失败才是 Transport error——与 Local/Loop 契约逐字一致。
+- TLS（`src/rpc/tls.cpp`）：用 OpenSSL + Boost.Asio `ssl::stream`（三方成熟实现），
+  装配期建 ctx 一次、连接共享。主机名校验必须显式 `host_name_verification`——
+  `verify_peer` 只验证书链、不验主机名。握手独立超时；失败即断开，不降级明文。
 - 开放 API 速率/审计面（`src/api/api_guard.hpp`）：限流 = GCRA 单原子 CAS 状态（tat），
   按令牌指纹定容分桶；审计 = 定容环形 + 原子 `shared_ptr<const Entry>`（RCU 家族）。
   两者都无新锁/线程、内存装配期定容；审计剥 query 与凭据原文（安全面默认最小暴露）。

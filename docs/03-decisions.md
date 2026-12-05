@@ -92,6 +92,21 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
 
 **主备段复制**（`src/replica`：`Shipper` 是传输 seam，真实现 = `rpc::Channel`，测试可注入"传输失败/游标超前"；发送侧每轮先要备份的 **durable 游标**再读源 durable 前缀，单轮单批（吞吐 = `batch_rows`/`interval_ms`），游标只由备份推进——三态可证伪：未收口 → 重发（幂等）、收口 → 零重发、失败 → 不推进且错误可见；收包侧幂等三态：整批已存在 → 直接成功、部分重叠 → 只追加尾部、中间缺口/链分叉 → 显式失败；`Receiver` 的游标查询**不建目录**（问一句不该多出一个空副本），重启后从段存储派生游标；`GET /v1/replica/status` + `POST /v1/replica/sync` owner-only；预算表 `replica=1`（启用时），收包 handler 跑 rpc 线程只做页缓存 append、收口由复制线 `sync_all` 推进——"回执 ≠ 持久"在这里是显式两段。反向验证：①不向备份要游标（本地推进）→ 未收口重发用例按预测红；②收包改用 `append` 重封链 → 分叉被静默接受，`REQUIRE_FALSE(split.has_value())` 红；③收包即刻 fsync（回执当持久）→ 持久游标用例红）。
 
+**第二档收口（TLS / 多路复用 / 签发口）**：
+- TLS 用 OpenSSL 3.x + Boost.Asio `ssl::stream`（vcpkg manifest 依赖），不用自研加密。
+  `make_server_tls`/`make_client_tls` 装配期建	ctx 一次、所有连接共享；**verify_peer
+  必须显式设置 `host_name_verification(server_name)`**——只设 verify_peer 不验主机名
+  等于给中间人留门（反证：关掉回调 → 错主机名用例红）。`tls_ctx` 空 = 明文
+  （loopback / sidecar 终结形态）；handshake 有独立超时，失败 = `rpc:node-down`。
+- 多路复用：线格式 v2 帧加 `request_id`，`call_many()` 在一条连接流水线发 N 个请求、
+  按 id 匹配应答；旧 v1 头仍可读。连接槽仍装配期定容，无新线程。
+- 签发口收口：`ServerConfig::bootstrap_token` 非空时，`POST /v1/auth/tokens` 必须带
+  引导令牌或平台 Owner 人类令牌；服务令牌仍不能换人类令牌。空 = M0 开发兼容。
+- 公网暴露：非 loopback 绑定必须显式 `plaintext_allowed=true`，否则 start() 返回
+  `api:plaintext-exposed`——"TLS 由 sidecar 终结"变成可执行纪律。
+- 跨节点**会话迁移**仍是 M2 未完项：它要搬运运行态（队列/时钟/驱动），与已落地的
+  replica 段副本接管不是同一件事；不在本批以"重放恢复"冒充完整迁移。
+
 **开放 API 速率面 + 独立审计**（M2 开放 API 收口）：`RateLimiter` 用 GCRA 单原子 CAS
 （tat = 理论到达时间，容忍 = (burst-1)×emission——写成 burst×emission 会多放一次），按令牌
 指纹定容分桶（装配期 `OLY_API_RATE_SLOTS`，槽满 = `rate:table-full` 而非扩容）；`rate_per_s=0`
@@ -136,9 +151,9 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 | M2 开放 | 推演 | flatten 校验、沙盒试演 | fork / discard / lineage REST（D2）；`memory_visible` 已接入 REST 记忆列表硬过滤，召回内部 scope 仍待接 |
 | M2 开放 | 身份同步 | `share.offered` / `share.accepted`、binding 通知 | `persona.card_changed` 事件与 `persona.updated` 投影已接；分享/绑定协议零实现 |
 | M2 开放 | 技能开放 | 插件宿主（MCP 形态）、清单签名 | 技能目录 `StaticProvider` + `SkillCatalog` + ToolHost 接线已接（快照恒完整） |
-| M2 开放 | 开放 API | 只读 + 显式回复网关（独立审计与速率面） | **scope 限定的服务令牌已接**：`read`/`reply`/`admin` 三层、owner-only 签发、不可自我繁殖、迁移/恢复需 admin；未完成：M0 公开签发口收口（OAuth/密码外接）。**按令牌限流 + 独立审计读面已接**：GCRA 单原子按令牌指纹定容分桶、定容审计环去敏、owner-only + admin 读面 |
+| M2 开放 | 开放 API | 只读 + 显式回复网关（独立审计与速率面） | **scope 限定的服务令牌已接**：`read`/`reply`/`admin` 三层、owner-only 签发、不可自我繁殖、迁移/恢复需 admin；未完成：OAuth/密码外接（真实 IdP）。bootstrap_token 门槛已接：**按令牌限流 + 独立审计读面已接**：GCRA 单原子按令牌指纹定容分桶、定容审计环去敏、owner-only + admin 读面 |
 | M2 开放 | 归档层 | 真实 PG sink、历史深查询、冷段对象存储 | **已装配**：`FileSink`（PG 同接口的换型实现）+ 归档线（预算表 archive）+ 会话/进程流登记 + `GET /v1/tier/status`；只镜像 durable 前缀、按流游标、重启零重发（e2e 证伪）。未完成：libpq 实例、按归档查询的深史 REST、冷段上传（接口在位、无生产者） |
-| M2 开放 | 多节点 | TLS、多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。未完成：TLS、多路复用（一连接多在途请求）、跨节点会话迁移。连接复用已接：每节点定容连接槽 +
+| M2 开放 | 多节点 | TLS、多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。未完成：跨节点会话迁移（需搬运运行态，非段副本接管）。TLS（OpenSSL + ssl::stream）与多路复用（v2 帧 request_id + call_many）已接；连接复用已接：每节点定容连接槽 +
 陈旧检测/重连 + 传输层不重放业务 + `GET /v1/rpc/status`（反证三组覆盖）。`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | 配额账本与水位读面 |

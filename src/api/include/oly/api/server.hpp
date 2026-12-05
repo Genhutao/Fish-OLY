@@ -61,6 +61,13 @@ boost::json::object event_to_json(const events::EventEnvelope& e, std::string_vi
 struct ServerConfig {
     std::string bind = "127.0.0.1";
     uint16_t port = 0;   // 0 = 临时端口（测试）
+    // 公网暴露纪律（第二档收口）：非 loopback 绑定必须显式声明 plaintext_allowed，
+    // 否则 start() fail-fast——"TLS 由 sidecar 终结"是部署契约，不能靠注释口头承诺。
+    // loopback 永远允许（本地 sidecar 终结 / 开发形态）。
+    bool plaintext_allowed = false;
+    // M0 公开签发口收口：非空 = 引导期预共享令牌，POST /v1/auth/tokens 必须带它
+    // 或已签发的平台 Owner 人类令牌；空 = M0 开发兼容（文档标注为已知缺口）。
+    std::string bootstrap_token;
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
     std::size_t session_loops = 2;

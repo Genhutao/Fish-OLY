@@ -7,6 +7,7 @@
     "boost-asio",
     "boost-beast",
     "boost-json",
+    "openssl",
     "spdlog"
   ],
   "builtin-baseline": "5d35de2ee8b13d0bcec328153605638a74fbbf84"
