@@ -5,7 +5,6 @@
 #include "oly/log/log.hpp"
 
 #include <algorithm>
-#include <limits>
 
 namespace oly::process {
 namespace {
@@ -51,25 +50,12 @@ std::optional<ConfigPatched> decode_config_patched(const std::span<const std::by
     return out;
 }
 
-namespace {
-// open 后从流尾推导下一条 seq（空流 = 0）。committed_seq 在空流时也可能是 0，
-// 无法区分"没有事件"与"事件 0"，故以实际读回的事件为准。
-Result<uint64_t> derive_next_seq(const logdb::SegmentStore& store) {
-    auto ev = store.read_range(0, std::numeric_limits<std::size_t>::max());
-    if (!ev) return unexpected(ev.error());
-    return ev->empty() ? 0 : ev->back().seq + 1;
-}
-}   // namespace
-
 Result<ProcessStream> ProcessStream::open(const std::filesystem::path& dir) {
     ProcessStream ps;
     ps.stream_ = make_stream(dir);
     auto s = logdb::SegmentStore::open(dir, ps.stream_, 0);
     if (!s) return unexpected(s.error());
     ps.store_ = std::make_unique<logdb::SegmentStore>(std::move(*s));
-    auto next = derive_next_seq(*ps.store_);
-    if (!next) return unexpected(next.error());
-    ps.next_seq_ = *next;
     ps.writable_ = true;
     return ps;
 }
@@ -80,9 +66,6 @@ Result<ProcessStream> ProcessStream::open_read_only(const std::filesystem::path&
     auto s = logdb::SegmentStore::open(dir, ps.stream_, 0);
     if (!s) return unexpected(s.error());
     ps.store_ = std::make_unique<logdb::SegmentStore>(std::move(*s));
-    auto next = derive_next_seq(*ps.store_);
-    if (!next) return unexpected(next.error());
-    ps.next_seq_ = *next;
     ps.writable_ = false;
     return ps;
 }
@@ -94,8 +77,8 @@ Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
 
     events::EventEnvelope e;
     e.stream = stream_;
-    e.seq = next_seq_;   // 装配期从流尾推导；append 会校验连续
-    e.tick = 0;                                        // 进程流无会话拍
+    e.seq = store_->head_seq();   // 写端游标唯一真相源；append 会校验连续
+    e.tick = 0;                   // 进程流无会话拍
     e.kind = events::EventKind::Fact;
     e.command = CommandId::from_bytes(UlidFactory{}.next().bytes());
     e.actor = v.actor;
@@ -107,8 +90,7 @@ Result<uint64_t> ProcessStream::append_config_patched(const ConfigPatched& v) {
     batch.push_back(std::move(e));
     const auto seq = batch.front().seq;
     if (auto r = store_->append(batch); !r) return unexpected(r.error());
-    ++next_seq_;
-    return seq;
+    return seq;   // store 内部 head_seq_ 已随 append 前进，本类不缓存
 }
 
 Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t since,

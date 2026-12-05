@@ -56,20 +56,13 @@ public:
     // 读写打开：append 写者实例（单进程内应仅一个）。
     static Result<ProcessStream> open(const std::filesystem::path& dir);
 
-    // mutex 不可移动：自定义 move，只迁移状态字段（新对象自带全新 mutex）。
+    // 仅工厂返回用 move：迁移后源对象置为不可写空壳，杜绝"移动后仍写"的误用。
+    // move assignment 不需要（装配期用 unique_ptr 持有）且会引入源端竞态，故删除。
     ProcessStream(ProcessStream&& o) noexcept
-        : store_(std::move(o.store_)), stream_(o.stream_), writable_(o.writable_),
-          next_seq_(o.next_seq_) {}
-    ProcessStream& operator=(ProcessStream&& o) noexcept {
-        if (this != &o) {
-            std::lock_guard<std::mutex> lk(append_mu_);
-            store_ = std::move(o.store_);
-            stream_ = o.stream_;
-            writable_ = o.writable_;
-            next_seq_ = o.next_seq_;
-        }
-        return *this;
+        : store_(std::move(o.store_)), stream_(o.stream_), writable_(o.writable_) {
+        o.writable_ = false;
     }
+    ProcessStream& operator=(ProcessStream&&) = delete;
     ProcessStream(const ProcessStream&) = delete;
     ProcessStream& operator=(const ProcessStream&) = delete;
 
@@ -88,7 +81,8 @@ private:
     std::unique_ptr<logdb::SegmentStore> store_;
     events::StreamRef stream_;
     bool writable_ = false;
-    uint64_t next_seq_ = 0;          // 下一条 seq（open 时从流尾推导；空流 = 0）
+    // 下一条 seq 直接取 store_->head_seq()——写端游标的唯一真相源在 store，
+    // 本类不缓存，杜绝双源漂移（也无 open 时的 O(n) 全量读回）。
     mutable std::mutex append_mu_;   // 单写者短临界区（门禁白名单登记）
 };
 

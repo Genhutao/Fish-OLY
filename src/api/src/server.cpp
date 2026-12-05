@@ -536,7 +536,7 @@ struct Server::Impl {
     struct ConfigChange {
         uint64_t revision = 0;
         uint64_t at_ms = 0;                 // 墙钟（运维观测，不进确定性事实流）
-        std::string actor;                  // 平台 Owner 的 principal id
+        domain::PrincipalId actor{};        // 平台 Owner（强类型，避免 string 往返与静默降级）
         std::string scope;                  // "runtime" / "gateway"
         std::vector<std::string> keys;      // 本补丁触及的键名（不记值，避免敏感配置外泄）
     };
@@ -576,7 +576,7 @@ struct Server::Impl {
         if (process_stream_ == nullptr) return;
         process::ConfigPatched v;
         v.revision = change.revision;
-        v.actor = domain::PrincipalId::from_string(change.actor).value_or(domain::PrincipalId{});
+        v.actor = change.actor;
         v.scope = change.scope;
         v.keys = change.keys;
         if (auto r = process_stream_->append_config_patched(v); !r) {
@@ -934,7 +934,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             bj::object e;
             e["revision"] = c.revision;
             e["at_ms"] = c.at_ms;
-            e["actor"] = c.actor;
+            e["actor"] = c.actor.str();
             e["scope"] = c.scope;
             e["keys"] = std::move(keys);
             arr.push_back(std::move(e));
@@ -1176,7 +1176,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             auto r = impl.owner->apply_runtime_patch(rp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
             Server::Impl::ConfigChange change{impl.owner->config_revision(), impl.wall_ms(),
-                                              actor->str(), "runtime", std::move(rt_keys)};
+                                              *actor, "runtime", std::move(rt_keys)};
             impl.record_config_change(change);
             impl.record_config_fact(change);   // 进程流持久审计面
         }
@@ -1188,7 +1188,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             auto r = impl.owner->apply_gateway_caps(gp);
             if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
             Server::Impl::ConfigChange change{impl.owner->config_revision(), impl.wall_ms(),
-                                              actor->str(), "gateway", std::move(gw_keys)};
+                                              *actor, "gateway", std::move(gw_keys)};
             impl.record_config_change(change);
             impl.record_config_fact(change);   // 进程流持久审计面
         }

@@ -64,6 +64,8 @@ TEST_CASE("process：append → replay 往返 + 只读拒绝 + 重启不丢", "[
         REQUIRE(ps.has_value());
         CHECK(ps->committed_seq() == 0);
 
+        // seq 由 store.head_seq() 单一真相源分配：空流首条 = 0，逐条 +1。
+        // 这直接证伪"ProcessStream 自缓存 next_seq_ 与 store 双源漂移"的旧隐患。
         const auto s1 = ps->append_config_patched(mk(1, "runtime", {"deadline_ms"}));
         REQUIRE(s1.has_value());
         CHECK(*s1 == 0);   // 进程流首条 seq = 0（与会话流创世一致）
@@ -102,5 +104,14 @@ TEST_CASE("process：append → replay 往返 + 只读拒绝 + 重启不丢", "[
         REQUIRE(d.has_value());
         CHECK(d->revision == 2);
         CHECK(d->scope == "gateway");
+
+        // 重开后继续追加：seq 必须严格接续（2），不能从 0 重来或漂移。
+        const auto s3 = reopened->append_config_patched(mk(3, "runtime", {"max_tokens"}));
+        REQUIRE(s3.has_value());
+        CHECK(*s3 == 2);
+        const auto after = reopened->replay(0, 100);
+        REQUIRE(after.has_value());
+        REQUIRE(after->size() == 3);
+        CHECK((*after)[2].seq == 2);
     }
 }

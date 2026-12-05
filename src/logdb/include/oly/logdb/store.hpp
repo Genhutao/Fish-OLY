@@ -55,6 +55,10 @@ public:
     // 完成游标（05 §3：由它驱动发布与应答）。空 = 尚无已提交记录。
     std::optional<uint64_t> committed_seq() const noexcept { return committed_; }
 
+    // 写端下一条待写 seq（append 用 stream 分配时的权威来源）。空流 = start_seq。
+    // 只读、无副作用；调用方据此构造 envelope.seq，避免自行推导造成双源漂移。
+    uint64_t head_seq() const noexcept { return head_seq_; }
+
     // 从 from_seq（含）读取至多 limit 条。**E2.5 段索引快路径**：索引命中的
     // from_seq 直接 seek 到所属批次，跳过前置全链解码（链校验从索引锚点起算——
     // 锚点在建立索引时已全链校验）；未命中/从头读才走全链路径。
