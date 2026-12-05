@@ -696,6 +696,55 @@ TEST_CASE("API e2e：REST 全链 + WS 事件流", "[golden][api]") {
         }
     }
 
+    {
+        // L1 迁移运维入口：route 只读读面 + 平台 Owner 门禁 + 只受理不等待
+        const std::vector<std::pair<std::string, std::string>> rh{
+            {"Authorization", "Bearer tok-root"}};
+        const std::vector<std::pair<std::string, std::string>> ph{
+            {"Authorization", "Bearer tok-persona"}};
+        const std::string route_url = "/v1/sessions/" + sid.str() + "/route";
+        const auto r0 = http_call(*port, http::verb::get, route_url, {}, rh);
+        REQUIRE(r0.result_int() == 200);
+        const auto rv = bj::parse(http_body(r0));
+        CHECK(bj::value_to<uint64_t>(rv.at("shard_count")) == 2);   // cfg.session_loops = 2
+        CHECK(bj::value_to<bool>(rv.at("bound")));
+        CHECK(bj::value_to<bool>(rv.at("resident")));
+        CHECK_FALSE(bj::value_to<bool>(rv.at("migrating")));
+        const auto cur_shard = bj::value_to<uint64_t>(rv.at("shard"));
+
+        const std::string mig_url = "/v1/sessions/" + sid.str() + "/migrate";
+        // 跨分片搬会话是全局运维动作：非平台 Owner 一律 403
+        CHECK(http_call(*port, http::verb::post, mig_url, R"({"target_shard":1})", ph)
+                  .result_int() == 403);
+        // 参数边界：越界 400；当前分片 409（未受理 ≠ 错误，调用方无需重试）
+        CHECK(http_call(*port, http::verb::post, mig_url, R"({"target_shard":9})", rh)
+                  .result_int() == 400);
+        CHECK(http_call(*port, http::verb::post, mig_url,
+                        R"({"target_shard":)" + std::to_string(cur_shard) + "}", rh)
+                  .result_int() == 409);
+
+        // 合法迁移：202 = 已排入。重试覆盖"此刻恰有未落盘事实"（export 会拒绝）
+        const uint64_t dst_shard = cur_shard == 0 ? 1 : 0;
+        const std::string mig_body =
+            R"({"target_shard":)" + std::to_string(dst_shard) + "}";
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::post, mig_url, mig_body, rh);
+            return r.result_int() == 202;
+        }));
+        // 完成判据只有 route 读面：bound 指向目标且目标已驻留
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::get, route_url, {}, rh);
+            if (r.result_int() != 200) return false;
+            const auto v = bj::parse(http_body(r));
+            return bj::value_to<uint64_t>(v.at("shard")) == dst_shard &&
+                   bj::value_to<bool>(v.at("resident"));
+        }));
+        // 新落点确实受理命令（迁移不是"搬完就坏"）
+        CHECK(http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                        R"({"text":"迁移之后还在吗？"})", rh)
+                  .result_int() == 202);
+    }
+
     s.stop();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

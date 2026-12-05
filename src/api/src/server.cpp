@@ -1779,6 +1779,84 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── GET /v1/sessions/{id}/route —— 会话归属分片（01 §9 运维读面）─────
+    // 迁移是异步的：本读面是**唯一**的完成判据。`bound` = 路由表指向哪儿；
+    // `resident` = 该分片上是否真有运行时。窗口内 bound 已指新分片而 resident
+    // 仍为 false —— 这不是不一致，而是迁移正在搬（调用方应重试而非报错）。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "route") {
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto snap = impl.identity().snapshot();
+        const auto* acc = snap->session(*sid);
+        if (acc == nullptr) return err_res(404, "not_found", "session not found");
+        const auto d = domain::check(*snap, *acc, domain::Action::ReadSession, *actor);
+        if (!d.allow) return err_res(403, "forbidden", d.reason);
+        auto* host = impl.host();
+        if (host == nullptr) return err_res(503, "unavailable", "session host not assembled");
+        const auto shard = host->loop_of(*sid);
+        const bool resident = host->session(*sid) != nullptr;
+        bj::object out;
+        out["session_id"] = sid->str();
+        out["shard_count"] = static_cast<uint64_t>(host->shard_count());
+        out["bound"] = shard.has_value();
+        if (shard.has_value()) out["shard"] = static_cast<uint64_t>(*shard);
+        out["resident"] = resident;
+        // 迁移窗口（已改绑但目标尚未恢复）：命令此时会被拒，重试即可
+        out["migrating"] = shard.has_value() && !resident;
+        return json_res(200, std::move(out));
+    }
+
+    // ── POST /v1/sessions/{id}/migrate —— 运行期跨分片迁移（平台 Owner）──
+    // 只受理不等待：迁移链跨两个 loop 异步执行（源导出+落事实+冻结 → 目标恢复+导入）。
+    // 202 的语义是"已排入"，完成判据只有 route 读面 —— 不在这里假装知道结果。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "migrate") {
+        // 跨分片搬会话是全局运维动作（影响别人的 loop 负载），只给平台 Owner。
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "session migration is owner-only");
+        }
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto* host = impl.host();
+        if (host == nullptr) return err_res(503, "unavailable", "session host not assembled");
+        auto body = body_object(req);
+        if (!body || !body->contains("target_shard")) {
+            return err_res(400, "validation_failed", "target_shard required");
+        }
+        const auto& tv = (*body)["target_shard"];
+        if (!tv.is_number()) {
+            return err_res(400, "validation_failed", "target_shard must be a number");
+        }
+        const double td = tv.to_number<double>();
+        if (td < 0.0 || td >= static_cast<double>(host->shard_count()) ||
+            td != static_cast<double>(static_cast<std::size_t>(td))) {
+            return err_res(400, "validation_failed", "target_shard out of range");
+        }
+        const auto target_shard_idx = static_cast<std::size_t>(td);
+        const auto from = host->loop_of(*sid);
+        const std::string sid_str = sid->str();
+        const bool accepted = host->migrate_session(
+            *sid, target_shard_idx, *actor, [sid_str](Result<void> r) {
+                if (!r) {
+                    // 失败只在日志与"out 有 in 无"的事实对比里可见：不伪造成功响应。
+                    OLY_LOG_WARN(api, "session migrate failed sid={} code={} what={}", sid_str,
+                                 r.error().code, r.error().message);
+                }
+            });
+        if (!accepted) {
+            return err_res(409, "conflict",
+                           "migration not accepted (already on target shard, or session absent)");
+        }
+        bj::object out;
+        out["accepted"] = true;
+        out["session_id"] = sid_str;
+        if (from.has_value()) out["from_shard"] = static_cast<uint64_t>(*from);
+        out["target_shard"] = static_cast<uint64_t>(target_shard_idx);
+        out["note"] = "completion is observable via GET /v1/sessions/{id}/route";
+        return json_res(202, std::move(out));
+    }
+
     // 角色字符串解析：owner/admin/member 三值，非法返回 nullopt（不静默降级为 Member）。
     auto parse_role = [](const std::string_view s) -> std::optional<domain::SessionRole> {
         if (s == "owner") return domain::SessionRole::Owner;

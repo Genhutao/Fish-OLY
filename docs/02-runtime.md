@@ -95,6 +95,9 @@ HTTP REST + WebSocket。Bearer 鉴权；写操作返回 `202 {command_id}`，事
            PUT  /v1/sessions/{id}/read
 消息       POST/GET /v1/sessions/{id}/messages · GET /v1/sessions/{id}/events
            GET /v1/sessions/{id}/state?at_seq=（时间旅行投影）· POST /v1/messages/{id}:recall
+           GET /v1/sessions/{id}/route（归属分片：bound/resident/migrating）
+           POST /v1/sessions/{id}/migrate（跨分片迁移，owner-only，202 只受理；
+           完成判据 = route 读面的 shard/resident）
 记忆       GET /v1/sessions/{id}/memory · GET /v1/sessions/{id}/memory/explain
            POST /v1/sessions/{id}/memory/reviews
 配置       GET/PUT /v1/configs/{scope} · DELETE /v1/configs/{scope}/{key}
