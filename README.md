@@ -11,6 +11,7 @@
 | [03-decisions.md](docs/03-decisions.md) | 决策结果与状态；§22 保留全部未完成规划（触发条件、执行形态、验收标准） |
 | [04-engineering.md](docs/04-engineering.md) | 工程纪律、执行契约、阻塞规则、性能基线、测试体系 |
 | [05-memory.md](docs/05-memory.md) | 记忆系统：候选 × 覆盖 × 结构化 × 召回 × 重建 |
+| [06-scale-architecture-audit.md](docs/06-scale-architecture-audit.md) | 规模架构审计：设计意图与实现的脱锚、内存崩溃根因与不妥协的高性能重构提案（审计/提案态，未落地） |
 
 源码注释中的 `NN §X` 是按上述文档内保留的原章节编号定位（例如 `01 §2` = 01-architecture.md 的第 01 章第 2 节）。
 

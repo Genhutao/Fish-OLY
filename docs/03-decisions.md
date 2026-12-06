@@ -184,7 +184,7 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | **已接**：档位目录 → 计费树授予 → GrantMeter 第二道硬闸 → 进程流事实/启动重放 → owner-only REST 水位；计量随进程窗口重置（与既有 Ledger 同语义） |
 | M3 生态 | 串门 | —（首片已落地，见下） | 访客令牌只进独立 VisitRegistry（不进 Auth → 无法打普通 API）；公开场景切片只投影 canon + 有界消息尾窗；回归摘要确定性；进程流 visit.granted/returned 审计 |
-| M3 生态 | 规模 | 多节点水平扩展压测至集群目标、移动端 WS 调优 | 1k 会话冒烟 |
+| M3 生态 | 规模 | 多节点水平扩展压测至集群目标、移动端 WS 调优 | 1k 会话冒烟；**规模压测触发架构审计**：连续两次内存崩溃，取证确认实现背弃 `≪ O(n)`/组提交收敛/`<10KB 热态` 三条原始约束，见 [06-scale-architecture-audit.md](06-scale-architecture-audit.md)。换出方案被否决为"掩盖根因"，改走结构性重构 P-A～P-F（审计/提案态，未落地） |
 
 退出标准见 §13.1；公网前必须完成内容分级与审核举报闭环。
 
