@@ -42,6 +42,10 @@
 - 复制批量载荷（`src/replica`）：u32 count + (u32 len + `encode_envelope` 原文)*。每帧自带
   hash（`decode_envelope` 校验），截断/错位由长度与逐帧校验发现，不再叠 crc——链本身就是
   完整性证明。帧数上界 `kMaxBatchFrames` 在分配前挡住"4 字节 count 换巨量内存"的坏包。
+- 串门凭据隔离（`src/visit/visit.hpp`）：访客令牌**不进 Auth 表**，只在独立定容 RCU 注册表
+  里；`resolve` 同时校验指纹、会话绑定与到期（注入时钟）。公开场景切片只投影 canon +
+  有界消息尾窗（E2.2 可见表同源），成员/角色/presence/内部事实一个都不外泄。回归摘要对
+  seen_seqs 去重+升序后 sha256——"同一段历史同一指纹"，访问顺序不影响审计结论。
 - 跨节点交接载荷（`src/session/handoff.cpp`）：状态字段序与 `digest_migratable` 同源，
   附可传输字段指纹（不含策略对象）+ 源侧完整指纹（含驱动身份）；事件流副本用段记录
   wire 附带，目标侧逐条验哈希 + `append_replicated` 验链。cutoff 必须指向流尾（out 事实

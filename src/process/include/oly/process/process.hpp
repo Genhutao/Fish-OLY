@@ -19,6 +19,7 @@
 
 #include "oly/codec/codec.hpp"
 #include "oly/core/id.hpp"
+#include "oly/visit/visit.hpp"
 #include "oly/core/result.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/events/envelope.hpp"
@@ -95,6 +96,10 @@ public:
 
     // 追加一条 envelope.applied 事实（平台承诺边界变更），返回分配的 seq。
     Result<uint64_t> append_envelope_applied(const EnvelopeApplied& v);
+
+    // 串门审计事实：visit.granted / visit.returned（M3 生态）。
+    Result<uint64_t> append_visit_granted(const visit::GrantedFact& v);
+    Result<uint64_t> append_visit_returned(const visit::ReturnedFact& v);
 
     // 按位点读事件（含全链哈希校验，由 store 保证）；与 append 互斥。
     Result<std::vector<events::EventEnvelope>> replay(uint64_t since, std::size_t limit) const;

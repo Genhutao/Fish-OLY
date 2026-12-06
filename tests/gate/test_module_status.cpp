@@ -49,6 +49,9 @@ constexpr Module kModules[] = {
      "主备复制：发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标）；收包侧验证"
      "而不重封链（append_replicated）；GET /v1/replica/status + POST /v1/replica/sync；"
      "接管 = 用 replica_root 当 store_root 起恢复（e2e 有 kill 演练）"},
+    {"visit", Status::Wired,
+     "串门协议：独立定容 RCU 访客注册表（令牌不进 Auth）+ 公开场景切片 + 确定性回归摘要 + "
+     "进程流 visit.granted/returned 审计；owner-only 授予/台账 + e2e 覆盖跨会话与提权拒绝"},
     {"schedule", Status::Experimental, "宿主级排程：缺 caller-driven 后台车道调用方"},
     {"artifact", Status::Experimental, "版本化制品：内置工具为纯函数，无热重载需求"},
     {"tier", Status::Wired,

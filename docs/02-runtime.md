@@ -123,6 +123,13 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
            需要 handoff_peer_node/port 装配发送面、目标 handoff_listen=true）
            POST /v1/replica/sync（手动追平一轮，owner-only + admin scope；
            与复制线同一条 pass，不另写一套同步逻辑）
+           POST /v1/sessions/{id}/visits（串门：owner 授予访客令牌，owner-only + admin scope；
+           令牌只进 VisitRegistry、不进 Auth，不能用于普通 API/WS）
+           GET  /v1/sessions/{id}/visits/scene（X-Visit-Token 读公开场景切片：canon + 最近
+           N 条消息；不含成员/角色/presence/内部态；令牌绑单会话 + 到期即拒）
+           POST /v1/sessions/{id}/visits/return（X-Visit-Token 提交 seen_seqs → 确定性回归
+           摘要 + visit.returned 审计 + 令牌撤销）
+           GET  /v1/visits/status（串门台账，owner-only + admin scope）
            GET /v1/rpc/status（传输读面，owner-only：calls/failures + 物理建连数 /
            成功复用数 / 池满 / 陈旧摘除；`enabled=false` = 本节点无发送面）
            （未接：GET/PUT /v1/configs/{scope}、DELETE /v1/configs/{scope}/{key}）

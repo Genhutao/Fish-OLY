@@ -128,6 +128,14 @@ Result<uint64_t> ProcessStream::append_envelope_applied(const EnvelopeApplied& v
     return append_fact(kEnvelopeApplied, v.actor, encode_envelope_applied(v));
 }
 
+Result<uint64_t> ProcessStream::append_visit_granted(const visit::GrantedFact& v) {
+    return append_fact(visit::kVisitGranted, v.host, visit::encode_granted(v));
+}
+
+Result<uint64_t> ProcessStream::append_visit_returned(const visit::ReturnedFact& v) {
+    return append_fact(visit::kVisitReturned, v.visitor, visit::encode_returned(v));
+}
+
 Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t since,
                                                                   const std::size_t limit) const {
     if (store_ == nullptr) return unexpected(err("process:not-open", "process stream not open"));

@@ -1023,6 +1023,68 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // GET /v1/sessions/{id}/visits/scene —— 访客读公开场景切片。
+    // 访客令牌走 X-Visit-Token（不是 Authorization）——两把钥匙不混淆；
+    // 该路由**不经 Auth 门槛**，因为访客凭据刻意不在 Auth 表里。
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[1] == "sessions" &&
+        seg[3] == "visits" && seg[4] == "scene") {
+        const std::string_view vt = req["X-Visit-Token"];
+        if (vt.empty()) return err_res(401, "unauthorized", "visit token required");
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto g = impl.owner->visit_resolve(api::token_fingerprint(vt), *sid,
+                                                 impl.owner->api_now_us() / 1000);
+        if (!g.has_value()) {
+            return err_res(403, "visit_invalid", "unknown, expired, or cross-session visit token");
+        }
+        const auto* sess = impl.owner->registry().session(*sid);
+        if (sess == nullptr) return err_res(404, "not_found", "session not found");
+        const auto slice = visit::public_scene(*sess, g->scene_limit);
+        bj::array rows;
+        for (const auto& row : slice.rows) {
+            rows.emplace_back(bj::object{{"seq", row.seq},
+                                         {"actor", id_str(row.actor.bytes())},
+                                         {"text", row.text}});
+        }
+        bj::object out{{"session_id", sid->str()}, {"canon", slice.canon},
+                       {"rows", std::move(rows)}, {"digest", slice.digest},
+                       {"visitor", g->visitor.str()}};
+        return json_res(200, std::move(out));
+    }
+
+    // POST /v1/sessions/{id}/visits/return —— 访客回归：提交看到的行 seq → 回归摘要 + 审计。
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[1] == "sessions" &&
+        seg[3] == "visits" && seg[4] == "return") {
+        const std::string_view vt = req["X-Visit-Token"];
+        if (vt.empty()) return err_res(401, "unauthorized", "visit token required");
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        const auto g = impl.owner->visit_resolve(api::token_fingerprint(vt), *sid,
+                                                 impl.owner->api_now_us() / 1000);
+        if (!g.has_value()) return err_res(403, "visit_invalid", "invalid visit token");
+        auto body = body_object(req);
+        if (!body || !body->contains("seen_seqs")) {
+            return err_res(400, "validation_failed", "seen_seqs required");
+        }
+        if (!(*body)["seen_seqs"].is_array()) {
+            return err_res(400, "validation_failed", "seen_seqs must be an array");
+        }
+        std::vector<uint64_t> seen;
+        for (const auto& v : (*body)["seen_seqs"].as_array()) {
+            if (!v.is_number()) return err_res(400, "validation_failed", "bad seq");
+            seen.push_back(bj::value_to<uint64_t>(v));
+        }
+        const uint64_t digest = visit::return_digest(*sid, g->visitor, seen);
+        // 审计事实由 Server 统一落（失败只告警），随后撤销令牌——回归是一次性动作。
+        if (auto r = impl.owner->record_visit_returned(*sid, g->visitor, digest, seen.size()); !r) {
+            return err_res(500, "visit_audit_failed", r.error().message);
+        }
+        (void)impl.owner->visit_revoke(api::token_fingerprint(vt));
+        bj::object out{{"session_id", sid->str()}, {"digest", digest},
+                       {"rows", seen.size()}, {"revoked", true}};
+        return json_res(200, std::move(out));
+    }
+
     // ── 鉴权门槛（以下端点全部需要 Bearer）─────────────────────────
     // 服务令牌的 scope 门槛在这里统一裁决：读方法要 read，其它要 reply。
     // 平台运维动作（迁移/恢复）在各自路由再查 admin——scope 逐层收紧，不互相隐含。
@@ -2343,6 +2405,58 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(202, std::move(out));
     }
 
+    // ── 串门（M3）：访客令牌与公开场景切片 ──
+    // POST /v1/sessions/{id}/visits —— Owner 授予访客令牌（owner + admin scope）。
+    // 令牌只进 VisitRegistry、不进 Auth → 无法用于任何普通 API/WS 路由。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
+        seg[3] == "visits") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "visit grant is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("visitor_principal_id")) {
+            return err_res(400, "validation_failed", "visitor_principal_id required");
+        }
+        const auto visitor = parse_pid(bj::value_to<std::string>((*body)["visitor_principal_id"]));
+        if (!visitor.has_value()) return err_res(400, "validation_failed", "bad visitor id");
+        const uint64_t now = impl.owner->api_now_us() / 1000;
+        uint64_t ttl = 0;
+        if (body->contains("ttl_ms")) ttl = bj::value_to<uint64_t>((*body)["ttl_ms"]);
+        std::uint32_t limit = 0;
+        if (body->contains("scene_limit")) {
+            const auto v = bj::value_to<uint64_t>((*body)["scene_limit"]);
+            if (v == 0 || v > 4096) return err_res(400, "validation_failed", "scene_limit out of range");
+            limit = static_cast<std::uint32_t>(v);
+        }
+        const auto sid = SessionId::from_string(seg[2]);
+        if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
+        auto r = impl.owner->issue_visit(*sid, *visitor, *actor, now, ttl, limit);
+        if (!r) return err_res(409, "visit_grant_failed", r.error().code + ": " + r.error().message);
+        bj::object out{{"token", *r}, {"session_id", sid->str()},
+                       {"visitor", visitor->str()}, {"issued_ms", now}};
+        if (ttl != 0) out["expires_ms"] = now + ttl;
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/visits/status —— owner-only 台账读面（容量/活跃/过期/撤销）
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "visits" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "visit status is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        const auto st = impl.owner->visit_status();
+        bj::object out{{"issued", st.issued}, {"revoked", st.revoked},
+                       {"capacity", st.capacity}, {"active", st.active},
+                       {"expired", st.expired}};
+        return json_res(200, std::move(out));
+    }
+
     // ── POST /v1/sessions/{id}/handoff —— 跨节点会话交接（平台 Owner）──
     // 源导出 self-contained 交接单（含事件流副本）→ RPC 送目标 → 目标重建后落 in 事实。
     // 同步等待远端回执（有界 30s），因为"交接成功"必须有目标侧确认——
@@ -3519,6 +3633,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     }
     s->rate_limiter_ = std::make_unique<RateLimiter>(cfg.api_rate);
     s->api_audit_ = std::make_unique<ApiAudit>(cfg.api_audit_capacity);
+    s->visits_ = std::make_unique<visit::VisitRegistry>(cfg.visit_capacity);
     s->platform_owner_ = cfg.platform_owner;
     // 工具面默认装配（P15/P17）：内置确定性工具注册 + 向 ToolHost 声明。
     // 三者（registry/executor/host）必须在生产装配，否则模型拿到的声明集为空，
@@ -3757,6 +3872,79 @@ rpc::Handler Server::make_handoff_handler() {
         if (!r) return rpc::Response{500, r.error().code + ": " + r.error().message};
         return rpc::Response{200, "ok"};
     };
+}
+
+std::optional<visit::Grant> Server::visit_resolve(const uint64_t fingerprint,
+                                                  const domain::SessionId sid,
+                                                  const uint64_t now_ms) const {
+    if (visits_ == nullptr) return std::nullopt;
+    return visits_->resolve(fingerprint, sid, now_ms);
+}
+
+bool Server::visit_revoke(const uint64_t fingerprint) {
+    if (visits_ == nullptr) return false;
+    return visits_->revoke(fingerprint);
+}
+
+Result<void> Server::record_visit_returned(const domain::SessionId sid,
+                                           const domain::PrincipalId visitor,
+                                           const uint64_t digest, const uint64_t rows) {
+    if (impl_ == nullptr || impl_->process_stream_ == nullptr) return {};   // 无审计面 = 旁路
+    visit::ReturnedFact f;
+    f.session = sid;
+    f.visitor = visitor;
+    f.digest = digest;
+    f.rows = rows;
+    f.returned_ms = api_now_us() / 1000;
+    if (auto r = impl_->process_stream_->append_visit_returned(f); !r) return unexpected(r.error());
+    return {};
+}
+
+visit::VisitRegistry::Status Server::visit_status() const {
+    if (visits_ == nullptr) return {};
+    return visits_->status(api_now_us() / 1000);
+}
+
+Result<std::string> Server::issue_visit(const domain::SessionId sid,
+                                        const domain::PrincipalId visitor,
+                                        const domain::PrincipalId host, const uint64_t now_ms,
+                                        const uint64_t ttl_ms, const std::uint32_t scene_limit) {
+    if (visits_ == nullptr) {
+        return unexpected(err("visit:not-configured", "visit registry not assembled"));
+    }
+    const auto* sess = registry().session(sid);
+    if (sess == nullptr) return unexpected(err("visit:no-session", "session not found"));
+    // 访客必须是已知身份（避免给不存在的主体发令牌 → 审计断链）。
+    if (identity_.get() != nullptr && identity_->snapshot()->principal(visitor) == nullptr) {
+        return unexpected(err("visit:no-visitor", "visitor principal not found"));
+    }
+    const std::string token = "vis-" + UlidFactory{}.next().str();
+    const uint64_t fp = api::token_fingerprint(token);
+    visit::Grant g;
+    g.fingerprint = fp;
+    g.session = sid;
+    g.visitor = visitor;
+    g.host = host;
+    g.issued_ms = now_ms;
+    g.expires_ms = ttl_ms == 0 ? 0 : now_ms + ttl_ms;
+    g.scene_limit = scene_limit == 0 ? cfg_.visit_scene_limit : std::min<uint32_t>(
+                                                                 scene_limit, cfg_.visit_scene_limit);
+    if (auto r = visits_->issue(g); !r) return unexpected(r.error());
+    // 审计：进程流落 visit.granted（append 失败只告警，授予已生效——与 config 同纪律）。
+    if (impl_ != nullptr && impl_->process_stream_ != nullptr) {
+        visit::GrantedFact f;
+        f.session = sid;
+        f.visitor = visitor;
+        f.host = host;
+        f.fingerprint = fp;
+        f.issued_ms = g.issued_ms;
+        f.expires_ms = g.expires_ms;
+        f.scene_limit = g.scene_limit;
+        if (auto a = impl_->process_stream_->append_visit_granted(f); !a) {
+            OLY_LOG_WARN(api, "process append visit.granted failed: {}", a.error().message);
+        }
+    }
+    return token;
 }
 
 Result<void> Server::run_handoff(const domain::SessionId id, const domain::PrincipalId actor) {

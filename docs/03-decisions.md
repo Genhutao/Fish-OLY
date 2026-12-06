@@ -113,6 +113,15 @@ A / B1 / C1–C3 / E1–E11 与 D0 / D1 / D2 均已落地。未完项不再维�
   双面确认（out/in 事实 digest 相同、目标 resident、历史零丢失、目标可继续写）。
   不是"重放恢复"冒充迁移——运行态队列/时钟/驱动都显式搬运/重建。
 
+**串门（Visit）协议首片（M3 生态）**：`src/visit` 的 `VisitRegistry` 是独立 RCU 定容注册表
+（容量装配期 `visit_capacity`，满即 `visit:table-full`）——**访客令牌从不进 Auth 表**，因此拿它
+打任何普通 REST/WS 路由都是 401；这是权限面的根，不靠 scope 约定。`POST /v1/sessions/{id}/visits`
+（owner + admin）授予令牌，`GET .../visits/scene` 用 `X-Visit-Token` 读**公开场景切片**：只含
+canon + 最近 N 条消息（E2.2 可见表同源），不含成员表/角色/presence/内部事实/审计。`POST
+.../visits/return` 提交 seen_seqs → 确定性回归摘要（去重+升序，访问顺序无关）+ 进程流
+`visit.returned` 审计 + 令牌撤销（一次性）。`GET /v1/visits/status` owner-only 台账。
+反证：去掉 resolve 的会话绑定 → 跨会话单测与 e2e 按预测红。
+
 **开放 API 速率面 + 独立审计**（M2 开放 API 收口）：`RateLimiter` 用 GCRA 单原子 CAS
 （tat = 理论到达时间，容忍 = (burst-1)×emission——写成 burst×emission 会多放一次），按令牌
 指纹定容分桶（装配期 `OLY_API_RATE_SLOTS`，槽满 = `rate:table-full` 而非扩容）；`rate_per_s=0`
@@ -163,7 +172,7 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 陈旧检测/重连 + 传输层不重放业务 + `GET /v1/rpc/status`（反证三组覆盖）。`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | 配额账本与水位读面 |
-| M3 生态 | 串门 | Visit 协议：访客令牌、公开场景切片、回归摘要、审计 | — |
+| M3 生态 | 串门 | —（首片已落地，见下） | 访客令牌只进独立 VisitRegistry（不进 Auth → 无法打普通 API）；公开场景切片只投影 canon + 有界消息尾窗；回归摘要确定性；进程流 visit.granted/returned 审计 |
 | M3 生态 | 规模 | 多节点水平扩展压测至集群目标、移动端 WS 调优 | 1k 会话冒烟 |
 
 退出标准见 §13.1；公网前必须完成内容分级与审核举报闭环。

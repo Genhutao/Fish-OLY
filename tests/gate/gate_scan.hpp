@@ -74,7 +74,9 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // B9 现存锁（M2-3 RCU 家族清除计划内：server.cpp 两把为 acl/fan 快照锁，
         // 逐一把移除后逐条撤登记）
         // auth/router 已改 RCU（读侧原子快照无锁）；余下为写侧 COW 串行化
+        {"src/visit/include/oly/visit/visit.hpp", "std::mutex", "访客注册表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/api/include/oly/api/auth.hpp", "std::mutex", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
+        {"src/visit/src/visit.cpp", "std::scoped_lock", "访客注册表写侧 COW 串行化（issue/revoke）"},
         {"src/api/include/oly/api/auth.hpp", "std::scoped_lock", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/api/src/server.cpp", "std::mutex", "B9 acl/fan 快照锁 → M2-3 RCU"},
         {"src/api/src/server.cpp", "std::scoped_lock", "B9 acl/fan 快照锁 → M2-3 RCU"},

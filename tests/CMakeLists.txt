@@ -56,6 +56,7 @@ add_executable(oly_tests
     unit/test_envelope_rollout.cpp
     unit/test_migrate_state.cpp
     unit/test_handoff.cpp
+    unit/test_visit.cpp
     unit/test_world_ref.cpp
     unit/test_drain_polling.cpp
     unit/test_gateway_caps.cpp
@@ -114,7 +115,8 @@ add_executable(oly_tests
     golden/test_replica_takeover_e2e.cpp
     golden/test_api_rate_e2e.cpp
     golden/test_closeout_e2e.cpp
-    golden/test_handoff_e2e.cpp)
+    golden/test_handoff_e2e.cpp
+    golden/test_visit_e2e.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core

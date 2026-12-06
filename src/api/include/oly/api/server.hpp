@@ -29,6 +29,7 @@
 #include "oly/session/toolhost.hpp"
 #include "oly/tier/file_sink.hpp"
 #include "oly/tier/service.hpp"
+#include "oly/visit/visit.hpp"
 #include "oly/tool/builtin_tools.hpp"
 #include "oly/tool/tool_executor.hpp"
 
@@ -78,6 +79,9 @@ struct ServerConfig {
     // 目标侧重建驱动（空 = 只接受无装配物的会话；有驱动则显式拒绝）
     std::function<std::unique_ptr<session::AutonomyDriver>(domain::PrincipalId)> rebuild_driver;
     std::function<session::PreStepHook()> rebuild_pre_step;
+    // 串门（M3）：访客令牌注册表容量（装配期定容，满即拒）与单次场景切片上限。
+    std::size_t visit_capacity = 256;
+    std::uint32_t visit_scene_limit = 64;
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
     std::size_t session_loops = 2;
@@ -335,6 +339,18 @@ public:
     }
     bool handoff_send_enabled() const noexcept { return handoff_transport_ != nullptr; }
     uint16_t handoff_port() const noexcept { return handoff_port_; }
+
+    // 串门读面（owner-only）：访客授予台账状态。
+    visit::VisitRegistry::Status visit_status() const;
+    std::optional<visit::Grant> visit_resolve(uint64_t fingerprint, domain::SessionId sid,
+                                              uint64_t now_ms) const;
+    bool visit_revoke(uint64_t fingerprint);
+    Result<void> record_visit_returned(domain::SessionId sid, domain::PrincipalId visitor,
+                                       uint64_t digest, uint64_t rows);
+    // 测试注入：按已知 token 授予访客（生产走 REST；避免测试依赖 token 指纹细节）。
+    Result<std::string> issue_visit(domain::SessionId sid, domain::PrincipalId visitor,
+                                    domain::PrincipalId host, uint64_t now_ms, uint64_t ttl_ms,
+                                    std::uint32_t scene_limit);
     // 供测试/运维直接驱动一次端到端交接（源导出 → RPC → 目标导入）。
     Result<void> run_handoff(domain::SessionId id, domain::PrincipalId actor);
     // 交接 RPC handler（挂在 handoff TcpServer 上）。
@@ -417,6 +433,7 @@ private:
     std::unique_ptr<rpc::TcpTransport> handoff_transport_;
     std::unique_ptr<rpc::TcpServer> handoff_server_;
     uint16_t handoff_port_ = 0;
+    std::unique_ptr<visit::VisitRegistry> visits_;
     quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
     uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
     // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——
