@@ -264,4 +264,6 @@ python -I bench/receipt_probe.py --server build/win-release/src/app/oly-server.e
 
 本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加新增 `[shared-session-journal],[shared-journal]`）**93 个用例、23,991 条断言**全部通过；其中新增 2 个共享日志用例、156 条断言覆盖同一 WAL 双流确认与重开、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
 
-探针实测通过：启动标记为 `session_store=shared`，收到持久回执后强退（退出码 1）；同目录重开仍选同一会话，原键重试返回原 `command_id` 与 `seq`，同键异载荷返回 409，历史仅一条原消息，未创建每会话段目录。未重跑吞吐基准。
+探针实测通过：启动标记为 `session_store=shared`，收到持久回执后强退（退出码 1）；同目录重开仍选同一会话，原键重试返回原 `command_id` 与 `seq`，同键异载荷返回 409，历史仅一条原消息，未创建每会话段目录。
+
+共享日志单流有界负载（1 KiB、ready 派发、`coalesce=0`）：200 条 @40/s 与 600 条 @200/s 均 `all_confirmed`；200/s 档 accepted→confirmed p99 34.6 ms、端到端 p99 49.6 ms，吞吐 197.4/s。该延迟含探针 20 ms 轮询，不是极限压测。
