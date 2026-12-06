@@ -26,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -252,6 +253,46 @@ int main(const int argc, char** argv) {
                      quota_limits.world.cap,
                      static_cast<unsigned long long>(quota_limits.world.window_ms));
     }
+    // 商业（M3）：订阅档位目录由部署下发，格式 `id:grant:period_ms[,...]`。
+    // 解析失败整体退出——半份目录会让订阅授予与启动重放得出两套账。
+    cfg.billing_capacity = size_from_env("OLY_BILLING_CAPACITY", 4096, 1, 1u << 20);
+    cfg.billing_headroom_bps =
+        static_cast<uint32_t>(size_from_env("OLY_BILLING_HEADROOM_BPS", 1000, 0, 10000));
+    if (const char* tiers_env = std::getenv("OLY_BILLING_TIERS");
+        tiers_env != nullptr && *tiers_env != '\0') {
+        std::string_view rest(tiers_env);
+        while (!rest.empty()) {
+            const auto comma = rest.find(',');
+            const auto item = rest.substr(0, comma);
+            const auto colon1 = item.find(':');
+            const auto colon2 = colon1 == std::string_view::npos
+                                    ? std::string_view::npos
+                                    : item.find(':', colon1 + 1);
+            if (colon1 == std::string_view::npos || colon2 == std::string_view::npos) {
+                std::fprintf(stderr, "bad OLY_BILLING_TIERS entry: %.*s\n",
+                             static_cast<int>(item.size()), item.data());
+                return 1;
+            }
+            char* end = nullptr;
+            const std::string grant_s(item.substr(colon1 + 1, colon2 - colon1 - 1));
+            const std::string period_s(item.substr(colon2 + 1));
+            const auto grant = std::strtoull(grant_s.c_str(), &end, 10);
+            if (end == grant_s.c_str() || *end != '\0' || grant == 0) {
+                std::fprintf(stderr, "bad tier grant: %s\n", grant_s.c_str());
+                return 1;
+            }
+            end = nullptr;
+            const auto period = std::strtoull(period_s.c_str(), &end, 10);
+            if (end == period_s.c_str() || *end != '\0' || period == 0) {
+                std::fprintf(stderr, "bad tier period: %s\n", period_s.c_str());
+                return 1;
+            }
+            cfg.billing_tiers.push_back(billing::Tier{
+                std::string(item.substr(0, colon1)), grant, period});
+            if (comma == std::string_view::npos) break;
+            rest.remove_prefix(comma + 1);
+        }
+    }
     // 归档（M2 开放·归档层）：默认 <root>/tier 启用文件 sink（PG sink 的换型实现）。
     // 目录空 = 关闭；`OLY_TIER_DIR` 显式给空串可关闭（测试/易失形态）。
     cfg.tier_interval_ms = static_cast<uint32_t>(
@@ -383,6 +424,8 @@ int main(const int argc, char** argv) {
     gateway::Domain::Deps gdeps;
     gdeps.loop_count = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
     gdeps.ledger = cfg.quota_ledger;   // C1：配额册的唯一写侧（预留-结算）
+    // M3 商业：订阅授予与 Server 共用同一服务（无订阅 = Bypass，有订阅 = 第二道硬闸）。
+    gdeps.grant_meter = s.billing_service();
     gateway::Gateway::Caps gw_caps;
     gw_caps.max_inflight = cfg.gw_max_inflight;
     gw_caps.max_switch = cfg.gw_max_switch;
@@ -498,7 +541,7 @@ int main(const int argc, char** argv) {
     // 跨节点交接（目标侧）：按源侧身份表重建同构驱动。装配物工厂捕获本节点的
     // gateway/工具宿主/计算池——这些在 Server::create 之后才可用，故装配期注入。
     // 工厂返回 nullptr = 无法重建 → import 显式拒绝，绝不静默接受"会话活着但没人说话"。
-    s.set_handoff_rebuilder([&gw_domain, &s, compute = compute.get()](
+    s.set_handoff_rebuilder([&gw_domain, &s, sid, compute = compute.get()](
                                 const domain::PrincipalId persona)
                                 -> std::unique_ptr<session::AutonomyDriver> {
         const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();

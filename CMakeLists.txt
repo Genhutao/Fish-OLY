@@ -76,6 +76,7 @@ add_subdirectory(src/artifact)
 add_subdirectory(src/session)
 add_subdirectory(src/process)
 add_subdirectory(src/visit)
+add_subdirectory(src/billing)
 add_subdirectory(src/api)
 
 # ── 基准（P30 骨架：CI 小规格基线 + 基线曲线落盘）─────────────────────────

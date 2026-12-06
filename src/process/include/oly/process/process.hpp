@@ -17,6 +17,7 @@
 //   ③ 载荷前向兼容：追加字段在尾部，旧读端忽略尾字节。
 #pragma once
 
+#include "oly/billing/billing.hpp"
 #include "oly/codec/codec.hpp"
 #include "oly/core/id.hpp"
 #include "oly/visit/visit.hpp"
@@ -100,6 +101,9 @@ public:
     // 串门审计事实：visit.granted / visit.returned（M3 生态）。
     Result<uint64_t> append_visit_granted(const visit::GrantedFact& v);
     Result<uint64_t> append_visit_returned(const visit::ReturnedFact& v);
+
+    // 商业面事实：billing.subscription.changed（订阅状态唯一真相源）。
+    Result<uint64_t> append_subscription_changed(const billing::SubscriptionFact& v);
 
     // 按位点读事件（含全链哈希校验，由 store 保证）；与 append 互斥。
     Result<std::vector<events::EventEnvelope>> replay(uint64_t since, std::size_t limit) const;

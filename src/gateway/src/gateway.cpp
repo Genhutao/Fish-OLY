@@ -4,12 +4,20 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 
 namespace oly::gateway {
 namespace {
 
 // 与 session/prompt_board 的启发式同思路；网关侧独立一份避免反向依赖
+// 授予侧按整数计量（与 Ledger 的 double 预留同一次估算，向上取整不放松硬闸）。
+uint64_t grant_units(const double estimate) noexcept {
+    if (estimate <= 0.0) return 0;
+    constexpr double kMax = 1e18;   // 避免 double → uint64 上界回绕
+    return static_cast<uint64_t>(std::ceil(std::min(estimate, kMax)));
+}
+
 uint32_t rough_tokens(const std::string_view s) noexcept {
     std::size_t ascii = 0, wide = 0, other = 0;
     std::size_t i = 0;
@@ -73,8 +81,9 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
 }
 
 Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger,
-                 CredentialPool* pool)
-    : provider_(provider), ledger_(ledger), pool_(pool), provider_caps_(provider.caps()) {
+                 CredentialPool* pool, quota::GrantMeter* grant_meter)
+    : provider_(provider), ledger_(ledger), grant_meter_(grant_meter), pool_(pool),
+      provider_caps_(provider.caps()) {
     // P11：构造期把 Caps 编译成不可变快照（后续 apply_compiled 可换手）
     auto compiled = std::make_shared<CompiledConfig>();
     compiled->lane_depth = caps.lane_depth;
@@ -281,6 +290,7 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
 
     // ── 配额硬墙（09 §3.2 预留-结算；09 §5 差异化耗尽语义）─────────
     double estimate = 0.0;
+    uint64_t grant = 0;   // 订阅授予侧预留；0 = 无订阅/未启用
     if (ledger_ != nullptr &&
         (req.on_behalf_of.key() != 0 || req.world_ref.key() != 0)) {
         estimate = static_cast<double>(rough_tokens(req.prompt)) + req.max_tokens;
@@ -298,10 +308,28 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
                               lane, estimate, c_.quota_rejected, c_.quota_dropped);
             return 0;
         }
+        // 第二道账：订阅授予。全局册已预留，这里拒了必须把全局预留退回——
+        // 两本账要么一起占，要么一起不占，绝不留半笔在途。
+        if (grant_meter_ != nullptr && req.on_behalf_of.key() != 0) {
+            const auto gv = grant_meter_->reserve(req.on_behalf_of.key(), grant_units(estimate));
+            if (gv.code == quota::GrantVerdict::Code::Exhausted) {
+                ledger_->release(req.on_behalf_of.key(), req.world_ref.key(), estimate);
+                if (pool_ != nullptr && cred.has_value()) pool_->release(*cred);
+                if (lane <= 1) {
+                    ++c_.quota_rejected;
+                } else {
+                    ++c_.quota_dropped;
+                }
+                OLY_LOG_WARN_RATE(24, 4, gateway, "gw deny kind=grant lane={} estimate={:.0f}",
+                                  lane, estimate);
+                return 0;
+            }
+            grant = gv.granted;
+        }
     }
 
     const auto ref = next_ref_++;
-    lanes_[lane].push_back(Entry{ref, std::move(req), estimate, probe, cred});
+    lanes_[lane].push_back(Entry{ref, std::move(req), estimate, probe, cred, grant});
     ++c_.submitted;
     OLY_LOG_DEBUG(gateway, "gw admit lane={} probe={} ref={} queued={}", lane, probe, ref,
                   queued());
@@ -338,6 +366,10 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
             if (ledger_ != nullptr && entry.estimate > 0.0) {
                 ledger_->release(entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
                                  entry.estimate);
+            }
+            if (entry.grant != 0 && grant_meter_ != nullptr) {
+                grant_meter_->release(entry.req.on_behalf_of.key(), entry.grant);
+                entry.grant = 0;   // settle 不得再结算一次
             }
             OLY_LOG_WARN(gateway, "gw expire ref={} deadline_ms={} wait_ms={}", entry.ref,
                          entry.req.deadline_ms, now_ms - entry.req.deadline_ms);
@@ -478,6 +510,10 @@ std::optional<Completion> Gateway::poll_inflight(const uint64_t now_ms) {
                 ledger_->release(f.entry.req.on_behalf_of.key(), f.entry.req.world_ref.key(),
                                  f.entry.estimate);
             }
+            if (f.entry.grant != 0 && grant_meter_ != nullptr) {
+                grant_meter_->release(f.entry.req.on_behalf_of.key(), f.entry.grant);
+                f.entry.grant = 0;
+            }
             if (f.entry.probe) record_outcome(false, now_ms);
             OLY_LOG_WARN(gateway, "gw expire kind=async ref={} inflight={}", f.entry.ref,
                          in_flight_.size());
@@ -597,9 +633,15 @@ Completion Gateway::settle(Entry& entry, Completion c, const uint64_t now_ms,
     OLY_LOG_DEBUG(gateway, "gw pump ref={} ok={} tin={} tout={} us={}", entry.ref, c.ok,
                   c.tokens_in, c.tokens_out, call_us);
     // 结算：真实用量多退少补（09 §3.2；少补容忍小幅透支）
+    const double actual = static_cast<double>(c.tokens_in) + c.tokens_out;
     if (ledger_ != nullptr && entry.estimate > 0.0) {
         ledger_->settle(now_ms, entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
-                        entry.estimate, static_cast<double>(c.tokens_in) + c.tokens_out);
+                        entry.estimate, actual);
+    }
+    if (entry.grant != 0 && grant_meter_ != nullptr) {
+        grant_meter_->settle(entry.req.on_behalf_of.key(), entry.grant,
+                             grant_units(actual));
+        entry.grant = 0;   // 幂等：换号/重试不得重复结算
     }
     // 熔断滑窗只记供应商结果（deadline 不算供应商失败）
     record_outcome(c.ok, now_ms);
@@ -675,6 +717,7 @@ uint64_t Gateway::submit_remote(CompletionRequest& req, const std::size_t lane,
 
     // ── 配额硬墙（预留-结算语义完全同内置）─────────────────────────────
     double estimate = 0.0;
+    uint64_t grant = 0;
     if (ledger_ != nullptr && (req.on_behalf_of.key() != 0 || req.world_ref.key() != 0)) {
         estimate = static_cast<double>(rough_tokens(req.prompt)) + req.max_tokens;
         const auto v =
@@ -687,6 +730,20 @@ uint64_t Gateway::submit_remote(CompletionRequest& req, const std::size_t lane,
             }
             ++c_.remote_rejected;
             return 0;
+        }
+        if (grant_meter_ != nullptr && req.on_behalf_of.key() != 0) {
+            const auto gv = grant_meter_->reserve(req.on_behalf_of.key(), grant_units(estimate));
+            if (gv.code == quota::GrantVerdict::Code::Exhausted) {
+                ledger_->release(req.on_behalf_of.key(), req.world_ref.key(), estimate);
+                if (lane <= 1) {
+                    ++c_.quota_rejected;
+                } else {
+                    ++c_.quota_dropped;
+                }
+                ++c_.remote_rejected;
+                return 0;
+            }
+            grant = gv.granted;
         }
     }
 
@@ -709,13 +766,16 @@ uint64_t Gateway::submit_remote(CompletionRequest& req, const std::size_t lane,
         if (ledger_ != nullptr && estimate > 0.0) {
             ledger_->release(req.on_behalf_of.key(), req.world_ref.key(), estimate);
         }
+        if (grant != 0 && grant_meter_ != nullptr) {
+            grant_meter_->release(req.on_behalf_of.key(), grant);
+        }
         return 0;
     }
 
     // 远程件的记账原料留在这里（broker 只持 routing，不持账目）：
     // 用一张旁挂表按 ref 保存，pump_remote 结算时取回。
     remote_meta_.emplace(ref, RemoteMeta{req.on_behalf_of, req.world_ref, estimate,
-                                         static_cast<std::size_t>(lane)});
+                                         static_cast<std::size_t>(lane), grant});
     ++c_.submitted;
     ++c_.remote_submitted;
     OLY_LOG_DEBUG(gateway, "gw admit kind=byom lane={} ref={} client={}", lane, ref,
@@ -776,9 +836,13 @@ std::optional<Completion> Gateway::pump_remote(const uint64_t now_ms) {
     }
 
     // 结算（同内置：多退少补）
+    const double actual = static_cast<double>(c.tokens_in) + c.tokens_out;
     if (ledger_ != nullptr && meta.estimate > 0.0) {
         ledger_->settle(now_ms, meta.on_behalf_of.key(), meta.world_ref.key(), meta.estimate,
-                        static_cast<double>(c.tokens_in) + c.tokens_out);
+                        actual);
+    }
+    if (meta.grant != 0 && grant_meter_ != nullptr) {
+        grant_meter_->settle(meta.on_behalf_of.key(), meta.grant, grant_units(actual));
     }
     // 熔断滑窗：BYOM 的失败是**客户端侧**的（模型不可达/密钥错），与服务器
     // provider 的可用性无关 → 不计入熔断（否则用户的坏密钥能让所有人的流量降档）。

@@ -43,6 +43,8 @@ add_executable(oly_tests
     unit/test_memory_decay.cpp
     unit/test_quota.cpp
     unit/test_quota_tree.cpp
+    unit/test_billing.cpp
+    unit/test_gateway_billing.cpp
     unit/test_artifact.cpp
     unit/test_remote.cpp
     unit/test_seam.cpp
@@ -116,7 +118,8 @@ add_executable(oly_tests
     golden/test_api_rate_e2e.cpp
     golden/test_closeout_e2e.cpp
     golden/test_handoff_e2e.cpp
-    golden/test_visit_e2e.cpp)
+    golden/test_visit_e2e.cpp
+    golden/test_billing_e2e.cpp)
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core
@@ -139,6 +142,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::tier
     Oly::rpc
     Oly::quota
+    Oly::billing
     Oly::config
     Oly::app
     Oly::artifact

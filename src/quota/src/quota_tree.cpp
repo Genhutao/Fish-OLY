@@ -112,7 +112,7 @@ uint64_t QuotaTree::expire(const uint64_t now_ms) {
 Result<void> QuotaTree::consume(const NodeId child, const uint64_t amount) {
     auto* c = find(child);
     if (c == nullptr) return unexpected(err("quota:no_node", "node missing"));
-    const uint64_t avail = c->limit + c->leased > c->consumed ? c->limit + c->leased - c->consumed : 0;
+    const uint64_t avail = available(child);
     if (amount > avail) return unexpected(err("quota:exhausted", "quota exhausted"));
     c->consumed += amount;
     // 消费 EMA（0.9/0.1）：权重来源，只进不退——不回收已消费
@@ -120,11 +120,45 @@ Result<void> QuotaTree::consume(const NodeId child, const uint64_t amount) {
     return {};
 }
 
+Result<void> QuotaTree::reserve(const NodeId child, const uint64_t amount) {
+    auto* c = find(child);
+    if (c == nullptr) return unexpected(err("quota:no_node", "node missing"));
+    if (amount > available(child)) {
+        return unexpected(err("quota:exhausted", "quota exhausted by in-flight reserve"));
+    }
+    c->reserved += amount;
+    return {};
+}
+
+void QuotaTree::settle(const NodeId child, const uint64_t reserved_amount,
+                       const uint64_t actual) {
+    auto* c = find(child);
+    if (c == nullptr) return;
+    const uint64_t released = std::min(reserved_amount, c->reserved);
+    c->reserved -= released;
+    // 真实用量可能小于预留（多退）也可能略大（少补）。consumed 单调不回退，
+    // 超发按上限截断——不能凭一次结算把已授权限额抹掉。
+    const uint64_t total = c->limit + c->leased;
+    const uint64_t room = total > c->consumed ? total - c->consumed : 0;
+    const uint64_t use = std::min(actual, room);
+    c->consumed += use;
+}
+
+uint64_t QuotaTree::release(const NodeId child, const uint64_t amount) {
+    auto* c = find(child);
+    if (c == nullptr) return 0;
+    const uint64_t back = std::min(amount, c->reserved);
+    c->reserved -= back;
+    return back;
+}
+
 uint64_t QuotaTree::available(const NodeId id) const {
     const auto* c = find(id);
     if (c == nullptr) return 0;
     const uint64_t total = c->limit + c->leased;
-    return total > c->consumed ? total - c->consumed : 0;
+    // 先减后比，避免 consumed + reserved 在 64 位上回绕成"还有额度"。
+    if (c->consumed > total || c->reserved > total - c->consumed) return 0;
+    return total - c->consumed - c->reserved;
 }
 
 bool QuotaTree::rebalance(const NodeId parent, const uint64_t now_ms, const uint64_t window_ms) {
@@ -174,6 +208,7 @@ QuotaTree::View QuotaTree::view(const NodeId id) const {
     if (n == nullptr) return v;
     v.limit = n->limit;
     v.consumed = n->consumed;
+    v.reserved = n->reserved;
     v.leased = n->leased;
     v.leased_out = n->leased_out;
     v.children = n->children.size();

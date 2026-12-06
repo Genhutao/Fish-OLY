@@ -122,6 +122,17 @@ canon + 最近 N 条消息（E2.2 可见表同源），不含成员表/角色/pr
 `visit.returned` 审计 + 令牌撤销（一次性）。`GET /v1/visits/status` owner-only 台账。
 反证：去掉 resolve 的会话绑定 → 跨会话单测与 e2e 按预测红。
 
+**商业面（订阅档位 ↔ quota.granted）**：`src/billing` 把档位目录（id/grant/period）翻译成
+「平台 → 付费方 → 席位」的 `quota::QuotaTree`，父节点限额 = 子节点授予额之和 + 装配期
+headroom——Σ 子 ≤ 父是构造不变量，不靠事后校验。订阅变更是两段式：持写锁 → 先落
+`billing.subscription.changed` 到进程流 → 再换手原子快照；事实失败则内存不变，启动按
+seq 从 **0** 重放（空流首条 seq=0），逐条核对 revision 连续性与整册 sha256 指纹，
+坏事实 fail-fast。网关在 Ledger 预留之后再向 `quota::GrantMeter` 预留，任一处耗尽即拒
+且全局预留立即退回；结算/释放两处同进同退，同步/异步/BYOM 三条路径共用同一结算口。
+无订阅主体 Bypass——商业面不能凭空给陌生人加闸。读侧 RCU 无锁，计量走席位定容原子槽
+（单次 CAS 撑起硬闸），不建线程。**计量窗口与既有 `quota::Ledger` 一样是进程内状态**：
+重启重新从零开始，账期边界由外部计费系统通过订阅变更驱动；订阅事实与指纹才是持久真相源。
+
 **开放 API 速率面 + 独立审计**（M2 开放 API 收口）：`RateLimiter` 用 GCRA 单原子 CAS
 （tat = 理论到达时间，容忍 = (burst-1)×emission——写成 burst×emission 会多放一次），按令牌
 指纹定容分桶（装配期 `OLY_API_RATE_SLOTS`，槽满 = `rate:table-full` 而非扩容）；`rate_per_s=0`
@@ -171,7 +182,7 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 | M2 开放 | 多节点 | TLS、多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。未完成：跨节点会话迁移（需搬运运行态，非段副本接管）。TLS（OpenSSL + ssl::stream）与多路复用（v2 帧 request_id + call_many）已接；连接复用已接：每节点定容连接槽 +
 陈旧检测/重连 + 传输层不重放业务 + `GET /v1/rpc/status`（反证三组覆盖）。`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
-| M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | 配额账本与水位读面 |
+| M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | **已接**：档位目录 → 计费树授予 → GrantMeter 第二道硬闸 → 进程流事实/启动重放 → owner-only REST 水位；计量随进程窗口重置（与既有 Ledger 同语义） |
 | M3 生态 | 串门 | —（首片已落地，见下） | 访客令牌只进独立 VisitRegistry（不进 Auth → 无法打普通 API）；公开场景切片只投影 canon + 有界消息尾窗；回归摘要确定性；进程流 visit.granted/returned 审计 |
 | M3 生态 | 规模 | 多节点水平扩展压测至集群目标、移动端 WS 调优 | 1k 会话冒烟 |
 

@@ -136,6 +136,12 @@ Result<uint64_t> ProcessStream::append_visit_returned(const visit::ReturnedFact&
     return append_fact(visit::kVisitReturned, v.visitor, visit::encode_returned(v));
 }
 
+Result<uint64_t> ProcessStream::append_subscription_changed(
+    const billing::SubscriptionFact& v) {
+    return append_fact(billing::kSubscriptionChanged, v.actor,
+                       billing::encode_subscription(v));
+}
+
 Result<std::vector<events::EventEnvelope>> ProcessStream::replay(const uint64_t since,
                                                                   const std::size_t limit) const {
     if (store_ == nullptr) return unexpected(err("process:not-open", "process stream not open"));

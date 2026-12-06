@@ -1630,6 +1630,144 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         return json_res(200, std::move(out));
     }
 
+    // ── M3 商业：订阅档位 ↔ quota.granted 计费树 ──
+    // 事实先落进程流、后换手账册（billing::Service 持写锁完成两段式），
+    // 所以这里不自己 append 审计——重复落两条会让启动重放 revision 断档。
+    const auto billing_sink = [ps = impl.owner->impl_->process_stream_.get()](
+                                  const billing::SubscriptionFact& f) -> Result<void> {
+        auto r = ps->append_subscription_changed(f);
+        if (!r) return unexpected(r.error());
+        return {};
+    };
+    const auto seat_json = [](const billing::SeatView& v) {
+        const uint64_t left = v.quota.limit > v.quota.consumed
+                                  ? v.quota.limit - v.quota.consumed
+                                  : 0;
+        const uint64_t avail = left > v.quota.reserved ? left - v.quota.reserved : 0;
+        bj::object q{{"limit", v.quota.limit},
+                     {"consumed", v.quota.consumed},
+                     {"reserved", v.quota.reserved},
+                     {"available", avail}};
+        return bj::object{{"payer", v.payer.str()},
+                          {"member", v.member.str()},
+                          {"tier_id", v.tier_id},
+                          {"principal_key", v.key},
+                          {"quota", std::move(q)}};
+    };
+
+    // GET /v1/billing/status —— 整册水位（owner + admin）。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "billing" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "billing status is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        const auto st = impl.owner->billing_service()->status();
+        return json_res(200, bj::object{{"revision", st.revision},
+                                        {"digest", st.digest},
+                                        {"seats", st.seats},
+                                        {"payers", st.payers},
+                                        {"capacity", st.capacity},
+                                        {"granted", st.granted},
+                                        {"reserved", st.reserved},
+                                        {"consumed", st.consumed}});
+    }
+
+    // GET /v1/billing/quotas/me —— 自己的订阅授予水位（无订阅 = bypass）。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "billing" &&
+        seg[2] == "quotas" && seg[3] == "me") {
+        const auto v = impl.owner->billing_service()->seat(*actor);
+        if (!v.has_value()) {
+            return json_res(200, bj::object{{"bypass", true},
+                                            {"principal", actor->str()},
+                                            {"degraded_reason", "billing:no-subscription"}});
+        }
+        const auto q = seat_json(*v);
+        return json_res(200, bj::object{{"bypass", false},
+                                        {"principal", actor->str()},
+                                        {"tier_id", q.at("tier_id")},
+                                        {"quota", q.at("quota")}});
+    }
+
+    // POST /v1/billing/subscriptions —— 平台 Owner 给席位授予订阅档位。
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "billing" &&
+        seg[2] == "subscriptions") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "subscription grant is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("payer_principal_id") ||
+            !body->contains("member_principal_id") || !body->contains("tier_id")) {
+            return err_res(400, "validation_failed",
+                           "payer_principal_id, member_principal_id and tier_id required");
+        }
+        const auto payer = parse_pid(bj::value_to<std::string>((*body)["payer_principal_id"]));
+        const auto member = parse_pid(bj::value_to<std::string>((*body)["member_principal_id"]));
+        if (!payer.has_value() || !member.has_value()) {
+            return err_res(400, "validation_failed", "bad principal id");
+        }
+        const auto tier_id = bj::value_to<std::string>((*body)["tier_id"]);
+        const auto now = impl.owner->api_now_us() / 1000;
+        auto r = impl.owner->billing_service()->subscribe(*payer, *member, tier_id, *actor,
+                                                          now, billing_sink);
+        if (!r) {
+            return err_res(409, "subscription_failed",
+                           r.error().code + ": " + r.error().message);
+        }
+        return json_res(200, bj::object{{"revision", r->revision},
+                                        {"digest", r->digest},
+                                        {"tier_id", r->tier_id},
+                                        {"member", member->str()},
+                                        {"changed_ms", now}});
+    }
+
+    // POST /v1/billing/subscriptions/revoke —— 撤销席位订阅。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "billing" &&
+        seg[2] == "subscriptions" && seg[3] == "revoke") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "subscription revoke is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("member_principal_id")) {
+            return err_res(400, "validation_failed", "member_principal_id required");
+        }
+        const auto member = parse_pid(bj::value_to<std::string>((*body)["member_principal_id"]));
+        if (!member.has_value()) return err_res(400, "validation_failed", "bad principal id");
+        auto r = impl.owner->billing_service()->revoke(*member, *actor,
+                                                        impl.owner->api_now_us() / 1000,
+                                                        billing_sink);
+        if (!r) {
+            return err_res(409, "revoke_failed", r.error().code + ": " + r.error().message);
+        }
+        return json_res(200, bj::object{{"revision", r->revision},
+                                        {"digest", r->digest},
+                                        {"revoked", member->str()}});
+    }
+
+    // GET /v1/billing/subscriptions/{principal} —— owner 查单个席位授予。
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[1] == "billing" &&
+        seg[2] == "subscriptions") {
+        if (!impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "subscription read is owner-only");
+        }
+        if (admin_scope_denied(*cred)) {
+            return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        const auto member = parse_pid(seg[3]);
+        if (!member.has_value()) return err_res(400, "validation_failed", "bad principal id");
+        const auto v = impl.owner->billing_service()->seat(*member);
+        if (!v.has_value()) return err_res(404, "no_subscription", "member has no subscription");
+        return json_res(200, seat_json(*v));
+    }
+
     // PATCH /v1/config —— 运行期旋钮热调（平台 Owner）。
     // 纪律：① 未知键 400（写错键名不得静默）；② 坏值整体拒绝，revision 不动；
     // ③ 成功仅换不可变快照，网关改动经 Domain 广播到各 loop（API 线程不碰状态机）。
@@ -3688,6 +3826,41 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!ps) return unexpected(ps.error());
     s->impl_->process_stream_ =
         std::make_unique<process::ProcessStream>(std::move(ps.value()));
+
+    // 商业面（M3）：订阅是进程流事实的确定性派生，启动按 seq 逐条重放。
+    // 目录非法/事实坏载荷/revision 断档/指纹不符一律 fail-fast——静默跳过
+    // 会让"重启后订阅还在不在"变成掷骰子，网关账单也随之失真。
+    auto catalog = billing::TierCatalog::create(cfg.billing_tiers);
+    if (!catalog) return unexpected(catalog.error());
+    billing::Service::Options bopt;
+    bopt.capacity = cfg.billing_capacity;
+    bopt.headroom_bps = cfg.billing_headroom_bps;
+    auto bs = billing::Service::create(std::move(catalog.value()), bopt);
+    if (!bs) return unexpected(bs.error());
+    s->billing_ = std::move(bs.value());
+    {
+        // 空进程流首条 seq=0（head_seq 的既有语义），重放必须从 0 起，
+        // 否则第一笔订阅被跳过，后续 revision 断档。
+        uint64_t since = 0;
+        constexpr std::size_t kBatch = 512;
+        for (;;) {
+            auto evs = s->impl_->process_stream_->replay(since, kBatch);
+            if (!evs) return unexpected(evs.error());
+            for (const auto& e : evs.value()) {
+                if (e.type == billing::kSubscriptionChanged) {
+                    auto f = billing::decode_subscription(e.payload_bin);
+                    if (!f.has_value()) {
+                        return unexpected(err("billing:replay-payload",
+                                              "bad subscription fact at seq " +
+                                                  std::to_string(e.seq)));
+                    }
+                    if (auto r = s->billing_->replay_apply(*f); !r) return unexpected(r.error());
+                }
+                since = e.seq + 1;
+            }
+            if (evs->size() < kBatch) break;
+        }
+    }
     // 归档装配（M2 开放·归档层）：目录空 = 关闭；启用即 fail-fast（归档配置写错
     // 不该静默降级成"没有归档"，否则运维以为历史在，事故时才发现没有）。
     // 进程流是唯一"单写者 + 线程安全读面"的流，装配期直接登记；会话流由各分片在

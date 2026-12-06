@@ -24,6 +24,9 @@ public:
         // C1 配额册（外部持有）：网关是配额册的**唯一写侧**（预留-结算-释放）。
         // nullptr = 旁路（既有行为不变）。所有分片共用同一册——配额是全局资源。
         quota::Ledger* ledger = nullptr;
+        // M3 商业：订阅授予计量口（外部持有；空 = 旁路）。多分片共用同一口，
+        // 由 billing 服务自己的原子槽串行，网关不额外建锁/线程。
+        quota::GrantMeter* grant_meter = nullptr;
     };
 
     static Result<Domain> create(LLMProvider& provider, const Gateway::Caps caps,
@@ -36,7 +39,8 @@ public:
         std::vector<std::unique_ptr<Gateway>> gws;
         gws.reserve(deps.loop_count);
         for (std::size_t i = 0; i < deps.loop_count; ++i) {
-            gws.push_back(std::make_unique<Gateway>(provider, caps, deps.ledger));
+            gws.push_back(std::make_unique<Gateway>(provider, caps, deps.ledger, nullptr,
+                                                    deps.grant_meter));
         }
         return Domain(std::move(pool.value()), std::move(gws));
     }

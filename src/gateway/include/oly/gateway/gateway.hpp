@@ -11,6 +11,7 @@
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
 #include "oly/gateway/credential_pool.hpp"
+#include "oly/quota/grant_meter.hpp"
 #include "oly/quota/quota.hpp"
 #include "oly/remote/remote.hpp"
 
@@ -250,7 +251,8 @@ public:
     // pool = 凭据池（空 = 单适配器形态，既有行为逐位不变）。
     // 池存在时：受理会选号（acquire），pump 失败按 P09 矩阵决定换号/冷却/重试。
     explicit Gateway(LLMProvider& provider, Caps caps = {}, quota::Ledger* ledger = nullptr,
-                     CredentialPool* pool = nullptr);
+                     CredentialPool* pool = nullptr,
+                     quota::GrantMeter* grant_meter = nullptr);
 
     // 受理：返回 request_ref；0 = 未受理（车道满 / 配额耗尽 / 熔断丢弃）。
     // now_ms：配额桶与熔断冷却的时钟（调用方注入，确定性）。
@@ -313,6 +315,7 @@ private:
         // P09：本件占用的凭据下标（无池 = nullopt；有池时受理即占 in_flight，
         // 完成/换号/到期都必须 release，否则池被永久占位）
         std::optional<std::size_t> cred;
+        uint64_t grant = 0;      // 订阅授予侧实际预留量（0 = Bypass，不结算）
     };
 
     std::size_t queued() const noexcept;
@@ -346,10 +349,12 @@ private:
         ContentId world_ref{};
         double estimate = 0.0;
         std::size_t lane = 0;
+        uint64_t grant = 0;
     };
 
     LLMProvider& provider_;
     quota::Ledger* ledger_;
+    quota::GrantMeter* grant_meter_ = nullptr;   // 订阅授予硬闸（空 = 商业面关闭）
     remote::Broker* remote_ = nullptr;   // BYOM 中介（空 = 关闭）
     CredentialPool* pool_ = nullptr;   // P09（空 = 单适配器形态）
     ProviderCaps provider_caps_{};   // P07：构造时取自 provider.caps()（能力是静态事实）

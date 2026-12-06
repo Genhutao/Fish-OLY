@@ -46,6 +46,10 @@
   里；`resolve` 同时校验指纹、会话绑定与到期（注入时钟）。公开场景切片只投影 canon +
   有界消息尾窗（E2.2 可见表同源），成员/角色/presence/内部事实一个都不外泄。回归摘要对
   seen_seqs 去重+升序后 sha256——"同一段历史同一指纹"，访问顺序不影响审计结论。
+- 订阅账册（`src/billing/billing.hpp`）：订阅变更先落进程流事实再原子换手，启动从 seq=0
+  逐条重放并核对 revision/整册指纹；计量槽装配期定容、单次 CAS 撑起 `quota.granted` 硬闸，
+  读侧 RCU 无锁。父节点限额由子授予额求和 + headroom 推导，降档不得低于已消费+在途。
+  无订阅主体 Bypass——商业面只管自己的账，不给陌生人加闸。
 - 跨节点交接载荷（`src/session/handoff.cpp`）：状态字段序与 `digest_migratable` 同源，
   附可传输字段指纹（不含策略对象）+ 源侧完整指纹（含驱动身份）；事件流副本用段记录
   wire 附带，目标侧逐条验哈希 + `append_replicated` 验链。cutoff 必须指向流尾（out 事实

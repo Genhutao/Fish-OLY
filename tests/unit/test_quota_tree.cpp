@@ -136,3 +136,26 @@ TEST_CASE("P28 无消费历史时均分余量（确定性：余数给插入序�
     REQUIRE(t.view(99).limit == 33);
     REQUIRE(t.view(kRoot).headroom == 0);   // 34+33+33 = 100（不丢额度）
 }
+
+TEST_CASE("P28 预留-结算-释放：在途占额不透支，结算不回退已消费", "[quota][p28]") {
+    QuotaTree t;
+    t.set_root(kRoot, 100);
+    REQUIRE(t.add_child(kRoot, kA, 100).has_value());
+
+    REQUIRE(t.reserve(kA, 60).has_value());
+    CHECK(t.available(kA) == 40);
+    CHECK_FALSE(t.reserve(kA, 50).has_value());   // 在途也算占用
+
+    t.settle(kA, 60, 40);                         // 多退
+    CHECK(t.view(kA).consumed == 40);
+    CHECK(t.view(kA).reserved == 0);
+    CHECK(t.available(kA) == 60);
+
+    REQUIRE(t.reserve(kA, 50).has_value());
+    CHECK(t.release(kA, 20) == 20);
+    CHECK(t.view(kA).reserved == 30);
+    CHECK(t.view(kA).consumed == 40);             // 释放不抹消费
+    CHECK(t.available(kA) == 30);
+    CHECK(t.release(kA, 999) == 30);              // 超额归还截断到实际
+    CHECK(t.view(kA).reserved == 0);
+}

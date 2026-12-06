@@ -52,6 +52,9 @@ constexpr Module kModules[] = {
     {"visit", Status::Wired,
      "串门协议：独立定容 RCU 访客注册表（令牌不进 Auth）+ 公开场景切片 + 确定性回归摘要 + "
      "进程流 visit.granted/returned 审计；owner-only 授予/台账 + e2e 覆盖跨会话与提权拒绝"},
+    {"billing", Status::Wired,
+     "商业面：订阅档位 → 计费树 quota.granted；授予事实落进程流并启动重放核对指纹；"
+     "网关经 GrantMeter 做第二道预留-结算硬闸；owner-only REST 授予/撤销/水位读面"},
     {"schedule", Status::Experimental, "宿主级排程：缺 caller-driven 后台车道调用方"},
     {"artifact", Status::Experimental, "版本化制品：内置工具为纯函数，无热重载需求"},
     {"tier", Status::Wired,

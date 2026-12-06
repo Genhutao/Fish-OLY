@@ -10,6 +10,7 @@
 
 #include "oly/api/auth.hpp"
 #include "oly/api/api_guard.hpp"
+#include "oly/billing/billing.hpp"
 #include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/events/envelope.hpp"
@@ -82,6 +83,11 @@ struct ServerConfig {
     // 串门（M3）：访客令牌注册表容量（装配期定容，满即拒）与单次场景切片上限。
     std::size_t visit_capacity = 256;
     std::uint32_t visit_scene_limit = 64;
+    // 商业（M3）：订阅档位目录（空 = 商业面关闭，所有主体 Bypass）。
+    // 席位表容量与父节点 headroom 装配期定容/定比；不随订阅数增长线程。
+    std::vector<billing::Tier> billing_tiers{};
+    std::size_t billing_capacity = 4096;
+    std::uint32_t billing_headroom_bps = 1000;
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
     std::size_t session_loops = 2;
@@ -359,6 +365,8 @@ public:
     std::vector<std::pair<std::string, std::optional<std::uint64_t>>> replica_received() const;
     std::filesystem::path replica_root() const;
 
+    // 商业面（M3）：订阅授予服务（非空；供网关域共用同一 GrantMeter）。
+    billing::Service* billing_service() const noexcept { return billing_.get(); }
     // C1 配额读面（运维用）：nullptr = 未装配（读面返回 enabled=false）。
     quota::Ledger* quota_ledger() const noexcept { return quota_; }
     // 配额时钟位点（ms）：与会话拍域同一基准（会话以启动为 0 建立拍轮）。
@@ -434,6 +442,7 @@ private:
     std::unique_ptr<rpc::TcpServer> handoff_server_;
     uint16_t handoff_port_ = 0;
     std::unique_ptr<visit::VisitRegistry> visits_;
+    std::unique_ptr<billing::Service> billing_;   // 订阅授予（网关经 GrantMeter 共用）
     quota::Ledger* quota_ = nullptr;   // 外部持有（ServerConfig::quota_ledger）
     uint64_t boot_ms_ = 0;             // 配额时钟锚（steady 域，仅用于相对时间）
     // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——

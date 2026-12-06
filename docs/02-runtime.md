@@ -134,6 +134,12 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
            成功复用数 / 池满 / 陈旧摘除；`enabled=false` = 本节点无发送面）
            （未接：GET/PUT /v1/configs/{scope}、DELETE /v1/configs/{scope}/{key}）
 配额       GET /v1/quota · GET /v1/quotas/me
+商业       POST /v1/billing/subscriptions（owner + admin：payer/member/tier 授予订阅，
+           先落 billing.subscription.changed 事实、后换手账册）
+           POST /v1/billing/subscriptions/revoke（owner + admin：撤销席位订阅）
+           GET  /v1/billing/status（owner + admin：revision/digest/席位/父节点与总量水位）
+           GET  /v1/billing/subscriptions/{principal}（owner + admin：单席位授予）
+           GET  /v1/billing/quotas/me（当前主体授予水位；无订阅 = bypass）
 安全收口   POST /v1/auth/tokens 需要 bootstrap_token 或平台 Owner 人类令牌
            （cfg.bootstrap_token 非空时；空 = M0 开发兼容）
            非 loopback 绑定必须 cfg.plaintext_allowed=true（TLS 由 sidecar 终结；

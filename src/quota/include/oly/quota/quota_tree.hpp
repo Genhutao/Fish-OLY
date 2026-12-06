@@ -44,6 +44,7 @@ public:
         uint64_t limit = 0;        // 本节点上限
         uint64_t granted = 0;      // Σ 子 limit（管理面视角）
         uint64_t consumed = 0;     // 已消费（不回退）
+        uint64_t reserved = 0;     // 在途预留（结算/释放后归零）
         uint64_t leased = 0;       // 当前借入（未归还）
         uint64_t leased_out = 0;   // 借出去的额度（父侧视角）
         uint64_t headroom = 0;     // limit − granted − leased_out（可再授予/借出的余量）
@@ -65,8 +66,15 @@ public:
     // 到期归还：遍历所有租约，返回本次归还总量（每拍调用一次，幂等）
     uint64_t expire(uint64_t now_ms);
 
-    // 消费：可用 = limit + leased − consumed；不足 → quota:exhausted
+    // 消费：可用 = limit + leased − consumed − reserved；不足 → quota:exhausted
     Result<void> consume(NodeId child, uint64_t amount);
+
+    // 预留-结算-释放（09 §3.2 的树形态；计费树按此接入网关）。
+    // 与 Ledger 同语义：reserve 先在途占位；settle 多退少补（consumed 只增不减）；
+    // release 原额归还。三者只在单写者域调用（计费服务用写锁串行化多分片网关）。
+    Result<void> reserve(NodeId child, uint64_t amount);
+    void settle(NodeId child, uint64_t reserved_amount, uint64_t actual);
+    uint64_t release(NodeId child, uint64_t amount);
     uint64_t available(NodeId id) const;
 
     // 窗口边界再平衡：按子消费 EMA 重新切分**父的 headroom**（不抢已授予的额度，
@@ -81,6 +89,7 @@ private:
         NodeId parent = 0;   // 0 = 根
         uint64_t limit = 0;
         uint64_t consumed = 0;
+        uint64_t reserved = 0;
         uint64_t leased = 0;
         uint64_t leased_out = 0;
         double ema = 0.0;              // 消费指数移动平均（权重来源）

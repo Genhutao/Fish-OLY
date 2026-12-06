@@ -75,6 +75,8 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // 逐一把移除后逐条撤登记）
         // auth/router 已改 RCU（读侧原子快照无锁）；余下为写侧 COW 串行化
         {"src/visit/include/oly/visit/visit.hpp", "std::mutex", "访客注册表写侧 COW 串行化（读侧 RCU 无锁）"},
+        {"src/billing/include/oly/billing/billing.hpp", "std::mutex", "订阅换档/重放写侧串行（计量走原子槽无锁）"},
+        {"src/billing/src/billing.cpp", "std::lock_guard", "订阅换档/重放持锁；计量走原子槽无锁"},
         {"src/api/include/oly/api/auth.hpp", "std::mutex", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/visit/src/visit.cpp", "std::scoped_lock", "访客注册表写侧 COW 串行化（issue/revoke）"},
         {"src/api/include/oly/api/auth.hpp", "std::scoped_lock", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
