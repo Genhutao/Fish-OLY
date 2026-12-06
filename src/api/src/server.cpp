@@ -7,7 +7,9 @@
 #include "oly/codec/codec.hpp"
 #include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
+#include "oly/logdb/journal_domain.hpp"
 #include "oly/logdb/store.hpp"
+#include "oly/logdb/stream_log.hpp"
 #include "oly/memory/memory_persist.hpp"
 #include "oly/process/process.hpp"
 #include "oly/replica/replica.hpp"
@@ -17,6 +19,7 @@
 #include "oly/session/replay.hpp"
 
 #include <boost/asio.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
@@ -332,6 +335,7 @@ struct Sub {
     // 游标由 publish 在会话 loop 线程推进、io 线程读（重放/重订阅回填）——
     // 原子免除每事件每订阅者的 conn->mu 争用（热路径零锁）。
     std::atomic<uint64_t> next_seq{0};
+    std::atomic<bool> attached{true};   // Reject in-flight frames from a superseded subscription.
 };
 
 struct WsConn : std::enable_shared_from_this<WsConn> {
@@ -359,10 +363,12 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
 
     // 扇出共享帧：同一 frame 投给 N 个订阅者时不逐连接拷贝整串（减少锁竞争窗口
     // 外的分配与内存压力；帧不可变，shared_ptr 拷贝即引用计数）。
-    void post_shared_frame(std::shared_ptr<const std::string> frame) {
+    void post_shared_frame(std::shared_ptr<const std::string> frame, std::shared_ptr<Sub> sub = {}) {
         net::post(ws.get_executor(),
-                  [self = shared_from_this(), f = std::move(frame)]() mutable {
-                      if (self->alive) self->enqueue(std::string{*f});
+                  [self = shared_from_this(), f = std::move(frame), sub = std::move(sub)]() mutable {
+                      if (self->alive && (!sub || sub->attached.load(std::memory_order_acquire))) {
+                          self->enqueue(std::string{*f});
+                      }
                   });
     }
 
@@ -414,10 +420,56 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     }
 };
 
-// 命令状态（10 §4.10）：由事件流索引（幂等键同源，重放同一结果）。
-// E2.3 单写者：provisional 登记与事件推进全部落于 api io 线（net::post），
-// 天然串行（命令状态互斥清零，E2.3 静态检查随门禁）。B11：容量 + TTL 摊还清扫。
+// Legacy command/index updates are serialized across connection executors and on_commit.
 constexpr std::size_t kCmdCap = 4096;
+constexpr std::size_t kReceiptKeyMax = 128;
+constexpr std::size_t kStrictReadCapacity = 32;
+
+CommandId message_receipt_id(const SessionId sid, const PrincipalId actor,
+                             const std::string_view key) {
+    codec::Encoder e;
+    e.text("oly.api.message-receipt-id.v1");
+    e.ulid(sid.bytes());
+    e.ulid(actor.bytes());
+    e.text("SendMessage");
+    e.text(key);
+    const auto digest = sha256(e.span());
+    auto bytes = sid.bytes();
+    std::copy_n(digest.bytes.begin(), bytes.size(), bytes.begin());
+    // Nil is a reserved internal command identity.
+    bytes[0] |= std::byte{0x80};
+    return CommandId::from_bytes(bytes);
+}
+
+ContentId message_receipt_digest(const std::string_view text) {
+    codec::Encoder e;
+    e.text("oly.api.message-receipt-payload.v1");
+    e.text(text);  // Parsed UTF-8 text, not the spelling/whitespace of the JSON envelope.
+    return sha256(e.span());
+}
+
+struct ReceiptStatus {
+    SessionId sid;
+    PrincipalId actor;
+    ContentId digest;
+    std::optional<uint64_t> seq;
+};
+
+bj::object receipt_json(const ReceiptStatus& receipt) {
+    bj::array events;
+    if (receipt.seq) {
+        events.emplace_back(bj::object{{"seq", *receipt.seq}, {"type", "message.appended"}});
+    }
+    bj::object out{{"state", receipt.seq ? "committed" : "pending"},
+                   {"result_events", std::move(events)}};
+    if (receipt.seq) out["durable"] = true;
+    return out;
+}
+
+struct StrictReadView {
+    std::shared_ptr<const logdb::StreamReader> reader;
+    uint64_t next;
+};
 constexpr std::size_t kCmdEventsCap = 16;
 constexpr uint64_t kCmdTtlMs = 3600'000;
 // P4：每次清扫的固定预算（摊还而非一次性扫全表）。
@@ -467,11 +519,12 @@ bj::object event_to_json(const events::EventEnvelope& e, const std::string_view 
 }
 
 struct Server::Impl {
-    explicit Impl(Server* s) : owner(s) {}
+    explicit Impl(Server* s) : owner(s) {
+        if (cfg().durable_message_receipts) strict_read_pool_ = std::make_unique<net::thread_pool>(1);
+    }
 
     Server* owner;
-    // E3.3 api io 池：acceptor 独占 io0；连接按序散列分片（Beast 约束：握手前
-    // 一次性迁移到目标 io，此后不迁移）；cmd 索引单写者 = io0（E2.3 亲缘）
+    // E3.3: acceptor on io0; Beast connections stay on their assigned executors.
     std::vector<std::unique_ptr<net::io_context>> io_pool;
     std::vector<net::executor_work_guard<net::io_context::executor_type>> guards_;
     std::vector<std::jthread> threads;
@@ -581,11 +634,25 @@ struct Server::Impl {
     }
     mutable std::mutex acl_mu;
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> acl;
-    // 命令状态索引 + 幂等键（E2.3：api io 线独占——record 经 net::post 入本线）
+    // Short critical sections only: state, a bounded try_post, or subscription cutover.
+    // No disk I/O or await while holding this lock.
+    mutable std::mutex cmd_mu_;
     std::unordered_map<std::string, CmdStatus> cmds;
-    std::deque<std::string> cmd_order_;                  // 插入序（FIFO 清扫）
-    std::unordered_map<std::string, std::string> idem;   // Idempotency-Key → command_id
+    std::deque<std::string> cmd_order_;
+    std::unordered_map<std::string, std::string> idem;   // Legacy global P18 keys.
     std::deque<std::string> idem_order_;
+
+    struct StrictSession {
+        std::shared_ptr<const logdb::StreamReader> reader;
+        std::optional<uint64_t> next;
+        std::size_t pending = 0;
+        std::size_t committed = 0;
+    };
+    std::unordered_map<SessionId, StrictSession> strict_sessions_;
+    std::unordered_map<CommandId, ReceiptStatus> pending_receipts_;
+    std::unordered_map<CommandId, ReceiptStatus> committed_receipts_;
+    std::unique_ptr<net::thread_pool> strict_read_pool_;
+    std::atomic<std::size_t> strict_reads_{0};
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
     // D2：尾窗由 api io0 的 record_on_api_ 写、任意 api io 线程的 GET /messages 读。
@@ -712,34 +779,137 @@ struct Server::Impl {
                 if (match->next_seq.compare_exchange_weak(cur, e.seq + 1,
                                                           std::memory_order_acq_rel,
                                                           std::memory_order_acquire)) {
-                    conn->post_shared_frame(frame);
+                    conn->post_shared_frame(frame, cfg().durable_message_receipts ? match : nullptr);
                     break;
                 }
             }
         }
     }
 
-    // 命令索引 + 尾窗镜像登记：会话 loop 只 post（E2.3 单写者 = api io0 线）
+    // Bind the verified prefix and receipts to one reader; strict sessions do not rebind live.
+    void receipt_bootstrap(const SessionId sid, const uint64_t next,
+                           const std::vector<session::MessageReceipt>& receipts,
+                           std::shared_ptr<const logdb::StreamReader> reader) {
+        const std::scoped_lock lock(cmd_mu_);
+        const events::StreamRef expected{events::StreamKind::Session, sid.bytes()};
+        if (!reader || reader->stream_ref() != expected) return;
+        auto& stream = strict_sessions_[sid];
+        if (stream.reader && stream.reader != reader) return;
+        if (!stream.reader) stream.reader = std::move(reader);
+        if (!stream.next || next > *stream.next) stream.next = next;
+        for (const auto& r : receipts) {
+            if (committed_receipts_.try_emplace(r.id, ReceiptStatus{sid, r.actor, r.digest, r.seq}).second) {
+                ++stream.committed;
+                if (pending_receipts_.erase(r.id) != 0) --stream.pending;
+            }
+        }
+    }
+
+    void receipt_retryable_drop(const SessionId sid, const CommandId id, const PrincipalId actor,
+                                const ContentId digest) {
+        const std::scoped_lock lock(cmd_mu_);
+        const auto it = pending_receipts_.find(id);
+        if (it != pending_receipts_.end() && it->second.sid == sid && it->second.actor == actor &&
+            it->second.digest == digest) {
+            pending_receipts_.erase(it);
+            --strict_sessions_.at(sid).pending;
+        }
+    }
+
+    std::optional<StrictReadView> strict_read_view(const SessionId sid) const {
+        const std::scoped_lock lock(cmd_mu_);
+        const auto it = strict_sessions_.find(sid);
+        if (it == strict_sessions_.end() || !it->second.reader || !it->second.next) return std::nullopt;
+        return StrictReadView{it->second.reader, *it->second.next};
+    }
+
+    template <class T>
+    awaitable<Result<T>> strict_read(std::function<Result<T>()> fn) {
+        const auto executor = co_await net::this_coro::executor;
+        using Channel = net::experimental::concurrent_channel<
+            void(boost::system::error_code, std::optional<Result<T>>)>;
+        auto done = std::make_shared<Channel>(executor, 1);
+        auto used = strict_reads_.load(std::memory_order_relaxed);
+        do {
+            if (used >= kStrictReadCapacity) {
+                co_return unexpected(err("api:read-busy", "strict history reader is busy"));
+            }
+        } while (!strict_reads_.compare_exchange_weak(used, used + 1, std::memory_order_relaxed));
+        try {
+            net::post(*strict_read_pool_, [this, done, fn = std::move(fn)] {
+                auto result = [&]() -> Result<T> {
+                    try { return fn(); }
+                    catch (...) { return unexpected(err("api:read-failed", "strict history read failed")); }
+                }();
+                strict_reads_.fetch_sub(1, std::memory_order_relaxed);
+                done->try_send(boost::system::error_code{}, std::optional<Result<T>>{std::move(result)});
+            });
+        } catch (...) {
+            strict_reads_.fetch_sub(1, std::memory_order_relaxed);
+            throw;
+        }
+        boost::system::error_code ec;
+        auto result = co_await done->async_receive(net::redirect_error(use_awaitable, ec));
+        if (ec || !result) co_return unexpected(err("api:read-failed", "strict history read canceled"));
+        co_return std::move(*result);
+    }
+
+    void index_legacy_event_locked(const events::EventEnvelope& e) {
+        const auto cid = id_str(e.command.bytes());
+        auto [it, inserted] = cmds.try_emplace(cid);
+        auto& st = it->second;
+        if (inserted) {
+            st.inserted_ms = now_ms_();
+            cmd_order_.push_back(cid);
+        }
+        st.events.emplace_back(e.seq, e.type);
+        if (st.events.size() > kCmdEventsCap) st.events.erase(st.events.begin());
+        if (e.type == "cmd.denied") st.state = "denied";
+        sweep_cmds_();
+    }
+
+    void record_strict(const events::EventEnvelope& e) {
+        const auto sid = SessionId::from_bytes(e.stream.id);
+        const auto digest = session::decode_message_receipt(e);
+        if (!digest) return;   // Invalid receipt cannot advance the accepted prefix.
+        {
+            const std::scoped_lock lock(cmd_mu_);
+            const auto it = strict_sessions_.find(sid);
+            if (it == strict_sessions_.end() || it->second.next != e.seq) return;
+            auto& stream = it->second;
+            const auto pending = pending_receipts_.find(e.command);
+            if (*digest) {
+                if (committed_receipts_.contains(e.command) ||
+                    stream.committed >= session::kDurableReceiptsPerSession) return;
+                if (pending != pending_receipts_.end() &&
+                    (pending->second.sid != sid || pending->second.actor != e.actor ||
+                     pending->second.digest != **digest)) return;
+                committed_receipts_.emplace(e.command, ReceiptStatus{sid, e.actor, **digest, e.seq});
+                ++stream.committed;
+                if (pending != pending_receipts_.end()) {
+                    pending_receipts_.erase(pending);
+                    --stream.pending;
+                }
+            } else if (!e.command.is_nil() && pending == pending_receipts_.end() &&
+                       !committed_receipts_.contains(e.command)) {
+                index_legacy_event_locked(e);
+            }
+            stream.next = e.seq + 1;
+        }
+        publish(e);
+    }
+
+    // Legacy on_commit continues dispatching its cache/index work to io0.
     void record(const events::EventEnvelope& e) {
         if (e.command.is_nil()) return;
         net::post(io0(), [this, e] { record_on_api_(e); });
     }
 
     void record_on_api_(const events::EventEnvelope& e) {
-        auto& st = cmds[id_str(e.command.bytes())];
-        if (st.inserted_ms == 0) {
-            st.inserted_ms = now_ms_();
-            cmd_order_.push_back(id_str(e.command.bytes()));
-        }
-        st.events.emplace_back(e.seq, e.type);
-        if (st.events.size() > kCmdEventsCap) st.events.erase(st.events.begin());
-        if (e.type == "cmd.denied") st.state = "denied";
-        sweep_cmds_();
-
-        // 已提交游标：本回调在 writer 落盘 + 收口之后才被调用（05 §3），
-        // 故 seq+1 是"持久化边界"，可安全作为外部追平判据。
         {
-            auto& c = committed_next_[domain::ulid_key(domain::SessionId::from_bytes(e.stream.id))];
+            const std::scoped_lock lock(cmd_mu_);
+            index_legacy_event_locked(e);
+            auto& c = committed_next_[domain::ulid_key(SessionId::from_bytes(e.stream.id))];
             if (e.seq + 1 > c) c = e.seq + 1;
         }
 
@@ -831,6 +1001,9 @@ struct Server::Impl {
     // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
     Result<std::shared_ptr<logdb::SegmentStore>> replay_store(
         const domain::SessionId sid) const {
+        if (cfg().shared_session_journal) {
+            return unexpected(err("api:legacy-replay-disabled", "shared session journal does not open session segments"));
+        }
         const auto key = domain::ulid_key(sid);
         {
             const auto snap = replay_stores_.load(std::memory_order_acquire);   // 无锁读
@@ -869,8 +1042,8 @@ struct Server::Impl {
 
     // P1 尾读：首读尾窗只需"最后 N 条消息"，不必从创世解码到 kReplayLimit。
     // 记录预算与旧路径对齐（≤ kReplayLimit），保证任何情况下都不会比改造前更慢。
-    Result<logdb::SegmentStore::TailRead> replay_tail(const domain::SessionId sid,
-                                                     const std::size_t limit) const {
+    Result<logdb::TailRead> replay_tail(const domain::SessionId sid,
+                                      const std::size_t limit) const {
         const auto store = replay_store(sid);
         if (!store) return unexpected(store.error());
         return store.value()->read_tail(~0ull, limit, "message.appended", kReplayLimit);
@@ -917,6 +1090,14 @@ bool admin_scope_denied(const api::Credential& c) {
     return c.is_service() && !c.allows(api::kScopeAdmin);
 }
 
+domain::Decision session_permission(Server::Impl& impl, const SessionId sid,
+                                    const domain::Action action, const PrincipalId actor) {
+    const auto snap = impl.identity().snapshot();
+    const auto* acc = snap->session(sid);
+    return acc != nullptr ? domain::check(*snap, *acc, action, actor)
+                          : domain::check(impl.owner->registry(), action, sid, actor);
+}
+
 std::optional<bj::object> body_object(const http::request<http::string_body>& req) {
     try {
         auto v = bj::parse(req.body());
@@ -935,6 +1116,18 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         std::string_view{target}.substr(qpos == std::string::npos ? target.size() : qpos + 1);
 
     if (seg.empty() || seg[0] != "v1") return err_res(404, "not_found", "unknown path");
+
+    // Strict GET messages bypass this router and use a verified reader. All other
+    // session routes not listed here are denied before legacy replay or identity changes.
+    if (impl.cfg().shared_session_journal && seg.size() >= 2 && seg[1] == "sessions") {
+        const bool metadata = req.method() == http::verb::get &&
+                              (seg.size() == 3 || (seg.size() == 4 && seg[3] == "members"));
+        const bool send_or_control = req.method() == http::verb::post && seg.size() == 4 &&
+                                     (seg[3] == "messages" || seg[3] == "director");
+        if (!metadata && !send_or_control) {
+            return err_res(412, "shared_session_route_disabled", "session route is unavailable with the shared journal");
+        }
+    }
 
     // ── POST /v1/auth/tokens（10 §4.1；M0 = 主体存在即签发）──────────
     if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "auth" &&
@@ -2972,68 +3165,116 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     // 独立分支置于会话族解析块之前，保证段序不被 family 前置解析污染。
     if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "sessions" &&
         seg[3] == "messages") {
-        // ③ 幂等键先于 schema：重放短路，不解析载荷
-        const std::string idem_key{req["Idempotency-Key"]};
-        if (!idem_key.empty()) {
-            if (const auto it = impl.idem.find(idem_key); it != impl.idem.end()) {
-                bj::object out{{"command_id", it->second}, {"replayed", true}};
-                return json_res(202, std::move(out));   // 幂等重放：同一结果
-            }
+        const auto receipt_header = req.find("X-OLY-Durable-Receipt");
+        const bool durable = receipt_header != req.end();
+        if (!durable && impl.cfg().shared_session_journal) {
+            return err_res(412, "durable_receipt_required", "shared session journal requires X-OLY-Durable-Receipt: 1");
         }
-        // ④ schema 校验
+        if (durable && receipt_header->value() != "1") {
+            return err_res(400, "validation_failed", "X-OLY-Durable-Receipt must be 1");
+        }
+        if (durable && !impl.cfg().durable_message_receipts) {
+            return err_res(412, "durable_receipts_disabled", "durable message receipts are disabled");
+        }
+        const std::string_view key{req["Idempotency-Key"]};
+        if (durable && (key.empty() || key.size() > kReceiptKeyMax)) {
+            return err_res(400, "validation_failed", "durable receipt requires a 1-128 byte Idempotency-Key");
+        }
+        // P18's legacy replay short-circuits before schema/resource parsing. Strict requests
+        // validate the key here but only look it up after resource resolution and ACL.
+        const std::string idem_key = durable ? std::string{} : std::string{key};
+        const auto legacy_replay = [&]() -> std::optional<http::response<http::string_body>> {
+            if (idem_key.empty()) return std::nullopt;
+            const auto it = impl.idem.find(idem_key);
+            if (it == impl.idem.end()) return std::nullopt;
+            return json_res(202, {{"command_id", it->second}, {"replayed", true}});
+        };
+        if (!idem_key.empty()) {
+            const std::scoped_lock lock(impl.cmd_mu_);
+            if (auto response = legacy_replay()) return std::move(*response);
+        }
         auto body = body_object(req);
-        if (!body || !body->contains("text")) {
+        const auto* text = body ? body->if_contains("text") : nullptr;
+        if (text == nullptr || (durable && !text->is_string())) {
             return err_res(400, "validation_failed", "text required");
         }
-        // ⑤ 资源解析
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
         if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
-        // ⑥ 权限 decide（先于入队——非成员 Peer 调用零会话激活）。
-        // 权限源双轨（同会话准入 F3 语义）：快照内无本会话 → 注册表直查。
-        // 拒绝 = 命令登记为 denied（审计面 10 §4.10 契约不变：202 + command_id，
-        // 状态轮询见 denied），**不入会话队列**——会话不被激活、不开 turn。
-        const CommandId cid = CommandId::from_bytes(UlidFactory{}.next().bytes());
-        {
-            const auto snap = impl.identity().snapshot();
-            const auto* acc = snap->session(*sid);
-            const auto d = acc != nullptr
-                               ? domain::check(*snap, *acc, domain::Action::SendMessage, *actor)
-                               : domain::check(impl.owner->registry(), domain::Action::SendMessage,
-                                               *sid, *actor);
-            if (!d.allow) {
-                auto& st = impl.cmds[id_str(cid.bytes())];
-                st.state = "denied";
-                st.inserted_ms = impl.now_ms_();
-                impl.cmd_order_.push_back(id_str(cid.bytes()));
-                impl.sweep_cmds_();
-                bj::object out{{"command_id", id_str(cid.bytes())},
-                               {"denied", d.reason}};
-                return json_res(202, std::move(out));
-            }
-        }
-        // ⑦ 命令入队
+        const auto decision = session_permission(impl, *sid, domain::Action::SendMessage, *actor);
+        if (durable && !decision.allow) return err_res(403, "forbidden", decision.reason);
+
         session::Command c;
-        c.id = cid;
+        c.id = durable ? message_receipt_id(*sid, *actor, key)
+                       : CommandId::from_bytes(UlidFactory{}.next().bytes());
         c.actor = *actor;
         c.action = session::CmdAction::SendMessage;
-        c.text = bj::value_to<std::string>((*body)["text"]);
-        // provisional 登记（E2.3：api 线独占；事件推进经 net::post 同线串行）
-        if (!idem_key.empty()) {
-            impl.idem[idem_key] = id_str(cid.bytes());
-            impl.idem_order_.push_back(idem_key);
+        const auto cid = c.id;
+        const auto cid_str = cid.str();
+        if (decision.allow) c.text = bj::value_to<std::string>(*text);
+        if (durable) c.receipt_digest = message_receipt_digest(c.text);
+
+        const std::scoped_lock lock(impl.cmd_mu_);
+        if (durable) {
+            const auto stream_it = impl.strict_sessions_.find(*sid);
+            if (stream_it == impl.strict_sessions_.end() || !stream_it->second.next ||
+                !stream_it->second.reader) {
+                return err_res(503, "unavailable", "verified session prefix unavailable");
+            }
+            auto& stream = stream_it->second;
+            const ReceiptStatus* found = nullptr;
+            if (const auto committed = impl.committed_receipts_.find(cid);
+                committed != impl.committed_receipts_.end()) {
+                found = &committed->second;
+            } else if (const auto pending = impl.pending_receipts_.find(cid);
+                       pending != impl.pending_receipts_.end()) {
+                found = &pending->second;
+            }
+            if (found) {
+                if (found->sid != *sid || found->actor != *actor || found->digest != c.receipt_digest) {
+                    return err_res(409, "idempotency_conflict", "Idempotency-Key already used");
+                }
+                auto out = receipt_json(*found);
+                out["command_id"] = cid_str;
+                out["replayed"] = true;
+                return json_res(202, std::move(out));
+            }
+            if (stream.committed + stream.pending >= session::kDurableReceiptsPerSession ||
+                impl.pending_receipts_.size() >= kCmdCap) {
+                return err_res(429, "receipt_capacity", "durable receipt capacity reached");
+            }
+            impl.pending_receipts_.emplace(cid, ReceiptStatus{*sid, *actor, c.receipt_digest, {}});
+            if (!host->post(*sid, std::move(c))) {
+                impl.pending_receipts_.erase(cid);
+                return err_res(429, "rate_limited", "session inbox full");
+            }
+            ++stream.pending;
+            return json_res(202, {{"command_id", cid_str}, {"state", "pending"}});
         }
-        auto& st = impl.cmds[id_str(cid.bytes())];
-        st.state = "accepted";
-        st.inserted_ms = impl.now_ms_();
-        impl.cmd_order_.push_back(id_str(cid.bytes()));
-        impl.sweep_cmds_();
-        if (!host->post(*sid, std::move(c))) {
+
+        // Recheck under the same lock as try_post and provisional insertion: only one
+        // connection can admit a legacy key, and a rejected post never makes a replayable 202.
+        if (auto response = legacy_replay()) return std::move(*response);
+        if (decision.allow && !host->post(*sid, std::move(c))) {
             return err_res(429, "rate_limited", "session inbox full");
         }
-        bj::object out{{"command_id", id_str(cid.bytes())}};
-        return json_res(202, std::move(out));
+        auto [it, inserted] = impl.cmds.try_emplace(cid_str);
+        if (inserted) {
+            it->second.inserted_ms = impl.now_ms_();
+            if (!decision.allow) it->second.state = "denied";
+            impl.cmd_order_.push_back(cid_str);
+        }
+        if (!decision.allow) {
+            impl.sweep_cmds_();
+            return json_res(202, {{"command_id", cid_str}, {"denied", decision.reason}});
+        }
+        if (!idem_key.empty()) {
+            impl.idem.emplace(idem_key, cid_str);
+            impl.idem_order_.push_back(idem_key);
+        }
+        impl.sweep_cmds_();
+        return json_res(202, {{"command_id", cid_str}});
     }
 
     // ── 会话族（M0：会话经引导装配存在）────────────────────────────
@@ -3214,10 +3455,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             }
             // head_seq = 投影值（含未落盘）；committed_seq = 已持久边界。
             // 两者之差 = 在途批。客户端要"读到的历史一定能重放"时用后者。
-            uint64_t committed = sess->head_seq;
-            if (const auto it = impl.committed_next_.find(domain::ulid_key(*sid));
-                it != impl.committed_next_.end()) {
-                committed = it->second;
+            uint64_t committed = impl.cfg().durable_message_receipts ? 0 : sess->head_seq;
+            if (impl.cfg().durable_message_receipts) {
+                if (const auto proof = impl.strict_read_view(*sid)) committed = proof->next;
+            } else {
+                const std::scoped_lock lock(impl.cmd_mu_);
+                if (const auto it = impl.committed_next_.find(domain::ulid_key(*sid));
+                    it != impl.committed_next_.end()) committed = it->second;
             }
             bj::object out{{"session_id", sid->str()},
                            {"owner", id_str(sess->owner.bytes())},
@@ -3240,15 +3484,18 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             c.actor = *actor;
             c.action = session::CmdAction::AdvanceRead;
             c.read_seq = bj::value_to<uint64_t>((*body)["seq"]);
-            auto& st = impl.cmds[id_str(cid.bytes())];
-            st.state = "accepted";
-            if (st.inserted_ms == 0) {
-                st.inserted_ms = impl.now_ms_();
-                impl.cmd_order_.push_back(id_str(cid.bytes()));
-                impl.sweep_cmds_();
-            }
-            if (!host->post(*sid, std::move(c), true)) {
-                return err_res(429, "rate_limited", "session inbox full");
+            {
+                const std::scoped_lock lock(impl.cmd_mu_);
+                if (!host->post(*sid, std::move(c), true)) {
+                    return err_res(429, "rate_limited", "session inbox full");
+                }
+                const auto cid_str = cid.str();
+                auto [it, inserted] = impl.cmds.try_emplace(cid_str);
+                if (inserted) {
+                    it->second.inserted_ms = impl.now_ms_();
+                    impl.cmd_order_.push_back(cid_str);
+                    impl.sweep_cmds_();
+                }
             }
             bj::object out{{"command_id", id_str(cid.bytes())},
                            {"state", "accepted"}};
@@ -3265,6 +3512,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return err_res(400, "validation_failed", "op required");
             }
             const auto op = bj::value_to<std::string>((*body)["op"]);
+            if (impl.cfg().shared_session_journal && op != "pause" && op != "resume") {
+                return err_res(412, "shared_session_route_disabled", "only pause and resume are available with the shared journal");
+            }
             session::Command c;
             c.id = CommandId::from_bytes(UlidFactory{}.next().bytes());
             c.actor = *actor;
@@ -3310,18 +3560,35 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 
     // GET /v1/commands/{command_id}（10 §4.10）
     if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "commands") {
-        const auto it = impl.cmds.find(seg[2]);
-        if (it == impl.cmds.end()) {
-            bj::object out{{"state", "unknown"}};
-            return json_res(200, std::move(out));
+        std::optional<ReceiptStatus> receipt;
+        std::optional<CmdStatus> legacy;
+        {
+            const std::scoped_lock lock(impl.cmd_mu_);
+            const auto id = impl.cfg().durable_message_receipts ? CommandId::from_string(seg[2])
+                                                                : std::nullopt;
+            if (id) {
+                if (const auto committed = impl.committed_receipts_.find(*id);
+                    committed != impl.committed_receipts_.end()) {
+                    receipt = committed->second;
+                } else if (const auto pending = impl.pending_receipts_.find(*id);
+                           pending != impl.pending_receipts_.end()) {
+                    receipt = pending->second;
+                }
+            }
+            if (!receipt) {
+                if (const auto it = impl.cmds.find(seg[2]); it != impl.cmds.end()) legacy = it->second;
+            }
         }
+        if (receipt && receipt->actor == *actor &&
+            session_permission(impl, receipt->sid, domain::Action::SendMessage, *actor).allow) {
+            return json_res(200, receipt_json(*receipt));
+        }
+        if (!legacy) return json_res(200, {{"state", "unknown"}});
         bj::array evs;
-        for (const auto& [seq, type] : it->second.events) {
-            bj::object ev{{"seq", seq}, {"type", type}};
-            evs.emplace_back(std::move(ev));
+        for (const auto& [seq, type] : legacy->events) {
+            evs.emplace_back(bj::object{{"seq", seq}, {"type", type}});
         }
-        bj::object out{{"state", it->second.state}, {"result_events", std::move(evs)}};
-        return json_res(200, std::move(out));
+        return json_res(200, {{"state", legacy->state}, {"result_events", std::move(evs)}});
     }
 
     // ── P29 实验命名空间（skills/plugins/Visit 等未经产品验证的端点）────
@@ -3340,8 +3607,77 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 }
 
 // ── P18/P29 统一入口壳：trace_id → 契约分层门 → 路由 → stage 头标记 ──────
-http::response<http::string_body> handle_impl(Server::Impl& impl,
-                                              const http::request<http::string_body>& req) {
+awaitable<http::response<http::string_body>> strict_history(
+    Server::Impl& impl, const http::request<http::string_body>& req, const std::string_view sid_text,
+    const std::string_view query) {
+    const auto cred = auth_credential(impl, req);
+    if (!cred) co_return err_res(401, "unauthorized", "missing or unknown token");
+    if (!cred->allows(kScopeRead)) co_return err_res(403, "insufficient_scope", "scope read required");
+    const auto sid = SessionId::from_string(sid_text);
+    if (!sid) co_return err_res(400, "validation_failed", "bad session id");
+    if (auto deny = deny_unresident(impl.host(), *sid)) co_return std::move(*deny);
+    const auto decision = session_permission(impl, *sid, domain::Action::ReadSession, cred->principal);
+    if (!decision.allow) co_return err_res(403, "forbidden", decision.reason);
+    const auto proof = impl.strict_read_view(*sid);
+    if (!proof) co_return err_res(503, "unavailable", "verified session prefix unavailable");
+
+    const auto before = std::min(query_num(query, "before_seq", ~0ull), proof->next);
+    const auto limit = static_cast<std::size_t>(std::min<uint64_t>(
+        query_num(query, "limit", kDefaultMessageLimit), kMsgTailCap));
+    if (before == 0 || limit == 0) co_return json_res(200, {{"messages", bj::array{}}});
+    auto messages = co_await impl.strict_read<bj::array>([view = *proof, before, limit]() -> Result<bj::array> {
+        // Read through the bound reader; only the confirmed next cursor authorizes visibility.
+        auto tail = view.reader->read_tail(before, limit, "message.appended", kReplayLimit);
+        if (!tail) return unexpected(tail.error());
+        if (tail->truncated) return unexpected(err("api:history-window", "message history scan limit reached"));
+        bj::array out;
+        if (tail->events.empty()) return out;
+
+        std::unordered_set<uint64_t> recalled;
+        // A recall after the requested page still affects visibility, but an unconfirmed one never does.
+        const auto min_seq = tail->events.front().seq;
+        if (view.next - min_seq > kReplayLimit) {
+            auto markers = view.reader->read_tail(view.next, kReplayLimit, "message.recalled", kReplayLimit);
+            if (!markers) return unexpected(markers.error());
+            if (markers->truncated) {
+                return unexpected(err("api:history-window", "recall history scan limit reached"));
+            }
+            for (const auto& row : markers->events) {
+                codec::Decoder decoder(row.payload_bin);
+                const auto seq = decoder.u64();
+                if (decoder.ok()) recalled.insert(seq);
+            }
+        } else {
+            const auto count = static_cast<std::size_t>(view.next - min_seq);
+            auto rows = view.reader->read_range(min_seq, count);
+            if (!rows) return unexpected(rows.error());
+            if (rows->size() != count) {
+                return unexpected(err("api:history-gap", "verified history could not be read"));
+            }
+            for (const auto& row : *rows) {
+                if (row.type != "message.recalled") continue;
+                codec::Decoder decoder(row.payload_bin);
+                const auto seq = decoder.u64();
+                if (decoder.ok()) recalled.insert(seq);
+            }
+        }
+        for (auto it = tail->events.rbegin(); it != tail->events.rend(); ++it) {
+            codec::Decoder decoder(it->payload_bin);
+            const auto actor = decoder.ulid();
+            const auto text = decoder.text();
+            if (!decoder.ok()) return unexpected(decoder.error());
+            bj::object msg{{"seq", it->seq}, {"actor", id_str(actor)}, {"text", text}};
+            if (recalled.contains(it->seq)) msg["recalled"] = true;
+            out.emplace_back(std::move(msg));
+        }
+        return out;
+    });
+    if (!messages) co_return err_res(503, "unavailable", messages.error().message);
+    co_return json_res(200, {{"messages", std::move(*messages)}});
+}
+
+awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
+                                                        const http::request<http::string_body>& req) {
     const std::string target{req.target()};
     // P18 ① trace_id：入口贯穿（X-Request-ID 透传，缺省生成；P19 追踪面接续消费）
     std::string trace_id{req["X-Request-ID"]};
@@ -3353,7 +3689,7 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
         auto res = err_res(412, "experimental_opt_in_required",
                            "experimental namespace requires opt-in");
         res.set(contract::kStageHeader, contract::header_value(contract::Stage::Experimental));
-        return res;
+        co_return res;
     }
     // 按令牌限流（M2 开放 API）：在路由之前统一裁决。未知/缺失 bearer 不受限——
     // 没有凭据就没有"按令牌"可言；伪造 token 的滥用由 401 与审计面承接。
@@ -3371,7 +3707,7 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
             auto res = err_res(429, "rate_limited", "token rate limit exceeded; retry later");
             res.set(http::field::retry_after, std::to_string(verdict.retry_after_ms));
             audit_request(impl, req, gate_cred, fp, decision, 429);
-            return res;
+            co_return res;
         }
     } else if (bearer.has_value()) {
         decision = "unknown_token";
@@ -3381,23 +3717,142 @@ http::response<http::string_body> handle_impl(Server::Impl& impl,
     // boost::system::system_error（如 {"principal_id":123}）。不捕获则异常穿到
     // co_spawn(detached) 协程外 → std::terminate 整个进程。畸形请求只能得到 500，
     // 绝不能让一次坏输入打垮服务（DoS 面）。bad_alloc 等也兜底成 500，不静默。
-    auto res = [&]() -> http::response<http::string_body> {
-        try {
-            return handle_route(impl, req);
-        } catch (const std::exception& e) {
-            OLY_LOG_WARN(api, "api handler exception target={} what={}", target, e.what());
-            return err_res(500, "internal_error", "request failed");
-        } catch (...) {
-            OLY_LOG_WARN(api, "api handler unknown exception target={}", target);
-            return err_res(500, "internal_error", "request failed");
+    http::response<http::string_body> res;
+    try {
+        const auto qpos = target.find('?');
+        const std::string_view path{target.data(), qpos == std::string::npos ? target.size() : qpos};
+        if (impl.cfg().durable_message_receipts && req.method() == http::verb::get) {
+            const auto parts = split_path(path);
+            if (parts.size() == 4 && parts[0] == "v1" && parts[1] == "sessions" &&
+                parts[3] == "messages") {
+                const std::string_view query = qpos == std::string::npos ? std::string_view{}
+                                                                        : std::string_view{target}.substr(qpos + 1);
+                res = co_await strict_history(impl, req, parts[2], query);
+            } else {
+                res = handle_route(impl, req);
+            }
+        } else {
+            res = handle_route(impl, req);
         }
-    }();
+    } catch (const std::exception& e) {
+        OLY_LOG_WARN(api, "api handler exception target={} what={}", target, e.what());
+        res = err_res(500, "internal_error", "request failed");
+    } catch (...) {
+        OLY_LOG_WARN(api, "api handler unknown exception target={}", target);
+        res = err_res(500, "internal_error", "request failed");
+    }
     res.set(contract::kStageHeader, contract::header_value(stage));
     audit_request(impl, req, gate_cred, fp, decision, res.result_int());
-    return res;
+    co_return res;
 }
 
 // ── WS 协议（10 §5）─────────────────────────────────────────────────
+
+awaitable<void> subscribe_strict(Server::Impl& impl, const std::shared_ptr<WsConn>& conn,
+                                 const SessionId sid, const std::string& stream, const uint64_t since) {
+    const auto fan_key = Server::Impl::stream_key(sid.bytes());
+    const auto detach = [&] {
+        {
+            const std::scoped_lock lock(conn->mu);
+            std::erase_if(conn->subs, [&](const std::shared_ptr<Sub>& sub) {
+                if (sub->sid != sid.bytes()) return false;
+                sub->attached.store(false, std::memory_order_release);
+                return true;
+            });
+        }
+        impl.fan_detach(fan_key, conn);
+    };
+    const auto error = [&](const char* code) {
+        detach();
+        conn->enqueue_replay(bj::serialize(bj::object{{"op", "error"}, {"code", code}, {"stream", stream}}));
+    };
+    detach();
+    const auto proof = impl.strict_read_view(sid);
+    if (!proof || proof->next == 0) {
+        error("unavailable");
+        co_return;
+    }
+    if (since >= proof->next) {
+        error("invalid_cursor");
+        co_return;
+    }
+    auto from = since + 1;
+    auto next = proof->next;
+    std::size_t budget = kReplayLimit;
+    const auto sub = std::make_shared<Sub>();
+    sub->sid = sid.bytes();
+    // Register the weak fanout target first; there is no live Sub until the cutover below.
+    impl.fan_attach(fan_key, conn);
+    for (;;) {
+        if (next > from) {
+            if (next - from > budget) {
+                error("gap_too_large");
+                co_return;
+            }
+            const auto count = static_cast<std::size_t>(next - from);
+            auto replay = co_await impl.strict_read<std::vector<events::EventEnvelope>>(
+                [reader = proof->reader, from, count] { return reader->read_range(from, count); });
+            if (!replay || replay->size() != count || replay->front().seq != from ||
+                replay->back().seq != next - 1) {
+                error("unavailable");
+                co_return;
+            }
+            for (const auto& e : *replay) {
+                if (!stream_visible(e)) continue;
+                if (!conn->enqueue_replay(bj::serialize(event_to_json(e, std::string_view{stream}.substr(8))))) {
+                    detach();
+                    co_return;
+                }
+                if (conn->out.size() >= conn->cap_) {
+                    co_await net::post(conn->ws.get_executor(), use_awaitable);
+                    if (!conn->alive) { detach(); co_return; }
+                }
+            }
+            from = next;
+            budget -= count;
+        }
+        net::steady_timer drain_wait(conn->ws.get_executor());
+        for (std::size_t guard = 0;
+             conn->alive && conn->out.size() >= conn->cap_ && guard < 500; ++guard) {
+            drain_wait.expires_after(std::chrono::milliseconds(1));
+            boost::system::error_code ec;
+            (void)co_await drain_wait.async_wait(net::redirect_error(use_awaitable, ec));
+        }
+        if (!conn->alive || conn->out.size() >= conn->cap_) {
+            if (conn->alive) conn->drop_slow();
+            detach();
+            co_return;
+        }
+        // Recheck the confirmed cursor and install next_seq under the commit boundary lock.
+        // A racing commit either caused another bounded catch-up, or sees this live subscription.
+        bool installed = false;
+        {
+            const std::scoped_lock lock(impl.cmd_mu_);
+            const auto it = impl.strict_sessions_.find(sid);
+            if (it == impl.strict_sessions_.end() || it->second.reader != proof->reader || !it->second.next) {
+                next = 0;
+            } else {
+                next = *it->second.next;
+                if (next == from) {
+                    const std::scoped_lock conn_lock(conn->mu);
+                    sub->next_seq.store(from, std::memory_order_release);
+                    conn->subs.push_back(sub);
+                    installed = true;
+                }
+            }
+        }
+        if (installed) {
+            // Enqueue directly on the connection executor before any posted live frames can run.
+            conn->enqueue_replay(bj::serialize(bj::object{{"op", "sync"}, {"stream", stream},
+                                                        {"from_seq", since + 1}, {"to_seq", from - 1}}));
+            co_return;
+        }
+        if (next < from) {
+            error("unavailable");
+            co_return;
+        }
+    }
+}
 
 awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
     for (;;) {
@@ -3444,6 +3899,13 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                     if (const auto it = since_map.find(str); it != since_map.end()) {
                         since = bj::value_to<uint64_t>(it->value());
                     }
+                }
+                if (impl.cfg().durable_message_receipts) {
+                    if (session_permission(impl, *sid, domain::Action::ReadSession,
+                                           conn->allowed_principal).allow) {
+                        co_await subscribe_strict(impl, conn, *sid, str, since);
+                    }
+                    continue;
                 }
                 // 重放补齐 → sync → 实时（10 §5 续传规则）
                 const auto replay = impl.replay(*sid, since + 1, kReplayLimit);
@@ -3510,9 +3972,11 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                     const auto sid = SessionId::from_string(str.substr(8));
                     if (!sid.has_value()) continue;
                     std::erase_if(conn->subs,
-                                  [&](const std::shared_ptr<Sub>& sub) {
-                                      return sub->sid == sid->bytes();
-                                  });
+                                      [&](const std::shared_ptr<Sub>& sub) {
+                                          if (sub->sid != sid->bytes()) return false;
+                                          sub->attached.store(false, std::memory_order_release);
+                                          return true;
+                                      });
                 }
             }
             for (const auto& s : msg["streams"].as_array()) {
@@ -3583,7 +4047,7 @@ awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        auto res = handle_impl(impl, req);
+        auto res = co_await handle_impl(impl, req);
         {
             const auto us = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3715,7 +4179,121 @@ Result<void> Server::apply_gateway_caps(const GatewayCapsPatch& patch) {
     }
 }
 
+namespace {
+namespace fs = std::filesystem;
+
+Result<fs::file_status> storage_status(const fs::path& path) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(path, ec);
+    if ((ec && !(st.type() == fs::file_type::not_found &&
+                 ec == std::errc::no_such_file_or_directory)) || !fs::status_known(st)) {
+        return unexpected(err("api:session-storage", "cannot stat " + path.string() + ": " + ec.message()));
+    }
+    return st;
+}
+
+// Return whether the WAL already exists. Inspect without opening or creating any storage.
+Result<bool> verify_session_storage(const ServerConfig& cfg) {
+    if (cfg.shared_session_journal) {
+        if (!cfg.durable_message_receipts) {
+            return unexpected(err("api:shared-session-config", "shared session journal requires durable message receipts"));
+        }
+        boost::system::error_code ec;
+        if (const auto bind = net::ip::make_address(cfg.bind, ec); ec || !bind.is_loopback()) {
+            return unexpected(err("api:shared-session-config", "shared session journal requires a loopback bind"));
+        }
+        if (!cfg.tier_dir.empty() || cfg.replica_listen || !cfg.replica_peer_node.empty() ||
+            cfg.handoff_listen || !cfg.handoff_peer_node.empty()) {
+            return unexpected(err("api:shared-session-config", "shared session journal is incompatible with tier, replica and handoff"));
+        }
+    }
+
+    const auto wal = cfg.store_root / "session.wal";
+    const auto wal_st = storage_status(wal);
+    if (!wal_st) return unexpected(wal_st.error());
+    const bool has_wal = fs::exists(*wal_st);
+    if (!cfg.shared_session_journal) {
+        if (has_wal) {
+            return unexpected(err("api:shared-session-journal-present", "session.wal exists; enable the shared session journal to reopen it"));
+        }
+        return false;
+    }
+    if (has_wal && !fs::is_regular_file(*wal_st)) {
+        return unexpected(err("api:session-storage", "session.wal must be a regular file"));
+    }
+
+    const auto root = storage_status(cfg.store_root);
+    if (!root) return unexpected(root.error());
+    if (cfg.store_root.empty() || (fs::exists(*root) && !fs::is_directory(*root))) {
+        return unexpected(err("api:session-storage", "shared session store root must be a directory"));
+    }
+
+    const auto unknown = [](const fs::path& path) {
+        return unexpected(err("api:session-storage", "legacy or unexpected entry in shared session storage: " + path.string()));
+    };
+    std::error_code ec;
+    if (fs::exists(*root)) {
+        const fs::directory_iterator end;
+        for (fs::directory_iterator it(cfg.store_root, ec); !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            if (path.filename() == "session.wal" && has_wal) continue;
+            if (path.filename() != "process") return unknown(path);
+            // The process stream is the only non-session metadata inside store_root.
+            const auto st = storage_status(path);
+            if (!st) return unexpected(st.error());
+            if (!fs::is_directory(*st)) return unknown(path);
+            for (fs::directory_iterator meta(path, ec); !ec && meta != end; meta.increment(ec)) {
+                const auto name = meta->path().filename().string();
+                const auto type = storage_status(meta->path());
+                if (!type) return unexpected(type.error());
+                if (!fs::is_regular_file(*type) || name.size() != 16 || !name.starts_with("seg-") ||
+                    !name.ends_with(".log") || name.find_first_not_of("0123456789", 4) != 12) {
+                    return unknown(meta->path());
+                }
+            }
+            if (ec) break;
+        }
+        if (ec) return unexpected(err("api:session-storage", "cannot list store root: " + ec.message()));
+    }
+    if (has_wal && (fs::hard_link_count(wal, ec) != 1 || ec)) {
+        return unexpected(err("api:session-storage", "session.wal must have exactly one link"));
+    }
+
+    // Snapshots and the derived memory dump must not share (or overwrite) the WAL directory.
+    const auto absolute_root = fs::absolute(cfg.store_root, ec);
+    if (ec) return unexpected(err("api:session-storage", "cannot resolve store root: " + ec.message()));
+    const auto normalized_root = fs::weakly_canonical(absolute_root, ec);
+    if (ec) return unexpected(err("api:session-storage", "cannot resolve store root: " + ec.message()));
+    const auto mem_dump = cfg.memory_dump_path.empty()
+                              ? cfg.store_root.parent_path() / "memory" / "mem.bin"
+                              : cfg.memory_dump_path;
+    for (const auto& path : {cfg.snapshot_root, mem_dump}) {
+        const auto absolute = fs::absolute(path, ec);
+        if (ec) return unexpected(err("api:session-storage", "cannot resolve auxiliary store: " + ec.message()));
+        const auto normalized = fs::weakly_canonical(absolute, ec);
+        if (ec) return unexpected(err("api:session-storage", "cannot resolve auxiliary store: " + ec.message()));
+        const auto [root_end, path_end] = std::mismatch(normalized_root.begin(), normalized_root.end(),
+                                                       normalized.begin(), normalized.end());
+        if (root_end == normalized_root.end() || path_end == normalized.end()) {
+            return unexpected(err("api:session-storage", "session journal and auxiliary storage paths must be disjoint"));
+        }
+    }
+    const auto snapshots = storage_status(cfg.snapshot_root);
+    if (!snapshots) return unexpected(snapshots.error());
+    if (fs::exists(*snapshots)) {
+        if (!fs::is_directory(*snapshots)) {
+            return unexpected(err("api:session-storage", "snapshot root must be a directory"));
+        }
+        if (!has_wal && (!fs::is_empty(cfg.snapshot_root, ec) || ec)) {
+            return unexpected(err("api:session-storage", "new shared session journal requires an empty snapshot root"));
+        }
+    }
+    return has_wal;
+}
+}   // namespace
+
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
+    if (const auto checked = verify_session_storage(cfg); !checked) return unexpected(checked.error());
     std::unique_ptr<Server> s(new Server());
     s->cfg_ = cfg;
     // 包络初值 = 启动期注入值（OLY_ENVELOPE_FILE 或默认）；此后只经运维面变更。
@@ -3737,13 +4315,14 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     auto ipool = exec::LoopPool::create(1);
     if (!ipool) return unexpected(ipool.error());
     s->identity_pool_ = std::make_unique<exec::LoopPool>(std::move(ipool.value()));
-    // 按 store 分片的写池，容量与聚合窗由部署配置注入；
-    // lanes 由 WriterPool::Options 定容（0 = 2）——同一 store 恒定路由，
-    // 单 store 事件序不变，跨 store fsync 并行。
+    // 同 store 固定在同一车道，确认和容量分别在收口后归还。
     exec::WriterPool::Options wopt;
     wopt.lane.capacity = cfg.writer_capacity;
-    wopt.lane.coalesce_ms = cfg.writer_coalesce_ms;
+    wopt.lane.coalesce_ms = cfg.effective_writer_coalesce_ms();
     wopt.lane.group_max = cfg.writer_group_max;
+    if (cfg.durable_message_receipts && cfg.receipt_ready_dispatch) {
+        wopt.lane.credit_owners = s->session_pool_->size();
+    }
     s->writer_lane_ = std::make_unique<exec::WriterPool>(wopt);
 
     // D0：分片直接持有 Server 的权威注册表——"两份表"从结构上消失。
@@ -3826,6 +4405,11 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!ps) return unexpected(ps.error());
     s->impl_->process_stream_ =
         std::make_unique<process::ProcessStream>(std::move(ps.value()));
+    if (cfg.shared_session_journal) {
+        auto journal = logdb::JournalDomain::open(cfg.store_root / "session.wal");
+        if (!journal) return unexpected(journal.error());
+        s->shared_session_journal_ = std::move(*journal);
+    }
 
     // 商业面（M3）：订阅是进程流事实的确定性派生，启动按 seq 逐条重放。
     // 目录非法/事实坏载荷/revision 断档/指纹不符一律 fail-fast——静默跳过
@@ -3942,10 +4526,27 @@ session::Host& Server::bootstrap_host() {
         session::Host::Deps d{*session_pool_, registry_,
                               [shard = identity_.get()] { return shard->snapshot(); },
                               cfg_.tick_period_ms, cfg_.store_root, cfg_.snapshot_root};
-        d.sink = [impl = impl_.get()](const events::EventEnvelope& e) {
-            impl->record(e);
-            impl->publish(e);
-        };
+        d.shared_session_journal = shared_session_journal_;
+        if (cfg_.durable_message_receipts) {
+            d.durable_message_receipts = true;
+            d.receipt_ready_dispatch = cfg_.receipt_ready_dispatch;
+            d.receipt_timing = cfg_.receipt_timing;
+            auto* impl = impl_.get();
+            d.sink = [impl](const events::EventEnvelope& e) { impl->record_strict(e); };
+            d.receipt_bootstrap = [impl](SessionId sid, uint64_t next,
+                                        const std::vector<session::MessageReceipt>& receipts,
+                                        std::shared_ptr<const logdb::StreamReader> reader) {
+                impl->receipt_bootstrap(sid, next, receipts, std::move(reader));
+            };
+            d.receipt_retryable_drop = [impl](SessionId sid, CommandId id, PrincipalId actor, ContentId digest) {
+                impl->receipt_retryable_drop(sid, id, actor, digest);
+            };
+        } else {
+            d.sink = [impl = impl_.get()](const events::EventEnvelope& e) {
+                impl->record(e);
+                impl->publish(e);
+            };
+        }
         d.writer = writer_lane_.get();   // E3.1 writer 车道（store_writer=1）
         // 包络取**当前快照**而非 cfg_：若 Host 在运行期下发之后才装配（如懒加载
         // 形态），装配期值已过时——直接读快照，装配与会话钳制才不会用两套边界。
@@ -3990,10 +4591,12 @@ session::Host& Server::bootstrap_host() {
         host_.emplace(std::move(h.value()));
         // D1：身份 apply→publish 之后回调本 loop 装配（跨 loop 投递，不阻塞身份分片）。
         // 生命周期：host_ 声明后于 identity_，析构逆序；Server 析构会先清 hook。
-        identity_->set_session_applied_hook(
-            [host = &*host_](const domain::Session& s) {
-                (void)host->schedule_create_session(s.id);
-            });
+        if (!cfg_.shared_session_journal) {
+            identity_->set_session_applied_hook(
+                [host = &*host_](const domain::Session& s) {
+                    (void)host->schedule_create_session(s.id);
+                });
+        }
     }
     return *host_;
 }
@@ -4166,6 +4769,12 @@ Result<uint16_t> Server::start() {
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->acceptor->listen(net::socket_base::max_listen_connections, ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
+    if (host_ || cfg_.shared_session_journal) {
+        if (auto active = bootstrap_host().activate_shared_journal(); !active) {
+            impl_->acceptor.reset();
+            return unexpected(active.error());
+        }
+    }
     impl_->port = impl_->acceptor->local_endpoint().port();
 
     // 引导装配完成 → 冻结身份主表直写。此后运行时身份/成员/卡片变更一律
@@ -4291,6 +4900,9 @@ void Server::stop() noexcept {
         if (t.joinable()) t.join();
     }
     impl_->threads.clear();
+    // No more read submissions. Drain the capped disk lane before the API executors are destroyed;
+    // completion delivery to a stopped executor will never run inline on the disk thread.
+    if (impl_->strict_read_pool_) impl_->strict_read_pool_->join();
     impl_->guards_.clear();
     // 归档线在 host 收尾之前停：停机序里不该再起一轮可能很长的归档 pass；
     // 未镜像的尾段由 sink 游标在下次启动续接（零重发/零丢失）。

@@ -19,6 +19,9 @@ namespace oly::gateway {
 
 class Domain {
 public:
+    Domain(Domain&&) noexcept = default;
+    ~Domain() { stop(); }  // Quiesce the owner before destroying gateways/cancelling provider slots.
+
     struct Deps {
         std::size_t loop_count = 1;   // 07 §8：分片数按目标世界数线性扩展
         // C1 配额册（外部持有）：网关是配额册的**唯一写侧**（预留-结算-释放）。

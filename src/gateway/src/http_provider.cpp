@@ -5,6 +5,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/beast/core/error.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
@@ -81,29 +82,36 @@ struct HttpLLMProvider::Impl::Job
     Impl& o;
     const uint64_t ref;
     std::string body;
+    Ready ready;
+    net::strand<net::io_context::executor_type> executor;
+    bool finished = false;  // accessed only on this job's strand
     tcp::resolver resolver;
     beast::tcp_stream stream;
     net::steady_timer watchdog;   // 整条往返的上界（连接/写/读统一计时）
     beast::flat_buffer buf;
     http::response_parser<http::string_body> parser;
 
-    Job(Impl& owner, const uint64_t r, std::string b)
+    Job(Impl& owner, const uint64_t r, std::string b, Ready on_ready)
         : o(owner),
           ref(r),
           body(std::move(b)),
-          resolver(owner.io),
-          stream(owner.io),
-          watchdog(owner.io) {
+          ready(std::move(on_ready)),
+          executor(net::make_strand(owner.io)),
+          resolver(executor),
+          stream(executor),
+          watchdog(executor) {
         parser.body_limit(owner.cfg.max_body);
     }
 
     void start() {
+        if (finished) return;
         // 看门狗：到点关 socket，在途操作立刻以 operation_aborted 返回。
         // 单靠 beast 的 expires_after 覆盖不到解析/连接阶段的全部路径。
         watchdog.expires_after(o.cfg.timeout);
         auto self = shared_from_this();
         watchdog.async_wait([self](const boost::system::error_code ec) {
-            if (ec) return;   // 正常完成时被 cancel
+            if (ec || self->finished) return;   // 正常完成时被 cancel
+            self->resolver.cancel();
             boost::system::error_code ig;
             self->stream.socket().close(ig);
             self->fail(beast::error::timeout, "timeout");
@@ -111,11 +119,13 @@ struct HttpLLMProvider::Impl::Job
         resolver.async_resolve(
             o.cfg.host, o.cfg.port,
             [self](const boost::system::error_code ec, const tcp::resolver::results_type results) {
+                if (self->finished) return;
                 if (ec) return self->fail(ec, "resolve");
                 if (results.empty()) return self->fail({}, "no_endpoint");
                 net::async_connect(
                     self->stream.socket(), results,
                     [self](const boost::system::error_code ec2, const tcp::endpoint&) {
+                        if (self->finished) return;
                         if (ec2) return self->fail(ec2, "connect");
                         self->send();
                     });
@@ -139,6 +149,7 @@ struct HttpLLMProvider::Impl::Job
         stream.expires_after(o.cfg.timeout);
         http::async_write(stream, *req,
                           [self, req](const boost::system::error_code ec, const std::size_t) {
+                              if (self->finished) return;
                               if (ec) return self->fail(ec, "write");
                               self->recv();
                           });
@@ -149,6 +160,7 @@ struct HttpLLMProvider::Impl::Job
         stream.expires_after(o.cfg.timeout);
         http::async_read(stream, buf, parser,
                          [self](const boost::system::error_code ec, const std::size_t) {
+                             if (self->finished) return;
                              if (ec) return self->fail(ec, "read");
                              self->parse();
                          });
@@ -236,12 +248,17 @@ struct HttpLLMProvider::Impl::Job
 
     // 只在"仍在途"时写结果：abort/已被取走 = 丢弃（不伪造完成，也不复活已取消件）。
     void reply(Completion c) {
-        {
-            (void)watchdog.cancel();   // 非抛版本：完成即撤表
-        }
+        if (finished) return;
+        finished = true;
+        (void)watchdog.cancel();
         std::lock_guard lk(o.mu);
-        if (o.jobs.erase(ref) == 0) return;
-        o.done[ref] = std::move(c);
+        const auto it = o.jobs.find(ref);
+        if (it == o.jobs.end() || it->second.get() != this) return;
+        o.jobs.erase(it);
+        o.done.emplace(ref, std::move(c));
+        // Post-only callback, under the slot lock: abort fences the notification
+        // before owner teardown. take() cannot observe readiness before publication.
+        if (auto notify = std::move(ready)) notify();
     }
 };
 
@@ -287,14 +304,18 @@ Completion HttpLLMProvider::complete(const CompletionRequest& /*req*/) {
 }
 
 bool HttpLLMProvider::begin(const CompletionRequest& req, const uint64_t ref) {
+    return begin_notified(req, ref, {});
+}
+
+bool HttpLLMProvider::begin_notified(const CompletionRequest& req, const uint64_t ref, Ready ready) {
     if (impl_->stopping.load(std::memory_order_acquire)) return false;
-    auto job = std::make_shared<Impl::Job>(*impl_, ref, build_body(cfg_.model, req));
+    auto job = std::make_shared<Impl::Job>(*impl_, ref, build_body(cfg_.model, req), std::move(ready));
     {
         std::lock_guard lk(impl_->mu);
         // 先登记再启动：IO 可能在任意时刻回来，槽必须已在。
-        impl_->jobs[ref] = job;
+        if (impl_->done.contains(ref) || !impl_->jobs.emplace(ref, job).second) return false;
     }
-    net::post(impl_->io, [job] { job->start(); });
+    net::post(job->executor, [job] { job->start(); });
     return true;
 }
 
@@ -308,9 +329,24 @@ std::optional<Completion> HttpLLMProvider::take(const uint64_t ref) {
 }
 
 void HttpLLMProvider::abort(const uint64_t ref) {
-    std::lock_guard lk(impl_->mu);
-    impl_->jobs.erase(ref);   // 在途件失去槽：完成时 reply 直接丢弃
-    impl_->done.erase(ref);
+    std::shared_ptr<Impl::Job> job;
+    {
+        std::lock_guard lk(impl_->mu);
+        auto slot = impl_->jobs.extract(ref);
+        if (!slot.empty()) {
+            job = std::move(slot.mapped());
+            job->ready = {};
+        }
+        impl_->done.erase(ref);
+    }
+    if (job) net::post(job->executor, [job] {
+        if (job->finished) return;
+        job->finished = true;
+        (void)job->watchdog.cancel();
+        job->resolver.cancel();
+        boost::system::error_code ec;
+        job->stream.socket().close(ec);
+    });
 }
 
 }   // namespace oly::gateway

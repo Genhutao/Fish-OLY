@@ -1,5 +1,6 @@
 #include "oly/logdb/store.hpp"
 
+#include "file_sync.hpp"
 #include "oly/core/hash.hpp"
 #include "oly/log/log.hpp"
 
@@ -18,17 +19,12 @@
 #endif
 
 namespace oly::logdb {
-namespace {
-
-constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'E', 'G', '1', '\0'};
-constexpr uint16_t kFormatVer = 1;
-constexpr std::size_t kHeaderSize = 8 + 2 + 1 + 16 + 8 + 4;   // magic+ver+kind+id+start+crc
-// read_segments 的"无需 seek"哨兵（文件位置已由 open_segment_checked 落在段头之后）
-constexpr std::uintmax_t kNoSeek = ~std::uintmax_t{0};
 
 // P6：fsync 失败（磁盘满/IO 错误）意味着「已持久」的承诺破裂，必须上抛而非静默。
-Result<void> sync_file(std::FILE* f) {
-    if (std::fflush(f) != 0) return unexpected(err("logdb:io", "fflush failed"));
+Result<void> detail::sync_file(std::FILE* f) {
+    if (std::fflush(f) != 0 || std::ferror(f) != 0) {
+        return unexpected(err("logdb:io", "fflush failed"));
+    }
 #ifdef _WIN32
     if (_commit(_fileno(f)) != 0) return unexpected(err("logdb:io", "commit failed"));
 #else
@@ -36,6 +32,16 @@ Result<void> sync_file(std::FILE* f) {
 #endif
     return {};
 }
+
+using detail::sync_file;
+
+namespace {
+
+constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'E', 'G', '1', '\0'};
+constexpr uint16_t kFormatVer = 1;
+constexpr std::size_t kHeaderSize = 8 + 2 + 1 + 16 + 8 + 4;   // magic+ver+kind+id+start+crc
+// read_segments 的"无需 seek"哨兵（文件位置已由 open_segment_checked 落在段头之后）
+constexpr std::uintmax_t kNoSeek = ~std::uintmax_t{0};
 
 std::filesystem::path seg_path(const std::filesystem::path& dir, const uint32_t index) {
     char name[32];   // "seg-" + 8 位序号 + ".log" + NUL；缓冲必须完整容纳（曾因 16 字节截断成 .lo）
@@ -94,17 +100,23 @@ Result<CheckedSeg> open_segment_checked(const std::filesystem::path& path,
     return out;
 }
 
-std::vector<std::filesystem::path> list_segments(const std::filesystem::path& dir) {
+Result<std::vector<std::filesystem::path>> list_segments_checked(const std::filesystem::path& dir) {
     std::vector<std::filesystem::path> segs;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".log") segs.push_back(entry.path());
+    for (auto it = std::filesystem::directory_iterator(dir, ec);
+         !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        if (it->path().extension() == ".log" && it->is_regular_file(ec)) segs.push_back(it->path());
     }
-    if (ec) segs.clear();
+    if (ec) return unexpected(err("logdb:io", "list segments: " + ec.message()));
     std::sort(segs.begin(), segs.end(), [](const auto& a, const auto& b) {
         return read_file_index(a) < read_file_index(b);
     });
     return segs;
+}
+
+std::vector<std::filesystem::path> list_segments(const std::filesystem::path& dir) {
+    auto paths = list_segments_checked(dir);
+    return paths ? std::move(*paths) : std::vector<std::filesystem::path>{};
 }
 
 struct ChainHead {
@@ -120,9 +132,8 @@ Result<BatchRecords> read_batch_records(std::FILE* f);
 
 // 扫描既有段重建链头（05 §6 启动路径）：全链校验，任何损坏即拒——
 // 写端不跨损坏续写（残批丢弃/截尾修复属恢复矩阵，交由运维显式决策）。
-Result<std::optional<ChainHead>> scan_existing(const std::filesystem::path& dir,
+Result<std::optional<ChainHead>> scan_existing(const std::vector<std::filesystem::path>& segs,
                                                const events::StreamRef& stream) {
-    const auto segs = list_segments(dir);
     if (segs.empty()) return std::optional<ChainHead>{};   // 全新流
 
     ChainHead h;
@@ -236,7 +247,9 @@ Result<SegmentStore> SegmentStore::open(const std::filesystem::path& dir,
     s.opts_ = options;
 
     // 既有段 → 续链（05 §6：启动重放的前提；调用方传 start_seq 必须与流创世一致）
-    auto scan = scan_existing(dir, stream);
+    auto paths = list_segments_checked(dir);
+    if (!paths) return unexpected(paths.error());
+    auto scan = scan_existing(*paths, stream);
     if (!scan) return unexpected(scan.error());
     if (scan.value().has_value()) {
         const auto& h = scan.value().value();
@@ -256,7 +269,7 @@ Result<SegmentStore> SegmentStore::open(const std::filesystem::path& dir,
     }
     // E2.5：重建批次边界索引（派生层；失败即拒——索引损坏不应静默降级为全扫描）
     if (auto r = s.build_index(); !r) return unexpected(r.error());
-    // 盘上已存在的记录即持久记录：三个读面投影与写者状态对齐后发布。
+    // 兼容游标：可读尾部不证明旧进程实际收口。要求此证据的调用方应先 sync_recovered_prefix()。
     s.publish_cursors();
     s.durable_proj_.store(s.committed_.has_value() ? *s.committed_ : kNoSeq,
                           std::memory_order_release);
@@ -265,6 +278,10 @@ Result<SegmentStore> SegmentStore::open(const std::filesystem::path& dir,
 
 Result<void> SegmentStore::roll_segment(const uint64_t seg_start_seq) {
     const bool first = cur_ == nullptr;
+    // 组末只会同步当前文件；滚段前必须收口仍未覆盖的旧段。
+    if (!first && opts_.fsync_on_commit && durable_seq() != committed_) {
+        if (auto r = sync(); !r) return r;
+    }
     cur_.reset();
     ++cur_index_;
     const auto path = seg_path(dir_, cur_index_);
@@ -419,7 +436,9 @@ Result<void> SegmentStore::write_sealed(const uint64_t first_seq, const ContentI
     if (std::fwrite(out.data(), 1, out.size(), cur_.get()) != out.size()) {
         return unexpected(err("logdb:io", "short write on batch"));
     }
-    if (page_flush) std::fflush(cur_.get());
+    if (page_flush && (std::fflush(cur_.get()) != 0 || std::ferror(cur_.get()) != 0)) {
+        return unexpected(err("logdb:io", "fflush failed on batch"));
+    }
     cur_bytes_ += out.size();
 
     // 落盘成功后才接链/推游标：失败不留下"链头已前进、盘上无记录"的半状态。
@@ -448,6 +467,29 @@ Result<void> SegmentStore::sync() {
     // 持久游标推进：只有收口成功的记录才允许归档镜像消费。
     durable_proj_.store(committed_.has_value() ? *committed_ : kNoSeq,
                         std::memory_order_release);
+    return {};
+}
+
+Result<void> SegmentStore::sync_recovered_prefix() {
+    if (!opts_.fsync_on_commit || cur_ != nullptr) {
+        return unexpected(err("logdb:recovery-sync", "requires fsync and exclusive startup"));
+    }
+    const auto paths = list_segments_checked(dir_);
+    if (!paths) return unexpected(paths.error());
+    const auto scan = scan_existing(*paths, stream_);
+    if (!scan) return unexpected(scan.error());
+    const auto& chain = *scan;
+    if (chain.has_value() != committed_.has_value() ||
+        (chain && (chain->start_seq != start_seq_ || chain->last_seq != *committed_ ||
+                   chain->prev_hash != prev_hash_ || chain->last_index != cur_index_))) {
+        return unexpected(err("logdb:recovery-sync", "validated prefix changed after open"));
+    }
+    for (const auto& path : *paths) {
+        // Windows 同步需要可写句柄。打开已有文件，不截断、不写入内容。
+        std::unique_ptr<std::FILE, FileCloser> file(std::fopen(path.string().c_str(), "r+b"));
+        if (!file) return unexpected(err("logdb:io", "cannot sync segment: " + path.string()));
+        if (auto r = sync_file(file.get()); !r) return r;
+    }
     return {};
 }
 
@@ -480,20 +522,22 @@ Result<SegmentStore::TailRead> SegmentStore::read_tail(const uint64_t before_seq
                                                        const std::size_t limit,
                                                        const std::string_view type_filter,
                                                        const std::size_t record_budget) const {
-    // 读侧可能来自其它线程（REST 历史/归档镜像）：索引遍历全程持共享锁。
-    // 持锁不做长任务（只解码到凑满窗口即返回），写者 push_back 的等待有界。
-    const std::shared_lock index_lk(*index_mu_);
     TailRead out;
-    if (limit == 0 || index_.empty()) return out;
-    const std::size_t budget =
-        record_budget != 0 ? record_budget : std::min<std::size_t>(limit * 32, 10'000);
+    if (limit == 0) return out;
+    const std::size_t budget = record_budget != 0 ? record_budget :
+        std::min<std::size_t>(std::min<std::size_t>(limit, 10'000) * 32, 10'000);
 
-    // 起始批：最后一个 first_seq < before_seq 的批次（before_seq = ~0 → 末批）。
-    auto it = std::lower_bound(index_.begin(), index_.end(), before_seq,
-                               [](const BatchIndex& e, const uint64_t v) {
-                                   return e.first_seq < v;
-                               });
-    std::size_t i = it == index_.begin() ? 0 : static_cast<std::size_t>(it - index_.begin()) - 1;
+    // 建索引只发生在打开时；此后条目只追加。先确定尾部起点，之后逐批拷锚出锁。
+    std::size_t i;
+    {
+        const std::shared_lock lk(*index_mu_);
+        const auto it = std::lower_bound(index_.begin(), index_.end(), before_seq,
+                                         [](const BatchIndex& e, const uint64_t v) {
+                                             return e.first_seq < v;
+                                         });
+        if (it == index_.begin()) return out;
+        i = static_cast<std::size_t>(it - index_.begin()) - 1;
+    }
 
     const auto segs = list_segments(dir_);
     std::unique_ptr<std::FILE, FileCloser> f;   // 当前段（同段连续批复用，免逐批 open+校头）
@@ -501,7 +545,11 @@ Result<SegmentStore::TailRead> SegmentStore::read_tail(const uint64_t before_seq
     std::size_t decoded = 0;
     std::vector<events::EventEnvelope> batch_env;
     for (;;) {
-        const auto& bi = index_[i];
+        BatchIndex bi;
+        {
+            const std::shared_lock lk(*index_mu_);
+            bi = index_[i];
+        }
         if (f == nullptr || bi.seg != seg_no) {
             const auto sit = std::find_if(segs.begin(), segs.end(), [&](const auto& p) {
                 return read_file_index(p) == bi.seg;

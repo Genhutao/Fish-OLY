@@ -14,10 +14,11 @@
 #include "oly/exec/tick_wheel.hpp"
 #include "oly/exec/writer_lane.hpp"
 #include "oly/events/envelope.hpp"
-#include "oly/logdb/store.hpp"
+#include "oly/logdb/stream_log.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/memory/memory_writer.hpp"
 #include "oly/session/autonomy.hpp"
+#include "oly/session/replay.hpp"
 #include "oly/session/snapshot.hpp"
 #include "oly/session/memory_reflection.hpp"
 #include "oly/tool/tool_executor.hpp"
@@ -94,6 +95,7 @@ struct Command {
     };
     MemoryReview memory_review;
     InboxTarget inbox_target = InboxTarget::NextTurn;   // P13：收件目的（不改变投影，只改消费点）
+    ContentId receipt_digest{};   // Nil denotes a legacy command.
 };
 
 // 感知窗口上限（投影尾段引用；E2.1 单源后无独立感知驻留）
@@ -224,7 +226,7 @@ class SessionRuntime {
 public:
     struct Deps {
         domain::DomainRegistry& registry;
-        logdb::SegmentStore& store;        // 本会话专属段存储（05 §2 每流一目录）
+        logdb::StreamLog& store;           // 本会话专属逻辑流；由装配方持有
         exec::TickWheel& wheel;            // 所属 loop 的中央轮式调度器
         uint64_t tick_period_ms = 1000;    // 拍周期（配置面 08，M0 常量起步）
         std::filesystem::path snapshot_dir;   // 快照目录；空 = 快照禁用（05 §5）
@@ -279,6 +281,14 @@ public:
         // 结果投递复用上方 post_to_loop（保持单写者域：事实只在 loop 上 emit）。
         tool::ToolExecutor* tool_executor = nullptr;
         std::shared_ptr<sandbox::Backend> tool_backend;   // 空 = 执行一律 fail-closed
+        bool durable_message_receipts = false;
+        std::function<void(domain::SessionId,CommandId,domain::PrincipalId,ContentId)> receipt_retryable_drop;
+        std::function<void()> on_receipt_ready;
+        bool receipt_timing = false;
+        std::shared_ptr<const exec::WriterCreditWaiter> writer_credit_waiter{};
+        std::function<void(bool parked)> on_writer_parked;  // synchronous, on the owner loop
+        // Shared journal owner admission is published by the Shard, not by a runtime.
+        const std::atomic<bool>* shared_owner_open = nullptr;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
@@ -294,7 +304,10 @@ public:
 
     // 交互入口：交互道（满 → 调用方限流 429；幂等重复 → Duplicate 丢弃，04 §5；
     // 迁移冻结 → Migrated 拒绝——语义区别于 Duplicate，调用方应转投新落点而非重试同一实例）
-    enum class Enqueue : uint8_t { Ok, Duplicate, InteractiveFull, Migrated };
+    enum class Enqueue : uint8_t {
+        Ok, Duplicate, InteractiveFull, Migrated, ReceiptConflict, ReceiptCapacity,
+        WriterFailed, ReceiptInvalid
+    };
     Enqueue enqueue(Command cmd);
 
     // 背景/自治入口：满即丢（降级），幂等同样生效
@@ -377,8 +390,14 @@ public:
     // 迁移窗口读面：true = 本实例已交出状态，只应被回收，不再驱动。
     bool migrating() const noexcept { return migrated_; }
 
+    // 仅由本 loop 取用；队列里的回调不能延长运行时的生命。
+    std::weak_ptr<const bool> async_lifetime() {
+        if (async_life_ == nullptr) async_life_ = std::make_shared<const bool>(true);
+        return async_life_;
+    }
+
     // 完成回调（writer 车道 → 本 loop）：committed 镜像推进 + on_commit 外送
-    void complete_batch(const std::shared_ptr<exec::BatchSlot>& slot);
+    void complete_batch(std::shared_ptr<exec::BatchSlot> slot);
 
     // 停机收尾（pool.stop 之前、本 loop 线程）：等待在途批完成、把滞留事实同步落盘。
     // 保证"已 emit 的事实 = 已持久的事实"——否则投影领先 store（黄金回放断链）。
@@ -394,8 +413,22 @@ public:
     void rebind_envelope(config::Envelope env);
 
 private:
+    friend class Shard;
+    static Result<SessionRuntime> recover_impl(domain::SessionId id, Deps deps, uint64_t now_ms,
+                                               std::vector<MessageReceipt>* bootstrap_receipts);
+    Enqueue enqueue_impl(Command cmd, exec::LaneQueue<Command>::Lane lane);
+    void release_confirmed_denials(const std::vector<events::EventEnvelope>& facts);
+    bool confirms_durability(uint64_t seq) const noexcept;
     Result<uint64_t> drain_impl(std::size_t max_items, bool block);
     void run_ready_completions();
+    bool shared_owner_closed() const noexcept {
+        return shared_owner_open_ != nullptr && !shared_owner_open_->load(std::memory_order_acquire);
+    }
+    void freeze_shared_owner() noexcept;
+    bool settle_shared_slot();
+    Result<void> quiesce_impl(bool shared_exclusive);
+    bool receipt_ready_to_drain() const noexcept;
+    void set_receipt_writer_backpressured(bool backpressured);
     // 迁移窗口：把待落盘事实**立即同步**落盘（不经 writer 车道——车道是拍内高频
     // 路径，运维事实没有排队理由；调用点均已确认无在途批，单写者不被打破）。
     Result<void> commit_pending_now();
@@ -405,16 +438,14 @@ private:
 
 public:
 
-    // 拍快照（05 §5）：投影 → 快照文件，返回内容哈希锚。
+    // 本 loop 或独占的离线调用。两条路径共用同一检查，消息投影须对齐 fsync 锚点；
+    // ticks / scoring 只保证取自完整拍之间的同一时点，不证明全部自治状态已持久。
     Result<ContentId> snapshot_now() const;
+    Result<SnapshotData> capture_snapshot() const;   // 检查后再拷贝，无哈希、IO 或等待
 
-    // R2 周期快照的 loop 侧半边：只捕获投影值副本（O(N) memcpy，无哈希无 IO），
-    // 编码/落盘交给 SnapshotWriter 的专用单写者。分片按预算轮转调用本方法，
-    // 使单拍成本与会话数无关（docs/04-engineering.md R2）。
-    SnapshotData capture_snapshot() const;
-    // 自上次拍快照以来是否有新提交（无进展不重复写，避免空转盘）。
-    bool snapshot_pending() const noexcept { return committed_seq_ > snapshot_mark_; }
-    void mark_snapshot(const uint64_t seq) noexcept { snapshot_mark_ = seq; }
+    // 周期投递去重水位；入队成功不等于快照已写盘。
+    bool has_new_snapshot_anchor() const noexcept { return committed_seq_ > snapshot_enqueued_seq_; }
+    void note_snapshot_enqueued(const uint64_t seq) noexcept { snapshot_enqueued_seq_ = seq; }
     const std::filesystem::path& snapshot_dir() const noexcept { return snap_dir_; }
 
     // ── P23 完整层：shadow 保留窗（explain / 审计读面）─────────────────
@@ -496,13 +527,14 @@ private:
     void flush_pending_reviews();
 
     Result<void> reproject_from_log();
+    void reproject_if_settled();
     // M2：每拍 O(1) 检查是否跨过新的完整窗口；是则只折增量窗口并投写者。
     // 写者队列满时保留批、下拍重试（非阻塞，不推进游标）。
     void maybe_reflect();
 
     domain::SessionId id_;
     domain::DomainRegistry* registry_ = nullptr;
-    logdb::SegmentStore* store_ = nullptr;
+    logdb::StreamLog* store_ = nullptr;
     exec::TickWheel* wheel_ = nullptr;
     uint64_t tick_period_ms_ = 1000;
     uint64_t ticks_ = 0;
@@ -525,7 +557,19 @@ private:
     std::vector<std::pair<ContentId, memory::Review>> pending_reviews_;
     std::unordered_set<CommandId> seen_;   // 幂等集（04 §5；容量 kSeenCap）
     std::deque<CommandId> seen_order_;     // 登记序（FIFO 淘汰）
+    // Seq 0 denotes a queued claim with no outcome fact yet. Durable claims are never evicted.
+    std::unordered_map<CommandId, MessageReceipt> receipt_claims_;
+    bool durable_message_receipts_ = false;
+    std::function<void(domain::SessionId,CommandId,domain::PrincipalId,ContentId)> receipt_retryable_drop_;
+    std::function<void()> on_receipt_ready_;
+    bool receipt_timing_ = false;
+    std::optional<Error> receipt_write_error_;   // Writes stay disabled until offline recovery.
+    bool receipt_writer_backpressured_ = false;  // Resubmit the same facts before applying more commands.
+    std::shared_ptr<const exec::WriterCreditWaiter> writer_credit_waiter_;
+    std::function<void(bool)> on_writer_parked_;
     std::vector<events::EventEnvelope> pending_facts_;
+    const std::atomic<bool>* shared_owner_open_ = nullptr;   // owned by the shard (outlives runtime)
+    bool shared_frozen_ = false;   // owner-only acknowledgement of the shutdown barrier
     std::shared_ptr<exec::BatchSlot> in_flight_;   // E3.1 单在途批（完成前不受理新批）
     uint64_t committed_seq_ = 0;                   // committed 镜像（完成回调推进；时序后移语义）
     exec::WriterSink* writer_ = nullptr;           // writer 车道（空 = 默认车道）
@@ -533,7 +577,9 @@ private:
     std::optional<Command> retry_cmd_;             // rollback 静默重试（B8：在途清零前不读链）
     uint64_t perceived_seq_ = 0;                // 上一拍感知游标（新到消息的分界）
     std::filesystem::path snap_dir_;
-    uint64_t snapshot_mark_ = 0;   // 上次投递周期快照时的提交位点（无进展则跳过）
+    uint64_t snapshot_enqueued_seq_ = 0;   // 周期投递水位，不是落盘水位
+    bool checkpoint_tainted_ = false;     // 恢复前不清除；投影可能含未落盘修改
+    std::size_t active_turns_ = 0;         // 由本 loop 维护，覆盖异步拍挂起期间
     IdentitySource identity_src_;   // 身份快照源（F3：准入时按需读取，非一次性副本）
     std::function<void(const std::vector<events::EventEnvelope>&)> on_commit_;
     std::function<ContentId()> artifact_hash_src_;   // P22：制品集哈希源（空 = 未接）
@@ -573,6 +619,7 @@ private:
     std::unordered_map<uint64_t, domain::PersonaTimeline> drift_;   // 派生态（纯函数导出，可重放）
     bool dormant_ = false;                    // 已进入休眠（漂移停止；有人回来即退出）
     bool dormant_announced_ = false;          // world.dormant_entered 只写一次
+    std::shared_ptr<const bool> async_life_;   // 延迟分配；摘除运行时即撤销未执行的回调
 };
 
 }   // namespace oly::session

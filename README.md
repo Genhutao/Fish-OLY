@@ -1,6 +1,6 @@
 # OLY 世界引擎 · 服务器端
 
-以事件流为唯一真相的世界引擎：用会话搭建世界，让每个角色按自己的设定在其中自主生活、社交与演绎。客户端是独立工程，本仓库的 **API 契约是第一交付物**。
+用会话搭建世界，让每个角色按自己的设定在其中自主生活、社交与演绎。客户端是独立工程，本仓库的 **API 契约是第一交付物**。会话历史可按事实流重放；权限、配置和计费的权威与持久边界分别定义。
 
 ## 文档
 
@@ -11,7 +11,8 @@
 | [03-decisions.md](docs/03-decisions.md) | 决策结果与状态；§22 保留全部未完成规划（触发条件、执行形态、验收标准） |
 | [04-engineering.md](docs/04-engineering.md) | 工程纪律、执行契约、阻塞规则、性能基线、测试体系 |
 | [05-memory.md](docs/05-memory.md) | 记忆系统：候选 × 覆盖 × 结构化 × 召回 × 重建 |
-| [06-scale-architecture-audit.md](docs/06-scale-architecture-audit.md) | 规模架构审计：设计意图与实现的脱锚、内存崩溃根因与不妥协的高性能重构提案（审计/提案态，未落地） |
+| [06-scale-architecture-audit.md](docs/06-scale-architecture-audit.md) | 现行架构的规模成本、历史取证边界与候选改造 |
+| [07-vnext-architecture.md](docs/07-vnext-architecture.md) | VNext 目标架构：分区事务、按需执行、有界异步、故障契约与功能超集验收（未实现） |
 
 源码注释中的 `NN §X` 是按上述文档内保留的原章节编号定位（例如 `01 §2` = 01-architecture.md 的第 01 章第 2 节）。
 
@@ -19,7 +20,7 @@
 
 ```
 oly-engine/
-├── docs/                 5 篇成品技术文档
+├── docs/                 现行设计、工程验收与 VNext 目标架构
 ├── src/
 │   ├── core/             ULID / 强类型 ID / SHA-256 / CRC-32C / Result
 │   ├── codec/            规范二进制编码
@@ -56,11 +57,11 @@ ctest --preset win-debug
 
 Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && ctest --preset linux-debug`。
 
-无 vcpkg 依赖时 core/codec/events/logdb/app 仍可构建（tests 自动禁用）。预设见 `CMakePresets.json`；警告即错误（`/W4 /WX`、`-Wall -Wextra -Wpedantic`）。
+Boost 是主构建硬依赖；仅缺 Catch2 时会禁用测试。验收前用 `ctest --preset win-debug -N` 确认测试已注册。预设见 `CMakePresets.json`；默认警告即错误。
 
 ## 当前状态
 
-- 架构 D0（身份主表归属）/ D1（运行时建会话）/ D2（lineage fork）已完成；L1 会话迁移否决、L3 身份多片暂缓。未完成规划（M2 开放 / M3 生态 / 触发式决策）见 [03-decisions.md §22](docs/03-decisions.md)。
-- REST + WS API、导演命令、explain、配额、沙箱执行契约、记忆结构化与册落盘全部接线。
-- 全量测试：**391 用例 / 22,297 断言全绿**，含黄金回放与门禁反向验证。
+- 现行版本已支持同进程会话迁移和跨节点交接；后者不是带写权栅栏的生产 HA。身份多片仍暂缓。开放与生态范围见 [03-decisions.md §22](docs/03-decisions.md)。
+- 新实现的异步、确认与恢复契约见 [VNext 架构](docs/07-vnext-architecture.md)。现行实现与目标架构不作等同承诺。
+- 全量测试由 CTest 注册为 `oly.all`，包括单测、黄金回放和门禁反向验证；最新用例及断言数以本次运行输出为准。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。

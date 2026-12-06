@@ -126,6 +126,47 @@ TEST_CASE("按大小滚动为多段，读取仍一致", "[logdb]") {
     REQUIRE((*back)[19].hash == all[19].hash);
 }
 
+TEST_CASE("事件解码拒绝越界 causes 数量和尾随数据", "[logdb][framing]") {
+    oly::UlidFactory ids([] { return 11; });
+    auto event = make_event(ids, "message.appended", 3);
+    event.causes.push_back(ids.next().bytes());
+    oly::events::seal(event);
+    const auto wire = oly::events::encode_envelope(event);
+    REQUIRE(oly::events::decode_envelope(wire).has_value());
+
+    auto with_trailing = wire;
+    with_trailing.push_back(std::byte{0});
+    const auto trailing = oly::events::decode_envelope(with_trailing);
+    REQUIRE_FALSE(trailing.has_value());
+    REQUIRE(trailing.error().code == "events:framing");
+
+    auto with_bad_count = wire;
+    constexpr std::size_t kCauseCountOffset = 2 + 16 + 3 * 8 + 16;
+    for (std::size_t i = 0; i < 4; ++i) with_bad_count[kCauseCountOffset + i] = std::byte{0xff};
+    const auto bad_count = oly::events::decode_envelope(with_bad_count);
+    REQUIRE_FALSE(bad_count.has_value());
+    REQUIRE(bad_count.error().code == "events:framing");
+}
+
+TEST_CASE("组末同步前滚段只先确认旧段", "[logdb][rollover]") {
+    const TempDir dir("dirty-roll");
+    oly::UlidFactory f([] { return 91; });
+    oly::logdb::StoreOptions opts;
+    opts.max_segment_bytes = 1;
+    auto store = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+    REQUIRE(store.has_value());
+
+    std::vector<oly::events::EventEnvelope> first{make_event(f, "first", 1)};
+    std::vector<oly::events::EventEnvelope> next{make_event(f, "next", 2)};
+    REQUIRE(store->write_batch(first, false).has_value());
+    REQUIRE_FALSE(store->durable_seq().has_value());
+    REQUIRE(store->write_batch(next, false).has_value());
+    REQUIRE(store->committed_seq() == std::optional<uint64_t>{1});
+    REQUIRE(store->durable_seq() == std::optional<uint64_t>{0});
+    REQUIRE(store->sync().has_value());
+    REQUIRE(store->durable_seq() == std::optional<uint64_t>{1});
+}
+
 TEST_CASE("字节损坏在读端被发现", "[logdb]") {
     const TempDir dir("corrupt");
     oly::UlidFactory f([] { return 9; });
@@ -371,6 +412,51 @@ TEST_CASE("持久游标：committed 先于 sync 推进，durable 只在收口后
     CHECK(reopened->durable_seq() == std::optional<uint64_t>{7});
 }
 
+TEST_CASE("恢复确认：独占重开后重新同步每个已验证段", "[logdb][durable]") {
+    const TempDir dir("recovered-sync");
+    uint64_t clock = 5000;
+    oly::UlidFactory f([&] { return clock++; });
+    oly::logdb::StoreOptions opts;
+    opts.max_segment_bytes = 256;
+    {
+        auto writer = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+        REQUIRE(writer.has_value());
+        for (uint64_t i = 0; i < 3; ++i) {
+            std::vector batch{make_event(f, "message.appended", i)};
+            REQUIRE(writer->append(batch).has_value());
+        }
+        std::vector tail{make_event(f, "message.appended", 3)};
+        REQUIRE(writer->write_batch(tail, true).has_value());
+        REQUIRE(writer->durable_seq() == std::optional<uint64_t>{2});
+        REQUIRE_FALSE(writer->sync_recovered_prefix().has_value());
+    }
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "seg-00000002.log"));
+    {
+        auto reopened = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+        REQUIRE(reopened.has_value());
+        REQUIRE(reopened->sync_recovered_prefix().has_value());
+        const auto events = reopened->read_range(0, 10);
+        REQUIRE(events.has_value());
+        REQUIRE(events->size() == 4);
+        REQUIRE(events->back().seq == 3);
+
+        // 旧句柄在另一写者开启前已经校验；前缀变化不能用旧检查点冒充确认。
+        {
+            auto intervening = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+            REQUIRE(intervening.has_value());
+            std::vector batch{make_event(f, "message.appended", 4)};
+            REQUIRE(intervening->append(batch).has_value());
+        }
+        const auto stale = reopened->sync_recovered_prefix();
+        REQUIRE_FALSE(stale.has_value());
+        REQUIRE(stale.error().code == "logdb:recovery-sync");
+    }
+    opts.fsync_on_commit = false;
+    auto weak = oly::logdb::SegmentStore::open(dir.path, make_stream(), 0, opts);
+    REQUIRE(weak.has_value());
+    REQUIRE_FALSE(weak->sync_recovered_prefix().has_value());
+}
+
 TEST_CASE("跨线程读面：写者 append 与读者 read_range 并发（索引/游标无撕裂）",
           "[logdb][concurrency]") {
     const TempDir dir("concurrent");
@@ -399,7 +485,13 @@ TEST_CASE("跨线程读面：写者 append 与读者 read_range 并发（索引/
                 }
                 ++expect;
             }
-            (void)store->durable_seq();
+            const auto next = store->durable_seq();
+            if (next) {
+                const auto tail = store->read_tail(*next + 1, 8, "message.appended");
+                if (!tail || tail->events.empty() || tail->events.back().seq != *next) {
+                    bad.fetch_add(1);
+                }
+            }
             (void)store->index_batches();
         }
     });

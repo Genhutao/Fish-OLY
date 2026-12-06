@@ -9,6 +9,7 @@
 #include <oly/core/ulid.hpp>
 #include <oly/events/envelope.hpp>
 #include <oly/exec/writer_lane.hpp>
+#include <oly/logdb/shared_journal.hpp>
 #include <oly/logdb/store.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -17,7 +18,9 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -243,4 +246,205 @@ TEST_CASE("写池：路由稳定（同一 store 恒同 lane）", "[exec][writer]
         ++idx;
     }
     pool.shutdown();
+}
+
+TEST_CASE("写池：同一 owner 的额度通知各 lane 独立", "[exec][writer][pool][credit]") {
+    using namespace std::chrono_literals;
+    TempDir root("credits");
+    std::vector<logdb::SegmentStore> stores;
+    stores.reserve(32);
+    std::promise<std::size_t> woke[2];
+    auto lane0_wake = woke[0].get_future();
+    auto lane1_wake = woke[1].get_future();
+    exec::WriterPool::Options opt;
+    opt.lanes = 2;
+    opt.lane.capacity = 1;
+    opt.lane.coalesce_ms = 0;
+    opt.lane.credit_owners = 1;
+    exec::WriterPool pool(opt);
+    const exec::WriterSink& sink = pool;
+    logdb::SegmentStore* routed[2]{};
+    for (std::size_t i = 0; i < stores.capacity() && (!routed[0] || !routed[1]); ++i) {
+        auto open = logdb::SegmentStore::open(root.path / std::to_string(i), make_stream(i), 0);
+        REQUIRE(open.has_value());
+        auto& store = stores.emplace_back(std::move(open.value()));
+        routed[sink.lane_of(&store)] = &store;
+    }
+    REQUIRE(routed[0] != nullptr);
+    REQUIRE(routed[1] != nullptr);
+
+    auto batch0 = std::make_shared<exec::BatchSlot>();
+    auto batch1 = std::make_shared<exec::BatchSlot>();
+    batch0->payload = make_batch(0, 0, 1);
+    batch1->payload = make_batch(1, 0, 1);
+    std::unique_lock gate0(batch0->mu);
+    std::unique_lock gate1(batch1->mu);
+    REQUIRE(pool.try_submit({routed[0], exec::WriteTier::Durable, 0, batch0}));
+    REQUIRE(pool.try_submit({routed[1], exec::WriteTier::Durable, 0, batch1}));
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto waiter = std::make_shared<exec::WriterCreditWaiter>(exec::WriterCreditWaiter{
+            0, [&, i](std::size_t lane) { woke[i].set_value(lane); }});
+        REQUIRE_FALSE(pool.try_submit({routed[i], exec::WriteTier::Durable, 0, {}, waiter}));
+    }
+
+    gate1.unlock();
+    REQUIRE(lane1_wake.wait_for(5s) == std::future_status::ready);
+    REQUIRE(lane1_wake.get() == 1);
+    REQUIRE(lane0_wake.wait_for(0s) == std::future_status::timeout);
+    gate0.unlock();
+    REQUIRE(lane0_wake.wait_for(5s) == std::future_status::ready);
+    REQUIRE(lane0_wake.get() == 0);
+    pool.wait_idle();
+    REQUIRE(batch0->ok);
+    REQUIRE(batch1->ok);
+}
+
+TEST_CASE("写池：共享域组提交、封门和排空后独占收口", "[exec][writer][pool][journal]") {
+    using namespace std::chrono_literals;
+    TempDir root("journal");
+    REQUIRE(std::filesystem::create_directories(root.path));
+    const auto path = root.path / "shared.wal";
+    auto opened = logdb::JournalDomain::open(path);
+    REQUIRE(opened.has_value());
+    auto& domain = *opened;
+    const auto stream_a = make_stream(1);
+    const auto stream_b = make_stream(2);   // 前 8 字节相同，只在后 8 字节区分
+    const auto stream_c = make_stream(3);
+    auto a = domain->bind(stream_a);
+    auto br = domain->bind(stream_b);
+    auto c = domain->bind(stream_c);
+    REQUIRE(a.has_value());
+    REQUIRE(br.has_value());
+    REQUIRE(c.has_value());
+    const auto slot_for = [](const events::StreamRef& stream, uint64_t id,
+                             uint64_t seq, uint64_t count) {
+        auto slot = std::make_shared<exec::BatchSlot>();
+        slot->payload = make_batch(id, seq, count);
+        for (auto& fact : *slot->payload) {
+            fact.stream = stream;
+            fact.seq = seq++;
+        }
+        return slot;
+    };
+    const auto first = slot_for(stream_a, 1, 0, 1);
+    const auto a1 = slot_for(stream_a, 1, 1, 1);
+    const auto b = slot_for(stream_b, 2, 0, 2);
+    const auto a2 = slot_for(stream_a, 1, 2, 1);
+    const auto start = slot_for(stream_c, 3, 0, 1);
+    const auto finish = slot_for(stream_c, 3, 1, 1);
+    REQUIRE((*c)->sync_recovered_prefix().has_value());
+    REQUIRE((*c)->append(*start->payload).has_value());
+
+    std::mutex completion_mu;
+    std::promise<void> completion_entered;
+    auto completion = completion_entered.get_future();
+    a2->notify = [&] {
+        completion_entered.set_value();
+        const std::lock_guard lock(completion_mu);
+    };
+    exec::WriterPool::Options opt;
+    opt.lanes = 4;
+    opt.lane.capacity = 5;
+    opt.lane.coalesce_ms = 0;
+    opt.lane.group_max = 3;
+    exec::WriterPool pool(opt);
+    const auto submit = [&](logdb::StreamLog& stream, const std::shared_ptr<exec::BatchSlot>& slot) {
+        return pool.try_submit({stream.write_target(), exec::WriteTier::Durable, 0, slot});
+    };
+    REQUIRE_FALSE(submit(**a, first));
+    REQUIRE(pool.activate_journal(*domain).has_value());
+    exec::WriterLane foreign;
+    REQUIRE_FALSE(foreign.activate_journal(*domain).has_value());
+    REQUIRE_FALSE(foreign.try_submit({(*a)->write_target(), exec::WriteTier::Durable, 0, first}));
+    REQUIRE_FALSE((*c)->append(*finish->payload).has_value());
+    const auto startup_syncs = domain->sync_attempts();
+    const auto wrong_stream = slot_for(stream_b, 2, 0, 1);
+    REQUIRE(submit(**a, wrong_stream));
+    pool.wait_idle();
+    REQUIRE(wrong_stream->done.load(std::memory_order_acquire));
+    REQUIRE_FALSE(wrong_stream->ok);
+    REQUIRE((*br)->head_seq() == 0);
+    REQUIRE(domain->sync_attempts() == startup_syncs);
+    const auto groups_before = pool.stats().groups;
+
+    // 首批收口后卡在 slot 发布；等它被取走，再提交紧跟的一整组。
+    std::unique_lock completion_gate(completion_mu);
+    std::unique_lock gate(first->mu);
+    REQUIRE(submit(**a, first));
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (pool.stats().groups == groups_before && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE(pool.stats().groups == groups_before + 1);
+    REQUIRE_FALSE(first->done.load(std::memory_order_acquire));
+    const auto before_group = domain->sync_attempts();
+    REQUIRE(before_group == startup_syncs + 1);
+    REQUIRE(submit(**a, a1));
+    REQUIRE(submit(**br, b));
+    REQUIRE(submit(**a, a2));
+    REQUIRE(domain->seal());
+    REQUIRE_FALSE(submit(**c, finish));
+    REQUIRE_FALSE(domain->finish_drain());
+    gate.unlock();
+    REQUIRE(completion.wait_for(5s) == std::future_status::ready);
+    REQUIRE(a2->done.load(std::memory_order_acquire));
+    REQUIRE_FALSE(domain->finish_drain());
+    REQUIRE_FALSE((*c)->append(*finish->payload).has_value());
+    completion_gate.unlock();
+    pool.wait_idle();
+
+    for (const auto& slot : {first, a1, b, a2}) {
+        REQUIRE(slot->done.load(std::memory_order_acquire));
+        REQUIRE(slot->ok);
+        REQUIRE(slot->last_seq == slot->payload->back().seq);
+    }
+    REQUIRE(first->last_seq == 0);
+    REQUIRE(a1->last_seq == 1);
+    REQUIRE(b->last_seq == 1);
+    REQUIRE(a2->last_seq == 2);
+    REQUIRE((*a)->durable_seq() == a2->last_seq);
+    REQUIRE((*br)->durable_seq() == b->last_seq);
+    REQUIRE(domain->sync_attempts() == before_group + 1);
+    const auto stats = pool.stats();
+    REQUIRE(stats.groups == groups_before + 2);
+    REQUIRE(stats.batches == 5);
+    REQUIRE(stats.syncs == 0);
+    REQUIRE(stats.journal_syncs == 2);   // 首批 + 紧跟的一组，不计独占写入
+    REQUIRE(domain->finish_drain());
+    REQUIRE_FALSE(pool.activate_journal(*domain).has_value());
+    REQUIRE((*c)->append(*finish->payload).has_value());
+    REQUIRE((*c)->durable_seq() == 1);
+
+    pool.shutdown();
+    a->reset();
+    br->reset();
+    c->reset();
+    domain.reset();
+    auto reopened = logdb::JournalDomain::open(path);
+    REQUIRE(reopened.has_value());
+    auto read_a = (*reopened)->bind(stream_a);
+    auto read_b = (*reopened)->bind(stream_b);
+    auto read_c = (*reopened)->bind(stream_c);
+    REQUIRE(read_a.has_value());
+    REQUIRE(read_b.has_value());
+    REQUIRE(read_c.has_value());
+    REQUIRE((*read_a)->durable_seq() == a2->last_seq);
+    REQUIRE((*read_b)->durable_seq() == b->last_seq);
+    REQUIRE((*read_c)->durable_seq() == 1);
+    const auto found_a = (*read_a)->read_range(1, 8);
+    const auto found_b = (*read_b)->read_tail(2, 1);
+    REQUIRE(found_a.has_value());
+    REQUIRE(found_b.has_value());
+    REQUIRE(found_a->size() == 2);
+    REQUIRE(found_b->events.size() == 1);
+    REQUIRE(found_a->front().stream == stream_a);
+    REQUIRE(found_a->front().seq == a1->last_seq);
+    REQUIRE(found_a->front().type == "s1-b1-e0");
+    REQUIRE(found_a->back().stream == stream_a);
+    REQUIRE(found_a->back().seq == a2->last_seq);
+    REQUIRE(found_a->back().type == "s1-b2-e0");
+    REQUIRE(found_a->back().prev_hash == found_a->front().hash);
+    REQUIRE(found_b->events.front().stream == stream_b);
+    REQUIRE(found_b->events.front().seq == b->last_seq);
+    REQUIRE(found_b->events.front().type == "s2-b0-e1");
 }

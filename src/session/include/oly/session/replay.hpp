@@ -8,11 +8,12 @@
 #include "oly/core/result.hpp"
 #include "oly/domain/domain.hpp"
 #include "oly/events/envelope.hpp"
-#include "oly/logdb/store.hpp"
+#include "oly/logdb/stream_log.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/session/canon.hpp"
 #include "oly/session/snapshot.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +23,19 @@
 #include <vector>
 
 namespace oly::session {
+
+struct MessageReceipt {
+    CommandId id;
+    domain::PrincipalId actor;
+    ContentId digest;
+    uint64_t seq;
+};
+
+constexpr std::size_t kDurableReceiptsPerSession = 4096;
+constexpr uint8_t kMessageReceiptVersion = 1;
+
+// A successful empty result denotes a legacy message (no receipt trailer).
+Result<std::optional<ContentId>> decode_message_receipt(const events::EventEnvelope& e);
 
 struct Recovered {
     uint64_t head_seq = 0;             // 下一待写 seq（= 最后已提交 + 1）
@@ -70,10 +84,12 @@ struct Recovered {
     // attach 时的反思重算产出，覆盖按内容指纹自动挂接（02 §5.4 重建协议：
     // 人工劳动永不丢失，与候选产出顺序无关）。
     std::vector<std::pair<ContentId, memory::Review>> reviews;
+    std::vector<MessageReceipt> message_receipts;   // Strict startup, in event order.
 };
 
-// store：本会话段存储（读端全链校验）。snap 为空 → 从创世全量重放。
-Result<Recovered> recover(logdb::SegmentStore& store, std::optional<SnapshotData> snap);
+// store：本会话流（读端校验，末尾对齐 committed 游标）。snap 为空 → 从创世全量重放。
+Result<Recovered> recover(const logdb::StreamLog& store, std::optional<SnapshotData> snap,
+                          bool durable_message_receipts = false);
 
 // 时间旅行 / 考古视图：只折 seq <= at_seq 的事实，得到该位点的历史投影。
 // 与 recover() **共用同一 fold**（只读投影不是第二真相源）：从创世读全链、
@@ -81,6 +97,6 @@ Result<Recovered> recover(logdb::SegmentStore& store, std::optional<SnapshotData
 // 末尾不做 committed 锚校验（历史位点本就落后于完成游标）。
 // at_seq 超出完成游标时夹到尾部（= 当前态）；这是"要历史但没有那么远"的诚实降级。
 // 返回的 head_seq = 实际折到的最后 seq + 1（= at_seq+1 或流尾+1）。
-Result<Recovered> recover_at(logdb::SegmentStore& store, uint64_t at_seq);
+Result<Recovered> recover_at(const logdb::StreamReader& store, uint64_t at_seq);
 
 }   // namespace oly::session

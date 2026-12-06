@@ -47,6 +47,10 @@
 #include <utility>
 #include <vector>
 
+namespace oly::logdb {
+class JournalDomain;
+}   // namespace oly::logdb
+
 namespace oly::rpc {
 class TcpTransport;
 class TcpServer;
@@ -90,6 +94,12 @@ struct ServerConfig {
     std::uint32_t billing_headroom_bps = 1000;
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
+    // Local, opt-in message receipts and verified-prefix history/stream reads.
+    bool durable_message_receipts = false;
+    // Local strict session storage at store_root/session.wal (no segment fallback).
+    bool shared_session_journal = false;
+    bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
+    bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
     std::size_t session_loops = 2;
     std::size_t api_io_threads = 2;   // E3.3 api io 池（acceptor 独占 io0 + 连接散列分片）
     // 开放 API 速率面（M2）：rate_per_s = 0 = 不限流（既有形态不变）；
@@ -98,13 +108,15 @@ struct ServerConfig {
     std::size_t api_audit_capacity = 512;
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
-    // 组提交车道。capacity 满即拒批
-    // → 会话拍间重试；coalesce_ms 是聚合窗（挂起时长上界构成项）。
+    // 每车道额度包含排队和正在收口的批。持久回执默认只合并已就绪工作；
+    // 显式的正值窗口及非回执默认值保留兼容等待。
     std::size_t writer_capacity = 128;
-    uint32_t writer_coalesce_ms = 2;
-    // 单组批数上界（L4 剩余：原编译期常量 64）。组越大 fsync 摊销越好，
-    // 但搬队列持锁越久；与 capacity 解耦——capacity 是背压面，group_max 是批面。
-    std::size_t writer_group_max = 64;
+    std::optional<uint32_t> writer_coalesce_ms{};
+    std::size_t writer_group_max = 64;   // 单次取走的批数上限，独立于准入额度
+
+    [[nodiscard]] uint32_t effective_writer_coalesce_ms() const noexcept {
+        return writer_coalesce_ms.value_or(durable_message_receipts ? 0u : 2u);
+    }
     // 网关上限（部署期定容）。
     // 在途上限无界 = 队列搬进内存；重试/换号是放大故障的手段，必须封顶。
     std::size_t gw_max_inflight = 256;
@@ -381,6 +393,7 @@ private:
     Server() = default;
 
     ServerConfig cfg_;
+    std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;
     std::unique_ptr<exec::WriterPool> writer_lane_;   // 按 store 分片的写池

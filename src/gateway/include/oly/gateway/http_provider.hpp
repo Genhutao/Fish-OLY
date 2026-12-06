@@ -50,6 +50,8 @@ public:
     ProviderCaps caps() const override { return ProviderCaps{}; }
 
     bool begin(const CompletionRequest& req, uint64_t ref) override;
+    bool notifies_ready() const noexcept override { return true; }
+    bool begin_notified(const CompletionRequest& req, uint64_t ref, Ready ready) override;
     std::optional<Completion> take(uint64_t ref) override;
     void abort(uint64_t ref) override;
 

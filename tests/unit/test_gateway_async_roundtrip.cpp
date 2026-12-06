@@ -1,23 +1,8 @@
-// A-EX 项 1：一次往返完成「受理 + 驱动」（网关 submit+pump 合并）。
-//
-// 背景：DeliberationDriver::async_tick 原为 async_submit 后紧跟 async_pump，
-// 两次 drive = 两个 channel + 两个协程帧 + 两份 std::function 分配，每拍每角色
-// 各来一遍。而「提交后立刻驱动」本就是同一个原子动作（同步通路 submit();pump();
-// 也是连着写的），拆成两趟没有任何语义收益。
-//
-// 可证伪性：
-//   ① 语义等价——rejected / result 与「async_submit 后 async_pump」逐项一致；
-//   ② 拒绝与超时可区分——调用方要能分辨「我不该发」与「发了没回应」；
-//   ③ 拒绝分支不驱动（同同步通路语义），故 completed 只计受理成功的那件。
-//
-// ⚠️ 协程写法纪律：**不得用捕获型协程 lambda**（详见 docs/04-engineering.md）
-//   捕获型 lambda 作为 co_spawn 实参是临时对象，表达式结束后即销毁；协程帧
-//   保存的 `this` 随之悬垂——Release O2 下必踩内存（本文件曾因此稳定 SIGSEGV）。
-//   协程一律用**自由函数按值收参**：参数被拷进协程帧，生命周期与帧一致；
-//   需要引用的长寿命对象显式传引用，且调用方保证 join 在对象析构之前。
+// Gateway coroutine admission, keyed completion, and legacy pump compatibility.
 #include <oly/gateway/async.hpp>
 #include <oly/gateway/gateway.hpp>
 
+#include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -27,6 +12,7 @@
 
 #include <chrono>
 #include <future>
+#include <map>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -137,4 +123,260 @@ TEST_CASE("A-EX：async_submit_pump 拒绝分支与超时可区分", "[gateway-a
 
     REQUIRE(gw.counters().capability_denied == 1);
     REQUIRE(gw.counters().completed == 1);   // 被拒的那件不驱动
+}
+
+namespace {
+
+namespace net = boost::asio;
+
+class ControlledProvider final : public LLMProvider {
+public:
+    struct Slot {
+        Ready ready;
+        std::optional<Completion> result;
+    };
+    std::map<std::string, uint64_t> attempts;
+    std::map<uint64_t, Slot> slots;
+    int takes = 0;
+    int aborts = 0;
+    bool native = true;
+
+    std::string name() const override { return "controlled"; }
+    Completion complete(const CompletionRequest&) override { return {}; }
+    bool notifies_ready() const noexcept override { return native; }
+    bool begin(const CompletionRequest& req, uint64_t ref) override {
+        return begin_notified(req, ref, {});
+    }
+    bool begin_notified(const CompletionRequest& req, uint64_t ref, Ready ready) override {
+        attempts.emplace(req.prompt, ref);
+        slots.emplace(ref, Slot{std::move(ready), std::nullopt});
+        return true;
+    }
+    std::optional<Completion> take(uint64_t ref) override {
+        ++takes;
+        const auto it = slots.find(ref);
+        if (it == slots.end() || !it->second.result) return std::nullopt;
+        auto out = std::move(it->second.result);
+        slots.erase(it);
+        return out;
+    }
+    void abort(uint64_t ref) override {
+        ++aborts;
+        slots.erase(ref);
+    }
+    void reply(const std::string& prompt) {
+        auto& s = slots.at(attempts.at(prompt));
+        Completion c;
+        c.ok = true;
+        c.text = prompt;
+        c.tokens_in = 2;
+        c.tokens_out = 3;
+        s.result = std::move(c);
+        if (s.ready) s.ready();
+    }
+};
+
+class CountingGrant final : public quota::GrantMeter {
+public:
+    int reserves = 0;
+    int releases = 0;
+    int settles = 0;
+    uint64_t used = 0;
+    quota::GrantVerdict reserve(uint64_t, uint64_t want) override {
+        ++reserves;
+        return {quota::GrantVerdict::Code::Ok, want};
+    }
+    void settle(uint64_t, uint64_t, uint64_t actual) override {
+        ++settles;
+        used += actual;
+    }
+    void release(uint64_t, uint64_t) override { ++releases; }
+};
+
+CompletionRequest request(std::string prompt) {
+    CompletionRequest req;
+    req.priority = Priority::P0_Interactive;
+    req.prompt = std::move(prompt);
+    return req;
+}
+
+struct TripCapture {
+    std::exception_ptr error;
+    std::optional<GatewayAsync::RoundTrip> value;
+    auto handler() {
+        return [this](std::exception_ptr e, GatewayAsync::RoundTrip trip) {
+            error = std::move(e);
+            value = std::move(trip);
+        };
+    }
+    const GatewayAsync::RoundTrip& get() const {
+        if (error) std::rethrow_exception(error);
+        REQUIRE(value);
+        return *value;
+    }
+};
+
+void drain(net::io_context& io) {
+    if (io.stopped()) io.restart();
+    io.poll();
+}
+
+} // namespace
+
+TEST_CASE("Keyed gateway replies can finish in reverse order and bypass manual pump",
+          "[gateway-async]") {
+    net::io_context owner, caller;
+    ControlledProvider prov;
+    TripCapture first, second;
+    Gateway gw(prov);
+    net::co_spawn(caller, GatewayAsync::async_complete(owner.get_executor(), gw, request("A"), 0),
+                  first.handler());
+    net::co_spawn(caller, GatewayAsync::async_complete(owner.get_executor(), gw, request("B"), 0),
+                  second.handler());
+    drain(caller);
+    drain(owner);
+    REQUIRE(prov.attempts.size() == 2);
+    REQUIRE(prov.takes == 0);  // Native sends are not polled while pending.
+
+    const auto manual = gw.submit(request("manual"));
+    REQUIRE(manual != 0);
+    REQUIRE_FALSE(gw.pump(0));  // Begin only the manual request.
+    prov.reply("B");
+    prov.reply("manual");
+    const auto out = gw.pump(0);  // B has arrived but cannot be stolen.
+    REQUIRE(out);
+    CHECK(out->request_ref == manual);
+    CHECK(out->text == "manual");
+    drain(owner);
+    drain(caller);
+    REQUIRE_FALSE(first.value);
+    REQUIRE(second.get().result);
+    CHECK(second.get().result->text == "B");
+
+    prov.reply("A");
+    drain(owner);
+    drain(caller);
+    REQUIRE(first.get().result);
+    CHECK(first.get().result->text == "A");
+    CHECK(first.get().request_ref == first.get().result->request_ref);
+    CHECK(second.get().request_ref == second.get().result->request_ref);
+    CHECK(first.get().request_ref != second.get().request_ref);
+    CHECK(gw.counters().completed == 3);
+    CHECK_FALSE(gw.pump(0));
+}
+
+TEST_CASE("Cancelled keyed caller discards late reply but settles it exactly once",
+          "[gateway-async]") {
+    net::io_context owner, caller;
+    net::cancellation_signal cancel;
+    ControlledProvider prov;
+    CountingGrant grant;
+    quota::Limits limits;
+    limits.burst.burst = 1000;
+    limits.volume = {1000, 60000};
+    quota::Ledger ledger(limits);
+    TripCapture done;
+    Gateway gw(prov, {}, &ledger, nullptr, &grant);
+    auto req = request("late");
+    req.on_behalf_of = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    req.deadline_ms = 60000;
+    net::co_spawn(caller, GatewayAsync::async_complete(owner.get_executor(), gw, std::move(req), 0),
+                  net::bind_cancellation_slot(cancel.slot(), done.handler()));
+    drain(caller);
+    drain(owner);
+    REQUIRE(prov.attempts.contains("late"));
+    REQUIRE(grant.reserves == 1);
+
+    cancel.emit(net::cancellation_type::terminal);
+    drain(caller);
+    CHECK(done.get().ec == net::error::operation_aborted);
+    CHECK(done.get().request_ref != 0);
+    CHECK_FALSE(done.get().result);
+    drain(owner);
+    CHECK(grant.settles == 0);
+    CHECK(grant.releases == 0);
+
+    prov.reply("late");
+    drain(owner);
+    drain(caller);
+    CHECK(grant.settles == 1);
+    CHECK(grant.used == 5);
+    CHECK(grant.releases == 0);
+    CHECK(gw.counters().completed == 1);
+    CHECK_FALSE(gw.pump(0));
+    CHECK_FALSE(done.get().result);
+}
+
+TEST_CASE("Legacy inflight expiry releases only its own quota reservation", "[gateway-async]") {
+    ControlledProvider prov;
+    CountingGrant grant;
+    quota::Limits limits;
+    limits.burst.burst = 1000;
+    limits.volume = {1000, 60000};
+    quota::Ledger ledger(limits);
+    Gateway gw(prov, {}, &ledger, nullptr, &grant);
+    auto a = request("A");
+    a.on_behalf_of = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    a.max_tokens = 9;
+    auto b = a;
+    b.prompt = "B";
+    a.deadline_ms = 1;
+    const auto ref = gw.submit(a, 0);
+    REQUIRE(ref != 0);
+    REQUIRE(gw.submit(b, 0) != 0);
+    REQUIRE_FALSE(gw.pump(0));
+    REQUIRE_FALSE(gw.pump(0));
+
+    const auto expired = gw.pump(1);
+    REQUIRE(expired);
+    CHECK(expired->request_ref == ref);
+    CHECK(expired->error_type == "deadline");
+    CHECK(prov.aborts == 1);
+    CHECK(grant.releases == 1);
+    CHECK(grant.settles == 0);
+    CHECK(ledger.levels(1, a.on_behalf_of.key(), 0).volume_available == 990);
+    prov.reply("B");
+    REQUIRE(gw.pump(1));
+    CHECK(grant.settles == 1);
+    CHECK(ledger.levels(1, a.on_behalf_of.key(), 0).volume_available == 995);
+}
+
+TEST_CASE("Keyed legacy adapter only needs gateway fallback progression", "[gateway-async]") {
+    using namespace std::chrono_literals;
+    net::io_context owner, caller;
+    ControlledProvider prov;
+    prov.native = false;
+    TripCapture done;
+    Gateway gw(prov);
+    net::co_spawn(caller,
+                  GatewayAsync::async_complete(owner.get_executor(), gw, request("legacy"), 0, 5s),
+                  done.handler());
+    drain(caller);
+    drain(owner);
+    REQUIRE(prov.attempts.contains("legacy"));
+    prov.reply("legacy");
+    owner.run_for(250ms);
+    drain(caller);
+    REQUIRE(done.get().result);
+    CHECK(done.get().result->text == "legacy");
+    CHECK(owner.stopped());  // No fallback timer remains once the last item settles.
+}
+
+TEST_CASE("Destroying a quiescent gateway aborts registered waits", "[gateway-async]") {
+    net::io_context owner, caller;
+    ControlledProvider prov;
+    TripCapture done;
+    auto gw = std::make_unique<Gateway>(prov);
+    net::co_spawn(caller, GatewayAsync::async_complete(owner.get_executor(), *gw,
+                  request("shutdown"), 0), done.handler());
+    drain(caller);
+    drain(owner);
+    REQUIRE(prov.attempts.contains("shutdown"));
+    gw.reset();
+    drain(owner);
+    drain(caller);
+    CHECK(done.get().ec == net::error::operation_aborted);
+    CHECK(done.get().request_ref != 0);
+    CHECK_FALSE(done.get().result);
+    CHECK(prov.aborts == 1);
 }

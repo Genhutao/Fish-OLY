@@ -430,15 +430,10 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
     const bool engaged = req.has_value();
     std::optional<gateway::Completion> rep;
     if (req.has_value()) {
-        // E3.2：submit/pump 在网关 loop 执行，会话 loop 只 co_await（B2）。
-        // 受理 + 驱动合并为**一次**往返（async_submit 后再单独驱动会
-        // async_pump，两次 drive = 两个 channel + 两个协程帧 + 两份 std::function
-        // 分配，而"提交后立刻驱动"本就是同一个原子动作）。
-        // deadline 兜底等待上界（8s，GatewayAsync::drive 的 steady_timer 竞速）；
-        // P12 取消标志在完成后检查——不伪造 speak。
-        // 到期/取消/拒绝都走同一收口：oc.cancelled=true，绝不伪造完成或静默丢弃。
+        // Wait for this request's terminal result on the session executor.
+        // The gateway owns progression, provider readiness, and settlement.
         constexpr auto kGatewayWait = std::chrono::milliseconds{8000};
-        auto trip = co_await gateway::GatewayAsync::async_submit_pump(
+        auto trip = co_await gateway::GatewayAsync::async_complete(
             gw_exec_, gw_, std::move(*req), ctx.now_ms, kGatewayWait);
         bool cancelled = static_cast<bool>(trip.ec);
         if (!cancelled && !trip.rejected) rep = std::move(trip.result);

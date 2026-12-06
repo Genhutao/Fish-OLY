@@ -11,16 +11,31 @@
 
 namespace oly::session {
 
-// actor 随投影驻留（单源）；v1 快照经 upcaster 读入（actor=nil，
-// 不回感知窗口的简化仅对 v1 锚前消息残留，兼容窗内自然消亡）。
 namespace {
+
+Result<std::optional<ContentId>> decode_receipt_trailer(const events::EventEnvelope& e,
+                                                        const Ulid::Bytes& actor,
+                                                        codec::Decoder& d) {
+    if (!d.ok()) return unexpected(err("session:corrupt", "bad message.appended payload"));
+    if (d.remaining() == 0) return std::optional<ContentId>{};
+    const auto version = d.u8();
+    const auto digest = ContentId::from_bytes(d.content());
+    if (!d.ok() || d.remaining() != 0 || version != kMessageReceiptVersion || digest.is_nil() ||
+        e.kind != events::EventKind::Fact || e.command.is_nil() || e.actor.is_nil() ||
+        e.actor.bytes() != actor) {
+        return unexpected(err("session:receipt-corrupt", "bad message receipt trailer or identity"));
+    }
+    return std::optional<ContentId>{digest};
+}
 
 // 唯一的 fold 实现：recover() 与 recover_at() 都走这里，保证"恢复态"与
 // "历史投影"逐字节同源。at_seq 为空 = 常规恢复（带快照、锚校验）；
 // 非空 = 时间旅行（忽略快照、只折 seq<=at_seq、不锚校验）。
-Result<Recovered> recover_impl(logdb::SegmentStore& store,
+Result<Recovered> recover_impl(const logdb::StreamReader& store,
                                const std::optional<SnapshotData>& snap,
-                               const std::optional<uint64_t> upto) {
+                               const std::optional<uint64_t> upto,
+                               const uint64_t committed,
+                               const bool durable_message_receipts) {
     log::trace::Span span{upto.has_value() ? "recover_at" : "recover"};
     Recovered r;
     uint64_t from = 0;
@@ -39,6 +54,14 @@ Result<Recovered> recover_impl(logdb::SegmentStore& store,
     if (!events) return unexpected(events.error());
     span.step("load");
     span.attr("events", events.value().size());
+    std::unordered_set<CommandId> receipt_ids;
+    if (durable_message_receipts) {
+        if (events->empty() || events->front().seq != 0 ||
+            events->front().type != "session.created" ||
+            events->front().kind != events::EventKind::Fact) {
+            return unexpected(err("session:receipt-genesis", "a confirmed stream requires genesis"));
+        }
+    }
 
     // P05：压缩窗账（summary_seq → 被凝练的原文 seq）。回滚时按 summary_seq 撤销，
     // fold 末尾统一过滤——见循环内注释。
@@ -54,21 +77,39 @@ Result<Recovered> recover_impl(logdb::SegmentStore& store,
             auto canon0 = d.text();
             if (d.ok()) r.canon_initial = std::move(canon0);
         }
-        if (e.type == "message.appended" && e.seq >= from) {
+        if (e.type == "message.appended" && (e.seq >= from || durable_message_receipts)) {
             codec::Decoder d(e.payload_bin);
             const auto actor = d.ulid();
-            auto text = d.text();
+            std::string text;
+            if (e.seq >= from) text = d.text();
+            else (void)d.raw(d.u32());   // Receipts before a snapshot do not need the text.
             if (!d.ok()) return unexpected(err("session:corrupt", "bad message.appended payload"));
-            r.messages.push_back(domain::Msg{e.seq, domain::PrincipalId::from_bytes(actor),
-                                             std::move(text)});
+            if (durable_message_receipts) {
+                const auto digest = decode_receipt_trailer(e, actor, d);
+                if (!digest) return unexpected(digest.error());
+                if (*digest) {
+                    if (receipt_ids.contains(e.command)) {
+                        return unexpected(err("session:receipt-duplicate", "repeated durable receipt identity"));
+                    }
+                    if (receipt_ids.size() >= kDurableReceiptsPerSession) {
+                        return unexpected(err("session:receipt-capacity", "durable receipt limit exceeded"));
+                    }
+                    receipt_ids.insert(e.command);
+                    r.message_receipts.push_back({e.command, e.actor, **digest, e.seq});
+                }
+            }
+            if (e.seq >= from) {
+                r.messages.push_back(domain::Msg{e.seq, domain::PrincipalId::from_bytes(actor),
+                                                 std::move(text)});
+            }
         }
         if (e.type == "config.set") {
             // 配置即内容（08 §1）：补丁事件依序折叠 → 重放自动还原历史配置；
             // (seq, patch) 标签使回滚可剔除 superseded 区间的补丁
             r.config_patches.emplace_back(e.seq, e.payload_bin);
         }
-        if (e.type == "director.injected") {
-            // 注入走正常感知（11 §3）：恢复时与消息同构折叠
+        if (e.type == "director.injected" && e.seq >= from) {
+            // 注入与普通消息一样，锚前内容已包含在快照中。
             codec::Decoder d(e.payload_bin);
             (void)d.text();   // kind（narration/ambient）
             const auto text = d.text();
@@ -260,7 +301,6 @@ Result<Recovered> recover_impl(logdb::SegmentStore& store,
     // 头游标锚定：必须严格续接完成游标（快照超前/落后于日志 = 锚不一致）
     // 时间旅行例外：历史位点本就落后于完成游标，head 取"实际折到的最后 seq + 1"，
     // 不做 committed 校验——否则任何 at_seq < 流尾都会被误判为锚不一致。
-    const uint64_t committed = store.committed_seq().value_or(0);
     if (upto.has_value()) {
         // 折到的最后一条 = 第一个 > upper 的事件的位点的前一位；用 events 里
         // <= upper 的最大 seq（升序，故是 break 前的最后一条）算 head。
@@ -288,12 +328,22 @@ Result<Recovered> recover_impl(logdb::SegmentStore& store,
 
 }   // namespace
 
-Result<Recovered> recover(logdb::SegmentStore& store, const std::optional<SnapshotData> snap) {
-    return recover_impl(store, snap, std::nullopt);
+Result<std::optional<ContentId>> decode_message_receipt(const events::EventEnvelope& e) {
+    if (e.type != "message.appended") return std::optional<ContentId>{};
+    codec::Decoder d(e.payload_bin);
+    const auto actor = d.ulid();
+    (void)d.raw(d.u32());
+    return decode_receipt_trailer(e, actor, d);
 }
 
-Result<Recovered> recover_at(logdb::SegmentStore& store, const uint64_t at_seq) {
-    return recover_impl(store, std::nullopt, at_seq);
+Result<Recovered> recover(const logdb::StreamLog& store, const std::optional<SnapshotData> snap,
+                          const bool durable_message_receipts) {
+    return recover_impl(store, snap, std::nullopt, store.committed_seq().value_or(0),
+                        durable_message_receipts);
+}
+
+Result<Recovered> recover_at(const logdb::StreamReader& store, const uint64_t at_seq) {
+    return recover_impl(store, std::nullopt, at_seq, /*committed=*/0, false);
 }
 
 }   // namespace oly::session

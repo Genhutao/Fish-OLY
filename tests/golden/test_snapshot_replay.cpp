@@ -8,17 +8,27 @@
 #include <oly/events/envelope.hpp>
 #include <oly/logdb/store.hpp>
 #include <oly/session/autonomy.hpp>
+#include <oly/session/replay.hpp>
 #include <oly/session/session_runtime.hpp>
 #include <oly/session/snapshot.hpp>
 
 #include <oly/codec/codec.hpp>
 #include <oly/core/hash.hpp>
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <vector>
 
 using namespace oly;
@@ -59,6 +69,36 @@ void build_world(domain::DomainRegistry& reg) {
     s.members.push_back(domain::Member{pid_of(kBob), domain::SessionRole::Member, 0});
     REQUIRE(reg.create_session(s).has_value());
 }
+
+// 驱动更新一半后挂起，不产生事实；单靠日志位点无法识别这种半拍。
+class SuspendedScoringDriver final : public session::AutonomyDriver {
+public:
+    explicit SuspendedScoringDriver(boost::asio::io_context& io)
+        : release_(io, std::chrono::hours(1)) {}
+
+    session::TickOutcome on_tick(const session::TickContext&) override { return {}; }
+
+    boost::asio::awaitable<session::TickOutcome> async_tick(const session::TickContext&) override {
+        scoring_.energy = 0.5f;
+        boost::system::error_code ec;
+        co_await release_.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        scoring_.energy = 0.25f;
+        co_return session::TickOutcome{};
+    }
+
+    bool export_scoring(session::ScoringState& out) const override {
+        ++exports;
+        out = scoring_;
+        return true;
+    }
+
+    void release() { (void)release_.cancel(); }
+    mutable unsigned exports = 0;
+
+private:
+    boost::asio::steady_timer release_;
+    session::ScoringState scoring_;
+};
 
 std::vector<std::string> lines(const std::string& tag, const std::string& tail) {
     std::vector<std::string> out;
@@ -227,6 +267,126 @@ TEST_CASE("黄金场景：快照 + 启动重放（重启不丢世界）", "[gold
         REQUIRE(reg.session(sid_of(kSess))->messages == phase_b_messages);
     }
 
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("显式快照拒绝半途挂起的拍，收尾后保留驱动态", "[golden][snapshot]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-snap-turn-" + UlidFactory{}.next().str());
+    const auto sid = sid_of(kSess);
+    const auto snaps = dir / "snap";
+    {
+        domain::DomainRegistry reg;
+        build_world(reg);
+        auto store = logdb::SegmentStore::open(
+            dir / "seg", events::StreamRef{events::StreamKind::Session, sid.bytes()}, 0);
+        REQUIRE(store.has_value());
+        exec::TickWheel wheel;
+        boost::asio::io_context io;
+        auto rt = session::SessionRuntime::create(sid, {reg, *store, wheel, 1000, snaps}, 0);
+        REQUIRE(rt.has_value());
+        auto driver = std::make_unique<SuspendedScoringDriver>(io);
+        auto* observed = driver.get();
+        rt->attach_autonomy(pid_of(kAlice), std::move(driver));
+
+        auto tick = boost::asio::co_spawn(io, rt->async_on_tick(1000), boost::asio::use_future);
+        io.poll();   // 驱动挂在定时器：尚没有事实，但驱动态和拍计数已部分更新
+        REQUIRE(rt->ticks() == 1);
+        REQUIRE(store->durable_seq() == 0);
+        const auto declined = rt->snapshot_now();
+        REQUIRE_FALSE(declined.has_value());
+        REQUIRE(declined.error().code == "session:snapshot-busy");
+        const auto migration = rt->begin_migration(1, pid_of(kRoot));
+        REQUIRE_FALSE(migration.has_value());
+        REQUIRE(migration.error().code == "session:migrate-busy");
+        REQUIRE(observed->exports == 0);   // 检查必须早于驱动态导出
+        REQUIRE_FALSE(std::filesystem::exists(snaps));
+
+        observed->release();
+        io.restart();
+        io.poll();
+        REQUIRE(tick.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+        REQUIRE(tick.get() == 0);
+        REQUIRE(rt->snapshot_now().has_value());   // 显式离线快照保留 seq=0 兼容性
+        const auto loaded = session::load_latest_snapshot(snaps);
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded->has_value());
+        REQUIRE(loaded->value().seq == 0);
+        REQUIRE(loaded->value().ticks == 1);
+        REQUIRE(loaded->value().scoring.size() == 1);
+        REQUIRE(loaded->value().scoring.front().second.energy == 0.25f);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("显式快照拒绝仅刷新页缓存的游标", "[golden][snapshot]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-snap-weak-sync-" + UlidFactory{}.next().str());
+    const auto sid = sid_of(kSess);
+    const auto snaps = dir / "snap";
+    {
+        domain::DomainRegistry reg;
+        build_world(reg);
+        logdb::StoreOptions opts;
+        opts.fsync_on_commit = false;
+        auto store = logdb::SegmentStore::open(
+            dir / "seg", events::StreamRef{events::StreamKind::Session, sid.bytes()}, 0, opts);
+        REQUIRE(store.has_value());
+        exec::TickWheel wheel;
+        auto rt = session::SessionRuntime::create(sid, {reg, *store, wheel, 1000, snaps}, 0);
+        REQUIRE(rt.has_value());
+        session::Command cmd;
+        cmd.actor = pid_of(kRoot);
+        cmd.action = session::CmdAction::SendMessage;
+        cmd.text = "仅刷新页缓存";
+        REQUIRE(rt->enqueue(std::move(cmd)) == session::SessionRuntime::Enqueue::Ok);
+        REQUIRE(rt->drain(64).has_value());
+        REQUIRE(rt->committed_seq() == 1);
+        REQUIRE(store->durable_seq() == 1);   // sync() 的投影仍会推进，但并未 fsync
+        const auto declined = rt->snapshot_now();
+        REQUIRE_FALSE(declined.has_value());
+        REQUIRE(declined.error().code == "session:snapshot-unconfirmed");
+        REQUIRE_FALSE(std::filesystem::exists(snaps));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("快照恢复：导演注入只折叠锚后事实", "[golden][snapshot]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-snap-injected-" + UlidFactory{}.next().str());
+    {
+        const auto stream = events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()};
+        auto store = logdb::SegmentStore::open(dir, stream, 0);
+        REQUIRE(store.has_value());
+        const auto actor = pid_of(kRoot);
+        const auto fact = [&](uint64_t seq, std::string_view text) {
+            codec::Encoder payload;
+            payload.text("narration");
+            payload.text(text);
+            events::EventEnvelope e;
+            e.stream = stream;
+            e.seq = seq;
+            e.type = "director.injected";
+            e.actor = actor;
+            e.payload_bin = std::move(payload).take();
+            return e;
+        };
+        std::vector batch{fact(0, "锚前注入"), fact(1, "锚后注入")};
+        REQUIRE(store->append(batch).has_value());
+
+        session::SnapshotData snap;
+        snap.seq = 0;
+        snap.messages.push_back(domain::Msg{0, actor, "锚前注入"});
+        const auto recovered = session::recover(*store, snap);
+        const auto full = session::recover(*store, std::nullopt);
+        REQUIRE(recovered.has_value());
+        REQUIRE(full.has_value());
+        REQUIRE(recovered->messages.size() == 2);
+        REQUIRE(recovered->messages == full->messages);
+    }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }

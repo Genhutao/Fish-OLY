@@ -1,0 +1,527 @@
+#include <oly/core/hash.hpp>
+#include <oly/logdb/shared_journal.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <limits>
+#include <semaphore>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using oly::events::EventEnvelope;
+using oly::events::StreamKind;
+using oly::events::StreamRef;
+using oly::logdb::JournalBatch;
+using oly::logdb::SharedJournal;
+
+struct TempJournal {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                ("oly-shared-journal-" + oly::UlidFactory{}.next().str());
+    std::filesystem::path path = dir / "journal.log";
+    TempJournal() { std::filesystem::create_directory(dir); }
+    ~TempJournal() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+StreamRef stream(StreamKind kind, uint8_t suffix) {
+    StreamRef result;
+    result.kind = kind;
+    result.id.back() = std::byte{suffix};
+    return result;
+}
+
+EventEnvelope fact(StreamRef stream, uint64_t seq) {
+    EventEnvelope result;
+    result.stream = stream;
+    result.seq = seq;
+    result.type = "fact.sample";
+    return result;
+}
+
+std::atomic<bool> fail_next_sync{false};
+bool inject_failed_sync() noexcept { return fail_next_sync.exchange(false); }
+
+struct SyncPause {
+    std::binary_semaphore entered{0};
+    std::binary_semaphore resume{0};
+};
+std::atomic<SyncPause*> pause_next_sync{nullptr};
+
+bool pause_after_sync() noexcept {
+    if (auto* pause = pause_next_sync.exchange(nullptr)) {
+        pause->entered.release();
+        pause->resume.acquire();
+    }
+    return false;
+}
+
+struct ResumeSyncOnExit {
+    SyncPause& pause;
+    ~ResumeSyncOnExit() {
+        pause_next_sync.store(nullptr);
+        pause.resume.release();
+    }
+};
+
+}   // namespace
+
+TEST_CASE("shared journal commits interleaved exact streams with one sync and recovers them", "[logdb][journal]") {
+    const TempJournal temp;
+    const auto a = stream(StreamKind::Session, 1);
+    const auto b = stream(StreamKind::Identity, 1); // same ID, different kind
+    const auto c = stream(StreamKind::Session, 2);  // same kind and first 15 bytes
+    auto opened = SharedJournal::open(temp.path);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    REQUIRE_FALSE(SharedJournal::open(temp.path));
+    REQUIRE_FALSE(journal.durable_seq(a));
+    std::array first{fact(a, 0), fact(a, 1)};
+    std::array second{fact(b, 0)};
+    std::array third{fact(c, 0)};
+    std::array fourth{fact(a, 2)};
+    std::array batches{JournalBatch{first}, JournalBatch{second}, JournalBatch{third}, JournalBatch{fourth}};
+    auto before = journal.sync_attempts();
+    auto committed = journal.commit_ready(batches);
+    REQUIRE(committed);
+    CHECK(*committed == batches.size());
+    CHECK(journal.sync_attempts() - before == 1);
+    CHECK(journal.durable_seq(a) == 2);
+    CHECK(journal.durable_seq(b) == 0);
+    CHECK(journal.durable_seq(c) == 0);
+    CHECK(first[0].prev_hash == oly::events::genesis_prev_hash);
+    CHECK(first[1].prev_hash == first[0].hash);
+    CHECK(second[0].prev_hash == oly::events::genesis_prev_hash);
+    CHECK(third[0].prev_hash == oly::events::genesis_prev_hash);
+    CHECK(fourth[0].prev_hash == first[1].hash);
+    auto range = journal.read_range(a, 1, 1);
+    REQUIRE(range);
+    REQUIRE(range->size() == 1);
+    CHECK(range->front().seq == 1);
+    CHECK(range->front().hash == first[1].hash);
+    (*opened).reset();
+
+    auto recovered = SharedJournal::open(temp.path);
+    REQUIRE(recovered);
+    auto& reopened = **recovered;
+    CHECK(reopened.sync_attempts() > 0);
+    CHECK(reopened.durable_seq(a) == 2);
+    auto all = reopened.read_range(a, 0, 10);
+    REQUIRE(all);
+    REQUIRE(all->size() == 3);
+    CHECK((*all)[0].hash == first[0].hash);
+    CHECK((*all)[1].hash == first[1].hash);
+    CHECK((*all)[2].hash == fourth[0].hash);
+    auto only_b = reopened.read_range(b, 0, 10);
+    REQUIRE(only_b);
+    REQUIRE(only_b->size() == 1);
+    CHECK(only_b->front().stream == b);
+    CHECK(only_b->front().hash == second[0].hash);
+    auto only_c = reopened.read_range(c, 0, 10);
+    REQUIRE(only_c);
+    REQUIRE(only_c->size() == 1);
+    CHECK(only_c->front().stream == c);
+    CHECK(only_c->front().hash == third[0].hash);
+
+    std::array next{fact(a, 3)};
+    std::array continuation{JournalBatch{next}};
+    before = reopened.sync_attempts();
+    REQUIRE(reopened.commit_ready(continuation));
+    CHECK(reopened.sync_attempts() - before == 1);
+    CHECK(next[0].prev_hash == fourth[0].hash);
+    (*recovered).reset();
+    auto continued = SharedJournal::open(temp.path);
+    REQUIRE(continued);
+    CHECK((*continued)->durable_seq(a) == 3);
+}
+
+TEST_CASE("shared journal cold reads see only confirmed data while a multi-stream sync awaits publication",
+          "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.force_sync_failure_for_test = pause_after_sync;
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const SharedJournal& cold = journal;
+    const auto a = stream(StreamKind::Session, 1);
+    const auto b = stream(StreamKind::Identity, 1);
+    const auto c = stream(StreamKind::Session, 2);
+    const auto end = std::numeric_limits<uint64_t>::max();
+    const auto pinned_a = journal.pin_cursor(a);
+    REQUIRE(pinned_a);
+    CHECK((*pinned_a)->next_seq() == 0);
+    std::array a_first{fact(a, 0)};
+    std::array b_first{fact(b, 0)};
+    std::array initial{JournalBatch{a_first}, JournalBatch{b_first}};
+    REQUIRE(journal.commit_ready(initial));
+    CHECK((*pinned_a)->next_seq() == 1);
+
+    std::array a_next{fact(a, 1), fact(a, 2)};
+    std::array b_next{fact(b, 1)};
+    std::array c_first{fact(c, 0)};
+    std::array next{JournalBatch{a_next}, JournalBatch{b_next}, JournalBatch{c_first}};
+    const auto attempts = cold.sync_attempts();
+    const auto observe_a = [&] {
+        return std::tuple{(*pinned_a)->next_seq(), cold.durable_seq(a),
+                          cold.read_range(a, 0, 10), cold.read_tail(a, end, 10)};
+    };
+    const auto observe_b = [&] {
+        auto pinned_b = journal.pin_cursor(b); // existing stream, first pin during sync
+        auto pinned_c = journal.pin_cursor(c); // first pin while its node is still staged
+        const auto b_seq = pinned_b ? (*pinned_b)->next_seq() : end;
+        const auto c_seq = pinned_c ? (*pinned_c)->next_seq() : end;
+        return std::tuple{std::move(pinned_b), std::move(pinned_c), b_seq, c_seq,
+                          cold.read_range(b, 0, 10), cold.read_tail(b, end, 10),
+                          cold.read_tail(c, end, 10)};
+    };
+    SyncPause pause;
+    std::future<oly::Result<std::size_t>> writer;
+    std::future<decltype(observe_a())> first_reader;
+    std::future<decltype(observe_b())> second_reader;
+    {
+        // Resume even on a failed assertion before any future joins its worker.
+        const ResumeSyncOnExit release{pause};
+        pause_next_sync.store(&pause);
+        writer = std::async(std::launch::async, [&] { return journal.commit_ready(next); });
+        constexpr auto timeout = std::chrono::seconds{10};
+        REQUIRE(pause.entered.try_acquire_for(timeout));
+        CHECK(cold.sync_attempts() - attempts == 1);
+        first_reader = std::async(std::launch::async, observe_a);
+        second_reader = std::async(std::launch::async, observe_b);
+        REQUIRE(first_reader.wait_for(timeout) == std::future_status::ready);
+        REQUIRE(second_reader.wait_for(timeout) == std::future_status::ready);
+    }
+    const auto committed = writer.get();
+    REQUIRE(committed);
+    CHECK(*committed == next.size());
+    const auto [old_a, a_durable, a_range, a_tail] = first_reader.get();
+    const auto [pinned_b, pinned_c, old_b, old_c, b_range, b_tail, c_tail] = second_reader.get();
+    CHECK(old_a == 1);
+    CHECK(a_durable == 0);
+    CHECK(old_b == 1);
+    CHECK(old_c == 0);
+    REQUIRE(a_range);
+    REQUIRE(a_tail);
+    REQUIRE(b_range);
+    REQUIRE(b_tail);
+    REQUIRE(c_tail);
+    REQUIRE(a_range->size() == 1);
+    REQUIRE(a_tail->events.size() == 1);
+    REQUIRE(b_range->size() == 1);
+    REQUIRE(b_tail->events.size() == 1);
+    CHECK(a_range->front().hash == a_first[0].hash);
+    CHECK(a_tail->events.front().hash == a_first[0].hash);
+    CHECK(b_range->front().hash == b_first[0].hash);
+    CHECK(b_tail->events.front().hash == b_first[0].hash);
+    CHECK(c_tail->events.empty());
+
+    REQUIRE(pinned_b);
+    REQUIRE(pinned_c);
+    CHECK((*pinned_a)->next_seq() == 3);
+    CHECK((*pinned_b)->next_seq() == 2);
+    CHECK((*pinned_c)->next_seq() == 1);
+    const auto repinned_c = journal.pin_cursor(c);
+    REQUIRE(repinned_c);
+    CHECK(*repinned_c == *pinned_c);
+    const auto a_confirmed = cold.read_range(a, 1, 10);
+    REQUIRE(a_confirmed);
+    REQUIRE(a_confirmed->size() == 2);
+    CHECK(a_confirmed->front().prev_hash == a_first[0].hash);
+    CHECK(a_confirmed->back().hash == a_next[1].hash);
+    const auto b_confirmed = cold.read_tail(b, end, 10);
+    REQUIRE(b_confirmed);
+    REQUIRE(b_confirmed->events.size() == 2);
+    CHECK(b_confirmed->events.front().hash == b_first[0].hash);
+    CHECK(b_confirmed->events.back().hash == b_next[0].hash);
+    const auto c_confirmed = cold.read_range(c, 0, 10);
+    REQUIRE(c_confirmed);
+    REQUIRE(c_confirmed->size() == 1);
+    CHECK(c_confirmed->front().stream == c);
+    CHECK(c_confirmed->front().hash == c_first[0].hash);
+}
+
+TEST_CASE("shared journal empty cursor reservations are bounded and become confirmed pins", "[logdb][journal]") {
+    const TempJournal temp;
+    auto opened = SharedJournal::open(temp.path);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const auto established = stream(StreamKind::Identity, 1);
+    std::array first{fact(established, 0)};
+    std::array initial{JournalBatch{first}};
+    REQUIRE(journal.commit_ready(initial));
+
+    const auto reserved = [](std::size_t n) {
+        auto ref = stream(StreamKind::Session, static_cast<uint8_t>(n));
+        ref.id[ref.id.size() - 2] = std::byte{static_cast<uint8_t>(n >> 8)};
+        return ref;
+    };
+    const auto promoted = journal.pin_cursor(reserved(0));
+    REQUIRE(promoted);
+    for (std::size_t i = 1; i < SharedJournal::kMaxEmptyCursors; ++i) {
+        const auto cursor = journal.pin_cursor(reserved(i));
+        REQUIRE(cursor);
+        CHECK((*cursor)->next_seq() == 0);
+    }
+    const auto overflow = reserved(SharedJournal::kMaxEmptyCursors);
+    const auto rejected = journal.pin_cursor(overflow);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "logdb:limit");
+    const auto duplicate = journal.pin_cursor(reserved(0));
+    REQUIRE(duplicate);
+    CHECK(*duplicate == *promoted);
+    const auto existing = journal.pin_cursor(established);
+    REQUIRE(existing);
+    CHECK((*existing)->next_seq() == 1);
+
+    std::array record{fact(reserved(0), 0)};
+    std::array batch{JournalBatch{record}};
+    REQUIRE(journal.commit_ready(batch));
+    const auto confirmed = journal.pin_cursor(reserved(0));
+    REQUIRE(confirmed);
+    CHECK(*confirmed == *promoted);
+    CHECK((*promoted)->next_seq() == 1);
+    const auto now_available = journal.pin_cursor(overflow);
+    REQUIRE(now_available);
+    CHECK((*now_available)->next_seq() == 0);
+}
+
+TEST_CASE("shared journal does not confirm any prefix of a group with an invalid seq", "[logdb][journal]") {
+    const TempJournal temp;
+    const auto id = stream(StreamKind::Session, 1);
+    auto opened = SharedJournal::open(temp.path);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    std::array good{fact(id, 0)};
+    std::array duplicate{fact(id, 0)};
+    std::array batches{JournalBatch{good}, JournalBatch{duplicate}};
+    const auto before = journal.sync_attempts();
+    const auto size = std::filesystem::file_size(temp.path);
+    const auto rejected = journal.commit_ready(batches);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "logdb:seq-mismatch");
+    CHECK(journal.sync_attempts() == before);
+    CHECK(std::filesystem::file_size(temp.path) == size);
+    CHECK_FALSE(journal.durable_seq(id));
+    CHECK(good[0].hash == oly::ContentId{});
+    std::array mixed{fact(id, 0), fact(stream(StreamKind::Identity, 1), 0)};
+    std::array mixed_batch{JournalBatch{mixed}};
+    const auto wrong_stream = journal.commit_ready(mixed_batch);
+    REQUIRE_FALSE(wrong_stream);
+    CHECK(wrong_stream.error().code == "logdb:batch");
+    CHECK(journal.sync_attempts() == before);
+    duplicate[0].seq = 2;
+    REQUIRE_FALSE(journal.commit_ready(batches));
+    duplicate[0].seq = 1;
+    const auto committed = journal.commit_ready(batches);
+    REQUIRE(committed);
+    CHECK(*committed == 2);
+    CHECK(journal.durable_seq(id) == 1);
+}
+
+TEST_CASE("shared journal splits only at whole batches and has hard group and file bounds", "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 620;
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const auto id = stream(StreamKind::Session, 1);
+    std::array oversized{fact(id, 0), fact(id, 1), fact(id, 2)};
+    std::array too_large{JournalBatch{oversized}};
+    const auto before = journal.sync_attempts();
+    REQUIRE_FALSE(journal.commit_ready(too_large));
+    CHECK(journal.sync_attempts() == before);
+
+    std::array first{fact(id, 0), fact(id, 1)};
+    std::array second{fact(id, 2)};
+    std::array third{fact(id, 3)};
+    std::array batches{JournalBatch{first}, JournalBatch{second}, JournalBatch{third}};
+    auto rest = std::span{batches};
+    const auto one = journal.commit_ready(rest);
+    REQUIRE(one);
+    CHECK(*one == 1);
+    CHECK(journal.durable_seq(id) == 1);
+    CHECK(second[0].hash == oly::ContentId{});
+    const auto two = journal.commit_ready(rest.subspan(1));
+    REQUIRE(two);
+    CHECK(*two == 1);
+    CHECK(journal.durable_seq(id) == 2);
+    REQUIRE_FALSE(journal.commit_ready(rest.subspan(2)));
+    CHECK(journal.sync_attempts() - before == 2);
+    CHECK(journal.durable_seq(id) == 2);
+    const auto size = std::filesystem::file_size(temp.path);
+    CHECK(size <= options.max_file_bytes);
+    (*opened).reset();
+    options.max_file_bytes = size - 1;
+    REQUIRE_FALSE(SharedJournal::open(temp.path, options));
+    CHECK(std::filesystem::file_size(temp.path) == size);
+}
+
+TEST_CASE("shared journal read windows are bounded and can be continued", "[logdb][journal]") {
+    const TempJournal temp;
+    auto opened = SharedJournal::open(temp.path);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const auto id = stream(StreamKind::Session, 1);
+    std::vector<EventEnvelope> events;
+    for (uint64_t i = 0; i != 4100; ++i) events.push_back(fact(id, i));
+    events[3969].type = "fact.wanted";
+    events[4099].type = "fact.wanted";
+    std::array batch{JournalBatch{events}};
+    REQUIRE(journal.commit_ready(batch));
+    const auto window = journal.read_range(id, 0, std::numeric_limits<std::size_t>::max());
+    REQUIRE(window);
+    REQUIRE(window->size() == 4096);
+    CHECK(window->back().seq == 4095);
+    const auto tail = journal.read_range(id, window->back().seq + 1, 10);
+    REQUIRE(tail);
+    REQUIRE(tail->size() == 4);
+    CHECK(tail->front().seq == 4096);
+    CHECK(tail->back().seq == 4099);
+
+    const auto limited = journal.read_tail(id, 4101, 2, "fact.wanted", 129);
+    REQUIRE(limited);
+    REQUIRE(limited->events.size() == 1);
+    CHECK(limited->events.front().seq == 4099);
+    CHECK(limited->truncated);
+    const auto found = journal.read_tail(id, 4101, 2, "fact.wanted", 131);
+    REQUIRE(found);
+    REQUIRE(found->events.size() == 2);
+    CHECK(found->events.front().seq == 3969);
+    CHECK(found->events.back().seq == 4099);
+    CHECK_FALSE(found->truncated);
+    const auto default_budget = journal.read_tail(id, 4099, 1, "fact.wanted");
+    REQUIRE(default_budget);
+    CHECK(default_budget->events.empty());
+    CHECK(default_budget->truncated);
+    const auto genesis = journal.read_tail(id, 2, 1, "fact.wanted", 2);
+    REQUIRE(genesis);
+    CHECK(genesis->events.empty());
+    CHECK_FALSE(genesis->truncated);
+}
+
+TEST_CASE("shared journal rejects damaged data without truncating or treating it as new", "[logdb][journal]") {
+    const TempJournal temp;
+    SECTION("existing zero-length file") {
+        std::ofstream file(temp.path, std::ios::binary);
+        REQUIRE(file.good());
+    }
+    SECTION("incomplete tail group") {
+        {
+            auto opened = SharedJournal::open(temp.path);
+            REQUIRE(opened);
+            std::array events{fact(stream(StreamKind::Session, 1), 0)};
+            std::array batch{JournalBatch{events}};
+            REQUIRE((*opened)->commit_ready(batch));
+        }
+        std::ofstream file(temp.path, std::ios::binary | std::ios::app);
+        file.put('\x7f');
+        REQUIRE(file.good());
+    }
+    SECTION("group boundary damaged") {
+        {
+            auto opened = SharedJournal::open(temp.path);
+            REQUIRE(opened);
+            std::array events{fact(stream(StreamKind::Session, 1), 0)};
+            std::array batch{JournalBatch{events}};
+            REQUIRE((*opened)->commit_ready(batch));
+        }
+        std::fstream file(temp.path, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(16 + 4 + 8); // first group batch count, covered by group CRC
+        file.put('\x02');
+        REQUIRE(file.good());
+    }
+    SECTION("wrong group ordinal even with a valid group CRC") {
+        {
+            auto opened = SharedJournal::open(temp.path);
+            REQUIRE(opened);
+            std::array events{fact(stream(StreamKind::Session, 1), 0)};
+            std::array batch{JournalBatch{events}};
+            REQUIRE((*opened)->commit_ready(batch));
+        }
+        constexpr auto header_bytes = 16;
+        constexpr auto crc_bytes = 4;
+        std::vector<std::byte> group(static_cast<std::size_t>(std::filesystem::file_size(temp.path)) -
+                                     header_bytes - crc_bytes);
+        std::fstream file(temp.path, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(header_bytes);
+        file.read(reinterpret_cast<char*>(group.data()), static_cast<std::streamsize>(group.size()));
+        REQUIRE(file.good());
+        group[4] = std::byte{1};  // first ordinal must be 0
+        oly::codec::Encoder crc;
+        crc.u32(oly::crc32c(group));
+        file.seekp(header_bytes);
+        file.write(reinterpret_cast<const char*>(group.data()), static_cast<std::streamsize>(group.size()));
+        file.write(reinterpret_cast<const char*>(crc.span().data()), static_cast<std::streamsize>(crc.size()));
+        REQUIRE(file.good());
+    }
+    const auto size = std::filesystem::file_size(temp.path);
+    auto opened = SharedJournal::open(temp.path);
+    REQUIRE_FALSE(opened);
+    CHECK(opened.error().code == "logdb:corrupt");
+    CHECK(std::filesystem::file_size(temp.path) == size);
+}
+
+TEST_CASE("shared journal sync failure withholds heads and stops writes until verified reopen", "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.force_sync_failure_for_test = inject_failed_sync;
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const auto id = stream(StreamKind::Session, 1);
+    const auto other = stream(StreamKind::Session, 2);
+    const auto id_cursor = journal.pin_cursor(id);
+    const auto other_cursor = journal.pin_cursor(other);
+    REQUIRE(id_cursor);
+    REQUIRE(other_cursor);
+    std::array first{fact(id, 0)};
+    std::array initial{JournalBatch{first}};
+    REQUIRE(journal.commit_ready(initial));
+    std::array next{fact(id, 1)};
+    std::array fresh{fact(other, 0)};
+    std::array pending{JournalBatch{next}, JournalBatch{fresh}};
+    const auto before = journal.sync_attempts();
+    fail_next_sync = true;
+    REQUIRE_FALSE(journal.commit_ready(pending));
+    CHECK(journal.sync_attempts() - before == 1);
+    CHECK(journal.durable_seq(id) == 0);
+    CHECK_FALSE(journal.durable_seq(other));
+    CHECK((*id_cursor)->next_seq() == 1);
+    CHECK((*other_cursor)->next_seq() == 0);
+    CHECK(next[0].prev_hash == oly::ContentId{});
+    CHECK(next[0].hash == oly::ContentId{});
+    CHECK(fresh[0].hash == oly::ContentId{});
+    REQUIRE_FALSE(journal.commit_ready(pending));
+    CHECK(journal.sync_attempts() - before == 1);
+    const auto visible = journal.read_range(id, 0, 10);
+    REQUIRE(visible);
+    REQUIRE(visible->size() == 1);
+    CHECK(visible->front().hash == first[0].hash);
+    (*opened).reset();
+
+    fail_next_sync = true;
+    REQUIRE_FALSE(SharedJournal::open(temp.path, options)); // readable alone is not a recovery sync
+    auto reopened = SharedJournal::open(temp.path);
+    REQUIRE(reopened);
+    // The injection reports failure after a real sync; a later healthy open can recover
+    // those bytes, without retroactively acknowledging the failed caller's batch.
+    CHECK((*reopened)->durable_seq(id) == 1);
+    CHECK((*reopened)->durable_seq(other) == 0);
+    const auto tail = (*reopened)->read_range(id, 1, 1);
+    REQUIRE(tail);
+    REQUIRE(tail->size() == 1);
+    CHECK(tail->front().prev_hash == first[0].hash);
+}

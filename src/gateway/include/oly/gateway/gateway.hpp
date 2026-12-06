@@ -4,7 +4,7 @@
 //   成本台账计数（07 §7 的 M1-2 计数雏形，cost.recorded 事件属进程流批）、
 //   饱和度估计（07 §4 闭环的输入端）。
 // 会话侧只做 submit/pump，永不阻塞；饱和度 → τ_speak 的反馈在 session 侧
-//   （DeliberationDriver 读 saturation/配额水位）。本模块仍不依赖 asio。
+//   （DeliberationDriver 读 saturation/配额水位）。
 #pragma once
 
 #include "oly/core/hash.hpp"
@@ -15,10 +15,16 @@
 #include "oly/quota/quota.hpp"
 #include "oly/remote/remote.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/system/error_code.hpp>
+
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -137,6 +143,14 @@ public:
 
     // 异步受理：false = 本适配器不支持异步（网关回退同步 complete）。
     virtual bool begin(const CompletionRequest& /*req*/, uint64_t /*ref*/) { return false; }
+    // Optional one-shot native readiness. The result must be visible to take() before ready()
+    // is called, and abort() must prevent any future ready() for that attempt before
+    // returning. The callback only posts to the gateway owner; never call it on take().
+    using Ready = std::function<void()>;
+    virtual bool notifies_ready() const noexcept { return false; }
+    virtual bool begin_notified(const CompletionRequest& req, uint64_t ref, Ready /*ready*/) {
+        return begin(req, ref);
+    }
     // 非阻塞领取：nullopt = 尚未完成。仅对 begin 返回 true 的 ref 有意义。
     virtual std::optional<Completion> take(uint64_t /*ref*/) { return std::nullopt; }
     // 放弃一件在途（取消/超时回收）。默认无操作。
@@ -253,6 +267,9 @@ public:
     explicit Gateway(LLMProvider& provider, Caps caps = {}, quota::Ledger* ledger = nullptr,
                      CredentialPool* pool = nullptr,
                      quota::GrantMeter* grant_meter = nullptr);
+    // Stop/join the owner before destruction; the owner context and borrowed
+    // provider, ledger, and pool must remain alive through gateway teardown.
+    ~Gateway();
 
     // 受理：返回 request_ref；0 = 未受理（车道满 / 配额耗尽 / 熔断丢弃）。
     // now_ms：配额桶与熔断冷却的时钟（调用方注入，确定性）。
@@ -291,6 +308,22 @@ public:
     remote::Broker* remote_broker() const noexcept { return remote_; }
 
 private:
+    friend class GatewayAsync;
+    using Clock = std::chrono::steady_clock;
+    struct Lifetime { Gateway* owner; };
+    using KeyedReply = std::function<void(boost::system::error_code, uint64_t,
+                                          std::optional<Completion>)>;
+    struct AsyncState;
+    static std::size_t keyed_limit(const CompiledConfig& cfg, bool include_remote) noexcept;
+    uint64_t submit_keyed(boost::asio::any_io_executor executor, CompletionRequest req,
+                          uint64_t now_ms, Clock::time_point submitted_at, KeyedReply reply);
+    void abandon_keyed(uint64_t ref);
+    bool is_keyed(uint64_t ref) const;
+    void deliver_keyed(Completion result);
+    void schedule_keyed();
+    void progress_keyed();
+    void arm_keyed_timer();
+
     enum class State : uint8_t { Closed, Open, HalfOpen };
 
     // 读侧快照（B10）：写侧变更后发布不可变观测面；读侧 O(1) 无锁。
@@ -327,6 +360,9 @@ private:
     // BYOM：远程件的受理与领取（均只在网关 loop 被调用，单写者无锁）
     uint64_t submit_remote(CompletionRequest& req, std::size_t lane, uint64_t now_ms);
     std::optional<Completion> pump_remote(uint64_t now_ms);
+    std::optional<Completion> start_one(uint64_t now_ms, bool keyed, bool& advanced);
+    void release(Entry& entry);
+    Completion expire(Entry& entry, uint64_t now_ms, std::string provider, bool in_flight);
 
     // ── 异步在途（provider begin/take 形态）──────────────────────────
     // 这是"网关 loop 永不等网络"的落点：pump 只 begin（不等待）+ poll（领取
@@ -337,8 +373,11 @@ private:
         LLMProvider* provider = nullptr;
         uint64_t started_ms = 0;
         uint32_t switches = 0;
+        uint64_t attempt = 0;  // provider key, distinct from public ref for native adapters
     };
-    std::optional<Completion> poll_inflight(uint64_t now_ms);
+    bool begin_attempt(InFlight& flight, LLMProvider& target);
+    std::optional<Completion> poll_inflight(std::map<uint64_t, InFlight>::iterator it,
+                                            uint64_t now_ms);
     // 统一结算（两条路线共用：结果怎么来的不改变结果怎么记账）
     Completion settle(Entry& entry, Completion c, uint64_t now_ms, uint64_t call_us);
 
@@ -362,6 +401,13 @@ private:
     std::atomic<std::shared_ptr<const CompiledConfig>> config_;
     std::map<uint64_t, RemoteMeta> remote_meta_;   // 网关 loop 单写者
     std::map<uint64_t, InFlight> in_flight_;        // 异步在途（网关 loop 单写者）
+    std::deque<Completion> legacy_remote_ready_;  // bounded together with remote_meta_
+    std::shared_ptr<Lifetime> lifetime_ = std::make_shared<Lifetime>(Lifetime{this});
+    std::unique_ptr<AsyncState> async_;
+    // A separate, shared count lets discarded owner posts return their slot
+    // without keeping the gateway lifetime token alive.
+    std::shared_ptr<std::atomic_size_t> pending_admissions_ =
+        std::make_shared<std::atomic_size_t>(0);
     Counters c_;
     uint64_t next_ref_ = 1;   // 0 保留为"未受理"
     std::array<std::deque<Entry>, 4> lanes_;

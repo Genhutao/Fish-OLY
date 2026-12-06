@@ -135,36 +135,122 @@ public:
             std::move(gw_exec), [&gw, now_ms] { return gw.pump(now_ms); }, timeout);
     }
 
-    // 一次往返完成「受理 + 驱动」（A-EX 项 1：消除每拍每角色 2× 往返）。
-    // 语义等价于 async_submit 后紧跟 async_pump，但只在网关 loop 上走一趟：
-    // 每次 drive 都要分配 channel、协程帧与 std::function，而"提交后立刻驱动"
-    // 本就是同一个原子动作（同步通路 `submit(); pump();` 亦连写），拆两趟无收益。
-    //
-    // rejected = 网关不受理（ref==0），此时 result 为空且 ec 为空——调用方按
-    // "拒绝"分支处理，不要当成超时。
     struct RoundTrip {
-        ErrorCode ec;                          // 超时/取消/取消后端错误
-        bool rejected = false;                 // 网关不受理（含配额/熔断/能力拒）
-        std::optional<Completion> result;      // 受理并完成时非空
+        ErrorCode ec;                     // caller wait timeout/cancellation
+        bool rejected = false;            // admission rejected, not a transport error
+        std::optional<Completion> result; // terminal gateway result, including request expiry
+        uint64_t request_ref = 0;          // accepted id, when known
     };
 
-    static boost::asio::awaitable<RoundTrip> async_submit_pump(
+    // Submit on the owner and await only this request. Both executors must be
+    // serialized, and must outlive the operations they host.
+    static boost::asio::awaitable<RoundTrip> async_complete(
         boost::asio::any_io_executor gw_exec, Gateway& gw, CompletionRequest req,
         uint64_t now_ms,
         std::chrono::milliseconds timeout = std::chrono::milliseconds{0}) {
-        auto [ec, r] = co_await drive<RoundTrip>(
-            std::move(gw_exec),
-            [&gw, req = std::move(req), now_ms]() mutable {
-                RoundTrip out;
-                if (gw.submit(std::move(req), now_ms) == 0) {
-                    out.rejected = true;   // 不受理：不驱动（同同步通路语义）
-                    return out;
+        using Reply = boost::asio::experimental::channel<void(ErrorCode, RoundTrip)>;
+        struct AdmissionSlot {
+            std::shared_ptr<std::atomic_size_t> count;
+            explicit AdmissionSlot(std::shared_ptr<std::atomic_size_t> c) : count(std::move(c)) {}
+            AdmissionSlot(AdmissionSlot&&) noexcept = default;
+            ~AdmissionSlot() { release(); }
+            void release() {
+                if (count) count->fetch_sub(1, std::memory_order_relaxed);
+                count.reset();
+            }
+        };
+        struct Control {
+            std::atomic<bool> detached{false};
+            std::atomic<uint64_t> ref{0};
+            bool claimed = false;  // caller executor only: reply vs timer vs cancellation
+        };
+        const auto t0 = Clock::now();
+        auto caller = co_await boost::asio::this_coro::executor;
+        auto pending = gw.pending_admissions_;
+        const auto limit = Gateway::keyed_limit(*gw.compiled(), true);
+        AdmissionSlot slot(pending);
+        if (pending->fetch_add(1, std::memory_order_relaxed) >= limit) {
+            co_return RoundTrip{{}, true, std::nullopt, 0};
+        }
+        auto ch = std::make_shared<Reply>(caller, 1);
+        auto control = std::make_shared<Control>();
+        const auto weak_gw = std::weak_ptr<Gateway::Lifetime>(gw.lifetime_);
+        const auto detach = [control, weak_gw, gw_exec] {
+            control->detached.store(true, std::memory_order_release);
+            boost::asio::post(gw_exec, [control, weak_gw] {
+                if (auto live = weak_gw.lock()) {
+                    live->owner->abandon_keyed(control->ref.load(std::memory_order_relaxed));
                 }
-                out.result = gw.pump(now_ms);
-                return out;
-            },
-            timeout);
-        co_return r;
+            });
+        };
+        std::optional<boost::asio::steady_timer> timer;
+        if (timeout.count() > 0) {
+            timer.emplace(caller, t0 + timeout);
+            timer->async_wait([ch, control, detach](const ErrorCode ec) {
+                if (ec || control->claimed) return;
+                control->claimed = true;
+                RoundTrip out;
+                out.ec = boost::asio::error::timed_out;
+                out.request_ref = control->ref.load(std::memory_order_acquire);
+                detach();
+                (void)ch->try_send(ErrorCode{}, std::move(out));
+            });
+        }
+
+        boost::asio::post(gw_exec,
+            [weak_gw, gw_exec, caller, ch = std::weak_ptr<Reply>(ch), control, t0,
+             now_ms, req = std::move(req), slot = std::move(slot)]() mutable {
+                slot.release();
+                if (control->detached.load(std::memory_order_acquire)) return;
+                const auto send = [caller, ch, control](RoundTrip out) {
+                    if (control->detached.load(std::memory_order_acquire) || ch.expired()) return;
+                    boost::asio::post(caller, [ch, control, out = std::move(out)]() mutable {
+                        if (control->claimed) return;
+                        if (auto reply = ch.lock()) {
+                            control->claimed = true;
+                            (void)reply->try_send(ErrorCode{}, std::move(out));
+                        }
+                    });
+                };
+                if (auto live = weak_gw.lock()) {
+                    const auto ref = live->owner->submit_keyed(gw_exec, std::move(req), now_ms, t0,
+                        [send](ErrorCode ec, uint64_t id, std::optional<Completion> result) {
+                            send(RoundTrip{ec, !ec && id == 0, std::move(result), id});
+                        });
+                    control->ref.store(ref, std::memory_order_release);
+                    if (control->detached.load(std::memory_order_acquire)) {
+                        live->owner->abandon_keyed(ref);
+                    }
+                } else {
+                    send(RoundTrip{boost::asio::error::operation_aborted, false, std::nullopt, 0});
+                }
+            });
+
+        RoundTrip out;
+        ErrorCode ec;
+        try {
+            out = co_await ch->async_receive(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        } catch (const boost::system::system_error& e) {
+            ec = e.code();
+        }
+        if (timer) (void)timer->cancel();
+        if (ec) {
+            control->claimed = true;
+            detach();
+            out.ec = boost::asio::error::operation_aborted;
+            out.request_ref = control->ref.load(std::memory_order_acquire);
+        }
+        ch->close();
+        note_wait(t0, timeout, !out.ec ? "done" :
+                  (out.ec == boost::asio::error::timed_out ? "timed_out" : "aborted"));
+        co_return out;
+    }
+
+    // Compatibility name. Unlike the old unkeyed pump, never returns another request's result.
+    static auto async_submit_pump(boost::asio::any_io_executor gw_exec, Gateway& gw,
+                                  CompletionRequest req, uint64_t now_ms,
+                                  std::chrono::milliseconds timeout = std::chrono::milliseconds{0}) {
+        return async_complete(std::move(gw_exec), gw, std::move(req), now_ms, timeout);
     }
 
 private:

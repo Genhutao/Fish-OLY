@@ -8,6 +8,7 @@ add_executable(oly_tests
     unit/test_hash.cpp
     unit/test_codec.cpp
     unit/test_logdb.cpp
+    unit/test_shared_journal.cpp
     unit/test_compute_pool.cpp
     unit/test_http_provider.cpp
     unit/test_deliberation_offload.cpp

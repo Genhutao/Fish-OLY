@@ -2,8 +2,6 @@
 
 #include "oly/core/hash.hpp"
 
-#include <algorithm>
-
 namespace oly::events {
 
 std::vector<std::byte> canonical_bytes(const EventEnvelope& e) {
@@ -59,7 +57,13 @@ Result<EventEnvelope> decode_envelope(const std::span<const std::byte> wire) {
     e.wall_ms = d.i64();
     e.command = CommandId::from_bytes(d.ulid());
     const uint32_t cause_count = d.u32();
-    e.causes.reserve(std::min<std::size_t>(cause_count, 1024));
+    if (!d.ok()) return unexpected(d.error());
+    // Two IDs, two length prefixes, schema version and two hashes must still fit.
+    constexpr std::size_t kTailMinBytes = 2 * 16 + 2 * 4 + 2 + 2 * 32;
+    if (d.remaining() < kTailMinBytes || cause_count > (d.remaining() - kTailMinBytes) / 16) {
+        return unexpected(err("events:framing", "cause count exceeds record bounds"));
+    }
+    e.causes.reserve(cause_count);
     for (uint32_t i = 0; i < cause_count; ++i) e.causes.push_back(d.ulid());
     e.actor = PrincipalId::from_bytes(d.ulid());
     e.on_behalf_of = PrincipalId::from_bytes(d.ulid());
@@ -70,9 +74,10 @@ Result<EventEnvelope> decode_envelope(const std::span<const std::byte> wire) {
     e.hash = ContentId::from_bytes(d.content());
 
     if (!d.ok()) return unexpected(d.error());
+    if (d.remaining() != 0) return unexpected(err("events:framing", "trailing envelope bytes"));
 
-    // 本事件哈希校验（04 §3）：hash == SHA-256(prev ‖ canonical[不含 hash])。
-    if (chain_hash(e.prev_hash, canonical_bytes(e)) != e.hash) {
+    // 精确消费后，原线格式去掉末尾 hash 就是规范字节，不必解码后重新编码。
+    if (chain_hash(e.prev_hash, wire.first(wire.size() - e.hash.bytes.size())) != e.hash) {
         return unexpected(err("events:hash-mismatch", "envelope hash verification failed"));
     }
     return e;

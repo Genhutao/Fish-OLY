@@ -108,18 +108,22 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // 会话 loop 的 get/put 可能并发 → 单一短临界区；不跨 co_await、不自起线程。
         {"src/tool/include/oly/tool/tool_gate.hpp", "std::mutex", "工具缓存共享守卫"},
         {"src/tool/src/tool_gate.cpp", "std::lock_guard", "工具缓存短临界区"},
-        // E3.1 writer 车道（P25 预算表 store_writer=1：专用写线程形态，非 loop 内并发）
+        // E3.1 writer 车道：同步段存储固定写池，不在会话 loop 阻塞。
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::mutex", "writer 车道队列（专用线程）"},
         {"src/exec/include/oly/exec/writer_lane.hpp", "std::condition_variable", "writer 车道唤醒"},
-        {"src/exec/include/oly/exec/writer_lane.hpp", "std::thread", "writer 线（预算表登记）"},
-        {"src/exec/include/oly/exec/writer_lane.hpp", "std::lock_guard", "writer 车道队列守卫"},
-        {"src/exec/include/oly/exec/writer_lane.hpp", "std::unique_lock", "writer 车道等待"},
-        {"src/exec/include/oly/exec/writer_lane.hpp", "sleep_for", "组提交聚合窗（有界，挂起上界构成项）"},
-        // P9 同步 IO 属主：段存储是唯一落盘/读盘者（组提交、CRC、滚动、链校验）。
-        // 其它模块要落盘必须经 store 或 writer 车道——谁在 loop 上 fopen 谁就是盲区。
-        {"src/logdb/src/store.cpp", "std::fopen(", "段存储唯一落盘/读盘属主"},
+        {"src/exec/include/oly/exec/writer_lane.hpp", "std::thread", "定容 writer 线程句柄"},
+        {"src/exec/src/writer_lane.cpp", "std::thread", "写池装配时启动固定 worker"},
+        {"src/exec/src/writer_lane.cpp", "std::lock_guard", "writer 车道队列守卫"},
+        {"src/exec/src/writer_lane.cpp", "std::unique_lock", "writer 车道等待"},
+        // P9 同步 IO 属主：物理日志读写在 logdb，运行期写入经固定 writer 车道。
+        {"src/logdb/src/store.cpp", "std::fopen(", "段文件独占写域"},
         {"src/logdb/src/store.cpp", "std::fwrite(", "段存储写路径（组帧+CRC）"},
         {"src/logdb/src/store.cpp", "std::fread(", "段存储读路径（open/read_range）"},
+        {"src/logdb/src/shared_journal.cpp", "std::fwrite(", "共享提交域独占追加整组"},
+        {"src/logdb/src/shared_journal.cpp", "std::fread(", "共享提交域独占启动恢复"},
+        {"src/logdb/src/shared_journal.cpp", "std::shared_mutex", "共享日志确认索引守卫"},
+        {"src/logdb/src/shared_journal.cpp", "std::shared_lock", "复制已确认记录定位元数据"},
+        {"src/logdb/src/shared_journal.cpp", "std::unique_lock", "确认索引发布与预留，不跨文件 I/O"},
         {"src/logdb/src/store.cpp", "std::fflush(", "段存储 page_flush（两段式第一段）"},
         {"src/logdb/src/store.cpp", "fsync(", "段存储持久化收口（sync）"},
         {"src/logdb/src/store.cpp", "_commit(", "Windows 持久化收口（_commit）"},

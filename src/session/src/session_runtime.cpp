@@ -58,11 +58,36 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
                                               const uint64_t now_ms) {
     const domain::Session* s = deps.registry.session(id);
     if (s == nullptr) return unexpected(err("session:not-found", "session missing in registry"));
+    if (deps.store.stream_ref() != events::StreamRef{events::StreamKind::Session, id.bytes()}) {
+        return unexpected(err("session:stream-mismatch", "log stream does not match the session"));
+    }
+    if (deps.durable_message_receipts && !deps.store.sync_is_durable()) {
+        return unexpected(err("session:receipt-fsync", "durable receipts require fsync"));
+    }
+    if (deps.durable_message_receipts && (s->head_seq != 0 || deps.store.head_seq() != 0)) {
+        return unexpected(err("session:receipt-genesis", "new receipt stream must be empty"));
+    }
 
+    if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
+        (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
+         deps.shared_owner_open->load(std::memory_order_acquire))) {
+        return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
+    }
     SessionRuntime rt;
     rt.id_ = id;
+    rt.shared_owner_open_ = deps.shared_owner_open;
     rt.registry_ = &deps.registry;
     rt.store_ = &deps.store;
+    rt.durable_message_receipts_ = deps.durable_message_receipts;
+    rt.receipt_retryable_drop_ = deps.receipt_retryable_drop;
+    if (rt.durable_message_receipts_) {
+        rt.on_receipt_ready_ = deps.on_receipt_ready;
+        rt.receipt_timing_ = deps.receipt_timing;
+        if (rt.on_receipt_ready_) {
+            rt.writer_credit_waiter_ = deps.writer_credit_waiter;
+            rt.on_writer_parked_ = deps.on_writer_parked;
+        }
+    }
     rt.wheel_ = &deps.wheel;
     rt.tick_period_ms_ = deps.tick_period_ms;
     rt.snap_dir_ = deps.snapshot_dir;
@@ -100,6 +125,9 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     if (const auto r = rt.store_->append(rt.pending_facts_); !r) {
         return unexpected(r.error());
     }
+    if (rt.durable_message_receipts_ && !rt.confirms_durability(0)) {
+        return unexpected(err("session:receipt-unconfirmed", "genesis is not durably confirmed"));
+    }
     rt.pending_facts_.clear();
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
 
@@ -110,10 +138,34 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     return rt;
 }
 
-Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const Deps deps,
+Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, Deps deps,
                                                const uint64_t now_ms) {
+    return recover_impl(id, std::move(deps), now_ms, nullptr);
+}
+
+Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, const Deps deps,
+                                                   const uint64_t now_ms,
+                                                   std::vector<MessageReceipt>* bootstrap_receipts) {
     const domain::Session* s = deps.registry.session(id);
     if (s == nullptr) return unexpected(err("session:not-found", "session missing in registry"));
+    if (deps.durable_message_receipts && bootstrap_receipts == nullptr) {
+        return unexpected(err("session:receipt-offline-only", "receipt recovery requires offline Host bootstrap"));
+    }
+    if (deps.store.stream_ref() != events::StreamRef{events::StreamKind::Session, id.bytes()}) {
+        return unexpected(err("session:stream-mismatch", "log stream does not match the session"));
+    }
+    if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
+        (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
+         deps.shared_owner_open->load(std::memory_order_acquire))) {
+        return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
+    }
+    if (deps.durable_message_receipts) {
+        const auto durable = deps.store.durable_seq();
+        if (!deps.store.sync_is_durable() || !durable || deps.store.committed_seq() != durable ||
+            deps.store.head_seq() != *durable + 1) {
+            return unexpected(err("session:receipt-unconfirmed", "recovered prefix is not durably confirmed"));
+        }
+    }
 
     // 快照（05 §5）：目录未启用/无快照 → nullopt → 全量重放
     Result<std::optional<SnapshotData>> snap = std::optional<SnapshotData>{};
@@ -122,7 +174,7 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
         if (!snap) return unexpected(snap.error());
     }
 
-    auto rec = session::recover(deps.store, snap.value());
+    auto rec = session::recover(deps.store, snap.value(), deps.durable_message_receipts);
     if (!rec) return unexpected(rec.error());
 
     // 灌事实侧投影（canon/成员由调用方按身份域先行装配）
@@ -142,10 +194,26 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     const bool canon_switched = rec->canon.has_value();
     if (canon_switched) s2->canon = *rec->canon;
 
+    if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
+        (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
+         deps.shared_owner_open->load(std::memory_order_acquire))) {
+        return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
+    }
     SessionRuntime rt;
     rt.id_ = id;
+    rt.shared_owner_open_ = deps.shared_owner_open;
     rt.registry_ = &deps.registry;
     rt.store_ = &deps.store;
+    rt.durable_message_receipts_ = deps.durable_message_receipts;
+    rt.receipt_retryable_drop_ = deps.receipt_retryable_drop;
+    if (rt.durable_message_receipts_) {
+        rt.on_receipt_ready_ = deps.on_receipt_ready;
+        rt.receipt_timing_ = deps.receipt_timing;
+        if (rt.on_receipt_ready_) {
+            rt.writer_credit_waiter_ = deps.writer_credit_waiter;
+            rt.on_writer_parked_ = deps.on_writer_parked;
+        }
+    }
     rt.wheel_ = &deps.wheel;
     rt.tick_period_ms_ = deps.tick_period_ms;
     rt.snap_dir_ = deps.snapshot_dir;
@@ -167,6 +235,9 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
     rt.ticks_ = rec->ticks;
     rt.perceived_seq_ = rec->head_seq - 1;   // 锚内消息已在窗口中，后续增量才属新到
     for (const auto& cid : rec->command_ids) rt.remember(cid);
+    for (const auto& receipt : rec->message_receipts) {
+        rt.receipt_claims_.emplace(receipt.id, receipt);
+    }
 
     // 配置即内容（08 §1）：补丁依序回放 → 生效配置还原（确定性叙事完整）
     rt.session_values_ = config::Values{};
@@ -244,6 +315,13 @@ Result<SessionRuntime> SessionRuntime::recover(const domain::SessionId id, const
         // 恢复动作等于改了流尾：head_seq 由 emit_fact 推进，已与 store 对齐
     }
 
+    if (bootstrap_receipts != nullptr) {
+        if (!rt.confirms_durability(rt.committed_seq_) ||
+            rt.store_->head_seq() != rt.committed_seq_ + 1) {
+            return unexpected(err("session:receipt-unconfirmed", "bootstrap tail is not durably confirmed"));
+        }
+        *bootstrap_receipts = std::move(rec->message_receipts);
+    }
     if (!rt.paused_) rt.wheel_->insert(SessionRuntime::key(id), now_ms + rt.tick_period_ms_);
     return rt;
 }
@@ -254,12 +332,23 @@ Result<void> SessionRuntime::reproject_from_log() {
     // 快照不参与：回滚后的真相只能在日志里（快照可能停在压缩之后）。
     auto rec = session::recover(*store_, std::nullopt);
     if (!rec) return unexpected(rec.error());
-    if (auto* s = registry_->session(id_); s != nullptr) {
-        s->messages = std::move(rec->messages);
-    }
-    OLY_LOG_DEBUG(session, "session reproject after rollback msgs={} sid={}",
-                  registry_->session(id_)->messages.size(), id_.str());
+    auto* s = registry_->session(id_);
+    if (s == nullptr) return unexpected(err("session:not-found", "session missing in registry"));
+    s->messages = std::move(rec->messages);
+    OLY_LOG_DEBUG(session, "session reproject after rollback msgs={} sid={}", s->messages.size(),
+                  id_.str());
     return {};
+}
+
+void SessionRuntime::reproject_if_settled() {
+    // 跨压缩回滚须重放才能取回被凝练的原文。后续批仍未落盘时，不能用重放覆盖它的投影。
+    if (!reproject_pending_ || in_flight_ != nullptr || !pending_facts_.empty()) return;
+    reproject_pending_ = false;
+    if (auto r = reproject_from_log(); !r) {
+        checkpoint_tainted_ = true;
+        OLY_LOG_ERROR(session, "session reproject_fail sid={} code={} what={}", id_.str(),
+                      r.error().code, r.error().message);
+    }
 }
 
 void SessionRuntime::remember(const CommandId id) {
@@ -275,28 +364,51 @@ void SessionRuntime::remember(const CommandId id) {
 }
 
 SessionRuntime::Enqueue SessionRuntime::enqueue(Command cmd) {
-    // 迁移窗口：已交出状态，再受理就是双写（源与目标同时写同一条流）。
-    // 与 Duplicate 区分开——调用方应转投新落点，而不是当作重复命令静默丢弃。
-    if (migrated_) return Enqueue::Migrated;
-    if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
-    remember(cmd.id);
-    return queue_.push(exec::LaneQueue<Command>::Lane::Interactive, std::move(cmd)) ==
-                   exec::LaneQueue<Command>::Push::Ok
-               ? Enqueue::Ok
-               : Enqueue::InteractiveFull;
+    return enqueue_impl(std::move(cmd), exec::LaneQueue<Command>::Lane::Interactive);
 }
 
 SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
+    return enqueue_impl(std::move(cmd), exec::LaneQueue<Command>::Lane::Background);
+}
+
+SessionRuntime::Enqueue SessionRuntime::enqueue_impl(Command cmd,
+                                                      const exec::LaneQueue<Command>::Lane lane) {
     if (migrated_) return Enqueue::Migrated;
-    if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
-    remember(cmd.id);
-    if (queue_.push(exec::LaneQueue<Command>::Lane::Background, std::move(cmd)) ==
-        exec::LaneQueue<Command>::Push::BackgroundDropped) {
+    if (shared_owner_closed()) return Enqueue::WriterFailed;
+    const bool tracked = durable_message_receipts_ && !cmd.receipt_digest.is_nil();
+    if (durable_message_receipts_) {
+        if (const auto it = receipt_claims_.find(cmd.id); it != receipt_claims_.end()) {
+            const auto& receipt = it->second;
+            return tracked && cmd.action == CmdAction::SendMessage && cmd.actor == receipt.actor &&
+                           cmd.receipt_digest == receipt.digest
+                       ? Enqueue::Duplicate : Enqueue::ReceiptConflict;
+        }
+        if (receipt_write_error_) return Enqueue::WriterFailed;
+        if (tracked && (cmd.action != CmdAction::SendMessage || cmd.id.is_nil() || cmd.actor.is_nil())) {
+            return Enqueue::ReceiptInvalid;
+        }
+        if (tracked && receipt_claims_.size() >= kDurableReceiptsPerSession) {
+            return Enqueue::ReceiptCapacity;
+        }
+    }
+    if (!tracked) {
+        if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
+        remember(cmd.id);   // Legacy keeps its existing remember-on-attempt policy.
+    }
+    const MessageReceipt claim{cmd.id, cmd.actor, cmd.receipt_digest, 0};
+    using Queue = exec::LaneQueue<Command>;
+    const auto pushed = queue_.push(lane, std::move(cmd));
+    if (pushed == Queue::Push::Ok) {
+        // Reserve only accepted work. A dropped delivery can immediately be retried with this id.
+        if (tracked) receipt_claims_.emplace(claim.id, claim);
+        return Enqueue::Ok;
+    }
+    if (pushed == Queue::Push::BackgroundDropped) {
         OLY_LOG_WARN_RATE(42, 4, session, "session bgdrop sid={} total={}", id_.str(),
                           queue_.dropped_background());
-        return Enqueue::Duplicate;   // 背景道丢弃已计入 dropped_
+        return tracked ? Enqueue::InteractiveFull : Enqueue::Duplicate;
     }
-    return Enqueue::Ok;
+    return Enqueue::InteractiveFull;
 }
 
 void SessionRuntime::mount_driver(const domain::PrincipalId persona,
@@ -453,7 +565,8 @@ void SessionRuntime::maybe_reflect() {
 
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     // 迁移窗口：不再驱动——自治拍若继续产出命令，会落在这条已交出的流上。
-    if (migrated_) return 0;
+    if (migrated_ || receipt_write_error_ || shared_owner_closed()) return 0;
+    ++active_turns_;
     std::size_t produced = 0;
     now_ms_ = now_ms;   // 工具强制点位点（拍域；同步 drain 形态下 0 = 无退避窗）
     maybe_reflect();   // 新完整窗口 → 增量入册（非阻塞投递，不占 loop 做 publish）
@@ -518,6 +631,7 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
         }
         // 自续拍：下一拍登记（暂停 = 摘除不登记，导演 11 §2；resume/step 回填）
         if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
+    --active_turns_;
     return produced;
 }
 
@@ -630,6 +744,9 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
 }
 
 boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t now_ms) {
+    if (migrated_ || receipt_write_error_ || shared_owner_closed()) co_return 0;
+    // 拍在挂起前就可能改动 ticks / scoring。仅在正常结束时减计数；中断或异常后不拍快照。
+    ++active_turns_;
     std::size_t produced = 0;
     now_ms_ = now_ms;   // 工具强制点位点：与同步 on_tick 同构（漏掉会让强制点恒为 0）
     // 生产走的是这条异步路径。以下两拍必须与同步 on_tick 逐字同构，否则
@@ -647,13 +764,20 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
     ctx.stream_key = key(id_);
     ctx.registry = registry_;
     ctx.session = s;
+    std::vector<domain::Msg> turn_messages;
     {
         const auto& msgs = s->messages;
         const auto w = std::min<std::size_t>(kPerceiveWindow, msgs.size());
-        ctx.window = std::span(msgs).last(w);
         std::size_t begin = msgs.size();
         while (begin > 0 && msgs[begin - 1].seq > perceived_seq_) --begin;
-        ctx.new_messages = std::span(msgs).subspan(begin);
+        if (!drivers_.empty()) {
+            // 用户命令可在模型等待期间改写消息向量。两个视图共用本拍持有的副本。
+            const auto first = std::min(begin, msgs.size() - w);
+            const auto tail = std::span(msgs).subspan(first);
+            turn_messages.assign(tail.begin(), tail.end());
+            ctx.window = std::span(turn_messages).last(w);
+            ctx.new_messages = std::span(turn_messages).subspan(begin - first);
+        }
         // 同同步路径：游标 = 本拍看到的最后一条消息 seq（不是 head_seq，见上）
         perceived_seq_ = msgs.empty() ? 0 : msgs.back().seq;
     }
@@ -663,6 +787,7 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
     // P08：模型可见即已记录——驱动在提交给网关之前把提示板落成 shadow 事实
     // （注入点在本拍批内、先于 decision.recorded，故崩溃后仍可回答"模型看到了什么"）
     ctx.record_shadow = [this, &tick_cmd](std::string type, std::vector<std::byte> payload) {
+        if (shared_owner_closed()) return;
         emit_fact(events::EventKind::Fact, tick_cmd, std::move(type), std::move(payload));
     };
     for (auto& [persona, driver] : drivers_) {
@@ -679,11 +804,18 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
         view.paused = paused_;
         if (!begin_step(persona, tick_cmd, view)) continue;
         auto oc = co_await driver->async_tick(ctx);   // 网关 co_await（会话 loop 不阻塞）
+        if (receipt_write_error_ || shared_owner_closed()) {
+            // A partial turn must not become a shutdown snapshot even after it unwinds.
+            if (shared_owner_closed()) checkpoint_tainted_ = true;
+            --active_turns_;
+            co_return produced;
+        }
         end_step(persona, tick_cmd, view, oc);
         if (oc.speak) ++produced;
         apply_outcome(persona, oc, tick_cmd);
     }
     if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
+    --active_turns_;
     co_return produced;
 }
 
@@ -865,6 +997,7 @@ std::size_t SessionRuntime::advance_clock(const uint64_t now_ms) {
 
 void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd, std::string type,
                                std::vector<std::byte> payload) {
+    if (receipt_write_error_) return;
     events::EventEnvelope e;
     e.stream.kind = events::StreamKind::Session;
     e.stream.id = id_.bytes();
@@ -874,6 +1007,10 @@ void SessionRuntime::emit_fact(const events::EventKind kind, const Command& cmd,
                          static_cast<const void*>(reg_sess), reg_sess->messages.size(), ticks_);
     }
     e.seq = reg_sess->head_seq++;
+    if (durable_message_receipts_ && !cmd.receipt_digest.is_nil() &&
+        (type == "message.appended" || type == "cmd.denied")) {
+        receipt_claims_.at(cmd.id).seq = e.seq;
+    }
     e.tick = cmd.tick;
     e.kind = kind;
     e.command = cmd.id;
@@ -951,7 +1088,12 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
     });
 
     if (!pipe.run(ctx)) {
-        if (!ctx.fatal_code.empty()) return unexpected(err(ctx.fatal_code, ctx.fatal_message));
+        if (!ctx.fatal_code.empty()) {
+            checkpoint_tainted_ = true;
+            auto error = err(ctx.fatal_code, ctx.fatal_message);
+            if (durable_message_receipts_) receipt_write_error_ = error;
+            return unexpected(std::move(error));
+        }
         // 拒绝亦为事实（04 §5：denial 可审计；归因取自首个失败阶段）
         codec::Encoder p;
         p.text(ctx.denial_reason);
@@ -1048,6 +1190,10 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             codec::Encoder p;
             p.ulid(cmd.actor.bytes());
             p.text(cmd.text);
+            if (durable_message_receipts_ && !cmd.receipt_digest.is_nil()) {
+                p.u8(kMessageReceiptVersion);
+                p.content(cmd.receipt_digest.bytes);
+            }
             emit_fact(events::EventKind::Fact, cmd, "message.appended", std::move(p).take());
             ++produced;
             if (s != nullptr) {
@@ -1628,12 +1774,14 @@ Result<uint64_t> SessionRuntime::drain_async(const std::size_t max_items) {
 Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const bool block) {
     // 迁移窗口：状态已交出，本实例只待回收——执行排队命令会让它们在新落点之外
     // 被消费一次（重复）。
-    if (migrated_) return uint64_t{0};
+    if (migrated_ || shared_owner_closed()) return uint64_t{0};
     run_ready_completions();
+    if (receipt_write_error_) return unexpected(*receipt_write_error_);
+    if (durable_message_receipts_ && in_flight_ != nullptr) return uint64_t{0};
 
     // B8 静默重试（rollback 等待在途清零）：优先于新命令
     uint64_t facts = 0;
-    std::size_t budget = max_items;
+    std::size_t budget = receipt_writer_backpressured_ ? 0 : max_items;
     while (retry_cmd_.has_value() && budget > 0) {
         const auto cmd = std::move(*retry_cmd_);
         retry_cmd_.reset();
@@ -1655,43 +1803,55 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
 
     // 提交（E3.1 writer 车道）：有在途批（异步形态）→ 本批留待下一拍（协作背压：
     // writer 慢 = 命令受理变慢 = 上游 429，内存有界）
-    if (!pending_facts_.empty() && in_flight_ == nullptr) {
+    if (!pending_facts_.empty() && in_flight_ == nullptr && !shared_owner_closed()) {
         auto slot = std::make_shared<exec::BatchSlot>();
         slot->payload = std::make_shared<std::vector<events::EventEnvelope>>(
             std::move(pending_facts_));
         pending_facts_.clear();
         slot->last_seq = slot->payload->back().seq;
         if (post_to_loop_ != nullptr) {
-            // 异步形态：完成回调回本 loop 才 on_commit（先持久后可见，05 §3）。
-            // this 捕获安全：运行时装配迁移完成后地址不再变动（首 drain 前）。
-            // weak 捕获 slot：notify 存于 slot 自身，强捕获会成自持有环（E3.1）。
+            // writer 仍可能持有 slot；slot 存活不代表迁移源还在。只在本 loop 检查运行时令牌。
+            auto life = async_lifetime();
             std::weak_ptr<exec::BatchSlot> weak = slot;
-            slot->notify = [this, weak, post = post_to_loop_] {
-                post([this, weak] {
-                    if (auto s = weak.lock()) complete_batch(s);
+            slot->notify = [this, life, weak, post = post_to_loop_] {
+                post([this, life, weak] {
+                    if (life.expired()) return;
+                    if (auto s = weak.lock()) complete_batch(std::move(s));
                 });
             };
         }
-        exec::WriteBatch b{store_, tier_of(*slot->payload),
+        const auto tier = durable_message_receipts_ ? exec::WriteTier::Durable : tier_of(*slot->payload);
+        exec::WriteBatch b{store_->write_target(), tier,
                            static_cast<uint64_t>(std::chrono::duration_cast<
                                std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count()),
-                           slot};
+                           slot, writer_credit_waiter_};
         auto* lane = writer_ != nullptr ? writer_ : &exec::default_writer_lane();
+        if (receipt_timing_) slot->submitted_at_us = exec::writer_steady_us();
         if (!lane->try_submit(std::move(b))) {
-            pending_facts_ = std::move(*slot->payload);   // 车道满：保留本批，下拍重试
+            pending_facts_ = std::move(*slot->payload);   // 车道满：保留本批，等待 credit 或下一拍
+            // Even if the writer released credit during try_submit, its posted handler
+            // cannot run on this loop until we have parked the session here.
+            set_receipt_writer_backpressured(durable_message_receipts_);
             return facts;
         }
         in_flight_ = std::move(slot);
+        set_receipt_writer_backpressured(false);
         OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={} async={}",
                       id_.str(), items.size(), facts, !block);
         if (block) {   // 阻塞形态（测试直连）：等待 writer 落盘 + 本线程收束完成
-            auto& s = *in_flight_;
-            std::unique_lock lk(s.mu);
-            s.cv.wait(lk, [&s] { return s.done.load(std::memory_order_acquire); });
-            complete_batch(in_flight_);
-        }        return facts;
+            auto slot_to_wait = in_flight_;
+            {
+                std::unique_lock lk(slot_to_wait->mu);
+                slot_to_wait->cv.wait(lk, [&] {
+                    return slot_to_wait->done.load(std::memory_order_acquire);
+                });
+            }
+            complete_batch(std::move(slot_to_wait));
+            if (receipt_write_error_) return unexpected(*receipt_write_error_);
+        }
+        return facts;
     }
     OLY_LOG_DEBUG(session, "session drain sid={} items={} facts={}", id_.str(),
                   items.size(), facts);
@@ -1699,6 +1859,9 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
 }
 
 Result<MigratableState> SessionRuntime::export_migratable() const {
+    if (durable_message_receipts_) {
+        return unexpected(err("session:receipt-offline-only", "migration is disabled for receipt streams"));
+    }
     // 在途批不可搬：完成回调绑定在源 loop，搬过去要么重复落盘、要么没人收束。
     if (in_flight_ != nullptr) {
         return unexpected(err("session:migrate-in-flight",
@@ -1734,6 +1897,9 @@ Result<MigratableState> SessionRuntime::export_migratable() const {
 }
 
 Result<void> SessionRuntime::import_migratable(MigratableState state) {
+    if (durable_message_receipts_) {
+        return unexpected(err("session:receipt-offline-only", "migration is disabled for receipt streams"));
+    }
     // ── 阶段一：全量校验（只读；任一项不过都不动目标）────────────────
     if (in_flight_ != nullptr) {
         return unexpected(err("session:migrate-target-busy", "target has an in-flight batch"));
@@ -1814,7 +1980,10 @@ Result<void> SessionRuntime::commit_pending_now() {
     pending_facts_.clear();
     // 直接走 store（不经 writer 车道）：调用点都在迁移窗口内、且已确认无在途批，
     // 单写者不被打破；返回前必须已落盘，否则"交出状态"没有对应的审计事实。
-    if (auto r = store_->append(batch); !r) return unexpected(r.error());
+    if (auto r = store_->append(batch); !r) {
+        checkpoint_tainted_ = true;
+        return unexpected(r.error());
+    }
     committed_seq_ = store_->committed_seq().value_or(committed_seq_);
     return {};
 }
@@ -1823,6 +1992,9 @@ Result<MigrationPlan> SessionRuntime::begin_migration(const std::uint32_t target
                                                      const domain::PrincipalId actor) {
     if (migrated_) {
         return unexpected(err("session:migrate-twice", "session already handed over"));
+    }
+    if (active_turns_ != 0) {
+        return unexpected(err("session:migrate-busy", "session has an unfinished turn"));
     }
     auto st = export_migratable();
     if (!st) return unexpected(st.error());
@@ -1849,6 +2021,7 @@ Result<MigrationPlan> SessionRuntime::begin_migration(const std::uint32_t target
     // 自检：emit 分配的 seq 必须等于交接单里承诺的 cutoff（同一条流、单写者，
     // 不一致 = 有别的写入者插进来，迁移窗口已被破坏，必须停而不是继续）。
     if (pending_facts_.empty() || pending_facts_.back().seq != plan.cutoff_seq) {
+        checkpoint_tainted_ = true;
         pending_facts_.clear();
         return unexpected(err("session:migrate-seq-drift",
                               "out fact seq does not match the promised cutoff"));
@@ -1903,13 +2076,44 @@ Result<void> SessionRuntime::finish_migration(MigratableState state, const std::
     return {};
 }
 
-void SessionRuntime::complete_batch(const std::shared_ptr<exec::BatchSlot>& slot) {
-    if (!slot->done) return;   // 异态防御（完成只由 writer 置位）
-    // 幂等：回投回调与 quiesce 收束可能竞逐同一 slot；只收束一次（不重复外送 on_commit）。
+bool SessionRuntime::confirms_durability(const uint64_t seq) const noexcept {
+    const auto durable = store_->durable_seq();
+    return store_->sync_is_durable() && durable && *durable >= seq;
+}
+
+void SessionRuntime::release_confirmed_denials(const std::vector<events::EventEnvelope>& facts) {
+    if (!durable_message_receipts_) return;
+    for (const auto& e : facts) {
+        if (e.kind != events::EventKind::Denied || e.type != "cmd.denied") continue;
+        const auto it = receipt_claims_.find(e.command);
+        if (it == receipt_claims_.end() || it->second.seq != e.seq || it->second.actor != e.actor) continue;
+        const auto receipt = it->second;
+        receipt_claims_.erase(it);
+        if (receipt_retryable_drop_) {
+            try {
+                receipt_retryable_drop_(id_, receipt.id, receipt.actor, receipt.digest);
+            } catch (...) {
+                OLY_LOG_ERROR(session, "session receipt_drop_sink_threw sid={} seq={}", id_.str(), e.seq);
+            }
+        }
+    }
+}
+
+void SessionRuntime::complete_batch(std::shared_ptr<exec::BatchSlot> slot) {
+    if (slot == nullptr || slot != in_flight_ || !slot->done.load(std::memory_order_acquire)) return;
+    // 回投回调与 quiesce 都可能收束同一 slot；只执行一次（不重复外送 on_commit）。
     if (slot->claimed.exchange(true)) return;
-    if (!slot->ok) {
-        OLY_LOG_ERROR(session, "session write_fail sid={} code=logdb:io what={}", id_.str(),
-                      slot->error);
+    const bool confirmed = slot->ok &&
+        (!durable_message_receipts_ || (slot->payload != nullptr && !slot->payload->empty() &&
+          slot->last_seq == slot->payload->back().seq && confirms_durability(slot->last_seq)));
+    if (!confirmed) {
+        checkpoint_tainted_ = true;
+        const auto detail = slot->ok ? "writer acknowledgement did not reach the durable cursor"
+                                     : slot->error;
+        if (durable_message_receipts_) {
+            receipt_write_error_ = err(slot->ok ? "session:receipt-unconfirmed" : "logdb:io", detail);
+        }
+        OLY_LOG_ERROR(session, "session write_fail sid={} code=logdb:io what={}", id_.str(), detail);
     } else {
         committed_seq_ = std::max(committed_seq_, slot->last_seq);   // 镜像游标（时序后移）
         if (on_commit_ && slot->payload != nullptr) {
@@ -1920,32 +2124,41 @@ void SessionRuntime::complete_batch(const std::shared_ptr<exec::BatchSlot>& slot
                               slot->payload->front().seq, slot->payload->back().seq);
             }
         }
-    }
-    // 先取 ok 再释放：slot 是对 in_flight_ 的引用，reset 后即空指针（不可再解引用）
-    const bool batch_ok = slot->ok;
-    in_flight_.reset();
-    // P05：回滚跨过压缩 → 本批（含 session.rolled_back）已落盘，此时按日志重建投影：
-    // 就地裁剪无法把被凝练的原文还给视图，重放才能（effective_view 一致性）。
-    if (reproject_pending_ && batch_ok) {
-        reproject_pending_ = false;
-        if (auto r = reproject_from_log(); !r) {
-            OLY_LOG_ERROR(session, "session reproject_fail sid={} code={} what={}", id_.str(),
-                          r.error().code, r.error().message);
+        if (receipt_timing_ && slot->submitted_at_us != 0 && slot->started_at_us != 0 &&
+            slot->finished_at_us != 0) {
+            OLY_LOG_INFO(session, "receipt_batch queue_us={} write_sync_us={} publish_us={} events={}",
+                         slot->started_at_us - slot->submitted_at_us,
+                         slot->finished_at_us - slot->started_at_us,
+                         exec::writer_steady_us() - slot->finished_at_us, slot->payload->size());
         }
+        if (slot->payload != nullptr) release_confirmed_denials(*slot->payload);
     }
+    in_flight_.reset();
+    if (confirmed && !receipt_write_error_) {
+        reproject_if_settled();
+        if (on_receipt_ready_ && receipt_ready_to_drain()) on_receipt_ready_();
+    }
+}
+
+bool SessionRuntime::receipt_ready_to_drain() const noexcept {
+    // A rejected writer submission waits for lane credit or the beat, not another ready turn.
+    return !migrated_ && !receipt_write_error_ && !receipt_writer_backpressured_ &&
+           !shared_owner_closed() && in_flight_ == nullptr &&
+           (pending() > 0 || !pending_facts_.empty() || retry_cmd_);
+}
+
+void SessionRuntime::set_receipt_writer_backpressured(const bool backpressured) {
+    if (!backpressured && !receipt_writer_backpressured_) return;
+    receipt_writer_backpressured_ = backpressured;
+    if (on_writer_parked_) on_writer_parked_(backpressured);
 }
 
 void SessionRuntime::run_ready_completions() {
-    if (in_flight_ == nullptr) return;
-    auto& s = *in_flight_;
-    {
-        const std::lock_guard lk(s.mu);
-        if (!s.done) return;
-    }
-    complete_batch(in_flight_);
+    if (in_flight_ != nullptr) complete_batch(in_flight_);
 }
 
 void SessionRuntime::rebind_envelope(config::Envelope env) {
+    if (shared_owner_closed()) return;
     envelope_ = env;
     // 收窄边界时已生效的值可能越界：clamp 立即把它们拉回承诺范围内。
     // 注意这不撤销历史 config.set——那时它合法，只是现在的边界更严；语义是
@@ -1954,7 +2167,26 @@ void SessionRuntime::rebind_envelope(config::Envelope env) {
     effective_ = config::finalize(session_values_, envelope_);
 }
 
+void SessionRuntime::freeze_shared_owner() noexcept {
+    shared_frozen_ = true;
+    if (active_turns_ != 0) checkpoint_tainted_ = true;
+}
+
+bool SessionRuntime::settle_shared_slot() {
+    if (!shared_frozen_) return false;
+    run_ready_completions();   // claim only; frozen completion cannot schedule another ready turn
+    return in_flight_ == nullptr;
+}
+
 Result<void> SessionRuntime::quiesce() {
+    return quiesce_impl(false);
+}
+
+Result<void> SessionRuntime::quiesce_impl(const bool shared_exclusive) {
+    if (shared_owner_open_ != nullptr &&
+        (!shared_exclusive || !shared_frozen_ || !shared_owner_closed() || in_flight_ != nullptr)) {
+        return unexpected(err("session:journal-state", "shared settlement requires Host drain and owner barriers"));
+    }
     // 停机收尾（pool.stop 之前、本 loop 线程）：writer 车道仍在运行，可安全同步等待。
     // ① 在途批：等 writer 落盘完成并收束（回投回调本线程执行，claimed 保证不重外送）。
     if (in_flight_ != nullptr) {
@@ -1964,10 +2196,20 @@ Result<void> SessionRuntime::quiesce() {
         lk.unlock();
         complete_batch(in_flight_);
     }
+    if (receipt_write_error_) return unexpected(*receipt_write_error_);
     // ② 滞留事实（车道满被拒后保留的本批，或 rollback 重试残留）：直写收口。
     //    此时无在途批，store 独占，append = write_batch + sync 一次完成。
     if (!pending_facts_.empty()) {
-        if (const auto r = store_->append(pending_facts_); !r) return r;
+        if (const auto r = store_->append(pending_facts_); !r) {
+            checkpoint_tainted_ = true;
+            if (durable_message_receipts_) receipt_write_error_ = r.error();
+            return r;
+        }
+        if (durable_message_receipts_ && !confirms_durability(pending_facts_.back().seq)) {
+            checkpoint_tainted_ = true;
+            receipt_write_error_ = err("session:receipt-unconfirmed", "shutdown batch was not durably confirmed");
+            return unexpected(*receipt_write_error_);
+        }
         committed_seq_ = std::max(committed_seq_, pending_facts_.back().seq);
         if (on_commit_) {
             try {
@@ -1977,9 +2219,12 @@ Result<void> SessionRuntime::quiesce() {
                               id_.str(), pending_facts_.size());
             }
         }
+        release_confirmed_denials(pending_facts_);
         OLY_LOG_DEBUG(session, "session quiesce sid={} flushed={}", id_.str(),
                       pending_facts_.size());
+        // 跨压缩回滚若尚未重投影，保留标记，停机快照会跳过；此处不新增全链重放。
         pending_facts_.clear();
+        set_receipt_writer_backpressured(false);
     }
     return {};
 }
@@ -2012,18 +2257,32 @@ SessionRuntime::ShadowRead SessionRuntime::read_window(const uint64_t from_seq,
     return out;
 }
 
-SnapshotData SessionRuntime::capture_snapshot() const {
-    SnapshotData s;
-    s.seq = committed_seq();
-    s.ticks = ticks_;
-    if (const auto* sess = registry_->session(id_); sess != nullptr) {
-        s.messages = sess->messages;
-        // P31：在场模式随快照走（锚之前的迁移不会被重放）；排序保证字节稳定
-        s.presence.reserve(sess->presence.size());
-        for (const auto& [k, pr] : sess->presence) s.presence.emplace_back(k, pr);
-        std::sort(s.presence.begin(), s.presence.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
+Result<SnapshotData> SessionRuntime::capture_snapshot() const {
+    if (snap_dir_.empty()) return unexpected(err("session:snapshot-off", "snapshot dir not set"));
+    if (checkpoint_tainted_) {
+        return unexpected(err("session:snapshot-tainted", "checkpoint requires recovery"));
     }
+    if (in_flight_ != nullptr || !pending_facts_.empty() || active_turns_ != 0 ||
+        compact_open_ != 0 || reproject_pending_ || migrated_) {
+        return unexpected(err("session:snapshot-busy", "session projection is not settled"));
+    }
+    const auto* sess = registry_->session(id_);
+    const auto durable = store_->durable_seq();
+    // 仅刷新页缓存也会推进 sync 游标；实际 fsync 锚点须同时对齐 loop 确认位点和已应用投影。
+    if (!store_->sync_is_durable() || !durable || *durable != committed_seq_ ||
+        store_->committed_seq() != durable || sess == nullptr || sess->head_seq != *durable + 1) {
+        return unexpected(err("session:snapshot-unconfirmed", "no matching durable projection"));
+    }
+
+    SnapshotData s;
+    s.seq = *durable;
+    s.ticks = ticks_;
+    s.messages = sess->messages;
+    // P31：在场模式随快照走（锚之前的迁移不会被重放）；排序保证字节稳定
+    s.presence.reserve(sess->presence.size());
+    for (const auto& [k, pr] : sess->presence) s.presence.emplace_back(k, pr);
+    std::sort(s.presence.begin(), s.presence.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
     // P2：驱动态随快照物化。不写这一段，恢复后角色就是"满血"——成本项与提示板
     // state 槽一起变，产出的 prompt 与停机前不同（docs/04-engineering.md）。
     s.scoring.reserve(drivers_.size());
@@ -2039,8 +2298,9 @@ SnapshotData SessionRuntime::capture_snapshot() const {
 }
 
 Result<ContentId> SessionRuntime::snapshot_now() const {
-    if (snap_dir_.empty()) return unexpected(err("session:snapshot-off", "snapshot dir not set"));
-    return write_snapshot(snap_dir_, capture_snapshot());
+    auto data = capture_snapshot();
+    if (!data) return unexpected(data.error());
+    return write_snapshot(snap_dir_, *data);
 }
 
 const AutonomyDriver* SessionRuntime::autonomy_driver_of(

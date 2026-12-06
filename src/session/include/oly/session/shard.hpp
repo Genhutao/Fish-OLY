@@ -12,6 +12,7 @@
 #include "oly/exec/session_router.hpp"
 #include "oly/exec/tick_wheel.hpp"
 #include "oly/logdb/store.hpp"
+#include "oly/session/replay.hpp"
 #include "oly/session/session_runtime.hpp"
 #include "oly/session/snapshot_writer.hpp"
 
@@ -22,9 +23,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace oly::tier {
@@ -36,6 +40,11 @@ class ReplicaService;
 }   // namespace oly::replica
 
 namespace oly::session {
+
+// Confirmed startup state only: the exclusive next sequence and its reader travel together.
+using ReceiptBootstrapHook = std::function<void(domain::SessionId, uint64_t,
+                                                const std::vector<MessageReceipt>&,
+                                                std::shared_ptr<const logdb::StreamReader>)>;
 
 // 有界拍延迟环形（B11/E1.3）：容量固定，满则滚动覆盖——拍耗时观测数据源。
 // percentile 取样排容量副本（≤1024 元素，低频调用）；观测面另有 DEBUG 周期汇报。
@@ -111,6 +120,13 @@ public:
         // 跨节点交接：目标侧按身份表重建策略对象（见 Host::Deps 同名注释）。
         std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver;
         std::function<PreStepHook()> rebuild_pre_step;
+        bool durable_message_receipts = false;
+        ReceiptBootstrapHook receipt_bootstrap;
+        std::function<void(domain::SessionId, CommandId, domain::PrincipalId, ContentId)> receipt_retryable_drop;
+        bool receipt_ready_dispatch = false;
+        bool receipt_timing = false;
+        std::size_t writer_credit_owner = 0;   // Host assigns each shard a distinct slot.
+        std::shared_ptr<logdb::JournalDomain> shared_session_journal{};
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -177,16 +193,51 @@ public:
     uint64_t due_seen() const noexcept { return due_seen_.load(std::memory_order_relaxed); }
 
 private:
+    friend class Host;
+    Result<std::shared_ptr<logdb::StreamLog>> open_store(domain::SessionId id);
+    Result<SessionRuntime*> create_session_impl(domain::SessionId id, uint64_t now_ms,
+                                                std::shared_ptr<logdb::StreamLog> store = {});
+    Result<SessionRuntime*> recover_session_impl(domain::SessionId id, uint64_t now_ms,
+                                                 bool offline_bootstrap,
+                                                 std::shared_ptr<logdb::StreamLog> store = {});
+    Result<SessionRuntime*> open_session(domain::SessionId id, uint64_t now_ms);
+    bool shared_owner_closed() const noexcept {
+        return shared_session_journal_ && !shared_owner_open_.load(std::memory_order_acquire);
+    }
+    void close_shared_owner();
+    bool freeze_shared_owner();
+    bool settle_shared_slots();
+    bool quiesce_impl(const std::function<bool()>& shared_exclusive = {});
+    void publish_receipt_bootstrap(domain::SessionId id, std::shared_ptr<logdb::StreamLog> store,
+                                   const std::vector<MessageReceipt>& receipts);
+
     struct Delivery {
         domain::SessionId sid;
         Command cmd;
         bool background = false;
+        uint64_t arrived_at_us = 0;
     };
     using Channel = boost::asio::experimental::channel<void(boost::system::error_code, Delivery)>;
 
     Shard(Deps deps, Channel&& ch);
 
-    void pump_inbox();
+    void pump_inbox(std::size_t limit, bool collect_ready);
+    void schedule_ready_locked();   // inbox_mu_ held, callable by producers or owner
+    void run_ready();
+    void note_ready(uint64_t key);  // owner only; enqueue a sid at most once
+    void on_receipt_batch_confirmed(uint64_t key);
+    void bind_receipt_dispatch(SessionRuntime::Deps& deps, uint64_t key);
+    void set_writer_parked(std::size_t lane, uint64_t key, bool parked);
+    void run_writer_credit(std::size_t lane, bool continuation = false);
+
+    // Owner only. Erase by key when the beat wins the retry, without leaving FIFO tombstones.
+    struct ParkedWriterLane {
+        std::list<uint64_t> fifo;
+        std::unordered_map<uint64_t, std::list<uint64_t>::iterator> keys;
+        bool continuation_posted = false;
+
+        void erase(uint64_t key);
+    };
 
     // R2 周期快照扫描：每 period 起一轮，逐拍按预算轮转（单拍成本与会话数无关）。
     // 只在 loop 线程调用（读投影 + 读 committed 位点）。
@@ -194,10 +245,10 @@ private:
 
     // 归档登记（创建/恢复时）：把该会话的只读读面交给归档服务。
     // 只在 loop 线程调用；tier_ == nullptr 时是 no-op（归档未装配）。
-    void attach_tier(domain::SessionId id, const std::shared_ptr<logdb::SegmentStore>& store);
+    void attach_tier(domain::SessionId id, const std::shared_ptr<logdb::StreamLog>& store);
 
     // 复制登记：把该会话的持久读面交给复制服务（空服务 = no-op）。
-    void attach_replica(domain::SessionId id, const std::shared_ptr<logdb::SegmentStore>& store);
+    void attach_replica(domain::SessionId id, const std::shared_ptr<logdb::StreamLog>& store);
 
     boost::asio::io_context& io_;
     exec::TickWheel wheel_;
@@ -205,10 +256,10 @@ private:
     IdentitySource identity_src_;   // 身份快照源（F3：透传至会话运行时，按需读取）
     uint64_t period_ms_ = 1000;
     std::filesystem::path store_root_, snapshot_root_;
-    // shared_ptr：归档服务登记同一实例的只读面（durable 游标 + read_range）。
-    // 用 shared_ptr 而不是裸引用：迁移摘除/会话析构可能发生在归档 pass 中途——
-    // 在途 mirror 持有一份所有权，读到的是"这一代"段存储，不会悬垂。
-    std::unordered_map<uint64_t, std::shared_ptr<logdb::SegmentStore>> stores_;
+    std::atomic<bool> shared_owner_open_{false};
+    std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
+    // 读面可跨线程持有流；摘除/析构后在途读取仍能安全读完同一代。
+    std::unordered_map<uint64_t, std::shared_ptr<logdb::StreamLog>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
     // 驻留读面（任意线程可查）：sessions_ 是 loop 独占容器，跨线程直接查就是
     // data race。COW 集合在创建/恢复/摘除时更新（写者恒为本 loop，单写者），
@@ -219,6 +270,13 @@ private:
     // （生产者 = REST/其他 loop 线程的 try_send，消费者 = 本 loop 的 pump_inbox）。
     // 并发改同一份内部队列 = UB（可能丢消息/损坏链表）。只锁"状态转移"，不跨 await。
     mutable std::mutex inbox_mu_;
+    // The producer and owner share the wake bit under inbox_mu_. Only the owner touches the sid queue.
+    bool ready_posted_ = false;
+    std::deque<uint64_t> ready_sessions_;
+    std::unordered_set<uint64_t> ready_keys_;
+    std::shared_ptr<const bool> callback_life_ = std::make_shared<const bool>(true);
+    std::shared_ptr<const exec::WriterCreditWaiter> writer_credit_waiter_;
+    std::unordered_map<std::size_t, ParkedWriterLane> parked_writer_lanes_;
     exec::WriterSink* deps_writer_ = nullptr;   // E3.1：透传至运行时（空 = 默认车道）
     config::Envelope envelope_{};               // 平台包络（08 §2）：透传至每个会话运行时
     memory::Store* memory_ = nullptr;           // 长期记忆册（透传至会话运行时）
@@ -243,6 +301,11 @@ private:
     replica::ReplicaService* replica_ = nullptr;   // 复制服务（空 = 不复制）
     std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver_;
     std::function<PreStepHook()> rebuild_pre_step_;
+    bool durable_message_receipts_ = false;
+    ReceiptBootstrapHook receipt_bootstrap_;
+    std::function<void(domain::SessionId,CommandId,domain::PrincipalId,ContentId)> receipt_retryable_drop_;
+    const bool receipt_ready_dispatch_;
+    const bool receipt_timing_;
 };
 
 // ── 宿主：N loop × N 分片 ─────────────────────────────────────────────
@@ -255,6 +318,10 @@ public:
           shards_(std::move(other.shards_)), writer_(other.writer_),
           router_(std::move(other.router_)),
           migrating_(std::move(other.migrating_)),
+          durable_message_receipts_(other.durable_message_receipts_),
+          shared_session_journal_(std::move(other.shared_session_journal_)),
+          shared_activation_attempted_(other.shared_activation_attempted_),
+          shared_journal_active_(other.shared_journal_active_),
           quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
     Host& operator=(Host&&) = delete;
     Host(const Host&) = delete;
@@ -285,6 +352,12 @@ public:
         // 返回 nullptr = 该 persona 无法重建 → 交接显式失败，绝不静默接受"活着但没人说话"。
         std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver;
         std::function<PreStepHook()> rebuild_pre_step;
+        bool durable_message_receipts = false;
+        ReceiptBootstrapHook receipt_bootstrap;
+        std::function<void(domain::SessionId, CommandId, domain::PrincipalId, ContentId)> receipt_retryable_drop;
+        bool receipt_ready_dispatch = false;
+        bool receipt_timing = false;
+        std::shared_ptr<logdb::JournalDomain> shared_session_journal{};
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
@@ -292,6 +365,10 @@ public:
     // 引导期（start 前）：注册表须已含会话领域态
     Result<SessionRuntime*> create_session(domain::SessionId id, uint64_t now_ms);
     Result<SessionRuntime*> recover_session(domain::SessionId id, uint64_t now_ms);
+    // Inspect the bound storage, then create only an actually empty stream.
+    Result<SessionRuntime*> open_session(domain::SessionId id, uint64_t now_ms);
+    // Control thread, after bootstrap and before starting the owner pool. Null is a no-op.
+    Result<void> activate_shared_journal();
     // D1：按会话 key 路由，把装配投递到归属 loop（异步、幂等）。
     bool schedule_create_session(domain::SessionId id);
 
@@ -381,6 +458,9 @@ private:
         if (!router_->loop_of(k).has_value()) (void)router_->bind(k, k % shards_.size());
     }
 
+    bool shared_bootstrap_allowed() const noexcept;
+    void quiesce_shared_journal();
+
     exec::LoopPool* pool_ = nullptr;
     uint64_t period_ms_ = 1000;
     std::vector<std::unique_ptr<Shard>> shards_;
@@ -391,6 +471,10 @@ private:
     // 迁移窗口集合（多写者：源 loop 置位、目标 loop 清除）。同样 shared_ptr——
     // 迁移链要在 Host 已销毁的情况下仍能正确清除自己置的位。
     std::shared_ptr<exec::RcuKeySet> migrating_;
+    bool durable_message_receipts_ = false;
+    std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
+    bool shared_activation_attempted_ = false;  // control thread; never retry this generation
+    bool shared_journal_active_ = false;        // control thread; owns the live-to-sealed transition
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
 };
 

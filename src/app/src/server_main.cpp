@@ -177,6 +177,37 @@ int main(const int argc, char** argv) {
     cfg.port = port;
     cfg.store_root = root_dir / "seg";
     cfg.snapshot_root = root_dir / "snap";
+    if (const char* durable = std::getenv("OLY_DURABLE_MESSAGE_RECEIPTS")) {
+        cfg.durable_message_receipts = std::string_view{durable} == "1";
+    }
+    if (const char* shared = std::getenv("OLY_SHARED_SESSION_JOURNAL")) {
+        const std::string_view value{shared};
+        if (value != "0" && value != "1") {
+            std::fprintf(stderr, "OLY_SHARED_SESSION_JOURNAL must be 0 or 1\n");
+            return 2;
+        }
+        cfg.shared_session_journal = value == "1";
+    }
+    bool shared_reopen = false;
+    if (cfg.shared_session_journal) {
+        std::error_code ec;
+        shared_reopen = std::filesystem::exists(cfg.store_root / "session.wal", ec);
+        if (ec) {
+            std::fprintf(stderr, "shared journal root check failed: %s\n", ec.message().c_str());
+            return 1;
+        }
+    }
+    if (const char* dispatch = std::getenv("OLY_RECEIPT_DISPATCH")) {
+        const std::string_view mode{dispatch};
+        if (mode != "beat" && mode != "ready") {
+            std::fprintf(stderr, "OLY_RECEIPT_DISPATCH must be beat or ready\n");
+            return 2;
+        }
+        cfg.receipt_ready_dispatch = mode == "ready";
+    }
+    if (const char* timing = std::getenv("OLY_RECEIPT_TIMING")) {
+        cfg.receipt_timing = cfg.durable_message_receipts && std::string_view{timing} == "1";
+    }
     // R19 平台配置 Owner：引导 root（无世界级授权面前的显式持有者）
     cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     // 部署期定容（docs/04-engineering.md L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
@@ -190,12 +221,12 @@ int main(const int argc, char** argv) {
     cfg.api_rate.slots = size_from_env("OLY_API_RATE_SLOTS", 4096, 1, 1u << 20);
     cfg.api_audit_capacity = size_from_env("OLY_API_AUDIT_CAP", 512, 1, 1u << 16);
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
-    // L4 剩余项：writer 车道容量与组提交聚合窗。容量满 = try_submit 拒绝 →
-    // 会话保留本批下拍重试（协作背压，不丢窗口）；聚合窗只在队列空闲时生效，
-    // 调大省 fsync 但增加单批延迟。默认值与原硬编码一致。
+    // 写车道额度覆盖排队与在途，组大小另有上限。正值窗口仅用于兼容主动等待。
     cfg.writer_capacity = size_from_env("OLY_WRITER_CAPACITY", 128, 2, 8192);
-    cfg.writer_coalesce_ms =
-        static_cast<uint32_t>(size_from_env("OLY_WRITER_COALESCE_MS", 2, 0, 1000));
+    if (std::getenv("OLY_WRITER_COALESCE_MS") != nullptr) {
+        cfg.writer_coalesce_ms = static_cast<uint32_t>(size_from_env(
+            "OLY_WRITER_COALESCE_MS", cfg.effective_writer_coalesce_ms(), 0, 1000));
+    }
     // L4 剩余项：单组批数上界（原编译期常量 64）。与 capacity 解耦——capacity 是
     // 背压面（在途批上界），group_max 是批面（一次搬多少 / 一次 fsync 摊多少）。
     cfg.writer_group_max = size_from_env("OLY_WRITER_GROUP_MAX", 64, 1, 8192);
@@ -301,7 +332,9 @@ int main(const int argc, char** argv) {
     if (const char* tier_env = std::getenv("OLY_TIER_DIR");
         tier_env != nullptr && *tier_env != '\0') {
         cfg.tier_dir = tier_env;
-    } else {
+    } else if (!cfg.shared_session_journal) {
+        // Shared-journal trial is single-node/local: leave archive off unless
+        // explicitly requested, otherwise the shared preflight would refuse it.
         cfg.tier_dir = root_dir / "tier";
     }
     // 主备复制（M2 多节点·数据面）：两个角色分别由环境变量开启。
@@ -474,6 +507,23 @@ int main(const int argc, char** argv) {
             }
         }
     }
+    if (cfg.shared_session_journal && (!sid_known || sid.is_nil())) {
+        std::error_code ec;
+        if (shared_reopen || std::filesystem::exists(root_dir / "world.txt", ec) || ec) {
+            std::fprintf(stderr, "shared journal requires a valid world.txt to reopen\n");
+            return 1;
+        }
+        sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+        // Choose the world ID before writing its genesis. Never replace the ID of a prior journal.
+        std::ofstream out(root_dir / "world.txt");
+        out << sid.str() << '\n';
+        out.close();
+        if (!out) {
+            std::fprintf(stderr, "cannot write shared journal world.txt\n");
+            return 1;
+        }
+        sid_known = true;
+    }
     if (!sid_known) sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
 
     // 注册表是域态唯一源：落 canon/成员必须在恢复**之前**（recover 只回放事实流，
@@ -494,8 +544,10 @@ int main(const int argc, char** argv) {
 
     // 有历史段 → 恢复（快照 + 补重放）；否则新建。二者只能选一个：对已有段再
     // create 会重复写 session.created，seq 与投影立刻错位。
-    const bool resumable = std::filesystem::exists(cfg.store_root / sid.str());
-    auto opened = resumable ? host.recover_session(sid, 0) : host.create_session(sid, 0);
+    const bool resumable = cfg.shared_session_journal ? shared_reopen
+                            : std::filesystem::exists(cfg.store_root / sid.str());
+    auto opened = resumable ? host.recover_session(sid, 0)
+                  : cfg.shared_session_journal ? host.open_session(sid, 0) : host.create_session(sid, 0);
     if (!opened.has_value()) {
         std::fprintf(stderr, "session open failed (%s): %s / %s\n",
                      resumable ? "resume" : "fresh", opened.error().code.c_str(),
@@ -517,7 +569,8 @@ int main(const int argc, char** argv) {
     // 决策链在生产里等于不存在（会话只落用户消息，角色从不发言）。
     // 网关分片与 executor 必须同源：按会话 key 选 gateway，再配同一 loop 的 executor；
     // 否则 provider 跑在别的 loop 上，"绑定"只是把执行器换了个地址。
-    {
+    // 共享日志试验只接人工消息，暂不装配可能执行同步维护的自治驱动。
+    if (!cfg.shared_session_journal) {
         const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();
         // 记忆面接线：驱动按 config.memory 读召回；角色挂驱动时运行时会把它在本
         // 会话的历史折成一条 Summary 入册（记忆 = 事实流的确定性派生，不单独持久化）。
@@ -607,8 +660,12 @@ int main(const int argc, char** argv) {
                      static_cast<unsigned>(cfg.replica_listen_port),
                      cfg.replica_root.string(), cfg.replica_interval_ms);
     }
-    OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root",
-                 static_cast<unsigned>(*actual), sid.str());
+    OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root "
+                       "receipt_dispatch={} timing={} tick_ms={} coalesce_ms={} session_store={}",
+                 static_cast<unsigned>(*actual), sid.str(),
+                 !cfg.durable_message_receipts ? "off" : (cfg.receipt_ready_dispatch ? "ready" : "beat"),
+                 static_cast<int>(cfg.receipt_timing), cfg.tick_period_ms,
+                 cfg.effective_writer_coalesce_ms(), cfg.shared_session_journal ? "shared" : "segments");
 
     std::signal(SIGINT, on_stop_signal);
     std::signal(SIGTERM, on_stop_signal);

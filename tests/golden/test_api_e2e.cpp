@@ -20,8 +20,10 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1179,6 +1181,16 @@ TEST_CASE("P18/P29：契约分层 + 入口段序 + 零激活拒绝", "[golden][a
         CHECK(bj::value_to<bool>(v.at("replayed")));
     }
 
+    // A request explicitly asking for durability must not silently downgrade on the default server.
+    {
+        const auto res = http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                                   R"({"text":"explicit opt-in"})",
+                                   {{"Authorization", "Bearer tok-root"},
+                                    {"X-OLY-Durable-Receipt", "1"}, {"Idempotency-Key", "p18-idem"}});
+        CHECK(res.result_int() == 412);
+        CHECK_FALSE(bj::parse(res.body()).as_object().contains("command_id"));
+    }
+
     // ── P18 ⑥：非成员 Peer 调用零会话激活 ───────────────────────────────
     uint64_t head_before = 0;
     {
@@ -1210,6 +1222,419 @@ TEST_CASE("P18/P29：契约分层 + 入口段序 + 零激活拒绝", "[golden][a
     }
 
     s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("Durable message receipts are scoped, confirmed, and recovered", "[golden][api][durable-receipts]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-receipts-" + UlidFactory{}.next().str());
+    std::uint64_t now = 20'000;
+    UlidFactory ids([&] { return now++; });
+    const auto root = domain::PrincipalId::from_bytes(ids.next().bytes());
+    const auto peer = domain::PrincipalId::from_bytes(ids.next().bytes());
+    const auto observer = domain::PrincipalId::from_bytes(ids.next().bytes());
+    const auto first = SessionId::from_bytes(ids.next().bytes());
+    const auto second = SessionId::from_bytes(ids.next().bytes());
+    const auto unverified = SessionId::from_bytes(ids.next().bytes());
+
+    oly::api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.durable_message_receipts = true;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 3;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+
+    const auto bootstrap = [&](api::Server& s, bool recovering) {
+        for (const auto who : {root, peer, observer}) {
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        }
+        s.auth().register_token("root", root);
+        s.auth().register_token("peer", peer);
+        for (const auto id : {first, second, unverified}) {
+            domain::Session sess;
+            sess.id = id;
+            sess.owner = root;
+            sess.members.push_back({root, domain::SessionRole::Owner, 0});
+            sess.members.push_back({observer, domain::SessionRole::Member, 0});
+            if (!recovering && id == first) sess.members.push_back({peer, domain::SessionRole::Member, 0});
+            REQUIRE(s.registry().create_session(sess).has_value());
+            s.allow(id, root);
+        }
+        s.identity_shard().publish_now();
+        auto& host = s.bootstrap_host();
+        for (const auto id : {first, second}) {
+            const auto runtime = recovering ? host.recover_session(id, 0) : host.create_session(id, 0);
+            REQUIRE(runtime.has_value());
+        }
+    };
+    const auto path = [](const SessionId id) { return "/v1/sessions/" + id.str() + "/messages"; };
+    const auto stream = [](const SessionId id) { return "session:" + id.str(); };
+    const auto authorization = [](const std::string& user) {
+        return std::vector<std::pair<std::string, std::string>>{{"Authorization", "Bearer " + user}};
+    };
+    const auto send = [&](uint16_t port, SessionId id, const std::string& user, const std::string& body,
+                          const std::string& key = "retry-key") {
+        auto headers = authorization(user);
+        headers.emplace_back("X-OLY-Durable-Receipt", "1");
+        if (!key.empty()) headers.emplace_back("Idempotency-Key", key);
+        return http_call(port, http::verb::post, path(id), body, headers);
+    };
+    const auto lookup = [&](uint16_t port, const std::string& cid, const std::string& user = "root") {
+        const auto res = http_call(port, http::verb::get, "/v1/commands/" + cid, {}, authorization(user));
+        REQUIRE(res.result_int() == 200);
+        return bj::parse(res.body()).as_object();
+    };
+    const auto history = [&](uint16_t port, SessionId id) {
+        const auto res = http_call(port, http::verb::get, path(id), {}, authorization("root"));
+        REQUIRE(res.result_int() == 200);
+        return bj::parse(res.body()).at("messages").as_array();
+    };
+    const auto subscribe = [&](WsClient& ws, SessionId id) {
+        ws.send(bj::serialize(bj::object{{"op", "subscribe"}, {"streams", bj::array{stream(id)}}}));
+    };
+    const auto read = [](WsClient& ws) {
+        const auto frame = ws.read_frame();
+        REQUIRE_FALSE(frame.empty());
+        return bj::parse(frame).as_object();
+    };
+    const auto state = [](const bj::object& body) { return bj::value_to<std::string>(body.at("state")); };
+    const auto command_id = [](const auto& res) {
+        REQUIRE(res.result_int() == 202);
+        return bj::value_to<std::string>(bj::parse(res.body()).at("command_id"));
+    };
+
+    std::string cid, other_actor, other_session;
+    uint64_t seq = 0;
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s, false);
+        const auto p = s.start();
+        REQUIRE(p.has_value());
+
+        // Park the owning loop through its existing executor so admission/confirmation cannot
+        // race these assertions. HTTP and WS remain on their independent executors.
+        auto entered = std::make_shared<std::promise<void>>();
+        auto ready = entered->get_future();
+        struct Unpark {
+            std::promise<void> promise;
+            bool released = false;
+            void release() { if (!released) { released = true; promise.set_value(); } }
+            ~Unpark() { release(); }
+        } unpark;
+        auto resume = unpark.promise.get_future().share();
+        net::post(s.bootstrap_host().shard_mut(0).io(), [entered, resume] {
+            entered->set_value();
+            resume.wait();
+        });
+        REQUIRE(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
+        CHECK(send(*p, first, "root", R"({"text":"alpha"})", "").result_int() == 400);
+        CHECK(send(*p, first, "root", R"({"text":"alpha"})", std::string(129, 'x')).result_int() == 400);
+        const auto post = send(*p, first, "root", R"({"text":"alpha"})");
+        cid = command_id(post);
+        const auto provisional = bj::parse(post.body()).as_object();
+        CHECK(state(provisional) == "pending");
+        CHECK_FALSE(provisional.contains("durable"));
+        const auto pending = lookup(*p, cid);
+        CHECK(state(pending) == "pending");
+        CHECK(pending.at("result_events").as_array().empty());
+        CHECK_FALSE(pending.contains("durable"));
+        CHECK(state(lookup(*p, cid, "peer")) == "unknown");
+        CHECK(history(*p, first).empty());
+        CHECK(history(*p, first).empty());
+
+        WsClient live;
+        live.connect(*p, "root");
+        subscribe(live, unverified);
+        const auto no_proof = read(live);
+        CHECK(no_proof.at("op") == "error");
+        CHECK(no_proof.at("code") == "unavailable");
+        subscribe(live, first);
+        const auto initial_sync = read(live);
+        REQUIRE(initial_sync.at("op") == "sync");
+        CHECK(bj::value_to<uint64_t>(initial_sync.at("to_seq")) == 0);
+
+        const auto retry = send(*p, first, "root", R"( {"text":"\u0061lpha"} )");
+        CHECK(command_id(retry) == cid);
+        const auto replay = bj::parse(retry.body()).as_object();
+        CHECK(replay.at("replayed").as_bool());
+        CHECK(state(replay) == "pending");
+        CHECK(send(*p, first, "root", R"({"text":"beta"})").result_int() == 409);
+        other_actor = command_id(send(*p, first, "peer", R"({"text":"peer message"})"));
+        other_session = command_id(send(*p, second, "root", R"({"text":"other session"})"));
+        CHECK(cid != other_actor);
+        CHECK(cid != other_session);
+        CHECK(other_actor != other_session);
+
+        // Fill the parked shard's inbox. Repeating an unsent legacy or durable POST must
+        // still get 429, rather than replaying a provisional record for a rejected try_post.
+        auto& host = s.bootstrap_host();
+        std::size_t filled = 0;
+        while (filled < 65536 && host.post(unverified, session::Command{})) ++filled;
+        REQUIRE(filled < 65536);
+        auto legacy = authorization("root");
+        legacy.emplace_back("Idempotency-Key", "rejected-legacy");
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            CHECK(http_call(*p, http::verb::post, path(first), R"({"text":"rejected"})", legacy).result_int() == 429);
+            CHECK(send(*p, first, "root", R"({"text":"rejected"})", "rejected-durable").result_int() == 429);
+        }
+
+        unpark.release();
+        for (const auto& id : {cid, other_actor, other_session}) {
+            const auto user = id == other_actor ? "peer" : "root";
+            REQUIRE(poll_until([&] { return state(lookup(*p, id, user)) == "committed"; }));
+        }
+        const auto confirmed = lookup(*p, cid);
+        REQUIRE(confirmed.at("durable").as_bool());
+        const auto& events = confirmed.at("result_events").as_array();
+        REQUIRE(events.size() == 1);
+        CHECK(events[0].at("type") == "message.appended");
+        seq = bj::value_to<uint64_t>(events[0].at("seq"));
+        const auto first_live = read(live);
+        CHECK(first_live.at("op") == "event");
+        CHECK(first_live.at("text") == "alpha");
+        CHECK(bj::value_to<uint64_t>(first_live.at("seq")) == seq);
+        CHECK(read(live).at("text") == "peer message");
+        CHECK(history(*p, first).size() == 2);
+        CHECK(history(*p, second).size() == 1);
+        s.stop();
+    }
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s, true);
+        const auto p = s.start();
+        REQUIRE(p.has_value());
+
+        const auto recovered = lookup(*p, cid);   // No POST in the new process before lookup.
+        REQUIRE(state(recovered) == "committed");
+        CHECK(recovered.at("durable").as_bool());
+        CHECK(bj::value_to<uint64_t>(recovered.at("result_events").at(0).at("seq")) == seq);
+        CHECK(state(lookup(*p, cid, "peer")) == "unknown");
+        CHECK(state(lookup(*p, other_actor, "peer")) == "unknown");  // Same subject, no current membership.
+        CHECK(send(*p, first, "peer", R"({"text":"peer message"})").result_int() == 403);
+        CHECK(send(*p, first, "root", R"({"text":"beta"})").result_int() == 409);
+        const auto retry = send(*p, first, "root", R"({"text":"alpha"})");
+        CHECK(command_id(retry) == cid);
+        const auto replay = bj::parse(retry.body()).as_object();
+        CHECK(state(replay) == "committed");
+        CHECK(replay.at("durable").as_bool());
+        CHECK(replay.at("replayed").as_bool());
+        const auto messages = history(*p, first);
+        REQUIRE(messages.size() == 2);
+        CHECK(messages.at(1).at("text") == "alpha");
+        CHECK(history(*p, first).size() == 2);
+        CHECK(history(*p, second).size() == 1);
+
+        WsClient ws;
+        ws.connect(*p, "root");
+        subscribe(ws, first);
+        const auto alpha = read(ws);
+        CHECK(alpha.at("text") == "alpha");
+        CHECK(bj::value_to<uint64_t>(alpha.at("seq")) == seq);
+        const auto peer_message = read(ws);
+        CHECK(peer_message.at("text") == "peer message");
+        const auto sync = read(ws);
+        CHECK(sync.at("op") == "sync");
+        CHECK(bj::value_to<uint64_t>(sync.at("to_seq")) >= bj::value_to<uint64_t>(peer_message.at("seq")));
+        s.stop();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[golden][api][shared-session-journal]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-shared-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto first_bytes = UlidFactory{}.next().bytes();
+    auto second_bytes = first_bytes;
+    second_bytes.front() ^= std::byte{1};   // distinct route key, still a valid ULID byte form
+    const std::array ids{SessionId::from_bytes(first_bytes), SessionId::from_bytes(second_bytes)};
+    const std::array<std::string, 2> texts{"first stream", "second stream"};
+    std::array<std::string, 2> commands;
+    std::array<uint64_t, 2> seqs{};
+    const std::vector<std::pair<std::string, std::string>> auth{{"Authorization", "Bearer root"}};
+    auto strict = auth;
+    strict.emplace_back("X-OLY-Durable-Receipt", "1");
+    strict.emplace_back("Idempotency-Key", "same-key-for-both-streams");
+    const auto path = [&](std::size_t i) { return "/v1/sessions/" + ids[i].str(); };
+    const auto lookup = [&](uint16_t port, std::size_t i) {
+        const auto res = http_call(port, http::verb::get, "/v1/commands/" + commands[i], {}, auth);
+        REQUIRE(res.result_int() == 200);
+        return bj::parse(res.body()).as_object();
+    };
+    const auto check_history = [&](uint16_t port, std::size_t i) {
+        const auto res = http_call(port, http::verb::get, path(i) + "/messages", {}, auth);
+        REQUIRE(res.result_int() == 200);
+        const auto value = bj::parse(res.body());
+        const auto& rows = value.at("messages").as_array();
+        REQUIRE(rows.size() == 1);
+        CHECK(bj::value_to<std::string>(rows[0].at("text")) == texts[i]);
+        CHECK(bj::value_to<uint64_t>(rows[0].at("seq")) == seqs[i]);
+    };
+    const auto bootstrap = [&](api::Server& s, bool shared) {
+        // Bootstrap runs once per Server instance; only seed what this instance lacks.
+        const auto ensure_principal = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure_principal(root);
+        const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+        ensure_principal(peer);
+        for (const auto id : ids) {
+            if (s.registry().session(id) == nullptr) {
+                domain::Session sess;
+                sess.id = id;
+                sess.owner = root;
+                sess.members.push_back({root, domain::SessionRole::Owner, 0});
+                sess.members.push_back({peer, domain::SessionRole::Member, 0});
+                REQUIRE(s.registry().create_session(sess).has_value());
+            }
+            s.allow(id, root);
+        }
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        auto& host = s.bootstrap_host();
+        for (const auto id : ids) {
+            const auto opened = shared ? host.open_session(id, 0) : host.create_session(id, 0);
+            if (!opened) {
+                FAIL_CHECK("open_session failed: " << opened.error().code << " / "
+                                                   << opened.error().message);
+            }
+            REQUIRE(opened.has_value());
+        }
+    };
+    api::ServerConfig cfg;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    const auto wal = cfg.store_root / "session.wal";
+
+    auto nonstrict = cfg;
+    nonstrict.durable_message_receipts = false;
+    REQUIRE_FALSE(api::Server::create(nonstrict).has_value());
+    CHECK_FALSE(std::filesystem::exists(cfg.store_root));
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s, true);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        CHECK(http_call(*port, http::verb::post, path(0) + "/messages", R"({"text":"legacy"})", auth).result_int() == 412);
+        CHECK(http_call(*port, http::verb::post, "/v1/sessions", "{}", auth).result_int() == 412);
+        CHECK(http_call(*port, http::verb::post, path(0) + "/fork", "{}", auth).result_int() == 412);
+        CHECK(http_call(*port, http::verb::get, path(0) + "/explain", {}, auth).result_int() == 412);
+        CHECK(http_call(*port, http::verb::get, path(0) + "/state?at_seq=0", {}, auth).result_int() == 412);
+        CHECK(http_call(*port, http::verb::get, path(0), {}, auth).result_int() == 200);
+        const auto sessions = http_call(*port, http::verb::get, "/v1/me/sessions", {}, auth);
+        REQUIRE(sessions.result_int() == 200);
+        CHECK(bj::parse(sessions.body()).at("sessions").as_array().size() == 2);
+        // Leave real process-stream segments alongside the WAL; they must not block reopen.
+        REQUIRE(http_call(*port, http::verb::patch, "/v1/config", R"({"deadline_ms":7000})", auth).result_int() == 200);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const auto post = http_call(*port, http::verb::post, path(i) + "/messages",
+                                        bj::serialize(bj::object{{"text", texts[i]}}), strict);
+            REQUIRE(post.result_int() == 202);
+            commands[i] = bj::value_to<std::string>(bj::parse(post.body()).at("command_id"));
+        }
+        CHECK(commands[0] != commands[1]);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            REQUIRE(poll_until([&] { return lookup(*port, i).at("state") == "committed"; }));
+            const auto receipt = lookup(*port, i);
+            REQUIRE(receipt.at("durable").as_bool());
+            const auto& events = receipt.at("result_events").as_array();
+            REQUIRE(events.size() == 1);
+            CHECK(events[0].at("type") == "message.appended");
+            seqs[i] = bj::value_to<uint64_t>(events[0].at("seq"));
+            check_history(*port, i);
+        }
+        CHECK(http_call(*port, http::verb::post, path(0) + "/director",
+                        R"({"op":"pause","mode":"autonomy"})", auth).result_int() == 202);
+        s.stop();
+    }
+    REQUIRE(std::filesystem::is_regular_file(wal));
+    REQUIRE_FALSE(std::filesystem::is_empty(cfg.store_root / "process"));
+    const auto wal_size = std::filesystem::file_size(wal);
+    for (const auto id : ids) CHECK_FALSE(std::filesystem::exists(cfg.store_root / id.str()));
+
+    auto disabled = cfg;
+    disabled.shared_session_journal = false;
+    const auto refused = api::Server::create(disabled);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == "api:shared-session-journal-present");
+    CHECK(std::filesystem::file_size(wal) == wal_size);
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s, true);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const auto receipt = lookup(*port, i);
+            REQUIRE(receipt.at("state") == "committed");
+            CHECK(receipt.at("durable").as_bool());
+            CHECK(bj::value_to<uint64_t>(receipt.at("result_events").at(0).at("seq")) == seqs[i]);
+            check_history(*port, i);
+        }
+        WsClient ws;
+        ws.connect(*port, "root");
+        const auto stream = "session:" + ids[1].str();
+        ws.send(bj::serialize(bj::object{{"op", "subscribe"}, {"streams", bj::array{stream}}}));
+        const auto event = bj::parse(ws.read_frame());
+        CHECK(event.at("op") == "event");
+        CHECK(bj::value_to<std::string>(event.at("stream")) == stream);
+        CHECK(bj::value_to<std::string>(event.at("text")) == texts[1]);
+        const auto sync = bj::parse(ws.read_frame());
+        CHECK(sync.at("op") == "sync");
+        s.stop();
+    }
+    for (const auto id : ids) CHECK_FALSE(std::filesystem::exists(cfg.store_root / id.str()));
+
+    auto legacy = disabled;
+    legacy.store_root = dir / "legacy-seg";
+    legacy.snapshot_root = dir / "legacy-snap";
+    {
+        auto server = api::Server::create(legacy);
+        REQUIRE(server.has_value());
+        bootstrap(**server, false);
+        REQUIRE((*server)->start().has_value());
+        (*server)->stop();
+    }
+    REQUIRE_FALSE(std::filesystem::is_empty(legacy.store_root / ids[0].str()));
+    legacy.shared_session_journal = true;
+    const auto refused_legacy = api::Server::create(legacy);
+    REQUIRE_FALSE(refused_legacy.has_value());
+    CHECK(refused_legacy.error().code == "api:session-storage");
+    CHECK_FALSE(std::filesystem::exists(legacy.store_root / "session.wal"));
+
+    auto orphan = cfg;
+    orphan.store_root = dir / "new-seg";
+    orphan.snapshot_root = legacy.snapshot_root;
+    std::filesystem::create_directories(orphan.snapshot_root / ids[0].str());
+    REQUIRE_FALSE(api::Server::create(orphan).has_value());
+    CHECK_FALSE(std::filesystem::exists(orphan.store_root));
+
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }

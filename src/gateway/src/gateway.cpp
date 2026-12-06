@@ -2,13 +2,22 @@
 
 #include "oly/log/log.hpp"
 
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace oly::gateway {
 namespace {
+
+constexpr std::size_t kProgressBatch = 32;
+constexpr auto kFallbackInterval = std::chrono::milliseconds{5};
+// Providers may be shared by gateway shards with overlapping public refs.
+std::atomic<uint64_t> next_native_attempt{uint64_t{1} << 63};
 
 // 与 session/prompt_board 的启发式同思路；网关侧独立一份避免反向依赖
 // 授予侧按整数计量（与 Ledger 的 double 预留同一次估算，向上取整不放松硬闸）。
@@ -80,6 +89,36 @@ Completion FakeProvider::complete(const CompletionRequest& req) {
     return c;
 }
 
+struct Gateway::AsyncState {
+    struct Wait {
+        KeyedReply reply;
+        uint64_t now_ms;
+        Clock::time_point submitted_at;
+        Clock::time_point expiry;
+        bool remote;
+
+        uint64_t now(Clock::time_point at) const {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                at - submitted_at).count();
+            return now_ms + std::min(static_cast<uint64_t>(std::max<int64_t>(0, elapsed)),
+                                     (std::numeric_limits<uint64_t>::max)() - now_ms);
+        }
+    };
+
+    explicit AsyncState(boost::asio::any_io_executor ex) : executor(std::move(ex)) {}
+    boost::asio::any_io_executor executor;
+    std::map<uint64_t, Wait> waits;
+    std::set<std::pair<Clock::time_point, uint64_t>> deadlines;
+    std::set<uint64_t> ready;
+    std::set<uint64_t> legacy;
+    std::set<uint64_t> remote;
+    uint64_t legacy_cursor = 0;
+    std::size_t queued = 0;
+    bool scheduled = false;
+    Clock::time_point next_poll = Clock::time_point::max();
+    std::weak_ptr<boost::asio::steady_timer> timer;
+};
+
 Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger,
                  CredentialPool* pool, quota::GrantMeter* grant_meter)
     : provider_(provider), ledger_(ledger), grant_meter_(grant_meter), pool_(pool),
@@ -99,10 +138,243 @@ Gateway::Gateway(LLMProvider& provider, const Caps caps, quota::Ledger* ledger,
     view_.store(std::move(v), std::memory_order_release);
 }
 
+Gateway::~Gateway() {
+    // The owner is quiescent. Invalidate posted handlers, then disarm native
+    // producers before the owner executor can be destroyed.
+    lifetime_.reset();
+    if (async_) {
+        if (auto timer = async_->timer.lock()) (void)timer->cancel();
+    }
+    for (auto& [ref, flight] : in_flight_) {
+        flight.provider->abort(flight.attempt);
+        release(flight.entry);
+    }
+    for (auto& lane : lanes_) {
+        for (auto& entry : lane) release(entry);
+    }
+    for (const auto& [ref, meta] : remote_meta_) {
+        if (ledger_ != nullptr && meta.estimate > 0.0) {
+            ledger_->release(meta.on_behalf_of.key(), meta.world_ref.key(), meta.estimate);
+        }
+        if (grant_meter_ != nullptr && meta.grant != 0) {
+            grant_meter_->release(meta.on_behalf_of.key(), meta.grant);
+        }
+    }
+    if (async_) {
+        for (auto& [ref, wait] : async_->waits) {
+            if (wait.reply) wait.reply(boost::asio::error::operation_aborted, ref, std::nullopt);
+        }
+    }
+}
+
+std::size_t Gateway::keyed_limit(const CompiledConfig& cfg, const bool include_remote) noexcept {
+    std::size_t limit = cfg.max_inflight;
+    const auto add_limit = [&limit](const std::size_t n) {
+        limit += std::min(n, (std::numeric_limits<std::size_t>::max)() - limit);
+    };
+    for (auto n : cfg.lane_depth) add_limit(n);
+    if (include_remote) add_limit(remote::kMailboxSlots);
+    return limit;
+}
+
+uint64_t Gateway::submit_keyed(boost::asio::any_io_executor executor, CompletionRequest req,
+                              const uint64_t now_ms, const Clock::time_point submitted_at,
+                              KeyedReply reply) {
+    if (!async_) async_ = std::make_unique<AsyncState>(std::move(executor));
+    if (async_->waits.size() >= keyed_limit(*compiled(), remote_ != nullptr)) {
+        PublishOnExit guard{*this};
+        if (req.priority <= Priority::P1_Drama) ++c_.rejected_hi;
+        else if (req.priority == Priority::P2_Ambient) ++c_.dropped_p2;
+        else ++c_.dropped_p3;
+        reply({}, 0, std::nullopt);
+        return 0;
+    }
+
+    const bool remote = req.route == RouteKind::Remote;
+    auto expiry = Clock::time_point::max();
+    if (!remote && req.deadline_ms != 0) {
+        const auto delay = req.deadline_ms > now_ms ? req.deadline_ms - now_ms : 0;
+        const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(
+            expiry - submitted_at).count();
+        if (delay < static_cast<uint64_t>(room)) {
+            expiry = submitted_at + std::chrono::milliseconds(delay);
+        }
+    }
+    // submit() allocates next_ref_ in this same owner turn. Install the
+    // consumer first, including for BYOM (which publishes during submit).
+    const auto it = async_->waits.emplace(next_ref_, AsyncState::Wait{
+        std::move(reply), now_ms, submitted_at, expiry, remote}).first;
+    const auto ref = submit(std::move(req), now_ms);
+    if (ref == 0) {
+        auto rejected = std::move(it->second.reply);
+        async_->waits.erase(it);
+        rejected({}, 0, std::nullopt);
+    } else {
+        if (remote) async_->remote.insert(ref);
+        else ++async_->queued;
+        if (expiry != Clock::time_point::max()) async_->deadlines.emplace(expiry, ref);
+        schedule_keyed();
+    }
+    return ref;
+}
+
+void Gateway::abandon_keyed(const uint64_t ref) {
+    if (!is_keyed(ref)) return;
+    auto& wait = async_->waits.find(ref)->second;
+    wait.reply = {};  // Late valid results still settle, but never reach the caller or manual pump.
+    // BYOM already has a deadline. A local request without one needs a reclamation bound.
+    if (!wait.remote && wait.expiry == Clock::time_point::max()) {
+        wait.expiry = Clock::now();
+        async_->deadlines.emplace(wait.expiry, ref);
+    }
+    schedule_keyed();
+}
+
+bool Gateway::is_keyed(const uint64_t ref) const {
+    return async_ != nullptr && async_->waits.contains(ref);
+}
+
+void Gateway::deliver_keyed(Completion result) {
+    const auto ref = result.request_ref;
+    auto wait = async_->waits.extract(ref);
+    if (wait.empty()) return;
+    async_->deadlines.erase({wait.mapped().expiry, ref});
+    async_->ready.erase(ref);
+    async_->legacy.erase(ref);
+    async_->remote.erase(ref);
+    if (wait.mapped().reply) wait.mapped().reply({}, ref, std::move(result));
+}
+
+void Gateway::schedule_keyed() {
+    if (!async_ || async_->scheduled || async_->waits.empty()) return;
+    async_->scheduled = true;
+    boost::asio::post(async_->executor, [weak = std::weak_ptr<Lifetime>(lifetime_)] {
+        if (auto live = weak.lock()) live->owner->progress_keyed();
+    });
+}
+
+void Gateway::progress_keyed() {
+    async_->scheduled = false;
+    const auto at = Clock::now();
+    // Publish settlement/capacity before posting the terminal reply.
+    auto deliver = [this](Completion c) {
+        publish();
+        deliver_keyed(std::move(c));
+    };
+    std::size_t budget = kProgressBatch;
+    auto take = [this, at, &deliver](const uint64_t ref) {
+        const auto f = in_flight_.find(ref);
+        const auto started = c_.async_started;
+        if (auto c = poll_inflight(f, async_->waits.at(ref).now(at))) deliver(std::move(*c));
+        else if (started != c_.async_started) publish();
+    };
+
+    while (budget != 0 && !async_->deadlines.empty() && async_->deadlines.begin()->first <= at) {
+        const auto ref = async_->deadlines.begin()->second;
+        --budget;
+        if (in_flight_.contains(ref)) {
+            take(ref);
+            continue;
+        }
+        // Rare path: a queued request can expire behind another lane entry.
+        for (auto& lane : lanes_) {
+            const auto q = std::find_if(lane.begin(), lane.end(), [ref](const Entry& e) {
+                return e.ref == ref;
+            });
+            if (q == lane.end()) continue;
+            auto entry = std::move(*q);
+            lane.erase(q);
+            --async_->queued;
+            deliver(expire(entry, async_->waits.at(ref).now(at), provider_.name(), false));
+            break;
+        }
+    }
+    while (budget != 0 && !async_->ready.empty()) {
+        const auto ref = *async_->ready.begin();
+        async_->ready.erase(async_->ready.begin());
+        --budget;
+        take(ref);
+    }
+
+    if (budget != 0 && at >= async_->next_poll) {
+        async_->next_poll = at + kFallbackInterval;
+        // Legacy begin/take advances in round-robin order with a cap on
+        // attempts per tick, including takes that did not produce a reply.
+        const auto batch = std::min({budget, kProgressBatch / 2, async_->legacy.size()});
+        for (std::size_t i = 0; i < batch && !async_->legacy.empty(); ++i) {
+            auto f = async_->legacy.upper_bound(async_->legacy_cursor);
+            if (f == async_->legacy.end()) f = async_->legacy.begin();
+            async_->legacy_cursor = *f;
+            --budget;
+            take(*f);
+        }
+        if (budget != 0 && !async_->remote.empty()) {
+            uint64_t remote_now = 0;
+            for (const auto ref : async_->remote) {
+                remote_now = std::max(remote_now, async_->waits.at(ref).now(at));
+            }
+            while (budget != 0 && !async_->remote.empty()) {
+                auto c = pump_remote(remote_now);
+                if (!c) break;
+                --budget;
+                if (is_keyed(c->request_ref)) deliver(std::move(*c));
+                else {
+                    legacy_remote_ready_.push_back(std::move(*c));
+                    publish();
+                }
+            }
+        }
+    }
+    while (budget != 0 && async_->queued != 0) {
+        bool advanced = false;
+        auto c = start_one(0, true, advanced);
+        if (!advanced) break;
+        --budget;
+        if (c) deliver(std::move(*c));
+        else publish();
+    }
+    if (budget == 0) schedule_keyed();
+    arm_keyed_timer();
+}
+
+void Gateway::arm_keyed_timer() {
+    auto wake = async_->deadlines.empty() ? Clock::time_point::max()
+                                           : async_->deadlines.begin()->first;
+    const bool needs_poll = !async_->remote.empty() || !async_->legacy.empty();
+    if (needs_poll) {
+        if (async_->next_poll == Clock::time_point::max()) {
+            async_->next_poll = Clock::now() + kFallbackInterval;
+        }
+        wake = std::min(wake, async_->next_poll);
+    } else {
+        async_->next_poll = Clock::time_point::max();
+    }
+    if (auto prev = async_->timer.lock()) {
+        if (prev->expiry() == wake) return;
+        (void)prev->cancel();
+    }
+    if (wake == Clock::time_point::max()) {
+        async_->timer.reset();
+        return;
+    }
+    auto timer = std::make_shared<boost::asio::steady_timer>(async_->executor, wake);
+    async_->timer = timer;
+    timer->async_wait([weak = std::weak_ptr<Lifetime>(lifetime_), timer](const auto ec) {
+        if (ec) return;
+        if (auto live = weak.lock()) {
+            auto& gw = *live->owner;
+            if (gw.async_->timer.lock() != timer) return;
+            gw.async_->timer.reset();
+            gw.schedule_keyed();
+        }
+    });
+}
+
 void Gateway::apply_compiled(std::shared_ptr<const CompiledConfig> cfg) noexcept {
     if (cfg == nullptr) return;
     config_.store(std::move(cfg), std::memory_order_release);
     publish();   // 饱和度的分母（车道总深）随快照变化 → 观测面同步刷新
+    schedule_keyed();   // A larger in-flight cap can unblock queued keyed work.
 }
 
 void Gateway::publish() {
@@ -339,78 +611,63 @@ uint64_t Gateway::submit(CompletionRequest req, const uint64_t now_ms) {
 std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
     PublishOnExit guard{*this};
 
-    // P11：本次 pump 取一份一致快照（在途上限与换号上限同版本）
-    const auto cfg = compiled();
+    if (!legacy_remote_ready_.empty()) {
+        auto c = std::move(legacy_remote_ready_.front());
+        legacy_remote_ready_.pop_front();
+        return c;
+    }
+    for (std::size_t n = 0; n < kProgressBatch; ++n) {
+        auto r = pump_remote(now_ms);
+        if (!r) break;
+        if (!is_keyed(r->request_ref)) return r;
+        publish();
+        deliver_keyed(std::move(*r));
+        arm_keyed_timer();
+    }
 
-    // ── BYOM 优先领取：远程件不占车道队列，到货即可交付 ────────────────
-    // 先于车道扫描：远程件的等待发生在客户端，越早取回越省服务器内存
-    // （pending 表条目）。poll 是纯查询——无到货、无超时就返回 nullopt，
-    // **绝不在这里等待**（等一次就把整片网关 loop 拖死）。
-    if (auto r = pump_remote(now_ms); r.has_value()) return r;
-
-    // ── 在途异步件领取（同样绝不等待）────────────────────────────────
-    if (auto r = poll_inflight(now_ms); r.has_value()) return r;
-
-    for (auto& lane : lanes_) {
-        if (lane.empty()) continue;
-        auto entry = std::move(lane.front());
-        lane.pop_front();
-
-        Completion c;
-        c.request_ref = entry.ref;
-        c.provider = provider_.name();
-        if (entry.req.deadline_ms != 0 && now_ms >= entry.req.deadline_ms) {
-            // 到期回收：失败应答，预留随 deadline 释放（无悬挂占用，07 §3）
-            ++c_.expired;
-            if (pool_ != nullptr && entry.cred.has_value()) pool_->release(*entry.cred);
-            if (ledger_ != nullptr && entry.estimate > 0.0) {
-                ledger_->release(entry.req.on_behalf_of.key(), entry.req.world_ref.key(),
-                                 entry.estimate);
-            }
-            if (entry.grant != 0 && grant_meter_ != nullptr) {
-                grant_meter_->release(entry.req.on_behalf_of.key(), entry.grant);
-                entry.grant = 0;   // settle 不得再结算一次
-            }
-            OLY_LOG_WARN(gateway, "gw expire ref={} deadline_ms={} wait_ms={}", entry.ref,
-                         entry.req.deadline_ms, now_ms - entry.req.deadline_ms);
-            if (entry.probe) record_outcome(false, now_ms);
-            c.ok = false;
-            c.error = "gateway:deadline";
-            c.error_class = ErrorClass::Other;
-            c.error_type = "deadline";
+    for (auto it = in_flight_.begin(); it != in_flight_.end();) {
+        const auto current = it++;
+        if (is_keyed(current->first)) continue;
+        if (auto c = poll_inflight(current, now_ms)) {
+            schedule_keyed();  // A shared in-flight slot was freed.
             return c;
         }
+    }
+    bool advanced = false;
+    return start_one(now_ms, false, advanced);
+}
 
-        // ── 异步适配器：只 begin，不等结果 ──────────────────────────────
-        // 队列深度允许同时在途多件（cfg->max_inflight）；本拍 begin 后立刻返回
-        // nullopt，真正的完成由后续拍的 poll_inflight 领回。这是"网关 loop
-        // 永不等网络"的唯一实现路径——begin 必须自己保证不等待。
-        {
-            auto& target = provider_of(entry.cred);
-            const std::size_t inflight_cap = cfg != nullptr ? cfg->max_inflight : 0;
-            if (in_flight_.size() < inflight_cap && target.begin(entry.req, entry.ref)) {
-                InFlight f;
-                f.entry = std::move(entry);
-                f.provider = &target;
-                f.started_ms = now_ms;
-                in_flight_.emplace(f.entry.ref, std::move(f));
-                ++c_.async_started;
-                OLY_LOG_DEBUG(gateway, "gw begin ref={} inflight={}", entry.ref,
-                              in_flight_.size());
-                return std::nullopt;   // 本拍已推进一件，但没有可交付结果
-            }
-
-            // 在途已满：本拍不再推进。**必须把件放回队列头并返回**——
-            // 若落到下面的同步 complete()，网关 loop 会阻塞在网络上，
-            // 正是这条纪律要消除的行为（07 §3）。begin 返回 false（不支持
-            // 异步的 provider）才允许下沉到同步路径。
-            if (in_flight_.size() >= inflight_cap) {
-                lane.push_front(std::move(entry));
-                OLY_LOG_DEBUG(gateway, "gw throttle kind=inflight inflight={} cap={}",
-                              in_flight_.size(), inflight_cap);
-                return std::nullopt;
-            }
+std::optional<Completion> Gateway::start_one(uint64_t now_ms, const bool keyed, bool& advanced) {
+    const auto cfg = compiled();
+    for (auto& lane : lanes_) {
+        const auto q = std::find_if(lane.begin(), lane.end(), [this, keyed](const Entry& e) {
+            return is_keyed(e.ref) == keyed;
+        });
+        if (q == lane.end()) continue;
+        if (keyed) now_ms = async_->waits.find(q->ref)->second.now(Clock::now());
+        if (q->req.deadline_ms != 0 && now_ms >= q->req.deadline_ms) {
+            auto entry = std::move(*q);
+            lane.erase(q);
+            if (keyed) --async_->queued;
+            advanced = true;
+            return expire(entry, now_ms, provider_.name(), false);
         }
+        if (in_flight_.size() >= cfg->max_inflight) return std::nullopt;
+
+        InFlight flight;
+        flight.entry = std::move(*q);
+        lane.erase(q);
+        if (keyed) --async_->queued;
+        advanced = true;
+        flight.started_ms = now_ms;
+        if (begin_attempt(flight, provider_of(flight.entry.cred))) {
+            const auto ref = flight.entry.ref;
+            in_flight_.emplace(ref, std::move(flight));
+            ++c_.async_started;
+            return std::nullopt;
+        }
+        auto& entry = flight.entry;
+        Completion c;
 
         // ── P09 调用 + 换号重试 ─────────────────────────────────────
         // 矩阵决定"换号/刷新/截断/放弃"；已推流形态一律不换（本形态无流式，
@@ -482,126 +739,160 @@ std::optional<Completion> Gateway::pump(const uint64_t now_ms) {
     return std::nullopt;
 }
 
-// 在途异步件领取。绝不等待：取不到就返回 nullopt（本拍无可交付）。
-// 到期件在这里回收（abort + 结算失败），与同步路径的 deadline 语义一致。
-std::optional<Completion> Gateway::poll_inflight(const uint64_t now_ms) {
-    if (in_flight_.empty()) return std::nullopt;
-
-    // 换号上限：本次领取内的重试用同一份编译快照（07 §3）
-    const auto cfg = compiled();
-    const uint32_t switch_cap = cfg != nullptr ? cfg->max_switch : 0;
-
-    for (auto it = in_flight_.begin(); it != in_flight_.end(); ++it) {
-        auto& f = it->second;
-
-        // ① 到期：先 abort 再结算（告知适配器别再写这个槽）
-        if (f.entry.req.deadline_ms != 0 && now_ms >= f.entry.req.deadline_ms) {
-            if (f.provider != nullptr) f.provider->abort(f.entry.ref);
-            Completion c;
-            c.request_ref = f.entry.ref;
-            c.provider = f.provider != nullptr ? f.provider->name() : provider_.name();
-            c.ok = false;
-            c.error = "gateway:deadline";
-            c.error_class = ErrorClass::Other;
-            c.error_type = "deadline";
-            ++c_.expired;
-            if (pool_ != nullptr && f.entry.cred.has_value()) pool_->release(*f.entry.cred);
-            if (ledger_ != nullptr && f.entry.estimate > 0.0) {
-                ledger_->release(f.entry.req.on_behalf_of.key(), f.entry.req.world_ref.key(),
-                                 f.entry.estimate);
-            }
-            if (f.entry.grant != 0 && grant_meter_ != nullptr) {
-                grant_meter_->release(f.entry.req.on_behalf_of.key(), f.entry.grant);
-                f.entry.grant = 0;
-            }
-            if (f.entry.probe) record_outcome(false, now_ms);
-            OLY_LOG_WARN(gateway, "gw expire kind=async ref={} inflight={}", f.entry.ref,
-                         in_flight_.size());
-            Entry e = std::move(f.entry);
-            in_flight_.erase(it);
-            ++c_.async_aborted;
-            return settle(e, std::move(c), now_ms, 0);
-        }
-
-        // ② 取结果（非阻塞）。未到货 → 继续看下一件（不等待、不插队）。
-        auto got = f.provider != nullptr ? f.provider->take(f.entry.ref) : std::nullopt;
-        if (!got.has_value()) continue;
-
-        Completion c = std::move(*got);
-        c.request_ref = f.entry.ref;
-        if (f.provider != nullptr && c.provider.empty()) c.provider = f.provider->name();
-        if (f.entry.cred.has_value() && pool_ != nullptr) {
-            const auto creds = pool_->credentials();
-            if (creds != nullptr && *f.entry.cred < creds->size()) {
-                c.credential_id = (*creds)[*f.entry.cred].id;
-            }
-        }
-
-        // ③ 失败重试：仍在异步面内完成（换号后重新 begin，不切换回同步）。
-        //    与同步路径同一矩阵、同一上限——只是"等待"从不发生在网关 loop 上。
-        if (!c.ok) {
-            const auto info = classify_error(c.error);
-            const auto decision = decide_retry(info, /*streamed=*/false);
-            const bool have_cred = pool_ != nullptr && f.entry.cred.has_value();
-            if (have_cred && decision.cooldown_ms > 0) {
-                pool_->cool_down(*f.entry.cred, now_ms, info.cls);
-                ++c_.cooldown_applied;
-            }
-            if (decision.retry && f.switches < switch_cap) {
-                if (have_cred) pool_->release(*f.entry.cred);
-                bool can_retry = true;
-                if (decision.switch_key) {
-                    if (!have_cred) {
-                        can_retry = false;   // 无池形态没有号可换
-                    } else {
-                        pool_->note_switch(*f.entry.cred);
-                        ++c_.switched;
-                        auto next = pool_->acquire(now_ms);
-                        if (!next.has_value()) {
-                            f.entry.cred.reset();
-                            can_retry = false;
-                        } else {
-                            f.entry.cred = next;
+bool Gateway::begin_attempt(InFlight& f, LLMProvider& target) {
+    const auto ref = f.entry.ref;
+    const bool native = target.notifies_ready();
+    const auto attempt = native ? next_native_attempt.fetch_add(1, std::memory_order_relaxed) : ref;
+    const bool notified = native && is_keyed(ref);
+    if (notified) {
+        if (!target.begin_notified(f.entry.req, attempt,
+                [executor = async_->executor, weak = std::weak_ptr<Lifetime>(lifetime_), ref, attempt] {
+                    boost::asio::post(executor, [weak, ref, attempt] {
+                        if (auto live = weak.lock()) {
+                            auto& gw = *live->owner;
+                            const auto it = gw.in_flight_.find(ref);
+                            if (it == gw.in_flight_.end() || it->second.attempt != attempt) return;
+                            gw.async_->ready.insert(ref);
+                            gw.schedule_keyed();
                         }
-                    }
-                } else {
-                    if (decision.truncate) {
-                        std::size_t half = f.entry.req.prompt.size() / 2;
-                        while (half > 0 && (static_cast<unsigned char>(
-                                                f.entry.req.prompt[half]) & 0xC0) == 0x80) {
-                            --half;
-                        }
-                        f.entry.req.prompt.resize(half);
-                    }
-                    if (have_cred) pool_->hold(*f.entry.cred);
-                }
-                if (can_retry) {
-                    auto& t = provider_of(f.entry.cred);
-                    if (t.begin(f.entry.req, f.entry.ref)) {
-                        f.provider = &t;
-                        f.started_ms = now_ms;
-                        ++f.switches;
-                        ++c_.retried;
-                        ++c_.async_started;
-                        OLY_LOG_WARN(gateway, "gw retry kind=async ref={} cls={} type={} "
-                                              "switch={} try={}",
-                                     f.entry.ref, error_class_name(info.cls), info.type,
-                                     decision.switch_key, f.switches);
-                        continue;   // 同一件已重新在途，别结算
-                    }
-                }
-            }
-            c.switch_count = f.switches;
-        } else {
-            c.switch_count = f.switches;
-        }
-
-        Entry e = std::move(f.entry);
-        in_flight_.erase(it);
-        ++c_.async_completed;
-        return settle(e, std::move(c), now_ms, 0);
+                    });
+                })) return false;
+    } else if (!target.begin(f.entry.req, attempt)) {
+        return false;
     }
-    return std::nullopt;
+    f.provider = &target;
+    f.attempt = attempt;
+    if (is_keyed(ref)) {
+        if (notified) async_->legacy.erase(ref);
+        else async_->legacy.insert(ref);
+    }
+    return true;
+}
+
+void Gateway::release(Entry& entry) {
+    if (pool_ != nullptr && entry.cred) pool_->release(*entry.cred);
+    entry.cred.reset();
+    if (ledger_ != nullptr && entry.estimate > 0.0) {
+        ledger_->release(entry.req.on_behalf_of.key(), entry.req.world_ref.key(), entry.estimate);
+        entry.estimate = 0.0;
+    }
+    if (grant_meter_ != nullptr && entry.grant != 0) {
+        grant_meter_->release(entry.req.on_behalf_of.key(), entry.grant);
+        entry.grant = 0;
+    }
+}
+
+Completion Gateway::expire(Entry& entry, const uint64_t now_ms, std::string provider,
+                           const bool in_flight) {
+    ++c_.expired;
+    release(entry);
+    if (entry.probe) record_outcome(false, now_ms);
+    if (in_flight) {
+        ++c_.async_aborted;
+        ++c_.failed;
+        ++c_.error_class[static_cast<std::size_t>(ErrorClass::Other)];
+    }
+    OLY_LOG_WARN(gateway, "gw expire ref={} inflight={}", entry.ref, in_flight);
+    Completion c;
+    c.request_ref = entry.ref;
+    c.provider = std::move(provider);
+    c.error = "gateway:deadline";
+    c.error_class = ErrorClass::Other;
+    c.error_type = "deadline";
+    return c;
+}
+
+// One attempt: nonblocking take or deadline reclamation, never both.
+std::optional<Completion> Gateway::poll_inflight(std::map<uint64_t, InFlight>::iterator it,
+                                                 const uint64_t now_ms) {
+    const auto cfg = compiled();
+    const uint32_t switch_cap = cfg->max_switch;
+    auto& f = it->second;
+    const auto wait = is_keyed(it->first) ? &async_->waits.find(it->first)->second : nullptr;
+    if ((f.entry.req.deadline_ms != 0 && now_ms >= f.entry.req.deadline_ms) ||
+        (wait != nullptr && Clock::now() >= wait->expiry)) {
+        f.provider->abort(f.attempt);
+        auto c = expire(f.entry, now_ms, f.provider->name(), true);
+        c.switch_count = f.switches;
+        in_flight_.erase(it);
+        return c;
+    }
+
+    auto got = f.provider->take(f.attempt);
+    if (!got) return std::nullopt;
+
+    Completion c = std::move(*got);
+    c.request_ref = f.entry.ref;
+    if (f.provider != nullptr && c.provider.empty()) c.provider = f.provider->name();
+    if (f.entry.cred.has_value() && pool_ != nullptr) {
+        const auto creds = pool_->credentials();
+        if (creds != nullptr && *f.entry.cred < creds->size()) {
+            c.credential_id = (*creds)[*f.entry.cred].id;
+        }
+    }
+
+    // ③ 失败重试：仍在异步面内完成（换号后重新 begin，不切换回同步）。
+    //    与同步路径同一矩阵、同一上限——只是"等待"从不发生在网关 loop 上。
+    if (!c.ok) {
+        const auto info = classify_error(c.error);
+        const auto decision = decide_retry(info, /*streamed=*/false);
+        const bool have_cred = pool_ != nullptr && f.entry.cred.has_value();
+        if (have_cred && decision.cooldown_ms > 0) {
+            pool_->cool_down(*f.entry.cred, now_ms, info.cls);
+            ++c_.cooldown_applied;
+        }
+        if (decision.retry && f.switches < switch_cap) {
+            if (have_cred) pool_->release(*f.entry.cred);
+            bool can_retry = true;
+            if (decision.switch_key) {
+                if (!have_cred) {
+                    can_retry = false;   // 无池形态没有号可换
+                } else {
+                    pool_->note_switch(*f.entry.cred);
+                    ++c_.switched;
+                    auto next = pool_->acquire(now_ms);
+                    if (!next.has_value()) {
+                        f.entry.cred.reset();
+                        can_retry = false;
+                    } else {
+                        f.entry.cred = next;
+                    }
+                }
+            } else {
+                if (decision.truncate) {
+                    std::size_t half = f.entry.req.prompt.size() / 2;
+                    while (half > 0 && (static_cast<unsigned char>(
+                                            f.entry.req.prompt[half]) & 0xC0) == 0x80) {
+                        --half;
+                    }
+                    f.entry.req.prompt.resize(half);
+                }
+                if (have_cred) pool_->hold(*f.entry.cred);
+            }
+            if (can_retry) {
+                auto& t = provider_of(f.entry.cred);
+                if (begin_attempt(f, t)) {
+                    f.started_ms = now_ms;
+                    ++f.switches;
+                    ++c_.retried;
+                    ++c_.async_started;
+                    OLY_LOG_WARN(gateway, "gw retry kind=async ref={} cls={} type={} "
+                                          "switch={} try={}",
+                                 f.entry.ref, error_class_name(info.cls), info.type,
+                                 decision.switch_key, f.switches);
+                    return std::nullopt;   // 同一件已重新在途，别结算
+                }
+            }
+        }
+        c.switch_count = f.switches;
+    } else {
+        c.switch_count = f.switches;
+    }
+
+    Entry e = std::move(f.entry);
+    in_flight_.erase(it);
+    ++c_.async_completed;
+    return settle(e, std::move(c), now_ms, 0);
 }
 
 // 统一结算：五态归档 / 释放号 / 计数 / 配额结算 / 熔断滑窗。
@@ -659,6 +950,10 @@ float Gateway::saturation() const noexcept {
 //   · 记录不落 lanes_（远程件不进队列：它的"队列"是客户端的 outbox）。
 uint64_t Gateway::submit_remote(CompletionRequest& req, const std::size_t lane,
                                 const uint64_t now_ms) {
+    if (remote_meta_.size() + legacy_remote_ready_.size() >= remote::kMailboxSlots) {
+        ++c_.remote_rejected;
+        return 0;
+    }
     if (remote_ == nullptr) {
         ++c_.remote_rejected;
         OLY_LOG_WARN_RATE(33, 4, gateway, "gw deny kind=byom_disabled lane={} total={}", lane,

@@ -9,7 +9,7 @@
 | 架构 | D0 身份主表归属 | 已完成 | 单一权威表；分片持引用；冻结只禁直写，`shard_*` 通路豁免 |
 | 架构 | D1 运行时建会话 | 已完成 | API 校验 → 分片 apply+publish → 回调装配 runtime |
 | 架构 | D2 lineage fork | 已完成 | 谱系与会话插入同 loop 原子；父链只读继承、不复制事件 |
-| 架构 | L1 会话迁移 | 重开待排期 | 审计确认确定性不禁止迁移；按「迁移事实 + 路由投影」批次实现，不复制事件 |
+| 架构 | L1 会话迁移 | 已接显式迁移 | 同进程按路由改绑；跨节点交接搬运运行态，但不等同于有集群写权栅栏的故障接管 |
 | 架构 | L3 身份多片 | 暂缓 | 与 D0 单一权威写权限冲突；仅当身份变更吞吐实测成为瓶颈再评估 |
 | 产品 | U-B4-1 删除传播 | 已决策 | 不沿 supersedes 传播；删除作用于条目不作用于主题 |
 | 产品 | U4 谓词词表 | 已完成 | 仅代码常量；canon 只能引用。U4 断言保证 canon 文本永不成为谓词键 |
@@ -179,12 +179,12 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 | M2 开放 | 技能开放 | 插件宿主（MCP 形态）、清单签名 | 技能目录 `StaticProvider` + `SkillCatalog` + ToolHost 接线已接（快照恒完整） |
 | M2 开放 | 开放 API | 只读 + 显式回复网关（独立审计与速率面） | **scope 限定的服务令牌已接**：`read`/`reply`/`admin` 三层、owner-only 签发、不可自我繁殖、迁移/恢复需 admin；未完成：OAuth/密码外接（真实 IdP）。bootstrap_token 门槛已接：**按令牌限流 + 独立审计读面已接**：GCRA 单原子按令牌指纹定容分桶、定容审计环去敏、owner-only + admin 读面 |
 | M2 开放 | 归档层 | 真实 PG sink、历史深查询、冷段对象存储 | **已装配**：`FileSink`（PG 同接口的换型实现）+ 归档线（预算表 archive）+ 会话/进程流登记 + `GET /v1/tier/status`；只镜像 durable 前缀、按流游标、重启零重发（e2e 证伪）。未完成：libpq 实例、按归档查询的深史 REST、冷段上传（接口在位、无生产者） |
-| M2 开放 | 多节点 | TLS、多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。未完成：跨节点会话迁移（需搬运运行态，非段副本接管）。TLS（OpenSSL + ssl::stream）与多路复用（v2 帧 request_id + call_many）已接；连接复用已接：每节点定容连接槽 +
+| M2 开放 | 多节点 | TLS、多路复用、跨节点迁移 | `src/rpc` 三种 Transport 共用同一 Handler/Channel：Local（直调）、Loop（FIFO 参照）、**TcpTransport/TcpServer**（长度前缀帧 + 定长头、单帧 ≤8MiB、连接/读写超时、坏帧即刻断开；测试覆盖 1MiB 载荷、4 线程并发、节点不可达、坏帧后仍可用）。**已装配**：`src/replica` 主备数据面（`OLY_REPLICA_PEER` 发送 / `OLY_REPLICA_LISTEN` 收包，两角色独立）——发送侧只送 durable 前缀且不存本地游标（每轮向备份要游标，杜绝"两侧各按各的游标切片"的静默缺段）；收包侧 `logdb::append_replicated` **验证而不重封链**（seq 连续 / prev_hash 接上本地链头 / hash 与规范字节一致，任一不符整批拒绝）；备份落盘布局 = 段存储原样，接管 = 用 `replica_root` 当 `store_root` 起一次恢复（e2e 真实 TCP 走完"追平 → 主下线 → 备份目录接管，消息一条不少"）。跨节点会话交接已接，仍缺跨节点写权栅栏和可中断恢复的切换协议。TLS（OpenSSL + ssl::stream）与多路复用（v2 帧 request_id + call_many）已接；连接复用已接：每节点定容连接槽 +
 陈旧检测/重连 + 传输层不重放业务 + `GET /v1/rpc/status`（反证三组覆盖）。`src/remote` BYOM 转发层已实现 |
 | M3 生态 | 市场 | 技能 / 世界模板发布审核流、二创血缘 | — |
 | M3 生态 | 商业 | 订阅档位 ↔ `quota.granted`、计费树对接 | **已接**：档位目录 → 计费树授予 → GrantMeter 第二道硬闸 → 进程流事实/启动重放 → owner-only REST 水位；计量随进程窗口重置（与既有 Ledger 同语义） |
 | M3 生态 | 串门 | —（首片已落地，见下） | 访客令牌只进独立 VisitRegistry（不进 Auth → 无法打普通 API）；公开场景切片只投影 canon + 有界消息尾窗；回归摘要确定性；进程流 visit.granted/returned 审计 |
-| M3 生态 | 规模 | 多节点水平扩展压测至集群目标、移动端 WS 调优 | 1k 会话冒烟；**规模压测触发架构审计**：连续两次内存崩溃，取证确认实现背弃 `≪ O(n)`/组提交收敛/`<10KB 热态` 三条原始约束，见 [06-scale-architecture-audit.md](06-scale-architecture-audit.md)。换出方案被否决为"掩盖根因"，改走结构性重构 P-A～P-F（审计/提案态，未落地） |
+| M3 生态 | 规模 | 多节点水平扩展压测至集群目标、移动端 WS 调优 | 已有 1k 会话冒烟。规模压测历史故障缺少可复核现场；已确认的成本结构和候选改造见 [06-scale-architecture-audit.md](06-scale-architecture-audit.md)，目标及验收顺序见 [07-vnext-architecture.md](07-vnext-architecture.md) |
 
 退出标准见 §13.1；公网前必须完成内容分级与审核举报闭环。
 

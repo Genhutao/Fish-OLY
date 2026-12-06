@@ -1,7 +1,10 @@
 // HTTP 供应商（OpenAI 兼容）的异步契约：begin 不阻塞、take 非阻塞、取走即删、
 // abort 后不复活。用本机回环 beast 服务器做被测上游——不依赖外网，结果确定。
+#include <oly/gateway/async.hpp>
 #include <oly/gateway/http_provider.hpp>
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/socket_base.hpp>
@@ -29,8 +32,8 @@ using tcp = net::ip::tcp;
 // close 监听套接字不会唤醒阻塞中的 accept，只能轮询）。
 class LoopbackServer {
 public:
-    LoopbackServer(std::string body, const unsigned status)
-        : acc_(io_), body_(std::move(body)), status_(status) {
+    LoopbackServer(std::string body, const unsigned status, bool echo = false)
+        : acc_(io_), body_(std::move(body)), status_(status), echo_(echo) {
         const tcp::endpoint ep{net::ip::make_address("127.0.0.1"), 0};
         acc_.open(ep.protocol());
         acc_.set_option(net::socket_base::reuse_address(true));
@@ -65,6 +68,12 @@ private:
             http::response<http::string_body> res{static_cast<http::status>(status_), 11};
             res.set(http::field::content_type, "application/json");
             res.body() = body_;
+            if (echo_) {
+                const auto content = req.body().find("shard-one") != std::string::npos
+                                         ? "shard-one" : "shard-two";
+                res.body() = std::string{R"({"choices":[{"message":{"content":")"} + content +
+                             R"("}}],"usage":{"prompt_tokens":7,"completion_tokens":3}})";
+            }
             res.prepare_payload();
             http::write(s, res, ec);
             s.shutdown(tcp::socket::shutdown_send, ec);
@@ -75,6 +84,7 @@ private:
     tcp::acceptor acc_;
     std::string body_;
     unsigned status_;
+    bool echo_;
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };
@@ -161,4 +171,68 @@ TEST_CASE("HTTP 供应商：abort 之后不复活，同步面明确拒绝", "[ga
     const auto sync = (*prov)->complete(req);
     REQUIRE_FALSE(sync.ok);
     REQUIRE(sync.error_type == "async_only");
+}
+
+TEST_CASE("HTTP notifies the correct owner when two gateway shards share one provider",
+          "[gateway-async][http]") {
+    using namespace std::chrono_literals;
+    LoopbackServer srv("", 200, true);
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = 4s;
+    cfg.io_threads = 2;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+
+    net::io_context owner1, owner2, caller;
+    gateway::Gateway gw1(**provider), gw2(**provider);
+    std::optional<gateway::GatewayAsync::RoundTrip> one, two;
+    std::exception_ptr e1, e2;
+    gateway::CompletionRequest r1, r2;
+    r1.prompt = "shard-one";
+    r2.prompt = "shard-two";
+    net::co_spawn(caller, gateway::GatewayAsync::async_complete(owner1.get_executor(), gw1,
+                  std::move(r1), 0, 5s), [&](std::exception_ptr e, auto trip) {
+        e1 = std::move(e);
+        one = std::move(trip);
+    });
+    net::co_spawn(caller, gateway::GatewayAsync::async_complete(owner2.get_executor(), gw2,
+                  std::move(r2), 0, 5s), [&](std::exception_ptr e, auto trip) {
+        e2 = std::move(e);
+        two = std::move(trip);
+    });
+    caller.poll();
+    owner1.poll();
+    owner2.poll();
+    REQUIRE(gw1.counters().async_started == 1);
+    REQUIRE(gw2.counters().async_started == 1);
+    // Both requests are registered before any response can reach the provider.
+    srv.start();
+    owner1.restart();
+    owner2.restart();
+    auto guard1 = net::make_work_guard(owner1);
+    auto guard2 = net::make_work_guard(owner2);
+    std::jthread thread1([&] { owner1.run(); });
+    std::jthread thread2([&] { owner2.run(); });
+    caller.run_for(6s);
+    guard1.reset();
+    guard2.reset();
+    thread1.join();
+    thread2.join();
+
+    REQUIRE_FALSE(e1);
+    REQUIRE_FALSE(e2);
+    REQUIRE(one);
+    REQUIRE(two);
+    CHECK_FALSE(one->ec);
+    CHECK_FALSE(two->ec);
+    REQUIRE(one->result);
+    REQUIRE(two->result);
+    CHECK(one->request_ref == two->request_ref);  // Public ids remain shard-local.
+    CHECK(one->result->text == "shard-one");
+    CHECK(two->result->text == "shard-two");
+    CHECK(one->result->tokens_in == 7);
+    CHECK(two->result->tokens_out == 3);
+    CHECK(gw1.counters().completed == 1);
+    CHECK(gw2.counters().completed == 1);
 }

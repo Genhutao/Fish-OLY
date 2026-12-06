@@ -1,25 +1,26 @@
 // OLY · exec —— writer 车道（组提交 + fsync 摊销，docs/04-engineering.md；预算表项
-// store_writer=1）。会话 loop 只把批 move 进有界队列：满即拒（提交方保留批、
-// 拍间重试 = 协作背压，不阻塞 loop、不无界占内存）；writer 线成组 append，
-// 每 store 恰一次 sync 收口（fsync 摊销）；完成后置 slot 并派发 notify
-// （完成回调回提交方 executor 才 on_commit——先持久后可见，05 §3）。
-// P23 核心：批携带 tier；Shadow = 落页缓存不收口（尾部窗口语义，读端容忍断尾）。
+// store_writer=1）。会话 loop 把批提交到有界车道：满则拒绝，提交方保留批，
+// 并可按 owner 订阅本车道的额度归还提示（不预留额度）；writer
+// 按 FIFO 机会合批，每个有成功写入的 SegmentStore 每组 sync 一次；共享域
+// 限定唯一 writer 车道，按后端上界逐段提交同域前缀。收口后置 slot 并派发完成（提交方 executor 上才
+// on_commit——先持久后可见，05 §3）。Shadow 只适用于 SegmentStore。
 #pragma once
 
 #include <oly/events/envelope.hpp>
+#include <oly/logdb/journal_domain.hpp>
 #include <oly/logdb/store.hpp>
 
-#include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace oly::exec {
@@ -27,8 +28,15 @@ namespace oly::exec {
 // P23 持久性层级（核心层；判定表 = session 侧 tier_of 批分类）
 enum class WriteTier : uint8_t { Durable, Shadow };
 
+using WriteTarget = logdb::WriteTarget;
+
 class WriterLane;
 class WriterPool;
+
+inline uint64_t writer_steady_us() noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 struct BatchSlot {
     std::mutex mu;
@@ -40,17 +48,27 @@ struct BatchSlot {
     bool ok = false;
     std::string error;
     uint64_t last_seq = 0;
+    // 诊断；提交方设起点，writer 写完其余时间后才 release done。
+    uint64_t submitted_at_us = 0;
+    uint64_t started_at_us = 0;
+    uint64_t finished_at_us = 0;
     // 提交方载荷（facts 随批走 writer 线，完成回调读回——单份驻留）
     std::shared_ptr<std::vector<events::EventEnvelope>> payload;
     // 完成派发（writer 线调用；executor 形态在此 post 回提交方 loop）
     std::function<void()> notify;
 };
 
+struct WriterCreditWaiter {
+    std::size_t owner;
+    std::function<void(std::size_t lane)> notify;
+};
+
 struct WriteBatch {
-    logdb::SegmentStore* store = nullptr;
+    WriteTarget target{};
     WriteTier tier = WriteTier::Durable;
     uint64_t submitted_ms = 0;
     std::shared_ptr<BatchSlot> slot;
+    std::shared_ptr<const WriterCreditWaiter> credit_waiter{};
 };
 
 // 提交面接口：单车道（WriterLane）与多车道（WriterPool）同形，
@@ -58,184 +76,90 @@ struct WriteBatch {
 class WriterSink {
 public:
     virtual ~WriterSink() = default;
-    // 满即拒：false = 在途上界已满（提交方保留批、拍间重试）
+    // 满即拒：false = 在途上界已满或已关闭（提交方保留批）。
     virtual bool try_submit(WriteBatch b) = 0;
-    // 排空：既有批全部收口（stores 须存活至此返回）
+    // 额度通知与实际提交共用物理目标的稳定路由。
+    virtual std::size_t lane_of(const WriteTarget&) const noexcept { return 0; }
+    virtual Result<void> activate_journal(logdb::JournalDomain&) {
+        return unexpected(err("exec:writer-unsupported", "writer has no shared journal lane"));
+    }
+    // 排空：既有批全部收口（写入目标须存活至此返回）。
     virtual void wait_idle() = 0;
 };
 
 class WriterLane final : public WriterSink {
 public:
     struct Options {
-        std::size_t capacity = 128;   // 在途批上界（背压面）
-        uint32_t coalesce_ms = 2;     // 组提交聚合窗（挂起时长上界构成项）
-        // 单组批数上界（可配）。它同时是"持锁搬队列"的
-        // 时长上界——一组越大，单次 sync 摊销越好，但搬队列时持 mu_ 越久（提交方
-        // 在 try_submit 上等待）。规模大的部署（批多、store 少）可调大换取更少 fsync。
+        std::size_t capacity = 128;   // 在途批（排队 + 正在收口）上界
+        uint32_t coalesce_ms = 2;     // 队首最多可等多久；有后续工作或停机即收口
+        // 单组批数上界（可配）。它同时是"持锁搬队列"的时长上界。
         std::size_t group_max = 64;
+        std::size_t credit_owners = 0;   // 按 owner 索引，0 表示不登记额度等待
     };
 
-    explicit WriterLane(Options opt = {}) : opt_(opt) {
-        worker_ = std::thread([this] { run(); });
-    }
-    ~WriterLane() { shutdown(); }
+    explicit WriterLane(Options opt = {}, std::size_t lane_index = 0);
+    ~WriterLane() override { shutdown(); }
     WriterLane(const WriterLane&) = delete;
     WriterLane& operator=(const WriterLane&) = delete;
 
-    // 满即拒：false = 在途上界已满（提交方保留批、拍间重试）；true = 已受理
-    bool try_submit(WriteBatch b) override {
-        {
-            std::lock_guard lk(mu_);
-            if (stopping_ || q_.size() >= opt_.capacity) {
-                overflows_.fetch_add(1, std::memory_order_relaxed);
-                return false;
-            }
-            q_.push_back(std::move(b));
-        }
-        cv_pop_.notify_one();
-        return true;
-    }
+    // 满即拒；可同时登记一次性额度通知。已关闭时不再登记。
+    bool try_submit(WriteBatch b) override;
+    std::size_t lane_of(const WriteTarget&) const noexcept override { return lane_index_; }
+    Result<void> activate_journal(logdb::JournalDomain& domain) override;
 
-    // 排空：既有批全部收口（stores 须存活至此返回）。停机序：先停提交方 loop，
-    // 再 wait_idle（无新批进入），随后方可析构 store 属主。
-    void wait_idle() override {
-        std::unique_lock lk(mu_);
-        cv_idle_.wait(lk, [&] { return (stopping_ || q_.empty()) && !busy_; });
-    }
+    // 排空包括回调；先停提交方 loop，再排空，随后方可析构 store 属主。
+    void wait_idle() override;
+    void shutdown() noexcept;
 
-    void shutdown() noexcept {
-        {
-            std::lock_guard lk(mu_);
-            if (stopping_) return;
-            stopping_ = true;
-        }
-        cv_pop_.notify_all();
-        cv_idle_.notify_all();
-        if (worker_.joinable()) worker_.join();
-    }
-
-    std::size_t queued() const noexcept {
-        std::lock_guard lk(mu_);
-        return q_.size();
-    }
+    std::size_t queued() const noexcept;
     uint64_t overflows() const noexcept { return overflows_.load(std::memory_order_relaxed); }
 
-    // 组提交观测（E3.1 摊销率的生产读数）：groups = 收口的组数，batches = 组内批总数，
-    // syncs = 实际 fsync 次数。摊销率 = batches / syncs，运维据此判断聚合窗是否偏小
-    // （≈1 说明每批各自 fsync，聚合窗没起作用）或容量是否该调。
+    // groups/batches 统计车道组；syncs 仅计 SegmentStore::sync 调用，
+    // journal_syncs 仅计 writer 触发的实际 journal 同步尝试（含失败，不计 open）。
     struct Stats {
         uint64_t groups = 0;
         uint64_t batches = 0;
         uint64_t syncs = 0;
+        uint64_t journal_syncs = 0;
     };
-    Stats stats() const noexcept {
-        std::lock_guard lk(stats_mu_);
-        return stats_;
-    }
+    Stats stats() const noexcept;
 
 private:
-    void run() {
-        std::vector<WriteBatch> group;
-        std::vector<logdb::SegmentStore*> touched;
-        for (;;) {
-            {
-                std::unique_lock lk(mu_);
-                cv_pop_.wait(lk, [&] { return stopping_ || !q_.empty(); });
-                if (stopping_ && q_.empty()) return;
-                busy_ = true;
-                group.clear();
-                group.push_back(std::move(q_.front()));
-                q_.pop_front();
-            }
-            // 组提交聚合窗：**仅当队列已空**才等待。已有存货说明 burst 正在到来，
-            // 立即成组即可；空闲时才等 coalesce_ms 摊薄 fsync——否则每次提交都白
-            // 避免低负载交互被延迟地板拖慢。
-            bool backlog = false;
-            {
-                std::lock_guard lk(mu_);
-                backlog = !q_.empty();
-            }
-            if (!backlog && opt_.coalesce_ms > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(opt_.coalesce_ms));
-            }
-            {
-                std::lock_guard lk(mu_);
-                while (!q_.empty() && group.size() < opt_.group_max) {
-                    group.push_back(std::move(q_.front()));
-                    q_.pop_front();
-                }
-            }
+    using Clock = std::chrono::steady_clock;
+    using CreditWaiter = std::shared_ptr<const WriterCreditWaiter>;
+    struct QueuedBatch {
+        WriteBatch batch;
+        Clock::time_point enqueued_at;
+        logdb::JournalWritePin journal_pin;
+    };
 
-            // 1) 成组落盘（不收口；Shadow 批 page_flush 进页缓存）
-            touched.clear();
-            for (auto& b : group) {
-                if (b.store == nullptr || b.slot == nullptr) continue;
-                auto r =
-                    b.store->write_batch(*b.slot->payload, b.tier == WriteTier::Shadow);
-                if (r.has_value() && std::find(touched.begin(), touched.end(), b.store) ==
-                                         touched.end()) {
-                    touched.push_back(b.store);
-                }
-                b.slot->last_seq =
-                    b.slot->payload->empty() ? 0 : b.slot->payload->back().seq;
-                b.slot->ok = r.has_value();
-                b.slot->error = r.has_value() ? std::string{} : r.error().message;
-            }
-            // 2) 组提交收口：每 store 恰一次 fsync（Durable 语义；Shadow 随后继收口）
-            // P6：fsync 失败（磁盘满/IO 错误）必须让该 store 上的批判为失败——
-            // 否则上层以为已持久；必须检查返回值，崩溃不得丢已应答事件。
-            for (auto* s : touched) {
-                const auto r = s->sync();
-                if (r) continue;
-                for (auto& b : group) {
-                    if (b.slot != nullptr && b.store == s) {
-                        b.slot->ok = false;
-                        b.slot->error = r.error().message;
-                    }
-                }
-            }
-            {
-                std::lock_guard lk(stats_mu_);
-                ++stats_.groups;
-                stats_.batches += group.size();
-                stats_.syncs += touched.size();
-            }
-            // 3) 先持久后可见：收口后才派发完成（notify → 提交方 loop 才 on_commit）
-            for (auto& b : group) {
-                if (b.slot == nullptr) continue;
-                {
-                    std::lock_guard lk(b.slot->mu);
-                    b.slot->done.store(true, std::memory_order_release);
-                }
-                b.slot->cv.notify_all();
-                if (b.slot->notify) b.slot->notify();
-            }
-            {
-                std::lock_guard lk(mu_);
-                busy_ = !q_.empty();   // 队列仍有存货 → 立即再取（wait 不空等）
-                if (!busy_) cv_idle_.notify_all();
-            }
-        }
-    }
+    void run();
 
-    Options opt_;
+    const Options opt_;
+    const std::size_t lane_index_;
+    // 活域强持有令牌；析构并重建 lane 也不能重用旧写权。
+    const std::shared_ptr<const void> journal_owner_ = std::make_shared<const unsigned char>(0);
     mutable std::mutex mu_;
     std::condition_variable cv_pop_;
     std::condition_variable cv_idle_;
-    std::deque<WriteBatch> q_;
-    std::thread worker_;
+    std::vector<QueuedBatch> q_;   // capacity 大小的 FIFO 环
+    std::size_t head_ = 0;
+    std::size_t queued_ = 0;
+    std::size_t outstanding_ = 0;
+    std::vector<CreditWaiter> waiters_;
+    bool has_waiters_ = false;
     bool stopping_ = false;
-    bool busy_ = false;
+    bool notifying_ = false;
     std::atomic<uint64_t> overflows_{0};
     mutable std::mutex stats_mu_;
     Stats stats_;
+    std::thread worker_;
 };
 
 // ── 多车道写池（docs/04-engineering.md）────────────────────────────────────────
-// 全局单写线的问题：所有 store 的 fsync 串在同一线程，会话一多就排队。
-// 分片原则：**按 store 恒定路由**——同一 store 恒落同一 lane，故该 store 的事件
-// 顺序与单 lane 逐位一致；跨 store 的 fsync 并行。每 lane 独立有界队列与背压，
-// 某 store 打满只影响本 lane。线程门禁登记为固定预算角色（lanes 装配期定容）。
+// 全局单写线的问题：所有存储域的 fsync 串在同一线程，会话一多就排队。
+// 按物理对象指针恒定路由：同一 SegmentStore 或 SharedJournal 恒落同一 lane，
+// 同域保持 FIFO，跨域可并行。每 lane 独立有界队列与背压；线程在装配期定容。
 class WriterPool final : public WriterSink {
 public:
     struct Options {
@@ -247,6 +171,7 @@ public:
         uint64_t batches = 0;
         uint64_t syncs = 0;
         uint64_t overflows = 0;
+        uint64_t journal_syncs = 0;
     };
 
     explicit WriterPool(Options opt = {});
@@ -255,6 +180,8 @@ public:
     WriterPool& operator=(const WriterPool&) = delete;
 
     bool try_submit(WriteBatch b) override;
+    std::size_t lane_of(const WriteTarget& target) const noexcept override;
+    Result<void> activate_journal(logdb::JournalDomain& domain) override;
     void wait_idle() override;
     void shutdown() noexcept;   // 幂等；wait_idle 后调用
 
@@ -262,7 +189,6 @@ public:
     Stats stats() const noexcept;
 
 private:
-    std::size_t lane_of(const logdb::SegmentStore* store) const noexcept;
     std::vector<std::unique_ptr<WriterLane>> lanes_;
 };
 
