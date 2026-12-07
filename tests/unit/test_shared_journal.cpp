@@ -557,6 +557,54 @@ TEST_CASE("shared journal repairs an interrupted trailing rollover header", "[lo
     REQUIRE(all->size() == 2);
 }
 
+TEST_CASE("shared journal rebuilds a corrupt base-only manifest and rejects it after rollover",
+          "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    const auto manifest = std::filesystem::path(temp.path.string() + ".manifest");
+    const auto id = stream(StreamKind::Session, 1);
+    const auto corrupt_manifest = [&] {
+        std::ofstream out(manifest, std::ios::binary | std::ios::trunc);
+        REQUIRE(out);
+        std::array<char, 64> junk{};
+        junk.fill('\x7f');
+        out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+    };
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        std::array<EventEnvelope, 1> one{fact(id, 0)};
+        std::array<JournalBatch, 1> batch{JournalBatch{one}};
+        REQUIRE(journal.commit_ready(batch));
+    }
+    // No rollover segments: both slots may be lost without ambiguity, so open rebuilds.
+    corrupt_manifest();
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        CHECK((*opened)->durable_seq(id) == 0);
+    }
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        for (uint64_t i = 1; i < 3; ++i) {
+            std::array<EventEnvelope, 1> one{fact(id, i)};
+            std::array<JournalBatch, 1> batch{JournalBatch{one}};
+            REQUIRE(journal.commit_ready(batch));
+        }
+        CHECK(journal.segment_count() == 2);
+    }
+    // Once rollover segments exist, losing both slots is indistinguishable from loss.
+    corrupt_manifest();
+    const auto rejected = SharedJournal::open(temp.path, options);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "logdb:corrupt");
+}
+
 TEST_CASE("shared journal read windows are bounded and can be continued", "[logdb][journal]") {
     const TempJournal temp;
     auto opened = SharedJournal::open(temp.path);
