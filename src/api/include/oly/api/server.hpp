@@ -98,6 +98,12 @@ struct ServerConfig {
     bool durable_message_receipts = false;
     // Local strict session storage at store_root/session.wal (no segment fallback).
     bool shared_session_journal = false;
+    // Shared journal rollover bounds (only when shared_session_journal is true).
+    // Total capacity is max_file_bytes * max_segments; a full segment rolls to
+    // session.wal.NNNNNN and capacity exhaustion rejects new commits.
+    std::uint64_t shared_journal_max_file_bytes = 512ull << 20;
+    std::size_t shared_journal_max_group_bytes = 8u << 20;
+    std::uint32_t shared_journal_max_segments = 64;
     bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
     bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
     std::size_t session_loops = 2;

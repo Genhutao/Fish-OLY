@@ -39,6 +39,8 @@ private:
 class JournalDomain final : public std::enable_shared_from_this<JournalDomain> {
 public:
     static Result<std::shared_ptr<JournalDomain>> open(const std::filesystem::path& path);
+    static Result<std::shared_ptr<JournalDomain>> open(const std::filesystem::path& path,
+                                                       SharedJournal::Options options);
     // For assembly. Repeated bindings share the journal's authoritative stream cursor.
     Result<std::shared_ptr<StreamLog>> bind(const events::StreamRef& stream);
     // Confirmed streams at entry, for startup discovery. No visibility is granted by this list.

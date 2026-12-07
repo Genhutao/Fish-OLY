@@ -4211,6 +4211,28 @@ events::StreamRef identity_stream_ref() {
     return ref;
 }
 
+// Segment 0 keeps the historical base name; rollover segments are
+// session.wal.NNNNNN with a non-zero six-digit ordinal. The manifest names the
+// active segment so a deleted tail is detectable.
+bool shared_journal_manifest_name(const std::string_view name) {
+    return name == "session.wal.manifest";
+}
+
+bool shared_journal_segment_name(const std::string_view name) {
+    constexpr std::string_view base = "session.wal";
+    if (name == base) return true;
+    if (name.size() != base.size() + 7 || !name.starts_with(base) ||
+        name[base.size()] != '.') {
+        return false;
+    }
+    uint32_t value = 0;
+    for (std::size_t i = base.size() + 1; i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+        value = value * 10 + static_cast<uint32_t>(name[i] - '0');
+    }
+    return value != 0;
+}
+
 // Return whether the WAL already exists. Inspect without opening or creating any storage.
 Result<bool> verify_session_storage(const ServerConfig& cfg) {
     if (cfg.shared_session_journal) {
@@ -4227,55 +4249,71 @@ Result<bool> verify_session_storage(const ServerConfig& cfg) {
         }
     }
 
-    const auto wal = cfg.store_root / "session.wal";
-    const auto wal_st = storage_status(wal);
-    if (!wal_st) return unexpected(wal_st.error());
-    const bool has_wal = fs::exists(*wal_st);
-    if (!cfg.shared_session_journal) {
-        if (has_wal) {
-            return unexpected(err("api:shared-session-journal-present", "session.wal exists; enable the shared session journal to reopen it"));
-        }
-        return false;
-    }
-    if (has_wal && !fs::is_regular_file(*wal_st)) {
-        return unexpected(err("api:session-storage", "session.wal must be a regular file"));
-    }
-
     const auto root = storage_status(cfg.store_root);
     if (!root) return unexpected(root.error());
     if (cfg.store_root.empty() || (fs::exists(*root) && !fs::is_directory(*root))) {
         return unexpected(err("api:session-storage", "shared session store root must be a directory"));
     }
 
+    std::error_code ec;
+    if (!cfg.shared_session_journal) {
+        // Segment mode keeps arbitrary per-session directories in store_root. Only a
+        // shared journal file is a conflict; do not validate the rest of the tree here.
+        bool found = false;
+        if (fs::exists(*root)) {
+            const fs::directory_iterator end;
+            for (fs::directory_iterator it(cfg.store_root, ec); !ec && it != end; it.increment(ec)) {
+                const auto name = it->path().filename().string();
+                if (shared_journal_segment_name(name) || shared_journal_manifest_name(name)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (ec) return unexpected(err("api:session-storage", "cannot list store root: " + ec.message()));
+        }
+        if (found) {
+            return unexpected(err("api:shared-session-journal-present", "shared session journal exists; enable the shared session journal to reopen it"));
+        }
+        return false;
+    }
+
     const auto unknown = [](const fs::path& path) {
         return unexpected(err("api:session-storage", "legacy or unexpected entry in shared session storage: " + path.string()));
     };
-    std::error_code ec;
+    bool has_wal = false;
     if (fs::exists(*root)) {
         const fs::directory_iterator end;
         for (fs::directory_iterator it(cfg.store_root, ec); !ec && it != end; it.increment(ec)) {
             const auto& path = it->path();
-            if (path.filename() == "session.wal" && has_wal) continue;
-            if (path.filename() != "process") return unknown(path);
+            const auto name = path.filename().string();
+            if (shared_journal_segment_name(name) || shared_journal_manifest_name(name)) {
+                const auto st = storage_status(path);
+                if (!st) return unexpected(st.error());
+                if (!fs::is_regular_file(*st)) return unknown(path);
+                if (fs::hard_link_count(path, ec) != 1 || ec) {
+                    return unexpected(err("api:session-storage", name + " must have exactly one link"));
+                }
+                has_wal = true;
+                continue;
+            }
+            if (name != "process") return unknown(path);
             // The process stream is the only non-session metadata inside store_root.
             const auto st = storage_status(path);
             if (!st) return unexpected(st.error());
             if (!fs::is_directory(*st)) return unknown(path);
             for (fs::directory_iterator meta(path, ec); !ec && meta != end; meta.increment(ec)) {
-                const auto name = meta->path().filename().string();
+                const auto meta_name = meta->path().filename().string();
                 const auto type = storage_status(meta->path());
                 if (!type) return unexpected(type.error());
-                if (!fs::is_regular_file(*type) || name.size() != 16 || !name.starts_with("seg-") ||
-                    !name.ends_with(".log") || name.find_first_not_of("0123456789", 4) != 12) {
+                if (!fs::is_regular_file(*type) || meta_name.size() != 16 ||
+                    !meta_name.starts_with("seg-") || !meta_name.ends_with(".log") ||
+                    meta_name.find_first_not_of("0123456789", 4) != 12) {
                     return unknown(meta->path());
                 }
             }
             if (ec) break;
         }
         if (ec) return unexpected(err("api:session-storage", "cannot list store root: " + ec.message()));
-    }
-    if (has_wal && (fs::hard_link_count(wal, ec) != 1 || ec)) {
-        return unexpected(err("api:session-storage", "session.wal must have exactly one link"));
     }
 
     // Snapshots and the derived memory dump must not share (or overwrite) the WAL directory.
@@ -4429,7 +4467,12 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     s->impl_->process_stream_ =
         std::make_unique<process::ProcessStream>(std::move(ps.value()));
     if (cfg.shared_session_journal) {
-        auto journal = logdb::JournalDomain::open(cfg.store_root / "session.wal");
+        logdb::SharedJournal::Options journal_options;
+        journal_options.max_file_bytes = cfg.shared_journal_max_file_bytes;
+        journal_options.max_group_bytes = cfg.shared_journal_max_group_bytes;
+        journal_options.max_segments = cfg.shared_journal_max_segments;
+        auto journal = logdb::JournalDomain::open(cfg.store_root / "session.wal",
+                                                  journal_options);
         if (!journal) return unexpected(journal.error());
         s->shared_session_journal_ = std::move(*journal);
         auto identity = s->shared_session_journal_->bind(identity_stream_ref());

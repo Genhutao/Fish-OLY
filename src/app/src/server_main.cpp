@@ -188,6 +188,13 @@ int main(const int argc, char** argv) {
         }
         cfg.shared_session_journal = value == "1";
     }
+    // 共享日志滚段容量：单段上限只能下调（默认 512 MiB），段数上限即总容量倍数。
+    cfg.shared_journal_max_file_bytes = size_from_env(
+        "OLY_SHARED_JOURNAL_MAX_FILE_BYTES", 512ull << 20, 1u << 20, 512ull << 20);
+    cfg.shared_journal_max_group_bytes = size_from_env(
+        "OLY_SHARED_JOURNAL_MAX_GROUP_BYTES", 8u << 20, 64u << 10, 8u << 20);
+    cfg.shared_journal_max_segments = static_cast<uint32_t>(
+        size_from_env("OLY_SHARED_JOURNAL_MAX_SEGMENTS", 64, 1, 4096));
     bool shared_reopen = false;
     if (cfg.shared_session_journal) {
         std::error_code ec;

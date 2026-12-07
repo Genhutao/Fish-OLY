@@ -160,6 +160,13 @@ Result<std::shared_ptr<JournalDomain>> JournalDomain::open(const std::filesystem
     return std::shared_ptr<JournalDomain>(new JournalDomain(std::move(*journal)));
 }
 
+Result<std::shared_ptr<JournalDomain>> JournalDomain::open(const std::filesystem::path& path,
+                                                           SharedJournal::Options options) {
+    auto journal = SharedJournal::open(path, options);
+    if (!journal) return unexpected(journal.error());
+    return std::shared_ptr<JournalDomain>(new JournalDomain(std::move(*journal)));
+}
+
 Result<std::shared_ptr<StreamLog>> JournalDomain::bind(const events::StreamRef& stream) {
     auto cursor = journal_->pin_cursor(stream);
     if (!cursor) return unexpected(cursor.error());

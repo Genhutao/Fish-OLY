@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <utility>
 
 #include <fcntl.h>
@@ -45,6 +47,7 @@ constexpr std::size_t kMinRecordBytes = kU32 + kEnvelopeBase;
 constexpr std::size_t kMinGroupBytes = kGroupOverhead + kU32 + kMinRecordBytes;
 constexpr std::size_t kMaxReadRecords = 4096;
 constexpr std::size_t kMaxReadBytes = SharedJournal::Options{}.max_group_bytes;
+constexpr std::size_t kMaxSegments = 4096;
 static_assert(SharedJournal::Options{}.max_file_bytes <= static_cast<uint64_t>(std::numeric_limits<long>::max()));
 static_assert(SharedJournal::Options{}.max_file_bytes <= std::numeric_limits<uint32_t>::max());
 
@@ -223,6 +226,99 @@ Result<void> check_end(std::FILE* file, uint64_t size) {
     return {};
 }
 
+std::filesystem::path segment_path(const std::filesystem::path& base, const uint32_t ordinal) {
+    if (ordinal == 0) return base;
+    char suffix[16];
+    std::snprintf(suffix, sizeof(suffix), ".%06u", ordinal);
+    return std::filesystem::path(base.string() + suffix);
+}
+
+// Segment 0 keeps the historical base name. Rollover segments use exactly six
+// decimal digits and a non-zero ordinal; ".000000" is not an alias for the base.
+std::optional<uint32_t> segment_ordinal(const std::string_view base_name,
+                                        const std::string_view name) {
+    if (name == base_name) return 0;
+    if (name.size() != base_name.size() + 7 || !name.starts_with(base_name) ||
+        name[base_name.size()] != '.') {
+        return std::nullopt;
+    }
+    uint32_t value = 0;
+    for (std::size_t i = base_name.size() + 1; i < name.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return std::nullopt;
+        value = value * 10 + static_cast<uint32_t>(name[i] - '0');
+    }
+    if (value == 0) return std::nullopt;
+    return value;
+}
+
+Result<void> truncate_to_zero(std::FILE* file) {
+#ifdef _WIN32
+    const auto fd = ::_fileno(file);
+#else
+    const auto fd = ::fileno(file);
+#endif
+    if (fd < 0) return unexpected(err("logdb:io", "cannot get journal descriptor"));
+#ifdef _WIN32
+    if (::_chsize_s(fd, 0) != 0) return unexpected(err("logdb:io", "cannot truncate journal"));
+#else
+    if (::ftruncate(fd, 0) != 0) return unexpected(err("logdb:io", "cannot truncate journal"));
+#endif
+    if (std::fseek(file, 0, SEEK_SET) != 0) return unexpected(err("logdb:io", "journal seek failed"));
+    return {};
+}
+
+Result<void> write_header(std::FILE* file) {
+    codec::Encoder header;
+    header.raw(kMagic);
+    header.u32(kVersion);
+    header.u32(crc32c(header.span()));
+    if (std::fwrite(header.span().data(), 1, header.size(), file) != header.size()) {
+        return unexpected(err("logdb:io", "journal header write failed"));
+    }
+    return {};
+}
+
+// The manifest is a two-slot, CRC-protected pointer to the active segment.
+// Alternating generations survive a torn slot write without an atomic rename.
+constexpr std::array kManifestMagic{std::byte{'O'}, std::byte{'L'}, std::byte{'Y'}, std::byte{'J'},
+                                    std::byte{'M'}, std::byte{'A'}, std::byte{'N'}, std::byte{0}};
+constexpr uint32_t kManifestVersion = 1;
+constexpr std::size_t kManifestSlotBytes = 32;
+constexpr std::size_t kManifestBytes = 2 * kManifestSlotBytes;
+constexpr std::size_t kManifestCrcOffset = 20;   // magic + version + generation + active
+
+struct ManifestSlot {
+    bool valid = false;
+    uint32_t generation = 0;
+    uint32_t active = 0;
+};
+
+ManifestSlot parse_manifest_slot(std::span<const std::byte> slot) {
+    if (slot.size() < kManifestSlotBytes) return {};
+    codec::Decoder fields(slot.first(kManifestSlotBytes));
+    if (!std::ranges::equal(fields.raw(kManifestMagic.size()), kManifestMagic)) return {};
+    if (fields.u32() != kManifestVersion) return {};
+    const auto generation = fields.u32();
+    const auto active = fields.u32();
+    const auto crc = fields.u32();
+    if (crc != crc32c(slot.first(kManifestCrcOffset))) return {};
+    return {true, generation, active};
+}
+
+Result<std::vector<ManifestSlot>> read_manifest(std::FILE* file) {
+    std::array<std::byte, kManifestBytes> bytes{};
+    const auto got = std::fread(bytes.data(), 1, bytes.size(), file);
+    if (std::ferror(file) != 0) {
+        return unexpected(err("logdb:io", "journal manifest read failed"));
+    }
+    std::vector<ManifestSlot> slots;
+    for (std::size_t offset = 0; offset + kManifestSlotBytes <= got;
+         offset += kManifestSlotBytes) {
+        slots.push_back(parse_manifest_slot(std::span{bytes}.subspan(offset, kManifestSlotBytes)));
+    }
+    return slots;
+}
+
 bool valid_kind(const events::EventEnvelope& event) {
     const auto stream = event.stream.kind;
     const auto kind = event.kind;
@@ -261,6 +357,7 @@ struct StreamLess {
 struct Record {
     uint32_t offset;
     uint32_t bytes;
+    uint32_t segment;
     ContentId hash;   // trusted in-memory anchor, verifies a directed read without reading its group
 };
 
@@ -299,10 +396,20 @@ struct SealedHead {
     ContentId hash;
 };
 
+struct Segment {
+    std::filesystem::path path;
+    File file;
+    ReaderFile reader{};
+    uint64_t bytes = 0;
+};
+
 }   // namespace
 
 struct SharedJournal::Impl {
-    Impl(File f, Options opts) : file(std::move(f)), options(opts) {}
+    Impl(std::filesystem::path base, Options opts)
+        : base_path(std::move(base)),
+          manifest_path(base_path.string() + ".manifest"),
+          options(opts) {}
 
     Result<void> sync(std::FILE* target) {
         attempts.fetch_add(1, std::memory_order_relaxed);
@@ -313,7 +420,23 @@ struct SharedJournal::Impl {
         return {};
     }
 
-    Result<void> recover_group(std::span<const std::byte> frame, uint64_t offset) {
+    Result<void> initialize_segment(Segment& segment) {
+        if (auto r = truncate_to_zero(segment.file.get()); !r) return r;
+        if (auto r = write_header(segment.file.get()); !r) return r;
+        if (auto r = check_end(segment.file.get(), kHeaderBytes); !r) return r;
+        if (auto r = sync(segment.file.get()); !r) return r;
+#ifndef _WIN32
+        // POSIX file sync does not persist the directory entry.
+        auto parent = open_parent(segment.path);
+        if (!parent) return unexpected(parent.error());
+        if (auto r = sync(parent->get()); !r) return r;
+#endif
+        segment.bytes = kHeaderBytes;
+        return {};
+    }
+
+    Result<void> recover_group(std::span<const std::byte> frame, uint64_t offset,
+                               uint64_t& group_ordinal, uint32_t segment_index) {
         const auto covered = frame.first(frame.size() - kU32);
         codec::Decoder trailer(frame.last(kU32));
         if (crc32c(covered) != trailer.u32()) {
@@ -321,7 +444,7 @@ struct SharedJournal::Impl {
         }
         codec::Decoder data(covered);
         (void)data.u32();   // its value has already been used to bound and read exactly this frame
-        if (data.u64() != next_group) {
+        if (data.u64() != group_ordinal) {
             return unexpected(err("logdb:corrupt", "journal group ordinal discontinuity"));
         }
         const auto batches = data.u32();
@@ -352,7 +475,8 @@ struct SharedJournal::Impl {
                 if (fact->seq != stream.size() || fact->prev_hash != prev) {
                     return unexpected(err("logdb:corrupt", "journal sequence or hash chain discontinuity"));
                 }
-                stream.push_back(Record{static_cast<uint32_t>(record_offset), size, fact->hash});
+                stream.push_back(Record{static_cast<uint32_t>(record_offset), size, segment_index,
+                                        fact->hash});
             }
         }
         if (!data.ok() || data.remaining() != 0) {
@@ -361,10 +485,20 @@ struct SharedJournal::Impl {
         return {};
     }
 
-    Result<void> recover(uint64_t size) {
-        if (size < kHeaderBytes) return unexpected(err("logdb:corrupt", "missing journal header"));
+    // A trailing rollover segment whose header was interrupted is safe to reinitialize:
+    // no group can exist before the header is synced. Every other short file is corrupt.
+    Result<uint64_t> recover_segment(Segment& segment, uint32_t segment_index, bool last,
+                                     bool created) {
+        const auto size = segment.bytes;
+        if (size < kHeaderBytes) {
+            if (!last || (segment_index == 0 && !created)) {
+                return unexpected(err("logdb:corrupt", "missing journal header"));
+            }
+            if (auto r = initialize_segment(segment); !r) return unexpected(r.error());
+            return uint64_t{0};
+        }
         std::array<std::byte, kHeaderBytes> header{};
-        if (auto r = read_exact(file.get(), header); !r) return r;
+        if (auto r = read_exact(segment.file.get(), header); !r) return unexpected(r.error());
         codec::Decoder fields(header);
         if (!std::ranges::equal(fields.raw(kMagic.size()), kMagic) || fields.u32() != kVersion ||
             fields.u32() != crc32c(std::span{header}.first(kHeaderBytes - kU32))) {
@@ -372,24 +506,142 @@ struct SharedJournal::Impl {
         }
         std::vector<std::byte> frame;
         uint64_t offset = kHeaderBytes;
+        uint64_t group_ordinal = 0;
         while (offset < size) {
             if (size - offset < kMinGroupBytes) {
                 return unexpected(err("logdb:corrupt", "truncated journal group"));
             }
             std::array<std::byte, kU32> prefix{};
-            if (auto r = read_exact(file.get(), prefix); !r) return r;
+            if (auto r = read_exact(segment.file.get(), prefix); !r) return unexpected(r.error());
             const auto bytes = codec::Decoder(prefix).u32();
             if (bytes < kMinGroupBytes || bytes > options.max_group_bytes || bytes > size - offset) {
                 return unexpected(err("logdb:corrupt", "invalid journal group size"));
             }
             frame.resize(bytes);
             std::ranges::copy(prefix, frame.begin());
-            if (auto r = read_exact(file.get(), std::span{frame}.subspan(kU32)); !r) return r;
-            if (auto r = recover_group(frame, offset); !r) return r;
-            ++next_group;
+            if (auto r = read_exact(segment.file.get(), std::span{frame}.subspan(kU32)); !r) {
+                return unexpected(r.error());
+            }
+            if (auto r = recover_group(frame, offset, group_ordinal, segment_index); !r) {
+                return unexpected(r.error());
+            }
+            ++group_ordinal;
             offset += bytes;
         }
-        return check_end(file.get(), size);
+        if (auto r = check_end(segment.file.get(), size); !r) return unexpected(r.error());
+        return group_ordinal;
+    }
+
+    Result<void> load_manifest() {
+        std::error_code ec;
+        if (!std::filesystem::exists(manifest_path, ec)) {
+            if (ec) return unexpected(err("logdb:io", "cannot stat journal manifest"));
+            return {};
+        }
+        auto opened = open_exclusive(manifest_path);
+        if (!opened) return unexpected(opened.error());
+        if (opened->created) {
+            return unexpected(err("logdb:corrupt", "journal manifest appeared during open"));
+        }
+        manifest_file = std::move(opened->file);
+        auto slots = read_manifest(manifest_file.get());
+        if (!slots) return unexpected(slots.error());
+        ManifestSlot best;
+        for (const auto& slot : *slots) {
+            if (slot.valid && (!best.valid || slot.generation > best.generation)) best = slot;
+        }
+        if (!best.valid) {
+            // A base-only root may have an empty/partial manifest from an interrupted
+            // initial write. Rollover segments make that indistinguishable from loss.
+            if (segments.size() > 1) {
+                return unexpected(err("logdb:corrupt", "journal manifest is missing or corrupt"));
+            }
+            manifest_present = false;
+            manifest_generation = 0;
+            manifest_active = 0;
+            return {};
+        }
+        manifest_present = true;
+        manifest_generation = best.generation;
+        manifest_active = best.active;
+        return {};
+    }
+
+    Result<void> write_manifest(const uint32_t active_segment) {
+        if (active_segment >= options.max_segments) {
+            return unexpected(err("logdb:limit", "journal manifest segment ordinal is out of range"));
+        }
+        if (!manifest_file) {
+            auto opened = open_exclusive(manifest_path);
+            if (!opened) return unexpected(opened.error());
+            if (!opened->created) {
+                return unexpected(err("logdb:corrupt", "journal manifest appeared during open"));
+            }
+            manifest_file = std::move(opened->file);
+            manifest_generation = 0;
+        }
+        const auto generation = ++manifest_generation;
+        const auto slot_index = generation % 2;
+        std::array<std::byte, kManifestSlotBytes> slot{};
+        codec::Encoder fields;
+        fields.raw(kManifestMagic);
+        fields.u32(kManifestVersion);
+        fields.u32(generation);
+        fields.u32(active_segment);
+        fields.u32(crc32c(fields.span()));
+        std::copy(fields.span().begin(), fields.span().end(), slot.begin());
+        const auto offset = static_cast<long>(slot_index * kManifestSlotBytes);
+        if (std::fseek(manifest_file.get(), offset, SEEK_SET) != 0) {
+            return unexpected(err("logdb:io", "journal manifest seek failed"));
+        }
+        if (std::fwrite(slot.data(), 1, slot.size(), manifest_file.get()) != slot.size()) {
+            return unexpected(err("logdb:io", "journal manifest write failed"));
+        }
+        if (auto r = sync(manifest_file.get()); !r) return r;
+#ifndef _WIN32
+        auto parent = open_parent(manifest_path);
+        if (!parent) return unexpected(parent.error());
+        if (auto r = sync(parent->get()); !r) return r;
+#endif
+        manifest_present = true;
+        manifest_active = active_segment;
+        return {};
+    }
+
+    Result<void> roll_segment() {
+        if (segments.size() >= options.max_segments) {
+            return unexpected(err("logdb:limit", "journal segment capacity exhausted"));
+        }
+        // Establish the manifest before the first rollover so a later deletion of the
+        // trailing segment is detectable. The pointer is advanced only after the new
+        // segment's header is durable.
+        if (!manifest_present) {
+            if (auto r = write_manifest(static_cast<uint32_t>(active)); !r) return r;
+        }
+        const auto ordinal = static_cast<uint32_t>(segments.size());
+        const auto path = segment_path(base_path, ordinal);
+        auto opened = open_exclusive(path);
+        if (!opened) return unexpected(opened.error());
+        if (!opened->created) {
+            return unexpected(err("logdb:corrupt", "journal rollover target already exists"));
+        }
+        Segment segment{path, std::move(opened->file), {}, 0};
+        auto reader = open_position_reader(segment.file.get());
+        if (!reader) return unexpected(reader.error());
+        segment.reader = std::move(*reader);
+        if (auto r = initialize_segment(segment); !r) return unexpected(r.error());
+        if (auto r = write_manifest(ordinal); !r) return r;
+        {
+            // Readers resolve a record's segment under this lock; publishing the
+            // vector element must not race with their shared access.
+            const std::unique_lock lock(index_mu);
+            total_bytes.fetch_add(segment.bytes, std::memory_order_relaxed);
+            segments.push_back(std::move(segment));
+            active = segments.size() - 1;
+        }
+        file_bytes = kHeaderBytes;
+        next_group = 0;
+        return {};
     }
 
     StreamPrefix snapshot_prefix(const events::StreamRef& stream, uint64_t before) const {
@@ -400,16 +652,23 @@ struct SharedJournal::Impl {
         return {&records, static_cast<std::size_t>(std::min<uint64_t>(before, records.size()))};
     }
 
-    File file;
-    ReaderFile reader{};
+    std::filesystem::path base_path;
+    std::filesystem::path manifest_path;
+    std::vector<Segment> segments;
+    std::size_t active = 0;
     const Options options;
     std::atomic<uint64_t> attempts{0};
     mutable std::shared_mutex index_mu;
     StreamIndex index;
     EmptyCursors empty_cursors;
     // Only the external writer accesses the append position and failure state.
-    uint64_t file_bytes = 0;
-    uint64_t next_group = 0;
+    std::atomic<uint64_t> total_bytes{0};
+    uint64_t file_bytes = 0;   // active segment bytes
+    uint64_t next_group = 0;   // active segment's next group ordinal
+    File manifest_file;
+    bool manifest_present = false;
+    uint32_t manifest_generation = 0;
+    uint32_t manifest_active = 0;
     bool stopped = false;
 };
 
@@ -422,43 +681,131 @@ Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem
 
 Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem::path& path,
                                                            Options options) {
-    if (path.empty() || options.max_file_bytes < kHeaderBytes ||
-        options.max_file_bytes > Options{}.max_file_bytes || options.max_group_bytes < kMinGroupBytes ||
-        options.max_group_bytes > Options{}.max_group_bytes) {
+    if (path.empty() || options.max_file_bytes < kHeaderBytes + kMinGroupBytes ||
+        options.max_file_bytes > Options{}.max_file_bytes ||
+        options.max_group_bytes < kMinGroupBytes ||
+        options.max_group_bytes > Options{}.max_group_bytes ||
+        options.max_group_bytes > options.max_file_bytes - kHeaderBytes ||
+        options.max_segments == 0 || options.max_segments > kMaxSegments) {
         return unexpected(err("logdb:options", "invalid journal path or size limits"));
     }
-    auto opened = open_exclusive(path);
-    if (!opened) return unexpected(opened.error());
-    if (opened->size > options.max_file_bytes) {
-        return unexpected(err("logdb:limit", "journal exceeds file limit"));
-    }
-    auto impl = std::make_unique<Impl>(std::move(opened->file), options);
-    if (opened->created) {
-        if (auto r = check_end(impl->file.get(), 0); !r) return unexpected(r.error());
-        codec::Encoder header;
-        header.raw(kMagic);
-        header.u32(kVersion);
-        header.u32(crc32c(header.span()));
-        if (std::fwrite(header.span().data(), 1, header.size(), impl->file.get()) != header.size()) {
-            return unexpected(err("logdb:io", "journal header write failed"));
+
+    // Enumerate the base file plus any rollover segments. Names define order; stream
+    // sequence continuity across them is the authoritative check.
+    const auto base_name = path.filename().string();
+    std::vector<uint32_t> ordinals;
+    std::error_code ec;
+    const auto parent = path.parent_path().empty() ? std::filesystem::path{"."}
+                                                   : path.parent_path();
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(parent, ec); !ec && it != end; it.increment(ec)) {
+        if (auto ordinal = segment_ordinal(base_name, it->path().filename().string())) {
+            ordinals.push_back(*ordinal);
         }
-        impl->file_bytes = kHeaderBytes;
-    } else {
-        if (auto r = impl->recover(opened->size); !r) return unexpected(r.error());
-        impl->file_bytes = opened->size;
     }
-    // Recovery syncs already readable bytes; it does not infer the prior process acknowledged them.
-    if (auto r = impl->sync(impl->file.get()); !r) return unexpected(r.error());
+    if (ec) return unexpected(err("logdb:io", "cannot list journal directory"));
+    std::sort(ordinals.begin(), ordinals.end());
+    for (std::size_t i = 0; i < ordinals.size(); ++i) {
+        if (ordinals[i] != i) {
+            return unexpected(err("logdb:corrupt", "journal segment sequence has a gap"));
+        }
+    }
+    if (ordinals.size() > options.max_segments) {
+        return unexpected(err("logdb:limit", "journal exceeds segment limit"));
+    }
+
+    auto impl = std::make_unique<Impl>(path, options);
+    if (ordinals.empty()) {
+        // A manifest without a base means the first segment was lost.
+        std::error_code manifest_ec;
+        if (std::filesystem::exists(impl->manifest_path, manifest_ec)) {
+            return unexpected(err("logdb:corrupt", "journal manifest exists without a base segment"));
+        }
+        if (manifest_ec) return unexpected(err("logdb:io", "cannot stat journal manifest"));
+        auto opened = open_exclusive(path);
+        if (!opened) return unexpected(opened.error());
+        if (!opened->created) {
+            return unexpected(err("logdb:corrupt", "journal appeared during open"));
+        }
+        Segment segment{path, std::move(opened->file), {}, opened->size};
+        auto reader = open_position_reader(segment.file.get());
+        if (!reader) return unexpected(reader.error());
+        segment.reader = std::move(*reader);
+        impl->segments.push_back(std::move(segment));
+        impl->active = 0;
+        if (auto r = impl->initialize_segment(impl->segments.front()); !r) {
+            return unexpected(r.error());
+        }
+        if (auto r = impl->write_manifest(0); !r) return unexpected(r.error());
+        impl->total_bytes.store(impl->segments.front().bytes, std::memory_order_relaxed);
+        impl->file_bytes = impl->segments.front().bytes;
+        impl->next_group = 0;
+    } else {
+        for (const auto ordinal : ordinals) {
+            const auto segment_file = segment_path(path, ordinal);
+            auto opened = open_exclusive(segment_file);
+            if (!opened) return unexpected(opened.error());
+            if (opened->created) {
+                return unexpected(err("logdb:corrupt", "journal segment disappeared during open"));
+            }
+            if (opened->size > options.max_file_bytes) {
+                return unexpected(err("logdb:limit", "journal segment exceeds file limit"));
+            }
+            Segment segment{segment_file, std::move(opened->file), {}, opened->size};
+            auto reader = open_position_reader(segment.file.get());
+            if (!reader) return unexpected(reader.error());
+            segment.reader = std::move(*reader);
+            impl->segments.push_back(std::move(segment));
+        }
+        impl->active = impl->segments.size() - 1;
+        if (auto r = impl->load_manifest(); !r) return unexpected(r.error());
+        const auto highest = static_cast<uint32_t>(impl->active);
+        if (impl->manifest_present) {
+            if (impl->manifest_active > highest) {
+                return unexpected(err("logdb:corrupt", "journal manifest references a missing segment"));
+            }
+            if (impl->manifest_active + 1 < highest) {
+                return unexpected(err("logdb:corrupt", "journal manifest does not cover rollover segments"));
+            }
+        } else if (highest > 0) {
+            return unexpected(err("logdb:corrupt", "missing manifest for rollover segments"));
+        }
+        for (std::size_t i = 0; i < impl->segments.size(); ++i) {
+            auto& segment = impl->segments[i];
+            const bool last = (i == impl->active);
+            auto next = impl->recover_segment(segment, static_cast<uint32_t>(i), last,
+                                              /*created=*/false);
+            if (!next) return unexpected(next.error());
+            impl->total_bytes.fetch_add(segment.bytes, std::memory_order_relaxed);
+            if (last) {
+                impl->next_group = *next;
+                impl->file_bytes = segment.bytes;
+            }
+        }
+        if (impl->manifest_present && impl->manifest_active + 1 == highest) {
+            // Crash between creating a rollover header and advancing the manifest:
+            // the extra segment is acceptable only if it has no confirmed groups.
+            if (impl->next_group != 0) {
+                return unexpected(err("logdb:corrupt", "unmanifested journal segment has confirmed groups"));
+            }
+            if (auto r = impl->write_manifest(highest); !r) return unexpected(r.error());
+        } else if (!impl->manifest_present && highest == 0) {
+            // Old single-file root: establish the manifest on first open.
+            if (auto r = impl->write_manifest(0); !r) return unexpected(r.error());
+        }
+    }
+
+    // Re-prove the complete readable prefix; this also covers an interrupted rollover.
+    for (auto& segment : impl->segments) {
+        if (auto r = impl->sync(segment.file.get()); !r) return unexpected(r.error());
+    }
 #ifndef _WIN32
     // POSIX file sync does not persist the name. Also do this on recovery in case the
     // creator died between the initial file sync and the directory sync.
-    auto parent = open_parent(path);
-    if (!parent) return unexpected(parent.error());
-    if (auto r = impl->sync(parent->get()); !r) return unexpected(r.error());
+    auto parent_dir = open_parent(path);
+    if (!parent_dir) return unexpected(parent_dir.error());
+    if (auto r = impl->sync(parent_dir->get()); !r) return unexpected(r.error());
 #endif
-    auto reader = open_position_reader(impl->file.get());
-    if (!reader) return unexpected(reader.error());
-    impl->reader = std::move(*reader);
     return std::unique_ptr<SharedJournal>(new SharedJournal(std::move(impl)));
 }
 
@@ -467,10 +814,11 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
     auto& journal = *impl_;
     if (journal.stopped) return unexpected(err("logdb:stopped", "journal writes are stopped"));
 
-    // Pick the longest prefix fitting one group and the remaining file. An over-limit
-    // batch cannot be cut and is left for the caller's next attempt (or rejected at head).
+    // Pick the longest prefix fitting one group in a fresh segment. If the active
+    // segment no longer has room, seal it and roll before encoding offsets. An
+    // over-limit batch cannot be cut and is left for the caller's next attempt.
     const auto capacity = static_cast<std::size_t>(std::min<uint64_t>(
-        journal.options.max_group_bytes, journal.options.max_file_bytes - journal.file_bytes));
+        journal.options.max_group_bytes, journal.options.max_file_bytes - kHeaderBytes));
     std::size_t group_size = kGroupOverhead;
     std::size_t count = 0;
     std::size_t facts_count = 0;
@@ -485,8 +833,22 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
     }
     if (count == 0) {
         if (batches.front().facts.empty()) return unexpected(err("logdb:batch", "empty journal batch"));
-        return unexpected(err("logdb:limit", "journal batch exceeds remaining group or file capacity"));
+        return unexpected(err("logdb:limit", "journal batch exceeds group or segment capacity"));
     }
+    if (journal.file_bytes + group_size > journal.options.max_file_bytes) {
+        if (journal.segments[journal.active].bytes <= kHeaderBytes) {
+            return unexpected(err("logdb:limit", "journal group exceeds empty segment capacity"));
+        }
+        if (journal.segments.size() >= journal.options.max_segments) {
+            return unexpected(err("logdb:limit", "journal segment capacity exhausted"));
+        }
+        if (auto r = journal.roll_segment(); !r) {
+            // Creation/header/sync failure leaves the append state ambiguous.
+            journal.stopped = true;
+            return unexpected(r.error());
+        }
+    }
+    const auto segment_index = static_cast<uint32_t>(journal.active);
 
     StreamIndex pending;
     std::vector<SealedHead> sealed_heads;
@@ -529,7 +891,7 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
             const auto offset = static_cast<uint32_t>(journal.file_bytes + frame.size());
             frame.raw(canonical);
             frame.content(sealed.hash.bytes);
-            prepared.push_back(Record{offset, size, sealed.hash});
+            prepared.push_back(Record{offset, size, segment_index, sealed.hash});
             sealed_heads.push_back(SealedHead{&fact, sealed.prev_hash, sealed.hash});
         }
     }
@@ -559,11 +921,12 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
     }
     // Once I/O starts, no error path may retry an ambiguous append in this process.
     journal.stopped = true;
-    if (auto r = check_end(journal.file.get(), journal.file_bytes); !r) return unexpected(r.error());
-    if (std::fwrite(frame.span().data(), 1, frame.size(), journal.file.get()) != frame.size()) {
+    auto& active_file = journal.segments[segment_index].file;
+    if (auto r = check_end(active_file.get(), journal.file_bytes); !r) return unexpected(r.error());
+    if (std::fwrite(frame.span().data(), 1, frame.size(), active_file.get()) != frame.size()) {
         return unexpected(err("logdb:io", "journal group write failed"));
     }
-    if (auto r = journal.sync(journal.file.get()); !r) return unexpected(r.error());
+    if (auto r = journal.sync(active_file.get()); !r) return unexpected(r.error());
     for (const auto& head : sealed_heads) {
         head.fact->prev_hash = head.prev;
         head.fact->hash = head.hash;
@@ -590,6 +953,8 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
         }
     }
     journal.file_bytes += frame.size();
+    journal.segments[segment_index].bytes = journal.file_bytes;
+    journal.total_bytes.fetch_add(frame.size(), std::memory_order_relaxed);
     ++journal.next_group;
     journal.stopped = false;
     return count;
@@ -638,6 +1003,15 @@ std::vector<events::StreamRef> SharedJournal::stream_refs() const {
     return streams;
 }
 
+std::size_t SharedJournal::segment_count() const {
+    const std::shared_lock lock(impl_->index_mu);
+    return impl_->segments.size();
+}
+
+std::uint64_t SharedJournal::total_bytes() const noexcept {
+    return impl_->total_bytes.load(std::memory_order_relaxed);
+}
+
 Result<std::vector<events::EventEnvelope>> SharedJournal::read_range(const events::StreamRef& stream,
                                                                      uint64_t from_seq,
                                                                      std::size_t limit) const {
@@ -661,10 +1035,23 @@ Result<std::vector<events::EventEnvelope>> SharedJournal::read_range(const event
         }
     }
     facts.reserve(window.size());
-    PositionRead reader(journal.reader);
+    // One position reader per segment touched by this window; cold reads may run
+    // concurrently, so the readers must not be shared between calls. Segment
+    // handles are copied under index_mu because rollover appends to the vector.
+    std::map<uint32_t, std::unique_ptr<PositionRead>> readers;
     std::vector<std::byte> wire;
     for (std::size_t i = 0; i < window.size(); ++i) {
-        auto fact = read_record(reader, wire, window[i], stream, from_seq + i);
+        const auto& record = window[i];
+        auto it = readers.find(record.segment);
+        if (it == readers.end()) {
+            const std::shared_lock lock(journal.index_mu);
+            if (record.segment >= journal.segments.size()) {
+                return unexpected(err("logdb:corrupt", "journal record references an unknown segment"));
+            }
+            auto reader = std::make_unique<PositionRead>(journal.segments[record.segment].reader);
+            it = readers.emplace(record.segment, std::move(reader)).first;
+        }
+        auto fact = read_record(*it->second, wire, record, stream, from_seq + i);
         if (!fact) return unexpected(fact.error());
         facts.push_back(std::move(*fact));
     }
@@ -683,7 +1070,7 @@ Result<TailRead> SharedJournal::read_tail(const events::StreamRef& stream, uint6
         std::min<std::size_t>(std::min<std::size_t>(limit, 10'000) * 32, 10'000);
     auto end = prefix.end;
     std::array<Record, 128> window;
-    PositionRead reader(journal.reader);
+    std::map<uint32_t, std::unique_ptr<PositionRead>> readers;
     std::vector<std::byte> wire;
     while (end != 0 && remaining != 0 && out.events.size() < limit) {
         const auto count = std::min({end, remaining, window.size()});
@@ -693,7 +1080,17 @@ Result<TailRead> SharedJournal::read_tail(const events::StreamRef& stream, uint6
             std::copy_n(prefix.records->data() + start, count, window.begin());
         }
         for (std::size_t i = count; i != 0; --i) {
-            auto fact = read_record(reader, wire, window[i - 1], stream, start + i - 1);
+            const auto& record = window[i - 1];
+            auto it = readers.find(record.segment);
+            if (it == readers.end()) {
+                const std::shared_lock lock(journal.index_mu);
+                if (record.segment >= journal.segments.size()) {
+                    return unexpected(err("logdb:corrupt", "journal record references an unknown segment"));
+                }
+                auto reader = std::make_unique<PositionRead>(journal.segments[record.segment].reader);
+                it = readers.emplace(record.segment, std::move(reader)).first;
+            }
+            auto fact = read_record(*it->second, wire, record, stream, start + i - 1);
             if (!fact) return unexpected(fact.error());
             if (type.empty() || fact->type == type) {
                 out.events.push_back(std::move(*fact));

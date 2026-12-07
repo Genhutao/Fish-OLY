@@ -40,14 +40,20 @@ public:
     struct Options {
         // Bounds can only lower the on-disk format limits. A smaller configured bound also
         // applies when reopening an existing file.
+        // max_file_bytes is the per-segment limit. A group that no longer fits the active
+        // segment seals it and rolls to "<path>.NNNNNN". max_segments bounds total capacity
+        // (max_file_bytes * max_segments); reaching it rejects new commits, never deletes
+        // confirmed data.
         std::uint64_t max_file_bytes = 512ull << 20;
         std::size_t max_group_bytes = 8u << 20;
+        std::uint32_t max_segments = 64;
         // Test seam, invoked after a successful real sync and before publication.
         // Returning true reports failure; the seam never replaces or skips the sync.
         bool (*force_sync_failure_for_test)() noexcept = nullptr;
     };
 
-    // Create or recover a journal in an existing directory. An existing empty file is corrupt.
+    // Create or recover a journal in an existing directory. An existing empty base file is
+    // corrupt; only a trailing rollover segment may be repaired from an interrupted header.
     static Result<std::unique_ptr<SharedJournal>> open(const std::filesystem::path& path);
     static Result<std::unique_ptr<SharedJournal>> open(const std::filesystem::path& path,
                                                       Options options);
@@ -60,6 +66,8 @@ public:
     // Sealed heads, indexes and durable sequences are published only on success.
     Result<std::size_t> commit_ready(std::span<JournalBatch> batches);
     std::uint64_t sync_attempts() const noexcept;
+    std::size_t segment_count() const;
+    std::uint64_t total_bytes() const noexcept;
     std::optional<std::uint64_t> durable_seq(const events::StreamRef& stream) const;
     // Stable for this journal lifetime, including before the first commit. At most
     // kMaxEmptyCursors distinct uncommitted streams can be reserved at once; a first

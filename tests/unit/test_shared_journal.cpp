@@ -329,7 +329,7 @@ TEST_CASE("shared journal does not confirm any prefix of a group with an invalid
     CHECK(journal.durable_seq(id) == 1);
 }
 
-TEST_CASE("shared journal splits only at whole batches and has hard group and file bounds", "[logdb][journal]") {
+TEST_CASE("shared journal splits only at whole batches and rolls at the segment bound", "[logdb][journal]") {
     const TempJournal temp;
     SharedJournal::Options options;
     options.max_group_bytes = 400;
@@ -351,22 +351,198 @@ TEST_CASE("shared journal splits only at whole batches and has hard group and fi
     auto rest = std::span{batches};
     const auto one = journal.commit_ready(rest);
     REQUIRE(one);
-    CHECK(*one == 1);
+    CHECK(*one == 1);   // first alone fills the group budget
     CHECK(journal.durable_seq(id) == 1);
     CHECK(second[0].hash == oly::ContentId{});
     const auto two = journal.commit_ready(rest.subspan(1));
     REQUIRE(two);
-    CHECK(*two == 1);
-    CHECK(journal.durable_seq(id) == 2);
-    REQUIRE_FALSE(journal.commit_ready(rest.subspan(2)));
-    CHECK(journal.sync_attempts() - before == 2);
-    CHECK(journal.durable_seq(id) == 2);
+    CHECK(*two == 2);   // second+third fit one group, so the segment rolls
+    CHECK(journal.durable_seq(id) == 3);
+    CHECK(journal.segment_count() == 2);
+    CHECK(journal.sync_attempts() - before >= 3);   // two groups + rollover metadata
     const auto size = std::filesystem::file_size(temp.path);
     CHECK(size <= options.max_file_bytes);
+    const auto rolled = std::filesystem::path(temp.path.string() + ".000001");
+    REQUIRE(std::filesystem::is_regular_file(rolled));
+    CHECK(std::filesystem::file_size(rolled) <= options.max_file_bytes);
+    CHECK(journal.total_bytes() == size + std::filesystem::file_size(rolled));
+    const auto all = journal.read_range(id, 0, 10);
+    REQUIRE(all);
+    REQUIRE(all->size() == 4);
     (*opened).reset();
     options.max_file_bytes = size - 1;
     REQUIRE_FALSE(SharedJournal::open(temp.path, options));
     CHECK(std::filesystem::file_size(temp.path) == size);
+}
+
+TEST_CASE("shared journal rolls segments and reads chains across them", "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;   // header 28 + two 196-byte groups = 420
+    options.max_segments = 8;
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const auto a = stream(StreamKind::Session, 1);
+    const auto b = stream(StreamKind::Identity, 1);
+
+    std::array<EventEnvelope, 5> a_events;
+    for (uint64_t i = 0; i < a_events.size(); ++i) a_events[i] = fact(a, i);
+    std::array<EventEnvelope, 3> b_events;
+    for (uint64_t i = 0; i < b_events.size(); ++i) b_events[i] = fact(b, i);
+
+    // Interleave streams so both chains cross segment boundaries.
+    std::array<EventEnvelope*, 8> order{
+        &a_events[0], &a_events[1], &a_events[2], &b_events[0],
+        &a_events[3], &b_events[1], &a_events[4], &b_events[2]};
+    for (auto* event : order) {
+        std::array<EventEnvelope, 1> one{*event};
+        std::array<JournalBatch, 1> batch{JournalBatch{one}};
+        const auto committed = journal.commit_ready(batch);
+        REQUIRE(committed);
+        CHECK(*committed == 1);
+    }
+    CHECK(journal.segment_count() == 4);
+    CHECK(journal.durable_seq(a) == 4);
+    CHECK(journal.durable_seq(b) == 2);
+    std::uint64_t total = 0;
+    for (const auto* suffix : {"", ".000001", ".000002", ".000003"}) {
+        const auto path = std::filesystem::path(temp.path.string() + suffix);
+        REQUIRE(std::filesystem::is_regular_file(path));
+        const auto size = std::filesystem::file_size(path);
+        CHECK(size <= options.max_file_bytes);
+        total += size;
+    }
+    CHECK(journal.total_bytes() == total);
+
+    const auto verify = [&](SharedJournal& subject) {
+        auto all_a = subject.read_range(a, 0, 10);
+        REQUIRE(all_a);
+        REQUIRE(all_a->size() == 5);
+        for (std::size_t i = 0; i < all_a->size(); ++i) {
+            CHECK((*all_a)[i].seq == i);
+            CHECK((*all_a)[i].prev_hash ==
+                  (i == 0 ? oly::events::genesis_prev_hash : (*all_a)[i - 1].hash));
+        }
+        auto all_b = subject.read_range(b, 0, 10);
+        REQUIRE(all_b);
+        REQUIRE(all_b->size() == 3);
+        for (std::size_t i = 0; i < all_b->size(); ++i) {
+            CHECK((*all_b)[i].seq == i);
+            CHECK((*all_b)[i].prev_hash ==
+                  (i == 0 ? oly::events::genesis_prev_hash : (*all_b)[i - 1].hash));
+        }
+    };
+    verify(journal);
+    (*opened).reset();
+
+    auto recovered = SharedJournal::open(temp.path, options);
+    REQUIRE(recovered);
+    CHECK((*recovered)->segment_count() == 4);
+    CHECK((*recovered)->durable_seq(a) == 4);
+    CHECK((*recovered)->durable_seq(b) == 2);
+    verify(**recovered);
+}
+
+TEST_CASE("shared journal rejects new commits at the segment capacity bound", "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    options.max_segments = 2;
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    const auto id = stream(StreamKind::Session, 1);
+    std::array<EventEnvelope, 5> events;
+    for (uint64_t i = 0; i < events.size(); ++i) events[i] = fact(id, i);
+    for (std::size_t i = 0; i < 4; ++i) {
+        std::array<EventEnvelope, 1> one{events[i]};
+        std::array<JournalBatch, 1> batch{JournalBatch{one}};
+        const auto committed = journal.commit_ready(batch);
+        REQUIRE(committed);
+        CHECK(*committed == 1);
+    }
+    CHECK(journal.segment_count() == 2);
+    CHECK(journal.durable_seq(id) == 3);
+    const auto before = journal.sync_attempts();
+    std::array<EventEnvelope, 1> one{events[4]};
+    std::array<JournalBatch, 1> batch{JournalBatch{one}};
+    const auto rejected = journal.commit_ready(batch);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "logdb:limit");
+    CHECK(journal.sync_attempts() == before);
+    CHECK(journal.durable_seq(id) == 3);
+    CHECK(one[0].hash == oly::ContentId{});
+    CHECK(journal.segment_count() == 2);
+    (*opened).reset();
+
+    auto recovered = SharedJournal::open(temp.path, options);
+    REQUIRE(recovered);
+    CHECK((*recovered)->segment_count() == 2);
+    CHECK((*recovered)->durable_seq(id) == 3);
+    const auto all = (*recovered)->read_range(id, 0, 10);
+    REQUIRE(all);
+    REQUIRE(all->size() == 4);
+}
+
+TEST_CASE("shared journal detects a missing trailing segment through its manifest", "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        const auto id = stream(StreamKind::Session, 1);
+        for (uint64_t i = 0; i < 3; ++i) {
+            std::array<EventEnvelope, 1> one{fact(id, i)};
+            std::array<JournalBatch, 1> batch{JournalBatch{one}};
+            REQUIRE(journal.commit_ready(batch));
+        }
+        CHECK(journal.segment_count() == 2);
+    }
+    REQUIRE(std::filesystem::remove(temp.path.string() + ".000001"));
+    const auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE_FALSE(opened);
+    CHECK(opened.error().code == "logdb:corrupt");
+}
+
+TEST_CASE("shared journal repairs an interrupted trailing rollover header", "[logdb][journal]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        const auto id = stream(StreamKind::Session, 1);
+        std::array<EventEnvelope, 1> one{fact(id, 0)};
+        std::array<JournalBatch, 1> batch{JournalBatch{one}};
+        REQUIRE(journal.commit_ready(batch));
+    }
+    {
+        // Simulate a crash while the new segment header was being written: the
+        // manifest still points at segment 0 and the extra file has no groups.
+        std::ofstream out(temp.path.string() + ".000001", std::ios::binary | std::ios::trunc);
+        out.put('\0');
+    }
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE(opened);
+    auto& journal = **opened;
+    CHECK(journal.segment_count() == 2);
+    const auto id = stream(StreamKind::Session, 1);
+    CHECK(journal.durable_seq(id) == 0);
+    std::array<EventEnvelope, 1> one{fact(id, 1)};
+    std::array<JournalBatch, 1> batch{JournalBatch{one}};
+    REQUIRE(journal.commit_ready(batch));
+    CHECK(journal.durable_seq(id) == 1);
+    const auto all = journal.read_range(id, 0, 10);
+    REQUIRE(all);
+    REQUIRE(all->size() == 2);
 }
 
 TEST_CASE("shared journal read windows are bounded and can be continued", "[logdb][journal]") {
