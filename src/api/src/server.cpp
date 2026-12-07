@@ -2,6 +2,8 @@
 #include "oly/api/contract.hpp"
 #include "oly/domain/permissions.hpp"
 
+#include "identity_snapshot.hpp"
+
 #include "oly/log/log.hpp"
 
 #include "oly/codec/codec.hpp"
@@ -36,6 +38,7 @@
 #include <deque>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -4198,6 +4201,15 @@ Result<fs::file_status> storage_status(const fs::path& path) {
     return st;
 }
 
+events::StreamRef identity_stream_ref() {
+    events::StreamRef ref{events::StreamKind::Identity, {}};
+    constexpr std::string_view tag = "oly.identity.v1";
+    for (std::size_t i = 0; i < tag.size(); ++i) {
+        ref.id[i] = std::byte{static_cast<unsigned char>(tag[i])};
+    }
+    return ref;
+}
+
 // Return whether the WAL already exists. Inspect without opening or creating any storage.
 Result<bool> verify_session_storage(const ServerConfig& cfg) {
     if (cfg.shared_session_journal) {
@@ -4333,7 +4345,11 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
 
     // D0：分片直接持有 Server 的权威注册表——"两份表"从结构上消失。
     // 成员声明序：registry_ 在 identity_ 之前，析构逆序保证引用有效。
-    auto shard = identity::Shard::create({s->identity_pool_->at(0), 4096, &s->registry_});
+    identity::Shard::Deps id_deps{s->identity_pool_->at(0), 4096, &s->registry_};
+    if (cfg.shared_session_journal) {
+        id_deps.on_identity_applied = [s = s.get()] { return s->persist_identity_snapshot(); };
+    }
+    auto shard = identity::Shard::create(std::move(id_deps));
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
@@ -4415,6 +4431,20 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         auto journal = logdb::JournalDomain::open(cfg.store_root / "session.wal");
         if (!journal) return unexpected(journal.error());
         s->shared_session_journal_ = std::move(*journal);
+        auto identity = s->shared_session_journal_->bind(identity_stream_ref());
+        if (!identity) return unexpected(identity.error());
+        s->identity_store_ = std::move(*identity);
+        auto checkpoint = s->identity_store_->read_tail(
+            std::numeric_limits<uint64_t>::max(), 1, "identity.snapshot");
+        if (!checkpoint) return unexpected(checkpoint.error());
+        if (!checkpoint->events.empty()) {
+            if (auto restored = detail::restore_identity_state(
+                    s->registry_, checkpoint->events.back().payload_bin);
+                !restored) {
+                return unexpected(restored.error());
+            }
+            s->identity_seq_ = checkpoint->events.back().seq + 1;
+        }
     }
 
     // 商业面（M3）：订阅是进程流事实的确定性派生，启动按 seq 逐条重放。
@@ -4608,6 +4638,43 @@ session::Host& Server::bootstrap_host() {
 void Server::allow(const domain::SessionId sid, const domain::PrincipalId who) {
     const std::scoped_lock lk(impl_->acl_mu);
     impl_->acl[domain::ulid_key(sid)].insert(domain::ulid_key(who));
+}
+
+bool Server::persist_identity_snapshot() {
+    if (!shared_session_journal_ || !identity_store_ || !writer_lane_) return false;
+    auto payload = detail::encode_identity_state(registry_);
+    // Keep one checkpoint within a bounded fraction of the journal group limit.
+    if (payload.size() > (4u << 20)) {
+        OLY_LOG_ERROR(api, "identity checkpoint too large bytes={}", payload.size());
+        return false;
+    }
+    events::EventEnvelope event;
+    event.stream = identity_store_->stream_ref();
+    event.seq = identity_seq_;
+    event.tick = 0;
+    event.kind = events::EventKind::Fact;
+    event.actor = cfg_.platform_owner.value_or(domain::PrincipalId{});
+    event.on_behalf_of = event.actor;
+    event.type = "identity.snapshot";
+    event.payload_bin = std::move(payload);
+    events::seal(event);
+
+    auto slot = std::make_shared<exec::BatchSlot>();
+    slot->payload = std::make_shared<std::vector<events::EventEnvelope>>();
+    slot->payload->push_back(std::move(event));
+    slot->last_seq = identity_seq_;
+    const auto submitted_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    exec::WriteBatch batch{identity_store_->write_target(), exec::WriteTier::Durable,
+                           submitted_ms, std::move(slot)};
+    if (!writer_lane_->try_submit(std::move(batch))) {
+        OLY_LOG_WARN(api, "identity checkpoint deferred: writer lane full");
+        return false;
+    }
+    ++identity_seq_;
+    return true;
 }
 
 namespace {

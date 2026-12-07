@@ -394,6 +394,9 @@ private:
 
     ServerConfig cfg_;
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
+    std::shared_ptr<logdb::StreamLog> identity_store_;   // shared WAL Identity stream
+    uint64_t identity_seq_ = 0;                          // identity-loop owned after start
+    bool persist_identity_snapshot();
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;
     std::unique_ptr<exec::WriterPool> writer_lane_;   // 按 store 分片的写池

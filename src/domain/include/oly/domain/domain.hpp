@@ -161,6 +161,16 @@ public:
 
     std::size_t principal_count() const noexcept { return principals_.size(); }
     std::size_t session_count() const noexcept { return sessions_.size(); }
+    // Persistence/read-only enumeration. Callers must not mutate through these views.
+    const std::unordered_map<uint64_t, Principal>& all_principals() const noexcept {
+        return principals_;
+    }
+    const std::unordered_map<uint64_t, Persona>& all_personas() const noexcept {
+        return personas_;
+    }
+    const std::unordered_map<uint64_t, Session>& all_sessions() const noexcept {
+        return sessions_;
+    }
 
 private:
     // 直写与分片写共用的语义实现（不含 frozen 检查，见 shard_* 入口）。

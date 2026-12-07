@@ -1473,6 +1473,7 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
     dynamic_headers.emplace_back("X-OLY-Durable-Receipt", "1");
     dynamic_headers.emplace_back("Idempotency-Key", "dynamic-session-key");
     SessionId created_sid{};
+    domain::PrincipalId created_persona{};
     std::string created_cmd;
     uint64_t created_seq = 0;
     const auto path = [&](std::size_t i) { return "/v1/sessions/" + ids[i].str(); };
@@ -1554,14 +1555,30 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         const auto sessions = http_call(*port, http::verb::get, "/v1/me/sessions", {}, auth);
         REQUIRE(sessions.result_int() == 200);
         CHECK(bj::parse(sessions.body()).at("sessions").as_array().size() == 2);
+        // A persona created after the journal owner is live is checkpointed on the
+        // Identity stream before a session may reference it.
+        const auto persona_res = http_call(
+            *port, http::verb::post, "/v1/personas",
+            R"({"name":"Dynamic Persona","core_anchor":"anchor"})", auth);
+        REQUIRE(persona_res.result_int() == 202);
+        created_persona = domain::PrincipalId::from_string(
+                              bj::value_to<std::string>(bj::parse(persona_res.body()).at("persona_id")))
+                              .value();
+        REQUIRE_FALSE(created_persona.is_nil());
+        REQUIRE(poll_until([&] {
+            return http_call(*port, http::verb::get,
+                             "/v1/personas/" + created_persona.str(), {}, auth)
+                       .result_int() == 200;
+        }));
         // A session created after the journal owner is live commits genesis through the
         // writer lane and becomes resident without a process restart.
         const auto created = http_call(
             *port, http::verb::post, "/v1/sessions",
             bj::serialize(bj::object{
                 {"canon", "dynamic room"},
-                {"members", bj::array{bj::object{{"principal_id", root.str()}, {"role", "owner"}},
-                                      bj::object{{"principal_id", peer.str()}, {"role", "member"}}}}}),
+                {"members", bj::array{
+                     bj::object{{"principal_id", root.str()}, {"role", "owner"}},
+                     bj::object{{"principal_id", created_persona.str()}, {"role", "member"}}}}}),
             auth);
         REQUIRE(created.result_int() == 202);
         created_sid = SessionId::from_string(
@@ -1643,6 +1660,10 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         }
         // Startup discovery rebuilt the dynamically created session from its genesis
         // and exposed the same reader, receipt and history after the restart.
+        const auto persona = http_call(*port, http::verb::get,
+                                       "/v1/personas/" + created_persona.str(), {}, auth);
+        REQUIRE(persona.result_int() == 200);
+        CHECK(bj::value_to<std::string>(bj::parse(persona.body()).at("name")) == "Dynamic Persona");
         const auto discovered = http_call(*port, http::verb::get,
                                           "/v1/sessions/" + created_sid.str(), {}, auth);
         REQUIRE(discovered.result_int() == 200);

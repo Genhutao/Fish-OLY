@@ -32,7 +32,8 @@ Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
 
 Shard::Shard(const Deps deps, Channel&& ch)
     : io_(deps.io), inbox_(std::move(ch)), authority_(deps.authority),
-      session_applied_(std::move(deps.on_session_applied)) {}
+      session_applied_(std::move(deps.on_session_applied)),
+      identity_applied_(std::move(deps.on_identity_applied)) {}
 
 Shard::~Shard() {
     // 生命周期契约：io 停止（pool.stop()）先于分片析构；泵协程捕获 this，
@@ -112,9 +113,13 @@ boost::asio::awaitable<void> Shard::run() {
 void Shard::after_apply(const Mutation& m) {
     applied_.fetch_add(1, std::memory_order_relaxed);
     publish();
+    // Identity checkpoint must be accepted before any session that references it is
+    // exposed. A failed submission keeps the session off the runtime until a later
+    // identity apply can persist the newer state.
+    const bool durable_identity = !identity_applied_ || identity_applied_();
     // D1：先发布再回调——会话 runtime 装配读身份快照时，新会话权限已可见。
     // 只在会话建立成功路径触发；身份分片 loop 内调用，不阻塞 API 线程。
-    if (const auto* c = std::get_if<CreateSessionCmd>(&m); c != nullptr) {
+    if (const auto* c = std::get_if<CreateSessionCmd>(&m); c != nullptr && durable_identity) {
         if (session_applied_) session_applied_(c->session);
         // D2：新建会话默认登记为谱系根（canon 用自身 id 占位——M0 世界观是文本，
         // P26 指针模型落地后由 canon 指针替换）。fork 节点由 ForkSessionCmd 登记。
@@ -124,7 +129,8 @@ void Shard::after_apply(const Mutation& m) {
             if (next->register_root(c->session.id, c->session.id).has_value())
                 lineage_.store(std::move(next), std::memory_order_release);
         }
-    } else if (const auto* f = std::get_if<ForkSessionCmd>(&m); f != nullptr) {
+    } else if (const auto* f = std::get_if<ForkSessionCmd>(&m);
+               f != nullptr && durable_identity) {
         // fork 已经在 apply 内登记谱系；这里只装配新会话 runtime。
         if (session_applied_) session_applied_(f->session);
     }
