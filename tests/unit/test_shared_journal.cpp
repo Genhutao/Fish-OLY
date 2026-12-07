@@ -718,6 +718,56 @@ TEST_CASE("shared journal rejects a missing archived segment", "[logdb][journal]
     CHECK(rejected.error().code == "logdb:corrupt");
 }
 
+TEST_CASE("shared journal truncates a torn archive catalog before appending",
+          "[logdb][journal][archive]") {
+    const TempJournal temp;
+    const TempArchive archive(temp.dir);
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    options.max_segments = 8;
+    options.archive_root = archive.dir;
+    options.retain_live_segments = 0;
+    const auto id = stream(StreamKind::Session, 1);
+    const auto commit_range = [&](const uint64_t begin, const uint64_t end) {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        for (uint64_t i = begin; i < end; ++i) {
+            std::array<EventEnvelope, 1> one{fact(id, i)};
+            std::array<JournalBatch, 1> batch{JournalBatch{one}};
+            REQUIRE(journal.commit_ready(batch));
+        }
+    };
+    commit_range(0, 6);
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        CHECK((*opened)->status().archived_segments == 2);
+    }
+    {
+        std::ofstream out(archive.dir / "journal.log.archive",
+                          std::ios::binary | std::ios::app);
+        REQUIRE(out);
+        const std::array<char, 10> torn{'\x7f', '\x7f', '\x7f', '\x7f', '\x7f',
+                                        '\x7f', '\x7f', '\x7f', '\x7f', '\x7f'};
+        out.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+    }
+    commit_range(6, 16);
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        CHECK(journal.status().archived_segments == 7);
+        CHECK(std::filesystem::file_size(archive.dir / "journal.log.archive") ==
+              7 * 32);
+        const auto all = journal.read_range(id, 0, 20);
+        REQUIRE(all);
+        REQUIRE(all->size() == 16);
+        for (std::size_t i = 0; i < all->size(); ++i) CHECK((*all)[i].seq == i);
+    }
+}
+
 TEST_CASE("shared journal read windows are bounded and can be continued", "[logdb][journal]") {
     const TempJournal temp;
     auto opened = SharedJournal::open(temp.path);
