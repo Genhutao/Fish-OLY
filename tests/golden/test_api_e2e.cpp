@@ -2181,6 +2181,156 @@ TEST_CASE("共享日志容量耗尽：停写、状态读面与扩容重启", "[g
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST_CASE("共享日志归档：启动归档、重启读回与 live 清理", "[golden][api][shared][archive]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-shared-archive-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    const std::vector<std::pair<std::string, std::string>> auth{
+        {"Authorization", "Bearer root"}};
+    constexpr std::size_t kMessages = 20;
+    const std::string base_text(300, 'a');
+    std::array<std::string, kMessages> texts;
+    for (std::size_t i = 0; i < kMessages; ++i) texts[i] = base_text + std::to_string(i);
+    const auto path = "/v1/sessions/" + sid.str();
+
+    api::ServerConfig cfg;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.tick_period_ms = 1000;
+    cfg.snapshot_period_ms = 0;
+    cfg.shared_journal_max_file_bytes = 2048;
+    cfg.shared_journal_max_group_bytes = 1024;
+    cfg.shared_journal_max_segments = 8;
+    cfg.shared_journal_archive_root = dir / "archive";
+    cfg.shared_journal_retain_segments = 1;
+
+    const auto bootstrap = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who, const bool is_persona) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = who;
+            p.owner = who;
+            if (is_persona) {
+                p.kind = domain::PrincipalKind::Persona;
+                p.owner = root;
+            }
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root, false);
+        ensure(persona, true);
+        if (s.registry().session(sid) == nullptr) {
+            domain::Session sess;
+            sess.id = sid;
+            sess.owner = root;
+            sess.members.push_back({root, domain::SessionRole::Owner, 0});
+            sess.members.push_back({persona, domain::SessionRole::Member, 0});
+            REQUIRE(s.registry().create_session(sess).has_value());
+        }
+        s.allow(sid, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        const auto opened = s.bootstrap_host().open_session(sid, 0);
+        if (!opened) {
+            FAIL_CHECK("open_session failed: " << opened.error().code << " / "
+                                               << opened.error().message);
+        }
+        REQUIRE(opened.has_value());
+    };
+
+    const auto check_history = [&](const uint16_t port) {
+        const auto res = http_call(port, http::verb::get, path + "/messages", {}, auth);
+        REQUIRE(res.result_int() == 200);
+        const auto value = bj::parse(res.body());
+        CHECK(value.at("messages").as_array().size() == kMessages);
+    };
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        for (std::size_t i = 0; i < kMessages; ++i) {
+            auto headers = auth;
+            headers.emplace_back("X-OLY-Durable-Receipt", "1");
+            headers.emplace_back("Idempotency-Key", "archive-" + std::to_string(i));
+            const auto res = http_call(*port, http::verb::post, path + "/messages",
+                                       bj::serialize(bj::object{{"text", texts[i]}}), headers);
+            REQUIRE(res.result_int() == 202);
+            const auto cid = bj::value_to<std::string>(bj::parse(res.body()).at("command_id"));
+            REQUIRE(poll_until([&] {
+                const auto lookup = http_call(*port, http::verb::get,
+                                              "/v1/commands/" + cid, {}, auth);
+                if (lookup.result_int() != 200) return false;
+                return bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) ==
+                       "committed";
+            }));
+        }
+        check_history(*port);
+        const auto status = http_call(*port, http::verb::get,
+                                      "/v1/shared-journal/status", {}, auth);
+        REQUIRE(status.result_int() == 200);
+        const auto value = bj::parse(status.body());
+        CHECK(bj::value_to<std::string>(value.at("archive_root")) ==
+              cfg.shared_journal_archive_root.string());
+        CHECK(bj::value_to<uint64_t>(value.at("archived_segments")) == 0);
+        s.stop();
+    }
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        check_history(*port);
+        const auto status = http_call(*port, http::verb::get,
+                                      "/v1/shared-journal/status", {}, auth);
+        REQUIRE(status.result_int() == 200);
+        const auto value = bj::parse(status.body());
+        const auto segments = bj::value_to<uint64_t>(value.at("segments"));
+        const auto live = bj::value_to<uint64_t>(value.at("live_segments"));
+        const auto archived = bj::value_to<uint64_t>(value.at("archived_segments"));
+        CHECK(archived > 0);
+        CHECK(live + archived == segments);
+        CHECK(bj::value_to<uint64_t>(value.at("live_bytes")) +
+                  bj::value_to<uint64_t>(value.at("archived_bytes")) ==
+              bj::value_to<uint64_t>(value.at("total_bytes")));
+        CHECK(std::filesystem::is_regular_file(cfg.shared_journal_archive_root /
+                                               "session.wal.000000"));
+        CHECK(std::filesystem::is_regular_file(cfg.shared_journal_archive_root /
+                                               "session.wal.archive"));
+        s.stop();
+    }
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        check_history(*port);
+        // Cataloged live copies are removed on the next open; archive reads still work.
+        CHECK_FALSE(std::filesystem::exists(cfg.store_root / "session.wal"));
+        CHECK_FALSE(std::filesystem::exists(cfg.store_root / "session.wal.000001"));
+        const auto status = http_call(*port, http::verb::get,
+                                      "/v1/shared-journal/status", {}, auth);
+        REQUIRE(status.result_int() == 200);
+        const auto value = bj::parse(status.body());
+        CHECK(bj::value_to<uint64_t>(value.at("archived_segments")) > 0);
+        s.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 // R9 回归：老会话重启后，REST 尾窗必须仍含历史消息。
 // 未修复时 msg_tail_ 仅由启动后的 on_commit 增量构建——第一条新消息创建 key，
 // 此后 REST 只读 tail，历史消息静默消失。本用例两段 Server 共用 store_root，

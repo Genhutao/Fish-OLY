@@ -195,6 +195,12 @@ int main(const int argc, char** argv) {
         "OLY_SHARED_JOURNAL_MAX_GROUP_BYTES", 8u << 20, 64u << 10, 8u << 20);
     cfg.shared_journal_max_segments = static_cast<uint32_t>(
         size_from_env("OLY_SHARED_JOURNAL_MAX_SEGMENTS", 64, 1, 4096));
+    if (const char* archive = std::getenv("OLY_SHARED_JOURNAL_ARCHIVE_ROOT");
+        archive != nullptr && *archive != '\0') {
+        cfg.shared_journal_archive_root = archive;
+    }
+    cfg.shared_journal_retain_segments = static_cast<uint32_t>(
+        size_from_env("OLY_SHARED_JOURNAL_RETAIN_SEGMENTS", 2, 0, 4095));
     bool shared_reopen = false;
     if (cfg.shared_session_journal) {
         std::error_code ec;

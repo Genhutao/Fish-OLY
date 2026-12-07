@@ -49,6 +49,7 @@ constexpr std::size_t kMinGroupBytes = kGroupOverhead + kU32 + kMinRecordBytes;
 constexpr std::size_t kMaxReadRecords = 4096;
 constexpr std::size_t kMaxReadBytes = SharedJournal::Options{}.max_group_bytes;
 constexpr std::size_t kMaxSegments = 4096;
+constexpr uint32_t kMaxSegmentOrdinal = 999999;   // six decimal digits in the file name
 static_assert(SharedJournal::Options{}.max_file_bytes <= static_cast<uint64_t>(std::numeric_limits<long>::max()));
 static_assert(SharedJournal::Options{}.max_file_bytes <= std::numeric_limits<uint32_t>::max());
 
@@ -103,6 +104,26 @@ Result<OpenedFile> open_exclusive(const std::filesystem::path& path) {
         return unexpected(err("logdb:io", "cannot configure journal file"));
     }
     return OpenedFile{std::move(file), created, static_cast<uint64_t>(st.st_size)};
+}
+
+Result<File> open_read(const std::filesystem::path& path) {
+#ifdef _WIN32
+    File file(::_wfopen(path.c_str(), L"rb"));
+#else
+    File file(::fopen(path.c_str(), "rb"));
+#endif
+    if (!file) return unexpected(err("logdb:io", "cannot open journal file for reading"));
+    return file;
+}
+
+Result<File> open_write(const std::filesystem::path& path) {
+#ifdef _WIN32
+    File file(::_wfopen(path.c_str(), L"wb"));
+#else
+    File file(::fopen(path.c_str(), "wb"));
+#endif
+    if (!file) return unexpected(err("logdb:io", "cannot create journal file"));
+    return file;
 }
 
 #ifndef _WIN32
@@ -234,6 +255,16 @@ std::filesystem::path segment_path(const std::filesystem::path& base, const uint
     return std::filesystem::path(base.string() + suffix);
 }
 
+// Archive names always carry the ordinal, including segment 0 (".000000"), so the
+// archive root can never alias the live base name or the catalog.
+std::filesystem::path archive_segment_path(const std::filesystem::path& archive_root,
+                                           const std::filesystem::path& base,
+                                           const uint32_t ordinal) {
+    char suffix[16];
+    std::snprintf(suffix, sizeof(suffix), ".%06u", ordinal);
+    return archive_root / (base.filename().string() + suffix);
+}
+
 // Segment 0 keeps the historical base name. Rollover segments use exactly six
 // decimal digits and a non-zero ordinal; ".000000" is not an alias for the base.
 std::optional<uint32_t> segment_ordinal(const std::string_view base_name,
@@ -265,6 +296,28 @@ Result<void> truncate_to_zero(std::FILE* file) {
     if (::ftruncate(fd, 0) != 0) return unexpected(err("logdb:io", "cannot truncate journal"));
 #endif
     if (std::fseek(file, 0, SEEK_SET) != 0) return unexpected(err("logdb:io", "journal seek failed"));
+    return {};
+}
+
+Result<void> truncate_to(std::FILE* file, const uint64_t bytes) {
+#ifdef _WIN32
+    const auto fd = ::_fileno(file);
+#else
+    const auto fd = ::fileno(file);
+#endif
+    if (fd < 0) return unexpected(err("logdb:io", "cannot get journal descriptor"));
+#ifdef _WIN32
+    if (::_chsize_s(fd, static_cast<__int64>(bytes)) != 0) {
+        return unexpected(err("logdb:io", "cannot truncate journal"));
+    }
+#else
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+        return unexpected(err("logdb:io", "cannot truncate journal"));
+    }
+#endif
+    if (std::fseek(file, 0, SEEK_END) != 0) {
+        return unexpected(err("logdb:io", "journal seek failed"));
+    }
     return {};
 }
 
@@ -318,6 +371,121 @@ Result<std::vector<ManifestSlot>> read_manifest(std::FILE* file) {
         slots.push_back(parse_manifest_slot(std::span{bytes}.subspan(offset, kManifestSlotBytes)));
     }
     return slots;
+}
+
+// Archive catalog: append-only 32-byte records naming byte-identical sealed
+// segments. A torn tail is ignored; a confirmed record makes the archive copy
+// authoritative and allows the live file to be removed on a later open.
+constexpr std::array kArchiveMagic{std::byte{'O'}, std::byte{'L'}, std::byte{'Y'}, std::byte{'J'},
+                                   std::byte{'A'}, std::byte{'R'}, std::byte{'C'}, std::byte{0}};
+constexpr uint32_t kArchiveVersion = 1;
+constexpr std::size_t kArchiveRecordBytes = 32;
+constexpr std::size_t kArchiveCrcOffset = 28;   // magic + version + ordinal + bytes + file crc
+
+struct ArchiveRecord {
+    uint32_t ordinal = 0;
+    uint64_t bytes = 0;
+    uint32_t file_crc = 0;
+};
+
+Result<std::vector<ArchiveRecord>> read_archive_catalog(const std::filesystem::path& path) {
+    std::vector<ArchiveRecord> records;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        if (ec) return unexpected(err("logdb:io", "cannot stat journal archive catalog"));
+        return records;
+    }
+    auto file = open_read(path);
+    if (!file) return unexpected(file.error());
+    std::array<std::byte, kArchiveRecordBytes> bytes{};
+    for (;;) {
+        const auto got = std::fread(bytes.data(), 1, bytes.size(), file->get());
+        if (got == 0) {
+            if (std::ferror(file->get()) != 0) {
+                return unexpected(err("logdb:io", "journal archive catalog read failed"));
+            }
+            break;
+        }
+        if (got < bytes.size()) break;   // torn tail
+        codec::Decoder fields(std::span<const std::byte>(bytes.data(), bytes.size()));
+        if (!std::ranges::equal(fields.raw(kArchiveMagic.size()), kArchiveMagic)) break;
+        if (fields.u32() != kArchiveVersion) break;
+        const auto ordinal = fields.u32();
+        const auto byte_count = fields.u64();
+        const auto file_crc = fields.u32();
+        const auto record_crc = fields.u32();
+        if (record_crc != crc32c(std::span<const std::byte>(bytes.data(), kArchiveCrcOffset))) break;
+        if (ordinal != records.size()) {
+            return unexpected(err("logdb:corrupt", "journal archive catalog ordinal discontinuity"));
+        }
+        if (byte_count < kHeaderBytes || byte_count > SharedJournal::Options{}.max_file_bytes) {
+            return unexpected(err("logdb:corrupt", "invalid journal archive record size"));
+        }
+        records.push_back({ordinal, byte_count, file_crc});
+    }
+    return records;
+}
+
+Result<void> append_archive_record(std::FILE* catalog, const ArchiveRecord& record) {
+    codec::Encoder fields;
+    fields.raw(kArchiveMagic);
+    fields.u32(kArchiveVersion);
+    fields.u32(record.ordinal);
+    fields.u64(record.bytes);
+    fields.u32(record.file_crc);
+    fields.u32(crc32c(fields.span()));
+    if (std::fseek(catalog, 0, SEEK_END) != 0) {
+        return unexpected(err("logdb:io", "journal archive catalog seek failed"));
+    }
+    if (std::fwrite(fields.span().data(), 1, fields.span().size(), catalog) != fields.span().size()) {
+        return unexpected(err("logdb:io", "journal archive catalog write failed"));
+    }
+    return detail::sync_file(catalog);
+}
+
+Result<uint32_t> file_crc32c(const std::filesystem::path& path) {
+    auto file = open_read(path);
+    if (!file) return unexpected(file.error());
+    std::vector<std::byte> buffer(1u << 20);
+    uint32_t crc = 0;
+    for (;;) {
+        const auto got = std::fread(buffer.data(), 1, buffer.size(), file->get());
+        if (got != 0) crc = crc32c(std::span<const std::byte>(buffer.data(), got), crc);
+        if (got < buffer.size()) {
+            if (std::ferror(file->get()) != 0) {
+                return unexpected(err("logdb:io", "journal archive file read failed"));
+            }
+            break;
+        }
+    }
+    return crc;
+}
+
+Result<uint32_t> copy_file_with_crc(const std::filesystem::path& source,
+                                    const std::filesystem::path& target) {
+    auto in = open_read(source);
+    if (!in) return unexpected(in.error());
+    auto out = open_write(target);
+    if (!out) return unexpected(out.error());
+    std::vector<std::byte> buffer(1u << 20);
+    uint32_t crc = 0;
+    for (;;) {
+        const auto got = std::fread(buffer.data(), 1, buffer.size(), in->get());
+        if (got != 0) {
+            crc = crc32c(std::span<const std::byte>(buffer.data(), got), crc);
+            if (std::fwrite(buffer.data(), 1, got, out->get()) != got) {
+                return unexpected(err("logdb:io", "journal archive write failed"));
+            }
+        }
+        if (got < buffer.size()) {
+            if (std::ferror(in->get()) != 0) {
+                return unexpected(err("logdb:io", "journal archive source read failed"));
+            }
+            break;
+        }
+    }
+    if (auto r = detail::sync_file(out->get()); !r) return unexpected(r.error());
+    return crc;
 }
 
 bool valid_kind(const events::EventEnvelope& event) {
@@ -402,6 +570,7 @@ struct Segment {
     File file;
     ReaderFile reader{};
     uint64_t bytes = 0;
+    bool archived = false;
 };
 
 }   // namespace
@@ -569,8 +738,10 @@ struct SharedJournal::Impl {
     }
 
     Result<void> write_manifest(const uint32_t active_segment) {
-        if (active_segment >= options.max_segments) {
-            return unexpected(err("logdb:limit", "journal manifest segment ordinal is out of range"));
+        // max_segments bounds live segments, not the ever-increasing ordinal: archived
+        // prefixes may push the active ordinal past the configured live bound.
+        if (active_segment > kMaxSegmentOrdinal) {
+            return unexpected(err("logdb:limit", "journal segment ordinal exhausted"));
         }
         if (!manifest_file) {
             auto opened = open_exclusive(manifest_path);
@@ -610,7 +781,7 @@ struct SharedJournal::Impl {
     }
 
     Result<void> roll_segment() {
-        if (segments.size() >= options.max_segments) {
+        if (live_segment_count >= options.max_segments) {
             return unexpected(err("logdb:limit", "journal segment capacity exhausted"));
         }
         // Establish the manifest before the first rollover so a later deletion of the
@@ -618,6 +789,9 @@ struct SharedJournal::Impl {
         // segment's header is durable.
         if (!manifest_present) {
             if (auto r = write_manifest(static_cast<uint32_t>(active)); !r) return r;
+        }
+        if (segments.size() > kMaxSegmentOrdinal) {
+            return unexpected(err("logdb:limit", "journal segment ordinal exhausted"));
         }
         const auto ordinal = static_cast<uint32_t>(segments.size());
         const auto path = segment_path(base_path, ordinal);
@@ -637,8 +811,10 @@ struct SharedJournal::Impl {
             // vector element must not race with their shared access.
             const std::unique_lock lock(index_mu);
             total_bytes.fetch_add(segment.bytes, std::memory_order_relaxed);
+            live_bytes.fetch_add(segment.bytes, std::memory_order_relaxed);
             segments.push_back(std::move(segment));
             active = segments.size() - 1;
+            ++live_segment_count;
         }
         file_bytes = kHeaderBytes;
         next_group = 0;
@@ -649,13 +825,14 @@ struct SharedJournal::Impl {
     // operator read surface remains the authoritative continuous signal.
     void maybe_log_capacity() {
         const auto capacity = options.max_file_bytes * options.max_segments;
-        const auto used = total_bytes.load(std::memory_order_relaxed);
+        const auto used = live_bytes.load(std::memory_order_relaxed);
         const auto pct = capacity == 0 ? 0u : static_cast<unsigned>(used * 100 / capacity);
         const unsigned threshold = pct >= 95 ? 95u : (pct >= 80 ? 80u : 0u);
         if (threshold == 0 || capacity_warned >= threshold) return;
         capacity_warned = static_cast<uint8_t>(threshold);
-        OLY_LOG_WARN(logdb, "journal capacity high used={} capacity={} pct={} segments={} active={} path={}",
-                     used, capacity, pct, segments.size(), active, base_path.string());
+        OLY_LOG_WARN(logdb, "journal capacity high used={} capacity={} pct={} live_segments={} archived={} active={} path={}",
+                     used, capacity, pct, live_segment_count, archived_count, active,
+                     base_path.string());
     }
 
     StreamPrefix snapshot_prefix(const events::StreamRef& stream, uint64_t before) const {
@@ -670,6 +847,10 @@ struct SharedJournal::Impl {
     std::filesystem::path manifest_path;
     std::vector<Segment> segments;
     std::size_t active = 0;
+    // Segments [0, archived_count) live in the archive directory. live_segment_count
+    // counts the active segment plus sealed live segments and is what max_segments bounds.
+    std::size_t archived_count = 0;
+    std::size_t live_segment_count = 0;
     const Options options;
     std::atomic<uint64_t> attempts{0};
     mutable std::shared_mutex index_mu;
@@ -677,6 +858,8 @@ struct SharedJournal::Impl {
     EmptyCursors empty_cursors;
     // Only the external writer accesses the append position and failure state.
     std::atomic<uint64_t> total_bytes{0};
+    std::atomic<uint64_t> live_bytes{0};
+    std::atomic<uint64_t> archived_bytes{0};
     uint64_t file_bytes = 0;   // active segment bytes
     uint64_t next_group = 0;   // active segment's next group ordinal
     File manifest_file;
@@ -701,7 +884,9 @@ Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem
         options.max_group_bytes < kMinGroupBytes ||
         options.max_group_bytes > Options{}.max_group_bytes ||
         options.max_group_bytes > options.max_file_bytes - kHeaderBytes ||
-        options.max_segments == 0 || options.max_segments > kMaxSegments) {
+        options.max_segments == 0 || options.max_segments > kMaxSegments ||
+        (!options.archive_root.empty() &&
+         options.retain_live_segments >= options.max_segments)) {
         return unexpected(err("logdb:options", "invalid journal path or size limits"));
     }
 
@@ -720,17 +905,40 @@ Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem
     }
     if (ec) return unexpected(err("logdb:io", "cannot list journal directory"));
     std::sort(ordinals.begin(), ordinals.end());
-    for (std::size_t i = 0; i < ordinals.size(); ++i) {
-        if (ordinals[i] != i) {
-            return unexpected(err("logdb:corrupt", "journal segment sequence has a gap"));
+
+    const bool archive_enabled = !options.archive_root.empty();
+    std::filesystem::path archive_root;
+    std::filesystem::path archive_catalog_path;
+    std::vector<ArchiveRecord> archive_records;
+    if (archive_enabled) {
+        archive_root = options.archive_root;
+        std::error_code aec;
+        const auto parent_abs = std::filesystem::absolute(parent, aec).lexically_normal();
+        if (aec) return unexpected(err("logdb:io", "cannot resolve journal directory"));
+        const auto archive_abs = std::filesystem::absolute(archive_root, aec).lexically_normal();
+        if (aec) return unexpected(err("logdb:io", "cannot resolve journal archive directory"));
+        const auto rel = archive_abs.lexically_relative(parent_abs);
+        if (!rel.empty() && (rel == "." || *rel.begin() != "..")) {
+            return unexpected(err("logdb:options",
+                                  "journal archive root must be outside the live directory"));
         }
+        std::filesystem::create_directories(archive_root, aec);
+        if (aec || !std::filesystem::is_directory(archive_root, aec)) {
+            return unexpected(err("logdb:io", "cannot prepare journal archive directory"));
+        }
+        archive_catalog_path = archive_root / (path.filename().string() + ".archive");
+        auto records = read_archive_catalog(archive_catalog_path);
+        if (!records) return unexpected(records.error());
+        archive_records = std::move(*records);
     }
-    if (ordinals.size() > options.max_segments) {
-        return unexpected(err("logdb:limit", "journal exceeds segment limit"));
-    }
+    const auto archived_count = archive_records.size();
 
     auto impl = std::make_unique<Impl>(path, options);
+    impl->archived_count = archived_count;
     if (ordinals.empty()) {
+        if (archived_count != 0) {
+            return unexpected(err("logdb:corrupt", "journal archive exists without a base segment"));
+        }
         // A manifest without a base means the first segment was lost.
         std::error_code manifest_ec;
         if (std::filesystem::exists(impl->manifest_path, manifest_ec)) {
@@ -748,33 +956,93 @@ Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem
         segment.reader = std::move(*reader);
         impl->segments.push_back(std::move(segment));
         impl->active = 0;
+        impl->live_segment_count = 1;
         if (auto r = impl->initialize_segment(impl->segments.front()); !r) {
             return unexpected(r.error());
         }
         if (auto r = impl->write_manifest(0); !r) return unexpected(r.error());
         impl->total_bytes.store(impl->segments.front().bytes, std::memory_order_relaxed);
+        impl->live_bytes.store(impl->segments.front().bytes, std::memory_order_relaxed);
         impl->file_bytes = impl->segments.front().bytes;
         impl->next_group = 0;
     } else {
-        for (const auto ordinal : ordinals) {
-            const auto segment_file = segment_path(path, ordinal);
-            auto opened = open_exclusive(segment_file);
-            if (!opened) return unexpected(opened.error());
-            if (opened->created) {
-                return unexpected(err("logdb:corrupt", "journal segment disappeared during open"));
+        const auto highest = ordinals.back();
+        if (ordinals.front() != 0 && ordinals.front() != archived_count) {
+            return unexpected(err("logdb:corrupt",
+                                  "journal live segments do not continue the archive prefix"));
+        }
+        for (std::size_t i = 1; i < ordinals.size(); ++i) {
+            if (ordinals[i] != ordinals[i - 1] + 1) {
+                return unexpected(err("logdb:corrupt", "journal segment sequence has a gap"));
             }
-            if (opened->size > options.max_file_bytes) {
-                return unexpected(err("logdb:limit", "journal segment exceeds file limit"));
+        }
+        if (archived_count != 0 && highest < archived_count) {
+            return unexpected(err("logdb:corrupt", "journal archive covers the active segment"));
+        }
+        impl->segments.reserve(static_cast<std::size_t>(highest) + 1);
+        for (uint32_t ordinal = 0; ordinal <= highest; ++ordinal) {
+            const bool has_live = std::binary_search(ordinals.begin(), ordinals.end(), ordinal);
+            if (ordinal < archived_count) {
+                const auto& record = archive_records[ordinal];
+                const auto archive_path = archive_segment_path(archive_root, path, ordinal);
+                std::error_code sec;
+                if (!std::filesystem::is_regular_file(archive_path, sec) || sec) {
+                    return unexpected(err("logdb:corrupt", "journal archive segment is missing"));
+                }
+                const auto size = std::filesystem::file_size(archive_path, sec);
+                if (sec || size != record.bytes) {
+                    return unexpected(err("logdb:corrupt", "journal archive segment size mismatch"));
+                }
+                auto crc = file_crc32c(archive_path);
+                if (!crc) return unexpected(crc.error());
+                if (*crc != record.file_crc) {
+                    return unexpected(err("logdb:corrupt", "journal archive segment CRC mismatch"));
+                }
+                auto opened = open_exclusive(archive_path);
+                if (!opened) return unexpected(opened.error());
+                if (opened->created) {
+                    return unexpected(err("logdb:corrupt",
+                                          "journal archive segment disappeared during open"));
+                }
+                if (opened->size > options.max_file_bytes) {
+                    return unexpected(err("logdb:limit", "journal segment exceeds file limit"));
+                }
+                Segment segment{archive_path, std::move(opened->file), {}, opened->size, true};
+                auto reader = open_position_reader(segment.file.get());
+                if (!reader) return unexpected(reader.error());
+                segment.reader = std::move(*reader);
+                impl->segments.push_back(std::move(segment));
+                if (has_live) {
+                    std::error_code rec_ec;
+                    std::filesystem::remove(segment_path(path, ordinal), rec_ec);
+                    if (rec_ec) {
+                        OLY_LOG_WARN(logdb, "journal archive live_cleanup_failed ordinal={} what={}",
+                                     ordinal, rec_ec.message());
+                    }
+                }
+            } else {
+                if (!has_live) {
+                    return unexpected(err("logdb:corrupt", "journal segment sequence has a gap"));
+                }
+                const auto segment_file = segment_path(path, ordinal);
+                auto opened = open_exclusive(segment_file);
+                if (!opened) return unexpected(opened.error());
+                if (opened->created) {
+                    return unexpected(err("logdb:corrupt", "journal segment disappeared during open"));
+                }
+                if (opened->size > options.max_file_bytes) {
+                    return unexpected(err("logdb:limit", "journal segment exceeds file limit"));
+                }
+                Segment segment{segment_file, std::move(opened->file), {}, opened->size, false};
+                auto reader = open_position_reader(segment.file.get());
+                if (!reader) return unexpected(reader.error());
+                segment.reader = std::move(*reader);
+                impl->segments.push_back(std::move(segment));
             }
-            Segment segment{segment_file, std::move(opened->file), {}, opened->size};
-            auto reader = open_position_reader(segment.file.get());
-            if (!reader) return unexpected(reader.error());
-            segment.reader = std::move(*reader);
-            impl->segments.push_back(std::move(segment));
         }
         impl->active = impl->segments.size() - 1;
+        impl->live_segment_count = impl->segments.size() - archived_count;
         if (auto r = impl->load_manifest(); !r) return unexpected(r.error());
-        const auto highest = static_cast<uint32_t>(impl->active);
         if (impl->manifest_present) {
             if (impl->manifest_active > highest) {
                 return unexpected(err("logdb:corrupt", "journal manifest references a missing segment"));
@@ -791,12 +1059,20 @@ Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem
             auto next = impl->recover_segment(segment, static_cast<uint32_t>(i), last,
                                               /*created=*/false);
             if (!next) return unexpected(next.error());
-            impl->total_bytes.fetch_add(segment.bytes, std::memory_order_relaxed);
             if (last) {
                 impl->next_group = *next;
                 impl->file_bytes = segment.bytes;
             }
         }
+        uint64_t live_bytes = 0;
+        uint64_t archived_bytes = 0;
+        for (const auto& segment : impl->segments) {
+            if (segment.archived) archived_bytes += segment.bytes;
+            else live_bytes += segment.bytes;
+        }
+        impl->live_bytes.store(live_bytes, std::memory_order_relaxed);
+        impl->archived_bytes.store(archived_bytes, std::memory_order_relaxed);
+        impl->total_bytes.store(live_bytes + archived_bytes, std::memory_order_relaxed);
         if (impl->manifest_present && impl->manifest_active + 1 == highest) {
             // Crash between creating a rollover header and advancing the manifest:
             // the extra segment is acceptable only if it has no confirmed groups.
@@ -808,10 +1084,87 @@ Result<std::unique_ptr<SharedJournal>> SharedJournal::open(const std::filesystem
             // Old single-file root: establish the manifest on first open.
             if (auto r = impl->write_manifest(0); !r) return unexpected(r.error());
         }
+
+        if (archive_enabled && impl->archived_count < highest) {
+            auto catalog = open_exclusive(archive_catalog_path);
+            if (!catalog) return unexpected(catalog.error());
+            if (catalog->created && !archive_records.empty()) {
+                return unexpected(err("logdb:corrupt",
+                                      "journal archive catalog disappeared during open"));
+            }
+            if (auto r = truncate_to(catalog->file.get(),
+                                     static_cast<uint64_t>(impl->archived_count) *
+                                         kArchiveRecordBytes); !r) {
+                return unexpected(r.error());
+            }
+            if (auto r = detail::sync_file(catalog->file.get()); !r) {
+                return unexpected(r.error());
+            }
+            while (impl->archived_count < highest &&
+                   (highest - impl->archived_count) > options.retain_live_segments) {
+                const auto ordinal = static_cast<uint32_t>(impl->archived_count);
+                const auto live_path = segment_path(path, ordinal);
+                const auto archive_path = archive_segment_path(archive_root, path, ordinal);
+                const auto temp_path = std::filesystem::path(archive_path.string() + ".tmp");
+                std::error_code archive_ec;
+                std::filesystem::remove(temp_path, archive_ec);
+                const auto size = std::filesystem::file_size(live_path, archive_ec);
+                if (archive_ec) {
+                    OLY_LOG_WARN(logdb, "journal archive_source_failed ordinal={} what={}",
+                                 ordinal, archive_ec.message());
+                    break;
+                }
+                auto crc = copy_file_with_crc(live_path, temp_path);
+                if (!crc) {
+                    OLY_LOG_WARN(logdb, "journal archive_copy_failed ordinal={} code={}",
+                                 ordinal, crc.error().code);
+                    std::filesystem::remove(temp_path, archive_ec);
+                    break;
+                }
+                std::filesystem::remove(archive_path, archive_ec);
+                std::filesystem::rename(temp_path, archive_path, archive_ec);
+                if (archive_ec) {
+                    OLY_LOG_WARN(logdb, "journal archive_rename_failed ordinal={} what={}",
+                                 ordinal, archive_ec.message());
+                    std::filesystem::remove(temp_path, archive_ec);
+                    break;
+                }
+#ifndef _WIN32
+                auto archive_parent = open_parent(archive_path);
+                if (!archive_parent) {
+                    OLY_LOG_WARN(logdb, "journal archive_dir_open_failed ordinal={}", ordinal);
+                    break;
+                }
+                if (auto r = detail::sync_file(archive_parent->get()); !r) {
+                    OLY_LOG_WARN(logdb, "journal archive_dir_sync_failed ordinal={} code={}",
+                                 ordinal, r.error().code);
+                    break;
+                }
+#endif
+                if (auto r = append_archive_record(
+                        catalog->file.get(),
+                        ArchiveRecord{ordinal, static_cast<uint64_t>(size), *crc}); !r) {
+                    OLY_LOG_WARN(logdb, "journal archive_catalog_failed ordinal={} code={}",
+                                 ordinal, r.error().code);
+                    break;
+                }
+                impl->segments[ordinal].archived = true;
+                ++impl->archived_count;
+                impl->live_bytes.fetch_sub(static_cast<uint64_t>(size),
+                                           std::memory_order_relaxed);
+                impl->archived_bytes.fetch_add(static_cast<uint64_t>(size),
+                                               std::memory_order_relaxed);
+            }
+        }
+        impl->live_segment_count = impl->segments.size() - impl->archived_count;
+        if (impl->live_segment_count > options.max_segments) {
+            return unexpected(err("logdb:limit", "journal exceeds live segment limit"));
+        }
     }
 
     // Re-prove the complete readable prefix; this also covers an interrupted rollover.
     for (auto& segment : impl->segments) {
+        if (segment.archived) continue;
         if (auto r = impl->sync(segment.file.get()); !r) return unexpected(r.error());
     }
 #ifndef _WIN32
@@ -854,7 +1207,7 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
         if (journal.segments[journal.active].bytes <= kHeaderBytes) {
             return unexpected(err("logdb:limit", "journal group exceeds empty segment capacity"));
         }
-        if (journal.segments.size() >= journal.options.max_segments) {
+        if (journal.live_segment_count >= journal.options.max_segments) {
             return unexpected(err("logdb:limit", "journal segment capacity exhausted"));
         }
         if (auto r = journal.roll_segment(); !r) {
@@ -970,6 +1323,7 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
     journal.file_bytes += frame.size();
     journal.segments[segment_index].bytes = journal.file_bytes;
     journal.total_bytes.fetch_add(frame.size(), std::memory_order_relaxed);
+    journal.live_bytes.fetch_add(frame.size(), std::memory_order_relaxed);
     ++journal.next_group;
     journal.stopped = false;
     journal.maybe_log_capacity();
@@ -1033,12 +1387,18 @@ SharedJournal::Status SharedJournal::status() const {
     out.max_file_bytes = impl_->options.max_file_bytes;
     out.max_group_bytes = impl_->options.max_group_bytes;
     out.max_segments = impl_->options.max_segments;
+    out.retain_live_segments = impl_->options.retain_live_segments;
+    out.archive_root = impl_->options.archive_root;
     out.capacity_bytes = impl_->options.max_file_bytes * impl_->options.max_segments;
     out.total_bytes = impl_->total_bytes.load(std::memory_order_relaxed);
+    out.live_bytes = impl_->live_bytes.load(std::memory_order_relaxed);
+    out.archived_bytes = impl_->archived_bytes.load(std::memory_order_relaxed);
     {
         const std::shared_lock lock(impl_->index_mu);
         out.active_segment = static_cast<std::uint32_t>(impl_->active);
         out.segment_count = impl_->segments.size();
+        out.archived_segments = impl_->archived_count;
+        out.live_segments = impl_->segments.size() - impl_->archived_count;
     }
     return out;
 }

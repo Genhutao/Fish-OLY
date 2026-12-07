@@ -34,6 +34,16 @@ struct TempJournal {
     }
 };
 
+struct TempArchive {
+    std::filesystem::path dir;
+    explicit TempArchive(const std::filesystem::path& journal)
+        : dir(journal.parent_path() / (journal.filename().string() + "-archive")) {}
+    ~TempArchive() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
 StreamRef stream(StreamKind kind, uint8_t suffix) {
     StreamRef result;
     result.kind = kind;
@@ -600,6 +610,109 @@ TEST_CASE("shared journal rebuilds a corrupt base-only manifest and rejects it a
     }
     // Once rollover segments exist, losing both slots is indistinguishable from loss.
     corrupt_manifest();
+    const auto rejected = SharedJournal::open(temp.path, options);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "logdb:corrupt");
+}
+
+TEST_CASE("shared journal archives sealed segments and keeps history readable",
+          "[logdb][journal][archive]") {
+    const TempJournal temp;
+    const TempArchive archive(temp.dir);
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    options.max_segments = 8;
+    options.archive_root = archive.dir;
+    options.retain_live_segments = 1;
+    const auto id = stream(StreamKind::Session, 1);
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        for (uint64_t i = 0; i < 6; ++i) {
+            std::array<EventEnvelope, 1> one{fact(id, i)};
+            std::array<JournalBatch, 1> batch{JournalBatch{one}};
+            REQUIRE(journal.commit_ready(batch));
+        }
+        CHECK(journal.segment_count() == 3);
+    }
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        const auto st = journal.status();
+        CHECK(st.archived_segments == 1);
+        CHECK(st.live_segments == 2);
+        CHECK(st.segment_count == 3);
+        CHECK(st.archived_bytes > 0);
+        CHECK(st.live_bytes > 0);
+        CHECK(st.total_bytes == st.live_bytes + st.archived_bytes);
+        CHECK(st.retain_live_segments == 1);
+        CHECK(st.archive_root == archive.dir);
+        CHECK(std::filesystem::is_regular_file(archive.dir / "journal.log.000000"));
+        CHECK(std::filesystem::is_regular_file(archive.dir / "journal.log.archive"));
+        // The first archive pass keeps the live copy; the next open removes it.
+        CHECK(std::filesystem::is_regular_file(temp.path));
+        const auto all = journal.read_range(id, 0, 10);
+        REQUIRE(all);
+        REQUIRE(all->size() == 6);
+        for (std::size_t i = 0; i < all->size(); ++i) {
+            CHECK((*all)[i].seq == i);
+            CHECK((*all)[i].prev_hash ==
+                  (i == 0 ? oly::events::genesis_prev_hash : (*all)[i - 1].hash));
+        }
+    }
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        CHECK_FALSE(std::filesystem::exists(temp.path));
+        const auto all = journal.read_range(id, 0, 10);
+        REQUIRE(all);
+        REQUIRE(all->size() == 6);
+        const auto st = journal.status();
+        CHECK(st.archived_segments == 1);
+        CHECK(st.live_segments == 2);
+    }
+}
+
+TEST_CASE("shared journal rejects an archive root inside the live directory",
+          "[logdb][journal][archive]") {
+    const TempJournal temp;
+    SharedJournal::Options options;
+    options.archive_root = temp.dir / "archive";
+    auto opened = SharedJournal::open(temp.path, options);
+    REQUIRE_FALSE(opened);
+    CHECK(opened.error().code == "logdb:options");
+}
+
+TEST_CASE("shared journal rejects a missing archived segment", "[logdb][journal][archive]") {
+    const TempJournal temp;
+    const TempArchive archive(temp.dir);
+    SharedJournal::Options options;
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;
+    options.max_segments = 8;
+    options.archive_root = archive.dir;
+    options.retain_live_segments = 1;
+    const auto id = stream(StreamKind::Session, 1);
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        for (uint64_t i = 0; i < 6; ++i) {
+            std::array<EventEnvelope, 1> one{fact(id, i)};
+            std::array<JournalBatch, 1> batch{JournalBatch{one}};
+            REQUIRE(journal.commit_ready(batch));
+        }
+    }
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        CHECK((*opened)->status().archived_segments == 1);
+    }
+    REQUIRE(std::filesystem::remove(archive.dir / "journal.log.000000"));
     const auto rejected = SharedJournal::open(temp.path, options);
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().code == "logdb:corrupt");

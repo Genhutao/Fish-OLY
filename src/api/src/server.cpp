@@ -1484,11 +1484,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             out["journal"] = (impl.cfg().store_root / "session.wal").string();
             out["active_segment"] = static_cast<uint64_t>(st->active_segment);
             out["segments"] = static_cast<uint64_t>(st->segment_count);
+            out["live_segments"] = static_cast<uint64_t>(st->live_segments);
+            out["archived_segments"] = static_cast<uint64_t>(st->archived_segments);
             out["total_bytes"] = st->total_bytes;
+            out["live_bytes"] = st->live_bytes;
+            out["archived_bytes"] = st->archived_bytes;
             out["max_file_bytes"] = st->max_file_bytes;
             out["max_group_bytes"] = static_cast<uint64_t>(st->max_group_bytes);
             out["max_segments"] = static_cast<uint64_t>(st->max_segments);
+            out["retain_live_segments"] = static_cast<uint64_t>(st->retain_live_segments);
             out["capacity_bytes"] = st->capacity_bytes;
+            if (!st->archive_root.empty()) out["archive_root"] = st->archive_root.string();
         }
         return json_res(200, std::move(out));
     }
@@ -4497,6 +4503,8 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         journal_options.max_file_bytes = cfg.shared_journal_max_file_bytes;
         journal_options.max_group_bytes = cfg.shared_journal_max_group_bytes;
         journal_options.max_segments = cfg.shared_journal_max_segments;
+        journal_options.archive_root = cfg.shared_journal_archive_root;
+        journal_options.retain_live_segments = cfg.shared_journal_retain_segments;
         auto journal = logdb::JournalDomain::open(cfg.store_root / "session.wal",
                                                   journal_options);
         if (!journal) return unexpected(journal.error());

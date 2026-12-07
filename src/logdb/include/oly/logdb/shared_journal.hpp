@@ -47,22 +47,35 @@ public:
         std::uint64_t max_file_bytes = 512ull << 20;
         std::size_t max_group_bytes = 8u << 20;
         std::uint32_t max_segments = 64;
+        // Optional archive directory for sealed segments. Empty = archive disabled.
+        // The archive holds byte-identical segment copies plus a CRC catalog; live
+        // copies are removed only at a later open, after the catalog is durable.
+        std::filesystem::path archive_root;
+        // Sealed live segments to keep besides the active one. The startup archive
+        // pass moves older sealed segments out until this bound is met.
+        std::uint32_t retain_live_segments = 2;
         // Test seam, invoked after a successful real sync and before publication.
         // Returning true reports failure; the seam never replaces or skips the sync.
         bool (*force_sync_failure_for_test)() noexcept = nullptr;
     };
 
     // Capacity/segment snapshot for operator read surfaces. `active_segment` is the
-    // ordinal currently receiving appends; `segment_count` counts contiguous segments
-    // on disk (including the active one). `total_bytes` includes segment headers.
+    // ordinal currently receiving appends; `segment_count` counts all contiguous
+    // segments on disk (including archived ones). `total_bytes` includes headers.
     struct Status {
         std::uint32_t active_segment = 0;
         std::size_t segment_count = 0;
+        std::size_t live_segments = 0;
+        std::size_t archived_segments = 0;
         std::uint64_t total_bytes = 0;
+        std::uint64_t live_bytes = 0;
+        std::uint64_t archived_bytes = 0;
         std::uint64_t max_file_bytes = 0;
         std::size_t max_group_bytes = 0;
         std::uint32_t max_segments = 0;
+        std::uint32_t retain_live_segments = 0;
         std::uint64_t capacity_bytes = 0;
+        std::filesystem::path archive_root;
     };
 
     // Create or recover a journal in an existing directory. An existing empty base file is

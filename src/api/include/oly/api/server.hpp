@@ -104,6 +104,8 @@ struct ServerConfig {
     std::uint64_t shared_journal_max_file_bytes = 512ull << 20;
     std::size_t shared_journal_max_group_bytes = 8u << 20;
     std::uint32_t shared_journal_max_segments = 64;
+    std::filesystem::path shared_journal_archive_root;   // empty = archive disabled
+    std::uint32_t shared_journal_retain_segments = 2;
     bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
     bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
     std::size_t session_loops = 2;
