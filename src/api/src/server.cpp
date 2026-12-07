@@ -542,6 +542,10 @@ struct Server::Impl {
     identity::Shard& identity() noexcept { return *owner->identity_; }
     session::Host* host() noexcept { return owner->host_.has_value() ? &*owner->host_ : nullptr; }
     const ServerConfig& cfg() const noexcept { return owner->cfg_; }
+    std::optional<logdb::SharedJournal::Status> shared_journal_status() const {
+        if (!owner->shared_session_journal_) return std::nullopt;
+        return owner->shared_session_journal_->status();
+    }
     RateLimiter& rate_limiter() noexcept { return owner->rate_limiter(); }
     ApiAudit& api_audit() noexcept { return owner->api_audit(); }
 
@@ -1464,6 +1468,28 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             streams.push_back(std::move(e));
         }
         out["streams"] = std::move(streams);
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/shared-journal/status —— 共享 WAL 容量读面（平台 Owner）：活动段、
+    // 段数、总字节与单段/单组/段数上限。运维据此判断"还有多少余量、是否该扩容/
+    // 归档"，而不是等 commit 返回 logdb:limit 才发现写满；未启用时 enabled=false。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "shared-journal" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "shared journal status is owner-only");
+        bj::object out;
+        out["enabled"] = impl.cfg().shared_session_journal;
+        if (const auto st = impl.shared_journal_status()) {
+            out["journal"] = (impl.cfg().store_root / "session.wal").string();
+            out["active_segment"] = static_cast<uint64_t>(st->active_segment);
+            out["segments"] = static_cast<uint64_t>(st->segment_count);
+            out["total_bytes"] = st->total_bytes;
+            out["max_file_bytes"] = st->max_file_bytes;
+            out["max_group_bytes"] = static_cast<uint64_t>(st->max_group_bytes);
+            out["max_segments"] = static_cast<uint64_t>(st->max_segments);
+            out["capacity_bytes"] = st->capacity_bytes;
+        }
         return json_res(200, std::move(out));
     }
 

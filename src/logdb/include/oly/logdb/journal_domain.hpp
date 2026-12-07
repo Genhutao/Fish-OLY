@@ -55,6 +55,7 @@ public:
     JournalWritePin try_pin(const void* writer_owner) noexcept;
 
     std::uint64_t sync_attempts() const noexcept;
+    SharedJournal::Status status() const;
 
 private:
     friend class JournalWritePin;

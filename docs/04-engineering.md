@@ -254,7 +254,7 @@ Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**47 个�
 
 默认仍使用段存储。`OLY_DURABLE_MESSAGE_RECEIPTS=1` 与 `OLY_SHARED_SESSION_JOURNAL=1` 只在本地试验中使用，初次启用指定一个新数据根；预装会话与在线创建的会话共用同一组 WAL 段。不迁移遗留文件、不双写；已有 `<root>/seg/session.wal` 的根不允许降级成段存储。CLI 将会话 ID 放在 `<root>/world.txt`，重开要求保留原文件，不能以另一个 ID 在同一日志中创建替身。单段满时自动滚到下一段；同步异常或恢复发现坏尾时均不自动截断或回落到另一套后端。
 
-滚段以段 0 = `session.wal`、后续段 = `session.wal.NNNNNN` 命名；`session.wal.manifest` 用双槽 CRC 记录活动段，交替代数可承受一次撕裂写。顺序固定为：新段头真实同步 → manifest 换代 → 写组。启动要求段号从 0 连续且 manifest 覆盖最高段；manifest 缺失但存在滚段、manifest 指向已删除段、中间段缺失均拒绝打开。仅当 manifest 尚未换代、最高段头不完整且没有任何已确认组时，才重建该尾段头；有已确认组的段一律不截断。单段字节、单组字节与段数上限分别由 `OLY_SHARED_JOURNAL_MAX_FILE_BYTES`（默认 512 MiB）、`OLY_SHARED_JOURNAL_MAX_GROUP_BYTES`（默认 8 MiB）和 `OLY_SHARED_JOURNAL_MAX_SEGMENTS`（默认 64）控制；总容量上界 = 单段 × 段数，耗尽后拒绝新提交，不删除已确认段。容量耗尽与任何写/同步失败走既有故障语义：在途批不发布、会话停写待离线恢复，已确认段保留。
+滚段以段 0 = `session.wal`、后续段 = `session.wal.NNNNNN` 命名；`session.wal.manifest` 用双槽 CRC 记录活动段，交替代数可承受一次撕裂写。顺序固定为：新段头真实同步 → manifest 换代 → 写组。启动要求段号从 0 连续且 manifest 覆盖最高段；manifest 缺失但存在滚段、manifest 指向已删除段、中间段缺失均拒绝打开。仅当 manifest 尚未换代、最高段头不完整且没有任何已确认组时，才重建该尾段头；有已确认组的段一律不截断。单段字节、单组字节与段数上限分别由 `OLY_SHARED_JOURNAL_MAX_FILE_BYTES`（默认 512 MiB）、`OLY_SHARED_JOURNAL_MAX_GROUP_BYTES`（默认 8 MiB）和 `OLY_SHARED_JOURNAL_MAX_SEGMENTS`（默认 64）控制；总容量上界 = 单段 × 段数，耗尽后拒绝新提交，不删除已确认段。容量耗尽与任何写/同步失败走既有故障语义：在途批不发布、会话停写待离线恢复，已确认段保留。`GET /v1/shared-journal/status`（owner-only）提供活动段、段数、总字节与上限读面；容量跨 80% / 95% 阈值各告警一次。
 
 两个流可以共用物理写域，但各自的已确认序列、权限和历史必须隔离。停机验收分开核对：拒绝新投递、等待全部已接纳写批、在 owner loop 消化确认，再交回独占写权。只收尾已生成事实，入箱或仍未执行的 `202` 不承诺落盘。兼容性范围见 [API 契约](02-runtime.md#1-总则)。
 
@@ -266,7 +266,7 @@ Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**47 个�
 python -I bench/receipt_probe.py --server build/win-release/src/app/oly-server.exe --shared-journal --dispatch ready verify
 ```
 
-本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加 `[shared-session-journal],[shared-journal],[api],[session]`）**122 个用例、25,057 条断言**全部通过；其中新增 2 个共享日志用例、179 条断言覆盖同一 WAL 双流确认与重开、在线创建会话与角色、身份检查点与 `canon_lock` 回填、重启发现与恢复、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照；共享自治用例覆盖启动发现与在线建流的驱动装配、暂停/恢复和重启重挂。滚段用例覆盖整批切分、跨段链读、段号/组上限、尾段缺失检测、manifest 双槽与中断头修复；共享 API 滚段用例在小段容量下确认跨段历史、命令回执与重启恢复。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
+本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加 `[shared-session-journal],[shared-journal],[api],[session]`）**122 个用例、25,078 条断言**全部通过；其中新增 2 个共享日志用例、179 条断言覆盖同一 WAL 双流确认与重开、在线创建会话与角色、身份检查点与 `canon_lock` 回填、重启发现与恢复、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照；共享自治用例覆盖启动发现与在线建流的驱动装配、暂停/恢复和重启重挂。滚段用例覆盖整批切分、跨段链读、段号/组上限、尾段缺失检测、manifest 双槽与中断头修复；共享 API 滚段用例在小段容量下确认跨段历史、命令回执与重启恢复。容量读面用例覆盖 `GET /v1/shared-journal/status` 的 owner-only 访问、活动段/段数/总字节与上限一致性；容量跨 80% / 95% 阈值告警。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
 
 探针实测通过：启动标记为 `session_store=shared`，收到持久回执后强退（退出码 1）；同目录重开仍选同一会话，原键重试返回原 `command_id` 与 `seq`，同键异载荷返回 409，历史仅一条原消息，未创建每会话段目录。
 

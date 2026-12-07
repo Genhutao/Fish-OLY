@@ -415,6 +415,14 @@ TEST_CASE("shared journal rolls segments and reads chains across them", "[logdb]
         total += size;
     }
     CHECK(journal.total_bytes() == total);
+    const auto st = journal.status();
+    CHECK(st.active_segment == 3);
+    CHECK(st.segment_count == 4);
+    CHECK(st.total_bytes == total);
+    CHECK(st.max_file_bytes == options.max_file_bytes);
+    CHECK(st.max_group_bytes == options.max_group_bytes);
+    CHECK(st.max_segments == options.max_segments);
+    CHECK(st.capacity_bytes == options.max_file_bytes * options.max_segments);
 
     const auto verify = [&](SharedJournal& subject) {
         auto all_a = subject.read_range(a, 0, 10);
@@ -442,6 +450,10 @@ TEST_CASE("shared journal rolls segments and reads chains across them", "[logdb]
     CHECK((*recovered)->segment_count() == 4);
     CHECK((*recovered)->durable_seq(a) == 4);
     CHECK((*recovered)->durable_seq(b) == 2);
+    const auto recovered_status = (*recovered)->status();
+    CHECK(recovered_status.active_segment == 3);
+    CHECK(recovered_status.segment_count == 4);
+    CHECK(recovered_status.total_bytes == total);
     verify(**recovered);
 }
 

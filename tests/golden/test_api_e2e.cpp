@@ -1924,6 +1924,7 @@ TEST_CASE("共享日志滚段：跨段历史与重启恢复", "[golden][api][sha
         s.allow(sid, root);
         s.identity_shard().publish_now();
         s.auth().register_token("root", root);
+        s.auth().register_token("member", persona);
         const auto opened = s.bootstrap_host().open_session(sid, 0);
         if (!opened) {
             FAIL_CHECK("open_session failed: " << opened.error().code << " / "
@@ -1972,6 +1973,32 @@ TEST_CASE("共享日志滚段：跨段历史与重启恢复", "[golden][api][sha
             }));
         }
         check_history(*port);
+        {
+            const auto status = http_call(*port, http::verb::get,
+                                          "/v1/shared-journal/status", {}, auth);
+            REQUIRE(status.result_int() == 200);
+            const auto value = bj::parse(status.body());
+            CHECK(value.at("enabled").as_bool());
+            CHECK(bj::value_to<uint64_t>(value.at("max_file_bytes")) ==
+                  cfg.shared_journal_max_file_bytes);
+            CHECK(bj::value_to<uint64_t>(value.at("max_group_bytes")) ==
+                  cfg.shared_journal_max_group_bytes);
+            CHECK(bj::value_to<uint64_t>(value.at("max_segments")) ==
+                  cfg.shared_journal_max_segments);
+            const auto segments = bj::value_to<uint64_t>(value.at("segments"));
+            CHECK(segments >= 2);
+            CHECK(bj::value_to<uint64_t>(value.at("active_segment")) + 1 == segments);
+            CHECK(bj::value_to<uint64_t>(value.at("total_bytes")) > 0);
+            CHECK(bj::value_to<uint64_t>(value.at("capacity_bytes")) ==
+                  cfg.shared_journal_max_file_bytes * cfg.shared_journal_max_segments);
+        }
+        {
+            const std::vector<std::pair<std::string, std::string>> member_auth{
+                {"Authorization", "Bearer member"}};
+            const auto denied = http_call(*port, http::verb::get,
+                                          "/v1/shared-journal/status", {}, member_auth);
+            CHECK(denied.result_int() == 403);
+        }
         CHECK(std::filesystem::is_regular_file(cfg.store_root / "session.wal.manifest"));
         CHECK(std::filesystem::is_regular_file(cfg.store_root / "session.wal.000001"));
         s.stop();

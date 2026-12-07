@@ -2,6 +2,7 @@
 
 #include "file_sync.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/log/log.hpp"
 
 #include <algorithm>
 #include <array>
@@ -644,6 +645,19 @@ struct SharedJournal::Impl {
         return {};
     }
 
+    // Writer-thread only. One warning per threshold per journal lifetime; the
+    // operator read surface remains the authoritative continuous signal.
+    void maybe_log_capacity() {
+        const auto capacity = options.max_file_bytes * options.max_segments;
+        const auto used = total_bytes.load(std::memory_order_relaxed);
+        const auto pct = capacity == 0 ? 0u : static_cast<unsigned>(used * 100 / capacity);
+        const unsigned threshold = pct >= 95 ? 95u : (pct >= 80 ? 80u : 0u);
+        if (threshold == 0 || capacity_warned >= threshold) return;
+        capacity_warned = static_cast<uint8_t>(threshold);
+        OLY_LOG_WARN(logdb, "journal capacity high used={} capacity={} pct={} segments={} active={} path={}",
+                     used, capacity, pct, segments.size(), active, base_path.string());
+    }
+
     StreamPrefix snapshot_prefix(const events::StreamRef& stream, uint64_t before) const {
         const std::shared_lock lock(index_mu);
         const auto it = index.find(stream);
@@ -669,6 +683,7 @@ struct SharedJournal::Impl {
     bool manifest_present = false;
     uint32_t manifest_generation = 0;
     uint32_t manifest_active = 0;
+    uint8_t capacity_warned = 0;   // writer-thread only: 0 / 80 / 95
     bool stopped = false;
 };
 
@@ -957,6 +972,7 @@ Result<std::size_t> SharedJournal::commit_ready(std::span<JournalBatch> batches)
     journal.total_bytes.fetch_add(frame.size(), std::memory_order_relaxed);
     ++journal.next_group;
     journal.stopped = false;
+    journal.maybe_log_capacity();
     return count;
 }
 
@@ -1010,6 +1026,21 @@ std::size_t SharedJournal::segment_count() const {
 
 std::uint64_t SharedJournal::total_bytes() const noexcept {
     return impl_->total_bytes.load(std::memory_order_relaxed);
+}
+
+SharedJournal::Status SharedJournal::status() const {
+    Status out;
+    out.max_file_bytes = impl_->options.max_file_bytes;
+    out.max_group_bytes = impl_->options.max_group_bytes;
+    out.max_segments = impl_->options.max_segments;
+    out.capacity_bytes = impl_->options.max_file_bytes * impl_->options.max_segments;
+    out.total_bytes = impl_->total_bytes.load(std::memory_order_relaxed);
+    {
+        const std::shared_lock lock(impl_->index_mu);
+        out.active_segment = static_cast<std::uint32_t>(impl_->active);
+        out.segment_count = impl_->segments.size();
+    }
+    return out;
 }
 
 Result<std::vector<events::EventEnvelope>> SharedJournal::read_range(const events::StreamRef& stream,

@@ -232,4 +232,8 @@ std::uint64_t JournalDomain::sync_attempts() const noexcept {
     return journal_->sync_attempts();
 }
 
+SharedJournal::Status JournalDomain::status() const {
+    return journal_->status();
+}
+
 }   // namespace oly::logdb

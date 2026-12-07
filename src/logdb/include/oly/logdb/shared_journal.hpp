@@ -52,6 +52,19 @@ public:
         bool (*force_sync_failure_for_test)() noexcept = nullptr;
     };
 
+    // Capacity/segment snapshot for operator read surfaces. `active_segment` is the
+    // ordinal currently receiving appends; `segment_count` counts contiguous segments
+    // on disk (including the active one). `total_bytes` includes segment headers.
+    struct Status {
+        std::uint32_t active_segment = 0;
+        std::size_t segment_count = 0;
+        std::uint64_t total_bytes = 0;
+        std::uint64_t max_file_bytes = 0;
+        std::size_t max_group_bytes = 0;
+        std::uint32_t max_segments = 0;
+        std::uint64_t capacity_bytes = 0;
+    };
+
     // Create or recover a journal in an existing directory. An existing empty base file is
     // corrupt; only a trailing rollover segment may be repaired from an interrupted header.
     static Result<std::unique_ptr<SharedJournal>> open(const std::filesystem::path& path);
@@ -68,6 +81,7 @@ public:
     std::uint64_t sync_attempts() const noexcept;
     std::size_t segment_count() const;
     std::uint64_t total_bytes() const noexcept;
+    Status status() const;
     std::optional<std::uint64_t> durable_seq(const events::StreamRef& stream) const;
     // Stable for this journal lifetime, including before the first commit. At most
     // kMaxEmptyCursors distinct uncommitted streams can be reserved at once; a first
