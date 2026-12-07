@@ -396,6 +396,7 @@ private:
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
     std::shared_ptr<logdb::StreamLog> identity_store_;   // shared WAL Identity stream
     uint64_t identity_seq_ = 0;                          // identity-loop owned after start
+    std::vector<std::pair<domain::SessionId, bool>> identity_canon_locks_;
     bool persist_identity_snapshot();
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;

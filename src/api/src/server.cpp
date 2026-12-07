@@ -3475,6 +3475,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             bj::object out{{"session_id", sid->str()},
                            {"owner", id_str(sess->owner.bytes())},
                            {"canon", sess->canon},
+                           {"canon_lock", sess->canon_lock},
                            {"members", std::move(members)},
                            {"head_seq", sess->head_seq},
                            {"committed_seq", committed}};
@@ -4439,7 +4440,8 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         if (!checkpoint) return unexpected(checkpoint.error());
         if (!checkpoint->events.empty()) {
             if (auto restored = detail::restore_identity_state(
-                    s->registry_, checkpoint->events.back().payload_bin);
+                    s->registry_, checkpoint->events.back().payload_bin,
+                    &s->identity_canon_locks_);
                 !restored) {
                 return unexpected(restored.error());
             }
@@ -4853,6 +4855,12 @@ Result<uint16_t> Server::start() {
             (void)key;
             allow(sess.id, sess.owner);
         }
+        // Genesis predates canon_lock; the identity checkpoint carries the flag for
+        // sessions whose stream actually survived discovery.
+        for (const auto& [id, lock] : identity_canon_locks_) {
+            if (auto* sess = registry_.session(id); sess != nullptr) sess->canon_lock = lock;
+        }
+        identity_canon_locks_.clear();
         identity_->publish_now();   // recovered sessions must exist in the permission snapshot
     }
     if (host_ || cfg_.shared_session_journal) {

@@ -1576,6 +1576,7 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
             *port, http::verb::post, "/v1/sessions",
             bj::serialize(bj::object{
                 {"canon", "dynamic room"},
+                {"canon_lock", true},
                 {"members", bj::array{
                      bj::object{{"principal_id", root.str()}, {"role", "owner"}},
                      bj::object{{"principal_id", created_persona.str()}, {"role", "member"}}}}}),
@@ -1667,6 +1668,7 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         const auto discovered = http_call(*port, http::verb::get,
                                           "/v1/sessions/" + created_sid.str(), {}, auth);
         REQUIRE(discovered.result_int() == 200);
+        CHECK(bj::value_to<bool>(bj::parse(discovered.body()).at("canon_lock")));
         const auto all_sessions = http_call(*port, http::verb::get, "/v1/me/sessions", {}, auth);
         REQUIRE(all_sessions.result_int() == 200);
         CHECK(bj::parse(all_sessions.body()).at("sessions").as_array().size() == 3);

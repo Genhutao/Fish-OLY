@@ -17,7 +17,7 @@ namespace oly::api::detail {
 
 inline std::vector<std::byte> encode_identity_state(const domain::DomainRegistry& reg) {
     codec::Encoder e;
-    e.u32(1);   // format version
+    e.u32(2);   // format version
     const auto& principals = reg.all_principals();
     e.u32(static_cast<uint32_t>(principals.size()));
     for (const auto& [key, p] : principals) {
@@ -48,16 +48,27 @@ inline std::vector<std::byte> encode_identity_state(const domain::DomainRegistry
         }
     }
     // Sessions are not part of the identity checkpoint: their genesis is the durable
-    // authority and startup discovery rebuilds them. Keeping them here would allow a
-    // checkpointed session to outlive a genesis that never committed.
+    // authority and startup discovery rebuilds them. Only canon_lock is carried here
+    // because genesis predates that field; a missing stream ignores the flag.
     e.u32(0);
+    const auto& sessions = reg.all_sessions();
+    e.u32(static_cast<uint32_t>(sessions.size()));
+    for (const auto& [key, s] : sessions) {
+        (void)key;
+        e.ulid(s.id.bytes());
+        e.u8(s.canon_lock ? 1 : 0);
+    }
     return std::move(e).take();
 }
 
-inline Result<void> restore_identity_state(domain::DomainRegistry& reg,
-                                           const std::span<const std::byte> payload) {
+inline Result<void> restore_identity_state(
+    domain::DomainRegistry& reg, const std::span<const std::byte> payload,
+    std::vector<std::pair<domain::SessionId, bool>>* canon_locks = nullptr) {
     codec::Decoder d(payload);
-    if (d.u32() != 1) return unexpected(err("identity:checkpoint", "unsupported checkpoint format"));
+    const auto version = d.u32();
+    if (version != 1 && version != 2) {
+        return unexpected(err("identity:checkpoint", "unsupported checkpoint format"));
+    }
     constexpr uint32_t kMaxRecords = 1'000'000;
     const auto principals = d.u32();
     if (principals > kMaxRecords) return unexpected(err("identity:checkpoint", "principal count"));
@@ -146,6 +157,18 @@ inline Result<void> restore_identity_state(domain::DomainRegistry& reg,
             return unexpected(err("identity:checkpoint", "invalid session record"));
         }
         if (auto added = reg.create_session(std::move(s)); !added) return unexpected(added.error());
+    }
+    if (version >= 2) {
+        const auto locks = d.u32();
+        if (locks > kMaxRecords) {
+            return unexpected(err("identity:checkpoint", "canon lock count"));
+        }
+        if (canon_locks != nullptr) canon_locks->reserve(locks);
+        for (uint32_t i = 0; i < locks && d.ok(); ++i) {
+            const auto id = domain::SessionId::from_bytes(d.ulid());
+            const bool lock = d.u8() != 0;
+            if (canon_locks != nullptr) canon_locks->emplace_back(id, lock);
+        }
     }
     if (!d.ok() || d.remaining() != 0) {
         return unexpected(err("identity:checkpoint", "checkpoint framing mismatch"));
