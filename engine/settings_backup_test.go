@@ -162,3 +162,30 @@ func mustSettings(hours, keep int) ServerSettings {
 	st.Backup.Keep = keep
 	return st
 }
+
+// Unicode uid 必须能走完整备份/恢复链路（uidPattern 与 restoreUser 保持一致）。
+func TestBackupRestoreUnicodeUser(t *testing.T) {
+	s, mux := newAdminTestServer(t)
+	doJSON(t, mux, "POST", "/api/v1/users", `{"name":"张三"}`, http.StatusOK)
+	doJSON(t, mux, "POST", "/api/v1/users/"+url.PathEscape("张三")+"/tick", `{}`, http.StatusOK)
+
+	id := doJSON(t, mux, "POST", "/api/admin/backups", `{}`, http.StatusOK)["id"].(string)
+	// 恢复前再推进一步，恢复后应回到备份点。
+	doJSON(t, mux, "POST", "/api/v1/users/"+url.PathEscape("张三")+"/tick", `{}`, http.StatusOK)
+	before := doJSON(t, mux, "GET", "/api/v1/users/"+url.PathEscape("张三")+"/state", "", http.StatusOK)
+
+	doJSON(t, mux, "POST", "/api/admin/backups/"+id+"/restore",
+		`{"uid":"张三"}`, http.StatusOK)
+
+	rec := serve(t, mux, "GET", "/api/v1/users/"+url.PathEscape("张三")+"/state", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("恢复后中文用户不可访问: %d %s", rec.Code, rec.Body.String())
+	}
+	after := doJSON(t, mux, "GET", "/api/v1/users/"+url.PathEscape("张三")+"/state", "", http.StatusOK)
+	if int(after["tick"].(float64)) >= int(before["tick"].(float64)) {
+		t.Fatalf("中文用户恢复后时间没回滚: %v → %v", before["tick"], after["tick"])
+	}
+	if _, err := os.Stat(filepath.Join(s.data, "张三", "events.jsonl")); err != nil {
+		t.Fatalf("恢复后中文用户数据目录不对: %v", err)
+	}
+}

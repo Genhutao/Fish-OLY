@@ -1,14 +1,24 @@
 /* OLY 服务端控制台 — 原生 JS，无框架无构建。
- * 路由用 hash；页面 = 渲染函数 + 各自的轮询节奏；动效只有 hover 变色。 */
+ * 路由用 hash；页面 = 渲染函数 + 各自的轮询节奏；动效只有 hover 变色。
+ * 认证走同源 HttpOnly Cookie：登录/会话/改密/登出全由后端管理。 */
 
 const $ = sel => document.querySelector(sel);
+const SCOPE_LABELS = {
+  overview: '总览', users: '用户管理', personas: '角色管理', memory: '记忆管理',
+  stats: '数据统计', system: '系统状态', backups: '备份', settings: '设置', visits: '访客',
+};
 const S = {
   route: 'overview', auto: true, timer: null,
   theme: localStorage.getItem('oly-admin-theme') || 'light',
-  users: [],           // /api/v1/users 的行
+  me: null,            // 当前管理员 {uid,role,scopes,mustChangePassword}
+  scopeDefs: [],       // session 返回的 [{id,label}]
+  ready: false,        // 已通过登录且无需改密
+  authHandledAt: 0,    // 认证错误统一处理后，抑制调用方重复 toast
+  users: [],           // /api/v1/users 的行（角色/记忆等页选人用）
   selUser: null,       // 角色页/记忆页选中的 uid
   personaTab: 'live',  // live | cards
   memUser: '', memPersona: '',
+  visitUser: '', visitBox: 'inbox',
   sysHist: [],         // cpu% 历史
   memHist: [],
 };
@@ -39,21 +49,286 @@ function fmtDur(sec) {
 const fmtTime = t => new Date(t).toLocaleTimeString('zh-CN', { hour12: false });
 const fmtDate = t => new Date(t).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 
-async function api(path, opts = {}) {
+function stopPoll() {
+  clearInterval(S.timer);
+  S.timer = null;
+}
+
+function hideGates() {
+  const lg = $('#login-gate');
+  if (lg) lg.hidden = true;
+  const pg = $('#password-gate');
+  if (pg) pg.hidden = true;
+}
+
+function setLoginError(msg) {
+  const el = $('#login-error');
+  if (el) el.textContent = msg || '';
+}
+
+function setPwError(msg) {
+  const el = $('#pw-error');
+  if (el) el.textContent = msg || '';
+}
+
+function showLoginGate() {
+  const gate = $('#login-gate');
+  if (!gate) return;
+  const pg = $('#password-gate');
+  if (pg) pg.hidden = true;
+  S.ready = false;
+  const wasHidden = gate.hidden;
+  gate.hidden = false;
+  renderAccount();
+  applyNav();
+  if (wasHidden) {
+    const name = $('#login-user');
+    const pass = $('#login-pass');
+    const inp = name && !name.value.trim() ? name : pass;
+    if (inp) setTimeout(() => inp.focus(), 0);
+  }
+}
+
+function showPasswordGate() {
+  const gate = $('#password-gate');
+  if (!gate) return;
+  const lg = $('#login-gate');
+  if (lg) lg.hidden = true;
+  S.ready = false;
+  stopPoll();
+  const wasHidden = gate.hidden;
+  gate.hidden = false;
+  renderAccount();
+  applyNav();
+  if (wasHidden) {
+    const inp = $('#pw-old');
+    if (inp) setTimeout(() => inp.focus(), 0);
+  }
+}
+
+function onUnauthorized() {
+  S.me = null;
+  S.scopeDefs = [];
+  S.ready = false;
+  S.authHandledAt = Date.now();
+  stopPoll();
+  closeModal();
+  showLoginGate();
+}
+
+function onPasswordRequired() {
+  if (S.me) S.me.mustChangePassword = true;
+  S.authHandledAt = Date.now();
+  showPasswordGate();
+}
+
+function roleLabel(role) {
+  return role === 'root' ? 'root' : '管理员';
+}
+
+function scopeLabel(id) {
+  const d = S.scopeDefs.find(s => s.id === id);
+  return d ? d.label : (SCOPE_LABELS[id] || id);
+}
+
+function applySession(d) {
+  S.me = (d && d.admin) || null;
+  if (S.me && !Array.isArray(S.me.scopes)) S.me.scopes = [];
+  S.scopeDefs = Array.isArray(d && d.scopes) ? d.scopes : [];
+  renderAccount();
+  applyNav();
+  const md = d && d.model;
+  if (md) {
+    const label = md.hasKey ? (md.model || 'mock') : 'mock';
+    const foot = $('#foot-model');
+    if (foot) foot.innerHTML = `模型 <b>${esc(label)}</b>`;
+  }
+}
+
+function canAccess(page) {
+  if (!S.me) return false;
+  if (S.me.role === 'root') return true;
+  return (S.me.scopes || []).includes(page);
+}
+
+function renderAccount() {
+  const name = $('#acct-name'), meta = $('#acct-meta');
+  if (!name || !meta) return;
+  if (!S.me) {
+    name.textContent = '未登录';
+    meta.textContent = '—';
+    return;
+  }
+  name.textContent = S.me.uid || '—';
+  const n = S.me.role === 'root' ? S.scopeDefs.length : (S.me.scopes || []).length;
+  const scopeText = S.me.role === 'root' ? `全部 ${n} 个区域` : `${n} 个区域`;
+  meta.textContent = `${roleLabel(S.me.role)} · ${scopeText}`;
+}
+
+function applyNav() {
+  document.querySelectorAll('#nav a').forEach(a => {
+    a.hidden = !canAccess(a.dataset.nav);
+  });
+}
+
+function firstAllowedPage() {
+  const links = Array.from(document.querySelectorAll('#nav a')).filter(a => !a.hidden);
+  return links.length ? links[0].dataset.nav : '';
+}
+
+function renderNoAccess() {
+  stopPoll();
+  S.route = '';
+  document.querySelectorAll('#nav a').forEach(a => a.classList.remove('on'));
+  const title = $('#page-title');
+  if (title) title.textContent = '无权限';
+  $('#page').innerHTML = `<div class="card"><h3>没有可访问的管理区域</h3>
+    <div class="sub">当前账号尚未分配管理区域，请联系 root 管理员。</div></div>`;
+}
+
+async function refreshSessionQuiet() {
+  try {
+    const d = await api('/api/admin/session');
+    applySession(d);
+    if (d.admin && d.admin.mustChangePassword) showPasswordGate();
+    return d;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function doLogin() {
+  const user = ($('#login-user').value || '').trim();
+  const pass = $('#login-pass').value || '';
+  if (!user || !pass) { setLoginError('请输入用户名和密码'); return; }
+  const btn = $('#login-go');
+  btn.disabled = true;
+  setLoginError('');
+  try {
+    const d = await api('/api/admin/login', {
+      method: 'POST', body: { username: user, password: pass },
+    }, { login: true });
+    const passEl = $('#login-pass');
+    if (passEl) passEl.value = '';
+    applySession(d);
+    hideGates();
+    if (d.admin && d.admin.mustChangePassword) {
+      setPwError('');
+      showPasswordGate();
+      toast('首次登录必须修改密码');
+      return;
+    }
+    S.ready = true;
+    route();
+  } catch (e) {
+    setLoginError(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doChangePassword() {
+  const oldPw = $('#pw-old').value || '';
+  const newPw = $('#pw-new').value || '';
+  const confirm = $('#pw-confirm').value || '';
+  if (!oldPw) { setPwError('请输入旧密码'); return; }
+  if (Array.from(newPw).length < 6) { setPwError('新密码至少 6 个字符'); return; }
+  if (newPw !== confirm) { setPwError('两次输入的新密码不一致'); return; }
+  const btn = $('#pw-go');
+  btn.disabled = true;
+  setPwError('');
+  try {
+    await api('/api/admin/password', {
+      method: 'POST', body: { oldPassword: oldPw, newPassword: newPw },
+    });
+    const d = await api('/api/admin/session');
+    applySession(d);
+    if (d.admin && d.admin.mustChangePassword) {
+      setPwError('密码状态未更新，请重试');
+      return;
+    }
+    S.ready = true;
+    $('#pw-old').value = '';
+    $('#pw-new').value = '';
+    $('#pw-confirm').value = '';
+    hideGates();
+    toast('密码已修改');
+    route();
+  } catch (e) {
+    setPwError(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doLogout() {
+  try { await api('/api/admin/logout', { method: 'POST' }); } catch (e) { /* 已失效也继续回登录页 */ }
+  S.me = null;
+  S.scopeDefs = [];
+  S.ready = false;
+  stopPoll();
+  closeModal();
+  setLoginError('');
+  setPwError('');
+  hideGates();
+  showLoginGate();
+}
+
+async function onForbiddenScope() {
+  toast('没有该区域的管理权限', true);
+  try {
+    const d = await api('/api/admin/session');
+    applySession(d);
+  } catch (e) {
+    if (e.auth) return;
+  }
+  if (!S.me || !S.ready) return;
+  const first = firstAllowedPage();
+  if (!first) { renderNoAccess(); return; }
+  if (location.hash !== '#/' + first) location.hash = '#/' + first;
+  else route();
+}
+
+async function api(path, opts = {}, { login = false } = {}) {
   if (opts.body && typeof opts.body !== 'string') opts.body = JSON.stringify(opts.body);
   if (opts.body) opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  else opts.headers = Object.assign({}, opts.headers || {});
+  opts.credentials = 'same-origin';
   const r = await fetch(path, opts);
   const txt = await r.text();
   let data = null;
   try { data = txt ? JSON.parse(txt) : null; } catch { data = null; }
   if (!r.ok) {
     const msg = (data && (data.error || data.message)) || txt || `HTTP ${r.status}`;
-    throw new Error(String(msg).slice(0, 300));
+    const e = new Error(String(msg).slice(0, 300));
+    const code = data && data.code;
+    if (r.status === 401) {
+      e.auth = true;
+      if (!login) onUnauthorized();
+      throw e;
+    }
+    if (r.status === 403 && code === 'password_change_required') {
+      e.auth = true;
+      onPasswordRequired();
+      throw e;
+    }
+    if (r.status === 403 && code === 'forbidden_scope') {
+      e.auth = true;
+      await onForbiddenScope();
+      S.authHandledAt = Date.now();
+      throw e;
+    }
+    throw e;
   }
   return data;
 }
 
+let _lastToast = { msg: '', at: 0 };
 function toast(msg, err) {
+  const now = Date.now();
+  if (err && S.authHandledAt && now - S.authHandledAt < 1500) return;
+  if (msg === _lastToast.msg && now - _lastToast.at < 1500) return;
+  _lastToast = { msg, at: now };
   const t = $('#toast');
   t.textContent = msg;
   t.className = 'toast' + (err ? ' err' : '');
@@ -111,9 +386,8 @@ function userOptions(all) {
 /* ── 轮询 ────────────────────────────────────────────── */
 
 function setPoll(fn, ms) {
-  clearInterval(S.timer);
-  S.timer = null;
-  if (!S.auto) return;
+  stopPoll();
+  if (!S.auto || !S.ready || !S.me) return;
   S.timer = setInterval(() => { if (!document.hidden && $('#modal-root').hidden) fn(); }, ms);
 }
 $('#auto-refresh').onchange = e => {
@@ -127,11 +401,13 @@ $('#btn-refresh').onclick = () => renderRoute(true);
 const PAGES = {
   overview: { title: '总览', render: renderOverview },
   users: { title: '用户管理', render: renderUsers },
+  visits: { title: '访客', render: renderVisits },
   personas: { title: '角色管理', render: renderPersonas },
   memory: { title: '记忆管理', render: renderMemory },
   stats: { title: '数据统计', render: renderStats },
   system: { title: '系统状态', render: renderSystem },
   backups: { title: '备份', render: renderBackups },
+  plugins: { title: '插件', render: renderPlugins },
   settings: { title: '设置', render: renderSettings },
 };
 
@@ -140,8 +416,20 @@ window.addEventListener('hashchange', route);
 function route() {
   clearInterval(S.timer); // 关键：换页先停旧轮询，不然旧页 render 会盖掉新页 DOM
   S.timer = null;
-  const name = (location.hash || '#/overview').replace(/^#\//, '') || 'overview';
-  S.route = PAGES[name] ? name : 'overview';
+  if (!S.me) { showLoginGate(); return; }
+  if (S.me.mustChangePassword) { showPasswordGate(); return; }
+  S.ready = true;
+  hideGates();
+  applyNav();
+  const raw = (location.hash || '').replace(/^#\//, '');
+  let name = raw;
+  if (!PAGES[name] || !canAccess(name)) {
+    const first = firstAllowedPage();
+    if (!first) { renderNoAccess(); return; }
+    if (raw !== first) { location.hash = '#/' + first; return; }
+    name = first;
+  }
+  S.route = name;
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.nav === S.route));
   $('#page-title').textContent = PAGES[S.route].title;
   renderRoute();
@@ -149,6 +437,7 @@ function route() {
 
 async function renderRoute(manual) {
   try { await PAGES[S.route].render(manual); } catch (e) {
+    if (e.auth) return;
     $('#page').innerHTML = `<div class="card"><h3>加载失败</h3><div class="sub">${esc(e.message)}</div></div>`;
   }
 }
@@ -240,9 +529,26 @@ const fmtInt = n => (n ?? 0).toLocaleString('en-US');
 
 /* ═══ 用户管理 ════════════════════════════════════════ */
 
+function userRoleBadges(u) {
+  let html = !u.admin
+    ? '<span class="badge">普通用户</span>'
+    : (u.role === 'root' ? '<span class="badge acc">root</span>' : '<span class="badge ok">管理员</span>');
+  if (u.mustChangePassword) html += ' <span class="badge warn">待改密</span>';
+  return html;
+}
+
+function userScopesText(u) {
+  if (!u.admin) return '<span class="dim">—</span>';
+  if (u.role === 'root') return '<span class="dim">全部区域</span>';
+  const scopes = u.scopes || [];
+  return scopes.map(s => `<span class="pill">${esc(scopeLabel(s))}</span>`).join('') || '<span class="dim">无区域</span>';
+}
+
 async function renderUsers() {
-  const o = await api('/api/admin/overview');
-  updateFoot(o);
+  const d = await api('/api/admin/users');
+  const users = d.users || [];
+  const def = d.default || 'default';
+  const isRoot = !!(S.me && S.me.role === 'root');
   $('#page').innerHTML = `
     <div class="toolbar">
       <input id="new-uid" placeholder="新用户名（字母数字-_）" style="width:220px">
@@ -251,22 +557,22 @@ async function renderUsers() {
       <span class="dim">删除会把整个世界目录搬进 data/.trash/，可捞回；default 不可删。</span>
     </div>
     <div class="table-wrap"><table>
-      <thead><tr><th>ID</th><th>世界日</th><th>时钟</th><th>角色</th><th>卡片</th><th>场景</th><th>记忆</th><th>事件</th><th>预算</th><th>数据</th><th>操作</th></tr></thead>
-      <tbody>${(o.users || []).map(u => `
-        <tr>
-          <td><b>${esc(u.id)}</b>${u.id === 'default' ? ' <span class="badge acc">默认</span>' : ''}${u.dormant ? ' <span class="badge warn">休眠</span>' : ''}</td>
-          <td class="num">D${u.day} ${esc(u.clock)}</td><td class="num">${esc(u.model || 'mock')}</td>
-          <td class="num">${u.personas}</td><td class="num">${u.cards}</td><td class="num">${u.scenes}</td>
-          <td class="num">${u.memMembers}/${u.memSlots}槽${u.memPending ? ` <span class="badge warn">暂${u.memPending}</span>` : ''}</td>
-          <td class="num">${fmtInt(u.events)}</td>
-          <td class="num">${u.budgetUsed}/${u.budgetLimit}</td>
-          <td class="num">${fmtBytes(u.dataBytes)}</td>
+      <thead><tr><th>ID</th><th>世界日</th><th>模型</th><th>身份</th><th>区域</th><th>操作</th></tr></thead>
+      <tbody>${users.map(u => {
+        const canDel = u.id !== 'default' && (isRoot || !u.admin);
+        return `<tr>
+          <td><b>${esc(u.id)}</b>${u.id === def ? ' <span class="badge acc">默认</span>' : ''}</td>
+          <td class="num">D${esc(u.day)} <span class="dim">tick ${esc(u.tick)}</span></td>
+          <td>${esc(u.model || 'mock')}</td>
+          <td>${userRoleBadges(u)}</td>
+          <td>${userScopesText(u)}</td>
           <td style="white-space:nowrap">
             <button class="tiny" data-detail="${esc(u.id)}">详情</button>
             <button class="tiny" data-tick="${esc(u.id)}">推进</button>
-            ${u.id !== 'default' ? `<button class="tiny danger" data-del="${esc(u.id)}">删除</button>` : ''}
+            ${canDel ? `<button class="tiny danger" data-del="${esc(u.id)}">删除</button>` : ''}
           </td>
-        </tr>`).join('') || '<tr><td colspan="11" class="empty">还没有用户</td></tr>'}
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="empty">还没有用户</td></tr>'}
       </tbody></table></div>`;
 
   $('#btn-add-user').onclick = async () => {
@@ -286,15 +592,20 @@ async function renderUsers() {
 }
 
 async function showUserDetail(uid) {
-  let d;
-  try { d = await api(`/api/admin/users/${uid}`); } catch (e) { toast(e.message, true); return; }
+  let d, m = null;
+  try { d = await api(`/api/admin/users/${encodeURIComponent(uid)}`); } catch (e) { if (!e.auth) toast(e.message, true); return; }
+  try { m = await api(`/api/admin/users/${encodeURIComponent(uid)}/model`); } catch (e) { if (e.auth) return; }
   const v = d.view;
   openModal(`用户 ${uid} · D${v.day} ${v.clock}`, `
     <div class="cards c4" style="margin-bottom:14px">
       ${tile('角色', v.personas.length)}${tile('卡片', v.cards.length)}
       ${tile('事件', fmtInt(v.events))}${tile('预算', `${v.budget.used}/${v.budget.limit}`, v.budget.over ? '已超' : '')}
     </div>
-    <h3 style="margin:6px 0 8px;font-size:12px;color:var(--muted)">角色</h3>
+    <h3 style="margin:6px 0 8px;font-size:12px;color:var(--muted)">管理权限</h3>
+    <div id="user-admin-box">${userAdminHTML(uid, d.admin)}</div>
+    <h3 style="margin:14px 0 8px;font-size:12px;color:var(--muted)">模型配置</h3>
+    <div id="user-model-box">${userModelHTML(m)}</div>
+    <h3 style="margin:14px 0 8px;font-size:12px;color:var(--muted)">角色</h3>
     <div class="table-wrap"><table>
       <thead><tr><th></th><th>名字</th><th>心情</th><th>精力</th><th>好感</th><th>场景</th><th>当前意图</th><th>记忆</th><th>来源卡</th></tr></thead>
       <tbody>${(v.personas || []).map(p => `
@@ -319,7 +630,168 @@ async function showUserDetail(uid) {
     ${(v.log || []).map(e => `
       <div class="evt"><span class="t">${fmtTime(e.at)}</span><span class="ty">${esc(e.type)}</span>
       <span class="tx" title="${esc(e.text || '')}">${esc(e.text || '')}</span></div>`).join('') || '<div class="empty">暂无</div>'}
-    <div class="hint">数据目录 ${fmtBytes(d.dataBytes)} · tick 步长 ${esc(d.tickStep)}</div>`);
+    <div class="hint">数据目录 ${fmtBytes(d.dataBytes)} · tick 步长 ${esc(d.tickStep)}</div>`, {
+    onopen(card) { wireUserModel(card, uid, m); wireUserAdmin(card, uid, d.admin); },
+  });
+}
+
+function adminBadgeHTML(av) {
+  if (!av) return '<span class="badge">普通用户</span>';
+  return av.role === 'root'
+    ? '<span class="badge acc">root</span>'
+    : '<span class="badge ok">管理员</span>';
+}
+
+function adminScopesHTML(av) {
+  if (!av) return '<span class="dim">普通用户没有管理区域</span>';
+  if (av.role === 'root') return '<span class="dim">root 拥有全部区域</span>';
+  const scopes = av.scopes || [];
+  return scopes.map(s => `<span class="pill">${esc(scopeLabel(s))}</span>`).join('') || '<span class="dim">未分配区域</span>';
+}
+
+function userAdminHTML(uid, av) {
+  const isRoot = !!(S.me && S.me.role === 'root');
+  const pending = av && av.mustChangePassword ? ' <span class="badge warn">待改密</span>' : '';
+  if (!isRoot) {
+    return `<div style="line-height:1.9">${adminBadgeHTML(av)}${pending}</div>
+      <div style="margin-top:4px">${adminScopesHTML(av)}</div>
+      <div class="hint">只有 root 管理员能修改这里的权限。</div>`;
+  }
+  const role = av ? av.role : 'none';
+  const scopes = (av && av.scopes) || [];
+  const roleOpts = [
+    ['none', '普通用户'], ['admin', '管理员'], ['root', 'root'],
+  ].map(([id, label]) => `<option value="${id}" ${role === id ? 'selected' : ''}>${label}</option>`).join('');
+  const boxes = S.scopeDefs.map(s => `
+    <label class="scope-check"><input type="checkbox" value="${esc(s.id)}"
+      ${scopes.includes(s.id) ? 'checked' : ''} ${role === 'root' ? 'disabled' : ''}> ${esc(s.label)}</label>`).join('');
+  const pwPh = av
+    ? '留空不修改；填写则重置（≥6 位）'
+    : '新建管理员必须设置初始密码（≥6 位）';
+  return `
+    <div style="line-height:1.9;margin-bottom:8px">${adminBadgeHTML(av)}${pending}</div>
+    <div class="frow">
+      <div><label class="f">角色</label><select id="ua-role" style="width:100%">${roleOpts}</select></div>
+      <div><label class="f">${av ? '重置密码' : '初始密码'}</label>
+        <input id="ua-pass" type="password" autocomplete="new-password" placeholder="${esc(pwPh)}" style="width:100%"></div>
+    </div>
+    <label class="f">可管理区域${role === 'root' ? '（root 不需要勾选）' : ''}</label>
+    <div id="ua-scopes" class="scope-grid">${boxes || '<span class="dim">没有可分配的区域</span>'}</div>
+    <div class="hint">新建管理员必须先设置初始密码；重置密码后该账号下次登录必须改密；撤销管理员不会删除用户世界。</div>
+    <div class="toolbar" style="margin:12px 0 0">
+      <button class="tiny primary" id="ua-save">保存管理权限</button>
+      ${av ? '<button class="tiny danger" id="ua-revoke">撤销管理员</button>' : ''}
+    </div>`;
+}
+
+function wireUserAdmin(card, uid, av) {
+  const roleSel = card.querySelector('#ua-role');
+  if (!roleSel) return;
+  const boxes = () => Array.from(card.querySelectorAll('#ua-scopes input'));
+  roleSel.onchange = () => {
+    const rootRole = roleSel.value === 'root';
+    boxes().forEach(b => { b.disabled = rootRole; });
+  };
+  const saveBtn = card.querySelector('#ua-save');
+  if (saveBtn) saveBtn.onclick = () => saveUserAdmin(uid, av);
+  const revokeBtn = card.querySelector('#ua-revoke');
+  if (revokeBtn) revokeBtn.onclick = () => revokeUserAdmin(uid);
+}
+
+function collectUserAdminForm() {
+  const card = $('#modal-card');
+  const role = card.querySelector('#ua-role').value;
+  const scopes = role === 'root'
+    ? []
+    : Array.from(card.querySelectorAll('#ua-scopes input:checked')).map(b => b.value);
+  const password = card.querySelector('#ua-pass').value;
+  return { role, scopes, password };
+}
+
+async function saveUserAdmin(uid, av) {
+  const { role, scopes, password } = collectUserAdminForm();
+  if (role === 'none') { revokeUserAdmin(uid); return; }
+  if (!av && !password) { toast('新建管理员必须设置初始密码', true); return; }
+  if (password && Array.from(password).length < 6) { toast('密码至少 6 个字符', true); return; }
+  try {
+    await api(`/api/admin/users/${encodeURIComponent(uid)}/admin`, {
+      method: 'PUT', body: { role, scopes, password },
+    });
+    toast('管理权限已保存');
+    await refreshSessionQuiet();
+    if (!S.me) return;
+    if (!canAccess('users')) { closeModal(); route(); return; }
+    await renderUsers();
+    showUserDetail(uid);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function revokeUserAdmin(uid) {
+  confirmModal('撤销管理员', `撤销 <b>${esc(uid)}</b> 的管理权限？<br>
+    <span class="hint">账号会变回普通用户，其用户世界与数据不受影响。</span>`, true, async () => {
+    await api(`/api/admin/users/${encodeURIComponent(uid)}/admin`, {
+      method: 'PUT', body: { role: 'none', scopes: [], password: '' },
+    });
+    toast('已撤销管理员');
+    await refreshSessionQuiet();
+    if (!S.me) return;
+    if (!canAccess('users')) { setTimeout(() => route(), 30); return; }
+    await renderUsers();
+    setTimeout(() => { if (S.me) showUserDetail(uid); }, 30);
+  });
+}
+
+function userModelHTML(m) {
+  if (!m) return '<div class="empty">模型配置加载失败</div>';
+  const u = m.model || {}, g = m.global || {};
+  const keyPh = u.hasKey ? `已保存 ${u.keyHint || ''}，留空保持不变` : '未配置，留空继承全局';
+  return `
+    <div class="hint" style="margin-bottom:10px">${u.customized ? '<span class="badge acc">已自定义</span>' : '<span class="badge">继承全局</span>'}
+      全局模型 <b>${esc(g.model || 'mock')}</b> · 全局端点 ${esc(g.apiEndpoint || '默认')}</div>
+    <div class="frow">
+      <div><label class="f">API 端点</label><input id="um-endpoint" value="${esc(u.apiEndpoint || '')}" placeholder="${esc(g.apiEndpoint || '继承全局')}"></div>
+      <div><label class="f">模型名</label><input id="um-model" value="${esc(u.model || '')}" placeholder="${esc(g.model || '继承全局')}"></div>
+    </div>
+    <label class="f">API Key</label>
+    <input id="um-key" autocomplete="off" placeholder="${esc(keyPh)}" style="width:100%">
+    <div class="hint">Key 不会回显；输入框留空表示保持原 Key。端点/模型清空后保存则回退继承全局。</div>
+    <div class="toolbar" style="margin:12px 0 0">
+      <button class="tiny primary" id="um-save">保存模型配置</button>
+      <button class="tiny" id="um-reset">恢复全局默认</button>
+      <span class="sp"></span>
+      <span class="dim">${u.hasKey ? 'Key ' + esc(u.keyHint || '已配置') : '未配置专属 Key'}</span>
+    </div>`;
+}
+
+function wireUserModel(card, uid, m) {
+  const u = (m && m.model) || {};
+  const orig = { apiEndpoint: u.apiEndpoint || '', model: u.model || '' };
+  const save = card.querySelector('#um-save');
+  if (save) save.onclick = async () => {
+    const endpoint = card.querySelector('#um-endpoint').value.trim();
+    const model = card.querySelector('#um-model').value.trim();
+    const key = card.querySelector('#um-key').value.trim();
+    const body = {};
+    if (endpoint !== orig.apiEndpoint) body.apiEndpoint = endpoint;
+    if (model !== orig.model) body.model = model;
+    if (key) body.apiKey = key;
+    if (!Object.keys(body).length) { toast('没有修改可保存'); return; }
+    try {
+      await api(`/api/admin/users/${encodeURIComponent(uid)}/model`, { method: 'PUT', body });
+      toast('模型配置已保存');
+      showUserDetail(uid);
+    } catch (e) { toast(e.message, true); }
+  };
+  const reset = card.querySelector('#um-reset');
+  if (reset) reset.onclick = () => {
+    confirmModal('恢复全局默认', `清除用户 <b>${esc(uid)}</b> 的专属模型配置并继承全局？<br><span class="hint">专属 API Key 会一并清除，操作不可撤销。</span>`, true, async () => {
+      await api(`/api/admin/users/${encodeURIComponent(uid)}/model`, { method: 'DELETE' });
+      toast('已恢复全局默认');
+      setTimeout(() => showUserDetail(uid), 30);
+    });
+  };
 }
 
 function showUserDelete(uid) {
@@ -339,6 +811,122 @@ function showUserDelete(uid) {
       go.onclick = async () => {
         try { const r = await api(`/api/admin/users/${uid}`, { method: 'DELETE' }); toast('已删除，数据在 ' + r.trash); closeModal(); renderUsers(); }
         catch (e) { toast(e.message, true); }
+      };
+    },
+  });
+}
+
+async function renderVisits() {
+  await loadUsers();
+  if (!S.visitUser && S.users.length) S.visitUser = (S.users.find(u => u.id === 'default') || S.users[0]).id;
+  if (S.visitUser && !S.users.some(u => u.id === S.visitUser)) S.visitUser = S.users.length ? S.users[0].id : '';
+  const uid = S.visitUser || '';
+  $('#page').innerHTML = `
+    <div class="toolbar">
+      <select id="visit-user">${userOptions(false)}</select>
+      <span class="sp"></span>
+      <span class="dim">待处理需要主人接受；页面每 5 秒刷新。</span>
+    </div>
+    <div id="visit-pending"></div>
+    <div class="toolbar" style="margin-top:18px">
+      <div class="seg">
+        <button data-vbox="inbox" class="${S.visitBox === 'inbox' ? 'on' : ''}">收到</button>
+        <button data-vbox="sent" class="${S.visitBox === 'sent' ? 'on' : ''}">发出</button>
+      </div>
+      <span class="sp"></span>
+      <span class="dim">全部记录</span>
+    </div>
+    <div id="visit-all"></div>`;
+  $('#visit-user').value = uid;
+  $('#visit-user').onchange = e => { S.visitUser = e.target.value; renderVisitLists(); };
+  document.querySelectorAll('[data-vbox]').forEach(b => b.onclick = () => {
+    S.visitBox = b.dataset.vbox;
+    document.querySelectorAll('[data-vbox]').forEach(x => x.classList.toggle('on', x.dataset.vbox === S.visitBox));
+    renderVisitLists();
+  });
+  await renderVisitLists();
+  setPoll(renderVisitLists, 5000);
+}
+
+function visitStatusBadge(v) {
+  const map = { pending: ['待处理', 'warn'], completed: ['已完成', 'ok'], rejected: ['已拒绝', 'bad'] };
+  const [label, cls] = map[v.status] || [v.status || '未知', ''];
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+
+function visitTable(list, emptyText, actions) {
+  if (!list.length) return `<div class="empty">${esc(emptyText)}</div>`;
+  return `<div class="table-wrap" style="border:0"><table>
+    <thead><tr><th>访客 → 主人 @ 场景</th><th>留言</th><th>持续</th><th>状态</th><th>摘要</th><th>tick</th>${actions ? '<th>操作</th>' : ''}</tr></thead>
+    <tbody>${list.map(v => `
+      <tr>
+        <td><b>${esc(v.guestPersonaName || v.guestPersonaId || '—')}</b> <span class="dim">→</span> <b>${esc(v.hostPersonaName || v.hostPersonaId || '—')}</b>
+          <span class="dim">@ ${esc(v.sceneName || v.sceneId || '—')}</span>
+          <div class="dim">${esc(v.guestUid || '')} → ${esc(v.hostUid || '')}</div></td>
+        <td style="max-width:300px;white-space:normal">${esc(v.message || '—')}</td>
+        <td class="num">${v.durationMins != null ? esc(v.durationMins) + ' 分' : '—'}</td>
+        <td>${visitStatusBadge(v)}</td>
+        <td style="max-width:260px;white-space:normal">${v.summary ? esc(v.summary) : '<span class="dim">—</span>'}</td>
+        <td class="dim">${esc(v.createdTick ?? '—')}${v.completedTick != null ? ` → ${esc(v.completedTick)}` : ''}</td>
+        ${actions ? `<td style="white-space:nowrap"><button class="tiny primary" data-vaccept="${esc(v.id)}">接受</button> <button class="tiny danger" data-vreject="${esc(v.id)}">拒绝</button></td>` : ''}
+      </tr>`).join('')}</tbody></table></div>`;
+}
+
+async function renderVisitLists() {
+  const uid = S.visitUser;
+  const pbox = $('#visit-pending'), abox = $('#visit-all');
+  if (!pbox || !abox) return;
+  if (!uid) { pbox.innerHTML = '<div class="empty">先创建用户，再查看访客记录</div>'; abox.innerHTML = ''; return; }
+  try {
+    const [pd, ad] = await Promise.all([
+      api(`/api/admin/users/${encodeURIComponent(uid)}/visits?box=inbox&status=pending`),
+      api(`/api/admin/users/${encodeURIComponent(uid)}/visits?box=${S.visitBox}`),
+    ]);
+    const pending = (pd.visits || []).filter(v => v.status === 'pending' && v.hostUid === uid);
+    pbox.innerHTML = `<div class="card"><h3>待处理收件箱 · ${esc(uid)}${pending.length ? ` <span class="badge warn">${pending.length}</span>` : ''}</h3>
+      ${visitTable(pending, '没有待处理的访客申请 —— 别的用户安排角色串门时会出现在这里', true)}</div>`;
+    abox.innerHTML = `<div class="card"><h3>全部记录 · ${S.visitBox === 'sent' ? '本用户发出' : '本用户收到'}</h3>
+      ${visitTable(ad.visits || [], S.visitBox === 'sent' ? '还没有发出过访客申请 —— 去世界内安排角色串门后再来看' : '还没有收到过访客申请', false)}</div>`;
+    pbox.querySelectorAll('[data-vaccept]').forEach(b => b.onclick = () => {
+      acceptVisit(uid, pending.find(v => String(v.id) === b.dataset.vaccept));
+    });
+    pbox.querySelectorAll('[data-vreject]').forEach(b => b.onclick = () => {
+      const v = pending.find(x => String(x.id) === b.dataset.vreject);
+      if (v) showVisitReject(uid, v);
+    });
+  } catch (e) {
+    if (e.auth) return;
+    pbox.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    abox.innerHTML = '';
+  }
+}
+
+async function acceptVisit(uid, v) {
+  if (!v) return;
+  try {
+    await api(`/api/admin/users/${encodeURIComponent(uid)}/visits/${encodeURIComponent(v.id)}/accept`, { method: 'POST', body: {} });
+    toast('已接受访客');
+    renderVisitLists();
+  } catch (e) { toast(e.message, true); }
+}
+
+function showVisitReject(uid, v) {
+  openModal(`拒绝访客 · ${v.guestPersonaName || v.guestUid || ''}`, `
+    <div style="line-height:1.8">拒绝 <b>${esc(v.guestPersonaName || v.guestPersonaId || v.guestUid || '访客')}</b> 拜访 <b>${esc(v.hostPersonaName || v.hostPersonaId || v.hostUid || '主人')}</b>？</div>
+    <label class="f">理由（可空，会记给访客方）</label>
+    <input id="vr-reason" style="width:100%" placeholder="如：当下不方便招待">`, {
+    small: true,
+    footer: `<button data-no="1">取消</button><button class="danger" data-go="1">拒绝</button>`,
+    onopen(card) {
+      card.querySelector('[data-no]').onclick = closeModal;
+      card.querySelector('[data-go]').onclick = async () => {
+        try {
+          const reason = card.querySelector('#vr-reason').value.trim();
+          await api(`/api/admin/users/${encodeURIComponent(uid)}/visits/${encodeURIComponent(v.id)}/reject`, { method: 'POST', body: { reason } });
+          toast('已拒绝访客');
+          closeModal();
+          renderVisitLists();
+        } catch (e) { toast(e.message, true); }
       };
     },
   });
@@ -1036,6 +1624,177 @@ async function renderSettings() {
   };
 }
 
+/* ═══ 插件（DSH 兼容层） ═══════════════════════════════ */
+
+function pluginStatusLabel(s) {
+  return ({
+    loaded: '已加载', disabled: '已停用', stopped: '宿主未启动', error: '加载错误',
+  })[s] || s || '未知';
+}
+
+function pluginStatusClass(s) {
+  if (s === 'loaded') return 'ok';
+  if (s === 'error') return 'bad';
+  if (s === 'disabled') return 'warn';
+  return '';
+}
+
+async function renderPlugins() {
+  const d = await api('/api/admin/plugins');
+  const plugins = d.plugins || [];
+  const enabled = plugins.filter(p => p.enabled).length;
+  const nodeText = d.nodeOk ? `Node ${esc(d.node || '')}` : '不可用';
+  const hostText = d.hostRunning ? '<span class="badge ok">运行中</span>' : '<span class="badge">未启动</span>';
+
+  $('#page').innerHTML = `
+    <div class="cards c3">
+      <div class="card"><h3>Node 运行时</h3><div class="big">${nodeText}</div>
+        <div class="sub">${d.nodeError ? esc(d.nodeError) : esc(d.nodeWarning || 'dsh 插件在独立 Node 边车里运行')}</div></div>
+      <div class="card"><h3>插件宿主</h3><div class="big">${hostText}</div>
+        <div class="sub">${d.hostError ? esc(d.hostError) : 'JSON-RPC 边车；崩溃后下一条对话自动重启'}</div></div>
+      <div class="card"><h3>插件</h3><div class="big">${plugins.length} <span class="dim">已装</span></div>
+        <div class="sub">${enabled} 个启用 · ${(d.tools || []).length} 个工具注册给模型</div></div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px">
+      <h3>安装 dsh 插件</h3>
+      <div class="sub" style="line-height:1.7">来源支持 npm 包名、本地目录、.tgz、<code>link:/绝对路径</code>。
+        安装走 npm <code>--ignore-scripts</code>；插件代码等同本机进程权限，只装可信来源。</div>
+      <input id="pl-src" style="width:100%;margin-top:10px" placeholder="dsh-plugin-vsa-memory 或 link:/path/to/dsh-plugin">
+      <textarea id="pl-cfg" class="mono" style="width:100%;height:92px;margin-top:8px"
+        placeholder='插件 config（JSON 对象，可留空）&#10;例如：{"dbPath": "/path/to/memory.sqlite"}'></textarea>
+      <div class="toolbar" style="margin-top:10px">
+        <button class="primary" id="pl-install">安装 / 更新</button>
+        <span class="dim">装完自动加载；已存在的同包会保留原配置（除非这里填了新配置）。</span>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <button id="pl-reload">重载宿主</button>
+      <span class="sp"></span>
+      <span class="dim">工具：${(d.tools || []).map(esc).join(' · ') || '无'}</span>
+    </div>
+    <div id="pl-list">${plugins.map(pluginRowHTML).join('') || '<div class="card"><div class="sub">还没有安装插件。</div></div>'}</div>`;
+
+  $('#pl-install').onclick = async () => {
+    const source = $('#pl-src').value.trim();
+    if (!source) { toast('请填写插件来源', true); return; }
+    const raw = $('#pl-cfg').value.trim();
+    let config = null;
+    if (raw) {
+      try { config = JSON.parse(raw); } catch { toast('config 不是合法 JSON', true); return; }
+      if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+        toast('config 必须是 JSON 对象', true); return;
+      }
+    }
+    const btn = $('#pl-install');
+    btn.disabled = true; btn.textContent = '安装中…';
+    try {
+      await api('/api/admin/plugins', { method: 'POST', body: { source, config } });
+      toast('插件已安装');
+      renderPlugins();
+    } catch (e) {
+      toast(e.message, true);
+      btn.disabled = false; btn.textContent = '安装 / 更新';
+    }
+  };
+  $('#pl-reload').onclick = async () => {
+    try { await api('/api/admin/plugins/reload', { method: 'POST' }); toast('宿主已重载'); }
+    catch (e) { toast(e.message, true); }
+    renderPlugins();
+  };
+
+  const list = $('#pl-list');
+  list.querySelectorAll('[data-toggle]').forEach(btn => {
+    btn.onclick = async () => {
+      const p = plugins.find(x => x.id === btn.dataset.toggle);
+      if (!p) return;
+      try {
+        await api(`/api/admin/plugins/${encodeURIComponent(p.id)}`, {
+          method: 'PATCH', body: { enabled: !p.enabled },
+        });
+        toast(p.enabled ? '插件已停用' : '插件已启用');
+        renderPlugins();
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  list.querySelectorAll('[data-config]').forEach(btn => {
+    btn.onclick = () => {
+      const p = plugins.find(x => x.id === btn.dataset.config);
+      if (p) showPluginConfig(p);
+    };
+  });
+  list.querySelectorAll('[data-remove]').forEach(btn => {
+    btn.onclick = () => {
+      const p = plugins.find(x => x.id === btn.dataset.remove);
+      if (!p) return;
+      confirmModal('卸载插件', `卸载 <b>${esc(p.package)}</b>？<br>
+        <span class="hint">插件文件和依赖会被 npm 移除；插件自己的记忆数据库不会自动删。</span>`, true, async () => {
+        await api(`/api/admin/plugins/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+        toast('插件已卸载');
+        renderPlugins();
+      });
+    };
+  });
+}
+
+function pluginRowHTML(p) {
+  const tools = (p.tools || []).map(t => `<span class="pill">${esc(t)}</span>`).join('');
+  const sections = (p.sections || []).map(s => `<span class="pill">${esc(s)}</span>`).join('');
+  const error = p.error ? `<div class="hint" style="color:var(--danger);margin-top:6px;white-space:pre-wrap">${esc(p.error)}</div>` : '';
+  const config = p.config && Object.keys(p.config).length
+    ? `<div class="sub mono" style="margin-top:6px">config: ${esc(JSON.stringify(p.config))}</div>` : '';
+  return `<div class="card" style="margin-bottom:10px">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <b>${esc(p.name || p.package)}</b>
+      <span class="pill">${esc(p.package)}${p.version ? '@' + esc(p.version) : ''}</span>
+      <span class="badge ${pluginStatusClass(p.status)}">${esc(pluginStatusLabel(p.status))}</span>
+      <span style="flex:1"></span>
+      <button class="tiny" data-toggle="${esc(p.id)}">${p.enabled ? '停用' : '启用'}</button>
+      <button class="tiny" data-config="${esc(p.id)}">配置</button>
+      <button class="tiny danger" data-remove="${esc(p.id)}">卸载</button>
+    </div>
+    <div class="sub" style="margin-top:6px">id <span class="mono">${esc(p.id)}</span>
+      · hooks ${p.hooks || 0}${p.prependHooks ? `（prepend ${p.prependHooks}）` : ''}
+      · 来源 <span class="mono">${esc(p.source || '—')}</span></div>
+    ${tools ? `<div class="sub" style="margin-top:6px">工具 ${tools}</div>` : ''}
+    ${sections ? `<div class="sub" style="margin-top:4px">提示词 ${sections}</div>` : ''}
+    ${config}${error}
+  </div>`;
+}
+
+function showPluginConfig(p) {
+  openModal(`插件配置 · ${p.name || p.package}`, `
+    <div class="sub" style="line-height:1.7">config 会原样传给插件的 <code>apply(ctx, config)</code>。
+      保存后宿主重载；留空等价于 <code>null</code>。</div>
+    <textarea id="plc-json" class="mono" style="width:100%;height:180px;margin-top:10px">${esc(p.config ? JSON.stringify(p.config, null, 2) : '')}</textarea>`, {
+    footer: `<button data-no="1">取消</button>
+      <button class="danger" data-reset="1">清空配置</button>
+      <button class="primary" data-save="1">保存并重载</button>`,
+    onopen(card) {
+      card.querySelector('[data-no]').onclick = closeModal;
+      const save = async (body) => {
+        try {
+          await api(`/api/admin/plugins/${encodeURIComponent(p.id)}`, { method: 'PATCH', body });
+          toast('插件配置已保存'); closeModal(); renderPlugins();
+        } catch (e) { toast(e.message, true); }
+      };
+      card.querySelector('[data-save]').onclick = () => {
+        const raw = card.querySelector('#plc-json').value.trim();
+        let config = null;
+        if (raw) {
+          try { config = JSON.parse(raw); } catch { toast('config 不是合法 JSON', true); return; }
+          if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+            toast('config 必须是 JSON 对象', true); return;
+          }
+        }
+        save({ config });
+      };
+      card.querySelector('[data-reset]').onclick = () => save({ resetConfig: true });
+    },
+  });
+}
+
 /* ── 启动 ────────────────────────────────────────────── */
 
 document.documentElement.dataset.theme = S.theme;
@@ -1044,5 +1803,33 @@ $('#theme-toggle').onclick = () => {
   document.documentElement.dataset.theme = S.theme;
   localStorage.setItem('oly-admin-theme', S.theme);
 };
+$('#login-go').onclick = doLogin;
+['login-user', 'login-pass'].forEach(id => {
+  const el = $(`#${id}`);
+  if (el) el.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); doLogin(); } };
+});
+$('#pw-go').onclick = doChangePassword;
+['pw-old', 'pw-new', 'pw-confirm'].forEach(id => {
+  const el = $(`#${id}`);
+  if (el) el.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); doChangePassword(); } };
+});
+$('#btn-logout').onclick = doLogout;
+$('#pw-logout').onclick = doLogout;
 
-route();
+async function boot() {
+  try {
+    const d = await api('/api/admin/session');
+    applySession(d);
+    if (d.admin && d.admin.mustChangePassword) { showPasswordGate(); return; }
+    S.ready = true;
+    hideGates();
+    route();
+  } catch (e) {
+    if (!e.auth) {
+      showLoginGate();
+      setLoginError(e.message);
+    }
+  }
+}
+
+boot();

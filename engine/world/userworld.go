@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -28,9 +29,10 @@ type UserWorld struct {
 	Mem   map[string]*memory.Store // personaID → 记忆库
 	Gen   Generator
 	dir   string
-	sc    *Scheduler     // 反引：读每日事件上限等模拟参数（测试里可为 nil）
-	mu    sync.Mutex     // 串行化该用户的一切变更
-	memMu sync.Mutex     // 只保护 map 本身
+	done  chan struct{} // run 协程退出后关闭（StopWorld 等它收尾再关日志）
+	sc    *Scheduler    // 反引：读每日事件上限等模拟参数（测试里可为 nil）
+	mu    sync.Mutex    // 串行化该用户的一切变更
+	memMu sync.Mutex    // 只保护 map 本身
 
 	pending []PendingEntry // 记忆暂存队列（备份时提交进 VSA），受 mu 保护
 }
@@ -53,17 +55,20 @@ type Scheduler struct {
 	mu       sync.Mutex
 	worlds   map[string]*UserWorld
 	stops    map[string]chan struct{} // 每用户一个停机信号（管理端删用户用）
+	blocked  map[string]bool          // 正在删除/恢复的 uid，禁止重新播种
+	closed   bool                     // Shutdown 之后拒绝再建世界
 	DataDir  string
 	TickStep time.Duration // 1 tick = 多长真实时间；默认 1m，演示可压到秒级
 	newGen   Generator     // 新建世界时挂的生成器
 	stop     chan struct{}
+	stopOnce sync.Once
 	wg       sync.WaitGroup
 
 	// 模拟参数（server 设置运行时可改，atomic 读取，见 SetAutoRefresh 等）。
-	arEnabled   atomic.Bool
+	arEnabled    atomic.Bool
 	arIntervalMs atomic.Int64
-	arMaxTicks  atomic.Int64
-	dailyCap    atomic.Int64
+	arMaxTicks   atomic.Int64
+	dailyCap     atomic.Int64
 }
 
 func NewScheduler(dataDir string, tickStep time.Duration) *Scheduler {
@@ -73,6 +78,7 @@ func NewScheduler(dataDir string, tickStep time.Duration) *Scheduler {
 	sc := &Scheduler{
 		worlds:   map[string]*UserWorld{},
 		stops:    map[string]chan struct{}{},
+		blocked:  map[string]bool{},
 		DataDir:  dataDir,
 		TickStep: tickStep,
 		stop:     make(chan struct{}),
@@ -123,6 +129,12 @@ func (sc *Scheduler) dailyEventCap() int {
 func (sc *Scheduler) World(uid string) (*UserWorld, error) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	if sc.closed {
+		return nil, fmt.Errorf("调度器已停机")
+	}
+	if sc.blocked[uid] {
+		return nil, fmt.Errorf("用户 %s 正在删除/恢复，暂不可用", uid)
+	}
 	if w, ok := sc.worlds[uid]; ok {
 		return w, nil
 	}
@@ -136,7 +148,7 @@ func (sc *Scheduler) World(uid string) (*UserWorld, error) {
 	}
 	st := NewUserState(uid)
 	u := &UserWorld{
-		ID: uid, Log: log, St: st, dir: dir, sc: sc,
+		ID: uid, Log: log, St: st, dir: dir, sc: sc, done: make(chan struct{}),
 		Mem: map[string]*memory.Store{}, Gen: sc.newGen,
 	}
 
@@ -160,6 +172,13 @@ func (sc *Scheduler) World(uid string) (*UserWorld, error) {
 	return u, nil
 }
 
+// UnblockWorld 解除 StopWorld 的禁入标记（恢复完成后、或同名用户重新创建时）。
+func (sc *Scheduler) UnblockWorld(uid string) {
+	sc.mu.Lock()
+	delete(sc.blocked, uid)
+	sc.mu.Unlock()
+}
+
 func (sc *Scheduler) SetGenerator(gen Generator) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -169,10 +188,20 @@ func (sc *Scheduler) SetGenerator(gen Generator) {
 	}
 }
 
-// Shutdown 停掉所有调度协程。
+// Shutdown 停掉所有调度协程并关闭事件日志（可重复调用）。
 func (sc *Scheduler) Shutdown() {
-	close(sc.stop)
+	sc.stopOnce.Do(func() {
+		sc.mu.Lock()
+		sc.closed = true
+		sc.mu.Unlock()
+		close(sc.stop)
+	})
 	sc.wg.Wait()
+	sc.mu.Lock()
+	for _, u := range sc.worlds {
+		_ = u.Log.Close()
+	}
+	sc.mu.Unlock()
 }
 
 // run 是每用户一个的调度协程：每秒醒来一次，到设置的刷新间隔就把世界时间
@@ -180,6 +209,7 @@ func (sc *Scheduler) Shutdown() {
 // server 设置，运行时改了立刻生效（v0.3 §04）。
 func (sc *Scheduler) run(u *UserWorld, stop chan struct{}) {
 	defer sc.wg.Done()
+	defer close(u.done)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var last time.Time
@@ -208,10 +238,11 @@ func (sc *Scheduler) run(u *UserWorld, stop chan struct{}) {
 // 数据目录不动（管理端删除用户时先调这个再搬目录）。
 func (sc *Scheduler) StopWorld(uid string) bool {
 	sc.mu.Lock()
-	_, ok := sc.worlds[uid]
+	u, ok := sc.worlds[uid]
 	stop, hasStop := sc.stops[uid]
 	delete(sc.worlds, uid)
 	delete(sc.stops, uid)
+	sc.blocked[uid] = true // 等目录搬完/恢复完再由调用方 UnblockWorld
 	sc.mu.Unlock()
 	if !ok {
 		return false
@@ -219,6 +250,10 @@ func (sc *Scheduler) StopWorld(uid string) bool {
 	if hasStop {
 		close(stop)
 	}
+	if u.done != nil {
+		<-u.done // 等调度协程退出，避免它继续写即将被搬走的日志
+	}
+	_ = u.Log.Close()
 	return true
 }
 
@@ -532,7 +567,7 @@ func (u *UserWorld) runSession(sess *Session, tick, m int, backfill bool) {
 	// 预算先行（C5）：每日上限由 uid+日 种子随机（有上限，server 设置可改），
 	// 超预算 → degraded，只出模板。
 	limit := u.dayBudget(DayOf(tick))
-	if backfill || u.St.Budget >= limit || u.Gen == nil || !u.Gen.Real() {
+	if backfill || u.St.Budget >= limit || u.Gen == nil || !u.Gen.RealFor(u.ID) {
 		if u.St.Budget >= limit || backfill {
 			u.append(Event{Type: "session.progress", Data: map[string]any{
 				"id": sess.ID, "nextTick": float64(m), "degraded": true, "said": float64(sess.Said),
@@ -558,8 +593,8 @@ func (u *UserWorld) runSession(sess *Session, tick, m int, backfill bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, mock, err := u.Gen.Reply(ctx, GenerateRequest{
-		Persona: *p, Room: room, System: system, MemBlock: memBlock,
-		History: history, UserText: userText,
+		UserID: u.ID, Persona: *p, Room: room, System: system, MemBlock: memBlock,
+		History: history, UserText: userText, Autonomous: true,
 	})
 	if err != nil {
 		u.append(Event{Type: "session.progress", Data: map[string]any{
@@ -683,10 +718,21 @@ func (u *UserWorld) closeSession(sess *Session, backfill bool) {
 			if backfill || sess.Backfilled {
 				tag = "（补记）"
 			}
+			// 摘要层：把会话里最后几句压成一句，跟 E 记忆一起落库。
+			wrap := ""
+			if summary := summarizeDialogue(sessionMessages(u.St, sess.ID, 6), 160); summary != "" {
+				wrap = "聊到：" + summary
+			}
+			hostE := fmt.Sprintf("%s和%s在%s待到%s。", tag, gp.Name, sname, window)
+			guestE := fmt.Sprintf("%s在%s和%s共处到%s。", tag, sname, hp.Name, window)
+			if wrap != "" {
+				hostE += wrap
+				guestE += wrap
+			}
 			u.rememberFor(h, "K", fmt.Sprintf("%s%s来%s找过我，我们待了一阵。", tag, gp.Name, sname), u.Day()+1, 3.6, []string{sess.ID})
-			u.rememberFor(h, "E", fmt.Sprintf("%s和%s在%s待到%s。", tag, gp.Name, sname, window), u.Day()+1, 2.8, []string{sess.ID})
+			u.rememberFor(h, "E", hostE, u.Day()+1, 3.0, []string{sess.ID})
 			u.rememberFor(g, "K", fmt.Sprintf("%s我去%s找%s，一起待了一阵。", tag, sname, hp.Name), u.Day()+1, 3.6, []string{sess.ID})
-			u.rememberFor(g, "E", fmt.Sprintf("%s在%s和%s共处到%s。", tag, sname, hp.Name, window), u.Day()+1, 2.8, []string{sess.ID})
+			u.rememberFor(g, "E", guestE, u.Day()+1, 3.0, []string{sess.ID})
 			// 关系边：单次上限 0.3（v0.3 §07）
 			u.append(Event{Type: "relation.delta", Actor: h, Data: map[string]any{"peer": g, "delta": 0.25}})
 			u.append(Event{Type: "relation.delta", Actor: g, Data: map[string]any{"peer": h, "delta": 0.25}})
@@ -862,14 +908,14 @@ func (u *UserWorld) MemOf(pid string) *memory.Store {
 func (u *UserWorld) LoadMemory(pid string) {
 	p := filepath.Join(u.dir, "memory-"+pid+".json")
 	if err := u.MemOf(pid).Load(p); err != nil {
-		fmt.Printf("记忆缓存加载失败（按事件重放）: %v\n", err)
+		log.Printf("记忆缓存加载失败（按事件重放）: %v", err)
 	}
 }
 
 // SaveMemory 把角色的记忆缓存落盘。
 func (u *UserWorld) SaveMemory(pid string) {
 	if err := u.MemOf(pid).Save(filepath.Join(u.dir, "memory-"+pid+".json")); err != nil {
-		fmt.Printf("记忆落盘失败: %v\n", err)
+		log.Printf("记忆落盘失败: %v", err)
 	}
 }
 

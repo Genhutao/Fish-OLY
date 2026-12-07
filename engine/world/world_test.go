@@ -3,6 +3,7 @@ package world
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"oly/engine/memory"
@@ -343,6 +344,45 @@ func TestOldMemoryEventsGetOwnerTags(t *testing.T) {
 	for _, h := range hits {
 		if h.User != u.ID || h.Role != pids[0] {
 			t.Fatalf("Hit 归属标签错误: (%s,%s)", h.User, h.Role)
+		}
+	}
+}
+
+// 旧事件里的 message.created 可能没有 id（历史种子消息）。投影必须给稳定兜底 id，
+// 否则前端拿空串当列表 key 会撞 key（Android 端实际踩过）。
+func TestLegacyMessagesWithoutIDGetStableFallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	log, err := OpenLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := log.Append(Event{Type: "message.created", Room: "dm:p", Actor: "p",
+		Text: "没有 id 的旧消息", Data: map[string]any{"name": "旧角色"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Close()
+
+	apply := func() *UserState {
+		l, err := OpenLog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		st := NewUserState("u")
+		for _, e := range l.Events(0) {
+			st.Apply(e)
+		}
+		return st
+	}
+	want := fmt.Sprintf("ev-%d-1", ev.Seq)
+	for i := 0; i < 2; i++ { // 两次重放必须逐位一致
+		st := apply()
+		if len(st.Messages) != 1 {
+			t.Fatalf("重放后消息数 %d，期望 1", len(st.Messages))
+		}
+		if got := st.Messages[0].ID; got != want {
+			t.Fatalf("第 %d 次重放 id=%q，期望 %q", i+1, got, want)
 		}
 	}
 }

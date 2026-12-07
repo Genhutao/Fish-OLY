@@ -172,8 +172,15 @@ export interface UserInfo {
 
 async function jget<T>(path: string): Promise<T> {
   const r = await fetch(BASE + path)
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
-  return r.json()
+  const txt = await r.text()
+  let data: any = null
+  try {
+    data = txt ? JSON.parse(txt) : null
+  } catch {
+    data = txt
+  }
+  if (!r.ok) throw new Error((data && data.error) || (typeof data === 'string' && data) || `${r.status}`)
+  return data as T
 }
 
 async function jpost<T>(path: string, body: unknown): Promise<T> {

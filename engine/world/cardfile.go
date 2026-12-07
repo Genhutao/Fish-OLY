@@ -232,6 +232,24 @@ func ExportOLY(c *Card) ([]byte, error) {
 // ExportSTV2 导出酒馆 V2 JSON。OLY 特有字段（锚点/说话风格）进 extensions.oly，
 // 导回 OLY 不丢；导入时保留的第三方扩展原样回带（spec 要求不得销毁未知扩展键）。
 func ExportSTV2(c *Card) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"spec": "chara_card_v2", "spec_version": "2.0", "data": stCardData(c),
+	})
+}
+
+// ExportSTV3 导出酒馆 V3 JSON（V2 超集）。PNG 卡的 ccv3 块用它。
+func ExportSTV3(c *Card) ([]byte, error) {
+	data := stCardData(c)
+	data["nickname"] = c.Name
+	data["group_only_greetings"] = []any{}
+	data["assets"] = []any{}
+	return json.Marshal(map[string]any{
+		"spec": "chara_card_v3", "spec_version": "3.0", "data": data,
+	})
+}
+
+// stCardData 组 V2/V3 共用的 data 层。
+func stCardData(c *Card) map[string]any {
 	oly := map[string]any{}
 	if c.Anchor != "" {
 		oly["anchor"] = c.Anchor
@@ -277,10 +295,14 @@ func ExportSTV2(c *Card) ([]byte, error) {
 	if len(c.Book) > 0 {
 		entries := make([]any, 0, len(c.Book))
 		for i, en := range c.Book {
+			order := en.Priority
+			if order == 0 {
+				order = i
+			}
 			em := map[string]any{
 				"keys": en.Keys, "content": en.Content,
 				"extensions": map[string]any{}, "enabled": true,
-				"insertion_order": i, "case_sensitive": false,
+				"insertion_order": order, "case_sensitive": false,
 				"selective": true, "secondary_keys": []any{},
 				"constant": en.Constant, "position": "before_char",
 			}
@@ -293,22 +315,25 @@ func ExportSTV2(c *Card) ([]byte, error) {
 			"name": c.Name + " 的世界书", "entries": entries,
 		}
 	}
-	return json.Marshal(map[string]any{
-		"spec": "chara_card_v2", "spec_version": "2.0", "data": data,
-	})
+	return data
 }
 
-// ExportSTV2PNG 导出酒馆 V2 PNG 卡（酒馆/RisuAI 直接可导）。
+// ExportSTV2PNG 导出酒馆 PNG 卡（酒馆/RisuAI 直接可导）。
+// 同时写 chara(V2) 与 ccv3(V3) 两个 tEXt 块，与酒馆官方导出口径一致。
 func ExportSTV2PNG(c *Card) ([]byte, error) {
-	j, err := ExportSTV2(c)
+	v2, err := ExportSTV2(c)
 	if err != nil {
 		return nil, err
 	}
-	return wrapCardPNG(j)
+	v3, err := ExportSTV3(c)
+	if err != nil {
+		return nil, err
+	}
+	return wrapCardPNG(v2, v3)
 }
 
-// wrapCardPNG 生成一张纯色底图，把 JSON 卡 base64 后塞进 tEXt(chara) 块。
-func wrapCardPNG(cardJSON []byte) ([]byte, error) {
+// wrapCardPNG 生成一张纯色底图，把 V2/V3 JSON 卡 base64 后塞进 tEXt 块。
+func wrapCardPNG(cardV2, cardV3 []byte) ([]byte, error) {
 	img := image.NewNRGBA(image.Rect(0, 0, 400, 400))
 	for y := 0; y < 400; y++ {
 		for x := 0; x < 400; x++ {
@@ -327,11 +352,12 @@ func wrapCardPNG(cardJSON []byte) ([]byte, error) {
 	}
 	body := b[:len(b)-iendLen]
 
-	text := append([]byte("chara\x00"), []byte(base64.StdEncoding.EncodeToString(cardJSON))...)
-	chunk := pngChunk("tEXt", text)
-	out := make([]byte, 0, len(body)+len(chunk)+iendLen)
+	chara := pngChunk("tEXt", append([]byte("chara\x00"), []byte(base64.StdEncoding.EncodeToString(cardV2))...))
+	ccv3 := pngChunk("tEXt", append([]byte("ccv3\x00"), []byte(base64.StdEncoding.EncodeToString(cardV3))...))
+	out := make([]byte, 0, len(body)+len(chara)+len(ccv3)+iendLen)
 	out = append(out, body...)
-	out = append(out, chunk...)
+	out = append(out, chara...)
+	out = append(out, ccv3...)
 	out = append(out, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82) // IEND 固定 CRC
 	return out, nil
 }

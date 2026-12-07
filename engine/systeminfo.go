@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -45,21 +44,16 @@ var procStart = time.Now()
 func procInfo() ProcInfo {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	ru := syscall.Rusage{}
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	userSec, sysSec, maxrss := selfRusage()
 	return ProcInfo{
 		PID: os.Getpid(), UptimeSec: time.Since(procStart).Seconds(),
 		GoVersion: runtime.Version(), Goroutines: runtime.NumGoroutine(),
 		GOMAXPROCS: runtime.GOMAXPROCS(0),
 		HeapAlloc:  ms.HeapAlloc, SysBytes: ms.Sys, HeapObjects: ms.HeapObjects,
 		NumGC: ms.NumGC, GCPauseMs: float64(ms.PauseTotalNs) / 1e6,
-		CPUUserSec: rusageSec(ru.Utime), CPUSysSec: rusageSec(ru.Stime),
-		RSSBytes: maxrssBytes(ru.Maxrss),
+		CPUUserSec: userSec, CPUSysSec: sysSec,
+		RSSBytes: maxrssBytes(maxrss),
 	}
-}
-
-func rusageSec(tv syscall.Timeval) float64 {
-	return float64(tv.Sec) + float64(tv.Usec)/1e6
 }
 
 // maxrss：darwin 报字节，linux 报 KB。
@@ -136,7 +130,7 @@ func le64(b []byte, off int) uint64 {
 
 func bootUptime() float64 {
 	if runtime.GOOS == "darwin" {
-		if s, err := syscall.Sysctl("kern.boottime"); err == nil {
+		if s, err := sysctlString("kern.boottime"); err == nil {
 			if sec := le64([]byte(s), 0); sec > 0 {
 				return time.Since(time.Unix(int64(sec), 0)).Seconds()
 			}
@@ -397,7 +391,7 @@ func darwinSample() darwinData {
 
 // syctlBytes 读 sysctl 原始字节（stdlib 只回 string；结尾被剥的 NUL 由 le64 补零）。
 func syctlBytes(name string) []byte {
-	s, err := syscall.Sysctl(name)
+	s, err := sysctlString(name)
 	if err != nil {
 		return nil
 	}
@@ -416,14 +410,13 @@ type DiskInfo struct {
 
 func diskInfo(path string) DiskInfo {
 	out := DiskInfo{Path: path}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
+	total, free, used, err := diskUsage(path)
+	if err != nil {
 		return out
 	}
-	bs := uint64(st.Bsize)
-	out.TotalBytes = st.Blocks * bs
-	out.FreeBytes = st.Bavail * bs
-	out.UsedBytes = (st.Blocks - st.Bfree) * bs
+	out.TotalBytes = total
+	out.FreeBytes = free
+	out.UsedBytes = used
 	if out.TotalBytes > 0 {
 		out.UsedPct = float64(out.UsedBytes) / float64(out.TotalBytes) * 100
 	}

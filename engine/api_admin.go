@@ -113,6 +113,11 @@ type adminUserRow struct {
 	BudgetUsed  int    `json:"budgetUsed"`
 	BudgetLimit int    `json:"budgetLimit"`
 	DataBytes   uint64 `json:"dataBytes"`
+
+	Admin              bool     `json:"admin"`
+	Role               string   `json:"role,omitempty"`
+	Scopes             []string `json:"scopes,omitempty"`
+	MustChangePassword bool     `json:"mustChangePassword,omitempty"`
 }
 
 func (s *server) adminOverview(w http.ResponseWriter, r *http.Request) {
@@ -151,6 +156,12 @@ func (s *server) adminOverview(w http.ResponseWriter, r *http.Request) {
 			if sess.Status == "active" {
 				row.SessActive++
 			}
+		}
+		if a := s.adminInfoOf(uid); a != nil {
+			row.Admin = true
+			row.Role = a.Role
+			row.Scopes = a.Scopes
+			row.MustChangePassword = a.MustChangePassword
 		}
 		rows = append(rows, row)
 		tot["personas"] += row.Personas
@@ -325,11 +336,12 @@ func (s *server) adminUserDetail(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	u, ok := s.existingWorld(uid)
 	if !ok {
-		http.Error(w, "用户不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	writeJSON(w, map[string]any{
 		"view":      u.View(),
+		"admin":     s.adminInfoOf(uid),
 		"dataBytes": dirBytes(filepath.Join(s.data, uid)),
 		"tickStep":  s.sc.TickStep.String(),
 	})
@@ -338,20 +350,39 @@ func (s *server) adminUserDetail(w http.ResponseWriter, r *http.Request) {
 func (s *server) adminUserDelete(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if uid == "default" {
-		http.Error(w, "default 是旧别名锚点，不许删", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "default 是旧别名锚点，不许删")
 		return
 	}
 	if _, ok := s.existingWorld(uid); !ok {
-		http.Error(w, "用户不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "用户不存在")
 		return
+	}
+	if s.auth != nil {
+		if a := s.auth.Info(uid); a != nil {
+			view, _ := adminFrom(r)
+			if !s.auth.IsRoot(view.UID) {
+				writeErrorCode(w, http.StatusForbidden, "root_only", "只有 root 管理员能删除管理员账户")
+				return
+			}
+			if err := s.auth.CanRemoveAccount(uid); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 	}
 	s.sc.StopWorld(uid)
 	trash := filepath.Join(s.data, ".trash")
 	_ = os.MkdirAll(trash, 0o755)
 	dst := filepath.Join(trash, uid+"-"+time.Now().Format("20060102-150405"))
 	if err := os.Rename(filepath.Join(s.data, uid), dst); err != nil {
-		http.Error(w, "搬数据失败: "+err.Error(), http.StatusInternalServerError)
+		s.sc.UnblockWorld(uid) // 目录还在，别把用户锁死
+		writeError(w, http.StatusInternalServerError, "搬数据失败: "+err.Error())
 		return
+	}
+	if s.auth != nil {
+		if err := s.auth.RemoveAccount(uid); err != nil {
+			log.Printf("删除管理员账号 %s 失败: %v", uid, err)
+		}
 	}
 	rel, _ := filepath.Rel(s.data, dst)
 	writeJSON(w, map[string]any{"ok": true, "trash": rel})
@@ -403,17 +434,17 @@ func (s *server) adminPersonaCreate(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	u, ok := s.existingWorld(uid)
 	if !ok {
-		http.Error(w, "用户不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	var req struct{ Name, Avatar, Anchor, Personality, Scene string }
 	if err := jsonDecode(r, &req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
 	p, err := u.CreatePersona(req.Name, req.Avatar, req.Anchor, req.Personality, req.Scene)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "persona": p})
@@ -423,17 +454,17 @@ func (s *server) adminPersonaUpdate(w http.ResponseWriter, r *http.Request) {
 	uid, pid := r.PathValue("uid"), r.PathValue("pid")
 	u, ok := s.existingWorld(uid)
 	if !ok {
-		http.Error(w, "用户不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	var req world.PersonaUpdate
 	if err := jsonDecode(r, &req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
 	p, err := u.UpdatePersona(pid, req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "persona": p})
@@ -469,12 +500,12 @@ func (s *server) adminMemSlots(w http.ResponseWriter, r *http.Request) {
 	uid := r.URL.Query().Get("uid")
 	pid := r.URL.Query().Get("personaId")
 	if uid == "" {
-		http.Error(w, "缺 uid", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "缺 uid")
 		return
 	}
 	u, ok := s.existingWorld(uid)
 	if !ok {
-		http.Error(w, "用户不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	v := u.View()
@@ -524,7 +555,7 @@ func (s *server) adminMemSlots(w http.ResponseWriter, r *http.Request) {
 func (s *server) adminMemSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	if strings.TrimSpace(q) == "" {
-		http.Error(w, "缺 q", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "缺 q")
 		return
 	}
 	uid := r.URL.Query().Get("uid")
@@ -575,12 +606,12 @@ func (s *server) adminMemSearch(w http.ResponseWriter, r *http.Request) {
 func (s *server) adminMemOp(w http.ResponseWriter, r *http.Request, kind string) {
 	var req struct{ UID, MemberID string }
 	if err := jsonDecode(r, &req); err != nil || strings.TrimSpace(req.MemberID) == "" {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
 	u, ok := s.existingWorld(req.UID)
 	if !ok {
-		http.Error(w, "用户不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	var err error
@@ -590,7 +621,7 @@ func (s *server) adminMemOp(w http.ResponseWriter, r *http.Request, kind string)
 		err = u.Revive(req.MemberID)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -602,7 +633,7 @@ func (s *server) adminMemRevive(w http.ResponseWriter, r *http.Request) { s.admi
 func (s *server) adminMemConsolidate(w http.ResponseWriter, r *http.Request) {
 	var req struct{ UID string }
 	if err := jsonDecode(r, &req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
 	uids := s.reg.List()
@@ -726,7 +757,7 @@ func dataSizes(dataDir string, uids []string) map[string]uint64 {
 // adminSettingsGet 返回当前 server 设置（data/server.json 的内存视图）。
 func (s *server) adminSettingsGet(w http.ResponseWriter, r *http.Request) {
 	if s.settings == nil {
-		http.Error(w, "设置未接入", http.StatusNotImplemented)
+		writeError(w, http.StatusNotImplemented, "设置未接入")
 		return
 	}
 	writeJSON(w, s.settings.Get())
@@ -735,17 +766,17 @@ func (s *server) adminSettingsGet(w http.ResponseWriter, r *http.Request) {
 // adminSettingsPut 校验 + 落盘 + 即时应用（调度器 atomic 读，不用重启）。
 func (s *server) adminSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if s.settings == nil {
-		http.Error(w, "设置未接入", http.StatusNotImplemented)
+		writeError(w, http.StatusNotImplemented, "设置未接入")
 		return
 	}
 	var next ServerSettings
 	if err := jsonDecode(r, &next); err != nil {
-		http.Error(w, "请求体不是合法 JSON: "+err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
 	st, err := s.settings.Update(next)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	st.apply(s.sc)
@@ -771,7 +802,7 @@ func (s *server) adminBackupCreate(w http.ResponseWriter, r *http.Request) {
 	id, err := doBackup(s.data, s.sc, s.reg, keep)
 	s.backupMu.Unlock()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	log.Printf("手动备份完成: %s", id)
@@ -784,13 +815,13 @@ func (s *server) adminBackupRestore(w http.ResponseWriter, r *http.Request) {
 		UID string `json:"uid"`
 	}
 	if err := jsonDecode(r, &req); err != nil {
-		http.Error(w, "请求体不是合法 JSON: "+err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
 	s.backupMu.Lock()
 	defer s.backupMu.Unlock()
 	if err := restoreUser(s.data, s.sc, r.PathValue("id"), req.UID); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -799,7 +830,7 @@ func (s *server) adminBackupRestore(w http.ResponseWriter, r *http.Request) {
 // adminBackupDelete 删除一轮备份。
 func (s *server) adminBackupDelete(w http.ResponseWriter, r *http.Request) {
 	if err := deleteBackup(s.data, r.PathValue("id")); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})

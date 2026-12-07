@@ -9,19 +9,24 @@ import (
 
 // GenerateRequest 是引擎交给模型的输入。定义在这里，避免 world 依赖 runtime。
 type GenerateRequest struct {
+	UserID   string // 世界主人 uid：决定用哪份模型配置
 	Persona  Persona
 	Room     *Room
 	System   string
 	MemBlock string
 	History  []Message
 	UserText string
+	// Autonomous 表示后台自主会话（tick 推进），不是用户发言。
+	// DSH 插件的 pre-step/记忆写入只应作用于用户对话。
+	Autonomous bool
 }
 
-// Generator 是模型侧的最小接口。Real() 报告是否有真实模型可用（没有就降级模板）。
+// Generator 是模型侧的最小接口。RealFor 报告某用户是否有真实模型可用
+// （没有就降级模板）；LabelFor 给该用户显示实际模型名。
 type Generator interface {
 	Reply(ctx context.Context, req GenerateRequest) (string, bool, error)
-	Label() string
-	Real() bool
+	LabelFor(uid string) string
+	RealFor(uid string) bool
 }
 
 // ChatResult 是一次对话的返回。

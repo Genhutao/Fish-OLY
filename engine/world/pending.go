@@ -2,7 +2,7 @@ package world
 
 import (
 	"encoding/json"
-	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -29,14 +29,14 @@ const PendingFileName = "memory-pending.jsonl"
 
 // PendingEntry 是一条还没提交进 VSA 的记忆。
 type PendingEntry struct {
-	ID        string   `json:"id"`
-	PersonaID string   `json:"personaId"`
-	Layer     string   `json:"layer"`
-	Text      string   `json:"text"`
-	Day       int      `json:"day"` // 发生日，提交时原样带上
-	Imp       float64  `json:"imp"`
-	Refs      []string `json:"refs,omitempty"`
-	At        string   `json:"at"` // 写入时刻 RFC3339
+	ID        string     `json:"id"`
+	PersonaID string     `json:"personaId"`
+	Layer     string     `json:"layer"`
+	Text      string     `json:"text"`
+	Day       int        `json:"day"` // 发生日，提交时原样带上
+	Imp       float64    `json:"imp"`
+	Refs      []string   `json:"refs,omitempty"`
+	At        string     `json:"at"` // 写入时刻 RFC3339
 	vec       memory.Vec // 只在内存：从 Text 确定性重编码，不落盘
 }
 
@@ -55,7 +55,7 @@ func (u *UserWorld) addPending(pid, layer, text string, day int, imp float64, re
 	u.pending = append(u.pending, e)
 	f, err := os.OpenFile(u.pendingPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
-		fmt.Printf("暂存库打开失败: %v\n", err)
+		log.Printf("暂存库打开失败: %v", err)
 		return
 	}
 	defer f.Close()

@@ -142,3 +142,35 @@ func TestAdvanceToCapped(t *testing.T) {
 		t.Fatal("没落 world.dormant 事件")
 	}
 }
+
+// 删除/恢复用户期间必须禁止同名世界被重新播种；恢复完成后显式解禁。
+// Shutdown 之后也不允许再建世界（否则 WaitGroup 与已关闭日志都会出问题）。
+func TestStopWorldBlocksReentryUntilUnblock(t *testing.T) {
+	sc := NewScheduler(t.TempDir(), time.Minute)
+	defer sc.Shutdown()
+
+	u, err := sc.World("tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tick := u.St.Tick
+	if !sc.StopWorld("tester") {
+		t.Fatal("StopWorld 应返回 true")
+	}
+	if _, err := sc.World("tester"); err == nil {
+		t.Fatal("StopWorld 之后同名世界被重新播种了")
+	}
+	sc.UnblockWorld("tester")
+	u2, err := sc.World("tester")
+	if err != nil {
+		t.Fatalf("解禁后无法重新打开世界: %v", err)
+	}
+	if u2.St.Tick != tick {
+		t.Fatalf("重新打开后世界没有按事件重放: tick=%d 期望 %d", u2.St.Tick, tick)
+	}
+
+	sc.Shutdown()
+	if _, err := sc.World("another"); err == nil {
+		t.Fatal("Shutdown 之后不应再建世界")
+	}
+}

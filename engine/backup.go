@@ -28,10 +28,7 @@ const backupsDir = ".backups"
 
 // id / uid 是从 URL 拼进文件路径的，死守格式防目录穿越。
 // id 带毫秒：同一秒内连做两轮备份也不会撞名，且字典序 = 时间序。
-var (
-	backupIDRe = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}\.[0-9]{3}$`)
-	userIDRe   = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)
-)
+var backupIDRe = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}\.[0-9]{3}$`)
 
 type backupUser struct {
 	UID   string `json:"uid"`
@@ -148,15 +145,31 @@ func restoreUser(dataDir string, sc *world.Scheduler, id, uid string) error {
 	if !backupIDRe.MatchString(id) {
 		return fmt.Errorf("备份 id 不合法")
 	}
-	if !userIDRe.MatchString(uid) {
+	if !uidPattern.MatchString(uid) {
 		return fmt.Errorf("用户 id 不合法")
+	}
+	// 备份目录里必须存在完全同名的用户目录（防止大小写/Unicode 别名串目录）。
+	entries, err := os.ReadDir(filepath.Join(dataDir, backupsDir, id))
+	if err != nil {
+		return fmt.Errorf("备份 %s 不存在", id)
+	}
+	found := false
+	for _, en := range entries {
+		if en.IsDir() && en.Name() == uid {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("备份 %s 里没有用户 %s", id, uid)
 	}
 	src := filepath.Join(dataDir, backupsDir, id, uid)
 	if _, err := os.Stat(filepath.Join(src, "events.jsonl")); err != nil {
-		return fmt.Errorf("备份 %s 里没有用户 %s", id, uid)
+		return fmt.Errorf("备份 %s 里没有用户 %s 的事件", id, uid)
 	}
 	dst := filepath.Join(dataDir, uid)
-	sc.StopWorld(uid) // 在跑就摘下来（调度协程随后自停）；没在跑也无害
+	sc.StopWorld(uid)          // 在跑就摘下来并等它收尾；没在跑也无害
+	defer sc.UnblockWorld(uid) // 恢复完成后允许下次访问重放新目录
 
 	pendPath := filepath.Join(dst, world.PendingFileName)
 	var keepPending []byte
@@ -190,6 +203,9 @@ func deleteBackup(dataDir, id string) error {
 // backupLoop 每 30 秒看一眼设置：到间隔就做一轮备份（顺带提交暂存记忆）。
 // 重启不重复备份：以最新一轮备份的时间为基准。
 func (s *server) backupLoop() {
+	if s.backupDone != nil {
+		defer close(s.backupDone)
+	}
 	var last time.Time
 	if ids := listBackupIDs(s.data); len(ids) > 0 {
 		if t, err := time.Parse("20060102-150405.000", ids[0]); err == nil {

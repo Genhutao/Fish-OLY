@@ -2,6 +2,7 @@ package world
 
 import (
 	"encoding/json"
+	"strconv"
 	"time"
 )
 
@@ -141,6 +142,7 @@ type UserState struct {
 	Messages []Message                `json:"messages"`
 	Plans    map[string]map[int]*Plan `json:"plans"`    // personaID → day → plan
 	Sessions map[string]*Session      `json:"sessions"` // id → session
+	Visits   map[string]*Visit        `json:"visits"`   // 跨用户异步拜访（id → visit）
 	Tick     int                      `json:"tick"`
 	Budget   int                      `json:"budget"` // 今日已用模型调用
 	Dormant  bool                     `json:"dormant"`
@@ -154,6 +156,7 @@ func NewUserState(uid string) *UserState {
 		Scenes:   map[string]*Scene{},
 		Plans:    map[string]map[int]*Plan{},
 		Sessions: map[string]*Session{},
+		Visits:   map[string]*Visit{},
 	}
 }
 
@@ -273,8 +276,15 @@ func (s *UserState) Apply(e Event) {
 			sess.Status = "cancelled"
 		}
 	case "message.created":
+		id := idOf(e)
+		if id == "" {
+			// 旧事件没有 id（种子消息历史包袱）：用事件序号 + 当前消息序号兜底。
+			// seq 由日志分配，正常日志唯一；再叠一个 apply 位置，即使日志被
+			// 手工编辑到 seq=0 也不会互相撞。重放稳定，前端可当 key。
+			id = "ev-" + strconv.FormatInt(e.Seq, 10) + "-" + strconv.Itoa(len(s.Messages)+1)
+		}
 		m := Message{
-			ID: idOf(e), Room: e.Room, Actor: e.Actor,
+			ID: id, Room: e.Room, Actor: e.Actor,
 			Name: nameOf(e), Text: e.Text, At: e.At, Mock: boolOf(e, "mock"),
 			Session: strOf(e, "session"), Intent: strOf(e, "intent"),
 			Score: numOf(e, "score", 0),
@@ -316,6 +326,22 @@ func (s *UserState) Apply(e Event) {
 			p.Bond = map[string]float64{}
 		}
 		p.Bond[peer] = clampf(p.Bond[peer]+d, -10, 10)
+	case "visit.requested", "visit.completed", "visit.rejected", "visit.expired":
+		v := decodeVisit(e.Data)
+		if v.ID == "" {
+			return
+		}
+		if s.Visits == nil {
+			s.Visits = map[string]*Visit{}
+		}
+		if v.Status == "" {
+			v.Status = VisitPending
+		}
+		// 终态不能被迟到的旧事件覆盖（两端事件可能乱序到达/重放）。
+		if old := s.Visits[v.ID]; old != nil && isTerminalVisit(old.Status) && !isTerminalVisit(v.Status) {
+			return
+		}
+		s.Visits[v.ID] = &v
 	case "world.tick":
 		if v, ok := e.Data["tick"].(float64); ok {
 			s.Tick = int(v)

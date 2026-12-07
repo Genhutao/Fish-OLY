@@ -34,7 +34,7 @@ func (s *server) registerCardRoutes(mux *http.ServeMux) {
 func (s *server) cardList(w http.ResponseWriter, r *http.Request) {
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"cards": u.ListCards()})
@@ -43,12 +43,12 @@ func (s *server) cardList(w http.ResponseWriter, r *http.Request) {
 func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	c := u.St.CardOf(r.PathValue("cid"))
 	if c == nil {
-		http.Error(w, "卡片不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "卡片不存在")
 		return
 	}
 	writeJSON(w, map[string]any{"card": c})
@@ -58,17 +58,17 @@ func (s *server) cardGet(w http.ResponseWriter, r *http.Request) {
 func (s *server) cardSave(w http.ResponseWriter, r *http.Request) {
 	var in world.Card
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	out, err := u.SaveCard(&in)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "card": out, "view": u.View()})
@@ -77,11 +77,11 @@ func (s *server) cardSave(w http.ResponseWriter, r *http.Request) {
 func (s *server) cardDelete(w http.ResponseWriter, r *http.Request) {
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	if err := u.DeleteCard(r.PathValue("cid")); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "view": u.View()})
@@ -89,14 +89,23 @@ func (s *server) cardDelete(w http.ResponseWriter, r *http.Request) {
 
 // cardImport 收 PNG 或 JSON 字节流。?dry=1 只解析返回预览，不落库。
 func (s *server) cardImport(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<20)) // PNG 卡一般 <2MB，给 8MB 余量
-	if err != nil || len(raw) == 0 {
-		http.Error(w, "empty body", http.StatusBadRequest)
+	const maxCard = 8 << 20 // PNG 卡一般 <2MB，给 8MB 余量
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxCard+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "读取请求体失败: "+err.Error())
+		return
+	}
+	if len(raw) > maxCard {
+		writeError(w, http.StatusRequestEntityTooLarge, "卡片文件超过 8MB")
+		return
+	}
+	if len(raw) == 0 {
+		writeError(w, http.StatusBadRequest, "empty body")
 		return
 	}
 	c, err := world.ParseCardInput(raw)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if r.URL.Query().Get("dry") == "1" {
@@ -105,13 +114,13 @@ func (s *server) cardImport(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	c.ID = "" // 导入一律建成新卡
 	out, err := u.SaveCard(c)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "card": out, "view": u.View()})
@@ -120,12 +129,12 @@ func (s *server) cardImport(w http.ResponseWriter, r *http.Request) {
 func (s *server) cardExport(w http.ResponseWriter, r *http.Request) {
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	c := u.St.CardOf(r.PathValue("cid"))
 	if c == nil {
-		http.Error(w, "卡片不存在", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "卡片不存在")
 		return
 	}
 	var raw []byte
@@ -138,7 +147,7 @@ func (s *server) cardExport(w http.ResponseWriter, r *http.Request) {
 		raw, err = world.ExportOLY(c)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	name := c.Name + "-oly.json"
@@ -166,12 +175,12 @@ func (s *server) cardAdopt(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	pid, err := u.AdoptCard(r.PathValue("cid"), req.SceneID, req.GreetingIndex)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "personaId": pid, "view": u.View()})
@@ -180,12 +189,12 @@ func (s *server) cardAdopt(w http.ResponseWriter, r *http.Request) {
 func (s *server) cardSync(w http.ResponseWriter, r *http.Request) {
 	u, err := s.world(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	n, err := u.SyncCard(r.PathValue("cid"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "synced": n, "view": u.View()})

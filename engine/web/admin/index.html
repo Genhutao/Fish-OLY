@@ -13,19 +13,26 @@
     <div class="brand-name">OLY <em>世界引擎</em></div>
     <div class="brand-sub">SERVER CONSOLE</div>
   </div>
+  <div class="side-account">
+    <div class="side-account-name" id="acct-name">—</div>
+    <div class="side-account-meta" id="acct-meta">—</div>
+  </div>
   <nav id="nav">
     <a href="#/overview" data-nav="overview">总览</a>
     <a href="#/users" data-nav="users">用户管理</a>
+    <a href="#/visits" data-nav="visits">访客</a>
     <a href="#/personas" data-nav="personas">角色管理</a>
     <a href="#/memory" data-nav="memory">记忆管理</a>
     <a href="#/stats" data-nav="stats">数据统计</a>
     <a href="#/system" data-nav="system">系统状态</a>
     <a href="#/backups" data-nav="backups">备份</a>
+    <a href="#/plugins" data-nav="plugins">插件</a>
     <a href="#/settings" data-nav="settings">设置</a>
   </nav>
   <div class="side-foot">
     <div class="foot-row"><span id="foot-model">…</span></div>
     <div class="foot-row dim" id="foot-uptime">—</div>
+    <button id="btn-logout" class="ghost-btn" type="button">退出登录</button>
     <button id="theme-toggle" class="ghost-btn" type="button">切换主题</button>
   </div>
 </aside>
@@ -45,6 +52,36 @@
 <div id="modal-root" class="modal-root" hidden>
   <div class="modal-mask" id="modal-mask"></div>
   <div class="modal-card" id="modal-card"></div>
+</div>
+<div id="login-gate" class="login-gate" hidden>
+  <div class="login-card">
+    <div class="login-title">OLY <em>世界引擎</em></div>
+    <div class="login-sub">SERVER CONSOLE · 管理台登录</div>
+    <label class="f" for="login-user">用户名</label>
+    <input id="login-user" type="text" autocomplete="username" placeholder="admin">
+    <label class="f" for="login-pass">密码</label>
+    <input id="login-pass" type="password" autocomplete="current-password" placeholder="密码">
+    <button class="primary" id="login-go" type="button">登录</button>
+    <div class="hint">首次可用 admin / admin 登录，登录后必须修改密码。</div>
+    <div class="login-err" id="login-error"></div>
+  </div>
+</div>
+
+<div id="password-gate" class="login-gate" hidden>
+  <div class="login-card">
+    <div class="login-title">修改密码</div>
+    <div class="login-sub">首次登录 / 密码已重置，必须设置新密码</div>
+    <label class="f" for="pw-old">旧密码</label>
+    <input id="pw-old" type="password" autocomplete="current-password">
+    <label class="f" for="pw-new">新密码（至少 6 位）</label>
+    <input id="pw-new" type="password" autocomplete="new-password">
+    <label class="f" for="pw-confirm">确认新密码</label>
+    <input id="pw-confirm" type="password" autocomplete="new-password">
+    <button class="primary" id="pw-go" type="button">保存并进入</button>
+    <button class="ghost-btn" id="pw-logout" type="button">退出登录</button>
+    <div class="hint">新密码至少 6 位且两次输入一致；修改成功后自动进入系统。</div>
+    <div class="login-err" id="pw-error"></div>
+  </div>
 </div>
 
 <script src="admin.js"></script>

@@ -1,6 +1,7 @@
 package world
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -128,6 +129,19 @@ func TestPNGRoundTrip(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(pngRaw[:8]), "\x89PNG") {
 		t.Fatal("导出不是 PNG")
+	}
+	// 酒馆官方口径：chara(V2) + ccv3(V3) 双块。
+	keys := map[string]string{}
+	for _, kv := range pngTextChunks(pngRaw) {
+		keys[kv[0]] = kv[1]
+	}
+	for _, want := range []string{"chara", "ccv3"} {
+		if keys[want] == "" {
+			t.Fatalf("PNG 缺 %s tEXt 块（有 %v）", want, keys)
+		}
+	}
+	if raw, err := base64.StdEncoding.DecodeString(keys["ccv3"]); err != nil || !strings.Contains(string(raw), `"chara_card_v3"`) {
+		t.Fatalf("ccv3 块不是合法 V3 JSON: %v", err)
 	}
 	out, err := ParseCardInput(pngRaw)
 	if err != nil {

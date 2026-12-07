@@ -2,6 +2,7 @@ package world
 
 import (
 	"fmt"
+	"sort"
 
 	"oly/engine/memory"
 )
@@ -43,6 +44,7 @@ type UserView struct {
 	DMs          map[string][]Message `json:"dms"`
 	Sessions     []SessionView        `json:"sessions"`
 	Memory       map[string]StatsView `json:"memory"` // personaID → 记忆统计
+	Visits       []Visit              `json:"visits"` // 跨用户异步拜访（收件箱 + 发件箱）
 	MessageCount int                  `json:"messageCount"`
 	Log          []Event              `json:"log"`
 }
@@ -87,8 +89,18 @@ func (u *UserWorld) viewLocked() UserView {
 		Log:    u.Log.Events(24),
 	}
 	if u.Gen != nil {
-		v.Model = u.Gen.Label()
+		v.Model = u.Gen.LabelFor(u.ID)
 	}
+	v.Visits = make([]Visit, 0, len(u.St.Visits))
+	for _, visit := range u.St.Visits {
+		v.Visits = append(v.Visits, *visit)
+	}
+	sort.Slice(v.Visits, func(i, j int) bool {
+		if v.Visits[i].CreatedTick == v.Visits[j].CreatedTick {
+			return v.Visits[i].ID > v.Visits[j].ID
+		}
+		return v.Visits[i].CreatedTick > v.Visits[j].CreatedTick
+	})
 	for _, pid := range u.St.OrderPersonaIDs() {
 		p := u.St.Persona(pid)
 		if p == nil {
@@ -171,7 +183,7 @@ func (u *UserWorld) statsOf(pid string) StatsView {
 	return StatsView{
 		Slots: st.Slots, Members: st.Members, Active: st.Active, Forgotten: st.Forgotten,
 		Writes: st.Writes, Dups: st.Dups, Merges: st.Merges, Appends: st.Appends,
-		Pending: u.PendingCountOf(pid),
+		Pending:   u.PendingCountOf(pid),
 		SlotsList: mem.Slots(),
 	}
 }

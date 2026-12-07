@@ -29,7 +29,7 @@ func newAdminTestServer(t *testing.T) (s *server, mux *http.ServeMux) {
 	reg := newUserRegistry(dir)
 	reg.EnsureDefault()
 	sc := world.NewScheduler(dir, time.Hour) // tick 步长拉长，测试里手动推进
-	gen := runtimeClient{runtime.NewClient(dir)}
+	gen := runtimeClient{c: runtime.NewClient(dir)}
 	sc.SetGenerator(gen)
 	sets := loadServerSettings(filepath.Join(dir, "server.json"), true)
 	sets.apply(sc)

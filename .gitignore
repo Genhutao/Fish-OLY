@@ -13,6 +13,20 @@ OLY-世界引擎-交付包/
 engine/data/
 engine/bin/
 
+# 前端依赖与构建产物
+client/node_modules/
+client/dist/
+
+# Android 构建产物与本机配置
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/capture/
+*.apk
+*.aab
+
 # 日志与临时
 *.log
 *.tmp

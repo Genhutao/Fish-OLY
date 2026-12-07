@@ -33,7 +33,7 @@ func (u *UserWorld) DMChat(ctx context.Context, personaID, text string) ChatResu
 		return ChatResult{Error: "no generator"}
 	}
 	reply, mock, err := u.Gen.Reply(ctx, GenerateRequest{
-		Persona: *p, Room: room, System: system, MemBlock: memBlock,
+		UserID: u.ID, Persona: *p, Room: room, System: system, MemBlock: memBlock,
 		History: history, UserText: text,
 	})
 	if err != nil {
@@ -44,9 +44,19 @@ func (u *UserWorld) DMChat(ctx context.Context, personaID, text string) ChatResu
 		Data: map[string]any{"id": newMsgID(u, roomID), "name": p.Name, "mock": mock}})
 
 	action := ""
-	if layer, imp, ok := shouldRemember(text); ok {
-		// 进暂存库，备份时才提交进 VSA 并落 memory.remember 事件。
-		// 具体动作（new/merge/append）要等提交时才知道，这里只报 pending。
+	if cands := extractMemoryCandidates(text); len(cands) > 0 {
+		// 事实抽取层：优先记短事实；同一句里抽到多条就都进暂存。
+		added := 0
+		for _, c := range cands {
+			if u.addExtracted(personaID, c, []string{"chat"}) {
+				added++
+			}
+		}
+		if added > 0 {
+			action = "pending"
+		}
+	} else if layer, imp, ok := shouldRemember(text); ok {
+		// 抽不出结构时回退到整句记忆（进暂存库，备份时才提交进 VSA）。
 		u.addPending(personaID, layer, text, u.Day()+1, imp, []string{"chat"})
 		action = "pending"
 	}
@@ -129,7 +139,7 @@ func (u *UserWorld) SceneChat(ctx context.Context, sceneID, text string) ChatRes
 		hits := u.searchMemoryFor(c.id, text, 2)
 		system, memBlock := Assemble(*p, sc, hits, 80)
 		out, mock, err := u.Gen.Reply(ctx, GenerateRequest{
-			Persona: *p, Room: sc, System: system, MemBlock: memBlock,
+			UserID: u.ID, Persona: *p, Room: sc, System: system, MemBlock: memBlock,
 			History: history, UserText: text,
 		})
 		if err != nil {
@@ -146,6 +156,14 @@ func (u *UserWorld) SceneChat(ctx context.Context, sceneID, text string) ChatRes
 			reply = out
 		}
 		spoke++
+	}
+	// 用户在场景里说的事实，当时在场的角色各记一份（C7：各记各的库）。
+	if facts := extractMemoryCandidates(text); len(facts) > 0 {
+		for _, pid := range candidates {
+			for _, f := range facts {
+				u.addExtracted(pid, f, []string{"scene"})
+			}
+		}
 	}
 	for _, pid := range candidates {
 		u.SaveMemory(pid)
