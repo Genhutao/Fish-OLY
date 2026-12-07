@@ -3,6 +3,8 @@
 #include "oly/session/handoff.hpp"
 #include "oly/session/migration.hpp"
 
+#include "oly/codec/codec.hpp"
+
 #include "oly/replica/replica.hpp"
 #include "oly/tier/service.hpp"
 #include "oly/tier/tier.hpp"
@@ -30,6 +32,8 @@ constexpr std::size_t kReadyInboxBudget = 64;
 constexpr std::size_t kReadySessionBudget = 64;
 constexpr std::size_t kWriterCreditBudget = 64;
 constexpr std::size_t kDrainBudget = 64;
+constexpr std::size_t kMaxPendingCreates = 64;
+constexpr auto kCreateRetry = std::chrono::milliseconds(10);
 
 // 停机收尾的单分片等待上界（秒）。正常路径是毫秒级（等一次在途批落盘）；
 // 超时只可能意味着 loop 卡住，此时报 ERROR 继续停机——绝不把"杀不掉进程"当默认行为。
@@ -278,7 +282,11 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
         if (!store) return unexpected(store.error());
         owned = std::move(*store);
     }
-    if (durable_message_receipts_) {
+    if (durable_message_receipts_ && !(shared_session_journal_ &&
+                                       shared_owner_open_.load(std::memory_order_acquire))) {
+        // Startup recovery re-proves the prefix under exclusive ownership. A live
+        // creation recovered here was just committed through the writer lane, whose
+        // success already established the same sync evidence.
         if (const auto synced = owned->sync_recovered_prefix(); !synced) {
             return unexpected(synced.error());
         }
@@ -286,7 +294,10 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
-    if (shared_session_journal_) d.shared_owner_open = &shared_owner_open_;
+    if (shared_session_journal_) {
+        d.shared_owner_open = &shared_owner_open_;
+        d.live_shared_recovery = shared_owner_open_.load(std::memory_order_acquire);
+    }
     d.durable_message_receipts = durable_message_receipts_;
     d.receipt_retryable_drop = receipt_retryable_drop_;
     // 与 create_session 同一套装配：恢复会话若漏接 writer/post_to_loop，会退到
@@ -1006,8 +1017,17 @@ bool Host::apply_envelope(const config::Envelope env, std::function<void()> done
 }
 
 bool Shard::schedule_create_session(const domain::SessionId id) {
-    if (shared_session_journal_) return false;
-    boost::asio::post(io_, [this, id, now = last_beat_ms_] {
+    auto life = std::weak_ptr{callback_life_};
+    if (shared_session_journal_) {
+        if (shared_owner_closed()) return false;
+        boost::asio::post(io_, [this, life, id, now = last_beat_ms_] {
+            if (life.expired() || shared_owner_closed()) return;
+            begin_shared_create(id, now);
+        });
+        return true;
+    }
+    boost::asio::post(io_, [this, life, id, now = last_beat_ms_] {
+        if (life.expired()) return;
         if (sessions_.contains(SessionRuntime::key(id))) return;   // 幂等
         const auto r = create_session(id, now);
         if (!r) {
@@ -1019,8 +1039,103 @@ bool Shard::schedule_create_session(const domain::SessionId id) {
 }
 
 bool Host::schedule_create_session(const domain::SessionId id) {
-    if (shared_session_journal_) return false;
+    if (shared_session_journal_ && (!shared_journal_active_ || quiesced_.load(std::memory_order_acquire))) {
+        return false;
+    }
     return shard_for(id).schedule_create_session(id);
+}
+
+void Shard::begin_shared_create(const domain::SessionId id, const uint64_t now_ms) {
+    const auto key = SessionRuntime::key(id);
+    if (sessions_.contains(key) || pending_creates_.contains(key)) return;
+    const auto* reg = registry_->session(id);
+    if (reg == nullptr) {
+        OLY_LOG_WARN(session, "shared create missing registry session sid={}", id.str());
+        return;
+    }
+    if (pending_creates_.size() >= kMaxPendingCreates) {
+        OLY_LOG_WARN(session, "shared create queue full sid={}", id.str());
+        return;
+    }
+    auto store = open_store(id);
+    if (!store) {
+        OLY_LOG_WARN(session, "shared create bind failed sid={} err={}", id.str(),
+                     store.error().message);
+        return;
+    }
+    const auto& log = **store;
+    if (log.head_seq() != 0 || log.committed_seq() || log.durable_seq()) {
+        // A previous process committed genesis but did not finish activation.
+        if (auto opened = recover_session_impl(id, now_ms, /*offline_bootstrap=*/true,
+                                               std::move(*store));
+            !opened) {
+            OLY_LOG_WARN(session, "shared create recover failed sid={} err={}", id.str(),
+                         opened.error().message);
+        }
+        return;
+    }
+    auto slot = std::make_shared<exec::BatchSlot>();
+    slot->payload = std::make_shared<std::vector<events::EventEnvelope>>();
+    slot->payload->push_back(SessionRuntime::genesis_envelope(*reg, 0));
+    slot->last_seq = 0;
+    auto life = std::weak_ptr{callback_life_};
+    std::weak_ptr<exec::BatchSlot> weak = slot;
+    slot->notify = [this, life, id, weak] {
+        boost::asio::post(io_, [this, life, id, weak] {
+            if (life.expired() || shared_owner_closed()) return;
+            if (weak.lock()) finish_shared_create(id);
+        });
+    };
+    PendingCreate pending{std::move(*store), std::move(slot), nullptr, now_ms};
+    pending_creates_.emplace(key, std::move(pending));
+    submit_shared_create(key);
+}
+
+void Shard::submit_shared_create(const uint64_t key) {
+    auto it = pending_creates_.find(key);
+    if (it == pending_creates_.end()) return;
+    if (shared_owner_closed()) {
+        pending_creates_.erase(it);
+        return;
+    }
+    auto& pending = it->second;
+    exec::WriteBatch batch{
+        pending.store->write_target(), exec::WriteTier::Durable,
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+                                  .count()),
+        pending.slot};
+    auto* lane = deps_writer_ != nullptr ? deps_writer_ : &exec::default_writer_lane();
+    if (lane->try_submit(std::move(batch))) {
+        pending.retry.reset();
+        return;
+    }
+    if (!pending.retry) pending.retry = std::make_unique<boost::asio::steady_timer>(io_);
+    pending.retry->expires_after(kCreateRetry);
+    auto life = std::weak_ptr{callback_life_};
+    pending.retry->async_wait([this, life, key](const boost::system::error_code ec) {
+        if (ec || life.expired()) return;
+        submit_shared_create(key);
+    });
+}
+
+void Shard::finish_shared_create(const domain::SessionId id) {
+    const auto key = SessionRuntime::key(id);
+    auto it = pending_creates_.find(key);
+    if (it == pending_creates_.end()) return;
+    auto pending = std::move(it->second);
+    pending_creates_.erase(it);
+    if (!pending.slot->done.load(std::memory_order_acquire) || !pending.slot->ok) {
+        OLY_LOG_WARN(session, "shared create commit failed sid={}", id.str());
+        return;
+    }
+    if (shared_owner_closed()) return;   // committed genesis is recovered at next startup
+    if (auto opened = recover_session_impl(id, pending.now_ms, /*offline_bootstrap=*/true,
+                                           std::move(pending.store));
+        !opened) {
+        OLY_LOG_WARN(session, "shared create activation failed sid={} err={}", id.str(),
+                     opened.error().message);
+    }
 }
 
 bool Host::post(const domain::SessionId to, Command cmd, const bool background) {
@@ -1121,6 +1236,57 @@ bool Host::import_handoff(const domain::SessionId id, std::string text,
         done(dst.import_handoff_sync(id, text, actor));
     });
     return true;
+}
+
+Result<std::size_t> Host::recover_shared_sessions() {
+    if (!shared_session_journal_) return std::size_t{0};
+    if (shared_activation_attempted_ || shared_journal_active_) {
+        return unexpected(err("session:journal-state", "shared discovery requires bootstrap"));
+    }
+    std::size_t recovered = 0;
+    for (const auto& ref : shared_session_journal_->streams()) {
+        if (ref.kind != events::StreamKind::Session) continue;
+        const auto id = domain::SessionId::from_bytes(ref.id);
+        auto& shard = shard_for(id);
+        if (shard.sessions_.contains(SessionRuntime::key(id))) continue;
+        if (shard.registry_->session(id) == nullptr) {
+            auto store = shared_session_journal_->bind(ref);
+            if (!store) return unexpected(store.error());
+            auto genesis = (*store)->read_range(0, 1);
+            if (!genesis) return unexpected(genesis.error());
+            if (genesis->empty() || genesis->front().seq != 0 ||
+                genesis->front().type != "session.created" ||
+                genesis->front().kind != events::EventKind::Fact) {
+                return unexpected(err("session:corrupt", "shared session stream has no genesis"));
+            }
+            const auto& event = genesis->front();
+            codec::Decoder d(event.payload_bin);
+            auto canon = d.text();
+            const auto members = d.u32();
+            domain::Session sess;
+            sess.id = id;
+            sess.owner = event.actor;
+            sess.canon = std::move(canon);
+            for (uint32_t i = 0; i < members && d.ok(); ++i) {
+                const auto principal = d.ulid();
+                const auto role = d.u8();
+                if (!d.ok() || role < 1 || role > 3) break;
+                sess.members.push_back({domain::PrincipalId::from_bytes(principal),
+                                        static_cast<domain::SessionRole>(role), 0});
+            }
+            if (!d.ok() || sess.owner.is_nil() || sess.members.size() < 2) {
+                return unexpected(err("session:corrupt", "shared session genesis is invalid"));
+            }
+            if (auto added = shard.registry_->create_session(std::move(sess)); !added) {
+                return unexpected(added.error());
+            }
+        }
+        if (auto opened = shard.open_session(id, 0); !opened) {
+            return unexpected(opened.error());
+        }
+        ++recovered;
+    }
+    return recovered;
 }
 
 Result<void> Host::activate_shared_journal() {

@@ -289,10 +289,15 @@ public:
         std::function<void(bool parked)> on_writer_parked;  // synchronous, on the owner loop
         // Shared journal owner admission is published by the Shard, not by a runtime.
         const std::atomic<bool>* shared_owner_open = nullptr;
+        // Online shared creation already committed genesis through the writer lane.
+        // Recovery is then read-only; it may run while the journal owner is live.
+        bool live_shared_recovery = false;
     };
 
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
     static Result<SessionRuntime> create(domain::SessionId id, Deps deps, uint64_t now_ms);
+    // Genesis envelope used by offline create and by live writer-lane creation.
+    static events::EventEnvelope genesis_envelope(const domain::Session& session, uint64_t tick);
 
     // 启动恢复（05 §6）：最近快照 → 载入投影 → 补重放；无快照 → 全量 fold。
     // 会话的 canon/成员属身份域，由调用方先行装配；本函数灌事实侧

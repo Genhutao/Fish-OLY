@@ -18,6 +18,7 @@
 
 #include <boost/asio/experimental/channel.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
@@ -204,6 +205,11 @@ private:
     bool shared_owner_closed() const noexcept {
         return shared_session_journal_ && !shared_owner_open_.load(std::memory_order_acquire);
     }
+    // Live shared creation: commit genesis through the writer lane, then recover the
+    // confirmed stream into a resident runtime. Owner loop only.
+    void begin_shared_create(domain::SessionId id, uint64_t now_ms);
+    void submit_shared_create(uint64_t key);
+    void finish_shared_create(domain::SessionId id);
     void close_shared_owner();
     bool freeze_shared_owner();
     bool settle_shared_slots();
@@ -261,6 +267,13 @@ private:
     // 读面可跨线程持有流；摘除/析构后在途读取仍能安全读完同一代。
     std::unordered_map<uint64_t, std::shared_ptr<logdb::StreamLog>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
+    struct PendingCreate {
+        std::shared_ptr<logdb::StreamLog> store;
+        std::shared_ptr<exec::BatchSlot> slot;
+        std::unique_ptr<boost::asio::steady_timer> retry;
+        uint64_t now_ms = 0;
+    };
+    std::unordered_map<uint64_t, PendingCreate> pending_creates_;
     // 驻留读面（任意线程可查）：sessions_ 是 loop 独占容器，跨线程直接查就是
     // data race。COW 集合在创建/恢复/摘除时更新（写者恒为本 loop，单写者），
     // 读侧无锁。它是**投影**——真相仍是 sessions_，集合只服务"在不在这一片"。
@@ -367,6 +380,9 @@ public:
     Result<SessionRuntime*> recover_session(domain::SessionId id, uint64_t now_ms);
     // Inspect the bound storage, then create only an actually empty stream.
     Result<SessionRuntime*> open_session(domain::SessionId id, uint64_t now_ms);
+    // Control thread, before activation: discover confirmed session streams, rebuild
+    // missing registry entries from session.created and recover each runtime.
+    Result<std::size_t> recover_shared_sessions();
     // Control thread, after bootstrap and before starting the owner pool. Null is a no-op.
     Result<void> activate_shared_journal();
     // D1：按会话 key 路由，把装配投递到归属 loop（异步、幂等）。

@@ -1457,6 +1457,7 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
     const auto dir = std::filesystem::temp_directory_path() /
                      ("oly-api-shared-" + UlidFactory{}.next().str());
     const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
     const auto first_bytes = UlidFactory{}.next().bytes();
     auto second_bytes = first_bytes;
     second_bytes.front() ^= std::byte{1};   // distinct route key, still a valid ULID byte form
@@ -1468,6 +1469,12 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
     auto strict = auth;
     strict.emplace_back("X-OLY-Durable-Receipt", "1");
     strict.emplace_back("Idempotency-Key", "same-key-for-both-streams");
+    auto dynamic_headers = auth;
+    dynamic_headers.emplace_back("X-OLY-Durable-Receipt", "1");
+    dynamic_headers.emplace_back("Idempotency-Key", "dynamic-session-key");
+    SessionId created_sid{};
+    std::string created_cmd;
+    uint64_t created_seq = 0;
     const auto path = [&](std::size_t i) { return "/v1/sessions/" + ids[i].str(); };
     const auto lookup = [&](uint16_t port, std::size_t i) {
         const auto res = http_call(port, http::verb::get, "/v1/commands/" + commands[i], {}, auth);
@@ -1492,7 +1499,6 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
             REQUIRE(s.registry().add_principal(p).has_value());
         };
         ensure_principal(root);
-        const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
         ensure_principal(peer);
         for (const auto id : ids) {
             if (s.registry().session(id) == nullptr) {
@@ -1540,7 +1546,7 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         const auto port = s.start();
         REQUIRE(port.has_value());
         CHECK(http_call(*port, http::verb::post, path(0) + "/messages", R"({"text":"legacy"})", auth).result_int() == 412);
-        CHECK(http_call(*port, http::verb::post, "/v1/sessions", "{}", auth).result_int() == 412);
+        CHECK(http_call(*port, http::verb::post, "/v1/sessions", "{}", auth).result_int() == 400);
         CHECK(http_call(*port, http::verb::post, path(0) + "/fork", "{}", auth).result_int() == 412);
         CHECK(http_call(*port, http::verb::get, path(0) + "/explain", {}, auth).result_int() == 412);
         CHECK(http_call(*port, http::verb::get, path(0) + "/state?at_seq=0", {}, auth).result_int() == 412);
@@ -1548,6 +1554,44 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         const auto sessions = http_call(*port, http::verb::get, "/v1/me/sessions", {}, auth);
         REQUIRE(sessions.result_int() == 200);
         CHECK(bj::parse(sessions.body()).at("sessions").as_array().size() == 2);
+        // A session created after the journal owner is live commits genesis through the
+        // writer lane and becomes resident without a process restart.
+        const auto created = http_call(
+            *port, http::verb::post, "/v1/sessions",
+            bj::serialize(bj::object{
+                {"canon", "dynamic room"},
+                {"members", bj::array{bj::object{{"principal_id", root.str()}, {"role", "owner"}},
+                                      bj::object{{"principal_id", peer.str()}, {"role", "member"}}}}}),
+            auth);
+        REQUIRE(created.result_int() == 202);
+        created_sid = SessionId::from_string(
+                          bj::value_to<std::string>(bj::parse(created.body()).at("session_id")))
+                          .value();
+        REQUIRE_FALSE(created_sid.is_nil());
+        const auto created_path = "/v1/sessions/" + created_sid.str();
+        REQUIRE(poll_until([&] {
+            const auto res = http_call(*port, http::verb::post, created_path + "/messages",
+                                       R"({"text":"dynamic room"})", dynamic_headers);
+            if (res.result_int() != 202) return false;
+            created_cmd = bj::value_to<std::string>(bj::parse(res.body()).at("command_id"));
+            return true;
+        }));
+        REQUIRE(poll_until([&] {
+            const auto res = http_call(*port, http::verb::get, "/v1/commands/" + created_cmd, {}, auth);
+            if (res.result_int() != 200) return false;
+            const auto value = bj::parse(res.body());
+            if (bj::value_to<std::string>(value.at("state")) != "committed") return false;
+            created_seq = bj::value_to<uint64_t>(value.at("result_events").at(0).at("seq"));
+            return true;
+        }));
+        {
+            const auto res = http_call(*port, http::verb::get, created_path + "/messages", {}, auth);
+            REQUIRE(res.result_int() == 200);
+            const auto& rows = bj::parse(res.body()).at("messages").as_array();
+            REQUIRE(rows.size() == 1);
+            CHECK(bj::value_to<std::string>(rows[0].at("text")) == "dynamic room");
+            CHECK(bj::value_to<uint64_t>(rows[0].at("seq")) == created_seq);
+        }
         // Leave real process-stream segments alongside the WAL; they must not block reopen.
         REQUIRE(http_call(*port, http::verb::patch, "/v1/config", R"({"deadline_ms":7000})", auth).result_int() == 200);
         for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -1597,6 +1641,31 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
             CHECK(bj::value_to<uint64_t>(receipt.at("result_events").at(0).at("seq")) == seqs[i]);
             check_history(*port, i);
         }
+        // Startup discovery rebuilt the dynamically created session from its genesis
+        // and exposed the same reader, receipt and history after the restart.
+        const auto discovered = http_call(*port, http::verb::get,
+                                          "/v1/sessions/" + created_sid.str(), {}, auth);
+        REQUIRE(discovered.result_int() == 200);
+        const auto all_sessions = http_call(*port, http::verb::get, "/v1/me/sessions", {}, auth);
+        REQUIRE(all_sessions.result_int() == 200);
+        CHECK(bj::parse(all_sessions.body()).at("sessions").as_array().size() == 3);
+        const auto dynamic_receipt =
+            http_call(*port, http::verb::get, "/v1/commands/" + created_cmd, {}, auth);
+        REQUIRE(dynamic_receipt.result_int() == 200);
+        {
+            const auto value = bj::parse(dynamic_receipt.body());
+            CHECK(bj::value_to<std::string>(value.at("state")) == "committed");
+            CHECK(bj::value_to<uint64_t>(value.at("result_events").at(0).at("seq")) == created_seq);
+        }
+        {
+            const auto res = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + created_sid.str() + "/messages", {}, auth);
+            REQUIRE(res.result_int() == 200);
+            const auto& rows = bj::parse(res.body()).at("messages").as_array();
+            REQUIRE(rows.size() == 1);
+            CHECK(bj::value_to<std::string>(rows[0].at("text")) == "dynamic room");
+            CHECK(bj::value_to<uint64_t>(rows[0].at("seq")) == created_seq);
+        }
         WsClient ws;
         ws.connect(*port, "root");
         const auto stream = "session:" + ids[1].str();
@@ -1610,6 +1679,7 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         s.stop();
     }
     for (const auto id : ids) CHECK_FALSE(std::filesystem::exists(cfg.store_root / id.str()));
+    CHECK_FALSE(std::filesystem::exists(cfg.store_root / created_sid.str()));
 
     auto legacy = disabled;
     legacy.store_root = dir / "legacy-seg";

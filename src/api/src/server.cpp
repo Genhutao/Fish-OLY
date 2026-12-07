@@ -1124,7 +1124,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                               (seg.size() == 3 || (seg.size() == 4 && seg[3] == "members"));
         const bool send_or_control = req.method() == http::verb::post && seg.size() == 4 &&
                                      (seg[3] == "messages" || seg[3] == "director");
-        if (!metadata && !send_or_control) {
+        const bool create = req.method() == http::verb::post && seg.size() == 2 && seg[1] == "sessions";
+        if (!metadata && !send_or_control && !create) {
             return err_res(412, "shared_session_route_disabled", "session route is unavailable with the shared journal");
         }
     }
@@ -2313,8 +2314,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!actor_owner)
             return err_res(403, "forbidden", "creator must be an Owner member");
 
+        const auto created_id = sess.id;
         if (!impl.identity().post(identity::CreateSessionCmd{sess}))
             return err_res(429, "rate_limited", "identity shard busy");
+        {
+            const std::scoped_lock lk(impl.acl_mu);
+            impl.acl[domain::ulid_key(created_id)].insert(domain::ulid_key(*actor));
+        }
         // 202：与 POST /v1/personas 同语义；runtime 装配由身份分片回调异步完成。
         return json_res(202, bj::object{{"session_id", sess.id.str()},
                                         {"state", "accepted"}});
@@ -4591,12 +4597,10 @@ session::Host& Server::bootstrap_host() {
         host_.emplace(std::move(h.value()));
         // D1：身份 apply→publish 之后回调本 loop 装配（跨 loop 投递，不阻塞身份分片）。
         // 生命周期：host_ 声明后于 identity_，析构逆序；Server 析构会先清 hook。
-        if (!cfg_.shared_session_journal) {
-            identity_->set_session_applied_hook(
-                [host = &*host_](const domain::Session& s) {
-                    (void)host->schedule_create_session(s.id);
-                });
-        }
+        identity_->set_session_applied_hook(
+            [host = &*host_](const domain::Session& s) {
+                (void)host->schedule_create_session(s.id);
+            });
     }
     return *host_;
 }
@@ -4769,6 +4773,21 @@ Result<uint16_t> Server::start() {
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->acceptor->listen(net::socket_base::max_listen_connections, ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
+    if (cfg_.shared_session_journal) {
+        auto recovered = bootstrap_host().recover_shared_sessions();
+        if (!recovered) {
+            impl_->acceptor.reset();
+            return unexpected(recovered.error());
+        }
+        OLY_LOG_INFO(api, "shared sessions discovered={}", recovered.value());
+        // Every recovered session belongs to its genesis actor; restore the WS/ACL edge
+        // that the CLI bootstrap performs for the preinstalled world.
+        for (const auto& [key, sess] : registry_.identity_snapshot(0).sessions) {
+            (void)key;
+            allow(sess.id, sess.owner);
+        }
+        identity_->publish_now();   // recovered sessions must exist in the permission snapshot
+    }
     if (host_ || cfg_.shared_session_journal) {
         if (auto active = bootstrap_host().activate_shared_journal(); !active) {
             impl_->acceptor.reset();

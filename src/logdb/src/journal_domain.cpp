@@ -167,6 +167,10 @@ Result<std::shared_ptr<StreamLog>> JournalDomain::bind(const events::StreamRef& 
         std::make_shared<BoundStream>(shared_from_this(), stream, std::move(*cursor)));
 }
 
+std::vector<events::StreamRef> JournalDomain::streams() const {
+    return journal_->stream_refs();
+}
+
 Result<void> JournalDomain::activate(std::shared_ptr<const void> writer_owner) {
     if (!writer_owner || writer_owner.use_count() == 0) {
         return unexpected(err("logdb:state", "journal activation requires an owned writer token"));

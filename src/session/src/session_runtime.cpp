@@ -54,6 +54,29 @@ uint64_t SessionRuntime::key(const domain::SessionId id) noexcept {
     return be64_key(id.bytes().data());   // 唯一实现见 core/id.hpp
 }
 
+events::EventEnvelope SessionRuntime::genesis_envelope(const domain::Session& session,
+                                                       const uint64_t tick) {
+    codec::Encoder p;
+    p.text(session.canon);
+    p.u32(static_cast<uint32_t>(session.members.size()));
+    for (const auto& m : session.members) {
+        p.ulid(m.principal.bytes());
+        p.u8(static_cast<uint8_t>(m.role));
+    }
+    events::EventEnvelope e;
+    e.stream.kind = events::StreamKind::Session;
+    e.stream.id = session.id.bytes();
+    e.seq = 0;
+    e.tick = tick;
+    e.kind = events::EventKind::Fact;
+    e.actor = session.owner;
+    e.on_behalf_of = session.owner;
+    e.type = "session.created";
+    e.payload_bin = std::move(p).take();
+    events::seal(e);
+    return e;
+}
+
 Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const Deps deps,
                                               const uint64_t now_ms) {
     const domain::Session* s = deps.registry.session(id);
@@ -70,7 +93,7 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
 
     if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
         (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
-         deps.shared_owner_open->load(std::memory_order_acquire))) {
+         (!deps.live_shared_recovery && deps.shared_owner_open->load(std::memory_order_acquire)))) {
         return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
     }
     SessionRuntime rt;
@@ -156,7 +179,7 @@ Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, 
     }
     if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
         (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
-         deps.shared_owner_open->load(std::memory_order_acquire))) {
+         (!deps.live_shared_recovery && deps.shared_owner_open->load(std::memory_order_acquire)))) {
         return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
     }
     if (deps.durable_message_receipts) {
@@ -196,7 +219,7 @@ Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, 
 
     if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
         (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
-         deps.shared_owner_open->load(std::memory_order_acquire))) {
+         (!deps.live_shared_recovery && deps.shared_owner_open->load(std::memory_order_acquire)))) {
         return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
     }
     SessionRuntime rt;

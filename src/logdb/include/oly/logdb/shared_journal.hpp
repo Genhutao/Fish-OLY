@@ -66,6 +66,10 @@ public:
     // commit frees its reservation. Existing streams are not subject to that quota.
     Result<std::shared_ptr<const JournalCursor>> pin_cursor(const events::StreamRef& stream);
 
+    // Confirmed streams present at entry. The snapshot only feeds discovery/recovery;
+    // it is not a cursor and grants no write or read visibility by itself.
+    std::vector<events::StreamRef> stream_refs() const;
+
     // Inclusive lower bound in the confirmed prefix captured at entry; bounded by
     // both the requested limit and the journal's per-window record/byte limits.
     // Continue from the last returned seq + 1.

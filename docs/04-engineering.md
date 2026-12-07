@@ -252,9 +252,11 @@ Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**43 个�
 
 ### 11. 共享日志服务试验
 
-默认仍使用段存储。`OLY_DURABLE_MESSAGE_RECEIPTS=1` 与 `OLY_SHARED_SESSION_JOURNAL=1` 只在预装会话的本地试验中使用，初次启用指定一个新数据根。不迁移遗留文件、不双写；已有 `<root>/seg/session.wal` 的根不允许降级成段存储。CLI 将会话 ID 放在 `<root>/world.txt`，重开要求保留原文件，不能以另一个 ID 在同一日志中创建替身。单文件满、同步异常或恢复发现坏尾时均不自动截断或回落到另一套后端。
+默认仍使用段存储。`OLY_DURABLE_MESSAGE_RECEIPTS=1` 与 `OLY_SHARED_SESSION_JOURNAL=1` 只在本地试验中使用，初次启用指定一个新数据根；预装会话与在线创建的会话共用同一 WAL。不迁移遗留文件、不双写；已有 `<root>/seg/session.wal` 的根不允许降级成段存储。CLI 将会话 ID 放在 `<root>/world.txt`，重开要求保留原文件，不能以另一个 ID 在同一日志中创建替身。单文件满、同步异常或恢复发现坏尾时均不自动截断或回落到另一套后端。
 
 两个流可以共用物理写域，但各自的已确认序列、权限和历史必须隔离。停机验收分开核对：拒绝新投递、等待全部已接纳写批、在 owner loop 消化确认，再交回独占写权。只收尾已生成事实，入箱或仍未执行的 `202` 不承诺落盘。兼容性范围见 [API 契约](02-runtime.md#1-总则)。
+
+在线创建走两阶段：身份主表先受理 `POST /v1/sessions`，归属分片把 `session.created` 作为 writer 批提交；真实同步成功后才从已确认前缀恢复 runtime、发布严格读面并标记驻留。writer 满时按 10 ms 有界重试；停机窗口内已提交但未激活的 genesis 由下次启动发现。启动时枚举 WAL 中全部已确认会话流，缺失的注册项按 `session.created` 的 canon/成员重建后再恢复。创建成员必须是已存在的主体/角色；动态主体/角色卡片、`canon_lock` 与成员变更不在重启后恢复，fork/迁移/归档/复制/自治仍拒绝。
 
 实际进程探针只使用自己新建的临时根，校验启动标记、真实持久回执、强退后同一会话及同键重试，并确认未创建每会话段目录：
 
@@ -262,7 +264,7 @@ Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**43 个�
 python -I bench/receipt_probe.py --server build/win-release/src/app/oly-server.exe --shared-journal --dispatch ready verify
 ```
 
-本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加新增 `[shared-session-journal],[shared-journal]`）**93 个用例、23,991 条断言**全部通过；其中新增 2 个共享日志用例、156 条断言覆盖同一 WAL 双流确认与重开、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
+本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加新增 `[shared-session-journal],[shared-journal]`）**93 个用例、24,010 条断言**全部通过；其中新增 2 个共享日志用例、175 条断言覆盖同一 WAL 双流确认与重开、在线创建会话、重启发现与恢复、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
 
 探针实测通过：启动标记为 `session_store=shared`，收到持久回执后强退（退出码 1）；同目录重开仍选同一会话，原键重试返回原 `command_id` 与 `seq`，同键异载荷返回 409，历史仅一条原消息，未创建每会话段目录。
 

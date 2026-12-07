@@ -1118,7 +1118,8 @@ TEST_CASE("Shared Host settles retained facts only after owner barriers",
         REQUIRE_FALSE(host->activate_shared_journal());
         host->start();
         REQUIRE_FALSE(host->open_session(sid, 0));
-        REQUIRE_FALSE(host->schedule_create_session(sid));
+        // Shared live creation is idempotent for an already-open session.
+        REQUIRE(host->schedule_create_session(sid));
         REQUIRE(host->post(sid, first));
         REQUIRE(wait_for([&] { return published.load() == 1; }));
         writer.reject.store(true);

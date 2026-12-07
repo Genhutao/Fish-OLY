@@ -627,6 +627,17 @@ Result<std::shared_ptr<const JournalCursor>> SharedJournal::pin_cursor(const eve
     return std::shared_ptr<const JournalCursor>(std::move(cursor));
 }
 
+std::vector<events::StreamRef> SharedJournal::stream_refs() const {
+    const auto& journal = *impl_;
+    const std::shared_lock lock(journal.index_mu);
+    std::vector<events::StreamRef> streams;
+    streams.reserve(journal.index.size());
+    for (const auto& [stream, entry] : journal.index) {
+        if (!entry.records.empty()) streams.push_back(stream);
+    }
+    return streams;
+}
+
 Result<std::vector<events::EventEnvelope>> SharedJournal::read_range(const events::StreamRef& stream,
                                                                      uint64_t from_seq,
                                                                      std::size_t limit) const {

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace oly::logdb {
 
@@ -40,6 +41,8 @@ public:
     static Result<std::shared_ptr<JournalDomain>> open(const std::filesystem::path& path);
     // For assembly. Repeated bindings share the journal's authoritative stream cursor.
     Result<std::shared_ptr<StreamLog>> bind(const events::StreamRef& stream);
+    // Confirmed streams at entry, for startup discovery. No visibility is granted by this list.
+    std::vector<events::StreamRef> streams() const;
 
     // Publish the lane's unique owned token once; retaining it prevents address reuse.
     Result<void> activate(std::shared_ptr<const void> writer_owner);
