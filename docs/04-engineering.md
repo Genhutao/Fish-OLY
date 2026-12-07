@@ -248,7 +248,7 @@ cmake --build --preset win-release --target oly-server oly_tests
 build/win-release/tests/oly_tests.exe '[logdb],[writer]~[scale],[receipt],[durable-receipts],[self-scan],[cmd-index]'
 ```
 
-Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**43 个定向用例、23,308 条断言**通过。回归覆盖 writer 暂停发布时两个读者都能读到旧确认前缀、释放后读到各自新水位、错流批不写入，以及完成回调未结束时不得交回独占写权；排空后独占追加并重开核对。未重跑吞吐基准，POSIX 位置读分支未在本环境实测。
+Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**43 个定向用例、23,309 条断言**通过。回归覆盖 writer 暂停发布时两个读者都能读到旧确认前缀、释放后读到各自新水位、错流批不写入，以及完成回调未结束时不得交回独占写权；排空后独占追加并重开核对。未重跑吞吐基准，POSIX 位置读分支未在本环境实测。
 
 ### 11. 共享日志服务试验
 
@@ -256,7 +256,7 @@ Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**43 个�
 
 两个流可以共用物理写域，但各自的已确认序列、权限和历史必须隔离。停机验收分开核对：拒绝新投递、等待全部已接纳写批、在 owner loop 消化确认，再交回独占写权。只收尾已生成事实，入箱或仍未执行的 `202` 不承诺落盘。兼容性范围见 [API 契约](02-runtime.md#1-总则)。
 
-在线创建走两阶段：身份主表先受理 `POST /v1/sessions`，归属分片把 `session.created` 作为 writer 批提交；真实同步成功后才从已确认前缀恢复 runtime、发布严格读面并标记驻留。writer 满时按 10 ms 有界重试；停机窗口内已提交但未激活的 genesis 由下次启动发现。身份 apply 后把主体/角色卡片检查点写入 Identity 流，检查点先于会话 genesis 入 writer；启动先恢复身份，再枚举 WAL 中全部已确认会话流，缺失的注册项按 `session.created` 的 canon/成员重建后再恢复，`canon_lock` 由检查点回填。创建成员必须是已存在的主体/角色；创建后的成员变更不在重启后恢复，fork/迁移/归档/复制/自治仍拒绝。
+在线创建走两阶段：身份主表先受理 `POST /v1/sessions`，归属分片把 `session.created` 作为 writer 批提交；真实同步成功后才从已确认前缀恢复 runtime、发布严格读面并标记驻留。writer 满时按 10 ms 有界重试；停机窗口内已提交但未激活的 genesis 由下次启动发现。身份 apply 后把主体/角色卡片检查点写入 Identity 流，检查点先于会话 genesis 入 writer；启动先恢复身份，再枚举 WAL 中全部已确认会话流，缺失的注册项按 `session.created` 的 canon/成员重建后再恢复，`canon_lock` 由检查点回填。创建成员必须是已存在的主体/角色；创建后的成员变更不在重启后恢复，fork/迁移/归档/复制仍拒绝。会话激活（启动发现或在线建流完成）后按 Persona 成员装配自治驱动，共享导演面保留 pause/resume。
 
 实际进程探针只使用自己新建的临时根，校验启动标记、真实持久回执、强退后同一会话及同键重试，并确认未创建每会话段目录：
 
@@ -264,7 +264,7 @@ Windows x64 MSVC Release 的 `oly-server`、`oly_tests` 构建成功；**43 个�
 python -I bench/receipt_probe.py --server build/win-release/src/app/oly-server.exe --shared-journal --dispatch ready verify
 ```
 
-本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加新增 `[shared-session-journal],[shared-journal]`）**93 个用例、24,014 条断言**全部通过；其中新增 2 个共享日志用例、179 条断言覆盖同一 WAL 双流确认与重开、在线创建会话与角色、身份检查点与 `canon_lock` 回填、重启发现与恢复、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
+本次 Windows x64 MSVC Release 构建 `oly-server` 与 `oly_tests` 通过。定向回归（上述标签加 `[shared-session-journal],[shared-journal],[api],[session]`）**117 个用例、24,852 条断言**全部通过；其中新增 2 个共享日志用例、179 条断言覆盖同一 WAL 双流确认与重开、在线创建会话与角色、身份检查点与 `canon_lock` 回填、重启发现与恢复、完整流 ID 隔离、拒绝降级为段存储，以及拒绝遗留段/孤儿快照；共享自治用例覆盖启动发现与在线建流的驱动装配、暂停/恢复和重启重挂。共享模式下 CLI 不再默认启用 `<root>/tier` 归档；显式 `OLY_TIER_DIR` 仍由预检拒绝，复制与交接同理不装配。
 
 探针实测通过：启动标记为 `session_store=shared`，收到持久回执后强退（退出码 1）；同目录重开仍选同一会话，原键重试返回原 `command_id` 与 `seq`，同键异载荷返回 409，历史仅一条原消息，未创建每会话段目录。
 

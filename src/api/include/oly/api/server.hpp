@@ -358,6 +358,14 @@ public:
     bool handoff_send_enabled() const noexcept { return handoff_transport_ != nullptr; }
     uint16_t handoff_port() const noexcept { return handoff_port_; }
 
+    // 共享模式自治装配（必须在 bootstrap_host() 之前注入）：启动发现或在线建流
+    // 的会话激活后，由归属 loop 按 Persona 成员调用工厂。空 = 不装配。
+    void set_autonomy_factory(
+        std::function<std::unique_ptr<session::AutonomyDriver>(domain::SessionId,
+                                                               domain::PrincipalId)> f) {
+        autonomy_factory_ = std::move(f);
+    }
+
     // 串门读面（owner-only）：访客授予台账状态。
     visit::VisitRegistry::Status visit_status() const;
     std::optional<visit::Grant> visit_resolve(uint64_t fingerprint, domain::SessionId sid,
@@ -401,6 +409,10 @@ private:
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;
     std::unique_ptr<exec::WriterPool> writer_lane_;   // 按 store 分片的写池
+    // 共享模式驱动工厂（bootstrap_host 时传入 Host::Deps；段模式不使用）。
+    std::function<std::unique_ptr<session::AutonomyDriver>(domain::SessionId,
+                                                           domain::PrincipalId)>
+        autonomy_factory_;
     domain::DomainRegistry registry_;
     std::unique_ptr<identity::Shard> identity_;
     std::optional<session::Host> host_;

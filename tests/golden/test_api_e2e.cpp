@@ -1732,6 +1732,144 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
     std::filesystem::remove_all(dir, ec);
 }
 
+// 共享日志自治：驱动工厂在会话激活时装配（启动 open_session / 在线建流恢复），
+// 不再需要段模式的引导期 attach。暂停/恢复仍走共享路由白名单。
+TEST_CASE("共享日志自治：启动发现与在线建流都装配决策驱动",
+          "[golden][api][shared][autonomy]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-shared-autonomy-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+    SessionId online{};
+    const std::string line = "（共享自治）灯还亮着。";
+    const std::vector<std::pair<std::string, std::string>> auth{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+
+    const auto count_line = [&](const uint16_t port, const SessionId& id) {
+        const auto res = http_call(port, http::verb::get,
+                                   "/v1/sessions/" + id.str() + "/messages", {}, auth);
+        if (res.result_int() != 200) return std::size_t{0};
+        // 解析结果必须落到具名值：直接绑临时 value 的子对象会在分号处悬垂。
+        const auto value = bj::parse(res.body());
+        const auto& rows = value.at("messages").as_array();
+        std::size_t n = 0;
+        for (const auto& row : rows) {
+            if (bj::value_to<std::string>(row.at("text")) == line) ++n;
+        }
+        return n;
+    };
+
+    const auto bootstrap = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who, const bool is_persona) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = who;
+            p.owner = who;
+            if (is_persona) {
+                p.kind = domain::PrincipalKind::Persona;
+                p.owner = root;
+            }
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root, false);
+        ensure(persona, true);
+        if (s.registry().session(sid) == nullptr) {
+            domain::Session sess;
+            sess.id = sid;
+            sess.owner = root;
+            sess.members.push_back({root, domain::SessionRole::Owner, 0});
+            sess.members.push_back({persona, domain::SessionRole::Member, 0});
+            REQUIRE(s.registry().create_session(sess).has_value());
+        }
+        s.allow(sid, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        // 必须在 bootstrap_host() 之前注入：Host 构造时把工厂分发给各分片。
+        s.set_autonomy_factory([persona, line](const SessionId, const domain::PrincipalId p)
+                                   -> std::unique_ptr<session::AutonomyDriver> {
+            if (p != persona) return nullptr;
+            return std::make_unique<session::ScriptedDriver>(
+                std::vector<std::string>{line, line, line, line}, 10, 0);
+        });
+        auto& host = s.bootstrap_host();
+        const auto opened = host.open_session(sid, 0);
+        if (!opened) {
+            FAIL_CHECK("open_session failed: " << opened.error().code << " / "
+                                               << opened.error().message);
+        }
+        REQUIRE(opened.has_value());
+    };
+
+    std::size_t sid_before = 0;
+    std::size_t online_before = 0;
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        // 预装会话：open_session 装配的驱动在 owner 开拍后产出自治消息。
+        REQUIRE(poll_until([&] { return count_line(*port, sid) >= 1; }));
+
+        // 在线建流：genesis 经 writer 提交后激活 runtime，驱动随激活装配。
+        const auto created = http_call(
+            *port, http::verb::post, "/v1/sessions",
+            bj::serialize(bj::object{
+                {"canon", "online autonomy room"},
+                {"members", bj::array{
+                     bj::object{{"principal_id", root.str()}, {"role", "owner"}},
+                     bj::object{{"principal_id", persona.str()}, {"role", "member"}}}}}),
+            auth);
+        REQUIRE(created.result_int() == 202);
+        online = SessionId::from_string(
+                     bj::value_to<std::string>(bj::parse(created.body()).at("session_id")))
+                     .value();
+        REQUIRE_FALSE(online.is_nil());
+        REQUIRE(poll_until([&] { return count_line(*port, online) >= 1; }));
+
+        // 共享路由只保留 pause/resume：暂停后轮式摘除，不再产出自治消息。
+        CHECK(http_call(*port, http::verb::post, "/v1/sessions/" + online.str() + "/director",
+                        R"({"op":"pause","mode":"autonomy"})", auth).result_int() == 202);
+        const auto paused_count = count_line(*port, online);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CHECK(count_line(*port, online) == paused_count);
+        CHECK(http_call(*port, http::verb::post, "/v1/sessions/" + online.str() + "/director",
+                        R"({"op":"resume"})", auth).result_int() == 202);
+        REQUIRE(poll_until([&] { return count_line(*port, online) > paused_count; }));
+
+        sid_before = count_line(*port, sid);
+        online_before = count_line(*port, online);
+        s.stop();
+    }
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        // 重启：预装会话由 open_session 恢复并重新挂驱动；在线会话由 WAL 发现恢复。
+        REQUIRE(poll_until([&] { return count_line(*port, sid) > sid_before; }));
+        REQUIRE(poll_until([&] { return count_line(*port, online) > online_before; }));
+        s.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 // R9 回归：老会话重启后，REST 尾窗必须仍含历史消息。
 // 未修复时 msg_tail_ 仅由启动后的 on_commit 增量构建——第一条新消息创建 key，
 // 此后 REST 只读 tail，历史消息静默消失。本用例两段 Server 共用 store_root，

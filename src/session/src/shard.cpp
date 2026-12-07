@@ -148,6 +148,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
       replica_(deps.replica),
       rebuild_driver_(deps.rebuild_driver),
       rebuild_pre_step_(deps.rebuild_pre_step),
+      autonomy_factory_(std::move(deps.autonomy_factory)),
       durable_message_receipts_(deps.durable_message_receipts),
       receipt_bootstrap_(deps.receipt_bootstrap),
       receipt_retryable_drop_(deps.receipt_retryable_drop),
@@ -258,6 +259,7 @@ Result<SessionRuntime*> Shard::create_session_impl(const domain::SessionId id, c
     resident_.insert(k);   // 驻留读面：此后任意线程可见"在这一片"
     attach_tier(id, owned);      // 归档登记（空服务 = no-op）
     attach_replica(id, owned);   // 复制登记（空服务 = no-op）
+    attach_autonomy_for_session(id);   // 共享模式：激活即装配决策驱动
     OLY_LOG_DEBUG(session, "session create sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -336,6 +338,7 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
     resident_.insert(k);
     attach_tier(id, owned);      // 恢复同样可归档（重启后从 sink 游标续接）
     attach_replica(id, owned);   // 恢复同样可复制（游标从备份侧派生）
+    attach_autonomy_for_session(id);   // 启动发现/在线建流：恢复完成即装配驱动
     OLY_LOG_DEBUG(session, "session recover sid={} load={}", id.str(), sessions_.size());
     return raw;
 }
@@ -909,7 +912,8 @@ Result<Host> Host::create(const Deps deps) {
                       deps.snapshot_period_ms, deps.quota_consume, deps.tier, deps.replica,
                       deps.rebuild_driver, deps.rebuild_pre_step, deps.durable_message_receipts,
                       deps.receipt_bootstrap, deps.receipt_retryable_drop,
-                      deps.receipt_ready_dispatch, deps.receipt_timing, i, deps.shared_session_journal};
+                      deps.receipt_ready_dispatch, deps.receipt_timing, i, deps.shared_session_journal,
+                      deps.autonomy_factory};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));
@@ -1414,6 +1418,24 @@ void Host::stop() noexcept {
 
 SessionRuntime* Host::session(const domain::SessionId id) noexcept {
     return shard_for(id).session(id);
+}
+
+void Shard::attach_autonomy_for_session(const domain::SessionId id) {
+    if (!shared_session_journal_ || !autonomy_factory_) return;
+    auto* rt = session(id);
+    if (rt == nullptr) return;
+    const auto* sess = registry_ != nullptr ? registry_->session(id) : nullptr;
+    if (sess == nullptr) return;
+    for (const auto& member : sess->members) {
+        const auto* pr = registry_->principal(member.principal);
+        if (pr == nullptr || pr->kind != domain::PrincipalKind::Persona) continue;
+        // Idempotent: an activation path must not mount a second driver for the same
+        // persona (two drivers would double every decision).
+        if (rt->autonomy_driver_of(member.principal) != nullptr) continue;
+        auto driver = autonomy_factory_(id, member.principal);
+        if (driver == nullptr) continue;
+        rt->attach_autonomy(member.principal, std::move(driver));
+    }
 }
 
 // 自治装配：成员校验在分片侧做（注册表是域态唯一源，投影里的 members 即权限源）。

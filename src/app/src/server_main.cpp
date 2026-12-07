@@ -474,6 +474,33 @@ int main(const int argc, char** argv) {
     }
     auto& gw_domain = *domain_r;
 
+    // 决策驱动工厂（02-runtime.md §06）：网关分片与 executor 必须同源——按会话
+    // key 选 gateway，再配同一 loop 的 executor；否则 provider 跑在别的 loop 上，
+    // "绑定"只是把执行器换了个地址。共享模式在会话激活时按 Persona 成员调用本
+    // 工厂；段模式仍由下方引导入口显式挂载。
+    auto make_driver = [&gw_domain, &s, compute = compute.get()](
+                           const SessionId session_id, const PrincipalId persona)
+        -> std::unique_ptr<session::AutonomyDriver> {
+        const auto gi = session::SessionRuntime::key(session_id) % gw_domain.shards();
+        // 记忆面接线：驱动按 config.memory 读召回；角色挂驱动时运行时会把它在本
+        // 会话的历史折成一条 Summary 入册（记忆 = 事实流的确定性派生，不单独持久化）。
+        session::DeliberationConfig dcfg;
+        dcfg.memory = &s.memory();
+        dcfg.skill_catalog = &s.skill_catalog();   // Skills 槽（P17 目录快照）
+        dcfg.runtime_source = [&s] { return s.runtime_snapshot(); };   // R19 热调快照
+        dcfg.relation_source = [&s] { return s.relation(); };   // 关系路召回（只读快照）
+        auto driver = std::make_unique<session::DeliberationDriver>(
+            persona, gw_domain.gateway_at(gi),
+            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);
+        driver->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
+        driver->attach_compute_pool(compute);
+        // 工具面（P17）：把服务器装配的声明集合挂到驱动上——不挂的话驱动侧
+        // `tool_host_ == nullptr`，模型即使写出合法 ```tool 块也永远不会被裁决/执行。
+        driver->attach_tool_host(&s.tool_host());
+        return driver;
+    };
+    s.set_autonomy_factory(make_driver);
+
     // 引导世界：根用户 + 角色 + 单会话
     const auto root_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto persona_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
@@ -565,51 +592,19 @@ int main(const int argc, char** argv) {
     s.allow(sid, root_pid);
     s.auth().register_token("dev-root", root_pid);
 
-    // 自治装配（02-runtime.md §06）：这是 attach_autonomy 的生产入口——
-    // 决策链在生产里等于不存在（会话只落用户消息，角色从不发言）。
-    // 网关分片与 executor 必须同源：按会话 key 选 gateway，再配同一 loop 的 executor；
-    // 否则 provider 跑在别的 loop 上，"绑定"只是把执行器换了个地址。
-    // 共享日志试验只接人工消息，暂不装配可能执行同步维护的自治驱动。
+    // 自治装配（02-runtime.md §06）：段模式在引导期显式挂载；共享模式由
+    // Shard 在启动发现/在线建流激活时按 Persona 成员调用上面注入的工厂。
     if (!cfg.shared_session_journal) {
-        const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();
-        // 记忆面接线：驱动按 config.memory 读召回；角色挂驱动时运行时会把它在本
-        // 会话的历史折成一条 Summary 入册（记忆 = 事实流的确定性派生，不单独持久化）。
-        session::DeliberationConfig dcfg;
-        dcfg.memory = &s.memory();
-        dcfg.skill_catalog = &s.skill_catalog();   // Skills 槽（P17 目录快照）
-        dcfg.runtime_source = [&s] { return s.runtime_snapshot(); };   // R19 热调快照
-        dcfg.relation_source = [&s] { return s.relation(); };   // 关系路召回（只读快照）
-        auto driver = std::make_unique<session::DeliberationDriver>(
-            persona_pid, gw_domain.gateway_at(gi),
-            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);
-        driver->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
-        driver->attach_compute_pool(compute.get());
-        // 工具面（P17）：把服务器装配的声明集合挂到驱动上——不挂的话驱动侧
-        // `tool_host_ == nullptr`，模型即使写出合法 ```tool 块也永远不会被裁决/执行。
-        driver->attach_tool_host(&s.tool_host());
-        if (!host.attach_autonomy(sid, persona_pid, std::move(driver))) {
+        if (!host.attach_autonomy(sid, persona_pid, make_driver(sid, persona_pid))) {
             OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
         }
     }
     // 跨节点交接（目标侧）：按源侧身份表重建同构驱动。装配物工厂捕获本节点的
     // gateway/工具宿主/计算池——这些在 Server::create 之后才可用，故装配期注入。
     // 工厂返回 nullptr = 无法重建 → import 显式拒绝，绝不静默接受"会话活着但没人说话"。
-    s.set_handoff_rebuilder([&gw_domain, &s, sid, compute = compute.get()](
-                                const domain::PrincipalId persona)
+    s.set_handoff_rebuilder([sid, make_driver](const domain::PrincipalId persona)
                                 -> std::unique_ptr<session::AutonomyDriver> {
-        const auto gi = session::SessionRuntime::key(sid) % gw_domain.shards();
-        session::DeliberationConfig dcfg;
-        dcfg.memory = &s.memory();
-        dcfg.skill_catalog = &s.skill_catalog();
-        dcfg.runtime_source = [&s] { return s.runtime_snapshot(); };
-        dcfg.relation_source = [&s] { return s.relation(); };
-        auto drv = std::make_unique<session::DeliberationDriver>(
-            persona, gw_domain.gateway_at(gi),
-            std::vector<std::string>{"（千鹤沉默片刻）", "……夜风起了。"}, dcfg);
-        drv->bind_gateway_executor(gw_domain.pool().at(gi).get_executor());
-        drv->attach_compute_pool(compute);
-        drv->attach_tool_host(&s.tool_host());
-        return drv;
+        return make_driver(sid, persona);
     });
 
     // R19 热调：API 线程只投递编译快照，网关状态仍归各自 loop（单写者域不破）。

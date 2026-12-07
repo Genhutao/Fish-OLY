@@ -4565,6 +4565,7 @@ session::Host& Server::bootstrap_host() {
                               [shard = identity_.get()] { return shard->snapshot(); },
                               cfg_.tick_period_ms, cfg_.store_root, cfg_.snapshot_root};
         d.shared_session_journal = shared_session_journal_;
+        d.autonomy_factory = autonomy_factory_;
         if (cfg_.durable_message_receipts) {
             d.durable_message_receipts = true;
             d.receipt_ready_dispatch = cfg_.receipt_ready_dispatch;

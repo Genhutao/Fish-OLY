@@ -414,7 +414,7 @@ async def drive_load(proc, address, args):
         raise ProbeError("load accounting mismatch")
     return {
         "mode": "bench", "sessions": 1, "offered_rate_per_s": args.rate,
-        "autonomy": "not_configured" if address.session_store == "shared" else "paused",
+        "autonomy": "paused",
         "receipt_dispatch": address.dispatch, "session_store": address.session_store,
         "timing_enabled": address.timing,
         "server_tick_ms": address.tick_ms, "server_coalesce_ms": address.coalesce_ms,

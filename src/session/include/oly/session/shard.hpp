@@ -128,6 +128,10 @@ public:
         bool receipt_timing = false;
         std::size_t writer_credit_owner = 0;   // Host assigns each shard a distinct slot.
         std::shared_ptr<logdb::JournalDomain> shared_session_journal{};
+        // 共享模式：会话激活后按 Persona 成员装配决策驱动。返回 nullptr = 该成员
+        // 不装配。段模式仍走 Host::attach_autonomy 的显式引导入口。
+        std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
+            autonomy_factory;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -216,6 +220,9 @@ private:
     bool quiesce_impl(const std::function<bool()>& shared_exclusive = {});
     void publish_receipt_bootstrap(domain::SessionId id, std::shared_ptr<logdb::StreamLog> store,
                                    const std::vector<MessageReceipt>& receipts);
+    // Shared mode only: mount the configured driver for every Persona member.
+    // Runs on the owner loop after a runtime becomes resident; idempotent.
+    void attach_autonomy_for_session(domain::SessionId id);
 
     struct Delivery {
         domain::SessionId sid;
@@ -314,6 +321,8 @@ private:
     replica::ReplicaService* replica_ = nullptr;   // 复制服务（空 = 不复制）
     std::function<std::unique_ptr<AutonomyDriver>(domain::PrincipalId)> rebuild_driver_;
     std::function<PreStepHook()> rebuild_pre_step_;
+    std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
+        autonomy_factory_;
     bool durable_message_receipts_ = false;
     ReceiptBootstrapHook receipt_bootstrap_;
     std::function<void(domain::SessionId,CommandId,domain::PrincipalId,ContentId)> receipt_retryable_drop_;
@@ -371,6 +380,10 @@ public:
         bool receipt_ready_dispatch = false;
         bool receipt_timing = false;
         std::shared_ptr<logdb::JournalDomain> shared_session_journal{};
+        // 共享模式：启动发现/在线建流激活后在归属 loop 上装配驱动。工厂由装配方
+        // 注入（生产 = 网关/记忆/工具宿主），空 = 不装配。
+        std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
+            autonomy_factory;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
