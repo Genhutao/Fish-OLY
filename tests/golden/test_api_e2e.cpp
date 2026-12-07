@@ -1999,6 +1999,19 @@ TEST_CASE("共享日志滚段：跨段历史与重启恢复", "[golden][api][sha
                                           "/v1/shared-journal/status", {}, member_auth);
             CHECK(denied.result_int() == 403);
         }
+        {
+            // Shared mode keeps only metadata reads, messages, pause/resume and create.
+            const auto route_status = [&](const http::verb method, const std::string& target,
+                                          const std::string& body = {}) {
+                return http_call(*port, method, target, body, auth).result_int();
+            };
+            CHECK(route_status(http::verb::post, path + "/fork") == 412);
+            CHECK(route_status(http::verb::post, path + ":archive") == 412);
+            CHECK(route_status(http::verb::post, path + "/migrate") == 412);
+            CHECK(route_status(http::verb::get, path + "/lineage") == 412);
+            CHECK(route_status(http::verb::post, path + "/director",
+                               bj::serialize(bj::object{{"op", "inject"}, {"text", "x"}})) == 412);
+        }
         CHECK(std::filesystem::is_regular_file(cfg.store_root / "session.wal.manifest"));
         CHECK(std::filesystem::is_regular_file(cfg.store_root / "session.wal.000001"));
         s.stop();
