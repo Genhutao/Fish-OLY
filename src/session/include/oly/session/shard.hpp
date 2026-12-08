@@ -160,6 +160,10 @@ public:
     // D1：运行期建会话 —— 把装配投递到本分片 loop 执行（调用方线程安全，
     // 不等待完成）。返回 true = 已投递；重复 id 在 loop 内幂等跳过。
     bool schedule_create_session(domain::SessionId id);
+    // 带完成回调的变体（批量建场用）：done 在 owner loop 线程执行。
+    // 共享日志形态的完成点在 finish_shared_create，暂不支持回调。
+    bool schedule_create_session(domain::SessionId id,
+                                 std::function<void(Result<void>)> done);
 
     // 拍（beat_loop 驱动，loop 线程）：入站转投 → 轮式到期 advance+drain → 滞留排空
     void on_beat(uint64_t now_ms);
@@ -446,6 +450,9 @@ public:
     Result<void> activate_shared_journal();
     // D1：按会话 key 路由，把装配投递到归属 loop（异步、幂等）。
     bool schedule_create_session(domain::SessionId id);
+    // 批量建场：完成回调在归属 loop 线程执行；用于把 100k 装配分摊到多 loop。
+    bool schedule_create_session(domain::SessionId id,
+                                 std::function<void(Result<void>)> done);
 
     bool post(domain::SessionId to, Command cmd, bool background = false);
 

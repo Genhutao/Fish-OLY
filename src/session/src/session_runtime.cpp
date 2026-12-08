@@ -51,7 +51,9 @@ std::vector<RelationName> relation_names(const domain::Session& sess,
 }   // namespace
 
 uint64_t SessionRuntime::key(const domain::SessionId id) noexcept {
-    return be64_key(id.bytes().data());   // 唯一实现见 core/id.hpp
+    // 身份域 64 位桶键：完整 16 字节散列。不能用前 8 字节前缀——同毫秒
+    // 批量创建的 ULID 前缀相同，会让不同会话共享轮式/路由键。
+    return domain::id_key(id);
 }
 
 events::EventEnvelope SessionRuntime::genesis_envelope(const domain::Session& session,

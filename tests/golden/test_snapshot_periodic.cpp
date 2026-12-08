@@ -449,6 +449,11 @@ TEST_CASE("Session runtime confirms and replays through a logical stream facade"
     {
         domain::DomainRegistry reg;
         build_world(reg);
+        // 键不再依赖“前 8 字节相同”：让 other 也存在于注册表，才能走到
+        // 流身份校验（否则先报 session:not-found）。
+        auto other_sess = *reg.session(sid);
+        other_sess.id = other;
+        REQUIRE(reg.create_session(std::move(other_sess)).has_value());
         auto store = logdb::SegmentStore::open(dir, ref, 0);
         REQUIRE(store.has_value());
         StreamFacade stream(*store);
@@ -476,6 +481,10 @@ TEST_CASE("Session runtime confirms and replays through a logical stream facade"
     {
         domain::DomainRegistry reg;
         build_world(reg);
+        // 同上一段：other 必须在注册表里，才能走到流身份校验。
+        auto other_sess = *reg.session(sid);
+        other_sess.id = other;
+        REQUIRE(reg.create_session(std::move(other_sess)).has_value());
         auto store = logdb::SegmentStore::open(dir, ref, 0);
         REQUIRE(store.has_value());
         StreamFacade facade(*store);

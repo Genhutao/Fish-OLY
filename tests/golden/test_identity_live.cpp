@@ -94,11 +94,11 @@ TEST_CASE("F3：运行期加成员后既有会话权限可见", "[golden][identi
     nb.id = newbie;
     nb.kind = domain::PrincipalKind::Persona;
     nb.owner = root;
-    v2->principals.emplace(domain::ulid_key(newbie), nb);
-    v2->personas.emplace(domain::ulid_key(newbie),
+    v2->principals.emplace(domain::id_key(newbie), nb);
+    v2->personas.emplace(domain::id_key(newbie),
                          domain::Persona{newbie, root, {}, {domain::CardBody{"新角色", "锚", ""}}});
-    REQUIRE(v2->sessions.contains(domain::ulid_key(sid)));
-    v2->sessions[domain::ulid_key(sid)].members.push_back(
+    REQUIRE(v2->sessions.contains(domain::id_key(sid)));
+    v2->sessions[domain::id_key(sid)].members.push_back(
         domain::Member{newbie, domain::SessionRole::Member, 0});
     live.store(std::move(v2), std::memory_order_release);
     // 会话注册表侧确实仍是旧成员（可证伪前提）

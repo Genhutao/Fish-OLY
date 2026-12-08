@@ -1307,32 +1307,53 @@ bool Host::apply_envelope(const config::Envelope env, std::function<void()> done
 }
 
 bool Shard::schedule_create_session(const domain::SessionId id) {
+    return schedule_create_session(id, {});
+}
+
+bool Shard::schedule_create_session(const domain::SessionId id,
+                                    std::function<void(Result<void>)> done) {
     auto life = std::weak_ptr{callback_life_};
     if (shared_session_journal_) {
-        if (shared_owner_closed()) return false;
+        // 共享建流的完成点在 finish_shared_create；批量建场回调暂不支持。
+        if (done || shared_owner_closed()) return false;
         boost::asio::post(io_, [this, life, id, now = last_beat_ms_] {
             if (life.expired() || shared_owner_closed()) return;
             begin_shared_create(id, now);
         });
         return true;
     }
-    boost::asio::post(io_, [this, life, id, now = last_beat_ms_] {
-        if (life.expired()) return;
-        if (sessions_.contains(SessionRuntime::key(id))) return;   // 幂等
-        const auto r = create_session(id, now);
-        if (!r) {
-            OLY_LOG_WARN(session, "runtime create on demand failed sid={} err={}",
-                         id.str(), r.error().message);
-        }
-    });
+    boost::asio::post(
+        io_, [this, life, id, now = last_beat_ms_, done = std::move(done)]() mutable {
+            if (life.expired()) {
+                if (done) done(unexpected(err("session:stopped", "shard stopped")));
+                return;
+            }
+            if (sessions_.contains(SessionRuntime::key(id))) {   // 幂等
+                if (done) done(Result<void>{});
+                return;
+            }
+            const auto r = create_session(id, now);
+            if (!r) {
+                OLY_LOG_WARN(session, "runtime create on demand failed sid={} err={}",
+                             id.str(), r.error().message);
+                if (done) done(unexpected(r.error()));
+                return;
+            }
+            if (done) done(Result<void>{});
+        });
     return true;
 }
 
 bool Host::schedule_create_session(const domain::SessionId id) {
+    return schedule_create_session(id, {});
+}
+
+bool Host::schedule_create_session(const domain::SessionId id,
+                                   std::function<void(Result<void>)> done) {
     if (shared_session_journal_ && (!shared_journal_active_ || quiesced_.load(std::memory_order_acquire))) {
         return false;
     }
-    return shard_for(id).schedule_create_session(id);
+    return shard_for(id).schedule_create_session(id, std::move(done));
 }
 
 void Shard::begin_shared_create(const domain::SessionId id, const uint64_t now_ms) {

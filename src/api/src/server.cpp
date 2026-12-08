@@ -571,7 +571,7 @@ struct Server::Impl {
     std::atomic<std::shared_ptr<const FanTable>> fan_{std::make_shared<const FanTable>()};
 
     static uint64_t stream_key(const std::array<std::byte, 16>& id) {
-        return domain::ulid_key(domain::SessionId::from_bytes(id));
+        return domain::id_key(domain::SessionId::from_bytes(id));
     }
 
     // 登记（订阅成功）：同连接同流去重，顺手清理已失效弱引用
@@ -767,8 +767,8 @@ struct Server::Impl {
 
     bool allowed(const domain::SessionId sid, const domain::PrincipalId who) const {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
-        const auto it = acl.find(domain::ulid_key(sid));
-        return it != acl.end() && it->second.contains(domain::ulid_key(who));
+        const auto it = acl.find(domain::id_key(sid));
+        return it != acl.end() && it->second.contains(domain::id_key(who));
     }
 
     // 事件外送（会话 loop 线程，05 §3 提交之后）：E2.2 统一可见策略 + 唯一 JSON 形态
@@ -965,7 +965,7 @@ struct Server::Impl {
         {
             const std::scoped_lock lock(cmd_mu_);
             index_legacy_event_locked(e);
-            auto& c = committed_next_[domain::ulid_key(SessionId::from_bytes(e.stream.id))];
+            auto& c = committed_next_[domain::id_key(SessionId::from_bytes(e.stream.id))];
             if (e.seq + 1 > c) c = e.seq + 1;
         }
 
@@ -988,13 +988,13 @@ struct Server::Impl {
             if (e.type == "message.recalled") {
                 codec::Decoder d(e.payload_bin);
                 const auto target = d.u64();
-                if (d.ok()) recalled_by_session_[domain::ulid_key(sid_e)].insert(base + target);
+                if (d.ok()) recalled_by_session_[domain::id_key(sid_e)].insert(base + target);
             } else {
                 codec::Decoder d(e.payload_bin);
                 const auto actor = d.ulid();
                 const auto text = d.text();
                 if (d.ok()) {
-                    auto& tail = msg_tail_[domain::ulid_key(sid_e)];
+                    auto& tail = msg_tail_[domain::id_key(sid_e)];
                     tail.push_back(domain::Msg{base + e.seq, domain::PrincipalId::from_bytes(actor),
                                                std::move(text)});
                     while (tail.size() > kMsgTailCap) tail.pop_front();
@@ -1060,7 +1060,7 @@ struct Server::Impl {
         if (cfg().shared_session_journal) {
             return unexpected(err("api:legacy-replay-disabled", "shared session journal does not open session segments"));
         }
-        const auto key = domain::ulid_key(sid);
+        const auto key = domain::id_key(sid);
         {
             const auto snap = replay_stores_.load(std::memory_order_acquire);   // 无锁读
             const auto it = snap->m.find(key);
@@ -2306,7 +2306,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (parent == nullptr) return err_res(404, "not_found", "parent session gone");
         // "不写未来"按真实提交边界（存储已落盘位点）判，而不是 lineage 节点水位。
         uint64_t committed = parent->head_seq;
-        if (const auto ci = impl.committed_next_.find(domain::ulid_key(*sid));
+        if (const auto ci = impl.committed_next_.find(domain::id_key(*sid));
             ci != impl.committed_next_.end()) {
             committed = ci->second;
         }
@@ -2388,7 +2388,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             if (!pid) return err_res(400, "validation_failed", "bad member principal_id");
             if (snap->principal(*pid) == nullptr && snap->persona(*pid) == nullptr)
                 return err_res(400, "validation_failed", "member principal not found");
-            const auto key = domain::ulid_key(*pid);
+            const auto key = domain::id_key(*pid);
             if (std::find(seen.begin(), seen.end(), key) != seen.end())
                 return err_res(400, "validation_failed", "duplicate member");
             seen.push_back(key);
@@ -2419,7 +2419,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return err_res(429, "rate_limited", "identity shard busy");
         {
             const std::scoped_lock lk(impl.acl_mu);
-            impl.acl[domain::ulid_key(created_id)].insert(domain::ulid_key(*actor));
+            impl.acl[domain::id_key(created_id)].insert(domain::id_key(*actor));
         }
         // 202：与 POST /v1/personas 同语义；runtime 装配由身份分片回调异步完成。
         return json_res(202, bj::object{{"session_id", sess.id.str()},
@@ -3417,7 +3417,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             const auto before = query_num(query, "before_seq", ~0ull);
             const auto limit = query_num(query, "limit", kDefaultMessageLimit);
             bj::array msgs;
-            const auto tail_key = domain::ulid_key(*sid);
+            const auto tail_key = domain::id_key(*sid);
             // R9 修复：首次读把日志中的历史消息并入尾窗。不能清空 tail——
             // 长会话事件数超过 kReplayLimit 时 replay 覆盖不到近期消息，
             // 清空会丢掉进程启动后的增量；按 seq 合并去重才安全。
@@ -3483,7 +3483,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     nd.has_value() && nd->origin.parent != *sid) {
                     for (const auto& sg : lin->replay_chain(*sid)) {
                         if (sg.session == *sid) continue;   // 自有段已由 replay_tail 覆盖
-                        const auto pit = impl.msg_tail_.find(domain::ulid_key(sg.session));
+                        const auto pit = impl.msg_tail_.find(domain::id_key(sg.session));
                         if (pit == impl.msg_tail_.end()) continue;
                         const uint64_t base = sg.from_seq - 1;
                         // 先快照：msg_tail_ 由 api io0 写、本请求可能在别的 io 线程，
@@ -3495,7 +3495,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                             merged.emplace_back(domain::Msg{base + pm.seq, pm.actor, pm.text});
                         }
                         const auto rit = impl.recalled_by_session_.find(
-                            domain::ulid_key(sg.session));
+                            domain::id_key(sg.session));
                         if (rit != impl.recalled_by_session_.end()) {
                             const std::vector<uint64_t> parent_recalled(
                                 rit->second.begin(), rit->second.end());
@@ -3587,7 +3587,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 if (const auto proof = impl.strict_read_view(*sid)) committed = proof->next;
             } else {
                 const std::scoped_lock lock(impl.cmd_mu_);
-                if (const auto it = impl.committed_next_.find(domain::ulid_key(*sid));
+                if (const auto it = impl.committed_next_.find(domain::id_key(*sid));
                     it != impl.committed_next_.end()) committed = it->second;
             }
             bj::object out{{"session_id", sid->str()},
@@ -4888,7 +4888,7 @@ session::Host& Server::bootstrap_host() {
 
 void Server::allow(const domain::SessionId sid, const domain::PrincipalId who) {
     const std::scoped_lock lk(impl_->acl_mu);
-    impl_->acl[domain::ulid_key(sid)].insert(domain::ulid_key(who));
+    impl_->acl[domain::id_key(sid)].insert(domain::id_key(who));
 }
 
 bool Server::persist_identity_event(std::vector<std::byte> payload) {

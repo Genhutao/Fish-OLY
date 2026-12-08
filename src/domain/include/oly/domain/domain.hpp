@@ -219,11 +219,27 @@ struct IdentitySnapshot {
     const SessionAccess* session(SessionId id) const noexcept;
 };
 
-// ULID 前 8 字节键（注册表/快照/会话键共用约定；PrincipalId/SessionId 通用）。
+// ULID 前 8 字节键（配额/在场/快照派生状态沿用；PrincipalId/SessionId 通用）。
 // 唯一实现在 core/id.hpp：be64_key（大端，保字节序）——别名仅为既有调用点兼容。
+// 注意：同毫秒的 ULID 前 6 字节是时间戳、第 7–8 字节只是 80-bit 随机段的高位，
+// 大量同毫秒创建时这个前缀键会碰撞（批量建场的真实故障）。因此身份主表、
+// 路由/轮式、ACL、API 派生缓存改用下面的 id_key；这里的 ulid_key 只为
+// 已持久化的配额/快照派生键保持稳定。
 template <typename Tag>
 inline uint64_t ulid_key(const UlidId<Tag>& id) noexcept {
     return be64_key(id.bytes().data());
+}
+
+// 身份域 64 位桶键：对完整 16 字节做 FNV-1a。同毫秒 ULID 的低位随机段不同，
+// 因此批量创建不会因前缀相同而互撞；只用于内存索引，不写入持久格式。
+template <typename Tag>
+inline uint64_t id_key(const UlidId<Tag>& id) noexcept {
+    uint64_t h = 1469598103934665603ull;
+    for (const auto b : id.bytes()) {
+        h ^= static_cast<uint64_t>(std::to_integer<uint8_t>(b));
+        h *= 1099511628211ull;
+    }
+    return h;
 }
 
 // 所有权链（02 §6 ①）：actor ∈ target 的创建链（含 target 自身）→ 全权

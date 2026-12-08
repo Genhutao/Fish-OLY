@@ -60,6 +60,7 @@ struct Options {
     std::size_t tick_ms = 1000;
     std::size_t max_resident = 1024;   // per shard; segment mode requires finite
     std::size_t max_rss_mb = 6144;     // hard job-object cap; never thrash the host
+    std::size_t rate = 0;              // offered requests/sec; 0 = unthrottled
     bool snapshots = true;
     std::string out = "bench/results/scale.json";
 };
@@ -111,6 +112,8 @@ bool parse_args(const int argc, char** argv, Options& o) {
             if (!number(o.max_resident)) return false;
         } else if (key == "--max-rss-mb") {
             if (!number(o.max_rss_mb)) return false;
+        } else if (key == "--rate") {
+            if (!number(o.rate)) return false;
         } else if (key == "--out") {
             o.out = val;
         } else if (key == "--no-snapshot") {
@@ -127,11 +130,11 @@ bool parse_args(const int argc, char** argv, Options& o) {
         !in(o.nodes, 1, 16) || !in(o.clients, 1, 256) ||
         !in(o.requests, 1, 10'000'000) || !in(o.idle_ms, 0, 600'000) ||
         !in(o.tick_ms, 1, 60'000) || !in(o.max_resident, 1, 1'000'000) ||
-        !in(o.max_rss_mb, 256, 65'536)) {
+        !in(o.max_rss_mb, 256, 65'536) || !in(o.rate, 0, 1'000'000)) {
         std::fprintf(stderr,
                      "scale out of range: sessions<=1e6 shards<=64 nodes<=16 clients<=256 "
                      "requests<=1e7 tick<=60s max_resident in [1,1e6] "
-                     "max_rss_mb in [256,65536]\n");
+                     "max_rss_mb in [256,65536] rate in [0,1e6]\n");
         return false;
     }
     return true;
@@ -334,7 +337,9 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         // 身份表在 publish/start 后冻结：所有会话必须先建完再开监听。
         nodes.push_back(Node{std::move(*srv), 0, {}});
     }
-    // 会话创建与节点装配分离：所有节点先建会话，避免建场耗时被首个节点单独承担。
+    // 身份表在 publish/start 后冻结：先建完全部注册项，再启动，最后把 runtime
+    // 装配分摊到各分片 loop 并行执行。顺序 host.create_session 在 100k 建场时
+    // 单线程跑满 5 分钟；并行装配把 I/O 摊到 4 个 loop。
     const auto build_t0 = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < o.sessions; ++i) {
         auto& node = nodes[i % nodes.size()];
@@ -352,19 +357,6 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
                          cr.error().code.c_str(), cr.error().message.c_str());
             return {};
         }
-        const auto created = s.bootstrap_host().create_session(sid, 0);
-        if (!created.has_value()) {
-            std::fprintf(stderr, "host create_session failed at %zu: %s / %s\n", i,
-                         created.error().code.c_str(), created.error().message.c_str());
-            return {};
-        }
-        if (i == 0 || (i + 1) % 10000 == 0 || i + 1 == o.sessions) {
-            const auto ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - build_t0)
-                                .count();
-            std::fprintf(stderr, "scale progress sessions=%zu/%zu handles=%zu elapsed_ms=%.0f\n",
-                         i + 1, o.sessions, process_handles(), ms);
-        }
         s.allow(sid, root);
         node.sessions.push_back(sid);
     }
@@ -380,6 +372,53 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         trace_stage("after-start");
         node.port = *started;
     }
+
+    struct BuildProgress {
+        std::atomic<std::size_t> created{0};
+        std::atomic<std::size_t> errors{0};
+    };
+    auto progress = std::make_shared<BuildProgress>();
+    for (auto& node : nodes) {
+        auto& host = node.server->bootstrap_host();
+        for (const auto sid : node.sessions) {
+            const bool posted = host.schedule_create_session(
+                sid, [progress](Result<void> r) {
+                    if (!r) progress->errors.fetch_add(1, std::memory_order_relaxed);
+                    progress->created.fetch_add(1, std::memory_order_relaxed);
+                });
+            if (!posted) {
+                progress->errors.fetch_add(1, std::memory_order_relaxed);
+                progress->created.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    const auto create_t0 = std::chrono::steady_clock::now();
+    std::size_t last_report = 0;
+    while (progress->created.load(std::memory_order_relaxed) < o.sessions) {
+        if (progress->errors.load(std::memory_order_relaxed) != 0) {
+            std::fprintf(stderr, "scale build failed errors=%zu created=%zu/%zu\n",
+                         progress->errors.load(std::memory_order_relaxed),
+                         progress->created.load(std::memory_order_relaxed), o.sessions);
+            return {};
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - create_t0;
+        if (elapsed > std::chrono::minutes(15)) {
+            std::fprintf(stderr, "scale build timeout created=%zu/%zu\n",
+                         progress->created.load(std::memory_order_relaxed), o.sessions);
+            return {};
+        }
+        const auto created = progress->created.load(std::memory_order_relaxed);
+        if (created - last_report >= 10000 || created == o.sessions) {
+            const auto ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - build_t0)
+                                .count();
+            std::fprintf(stderr, "scale progress sessions=%zu/%zu handles=%zu elapsed_ms=%.0f\n",
+                         created, o.sessions, process_handles(), ms);
+            last_report = created;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (progress->errors.load(std::memory_order_relaxed) != 0) return {};
     return nodes;
 }
 
@@ -410,9 +449,9 @@ int main(const int argc, char** argv) {
     auto peak = start_peak_sampler();
     std::fprintf(stderr,
                  "scale args sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
-                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu\n",
+                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu\n",
                  o.sessions, o.shards, o.nodes, o.clients, o.requests, o.tick_ms, o.idle_ms,
-                 o.max_resident, o.max_rss_mb);
+                 o.max_resident, o.max_rss_mb, o.rate);
     const auto root = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto dir = fs::temp_directory_path() /
                      ("oly-scale-" + UlidFactory{}.next().str());
@@ -435,19 +474,32 @@ int main(const int argc, char** argv) {
     }
 
     std::vector<std::vector<double>> per_thread(o.clients);
+    std::vector<std::vector<double>> accepted_per_thread(o.clients);
     std::atomic<std::size_t> next{0};
     std::atomic<std::size_t> accepted{0};
     std::atomic<std::size_t> errors{0};
+    std::atomic<std::size_t> status_429{0};
+    std::atomic<std::size_t> status_503{0};
+    std::atomic<std::size_t> status_other{0};
+    std::atomic<std::size_t> conn_errors{0};
     const auto t_load0 = std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
     workers.reserve(o.clients);
     for (std::size_t t = 0; t < o.clients; ++t) {
         workers.emplace_back([&, t] {
             per_thread[t].reserve(o.requests / o.clients + 2);
+            accepted_per_thread[t].reserve(o.requests / o.clients + 2);
             std::unordered_map<uint16_t, std::unique_ptr<ClientConn>> conns;
             for (;;) {
                 const auto i = next.fetch_add(1);
                 if (i >= o.requests) break;
+                // 限速：按全局请求序号排到时间轴。不限速时由 16 个客户端
+                // 尽可能打满，测的是过载拒绝边界；限速时测可持续吞吐。
+                if (o.rate != 0) {
+                    const auto offset = std::chrono::microseconds(
+                        static_cast<std::int64_t>((i * 1'000'000ull) / o.rate));
+                    std::this_thread::sleep_until(t_load0 + offset);
+                }
                 const auto& node = nodes[i % nodes.size()];
                 const auto sid = node.sessions[(i / nodes.size()) % node.sessions.size()];
                 const std::string body = R"({"text":"压测消息 )" + std::to_string(i) + R"("})";
@@ -471,12 +523,17 @@ int main(const int argc, char** argv) {
                     }
                 }
                 const auto b = std::chrono::steady_clock::now();
-                per_thread[t].push_back(
-                    std::chrono::duration<double, std::micro>(b - a).count());
+                const auto lat_us = std::chrono::duration<double, std::micro>(b - a).count();
+                per_thread[t].push_back(lat_us);
                 if (res.status == 202) {
                     ++accepted;
+                    accepted_per_thread[t].push_back(lat_us);
                 } else {
                     ++errors;
+                    if (res.status == 429) ++status_429;
+                    else if (res.status == 503) ++status_503;
+                    else if (res.status == 0) ++conn_errors;
+                    else ++status_other;
                 }
             }
         });
@@ -493,6 +550,20 @@ int main(const int argc, char** argv) {
         if (us.empty()) return 0.0;
         const auto idx = static_cast<std::size_t>(p * static_cast<double>(us.size() - 1) + 0.5);
         return us[std::min(idx, us.size() - 1)];
+    };
+    // 过载/背压场景下，全部响应的分位会被立即拒绝的 429/503 拉低；
+    // 另报“已受理”分位，避免把拒绝延迟误当成服务延迟。
+    std::vector<double> accepted_us;
+    accepted_us.reserve(accepted.load());
+    for (const auto& part : accepted_per_thread) {
+        accepted_us.insert(accepted_us.end(), part.begin(), part.end());
+    }
+    std::sort(accepted_us.begin(), accepted_us.end());
+    const auto pct_acc = [&](const double p) {
+        if (accepted_us.empty()) return 0.0;
+        const auto idx = static_cast<std::size_t>(
+            p * static_cast<double>(accepted_us.size() - 1) + 0.5);
+        return accepted_us[std::min(idx, accepted_us.size() - 1)];
     };
 
     // 抽样核对：每节点前 8 个会话应能看到至少一条压测消息（落盘/投影链没断）。
@@ -532,6 +603,15 @@ int main(const int argc, char** argv) {
                    {"ops_per_s", load_us > 0.0 ? static_cast<double>(o.requests) * 1e6 / load_us : 0.0},
                    {"accepted_202", accepted.load()},
                    {"errors", errors.load()},
+                   {"status_429", status_429.load()},
+                   {"status_503", status_503.load()},
+                   {"status_other", status_other.load()},
+                   {"conn_errors", conn_errors.load()},
+                   {"rate", o.rate},
+                   {"accepted_p50_us", pct_acc(0.5)},
+                   {"accepted_p95_us", pct_acc(0.95)},
+                   {"accepted_p99_us", pct_acc(0.99)},
+                   {"accepted_max_us", accepted_us.empty() ? 0.0 : accepted_us.back()},
                    {"verified", verified},
                    {"sampled", sampled},
                    {"max_resident", o.max_resident},
@@ -539,14 +619,18 @@ int main(const int argc, char** argv) {
                    {"peak_ws_mb", peak->ws_mb.load(std::memory_order_relaxed)}};
     append_result(o.out, run);
 
-    std::printf("sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
+    std::printf("sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu rate=%zu "
                 "setup_ms=%.1f p50_us=%.1f p95_us=%.1f p99_us=%.1f max_us=%.1f "
-                "ops_per_s=%.1f accepted=%zu errors=%zu verified=%zu/%zu "
-                "peak_handles=%zu peak_ws_mb=%zu\n",
-                o.sessions, o.shards, o.nodes, o.clients, o.requests, setup_ms,
+                "acc_p50_us=%.1f acc_p95_us=%.1f acc_p99_us=%.1f acc_max_us=%.1f "
+                "ops_per_s=%.1f accepted=%zu errors=%zu (429=%zu 503=%zu other=%zu conn=%zu) "
+                "verified=%zu/%zu peak_handles=%zu peak_ws_mb=%zu\n",
+                o.sessions, o.shards, o.nodes, o.clients, o.requests, o.rate, setup_ms,
                 pct(0.5), pct(0.95), pct(0.99), us.empty() ? 0.0 : us.back(),
+                pct_acc(0.5), pct_acc(0.95), pct_acc(0.99),
+                accepted_us.empty() ? 0.0 : accepted_us.back(),
                 run.at("ops_per_s").as_double(), accepted.load(), errors.load(),
-                verified, sampled,
+                status_429.load(), status_503.load(), status_other.load(),
+                conn_errors.load(), verified, sampled,
                 static_cast<std::size_t>(run.at("peak_handles").as_uint64()),
                 static_cast<std::size_t>(run.at("peak_ws_mb").as_uint64()));
 

@@ -67,19 +67,20 @@ TEST_CASE("64 位键：ContentId::key 取 le64_key 约定", "[core][key]") {
     REQUIRE(oly::ContentId{}.key() == 0);
 }
 
-TEST_CASE("64 位键：domain::ulid_key 与 SessionRuntime::key 收敛到同一实现", "[core][key]") {
+TEST_CASE("64 位键：身份散列键与配额/快照前缀键分离", "[core][key]") {
     const auto b = sample_bytes();
     const auto sid = oly::SessionId::from_bytes(b);
     const auto pid = oly::PrincipalId::from_bytes(b);
 
-    // 三处曾各自手写，现全部转发 be64_key —— 必须逐位相等
+    // 配额/在场/快照派生状态沿用前 8 字节大端键（持久兼容）。
     REQUIRE(oly::domain::ulid_key(sid) == kBe);
     REQUIRE(oly::domain::ulid_key(pid) == kBe);
-    REQUIRE(oly::session::SessionRuntime::key(sid) == kBe);
 
-    // 交叉：两个“会话键”入口同值（误用任一个都不改变分片/表位）
-    REQUIRE(oly::session::SessionRuntime::key(sid) == oly::domain::ulid_key(sid));
-    // 且与散列键不同字节序（防止有人把两套约定误当同一套）
+    // 身份主表、路由/轮式、ACL、API 缓存用完整 16 字节散列：
+    // 同毫秒 ULID 的前缀相同，前缀键会让批量创建互撞。
+    REQUIRE(oly::session::SessionRuntime::key(sid) == oly::domain::id_key(sid));
+    REQUIRE(oly::session::SessionRuntime::key(sid) != oly::domain::ulid_key(sid));
+    // 且与前缀散列键不同字节序（防止有人把两套约定误当同一套）
     REQUIRE(oly::domain::ulid_key(sid) != sid.key());
 }
 

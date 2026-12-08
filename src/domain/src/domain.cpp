@@ -31,9 +31,9 @@ const Member* Session::member(const PrincipalId p) const noexcept {
     return it == members.end() ? nullptr : &*it;
 }
 
-uint64_t DomainRegistry::key(const PrincipalId& id) noexcept { return ulid_key(id); }
+uint64_t DomainRegistry::key(const PrincipalId& id) noexcept { return id_key(id); }
 
-uint64_t DomainRegistry::key(const SessionId& id) noexcept { return ulid_key(id); }
+uint64_t DomainRegistry::key(const SessionId& id) noexcept { return id_key(id); }
 
 Result<void> DomainRegistry::frozen_error() {
     return unexpected(err("domain:frozen", "identity table is frozen after bootstrap"));
@@ -214,17 +214,17 @@ Presence Session::presence_of(const PrincipalId p) const noexcept {
 Presence& Session::presence_slot(const PrincipalId p) { return presence[ulid_key(p)]; }
 
 const SessionAccess* IdentitySnapshot::session(const SessionId id) const noexcept {
-    const auto it = sessions.find(ulid_key(id));
+    const auto it = sessions.find(id_key(id));
     return it == sessions.end() ? nullptr : &it->second;
 }
 
 const Principal* IdentitySnapshot::principal(const PrincipalId id) const noexcept {
-    const auto it = principals.find(ulid_key(id));
+    const auto it = principals.find(id_key(id));
     return it == principals.end() ? nullptr : &it->second;
 }
 
 const Persona* IdentitySnapshot::persona(const PrincipalId id) const noexcept {
-    const auto it = personas.find(ulid_key(id));
+    const auto it = personas.find(id_key(id));
     return it == personas.end() ? nullptr : &it->second;
 }
 
