@@ -21,6 +21,7 @@
 #include <functional>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace oly::identity {
 
@@ -129,9 +130,12 @@ private:
     boost::asio::awaitable<void> run();
 
     Result<void> apply(const Mutation& m);
-    // D1：apply 成功后统一收口——计数 + 发布快照 + 会话建立回调（按此顺序）。
-    void after_apply(const Mutation& m);
-    void publish();
+    // D1：一批 apply 成功后统一收口——计数 + 一次发布 + 一次持久检查点 +
+    // 会话建立回调。逐条发布/逐条写全量检查点会把批量建场放大成 O(N²)：
+    // 100k 次创建 × 每次全表编码，既拖垮 CPU 也让身份流体积平方增长。
+    void after_apply_batch(const std::vector<Mutation>& batch);
+    // 版本号按已 apply 的 mutation 数推进；整批只复制/发布一次快照。
+    void publish(uint64_t delta = 1);
 
     boost::asio::io_context& io_;
     Channel inbox_;

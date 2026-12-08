@@ -53,8 +53,10 @@ bool Shard::post(Mutation m) {
 }
 
 void Shard::drain_once() {
-    Mutation m;
+    std::vector<Mutation> batch;
+    batch.reserve(64);
     for (;;) {
+        Mutation m;
         bool got = false;
         {
             std::lock_guard lk(ch_mu_);
@@ -64,15 +66,14 @@ void Shard::drain_once() {
             });
         }
         if (!got) break;
-        if (apply(m).has_value()) {
-            after_apply(m);
-        }
+        if (apply(m).has_value()) batch.push_back(std::move(m));
     }
+    if (!batch.empty()) after_apply_batch(batch);
 }
 
 boost::asio::awaitable<void> Shard::run() {
     for (;;) {
-        Mutation m;
+        Mutation first;
         // 只在**登记接收者**时持锁，await 之前释放（跨 co_await 持锁 = 自杀）。
         {
             boost::system::error_code ec;
@@ -82,16 +83,16 @@ boost::asio::awaitable<void> Shard::run() {
                     boost::asio::redirect_error(boost::asio::use_awaitable, ec));
             }();
             try {
-                m = co_await std::move(op);
+                first = co_await std::move(op);
             } catch (const boost::system::system_error&) {
                 co_return;   // 通道关闭 / io 停止
             }
             if (ec) co_return;
         }
-        // 唤醒即批（01 §5）：收一件后非阻塞清空余量
-        if (apply(m).has_value()) {
-            after_apply(m);
-        }
+        // 唤醒即批（01 §5）：收一件后非阻塞清空余量，整批只发布/持久一次。
+        std::vector<Mutation> batch;
+        batch.reserve(64);
+        if (apply(first).has_value()) batch.push_back(std::move(first));
         for (;;) {
             Mutation next;
             bool got = false;
@@ -103,37 +104,43 @@ boost::asio::awaitable<void> Shard::run() {
                 });
             }
             if (!got) break;
-            if (apply(next).has_value()) {
-                after_apply(next);
-            }
+            if (apply(next).has_value()) batch.push_back(std::move(next));
         }
+        if (!batch.empty()) after_apply_batch(batch);
     }
 }
 
-void Shard::after_apply(const Mutation& m) {
-    applied_.fetch_add(1, std::memory_order_relaxed);
-    publish();
+void Shard::after_apply_batch(const std::vector<Mutation>& batch) {
+    applied_.fetch_add(batch.size(), std::memory_order_relaxed);
+    publish(batch.size());   // 版本按 mutation 数推进，快照只复制一次
     // Identity checkpoint must be accepted before any session that references it is
     // exposed. A failed submission keeps the session off the runtime until a later
-    // identity apply can persist the newer state.
+    // identity apply can persist the newer state. One checkpoint covers the whole
+    // batch, so the write volume is bounded by batches, not by individual mutations.
     const bool durable_identity = !identity_applied_ || identity_applied_();
+    if (!durable_identity) return;
+
     // D1：先发布再回调——会话 runtime 装配读身份快照时，新会话权限已可见。
-    // 只在会话建立成功路径触发；身份分片 loop 内调用，不阻塞 API 线程。
-    if (const auto* c = std::get_if<CreateSessionCmd>(&m); c != nullptr && durable_identity) {
-        if (session_applied_) session_applied_(c->session);
-        // D2：新建会话默认登记为谱系根（canon 用自身 id 占位——M0 世界观是文本，
-        // P26 指针模型落地后由 canon 指针替换）。fork 节点由 ForkSessionCmd 登记。
-        if (const auto lin = lineage_.load(std::memory_order_acquire);
-            lin != nullptr && lin->node(c->session.id) == std::nullopt) {
-            auto next = std::make_shared<lineage::Lineage>(*lin);
-            if (next->register_root(c->session.id, c->session.id).has_value())
-                lineage_.store(std::move(next), std::memory_order_release);
+    // 谱系同样按批做一次 COW：逐条复制整棵谱系是另一条 O(N²)。
+    auto lineage = lineage_.load(std::memory_order_acquire);
+    std::shared_ptr<lineage::Lineage> next_lineage;
+    for (const auto& m : batch) {
+        if (const auto* c = std::get_if<CreateSessionCmd>(&m); c != nullptr) {
+            if (session_applied_) session_applied_(c->session);
+            // D2：新建会话默认登记为谱系根（canon 用自身 id 占位——M0 世界观是文本，
+            // P26 指针模型落地后由 canon 指针替换）。fork 节点由 ForkSessionCmd 登记。
+            if (lineage != nullptr && lineage->node(c->session.id) == std::nullopt) {
+                if (!next_lineage) next_lineage = std::make_shared<lineage::Lineage>(*lineage);
+                if (next_lineage->register_root(c->session.id, c->session.id).has_value()) {
+                    lineage = next_lineage;   // 同批后续创建看到前一条的登记
+                }
+            }
+        } else if (const auto* f = std::get_if<ForkSessionCmd>(&m); f != nullptr) {
+            // fork 已经在 apply 内登记谱系；这里只装配新会话 runtime。
+            if (session_applied_) session_applied_(f->session);
         }
-    } else if (const auto* f = std::get_if<ForkSessionCmd>(&m);
-               f != nullptr && durable_identity) {
-        // fork 已经在 apply 内登记谱系；这里只装配新会话 runtime。
-        if (session_applied_) session_applied_(f->session);
     }
+    if (next_lineage) lineage_.store(std::move(next_lineage), std::memory_order_release);
 }
 
 Result<void> Shard::apply(const Mutation& m) {
@@ -191,8 +198,8 @@ Result<void> Shard::apply(const Mutation& m) {
     return r;
 }
 
-void Shard::publish() {
-    const auto v = version_.load(std::memory_order_relaxed) + 1;
+void Shard::publish(const uint64_t delta) {
+    const auto v = version_.load(std::memory_order_relaxed) + delta;
     auto snap = std::make_shared<const domain::IdentitySnapshot>(registry().identity_snapshot(v));
     OLY_LOG_DEBUG(identity, "identity publish ver={} principals={} personas={}", v,
                   snap->principals.size(), snap->personas.size());

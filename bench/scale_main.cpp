@@ -31,6 +31,14 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
@@ -47,38 +55,85 @@ struct Options {
     std::size_t nodes = 1;
     std::size_t clients = 4;
     std::size_t requests = 4000;
+    std::size_t idle_ms = 0;   // diagnostic: hold the built field before load
+    std::size_t tick_ms = 1000;
+    std::size_t max_resident = 1024;   // per shard; segment mode requires finite
+    std::size_t max_rss_mb = 6144;     // hard job-object cap; never thrash the host
+    bool snapshots = true;
     std::string out = "bench/results/scale.json";
 };
 
-std::size_t number_arg(const std::string& s, const std::size_t fallback) {
-    if (s.rfind("--sessions=", 0) == 0) return std::stoull(s.substr(11));
-    if (s.rfind("--shards=", 0) == 0) return std::stoull(s.substr(9));
-    if (s.rfind("--nodes=", 0) == 0) return std::stoull(s.substr(8));
-    if (s.rfind("--clients=", 0) == 0) return std::stoull(s.substr(10));
-    if (s.rfind("--requests=", 0) == 0) return std::stoull(s.substr(11));
-    return fallback;
+// 参数是"测试契约"，不是任意数字：每个维度都有上界。历史事故里
+// shards 被当成会话数传成 1e6，Server 会为每个 loop 建一个 Shard/定时器，
+// 几十秒内就能耗尽整机句柄。这里先拒绝，再交给库层硬上限兜底。
+bool parse_size(const std::string& text, std::size_t& out) {
+    if (text.empty()) return false;
+    try {
+        std::size_t used = 0;
+        const auto v = std::stoull(text, &used);
+        if (used != text.size()) return false;
+        out = static_cast<std::size_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
-Options parse_args(const int argc, char** argv) {
-    Options o;
+bool parse_args(const int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
-        if (a.rfind("--out=", 0) == 0) {
-            o.out = a.substr(6);
+        const auto eq = a.find('=');
+        const std::string key = eq == std::string::npos ? a : a.substr(0, eq);
+        const std::string val = eq == std::string::npos ? std::string{} : a.substr(eq + 1);
+        auto number = [&](std::size_t& dst) {
+            if (!parse_size(val, dst)) {
+                std::fprintf(stderr, "scale invalid value: %s\n", a.c_str());
+                return false;
+            }
+            return true;
+        };
+        if (key == "--sessions") {
+            if (!number(o.sessions)) return false;
+        } else if (key == "--shards") {
+            if (!number(o.shards)) return false;
+        } else if (key == "--nodes") {
+            if (!number(o.nodes)) return false;
+        } else if (key == "--clients") {
+            if (!number(o.clients)) return false;
+        } else if (key == "--requests") {
+            if (!number(o.requests)) return false;
+        } else if (key == "--idle-ms") {
+            if (!number(o.idle_ms)) return false;
+        } else if (key == "--tick-ms") {
+            if (!number(o.tick_ms)) return false;
+        } else if (key == "--max-resident") {
+            if (!number(o.max_resident)) return false;
+        } else if (key == "--max-rss-mb") {
+            if (!number(o.max_rss_mb)) return false;
+        } else if (key == "--out") {
+            o.out = val;
+        } else if (key == "--no-snapshot") {
+            o.snapshots = false;
         } else {
-            o.sessions = number_arg(a, o.sessions);
-            o.shards = number_arg(a, o.shards);
-            o.nodes = number_arg(a, o.nodes);
-            o.clients = number_arg(a, o.clients);
-            o.requests = number_arg(a, o.requests);
+            std::fprintf(stderr, "scale unknown arg: %s\n", a.c_str());
+            return false;
         }
     }
-    o.sessions = std::max<std::size_t>(1, o.sessions);
-    o.shards = std::max<std::size_t>(1, o.shards);
-    o.nodes = std::max<std::size_t>(1, o.nodes);
-    o.clients = std::max<std::size_t>(1, o.clients);
-    o.requests = std::max<std::size_t>(1, o.requests);
-    return o;
+    const auto in = [](const std::size_t v, const std::size_t lo, const std::size_t hi) {
+        return v >= lo && v <= hi;
+    };
+    if (!in(o.sessions, 1, 1'000'000) || !in(o.shards, 1, 64) ||
+        !in(o.nodes, 1, 16) || !in(o.clients, 1, 256) ||
+        !in(o.requests, 1, 10'000'000) || !in(o.idle_ms, 0, 600'000) ||
+        !in(o.tick_ms, 1, 60'000) || !in(o.max_resident, 1, 1'000'000) ||
+        !in(o.max_rss_mb, 256, 65'536)) {
+        std::fprintf(stderr,
+                     "scale out of range: sessions<=1e6 shards<=64 nodes<=16 clients<=256 "
+                     "requests<=1e7 tick<=60s max_resident in [1,1e6] "
+                     "max_rss_mb in [256,65536]\n");
+        return false;
+    }
+    return true;
 }
 
 struct Reply {
@@ -116,6 +171,88 @@ struct Node {
     std::vector<domain::SessionId> sessions;
 };
 
+std::size_t process_handles() {
+#ifdef _WIN32
+    DWORD count = 0;
+    return ::GetProcessHandleCount(::GetCurrentProcess(), &count) ? count : 0;
+#else
+    return 0;
+#endif
+}
+
+void trace_stage(const char* stage) {
+    std::fprintf(stderr, "scale stage=%s handles=%zu\n", stage, process_handles());
+}
+
+// 硬内存上限：进程一旦越过上限就被 Job 终止，而不是把整机拖进交换/提交耗尽。
+// 这是压测工具的自保纪律——"测崩宿主"不是有效结果。
+void cap_process_memory(const std::size_t mb) {
+#ifdef _WIN32
+    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) {
+        std::fprintf(stderr, "scale job create failed: %lu\n", ::GetLastError());
+        return;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    info.ProcessMemoryLimit = static_cast<SIZE_T>(mb) * 1024ull * 1024ull;
+    if (!::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        std::fprintf(stderr, "scale job limit failed: %lu\n", ::GetLastError());
+        ::CloseHandle(job);
+        return;
+    }
+    if (!::AssignProcessToJobObject(job, ::GetCurrentProcess())) {
+        std::fprintf(stderr, "scale job assign failed (already in a job?): %lu\n",
+                     ::GetLastError());
+        ::CloseHandle(job);
+        return;
+    }
+    std::fprintf(stderr, "scale job memory_limit_mb=%zu\n", mb);
+    // 故意不关闭 job 句柄：最后一个句柄关闭会撤销限额，进程生命周期内必须保持。
+#else
+    (void)mb;
+#endif
+}
+
+struct PeakStats {
+    std::atomic<std::size_t> handles{0};
+    std::atomic<std::size_t> ws_mb{0};
+    std::atomic<bool> stop{false};
+};
+
+std::shared_ptr<PeakStats> start_peak_sampler() {
+    auto stats = std::make_shared<PeakStats>();
+    std::thread([stats] {
+        while (!stats->stop.load(std::memory_order_relaxed)) {
+            const auto h = process_handles();
+            auto prev = stats->handles.load(std::memory_order_relaxed);
+            while (h > prev &&
+                   !stats->handles.compare_exchange_weak(prev, h, std::memory_order_relaxed)) {
+            }
+#ifdef _WIN32
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            using GetProcMem = BOOL(WINAPI*)(HANDLE, PROCESS_MEMORY_COUNTERS_EX*, DWORD);
+            static const auto get_proc_mem = []() -> GetProcMem {
+                return reinterpret_cast<GetProcMem>(
+                    ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"),
+                                     "K32GetProcessMemoryInfo"));
+            }();
+            if (get_proc_mem != nullptr &&
+                get_proc_mem(::GetCurrentProcess(), &pmc, sizeof(pmc))) {
+                const auto mb = static_cast<std::size_t>(pmc.WorkingSetSize / (1024ull * 1024ull));
+                auto prev_mb = stats->ws_mb.load(std::memory_order_relaxed);
+                while (mb > prev_mb &&
+                       !stats->ws_mb.compare_exchange_weak(prev_mb, mb,
+                                                           std::memory_order_relaxed)) {
+                }
+            }
+#endif
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }).detach();
+    return stats;
+}
+
 std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, const fs::path& root_dir) {
     std::vector<Node> nodes;
     nodes.reserve(o.nodes);
@@ -127,14 +264,18 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         cfg.snapshot_root = root_dir / ("node" + std::to_string(n)) / "snap";
         cfg.session_loops = o.shards;
         cfg.api_io_threads = 4;
-        cfg.tick_period_ms = 50;
-        cfg.writer_capacity = std::max<std::size_t>(128, o.requests / 8);
+        cfg.tick_period_ms = static_cast<uint32_t>(o.tick_ms);
+        cfg.snapshot_period_ms = o.snapshots ? 30000 : 0;
+        cfg.max_resident_sessions = o.max_resident;
+        // 写额度是内存/背压参数，不能随请求数线性放大。
+        cfg.writer_capacity = std::min<std::size_t>(4096, std::max<std::size_t>(128, o.requests / 8));
         cfg.platform_owner = root;
         auto srv = api::Server::create(cfg);
         if (!srv) {
             std::fprintf(stderr, "server create failed: %s\n", srv.error().message.c_str());
             return {};
         }
+        trace_stage("server-create");
         auto& s = **srv;
         domain::Principal owner;
         owner.id = owner.owner = root;
@@ -170,21 +311,26 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
                          cr.error().code.c_str(), cr.error().message.c_str());
             return {};
         }
-        if (!s.bootstrap_host().create_session(sid, 0).has_value()) {
-            std::fprintf(stderr, "host create_session failed at %zu\n", i);
+        const auto created = s.bootstrap_host().create_session(sid, 0);
+        if (!created.has_value()) {
+            std::fprintf(stderr, "host create_session failed at %zu: %s / %s\n", i,
+                         created.error().code.c_str(), created.error().message.c_str());
             return {};
         }
+        trace_stage("session-create");
         s.allow(sid, root);
         node.sessions.push_back(sid);
     }
     for (auto& node : nodes) {
         node.server->identity_shard().publish_now();
         node.server->auth().register_token("tok-root", root);
+        trace_stage("before-start");
         const auto started = node.server->start();
         if (!started) {
             std::fprintf(stderr, "server start failed: %s\n", started.error().message.c_str());
             return {};
         }
+        trace_stage("after-start");
         node.port = *started;
     }
     return nodes;
@@ -211,7 +357,15 @@ void append_result(const std::string& out, const bj::object& run) {
 int main(const int argc, char** argv) {
     // 压测只收结构化结果；引擎日志默认静音，避免 IO 把待测延迟污染。
     log::init(log::Level::Error, nullptr, 512, 0);
-    const auto o = parse_args(argc, argv);
+    Options o;
+    if (!parse_args(argc, argv, o)) return 2;
+    cap_process_memory(o.max_rss_mb);
+    auto peak = start_peak_sampler();
+    std::fprintf(stderr,
+                 "scale args sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
+                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu\n",
+                 o.sessions, o.shards, o.nodes, o.clients, o.requests, o.tick_ms, o.idle_ms,
+                 o.max_resident, o.max_rss_mb);
     const auto root = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto dir = fs::temp_directory_path() /
                      ("oly-scale-" + UlidFactory{}.next().str());
@@ -225,6 +379,13 @@ int main(const int argc, char** argv) {
     }
     const double setup_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_setup0).count();
+    if (o.idle_ms != 0) {
+        trace_stage("idle-before");
+        std::fprintf(stderr, "scale idle sessions=%zu shards=%zu idle_ms=%zu\n",
+                     o.sessions, o.shards, o.idle_ms);
+        std::this_thread::sleep_for(std::chrono::milliseconds(o.idle_ms));
+        trace_stage("idle-after");
+    }
 
     std::vector<std::vector<double>> per_thread(o.clients);
     std::atomic<std::size_t> next{0};
@@ -310,17 +471,24 @@ int main(const int argc, char** argv) {
                    {"accepted_202", accepted.load()},
                    {"errors", errors.load()},
                    {"verified", verified},
-                   {"sampled", sampled}};
+                   {"sampled", sampled},
+                   {"max_resident", o.max_resident},
+                   {"peak_handles", peak->handles.load(std::memory_order_relaxed)},
+                   {"peak_ws_mb", peak->ws_mb.load(std::memory_order_relaxed)}};
     append_result(o.out, run);
 
     std::printf("sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
                 "setup_ms=%.1f p50_us=%.1f p95_us=%.1f p99_us=%.1f max_us=%.1f "
-                "ops_per_s=%.1f accepted=%zu errors=%zu verified=%zu/%zu\n",
+                "ops_per_s=%.1f accepted=%zu errors=%zu verified=%zu/%zu "
+                "peak_handles=%zu peak_ws_mb=%zu\n",
                 o.sessions, o.shards, o.nodes, o.clients, o.requests, setup_ms,
                 pct(0.5), pct(0.95), pct(0.99), us.empty() ? 0.0 : us.back(),
                 run.at("ops_per_s").as_double(), accepted.load(), errors.load(),
-                verified, sampled);
+                verified, sampled,
+                static_cast<std::size_t>(run.at("peak_handles").as_uint64()),
+                static_cast<std::size_t>(run.at("peak_ws_mb").as_uint64()));
 
+    peak->stop.store(true, std::memory_order_relaxed);
     for (auto& node : nodes) node.server->stop();
     nodes.clear();
     fs::remove_all(dir);

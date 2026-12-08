@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <list>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -132,6 +133,10 @@ public:
         // 不装配。段模式仍走 Host::attach_autonomy 的显式引导入口。
         std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
             autonomy_factory;
+        // 每分片常驻 runtime 上限（0 = 不限）。只约束运行态，不约束注册表/日志；
+        // 超限时回收空闲 runtime，下一次命令按需恢复。共享日志/持久回执形态暂不回收。
+        // 追加在末尾：保持既有聚合初始化的位置不变。
+        std::size_t max_resident_sessions = 0;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -199,6 +204,14 @@ public:
 
 private:
     friend class Host;
+    struct Delivery {
+        domain::SessionId sid;
+        Command cmd;
+        bool background = false;
+        uint64_t arrived_at_us = 0;
+    };
+    using Channel = boost::asio::experimental::channel<void(boost::system::error_code, Delivery)>;
+
     Result<std::shared_ptr<logdb::StreamLog>> open_store(domain::SessionId id);
     Result<SessionRuntime*> create_session_impl(domain::SessionId id, uint64_t now_ms,
                                                 std::shared_ptr<logdb::StreamLog> store = {});
@@ -224,20 +237,29 @@ private:
     // Runs on the owner loop after a runtime becomes resident; idempotent.
     void attach_autonomy_for_session(domain::SessionId id);
 
-    struct Delivery {
-        domain::SessionId sid;
-        Command cmd;
-        bool background = false;
-        uint64_t arrived_at_us = 0;
-    };
-    using Channel = boost::asio::experimental::channel<void(boost::system::error_code, Delivery)>;
-
     Shard(Deps deps, Channel&& ch);
 
     void pump_inbox(std::size_t limit, bool collect_ready);
     void schedule_ready_locked();   // inbox_mu_ held, callable by producers or owner
     void run_ready();
+    void drain_ready_sessions(std::size_t budget);
     void note_ready(uint64_t key);  // owner only; enqueue a sid at most once
+    // ── 常驻预算与按需激活（P-C/P-D）────────────────────────────────
+    // LRU 只记录驻留键（loop 独占）；touch 在创建/恢复/受理时推进。
+    void touch_resident(uint64_t key);
+    void untouch_resident(uint64_t key) noexcept;
+    // 回收一个空闲 runtime：先 quiesce（滞留事实落盘、等在途批），再摘除。
+    // false = 没有可回收候选（全部有在途/待落盘工作或形态禁止回收）。
+    bool evict_one_idle();
+    // 进入新建/恢复前的预算检查。allow_overcommit 只给按需激活用：命令已受理，
+    // 允许有限超额并在后续拍回收；新建路径严格拒绝（显式背压，不赌 OOM）。
+    bool ensure_resident_slot(bool allow_overcommit);
+    // 非驻留但注册表存在的会话：命令先入有界激活队列，pump 末尾恢复后按序投递。
+    void queue_for_activation(Delivery&& d);
+    void activate_pending();
+    bool residency_limited() const noexcept {
+        return max_resident_ != 0 && !shared_session_journal_ && !durable_message_receipts_;
+    }
     void on_receipt_batch_confirmed(uint64_t key);
     void bind_receipt_dispatch(SessionRuntime::Deps& deps, uint64_t key);
     void set_writer_parked(std::size_t lane, uint64_t key, bool parked);
@@ -285,6 +307,16 @@ private:
     // data race。COW 集合在创建/恢复/摘除时更新（写者恒为本 loop，单写者），
     // 读侧无锁。它是**投影**——真相仍是 sessions_，集合只服务"在不在这一片"。
     exec::RcuKeySet resident_;
+    // 常驻预算（loop 独占）：front = 最久未触及。容量上限只约束 sessions_，
+    // 不约束注册表/磁盘；回收后会话仍可按需恢复。
+    std::size_t max_resident_ = 0;
+    std::list<uint64_t> residency_lru_;
+    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> residency_pos_;
+    // 非驻留会话的命令缓冲：按 key 合并、全局有界。生产者只读原子计数做准入，
+    // 真正的恢复与投递在 owner loop 上完成（见 activate_pending）。
+    std::unordered_map<uint64_t, std::deque<Delivery>> pending_activation_;
+    std::size_t pending_activation_deliveries_ = 0;
+    std::atomic<std::size_t> activation_backlog_{0};
     Channel inbox_;
     // 通道操作序列化：asio `experimental::channel` 非线程安全，而 inbox_ 天生跨线程
     // （生产者 = REST/其他 loop 线程的 try_send，消费者 = 本 loop 的 pump_inbox）。
@@ -307,8 +339,15 @@ private:
     SnapshotWriter* snapshot_writer_ = nullptr;   // R2：周期快照写盘（空 = 关闭）
     uint32_t snapshot_period_ms_ = 0;             // 0 = 关闭周期快照
     uint64_t next_snapshot_ms_ = 0;               // 下一轮扫描起点（拍域）
-    std::vector<uint64_t> snapshot_ring_;         // 本轮轮转序（会话键，升序=确定性）
-    std::size_t snapshot_cursor_ = 0;
+    // Resident keys, sorted, maintained on create/recover/drop. Snapshot and the
+    // ready-dispatch fallback both walk this ring with a key cursor: no per-round
+    // rebuild/sort and no O(total sessions) scan on the beat.
+    std::set<uint64_t> session_ring_;
+    uint64_t snapshot_cursor_key_ = 0;
+    bool snapshot_has_cursor_ = false;
+    bool snapshot_round_active_ = false;
+    uint64_t fallback_cursor_key_ = 0;
+    bool fallback_has_cursor_ = false;
     // C1 准入配额早退（空 = 旁路）
     std::function<Result<void>(domain::PrincipalId, std::uint64_t)> quota_consume_;
     BeatRing beat_ms_;
@@ -384,6 +423,8 @@ public:
         // 注入（生产 = 网关/记忆/工具宿主），空 = 不装配。
         std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
             autonomy_factory;
+        // 每分片常驻上限（0 = 不限）；透传至 Shard。追加在末尾以保持位置初始化。
+        std::size_t max_resident_sessions = 0;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

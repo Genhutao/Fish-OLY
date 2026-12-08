@@ -474,9 +474,17 @@ public:
     // E3.1 时序后移（docs/04-engineering.md 验收 ②）：完成镜像游标（完成回调推进），非 store 读
     uint64_t committed_seq() const noexcept { return committed_seq_; }
     std::size_t pending() const noexcept { return queue_.interactive_size() + queue_.background_size(); }
+    // 可回收判定（owner loop）：没有任何未收口工作。只判状态，不做 IO；
+    // 回收方随后仍须 quiesce 并复查——这里放行不代表可以跳过收口。
+    bool evictable() const noexcept {
+        return !migrated_ && !frozen_ && !receipt_writer_backpressured_ &&
+               !receipt_write_error_.has_value() && pending() == 0 && in_flight_ == nullptr &&
+               pending_facts_.empty() && active_turns_ == 0;
+    }
     uint64_t ticks() const noexcept { return ticks_; }
     uint64_t dropped_background() const noexcept { return queue_.dropped_background(); }
     const domain::Session& session() const noexcept { return *registry_->session(id_); }
+    const domain::SessionId& id() const noexcept { return id_; }
 
     // 生效配置（08 §1）：platform 基线 × 会话层补丁；config.set 热生效（下一拍可见）
     const config::Effective& effective() const noexcept { return effective_; }

@@ -91,6 +91,8 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
 
 **共享会话日志（本地试验，需显式启用）。** 用新数据根同时设置 `OLY_DURABLE_MESSAGE_RECEIPTS=1` 和 `OLY_SHARED_SESSION_JOURNAL=1`。预装会话与在线会话写入 `<root>/seg/session.wal`；单段满后滚到 `session.wal.NNNNNN`，`session.wal.manifest` 指向活动段，启动按 manifest 校验整组段后恢复。单段上限、组上限与段数上限分别由 `OLY_SHARED_JOURNAL_MAX_FILE_BYTES`（默认 512 MiB）、`OLY_SHARED_JOURNAL_MAX_GROUP_BYTES`（默认 8 MiB）和 `OLY_SHARED_JOURNAL_MAX_SEGMENTS`（默认 64）控制；容量耗尽拒绝新提交，不删除已确认段。`GET /v1/shared-journal/status`（owner-only）暴露活动段、段数、live/归档段数与字节、上限；容量跨 80% / 95% 阈值各告警一次。已封闭段可在启动时归档到 `OLY_SHARED_JOURNAL_ARCHIVE_ROOT`（空 = 关闭）：归档目录保存逐字节段副本与 `session.wal.archive` CRC 目录，按 `OLY_SHARED_JOURNAL_RETAIN_SEGMENTS`（默认 2）保留最近封闭 live 段；目录确认后 live 副本在下次启动清理，归档段对历史读透明。已有段会话或遗留快照的根不直接切换，已有共享日志的根不能以段模式重开。CLI 重开还要求有效的 `<root>/world.txt`。共享域支持在线创建会话：`POST /v1/sessions` 的 `session.created` 先经 writer 车道真实同步，再装配 runtime；启动时从 WAL 枚举已确认的会话流，重建缺失的注册项并恢复。创建成员必须是已存在的主体/角色。身份主表（主体、角色卡片）在共享 WAL 的 Identity 流做检查点；启动先恢复身份，再由会话流发现会话。`canon_lock` 由检查点恢复；创建后的成员变更不在重启后恢复（会话 genesis 不含这些字段）。会话激活（启动发现或在线建流完成）后按 Persona 成员装配自治驱动；共享导演面保留 pause/resume，其余操作显式拒绝。分叉、迁移、归档和复制仍不支持，不支持的会话操作不转到段存储。停机不把仍在易失队列中的 `202` 视作已执行；未知结果重启后按原键查证或重试。
 
+**会话常驻预算与按需恢复（段模式）。** 段模式下每个常驻会话持有 runtime 与一个段存储句柄；总量不受限会把内存和 stdio 流（Windows 默认 512，启动时抬到 8192）推到硬上限。`OLY_MAX_RESIDENT_SESSIONS`（每分片，默认 1024）给出常驻上限：超限时按 LRU 回收空闲 runtime（先 `quiesce`，再关闭段句柄、摘除轮式槽），注册表与日志保留；下一条命令进入有界激活队列，在 owner loop 上恢复后按序投递，队列满时 `post` 返回背压（429），不静默丢弃。API 的会话存在性以注册表为准，读历史走段存储，因此被回收的会话仍可读；`resident` 只表示“运行时当前在内存”。`Server::create` 拒绝段模式下不限常驻或 `session_loops × max_resident_sessions > 6144` 的配置。共享日志与持久回执形态暂不回收（读面绑定运行时），仍全驻留。压测纪律见 [06 §5](06-scale-architecture-audit.md)。
+
 ### 2. 端点
 
 ```

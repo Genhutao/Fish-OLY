@@ -68,6 +68,10 @@ constexpr std::size_t kDefaultMessageLimit = 100;
 constexpr std::size_t kReplayCap = 1024;
 // REST 消息尾窗镜像容量（E2.2 派生缓存；深史走段存储 replay 兜底）
 constexpr std::size_t kMsgTailCap = 512;
+// 历史读的 SegmentStore 缓存上限。缓存的是**打开的段句柄与批次索引**，
+// 不设上限时"读过一次的会话"会把句柄永久留在 API 侧（总量会话数 × 句柄）。
+// 满了按 FIFO 淘汰；淘汰只释放缓存引用，在途读仍由 shared_ptr 保活。
+constexpr std::size_t kReplayStoreCacheCap = 256;
 
 // ── 复制 ↔ rpc 适配（唯一把传输与复制语义接起来的代码）──────────────────
 // 端点：replica.append / replica.cursor，流键挂在 method 尾（"replica.append:1:<hex>"）。
@@ -321,14 +325,20 @@ http::response<http::string_body> err_res(const unsigned status, std::string cod
 //     让客户端无限循环；后者应引导运维走 recover 入口。
 // 早前统一回 404（"session not found"）把这两种混为一谈，迁移窗口内的命令会
 // 被客户端当作永久失败而丢弃。
-std::optional<http::response<http::string_body>> deny_unresident(session::Host* host,
-                                                                const domain::SessionId sid) {
+// 存在性判据 = 注册表（权威目录），不是"runtime 当前驻留"。驻留是按需激活的
+// 缓存：被回收的会话仍可读（历史走段存储）和写（post 触发恢复）。只有从未创建
+// 的会话才是 404；迁移窗口单独 409，客户端重试而不是永久失败。
+std::optional<http::response<http::string_body>> deny_unresident(
+    session::Host* host, const domain::SessionId sid,
+    const domain::DomainRegistry& registry) {
     if (host == nullptr) return err_res(503, "unavailable", "session host not assembled");
-    if (host->resident(sid)) return std::nullopt;
     if (host->is_migrating(sid)) {
         return err_res(409, "session_migrating", "session is migrating; retry shortly");
     }
-    return err_res(404, "not_found", "session not resident");
+    if (registry.session(sid) == nullptr) {
+        return err_res(404, "not_found", "session not found");
+    }
+    return std::nullopt;
 }
 
 
@@ -689,6 +699,7 @@ struct Server::Impl {
     // 未命中才 CAS 换表插入——热读路径零锁竞争。
     struct ReplayStores {
         std::unordered_map<uint64_t, std::shared_ptr<logdb::SegmentStore>> m;
+        std::deque<uint64_t> order;   // FIFO：与 m 同生共死，容量 = kReplayStoreCacheCap
     };
     mutable std::atomic<std::shared_ptr<const ReplayStores>> replay_stores_{
         std::make_shared<const ReplayStores>()};
@@ -1029,7 +1040,15 @@ struct Server::Impl {
                 return hit->second;   // 并存首开：用先入表者（二者结果都对，只是索引新旧不同）
             }
             auto next = std::make_shared<ReplayStores>(*cur);
+            // FIFO 淘汰：缓存上限固定，句柄与批次索引不随"读过的会话总数"增长。
+            // 淘汰只丢弃缓存引用；仍持有该 store 的在途读由 shared_ptr 保活。
+            while (next->m.size() >= kReplayStoreCacheCap && !next->order.empty()) {
+                const auto oldest = next->order.front();
+                next->order.pop_front();
+                next->m.erase(oldest);
+            }
             next->m.insert_or_assign(key, store);
+            next->order.push_back(key);
             auto expected = cur;
             if (replay_stores_.compare_exchange_strong(expected, std::move(next),
                                                       std::memory_order_acq_rel,
@@ -2206,8 +2225,16 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (seg[3] == "fork") {
             if (node->sealed) return err_res(409, "conflict", "parent sealed");
             auto* h = impl.host();
-            if (h == nullptr || h->session(*sid) == nullptr)
-                return err_res(404, "not_found", "session not found");
+            if (h == nullptr) return err_res(503, "unavailable", "session host not assembled");
+            // h->session() 只允许在 owner loop 上读；API 线程用驻留读面。
+            // fork 需要父运行时：被回收的先按需恢复，客户端短重试。
+            if (!h->resident(*sid)) {
+                if (impl.owner->registry().session(*sid) == nullptr)
+                    return err_res(404, "not_found", "session not found");
+                if (!h->recover_async(*sid, [](Result<void>) {}))
+                    return err_res(404, "not_found", "session not found");
+                return err_res(409, "session_activating", "session is being activated; retry shortly");
+            }
         }
         const auto snap = impl.identity().snapshot();
         const auto* acc = snap->session(*sid);
@@ -3147,7 +3174,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
-        if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
+        if (auto deny = deny_unresident(host, *sid, impl.owner->registry())) return std::move(*deny);
         {
             // 权限源双轨（与 messages 一致）：快照优先，缺则注册表直查
             const auto snap = impl.identity().snapshot();
@@ -3242,7 +3269,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
-        if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
+        if (auto deny = deny_unresident(host, *sid, impl.owner->registry())) return std::move(*deny);
         const auto decision = session_permission(impl, *sid, domain::Action::SendMessage, *actor);
         if (durable && !decision.allow) return err_res(403, "forbidden", decision.reason);
 
@@ -3323,7 +3350,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto sid = SessionId::from_string(seg[2]);
         if (!sid.has_value()) return err_res(400, "validation_failed", "bad session id");
         auto* host = impl.host();
-        if (auto deny = deny_unresident(host, *sid)) return std::move(*deny);
+        if (auto deny = deny_unresident(host, *sid, impl.owner->registry())) return std::move(*deny);
 
         // GET /v1/sessions/{id}/messages?before_seq=&limit=（E2.2：尾窗投影 O(limit)，
         // 倒序收集；镜像缺失/深史走段存储 replay 兜底）
@@ -3657,7 +3684,7 @@ awaitable<http::response<http::string_body>> strict_history(
     if (!cred->allows(kScopeRead)) co_return err_res(403, "insufficient_scope", "scope read required");
     const auto sid = SessionId::from_string(sid_text);
     if (!sid) co_return err_res(400, "validation_failed", "bad session id");
-    if (auto deny = deny_unresident(impl.host(), *sid)) co_return std::move(*deny);
+    if (auto deny = deny_unresident(impl.host(), *sid, impl.owner->registry())) co_return std::move(*deny);
     const auto decision = session_permission(impl, *sid, domain::Action::ReadSession, cred->principal);
     if (!decision.allow) co_return err_res(403, "forbidden", decision.reason);
     const auto proof = impl.strict_read_view(*sid);
@@ -4382,6 +4409,49 @@ Result<bool> verify_session_storage(const ServerConfig& cfg) {
 }   // namespace
 
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
+    // 资源硬上限必须在库边界生效，不能只靠 CLI/env：session_loops 直接决定
+    // Shard 数（每个 Shard 一个 io_context、定时器与拍泵协程）。历史事故里
+    // 一个误传的 1e6 分片数会瞬间创建百万定时器句柄，足以拖垮整台机器。
+    constexpr std::size_t kMaxSessionLoops = 256;
+    constexpr std::size_t kMaxApiIoThreads = 256;
+    constexpr std::size_t kMaxResidentPerShard = 1'000'000;
+    if (cfg.session_loops == 0 || cfg.session_loops > kMaxSessionLoops) {
+        return unexpected(err("api:invalid-config",
+                              "session_loops must be in [1,256] (got " +
+                                  std::to_string(cfg.session_loops) + ")"));
+    }
+    if (cfg.api_io_threads == 0 || cfg.api_io_threads > kMaxApiIoThreads) {
+        return unexpected(err("api:invalid-config",
+                              "api_io_threads must be in [1,256] (got " +
+                                  std::to_string(cfg.api_io_threads) + ")"));
+    }
+    if (cfg.max_resident_sessions > kMaxResidentPerShard) {
+        return unexpected(err("api:invalid-config",
+                              "max_resident_sessions must be <= 1000000 per shard"));
+    }
+    if (cfg.tick_period_ms == 0) {
+        return unexpected(err("api:invalid-config", "tick_period_ms must be >= 1"));
+    }
+    // 段模式每驻留会话持有一个 stdio 流（SegmentStore 的 FILE*）。MSVC 的
+    // 默认上限是 512 个流，进程级可调到 8192；这里先抬高，再拒绝会把
+    // loops × cap 推过安全水位的配置。共享日志形态不受此限（单文件）。
+    const bool segment_mode = !cfg.shared_session_journal && !cfg.durable_message_receipts;
+#ifdef _WIN32
+    (void)_setmaxstdio(8192);
+#endif
+    if (segment_mode) {
+        constexpr std::size_t kMaxOpenSessionStreams = 6144;   // 8192 留出进程/日志余量
+        if (cfg.max_resident_sessions == 0) {
+            return unexpected(err("api:invalid-config",
+                                  "segment mode requires a finite max_resident_sessions; "
+                                  "unlimited residency exhausts stdio streams"));
+        }
+        if (cfg.session_loops > kMaxOpenSessionStreams / cfg.max_resident_sessions) {
+            return unexpected(err("api:invalid-config",
+                                  "session_loops * max_resident_sessions must be <= 6144 "
+                                  "in segment mode (stdio stream bound)"));
+        }
+    }
     if (const auto checked = verify_session_storage(cfg); !checked) return unexpected(checked.error());
     std::unique_ptr<Server> s(new Server());
     s->cfg_ = cfg;
@@ -4643,6 +4713,7 @@ session::Host& Server::bootstrap_host() {
                               cfg_.tick_period_ms, cfg_.store_root, cfg_.snapshot_root};
         d.shared_session_journal = shared_session_journal_;
         d.autonomy_factory = autonomy_factory_;
+        d.max_resident_sessions = cfg_.max_resident_sessions;
         if (cfg_.durable_message_receipts) {
             d.durable_message_receipts = true;
             d.receipt_ready_dispatch = cfg_.receipt_ready_dispatch;

@@ -33,6 +33,9 @@ constexpr std::size_t kReadySessionBudget = 64;
 constexpr std::size_t kWriterCreditBudget = 64;
 constexpr std::size_t kDrainBudget = 64;
 constexpr std::size_t kMaxPendingCreates = 64;
+// 按需激活的全局上界（每分片）：键数限制恢复次数，命令数限制内存。
+constexpr std::size_t kMaxActivationKeys = 1024;
+constexpr std::size_t kMaxActivationDeliveries = 8192;
 constexpr auto kCreateRetry = std::chrono::milliseconds(10);
 
 // 停机收尾的单分片等待上界（秒）。正常路径是毫秒级（等一次在途批落盘）；
@@ -154,6 +157,11 @@ Shard::Shard(const Deps deps, Channel&& ch)
       receipt_retryable_drop_(deps.receipt_retryable_drop),
       receipt_ready_dispatch_(deps.durable_message_receipts && deps.receipt_ready_dispatch),
       receipt_timing_(deps.durable_message_receipts && deps.receipt_timing) {
+    // 共享日志与持久回执的读面绑定运行时的 StreamReader/回执声明；这两类形态
+    // 暂不回收（显式保持全驻留）。段模式按预算回收空闲 runtime。
+    max_resident_ = (deps.shared_session_journal || deps.durable_message_receipts)
+                        ? 0
+                        : deps.max_resident_sessions;
     if (receipt_ready_dispatch_) {
         writer_credit_waiter_ = std::make_shared<const exec::WriterCreditWaiter>(
             exec::WriterCreditWaiter{deps.writer_credit_owner,
@@ -219,6 +227,10 @@ Result<SessionRuntime*> Shard::create_session_impl(const domain::SessionId id, c
                                                      std::shared_ptr<logdb::StreamLog> owned) {
     const uint64_t k = SessionRuntime::key(id);
     if (sessions_.contains(k)) return unexpected(err("session:exists", "already on this shard"));
+    if (!ensure_resident_slot(/*allow_overcommit=*/false)) {
+        return unexpected(err("session:resident-capacity",
+                              "resident runtime budget reached; no idle session to reclaim"));
+    }
     if (!owned) {
         auto store = open_store(id);
         if (!store) return unexpected(store.error());
@@ -254,9 +266,11 @@ Result<SessionRuntime*> Shard::create_session_impl(const domain::SessionId id, c
     auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
+    session_ring_.insert(k);
     stores_.emplace(k, owned);
     publish_receipt_bootstrap(id, owned, {});
     resident_.insert(k);   // 驻留读面：此后任意线程可见"在这一片"
+    touch_resident(k);
     attach_tier(id, owned);      // 归档登记（空服务 = no-op）
     attach_replica(id, owned);   // 复制登记（空服务 = no-op）
     attach_autonomy_for_session(id);   // 共享模式：激活即装配决策驱动
@@ -279,6 +293,11 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
     }
     const uint64_t k = SessionRuntime::key(id);
     if (sessions_.contains(k)) return unexpected(err("session:exists", "already on this shard"));
+    // 恢复是命令驱动的激活路径：命令已受理，允许有限超额，由后续拍回收到预算内。
+    if (!ensure_resident_slot(/*allow_overcommit=*/true)) {
+        return unexpected(err("session:resident-capacity",
+                              "resident runtime budget reached; activation backpressured"));
+    }
     if (!owned) {
         auto store = open_store(id);
         if (!store) return unexpected(store.error());
@@ -333,9 +352,11 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
     auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
+    session_ring_.insert(k);
     stores_.emplace(k, owned);
     publish_receipt_bootstrap(id, owned, receipts);
     resident_.insert(k);
+    touch_resident(k);
     attach_tier(id, owned);      // 恢复同样可归档（重启后从 sink 游标续接）
     attach_replica(id, owned);   // 恢复同样可复制（游标从备份侧派生）
     attach_autonomy_for_session(id);   // 启动发现/在线建流：恢复完成即装配驱动
@@ -359,6 +380,13 @@ bool Shard::post(const domain::SessionId to, Command cmd, const bool background)
     const std::lock_guard lk(inbox_mu_);
     if (shared_owner_closed() ||
         (receipt_ready_dispatch_ && stopping_.load(std::memory_order_acquire))) return false;
+    // 非驻留会话要靠激活队列承载；队列满时在入口显式拒绝（429），
+    // 不让命令进入通道后再被静默丢弃。resident_ 是跨线程 RCU 读面。
+    if (!shared_session_journal_ && !durable_message_receipts_ &&
+        !resident_.contains(SessionRuntime::key(to)) &&
+        activation_backlog_.load(std::memory_order_relaxed) >= kMaxActivationDeliveries) {
+        return false;
+    }
     const uint64_t arrived = receipt_timing_ && cmd.action == CmdAction::SendMessage &&
                                      !cmd.receipt_digest.is_nil()
                                  ? exec::writer_steady_us() : 0;
@@ -410,21 +438,7 @@ void Shard::run_ready() {
     try {
         pump_inbox(kReadyInboxBudget, /*collect_ready=*/true);
         // Consume only this turn's work. Any continuation goes to the tail and yields to io_.
-        auto budget = std::min(kReadySessionBudget, ready_sessions_.size());
-        while (budget-- > 0) {
-            const auto key = ready_sessions_.front();
-            ready_sessions_.pop_front();
-            ready_keys_.erase(key);
-            const auto it = sessions_.find(key);
-            if (it == sessions_.end() || !it->second->receipt_ready_to_drain()) continue;
-            auto& rt = *it->second;
-            if (const auto r = rt.drain_async(kDrainBudget); !r) {
-                OLY_LOG_ERROR(session, "session drain_fail sid_key={} code={} reg_head={}", key,
-                              r.error().code, rt.session().head_seq);
-            } else if (rt.receipt_ready_to_drain()) {
-                note_ready(key);  // e.g. commands with no facts left more work and no writer callback
-            }
-        }
+        drain_ready_sessions(kReadySessionBudget);
     } catch (...) {
         OLY_LOG_ERROR(session, "receipt_ready owner_fault");
     }
@@ -433,6 +447,24 @@ void Shard::run_ready() {
     const std::lock_guard lk(inbox_mu_);
     ready_posted_ = false;
     if (inbox_.ready() || !ready_sessions_.empty()) schedule_ready_locked();
+}
+
+void Shard::drain_ready_sessions(const std::size_t budget) {
+    auto remaining = std::min(budget, ready_sessions_.size());
+    while (remaining-- > 0) {
+        const auto key = ready_sessions_.front();
+        ready_sessions_.pop_front();
+        ready_keys_.erase(key);
+        const auto it = sessions_.find(key);
+        if (it == sessions_.end() || !it->second->receipt_ready_to_drain()) continue;
+        auto& rt = *it->second;
+        if (const auto r = rt.drain_async(kDrainBudget); !r) {
+            OLY_LOG_ERROR(session, "session drain_fail sid_key={} code={} reg_head={}", key,
+                          r.error().code, rt.session().head_seq);
+        } else if (rt.receipt_ready_to_drain()) {
+            note_ready(key);  // e.g. commands with no facts left more work and no writer callback
+        }
+    }
 }
 
 void Shard::ParkedWriterLane::erase(const uint64_t key) {
@@ -510,7 +542,7 @@ void Shard::on_beat(const uint64_t now_ms) {
     const auto t0 = std::chrono::steady_clock::now();
 
     pump_inbox(receipt_ready_dispatch_ ? kReadyInboxBudget : std::numeric_limits<std::size_t>::max(),
-               /*collect_ready=*/false);   // 先收交互输入（绝对优先于拍驱动，01 §3）
+               receipt_ready_dispatch_);   // 先收交互输入（绝对优先于拍驱动，01 §3）
 
     for (const auto due : wheel_.advance(now_ms)) {
         due_seen_.fetch_add(1, std::memory_order_relaxed);
@@ -541,15 +573,55 @@ void Shard::on_beat(const uint64_t now_ms) {
                           dr.error().code, rt->session().head_seq);
         }
     }
-    // 入站命令不必等轮式拍：有滞留即排空（交互延迟 ≤ 1 拍的兜底）
-    for (auto& [key, rt] : sessions_) {
-        // A dropped completion notification must not strand a confirmed slot, even if the
-        // wheel is paused and no new commands are pending.
-        const bool completion_ready = receipt_ready_dispatch_ && rt->in_flight_ != nullptr &&
-            rt->in_flight_->done.load(std::memory_order_acquire);
-        if (rt->pending() > 0 || (durable_message_receipts_ && !rt->pending_facts_.empty()) ||
-            completion_ready) {
-            (void)rt->drain_async(64);
+    // 入站命令不必等轮式拍：有滞留即排空（交互延迟 ≤ 1 拍的兜底）。
+    // ready 模式先消费 inbox 刚收集的就绪键；其余会话只做有界轮转补漏，
+    // 不再每拍扫描全部驻留会话（P-D：固定活跃数时拍成本不随休眠会话数增长）。
+    if (receipt_ready_dispatch_) {
+        drain_ready_sessions(kReadySessionBudget);
+        constexpr std::size_t kFallbackScanBudget = 256;
+        for (std::size_t i = 0; i < kFallbackScanBudget; ++i) {
+            auto it = fallback_has_cursor_
+                          ? session_ring_.upper_bound(fallback_cursor_key_)
+                          : session_ring_.begin();
+            if (it == session_ring_.end()) {
+                fallback_has_cursor_ = false;
+                break;
+            }
+            const auto key = *it;
+            fallback_cursor_key_ = key;
+            fallback_has_cursor_ = true;
+            const auto found = sessions_.find(key);
+            if (found == sessions_.end()) continue;
+            auto& rt = *found->second;
+            // A dropped completion notification must not strand a confirmed slot, even if
+            // the wheel is paused and no new commands are pending.
+            const bool completion_ready = rt.in_flight_ != nullptr &&
+                rt.in_flight_->done.load(std::memory_order_acquire);
+            if (rt.pending() > 0 || (durable_message_receipts_ && !rt.pending_facts_.empty()) ||
+                completion_ready) {
+                (void)rt.drain_async(64);
+            }
+        }
+    } else {
+        for (auto& [key, rt] : sessions_) {
+            (void)key;
+            if (rt->pending() > 0 || (durable_message_receipts_ && !rt->pending_facts_.empty())) {
+                (void)rt->drain_async(64);
+            }
+        }
+    }
+
+    // 常驻预算收口：每拍最多回收一批，避免把收口成本堆在单拍。
+    // 只在段模式生效（共享/回执形态 max_resident_ = 0）。
+    if (max_resident_ != 0 && sessions_.size() > max_resident_) {
+        constexpr std::size_t kEvictionsPerBeat = 8;
+        for (std::size_t i = 0; i < kEvictionsPerBeat && sessions_.size() > max_resident_; ++i) {
+            if (!evict_one_idle()) {
+                OLY_LOG_WARN_RATE(94, 4, session,
+                                  "resident budget exceeded resident={} limit={} no_idle=true",
+                                  sessions_.size(), max_resident_);
+                break;
+            }
         }
     }
 
@@ -576,34 +648,50 @@ void Shard::sweep_snapshots(const uint64_t now_ms) {
     constexpr std::size_t kSnapshotsPerSweep = 1;
     if (snapshot_writer_ == nullptr || snapshot_period_ms_ == 0) return;
 
-    if (snapshot_cursor_ >= snapshot_ring_.size()) {
+    if (!snapshot_round_active_) {
         if (now_ms < next_snapshot_ms_) return;
-        // 新起一轮：键集排序后轮转（确定性序，重启/任意拍点得到的扫描序一致）
-        snapshot_ring_.clear();
-        snapshot_ring_.reserve(sessions_.size());
-        for (const auto& [k, rt] : sessions_) snapshot_ring_.push_back(k);
-        std::sort(snapshot_ring_.begin(), snapshot_ring_.end());
-        snapshot_cursor_ = 0;
+        snapshot_round_active_ = true;
+        snapshot_has_cursor_ = false;
         next_snapshot_ms_ = now_ms + snapshot_period_ms_;
-        if (snapshot_ring_.empty()) return;
     }
 
     std::size_t budget = kSnapshotsPerSweep;
-    while (budget-- > 0 && snapshot_cursor_ < snapshot_ring_.size()) {
-        const auto k = snapshot_ring_[snapshot_cursor_++];
-        const auto it = sessions_.find(k);
-        if (it == sessions_.end()) continue;
-        auto* rt = it->second.get();
-        if (!rt->has_new_snapshot_anchor()) continue;
+    while (budget-- > 0) {
+        auto it = snapshot_has_cursor_
+                      ? session_ring_.upper_bound(snapshot_cursor_key_)
+                      : session_ring_.begin();
+        if (it == session_ring_.end()) {
+            snapshot_round_active_ = false;
+            snapshot_has_cursor_ = false;
+            break;
+        }
+        const auto key = *it;
+        const auto found = sessions_.find(key);
+        if (found == sessions_.end()) {
+            snapshot_cursor_key_ = key;
+            snapshot_has_cursor_ = true;
+            continue;
+        }
+        auto* rt = found->second.get();
+        if (!rt->has_new_snapshot_anchor()) {
+            snapshot_cursor_key_ = key;
+            snapshot_has_cursor_ = true;
+            continue;
+        }
         auto data = rt->capture_snapshot();   // 检查在拷贝前，无等待、无哈希、无 IO
-        if (!data) continue;                  // 本轮跳过，不推进投递水位
+        if (!data) {                          // 本轮跳过，不推进投递水位
+            snapshot_cursor_key_ = key;
+            snapshot_has_cursor_ = true;
+            continue;
+        }
         const auto seq = data->seq;
         if (!snapshot_writer_->try_post(rt->snapshot_dir(), std::move(*data))) {
             // 队列满（写者跟不上）：不推进位点，本轮停手，下一轮重试。
             // 快照是加速器 —— 这里绝不等待、绝不回压会话 loop。
-            --snapshot_cursor_;
             break;
         }
+        snapshot_cursor_key_ = key;
+        snapshot_has_cursor_ = true;
         rt->note_snapshot_enqueued(seq);
     }
 }
@@ -627,11 +715,157 @@ bool Shard::drop_session(const domain::SessionId id) {
     if (removed) {
         rt->second->set_receipt_writer_backpressured(false);
         sessions_.erase(rt);
+        session_ring_.erase(k);
     }
     stores_.erase(k);
-    if (removed) resident_.erase(k);   // 与 sessions_ 同步摘除驻留标记
-    // 轮转扫描序里可能残留本键：sweep 找不到 session 会跳过，下一轮重建即自然剔除。
+    if (removed) {
+        resident_.erase(k);   // 与 sessions_ 同步摘除驻留标记
+        wheel_.remove(k);     // 摘槽：否则回收后的 key 仍会每拍到期并被跳过
+        untouch_resident(k);
+    }
     return removed;
+}
+
+void Shard::touch_resident(const uint64_t key) {
+    const auto it = residency_pos_.find(key);
+    if (it != residency_pos_.end()) {
+        residency_lru_.splice(residency_lru_.end(), residency_lru_, it->second);
+        return;
+    }
+    residency_lru_.push_back(key);
+    residency_pos_.emplace(key, std::prev(residency_lru_.end()));
+}
+
+void Shard::untouch_resident(const uint64_t key) noexcept {
+    const auto it = residency_pos_.find(key);
+    if (it == residency_pos_.end()) return;
+    residency_lru_.erase(it->second);
+    residency_pos_.erase(it);
+}
+
+bool Shard::evict_one_idle() {
+    if (!residency_limited()) return false;
+    // 从最久未触及的一端找；候选必须无任何未收口工作。quiesce 之后再判一次：
+    // 收口本身可能产生待落盘事实，不能把"刚要写"的 runtime 摘掉。
+    for (auto it = residency_lru_.begin(); it != residency_lru_.end();) {
+        const auto key = *it;
+        const auto found = sessions_.find(key);
+        if (found == sessions_.end()) {
+            it = residency_lru_.erase(it);
+            residency_pos_.erase(key);
+            continue;
+        }
+        auto& rt = *found->second;
+        if (!rt.evictable()) {
+            ++it;
+            continue;
+        }
+        if (const auto q = rt.quiesce(); !q) {
+            OLY_LOG_WARN(session, "resident evict quiesce_failed sid_key={} code={}", key,
+                         q.error().code);
+            ++it;
+            continue;
+        }
+        if (!rt.evictable()) {
+            ++it;
+            continue;
+        }
+        const auto id = rt.id();
+        (void)drop_session(id);
+        return true;
+    }
+    return false;
+}
+
+bool Shard::ensure_resident_slot(const bool allow_overcommit) {
+    if (!residency_limited()) return true;
+    constexpr std::size_t kActivationOvercommit = 64;
+    while (sessions_.size() >= max_resident_) {
+        if (evict_one_idle()) continue;
+        return allow_overcommit && sessions_.size() < max_resident_ + kActivationOvercommit;
+    }
+    return true;
+}
+
+void Shard::queue_for_activation(Delivery&& d) {
+    const auto key = SessionRuntime::key(d.sid);
+    auto it = pending_activation_.find(key);
+    if (it == pending_activation_.end()) {
+        if (pending_activation_.size() >= kMaxActivationKeys ||
+            pending_activation_deliveries_ >= kMaxActivationDeliveries) {
+            OLY_LOG_WARN_RATE(92, 4, session,
+                              "activation backlog full sid={} dropped", d.sid.str());
+            return;
+        }
+        it = pending_activation_.try_emplace(key).first;
+    } else if (pending_activation_deliveries_ >= kMaxActivationDeliveries) {
+        OLY_LOG_WARN_RATE(92, 4, session,
+                          "activation backlog full sid={} dropped", d.sid.str());
+        return;
+    }
+    try {
+        it->second.push_back(std::move(d));
+        ++pending_activation_deliveries_;
+        activation_backlog_.store(pending_activation_deliveries_, std::memory_order_relaxed);
+    } catch (...) {
+        OLY_LOG_ERROR(session, "activation queue push failed sid_key={}", key);
+    }
+}
+
+void Shard::activate_pending() {
+    constexpr std::size_t kMaxActivationsPerPump = 16;
+    for (std::size_t budget = kMaxActivationsPerPump;
+         budget > 0 && !pending_activation_.empty(); --budget) {
+        auto it = pending_activation_.begin();
+        const auto key = it->first;
+        auto queued = std::move(it->second);
+        pending_activation_.erase(it);
+        pending_activation_deliveries_ -= queued.size();
+        activation_backlog_.store(pending_activation_deliveries_, std::memory_order_relaxed);
+
+        auto found = sessions_.find(key);
+        if (found == sessions_.end()) {
+            const auto sid = queued.front().sid;
+            if (registry_->session(sid) == nullptr) {
+                OLY_LOG_WARN_RATE(93, 4, session,
+                                  "activation unknown session sid={} dropped", sid.str());
+                continue;
+            }
+            // 段模式按需恢复：快照 + 尾重放。共享/回执形态在 post 入口已拒绝。
+            auto opened = open_session(sid, last_beat_ms_);
+            if (!opened) {
+                OLY_LOG_WARN(session, "activation open failed sid={} err={}", sid.str(),
+                             opened.error().message);
+                continue;
+            }
+            found = sessions_.find(key);
+            if (found == sessions_.end()) continue;
+        }
+        auto& rt = *found->second;
+        touch_resident(key);
+        bool ready = false;
+        for (auto& d : queued) {
+            if (d.arrived_at_us != 0) {
+                OLY_LOG_INFO(session, "receipt_inbox wait_us={}",
+                             exec::writer_steady_us() - d.arrived_at_us);
+            }
+            const auto r = d.background ? rt.enqueue_background(std::move(d.cmd))
+                                        : rt.enqueue(std::move(d.cmd));
+            if (r == SessionRuntime::Enqueue::Ok ||
+                r == SessionRuntime::Enqueue::Duplicate ||
+                r == SessionRuntime::Enqueue::ReceiptConflict) {
+                ready = true;
+            }
+        }
+        if (!ready) continue;
+        if (receipt_ready_dispatch_) {
+            note_ready(key);   // ready 模式由 run_ready 消费
+        } else {
+            // 非 ready 模式没有 ready 队列消费者：在 owner loop 上直接排空，
+            // 否则 note_ready 会把键永久留在 ready_sessions_ 里。
+            (void)rt.drain_async(kDrainBudget);
+        }
+    }
 }
 
 Result<std::string> Shard::export_handoff_sync(const domain::SessionId id,
@@ -743,6 +977,7 @@ Result<void> Shard::import_handoff_sync(const domain::SessionId id, const std::s
         return fin;
     }
     sessions_.emplace(k, std::move(up));
+    session_ring_.insert(k);
     stores_.emplace(k, owned);
     resident_.insert(k);
     attach_tier(id, owned);
@@ -868,6 +1103,13 @@ void Shard::pump_inbox(std::size_t limit, const bool collect_ready) {
             continue;
         }
         if (it == sessions_.end()) {
+            // 段模式：注册表仍有该会话 → 按需激活（先恢复，再按序投递）。
+            // 共享/回执形态保持全驻留，不进入激活路径（见 Shard 构造的预算禁用）。
+            if (!shared_session_journal_ && !durable_message_receipts_ &&
+                registry_->session(d.sid) != nullptr) {
+                queue_for_activation(std::move(d));
+                continue;
+            }
             // 分片路由是纯函数 key % N，正常路径下会话必然在本分片。
             // 落到这里 = 路由与会话归属已脱节（错误 / 过期投递 / 未来迁移竞态）。
             // L1 动态迁移暂缓：既然没有协议会"合法地"造成这种状态，就不能
@@ -877,11 +1119,14 @@ void Shard::pump_inbox(std::size_t limit, const bool collect_ready) {
                               d.sid.str(), d.background);
             continue;
         }
+        touch_resident(key);
         if (collect_ready) note_ready(key);
         const auto r = d.background ? it->second->enqueue_background(std::move(d.cmd))
                                     : it->second->enqueue(std::move(d.cmd));
         (void)r;
     }
+    // 激活放在本拍收件之后：恢复完成即可按原顺序投递，不额外跨拍。
+    activate_pending();
 }
 
 // ── Host ─────────────────────────────────────────────────────────────
@@ -913,7 +1158,7 @@ Result<Host> Host::create(const Deps deps) {
                       deps.rebuild_driver, deps.rebuild_pre_step, deps.durable_message_receipts,
                       deps.receipt_bootstrap, deps.receipt_retryable_drop,
                       deps.receipt_ready_dispatch, deps.receipt_timing, i, deps.shared_session_journal,
-                      deps.autonomy_factory};
+                      deps.autonomy_factory, deps.max_resident_sessions};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

@@ -109,6 +109,12 @@ struct ServerConfig {
     bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
     bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
     std::size_t session_loops = 2;
+    // 每分片常驻 runtime 上限（段模式必须为正值）。超出后按 LRU 回收空闲 runtime；
+    // 回收只释放运行态与段句柄，会话仍由注册表/日志保有，下一次命令按需恢复。
+    // 这是"总量"与"活跃数"分离的边界：内存/句柄不随休眠会话总数增长。
+    // 段模式每会话持有一个 stdio 流，进程总量受 CRT 上限约束；Server::create
+    // 会拒绝 loops × cap 超过安全水位的配置，而不是在运行中撞 EMFILE。
+    std::size_t max_resident_sessions = 1024;
     std::size_t api_io_threads = 2;   // E3.3 api io 池（acceptor 独占 io0 + 连接散列分片）
     // 开放 API 速率面（M2）：rate_per_s = 0 = 不限流（既有形态不变）；
     // slots 装配期定容、审计环容量定容——都不随请求增长。
