@@ -460,10 +460,11 @@ public:
     SessionRuntime* session(domain::SessionId id) noexcept;
 
     // ── L1 路由读面（01 §9）──────────────────────────────────────────
-    // 会话归属分片：来自路由表；未绑定 → nullopt（调用方按取模回落）。
+    // 会话归属分片：已迁移的会话查路由表，其余按纯函数 key % N 回落。
+    // 路由表只保存迁移偏离项（默认绑定不写表，避免批量建场 O(N²)）。
     // 读侧走路由表的原子快照，任意线程可调（运维/审计读面用）。
     std::optional<std::size_t> loop_of(domain::SessionId id) const noexcept;
-    std::size_t route_count() const noexcept;
+    std::size_t route_count() const noexcept;   // 仅非默认绑定数
 
     // 会话是否真在某分片上跑着。任意线程可调（驻留集合是 RCU 快照）。
     // 与 loop_of 的区别：loop_of 说"路由指向哪"，resident 说"那儿真有运行时"。
@@ -530,11 +531,11 @@ private:
         }
         return *shards_[idx];
     }
-    // 引导期绑定（仅当未绑定）：集合与取模同值时无副作用；迁移过的会话不被覆盖。
+    // 引导期路由登记：默认路由是纯函数 key % N，不需要写进路由表。
+    // 路由表只为迁移保存“偏离默认”的绑定；否则每次创建都复制整张表，
+    // 10 万建场会退化成 O(N²)。已绑定（迁移过）的会话保持原样。
     void note_route(domain::SessionId id) noexcept {
-        if (router_ == nullptr) return;
-        const uint64_t k = SessionRuntime::key(id);
-        if (!router_->loop_of(k).has_value()) (void)router_->bind(k, k % shards_.size());
+        (void)id;
     }
 
     bool shared_bootstrap_allowed() const noexcept;

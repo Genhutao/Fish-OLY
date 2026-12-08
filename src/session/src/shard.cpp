@@ -391,7 +391,9 @@ bool Shard::post(const domain::SessionId to, Command cmd, const bool background)
                                  ? exec::writer_steady_us() : 0;
     if (!inbox_.try_send(boost::system::error_code{},
                          Delivery{to, std::move(cmd), background, arrived})) return false;
-    if (receipt_ready_dispatch_) schedule_ready_locked();
+    // 两种调度模式都立即唤醒 owner：交互延迟不再等一拍。run_ready 有预算，
+    // 处理不完会自行续投；拍泵仍是兜底（丢唤醒/完成通知）。
+    schedule_ready_locked();
     return true;
 }
 
@@ -445,7 +447,9 @@ void Shard::run_ready() {
     // A producer either queued before this final check or observes the cleared bit itself.
     const std::lock_guard lk(inbox_mu_);
     ready_posted_ = false;
-    if (inbox_.ready() || !ready_sessions_.empty()) schedule_ready_locked();
+    if (inbox_.ready() || !ready_sessions_.empty() || !pending_activation_.empty()) {
+        schedule_ready_locked();
+    }
 }
 
 void Shard::drain_ready_sessions(const std::size_t budget) {
@@ -810,7 +814,9 @@ void Shard::queue_for_activation(Delivery&& d) {
 }
 
 void Shard::activate_pending() {
-    constexpr std::size_t kMaxActivationsPerPump = 16;
+    // 冷会话首次触达是 100k 规模的主要尾延迟来源：每次唤醒恢复一批，
+    // 而不是每拍只恢复一个。单批仍有限，避免一次唤醒长时间占住 owner loop。
+    constexpr std::size_t kMaxActivationsPerPump = 32;
     for (std::size_t budget = kMaxActivationsPerPump;
          budget > 0 && !pending_activation_.empty(); --budget) {
         auto it = pending_activation_.begin();
@@ -1206,8 +1212,15 @@ Result<SessionRuntime*> Host::recover_session(const domain::SessionId id, const 
 }
 
 std::optional<std::size_t> Host::loop_of(const domain::SessionId id) const noexcept {
-    if (router_ == nullptr) return std::nullopt;
-    return router_->loop_of(SessionRuntime::key(id));
+    if (shards_.empty()) return std::nullopt;
+    const auto k = SessionRuntime::key(id);
+    if (router_ != nullptr) {
+        if (const auto bound = router_->loop_of(k); bound.has_value() && *bound < shards_.size()) {
+            return bound;
+        }
+    }
+    // 未绑定 = 默认路由（纯函数取模），不是“未知”。路由表只保存迁移偏离项。
+    return k % shards_.size();
 }
 
 std::size_t Host::route_count() const noexcept {
@@ -1461,7 +1474,11 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
         // 先改绑、再摘除：摘除到目标就绪之间 post 会投到目标并因会话缺失失败
         // （调用方据 migrating 标记得到 409 重试）；反过来则会继续投进已冻结
         // 的源，命令凭空消失。
-        (void)router->rebind(k, target_shard);
+        // 默认路由不写路由表（见 note_route）；首次迁移时 rebind 找不到绑定，
+        // 必须补一条“偏离默认”的绑定，否则目标恢复后 loop_of 仍回落到默认分片。
+        if (!router->rebind(k, target_shard).has_value()) {
+            (void)router->bind(k, target_shard);
+        }
         src->drop_session(id);   // 释放 store：目标才能打开同一目录
 
         auto holder = std::make_shared<MigrationPlan>(std::move(plan.value()));

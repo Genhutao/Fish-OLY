@@ -29,6 +29,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -165,6 +166,45 @@ Reply http_call(const uint16_t port, const http::verb method, const std::string&
     return {static_cast<unsigned>(res.result_int()), std::move(res.body())};
 }
 
+// 压测负载的连接必须复用：每请求新建 socket 会在 10 万次请求下制造大量
+// TIME_WAIT/端口压力，把“引擎吞吐”测成“连接建立与回收”。服务端 run_conn
+// 本身按 HTTP/1.1 keep-alive 循环，这里保持一条每线程/每节点的长连接。
+struct ClientConn {
+    net::io_context ioc;
+    tcp::socket sock{ioc};
+    beast::flat_buffer buf;
+    bool open = false;
+
+    void connect(const uint16_t port) {
+        sock.connect({net::ip::make_address("127.0.0.1"), port});
+        sock.set_option(tcp::no_delay(true));
+        open = true;
+    }
+
+    void close() noexcept {
+        if (!open) return;
+        boost::system::error_code ec;
+        sock.close(ec);
+        open = false;
+    }
+
+    Reply call(const http::verb method, const std::string& target, const std::string& body,
+               const std::vector<std::pair<std::string, std::string>>& hdrs) {
+        http::request<http::string_body> req{method, target, 11};
+        req.set(http::field::host, "127.0.0.1");
+        for (const auto& [k, v] : hdrs) req.set(k, v);
+        if (!body.empty()) {
+            req.set(http::field::content_type, "application/json");
+            req.body() = body;
+            req.prepare_payload();
+        }
+        http::write(sock, req);
+        http::response<http::string_body> res;
+        http::read(sock, buf, res);
+        return {static_cast<unsigned>(res.result_int()), std::move(res.body())};
+    }
+};
+
 struct Node {
     std::unique_ptr<api::Server> server;
     uint16_t port = 0;
@@ -295,6 +335,7 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         nodes.push_back(Node{std::move(*srv), 0, {}});
     }
     // 会话创建与节点装配分离：所有节点先建会话，避免建场耗时被首个节点单独承担。
+    const auto build_t0 = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < o.sessions; ++i) {
         auto& node = nodes[i % nodes.size()];
         auto& s = *node.server;
@@ -317,7 +358,13 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
                          created.error().code.c_str(), created.error().message.c_str());
             return {};
         }
-        trace_stage("session-create");
+        if (i == 0 || (i + 1) % 10000 == 0 || i + 1 == o.sessions) {
+            const auto ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - build_t0)
+                                .count();
+            std::fprintf(stderr, "scale progress sessions=%zu/%zu handles=%zu elapsed_ms=%.0f\n",
+                         i + 1, o.sessions, process_handles(), ms);
+        }
         s.allow(sid, root);
         node.sessions.push_back(sid);
     }
@@ -397,6 +444,7 @@ int main(const int argc, char** argv) {
     for (std::size_t t = 0; t < o.clients; ++t) {
         workers.emplace_back([&, t] {
             per_thread[t].reserve(o.requests / o.clients + 2);
+            std::unordered_map<uint16_t, std::unique_ptr<ClientConn>> conns;
             for (;;) {
                 const auto i = next.fetch_add(1);
                 if (i >= o.requests) break;
@@ -404,10 +452,24 @@ int main(const int argc, char** argv) {
                 const auto sid = node.sessions[(i / nodes.size()) % node.sessions.size()];
                 const std::string body = R"({"text":"压测消息 )" + std::to_string(i) + R"("})";
                 const auto a = std::chrono::steady_clock::now();
-                const auto res = http_call(
-                    node.port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
-                    body, {{"Authorization", "Bearer tok-root"},
-                           {"Idempotency-Key", "scale-" + std::to_string(i)}});
+                Reply res;
+                try {
+                    auto& conn = conns[node.port];
+                    if (!conn) {
+                        conn = std::make_unique<ClientConn>();
+                        conn->connect(node.port);
+                    }
+                    res = conn->call(
+                        http::verb::post, "/v1/sessions/" + sid.str() + "/messages", body,
+                        {{"Authorization", "Bearer tok-root"},
+                         {"Idempotency-Key", "scale-" + std::to_string(i)}});
+                } catch (...) {
+                    // 服务端关闭/连接失效：下一条请求重连；本条计为错误。
+                    if (auto it = conns.find(node.port); it != conns.end()) {
+                        it->second->close();
+                        it->second.reset();
+                    }
+                }
                 const auto b = std::chrono::steady_clock::now();
                 per_thread[t].push_back(
                     std::chrono::duration<double, std::micro>(b - a).count());

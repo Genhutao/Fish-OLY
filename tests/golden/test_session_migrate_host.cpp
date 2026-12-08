@@ -89,11 +89,11 @@ TEST_CASE("迁移装配：运行期跨分片交接与路由改绑", "[golden][mi
     for (int i = 1; i <= 8; ++i) lines.push_back("第" + std::to_string(i) + "句");
     REQUIRE(host->attach_autonomy(sess, alice,
                                   std::make_unique<session::ScriptedDriver>(lines, 1, 0)));
-    // 装配期绑定 = M0 取模（两者同值，故 bind 无行为差异）
+    // 默认路由 = M0 取模，不写路由表（路由表只保存迁移偏离项）。
     const auto from = host->loop_of(sess);
     REQUIRE(from.has_value());
     CHECK(*from == session::SessionRuntime::key(sess) % 4);
-    CHECK(host->route_count() == 1);
+    CHECK(host->route_count() == 0);
 
     const std::size_t target = (*from + 2) % 4;
     const auto load_from_before = host->shard(*from).load();
