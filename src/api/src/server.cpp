@@ -40,6 +40,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -668,12 +669,18 @@ struct Server::Impl {
     };
     std::unordered_map<SessionId, StrictSession> strict_sessions_;
     // 被常驻预算回收的会话（读面已释放、可安全重新激活）。它与“从未装配”
-    // 必须区分：后者订阅/读历史应继续 unavailable，不能被激活动作造出运行时。
-    std::unordered_set<SessionId> evicted_strict_;
-    std::deque<SessionId> evicted_strict_order_;
-    static constexpr std::size_t kEvictedTrackCap = 16384;
+    // 必须区分：后者订阅/读历史应继续 unavailable，不能被读请求造出运行时。
+    // 用 list+位置索引做精确 LRU：会话会反复“激活→再回收”，若只追加 deque，
+    // 陈旧条目会在超过上限后把仍在集合里的会话误删（10k 全量后核对 0/8）。
+    // 上限按 1M 会话留足（100k 目标约 8 MB）；超出后最旧条目失去自动激活资格。
+    std::list<SessionId> evicted_strict_lru_;
+    std::unordered_map<SessionId, std::list<SessionId>::iterator> evicted_strict_pos_;
+    static constexpr std::size_t kEvictedTrackCap = 1'000'000;
     std::unordered_map<CommandId, ReceiptStatus> pending_receipts_;
     std::unordered_map<CommandId, ReceiptStatus> committed_receipts_;
+    // 按会话的持久回执计数：激活重绑时只读本会话，不扫描全局回执表。
+    std::unordered_map<SessionId, std::size_t> pending_by_session_;
+    std::unordered_map<SessionId, std::size_t> committed_by_session_;
     std::unique_ptr<net::thread_pool> strict_read_pool_;
     std::atomic<std::size_t> strict_reads_{0};
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
@@ -818,26 +825,43 @@ struct Server::Impl {
         const std::scoped_lock lock(cmd_mu_);
         const events::StreamRef expected{events::StreamKind::Session, sid.bytes()};
         if (!reader || reader->stream_ref() != expected) return;
+        if (const auto it = strict_sessions_.find(sid);
+            it != strict_sessions_.end() && it->second.reader && it->second.reader != reader) {
+            return;   // 活读面已绑定另一 reader：不摘可激活标记，也不建空条目
+        }
         auto& stream = strict_sessions_[sid];
-        evicted_strict_.erase(sid);   // 读面已重绑，恢复可激活状态
-        if (stream.reader && stream.reader != reader) return;
+        // 读面已重绑，撤销“可激活”状态；同时摘掉 LRU 位置，避免陈旧条目。
+        if (const auto pos = evicted_strict_pos_.find(sid); pos != evicted_strict_pos_.end()) {
+            evicted_strict_lru_.erase(pos->second);
+            evicted_strict_pos_.erase(pos);
+        }
         if (!stream.reader) stream.reader = std::move(reader);
         if (!stream.next || next > *stream.next) stream.next = next;
         // The per-session counters die with an evicted entry; the global receipt
-        // index survives. Recompute instead of trusting stale counters.
-        for (const auto& r : receipts) pending_receipts_.erase(r.id);
-        stream.pending = 0;
-        stream.committed = 0;
-        for (const auto& [id, st] : pending_receipts_) {
-            if (st.sid == sid) ++stream.pending;
-        }
-        for (const auto& [id, st] : committed_receipts_) {
-            if (st.sid == sid) ++stream.committed;
+        // index survives. Recompute from per-session counts instead of scanning
+        // every receipt of every session (that made cold activation O(total)).
+        for (const auto& r : receipts) {
+            if (pending_receipts_.erase(r.id) != 0) {
+                if (auto p = pending_by_session_.find(sid);
+                    p != pending_by_session_.end() && p->second != 0) {
+                    --p->second;
+                }
+            }
         }
         for (const auto& r : receipts) {
             if (committed_receipts_.try_emplace(r.id, ReceiptStatus{sid, r.actor, r.digest, r.seq}).second) {
-                ++stream.committed;
+                ++committed_by_session_[sid];
             }
+        }
+        if (const auto p = pending_by_session_.find(sid); p != pending_by_session_.end()) {
+            stream.pending = p->second;
+        } else {
+            stream.pending = 0;
+        }
+        if (const auto c = committed_by_session_.find(sid); c != committed_by_session_.end()) {
+            stream.committed = c->second;
+        } else {
+            stream.committed = 0;
         }
     }
 
@@ -847,18 +871,18 @@ struct Server::Impl {
     void forget_strict_session(const SessionId sid) {
         const std::scoped_lock lock(cmd_mu_);
         strict_sessions_.erase(sid);
-        if (evicted_strict_.insert(sid).second) {
-            evicted_strict_order_.push_back(sid);
-            if (evicted_strict_order_.size() > kEvictedTrackCap) {
-                evicted_strict_.erase(evicted_strict_order_.front());
-                evicted_strict_order_.pop_front();
-            }
+        if (evicted_strict_pos_.contains(sid)) return;
+        evicted_strict_lru_.push_back(sid);
+        evicted_strict_pos_.emplace(sid, std::prev(evicted_strict_lru_.end()));
+        if (evicted_strict_lru_.size() > kEvictedTrackCap) {
+            evicted_strict_pos_.erase(evicted_strict_lru_.front());
+            evicted_strict_lru_.pop_front();
         }
     }
 
     bool strict_evicted(const SessionId sid) const {
         const std::scoped_lock lock(cmd_mu_);
-        return evicted_strict_.contains(sid);
+        return evicted_strict_pos_.contains(sid);
     }
 
     void receipt_retryable_drop(const SessionId sid, const CommandId id, const PrincipalId actor,
@@ -869,6 +893,10 @@ struct Server::Impl {
             it->second.digest == digest) {
             pending_receipts_.erase(it);
             --strict_sessions_.at(sid).pending;
+            if (auto p = pending_by_session_.find(sid);
+                p != pending_by_session_.end() && p->second != 0) {
+                --p->second;
+            }
         }
     }
 
@@ -942,9 +970,14 @@ struct Server::Impl {
                      pending->second.digest != **digest)) return;
                 committed_receipts_.emplace(e.command, ReceiptStatus{sid, e.actor, **digest, e.seq});
                 ++stream.committed;
+                ++committed_by_session_[sid];
                 if (pending != pending_receipts_.end()) {
                     pending_receipts_.erase(pending);
                     --stream.pending;
+                    if (auto p = pending_by_session_.find(sid);
+                        p != pending_by_session_.end() && p->second != 0) {
+                        --p->second;
+                    }
                 }
             } else if (!e.command.is_nil() && pending == pending_receipts_.end() &&
                        !committed_receipts_.contains(e.command)) {
@@ -3331,7 +3364,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 const auto it = impl.strict_sessions_.find(*sid);
                 missing = it == impl.strict_sessions_.end() || !it->second.next ||
                           !it->second.reader;
-                evicted = impl.evicted_strict_.contains(*sid);
+                evicted = impl.evicted_strict_pos_.contains(*sid);
             }
             if (missing) {
                 if (evicted && host->activate_async(*sid)) {
@@ -3371,9 +3404,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 impl.pending_receipts_.size() >= kCmdCap) {
                 return err_res(429, "receipt_capacity", "durable receipt capacity reached");
             }
-            impl.pending_receipts_.emplace(cid, ReceiptStatus{*sid, *actor, c.receipt_digest, {}});
+            const bool inserted =
+                impl.pending_receipts_.emplace(cid, ReceiptStatus{*sid, *actor, c.receipt_digest, {}}).second;
+            if (inserted) ++impl.pending_by_session_[*sid];
             if (!host->post(*sid, std::move(c))) {
-                impl.pending_receipts_.erase(cid);
+                if (inserted) {
+                    impl.pending_receipts_.erase(cid);
+                    if (auto p = impl.pending_by_session_.find(*sid);
+                        p != impl.pending_by_session_.end() && p->second != 0) {
+                        --p->second;
+                    }
+                }
                 return err_res(429, "rate_limited", "session inbox full");
             }
             ++stream.pending;

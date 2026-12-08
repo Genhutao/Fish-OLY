@@ -62,6 +62,8 @@ struct Options {
     std::size_t max_rss_mb = 6144;     // hard job-object cap; never thrash the host
     std::size_t rate = 0;              // offered requests/sec; 0 = unthrottled
     bool snapshots = true;
+    bool shared = false;               // shared journal + durable receipts
+    bool log_warn = false;             // diagnostics: surface activation/eviction warnings
     std::string out = "bench/results/scale.json";
 };
 
@@ -118,6 +120,10 @@ bool parse_args(const int argc, char** argv, Options& o) {
             o.out = val;
         } else if (key == "--no-snapshot") {
             o.snapshots = false;
+        } else if (key == "--shared") {
+            o.shared = true;
+        } else if (key == "--log-warn") {
+            o.log_warn = true;
         } else {
             std::fprintf(stderr, "scale unknown arg: %s\n", a.c_str());
             return false;
@@ -310,6 +316,12 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         cfg.tick_period_ms = static_cast<uint32_t>(o.tick_ms);
         cfg.snapshot_period_ms = o.snapshots ? 30000 : 0;
         cfg.max_resident_sessions = o.max_resident;
+        if (o.shared) {
+            // 共享日志 + 持久回执：写路径只有一个 journal 写者，读面按会话
+            // 重绑；这与段模式的资源曲线是两套形态，必须单独测量。
+            cfg.shared_session_journal = true;
+            cfg.durable_message_receipts = true;
+        }
         // 写额度是内存/背压参数，不能随请求数线性放大。
         cfg.writer_capacity = std::min<std::size_t>(4096, std::max<std::size_t>(128, o.requests / 8));
         cfg.platform_owner = root;
@@ -363,6 +375,27 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
     for (auto& node : nodes) {
         node.server->identity_shard().publish_now();
         node.server->auth().register_token("tok-root", root);
+        if (o.shared) {
+            // 共享日志的会话装配必须在监听前完成：genesis 由单写者 journal
+            // 追加，启动后再写会让身份事件与 genesis 交错。超过常驻预算的
+            // 会话在这里按 LRU 回收，加载阶段再按需激活。
+            auto& host = node.server->bootstrap_host();
+            std::size_t opened = 0;
+            for (const auto sid : node.sessions) {
+                const auto r = host.open_session(sid, 0);
+                if (!r) {
+                    std::fprintf(stderr, "open_session failed at %zu/%zu: %s: %s\n", opened,
+                                 node.sessions.size(), r.error().code.c_str(),
+                                 r.error().message.c_str());
+                    return {};
+                }
+                ++opened;
+                if (opened % 1000 == 0) {
+                    std::fprintf(stderr, "scale shared-bootstrap opened=%zu/%zu handles=%zu\n",
+                                 opened, node.sessions.size(), process_handles());
+                }
+            }
+        }
         trace_stage("before-start");
         const auto started = node.server->start();
         if (!started) {
@@ -372,6 +405,8 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         trace_stage("after-start");
         node.port = *started;
     }
+    // 共享形态已在启动前装配完；段形态才需要把 runtime 装配分摊到各 loop。
+    if (o.shared) return nodes;
 
     struct BuildProgress {
         std::atomic<std::size_t> created{0};
@@ -441,17 +476,17 @@ void append_result(const std::string& out, const bj::object& run) {
 }   // namespace
 
 int main(const int argc, char** argv) {
-    // 压测只收结构化结果；引擎日志默认静音，避免 IO 把待测延迟污染。
-    log::init(log::Level::Error, nullptr, 512, 0);
     Options o;
     if (!parse_args(argc, argv, o)) return 2;
+    // 压测只收结构化结果；引擎日志默认静音，避免 IO 把待测延迟污染。
+    log::init(o.log_warn ? log::Level::Warn : log::Level::Error, nullptr, 512, 0);
     cap_process_memory(o.max_rss_mb);
     auto peak = start_peak_sampler();
     std::fprintf(stderr,
                  "scale args sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
-                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu\n",
+                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu shared=%d\n",
                  o.sessions, o.shards, o.nodes, o.clients, o.requests, o.tick_ms, o.idle_ms,
-                 o.max_resident, o.max_rss_mb, o.rate);
+                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0);
     const auto root = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto dir = fs::temp_directory_path() /
                      ("oly-scale-" + UlidFactory{}.next().str());
@@ -505,22 +540,32 @@ int main(const int argc, char** argv) {
                 const std::string body = R"({"text":"压测消息 )" + std::to_string(i) + R"("})";
                 const auto a = std::chrono::steady_clock::now();
                 Reply res;
-                try {
-                    auto& conn = conns[node.port];
-                    if (!conn) {
-                        conn = std::make_unique<ClientConn>();
-                        conn->connect(node.port);
+                // 共享形态：命中被回收会话时 API 返回 503 session_activating，
+                // 客户端带同一幂等键短重试；重试延迟计入总延迟。
+                for (int attempt = 0;; ++attempt) {
+                    try {
+                        auto& conn = conns[node.port];
+                        if (!conn) {
+                            conn = std::make_unique<ClientConn>();
+                            conn->connect(node.port);
+                        }
+                        std::vector<std::pair<std::string, std::string>> hdrs{
+                            {"Authorization", "Bearer tok-root"},
+                            {"Idempotency-Key", "scale-" + std::to_string(i)}};
+                        if (o.shared) hdrs.emplace_back("X-OLY-Durable-Receipt", "1");
+                        res = conn->call(
+                            http::verb::post, "/v1/sessions/" + sid.str() + "/messages", body,
+                            hdrs);
+                    } catch (...) {
+                        // 服务端关闭/连接失效：下一条请求重连；本条计为错误。
+                        if (auto it = conns.find(node.port); it != conns.end()) {
+                            it->second->close();
+                            it->second.reset();
+                        }
+                        break;
                     }
-                    res = conn->call(
-                        http::verb::post, "/v1/sessions/" + sid.str() + "/messages", body,
-                        {{"Authorization", "Bearer tok-root"},
-                         {"Idempotency-Key", "scale-" + std::to_string(i)}});
-                } catch (...) {
-                    // 服务端关闭/连接失效：下一条请求重连；本条计为错误。
-                    if (auto it = conns.find(node.port); it != conns.end()) {
-                        it->second->close();
-                        it->second.reset();
-                    }
+                    if (!o.shared || res.status != 503 || attempt >= 200) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
                 const auto b = std::chrono::steady_clock::now();
                 const auto lat_us = std::chrono::duration<double, std::micro>(b - a).count();
@@ -615,6 +660,7 @@ int main(const int argc, char** argv) {
                    {"verified", verified},
                    {"sampled", sampled},
                    {"max_resident", o.max_resident},
+                   {"shared", o.shared},
                    {"peak_handles", peak->handles.load(std::memory_order_relaxed)},
                    {"peak_ws_mb", peak->ws_mb.load(std::memory_order_relaxed)}};
     append_result(o.out, run);

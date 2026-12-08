@@ -1596,6 +1596,13 @@ Result<std::size_t> Host::recover_shared_sessions() {
                 return unexpected(added.error());
             }
         }
+        // 发现不是“全部装配”：常驻预算之外的会话只补注册表，保持非驻留，
+        // 由读/写按需激活。启动时把它们全部 open 会挤掉预算内的会话，并在
+        // 第二轮装配里擦掉“可激活”标记（10k 冷扫 3200 个 503 的根因）。
+        if (shard.residency_limited() && shard.sessions_.size() >= shard.max_resident_) {
+            if (shard.on_session_evicted_) shard.on_session_evicted_(id);
+            continue;
+        }
         if (auto opened = shard.open_session(id, 0); !opened) {
             return unexpected(opened.error());
         }
