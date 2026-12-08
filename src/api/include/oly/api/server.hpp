@@ -109,7 +109,7 @@ struct ServerConfig {
     bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
     bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
     std::size_t session_loops = 2;
-    // 每分片常驻 runtime 上限（段模式必须为正值）。超出后按 LRU 回收空闲 runtime；
+    // 每分片常驻 runtime 上限（必须为正值）。超出后按 LRU 回收空闲 runtime；
     // 回收只释放运行态与段句柄，会话仍由注册表/日志保有，下一次命令按需恢复。
     // 这是"总量"与"活跃数"分离的边界：内存/句柄不随休眠会话总数增长。
     // 段模式每会话持有一个 stdio 流，进程总量受 CRT 上限约束；Server::create
@@ -419,6 +419,11 @@ private:
     std::shared_ptr<logdb::StreamLog> identity_store_;   // shared WAL Identity stream
     uint64_t identity_seq_ = 0;                          // identity-loop owned after start
     std::vector<std::pair<domain::SessionId, bool>> identity_canon_locks_;
+    // 逐条 mutation 事件 + 周期全量检查点：事件保证单条 O(1) 持久化，
+    // 检查点只做压缩，避免顺序建场 O(N²)。计数只在身份 loop 上推进。
+    std::size_t identity_mutations_since_checkpoint_ = 0;
+    bool identity_checkpoint_due_ = false;
+    bool persist_identity_event(std::vector<std::byte> payload);
     bool persist_identity_snapshot();
     std::unique_ptr<exec::LoopPool> session_pool_;
     std::unique_ptr<exec::LoopPool> identity_pool_;

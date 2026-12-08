@@ -157,11 +157,11 @@ Shard::Shard(const Deps deps, Channel&& ch)
       receipt_retryable_drop_(deps.receipt_retryable_drop),
       receipt_ready_dispatch_(deps.durable_message_receipts && deps.receipt_ready_dispatch),
       receipt_timing_(deps.durable_message_receipts && deps.receipt_timing) {
-    // 共享日志与持久回执的读面绑定运行时的 StreamReader/回执声明；这两类形态
-    // 暂不回收（显式保持全驻留）。段模式按预算回收空闲 runtime。
-    max_resident_ = (deps.shared_session_journal || deps.durable_message_receipts)
-                        ? 0
-                        : deps.max_resident_sessions;
+    // 三种形态都按预算回收空闲 runtime。共享/回执形态的读面由 API 侧的
+    // on_session_evicted 同步释放，并在下一次激活时由 publish_receipt_bootstrap
+    // 重新绑定（读面不持有被回收的运行态）。
+    max_resident_ = deps.max_resident_sessions;
+    on_session_evicted_ = std::move(deps.on_session_evicted);
     if (receipt_ready_dispatch_) {
         writer_credit_waiter_ = std::make_shared<const exec::WriterCreditWaiter>(
             exec::WriterCreditWaiter{deps.writer_credit_owner,
@@ -382,8 +382,7 @@ bool Shard::post(const domain::SessionId to, Command cmd, const bool background)
         (receipt_ready_dispatch_ && stopping_.load(std::memory_order_acquire))) return false;
     // 非驻留会话要靠激活队列承载；队列满时在入口显式拒绝（429），
     // 不让命令进入通道后再被静默丢弃。resident_ 是跨线程 RCU 读面。
-    if (!shared_session_journal_ && !durable_message_receipts_ &&
-        !resident_.contains(SessionRuntime::key(to)) &&
+    if (!resident_.contains(SessionRuntime::key(to)) &&
         activation_backlog_.load(std::memory_order_relaxed) >= kMaxActivationDeliveries) {
         return false;
     }
@@ -436,7 +435,7 @@ void Shard::on_receipt_batch_confirmed(const uint64_t key) {
 void Shard::run_ready() {
     if (shared_owner_closed() || stopping_.load(std::memory_order_acquire)) return;
     try {
-        pump_inbox(kReadyInboxBudget, /*collect_ready=*/true);
+        pump_inbox(kReadyInboxBudget);
         // Consume only this turn's work. Any continuation goes to the tail and yields to io_.
         drain_ready_sessions(kReadySessionBudget);
     } catch (...) {
@@ -541,8 +540,10 @@ void Shard::on_beat(const uint64_t now_ms) {
     last_beat_ms_ = now_ms;   // D1：新会话时间锚 = 本分片拍域当前时刻（单调）
     const auto t0 = std::chrono::steady_clock::now();
 
-    pump_inbox(receipt_ready_dispatch_ ? kReadyInboxBudget : std::numeric_limits<std::size_t>::max(),
-               receipt_ready_dispatch_);   // 先收交互输入（绝对优先于拍驱动，01 §3）
+    // 先收交互输入（绝对优先于拍驱动，01 §3）。ready 模式限量，保证唤醒后
+    // 还能回到 io；普通模式一次清空通道。
+    pump_inbox(receipt_ready_dispatch_ ? kReadyInboxBudget
+                                       : std::numeric_limits<std::size_t>::max());
 
     for (const auto due : wheel_.advance(now_ms)) {
         due_seen_.fetch_add(1, std::memory_order_relaxed);
@@ -573,41 +574,31 @@ void Shard::on_beat(const uint64_t now_ms) {
                           dr.error().code, rt->session().head_seq);
         }
     }
-    // 入站命令不必等轮式拍：有滞留即排空（交互延迟 ≤ 1 拍的兜底）。
-    // ready 模式先消费 inbox 刚收集的就绪键；其余会话只做有界轮转补漏，
-    // 不再每拍扫描全部驻留会话（P-D：固定活跃数时拍成本不随休眠会话数增长）。
-    if (receipt_ready_dispatch_) {
-        drain_ready_sessions(kReadySessionBudget);
-        constexpr std::size_t kFallbackScanBudget = 256;
-        for (std::size_t i = 0; i < kFallbackScanBudget; ++i) {
-            auto it = fallback_has_cursor_
-                          ? session_ring_.upper_bound(fallback_cursor_key_)
-                          : session_ring_.begin();
-            if (it == session_ring_.end()) {
-                fallback_has_cursor_ = false;
-                break;
-            }
-            const auto key = *it;
-            fallback_cursor_key_ = key;
-            fallback_has_cursor_ = true;
-            const auto found = sessions_.find(key);
-            if (found == sessions_.end()) continue;
-            auto& rt = *found->second;
-            // A dropped completion notification must not strand a confirmed slot, even if
-            // the wheel is paused and no new commands are pending.
-            const bool completion_ready = rt.in_flight_ != nullptr &&
-                rt.in_flight_->done.load(std::memory_order_acquire);
-            if (rt.pending() > 0 || (durable_message_receipts_ && !rt.pending_facts_.empty()) ||
-                completion_ready) {
-                (void)rt.drain_async(64);
-            }
+    // 入站命令不必等轮式拍：先消费 inbox 刚收集的就绪键（两种模式同一路径）。
+    // 其余会话只做有界轮转补漏，不再每拍扫描全部驻留会话——固定活跃数时，
+    // 拍成本不随休眠会话总数增长（P-D）。
+    drain_ready_sessions(kReadySessionBudget);
+    constexpr std::size_t kFallbackScanBudget = 256;
+    for (std::size_t i = 0; i < kFallbackScanBudget; ++i) {
+        auto it = fallback_has_cursor_
+                      ? session_ring_.upper_bound(fallback_cursor_key_)
+                      : session_ring_.begin();
+        if (it == session_ring_.end()) {
+            fallback_has_cursor_ = false;
+            break;
         }
-    } else {
-        for (auto& [key, rt] : sessions_) {
-            (void)key;
-            if (rt->pending() > 0 || (durable_message_receipts_ && !rt->pending_facts_.empty())) {
-                (void)rt->drain_async(64);
-            }
+        const auto key = *it;
+        fallback_cursor_key_ = key;
+        fallback_has_cursor_ = true;
+        const auto found = sessions_.find(key);
+        if (found == sessions_.end()) continue;
+        auto& rt = *found->second;
+        // A dropped completion notification must not strand a confirmed slot, even if
+        // the wheel is paused and no new commands are pending.
+        const bool completion_ready = rt.in_flight_ != nullptr &&
+            rt.in_flight_->done.load(std::memory_order_acquire);
+        if (rt.pending() > 0 || !rt.pending_facts_.empty() || completion_ready) {
+            (void)rt.drain_async(64);
         }
     }
 
@@ -702,7 +693,6 @@ SessionRuntime* Shard::session(const domain::SessionId id) noexcept {
 }
 
 bool Shard::drop_session(const domain::SessionId id) {
-    if (shared_session_journal_) return false;   // Shared runtimes are resident until Host shutdown.
     const uint64_t k = SessionRuntime::key(id);
     // 先注销归档/复制：在途 pass 已持有 store 的 shared_ptr，注销后仍能安全读完
     // 本代段存储（不会悬垂，也不会把"已摘除的会话"继续往外送）。
@@ -722,6 +712,9 @@ bool Shard::drop_session(const domain::SessionId id) {
         resident_.erase(k);   // 与 sessions_ 同步摘除驻留标记
         wheel_.remove(k);     // 摘槽：否则回收后的 key 仍会每拍到期并被跳过
         untouch_resident(k);
+        // API 侧的 StreamReader/回执索引不是 runtime 的成员；不同步释放就会
+        // 把已回收会话的读面句柄留在缓存里。迁移/交接路径由同一钩子按需处理。
+        if (on_session_evicted_) on_session_evicted_(id);
     }
     return removed;
 }
@@ -761,10 +754,14 @@ bool Shard::evict_one_idle() {
             continue;
         }
         if (const auto q = rt.quiesce(); !q) {
-            OLY_LOG_WARN(session, "resident evict quiesce_failed sid_key={} code={}", key,
-                         q.error().code);
-            ++it;
-            continue;
+            // 引导期（共享 owner 尚未开放）quiesce 会拒绝；只要 evictable()
+            // 仍成立就没有未收口工作，可以安全摘除。否则保留到下一拍。
+            if (!rt.evictable()) {
+                OLY_LOG_WARN(session, "resident evict quiesce_failed sid_key={} code={}", key,
+                             q.error().code);
+                ++it;
+                continue;
+            }
         }
         if (!rt.evictable()) {
             ++it;
@@ -822,6 +819,7 @@ void Shard::activate_pending() {
         pending_activation_.erase(it);
         pending_activation_deliveries_ -= queued.size();
         activation_backlog_.store(pending_activation_deliveries_, std::memory_order_relaxed);
+        activation_requested_.erase(key);   // 本次恢复已覆盖读面/写面的激活请求
 
         auto found = sessions_.find(key);
         if (found == sessions_.end()) {
@@ -1064,7 +1062,7 @@ bool Shard::quiesce_impl(const std::function<bool()>& shared_exclusive) {
     return !shared_exclusive || shared_exclusive();
 }
 
-void Shard::pump_inbox(std::size_t limit, const bool collect_ready) {
+void Shard::pump_inbox(std::size_t limit) {
     Delivery d;
     while (limit-- > 0) {
         bool got = false;
@@ -1089,10 +1087,17 @@ void Shard::pump_inbox(std::size_t limit, const bool collect_ready) {
                 }
             };
             if (it == sessions_.end() || it->second->id_ != d.sid) {
+                // 非驻留但注册表存在：先恢复，读面由 receipt_bootstrap 重绑，
+                // 再按序投递。在线建流尚未完成时仍按可重试丢弃处理。
+                if (it == sessions_.end() && registry_->session(d.sid) != nullptr &&
+                    !pending_creates_.contains(key)) {
+                    queue_for_activation(std::move(d));
+                    continue;
+                }
                 report_drop();
                 continue;
             }
-            if (collect_ready) note_ready(key);
+            note_ready(key);   // 两种调度模式共用 ready 队列
             const auto result = d.background ? it->second->enqueue_background(std::move(d.cmd))
                                              : it->second->enqueue(std::move(d.cmd));
             using Enqueue = SessionRuntime::Enqueue;
@@ -1103,10 +1108,8 @@ void Shard::pump_inbox(std::size_t limit, const bool collect_ready) {
             continue;
         }
         if (it == sessions_.end()) {
-            // 段模式：注册表仍有该会话 → 按需激活（先恢复，再按序投递）。
-            // 共享/回执形态保持全驻留，不进入激活路径（见 Shard 构造的预算禁用）。
-            if (!shared_session_journal_ && !durable_message_receipts_ &&
-                registry_->session(d.sid) != nullptr) {
+            // 注册表仍有该会话 → 按需激活（先恢复，再按序投递）。
+            if (registry_->session(d.sid) != nullptr && !pending_creates_.contains(key)) {
                 queue_for_activation(std::move(d));
                 continue;
             }
@@ -1120,7 +1123,7 @@ void Shard::pump_inbox(std::size_t limit, const bool collect_ready) {
             continue;
         }
         touch_resident(key);
-        if (collect_ready) note_ready(key);
+        note_ready(key);
         const auto r = d.background ? it->second->enqueue_background(std::move(d.cmd))
                                     : it->second->enqueue(std::move(d.cmd));
         (void)r;
@@ -1158,7 +1161,8 @@ Result<Host> Host::create(const Deps deps) {
                       deps.rebuild_driver, deps.rebuild_pre_step, deps.durable_message_receipts,
                       deps.receipt_bootstrap, deps.receipt_retryable_drop,
                       deps.receipt_ready_dispatch, deps.receipt_timing, i, deps.shared_session_journal,
-                      deps.autonomy_factory, deps.max_resident_sessions};
+                      deps.autonomy_factory, deps.max_resident_sessions,
+                      deps.on_session_evicted};
         auto sh = Shard::create(d);
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));
@@ -1234,6 +1238,30 @@ bool Host::recover_async(const domain::SessionId id,
     boost::asio::post(sh.io(), [&sh, id, done = std::move(done)]() mutable {
         auto rt = sh.recover_session(id, sh.beat_now_ms());
         done(rt ? Result<void>{} : unexpected(rt.error()));
+    });
+    return true;
+}
+
+bool Host::activate_async(const domain::SessionId id) {
+    if (shards_.empty()) return false;
+    Shard& sh = shard_for(id);
+    auto life = std::weak_ptr{sh.callback_life_};
+    boost::asio::post(sh.io(), [&sh, id, life] {
+        if (life.expired() || sh.shared_owner_closed() ||
+            sh.stopping_.load(std::memory_order_acquire)) return;
+        const auto key = SessionRuntime::key(id);
+        if (sh.sessions_.contains(key)) return;
+        // 在线建流尚未完成：等 finish_shared_create 落地，客户端短重试即可。
+        if (sh.pending_creates_.contains(key)) return;
+        constexpr std::size_t kMaxActivationRequests = 1024;
+        if (sh.activation_requested_.size() >= kMaxActivationRequests) return;
+        if (!sh.activation_requested_.insert(key).second) return;
+        auto opened = sh.open_session(id, sh.last_beat_ms_);
+        sh.activation_requested_.erase(key);
+        if (!opened) {
+            OLY_LOG_WARN(session, "activation request failed sid={} err={}", id.str(),
+                         opened.error().message);
+        }
     });
     return true;
 }

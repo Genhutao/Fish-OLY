@@ -1,5 +1,6 @@
 // 身份分片（01 §1）：单写者执行器、有界通道背压、原子快照发布（无锁读）
 #include <oly/exec/loop_pool.hpp>
+#include <oly/identity/codec.hpp>
 #include <oly/identity/shard.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -110,4 +111,70 @@ TEST_CASE("身份分片：真线程驱动（io 运行 → run() 协程消费）"
     REQUIRE(shard->applied() == 2);
     REQUIRE(shard->snapshot()->personas.size() == 1);
     REQUIRE(shard->snapshot()->persona(a.id) != nullptr);
+}
+
+TEST_CASE("身份 mutation 编解码：逐条事件可独立恢复", "[identity]") {
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto third = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FCX");
+    const auto sid = sid_of("01ARZ3NDEKTSV4RRFFQ69G5FDY");
+    const auto fork_sid = sid_of("01ARZ3NDEKTSV4RRFFQ69G5FEZ");
+
+    domain::Principal r;
+    r.id = r.owner = root;
+    domain::Principal p;
+    p.id = persona;
+    p.kind = domain::PrincipalKind::Persona;
+    p.owner = root;
+    domain::Principal t;
+    t.id = third;
+    t.owner = root;
+
+    domain::Session s;
+    s.id = sid;
+    s.owner = root;
+    s.canon = "压测庭院";
+    s.members.push_back({root, domain::SessionRole::Owner, 0});
+    s.members.push_back({persona, domain::SessionRole::Member, 0});
+
+    domain::Session fork = s;
+    fork.id = fork_sid;
+    fork.canon = "分叉庭院";
+
+    std::vector<Mutation> mutations;
+    mutations.emplace_back(AddPrincipalCmd{r});
+    mutations.emplace_back(AddPrincipalCmd{p});
+    mutations.emplace_back(AddPrincipalCmd{t});
+    mutations.emplace_back(
+        AddPersonaCmd{persona, root, domain::CardBody{"苍月千鹤", "锚", "描述"}});
+    mutations.emplace_back(PublishCardCmd{persona, domain::CardBody{"苍月千鹤·二", "锚二", "描述二"}});
+    mutations.emplace_back(CreateSessionCmd{s});
+    mutations.emplace_back(AddMemberCmd{sid, third, domain::SessionRole::Member});
+    mutations.emplace_back(SetRoleCmd{sid, third, domain::SessionRole::Admin});
+    mutations.emplace_back(ForkSessionCmd{sid, 3, fork, false});
+    mutations.emplace_back(DiscardBranchCmd{fork_sid});
+
+    domain::DomainRegistry restored;
+    std::vector<std::pair<domain::SessionId, bool>> locks;
+    for (const auto& m : mutations) {
+        const auto bytes = encode_mutation(m);
+        REQUIRE_FALSE(bytes.empty());
+        REQUIRE(apply_mutation(restored, bytes, &locks).has_value());
+    }
+    REQUIRE(restored.principal(root) != nullptr);
+    REQUIRE(restored.persona(persona) != nullptr);
+    REQUIRE(restored.persona(persona)->versions.size() == 2);
+    REQUIRE(restored.persona(persona)->head().name == "苍月千鹤·二");
+    REQUIRE(restored.session(sid) != nullptr);
+    REQUIRE(restored.session(sid)->member(third) != nullptr);
+    REQUIRE(restored.session(sid)->member(third)->role == domain::SessionRole::Admin);
+    REQUIRE(restored.session(fork_sid) != nullptr);
+    REQUIRE(locks.size() == 2);   // CreateSession + ForkSession
+
+    // 截断/多余字节都必须拒绝，不能把半个 mutation 当成成功。
+    const auto good = encode_mutation(CreateSessionCmd{s});
+    REQUIRE_FALSE(apply_mutation(restored, std::span<const std::byte>(good).first(3)).has_value());
+    std::vector<std::byte> trailing = good;
+    trailing.push_back(std::byte{0});
+    REQUIRE_FALSE(apply_mutation(restored, trailing).has_value());
 }

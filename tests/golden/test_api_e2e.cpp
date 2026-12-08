@@ -2907,3 +2907,117 @@ TEST_CASE("API e2e：记忆召回解释读面 + 谱系硬过滤（P1）", "[gold
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("共享日志：常驻预算回收后按需恢复并重绑读面", "[golden][api][shared-session-journal]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-shared-resident-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto first = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FDY").value();
+    const auto second = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FEZ").value();
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 1;   // 两个会话必须轮流被回收
+
+    const auto bootstrap = [&](api::Server& s) {
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(s.registry().add_principal(r).has_value());
+        domain::Principal p;
+        p.id = p.owner = peer;
+        REQUIRE(s.registry().add_principal(p).has_value());
+        for (const auto id : {first, second}) {
+            domain::Session sess;
+            sess.id = id;
+            sess.owner = root;
+            sess.canon = "常驻预算庭院";
+            sess.members.push_back({root, domain::SessionRole::Owner, 0});
+            sess.members.push_back({peer, domain::SessionRole::Member, 0});
+            REQUIRE(s.registry().create_session(sess).has_value());
+            s.allow(id, root);
+        }
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        auto& host = s.bootstrap_host();
+        for (const auto id : {first, second}) {
+            REQUIRE(host.open_session(id, 0).has_value());
+        }
+    };
+
+    const auto post_message = [&](const uint16_t port, const SessionId sid,
+                                  const std::string& key, const std::string& text) {
+        const std::string body = "{\"text\":\"" + text + "\"}";
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto res = http_call(port, http::verb::post,
+                                       "/v1/sessions/" + sid.str() + "/messages", body,
+                                       {{"Authorization", "Bearer root"},
+                                        {"X-OLY-Durable-Receipt", "1"},
+                                        {"Idempotency-Key", key}});
+            if (res.result_int() == 202) return true;
+            if (res.result_int() != 503) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+
+    const auto history_has = [&](const uint16_t port, const SessionId sid,
+                                 const std::string& text) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto res = http_call(port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+            if (res.result_int() == 200) {
+                const auto j = bj::parse(res.body());
+                for (const auto& m : j.at("messages").as_array()) {
+                    if (bj::value_to<std::string>(m.at("text")) == text) return true;
+                }
+            } else if (res.result_int() != 503) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        // 等拍泵按预算回收至少一个会话，再验证两条命令都能穿过激活窗口。
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        REQUIRE(post_message(*port, first, "resident-1", "alpha"));
+        REQUIRE(post_message(*port, second, "resident-2", "beta"));
+        REQUIRE(history_has(*port, first, "alpha"));
+        REQUIRE(history_has(*port, second, "beta"));
+        s.stop();
+    }
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        s.auth().register_token("root", root);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        REQUIRE(history_has(*port, first, "alpha"));
+        REQUIRE(history_has(*port, second, "beta"));
+        s.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

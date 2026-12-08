@@ -4,6 +4,7 @@
 
 #include "identity_snapshot.hpp"
 
+#include "oly/identity/codec.hpp"
 #include "oly/log/log.hpp"
 
 #include "oly/codec/codec.hpp"
@@ -666,6 +667,11 @@ struct Server::Impl {
         std::size_t committed = 0;
     };
     std::unordered_map<SessionId, StrictSession> strict_sessions_;
+    // 被常驻预算回收的会话（读面已释放、可安全重新激活）。它与“从未装配”
+    // 必须区分：后者订阅/读历史应继续 unavailable，不能被激活动作造出运行时。
+    std::unordered_set<SessionId> evicted_strict_;
+    std::deque<SessionId> evicted_strict_order_;
+    static constexpr std::size_t kEvictedTrackCap = 16384;
     std::unordered_map<CommandId, ReceiptStatus> pending_receipts_;
     std::unordered_map<CommandId, ReceiptStatus> committed_receipts_;
     std::unique_ptr<net::thread_pool> strict_read_pool_;
@@ -804,7 +810,8 @@ struct Server::Impl {
         }
     }
 
-    // Bind the verified prefix and receipts to one reader; strict sessions do not rebind live.
+    // Bind the verified prefix and receipts to one reader; a live strict session does
+    // not rebind, but an evicted one has no entry and is rebuilt here.
     void receipt_bootstrap(const SessionId sid, const uint64_t next,
                            const std::vector<session::MessageReceipt>& receipts,
                            std::shared_ptr<const logdb::StreamReader> reader) {
@@ -812,15 +819,46 @@ struct Server::Impl {
         const events::StreamRef expected{events::StreamKind::Session, sid.bytes()};
         if (!reader || reader->stream_ref() != expected) return;
         auto& stream = strict_sessions_[sid];
+        evicted_strict_.erase(sid);   // 读面已重绑，恢复可激活状态
         if (stream.reader && stream.reader != reader) return;
         if (!stream.reader) stream.reader = std::move(reader);
         if (!stream.next || next > *stream.next) stream.next = next;
+        // The per-session counters die with an evicted entry; the global receipt
+        // index survives. Recompute instead of trusting stale counters.
+        for (const auto& r : receipts) pending_receipts_.erase(r.id);
+        stream.pending = 0;
+        stream.committed = 0;
+        for (const auto& [id, st] : pending_receipts_) {
+            if (st.sid == sid) ++stream.pending;
+        }
+        for (const auto& [id, st] : committed_receipts_) {
+            if (st.sid == sid) ++stream.committed;
+        }
         for (const auto& r : receipts) {
             if (committed_receipts_.try_emplace(r.id, ReceiptStatus{sid, r.actor, r.digest, r.seq}).second) {
                 ++stream.committed;
-                if (pending_receipts_.erase(r.id) != 0) --stream.pending;
             }
         }
+    }
+
+    // Eviction hook (owner loop → API state): drop the reader binding so the segment
+    // handle is released. Pending/committed receipt facts stay in the global index
+    // and are re-associated by receipt_bootstrap after reactivation.
+    void forget_strict_session(const SessionId sid) {
+        const std::scoped_lock lock(cmd_mu_);
+        strict_sessions_.erase(sid);
+        if (evicted_strict_.insert(sid).second) {
+            evicted_strict_order_.push_back(sid);
+            if (evicted_strict_order_.size() > kEvictedTrackCap) {
+                evicted_strict_.erase(evicted_strict_order_.front());
+                evicted_strict_order_.pop_front();
+            }
+        }
+    }
+
+    bool strict_evicted(const SessionId sid) const {
+        const std::scoped_lock lock(cmd_mu_);
+        return evicted_strict_.contains(sid);
     }
 
     void receipt_retryable_drop(const SessionId sid, const CommandId id, const PrincipalId actor,
@@ -3283,6 +3321,27 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (decision.allow) c.text = bj::value_to<std::string>(*text);
         if (durable) c.receipt_digest = message_receipt_digest(c.text);
 
+        if (durable) {
+            // 读面可能因常驻预算被回收。先投递激活，再让客户端短重试；
+            // 不在锁内做恢复，也不把“正在激活”误报成永久不可用。
+            bool missing = false;
+            bool evicted = false;
+            {
+                const std::scoped_lock lock(impl.cmd_mu_);
+                const auto it = impl.strict_sessions_.find(*sid);
+                missing = it == impl.strict_sessions_.end() || !it->second.next ||
+                          !it->second.reader;
+                evicted = impl.evicted_strict_.contains(*sid);
+            }
+            if (missing) {
+                if (evicted && host->activate_async(*sid)) {
+                    return err_res(503, "session_activating",
+                                   "session is being activated; retry shortly");
+                }
+                return err_res(503, "unavailable", "verified session prefix unavailable");
+            }
+        }
+
         const std::scoped_lock lock(impl.cmd_mu_);
         if (durable) {
             const auto stream_it = impl.strict_sessions_.find(*sid);
@@ -3688,7 +3747,16 @@ awaitable<http::response<http::string_body>> strict_history(
     const auto decision = session_permission(impl, *sid, domain::Action::ReadSession, cred->principal);
     if (!decision.allow) co_return err_res(403, "forbidden", decision.reason);
     const auto proof = impl.strict_read_view(*sid);
-    if (!proof) co_return err_res(503, "unavailable", "verified session prefix unavailable");
+    if (!proof) {
+        // 被常驻预算回收：激活后重试；读面重绑发生在恢复完成时。
+        // 从未装配的会话仍返回 unavailable，不能靠读请求造出运行时。
+        if (auto* host = impl.host();
+            host != nullptr && impl.strict_evicted(*sid) && host->activate_async(*sid)) {
+            co_return err_res(503, "session_activating",
+                              "session is being activated; retry shortly");
+        }
+        co_return err_res(503, "unavailable", "verified session prefix unavailable");
+    }
 
     const auto before = std::min(query_num(query, "before_seq", ~0ull), proof->next);
     const auto limit = static_cast<std::size_t>(std::min<uint64_t>(
@@ -3838,7 +3906,12 @@ awaitable<void> subscribe_strict(Server::Impl& impl, const std::shared_ptr<WsCon
     detach();
     const auto proof = impl.strict_read_view(sid);
     if (!proof || proof->next == 0) {
-        error("unavailable");
+        if (auto* host = impl.host(); host != nullptr && impl.strict_evicted(sid)) {
+            (void)host->activate_async(sid);
+            error("activating");
+        } else {
+            error("unavailable");
+        }
         co_return;
     }
     if (since >= proof->next) {
@@ -4425,9 +4498,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                               "api_io_threads must be in [1,256] (got " +
                                   std::to_string(cfg.api_io_threads) + ")"));
     }
-    if (cfg.max_resident_sessions > kMaxResidentPerShard) {
+    if (cfg.max_resident_sessions == 0 || cfg.max_resident_sessions > kMaxResidentPerShard) {
         return unexpected(err("api:invalid-config",
-                              "max_resident_sessions must be <= 1000000 per shard"));
+                              "max_resident_sessions must be in [1,1000000] per shard"));
     }
     if (cfg.tick_period_ms == 0) {
         return unexpected(err("api:invalid-config", "tick_period_ms must be >= 1"));
@@ -4441,11 +4514,6 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
 #endif
     if (segment_mode) {
         constexpr std::size_t kMaxOpenSessionStreams = 6144;   // 8192 留出进程/日志余量
-        if (cfg.max_resident_sessions == 0) {
-            return unexpected(err("api:invalid-config",
-                                  "segment mode requires a finite max_resident_sessions; "
-                                  "unlimited residency exhausts stdio streams"));
-        }
         if (cfg.session_loops > kMaxOpenSessionStreams / cfg.max_resident_sessions) {
             return unexpected(err("api:invalid-config",
                                   "session_loops * max_resident_sessions must be <= 6144 "
@@ -4488,7 +4556,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     // 成员声明序：registry_ 在 identity_ 之前，析构逆序保证引用有效。
     identity::Shard::Deps id_deps{s->identity_pool_->at(0), 4096, &s->registry_};
     if (cfg.shared_session_journal) {
-        id_deps.on_identity_applied = [s = s.get()] { return s->persist_identity_snapshot(); };
+        id_deps.on_identity_applied = [s = s.get()](const identity::Mutation& m) {
+            return s->persist_identity_event(identity::encode_mutation(m));
+        };
     }
     auto shard = identity::Shard::create(std::move(id_deps));
     if (!shard) return unexpected(shard.error());
@@ -4582,18 +4652,43 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         auto identity = s->shared_session_journal_->bind(identity_stream_ref());
         if (!identity) return unexpected(identity.error());
         s->identity_store_ = std::move(*identity);
+        // 恢复 = 最近一次全量检查点 + 其后的逐条 mutation 事件。
+        // 事件是持久真相，检查点只做压缩；顺序创建不再每步写一份全表。
         auto checkpoint = s->identity_store_->read_tail(
             std::numeric_limits<uint64_t>::max(), 1, "identity.snapshot");
         if (!checkpoint) return unexpected(checkpoint.error());
+        uint64_t from = 0;
         if (!checkpoint->events.empty()) {
+            const auto& base = checkpoint->events.back();
             if (auto restored = detail::restore_identity_state(
-                    s->registry_, checkpoint->events.back().payload_bin,
-                    &s->identity_canon_locks_);
+                    s->registry_, base.payload_bin, &s->identity_canon_locks_);
                 !restored) {
                 return unexpected(restored.error());
             }
-            s->identity_seq_ = checkpoint->events.back().seq + 1;
+            from = base.seq + 1;
         }
+        const auto head = s->identity_store_->head_seq();
+        constexpr std::size_t kIdentityReplayBatch = 1024;
+        while (from < head) {
+            const auto want = static_cast<std::size_t>(
+                std::min<uint64_t>(kIdentityReplayBatch, head - from));
+            auto events = s->identity_store_->read_range(from, want);
+            if (!events || events->size() != want) {
+                return unexpected(err("identity:replay",
+                                      "identity stream is not contiguous at seq " +
+                                          std::to_string(from)));
+            }
+            for (const auto& e : *events) {
+                if (e.type != "identity.mutation") continue;   // 检查点由 tail 选取
+                if (auto applied = identity::apply_mutation(
+                        s->registry_, e.payload_bin, &s->identity_canon_locks_);
+                    !applied) {
+                    return unexpected(applied.error());
+                }
+            }
+            from += want;
+        }
+        s->identity_seq_ = head;
     }
 
     // 商业面（M3）：订阅是进程流事实的确定性派生，启动按 seq 逐条重放。
@@ -4715,6 +4810,11 @@ session::Host& Server::bootstrap_host() {
         d.autonomy_factory = autonomy_factory_;
         d.max_resident_sessions = cfg_.max_resident_sessions;
         if (cfg_.durable_message_receipts) {
+            d.on_session_evicted = [impl = impl_.get()](const SessionId sid) {
+                impl->forget_strict_session(sid);
+            };
+        }
+        if (cfg_.durable_message_receipts) {
             d.durable_message_receipts = true;
             d.receipt_ready_dispatch = cfg_.receipt_ready_dispatch;
             d.receipt_timing = cfg_.receipt_timing;
@@ -4789,6 +4889,54 @@ session::Host& Server::bootstrap_host() {
 void Server::allow(const domain::SessionId sid, const domain::PrincipalId who) {
     const std::scoped_lock lk(impl_->acl_mu);
     impl_->acl[domain::ulid_key(sid)].insert(domain::ulid_key(who));
+}
+
+bool Server::persist_identity_event(std::vector<std::byte> payload) {
+    if (!shared_session_journal_ || !identity_store_ || !writer_lane_) return false;
+    if (payload.empty() || payload.size() > (4u << 20)) {
+        OLY_LOG_ERROR(api, "identity mutation too large bytes={}", payload.size());
+        identity_checkpoint_due_ = true;
+        return false;
+    }
+    events::EventEnvelope event;
+    event.stream = identity_store_->stream_ref();
+    event.seq = identity_seq_;
+    event.tick = 0;
+    event.kind = events::EventKind::Fact;
+    event.actor = cfg_.platform_owner.value_or(domain::PrincipalId{});
+    event.on_behalf_of = event.actor;
+    event.type = "identity.mutation";
+    event.payload_bin = std::move(payload);
+    events::seal(event);
+
+    auto slot = std::make_shared<exec::BatchSlot>();
+    slot->payload = std::make_shared<std::vector<events::EventEnvelope>>();
+    slot->payload->push_back(std::move(event));
+    slot->last_seq = identity_seq_;
+    const auto submitted_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    exec::WriteBatch batch{identity_store_->write_target(), exec::WriteTier::Durable,
+                           submitted_ms, std::move(slot)};
+    if (!writer_lane_->try_submit(std::move(batch))) {
+        OLY_LOG_WARN(api, "identity mutation deferred: writer lane full");
+        // 下一条成功事件后强制一次全量检查点，把这条未入流的状态补进去。
+        identity_checkpoint_due_ = true;
+        return false;
+    }
+    ++identity_seq_;
+    constexpr std::size_t kCheckpointEvery = 4096;
+    ++identity_mutations_since_checkpoint_;
+    if (identity_checkpoint_due_ || identity_mutations_since_checkpoint_ >= kCheckpointEvery) {
+        if (persist_identity_snapshot()) {
+            identity_mutations_since_checkpoint_ = 0;
+            identity_checkpoint_due_ = false;
+        } else {
+            identity_checkpoint_due_ = true;
+        }
+    }
+    return true;
 }
 
 bool Server::persist_identity_snapshot() {

@@ -76,10 +76,11 @@ public:
         // D1：会话创建在身份分片 apply+publish 之后触发，用于把会话 runtime
         // 装配异步投递到所属会话 loop（跨 loop 单写者域，不由 API 线程直建）。
         std::function<void(const domain::Session&)> on_session_applied;
-        // Durable identity checkpoint hook, after publish and before session assembly.
-        // false = checkpoint was not accepted; the caller must not expose a session that
+        // Durable identity mutation hook, after publish and before session assembly.
+        // The callee encodes the mutation into the Identity stream (and may checkpoint).
+        // false = the event was not accepted; the caller must not expose a session that
         // references identity state which may not survive a restart.
-        std::function<bool()> on_identity_applied;
+        std::function<bool(const Mutation&)> on_identity_applied;
     };
 
     // 在 deps.io 上 co_spawn 泵协程（须在 io 运行前入队或由其他线程触发均可）。
@@ -163,7 +164,7 @@ private:
     std::atomic<uint64_t> applied_{0};
     std::atomic<uint64_t> rejected_{0};
     std::function<void(const domain::Session&)> session_applied_;
-    std::function<bool()> identity_applied_;
+    std::function<bool(const Mutation&)> identity_applied_;
 };
 
 }   // namespace oly::identity

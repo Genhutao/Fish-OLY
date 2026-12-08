@@ -479,7 +479,7 @@ public:
     bool evictable() const noexcept {
         return !migrated_ && !frozen_ && !receipt_writer_backpressured_ &&
                !receipt_write_error_.has_value() && pending() == 0 && in_flight_ == nullptr &&
-               pending_facts_.empty() && active_turns_ == 0;
+               pending_facts_.empty() && active_turns_ == 0 && !retry_cmd_.has_value();
     }
     uint64_t ticks() const noexcept { return ticks_; }
     uint64_t dropped_background() const noexcept { return queue_.dropped_background(); }

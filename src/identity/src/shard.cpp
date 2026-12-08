@@ -113,11 +113,17 @@ boost::asio::awaitable<void> Shard::run() {
 void Shard::after_apply_batch(const std::vector<Mutation>& batch) {
     applied_.fetch_add(batch.size(), std::memory_order_relaxed);
     publish(batch.size());   // 版本按 mutation 数推进，快照只复制一次
-    // Identity checkpoint must be accepted before any session that references it is
-    // exposed. A failed submission keeps the session off the runtime until a later
-    // identity apply can persist the newer state. One checkpoint covers the whole
-    // batch, so the write volume is bounded by batches, not by individual mutations.
-    const bool durable_identity = !identity_applied_ || identity_applied_();
+    // Every mutation is appended as its own compact event before any session that
+    // references it is exposed. The callee may also checkpoint periodically; the
+    // per-mutation append keeps the common path O(1) instead of O(registry size).
+    // A failed append keeps the whole batch's sessions off the runtime (the caller
+    // must not expose state that may not survive a restart).
+    bool durable_identity = true;
+    if (identity_applied_) {
+        for (const auto& m : batch) {
+            if (!identity_applied_(m)) durable_identity = false;
+        }
+    }
     if (!durable_identity) return;
 
     // D1：先发布再回调——会话 runtime 装配读身份快照时，新会话权限已可见。

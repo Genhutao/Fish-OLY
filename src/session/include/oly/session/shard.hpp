@@ -134,9 +134,12 @@ public:
         std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
             autonomy_factory;
         // 每分片常驻 runtime 上限（0 = 不限）。只约束运行态，不约束注册表/日志；
-        // 超限时回收空闲 runtime，下一次命令按需恢复。共享日志/持久回执形态暂不回收。
+        // 超限时回收空闲 runtime，下一次命令按需恢复。
         // 追加在末尾：保持既有聚合初始化的位置不变。
         std::size_t max_resident_sessions = 0;
+        // 回收通知：共享/回执形态的读面（StreamReader/回执索引）挂在 API 侧，
+        // 必须在 runtime 摘除时同步释放，否则句柄会留在缓存里。
+        std::function<void(domain::SessionId)> on_session_evicted;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -239,7 +242,7 @@ private:
 
     Shard(Deps deps, Channel&& ch);
 
-    void pump_inbox(std::size_t limit, bool collect_ready);
+    void pump_inbox(std::size_t limit);
     void schedule_ready_locked();   // inbox_mu_ held, callable by producers or owner
     void run_ready();
     void drain_ready_sessions(std::size_t budget);
@@ -257,9 +260,7 @@ private:
     // 非驻留但注册表存在的会话：命令先入有界激活队列，pump 末尾恢复后按序投递。
     void queue_for_activation(Delivery&& d);
     void activate_pending();
-    bool residency_limited() const noexcept {
-        return max_resident_ != 0 && !shared_session_journal_ && !durable_message_receipts_;
-    }
+    bool residency_limited() const noexcept { return max_resident_ != 0; }
     void on_receipt_batch_confirmed(uint64_t key);
     void bind_receipt_dispatch(SessionRuntime::Deps& deps, uint64_t key);
     void set_writer_parked(std::size_t lane, uint64_t key, bool parked);
@@ -317,6 +318,9 @@ private:
     std::unordered_map<uint64_t, std::deque<Delivery>> pending_activation_;
     std::size_t pending_activation_deliveries_ = 0;
     std::atomic<std::size_t> activation_backlog_{0};
+    // 运维面/读面请求的激活（无命令）去重：同一 key 在恢复完成前只投递一次。
+    std::unordered_set<uint64_t> activation_requested_;
+    std::function<void(domain::SessionId)> on_session_evicted_;
     Channel inbox_;
     // 通道操作序列化：asio `experimental::channel` 非线程安全，而 inbox_ 天生跨线程
     // （生产者 = REST/其他 loop 线程的 try_send，消费者 = 本 loop 的 pump_inbox）。
@@ -425,6 +429,7 @@ public:
             autonomy_factory;
         // 每分片常驻上限（0 = 不限）；透传至 Shard。追加在末尾以保持位置初始化。
         std::size_t max_resident_sessions = 0;
+        std::function<void(domain::SessionId)> on_session_evicted;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
@@ -475,6 +480,10 @@ public:
     // 自己投递，供运维面/懒加载使用。done 在分片 loop 线程执行。
     // 返回 false = 未投递（分片不可达）。
     bool recover_async(domain::SessionId id, std::function<void(Result<void>)> done);
+
+    // 读面/写面按需激活（段与共享形态都可用）：投递到归属 loop，恢复成功后
+    // 共享/回执读面由 publish_receipt_bootstrap 重新绑定。true = 已投递或已驻留。
+    bool activate_async(domain::SessionId id);
 
     // 运行期包络下发（任意线程可调）：逐分片投递，**全部分片**应用完后回调 done。
     // 完成判据由此派生（applied_shards == shard_count）——下发是异步的，调用方

@@ -227,10 +227,10 @@ int main(const int argc, char** argv) {
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
     // 每分片常驻 runtime 预算：默认 1024。回收只释放运行态与段句柄，
-    // 会话仍可由日志恢复；不改变持久语义。0 = 不限，仅共享日志形态可接受
-    // （段模式的每会话 stdio 流有进程级硬上限，Server::create 会拒绝）。
+    // 会话仍可由日志恢复；不改变持久语义。必须为正——不限常驻会重新引入
+    // 内存/stdio 句柄随总量线性增长的问题。
     cfg.max_resident_sessions =
-        size_from_env("OLY_MAX_RESIDENT_SESSIONS", 1024, 0, 1000000);
+        size_from_env("OLY_MAX_RESIDENT_SESSIONS", 1024, 1, 1000000);
     // 开放 API 速率面（M2）：rate_per_s = 0 = 不限流（兼容既有部署）。
     // 指纹表槽数装配期定容，审计环定容——都不随请求增长。
     cfg.api_rate.rate_per_s =
