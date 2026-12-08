@@ -61,6 +61,7 @@ struct Options {
     std::size_t max_resident = 1024;   // per shard; segment mode requires finite
     std::size_t max_rss_mb = 6144;     // hard job-object cap; never thrash the host
     std::size_t rate = 0;              // offered requests/sec; 0 = unthrottled
+    std::size_t working_set = 0;       // 0 = touch every session; N = hot subset
     bool snapshots = true;
     bool shared = false;               // shared journal + durable receipts
     bool log_warn = false;             // diagnostics: surface activation/eviction warnings
@@ -116,6 +117,8 @@ bool parse_args(const int argc, char** argv, Options& o) {
             if (!number(o.max_rss_mb)) return false;
         } else if (key == "--rate") {
             if (!number(o.rate)) return false;
+        } else if (key == "--working-set") {
+            if (!number(o.working_set)) return false;
         } else if (key == "--out") {
             o.out = val;
         } else if (key == "--no-snapshot") {
@@ -136,11 +139,12 @@ bool parse_args(const int argc, char** argv, Options& o) {
         !in(o.nodes, 1, 16) || !in(o.clients, 1, 256) ||
         !in(o.requests, 1, 10'000'000) || !in(o.idle_ms, 0, 600'000) ||
         !in(o.tick_ms, 1, 60'000) || !in(o.max_resident, 1, 1'000'000) ||
-        !in(o.max_rss_mb, 256, 65'536) || !in(o.rate, 0, 1'000'000)) {
+        !in(o.max_rss_mb, 256, 65'536) || !in(o.rate, 0, 1'000'000) ||
+        !in(o.working_set, 0, 1'000'000)) {
         std::fprintf(stderr,
                      "scale out of range: sessions<=1e6 shards<=64 nodes<=16 clients<=256 "
                      "requests<=1e7 tick<=60s max_resident in [1,1e6] "
-                     "max_rss_mb in [256,65536] rate in [0,1e6]\n");
+                     "max_rss_mb in [256,65536] rate in [0,1e6] working_set in [0,1e6]\n");
         return false;
     }
     return true;
@@ -484,9 +488,10 @@ int main(const int argc, char** argv) {
     auto peak = start_peak_sampler();
     std::fprintf(stderr,
                  "scale args sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
-                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu shared=%d\n",
+                 "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu shared=%d "
+                 "working_set=%zu\n",
                  o.sessions, o.shards, o.nodes, o.clients, o.requests, o.tick_ms, o.idle_ms,
-                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0);
+                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0, o.working_set);
     const auto root = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto dir = fs::temp_directory_path() /
                      ("oly-scale-" + UlidFactory{}.next().str());
@@ -536,7 +541,12 @@ int main(const int argc, char** argv) {
                     std::this_thread::sleep_until(t_load0 + offset);
                 }
                 const auto& node = nodes[i % nodes.size()];
-                const auto sid = node.sessions[(i / nodes.size()) % node.sessions.size()];
+                // 默认扫全场（每个会话一次冷启动）；--working-set=N 只反复命中
+                // 前 N 个会话，用来把冷激活从稳态延迟里分离出来。
+                const auto span = o.working_set == 0
+                                      ? node.sessions.size()
+                                      : std::min(o.working_set, node.sessions.size());
+                const auto sid = node.sessions[(i / nodes.size()) % span];
                 const std::string body = R"({"text":"压测消息 )" + std::to_string(i) + R"("})";
                 const auto a = std::chrono::steady_clock::now();
                 Reply res;
@@ -653,6 +663,7 @@ int main(const int argc, char** argv) {
                    {"status_other", status_other.load()},
                    {"conn_errors", conn_errors.load()},
                    {"rate", o.rate},
+                   {"working_set", o.working_set},
                    {"accepted_p50_us", pct_acc(0.5)},
                    {"accepted_p95_us", pct_acc(0.95)},
                    {"accepted_p99_us", pct_acc(0.99)},
