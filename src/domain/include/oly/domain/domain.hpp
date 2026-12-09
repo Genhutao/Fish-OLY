@@ -6,11 +6,13 @@
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace oly::domain {
@@ -72,6 +74,45 @@ struct Presence {
     uint64_t since_tick = 0;   // 进入该模式的拍（虚拟拍号；explain 展开口径）
 };
 
+// P31 在场表：每会话通常 0–2 项。空态只占一个 vector（24B），不用
+// unordered_map 的 64B + 桶数组；小表线性查找比哈希更快，也避免 100k
+// 会话常驻的空表开销。接口保持 find/end/operator[]/size/clear/reserve/迭代。
+class PresenceMap {
+public:
+    using Map = std::vector<std::pair<uint64_t, Presence>>;
+    using iterator = Map::iterator;
+    using const_iterator = Map::const_iterator;
+
+    const_iterator find(const uint64_t key) const noexcept {
+        return std::find_if(values_.begin(), values_.end(),
+                            [key](const auto& item) { return item.first == key; });
+    }
+    iterator find(const uint64_t key) noexcept {
+        return std::find_if(values_.begin(), values_.end(),
+                            [key](const auto& item) { return item.first == key; });
+    }
+    const_iterator begin() const noexcept { return values_.begin(); }
+    iterator begin() noexcept { return values_.begin(); }
+    const_iterator end() const noexcept { return values_.end(); }
+    iterator end() noexcept { return values_.end(); }
+
+    std::size_t size() const noexcept { return values_.size(); }
+    bool empty() const noexcept { return values_.empty(); }
+    void clear() noexcept { values_.clear(); }
+    void reserve(const std::size_t n) { values_.reserve(n); }
+
+    Presence& operator[](const uint64_t key) {
+        for (auto& [stored, presence] : values_) {
+            if (stored == key) return presence;
+        }
+        values_.emplace_back(key, Presence{});
+        return values_.back().second;
+    }
+
+private:
+    Map values_;
+};
+
 // 个人时间线（P31）：独处时推进的"没有对话的生活"。由 (persona, day) 的纯函数
 // 导出（种子化漂移，不调模型、可重放），驻会话侧派生态，不进身份域写路径。
 struct PersonaTimeline {
@@ -108,7 +149,7 @@ struct Session {
     uint64_t head_seq = 0;                   // 会话流头（含 seq 0 = created）
     std::vector<Msg> messages;               // 投影（单源；director.injected 同构入列）
     // P31：主体在场模式（键 = ulid_key(principal)）。缺省 = Social（不在表里也是社交）。
-    std::unordered_map<uint64_t, Presence> presence;
+    PresenceMap presence;
 
     Member* member(PrincipalId p) noexcept;
     const Member* member(PrincipalId p) const noexcept;
@@ -204,7 +245,7 @@ struct SessionAccess {
     SessionId id;
     PrincipalId owner;
     std::vector<Member> members;
-    std::unordered_map<uint64_t, Presence> presence;   // P31：在场模式随快照发布
+    PresenceMap presence;   // P31：在场模式随快照发布
 
     const Member* member(PrincipalId p) const noexcept;
     PresenceMode mode_of(PrincipalId p) const noexcept;
