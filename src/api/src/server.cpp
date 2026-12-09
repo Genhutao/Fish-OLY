@@ -701,8 +701,12 @@ struct Server::Impl {
     std::unordered_map<CommandId, ReceiptStatus> pending_receipts_;
     std::unordered_map<CommandId, ReceiptStatus> committed_receipts_;
     // 按会话的持久回执计数：激活重绑时只读本会话，不扫描全局回执表。
-    std::unordered_map<SessionId, std::size_t> pending_by_session_;
-    std::unordered_map<SessionId, std::size_t> committed_by_session_;
+    // pending/committed 合并在同一节点，10 万会话少一张表的节点/桶开销。
+    struct ReceiptCounts {
+        std::size_t pending = 0;
+        std::size_t committed = 0;
+    };
+    std::unordered_map<SessionId, ReceiptCounts> receipt_counts_;
     std::unique_ptr<net::thread_pool> strict_read_pool_;
     std::atomic<std::size_t> strict_reads_{0};
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
@@ -862,29 +866,19 @@ struct Server::Impl {
         // The per-session counters die with an evicted entry; the global receipt
         // index survives. Recompute from per-session counts instead of scanning
         // every receipt of every session (that made cold activation O(total)).
+        auto& counts = receipt_counts_[sid];
         for (const auto& r : receipts) {
             if (pending_receipts_.erase(r.id) != 0) {
-                if (auto p = pending_by_session_.find(sid);
-                    p != pending_by_session_.end() && p->second != 0) {
-                    --p->second;
-                }
+                if (counts.pending != 0) --counts.pending;
             }
         }
         for (const auto& r : receipts) {
             if (committed_receipts_.try_emplace(r.id, ReceiptStatus{sid, r.actor, r.digest, r.seq}).second) {
-                ++committed_by_session_[sid];
+                ++counts.committed;
             }
         }
-        if (const auto p = pending_by_session_.find(sid); p != pending_by_session_.end()) {
-            stream.pending = p->second;
-        } else {
-            stream.pending = 0;
-        }
-        if (const auto c = committed_by_session_.find(sid); c != committed_by_session_.end()) {
-            stream.committed = c->second;
-        } else {
-            stream.committed = 0;
-        }
+        stream.pending = counts.pending;
+        stream.committed = counts.committed;
     }
 
     // Eviction hook (owner loop → API state): drop the reader binding so the segment
@@ -919,9 +913,9 @@ struct Server::Impl {
             it->second.digest == digest) {
             pending_receipts_.erase(it);
             --strict_sessions_.at(sid).pending;
-            if (auto p = pending_by_session_.find(sid);
-                p != pending_by_session_.end() && p->second != 0) {
-                --p->second;
+            if (auto p = receipt_counts_.find(sid);
+                p != receipt_counts_.end() && p->second.pending != 0) {
+                --p->second.pending;
             }
         }
     }
@@ -996,14 +990,12 @@ struct Server::Impl {
                      pending->second.digest != **digest)) return;
                 committed_receipts_.emplace(e.command, ReceiptStatus{sid, e.actor, **digest, e.seq});
                 ++stream.committed;
-                ++committed_by_session_[sid];
+                auto& counts = receipt_counts_[sid];
+                ++counts.committed;
                 if (pending != pending_receipts_.end()) {
                     pending_receipts_.erase(pending);
                     --stream.pending;
-                    if (auto p = pending_by_session_.find(sid);
-                        p != pending_by_session_.end() && p->second != 0) {
-                        --p->second;
-                    }
+                    if (counts.pending != 0) --counts.pending;
                 }
             } else if (!e.command.is_nil() && pending == pending_receipts_.end() &&
                        !committed_receipts_.contains(e.command)) {
@@ -3448,14 +3440,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             }
             const bool inserted =
                 impl.pending_receipts_.emplace(cid, ReceiptStatus{*sid, *actor, c.receipt_digest, {}}).second;
-            if (inserted) ++impl.pending_by_session_[*sid];
+            auto& counts = impl.receipt_counts_[*sid];
+            if (inserted) ++counts.pending;
             if (!host->post(*sid, std::move(c))) {
                 if (inserted) {
                     impl.pending_receipts_.erase(cid);
-                    if (auto p = impl.pending_by_session_.find(*sid);
-                        p != impl.pending_by_session_.end() && p->second != 0) {
-                        --p->second;
-                    }
+                    if (counts.pending != 0) --counts.pending;
                 }
                 return err_res(429, "rate_limited", "session inbox full");
             }
