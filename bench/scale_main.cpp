@@ -360,11 +360,22 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
     // 身份表在 publish/start 后冻结：先建完全部注册项，再启动，最后把 runtime
     // 装配分摊到各分片 loop 并行执行。顺序 host.create_session 在 100k 建场时
     // 单线程跑满 5 分钟；并行装配把 I/O 摊到 4 个 loop。
+    // 建场前按各节点实际会话数预留容量（注册表会话表 / ACL 外层表 / sid 列表）：
+    // 只省掉逐条插入触发的多轮 rehash 与扩容，不预建条目、不改变语义。
+    const std::size_t per_node = (o.sessions + o.nodes - 1) / o.nodes;
+    for (auto& node : nodes) {
+        node.server->registry().reserve_sessions(per_node);
+        node.server->reserve_acl(per_node);
+        node.sessions.reserve(per_node);
+    }
     const auto build_t0 = std::chrono::steady_clock::now();
+    // 一次播种：每会话新建 UlidFactory 会重复 random_device + seed_seq，
+    // 100k 次约 0.9s，属于工具开销而不是被测引擎成本。
+    UlidFactory session_ulids;
     for (std::size_t i = 0; i < o.sessions; ++i) {
         auto& node = nodes[i % nodes.size()];
         auto& s = *node.server;
-        const auto sid = domain::SessionId::from_bytes(UlidFactory{}.next().bytes());
+        const auto sid = domain::SessionId::from_bytes(session_ulids.next().bytes());
         domain::Session sess;
         sess.id = sid;
         sess.owner = root;
@@ -377,12 +388,18 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
                          cr.error().code.c_str(), cr.error().message.c_str());
             return {};
         }
-        s.allow(sid, root);
         node.sessions.push_back(sid);
     }
+    const auto create_done = std::chrono::steady_clock::now();
+    // 批量 ACL 登记：一次锁、逐条 insert，结果与逐条 allow 完全相同。
+    for (auto& node : nodes) node.server->allow_many(node.sessions, root);
+    const auto build_done = std::chrono::steady_clock::now();
     std::fprintf(stderr, "scale stage=registry sessions=%zu ms=%.1f\n", o.sessions,
-                 std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - build_t0).count());
+                 std::chrono::duration<double, std::milli>(build_done - build_t0).count());
+    std::fprintf(stderr, "scale stage=registry-create ms=%.1f\n",
+                 std::chrono::duration<double, std::milli>(create_done - build_t0).count());
+    std::fprintf(stderr, "scale stage=registry-acl ms=%.1f\n",
+                 std::chrono::duration<double, std::milli>(build_done - create_done).count());
     for (auto& node : nodes) {
         node.server->identity_shard().publish_now();
         node.server->auth().register_token("tok-root", root);

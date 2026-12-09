@@ -43,6 +43,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -325,6 +326,10 @@ public:
     }
     session::Host& bootstrap_host();   // 装配多 loop 会话宿主（幂等）
     void allow(domain::SessionId sid, domain::PrincipalId who);   // 订阅 ACL 登记
+    // ACL 批量登记：一次加锁、逐条 insert；结果与逐条 allow 完全相同（重复为无操作）。
+    void allow_many(std::span<const domain::SessionId> sids, domain::PrincipalId who);
+    // ACL 外层表容量预留（纯内存提示）：建场前调用，避免逐条插入时反复 rehash。
+    void reserve_acl(std::size_t n);
 
     // ── 运行期 ─────────────────────────────────────────────────────
     Result<uint16_t> start();   // 绑定监听，返回实际端口（临时端口场景）

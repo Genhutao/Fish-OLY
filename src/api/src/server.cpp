@@ -4952,6 +4952,22 @@ void Server::allow(const domain::SessionId sid, const domain::PrincipalId who) {
     impl_->acl[domain::id_key(sid)].insert(domain::id_key(who));
 }
 
+void Server::allow_many(const std::span<const domain::SessionId> sids,
+                        const domain::PrincipalId who) {
+    // 一次锁覆盖整批：与逐条 allow 的结果集合相同（set 去重，重复即无操作），
+    // 只是把锁往返从 O(n) 降到 O(1)。不持锁做 IO，临界区只有哈希插入。
+    const std::scoped_lock lk(impl_->acl_mu);
+    const auto who_key = domain::id_key(who);
+    for (const auto sid : sids) {
+        impl_->acl[domain::id_key(sid)].insert(who_key);
+    }
+}
+
+void Server::reserve_acl(const std::size_t n) {
+    const std::scoped_lock lk(impl_->acl_mu);
+    impl_->acl.reserve(n);
+}
+
 bool Server::persist_identity_event(std::vector<std::byte> payload) {
     if (!shared_session_journal_ || !identity_store_ || !writer_lane_) return false;
     if (payload.empty() || payload.size() > (4u << 20)) {
@@ -5209,7 +5225,10 @@ Result<uint16_t> Server::start() {
         OLY_LOG_INFO(api, "shared sessions discovered={}", recovered.value());
         // Every recovered session belongs to its genesis actor; restore the WS/ACL edge
         // that the CLI bootstrap performs for the preinstalled world.
-        for (const auto& [key, sess] : registry_.identity_snapshot(0).sessions) {
+        // 只读 owner：直接遍历身份主表（all_sessions 是只读视图），不为此深拷贝
+        // 整份身份快照——100k 会话时 identity_snapshot(0) 会额外产生数十 MB 临时峰值。
+        // 此处启动单线程、身份表尚未冻结，遍历期间无并发写。
+        for (const auto& [key, sess] : registry_.all_sessions()) {
             (void)key;
             allow(sess.id, sess.owner);
         }

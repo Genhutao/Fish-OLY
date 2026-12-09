@@ -137,6 +137,10 @@ public:
     Result<void> add_member(SessionId sid, PrincipalId who, SessionRole role);
     Result<void> set_role(SessionId sid, PrincipalId who, SessionRole role);
 
+    // 会话表容量预留（纯内存提示）：建场前按预期会话数调用，避免逐条插入时
+    // 反复 rehash。不改变任何语义/持久格式，也不预建空条目。
+    void reserve_sessions(std::size_t n) { sessions_.reserve(n); }
+
     // 身份域只读快照（01 §1 I3 例外）：身份分片单写者在每次变更后发布，
     // 会话 loop 经 atomic shared_ptr 无锁读取。version 随发布递增。
     IdentitySnapshot identity_snapshot(uint64_t version) const;
