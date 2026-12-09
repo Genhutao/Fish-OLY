@@ -57,7 +57,7 @@ uint64_t SessionRuntime::key(const domain::SessionId id) noexcept {
 }
 
 events::EventEnvelope SessionRuntime::genesis_envelope(const domain::Session& session,
-                                                       const uint64_t tick) {
+                                                       const uint64_t tick, const bool seal) {
     codec::Encoder p;
     p.text(session.canon);
     p.u32(static_cast<uint32_t>(session.members.size()));
@@ -75,7 +75,7 @@ events::EventEnvelope SessionRuntime::genesis_envelope(const domain::Session& se
     e.on_behalf_of = session.owner;
     e.type = "session.created";
     e.payload_bin = std::move(p).take();
-    events::seal(e);
+    if (seal) events::seal(e);
     return e;
 }
 

@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <thread>
 #include <vector>
@@ -47,6 +48,48 @@ TEST_CASE("RcuKeySet：基本语义", "[unit][exec][rcu]") {
     CHECK(s.erase(9));
     CHECK(s.size() == 0);
     CHECK_FALSE(s.erase(9));
+}
+
+TEST_CASE("RcuKeySet：万级 key 分桶后仍精确", "[unit][exec][rcu]") {
+    exec::RcuKeySet s;
+    constexpr uint64_t kN = 20'000;
+    for (uint64_t i = 0; i < kN; ++i) {
+        REQUIRE(s.insert(i * 0x9E3779B97F4A7C15ull + i));
+    }
+    CHECK(s.size() == kN);
+    for (uint64_t i = 0; i < kN; ++i) {
+        CHECK(s.contains(i * 0x9E3779B97F4A7C15ull + i));
+    }
+    // 删除一半：分桶后每桶独立发布，size 在串行路径上仍精确。
+    for (uint64_t i = 0; i < kN; i += 2) {
+        CHECK(s.erase(i * 0x9E3779B97F4A7C15ull + i));
+    }
+    CHECK(s.size() == kN / 2);
+    CHECK_FALSE(s.contains(0));
+    CHECK(s.contains(1 * 0x9E3779B97F4A7C15ull + 1));
+}
+
+TEST_CASE("RcuKeySet：十万级插入/摘除基线", "[unit][exec][rcu][bench]") {
+    exec::RcuKeySet s;
+    constexpr uint64_t kN = 100'000;
+    const auto key_of = [](const uint64_t i) { return i * 0x9E3779B97F4A7C15ull + i; };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint64_t i = 0; i < kN; ++i) {
+        REQUIRE(s.insert(key_of(i)));
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(s.size() == kN);
+    for (uint64_t i = 0; i < kN; ++i) {
+        REQUIRE(s.erase(key_of(i)));
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    CHECK(s.size() == 0);
+    WARN("rcu bucket baseline n="
+         << kN << " insert_us="
+         << std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()
+         << " erase_us="
+         << std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count());
 }
 
 TEST_CASE("RcuKeySet：多写者并发不丢更新", "[unit][exec][rcu]") {

@@ -1605,7 +1605,8 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
         {
             const auto res = http_call(*port, http::verb::get, created_path + "/messages", {}, auth);
             REQUIRE(res.result_int() == 200);
-            const auto& rows = bj::parse(res.body()).at("messages").as_array();
+            const auto parsed = bj::parse(res.body());
+            const auto& rows = parsed.at("messages").as_array();
             REQUIRE(rows.size() == 1);
             CHECK(bj::value_to<std::string>(rows[0].at("text")) == "dynamic room");
             CHECK(bj::value_to<uint64_t>(rows[0].at("seq")) == created_seq);
@@ -1684,7 +1685,8 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
             const auto res = http_call(*port, http::verb::get,
                                        "/v1/sessions/" + created_sid.str() + "/messages", {}, auth);
             REQUIRE(res.result_int() == 200);
-            const auto& rows = bj::parse(res.body()).at("messages").as_array();
+            const auto parsed = bj::parse(res.body());
+            const auto& rows = parsed.at("messages").as_array();
             REQUIRE(rows.size() == 1);
             CHECK(bj::value_to<std::string>(rows[0].at("text")) == "dynamic room");
             CHECK(bj::value_to<uint64_t>(rows[0].at("seq")) == created_seq);

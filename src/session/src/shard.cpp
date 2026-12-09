@@ -1235,7 +1235,7 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
                 return unexpected(err("session:exists",
                                       "batch genesis session is already resident"));
             }
-            facts.push_back(SessionRuntime::genesis_envelope(*s, 0));
+            facts.push_back(SessionRuntime::genesis_envelope(*s, 0, /*seal=*/false));
             batches.push_back(logdb::JournalBatch{std::span{&facts.back(), 1}});
             chunk.push_back(id);
         }
@@ -1480,7 +1480,7 @@ void Shard::begin_shared_create(const domain::SessionId id, const uint64_t now_m
     }
     auto slot = std::make_shared<exec::BatchSlot>();
     slot->payload = std::make_shared<std::vector<events::EventEnvelope>>();
-    slot->payload->push_back(SessionRuntime::genesis_envelope(*reg, 0));
+    slot->payload->push_back(SessionRuntime::genesis_envelope(*reg, 0, /*seal=*/false));
     slot->last_seq = 0;
     auto life = std::weak_ptr{callback_life_};
     std::weak_ptr<exec::BatchSlot> weak = slot;

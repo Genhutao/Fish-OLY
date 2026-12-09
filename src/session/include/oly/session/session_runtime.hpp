@@ -297,7 +297,10 @@ public:
     // 创建：写 session.created（seq 0）并在轮式调度器登记首拍
     static Result<SessionRuntime> create(domain::SessionId id, Deps deps, uint64_t now_ms);
     // Genesis envelope used by offline create and by live writer-lane creation.
-    static events::EventEnvelope genesis_envelope(const domain::Session& session, uint64_t tick);
+    // seal=false 供 journal 批量/车道路径使用：commit_ready 会按流的正确 prev
+    // 重新封印，提前封印只会多做一次 canonical 编码 + 哈希链。
+    static events::EventEnvelope genesis_envelope(const domain::Session& session, uint64_t tick,
+                                                  bool seal = true);
 
     // 启动恢复（05 §6）：最近快照 → 载入投影 → 补重放；无快照 → 全量 fold。
     // 会话的 canon/成员属身份域，由调用方先行装配；本函数灌事实侧
