@@ -1194,6 +1194,69 @@ Result<SessionRuntime*> Host::open_session(const domain::SessionId id, const uin
     return r;
 }
 
+Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> ids,
+                                       const uint64_t now_ms,
+                                       const std::function<void(std::size_t, std::size_t)>& progress) {
+    if (!shared_session_journal_) {
+        return unexpected(err("session:journal-required", "batch genesis requires shared journal"));
+    }
+    if (!shared_bootstrap_allowed()) {
+        return unexpected(err("session:offline-only", "batch genesis requires an unstarted Host"));
+    }
+    // 单组 8 MiB、单条 genesis ~百字节；2048 块远小于组上限，且不超过
+    // journal 的 empty-cursor 预留（4096）。每块一次真实同步，然后恢复装配。
+    constexpr std::size_t kChunk = 2048;
+    for (std::size_t begin = 0; begin < ids.size(); begin += kChunk) {
+        const auto n = std::min(kChunk, ids.size() - begin);
+        std::vector<events::EventEnvelope> facts;
+        facts.reserve(n);   // 先定容：batches 的 span 指向 facts 元素，不能中途重分配
+        std::vector<logdb::JournalBatch> batches;
+        batches.reserve(n);
+        std::vector<domain::SessionId> chunk;
+        chunk.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto id = ids[begin + i];
+            auto& sh = shard_for(id);
+            const auto* s = sh.registry_->session(id);
+            if (s == nullptr) {
+                return unexpected(err("session:not-found",
+                                      "batch genesis requires registry state"));
+            }
+            if (sh.sessions_.contains(SessionRuntime::key(id))) {
+                return unexpected(err("session:exists",
+                                      "batch genesis session is already resident"));
+            }
+            auto store = sh.open_store(id);
+            if (!store) return unexpected(store.error());
+            if ((*store)->head_seq() != 0 || (*store)->committed_seq() ||
+                (*store)->durable_seq()) {
+                return unexpected(err("session:genesis-exists",
+                                      "batch genesis requires an empty stream"));
+            }
+            facts.push_back(SessionRuntime::genesis_envelope(*s, 0));
+            batches.push_back(logdb::JournalBatch{std::span{&facts.back(), 1}});
+            chunk.push_back(id);
+        }
+        // 一次提交本块能装进同一组的全部 batch；容量不足时对剩余前缀再提交。
+        std::span<logdb::JournalBatch> rest{batches};
+        while (!rest.empty()) {
+            const auto committed = shared_session_journal_->commit_bootstrap(rest);
+            if (!committed) return unexpected(committed.error());
+            if (*committed == 0) {
+                return unexpected(err("session:genesis-batch", "journal made no progress"));
+            }
+            rest = rest.subspan(*committed);
+        }
+        // genesis 已真实同步：恢复路径只读已确认前缀并装配 runtime。
+        for (const auto id : chunk) {
+            auto opened = shard_for(id).open_session(id, now_ms);
+            if (!opened) return unexpected(opened.error());
+        }
+        if (progress) progress(begin + n, ids.size());
+    }
+    return {};
+}
+
 Result<SessionRuntime*> Host::create_session(const domain::SessionId id, const uint64_t now_ms) {
     if (shared_session_journal_ && !shared_bootstrap_allowed()) {
         return unexpected(err("session:journal-offline-only", "shared creation requires offline Host bootstrap"));

@@ -26,9 +26,11 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -452,6 +454,11 @@ public:
     Result<SessionRuntime*> recover_session(domain::SessionId id, uint64_t now_ms);
     // Inspect the bound storage, then create only an actually empty stream.
     Result<SessionRuntime*> open_session(domain::SessionId id, uint64_t now_ms);
+    // 共享引导期批量建流：把多个新会话的 genesis 按块组帧、一次真实同步，
+    // 再逐个恢复装配（恢复路径复用现有 snapshot/tail 语义）。ids 必须都是
+    // 注册表已有且流为空的会话；仅未启动的共享 Host。progress 在每块后回调。
+    Result<void> open_sessions_batch(std::span<const domain::SessionId> ids, uint64_t now_ms,
+                                     const std::function<void(std::size_t, std::size_t)>& progress = {});
     // Control thread, before activation: discover confirmed session streams, rebuild
     // missing registry entries from session.created and recover each runtime.
     Result<std::size_t> recover_shared_sessions();

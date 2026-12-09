@@ -381,23 +381,20 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         node.server->auth().register_token("tok-root", root);
         if (o.shared) {
             // 共享日志的会话装配必须在监听前完成：genesis 由单写者 journal
-            // 追加，启动后再写会让身份事件与 genesis 交错。超过常驻预算的
-            // 会话在这里按 LRU 回收，加载阶段再按需激活。
+            // 追加，启动后再写会让身份事件与 genesis 交错。批量接口把每块
+            // genesis 合成一次真实同步，再逐个恢复装配；超过常驻预算的会话
+            // 在恢复时按 LRU 回收，加载阶段再按需激活。
             auto& host = node.server->bootstrap_host();
-            std::size_t opened = 0;
-            for (const auto sid : node.sessions) {
-                const auto r = host.open_session(sid, 0);
-                if (!r) {
-                    std::fprintf(stderr, "open_session failed at %zu/%zu: %s: %s\n", opened,
-                                 node.sessions.size(), r.error().code.c_str(),
-                                 r.error().message.c_str());
-                    return {};
-                }
-                ++opened;
-                if (opened % 1000 == 0) {
-                    std::fprintf(stderr, "scale shared-bootstrap opened=%zu/%zu handles=%zu\n",
-                                 opened, node.sessions.size(), process_handles());
-                }
+            const auto built = host.open_sessions_batch(
+                node.sessions, 0, [](const std::size_t done, const std::size_t total) {
+                    std::fprintf(stderr,
+                                 "scale shared-bootstrap opened=%zu/%zu handles=%zu\n", done,
+                                 total, process_handles());
+                });
+            if (!built) {
+                std::fprintf(stderr, "shared bootstrap failed: %s: %s\n",
+                             built.error().code.c_str(), built.error().message.c_str());
+                return {};
             }
         }
         trace_stage("before-start");

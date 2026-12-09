@@ -167,6 +167,14 @@ Result<std::shared_ptr<JournalDomain>> JournalDomain::open(const std::filesystem
     return std::shared_ptr<JournalDomain>(new JournalDomain(std::move(*journal)));
 }
 
+Result<std::size_t> JournalDomain::commit_bootstrap(std::span<JournalBatch> batches) {
+    const WriteGuard exclusive(*this, WriteGuard::Mode::exclusive);
+    if (!exclusive) {
+        return unexpected(err("logdb:state", "bootstrap batch requires exclusive ownership"));
+    }
+    return journal_->commit_ready(batches);
+}
+
 Result<std::shared_ptr<StreamLog>> JournalDomain::bind(const events::StreamRef& stream) {
     auto cursor = journal_->pin_cursor(stream);
     if (!cursor) return unexpected(cursor.error());

@@ -43,6 +43,10 @@ public:
                                                        SharedJournal::Options options);
     // For assembly. Repeated bindings share the journal's authoritative stream cursor.
     Result<std::shared_ptr<StreamLog>> bind(const events::StreamRef& stream);
+    // 引导期批量提交：多个新流的 genesis 一次组帧、一次真实同步，成功后统一
+    // 发布各流游标。仅 kBootstrap 独占阶段；返回本组实际提交的 batch 数
+    // （单组容量不足时小于入参，调用方对剩余前缀再次提交）。
+    Result<std::size_t> commit_bootstrap(std::span<JournalBatch> batches);
     // Confirmed streams at entry, for startup discovery. No visibility is granted by this list.
     std::vector<events::StreamRef> streams() const;
 

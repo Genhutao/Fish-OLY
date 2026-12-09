@@ -2958,9 +2958,10 @@ TEST_CASE("共享日志：常驻预算回收后按需恢复并重绑读面", "[g
         s.identity_shard().publish_now();
         s.auth().register_token("root", root);
         auto& host = s.bootstrap_host();
-        for (const auto id : {first, second}) {
-            REQUIRE(host.open_session(id, 0).has_value());
-        }
+        // 批量 genesis：两块会话一次持久同步，再逐个恢复装配（覆盖批量引导路径）。
+        const std::array batch{first, second};
+        const auto opened = host.open_sessions_batch(batch, 0);
+        REQUIRE(opened.has_value());
     };
 
     const auto post_message = [&](const uint16_t port, const SessionId sid,
