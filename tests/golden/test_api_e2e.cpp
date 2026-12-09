@@ -3168,3 +3168,101 @@ TEST_CASE("服务配置：资源边界显式拒绝", "[unit][api][config]") {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("共享日志：批量 genesis 跨 32768 块边界后激活第 2 块会话",
+          "[golden][api][shared][bootstrap-boundary]") {
+    constexpr std::size_t kSessions = 32769;   // 32768 + 1：强制第二块
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-bootstrap-boundary-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 1024;
+
+    auto server = api::Server::create(cfg);
+    REQUIRE(server.has_value());
+    auto& s = **server;
+    domain::Principal r;
+    r.id = r.owner = root;
+    REQUIRE(s.registry().add_principal(r).has_value());
+    domain::Principal p;
+    p.id = p.owner = peer;
+    REQUIRE(s.registry().add_principal(p).has_value());
+
+    UlidFactory ulids;
+    std::vector<SessionId> ids;
+    ids.reserve(kSessions);
+    s.registry().reserve_sessions(kSessions);
+    s.reserve_acl(kSessions);
+    for (std::size_t i = 0; i < kSessions; ++i) {
+        const auto id = SessionId::from_bytes(ulids.next().bytes());
+        domain::Session sess;
+        sess.id = id;
+        sess.owner = root;
+        sess.canon = "批量边界庭院";
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        ids.push_back(id);
+    }
+    s.allow_many(ids, root);
+    s.identity_shard().publish_now();
+    s.auth().register_token("root", root);
+
+    auto& host = s.bootstrap_host();
+    REQUIRE(host.open_sessions_batch(ids, 0).has_value());
+    // 32768 条一块 + 1 条一块；只装配常驻预算，其余可激活。
+    CHECK(host.resident_sessions() == cfg.max_resident_sessions);
+    CHECK(host.resident(ids.front()));
+    CHECK_FALSE(host.resident(ids.back()));
+
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+    const auto path = "/v1/sessions/" + ids.back().str() + "/messages";
+    std::string command;
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        const auto res = http_call(*port, http::verb::post, path, R"({"text":"second chunk"})",
+                                   {{"Authorization", "Bearer root"},
+                                    {"X-OLY-Durable-Receipt", "1"},
+                                    {"Idempotency-Key", "boundary-1"}});
+        if (res.result_int() == 202) {
+            command = bj::value_to<std::string>(bj::parse(res.body()).at("command_id"));
+            break;
+        }
+        if (res.result_int() != 503) FAIL("unexpected status " << res.result_int());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE_FALSE(command.empty());
+
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                      {{"Authorization", "Bearer root"}});
+        if (lookup.result_int() == 200 &&
+            bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto history = http_call(*port, http::verb::get, path, {},
+                                   {{"Authorization", "Bearer root"}});
+    REQUIRE(history.result_int() == 200);
+    const auto parsed = bj::parse(history.body());
+    const auto& rows = parsed.at("messages").as_array();
+    REQUIRE(rows.size() == 1);
+    CHECK(bj::value_to<std::string>(rows[0].at("text")) == "second chunk");
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
