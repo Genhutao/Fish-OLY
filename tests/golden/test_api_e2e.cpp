@@ -3117,3 +3117,54 @@ TEST_CASE("共享日志：持久回执全局索引上限显式拒绝", "[golden]
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("服务配置：资源边界显式拒绝", "[unit][api][config]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-config-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto base = [&] {
+        api::ServerConfig cfg;
+        cfg.port = 0;
+        cfg.store_root = dir / "seg";
+        cfg.snapshot_root = dir / "snap";
+        cfg.platform_owner = root;
+        cfg.session_loops = 1;
+        cfg.api_io_threads = 1;
+        cfg.tick_period_ms = 20;
+        return cfg;
+    };
+    const auto rejected = [&](auto mutate) {
+        auto cfg = base();
+        mutate(cfg);
+        return !api::Server::create(cfg).has_value();
+    };
+
+    CHECK(rejected([](api::ServerConfig& c) { c.session_loops = 0; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.session_loops = 257; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.api_io_threads = 0; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.api_io_threads = 257; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.max_resident_sessions = 0; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.max_resident_sessions = 1'000'001; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.max_receipt_entries = 0; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.max_receipt_entries = 100'000'001; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.tick_period_ms = 0; }));
+    // 段模式：每驻留会话一个 stdio 流，loops × max_resident 不得超过 6144。
+    CHECK(rejected([](api::ServerConfig& c) {
+        c.session_loops = 4;
+        c.max_resident_sessions = 2'000;
+    }));
+    // 共享日志单文件不受 stdio 水位约束；同一组合应可装配。
+    {
+        auto cfg = base();
+        cfg.session_loops = 4;
+        cfg.max_resident_sessions = 2'000;
+        cfg.shared_session_journal = true;
+        cfg.durable_message_receipts = true;
+        auto server = api::Server::create(cfg);
+        CHECK(server.has_value());
+        if (server.has_value()) (*server)->stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

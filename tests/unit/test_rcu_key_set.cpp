@@ -138,3 +138,49 @@ TEST_CASE("RcuKeySet：多写者并发不丢更新", "[unit][exec][rcu]") {
         }
     }
 }
+
+TEST_CASE("RcuKeySet：并发插入/摘除/读取不丢最终状态", "[unit][exec][rcu]") {
+    constexpr int kWriters = 4;
+    constexpr int kPerWriter = 256;
+    constexpr int kRounds = 200;
+    exec::RcuKeySet s;
+    std::atomic<bool> start{false};
+    std::atomic<bool> stop_read{false};
+
+    std::vector<std::thread> writers;
+    writers.reserve(kWriters);
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&s, &start, w] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            const uint64_t base = static_cast<uint64_t>(w) * kPerWriter;
+            for (int round = 0; round < kRounds; ++round) {
+                for (int i = 0; i < kPerWriter; ++i) {
+                    const uint64_t key = base + static_cast<uint64_t>(i);
+                    (void)s.insert(key);
+                    (void)s.erase(key);
+                    (void)s.insert(key);
+                }
+            }
+        });
+    }
+    std::thread reader([&s, &start, &stop_read] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        uint64_t probe = 0;
+        while (!stop_read.load(std::memory_order_acquire)) {
+            (void)s.contains(probe++ % (kWriters * kPerWriter));
+            (void)s.size();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    for (auto& t : writers) t.join();
+    stop_read.store(true, std::memory_order_release);
+    reader.join();
+
+    CHECK(s.size() == static_cast<std::size_t>(kWriters * kPerWriter));
+    for (int w = 0; w < kWriters; ++w) {
+        for (int i = 0; i < kPerWriter; ++i) {
+            CHECK(s.contains(static_cast<uint64_t>(w) * kPerWriter + static_cast<uint64_t>(i)));
+        }
+    }
+}
