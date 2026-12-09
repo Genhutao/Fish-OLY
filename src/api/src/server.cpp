@@ -4261,7 +4261,13 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
             }
         }
         } catch (...) {
-            // 坏帧丢弃（10 §5：协议错误不杀连接，M1 补 error 帧）
+            // 坏帧：协议错误不杀连接；回显一个 error 帧，客户端可定位而不是静默等待。
+            try {
+                conn->post_text(bj::serialize(
+                    bj::object{{"op", "error"}, {"code", "bad_frame"}}));
+            } catch (...) {
+                // 序列化/投递失败只影响诊断帧，连接仍可继续。
+            }
             continue;
         }
     }

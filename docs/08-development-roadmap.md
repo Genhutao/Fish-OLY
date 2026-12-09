@@ -173,7 +173,7 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 **C · 注释承认的临时点/兼容窗**
 
 - 快照 v1 upcaster（保留，按 WARN/发布周期淘汰）；admission 占位阶段；
-  WS 坏帧静默 `continue`（未发 error 帧）；experimental 路由与契约不一致；
+  WS 坏帧已回 `{"op":"error","code":"bad_frame"}`（2026-12-10）；experimental 路由与契约不一致；
   熔断状态无进程事件；HTTP provider 能力全 Unavailable、无流式；
   receipt ready/beat 双调度与 writer coalesce 两套默认；
   process/迁移/POST 等旧注释；clock 无 HTTP 面；billing 一处死赋值；
