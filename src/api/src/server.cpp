@@ -652,8 +652,29 @@ struct Server::Impl {
         }
         return out;
     }
+    // 会话 ACL：绝大多数会话只有一个 owner。内联首个 key，只有多授权才分配
+    // 溢出 vector；旧的每会话 unordered_set 桶数组在 100k 会话时约占 31MB。
+    struct Grant {
+        uint64_t inline_key = 0;
+        bool has_inline = false;
+        std::vector<uint64_t> more;
+        bool contains(const uint64_t key) const noexcept {
+            if (has_inline && inline_key == key) return true;
+            return std::find(more.begin(), more.end(), key) != more.end();
+        }
+        void insert(const uint64_t key) {
+            if (!has_inline) {
+                inline_key = key;
+                has_inline = true;
+                return;
+            }
+            if (inline_key == key) return;
+            if (std::find(more.begin(), more.end(), key) != more.end()) return;
+            more.push_back(key);
+        }
+    };
     mutable std::mutex acl_mu;
-    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> acl;
+    std::unordered_map<uint64_t, Grant> acl;
     // Short critical sections only: state, a bounded try_post, or subscription cutover.
     // No disk I/O or await while holding this lock.
     mutable std::mutex cmd_mu_;
