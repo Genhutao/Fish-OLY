@@ -146,7 +146,9 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 ### 6.3 源码旧实现/死路径审计（完成，只读）
 
 `src/` 无 TODO/FIXME/HACK/XXX；项目用 Pxx/Mx/§、“未接线/换型点”表达待办。
-模块级三态门禁存在，但漏登记 `remote`，且把空实现的 `sandbox` 标成 `Wired`。
+模块级三态门禁存在；`remote` 已补登记为 Dormant（gateway 暴露 attach_remote，
+但无调用/Broker 未实例化）。`sandbox` 仍为 Wired：Gate 在工具执行路径生效，但
+生产 `Backend` 为空、后端缺席 fail-closed；是否降级取决于 P2-8 的接线决定。
 
 **A · 零生产引用/死路径（可删除或降级）**
 

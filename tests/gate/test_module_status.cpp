@@ -35,6 +35,8 @@ struct Module {
 constexpr Module kModules[] = {
     {"sandbox", Status::Wired, "工具执行强制点：ToolExecutor 先过 Gate，后端缺席 fail-closed"},
     {"relation", Status::Wired, "关系路召回：Deliberation 第三路（View::recall + proposer）"},
+    {"remote", Status::Dormant,
+     "BYOM：gateway.hpp 暴露 attach_remote，但全仓无调用、Broker 仅在测试构造"},
     {"skill", Status::Wired,
      "目录 → 提示板 Skills 槽：StaticProvider（OLY_SKILLS_FILE）+ ToolHost 目录门"},
     {"seam", Status::Experimental, "注册生命周期/撤销序：无热更入口，随制品热重载接线"},
