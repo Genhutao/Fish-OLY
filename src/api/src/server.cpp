@@ -5258,6 +5258,14 @@ Result<void> Server::run_handoff(const domain::SessionId id, const domain::Princ
 
 Result<uint16_t> Server::start() {
     if (impl_->port.has_value()) return impl_->port.value();
+    if (!cfg_.shared_session_journal) {
+        // P1-7：段模式的运行期身份/在线会话变更只改内存注册表，重启不恢复。
+        // 不在这里改语义；至少让默认部署在日志中看到这条边界。
+        OLY_LOG_WARN(api,
+                     "segment mode: runtime identity/session changes are not durable across "
+                     "restart; shared session journal is required for durable multi-session "
+                     "deployments (docs/08 P1-7)");
+    }
 
     // 公网暴露 fail-fast：非 loopback 必须显式 plaintext_allowed（TLS 由 sidecar
     // 终结的部署契约）。没有这道闸，"生产裸奔"只能靠文档祈祷。
