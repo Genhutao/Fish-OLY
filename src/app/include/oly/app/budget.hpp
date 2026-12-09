@@ -27,8 +27,8 @@ struct ThreadBudget {
 
     // 线程构成：main 保活 + api io ×A + 会话 loop ×N + 身份 loop ×1 +
     // 日志 writer ×1（spdlog 异步池）+ store writer ×1（E3.1 组提交车道）。
-    // gateway_loop / llm_io 默认 0：网关域与真实供应商未装配（M0 开发服务器形态）；
-    // 接线后传实际值（HTTP 供应商的往返在自有 IO 线程上，网关 loop 零阻塞）。
+    // gateway_loop / llm_io 默认 0：网关域已在 server_main 装配；供应商与批量
+    // 调用按部署传入实际值（HTTP 供应商往返在自有 IO 线程，网关 loop 零阻塞）。
     [[nodiscard]] static ThreadBudget standard(const std::size_t session_loops,
                                                const std::size_t api_io_threads,
                                                const std::size_t gateway_loops = 0,

@@ -4,8 +4,8 @@
 //         read 游标推进 · commands 状态（幂等键同源）
 //   WS:   /v1/stream —— subscribe(since 重放→sync) / event 实时 / signal 瞬态信令 /
 //         ping-pong。slow_consumer 断开 + last_seq（01 §4 背压）。
-// 已知 M0 限制（M1 换型）：会话创建走引导装配（POST /v1/sessions 未开放——
-// 需身份流驱动的结构化注册表变更）；WS 心跳定时器、订阅鉴权 ACL 静态登记。
+// 会话创建：共享日志形态已开放 POST /v1/sessions（身份 mutation + 会话 genesis
+// 经 writer 车道真实同步）；段模式仍走引导装配。WS 心跳与订阅 ACL 以当前实现为准。
 #pragma once
 
 #include "oly/api/auth.hpp"

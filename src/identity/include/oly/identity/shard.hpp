@@ -2,7 +2,7 @@
 // 只属于本分片的 loop（单写者）；与会话域之间只有两种交互形态：
 //   ① 有界通道受理变更命令（move-only 语义、满即拒 = 背压）
 //   ② 只读版本化快照（atomic shared_ptr 无锁发布/读取，01 §1 I3 例外）
-// M0 单片（按 principal_id hash 的多片路由属 M1，随身份流事件落地）。
+// 当前为单片执行器；按 principal_id hash 的多片路由尚未实现。
 #pragma once
 
 #include "oly/core/result.hpp"

@@ -302,3 +302,21 @@ Transport error 在下一轮自行重试。服务端 `max_requests_per_connectio
 4. **多节点与规模**：跨节点写权栅栏、可中断切换、集群水平扩展、1k→100k 会话梯度、移动端 WS。
 
 触发式项与候选改造仍按 §22.1、§22.3 与 [规模审计](06-scale-architecture-audit.md) 执行；未满足触发条件前不启动。所有项先写可证伪用例，再改代码。
+
+## 状态校正（2026-12-10）
+
+历史正文保留当时决策，不在原处改写；以下是当前源码事实，供排期引用：
+
+- **会话迁移**：同进程跨分片迁移与 handoff 切片已闭环（`session::Host`、
+  `handoff.hpp`、REST `/handoff`）；跨节点写权栅栏/可中断切换仍未完成，
+  “kill -9 接管 <1s 且零丢失”尚无计时用例，且 `04-engineering.md` 明确异步
+  复制不承诺亚秒。见 `08-development-roadmap.md` P1-6。
+- **身份**：当前单片执行器；按 `principal_id` hash 的多片路由未实现。
+- **鉴权**：服务令牌/scope/GCRA/审计已落地；OAuth/真实 IdP 未实现。
+- **在线建会话**：共享日志形态已开放 `POST /v1/sessions`（身份 mutation +
+  genesis 经 writer 车道真实同步）；段模式仍走引导装配。
+- **M 系列口径**：`docs/03` 的 M1/M2/M3 是里程碑；归档 `14` 的 M2-0–M2-7
+  是工程批次；归档 `17` 的 M1/M2/M3 是记忆检索方案。全仓无 M4；排期统一用
+  `08` 的 P 编号，见其 §6.2。
+- **已过时的触发项**：记忆“残窗 GC”已由容量治理默认启用（`memory.cpp` +
+  `OLY_MEMORY_MAX_ENTRIES` 默认 20 万），不再列为未做。
