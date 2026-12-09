@@ -376,6 +376,9 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         s.allow(sid, root);
         node.sessions.push_back(sid);
     }
+    std::fprintf(stderr, "scale stage=registry sessions=%zu ms=%.1f\n", o.sessions,
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - build_t0).count());
     for (auto& node : nodes) {
         node.server->identity_shard().publish_now();
         node.server->auth().register_token("tok-root", root);
@@ -385,6 +388,7 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
             // genesis 合成一次真实同步，再逐个恢复装配；超过常驻预算的会话
             // 在恢复时按 LRU 回收，加载阶段再按需激活。
             auto& host = node.server->bootstrap_host();
+            const auto batch_t0 = std::chrono::steady_clock::now();
             const auto built = host.open_sessions_batch(
                 node.sessions, 0, [](const std::size_t done, const std::size_t total) {
                     std::fprintf(stderr,
@@ -396,6 +400,9 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
                              built.error().code.c_str(), built.error().message.c_str());
                 return {};
             }
+            std::fprintf(stderr, "scale stage=shared-bootstrap ms=%.1f\n",
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - batch_t0).count());
         }
         trace_stage("before-start");
         const auto started = node.server->start();

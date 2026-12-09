@@ -721,9 +721,18 @@ bool Shard::drop_session(const domain::SessionId id) {
         untouch_resident(k);
         // API 侧的 StreamReader/回执索引不是 runtime 的成员；不同步释放就会
         // 把已回收会话的读面句柄留在缓存里。迁移/交接路径由同一钩子按需处理。
-        if (on_session_evicted_) on_session_evicted_(id);
+        notify_evicted(id);
     }
     return removed;
+}
+
+void Shard::notify_evicted(const domain::SessionId id) {
+    if (!on_session_evicted_) return;
+    on_session_evicted_(std::span<const domain::SessionId>{&id, 1});
+}
+
+void Shard::notify_evicted(const std::span<const domain::SessionId> ids) {
+    if (on_session_evicted_ && !ids.empty()) on_session_evicted_(ids);
 }
 
 void Shard::touch_resident(const uint64_t key) {
@@ -1203,9 +1212,9 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
     if (!shared_bootstrap_allowed()) {
         return unexpected(err("session:offline-only", "batch genesis requires an unstarted Host"));
     }
-    // 单组 8 MiB、单条 genesis ~百字节；2048 块远小于组上限，且不超过
-    // journal 的 empty-cursor 预留（4096）。每块一次真实同步，然后恢复装配。
-    constexpr std::size_t kChunk = 2048;
+    // 单组 8 MiB、单条 genesis ~百字节。块取 32768（约 8 MiB）：100k 只需
+    // 数次真实同步；不在批量阶段绑定空流，故不受 empty_cursors 4096 预留限制。
+    constexpr std::size_t kChunk = 32768;
     for (std::size_t begin = 0; begin < ids.size(); begin += kChunk) {
         const auto n = std::min(kChunk, ids.size() - begin);
         std::vector<events::EventEnvelope> facts;
@@ -1226,13 +1235,6 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
                 return unexpected(err("session:exists",
                                       "batch genesis session is already resident"));
             }
-            auto store = sh.open_store(id);
-            if (!store) return unexpected(store.error());
-            if ((*store)->head_seq() != 0 || (*store)->committed_seq() ||
-                (*store)->durable_seq()) {
-                return unexpected(err("session:genesis-exists",
-                                      "batch genesis requires an empty stream"));
-            }
             facts.push_back(SessionRuntime::genesis_envelope(*s, 0));
             batches.push_back(logdb::JournalBatch{std::span{&facts.back(), 1}});
             chunk.push_back(id);
@@ -1247,10 +1249,22 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
             }
             rest = rest.subspan(*committed);
         }
-        // genesis 已真实同步：恢复路径只读已确认前缀并装配 runtime。
+        // genesis 已真实同步。只装配到常驻预算，预算外直接标记可激活：
+        // 恢复 100k 个 runtime 再回收 99.5k 个是纯浪费，按需激活语义不变。
+        // 标记按分片归并，每块每分片只锁一次 API 读面。
+        std::vector<std::vector<domain::SessionId>> activatable(shards_.size());
         for (const auto id : chunk) {
-            auto opened = shard_for(id).open_session(id, now_ms);
+            auto& sh = shard_for(id);
+            if (sh.residency_limited() && sh.sessions_.size() >= sh.max_resident_) {
+                const auto loop = loop_of(id);
+                activatable[loop && *loop < activatable.size() ? *loop : 0].push_back(id);
+                continue;
+            }
+            auto opened = sh.open_session(id, now_ms);
             if (!opened) return unexpected(opened.error());
+        }
+        for (std::size_t i = 0; i < activatable.size(); ++i) {
+            if (!activatable[i].empty()) shards_[i]->notify_evicted(activatable[i]);
         }
         if (progress) progress(begin + n, ids.size());
     }
@@ -1679,7 +1693,7 @@ Result<std::size_t> Host::recover_shared_sessions() {
         // 由读/写按需激活。启动时把它们全部 open 会挤掉预算内的会话，并在
         // 第二轮装配里擦掉“可激活”标记（10k 冷扫 3200 个 503 的根因）。
         if (shard.residency_limited() && shard.sessions_.size() >= shard.max_resident_) {
-            if (shard.on_session_evicted_) shard.on_session_evicted_(id);
+            shard.notify_evicted(id);
             continue;
         }
         if (auto opened = shard.open_session(id, 0); !opened) {

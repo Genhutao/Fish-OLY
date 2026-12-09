@@ -141,7 +141,7 @@ public:
         std::size_t max_resident_sessions = 0;
         // 回收通知：共享/回执形态的读面（StreamReader/回执索引）挂在 API 侧，
         // 必须在 runtime 摘除时同步释放，否则句柄会留在缓存里。
-        std::function<void(domain::SessionId)> on_session_evicted;
+        std::function<void(std::span<const domain::SessionId>)> on_session_evicted;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -202,6 +202,10 @@ public:
     // 顺序必须是**先 runtime 后 store**——runtime 持有 store 指针，反序即悬垂引用。
     // 返回 false = 本分片没有该会话（幂等，不视为错误）。
     bool drop_session(domain::SessionId id);
+    // 回收通知：单个/批量。批量让 API 读面一次加锁处理整块，避免 100k 引导
+    // 期间逐会话抢同一把 API 互斥。
+    void notify_evicted(domain::SessionId id);
+    void notify_evicted(std::span<const domain::SessionId> ids);
 
     // 拍域当前时刻（loop 线程读；迁移在目标 loop 上给新实例定时间锚）。
     // 注意与 beat_ms()（拍耗时环形）区分。
@@ -335,7 +339,7 @@ private:
     std::atomic<std::size_t> resident_count_{0};
     // 运维面/读面请求的激活（无命令）去重：同一 key 在恢复完成前只投递一次。
     std::unordered_set<uint64_t> activation_requested_;
-    std::function<void(domain::SessionId)> on_session_evicted_;
+    std::function<void(std::span<const domain::SessionId>)> on_session_evicted_;
     Channel inbox_;
     // 通道操作序列化：asio `experimental::channel` 非线程安全，而 inbox_ 天生跨线程
     // （生产者 = REST/其他 loop 线程的 try_send，消费者 = 本 loop 的 pump_inbox）。
@@ -444,7 +448,7 @@ public:
             autonomy_factory;
         // 每分片常驻上限（0 = 不限）；透传至 Shard。追加在末尾以保持位置初始化。
         std::size_t max_resident_sessions = 0;
-        std::function<void(domain::SessionId)> on_session_evicted;
+        std::function<void(std::span<const domain::SessionId>)> on_session_evicted;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
@@ -454,9 +458,9 @@ public:
     Result<SessionRuntime*> recover_session(domain::SessionId id, uint64_t now_ms);
     // Inspect the bound storage, then create only an actually empty stream.
     Result<SessionRuntime*> open_session(domain::SessionId id, uint64_t now_ms);
-    // 共享引导期批量建流：把多个新会话的 genesis 按块组帧、一次真实同步，
-    // 再逐个恢复装配（恢复路径复用现有 snapshot/tail 语义）。ids 必须都是
-    // 注册表已有且流为空的会话；仅未启动的共享 Host。progress 在每块后回调。
+    // 共享引导期批量建流：多个新会话的 genesis 按块组帧、一次真实同步；
+    // 只在常驻预算内恢复装配，预算外直接标记可激活（读/写首触时再恢复）。
+    // ids 必须都是注册表已有且流为空的会话；仅未启动的共享 Host。
     Result<void> open_sessions_batch(std::span<const domain::SessionId> ids, uint64_t now_ms,
                                      const std::function<void(std::size_t, std::size_t)>& progress = {});
     // Control thread, before activation: discover confirmed session streams, rebuild

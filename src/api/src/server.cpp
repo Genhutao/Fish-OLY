@@ -43,6 +43,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -867,16 +868,20 @@ struct Server::Impl {
 
     // Eviction hook (owner loop → API state): drop the reader binding so the segment
     // handle is released. Pending/committed receipt facts stay in the global index
-    // and are re-associated by receipt_bootstrap after reactivation.
-    void forget_strict_session(const SessionId sid) {
+    // and are re-associated by receipt_bootstrap after reactivation. 批量形态让
+    // 引导期一次锁内登记整块，避免 100k 会话逐条抢同一把 API 互斥。
+    void forget_strict_sessions(const std::span<const SessionId> sids) {
+        if (sids.empty()) return;
         const std::scoped_lock lock(cmd_mu_);
-        strict_sessions_.erase(sid);
-        if (evicted_strict_pos_.contains(sid)) return;
-        evicted_strict_lru_.push_back(sid);
-        evicted_strict_pos_.emplace(sid, std::prev(evicted_strict_lru_.end()));
-        if (evicted_strict_lru_.size() > kEvictedTrackCap) {
-            evicted_strict_pos_.erase(evicted_strict_lru_.front());
-            evicted_strict_lru_.pop_front();
+        for (const auto sid : sids) {
+            strict_sessions_.erase(sid);
+            if (evicted_strict_pos_.contains(sid)) continue;
+            evicted_strict_lru_.push_back(sid);
+            evicted_strict_pos_.emplace(sid, std::prev(evicted_strict_lru_.end()));
+            if (evicted_strict_lru_.size() > kEvictedTrackCap) {
+                evicted_strict_pos_.erase(evicted_strict_lru_.front());
+                evicted_strict_lru_.pop_front();
+            }
         }
     }
 
@@ -4865,8 +4870,9 @@ session::Host& Server::bootstrap_host() {
         d.autonomy_factory = autonomy_factory_;
         d.max_resident_sessions = cfg_.max_resident_sessions;
         if (cfg_.durable_message_receipts) {
-            d.on_session_evicted = [impl = impl_.get()](const SessionId sid) {
-                impl->forget_strict_session(sid);
+            d.on_session_evicted = [impl = impl_.get()](
+                                       const std::span<const SessionId> sids) {
+                impl->forget_strict_sessions(sids);
             };
         }
         if (cfg_.durable_message_receipts) {
