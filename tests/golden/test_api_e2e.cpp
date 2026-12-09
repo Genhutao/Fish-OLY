@@ -3147,6 +3147,8 @@ TEST_CASE("服务配置：资源边界显式拒绝", "[unit][api][config]") {
     CHECK(rejected([](api::ServerConfig& c) { c.max_resident_sessions = 1'000'001; }));
     CHECK(rejected([](api::ServerConfig& c) { c.max_receipt_entries = 0; }));
     CHECK(rejected([](api::ServerConfig& c) { c.max_receipt_entries = 100'000'001; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.max_receipts_per_session = 0; }));
+    CHECK(rejected([](api::ServerConfig& c) { c.max_receipts_per_session = 4097; }));
     CHECK(rejected([](api::ServerConfig& c) { c.tick_period_ms = 0; }));
     // 段模式：每驻留会话一个 stdio 流，loops × max_resident 不得超过 6144。
     CHECK(rejected([](api::ServerConfig& c) {
@@ -3261,6 +3263,92 @@ TEST_CASE("共享日志：批量 genesis 跨 32768 块边界后激活第 2 块�
     const auto& rows = parsed.at("messages").as_array();
     REQUIRE(rows.size() == 1);
     CHECK(bj::value_to<std::string>(rows[0].at("text")) == "second chunk");
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("共享日志：每会话回执上限拒绝新键但旧键可重放",
+          "[golden][api][shared][receipt-per-session]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-receipt-session-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF2").value();
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 8;
+    cfg.max_receipts_per_session = 2;
+
+    auto server = api::Server::create(cfg);
+    REQUIRE(server.has_value());
+    auto& s = **server;
+    domain::Principal r;
+    r.id = r.owner = root;
+    REQUIRE(s.registry().add_principal(r).has_value());
+    domain::Principal p;
+    p.id = p.owner = peer;
+    REQUIRE(s.registry().add_principal(p).has_value());
+    domain::Session sess;
+    sess.id = sid;
+    sess.owner = root;
+    sess.canon = "每会话回执庭院";
+    sess.members.push_back({root, domain::SessionRole::Owner, 0});
+    sess.members.push_back({peer, domain::SessionRole::Member, 0});
+    REQUIRE(s.registry().create_session(sess).has_value());
+    s.allow(sid, root);
+    s.identity_shard().publish_now();
+    s.auth().register_token("root", root);
+    const std::array ids{sid};
+    REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const auto post = [&](const std::string& key, const std::string& text) {
+        return http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                         bj::serialize(bj::object{{"text", text}}),
+                         {{"Authorization", "Bearer root"},
+                          {"X-OLY-Durable-Receipt", "1"},
+                          {"Idempotency-Key", key}});
+    };
+
+    const auto first = post("ps-1", "one");
+    REQUIRE(first.result_int() == 202);
+    const auto second = post("ps-2", "two");
+    REQUIRE(second.result_int() == 202);
+    const auto third = post("ps-3", "three");
+    CHECK(third.result_int() == 429);
+    CHECK(bj::value_to<std::string>(bj::parse(third.body()).at("error").at("code")) ==
+          "receipt_capacity");
+
+    // 已确认后仍拒绝新键（committed=2，上限=2）。
+    const auto command = bj::value_to<std::string>(bj::parse(first.body()).at("command_id"));
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                      {{"Authorization", "Bearer root"}});
+        if (lookup.result_int() == 200 &&
+            bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(post("ps-3", "three").result_int() == 429);
+
+    // 旧键同载荷重试必须先于容量检查命中，返回原回执而不是 429。
+    const auto replay = post("ps-1", "one");
+    REQUIRE(replay.result_int() == 202);
+    CHECK(bj::value_to<bool>(bj::parse(replay.body()).at("replayed")));
 
     s.stop();
     std::error_code ec;

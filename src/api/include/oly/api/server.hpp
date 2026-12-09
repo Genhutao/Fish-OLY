@@ -112,6 +112,9 @@ struct ServerConfig {
     // 持久回执全局索引上限（committed + pending）。达到后新的 durable POST 显式
     // 429 receipt_capacity；不驱逐仍可重试的旧键，不改变已确认回执。仅作内存安全阀。
     std::size_t max_receipt_entries = 4'000'000;
+    // 每会话回执上限 [1,4096]。默认 4096；调低用于运维/测试，不能高于恢复侧
+    // 的跟踪上限（session::kDurableReceiptsPerSession）。
+    std::size_t max_receipts_per_session = 4096;
     std::size_t session_loops = 2;
     // 每分片常驻 runtime 上限（必须为正值）。超出后按 LRU 回收空闲 runtime；
     // 回收只释放运行态与段句柄，会话仍由注册表/日志保有，下一次命令按需恢复。

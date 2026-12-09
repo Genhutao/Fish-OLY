@@ -1007,7 +1007,7 @@ struct Server::Impl {
             const auto pending = pending_receipts_.find(e.command);
             if (*digest) {
                 if (committed_receipts_.contains(e.command) ||
-                    stream.committed >= session::kDurableReceiptsPerSession) return;
+                    stream.committed >= cfg().max_receipts_per_session) return;
                 if (pending != pending_receipts_.end() &&
                     (pending->second.sid != sid || pending->second.actor != e.actor ||
                      pending->second.digest != **digest)) return;
@@ -3460,7 +3460,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 out["replayed"] = true;
                 return json_res(202, std::move(out));
             }
-            if (stream.committed + stream.pending >= session::kDurableReceiptsPerSession ||
+            if (stream.committed + stream.pending >= impl.cfg().max_receipts_per_session ||
                 impl.pending_receipts_.size() >= kCmdCap ||
                 impl.committed_receipts_.size() + impl.pending_receipts_.size() >=
                     impl.cfg().max_receipt_entries) {
@@ -4610,6 +4610,12 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (cfg.max_receipt_entries == 0 || cfg.max_receipt_entries > kMaxReceiptEntries) {
         return unexpected(err("api:invalid-config",
                               "max_receipt_entries must be in [1,100000000]"));
+    }
+    if (cfg.max_receipts_per_session == 0 ||
+        cfg.max_receipts_per_session > session::kDurableReceiptsPerSession) {
+        return unexpected(err("api:invalid-config",
+                              "max_receipts_per_session must be in [1," +
+                                  std::to_string(session::kDurableReceiptsPerSession) + "]"));
     }
     if (cfg.tick_period_ms == 0) {
         return unexpected(err("api:invalid-config", "tick_period_ms must be >= 1"));
