@@ -716,6 +716,11 @@ struct Server::Impl {
     // 故派生层读写统一由本锁保护（不跨 await、不持锁做磁盘 IO）。
     mutable std::mutex tail_mu_;
     std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
+    // 跨会话尾窗 LRU：单会话 deque 已封顶 kMsgTailCap，但会话数不能无界。
+    // 淘汰只丢可重建派生缓存（尾窗/撤回标记/已重建标记），下次 GET 从日志重建。
+    static constexpr std::size_t kMsgTailSessions = 4096;
+    std::list<uint64_t> msg_tail_lru_;
+    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> msg_tail_pos_;
     // 撤回标记（docs/03-decisions.md 决策）：与 msg_tail_ 同一派生层，由提交事件流增量维护 +
     // 首读从日志重建。REST 消息对象带 recalled=true，客户端据此隐藏；原文仍在
     // 段存储中，审计可查（永远不物理删除）。api 线独占，无锁。
@@ -802,6 +807,24 @@ struct Server::Impl {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
         const auto it = acl.find(domain::id_key(sid));
         return it != acl.end() && it->second.contains(domain::id_key(who));
+    }
+
+    // 调用方必须持有 tail_mu_。只淘汰派生缓存：被淘汰会话下次 GET 会重建。
+    void touch_tail_locked(const uint64_t key) {
+        if (const auto it = msg_tail_pos_.find(key); it != msg_tail_pos_.end()) {
+            msg_tail_lru_.splice(msg_tail_lru_.end(), msg_tail_lru_, it->second);
+            return;
+        }
+        msg_tail_lru_.push_back(key);
+        msg_tail_pos_.emplace(key, std::prev(msg_tail_lru_.end()));
+        if (msg_tail_lru_.size() > kMsgTailSessions) {
+            const auto victim = msg_tail_lru_.front();
+            msg_tail_lru_.pop_front();
+            msg_tail_pos_.erase(victim);
+            msg_tail_.erase(victim);
+            recalled_by_session_.erase(victim);
+            tail_rebuilt_.erase(victim);
+        }
     }
 
     // 事件外送（会话 loop 线程，05 §3 提交之后）：E2.2 统一可见策略 + 唯一 JSON 形态
@@ -1036,16 +1059,21 @@ struct Server::Impl {
                     base = nd->origin.offset_seq;
                 }
             }
+            const auto tail_key = domain::id_key(sid_e);
             if (e.type == "message.recalled") {
                 codec::Decoder d(e.payload_bin);
                 const auto target = d.u64();
-                if (d.ok()) recalled_by_session_[domain::id_key(sid_e)].insert(base + target);
+                if (d.ok()) {
+                    touch_tail_locked(tail_key);
+                    recalled_by_session_[tail_key].insert(base + target);
+                }
             } else {
                 codec::Decoder d(e.payload_bin);
                 const auto actor = d.ulid();
                 const auto text = d.text();
                 if (d.ok()) {
-                    auto& tail = msg_tail_[domain::id_key(sid_e)];
+                    touch_tail_locked(tail_key);
+                    auto& tail = msg_tail_[tail_key];
                     tail.push_back(domain::Msg{base + e.seq, domain::PrincipalId::from_bytes(actor),
                                                std::move(text)});
                     while (tail.size() > kMsgTailCap) tail.pop_front();
@@ -3521,6 +3549,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             }
             const std::scoped_lock tail_lock(impl.tail_mu_);
             if (need_rebuild && !impl.tail_rebuilt_.contains(tail_key)) {
+                impl.touch_tail_locked(tail_key);
                 // 撤回标记与尾窗同批重建：老会话重启后 REST 也必须知道哪些消息被撤回。
                 // 尾读按时间倒着取，可能漏掉更早的 recalled（超出 kMsgTailCap 的窗口）；
                 // 这时与尾窗一样回退到全链，保证"REST 标记 == 整段事实流"。
@@ -3558,6 +3587,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                         if (sg.session == *sid) continue;   // 自有段已由 replay_tail 覆盖
                         const auto pit = impl.msg_tail_.find(domain::id_key(sg.session));
                         if (pit == impl.msg_tail_.end()) continue;
+                        impl.touch_tail_locked(pit->first);
                         const uint64_t base = sg.from_seq - 1;
                         // 先快照：msg_tail_ 由 api io0 写、本请求可能在别的 io 线程，
                         // 直接跨线程遍历 deque 会撞上并发 push 导致迭代器悬垂。
@@ -3588,8 +3618,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 for (std::size_t i = drop; i < merged.size(); ++i) tail.push_back(std::move(merged[i]));
                 impl.tail_rebuilt_.insert(tail_key);
             }
-            const auto it = impl.msg_tail_.find(tail_key);
+            auto it = impl.msg_tail_.find(tail_key);
             if (it != impl.msg_tail_.end()) {
+                impl.touch_tail_locked(tail_key);
                 const auto& tail = it->second;
                 for (auto rit = tail.rbegin(); rit != tail.rend(); ++rit) {
                     if (rit->seq >= before) continue;
