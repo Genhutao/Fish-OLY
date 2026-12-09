@@ -109,6 +109,9 @@ struct ServerConfig {
     std::uint32_t shared_journal_retain_segments = 2;
     bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
     bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
+    // 持久回执全局索引上限（committed + pending）。达到后新的 durable POST 显式
+    // 429 receipt_capacity；不驱逐仍可重试的旧键，不改变已确认回执。仅作内存安全阀。
+    std::size_t max_receipt_entries = 4'000'000;
     std::size_t session_loops = 2;
     // 每分片常驻 runtime 上限（必须为正值）。超出后按 LRU 回收空闲 runtime；
     // 回收只释放运行态与段句柄，会话仍由注册表/日志保有，下一次命令按需恢复。

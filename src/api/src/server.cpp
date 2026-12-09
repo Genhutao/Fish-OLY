@@ -3441,7 +3441,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return json_res(202, std::move(out));
             }
             if (stream.committed + stream.pending >= session::kDurableReceiptsPerSession ||
-                impl.pending_receipts_.size() >= kCmdCap) {
+                impl.pending_receipts_.size() >= kCmdCap ||
+                impl.committed_receipts_.size() + impl.pending_receipts_.size() >=
+                    impl.cfg().max_receipt_entries) {
                 return err_res(429, "receipt_capacity", "durable receipt capacity reached");
             }
             const bool inserted =
@@ -4582,6 +4584,11 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (cfg.max_resident_sessions == 0 || cfg.max_resident_sessions > kMaxResidentPerShard) {
         return unexpected(err("api:invalid-config",
                               "max_resident_sessions must be in [1,1000000] per shard"));
+    }
+    constexpr std::size_t kMaxReceiptEntries = 100'000'000;
+    if (cfg.max_receipt_entries == 0 || cfg.max_receipt_entries > kMaxReceiptEntries) {
+        return unexpected(err("api:invalid-config",
+                              "max_receipt_entries must be in [1,100000000]"));
     }
     if (cfg.tick_period_ms == 0) {
         return unexpected(err("api:invalid-config", "tick_period_ms must be >= 1"));

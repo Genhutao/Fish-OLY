@@ -3031,3 +3031,89 @@ TEST_CASE("共享日志：常驻预算回收后按需恢复并重绑读面", "[g
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("共享日志：持久回执全局索引上限显式拒绝", "[golden][api][shared][receipt-cap]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-receipt-cap-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto first = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF0").value();
+    const auto second = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF1").value();
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 8;
+    cfg.max_receipt_entries = 1;
+    {
+        auto invalid = cfg;
+        invalid.max_receipt_entries = 0;
+        CHECK_FALSE(api::Server::create(invalid).has_value());
+    }
+
+    auto server = api::Server::create(cfg);
+    REQUIRE(server.has_value());
+    auto& s = **server;
+    domain::Principal r;
+    r.id = r.owner = root;
+    REQUIRE(s.registry().add_principal(r).has_value());
+    domain::Principal p;
+    p.id = p.owner = peer;
+    REQUIRE(s.registry().add_principal(p).has_value());
+    for (const auto id : {first, second}) {
+        domain::Session sess;
+        sess.id = id;
+        sess.owner = root;
+        sess.canon = "回执上限庭院";
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        s.allow(id, root);
+    }
+    s.identity_shard().publish_now();
+    s.auth().register_token("root", root);
+    const std::array ids{first, second};
+    REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const auto post = [&](const SessionId sid, const std::string& key) {
+        return http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                         R"({"text":"capacity"})",
+                         {{"Authorization", "Bearer root"},
+                          {"X-OLY-Durable-Receipt", "1"},
+                          {"Idempotency-Key", key}});
+    };
+
+    const auto accepted = post(first, "cap-1");
+    REQUIRE(accepted.result_int() == 202);
+    const auto rejected = post(second, "cap-2");
+    CHECK(rejected.result_int() == 429);
+    CHECK(bj::value_to<std::string>(bj::parse(rejected.body()).at("error").at("code")) ==
+          "receipt_capacity");
+
+    // 首个回执提交后（committed=1，pending=0），全局上限仍然拒绝新键。
+    const auto command = bj::value_to<std::string>(bj::parse(accepted.body()).at("command_id"));
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                      {{"Authorization", "Bearer root"}});
+        if (lookup.result_int() == 200 &&
+            bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(post(second, "cap-3").result_int() == 429);
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
