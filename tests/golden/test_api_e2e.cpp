@@ -1991,6 +1991,13 @@ TEST_CASE("共享日志滚段：跨段历史与重启恢复", "[golden][api][sha
             CHECK(bj::value_to<uint64_t>(value.at("total_bytes")) > 0);
             CHECK(bj::value_to<uint64_t>(value.at("capacity_bytes")) ==
                   cfg.shared_journal_max_file_bytes * cfg.shared_journal_max_segments);
+            CHECK(value.as_object().contains("resident_sessions"));
+            CHECK(bj::value_to<uint64_t>(value.at("resident_sessions")) >= 1);
+            CHECK(bj::value_to<uint64_t>(value.at("resident_limit_per_shard")) ==
+                  cfg.max_resident_sessions);
+            CHECK(bj::value_to<uint64_t>(value.at("shards")) == cfg.session_loops);
+            CHECK(value.as_object().contains("activation_backlog"));
+            CHECK(value.as_object().contains("activatable_sessions"));
         }
         {
             const std::vector<std::pair<std::string, std::string>> member_auth{

@@ -505,6 +505,20 @@ int main(const int argc, char** argv) {
     }
     const double setup_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_setup0).count();
+    // 启动后采样一次共享运行态：常驻 runtime、激活积压、可激活会话与 journal
+    // 字节。它验证“内存/句柄随常驻上限而非总会话数增长”是否真的成立。
+    bj::object shared_status;
+    if (o.shared && !nodes.empty()) {
+        const auto st = http_call(nodes.front().port, http::verb::get,
+                                  "/v1/shared-journal/status", {},
+                                  {{"Authorization", "Bearer tok-root"}});
+        if (st.status == 200) {
+            const auto j = bj::parse(st.body);
+            if (j.is_object()) shared_status = j.as_object();
+        }
+        std::fprintf(stderr, "scale shared-status status=%u %s\n", st.status,
+                     bj::serialize(shared_status).c_str());
+    }
     if (o.idle_ms != 0) {
         trace_stage("idle-before");
         std::fprintf(stderr, "scale idle sessions=%zu shards=%zu idle_ms=%zu\n",
@@ -674,6 +688,7 @@ int main(const int argc, char** argv) {
                    {"shared", o.shared},
                    {"peak_handles", peak->handles.load(std::memory_order_relaxed)},
                    {"peak_ws_mb", peak->ws_mb.load(std::memory_order_relaxed)}};
+    if (!shared_status.empty()) run["shared_status"] = std::move(shared_status);
     append_result(o.out, run);
 
     std::printf("sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu rate=%zu "

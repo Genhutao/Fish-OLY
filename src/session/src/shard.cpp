@@ -266,6 +266,7 @@ Result<SessionRuntime*> Shard::create_session_impl(const domain::SessionId id, c
     auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
+    resident_count_.fetch_add(1, std::memory_order_relaxed);
     session_ring_.insert(k);
     stores_.emplace(k, owned);
     publish_receipt_bootstrap(id, owned, {});
@@ -352,6 +353,7 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
     auto up = std::make_unique<SessionRuntime>(std::move(rt.value()));
     SessionRuntime* raw = up.get();
     sessions_.emplace(k, std::move(up));
+    resident_count_.fetch_add(1, std::memory_order_relaxed);
     session_ring_.insert(k);
     stores_.emplace(k, owned);
     publish_receipt_bootstrap(id, owned, receipts);
@@ -709,6 +711,7 @@ bool Shard::drop_session(const domain::SessionId id) {
     if (removed) {
         rt->second->set_receipt_writer_backpressured(false);
         sessions_.erase(rt);
+        resident_count_.fetch_sub(1, std::memory_order_relaxed);
         session_ring_.erase(k);
     }
     stores_.erase(k);
@@ -981,6 +984,7 @@ Result<void> Shard::import_handoff_sync(const domain::SessionId id, const std::s
         return fin;
     }
     sessions_.emplace(k, std::move(up));
+    resident_count_.fetch_add(1, std::memory_order_relaxed);
     session_ring_.insert(k);
     stores_.emplace(k, owned);
     resident_.insert(k);
@@ -1238,6 +1242,18 @@ bool Host::resident(const domain::SessionId id) const noexcept {
         if (bound.has_value() && *bound < shards_.size()) idx = *bound;
     }
     return shards_[idx]->resident(k);
+}
+
+std::size_t Host::resident_sessions() const noexcept {
+    std::size_t total = 0;
+    for (const auto& sh : shards_) total += sh->resident_count();
+    return total;
+}
+
+std::size_t Host::activation_backlog() const noexcept {
+    std::size_t total = 0;
+    for (const auto& sh : shards_) total += sh->activation_backlog();
+    return total;
 }
 
 bool Host::is_migrating(const domain::SessionId id) const noexcept {

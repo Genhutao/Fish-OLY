@@ -177,6 +177,14 @@ public:
 
     // 驻留判定：任意线程安全（RCU 快照）。迁移窗口内目标分片尚未 recover 时为 false。
     bool resident(uint64_t key) const noexcept { return resident_.contains(key); }
+    // 观测计数：任意线程安全（原子）。resident_count 只统计 sessions_ 中已装配的
+    // runtime，不含注册表/日志；activation_backlog 是等待恢复投递的命令数。
+    std::size_t resident_count() const noexcept {
+        return resident_count_.load(std::memory_order_relaxed);
+    }
+    std::size_t activation_backlog() const noexcept {
+        return activation_backlog_.load(std::memory_order_relaxed);
+    }
 
     // 自治装配（06 §1 生产入口）：把决策驱动挂到本分片内会话的角色上。
     // 引导期调用（池未启动）。返回 false = 会话不在本分片 / 运行时未创建 /
@@ -322,6 +330,7 @@ private:
     std::unordered_map<uint64_t, std::deque<Delivery>> pending_activation_;
     std::size_t pending_activation_deliveries_ = 0;
     std::atomic<std::size_t> activation_backlog_{0};
+    std::atomic<std::size_t> resident_count_{0};
     // 运维面/读面请求的激活（无命令）去重：同一 key 在恢复完成前只投递一次。
     std::unordered_set<uint64_t> activation_requested_;
     std::function<void(domain::SessionId)> on_session_evicted_;
@@ -477,6 +486,11 @@ public:
     // 与 loop_of 的区别：loop_of 说"路由指向哪"，resident 说"那儿真有运行时"。
     // 两者在迁移窗口内会短暂分叉（bound 已改指目标、目标尚未 recover）。
     bool resident(domain::SessionId id) const noexcept;
+
+    // 观测（任意线程）：各分片原子计数之和。resident_sessions 只含已装配 runtime，
+    // 不含注册表/日志；activation_backlog 是等待恢复投递的命令数。
+    std::size_t resident_sessions() const noexcept;
+    std::size_t activation_backlog() const noexcept;
 
     // 是否正处于迁移窗口（源已交出、目标尚未接管）。任意线程可调。
     // 用它而不是 resident/loop_of 推导：搬迁失败后窗口已关，会话"不驻留但不在搬"，

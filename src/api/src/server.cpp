@@ -1585,6 +1585,20 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             out["retain_live_segments"] = static_cast<uint64_t>(st->retain_live_segments);
             out["capacity_bytes"] = st->capacity_bytes;
             if (!st->archive_root.empty()) out["archive_root"] = st->archive_root.string();
+            // 常驻/激活读面：100k 场的运维需要看到“多少 runtime 在内存、多少
+            // 命令在等恢复、多少会话可被激活”，而不是只看 journal 字节数。
+            if (auto* h = impl.host()) {
+                out["resident_sessions"] = static_cast<uint64_t>(h->resident_sessions());
+                out["activation_backlog"] = static_cast<uint64_t>(h->activation_backlog());
+                out["resident_limit_per_shard"] =
+                    static_cast<uint64_t>(impl.cfg().max_resident_sessions);
+                out["shards"] = static_cast<uint64_t>(h->shard_count());
+            }
+            if (impl.cfg().durable_message_receipts) {
+                const std::scoped_lock lock(impl.cmd_mu_);
+                out["activatable_sessions"] =
+                    static_cast<uint64_t>(impl.evicted_strict_pos_.size());
+            }
         }
         return json_res(200, std::move(out));
     }

@@ -113,6 +113,10 @@ runtime 仍封顶在 512。共享形态 p50 16.7 ms 是“`503 session_activatin
 256 次首次激活。冷扫行（每会话一次）与热集行的差值就是冷启动成本，不是稳态
 吞吐差距。
 
+100k 启动后 `/v1/shared-journal/status` 读回 `resident_sessions=512`、
+`activatable_sessions=99,488`、`activation_backlog=0`、journal 26.5 MB；
+常驻 runtime 确实封在 4×128，而不是随 100k 会话线性增长。
+
 ### 5.4 后续三项的落地结果
 
 1. **身份流已改为“逐条 mutation 事件 + 周期检查点”**：每次 apply 先编码一条紧凑
@@ -163,8 +167,12 @@ runtime 仍封顶在 512。共享形态 p50 16.7 ms 是“`503 session_activatin
    真正的 100k 形态应走共享段（P-A）或把段句柄改为 OS handle（16M 上限）。
 3. **身份事件流压缩**：当前事件随日志增长，依赖滚段/归档；尚无“检查点后丢弃旧事件”
    的流内压缩（需要写者与读者对保留边界的协议）。
-4. **建场仍是单会话文件 I/O**：并行化已把 100k 压到 123 s，但每会话仍有
-   genesis 写 + 开关段文件；分片目录/批量预分配是下一步微优化。
+4. **建场仍是单会话持久追加**：段模式并行装配已把 100k 压到 123 s；共享模式
+   100k 仍需 83–87 s，成本主要是逐会话 genesis 的独占提交（未同步组提交）。
+   本批尝试按分片并行引导，被 `JournalDomain` 的引导期独占写者拒绝
+   （`direct journal append requires exclusive ownership`）。要批量化必须新增
+   离线批量 genesis 提交 API：一次组帧/真实同步，成功后统一发布各流游标；
+   不能在现有单写者语义上硬并发。
 5. **`RcuKeySet` 整表 COW、`msg_tail_` 派生缓存未定容**：在 4,096 常驻下是
    可控的常量开销；若把常驻上限提到数万，需要分桶 RCU 与按会话 LRU。
 

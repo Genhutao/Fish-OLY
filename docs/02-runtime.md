@@ -131,7 +131,8 @@ HTTP REST + WebSocket。Bearer 鉴权（人类令牌 / scope 限定的服务令�
            GET /v1/replica/status（复制读面，owner-only：发送侧每流 source/mirrored/lag
            + 收包侧已建流与持久游标；`ship_enabled`/`receive_enabled` 两角色独立）
            GET /v1/shared-journal/status（共享 WAL 容量读面，owner-only：活动段/段数/
-           live/归档段数与字节/单段/单组/段数上限与总容量；`enabled=false` = 未启用共享日志）
+           live/归档段数与字节/单段/单组/段数上限与总容量；常驻 runtime 数、激活积压
+           命令数、每片常驻上限、可激活会话数；`enabled=false` = 未启用共享日志）
            POST /v1/sessions/{id}/handoff（跨节点会话交接，owner-only + admin scope；
            源导出 self-contained 交接单 → RPC 送目标 → 目标重建后落 in 事实；
            需要 handoff_peer_node/port 装配发送面、目标 handoff_listen=true）
