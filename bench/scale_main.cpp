@@ -62,6 +62,7 @@ struct Options {
     std::size_t max_rss_mb = 6144;     // hard job-object cap; never thrash the host
     std::size_t rate = 0;              // offered requests/sec; 0 = unthrottled
     std::size_t working_set = 0;       // 0 = touch every session; N = hot subset
+    std::size_t retry_ms = 5;          // shared 503 session_activating retry interval
     bool snapshots = true;
     bool shared = false;               // shared journal + durable receipts
     bool log_warn = false;             // diagnostics: surface activation/eviction warnings
@@ -119,6 +120,8 @@ bool parse_args(const int argc, char** argv, Options& o) {
             if (!number(o.rate)) return false;
         } else if (key == "--working-set") {
             if (!number(o.working_set)) return false;
+        } else if (key == "--retry-ms") {
+            if (!number(o.retry_ms)) return false;
         } else if (key == "--out") {
             o.out = val;
         } else if (key == "--no-snapshot") {
@@ -140,11 +143,12 @@ bool parse_args(const int argc, char** argv, Options& o) {
         !in(o.requests, 1, 10'000'000) || !in(o.idle_ms, 0, 600'000) ||
         !in(o.tick_ms, 1, 60'000) || !in(o.max_resident, 1, 1'000'000) ||
         !in(o.max_rss_mb, 256, 65'536) || !in(o.rate, 0, 1'000'000) ||
-        !in(o.working_set, 0, 1'000'000)) {
+        !in(o.working_set, 0, 1'000'000) || !in(o.retry_ms, 0, 1'000)) {
         std::fprintf(stderr,
                      "scale out of range: sessions<=1e6 shards<=64 nodes<=16 clients<=256 "
                      "requests<=1e7 tick<=60s max_resident in [1,1e6] "
-                     "max_rss_mb in [256,65536] rate in [0,1e6] working_set in [0,1e6]\n");
+                     "max_rss_mb in [256,65536] rate in [0,1e6] working_set in [0,1e6] "
+                     "retry_ms in [0,1000]\n");
         return false;
     }
     return true;
@@ -493,9 +497,10 @@ int main(const int argc, char** argv) {
     std::fprintf(stderr,
                  "scale args sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
                  "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu shared=%d "
-                 "working_set=%zu\n",
+                 "working_set=%zu retry_ms=%zu\n",
                  o.sessions, o.shards, o.nodes, o.clients, o.requests, o.tick_ms, o.idle_ms,
-                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0, o.working_set);
+                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0, o.working_set,
+                 o.retry_ms);
     const auto root = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto dir = fs::temp_directory_path() /
                      ("oly-scale-" + UlidFactory{}.next().str());
@@ -593,7 +598,7 @@ int main(const int argc, char** argv) {
                         break;
                     }
                     if (!o.shared || res.status != 503 || attempt >= 200) break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(o.retry_ms));
                 }
                 const auto b = std::chrono::steady_clock::now();
                 const auto lat_us = std::chrono::duration<double, std::micro>(b - a).count();
@@ -682,6 +687,7 @@ int main(const int argc, char** argv) {
                    {"conn_errors", conn_errors.load()},
                    {"rate", o.rate},
                    {"working_set", o.working_set},
+                   {"retry_ms", o.retry_ms},
                    {"accepted_p50_us", pct_acc(0.5)},
                    {"accepted_p95_us", pct_acc(0.95)},
                    {"accepted_p99_us", pct_acc(0.99)},
