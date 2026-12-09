@@ -13,8 +13,8 @@
   工厂 0.9 s 工具开销）；1k/s、8k/s 两档均 0 错误/8/8；8k/s + 128 客户端
   实测 7.6k ops/s；256 热集 p50 1.27 ms、p99 2.69 ms；峰值 **160 MB**、
   909 句柄（ACL 扁平化 + presence 小表 + 回执计数合并后）。
-- 全驻留 100k（25k/片）：setup 3.6 s、7,983 ops/s、p50 1.36 ms、
-  p99 3.10 ms、775 MB；验证 128 桶 RCU 在高常驻下成立。
+- 全驻留 100k（25k/片）：setup 3.5 s、7,981 ops/s、p50 1.36 ms、
+  p99 2.57 ms、698 MB；验证 128 桶 RCU 在高常驻下成立。
 - 冷扫 p50 ~16 ms 是 4 分片每片约 2k 次/秒的激活排队；单请求冷激活 285 µs。
 - `RcuKeySet` 已改 128 桶：100k key Release A/B 插入 4.28 s→32 ms、
   摘除 1.04 s→20 ms。
@@ -44,7 +44,7 @@
 |---|---|---|---|---|
 | P0-1 | 注册表/ACL 建项预留 + 批量 allow | P0 | **完成** | registry 1094→126 ms（create 84 + ACL 42）；setup 0.84 s |
 | P0-2 | 启动 ACL 播种不再构造临时全量快照 | P0 | **完成** | 省 `identity_snapshot(0)` 65 ms/约 26 MB 峰值；授权集合不变 |
-| P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 521/521、292,908 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,983 ops/s、p99 3.1 ms、775 MB |
+| P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 526/526、326,755 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,981 ops/s、p99 2.57 ms、698 MB |
 | P0-4 | 段模式批量 genesis | P0 | **设计完成，待实施** | 123 s≈100k 次 per-file sync；WriterLane 跨 store 不摊薄。正解为分片共享段（A）或 ledger+派生副本（B）；需补组尾恢复/截断协议，S2/S3 实施 |
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
