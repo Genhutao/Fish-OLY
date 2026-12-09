@@ -1,4 +1,5 @@
 #include <oly/core/hash.hpp>
+#include <oly/logdb/journal_domain.hpp>
 #include <oly/logdb/shared_journal.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -923,4 +924,56 @@ TEST_CASE("shared journal sync failure withholds heads and stops writes until ve
     REQUIRE(tail);
     REQUIRE(tail->size() == 1);
     CHECK(tail->front().prev_hash == first[0].hash);
+}
+
+TEST_CASE("journal domain bootstrap batch commits multiple streams with one sync",
+          "[logdb][journal][bootstrap]") {
+    const TempJournal temp;
+    auto opened = oly::logdb::JournalDomain::open(temp.path);
+    REQUIRE(opened.has_value());
+    auto& domain = **opened;
+    const auto a = stream(StreamKind::Session, 1);
+    const auto b = stream(StreamKind::Identity, 1);
+    const auto c = stream(StreamKind::Session, 2);
+
+    std::array first{fact(a, 0)};
+    std::array second{fact(b, 0)};
+    std::array batches{JournalBatch{first}, JournalBatch{second}};
+    const auto before = domain.sync_attempts();
+    const auto committed = domain.commit_bootstrap(batches);
+    REQUIRE(committed.has_value());
+    CHECK(*committed == 2);
+    CHECK(domain.sync_attempts() - before == 1);
+    CHECK(first[0].prev_hash == oly::events::genesis_prev_hash);
+    CHECK(second[0].prev_hash == oly::events::genesis_prev_hash);
+
+    auto bound = domain.bind(a);
+    REQUIRE(bound.has_value());
+    CHECK((*bound)->durable_seq() == 0);
+
+    // 激活后进入 live 阶段：引导批量入口必须拒绝，避免绕过 writer lane。
+    auto owner = std::make_shared<const int>(0);
+    REQUIRE(domain.activate(owner).has_value());
+    std::array late{fact(c, 0)};
+    std::array rejected_batch{JournalBatch{late}};
+    const auto rejected = domain.commit_bootstrap(rejected_batch);
+    CHECK_FALSE(rejected.has_value());
+    CHECK(rejected.error().code == "logdb:state");
+
+    if (bound.has_value()) bound.value().reset();   // 释放 stream 对 domain 的持有
+    (*opened).reset();
+    auto reopened = oly::logdb::JournalDomain::open(temp.path);
+    REQUIRE(reopened.has_value());
+    auto range_a = (*reopened)->bind(a);
+    REQUIRE(range_a.has_value());
+    auto events_a = (*range_a)->read_range(0, 10);
+    REQUIRE(events_a.has_value());
+    REQUIRE(events_a->size() == 1);
+    CHECK((*events_a)[0].hash == first[0].hash);
+    auto range_b = (*reopened)->bind(b);
+    REQUIRE(range_b.has_value());
+    auto events_b = (*range_b)->read_range(0, 10);
+    REQUIRE(events_b.has_value());
+    REQUIRE(events_b->size() == 1);
+    CHECK((*events_b)[0].hash == second[0].hash);
 }
