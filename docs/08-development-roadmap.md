@@ -182,3 +182,27 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 **最值得先做 5 项**：P1-7 默认段模式身份/幂等持久化；P1-8 模式能力矩阵与
 共享日志 parity；P2-8 BYOM/remote、PromptBoard、tier 冷段、sandbox 的接线或
 降级；P1-5 相关重启/能力测试；P2-2 先清死赋值与旧注释。
+
+## 7 · 模式能力矩阵（2026-12-10，源码核实）
+
+“不支持”必须在 API 返回显式 412/501，不能静默 404 或造出半可用状态。
+
+| 能力 | 段模式（默认） | 共享日志（实验） | 备注 |
+|---|---|---|---|
+| 存储 | 每会话 `SegmentStore` + `FILE*` | 单文件 `session.wal` + 组帧 | 共享模式句柄不随会话数增长 |
+| 建场 | 并行 `schedule_create_session`，逐会话 fsync（100k≈123s） | 批量 genesis，100k≈0.7s | P0-4 待把段模式批量化 |
+| 持久回执 | 可选（默认关） | 强制开启 | 共享模式要求 `X-OLY-Durable-Receipt` |
+| 身份持久化 | **无**（运行期建会话/角色重启不恢复） | Identity 流 mutation + 检查点 | P1-7：默认模式正确性缺口 |
+| 在线 `POST /v1/sessions` | 以路由实际实现为准 | 支持 | 共享模式经身份 mutation + writer 车道 |
+| 跨分片迁移 `/migrate` | 支持 | 拒绝（412） | 共享模式无 WriterPin/恢复协议 |
+| 跨节点 handoff | 支持（RPC 切片） | 拒绝 | 同上 |
+| fork / lineage | 支持 | 拒绝 fork | 共享严格读面尚无父链拼接 |
+| 导演面 | 完整（pause/resume/step/inject/rollback/recall） | 仅 pause/resume | 其余 412 |
+| tier 归档 | 支持（FileSink） | 拒绝；共享 journal 有独立 sealed-segment archive | 两套 archive 语义不同 |
+| replica 主备 | 支持（env 开） | 拒绝 | 共享模式单节点 |
+| 周期快照 | 支持 | 支持（已补快照+WAL 尾部恢复用例） | 重启恢复路径已验证 |
+| 冷段/PG sink | 占位，生产未接 | 不适用 | P2-6/P2-8 |
+| BYOM/remote | 零生产接线 | 零生产接线 | P2-8 |
+| sandbox 外部后端 | 注册表为空，fail-closed | 同左 | P2-8 |
+
+变更任一行前先补模式 × 能力测试与 API 错误语义；不得用“文档已写支持”替代路由/权限实现。
