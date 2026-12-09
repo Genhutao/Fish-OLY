@@ -1,8 +1,9 @@
 // OLY · process —— 进程流（docs/01-architecture.md §流分类）。
 //
 // 会话流/身份流之外的第三类 append-only 流：进程级事实（配置热调、包络下发、
-// 成本台账…）。StreamKind::Process 枚举早已存在但零生产者/消费者——本模块是它的
-// 基础设施：单一 store + 单写者 append + 读端 replay，哈希链与会话流同构
+// 成本台账、访问事件…）。`StreamKind::Process` 已有生产者（config.patched、
+// billing、visit 等）；它使用独立段存储，不并入共享 session journal。本模块是
+// 它的基础设施：单一 store + 单写者 append + 读端 replay，哈希链与会话流同构
 // （events::seal），因此同一套段存储/校验逻辑复用，不引入第二套真相源。
 //
 // 纪律：

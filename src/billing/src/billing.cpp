@@ -284,7 +284,6 @@ Result<SubscriptionFact> Service::revoke(const domain::PrincipalId member,
     SubscriptionFact f;
     f.revision = cur->revision + 1;
     f.changed_ms = now_ms;
-    f.payer = cur->assignments.front().payer;   // 仅占位；撤销事实只用 member 定位
     for (const auto& a : cur->assignments) {
         if (same_member(a, member)) {
             f.payer = a.payer;
