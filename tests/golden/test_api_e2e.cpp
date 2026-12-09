@@ -3354,3 +3354,102 @@ TEST_CASE("共享日志：每会话回执上限拒绝新键但旧键可重放",
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("共享日志：周期快照后重启恢复快照与 WAL 尾",
+          "[golden][api][shared][snapshot-restart]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-shared-snapshot-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF3").value();
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 20;   // 让周期快照在停机前落盘
+    cfg.max_resident_sessions = 8;
+
+    const auto bootstrap = [&](api::Server& s) {
+        const auto ensure_principal = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure_principal(root);
+        ensure_principal(peer);
+        if (s.registry().session(sid) == nullptr) {
+            domain::Session sess;
+            sess.id = sid;
+            sess.owner = root;
+            sess.canon = "快照重启庭院";
+            sess.members.push_back({root, domain::SessionRole::Owner, 0});
+            sess.members.push_back({peer, domain::SessionRole::Member, 0});
+            REQUIRE(s.registry().create_session(sess).has_value());
+        }
+        s.allow(sid, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        REQUIRE(s.bootstrap_host().open_session(sid, 0).has_value());
+    };
+
+    std::string command;
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        const auto res = http_call(*port, http::verb::post,
+                                   "/v1/sessions/" + sid.str() + "/messages",
+                                   R"({"text":"snapshot tail"})",
+                                   {{"Authorization", "Bearer root"},
+                                    {"X-OLY-Durable-Receipt", "1"},
+                                    {"Idempotency-Key", "snapshot-1"}});
+        REQUIRE(res.result_int() == 202);
+        command = bj::value_to<std::string>(bj::parse(res.body()).at("command_id"));
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                          auth);
+            if (lookup.result_int() == 200 &&
+                bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        s.stop();
+    }
+    // 停机快照应已落盘；重启必须合并快照与 WAL 尾。
+    CHECK(std::filesystem::exists(cfg.snapshot_root / sid.str()));
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        bootstrap(s);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        const auto history = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+        REQUIRE(history.result_int() == 200);
+        const auto parsed = bj::parse(history.body());
+        const auto& rows = parsed.at("messages").as_array();
+        REQUIRE(rows.size() == 1);
+        CHECK(bj::value_to<std::string>(rows[0].at("text")) == "snapshot tail");
+        s.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

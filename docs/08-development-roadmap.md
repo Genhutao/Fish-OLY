@@ -52,13 +52,16 @@
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **准入上限与每会话上限完成；驱逐待决策** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）显式 429，不驱逐旧键；保留窗口/落盘索引需明确幂等边界 |
 | P1-5 | 审计发现的测试缺口 | P1 | **审计完成，待补** | 优先 5 项见 §6.3；每条有确定性/注入用例或明确不测理由 |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
-| P2-2 | 旧实现/死路径清理 | P2 | 源码审计中 | 删除有调用点证据；保留兼容项有说明 |
+| P2-2 | 旧实现/死路径清理 | P2 | **审计完成；待分批清理** | 先做有调用点证据的死赋值/旧注释；模块删除/降级需门禁登记 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
 | P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | M 系列审计 O-6/O-7 | epoch/fencing 协议；“至多一个写者”；kill -9 接管计时与零丢失断言（或明确不承诺亚秒） |
+| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | 源码审计 A/B；对外前升 P0 | 运行期建会话/角色重启不丢；幂等键按 (sid,actor,key) 持久化或默认 durable；有重启 e2e |
+| P1-8 | 模式能力矩阵与共享日志 parity | P1 | 源码审计 B | 段/共享 × fork 历史、director、tier/replica/handoff 明确可用或 501/412；严格读面补 lineage |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
 | P2-6 | M2 开放面：OAuth/IdP、MCP 宿主/签名/沙箱、PG sink/冷段、身份同步 | P2 | M 系列审计 O-1..O-5/O-8 | 先定外部接入与安全边界；每项有产品读面/权限协议；公网前升 P1 |
 | P2-7 | M3/VNext：集群水平扩展、市场、公网内容安全、VNext 存储/HA | P2 | M 系列审计 E-1..E-3/V-1..V-2 | 集群收益可量化；市场/公网安全有审核闭环；VNext 不替换实验切片除非有迁移协议 |
+| P2-8 | BYOM/remote、PromptBoard 轮级、tier 冷段、sandbox 后端 | P2 | 源码审计 A/C | 接线生产路径或降级为 Experimental/删除，并同步模块门禁与文档承诺 |
 
 ## 3 · 排期
 
@@ -66,8 +69,8 @@
 |---|---|---|---|
 | S1 ✅ | P0-1/P0-2 整合、P0-3 Release 验证、P0-4 设计定稿 | 完成 | 全量 521/521；100k setup 0.84 s；全驻留 p99 3.1 ms；段模式方案已定 |
 | S2 | P0-4 分片共享段最小实现（含组尾恢复/截断协议）；P1-1/P1-2；P1-5 高价值测试 | 2–4 天 | 段模式 100k 有可复核下降或明确不可行；内存指标下降；测试补齐 |
-| S3 | P1-3/P1-4、P2-3 已推进；剩余 P2-2 源码清理、P1-5 失败注入/慢拍/回执全链 | 3–5 天 | 无界缓存有上限；旧路径有证据；文档与源码一致 |
-| S4 | P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-4 段模式；P2-6/P2-7 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界 |
+| S3 | P1-7/P1-8 正确性与模式 parity；P2-2 清理；P1-5 剩余测试 | 3–5 天 | 默认段模式重启不丢身份/幂等（或有显式拒绝）；模式能力矩阵可查；旧路径有证据 |
+| S4 | P1-6 写权栅栏/接管验收；P0-4 段模式；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界 |
 
 ## 4 · 子 agent 分工（当前）
 
@@ -139,3 +142,43 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 - **优先 5 项**：P0-4 段模式 100k；O-6/O-7 写权栅栏与接管验收（P1-6）；
   回执保留窗口（P1-4）；身份压缩/`msg_tail_`/成员 COW（P2-1/P1-3/P1-2）；
   验收证据补齐（P1-5）。
+
+### 6.3 源码旧实现/死路径审计（完成，只读）
+
+`src/` 无 TODO/FIXME/HACK/XXX；项目用 Pxx/Mx/§、“未接线/换型点”表达待办。
+模块级三态门禁存在，但漏登记 `remote`，且把空实现的 `sandbox` 标成 `Wired`。
+
+**A · 零生产引用/死路径（可删除或降级）**
+
+- BYOM/remote：`attach_remote` 无调用、`Broker` 仅测试构造、无 `RouteKind::Remote` 生产者。
+- tier 冷段：`mirror_cold_segments` 只在测试调用，生产 `run_once` 只调 `mirror`。
+- sandbox 外部后端：`BackendRegistry`/`/v1/sandbox/backend` 可达，但无生产 `Backend`，
+  外部工具永远 fail-closed。
+- PromptBoard 轮级 `rounds`/`memory_pre_turn`：生产 `assemble` 只填 `recent`。
+- `open_sessions_batch` 无生产入口（100k 能力目前只在 bench/测试）。
+- `Scoring::score` 批量入口、`SessionRouter::unbind`、artifact hash 源、
+  seam/schedule/artifact/reflection 四模块生产零引用。
+- 旧 `oly` 入口只打印版本；admission 三阶段中 SocialGuard/SkillGrant 恒 passthrough。
+
+**B · 仍在使用但新旧两套（不能直接删）**
+
+- 默认段模式 vs 共享日志：两套存储/读面；共享模式拒绝迁移/交接/归档/复制，
+  导演仅 pause/resume，严格读面缺 fork 父链拼接。
+- 旧全局 `idem/cmds`（进程内 1h）vs 持久回执；默认仍走旧路径，重启丢失。
+- **身份持久化只在共享模式**：段模式运行期建会话/角色重启不恢复，是默认部署
+  最实质的数据/语义缺口（P1-7）。
+- 同步 `on_tick` 与异步 `async_on_tick` 双实现；测试多覆盖同步路径。
+- gateway `begin/take` fallback；process 流独立段存储；两套 archive 语义不同。
+
+**C · 注释承认的临时点/兼容窗**
+
+- 快照 v1 upcaster（保留，按 WARN/发布周期淘汰）；admission 占位阶段；
+  WS 坏帧静默 `continue`（未发 error 帧）；experimental 路由与契约不一致；
+  熔断状态无进程事件；HTTP provider 能力全 Unavailable、无流式；
+  receipt ready/beat 双调度与 writer coalesce 两套默认；
+  process/迁移/POST 等旧注释；clock 无 HTTP 面；billing 一处死赋值；
+  QuotaTree 未接生产准入；legacy 命令入队即占幂等位。
+
+**最值得先做 5 项**：P1-7 默认段模式身份/幂等持久化；P1-8 模式能力矩阵与
+共享日志 parity；P2-8 BYOM/remote、PromptBoard、tier 冷段、sandbox 的接线或
+降级；P1-5 相关重启/能力测试；P2-2 先清死赋值与旧注释。
