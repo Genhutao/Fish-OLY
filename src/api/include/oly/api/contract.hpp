@@ -10,9 +10,10 @@
 //
 // P29（分层契约与实验命名空间）：
 //   · /v1（stable）：已验证端点；破坏性变更升 /v2 并行一周期。
-//   · /v1/experimental/...：skills/plugins/Visit 等未经产品验证的端点，
-//     允许破坏性变更；响应头 `X-OLY-Contract-Stage: experimental`，
-//     客户端须显式 opt-in（`X-OLY-Experimental: opt-in`）。
+//   · /v1/experimental/...：当前仅 contract 端点；skills/plugins/Visit 实际仍挂
+//     stable /v1（迁移前需契约变更与门禁）。客户端不能据 stage 头推断它们已实验化。
+//     实验端点响应头 `X-OLY-Contract-Stage: experimental`，客户端须显式 opt-in
+//     （`X-OLY-Experimental: opt-in`）。
 //   · promotion 判据（两个月无破坏性变更 + 黄金样例 + ≥2 客户端实现）是
 //     产品流程，不在代码内判定。
 //   · spec↔handler 一致性门禁只强制 stable——实验端点破坏性变更不触发 stable 红。

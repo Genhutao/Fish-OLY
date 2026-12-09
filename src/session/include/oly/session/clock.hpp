@@ -5,7 +5,8 @@
 //      时钟 loop**——变速不改拍频、不新增线程、不新增调度器；20 万会话的地基不动。
 //   ② 导演层 = 本结构：每物理拍推进 `rate` 个虚拟拍（session / world /
 //      principal_attributed 三种作用域，只影响事件归属与审批门禁，不影响调度）。
-//   ③ 用户视图层 = virtual_tick / clock.skipped 投影（API 读面，M3 接 HTTP）。
+//   ③ 用户视图层 = virtual_tick / clock.skipped 投影（目前仅内部/测试读面，
+//      尚无 /clock HTTP 路由）。
 //
 // 语义纪律：
 //   · 暂停 = 会话从轮式摘槽（11 §2），**不补拍**——所以本结构无需感知"暂停"，
