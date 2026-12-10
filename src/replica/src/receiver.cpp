@@ -1,11 +1,112 @@
 #include "oly/replica/replica.hpp"
 
+#include <cstdio>
 #include <utility>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace oly::replica {
+namespace {
+
+constexpr std::string_view kEpochFileName = "fence.epoch";
+
+Result<std::optional<std::uint64_t>> read_epoch_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        if (ec) return unexpected(err("replica:fence-io", "cannot stat epoch file"));
+        return std::optional<std::uint64_t>{};
+    }
+    std::FILE* f = std::fopen(path.string().c_str(), "rb");
+    if (f == nullptr) return unexpected(err("replica:fence-io", "cannot open epoch file"));
+    std::uint64_t value = 0;
+    const auto got = std::fread(&value, 1, sizeof(value), f);
+    std::fclose(f);
+    if (got != sizeof(value)) {
+        return unexpected(err("replica:fence-corrupt", "epoch file is truncated"));
+    }
+    return value;
+}
+
+Result<void> write_epoch_file(const std::filesystem::path& path, const std::uint64_t value) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return unexpected(err("replica:fence-io", "cannot create epoch directory"));
+    const auto temp = std::filesystem::path(path.string() + ".tmp");
+    std::FILE* f = std::fopen(temp.string().c_str(), "wb");
+    if (f == nullptr) return unexpected(err("replica:fence-io", "cannot create epoch temp"));
+    if (std::fwrite(&value, 1, sizeof(value), f) != sizeof(value) || std::fflush(f) != 0) {
+        std::fclose(f);
+        return unexpected(err("replica:fence-io", "cannot write epoch"));
+    }
+#ifdef _WIN32
+    const bool synced = ::_commit(::_fileno(f)) == 0;
+#else
+    const bool synced = ::fsync(::fileno(f)) == 0;
+#endif
+    std::fclose(f);
+    if (!synced) return unexpected(err("replica:fence-io", "cannot sync epoch"));
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        std::filesystem::remove(temp, ec);
+        return unexpected(err("replica:fence-io", "cannot install epoch file"));
+    }
+    return {};
+}
+
+}   // namespace
 
 Receiver::Receiver(std::filesystem::path root, ReceiverOptions opt)
     : root_(std::move(root)), opt_(opt) {}
+
+Result<void> Receiver::ensure_epoch_loaded() {
+    if (epoch_loaded_) return {};
+    const auto path = root_ / kEpochFileName;
+    auto stored = read_epoch_file(path);
+    if (!stored) return unexpected(stored.error());
+    if (stored.value().has_value()) epoch_ = *stored.value();
+    // A configured epoch is an explicit promotion: persist it before serving.
+    if (opt_.epoch > epoch_) {
+        if (auto written = write_epoch_file(path, opt_.epoch); !written) {
+            return unexpected(written.error());
+        }
+        epoch_ = opt_.epoch;
+    }
+    epoch_loaded_ = true;
+    return {};
+}
+
+Result<void> Receiver::adopt_epoch(const std::uint64_t epoch) {
+    const std::scoped_lock lk(fence_mu_);
+    if (auto ready = ensure_epoch_loaded(); !ready) return unexpected(ready.error());
+    // 0 = "load only" (normal backup restart). Any positive value is a promotion.
+    if (epoch == 0) return {};
+    if (epoch < epoch_) {
+        return unexpected(err("replica:fenced",
+                              "epoch " + std::to_string(epoch) +
+                                  " is below persisted epoch " + std::to_string(epoch_)));
+    }
+    if (epoch == epoch_) return {};
+    if (auto written = persist_epoch(epoch); !written) return unexpected(written.error());
+    return {};
+}
+
+Result<void> Receiver::persist_epoch(const std::uint64_t epoch) {
+    if (auto written = write_epoch_file(root_ / kEpochFileName, epoch); !written) {
+        return unexpected(written.error());
+    }
+    epoch_ = epoch;
+    return {};
+}
+
+std::uint64_t Receiver::epoch() {
+    const std::scoped_lock lk(fence_mu_);
+    (void)ensure_epoch_loaded();
+    return epoch_;
+}
 
 Result<std::filesystem::path> Receiver::dir_of(const std::string_view stream) const {
     const auto ref = events::parse_stream_key(stream);
@@ -59,7 +160,24 @@ std::shared_ptr<Receiver::Entry> Receiver::find(const std::string_view stream) c
     return it == entries_.end() ? nullptr : it->second;
 }
 
-Result<uint64_t> Receiver::append(const std::string_view stream, const std::string_view payload) {
+Result<uint64_t> Receiver::append(const std::string_view stream, const std::string_view payload,
+                                  const std::uint64_t epoch) {
+    // Fencing gate precedes decode and every write: a stale primary must not even
+    // reach idempotent-prefix handling, so its local head stays unchanged.
+    {
+        const std::scoped_lock lk(fence_mu_);
+        if (auto ready = ensure_epoch_loaded(); !ready) return unexpected(ready.error());
+        if (epoch < epoch_) {
+            return unexpected(err("replica:fenced",
+                                  "epoch " + std::to_string(epoch) +
+                                      " is below persisted epoch " + std::to_string(epoch_)));
+        }
+        if (epoch > epoch_) {
+            if (auto promoted = persist_epoch(epoch); !promoted) {
+                return unexpected(promoted.error());
+            }
+        }
+    }
     auto batch = decode_batch(payload);
     if (!batch) return unexpected(batch.error());
     auto entry = entry_for(stream);
@@ -90,6 +208,25 @@ std::optional<uint64_t> Receiver::durable_cursor(const std::string_view stream) 
     if (e == nullptr) return std::nullopt;
     const std::scoped_lock lk(e->mu);
     return e->store->durable_seq();
+}
+
+Result<std::optional<uint64_t>> Receiver::durable_cursor(const std::string_view stream,
+                                                         const std::uint64_t epoch) {
+    {
+        const std::scoped_lock lk(fence_mu_);
+        if (auto ready = ensure_epoch_loaded(); !ready) return unexpected(ready.error());
+        if (epoch < epoch_) {
+            return unexpected(err("replica:fenced",
+                                  "epoch " + std::to_string(epoch) +
+                                      " is below persisted epoch " + std::to_string(epoch_)));
+        }
+        if (epoch > epoch_) {
+            if (auto promoted = persist_epoch(epoch); !promoted) {
+                return unexpected(promoted.error());
+            }
+        }
+    }
+    return durable_cursor(stream);
 }
 
 Result<std::size_t> Receiver::sync_all() {

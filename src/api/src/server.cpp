@@ -91,11 +91,16 @@ bool split_endpoint(std::string_view method, std::string_view prefix, std::strin
 // 发送适配：Channel 是唯一调用面（Local/Loop/TCP 换传输不改复制语义）。
 class RpcShipperImpl final : public replica::Shipper {
 public:
-    RpcShipperImpl(rpc::Transport& t, std::string peer) : ch_(t), peer_(std::move(peer)) {}
+    RpcShipperImpl(rpc::Transport& t, std::string peer, const uint64_t epoch)
+        : ch_(t), peer_(std::move(peer)), epoch_(epoch) {}
 
     Result<std::optional<uint64_t>> durable_cursor(const std::string_view stream) override {
         const std::string method = std::string(replica::kCursorMethod) + ":" + std::string(stream);
-        const auto r = ch_.call(peer_, method, {});
+        codec::Encoder request;
+        request.u64(epoch_);
+        const auto r = ch_.call(peer_, method,
+                                std::string(reinterpret_cast<const char*>(request.span().data()),
+                                            request.span().size()));
         if (!r) return unexpected(r.error());
         if (r->status != 200) return unexpected(err("replica:cursor-failed", r->payload));
         if (r->payload.empty() || r->payload == "-") return std::optional<uint64_t>{};
@@ -110,7 +115,12 @@ public:
 
     Result<void> append(const std::string_view stream, const std::string_view payload) override {
         const std::string method = std::string(replica::kAppendMethod) + ":" + std::string(stream);
-        const auto r = ch_.call(peer_, method, payload);
+        codec::Encoder frame;
+        frame.u64(epoch_);
+        frame.raw(std::span(reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
+        const auto r = ch_.call(
+            peer_, method,
+            std::string(reinterpret_cast<const char*>(frame.span().data()), frame.span().size()));
         if (!r) return unexpected(r.error());
         if (r->status != 200) {
             return unexpected(err("replica:append-failed", r->payload));
@@ -121,6 +131,7 @@ public:
 private:
     rpc::Channel ch_;
     std::string peer_;
+    uint64_t epoch_ = 0;
 };
 
 // 收包 handler：只做页缓存 append（不 fsync —— 不能在 io 线程上 fsync）；
@@ -128,16 +139,36 @@ private:
 rpc::Handler make_replica_handler(replica::Receiver& recv) {
     return [&recv](const rpc::Request& req) -> Result<rpc::Response> {
         std::string_view stream;
+        const auto frame_bytes = std::span(
+            reinterpret_cast<const std::byte*>(req.payload.data()), req.payload.size());
+        codec::Decoder d(frame_bytes);
+        const auto epoch = d.u64();
+        if (!d.ok() || d.remaining() != (req.payload.size() > 8 ? req.payload.size() - 8 : 0)) {
+            return rpc::Response{static_cast<std::uint32_t>(400),
+                                 "replica:frame: missing epoch prefix"};
+        }
         if (split_endpoint(req.method, replica::kCursorMethod, stream)) {
-            const auto cur = recv.durable_cursor(stream);
-            return rpc::Response{200, cur.has_value() ? std::to_string(*cur) : std::string{"-"}};
+            const auto cur = recv.durable_cursor(stream, epoch);
+            if (!cur) {
+                return rpc::Response{
+                    static_cast<std::uint32_t>(cur.error().code == "replica:fenced" ? 409 : 500),
+                    cur.error().code + ": " + cur.error().message};
+            }
+            return rpc::Response{static_cast<std::uint32_t>(200),
+                                 cur.value().has_value() ? std::to_string(*cur.value())
+                                                         : std::string{"-"}};
         }
         if (split_endpoint(req.method, replica::kAppendMethod, stream)) {
-            const auto r = recv.append(stream, req.payload);
-            if (!r) return rpc::Response{500, r.error().code + ": " + r.error().message};
-            return rpc::Response{200, std::to_string(r.value())};
+            const auto body = req.payload.substr(sizeof(std::uint64_t));
+            const auto r = recv.append(stream, body, epoch);
+            if (!r) {
+                return rpc::Response{
+                    static_cast<std::uint32_t>(r.error().code == "replica:fenced" ? 409 : 500),
+                    r.error().code + ": " + r.error().message};
+            }
+            return rpc::Response{static_cast<std::uint32_t>(200), std::to_string(r.value())};
         }
-        return rpc::Response{404, "no such replica endpoint"};
+        return rpc::Response{static_cast<std::uint32_t>(404), "no such replica endpoint"};
     };
 }
 
@@ -1655,6 +1686,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         bj::object out;
         out["ship_enabled"] = impl.owner->replica_ship_enabled();
         out["receive_enabled"] = impl.owner->replica_receive_enabled();
+        out["epoch"] = impl.cfg().replica_epoch;
         if (impl.owner->replica_ship_enabled()) {
             out["peer"] = impl.owner->replica_peer();
             out["last_error"] = impl.owner->replica_last_error();
@@ -5142,7 +5174,12 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (cfg.replica_listen || !cfg.replica_peer_node.empty()) {
         const auto root = cfg.replica_root.empty() ? cfg.store_root.parent_path() / "replica"
                                                    : cfg.replica_root;
-        s->replica_receiver_ = std::make_unique<replica::Receiver>(root);
+        replica::ReceiverOptions recv_opt;
+        recv_opt.epoch = cfg.replica_epoch;
+        s->replica_receiver_ = std::make_unique<replica::Receiver>(root, recv_opt);
+        if (auto adopted = s->replica_receiver_->adopt_epoch(cfg.replica_epoch); !adopted) {
+            return unexpected(adopted.error());
+        }
         if (!cfg.replica_peer_node.empty()) {
             rpc::TcpOptions ropt;
             ropt.connect_timeout_ms = cfg.rpc_connect_timeout_ms;
@@ -5153,8 +5190,8 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
             s->replica_transport_ = std::make_unique<rpc::TcpTransport>(ropt);
             s->replica_transport_->attach_node(cfg.replica_peer_node, cfg.replica_peer_host,
                                                cfg.replica_peer_port);
-            s->replica_shipper_ = std::make_unique<RpcShipperImpl>(*s->replica_transport_,
-                                                                  cfg.replica_peer_node);
+            s->replica_shipper_ = std::make_unique<RpcShipperImpl>(
+                *s->replica_transport_, cfg.replica_peer_node, cfg.replica_epoch);
         }
         replica::ReplicaService::Options ro;
         ro.batch_rows = std::max<std::size_t>(1, cfg.replica_batch_rows);

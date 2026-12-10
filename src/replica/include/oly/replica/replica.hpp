@@ -77,6 +77,9 @@ public:
 // ── 收包面（备份节点）──────────────────────────────────────────────────────
 struct ReceiverOptions {
     logdb::StoreOptions store{};   // 段存储参数（fsync 由复制线 sync_all 收口）
+    // P1-6 fencing epoch. Higher values win; a lower append/cursor is rejected.
+    // 0 = legacy unfenced mode (only valid while no epoch has ever been persisted).
+    std::uint64_t epoch = 0;
 };
 
 class Receiver {
@@ -93,12 +96,22 @@ public:
     //   · 部分重叠 → 丢掉已有前缀，只追加尾部（尾部仍须从本地 head 起连续）；
     //   · 中间缺口 / 链分叉 → 显式失败（等重发，绝不自愈）。
     // 返回追加后的**页面缓存**游标（已可见，未持久）。
-    Result<uint64_t> append(std::string_view stream, std::string_view payload);
+    // epoch 是 P1-6 fencing token：低于已持久 epoch 的调用显式失败（replica:fenced）。
+    Result<uint64_t> append(std::string_view stream, std::string_view payload,
+                            std::uint64_t epoch = 0);
+
+    // 持久化/提升 epoch。启动期调用：备份被提升为新主时必须先取更高 epoch。
+    // 只增不减；0 仅在没有既有 epoch 时被接受。
+    Result<void> adopt_epoch(std::uint64_t epoch);
+    std::uint64_t epoch();
 
     // 备份侧持久游标（发送侧唯一对齐源）。未建流 = 空。
     // 本实例没收过包但盘上已有（重启形态）→ 打开既有段取游标；盘上也没有 →
     // 直接返回空（探询游标**不建目录**：那会让"问一句"变成"多一个空副本"）。
     std::optional<uint64_t> durable_cursor(std::string_view stream);
+    // Epoch-aware cursor probe: a stale primary learns it is fenced here too.
+    Result<std::optional<uint64_t>> durable_cursor(std::string_view stream,
+                                                   std::uint64_t epoch);
 
     // 收口：所有脏流 fsync（推动持久游标）。返回本轮收口的流数；失败保留脏标记
     // （下轮重试），并返回错误供调用方记录。
@@ -126,6 +139,11 @@ private:
 
     std::filesystem::path root_;
     ReceiverOptions opt_;
+    Result<void> ensure_epoch_loaded();
+    Result<void> persist_epoch(std::uint64_t epoch);
+    mutable std::mutex fence_mu_;
+    std::uint64_t epoch_ = 0;
+    bool epoch_loaded_ = false;
     mutable std::mutex map_mu_;
     std::map<std::string, std::shared_ptr<Entry>, std::less<>> entries_;
 };

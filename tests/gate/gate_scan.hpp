@@ -158,6 +158,14 @@ inline const std::vector<WhitelistEntry>& whitelist() {
          "复制线等待间隔"},
         {"src/replica/include/oly/replica/replica.hpp", "std::thread", "复制线（预算表 replica）"},
         {"src/replica/src/receiver.cpp", "std::scoped_lock", "收包注册表/流收口"},
+        // P1-6 fencing epoch 文件：只在收包线/晋升时写一次 8 字节，tmp+rename+fsync；
+        // 不属于会话提交路径，也不在 loop/io 请求热路径。
+        {"src/replica/src/receiver.cpp", "std::fopen(", "epoch 文件读写（启动/晋升一次）"},
+        {"src/replica/src/receiver.cpp", "std::fread(", "epoch 文件读取（启动一次）"},
+        {"src/replica/src/receiver.cpp", "std::fwrite(", "epoch 文件写入（tmp+rename）"},
+        {"src/replica/src/receiver.cpp", "std::fflush(", "epoch 文件写入收口"},
+        {"src/replica/src/receiver.cpp", "fsync(", "epoch 文件持久化（POSIX）"},
+        {"src/replica/src/receiver.cpp", "_commit(", "epoch 文件持久化（Windows）"},
         {"src/replica/src/service.cpp", "std::thread", "复制线启动"},
         {"src/replica/src/service.cpp", "std::scoped_lock", "注册表/状态短临界区"},
         {"src/replica/src/service.cpp", "std::unique_lock", "复制线按间隔等待（可中断）"},

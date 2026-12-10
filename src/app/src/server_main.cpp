@@ -412,6 +412,15 @@ int main(const int argc, char** argv) {
         cfg.replica_listen_port = static_cast<uint16_t>(
             size_from_env("OLY_REPLICA_LISTEN", 0, 0, 65535));
     }
+    if (const char* epoch_env = std::getenv("OLY_REPLICA_EPOCH");
+        epoch_env != nullptr && *epoch_env != '\0') {
+        try {
+            cfg.replica_epoch = std::stoull(epoch_env);
+        } catch (...) {
+            std::fprintf(stderr, "bad OLY_REPLICA_EPOCH: %s\n", epoch_env);
+            return 1;
+        }
+    }
     if (const char* rroot = std::getenv("OLY_REPLICA_DIR");
         rroot != nullptr && *rroot != '\0') {
         cfg.replica_root = rroot;

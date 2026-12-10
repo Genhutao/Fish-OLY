@@ -198,6 +198,9 @@ struct ServerConfig {
     uint16_t replica_listen_port = 0;                     // 0 = 临时端口
     std::filesystem::path replica_root;                   // 空 = <store_root>/../replica
     uint32_t replica_interval_ms = 1000;                  // 复制线周期（0 = 只手动追平）
+    // P1-6 fencing generation. A promoted backup must use a strictly higher value;
+    // the receiver persists the highest accepted epoch and rejects stale appends.
+    std::uint64_t replica_epoch = 0;
     std::size_t replica_batch_rows = 512;                 // 单批记录数
     // 复制传输连接池（装配期定容；每节点连接槽数上限，不随并发增长）。
     std::size_t rpc_connections_per_node = 4;

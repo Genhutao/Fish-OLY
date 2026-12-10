@@ -377,3 +377,47 @@ TEST_CASE("流键：生成与解析同源（复制/归档/观测共用一份格�
     CHECK_FALSE(events::parse_stream_key("1:" + std::string(32, 'Z')).has_value());   // 非 hex
     CHECK(key != key_of(kOther));
 }
+
+TEST_CASE("备份侧 epoch 栅栏：旧主 append/cursor 被拒且不落盘",
+          "[replica][fence]") {
+    const TempDir temp("fence");
+    ReceiverOptions opt;
+    opt.epoch = 2;
+    Receiver recv(temp.path, opt);
+    REQUIRE(recv.adopt_epoch(2).has_value());
+
+    const auto key = key_of(kSid);
+    const auto chain = make_chain(genesis_prev_hash, 0, 2);
+    const auto payload = encode_batch(chain);
+
+    // 低 epoch 必须在解码/建流/写页缓存之前失败：旧主不应留下任何副本痕迹。
+    const auto stale = recv.append(key, payload, 1);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error().code == "replica:fenced");
+    const auto stale_cursor = recv.durable_cursor(key, 1);
+    REQUIRE_FALSE(stale_cursor.has_value());
+    CHECK(stale_cursor.error().code == "replica:fenced");
+    CHECK_FALSE(std::filesystem::exists(temp.path / kSid.str()));
+
+    const auto accepted = recv.append(key, payload, 2);
+    REQUIRE(accepted.has_value());
+    CHECK(*accepted == 1);
+    const auto cursor = recv.durable_cursor(key, 2);
+    REQUIRE(cursor.has_value());
+    // 页缓存 append 尚未 fsync；持久游标仍为空，直到 sync_all。
+    CHECK_FALSE(cursor.value().has_value());
+    REQUIRE(recv.sync_all().has_value());
+    const auto durable = recv.durable_cursor(key, 2);
+    REQUIRE(durable.has_value());
+    CHECK(durable.value().has_value());
+
+    // 重开只从盘上恢复最高 epoch：旧主重启仍被拒。
+    Receiver reopened(temp.path);
+    REQUIRE(reopened.adopt_epoch(0).has_value());
+    CHECK(reopened.epoch() == 2);
+    const auto after_restart = reopened.append(key, encode_batch(make_chain(
+                                                     genesis_prev_hash, 0, 2)),
+                                               1);
+    REQUIRE_FALSE(after_restart.has_value());
+    CHECK(after_restart.error().code == "replica:fenced");
+}
