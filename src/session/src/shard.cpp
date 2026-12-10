@@ -1248,8 +1248,14 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
     // 数次真实同步；不在批量阶段绑定空流，故不受 empty_cursors 4096 预留限制。
     constexpr std::size_t kChunk = 32768;
     const bool grouped = grouped_journal();
-    for (std::size_t begin = 0; begin < ids.size(); begin += kChunk) {
-        const auto n = std::min(kChunk, ids.size() - begin);
+    // Grouped mode writes one group per shard per chunk. Size the chunk so each
+    // shard's slice stays near the ~8 MiB group target: a global 32k chunk would
+    // force four smaller commits per shard for a 100k field.
+    const auto chunk_limit = grouped
+                                 ? std::min(kChunk * shards_.size(), 4 * kChunk)
+                                 : kChunk;
+    for (std::size_t begin = 0; begin < ids.size(); begin += chunk_limit) {
+        const auto n = std::min(chunk_limit, ids.size() - begin);
         std::vector<domain::SessionId> chunk;
         chunk.reserve(n);
         if (!grouped) {

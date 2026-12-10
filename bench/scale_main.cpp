@@ -65,6 +65,7 @@ struct Options {
     std::size_t retry_ms = 5;          // shared 503 session_activating retry interval
     bool snapshots = true;
     bool shared = false;               // shared journal + durable receipts
+    bool grouped = false;              // per-shard grouped journals (P0-4 S3)
     bool log_warn = false;             // diagnostics: surface activation/eviction warnings
     std::string out = "bench/results/scale.json";
 };
@@ -128,6 +129,8 @@ bool parse_args(const int argc, char** argv, Options& o) {
             o.snapshots = false;
         } else if (key == "--shared") {
             o.shared = true;
+        } else if (key == "--grouped") {
+            o.grouped = true;
         } else if (key == "--log-warn") {
             o.log_warn = true;
         } else {
@@ -329,6 +332,9 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
             // 重绑；这与段模式的资源曲线是两套形态，必须单独测量。
             cfg.shared_session_journal = true;
             cfg.durable_message_receipts = true;
+        } else if (o.grouped) {
+            // 每分片一个 journal：写路径每分片单写者，消息走 legacy 非回执路径。
+            cfg.grouped_session_segments = true;
         }
         // 写额度是内存/背压参数，不能随请求数线性放大。
         cfg.writer_capacity = std::min<std::size_t>(4096, std::max<std::size_t>(128, o.requests / 8));
@@ -403,8 +409,8 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
     for (auto& node : nodes) {
         node.server->identity_shard().publish_now();
         node.server->auth().register_token("tok-root", root);
-        if (o.shared) {
-            // 共享日志的会话装配必须在监听前完成：genesis 由单写者 journal
+        if (o.shared || o.grouped) {
+            // Journal 形态的会话装配必须在监听前完成：genesis 由单写者 journal
             // 追加，启动后再写会让身份事件与 genesis 交错。批量接口把每块
             // genesis 合成一次真实同步，再逐个恢复装配；超过常驻预算的会话
             // 在恢复时按 LRU 回收，加载阶段再按需激活。
@@ -435,7 +441,7 @@ std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, 
         node.port = *started;
     }
     // 共享形态已在启动前装配完；段形态才需要把 runtime 装配分摊到各 loop。
-    if (o.shared) return nodes;
+    if (o.shared || o.grouped) return nodes;
 
     struct BuildProgress {
         std::atomic<std::size_t> created{0};
@@ -514,9 +520,10 @@ int main(const int argc, char** argv) {
     std::fprintf(stderr,
                  "scale args sessions=%zu shards=%zu nodes=%zu clients=%zu requests=%zu "
                  "tick=%zu idle=%zu max_resident=%zu max_rss_mb=%zu rate=%zu shared=%d "
-                 "working_set=%zu retry_ms=%zu\n",
+                 "grouped=%d working_set=%zu retry_ms=%zu\n",
                  o.sessions, o.shards, o.nodes, o.clients, o.requests, o.tick_ms, o.idle_ms,
-                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0, o.working_set,
+                 o.max_resident, o.max_rss_mb, o.rate, o.shared ? 1 : 0, o.grouped ? 1 : 0,
+                 o.working_set,
                  o.retry_ms);
     const auto root = domain::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     const auto dir = fs::temp_directory_path() /
@@ -534,7 +541,7 @@ int main(const int argc, char** argv) {
     // 启动后采样一次共享运行态：常驻 runtime、激活积压、可激活会话与 journal
     // 字节。它验证“内存/句柄随常驻上限而非总会话数增长”是否真的成立。
     bj::object shared_status;
-    if (o.shared && !nodes.empty()) {
+    if ((o.shared || o.grouped) && !nodes.empty()) {
         const auto st = http_call(nodes.front().port, http::verb::get,
                                   "/v1/shared-journal/status", {},
                                   {{"Authorization", "Bearer tok-root"}});
@@ -614,7 +621,7 @@ int main(const int argc, char** argv) {
                         }
                         break;
                     }
-                    if (!o.shared || res.status != 503 || attempt >= 200) break;
+                    if (!(o.shared || o.grouped) || res.status != 503 || attempt >= 200) break;
                     std::this_thread::sleep_for(std::chrono::milliseconds(o.retry_ms));
                 }
                 const auto b = std::chrono::steady_clock::now();
@@ -713,6 +720,7 @@ int main(const int argc, char** argv) {
                    {"sampled", sampled},
                    {"max_resident", o.max_resident},
                    {"shared", o.shared},
+                   {"grouped", o.grouped},
                    {"peak_handles", peak->handles.load(std::memory_order_relaxed)},
                    {"peak_ws_mb", peak->ws_mb.load(std::memory_order_relaxed)}};
     if (!shared_status.empty()) run["shared_status"] = std::move(shared_status);

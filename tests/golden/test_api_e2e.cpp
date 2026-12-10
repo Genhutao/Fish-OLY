@@ -3608,3 +3608,149 @@ TEST_CASE("共享日志：周期快照后重启恢复快照与 WAL 尾",
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("分组会话段：REST 读写、能力边界与重启发现",
+          "[golden][api][grouped]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-grouped-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF4").value();
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.grouped_session_segments = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 2;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 4;
+
+    const auto add_principals = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root);
+        ensure(peer);
+    };
+
+    const auto post_message = [&](const uint16_t port, const std::string& text,
+                                  const std::string& key) {
+        const auto res = http_call(
+            port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+            bj::serialize(bj::object{{"text", text}}),
+            {{"Authorization", "Bearer root"}, {"Idempotency-Key", key}});
+        REQUIRE(res.result_int() == 202);
+    };
+
+    // Legacy (non-durable) commands have no receipt cursor state; poll the projected
+    // history, which is exactly the read surface the test cares about.
+    const auto wait_messages = [&](const uint16_t port, const std::size_t expected) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto res = http_call(port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+            if (res.result_int() == 200 &&
+                bj::parse(res.body()).at("messages").as_array().size() >= expected) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        FAIL("history did not reach " << expected << " messages");
+    };
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "分组段庭院";
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        s.allow(sid, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        const std::array ids{sid};
+        REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+
+        post_message(*port, "grouped-one", "grouped-1");
+        wait_messages(*port, 1);
+        const auto history = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+        REQUIRE(history.result_int() == 200);
+        const auto parsed = bj::parse(history.body());
+        REQUIRE(parsed.at("messages").as_array().size() == 1);
+        CHECK(bj::value_to<std::string>(parsed.at("messages").as_array()[0].at("text")) ==
+              "grouped-one");
+
+        const auto status = http_call(*port, http::verb::get, "/v1/shared-journal/status", {},
+                                      auth);
+        REQUIRE(status.result_int() == 200);
+        const auto js = bj::parse(status.body());
+        CHECK(bj::value_to<std::string>(js.at("mode")) == "grouped");
+        CHECK(bj::value_to<bool>(js.at("enabled")));
+        CHECK(js.at("journals").as_array().size() == 2);
+
+        // Unsupported journal-backed routes must be explicit 412, not silent 404.
+        const auto tier = http_call(*port, http::verb::get, "/v1/tier/status", {}, auth);
+        CHECK(tier.result_int() == 412);
+        const auto replica = http_call(*port, http::verb::get, "/v1/replica/status", {}, auth);
+        CHECK(replica.result_int() == 412);
+        const auto fork = http_call(*port, http::verb::post,
+                                    "/v1/sessions/" + sid.str() + "/fork", "{}", auth);
+        CHECK(fork.result_int() == 412);
+        CHECK(bj::value_to<std::string>(bj::parse(fork.body()).at("error").at("code")) ==
+              "grouped_session_route_disabled");
+        const auto step = http_call(*port, http::verb::post,
+                                    "/v1/sessions/" + sid.str() + "/director",
+                                    R"({"op":"step"})", auth);
+        CHECK(step.result_int() == 412);
+
+        s.stop();
+    }
+
+    // Restart: registry only knows principals; the session must be rebuilt from its
+    // journal genesis and the message replay must continue from the confirmed prefix.
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        s.auth().register_token("root", root);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        const auto history = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+        REQUIRE(history.result_int() == 200);
+        const auto parsed = bj::parse(history.body());
+        REQUIRE(parsed.at("messages").as_array().size() == 1);
+        CHECK(bj::value_to<std::string>(parsed.at("messages").as_array()[0].at("text")) ==
+              "grouped-one");
+        post_message(*port, "grouped-two", "grouped-2");
+        wait_messages(*port, 2);
+        const auto after = http_call(*port, http::verb::get,
+                                     "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+        REQUIRE(after.result_int() == 200);
+        CHECK(bj::parse(after.body()).at("messages").as_array().size() == 2);
+        s.stop();
+    }
+
+    CHECK(std::filesystem::exists(cfg.store_root / "sessions" / "shard-0" / "session.wal"));
+    CHECK(std::filesystem::exists(cfg.store_root / "sessions" / "shard-1" / "session.wal"));
+    CHECK_FALSE(std::filesystem::exists(cfg.store_root / sid.str()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

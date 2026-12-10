@@ -280,3 +280,24 @@ committed + pending 达到上限后新的 durable POST 返回 429 `receipt_capac
 
 不建议为省内存改变冷激活期间的权限可见性、截短回执 digest 或把 genesis
 中的 canon 改为引用（会改持久格式）。
+
+### 5.10 分组会话段：100k 建场 123 s → 0.82–0.94 s
+
+P0-4 方案 A 的实测（2026-12-10，Release，临时目录，`oly_scale --grouped`）：
+
+| 项 | 段模式（逐会话 FILE*） | 分组会话段（每分片 SharedJournal） |
+|---|---|---|
+| 100k 建场 | ≈123 s（逐会话 fsync） | **0.82–0.94 s**（bootstrap 0.57–0.66 s，注册表 ~0.07 s） |
+| 100k @1k/s、128 客户端、热集 256 | — | **20,000 受理，0 错误，8/8**；p50 0.40 ms、p95 0.76 ms、p99 **1.04 ms**、max 2.24 ms |
+| 峰值句柄 | 受 6,144 stdio 上限约束 | **913**（4 个 journal 文件 + API/进程流/连接，不随 100k 会话增长） |
+| 峰值工作集 | — | **142 MB**（4×1024 常驻；注册表/ACL/journal 索引/API 派生） |
+
+机制：每分片一个 `SharedJournal`，批量 genesis 按分片分桶；块大小取
+`min(32768 × 分片数, 131072)`，使每个分片的单组接近 8 MiB，100k 每分片
+只需约一次提交/真实同步。分组模式 p99 明显低于共享日志 1k/s 的 18.8 ms：
+4 个 journal 分别落在 4 条 writer lane 上并行 fsync；确认语义未放宽——
+仍是组 sync 成功后才发布游标/ack，只是没有持久回执的额外索引工作。
+
+边界：group 模式仍是 opt-in，Phase 1 不开放 durable receipts、tier/replica/
+handoff/fork/迁移，身份持久化仍属 P1-7；`session_loops` 变化需离线重分布。
+句柄 913 包含 API/connection 等基线，不等于 journal 句柄数。

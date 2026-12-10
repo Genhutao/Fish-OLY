@@ -99,6 +99,10 @@ struct ServerConfig {
     bool durable_message_receipts = false;
     // Local strict session storage at store_root/session.wal (no segment fallback).
     bool shared_session_journal = false;
+    // P0-4: one grouped SharedJournal per shard at
+    // store_root/sessions/shard-<i>/session.wal. Opt-in; incompatible with
+    // shared_session_journal, durable receipts, tier, replica and handoff in phase 1.
+    bool grouped_session_segments = false;
     // Shared journal rollover bounds (only when shared_session_journal is true).
     // Total capacity is max_file_bytes * max_segments; a full segment rolls to
     // session.wal.NNNNNN and capacity exhaustion rejects new commits.
@@ -427,6 +431,7 @@ private:
 
     ServerConfig cfg_;
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
+    std::vector<std::shared_ptr<logdb::GroupSegmentLog>> group_session_journals_;
     std::shared_ptr<logdb::StreamLog> identity_store_;   // shared WAL Identity stream
     uint64_t identity_seq_ = 0;                          // identity-loop owned after start
     std::vector<std::pair<domain::SessionId, bool>> identity_canon_locks_;

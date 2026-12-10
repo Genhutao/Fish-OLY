@@ -16,6 +16,9 @@
 - 全驻留 100k（25k/片）：setup 3.5 s、7,981 ops/s、p50 1.36 ms、
   p99 2.57 ms、698 MB；验证 128 桶 RCU 在高常驻下成立。
 - 冷扫 p50 ~16 ms 是 4 分片每片约 2k 次/秒的激活排队；单请求冷激活 285 µs。
+- 分组会话段（P0-4 方案 A，opt-in）：100k 建场 **0.82–0.94 s**；100k @1k/s
+  + 128 客户端、热集 256：0 错误、8/8、p99 **1.04 ms**、峰值句柄 913、
+  工作集 142 MB（4×1024 常驻）。详见 06 §5.10。
 - `RcuKeySet` 已改 128 桶：100k key Release A/B 插入 4.28 s→32 ms、
   摘除 1.04 s→20 ms。
 - 100k 内存估算：注册表 42–47 MB、身份快照 ~26 MB、API 派生 ~74 MB
@@ -45,7 +48,7 @@
 | P0-1 | 注册表/ACL 建项预留 + 批量 allow | P0 | **完成** | registry 1094→126 ms（create 84 + ACL 42）；setup 0.84 s |
 | P0-2 | 启动 ACL 播种不再构造临时全量快照 | P0 | **完成** | 省 `identity_snapshot(0)` 65 ms/约 26 MB 峰值；授权集合不变 |
 | P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 528/528、326,786 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,981 ops/s、p99 2.57 ms、698 MB |
-| P0-4 | 段模式批量 genesis | P0 | **S2 完成（GroupSegmentLog + Host 接线）；S3 Server 装配待做** | 每分片一个 journal + 门面已落地；Host 级 e2e 覆盖批量 genesis/在线建流/重启发现。剩 Server 装配、拓扑校验与 100k 实测 |
+| P0-4 | 段模式批量 genesis | P0 | **完成（S1–S3）：100k 建场 0.82–0.94 s** | 每分片一个 `SharedJournal` + `GroupSegmentLog`；REST 读写/在线建流/重启发现 e2e；100k @1k/s p99 1.04 ms、0 错误、913 句柄/142 MB。S4 崩溃矩阵与周边能力拒绝随 P1-7/P1-8 收口 |
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
@@ -69,8 +72,8 @@
 |---|---|---|---|
 | S1 ✅ | P0-1/P0-2 整合、P0-3 Release 验证、P0-4 设计定稿 | 完成 | 全量 528/528；100k setup 0.84 s；全驻留 p99 3.1 ms；段模式方案已定 |
 | S2 ✅ | P0-4 S1 尾恢复、S2 `GroupSegmentLog` + Host/SessionRuntime 接线；P1-8 共享 route guard | 完成 | group Host e2e（批量/在线建流/重启）通过；全量 540/540 |
-| S3 | P0-4 S3 Server 装配/拓扑/100k；P1-7 节点级 Identity segment；P1-8 严格读面 lineage | 3–5 天 | group 模式可经 REST 读写、100k setup <2 s；默认段模式重启不丢身份/幂等；模式能力矩阵可查 |
-| S4 | P0-4 S4 崩溃矩阵/周边能力收口；P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界；无静默降级 |
+| S3 ✅ | P0-4 S3 Server 装配/拓扑/100k；P1-8 严格读面 lineage 待做 | 完成（P0-4） | group 模式可经 REST 读写、100k setup 0.82–0.94 s；模式能力矩阵可查 |
+| S4 | P0-4 S4 崩溃矩阵/周边能力收口；P1-7 节点级 Identity segment；P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界；无静默降级 |
 
 ## 4 · 子 agent 分工（当前）
 
@@ -213,6 +216,12 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 | sandbox 外部后端 | 注册表为空，fail-closed | 同左 | P2-8 |
 
 变更任一行前先补模式 × 能力测试与 API 错误语义；不得用“文档已写支持”替代路由/权限实现。
+
+**分组段（`grouped_session_segments`，opt-in）**：存储 = `store_root/sessions/
+shard-N/session.wal`，建场/读写按 §8；拒绝面与共享日志一致（migrate/handoff/
+fork/discard/lineage/tier/replica/handoff/archive 显式 412，director 仅
+pause/resume），但保留段模式的非回执消息读面与在线建流。身份持久化仍无
+（P1-7）；`session_loops` 变更需离线重分布，拓扑不符启动即拒绝。
 
 ## 8 · P0-4 方案 A：每分片共享段（定稿 2026-12-10）
 

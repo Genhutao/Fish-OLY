@@ -188,6 +188,14 @@ int main(const int argc, char** argv) {
         }
         cfg.shared_session_journal = value == "1";
     }
+    if (const char* grouped = std::getenv("OLY_GROUPED_SESSION_SEGMENTS")) {
+        const std::string_view value{grouped};
+        if (value != "0" && value != "1") {
+            std::fprintf(stderr, "OLY_GROUPED_SESSION_SEGMENTS must be 0 or 1\n");
+            return 2;
+        }
+        cfg.grouped_session_segments = value == "1";
+    }
     // 共享日志滚段容量：单段上限只能下调（默认 512 MiB），段数上限即总容量倍数。
     cfg.shared_journal_max_file_bytes = size_from_env(
         "OLY_SHARED_JOURNAL_MAX_FILE_BYTES", 512ull << 20, 1u << 20, 512ull << 20);
@@ -202,11 +210,20 @@ int main(const int argc, char** argv) {
     cfg.shared_journal_retain_segments = static_cast<uint32_t>(
         size_from_env("OLY_SHARED_JOURNAL_RETAIN_SEGMENTS", 2, 0, 4095));
     bool shared_reopen = false;
+    bool grouped_reopen = false;
     if (cfg.shared_session_journal) {
         std::error_code ec;
         shared_reopen = std::filesystem::exists(cfg.store_root / "session.wal", ec);
         if (ec) {
             std::fprintf(stderr, "shared journal root check failed: %s\n", ec.message().c_str());
+            return 1;
+        }
+    } else if (cfg.grouped_session_segments) {
+        std::error_code ec;
+        grouped_reopen = std::filesystem::exists(
+            cfg.store_root / "sessions" / "shard-0" / "session.wal", ec);
+        if (ec) {
+            std::fprintf(stderr, "grouped journal root check failed: %s\n", ec.message().c_str());
             return 1;
         }
     }
@@ -350,9 +367,9 @@ int main(const int argc, char** argv) {
     if (const char* tier_env = std::getenv("OLY_TIER_DIR");
         tier_env != nullptr && *tier_env != '\0') {
         cfg.tier_dir = tier_env;
-    } else if (!cfg.shared_session_journal) {
-        // Shared-journal trial is single-node/local: leave archive off unless
-        // explicitly requested, otherwise the shared preflight would refuse it.
+    } else if (!cfg.shared_session_journal && !cfg.grouped_session_segments) {
+        // Shared/grouped journal trials are single-node/local: leave archive off
+        // unless explicitly requested, otherwise the preflight refuses it.
         cfg.tier_dir = root_dir / "tier";
     }
     // 主备复制（M2 多节点·数据面）：两个角色分别由环境变量开启。
@@ -552,10 +569,12 @@ int main(const int argc, char** argv) {
             }
         }
     }
-    if (cfg.shared_session_journal && (!sid_known || sid.is_nil())) {
+    if ((cfg.shared_session_journal || cfg.grouped_session_segments) &&
+        (!sid_known || sid.is_nil())) {
         std::error_code ec;
-        if (shared_reopen || std::filesystem::exists(root_dir / "world.txt", ec) || ec) {
-            std::fprintf(stderr, "shared journal requires a valid world.txt to reopen\n");
+        if (shared_reopen || grouped_reopen || std::filesystem::exists(root_dir / "world.txt", ec) ||
+            ec) {
+            std::fprintf(stderr, "session journal requires a valid world.txt to reopen\n");
             return 1;
         }
         sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
@@ -564,7 +583,7 @@ int main(const int argc, char** argv) {
         out << sid.str() << '\n';
         out.close();
         if (!out) {
-            std::fprintf(stderr, "cannot write shared journal world.txt\n");
+            std::fprintf(stderr, "cannot write session journal world.txt\n");
             return 1;
         }
         sid_known = true;
@@ -589,10 +608,16 @@ int main(const int argc, char** argv) {
 
     // 有历史段 → 恢复（快照 + 补重放）；否则新建。二者只能选一个：对已有段再
     // create 会重复写 session.created，seq 与投影立刻错位。
-    const bool resumable = cfg.shared_session_journal ? shared_reopen
-                            : std::filesystem::exists(cfg.store_root / sid.str());
-    auto opened = resumable ? host.recover_session(sid, 0)
-                  : cfg.shared_session_journal ? host.open_session(sid, 0) : host.create_session(sid, 0);
+    const bool resumable = cfg.shared_session_journal
+                               ? shared_reopen
+                               : cfg.grouped_session_segments
+                                     ? grouped_reopen
+                                     : std::filesystem::exists(cfg.store_root / sid.str());
+    auto opened = cfg.grouped_session_segments
+                      ? host.open_session(sid, 0)
+                      : resumable ? host.recover_session(sid, 0)
+                      : cfg.shared_session_journal ? host.open_session(sid, 0)
+                                                   : host.create_session(sid, 0);
     if (!opened.has_value()) {
         std::fprintf(stderr, "session open failed (%s): %s / %s\n",
                      resumable ? "resume" : "fresh", opened.error().code.c_str(),
@@ -612,7 +637,7 @@ int main(const int argc, char** argv) {
 
     // 自治装配（02-runtime.md §06）：段模式在引导期显式挂载；共享模式由
     // Shard 在启动发现/在线建流激活时按 Persona 成员调用上面注入的工厂。
-    if (!cfg.shared_session_journal) {
+    if (!cfg.shared_session_journal && !cfg.grouped_session_segments) {
         if (!host.attach_autonomy(sid, persona_pid, make_driver(sid, persona_pid))) {
             OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
         }
@@ -678,7 +703,10 @@ int main(const int argc, char** argv) {
                  static_cast<unsigned>(*actual), sid.str(),
                  !cfg.durable_message_receipts ? "off" : (cfg.receipt_ready_dispatch ? "ready" : "beat"),
                  static_cast<int>(cfg.receipt_timing), cfg.tick_period_ms,
-                 cfg.effective_writer_coalesce_ms(), cfg.shared_session_journal ? "shared" : "segments");
+                 cfg.effective_writer_coalesce_ms(),
+                 cfg.shared_session_journal ? "shared"
+                 : cfg.grouped_session_segments ? "grouped"
+                                                : "segments");
 
     std::signal(SIGINT, on_stop_signal);
     std::signal(SIGTERM, on_stop_signal);

@@ -11,6 +11,7 @@
 #include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/logdb/journal_domain.hpp"
+#include "oly/logdb/group_segment_log.hpp"
 #include "oly/logdb/store.hpp"
 #include "oly/logdb/stream_log.hpp"
 #include "oly/memory/memory_persist.hpp"
@@ -559,6 +560,20 @@ struct Server::Impl {
         if (!owner->shared_session_journal_) return std::nullopt;
         return owner->shared_session_journal_->status();
     }
+    struct GroupJournalStatus {
+        std::string path;
+        logdb::SharedJournal::Status status;
+        std::uint64_t sync_attempts = 0;
+    };
+    std::vector<GroupJournalStatus> grouped_journal_status() const {
+        std::vector<GroupJournalStatus> out;
+        out.reserve(owner->group_session_journals_.size());
+        for (const auto& journal : owner->group_session_journals_) {
+            out.push_back(GroupJournalStatus{journal->path().string(), journal->status(),
+                                             journal->sync_attempts()});
+        }
+        return out;
+    }
     RateLimiter& rate_limiter() noexcept { return owner->rate_limiter(); }
     ApiAudit& api_audit() noexcept { return owner->api_audit(); }
 
@@ -742,7 +757,7 @@ struct Server::Impl {
     // RCU 表（与 auth/artifact/credential_pool 同模式）：读侧无锁原子快照，
     // 未命中才 CAS 换表插入——热读路径零锁竞争。
     struct ReplayStores {
-        std::unordered_map<uint64_t, std::shared_ptr<logdb::SegmentStore>> m;
+        std::unordered_map<uint64_t, std::shared_ptr<logdb::StreamLog>> m;
         std::deque<uint64_t> order;   // FIFO：与 m 同生共死，容量 = kReplayStoreCacheCap
     };
     mutable std::atomic<std::shared_ptr<const ReplayStores>> replay_stores_{
@@ -926,6 +941,35 @@ struct Server::Impl {
     bool strict_evicted(const SessionId sid) const {
         const std::scoped_lock lock(cmd_mu_);
         return evicted_strict_pos_.contains(sid);
+    }
+
+    // Grouped mode eviction: a cached BoundStream keeps its journal cursor alive.
+    // Drop that binding (bounded cache, but eviction should not pin an inactive session).
+    void forget_replay_sessions(const std::span<const SessionId> sids) {
+        if (sids.empty()) return;
+        std::unordered_set<uint64_t> keys;
+        keys.reserve(sids.size());
+        for (const auto sid : sids) keys.insert(domain::id_key(sid));
+        for (;;) {
+            const auto cur = replay_stores_.load(std::memory_order_acquire);
+            bool present = false;
+            for (const auto key : keys) {
+                if (cur->m.contains(key)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) return;
+            auto next = std::make_shared<ReplayStores>(*cur);
+            for (const auto key : keys) next->m.erase(key);
+            std::erase_if(next->order, [&](const uint64_t key) { return keys.contains(key); });
+            auto expected = cur;
+            if (replay_stores_.compare_exchange_strong(expected, std::move(next),
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+                return;
+            }
+        }
     }
 
     void receipt_retryable_drop(const SessionId sid, const CommandId id, const PrincipalId actor,
@@ -1134,7 +1178,7 @@ struct Server::Impl {
 
     // 只读 store 取用（REST 历史 / WS sync；与写端共享段文件）
     // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
-    Result<std::shared_ptr<logdb::SegmentStore>> replay_store(
+    Result<std::shared_ptr<logdb::StreamLog>> replay_store(
         const domain::SessionId sid) const {
         if (cfg().shared_session_journal) {
             return unexpected(err("api:legacy-replay-disabled", "shared session journal does not open session segments"));
@@ -1145,11 +1189,24 @@ struct Server::Impl {
             const auto it = snap->m.find(key);
             if (it != snap->m.end()) return it->second;
         }
-        auto opened = logdb::SegmentStore::open(
-            owner->cfg_.store_root / sid.str(),
-            events::StreamRef{events::StreamKind::Session, sid.bytes()}, 0);
-        if (!opened) return unexpected(opened.error());
-        auto store = std::make_shared<logdb::SegmentStore>(std::move(opened.value()));
+        std::shared_ptr<logdb::StreamLog> store;
+        if (cfg().grouped_session_segments) {
+            if (owner->group_session_journals_.empty()) {
+                return unexpected(err("api:grouped-session-config",
+                                      "grouped session journals are not assembled"));
+            }
+            const auto index = key % owner->group_session_journals_.size();
+            auto bound = owner->group_session_journals_[index]->bind_confirmed(
+                events::StreamRef{events::StreamKind::Session, sid.bytes()});
+            if (!bound) return unexpected(bound.error());
+            store = std::move(*bound);
+        } else {
+            auto opened = logdb::SegmentStore::open(
+                owner->cfg_.store_root / sid.str(),
+                events::StreamRef{events::StreamKind::Session, sid.bytes()}, 0);
+            if (!opened) return unexpected(opened.error());
+            store = std::make_shared<logdb::SegmentStore>(std::move(opened.value()));
+        }
         // CAS 换表（并发首开只会多重 open 一次，最终同值实例；读侧始终看到完整表）
         for (;;) {
             const auto cur = replay_stores_.load(std::memory_order_acquire);
@@ -1262,14 +1319,24 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 
     // Strict GET messages bypass this router and use a verified reader. All other
     // session routes not listed here are denied before legacy replay or identity changes.
-    if (impl.cfg().shared_session_journal && seg.size() >= 2 && seg[1] == "sessions") {
+    const bool journal_mode = impl.cfg().shared_session_journal ||
+                              impl.cfg().grouped_session_segments;
+    if (journal_mode && seg.size() >= 2 && seg[1] == "sessions") {
         const bool metadata = req.method() == http::verb::get &&
                               (seg.size() == 3 || (seg.size() == 4 && seg[3] == "members"));
+        // Non-durable grouped mode reads history through the legacy replay path;
+        // shared mode serves it from the strict verified reader before this router.
+        const bool history = req.method() == http::verb::get && seg.size() == 4 &&
+                             seg[3] == "messages" && impl.cfg().grouped_session_segments;
         const bool send_or_control = req.method() == http::verb::post && seg.size() == 4 &&
                                      (seg[3] == "messages" || seg[3] == "director");
         const bool create = req.method() == http::verb::post && seg.size() == 2 && seg[1] == "sessions";
-        if (!metadata && !send_or_control && !create) {
-            return err_res(412, "shared_session_route_disabled", "session route is unavailable with the shared journal");
+        if (!metadata && !history && !send_or_control && !create) {
+            return err_res(412,
+                           impl.cfg().shared_session_journal
+                               ? "shared_session_route_disabled"
+                               : "grouped_session_route_disabled",
+                           "session route is unavailable with the session journal");
         }
     }
 
@@ -1551,9 +1618,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!impl.owner->is_platform_owner(*actor))
             return err_res(403, "forbidden", "tier status is owner-only");
         // 共享日志形态在 create 阶段已拒绝 tier；读面同样不能返回"看似可查"的 200。
-        if (impl.cfg().shared_session_journal) {
+        if (impl.cfg().shared_session_journal || impl.cfg().grouped_session_segments) {
             return err_res(412, "shared_session_route_disabled",
-                           "tier status is unavailable with the shared journal");
+                           "tier status is unavailable with the session journal");
         }
         bj::object out;
         out["enabled"] = impl.owner->tier_enabled();
@@ -1581,9 +1648,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!impl.owner->is_platform_owner(*actor))
             return err_res(403, "forbidden", "replica status is owner-only");
         // 共享日志形态在 create 阶段已拒绝 replica；读面同样显式 412。
-        if (impl.cfg().shared_session_journal) {
+        if (impl.cfg().shared_session_journal || impl.cfg().grouped_session_segments) {
             return err_res(412, "shared_session_route_disabled",
-                           "replica status is unavailable with the shared journal");
+                           "replica status is unavailable with the session journal");
         }
         bj::object out;
         out["ship_enabled"] = impl.owner->replica_ship_enabled();
@@ -1625,8 +1692,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!impl.owner->is_platform_owner(*actor))
             return err_res(403, "forbidden", "shared journal status is owner-only");
         bj::object out;
-        out["enabled"] = impl.cfg().shared_session_journal;
-        if (const auto st = impl.shared_journal_status()) {
+        const bool shared = impl.cfg().shared_session_journal;
+        const bool grouped = impl.cfg().grouped_session_segments;
+        out["enabled"] = shared || grouped;
+        out["mode"] = shared ? "shared" : grouped ? "grouped" : "segment";
+        const auto st = impl.shared_journal_status();
+        if (st) {
             out["journal"] = (impl.cfg().store_root / "session.wal").string();
             out["active_segment"] = static_cast<uint64_t>(st->active_segment);
             out["segments"] = static_cast<uint64_t>(st->segment_count);
@@ -1641,6 +1712,32 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             out["retain_live_segments"] = static_cast<uint64_t>(st->retain_live_segments);
             out["capacity_bytes"] = st->capacity_bytes;
             if (!st->archive_root.empty()) out["archive_root"] = st->archive_root.string();
+        } else if (grouped) {
+            // Per-shard capacity, not an aggregate guess: each journal rolls and
+            // rejects independently. Total capacity = session_loops × capacity.
+            bj::array journals;
+            const auto statuses = impl.grouped_journal_status();
+            for (std::size_t i = 0; i < statuses.size(); ++i) {
+                const auto& row = statuses[i].status;
+                bj::object e;
+                e["journal"] = statuses[i].path;
+                e["shard_index"] = static_cast<uint64_t>(i);
+                e["active_segment"] = static_cast<uint64_t>(row.active_segment);
+                e["segments"] = static_cast<uint64_t>(row.segment_count);
+                e["live_segments"] = static_cast<uint64_t>(row.live_segments);
+                e["total_bytes"] = row.total_bytes;
+                e["live_bytes"] = row.live_bytes;
+                e["max_file_bytes"] = row.max_file_bytes;
+                e["max_group_bytes"] = static_cast<uint64_t>(row.max_group_bytes);
+                e["max_segments"] = static_cast<uint64_t>(row.max_segments);
+                e["capacity_bytes"] = row.capacity_bytes;
+                e["sync_attempts"] = statuses[i].sync_attempts;
+                journals.push_back(std::move(e));
+            }
+            out["journals"] = std::move(journals);
+            out["topology"] = static_cast<uint64_t>(impl.cfg().session_loops);
+        }
+        if (st || grouped) {
             // 常驻/激活读面：100k 场的运维需要看到“多少 runtime 在内存、多少
             // 命令在等恢复、多少会话可被激活”，而不是只看 journal 字节数。
             if (auto* h = impl.host()) {
@@ -1744,9 +1841,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         }
         // 共享日志形态在 create 阶段已拒绝 replica 配置；这里不能再以
         // 200 {"sent":0} 假装"追平了一轮"——不支持的能力必须显式 412。
-        if (impl.cfg().shared_session_journal) {
+        if (impl.cfg().shared_session_journal || impl.cfg().grouped_session_segments) {
             return err_res(412, "shared_session_route_disabled",
-                           "replica sync is unavailable with the shared journal");
+                           "replica sync is unavailable with the session journal");
         }
         const auto sent = impl.owner->run_replica_once();
         bj::object out;
@@ -3760,7 +3857,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return err_res(400, "validation_failed", "op required");
             }
             const auto op = bj::value_to<std::string>((*body)["op"]);
-            if (impl.cfg().shared_session_journal && op != "pause" && op != "resume") {
+            if ((impl.cfg().shared_session_journal || impl.cfg().grouped_session_segments) &&
+                op != "pause" && op != "resume") {
                 return err_res(412, "shared_session_route_disabled", "only pause and resume are available with the shared journal");
             }
             session::Command c;
@@ -4506,6 +4604,21 @@ Result<bool> verify_session_storage(const ServerConfig& cfg) {
             return unexpected(err("api:shared-session-config", "shared session journal is incompatible with tier, replica and handoff"));
         }
     }
+    if (cfg.grouped_session_segments) {
+        if (cfg.shared_session_journal) {
+            return unexpected(err("api:grouped-session-config",
+                                  "grouped session segments are incompatible with the shared session journal"));
+        }
+        // Phase 1 keeps the grouped profile narrow: no durable receipts, tier,
+        // replica, handoff or archive. Enabling any of them needs its own
+        // acceptance matrix rather than a silent half-working combination.
+        if (cfg.durable_message_receipts || !cfg.tier_dir.empty() || cfg.replica_listen ||
+            !cfg.replica_peer_node.empty() || cfg.handoff_listen ||
+            !cfg.handoff_peer_node.empty() || !cfg.shared_journal_archive_root.empty()) {
+            return unexpected(err("api:grouped-session-config",
+                                  "grouped session segments require durable receipts/tier/replica/handoff/archive disabled"));
+        }
+    }
 
     const auto root = storage_status(cfg.store_root);
     if (!root) return unexpected(root.error());
@@ -4514,6 +4627,132 @@ Result<bool> verify_session_storage(const ServerConfig& cfg) {
     }
 
     std::error_code ec;
+    if (cfg.grouped_session_segments) {
+        const auto sessions_root = cfg.store_root / "sessions";
+        const auto sessions_status = storage_status(sessions_root);
+        if (!sessions_status) return unexpected(sessions_status.error());
+        bool has_wal = false;
+        std::unordered_set<std::uint32_t> shards;
+        if (fs::exists(*sessions_status)) {
+            if (!fs::is_directory(*sessions_status)) {
+                return unexpected(err("api:session-storage",
+                                      "grouped session root must be a directory: " +
+                                          sessions_root.string()));
+            }
+            constexpr std::string_view prefix = "shard-";
+            const fs::directory_iterator end;
+            for (fs::directory_iterator it(sessions_root, ec); !ec && it != end; it.increment(ec)) {
+                const auto& path = it->path();
+                const auto name = path.filename().string();
+                const auto st = storage_status(path);
+                if (!st) return unexpected(st.error());
+                if (!fs::is_directory(*st) || !name.starts_with(prefix) ||
+                    name.size() == prefix.size()) {
+                    return unexpected(err("api:session-storage",
+                                          "unexpected entry in grouped session root: " +
+                                              path.string()));
+                }
+                std::uint32_t index = 0;
+                for (std::size_t i = prefix.size(); i < name.size(); ++i) {
+                    if (name[i] < '0' || name[i] > '9') {
+                        return unexpected(err("api:session-storage",
+                                              "bad grouped session shard name: " + path.string()));
+                    }
+                    index = index * 10 + static_cast<std::uint32_t>(name[i] - '0');
+                }
+                if (index >= cfg.session_loops) {
+                    return unexpected(err("api:session-topology",
+                                          "grouped session shard index exceeds session_loops"));
+                }
+                if (!shards.insert(index).second) {
+                    return unexpected(err("api:session-topology",
+                                          "duplicate grouped session shard directory"));
+                }
+                for (fs::directory_iterator meta(path, ec); !ec && meta != end; meta.increment(ec)) {
+                    const auto meta_name = meta->path().filename().string();
+                    const auto type = storage_status(meta->path());
+                    if (!type) return unexpected(type.error());
+                    if (!shared_journal_segment_name(meta_name) &&
+                        !shared_journal_manifest_name(meta_name)) {
+                        return unexpected(err("api:session-storage",
+                                              "unexpected entry in grouped session shard: " +
+                                                  meta->path().string()));
+                    }
+                    if (!fs::is_regular_file(*type)) {
+                        return unexpected(err("api:session-storage",
+                                              "grouped session journal must be a regular file"));
+                    }
+                    if (fs::hard_link_count(meta->path(), ec) != 1 || ec) {
+                        return unexpected(err("api:session-storage",
+                                              meta_name + " must have exactly one link"));
+                    }
+                    has_wal = true;
+                }
+                if (ec) break;
+            }
+            if (ec) {
+                return unexpected(err("api:session-storage",
+                                      "cannot list grouped session root: " + ec.message()));
+            }
+            if (!shards.empty() && shards.size() != cfg.session_loops) {
+                return unexpected(err("api:session-topology",
+                                      "grouped session shard count does not match session_loops"));
+            }
+            for (std::uint32_t i = 0; i < cfg.session_loops; ++i) {
+                if (!shards.empty() && !shards.contains(i)) {
+                    return unexpected(err("api:session-topology",
+                                          "grouped session shard directories are not contiguous"));
+                }
+            }
+        }
+        // The only other entry allowed beside sessions/ is the process stream.
+        if (fs::exists(*root)) {
+            const fs::directory_iterator end;
+            for (fs::directory_iterator it(cfg.store_root, ec); !ec && it != end; it.increment(ec)) {
+                const auto& path = it->path();
+                const auto name = path.filename().string();
+                if (name == "sessions") continue;
+                if (name != "process") {
+                    return unexpected(err("api:session-storage",
+                                          "legacy or unexpected entry in grouped session storage: " +
+                                              path.string()));
+                }
+                const auto st = storage_status(path);
+                if (!st) return unexpected(st.error());
+                if (!fs::is_directory(*st)) {
+                    return unexpected(err("api:session-storage", "process entry must be a directory"));
+                }
+                for (fs::directory_iterator meta(path, ec); !ec && meta != end; meta.increment(ec)) {
+                    const auto meta_name = meta->path().filename().string();
+                    const auto type = storage_status(meta->path());
+                    if (!type) return unexpected(type.error());
+                    if (!fs::is_regular_file(*type) || meta_name.size() != 16 ||
+                        !meta_name.starts_with("seg-") || !meta_name.ends_with(".log") ||
+                        meta_name.find_first_not_of("0123456789", 4) != 12) {
+                        return unexpected(err("api:session-storage",
+                                              "unexpected process entry: " + meta->path().string()));
+                    }
+                }
+            }
+            if (ec) {
+                return unexpected(err("api:session-storage",
+                                      "cannot list grouped session storage: " + ec.message()));
+            }
+        }
+        const auto snapshots = storage_status(cfg.snapshot_root);
+        if (!snapshots) return unexpected(snapshots.error());
+        if (fs::exists(*snapshots)) {
+            if (!fs::is_directory(*snapshots)) {
+                return unexpected(err("api:session-storage", "snapshot root must be a directory"));
+            }
+            if (!has_wal && (!fs::is_empty(cfg.snapshot_root, ec) || ec)) {
+                return unexpected(err("api:session-storage",
+                                      "new grouped session storage requires an empty snapshot root"));
+            }
+        }
+        return has_wal;
+    }
+
     if (!cfg.shared_session_journal) {
         // Segment mode keeps arbitrary per-session directories in store_root. Only a
         // shared journal file is a conflict; do not validate the rest of the tree here.
@@ -4645,7 +4884,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     // 段模式每驻留会话持有一个 stdio 流（SegmentStore 的 FILE*）。MSVC 的
     // 默认上限是 512 个流，进程级可调到 8192；这里先抬高，再拒绝会把
     // loops × cap 推过安全水位的配置。共享日志形态不受此限（单文件）。
-    const bool segment_mode = !cfg.shared_session_journal && !cfg.durable_message_receipts;
+    const bool segment_mode =
+        !cfg.shared_session_journal && !cfg.grouped_session_segments &&
+        !cfg.durable_message_receipts;
 #ifdef _WIN32
     (void)_setmaxstdio(8192);
 #endif
@@ -4657,7 +4898,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                                   "in segment mode (stdio stream bound)"));
         }
     }
-    if (const auto checked = verify_session_storage(cfg); !checked) return unexpected(checked.error());
+    const auto storage = verify_session_storage(cfg);
+    if (!storage) return unexpected(storage.error());
+    const bool existing_storage = *storage;
     std::unique_ptr<Server> s(new Server());
     s->cfg_ = cfg;
     // 包络初值 = 启动期注入值（OLY_ENVELOPE_FILE 或默认）；此后只经运维面变更。
@@ -4826,6 +5069,32 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
             from += want;
         }
         s->identity_seq_ = head;
+    } else if (cfg.grouped_session_segments) {
+        // P0-4 S3: one verified, exclusive journal per shard. Opening happens before
+        // Host assembly, so no owner loop can observe a partially recovered domain.
+        logdb::GroupSegmentLog::Options options;
+        options.journal.max_file_bytes = cfg.shared_journal_max_file_bytes;
+        options.journal.max_group_bytes = cfg.shared_journal_max_group_bytes;
+        options.journal.max_segments = cfg.shared_journal_max_segments;
+        options.journal.retain_live_segments = cfg.shared_journal_retain_segments;
+        options.journal_count = static_cast<std::uint32_t>(cfg.session_loops);
+        options.require_existing = existing_storage;
+        s->group_session_journals_.reserve(cfg.session_loops);
+        for (std::size_t i = 0; i < cfg.session_loops; ++i) {
+            const auto shard_dir = cfg.store_root / "sessions" /
+                                   ("shard-" + std::to_string(i));
+            std::error_code dir_ec;
+            std::filesystem::create_directories(shard_dir, dir_ec);
+            if (dir_ec) {
+                return unexpected(err("api:session-storage",
+                                      "cannot create grouped session shard: " + dir_ec.message()));
+            }
+            options.shard_index = static_cast<std::uint32_t>(i);
+            auto journal = logdb::GroupSegmentLog::open(shard_dir / "session.wal", options);
+            if (!journal) return unexpected(journal.error());
+            s->group_session_journals_.push_back(
+                std::shared_ptr<logdb::GroupSegmentLog>(std::move(*journal)));
+        }
     }
 
     // 商业面（M3）：订阅是进程流事实的确定性派生，启动按 seq 逐条重放。
@@ -4944,12 +5213,18 @@ session::Host& Server::bootstrap_host() {
                               [shard = identity_.get()] { return shard->snapshot(); },
                               cfg_.tick_period_ms, cfg_.store_root, cfg_.snapshot_root};
         d.shared_session_journal = shared_session_journal_;
+        d.group_session_journals = group_session_journals_;
         d.autonomy_factory = autonomy_factory_;
         d.max_resident_sessions = cfg_.max_resident_sessions;
         if (cfg_.durable_message_receipts) {
             d.on_session_evicted = [impl = impl_.get()](
                                        const std::span<const SessionId> sids) {
                 impl->forget_strict_sessions(sids);
+            };
+        } else if (cfg_.grouped_session_segments) {
+            d.on_session_evicted = [impl = impl_.get()](
+                                       const std::span<const SessionId> sids) {
+                impl->forget_replay_sessions(sids);
             };
         }
         if (cfg_.durable_message_receipts) {
@@ -5275,12 +5550,12 @@ Result<void> Server::run_handoff(const domain::SessionId id, const domain::Princ
 Result<uint16_t> Server::start() {
     if (impl_->port.has_value()) return impl_->port.value();
     if (!cfg_.shared_session_journal) {
-        // P1-7：段模式的运行期身份/在线会话变更只改内存注册表，重启不恢复。
+        // P1-7：段/分组模式的运行期身份变更只改内存注册表，重启不恢复。
         // 不在这里改语义；至少让默认部署在日志中看到这条边界。
         OLY_LOG_WARN(api,
-                     "segment mode: runtime identity/session changes are not durable across "
-                     "restart; shared session journal is required for durable multi-session "
-                     "deployments (docs/08 P1-7)");
+                     "segment/grouped mode: runtime identity changes are not durable across "
+                     "restart; shared session journal is required for durable identity "
+                     "(docs/08 P1-7)");
     }
 
     // 公网暴露 fail-fast：非 loopback 必须显式 plaintext_allowed（TLS 由 sidecar
@@ -5301,13 +5576,14 @@ Result<uint16_t> Server::start() {
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->acceptor->listen(net::socket_base::max_listen_connections, ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
-    if (cfg_.shared_session_journal) {
+    if (cfg_.shared_session_journal || cfg_.grouped_session_segments) {
         auto recovered = bootstrap_host().recover_shared_sessions();
         if (!recovered) {
             impl_->acceptor.reset();
             return unexpected(recovered.error());
         }
-        OLY_LOG_INFO(api, "shared sessions discovered={}", recovered.value());
+        OLY_LOG_INFO(api, "discovered sessions={} mode={}", recovered.value(),
+                     cfg_.shared_session_journal ? "shared" : "grouped");
         // Every recovered session belongs to its genesis actor; restore the WS/ACL edge
         // that the CLI bootstrap performs for the preinstalled world.
         // 只读 owner：直接遍历身份主表（all_sessions 是只读视图），不为此深拷贝
@@ -5325,7 +5601,7 @@ Result<uint16_t> Server::start() {
         identity_canon_locks_.clear();
         identity_->publish_now();   // recovered sessions must exist in the permission snapshot
     }
-    if (host_ || cfg_.shared_session_journal) {
+    if (host_ || cfg_.shared_session_journal || cfg_.grouped_session_segments) {
         if (auto active = bootstrap_host().activate_shared_journal(); !active) {
             impl_->acceptor.reset();
             return unexpected(active.error());
