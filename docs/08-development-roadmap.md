@@ -45,7 +45,7 @@
 | P0-1 | 注册表/ACL 建项预留 + 批量 allow | P0 | **完成** | registry 1094→126 ms（create 84 + ACL 42）；setup 0.84 s |
 | P0-2 | 启动 ACL 播种不再构造临时全量快照 | P0 | **完成** | 省 `identity_snapshot(0)` 65 ms/约 26 MB 峰值；授权集合不变 |
 | P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 528/528、326,786 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,981 ops/s、p99 2.57 ms、698 MB |
-| P0-4 | 段模式批量 genesis | P0 | **设计完成，待实施** | 123 s≈100k 次 per-file sync；WriterLane 跨 store 不摊薄。正解为分片共享段（A）或 ledger+派生副本（B）；需补组尾恢复/截断协议，S2/S3 实施 |
+| P0-4 | 段模式批量 genesis | P0 | **方案 A 定稿；S1 尾恢复已实施** | 复用 `SharedJournal`/`JournalDomain`，每分片一个 journal + `GroupSegmentLog` 门面；仅活动段末尾不完整帧可截断，完整组/坏 CRC/非活动段 fail-closed。S1 已加 `TailRecovery` 选项、`contains` 与 4 组定向用例 |
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
@@ -67,19 +67,21 @@
 
 | 阶段 | 内容 | 预计 | 出口条件 |
 |---|---|---|---|
-| S1 ✅ | P0-1/P0-2 整合、P0-3 Release 验证、P0-4 设计定稿 | 完成 | 全量 521/521；100k setup 0.84 s；全驻留 p99 3.1 ms；段模式方案已定 |
-| S2 | P0-4 分片共享段最小实现（含组尾恢复/截断协议）；P1-1/P1-2；P1-5 高价值测试 | 2–4 天 | 段模式 100k 有可复核下降或明确不可行；内存指标下降；测试补齐 |
-| S3 | P1-7/P1-8 正确性与模式 parity；P2-2 清理；P1-5 剩余测试 | 3–5 天 | 默认段模式重启不丢身份/幂等（或有显式拒绝）；模式能力矩阵可查；旧路径有证据 |
-| S4 | P1-6 写权栅栏/接管验收；P0-4 段模式；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界 |
+| S1 ✅ | P0-1/P0-2 整合、P0-3 Release 验证、P0-4 设计定稿 | 完成 | 全量 528/528；100k setup 0.84 s；全驻留 p99 3.1 ms；段模式方案已定 |
+| S2 | P0-4 S1 尾恢复已实施；接着 S2 单分片 `GroupSegmentLog` 端到端；P1-5 高价值测试 | 2–4 天 | 单分片 group 模式读写/重启/激活等价；活动段可截断、密封段拒绝；测试补齐 |
+| S3 | P0-4 S3 多分片分桶/拓扑/100k；P1-7/P1-8 正确性与模式 parity；P2-2 清理 | 3–5 天 | 段模式 100k 有可复核下降（目标 <2 s）或明确不可行；默认段模式重启不丢身份/幂等（或有显式拒绝）；模式能力矩阵可查 |
+| S4 | P0-4 S4 崩溃矩阵/周边能力收口；P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界；无静默降级 |
 
 ## 4 · 子 agent 分工（当前）
 
 - 注册表/ACL agent：`src/domain/*`、`src/api/*`、`bench/*`；**P0-1/P0-2 完成**
   （registry 1094→126 ms；ACL 临时快照移除）。
-- 段模式 agent：**P0-4 分析完成**；结论：123 s≈100k 次 per-file fsync，
-  WriterLane 跨 store 不摊薄；正解为分片共享段（A）或 ledger+派生副本（B）。
-- 文档/源码/测试审计 agent：只读产出 P2-3/P2-2/P1-5 清单（进行中）。
-- 主线：`src/exec/*`、`src/session/*`、测试、文档与集成；负责 Release 验证与提交。
+- 段模式 agent：**P0-4 方案 A 详细规划完成**（2026-12-10）；结论：123 s≈100k 次
+  per-file fsync，WriterLane 跨 store 不摊薄；方案 A 复用 `SharedJournal`，每分片
+  一个 journal + `GroupSegmentLog` 门面，S1 尾恢复已由主线实施。
+- 文档/源码/测试审计 agent：只读产出 P2-3/P2-2/P1-5 清单（完成）。
+- 主线：`src/exec/*`、`src/session/*`、`src/logdb/*`、测试、文档与集成；负责
+  Release 验证与提交。
 
 ## 5 · 风险与阻塞
 
@@ -208,3 +210,70 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 | sandbox 外部后端 | 注册表为空，fail-closed | 同左 | P2-8 |
 
 变更任一行前先补模式 × 能力测试与 API 错误语义；不得用“文档已写支持”替代路由/权限实现。
+
+## 8 · P0-4 方案 A：每分片共享段（定稿 2026-12-10）
+
+**目标**：段模式 100k 建场从“每会话一次 fsync”降为“每分片每组一次 fsync”，
+同时保留每会话顺序、逐流确认语义与现有 `SegmentStore` 读面。不新造磁盘格式。
+
+### 8.1 结构
+
+- 复用 `SharedJournal` + `JournalDomain`：组帧/CRC、逐流 seq/hash 链、滚段、
+  双槽 manifest、`commit_ready`“真实 sync 成功后才发布游标”均已具备。
+- 新增薄门面 `logdb::GroupSegmentLog`（每分片一个）：`open/bind/bind_confirmed/
+  contains/commit_bootstrap/streams/activate/seal/finish_drain/status`。它不是
+  第二个 `StreamLog` 实现，`bind` 仍返回 `JournalDomain::BoundStream`。
+- 新开关 `grouped_session_segments`（opt-in）。段/共享/group 三种布局禁止混用、
+  禁止静默回退；group 根与旧段根隔离，不自动迁移。
+- Phase 1 不开放 tier/replica/handoff/fork/discard；`migrate`/`handoff`/`fork`
+  必须显式 412/409，不能静默 404。group 模式仍保留 principal/角色持久化缺口
+  （P1-7），只从 `session.created` 重建会话域。
+
+### 8.2 尾恢复状态机（S1 已实施）
+
+`SharedJournal::Options::TailRecovery` 默认 `Reject`；仅 group 模式设
+`TruncateIncompleteActiveGroup`。
+
+| 条件 | 活动段 | 非活动段 |
+|---|---|---|
+| 剩余字节 < 最小组合法长度 | 截断到最后完整组 | fail-closed |
+| 帧长前缀非法/超组上限/超剩余字节 | 截断到最后完整组 | fail-closed |
+| 完整帧 CRC 错误、ordinal 断裂、逐流链断裂 | fail-closed | fail-closed |
+| header 非法、读/seek/truncate/sync I/O 错误 | fail-closed | fail-closed |
+
+- 只丢弃最后一个完整组之后的字节；**完整帧永不截断**（即使 CRC 错）：它可能
+  已 sync 并对外确认，撕裂写也可能把文件扩到完整帧长。
+- 截断后必须 `check_end → truncate_to → 真实 sync → check_end` 成功才允许
+  `open` 返回；失败则本次打开失败，不发布任何前缀。
+- 恢复阶段只累积完整组；`durable_seq`/`pin_cursor` 在 open 完成后才暴露。
+- 不把“每组确认偏移”写入 manifest：每组多一次 fsync 会抵消批量收益，滞后
+  watermark 也不能证明完整组未被确认。
+
+### 8.3 分阶段
+
+- **S1（完成）**：`shared_journal.{hpp,cpp}` 尾策略与 `contains`；测试覆盖
+  活动段截断、超大长度前缀、完整坏 CRC 拒绝、密封段拒绝、截断 sync 失败、
+  多流同组回退后重新提交与严格重开。
+- **S2**：`group_segment_log.{hpp,cpp}` + `Shard::open_store`/`schedule_create_session`
+  的 journal 分支、`SessionRuntime` journal guard 拆分（journal-bound 不再绑定
+  `durable_message_receipts`）、`Host::open_sessions_batch` 单分片分桶提交、
+  `Server` 装配与 API 读面。验收：单分片 group 模式读写/快照/回收激活/重启等价。
+- **S3**：多分片分桶（每块每分片一次提交）、`recover_shared_sessions` 逐分片
+  发现、topology（journal 数 = `session_loops`）校验、per-shard 状态面、
+  100k 建场/重启。验收：同步次数有计数、100k setup 目标 <2 s、重启数据完整。
+- **S4**：崩溃矩阵（残尾/header-only/跨组/部分分片失败）、周边能力拒绝、
+  CLI `OLY_GROUPED_SESSION_SEGMENTS`、文档与运维收口。
+
+### 8.4 durability 底线
+
+1. 组 sync 成功返回后才置 writer slot `ok`/完成 ack；组内任一记录失败则所有流
+   都不前进。
+2. 同步失败即停写，不发布 cursor、不 ack；必须离线恢复。
+3. 任一分片 journal 验证失败默认启动失败，不带着未验证分片服务。
+4. 跨分片批量提交不是原子事务；接口不得宣称全有或全无，重试必须幂等
+   （提交前 `contains` 跳过已持久 genesis）。
+5. journal 批只允许 `Durable` tier；WriterLane 现有拒绝不放宽。
+
+**不做**：旧段目录/共享日志自动迁移；`session_loops` 在线变更；完整坏 CRC
+组截断；每组第二份确认 fsync；group 模式默认开启。方案 A 落地并经过 100k +
+崩溃矩阵验收前，100k 仍推荐共享日志，段模式保持现有句柄上限。

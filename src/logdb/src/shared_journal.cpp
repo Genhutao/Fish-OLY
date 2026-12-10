@@ -677,14 +677,25 @@ struct SharedJournal::Impl {
         std::vector<std::byte> frame;
         uint64_t offset = kHeaderBytes;
         uint64_t group_ordinal = 0;
+        const bool allow_tail_truncation =
+            last && options.tail_recovery == Options::TailRecovery::TruncateIncompleteActiveGroup;
+        bool torn_tail = false;
         while (offset < size) {
             if (size - offset < kMinGroupBytes) {
+                if (allow_tail_truncation) {
+                    torn_tail = true;
+                    break;
+                }
                 return unexpected(err("logdb:corrupt", "truncated journal group"));
             }
             std::array<std::byte, kU32> prefix{};
             if (auto r = read_exact(segment.file.get(), prefix); !r) return unexpected(r.error());
             const auto bytes = codec::Decoder(prefix).u32();
             if (bytes < kMinGroupBytes || bytes > options.max_group_bytes || bytes > size - offset) {
+                if (allow_tail_truncation) {
+                    torn_tail = true;
+                    break;
+                }
                 return unexpected(err("logdb:corrupt", "invalid journal group size"));
             }
             frame.resize(bytes);
@@ -697,6 +708,24 @@ struct SharedJournal::Impl {
             }
             ++group_ordinal;
             offset += bytes;
+        }
+        if (torn_tail) {
+            // Only bytes after the last complete group are discarded, so no acknowledged
+            // prefix can be lost. Re-sync the truncated file before open exposes it; a
+            // failed sync aborts the open rather than publishing an unproven repair.
+            if (auto r = check_end(segment.file.get(), size); !r) return unexpected(r.error());
+            if (auto r = truncate_to(segment.file.get(), offset); !r) {
+                return unexpected(r.error());
+            }
+            if (auto r = sync(segment.file.get()); !r) return unexpected(r.error());
+            if (auto r = check_end(segment.file.get(), offset); !r) {
+                return unexpected(r.error());
+            }
+            OLY_LOG_WARN(logdb,
+                         "journal truncated incomplete tail path={} discarded_bytes={} groups={}",
+                         segment.path.string(), size - offset, group_ordinal);
+            segment.bytes = offset;
+            return group_ordinal;
         }
         if (auto r = check_end(segment.file.get(), size); !r) return unexpected(r.error());
         return group_ordinal;
@@ -1338,6 +1367,13 @@ std::optional<uint64_t> SharedJournal::durable_seq(const events::StreamRef& stre
     const auto prefix = impl_->snapshot_prefix(stream, std::numeric_limits<uint64_t>::max());
     if (prefix.end == 0) return std::nullopt;
     return static_cast<uint64_t>(prefix.end - 1);
+}
+
+bool SharedJournal::contains(const events::StreamRef& stream) const {
+    const auto& journal = *impl_;
+    const std::shared_lock lock(journal.index_mu);
+    const auto it = journal.index.find(stream);
+    return it != journal.index.end() && !it->second.records.empty();
 }
 
 Result<std::shared_ptr<const JournalCursor>> SharedJournal::pin_cursor(const events::StreamRef& stream) {

@@ -38,6 +38,17 @@ public:
     static constexpr std::size_t kMaxEmptyCursors = 4096;
 
     struct Options {
+        // Recovery policy for a torn tail in the last live segment.
+        // Reject (default) keeps the strict "no implicit repair" contract: every byte of the
+        // file must be covered by a verified group. Group-segment mode opts into discarding
+        // only bytes after the last complete, CRC- and chain-valid group. A complete frame is
+        // never discarded, even when its CRC is wrong: it may already have been synced and
+        // acknowledged, and a torn write can also extend a file to a full frame length.
+        enum class TailRecovery : uint8_t {
+            Reject = 0,
+            TruncateIncompleteActiveGroup = 1,
+        };
+        TailRecovery tail_recovery = TailRecovery::Reject;
         // Bounds can only lower the on-disk format limits. A smaller configured bound also
         // applies when reopening an existing file.
         // max_file_bytes is the per-segment limit. A group that no longer fits the active
@@ -96,6 +107,9 @@ public:
     std::uint64_t total_bytes() const noexcept;
     Status status() const;
     std::optional<std::uint64_t> durable_seq(const events::StreamRef& stream) const;
+    // True when the confirmed prefix at entry contains at least one record for the stream.
+    // Unlike pin_cursor, this never reserves an empty cursor for an unknown stream.
+    bool contains(const events::StreamRef& stream) const;
     // Stable for this journal lifetime, including before the first commit. At most
     // kMaxEmptyCursors distinct uncommitted streams can be reserved at once; a first
     // commit frees its reservation. Existing streams are not subject to that quota.

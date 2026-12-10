@@ -77,6 +77,12 @@ bool pause_after_sync() noexcept {
     return false;
 }
 
+SharedJournal::Options truncate_tail_options() {
+    SharedJournal::Options options;
+    options.tail_recovery = SharedJournal::Options::TailRecovery::TruncateIncompleteActiveGroup;
+    return options;
+}
+
 struct ResumeSyncOnExit {
     SyncPause& pause;
     ~ResumeSyncOnExit() {
@@ -872,6 +878,167 @@ TEST_CASE("shared journal rejects damaged data without truncating or treating it
     REQUIRE_FALSE(opened);
     CHECK(opened.error().code == "logdb:corrupt");
     CHECK(std::filesystem::file_size(temp.path) == size);
+}
+
+TEST_CASE("shared journal tail recovery discards only an incomplete active group",
+          "[logdb][journal][tail]") {
+    const TempJournal temp;
+    const auto a = stream(StreamKind::Session, 1);
+    const auto b = stream(StreamKind::Identity, 1);
+    uint64_t after_first = 0;
+    uint64_t clean_size = 0;
+    {
+        auto opened = SharedJournal::open(temp.path, truncate_tail_options());
+        REQUIRE(opened);
+        auto& journal = **opened;
+        CHECK_FALSE(journal.contains(a));
+        std::array a0{fact(a, 0)};
+        std::array b0{fact(b, 0)};
+        std::array first{JournalBatch{a0}, JournalBatch{b0}};
+        REQUIRE(journal.commit_ready(first));
+        after_first = std::filesystem::file_size(temp.path);
+        std::array a1{fact(a, 1)};
+        std::array b1{fact(b, 1)};
+        std::array second{JournalBatch{a1}, JournalBatch{b1}};
+        REQUIRE(journal.commit_ready(second));
+        clean_size = std::filesystem::file_size(temp.path);
+        CHECK(clean_size > after_first);
+        CHECK(journal.contains(a));
+        CHECK(journal.contains(b));
+        CHECK_FALSE(journal.contains(stream(StreamKind::Session, 9)));
+    }
+
+    SECTION("a cut inside the last group rolls back that whole group") {
+        std::filesystem::resize_file(temp.path, clean_size - 2);
+        auto reopened = SharedJournal::open(temp.path, truncate_tail_options());
+        REQUIRE(reopened);
+        CHECK(std::filesystem::file_size(temp.path) == after_first);
+        CHECK((*reopened)->durable_seq(a) == 0);
+        CHECK((*reopened)->durable_seq(b) == 0);
+        const auto visible = (*reopened)->read_range(a, 0, 10);
+        REQUIRE(visible);
+        CHECK(visible->size() == 1);
+
+        // The discarded group was never acknowledged; committing it again starts at the
+        // next sequence and continues the existing hash chain.
+        std::array a1{fact(a, 1)};
+        std::array b1{fact(b, 1)};
+        std::array second{JournalBatch{a1}, JournalBatch{b1}};
+        REQUIRE((*reopened)->commit_ready(second));
+        (*reopened).reset();
+
+        // A strict open (default policy) now accepts the repaired file, proving that the
+        // truncation left a complete group prefix rather than resynchronising past damage.
+        auto strict = SharedJournal::open(temp.path);
+        REQUIRE(strict);
+        CHECK((*strict)->durable_seq(a) == 1);
+        CHECK((*strict)->durable_seq(b) == 1);
+        const auto all = (*strict)->read_range(a, 0, 10);
+        REQUIRE(all);
+        REQUIRE(all->size() == 2);
+        CHECK((*all)[1].prev_hash == (*all)[0].hash);
+    }
+
+    SECTION("a torn length prefix claiming an oversized frame is discarded") {
+        {
+            std::ofstream file(temp.path, std::ios::binary | std::ios::app);
+            std::vector<char> junk(196, '\0');
+            junk[0] = '\x00';
+            junk[1] = '\x00';
+            junk[2] = '\x00';
+            junk[3] = '\x01';   // 16 MiB, above the 8 MiB group bound
+            file.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+            REQUIRE(file.good());
+        }
+        auto reopened = SharedJournal::open(temp.path, truncate_tail_options());
+        REQUIRE(reopened);
+        CHECK(std::filesystem::file_size(temp.path) == clean_size);
+        CHECK((*reopened)->durable_seq(a) == 1);
+        CHECK((*reopened)->durable_seq(b) == 1);
+    }
+
+    SECTION("a complete frame with a bad CRC is never discarded") {
+        {
+            std::fstream file(temp.path, std::ios::binary | std::ios::in | std::ios::out);
+            const auto offset = static_cast<std::streamoff>(after_first + 20);  // record length
+            file.seekg(offset);
+            char byte = 0;
+            file.get(byte);
+            REQUIRE(file.good());
+            file.seekp(offset);
+            file.put(static_cast<char>(byte ^ 0xFF));
+            REQUIRE(file.good());
+        }
+        const auto damaged = std::filesystem::file_size(temp.path);
+        auto rejected = SharedJournal::open(temp.path, truncate_tail_options());
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code == "logdb:corrupt");
+        CHECK(std::filesystem::file_size(temp.path) == damaged);
+    }
+}
+
+TEST_CASE("shared journal tail recovery never truncates a sealed segment",
+          "[logdb][journal][tail]") {
+    const TempJournal temp;
+    auto options = truncate_tail_options();
+    options.max_group_bytes = 400;
+    options.max_file_bytes = 440;   // header 28 + two 196-byte groups = 420
+    options.max_segments = 8;
+    {
+        auto opened = SharedJournal::open(temp.path, options);
+        REQUIRE(opened);
+        auto& journal = **opened;
+        const auto id = stream(StreamKind::Session, 1);
+        std::array<EventEnvelope, 5> events;
+        for (uint64_t i = 0; i < events.size(); ++i) events[i] = fact(id, i);
+        for (const auto& event : events) {
+            std::array one{event};
+            std::array batch{JournalBatch{one}};
+            REQUIRE(journal.commit_ready(batch));
+        }
+        REQUIRE(journal.segment_count() == 3);
+    }
+    const auto sealed = std::filesystem::path(temp.path.string() + ".000001");
+    const auto sealed_size = std::filesystem::file_size(sealed);
+    {
+        std::ofstream file(sealed, std::ios::binary | std::ios::app);
+        file.put('x');
+        REQUIRE(file.good());
+    }
+    auto rejected = SharedJournal::open(temp.path, options);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "logdb:corrupt");
+    CHECK(std::filesystem::file_size(sealed) == sealed_size + 1);
+}
+
+TEST_CASE("shared journal tail repair requires a successful sync before open",
+          "[logdb][journal][tail]") {
+    const TempJournal temp;
+    const auto id = stream(StreamKind::Session, 1);
+    uint64_t clean_size = 0;
+    {
+        auto opened = SharedJournal::open(temp.path, truncate_tail_options());
+        REQUIRE(opened);
+        std::array events{fact(id, 0)};
+        std::array batch{JournalBatch{events}};
+        REQUIRE((*opened)->commit_ready(batch));
+        clean_size = std::filesystem::file_size(temp.path);
+    }
+    {
+        std::ofstream file(temp.path, std::ios::binary | std::ios::app);
+        file.put('x');
+        REQUIRE(file.good());
+    }
+    auto options = truncate_tail_options();
+    options.force_sync_failure_for_test = inject_failed_sync;
+    fail_next_sync = true;
+    REQUIRE_FALSE(SharedJournal::open(temp.path, options));
+    CHECK_FALSE(fail_next_sync.load());
+    // Only unconfirmed tail bytes were removed; the journal itself was never exposed.
+    CHECK(std::filesystem::file_size(temp.path) == clean_size);
+    auto healthy = SharedJournal::open(temp.path);
+    REQUIRE(healthy);
+    CHECK((*healthy)->durable_seq(id) == 0);
 }
 
 TEST_CASE("shared journal sync failure withholds heads and stops writes until verified reopen", "[logdb][journal]") {
