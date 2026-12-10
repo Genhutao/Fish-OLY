@@ -58,7 +58,7 @@
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；安全清理开始** | billing 死赋值、process/clock/contract 旧注释已清；模块删除/降级需门禁登记 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
-| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | M 系列审计 O-6/O-7 | epoch/fencing 协议；“至多一个写者”；kill -9 接管计时与零丢失断言（或明确不承诺亚秒） |
+| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **方案定稿（epoch+quorum/租约），未实施** | 复制 RPC 携 epoch、备份拒绝低 epoch、接管先取新 epoch；旧主恢复写入被拒；已 ack 前缀零丢失。不承诺自动 failover/亚秒/脑裂零丢失（§10） |
 | P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **完成（身份 + legacy 幂等）** | 段/分组模式 principal/persona/会话/成员与已受理 Idempotency-Key 经 Identity 段重放；`[identity-persist]` 覆盖角色/会话/旧键重放。持久消息回执仍仅共享日志；检查点需补会话 ACL 后才启用 |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
@@ -292,6 +292,27 @@ pause/resume），但保留段模式的非回执消息读面与在线建流。�
 **不做**：旧段目录/共享日志自动迁移；`session_loops` 在线变更；完整坏 CRC
 组截断；每组第二份确认 fsync；group 模式默认开启。方案 A 落地并经过 100k +
 崩溃矩阵验收前，100k 仍推荐共享日志，段模式保持现有句柄上限。
+
+## 10 · P1-6 跨节点写权栅栏（现状与方案，2026-12-11）
+
+**现状**：replica 是单主推送 + 游标 ack，没有 epoch/term、租约或 fencing；
+接管演练由测试手工翻转角色，kill -9 后没有自动选举，也没有“旧主恢复后必须
+被拒”的证明。因此当前**不能**宣称“至多一个写者”，只能承诺备份落后一个
+`replica_interval_ms`。
+
+**推荐最小方案（b）**：协议内 epoch + quorum ack（单节点部署可用外部锁/
+单节点租约作为退化栅栏）：
+
+1. 复制 append/cursor RPC 携带 `epoch`；备份持久记录已确认的最高 epoch，
+   低 epoch 的 append 一律拒绝。主侧把 epoch 写入自身持久元数据，写前校验。
+2. 接管 = 先取得新 epoch 的 quorum/租约，再提升备份；旧主恢复后以旧 epoch
+   写入必须被拒（不依赖旧主自愿停机）。接管时间可测量但不承诺亚秒。
+3. 验收：kill -9 主 → 提升备份 → 旧主重启写入被拒；已 ack 的 durable 前缀
+   在新主可读且零丢失；未 ack 的尾允许丢失并显式报告。
+
+**不承诺**：自动 failover、亚秒接管、脑裂下零丢失、跨地域强一致。上述边界
+必须在 API/运维读面写明，不能用“主备”一词暗示强一致。待只读调研的
+file:line 清单返回后补实施排期。
 
 ## 9 · P1-7 方案 B：节点级 Identity segment（定稿 2026-12-10）
 
