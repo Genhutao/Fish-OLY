@@ -1550,6 +1550,11 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         seg[2] == "status") {
         if (!impl.owner->is_platform_owner(*actor))
             return err_res(403, "forbidden", "tier status is owner-only");
+        // 共享日志形态在 create 阶段已拒绝 tier；读面同样不能返回"看似可查"的 200。
+        if (impl.cfg().shared_session_journal) {
+            return err_res(412, "shared_session_route_disabled",
+                           "tier status is unavailable with the shared journal");
+        }
         bj::object out;
         out["enabled"] = impl.owner->tier_enabled();
         out["rows"] = impl.owner->tier_rows();
@@ -1575,6 +1580,11 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         seg[2] == "status") {
         if (!impl.owner->is_platform_owner(*actor))
             return err_res(403, "forbidden", "replica status is owner-only");
+        // 共享日志形态在 create 阶段已拒绝 replica；读面同样显式 412。
+        if (impl.cfg().shared_session_journal) {
+            return err_res(412, "shared_session_route_disabled",
+                           "replica status is unavailable with the shared journal");
+        }
         bj::object out;
         out["ship_enabled"] = impl.owner->replica_ship_enabled();
         out["receive_enabled"] = impl.owner->replica_receive_enabled();
@@ -1731,6 +1741,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return err_res(403, "forbidden", "replica sync is owner-only");
         if (admin_scope_denied(*cred)) {
             return err_res(403, "insufficient_scope", "scope admin required");
+        }
+        // 共享日志形态在 create 阶段已拒绝 replica 配置；这里不能再以
+        // 200 {"sent":0} 假装"追平了一轮"——不支持的能力必须显式 412。
+        if (impl.cfg().shared_session_journal) {
+            return err_res(412, "shared_session_route_disabled",
+                           "replica sync is unavailable with the shared journal");
         }
         const auto sent = impl.owner->run_replica_once();
         bj::object out;

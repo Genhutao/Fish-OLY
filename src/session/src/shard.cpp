@@ -12,6 +12,7 @@
 #include "oly/exec/beat_pump.hpp"
 #include "oly/log/log.hpp"
 #include "oly/logdb/journal_domain.hpp"
+#include "oly/logdb/group_segment_log.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -113,6 +114,12 @@ Result<std::unique_ptr<Shard>> Shard::create(const Deps deps) {
                               deps.writer, deps.tier, deps.replica)) {
         return unexpected(err("session:journal-profile", "shared journal requires durable receipts, a writer and no legacy attach services"));
     }
+    if (deps.group_session_journal &&
+        (deps.shared_session_journal || deps.durable_message_receipts || deps.writer == nullptr ||
+         deps.tier != nullptr || deps.replica != nullptr)) {
+        return unexpected(err("session:journal-profile",
+                              "grouped journal requires a writer, no durable receipts and no legacy attach services"));
+    }
     // 堆式构造：拍泵协程捕获 this，地址必须稳定
     std::unique_ptr<Shard> s(
         new Shard(deps, Channel(deps.io.get_executor(), deps.inbox_capacity)));
@@ -135,6 +142,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
       store_root_(deps.store_root),
       snapshot_root_(deps.snapshot_root),
       shared_session_journal_(deps.shared_session_journal),
+      group_session_journal_(deps.group_session_journal),
       inbox_(std::move(ch)),
       deps_writer_(deps.writer),
       envelope_(deps.envelope),
@@ -198,6 +206,7 @@ void Shard::bind_receipt_dispatch(SessionRuntime::Deps& deps, const uint64_t key
 Result<std::shared_ptr<logdb::StreamLog>> Shard::open_store(const domain::SessionId id) {
     const events::StreamRef stream{events::StreamKind::Session, id.bytes()};
     if (shared_session_journal_) return shared_session_journal_->bind(stream);
+    if (group_session_journal_) return group_session_journal_->bind(stream);
     auto store = logdb::SegmentStore::open(store_root_ / id.str(), stream, 0);
     if (!store) return unexpected(store.error());
     return std::shared_ptr<logdb::StreamLog>(std::make_shared<logdb::SegmentStore>(std::move(*store)));
@@ -217,8 +226,8 @@ Result<SessionRuntime*> Shard::open_session(const domain::SessionId id, const ui
 }
 
 Result<SessionRuntime*> Shard::create_session(const domain::SessionId id, const uint64_t now_ms) {
-    if (shared_session_journal_) {
-        return unexpected(err("session:journal-offline-only", "shared creation requires offline Host bootstrap"));
+    if (journal_backed()) {
+        return unexpected(err("session:journal-offline-only", "journal creation requires offline Host bootstrap"));
     }
     return create_session_impl(id, now_ms);
 }
@@ -239,7 +248,7 @@ Result<SessionRuntime*> Shard::create_session_impl(const domain::SessionId id, c
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
-    if (shared_session_journal_) d.shared_owner_open = &shared_owner_open_;
+    if (journal_backed()) d.shared_owner_open = &shared_owner_open_;
     d.envelope = envelope_;
     d.memory = memory_;
     d.memory_writer = memory_writer_;
@@ -286,8 +295,8 @@ Result<SessionRuntime*> Shard::recover_session(const domain::SessionId id, const
 Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, const uint64_t now_ms,
                                                      const bool offline_bootstrap,
                                                      std::shared_ptr<logdb::StreamLog> owned) {
-    if (shared_session_journal_ && !offline_bootstrap) {
-        return unexpected(err("session:journal-offline-only", "shared recovery requires offline Host bootstrap"));
+    if (journal_backed() && !offline_bootstrap) {
+        return unexpected(err("session:journal-offline-only", "journal recovery requires offline Host bootstrap"));
     }
     if (durable_message_receipts_ && !offline_bootstrap) {
         return unexpected(err("session:receipt-offline-only", "receipt recovery requires offline Host bootstrap"));
@@ -304,7 +313,7 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
         if (!store) return unexpected(store.error());
         owned = std::move(*store);
     }
-    if (durable_message_receipts_ && !(shared_session_journal_ &&
+    if (durable_message_receipts_ && !(journal_backed() &&
                                        shared_owner_open_.load(std::memory_order_acquire))) {
         // Startup recovery re-proves the prefix under exclusive ownership. A live
         // creation recovered here was just committed through the writer lane, whose
@@ -316,7 +325,7 @@ Result<SessionRuntime*> Shard::recover_session_impl(const domain::SessionId id, 
 
     SessionRuntime::Deps d{*registry_, *owned, wheel_, period_ms_, snapshot_root_ / id.str(),
                            identity_src_};
-    if (shared_session_journal_) {
+    if (journal_backed()) {
         d.shared_owner_open = &shared_owner_open_;
         d.live_shared_recovery = shared_owner_open_.load(std::memory_order_acquire);
     }
@@ -886,8 +895,8 @@ void Shard::activate_pending() {
 
 Result<std::string> Shard::export_handoff_sync(const domain::SessionId id,
                                                 const domain::PrincipalId actor) {
-    if (shared_session_journal_ || durable_message_receipts_) {
-        return unexpected(err("session:receipt-offline-only", "handoff is disabled for receipt streams"));
+    if (journal_backed() || durable_message_receipts_) {
+        return unexpected(err("session:receipt-offline-only", "handoff is disabled for journal-backed streams"));
     }
     const uint64_t k = SessionRuntime::key(id);
     auto* rt = session(id);
@@ -922,8 +931,8 @@ Result<std::string> Shard::export_handoff_sync(const domain::SessionId id,
 
 Result<void> Shard::import_handoff_sync(const domain::SessionId id, const std::string_view text,
                                         const domain::PrincipalId actor) {
-    if (shared_session_journal_ || durable_message_receipts_) {
-        return unexpected(err("session:receipt-offline-only", "handoff is disabled for receipt streams"));
+    if (journal_backed() || durable_message_receipts_) {
+        return unexpected(err("session:receipt-offline-only", "handoff is disabled for journal-backed streams"));
     }
     const uint64_t k = SessionRuntime::key(id);
     if (sessions_.contains(k)) {
@@ -1054,13 +1063,13 @@ bool Shard::settle_shared_slots() {
 }
 
 void Shard::quiesce() {
-    // Only the Host control thread can authorize a drained shared domain for direct writes.
-    if (shared_session_journal_) return;
+    // Only the Host control thread can authorize a drained journal for direct writes.
+    if (journal_backed()) return;
     (void)quiesce_impl();
 }
 
 bool Shard::quiesce_impl(const std::function<bool()>& shared_exclusive) {
-    if (shared_session_journal_ && (!shared_exclusive || !shared_exclusive())) return false;
+    if (journal_backed() && (!shared_exclusive || !shared_exclusive())) return false;
     stopping_.store(true, std::memory_order_release);   // 先关门：后续拍不再提交新批
     parked_writer_lanes_.clear();
     for (auto& [key, rt] : sessions_) {
@@ -1158,8 +1167,28 @@ Result<Host> Host::create(const Deps deps) {
                               deps.writer, deps.tier, deps.replica)) {
         return unexpected(err("session:journal-profile", "shared journal requires durable receipts, a writer and no legacy attach services"));
     }
-    if (deps.shared_session_journal && deps.pool.started()) {
-        return unexpected(err("session:journal-offline-only", "shared assembly requires an unstarted owner pool"));
+    if (!deps.group_session_journals.empty()) {
+        if (deps.shared_session_journal || deps.writer == nullptr || deps.durable_message_receipts ||
+            deps.tier != nullptr || deps.replica != nullptr ||
+            deps.group_session_journals.size() != deps.pool.size()) {
+            return unexpected(err("session:journal-profile",
+                                  "grouped journals require one writer domain per shard, no durable receipts and no legacy attach services"));
+        }
+        for (std::size_t i = 0; i < deps.group_session_journals.size(); ++i) {
+            const auto& journal = deps.group_session_journals[i];
+            if (!journal) {
+                return unexpected(err("session:journal-topology",
+                                      "grouped journal is null"));
+            }
+            if (journal->shard_index() != i ||
+                journal->journal_count() != deps.group_session_journals.size()) {
+                return unexpected(err("session:journal-topology",
+                                      "grouped journal index/count does not match the owner pool"));
+            }
+        }
+    }
+    if ((deps.shared_session_journal || !deps.group_session_journals.empty()) && deps.pool.started()) {
+        return unexpected(err("session:journal-offline-only", "journal assembly requires an unstarted owner pool"));
     }
     Host h;
     h.pool_ = &deps.pool;
@@ -1167,12 +1196,14 @@ Result<Host> Host::create(const Deps deps) {
     h.writer_ = deps.writer;
     h.durable_message_receipts_ = deps.durable_message_receipts;
     h.shared_session_journal_ = deps.shared_session_journal;
+    h.group_session_journals_ = deps.group_session_journals;
     // 路由表在装配期就存在（哪怕最终一条绑定都没有）：引导期 bind 与取模同值，
     // 迁移后才分叉。shared_ptr 让迁移链可以安全捕获它而不绑 Host 生命周期。
     h.router_ = std::make_shared<exec::SessionRouter>();
     h.migrating_ = std::make_shared<exec::RcuKeySet>();
     for (std::size_t i = 0; i < deps.pool.size(); ++i) {
-        Shard::Deps d{deps.pool.at(i), deps.registry, deps.identity, deps.tick_period_ms,
+        auto& shard_io = deps.pool.at(i);
+        Shard::Deps d{shard_io, deps.registry, deps.identity, deps.tick_period_ms,
                       deps.store_root, deps.snapshot_root, 4096, deps.sink, deps.writer,
                       deps.envelope, deps.memory, deps.memory_writer, deps.reflection_policy,
                       deps.tool_executor, deps.tool_backend, deps.snapshot_writer,
@@ -1180,9 +1211,10 @@ Result<Host> Host::create(const Deps deps) {
                       deps.rebuild_driver, deps.rebuild_pre_step, deps.durable_message_receipts,
                       deps.receipt_bootstrap, deps.receipt_retryable_drop,
                       deps.receipt_ready_dispatch, deps.receipt_timing, i, deps.shared_session_journal,
+                      deps.group_session_journals.empty() ? nullptr : deps.group_session_journals[i],
                       deps.autonomy_factory, deps.max_resident_sessions,
                       deps.on_session_evicted};
-        auto sh = Shard::create(d);
+        auto sh = Shard::create(std::move(d));
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));
     }
@@ -1206,8 +1238,8 @@ Result<SessionRuntime*> Host::open_session(const domain::SessionId id, const uin
 Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> ids,
                                        const uint64_t now_ms,
                                        const std::function<void(std::size_t, std::size_t)>& progress) {
-    if (!shared_session_journal_) {
-        return unexpected(err("session:journal-required", "batch genesis requires shared journal"));
+    if (!journal_backed()) {
+        return unexpected(err("session:journal-required", "batch genesis requires a journal-backed Host"));
     }
     if (!shared_bootstrap_allowed()) {
         return unexpected(err("session:offline-only", "batch genesis requires an unstarted Host"));
@@ -1215,39 +1247,89 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
     // 单组 8 MiB、单条 genesis ~百字节。块取 32768（约 8 MiB）：100k 只需
     // 数次真实同步；不在批量阶段绑定空流，故不受 empty_cursors 4096 预留限制。
     constexpr std::size_t kChunk = 32768;
+    const bool grouped = grouped_journal();
     for (std::size_t begin = 0; begin < ids.size(); begin += kChunk) {
         const auto n = std::min(kChunk, ids.size() - begin);
-        std::vector<events::EventEnvelope> facts;
-        facts.reserve(n);   // 先定容：batches 的 span 指向 facts 元素，不能中途重分配
-        std::vector<logdb::JournalBatch> batches;
-        batches.reserve(n);
         std::vector<domain::SessionId> chunk;
         chunk.reserve(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto id = ids[begin + i];
-            auto& sh = shard_for(id);
-            const auto* s = sh.registry_->session(id);
-            if (s == nullptr) {
-                return unexpected(err("session:not-found",
-                                      "batch genesis requires registry state"));
+        if (!grouped) {
+            std::vector<events::EventEnvelope> facts;
+            facts.reserve(n);   // 先定容：batches 的 span 指向 facts 元素，不能中途重分配
+            std::vector<logdb::JournalBatch> batches;
+            batches.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto id = ids[begin + i];
+                auto& sh = shard_for(id);
+                const auto* s = sh.registry_->session(id);
+                if (s == nullptr) {
+                    return unexpected(err("session:not-found",
+                                          "batch genesis requires registry state"));
+                }
+                if (sh.sessions_.contains(SessionRuntime::key(id))) {
+                    return unexpected(err("session:exists",
+                                          "batch genesis session is already resident"));
+                }
+                facts.push_back(SessionRuntime::genesis_envelope(*s, 0, /*seal=*/false));
+                batches.push_back(logdb::JournalBatch{std::span{&facts.back(), 1}});
+                chunk.push_back(id);
             }
-            if (sh.sessions_.contains(SessionRuntime::key(id))) {
-                return unexpected(err("session:exists",
-                                      "batch genesis session is already resident"));
+            // 一次提交本块能装进同一组的全部 batch；容量不足时对剩余前缀再提交。
+            std::span<logdb::JournalBatch> rest{batches};
+            while (!rest.empty()) {
+                const auto committed = shared_session_journal_->commit_bootstrap(rest);
+                if (!committed) return unexpected(committed.error());
+                if (*committed == 0) {
+                    return unexpected(err("session:genesis-batch", "journal made no progress"));
+                }
+                rest = rest.subspan(*committed);
             }
-            facts.push_back(SessionRuntime::genesis_envelope(*s, 0, /*seal=*/false));
-            batches.push_back(logdb::JournalBatch{std::span{&facts.back(), 1}});
-            chunk.push_back(id);
-        }
-        // 一次提交本块能装进同一组的全部 batch；容量不足时对剩余前缀再提交。
-        std::span<logdb::JournalBatch> rest{batches};
-        while (!rest.empty()) {
-            const auto committed = shared_session_journal_->commit_bootstrap(rest);
-            if (!committed) return unexpected(committed.error());
-            if (*committed == 0) {
-                return unexpected(err("session:genesis-batch", "journal made no progress"));
+        } else {
+            // 每分片独立组帧：先按归属计数/定容，避免 span 指向中途搬移的 vector。
+            std::vector<std::size_t> counts(shards_.size(), 0);
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto id = ids[begin + i];
+                auto& sh = shard_for(id);
+                if (sh.registry_->session(id) == nullptr) {
+                    return unexpected(err("session:not-found",
+                                          "batch genesis requires registry state"));
+                }
+                if (sh.sessions_.contains(SessionRuntime::key(id))) {
+                    return unexpected(err("session:exists",
+                                          "batch genesis session is already resident"));
+                }
+                const auto loop = loop_of(id);
+                counts[loop && *loop < counts.size() ? *loop : 0]++;
+                chunk.push_back(id);
             }
-            rest = rest.subspan(*committed);
+            std::vector<std::vector<events::EventEnvelope>> facts(shards_.size());
+            std::vector<std::vector<logdb::JournalBatch>> batches(shards_.size());
+            for (std::size_t i = 0; i < shards_.size(); ++i) {
+                facts[i].reserve(counts[i]);
+                batches[i].reserve(counts[i]);
+            }
+            for (const auto id : chunk) {
+                auto& sh = shard_for(id);
+                const auto stream = events::StreamRef{events::StreamKind::Session, id.bytes()};
+                // Cross-shard genesis is not atomic. A retry after a partial failure
+                // must not append a second session.created to an already confirmed stream.
+                if (sh.group_session_journal_->contains(stream)) continue;
+                const auto* s = sh.registry_->session(id);
+                const auto loop = loop_of(id);
+                const auto idx = loop && *loop < facts.size() ? *loop : 0;
+                facts[idx].push_back(SessionRuntime::genesis_envelope(*s, 0, /*seal=*/false));
+                batches[idx].push_back(logdb::JournalBatch{std::span{&facts[idx].back(), 1}});
+            }
+            for (std::size_t i = 0; i < shards_.size(); ++i) {
+                std::span<logdb::JournalBatch> rest{batches[i]};
+                while (!rest.empty()) {
+                    const auto committed = shards_[i]->group_session_journal_->commit_bootstrap(rest);
+                    if (!committed) return unexpected(committed.error());
+                    if (*committed == 0) {
+                        return unexpected(err("session:genesis-batch", "journal made no progress"));
+                    }
+                    rest = rest.subspan(*committed);
+                }
+            }
         }
         // genesis 已真实同步。只装配到常驻预算，预算外直接标记可激活：
         // 恢复 100k 个 runtime 再回收 99.5k 个是纯浪费，按需激活语义不变。
@@ -1272,8 +1354,8 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
 }
 
 Result<SessionRuntime*> Host::create_session(const domain::SessionId id, const uint64_t now_ms) {
-    if (shared_session_journal_ && !shared_bootstrap_allowed()) {
-        return unexpected(err("session:journal-offline-only", "shared creation requires offline Host bootstrap"));
+    if (journal_backed() && !shared_bootstrap_allowed()) {
+        return unexpected(err("session:journal-offline-only", "journal creation requires offline Host bootstrap"));
     }
     auto r = shard_for(id).create_session_impl(id, now_ms);
     if (r) note_route(id);
@@ -1281,8 +1363,8 @@ Result<SessionRuntime*> Host::create_session(const domain::SessionId id, const u
 }
 
 Result<SessionRuntime*> Host::recover_session(const domain::SessionId id, const uint64_t now_ms) {
-    if (shared_session_journal_ && !shared_bootstrap_allowed()) {
-        return unexpected(err("session:journal-offline-only", "shared recovery requires offline Host bootstrap"));
+    if (journal_backed() && !shared_bootstrap_allowed()) {
+        return unexpected(err("session:journal-offline-only", "journal recovery requires offline Host bootstrap"));
     }
     if (durable_message_receipts_ && (pool_ == nullptr || pool_->started())) {
         return unexpected(err("session:receipt-offline-only", "receipt recovery requires an unstarted Host"));
@@ -1339,7 +1421,7 @@ bool Host::is_migrating(const domain::SessionId id) const noexcept {
 
 bool Host::recover_async(const domain::SessionId id,
                          std::function<void(Result<void>)> done) {
-    if (shared_session_journal_ || durable_message_receipts_ || shards_.empty() || done == nullptr) return false;
+    if (journal_backed() || durable_message_receipts_ || shards_.empty() || done == nullptr) return false;
     Shard& sh = shard_for(id);
     boost::asio::post(sh.io(), [&sh, id, done = std::move(done)]() mutable {
         auto rt = sh.recover_session(id, sh.beat_now_ms());
@@ -1382,8 +1464,8 @@ void Shard::apply_envelope(const config::Envelope& env) {
 
 bool Host::apply_envelope(const config::Envelope env, std::function<void()> done) {
     if (shards_.empty() || done == nullptr ||
-        (shared_session_journal_ && (quiesced_.load(std::memory_order_acquire) ||
-                                     shards_.front()->shared_owner_closed()))) return false;
+        (journal_backed() && (quiesced_.load(std::memory_order_acquire) ||
+                              shards_.front()->shared_owner_closed()))) return false;
     // 计数用 shared_ptr：done 可能在本调用返回后才被最后一个分片调用。
     auto pending = std::make_shared<std::atomic<std::size_t>>(shards_.size());
     for (auto& sh : shards_) {
@@ -1406,8 +1488,8 @@ bool Shard::schedule_create_session(const domain::SessionId id) {
 bool Shard::schedule_create_session(const domain::SessionId id,
                                     std::function<void(Result<void>)> done) {
     auto life = std::weak_ptr{callback_life_};
-    if (shared_session_journal_) {
-        // 共享建流的完成点在 finish_shared_create；批量建场回调暂不支持。
+    if (journal_backed()) {
+        // Journal 建流的完成点在 finish_shared_create；批量建场回调暂不支持。
         if (done || shared_owner_closed()) return false;
         boost::asio::post(io_, [this, life, id, now = last_beat_ms_] {
             if (life.expired() || shared_owner_closed()) return;
@@ -1443,7 +1525,7 @@ bool Host::schedule_create_session(const domain::SessionId id) {
 
 bool Host::schedule_create_session(const domain::SessionId id,
                                    std::function<void(Result<void>)> done) {
-    if (shared_session_journal_ && (!shared_journal_active_ || quiesced_.load(std::memory_order_acquire))) {
+    if (journal_backed() && (!shared_journal_active_ || quiesced_.load(std::memory_order_acquire))) {
         return false;
     }
     return shard_for(id).schedule_create_session(id, std::move(done));
@@ -1543,14 +1625,14 @@ void Shard::finish_shared_create(const domain::SessionId id) {
 }
 
 bool Host::post(const domain::SessionId to, Command cmd, const bool background) {
-    if (shared_session_journal_ && quiesced_.load(std::memory_order_acquire)) return false;
+    if (journal_backed() && quiesced_.load(std::memory_order_acquire)) return false;
     return shard_for(to).post(to, std::move(cmd), background);
 }
 
 bool Host::migrate_session(const domain::SessionId id, const std::size_t target_shard,
                            const domain::PrincipalId actor,
                            std::function<void(Result<void>)> done) {
-    if (shared_session_journal_ || durable_message_receipts_ || router_ == nullptr || target_shard >= shards_.size()) return false;
+    if (journal_backed() || durable_message_receipts_ || router_ == nullptr || target_shard >= shards_.size()) return false;
     const uint64_t k = SessionRuntime::key(id);
     const std::size_t from = router_->loop_of(k).value_or(k % shards_.size());
     if (from >= shards_.size() || from == target_shard) return false;   // 已在目标 / 不可达
@@ -1626,7 +1708,7 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
 
 bool Host::export_handoff(const domain::SessionId id, const domain::PrincipalId actor,
                           std::function<void(Result<std::string>)> done) {
-    if (shared_session_journal_ || durable_message_receipts_ || shards_.empty()) return false;
+    if (journal_backed() || durable_message_receipts_ || shards_.empty()) return false;
     Shard& src = shard_for(id);
     boost::asio::post(src.io(), [&src, id, actor, done = std::move(done)]() mutable {
         done(src.export_handoff_sync(id, actor));
@@ -1637,7 +1719,7 @@ bool Host::export_handoff(const domain::SessionId id, const domain::PrincipalId 
 bool Host::import_handoff(const domain::SessionId id, std::string text,
                           const domain::PrincipalId actor,
                           std::function<void(Result<void>)> done) {
-    if (shared_session_journal_ || durable_message_receipts_ || shards_.empty()) return false;
+    if (journal_backed() || durable_message_receipts_ || shards_.empty()) return false;
     Shard& dst = shard_for(id);
     boost::asio::post(dst.io(), [&dst, id, text = std::move(text), actor,
                                  done = std::move(done)]() mutable {
@@ -1647,18 +1729,19 @@ bool Host::import_handoff(const domain::SessionId id, std::string text,
 }
 
 Result<std::size_t> Host::recover_shared_sessions() {
-    if (!shared_session_journal_) return std::size_t{0};
+    if (!journal_backed()) return std::size_t{0};
     if (shared_activation_attempted_ || shared_journal_active_) {
         return unexpected(err("session:journal-state", "shared discovery requires bootstrap"));
     }
     std::size_t recovered = 0;
-    for (const auto& ref : shared_session_journal_->streams()) {
-        if (ref.kind != events::StreamKind::Session) continue;
+    // 同一套“补注册表 + 按预算装配”逻辑，存储绑定方式由调用方决定：
+    // shared = bind（发现即确认），group = bind_confirmed（不预留空游标）。
+    const auto restore = [&](Shard& shard, const events::StreamRef& ref,
+                             const auto& bind_stream) -> Result<void> {
         const auto id = domain::SessionId::from_bytes(ref.id);
-        auto& shard = shard_for(id);
-        if (shard.sessions_.contains(SessionRuntime::key(id))) continue;
+        if (shard.sessions_.contains(SessionRuntime::key(id))) return {};
         if (shard.registry_->session(id) == nullptr) {
-            auto store = shared_session_journal_->bind(ref);
+            auto store = bind_stream();
             if (!store) return unexpected(store.error());
             auto genesis = (*store)->read_range(0, 1);
             if (!genesis) return unexpected(genesis.error());
@@ -1694,33 +1777,67 @@ Result<std::size_t> Host::recover_shared_sessions() {
         // 第二轮装配里擦掉“可激活”标记（10k 冷扫 3200 个 503 的根因）。
         if (shard.residency_limited() && shard.sessions_.size() >= shard.max_resident_) {
             shard.notify_evicted(id);
-            continue;
+            return {};
         }
         if (auto opened = shard.open_session(id, 0); !opened) {
             return unexpected(opened.error());
         }
         ++recovered;
+        return {};
+    };
+    if (!grouped_journal()) {
+        for (const auto& ref : shared_session_journal_->streams()) {
+            if (ref.kind != events::StreamKind::Session) continue;
+            const auto id = domain::SessionId::from_bytes(ref.id);
+            auto& shard = shard_for(id);
+            if (auto r = restore(shard, ref, [&] { return shared_session_journal_->bind(ref); }); !r) {
+                return unexpected(r.error());
+            }
+        }
+    } else {
+        for (std::size_t i = 0; i < shards_.size(); ++i) {
+            auto& journal = *shards_[i]->group_session_journal_;
+            for (const auto& ref : journal.streams()) {
+                if (ref.kind != events::StreamKind::Session) continue;
+                const auto id = domain::SessionId::from_bytes(ref.id);
+                if (SessionRuntime::key(id) % shards_.size() != i) {
+                    return unexpected(err("session:journal-owner-mismatch",
+                                          "session stream is stored in the wrong shard journal"));
+                }
+                if (auto r = restore(*shards_[i], ref, [&] { return journal.bind_confirmed(ref); });
+                    !r) {
+                    return unexpected(r.error());
+                }
+            }
+        }
     }
     return recovered;
 }
 
 Result<void> Host::activate_shared_journal() {
-    if (!shared_session_journal_) return {};
+    if (!journal_backed()) return {};
     if (!shared_bootstrap_allowed()) {
-        return unexpected(err("session:journal-state", "shared journal activation is single-use before owner start"));
+        return unexpected(err("session:journal-state", "journal activation is single-use before owner start"));
     }
     shared_activation_attempted_ = true;
-    const auto activated = writer_->activate_journal(*shared_session_journal_);
-    if (!activated) return unexpected(activated.error());
+    if (shared_session_journal_) {
+        const auto activated = writer_->activate_journal(*shared_session_journal_);
+        if (!activated) return unexpected(activated.error());
+    } else {
+        for (const auto& journal : group_session_journals_) {
+            const auto activated = writer_->activate_journal(journal->domain());
+            if (!activated) return unexpected(activated.error());
+        }
+    }
     shared_journal_active_ = true;
     for (auto& sh : shards_) sh->shared_owner_open_.store(true, std::memory_order_release);
     return {};
 }
 
 void Host::start() {
-    if (shared_session_journal_ &&
+    if (journal_backed() &&
         (!shared_journal_active_ || quiesced_.load(std::memory_order_acquire))) {
-        OLY_LOG_ERROR(session, "shared journal owner_start_without_activation");
+        OLY_LOG_ERROR(session, "journal owner_start_without_activation");
         return;
     }
     pool_->start();
@@ -1754,12 +1871,21 @@ void Host::quiesce_shared_journal() {
         if (!frozen) break;
         frozen = owner_barrier(*sh, [](Shard& owner, const auto&) { return owner.freeze_shared_owner(); });
     }
-    // Seal even if an owner did not rendezvous: never grant exclusive writes in that case.
-    const bool sealed = shared_session_journal_->seal();
+    // Seal every journal even if an owner did not rendezvous: never grant exclusive
+    // writes in that case. Group mode has one domain per shard, shared mode one total.
+    bool sealed = true;
+    if (shared_session_journal_) {
+        sealed = shared_session_journal_->seal();
+    } else {
+        for (const auto& journal : group_session_journals_) {
+            const bool step = journal->seal();
+            sealed = step && sealed;
+        }
+    }
     shared_journal_active_ = false;
     writer_->wait_idle();
     if (!frozen || !sealed) {
-        OLY_LOG_ERROR(session, "shared journal freeze_or_seal_failed frozen={} sealed={}", frozen, sealed);
+        OLY_LOG_ERROR(session, "journal freeze_or_seal_failed frozen={} sealed={}", frozen, sealed);
         return;
     }
     for (auto& sh : shards_) {
@@ -1768,11 +1894,20 @@ void Host::quiesce_shared_journal() {
             return;
         }
     }
-    if (!owners_running() || !shared_session_journal_->finish_drain()) {
+    bool drained = true;
+    if (shared_session_journal_) {
+        drained = shared_session_journal_->finish_drain();
+    } else {
+        for (const auto& journal : group_session_journals_) {
+            const bool step = journal->finish_drain();
+            drained = step && drained;
+        }
+    }
+    if (!owners_running() || !drained) {
         OLY_LOG_ERROR(session, "shared journal finish_drain_failed");
         return;
     }
-    // One journal, one direct writer: wait for each shard before dispatching the next.
+    // Exclusive write domain per shard: wait for each shard before dispatching the next.
     for (auto& sh : shards_) {
         if (!owner_barrier(*sh, [](Shard& owner, const auto& permitted) {
                 return owner.quiesce_impl(permitted);
@@ -1788,7 +1923,7 @@ void Host::quiesce() {
     // 逐分片 post + future 等待：保证 quiesce 与拍泵同线程、无数据竞争。
     // 拍泵已因 stopping_ 停止提交新批，故 quiesce 后 store 不再有新写入。
     if (quiesced_.exchange(true)) return;   // 幂等：stop 可能被重复调用
-    if (shared_session_journal_) {
+    if (journal_backed()) {
         quiesce_shared_journal();
         return;
     }
@@ -1832,7 +1967,7 @@ SessionRuntime* Host::session(const domain::SessionId id) noexcept {
 }
 
 void Shard::attach_autonomy_for_session(const domain::SessionId id) {
-    if (!shared_session_journal_ || !autonomy_factory_) return;
+    if (!journal_backed() || !autonomy_factory_) return;
     auto* rt = session(id);
     if (rt == nullptr) return;
     const auto* sess = registry_ != nullptr ? registry_->session(id) : nullptr;

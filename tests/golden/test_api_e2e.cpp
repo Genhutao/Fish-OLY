@@ -1734,6 +1734,161 @@ TEST_CASE("Shared session journal confirms and reopens two loopback streams", "[
     std::filesystem::remove_all(dir, ec);
 }
 
+// 共享日志模式的能力边界（P1-8）：fork/discard/lineage、migrate/handoff、
+// 导演面 step/inject/rollback/recall 以及 tier/replica 读写面必须显式 412 + error.code，
+// 不能静默 404 或返回 200 空操作；tier/replica/handoff 配置在 create 阶段拒绝；
+// 白名单内的在线建流、元数据/成员读面、messages 与 pause/resume 保持可用。
+TEST_CASE("共享日志模式：不支持能力显式 412", "[golden][api][shared][route-guard]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-shared-route-guard-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const std::vector<std::pair<std::string, std::string>> auth{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+
+    // create 阶段就拒绝 tier/replica/handoff：不支持的能力不能先装配再半可用。
+    {
+        auto tier = cfg;
+        tier.tier_dir = dir / "tier";
+        const auto refused = api::Server::create(tier);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().code == "api:shared-session-config");
+    }
+    {
+        auto replica = cfg;
+        replica.replica_peer_node = "peer";
+        const auto refused = api::Server::create(replica);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().code == "api:shared-session-config");
+    }
+    {
+        auto handoff = cfg;
+        handoff.handoff_peer_node = "peer";
+        const auto refused = api::Server::create(handoff);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().code == "api:shared-session-config");
+    }
+
+    auto server = api::Server::create(cfg);
+    REQUIRE(server.has_value());
+    auto& s = **server;
+    const auto ensure = [&](const domain::PrincipalId who, const bool is_persona) {
+        if (s.registry().principal(who) != nullptr) return;
+        domain::Principal p;
+        p.id = who;
+        p.owner = is_persona ? root : who;
+        if (is_persona) p.kind = domain::PrincipalKind::Persona;
+        REQUIRE(s.registry().add_principal(p).has_value());
+    };
+    ensure(root, false);
+    ensure(persona, true);
+    s.identity_shard().publish_now();
+    s.auth().register_token("root", root);
+
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    // 在线建会话在共享模式仍可用（身份 mutation + writer 车道）。
+    const auto created = http_call(
+        *port, http::verb::post, "/v1/sessions",
+        bj::serialize(bj::object{
+            {"canon", "shared route guard room"},
+            {"members", bj::array{
+                 bj::object{{"principal_id", root.str()}, {"role", "owner"}},
+                 bj::object{{"principal_id", persona.str()}, {"role", "member"}}}}}),
+        auth);
+    REQUIRE(created.result_int() == 202);
+    const auto created_value = bj::parse(created.body());
+    const auto sid = SessionId::from_string(
+        bj::value_to<std::string>(created_value.at("session_id")));
+    REQUIRE(sid.has_value());
+    const auto path = "/v1/sessions/" + sid->str();
+    REQUIRE(poll_until([&] {
+        return http_call(*port, http::verb::get, path, {}, auth).result_int() == 200;
+    }));
+
+    const auto expect_412 = [&](const http::verb method, const std::string& target,
+                                const std::string& body,
+                                const char* code = "shared_session_route_disabled") {
+        const auto res = http_call(*port, method, target, body, auth);
+        REQUIRE(res.result_int() == 412);
+        const auto value = bj::parse(res.body());
+        CHECK(bj::value_to<std::string>(value.at("error").at("code")) == code);
+    };
+
+    // 谱系面：fork / discard / lineage 全部显式 412（含 DELETE 写法）。
+    expect_412(http::verb::post, path + "/fork", "{}");
+    expect_412(http::verb::post, path + "/discard", "{}");
+    expect_412(http::verb::delete_, path + "/fork", "");
+    expect_412(http::verb::get, path + "/lineage", "");
+    // 迁移 / 跨节点交接。
+    expect_412(http::verb::post, path + "/migrate", "{}");
+    expect_412(http::verb::post, path + "/handoff", "{}");
+    // 导演面只保留 pause/resume；其余 op 在入队前拒绝。
+    expect_412(http::verb::post, path + "/director", R"({"op":"step","n":1})");
+    expect_412(http::verb::post, path + "/director", R"({"op":"inject","text":"x"})");
+    expect_412(http::verb::post, path + "/director", R"({"op":"rollback","to_seq":0})");
+    expect_412(http::verb::post, path + "/director", R"({"op":"recall","seq":0})");
+    // 共享模式要求持久回执头：缺头是显式 412，不是静默降级。
+    expect_412(http::verb::post, path + "/messages", R"({"text":"x"})",
+               "durable_receipt_required");
+
+    // 白名单内的能力必须确实可用。
+    CHECK(http_call(*port, http::verb::get, path, {}, auth).result_int() == 200);
+    REQUIRE(poll_until([&] {
+        return http_call(*port, http::verb::get, path + "/members", {}, auth).result_int() == 200;
+    }));
+    REQUIRE(poll_until([&] {
+        return http_call(*port, http::verb::post, path + "/director",
+                         R"({"op":"pause","mode":"autonomy"})", auth).result_int() == 202;
+    }));
+    REQUIRE(poll_until([&] {
+        return http_call(*port, http::verb::post, path + "/director",
+                         R"({"op":"resume"})", auth).result_int() == 202;
+    }));
+
+    auto durable_auth = auth;
+    durable_auth.emplace_back("X-OLY-Durable-Receipt", "1");
+    durable_auth.emplace_back("Idempotency-Key", "route-guard-1");
+    std::string command;
+    REQUIRE(poll_until([&] {
+        const auto res = http_call(*port, http::verb::post, path + "/messages",
+                                   R"({"text":"guard"})", durable_auth);
+        if (res.result_int() != 202) return false;
+        const auto value = bj::parse(res.body());
+        command = bj::value_to<std::string>(value.at("command_id"));
+        return true;
+    }));
+    REQUIRE(poll_until([&] {
+        const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                      auth);
+        if (lookup.result_int() != 200) return false;
+        return bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed";
+    }));
+    const auto history = http_call(*port, http::verb::get, path + "/messages", {}, auth);
+    REQUIRE(history.result_int() == 200);
+    CHECK(bj::parse(history.body()).at("messages").as_array().size() == 1);
+
+    // tier/replica 在共享模式下没有可用能力：读面与写面都必须显式 412，
+    // 不能以 200 {"enabled":false} 或 200 {"sent":0} 造出半可用读面。
+    expect_412(http::verb::get, "/v1/tier/status", "");
+    expect_412(http::verb::get, "/v1/replica/status", "");
+    expect_412(http::verb::post, "/v1/replica/sync", "");
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 // 共享日志自治：驱动工厂在会话激活时装配（启动 open_session / 在线建流恢复），
 // 不再需要段模式的引导期 attach。暂停/恢复仍走共享路由白名单。
 TEST_CASE("共享日志自治：启动发现与在线建流都装配决策驱动",

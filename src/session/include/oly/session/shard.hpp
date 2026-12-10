@@ -44,6 +44,10 @@ namespace oly::replica {
 class ReplicaService;
 }   // namespace oly::replica
 
+namespace oly::logdb {
+class GroupSegmentLog;   // P0-4: per-shard grouped journal (thin SharedJournal facade)
+}   // namespace oly::logdb
+
 namespace oly::session {
 
 // Confirmed startup state only: the exclusive next sequence and its reader travel together.
@@ -132,6 +136,9 @@ public:
         bool receipt_timing = false;
         std::size_t writer_credit_owner = 0;   // Host assigns each shard a distinct slot.
         std::shared_ptr<logdb::JournalDomain> shared_session_journal{};
+        // P0-4 group mode: this shard's own journal (one writer domain per shard).
+        // Mutually exclusive with shared_session_journal.
+        std::shared_ptr<logdb::GroupSegmentLog> group_session_journal{};
         // 共享模式：会话激活后按 Persona 成员装配决策驱动。返回 nullptr = 该成员
         // 不装配。段模式仍走 Host::attach_autonomy 的显式引导入口。
         std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
@@ -241,8 +248,11 @@ private:
                                                  bool offline_bootstrap,
                                                  std::shared_ptr<logdb::StreamLog> store = {});
     Result<SessionRuntime*> open_session(domain::SessionId id, uint64_t now_ms);
+    bool journal_backed() const noexcept {
+        return shared_session_journal_ != nullptr || group_session_journal_ != nullptr;
+    }
     bool shared_owner_closed() const noexcept {
-        return shared_session_journal_ && !shared_owner_open_.load(std::memory_order_acquire);
+        return journal_backed() && !shared_owner_open_.load(std::memory_order_acquire);
     }
     // Live shared creation: commit genesis through the writer lane, then recover the
     // confirmed stream into a resident runtime. Owner loop only.
@@ -313,6 +323,7 @@ private:
     std::filesystem::path store_root_, snapshot_root_;
     std::atomic<bool> shared_owner_open_{false};
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
+    std::shared_ptr<logdb::GroupSegmentLog> group_session_journal_;
     // 读面可跨线程持有流；摘除/析构后在途读取仍能安全读完同一代。
     std::unordered_map<uint64_t, std::shared_ptr<logdb::StreamLog>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
@@ -405,6 +416,7 @@ public:
           migrating_(std::move(other.migrating_)),
           durable_message_receipts_(other.durable_message_receipts_),
           shared_session_journal_(std::move(other.shared_session_journal_)),
+          group_session_journals_(std::move(other.group_session_journals_)),
           shared_activation_attempted_(other.shared_activation_attempted_),
           shared_journal_active_(other.shared_journal_active_),
           quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
@@ -443,6 +455,9 @@ public:
         bool receipt_ready_dispatch = false;
         bool receipt_timing = false;
         std::shared_ptr<logdb::JournalDomain> shared_session_journal{};
+        // P0-4 group mode: one journal per shard, same order as the owner pool.
+        // Mutually exclusive with shared_session_journal.
+        std::vector<std::shared_ptr<logdb::GroupSegmentLog>> group_session_journals{};
         // 共享模式：启动发现/在线建流激活后在归属 loop 上装配驱动。工厂由装配方
         // 注入（生产 = 网关/记忆/工具宿主），空 = 不装配。
         std::function<std::unique_ptr<AutonomyDriver>(domain::SessionId, domain::PrincipalId)>
@@ -572,6 +587,10 @@ private:
     }
 
     bool shared_bootstrap_allowed() const noexcept;
+    bool grouped_journal() const noexcept { return !group_session_journals_.empty(); }
+    bool journal_backed() const noexcept {
+        return shared_session_journal_ != nullptr || grouped_journal();
+    }
     void quiesce_shared_journal();
 
     exec::LoopPool* pool_ = nullptr;
@@ -586,6 +605,7 @@ private:
     std::shared_ptr<exec::RcuKeySet> migrating_;
     bool durable_message_receipts_ = false;
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
+    std::vector<std::shared_ptr<logdb::GroupSegmentLog>> group_session_journals_;
     bool shared_activation_attempted_ = false;  // control thread; never retry this generation
     bool shared_journal_active_ = false;        // control thread; owns the live-to-sealed transition
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递

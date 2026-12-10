@@ -9,6 +9,7 @@ add_executable(oly_tests
     unit/test_codec.cpp
     unit/test_logdb.cpp
     unit/test_shared_journal.cpp
+    unit/test_group_segment_log.cpp
     unit/test_compute_pool.cpp
     unit/test_http_provider.cpp
     unit/test_deliberation_offload.cpp
@@ -106,6 +107,7 @@ add_executable(oly_tests
     golden/test_anchor_drift.cpp
     golden/test_identity_live.cpp
     golden/test_host_smoke.cpp
+    golden/test_group_host.cpp
     golden/test_session_migrate_host.cpp
     golden/test_s7_recover.cpp
     golden/test_beat_backpressure.cpp

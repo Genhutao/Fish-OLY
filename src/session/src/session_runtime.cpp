@@ -93,10 +93,13 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
         return unexpected(err("session:receipt-genesis", "new receipt stream must be empty"));
     }
 
+    // Journal-backed stores require the writer lane and the owner-generation gate,
+    // independently of durable receipts: grouped session segments may run without
+    // receipt persistence in phase 1.
     if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
-        (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
+        (deps.writer == nullptr || deps.shared_owner_open == nullptr ||
          (!deps.live_shared_recovery && deps.shared_owner_open->load(std::memory_order_acquire)))) {
-        return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
+        return unexpected(err("session:journal-offline-only", "journal streams require offline Host bootstrap"));
     }
     SessionRuntime rt;
     rt.id_ = id;
@@ -179,10 +182,13 @@ Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, 
     if (deps.store.stream_ref() != events::StreamRef{events::StreamKind::Session, id.bytes()}) {
         return unexpected(err("session:stream-mismatch", "log stream does not match the session"));
     }
+    // Journal-backed stores require the writer lane and the owner-generation gate,
+    // independently of durable receipts: grouped session segments may run without
+    // receipt persistence in phase 1.
     if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
-        (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
+        (deps.writer == nullptr || deps.shared_owner_open == nullptr ||
          (!deps.live_shared_recovery && deps.shared_owner_open->load(std::memory_order_acquire)))) {
-        return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
+        return unexpected(err("session:journal-offline-only", "journal streams require offline Host bootstrap"));
     }
     if (deps.durable_message_receipts) {
         const auto durable = deps.store.durable_seq();
@@ -219,10 +225,13 @@ Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, 
     const bool canon_switched = rec->canon.has_value();
     if (canon_switched) s2->canon = *rec->canon;
 
+    // Journal-backed stores require the writer lane and the owner-generation gate,
+    // independently of durable receipts: grouped session segments may run without
+    // receipt persistence in phase 1.
     if (std::holds_alternative<logdb::JournalWriteTarget>(deps.store.write_target()) &&
-        (!deps.durable_message_receipts || deps.writer == nullptr || deps.shared_owner_open == nullptr ||
+        (deps.writer == nullptr || deps.shared_owner_open == nullptr ||
          (!deps.live_shared_recovery && deps.shared_owner_open->load(std::memory_order_acquire)))) {
-        return unexpected(err("session:journal-offline-only", "shared streams require offline Host bootstrap"));
+        return unexpected(err("session:journal-offline-only", "journal streams require offline Host bootstrap"));
     }
     SessionRuntime rt;
     rt.id_ = id;

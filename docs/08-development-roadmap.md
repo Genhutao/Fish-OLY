@@ -45,7 +45,7 @@
 | P0-1 | 注册表/ACL 建项预留 + 批量 allow | P0 | **完成** | registry 1094→126 ms（create 84 + ACL 42）；setup 0.84 s |
 | P0-2 | 启动 ACL 播种不再构造临时全量快照 | P0 | **完成** | 省 `identity_snapshot(0)` 65 ms/约 26 MB 峰值；授权集合不变 |
 | P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 528/528、326,786 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,981 ops/s、p99 2.57 ms、698 MB |
-| P0-4 | 段模式批量 genesis | P0 | **方案 A 定稿；S1 尾恢复已实施** | 复用 `SharedJournal`/`JournalDomain`，每分片一个 journal + `GroupSegmentLog` 门面；仅活动段末尾不完整帧可截断，完整组/坏 CRC/非活动段 fail-closed。S1 已加 `TailRecovery` 选项、`contains` 与 4 组定向用例 |
+| P0-4 | 段模式批量 genesis | P0 | **S2 完成（GroupSegmentLog + Host 接线）；S3 Server 装配待做** | 每分片一个 journal + 门面已落地；Host 级 e2e 覆盖批量 genesis/在线建流/重启发现。剩 Server 装配、拓扑校验与 100k 实测 |
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
@@ -56,8 +56,8 @@
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
 | P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | M 系列审计 O-6/O-7 | epoch/fencing 协议；“至多一个写者”；kill -9 接管计时与零丢失断言（或明确不承诺亚秒） |
-| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **启动告警已加；持久化未实现**（对外前升 P0） | 段模式启动 WARN 明示运行期身份/会话不跨重启；后续补身份流持久化或默认 durable，并有重启 e2e |
-| P1-8 | 模式能力矩阵与共享日志 parity | P1 | 源码审计 B | 段/共享 × fork 历史、director、tier/replica/handoff 明确可用或 501/412；严格读面补 lineage |
+| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **方案 B 定稿（节点级 Identity segment）；未实施**（对外前升 P0） | 一条节点级 Identity 流承载 principal/persona/会话登记/幂等；先全量重放，checkpoint 需补会话 ACL；重启 e2e 覆盖身份/角色/幂等 |
+| P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
 | P2-6 | M2 开放面：OAuth/IdP、MCP 宿主/签名/沙箱、PG sink/冷段、身份同步 | P2 | M 系列审计 O-1..O-5/O-8 | 先定外部接入与安全边界；每项有产品读面/权限协议；公网前升 P1 |
 | P2-7 | M3/VNext：集群水平扩展、市场、公网内容安全、VNext 存储/HA | P2 | M 系列审计 E-1..E-3/V-1..V-2 | 集群收益可量化；市场/公网安全有审核闭环；VNext 不替换实验切片除非有迁移协议 |
@@ -68,8 +68,8 @@
 | 阶段 | 内容 | 预计 | 出口条件 |
 |---|---|---|---|
 | S1 ✅ | P0-1/P0-2 整合、P0-3 Release 验证、P0-4 设计定稿 | 完成 | 全量 528/528；100k setup 0.84 s；全驻留 p99 3.1 ms；段模式方案已定 |
-| S2 | P0-4 S1 尾恢复已实施；接着 S2 单分片 `GroupSegmentLog` 端到端；P1-5 高价值测试 | 2–4 天 | 单分片 group 模式读写/重启/激活等价；活动段可截断、密封段拒绝；测试补齐 |
-| S3 | P0-4 S3 多分片分桶/拓扑/100k；P1-7/P1-8 正确性与模式 parity；P2-2 清理 | 3–5 天 | 段模式 100k 有可复核下降（目标 <2 s）或明确不可行；默认段模式重启不丢身份/幂等（或有显式拒绝）；模式能力矩阵可查 |
+| S2 ✅ | P0-4 S1 尾恢复、S2 `GroupSegmentLog` + Host/SessionRuntime 接线；P1-8 共享 route guard | 完成 | group Host e2e（批量/在线建流/重启）通过；全量 540/540 |
+| S3 | P0-4 S3 Server 装配/拓扑/100k；P1-7 节点级 Identity segment；P1-8 严格读面 lineage | 3–5 天 | group 模式可经 REST 读写、100k setup <2 s；默认段模式重启不丢身份/幂等；模式能力矩阵可查 |
 | S4 | P0-4 S4 崩溃矩阵/周边能力收口；P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界；无静默降级 |
 
 ## 4 · 子 agent 分工（当前）
@@ -78,8 +78,11 @@
   （registry 1094→126 ms；ACL 临时快照移除）。
 - 段模式 agent：**P0-4 方案 A 详细规划完成**（2026-12-10）；结论：123 s≈100k 次
   per-file fsync，WriterLane 跨 store 不摊薄；方案 A 复用 `SharedJournal`，每分片
-  一个 journal + `GroupSegmentLog` 门面，S1 尾恢复已由主线实施。
+  一个 journal + `GroupSegmentLog` 门面，S1/S2 已由主线实施。
 - 文档/源码/测试审计 agent：只读产出 P2-3/P2-2/P1-5 清单（完成）。
+- 能力 parity agent：共享模式 fork/discard/lineage/migrate/handoff/director 核实
+  为已正确 412；补齐 tier/replica status/sync 412 与 `[route-guard]` e2e（完成）。
+- 身份持久化 agent：只读产出 P1-7 现状与方案 B（完成）。
 - 主线：`src/exec/*`、`src/session/*`、`src/logdb/*`、测试、文档与集成；负责
   Release 验证与提交。
 
@@ -199,11 +202,11 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 | 身份持久化 | **无**（运行期建会话/角色重启不恢复） | Identity 流 mutation + 检查点 | P1-7：默认模式正确性缺口 |
 | 在线 `POST /v1/sessions` | 以路由实际实现为准 | 支持 | 共享模式经身份 mutation + writer 车道 |
 | 跨分片迁移 `/migrate` | 支持 | 拒绝（412） | 共享模式无 WriterPin/恢复协议 |
-| 跨节点 handoff | 支持（RPC 切片） | 拒绝 | 同上 |
-| fork / lineage | 支持 | 拒绝 fork | 共享严格读面尚无父链拼接 |
+| 跨节点 handoff | 支持（RPC 切片） | 拒绝（路由 412；create 拒绝配置） | 同上 |
+| fork / lineage | 支持 | 拒绝 fork/discard/lineage（412） | 共享严格读面尚无父链拼接 |
 | 导演面 | 完整（pause/resume/step/inject/rollback/recall） | 仅 pause/resume | 其余 412 |
-| tier 归档 | 支持（FileSink） | 拒绝；共享 journal 有独立 sealed-segment archive | 两套 archive 语义不同 |
-| replica 主备 | 支持（env 开） | 拒绝 | 共享模式单节点 |
+| tier 归档 | 支持（FileSink） | 拒绝（create 拒绝 tier 配置；`GET /v1/tier/status` 412）；共享 journal 有独立 sealed-segment archive | 两套 archive 语义不同 |
+| replica 主备 | 支持（env 开） | 拒绝（create 拒绝配置；`GET /v1/replica/status`、`POST /v1/replica/sync` 412） | 共享模式单节点 |
 | 周期快照 | 支持 | 支持（已补快照+WAL 尾部恢复用例） | 重启恢复路径已验证 |
 | 冷段/PG sink | 占位，生产未接 | 不适用 | P2-6/P2-8 |
 | BYOM/remote | 零生产接线 | 零生产接线 | P2-8 |
@@ -277,3 +280,31 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 **不做**：旧段目录/共享日志自动迁移；`session_loops` 在线变更；完整坏 CRC
 组截断；每组第二份确认 fsync；group 模式默认开启。方案 A 落地并经过 100k +
 崩溃矩阵验收前，100k 仍推荐共享日志，段模式保持现有句柄上限。
+
+## 9 · P1-7 方案 B：节点级 Identity segment（定稿 2026-12-10）
+
+**现状证据**：段模式 `on_identity_applied` 未注入（`server.cpp` 身份写 hook 只在
+共享日志形态装配），principal/persona/会话/成员变更只改内存；启动只靠 CLI 种子 +
+world.txt，运行期会话段仍在磁盘但注册表不认识。共享 Identity journal 的检查点
+v2 不含会话 ACL，且重放早于会话发现/种子，被检查点覆盖或作用于未知会话的
+AddMember/SetRole 会丢。因此不能把共享实现直接当答案。
+
+**方案**：新增一条**节点级 Identity 段**（`identity::FactLog`），复用
+`SegmentStore`/`StreamLog`/writer lane，不碰消息段格式、不做迁移/双写：
+
+1. 一条流承载三类事实：身份 mutation、会话登记（`session.created` 已存在）、
+   `idempotency.recorded`（key/command_id/epoch_ms）。
+2. 段模式打开 `Identity` StreamRef 的 SegmentStore，身份 hook 两模式都注入；
+   写失败不装配会话（返回 503/504），成功才对外可见。
+3. **先全量重放事件**，不依赖旧 checkpoint；恢复顺序移到 CLI 种子之后、
+   `freeze_identity()` 之前，使种子会话的 AddMember/SetRole 也能应用。
+4. 后续再加检查点，但 checkpoint 必须包含完整会话 ACL；否则不启用。
+5. 幂等：带 `Idempotency-Key` 的 legacy 请求在受理成功后写
+   `idempotency.recorded`，启动灌入 `impl.idem`；容量/TTL 与现 4096 条/1h 对齐。
+   写失败返回 503，不先回 202。
+
+**验收**：段模式 e2e：建 persona→建会话→add_member→set_role→publish_card→
+重启后 GET/权限判定一致；运行期会话首次访问按需激活；句柄不随会话数增长；
+build 100k 仍只有 1 个 Identity `FILE*`。失败注入：writer lane 满、append 失败、
+残段尾、4 MiB/事件上限。**残余**：fork 谱系不随重放恢复（显式 412 或后续补）；
+202 的持久确认点是 writer lane 提交，不是 fsync 完成回执（与共享模式现状一致）。
