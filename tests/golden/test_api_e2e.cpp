@@ -3764,6 +3764,7 @@ TEST_CASE("段模式身份流：运行期角色/会话经 Identity 段跨重启�
         {"Authorization", "Bearer root"}};
     std::string persona_text;
     std::string session_text;
+    std::string idem_command;
 
     api::ServerConfig cfg;
     cfg.port = 0;
@@ -3821,6 +3822,15 @@ TEST_CASE("段模式身份流：运行期角色/会话经 Identity 段跨重启�
             if (got.result_int() == 200) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        const auto message = http_call(
+            *port, http::verb::post, "/v1/sessions/" + session_text + "/messages",
+            bj::serialize(bj::object{{"text", "幂等事实"}}),
+            {{"Authorization", "Bearer root"}, {"Idempotency-Key", "idem-persist-1"}});
+        REQUIRE(message.result_int() == 202);
+        idem_command =
+            bj::value_to<std::string>(bj::parse(message.body()).at("command_id"));
+        // Identity facts are persisted asynchronously by the identity loop.
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
         s.stop();
     }
 
@@ -3846,6 +3856,17 @@ TEST_CASE("段模式身份流：运行期角色/会话经 Identity 段跨重启�
                                     auth);
         REQUIRE(sess.result_int() == 200);
         CHECK(bj::value_to<std::string>(bj::parse(sess.body()).at("canon")) == "身份流庭院");
+
+        // Persistent idempotency: the same key must replay the original command id
+        // instead of enqueueing a second command after restart.
+        const auto replay = http_call(
+            *port, http::verb::post, "/v1/sessions/" + session_text + "/messages",
+            bj::serialize(bj::object{{"text", "幂等事实"}}),
+            {{"Authorization", "Bearer root"}, {"Idempotency-Key", "idem-persist-1"}});
+        REQUIRE(replay.result_int() == 202);
+        const auto replayed_json = bj::parse(replay.body());
+        CHECK(bj::value_to<bool>(replayed_json.at("replayed")));
+        CHECK(bj::value_to<std::string>(replayed_json.at("command_id")) == idem_command);
         s.stop();
     }
 

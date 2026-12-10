@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -32,6 +33,7 @@ enum class MutationOp : std::uint8_t {
     SetRole = 5,
     ForkSession = 6,
     DiscardBranch = 7,
+    RecordIdempotency = 8,
 };
 
 inline void encode_principal(codec::Encoder& e, const domain::Principal& p) {
@@ -152,6 +154,11 @@ inline std::vector<std::byte> encode_mutation(const Mutation& m) {
             } else if constexpr (std::is_same_v<T, DiscardBranchCmd>) {
                 e.u8(static_cast<std::uint8_t>(MutationOp::DiscardBranch));
                 e.ulid(c.branch.bytes());
+            } else if constexpr (std::is_same_v<T, RecordIdempotencyCmd>) {
+                e.u8(static_cast<std::uint8_t>(MutationOp::RecordIdempotency));
+                e.text(c.key);
+                e.ulid(c.command.bytes());
+                e.u64(c.epoch_ms);
             }
         },
         m);
@@ -243,6 +250,12 @@ inline Result<void> apply_mutation(
             (void)domain::SessionId::from_bytes(d.ulid());
             break;
         }
+        case MutationOp::RecordIdempotency: {
+            (void)d.text();
+            (void)d.ulid();
+            (void)d.u64();
+            break;
+        }
         default:
             return unexpected(err("identity:mutation", "unknown mutation op"));
     }
@@ -250,6 +263,27 @@ inline Result<void> apply_mutation(
         return unexpected(err("identity:mutation", "mutation framing mismatch"));
     }
     return {};
+}
+
+// P1-7: decode a persisted legacy-idempotency fact. Returns nullopt for every other
+// mutation, and for a malformed record (the caller keeps replaying domain mutations).
+struct IdempotencyRecord {
+    std::string key;
+    CommandId command;
+    uint64_t epoch_ms = 0;
+};
+
+inline std::optional<IdempotencyRecord> decode_idempotency(
+    const std::span<const std::byte> payload) {
+    codec::Decoder d(payload);
+    const auto op = static_cast<detail::MutationOp>(d.u8());
+    if (!d.ok() || op != detail::MutationOp::RecordIdempotency) return std::nullopt;
+    IdempotencyRecord out;
+    out.key = d.text();
+    out.command = CommandId::from_bytes(d.ulid());
+    out.epoch_ms = d.u64();
+    if (!d.ok() || d.remaining() != 0 || out.key.empty()) return std::nullopt;
+    return out;
 }
 
 }   // namespace oly::identity

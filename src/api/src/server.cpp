@@ -3613,6 +3613,14 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!idem_key.empty()) {
             impl.idem.emplace(idem_key, cid_str);
             impl.idem_order_.push_back(idem_key);
+            // P1-7: persist the accepted key on the node Identity stream. This is
+            // fire-and-forget like every other identity mutation (202 = accepted,
+            // not fsynced); a full shard channel only means the restart protection
+            // may be missing, not that the command was rejected.
+            if (!impl.identity().post(identity::RecordIdempotencyCmd{
+                    idem_key, cid, Server::Impl::wall_ms()})) {
+                OLY_LOG_WARN(api, "idempotency fact not queued key_len={}", idem_key.size());
+            }
         }
         impl.sweep_cmds_();
         return json_res(202, {{"command_id", cid_str}});
@@ -5335,6 +5343,15 @@ Result<void> Server::recover_identity_store() {
         }
         for (const auto& e : *events) {
             if (e.type != "identity.mutation") continue;   // checkpoints are selected by tail
+            if (const auto record = identity::decode_idempotency(e.payload_bin);
+                record.has_value()) {
+                // Replayed legacy keys keep their original command id; the command
+                // result itself may be gone (202-accepted semantics), but a retry
+                // must not enqueue a second command.
+                if (impl_->idem.try_emplace(record->key, record->command.str()).second) {
+                    impl_->idem_order_.push_back(record->key);
+                }
+            }
             if (auto applied = identity::apply_mutation(
                     registry_, e.payload_bin, &identity_canon_locks_);
                 !applied) {
@@ -5344,6 +5361,13 @@ Result<void> Server::recover_identity_store() {
         from += want;
     }
     identity_seq_ = head;
+    // Keep the restart-replayed legacy idempotency table within the same bound as
+    // the live path; oldest keys are dropped first (same as sweep_cmds_).
+    while (impl_->idem.size() > kCmdCap && !impl_->idem_order_.empty()) {
+        const auto oldest = std::move(impl_->idem_order_.front());
+        impl_->idem_order_.pop_front();
+        impl_->idem.erase(oldest);
+    }
     identity_recovered_ = true;
     return {};
 }
@@ -5586,9 +5610,9 @@ Result<uint16_t> Server::start() {
         // P1-7：身份事实已落节点级 Identity 段；持久消息回执/幂等仍只在共享
         // 日志形态可用，这里明示剩余边界。
         OLY_LOG_INFO(api,
-                     "segment/grouped mode: identity mutations are durable via the node "
-                     "Identity segment; durable message receipts and persisted idempotency "
-                     "remain shared-journal only");
+                     "segment/grouped mode: identity mutations and accepted legacy "
+                     "idempotency keys are durable via the node Identity segment; durable "
+                     "message receipts remain shared-journal only");
     }
 
     if (!cfg_.shared_session_journal) {

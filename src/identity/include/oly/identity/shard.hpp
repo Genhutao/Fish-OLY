@@ -61,9 +61,17 @@ struct ForkSessionCmd {
 struct DiscardBranchCmd {
     domain::SessionId branch;
 };
+// P1-7: node-level idempotency fact. It changes no domain state; it is encoded into
+// the Identity stream so a restarted process can replay accepted legacy keys.
+struct RecordIdempotencyCmd {
+    std::string key;
+    CommandId command;
+    uint64_t epoch_ms = 0;
+};
 
 using Mutation = std::variant<AddPrincipalCmd, AddPersonaCmd, PublishCardCmd, CreateSessionCmd,
-                              AddMemberCmd, SetRoleCmd, ForkSessionCmd, DiscardBranchCmd>;
+                              AddMemberCmd, SetRoleCmd, ForkSessionCmd, DiscardBranchCmd,
+                              RecordIdempotencyCmd>;
 
 class Shard {
 public:

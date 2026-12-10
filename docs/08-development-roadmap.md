@@ -16,9 +16,9 @@
 - 全驻留 100k（25k/片）：setup 3.5 s、7,981 ops/s、p50 1.36 ms、
   p99 2.57 ms、698 MB；验证 128 桶 RCU 在高常驻下成立。
 - 冷扫 p50 ~16 ms 是 4 分片每片约 2k 次/秒的激活排队；单请求冷激活 285 µs。
-- 分组会话段（P0-4 方案 A，opt-in）：100k 建场 **0.82–0.94 s**；100k @1k/s
-  + 128 客户端、热集 256：0 错误、8/8、p99 **1.04 ms**、峰值句柄 913、
-  工作集 142 MB（4×1024 常驻）。详见 06 §5.10。
+- 分组会话段（P0-4 方案 A，opt-in）：100k 建场 **0.82–0.96 s**；100k @1k/s
+  + 128 客户端、热集 256：0 错误、8/8、p99 **0.76–1.04 ms**、峰值句柄 913–914、
+  工作集 142–169 MB（4×1024 常驻）。详见 06 §5.10。
 - `RcuKeySet` 已改 128 桶：100k key Release A/B 插入 4.28 s→32 ms、
   摘除 1.04 s→20 ms。
 - 100k 内存估算：注册表 42–47 MB、身份快照 ~26 MB、API 派生 ~74 MB
@@ -59,7 +59,7 @@
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
 | P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | M 系列审计 O-6/O-7 | epoch/fencing 协议；“至多一个写者”；kill -9 接管计时与零丢失断言（或明确不承诺亚秒） |
-| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **身份持久化完成（节点级 Identity 段）；持久幂等仍缺** | 段/分组模式 principal/persona/会话/成员经 Identity 段事件重放；重启 e2e `[identity-persist]`。持久幂等仍仅共享日志；检查点需补会话 ACL |
+| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **完成（身份 + legacy 幂等）** | 段/分组模式 principal/persona/会话/成员与已受理 Idempotency-Key 经 Identity 段重放；`[identity-persist]` 覆盖角色/会话/旧键重放。持久消息回执仍仅共享日志；检查点需补会话 ACL 后才启用 |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
 | P2-6 | M2 开放面：OAuth/IdP、MCP 宿主/签名/沙箱、PG sink/冷段、身份同步 | P2 | M 系列审计 O-1..O-5/O-8 | 先定外部接入与安全边界；每项有产品读面/权限协议；公网前升 P1 |
@@ -117,11 +117,14 @@
 | 4 | 慢拍确定性守卫：并发进入数、假定时器/手动 advance | 插桩驱动 + 变异用例 | P1 |
 | 5 | 段模式资源预算：配置边界表、句柄随常驻预算封顶 | 配置矩阵 + 1k/10k 计数；100k nightly | P1 |
 
-已补（2026-12-10）：配置边界矩阵、RCU 并发擦写压力、`commit_bootstrap`
+已补（2026-12-10/11）：配置边界矩阵、RCU 并发擦写压力、`commit_bootstrap`
 多流一次同步/阶段守卫/重开恢复、32769 会话跨 32768 块边界后第 2 块激活读写、
-每会话回执上限（cap=2：新键 429、旧键同载荷仍 202 replayed）。仍缺：chunk N
-失败注入与重启接管、慢拍确定性守卫、回执回收→激活→重启全链、共享日志 ×
-周期快照重启。
+每会话回执上限（cap=2：新键 429、旧键同载荷仍 202 replayed）、
+`GroupSegmentLog` 门面（拓扑/require_existing/尾截断/生命周期）、
+分组 Host 批量 genesis/在线建流/重启发现、分组 REST 读写与能力 412、
+共享 route-guard、Identity 段身份与 legacy 幂等重启重放。仍缺：chunk N
+失败注入与重启接管、慢拍确定性守卫、回执回收→激活→重启全链、组尾完整坏
+CRC 的 API 级用例（见进行中的 crash e2e）。
 
 次优先：共享日志 × 周期快照重启、身份冷激活后权限可见性、E1 队列溢出/
 ERROR 旁路。未定位风险：历史日志中一次 Catch2 “redirect is already active”
@@ -294,9 +297,10 @@ pause/resume），但保留段模式的非回执消息读面与在线建流。�
 
 **实施状态（2026-12-11）**：节点级 Identity 段已落地（`identity_dir`，默认
 `store_root.parent/identity`）；身份 hook 两模式都注入，非共享模式在 `start()`
-中、CLI 种子之后全量重放事件再发布权限快照，`[identity-persist]` 覆盖
-persona/会话跨重启恢复。持久幂等（`idempotency.recorded`）与含 ACL 的检查点
-仍未做，见下方步骤 4/5。
+中、CLI 种子之后全量重放事件再发布权限快照。`idempotency.recorded` 作为
+Identity mutation 持久化，启动时回填 legacy `idem` 表；`[identity-persist]`
+覆盖 persona/会话/旧键重放。含 ACL 的检查点仍未做（当前全量重放），
+202 的持久点仍是 writer lane 提交而非 fsync 回执。
 
 **方案**：新增一条**节点级 Identity 段**（`identity::FactLog`），复用
 `SegmentStore`/`StreamLog`/writer lane，不碰消息段格式、不做迁移/双写：

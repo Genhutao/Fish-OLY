@@ -195,6 +195,9 @@ Result<void> Shard::apply(const Mutation& m) {
                 if (!dr) return unexpected(dr.error());
                 lineage_.store(std::move(next), std::memory_order_release);
                 return {};
+            } else if constexpr (std::is_same_v<T, RecordIdempotencyCmd>) {
+                // 纯持久事实，不改域状态；hook 负责写 Identity 流。
+                return {};
             }
         },
         m);
