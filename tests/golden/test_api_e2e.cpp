@@ -3754,3 +3754,101 @@ TEST_CASE("分组会话段：REST 读写、能力边界与重启发现",
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("段模式身份流：运行期角色/会话经 Identity 段跨重启恢复",
+          "[golden][api][identity-persist]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-identity-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer root"}};
+    std::string persona_text;
+    std::string session_text;
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.identity_dir = dir / "identity";
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 8;
+
+    const auto add_root = [&](api::Server& s) {
+        domain::Principal p;
+        p.id = p.owner = root;
+        REQUIRE(s.registry().add_principal(p).has_value());
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+    };
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_root(s);
+        (void)s.bootstrap_host();
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+
+        const auto created = http_call(*port, http::verb::post, "/v1/personas",
+                                       R"({"name":"千鹤"})", auth);
+        REQUIRE(created.result_int() == 202);
+        persona_text = bj::value_to<std::string>(bj::parse(created.body()).at("persona_id"));
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto got = http_call(*port, http::verb::get, "/v1/personas/" + persona_text,
+                                       {}, auth);
+            if (got.result_int() == 200) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        const auto session = http_call(
+            *port, http::verb::post, "/v1/sessions",
+            bj::serialize(bj::object{
+                {"canon", "身份流庭院"},
+                {"members", bj::array{
+                    bj::object{{"principal_id", root.str()}, {"role", "owner"}},
+                    bj::object{{"principal_id", persona_text}, {"role", "member"}}}}}),
+            auth);
+        REQUIRE(session.result_int() == 202);
+        session_text = bj::value_to<std::string>(bj::parse(session.body()).at("session_id"));
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto got = http_call(*port, http::verb::get, "/v1/sessions/" + session_text,
+                                       {}, auth);
+            if (got.result_int() == 200) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        s.stop();
+    }
+
+    REQUIRE(std::filesystem::exists(cfg.identity_dir));
+    REQUIRE_FALSE(std::filesystem::exists(cfg.identity_dir / "session.wal"));
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_root(s);   // CLI 种子；其余身份事实由 Identity 段重放
+        (void)s.bootstrap_host();
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+
+        const auto persona = http_call(*port, http::verb::get, "/v1/personas/" + persona_text,
+                                       {}, auth);
+        REQUIRE(persona.result_int() == 200);
+        CHECK(bj::value_to<std::string>(bj::parse(persona.body()).at("name")) == "千鹤");
+
+        s.allow(SessionId::from_string(session_text).value(), root);
+        const auto sess = http_call(*port, http::verb::get, "/v1/sessions/" + session_text, {},
+                                    auth);
+        REQUIRE(sess.result_int() == 200);
+        CHECK(bj::value_to<std::string>(bj::parse(sess.body()).at("canon")) == "身份流庭院");
+        s.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

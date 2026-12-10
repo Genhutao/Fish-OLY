@@ -59,7 +59,7 @@
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
 | P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | M 系列审计 O-6/O-7 | epoch/fencing 协议；“至多一个写者”；kill -9 接管计时与零丢失断言（或明确不承诺亚秒） |
-| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **方案 B 定稿（节点级 Identity segment）；未实施**（对外前升 P0） | 一条节点级 Identity 流承载 principal/persona/会话登记/幂等；先全量重放，checkpoint 需补会话 ACL；重启 e2e 覆盖身份/角色/幂等 |
+| P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **身份持久化完成（节点级 Identity 段）；持久幂等仍缺** | 段/分组模式 principal/persona/会话/成员经 Identity 段事件重放；重启 e2e `[identity-persist]`。持久幂等仍仅共享日志；检查点需补会话 ACL |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
 | P2-6 | M2 开放面：OAuth/IdP、MCP 宿主/签名/沙箱、PG sink/冷段、身份同步 | P2 | M 系列审计 O-1..O-5/O-8 | 先定外部接入与安全边界；每项有产品读面/权限协议；公网前升 P1 |
@@ -202,7 +202,7 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 | 存储 | 每会话 `SegmentStore` + `FILE*` | 单文件 `session.wal` + 组帧 | 共享模式句柄不随会话数增长 |
 | 建场 | 并行 `schedule_create_session`，逐会话 fsync（100k≈123s） | 批量 genesis，100k≈0.7s | P0-4 待把段模式批量化 |
 | 持久回执 | 可选（默认关） | 强制开启 | 共享模式要求 `X-OLY-Durable-Receipt` |
-| 身份持久化 | **无**（运行期建会话/角色重启不恢复） | Identity 流 mutation + 检查点 | P1-7：默认模式正确性缺口 |
+| 身份持久化 | 节点级 Identity 段：事件重放（P1-7 已落地） | Identity 流 mutation + 检查点 | 段/分组均持久；持久幂等仍只共享模式 |
 | 在线 `POST /v1/sessions` | 以路由实际实现为准 | 支持 | 共享模式经身份 mutation + writer 车道 |
 | 跨分片迁移 `/migrate` | 支持 | 拒绝（412） | 共享模式无 WriterPin/恢复协议 |
 | 跨节点 handoff | 支持（RPC 切片） | 拒绝（路由 412；create 拒绝配置） | 同上 |
@@ -292,11 +292,11 @@ pause/resume），但保留段模式的非回执消息读面与在线建流。�
 
 ## 9 · P1-7 方案 B：节点级 Identity segment（定稿 2026-12-10）
 
-**现状证据**：段模式 `on_identity_applied` 未注入（`server.cpp` 身份写 hook 只在
-共享日志形态装配），principal/persona/会话/成员变更只改内存；启动只靠 CLI 种子 +
-world.txt，运行期会话段仍在磁盘但注册表不认识。共享 Identity journal 的检查点
-v2 不含会话 ACL，且重放早于会话发现/种子，被检查点覆盖或作用于未知会话的
-AddMember/SetRole 会丢。因此不能把共享实现直接当答案。
+**实施状态（2026-12-11）**：节点级 Identity 段已落地（`identity_dir`，默认
+`store_root.parent/identity`）；身份 hook 两模式都注入，非共享模式在 `start()`
+中、CLI 种子之后全量重放事件再发布权限快照，`[identity-persist]` 覆盖
+persona/会话跨重启恢复。持久幂等（`idempotency.recorded`）与含 ACL 的检查点
+仍未做，见下方步骤 4/5。
 
 **方案**：新增一条**节点级 Identity 段**（`identity::FactLog`），复用
 `SegmentStore`/`StreamLog`/writer lane，不碰消息段格式、不做迁移/双写：

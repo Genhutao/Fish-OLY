@@ -177,6 +177,10 @@ int main(const int argc, char** argv) {
     cfg.port = port;
     cfg.store_root = root_dir / "seg";
     cfg.snapshot_root = root_dir / "snap";
+    if (const char* identity = std::getenv("OLY_IDENTITY_DIR");
+        identity != nullptr && *identity != '\0') {
+        cfg.identity_dir = identity;
+    }
     if (const char* durable = std::getenv("OLY_DURABLE_MESSAGE_RECEIPTS")) {
         cfg.durable_message_receipts = std::string_view{durable} == "1";
     }

@@ -4932,14 +4932,24 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     }
     s->writer_lane_ = std::make_unique<exec::WriterPool>(wopt);
 
+    // P1-7: non-shared modes persist identity as one node-level segment stream.
+    // It is opened before the identity shard hook so every accepted mutation has a
+    // durable target; replay is deferred to start() so CLI seeds exist first.
+    if (!cfg.shared_session_journal) {
+        const auto dir = cfg.identity_dir.empty()
+                             ? cfg.store_root.parent_path() / "identity"
+                             : cfg.identity_dir;
+        auto store = logdb::SegmentStore::open(dir, identity_stream_ref(), 0);
+        if (!store) return unexpected(store.error());
+        s->identity_store_ = std::make_shared<logdb::SegmentStore>(std::move(store.value()));
+    }
+
     // D0：分片直接持有 Server 的权威注册表——"两份表"从结构上消失。
     // 成员声明序：registry_ 在 identity_ 之前，析构逆序保证引用有效。
     identity::Shard::Deps id_deps{s->identity_pool_->at(0), 4096, &s->registry_};
-    if (cfg.shared_session_journal) {
-        id_deps.on_identity_applied = [s = s.get()](const identity::Mutation& m) {
-            return s->persist_identity_event(identity::encode_mutation(m));
-        };
-    }
+    id_deps.on_identity_applied = [s = s.get()](const identity::Mutation& m) {
+        return s->persist_identity_event(identity::encode_mutation(m));
+    };
     auto shard = identity::Shard::create(std::move(id_deps));
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
@@ -5034,41 +5044,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         s->identity_store_ = std::move(*identity);
         // 恢复 = 最近一次全量检查点 + 其后的逐条 mutation 事件。
         // 事件是持久真相，检查点只做压缩；顺序创建不再每步写一份全表。
-        auto checkpoint = s->identity_store_->read_tail(
-            std::numeric_limits<uint64_t>::max(), 1, "identity.snapshot");
-        if (!checkpoint) return unexpected(checkpoint.error());
-        uint64_t from = 0;
-        if (!checkpoint->events.empty()) {
-            const auto& base = checkpoint->events.back();
-            if (auto restored = detail::restore_identity_state(
-                    s->registry_, base.payload_bin, &s->identity_canon_locks_);
-                !restored) {
-                return unexpected(restored.error());
-            }
-            from = base.seq + 1;
+        if (auto recovered = s->recover_identity_store(); !recovered) {
+            return unexpected(recovered.error());
         }
-        const auto head = s->identity_store_->head_seq();
-        constexpr std::size_t kIdentityReplayBatch = 1024;
-        while (from < head) {
-            const auto want = static_cast<std::size_t>(
-                std::min<uint64_t>(kIdentityReplayBatch, head - from));
-            auto events = s->identity_store_->read_range(from, want);
-            if (!events || events->size() != want) {
-                return unexpected(err("identity:replay",
-                                      "identity stream is not contiguous at seq " +
-                                          std::to_string(from)));
-            }
-            for (const auto& e : *events) {
-                if (e.type != "identity.mutation") continue;   // 检查点由 tail 选取
-                if (auto applied = identity::apply_mutation(
-                        s->registry_, e.payload_bin, &s->identity_canon_locks_);
-                    !applied) {
-                    return unexpected(applied.error());
-                }
-            }
-            from += want;
-        }
-        s->identity_seq_ = head;
     } else if (cfg.grouped_session_segments) {
         // P0-4 S3: one verified, exclusive journal per shard. Opening happens before
         // Host assembly, so no owner loop can observe a partially recovered domain.
@@ -5320,8 +5298,58 @@ void Server::reserve_acl(const std::size_t n) {
     impl_->acl.reserve(n);
 }
 
+Result<void> Server::recover_identity_store() {
+    if (!identity_store_) {
+        return unexpected(err("identity:store", "identity stream is not assembled"));
+    }
+    if (identity_recovered_) return {};
+    // Establish the durable-prefix proof before exposing cursors for writes. For the
+    // shared journal this reuses the domain's open-time proof; for a segment stream it
+    // re-scans the exclusive prefix.
+    if (auto synced = identity_store_->sync_recovered_prefix(); !synced) {
+        return unexpected(synced.error());
+    }
+    auto checkpoint = identity_store_->read_tail(std::numeric_limits<uint64_t>::max(), 1,
+                                                 "identity.snapshot");
+    if (!checkpoint) return unexpected(checkpoint.error());
+    uint64_t from = 0;
+    if (!checkpoint->events.empty()) {
+        const auto& base = checkpoint->events.back();
+        if (auto restored = detail::restore_identity_state(
+                registry_, base.payload_bin, &identity_canon_locks_);
+            !restored) {
+            return unexpected(restored.error());
+        }
+        from = base.seq + 1;
+    }
+    const auto head = identity_store_->head_seq();
+    constexpr std::size_t kIdentityReplayBatch = 1024;
+    while (from < head) {
+        const auto want = static_cast<std::size_t>(
+            std::min<uint64_t>(kIdentityReplayBatch, head - from));
+        auto events = identity_store_->read_range(from, want);
+        if (!events || events->size() != want) {
+            return unexpected(err("identity:replay",
+                                  "identity stream is not contiguous at seq " +
+                                      std::to_string(from)));
+        }
+        for (const auto& e : *events) {
+            if (e.type != "identity.mutation") continue;   // checkpoints are selected by tail
+            if (auto applied = identity::apply_mutation(
+                    registry_, e.payload_bin, &identity_canon_locks_);
+                !applied) {
+                return unexpected(applied.error());
+            }
+        }
+        from += want;
+    }
+    identity_seq_ = head;
+    identity_recovered_ = true;
+    return {};
+}
+
 bool Server::persist_identity_event(std::vector<std::byte> payload) {
-    if (!shared_session_journal_ || !identity_store_ || !writer_lane_) return false;
+    if (!identity_store_ || !writer_lane_) return false;
     if (payload.empty() || payload.size() > (4u << 20)) {
         OLY_LOG_ERROR(api, "identity mutation too large bytes={}", payload.size());
         identity_checkpoint_due_ = true;
@@ -5357,7 +5385,9 @@ bool Server::persist_identity_event(std::vector<std::byte> payload) {
     ++identity_seq_;
     constexpr std::size_t kCheckpointEvery = 4096;
     ++identity_mutations_since_checkpoint_;
-    if (identity_checkpoint_due_ || identity_mutations_since_checkpoint_ >= kCheckpointEvery) {
+    if (shared_session_journal_ &&
+        (identity_checkpoint_due_ ||
+         identity_mutations_since_checkpoint_ >= kCheckpointEvery)) {
         if (persist_identity_snapshot()) {
             identity_mutations_since_checkpoint_ = 0;
             identity_checkpoint_due_ = false;
@@ -5369,7 +5399,10 @@ bool Server::persist_identity_event(std::vector<std::byte> payload) {
 }
 
 bool Server::persist_identity_snapshot() {
-    if (!shared_session_journal_ || !identity_store_ || !writer_lane_) return false;
+    if (!identity_store_ || !writer_lane_) return false;
+    // P1-7 phase 1: the segment-backed identity stream uses full event replay.
+    // Checkpoints are only safe once they carry complete session ACL state.
+    if (!shared_session_journal_) return true;
     auto payload = detail::encode_identity_state(registry_);
     // Keep one checkpoint within a bounded fraction of the journal group limit.
     if (payload.size() > (4u << 20)) {
@@ -5550,12 +5583,20 @@ Result<void> Server::run_handoff(const domain::SessionId id, const domain::Princ
 Result<uint16_t> Server::start() {
     if (impl_->port.has_value()) return impl_->port.value();
     if (!cfg_.shared_session_journal) {
-        // P1-7：段/分组模式的运行期身份变更只改内存注册表，重启不恢复。
-        // 不在这里改语义；至少让默认部署在日志中看到这条边界。
-        OLY_LOG_WARN(api,
-                     "segment/grouped mode: runtime identity changes are not durable across "
-                     "restart; shared session journal is required for durable identity "
-                     "(docs/08 P1-7)");
+        // P1-7：身份事实已落节点级 Identity 段；持久消息回执/幂等仍只在共享
+        // 日志形态可用，这里明示剩余边界。
+        OLY_LOG_INFO(api,
+                     "segment/grouped mode: identity mutations are durable via the node "
+                     "Identity segment; durable message receipts and persisted idempotency "
+                     "remain shared-journal only");
+    }
+
+    if (!cfg_.shared_session_journal) {
+        // P1-7：段/分组模式的身份事件在 CLI 种子之后重放，再发布权限快照。
+        if (auto recovered = recover_identity_store(); !recovered) {
+            return unexpected(recovered.error());
+        }
+        identity_->publish_now();
     }
 
     // 公网暴露 fail-fast：非 loopback 必须显式 plaintext_allowed（TLS 由 sidecar

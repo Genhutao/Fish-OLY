@@ -95,6 +95,9 @@ struct ServerConfig {
     std::uint32_t billing_headroom_bps = 1000;
     std::filesystem::path store_root = "data/seg";
     std::filesystem::path snapshot_root = "data/snap";
+    // P1-7: node-level Identity segment stream. Empty = store_root.parent/identity.
+    // Shared-journal mode keeps identity in the shared WAL instead.
+    std::filesystem::path identity_dir;
     // Local, opt-in message receipts and verified-prefix history/stream reads.
     bool durable_message_receipts = false;
     // Local strict session storage at store_root/session.wal (no segment fallback).
@@ -432,8 +435,10 @@ private:
     ServerConfig cfg_;
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
     std::vector<std::shared_ptr<logdb::GroupSegmentLog>> group_session_journals_;
-    std::shared_ptr<logdb::StreamLog> identity_store_;   // shared WAL Identity stream
+    std::shared_ptr<logdb::StreamLog> identity_store_;   // shared WAL or node Identity segment
     uint64_t identity_seq_ = 0;                          // identity-loop owned after start
+    bool identity_recovered_ = false;
+    Result<void> recover_identity_store();
     std::vector<std::pair<domain::SessionId, bool>> identity_canon_locks_;
     // 逐条 mutation 事件 + 周期全量检查点：事件保证单条 O(1) 持久化，
     // 检查点只做压缩，避免顺序建场 O(N²)。计数只在身份 loop 上推进。
