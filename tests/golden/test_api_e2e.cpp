@@ -4149,7 +4149,7 @@ TEST_CASE("分组会话段：完整组 CRC 损坏必须 fail-closed",
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().code == "logdb:corrupt");
     CHECK(refused.error().message.find("CRC") != std::string::npos);
-    CHECK(std::filesystem::exists(wal));
+    REQUIRE(std::filesystem::exists(wal));
     CHECK(std::filesystem::file_size(wal) == damaged_size);
 
     std::error_code ec;
@@ -4228,8 +4228,8 @@ TEST_CASE("分组会话段：journal 拓扑与会话循环数不符拒绝启动"
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().code == "api:session-topology");
     CHECK(refused.error().message.find("session_loops") != std::string::npos);
-    CHECK(std::filesystem::exists(wal));
-    CHECK(std::filesystem::exists(manifest));
+    REQUIRE(std::filesystem::exists(wal));
+    REQUIRE(std::filesystem::exists(manifest));
     CHECK(std::filesystem::file_size(wal) == wal_bytes);
     CHECK(std::filesystem::file_size(manifest) == manifest_bytes);
     CHECK_FALSE(std::filesystem::exists(sessions_root / "shard-1"));
