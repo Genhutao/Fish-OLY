@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <string>
@@ -3869,6 +3871,368 @@ TEST_CASE("段模式身份流：运行期角色/会话经 Identity 段跨重启�
         CHECK(bj::value_to<std::string>(replayed_json.at("command_id")) == idem_command);
         s.stop();
     }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("分组会话段：活动段残尾截断后重启保留已确认消息",
+          "[golden][api][grouped][crash]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-grouped-crash-tail-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid1 = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF4").value();
+    const auto sid2 = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF3").value();
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.grouped_session_segments = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;   // 单分片：两个会话都落在 shard-0 的活动段
+    cfg.api_io_threads = 1;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 4;
+
+    const auto add_principals = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root);
+        ensure(peer);
+    };
+    const auto post_message = [&](const uint16_t port, const SessionId sid,
+                                  const std::string& text, const std::string& key) {
+        const auto res = http_call(
+            port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+            bj::serialize(bj::object{{"text", text}}),
+            {{"Authorization", "Bearer root"}, {"Idempotency-Key", key}});
+        REQUIRE(res.result_int() == 202);
+    };
+    const auto wait_messages = [&](const uint16_t port, const SessionId sid,
+                                   const std::size_t expected) {
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto res = http_call(port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+            if (res.result_int() == 200 &&
+                bj::parse(res.body()).at("messages").as_array().size() >= expected) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        FAIL("history did not reach " << expected << " messages");
+    };
+
+    const auto wal = cfg.store_root / "sessions" / "shard-0" / "session.wal";
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        domain::Session first;
+        first.id = sid1;
+        first.owner = root;
+        first.canon = "残尾庭院一";
+        first.members.push_back({root, domain::SessionRole::Owner, 0});
+        first.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(first).has_value());
+        domain::Session second = first;
+        second.id = sid2;
+        second.canon = "残尾庭院二";
+        REQUIRE(s.registry().create_session(second).has_value());
+        s.allow(sid1, root);
+        s.allow(sid2, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        const std::array ids{sid1, sid2};
+        REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        post_message(*port, sid1, "torn-tail-kept", "crash-tail-1");
+        wait_messages(*port, sid1, 1);
+        s.stop();
+    }
+
+    REQUIRE(std::filesystem::is_regular_file(wal));
+    const auto before_append = std::filesystem::file_size(wal);
+    REQUIRE(before_append > 16u);
+    constexpr std::size_t kTornBytes = 7;
+    {
+        // 只追加 7 个非零字节，远小于一个最小完整组的帧长。这段尾部从未被
+        // commit 确认，也没有任何事件经投影对外可见；重开时把它当成撕裂尾
+        // 整体丢弃是安全的，而任何已确认消息都位于完整组内，不会随之丢失。
+        const std::array<char, kTornBytes> torn{'\x01', '\x02', '\x03', '\x04',
+                                                '\x05', '\x06', '\x07'};
+        std::ofstream out(wal, std::ios::binary | std::ios::app);
+        REQUIRE(out.good());
+        out.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+        out.close();
+        CHECK(out.good());
+    }
+    CHECK(std::filesystem::file_size(wal) == before_append + kTornBytes);
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        s.auth().register_token("root", root);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        const auto history = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + sid1.str() + "/messages", {},
+                                       auth);
+        REQUIRE(history.result_int() == 200);
+        const auto parsed = bj::parse(history.body());
+        const auto& rows = parsed.at("messages").as_array();
+        REQUIRE(rows.size() == 1);
+        CHECK(bj::value_to<std::string>(rows[0].at("text")) == "torn-tail-kept");
+        // open 阶段只回到追加前的组边界：残尾被截掉，已确认前缀一字节不动。
+        CHECK(std::filesystem::file_size(wal) == before_append);
+        post_message(*port, sid1, "after-tail-repair", "crash-tail-2");
+        wait_messages(*port, sid1, 2);
+        s.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("分组会话段：完整组 CRC 损坏必须 fail-closed",
+          "[golden][api][grouped][crash]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-grouped-crash-crc-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid1 = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF4").value();
+    const auto sid2 = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF3").value();
+    const auto auth = std::vector<std::pair<std::string, std::string>>{
+        {"Authorization", "Bearer root"}};
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.grouped_session_segments = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 1;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 4;
+
+    const auto add_principals = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root);
+        ensure(peer);
+    };
+    const auto post_message = [&](const uint16_t port, const SessionId sid,
+                                  const std::string& text, const std::string& key) {
+        const auto res = http_call(
+            port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+            bj::serialize(bj::object{{"text", text}}),
+            {{"Authorization", "Bearer root"}, {"Idempotency-Key", key}});
+        REQUIRE(res.result_int() == 202);
+    };
+    const auto wait_messages = [&](const uint16_t port, const SessionId sid,
+                                   const std::size_t expected) {
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto res = http_call(port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {}, auth);
+            if (res.result_int() == 200 &&
+                bj::parse(res.body()).at("messages").as_array().size() >= expected) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        FAIL("history did not reach " << expected << " messages");
+    };
+
+    const auto wal = cfg.store_root / "sessions" / "shard-0" / "session.wal";
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        domain::Session first;
+        first.id = sid1;
+        first.owner = root;
+        first.canon = "完整帧庭院一";
+        first.members.push_back({root, domain::SessionRole::Owner, 0});
+        first.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(first).has_value());
+        domain::Session second = first;
+        second.id = sid2;
+        second.canon = "完整帧庭院二";
+        REQUIRE(s.registry().create_session(second).has_value());
+        s.allow(sid1, root);
+        s.allow(sid2, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        const std::array ids{sid1, sid2};
+        REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        post_message(*port, sid1, "confirmed-before-corruption", "crash-crc-1");
+        wait_messages(*port, sid1, 1);
+        s.stop();
+    }
+
+    REQUIRE(std::filesystem::is_regular_file(wal));
+    const auto clean_size = std::filesystem::file_size(wal);
+    REQUIRE(clean_size > 16u);
+
+    // 组布局：u32 size、u64 ordinal、u32 batch count、各批记录、u32 CRC。
+    // 正文从文件头 16 字节之后开始；逐组按 size 前缀走到最后一个完整组。
+    constexpr std::size_t kFileHeaderBytes = 16;
+    constexpr std::size_t kU32 = 4;
+    std::vector<char> raw(static_cast<std::size_t>(clean_size));
+    {
+        std::ifstream in(wal, std::ios::binary);
+        REQUIRE(in.good());
+        in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+        REQUIRE(in.gcount() == static_cast<std::streamsize>(raw.size()));
+    }
+    const auto group_bytes_at = [&raw](const std::size_t at) {
+        return static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at])) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at + 1])) << 8) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at + 2])) << 16) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at + 3])) << 24);
+    };
+    std::size_t offset = kFileHeaderBytes;
+    std::size_t last_group = kFileHeaderBytes;
+    bool framed = false;
+    while (offset + kU32 <= raw.size()) {
+        const auto bytes = static_cast<std::size_t>(group_bytes_at(offset));
+        if (bytes < kFileHeaderBytes + 2 * kU32 || bytes > raw.size() - offset) break;
+        last_group = offset;
+        framed = true;
+        offset += bytes;
+    }
+    REQUIRE(framed);
+    REQUIRE(offset == raw.size());   // 干净停机的日志必须恰好按组帧结束
+    // 翻最后一个完整组 G+20 的字节：G+0..3 是 size 前缀（不动），G+16 起是
+    // 首条记录，G+20 已进入 envelope 正文。文件长度保持不变，只有覆盖整组的
+    // CRC 失配。完整帧不能像残尾一样丢弃：它可能已被确认并对外可见，静默回滚
+    // 等于丢已确认数据，因此必须 fail-closed。
+    const auto flip_at = last_group + kFileHeaderBytes + kU32;
+    REQUIRE(flip_at < raw.size());
+    {
+        std::fstream file(wal, std::ios::binary | std::ios::in | std::ios::out);
+        REQUIRE(file.good());
+        const auto pos = static_cast<std::streamoff>(flip_at);
+        file.seekg(pos);
+        char byte = 0;
+        file.get(byte);
+        REQUIRE(file.good());
+        file.seekp(pos);
+        file.put(static_cast<char>(static_cast<unsigned char>(byte) ^ 0xFFU));
+        REQUIRE(file.good());
+    }
+    const auto damaged_size = std::filesystem::file_size(wal);
+    CHECK(damaged_size == clean_size);
+
+    const auto refused = api::Server::create(cfg);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == "logdb:corrupt");
+    CHECK(refused.error().message.find("CRC") != std::string::npos);
+    CHECK(std::filesystem::exists(wal));
+    CHECK(std::filesystem::file_size(wal) == damaged_size);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("分组会话段：journal 拓扑与会话循环数不符拒绝启动",
+          "[golden][api][grouped][crash]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-grouped-crash-topology-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid1 = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF4").value();
+    const auto sid2 = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF3").value();
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.grouped_session_segments = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 1;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 4;
+
+    const auto add_principals = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root);
+        ensure(peer);
+    };
+
+    const auto sessions_root = cfg.store_root / "sessions";
+    const auto wal = sessions_root / "shard-0" / "session.wal";
+    const auto manifest = sessions_root / "shard-0" / "session.wal.manifest";
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        domain::Session first;
+        first.id = sid1;
+        first.owner = root;
+        first.canon = "拓扑庭院一";
+        first.members.push_back({root, domain::SessionRole::Owner, 0});
+        first.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(first).has_value());
+        domain::Session second = first;
+        second.id = sid2;
+        second.canon = "拓扑庭院二";
+        REQUIRE(s.registry().create_session(second).has_value());
+        const std::array ids{sid1, sid2};
+        REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+        s.stop();
+    }
+
+    REQUIRE(std::filesystem::is_regular_file(wal));
+    REQUIRE(std::filesystem::is_regular_file(manifest));
+    const auto wal_bytes = std::filesystem::file_size(wal);
+    const auto manifest_bytes = std::filesystem::file_size(manifest);
+
+    // shard 目录集是持久化的分区布局事实。用 2 个会话循环打开只有 shard-0 的
+    // 存储，会把按 key % loops 路由的会话指向错误分片；这里必须在打开任何
+    // journal 之前拒绝，而不是“顺手”新建 shard-1 或改写原日志。
+    auto widened = cfg;
+    widened.session_loops = 2;
+    const auto refused = api::Server::create(widened);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == "api:session-topology");
+    CHECK(refused.error().message.find("session_loops") != std::string::npos);
+    CHECK(std::filesystem::exists(wal));
+    CHECK(std::filesystem::exists(manifest));
+    CHECK(std::filesystem::file_size(wal) == wal_bytes);
+    CHECK(std::filesystem::file_size(manifest) == manifest_bytes);
+    CHECK_FALSE(std::filesystem::exists(sessions_root / "shard-1"));
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

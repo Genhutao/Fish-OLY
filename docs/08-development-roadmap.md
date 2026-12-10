@@ -48,7 +48,7 @@
 | P0-1 | 注册表/ACL 建项预留 + 批量 allow | P0 | **完成** | registry 1094→126 ms（create 84 + ACL 42）；setup 0.84 s |
 | P0-2 | 启动 ACL 播种不再构造临时全量快照 | P0 | **完成** | 省 `identity_snapshot(0)` 65 ms/约 26 MB 峰值；授权集合不变 |
 | P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 528/528、326,786 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,981 ops/s、p99 2.57 ms、698 MB |
-| P0-4 | 段模式批量 genesis | P0 | **完成（S1–S3）：100k 建场 0.82–0.94 s** | 每分片一个 `SharedJournal` + `GroupSegmentLog`；REST 读写/在线建流/重启发现 e2e；100k @1k/s p99 1.04 ms、0 错误、913 句柄/142 MB。S4 崩溃矩阵与周边能力拒绝随 P1-7/P1-8 收口 |
+| P0-4 | 段模式批量 genesis | P0 | **完成（S1–S4）：100k 建场 0.82–0.96 s** | 每分片 `SharedJournal` + `GroupSegmentLog`；REST 读写/在线建流/重启发现；崩溃矩阵覆盖活动段残尾截断、完整坏 CRC fail-closed、拓扑不符拒绝。100k @1k/s p99 0.76–1.04 ms、0 错误、913–914 句柄/142–169 MB |
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
@@ -73,7 +73,7 @@
 | S1 ✅ | P0-1/P0-2 整合、P0-3 Release 验证、P0-4 设计定稿 | 完成 | 全量 528/528；100k setup 0.84 s；全驻留 p99 3.1 ms；段模式方案已定 |
 | S2 ✅ | P0-4 S1 尾恢复、S2 `GroupSegmentLog` + Host/SessionRuntime 接线；P1-8 共享 route guard | 完成 | group Host e2e（批量/在线建流/重启）通过；全量 540/540 |
 | S3 ✅ | P0-4 S3 Server 装配/拓扑/100k；P1-8 严格读面 lineage 待做 | 完成（P0-4） | group 模式可经 REST 读写、100k setup 0.82–0.94 s；模式能力矩阵可查 |
-| S4 | P0-4 S4 崩溃矩阵/周边能力收口；P1-7 节点级 Identity segment；P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界；无静默降级 |
+| S4 | P0-4 S4 崩溃矩阵完成；P1-7 完成（身份+legacy 幂等）；P1-6 写权栅栏/接管验收；P2-1 身份压缩；P2-6/P2-7/P2-8 开放面 | 按评估 | 正确性协议先于功能；公网项先过安全边界；无静默降级 |
 
 ## 4 · 子 agent 分工（当前）
 
@@ -122,9 +122,9 @@
 每会话回执上限（cap=2：新键 429、旧键同载荷仍 202 replayed）、
 `GroupSegmentLog` 门面（拓扑/require_existing/尾截断/生命周期）、
 分组 Host 批量 genesis/在线建流/重启发现、分组 REST 读写与能力 412、
-共享 route-guard、Identity 段身份与 legacy 幂等重启重放。仍缺：chunk N
-失败注入与重启接管、慢拍确定性守卫、回执回收→激活→重启全链、组尾完整坏
-CRC 的 API 级用例（见进行中的 crash e2e）。
+共享 route-guard、Identity 段身份与 legacy 幂等重启重放、分组段残尾截断/
+完整坏 CRC fail-closed/拓扑不符拒绝。仍缺：chunk N 失败注入与重启接管、
+慢拍确定性守卫、回执回收→激活→重启全链。
 
 次优先：共享日志 × 周期快照重启、身份冷激活后权限可见性、E1 队列溢出/
 ERROR 旁路。未定位风险：历史日志中一次 Catch2 “redirect is already active”
