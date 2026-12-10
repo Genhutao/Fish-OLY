@@ -53,7 +53,7 @@
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **准入上限与每会话上限完成；驱逐待决策** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）显式 429，不驱逐旧键；保留窗口/落盘索引需明确幂等边界 |
-| P1-5 | 审计发现的测试缺口 | P1 | **审计完成，待补** | 优先 5 项见 §6.3；每条有确定性/注入用例或明确不测理由 |
+| P1-5 | 审计发现的测试缺口 | P1 | **回执生命周期完成；chunk N 注入/慢拍守卫待补** | 回执回收→激活→重启、旧键重放/异载荷 409 已 e2e；剩 chunk N 失败注入、慢拍确定性守卫；flaky 用例待定位 |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；安全清理开始** | billing 死赋值、process/clock/contract 旧注释已清；模块删除/降级需门禁登记 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
@@ -123,8 +123,8 @@
 `GroupSegmentLog` 门面（拓扑/require_existing/尾截断/生命周期）、
 分组 Host 批量 genesis/在线建流/重启发现、分组 REST 读写与能力 412、
 共享 route-guard、Identity 段身份与 legacy 幂等重启重放、分组段残尾截断/
-完整坏 CRC fail-closed/拓扑不符拒绝。仍缺：chunk N 失败注入与重启接管、
-慢拍确定性守卫、回执回收→激活→重启全链。
+完整坏 CRC fail-closed/拓扑不符拒绝、回执回收→激活→重启旧键重放。仍缺：
+chunk N 失败注入与重启接管、慢拍确定性守卫。
 
 次优先：共享日志 × 周期快照重启、身份冷激活后权限可见性、E1 队列溢出/
 ERROR 旁路。未定位风险：历史日志中一次 Catch2 “redirect is already active”

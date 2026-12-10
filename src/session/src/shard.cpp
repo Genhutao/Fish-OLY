@@ -618,7 +618,7 @@ void Shard::on_beat(const uint64_t now_ms) {
     }
 
     // 常驻预算收口：每拍最多回收一批，避免把收口成本堆在单拍。
-    // 只在段模式生效（共享/回执形态 max_resident_ = 0）。
+    // 所有形态共用同一预算；段/共享/分组只在回收时释放的句柄类型不同。
     if (max_resident_ != 0 && sessions_.size() > max_resident_) {
         constexpr std::size_t kEvictionsPerBeat = 8;
         for (std::size_t i = 0; i < kEvictionsPerBeat && sessions_.size() > max_resident_; ++i) {

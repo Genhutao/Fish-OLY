@@ -4095,10 +4095,12 @@ TEST_CASE("分组会话段：完整组 CRC 损坏必须 fail-closed",
     const auto clean_size = std::filesystem::file_size(wal);
     REQUIRE(clean_size > 16u);
 
-    // 组布局：u32 size、u64 ordinal、u32 batch count、各批记录、u32 CRC。
-    // 正文从文件头 16 字节之后开始；逐组按 size 前缀走到最后一个完整组。
+    // 组布局：u32 size、u64 ordinal、u32 batch count、批内 u32 记录数、
+    // 重复的 u32 记录长度 + envelope，最后 u32 CRC。正文从文件头 16 字节之后
+    // 开始；逐组按 size 前缀走到最后一个完整组。
     constexpr std::size_t kFileHeaderBytes = 16;
     constexpr std::size_t kU32 = 4;
+    constexpr std::size_t kGroupHeaderBytes = 2 * kU32 + 8;   // size + ordinal + batches
     std::vector<char> raw(static_cast<std::size_t>(clean_size));
     {
         std::ifstream in(wal, std::ios::binary);
@@ -4117,18 +4119,19 @@ TEST_CASE("分组会话段：完整组 CRC 损坏必须 fail-closed",
     bool framed = false;
     while (offset + kU32 <= raw.size()) {
         const auto bytes = static_cast<std::size_t>(group_bytes_at(offset));
-        if (bytes < kFileHeaderBytes + 2 * kU32 || bytes > raw.size() - offset) break;
+        if (bytes < kGroupHeaderBytes + 2 * kU32 || bytes > raw.size() - offset) break;
         last_group = offset;
         framed = true;
         offset += bytes;
     }
     REQUIRE(framed);
     REQUIRE(offset == raw.size());   // 干净停机的日志必须恰好按组帧结束
-    // 翻最后一个完整组 G+20 的字节：G+0..3 是 size 前缀（不动），G+16 起是
-    // 首条记录，G+20 已进入 envelope 正文。文件长度保持不变，只有覆盖整组的
-    // CRC 失配。完整帧不能像残尾一样丢弃：它可能已被确认并对外可见，静默回滚
-    // 等于丢已确认数据，因此必须 fail-closed。
-    const auto flip_at = last_group + kFileHeaderBytes + kU32;
+    // 翻最后一个完整组 G+20 的字节：G+0..3 是 size 前缀（不动），G+4..15 是
+    // 序号/批数，G+16 是批内记录数，G+20 是首条记录的长度前缀。文件长度保持
+    // 不变，只有覆盖整组的 CRC 失配——recover_group 先校验 CRC，所以在解析
+    // 记录前就失败。完整帧不能像残尾一样丢弃：它可能已被确认并对外可见，
+    // 静默回滚等于丢已确认数据，因此必须 fail-closed。
+    const auto flip_at = last_group + kGroupHeaderBytes + kU32;
     REQUIRE(flip_at < raw.size());
     {
         std::fstream file(wal, std::ios::binary | std::ios::in | std::ios::out);
@@ -4233,6 +4236,148 @@ TEST_CASE("分组会话段：journal 拓扑与会话循环数不符拒绝启动"
     CHECK(std::filesystem::file_size(wal) == wal_bytes);
     CHECK(std::filesystem::file_size(manifest) == manifest_bytes);
     CHECK_FALSE(std::filesystem::exists(sessions_root / "shard-1"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("共享日志：回执键跨回收激活与重启仍可重放",
+          "[golden][api][shared][receipt-lifecycle]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-receipt-lifecycle-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid_a = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF2").value();
+    const auto sid_b = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF3").value();
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 1;          // batch assembly leaves B activatable
+    cfg.max_receipts_per_session = 2;
+
+    const auto add_principals = [&](api::Server& s) {
+        const auto ensure = [&](const domain::PrincipalId who) {
+            if (s.registry().principal(who) != nullptr) return;
+            domain::Principal p;
+            p.id = p.owner = who;
+            REQUIRE(s.registry().add_principal(p).has_value());
+        };
+        ensure(root);
+        ensure(peer);
+    };
+    const auto make_session = [&](api::Server& s, const SessionId sid, const std::string& canon) {
+        if (s.registry().session(sid) != nullptr) return;
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = canon;
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+    };
+    const auto post = [&](const uint16_t port, const SessionId sid, const std::string& key,
+                          const std::string& text) {
+        return http_call(port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                         bj::serialize(bj::object{{"text", text}}),
+                         {{"Authorization", "Bearer root"},
+                          {"X-OLY-Durable-Receipt", "1"},
+                          {"Idempotency-Key", key}});
+    };
+    const auto post_until_202 = [&](const uint16_t port, const SessionId sid,
+                                    const std::string& key, const std::string& text) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto res = post(port, sid, key, text);
+            if (res.result_int() == 202) return res;
+            REQUIRE(res.result_int() == 503);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        FAIL("durable post did not become accepted");
+    };
+    const auto wait_messages = [&](const uint16_t port, const SessionId sid,
+                                   const std::size_t expected) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto res = http_call(port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {},
+                                       {{"Authorization", "Bearer root"}});
+            if (res.result_int() == 200 &&
+                bj::parse(res.body()).at("messages").as_array().size() >= expected) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        FAIL("history did not reach expected size");
+    };
+
+    std::string first_command;
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        make_session(s, sid_a, "回执生命周期 A");
+        make_session(s, sid_b, "回执生命周期 B");
+        s.allow(sid_a, root);
+        s.allow(sid_b, root);
+        s.identity_shard().publish_now();
+        s.auth().register_token("root", root);
+        const std::array ids{sid_a, sid_b};
+        REQUIRE(s.bootstrap_host().open_sessions_batch(ids, 0).has_value());
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+
+        const auto first = post_until_202(*port, sid_a, "life-1", "one");
+        first_command = bj::value_to<std::string>(bj::parse(first.body()).at("command_id"));
+        REQUIRE(post_until_202(*port, sid_a, "life-2", "two").result_int() == 202);
+        wait_messages(*port, sid_a, 2);
+        // 两个键已占满每会话上限；新键在回执命中检查之后被拒绝。
+        CHECK(post(*port, sid_a, "life-3", "three").result_int() == 429);
+
+        // B 由批量装配预算标记为可激活；激活它会同步回收 A。
+        REQUIRE(post_until_202(*port, sid_b, "life-b", "b-one").result_int() == 202);
+        auto& host = s.bootstrap_host();
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            if (host.resident(sid_b) && !host.resident(sid_a)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(host.resident(sid_b));
+        CHECK_FALSE(host.resident(sid_a));
+
+        // A 已被回收，旧键必须先命中回执而不是容量/404；首次可能 503 激活。
+        const auto replayed = post_until_202(*port, sid_a, "life-1", "one");
+        const auto replayed_json = bj::parse(replayed.body());
+        CHECK(bj::value_to<bool>(replayed_json.at("replayed")));
+        CHECK(bj::value_to<std::string>(replayed_json.at("command_id")) == first_command);
+        s.stop();
+    }
+
+    {
+        auto server = api::Server::create(cfg);
+        REQUIRE(server.has_value());
+        auto& s = **server;
+        add_principals(s);
+        s.auth().register_token("root", root);
+        const auto port = s.start();
+        REQUIRE(port.has_value());
+
+        const auto replayed = post_until_202(*port, sid_a, "life-1", "one");
+        const auto replayed_json = bj::parse(replayed.body());
+        CHECK(bj::value_to<bool>(replayed_json.at("replayed")));
+        CHECK(bj::value_to<std::string>(replayed_json.at("command_id")) == first_command);
+        wait_messages(*port, sid_a, 2);
+
+        const auto conflict = post(*port, sid_a, "life-1", "different");
+        CHECK(conflict.result_int() == 409);
+        s.stop();
+    }
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
