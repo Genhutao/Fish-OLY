@@ -3,7 +3,6 @@ project(oly-engine VERSION 0.1.0 LANGUAGES CXX)
 
 option(OLY_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(OLY_BUILD_TESTS "Build tests (requires Catch2 3)" ON)
-option(OLY_ASAN "Instrument engine code with AddressSanitizer (diagnostic builds)" OFF)
 
 # ── 公共编译纪律（01 §8）───────────────────────────────────────────────
 add_library(oly_warnings INTERFACE)
@@ -17,15 +16,6 @@ else()
     target_compile_options(oly_warnings INTERFACE -Wall -Wextra -Wpedantic)
     if(OLY_WARNINGS_AS_ERRORS)
         target_compile_options(oly_warnings INTERFACE -Werror)
-    endif()
-endif()
-if(OLY_ASAN)
-    if(MSVC)
-        target_compile_options(oly_warnings INTERFACE /fsanitize=address)
-        target_link_options(oly_warnings INTERFACE /fsanitize=address)
-    else()
-        target_compile_options(oly_warnings INTERFACE -fsanitize=address -fno-omit-frame-pointer)
-        target_link_options(oly_warnings INTERFACE -fsanitize=address)
     endif()
 endif()
 

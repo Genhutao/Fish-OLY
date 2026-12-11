@@ -159,9 +159,17 @@ target_link_libraries(oly_tests PRIVATE
     Catch2::Catch2WithMain)
 # support/ 下的共用头（memory_eval.hpp 等）：评测与回归闸共用一份实现。
 target_include_directories(oly_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME oly.all COMMAND oly_tests)
+# 分片运行：每个 shard 是独立进程，既并行又隔离跨用例的全局/堆状态。
+# Catch2 的 --shard-count/--shard-index 覆盖全部用例且不重叠。
+set(OLY_TEST_SHARDS 16)
+set(OLY_TEST_NAMES)
+foreach(_shard RANGE 0 15)
+    add_test(NAME oly.shard.${_shard}
+             COMMAND oly_tests --shard-count ${OLY_TEST_SHARDS} --shard-index ${_shard} -r compact)
+    list(APPEND OLY_TEST_NAMES oly.shard.${_shard})
+endforeach()
 # 静态门禁从 cwd 定位源码；显式固定到源码根，支持仓库外构建目录。
-set_tests_properties(oly.all PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(${OLY_TEST_NAMES} PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
 # tool 闸口/缓存（tool 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::tool)
@@ -174,7 +182,7 @@ if(TARGET Oly::cell_pg)
     target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
     if(WIN32 AND PostgreSQL_ROOT)
-        set_tests_properties(oly.all PROPERTIES
+        set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PostgreSQL_ROOT}/bin")
     endif()
 endif()
