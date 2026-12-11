@@ -60,12 +60,13 @@ ctest --preset win-debug
 
 Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && ctest --preset linux-debug`。
 
-Boost 是主构建硬依赖；仅缺 Catch2 时会禁用测试。验收前用 `ctest --preset win-debug -N` 确认测试已注册。预设见 `CMakePresets.json`；默认警告即错误。
+Boost 是主构建硬依赖；启用测试（默认）时缺少 Catch2 3 会在配置阶段失败，只有显式 `-DOLY_BUILD_TESTS=OFF` 才允许无测试构建。验收前用 `ctest --preset win-release -N` 确认测试已注册。预设见 `CMakePresets.json`；默认警告即错误。PostgreSQL/libpq 是可选依赖：找到时编译 `src/cell_pg` 集成测试，设置 `OLY_PG_DSN` 后才实际连接数据库，否则用例显式 SKIP。
 
 ## 当前状态
 
 - 现行版本已支持同进程会话迁移和跨节点交接；后者不是带写权栅栏的生产 HA。身份多片仍暂缓。开放与生态范围见 [03-decisions.md §22](docs/03-decisions.md)。
-- 后续开发按 [架构契约](docs/07-vnext-architecture.md) 和 [N0–N5 路线](docs/08-development-roadmap.md) 收敛为稳定分区、单一生产提交协议、可驱逐执行缓存与持久任务。PostgreSQL 是首个生产候选，HA 和最终选型待验证；当前代码与目标不作等同承诺。
-- 本轮仅修订文档，尚未修复回执 claim 终生上限、身份提交边界、全史恢复及拓扑耦合等问题，见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
-- 全量测试由 CTest 注册为 `oly.all`，包括单测、黄金回放和门禁反向验证；最新用例及断言数以本次运行输出为准。
+- 后续开发按 [架构契约](docs/07-vnext-architecture.md) 和 [N0–N5 路线](docs/08-development-roadmap.md) 收敛为稳定分区、单一生产提交协议、可驱逐执行缓存与持久任务。**N0 已完成并验证**：完整强类型身份（快照 v5）、Cell 事务契约与 schema、命令身份，以及真实 PostgreSQL CellStore 适配器。N1 服务纵向切片进行中。
+- PostgreSQL 适配器通过 8 个真实事务集成用例（admit/commit/lookup/history/authority、配额、ACL 撤权、版本/epoch 拒绝、COMMIT 断连 `UnknownCommit`）。它只声明本机 `local_flush`，不构成生产 HA；连接池、COMMIT deadline 与 HA 证据仍待验证。
+- 已修复：完整身份比较、统一写入背压与 fail-stop、配置原子发布、可回滚启动、Windows 端口占用检测、回执窗口部分边界。仍待修复：回执 claim 终生上限、全史恢复与拓扑耦合等，见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
+- 全量回归由 CTest 运行 16 个独立分片（单测、黄金回放、门禁和 PG 集成）；分片默认串行。最新用例及断言数以本次运行输出为准。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。
