@@ -1130,8 +1130,12 @@ std::optional<Completion> Gateway::pump_remote(const uint64_t now_ms) {
                      settled->waited_ms);
     }
 
-    // 结算（同内置：多退少补）
-    const double actual = static_cast<double>(c.tokens_in) + c.tokens_out;
+    // 结算：BYOM 的 token 由客户端**自报**（remote.hpp 明确"仅作统计不作计费依据"），
+    // 客户端可谎报 0 让 settle 退还全部预留 → 免费调用。因此成功时按服务器侧预留
+    // estimate 计费（不退款），失败/超时按 0 全额退还。自报值仍进 c 与成本统计，
+    // 与"仅作统计"一致；这里只切断它对配额/订阅闸的影响。内置 provider 的结算在
+    // settle(Entry&) 走另一条路，用可信 token 多退少补，不受本改动影响。
+    const double actual = c.ok ? meta.estimate : 0.0;
     if (ledger_ != nullptr && meta.estimate > 0.0) {
         ledger_->settle(now_ms, meta.on_behalf_of.key(), meta.world_ref.key(), meta.estimate,
                         actual);

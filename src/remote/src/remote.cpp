@@ -146,8 +146,9 @@ Broker::Deliver Broker::deliver(const uint64_t ref, const std::string_view clien
                           ref, meta->client_id, client_id);
         return Deliver::WrongClient;
     }
-    // ③ 体积上限：回包由对方控制，服务器不能因此分配无界内存
-    if (r.text.size() > kMaxReplyBytes) {
+    // ③ 体积上限：text 与 error 都来自对方，合计受限（不能只防 text 不防 error）
+    if (r.text.size() > kMaxReplyBytes ||
+        r.error.size() > kMaxReplyBytes - r.text.size()) {
         ++c_.reply_too_large;
         return Deliver::TooLarge;
     }

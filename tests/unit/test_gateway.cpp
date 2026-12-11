@@ -1,6 +1,7 @@
 // 网关基础通路（07）：优先级车道、P0 背压、P2/P3 削减、deadline 回收、确定性 FakeProvider
 #include <oly/gateway/domain.hpp>
 #include <oly/gateway/gateway.hpp>
+#include <oly/remote/remote.hpp>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -212,6 +213,60 @@ TEST_CASE("网关：配额硬墙——P0 硬失败 / P2 拒绝走降级，预留
     (void)gw.pump(4000);
     REQUIRE(gw.counters().expired == 1);
     REQUIRE(gw.submit(rd, 4000) != 0);   // 已释放 → 可再次预留
+}
+
+TEST_CASE("BYOM 计费：客户端自报 0 token 不得退还预留（自报仅作统计）", "[gateway][quota][byom]") {
+    using namespace oly::remote;
+    const auto who = oly::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    const auto sid = oly::SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FDY").value();
+
+    Registry reg;
+    auto box = std::make_shared<Outbox>();
+    reg.bind("cli", box, Caps{});
+    Broker broker(reg);
+
+    quota::Ledger ledger(quota::Limits{
+        .burst = {1e9, 1e9},
+        .volume = {.cap = 40.0, .window_ms = 1000},
+        .world = {.cap = 1e9, .window_ms = 1000}});
+    FakeProvider prov;
+    Gateway gw(prov, {}, &ledger);
+    gw.attach_remote(&broker);
+
+    CompletionRequest r = make_req(Priority::P0_Interactive, "一段有点长的提示词");
+    r.max_tokens = 16;                 // est = 粗估 12 + 16 = 28
+    r.route = RouteKind::Remote;
+    r.byom_session = sid;
+    r.byom_client_id = "cli";
+    r.byom_model_id = "byom-model";
+    r.on_behalf_of = who;
+    r.deadline_ms = 5000;
+    const auto ref = gw.submit(r, 0);
+    REQUIRE(ref != 0);
+
+    const auto key = who.key();
+    const double after_reserve = ledger.levels(0, key, 0).volume_available;
+    CHECK(after_reserve < 40.0);       // 预留已扣（≈ 12）
+
+    // 客户端回包：成功，但自报 0 token（谎报用量）
+    Reply reply;
+    reply.ok = true;
+    reply.text = "由客户端模型生成";
+    reply.tokens_in = 0;
+    reply.tokens_out = 0;
+    REQUIRE(broker.deliver(ref, "cli", std::move(reply)) == Broker::Deliver::Accepted);
+
+    auto done = gw.pump(100);
+    REQUIRE(done.has_value());
+    CHECK(done->ok);
+    CHECK(done->tokens_in == 0);       // 自报值仍进统计面（仅作统计）
+    // 成功按服务器侧预留计费：自报 0 不得让 settle 退还全部预留。
+    CHECK(ledger.levels(100, key, 0).volume_available == after_reserve);
+
+    // 反证口径：第二次同主体提交仍受同一窗口约束（余量没有凭空恢复）
+    CompletionRequest r2 = r;
+    r2.byom_client_id = "cli";
+    REQUIRE(gw.submit(r2, 100) == 0);  // 28 > 剩余 ≈ 12 → 硬失败
 }
 
 TEST_CASE("网关：熔断器——滑窗失败率开断，冷却后半开探测恢复", "[gateway][breaker]") {

@@ -101,7 +101,8 @@ struct Reply {
     friend bool operator==(const Reply&, const Reply&) = default;
 };
 
-// 回包文本上限（字节）：客户端可以撒谎，服务器不能因此分配无界内存。
+// 回包中不可信文本（text + error 合计）上限（字节）：客户端可以撒谎，
+// 服务器不能因此分配无界内存。error 与 text 一样来自对方，必须同口径限额。
 inline constexpr std::size_t kMaxReplyBytes = 256 * 1024;
 
 // ── 待下发队列（单生产者 = 网关 loop，单消费者 = 该客户端的连接协程）────────

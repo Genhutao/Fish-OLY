@@ -219,6 +219,13 @@ TEST_CASE("BYOM 回包上限：客户端可撒谎，服务器不因此分配无�
     huge.text.assign(kMaxReplyBytes + 1, 'x');
     CHECK(broker.deliver(5, "cli", std::move(huge)) == Broker::Deliver::TooLarge);
     CHECK(broker.counters().reply_too_large == 1);
+
+    // error 与 text 同为不可信文本：单靠 text 限额会留下无界 error 的攻击面
+    Reply huge_error;
+    huge_error.ok = false;
+    huge_error.error.assign(kMaxReplyBytes + 1, 'e');
+    CHECK(broker.deliver(5, "cli", std::move(huge_error)) == Broker::Deliver::TooLarge);
+    CHECK(broker.counters().reply_too_large == 2);
     CHECK_FALSE(broker.poll(10).has_value());   // 未被采纳，仍等合法回包
 
     CHECK(broker.deliver(5, "cli", ok_reply("正常长度")) == Broker::Deliver::Accepted);
