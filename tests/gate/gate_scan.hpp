@@ -82,6 +82,14 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/api/include/oly/api/auth.hpp", "std::scoped_lock", "token 表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/api/src/server.cpp", "std::mutex", "B9 acl/fan 快照锁 → M2-3 RCU"},
         {"src/api/src/server.cpp", "std::scoped_lock", "B9 acl/fan 快照锁 → M2-3 RCU"},
+        {"src/api/include/oly/api/server.hpp", "std::mutex",
+         "配置修订发布/服务生命周期写侧串行化（读侧原子快照无锁）"},
+        // N1 PostgreSQL 事务适配器（候选后端，尚未接入默认装配）：连接对象不跨线程共享，
+        // mutex 只保护单连接/PQResult 所有权；_commit( 是 SQL 辅助函数名，不是 Windows
+        // CRT 的落盘调用。接入生产路径前仍需通过事务/故障验收。
+        {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接与结果所有权"},
+        {"src/cell_pg/src/postgres_store.cpp", "std::lock_guard", "libpq 连接短临界区"},
+        {"src/cell_pg/src/postgres_store.cpp", "_commit(", "SQL transaction helper name, not CRT _commit"},
         {"src/exec/include/oly/exec/session_router.hpp", "std::mutex", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/exec/src/session_router.cpp", "std::scoped_lock", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         // Wave 1 计算池：固定 M 线程（预算表 compute_pool_size），有界队列 + 内联回退。

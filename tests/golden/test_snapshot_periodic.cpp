@@ -383,20 +383,16 @@ TEST_CASE("R2：周期快照只投递已确认、已收口的投影", "[golden][
         writer.wait_idle();
         REQUIRE(writer.written() == 1);
 
-        // 模拟 write_batch 后收口失败；后续成功批会推进两个游标，但不能消除污染。
+        // 模拟 write_batch 后收口失败。失败前缀不能跳过：受理 fail-stop，
+        // 后续批次不会再提交；污染标记一直保留到离线恢复。
         queue_message("收口失败", "01ARZ3NDEKTSV4RRFFQ69G5G32");
         lane.write();
         lane.finish(false);
-        REQUIRE(rt->drain_async(0).has_value());
+        REQUIRE_FALSE(rt->drain_async(0).has_value());   // 写失败必须显式上报
+        REQUIRE(rt->checkpoint_tainted());
         assert_skipped(60, 1, "session:snapshot-tainted");
-        queue_message("后续收口成功", "01ARZ3NDEKTSV4RRFFQ69G5G33");
-        lane.write();
-        REQUIRE(store.sync().has_value());
-        lane.finish(true);
-        REQUIRE(rt->drain_async(0).has_value());
-        REQUIRE(rt->committed_seq() == 4);
-        REQUIRE(store.durable_seq() == 4);
-        REQUIRE(rt->session().head_seq == 5);
+        REQUIRE(rt->enqueue(say("后续批次", "01ARZ3NDEKTSV4RRFFQ69G5G33")) ==
+                session::SessionRuntime::Enqueue::WriterFailed);
         assert_skipped(70, 1, "session:snapshot-tainted");
         REQUIRE(seqs_in(side) == std::vector<uint64_t>{2});
     }

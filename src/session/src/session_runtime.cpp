@@ -593,9 +593,11 @@ std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     if (migrated_ || receipt_write_error_ || shared_owner_closed()) return 0;
     run_ready_completions();
     if (receipt_write_error_) return 0;
-    // Do not start another fact-producing turn while a previous batch is unsettled.
-    // Reinsert the consumed wheel slot without advancing clocks or calling the driver.
-    if (in_flight_ != nullptr || receipt_writer_backpressured_ || !pending_facts_.empty()) {
+    // A rejected/in-flight writer batch must not start another fact-producing turn.
+    // pending_facts_ is the CURRENT command's batch (e.g. director.step emits its own
+    // fact before stepping): it is submitted by drain after this call, so it is not a
+    // reason to refuse. Backpressure is represented by in_flight_ and the lane flag.
+    if (in_flight_ != nullptr || receipt_writer_backpressured_) {
         if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
         return 0;
     }

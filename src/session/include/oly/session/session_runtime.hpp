@@ -454,6 +454,8 @@ public:
 
     // 周期投递去重水位；入队成功不等于快照已写盘。
     bool has_new_snapshot_anchor() const noexcept { return committed_seq_ > snapshot_enqueued_seq_; }
+    // 写入失败后检查点保持污染，必须离线恢复；仅供诊断/测试观察。
+    bool checkpoint_tainted() const noexcept { return checkpoint_tainted_; }
     void note_snapshot_enqueued(const uint64_t seq) noexcept { snapshot_enqueued_seq_ = seq; }
     const std::filesystem::path& snapshot_dir() const noexcept { return snap_dir_; }
 

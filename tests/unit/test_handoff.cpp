@@ -63,8 +63,14 @@ TEST_CASE("跨节点交接：状态往返逐字一致 + 指纹核对", "[session
 TEST_CASE("跨节点交接：v1/v2 保留同前缀的完整身份", "[session][handoff][identity]") {
     handoff::State h;
     h.plan.state = sample();
-    const auto a = pid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
-    const auto b = pid("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    auto same_prefix = [](const std::uint8_t tail) {
+        Ulid::Bytes bytes{};
+        for (std::size_t i = 0; i < 8; ++i) bytes[i] = std::byte{0x2A};
+        bytes[15] = static_cast<std::byte>(tail);
+        return domain::PrincipalId::from_bytes(bytes);
+    };
+    const auto a = same_prefix(0xFA);
+    const auto b = same_prefix(0xFB);
     REQUIRE(a != b);
     REQUIRE(std::equal(a.bytes().begin(), a.bytes().begin() + 8, b.bytes().begin()));
     auto& command = h.plan.state.queued_interactive.front();

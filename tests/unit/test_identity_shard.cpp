@@ -186,8 +186,14 @@ TEST_CASE("身份 mutation 编解码：逐条事件可独立恢复", "[identity]
 }
 
 TEST_CASE("身份检查点 v1/v2：完整身份和同前缀会话锁独立恢复", "[identity][snapshot]") {
-    const auto a = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
-    const auto b = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    auto same_prefix = [](const std::uint8_t tail) {
+        Ulid::Bytes bytes{};
+        for (std::size_t i = 0; i < 8; ++i) bytes[i] = std::byte{0x2A};
+        bytes[15] = static_cast<std::byte>(tail);
+        return domain::PrincipalId::from_bytes(bytes);
+    };
+    const auto a = same_prefix(0xFA);
+    const auto b = same_prefix(0xFB);
     REQUIRE(a != b);
     REQUIRE(std::equal(a.bytes().begin(), a.bytes().begin() + 8, b.bytes().begin()));
     domain::Principal pa, pb;

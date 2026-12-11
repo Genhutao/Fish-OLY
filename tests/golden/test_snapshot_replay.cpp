@@ -468,8 +468,14 @@ TEST_CASE("快照 v5：同前缀完整身份的 presence 与 scoring 独立往�
           "[golden][snapshot][identity]") {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("oly-snap-full-id-" + UlidFactory{}.next().str());
-    const auto alice = pid_of(kAlice);
-    const auto bob = pid_of(kBob);
+    auto same_prefix = [](const std::uint8_t tail) {
+        Ulid::Bytes bytes{};
+        for (std::size_t i = 0; i < 8; ++i) bytes[i] = std::byte{0x2A};
+        bytes[15] = static_cast<std::byte>(tail);
+        return domain::PrincipalId::from_bytes(bytes);
+    };
+    const auto alice = same_prefix(0xFA);
+    const auto bob = same_prefix(0xFB);
     REQUIRE(alice != bob);
     REQUIRE(std::equal(alice.bytes().begin(), alice.bytes().begin() + 8, bob.bytes().begin()));
     session::SnapshotData snap;
