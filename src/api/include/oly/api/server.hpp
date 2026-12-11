@@ -116,12 +116,21 @@ struct ServerConfig {
     std::uint32_t shared_journal_retain_segments = 2;
     bool receipt_ready_dispatch = true;   // 仅持久回执模式；beat 用于同条件对照
     bool receipt_timing = false;          // 同步边界诊断，不写入回执或日志事实
-    // 持久回执全局索引上限（committed + pending）。达到后新的 durable POST 显式
-    // 429 receipt_capacity；不驱逐仍可重试的旧键，不改变已确认回执。仅作内存安全阀。
+    // 持久回执窗口（P1-4）：受理超过 receipt_ttl_ms 的回执被回收进墓碑，之后同一
+    // Idempotency-Key 的重放得到 409 idempotent-expired —— 窗口内幂等照旧，窗口外
+    // 明确拒绝，绝不静默重放成第二次执行。窗口越长越安全、内存越久；0 = 不回收。
+    std::uint64_t receipt_ttl_ms = 3'600'000;
+    // 持久回执全局索引上限（committed + pending）。TTL 未到期就撞上限（突发）时
+    // 新的 durable POST 仍显式 429 receipt_capacity —— 拒绝可重试的请求，
+    // 好过把仍可确认的回执逐出成"永久失败"。
     std::size_t max_receipt_entries = 4'000'000;
     // 每会话回执上限 [1,4096]。默认 4096；调低用于运维/测试，不能高于恢复侧
-    // 的跟踪上限（session::kDurableReceiptsPerSession）。
+    // 的跟踪上限（session::kDurableReceiptsPerSession）。达到后回收该会话最老的
+    // 回执（进墓碑），而不是静默停止记录（那样重放会重复执行）。
     std::size_t max_receipts_per_session = 4096;
+    // 墓碑表上限：每个被回收回执占一条，只存 CommandId。超出后最老的墓碑被挤出，
+    // 其重放退回"按新命令执行"（与没有墓碑时同义）。0 = 不保留墓碑（重放即新命令）。
+    std::size_t max_tombstones = 262'144;
     std::size_t session_loops = 2;
     // 每分片常驻 runtime 上限（必须为正值）。超出后按 LRU 回收空闲 runtime；
     // 回收只释放运行态与段句柄，会话仍由注册表/日志保有，下一次命令按需恢复。
@@ -222,6 +231,21 @@ struct ServerConfig {
     // Server 只借用它做两件事：准入早退（读水位，不写）+ `GET /v1/quota` 读面。
     // 真正的强制执行在网关（预留-结算），那是配额册的**唯一写侧**（单写者）。
     quota::Ledger* quota_ledger = nullptr;
+};
+
+// 持久回执窗口的运行读数（GET /v1/receipts/status）。运维要看的是"窗口还剩多少、
+// 有多少键已被回收、有多少重放因过期被拒"，而不是只有一条 429/409 的事后日志。
+struct ReceiptStats {
+    std::size_t committed = 0;              // 当前可重放的回执数
+    std::size_t pending = 0;                // 已受理未提交
+    std::size_t tombstones = 0;             // 可识别为"已过期"的键数
+    std::uint64_t evicted = 0;              // 累计回收（TTL/会话窗口）
+    std::uint64_t tombstones_dropped = 0;   // 墓碑被挤出（此后不可识别）
+    std::uint64_t expired_hits = 0;         // 过期重放被拒次数
+    std::uint64_t ttl_ms = 0;
+    std::size_t max_entries = 0;
+    std::size_t max_per_session = 0;
+    std::size_t max_tombstones = 0;
 };
 
 class Server {
@@ -380,6 +404,10 @@ public:
     bool replica_writes_blocked() const noexcept;
     std::string_view replica_write_block_reason() const noexcept;
     std::uint64_t replica_lease_remaining_ms() const noexcept;
+
+    // ── 持久回执窗口（P1-4）──────────────────────────────────────────────
+    // 读面：当前窗口规模、回收计数、过期拒绝次数。只读 cmd 锁内的整数快照。
+    ReceiptStats receipt_stats() const;
     bool replica_receive_enabled() const noexcept { return replica_receiver_ != nullptr; }
     uint16_t replica_port() const noexcept { return replica_port_; }
     std::size_t run_replica_once();                  // 一轮（与复制线同一 pass 路径）

@@ -53,7 +53,7 @@
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **完成（含成员块共享）** | presence 100k 峰值 211→164 MB、setup 860→700 ms；`MemberBlock`（shared_ptr<const vector<Member>>）让未变会话跨快照共享同一不可变块、变更会话 COW 分离，去每次发布的 O(会话×成员) 深拷贝（约 6MB/100k）。生产唯一发布调用点 = `identity::Shard::publish()` 单写者，缓存无 data race；`[domain][identity]`/`[d0]` 覆盖共享地址、COW 分离、旧快照不回写、权限裁决一致 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
-| P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **准入上限与每会话上限完成；驱逐待决策** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）显式 429，不驱逐旧键；保留窗口/落盘索引需明确幂等边界 |
+| P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **完成（TTL 窗口 + 墓碑识别）** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）仍是突发背压；新增 `receipt_ttl_ms`（默认 1h）：命中/未命中都按窗口判过期，过期即回收进墓碑并返回 `409 idempotent-expired`，绝不静默重放成第二次执行；会话窗口满改为回收该会话最老回执（不再静默停止记录）。`GET /v1/receipts/status` 暴露规模/驱逐/过期命中；`[receipt-window]`/`[receipt-ttl]` + 既有 `[receipt-cap]`/`[durable-receipts]` 覆盖 |
 | P1-5 | 审计发现的测试缺口 | P1 | **回执/批量/回放缺口完成；慢拍守卫已按同步化重做** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息（复制按 seq 幂等，排除重复/游标错配）。慢拍守卫改为**纯同步单拍函数**（`exec::beat_once` + `BeatStats`），协程只负责等待与调用；`[exec][beat]` 4 例 30 断言直接同步驱动，不再引入 io_context::poll/假时钟（上一批两版均死等，已回退并归档） |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；本批清理不可信回包边界** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
@@ -95,7 +95,10 @@
 - Release 构建/压测与子 agent 计时互斥：主线不在其运行期间占用 `win-release`。
 - P0-4 若需要“离线跨 store 组提交”而无法保持各流确认语义，则不做；
   改为文档化“100k 走共享日志、段模式保持 6,144 句柄上限”。
-- P1-4 涉及幂等语义，未明确保留窗口前不实现驱逐，避免旧键静默重放。
+- P1-4 涉及幂等语义：窗口一旦过期就必须**显式拒绝**（`409 idempotent-expired`），
+  不能靠"表里没有就当新命令"——那是静默重复执行。墓碑是唯一能在不扫历史的前提下
+  区分"过期键"与"全新键"的证据；墓碑被挤出后该键退回新命令语义，这是有界资源下的
+  已知边界，不是静默降级（`tombstones_dropped` 在读面可见）。
 - 身份事件流压缩需要写者/读者保留边界协议；在此之前依赖滚段/归档。
 
 ## 6 · 审计附录（待填）
@@ -392,3 +395,47 @@ Identity mutation 持久化，启动时回填 legacy `idem` 表；`[identity-per
 build 100k 仍只有 1 个 Identity `FILE*`。失败注入：writer lane 满、append 失败、
 残段尾、4 MiB/事件上限。**残余**：fork 谱系不随重放恢复（显式 412 或后续补）；
 202 的持久确认点是 writer lane 提交，不是 fsync 完成回执（与共享模式现状一致）。
+
+## 11 · P1-4 持久回执窗口（已实施，2026-12-12）
+
+**问题**：回执表原本"只增不减"，撞 `max_receipt_entries` 后所有新请求 429——
+内存安全了，服务却停摆；而直接驱逐又会让旧键重放变成**第二次执行**（静默数据错误）。
+
+**判据**：窗口内同一 `Idempotency-Key` 返回原 `command_id`（202 replayed）；窗口外
+一律 `409 idempotent-expired`。窗口 = `receipt_ttl_ms`，从受理时刻起算。
+
+**为什么要墓碑**：cid 是 `(sid, actor, action, key)` 的确定性摘要，驱逐后表里没有它，
+"过期键"与"全新键"不可区分。墓碑只存 CommandId（16 B），是"曾存在"的唯一证据。
+不做全历史扫描，是因为未命中是**正常首次请求**的路径，不能变成 O(N)。
+
+| 情形 | 行为 |
+|---|---|
+| 窗口内命中，载荷一致 | 202 + 原 `command_id` + `replayed:true` |
+| 窗口内命中，载荷不同 | 409 `idempotency_conflict`（既有语义） |
+| 窗口外命中 | 回收该条 + 409 `idempotent-expired` |
+| 未命中且墓碑命中 | 409 `idempotent-expired` |
+| 未命中且墓碑未命中 | 正常受理 |
+| 会话窗口满 | 回收该会话最老回执（不再静默停止记录） |
+| TTL 内突发撞全局上限 | 429 `receipt_capacity`（可重试，优于把可确认回执逐出） |
+| 墓碑被挤出（超 `max_tombstones`） | 该键退回"新命令"语义；`tombstones_dropped` 可见 |
+
+**配置（两侧同源，env 覆盖）**
+
+| 键 | 默认 | 环境变量 |
+|---|---|---|
+| `receipt_ttl_ms` | 3 600 000（1 h） | `OLY_RECEIPT_TTL_MS`（0 = 不回收） |
+| `max_receipt_entries` | 4 000 000 | `OLY_MAX_RECEIPT_ENTRIES` |
+| `max_receipts_per_session` | 4096 | `OLY_MAX_RECEIPTS_PER_SESSION` |
+| `max_tombstones` | 262 144 | `OLY_MAX_TOMBSTONES`（0 = 不留墓碑） |
+
+**运维读面**：`GET /v1/receipts/status`（平台 Owner）返回 committed / pending /
+tombstones / evicted / tombstones_dropped / expired_hits 与四个上限；
+`GET /v1/config` 的 `receipts` 段回显生效配置。
+
+**测试**：`[receipt-window]`（会话窗口回收→重放 409、窗口内仍 replayed、读面计数）、
+`[receipt-ttl]`（窗口内 replayed → 过期 409，且历史读面不受影响）、
+既有 `[receipt-cap]`（TTL 内突发仍 429）与 `[durable-receipts]` 保持绿。
+
+**已知边界**：窗口不落盘——重启后回执由事件流重建、`received_at_ms` 重置为重建时刻，
+窗口因此**重新计时**（保守方向：更晚才过期）；墓碑不落盘，重启后不保留"过期识别"，
+退回新命令语义。要跨重启保证 409 需持久墓碑索引（未做，等窗口语义稳定后再评估）。

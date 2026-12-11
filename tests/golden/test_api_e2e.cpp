@@ -3275,6 +3275,201 @@ TEST_CASE("共享日志：持久回执全局索引上限显式拒绝", "[golden]
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST_CASE("持久回执窗口：会话窗口满即回收最老，重放得到 409 而不是再执行一次",
+          "[golden][api][shared][receipt-window]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-receipt-window-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF2").value();
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 8;
+    cfg.max_receipts_per_session = 2;   // 第三条提交时回收第一条
+    cfg.receipt_ttl_ms = 60'000;        // 本用例只验会话窗口，不靠时间
+
+    auto server = api::Server::create(cfg);
+    REQUIRE(server.has_value());
+    auto& s = **server;
+    domain::Principal r;
+    r.id = r.owner = root;
+    REQUIRE(s.registry().add_principal(r).has_value());
+    domain::Principal p;
+    p.id = p.owner = peer;
+    REQUIRE(s.registry().add_principal(p).has_value());
+    {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "回执窗口庭院";
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        s.allow(sid, root);
+    }
+    s.identity_shard().publish_now();
+    s.auth().register_token("root", root);
+    REQUIRE(s.bootstrap_host().open_sessions_batch(std::array{sid}, 0).has_value());
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const auto post = [&](const std::string& key) {
+        return http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                         R"({"text":"window"})",
+                         {{"Authorization", "Bearer root"},
+                          {"X-OLY-Durable-Receipt", "1"},
+                          {"Idempotency-Key", key}});
+    };
+    const auto wait_committed = [&](const std::string& command) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                          {{"Authorization", "Bearer root"}});
+            if (lookup.result_int() == 200 &&
+                bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    const auto command_of = [](const auto& res) {
+        return bj::value_to<std::string>(bj::parse(res.body()).at("command_id"));
+    };
+
+    const auto r1 = post("win-1");
+    REQUIRE(r1.result_int() == 202);
+    REQUIRE(wait_committed(command_of(r1)));
+    const auto r2 = post("win-2");
+    REQUIRE(r2.result_int() == 202);
+    REQUIRE(wait_committed(command_of(r2)));
+    // 第三条：会话窗口满，第一条被回收（而不是停止记录）。
+    const auto r3 = post("win-3");
+    REQUIRE(r3.result_int() == 202);
+    REQUIRE(wait_committed(command_of(r3)));
+
+    const auto expired = post("win-1");
+    CHECK(expired.result_int() == 409);
+    CHECK(bj::value_to<std::string>(bj::parse(expired.body()).at("error").at("code")) ==
+          "idempotent-expired");
+    // 窗口内的键仍然是"重放"，不是过期。
+    const auto fresh = post("win-3");
+    REQUIRE(fresh.result_int() == 202);
+    CHECK(bj::parse(fresh.body()).at("replayed").as_bool());
+
+    const auto status = http_call(*port, http::verb::get, "/v1/receipts/status", {},
+                                  {{"Authorization", "Bearer root"}});
+    REQUIRE(status.result_int() == 200);
+    const auto body = bj::parse(status.body()).as_object();
+    CHECK(body.at("evicted").as_int64() >= 1);
+    CHECK(body.at("expired_hits").as_int64() == 1);
+    CHECK(body.at("tombstones").as_int64() >= 1);
+    CHECK(body.at("max_per_session").as_int64() == 2);
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("持久回执窗口：TTL 过期后重放显式拒绝（不是静默重复执行）",
+          "[golden][api][shared][receipt-ttl]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-api-receipt-ttl-" + UlidFactory{}.next().str());
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto peer = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FF3").value();
+
+    api::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.store_root = dir / "seg";
+    cfg.snapshot_root = dir / "snap";
+    cfg.shared_session_journal = true;
+    cfg.durable_message_receipts = true;
+    cfg.platform_owner = root;
+    cfg.session_loops = 1;
+    cfg.api_io_threads = 2;
+    cfg.tick_period_ms = 20;
+    cfg.snapshot_period_ms = 0;
+    cfg.max_resident_sessions = 8;
+    cfg.receipt_ttl_ms = 1500;   // 短窗口：测完窗口内再等它过期
+
+    auto server = api::Server::create(cfg);
+    REQUIRE(server.has_value());
+    auto& s = **server;
+    domain::Principal r;
+    r.id = r.owner = root;
+    REQUIRE(s.registry().add_principal(r).has_value());
+    domain::Principal p;
+    p.id = p.owner = peer;
+    REQUIRE(s.registry().add_principal(p).has_value());
+    {
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "回执窗口庭院";
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({peer, domain::SessionRole::Member, 0});
+        REQUIRE(s.registry().create_session(sess).has_value());
+        s.allow(sid, root);
+    }
+    s.identity_shard().publish_now();
+    s.auth().register_token("root", root);
+    REQUIRE(s.bootstrap_host().open_sessions_batch(std::array{sid}, 0).has_value());
+    const auto port = s.start();
+    REQUIRE(port.has_value());
+
+    const auto post = [&](const std::string& key) {
+        return http_call(*port, http::verb::post, "/v1/sessions/" + sid.str() + "/messages",
+                         R"({"text":"ttl"})",
+                         {{"Authorization", "Bearer root"},
+                          {"X-OLY-Durable-Receipt", "1"},
+                          {"Idempotency-Key", key}});
+    };
+
+    const auto first = post("ttl-1");
+    REQUIRE(first.result_int() == 202);
+    const auto command = bj::value_to<std::string>(bj::parse(first.body()).at("command_id"));
+    bool committed = false;
+    for (int attempt = 0; attempt < 300 && !committed; ++attempt) {
+        const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                      {{"Authorization", "Bearer root"}});
+        committed = lookup.result_int() == 200 &&
+                    bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed";
+        if (!committed) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(committed);
+
+    // 窗口内：仍是重放。
+    const auto replay = post("ttl-1");
+    REQUIRE(replay.result_int() == 202);
+    CHECK(bj::parse(replay.body()).at("replayed").as_bool());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1700));
+    const auto expired = post("ttl-1");
+    CHECK(expired.result_int() == 409);
+    CHECK(bj::value_to<std::string>(bj::parse(expired.body()).at("error").at("code")) ==
+          "idempotent-expired");
+    // 已提交历史不受影响：过期只作用于"能否重放"，不是删除消息。
+    const auto history = http_call(*port, http::verb::get,
+                                   "/v1/sessions/" + sid.str() + "/messages", {},
+                                   {{"Authorization", "Bearer root"}});
+    CHECK(history.result_int() == 200);
+    CHECK(history.body().find("ttl") != std::string::npos);
+
+    s.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 TEST_CASE("服务配置：资源边界显式拒绝", "[unit][api][config]") {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("oly-api-config-" + UlidFactory{}.next().str());
@@ -3484,26 +3679,37 @@ TEST_CASE("共享日志：每会话回执上限拒绝新键但旧键可重放",
     REQUIRE(first.result_int() == 202);
     const auto second = post("ps-2", "two");
     REQUIRE(second.result_int() == 202);
-    const auto third = post("ps-3", "three");
-    CHECK(third.result_int() == 429);
-    CHECK(bj::value_to<std::string>(bj::parse(third.body()).at("error").at("code")) ==
-          "receipt_capacity");
-
-    // 已确认后仍拒绝新键（committed=2，上限=2）。
-    const auto command = bj::value_to<std::string>(bj::parse(first.body()).at("command_id"));
-    for (int attempt = 0; attempt < 200; ++attempt) {
-        const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
-                                      {{"Authorization", "Bearer root"}});
-        if (lookup.result_int() == 200 &&
-            bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
-            break;
+    const auto first_command = bj::value_to<std::string>(bj::parse(first.body()).at("command_id"));
+    const auto second_command =
+        bj::value_to<std::string>(bj::parse(second.body()).at("command_id"));
+    const auto wait_committed = [&](const std::string& command) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            const auto lookup = http_call(*port, http::verb::get, "/v1/commands/" + command, {},
+                                          {{"Authorization", "Bearer root"}});
+            if (lookup.result_int() == 200 &&
+                bj::value_to<std::string>(bj::parse(lookup.body()).at("state")) == "committed") {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(post("ps-3", "three").result_int() == 429);
+        return false;
+    };
+    REQUIRE(wait_committed(first_command));
+    REQUIRE(wait_committed(second_command));
 
-    // 旧键同载荷重试必须先于容量检查命中，返回原回执而不是 429。
-    const auto replay = post("ps-1", "one");
+    // 会话窗口已满（committed=2）：第三条回收最老的一条，而不是拒绝新键——
+    // 事件已经落盘，拒绝受理只会让客户端永远拿不到回执。
+    const auto third = post("ps-3", "three");
+    REQUIRE(third.result_int() == 202);
+
+    // 被回收的键是"过期"：既不能重放成 202，也不能当新命令再执行一次。
+    const auto expired = post("ps-1", "one");
+    REQUIRE(expired.result_int() == 409);
+    CHECK(bj::value_to<std::string>(bj::parse(expired.body()).at("error").at("code")) ==
+          "idempotent-expired");
+
+    // 窗口内的键仍命中（命中检查先于容量检查）。
+    const auto replay = post("ps-3", "three");
     REQUIRE(replay.result_int() == 202);
     CHECK(bj::value_to<bool>(bj::parse(replay.body()).at("replayed")));
 
@@ -4262,7 +4468,7 @@ TEST_CASE("共享日志：回执键跨回收激活与重启仍可重放",
     cfg.tick_period_ms = 20;
     cfg.snapshot_period_ms = 0;
     cfg.max_resident_sessions = 1;          // batch assembly leaves B activatable
-    cfg.max_receipts_per_session = 2;
+    cfg.max_receipts_per_session = 4;       // 本用例验"回收后再激活"，需要 life-1 存活
 
     const auto add_principals = [&](api::Server& s) {
         const auto ensure = [&](const domain::PrincipalId who) {
@@ -4338,8 +4544,8 @@ TEST_CASE("共享日志：回执键跨回收激活与重启仍可重放",
         first_command = bj::value_to<std::string>(bj::parse(first.body()).at("command_id"));
         REQUIRE(post_until_202(*port, sid_a, "life-2", "two").result_int() == 202);
         wait_messages(*port, sid_a, 2);
-        // 两个键已占满每会话上限；新键在回执命中检查之后被拒绝。
-        CHECK(post(*port, sid_a, "life-3", "three").result_int() == 429);
+        // 会话窗口未满（上限 4）：第三个键照常受理，life-1 因此仍在窗口内。
+        REQUIRE(post(*port, sid_a, "life-3", "three").result_int() == 202);
 
         // B 由批量装配预算标记为可激活；激活它会同步回收 A。
         REQUIRE(post_until_202(*port, sid_b, "life-b", "b-one").result_int() == 202);

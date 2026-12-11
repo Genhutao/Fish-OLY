@@ -252,6 +252,15 @@ int main(const int argc, char** argv) {
     // 内存/stdio 句柄随总量线性增长的问题。
     cfg.max_resident_sessions =
         size_from_env("OLY_MAX_RESIDENT_SESSIONS", 1024, 1, 1000000);
+    // 持久回执窗口（P1-4）：重试多久还算同一次请求。0 = 不回收（旧形态，
+    // 索引只增不减，撞 max_entries 后 429）。缩短窗口会放大 409 概率。
+    cfg.receipt_ttl_ms = size_from_env("OLY_RECEIPT_TTL_MS", cfg.receipt_ttl_ms, 0, 604800000);
+    cfg.max_tombstones =
+        size_from_env("OLY_MAX_TOMBSTONES", cfg.max_tombstones, 0, 100000000);
+    cfg.max_receipt_entries =
+        size_from_env("OLY_MAX_RECEIPT_ENTRIES", cfg.max_receipt_entries, 1, 100000000);
+    cfg.max_receipts_per_session = size_from_env(
+        "OLY_MAX_RECEIPTS_PER_SESSION", cfg.max_receipts_per_session, 1, 4096);
     // 开放 API 速率面（M2）：rate_per_s = 0 = 不限流（兼容既有部署）。
     // 指纹表槽数装配期定容，审计环定容——都不随请求增长。
     cfg.api_rate.rate_per_s =

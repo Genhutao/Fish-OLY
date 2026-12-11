@@ -531,6 +531,9 @@ struct ReceiptStatus {
     PrincipalId actor;
     ContentId digest;
     std::optional<uint64_t> seq;
+    // 受理时刻（进程单调毫秒）。回执窗口从这里起算——不是从提交时刻：
+    // 客户端重试的窗口是"我发出去多久了"，而不是"引擎多久前写盘"。
+    uint64_t received_at_ms = 0;
 };
 
 bj::object receipt_json(const ReceiptStatus& receipt) {
@@ -552,6 +555,8 @@ constexpr std::size_t kCmdEventsCap = 16;
 constexpr uint64_t kCmdTtlMs = 3600'000;
 // P4：每次清扫的固定预算（摊还而非一次性扫全表）。
 constexpr std::size_t kCmdSweepBudget = 64;
+// 回执 TTL 清扫预算：同一摊还纪律，路径上只处理队首的有限条。
+constexpr std::size_t kReceiptSweepBudget = 64;
 struct CmdStatus {
     std::string state = "accepted";   // provisional：受理即登记，事件到达后校准
     uint64_t inserted_ms = 0;
@@ -764,6 +769,9 @@ struct Server::Impl {
         std::optional<uint64_t> next;
         std::size_t pending = 0;
         std::size_t committed = 0;
+        // 该会话的已提交回执按受理序（FIFO）。会话窗口满时从队首回收——
+        // 回收不是"停止记录"：停止记录会让重放静默重复执行，比拒绝更糟。
+        std::deque<CommandId> receipt_order;
     };
     std::unordered_map<SessionId, StrictSession> strict_sessions_;
     // 被常驻预算回收的会话（读面已释放、可安全重新激活）。它与“从未装配”
@@ -776,6 +784,14 @@ struct Server::Impl {
     static constexpr std::size_t kEvictedTrackCap = 1'000'000;
     std::unordered_map<CommandId, ReceiptStatus> pending_receipts_;
     std::unordered_map<CommandId, ReceiptStatus> committed_receipts_;
+    // P1-4 回执窗口：全局受理序（TTL 清扫从队首开始）、墓碑环（过期识别）。
+    // 三者只在命令索引互斥下变更；计数器是原子，读面不必抢那把锁。
+    std::deque<CommandId> receipt_fifo_;
+    std::deque<CommandId> tombstone_fifo_;
+    std::unordered_set<CommandId> tombstones_;
+    std::atomic<std::uint64_t> receipts_evicted_{0};
+    std::atomic<std::uint64_t> tombstones_dropped_{0};
+    std::atomic<std::uint64_t> expired_hits_{0};
     // 按会话的持久回执计数：激活重绑时只读本会话，不扫描全局回执表。
     // pending/committed 合并在同一节点，10 万会话少一张表的节点/桶开销。
     struct ReceiptCounts {
@@ -971,10 +987,20 @@ struct Server::Impl {
                 if (counts.pending != 0) --counts.pending;
             }
         }
+        // 会话被回收时 receipt_order 随 StrictSession 一起消失，重新激活必须按
+        // 回执集重建——否则该会话的窗口回收永远找不到队首（只剩全局 TTL 兜底）。
+        stream.receipt_order.clear();
+        const auto now = now_ms_();
         for (const auto& r : receipts) {
-            if (committed_receipts_.try_emplace(r.id, ReceiptStatus{sid, r.actor, r.digest, r.seq}).second) {
+            const bool inserted =
+                committed_receipts_
+                    .try_emplace(r.id, ReceiptStatus{sid, r.actor, r.digest, r.seq, now})
+                    .second;
+            if (inserted) {
                 ++counts.committed;
+                receipt_fifo_.push_back(r.id);   // 全局 TTL 序只记首次登记
             }
+            stream.receipt_order.push_back(r.id);
         }
         stream.pending = counts.pending;
         stream.committed = counts.committed;
@@ -1111,13 +1137,19 @@ struct Server::Impl {
             auto& stream = it->second;
             const auto pending = pending_receipts_.find(e.command);
             if (*digest) {
-                if (committed_receipts_.contains(e.command) ||
-                    stream.committed >= cfg().max_receipts_per_session) return;
+                if (committed_receipts_.contains(e.command)) return;
+                // 会话窗口满：先回收最老的一条。这条事件已经落盘，"没有回执"
+                // 会让客户端重试变成第二次执行——比驱逐一条更老的记录危险得多。
+                make_receipt_room_(stream);
+                if (stream.committed >= cfg().max_receipts_per_session) return;
                 if (pending != pending_receipts_.end() &&
                     (pending->second.sid != sid || pending->second.actor != e.actor ||
                      pending->second.digest != **digest)) return;
-                committed_receipts_.emplace(e.command, ReceiptStatus{sid, e.actor, **digest, e.seq});
+                committed_receipts_.emplace(
+                    e.command, ReceiptStatus{sid, e.actor, **digest, e.seq, now_ms_()});
                 ++stream.committed;
+                stream.receipt_order.push_back(e.command);
+                receipt_fifo_.push_back(e.command);
                 auto& counts = receipt_counts_[sid];
                 ++counts.committed;
                 if (pending != pending_receipts_.end()) {
@@ -1221,6 +1253,85 @@ struct Server::Impl {
             idem_order_.pop_front();
             if (it != idem.end()) idem.erase(it);
         }
+    }
+
+    // ── 持久回执窗口（P1-4）─────────────────────────────────────────────────
+    // 回收一条已提交回执：从全局索引与两处队列摘除，并把 CommandId 记进墓碑。
+    // 墓碑是"曾存在"的唯一证据——没有它，过期重放与全新请求无法区分，只能在
+    // "重复执行"与"拒绝所有未命中"之间二选一，两者都不可接受。
+    void evict_receipt_(const CommandId id) {
+        const auto it = committed_receipts_.find(id);
+        if (it == committed_receipts_.end()) return;
+        const auto sid = it->second.sid;
+        committed_receipts_.erase(it);
+        if (const auto c = receipt_counts_.find(sid); c != receipt_counts_.end()) {
+            if (c->second.committed != 0) --c->second.committed;
+        }
+        if (const auto s = strict_sessions_.find(sid); s != strict_sessions_.end()) {
+            if (s->second.committed != 0) --s->second.committed;
+            auto& q = s->second.receipt_order;
+            if (!q.empty() && q.front() == id) {
+                q.pop_front();
+            } else {
+                std::erase(q, id);   // 会话被回收后重建的顺序里可能不在队首
+            }
+        }
+        note_tombstone_(id);
+    }
+
+    void note_tombstone_(const CommandId id) {
+        receipts_evicted_.fetch_add(1, std::memory_order_relaxed);
+        if (cfg().max_tombstones == 0) return;
+        if (!tombstones_.insert(id).second) return;
+        tombstone_fifo_.push_back(id);
+        // 墓碑也是内存：挤掉最老的一条，之后它的重放退回"按新命令执行"。
+        while (tombstone_fifo_.size() > cfg().max_tombstones) {
+            tombstones_.erase(tombstone_fifo_.front());
+            tombstone_fifo_.pop_front();
+            tombstones_dropped_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // 从全局队首按 TTL 回收。receipt_fifo_ 是受理序、received_at_ms 沿它单调不减
+    // ⇒ 队首未过期即可停。与 sweep_cmds_ 同一摊还纪律：固定预算，不做全表扫描。
+    void sweep_receipts_() {
+        const auto ttl = cfg().receipt_ttl_ms;
+        if (ttl == 0) return;
+        const auto now = now_ms_();
+        for (std::size_t n = 0; n < kReceiptSweepBudget && !receipt_fifo_.empty(); ++n) {
+            const auto id = receipt_fifo_.front();
+            const auto it = committed_receipts_.find(id);
+            if (it == committed_receipts_.end()) {
+                receipt_fifo_.pop_front();   // 已被会话窗口回收的残项
+                continue;
+            }
+            if (now - it->second.received_at_ms <= ttl) break;
+            receipt_fifo_.pop_front();
+            evict_receipt_(id);
+        }
+    }
+
+    // 会话窗口满：回收该会话最老的回执（而不是停止记录）。预算内回收，仍满则
+    // 由调用方 429——拒绝新请求是可重试的，留一个"永远拿不到回执"的空洞不是。
+    void make_receipt_room_(StrictSession& stream) {
+        std::size_t guard = 0;
+        while (stream.committed >= cfg().max_receipts_per_session &&
+               !stream.receipt_order.empty() && guard++ < cfg().max_receipts_per_session) {
+            evict_receipt_(stream.receipt_order.front());
+        }
+    }
+
+    // 回执窗口读数的快照（持命令互斥取三张表的大小）。
+    ReceiptStats receipt_stats_locked() const {
+        ReceiptStats out;
+        const std::scoped_lock lock(cmd_mu_);
+        out.committed = committed_receipts_.size();
+        out.pending = pending_receipts_.size();
+        out.tombstones = tombstones_.size();
+        out.evicted = receipts_evicted_.load(std::memory_order_relaxed);
+        out.tombstones_dropped = tombstones_dropped_.load(std::memory_order_relaxed);
+        out.expired_hits = expired_hits_.load(std::memory_order_relaxed);
+        return out;
     }
 
     // 车道深度读面（P0..P3 顺序即优先级，与 Gateway::Caps::lane_depth 同序）
@@ -1653,7 +1764,12 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
                                    {"max_switch", impl.owner->gw_max_switch()},
                                    {"lane_depth", impl.lane_json()},
-                                   {"breaker", impl.breaker_json()}}}};
+                                   {"breaker", impl.breaker_json()}}},
+            // 回执窗口是"重试多久还算同一次请求"的契约，必须可查而不是埋在代码里。
+            {"receipts", bj::object{{"ttl_ms", impl.cfg().receipt_ttl_ms},
+                                    {"max_entries", impl.cfg().max_receipt_entries},
+                                    {"max_per_session", impl.cfg().max_receipts_per_session},
+                                    {"max_tombstones", impl.cfg().max_tombstones}}}};
         return json_res(200, std::move(out));
     }
 
@@ -1759,6 +1875,28 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             streams.push_back(std::move(e));
         }
         out["streams"] = std::move(streams);
+        return json_res(200, std::move(out));
+    }
+
+    // GET /v1/receipts/status —— 持久回执窗口读面（平台 Owner）。
+    // 回答三个运维问题：窗口现在多大、已回收多少、多少重放被判过期。
+    // 没有这张表，429 receipt_capacity 与 409 idempotent-expired 只能靠翻日志。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "receipts" &&
+        seg[2] == "status") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "receipt status is owner-only");
+        const auto st = impl.owner->receipt_stats();
+        bj::object out{{"enabled", impl.cfg().durable_message_receipts},
+                       {"ttl_ms", st.ttl_ms},
+                       {"committed", static_cast<uint64_t>(st.committed)},
+                       {"pending", static_cast<uint64_t>(st.pending)},
+                       {"tombstones", static_cast<uint64_t>(st.tombstones)},
+                       {"evicted", st.evicted},
+                       {"tombstones_dropped", st.tombstones_dropped},
+                       {"expired_hits", st.expired_hits},
+                       {"max_entries", static_cast<uint64_t>(st.max_entries)},
+                       {"max_per_session", static_cast<uint64_t>(st.max_per_session)},
+                       {"max_tombstones", static_cast<uint64_t>(st.max_tombstones)}};
         return json_res(200, std::move(out));
     }
 
@@ -3646,11 +3784,31 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 if (found->sid != *sid || found->actor != *actor || found->digest != c.receipt_digest) {
                     return err_res(409, "idempotency_conflict", "Idempotency-Key already used");
                 }
+                // 命中也要看窗口：清扫只是"最迟什么时候回收"，窗口本身是"重试多久
+                // 还算同一次请求"。只在未命中时才判过期，会让过期键一直可重放，
+                // 窗口等于没有。pending 不在此列——它还在处理，不是过期。
+                const auto ttl = impl.cfg().receipt_ttl_ms;
+                if (found->seq.has_value() && ttl != 0 &&
+                    impl.now_ms_() - found->received_at_ms > ttl) {
+                    impl.evict_receipt_(cid);
+                    impl.expired_hits_.fetch_add(1, std::memory_order_relaxed);
+                    return err_res(409, "idempotent-expired",
+                                   "Idempotency-Key is older than the receipt window");
+                }
                 auto out = receipt_json(*found);
                 out["command_id"] = cid_str;
                 out["replayed"] = true;
                 return json_res(202, std::move(out));
             }
+            // 未命中分两种：全新键，或窗口已过期的旧键。墓碑是唯一区分依据——
+            // 把过期键当新命令执行，就是"静默重复执行"，比拒绝更糟。
+            impl.sweep_receipts_();
+            if (impl.tombstones_.contains(cid)) {
+                impl.expired_hits_.fetch_add(1, std::memory_order_relaxed);
+                return err_res(409, "idempotent-expired",
+                               "Idempotency-Key is older than the receipt window");
+            }
+            impl.make_receipt_room_(stream);
             if (stream.committed + stream.pending >= impl.cfg().max_receipts_per_session ||
                 impl.pending_receipts_.size() >= kCmdCap ||
                 impl.committed_receipts_.size() + impl.pending_receipts_.size() >=
@@ -3658,7 +3816,9 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return err_res(429, "receipt_capacity", "durable receipt capacity reached");
             }
             const bool inserted =
-                impl.pending_receipts_.emplace(cid, ReceiptStatus{*sid, *actor, c.receipt_digest, {}}).second;
+                impl.pending_receipts_
+                    .emplace(cid, ReceiptStatus{*sid, *actor, c.receipt_digest, {}, impl.now_ms_()})
+                    .second;
             auto& counts = impl.receipt_counts_[*sid];
             if (inserted) ++counts.pending;
             if (!host->post(*sid, std::move(c))) {
@@ -4964,6 +5124,16 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                               "max_receipts_per_session must be in [1," +
                                   std::to_string(session::kDurableReceiptsPerSession) + "]"));
     }
+    // 7 天是"重试窗口"的实际上界；再长只会让墓碑与索引白占内存。
+    constexpr std::uint64_t kMaxReceiptTtlMs = 7ull * 24 * 3600 * 1000;
+    if (cfg.receipt_ttl_ms > kMaxReceiptTtlMs) {
+        return unexpected(err("api:invalid-config",
+                              "receipt_ttl_ms must be <= " + std::to_string(kMaxReceiptTtlMs)));
+    }
+    if (cfg.max_tombstones > kMaxReceiptEntries) {
+        return unexpected(err("api:invalid-config",
+                              "max_tombstones must be <= " + std::to_string(kMaxReceiptEntries)));
+    }
     if (cfg.tick_period_ms == 0) {
         return unexpected(err("api:invalid-config", "tick_period_ms must be >= 1"));
     }
@@ -5882,6 +6052,23 @@ std::string_view Server::replica_write_block_reason() const noexcept {
 
 std::uint64_t Server::replica_lease_remaining_ms() const noexcept {
     return replica_ == nullptr ? 0 : replica_->lease_remaining_ms();
+}
+
+ReceiptStats Server::receipt_stats() const {
+    ReceiptStats out;
+    out.ttl_ms = cfg_.receipt_ttl_ms;
+    out.max_entries = cfg_.max_receipt_entries;
+    out.max_per_session = cfg_.max_receipts_per_session;
+    out.max_tombstones = cfg_.max_tombstones;
+    if (!impl_) return out;
+    const auto snap = impl_->receipt_stats_locked();
+    out.committed = snap.committed;
+    out.pending = snap.pending;
+    out.tombstones = snap.tombstones;
+    out.evicted = snap.evicted;
+    out.tombstones_dropped = snap.tombstones_dropped;
+    out.expired_hits = snap.expired_hits;
+    return out;
 }
 
 std::vector<std::pair<std::string, std::optional<std::uint64_t>>> Server::replica_received()
