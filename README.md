@@ -6,13 +6,16 @@
 
 | 文档 | 内容 |
 |---|---|
-| [01-architecture.md](docs/01-architecture.md) | 系统架构：公理、线程模型、单写者域、领域对象、事件与存储 |
-| [02-runtime.md](docs/02-runtime.md) | 运行时子系统：自治、网关、配置、配额、API、导演、技能、BYOM |
-| [03-decisions.md](docs/03-decisions.md) | 决策结果与状态；§22 保留全部未完成规划（触发条件、执行形态、验收标准） |
-| [04-engineering.md](docs/04-engineering.md) | 工程纪律、执行契约、阻塞规则、性能基线、测试体系 |
-| [05-memory.md](docs/05-memory.md) | 记忆系统：候选 × 覆盖 × 结构化 × 召回 × 重建 |
-| [06-scale-architecture-audit.md](docs/06-scale-architecture-audit.md) | 现行架构的规模成本、历史取证边界与候选改造 |
-| [07-vnext-architecture.md](docs/07-vnext-architecture.md) | VNext 目标架构：分区事务、按需执行、有界异步、故障契约与功能超集验收（未实现） |
+| [01-architecture.md](docs/01-architecture.md) | 现行架构与历史约定，不约束目标实现 |
+| [02-runtime.md](docs/02-runtime.md) | 当前运行时、接口、模式与已知限制 |
+| [03-decisions.md](docs/03-decisions.md) | 决策与实施记录；历史决策可被新契约替代 |
+| [04-engineering.md](docs/04-engineering.md) | 工程与验收；区分现行门禁和目标要求 |
+| [05-memory.md](docs/05-memory.md) | 记忆现状与稳定身份、版本化结构、增量重建目标 |
+| [06-scale-architecture-audit.md](docs/06-scale-architecture-audit.md) | 历史基准、成本证据与本轮静态校正 |
+| [07-vnext-architecture.md](docs/07-vnext-architecture.md) | **目标架构契约**：C-ID～C-EVOLVE、事务、恢复、任务、分区与运维（未实现） |
+| [08-development-roadmap.md](docs/08-development-roadmap.md) | **当前路线**：N0–N5；旧 P 系列保留作历史记录 |
+
+文档使用顺序：07 定义目标契约，08 定义实施依赖；01–06 描述现状和历史证据。待验证选型、历史基准与设计目标均不代表已完成能力或 SLA。
 
 源码注释中的 `NN §X` 是按上述文档内保留的原章节编号定位（例如 `01 §2` = 01-architecture.md 的第 01 章第 2 节）。
 
@@ -62,6 +65,7 @@ Boost 是主构建硬依赖；仅缺 Catch2 时会禁用测试。验收前用 `c
 ## 当前状态
 
 - 现行版本已支持同进程会话迁移和跨节点交接；后者不是带写权栅栏的生产 HA。身份多片仍暂缓。开放与生态范围见 [03-decisions.md §22](docs/03-decisions.md)。
-- 新实现的异步、确认与恢复契约见 [VNext 架构](docs/07-vnext-architecture.md)。现行实现与目标架构不作等同承诺。
+- 后续开发按 [架构契约](docs/07-vnext-architecture.md) 和 [N0–N5 路线](docs/08-development-roadmap.md) 收敛为稳定分区、单一生产提交协议、可驱逐执行缓存与持久任务。PostgreSQL 是首个生产候选，HA 和最终选型待验证；当前代码与目标不作等同承诺。
+- 本轮仅修订文档，尚未修复回执 claim 终生上限、身份提交边界、全史恢复及拓扑耦合等问题，见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
 - 全量测试由 CTest 注册为 `oly.all`，包括单测、黄金回放和门禁反向验证；最新用例及断言数以本次运行输出为准。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。
