@@ -185,7 +185,18 @@ IdentitySnapshot DomainRegistry::identity_snapshot(const uint64_t version) const
         SessionAccess a;
         a.id = sess.id;
         a.owner = sess.owner;
-        a.members = sess.members;   // 仅成员/角色（不含消息投影）
+        // P1-2：成员块只在内容变化时重新分配；未变会话的 100k 成员向量在相邻
+        // 快照间共享同一不可变块，避免每次发布整表深拷贝。比对本身是只读扫描，
+        // 元素顺序/read_seq 与旧实现逐字一致（仅改所有权，不改内容/裁决）。
+        const auto cached = member_blocks_.find(k);
+        if (cached != member_blocks_.end() && cached->second != nullptr &&
+            *cached->second == sess.members) {
+            a.members = MemberBlock(cached->second);
+        } else {
+            auto block = std::make_shared<std::vector<Member>>(sess.members);
+            member_blocks_[k] = block;
+            a.members = MemberBlock(std::move(block));
+        }
         a.presence = sess.presence; // P31：在场模式只读随快照（会话 loop 零锁读）
         s.sessions.emplace(k, std::move(a));
     }

@@ -101,7 +101,9 @@ public:
     // 跨线程受理变更：true = 已入队（最终一致地反映到快照）；false = 满（调用方限流重试）
     bool post(Mutation m);
 
-    // 无锁读当前快照（C++20 atomic<shared_ptr>；快照不可变，读取方可长期持有）
+    // 无锁读当前快照（C++20 atomic<shared_ptr>；快照不可变，读取方可长期持有）。
+    // P1-2：快照内成员表是不可变共享块；旧读者继续持有旧块，后续发布不阻塞、
+    // 也不原地改写它。
     std::shared_ptr<const domain::IdentitySnapshot> snapshot() const noexcept {
         return snapshot_.load(std::memory_order_acquire);
     }

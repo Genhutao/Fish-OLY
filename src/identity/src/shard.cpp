@@ -209,6 +209,9 @@ Result<void> Shard::apply(const Mutation& m) {
 
 void Shard::publish(const uint64_t delta) {
     const auto v = version_.load(std::memory_order_relaxed) + delta;
+    // P1-2：发布仍是 single atomic store；成员表由 DomainRegistry 以不可变块
+    // 共享（未变会话零拷贝，变更会话写时复制）。旧快照读者继续持有旧块，
+    // 不阻塞本 loop 写入，也不会观察到半更新状态。
     auto snap = std::make_shared<const domain::IdentitySnapshot>(registry().identity_snapshot(v));
     OLY_LOG_DEBUG(identity, "identity publish ver={} principals={} personas={}", v,
                   snap->principals.size(), snap->personas.size());

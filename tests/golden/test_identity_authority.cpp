@@ -58,10 +58,20 @@ TEST_CASE("D0：分片持权威表引用，快照随写入更新；直写冻结�
     s.identity_shard().publish_now();
 
     // ① 快照含会话（分片读的就是 Server 的权威表，不是自己的副本）
+    const std::vector<domain::Member>* shared_block = nullptr;
     {
         const auto snap = s.identity_shard().snapshot();
         REQUIRE(snap->session(sid) != nullptr);
         REQUIRE(snap->session(sid)->members.size() == 2);
+        shared_block = &static_cast<const std::vector<domain::Member>&>(
+            snap->session(sid)->members);
+
+        // P1-2：无成员变更的再发布共享同一不可变块（不复制 100k 成员表）。
+        s.identity_shard().publish_now();
+        const auto republished = s.identity_shard().snapshot();
+        REQUIRE(&static_cast<const std::vector<domain::Member>&>(
+                    republished->session(sid)->members) == shared_block);
+        REQUIRE(snap->version < republished->version);
     }
 
     // ② 冻结后分片写通路仍合法（运行期建会话）
@@ -73,6 +83,9 @@ TEST_CASE("D0：分片持权威表引用，快照随写入更新；直写冻结�
         const auto snap = s.identity_shard().snapshot();
         REQUIRE(snap->session(sid2) != nullptr);
         REQUIRE(s.registry().session(sid2) != nullptr);   // 同一张表
+        // P1-2：新增无关会话不复制已有会话的成员块。
+        REQUIRE(&static_cast<const std::vector<domain::Member>&>(
+                    snap->session(sid)->members) == shared_block);
     }
 
     // ③ 冻结后直写仍被拒（反向：防止"忘了走分片"静默通过）
@@ -81,4 +94,18 @@ TEST_CASE("D0：分片持权威表引用，快照随写入更新；直写冻结�
     REQUIRE_FALSE(direct.has_value());
     REQUIRE(direct.error().code == "domain:frozen");
     REQUIRE(s.registry().session(sid3) == nullptr);
+
+    // P1-2：成员变更只分离该会话的块；旧快照不回写，权限仍按各自版本裁决。
+    const auto before_member = s.identity_shard().snapshot();
+    const auto newcomer = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5GB1").value();
+    REQUIRE(s.identity_shard().post(
+        identity::AddMemberCmd{sid, newcomer, domain::SessionRole::Member}));
+    s.identity_shard().drain_once();
+    const auto after_member = s.identity_shard().snapshot();
+    REQUIRE(before_member->session(sid)->member(newcomer) == nullptr);
+    REQUIRE(after_member->session(sid)->member(newcomer) != nullptr);
+    REQUIRE(&static_cast<const std::vector<domain::Member>&>(
+                before_member->session(sid)->members) == shared_block);
+    REQUIRE(&static_cast<const std::vector<domain::Member>&>(
+                after_member->session(sid)->members) != shared_block);
 }

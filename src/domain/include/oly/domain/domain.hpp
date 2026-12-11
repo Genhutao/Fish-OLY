@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -128,6 +129,83 @@ struct Member {
     PrincipalId principal;
     SessionRole role = SessionRole::Member;
     uint64_t read_seq = 0;                   // 已读游标（02 §4）
+
+    friend bool operator==(const Member&, const Member&) = default;
+};
+
+// P1-2：发布边界上的不可变成员块。身份快照按 atomic shared_ptr 交给多个 loop 读，
+// 早先每次 publish 都对每个会话做一次 `std::vector<Member>` 深拷贝（100k 会话约
+// 6MB/版）。这里把成员向量放进 shared_ptr<const Vec>：未变更的会话在相邻快照间
+// 共享同一块；只有真正写入（push_back/reserve/非 const 迭代）时才分离私有副本。
+// 只读面（size/迭代/operator[]/member()）与 std::vector<Member> 语义逐字一致。
+class MemberBlock {
+public:
+    using Vec = std::vector<Member>;
+    using const_iterator = Vec::const_iterator;
+    using iterator = Vec::iterator;
+
+    MemberBlock() noexcept = default;
+    explicit MemberBlock(Vec members)
+        : block_(std::make_shared<Vec>(std::move(members))) {}
+    explicit MemberBlock(std::shared_ptr<const Vec> block) noexcept
+        : block_(std::move(block)) {}
+
+    MemberBlock& operator=(Vec members) {
+        // 底层对象始终以可变 Vec 构造，再以 shared_ptr<const Vec> 发布；
+        // writable() 的 const_cast 只会作用于本来非 const 的对象。
+        block_ = std::make_shared<Vec>(std::move(members));
+        return *this;
+    }
+
+    // 只读发布面：零拷贝，返回同一不可变向量。
+    const Vec& view() const noexcept {
+        static const Vec kEmpty{};
+        return block_ != nullptr ? *block_ : kEmpty;
+    }
+    operator const Vec&() const noexcept { return view(); }
+
+    std::size_t size() const noexcept { return view().size(); }
+    bool empty() const noexcept { return view().empty(); }
+    std::size_t capacity() const noexcept { return view().capacity(); }
+    const Member* data() const noexcept { return view().data(); }
+    const Member& front() const noexcept { return view().front(); }
+    const Member& back() const noexcept { return view().back(); }
+    const Member& operator[](const std::size_t i) const noexcept { return view()[i]; }
+    const_iterator begin() const noexcept { return view().begin(); }
+    const_iterator end() const noexcept { return view().end(); }
+    const_iterator cbegin() const noexcept { return view().cbegin(); }
+    const_iterator cend() const noexcept { return view().cend(); }
+
+    // 可变面（引导期构造 / 测试构造非 const 快照）：首次写时复制。
+    Vec& writable() {
+        if (!block_) {
+            block_ = std::make_shared<Vec>();
+        } else if (block_.use_count() > 1) {
+            block_ = std::make_shared<Vec>(*block_);
+        }
+        return const_cast<Vec&>(*block_);
+    }
+    Member* data() noexcept { return writable().data(); }
+    Member& front() noexcept { return writable().front(); }
+    Member& back() noexcept { return writable().back(); }
+    Member& operator[](const std::size_t i) noexcept { return writable()[i]; }
+    iterator begin() noexcept { return writable().begin(); }
+    iterator end() noexcept { return writable().end(); }
+    void reserve(const std::size_t n) { writable().reserve(n); }
+    void resize(const std::size_t n) { writable().resize(n); }
+    void clear() noexcept { writable().clear(); }
+    void push_back(const Member& m) { writable().push_back(m); }
+    void push_back(Member&& m) { writable().push_back(std::move(m)); }
+    template <class... Args>
+    Member& emplace_back(Args&&... args) {
+        return writable().emplace_back(std::forward<Args>(args)...);
+    }
+
+    // 诊断/断言用：0 = 空块；>1 = 多个快照/视图共享同一不可变块。
+    long shared_count() const noexcept { return block_ ? block_.use_count() : 0; }
+
+private:
+    std::shared_ptr<const Vec> block_;
 };
 
 // 消息投影条目（E2.1 消息单源，docs/04-engineering.md）：seq/actor/text 的唯一驻留形态。
@@ -229,6 +307,11 @@ private:
     std::unordered_map<uint64_t, Principal> principals_;   // ULID 前 8 字节作键
     std::unordered_map<uint64_t, Persona> personas_;
     std::unordered_map<uint64_t, Session> sessions_;
+    // P1-2：按会话键缓存最近一版不可变成员块。identity_snapshot() 逐会话比对
+    // 主表成员向量；相同则直接共享旧块，不同才分配新块（写时复制）。缓存只在
+    // 分片 loop 的发布路径访问，读者仍只持有 shared_ptr<const IdentitySnapshot>。
+    mutable std::unordered_map<uint64_t, std::shared_ptr<const std::vector<Member>>>
+        member_blocks_;
     bool identity_frozen_ = false;   // F2：引导后只读（会话投影不受限）
 
     [[nodiscard]] static Result<void> frozen_error();
@@ -239,12 +322,13 @@ private:
 
 // ── 会话授权视图（快照内，01 §1 I3 / 修 F3）──────────────────────────
 // 权限裁决所需的最小会话态：属主 + 成员角色。**不含消息投影**——快照按发布
-// 频次整份拷贝，此处 O(会话×成员) 而非 O(消息)；投影仍由会话单写者域持有。
+// 频次共享不可变成员块（P1-2），此处 O(会话) 指针共享而非 O(会话×成员) 拷贝；
+// 投影仍由会话单写者域持有。
 // 运行期 add_member/set_role 经身份分片发布新快照 → 既有会话权限立即可见。
 struct SessionAccess {
     SessionId id;
     PrincipalId owner;
-    std::vector<Member> members;
+    MemberBlock members;    // P1-2：发布共享不可变块；只读语义等同 std::vector<Member>
     PresenceMap presence;   // P31：在场模式随快照发布
 
     const Member* member(PrincipalId p) const noexcept;

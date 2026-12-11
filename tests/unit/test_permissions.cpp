@@ -136,6 +136,51 @@ TEST_CASE("身份快照源与注册表源裁决等价（01 §1 只读内容路�
             can_interact(*snap, w.stranger, w.persona));
 }
 
+// P1-2：发布不再逐版深拷贝成员表。未变会话共享同一不可变块；真正变更时
+// 只复制该会话的成员向量，且旧快照仍看到旧成员——权限裁决新旧快照各按自身
+// 版本语义，和改动前逐字一致。
+TEST_CASE("P1-2：成员块跨发布共享，COW 分离后权限裁决不变", "[domain][perm][snapshot][p1-2]") {
+    World w;
+    const auto s1 = w.reg.identity_snapshot(1);
+    const auto s2 = w.reg.identity_snapshot(2);
+
+    const auto& b1 = static_cast<const std::vector<Member>&>(s1.session(w.sid)->members);
+    const auto& b2 = static_cast<const std::vector<Member>&>(s2.session(w.sid)->members);
+    REQUIRE(&b1 == &b2);   // 无成员变更：两版共享同一不可变块
+    REQUIRE(b1.size() == 2);
+
+    const auto d1_member = check(s1, *s1.session(w.sid), Action::SendMessage, w.persona);
+    const auto d2_member = check(s2, *s2.session(w.sid), Action::SendMessage, w.persona);
+    REQUIRE(d1_member.allow);
+    REQUIRE(d2_member.allow == d1_member.allow);
+    REQUIRE(d2_member.reason == d1_member.reason);
+
+    REQUIRE(w.reg.shard_add_member(w.sid, w.stranger, SessionRole::Member).has_value());
+    const auto s3 = w.reg.identity_snapshot(3);
+    const auto& b3 = static_cast<const std::vector<Member>&>(s3.session(w.sid)->members);
+    REQUIRE(&b3 != &b2);   // 仅该会话分离；旧块不被原地改写
+    REQUIRE(b2.size() == 2);
+    REQUIRE(b3.size() == 3);
+    REQUIRE(s3.session(w.sid)->member(w.stranger) != nullptr);
+    REQUIRE(s2.session(w.sid)->member(w.stranger) == nullptr);
+
+    const auto old_decision = check(s2, *s2.session(w.sid), Action::SendMessage, w.stranger);
+    const auto new_decision = check(s3, *s3.session(w.sid), Action::SendMessage, w.stranger);
+    REQUIRE_FALSE(old_decision.allow);
+    REQUIRE(old_decision.reason == "not a member");
+    REQUIRE(new_decision.allow);
+
+    // test_identity_live 使用的非 const 快照追加路径仍按 vector 语义 COW。
+    auto mutable_snap = w.reg.identity_snapshot(4);
+    auto& acc = mutable_snap.sessions[id_key(w.sid)];
+    const auto& b4 = static_cast<const std::vector<Member>&>(acc.members);
+    acc.members.push_back(Member{w.root, SessionRole::Owner, 7});
+    const auto& b4_after = static_cast<const std::vector<Member>&>(acc.members);
+    REQUIRE(&b4_after != &b4);
+    REQUIRE(b4.size() == 3);
+    REQUIRE(b4_after.size() == 4);
+}
+
 // ── F2（M2-3）：引导装配后身份主表只读 ─────────────────────────────────
 // 运行时身份/成员/卡片变更必须经身份分片受理并以原子快照落权限（F3）；
 // 主表静默直写路径关闭。会话投影（messages/head_seq/read_seq）不属主表，不受限。
