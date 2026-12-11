@@ -56,7 +56,7 @@
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **完成（TTL 窗口 + 墓碑识别）** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）仍是突发背压；新增 `receipt_ttl_ms`（默认 1h）：命中/未命中都按窗口判过期，过期即回收进墓碑并返回 `409 idempotent-expired`，绝不静默重放成第二次执行；会话窗口满改为回收该会话最老回执（不再静默停止记录）。`GET /v1/receipts/status` 暴露规模/驱逐/过期命中；`[receipt-window]`/`[receipt-ttl]` + 既有 `[receipt-cap]`/`[durable-receipts]` 覆盖 |
 | P1-5 | 审计发现的测试缺口 | P1 | **回执/批量/回放缺口完成；慢拍守卫已按同步化重做** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息（复制按 seq 幂等，排除重复/游标错配）。慢拍守卫改为**纯同步单拍函数**（`exec::beat_once` + `BeatStats`），协程只负责等待与调用；`[exec][beat]` 4 例 30 断言直接同步驱动，不再引入 io_context::poll/假时钟（上一批两版均死等，已回退并归档） |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
-| P2-2 | 旧实现/死路径清理 | P2 | **审计完成；本批清理不可信回包边界** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
+| P2-2 | 旧实现/死路径清理 | P2 | **审计完成；不可信回包边界 + admission 假阶段已清** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。**admission 删除 SocialGuard/SkillGrant 两个恒 true 阶段**（无策略、无载荷、不拒绝，只是让 trail 显示"已检查"）；Envelope 保留但在代码里写明它不判定。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
 | P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 主侧租约 + 旧主写门 + handoff 代次已实施；quorum 未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次；**租约**：备份持久 `fence.lease`、只有当前代次能续窗、旧窗未过期时提升被 `lease-hold` 拒绝、主侧单调倒计时到点停写（`503 lease-expired`，抖动不停写）。`[replica][lease]` 5 例 + `[replica][fence]`/`[handoff]`/`[golden][replica]` 覆盖。quorum/租约多数派、源侧持久 migrate.out、身份/ACL 复制仍缺（§9.1） |
@@ -176,7 +176,9 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 - `open_sessions_batch` 无生产入口（100k 能力目前只在 bench/测试）。
 - `Scoring::score` 批量入口、`SessionRouter::unbind`、artifact hash 源、
   seam/schedule/artifact/reflection 四模块生产零引用。
-- 旧 `oly` 入口只打印版本；admission 三阶段中 SocialGuard/SkillGrant 恒 passthrough。
+- 旧 `oly` 入口只打印版本；admission 的 SocialGuard/SkillGrant 恒 passthrough **已删除**
+  （2026-12-12：没有策略、没有载荷、不会拒绝任何命令的阶段只是安全剧场，
+  explain 的 trail 却会显示"已检查"）。接入社交保护限/技能速率时新增阶段并同步矩阵。
 
 **B · 仍在使用但新旧两套（不能直接删）**
 
@@ -190,7 +192,8 @@ abort，测试代码未见自行重定向，需单独复跑归档。
 
 **C · 注释承认的临时点/兼容窗**
 
-- 快照 v1 upcaster（保留，按 WARN/发布周期淘汰）；admission 占位阶段；
+- 快照 v1 upcaster（保留，按 WARN/发布周期淘汰）；admission 假阶段已删除
+  （SocialGuard/SkillGrant；Envelope 保留但明确不判定，越界在 apply 变 denial）；
   WS 坏帧已回 `{"op":"error","code":"bad_frame"}`（2026-12-10）；experimental 路由与契约不一致；
   熔断状态无进程事件；HTTP provider 能力全 Unavailable、无流式；
   receipt ready/beat 双调度与 writer coalesce 两套默认；

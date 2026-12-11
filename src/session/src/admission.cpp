@@ -8,8 +8,6 @@ std::string_view stage_name(const StageId id) noexcept {
         case StageId::Permission: return "permission";
         case StageId::QuotaLease: return "quota_lease";
         case StageId::Envelope: return "envelope";
-        case StageId::SocialGuard: return "social_guard";
-        case StageId::SkillGrant: return "skill_grant";
         case StageId::Apply: return "apply";
         case StageId::Count: break;
     }

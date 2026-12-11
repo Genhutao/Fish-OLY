@@ -109,7 +109,7 @@ TEST_CASE("P01 下游不覆盖上游：后到阶段写的归因被忽略", "[ses
     REQUIRE(ctx.denial_reason == "upstream");
 }
 
-TEST_CASE("P01 全通过：七阶段各执行一次，产出透传", "[session][p01]") {
+TEST_CASE("P01 全通过：五阶段各执行一次，产出透传", "[session][p01]") {
     AdmissionPipeline p;
     std::vector<StageId> seen;
     add_all_ok(p, &seen);

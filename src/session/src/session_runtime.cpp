@@ -1103,13 +1103,10 @@ Result<uint64_t> SessionRuntime::admit_and_apply(const Command& cmd,
         }
         return true;
     });
-    // ④ 包络钳制：config.set 的越界校验在应用阶段执行（越界写 denial），此处占位
+    // ④ 包络钳制：本阶段不做判定——config.set 的越界在应用阶段变成 denial。
+    // 保留这个位置是为了让"包络校验"有独立归因点；删掉只会让越界归到 apply。
     (void)pipe.add(StageId::Envelope, [](AdmissionCtx&) { return true; });
-    // ⑤ 社交保护限（P31 presence.mode 接入）
-    (void)pipe.add(StageId::SocialGuard, [](AdmissionCtx&) { return true; });
-    // ⑥ 技能速率/授权（P17 技能目录接入）
-    (void)pipe.add(StageId::SkillGrant, [](AdmissionCtx&) { return true; });
-    // ⑦ 应用（唯一产生事实的阶段）
+    // ⑤ 应用（唯一产生事实的阶段）
     (void)pipe.add(StageId::Apply, [this, &cmd](AdmissionCtx& c) {
         auto r = apply_command(cmd);
         if (!r) {
