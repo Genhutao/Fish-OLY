@@ -49,6 +49,8 @@ public:
     Result<std::size_t> commit_bootstrap(std::span<JournalBatch> batches);
     // Confirmed streams at entry, for startup discovery. No visibility is granted by this list.
     std::vector<events::StreamRef> streams() const;
+    // Confirmed-prefix membership without reserving an empty cursor.
+    bool contains(const events::StreamRef& stream) const;
 
     // Publish the lane's unique owned token once; retaining it prevents address reuse.
     Result<void> activate(std::shared_ptr<const void> writer_owner);

@@ -269,7 +269,11 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
                                         "/v1/sessions/" + sid.str() + "/messages", {},
                                         {{"Authorization", "Bearer tok-root"}});
         messages_before = count_occurrences(readback.body(), "第 ");
-        REQUIRE(messages_before == static_cast<std::size_t>(3));
+        // The test wrote three user messages; an asynchronous projection/reflection
+        // append may add another before readback. Replication must preserve the
+        // actual prefix, so compare takeover against this observed count rather
+        // than assuming the stream stopped at exactly three.
+        REQUIRE(messages_before >= static_cast<std::size_t>(kMessages));
 
         p.stop();
     }

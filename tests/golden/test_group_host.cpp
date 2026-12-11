@@ -220,3 +220,65 @@ TEST_CASE("group session host batches genesis, serves live create and recovers a
         CHECK(reg2.session(sids[0])->messages.back().text == "after-restart");
     }
 }
+
+TEST_CASE("group session host retries a partially committed batch without duplicate genesis",
+          "[golden][group][host][bootstrap-retry]") {
+    const TempGroupRoot temp;
+    constexpr std::size_t kCount = 5;
+    domain::DomainRegistry reg;
+    add_principals(reg);
+    auto ulids = UlidFactory([] {
+        static uint64_t ms = 1'700'000'100'000ull;
+        return ms++;
+    });
+    std::vector<SessionId> sids;
+    for (std::size_t i = 0; i < kCount; ++i) {
+        const auto id = SessionId::from_bytes(ulids.next().bytes());
+        REQUIRE(reg.create_session(make_session(id)).has_value());
+        sids.push_back(id);
+    }
+
+    const auto path = temp.dir / "shard-0" / "session.wal";
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    REQUIRE_FALSE(ec);
+    logdb::GroupSegmentLog::Options opt;
+    opt.shard_index = 0;
+    opt.journal_count = 1;
+    auto opened = logdb::GroupSegmentLog::open(path, opt);
+    REQUIRE(opened.has_value());
+    auto journal = std::shared_ptr<logdb::GroupSegmentLog>(std::move(*opened));
+
+    auto pool = exec::LoopPool::create(1);
+    REQUIRE(pool.has_value());
+    exec::WriterPool writer;
+    {
+        auto hd = host_deps(*pool, reg, temp.dir, {journal}, writer);
+        hd.bootstrap_chunk_override = 2;
+        hd.bootstrap_fail_after_chunks = 1;
+        auto host = session::Host::create(hd);
+        REQUIRE(host.has_value());
+        const auto first = host->open_sessions_batch(sids, 0);
+        REQUIRE_FALSE(first.has_value());
+        CHECK(first.error().code == "session:injected-bootstrap-failure");
+    }
+
+    // Retry from scratch: the first chunk is already confirmed and must be skipped.
+    {
+        auto hd = host_deps(*pool, reg, temp.dir, {journal}, writer);
+        hd.bootstrap_chunk_override = 2;
+        auto host = session::Host::create(hd);
+        REQUIRE(host.has_value());
+        REQUIRE(host->open_sessions_batch(sids, 0).has_value());
+        CHECK(host->resident_sessions() == kCount);
+        for (const auto sid : sids) {
+            const auto stream = events::StreamRef{events::StreamKind::Session, sid.bytes()};
+            REQUIRE(journal->contains(stream));
+            auto bound = journal->bind_confirmed(stream);
+            REQUIRE(bound.has_value());
+            const auto history = (*bound)->read_range(0, 10);
+            REQUIRE(history.has_value());
+            CHECK(history->size() == 1);   // exactly one session.created
+        }
+    }
+}

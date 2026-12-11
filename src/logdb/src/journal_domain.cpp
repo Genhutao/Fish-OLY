@@ -186,6 +186,10 @@ std::vector<events::StreamRef> JournalDomain::streams() const {
     return journal_->stream_refs();
 }
 
+bool JournalDomain::contains(const events::StreamRef& stream) const {
+    return journal_->contains(stream);
+}
+
 Result<void> JournalDomain::activate(std::shared_ptr<const void> writer_owner) {
     if (!writer_owner || writer_owner.use_count() == 0) {
         return unexpected(err("logdb:state", "journal activation requires an owned writer token"));

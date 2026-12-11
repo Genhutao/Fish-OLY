@@ -1197,6 +1197,8 @@ Result<Host> Host::create(const Deps deps) {
     h.durable_message_receipts_ = deps.durable_message_receipts;
     h.shared_session_journal_ = deps.shared_session_journal;
     h.group_session_journals_ = deps.group_session_journals;
+    h.bootstrap_chunk_override_ = deps.bootstrap_chunk_override;
+    h.bootstrap_fail_after_chunks_ = deps.bootstrap_fail_after_chunks;
     // 路由表在装配期就存在（哪怕最终一条绑定都没有）：引导期 bind 与取模同值，
     // 迁移后才分叉。shared_ptr 让迁移链可以安全捕获它而不绑 Host 生命周期。
     h.router_ = std::make_shared<exec::SessionRouter>();
@@ -1251,9 +1253,11 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
     // Grouped mode writes one group per shard per chunk. Size the chunk so each
     // shard's slice stays near the ~8 MiB group target: a global 32k chunk would
     // force four smaller commits per shard for a 100k field.
-    const auto chunk_limit = grouped
-                                 ? std::min(kChunk * shards_.size(), 4 * kChunk)
-                                 : kChunk;
+    const auto chunk_limit = bootstrap_chunk_override_ != 0
+                                 ? bootstrap_chunk_override_
+                                 : grouped ? std::min(kChunk * shards_.size(), 4 * kChunk)
+                                           : kChunk;
+    std::size_t chunks_done = 0;
     for (std::size_t begin = 0; begin < ids.size(); begin += chunk_limit) {
         const auto n = std::min(chunk_limit, ids.size() - begin);
         std::vector<domain::SessionId> chunk;
@@ -1274,6 +1278,13 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
                 if (sh.sessions_.contains(SessionRuntime::key(id))) {
                     return unexpected(err("session:exists",
                                           "batch genesis session is already resident"));
+                }
+                const auto stream = events::StreamRef{events::StreamKind::Session, id.bytes()};
+                // A retry after a partial batch failure must not append a second
+                // session.created to an already confirmed shared stream.
+                if (shared_session_journal_->contains(stream)) {
+                    chunk.push_back(id);
+                    continue;
                 }
                 facts.push_back(SessionRuntime::genesis_envelope(*s, 0, /*seal=*/false));
                 batches.push_back(logdb::JournalBatch{std::span{&facts.back(), 1}});
@@ -1355,6 +1366,12 @@ Result<void> Host::open_sessions_batch(const std::span<const domain::SessionId> 
             if (!activatable[i].empty()) shards_[i]->notify_evicted(activatable[i]);
         }
         if (progress) progress(begin + n, ids.size());
+        ++chunks_done;
+        if (bootstrap_fail_after_chunks_ != 0 &&
+            chunks_done >= bootstrap_fail_after_chunks_) {
+            return unexpected(err("session:injected-bootstrap-failure",
+                                  "injected failure after a committed chunk"));
+        }
     }
     return {};
 }

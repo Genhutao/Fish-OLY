@@ -417,6 +417,8 @@ public:
           durable_message_receipts_(other.durable_message_receipts_),
           shared_session_journal_(std::move(other.shared_session_journal_)),
           group_session_journals_(std::move(other.group_session_journals_)),
+          bootstrap_chunk_override_(other.bootstrap_chunk_override_),
+          bootstrap_fail_after_chunks_(other.bootstrap_fail_after_chunks_),
           shared_activation_attempted_(other.shared_activation_attempted_),
           shared_journal_active_(other.shared_journal_active_),
           quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
@@ -465,6 +467,10 @@ public:
         // 每分片常驻上限（0 = 不限）；透传至 Shard。追加在末尾以保持位置初始化。
         std::size_t max_resident_sessions = 0;
         std::function<void(std::span<const domain::SessionId>)> on_session_evicted;
+        // Test seams for batch-genesis failure/idempotency coverage. 0 = production
+        // behavior: 32k-ish chunks and no injected failure.
+        std::size_t bootstrap_chunk_override = 0;
+        std::size_t bootstrap_fail_after_chunks = 0;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数
@@ -606,6 +612,8 @@ private:
     bool durable_message_receipts_ = false;
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
     std::vector<std::shared_ptr<logdb::GroupSegmentLog>> group_session_journals_;
+    std::size_t bootstrap_chunk_override_ = 0;
+    std::size_t bootstrap_fail_after_chunks_ = 0;
     bool shared_activation_attempted_ = false;  // control thread; never retry this generation
     bool shared_journal_active_ = false;        // control thread; owns the live-to-sealed transition
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
