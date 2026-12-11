@@ -51,12 +51,12 @@
 | P0-3 | Release 全量 + 高常驻 RCU 验证 | P0 | **完成** | 全量 528/528、326,786 断言；10k 全驻留 p99 1.2 ms；100k 全驻留 7,981 ops/s、p99 2.57 ms、698 MB |
 | P0-4 | 段模式批量 genesis | P0 | **完成（S1–S4）：100k 建场 0.82–0.98 s** | 每分片 `SharedJournal` + `GroupSegmentLog`；REST 读写/在线建流/重启发现；崩溃矩阵覆盖活动段残尾截断、完整坏 CRC fail-closed、拓扑不符拒绝。100k @1k/s p99 0.76–1.04 ms；@8k/s 7,986 ops/s、p99 3.14 ms、0 错误；913–914 句柄/142–172 MB |
 | P1-1 | ACL 扁平化（单 owner 内联） | P1 | **完成** | 100k 峰值 232→211 MB；ACL/越权测试通过 |
-| P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
+| P1-2 | `presence` 小表 + 成员块 COW | P1 | **完成（含成员块共享）** | presence 100k 峰值 211→164 MB、setup 860→700 ms；`MemberBlock`（shared_ptr<const vector<Member>>）让未变会话跨快照共享同一不可变块、变更会话 COW 分离，去每次发布的 O(会话×成员) 深拷贝（约 6MB/100k）。生产唯一发布调用点 = `identity::Shard::publish()` 单写者，缓存无 data race；`[domain][identity]`/`[d0]` 覆盖共享地址、COW 分离、旧快照不回写、权限裁决一致 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **准入上限与每会话上限完成；驱逐待决策** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）显式 429，不驱逐旧键；保留窗口/落盘索引需明确幂等边界 |
-| P1-5 | 审计发现的测试缺口 | P1 | **回执生命周期 + 批量 chunk 失败重试完成；慢拍守卫待补** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息。剩慢拍确定性守卫 |
+| P1-5 | 审计发现的测试缺口 | P1 | **回执/批量/回放缺口完成；慢拍守卫暂回退** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息（复制按 seq 幂等，排除重复/游标错配）。慢拍确定性守卫（假时钟手动 advance + 并发/异常计数）本批尝试两版（channel 唤醒 / steady_timer+cancel）均导致该用例 timeout 挂起、全量无法收敛，**已回退保留原实现**，待下批用更简单的确定性时钟重做（尝试版存 build/agent-c-archive/*.p1-5-final-attempt） |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
-| P2-2 | 旧实现/死路径清理 | P2 | **审计完成；安全清理开始** | billing 死赋值、process/clock/contract 旧注释已清；模块删除/降级需门禁登记 |
+| P2-2 | 旧实现/死路径清理 | P2 | **审计完成；本批清理不可信回包边界** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
 | P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 旧主写门 + handoff 代次已实施；quorum/租约未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次。`[replica][fence]`/`[handoff]` 覆盖。quorum/租约、源侧持久 migrate.out、身份/ACL 复制仍缺（§9） |

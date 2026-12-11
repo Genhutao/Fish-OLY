@@ -36,7 +36,9 @@ constexpr Module kModules[] = {
     {"sandbox", Status::Wired, "工具执行强制点：ToolExecutor 先过 Gate，后端缺席 fail-closed"},
     {"relation", Status::Wired, "关系路召回：Deliberation 第三路（View::recall + proposer）"},
     {"remote", Status::Dormant,
-     "BYOM：gateway.hpp 暴露 attach_remote，但全仓无调用、Broker 仅在测试构造"},
+     "BYOM：Broker 就位、gateway.hpp 暴露 attach_remote 且 pump 会驱动回包；生产仍无 "
+     "attach 调用、无客户端注册面与 RouteKind::Remote 生产者，缺客户端面装配（计费已按"
+     "服务器预留结算，自报 token 仅作统计）"},
     {"skill", Status::Wired,
      "目录 → 提示板 Skills 槽：StaticProvider（OLY_SKILLS_FILE）+ ToolHost 目录门"},
     {"seam", Status::Experimental, "注册生命周期/撤销序：无热更入口，随制品热重载接线"},
@@ -61,7 +63,8 @@ constexpr Module kModules[] = {
     {"artifact", Status::Experimental, "版本化制品：内置工具为纯函数，无热重载需求"},
     {"tier", Status::Wired,
      "归档层：文件 sink（PG/对象存储是换型点）+ 归档线（预算表 archive=1）+ GET /v1/tier/status；"
-     "只镜像 durable 前缀，不在写/恢复路径"},
+     "只镜像 durable 前缀，不在写/恢复路径；归档线每轮也驱动冷段上传（失败显式上报），"
+     "但默认生产源未提供冷段字节，该路为空操作"},
     {"reflection", Status::Experimental,
      "LLM 批化抽取框架：确定性抽取已并入 session 反思（18 §5.6），本模块待真实 LLM"},
     // C1：配额册此前**从未被实例化**（网关/准入都有代码，生产却永远拿 nullptr）。
