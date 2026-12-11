@@ -1,0 +1,1834 @@
+// OLY · cell_pg: libpq-native short transactions for the CellStore port.
+//
+// Safety posture:
+//  * Every public operation owns one connection and one explicit BEGIN/COMMIT.
+//  * Write transactions lock partition (SHARE) -> stream head (UPDATE) -> receipt
+//    (UPDATE) -> quota accounts (sorted) -> tasks/outbox, matching schema §adapter
+//    protocol. All ACL/lifecycle/quota decisions are rechecked under those locks.
+//  * COMMIT is the only place where an outcome is declared. A server ERROR reply
+//    proves rollback (NotCommitted); a timeout/disconnect/unknown reply proves
+//    nothing and becomes UnknownCommit. Evidence is always local_flush.
+
+#include "oly/cell_pg/postgres_store.hpp"
+
+#include <libpq-fe.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace oly::cell {
+namespace {
+
+constexpr std::uint64_t permission_bit_63 = 1ull << 63;
+constexpr std::size_t max_canonical_input_bytes = 1024 * 1024;
+constexpr std::uint32_t max_history_events = 4096;
+constexpr std::uint32_t max_history_bytes = 16u * 1024u * 1024u;
+constexpr std::size_t history_fact_overhead = 128;
+
+// Small RAII wrapper that converts implicitly to PGresult* so row-inspection helpers
+// remain terse while ownership stays with this translation unit.
+class PgResult {
+public:
+    explicit PgResult(PGresult* result = nullptr) noexcept : result_(result) {}
+    PgResult(PgResult&& other) noexcept : result_(other.result_) { other.result_ = nullptr; }
+    PgResult& operator=(PgResult&& other) noexcept {
+        if (this != &other) {
+            if (result_) PQclear(result_);
+            result_ = other.result_;
+            other.result_ = nullptr;
+        }
+        return *this;
+    }
+    PgResult(const PgResult&) = delete;
+    PgResult& operator=(const PgResult&) = delete;
+    ~PgResult() {
+        if (result_) PQclear(result_);
+    }
+    PGresult* get() const noexcept { return result_; }
+    operator PGresult*() const noexcept { return result_; }
+
+private:
+    PGresult* result_{};
+};
+
+bool tuples_or_command(PGresult* result) {
+    const auto status = PQresultStatus(result);
+    return status == PGRES_TUPLES_OK || status == PGRES_COMMAND_OK;
+}
+
+bool is_class_08(std::string_view sqlstate) {
+    return sqlstate.size() >= 2 && sqlstate.substr(0, 2) == "08";
+}
+
+bool is_cancel_or_shutdown(std::string_view sqlstate) {
+    return sqlstate == "57014" || sqlstate == "57015" || sqlstate == "57P01" ||
+           sqlstate == "57P02" || sqlstate == "57P03" || sqlstate == "57P04";
+}
+
+std::string primary_message(const PGresult* result) {
+    const char* primary = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
+    if (primary && *primary) return std::string(primary);
+    const char* whole = PQresultErrorMessage(result);
+    return whole ? std::string(whole) : std::string{};
+}
+
+std::string diagnostic_suffix(const PGresult* result) {
+    std::string suffix;
+    const auto add = [&](const char* name, int field) {
+        const char* value = PQresultErrorField(result, field);
+        if (!value || !*value) return;
+        if (!suffix.empty()) suffix.push_back(' ');
+        suffix += name;
+        suffix.push_back('=');
+        suffix += value;
+    };
+    add("constraint", PG_DIAG_CONSTRAINT_NAME);
+    add("schema", PG_DIAG_SCHEMA_NAME);
+    add("table", PG_DIAG_TABLE_NAME);
+    add("column", PG_DIAG_COLUMN_NAME);
+    add("datatype", PG_DIAG_DATATYPE_NAME);
+    add("position", PG_DIAG_STATEMENT_POSITION);
+    return suffix;
+}
+
+Error pg_error(const PGresult* result) {
+    const char* state_field = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+    const std::string state = state_field ? state_field : std::string{};
+    std::string message = primary_message(result);
+
+    std::string code = "cell.storage_error";
+    if (state == "40001") {
+        if (message == "cell.stale_owner" || message == "cell.version_conflict") {
+            code = message;
+        } else {
+            code = "cell.serialization_failure";
+        }
+    } else if (state == "40P01") {
+        code = "cell.deadlock_detected";
+    } else if (state == "42501") {
+        code = "cell.permission_denied";
+    } else if (state == "57014" || state == "57015") {
+        code = "cell.timeout";
+    } else if (is_class_08(state)) {
+        code = "cell.connection_lost";
+    } else if (state == "57P01" || state == "57P02" || state == "57P03" || state == "57P04") {
+        code = "cell.storage_unavailable";
+    } else if (state == "23505") {
+        code = "cell.constraint_violation";
+    } else if (state == "23503" || state == "23514" || state == "23502") {
+        code = "cell.constraint_violation";
+    } else if (state == "42P01" || state == "3F000") {
+        code = "cell.schema_missing";
+    } else if (state == "25006") {
+        code = "cell.read_only";
+    } else if (state == "22001" || state == "22003" || state == "22P02") {
+        code = "cell.invalid_value";
+    } else if (state == "P0001") {
+        if (message.rfind("cell.", 0) == 0) {
+            code = message;
+        } else if (message == "invalid issuer generation/window") {
+            code = "cell.invalid_issuer_window";
+        } else if (message == "new stream must start at sequence zero" ||
+                   message == "immutable stream identity") {
+            code = "cell.stream_invariant";
+        } else if (message == "invalid stream revision" || message == "state revision required" ||
+                   message == "policy revision required" || message == "ACL identity immutable and revision must advance" ||
+                   message == "ACL and head revision must commit together") {
+            code = "cell.version_conflict";
+        } else if (message == "noncontiguous fact append") {
+            code = "cell.fact_noncontiguous";
+        } else if (message == "fact not installed in stream head") {
+            code = "cell.fact_head_conflict";
+        } else if (message == "fact and committed result must install atomically") {
+            code = "cell.fact_receipt_mismatch";
+        } else if (message == "facts immutable; archival/retention requires a later migration") {
+            code = "cell.fact_immutable";
+        } else if (message == "reserve before settlement" || message == "explicit bounded usage required" ||
+                   message == "immutable or already settled ticket") {
+            code = "cell.invalid_settlement";
+        } else if (message == "receipt retained") {
+            code = "cell.receipt_retained";
+        } else if (message == "unresolved command dependencies") {
+            code = "cell.receipt_blocked";
+        } else if (message == "possibly dispatched attempt requires reconciliation") {
+            code = "cell.reconciliation_required";
+        } else {
+            code = "cell.invariant_violation";
+        }
+    }
+
+    std::string detail;
+    if (!state.empty()) detail = "sqlstate=" + state;
+    const std::string extra = diagnostic_suffix(result);
+    if (!extra.empty()) {
+        if (!detail.empty()) detail.push_back(' ');
+        detail += extra;
+    }
+    if (!detail.empty()) {
+        if (!message.empty()) message.push_back(' ');
+        message += "[" + detail + "]";
+    }
+    return Error{std::move(code), std::move(message)};
+}
+
+Result<PgResult> simple_query(PGconn* conn, const char* sql) {
+    PGresult* raw = PQexec(conn, sql);
+    if (!raw) {
+        const char* message = PQerrorMessage(conn);
+        return unexpected(err("cell.connection_lost", message ? message : "PQexec returned no result"));
+    }
+    PgResult result(raw);
+    if (!tuples_or_command(raw)) return unexpected(pg_error(raw));
+    return result;
+}
+
+class Params {
+public:
+    void add(std::string value) {
+        owned_.push_back(std::move(value));
+        values_.push_back(owned_.back().c_str());
+    }
+    void add_i64(std::int64_t value) { add(std::to_string(value)); }
+    void add_i32(std::int32_t value) { add(std::to_string(value)); }
+    void add_u64(std::uint64_t value) { add(std::to_string(value)); }
+    void add_bool(bool value) { add(value ? "true" : "false"); }
+    void add_null() { values_.push_back(nullptr); }
+    void add_optional_i64(const std::optional<std::int64_t>& value) {
+        if (value) add_i64(*value);
+        else add_null();
+    }
+    void add_bytea(const std::byte* data, std::size_t size) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string text;
+        text.reserve(2 + size * 2);
+        text += "\\x";
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto value = std::to_integer<std::uint8_t>(data[i]);
+            text.push_back(digits[value >> 4]);
+            text.push_back(digits[value & 0x0f]);
+        }
+        add(std::move(text));
+    }
+    template <typename Id>
+    void add_id(const Id& id) {
+        add_bytea(id.bytes().data(), id.bytes().size());
+    }
+    void add_content(const ContentId& content) {
+        add_bytea(content.bytes.data(), content.bytes.size());
+    }
+    void add_bytes(const std::vector<std::byte>& bytes) {
+        add_bytea(bytes.data(), bytes.size());
+    }
+    int size() const { return static_cast<int>(values_.size()); }
+    const char* const* data() const { return values_.data(); }
+
+private:
+    std::deque<std::string> owned_; // deque references are stable across push_back
+    std::vector<const char*> values_;
+};
+
+Result<PgResult> exec_params(PGconn* conn, const char* sql, const Params& params) {
+    PGresult* raw = PQexecParams(conn, sql, params.size(), nullptr, params.data(), nullptr,
+                                 nullptr, 0);
+    if (!raw) {
+        const char* message = PQerrorMessage(conn);
+        return unexpected(err("cell.connection_lost", message ? message : "PQexecParams returned no result"));
+    }
+    PgResult result(raw);
+    if (!tuples_or_command(raw)) return unexpected(pg_error(raw));
+    return result;
+}
+
+std::string text_at(const PGresult* result, int row, int column) {
+    return std::string(PQgetvalue(result, row, column),
+                       static_cast<std::size_t>(PQgetlength(result, row, column)));
+}
+
+Result<std::vector<std::byte>> bytea_at(const PGresult* result, int row, int column) {
+    if (PQgetisnull(result, row, column)) {
+        return unexpected(err("cell.storage_corrupt", "unexpected NULL bytea column"));
+    }
+    const std::string text = text_at(result, row, column);
+    if (text.empty()) return std::vector<std::byte>{};
+    if (text.size() < 2 || text[0] != '\\' || (text[1] != 'x' && text[1] != 'X')) {
+        return unexpected(err("cell.storage_corrupt", "bytea_output is not hex"));
+    }
+    const auto hex_digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<std::byte> bytes;
+    bytes.reserve((text.size() - 2) / 2);
+    for (std::size_t i = 2; i + 1 < text.size(); i += 2) {
+        const int high = hex_digit(text[i]);
+        const int low = hex_digit(text[i + 1]);
+        if (high < 0 || low < 0) {
+            return unexpected(err("cell.storage_corrupt", "invalid hex bytea"));
+
+        }
+        bytes.push_back(static_cast<std::byte>((high << 4) | low));
+    }
+    return bytes;
+}
+
+template <typename Id>
+Result<Id> id_at(const PGresult* result, int row, int column) {
+    auto bytes = bytea_at(result, row, column);
+    if (!bytes) return unexpected(bytes.error());
+    if (bytes->size() != 16) {
+        return unexpected(err("cell.storage_corrupt", "entity id is not 16 bytes"));
+    }
+    Ulid::Bytes id{};
+    std::copy(bytes->begin(), bytes->end(), id.begin());
+    return Id::from_bytes(id);
+}
+
+Result<ContentId> content_at(const PGresult* result, int row, int column) {
+    auto bytes = bytea_at(result, row, column);
+    if (!bytes) return unexpected(bytes.error());
+    if (bytes->size() != 32) {
+        return unexpected(err("cell.storage_corrupt", "digest is not 32 bytes"));
+    }
+    std::array<std::byte, 32> digest{};
+    std::copy(bytes->begin(), bytes->end(), digest.begin());
+    return ContentId::from_bytes(digest);
+}
+
+Result<std::int64_t> i64_at(const PGresult* result, int row, int column) {
+    if (PQgetisnull(result, row, column)) {
+        return unexpected(err("cell.storage_corrupt", "unexpected NULL integer column"));
+    }
+    const std::string text = text_at(result, row, column);
+    std::int64_t value = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto parsed = std::from_chars(begin, end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        return unexpected(err("cell.storage_corrupt", "invalid bigint column"));
+    }
+    return value;
+}
+
+Result<std::optional<std::int64_t>> optional_i64_at(const PGresult* result, int row, int column) {
+    if (PQgetisnull(result, row, column)) return std::optional<std::int64_t>{};
+    auto value = i64_at(result, row, column);
+    if (!value) return unexpected(value.error());
+    return std::optional<std::int64_t>{*value};
+}
+
+Result<bool> bool_at(const PGresult* result, int row, int column) {
+    if (PQgetisnull(result, row, column)) {
+        return unexpected(err("cell.storage_corrupt", "unexpected NULL boolean column"));
+    }
+    const std::string text = text_at(result, row, column);
+    if (text == "t" || text == "true" || text == "1") return true;
+    if (text == "f" || text == "false" || text == "0") return false;
+    return unexpected(err("cell.storage_corrupt", "invalid boolean column"));
+}
+
+std::optional<CommandState> command_state_from(std::string_view text) {
+    if (text == "accepted") return CommandState::accepted;
+    if (text == "running") return CommandState::running;
+    if (text == "committed") return CommandState::committed;
+    if (text == "denied") return CommandState::denied;
+    if (text == "cancelled") return CommandState::cancelled;
+    if (text == "failed") return CommandState::failed;
+    return std::nullopt;
+}
+std::optional<Lifecycle> lifecycle_from(std::string_view text) {
+    if (text == "active") return Lifecycle::active;
+    if (text == "frozen") return Lifecycle::frozen;
+    if (text == "archived") return Lifecycle::archived;
+    return std::nullopt;
+}
+std::optional<PartitionPhase> partition_phase_from(std::string_view text) {
+    if (text == "active") return PartitionPhase::active;
+    if (text == "sealed") return PartitionPhase::sealed;
+    if (text == "copying") return PartitionPhase::copying;
+    if (text == "retired") return PartitionPhase::retired;
+    return std::nullopt;
+}
+const char* text_of(CommandState state) {
+    switch (state) {
+    case CommandState::accepted: return "accepted";
+    case CommandState::running: return "running";
+    case CommandState::committed: return "committed";
+    case CommandState::denied: return "denied";
+    case CommandState::cancelled: return "cancelled";
+    case CommandState::failed: return "failed";
+    }
+    return "failed";
+}
+const char* text_of(Lifecycle lifecycle) {
+    switch (lifecycle) {
+    case Lifecycle::active: return "active";
+    case Lifecycle::frozen: return "frozen";
+    case Lifecycle::archived: return "archived";
+    }
+    return "archived";
+}
+const char* text_of(ReservationState state) {
+    switch (state) {
+    case ReservationState::reserved: return "reserved";
+    case ReservationState::settled: return "settled";
+    case ReservationState::released: return "released";
+    }
+    return "released";
+}
+
+bool valid_action(std::string_view action) {
+    if (action.empty() || action.size() > 128) return false;
+    for (const char c : action) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+Result<void> validate_identity_shape(const CommandIdentity& identity) {
+    const auto& key = identity.key;
+    if (key.resource.tenant.is_nil() || key.resource.stream.is_nil() || key.principal.is_nil() ||
+        key.command.is_nil() || !valid_action(key.action) ||
+        identity.format != command_identity_version ||
+        identity.issuer_generation.value <= 0 || identity.issued_at.value < 0 ||
+        identity.admission_until <= identity.issued_at || identity.authentication.is_nil()) {
+        return unexpected(err("cell.invalid_command"));
+    }
+    return {};
+}
+
+Result<void> check_required_permissions(std::uint64_t required) {
+    if (required == 0 || (required & permission_bit_63) != 0) {
+        return unexpected(err("cell.permission_denied", "invalid required permission mask"));
+    }
+    return {};
+}
+
+Result<void> check_permissions(std::uint64_t actual, std::uint64_t required) {
+    if ((actual & required) != required) {
+        return unexpected(err("cell.permission_denied"));
+    }
+    return {};
+}
+
+struct PgConn {
+    PGconn* raw{};
+    std::string instance;
+
+    ~PgConn() {
+        if (raw) PQfinish(raw);
+    }
+};
+
+void notice_noop(void*, const char*) {}
+
+std::string read_instance_identifier(PGconn* conn) {
+    auto cluster = simple_query(conn, "SELECT NULLIF(current_setting('cluster_name', true), '')");
+    if (cluster && PQntuples(*cluster) == 1 && !PQgetisnull(cluster->get(), 0, 0)) {
+        const std::string name = text_at(cluster->get(), 0, 0);
+        if (std::any_of(name.begin(), name.end(), [](char c) { return c != ' ' && c != '\t'; })) {
+            return "cluster_name/" + name;
+        }
+    }
+    auto system = simple_query(conn, "SELECT system_identifier::text FROM pg_control_system()");
+    if (system && PQntuples(*system) == 1 && !PQgetisnull(system->get(), 0, 0)) {
+        const std::string identifier = text_at(system->get(), 0, 0);
+        if (!identifier.empty()) return "system_identifier/" + identifier;
+    }
+    // Explicitly degraded: still a real database instance, but no stable public identifier
+    // was readable. Never upgrade this to replica/HA evidence.
+    return "degraded/instance-identifier-unavailable";
+}
+
+Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& options) {
+    const std::string timeout = std::to_string(std::max(1, options.connect_timeout_seconds));
+    const char* keys[] = {"dbname", "connect_timeout", "application_name", "client_encoding", nullptr};
+    const char* values[] = {options.connection_string.c_str(), timeout.c_str(), "oly-cell-pg", "UTF8",
+                            nullptr};
+    PGconn* raw = PQconnectdbParams(keys, values, 1);
+    if (!raw) return unexpected(err("cell.connect_failed", "out of memory"));
+    std::unique_ptr<PgConn> connection(new PgConn{raw, {}});
+    if (PQstatus(raw) != CONNECTION_OK) {
+        const char* message = PQerrorMessage(raw);
+        Error failure = err("cell.connect_failed", message ? message : "connection failed");
+        connection.reset();
+        return unexpected(std::move(failure));
+    }
+    PQsetNoticeProcessor(raw, notice_noop, nullptr);
+    if (PQserverVersion(raw) < 170000) {
+        Error failure = err("cell.unsupported_server", "PostgreSQL 17+ required");
+        connection.reset();
+        return unexpected(std::move(failure));
+    }
+    connection->instance = read_instance_identifier(raw);
+    if (options.verify_schema) {
+        auto schema = simple_query(raw,
+            "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 1");
+        if (!schema) {
+            Error failure = err("cell.schema_missing", schema.error().message);
+            connection.reset();
+            return unexpected(std::move(failure));
+        }
+        if (PQntuples(*schema) != 1) {
+            Error failure = err("cell.schema_missing", "schema_migrations row 1 missing");
+            connection.reset();
+            return unexpected(std::move(failure));
+        }
+        if (text_at(schema->get(), 0, 0) != cell_schema_candidate) {
+            Error failure = err("cell.schema_missing", "schema candidate mismatch");
+            connection.reset();
+            return unexpected(std::move(failure));
+        }
+    }
+    return connection;
+}
+
+void abort_transaction(PGconn* conn) {
+    if (!conn) return;
+    PGresult* result = PQexec(conn, "ROLLBACK");
+    if (result) PQclear(result);
+}
+
+Result<void> begin_transaction(PGconn* conn, const PostgresStoreOptions& options, bool read_only) {
+    auto begin = simple_query(conn, read_only ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+    if (!begin) return unexpected(begin.error());
+    auto bytea = simple_query(conn, "SET LOCAL bytea_output = 'hex'");
+    if (!bytea) return unexpected(bytea.error());
+    if (!read_only) {
+        // Do not silently downgrade a primary configured for remote_write/remote_apply.
+        // Only off/local (which do not guarantee a local WAL flush) are upgraded to on.
+        auto mode_query = simple_query(conn, "SHOW synchronous_commit");
+        if (!mode_query) return unexpected(mode_query.error());
+        const std::string mode =
+            PQntuples(*mode_query) == 1 ? text_at(mode_query->get(), 0, 0) : std::string{};
+        if (mode.empty() || mode == "off" || mode == "local") {
+            auto synchronous = simple_query(conn, "SET LOCAL synchronous_commit = on");
+            if (!synchronous) return unexpected(synchronous.error());
+        }
+    }
+    if (options.statement_timeout_ms > 0) {
+        const std::string sql =
+            "SET LOCAL statement_timeout = " + std::to_string(options.statement_timeout_ms);
+        auto timeout = simple_query(conn, sql.c_str());
+        if (!timeout) return unexpected(timeout.error());
+    }
+    if (options.lock_timeout_ms > 0) {
+        const std::string sql = "SET LOCAL lock_timeout = " + std::to_string(options.lock_timeout_ms);
+        auto timeout = simple_query(conn, sql.c_str());
+        if (!timeout) return unexpected(timeout.error());
+    }
+    return {};
+}
+
+Result<void> finish_read_transaction(PGconn* conn) {
+    auto commit = simple_query(conn, "COMMIT");
+    if (!commit) return unexpected(commit.error());
+    return {};
+}
+
+struct CommitAttempt {
+    PgCommitObservation observation{PgCommitObservation::unknown};
+    Error error;
+    bool drop_connection{};
+};
+
+// COMMIT is special: only a successful COMMIT reply is confirmation. Any ERROR reply
+// from a healthy, idle connection proves the transaction was rolled back. Anything else
+// (lost connection, cancel/timeout, malformed reply) is unknown, never failure.
+CommitAttempt try_commit(PGconn* conn) {
+    PGresult* raw = PQexec(conn, "COMMIT");
+    if (!raw) {
+        const char* message = PQerrorMessage(conn);
+        return {PgCommitObservation::unknown,
+                err("cell.commit_unknown", message ? message : "COMMIT reply lost"), true};
+    }
+    PgResult result(raw);
+    (void)result; // RAII owner; all inspection goes through the raw pointer above.
+    const auto status = PQresultStatus(raw);
+    const bool healthy = PQstatus(conn) == CONNECTION_OK;
+    const bool idle = PQtransactionStatus(conn) == PQTRANS_IDLE;
+    const char* state_field = PQresultErrorField(raw, PG_DIAG_SQLSTATE);
+    const std::string sqlstate = state_field ? state_field : std::string{};
+
+    PgCommitReplyKind kind = PgCommitReplyKind::unexpected_status;
+    if (status == PGRES_COMMAND_OK) kind = PgCommitReplyKind::command_ok;
+    else if (status == PGRES_FATAL_ERROR) kind = PgCommitReplyKind::server_error;
+
+    const auto observation = classify_pg_commit_reply(kind, healthy, idle, sqlstate);
+    if (observation == PgCommitObservation::confirmed) {
+        return {observation, {}, false};
+    }
+    if (observation == PgCommitObservation::not_committed) {
+        return {observation, pg_error(raw), false};
+    }
+    Error failure = status == PGRES_FATAL_ERROR
+                        ? pg_error(raw)
+                        : err("cell.commit_unknown", "unexpected COMMIT status");
+    failure.code = "cell.commit_unknown";
+    return {observation, std::move(failure), true};
+}
+
+Result<CommitEvidence> collect_evidence(PGconn* conn, const std::string& instance,
+                                        std::uint64_t role_generation) {
+    auto position = simple_query(conn, "SELECT pg_current_wal_flush_lsn()::text");
+    if (!position) return unexpected(position.error());
+    if (PQntuples(*position) != 1 || PQgetisnull(position->get(), 0, 0)) {
+        return unexpected(err("cell.wal_position_unavailable", "pg_current_wal_flush_lsn is NULL"));
+    }
+    std::string commit_position = text_at(position->get(), 0, 0);
+    if (commit_position.empty()) {
+        return unexpected(err("cell.wal_position_unavailable", "pg_current_wal_flush_lsn is empty"));
+    }
+    return CommitEvidence{Durability::local_flush, instance,
+                          Generation{static_cast<std::int64_t>(role_generation)},
+                          std::move(commit_position)};
+}
+
+struct ReceiptRow {
+    Receipt receipt;
+    std::int32_t partition_id{};
+};
+
+constexpr const char* kReceiptColumns =
+    "tenant_id, principal_id, stream_id, action, command_id, partition_id, "
+    "identity_version, issuer_generation, issued_at_ms, admission_until_ms, "
+    "identity_authentication, digest_version, request_digest, state::text, "
+    "accepted_at_ms, execution_deadline_ms, terminal_at_ms, retain_until_ms, "
+    "result_head_seq, result_state_revision, result_policy_revision, "
+    "result_acl_revision, result_code, result, reconciliation_pending";
+
+std::string receipt_select_sql(bool for_update) {
+    std::string sql = "SELECT ";
+    sql += kReceiptColumns;
+    sql += " FROM oly_cell.receipts WHERE tenant_id = $1 AND principal_id = $2 "
+           "AND stream_id = $3 AND action = $4 AND command_id = $5";
+    if (for_update) sql += " FOR UPDATE";
+    return sql;
+}
+
+Result<ReceiptRow> receipt_from_row(const PGresult* result, int row) {
+    ReceiptRow out;
+    auto tenant = id_at<TenantId>(result, row, 0);
+    auto principal = id_at<PrincipalId>(result, row, 1);
+    auto stream = id_at<StreamId>(result, row, 2);
+    auto command = id_at<CommandId>(result, row, 4);
+    auto authentication = content_at(result, row, 10);
+    auto digest = content_at(result, row, 12);
+    auto state = command_state_from(text_at(result, row, 13));
+    auto accepted = i64_at(result, row, 14);
+    auto deadline = optional_i64_at(result, row, 15);
+    auto terminal = optional_i64_at(result, row, 16);
+    auto retain = optional_i64_at(result, row, 17);
+    auto result_head = optional_i64_at(result, row, 18);
+    auto result_state = optional_i64_at(result, row, 19);
+    auto result_policy = optional_i64_at(result, row, 20);
+    auto result_acl = optional_i64_at(result, row, 21);
+    auto reconciliation = bool_at(result, row, 24);
+    const std::string result_code = text_at(result, row, 22);
+    auto result_bytes = bytea_at(result, row, 23);
+    auto partition = i64_at(result, row, 5);
+    auto identity_version = i64_at(result, row, 6);
+    auto issuer_generation = i64_at(result, row, 7);
+    auto issued_at = i64_at(result, row, 8);
+    auto admission_until = i64_at(result, row, 9);
+    auto digest_version = i64_at(result, row, 11);
+
+    if (!tenant) return unexpected(tenant.error());
+    if (!principal) return unexpected(principal.error());
+    if (!stream) return unexpected(stream.error());
+    if (!command) return unexpected(command.error());
+    if (!authentication) return unexpected(authentication.error());
+    if (!digest) return unexpected(digest.error());
+    if (!state) return unexpected(err("cell.storage_corrupt", "unknown command state"));
+    if (!accepted) return unexpected(accepted.error());
+    if (!deadline) return unexpected(deadline.error());
+    if (!terminal) return unexpected(terminal.error());
+    if (!retain) return unexpected(retain.error());
+    if (!result_head) return unexpected(result_head.error());
+    if (!result_state) return unexpected(result_state.error());
+    if (!result_policy) return unexpected(result_policy.error());
+    if (!result_acl) return unexpected(result_acl.error());
+    if (!reconciliation) return unexpected(reconciliation.error());
+    if (!result_bytes) return unexpected(result_bytes.error());
+    if (!partition) return unexpected(partition.error());
+    if (!identity_version) return unexpected(identity_version.error());
+    if (!issuer_generation) return unexpected(issuer_generation.error());
+    if (!issued_at) return unexpected(issued_at.error());
+    if (!admission_until) return unexpected(admission_until.error());
+    if (!digest_version) return unexpected(digest_version.error());
+
+    out.receipt.identity.format = static_cast<std::uint32_t>(*identity_version);
+    out.receipt.identity.key.resource = {*tenant, *stream};
+    out.receipt.identity.key.principal = *principal;
+    out.receipt.identity.key.action = text_at(result, row, 3);
+    out.receipt.identity.key.command = *command;
+    out.receipt.identity.issuer_generation = Generation{*issuer_generation};
+    out.receipt.identity.issued_at = UnixMillis{*issued_at};
+    out.receipt.identity.admission_until = UnixMillis{*admission_until};
+    out.receipt.identity.authentication = *authentication;
+    out.receipt.digest.version = static_cast<std::uint32_t>(*digest_version);
+    out.receipt.digest.hash = *digest;
+    out.receipt.state = *state;
+    out.receipt.accepted_at = UnixMillis{*accepted};
+    if (*deadline) out.receipt.execution_deadline = UnixMillis{**deadline};
+    if (*terminal) out.receipt.terminal_at = UnixMillis{**terminal};
+    if (*retain) out.receipt.retain_until = UnixMillis{**retain};
+    const bool any_version = *result_head || *result_state || *result_policy || *result_acl;
+    const bool all_version = *result_head && *result_state && *result_policy && *result_acl;
+    if (any_version && !all_version) {
+        return unexpected(err("cell.storage_corrupt", "partial result version"));
+    }
+    if (all_version) {
+        out.receipt.result_version = StreamVersion{Sequence{**result_head}, Revision{**result_state},
+                                                   Revision{**result_policy}, Revision{**result_acl}};
+    }
+    out.receipt.result_code = result_code;
+    out.receipt.result = std::move(*result_bytes);
+    out.receipt.reconciliation_pending = *reconciliation;
+    out.partition_id = static_cast<std::int32_t>(*partition);
+    return out;
+}
+
+bool same_identity(const CommandIdentity& a, const CommandIdentity& b) {
+    return a.format == b.format && a.key == b.key && a.issuer_generation == b.issuer_generation &&
+           a.issued_at == b.issued_at && a.admission_until == b.admission_until &&
+           a.authentication == b.authentication;
+}
+
+struct AccountKey {
+    std::int32_t partition{};
+    std::string principal; // raw 16 bytes
+    std::string unit;
+
+    friend bool operator<(const AccountKey& a, const AccountKey& b) {
+        return std::tie(a.partition, a.principal, a.unit) <
+               std::tie(b.partition, b.principal, b.unit);
+    }
+};
+
+std::string raw_id(const auto& id) {
+    const auto& bytes = id.bytes();
+    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+constexpr const char* kQuotaLockSql =
+    "SELECT limit_amount, used_amount, reserved_amount FROM oly_cell.quota_accounts "
+    "WHERE tenant_id = $1 AND partition_id = $2 AND principal_id = $3 AND unit = $4 FOR UPDATE";
+
+constexpr const char* kReservationMetaSql =
+    "SELECT partition_id, principal_id, unit, state::text FROM oly_cell.charge_reservations "
+    "WHERE tenant_id = $1 AND ticket_id = $2";
+
+// Locks every quota account touched by the batch in deterministic (partition, principal,
+// unit) order before any charge row is written. Trigger-driven accounting otherwise locks
+// rows in caller order and can deadlock across concurrent commits.
+Result<void> lock_quota_scope(PGconn* conn, const CommitBatch& batch,
+                              std::int32_t partition) {
+    std::map<AccountKey, std::int64_t> required;
+    std::map<std::string, AccountKey> batch_tickets;
+
+    const auto add_required = [&](const AccountKey& key, std::int64_t amount) -> Result<void> {
+        auto& total = required[key];
+        if (amount < 0 || total > std::numeric_limits<std::int64_t>::max() - amount) {
+            return unexpected(err("cell.invalid_reservation", "charge amount overflow"));
+        }
+        total += amount;
+        return {};
+    };
+
+    for (const auto& reservation : batch.reservations) {
+        AccountKey key{partition, raw_id(reservation.principal), reservation.unit};
+        batch_tickets.emplace(raw_id(reservation.ticket), key);
+        auto added = add_required(key, reservation.amount);
+        if (!added) return unexpected(added.error());
+    }
+
+    for (const auto& settlement : batch.settlements) {
+        if (batch_tickets.contains(raw_id(settlement.ticket))) continue;
+        Params params;
+        params.add_id(batch.identity.key.resource.tenant);
+        params.add_id(settlement.ticket);
+        auto meta = exec_params(conn, kReservationMetaSql, params);
+        if (!meta) return unexpected(meta.error());
+        if (PQntuples(*meta) != 1) {
+            return unexpected(err("cell.reservation_missing", settlement.ticket.str()));
+        }
+        if (text_at(meta->get(), 0, 3) != "reserved") {
+            return unexpected(err("cell.reservation_conflict", settlement.ticket.str()));
+        }
+        auto meta_partition = i64_at(meta->get(), 0, 0);
+        auto meta_principal = id_at<PrincipalId>(meta->get(), 0, 1);
+        if (!meta_partition) return unexpected(meta_partition.error());
+        if (!meta_principal) return unexpected(meta_principal.error());
+        AccountKey key{static_cast<std::int32_t>(*meta_partition), raw_id(*meta_principal),
+                       text_at(meta->get(), 0, 2)};
+        required.emplace(key, 0);
+    }
+
+    for (const auto& [key, amount] : required) {
+        Params params;
+        params.add_id(batch.identity.key.resource.tenant);
+        params.add_i32(key.partition);
+        Ulid::Bytes principal{};
+        for (std::size_t i = 0; i < key.principal.size() && i < principal.size(); ++i) {
+            principal[i] = static_cast<std::byte>(key.principal[i]);
+        }
+        params.add_id(PrincipalId::from_bytes(principal));
+        params.add(key.unit);
+        auto quota = exec_params(conn, kQuotaLockSql, params);
+        if (!quota) return unexpected(quota.error());
+        if (PQntuples(*quota) != 1) {
+            return unexpected(err("cell.quota_exhausted", "quota account missing for unit " + key.unit));
+        }
+        auto limit = i64_at(quota->get(), 0, 0);
+        auto used = i64_at(quota->get(), 0, 1);
+        auto reserved = i64_at(quota->get(), 0, 2);
+        if (!limit) return unexpected(limit.error());
+        if (!used) return unexpected(used.error());
+        if (!reserved) return unexpected(reserved.error());
+        const std::int64_t available = *limit - *used - *reserved;
+        if (amount > available) {
+            return unexpected(err("cell.quota_exhausted",
+                                  "unit " + key.unit + " needs " + std::to_string(amount) +
+                                      " available " + std::to_string(available)));
+        }
+    }
+    return {};
+}
+
+constexpr const char* kReceiptInsertSql =
+    "INSERT INTO oly_cell.receipts ("
+    "tenant_id, principal_id, stream_id, action, command_id, partition_id, "
+    "identity_version, issuer_generation, issued_at_ms, admission_until_ms, "
+    "identity_authentication, digest_version, request_digest, state, "
+    "accepted_at_ms, execution_deadline_ms, terminal_at_ms, retain_until_ms, "
+    "result_code, result, reconciliation_pending) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, "
+    "'accepted', oly_cell.wall_ms(), $14, NULL, NULL, '', ''::bytea, false) "
+    "RETURNING accepted_at_ms";
+
+constexpr const char* kInboxInsertSql =
+    "INSERT INTO oly_cell.inbox ("
+    "tenant_id, principal_id, stream_id, action, command_id, state, ready_at_ms, "
+    "input_schema, canonical_input, generation, claim_until_ms) "
+    "VALUES ($1, $2, $3, $4, $5, 'accepted', oly_cell.wall_ms(), 1, $6, 1, NULL)";
+
+constexpr const char* kPartitionLockSql =
+    "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions "
+    "WHERE partition_id = $1 FOR SHARE";
+constexpr const char* kPartitionReadSql =
+    "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions WHERE partition_id = $1";
+constexpr const char* kStreamLockSql =
+    "SELECT head_seq, state_revision, policy_revision, acl_revision, lifecycle::text, current_state "
+    "FROM oly_cell.stream_heads WHERE tenant_id = $1 AND stream_id = $2 FOR UPDATE";
+constexpr const char* kStreamReadSql =
+    "SELECT head_seq, state_revision, policy_revision, acl_revision, lifecycle::text, current_state "
+    "FROM oly_cell.stream_heads WHERE tenant_id = $1 AND stream_id = $2";
+constexpr const char* kAclReadSql =
+    "SELECT permissions FROM oly_cell.acl "
+    "WHERE tenant_id = $1 AND stream_id = $2 AND principal_id = $3";
+constexpr const char* kIssuerReadSql =
+    "SELECT issue_from_ms, issue_until_ms, max_window_ms, issuance_enabled "
+    "FROM oly_cell.identity_issuers WHERE tenant_id = $1 AND generation = $2";
+constexpr const char* kHeadUpdateSql =
+    "UPDATE oly_cell.stream_heads SET head_seq = $3, state_revision = $4, "
+    "policy_revision = $5, acl_revision = $6, lifecycle = $7::oly_cell.lifecycle, "
+    "current_state = $8 WHERE tenant_id = $1 AND stream_id = $2 RETURNING head_seq";
+constexpr const char* kFactInsertSql =
+    "INSERT INTO oly_cell.facts ("
+    "tenant_id, stream_id, seq, event_id, origin_principal_id, origin_action, "
+    "origin_command_id, schema_version, kind, caused_by, payload, committed_at_ms) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, oly_cell.wall_ms())";
+constexpr const char* kAclUpsertSql =
+    "INSERT INTO oly_cell.acl (tenant_id, stream_id, principal_id, permissions, revision) "
+    "VALUES ($1, $2, $3, $4, $5) "
+    "ON CONFLICT (tenant_id, stream_id, principal_id) "
+    "DO UPDATE SET permissions = EXCLUDED.permissions, revision = EXCLUDED.revision";
+constexpr const char* kReceiptUpdateSql =
+    "UPDATE oly_cell.receipts SET state = $6::oly_cell.command_state, "
+    "terminal_at_ms = oly_cell.wall_ms(), retain_until_ms = $7, "
+    "result_head_seq = $8, result_state_revision = $9, result_policy_revision = $10, "
+    "result_acl_revision = $11, result_code = $12, result = $13, "
+    "reconciliation_pending = false "
+    "WHERE tenant_id = $1 AND principal_id = $2 AND stream_id = $3 AND action = $4 "
+    "AND command_id = $5 RETURNING terminal_at_ms";
+constexpr const char* kInboxUpdateSql =
+    "UPDATE oly_cell.inbox SET state = $6::oly_cell.command_state, claim_until_ms = NULL "
+    "WHERE tenant_id = $1 AND principal_id = $2 AND stream_id = $3 AND action = $4 "
+    "AND command_id = $5 RETURNING 1";
+constexpr const char* kReservationInsertSql =
+    "INSERT INTO oly_cell.charge_reservations ("
+    "tenant_id, ticket_id, partition_id, principal_id, unit, origin_principal_id, "
+    "stream_id, origin_action, origin_command_id, reserved_amount, actual_amount, "
+    "state, settled_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, "
+    "NULL, 'reserved', NULL)";
+constexpr const char* kSettlementUpdateSql =
+    "UPDATE oly_cell.charge_reservations SET state = $3::oly_cell.charge_state, "
+    "actual_amount = $4, settled_at_ms = oly_cell.wall_ms() "
+    "WHERE tenant_id = $1 AND ticket_id = $2 AND state = 'reserved' RETURNING state::text";
+constexpr const char* kTaskInsertSql =
+    "INSERT INTO oly_cell.tasks ("
+    "tenant_id, task_id, stream_id, partition_id, origin_principal_id, origin_action, "
+    "origin_command_id, state, generation, attempt, ready_at_ms, execution_deadline_ms, "
+    "claim_until_ms, ticket_id, input_schema, input, result) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready', 1, 0, $8, $9, NULL, $10, 1, $11, NULL)";
+constexpr const char* kOutboxInsertSql =
+    "INSERT INTO oly_cell.outbox ("
+    "tenant_id, outbox_id, stream_id, partition_id, origin_principal_id, origin_action, "
+    "origin_command_id, task_id, generation, state, effect_key, payload, claim_until_ms) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 'pending', $9, $10, NULL)";
+constexpr const char* kHistoryFactsSql =
+    "SELECT tenant_id, stream_id, seq, event_id, origin_principal_id, origin_action, "
+    "origin_command_id, schema_version, kind, caused_by, payload FROM oly_cell.facts "
+    "WHERE tenant_id = $1 AND stream_id = $2 AND seq > $3 AND seq <= $4 "
+    "ORDER BY seq LIMIT $5";
+
+} // namespace
+
+PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool connection_healthy,
+                                             bool transaction_idle, std::string_view sqlstate) {
+    if (reply == PgCommitReplyKind::command_ok) return PgCommitObservation::confirmed;
+    if (reply != PgCommitReplyKind::server_error) return PgCommitObservation::unknown;
+    // Only a server-side ERROR on a healthy, idle connection positively proves that the
+    // transaction did not commit. Timeouts/cancels/shutdowns/class-08 are unknown.
+    if (!connection_healthy || !transaction_idle || sqlstate.empty()) {
+        return PgCommitObservation::unknown;
+    }
+    if (is_class_08(sqlstate) || is_cancel_or_shutdown(sqlstate)) {
+        return PgCommitObservation::unknown;
+    }
+    return PgCommitObservation::not_committed;
+}
+
+struct PostgresCellStore::Impl {
+    explicit Impl(PostgresStoreOptions options_in) : options(std::move(options_in)) {}
+
+    Result<void> ensure_connected() {
+        if (conn && PQstatus(conn->raw) == CONNECTION_OK) {
+            if (PQtransactionStatus(conn->raw) == PQTRANS_IDLE) return {};
+            // A previous operation must never leak an open transaction into the next call.
+            abort_transaction(conn->raw);
+            if (PQstatus(conn->raw) == CONNECTION_OK &&
+                PQtransactionStatus(conn->raw) == PQTRANS_IDLE) {
+                return {};
+            }
+        }
+        if (conn) conn.reset();
+        auto replacement = make_connection(options);
+        if (!replacement) return unexpected(replacement.error());
+        conn = std::move(*replacement);
+        return {};
+    }
+
+    void drop_connection() noexcept { conn.reset(); }
+
+    PostgresStoreOptions options;
+    std::mutex mutex;
+    std::unique_ptr<PgConn> conn;
+};
+
+PostgresCellStore::PostgresCellStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+PostgresCellStore::~PostgresCellStore() = default;
+
+Result<std::unique_ptr<PostgresCellStore>> PostgresCellStore::open(PostgresStoreOptions options) {
+    if (options.connection_string.empty()) {
+        return unexpected(err("cell.invalid_dsn", "connection string is empty"));
+    }
+    if (options.connect_timeout_seconds < 0 || options.statement_timeout_ms < 0 ||
+        options.lock_timeout_ms < 0) {
+        return unexpected(err("cell.invalid_options", "timeouts must be non-negative"));
+    }
+    auto impl = std::make_unique<Impl>(std::move(options));
+    auto connection = make_connection(impl->options);
+    if (!connection) return unexpected(connection.error());
+    impl->conn = std::move(*connection);
+    return std::unique_ptr<PostgresCellStore>(new PostgresCellStore(std::move(impl)));
+}
+
+Result<AuthorityRead> PostgresCellStore::authority(const StreamKey& stream, PrincipalId reader,
+                                                   std::uint64_t required_permissions) {
+    if (stream.tenant.is_nil() || stream.stream.is_nil() || reader.is_nil()) {
+        return unexpected(err("cell.invalid_command"));
+    }
+    auto required = check_required_permissions(required_permissions);
+    if (!required) return unexpected(required.error());
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<AuthorityRead> {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    const PartitionId partition = partition_for(stream);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionReadSql, partition_params);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    auto cell_id = id_at<CellId>(owner->get(), 0, 0);
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!cell_id) return fail(cell_id.error());
+    if (!epoch) return fail(epoch.error());
+    if (!phase) return fail(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active) {
+        return fail(err("cell.stale_owner", "partition is not ACTIVE"));
+    }
+    if (*epoch <= 0) return fail(err("cell.stale_owner", "invalid owner epoch"));
+
+    Params stream_params;
+    stream_params.add_id(stream.tenant);
+    stream_params.add_id(stream.stream);
+    auto head = exec_params(conn, kStreamReadSql, stream_params);
+    if (!head) return fail(head.error());
+    if (PQntuples(*head) != 1) return fail(err("cell.stream_missing"));
+    auto head_seq = i64_at(head->get(), 0, 0);
+    auto state_rev = i64_at(head->get(), 0, 1);
+    auto policy_rev = i64_at(head->get(), 0, 2);
+    auto acl_rev = i64_at(head->get(), 0, 3);
+    auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+    if (!head_seq) return fail(head_seq.error());
+    if (!state_rev) return fail(state_rev.error());
+    if (!policy_rev) return fail(policy_rev.error());
+    if (!acl_rev) return fail(acl_rev.error());
+    if (!lifecycle) return fail(err("cell.storage_corrupt", "unknown lifecycle"));
+    if (*lifecycle != Lifecycle::active) return fail(err("cell.lifecycle_denied"));
+
+    Params acl_params;
+    acl_params.add_id(stream.tenant);
+    acl_params.add_id(stream.stream);
+    acl_params.add_id(reader);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return fail(acl.error());
+    if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
+    auto permissions = i64_at(acl->get(), 0, 0);
+    if (!permissions) return fail(permissions.error());
+    if (*permissions < 0) return fail(err("cell.storage_corrupt", "negative permissions"));
+    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions), required_permissions);
+    if (!allowed) return fail(allowed.error());
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    if (!evidence) return fail(evidence.error());
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+
+    AuthorityRead out;
+    out.snapshot.owner = {partition, *cell_id, OwnerEpoch{*epoch}, PartitionPhase::active};
+    out.snapshot.version = {Sequence{*head_seq}, Revision{*state_rev}, Revision{*policy_rev},
+                            Revision{*acl_rev}};
+    out.snapshot.lifecycle = *lifecycle;
+    out.snapshot.permissions = static_cast<std::uint64_t>(*permissions);
+    out.evidence = std::move(*evidence);
+    return out;
+}
+
+WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
+    const CommandIdentity& identity = request.identity;
+    auto shape = validate_identity_shape(identity);
+    if (!shape) return NotCommitted{shape.error()};
+    if (request.digest.version != request_digest_version || request.digest.hash.is_nil()) {
+        return NotCommitted{err("cell.invalid_command", "invalid request digest")};
+    }
+    if (request.guard.partition != partition_for(identity.key.resource) ||
+        request.guard.epoch.value <= 0 || request.guard.expected.head.value < 0 ||
+        request.guard.expected.state.value < 0 || request.guard.expected.policy.value < 0 ||
+        request.guard.expected.acl.value < 0 || request.guard.required_permissions == 0 ||
+        (request.guard.required_permissions & permission_bit_63) != 0) {
+        return NotCommitted{err("cell.invalid_admission", "invalid commit guard")};
+    }
+    if (request.canonical_input.size() > max_canonical_input_bytes) {
+        return NotCommitted{err("cell.commit_too_large", "canonical input exceeds 1 MiB")};
+    }
+    if (request.execution_deadline && request.execution_deadline->value < 0) {
+        return NotCommitted{err("cell.invalid_admission", "negative execution deadline")};
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> WriteOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> WriteOutcome {
+        return UnknownCommit{identity.key, std::move(error)};
+    };
+
+    const PartitionId partition = partition_for(identity.key.resource);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!epoch) return reject(epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *epoch != request.guard.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    Params stream_params;
+    stream_params.add_id(identity.key.resource.tenant);
+    stream_params.add_id(identity.key.resource.stream);
+    auto head = exec_params(conn, kStreamLockSql, stream_params);
+    if (!head) return reject(head.error());
+    if (PQntuples(*head) != 1) return reject(err("cell.stream_missing"));
+    auto head_seq = i64_at(head->get(), 0, 0);
+    auto state_rev = i64_at(head->get(), 0, 1);
+    auto policy_rev = i64_at(head->get(), 0, 2);
+    auto acl_rev = i64_at(head->get(), 0, 3);
+    auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+    if (!head_seq) return reject(head_seq.error());
+    if (!state_rev) return reject(state_rev.error());
+    if (!policy_rev) return reject(policy_rev.error());
+    if (!acl_rev) return reject(acl_rev.error());
+    if (!lifecycle) return reject(err("cell.storage_corrupt", "unknown lifecycle"));
+
+    Params receipt_params;
+    receipt_params.add_id(identity.key.resource.tenant);
+    receipt_params.add_id(identity.key.principal);
+    receipt_params.add_id(identity.key.resource.stream);
+    receipt_params.add(identity.key.action);
+    receipt_params.add_id(identity.key.command);
+    const std::string receipt_query = receipt_select_sql(true);
+    auto existing = exec_params(conn, receipt_query.c_str(), receipt_params);
+    if (!existing) return reject(existing.error());
+
+    if (PQntuples(*existing) == 1) {
+        auto row = receipt_from_row(existing->get(), 0);
+        if (!row) return reject(row.error());
+        auto retry = validate_retry(row->receipt, identity, request.digest);
+        if (!retry) return reject(retry.error());
+        auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+        if (!evidence) return reject(evidence.error());
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) impl_->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) {
+            return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true};
+        }
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+
+    if ((*head_seq != request.guard.expected.head.value) ||
+        (*state_rev != request.guard.expected.state.value) ||
+        (*policy_rev != request.guard.expected.policy.value) ||
+        (*acl_rev != request.guard.expected.acl.value)) {
+        return reject(err("cell.version_conflict"));
+    }
+    if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
+
+    Params acl_params;
+    acl_params.add_id(identity.key.resource.tenant);
+    acl_params.add_id(identity.key.resource.stream);
+    acl_params.add_id(identity.key.principal);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return reject(acl.error());
+    if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
+    auto permissions = i64_at(acl->get(), 0, 0);
+    if (!permissions) return reject(permissions.error());
+    if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
+    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
+                                     request.guard.required_permissions);
+    if (!allowed) return reject(allowed.error());
+
+    Params issuer_params;
+    issuer_params.add_id(identity.key.resource.tenant);
+    issuer_params.add_i64(identity.issuer_generation.value);
+    auto issuer = exec_params(conn, kIssuerReadSql, issuer_params);
+    if (!issuer) return reject(issuer.error());
+    if (PQntuples(*issuer) != 1) return reject(err("cell.issuer_unknown"));
+    auto issue_from = i64_at(issuer->get(), 0, 0);
+    auto issue_until = i64_at(issuer->get(), 0, 1);
+    auto max_window = i64_at(issuer->get(), 0, 2);
+    auto enabled = bool_at(issuer->get(), 0, 3);
+    if (!issue_from) return reject(issue_from.error());
+    if (!issue_until) return reject(issue_until.error());
+    if (!max_window) return reject(max_window.error());
+    if (!enabled) return reject(enabled.error());
+    if (!*enabled) return reject(err("cell.issuer_disabled"));
+    if (identity.issued_at.value < *issue_from) {
+        return reject(err("cell.identity_not_yet_valid"));
+    }
+    if (identity.issued_at.value >= *issue_until) {
+        return reject(err("cell.identity_expired", "issuer generation window closed"));
+    }
+    if (identity.admission_until.value - identity.issued_at.value > *max_window) {
+        return reject(err("cell.identity_window_too_large"));
+    }
+
+    auto now_query = simple_query(conn, "SELECT oly_cell.wall_ms()");
+    if (!now_query) return reject(now_query.error());
+    auto now = i64_at(now_query->get(), 0, 0);
+    if (!now) return reject(now.error());
+    if (*now < identity.issued_at.value) return reject(err("cell.identity_not_yet_valid"));
+    if (*now >= identity.admission_until.value) return reject(err("cell.identity_expired"));
+
+    Params insert_params;
+    insert_params.add_id(identity.key.resource.tenant);
+    insert_params.add_id(identity.key.principal);
+    insert_params.add_id(identity.key.resource.stream);
+    insert_params.add(identity.key.action);
+    insert_params.add_id(identity.key.command);
+    insert_params.add_i32(static_cast<std::int32_t>(partition.value));
+    insert_params.add_i64(static_cast<std::int64_t>(identity.format));
+    insert_params.add_i64(identity.issuer_generation.value);
+    insert_params.add_i64(identity.issued_at.value);
+    insert_params.add_i64(identity.admission_until.value);
+    insert_params.add_content(identity.authentication);
+    insert_params.add_i64(static_cast<std::int64_t>(request.digest.version));
+    insert_params.add_content(request.digest.hash);
+    insert_params.add_optional_i64(
+        request.execution_deadline
+            ? std::optional<std::int64_t>{request.execution_deadline->value}
+            : std::optional<std::int64_t>{});
+    auto inserted = exec_params(conn, kReceiptInsertSql, insert_params);
+    if (!inserted) return reject(inserted.error());
+    if (PQntuples(*inserted) != 1) return reject(err("cell.storage_error", "receipt insert returned no row"));
+    auto accepted_at = i64_at(inserted->get(), 0, 0);
+    if (!accepted_at) return reject(accepted_at.error());
+
+    Params inbox_params;
+    inbox_params.add_id(identity.key.resource.tenant);
+    inbox_params.add_id(identity.key.principal);
+    inbox_params.add_id(identity.key.resource.stream);
+    inbox_params.add(identity.key.action);
+    inbox_params.add_id(identity.key.command);
+    inbox_params.add_bytes(request.canonical_input);
+    auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
+    if (!inbox) return reject(inbox.error());
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    if (!evidence) return reject(evidence.error());
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) impl_->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+
+    Receipt receipt;
+    receipt.identity = identity;
+    receipt.digest = request.digest;
+    receipt.state = CommandState::accepted;
+    receipt.accepted_at = UnixMillis{*accepted_at};
+    if (request.execution_deadline) receipt.execution_deadline = *request.execution_deadline;
+    receipt.result_code = {};
+    receipt.result = {};
+    receipt.reconciliation_pending = false;
+    return ConfirmedReceipt{std::move(receipt), std::move(*evidence), false};
+}
+
+WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
+    auto shape = validate_batch(batch);
+    if (!shape) return NotCommitted{shape.error()};
+    auto identity_shape = validate_identity_shape(batch.identity);
+    if (!identity_shape) return NotCommitted{identity_shape.error()};
+    auto required = check_required_permissions(batch.guard.required_permissions);
+    if (!required) return NotCommitted{required.error()};
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> WriteOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> WriteOutcome {
+        return UnknownCommit{batch.identity.key, std::move(error)};
+    };
+
+    const auto& key = batch.identity.key;
+    const std::int32_t partition_id = static_cast<std::int32_t>(batch.guard.partition.value);
+
+    Params partition_params;
+    partition_params.add_i32(partition_id);
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!epoch) return reject(epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *epoch != batch.guard.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    Params stream_params;
+    stream_params.add_id(key.resource.tenant);
+    stream_params.add_id(key.resource.stream);
+    auto head = exec_params(conn, kStreamLockSql, stream_params);
+    if (!head) return reject(head.error());
+    if (PQntuples(*head) != 1) return reject(err("cell.stream_missing"));
+    auto head_seq = i64_at(head->get(), 0, 0);
+    auto state_rev = i64_at(head->get(), 0, 1);
+    auto policy_rev = i64_at(head->get(), 0, 2);
+    auto acl_rev = i64_at(head->get(), 0, 3);
+    auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+    auto old_state = bytea_at(head->get(), 0, 5);
+    if (!head_seq) return reject(head_seq.error());
+    if (!state_rev) return reject(state_rev.error());
+    if (!policy_rev) return reject(policy_rev.error());
+    if (!acl_rev) return reject(acl_rev.error());
+    if (!lifecycle) return reject(err("cell.storage_corrupt", "unknown lifecycle"));
+    if (!old_state) return reject(old_state.error());
+
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const std::string receipt_query = receipt_select_sql(true);
+    auto existing = exec_params(conn, receipt_query.c_str(), receipt_params);
+    if (!existing) return reject(existing.error());
+    if (PQntuples(*existing) != 1) return reject(err("cell.receipt_missing"));
+    auto row = receipt_from_row(existing->get(), 0);
+    if (!row) return reject(row.error());
+    auto retry = validate_retry(row->receipt, batch.identity, batch.digest);
+    if (!retry) return reject(retry.error());
+
+    // Replays return the original receipt/result regardless of later stream versions.
+    if (is_terminal(row->receipt.state)) {
+        auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+        if (!evidence) return reject(evidence.error());
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) impl_->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) {
+            return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true};
+        }
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+
+    if ((*head_seq != batch.guard.expected.head.value) ||
+        (*state_rev != batch.guard.expected.state.value) ||
+        (*policy_rev != batch.guard.expected.policy.value) ||
+        (*acl_rev != batch.guard.expected.acl.value)) {
+        return reject(err("cell.version_conflict"));
+    }
+    if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
+
+    Params acl_check_params;
+    acl_check_params.add_id(key.resource.tenant);
+    acl_check_params.add_id(key.resource.stream);
+    acl_check_params.add_id(key.principal);
+    auto acl_check = exec_params(conn, kAclReadSql, acl_check_params);
+    if (!acl_check) return reject(acl_check.error());
+    if (PQntuples(*acl_check) != 1) return reject(err("cell.permission_denied"));
+    auto permissions = i64_at(acl_check->get(), 0, 0);
+    if (!permissions) return reject(permissions.error());
+    if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
+    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
+                                     batch.guard.required_permissions);
+    if (!allowed) return reject(allowed.error());
+
+    const std::int64_t maximum = std::numeric_limits<std::int64_t>::max();
+    const bool policy_changed = batch.lifecycle != *lifecycle;
+    // check_head_append treats (current_state, lifecycle) as one state tuple: even a
+    // lifecycle-only change requires a state revision advance, and a lifecycle change
+    // additionally requires a policy revision advance.
+    const bool state_changed = batch.current_state != *old_state || policy_changed;
+    if (state_changed && *state_rev == maximum) return reject(err("cell.revision_exhausted"));
+    if (policy_changed && *policy_rev == maximum) return reject(err("cell.revision_exhausted"));
+    if (!batch.acl.empty() && *acl_rev == maximum) return reject(err("cell.revision_exhausted"));
+
+    const std::int64_t new_head = *head_seq + static_cast<std::int64_t>(batch.facts.size());
+    const std::int64_t new_state_rev = *state_rev + (state_changed ? 1 : 0);
+    const std::int64_t new_policy_rev = *policy_rev + (policy_changed ? 1 : 0);
+    const std::int64_t new_acl_rev = *acl_rev + (batch.acl.empty() ? 0 : 1);
+
+    for (std::size_t i = 0; i < batch.facts.size(); ++i) {
+        const FactDraft& fact = batch.facts[i];
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(key.resource.stream);
+        params.add_i64(*head_seq + static_cast<std::int64_t>(i) + 1);
+        params.add_id(fact.event);
+        params.add_id(key.principal);
+        params.add(key.action);
+        params.add_id(key.command);
+        params.add_i32(static_cast<std::int32_t>(fact.schema_version));
+        params.add(fact.kind);
+        if (fact.caused_by) params.add_id(*fact.caused_by);
+        else params.add_null();
+        params.add_bytes(fact.payload);
+        auto inserted = exec_params(conn, kFactInsertSql, params);
+        if (!inserted) return reject(inserted.error());
+    }
+
+    Params head_params;
+    head_params.add_id(key.resource.tenant);
+    head_params.add_id(key.resource.stream);
+    head_params.add_i64(new_head);
+    head_params.add_i64(new_state_rev);
+    head_params.add_i64(new_policy_rev);
+    head_params.add_i64(new_acl_rev);
+    head_params.add(text_of(batch.lifecycle));
+    head_params.add_bytes(batch.current_state);
+    auto head_update = exec_params(conn, kHeadUpdateSql, head_params);
+    if (!head_update) return reject(head_update.error());
+    if (PQntuples(*head_update) != 1) return reject(err("cell.stream_missing"));
+
+    std::vector<const AclChange*> acl_changes;
+    acl_changes.reserve(batch.acl.size());
+    for (const auto& change : batch.acl) acl_changes.push_back(&change);
+    std::sort(acl_changes.begin(), acl_changes.end(), [](const AclChange* a, const AclChange* b) {
+        return a->principal < b->principal;
+    });
+    for (const AclChange* change : acl_changes) {
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(key.resource.stream);
+        params.add_id(change->principal);
+        params.add_i64(static_cast<std::int64_t>(change->permissions));
+        params.add_i64(new_acl_rev);
+        auto acl = exec_params(conn, kAclUpsertSql, params);
+        if (!acl) return reject(acl.error());
+    }
+
+    Params receipt_update_params;
+    receipt_update_params.add_id(key.resource.tenant);
+    receipt_update_params.add_id(key.principal);
+    receipt_update_params.add_id(key.resource.stream);
+    receipt_update_params.add(key.action);
+    receipt_update_params.add_id(key.command);
+    receipt_update_params.add(text_of(batch.terminal_state));
+    receipt_update_params.add_i64(batch.retain_until.value);
+    receipt_update_params.add_i64(new_head);
+    receipt_update_params.add_i64(new_state_rev);
+    receipt_update_params.add_i64(new_policy_rev);
+    receipt_update_params.add_i64(new_acl_rev);
+    receipt_update_params.add(batch.result_code);
+    receipt_update_params.add_bytes(batch.result);
+    auto receipt_update = exec_params(conn, kReceiptUpdateSql, receipt_update_params);
+    if (!receipt_update) return reject(receipt_update.error());
+    if (PQntuples(*receipt_update) != 1) return reject(err("cell.receipt_missing"));
+    auto terminal_at = i64_at(receipt_update->get(), 0, 0);
+    if (!terminal_at) return reject(terminal_at.error());
+
+    Params inbox_params;
+    inbox_params.add_id(key.resource.tenant);
+    inbox_params.add_id(key.principal);
+    inbox_params.add_id(key.resource.stream);
+    inbox_params.add(key.action);
+    inbox_params.add_id(key.command);
+    inbox_params.add(text_of(batch.terminal_state));
+    auto inbox_update = exec_params(conn, kInboxUpdateSql, inbox_params);
+    if (!inbox_update) return reject(inbox_update.error());
+    if (PQntuples(*inbox_update) != 1) return reject(err("cell.inbox_missing"));
+
+    auto quota = lock_quota_scope(conn, batch, partition_id);
+    if (!quota) return reject(quota.error());
+
+    std::vector<const ChargeReservation*> reservations;
+    reservations.reserve(batch.reservations.size());
+    for (const auto& reservation : batch.reservations) reservations.push_back(&reservation);
+    std::sort(reservations.begin(), reservations.end(),
+              [](const ChargeReservation* a, const ChargeReservation* b) {
+                  const AccountKey left{0, raw_id(a->principal), a->unit};
+                  const AccountKey right{0, raw_id(b->principal), b->unit};
+                  return std::tie(left.principal, left.unit, a->ticket) <
+                         std::tie(right.principal, right.unit, b->ticket);
+              });
+    for (const ChargeReservation* reservation : reservations) {
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(reservation->ticket);
+        params.add_i32(partition_id);
+        params.add_id(reservation->principal);
+        params.add(reservation->unit);
+        params.add_id(key.principal);
+        params.add_id(key.resource.stream);
+        params.add(key.action);
+        params.add_id(key.command);
+        params.add_i64(reservation->amount);
+        auto charge = exec_params(conn, kReservationInsertSql, params);
+        if (!charge) return reject(charge.error());
+    }
+
+    std::vector<const ChargeSettlement*> settlements;
+    settlements.reserve(batch.settlements.size());
+    for (const auto& settlement : batch.settlements) settlements.push_back(&settlement);
+    std::sort(settlements.begin(), settlements.end(),
+              [](const ChargeSettlement* a, const ChargeSettlement* b) {
+                  return a->ticket < b->ticket;
+              });
+    for (const ChargeSettlement* settlement : settlements) {
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(settlement->ticket);
+        params.add(text_of(settlement->state));
+        params.add_optional_i64(settlement->actual);
+        auto update = exec_params(conn, kSettlementUpdateSql, params);
+        if (!update) return reject(update.error());
+        if (PQntuples(*update) != 1) {
+            return reject(err("cell.reservation_missing", settlement->ticket.str()));
+        }
+    }
+
+    std::vector<const TaskRecord*> tasks;
+    tasks.reserve(batch.tasks.size());
+    for (const auto& task : batch.tasks) tasks.push_back(&task);
+    std::sort(tasks.begin(), tasks.end(), [](const TaskRecord* a, const TaskRecord* b) { return a->id < b->id; });
+    for (const TaskRecord* task : tasks) {
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(task->id);
+        params.add_id(key.resource.stream);
+        params.add_i32(partition_id);
+        params.add_id(key.principal);
+        params.add(key.action);
+        params.add_id(key.command);
+        params.add_i64(task->ready_at.value);
+        params.add_optional_i64(task->execution_deadline
+                                   ? std::optional<std::int64_t>{task->execution_deadline->value}
+                                   : std::optional<std::int64_t>{});
+        if (task->ticket) params.add_id(*task->ticket);
+        else params.add_null();
+        params.add_bytes(task->input);
+        auto inserted = exec_params(conn, kTaskInsertSql, params);
+        if (!inserted) return reject(inserted.error());
+    }
+
+    std::vector<const OutboxRecord*> outboxes;
+    outboxes.reserve(batch.outbox.size());
+    for (const auto& outbox : batch.outbox) outboxes.push_back(&outbox);
+    std::sort(outboxes.begin(), outboxes.end(),
+              [](const OutboxRecord* a, const OutboxRecord* b) { return a->id < b->id; });
+    for (const OutboxRecord* outbox : outboxes) {
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(outbox->id);
+        params.add_id(key.resource.stream);
+        params.add_i32(partition_id);
+        params.add_id(key.principal);
+        params.add(key.action);
+        params.add_id(key.command);
+        if (outbox->task) params.add_id(*outbox->task);
+        else params.add_null();
+        params.add(outbox->effect_key);
+        params.add_bytes(outbox->payload);
+        auto inserted = exec_params(conn, kOutboxInsertSql, params);
+        if (!inserted) return reject(inserted.error());
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    if (!evidence) return reject(evidence.error());
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) impl_->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+
+    row->receipt.state = batch.terminal_state;
+    row->receipt.terminal_at = UnixMillis{*terminal_at};
+    row->receipt.retain_until = batch.retain_until;
+    row->receipt.result_version =
+        StreamVersion{Sequence{new_head}, Revision{new_state_rev}, Revision{new_policy_rev},
+                      Revision{new_acl_rev}};
+    row->receipt.result_code = batch.result_code;
+    row->receipt.result = batch.result;
+    row->receipt.reconciliation_pending = false;
+    return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
+}
+
+Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity, PrincipalId reader) {
+    auto shape = validate_identity_shape(identity);
+    if (!shape) return unexpected(shape.error());
+    if (reader.is_nil()) return unexpected(err("cell.invalid_command", "nil reader"));
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<ReceiptLookup> {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    const auto& key = identity.key;
+    const PartitionId partition = partition_for(key.resource);
+
+    Params acl_params;
+    acl_params.add_id(key.resource.tenant);
+    acl_params.add_id(key.resource.stream);
+    acl_params.add_id(reader);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return fail(acl.error());
+    if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
+    auto permissions = i64_at(acl->get(), 0, 0);
+    if (!permissions) return fail(permissions.error());
+    if (*permissions <= 0) return fail(err("cell.permission_denied"));
+
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionReadSql, partition_params);
+    if (!owner) return fail(owner.error());
+    std::uint64_t role_generation = 0;
+    if (PQntuples(*owner) == 1) {
+        auto epoch = i64_at(owner->get(), 0, 1);
+        if (!epoch) return fail(epoch.error());
+        role_generation = static_cast<std::uint64_t>(*epoch);
+    }
+
+    auto now_query = simple_query(conn, "SELECT oly_cell.wall_ms()");
+    if (!now_query) return fail(now_query.error());
+    auto now = i64_at(now_query->get(), 0, 0);
+    if (!now) return fail(now.error());
+
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const std::string receipt_query = receipt_select_sql(false);
+    auto existing = exec_params(conn, receipt_query.c_str(), receipt_params);
+    if (!existing) return fail(existing.error());
+
+    ReceiptLookup out;
+    if (PQntuples(*existing) == 1) {
+        auto row = receipt_from_row(existing->get(), 0);
+        if (!row) return fail(row.error());
+        if (!same_identity(row->receipt.identity, identity)) {
+            return fail(err("cell.identity_conflict"));
+        }
+        out.observation = ReceiptObservation::found;
+        out.receipt = std::move(row->receipt);
+    } else if (identity.admission_until.value <= *now) {
+        out.observation = ReceiptObservation::expired;
+    } else {
+        out.observation = ReceiptObservation::absent;
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance, role_generation);
+    if (!evidence) return fail(evidence.error());
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    out.evidence = std::move(*evidence);
+    return out;
+}
+
+Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request) {
+    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() || request.reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid history scope"));
+    }
+    if (request.after.value < 0 || (request.through && request.through->value < 0)) {
+        return unexpected(err("cell.invalid_history", "negative sequence bound"));
+    }
+    if (request.max_events == 0 || request.max_events > max_history_events) {
+        return unexpected(err("cell.history_bound_invalid", "max_events out of range"));
+    }
+    if (request.max_bytes == 0 || request.max_bytes > max_history_bytes) {
+        return unexpected(err("cell.history_bound_invalid", "max_bytes out of range"));
+    }
+    if (request.required != Durability::local_flush) {
+        return unexpected(err("cell.durability_unavailable",
+                              "local_flush is the only level this adapter can prove"));
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<HistoryPage> {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    const auto& stream = request.stream;
+    const PartitionId partition = partition_for(stream);
+
+    Params acl_params;
+    acl_params.add_id(stream.tenant);
+    acl_params.add_id(stream.stream);
+    acl_params.add_id(request.reader);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return fail(acl.error());
+    if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
+    auto permissions = i64_at(acl->get(), 0, 0);
+    if (!permissions) return fail(permissions.error());
+    if (*permissions <= 0) return fail(err("cell.permission_denied"));
+
+    Params stream_params;
+    stream_params.add_id(stream.tenant);
+    stream_params.add_id(stream.stream);
+    auto head = exec_params(conn, kStreamReadSql, stream_params);
+    if (!head) return fail(head.error());
+    if (PQntuples(*head) != 1) return fail(err("cell.stream_missing"));
+    auto head_seq = i64_at(head->get(), 0, 0);
+    if (!head_seq) return fail(head_seq.error());
+
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionReadSql, partition_params);
+    if (!owner) return fail(owner.error());
+    std::uint64_t role_generation = 0;
+    if (PQntuples(*owner) == 1) {
+        auto epoch = i64_at(owner->get(), 0, 1);
+        if (!epoch) return fail(epoch.error());
+        role_generation = static_cast<std::uint64_t>(*epoch);
+    }
+
+    std::int64_t upper_bound = *head_seq;
+    if (request.through) {
+        if (request.through->value > *head_seq) {
+            return fail(err("cell.history_upper_bound_stale",
+                            "through exceeds the confirmed head in this snapshot"));
+        }
+        upper_bound = request.through->value;
+    }
+
+    HistoryPage page;
+    page.upper_bound = Sequence{upper_bound};
+    page.scanned_through = Sequence{request.after.value};
+    if (upper_bound > request.after.value) {
+        Params fact_params;
+        fact_params.add_id(stream.tenant);
+        fact_params.add_id(stream.stream);
+        fact_params.add_i64(request.after.value);
+        fact_params.add_i64(upper_bound);
+        fact_params.add_i64(static_cast<std::int64_t>(request.max_events) + 1);
+        auto facts = exec_params(conn, kHistoryFactsSql, fact_params);
+        if (!facts) return fail(facts.error());
+
+        std::size_t bytes = 0;
+        std::int64_t expected_sequence = request.after.value + 1;
+        for (int row_index = 0; row_index < PQntuples(*facts); ++row_index) {
+            if (page.facts.size() >= request.max_events) {
+                page.more = true;
+                break;
+            }
+            auto tenant_id = id_at<TenantId>(facts->get(), row_index, 0);
+            auto stream_id = id_at<StreamId>(facts->get(), row_index, 1);
+            auto seq = i64_at(facts->get(), row_index, 2);
+            auto event_id = id_at<EventId>(facts->get(), row_index, 3);
+            auto origin_principal = id_at<PrincipalId>(facts->get(), row_index, 4);
+            auto origin_action = text_at(facts->get(), row_index, 5);
+            auto origin_command = id_at<CommandId>(facts->get(), row_index, 6);
+            auto schema_version = i64_at(facts->get(), row_index, 7);
+            auto kind = text_at(facts->get(), row_index, 8);
+            std::optional<EventId> caused_by;
+            if (!PQgetisnull(facts->get(), row_index, 9)) {
+                auto parsed = id_at<EventId>(facts->get(), row_index, 9);
+                if (!parsed) return fail(parsed.error());
+                caused_by = *parsed;
+            }
+            auto payload = bytea_at(facts->get(), row_index, 10);
+            if (!tenant_id) return fail(tenant_id.error());
+            if (!stream_id) return fail(stream_id.error());
+            if (!seq) return fail(seq.error());
+            if (!event_id) return fail(event_id.error());
+            if (!origin_principal) return fail(origin_principal.error());
+            if (!origin_command) return fail(origin_command.error());
+            if (!schema_version) return fail(schema_version.error());
+            if (!payload) return fail(payload.error());
+            if (*tenant_id != stream.tenant || *stream_id != stream.stream ||
+                (*origin_principal).is_nil() || !valid_action(origin_action)) {
+                return fail(err("cell.storage_corrupt", "fact row does not match requested stream"));
+            }
+            if (*seq != expected_sequence) {
+                return fail(err("cell.fact_noncontiguous", "history gap under fixed upper bound"));
+            }
+            const std::size_t cost = payload->size() + kind.size() + history_fact_overhead;
+            if (page.facts.empty() && cost > request.max_bytes) {
+                return fail(err("cell.history_item_too_large",
+                                "first fact exceeds max_bytes bound"));
+            }
+            if (cost > static_cast<std::size_t>(request.max_bytes) - bytes) {
+                page.more = true;
+                break;
+            }
+            bytes += cost;
+            Fact fact;
+            fact.stream = {*tenant_id, *stream_id};
+            fact.sequence = Sequence{*seq};
+            fact.data.event = *event_id;
+            fact.data.schema_version = static_cast<std::uint32_t>(*schema_version);
+            fact.data.kind = kind;
+            fact.data.payload = std::move(*payload);
+            fact.data.caused_by = caused_by;
+            page.facts.push_back(std::move(fact));
+            page.scanned_through = Sequence{*seq};
+            ++expected_sequence;
+        }
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance, role_generation);
+    if (!evidence) return fail(evidence.error());
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    page.evidence = std::move(*evidence);
+    return page;
+}
+
+} // namespace oly::cell

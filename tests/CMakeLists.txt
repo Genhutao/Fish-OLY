@@ -169,6 +169,16 @@ if(TARGET Oly::tool)
     target_link_libraries(oly_tests PRIVATE Oly::tool)
 endif()
 
+# PostgreSQL CellStore 集成测试：模块存在才编译；无 OLY_PG_DSN 时用例显式 SKIP。
+if(TARGET Oly::cell_pg)
+    target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
+    if(WIN32 AND PostgreSQL_ROOT)
+        set_tests_properties(oly.all PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PostgreSQL_ROOT}/bin")
+    endif()
+endif()
+
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
     target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp golden/test_api_config_lifecycle.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp)

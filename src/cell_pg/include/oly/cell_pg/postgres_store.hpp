@@ -1,0 +1,78 @@
+// OLY · cell_pg: real PostgreSQL/libpq CellStore adapter (N1 first production candidate).
+// This is NOT an in-memory fixture: every operation is a short server transaction with
+// row locks and real durability. It never claims replica/HA durability.
+#pragma once
+
+#include "oly/cell/store.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace oly::cell {
+
+// Additional read-only port needed to build a CommitGuard without trusting a process cache.
+// The snapshot is read in one repeatable-read transaction and the ACL/partition phase is
+// validated at read time. A concurrent commit/ownership change still has to be revalidated
+// inside the write transaction; this read only provides a candidate guard.
+struct AuthorityRead {
+    AuthoritySnapshot snapshot;
+    CommitEvidence evidence;
+};
+
+struct PostgresStoreOptions {
+    // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
+    std::string connection_string;
+    int connect_timeout_seconds{10};
+    // Server-side timeouts for statements before COMMIT. libpq calls are blocking; this
+    // adapter does not add a client-side COMMIT deadline, so invoke it in a bounded IO
+    // domain. Zero disables the corresponding server-side timeout.
+    int statement_timeout_ms{30000};
+    int lock_timeout_ms{5000};
+    bool verify_schema{true};
+};
+
+// Classification of a COMMIT reply. Kept as a pure function so the safety rule
+// "timeout/disconnect after COMMIT == unknown, never failure" is directly testable.
+enum class PgCommitReplyKind { command_ok, server_error, no_reply, unexpected_status };
+enum class PgCommitObservation { confirmed, not_committed, unknown };
+
+PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool connection_healthy,
+                                             bool transaction_idle, std::string_view sqlstate);
+
+class PostgresCellStore final : public CellStore {
+public:
+    // Connects immediately and (by default) verifies schema candidate 0001.
+    static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
+
+    ~PostgresCellStore() override;
+    PostgresCellStore(const PostgresCellStore&) = delete;
+    PostgresCellStore& operator=(const PostgresCellStore&) = delete;
+
+    WriteOutcome admit(const AdmissionRequest& request) override;
+    WriteOutcome commit(const CommitBatch& batch) override;
+    Result<ReceiptLookup> lookup(const CommandIdentity& identity, PrincipalId reader) override;
+    Result<HistoryPage> history(const HistoryPageRequest& request) override;
+
+    // Reads the current authority snapshot under a consistent read transaction and
+    // validates that the partition is ACTIVE and the reader holds required_permissions.
+    // Evidence is always local_flush; callers must not upgrade it to HA evidence.
+    // evidence.role_generation is the partition owner epoch validated by the transaction
+    // (a local fencing generation, NOT an HA promotion generation).
+    Result<AuthorityRead> authority(const StreamKey& stream, PrincipalId reader,
+                                    std::uint64_t required_permissions);
+
+private:
+    struct Impl;
+    explicit PostgresCellStore(std::unique_ptr<Impl> impl);
+
+    std::unique_ptr<Impl> impl_;
+};
+
+// Read-only history/lookup disclosure uses the same current ACL row as writes: a missing
+// row or a preserved row with zero permissions is an explicit revoke and is denied.
+// This adapter does not invent permission-bit meanings beyond "non-zero membership";
+// callers that need specific write bits supply them through CommitGuard.
+
+} // namespace oly::cell
