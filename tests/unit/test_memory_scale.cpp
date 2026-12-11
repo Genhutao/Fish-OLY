@@ -147,6 +147,7 @@ TEST_CASE("并发基线：多 loop 同时召回的吞吐", "[unit][memory][scale
     const PrincipalId room[] = {kOwner};
     static const char* kQueries[] = {"古井", "石阶", "铜铃", "苔痕"};
     std::atomic<std::size_t> sink{0};
+    std::atomic<bool> worker_failed{false};
     std::vector<std::thread> workers;
     workers.reserve(kThreads);
 
@@ -157,13 +158,12 @@ TEST_CASE("并发基线：多 loop 同时召回的吞吐", "[unit][memory][scale
             std::vector<memory::Recalled> hits;
             for (int r = 0; r < kRounds; ++r) {
                 view->recall(kPersona, room, query, 20000, 5, hits);
-                // 语义护栏：查询词唯一 → 命中内容必须逐条等于查询词。
-                // 聚合成 1 条断言：逐条断言会让断言总数随命中数浮动，
-                // 而"命中数变少"本身应该由下面的非空断言暴露，不是靠少几条断言。
+                // Catch2 assertions are not thread-safe: collect failures and assert
+                // once on the test thread after join. Calling REQUIRE here can corrupt
+                // the framework's global state and crash unrelated later tests.
                 bool all_match = true;
                 for (const auto& h : hits) all_match &= (h.content == query);
-                REQUIRE(all_match);
-                REQUIRE_FALSE(hits.empty());
+                if (!all_match || hits.empty()) worker_failed.store(true, std::memory_order_relaxed);
                 sink.fetch_add(hits.size(), std::memory_order_relaxed);
             }
         });
@@ -172,6 +172,7 @@ TEST_CASE("并发基线：多 loop 同时召回的吞吐", "[unit][memory][scale
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0);
 
+    REQUIRE_FALSE(worker_failed.load());
     REQUIRE(sink.load() > 0);
     WARN("concurrent recall baseline: n=" << kN << " threads=" << kThreads
          << " rounds_each=" << kRounds << " total_us=" << elapsed.count()

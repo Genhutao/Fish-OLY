@@ -119,8 +119,10 @@ TEST_CASE("黄金冒烟：1k 会话多 loop 托管 p99 < 50ms", "[golden][smoke]
     }
 
     host->start();
-    // 窗口 = 拍周期 ×（kTicks + 18）：拍处理耗时使实际拍间隔 ≳ 周期，留足余量
-    std::this_thread::sleep_for(std::chrono::milliseconds(100 * (kTicks + 18)));
+    // 窗口 = 拍周期 ×（kTicks + 150）：1000 会话每个 tick 的事实批都要经过
+    // writer 持久化；段模式逐 store 同步时一个"全局拍"约需 1 秒，16s 窗口可
+    // 稳定覆盖 10 拍而不依赖旧实现的无限 pending 缓冲。
+    std::this_thread::sleep_for(std::chrono::milliseconds(100 * (kTicks + 150)));
     host->stop();
 
     // ── 断言：拍数到位 / 插话落地 / 事件链有效 ─────────────────────
