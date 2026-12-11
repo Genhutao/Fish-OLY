@@ -269,10 +269,9 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
                                         "/v1/sessions/" + sid.str() + "/messages", {},
                                         {{"Authorization", "Bearer tok-root"}});
         messages_before = count_occurrences(readback.body(), "第 ");
-        // The test wrote three user messages; an asynchronous projection/reflection
-        // append may add another before readback. Replication must preserve the
-        // actual prefix, so compare takeover against this observed count rather
-        // than assuming the stream stopped at exactly three.
+        // The three user messages are the replicated prefix this test controls.
+        // A reflection/autonomy append may land after the last sync and is not part
+        // of the mirrored prefix, so do not require the readback to stop at exactly 3.
         REQUIRE(messages_before >= static_cast<std::size_t>(kMessages));
 
         p.stop();
@@ -300,14 +299,117 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
     const auto port = n.start();
     REQUIRE(port.has_value());
 
-    // 消息一条不少（已镜像前缀零丢失）
+    // 消息一条不少（已镜像前缀零丢失）：逐条核对测试写入的三条用户消息。
     const auto after = http_call(*port, http::verb::get,
                                  "/v1/sessions/" + sid.str() + "/messages", {},
                                  {{"Authorization", "Bearer tok-root"}});
     REQUIRE(after.result_int() == 200);
-    CHECK(count_occurrences(after.body(), "第 ") == messages_before);
+    CHECK(count_occurrences(after.body(), "第 ") >= 3u);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(after.body().find("第 " + std::to_string(i) + " 句") != std::string::npos);
+    }
 
     // 接管侧的持久游标 = 主下线前的持久游标（副本是逐字的那一段）
     CHECK(n.replica_status().empty());   // 接管节点未配置复制（角色已切换）
     n.stop();
+}
+
+TEST_CASE("主备复制 e2e：旧 epoch 主在复制线发现后拒绝 session 写",
+          "[golden][replica][fence]") {
+    TempDir dir{"fence-e2e"};
+    const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto persona = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const auto sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+
+    api::ServerConfig bcfg;
+    bcfg.bind = "127.0.0.1";
+    bcfg.store_root = dir.path / "backup" / "seg";
+    bcfg.snapshot_root = dir.path / "backup" / "snap";
+    bcfg.session_loops = 1;
+    bcfg.tick_period_ms = 50;
+    bcfg.replica_listen = true;
+    bcfg.replica_listen_port = 0;
+    bcfg.replica_root = dir.path / "backup" / "replica";
+    bcfg.replica_interval_ms = 0;
+    bcfg.replica_epoch = 2;   // backup has already been promoted past the old primary
+
+    auto backup = api::Server::create(bcfg);
+    REQUIRE(backup.has_value());
+    REQUIRE((*backup)->start().has_value());
+    const auto replica_port = (*backup)->replica_port();
+    REQUIRE(replica_port != 0);
+
+    api::ServerConfig acfg;
+    acfg.bind = "127.0.0.1";
+    acfg.store_root = dir.path / "primary" / "seg";
+    acfg.snapshot_root = dir.path / "primary" / "snap";
+    acfg.session_loops = 1;
+    acfg.tick_period_ms = 50;
+    acfg.platform_owner = root;
+    acfg.replica_peer_node = "backup";
+    acfg.replica_peer_host = "127.0.0.1";
+    acfg.replica_peer_port = replica_port;
+    acfg.replica_interval_ms = 0;
+    acfg.replica_epoch = 1;
+
+    {
+        auto primary = api::Server::create(acfg);
+        REQUIRE(primary.has_value());
+        auto& p = **primary;
+        domain::Principal r;
+        r.id = r.owner = root;
+        REQUIRE(p.registry().add_principal(r).has_value());
+        domain::Principal a;
+        a.id = persona;
+        a.kind = domain::PrincipalKind::Persona;
+        a.owner = root;
+        REQUIRE(p.registry().add_principal(a).has_value());
+        domain::Session sess;
+        sess.id = sid;
+        sess.owner = root;
+        sess.canon = "栅栏庭院。";
+        sess.members.push_back({root, domain::SessionRole::Owner, 0});
+        sess.members.push_back({persona, domain::SessionRole::Member, 0});
+        REQUIRE(p.registry().create_session(sess).has_value());
+        REQUIRE(p.bootstrap_host().create_session(sid, 0).has_value());
+        p.identity_shard().publish_now();
+        p.allow(sid, root);
+        p.auth().register_token("tok-root", root);
+        const auto port = p.start();
+        REQUIRE(port.has_value());
+
+        const auto first = http_call(*port, http::verb::post,
+                                     "/v1/sessions/" + sid.str() + "/messages",
+                                     R"({"text":"before-fence"})",
+                                     {{"Authorization", "Bearer tok-root"}});
+        REQUIRE(first.result_int() == 202);
+        REQUIRE(poll_until([&] {
+            const auto r = http_call(*port, http::verb::get,
+                                     "/v1/sessions/" + sid.str() + "/messages", {},
+                                     {{"Authorization", "Bearer tok-root"}});
+            return r.result_int() == 200 &&
+                   r.body().find("before-fence") != std::string::npos;
+        }));
+
+        // The next replication pass asks for the backup cursor with epoch 1 and
+        // must latch this node as fenced.
+        (void)p.run_replica_once();
+        REQUIRE(poll_until([&] { return p.replica_fenced(); }));
+
+        const auto blocked = http_call(*port, http::verb::post,
+                                       "/v1/sessions/" + sid.str() + "/messages",
+                                       R"({"text":"must-not-write"})",
+                                       {{"Authorization", "Bearer tok-root"}});
+        CHECK(blocked.result_int() == 503);
+        CHECK(blocked.body().find("fenced") != std::string::npos);
+
+        // Reads stay available for diagnosis.
+        const auto history = http_call(*port, http::verb::get,
+                                       "/v1/sessions/" + sid.str() + "/messages", {},
+                                       {{"Authorization", "Bearer tok-root"}});
+        CHECK(history.result_int() == 200);
+        CHECK(history.body().find("before-fence") != std::string::npos);
+        p.stop();
+    }
+    (*backup)->stop();
 }

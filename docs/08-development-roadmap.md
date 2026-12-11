@@ -53,12 +53,12 @@
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **presence 完成；成员 COW 待做** | presence 100k 峰值 211→164 MB、setup 860→700 ms；成员 COW 约省 6 MB 并去发布复制 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **准入上限与每会话上限完成；驱逐待决策** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）显式 429，不驱逐旧键；保留窗口/落盘索引需明确幂等边界 |
-| P1-5 | 审计发现的测试缺口 | P1 | **回执生命周期 + 批量 chunk 失败重试完成；慢拍守卫待补** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created（group host e2e）。剩慢拍确定性守卫；takeover 计数 flaky 已改为观察前缀等值断言 |
+| P1-5 | 审计发现的测试缺口 | P1 | **回执生命周期 + 批量 chunk 失败重试完成；慢拍守卫待补** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息。剩慢拍确定性守卫 |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；安全清理开始** | billing 死赋值、process/clock/contract 旧注释已清；模块删除/降级需门禁登记 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
-| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 旧主本地写门已实施；quorum/租约未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch append/cursor 409 且不落盘；复制线锁存 fenced 后 `/v1/sessions/*` 写返回 503。`[replica][fence]` 覆盖重开仍拒与锁存。quorum/租约、handoff epoch、身份/ACL 复制仍缺（§9） |
+| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 旧主写门已实施；quorum/租约未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch append/cursor 409 且不落盘；复制线锁存 fenced 后 `/v1/sessions/*` 写返回 503。`[replica][fence]` 覆盖重开仍拒、锁存、e2e 旧主 503 且读可用。quorum/租约、handoff epoch、身份/ACL 复制仍缺（§9） |
 | P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **完成（身份 + legacy 幂等）** | 段/分组模式 principal/persona/会话/成员与已受理 Idempotency-Key 经 Identity 段重放；`[identity-persist]` 覆盖角色/会话/旧键重放。持久消息回执仍仅共享日志；检查点需补会话 ACL 后才启用 |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
