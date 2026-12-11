@@ -23,6 +23,8 @@
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -104,6 +106,23 @@ std::vector<std::string> lines(const std::string& tag, const std::string& tail) 
     std::vector<std::string> out;
     for (int i = 0; i < 15; ++i) out.push_back("【" + tag + "】第" + std::to_string(i + 1) + tail);
     return out;
+}
+
+void write_snapshot_fixture(const std::filesystem::path& path, uint16_t version,
+                            const std::vector<std::byte>& body) {
+    std::filesystem::create_directories(path.parent_path());
+    codec::Encoder frame;
+    constexpr char magic[] = "OLYSNAP1";
+    frame.raw({reinterpret_cast<const std::byte*>(magic), 8});
+    frame.u16(version);
+    frame.u32(static_cast<uint32_t>(body.size()));
+    frame.content(sha256(body).bytes);
+    frame.raw(body);
+    const auto bytes = std::move(frame).take();
+    std::ofstream f(path, std::ios::binary);
+    REQUIRE(f.is_open());
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(f.good());
 }
 
 }   // namespace
@@ -443,4 +462,143 @@ TEST_CASE("快照 v1 upcaster：旧格式读入等价（actor=nil，投影/锚�
 
     std::error_code ec;
     fs::remove_all(dir, ec);
+}
+
+TEST_CASE("快照 v5：同前缀完整身份的 presence 与 scoring 独立往返",
+          "[golden][snapshot][identity]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-snap-full-id-" + UlidFactory{}.next().str());
+    const auto alice = pid_of(kAlice);
+    const auto bob = pid_of(kBob);
+    REQUIRE(alice != bob);
+    REQUIRE(std::equal(alice.bytes().begin(), alice.bytes().begin() + 8, bob.bytes().begin()));
+    session::SnapshotData snap;
+    snap.seq = 7;
+    snap.presence = {{alice, {domain::PresenceMode::Solo, 11}},
+                     {bob, {domain::PresenceMode::Dormant, 22}}};
+    session::ScoringState a, b;
+    a.energy = 0.25f;
+    b.energy = 0.75f;
+    snap.scoring = {{alice, a}, {bob, b}};
+    REQUIRE(session::write_snapshot(dir, snap).has_value());
+    {
+        std::ifstream f(dir / "snap-0000000000000007.bin", std::ios::binary);
+        std::array<std::byte, 10> header{};
+        f.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        REQUIRE(f.good());
+        codec::Decoder d(header);
+        (void)d.raw(8);
+        REQUIRE(d.u16() == 5);
+    }
+    const auto loaded = session::load_latest_snapshot(dir);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->has_value());
+    const auto& back = loaded->value();
+    REQUIRE(back.presence.size() == 2);
+    CHECK(back.presence[0].first == alice);
+    CHECK(back.presence[0].second.mode == domain::PresenceMode::Solo);
+    CHECK(back.presence[0].second.since_tick == 11);
+    CHECK(back.presence[1].first == bob);
+    CHECK(back.presence[1].second.mode == domain::PresenceMode::Dormant);
+    CHECK(back.presence[1].second.since_tick == 22);
+    REQUIRE(back.scoring.size() == 2);
+    CHECK(back.scoring[0].first == alice);
+    CHECK(back.scoring[0].second == a);
+    CHECK(back.scoring[1].first == bob);
+    CHECK(back.scoring[1].second == b);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("旧快照 v3/v4：丢弃前缀 presence 并从锚前完整身份事件恢复",
+          "[golden][snapshot][identity]") {
+    for (const uint16_t version : {uint16_t{3}, uint16_t{4}}) {
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("oly-snap-legacy-presence-" + UlidFactory{}.next().str());
+        const auto snap_dir = dir / "snap";
+        const auto alice = pid_of(kAlice);
+        const auto bob = pid_of(kBob);
+        codec::Encoder body;
+        body.u64(1);
+        body.u64(0);
+        body.u32(0);   // messages
+        body.u32(1);   // 旧缓存无法区分 alice 与 bob；故意写与事实不同的值。
+        body.u64(domain::ulid_key(alice));
+        body.u8(static_cast<uint8_t>(domain::PresenceMode::Social));
+        body.u64(999);
+        if (version >= 4) body.u32(0);   // 无不可重建的驱动态
+        write_snapshot_fixture(snap_dir / "snap-0000000000000001.bin", version,
+                               std::move(body).take());
+        const auto loaded = session::load_latest_snapshot(snap_dir);
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded->has_value());
+        CHECK(loaded->value().presence.empty());
+        {
+            const auto stream = events::StreamRef{events::StreamKind::Session, sid_of(kSess).bytes()};
+            auto store = logdb::SegmentStore::open(dir / "seg", stream, 0);
+            REQUIRE(store.has_value());
+            std::vector<events::EventEnvelope> batch;
+            for (const auto [who, mode] :
+                 {std::pair{alice, domain::PresenceMode::Solo},
+                  std::pair{bob, domain::PresenceMode::Dormant}}) {
+                events::EventEnvelope e;
+                e.stream = stream;
+                e.seq = batch.size();
+                e.type = "presence.mode_changed";
+                codec::Encoder p;
+                p.ulid(who.bytes());
+                p.u8(static_cast<uint8_t>(mode));
+                p.text("explicit");
+                p.u64(10 + e.seq);
+                e.payload_bin = std::move(p).take();
+                batch.push_back(std::move(e));
+            }
+            REQUIRE(store->append(batch).has_value());
+            const auto recovered = session::recover(*store, loaded->value());
+            const auto full = session::recover(*store, std::nullopt);
+            REQUIRE(recovered.has_value());
+            REQUIRE(full.has_value());
+            REQUIRE(recovered->presence.size() == 2);
+            REQUIRE(recovered->presence.find(alice) != recovered->presence.end());
+            REQUIRE(recovered->presence.find(bob) != recovered->presence.end());
+            REQUIRE(full->presence.find(alice) != full->presence.end());
+            REQUIRE(full->presence.find(bob) != full->presence.end());
+            CHECK(recovered->presence.find(alice)->second.mode == domain::PresenceMode::Solo);
+            CHECK(recovered->presence.find(alice)->second.since_tick == 10);
+            CHECK(recovered->presence.find(bob)->second.mode == domain::PresenceMode::Dormant);
+            CHECK(recovered->presence.find(bob)->second.since_tick == 11);
+            CHECK(full->presence.find(alice)->second.mode == recovered->presence.find(alice)->second.mode);
+            CHECK(full->presence.find(bob)->second.mode == recovered->presence.find(bob)->second.mode);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+}
+
+TEST_CASE("快照 v4：非空前缀 scoring 显式拒绝身份升级且不回退旧锚",
+          "[golden][snapshot][identity]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("oly-snap-legacy-scoring-" + UlidFactory{}.next().str());
+    codec::Encoder older;
+    older.u64(0);
+    older.u64(0);
+    older.u32(0);
+    write_snapshot_fixture(dir / "snap-0000000000000000.bin", 1, std::move(older).take());
+    codec::Encoder body;
+    body.u64(1);
+    body.u64(0);
+    body.u32(0);
+    body.u32(0);
+    body.u32(1);
+    body.u64(domain::ulid_key(pid_of(kAlice)));
+    body.u32(std::bit_cast<uint32_t>(0.25f));
+    body.u32(0);
+    body.u32(0);
+    body.u32(0);
+    write_snapshot_fixture(dir / "snap-0000000000000001.bin", 4, std::move(body).take());
+    const auto loaded = session::load_latest_snapshot(dir);
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error().code == "snapshot:identity-upgrade");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

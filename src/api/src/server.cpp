@@ -672,16 +672,16 @@ struct Server::Impl {
     // RCU（与 auth/replay_stores 同模式）：publish/signal 的 fan_targets 在每事件热路径，
     // 原每次加 fan_mu；改为读侧无锁原子快照，写侧（订阅/断连，低频）CAS 换表。
     struct FanTable {
-        std::unordered_map<uint64_t, std::vector<std::weak_ptr<WsConn>>> m;
+        std::unordered_map<SessionId, std::vector<std::weak_ptr<WsConn>>> m;
     };
     std::atomic<std::shared_ptr<const FanTable>> fan_{std::make_shared<const FanTable>()};
 
-    static uint64_t stream_key(const std::array<std::byte, 16>& id) {
-        return domain::id_key(domain::SessionId::from_bytes(id));
+    static SessionId stream_key(const std::array<std::byte, 16>& id) {
+        return SessionId::from_bytes(id);
     }
 
     // 登记（订阅成功）：同连接同流去重，顺手清理已失效弱引用
-    void fan_attach(const uint64_t key, const std::shared_ptr<WsConn>& c) {
+    void fan_attach(const SessionId key, const std::shared_ptr<WsConn>& c) {
         for (;;) {
             const auto cur = fan_.load(std::memory_order_acquire);
             auto next = std::make_shared<FanTable>(*cur);
@@ -702,7 +702,7 @@ struct Server::Impl {
         }
     }
 
-    void fan_detach(const uint64_t key, const std::shared_ptr<WsConn>& c) {
+    void fan_detach(const SessionId key, const std::shared_ptr<WsConn>& c) {
         for (;;) {
             const auto cur = fan_.load(std::memory_order_acquire);
             auto it = cur->m.find(key);
@@ -745,7 +745,7 @@ struct Server::Impl {
     }
 
     // 扇出目标快照（锁外投递，避免持锁做序列化/IO 排布）
-    std::vector<std::shared_ptr<WsConn>> fan_targets(const uint64_t key) {
+    std::vector<std::shared_ptr<WsConn>> fan_targets(const SessionId key) {
         const auto snap = fan_.load(std::memory_order_acquire);   // 无锁读（热路径）
         const auto it = snap->m.find(key);
         if (it == snap->m.end()) return {};
@@ -759,14 +759,14 @@ struct Server::Impl {
     // 会话 ACL：绝大多数会话只有一个 owner。内联首个 key，只有多授权才分配
     // 溢出 vector；旧的每会话 unordered_set 桶数组在 100k 会话时约占 31MB。
     struct Grant {
-        uint64_t inline_key = 0;
+        PrincipalId inline_key{};
         bool has_inline = false;
-        std::vector<uint64_t> more;
-        bool contains(const uint64_t key) const noexcept {
+        std::vector<PrincipalId> more;
+        bool contains(const PrincipalId key) const noexcept {
             if (has_inline && inline_key == key) return true;
             return std::find(more.begin(), more.end(), key) != more.end();
         }
-        void insert(const uint64_t key) {
+        void insert(const PrincipalId key) {
             if (!has_inline) {
                 inline_key = key;
                 has_inline = true;
@@ -778,7 +778,7 @@ struct Server::Impl {
         }
     };
     mutable std::mutex acl_mu;
-    std::unordered_map<uint64_t, Grant> acl;
+    std::unordered_map<SessionId, Grant> acl;
     // Short critical sections only: state, a bounded try_post, or subscription cutover.
     // No disk I/O or await while holding this lock.
     mutable std::mutex cmd_mu_;
@@ -830,25 +830,25 @@ struct Server::Impl {
     // 谱系读面拼接父会话尾窗后竞争窗口放大（实测 deque 并发 push 导致 SIGSEGV），
     // 故派生层读写统一由本锁保护（不跨 await、不持锁做磁盘 IO）。
     mutable std::mutex tail_mu_;
-    std::unordered_map<uint64_t, std::deque<domain::Msg>> msg_tail_;
+    std::unordered_map<SessionId, std::deque<domain::Msg>> msg_tail_;
     // 跨会话尾窗 LRU：单会话 deque 已封顶 kMsgTailCap，但会话数不能无界。
     // 淘汰只丢可重建派生缓存（尾窗/撤回标记/已重建标记），下次 GET 从日志重建。
     static constexpr std::size_t kMsgTailSessions = 4096;
-    std::list<uint64_t> msg_tail_lru_;
-    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> msg_tail_pos_;
+    std::list<SessionId> msg_tail_lru_;
+    std::unordered_map<SessionId, std::list<SessionId>::iterator> msg_tail_pos_;
     // 撤回标记（docs/03-decisions.md 决策）：与 msg_tail_ 同一派生层，由提交事件流增量维护 +
     // 首读从日志重建。REST 消息对象带 recalled=true，客户端据此隐藏；原文仍在
     // 段存储中，审计可查（永远不物理删除）。api 线独占，无锁。
-    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> recalled_by_session_;
+    std::unordered_map<SessionId, std::unordered_set<uint64_t>> recalled_by_session_;
     // 已提交游标（**下一个** seq）：只在 on_commit 之后推进（sink → record_on_api_），
     // 供外部读取"持久化到哪"。区别于 registry.Session::head_seq（投影值，
     // emit_fact 即前进，先于落盘）——REST 暴露两者，客户端要"看到了就一定能重放"
     // 时用 committed_seq（05 §3 先持久后可见）。api 线独占，无锁。
-    std::unordered_map<uint64_t, uint64_t> committed_next_;
+    std::unordered_map<SessionId, uint64_t> committed_next_;
     // R9：尾窗仅由进程启动后的 on_commit 增量构建。老会话重启后第一条新消息
     // 会创建 key，此后 REST 只读 tail → 历史消息静默消失。首次读时从日志重建
     // 一次（与增量部分按 seq 合并去重），之后继续靠 on_commit 增量维护。
-    std::unordered_set<uint64_t> tail_rebuilt_;
+    std::unordered_set<SessionId> tail_rebuilt_;
     // replay 结果按 (stream, 范围) 缓存，避免重复扫目录与全链解码校验，
     // 一次 GET/messages 兜底/WS subscribe 就是 O(历史长度) 的同步读盘（在 api io 线程）。
     // 缓存只读 store 实例：read_range 是 const 且每次读自开独立 FILE*（无共享可变状态），
@@ -857,15 +857,15 @@ struct Server::Impl {
     // RCU 表（与 auth/artifact/credential_pool 同模式）：读侧无锁原子快照，
     // 未命中才 CAS 换表插入——热读路径零锁竞争。
     struct ReplayStores {
-        std::unordered_map<uint64_t, std::shared_ptr<logdb::StreamLog>> m;
-        std::deque<uint64_t> order;   // FIFO：与 m 同生共死，容量 = kReplayStoreCacheCap
+        std::unordered_map<SessionId, std::shared_ptr<logdb::StreamLog>> m;
+        std::deque<SessionId> order;   // FIFO：与 m 同生共死，容量 = kReplayStoreCacheCap
     };
     mutable std::atomic<std::shared_ptr<const ReplayStores>> replay_stores_{
         std::make_shared<const ReplayStores>()};
 
     // 配置热调历史（运维读面）：回答"谁在何时把哪个旋钮改成了什么"。
-    // 这是**只读观测**，不是运行时真相源——生效值仍只有 runtime_ / gw_compiled_
-    // 两处原子快照；历史丢一条不影响行为，故用有界 RCU（读无锁、写 CAS），
+    // 这是只读观测；生效值来自 config_state_ 的单份不可变快照。
+    // 历史丢一条不影响行为，故用有界 RCU（读无锁、写 CAS），
     // 容量装配期定容，不随请求增长。revision 由 Server 分配，是内容指纹锚。
     struct ConfigChange {
         uint64_t revision = 0;
@@ -905,7 +905,7 @@ struct Server::Impl {
     }
     // 进程流事实：配置热调的持久审计面（与内存 config_history_ 并存——
     // 前者可跨重启审计，后者是低开销运维读面）。append 失败只告警：
-    // 热调本身已生效（runtime_/gw_compiled_ 已换手），不因审计写失败回滚。
+    // 配置快照已发布，不因审计写失败回滚；审计持久性不属于配置发布事务。
     void record_config_fact(const ConfigChange& change) {
         if (process_stream_ == nullptr) return;
         process::ConfigPatched v;
@@ -920,12 +920,12 @@ struct Server::Impl {
 
     bool allowed(const domain::SessionId sid, const domain::PrincipalId who) const {
         const std::scoped_lock lk(acl_mu);   // acl_mu 为 mutable：const 查询加锁
-        const auto it = acl.find(domain::id_key(sid));
-        return it != acl.end() && it->second.contains(domain::id_key(who));
+        const auto it = acl.find(sid);
+        return it != acl.end() && it->second.contains(who);
     }
 
     // 调用方必须持有 tail_mu_。只淘汰派生缓存：被淘汰会话下次 GET 会重建。
-    void touch_tail_locked(const uint64_t key) {
+    void touch_tail_locked(const SessionId key) {
         if (const auto it = msg_tail_pos_.find(key); it != msg_tail_pos_.end()) {
             msg_tail_lru_.splice(msg_tail_lru_.end(), msg_tail_lru_, it->second);
             return;
@@ -1057,9 +1057,9 @@ struct Server::Impl {
     // Drop that binding (bounded cache, but eviction should not pin an inactive session).
     void forget_replay_sessions(const std::span<const SessionId> sids) {
         if (sids.empty()) return;
-        std::unordered_set<uint64_t> keys;
+        std::unordered_set<SessionId> keys;
         keys.reserve(sids.size());
-        for (const auto sid : sids) keys.insert(domain::id_key(sid));
+        for (const auto sid : sids) keys.insert(sid);
         for (;;) {
             const auto cur = replay_stores_.load(std::memory_order_acquire);
             bool present = false;
@@ -1072,7 +1072,7 @@ struct Server::Impl {
             if (!present) return;
             auto next = std::make_shared<ReplayStores>(*cur);
             for (const auto key : keys) next->m.erase(key);
-            std::erase_if(next->order, [&](const uint64_t key) { return keys.contains(key); });
+            std::erase_if(next->order, [&](const SessionId key) { return keys.contains(key); });
             auto expected = cur;
             if (replay_stores_.compare_exchange_strong(expected, std::move(next),
                                                        std::memory_order_acq_rel,
@@ -1199,7 +1199,7 @@ struct Server::Impl {
         {
             const std::scoped_lock lock(cmd_mu_);
             index_legacy_event_locked(e);
-            auto& c = committed_next_[domain::id_key(SessionId::from_bytes(e.stream.id))];
+            auto& c = committed_next_[SessionId::from_bytes(e.stream.id)];
             if (e.seq + 1 > c) c = e.seq + 1;
         }
 
@@ -1219,7 +1219,7 @@ struct Server::Impl {
                     base = nd->origin.offset_seq;
                 }
             }
-            const auto tail_key = domain::id_key(sid_e);
+            const auto tail_key = sid_e;
             if (e.type == "message.recalled") {
                 codec::Decoder d(e.payload_bin);
                 const auto target = d.u64();
@@ -1371,6 +1371,29 @@ struct Server::Impl {
                           {"cooldown_ms", b.cooldown_ms}};
     }
 
+    // 一次 load 序列化整份配置，响应中 revision 与值始终来自同一版本。
+    bj::object config_json(const std::shared_ptr<const Server::ConfigState>& state) const {
+        const auto& rt = state->runtime;
+        const auto& gw = *state->gateway;
+        bj::array lanes;
+        for (const auto depth : gw.lane_depth) lanes.emplace_back(depth);
+        return bj::object{
+            {"revision", state->revision},
+            {"runtime", bj::object{{"deadline_ms", rt.deadline_ms},
+                                   {"max_tokens", rt.max_tokens},
+                                   {"tool_cache_capacity", rt.tool_cache_capacity},
+                                   {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
+            {"gateway", bj::object{{"max_inflight", gw.max_inflight},
+                                   {"max_switch", gw.max_switch},
+                                   {"lane_depth", std::move(lanes)},
+                                   {"breaker", bj::object{{"window", gw.breaker.window},
+                                                          {"fail_ratio", gw.breaker.fail_ratio},
+                                                          {"cooldown_ms", gw.breaker.cooldown_ms}}}}},
+            {"publication", bj::object{{"atomic_scope", "api_config_snapshot"},
+                                       {"gateway_application", "asynchronous_per_domain"},
+                                       {"tool_cache_application", "separate_cache_lock"}}}};
+    }
+
     // 只读 store 取用（REST 历史 / WS sync；与写端共享段文件）
     // P5：复用缓存的只读 store，避免每次 open 的全链校验（api io 线程同步读盘）。
     Result<std::shared_ptr<logdb::StreamLog>> replay_store(
@@ -1378,7 +1401,7 @@ struct Server::Impl {
         if (cfg().shared_session_journal) {
             return unexpected(err("api:legacy-replay-disabled", "shared session journal does not open session segments"));
         }
-        const auto key = domain::id_key(sid);
+        const auto key = sid;
         {
             const auto snap = replay_stores_.load(std::memory_order_acquire);   // 无锁读
             const auto it = snap->m.find(key);
@@ -1390,7 +1413,7 @@ struct Server::Impl {
                 return unexpected(err("api:grouped-session-config",
                                       "grouped session journals are not assembled"));
             }
-            const auto index = key % owner->group_session_journals_.size();
+            const auto index = domain::id_key(sid) % owner->group_session_journals_.size();
             auto bound = owner->group_session_journals_[index]->bind_confirmed(
                 events::StreamRef{events::StreamKind::Session, sid.bytes()});
             if (!bound) return unexpected(bound.error());
@@ -1708,6 +1731,20 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     }
     const std::optional<domain::PrincipalId> actor = cred->principal;
 
+    // 独立诊断路由保持 Bearer + 平台 Owner + admin scope，不开放匿名管理面。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "health" &&
+        (seg[2] == "live" || seg[2] == "ready")) {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "health status is owner-only");
+        if (admin_scope_denied(*cred))
+            return err_res(403, "insufficient_scope", "scope admin required");
+        const bool ok = seg[2] == "live" ? impl.owner->live() : impl.owner->ready();
+        return json_res(ok ? 200 : 503,
+                        bj::object{{"check", std::string{seg[2]}}, {"ok", ok},
+                                   {"scope", seg[2] == "live" ? "local_lifecycle"
+                                                               : "local_lifecycle_and_write_lease"}});
+    }
+
     // GET /v1/me
     if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "me") {
         const bool known = impl.identity().snapshot()->principal(*actor) != nullptr;
@@ -1777,28 +1814,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 
     // GET /v1/config —— 当前运行时快照（运维先看清再改）。
     if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "config") {
-        const auto rt = impl.owner->runtime_snapshot();
-        bj::object out{
-            {"revision", impl.owner->config_revision()},
-            {"runtime", bj::object{{"deadline_ms", rt.deadline_ms},
-                                   {"max_tokens", rt.max_tokens},
-                                   {"tool_cache_capacity", rt.tool_cache_capacity},
-                                   {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
-            {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
-                                   {"max_switch", impl.owner->gw_max_switch()},
-                                   {"lane_depth", impl.lane_json()},
-                                   {"breaker", impl.breaker_json()}}},
-            // 回执窗口是"重试多久还算同一次请求"的契约，必须可查而不是埋在代码里。
-            {"receipts", bj::object{{"ttl_ms", impl.cfg().receipt_ttl_ms},
-                                    {"max_entries", impl.cfg().max_receipt_entries},
-                                    {"max_per_session", impl.cfg().max_receipts_per_session},
-                                    {"max_tombstones", impl.cfg().max_tombstones}}}};
+        auto out = impl.config_json(impl.owner->config_snapshot());
+        // 回执窗口属于装配期契约。
+        out["receipts"] = bj::object{{"ttl_ms", impl.cfg().receipt_ttl_ms},
+                                      {"max_entries", impl.cfg().max_receipt_entries},
+                                      {"max_per_session", impl.cfg().max_receipts_per_session},
+                                      {"max_tombstones", impl.cfg().max_tombstones}};
         return json_res(200, std::move(out));
     }
 
     // GET /v1/config/history —— 配置热调历史（运维读面）：谁在何时改了哪些键。
-    // 只读 RCU 快照；历史不是运行时真相源（生效值只有 runtime_/gw_compiled_），
-    // 故可被裁剪、丢失不影响行为。entries 旧→新，容量固定 kConfigHistoryCap。
+    // 只读 RCU 历史；运行时真相来自 config_state_，裁剪历史不影响行为。
     if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "config" &&
         seg[2] == "history") {
         const auto hist = impl.config_history_.load(std::memory_order_acquire);
@@ -2515,17 +2541,17 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         std::vector<std::string> rt_keys, gw_keys;   // 本补丁触及的键名（历史读面原料）
         std::optional<std::size_t> inflight;
         std::optional<uint32_t> switch_n;
-        // 车道深度逐条可调；未出现的那条保持当前值（部分热调不得重置其余车道）。
-        std::array<std::size_t, 4> lanes = impl.owner->gw_lane_depth();
-        bool lanes_touched = false;
+        // 逐车道字段保留到写锁内，合并基线不会早于并发请求的提交。
         for (const auto& [key, val] : *body) {
             const std::string k{key};
             auto u64 = [&](uint64_t& dst) -> bool {
-                if (!val.is_number() || val.to_number<double>() < 0) return false;
-                const auto d = val.to_number<double>();
-                if (d > static_cast<double>(~uint64_t{0})) return false;
-                dst = static_cast<uint64_t>(d);
-                return true;
+                // JSON 整数必须精确解析；double 转 u64 会截小数并在 2^64 越界。
+                if (val.is_uint64()) { dst = val.as_uint64(); return true; }
+                if (val.is_int64() && val.as_int64() >= 0) {
+                    dst = static_cast<uint64_t>(val.as_int64());
+                    return true;
+                }
+                return false;
             };
             auto dbl = [&](double& dst) -> bool {
                 if (!val.is_number()) return false;
@@ -2567,11 +2593,11 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                        k == "gw_lane_p3") {
                 if (!u64(n) || n > ~std::size_t{0})
                     return err_res(400, "validation_failed", "bad " + k);
-                lanes[static_cast<std::size_t>(k.back() - '0')] = static_cast<std::size_t>(n);
-                lanes_touched = true;
+                gp.lanes[static_cast<std::size_t>(k.back() - '0')] = static_cast<std::size_t>(n);
                 gw_keys.push_back(k);
             } else if (k == "gw_breaker_window") {
-                if (!u64(n)) return err_res(400, "validation_failed", "bad breaker window");
+                if (!u64(n) || n > ~std::size_t{0})
+                    return err_res(400, "validation_failed", "bad breaker window");
                 gp.breaker_window = static_cast<std::size_t>(n);
                 gw_keys.push_back(k);
             } else if (k == "gw_breaker_cooldown_ms") {
@@ -2588,38 +2614,25 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return err_res(400, "validation_failed", "unknown config key: " + k);
             }
         }
-        // 两族改动要么都合法要么都不生效（先全量校验、后提交）。
-        if (!rp.empty()) {
-            auto r = impl.owner->apply_runtime_patch(rp);
-            if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
-            Server::Impl::ConfigChange change{impl.owner->config_revision(), impl.wall_ms(),
-                                              *actor, "runtime", std::move(rt_keys)};
-            impl.record_config_change(change);
-            impl.record_config_fact(change);   // 进程流持久审计面
-        }
-        // 解析完成后再组装补丁：车道只给出现的那几条，其余保持当前值。
-        if (lanes_touched) gp.lane_depth = lanes;
         if (inflight.has_value()) gp.max_inflight = *inflight;
         if (switch_n.has_value()) gp.max_switch = *switch_n;
-        if (!gp.empty()) {
-            auto r = impl.owner->apply_gateway_caps(gp);
-            if (!r.has_value()) return err_res(400, "validation_failed", r.error().message);
-            Server::Impl::ConfigChange change{impl.owner->config_revision(), impl.wall_ms(),
-                                              *actor, "gateway", std::move(gw_keys)};
+        const auto published = impl.owner->apply_config_patch(rp, gp);
+        if (!published) return err_res(400, "validation_failed", published.error().message);
+        // 审计仍按域记两条，但一次请求共用一个发布 revision。
+        const auto revision = (*published)->revision;
+        if (!rp.empty()) {
+            Server::Impl::ConfigChange change{revision, impl.wall_ms(), *actor,
+                                              "runtime", std::move(rt_keys)};
             impl.record_config_change(change);
-            impl.record_config_fact(change);   // 进程流持久审计面
+            impl.record_config_fact(change);
         }
-        const auto rt = impl.owner->runtime_snapshot();
-        return json_res(200, bj::object{
-            {"revision", impl.owner->config_revision()},
-            {"runtime", bj::object{{"deadline_ms", rt.deadline_ms},
-                                   {"max_tokens", rt.max_tokens},
-                                   {"tool_cache_capacity", rt.tool_cache_capacity},
-                                   {"tool_cache_ttl_ms", rt.tool_cache_ttl_ms}}},
-            {"gateway", bj::object{{"max_inflight", impl.owner->gw_max_inflight()},
-                                   {"max_switch", impl.owner->gw_max_switch()},
-                                   {"lane_depth", impl.lane_json()},
-                                   {"breaker", impl.breaker_json()}}}});
+        if (!gp.empty()) {
+            Server::Impl::ConfigChange change{revision, impl.wall_ms(), *actor,
+                                              "gateway", std::move(gw_keys)};
+            impl.record_config_change(change);
+            impl.record_config_fact(change);
+        }
+        return json_res(200, impl.config_json(*published));
     }
 
     // GET /v1/sandbox —— 强制点当前状态（能力位/后端/策略版本），运维读面。
@@ -2753,7 +2766,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (parent == nullptr) return err_res(404, "not_found", "parent session gone");
         // "不写未来"按真实提交边界（存储已落盘位点）判，而不是 lineage 节点水位。
         uint64_t committed = parent->head_seq;
-        if (const auto ci = impl.committed_next_.find(domain::id_key(*sid));
+        if (const auto ci = impl.committed_next_.find(*sid);
             ci != impl.committed_next_.end()) {
             committed = ci->second;
         }
@@ -2824,7 +2837,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             sess.canon_lock = (*body)["canon_lock"].as_bool();
 
         bool actor_owner = false;
-        std::vector<uint64_t> seen;
+        std::vector<PrincipalId> seen;
         seen.reserve(arr.size());
         for (const auto& mv : arr) {
             if (!mv.is_object() || !mv.as_object().contains("principal_id") ||
@@ -2835,7 +2848,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             if (!pid) return err_res(400, "validation_failed", "bad member principal_id");
             if (snap->principal(*pid) == nullptr && snap->persona(*pid) == nullptr)
                 return err_res(400, "validation_failed", "member principal not found");
-            const auto key = domain::id_key(*pid);
+            const auto key = *pid;
             if (std::find(seen.begin(), seen.end(), key) != seen.end())
                 return err_res(400, "validation_failed", "duplicate member");
             seen.push_back(key);
@@ -2866,7 +2879,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return err_res(429, "rate_limited", "identity shard busy");
         {
             const std::scoped_lock lk(impl.acl_mu);
-            impl.acl[domain::id_key(created_id)].insert(domain::id_key(*actor));
+            impl.acl[created_id].insert(*actor);
         }
         // 202：与 POST /v1/personas 同语义；runtime 装配由身份分片回调异步完成。
         return json_res(202, bj::object{{"session_id", sess.id.str()},
@@ -3143,12 +3156,11 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             msgs.push_back(std::move(mo));
         }
 
-        // presence 的键是 ulid_key（8 字节前缀压缩），不可逆回 ULID 字符串——
-        // 如实暴露数值键，不伪造 principal id。
+        // 完整主体 ID 可直接返回，时间旅行读面不再暴露有损前缀键。
         bj::array pres;
         for (const auto& [key, p] : rec->presence) {
             bj::object po;
-            po["key"] = key;
+            po["principal_id"] = key.str();
             po["mode"] = static_cast<uint64_t>(p.mode);
             po["mode_name"] = domain::presence_mode_name(p.mode);
             po["since"] = p.since_tick;
@@ -3191,7 +3203,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             mo["principal_id"] = m.principal.str();
             mo["role"] = static_cast<uint64_t>(m.role);   // 枚举可扩展，数值保留
             mo["read_seq"] = m.read_seq;
-            const auto it = acc->presence.find(domain::ulid_key(m.principal));
+            const auto it = acc->presence.find(m.principal);
             if (it != acc->presence.end()) {
                 mo["mode"] = domain::presence_mode_name(it->second.mode);
             }
@@ -3902,7 +3914,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             const auto before = query_num(query, "before_seq", ~0ull);
             const auto limit = query_num(query, "limit", kDefaultMessageLimit);
             bj::array msgs;
-            const auto tail_key = domain::id_key(*sid);
+            const auto tail_key = *sid;
             // R9 修复：首次读把日志中的历史消息并入尾窗。不能清空 tail——
             // 长会话事件数超过 kReplayLimit 时 replay 覆盖不到近期消息，
             // 清空会丢掉进程启动后的增量；按 seq 合并去重才安全。
@@ -3969,7 +3981,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                     nd.has_value() && nd->origin.parent != *sid) {
                     for (const auto& sg : lin->replay_chain(*sid)) {
                         if (sg.session == *sid) continue;   // 自有段已由 replay_tail 覆盖
-                        const auto pit = impl.msg_tail_.find(domain::id_key(sg.session));
+                        const auto pit = impl.msg_tail_.find(sg.session);
                         if (pit == impl.msg_tail_.end()) continue;
                         impl.touch_tail_locked(pit->first);
                         const uint64_t base = sg.from_seq - 1;
@@ -3982,7 +3994,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                             merged.emplace_back(domain::Msg{base + pm.seq, pm.actor, pm.text});
                         }
                         const auto rit = impl.recalled_by_session_.find(
-                            domain::id_key(sg.session));
+                            sg.session);
                         if (rit != impl.recalled_by_session_.end()) {
                             const std::vector<uint64_t> parent_recalled(
                                 rit->second.begin(), rit->second.end());
@@ -4075,7 +4087,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 if (const auto proof = impl.strict_read_view(*sid)) committed = proof->next;
             } else {
                 const std::scoped_lock lock(impl.cmd_mu_);
-                if (const auto it = impl.committed_next_.find(domain::id_key(*sid));
+                if (const auto it = impl.committed_next_.find(*sid);
                     it != impl.committed_next_.end()) committed = it->second;
             }
             bj::object out{{"session_id", sid->str()},
@@ -4734,86 +4746,69 @@ Result<uint64_t> Server::publish_envelope(const config::Envelope& env) {
 }
 
 Result<void> Server::apply_runtime_patch(const config::RuntimePatch& patch) {
-    // CAS 保证并发 PATCH 不互相覆盖（后写者基于最新快照再应用补丁）。
-    for (;;) {
-        auto old = runtime_.load(std::memory_order_acquire);
-        auto next = config::apply_runtime(*old, patch);
-        if (!next.has_value()) return unexpected(next.error());
-        auto candidate = std::make_shared<const config::Runtime>(std::move(*next));
-        if (runtime_.compare_exchange_weak(old, candidate, std::memory_order_release,
-                                           std::memory_order_acquire)) {
-            tool_host_.cache().configure(candidate->tool_cache_capacity,
-                                         candidate->tool_cache_ttl_ms);
-            config_revision_.fetch_add(1, std::memory_order_release);
-            return {};
-        }
-    }
+    auto r = apply_config_patch(patch, {});
+    if (!r) return unexpected(r.error());
+    return {};
 }
 
 Result<void> Server::apply_gateway_caps(const GatewayCapsPatch& patch) {
-    if (patch.empty()) return {};   // 空补丁 = 不改（不算 revision）
+    auto r = apply_config_patch({}, patch);
+    if (!r) return unexpected(r.error());
+    return {};
+}
 
-    // COW：基于当前快照复制，只改出现的字段。source / 未提及字段原样保留——
-    // 旧实现每次新建 CompiledConfig，热调一次就把装配期的其它配置静默回滚。
-    // 校验在循环内做：CAS 失败重试时 cur 已变，校验参数也要按新基线重判。
-    std::shared_ptr<const gateway::CompiledConfig> cur =
-        gw_compiled_.load(std::memory_order_acquire);
-    for (;;) {
-        auto next = std::make_shared<gateway::CompiledConfig>(*cur);
-        if (patch.max_inflight) {
-            if (*patch.max_inflight == 0 || *patch.max_inflight > (1u << 20)) {
-                return unexpected(err("config:bad-runtime", "max_inflight out of range"));
-            }
-            next->max_inflight = *patch.max_inflight;
-        }
-        if (patch.max_switch) {
-            if (*patch.max_switch > 64) {
-                return unexpected(err("config:bad-runtime", "max_switch out of range"));
-            }
-            next->max_switch = *patch.max_switch;
-        }
-        if (patch.lane_depth) {
-            for (const auto d : *patch.lane_depth) {
-                // 车道深度 0 = 该优先级永不受理（P0 静默拒全部请求）——不是
-                // "关闭车道"的合法表达，是配置错误。上界防"把队列搬进内存"。
-                if (d == 0 || d > (1u << 20)) {
-                    return unexpected(err("config:bad-runtime", "lane depth out of range"));
-                }
-            }
-            next->lane_depth = *patch.lane_depth;
-        }
-        if (patch.breaker_window) {
-            if (*patch.breaker_window == 0 || *patch.breaker_window > 4096) {
-                return unexpected(err("config:bad-runtime", "breaker window out of range"));
-            }
-            next->breaker.window = *patch.breaker_window;
-        }
-        if (patch.breaker_fail_ratio) {
-            const double r = *patch.breaker_fail_ratio;
-            // 写成 !(r >= 0 && r <= 1) 而非 r < 0 || r > 1：后者对 NaN 全部为假，
-            // 会让 NaN 静默穿过校验，之后所有失败率比较都恒假 → 熔断永不触发。
-            if (!(r >= 0.0 && r <= 1.0)) {
-                return unexpected(
-                    err("config:bad-runtime", "breaker fail_ratio out of range"));
-            }
-            next->breaker.fail_ratio = r;
-        }
-        if (patch.breaker_cooldown_ms) {
-            if (*patch.breaker_cooldown_ms > 600'000) {
-                return unexpected(err("config:bad-runtime", "breaker cooldown out of range"));
-            }
-            next->breaker.cooldown_ms = *patch.breaker_cooldown_ms;
-        }
-        // 归因键随字段一起算：source 是"这份配置的指纹"，不是外部传入的标签。
-        next->source = gateway_source(*next);
-        if (gw_compiled_.compare_exchange_strong(cur, next, std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
-            if (gateway_sink_) gateway_sink_(std::move(next));
-            config_revision_.fetch_add(1, std::memory_order_release);
-            return {};
-        }
-        // CAS 失败：cur 已更新为最新值，重试（复制用新 cur，不会丢别人的改动）
+Result<std::shared_ptr<const Server::ConfigState>> Server::apply_config_patch(
+    const config::RuntimePatch& runtime, const GatewayCapsPatch& patch) {
+    const std::scoped_lock lock(config_write_mu_);
+    const auto current = config_snapshot();
+    if (runtime.empty() && patch.empty()) return current;
+    auto next_runtime = config::apply_runtime(current->runtime, runtime);
+    if (!next_runtime) return unexpected(next_runtime.error());
+    // 仅构建候选；所有字段合法之前不换快照、不动缓存、不广播、不递增 revision。
+    auto next = std::make_shared<gateway::CompiledConfig>(*current->gateway);
+    if (patch.max_inflight) {
+        if (*patch.max_inflight == 0 || *patch.max_inflight > (1u << 20))
+            return unexpected(err("config:bad-runtime", "max_inflight out of range"));
+        next->max_inflight = *patch.max_inflight;
     }
+    if (patch.max_switch) {
+        if (*patch.max_switch > 64)
+            return unexpected(err("config:bad-runtime", "max_switch out of range"));
+        next->max_switch = *patch.max_switch;
+    }
+    if (patch.lane_depth) next->lane_depth = *patch.lane_depth;
+    for (std::size_t i = 0; i < patch.lanes.size(); ++i)
+        if (patch.lanes[i]) next->lane_depth[i] = *patch.lanes[i];
+    for (const auto depth : next->lane_depth) {
+        if (depth == 0 || depth > (1u << 20))
+            return unexpected(err("config:bad-runtime", "lane depth out of range"));
+    }
+    if (patch.breaker_window) {
+        if (*patch.breaker_window == 0 || *patch.breaker_window > 4096)
+            return unexpected(err("config:bad-runtime", "breaker window out of range"));
+        next->breaker.window = *patch.breaker_window;
+    }
+    if (patch.breaker_fail_ratio) {
+        const auto ratio = *patch.breaker_fail_ratio;
+        if (!(ratio >= 0.0 && ratio <= 1.0))
+            return unexpected(err("config:bad-runtime", "breaker fail_ratio out of range"));
+        next->breaker.fail_ratio = ratio;
+    }
+    if (patch.breaker_cooldown_ms) {
+        if (*patch.breaker_cooldown_ms > 600'000)
+            return unexpected(err("config:bad-runtime", "breaker cooldown out of range"));
+        next->breaker.cooldown_ms = *patch.breaker_cooldown_ms;
+    }
+    next->source = gateway_source(*next);
+    auto published = std::make_shared<const ConfigState>(
+        ConfigState{current->revision + 1, *next_runtime, std::move(next)});
+    config_state_.store(published, std::memory_order_release);
+    // 本进程发布完成。缓存与网关各有自己的应用边界，不能宣称跨域原子生效。
+    if (!runtime.empty())
+        tool_host_.cache().configure(published->runtime.tool_cache_capacity,
+                                     published->runtime.tool_cache_ttl_ms);
+    if (!patch.empty() && gateway_sink_) gateway_sink_(published->gateway);
+    return published;
 }
 
 namespace {
@@ -5235,12 +5230,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
-    // R19 运行期快照：装配期一块儿定下来，之后只经 apply_* 原子换手。
-    s->runtime_.store(std::make_shared<const config::Runtime>(cfg.runtime),
-                      std::memory_order_release);
-    // 网关编译快照：装配期定下完整一份（含 lane_depth），之后只经 COW 换手。
-    // 这是 max_inflight / max_switch / lane_depth 的**唯一真相源**——分散成三个
-    // 原子会各自漂移，热调时容易只改一个、把另一个忘掉。
+    // 运行期与网关在同一不可变快照中初始化，revision 从 0 开始。
     {
         auto gw_cfg = std::make_shared<gateway::CompiledConfig>();
         gw_cfg->max_inflight = cfg.gw_max_inflight;
@@ -5250,7 +5240,8 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         gw_cfg->breaker.fail_ratio = cfg.gw_breaker_fail_ratio;
         gw_cfg->breaker.cooldown_ms = cfg.gw_breaker_cooldown_ms;
         gw_cfg->source = gateway_source(*gw_cfg);
-        s->gw_compiled_.store(std::move(gw_cfg), std::memory_order_release);
+        s->config_state_.store(std::make_shared<const ConfigState>(
+            ConfigState{0, cfg.runtime, std::move(gw_cfg)}), std::memory_order_release);
     }
     s->rate_limiter_ = std::make_unique<RateLimiter>(cfg.api_rate);
     s->api_audit_ = std::make_unique<ApiAudit>(cfg.api_audit_capacity);
@@ -5604,7 +5595,7 @@ session::Host& Server::bootstrap_host() {
 
 void Server::allow(const domain::SessionId sid, const domain::PrincipalId who) {
     const std::scoped_lock lk(impl_->acl_mu);
-    impl_->acl[domain::id_key(sid)].insert(domain::id_key(who));
+    impl_->acl[sid].insert(who);
 }
 
 void Server::allow_many(const std::span<const domain::SessionId> sids,
@@ -5612,9 +5603,9 @@ void Server::allow_many(const std::span<const domain::SessionId> sids,
     // 一次锁覆盖整批：与逐条 allow 的结果集合相同（set 去重，重复即无操作），
     // 只是把锁往返从 O(n) 降到 O(1)。不持锁做 IO，临界区只有哈希插入。
     const std::scoped_lock lk(impl_->acl_mu);
-    const auto who_key = domain::id_key(who);
+    const auto who_key = who;
     for (const auto sid : sids) {
-        impl_->acl[domain::id_key(sid)].insert(who_key);
+        impl_->acl[sid].insert(who_key);
     }
 }
 
@@ -5931,7 +5922,32 @@ Result<void> Server::run_handoff(const domain::SessionId id, const domain::Princ
 }
 
 Result<uint16_t> Server::start() {
-    if (impl_->port.has_value()) return impl_->port.value();
+    const std::scoped_lock lifecycle_lock(lifecycle_mu_);
+    if (stopped_.load(std::memory_order_acquire))
+        return unexpected(err("api:stopped", "a stopped server cannot be restarted"));
+    if (ready_.load(std::memory_order_acquire) && impl_->port) return *impl_->port;
+    // 失败只回滚本次监听装配，不调用终结 writer/loop 的 stop()。
+    auto rollback = [this](Server*) noexcept {
+        ready_.store(false, std::memory_order_release);
+        if (replica_server_) replica_server_->stop();
+        if (handoff_server_) handoff_server_->stop();
+        if (impl_->acceptor) {
+            boost::system::error_code ignored;
+            impl_->acceptor->close(ignored);
+        }
+        // TcpServer::listen 已排入捕获 this 的 accept_loop。对象仍存活时先排空取消。
+        impl_->io0().restart();
+        while (impl_->io0().poll() != 0) {}
+        impl_->io0().restart();
+        replica_server_.reset();
+        handoff_server_.reset();
+        handoff_transport_.reset();
+        impl_->acceptor.reset();
+        impl_->port.reset();
+        replica_port_ = 0;
+        handoff_port_ = 0;
+    };
+    std::unique_ptr<Server, decltype(rollback)> pending(this, rollback);
     if (!cfg_.shared_session_journal) {
         // P1-7：身份事实已落节点级 Identity 段；持久消息回执/幂等仍只在共享
         // 日志形态可用，这里明示剩余边界。
@@ -5962,11 +5978,41 @@ Result<uint16_t> Server::start() {
     impl_->acceptor = std::make_unique<tcp::acceptor>(impl_->io0());
     impl_->acceptor->open(ep.protocol(), ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
+#ifndef _WIN32
+    // SO_REUSEADDR on Windows lets a second listener bind an occupied endpoint,
+    // which would make startup contention invisible. Unix keeps it for TIME_WAIT.
     impl_->acceptor->set_option(net::socket_base::reuse_address(true), ec);
+    if (ec) return unexpected(err("api:bind", ec.message()));
+#endif
     impl_->acceptor->bind(ep, ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
     impl_->acceptor->listen(net::socket_base::max_listen_connections, ec);
     if (ec) return unexpected(err("api:bind", ec.message()));
+    // 在恢复/激活会话和冻结身份前绑定全部必需 endpoint。
+    // RPC 绑定失败时仍处于可重试的装配阶段。
+    if (replica_receiver_ != nullptr && cfg_.replica_listen) {
+        replica_server_ = std::make_unique<rpc::TcpServer>(
+            impl_->io0(), make_replica_handler(*replica_receiver_));
+        auto bound = replica_server_->listen(cfg_.bind, cfg_.replica_listen_port);
+        if (!bound) return unexpected(bound.error());
+        replica_port_ = *bound;
+    }
+    if (cfg_.handoff_listen) {
+        handoff_server_ = std::make_unique<rpc::TcpServer>(impl_->io0(), make_handoff_handler());
+        auto bound = handoff_server_->listen(cfg_.bind, cfg_.handoff_listen_port);
+        if (!bound) return unexpected(bound.error());
+        handoff_port_ = *bound;
+    }
+    if (!cfg_.handoff_peer_node.empty() && cfg_.handoff_peer_port != 0) {
+        rpc::TcpOptions hop;
+        hop.connect_timeout_ms = cfg_.rpc_connect_timeout_ms;
+        hop.io_timeout_ms = cfg_.rpc_io_timeout_ms;
+        hop.max_connections_per_node = cfg_.rpc_connections_per_node;
+        handoff_transport_ = std::make_unique<rpc::TcpTransport>(hop);
+        handoff_transport_->attach_node(cfg_.handoff_peer_node, cfg_.handoff_peer_host,
+                                        cfg_.handoff_peer_port);
+    }
+
     if (cfg_.shared_session_journal || cfg_.grouped_session_segments) {
         auto recovered = bootstrap_host().recover_shared_sessions();
         if (!recovered) {
@@ -5998,56 +6044,32 @@ Result<uint16_t> Server::start() {
             return unexpected(active.error());
         }
     }
-    impl_->port = impl_->acceptor->local_endpoint().port();
+    const auto bound_port = impl_->acceptor->local_endpoint(ec).port();
+    if (ec) return unexpected(err("api:bind", ec.message()));
 
     // 引导装配完成 → 冻结身份主表直写。此后运行时身份/成员/卡片变更一律
     // 经身份分片受理并以原子快照落到会话侧权限（F3），主表静默直写路径关闭。
     registry_.freeze_identity();
 
-    // 复制收包服务：绑在 api io0 上（不自起线程）。handler 只做页缓存 append，
-    // 收口由复制线 sync_all 推进——io 线程上不做 fsync。
-    if (replica_receiver_ != nullptr && cfg_.replica_listen) {
-        replica_server_ = std::make_unique<rpc::TcpServer>(
-            impl_->io0(), make_replica_handler(*replica_receiver_));
-        auto bound = replica_server_->listen(cfg_.bind, cfg_.replica_listen_port);
-        if (!bound) return unexpected(bound.error());   // 绑不上 = 装配失败，不静默降级
-        replica_port_ = bound.value();
-        OLY_LOG_INFO(api, "replica listening port={}",
-                     static_cast<unsigned>(replica_port_));
+    // 从启动工作线程起，失败需要终结完整运行态；监听错误均已在此前处理并可重试。
+    pending.release();
+    try {
+        net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
+        if (tier_ != nullptr) tier_->start();
+        if (replica_ != nullptr) replica_->start();
+        session_pool_->start();
+        identity_pool_->start();
+        for (auto& io : impl_->io_pool)
+            impl_->guards_.emplace_back(net::make_work_guard(io->get_executor()));
+        for (auto& io : impl_->io_pool)
+            impl_->threads.emplace_back([raw = io.get()] { raw->run(); });
+    } catch (const std::exception& e) {
+        stop_locked();
+        return unexpected(err("api:start", e.what()));
     }
-
-    // 跨节点交接：发送端 transport + 收包端 server（各自独立 endpoint）。
-    if (!cfg_.handoff_peer_node.empty() && cfg_.handoff_peer_port != 0) {
-        rpc::TcpOptions hop;
-        hop.connect_timeout_ms = cfg_.rpc_connect_timeout_ms;
-        hop.io_timeout_ms = cfg_.rpc_io_timeout_ms;
-        hop.max_connections_per_node = cfg_.rpc_connections_per_node;
-        handoff_transport_ = std::make_unique<rpc::TcpTransport>(hop);
-        handoff_transport_->attach_node(cfg_.handoff_peer_node, cfg_.handoff_peer_host,
-                                        cfg_.handoff_peer_port);
-    }
-    if (cfg_.handoff_listen) {
-        handoff_server_ = std::make_unique<rpc::TcpServer>(impl_->io0(), make_handoff_handler());
-        auto bound = handoff_server_->listen(cfg_.bind, cfg_.handoff_listen_port);
-        if (!bound) return unexpected(bound.error());
-        handoff_port_ = bound.value();
-        OLY_LOG_INFO(api, "handoff listening port={}", static_cast<unsigned>(handoff_port_));
-    }
-
-    net::co_spawn(impl_->io0(), listener(*impl_), net::detached);
-    // 归档线先起（它只读 durable 游标，不参与写路径；早起来早追平）。
-    if (tier_ != nullptr) tier_->start();
-    // 复制线同理：发送侧只送已持久前缀；备份侧它负责把收到的页缓存收口。
-    if (replica_ != nullptr) replica_->start();
-    session_pool_->start();
-    identity_pool_->start();
-    for (auto& io : impl_->io_pool) {
-        impl_->guards_.emplace_back(net::make_work_guard(io->get_executor()));
-    }
-    for (auto& io : impl_->io_pool) {
-        impl_->threads.emplace_back([raw = io.get()] { raw->run(); });
-    }
-    return impl_->port.value();
+    impl_->port = bound_port;
+    ready_.store(true, std::memory_order_release);
+    return bound_port;
 }
 
 std::size_t Server::run_tier_once() {
@@ -6149,6 +6171,12 @@ std::filesystem::path Server::replica_root() const {
 }
 
 void Server::stop() noexcept {
+    const std::scoped_lock lifecycle_lock(lifecycle_mu_);
+    stop_locked();
+}
+
+void Server::stop_locked() noexcept {
+    ready_.store(false, std::memory_order_release);
     if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
     if (impl_ == nullptr) return;
     // E3.1/E3.3 停机序：接入 io 逆序停 → join → 会话在途收尾（loop 存活）→
@@ -6165,6 +6193,13 @@ void Server::stop() noexcept {
     // completion delivery to a stopped executor will never run inline on the disk thread.
     if (impl_->strict_read_pool_) impl_->strict_read_pool_->join();
     impl_->guards_.clear();
+    if (impl_->acceptor) {
+        boost::system::error_code ignored;
+        impl_->acceptor->close(ignored);
+    }
+    impl_->port.reset();
+    replica_port_ = 0;
+    handoff_port_ = 0;
     // 归档线在 host 收尾之前停：停机序里不该再起一轮可能很长的归档 pass；
     // 未镜像的尾段由 sink 游标在下次启动续接（零重发/零丢失）。
     if (tier_ != nullptr) tier_->stop();

@@ -40,21 +40,20 @@ struct SnapshotData {
     uint64_t ticks = 0;   // 拍计数（会话流）
     ContentId body_hash;
     std::vector<domain::Msg> messages;   // 投影（E2.1 单源形态：seq/actor/text）
-    // P31 v3：在场模式（快照态）。键 = ulid_key(principal)（与 Session::presence 同键，
-    // 8 字节前缀足够在本会话内定位，不必存完整 ULID）。
-    // 锚之后的变化由 presence.mode_changed 事件重放补上；锚之前的不重放，
-    // 所以必须随快照走，否则"独处中的角色"重启后会莫名回到社交。
-    std::vector<std::pair<uint64_t, domain::Presence>> presence;
-    // v4：角色驱动态（P2）。键 = ulid_key(principal)，按 key 升序写（字节稳定）。
-    // 这些数不可从事实流重算（见 scoring_state.hpp 头注），不随快照走就等于
-    // "重启后角色满血"——决策成本项与提示板 state 槽会一起变，产出的 prompt 也不同。
-    std::vector<std::pair<uint64_t, ScoringState>> scoring;
+    // v5：在场模式按完整 PrincipalId 保存。v3/v4 仅有 64 位前缀的缓存不猜身份，
+    // 读入时丢弃；恢复时由全流 presence.mode_changed（携带完整 ULID）重建。
+    std::vector<std::pair<domain::PrincipalId, domain::Presence>> presence;
+    // v5：驱动态也按完整 PrincipalId 保存，按完整 ID 升序写（字节稳定）。
+    // 这些数不可从事实流重算；非空的旧 v4 前缀驱动态必须显式报升级错误，
+    // 不能猜测身份或悄悄退回旧快照/满血状态。
+    std::vector<std::pair<domain::PrincipalId, ScoringState>> scoring;
 };
 
 // 拍快照：写 snap-{seq:016}.bin（tmp→rename 原子发布），返回内容哈希（清单锚）。
 Result<ContentId> write_snapshot(const std::filesystem::path& dir, const SnapshotData& snap);
 
 // 取最新有效快照（旧版本经 upcaster 读入等价）；无快照（或全部损坏）→ nullopt。
+// 非空 v4 前缀 scoring 无法无损升级 → snapshot:identity-upgrade（不静默回退）。
 Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::path& dir);
 
 }   // namespace oly::session

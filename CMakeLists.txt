@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 project(oly-engine VERSION 0.1.0 LANGUAGES CXX)
 
 option(OLY_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
-option(OLY_BUILD_TESTS "Build tests (requires Catch2 via vcpkg)" ON)
+option(OLY_BUILD_TESTS "Build tests (requires Catch2 3)" ON)
 
 # ── 公共编译纪律（01 §8）───────────────────────────────────────────────
 add_library(oly_warnings INTERFACE)
@@ -36,6 +36,7 @@ endfunction()
 
 add_subdirectory(src/log)
 add_subdirectory(src/core)
+add_subdirectory(src/cell)
 add_subdirectory(src/seam)
 add_subdirectory(src/skill)
 add_subdirectory(src/sandbox)
@@ -82,13 +83,15 @@ add_subdirectory(src/api)
 # ── 基准（P30 骨架：CI 小规格基线 + 基线曲线落盘）─────────────────────────
 add_subdirectory(bench)
 
-# ── 测试（Catch2 就绪时启用；未就绪仅禁用测试，主构建不受影响）──────────
+# ── 测试：显式启用就必须具备依赖；仅 OLY_BUILD_TESTS=OFF 允许无测试构建 ──
 if(OLY_BUILD_TESTS)
     find_package(Catch2 3 CONFIG QUIET)
-    if(TARGET Catch2::Catch2WithMain)
-        enable_testing()
-        add_subdirectory(tests)
-    else()
-        message(STATUS "Catch2 not found - tests disabled (provided by vcpkg manifest)")
+    if(NOT TARGET Catch2::Catch2WithMain)
+        message(FATAL_ERROR
+            "OLY_BUILD_TESTS=ON requires Catch2 3 (Catch2::Catch2WithMain). "
+            "Install Catch2 via vcpkg or set Catch2_DIR/CMAKE_PREFIX_PATH. "
+            "Use -DOLY_BUILD_TESTS=OFF only when intentionally building without tests.")
     endif()
+    enable_testing()
+    add_subdirectory(tests)
 endif()

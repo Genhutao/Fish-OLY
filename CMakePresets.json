@@ -8,6 +8,7 @@
       "generator": "Ninja",
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "OLY_BUILD_TESTS": "ON",
         "OLY_WARNINGS_AS_ERRORS": "ON",
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
       }
@@ -35,12 +36,21 @@
       "binaryDir": "${sourceDir}/build/linux-debug",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "linux-release",
+      "inherits": "base",
+      "displayName": "Linux · GCC/Clang · Release",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
     }
   ],
   "buildPresets": [
     { "name": "win-debug", "configurePreset": "win-debug", "jobs": 0 },
     { "name": "win-release", "configurePreset": "win-release", "jobs": 0 },
-    { "name": "linux-debug", "configurePreset": "linux-debug", "jobs": 0 }
+    { "name": "linux-debug", "configurePreset": "linux-debug", "jobs": 0 },
+    { "name": "linux-release", "configurePreset": "linux-release", "jobs": 0 }
   ],
   "testPresets": [
     {
@@ -49,9 +59,21 @@
       "output": { "outputOnFailure": true }
     },
     {
+      "name": "win-release",
+      "configurePreset": "win-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
       "name": "linux-debug",
       "configurePreset": "linux-debug",
       "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
     }
   ]
 }

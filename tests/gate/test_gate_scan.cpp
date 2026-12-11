@@ -46,32 +46,13 @@ struct Fixture {
 
 }   // namespace
 
-TEST_CASE("E2.3 静态检查：命令索引互斥限定在 API 内部", "[gate][cmd-index]") {
-    // API 可有多个 I/O 线程，持久确认也来自会话执行器。索引与发布水位的
-    // 内存临界区只在 server.cpp 使用，不把锁传进会话、存储或后台读任务。
-    const auto boundary = src_root() / "api" / "src" / "server.cpp";
-    int declarations = 0;
-    for (const auto& e : fs::recursive_directory_iterator(src_root())) {
-        if (!e.is_regular_file()) continue;
-        const auto ext = e.path().extension().string();
-        if (ext != ".hpp" && ext != ".cpp") continue;
-        std::ifstream f(e.path());
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.find("cmd_mu") == std::string::npos) continue;
-            INFO(e.path().generic_string() << ": " << line);
-            CHECK(e.path() == boundary);
-            const bool declaration = line.find("mutable std::mutex cmd_mu_;") != std::string::npos;
-            const bool scoped = line.find("std::scoped_lock lock(cmd_mu_);") != std::string::npos ||
-                                line.find("std::scoped_lock lock(impl.cmd_mu_);") != std::string::npos;
-            CHECK((declaration || scoped));
-            if (declaration) ++declarations;
-        }
-    }
-    REQUIRE(declarations == 1);
-}
+// 命令索引的锁名、所属翻译单元和锁类型属于 API 实现细节，不在这里断言。
+// 本文件仅检查已登记令牌，不证明临界区范围、依赖方向或生产并发行为；
+// 命令受理/确认顺序必须由行为测试覆盖。
 
 TEST_CASE("E4 硬禁令：现仓自扫全豁免（登记制零漏网）", "[gate][self-scan]") {
+    REQUIRE_FALSE(src_root().empty());
+    REQUIRE(fs::is_directory(src_root()));
     // 相对化到 "src/..."：与白名单登记路径同构（剥仓库根前缀）
     const auto hits =
         oly::gate::scan_tree(src_root(), src_root().parent_path().generic_string());

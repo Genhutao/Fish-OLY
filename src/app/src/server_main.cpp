@@ -1,9 +1,9 @@
-// oly-server —— M0 开发服务器入口：装配单世界（根用户 + 一角色 + 一会话），
-// 监听 REST + WS（10）。Ctrl+C 走**优雅停机**（见 main 末尾）：先 quiesce 再停池。
-//   为什么不能直接被杀：停机是唯一"无写入"的时刻 —— 停机快照、记忆册落盘、
-//   在途批落盘都发生在那里。被杀 = 下次启动全量重放（能恢复，但快照与落盘具静默失效）。
+// oly-server —— 显式 demo 入口：单世界（根用户 + 一角色 + 一会话）。
+// 当前生产 bootstrap 尚未装配，默认启动拒绝；--demo / OLY_DEMO=1 才启用示例。
+// Ctrl+C 先 quiesce 再停池，保留优雅停机的快照与在途批落盘。
 #include <oly/api/server.hpp>
 #include <oly/app/budget.hpp>
+#include <oly/app/startup_config.hpp>
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
@@ -21,8 +21,10 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,22 +45,16 @@ log::Level level_from_env() {
     const std::string s{v};
     if (s == "trace") return log::Level::Trace;
     if (s == "debug") return log::Level::Debug;
+    if (s == "info") return log::Level::Info;
     if (s == "warn") return log::Level::Warn;
     if (s == "error") return log::Level::Error;
-    return log::Level::Info;
+    app::startup::reject("OLY_LOG_LEVEL", "must be trace, debug, info, warn or error");
 }
 
-// 部署期容量从环境注入（P1 上限参数化）：入口不再写死 loop/io 数。
-// 返回 default 当变量缺失/非法/越界；上界防御防止误配拉起海量线程。
+// 只有缺失才采用默认值；空值、溢出、越界和部分匹配一律启动失败。
 std::size_t size_from_env(const char* name, const std::size_t def,
                           const std::size_t lo, const std::size_t hi) {
-    const char* v = std::getenv(name);
-    if (v == nullptr || *v == '\0') return def;
-    char* end = nullptr;
-    const unsigned long long n = std::strtoull(v, &end, 10);
-    if (end == v || *end != '\0') return def;
-    if (n < lo || n > hi) return def;
-    return static_cast<std::size_t>(n);
+    return app::startup::unsigned_or_default<std::size_t>(name, std::getenv(name), def, lo, hi);
 }
 
 // R4 运营下发通道：平台包络从文件注入（`OLY_ENVELOPE_FILE`，JSON 对象）。
@@ -162,9 +158,27 @@ void on_stop_signal(int) { g_stop_requested.store(true); }
 
 }   // namespace
 
-int main(const int argc, char** argv) {
-    const uint16_t port = argc > 1 ? static_cast<uint16_t>(std::atoi(argv[1])) : 8080;
-    const std::filesystem::path root_dir = argc > 2 ? argv[2] : "data";
+int run_server(const int argc, char** argv) {
+    std::vector<std::string_view> args;
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    const auto options = app::startup::parse_options(args, std::getenv("OLY_DEMO"));
+    if (options.help) {
+        std::fputs(
+            "usage: oly-server [--demo] [port [root]]\n"
+            "       OLY_DEMO=1 oly-server [port [root]]\n"
+            "Current entry supports demo only; production assembly is pending N1.\n"
+            "Demo enables fixed identities, token dev-root, a sample world and,\n"
+            "unless OLY_LLM_HOST is set, FakeProvider. Never use demo for production.\n"
+            "OLY_DEMO accepts only 0 or 1; --demo conflicts with OLY_DEMO=0.\n"
+            "Defaults: port=8080 (0 selects an ephemeral port), root=data.\n"
+            "Upgrade: oly-server 8080 data -> oly-server --demo 8080 data.\n", stdout);
+        return 0;
+    }
+    app::startup::require_supported_mode(options);
+    const auto port = options.port;
+    const std::filesystem::path root_dir{options.root_dir};
+    std::fputs("DEMO mode: fixed identities/token and sample world enabled; not for production.\n",
+               stderr);
 
     // 观测面：日志级别随环境装载
     // 日志队列与限速窗（L4 剩余项）：默认值与 log.cpp 常量一致，部署期可调。
@@ -181,25 +195,12 @@ int main(const int argc, char** argv) {
         identity != nullptr && *identity != '\0') {
         cfg.identity_dir = identity;
     }
-    if (const char* durable = std::getenv("OLY_DURABLE_MESSAGE_RECEIPTS")) {
-        cfg.durable_message_receipts = std::string_view{durable} == "1";
-    }
-    if (const char* shared = std::getenv("OLY_SHARED_SESSION_JOURNAL")) {
-        const std::string_view value{shared};
-        if (value != "0" && value != "1") {
-            std::fprintf(stderr, "OLY_SHARED_SESSION_JOURNAL must be 0 or 1\n");
-            return 2;
-        }
-        cfg.shared_session_journal = value == "1";
-    }
-    if (const char* grouped = std::getenv("OLY_GROUPED_SESSION_SEGMENTS")) {
-        const std::string_view value{grouped};
-        if (value != "0" && value != "1") {
-            std::fprintf(stderr, "OLY_GROUPED_SESSION_SEGMENTS must be 0 or 1\n");
-            return 2;
-        }
-        cfg.grouped_session_segments = value == "1";
-    }
+    cfg.durable_message_receipts = app::startup::bool_or_default(
+        "OLY_DURABLE_MESSAGE_RECEIPTS", std::getenv("OLY_DURABLE_MESSAGE_RECEIPTS"));
+    cfg.shared_session_journal = app::startup::bool_or_default(
+        "OLY_SHARED_SESSION_JOURNAL", std::getenv("OLY_SHARED_SESSION_JOURNAL"));
+    cfg.grouped_session_segments = app::startup::bool_or_default(
+        "OLY_GROUPED_SESSION_SEGMENTS", std::getenv("OLY_GROUPED_SESSION_SEGMENTS"));
     // 共享日志滚段容量：单段上限只能下调（默认 512 MiB），段数上限即总容量倍数。
     cfg.shared_journal_max_file_bytes = size_from_env(
         "OLY_SHARED_JOURNAL_MAX_FILE_BYTES", 512ull << 20, 1u << 20, 512ull << 20);
@@ -239,9 +240,9 @@ int main(const int argc, char** argv) {
         }
         cfg.receipt_ready_dispatch = mode == "ready";
     }
-    if (const char* timing = std::getenv("OLY_RECEIPT_TIMING")) {
-        cfg.receipt_timing = cfg.durable_message_receipts && std::string_view{timing} == "1";
-    }
+    const bool receipt_timing = app::startup::bool_or_default(
+        "OLY_RECEIPT_TIMING", std::getenv("OLY_RECEIPT_TIMING"));
+    cfg.receipt_timing = cfg.durable_message_receipts && receipt_timing;
     // R19 平台配置 Owner：引导 root（无世界级授权面前的显式持有者）
     cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
     // 部署期定容（docs/04-engineering.md L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
@@ -305,21 +306,19 @@ int main(const int argc, char** argv) {
     // 主体维 = volume（每主体窗口预算），世界维 = world（全局预算，第二维度），
     // burst = 突发桶（防瞬时挤兑）。网关是唯一写侧（预留-结算），Server 只读水位。
     const auto quota_num = [](const char* name, const double def) {
-        const char* v = std::getenv(name);
-        if (v == nullptr || *v == '\0') return def;
-        char* end = nullptr;
-        const double d = std::strtod(v, &end);
-        return (end != v && d >= 0.0) ? d : def;
+        return app::startup::nonnegative_or_default(name, std::getenv(name), def);
     };
     quota::Limits quota_limits;
     quota_limits.burst.rate_per_s = quota_num("OLY_QUOTA_RATE", 0.0);
     quota_limits.burst.burst = quota_num("OLY_QUOTA_BURST", 0.0);
     quota_limits.volume.cap = quota_num("OLY_QUOTA_CAP", 0.0);
-    quota_limits.volume.window_ms =
-        static_cast<uint64_t>(quota_num("OLY_QUOTA_WINDOW_MS", 0.0));
+    quota_limits.volume.window_ms = app::startup::unsigned_or_default<std::uint64_t>(
+        "OLY_QUOTA_WINDOW_MS", std::getenv("OLY_QUOTA_WINDOW_MS"), 0, 0,
+        std::numeric_limits<std::uint64_t>::max());
     quota_limits.world.cap = quota_num("OLY_QUOTA_WORLD_CAP", 0.0);
-    quota_limits.world.window_ms =
-        static_cast<uint64_t>(quota_num("OLY_QUOTA_WORLD_WINDOW_MS", 0.0));
+    quota_limits.world.window_ms = app::startup::unsigned_or_default<std::uint64_t>(
+        "OLY_QUOTA_WORLD_WINDOW_MS", std::getenv("OLY_QUOTA_WORLD_WINDOW_MS"), 0, 0,
+        std::numeric_limits<std::uint64_t>::max());
     std::unique_ptr<quota::Ledger> quota_ledger;
     if (quota_limits.volume.cap > 0.0 || quota_limits.world.cap > 0.0 ||
         quota_limits.burst.rate_per_s > 0.0) {
@@ -352,20 +351,12 @@ int main(const int argc, char** argv) {
                              static_cast<int>(item.size()), item.data());
                 return 1;
             }
-            char* end = nullptr;
-            const std::string grant_s(item.substr(colon1 + 1, colon2 - colon1 - 1));
-            const std::string period_s(item.substr(colon2 + 1));
-            const auto grant = std::strtoull(grant_s.c_str(), &end, 10);
-            if (end == grant_s.c_str() || *end != '\0' || grant == 0) {
-                std::fprintf(stderr, "bad tier grant: %s\n", grant_s.c_str());
-                return 1;
-            }
-            end = nullptr;
-            const auto period = std::strtoull(period_s.c_str(), &end, 10);
-            if (end == period_s.c_str() || *end != '\0' || period == 0) {
-                std::fprintf(stderr, "bad tier period: %s\n", period_s.c_str());
-                return 1;
-            }
+            const auto grant = app::startup::parse_unsigned<std::uint64_t>(
+                "OLY_BILLING_TIERS grant", item.substr(colon1 + 1, colon2 - colon1 - 1),
+                1, std::numeric_limits<std::uint64_t>::max());
+            const auto period = app::startup::parse_unsigned<std::uint64_t>(
+                "OLY_BILLING_TIERS period", item.substr(colon2 + 1),
+                1, std::numeric_limits<std::uint64_t>::max());
             cfg.billing_tiers.push_back(billing::Tier{
                 std::string(item.substr(0, colon1)), grant, period});
             if (comma == std::string_view::npos) break;
@@ -406,7 +397,8 @@ int main(const int argc, char** argv) {
         }
         cfg.replica_peer_node = spec.substr(0, at);
         cfg.replica_peer_host = spec.substr(at + 1, colon - at - 1);
-        cfg.replica_peer_port = static_cast<uint16_t>(std::atoi(spec.c_str() + colon + 1));
+        cfg.replica_peer_port = app::startup::parse_port(
+            "OLY_REPLICA_PEER port", std::string_view{spec}.substr(colon + 1));
         if (cfg.replica_peer_node.empty() || cfg.replica_peer_host.empty() ||
             cfg.replica_peer_port == 0) {
             std::fprintf(stderr, "bad OLY_REPLICA_PEER (want node@host:port): %s\n",
@@ -415,31 +407,17 @@ int main(const int argc, char** argv) {
         }
     }
     // OLY_REPLICA_LISTEN=port（0 = 临时端口）→ 本节点接受副本；未设置 = 不接受。
-    if (const char* listen_env = std::getenv("OLY_REPLICA_LISTEN");
-        listen_env != nullptr && *listen_env != '\0') {
+    if (const char* listen_env = std::getenv("OLY_REPLICA_LISTEN")) {
         cfg.replica_listen = true;
-        cfg.replica_listen_port = static_cast<uint16_t>(
-            size_from_env("OLY_REPLICA_LISTEN", 0, 0, 65535));
+        cfg.replica_listen_port = app::startup::parse_port("OLY_REPLICA_LISTEN", listen_env, true);
     }
-    if (const char* epoch_env = std::getenv("OLY_REPLICA_EPOCH");
-        epoch_env != nullptr && *epoch_env != '\0') {
-        try {
-            cfg.replica_epoch = std::stoull(epoch_env);
-        } catch (...) {
-            std::fprintf(stderr, "bad OLY_REPLICA_EPOCH: %s\n", epoch_env);
-            return 1;
-        }
-    }
-    // 租约窗口：0 = 关闭租约门（退回只靠备份拒绝旧 epoch 的旧形态）。
-    if (const char* lease_env = std::getenv("OLY_REPLICA_LEASE_MS");
-        lease_env != nullptr && *lease_env != '\0') {
-        try {
-            cfg.replica_lease_ms = std::stoull(lease_env);
-        } catch (...) {
-            std::fprintf(stderr, "bad OLY_REPLICA_LEASE_MS: %s\n", lease_env);
-            return 1;
-        }
-    }
+    cfg.replica_epoch = app::startup::unsigned_or_default<std::uint64_t>(
+        "OLY_REPLICA_EPOCH", std::getenv("OLY_REPLICA_EPOCH"), 0, 0,
+        std::numeric_limits<std::uint64_t>::max());
+    // 租约窗口：0 = 关闭租约门（只依靠备份拒绝旧 epoch）。
+    cfg.replica_lease_ms = app::startup::unsigned_or_default<std::uint64_t>(
+        "OLY_REPLICA_LEASE_MS", std::getenv("OLY_REPLICA_LEASE_MS"), 0, 0,
+        std::numeric_limits<std::uint64_t>::max());
     if (const char* rroot = std::getenv("OLY_REPLICA_DIR");
         rroot != nullptr && *rroot != '\0') {
         cfg.replica_root = rroot;
@@ -475,6 +453,16 @@ int main(const int argc, char** argv) {
         std::fprintf(stderr, "skills loaded: %zu\n", cfg.skills.size());
     }
 
+    // Demo 仍支持真实 HTTP provider；提供空 host 是误配，不降级为假模型。
+    const char* const llm_host = std::getenv("OLY_LLM_HOST");
+    if (llm_host != nullptr && *llm_host == '\0') {
+        app::startup::reject("OLY_LLM_HOST", "must not be empty (unset it to use demo FakeProvider)");
+    }
+    const auto llm_threads = size_from_env("OLY_LLM_IO_THREADS", 1, 1, 8);
+    const auto gateway_loops = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
+    const char* const llm_port = std::getenv("OLY_LLM_PORT");
+    if (llm_port != nullptr) (void)app::startup::parse_port("OLY_LLM_PORT", llm_port);
+
     // CPU offload 池：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
     // 生产必须注入该池，否则 offload 能力不生效。
@@ -495,13 +483,12 @@ int main(const int argc, char** argv) {
     // 明文 HTTP 是有意选择——TLS 由本机 sidecar 终结，见 http_provider.hpp。
     std::unique_ptr<gateway::LLMProvider> provider;
     std::size_t llm_io_threads = 0;
-    const char* const llm_host = std::getenv("OLY_LLM_HOST");
-    if (llm_host != nullptr && *llm_host != '\0') {
-        const auto io_threads = size_from_env("OLY_LLM_IO_THREADS", 1, 1, 8);
+    if (llm_host != nullptr) {
+        const auto io_threads = llm_threads;
         gateway::HttpLLMProvider::Config hc;
         hc.host = llm_host;
         hc.io_threads = io_threads;
-        if (const char* v = std::getenv("OLY_LLM_PORT"); v != nullptr && *v != '\0') hc.port = v;
+        if (llm_port != nullptr) hc.port = llm_port;
         if (const char* v = std::getenv("OLY_LLM_TARGET"); v != nullptr && *v != '\0') {
             hc.target = v;
         }
@@ -522,7 +509,7 @@ int main(const int argc, char** argv) {
 
     // 网关域（07 §1）：模型流量唯一入口，独立 loop 池 + 每 loop 一个 Gateway 实例。
     gateway::Domain::Deps gdeps;
-    gdeps.loop_count = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
+    gdeps.loop_count = gateway_loops;
     gdeps.ledger = cfg.quota_ledger;   // C1：配额册的唯一写侧（预留-结算）
     // M3 商业：订阅授予与 Server 共用同一服务（无订阅 = Bypass，有订阅 = 第二道硬闸）。
     gdeps.grant_meter = s.billing_service();
@@ -757,4 +744,19 @@ int main(const int argc, char** argv) {
     compute->shutdown();
     OLY_LOG_INFO(app, "app stopped");
     return 0;
+}
+
+int main(const int argc, char** argv) {
+    try {
+        return run_server(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "startup configuration rejected: %s\n", error.what());
+        return 2;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "startup failed: %s\n", error.what());
+        return 1;
+    } catch (...) {
+        std::fputs("startup failed: unknown exception\n", stderr);
+        return 1;
+    }
 }

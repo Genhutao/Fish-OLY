@@ -8,11 +8,24 @@
 
 #include <array>
 #include <memory>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 
 using namespace oly;
 using namespace oly::domain;
 
 namespace {
+
+// 所有样本仅最后一个字节不同，故 ULID 前 8 字节完全相同。
+template <typename Id>
+Id same_prefix_id(const unsigned char suffix) {
+    Ulid::Bytes bytes{};
+    bytes[0] = std::byte{1};
+    bytes[7] = std::byte{0x42};
+    bytes[15] = static_cast<std::byte>(suffix);
+    return Id::from_bytes(bytes);
+}
 
 struct World {
     DomainRegistry reg;
@@ -22,9 +35,10 @@ struct World {
     SessionId sid;
 
     World() {
-        const auto rid = UlidId<TagPrincipal>::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
-        const auto aid = UlidId<TagPrincipal>::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
-        const auto sid3 = UlidId<TagPrincipal>::from_string("01ARZ3NDEKTSV4RRFFQ69G5FCX").value();
+        // 固定字节构造独立于字符串编解码，明确覆盖同前缀身份。
+        const auto rid = same_prefix_id<PrincipalId>(1);
+        const auto aid = same_prefix_id<PrincipalId>(2);
+        const auto sid3 = same_prefix_id<PrincipalId>(3);
         root = rid;
         persona = aid;
         stranger = sid3;
@@ -55,7 +69,190 @@ struct World {
     }
 };
 
+struct ConstantIdentityHash {
+    template <typename Id>
+    std::size_t operator()(const Id&) const noexcept { return 0; }
+};
+
+template <typename Map>
+void verify_identity_bucket_collision(const Map& source) {
+    using Key = typename Map::key_type;
+    // 与权威表相同的键/相等判据，强制所有完整 ID 落入同一桶。
+    std::unordered_map<Key, typename Map::mapped_type, ConstantIdentityHash,
+                       typename Map::key_equal> collided;
+    collided.insert(source.begin(), source.end());
+    REQUIRE(collided.size() == source.size());
+    for (const auto& [id, value] : source) {
+        const auto it = collided.find(id);
+        REQUIRE(it != collided.end());
+        REQUIRE(it->second.id == value.id);
+    }
+    REQUIRE(collided.find(same_prefix_id<Key>(99)) == collided.end());
+}
+
 }   // namespace
+
+TEST_CASE("身份权威表保留完整强类型 ID，hash 同桶仍区分实体", "[domain][identity][c-id]") {
+    using PrincipalMap = std::remove_cvref_t<decltype(
+        std::declval<const DomainRegistry&>().all_principals())>;
+    using PersonaMap = std::remove_cvref_t<decltype(
+        std::declval<const DomainRegistry&>().all_personas())>;
+    using SessionMap = std::remove_cvref_t<decltype(
+        std::declval<const DomainRegistry&>().all_sessions())>;
+    static_assert(std::is_same_v<PrincipalMap::key_type, PrincipalId>);
+    static_assert(std::is_same_v<PersonaMap::key_type, PrincipalId>);
+    static_assert(std::is_same_v<SessionMap::key_type, SessionId>);
+    static_assert(std::is_same_v<decltype(IdentitySnapshot::principals)::key_type, PrincipalId>);
+    static_assert(std::is_same_v<decltype(IdentitySnapshot::personas)::key_type, PrincipalId>);
+    static_assert(std::is_same_v<decltype(IdentitySnapshot::sessions)::key_type, SessionId>);
+    static_assert(std::is_same_v<PresenceMap::Map::value_type::first_type, PrincipalId>);
+    static_assert(!std::is_convertible_v<uint64_t, PrincipalId>);
+
+    DomainRegistry reg;
+    const auto a = same_prefix_id<PrincipalId>(1);
+    const auto b = same_prefix_id<PrincipalId>(2);
+    const auto absent = same_prefix_id<PrincipalId>(99);
+    const auto sa = same_prefix_id<SessionId>(3);
+    const auto sb = same_prefix_id<SessionId>(4);
+    REQUIRE(a != b);
+    REQUIRE(ulid_key(a) == ulid_key(b));
+    REQUIRE(ulid_key(sa) == ulid_key(sb));
+    REQUIRE(reg.add_principal(Principal{a, PrincipalKind::User, a}).has_value());
+    REQUIRE(reg.add_principal(Principal{b, PrincipalKind::Persona, b}).has_value());
+    REQUIRE(reg.add_persona(a, a, CardBody{"A", "anchor A", ""}).has_value());
+    REQUIRE(reg.add_persona(b, b, CardBody{"B", "anchor B", ""}).has_value());
+    Session first;
+    first.id = sa;
+    first.owner = a;
+    first.members = {{a, SessionRole::Owner, 0}, {b, SessionRole::Member, 0}};
+    Session second = first;
+    second.id = sb;
+    second.owner = b;
+    second.members = {{b, SessionRole::Owner, 0}, {a, SessionRole::Admin, 0}};
+    REQUIRE(reg.create_session(first).has_value());
+    REQUIRE(reg.create_session(second).has_value());
+    REQUIRE_FALSE(reg.add_principal(Principal{a}).has_value());
+    REQUIRE_FALSE(reg.add_persona(a, a, CardBody{}).has_value());
+    REQUIRE_FALSE(reg.create_session(first).has_value());
+    REQUIRE(reg.principal_count() == 2);
+    REQUIRE(reg.session_count() == 2);
+    REQUIRE(reg.principal(a)->owner == a);
+    REQUIRE(reg.principal(b)->owner == b);
+    REQUIRE(reg.persona(a)->head().name == "A");
+    REQUIRE(reg.persona(b)->head().name == "B");
+    REQUIRE(reg.publish_card(b, CardBody{"B2", "anchor B2", ""}).has_value());
+    REQUIRE(reg.persona(a)->versions.size() == 1);
+    REQUIRE(reg.persona(b)->versions.size() == 2);
+    REQUIRE(reg.principal(absent) == nullptr);
+    REQUIRE(reg.persona(absent) == nullptr);
+    REQUIRE(reg.session(same_prefix_id<SessionId>(99)) == nullptr);
+    REQUIRE_FALSE(reg.set_role(sa, absent, SessionRole::Admin).has_value());
+    REQUIRE_FALSE(reg.add_member(same_prefix_id<SessionId>(99), a, SessionRole::Admin).has_value());
+
+    const auto old = reg.identity_snapshot(1);
+    const auto again = reg.identity_snapshot(2);
+    REQUIRE(old.principal(a)->owner == a);
+    REQUIRE(old.principal(b)->owner == b);
+    REQUIRE(old.persona(a)->head().name == "A");
+    REQUIRE(old.persona(b)->head().name == "B2");
+    REQUIRE(old.principal(absent) == nullptr);
+    REQUIRE(old.persona(absent) == nullptr);
+    REQUIRE(old.session(same_prefix_id<SessionId>(99)) == nullptr);
+    REQUIRE(old.session(sa)->owner == a);
+    REQUIRE(old.session(sb)->owner == b);
+    REQUIRE(old.session(sa)->members.data() != old.session(sb)->members.data());
+    REQUIRE(old.session(sa)->members.data() == again.session(sa)->members.data());
+    REQUIRE(old.session(sb)->members.data() == again.session(sb)->members.data());
+    REQUIRE(reg.set_role(sa, b, SessionRole::Admin).has_value());
+    const auto changed = reg.identity_snapshot(3);
+    REQUIRE(old.session(sa)->member(b)->role == SessionRole::Member);
+    REQUIRE(changed.session(sa)->member(b)->role == SessionRole::Admin);
+    REQUIRE(changed.session(sb)->member(b)->role == SessionRole::Owner);
+    REQUIRE(old.session(sb)->members.data() == changed.session(sb)->members.data());
+
+    verify_identity_bucket_collision(reg.all_principals());
+    verify_identity_bucket_collision(reg.all_personas());
+    verify_identity_bucket_collision(reg.all_sessions());
+    verify_identity_bucket_collision(old.principals);
+    verify_identity_bucket_collision(old.personas);
+    verify_identity_bucket_collision(old.sessions);
+}
+
+TEST_CASE("同前缀身份不能继承成员、属主或共享授权", "[domain][identity][perm][snapshot][c-id]") {
+    World w;
+    REQUIRE(ulid_key(w.root) == ulid_key(w.persona));
+    REQUIRE(ulid_key(w.root) == ulid_key(w.stranger));
+    const auto snap = w.reg.identity_snapshot(1);
+    const auto* session = w.reg.session(w.sid);
+    const auto* access = snap.session(w.sid);
+    REQUIRE(session != nullptr);
+    REQUIRE(access != nullptr);
+    REQUIRE(session->member(w.root)->role == SessionRole::Owner);
+    REQUIRE(session->member(w.persona)->role == SessionRole::Member);
+    REQUIRE(session->member(w.stranger) == nullptr);
+    REQUIRE(access->member(w.root)->role == SessionRole::Owner);
+    REQUIRE(access->member(w.persona)->role == SessionRole::Member);
+    REQUIRE(access->member(w.stranger) == nullptr);
+    REQUIRE_FALSE(in_ownership_chain(w.reg, w.stranger, w.persona));
+    REQUIRE_FALSE(in_ownership_chain(snap, w.stranger, w.persona));
+
+    const std::array actions{
+        Action::SendMessage, Action::ToolInvoke, Action::ReadSession,
+        Action::AddMember, Action::RemoveMember, Action::SetRole,
+        Action::TransferSession, Action::DirectorControl, Action::ClockControl,
+        Action::Rollback, Action::CompactBoard, Action::ConfigSet,
+        Action::RecallMessage, Action::ReviewMemory, Action::EditCard};
+    for (const auto action : actions) {
+        CAPTURE(static_cast<int>(action));
+        const auto direct = check(w.reg, action, w.sid, w.stranger, w.persona);
+        const auto via_session = check(snap, *session, action, w.stranger, w.persona);
+        const auto via_access = check(snap, *access, action, w.stranger, w.persona);
+        REQUIRE_FALSE(direct.allow);
+        REQUIRE_FALSE(via_session.allow);
+        REQUIRE_FALSE(via_access.allow);
+        REQUIRE(via_access.reason == direct.reason);
+    }
+    REQUIRE(check(snap, *access, Action::SendMessage, w.persona).allow);
+    REQUIRE_FALSE(check(snap, *access, Action::DirectorControl, w.persona).allow);
+    REQUIRE(check(snap, *access, Action::TransferSession, w.root, w.stranger).allow);
+    REQUIRE_FALSE(check(snap, *access, Action::TransferSession, w.persona, w.stranger).allow);
+    REQUIRE_FALSE(check(w.reg, Action::SendMessage, same_prefix_id<SessionId>(99), w.root).allow);
+
+    // 仅明确列入 shared_with 的完整身份获准；同前缀的第三人不继承。
+    auto* target = w.reg.principal(w.stranger);
+    target->visibility = Visibility::Shared;
+    target->shared_with = {w.persona};
+    const auto shared = w.reg.identity_snapshot(2);
+    REQUIRE(can_interact(w.reg, w.persona, w.stranger));
+    REQUIRE(can_interact(shared, w.persona, w.stranger));
+    REQUIRE_FALSE(can_interact(w.reg, w.root, w.stranger));
+    REQUIRE_FALSE(can_interact(shared, w.root, w.stranger));
+}
+
+TEST_CASE("同前缀成员的 presence 独立且快照不串改", "[domain][identity][presence][snapshot][c-id]") {
+    World w;
+    auto* session = w.reg.session(w.sid);
+    session->presence_slot(w.root) = Presence{PresenceMode::Solo, 7};
+    session->presence_slot(w.persona) = Presence{PresenceMode::Dormant, 9};
+    REQUIRE(session->presence.size() == 2);
+    REQUIRE(session->presence_of(w.root).mode == PresenceMode::Solo);
+    REQUIRE(session->presence_of(w.root).since_tick == 7);
+    REQUIRE(session->presence_of(w.persona).mode == PresenceMode::Dormant);
+    REQUIRE(session->presence_of(w.persona).since_tick == 9);
+    REQUIRE(session->presence_of(w.stranger).mode == PresenceMode::Social);
+    REQUIRE(session->presence_of(w.stranger).since_tick == 0);
+    const auto old = w.reg.identity_snapshot(1);
+    REQUIRE(old.session(w.sid)->mode_of(w.root) == PresenceMode::Solo);
+    REQUIRE(old.session(w.sid)->mode_of(w.persona) == PresenceMode::Dormant);
+    REQUIRE(old.session(w.sid)->mode_of(w.stranger) == PresenceMode::Social);
+    session->presence_slot(w.root) = Presence{PresenceMode::Social, 11};
+    const auto next = w.reg.identity_snapshot(2);
+    REQUIRE(next.session(w.sid)->mode_of(w.root) == PresenceMode::Social);
+    REQUIRE(next.session(w.sid)->mode_of(w.persona) == PresenceMode::Dormant);
+    REQUIRE(old.session(w.sid)->mode_of(w.root) == PresenceMode::Solo);
+    REQUIRE(old.session(w.sid)->mode_of(w.persona) == PresenceMode::Dormant);
+    REQUIRE(session->presence.find(w.stranger) == session->presence.end());
+}
 
 TEST_CASE("会话成员可发言，非成员被拒", "[domain][perm]") {
     World w;
@@ -172,7 +369,7 @@ TEST_CASE("P1-2：成员块跨发布共享，COW 分离后权限裁决不变", "
 
     // test_identity_live 使用的非 const 快照追加路径仍按 vector 语义 COW。
     auto mutable_snap = w.reg.identity_snapshot(4);
-    auto& acc = mutable_snap.sessions[id_key(w.sid)];
+    auto& acc = mutable_snap.sessions[w.sid];
     const auto& b4 = static_cast<const std::vector<Member>&>(acc.members);
     acc.members.push_back(Member{w.root, SessionRole::Owner, 7});
     const auto& b4_after = static_cast<const std::vector<Member>&>(acc.members);

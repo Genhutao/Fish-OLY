@@ -80,15 +80,15 @@ struct Presence {
 // 会话常驻的空表开销。接口保持 find/end/operator[]/size/clear/reserve/迭代。
 class PresenceMap {
 public:
-    using Map = std::vector<std::pair<uint64_t, Presence>>;
+    using Map = std::vector<std::pair<PrincipalId, Presence>>;
     using iterator = Map::iterator;
     using const_iterator = Map::const_iterator;
 
-    const_iterator find(const uint64_t key) const noexcept {
+    const_iterator find(const PrincipalId key) const noexcept {
         return std::find_if(values_.begin(), values_.end(),
                             [key](const auto& item) { return item.first == key; });
     }
-    iterator find(const uint64_t key) noexcept {
+    iterator find(const PrincipalId key) noexcept {
         return std::find_if(values_.begin(), values_.end(),
                             [key](const auto& item) { return item.first == key; });
     }
@@ -102,7 +102,7 @@ public:
     void clear() noexcept { values_.clear(); }
     void reserve(const std::size_t n) { values_.reserve(n); }
 
-    Presence& operator[](const uint64_t key) {
+    Presence& operator[](const PrincipalId key) {
         for (auto& [stored, presence] : values_) {
             if (stored == key) return presence;
         }
@@ -226,7 +226,7 @@ struct Session {
     std::vector<Member> members;             // ≥ 2（I1）
     uint64_t head_seq = 0;                   // 会话流头（含 seq 0 = created）
     std::vector<Msg> messages;               // 投影（单源；director.injected 同构入列）
-    // P31：主体在场模式（键 = ulid_key(principal)）。缺省 = Social（不在表里也是社交）。
+    // P31：主体在场模式（键 = 完整 PrincipalId）。缺省 = Social。
     PresenceMap presence;
 
     Member* member(PrincipalId p) noexcept;
@@ -285,13 +285,13 @@ public:
     std::size_t principal_count() const noexcept { return principals_.size(); }
     std::size_t session_count() const noexcept { return sessions_.size(); }
     // Persistence/read-only enumeration. Callers must not mutate through these views.
-    const std::unordered_map<uint64_t, Principal>& all_principals() const noexcept {
+    const std::unordered_map<PrincipalId, Principal>& all_principals() const noexcept {
         return principals_;
     }
-    const std::unordered_map<uint64_t, Persona>& all_personas() const noexcept {
+    const std::unordered_map<PrincipalId, Persona>& all_personas() const noexcept {
         return personas_;
     }
-    const std::unordered_map<uint64_t, Session>& all_sessions() const noexcept {
+    const std::unordered_map<SessionId, Session>& all_sessions() const noexcept {
         return sessions_;
     }
 
@@ -304,20 +304,18 @@ private:
     Result<void> add_member_impl(SessionId sid, PrincipalId who, SessionRole role);
     Result<void> set_role_impl(SessionId sid, PrincipalId who, SessionRole role);
 
-    std::unordered_map<uint64_t, Principal> principals_;   // ULID 前 8 字节作键
-    std::unordered_map<uint64_t, Persona> personas_;
-    std::unordered_map<uint64_t, Session> sessions_;
+    // 完整强类型 ULID 是权威键；std::hash 仅用于桶定位，碰撞仍由完整 ID 比较消解。
+    std::unordered_map<PrincipalId, Principal> principals_;
+    std::unordered_map<PrincipalId, Persona> personas_;
+    std::unordered_map<SessionId, Session> sessions_;
     // P1-2：按会话键缓存最近一版不可变成员块。identity_snapshot() 逐会话比对
     // 主表成员向量；相同则直接共享旧块，不同才分配新块（写时复制）。缓存只在
     // 分片 loop 的发布路径访问，读者仍只持有 shared_ptr<const IdentitySnapshot>。
-    mutable std::unordered_map<uint64_t, std::shared_ptr<const std::vector<Member>>>
+    mutable std::unordered_map<SessionId, std::shared_ptr<const std::vector<Member>>>
         member_blocks_;
     bool identity_frozen_ = false;   // F2：引导后只读（会话投影不受限）
 
     [[nodiscard]] static Result<void> frozen_error();
-
-    static uint64_t key(const PrincipalId& id) noexcept;
-    static uint64_t key(const SessionId& id) noexcept;
 };
 
 // ── 会话授权视图（快照内，01 §1 I3 / 修 F3）──────────────────────────
@@ -339,28 +337,24 @@ struct SessionAccess {
 // 会话侧权限检查用它替代直接读注册表 → 零锁、零共享可变状态。
 struct IdentitySnapshot {
     uint64_t version = 0;
-    std::unordered_map<uint64_t, Principal> principals;
-    std::unordered_map<uint64_t, Persona> personas;
-    std::unordered_map<uint64_t, SessionAccess> sessions;   // F3：成员/角色变更落权限
+    std::unordered_map<PrincipalId, Principal> principals;
+    std::unordered_map<PrincipalId, Persona> personas;
+    std::unordered_map<SessionId, SessionAccess> sessions;   // F3：成员/角色变更落权限
 
     const Principal* principal(PrincipalId id) const noexcept;
     const Persona* persona(PrincipalId id) const noexcept;
     const SessionAccess* session(SessionId id) const noexcept;
 };
 
-// ULID 前 8 字节键（配额/在场/快照派生状态沿用；PrincipalId/SessionId 通用）。
-// 唯一实现在 core/id.hpp：be64_key（大端，保字节序）——别名仅为既有调用点兼容。
-// 注意：同毫秒的 ULID 前 6 字节是时间戳、第 7–8 字节只是 80-bit 随机段的高位，
-// 大量同毫秒创建时这个前缀键会碰撞（批量建场的真实故障）。因此身份主表、
-// 路由/轮式、ACL、API 派生缓存改用下面的 id_key；这里的 ulid_key 只为
-// 已持久化的配额/快照派生键保持稳定。
+// 历史 64 位前缀派生值；仅为尚未迁移的持久格式/配额等调用保留。
+// 会丢失 ULID 后 8 字节，不得用作实体、授权或在场状态的权威键。
 template <typename Tag>
 inline uint64_t ulid_key(const UlidId<Tag>& id) noexcept {
     return be64_key(id.bytes().data());
 }
 
-// 身份域 64 位桶键：对完整 16 字节做 FNV-1a。同毫秒 ULID 的低位随机段不同，
-// 因此批量创建不会因前缀相同而互撞；只用于内存索引，不写入持久格式。
+// 完整 ULID 的 64 位散列派生值；仅供兼容调用/桶定位，不是无碰撞身份。
+// 身份表直接以 UlidId<Tag> 为键，使用 std::hash + 完整 ID 相等比较。
 template <typename Tag>
 inline uint64_t id_key(const UlidId<Tag>& id) noexcept {
     uint64_t h = 1469598103934665603ull;

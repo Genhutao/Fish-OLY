@@ -283,6 +283,7 @@ public:
         std::shared_ptr<sandbox::Backend> tool_backend;   // 空 = 执行一律 fail-closed
         bool durable_message_receipts = false;
         std::function<void(domain::SessionId,CommandId,domain::PrincipalId,ContentId)> receipt_retryable_drop;
+        // Owner continuation for both receipt modes: committed batch or completed async turn.
         std::function<void()> on_receipt_ready;
         bool receipt_timing = false;
         std::shared_ptr<const exec::WriterCreditWaiter> writer_credit_waiter{};
@@ -314,7 +315,7 @@ public:
     // 迁移冻结 → Migrated 拒绝——语义区别于 Duplicate，调用方应转投新落点而非重试同一实例）
     enum class Enqueue : uint8_t {
         Ok, Duplicate, InteractiveFull, Migrated, ReceiptConflict, ReceiptCapacity,
-        WriterFailed, ReceiptInvalid
+        WriterFailed, ReceiptInvalid, BackgroundDropped, Unavailable
     };
     Enqueue enqueue(Command cmd);
 
@@ -556,8 +557,8 @@ private:
     uint64_t ticks_ = 0;
     exec::LaneQueue<Command> queue_{256, 1024};
     AutonomyTable drivers_;
-    // P2：快照里的驱动态（键 = ulid_key），恢复期装载、attach_autonomy 时回灌。
-    std::vector<std::pair<uint64_t, ScoringState>> restored_scoring_;
+    // P2：快照里的驱动态（完整 PrincipalId），恢复期装载、attach_autonomy 时回灌。
+    std::vector<std::pair<domain::PrincipalId, ScoringState>> restored_scoring_;
     memory::Store* memory_ = nullptr;   // 长期记忆册（空 = 记忆面关闭）
     memory::MemoryWriter* memory_writer_ = nullptr;   // 空 = 同步装配形态
     ReflectionPolicy reflection_policy_{};
@@ -632,7 +633,7 @@ private:
     // L1 迁移窗口：状态已交出，本实例不再受理命令、不再驱动（只待回收）。
     bool migrated_ = false;
     // ── P31 独处 / 休眠 ─────────────────────────────────────────────
-    std::unordered_map<uint64_t, domain::PersonaTimeline> drift_;   // 派生态（纯函数导出，可重放）
+    std::unordered_map<domain::PrincipalId, domain::PersonaTimeline> drift_;   // 完整身份键，派生态可重放
     bool dormant_ = false;                    // 已进入休眠（漂移停止；有人回来即退出）
     bool dormant_announced_ = false;          // world.dormant_entered 只写一次
     std::shared_ptr<const bool> async_life_;   // 延迟分配；摘除运行时即撤销未执行的回调

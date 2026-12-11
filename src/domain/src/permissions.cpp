@@ -66,9 +66,8 @@ Decision check_impl(const Src& src, const Sess& s, const Action action, const Pr
         }
 
         case Action::TransferSession: {
-            if (!chain && s.member(actor) != nullptr &&
-                s.member(actor)->role != SessionRole::Owner) {
-                return Decision::deny("only owner can transfer");
+            if (!chain) {
+                if (const auto d = require_member(s, actor, SessionRole::Owner); !d.allow) return d;
             }
             if (src.principal(target) == nullptr) return Decision::deny("target principal not found");
             return Decision::ok();

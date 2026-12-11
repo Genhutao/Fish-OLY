@@ -416,11 +416,16 @@ boost::asio::awaitable<TickOutcome> DeliberationDriver::async_tick(const TickCon
         std::vector<memory::Recalled> hits;
         if (const auto ri = recall_inputs(ctx, face); ri.has_value()) {
             if (compute_ != nullptr) {
-                // 召回是纯函数 + 不可变 View → 投计算池，会话 loop 在
-                // 召回期间可服务其他会话；池满时 await_compute 内联回退（有界降级）。
+                // 召回是纯函数 + 不可变 View → 投计算池。池满时本拍跳过召回并
+                // 记录原因，不在会话 reactor 内联重计算（否则过载会反压整条 loop）。
                 RecallInputs in = *ri;
-                hits = co_await exec::await_compute(
-                    *compute_, [in = std::move(in)] { return run_recall(in); });
+                try {
+                    hits = co_await exec::await_compute(
+                        *compute_, [in = std::move(in)] { return run_recall(in); });
+                } catch (const boost::system::system_error&) {
+                    oc.error_class = gateway::ErrorClass::Other;
+                    oc.error_type = "compute_capacity";
+                }
             } else {
                 hits = run_recall(*ri);
             }

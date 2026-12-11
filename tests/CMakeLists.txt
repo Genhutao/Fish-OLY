@@ -75,6 +75,9 @@ add_executable(oly_tests
     unit/test_config.cpp
     unit/test_values_mapping.cpp
     unit/test_event_projection.cpp
+    unit/test_startup_config.cpp
+    unit/test_cell_contract.cpp
+    unit/test_command_identity.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
     golden/test_turn_step_clock.cpp
@@ -151,11 +154,14 @@ target_link_libraries(oly_tests PRIVATE
     Oly::artifact
     Oly::remote
     Oly::session
+    Oly::cell
     Oly::warnings
     Catch2::Catch2WithMain)
 # support/ 下的共用头（memory_eval.hpp 等）：评测与回归闸共用一份实现。
 target_include_directories(oly_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME oly.all COMMAND oly_tests)
+# 静态门禁从 cwd 定位源码；显式固定到源码根，支持仓库外构建目录。
+set_tests_properties(oly.all PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
 # tool 闸口/缓存（tool 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::tool)
@@ -165,7 +171,7 @@ endif()
 
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
-    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp)
+    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp golden/test_api_config_lifecycle.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::api)
     if(MSVC)
         target_compile_definitions(oly_tests PRIVATE _WIN32_WINNT=0x0601)

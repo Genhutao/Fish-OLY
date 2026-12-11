@@ -42,6 +42,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -278,12 +279,22 @@ public:
     const skill::Catalog& skill_catalog() const noexcept { return skill_catalog_; }
 
     // ── 热重载面（R19）────────────────────────────────────────────────
-    // 一次 load = 一份一致视图；会话 loop 每拍只取一次快照（无锁、无部分生效）。
+    // 一个 API 配置快照同时拥有 runtime、gateway 与 revision。
+    // 单次 load 是本进程发布边界；工具缓存重配及网关域异步广播不是跨域事务。
+    struct ConfigState {
+        uint64_t revision = 0;
+        config::Runtime runtime{};
+        std::shared_ptr<const gateway::CompiledConfig> gateway =
+            std::make_shared<const gateway::CompiledConfig>();
+    };
+    std::shared_ptr<const ConfigState> config_snapshot() const noexcept {
+        return config_state_.load(std::memory_order_acquire);
+    }
     config::Runtime runtime_snapshot() const {
-        return *runtime_.load(std::memory_order_acquire);
+        return config_snapshot()->runtime;
     }
     uint64_t config_revision() const noexcept {
-        return config_revision_.load(std::memory_order_acquire);
+        return config_snapshot()->revision;
     }
     // 生效的平台包络 + 其代数（同一份不可变快照：分开存会出现"内容已换、代数未换"
     // 的撕裂，运维看到的 revision 与钳制边界就不是一对）。
@@ -317,10 +328,10 @@ public:
         std::function<void(std::shared_ptr<const gateway::CompiledConfig>)> sink) {
         gateway_sink_ = std::move(sink);
         // 装配后立即同步一次：网关用 Caps 构造的初始快照与本对象持有的
-        // gw_compiled_ 必须一致，否则第一次 PATCH 会以"旧的 lane_depth"覆盖网关。
-        if (gateway_sink_) gateway_sink_(gw_compiled_.load(std::memory_order_acquire));
+        // config_state_->gateway 必须一致，否则第一次 PATCH 会覆盖装配期车道值。
+        if (gateway_sink_) gateway_sink_(config_snapshot()->gateway);
     }
-    // 坏补丁整体拒绝，revision 不动；成功则原子换手 + 同步工具缓存/网关广播。
+    // 坏补丁整体拒绝，revision 不动；成功发布 API 快照，再同步缓存/广播网关。
     Result<void> apply_runtime_patch(const config::RuntimePatch& patch);
     // 网关能力热调补丁：只改出现的字段，其余保持当前值。
     // 用结构而非长参数表：字段会继续长（lane/breaker/inflight/switch…），
@@ -332,11 +343,17 @@ public:
         std::optional<std::size_t> breaker_window;
         std::optional<double> breaker_fail_ratio;
         std::optional<uint64_t> breaker_cooldown_ms;
+        // REST 的逐车道补丁在写锁内合并，避免并发 PATCH 覆盖未触及车道。
+        std::array<std::optional<std::size_t>, 4> lanes{};
         bool empty() const noexcept {
             return !max_inflight && !max_switch && !lane_depth && !breaker_window &&
-                   !breaker_fail_ratio && !breaker_cooldown_ms;
+                   !breaker_fail_ratio && !breaker_cooldown_ms &&
+                   !lanes[0] && !lanes[1] && !lanes[2] && !lanes[3];
         }
     };
+    // 全量校验后一次发布、一次 revision；空补丁不递增。
+    Result<std::shared_ptr<const ConfigState>> apply_config_patch(
+        const config::RuntimePatch& runtime, const GatewayCapsPatch& gateway);
     // **基于当前快照 COW**：只改传入的字段，其它原样保留——旧实现每次新建
     // CompiledConfig 只填两字段，其余被静默重置成默认值。
     Result<void> apply_gateway_caps(const GatewayCapsPatch& patch);
@@ -355,20 +372,20 @@ public:
         return apply_gateway_caps(p);
     }
     std::size_t gw_max_inflight() const noexcept {
-        return gw_compiled_.load(std::memory_order_acquire)->max_inflight;
+        return config_snapshot()->gateway->max_inflight;
     }
     uint32_t gw_max_switch() const noexcept {
-        return gw_compiled_.load(std::memory_order_acquire)->max_switch;
+        return config_snapshot()->gateway->max_switch;
     }
     std::array<std::size_t, 4> gw_lane_depth() const noexcept {
-        return gw_compiled_.load(std::memory_order_acquire)->lane_depth;
+        return config_snapshot()->gateway->lane_depth;
     }
     gateway::BreakerConfig gw_breaker() const noexcept {
-        return gw_compiled_.load(std::memory_order_acquire)->breaker;
+        return config_snapshot()->gateway->breaker;
     }
     // 网关配置归因指纹（08 §1：同 id 同行为）。
     ContentId gw_source() const noexcept {
-        return gw_compiled_.load(std::memory_order_acquire)->source;
+        return config_snapshot()->gateway->source;
     }
     bool is_platform_owner(const domain::PrincipalId who) const noexcept {
         return platform_owner_.has_value() && *platform_owner_ == who;
@@ -387,8 +404,14 @@ public:
     void reserve_acl(std::size_t n);
 
     // ── 运行期 ─────────────────────────────────────────────────────
-    Result<uint16_t> start();   // 绑定监听，返回实际端口（临时端口场景）
+    // start/stop 串行；失败的监听装配可重试，stop 后对象终结不可重启。
+    Result<uint16_t> start();
     void stop() noexcept;
+    bool live() const noexcept { return !stopped_.load(std::memory_order_acquire); }
+    // 本地服务装配和写入租约均可用；不代表外部模型或异步配置广播已就绪。
+    bool ready() const noexcept {
+        return ready_.load(std::memory_order_acquire) && !replica_writes_blocked();
+    }
 
     const ServerConfig& config() const noexcept { return cfg_; }
     // 限流/审计读面（运维与测试）：限流器恒在（rate=0 时 Disabled 放行），
@@ -484,6 +507,7 @@ public:
 
 private:
     Server() = default;
+    void stop_locked() noexcept;
 
     ServerConfig cfg_;
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
@@ -527,19 +551,17 @@ private:
     tool::ToolExecutor tool_executor_{tool_registry_, sandbox_gate_};
     session::ToolHost tool_host_;
     skill::Catalog skill_catalog_;   // 部署清单来源；空表 = 目录可用但无技能
-    std::atomic<std::shared_ptr<const config::Runtime>> runtime_{
-        std::make_shared<const config::Runtime>()};
-    std::atomic<uint64_t> config_revision_{0};
+    // 写锁同时排序工具缓存重配与网关广播，避免旧 revision 的副作用后到。
+    std::mutex config_write_mu_;
+    std::atomic<std::shared_ptr<const ConfigState>> config_state_{
+        std::make_shared<const ConfigState>()};
     // 平台包络的原子快照（R4 运行期下发）：读侧（预检/finalize/读面）无锁；
     // 写侧仅 publish_envelope 一处 COW 换手。启动期初值 = cfg_.envelope
     // （OLY_ENVELOPE_FILE 注入或默认值），此后只经运维面变更。
     std::atomic<std::shared_ptr<const EnvelopeState>> envelope_{
         std::make_shared<const EnvelopeState>()};
     std::atomic<uint64_t> envelope_applied_revision_{0};
-    // 网关编译快照的唯一真相源（RCU：读侧无锁，写侧 COW）。max_inflight /
-    // max_switch / lane_depth 全从这里读，避免三个原子各自漂移。
-    std::atomic<std::shared_ptr<const gateway::CompiledConfig>> gw_compiled_{
-        std::make_shared<const gateway::CompiledConfig>()};
+    // 网关不可变配置由 config_state_ 持有，与 runtime 共用发布边界。
     std::function<void(std::shared_ptr<const gateway::CompiledConfig>)> gateway_sink_;
     std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};
@@ -572,6 +594,8 @@ private:
     // 停机幂等：main 显式 stop() 后析构还会再调一次。第二次不只是重复落盘——
     // host_->quiesce() / pool->stop() 会被重入，记忆册写两遍、快照写两遍。
     // 生产者也可能只靠析构停机（测试/嵌入形态），两种形态都必须只收尾一次。
+    std::mutex lifecycle_mu_;
+    std::atomic<bool> ready_{false};
     std::atomic<bool> stopped_{false};
 };
 

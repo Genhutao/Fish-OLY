@@ -108,14 +108,10 @@ Result<SessionRuntime> SessionRuntime::create(const domain::SessionId id, const 
     rt.store_ = &deps.store;
     rt.durable_message_receipts_ = deps.durable_message_receipts;
     rt.receipt_retryable_drop_ = deps.receipt_retryable_drop;
-    if (rt.durable_message_receipts_) {
-        rt.on_receipt_ready_ = deps.on_receipt_ready;
-        rt.receipt_timing_ = deps.receipt_timing;
-        if (rt.on_receipt_ready_) {
-            rt.writer_credit_waiter_ = deps.writer_credit_waiter;
-            rt.on_writer_parked_ = deps.on_writer_parked;
-        }
-    }
+    rt.on_receipt_ready_ = deps.on_receipt_ready;
+    rt.receipt_timing_ = deps.durable_message_receipts && deps.receipt_timing;
+    rt.writer_credit_waiter_ = deps.writer_credit_waiter;
+    rt.on_writer_parked_ = deps.on_writer_parked;
     rt.wheel_ = &deps.wheel;
     rt.tick_period_ms_ = deps.tick_period_ms;
     rt.snap_dir_ = deps.snapshot_dir;
@@ -240,14 +236,10 @@ Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, 
     rt.store_ = &deps.store;
     rt.durable_message_receipts_ = deps.durable_message_receipts;
     rt.receipt_retryable_drop_ = deps.receipt_retryable_drop;
-    if (rt.durable_message_receipts_) {
-        rt.on_receipt_ready_ = deps.on_receipt_ready;
-        rt.receipt_timing_ = deps.receipt_timing;
-        if (rt.on_receipt_ready_) {
-            rt.writer_credit_waiter_ = deps.writer_credit_waiter;
-            rt.on_writer_parked_ = deps.on_writer_parked;
-        }
-    }
+    rt.on_receipt_ready_ = deps.on_receipt_ready;
+    rt.receipt_timing_ = deps.durable_message_receipts && deps.receipt_timing;
+    rt.writer_credit_waiter_ = deps.writer_credit_waiter;
+    rt.on_writer_parked_ = deps.on_writer_parked;
     rt.wheel_ = &deps.wheel;
     rt.tick_period_ms_ = deps.tick_period_ms;
     rt.snap_dir_ = deps.snapshot_dir;
@@ -408,7 +400,9 @@ SessionRuntime::Enqueue SessionRuntime::enqueue_background(Command cmd) {
 SessionRuntime::Enqueue SessionRuntime::enqueue_impl(Command cmd,
                                                       const exec::LaneQueue<Command>::Lane lane) {
     if (migrated_) return Enqueue::Migrated;
-    if (shared_owner_closed()) return Enqueue::WriterFailed;
+    if (shared_owner_closed() || (!durable_message_receipts_ && receipt_write_error_)) {
+        return Enqueue::WriterFailed;
+    }
     const bool tracked = durable_message_receipts_ && !cmd.receipt_digest.is_nil();
     if (durable_message_receipts_) {
         if (const auto it = receipt_claims_.find(cmd.id); it != receipt_claims_.end()) {
@@ -425,22 +419,20 @@ SessionRuntime::Enqueue SessionRuntime::enqueue_impl(Command cmd,
             return Enqueue::ReceiptCapacity;
         }
     }
-    if (!tracked) {
-        if (seen_.contains(cmd.id)) return Enqueue::Duplicate;
-        remember(cmd.id);   // Legacy keeps its existing remember-on-attempt policy.
-    }
+    if (!tracked && seen_.contains(cmd.id)) return Enqueue::Duplicate;
     const MessageReceipt claim{cmd.id, cmd.actor, cmd.receipt_digest, 0};
     using Queue = exec::LaneQueue<Command>;
     const auto pushed = queue_.push(lane, std::move(cmd));
     if (pushed == Queue::Push::Ok) {
         // Reserve only accepted work. A dropped delivery can immediately be retried with this id.
         if (tracked) receipt_claims_.emplace(claim.id, claim);
+        else remember(claim.id);
         return Enqueue::Ok;
     }
     if (pushed == Queue::Push::BackgroundDropped) {
         OLY_LOG_WARN_RATE(42, 4, session, "session bgdrop sid={} total={}", id_.str(),
                           queue_.dropped_background());
-        return tracked ? Enqueue::InteractiveFull : Enqueue::Duplicate;
+        return Enqueue::BackgroundDropped;
     }
     return Enqueue::InteractiveFull;
 }
@@ -450,9 +442,8 @@ void SessionRuntime::mount_driver(const domain::PrincipalId persona,
     // P2：恢复过来的驱动态按 persona 回灌（只回灌有快照条目的角色；
     // 无条目 = 该角色当时没有驱动态，保持驱动自身初值，不臆造）。
     if (driver != nullptr && !restored_scoring_.empty()) {
-        const auto key = domain::ulid_key(persona);
-        for (const auto& [k, st] : restored_scoring_) {
-            if (k == key) {
+        for (const auto& [pid, st] : restored_scoring_) {
+            if (pid == persona) {
                 driver->import_scoring(st);
                 break;
             }
@@ -600,6 +591,14 @@ void SessionRuntime::maybe_reflect() {
 std::size_t SessionRuntime::on_tick(const uint64_t now_ms) {
     // 迁移窗口：不再驱动——自治拍若继续产出命令，会落在这条已交出的流上。
     if (migrated_ || receipt_write_error_ || shared_owner_closed()) return 0;
+    run_ready_completions();
+    if (receipt_write_error_) return 0;
+    // Do not start another fact-producing turn while a previous batch is unsettled.
+    // Reinsert the consumed wheel slot without advancing clocks or calling the driver.
+    if (in_flight_ != nullptr || receipt_writer_backpressured_ || !pending_facts_.empty()) {
+        if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
+        return 0;
+    }
     ++active_turns_;
     std::size_t produced = 0;
     now_ms_ = now_ms;   // 工具强制点位点（拍域；同步 drain 形态下 0 = 无退避窗）
@@ -779,6 +778,12 @@ void SessionRuntime::apply_outcome(const domain::PrincipalId persona, const Tick
 
 boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t now_ms) {
     if (migrated_ || receipt_write_error_ || shared_owner_closed()) co_return 0;
+    run_ready_completions();
+    if (receipt_write_error_) co_return 0;
+    if (in_flight_ != nullptr || receipt_writer_backpressured_ || !pending_facts_.empty()) {
+        if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
+        co_return 0;
+    }
     // 拍在挂起前就可能改动 ticks / scoring。仅在正常结束时减计数；中断或异常后不拍快照。
     ++active_turns_;
     std::size_t produced = 0;
@@ -850,6 +855,7 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
     }
     if (!paused_) wheel_->insert(key(id_), now_ms + tick_period_ms_);
     --active_turns_;
+    if (on_receipt_ready_ && receipt_ready_to_drain()) on_receipt_ready_();
     co_return produced;
 }
 
@@ -933,7 +939,7 @@ domain::PresenceMode SessionRuntime::presence_of(const domain::PrincipalId perso
 
 std::optional<domain::PersonaTimeline> SessionRuntime::persona_timeline(
     const domain::PrincipalId persona) const {
-    const auto it = drift_.find(domain::ulid_key(persona));
+    const auto it = drift_.find(persona);
     if (it == drift_.end()) return std::nullopt;
     return it->second;
 }
@@ -960,7 +966,7 @@ void SessionRuntime::advance_timeline(const domain::PrincipalId persona, const b
     if (!active) return;   // dormant：连漂移也停
     constexpr std::uint64_t kDayTicks = 86400;   // 1 虚拟拍 = 1 秒
     const auto day = clock_.virtual_tick() / kDayTicks;
-    auto& t = drift_[domain::ulid_key(persona)];
+    auto& t = drift_[persona];
     if (t.agenda_cursor != 0 && t.last_day == day) return;   // 同一天只漂一次（幂等）
     // 种子化漂移：hash(persona, day) 的纯函数——不调模型、同输入同结果，
     // 因此"独处 24h 之后长什么样"在重放里逐字节可复现。
@@ -1808,7 +1814,7 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
     if (migrated_ || shared_owner_closed()) return uint64_t{0};
     run_ready_completions();
     if (receipt_write_error_) return unexpected(*receipt_write_error_);
-    if (durable_message_receipts_ && in_flight_ != nullptr) return uint64_t{0};
+    if (in_flight_ != nullptr) return uint64_t{0};
 
     // B8 静默重试（rollback 等待在途清零）：优先于新命令
     uint64_t facts = 0;
@@ -1851,8 +1857,12 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
                 });
             };
         }
-        const auto tier = durable_message_receipts_ ? exec::WriteTier::Durable : tier_of(*slot->payload);
-        exec::WriteBatch b{store_->write_target(), tier,
+        const auto target = store_->write_target();
+        // Journal domains always require Durable, including grouped mode without receipts.
+        const auto tier = durable_message_receipts_ ||
+                                  std::holds_alternative<logdb::JournalWriteTarget>(target)
+                              ? exec::WriteTier::Durable : tier_of(*slot->payload);
+        exec::WriteBatch b{target, tier,
                            static_cast<uint64_t>(std::chrono::duration_cast<
                                std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
@@ -1864,7 +1874,7 @@ Result<uint64_t> SessionRuntime::drain_impl(const std::size_t max_items, const b
             pending_facts_ = std::move(*slot->payload);   // 车道满：保留本批，等待 credit 或下一拍
             // Even if the writer released credit during try_submit, its posted handler
             // cannot run on this loop until we have parked the session here.
-            set_receipt_writer_backpressured(durable_message_receipts_);
+            set_receipt_writer_backpressured(true);
             return facts;
         }
         in_flight_ = std::move(slot);
@@ -2141,9 +2151,8 @@ void SessionRuntime::complete_batch(std::shared_ptr<exec::BatchSlot> slot) {
         checkpoint_tainted_ = true;
         const auto detail = slot->ok ? "writer acknowledgement did not reach the durable cursor"
                                      : slot->error;
-        if (durable_message_receipts_) {
-            receipt_write_error_ = err(slot->ok ? "session:receipt-unconfirmed" : "logdb:io", detail);
-        }
+        // A failed prefix cannot be skipped by later writes, in either receipt mode.
+        receipt_write_error_ = err(slot->ok ? "session:receipt-unconfirmed" : "logdb:io", detail);
         OLY_LOG_ERROR(session, "session write_fail sid={} code=logdb:io what={}", id_.str(), detail);
     } else {
         committed_seq_ = std::max(committed_seq_, slot->last_seq);   // 镜像游标（时序后移）
@@ -2320,7 +2329,7 @@ Result<SnapshotData> SessionRuntime::capture_snapshot() const {
     for (const auto& [pid, driver] : drivers_) {
         ScoringState st;
         if (driver != nullptr && driver->export_scoring(st)) {
-            s.scoring.emplace_back(domain::ulid_key(pid), st);
+            s.scoring.emplace_back(pid, st);
         }
     }
     std::sort(s.scoring.begin(), s.scoring.end(),

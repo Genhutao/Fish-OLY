@@ -511,8 +511,12 @@ Result<uint16_t> TcpServer::listen(const std::string_view host, const uint16_t p
     const boost::asio::ip::tcp::endpoint ep{address, port};
     acceptor_.open(ep.protocol(), ec);
     if (ec) return unexpected(err("rpc:listen", ec.message()));
+#ifndef _WIN32
+    // Windows SO_REUSEADDR permits stealing an occupied endpoint; startup
+    // contention must fail before ownership/recovery work begins.
     acceptor_.set_option(boost::asio::socket_base::reuse_address(true), ec);
     if (ec) return unexpected(err("rpc:listen", ec.message()));
+#endif
     acceptor_.bind(ep, ec);
     if (ec) return unexpected(err("rpc:listen", ec.message()));
     acceptor_.listen(boost::asio::socket_base::max_listen_connections, ec);

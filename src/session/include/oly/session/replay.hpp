@@ -67,8 +67,8 @@ struct Recovered {
     uint64_t skipped_total = 0;
     uint8_t clock_scope = 0;
     // P31 在场模式：presence 是快照态，但**迁移**有事件（presence.mode_changed）。
-    // 重放折叠迁移即可复原"谁在独处/谁已休眠"，不需要把整张表塞进每条快照。
-    std::unordered_map<uint64_t, domain::Presence> presence;
+    // 按完整 ID 折叠全流迁移，包含快照锚前事件；旧前缀缓存因此可安全丢弃。
+    domain::PresenceMap presence;
     bool dormant = false;   // world.dormant_entered 出现过（会话整体休眠中）
     // P26：锚后发生过 canon 切换 → 最后一次切换目标（无切换 = nullopt）。
     // 恢复方据此把注册表 canon 复原到最新目标（历史 message 不携带 canon 字段）。

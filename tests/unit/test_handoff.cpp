@@ -4,6 +4,7 @@
 #include "oly/session/handoff.hpp"
 #include "oly/session/migration.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -57,6 +58,47 @@ TEST_CASE("跨节点交接：状态往返逐字一致 + 指纹核对", "[session
     CHECK(back->plan.state.clock.rate_milli() == 2000);
     CHECK(back->plan.state.perceived_seq == 42);
     CHECK(back->plan.cutoff_seq == 11);
+}
+
+TEST_CASE("跨节点交接：v1/v2 保留同前缀的完整身份", "[session][handoff][identity]") {
+    handoff::State h;
+    h.plan.state = sample();
+    const auto a = pid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto b = pid("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    REQUIRE(a != b);
+    REQUIRE(std::equal(a.bytes().begin(), a.bytes().begin() + 8, b.bytes().begin()));
+    auto& command = h.plan.state.queued_interactive.front();
+    command.actor = a;
+    command.on_behalf_of = b;
+    Command second = command;
+    second.actor = b;
+    second.on_behalf_of = a;
+    h.plan.state.queued_background.push_back(second);
+    ReflectionCursor ra, rb;
+    ra.persona = a;
+    rb.persona = b;
+    h.plan.state.reflection = {ra, rb};
+    h.drivers = {{a, true}, {b, false}};
+    for (const bool legacy : {false, true}) {
+        auto raw = handoff::encode(h);
+        if (legacy) raw.resize(raw.size() - handoff::kFormatSuffixSize);
+        const auto back = handoff::decode(raw);
+        REQUIRE(back.has_value());
+        REQUIRE(back->plan.state.queued_interactive.size() == 1);
+        REQUIRE(back->plan.state.queued_background.size() == 1);
+        CHECK(back->plan.state.queued_interactive.front().actor == a);
+        CHECK(back->plan.state.queued_interactive.front().on_behalf_of == b);
+        CHECK(back->plan.state.queued_background.front().actor == b);
+        CHECK(back->plan.state.queued_background.front().on_behalf_of == a);
+        REQUIRE(back->plan.state.reflection.size() == 2);
+        CHECK(back->plan.state.reflection[0].persona == a);
+        CHECK(back->plan.state.reflection[1].persona == b);
+        REQUIRE(back->drivers.size() == 2);
+        CHECK(back->drivers[0].persona == a);
+        CHECK(back->drivers[0].mounted);
+        CHECK(back->drivers[1].persona == b);
+        CHECK_FALSE(back->drivers[1].mounted);
+    }
 }
 
 TEST_CASE("跨节点交接：篡改载荷 → 解码拒绝（不静默接受搬错状态）", "[session][handoff]") {

@@ -31,10 +31,6 @@ const Member* Session::member(const PrincipalId p) const noexcept {
     return it == members.end() ? nullptr : &*it;
 }
 
-uint64_t DomainRegistry::key(const PrincipalId& id) noexcept { return id_key(id); }
-
-uint64_t DomainRegistry::key(const SessionId& id) noexcept { return id_key(id); }
-
 Result<void> DomainRegistry::frozen_error() {
     return unexpected(err("domain:frozen", "identity table is frozen after bootstrap"));
 }
@@ -72,14 +68,14 @@ Result<void> DomainRegistry::add_principal(Principal p) {
     return add_principal_impl(std::move(p));
 }
 Result<void> DomainRegistry::add_principal_impl(Principal p) {
-    const uint64_t k = key(p.id);
+    const auto k = p.id;
     if (principals_.contains(k)) return unexpected(err("domain:exists", "principal already exists"));
     principals_.emplace(k, std::move(p));
     return {};
 }
 
 Principal* DomainRegistry::principal(const PrincipalId id) noexcept {
-    const auto it = principals_.find(key(id));
+    const auto it = principals_.find(id);
     return it == principals_.end() ? nullptr : &it->second;
 }
 
@@ -92,7 +88,7 @@ Result<void> DomainRegistry::add_persona(const PrincipalId id, const PrincipalId
     return add_persona_impl(id, owner, std::move(body));
 }
 Result<void> DomainRegistry::add_persona_impl(const PrincipalId id, const PrincipalId owner, CardBody body) {
-    const uint64_t k = key(id);
+    const auto k = id;
     if (personas_.contains(k)) return unexpected(err("domain:exists", "persona already exists"));
     Persona p;
     p.id = id;
@@ -124,7 +120,7 @@ Result<uint64_t> DomainRegistry::publish_card_impl(const PrincipalId persona, Ca
 }
 
 Persona* DomainRegistry::persona(const PrincipalId id) noexcept {
-    const auto it = personas_.find(key(id));
+    const auto it = personas_.find(id);
     return it == personas_.end() ? nullptr : &it->second;
 }
 
@@ -133,7 +129,7 @@ Result<void> DomainRegistry::create_session(Session s) {
     return create_session_impl(std::move(s));
 }
 Result<void> DomainRegistry::create_session_impl(Session s) {
-    const uint64_t k = key(s.id);
+    const auto k = s.id;
     if (sessions_.contains(k)) return unexpected(err("domain:exists", "session already exists"));
     if (s.members.size() < 2) return unexpected(err("domain:invalid", "session needs >= 2 members (I1)"));
     s.head_seq = 0;
@@ -142,7 +138,7 @@ Result<void> DomainRegistry::create_session_impl(Session s) {
 }
 
 Session* DomainRegistry::session(const SessionId id) noexcept {
-    const auto it = sessions_.find(key(id));
+    const auto it = sessions_.find(id);
     return it == sessions_.end() ? nullptr : &it->second;
 }
 
@@ -204,38 +200,37 @@ IdentitySnapshot DomainRegistry::identity_snapshot(const uint64_t version) const
 }
 
 const Member* SessionAccess::member(const PrincipalId p) const noexcept {
-    const auto key = ulid_key(p);
     for (const auto& m : members) {
-        if (ulid_key(m.principal) == key) return &m;
+        if (m.principal == p) return &m;
     }
     return nullptr;
 }
 
 // P31：缺省 Social（不在表里 = 正常社交），与 Session::presence_of 同语义
 PresenceMode SessionAccess::mode_of(const PrincipalId p) const noexcept {
-    const auto it = presence.find(ulid_key(p));
+    const auto it = presence.find(p);
     return it == presence.end() ? PresenceMode::Social : it->second.mode;
 }
 
 Presence Session::presence_of(const PrincipalId p) const noexcept {
-    const auto it = presence.find(ulid_key(p));
+    const auto it = presence.find(p);
     return it == presence.end() ? Presence{} : it->second;
 }
 
-Presence& Session::presence_slot(const PrincipalId p) { return presence[ulid_key(p)]; }
+Presence& Session::presence_slot(const PrincipalId p) { return presence[p]; }
 
 const SessionAccess* IdentitySnapshot::session(const SessionId id) const noexcept {
-    const auto it = sessions.find(id_key(id));
+    const auto it = sessions.find(id);
     return it == sessions.end() ? nullptr : &it->second;
 }
 
 const Principal* IdentitySnapshot::principal(const PrincipalId id) const noexcept {
-    const auto it = principals.find(id_key(id));
+    const auto it = principals.find(id);
     return it == principals.end() ? nullptr : &it->second;
 }
 
 const Persona* IdentitySnapshot::persona(const PrincipalId id) const noexcept {
-    const auto it = personas.find(id_key(id));
+    const auto it = personas.find(id);
     return it == personas.end() ? nullptr : &it->second;
 }
 

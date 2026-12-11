@@ -68,7 +68,7 @@ TEST_CASE("串门公开切片：只投影 canon + 有界消息，不含内部态
     // 内部态：成员/在场/presence 都在，但切片不得投影它们
     s.members.push_back(domain::Member{pid(kHost), domain::SessionRole::Owner, 0});
     s.members.push_back(domain::Member{pid(kVisitor), domain::SessionRole::Member, 0});
-    s.presence[domain::ulid_key(pid(kVisitor))].mode = domain::PresenceMode::Solo;
+    s.presence[pid(kVisitor)].mode = domain::PresenceMode::Solo;
     for (uint64_t i = 1; i <= 5; ++i) {
         s.messages.push_back(domain::Msg{i, pid(kHost), "line " + std::to_string(i)});
     }

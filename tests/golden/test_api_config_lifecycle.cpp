@@ -1,0 +1,233 @@
+#include <oly/api/server.hpp>
+#include <oly/core/ulid.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/json.hpp>
+
+#include <atomic>
+#include <filesystem>
+#include <string>
+#include <thread>
+
+namespace {
+namespace net = boost::asio;
+namespace http = boost::beast::http;
+namespace json = boost::json;
+using tcp = net::ip::tcp;
+using oly::api::Server;
+
+struct TempRoot {
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                 ("oly-api-config-lifecycle-" + oly::UlidFactory{}.next().str());
+    ~TempRoot() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    oly::api::ServerConfig config() const {
+        oly::api::ServerConfig cfg;
+        cfg.store_root = path / "seg";
+        cfg.snapshot_root = path / "snap";
+        cfg.memory_dump_path = path / "memory.bin";
+        cfg.session_loops = 1;
+        cfg.api_io_threads = 2;
+        cfg.platform_owner = oly::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+        cfg.bootstrap_token = "explicit-test-bootstrap";
+        return cfg;
+    }
+};
+
+http::response<http::string_body> request(uint16_t port, http::verb verb,
+                                         std::string target, std::string body = {},
+                                         std::string token = "owner") {
+    net::io_context io;
+    boost::beast::tcp_stream stream(io);
+    stream.expires_after(std::chrono::seconds(5));
+    stream.connect(tcp::endpoint(net::ip::address_v4::loopback(), port));
+    http::request<http::string_body> req(verb, target, 11);
+    req.set(http::field::host, "127.0.0.1");
+    if (!token.empty()) req.set(http::field::authorization, "Bearer " + token);
+    req.set(http::field::content_type, "application/json");
+    req.body() = std::move(body);
+    req.prepare_payload();
+    http::write(stream, req);
+    boost::beast::flat_buffer buffer;
+    http::response<http::string_body> response;
+    http::read(stream, buffer, response);
+    return response;
+}
+
+json::value get(uint16_t port, const std::string& path) {
+    auto response = request(port, http::verb::get, path);
+    REQUIRE(response.result_int() == 200);
+    return json::parse(response.body());
+}
+} // namespace
+
+TEST_CASE("API config mixed invalid patches publish nothing", "[golden][api][config][regression]") {
+    TempRoot root;
+    auto cfg = root.config();
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    server.auth().register_token("owner", *cfg.platform_owner);
+    std::atomic<unsigned> broadcasts{0};
+    server.set_gateway_config_sink([&](auto) { ++broadcasts; });
+    const auto port = server.start();
+    REQUIRE(port.has_value());
+    const auto baseline = server.config_snapshot();
+    const auto before = get(*port, "/v1/config");
+    const auto history = get(*port, "/v1/config/history");
+    const auto initial_broadcasts = broadcasts.load();
+
+    // Valid runtime fields must not escape an invalid gateway field, in either key order.
+    for (const auto* body : {
+             R"({"deadline_ms":3000,"max_tokens":64,"gw_max_inflight":0})",
+             R"({"gw_max_inflight":0,"deadline_ms":3000})",
+             R"({"tool_cache_capacity":1,"gw_lane_p2":0})",
+             R"({"tool_cache_ttl_ms":10,"gw_breaker_window":4097})",
+             R"({"max_tokens":64,"gw_breaker_fail_ratio":1.01})",
+             R"({"deadline_ms":3000,"gw_breaker_cooldown_ms":600001})",
+             R"({"deadline_ms":0,"gw_max_inflight":512})",
+             R"({"deadline_ms":3000,"gw_max_switch":65})",
+             R"({"deadline_ms":3000,"gw_lane_p0":1.5})",
+             R"({"deadline_ms":3000,"gw_breaker_window":18446744073709551615})",
+             R"({"deadline_ms":18446744073709551616,"gw_max_inflight":512})",
+             R"({"deadline_ms":3000,"unknown_gateway_key":1})"}) {
+        INFO(body);
+        auto response = request(*port, http::verb::patch, "/v1/config", body);
+        CHECK(response.result_int() == 400);
+        CHECK(server.config_snapshot() == baseline);
+        CHECK(get(*port, "/v1/config") == before);
+        CHECK(get(*port, "/v1/config/history") == history);
+        CHECK(broadcasts.load() == initial_broadcasts);
+    }
+
+    auto response = request(*port, http::verb::patch, "/v1/config",
+                            R"({"deadline_ms":3000,"max_tokens":64,"gw_lane_p1":12,"gw_max_inflight":512})");
+    REQUIRE(response.result_int() == 200);
+    const auto published = json::parse(response.body());
+    CHECK(json::value_to<uint64_t>(published.at("revision")) == baseline->revision + 1);
+    CHECK(json::value_to<uint64_t>(published.at("runtime").at("deadline_ms")) == 3000);
+    CHECK(json::value_to<uint64_t>(published.at("gateway").at("max_inflight")) == 512);
+    CHECK(json::value_to<uint64_t>(
+              published.at("gateway").at("lane_depth").as_array()[0]) == cfg.gw_lane_depth[0]);
+    CHECK(json::value_to<uint64_t>(
+              published.at("gateway").at("lane_depth").as_array()[1]) == 12);
+    CHECK(json::value_to<std::string>(
+              published.at("publication").at("atomic_scope")) == "api_config_snapshot");
+    CHECK(broadcasts.load() == initial_broadcasts + 1);
+    const auto history_doc = get(*port, "/v1/config/history");
+    const auto& entries = history_doc.at("entries").as_array();
+    REQUIRE(entries.size() == 2);
+    CHECK(entries[0].at("revision") == entries[1].at("revision"));
+    const auto revision = server.config_revision();
+    CHECK(request(*port, http::verb::patch, "/v1/config", "{}").result_int() == 200);
+    CHECK(server.config_revision() == revision);
+    server.stop();
+}
+
+TEST_CASE("API config readers observe one revision across runtime and gateway", "[golden][api][config][regression]") {
+    TempRoot root;
+    auto cfg = root.config();
+    cfg.gw_max_inflight = cfg.runtime.deadline_ms;
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    std::atomic<bool> failed{false};
+    std::atomic<unsigned> finished{0};
+    auto writer = [&](std::size_t lane) {
+        for (unsigned i = 1; i <= 100; ++i) {
+            oly::config::RuntimePatch rt;
+            rt.deadline_ms = 1000 + lane * 100 + i;
+            Server::GatewayCapsPatch gw;
+            gw.max_inflight = *rt.deadline_ms;
+            gw.lanes[lane] = i;
+            if (!server.apply_config_patch(rt, gw)) failed.store(true);
+        }
+        ++finished;
+    };
+    std::jthread a(writer, 0), b(writer, 1);
+    while (finished.load() != 2) {
+        const auto state = server.config_snapshot();
+        if (state->runtime.deadline_ms != state->gateway->max_inflight) failed.store(true);
+    }
+    a.join();
+    b.join();
+    CHECK_FALSE(failed.load());
+    const auto state = server.config_snapshot();
+    CHECK(state->revision == 200);
+    CHECK(state->gateway->lane_depth[0] == 100);
+    CHECK(state->gateway->lane_depth[1] == 100);
+    CHECK(state->gateway->lane_depth[2] == cfg.gw_lane_depth[2]);
+}
+
+TEST_CASE("API failed listener startup rolls back and retries", "[golden][api][lifecycle][regression]") {
+    const auto failed_endpoint = GENERATE(0, 1, 2); // HTTP, replica RPC, handoff RPC
+    CAPTURE(failed_endpoint);
+    TempRoot root;
+    net::io_context io;
+    tcp::acceptor api_slot(io, {net::ip::address_v4::loopback(), 0});
+    tcp::acceptor replica_slot(io, {net::ip::address_v4::loopback(), 0});
+    tcp::acceptor handoff_slot(io, {net::ip::address_v4::loopback(), 0});
+    auto cfg = root.config();
+    cfg.port = api_slot.local_endpoint().port();
+    cfg.replica_listen = true;
+    cfg.replica_listen_port = replica_slot.local_endpoint().port();
+    cfg.handoff_listen = true;
+    cfg.handoff_listen_port = handoff_slot.local_endpoint().port();
+    if (failed_endpoint != 0) api_slot.close();
+    if (failed_endpoint != 1) replica_slot.close();
+    if (failed_endpoint != 2) handoff_slot.close();
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    server.auth().register_token("owner", *cfg.platform_owner);
+    CHECK(server.live());
+    CHECK_FALSE(server.ready());
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        CHECK_FALSE(server.start().has_value());
+        CHECK_FALSE(server.ready());
+        CHECK(server.live());
+        CHECK(server.replica_port() == 0);
+        CHECK(server.handoff_port() == 0);
+        // A later failed endpoint must release the earlier listeners as well.
+        if (failed_endpoint != 0) {
+            tcp::acceptor probe(io, {net::ip::address_v4::loopback(), cfg.port});
+            CHECK(probe.is_open());
+        }
+        if (failed_endpoint == 2) {
+            tcp::acceptor probe(io, {net::ip::address_v4::loopback(), cfg.replica_listen_port});
+            CHECK(probe.is_open());
+        }
+    }
+    if (api_slot.is_open()) api_slot.close();
+    if (replica_slot.is_open()) replica_slot.close();
+    if (handoff_slot.is_open()) handoff_slot.close();
+    const auto started = server.start();
+    REQUIRE(started.has_value());
+    CHECK(*started == cfg.port);
+    CHECK(server.ready());
+    REQUIRE(server.start().has_value());
+    CHECK(*server.start() == *started);
+    CHECK(server.replica_port() == cfg.replica_listen_port);
+    CHECK(server.handoff_port() == cfg.handoff_listen_port);
+    CHECK(request(*started, http::verb::get, "/v1/health/live").result_int() == 200);
+    CHECK(request(*started, http::verb::get, "/v1/health/ready").result_int() == 200);
+    CHECK(request(*started, http::verb::get, "/v1/health/live", {}, "").result_int() == 401);
+    const auto outsider = oly::PrincipalId::from_bytes(oly::UlidFactory{}.next().bytes());
+    server.auth().register_token("outsider", outsider);
+    server.auth().register_service_token("limited-owner", *cfg.platform_owner, oly::api::kScopeRead);
+    CHECK(request(*started, http::verb::get, "/v1/health/ready", {}, "outsider").result_int() == 403);
+    CHECK(request(*started, http::verb::get, "/v1/health/ready", {}, "limited-owner").result_int() == 403);
+    server.stop();
+    server.stop();
+    CHECK_FALSE(server.ready());
+    CHECK_FALSE(server.live());
+    CHECK_FALSE(server.start().has_value());
+    CHECK(server.replica_port() == 0);
+    CHECK(server.handoff_port() == 0);
+    tcp::acceptor released(io, {net::ip::address_v4::loopback(), cfg.port});
+    CHECK(released.is_open());
+}

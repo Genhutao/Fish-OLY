@@ -2,6 +2,9 @@
 #include <oly/exec/loop_pool.hpp>
 #include <oly/identity/codec.hpp>
 #include <oly/identity/shard.hpp>
+#include "../../src/api/src/identity_snapshot.hpp"
+
+#include <algorithm>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -169,6 +172,9 @@ TEST_CASE("身份 mutation 编解码：逐条事件可独立恢复", "[identity]
     REQUIRE(restored.session(sid)->member(third) != nullptr);
     REQUIRE(restored.session(sid)->member(third)->role == domain::SessionRole::Admin);
     REQUIRE(restored.session(fork_sid) != nullptr);
+    REQUIRE(restored.all_principals().size() == 3);
+    REQUIRE(restored.all_sessions().size() == 2);
+    REQUIRE(restored.session(fork_sid)->member(third) == nullptr);
     REQUIRE(locks.size() == 2);   // CreateSession + ForkSession
 
     // 截断/多余字节都必须拒绝，不能把半个 mutation 当成成功。
@@ -177,4 +183,58 @@ TEST_CASE("身份 mutation 编解码：逐条事件可独立恢复", "[identity]
     std::vector<std::byte> trailing = good;
     trailing.push_back(std::byte{0});
     REQUIRE_FALSE(apply_mutation(restored, trailing).has_value());
+}
+
+TEST_CASE("身份检查点 v1/v2：完整身份和同前缀会话锁独立恢复", "[identity][snapshot]") {
+    const auto a = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto b = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    REQUIRE(a != b);
+    REQUIRE(std::equal(a.bytes().begin(), a.bytes().begin() + 8, b.bytes().begin()));
+    domain::Principal pa, pb;
+    pa.id = pa.owner = a;
+    pb.id = pb.owner = b;
+    codec::Encoder v1;
+    v1.u32(1);
+    v1.u32(2);
+    identity::detail::encode_principal(v1, pa);
+    identity::detail::encode_principal(v1, pb);
+    v1.u32(0);   // personas
+    v1.u32(0);   // sessions
+    domain::DomainRegistry reg;
+    REQUIRE(api::detail::restore_identity_state(reg, std::move(v1).take()).has_value());
+    REQUIRE(reg.all_principals().size() == 2);
+    REQUIRE(reg.principal(a)->owner == a);
+    REQUIRE(reg.principal(b)->owner == b);
+
+    domain::Session sa;
+    sa.id = sid_of("01ARZ3NDEKTSV4RRFFQ69G5FDY");
+    sa.owner = a;
+    sa.members.push_back({a, domain::SessionRole::Owner, 0});
+    sa.members.push_back({b, domain::SessionRole::Member, 0});
+    domain::Session sb = sa;
+    sb.id = sid_of("01ARZ3NDEKTSV4RRFFQ69G5FEZ");
+    sb.canon_lock = true;
+    REQUIRE(reg.create_session(sa).has_value());
+    REQUIRE(reg.create_session(sb).has_value());
+    const auto v2 = api::detail::encode_identity_state(reg);
+    codec::Decoder header(v2);
+    REQUIRE(header.u32() == 2);   // 线格式原本已写完整 ULID，保持旧格式可读。
+    domain::DomainRegistry restored;
+    std::vector<std::pair<domain::SessionId, bool>> locks;
+    REQUIRE(api::detail::restore_identity_state(restored, v2, &locks).has_value());
+    REQUIRE(restored.all_principals().size() == 2);
+    REQUIRE(restored.principal(a)->owner == a);
+    REQUIRE(restored.principal(b)->owner == b);
+    REQUIRE(restored.all_sessions().empty());   // 会话仍由 genesis 权威恢复。
+    REQUIRE(locks.size() == 2);
+    const auto lock_a = std::find_if(locks.begin(), locks.end(), [&](const auto& lock) {
+        return lock.first == sa.id;
+    });
+    const auto lock_b = std::find_if(locks.begin(), locks.end(), [&](const auto& lock) {
+        return lock.first == sb.id;
+    });
+    REQUIRE(lock_a != locks.end());
+    REQUIRE(lock_b != locks.end());
+    CHECK_FALSE(lock_a->second);
+    CHECK(lock_b->second);
 }

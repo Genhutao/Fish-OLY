@@ -17,7 +17,7 @@ namespace oly::session {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'L', 'Y', 'S', 'N', 'A', 'P', '1'};
-constexpr uint16_t kFormatVer = 4;
+constexpr uint16_t kFormatVer = 5;   // v5: full PrincipalId presence/scoring keys
 constexpr uint16_t kMinReadableVer = 1;   // 兼容窗下沿（v1 经 upcaster 读入）
 // magic(8) + ver(2) + body_len(4) + hash(32)
 constexpr std::size_t kFrameHeader = 8 + 2 + 4 + 32;
@@ -53,10 +53,10 @@ std::vector<std::byte> encode_body(const SnapshotData& s) {
         e.ulid(m.actor.bytes());
         e.text(m.text);
     }
-    // v3：在场模式（P31）。旧读端不认这一段，新读端按 ver 分支——相邻 upcaster 链。
+    // v5：在场模式键为完整 ULID；v3/v4 的前缀键只在旧版解码分支消费。
     e.u32(static_cast<uint32_t>(s.presence.size()));
     for (const auto& [key, pr] : s.presence) {
-        e.u64(key);
+        e.ulid(key.bytes());
         e.u8(static_cast<uint8_t>(pr.mode));
         e.u64(pr.since_tick);
     }
@@ -64,7 +64,7 @@ std::vector<std::byte> encode_body(const SnapshotData& s) {
     // 也不参与事件哈希链——快照只做恢复加速，写读两端同一编译器族）。
     e.u32(static_cast<uint32_t>(s.scoring.size()));
     for (const auto& [key, st] : s.scoring) {
-        e.u64(key);
+        e.ulid(key.bytes());
         e.u32(std::bit_cast<uint32_t>(st.energy));
         e.u32(std::bit_cast<uint32_t>(st.streak));
         e.u32(st.cooldown);
@@ -80,12 +80,15 @@ domain::Msg upcast_v1_message(const uint64_t seq, std::string text) {
     return domain::Msg{seq, domain::PrincipalId{}, std::move(text)};
 }
 
-// 解析 body：ver 分发到 upcaster 链。失败返回 false（调用方跳过取更旧）。
-bool decode_body(const uint16_t ver, const std::vector<std::byte>& body, SnapshotData& s) {
+// 解析 body：损坏可回退更旧快照；无法无损升级的身份状态必须显式报错。
+Result<void> decode_body(const uint16_t ver, const std::vector<std::byte>& body, SnapshotData& s) {
     codec::Decoder bd(body);
     s.seq = bd.u64();
     s.ticks = bd.u64();
     const uint32_t count = bd.u32();
+    if (count > bd.remaining() / (ver >= 2 ? 28 : 12)) {
+        return unexpected(err("snapshot:corrupt", "invalid message count"));
+    }
     s.messages.clear();
     s.messages.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -101,35 +104,60 @@ bool decode_body(const uint16_t ver, const std::vector<std::byte>& body, Snapsho
             s.messages.push_back(upcast_v1_message(seq, std::move(text)));
         }
     }
+    s.presence.clear();
     if (ver >= 3 && bd.ok()) {
         const uint32_t pcount = bd.u32();
-        s.presence.clear();
-        s.presence.reserve(pcount);
+        if (pcount > bd.remaining() / (ver >= 5 ? 25 : 17)) {
+            return unexpected(err("snapshot:corrupt", "invalid presence count"));
+        }
+        if (ver >= 5) s.presence.reserve(pcount);
         for (uint32_t i = 0; i < pcount && bd.ok(); ++i) {
-            const auto key = bd.u64();
+            domain::PrincipalId key;
+            if (ver >= 5) key = domain::PrincipalId::from_bytes(bd.ulid());
+            else (void)bd.u64();   // 不从旧前缀猜身份；全流事件重建 presence。
             const auto mode = bd.u8();
             const auto since = bd.u64();
             if (!bd.ok()) break;
-            s.presence.emplace_back(
-                key, domain::Presence{static_cast<domain::PresenceMode>(mode), since});
+            if (ver >= 5) {
+                s.presence.emplace_back(
+                    key, domain::Presence{static_cast<domain::PresenceMode>(mode), since});
+            }
+        }
+        if (ver < 5 && pcount != 0) {
+            OLY_LOG_WARN(session, "session.snapshot.presence-cache-discard from=v{} count={} rebuild=events",
+                         ver, pcount);
         }
     }
+    s.scoring.clear();
+    bool legacy_scoring = false;
     if (ver >= 4 && bd.ok()) {
         const uint32_t scount = bd.u32();
-        s.scoring.clear();
-        s.scoring.reserve(scount);
+        if (scount > bd.remaining() / (ver >= 5 ? 32 : 24)) {
+            return unexpected(err("snapshot:corrupt", "invalid scoring count"));
+        }
+        legacy_scoring = ver < 5 && scount != 0;
+        if (ver >= 5) s.scoring.reserve(scount);
         for (uint32_t i = 0; i < scount && bd.ok(); ++i) {
-            const auto key = bd.u64();
+            domain::PrincipalId key;
+            if (ver >= 5) key = domain::PrincipalId::from_bytes(bd.ulid());
+            else (void)bd.u64();
             ScoringState st;
             st.energy = std::bit_cast<float>(bd.u32());
             st.streak = std::bit_cast<float>(bd.u32());
             st.cooldown = bd.u32();
             st.activity_ema = std::bit_cast<float>(bd.u32());
             if (!bd.ok()) break;
-            s.scoring.emplace_back(key, st);
+            if (ver >= 5) s.scoring.emplace_back(key, st);
         }
     }
-    return bd.ok() && s.messages.size() == count;
+    if (!bd.ok() || bd.remaining() != 0 || s.messages.size() != count) {
+        return unexpected(err("snapshot:corrupt", "snapshot body framing mismatch"));
+    }
+    if (legacy_scoring) {
+        return unexpected(err("snapshot:identity-upgrade",
+                              "v4 scoring stores only principal prefixes; full identity upgrade required"));
+    }
+    return {};
 }
 
 }   // namespace
@@ -215,7 +243,12 @@ Result<std::optional<SnapshotData>> load_latest_snapshot(const std::filesystem::
                          ver, kFormatVer, path.filename().string());
         }
         SnapshotData s;
-        if (!decode_body(ver, body, s)) continue;
+        if (const auto decoded = decode_body(ver, body, s); !decoded) {
+            if (decoded.error().code == "snapshot:identity-upgrade") {
+                return unexpected(decoded.error());
+            }
+            continue;
+        }
         s.body_hash = ContentId::from_bytes(hash_bytes);
         return s;
     }

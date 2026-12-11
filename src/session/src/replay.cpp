@@ -179,7 +179,7 @@ Result<Recovered> recover_impl(const logdb::StreamReader& store,
             const auto since = d.u64();
             if (d.ok()) {
                 const auto pid = domain::PrincipalId::from_bytes(who);
-                r.presence[domain::ulid_key(pid)] =
+                r.presence[pid] =
                     domain::Presence{static_cast<domain::PresenceMode>(mode), since};
                 // 任何非"进入休眠"的迁移都意味着有人把角色唤醒过 → 会话不再休眠
                 if (reason != "24h_unattended") r.dormant = false;

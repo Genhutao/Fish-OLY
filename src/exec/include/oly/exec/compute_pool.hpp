@@ -3,7 +3,7 @@
 //
 // 纪律（对齐参考项目 compute_pool）：
 //   · 固定线程预算，**不随请求/会话增长**（线程门禁登记为常驻角色）；
-//   · 有界队列，满即拒（try_submit=false）→ 调用方内联执行（降级，绝不阻塞等待）；
+//   · 有界队列，满即拒（try_submit=false）；不得回 reactor 内联执行重计算；
 //   · 池只跑纯计算：**不碰会话状态、不做 I/O**——单写者域不被破坏；
 //   · `await_compute` 把结果 post 回发起方 executor，协程恢复时仍在原 loop。
 //
@@ -15,6 +15,7 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/asio/experimental/channel.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
@@ -26,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -51,7 +53,7 @@ public:
     ComputePool(const ComputePool&) = delete;
     ComputePool& operator=(const ComputePool&) = delete;
 
-    // 非阻塞投递：false = 队列满或已停机（调用方内联回退）。
+    // 非阻塞投递：false = 队列满或已停机；调用方不得内联执行重计算。
     bool try_submit(std::function<void()> job);
 
     // 停机：置停 → 已入队任务照常跑完 → join（幂等）。
@@ -83,66 +85,49 @@ private:
     std::atomic<std::uint64_t> completed_{0};
 };
 
-// co_await 适配器：投池执行 f，完成回发起方 executor 恢复协程。
-// 池满/停机 → 调用方内联执行（有界降级；绝不阻塞等待）。
-// 注意：f 必须是**纯函数**（只读不可变快照）；会写会话状态的工作不得投池。
+// co_await 适配器：计算、异常均回发起方 executor；拒绝时报告容量不足。
+// f 必须是纯计算，只读不可变快照；取消等待不撤销已在 worker 上执行的计算。
 template <typename F>
 boost::asio::awaitable<std::invoke_result_t<F>> await_compute(ComputePool& pool, F f) {
     using R = std::invoke_result_t<F>;
-    using Ch = std::conditional_t<
-        std::is_void_v<R>,
-        boost::asio::experimental::channel<void(boost::system::error_code)>,
-        boost::asio::experimental::channel<void(boost::system::error_code, R)>>;
+    using Stored = std::conditional_t<std::is_void_v<R>, bool, R>;
+    struct Completion {
+        std::optional<Stored> value;
+        std::exception_ptr error;
+    };
+    using Ch = boost::asio::experimental::channel<
+        void(boost::system::error_code, std::shared_ptr<Completion>)>;
 
     auto ex = co_await boost::asio::this_coro::executor;
     auto ch = std::make_shared<Ch>(ex, 1);
-    // optional 让"投递被拒时内联执行"与"池内执行"共用同一份可调用体，
-    // 且只执行一次（两个路径互斥）。
-    auto job = std::make_shared<std::optional<F>>(std::move(f));
-
-    const bool accepted = pool.try_submit([ch, job]() mutable {
-        if (!job->has_value()) return;
-        // ⚠️ asio `experimental::channel` **不是线程安全的**：所有改内部状态的操作
-        // （登记接收者 / 投递值）必须序列化在同一 executor 上。worker 线程直接
-        // `try_send`，与调用方 loop 上 `async_receive` 的登记形成竞态 —— 实测结果不是
-        // 报错而是**丢唤醒**：协程永远等不到结果，`io_context::run()` 不返回（[compute]
-        // 标签下约半数运行挂起）。故：计算在 worker 上做，**发送 post 回 channel 的
-        // executor**（调用方 loop）串行执行。多一次 post 的代价远小于一次挂起。
-        if constexpr (std::is_void_v<R>) {
-            (**job)();
-            job->reset();
-            auto ex2 = ch->get_executor();
-            boost::asio::post(ex2, [ch] { (void)ch->try_send(boost::system::error_code{}); });
-        } else {
-            auto r = std::make_shared<R>((**job)());
-            job->reset();
-            auto ex2 = ch->get_executor();
-            boost::asio::post(ex2, [ch, r] {
-                (void)ch->try_send(boost::system::error_code{}, std::move(*r));
-            });
+    auto job = std::make_shared<F>(std::move(f));
+    auto result = std::make_shared<Completion>();
+    const bool accepted = pool.try_submit([ch, job, result] {
+        try {
+            if constexpr (std::is_void_v<R>) {
+                (*job)();
+                result->value.emplace(true);
+            } else {
+                result->value.emplace((*job)());
+            }
+        } catch (...) {
+            result->error = std::current_exception();
         }
+        // channel 只在调用方 executor 上操作，避免与 async_receive 竞争。
+        boost::asio::post(ch->get_executor(), [ch, result] {
+            (void)ch->try_send(boost::system::error_code{}, result);
+        });
     });
     if (!accepted) {
-        if constexpr (std::is_void_v<R>) {
-            (**job)();
-            job->reset();
-            co_return;
-        } else {
-            R r = (**job)();
-            job->reset();
-            co_return r;
-        }
+        throw boost::system::system_error(boost::asio::error::no_buffer_space);
     }
 
-    boost::system::error_code ec;
+    auto completed = co_await ch->async_receive(boost::asio::use_awaitable);
+    if (completed->error) std::rethrow_exception(completed->error);
     if constexpr (std::is_void_v<R>) {
-        co_await ch->async_receive(
-            boost::asio::redirect_error(boost::asio::use_awaitable, ec));
         co_return;
     } else {
-        R r = co_await ch->async_receive(
-            boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-        co_return r;
+        co_return std::move(*completed->value);
     }
 }
 

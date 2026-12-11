@@ -4,6 +4,8 @@
 // written as one durable record on the Identity stream after each identity apply and
 // loaded before CLI/bootstrap assembly. Session messages and heads stay in their own
 // session streams; this payload only restores principals, persona cards and session ACL.
+// v1/v2 already persist full ULIDs, never registry bucket keys. Changing the in-memory
+// registry to PrincipalId/SessionId keys therefore preserves this wire format verbatim.
 #include "oly/codec/codec.hpp"
 #include "oly/core/result.hpp"
 #include "oly/domain/domain.hpp"

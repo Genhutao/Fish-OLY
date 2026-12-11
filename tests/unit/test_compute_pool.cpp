@@ -2,7 +2,7 @@
 //
 // 判据（可证伪）：
 //   ① 池内工作**不在调用线程执行**——否则"offload"是假的（reactor 仍被占）；
-//   ② 池满/停机 → try_submit=false，调用方内联回退（有界降级，绝不阻塞等待）；
+//   ② 池满/停机 → try_submit=false，await_compute 明确报容量不足；不在 reactor 内联重计算；
 //   ③ 停机排空：已入队任务照常跑完，不丢任务；
 //   ④ await_compute 的结果回发起方 executor（协程恢复后在原 loop）。
 #include <oly/exec/compute_pool.hpp>
@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 
 using namespace oly;
@@ -37,7 +38,7 @@ TEST_CASE("计算池：工作在线程池执行，不在调用线程", "[exec][c
     pool->shutdown();
 }
 
-TEST_CASE("计算池：有界队列满即拒（调用方内联回退）", "[exec][compute]") {
+TEST_CASE("计算池：有界队列满即拒（不内联重计算）", "[exec][compute]") {
     // 单 worker + 容量 1 + 一个占住 worker 的任务 → 后续投递必被拒。
     auto pool = exec::ComputePool::create({/*threads=*/1, /*capacity=*/1});
     std::atomic<bool> release{false};
@@ -89,8 +90,24 @@ boost::asio::awaitable<void> await_sum(exec::ComputePool& pool,
 
 boost::asio::awaitable<void> await_after_stop(exec::ComputePool& pool,
                                               std::shared_ptr<std::optional<int>> out,
+                                              std::shared_ptr<std::atomic<bool>> refused,
                                               std::shared_ptr<WorkGuard> guard) {
-    *out = co_await exec::await_compute(pool, [] { return 42; });
+    try {
+        *out = co_await exec::await_compute(pool, [] { return 42; });
+    } catch (const boost::system::system_error&) {
+        refused->store(true, std::memory_order_relaxed);
+    }
+    guard->reset();
+}
+
+boost::asio::awaitable<void> await_throws(exec::ComputePool& pool,
+                                          std::shared_ptr<std::atomic<bool>> failed,
+                                          std::shared_ptr<WorkGuard> guard) {
+    try {
+        co_await exec::await_compute(pool, []() -> int { throw std::runtime_error("job"); });
+    } catch (const std::runtime_error&) {
+        failed->store(true, std::memory_order_relaxed);
+    }
     guard->reset();
 }
 
@@ -112,19 +129,31 @@ TEST_CASE("计算池：await_compute 结果回发起方 executor", "[exec][compu
     pool->shutdown();
 }
 
-TEST_CASE("计算池：停机后 await_compute 内联回退（有界降级）", "[exec][compute]") {
+TEST_CASE("计算池：停机后 await_compute 明确拒绝，不在 reactor 内联执行", "[exec][compute]") {
     auto pool = exec::ComputePool::create({/*threads=*/1, /*capacity=*/4});
     pool->shutdown();   // 已停：try_submit 必被拒
 
     boost::asio::io_context ctx;
     auto guard = std::make_shared<WorkGuard>(boost::asio::make_work_guard(ctx));
     auto value = std::make_shared<std::optional<int>>();
-    boost::asio::co_spawn(ctx, await_after_stop(*pool, value, guard), boost::asio::detached);
-    ctx.run();   // 内联回退即时完成 → run 返回
+    auto refused = std::make_shared<std::atomic<bool>>(false);
+    boost::asio::co_spawn(ctx, await_after_stop(*pool, value, refused, guard), boost::asio::detached);
+    ctx.run();   // 拒绝路径立即完成 → run 返回
 
-    REQUIRE(value->has_value());
-    REQUIRE(**value == 42);
-    REQUIRE(pool->rejected() > 0);   // 确系"被拒后内联"，不是池内执行
+    REQUIRE_FALSE(value->has_value());
+    REQUIRE(refused->load());
+    REQUIRE(pool->rejected() > 0);   // 确系投递被拒，不是池内执行
+}
+
+TEST_CASE("计算池：worker 异常回传调用方，不永久挂起", "[exec][compute]") {
+    auto pool = exec::ComputePool::create({/*threads=*/1, /*capacity=*/4});
+    boost::asio::io_context ctx;
+    auto guard = std::make_shared<WorkGuard>(boost::asio::make_work_guard(ctx));
+    auto failed = std::make_shared<std::atomic<bool>>(false);
+    boost::asio::co_spawn(ctx, await_throws(*pool, failed, guard), boost::asio::detached);
+    ctx.run();
+    REQUIRE(failed->load());
+    pool->shutdown();
 }
 
 TEST_CASE("计算池：全量并发吞吐基线", "[exec][compute][scale]") {

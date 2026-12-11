@@ -170,8 +170,11 @@ public:
     // 引导期恢复（05 §6）：快照 + 补重放；会话 canon/成员须已在注册表
     Result<SessionRuntime*> recover_session(domain::SessionId id, uint64_t now_ms);
 
-    // 跨 loop 受理（线程安全，满即拒 = 背压）：会话必须归属本分片
-    bool post(domain::SessionId to, Command cmd, bool background = false);
+    // 跨 loop inbox 受理；admitted 在 owner loop 反馈最终 runtime 入队结果，非提交回执。
+    // 返回 false 表示 inbox 拒绝，admitted 不会调用。
+    using AdmissionCallback = std::function<void(SessionRuntime::Enqueue)>;
+    bool post(domain::SessionId to, Command cmd, bool background = false,
+              AdmissionCallback admitted = {});
 
     // D1：运行期建会话 —— 把装配投递到本分片 loop 执行（调用方线程安全，
     // 不等待完成）。返回 true = 已投递；重复 id 在 loop 内幂等跳过。
@@ -244,6 +247,7 @@ private:
         Command cmd;
         bool background = false;
         uint64_t arrived_at_us = 0;
+        AdmissionCallback admitted;
     };
     using Channel = boost::asio::experimental::channel<void(boost::system::error_code, Delivery)>;
 
@@ -278,6 +282,8 @@ private:
     Shard(Deps deps, Channel&& ch);
 
     void pump_inbox(std::size_t limit);
+    void report_admission(Delivery& delivery, SessionRuntime::Enqueue result);
+    void reject_unadmitted();   // owner-only shutdown of bounded inbox/activation work
     void schedule_ready_locked();   // inbox_mu_ held, callable by producers or owner
     void run_ready();
     void drain_ready_sessions(std::size_t budget);
@@ -407,7 +413,6 @@ private:
     bool durable_message_receipts_ = false;
     ReceiptBootstrapHook receipt_bootstrap_;
     std::function<void(domain::SessionId,CommandId,domain::PrincipalId,ContentId)> receipt_retryable_drop_;
-    const bool receipt_ready_dispatch_;
     const bool receipt_timing_;
 };
 
@@ -505,7 +510,9 @@ public:
     bool schedule_create_session(domain::SessionId id,
                                  std::function<void(Result<void>)> done);
 
-    bool post(domain::SessionId to, Command cmd, bool background = false);
+    // Same two-stage admission contract as Shard::post.
+    bool post(domain::SessionId to, Command cmd, bool background = false,
+              Shard::AdmissionCallback admitted = {});
 
     void start();          // 每分片挂拍泵协程 → pool.start()
     void quiesce();        // 停机收尾：各 loop 同步等待在途批 + 直写滞留事实
