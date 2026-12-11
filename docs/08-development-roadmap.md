@@ -22,6 +22,10 @@
   （4×1024 常驻）。详见 06 §5.10。
 - `RcuKeySet` 已改 128 桶：100k key Release A/B 插入 4.28 s→32 ms、
   摘除 1.04 s→20 ms。
+- **重启基线（2026-12-12，Release，`oly_scale --restart`）**：分组段 100k =
+  建场 ~0.57 s（批量 genesis），**重开 20.7 s**（create 222 ms + start 20.5 s）。
+  start 几乎全部是身份事件全量重放：段/分组模式没有检查点，registry 里的 100k
+  会话与成员必须逐条 apply。**这比建场慢 36 倍**，是 P2-1 的量化依据。
 - 100k 内存估算：注册表 42–47 MB、身份快照 ~26 MB、API 派生 ~74 MB
   （ACL ~31 MB）、journal 索引 21–26 MB、runtime/基线 60–70 MB。启动 ACL
   播种的 26 MB 临时快照已移除。
@@ -55,7 +59,7 @@
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **完成（TTL 窗口 + 墓碑识别）** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）仍是突发背压；新增 `receipt_ttl_ms`（默认 1h）：命中/未命中都按窗口判过期，过期即回收进墓碑并返回 `409 idempotent-expired`，绝不静默重放成第二次执行；会话窗口满改为回收该会话最老回执（不再静默停止记录）。`GET /v1/receipts/status` 暴露规模/驱逐/过期命中；`[receipt-window]`/`[receipt-ttl]` + 既有 `[receipt-cap]`/`[durable-receipts]` 覆盖 |
 | P1-5 | 审计发现的测试缺口 | P1 | **回执/批量/回放缺口完成；慢拍守卫已按同步化重做** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息（复制按 seq 幂等，排除重复/游标错配）。慢拍守卫改为**纯同步单拍函数**（`exec::beat_once` + `BeatStats`），协程只负责等待与调用；`[exec][beat]` 4 例 30 断言直接同步驱动，不再引入 io_context::poll/假时钟（上一批两版均死等，已回退并归档） |
-| P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
+| P2-1 | 身份事件流压缩 | P2 | **基线已量化（100k 重启 20.7 s）；检查点已存在但段模式禁用** | 检查点机制（`identity.snapshot` + 尾部重放）在共享模式每 4096 条启用，段/分组模式被 `persist_identity_snapshot` 显式关闭：`encode_identity_state` 只写 `canon_lock`、不带会话 ACL。打开它需要 ① 编码写完整会话+成员 ② 检查点分块（100k 会话 > 4 MiB 单记录上限）③ 已存在会话（CLI 种子）的成员合并语义。预期 20.7 s → 1–2 s（一次批量反序列化替代 200k+ 次 apply） |
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；不可信回包边界 + admission 假阶段已清** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。**admission 删除 SocialGuard/SkillGrant 两个恒 true 阶段**（无策略、无载荷、不拒绝，只是让 trail 显示"已检查"）；Envelope 保留但在代码里写明它不判定。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |

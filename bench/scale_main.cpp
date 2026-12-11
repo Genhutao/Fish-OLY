@@ -67,6 +67,7 @@ struct Options {
     bool shared = false;               // shared journal + durable receipts
     bool grouped = false;              // per-shard grouped journals (P0-4 S3)
     bool log_warn = false;             // diagnostics: surface activation/eviction warnings
+    bool restart = false;              // 建场后关停并用同一目录重建，量重启耗时
     std::string out = "bench/results/scale.json";
 };
 
@@ -133,6 +134,10 @@ bool parse_args(const int argc, char** argv, Options& o) {
             o.grouped = true;
         } else if (key == "--log-warn") {
             o.log_warn = true;
+        } else if (key == "--restart") {
+            // 建场后关闭并用同一目录重新装配：量的是"重启要多久才可服务"，
+            // 直接对应身份事件重放的成本（P2-1 的基线）。
+            o.restart = true;
         } else {
             std::fprintf(stderr, "scale unknown arg: %s\n", a.c_str());
             return false;
@@ -313,32 +318,40 @@ std::shared_ptr<PeakStats> start_peak_sampler() {
     return stats;
 }
 
+// 节点配置是建场与重启共用的同一份：重启测量必须打在同一目录、同一预算上，
+// 否则"重启耗时"里混进了配置差异。
+api::ServerConfig make_node_cfg(const Options& o, const domain::PrincipalId root,
+                                const fs::path& root_dir, const std::size_t n) {
+    api::ServerConfig cfg;
+    cfg.bind = "127.0.0.1";
+    cfg.store_root = root_dir / ("node" + std::to_string(n)) / "seg";
+    cfg.snapshot_root = root_dir / ("node" + std::to_string(n)) / "snap";
+    cfg.session_loops = o.shards;
+    cfg.api_io_threads = 4;
+    cfg.tick_period_ms = static_cast<uint32_t>(o.tick_ms);
+    cfg.snapshot_period_ms = o.snapshots ? 30000 : 0;
+    cfg.max_resident_sessions = o.max_resident;
+    if (o.shared) {
+        // 共享日志 + 持久回执：写路径只有一个 journal 写者，读面按会话
+        // 重绑；这与段模式的资源曲线是两套形态，必须单独测量。
+        cfg.shared_session_journal = true;
+        cfg.durable_message_receipts = true;
+    } else if (o.grouped) {
+        // 每分片一个 journal：写路径每分片单写者，消息走 legacy 非回执路径。
+        cfg.grouped_session_segments = true;
+    }
+    // 写额度是内存/背压参数，不能随请求数线性放大。
+    cfg.writer_capacity = std::min<std::size_t>(4096, std::max<std::size_t>(128, o.requests / 8));
+    cfg.platform_owner = root;
+    return cfg;
+}
+
 std::vector<Node> build_nodes(const Options& o, const domain::PrincipalId root, const fs::path& root_dir) {
     std::vector<Node> nodes;
     nodes.reserve(o.nodes);
     const auto persona = domain::PrincipalId::from_bytes(UlidFactory{}.next().bytes());
     for (std::size_t n = 0; n < o.nodes; ++n) {
-        api::ServerConfig cfg;
-        cfg.bind = "127.0.0.1";
-        cfg.store_root = root_dir / ("node" + std::to_string(n)) / "seg";
-        cfg.snapshot_root = root_dir / ("node" + std::to_string(n)) / "snap";
-        cfg.session_loops = o.shards;
-        cfg.api_io_threads = 4;
-        cfg.tick_period_ms = static_cast<uint32_t>(o.tick_ms);
-        cfg.snapshot_period_ms = o.snapshots ? 30000 : 0;
-        cfg.max_resident_sessions = o.max_resident;
-        if (o.shared) {
-            // 共享日志 + 持久回执：写路径只有一个 journal 写者，读面按会话
-            // 重绑；这与段模式的资源曲线是两套形态，必须单独测量。
-            cfg.shared_session_journal = true;
-            cfg.durable_message_receipts = true;
-        } else if (o.grouped) {
-            // 每分片一个 journal：写路径每分片单写者，消息走 legacy 非回执路径。
-            cfg.grouped_session_segments = true;
-        }
-        // 写额度是内存/背压参数，不能随请求数线性放大。
-        cfg.writer_capacity = std::min<std::size_t>(4096, std::max<std::size_t>(128, o.requests / 8));
-        cfg.platform_owner = root;
+        auto cfg = make_node_cfg(o, root, root_dir, n);
         auto srv = api::Server::create(cfg);
         if (!srv) {
             std::fprintf(stderr, "server create failed: %s\n", srv.error().message.c_str());
@@ -538,6 +551,48 @@ int main(const int argc, char** argv) {
     }
     const double setup_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_setup0).count();
+    if (o.restart) {
+        // 关闭全部节点（数据已落盘），再按同一配置重开并计时。两个阶段分开报：
+        // create = 装配（打开段/建分片），start = 恢复（身份事件重放 + 会话发现），
+        // 后者才是 P2-1 关心的成本。
+        for (auto& n : nodes) n.server->stop();
+        nodes.clear();
+        auto cfg = make_node_cfg(o, root, dir, 0);
+        const auto t_create0 = std::chrono::steady_clock::now();
+        auto rebuilt = api::Server::create(cfg);
+        const double create_ms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - t_create0)
+                                     .count();
+        if (!rebuilt) {
+            std::fprintf(stderr, "restart create failed: %s\n",
+                         rebuilt.error().message.c_str());
+            fs::remove_all(dir);
+            return 1;
+        }
+        const auto t_start0 = std::chrono::steady_clock::now();
+        const auto started = (*rebuilt)->start();
+        const double start_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_start0)
+                                    .count();
+        if (!started) {
+            std::fprintf(stderr, "restart start failed: %s\n",
+                         started.error().message.c_str());
+            fs::remove_all(dir);
+            return 1;
+        }
+        std::fprintf(stderr,
+                     "restart sessions=%zu shards=%zu shared=%d grouped=%d "
+                     "create_ms=%.1f start_ms=%.1f total_ms=%.1f\n",
+                     o.sessions, o.shards, o.shared ? 1 : 0, o.grouped ? 1 : 0, create_ms,
+                     start_ms, create_ms + start_ms);
+        {
+            // 先让重建的 Server 完整析构（关线程/段句柄），再删目录：
+            // 反过来会让析构期间的 flush 落到已删除的路径上。
+            auto rebuilt_owner = std::move(*rebuilt);
+        }
+        fs::remove_all(dir);
+        return 0;
+    }
     // 启动后采样一次共享运行态：常驻 runtime、激活积压、可激活会话与 journal
     // 字节。它验证“内存/句柄随常驻上限而非总会话数增长”是否真的成立。
     bj::object shared_status;

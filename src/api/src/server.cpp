@@ -5634,10 +5634,12 @@ Result<void> Server::recover_identity_store() {
     if (auto synced = identity_store_->sync_recovered_prefix(); !synced) {
         return unexpected(synced.error());
     }
+    const auto replay_t0 = std::chrono::steady_clock::now();
     auto checkpoint = identity_store_->read_tail(std::numeric_limits<uint64_t>::max(), 1,
                                                  "identity.snapshot");
     if (!checkpoint) return unexpected(checkpoint.error());
     uint64_t from = 0;
+    const bool from_checkpoint = !checkpoint->events.empty();
     if (!checkpoint->events.empty()) {
         const auto& base = checkpoint->events.back();
         if (auto restored = detail::restore_identity_state(
@@ -5686,6 +5688,13 @@ Result<void> Server::recover_identity_store() {
         impl_->idem.erase(oldest);
     }
     identity_recovered_ = true;
+    // 重启成本必须可归因：是"从头重放 100k 条"还是"检查点 + 尾部"，
+    // 只有这条日志能回答（也是 P2-1 是否值得做的判断依据）。
+    OLY_LOG_INFO(api, "identity recovered from_checkpoint={} from={} head={} ms={:.1f}",
+                 from_checkpoint, from, head,
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - replay_t0)
+                     .count());
     return {};
 }
 
