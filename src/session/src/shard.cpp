@@ -143,6 +143,7 @@ Shard::Shard(const Deps deps, Channel&& ch)
       snapshot_root_(deps.snapshot_root),
       shared_session_journal_(deps.shared_session_journal),
       group_session_journal_(deps.group_session_journal),
+      replica_epoch_(deps.replica_epoch),
       inbox_(std::move(ch)),
       deps_writer_(deps.writer),
       envelope_(deps.envelope),
@@ -922,6 +923,7 @@ Result<std::string> Shard::export_handoff_sync(const domain::SessionId id,
     h.drivers = handoff::driver_identities(h.plan.state);
     h.pre_step = static_cast<bool>(h.plan.state.pre_step);
     h.events = std::move(events.value());
+    h.epoch = replica_epoch_;
 
     const auto raw = handoff::encode(h);
     // 摘除源 runtime/store：与 L1 同进程迁移同序（先 runtime 后 store）。
@@ -942,6 +944,9 @@ Result<void> Shard::import_handoff_sync(const domain::SessionId id, const std::s
     if (!raw) return unexpected(err("session:handoff-text", "bad handoff payload text"));
     auto h = handoff::decode(*raw);
     if (!h) return unexpected(err("session:handoff-decode", "corrupt or mismatched payload"));
+    if (auto epoch = handoff::check_epoch(h->epoch, replica_epoch_); !epoch) {
+        return unexpected(epoch.error());
+    }
     if (h->events.empty()) return unexpected(err("session:handoff-no-events", "empty event stream"));
 
     // 重建段存储：逐条走复制写路径（验证 seq 连续 + prev_hash 接链 + hash 一致），
@@ -1215,7 +1220,8 @@ Result<Host> Host::create(const Deps deps) {
                       deps.receipt_ready_dispatch, deps.receipt_timing, i, deps.shared_session_journal,
                       deps.group_session_journals.empty() ? nullptr : deps.group_session_journals[i],
                       deps.autonomy_factory, deps.max_resident_sessions,
-                      deps.on_session_evicted};
+                      deps.on_session_evicted, deps.bootstrap_chunk_override,
+                      deps.bootstrap_fail_after_chunks, deps.replica_epoch};
         auto sh = Shard::create(std::move(d));
         if (!sh) return unexpected(sh.error());
         h.shards_.push_back(std::move(sh.value()));

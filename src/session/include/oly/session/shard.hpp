@@ -150,6 +150,12 @@ public:
         // 回收通知：共享/回执形态的读面（StreamReader/回执索引）挂在 API 侧，
         // 必须在 runtime 摘除时同步释放，否则句柄会留在缓存里。
         std::function<void(std::span<const domain::SessionId>)> on_session_evicted;
+        // Test seams for batch-genesis failure/idempotency coverage (Host owns the
+        // loop; Shard only receives them for aggregate compatibility).
+        std::size_t bootstrap_chunk_override = 0;
+        std::size_t bootstrap_fail_after_chunks = 0;
+        // P1-6: local write-generation carried by handoff payloads. 0 = unfenced.
+        std::uint64_t replica_epoch = 0;
     };
 
     // 堆式构造（拍泵协程捕获 this）；泵协程在此入队，随池 start 生效。
@@ -324,6 +330,7 @@ private:
     std::atomic<bool> shared_owner_open_{false};
     std::shared_ptr<logdb::JournalDomain> shared_session_journal_;
     std::shared_ptr<logdb::GroupSegmentLog> group_session_journal_;
+    std::uint64_t replica_epoch_ = 0;   // P1-6 handoff payload generation
     // 读面可跨线程持有流；摘除/析构后在途读取仍能安全读完同一代。
     std::unordered_map<uint64_t, std::shared_ptr<logdb::StreamLog>> stores_;
     std::unordered_map<uint64_t, std::unique_ptr<SessionRuntime>> sessions_;
@@ -471,6 +478,8 @@ public:
         // behavior: 32k-ish chunks and no injected failure.
         std::size_t bootstrap_chunk_override = 0;
         std::size_t bootstrap_fail_after_chunks = 0;
+        // P1-6: forwarded to each Shard for handoff export/import epoch checks.
+        std::uint64_t replica_epoch = 0;
     };
 
     static Result<Host> create(Deps deps);   // 分片数 = 池 loop 数

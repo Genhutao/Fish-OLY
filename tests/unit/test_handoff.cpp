@@ -4,6 +4,8 @@
 #include "oly/session/handoff.hpp"
 #include "oly/session/migration.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 using namespace oly;
@@ -120,4 +122,81 @@ TEST_CASE("跨节点交接：hex 文本拒绝奇数长度与非 hex 字符", "[s
     CHECK_FALSE(handoff::from_text("abc").has_value());
     CHECK_FALSE(handoff::from_text("zz").has_value());
     CHECK(handoff::from_text("").has_value());
+}
+
+TEST_CASE("跨节点交接：epoch 随 v2 后缀往返", "[session][handoff]") {
+    handoff::State h;
+    h.plan.state = sample();
+    h.epoch = 0x0123456789ABCDEFull;
+
+    const auto back = handoff::decode(handoff::encode(h));
+    REQUIRE(back.has_value());
+    CHECK(back->epoch == h.epoch);
+
+    // 默认 0（未启用 fencing）也逐字往返
+    handoff::State zero;
+    zero.plan.state = sample();
+    const auto back0 = handoff::decode(handoff::encode(zero));
+    REQUIRE(back0.has_value());
+    CHECK(back0->epoch == 0);
+}
+
+TEST_CASE("跨节点交接：旧格式（无 epoch 后缀）解码得到 0", "[session][handoff]") {
+    handoff::State h;
+    h.plan.state = sample();
+    h.epoch = 0;
+
+    // v2 正文与 v1 逐字一致（epoch 只在后缀里）：去掉后缀即旧载荷。
+    auto legacy = handoff::encode(h);
+    REQUIRE(legacy.size() > handoff::kFormatSuffixSize);
+    legacy.resize(legacy.size() - handoff::kFormatSuffixSize);
+
+    const auto back = handoff::decode(legacy);
+    REQUIRE(back.has_value());
+    CHECK(back->epoch == 0);
+}
+
+TEST_CASE("跨节点交接：后缀截断/损坏一律拒绝", "[session][handoff]") {
+    handoff::State h;
+    h.plan.state = sample();
+    h.epoch = 9;
+    const auto full = handoff::encode(h);
+
+    // 后缀内任意截断点：剩余长度既不是 0（v1）也不是 kFormatSuffixSize → 拒绝
+    for (std::size_t cut = 1; cut < handoff::kFormatSuffixSize; ++cut) {
+        auto raw = full;
+        raw.resize(raw.size() - cut);
+        CHECK_FALSE(handoff::decode(raw).has_value());
+    }
+    // 正文截断（在完整后缀之外再切掉一个字节）：同样拒绝
+    auto body_cut = full;
+    body_cut.resize(body_cut.size() - handoff::kFormatSuffixSize - 1);
+    CHECK_FALSE(handoff::decode(body_cut).has_value());
+
+    // 后缀内容损坏：magic/version/epoch/suffix_digest 任一被改都必须拒绝
+    const auto suffix_at = full.size() - handoff::kFormatSuffixSize;
+    auto bad_version = full;
+    bad_version[suffix_at + 4] ^= std::byte{0x01};
+    CHECK_FALSE(handoff::decode(bad_version).has_value());
+    auto bad_epoch = full;
+    bad_epoch[suffix_at + 5] ^= std::byte{0x01};
+    CHECK_FALSE(handoff::decode(bad_epoch).has_value());
+    auto bad_digest = full;
+    bad_digest.back() ^= std::byte{0x01};
+    CHECK_FALSE(handoff::decode(bad_digest).has_value());
+}
+
+TEST_CASE("跨节点交接：目标 epoch 必须不低于载荷 epoch", "[session][handoff]") {
+    using handoff::check_epoch;
+    CHECK(check_epoch(0, 0).has_value());
+    CHECK(check_epoch(0, 7).has_value());   // 旧载荷：放行，但不提供 fencing 证明
+    CHECK(check_epoch(5, 5).has_value());   // 同代交接
+    CHECK(check_epoch(5, 6).has_value());   // 目标已进入更高代次
+    CHECK(check_epoch(UINT64_MAX, UINT64_MAX).has_value());
+    CHECK_FALSE(check_epoch(1, 0).has_value());
+    CHECK_FALSE(check_epoch(6, 5).has_value());
+
+    const auto low = check_epoch(9, 8);
+    REQUIRE_FALSE(low.has_value());
+    CHECK(low.error().code == "session:handoff-epoch");
 }

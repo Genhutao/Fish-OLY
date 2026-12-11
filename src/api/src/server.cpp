@@ -5248,6 +5248,7 @@ session::Host& Server::bootstrap_host() {
         d.group_session_journals = group_session_journals_;
         d.autonomy_factory = autonomy_factory_;
         d.max_resident_sessions = cfg_.max_resident_sessions;
+        d.replica_epoch = cfg_.replica_epoch;
         if (cfg_.durable_message_receipts) {
             d.on_session_evicted = [impl = impl_.get()](
                                        const std::span<const SessionId> sids) {

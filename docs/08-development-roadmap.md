@@ -59,7 +59,7 @@
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；安全清理开始** | billing 死赋值、process/clock/contract 旧注释已清；模块删除/降级需门禁登记 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
-| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 旧主写门已实施；quorum/租约未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch append/cursor 409 且不落盘；复制线锁存 fenced 后 `/v1/sessions/*` 写返回 503。`[replica][fence]` 覆盖重开仍拒、锁存、e2e 旧主 503 且读可用。quorum/租约、handoff epoch、身份/ACL 复制仍缺（§9） |
+| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 旧主写门 + handoff 代次已实施；quorum/租约未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次。`[replica][fence]`/`[handoff]` 覆盖。quorum/租约、源侧持久 migrate.out、身份/ACL 复制仍缺（§9） |
 | P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **完成（身份 + legacy 幂等）** | 段/分组模式 principal/persona/会话/成员与已受理 Idempotency-Key 经 Identity 段重放；`[identity-persist]` 覆盖角色/会话/旧键重放。持久消息回执仍仅共享日志；检查点需补会话 ACL 后才启用 |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
@@ -302,17 +302,21 @@ pause/resume），但保留段模式的非回执消息读面与在线建流。�
 被拒”的证明。因此当前**不能**宣称“至多一个写者”，只能承诺备份落后一个
 `replica_interval_ms`。
 
-**实施状态（2026-12-11）**：已完成备份侧栅栏 + 旧主本地写门——`RpcShipperImpl`
-在 append/cursor 前写 u64 epoch；`Receiver` 用 `<replica_root>/fence.epoch`
-原子持久化最高 epoch，低于它的调用返回 `replica:fenced` 且**在解码/建流之前**
+**实施状态（2026-12-11）**：已完成备份侧栅栏 + 旧主本地写门 + handoff 代次
+传递——`RpcShipperImpl` 在 append/cursor 前写 u64 epoch；`Receiver` 用
+`<replica_root>/fence.epoch` 原子持久化最高 epoch（Windows `MoveFileEx`
+替换 + 目录项持久化），低于它的调用返回 `replica:fenced` 且**在解码/建流之前**
 失败（旧主不落任何字节），重开仍拒；`ReplicaService` 收到 fenced 后单向锁存，
 API 对所有 `/v1/sessions/*` 写请求返回 `503 fenced`（读仍可用），
-`GET /v1/replica/status` 暴露 epoch/fenced。`ServerConfig::replica_epoch` /
+`GET /v1/replica/status` 暴露 epoch/fenced。handoff v2 载荷尾部携带源
+`replica_epoch`（SHA-256 后缀校验，v1 兼容为 0），目标 import 用
+`check_epoch` 拒绝低代次载荷。`ServerConfig::replica_epoch` /
 `OLY_REPLICA_EPOCH` 用于晋升。
-仍缺：quorum/租约（活分区旧主在下次复制前仍可本地写）、handoff 载荷携带
-epoch、Receiver 只复制 session 流（registry/identity/ACL/幂等不在副本内）。
-因此仍不能承诺“至多一个写者”；当前保证“备份拒绝旧 epoch + 旧主复制线发现后
-停止 session 写”。
+仍缺：quorum/租约（活分区旧主在下次复制前仍可本地写）、handoff 源侧持久
+`migrate.out` 封口（当前只把 epoch 放进载荷，目标校验代次，源重启仍可写）、
+Receiver 只复制 session 流（registry/identity/ACL/幂等不在副本内）。因此仍
+不能承诺“至多一个写者”；当前保证“备份拒绝旧 epoch + 旧主复制线发现后停止
+session 写 + handoff 目标拒绝低代次载荷”。
 
 1. 复制 append/cursor RPC 携带 `epoch`；备份持久记录已确认的最高 epoch，
    低 epoch 的 append 一律拒绝。主侧把 epoch 写入自身持久元数据，写前校验。

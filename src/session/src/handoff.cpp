@@ -13,6 +13,9 @@ namespace oly::session::handoff {
 
 namespace {
 
+// v2 后缀 magic（固定标签）；与 version 一起标识格式版本。
+constexpr uint32_t kSuffixMagic = 0x4F4C5948u;
+
 void put_cmd(codec::Encoder& e, const Command& c) {
     e.ulid(c.id.bytes());
     e.ulid(c.actor.bytes());
@@ -171,6 +174,13 @@ std::vector<std::byte> encode(const State& s) {
     // 链连续性与 prev_hash 由目标侧 append_replicated 逐条验证。
     e.u32(static_cast<uint32_t>(s.events.size()));
     for (const auto& ev : s.events) e.bytes(events::encode_envelope(ev));
+    // 版本后缀（v2）：显式携带源侧写权代次。旧解码器会因尾随字节拒绝 v2；
+    // 新解码器对无后缀的 v1 载荷按 epoch=0 接受（见 decode）。
+    // 摘要覆盖正文 + 后缀头，epoch 损坏/截断与正文损坏一样不会被静默接受。
+    e.u32(kSuffixMagic);
+    e.u8(kFormatVersion);
+    e.u64(s.epoch);
+    e.content(sha256(e.span()).bytes);
     return std::move(e).take();
 }
 
@@ -243,6 +253,21 @@ std::optional<State> decode(std::span<const std::byte> raw) {
         if (!ev) return std::nullopt;
         s.events.push_back(std::move(ev.value()));
     }
+    // 版本后缀：无后缀 = v1 旧载荷（epoch=0）；恰为 kFormatSuffixSize = v2。
+    // 其余长度（截断/尾随垃圾）不猜测，直接拒绝。
+    const auto tail = d.remaining();
+    if (tail == 0) {
+        s.epoch = 0;
+    } else if (tail == kFormatSuffixSize) {
+        const auto magic = d.u32();
+        const auto version = d.u8();
+        s.epoch = d.u64();
+        const auto suffix_digest = d.content();
+        if (magic != kSuffixMagic || version != kFormatVersion) return std::nullopt;
+        if (sha256(raw.first(raw.size() - 32)).bytes != suffix_digest) return std::nullopt;
+    } else {
+        return std::nullopt;
+    }
     if (!d.ok() || d.remaining() != 0) return std::nullopt;
 
     // 端到端核对：解码出的状态重算指纹必须与载荷内逐字相同。
@@ -252,6 +277,16 @@ std::optional<State> decode(std::span<const std::byte> raw) {
     // cut off 必须指向流副本内的最后一条（即源侧 out 事实），否则两侧锚点漂移
     if (ev_n != 0 && s.plan.cutoff_seq != s.events.back().seq) return std::nullopt;
     return s;
+}
+
+Result<void> check_epoch(const uint64_t payload_epoch, const uint64_t target_epoch) {
+    // 0 = 旧载荷/未启用 fencing：按兼容策略放行（不提供 fencing 证明）。
+    if (payload_epoch > target_epoch) {
+        return unexpected(err("session:handoff-epoch",
+                              "payload epoch " + std::to_string(payload_epoch) +
+                                  " exceeds target epoch " + std::to_string(target_epoch)));
+    }
+    return {};
 }
 
 std::string to_text(std::span<const std::byte> raw) {
