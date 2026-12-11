@@ -234,7 +234,10 @@ TEST_CASE("tierer 纪律：无持久游标不镜像 + 冷段按流上传", "[pgt
     CHECK(sink.table_.empty());
 
     fx.has_cold = true;
-    CHECK(tierer.mirror_cold_segments() == 1);
+    auto cold = tierer.mirror_cold_segments();
+    REQUIRE(cold.has_value());
+    CHECK(*cold == 1);
+    CHECK(tierer.cold_uploaded() == 1);
     CHECK(sink.cold_.at(kKey + "|seg-00000001.log") == 1);
 }
 
@@ -374,4 +377,30 @@ TEST_CASE("tier service：多流注册、pass 追平、摘除后不再镜像", "
     CHECK(svc.streams() == 1);
     CHECK(svc.run_once() == 0);
     CHECK(svc.status().size() == 1);
+}
+
+TEST_CASE("tier service：归档线驱动冷段，失败显式可见", "[tierservice][cold]") {
+    Fixture fx;
+    for (uint64_t i = 0; i <= 2; ++i) fx.log.push_back(make_event(i, "message.appended"));
+    fx.committed = 2;
+    fx.has_cold = true;
+    FakeSink sink;
+    TierService svc(sink);
+    svc.attach(kKey, fx.source());
+
+    CHECK(svc.run_once() == 3);
+    auto st = svc.status();
+    REQUIRE(st.size() == 1);
+    CHECK(st.front().cold_uploaded == 1);     // run_once 也上传冷段（非仅测试直调）
+    CHECK(sink.cold_.at(kKey + "|seg-00000001.log") == 1);
+
+    // lag 已为 0：第二轮只重投冷段，计数累计且不再增加镜像行数。
+    CHECK(svc.run_once() == 0);
+    CHECK(svc.status().front().cold_uploaded == 2);
+
+    // 上传失败不能吞成"没有冷段"：sink 的错误码原样上抛（此处 FakeSink 注入 pg:down）
+    sink.down(true);
+    CHECK(svc.run_once() == 0);
+    CHECK(svc.last_error().find("pg:down") != std::string::npos);
+    CHECK(svc.status().front().cold_uploaded == 2);
 }

@@ -86,16 +86,18 @@ Result<std::size_t> Tierer::mirror() {
     return rows.size();
 }
 
-std::size_t Tierer::mirror_cold_segments() {
+Result<std::size_t> Tierer::mirror_cold_segments() {
     if (!src_.cold_segments) return 0;
     std::size_t n = 0;
     for (const auto& [name, bytes] : src_.cold_segments()) {
-        // 去重下界 = 本轮计数；真实 sink 幂等（同名段重复上传覆盖同键）。
-        if (sink_.attach_cold_segment(stream_, name,
-                                      std::span{bytes.data(), bytes.size()})
-                .has_value()) {
-            ++n;
+        // sink 幂等（同名段重复上传覆盖同键）；失败不是"没有冷段"，显式上报。
+        auto r = sink_.attach_cold_segment(stream_, name,
+                                           std::span{bytes.data(), bytes.size()});
+        if (!r.has_value()) {
+            cold_uploaded_ += n;
+            return unexpected(err(r.error().code, stream_ + "/" + name + ": " + r.error().message));
         }
+        ++n;
     }
     cold_uploaded_ += n;
     return n;

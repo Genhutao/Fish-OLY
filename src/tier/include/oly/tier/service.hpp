@@ -31,6 +31,7 @@ struct StreamStatus {
     std::optional<uint64_t> committed;   // 源的持久游标（空 = 尚无记录）
     std::optional<uint64_t> mirrored;    // sink 已入档游标
     uint64_t lag = 0;                    // 未镜像记录数
+    uint64_t cold_uploaded = 0;          // 本实例累计成功上传的冷段数
 };
 
 class TierService {

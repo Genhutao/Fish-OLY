@@ -9,8 +9,8 @@
 //   恢复源——重启后 sync_from_sink() 对齐游标，已镜像区间零重发（与 P14 同纪律）。
 //   seq 域是流内的（0 起，与会话/进程流创世一致），跨流不可比：漏掉 stream 维度
 //   会让第二个流的游标被第一个流的 seq 顶走，表现为"新流一条都不镜像"。
-// 冷段：attach_cold_segment 上传段副本（blob 冷备，05 §8.2）；接口占位，
-//   实际对象存储是换型点。
+// 冷段：attach_cold_segment 上传段副本（blob 冷备，05 §8.2）；归档线每轮
+//   也会驱动 mirror_cold_segments()，源的 cold_segments 空则该路为空操作。
 #pragma once
 
 #include "oly/core/result.hpp"
@@ -91,13 +91,15 @@ public:
     // 首轮自动 sync_from_sink()（恢复语义内联——调用方无须区分冷/热启动）。
     Result<std::size_t> mirror();
 
-    // 冷段上传一轮：source 未上传过的段 → attach_cold_segment。
+    // 冷段上传一轮：source 枚举的段 → attach_cold_segment。
     // 返回上传段数；无冷段面（source.cold_segments 空）恒 0。
-    std::size_t mirror_cold_segments();
+    // 任一上传失败显式返回错误（不吞成"没有冷段"）；同名段由 sink 幂等覆盖。
+    Result<std::size_t> mirror_cold_segments();
 
     // tier lag（05 §8.4 监控面）：未镜像的记录数；无记录 = 0。
     uint64_t lag() const noexcept;
     std::optional<uint64_t> mirrored_seq() const noexcept { return mirrored_; }
+    uint64_t cold_uploaded() const noexcept { return cold_uploaded_; }
     const std::string& stream() const noexcept { return stream_; }
 
 private:
@@ -108,7 +110,7 @@ private:
     std::string stream_;
     TiererOptions opts_;
     std::optional<uint64_t> mirrored_;       // 本地游标（与 sink 游标对齐后推进）
-    std::size_t cold_uploaded_ = 0;          // 已上传冷段计数（按名字去重的下界）
+    std::size_t cold_uploaded_ = 0;          // 本实例成功上传的段数（累计，供状态读面）
 };
 
 }   // namespace oly::tier

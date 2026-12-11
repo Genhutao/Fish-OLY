@@ -21,6 +21,7 @@ void TierService::attach(std::string stream, EventSource src) {
     st.stream = stream;
     st.committed = entry->src.committed_seq ? entry->src.committed_seq() : std::nullopt;
     st.mirrored = sink_.last_mirrored_seq(stream);
+    st.cold_uploaded = entry->tierer->cold_uploaded();
     if (st.committed.has_value()) {
         const uint64_t seen = st.mirrored.has_value() ? *st.mirrored + 1 : 0;
         st.lag = *st.committed + 1 > seen ? *st.committed + 1 - seen : 0;
@@ -52,9 +53,14 @@ std::size_t TierService::run_once() {
         if (!r.has_value()) {
             // 只记最新一条：lag 是持续指标，错误文本用于定位"哪个 sink/流"。
             err = e->key + ": " + r.error().code + " (" + r.error().message + ")";
-            continue;
+        } else {
+            total += r.value();
         }
-        total += r.value();
+        // 冷段与事件镜像同属一轮归档；源的 cold_segments 为空 = 空操作。
+        const auto cold = e->tierer->mirror_cold_segments();
+        if (!cold.has_value()) {
+            err = e->key + ": " + cold.error().code + " (" + cold.error().message + ")";
+        }
     }
     if (!err.empty()) {
         const std::scoped_lock lk(err_mu_);
@@ -74,6 +80,7 @@ void TierService::refresh_status(const std::vector<std::shared_ptr<Entry>>& pass
         st.mirrored = e->tierer->mirrored_seq();
         st.committed = e->src.committed_seq ? e->src.committed_seq() : std::nullopt;
         st.lag = e->tierer->lag();
+        st.cold_uploaded = e->tierer->cold_uploaded();
         status_.insert_or_assign(e->key, std::move(st));
     }
 }
