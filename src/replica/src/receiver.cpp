@@ -5,7 +5,9 @@
 
 #ifdef _WIN32
 #include <io.h>
+#include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -49,11 +51,27 @@ Result<void> write_epoch_file(const std::filesystem::path& path, const std::uint
 #endif
     std::fclose(f);
     if (!synced) return unexpected(err("replica:fence-io", "cannot sync epoch"));
+#ifdef _WIN32
+    // std::filesystem::rename does not replace an existing destination on Windows;
+    // MoveFileEx with WRITE_THROUGH is the atomic replacement primitive.
+    if (!::MoveFileExW(temp.c_str(), path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(temp, ec);
+        return unexpected(err("replica:fence-io", "cannot install epoch file"));
+    }
+#else
     std::filesystem::rename(temp, path, ec);
     if (ec) {
         std::filesystem::remove(temp, ec);
         return unexpected(err("replica:fence-io", "cannot install epoch file"));
     }
+    // Persist the directory entry so the replacement survives a crash.
+    const int dir_fd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir_fd >= 0) {
+        (void)::fsync(dir_fd);
+        (void)::close(dir_fd);
+    }
+#endif
     return {};
 }
 
