@@ -1348,6 +1348,14 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 
     if (seg.empty() || seg[0] != "v1") return err_res(404, "not_found", "unknown path");
 
+    // P1-6: a newer replica epoch has fenced this node. Reads stay available so
+    // operators can inspect state, but every session mutation must stop locally.
+    if (impl.owner->replica_fenced() && seg.size() >= 2 && seg[1] == "sessions" &&
+        (req.method() == http::verb::post || req.method() == http::verb::put ||
+         req.method() == http::verb::delete_)) {
+        return err_res(503, "fenced", "node is fenced by a newer replica epoch");
+    }
+
     // Strict GET messages bypass this router and use a verified reader. All other
     // session routes not listed here are denied before legacy replay or identity changes.
     const bool journal_mode = impl.cfg().shared_session_journal ||
@@ -1687,6 +1695,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["ship_enabled"] = impl.owner->replica_ship_enabled();
         out["receive_enabled"] = impl.owner->replica_receive_enabled();
         out["epoch"] = impl.cfg().replica_epoch;
+        out["fenced"] = impl.owner->replica_fenced();
         if (impl.owner->replica_ship_enabled()) {
             out["peer"] = impl.owner->replica_peer();
             out["last_error"] = impl.owner->replica_last_error();
@@ -5805,6 +5814,10 @@ std::vector<replica::StreamStatus> Server::replica_status() const {
 
 std::string Server::replica_last_error() const {
     return replica_ != nullptr ? replica_->last_error() : std::string{};
+}
+
+bool Server::replica_fenced() const noexcept {
+    return replica_ != nullptr && replica_->fenced();
 }
 
 std::vector<std::pair<std::string, std::optional<std::uint64_t>>> Server::replica_received()

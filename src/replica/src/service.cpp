@@ -57,6 +57,11 @@ std::size_t ReplicaService::run_once() {
             const auto r = ship_one(*e);
             if (!r.has_value()) {
                 err = e->key + ": " + r.error().code + " (" + r.error().message + ")";
+                // A stale epoch is terminal: the backup has seen a newer generation.
+                // Latch it so the API can stop accepting writes on this node.
+                if (err.find("fenced") != std::string::npos) {
+                    fenced_.store(true, std::memory_order_release);
+                }
                 continue;
             }
             total += r.value();

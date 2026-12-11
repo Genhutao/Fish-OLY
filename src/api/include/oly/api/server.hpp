@@ -371,6 +371,7 @@ public:
     // ── 复制读面 / 手动追平（运维与测试）────────────────────────────────
     // 发送面是否存在（备份角色没有它：连 shipper 都不建）
     bool replica_ship_enabled() const noexcept { return replica_shipper_ != nullptr; }
+    bool replica_fenced() const noexcept;   // P1-6: backup rejected this node's epoch
     bool replica_receive_enabled() const noexcept { return replica_receiver_ != nullptr; }
     uint16_t replica_port() const noexcept { return replica_port_; }
     std::size_t run_replica_once();                  // 一轮（与复制线同一 pass 路径）

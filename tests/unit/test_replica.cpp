@@ -421,3 +421,24 @@ TEST_CASE("备份侧 epoch 栅栏：旧主 append/cursor 被拒且不落盘",
     REQUIRE_FALSE(after_restart.has_value());
     CHECK(after_restart.error().code == "replica:fenced");
 }
+
+TEST_CASE("复制线收到 fenced 后锁存，供 API 停止本地写",
+          "[replica][fence]") {
+    const TempDir temp("fenced-service");
+    const auto st = make_store(temp.path / "src");
+    append_n(st, 0, 1);
+
+    class FencedShipper final : public Shipper {
+    public:
+        Result<std::optional<uint64_t>> durable_cursor(std::string_view) override {
+            return unexpected(err("replica:fenced", "backup epoch is newer"));
+        }
+        Result<void> append(std::string_view, std::string_view) override { return {}; }
+    } ship;
+    ReplicaService service(&ship);
+    service.attach(key_of(kSid), source_of(st));
+    CHECK_FALSE(service.fenced());
+    (void)service.run_once();
+    CHECK(service.fenced());
+    CHECK(service.last_error().find("fenced") != std::string::npos);
+}

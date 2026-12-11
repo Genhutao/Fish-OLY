@@ -25,6 +25,7 @@
 #include "oly/events/envelope.hpp"
 #include "oly/logdb/store.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -188,6 +189,9 @@ public:
 
     std::vector<StreamStatus> status() const;
     std::string last_error() const;
+    // P1-6: a replica rejected our epoch. Once set, the host must stop accepting
+    // writes; this is a one-way latch for the process lifetime.
+    bool fenced() const noexcept { return fenced_.load(std::memory_order_acquire); }
     std::size_t streams() const noexcept;
 
 private:
@@ -216,6 +220,7 @@ private:
 
     mutable std::mutex err_mu_;
     std::string last_error_;
+    std::atomic<bool> fenced_{false};
 
     std::mutex wait_mu_;
     std::condition_variable cv_;
