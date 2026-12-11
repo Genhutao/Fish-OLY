@@ -7,12 +7,18 @@
 namespace oly::replica {
 
 ReplicaService::ReplicaService(Shipper* ship, Options opt) : ship_(ship), opt_(std::move(opt)) {
+    voters_ = opt_.voters;
     // 配置了租约窗口就等于承诺：没有一份有效租约在手时不得接受写。
     // 从构造起就是 pending，而不是"第一次续租失败后才想起来"。
-    if (ship_ != nullptr && opt_.lease_ms > 0) {
+    if ((ship_ != nullptr || !voters_.empty()) && opt_.lease_ms > 0) {
         lease_supported_.store(true, std::memory_order_release);
     }
     if (opt_.autostart) start();
+}
+
+std::size_t ReplicaService::quorum_need() const noexcept {
+    // 自己算一票；多数派 = floor(total/2)+1。
+    return (voters_.size() + 1) / 2 + 1;
 }
 
 ReplicaService::~ReplicaService() { stop(); }
@@ -52,6 +58,10 @@ std::size_t ReplicaService::run_once() {
 
     // ② 主侧租约：每轮先续租。这是"活分区旧主"的唯一刹车——网络断了不会报错，
     // 只会让截止时刻不再前进；窗口耗尽即停写，不需要任何人来告知。
+    // quorum 模式下先确保多数派承诺：没有它，续租窗口只是自己以为的窗口。
+    if (!voters_.empty()) {
+        (void)promise_quorum_pass(opt_.quorum_epoch);
+    }
     renew_lease_pass();
 
     std::vector<std::shared_ptr<Entry>> list;
@@ -139,32 +149,112 @@ std::int64_t ReplicaService::now_ms() const {
 }
 
 void ReplicaService::renew_lease_pass() {
-    if (ship_ == nullptr || opt_.lease_ms == 0) return;
-    const auto ttl = ship_->renew_lease();
-    if (!ttl) {
-        // fenced 是终局（备份已见过更新的代次），其余错误只是"这次没续上"：
-        // 截止时刻保持不动，窗口自然耗尽——短暂抖动不该立刻停写。
-        if (ttl.error().code == "replica:fenced") {
-            fenced_.store(true, std::memory_order_release);
+    if (opt_.lease_ms == 0) return;
+    if (voters_.empty()) {
+        // 旧单 peer 形态：数据面对端就是唯一授予方。
+        if (ship_ == nullptr) return;
+        const auto ttl = ship_->renew_lease();
+        if (!ttl) {
+            // fenced 是终局（备份已见过更新的代次），其余错误只是"这次没续上"：
+            // 截止时刻保持不动，窗口自然耗尽——短暂抖动不该立刻停写。
+            if (ttl.error().code == "replica:fenced") {
+                fenced_.store(true, std::memory_order_release);
+            }
+            note_error("lease: " + ttl.error().code + " (" + ttl.error().message + ")");
+            return;
         }
-        note_error("lease: " + ttl.error().code + " (" + ttl.error().message + ")");
+        if (ttl.value() == 0) {
+            // 对端不授予租约：显式降级为"无 fencing 承诺"，装配方必须能看见。
+            lease_supported_.store(false, std::memory_order_release);
+            lease_until_ms_.store(0, std::memory_order_release);
+            note_error("lease: peer does not grant leases");
+            return;
+        }
+        lease_supported_.store(true, std::memory_order_release);
+        const auto window = std::min<std::uint64_t>(ttl.value(), opt_.lease_ms);
+        lease_until_ms_.store(now_ms() + static_cast<std::int64_t>(window),
+                              std::memory_order_release);
         return;
     }
-    if (ttl.value() == 0) {
-        // 对端不授予租约：显式降级为"无 fencing 承诺"，装配方必须能看见。
-        lease_supported_.store(false, std::memory_order_release);
-        lease_until_ms_.store(0, std::memory_order_release);
-        note_error("lease: peer does not grant leases");
+
+    // quorum 形态：自己一票 + 成功授予的 voter。多数派缺一不可——
+    // 少数派的同意只能证明"还有几个节点活着"，不能证明"没有别人也能写"。
+    std::size_t granted = 1;
+    std::uint64_t window = 0;
+    bool saw_fenced = false;
+    for (auto* v : voters_) {
+        const auto ttl = v->renew_lease();
+        if (!ttl) {
+            if (ttl.error().code == "replica:fenced") saw_fenced = true;
+            continue;
+        }
+        if (ttl.value() == 0) continue;   // 该节点不授予租约
+        ++granted;
+        window = std::max(window, ttl.value());
+    }
+    if (saw_fenced) {
+        // 多数派里已有节点承诺了更高代次：这是"被推翻"的明确信号，
+        // 不必等窗口自然耗尽（能通信就不该拖到 TTL）。
+        fenced_.store(true, std::memory_order_release);
+        note_error("lease: quorum member reports a newer epoch");
+        return;
+    }
+    if (granted < quorum_need() || window == 0) {
+        note_error("lease: quorum " + std::to_string(granted) + "/" +
+                   std::to_string(quorum_need()));
         return;
     }
     lease_supported_.store(true, std::memory_order_release);
-    const auto window = std::min<std::uint64_t>(ttl.value(), opt_.lease_ms);
-    lease_until_ms_.store(now_ms() + static_cast<std::int64_t>(window),
-                          std::memory_order_release);
+    const auto w = std::min<std::uint64_t>(window, opt_.lease_ms);
+    lease_until_ms_.store(now_ms() + static_cast<std::int64_t>(w), std::memory_order_release);
+}
+
+bool ReplicaService::promise_quorum_pass(const std::uint64_t epoch) {
+    if (voters_.empty() || epoch == 0) return false;
+    if (quorum_epoch_.load(std::memory_order_acquire) >= epoch) return true;
+    std::size_t promised = 1;   // 自己：本节点已按该代次启动/提升
+    std::string first_err;
+    for (auto* v : voters_) {
+        const auto r = v->promise(epoch);
+        if (r) {
+            ++promised;
+            continue;
+        }
+        if (first_err.empty()) first_err = r.error().code;
+    }
+    if (promised < quorum_need()) {
+        note_error("quorum: promised " + std::to_string(promised) + "/" +
+                   std::to_string(quorum_need()) +
+                   (first_err.empty() ? std::string{} : " (" + first_err + ")"));
+        return false;
+    }
+    quorum_epoch_.store(epoch, std::memory_order_release);
+    // 多数派已承诺仍不能立刻写：活分区的旧主可能仍在自己的旧窗内写。
+    // 这段等待是新主的责任——voter 无从知道何时凑够多数派。
+    promotion_hold_until_ms_.store(
+        now_ms() + static_cast<std::int64_t>(opt_.lease_ms), std::memory_order_release);
+    return true;
+}
+
+Result<std::size_t> ReplicaService::promise_quorum(const std::uint64_t epoch) {
+    const std::scoped_lock pass(pass_mu_);
+    if (voters_.empty()) {
+        return unexpected(err("replica:no-quorum", "no voters configured"));
+    }
+    if (epoch == 0) {
+        return unexpected(err("replica:bad-quorum-epoch", "epoch must be positive"));
+    }
+    if (!promise_quorum_pass(epoch)) {
+        return unexpected(err("replica:quorum-unavailable", last_error()));
+    }
+    return quorum_need();
 }
 
 std::string_view ReplicaService::write_block_reason() const {
     if (fenced_.load(std::memory_order_acquire)) return "fenced";
+    // 刚取得多数派：等满一个旧窗，避免与仍在旧窗内的旧主同时对外可写。
+    const auto hold = promotion_hold_until_ms_.load(std::memory_order_acquire);
+    if (hold != 0 && now_ms() < hold) return "promotion-hold";
     if (!lease_supported_.load(std::memory_order_acquire)) return {};
     const auto until = lease_until_ms_.load(std::memory_order_acquire);
     if (until == 0) return "lease-pending";

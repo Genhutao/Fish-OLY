@@ -148,6 +148,19 @@ public:
         return window;
     }
 
+    // quorum 承诺：请对端持久抬升代次。成功 = 它已落盘（不是"收到了"）。
+    Result<void> promise(const std::uint64_t epoch) override {
+        codec::Encoder request;
+        request.u64(epoch);
+        const auto r = ch_.call(peer_, replica::kPromiseMethod,
+                                std::string(reinterpret_cast<const char*>(request.span().data()),
+                                            request.span().size()));
+        if (!r) return unexpected(r.error());
+        if (r->status == 409) return unexpected(err("replica:fenced", r->payload));
+        if (r->status != 200) return unexpected(err("replica:promise-failed", r->payload));
+        return {};
+    }
+
 private:
     rpc::Channel ch_;
     std::string peer_;
@@ -166,6 +179,16 @@ rpc::Handler make_replica_handler(replica::Receiver& recv) {
         if (!d.ok() || d.remaining() != (req.payload.size() > 8 ? req.payload.size() - 8 : 0)) {
             return rpc::Response{static_cast<std::uint32_t>(400),
                                  "replica:frame: missing epoch prefix"};
+        }
+        if (std::string_view{req.method} == replica::kPromiseMethod) {
+            const auto promised = recv.promise(epoch);
+            if (!promised) {
+                const bool stale = promised.error().code == "replica:fenced" ||
+                                    promised.error().code == "replica:bad-promise";
+                return rpc::Response{static_cast<std::uint32_t>(stale ? 409 : 500),
+                                     promised.error().code + ": " + promised.error().message};
+            }
+            return rpc::Response{static_cast<std::uint32_t>(200), "ok"};
         }
         if (std::string_view{req.method} == replica::kLeaseMethod) {
             const auto window = recv.renew_lease(epoch);
@@ -1849,6 +1872,8 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["writes_blocked"] = impl.owner->replica_writes_blocked();
         out["block_reason"] = std::string{impl.owner->replica_write_block_reason()};
         out["lease_remaining_ms"] = impl.owner->replica_lease_remaining_ms();
+        // quorum 门槛（0 = 单 peer 形态）：运维要能看出"现在几次成功才算数"。
+        out["quorum_need"] = static_cast<uint64_t>(impl.owner->replica_quorum_need());
         if (impl.owner->replica_ship_enabled()) {
             out["peer"] = impl.owner->replica_peer();
             out["last_error"] = impl.owner->replica_last_error();
@@ -5387,7 +5412,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     }
     // 主备复制装配（M2 多节点·数据面）：两个角色独立，都没有 = 关闭。
     // 收包/发送/复制线三者都在这里定型；监听在 start()（此时才拿得到端口）。
-    if (cfg.replica_listen || !cfg.replica_peer_node.empty()) {
+    if (cfg.replica_listen || !cfg.replica_peer_node.empty() || !cfg.replica_voters.empty()) {
         const auto root = cfg.replica_root.empty() ? cfg.store_root.parent_path() / "replica"
                                                    : cfg.replica_root;
         replica::ReceiverOptions recv_opt;
@@ -5397,7 +5422,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         if (auto adopted = s->replica_receiver_->adopt_epoch(cfg.replica_epoch); !adopted) {
             return unexpected(adopted.error());
         }
-        if (!cfg.replica_peer_node.empty()) {
+        if (!cfg.replica_peer_node.empty() || !cfg.replica_voters.empty()) {
             rpc::TcpOptions ropt;
             ropt.connect_timeout_ms = cfg.rpc_connect_timeout_ms;
             ropt.io_timeout_ms = cfg.rpc_io_timeout_ms;
@@ -5405,10 +5430,21 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
             ropt.max_connections_per_node =
                 std::max<std::size_t>(1, cfg.rpc_connections_per_node);
             s->replica_transport_ = std::make_unique<rpc::TcpTransport>(ropt);
+        }
+        if (!cfg.replica_peer_node.empty()) {
             s->replica_transport_->attach_node(cfg.replica_peer_node, cfg.replica_peer_host,
                                                cfg.replica_peer_port);
             s->replica_shipper_ = std::make_unique<RpcShipperImpl>(
                 *s->replica_transport_, cfg.replica_peer_node, cfg.replica_epoch);
+        }
+        // quorum 投票成员：与数据面共用一条 transport（连接池按节点分槽）。
+        for (const auto& v : cfg.replica_voters) {
+            if (v.node.empty() || v.port == 0) {
+                return unexpected(err("api:invalid-config", "replica voter needs node and port"));
+            }
+            s->replica_transport_->attach_node(v.node, v.host, v.port);
+            s->replica_voters_.push_back(std::make_unique<RpcShipperImpl>(
+                *s->replica_transport_, v.node, cfg.replica_epoch));
         }
         replica::ReplicaService::Options ro;
         ro.batch_rows = std::max<std::size_t>(1, cfg.replica_batch_rows);
@@ -5416,7 +5452,20 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         ro.receiver = s->replica_receiver_.get();   // 备份角色：每轮先把收到的收口
         ro.peer = cfg.replica_peer_node;
         ro.lease_ms = cfg.replica_lease_ms;
+        for (const auto& v : s->replica_voters_) ro.voters.push_back(v.get());
+        ro.quorum_epoch = cfg.replica_epoch;
         s->replica_ = std::make_unique<replica::ReplicaService>(s->replica_shipper_.get(), ro);
+        // quorum 优先：先凑多数派承诺，再谈租约窗口。承诺失败不影响启动（多数派可能
+        // 稍后可用），但本节点会停在不可写状态，由复制线每轮重试。
+        if (!cfg.replica_voters.empty() && cfg.replica_epoch > 0) {
+            if (auto q = s->replica_->promise_quorum(cfg.replica_epoch); !q) {
+                OLY_LOG_WARN(api, "replica quorum not reached at boot: {} ({})",
+                             q.error().code, q.error().message);
+            } else {
+                OLY_LOG_INFO(api, "replica quorum promised epoch={} need={}",
+                             cfg.replica_epoch, q.value());
+            }
+        }
         // 装配期先取一次租约：否则前一个 interval 内所有写都会被判 pending。
         // 连不上备份不算启动失败（备份可能后起），但**对端明确不授予租约**是配置
         // 错误——那会让"租约门"变成一句空话，必须当场拒绝。
@@ -6052,6 +6101,11 @@ std::string_view Server::replica_write_block_reason() const noexcept {
 
 std::uint64_t Server::replica_lease_remaining_ms() const noexcept {
     return replica_ == nullptr ? 0 : replica_->lease_remaining_ms();
+}
+
+std::size_t Server::replica_quorum_need() const noexcept {
+    if (replica_ == nullptr || !replica_->quorum_enabled()) return 0;
+    return replica_->quorum_need();
 }
 
 ReceiptStats Server::receipt_stats() const {

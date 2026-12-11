@@ -59,6 +59,12 @@ inline constexpr std::string_view kCursorMethod = "replica.cursor";
 // P1-6 租约端点：无流后缀（租约属于代次而不是某条流），payload = u64 epoch，
 // 应答 = 授予窗口毫秒的十进制文本；0 = 对端不授予租约。
 inline constexpr std::string_view kLeaseMethod = "replica.lease";
+// P1-6 承诺端点（quorum 的 RequestVote）：payload = u64 epoch。
+// 语义 = "若 epoch 比我见过的都新，我持久承诺不再接受更低代次"。
+// 与 lease 的区别：lease 只在代次相同时授予窗口，promise 会**抬升**代次并作废旧租约。
+// 多数派都承诺之后，旧主的续租必然被其中至少一个节点拒绝——这是"至多一个写者"
+// 在多节点下的证明，而不是靠等旧租约自然过期。
+inline constexpr std::string_view kPromiseMethod = "replica.promise";
 
 // ── 发送面 ──────────────────────────────────────────────────────────────────
 // 源读面 = 对段存储的最小耦合面（依赖函数而非类型：换存储引擎时复制零改动）。
@@ -81,6 +87,12 @@ public:
     // 0 = 对端不支持租约——调用方不得据此宣称 fencing，只能退回旧形态。
     // 默认实现即"不支持"，避免每个 seam 假件都被迫编造时间语义。
     virtual Result<std::uint64_t> renew_lease() { return std::uint64_t{0}; }
+    // 多数派承诺（quorum 的 RequestVote）：请对端在 epoch 前持久承诺不再接受更低代次。
+    // 成功 = 对端已落盘（不是"收到了"）。默认不支持。
+    virtual Result<void> promise(const std::uint64_t epoch) {
+        (void)epoch;
+        return unexpected(err("replica:no-promise", "shipper does not support quorum promises"));
+    }
 };
 
 // ── 收包面（备份节点）──────────────────────────────────────────────────────
@@ -127,6 +139,10 @@ public:
     // 低于 / 高于已持久 epoch 都显式拒绝——提高 epoch 是 adopt_epoch 的独占动作，
     // 续租不是另一种"悄悄晋升"。返回授予窗口毫秒；未启用租约时返回 0。
     Result<std::uint64_t> renew_lease(std::uint64_t epoch);
+    // 多数派承诺（远端请求）：抬高代次并作废旧租约，不检查旧窗是否过期。
+    // 承诺本身是单调安全的（只是"我不再接受更低代次"）；旧窗的等待由**新主**
+    // 负责——只有它知道何时凑够多数派，也只有它能据此推迟对外可写。
+    Result<void> promise(std::uint64_t epoch);
     // 当前租约截止（unix ms；0 = 无租约）。观测面，也用于决定提升还要等多久。
     std::int64_t lease_until_unix_ms();
 
@@ -204,6 +220,12 @@ public:
         std::uint64_t lease_ms = 0;
         // 单调时钟注入：租约倒计时必须单调（墙钟回拨会让"过期"变成"还有效"）。
         std::function<std::chrono::steady_clock::time_point()> now;
+        // P1-6 quorum：投票成员（不含本节点；可含数据面对端）。非空即启用多数派：
+        // 续租要凑够 (voters+1)/2+1，提升要先取得同样的多数派承诺。
+        // 数据面仍是单备推送——quorum 决定"谁能写"，不决定"复制到几处"。
+        std::vector<Shipper*> voters;
+        // 本节点期望写权所属的代次（quorum 模式下用于重试承诺）。
+        std::uint64_t quorum_epoch = 0;
     };
 
     // ship 可为空：只承担备份角色的节点没有发送面，但**仍需要这条线**——收包收口
@@ -246,6 +268,11 @@ public:
     }
     // 立即续租一次（装配期用：不能等一个 interval 才有写权）。持 pass 互斥。
     Result<std::uint64_t> renew_now();
+    // 换取多数派承诺（装配期 / 每轮重试）。成功 = 已凑够 quorum；失败 = 仍不可写。
+    // 成功后起算一个租约窗口的 promotion-hold：活分区的旧主可能仍在其旧窗内写。
+    Result<std::size_t> promise_quorum(std::uint64_t epoch);
+    bool quorum_enabled() const noexcept { return !voters_.empty(); }
+    std::size_t quorum_need() const noexcept;
     std::size_t streams() const noexcept;
 
 private:
@@ -264,6 +291,8 @@ private:
     Result<std::size_t> ship_one(Entry& e);
     // 一轮续租（调用方已持 pass_mu_）。成功即把截止时刻推到 now + 授予窗口。
     void renew_lease_pass();
+    // 承诺轮（调用方已持 pass_mu_）：quorum 未达成时每轮重试。返回是否已达成。
+    bool promise_quorum_pass(std::uint64_t epoch);
     std::int64_t now_ms() const;
 
     Shipper* ship_ = nullptr;
@@ -281,6 +310,11 @@ private:
     // 租约状态必须被 API 线程无锁读，故用 atomic；写只在复制线（单写者）。
     std::atomic<bool> lease_supported_{false};
     std::atomic<std::int64_t> lease_until_ms_{0};   // 0 = 尚未持有
+    // quorum：投票成员（不拥有）。装配期定容，运行期只读。
+    std::vector<Shipper*> voters_;
+    std::atomic<std::uint64_t> quorum_epoch_{0};
+    // 取得多数派的时刻起算的保守窗口：旧主可能仍在自己的旧窗内写。
+    std::atomic<std::int64_t> promotion_hold_until_ms_{0};
 
     std::mutex wait_mu_;
     std::condition_variable cv_;

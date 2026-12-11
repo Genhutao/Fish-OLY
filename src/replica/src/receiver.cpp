@@ -223,6 +223,26 @@ std::int64_t Receiver::lease_until_unix_ms() {
     return lease_until_unix_ms_;
 }
 
+Result<void> Receiver::promise(const std::uint64_t epoch) {
+    const std::scoped_lock lk(fence_mu_);
+    if (auto ready = ensure_epoch_loaded(); !ready) return unexpected(ready.error());
+    if (epoch == 0) {
+        return unexpected(err("replica:bad-promise", "promise epoch must be positive"));
+    }
+    if (epoch < epoch_) {
+        return unexpected(err("replica:fenced",
+                              "epoch " + std::to_string(epoch) +
+                                  " is below persisted epoch " + std::to_string(epoch_)));
+    }
+    // 幂等：同一代重复承诺直接成功（多数派重试不该被当成新事件）。
+    if (epoch == epoch_) return {};
+    // 承诺 = 抬升代次 + 作废旧租约。这里**不**做 lease-hold：单个 voter 拒绝
+    // 或接受都不构成接管决定，它只承诺"不再接受更低代次"（Raft RequestVote 语义）；
+    // 而在旧租约窗口内仍然对外可写，属于新主必须自己等完的那段时间。
+    if (auto written = persist_epoch(epoch); !written) return unexpected(written.error());
+    return {};
+}
+
 std::uint64_t Receiver::epoch() {
     const std::scoped_lock lk(fence_mu_);
     (void)ensure_epoch_loaded();

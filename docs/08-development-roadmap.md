@@ -59,7 +59,7 @@
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；不可信回包边界 + admission 假阶段已清** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。**admission 删除 SocialGuard/SkillGrant 两个恒 true 阶段**（无策略、无载荷、不拒绝，只是让 trail 显示"已检查"）；Envelope 保留但在代码里写明它不判定。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
-| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 主侧租约 + 旧主写门 + handoff 代次已实施；quorum 未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次；**租约**：备份持久 `fence.lease`、只有当前代次能续窗、旧窗未过期时提升被 `lease-hold` 拒绝、主侧单调倒计时到点停写（`503 lease-expired`，抖动不停写）。`[replica][lease]` 5 例 + `[replica][fence]`/`[handoff]`/`[golden][replica]` 覆盖。quorum/租约多数派、源侧持久 migrate.out、身份/ACL 复制仍缺（§9.1） |
+| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 主侧租约 + quorum 多数派 + 旧主写门 + handoff 代次已实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次；**租约**：备份持久 `fence.lease`、只有当前代次能续窗、旧窗未过期时提升被 `lease-hold` 拒绝、主侧单调倒计时到点停写（`503 lease-expired`，抖动不停写）；**quorum**：`replica.promise` 抬升代次并作废旧租约、续租与承诺都只认多数派、多数派后仍需等满一个旧窗、任一 voter 报更高代次立即停写（§9.2）。`[replica][lease]` 5 例 + `[replica][quorum]` 2 例 + `[replica][fence]`/`[handoff]`/`[golden][replica]` 覆盖。多数派**提交**、自动选举、源侧持久 migrate.out、身份/ACL 复制仍缺 |
 | P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **完成（身份 + legacy 幂等）** | 段/分组模式 principal/persona/会话/成员与已受理 Idempotency-Key 经 Identity 段重放；`[identity-persist]` 覆盖角色/会话/旧键重放。持久消息回执仍仅共享日志；检查点需补会话 ACL 后才启用 |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
@@ -369,6 +369,35 @@ e2e `[golden][replica][fence]` 改为"旧 epoch 主**启动即**被拒"（装配
 **未做的两件事**：① 源侧持久 `migrate.out` 封口——源重启仍可写，只能靠租约窗口兜；
 ② 提升后的 API 侧"等旧租约过期"门——当前靠 `adopt_epoch` 的 `lease-hold` 拒绝启动，
 运维必须重试；若改成一键提升，需要把剩余毫秒暴露给控制面。
+
+### 9.2 quorum 多数派（已实施，2026-12-12）
+
+**单 peer 租约的漏洞**：它只能证明"备份还活着"，不能证明"没有别人也认为自己是主"。
+三节点里若旧主只与 C 通信、备份 B 与 C 构成多数派，单 peer 形态下旧主仍会整窗可写。
+
+**协议（Raft RequestVote 的瘦身版）**
+
+| 步骤 | 动作 |
+|---|---|
+| 承诺 | 新主向投票集发 `replica.promise(epoch)`；voter 若 epoch 更新则**持久抬升并作废旧租约**，返回 200 |
+| 成立 | 承诺数（含自己）≥ ⌊(n+1)/2⌋+1 才算取得多数派 |
+| 等待 | 取得多数派后仍要等满一个 `lease_ms`（`promotion-hold`）：活分区的旧主可能还在旧窗内写 |
+| 续租 | 每轮向投票集续租，同样只认多数派；少数派的同意不算数 |
+| 停写 | 任一 voter 回报 `replica:fenced` ⇒ **立即**锁存停写，不等窗口耗尽 |
+
+**收益（精确）**：旧主在**能通信**的情况下从"等 TTL 自然过期"变成"下一轮续租即被
+多数派拒绝"。活分区旧主仍只能靠 TTL 停写——这是理论下界，除非把写路径改成多数派提交
+（那就不再是"本地日志 + 异步复制"，本切片不做）。
+
+**不承诺**：多数派提交（写仍落本地再异步复制）、自动选举、亚秒接管、跨地域一致。
+`quorum` 决定"谁能写"，**不决定"复制到几处"**——数据面仍是 `replica_peer_node` 单备。
+
+**配置**：`ServerConfig::replica_voters`（node/host/port，**不含本节点**；空 = 单 peer
+形态，多数派恒为 1）。读面 `GET /v1/replica/status` 增 `quorum_need`（0 = 未启用）。
+
+**测试**（`[replica][quorum]`，2 例）：3 节点容错 1（一个 voter 缺席仍能承诺/续租）、
+拿不到多数派即不可写、多数派承诺后的 promotion-hold 到期才可写、任一 voter 报更高代次
+立即 fenced。
 
 ## 10 · P1-7 方案 B：节点级 Identity segment（定稿 2026-12-10）
 

@@ -210,6 +210,17 @@ struct ServerConfig {
     // P1-6 fencing generation. A promoted backup must use a strictly higher value;
     // the receiver persists the highest accepted epoch and rejects stale appends.
     std::uint64_t replica_epoch = 0;
+    // P1-6 quorum：投票成员（**不含本节点**；可以包含 replica_peer_node 同一对端）。
+    // 空 = 单 peer 租约形态（多数派恒为 1，等价于"备份在就能写"）。
+    // 非空 = 续租与提升都要凑够 floor((n+1)/2)+1：任意两个多数派必有交集，
+    // 所以旧主的续租必然被至少一个已承诺新代次的节点拒绝。
+    // **数据面仍只推 replica_peer_node**——quorum 决定"谁能写"，不决定"复制到几处"。
+    struct ReplicaVoter {
+        std::string node;
+        std::string host = "127.0.0.1";
+        std::uint16_t port = 0;
+    };
+    std::vector<ReplicaVoter> replica_voters;
     // P1-6 租约窗口（毫秒，0 = 关闭租约门）。两侧取同值：备份按它授予，
     // 主按它倒计时。它是"活分区旧主还能写多久"的唯一上界——promotion 必须等
     // 这个窗口耗尽，因此**它同时是接管时延的下界**，不是纯粹的容错参数。
@@ -404,6 +415,8 @@ public:
     bool replica_writes_blocked() const noexcept;
     std::string_view replica_write_block_reason() const noexcept;
     std::uint64_t replica_lease_remaining_ms() const noexcept;
+    // quorum 多数派门槛（0 = 未启用 quorum，单 peer 形态）。
+    std::size_t replica_quorum_need() const noexcept;
 
     // ── 持久回执窗口（P1-4）──────────────────────────────────────────────
     // 读面：当前窗口规模、回收计数、过期拒绝次数。只读 cmd 锁内的整数快照。
@@ -542,6 +555,8 @@ private:
     // （虚析构）：具体实现是 server.cpp 的本地类型，头文件不必认识它。
     std::unique_ptr<rpc::TcpTransport> replica_transport_;
     std::unique_ptr<replica::Shipper> replica_shipper_;
+    // quorum 投票成员（每成员一个 seam，共享同一 transport）。不拥有传输。
+    std::vector<std::unique_ptr<replica::Shipper>> replica_voters_;
     std::unique_ptr<replica::Receiver> replica_receiver_;
     std::unique_ptr<rpc::TcpServer> replica_server_;
     std::unique_ptr<replica::ReplicaService> replica_;

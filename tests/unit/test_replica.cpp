@@ -623,3 +623,102 @@ TEST_CASE("未配置租约窗口的节点保持旧形态：不因租约停写", 
     CHECK_FALSE(service.writes_blocked());
     CHECK(service.lease_remaining_ms() == 0);
 }
+
+// ── P1-6 quorum（多数派承诺）───────────────────────────────────────────────
+// 单 peer 租约只能证明"备份在"；quorum 证明"多数派不再接受更低代次"。
+// 任意两个多数派有交集 ⇒ 旧主的续租必然被至少一个已承诺新代次的节点拒绝。
+
+namespace {
+
+class QuorumShipper final : public Shipper {
+public:
+    Result<std::optional<uint64_t>> durable_cursor(std::string_view) override {
+        return std::optional<uint64_t>{};
+    }
+    Result<void> append(std::string_view, std::string_view) override { return {}; }
+    Result<std::uint64_t> renew_lease() override {
+        if (!renew_error.empty()) return unexpected(err(renew_error, "injected renew failure"));
+        return lease_window;
+    }
+    Result<void> promise(std::uint64_t) override {
+        if (!promise_error.empty()) return unexpected(err(promise_error, "injected promise failure"));
+        return {};
+    }
+    std::uint64_t lease_window = 800;
+    std::string renew_error;
+    std::string promise_error;
+};
+
+}   // namespace
+
+TEST_CASE("quorum：承诺与续租都只认多数派，单个投票者可缺席", "[replica][quorum]") {
+    QuorumShipper a;
+    QuorumShipper b;
+    auto now = std::chrono::steady_clock::time_point{};
+    ReplicaService::Options opt;
+    opt.lease_ms = 1000;
+    opt.now = [&now] { return now; };
+    opt.voters = {&a, &b};
+    opt.quorum_epoch = 2;
+    ReplicaService service(nullptr, opt);
+
+    CHECK(service.quorum_enabled());
+    CHECK(service.quorum_need() == 2);   // 总 3 节点（自己 + 2 voter），多数派 2
+    CHECK(service.writes_blocked());     // 还没取得承诺
+
+    // 一个投票者缺席仍能凑够多数派（3 节点容错 1）。
+    b.promise_error = "test:down";
+    REQUIRE(service.promise_quorum(2).has_value());
+    // 多数派承诺后仍要等满旧窗：活分区的旧主可能还在自己的窗口里写。
+    CHECK(service.write_block_reason() == "promotion-hold");
+    now += std::chrono::milliseconds(1001);
+    CHECK(service.write_block_reason() == "lease-pending");
+
+    // 续租同样要多数派：两个都在 → 可写。
+    (void)service.run_once();
+    CHECK_FALSE(service.writes_blocked());
+    CHECK(service.lease_remaining_ms() == 800);
+
+    // 两个投票者都联系不上：只剩自己一票，窗口内不停写（抖动容忍），到期停。
+    a.renew_error = "test:down";
+    now += std::chrono::milliseconds(100);
+    (void)service.run_once();
+    CHECK_FALSE(service.writes_blocked());
+    now += std::chrono::milliseconds(800);
+    CHECK(service.writes_blocked());
+    CHECK(service.write_block_reason() == "lease-expired");
+}
+
+TEST_CASE("quorum：拿不到多数派承诺就不可写；有人报告更高代次立即停写",
+          "[replica][quorum]") {
+    QuorumShipper a;
+    QuorumShipper b;
+    auto now = std::chrono::steady_clock::time_point{};
+    ReplicaService::Options opt;
+    opt.lease_ms = 1000;
+    opt.now = [&now] { return now; };
+    opt.voters = {&a, &b};
+    opt.quorum_epoch = 3;
+    ReplicaService service(nullptr, opt);
+
+    a.promise_error = "test:down";
+    b.promise_error = "test:down";
+    const auto denied = service.promise_quorum(3);
+    REQUIRE_FALSE(denied.has_value());
+    CHECK(denied.error().code == "replica:quorum-unavailable");
+    CHECK(service.write_block_reason() == "lease-pending");
+    CHECK(service.last_error().find("quorum") != std::string::npos);
+
+    b.promise_error.clear();
+    REQUIRE(service.promise_quorum(3).has_value());
+    now += std::chrono::milliseconds(1001);
+    (void)service.run_once();
+    CHECK_FALSE(service.writes_blocked());
+
+    // 某个投票者已承诺更高代次：这不是"这次没续上"，而是终局，立即停写。
+    a.renew_error = "replica:fenced";
+    b.renew_error.clear();
+    (void)service.run_once();
+    CHECK(service.fenced());
+    CHECK(service.write_block_reason() == "fenced");
+}
