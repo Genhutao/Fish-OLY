@@ -26,6 +26,7 @@
 #include "oly/logdb/store.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +56,9 @@ Result<std::vector<events::EventEnvelope>> decode_batch(std::string_view payload
 // rpc 端点名（payload 见 encode_batch；节点由 Channel 指定）。
 inline constexpr std::string_view kAppendMethod = "replica.append";
 inline constexpr std::string_view kCursorMethod = "replica.cursor";
+// P1-6 租约端点：无流后缀（租约属于代次而不是某条流），payload = u64 epoch，
+// 应答 = 授予窗口毫秒的十进制文本；0 = 对端不授予租约。
+inline constexpr std::string_view kLeaseMethod = "replica.lease";
 
 // ── 发送面 ──────────────────────────────────────────────────────────────────
 // 源读面 = 对段存储的最小耦合面（依赖函数而非类型：换存储引擎时复制零改动）。
@@ -73,6 +77,10 @@ public:
     virtual Result<std::optional<uint64_t>> durable_cursor(std::string_view stream) = 0;
     // 送一批：成功 = 备份已按序接收（页缓存可见，不保证已 fsync）。
     virtual Result<void> append(std::string_view stream, std::string_view payload) = 0;
+    // 租约续期（P1-6）：备份授予本方在多长窗口内仍是唯一合法写者（毫秒）。
+    // 0 = 对端不支持租约——调用方不得据此宣称 fencing，只能退回旧形态。
+    // 默认实现即"不支持"，避免每个 seam 假件都被迫编造时间语义。
+    virtual Result<std::uint64_t> renew_lease() { return std::uint64_t{0}; }
 };
 
 // ── 收包面（备份节点）──────────────────────────────────────────────────────
@@ -81,6 +89,13 @@ struct ReceiverOptions {
     // P1-6 fencing epoch. Higher values win; a lower append/cursor is rejected.
     // 0 = legacy unfenced mode (only valid while no epoch has ever been persisted).
     std::uint64_t epoch = 0;
+    // P1-6 租约窗口（毫秒）。0 = 不授予租约（旧形态：提升不受旧主任意写窗口约束）。
+    // 授予方是备份，因为它唯一知道"某代主还能写多久"；提升必须等这个窗口耗尽，
+    // 否则新主与仍可写的旧主会同时对外服务——副本干净，答案却是两份。
+    std::uint64_t lease_ms = 0;
+    // 墙钟注入（租约截止要跨重启持久化，只能用 system_clock）。
+    // 默认 system_clock::now；测试注入固定时刻以避开真实等待。
+    std::function<std::chrono::system_clock::time_point()> wall_now;
 };
 
 class Receiver {
@@ -103,8 +118,17 @@ public:
 
     // 持久化/提升 epoch。启动期调用：备份被提升为新主时必须先取更高 epoch。
     // 只增不减；0 仅在没有既有 epoch 时被接受。
+    // 若当前仍有一份未过期租约（旧主可能正在写），提升被拒绝（replica:lease-hold）：
+    // 这条检查是"至多一个写者"的唯一强制点，不能靠运维自觉等待。
     Result<void> adopt_epoch(std::uint64_t epoch);
     std::uint64_t epoch();
+
+    // 租约续期（P1-6）：仅当调用方 epoch == 已持久 epoch 时授予 lease_ms 窗口。
+    // 低于 / 高于已持久 epoch 都显式拒绝——提高 epoch 是 adopt_epoch 的独占动作，
+    // 续租不是另一种"悄悄晋升"。返回授予窗口毫秒；未启用租约时返回 0。
+    Result<std::uint64_t> renew_lease(std::uint64_t epoch);
+    // 当前租约截止（unix ms；0 = 无租约）。观测面，也用于决定提升还要等多久。
+    std::int64_t lease_until_unix_ms();
 
     // 备份侧持久游标（发送侧唯一对齐源）。未建流 = 空。
     // 本实例没收过包但盘上已有（重启形态）→ 打开既有段取游标；盘上也没有 →
@@ -142,9 +166,16 @@ private:
     ReceiverOptions opt_;
     Result<void> ensure_epoch_loaded();
     Result<void> persist_epoch(std::uint64_t epoch);
+    // 租约落盘形如 fence.epoch：原子替换 + 真实 sync，重启后仍能拒绝过早提升。
+    Result<void> persist_lease(std::uint64_t epoch, std::int64_t until_unix_ms);
+    std::int64_t wall_ms() const;
     mutable std::mutex fence_mu_;
     std::uint64_t epoch_ = 0;
     bool epoch_loaded_ = false;
+    // 当前有效租约（epoch_lease_ == 0 表示没有）。与 epoch_ 分开存：提升要作废旧租约，
+    // 但"授予过租约"这件事本身必须跨重启可见。
+    std::uint64_t epoch_lease_ = 0;
+    std::int64_t lease_until_unix_ms_ = 0;
     mutable std::mutex map_mu_;
     std::map<std::string, std::shared_ptr<Entry>, std::less<>> entries_;
 };
@@ -167,6 +198,12 @@ public:
         // 备份节点也必须有一条复制线——否则"回执"永远不升级成"持久"。
         Receiver* receiver = nullptr;
         std::string peer;               // 观测用节点名
+        // P1-6 主侧租约门（毫秒）。>0 = 每轮续租并倒计时，过期即停写；
+        // 0 = 不启用（无副本节点的既有形态）。窗口一律以备份授予值为准，
+        // 本值只是"我愿意为一次故障容忍多久"的本地上限。
+        std::uint64_t lease_ms = 0;
+        // 单调时钟注入：租约倒计时必须单调（墙钟回拨会让"过期"变成"还有效"）。
+        std::function<std::chrono::steady_clock::time_point()> now;
     };
 
     // ship 可为空：只承担备份角色的节点没有发送面，但**仍需要这条线**——收包收口
@@ -192,6 +229,23 @@ public:
     // P1-6: a replica rejected our epoch. Once set, the host must stop accepting
     // writes; this is a one-way latch for the process lifetime.
     bool fenced() const noexcept { return fenced_.load(std::memory_order_acquire); }
+
+    // ── 租约门（P1-6）──────────────────────────────────────────────────────
+    // 本节点当前能否接受客户端写。三条独立理由：
+    //   · fenced        —— 备份明确说"你已被更新的代次取代"（终局，锁存）；
+    //   · lease-pending —— 启用租约但还没成功续过一次（重启后必须先取租约）；
+    //   · lease-expired —— 最后一轮续租的窗口已耗尽（分区中旧主的唯一刹车）。
+    // 未启用租约（lease_ms=0 或对端不支持）时只看 fenced，与旧形态逐字一致。
+    bool writes_blocked() const;
+    // 阻塞理由（"fenced" / "lease-pending" / "lease-expired" / 空 = 可写）。
+    std::string_view write_block_reason() const;
+    // 剩余租约毫秒（0 = 无有效租约）。观测面。
+    std::uint64_t lease_remaining_ms() const;
+    bool lease_supported() const noexcept {
+        return lease_supported_.load(std::memory_order_acquire);
+    }
+    // 立即续租一次（装配期用：不能等一个 interval 才有写权）。持 pass 互斥。
+    Result<std::uint64_t> renew_now();
     std::size_t streams() const noexcept;
 
 private:
@@ -208,6 +262,9 @@ private:
     void note_error(std::string text);
     // 单流追平：要游标 → 读数 → 送批。返回送出条数。
     Result<std::size_t> ship_one(Entry& e);
+    // 一轮续租（调用方已持 pass_mu_）。成功即把截止时刻推到 now + 授予窗口。
+    void renew_lease_pass();
+    std::int64_t now_ms() const;
 
     Shipper* ship_ = nullptr;
     Options opt_;
@@ -221,6 +278,9 @@ private:
     mutable std::mutex err_mu_;
     std::string last_error_;
     std::atomic<bool> fenced_{false};
+    // 租约状态必须被 API 线程无锁读，故用 atomic；写只在复制线（单写者）。
+    std::atomic<bool> lease_supported_{false};
+    std::atomic<std::int64_t> lease_until_ms_{0};   // 0 = 尚未持有
 
     std::mutex wait_mu_;
     std::condition_variable cv_;

@@ -201,6 +201,10 @@ struct ServerConfig {
     // P1-6 fencing generation. A promoted backup must use a strictly higher value;
     // the receiver persists the highest accepted epoch and rejects stale appends.
     std::uint64_t replica_epoch = 0;
+    // P1-6 租约窗口（毫秒，0 = 关闭租约门）。两侧取同值：备份按它授予，
+    // 主按它倒计时。它是"活分区旧主还能写多久"的唯一上界——promotion 必须等
+    // 这个窗口耗尽，因此**它同时是接管时延的下界**，不是纯粹的容错参数。
+    std::uint64_t replica_lease_ms = 3000;
     std::size_t replica_batch_rows = 512;                 // 单批记录数
     // 复制传输连接池（装配期定容；每节点连接槽数上限，不随并发增长）。
     std::size_t rpc_connections_per_node = 4;
@@ -372,6 +376,10 @@ public:
     // 发送面是否存在（备份角色没有它：连 shipper 都不建）
     bool replica_ship_enabled() const noexcept { return replica_shipper_ != nullptr; }
     bool replica_fenced() const noexcept;   // P1-6: backup rejected this node's epoch
+    // P1-6 写门：fenced（终局）或租约窗口耗尽（分区中的旧主）。读面不受影响。
+    bool replica_writes_blocked() const noexcept;
+    std::string_view replica_write_block_reason() const noexcept;
+    std::uint64_t replica_lease_remaining_ms() const noexcept;
     bool replica_receive_enabled() const noexcept { return replica_receiver_ != nullptr; }
     uint16_t replica_port() const noexcept { return replica_port_; }
     std::size_t run_replica_once();                  // 一轮（与复制线同一 pass 路径）

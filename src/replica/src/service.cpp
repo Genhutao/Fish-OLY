@@ -1,11 +1,17 @@
 #include "oly/replica/replica.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
 namespace oly::replica {
 
 ReplicaService::ReplicaService(Shipper* ship, Options opt) : ship_(ship), opt_(std::move(opt)) {
+    // 配置了租约窗口就等于承诺：没有一份有效租约在手时不得接受写。
+    // 从构造起就是 pending，而不是"第一次续租失败后才想起来"。
+    if (ship_ != nullptr && opt_.lease_ms > 0) {
+        lease_supported_.store(true, std::memory_order_release);
+    }
     if (opt_.autostart) start();
 }
 
@@ -43,6 +49,10 @@ std::size_t ReplicaService::run_once() {
         const auto r = opt_.receiver->sync_all();
         if (!r) note_error("receiver: " + r.error().code + " (" + r.error().message + ")");
     }
+
+    // ② 主侧租约：每轮先续租。这是"活分区旧主"的唯一刹车——网络断了不会报错，
+    // 只会让截止时刻不再前进；窗口耗尽即停写，不需要任何人来告知。
+    renew_lease_pass();
 
     std::vector<std::shared_ptr<Entry>> list;
     {
@@ -121,6 +131,67 @@ void ReplicaService::refresh_status(const std::vector<std::shared_ptr<Entry>>& p
 void ReplicaService::note_error(std::string text) {
     const std::scoped_lock lk(err_mu_);
     last_error_ = std::move(text);
+}
+
+std::int64_t ReplicaService::now_ms() const {
+    const auto tp = opt_.now ? opt_.now() : std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+}
+
+void ReplicaService::renew_lease_pass() {
+    if (ship_ == nullptr || opt_.lease_ms == 0) return;
+    const auto ttl = ship_->renew_lease();
+    if (!ttl) {
+        // fenced 是终局（备份已见过更新的代次），其余错误只是"这次没续上"：
+        // 截止时刻保持不动，窗口自然耗尽——短暂抖动不该立刻停写。
+        if (ttl.error().code == "replica:fenced") {
+            fenced_.store(true, std::memory_order_release);
+        }
+        note_error("lease: " + ttl.error().code + " (" + ttl.error().message + ")");
+        return;
+    }
+    if (ttl.value() == 0) {
+        // 对端不授予租约：显式降级为"无 fencing 承诺"，装配方必须能看见。
+        lease_supported_.store(false, std::memory_order_release);
+        lease_until_ms_.store(0, std::memory_order_release);
+        note_error("lease: peer does not grant leases");
+        return;
+    }
+    lease_supported_.store(true, std::memory_order_release);
+    const auto window = std::min<std::uint64_t>(ttl.value(), opt_.lease_ms);
+    lease_until_ms_.store(now_ms() + static_cast<std::int64_t>(window),
+                          std::memory_order_release);
+}
+
+std::string_view ReplicaService::write_block_reason() const {
+    if (fenced_.load(std::memory_order_acquire)) return "fenced";
+    if (!lease_supported_.load(std::memory_order_acquire)) return {};
+    const auto until = lease_until_ms_.load(std::memory_order_acquire);
+    if (until == 0) return "lease-pending";
+    if (now_ms() >= until) return "lease-expired";
+    return {};
+}
+
+bool ReplicaService::writes_blocked() const { return !write_block_reason().empty(); }
+
+std::uint64_t ReplicaService::lease_remaining_ms() const {
+    if (!lease_supported_.load(std::memory_order_acquire)) return 0;
+    const auto until = lease_until_ms_.load(std::memory_order_acquire);
+    if (until == 0) return 0;
+    const auto now = now_ms();
+    return until > now ? static_cast<std::uint64_t>(until - now) : 0;
+}
+
+Result<std::uint64_t> ReplicaService::renew_now() {
+    const std::scoped_lock pass(pass_mu_);
+    renew_lease_pass();
+    if (!lease_supported_.load(std::memory_order_acquire)) {
+        return unexpected(err("replica:lease-unsupported", "peer does not grant leases"));
+    }
+    if (lease_until_ms_.load(std::memory_order_acquire) == 0) {
+        return unexpected(err("replica:lease-unavailable", last_error()));
+    }
+    return lease_remaining_ms();
 }
 
 void ReplicaService::start() {

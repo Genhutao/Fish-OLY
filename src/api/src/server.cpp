@@ -128,6 +128,26 @@ public:
         return {};
     }
 
+    // P1-6 租约续期：应答是备份授予的窗口毫秒。它同时是"备份仍然承认我这一代"
+    // 的证明——比 append 更强，因为无流可送时也要能续。
+    Result<std::uint64_t> renew_lease() override {
+        codec::Encoder request;
+        request.u64(epoch_);
+        const auto r = ch_.call(peer_, replica::kLeaseMethod,
+                                std::string(reinterpret_cast<const char*>(request.span().data()),
+                                            request.span().size()));
+        if (!r) return unexpected(r.error());
+        if (r->status == 409) return unexpected(err("replica:fenced", r->payload));
+        if (r->status != 200) return unexpected(err("replica:lease-failed", r->payload));
+        std::uint64_t window = 0;
+        const auto [ptr, ec] =
+            std::from_chars(r->payload.data(), r->payload.data() + r->payload.size(), window);
+        if (ec != std::errc{} || ptr != r->payload.data() + r->payload.size()) {
+            return unexpected(err("replica:bad-lease", r->payload));
+        }
+        return window;
+    }
+
 private:
     rpc::Channel ch_;
     std::string peer_;
@@ -146,6 +166,16 @@ rpc::Handler make_replica_handler(replica::Receiver& recv) {
         if (!d.ok() || d.remaining() != (req.payload.size() > 8 ? req.payload.size() - 8 : 0)) {
             return rpc::Response{static_cast<std::uint32_t>(400),
                                  "replica:frame: missing epoch prefix"};
+        }
+        if (std::string_view{req.method} == replica::kLeaseMethod) {
+            const auto window = recv.renew_lease(epoch);
+            if (!window) {
+                const bool stale = window.error().code == "replica:fenced" ||
+                                   window.error().code == "replica:epoch-not-owned";
+                return rpc::Response{static_cast<std::uint32_t>(stale ? 409 : 500),
+                                     window.error().code + ": " + window.error().message};
+            }
+            return rpc::Response{static_cast<std::uint32_t>(200), std::to_string(window.value())};
         }
         if (split_endpoint(req.method, replica::kCursorMethod, stream)) {
             const auto cur = recv.durable_cursor(stream, epoch);
@@ -1348,12 +1378,14 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
 
     if (seg.empty() || seg[0] != "v1") return err_res(404, "not_found", "unknown path");
 
-    // P1-6: a newer replica epoch has fenced this node. Reads stay available so
-    // operators can inspect state, but every session mutation must stop locally.
-    if (impl.owner->replica_fenced() && seg.size() >= 2 && seg[1] == "sessions" &&
+    // P1-6: a newer replica epoch has fenced this node, or the lease that proves we are
+    // still the only writer has run out (partitioned old primary). Reads stay available
+    // so operators can inspect state, but every session mutation must stop locally.
+    if (impl.owner->replica_writes_blocked() && seg.size() >= 2 && seg[1] == "sessions" &&
         (req.method() == http::verb::post || req.method() == http::verb::put ||
          req.method() == http::verb::delete_)) {
-        return err_res(503, "fenced", "node is fenced by a newer replica epoch");
+        const std::string reason{impl.owner->replica_write_block_reason()};
+        return err_res(503, reason, "node cannot accept writes: " + reason);
     }
 
     // Strict GET messages bypass this router and use a verified reader. All other
@@ -1696,6 +1728,11 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["receive_enabled"] = impl.owner->replica_receive_enabled();
         out["epoch"] = impl.cfg().replica_epoch;
         out["fenced"] = impl.owner->replica_fenced();
+        // 租约读面：remaining=0 且 blocked 非空 = 本节点已停止接受写。
+        // 只报"能否写"不够——运维要知道还要等多久才会自己恢复。
+        out["writes_blocked"] = impl.owner->replica_writes_blocked();
+        out["block_reason"] = std::string{impl.owner->replica_write_block_reason()};
+        out["lease_remaining_ms"] = impl.owner->replica_lease_remaining_ms();
         if (impl.owner->replica_ship_enabled()) {
             out["peer"] = impl.owner->replica_peer();
             out["last_error"] = impl.owner->replica_last_error();
@@ -5185,6 +5222,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                                                    : cfg.replica_root;
         replica::ReceiverOptions recv_opt;
         recv_opt.epoch = cfg.replica_epoch;
+        recv_opt.lease_ms = cfg.replica_lease_ms;
         s->replica_receiver_ = std::make_unique<replica::Receiver>(root, recv_opt);
         if (auto adopted = s->replica_receiver_->adopt_epoch(cfg.replica_epoch); !adopted) {
             return unexpected(adopted.error());
@@ -5207,11 +5245,24 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         ro.interval_ms = cfg.replica_interval_ms;
         ro.receiver = s->replica_receiver_.get();   // 备份角色：每轮先把收到的收口
         ro.peer = cfg.replica_peer_node;
+        ro.lease_ms = cfg.replica_lease_ms;
         s->replica_ = std::make_unique<replica::ReplicaService>(s->replica_shipper_.get(), ro);
-        OLY_LOG_INFO(api, "replica wired peer={} listen={} root={} interval_ms={}",
+        // 装配期先取一次租约：否则前一个 interval 内所有写都会被判 pending。
+        // 连不上备份不算启动失败（备份可能后起），但**对端明确不授予租约**是配置
+        // 错误——那会让"租约门"变成一句空话，必须当场拒绝。
+        if (s->replica_shipper_ != nullptr && cfg.replica_lease_ms > 0) {
+            if (auto leased = s->replica_->renew_now(); !leased) {
+                if (leased.error().code == "replica:lease-unsupported") {
+                    return unexpected(leased.error());
+                }
+                OLY_LOG_WARN(api, "replica lease not acquired at boot: {} ({})",
+                             leased.error().code, leased.error().message);
+            }
+        }
+        OLY_LOG_INFO(api, "replica wired peer={} listen={} root={} interval_ms={} lease_ms={}",
                      cfg.replica_peer_node.empty() ? std::string{"-"} : cfg.replica_peer_node,
                      cfg.replica_listen ? static_cast<unsigned>(cfg.replica_listen_port) : 0u,
-                     root.string(), cfg.replica_interval_ms);
+                     root.string(), cfg.replica_interval_ms, cfg.replica_lease_ms);
     }
 
     // api io 池（E3.3）
@@ -5819,6 +5870,18 @@ std::string Server::replica_last_error() const {
 
 bool Server::replica_fenced() const noexcept {
     return replica_ != nullptr && replica_->fenced();
+}
+
+bool Server::replica_writes_blocked() const noexcept {
+    return replica_ != nullptr && replica_->writes_blocked();
+}
+
+std::string_view Server::replica_write_block_reason() const noexcept {
+    return replica_ == nullptr ? std::string_view{} : replica_->write_block_reason();
+}
+
+std::uint64_t Server::replica_lease_remaining_ms() const noexcept {
+    return replica_ == nullptr ? 0 : replica_->lease_remaining_ms();
 }
 
 std::vector<std::pair<std::string, std::optional<std::uint64_t>>> Server::replica_received()

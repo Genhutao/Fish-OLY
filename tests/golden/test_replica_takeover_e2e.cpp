@@ -124,6 +124,9 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
     bcfg.replica_listen_port = 0;   // 临时端口
     bcfg.replica_root = dir.path / "backup" / "replica";
     bcfg.replica_interval_ms = 0;   // 轮次由测试显式驱动（确定性）
+    // 租约窗口放大：本用例关心复制正确性，不关心"分区多久该停写"；
+    // 手动驱动的复制线不会自动续租，短窗口会让断言随机 503。
+    bcfg.replica_lease_ms = 60000;
 
     auto backup = oly::api::Server::create(bcfg);
     REQUIRE(backup.has_value());
@@ -145,6 +148,7 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
     acfg.replica_peer_host = "127.0.0.1";
     acfg.replica_peer_port = replica_port;
     acfg.replica_interval_ms = 0;
+    acfg.replica_lease_ms = 60000;
 
     const auto bootstrap_primary = [&](oly::api::Server& s) {
         domain::Principal r;
@@ -314,7 +318,7 @@ TEST_CASE("主备复制 e2e：TCP 追平 → 主下线 → 备份目录接管", 
     n.stop();
 }
 
-TEST_CASE("主备复制 e2e：旧 epoch 主在复制线发现后拒绝 session 写",
+TEST_CASE("主备复制 e2e：旧 epoch 主启动即被拒（租约续期暴露更高代次）",
           "[golden][replica][fence]") {
     TempDir dir{"fence-e2e"};
     const auto root = pid_of("01ARZ3NDEKTSV4RRFFQ69G5FAV");
@@ -332,6 +336,7 @@ TEST_CASE("主备复制 e2e：旧 epoch 主在复制线发现后拒绝 session �
     bcfg.replica_root = dir.path / "backup" / "replica";
     bcfg.replica_interval_ms = 0;
     bcfg.replica_epoch = 2;   // backup has already been promoted past the old primary
+    bcfg.replica_lease_ms = 60000;
 
     auto backup = api::Server::create(bcfg);
     REQUIRE(backup.has_value());
@@ -351,6 +356,7 @@ TEST_CASE("主备复制 e2e：旧 epoch 主在复制线发现后拒绝 session �
     acfg.replica_peer_port = replica_port;
     acfg.replica_interval_ms = 0;
     acfg.replica_epoch = 1;
+    acfg.replica_lease_ms = 60000;
 
     {
         auto primary = api::Server::create(acfg);
@@ -378,22 +384,9 @@ TEST_CASE("主备复制 e2e：旧 epoch 主在复制线发现后拒绝 session �
         const auto port = p.start();
         REQUIRE(port.has_value());
 
-        const auto first = http_call(*port, http::verb::post,
-                                     "/v1/sessions/" + sid.str() + "/messages",
-                                     R"({"text":"before-fence"})",
-                                     {{"Authorization", "Bearer tok-root"}});
-        REQUIRE(first.result_int() == 202);
-        REQUIRE(poll_until([&] {
-            const auto r = http_call(*port, http::verb::get,
-                                     "/v1/sessions/" + sid.str() + "/messages", {},
-                                     {{"Authorization", "Bearer tok-root"}});
-            return r.result_int() == 200 &&
-                   r.body().find("before-fence") != std::string::npos;
-        }));
-
-        // The next replication pass asks for the backup cursor with epoch 1 and
-        // must latch this node as fenced.
-        (void)p.run_replica_once();
+        // 启动期先续一次租约：备份已是 epoch 2，旧代次当场被拒。这比"等下一轮
+        // 复制时才发现"更早，也把验收点变成了启动契约——旧主重启后不该先写一条
+        // 再被拦下，它根本不该进入可写状态。
         REQUIRE(poll_until([&] { return p.replica_fenced(); }));
 
         const auto blocked = http_call(*port, http::verb::post,
@@ -408,7 +401,6 @@ TEST_CASE("主备复制 e2e：旧 epoch 主在复制线发现后拒绝 session �
                                        "/v1/sessions/" + sid.str() + "/messages", {},
                                        {{"Authorization", "Bearer tok-root"}});
         CHECK(history.result_int() == 200);
-        CHECK(history.body().find("before-fence") != std::string::npos);
         p.stop();
     }
     (*backup)->stop();

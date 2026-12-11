@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include <chrono>
+
 using namespace oly;
 using namespace oly::replica;
 using namespace oly::events;
@@ -441,4 +443,183 @@ TEST_CASE("复制线收到 fenced 后锁存，供 API 停止本地写",
     (void)service.run_once();
     CHECK(service.fenced());
     CHECK(service.last_error().find("fenced") != std::string::npos);
+}
+
+// ── P1-6 租约（写权栅栏的"活分区"那一半）──────────────────────────────────
+// 旧 epoch 栅栏只挡"已知自己被取代"的主；分区中的旧主既收不到 409，也没有任何
+// 观测面能告诉它该停。租约是唯一不依赖对端发话的刹车：它自己会过期。
+
+namespace {
+
+// 授予方可控的备份面：窗口与故障都可注入，好让"续租失败但未到期"与
+// "窗口耗尽"两条路径分别可证伪。
+class LeaseShipper final : public Shipper {
+public:
+    Result<std::optional<uint64_t>> durable_cursor(std::string_view) override {
+        return std::optional<uint64_t>{};
+    }
+    Result<void> append(std::string_view, std::string_view) override { return {}; }
+    Result<std::uint64_t> renew_lease() override {
+        if (!lease_failure_code.empty()) {
+            return unexpected(err(lease_failure_code, "injected lease failure"));
+        }
+        return lease_window;
+    }
+    std::uint64_t lease_window = 0;
+    std::string lease_failure_code;   // 空 = 续租成功；否则作为错误码注入
+};
+
+}   // namespace
+
+TEST_CASE("租约授予：只给已持有该代次的主；续租不能悄悄提升代次", "[replica][lease]") {
+    const TempDir temp("lease-grant");
+    auto wall = std::chrono::system_clock::time_point{std::chrono::seconds(1'700'000'000)};
+    ReceiverOptions opt;
+    opt.epoch = 1;
+    opt.lease_ms = 1000;
+    opt.wall_now = [&wall] { return wall; };
+    Receiver recv(temp.path, opt);
+    REQUIRE(recv.adopt_epoch(1).has_value());
+
+    // 旧代次：明确 fenced（不是"没有租约可给"这种含糊结果）。
+    const auto stale = recv.renew_lease(0);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error().code == "replica:fenced");
+
+    // 未持有的更高代次：续租不是晋升通道——提高 epoch 只能经 adopt_epoch。
+    const auto future = recv.renew_lease(2);
+    REQUIRE_FALSE(future.has_value());
+    CHECK(future.error().code == "replica:epoch-not-owned");
+    CHECK(recv.epoch() == 1);
+
+    const auto granted = recv.renew_lease(1);
+    REQUIRE(granted.has_value());
+    CHECK(granted.value() == 1000);
+    CHECK(recv.lease_until_unix_ms() ==
+          std::chrono::duration_cast<std::chrono::milliseconds>(wall.time_since_epoch()).count() +
+              1000);
+
+    // 未启用租约（lease_ms=0）时返回 0：调用方据此不得宣称 fencing。
+    ReceiverOptions plain;
+    plain.epoch = 1;
+    Receiver bare(temp.path, plain);
+    const auto none = bare.renew_lease(1);
+    REQUIRE(none.has_value());
+    CHECK(none.value() == 0);
+}
+
+TEST_CASE("提升必须等旧租约过期：提升即接管是脑裂的充分条件", "[replica][lease]") {
+    const TempDir temp("lease-hold");
+    auto wall = std::chrono::system_clock::time_point{std::chrono::seconds(1'700'000'000)};
+    ReceiverOptions opt;
+    opt.epoch = 1;
+    opt.lease_ms = 1000;
+    opt.wall_now = [&wall] { return wall; };
+    Receiver recv(temp.path, opt);
+    REQUIRE(recv.adopt_epoch(1).has_value());
+    REQUIRE(recv.renew_lease(1).has_value());
+
+    // 旧主可能仍在写：此刻提升被拒，并报出还要等多久。
+    const auto early = recv.adopt_epoch(2);
+    REQUIRE_FALSE(early.has_value());
+    CHECK(early.error().code == "replica:lease-hold");
+    CHECK(recv.epoch() == 1);
+
+    // 窗口一过，提升放行；旧租约同时作废（新代次不继承上一代的写窗口）。
+    wall += std::chrono::milliseconds(1001);
+    REQUIRE(recv.adopt_epoch(2).has_value());
+    CHECK(recv.epoch() == 2);
+    CHECK(recv.lease_until_unix_ms() == 0);
+    const auto old = recv.renew_lease(1);
+    REQUIRE_FALSE(old.has_value());
+    CHECK(old.error().code == "replica:fenced");
+}
+
+TEST_CASE("租约跨重启仍生效：重启不重置旧主的可写窗口", "[replica][lease]") {
+    const TempDir temp("lease-restart");
+    auto wall = std::chrono::system_clock::time_point{std::chrono::seconds(1'700'000'000)};
+    {
+        ReceiverOptions opt;
+        opt.epoch = 1;
+        opt.lease_ms = 1000;
+        opt.wall_now = [&wall] { return wall; };
+        Receiver recv(temp.path, opt);
+        REQUIRE(recv.adopt_epoch(1).has_value());
+        REQUIRE(recv.renew_lease(1).has_value());
+    }
+    // 备份刚重启（还没来得及续租）：盘上的租约仍必须挡住过早提升，
+    // 否则"重启一次"就成了绕过栅栏的捷径。
+    ReceiverOptions opt;
+    opt.lease_ms = 1000;
+    opt.wall_now = [&wall] { return wall; };
+    Receiver reopened(temp.path, opt);
+    REQUIRE(reopened.adopt_epoch(0).has_value());
+    CHECK(reopened.epoch() == 1);
+    const auto blocked = reopened.adopt_epoch(2);
+    REQUIRE_FALSE(blocked.has_value());
+    CHECK(blocked.error().code == "replica:lease-hold");
+
+    wall += std::chrono::milliseconds(1001);
+    REQUIRE(reopened.adopt_epoch(2).has_value());
+    CHECK(reopened.epoch() == 2);
+}
+
+TEST_CASE("主侧租约门：未续租/已过期停写，短暂抖动不停写，fenced 终局",
+          "[replica][lease]") {
+    LeaseShipper ship;
+    auto now = std::chrono::steady_clock::time_point{};
+    ReplicaService::Options opt;
+    opt.lease_ms = 1000;
+    opt.now = [&now] { return now; };
+    ReplicaService service(&ship, opt);
+
+    // 配置了窗口就是承诺：还没拿到租约之前一律 pending。
+    CHECK(service.writes_blocked());
+    CHECK(service.write_block_reason() == "lease-pending");
+    CHECK(service.lease_remaining_ms() == 0);
+
+    ship.lease_window = 800;
+    (void)service.run_once();
+    CHECK_FALSE(service.writes_blocked());
+    CHECK(service.write_block_reason().empty());
+    CHECK(service.lease_remaining_ms() == 800);
+    CHECK(service.lease_supported());
+
+    // 一次续租失败不该立刻停写：窗口是"容忍一次故障"的预算。
+    ship.lease_failure_code = "replica:transport";
+    now += std::chrono::milliseconds(100);
+    (void)service.run_once();
+    CHECK_FALSE(service.writes_blocked());
+    CHECK(service.lease_remaining_ms() == 700);
+    CHECK(service.last_error().find("lease") != std::string::npos);
+
+    // 窗口耗尽：这就是活分区旧主的刹车，不需要任何人来告知。
+    now += std::chrono::milliseconds(701);
+    CHECK(service.writes_blocked());
+    CHECK(service.write_block_reason() == "lease-expired");
+    CHECK(service.lease_remaining_ms() == 0);
+
+    // 恢复联系即自动回到可写（不需要重启）。
+    ship.lease_failure_code.clear();
+    (void)service.run_once();
+    CHECK_FALSE(service.writes_blocked());
+    CHECK(service.lease_remaining_ms() == 800);
+
+    // fenced 是终局：即使租约还新鲜也必须停写。
+    ship.lease_failure_code = "replica:fenced";
+    (void)service.run_once();
+    CHECK(service.fenced());
+    CHECK(service.writes_blocked());
+    CHECK(service.write_block_reason() == "fenced");
+}
+
+TEST_CASE("未配置租约窗口的节点保持旧形态：不因租约停写", "[replica][lease]") {
+    LeaseShipper ship;
+    ship.lease_window = 800;
+    ReplicaService service(&ship);   // lease_ms 默认 0
+    CHECK_FALSE(service.writes_blocked());
+    (void)service.run_once();
+    CHECK_FALSE(service.lease_supported());
+    CHECK_FALSE(service.writes_blocked());
+    CHECK(service.lease_remaining_ms() == 0);
 }

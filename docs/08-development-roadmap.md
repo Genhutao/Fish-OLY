@@ -54,12 +54,12 @@
 | P1-2 | `presence` 小表 + 成员块 COW | P1 | **完成（含成员块共享）** | presence 100k 峰值 211→164 MB、setup 860→700 ms；`MemberBlock`（shared_ptr<const vector<Member>>）让未变会话跨快照共享同一不可变块、变更会话 COW 分离，去每次发布的 O(会话×成员) 深拷贝（约 6MB/100k）。生产唯一发布调用点 = `identity::Shard::publish()` 单写者，缓存无 data race；`[domain][identity]`/`[d0]` 覆盖共享地址、COW 分离、旧快照不回写、权限裁决一致 |
 | P1-3 | `msg_tail_` 定容/LRU | P1 | **完成** | 单会话 512 条 + 跨会话 4096 LRU；淘汰即重建，读/撤回语义不变 |
 | P1-4 | `committed_receipts_` 保留/驱逐 | P1 | **准入上限与每会话上限完成；驱逐待决策** | 全局 `max_receipt_entries`（4M）与每会话 `max_receipts_per_session`（≤4096）显式 429，不驱逐旧键；保留窗口/落盘索引需明确幂等边界 |
-| P1-5 | 审计发现的测试缺口 | P1 | **回执/批量/回放缺口完成；慢拍守卫暂回退** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息（复制按 seq 幂等，排除重复/游标错配）。慢拍确定性守卫（假时钟手动 advance + 并发/异常计数）本批尝试两版（channel 唤醒 / steady_timer+cancel）均导致该用例 timeout 挂起、全量无法收敛，**已回退保留原实现**，待下批用更简单的确定性时钟重做（尝试版存 build/agent-c-archive/*.p1-5-final-attempt） |
+| P1-5 | 审计发现的测试缺口 | P1 | **回执/批量/回放缺口完成；慢拍守卫已按同步化重做** | 回执回收→激活→重启、旧键重放/异载荷 409；批量 genesis chunk 注入失败后重试不重复写 session.created。takeover flaky 已定位：读面可能含最后一次同步后的本地追加，改为逐条核对三条已镜像用户消息（复制按 seq 幂等，排除重复/游标错配）。慢拍守卫改为**纯同步单拍函数**（`exec::beat_once` + `BeatStats`），协程只负责等待与调用；`[exec][beat]` 4 例 30 断言直接同步驱动，不再引入 io_context::poll/假时钟（上一批两版均死等，已回退并归档） |
 | P2-1 | 身份事件流压缩 | P2 | 06 §5.6 | 检查点后保留边界协议；重放结果不变 |
 | P2-2 | 旧实现/死路径清理 | P2 | **审计完成；本批清理不可信回包边界** | billing 死赋值、process/clock/contract 旧注释已清。BYOM 回包 text+error 合计限额（堵住 error 无界攻击面）；BYOM 成功按服务器预留结算、自报 token 仅作统计（堵住自报 0 退预留的配额绕过）；tier 冷段由归档线驱动且失败显式上报（默认源无冷段为空操作）。BYOM/remote、sandbox 外部后端维持零生产接线（不造空后端）；PromptBoard 轮级/open_sessions_batch 仍为域外缺口 |
 | P2-3 | M 系列文档遗留收口 | P2 | **审计完成，主要项收口** | 文档状态与源码一致；docs/03 追加校正；归档 docs 保留历史 |
 | P2-4 | 段模式句柄/stdio 长期方案 | P2 | 与 P0-4 合并 | 共享段或 ledger 方案；不做半迁移 |
-| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 旧主写门 + handoff 代次已实施；quorum/租约未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次。`[replica][fence]`/`[handoff]` 覆盖。quorum/租约、源侧持久 migrate.out、身份/ACL 复制仍缺（§9） |
+| P1-6 | 跨节点写权栅栏 + 接管验收 | P1 | **备份侧 epoch + 主侧租约 + 旧主写门 + handoff 代次已实施；quorum 未实施** | 复制 RPC 携 epoch、Receiver 持久最高 epoch、低 epoch 409 且不落盘；复制线锁存 fenced 后 session 写 503；handoff v2 载荷携源代次、目标拒绝低代次；**租约**：备份持久 `fence.lease`、只有当前代次能续窗、旧窗未过期时提升被 `lease-hold` 拒绝、主侧单调倒计时到点停写（`503 lease-expired`，抖动不停写）。`[replica][lease]` 5 例 + `[replica][fence]`/`[handoff]`/`[golden][replica]` 覆盖。quorum/租约多数派、源侧持久 migrate.out、身份/ACL 复制仍缺（§9.1） |
 | P1-7 | 默认段模式身份/幂等持久化缺口 | P1 | **完成（身份 + legacy 幂等）** | 段/分组模式 principal/persona/会话/成员与已受理 Idempotency-Key 经 Identity 段重放；`[identity-persist]` 覆盖角色/会话/旧键重放。持久消息回执仍仅共享日志；检查点需补会话 ACL 后才启用 |
 | P1-8 | 模式能力矩阵与共享日志 parity | P1 | **共享模式 route guard 完成；严格读面 lineage 待做** | fork/discard/lineage/migrate/handoff/director 非白名单已 412；tier/replica status/sync 已补 412；e2e `[route-guard]` 覆盖 |
 | P2-5 | 文档/注释旧状态校正 | P2 | **主要项完成** | docs/06 旧述、5 处源码注释已校正；docs/03 追加状态校正；归档 docs 保留历史 |
@@ -302,21 +302,29 @@ pause/resume），但保留段模式的非回执消息读面与在线建流。�
 被拒”的证明。因此当前**不能**宣称“至多一个写者”，只能承诺备份落后一个
 `replica_interval_ms`。
 
-**实施状态（2026-12-11）**：已完成备份侧栅栏 + 旧主本地写门 + handoff 代次
-传递——`RpcShipperImpl` 在 append/cursor 前写 u64 epoch；`Receiver` 用
-`<replica_root>/fence.epoch` 原子持久化最高 epoch（Windows `MoveFileEx`
-替换 + 目录项持久化），低于它的调用返回 `replica:fenced` 且**在解码/建流之前**
-失败（旧主不落任何字节），重开仍拒；`ReplicaService` 收到 fenced 后单向锁存，
-API 对所有 `/v1/sessions/*` 写请求返回 `503 fenced`（读仍可用），
-`GET /v1/replica/status` 暴露 epoch/fenced。handoff v2 载荷尾部携带源
-`replica_epoch`（SHA-256 后缀校验，v1 兼容为 0），目标 import 用
-`check_epoch` 拒绝低代次载荷。`ServerConfig::replica_epoch` /
-`OLY_REPLICA_EPOCH` 用于晋升。
-仍缺：quorum/租约（活分区旧主在下次复制前仍可本地写）、handoff 源侧持久
-`migrate.out` 封口（当前只把 epoch 放进载荷，目标校验代次，源重启仍可写）、
-Receiver 只复制 session 流（registry/identity/ACL/幂等不在副本内）。因此仍
-不能承诺“至多一个写者”；当前保证“备份拒绝旧 epoch + 旧主复制线发现后停止
-session 写 + handoff 目标拒绝低代次载荷”。
+**实施状态（2026-12-12）**：已完成**备份侧栅栏 + 主侧租约 + 旧主本地写门 + handoff 代次传递**。
+
+- 复制 RPC 在 append/cursor 前带 u64 epoch；`Receiver` 用 `<replica_root>/fence.epoch` 原子持久化最高 epoch（Windows `MoveFileEx` 替换 + 目录项持久化），低于它的调用返回 `replica:fenced` 且**在解码/建流之前**失败（旧主不落任何字节），重开仍拒。
+- **租约（本批新增，§9.1）**：备份是唯一授予方，持久化 `fence.lease`（代次 + 截止时刻）；
+  只有持有当前代次的主能续到窗口，每次续租都原子落盘。提升（`adopt_epoch`）时若旧租约
+  仍未过期，直接返回 `replica:lease-hold`——不让"提升即接管"把两个节点同时变成写者。
+- 主侧每轮按备份授予的窗口做**单调时钟倒计时**（注入时钟便于测试），窗口耗尽即
+  `writes_blocked()`，API 对 `/v1/sessions/*` 写返回 `503 lease-expired`，读仍可用；
+  短暂抖动（一次续租失败但未到期）不停写。`replica:fenced` 仍是终局锁存。
+- `GET /v1/replica/status` 增加 `writes_blocked` / `block_reason` / `lease_remaining_ms`；
+  `OLY_REPLICA_LEASE_MS`（默认 3000，0 = 关闭租约门）。
+
+**当前保证**（可证伪的部分）：备份拒绝旧 epoch；旧主在复制线发现后被拒；旧主在租约窗口
+耗尽后**本地**停写；提升必须等旧租约过期（重启不重置窗口）；handoff 目标拒绝低代次载荷。
+**仍不承诺**：quorum/租约多数派、自动 failover、亚秒接管、脑裂零丢失；源侧持久 `migrate.out`
+封口未做（源重启仍可写，只能靠租约窗口兜）；Receiver 只复制 session 流（registry/identity/
+ACL/幂等不在副本内）。因此仍不能宣称"至多一个写者"，只能宣称"**任意时刻最多只有一个节点
+持有未过期租约**，旧主最长可写一个 lease 窗口"。
+
+**残余窗口的量化边界**：两节点部署下，脑裂可写窗口 = `lease_ms`（默认 3 s）+ 墙钟漂移。
+提升节点在 `adopt_epoch` 被 `lease-hold` 拒绝时必须等剩余毫秒后重试；这条把"接管"
+从"改个数字立刻生效"变成"有下界的状态转换"，接管时延因此 ≥ lease 窗口。真正亚秒接管
+需要 quorum 租约（多数派时间戳），不在本切片。
 
 1. 复制 append/cursor RPC 携带 `epoch`；备份持久记录已确认的最高 epoch，
    低 epoch 的 append 一律拒绝。主侧把 epoch 写入自身持久元数据，写前校验。
@@ -327,6 +335,34 @@ session 写 + handoff 目标拒绝低代次载荷”。
 
 **不承诺**：自动 failover、亚秒接管、脑裂下零丢失、跨地域强一致。上述边界
 必须在 API/运维读面写明，不能用“主备”一词暗示强一致。
+
+### 9.1 两节点租约（已实施，2026-12-12）
+
+**为什么不是 quorum**：三节点 quorum 需要多数派时间戳与投票持久化，收益是亚秒接管；
+在两节点部署里多数派恒为 2，等于"备份在就在"。所以先做**授时租约**：把"谁还能写"
+从"对端是否发话"变成"我手里的窗口是否还没过期"。它不需要新进程、新线程，也不改磁盘格式。
+
+**判据**：任意时刻至多一个节点持有未过期租约 ⇒ 至多一个节点接受写。成立条件是
+`lease_ms > 2 × interval_ms + RPC 往返` 且两侧时钟单调。默认 3000 / 1000 满足。
+它不解决墙钟回拨（`fence.lease` 存 unix ms，回拨只会让提升多等一个窗口，安全方向）。
+
+| 状态 | 触发 | 结果 |
+|---|---|---|
+| 授予 | `renew_lease(epoch)` 且 epoch == 已持久代次 | 落盘 `{epoch, now+lease_ms}`，返回窗口 |
+| 拒绝（旧代次） | epoch < 已持久代次 | `replica:fenced`，主侧终局锁存 |
+| 拒绝（未持有） | epoch > 已持久代次 | `replica:epoch-not-owned`（提代只能经 `adopt_epoch`） |
+| 拒绝提升 | `adopt_epoch(new)` 时旧租约未过期 | `replica:lease-hold` + 剩余毫秒，**不落盘** |
+| 本地停写 | 窗口耗尽 / 从未取得 | `503 lease-pending` / `503 lease-expired` |
+| 自动恢复 | 下一轮续租成功 | 无需重启即回到可写 |
+
+**测试**（`[replica][lease]`，5 例 51 断言）：授予/拒绝三态、未过期提升被拒后过期放行、
+租约跨重启仍挡提升、主侧 pending→可写→抖动不停写→过期停写→恢复、未配置窗口保持旧形态。
+e2e `[golden][replica][fence]` 改为"旧 epoch 主**启动即**被拒"（装配期先续一次租约，
+比等下一轮复制更早；旧主不该先进可写状态再被拦）。
+
+**未做的两件事**：① 源侧持久 `migrate.out` 封口——源重启仍可写，只能靠租约窗口兜；
+② 提升后的 API 侧"等旧租约过期"门——当前靠 `adopt_epoch` 的 `lease-hold` 拒绝启动，
+运维必须重试；若改成一键提升，需要把剩余毫秒暴露给控制面。
 
 ## 10 · P1-7 方案 B：节点级 Identity segment（定稿 2026-12-10）
 

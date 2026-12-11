@@ -421,6 +421,16 @@ int main(const int argc, char** argv) {
             return 1;
         }
     }
+    // 租约窗口：0 = 关闭租约门（退回只靠备份拒绝旧 epoch 的旧形态）。
+    if (const char* lease_env = std::getenv("OLY_REPLICA_LEASE_MS");
+        lease_env != nullptr && *lease_env != '\0') {
+        try {
+            cfg.replica_lease_ms = std::stoull(lease_env);
+        } catch (...) {
+            std::fprintf(stderr, "bad OLY_REPLICA_LEASE_MS: %s\n", lease_env);
+            return 1;
+        }
+    }
     if (const char* rroot = std::getenv("OLY_REPLICA_DIR");
         rroot != nullptr && *rroot != '\0') {
         cfg.replica_root = rroot;

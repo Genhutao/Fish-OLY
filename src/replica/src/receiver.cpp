@@ -15,6 +15,15 @@ namespace oly::replica {
 namespace {
 
 constexpr std::string_view kEpochFileName = "fence.epoch";
+constexpr std::string_view kLeaseFileName = "fence.lease";
+
+// 租约落盘记录：授予的是哪一代、有效期到哪个墙钟时刻。
+// 只存这两个数：多余字段会变成"第二份真相"，而它只需要回答一个问题——
+// "现在提升会不会与仍可写的旧主重叠"。
+struct LeaseRecord {
+    std::uint64_t epoch = 0;
+    std::int64_t until_unix_ms = 0;
+};
 
 Result<std::optional<std::uint64_t>> read_epoch_file(const std::filesystem::path& path) {
     std::error_code ec;
@@ -33,16 +42,19 @@ Result<std::optional<std::uint64_t>> read_epoch_file(const std::filesystem::path
     return value;
 }
 
-Result<void> write_epoch_file(const std::filesystem::path& path, const std::uint64_t value) {
+// 原子替换 + 真实 sync。epoch 与租约共用这一条路径：两者都是"重启后必须
+// 仍然生效的拒绝依据"，弱任何一步都会让拒绝退化成进程内记忆。
+Result<void> write_atomic(const std::filesystem::path& path, const void* data,
+                          const std::size_t size) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) return unexpected(err("replica:fence-io", "cannot create epoch directory"));
+    if (ec) return unexpected(err("replica:fence-io", "cannot create fence directory"));
     const auto temp = std::filesystem::path(path.string() + ".tmp");
     std::FILE* f = std::fopen(temp.string().c_str(), "wb");
-    if (f == nullptr) return unexpected(err("replica:fence-io", "cannot create epoch temp"));
-    if (std::fwrite(&value, 1, sizeof(value), f) != sizeof(value) || std::fflush(f) != 0) {
+    if (f == nullptr) return unexpected(err("replica:fence-io", "cannot create fence temp"));
+    if (std::fwrite(data, 1, size, f) != size || std::fflush(f) != 0) {
         std::fclose(f);
-        return unexpected(err("replica:fence-io", "cannot write epoch"));
+        return unexpected(err("replica:fence-io", "cannot write fence record"));
     }
 #ifdef _WIN32
     const bool synced = ::_commit(::_fileno(f)) == 0;
@@ -50,20 +62,20 @@ Result<void> write_epoch_file(const std::filesystem::path& path, const std::uint
     const bool synced = ::fsync(::fileno(f)) == 0;
 #endif
     std::fclose(f);
-    if (!synced) return unexpected(err("replica:fence-io", "cannot sync epoch"));
+    if (!synced) return unexpected(err("replica:fence-io", "cannot sync fence record"));
 #ifdef _WIN32
     // std::filesystem::rename does not replace an existing destination on Windows;
     // MoveFileEx with WRITE_THROUGH is the atomic replacement primitive.
     if (!::MoveFileExW(temp.c_str(), path.c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::filesystem::remove(temp, ec);
-        return unexpected(err("replica:fence-io", "cannot install epoch file"));
+        return unexpected(err("replica:fence-io", "cannot install fence record"));
     }
 #else
     std::filesystem::rename(temp, path, ec);
     if (ec) {
         std::filesystem::remove(temp, ec);
-        return unexpected(err("replica:fence-io", "cannot install epoch file"));
+        return unexpected(err("replica:fence-io", "cannot install fence record"));
     }
     // Persist the directory entry so the replacement survives a crash.
     const int dir_fd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
@@ -75,10 +87,39 @@ Result<void> write_epoch_file(const std::filesystem::path& path, const std::uint
     return {};
 }
 
+Result<std::optional<LeaseRecord>> read_lease_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        if (ec) return unexpected(err("replica:fence-io", "cannot stat lease file"));
+        return std::optional<LeaseRecord>{};
+    }
+    std::FILE* f = std::fopen(path.string().c_str(), "rb");
+    if (f == nullptr) return unexpected(err("replica:fence-io", "cannot open lease file"));
+    LeaseRecord rec;
+    const auto got = std::fread(&rec, 1, sizeof(rec), f);
+    std::fclose(f);
+    if (got != sizeof(rec)) {
+        return unexpected(err("replica:fence-corrupt", "lease file is truncated"));
+    }
+    // epoch 0 是合法的 legacy 形态：没有代次可比时，租约仍能回答"备份是否还在"。
+    return rec;
+}
+
 }   // namespace
 
 Receiver::Receiver(std::filesystem::path root, ReceiverOptions opt)
     : root_(std::move(root)), opt_(opt) {}
+
+std::int64_t Receiver::wall_ms() const {
+    if (opt_.wall_now) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   opt_.wall_now().time_since_epoch())
+            .count();
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 Result<void> Receiver::ensure_epoch_loaded() {
     if (epoch_loaded_) return {};
@@ -86,12 +127,22 @@ Result<void> Receiver::ensure_epoch_loaded() {
     auto stored = read_epoch_file(path);
     if (!stored) return unexpected(stored.error());
     if (stored.value().has_value()) epoch_ = *stored.value();
+    // 租约与 epoch 同批加载：拒绝过早提升的依据必须在服务前就位，
+    // 而不是"第一次提升时才去读盘"——那时已经晚了。
+    auto lease = read_lease_file(root_ / kLeaseFileName);
+    if (!lease) return unexpected(lease.error());
+    if (lease.value().has_value()) {
+        epoch_lease_ = lease.value()->epoch;
+        lease_until_unix_ms_ = lease.value()->until_unix_ms;
+    }
     // A configured epoch is an explicit promotion: persist it before serving.
     if (opt_.epoch > epoch_) {
-        if (auto written = write_epoch_file(path, opt_.epoch); !written) {
+        if (auto written = write_atomic(path, &opt_.epoch, sizeof(opt_.epoch)); !written) {
             return unexpected(written.error());
         }
         epoch_ = opt_.epoch;
+        // 显式提升同样作废旧租约：新代次不该继承上一代的写窗口。
+        if (auto cleared = persist_lease(0, 0); !cleared) return unexpected(cleared.error());
     }
     epoch_loaded_ = true;
     return {};
@@ -108,16 +159,68 @@ Result<void> Receiver::adopt_epoch(const std::uint64_t epoch) {
                                   " is below persisted epoch " + std::to_string(epoch_)));
     }
     if (epoch == epoch_) return {};
+    // P1-6 强制点：旧主可能仍在其租约内写本地。此刻提升 = 让两个节点同时对外
+    // 服务，而副本本身完全干净——这种故障在观测面上看不出来。宁可让运维等一个
+    // 窗口，也不允许"提升即接管"的默认假设。
+    if (epoch_lease_ != 0) {
+        const auto until = lease_until_unix_ms_;
+        const auto now = wall_ms();
+        if (until > now) {
+            return unexpected(err("replica:lease-hold",
+                                  "epoch " + std::to_string(epoch_lease_) + " may still write for " +
+                                      std::to_string(until - now) + " ms"));
+        }
+    }
     if (auto written = persist_epoch(epoch); !written) return unexpected(written.error());
     return {};
 }
 
 Result<void> Receiver::persist_epoch(const std::uint64_t epoch) {
-    if (auto written = write_epoch_file(root_ / kEpochFileName, epoch); !written) {
+    if (auto written = write_atomic(root_ / kEpochFileName, &epoch, sizeof(epoch)); !written) {
         return unexpected(written.error());
     }
     epoch_ = epoch;
+    // 提升完成即作废旧租约：下一份租约只能由新代次自己续得。
+    if (auto cleared = persist_lease(0, 0); !cleared) return unexpected(cleared.error());
     return {};
+}
+
+Result<void> Receiver::persist_lease(const std::uint64_t epoch, const std::int64_t until_unix_ms) {
+    const LeaseRecord rec{epoch, until_unix_ms};
+    if (auto written = write_atomic(root_ / kLeaseFileName, &rec, sizeof(rec)); !written) {
+        return unexpected(written.error());
+    }
+    epoch_lease_ = epoch;
+    lease_until_unix_ms_ = until_unix_ms;
+    return {};
+}
+
+Result<std::uint64_t> Receiver::renew_lease(const std::uint64_t epoch) {
+    const std::scoped_lock lk(fence_mu_);
+    if (auto ready = ensure_epoch_loaded(); !ready) return unexpected(ready.error());
+    // 未启用租约：显式 0，调用方据此不得宣称 fencing（而不是假装成功）。
+    if (opt_.lease_ms == 0) return std::uint64_t{0};
+    if (epoch < epoch_) {
+        return unexpected(err("replica:fenced",
+                              "epoch " + std::to_string(epoch) +
+                                  " is below persisted epoch " + std::to_string(epoch_)));
+    }
+    if (epoch > epoch_) {
+        return unexpected(err("replica:epoch-not-owned",
+                              "epoch " + std::to_string(epoch) +
+                                  " has not been adopted by this node"));
+    }
+    const auto until = wall_ms() + static_cast<std::int64_t>(opt_.lease_ms);
+    if (auto written = persist_lease(epoch, until); !written) {
+        return unexpected(written.error());
+    }
+    return opt_.lease_ms;
+}
+
+std::int64_t Receiver::lease_until_unix_ms() {
+    const std::scoped_lock lk(fence_mu_);
+    (void)ensure_epoch_loaded();
+    return lease_until_unix_ms_;
 }
 
 std::uint64_t Receiver::epoch() {
