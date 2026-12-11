@@ -45,6 +45,8 @@
 | 非 receipt 慢 writer 的端到端预算 | `src/session/src/session_runtime.cpp:1059`、`:1805`、`:1837`、`:1863`；`src/session/include/oly/session/session_runtime.hpp:586` | in-flight 时停止 drain 的门只用于 receipt；非 receipt 可继续消费并追加 `pending_facts_`，writer 满时又保留本批。邮箱／writer 单队列定容不等于待写事实总条数、字节、最久等待均受端到端 credit 约束；持续慢写下的总预算仍不足，未用压力复现量化增长。 |
 | runtime 回收与自治 | `src/session/src/shard.cpp:765`、`:711`；`src/session/src/session_runtime.cpp:359` | 空闲候选经 quiesce 后销毁 runtime 并摘除时间轮槽；未驻留时不会自行继续自治拍，待后续激活才重装。常驻预算控制了资源，也改变后台自治的持续性；“日志仍可读”不能推出“自治持续运行”。 |
 
+**后续校正（同日提交，不改变上表取证口径）**：完整强类型身份（含快照 v5）已替换前缀/64 位授权判据；非 receipt 路径已统一单在途批、满车道保留原批与 fail-stop；配置 PATCH 改为全量校验后单一 revision 发布；启动失败可回滚重试；Windows 不再用 `SO_REUSEADDR` 抢占已占用端口。上表仍成立的项目：回执 claim 终生上限与 TTL 恢复重置、身份 hook 入队≠持久、快照仍全史物化、group journal 绑定执行 loop、runtime 回收停止自治。
+
 ## 02 · 活跃与休眠是两类成本
 
 仅换出现有完整 runtime，不会降低单活跃会话的成本，还可能带来恢复长尾。仅瘦身也不消除空闲会话的调度和句柄成本。目标是让休眠会话退出活跃路径，并把激活限制在可复核的检查点、索引和尾批预算内。不要求工程上先优化其中一项才能讨论另一项。
