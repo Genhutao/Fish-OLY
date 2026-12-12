@@ -8,6 +8,7 @@
 #if defined(OLY_HAS_CELL_SVC)
 #include <oly/api/cell_gateway.hpp>
 #include <oly/app/cell_service_gateway.hpp>
+#include <oly/app/cell_pricing.hpp>
 #include <oly/cell_svc/cell_service.hpp>
 #endif
 #include <oly/core/id.hpp>
@@ -78,7 +79,7 @@ const char* configured_cell_dsn() {
              "OLY_CELL_CONNECT_TIMEOUT_S", "OLY_CELL_STATEMENT_TIMEOUT_MS", "OLY_CELL_LOCK_TIMEOUT_MS",
              "OLY_CELL_CLIENT_QUERY_TIMEOUT_MS", "OLY_CELL_POOL_SIZE", "OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS",
              "OLY_CELL_MAX_APPEND_ATTEMPTS", "OLY_CELL_RECEIPT_RETENTION_MS", "OLY_CELL_BOOTSTRAP",
-             "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS"}) {
+             "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS", "OLY_CELL_PRICING_FILE"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -227,6 +228,20 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
                                             : "env:OLY_CELL_SIGNING_KEY";
     }
 
+    if (const char* pricing_file = std::getenv("OLY_CELL_PRICING_FILE")) {
+        if (*pricing_file == '\0') app::startup::reject("OLY_CELL_PRICING_FILE", "must not be empty");
+        std::ifstream pricing(pricing_file, std::ios::binary);
+        if (!pricing) app::startup::reject("OLY_CELL_PRICING_FILE", "cannot be opened");
+        std::array<char, app::max_cell_pricing_bytes + 1> buffer{};
+        pricing.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const auto length = static_cast<std::size_t>(pricing.gcount());
+        if (pricing.bad() || length > app::max_cell_pricing_bytes) {
+            app::startup::reject("OLY_CELL_PRICING_FILE", "cannot read bounded pricing configuration");
+        }
+        auto policy = app::parse_cell_pricing(std::string_view{buffer.data(), length});
+        if (!policy) app::startup::reject("OLY_CELL_PRICING_FILE", policy.error().code);
+        options.fixed_pricing = std::move(*policy);
+    }
     auto opened = cell_svc::CellService::open(std::move(options));
     if (!opened) {
         app::startup::reject("OLY_CELL_DSN",
