@@ -143,7 +143,7 @@ struct TaskRecoveryPage {
 };
 
 // Opaque, versioned evidence of a known result. The payload preserves the ORIGINAL
-// claim/intent/completion; claim.epoch below is the CURRENT caller's write authority.
+// claim/intent/completion; claim.epoch below is the CURRENT caller's authority.
 // Decoding this evidence never authorizes replay of its original CommitGuard.
 struct TaskResultKey {
     StreamKey stream;
@@ -176,6 +176,42 @@ public:
         PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
         const std::optional<TaskResultKey>& after = std::nullopt) = 0;
     // No standalone ack: installation and its exact terminal receipt must commit together.
+};
+
+// Independent read port: adding installation confirmation must not change journal fakes.
+// Copy identity/digest from the EXACT saved pending CommitBatch, not a reconstructed
+// command. record carries the full ORIGINAL evidence; only record.claim.epoch is the
+// CURRENT reader epoch. The pending batch's guard (possibly old) is never replayed.
+struct TaskResultInstallationRequest {
+    TaskResultRecord record;
+    CommandIdentity identity;
+    RequestDigest digest;
+};
+enum class TaskResultInstallationObservation { confirmed, unresolved };
+struct TaskResultInstallation {
+    TaskResultInstallationObservation observation{TaskResultInstallationObservation::unresolved};
+    // Present only on confirmed. This is the recorded receipt, not a reconstructed batch.
+    std::optional<Receipt> receipt;
+    std::optional<CommitEvidence> evidence;
+    Error reason; // Stable unresolved code; absence/mismatch never proves non-installation.
+};
+class TaskResultInstallationReader {
+public:
+    virtual ~TaskResultInstallationReader() = default;
+    // Blocking authoritative READ, under CURRENT ACTIVE epoch + current origin ACL and
+    // lifecycle in one consistent transaction. Checks precise task/stream/partition/gen/
+    // attempt, immutable journal codec/payload/SHA256, installed command key/digest, full
+    // authenticated identity in its terminal receipt, and task.result == receipt.result.
+    // Positive codec versions are opaque and must match exactly; no service codec needed.
+    // Confirmed means recorded installation of this identity/digest per commit replay's
+    // contract; it does NOT prove equality of every saved CommitBatch field. No writes,
+    // guard/epoch rewriting, standalone acknowledgment, or dispatch authority are granted.
+    // Missing/outstanding journal => unresolved (cell.result_journal_missing /
+    // cell.result_outstanding); task/receipt mismatch => cell.result_installation_unproven.
+    // Authority, scope, payload, identity and IO errors are Result errors. Every unresolved
+    // or error must retain caller ownership of pending evidence; never infer a failed write.
+    virtual Result<TaskResultInstallation> confirm_result_installation(
+        const TaskResultInstallationRequest& request) = 0;
 };
 
 class TaskStore {

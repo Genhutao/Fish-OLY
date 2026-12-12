@@ -1,6 +1,7 @@
 #include <oly/app/task_storage_worker.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -50,6 +51,9 @@ struct TaskStorageWorker::Impl {
     Error exception_error{err("app.task_worker_exception")};
     std::promise<TaskStorageStopReport> finished;
     StopFuture future{finished.get_future().share()};
+    bool report_published{}; // set only after set_value succeeds
+    // Only join() exposes an immutable owner, after all lane writes have ended.
+    std::atomic<const TaskStorageStopReport*> joined_report{nullptr};
 
     Impl(TaskStorageWorkerOptions value, TaskStoreFactory make,
          std::unique_ptr<cell_svc::TaskExecutor> execute,
@@ -110,6 +114,7 @@ struct TaskStorageWorker::Impl {
         report.final.revalidated = view.revalidated;
         copy_error(report.final.last_error, view.last_error);
         finished.set_value(std::move(report));
+        report_published = true;
         changed.notify_all();
     }
 
@@ -327,9 +332,9 @@ Result<void> TaskStorageWorker::start() {
         impl_->view.state = TaskStorageState::failed;
         impl_->view.lane_exited = true;
         impl_->view.last_error = err("app.task_worker_thread_start");
-        TaskStorageStopReport report;
-        report.final = impl_->view;
-        impl_->finished.set_value(std::move(report));
+        impl_->report.final = impl_->view;
+        impl_->finished.set_value(std::move(impl_->report));
+        impl_->report_published = true;
         return unexpected(impl_->view.last_error);
     }
     return {};
@@ -376,10 +381,10 @@ TaskStorageWorker::StopFuture TaskStorageWorker::stop(Clock::time_point deadline
     if (impl_->view.state == TaskStorageState::created) {
         impl_->view.state = TaskStorageState::stopped;
         impl_->view.lane_exited = true;
-        TaskStorageStopReport report;
-        report.final = impl_->view;
-        report.locally_drained = true;
-        impl_->finished.set_value(std::move(report));
+        impl_->report.final = impl_->view;
+        impl_->report.locally_drained = true;
+        impl_->finished.set_value(std::move(impl_->report));
+        impl_->report_published = true;
     }
     impl_->changed.notify_all();
     return impl_->future;
@@ -390,8 +395,23 @@ bool TaskStorageWorker::wait_until(Clock::time_point deadline) const {
 }
 
 void TaskStorageWorker::join() {
-    std::lock_guard lock(impl_->join_mutex);
-    if (impl_->lane.joinable()) impl_->lane.join();
+    std::lock_guard join_lock(impl_->join_mutex);
+    std::unique_lock lock(impl_->mutex);
+    if (impl_->lane.joinable()) {
+        lock.unlock(); // the lane needs mutex to finish; never join while holding it
+        impl_->lane.join();
+        lock.lock();
+    } else if (!impl_->view.lane_exited) {
+        return; // no terminal report yet; a later start() is still possible
+    }
+    // get() cannot wait: this flag is set only after successful value publication.
+    // Never return the moved-from Impl report when the future owns the handoff.
+    const auto* report = impl_->report_published ? &impl_->future.get() : &impl_->report;
+    impl_->joined_report.store(report, std::memory_order_release);
+}
+
+const TaskStorageStopReport* TaskStorageWorker::stop_report_after_join() const noexcept {
+    return impl_->joined_report.load(std::memory_order_acquire);
 }
 
 TaskStorageSnapshot TaskStorageWorker::snapshot() const {

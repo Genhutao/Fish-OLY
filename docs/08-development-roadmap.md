@@ -38,6 +38,8 @@
 
 - **纯文本任务组件**：原子受理、版本化 envelope/result、可信 provider/model/config 绑定的有界 HTTP executor、严格纯文本 revalidator 与同车道 factory 已验收。真实回环 HTTP+PG 覆盖首次执行、保留结果重启安装与不重复请求上游；最终 Release 17/17、818 个用例/967082 条断言，无 SKIP。正式入口仍 demo-only；宿主持久接管 handoff、积压额度和任务费用尚未完成，详情见 09。
 
+- **宿主恢复证据基础**：完整运行元数据与 exact fresh batch 的 `OLYC v1`、有界 SHA-256 `OLYH v1` handoff 帧、join 后原报告访问、当前 epoch 下只读安装确认已实现；定向真实 PG/HTTP 与 codec/SHA/worker 47 个用例、484822 条断言通过。尚需文件独占、原子持久发布、恢复接管与退役，不能当作完整宿主持久交接。SHA-256/chain_hash 去除整段临时副本，标准与分块边界向量通过；最终 Release CTest 17/17、842 个用例/1442659 条断言，无测试 SKIP；完整证据见 09。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。

@@ -205,13 +205,17 @@ worker 失主后的重新声明必须提升 generation，并拒绝旧代次后�
 
 `0bf7db9` 已提交 `schema/0006_task_result_journal.sql`。journal 保存不可变的完整 known-result 证据，单 record 上限 16 MiB；outstanding 结果按 key 分页，每页至多 64 条。retain 事务验证当前 ACTIVE owner epoch、结果 origin ACL，以及精确 task generation/attempt；prepare rejection 可在尚无外拨 attempt 时保留结果。outstanding evidence 会阻止 recovery/retry、转成 unknown 或再次 dispatch；attempt intent 插入及 sent 更新（包括 sent replay）亦受保护。
 
-versioned 大端 bounded codec 编解码完整 `TaskKnownResult` 与 `CommitBatch` 全 16 字段。runner 先确认 journal retain，再安装业务结果；retain/install 未决时缓存 known result 并重试。`install_result` 与对应精确 terminal receipt 同事务提交并标记 installed；没有 standalone ack，既有 terminal receipt 不能确认新安装。解码只恢复证据，不授权用原 `CommitGuard` 直接提交。
+versioned 大端 bounded `OLYR v1` codec 编解码原始 `TaskKnownResult` 的 claim/intent/completion 与 `CommitBatch` 全 16 字段；运行元数据和待确认 fresh 批次不属于此不可变 journal payload。runner 先确认 journal retain，再安装业务结果；retain/install 未决时缓存 known result 并重试。`install_result` 与对应精确 terminal receipt 同事务提交并标记 installed；没有 standalone ack，既有 terminal receipt 不能确认新安装。解码只恢复证据，不授权用原 `CommitGuard` 直接提交。
 
 重启后仅按当前 epoch 有界扫描 outstanding；只有显式装配的 `TaskResultRevalidator` 读取当前 authority 与完整业务状态并给出可安装 batch 时才尝试安装。没有 callback 时不安装、不用旧 guard、不发外部请求。扫描在没有本地 active slot 时，会先接管解码的原结果证据和完整 fresh 安装命令，再调用安装：UnknownCommit、适配器异常，或事务已提交导致记录从 outstanding 消失，都继续按同一完整命令核对；不再重新调用业务重验证生成另一批命令。handoff 的 `requires_revalidation` 标明原 guard 不得直接安装。journal_confirmed 的本地结果在版本冲突后可进入显式 revalidator，但原 journal payload 与 completion 不会被改写。
 
-`TaskStorageWorker` 默认要求 journal 并在 readiness probe 失败时不进入 running；shutdown 在 storage lane 做有界 flush，失败时 owned report 仍保留 handoff，`take_handoff()` 本身不访问 PostgreSQL。
+`TaskStorageWorker` 默认要求 journal 并在 readiness probe 失败时不进入 running；shutdown 在 storage lane 做有界 flush，失败时 owned report 仍保留 handoff，`take_handoff()` 本身不访问 PostgreSQL。宿主在 join 后可通过 `stop_report_after_join() noexcept` 借用 future 中的原报告，promise 发布失败时借用 worker 保留的报告；join 前返回 null，指针仅在 worker 存活期间有效。此读取不分配、不等待、不转移所有权，也不构成持久交付；promise 发布失败尚无故障注入验收。
 
 纯文本任务组件已通过实际回环 HTTP+PG 验收：同事务受理 receipt/inbox/ready task、严格有界 envelope/result、配置三元组绑定的 HTTP executor、同存储车道 factory 与纯文本 business revalidator。外拨前预分配结果批次，成功取结果后的物化和取消交接不再分配；源 `take_or_abort noexcept` 关闭 publication 时返回已经发表的结果。重验证只允许纯文本结果与唯一完成 fact，并读取当前 owner/ACL/head；不允许凭已知模型输出携带其他业务修改。缺失 usage 不当成零，外部未知不盲重发。此处仅接受组件能力；正式入口仍 demo-only，宿主需独立持久保存原证据及 exact `pending_install_confirmation`，方可消费 stop report。验证数字及剩余边界见 09。
+
+独立恢复格式 `OLYC v1` 保留完整运行元数据及 exact fresh 安装批次，单帧上限 50,331,904 bytes；`OLYH v1` 包含 store namespace、唯一 handoff ID、来源分区/epoch、collection_error、至多 64 个 known results 和 192 个 unresolved refs，整体上限 64 MiB，SHA-256 覆盖 header 与 payload。完整结构预检先于解码分配。fresh 与原始认证身份/摘要保持一致，journal bytes 与原始 canonical evidence 相等；guard/epoch/版本/时间独立保留。解码不授权安装，标志不是持久确认，超限保留调用方所有权。
+
+`TaskResultInstallationReader` 是当前 ACTIVE epoch 与当前 origin ACL/lifecycle 下的只读权威确认端口：一致事务按 partition→stream→task→journal 锁序核对 immutable evidence、installed 命令/摘要、完整认证终态回执及 task.result。它可确认 epoch 已推进后的原身份/摘要安装，不改写旧 guard，也不证明任意旧 batch 字段逐一相等。missing/outstanding/unproven/error 均不能丢弃待确认记录或启动外拨。文件独占、原子发布/刷盘、恢复接管和安全退役尚未实现，这些基础组件不是完整宿主持久交接。
 
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 

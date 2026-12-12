@@ -75,7 +75,8 @@ public:
                       TaskRevalidatorFactory revalidator_factory = nullptr);
     // Requests immediate handoff and joins. May wait for the CURRENT blocking store call;
     // per-query timeouts do not bound a transaction, startup, join or overall shutdown.
-    // Host MUST retain stop()'s future and consume its owned handoff before destruction.
+    // Host MUST consume the owned handoff before destruction: retain stop()'s future,
+    // or inspect stop_report_after_join() while the worker is still alive.
     // Final journal flush is bounded by max_in_flight retain attempts, on this lane.
     // Destruction without a retained future is NOT a durable delivery guarantee.
     ~TaskStorageWorker();
@@ -92,6 +93,13 @@ public:
     StopFuture stop(Clock::time_point deadline);
     bool wait_until(Clock::time_point deadline) const; // observation only; never destroys state
     void join(); // lane termination only, NOT business completion; may block on storage
+    // Nonblocking, allocation-free borrowed access to the published report, or the
+    // report retained by the worker if publication failed. Null until join() completes
+    // after lane termination (or stop() without start()); joining a created worker
+    // alone does not expose a report. Repeated joins are safe. The const report stays
+    // valid until worker destruction; copy any needed handoff before then. This does
+    // not wait on or change stop()'s shared future, which may remain unready on failure.
+    const TaskStorageStopReport* stop_report_after_join() const noexcept;
     TaskStorageSnapshot snapshot() const;
 
 private:

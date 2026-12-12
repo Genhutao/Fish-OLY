@@ -1,4 +1,5 @@
 #include <oly/cell_svc/task_result_codec.hpp>
+#include <oly/core/hash.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -104,6 +105,7 @@ void same_task(const TaskRecord& a, const TaskRecord& b) {
     CHECK(a.ready_at == b.ready_at); CHECK(a.execution_deadline == b.execution_deadline);
     CHECK(a.ticket == b.ticket); CHECK(a.input == b.input);
 }
+void same_batch(const CommitBatch& x, const CommitBatch& y);
 void same(const TaskKnownResult& a, const TaskKnownResult& b) {
     same_task(a.claim.task, b.claim.task);
     CHECK(a.claim.generation == b.claim.generation);
@@ -126,8 +128,9 @@ void same(const TaskKnownResult& a, const TaskKnownResult& b) {
     CHECK(a.completion.generation == b.completion.generation);
     CHECK(a.completion.reason.code == b.completion.reason.code);
     CHECK(a.completion.reason.message == b.completion.reason.message);
-    const auto& x = a.completion.result;
-    const auto& y = b.completion.result;
+    same_batch(a.completion.result, b.completion.result);
+}
+void same_batch(const CommitBatch& x, const CommitBatch& y) {
     CHECK(x.identity.format == y.identity.format);
     CHECK(x.identity.key == y.identity.key);
     CHECK(x.identity.issuer_generation == y.identity.issuer_generation);
@@ -200,7 +203,7 @@ void roundtrip(const TaskKnownResult& v) {
 struct Layout {
     const std::vector<std::byte>& bytes;
     std::size_t p{12};
-    std::vector<std::size_t> enums, tags, lengths, counts, scopes, schemas;
+    std::vector<std::size_t> enums, tags, lengths, counts, scopes, schemas, identity_metadata;
     std::size_t identity_format{}, digest_version{}, completion_kind{}, ready_at{};
     std::uint32_t u32() {
         REQUIRE(p + 4 <= bytes.size());
@@ -225,16 +228,26 @@ struct Layout {
         option(8); option(16); data();
     }
     std::uint32_t count() { counts.push_back(p); return u32(); }
-    void walk() {
+    void original() {
         task(true); scope(8); p += 8;
         enumeration(); data(); p += 8; data(); // evidence
         scope(16); scope(16); scope(16); scope(8); scope(8); scope(8);
         data(); data(); tags.push_back(p++); // intent and its bool
         completion_kind = p; enumeration(); scope(16); scope(16); scope(16); scope(8);
+        batch();
+        data(); data(); // Error
+    }
+    void batch(bool original_scope = true) {
         identity_format = p; p += 4;
-        scope(16); scope(16); p += 16; data(); scope(16); p += 8 + 8 + 8 + 32;
+        scope(16); scope(16); p += 16; data(); scope(16);
+        identity_metadata.push_back(p); p += 8;
+        identity_metadata.push_back(p); p += 8;
+        identity_metadata.push_back(p); p += 8;
+        identity_metadata.push_back(p); p += 32;
         digest_version = p; p += 4 + 32;
-        p += 4; scope(8); p += 32 + 8 + 8;
+        p += 4;
+        if (original_scope) scope(8); else p += 8;
+        p += 32 + 8 + 8;
         enumeration(); data(); data(); p += 8; enumeration(); data();
         auto n = count();
         for (std::uint32_t i = 0; i < n; ++i) {
@@ -250,7 +263,22 @@ struct Layout {
         for (std::uint32_t i = 0; i < n; ++i) { p += 32; data(); p += 8; }
         n = count();
         for (std::uint32_t i = 0; i < n; ++i) { p += 16; enumeration(); option(8); }
-        data(); data(); // Error
+    }
+    void walk() {
+        original();
+        REQUIRE(p == bytes.size());
+    }
+    void recovery() {
+        original();
+        tags.push_back(p);
+        if (bytes[p++] == std::byte{1}) {
+            scope(16); scope(16); scope(16); p += 8; scope(8); scope(8);
+            p += 4; data(); p += 32;
+        }
+        tags.push_back(p++); // journal_confirmed
+        tags.push_back(p);
+        if (bytes[p++] == std::byte{1}) batch(false);
+        tags.push_back(p++); // requires_revalidation
         REQUIRE(p == bytes.size());
     }
 };
@@ -259,6 +287,64 @@ void put32(std::vector<std::byte>& bytes, std::size_t p, std::uint32_t n) {
         bytes[p + static_cast<std::size_t>(i)] = static_cast<std::byte>(n & 255u);
         n >>= 8;
     }
+}
+TaskKnownResult recovery_sample() {
+    auto v = sample();
+    auto payload = encode_task_known_result(v);
+    REQUIRE(payload);
+    v.journal_record = TaskResultRecord{v.intent.claim, task_result_codec_version,
+                                        *payload, sha256(*payload)};
+    v.journal_record->claim.epoch = OwnerEpoch{71};
+    v.journal_confirmed = true;
+    v.requires_revalidation = true;
+    v.pending_install_confirmation = v.completion.result;
+    auto& f = *v.pending_install_confirmation;
+    // CommandIdentity remains the same; fresh installation state is independent.
+    f.guard.epoch = OwnerEpoch{72}; // Neither journal epoch nor original epoch.
+    f.guard.expected = {Sequence{101}, Revision{102}, Revision{103}, Revision{104}};
+    f.guard.required_permissions = 0x1122334455667788ull;
+    f.now = UnixMillis{700}; f.retain_until = UnixMillis{800};
+    f.result_code = "fresh"; f.result = {std::byte{42}};
+    f.lifecycle = Lifecycle::active; f.current_state = {std::byte{43}};
+    // Generic task revalidation permits changed facts under the same identity/digest.
+    f.facts = {{id<EventId>(121), 9, "fresh-fact", {std::byte{44}}, std::nullopt}};
+    f.acl = {{id<PrincipalId>(122), 456}};
+    f.tasks[0].id = id<TaskId>(123); f.tasks[0].ready_at = UnixMillis{701};
+    f.tasks[0].input = {std::byte{45}}; f.tasks[1].execution_deadline = UnixMillis{900};
+    f.outbox[0].id = id<OutboxId>(124); f.outbox[0].payload = {std::byte{46}};
+    f.reservations = {{id<TicketId>(125), id<PrincipalId>(126), "fresh-unit", 999}};
+    f.settlements = {{id<TicketId>(127), ReservationState::released, std::nullopt}};
+    return v;
+}
+void same_recovery(const TaskKnownResult& a, const TaskKnownResult& b) {
+    same(a, b);
+    CHECK(a.journal_confirmed == b.journal_confirmed);
+    CHECK(a.requires_revalidation == b.requires_revalidation);
+    REQUIRE(a.journal_record.has_value() == b.journal_record.has_value());
+    if (a.journal_record) {
+        const auto& x = *a.journal_record; const auto& y = *b.journal_record;
+        CHECK(x.claim.task == y.claim.task); CHECK(x.claim.stream == y.claim.stream);
+        CHECK(x.claim.epoch == y.claim.epoch); CHECK(x.claim.generation == y.claim.generation);
+        CHECK(x.claim.attempt == y.claim.attempt); CHECK(x.codec_version == y.codec_version);
+        CHECK(x.payload == y.payload); CHECK(x.payload_digest == y.payload_digest);
+    }
+    REQUIRE(a.pending_install_confirmation.has_value() == b.pending_install_confirmation.has_value());
+    if (a.pending_install_confirmation)
+        same_batch(*a.pending_install_confirmation, *b.pending_install_confirmation);
+}
+void recovery_roundtrip(const TaskKnownResult& v) {
+    auto encoded = encode_task_result_recovery_record(v);
+    REQUIRE(encoded);
+    const auto measured = measure_task_result_recovery_record(v);
+    REQUIRE(measured);
+    REQUIRE(*measured == encoded->size());
+    REQUIRE(preflight_task_result_recovery_record(*encoded));
+    auto decoded = decode_task_result_recovery_record(*encoded);
+    REQUIRE(decoded);
+    same_recovery(v, *decoded);
+    auto again = encode_task_result_recovery_record(*decoded);
+    REQUIRE(again);
+    CHECK(*again == *encoded);
 }
 } // namespace
 
@@ -455,4 +541,240 @@ TEST_CASE("Task result codec enforces whole frame and business byte limits", "[c
     // No all-truncations loop on this large frame.
     v = sample(); v.completion.result.result.resize(max_commit_bytes + 1);
     CHECK_FALSE(encode_task_known_result(v));
+}
+
+TEST_CASE("Recovery record preserves independently fresh confirmation and runtime metadata", "[cell_svc][task_result_codec]") {
+    const auto v = recovery_sample();
+    recovery_roundtrip(v);
+    REQUIRE(v.pending_install_confirmation);
+    CHECK(v.pending_install_confirmation->guard.epoch != v.intent.claim.epoch);
+    CHECK(v.pending_install_confirmation->guard.expected != v.completion.result.guard.expected);
+    CHECK(v.pending_install_confirmation->facts[0].event != v.completion.result.facts[0].event);
+    CHECK(v.pending_install_confirmation->result != v.completion.result.result);
+    CHECK(v.pending_install_confirmation->now != v.completion.result.now);
+    // Every combination is transported, including false flags with present records,
+    // or a true flag with absent evidence: flags confer no authority by themselves.
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        auto value = v;
+        if (!(mask & 1)) value.journal_record.reset();
+        if (!(mask & 2)) value.pending_install_confirmation.reset();
+        value.journal_confirmed = (mask & 4) != 0;
+        value.requires_revalidation = (mask & 8) != 0;
+        value.intent.supplier_supports_idempotency = false;
+        if (value.journal_record) {
+            auto payload = encode_task_known_result(value);
+            REQUIRE(payload);
+            value.journal_record->payload = *payload;
+            value.journal_record->payload_digest = sha256(*payload);
+        }
+        recovery_roundtrip(value);
+    }
+    auto rejected = sample();
+    rejected.completion.kind = TaskCompletion::Kind::rejected;
+    rejected.intent.supplier.clear(); rejected.intent.effect_key.clear();
+    recovery_roundtrip(rejected);
+}
+
+TEST_CASE("Recovery format leaves immutable OLYR v1 bytes and defaults unchanged", "[cell_svc][task_result_codec]") {
+    const auto original = encode_task_known_result(sample());
+    REQUIRE(original);
+    auto v = recovery_sample();
+    const auto with_metadata = encode_task_known_result(v);
+    REQUIRE(with_metadata);
+    CHECK(*with_metadata == *original);
+    const auto recovery = encode_task_result_recovery_record(v);
+    REQUIRE(recovery);
+    const std::array<std::byte, 12> header{std::byte{'O'}, std::byte{'L'}, std::byte{'Y'},
+        std::byte{'C'}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+        std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}};
+    CHECK(std::equal(header.begin(), header.end(), recovery->begin()));
+    CHECK(std::equal(original->begin() + 12, original->end(), recovery->begin() + 12));
+    CHECK_FALSE(decode_task_known_result(*recovery));
+    CHECK_FALSE(decode_task_result_recovery_record(*original));
+    const auto decoded = decode_task_known_result(*original);
+    REQUIRE(decoded);
+    CHECK_FALSE(decoded->journal_record);
+    CHECK_FALSE(decoded->journal_confirmed);
+    CHECK_FALSE(decoded->pending_install_confirmation);
+    CHECK_FALSE(decoded->requires_revalidation);
+    // Even invalid runtime metadata must remain excluded from the original codec.
+    v.journal_record->codec_version = 999;
+    v.pending_install_confirmation->guard.epoch = OwnerEpoch{-1};
+    const auto still_original = encode_task_known_result(v);
+    REQUIRE(still_original);
+    CHECK(*still_original == *original);
+}
+
+TEST_CASE("Recovery record rejects truncation trailing bytes and malformed wire domains", "[cell_svc][task_result_codec]") {
+    const auto encoded = encode_task_result_recovery_record(recovery_sample());
+    REQUIRE(encoded);
+    REQUIRE(encoded->size() < 8192);
+    for (std::size_t n = 0; n < encoded->size(); ++n) {
+        INFO("recovery truncated size " << n);
+        const auto truncated = std::span<const std::byte>(*encoded).first(n);
+        CHECK_FALSE(preflight_task_result_recovery_record(truncated));
+        CHECK_FALSE(decode_task_result_recovery_record(truncated));
+    }
+    auto bytes = *encoded; bytes.push_back(std::byte{0});
+    CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    bytes = *encoded; bytes[0] = std::byte{0};
+    CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    Layout l{*encoded}; l.recovery();
+    for (auto offset : {std::size_t{4}, std::size_t{8}, l.identity_format, l.digest_version}) {
+        for (auto version : {0u, 2u, 0xffffffffu}) {
+            bytes = *encoded; put32(bytes, offset, version);
+            CHECK_FALSE(decode_task_result_recovery_record(bytes));
+        }
+    }
+    for (auto offset : l.enums) {
+        bytes = *encoded; bytes[offset] = std::byte{255};
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    for (auto offset : l.tags) {
+        bytes = *encoded; bytes[offset] = std::byte{2};
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    for (auto offset : l.lengths) {
+        bytes = *encoded; put32(bytes, offset, 0xffffffffu);
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    for (auto offset : l.counts) {
+        for (auto count : {1025u, 0xffffffffu}) {
+            bytes = *encoded; put32(bytes, offset, count);
+            CHECK_FALSE(decode_task_result_recovery_record(bytes));
+        }
+    }
+    for (auto offset : l.schemas) {
+        bytes = *encoded; put32(bytes, offset, 0);
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    // Corrupt the journal's version, nested OLYR frame, and hash independently.
+    Layout j{*encoded}; j.original();
+    const auto journal_start = j.p + 1;
+    const auto journal_version = journal_start + 72;
+    for (auto offset : {journal_version, journal_version + 8, journal_version + 12}) {
+        bytes = *encoded; bytes[offset] ^= std::byte{1};
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    j.p = journal_version + 4;
+    const auto journal_size = j.u32();
+    const auto journal_payload = j.p;
+    bytes = *encoded; bytes[journal_payload + journal_size] ^= std::byte{1};
+    CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    // A valid hash of altered opaque evidence still must match the original bytes.
+    bytes = *encoded; bytes[journal_payload + journal_size - 1] ^= std::byte{1};
+    const auto altered_hash = sha256(std::span<const std::byte>(bytes).subspan(journal_payload, journal_size));
+    std::copy(altered_hash.bytes.begin(), altered_hash.bytes.end(), bytes.begin() + journal_payload + journal_size);
+    CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    // All outer scope checks, including pending command key/digest, run on decode.
+    for (auto offset : l.scopes) {
+        bytes = *encoded; bytes[offset] ^= std::byte{1};
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    for (auto offset : l.identity_metadata) {
+        bytes = *encoded; bytes[offset] ^= std::byte{1};
+        CHECK_FALSE(decode_task_result_recovery_record(bytes));
+    }
+    bytes = *encoded; bytes[l.digest_version + 4] ^= std::byte{1};
+    CHECK_FALSE(decode_task_result_recovery_record(bytes));
+}
+
+TEST_CASE("Recovery record validates journal evidence and independent pending scope", "[cell_svc][task_result_codec]") {
+    auto reject = [](auto mutate) {
+        auto v = recovery_sample(); mutate(v);
+        CHECK_FALSE(encode_task_result_recovery_record(v));
+    };
+    reject([](auto& v) { v.journal_record->claim.task = id<TaskId>(999); });
+    reject([](auto& v) { v.journal_record->claim.stream.stream = id<StreamId>(999); });
+    reject([](auto& v) { v.journal_record->claim.generation = Generation{999}; });
+    reject([](auto& v) { v.journal_record->claim.attempt = Attempt{999}; });
+    reject([](auto& v) { v.journal_record->claim.epoch = OwnerEpoch{0}; });
+    reject([](auto& v) { v.journal_record->codec_version = 2; });
+    reject([](auto& v) { v.journal_record->payload_digest.bytes[0] ^= std::byte{1}; });
+    reject([](auto& v) { v.journal_record->payload.back() ^= std::byte{1}; });
+    reject([](auto& v) { v.pending_install_confirmation->identity.authentication.bytes[0] ^= std::byte{1}; });
+    reject([](auto& v) { v.pending_install_confirmation->identity.issuer_generation = Generation{999}; });
+    reject([](auto& v) { v.pending_install_confirmation->identity.issued_at = UnixMillis{99}; });
+    reject([](auto& v) { v.pending_install_confirmation->identity.admission_until = UnixMillis{999}; });
+    reject([](auto& v) { v.pending_install_confirmation->identity.key.command = id<CommandId>(999); });
+    reject([](auto& v) { v.pending_install_confirmation->identity.key.resource.stream = id<StreamId>(999); });
+    reject([](auto& v) { v.pending_install_confirmation->identity.key.principal = id<PrincipalId>(999); });
+    reject([](auto& v) { v.pending_install_confirmation->identity.key.action = "wrong"; });
+    reject([](auto& v) { v.pending_install_confirmation->digest.hash.bytes[0] ^= std::byte{1}; });
+    reject([](auto& v) { v.pending_install_confirmation->digest.version = 2; });
+    reject([](auto& v) { v.pending_install_confirmation->guard.epoch = OwnerEpoch{0}; });
+    reject([](auto& v) { v.pending_install_confirmation->guard.partition = PartitionId{0xffffffffu}; });
+    reject([](auto& v) { v.pending_install_confirmation->lifecycle = static_cast<Lifecycle>(255); });
+    reject([](auto& v) { v.pending_install_confirmation->facts[0].schema_version = 0; });
+    // Correct SHA-256 alone cannot make an unrelated or malformed journal valid.
+    for (unsigned mode = 0; mode < 7; ++mode) {
+        auto v = recovery_sample(); auto other = sample();
+        if (mode == 0) other.completion.result.digest.hash.bytes[0] ^= std::byte{1};
+        if (mode == 1) other.completion.result.identity.key.principal = id<PrincipalId>(999);
+        if (mode == 2) { other.claim.task.id = id<TaskId>(999); other.intent.claim.task = other.claim.task.id;
+                         other.completion.task = other.claim.task.id; }
+        if (mode == 4) other.completion.result.result.push_back(std::byte{99});
+        if (mode == 5) other.claim.claim_until = UnixMillis{999};
+        if (mode == 6) other.completion.result.facts[0].payload.push_back(std::byte{99});
+        auto payload = encode_task_known_result(other);
+        REQUIRE(payload);
+        if (mode == 3) payload->push_back(std::byte{0});
+        v.journal_record->payload = *payload;
+        v.journal_record->payload_digest = sha256(*payload);
+        CHECK_FALSE(encode_task_result_recovery_record(v));
+    }
+}
+
+TEST_CASE("Recovery record enforces independent component and whole record caps", "[cell_svc][task_result_codec]") {
+    STATIC_REQUIRE(max_task_result_recovery_record_bytes == 50331904);
+    auto v = sample();
+    auto original = encode_task_known_result(v);
+    REQUIRE(original);
+    v.claim.task.input.resize(v.claim.task.input.size() + max_task_result_payload_bytes - original->size());
+    auto exact = encode_task_result_recovery_record(v);
+    REQUIRE(exact);
+    CHECK(exact->size() == max_task_result_payload_bytes + 4); // four absent/false tags
+    auto decoded = decode_task_result_recovery_record(*exact);
+    REQUIRE(decoded);
+    CHECK(decoded->claim.task.input == v.claim.task.input);
+    v.claim.task.input.push_back(std::byte{1});
+    CHECK_FALSE(encode_task_result_recovery_record(v));
+    // Increase the last input blob by one byte in an otherwise valid frame.
+    Layout l{*exact}; l.recovery();
+    const auto outer_input_length = l.lengths[0];
+    Layout input{*exact}; input.p = outer_input_length;
+    const auto input_size = input.u32();
+    exact->insert(exact->begin() + static_cast<std::ptrdiff_t>(input.p + input_size), std::byte{1});
+    put32(*exact, outer_input_length, input_size + 1);
+    CHECK_FALSE(decode_task_result_recovery_record(*exact));
+    v = recovery_sample();
+    v.journal_record->payload.resize(max_task_result_payload_bytes + 1);
+    CHECK_FALSE(encode_task_result_recovery_record(v));
+    v = recovery_sample();
+    v.pending_install_confirmation->result.resize(max_task_result_payload_bytes + 1);
+    CHECK_FALSE(encode_task_result_recovery_record(v));
+    v = recovery_sample();
+    v.pending_install_confirmation->result.resize(max_commit_bytes + 1);
+    CHECK_FALSE(encode_task_result_recovery_record(v));
+    v = recovery_sample();
+    v.pending_install_confirmation->facts.resize(1025);
+    CHECK_FALSE(encode_task_result_recovery_record(v));
+    std::vector<std::byte> over(max_task_result_recovery_record_bytes + 1);
+    CHECK_FALSE(decode_task_result_recovery_record(over));
+    CHECK_FALSE(preflight_task_result_recovery_record(over));
+    CHECK_FALSE(measure_task_result_recovery_record(v)); // oversized fact count
+}
+
+TEST_CASE("Recovery sizing and preflight are structural helpers only", "[cell_svc][task_result_codec]") {
+    auto v = recovery_sample();
+    v.pending_install_confirmation->identity.authentication.bytes[0] ^= std::byte{1};
+    CHECK(measure_task_result_recovery_record(v));
+    CHECK_FALSE(encode_task_result_recovery_record(v));
+    v = recovery_sample();
+    auto encoded = encode_task_result_recovery_record(v);
+    REQUIRE(encoded);
+    Layout l{*encoded}; l.recovery();
+    (*encoded)[l.digest_version + 4] ^= std::byte{1}; // structurally valid mismatched digest
+    CHECK(preflight_task_result_recovery_record(*encoded));
+    CHECK_FALSE(decode_task_result_recovery_record(*encoded));
 }

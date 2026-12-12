@@ -1,4 +1,5 @@
 #include "oly/cell_svc/task_result_codec.hpp"
+#include "oly/core/hash.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,8 @@ void fields(A& a, T& v) {
     using V = std::remove_cv_t<T>;
     if constexpr (std::is_same_v<V, TaskKnownResult>)
         a(v.claim, v.intent, v.completion);
+    else if constexpr (std::is_same_v<V, TaskResultRecord>)
+        a(v.claim, v.codec_version, v.payload, v.payload_digest);
     else if constexpr (std::is_same_v<V, TaskClaim>)
         a(v.task, v.generation, v.claim_until, v.evidence);
     else if constexpr (std::is_same_v<V, TaskRecord>)
@@ -98,11 +101,19 @@ struct Writer {
     std::vector<std::byte>* output{}; // nullptr performs allocation-free preflight
     std::size_t size{};
     const char* error{};
+    std::size_t limit{max_task_result_payload_bytes};
+    std::span<const std::byte> expected{}; // Optional allocation-free canonical comparison.
 
     void raw(std::span<const std::byte> bytes) {
         if (error) return;
-        if (bytes.size() > max_task_result_payload_bytes - size) {
+        if (bytes.size() > limit - size) {
             error = "cell_svc.task_result_too_large";
+            return;
+        }
+        if (!expected.empty() && (size > expected.size() ||
+            bytes.size() > expected.size() - size ||
+            !std::equal(bytes.begin(), bytes.end(), expected.begin() + size))) {
+            error = "cell_svc.task_result_scope";
             return;
         }
         size += bytes.size();
@@ -126,8 +137,8 @@ struct Writer {
     template <class Tag, class Rep> void one(Number<Tag, Rep> v) { one(v.value); }
     void blob(std::span<const std::byte> v) {
         if (error) return;
-        if (max_task_result_payload_bytes - size < 4 ||
-            v.size() > max_task_result_payload_bytes - size - 4) {
+        if (limit - size < 4 ||
+            v.size() > limit - size - 4) {
             error = "cell_svc.task_result_too_large";
             return;
         }
@@ -168,6 +179,9 @@ struct Writer {
 struct Reader {
     std::span<const std::byte> remaining;
     const char* error{};
+    bool preflight{}; // Traverse every length/tag without constructing owned payloads.
+
+    void one(TaskResultRecord& v);
 
     bool need(std::size_t n) {
         if (error) return false;
@@ -212,20 +226,22 @@ struct Reader {
     }
     void one(std::string& v) {
         const auto bytes = blob();
-        if (!error && !bytes.empty())
+        if (!error && !preflight && !bytes.empty())
             v.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     }
     void one(std::vector<std::byte>& v) {
         const auto bytes = blob();
-        if (!error) v.assign(bytes.begin(), bytes.end());
+        if (!error && !preflight) v.assign(bytes.begin(), bytes.end());
     }
     template <class T> void one(std::optional<T>& v) {
         bool present{};
         one(present);
         if (!error && present) {
-            T item{};
+            // Match vector decoding: explicit Number defaults require default
+            // initialization. Read every field before publishing the owned value.
+            T item;
             one(item);
-            if (!error) v = std::move(item);
+            if (!error && !preflight) v = std::move(item);
         }
     }
     template <class T> void one(std::vector<T>& v) {
@@ -241,7 +257,7 @@ struct Reader {
             // one() reads every field; only a fully decoded item is moved into v.
             T item;
             one(item);
-            if (!error) v.push_back(std::move(item));
+            if (!error && !preflight) v.push_back(std::move(item));
         }
     }
     template <class T> void one(T& v) {
@@ -277,6 +293,130 @@ Result<void> validate(const TaskKnownResult& v) {
 
 constexpr std::array<std::byte, 4> magic{
     std::byte{'O'}, std::byte{'L'}, std::byte{'Y'}, std::byte{'R'}};
+constexpr std::array<std::byte, 4> recovery_magic{
+    std::byte{'O'}, std::byte{'L'}, std::byte{'Y'}, std::byte{'C'}};
+
+// Also used on the nested immutable journal payload before any recovery allocation.
+const char* preflight_original(std::span<const std::byte> payload) {
+    if (payload.size() > max_task_result_payload_bytes)
+        return "cell_svc.task_result_too_large";
+    Reader reader{payload, nullptr, true};
+    std::array<std::byte, 4> marker{};
+    std::uint32_t version{}, schema{};
+    reader(marker, version, schema);
+    if (reader.error) return reader.error;
+    if (marker != magic || version != task_result_codec_version || schema != cell_schema_version)
+        return "cell_svc.task_result_version";
+    TaskKnownResult scratch;
+    reader(scratch);
+    if (reader.error) return reader.error;
+    return reader.remaining.empty() ? nullptr : "cell_svc.task_result_trailing";
+}
+
+void Reader::one(TaskResultRecord& v) {
+    (*this)(v.claim, v.codec_version);
+    const auto bytes = blob();
+    if (error) return;
+    if (v.codec_version != task_result_codec_version) {
+        error = "cell_svc.task_result_version";
+        return;
+    }
+    if (const auto* invalid = preflight_original(bytes)) {
+        error = invalid;
+        return;
+    }
+    one(v.payload_digest);
+    if (!error && !preflight) v.payload.assign(bytes.begin(), bytes.end());
+}
+
+template <class A, class T> void recovery_fields(A& a, T& v) {
+    a(v.claim, v.intent, v.completion, v.journal_record, v.journal_confirmed,
+      v.pending_install_confirmation, v.requires_revalidation);
+}
+
+// Bounds each independently owned component as well as the complete recovery frame.
+const char* measure_recovery(const TaskKnownResult& v, std::size_t& size) {
+    Writer original;
+    original(magic, task_result_codec_version, cell_schema_version, v);
+    if (original.error) return original.error;
+    if (v.journal_record) {
+        if (v.journal_record->codec_version != task_result_codec_version)
+            return "cell_svc.task_result_version";
+        if (const auto* invalid = preflight_original(v.journal_record->payload)) return invalid;
+    }
+    if (v.pending_install_confirmation) {
+        Writer pending;
+        pending(*v.pending_install_confirmation);
+        if (pending.error) return pending.error;
+    }
+    Writer measure{nullptr, 0, nullptr, max_task_result_recovery_record_bytes};
+    measure(recovery_magic, task_result_recovery_codec_version, cell_schema_version);
+    recovery_fields(measure, v);
+    size = measure.size;
+    return measure.error;
+}
+
+const char* read_recovery(Reader& reader, TaskKnownResult& v) {
+    std::array<std::byte, 4> marker{};
+    std::uint32_t version{}, schema{};
+    reader(marker, version, schema);
+    if (reader.error) return reader.error;
+    if (marker != recovery_magic || version != task_result_recovery_codec_version ||
+        schema != cell_schema_version) return "cell_svc.task_result_version";
+    const auto original_start = reader.remaining.size();
+    reader(v);
+    if (reader.error) return reader.error;
+    if (original_start - reader.remaining.size() > max_task_result_payload_bytes - 12)
+        return "cell_svc.task_result_too_large";
+    reader(v.journal_record, v.journal_confirmed);
+    const auto pending_start = reader.remaining.size();
+    reader(v.pending_install_confirmation);
+    if (reader.error) return reader.error;
+    if (pending_start - reader.remaining.size() > max_task_result_payload_bytes + 1)
+        return "cell_svc.task_result_too_large";
+    reader(v.requires_revalidation);
+    if (reader.error) return reader.error;
+    return reader.remaining.empty() ? nullptr : "cell_svc.task_result_trailing";
+}
+
+bool same_result_scope(const TaskClaimRef& a, const TaskClaimRef& b) {
+    // The journal's write epoch is current authority, not the original dispatch epoch.
+    return a.task == b.task && a.stream == b.stream && a.generation == b.generation &&
+           a.attempt == b.attempt;
+}
+Result<void> validate_recovery(const TaskKnownResult& v) {
+    if (auto valid = validate(v); !valid) return valid;
+    const auto& original = v.completion.result;
+    if (v.pending_install_confirmation) {
+        const auto& fresh = *v.pending_install_confirmation;
+        const auto& identity = fresh.identity;
+        const auto& expected = original.identity;
+        if (identity.key != expected.key || identity.format != expected.format ||
+            identity.issuer_generation != expected.issuer_generation ||
+            identity.issued_at != expected.issued_at || identity.admission_until != expected.admission_until ||
+            identity.authentication != expected.authentication || fresh.digest != original.digest)
+            return unexpected(err("cell_svc.task_result_scope"));
+        // Never validate a fresh batch as original evidence: its epoch, versions,
+        // facts, results and timestamps are independently preserved.
+        if (auto valid = validate_batch(fresh); !valid) return valid;
+    }
+    if (v.journal_record) {
+        const auto& record = *v.journal_record;
+        if (record.codec_version != task_result_codec_version)
+            return unexpected(err("cell_svc.task_result_version"));
+        if (!same_result_scope(record.claim, v.intent.claim) || record.claim.epoch.value <= 0)
+            return unexpected(err("cell_svc.task_result_scope"));
+        if (sha256(record.payload) != record.payload_digest)
+            return unexpected(err("cell_svc.task_result_digest"));
+        // Compare canonical wire bytes without allocating a second original result.
+        // Structural preflight already established that record.payload is valid OLYR.
+        Writer canonical{nullptr, 0, nullptr, max_task_result_payload_bytes, record.payload};
+        canonical(magic, task_result_codec_version, cell_schema_version, v);
+        if (canonical.error || canonical.size != record.payload.size())
+            return unexpected(err("cell_svc.task_result_scope"));
+    }
+    return {};
+}
 
 } // namespace
 
@@ -315,6 +455,60 @@ Result<TaskKnownResult> decode_task_known_result(std::span<const std::byte> payl
         if (reader.error) return unexpected(err(reader.error));
         if (!reader.remaining.empty()) return unexpected(err("cell_svc.task_result_trailing"));
         if (auto valid = validate(value); !valid) return unexpected(valid.error());
+        return value;
+    } catch (const std::bad_alloc&) {
+        return unexpected(err("cell_svc.task_result_allocation"));
+    } catch (const std::length_error&) {
+        return unexpected(err("cell_svc.task_result_too_large"));
+    }
+}
+
+Result<std::size_t> measure_task_result_recovery_record(const TaskKnownResult& value) {
+    std::size_t size{};
+    if (const auto* invalid = measure_recovery(value, size)) return unexpected(err(invalid));
+    return size;
+}
+
+Result<void> preflight_task_result_recovery_record(std::span<const std::byte> payload) {
+    if (payload.size() > max_task_result_recovery_record_bytes)
+        return unexpected(err("cell_svc.task_result_too_large"));
+    TaskKnownResult scratch;
+    Reader reader{payload, nullptr, true};
+    if (const auto* invalid = read_recovery(reader, scratch)) return unexpected(err(invalid));
+    return {};
+}
+
+Result<std::vector<std::byte>> encode_task_result_recovery_record(const TaskKnownResult& value) {
+    try {
+        std::size_t size{};
+        if (const auto* invalid = measure_recovery(value, size)) return unexpected(err(invalid));
+        if (auto valid = validate_recovery(value); !valid) return unexpected(valid.error());
+        std::vector<std::byte> bytes;
+        bytes.reserve(size);
+        Writer writer{&bytes, 0, nullptr, max_task_result_recovery_record_bytes};
+        writer(recovery_magic, task_result_recovery_codec_version, cell_schema_version);
+        recovery_fields(writer, value);
+        if (writer.error) return unexpected(err(writer.error));
+        return bytes;
+    } catch (const std::bad_alloc&) {
+        return unexpected(err("cell_svc.task_result_allocation"));
+    } catch (const std::length_error&) {
+        return unexpected(err("cell_svc.task_result_too_large"));
+    }
+}
+
+Result<TaskKnownResult> decode_task_result_recovery_record(std::span<const std::byte> payload) {
+    if (payload.size() > max_task_result_recovery_record_bytes)
+        return unexpected(err("cell_svc.task_result_too_large"));
+    try {
+        // Complete structural pass, including nested journal evidence, before any
+        // string/vector allocation or validate_batch/SHA-256 scratch allocation.
+        if (auto valid = preflight_task_result_recovery_record(payload); !valid)
+            return unexpected(valid.error());
+        TaskKnownResult value;
+        Reader reader{payload};
+        if (const auto* invalid = read_recovery(reader, value)) return unexpected(err(invalid));
+        if (auto valid = validate_recovery(value); !valid) return unexpected(valid.error());
         return value;
     } catch (const std::bad_alloc&) {
         return unexpected(err("cell_svc.task_result_allocation"));

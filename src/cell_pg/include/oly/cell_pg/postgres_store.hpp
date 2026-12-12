@@ -117,7 +117,8 @@ enum class PgCommitObservation { confirmed, not_committed, unknown };
 PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool connection_healthy,
                                              bool transaction_idle, std::string_view sqlstate);
 
-class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal {
+class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
+                                public TaskResultInstallationReader {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -176,6 +177,11 @@ public:
     Result<TaskResultPage> scan_retained_results(
         PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
         const std::optional<TaskResultKey>& after = std::nullopt) override;
+
+    // Locks partition -> stream -> task -> journal without writing any durable rows.
+    // Current epoch authorizes the read; original evidence and pending identity stay intact.
+    Result<TaskResultInstallation> confirm_result_installation(
+        const TaskResultInstallationRequest& request) override;
 
     // Explicit single-cell authority bootstrap/control-plane seam. It atomically ensures a
     // partition owner row and the tenant's signing-issuer window, verifying that existing

@@ -12,7 +12,7 @@
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
-| N2 · 纯文本任务组件 | 原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory 已通过真实 HTTP+PG 闭环及重启安装；详见下方 | 正式入口仍 demo-only；宿主持久交接、积压额度、任务费用、取消 API 与 WS 完成通知未完成 |
+| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory，已通过真实 HTTP+PG 闭环及重启安装；详见下方 | 正式入口仍 demo-only；宿主持久交接、积压额度、任务费用、取消 API 与 WS 完成通知未完成 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
 | N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–6 的 15 张非空表逻辑恢复已通过 |
@@ -54,10 +54,12 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 | `7df20d6` | 只读 snapshot/custom dump/UUID 新库恢复，全行/完整 PK/hash/schema/sequence 比较；运行前停止写入/DDL，不提供 HA/PITR、外部 keyring 或 role 恢复 |
 | `0bf7db9` | 0006 不可变 known-result journal、完整 versioned codec、journal-first 安装/精确确认、重启 fresh-owner 重验证；无本地槽的恢复安装在 UnknownCommit 或异常前先接管完整 fresh 命令，handoff 保留原证据与 `requires_revalidation`。外部效果完成至 retain 前崩溃仍可能 unknown；生产模型未接线 |
 | `314148f` | 逻辑恢复 fixture 扩展 schema1–6，覆盖 journal retained/installed 两态；7/7 真实独立库测试通过，不替代 source schema6 快照 |
+| `c3f200d` | SHA-256 直接处理输入块与固定栈尾缓冲，chain_hash 顺序处理 prefix/body，消除输入等量和拼接临时副本；公开接口及摘要兼容，标准/百万字节/分块边界向量通过 |
+| `4cb6176` | 纯文本任务受理/协议/API、配置绑定 HTTP executor、严格业务再验证与 storage-lane factory，真实 HTTP+PG 首次执行及保留结果重启安装已验收；正式入口、宿主持久交接、积压额度与任务费用仍缺 |
 
 ## 结果日志切片（已提交验收，0bf7db9）
 
-`schema/0006_task_result_journal.sql` 新增 immutable 16 MiB/record known-result journal，分页每页最多 64 条；retain 验证当前 ACTIVE epoch、origin ACL 与 exact generation/attempt，并阻止 outstanding 结果的 recover/retry/unknown/dispatch（含 sent replay）。prepare rejection 可没有 attempt。bounded versioned big-endian codec 覆盖完整 `TaskKnownResult` 与 16 字段 `CommitBatch`。runner 先 journal-confirm retain 再 install，未决则缓存重试；install 与精确 terminal receipt 同事务标记 installed，无独立 ack，旧 terminal receipt 不可确认。restart 仅有界扫描，并仅在显式 business revalidator 重验后安装；无 callback 不用旧 guard、不出网。已确认结果的版本冲突可进入显式重验证，原 journal payload 不变。无本地 active slot 的恢复路径在调用安装前接管原证据和完整 fresh 命令，UnknownCommit、异常或记录已提交后消失都按同一完整命令继续确认，并可通过 handoff 的 `requires_revalidation` 阻止直接安装旧 guard。worker 默认 require journal/readiness probe，shutdown 有界 flush 失败时 owned report 保留 handoff，`take_handoff` 不访问 PostgreSQL。详情见 07 §6.2。
+`schema/0006_task_result_journal.sql` 新增 immutable 16 MiB/record known-result journal，分页每页最多 64 条；retain 验证当前 ACTIVE epoch、origin ACL 与 exact generation/attempt，并阻止 outstanding 结果的 recover/retry/unknown/dispatch（含 sent replay）。prepare rejection 可没有 attempt。bounded versioned big-endian `OLYR v1` codec 覆盖原始 claim/intent/completion 与 16 字段 `CommitBatch`，不包含独立运行元数据或 pending fresh 安装批次。runner 先 journal-confirm retain 再 install，未决则缓存重试；install 与精确 terminal receipt 同事务标记 installed，无独立 ack，旧 terminal receipt 不可确认。restart 仅有界扫描，并仅在显式 business revalidator 重验后安装；无 callback 不用旧 guard、不出网。已确认结果的版本冲突可进入显式重验证，原 journal payload 不变。无本地 active slot 的恢复路径在调用安装前接管原证据和完整 fresh 命令，UnknownCommit、异常或记录已提交后消失都按同一完整命令继续确认，并可通过 handoff 的 `requires_revalidation` 阻止直接安装旧 guard。worker 默认 require journal/readiness probe，shutdown 有界 flush 失败时 owned report 保留 handoff，`take_handoff` 不访问 PostgreSQL。详情见 07 §6.2。
 
 定向 **69 tests / 11881 assertions** 通过（含真实 PostgreSQL restart/fresh-owner 一个 TEST_CASE、三个 SECTION）。最终 Release CTest **17/17** 通过、111.08 s（PG 46.85 s），**771 个用例、385699 条断言、无 SKIP**；三项 DSN 均显式设置。生产模型未接线、无通用 business revalidator；external completion 到 retain 前崩溃仍可能保持 unknown。**N2 仍未完成。**
 
@@ -71,7 +73,22 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **正式入口仍 demo-only，未开放文本任务启动配置。** 宿主尚未持久接管全部停机/异常出口的 handoff，尤其原结果 codec 不包含 `pending_install_confirmation`，持久化时必须独立保留完整 fresh 安装批次。打印 handoff、join 或计数不构成接管。积压额度、任务费用、取消 API、WS 完成通知及远端真实供应商服务均未验收；N2 未完成。
 
+## 宿主恢复证据基础组件（已验收）
+
+`OLYR v1` journal payload 保持兼容；新增 `OLYC v1` 恢复记录保存原 claim/intent/completion、完整 journal record、journal_confirmed、requires_revalidation 与 exact pending_install_confirmation 全 16 字段。记录上限 50,331,904 bytes，各原始/journal/pending 组件仍各自不超过 16 MiB；fresh guard/epoch/版本/时间可不同，完整认证身份与请求摘要必须保持一致。journal payload 同时校验 SHA-256 与原证据 canonical bytes。measure/preflight 在成功路径不分配，完整结构边界先于解码分配检查。
+
+`OLYH v1` 外层保存非秘密 store namespace、handoff ID、分区、来源 epoch、collection_error、最多 64 个 known results 及 192 个 unresolved refs，含整帧长度与 SHA-256；整帧上限 64 MiB，即使每条记录单独合法也可因总量超限拒绝，失败不消费调用方所有权。原始/journal/fresh epoch 可不同，重叠与重复 refs 原样保留。解码只恢复证据，不认证文件、授权安装或证明标志新鲜。
+
+独立 `TaskResultInstallationReader` 在当前 ACTIVE epoch、当前 origin ACL/lifecycle 下，通过同一 repeatable-read 事务按 partition→stream→task→journal 锁序，确认精确任务/generation/attempt、原 journal codec/bytes/digest、installed 命令/摘要、完整认证回执身份及 terminal task/result 一致。即使 old fresh guard 已 stale、installed row 不在 outstanding scan 中，也可只读确认原身份/摘要的已记录安装；不证明全部旧 batch 字段相等。缺失/outstanding/unproven 与权限、IO 错误均保留待确认所有权，不重写旧 epoch、不产生外拨资格。
+
+worker 新增 join 后不分配/不等待的报告借用通道，正常时指向 future-owned report，发布失败时指向 Impl 保留的报告；不得在 worker 销毁后使用。测试覆盖正常、启动失败、期限与 exact fresh 批次保留，promise 发布失败尚未注入。SHA-256/chain_hash 改为直接处理输入块及固定栈尾缓冲，去除整段输入与拼接临时副本，标准/边界摘要保持兼容。
+
+这些是宿主持久交接的基础：尚未实现文件独占/原子发布/fsync、runner 恢复接管、文件退役及全部宿主出口收束，不能据此开放正式入口或声明跨崩溃交付。shutdown spool 即使完成，也不覆盖外部完成至 retain、fresh candidate 安装前未先持久化的崩溃窗口。
+
 ## 最新验证
+
+- **宿主恢复基础最终全量**：Release CTest 17/17、132.67 s（PG 67.20 s），842 个用例/1442659 条断言，无测试 SKIP，三项专用 PG DSN 均显式启用。覆盖 OLYR 兼容、OLYC/OLYH 完整元数据/敌意帧边界、join 后原报告访问、真实 PG 跨 epoch 只读确认及 SHA 标准/边界向量。此前一次编译因 MSVC explicit Number 聚合初始化失败，已修；首轮定向 6 项外层夹具身份不匹配失败，保留完整原身份后复验通过，未放宽生产校验。
+- **宿主恢复基础定向**：冻结版 Release build 通过，codec/SHA/worker、跨 epoch 安装确认及既有恢复/真实 HTTP+PG 集合共 47 个用例/484822 条断言通过；无测试 SKIP。专项静态审查未发现新增问题，受可信装配与现有数据库不可变/安装约束限制。
 
 - **纯文本组件最终全量**：Release CTest 17/17、126.46 s（PG 60.86 s），818 个用例/967082 条断言，无测试 SKIP；三项专用 PG DSN 均显式启用。定向含 executor、HTTP 和真实 PG，共 71 个用例/552177 条断言通过。最终 close/ownership 专项静态审查无新增发现；此结论受同车道、源关闭和生命周期契约约束。
 
@@ -92,7 +109,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
 1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。继续实现数据库 role isolation；生产入口仍 demo-only，生产装配与同语义容量证据仍待做，不宣称跨分区总额度。
-2. **N2 其余出口**：纯文本任务组件闭环已验收；下一片优先实现宿主持久接管 owned handoff（完整原证据、exact fresh 安装批次及 unresolved claims），覆盖正常 stop、启动后异常、timeout+join 和 flush 失败后再推进正式启动装配。随后为 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描、epoch recovery 与 0006 已提交验收，N2 整体仍未完成。
+2. **N2 其余出口**：纯文本任务组件闭环已验收；恢复基础已有 OLYC/OLYH、join 后报告访问与跨 epoch 只读确认。下一片实现文件独占/原子发布/刷盘、runner 恢复接管及安全退役，持久接管完整原证据、exact fresh 安装批次及 unresolved claims，覆盖正常 stop、启动后异常、timeout+join 和 flush 失败后再推进正式启动装配。fresh 安装前的 write-ahead 持久化须单独关闭运行中崩溃窗口，不能拿 shutdown spool 代替。随后为 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描、epoch recovery 与 0006 已提交验收，N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 

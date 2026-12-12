@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -28,6 +29,9 @@ struct Harness {
     bool journal_mode{};
     bool journal_fail{};
     bool journal_probe_fail{};
+    bool replay_retained{};
+    std::optional<TaskResultRecord> retained_record;
+    unsigned fresh_installs{};
     unsigned retains{};
     unsigned journal_scans{};
     bool throw_install{};
@@ -91,10 +95,15 @@ public:
         if (h->emit_claim) { out.push_back(h->claim); h->emit_claim = false; }
         return out;
     }
-    WriteOutcome install_result(const CommitBatch&, TaskId, Generation) override {
+    WriteOutcome install_result(const CommitBatch& batch, TaskId, Generation) override {
         std::lock_guard lock(h->mutex);
         h->check_lane();
         ++h->installs;
+        if (h->replay_retained && batch.result_code == "fresh-batch") {
+            ++h->fresh_installs;
+            h->changed.notify_all();
+            return UnknownCommit{batch.identity.key, err("test.fresh_commit_unknown")};
+        }
         h->changed.notify_all();
         if (h->throw_install) throw std::runtime_error("test-only");
         if (h->conflict) return NotCommitted{err("cell.version_conflict")};
@@ -207,12 +216,26 @@ public:
         return std::optional<CommitBatch>{};
     }
 };
+class FreshRevalidator final : public cell_svc::TaskResultRevalidator {
+public:
+    Result<std::optional<CommitBatch>> revalidate(const cell_svc::TaskKnownResult& known) override {
+        auto batch = known.completion.result; // preserve the full authenticated identity
+        batch.guard.expected = StreamVersion{Sequence{7}, Revision{8}, Revision{9}, Revision{10}};
+        batch.now = UnixMillis{123};
+        batch.result_code = "fresh-batch";
+        batch.result = {std::byte{0x99}};
+        batch.current_state = {std::byte{0x77}};
+        batch.retain_until = UnixMillis{9999};
+        return std::optional<CommitBatch>{std::move(batch)};
+    }
+};
 class JournalStore final : public FakeStore, public TaskResultJournal {
 public:
     explicit JournalStore(std::shared_ptr<Harness> value) : FakeStore(value), h(std::move(value)) {}
-    TaskBoundaryOutcome retain_result(const TaskResultRecord&) override {
+    TaskBoundaryOutcome retain_result(const TaskResultRecord& record) override {
         std::lock_guard lock(h->mutex);
         h->check_lane(); ++h->retains; h->changed.notify_all();
+        if (h->replay_retained) h->retained_record = record;
         if (!h->journal_fail) return confirmed();
         TaskBoundaryOutcome out; out.observation = TaskBoundaryObservation::unknown;
         out.error = err("test.journal_unknown"); return out;
@@ -222,7 +245,9 @@ public:
         std::lock_guard lock(h->mutex);
         h->check_lane(); ++h->journal_scans;
         if (h->journal_probe_fail) return unexpected(err("test.journal_schema_missing"));
-        return TaskResultPage{};
+        TaskResultPage page;
+        if (h->replay_retained && h->retained_record) page.records.push_back(*h->retained_record);
+        return page;
     }
 private:
     std::shared_ptr<Harness> h;
@@ -255,8 +280,12 @@ TEST_CASE("TaskStorageWorker isolates blocking storage, bounds controls and coal
     h->block_claim = true;
     TaskStorageWorker worker(options(*h), factory(h), std::make_unique<FakeExecutor>(h));
     Unblock cleanup{h}; // releases the fake DB before worker destruction on assertion failure
+    REQUIRE(worker.stop_report_after_join() == nullptr);
+    worker.join(); // a pre-start no-op must not expose later lane writes
+    REQUIRE(worker.stop_report_after_join() == nullptr);
     REQUIRE(worker.start());
     REQUIRE(h->wait([&] { return h->claim_entered; }));
+    REQUIRE(worker.stop_report_after_join() == nullptr);
     REQUIRE(h->lane != std::this_thread::get_id());
     REQUIRE(worker.tick(UnixMillis{2}) == TaskStorageAdmission::accepted);
     REQUIRE(worker.tick(UnixMillis{3}) == TaskStorageAdmission::coalesced);
@@ -265,11 +294,16 @@ TEST_CASE("TaskStorageWorker isolates blocking storage, bounds controls and coal
     REQUIRE(worker.quiesce());
     auto stopped = worker.stop(TaskStorageWorker::Clock::now());
     REQUIRE_FALSE(worker.wait_until(TaskStorageWorker::Clock::now()));
+    REQUIRE(worker.stop_report_after_join() == nullptr);
     REQUIRE(worker.tick(UnixMillis{4}) == TaskStorageAdmission::closed);
     h->unblock();
     REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
     const auto& report = stopped.get();
+    REQUIRE(worker.stop_report_after_join() == nullptr); // ready is not joined
     worker.join();
+    REQUIRE(worker.stop_report_after_join() == &report);
+    worker.join(); // nonjoinable after a completed join still exposes the same owner
+    REQUIRE(worker.stop_report_after_join() == &report);
     REQUIRE(report.deadline_reached);
     REQUIRE_FALSE(report.locally_drained);
     REQUIRE(report.handoff.unresolved_claims.size() == 1);
@@ -345,7 +379,13 @@ TEST_CASE("TaskStorageWorker transfers known result on deadline or storage excep
         REQUIRE(h->wait([&] { return h->installs > 0; }));
         stopped = worker.stop(TaskStorageWorker::Clock::now());
         REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        REQUIRE(worker.stop_report_after_join() == nullptr);
         worker.join();
+        const auto* joined = worker.stop_report_after_join();
+        REQUIRE(joined == &stopped.get());
+        REQUIRE(joined->handoff.known_results.size() == 1);
+        REQUIRE(joined->handoff.known_results.front().completion.result.result ==
+                std::vector<std::byte>{std::byte{0x42}});
     }
     const auto& report = stopped.get(); // owned handoff outlives the worker
     REQUIRE_FALSE(report.locally_drained);
@@ -388,8 +428,16 @@ TEST_CASE("TaskStorageWorker startup failure closes admission and remains joinab
     TaskStorageWorker worker(options(*h), failing, std::make_unique<FakeExecutor>(h));
     REQUIRE(worker.start());
     REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+    REQUIRE(worker.stop_report_after_join() == nullptr);
     worker.join();
+    const auto* joined = worker.stop_report_after_join();
+    REQUIRE(joined != nullptr); // no stop() call is needed after failed startup
+    REQUIRE(joined->final.state == TaskStorageState::failed);
+    REQUIRE(joined->final.last_error.code == "test.open_failed");
+    worker.join();
+    REQUIRE(worker.stop_report_after_join() == joined);
     auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(joined == &stopped.get());
     REQUIRE(stopped.get().final.state == TaskStorageState::failed);
     REQUIRE(stopped.get().final.last_error.code == "test.open_failed");
     REQUIRE(worker.tick(UnixMillis{1}) == TaskStorageAdmission::closed);
@@ -442,7 +490,9 @@ TEST_CASE("TaskStorageWorker startup exception fulfills failed report on its lan
     REQUIRE(worker.start());
     REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
     auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(worker.stop_report_after_join() == nullptr);
     worker.join();
+    REQUIRE(worker.stop_report_after_join() == &stopped.get());
     REQUIRE(stopped.get().final.state == TaskStorageState::failed);
     REQUIRE(stopped.get().final.last_error.code == "app.task_worker_exception");
     REQUIRE(stopped.get().final.last_error.message.empty());
@@ -490,6 +540,90 @@ TEST_CASE("TaskStorageWorker fails closed when required journal is missing or un
     REQUIRE(report.get().final.last_error.code == (h->journal_mode
         ? "test.journal_schema_missing" : "cell.result_journal_required"));
     REQUIRE(h->starts == 0); REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker exposes a never-started stop report only after join",
+          "[app][task_storage_worker][handoff]") {
+    auto h = std::make_shared<Harness>();
+    TaskStorageWorker worker(options(*h), factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.stop_report_after_join() == nullptr);
+    worker.join();
+    REQUIRE(worker.stop_report_after_join() == nullptr);
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(stopped.wait_for(0s) == std::future_status::ready);
+    REQUIRE(worker.stop_report_after_join() == nullptr);
+    worker.join(); // no lane was ever joinable
+    const auto* joined = worker.stop_report_after_join();
+    REQUIRE(joined == &stopped.get());
+    REQUIRE(joined->final.state == TaskStorageState::stopped);
+    REQUIRE(joined->final.lane_exited);
+    REQUIRE(joined->locally_drained);
+    REQUIRE_FALSE(joined->deadline_reached);
+    REQUIRE(joined->handoff.known_results.empty());
+    REQUIRE(joined->handoff.unresolved_claims.empty());
+    worker.join();
+    auto again = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(worker.stop_report_after_join() == joined);
+    REQUIRE(&again.get() == joined);
+    REQUIRE_FALSE(worker.start());
+}
+
+TEST_CASE("TaskStorageWorker post-join report preserves original evidence and exact fresh batch",
+          "[app][task_storage_worker][handoff][journal]") {
+    auto h = std::make_shared<Harness>();
+    h->journal_mode = true;
+    h->replay_retained = true;
+    h->conflict = true; // retain the original result until revalidation
+    Ulid::Bytes bytes{};
+    bytes.back() = std::byte{1};
+    h->claim.task.id = TaskId::from_bytes(bytes);
+    h->claim.task.origin = CommandId::from_bytes(bytes);
+    h->claim.task.stream = {TenantId::from_bytes(bytes), StreamId::from_bytes(bytes)};
+    auto opts = options(*h);
+    opts.require_result_journal = true;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h),
+                             std::make_unique<FreshRevalidator>());
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->fresh_installs > 0; }));
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    REQUIRE(worker.stop_report_after_join() == nullptr);
+    worker.join();
+    const auto* joined = worker.stop_report_after_join();
+    REQUIRE(joined == &stopped.get()); // the complete owned report, no reconstruction
+    REQUIRE(joined->deadline_reached);
+    REQUIRE_FALSE(joined->locally_drained);
+    REQUIRE(joined->handoff.known_results.size() == 1);
+    REQUIRE(joined->handoff.unresolved_claims.size() == 1);
+    const auto& known = joined->handoff.known_results.front();
+    REQUIRE(known.completion.result.result == std::vector<std::byte>{std::byte{0x42}});
+    REQUIRE(known.claim.generation == Generation{2});
+    REQUIRE(known.intent.effect_key == "stable-key");
+    REQUIRE(known.journal_record.has_value());
+    REQUIRE(known.journal_confirmed);
+    REQUIRE(known.pending_install_confirmation.has_value());
+    const auto& fresh = *known.pending_install_confirmation;
+    const auto& original = known.completion.result;
+    REQUIRE(fresh.identity.format == original.identity.format);
+    REQUIRE(fresh.identity.key == original.identity.key);
+    REQUIRE(fresh.identity.issuer_generation == original.identity.issuer_generation);
+    REQUIRE(fresh.identity.issued_at == original.identity.issued_at);
+    REQUIRE(fresh.identity.admission_until == original.identity.admission_until);
+    REQUIRE(fresh.identity.authentication == original.identity.authentication);
+    REQUIRE(fresh.digest == original.digest);
+    REQUIRE(fresh.guard.expected ==
+            StreamVersion{Sequence{7}, Revision{8}, Revision{9}, Revision{10}});
+    REQUIRE(fresh.guard.expected != original.guard.expected);
+    REQUIRE(fresh.guard.partition == opts.runner.partition);
+    REQUIRE(fresh.guard.epoch == opts.runner.owner_epoch);
+    REQUIRE(fresh.guard.required_permissions == original.guard.required_permissions);
+    REQUIRE(fresh.now == UnixMillis{123});
+    REQUIRE(fresh.result_code == "fresh-batch");
+    REQUIRE(fresh.result == std::vector<std::byte>{std::byte{0x99}});
+    REQUIRE(fresh.current_state == std::vector<std::byte>{std::byte{0x77}});
+    REQUIRE(fresh.retain_until == UnixMillis{9999});
+    REQUIRE(h->starts == 1);
+    REQUIRE_FALSE(h->lane_violation);
 }
 
 TEST_CASE("TaskStorageWorker final journal flush preserves failed owned results", "[app][task_storage_worker][journal]") {
