@@ -201,6 +201,12 @@ private:
     std::shared_ptr<Harness> h;
     std::deque<cell_svc::TaskCompletion> completions;
 };
+class DummyRevalidator final : public cell_svc::TaskResultRevalidator {
+public:
+    Result<std::optional<CommitBatch>> revalidate(const cell_svc::TaskKnownResult&) override {
+        return std::optional<CommitBatch>{};
+    }
+};
 class JournalStore final : public FakeStore, public TaskResultJournal {
 public:
     explicit JournalStore(std::shared_ptr<Harness> value) : FakeStore(value), h(std::move(value)) {}
@@ -273,6 +279,57 @@ TEST_CASE("TaskStorageWorker isolates blocking storage, bounds controls and coal
     REQUIRE(h->store_destroyed);
     REQUIRE(h->executor_destroyed);
     REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker builds a revalidator factory on the storage lane after store open",
+          "[app][task_storage_worker][factory]") {
+    auto h = std::make_shared<Harness>();
+    h->emit_claim = false;
+    h->journal_mode = true;
+    bool expect_null = false;
+    SECTION("valid factory produces a running worker") {}
+    SECTION("null factory fails startup") {
+        h->journal_mode = false;
+        expect_null = true;
+    }
+    std::mutex observed_mutex;
+    std::condition_variable observed_changed;
+    bool factory_called = false;
+    std::thread::id factory_lane{};
+    TaskStorageWorker::StopFuture stopped;
+    {
+        TaskStorageWorker worker(options(*h), factory(h), std::make_unique<FakeExecutor>(h), nullptr,
+            [&](TaskStore& store, const cell_svc::TaskRunnerOptions& runner)
+                -> std::unique_ptr<cell_svc::TaskResultRevalidator> {
+                std::lock_guard lock(observed_mutex);
+                factory_called = true;
+                factory_lane = std::this_thread::get_id();
+                REQUIRE(runner.partition == partition_for(h->claim.task.stream));
+                observed_changed.notify_all();
+                if (dynamic_cast<TaskResultJournal*>(&store) == nullptr) return nullptr;
+                return std::make_unique<DummyRevalidator>();
+            });
+        REQUIRE(worker.start());
+        {
+            std::unique_lock lock(observed_mutex);
+            REQUIRE(observed_changed.wait_for(lock, 2s, [&] { return factory_called; }));
+        }
+        REQUIRE(factory_lane == h->lane);
+        REQUIRE(factory_lane != std::this_thread::get_id());
+        const auto expected = expect_null ? TaskStorageState::failed : TaskStorageState::running;
+        const auto deadline = TaskStorageWorker::Clock::now() + 2s;
+        while (worker.snapshot().state != expected &&
+               TaskStorageWorker::Clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(worker.snapshot().state == expected);
+        if (expect_null) {
+            REQUIRE(worker.snapshot().last_error.code == "app.task_revalidator_null");
+        }
+        stopped = worker.stop(TaskStorageWorker::Clock::now());
+    }
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    REQUIRE(stopped.get().final.lane_exited);
 }
 
 TEST_CASE("TaskStorageWorker transfers known result on deadline or storage exception",

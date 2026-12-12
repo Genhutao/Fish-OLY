@@ -72,6 +72,27 @@ struct CellAppended {
 };
 using CellAppendOutcome = std::variant<CellAppended, cell::NotCommitted, cell::UnknownCommit>;
 
+// Pure-text model task admission. The HTTP layer only supplies prompt/output bound;
+// action, permissions and the supplier identity remain server-fixed.
+struct CellModelTaskRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId principal;
+    oly::CommandId command;
+    std::string prompt;
+    std::uint32_t max_output_bytes{};
+};
+
+struct CellModelTaskAccepted {
+    cell::Receipt receipt;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+    // Present on fresh admission and on same-command replay; absent only if the
+    // implementation does not support task admissions (it must fail closed instead).
+    std::optional<cell::TaskRecord> task;
+};
+using CellModelTaskOutcome =
+    std::variant<CellModelTaskAccepted, cell::NotCommitted, cell::UnknownCommit>;
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -90,6 +111,10 @@ public:
     // Optional for existing adapters; unsupported implementations must fail closed.
     virtual CellAppendOutcome change_member(const CellChangeMemberRequest&) {
         return cell::NotCommitted{err("cell.unsupported", "member changes are not supported")};
+    }
+    // Optional for existing adapters; unsupported implementations must fail closed.
+    virtual CellModelTaskOutcome submit_model_task(const CellModelTaskRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "model tasks are not supported")};
     }
     virtual Result<CellAuthority> authority(const cell::StreamKey& stream,
                                             oly::PrincipalId reader,

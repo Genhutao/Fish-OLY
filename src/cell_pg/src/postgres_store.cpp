@@ -370,6 +370,26 @@ Result<PgResult> exec_params(PgConn& conn, const char* sql, const Params& params
     return std::move(*result);
 }
 
+// Admission task insertion distinguishes a duplicate task id from generic constraint
+// failures without returning server SQL/statement text. The tasks table has two unique
+// scopes (tenant+task and tenant+stream+task); both mean the trusted task id is taken.
+Result<PgResult> exec_task_admission_insert(PgConn& conn, const char* sql, const Params& params) {
+    auto result = send_query(conn, [&] {
+        return PQsendQueryParams(conn.raw, sql, params.size(), nullptr, params.data(), nullptr,
+                                 nullptr, 0);
+    });
+    if (!result) return unexpected(result.error());
+    if (!tuples_or_command(result->get())) {
+        const char* state_field = PQresultErrorField(result->get(), PG_DIAG_SQLSTATE);
+        const std::string_view state = state_field ? std::string_view{state_field} : std::string_view{};
+        if (state == "23505") {
+            return unexpected(err("cell.task_conflict", "task id is already used by another origin"));
+        }
+        return unexpected(pg_error(result->get()));
+    }
+    return std::move(*result);
+}
+
 std::string text_at(const PGresult* result, int row, int column) {
     return std::string(PQgetvalue(result, row, column),
                        static_cast<std::size_t>(PQgetlength(result, row, column)));
@@ -466,6 +486,15 @@ std::optional<CommandState> command_state_from(std::string_view text) {
     if (text == "denied") return CommandState::denied;
     if (text == "cancelled") return CommandState::cancelled;
     if (text == "failed") return CommandState::failed;
+    return std::nullopt;
+}
+std::optional<TaskState> task_state_from(std::string_view text) {
+    if (text == "ready") return TaskState::ready;
+    if (text == "claimed") return TaskState::claimed;
+    if (text == "dispatching") return TaskState::dispatching;
+    if (text == "result") return TaskState::result;
+    if (text == "unknown") return TaskState::unknown;
+    if (text == "terminal") return TaskState::terminal;
     return std::nullopt;
 }
 std::optional<Lifecycle> lifecycle_from(std::string_view text) {
@@ -863,6 +892,53 @@ Result<ReceiptRow> receipt_from_row(const PGresult* result, int row) {
     return out;
 }
 
+// Decodes the complete TaskRecord needed by admission replay. Columns must match
+// kTaskOriginSelectSql. Any inconsistent row is a storage-corruption failure rather than
+// a silently fabricated task.
+Result<TaskRecord> task_from_origin_row(const PGresult* result, int row,
+                                        const StreamKey& stream, const CommandId& origin) {
+    auto task_id = id_at<TaskId>(result, row, 0);
+    auto stream_id = id_at<StreamId>(result, row, 1);
+    auto state = task_state_from(text_at(result, row, 2));
+    auto generation = i64_at(result, row, 3);
+    auto attempt = i64_at(result, row, 4);
+    auto ready_at = i64_at(result, row, 5);
+    auto deadline = optional_i64_at(result, row, 6);
+    auto input = bytea_at(result, row, 8);
+
+    if (!task_id) return unexpected(task_id.error());
+    if (!stream_id) return unexpected(stream_id.error());
+    if (!generation) return unexpected(generation.error());
+    if (!attempt) return unexpected(attempt.error());
+    if (!ready_at) return unexpected(ready_at.error());
+    if (!deadline) return unexpected(deadline.error());
+    if (!input) return unexpected(input.error());
+    if (*stream_id != stream.stream) {
+        return unexpected(err("cell.storage_corrupt", "task row stream/tenant mismatch"));
+    }
+    if (!state) return unexpected(err("cell.storage_corrupt", "unknown task state"));
+    if (*generation <= 0 || *attempt < 0 || *ready_at < 0) {
+        return unexpected(err("cell.storage_corrupt", "invalid task counters/timestamps"));
+    }
+
+    TaskRecord task;
+    task.id = *task_id;
+    task.stream = stream;
+    task.origin = origin;
+    task.state = *state;
+    task.generation = Generation{*generation};
+    task.attempt = Attempt{*attempt};
+    task.ready_at = UnixMillis{*ready_at};
+    if (*deadline) task.execution_deadline = UnixMillis{**deadline};
+    if (!PQgetisnull(result, row, 7)) {
+        auto ticket = id_at<TicketId>(result, row, 7);
+        if (!ticket) return unexpected(ticket.error());
+        task.ticket = *ticket;
+    }
+    task.input = std::move(*input);
+    return task;
+}
+
 bool same_identity(const CommandIdentity& a, const CommandIdentity& b) {
     return a.format == b.format && a.key == b.key && a.issuer_generation == b.issuer_generation &&
            a.issued_at == b.issued_at && a.admission_until == b.admission_until &&
@@ -1064,6 +1140,22 @@ constexpr const char* kTaskInsertSql =
     "origin_command_id, state, generation, attempt, ready_at_ms, execution_deadline_ms, "
     "claim_until_ms, ticket_id, input_schema, input, result) "
     "VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready', 1, 0, $8, $9, NULL, $10, 1, $11, NULL)";
+// Admission carries an explicit, caller-versioned input schema. Generation/attempt are
+// fixed at the durable ready state; the origin columns are the receipt identity so the
+// tasks_origin index can resolve the original task on replay.
+constexpr const char* kTaskAdmissionInsertSql =
+    "INSERT INTO oly_cell.tasks ("
+    "tenant_id, task_id, stream_id, partition_id, origin_principal_id, origin_action, "
+    "origin_command_id, state, generation, attempt, ready_at_ms, execution_deadline_ms, "
+    "claim_until_ms, ticket_id, input_schema, input, result) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready', 1, 0, $8, $9, NULL, $10, $11, $12, NULL)";
+// Replay lookup uses tasks_origin and reads at most two rows to detect ambiguity.
+// Neither absence nor multiple tasks may be resolved by choosing an arbitrary task.
+constexpr const char* kTaskOriginSelectSql =
+    "SELECT task_id, stream_id, state::text, generation, attempt, ready_at_ms, "
+    "execution_deadline_ms, ticket_id, input FROM oly_cell.tasks "
+    "WHERE tenant_id = $1 AND origin_principal_id = $2 AND stream_id = $3 "
+    "AND origin_action = $4 AND origin_command_id = $5 LIMIT 2";
 constexpr const char* kOutboxInsertSql =
     "INSERT INTO oly_cell.outbox ("
     "tenant_id, outbox_id, stream_id, partition_id, origin_principal_id, origin_action, "
@@ -1920,6 +2012,25 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
     if (request.execution_deadline && request.execution_deadline->value < 0) {
         return NotCommitted{err("cell.invalid_admission", "negative execution deadline")};
     }
+    if (request.task) {
+        if (request.task->task.is_nil()) {
+            return NotCommitted{err("cell.invalid_task", "task id is nil")};
+        }
+        if (request.task->ready_at.value < 0) {
+            return NotCommitted{err("cell.invalid_task", "negative task ready time")};
+        }
+        if (request.task->input_schema == 0 ||
+            request.task->input_schema >
+                static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+            return NotCommitted{err("cell.invalid_task", "task input schema must be within 1..INT32_MAX")};
+        }
+        if (request.task->input.size() > max_task_input_bytes) {
+            return NotCommitted{err("cell.task_input_too_large", "task input exceeds 4 MiB")};
+        }
+        if (request.task->ticket && request.task->ticket->is_nil()) {
+            return NotCommitted{err("cell.invalid_task", "nil task ticket")};
+        }
+    }
 
     auto lease = impl_->acquire();
     if (!lease) return NotCommitted{lease.error()};
@@ -1992,12 +2103,53 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
                                                            request.guard.required_permissions);
             if (!permissions) return reject(permissions.error());
         }
+        std::optional<TaskRecord> replay_task;
+        if (request.task) {
+            // The stream head remains locked in this transaction. Revalidate current
+            // authority before returning durable task input, even for an accepted retry.
+            if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
+            Params acl_params;
+            acl_params.add_id(identity.key.resource.tenant);
+            acl_params.add_id(identity.key.resource.stream);
+            acl_params.add_id(identity.key.principal);
+            auto acl = exec_params(conn, kAclReadSql, acl_params);
+            if (!acl) return reject(acl.error());
+            if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
+            auto permissions = i64_at(acl->get(), 0, 0);
+            if (!permissions) return reject(permissions.error());
+            if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
+            auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
+                                             request.guard.required_permissions);
+            if (!allowed) return reject(allowed.error());
+
+            Params task_params;
+            task_params.add_id(identity.key.resource.tenant);
+            task_params.add_id(identity.key.principal);
+            task_params.add_id(identity.key.resource.stream);
+            task_params.add(identity.key.action);
+            task_params.add_id(identity.key.command);
+            auto existing_task = exec_params(conn, kTaskOriginSelectSql, task_params);
+            if (!existing_task) return reject(existing_task.error());
+            if (PQntuples(*existing_task) == 0) {
+                return reject(err("cell.task_admission_missing",
+                                  "accepted receipt has no task for this origin"));
+            }
+            if (PQntuples(*existing_task) > 1) {
+                return reject(err("cell.task_admission_ambiguous",
+                                  "accepted receipt has multiple tasks for this origin"));
+            }
+            auto decoded = task_from_origin_row(existing_task->get(), 0, identity.key.resource,
+                                                identity.key.command);
+            if (!decoded) return reject(decoded.error());
+            replay_task = std::move(*decoded);
+        }
         auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
         auto attempt = try_commit(conn);
         if (attempt.drop_connection) lease->drop_connection();
         if (attempt.observation == PgCommitObservation::confirmed) {
-            return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true};
+            return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true,
+                                    std::move(replay_task)};
         }
         if (attempt.observation == PgCommitObservation::not_committed) {
             return NotCommitted{std::move(attempt.error)};
@@ -2069,6 +2221,44 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
     auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
     if (!inbox) return reject(inbox.error());
 
+    // The ready task is part of the same transaction as the accepted receipt and inbox.
+    // A duplicate task id (PK or stream-scoped unique) aborts the whole admission.
+    std::optional<TaskRecord> admitted_task;
+    if (request.task) {
+        Params task_params;
+        task_params.add_id(identity.key.resource.tenant);
+        task_params.add_id(request.task->task);
+        task_params.add_id(identity.key.resource.stream);
+        task_params.add_i32(static_cast<std::int32_t>(partition.value));
+        task_params.add_id(identity.key.principal);
+        task_params.add(identity.key.action);
+        task_params.add_id(identity.key.command);
+        task_params.add_i64(request.task->ready_at.value);
+        task_params.add_optional_i64(
+            request.execution_deadline
+                ? std::optional<std::int64_t>{request.execution_deadline->value}
+                : std::optional<std::int64_t>{});
+        if (request.task->ticket) task_params.add_id(*request.task->ticket);
+        else task_params.add_null();
+        task_params.add_i32(static_cast<std::int32_t>(request.task->input_schema));
+        task_params.add_bytes(request.task->input);
+        auto inserted_task = exec_task_admission_insert(conn, kTaskAdmissionInsertSql, task_params);
+        if (!inserted_task) return reject(inserted_task.error());
+
+        TaskRecord task;
+        task.id = request.task->task;
+        task.stream = identity.key.resource;
+        task.origin = identity.key.command;
+        task.state = TaskState::ready;
+        task.generation = Generation{1};
+        task.attempt = Attempt{0};
+        task.ready_at = request.task->ready_at;
+        if (request.execution_deadline) task.execution_deadline = *request.execution_deadline;
+        task.ticket = request.task->ticket;
+        task.input = request.task->input;
+        admitted_task = std::move(task);
+    }
+
     auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return reject(evidence.error());
     auto attempt = try_commit(conn);
@@ -2089,7 +2279,8 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
     receipt.result_code = {};
     receipt.result = {};
     receipt.reconciliation_pending = false;
-    return ConfirmedReceipt{std::move(receipt), std::move(*evidence), false};
+    return ConfirmedReceipt{std::move(receipt), std::move(*evidence), false,
+                            std::move(admitted_task)};
 }
 
 WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {

@@ -14,11 +14,26 @@ struct AdmissionRequest {
     UnixMillis now;
     std::optional<UnixMillis> execution_deadline;
     std::vector<std::byte> canonical_input;
+    // Atomic durable-task admission: receipt(inbox) and ready task commit together, so an
+    // accepted 202 never loses its task or creates two tasks on retry. Task identity is
+    // allocated by trusted composition; a replay returns the existing task for this origin.
+    struct TaskAdmission {
+        TaskId task;
+        UnixMillis ready_at;
+        std::optional<TicketId> ticket;
+        std::uint32_t input_schema{1};
+        std::vector<std::byte> input; // Versioned opaque task input, <= 4 MiB.
+    };
+    std::optional<TaskAdmission> task;
 };
+inline constexpr std::size_t max_task_input_bytes = 4 * 1024 * 1024;
 struct ConfirmedReceipt {
     Receipt receipt;
     CommitEvidence evidence;
     bool replayed{};
+    // Present when the admission carried a task: fresh insertion or the original task on
+    // replay. Absence for a task-bearing retry is an invariant failure, not "no task".
+    std::optional<TaskRecord> task;
 };
 struct NotCommitted {
     Error reason; // Positive evidence no change occurred; never infer from a timeout.

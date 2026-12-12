@@ -51,7 +51,7 @@ RecoveryWorld seed(Fixture& f) {
     apply_recovery_migrations(f.conn);
     RecoveryWorld w;
     w.dsn = f.dsn;
-    w.stream = {f.next_id<TenantId>(), f.next_id<StreamId>()};
+    w.stream = f.next_unassigned_stream();
     w.principal = f.next_id<PrincipalId>();
     const auto authority = f.seed(w.stream);
     const auto partition = partition_for(w.stream);

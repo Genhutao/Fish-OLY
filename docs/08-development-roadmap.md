@@ -1,6 +1,6 @@
 # 08 · 架构收敛与后续开发路线
 
-**修订：2026-12-12。状态：N0 已完成并验证；N1 纵向切片已验收，阶段出口仍在收口；N2/N3 局部组件推进中，N4/N5 未完成。** 本文定义执行顺序；权威状态和验收规则以 [07-vnext-architecture.md](07-vnext-architecture.md) 的 C-ID～C-EVOLVE 为准。下方旧 P 系列记录保留为历史基线，不继续作为默认排期；“完成”只表示当时切片，不能推出满足新契约。
+**修订：2026-12-13。状态：N0 已完成并验证；N1 纵向切片已验收，阶段出口仍在收口；N2/N3 局部组件推进中，N4/N5 未完成。** 本文定义执行顺序；权威状态和验收规则以 [07-vnext-architecture.md](07-vnext-architecture.md) 的 C-ID～C-EVOLVE 为准。下方旧 P 系列记录保留为历史基线，不继续作为默认排期；“完成”只表示当时切片，不能推出满足新契约。
 
 ## 当前执行路线：N0–N5
 
@@ -17,7 +17,7 @@
 
 阶段按依赖安排，不按日历承诺工期。N1 不等待全部生态或 HA 功能；N4 的设计与故障实验可提前进行，生产启用仍有独立门槛。N5 可逐域进行，不能为了“兼容层尚在”长期保留两套可写权威。
 
-### 实施状态（2026-12-12）
+### 实施状态（2026-12-13）
 
 当前切片与验收记录见 [09 持续开发记录](09-continuous-development.md)；阶段未完成项不得由组件测试通过推定完成。
 
@@ -29,19 +29,21 @@
 - **任务执行域**：`e569a84` 已提交独立 TaskStorageWorker、runner 异常收尾与 owned handoff；宿主须消费 stop report，交接不 durable、join 不代表业务完成，生产模型任务仍未接线。执行/发布契约见 07 §4.5。
 - **线程预算与库入口**：`d6509e6` 已提交 `cell_io`、`strict_read`、`task_storage` 预算及 API library 的 `cell.io_threads <= 64` 校验。
 - **受控权威发放**：`705a036` 已提交 0005 partition/issuer/quota 原子发放；`1b1c91f` 严格 CLI 已编译，9 个用例/208 条断言及真实 exe 29 项通过，不重置 used/reserved、不输出 secret。role isolation 未实现，生产入口仍 demo-only。
-- **逻辑恢复**：`7df20d6` 已提交并验证 migration 1–5、14 张非空表（含 authority_provisions）、独立 sequence fixture 与实际 FK 负例；`314148f` 扩展 fixture 覆盖 0006 retained/installed 两态（7/7 通过），不含 source schema6 快照。完整证据见 09，不覆盖 HA/PITR、外部 keyring 或 role。
+- **逻辑恢复**：`7df20d6` 的逻辑恢复工具与 `314148f` 的 schema6 fixture 扩展已提交；source migration 1–6、15 张表全非空（journal 126 行）、归档 1155000 bytes 的恢复比较通过。fixture 7/7 覆盖 retained/installed 两态、sequence 与实际 FK 负例。完整证据见 09，不覆盖 HA/PITR、外部 keyring 或 role。
 - **N3 记忆组件切片**：`52b441a` 已提交 scoped 稳定 MemoryId 注册与 legacy 映射；`89f8db4` 修复部分插入的异常原子性，当前定向 10 个用例/484 条断言通过；`c0536b0` 已提交版本化 Edit/Delete/PinImportance/Restore 审阅组件，定向 11 个用例/638 条断言通过；两组件合计 21 个用例/1122 条断言。组件未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交；N3 未完成。
 - **启动配置**：`e5143c9` 已提交 `server_main` 的 query/pool 环境配置，Release 编译与 24 项实际启动边界校验通过；具体变量与范围见 README。
 - **存量正确性与构建**：写入统一背压/fail-stop、配置单一 revision、监听失败回滚、Windows 端口占用检测和 writer 通知收尾已修复。中文路径的 MSVC 依赖编码已统一，完整构建后 `ninja -n` 为 no work。历史 golden/e2e 收尾故障的定位与复验保留在 09，不再列作当前未解决阻塞。
 - **固定费用切片**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配。按 command ULID 时间选择连续且覆盖 issuer 窗口的可信价格，费用意图绑定摘要，完整命令生成稳定 ticket；append/member 与事实同 batch 预留并结算。同键重放只收费一次，费用意图变化返回 identity_conflict；genesis 不收费。settlement 拒绝跨 stream/partition 票据，允许同 stream 的后续命令按真实 payer 结算。账户范围为 tenant/partition/principal/unit；启动文件格式与限制见 README，提交点额度与 admission quota 分开。
 - **结果日志切片**：`0bf7db9` 已提交 0006 task_result_journal、versioned codec、journal-first 安装/重试、重启 fresh-owner 重验证及无本地槽未知安装的所有权保持；Release 全量 17/17，771 个用例/385699 条断言、无 SKIP（见 [09](09-continuous-development.md#结果日志切片已提交验收0bf7db9)）。N2 整体未完成；生产模型任务、通用 revalidator、unknown 对账与费用结算仍缺。当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
 
+- **纯文本任务组件**：原子受理、版本化 envelope/result、可信 provider/model/config 绑定的有界 HTTP executor、严格纯文本 revalidator 与同车道 factory 已验收。真实回环 HTTP+PG 覆盖首次执行、保留结果重启安装与不重复请求上游；最终 Release 17/17、818 个用例/967082 条断言，无 SKIP。正式入口仍 demo-only；宿主持久接管 handoff、积压额度和任务费用尚未完成，详情见 09。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
-- **N2**：生产模型任务与宿主消费 stop report/handoff 的业务接线、跨重启结果持久化与业务再验证、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。`e569a84` 独立存储 worker 与异常收尾已提交验收；恢复扫描与 epoch recovery 已提交验收。
+- **N2**：生产模型任务的正式入口与宿主持久消费 stop report/handoff、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及跨重启已知结果业务再验证已验收；`e569a84` 独立存储 worker 与异常收尾已提交验收；恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
-- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 14 张非空表及独立 sequence fixture 验证，不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
+- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–6 的 15 张非空表及独立 sequence fixture 验证，不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 
 ### N0 与存量版本的正确性工作
 

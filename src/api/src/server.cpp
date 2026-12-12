@@ -4662,6 +4662,154 @@ std::optional<Id> id_field(const bj::object& o, const char* key) {
     return Id::from_string(*text);
 }
 
+// ── Strict model-task body members ───────────────────────────────────────────
+// boost::json objects cannot retain duplicate member names, so a strict endpoint
+// scans the raw object first. Only plain (unescaped) top-level names are accepted;
+// values are skipped structurally and bj::parse still validates the actual syntax.
+constexpr std::size_t kMaxModelTaskPromptBytes = 64 * 1024;
+constexpr std::size_t kMaxModelTaskOutputBytes = 64 * 1024;
+
+void skip_json_ws(const std::string_view body, std::size_t& p) {
+    while (p < body.size()) {
+        const char c = body[p];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+        ++p;
+    }
+}
+
+bool skip_json_string(const std::string_view body, std::size_t& p) {
+    if (p >= body.size() || body[p] != '"') return false;
+    ++p;
+    while (p < body.size()) {
+        const char c = body[p++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (p >= body.size()) return false;
+            ++p; // Exact escape validity is left to the authoritative bj::parse.
+            continue;
+        }
+        if (static_cast<unsigned char>(c) < 0x20) return false;
+    }
+    return false;
+}
+
+bool skip_json_value(const std::string_view body, std::size_t& p, const std::size_t depth) {
+    if (depth > 64) return false;
+    skip_json_ws(body, p);
+    if (p >= body.size()) return false;
+    if (body[p] == '"') return skip_json_string(body, p);
+    if (body[p] == '{' || body[p] == '[') {
+        const char close = body[p] == '{' ? '}' : ']';
+        const bool object = body[p] == '{';
+        ++p;
+        skip_json_ws(body, p);
+        if (p < body.size() && body[p] == close) {
+            ++p;
+            return true;
+        }
+        for (;;) {
+            skip_json_ws(body, p);
+            if (object) {
+                if (!skip_json_string(body, p)) return false;
+                skip_json_ws(body, p);
+                if (p >= body.size() || body[p] != ':') return false;
+                ++p;
+            }
+            if (!skip_json_value(body, p, depth + 1)) return false;
+            skip_json_ws(body, p);
+            if (p >= body.size()) return false;
+            if (body[p] == ',') {
+                ++p;
+                continue;
+            }
+            if (body[p] == close) {
+                ++p;
+                return true;
+            }
+            return false;
+        }
+    }
+    const std::size_t begin = p;
+    while (p < body.size()) {
+        const char c = body[p];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' ||
+            c == '}' || c == ']' || c == ':') {
+            break;
+        }
+        ++p;
+    }
+    return p > begin;
+}
+
+bool plain_json_key(const std::string_view body, std::size_t& p, std::string& name) {
+    if (p >= body.size() || body[p] != '"') return false;
+    ++p;
+    name.clear();
+    while (p < body.size()) {
+        const char c = body[p];
+        if (c == '"') {
+            ++p;
+            return true;
+        }
+        // Escaped spellings are rejected rather than normalized into an allowed key.
+        if (c == '\\') return false;
+        if (static_cast<unsigned char>(c) < 0x20) return false;
+        name.push_back(c);
+        ++p;
+    }
+    return false;
+}
+
+Result<std::vector<std::string>> top_level_member_names(const std::string_view body) {
+    std::size_t p = 0;
+    skip_json_ws(body, p);
+    if (p >= body.size() || body[p] != '{') {
+        return unexpected(err("cell.invalid_request", "body must be a JSON object"));
+    }
+    ++p;
+    skip_json_ws(body, p);
+    std::vector<std::string> names;
+    if (p < body.size() && body[p] == '}') {
+        ++p;
+    } else {
+        for (;;) {
+            skip_json_ws(body, p);
+            std::string name;
+            if (!plain_json_key(body, p, name)) {
+                return unexpected(err("cell.invalid_request",
+                                      "member names must be plain JSON strings"));
+            }
+            names.push_back(std::move(name));
+            skip_json_ws(body, p);
+            if (p >= body.size() || body[p] != ':') {
+                return unexpected(err("cell.invalid_request", "malformed JSON object"));
+            }
+            ++p;
+            if (!skip_json_value(body, p, 0)) {
+                return unexpected(err("cell.invalid_request", "malformed JSON object"));
+            }
+            skip_json_ws(body, p);
+            if (p >= body.size()) {
+                return unexpected(err("cell.invalid_request", "malformed JSON object"));
+            }
+            if (body[p] == ',') {
+                ++p;
+                continue;
+            }
+            if (body[p] == '}') {
+                ++p;
+                break;
+            }
+            return unexpected(err("cell.invalid_request", "malformed JSON object"));
+        }
+    }
+    skip_json_ws(body, p);
+    if (p != body.size()) {
+        return unexpected(err("cell.invalid_request", "trailing bytes after JSON object"));
+    }
+    return names;
+}
+
 const char* command_state_text(const cell::CommandState state) noexcept {
     switch (state) {
     case cell::CommandState::accepted: return "accepted";
@@ -4672,6 +4820,18 @@ const char* command_state_text(const cell::CommandState state) noexcept {
     case cell::CommandState::failed: return "failed";
     }
     return "failed";
+}
+
+const char* task_state_text(const cell::TaskState state) noexcept {
+    switch (state) {
+    case cell::TaskState::ready: return "ready";
+    case cell::TaskState::claimed: return "claimed";
+    case cell::TaskState::dispatching: return "dispatching";
+    case cell::TaskState::result: return "result";
+    case cell::TaskState::unknown: return "unknown";
+    case cell::TaskState::terminal: return "terminal";
+    }
+    return "terminal";
 }
 
 const char* durability_text(const cell::Durability level) noexcept {
@@ -4750,7 +4910,8 @@ std::optional<ContentId> authentication_field(const bj::object& o) {
 }
 
 unsigned status_for(const Error& e) {
-    if (e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large") return 400;
+    if (e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large" ||
+        e.code.starts_with("cell_svc.text_task_")) return 400;
     if (e.code == "cell.permission_denied") return 403;
     if (e.code == "cell.stream_missing" || e.code == "cell.task_missing") return 404;
     if (e.code == "cell.stream_exists" || e.code == "cell.identity_conflict" ||
@@ -4777,6 +4938,34 @@ http::response<http::string_body> committed_response(const cell::Receipt& receip
     body["evidence"] = evidence_json(evidence);
     body["receipt"] = receipt_json(receipt, true);
     return json_res(status, std::move(body));
+}
+
+// 202 means admitted (pending/terminal replay may be 200). The task block carries only
+// the durable identity needed for later receipt/history reconciliation, never input.
+http::response<http::string_body> model_task_response(const CellModelTaskAccepted& accepted) {
+    bj::object body;
+    body["state"] = command_state_text(accepted.receipt.state);
+    body["replayed"] = accepted.replayed;
+    body["tenant"] = accepted.receipt.identity.key.resource.tenant.str();
+    body["stream"] = accepted.receipt.identity.key.resource.stream.str();
+    body["evidence"] = evidence_json(accepted.evidence);
+    body["receipt"] = receipt_json(accepted.receipt, true);
+    if (accepted.task) {
+        bj::object task;
+        task["id"] = accepted.task->id.str();
+        task["state"] = task_state_text(accepted.task->state);
+        task["ready_at_ms"] = accepted.task->ready_at.value;
+        task["generation"] = accepted.task->generation.value;
+        task["attempt"] = accepted.task->attempt.value;
+        if (accepted.task->execution_deadline) {
+            task["execution_deadline_ms"] = accepted.task->execution_deadline->value;
+        }
+        if (accepted.task->ticket) task["ticket"] = accepted.task->ticket->str();
+        body["task"] = std::move(task);
+    }
+    const bool terminal_replay =
+        accepted.replayed && cell::is_terminal(accepted.receipt.state);
+    return json_res(terminal_replay ? 200 : 202, std::move(body));
 }
 
 http::response<http::string_body> unknown_response(const cell::CommandKey& key,
@@ -4965,6 +5154,89 @@ awaitable<http::response<http::string_body>> handle_cell(
             impl.publish_cell(reply_stream);
             co_return cell_http::committed_response(
                 appended->receipt, appended->version, appended->evidence, appended->replayed);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── POST /v1/cell/streams/{stream}/model-tasks ───────────────────────
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "streams" &&
+        seg[4] == "model-tasks") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        // Exact member set: unknown, missing and duplicate fields are all refused.
+        const auto members = cell_http::top_level_member_names(req.body());
+        if (!members) {
+            co_return err_res(400, "validation_failed", members.error().message);
+        }
+        bool saw_command = false;
+        bool saw_prompt = false;
+        bool saw_max_output = false;
+        for (const auto& name : *members) {
+            if (name == "command") {
+                if (saw_command)
+                    co_return err_res(400, "validation_failed", "duplicate field: command");
+                saw_command = true;
+            } else if (name == "prompt") {
+                if (saw_prompt)
+                    co_return err_res(400, "validation_failed", "duplicate field: prompt");
+                saw_prompt = true;
+            } else if (name == "max_output_bytes") {
+                if (saw_max_output)
+                    co_return err_res(400, "validation_failed",
+                                      "duplicate field: max_output_bytes");
+                saw_max_output = true;
+            } else {
+                co_return err_res(400, "validation_failed", "unknown field: " + name);
+            }
+        }
+        if (!saw_command || !saw_prompt || !saw_max_output) {
+            co_return err_res(400, "validation_failed",
+                              "command, prompt and max_output_bytes are required");
+        }
+
+        const auto command = cell_http::id_field<CommandId>(*body, "command");
+        if (!command || command->is_nil())
+            co_return err_res(400, "validation_failed", "command must be a non-nil ULID");
+        const auto* prompt_value = cell_http::field(*body, "prompt");
+        if (prompt_value == nullptr || !prompt_value->is_string())
+            co_return err_res(400, "validation_failed", "prompt must be a string");
+        const auto& prompt_json = prompt_value->as_string();
+        std::string prompt{prompt_json.c_str(), prompt_json.size()};
+        if (prompt.empty() ||
+            prompt.size() > cell_http::kMaxModelTaskPromptBytes) {
+            co_return err_res(400, "validation_failed", "prompt must be 1..65536 bytes");
+        }
+        const auto max_output = cell_http::i64_field(*body, "max_output_bytes");
+        if (!max_output || *max_output <= 0 ||
+            static_cast<std::uint64_t>(*max_output) > cell_http::kMaxModelTaskOutputBytes) {
+            co_return err_res(400, "validation_failed",
+                              "max_output_bytes must be 1..65536");
+        }
+
+        CellModelTaskRequest request;
+        request.stream = StreamKey{*tenant, *stream};
+        request.principal = cred->principal;
+        request.command = *command;
+        request.prompt = std::move(prompt);
+        request.max_output_bytes = static_cast<std::uint32_t>(*max_output);
+
+        auto outcome = co_await impl.cell_offload<CellModelTaskOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->submit_model_task(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* accepted = std::get_if<CellModelTaskAccepted>(&*outcome)) {
+            co_return cell_http::model_task_response(*accepted);
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
             co_return err_res(cell_http::status_for(rejected->reason),

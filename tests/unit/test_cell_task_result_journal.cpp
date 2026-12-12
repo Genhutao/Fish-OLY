@@ -66,7 +66,7 @@ TaskId add_task(Fixture& f, const World& w) {
 World seed(Fixture& f) {
     apply_journal_migrations(f.conn);
     World w;
-    const StreamKey stream{f.next_id<TenantId>(), f.next_id<StreamId>()};
+    const auto stream = f.next_unassigned_stream();
     const auto authority = f.seed(stream);
     const auto principal = f.next_id<PrincipalId>();
     Args head;

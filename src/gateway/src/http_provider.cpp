@@ -365,7 +365,7 @@ void HttpLLMProvider::abort(const uint64_t ref) {
     (void)take_or_abort(ref);
 }
 
-std::optional<Completion> HttpLLMProvider::take_or_abort(const uint64_t ref) {
+std::optional<Completion> HttpLLMProvider::take_or_abort(const uint64_t ref) noexcept {
     std::shared_ptr<Impl::Job> job;
     {
         std::lock_guard lk(impl_->mu);
@@ -382,14 +382,22 @@ std::optional<Completion> HttpLLMProvider::take_or_abort(const uint64_t ref) {
             job->ready = {};
         }
     }
-    if (job) net::post(job->executor, [job] {
-        if (job->finished) return;
-        job->finished = true;
-        (void)job->watchdog.cancel();
-        job->resolver.cancel();
-        boost::system::error_code ec;
-        job->stream.socket().close(ec);
-    });
+    if (job) {
+        try {
+            net::post(job->executor, [job] {
+                if (job->finished) return;
+                job->finished = true;
+                (void)job->watchdog.cancel();
+                job->resolver.cancel();
+                boost::system::error_code ec;
+                job->stream.socket().close(ec);
+            });
+        } catch (...) {
+            // Publication is already closed under mu. If scheduling cancellation cannot
+            // allocate, the bounded watchdog/IO owns the remaining job until it exits;
+            // reply cannot resurrect the removed slot or notify its retired caller.
+        }
+    }
     return std::nullopt;
 }
 

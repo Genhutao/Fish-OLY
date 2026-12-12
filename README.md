@@ -141,6 +141,22 @@ oly-provision --config provision.json
 
 仅接受 `--config <file>` 或 `--help`；DSN 仅从上述环境变量读取。配置最大 64 KiB、深度 4，所有层级字段须准确匹配，拒绝未知/缺失/重复字段（含转义后重复键）；数值须为 JSON 整数，quota 最多 64 项。`key_file` 相对配置文件目录解析，文件须为 64 位 hex，可带末尾 LF 或 CRLF；示例不含密钥内容。partition/issuer/quota 同事务提交，完整命令与请求摘要控制重放，不重置 used/reserved；旧 NULL fingerprint issuer 拒绝为 unverified。退出码：0 已发放/重放，2 输入错误，3 未提交/打开失败，4 unknown；unknown 须以同 command、完整配置与同 key material 核对。输出不披露 secret、路径、key reference 或 digest。
 
+### 纯文本模型任务（组件已验收）
+
+库接口新增 `CellService::submit_text_task` 和 `POST /v1/cell/streams/{stream}/model-tasks`，由可信装配设置 `CellServiceOptions.text_task_provider`、`text_task_model`、`text_task_config_version` 和可选 `text_task_partition`。未装配时端点返回 `cell.text_task_unconfigured`。当前 `oly-server` 仍为 demo-only 入口，尚未开放文本任务启动配置：宿主持久消费 shutdown handoff、积压额度与任务费用闭环仍待完成。
+
+提交格式：
+
+```http
+POST /v1/cell/streams/{stream}/model-tasks
+Authorization: Bearer ...
+Content-Type: application/json
+
+{"command":"<非 nil ULID>","prompt":"...","max_output_bytes":256}
+```
+
+受理事务同时写 accepted receipt、inbox 与 ready task，确认后返回 `202` 及签名 receipt、task 和 `local_flush` evidence。同 command 同请求重放返回原 task/receipt，终态后返回 `200`；UnknownCommit 仍要求按原身份核对。结果读取复用 receipts/history。任务不把命令受理时间窗用作执行期限，积压不会仅因受理窗结束失去执行资格。执行组件使用单存储车道、有界 HTTP executor 与严格纯文本业务 revalidator；可信 provider/model/config_version 必须与受理 envelope 一致，缺失 usage 保持缺失，外部未知效果不自动重发。真实回环 HTTP+PG 闭环和保留结果重启安装已通过，Release 全量 17/17、818 个用例/967082 条断言。组件验收与正式入口完成分别记录在 [09](docs/09-continuous-development.md)。
+
 ### 逻辑备份恢复演练
 
 以下命令从仓库根目录执行。先停止专用源库业务写入及 DDL，并在受控环境中设置 `OLY_N4_DSN` 为 PostgreSQL URL；须显式提供数字回环地址（127.0.0.1 或 ::1）、端口、用户和库名，不接受 query/fragment。源库名仅允许 `*_test` 或脚本识别的 fixture 名，且须与 `--source-db` 完全一致。客户端须为 PostgreSQL 17+，major 与服务器一致。示例假定源库名为 `oly_continuous_test`，安装目录按本机调整。

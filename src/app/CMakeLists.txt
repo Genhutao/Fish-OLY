@@ -24,6 +24,15 @@ if(TARGET Oly::cell_svc)
     target_compile_features(oly_task_storage_worker PUBLIC cxx_std_20)
     target_link_libraries(oly_task_storage_worker PUBLIC Oly::app Oly::cell_svc Threads::Threads)
     target_link_libraries(oly_task_storage_worker PRIVATE Oly::warnings)
+
+    if(TARGET Oly::gateway)
+        add_library(oly_text_task_executor STATIC src/text_task_executor.cpp)
+        add_library(Oly::text_task_executor ALIAS oly_text_task_executor)
+        target_compile_features(oly_text_task_executor PUBLIC cxx_std_20)
+        target_link_libraries(oly_text_task_executor PUBLIC
+            Oly::app Oly::cell_svc Oly::gateway)
+        target_link_libraries(oly_text_task_executor PRIVATE Oly::warnings)
+    endif()
 endif()
 
 add_executable(oly src/main.cpp)

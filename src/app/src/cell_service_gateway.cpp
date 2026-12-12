@@ -108,6 +108,35 @@ api::CellAppendOutcome CellServiceGateway::change_member(const api::CellChangeMe
     return std::get<cell::UnknownCommit>(std::move(outcome));
 }
 
+api::CellModelTaskOutcome CellServiceGateway::submit_model_task(
+    const api::CellModelTaskRequest& request) {
+    if (request.command.is_nil()) {
+        return cell::NotCommitted{err(
+            "cell.invalid_command",
+            "command must be an explicit non-nil ULID; reuse the same request on retry")};
+    }
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::SubmitTextTaskRequest converted;
+    converted.stream = request.stream;
+    converted.principal = request.principal;
+    converted.command = request.command;
+    converted.prompt = request.prompt;
+    converted.max_output_bytes = request.max_output_bytes;
+
+    auto outcome = service_->submit_text_task(converted);
+    if (auto* accepted = std::get_if<cell_svc::SubmitTaskResult>(&outcome)) {
+        api::CellModelTaskAccepted out;
+        out.receipt = accepted->receipt;
+        out.evidence = accepted->evidence;
+        out.replayed = accepted->replayed;
+        out.task = accepted->task;
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
 Result<api::CellAuthority> CellServiceGateway::authority(const cell::StreamKey& stream,
                                                          oly::PrincipalId reader,
                                                          std::uint64_t required_permissions) {

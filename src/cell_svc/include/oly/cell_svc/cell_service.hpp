@@ -23,6 +23,10 @@ inline constexpr const char* default_genesis_kind = "stream.genesis";
 inline constexpr const char* default_message_kind = "message.sent";
 inline constexpr const char* member_change_action = "member.change";
 inline constexpr const char* default_member_changed_kind = "member.changed";
+// Server-owned action for pure-text model tasks. The client never supplies an action,
+// provider, model or permission mask; the service binds all four into the signed
+// identity/digest and the versioned task envelope.
+inline constexpr const char* model_text_action = "model.text.generate";
 // N1 Cell ACL policy, independent of platform token scopes and legacy domain roles.
 // Callers may add requirements but cannot lower these service-owned write/manage masks.
 // A member holding member_manage_permission may grant or revoke any permission bits,
@@ -68,6 +72,17 @@ struct CellServiceOptions {
     // nullopt preserves legacy digests/behavior. Explicitly enabled empty/invalid schedules
     // fail closed. Only append_message/change_member are priced; genesis remains uncharged.
     std::optional<FixedPricingPolicy> fixed_pricing;
+    // Trusted composition only: the server fixes the text-task supplier identity. Submit
+    // refuses without all three values; it never accepts a client-selected model or
+    // provider. max_output_bytes_limit is the per-task hard ceiling (1..65536).
+    std::string text_task_provider;
+    std::string text_task_model;
+    std::string text_task_config_version;
+    std::uint32_t max_output_bytes_limit{64 * 1024};
+    // Trusted deployment scope. When set, submissions for streams outside this virtual
+    // partition are refused: one TaskRunner binds one partition and could never serve a
+    // task accepted into another partition.
+    std::optional<cell::PartitionId> text_task_partition;
 };
 
 struct CreateStreamRequest {
@@ -111,6 +126,18 @@ struct ChangeMemberRequest {
     oly::CommandId command;
 };
 
+// Pure-text model task submission. The prompt is UTF-8 raw bytes (1..65536) and
+// max_output_bytes is 1..max_output_bytes_limit. The service fixes action, permission
+// mask, provider, model and config_version; callers cannot override them.
+struct SubmitTextTaskRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId principal; // Authenticated caller; must hold message_write_permission.
+    // Required stable caller-retry key; the same command replays the original task.
+    oly::CommandId command;
+    std::string prompt;
+    std::uint32_t max_output_bytes{};
+};
+
 struct AppendResult {
     cell::Receipt receipt;
     cell::StreamVersion version;
@@ -121,6 +148,17 @@ struct AppendResult {
 
 using AppendOutcome = std::variant<AppendResult, cell::NotCommitted, cell::UnknownCommit>;
 using GenesisOutcome = cell::GenesisOutcome;
+
+// Task admission result. `task` is present exactly when the admission carried a task:
+// fresh insertion or the original record replayed for the same command. Absence on a
+// task-bearing response is a store invariant failure, never "no task".
+struct SubmitTaskResult {
+    cell::Receipt receipt;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+    std::optional<cell::TaskRecord> task;
+};
+using SubmitTaskOutcome = std::variant<SubmitTaskResult, cell::NotCommitted, cell::UnknownCommit>;
 
 class CellService final {
 public:
@@ -142,6 +180,12 @@ public:
     // Requires the actor's CURRENT member_manage_permission, including on replay; changing
     // one's own ACL does not grant authority to perform that change.
     AppendOutcome change_member(const ChangeMemberRequest& request);
+
+    // Issues a server identity and admits one durable text task and its pending receipt/
+    // inbox in a single store transaction. Same command + digest replays the original
+    // receipt and task; a different digest is an identity conflict. UnknownCommit is
+    // returned unchanged and must be reconciled under the same command.
+    SubmitTaskOutcome submit_text_task(const SubmitTextTaskRequest& request);
 
     Result<cell::AuthorityRead> authority(const cell::StreamKey& stream, oly::PrincipalId reader,
                                           std::uint64_t required_permissions);

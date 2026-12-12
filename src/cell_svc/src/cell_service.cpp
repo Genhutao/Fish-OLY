@@ -1,6 +1,7 @@
 // OLY · cell_svc: N1 vertical slice over the real PostgreSQL CellStore candidate.
 #include "oly/cell_svc/cell_service.hpp"
 
+#include "oly/cell_svc/text_task.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/core/hash.hpp"
 
@@ -169,6 +170,26 @@ Result<void> validate_options(const CellServiceOptions& options) {
         (options.bootstrap_authority &&
          (options.issuer_key_reference.empty() || options.issuer_key_reference.size() > 256))) {
         return unexpected(err("cell.invalid_options", "invalid CellService options"));
+    }
+    if (options.max_output_bytes_limit == 0 ||
+        options.max_output_bytes_limit > max_text_task_output_bytes) {
+        return unexpected(err("cell.invalid_options", "invalid text task output limit"));
+    }
+    if (options.text_task_partition &&
+        options.text_task_partition->value >= cell::virtual_partition_count) {
+        return unexpected(err("cell.invalid_options", "text task partition out of range"));
+    }
+    for (const auto* name : {&options.text_task_provider, &options.text_task_model,
+                             &options.text_task_config_version}) {
+        if (!name->empty() && !pricing_name(*name, max_text_task_name_bytes)) {
+            return unexpected(err("cell.invalid_options", "invalid text task configuration"));
+        }
+    }
+    if (!options.text_task_provider.empty() && !options.text_task_model.empty() &&
+        !options.text_task_config_version.empty() &&
+        options.receipt_retention_ms > max_text_task_receipt_retention_ms) {
+        return unexpected(err("cell.invalid_options",
+                              "text task receipt retention exceeds 30 days"));
     }
     return validate_pricing(options);
 }
@@ -461,6 +482,135 @@ AppendOutcome CellService::change_member(const ChangeMemberRequest& request) {
     canonical.fields.push_back({"kind", bytes_of(append.kind)});
     return execute_append(impl_->options, *impl_->store, append, canonical,
                           PricedOperation::change_member, acl);
+}
+
+SubmitTaskOutcome CellService::submit_text_task(const SubmitTextTaskRequest& request) {
+    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
+        request.principal.is_nil() || request.command.is_nil() ||
+        request.prompt.empty() || request.prompt.size() > max_text_task_prompt_bytes ||
+        request.max_output_bytes == 0 ||
+        request.max_output_bytes > max_text_task_output_bytes) {
+        return NotCommitted{err("cell.invalid_text_task", "invalid text task request")};
+    }
+    // Server-fixed supplier identity. A partially configured or unconfigured service
+    // fails closed before issuing an identity or touching storage.
+    const CellServiceOptions& options = impl_->options;
+    if (options.text_task_provider.empty() || options.text_task_model.empty() ||
+        options.text_task_config_version.empty()) {
+        return NotCommitted{err("cell.text_task_unconfigured",
+                                "text task provider/model/config_version is not configured")};
+    }
+    if (request.max_output_bytes > options.max_output_bytes_limit) {
+        return NotCommitted{err("cell.invalid_text_task",
+                                "max_output_bytes exceeds the configured server limit")};
+    }
+    if (options.text_task_partition &&
+        partition_for(request.stream) != *options.text_task_partition) {
+        return NotCommitted{err("cell.text_task_partition_mismatch",
+                                "stream does not belong to the configured task partition")};
+    }
+    // The envelope carries a bounded executor retention horizon derived from this option.
+    if (options.receipt_retention_ms <= 0 ||
+        options.receipt_retention_ms > max_text_task_receipt_retention_ms) {
+        return NotCommitted{err("cell.invalid_text_task",
+                                "receipt retention exceeds the text task bound")};
+    }
+
+    // Identity/digest/IDs stay fixed across version retries; only the authority guard is
+    // refreshed. Command issue time is the same trusted clock used by append admissions.
+    const std::int64_t issued_at = command_issued_at(request.command);
+    const CommandKey key{request.stream, request.principal, model_text_action, request.command};
+    auto issued = issue_for(options, key, issued_at);
+    if (!issued) return NotCommitted{issued.error()};
+
+    CanonicalRequest canonical{1, {}};
+    canonical.fields.push_back({"config_version", bytes_of(options.text_task_config_version)});
+    canonical.fields.push_back({"max_output_bytes", decimal_bytes(request.max_output_bytes)});
+    canonical.fields.push_back({"model", bytes_of(options.text_task_model)});
+    canonical.fields.push_back({"prompt", bytes_of(request.prompt)});
+    canonical.fields.push_back({"provider", bytes_of(options.text_task_provider)});
+    auto digest = digest_request(key, canonical);
+    if (!digest) return NotCommitted{digest.error()};
+
+    const TaskId task_id = impl_->next_id<TaskId>();
+    Error last_conflict;
+    for (std::uint32_t attempt = 1; attempt <= options.max_append_attempts; ++attempt) {
+        auto authority = impl_->store->authority(request.stream, request.principal,
+                                                 message_write_permission);
+        if (!authority) return NotCommitted{authority.error()};
+
+        const CommitGuard guard{authority->snapshot.owner.partition,
+                                authority->snapshot.owner.epoch, authority->snapshot.version,
+                                message_write_permission};
+        // Trusted server-side derivations (not client request fields, not in the digest):
+        // the accepting guard and the bounded executor retention horizon.
+        TextTaskEnvelope envelope;
+        envelope.origin = issued->identity;
+        envelope.digest = digest.value();
+        envelope.prompt = request.prompt;
+        envelope.max_output_bytes = request.max_output_bytes;
+        envelope.provider = options.text_task_provider;
+        envelope.model = options.text_task_model;
+        envelope.config_version = options.text_task_config_version;
+        envelope.required_permissions = message_write_permission;
+        envelope.admission_guard = guard;
+        envelope.receipt_retention_ms = options.receipt_retention_ms;
+        auto encoded = encode_text_task_envelope(envelope);
+        if (!encoded) return NotCommitted{encoded.error()};
+
+        AdmissionRequest admission;
+        admission.identity = issued->identity;
+        admission.digest = digest.value();
+        admission.guard = guard;
+        admission.now = UnixMillis{issued_at};
+        // The identity window limits new admission only. Accepted text tasks have no
+        // business execution deadline and must remain claimable after that window.
+        admission.execution_deadline = std::nullopt;
+        // The inbox keeps the canonical request bytes; the task keeps the same versioned
+        // envelope as its opaque input. They are independent persisted columns.
+        admission.canonical_input = *encoded;
+        AdmissionRequest::TaskAdmission task;
+        task.task = task_id;
+        task.ready_at = UnixMillis{issued_at};
+        task.ticket = std::nullopt;
+        task.input_schema = 1;
+        task.input = *encoded;
+        admission.task = std::move(task);
+
+        auto admitted = impl_->store->admit(admission);
+        if (std::holds_alternative<UnknownCommit>(admitted)) {
+            return std::get<UnknownCommit>(std::move(admitted));
+        }
+        if (std::holds_alternative<NotCommitted>(admitted)) {
+            auto not_committed = std::get<NotCommitted>(std::move(admitted));
+            if (not_committed.reason.code == "cell.version_conflict") {
+                last_conflict = std::move(not_committed.reason);
+                continue;
+            }
+            return not_committed;
+        }
+
+        auto confirmed = std::get<ConfirmedReceipt>(std::move(admitted));
+        if (!confirmed.task) {
+            // A task-bearing admission must return its task on both fresh insert and replay.
+            return NotCommitted{err("cell.storage_corrupt",
+                                    "task admission returned no task record")};
+        }
+        SubmitTaskResult result;
+        result.receipt = std::move(confirmed.receipt);
+        result.evidence = std::move(confirmed.evidence);
+        result.replayed = confirmed.replayed;
+        result.task = std::move(confirmed.task);
+        return result;
+    }
+
+    if (last_conflict.code.empty()) {
+        return NotCommitted{err("cell.retry_budget_exhausted",
+                                "task admission retry budget exhausted")};
+    }
+    last_conflict.message = "task admission retry budget exhausted after " +
+                            std::to_string(options.max_append_attempts) + " attempts";
+    return NotCommitted{std::move(last_conflict)};
 }
 
 Result<AuthorityRead> CellService::authority(const StreamKey& stream, PrincipalId reader,

@@ -65,9 +65,14 @@ public:
     // Executor must implement TaskExecutor bounded completion/progress/publication
     // contract. Shutdown closes publication and drains <= completion_capacity entries
     // before destroying executor/store on the storage lane.
+    // Optional factory runs on the storage lane AFTER the store opens and BEFORE the
+    // readiness probe, so a business revalidator can bind to that lane-owned store.
+    using TaskRevalidatorFactory = std::function<std::unique_ptr<cell_svc::TaskResultRevalidator>(
+        cell::TaskStore&, const cell_svc::TaskRunnerOptions&)>;
     TaskStorageWorker(TaskStorageWorkerOptions options, TaskStoreFactory store_factory,
                       std::unique_ptr<cell_svc::TaskExecutor> executor,
-                      std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator = nullptr);
+                      std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator = nullptr,
+                      TaskRevalidatorFactory revalidator_factory = nullptr);
     // Requests immediate handoff and joins. May wait for the CURRENT blocking store call;
     // per-query timeouts do not bound a transaction, startup, join or overall shutdown.
     // Host MUST retain stop()'s future and consume its owned handoff before destruction.

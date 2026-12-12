@@ -112,6 +112,26 @@ struct Fixture {
     ~Fixture() { if (conn) PQfinish(conn); }
     template<class Id> Id next_id() { return Id::from_bytes(ids->next().bytes()); }
 
+    // Partition-wide scan tests need an isolated partition, not merely a fresh tenant.
+    // The integration suite is serial; never clear old data or overwrite its ownership.
+    cell::StreamKey next_unassigned_stream() {
+        auto rows = sql(conn, "SELECT partition_id FROM oly_cell.partitions");
+        std::vector<bool> occupied(cell::virtual_partition_count, false);
+        for (int row = 0; row < PQntuples(rows); ++row) {
+            const auto partition = integer(rows, row, 0);
+            REQUIRE(partition >= 0);
+            REQUIRE(partition < cell::virtual_partition_count);
+            occupied[static_cast<std::size_t>(partition)] = true;
+        }
+        REQUIRE(PQntuples(rows) < static_cast<int>(cell::virtual_partition_count));
+        for (unsigned attempt = 0; attempt < 100000; ++attempt) {
+            cell::StreamKey stream{next_id<cell::TenantId>(), next_id<cell::StreamId>()};
+            if (!occupied[cell::partition_for(stream).value]) return stream;
+        }
+        FAIL("cannot allocate an isolated test partition");
+        return {};
+    }
+
     Authority seed(const cell::StreamKey& stream) {
         // Reuse the owner/epoch established by older PG fixtures; a generated
         // fallback is used only if this partition has never been assigned.

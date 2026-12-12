@@ -34,6 +34,7 @@ struct TaskStorageWorker::Impl {
     TaskStoreFactory factory;
     std::unique_ptr<cell_svc::TaskExecutor> executor;
     std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator;
+    TaskStorageWorker::TaskRevalidatorFactory revalidator_factory;
     mutable std::mutex mutex;
     mutable std::condition_variable changed;
     std::thread lane;
@@ -52,9 +53,10 @@ struct TaskStorageWorker::Impl {
 
     Impl(TaskStorageWorkerOptions value, TaskStoreFactory make,
          std::unique_ptr<cell_svc::TaskExecutor> execute,
-         std::unique_ptr<cell_svc::TaskResultRevalidator> validate)
+         std::unique_ptr<cell_svc::TaskResultRevalidator> validate,
+         TaskStorageWorker::TaskRevalidatorFactory make_validator)
         : options(std::move(value)), factory(std::move(make)), executor(std::move(execute)),
-          revalidator(std::move(validate)) {
+          revalidator(std::move(validate)), revalidator_factory(std::move(make_validator)) {
         view.last_error.code.reserve(128);
         view.last_error.message.reserve(256);
         report.final.last_error.code.reserve(128);
@@ -136,85 +138,97 @@ struct TaskStorageWorker::Impl {
                 view.last_error = err("app.task_store_null");
             } else {
                 store = std::move(*opened);
-                auto* journal = dynamic_cast<cell::TaskResultJournal*>(store.get());
-                options.runner.journal_required = options.runner.journal_required || options.require_result_journal;
-                // Readiness checks schema/epoch on the storage lane before any outbound work.
-                Result<cell::TaskResultPage> probe = cell::TaskResultPage{};
-                if (journal) probe = journal->scan_retained_results(
-                    options.runner.partition, options.runner.owner_epoch, 1);
-                auto created = (!probe)
-                    ? Result<cell_svc::TaskRunner>(unexpected(probe.error()))
-                    : cell_svc::TaskRunner::open(options.runner, *store, *local_executor,
-                                                 journal, local_revalidator.get());
-                if (!created) {
+                // A business revalidator must bind to the store opened on this lane, after
+                // open and before the readiness probe. A throwing/null factory fails startup.
+                if (revalidator_factory) {
+                    local_revalidator = revalidator_factory(*store, options.runner);
+                }
+                const bool validator_ready = !revalidator_factory || local_revalidator;
+                if (!validator_ready) {
                     std::lock_guard lock(mutex);
                     view.state = TaskStorageState::failed;
-                    copy_error(view.last_error, created.error());
+                    view.last_error = err("app.task_revalidator_null");
                 } else {
-                    runner.emplace(std::move(*created));
-                    {
+                    auto* journal = dynamic_cast<cell::TaskResultJournal*>(store.get());
+                    options.runner.journal_required = options.runner.journal_required || options.require_result_journal;
+                    // Readiness checks schema/epoch on the storage lane before any outbound work.
+                    Result<cell::TaskResultPage> probe = cell::TaskResultPage{};
+                    if (journal) probe = journal->scan_retained_results(
+                        options.runner.partition, options.runner.owner_epoch, 1);
+                    auto created = (!probe)
+                        ? Result<cell_svc::TaskRunner>(unexpected(probe.error()))
+                        : cell_svc::TaskRunner::open(options.runner, *store, *local_executor,
+                                                     journal, local_revalidator.get());
+                    if (!created) {
                         std::lock_guard lock(mutex);
-                        view.state = TaskStorageState::running;
-                        view.journal_available = journal != nullptr;
-                    }
-                    changed.notify_all();
-                    bool stop_seen = false;
-                    auto next = Clock::now();
-                    for (;;) {
-                        std::optional<Cancel> command;
-                        std::optional<cell::UnixMillis> tick_time;
-                        bool barrier;
-                        bool stopping;
-                        bool expired;
-                        {
-                            std::unique_lock lock(mutex);
-                            changed.wait_until(lock, std::min(next, stop_deadline), [&] {
-                                return !controls.empty() || pending_tick ||
-                                    (quiesce_requested && !runner->quiesced()) ||
-                                    (stop_requested && !stop_seen);
-                            });
-                            barrier = quiesce_requested;
-                            stopping = stop_requested;
-                            expired = stopping && Clock::now() >= stop_deadline;
-                            if (!controls.empty() && !expired) {
-                                command = std::move(controls.front());
-                                controls.pop_front();
-                            }
-                            tick_time = pending_tick;
-                            pending_tick.reset();
-                        }
-                        if (barrier) runner->quiesce();
-                        if (expired || (stopping && runner->locally_drained())) {
-                            report.deadline_reached = expired;
-                            break;
-                        }
-                        if (stopping && !stop_seen) {
-                            stop_seen = true;
-                            runner->cancel_all(now());
-                        }
-                        if (command) runner->request_cancel(command->stream, command->task,
-                                                           command->generation, command->now);
-                        const auto stats = runner->pump(tick_time ? *tick_time : now());
+                        view.state = TaskStorageState::failed;
+                        copy_error(view.last_error, created.error());
+                    } else {
+                        runner.emplace(std::move(*created));
                         {
                             std::lock_guard lock(mutex);
-                            view.state = runner->quiesced() ? TaskStorageState::quiescing
-                                                           : TaskStorageState::running;
-                            view.quiesced = runner->quiesced();
-                            view.in_flight = runner->in_flight();
-                            view.pending_results = runner->pending_results();
-                            view.pending_recoveries = runner->pending_recoveries();
-                            ++view.pumps;
-                            view.completed += stats.completed + stats.rejected;
-                            view.unknown += stats.unknown;
-                            view.journal_retained += stats.journal_retained;
-                            view.journal_retried += stats.journal_retried;
-                            view.retained_scanned += stats.retained_scanned;
-                            if (!runner->quiesced()) view.retained_outstanding = stats.retained_outstanding;
-                            view.revalidated += stats.revalidated;
-                            if (!stats.last_error.code.empty()) copy_error(view.last_error, stats.last_error);
+                            view.state = TaskStorageState::running;
+                            view.journal_available = journal != nullptr;
                         }
                         changed.notify_all();
-                        next = Clock::now() + options.pump_interval;
+                        bool stop_seen = false;
+                        auto next = Clock::now();
+                        for (;;) {
+                            std::optional<Cancel> command;
+                            std::optional<cell::UnixMillis> tick_time;
+                            bool barrier;
+                            bool stopping;
+                            bool expired;
+                            {
+                                std::unique_lock lock(mutex);
+                                changed.wait_until(lock, std::min(next, stop_deadline), [&] {
+                                    return !controls.empty() || pending_tick ||
+                                        (quiesce_requested && !runner->quiesced()) ||
+                                        (stop_requested && !stop_seen);
+                                });
+                                barrier = quiesce_requested;
+                                stopping = stop_requested;
+                                expired = stopping && Clock::now() >= stop_deadline;
+                                if (!controls.empty() && !expired) {
+                                    command = std::move(controls.front());
+                                    controls.pop_front();
+                                }
+                                tick_time = pending_tick;
+                                pending_tick.reset();
+                            }
+                            if (barrier) runner->quiesce();
+                            if (expired || (stopping && runner->locally_drained())) {
+                                report.deadline_reached = expired;
+                                break;
+                            }
+                            if (stopping && !stop_seen) {
+                                stop_seen = true;
+                                runner->cancel_all(now());
+                            }
+                            if (command) runner->request_cancel(command->stream, command->task,
+                                                               command->generation, command->now);
+                            const auto stats = runner->pump(tick_time ? *tick_time : now());
+                            {
+                                std::lock_guard lock(mutex);
+                                view.state = runner->quiesced() ? TaskStorageState::quiescing
+                                                               : TaskStorageState::running;
+                                view.quiesced = runner->quiesced();
+                                view.in_flight = runner->in_flight();
+                                view.pending_results = runner->pending_results();
+                                view.pending_recoveries = runner->pending_recoveries();
+                                ++view.pumps;
+                                view.completed += stats.completed + stats.rejected;
+                                view.unknown += stats.unknown;
+                                view.journal_retained += stats.journal_retained;
+                                view.journal_retried += stats.journal_retried;
+                                view.retained_scanned += stats.retained_scanned;
+                                if (!runner->quiesced()) view.retained_outstanding = stats.retained_outstanding;
+                                view.revalidated += stats.revalidated;
+                                if (!stats.last_error.code.empty()) copy_error(view.last_error, stats.last_error);
+                            }
+                            changed.notify_all();
+                            next = Clock::now() + options.pump_interval;
+                        }
                     }
                 }
             }
@@ -286,9 +300,11 @@ struct TaskStorageWorker::Impl {
 TaskStorageWorker::TaskStorageWorker(TaskStorageWorkerOptions options,
                                    TaskStoreFactory store_factory,
                                    std::unique_ptr<cell_svc::TaskExecutor> executor,
-                                   std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator)
+                                   std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator,
+                                   TaskRevalidatorFactory revalidator_factory)
     : impl_(std::make_unique<Impl>(std::move(options), std::move(store_factory),
-                                 std::move(executor), std::move(revalidator))) {}
+                                 std::move(executor), std::move(revalidator),
+                                 std::move(revalidator_factory))) {}
 
 TaskStorageWorker::~TaskStorageWorker() {
     stop(Clock::now());

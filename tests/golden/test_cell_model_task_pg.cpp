@@ -1,0 +1,943 @@
+// Real PostgreSQL + real loopback HTTP closure for durable pure-text model tasks.
+// The fixed lifecycle is exercised end to end: CellService issues the signed
+// identity/envelope and admits the ready task, TaskStorageWorker pumps the durable
+// runner on its storage lane, TextTaskExecutor performs one real OpenAI-compatible
+// HTTP request, and the result is journaled and installed as receipt + fact.
+//
+// A recovered journal record is also installed by a second worker through
+// TextTaskRevalidator without issuing any second upstream request.
+//
+// OLY_PG_DSN must name an explicitly provisioned test database; no DSN means SKIP.
+// This file never logs the DSN, starts no server-side component and only uses public
+// interfaces.
+#include "support/cell_pg_fixture.hpp"
+
+#include <oly/app/task_storage_worker.hpp>
+#include <oly/app/text_task_executor.hpp>
+#include <oly/cell_pg/postgres_store.hpp>
+#include <oly/cell_svc/cell_service.hpp>
+#include <oly/cell_svc/task_result_codec.hpp>
+#include <oly/cell_svc/text_task.hpp>
+#include <oly/cell_svc/text_task_revalidator.hpp>
+#include <oly/core/hash.hpp>
+#include <oly/gateway/http_provider.hpp>
+
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/socket_base.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <future>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+using namespace oly;
+using namespace oly::cell;
+using namespace oly::cell_svc;
+using namespace oly::test::cell_pg;
+
+namespace {
+
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+using tcp = net::ip::tcp;
+
+using namespace std::chrono_literals;
+
+constexpr std::uint64_t write_permission = message_write_permission;
+constexpr std::uint32_t task_output_bound = 32;
+constexpr const char* upstream_text = "bounded model answer";
+// TextTaskExecutor binds the admitted envelope.provider (not transport naming) into
+// TextTaskResult. The real loopback transport is named "http", so the service is
+// configured with that same trusted supplier and live/revalidated results agree.
+constexpr const char* upstream_provider = "http";
+constexpr const char* upstream_model = "test-model";
+constexpr const char* config_version = "cfg-v1";
+constexpr const char* result_code = "model-text-ok";
+// TextTaskExecutor's actual fact kind (verified in src/app/src/text_task_executor.cpp).
+constexpr const char* observed_fact_kind = "model.text.completed";
+constexpr const char* upstream_body =
+    R"({"choices":[{"message":{"content":"bounded model answer"}}],)"
+    R"("usage":{"prompt_tokens":7,"completion_tokens":3}})";
+constexpr std::uint64_t upstream_input_tokens = 7;
+constexpr std::uint64_t upstream_output_tokens = 3;
+
+// Minimal loopback OpenAI-compatible upstream: one request per connection, fixed
+// response body, and a thread-safe counter of the requests actually received.
+class LoopbackServer {
+public:
+    LoopbackServer(std::string body, unsigned status)
+        : acc_(io_), body_(std::move(body)), status_(status) {
+        const tcp::endpoint ep{net::ip::make_address("127.0.0.1"), 0};
+        acc_.open(ep.protocol());
+        acc_.set_option(net::socket_base::reuse_address(true));
+        acc_.bind(ep);
+        acc_.listen(8);
+        acc_.non_blocking(true);
+    }
+
+    ~LoopbackServer() {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+    }
+
+    unsigned short port() const { return acc_.local_endpoint().port(); }
+    void start() { thread_ = std::thread([this] { serve(); }); }
+    unsigned requests() const { return requests_.load(std::memory_order_relaxed); }
+
+private:
+    void serve() {
+        while (!stop_.load()) {
+            boost::system::error_code ec;
+            tcp::socket socket(io_);
+            acc_.accept(socket, ec);
+            if (ec) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request, ec);
+            if (ec) continue;
+            requests_.fetch_add(1, std::memory_order_relaxed);
+            http::response<http::string_body> response{
+                static_cast<http::status>(status_), 11};
+            response.set(http::field::content_type, "application/json");
+            response.body() = body_;
+            response.prepare_payload();
+            http::write(socket, response, ec);
+            socket.shutdown(tcp::socket::shutdown_send, ec);
+        }
+    }
+
+    net::io_context io_;
+    tcp::acceptor acc_;
+    std::string body_;
+    unsigned status_;
+    std::atomic<unsigned> requests_{0};
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+void apply_worker_migrations(PGconn* conn) {
+    const char* root = std::getenv("OLY_SOURCE_ROOT");
+    for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
+                             "0004_task_recovery_scan", "0006_task_result_journal"}) {
+        Args args;
+        args.add(name);
+        auto installed = sql(conn, "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1",
+                             args);
+        if (PQntuples(installed) == 1) continue;
+        std::ifstream file(std::string(root && *root ? root : ".") + "/schema/" + name + ".sql",
+                           std::ios::binary);
+        REQUIRE(file.good());
+        const std::string script{std::istreambuf_iterator<char>(file),
+                                 std::istreambuf_iterator<char>()};
+        PgResult result{PQexec(conn, script.c_str())};
+        REQUIRE(static_cast<PGresult*>(result) != nullptr);
+        INFO(PQresultErrorMessage(result));
+        REQUIRE(PQresultStatus(result) == PGRES_COMMAND_OK);
+    }
+}
+
+std::string to_hex(std::span<const std::byte> bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const auto byte : bytes) {
+        const auto value = std::to_integer<unsigned>(byte);
+        text.push_back(digits[value >> 4]);
+        text.push_back(digits[value & 15]);
+    }
+    return text;
+}
+
+std::string id_hex(std::span<const std::byte, 16> raw_bytes) {
+    return to_hex(raw_bytes);
+}
+
+std::vector<std::byte> from_hex(std::string_view text) {
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    REQUIRE(text.size() % 2 == 0);
+    std::vector<std::byte> bytes;
+    bytes.reserve(text.size() / 2);
+    for (std::size_t i = 0; i < text.size(); i += 2) {
+        const int hi = nibble(text[i]);
+        const int lo = nibble(text[i + 1]);
+        REQUIRE(hi >= 0);
+        REQUIRE(lo >= 0);
+        bytes.push_back(static_cast<std::byte>(hi << 4 | lo));
+    }
+    return bytes;
+}
+
+std::int64_t db_now(Fixture& fixture) {
+    auto row = sql(fixture.conn, "SELECT oly_cell.wall_ms()");
+    REQUIRE(PQntuples(row) == 1);
+    return integer(row, 0, 0);
+}
+
+bool same_identity(const CommandIdentity& a, const CommandIdentity& b) {
+    return a.format == b.format && a.key == b.key &&
+           a.issuer_generation == b.issuer_generation && a.issued_at == b.issued_at &&
+           a.admission_until == b.admission_until && a.authentication == b.authentication;
+}
+
+struct World {
+    std::string dsn;
+    StreamKey stream;
+    PrincipalId principal;
+    PartitionId partition;
+    OwnerEpoch epoch;
+    std::int64_t now{};
+    std::unique_ptr<CellService> service;
+};
+
+std::unique_ptr<CellService> make_text_service(const World& world) {
+    CellServiceOptions options;
+    options.store.connection_string = world.dsn;
+    options.store.connect_timeout_seconds = 10;
+    options.store.statement_timeout_ms = 30000;
+    options.store.lock_timeout_ms = 5000;
+    options.store.verify_schema = true;
+    options.signing_key.generation = Generation{1};
+    options.signing_key.secret.fill(std::byte{0x5a});
+    options.signing_key.issue_from = UnixMillis{world.now - 86400000};
+    options.signing_key.issue_until = UnixMillis{world.now + 86400000};
+    options.signing_key.max_window_ms = 172800000;
+    options.max_append_attempts = 3;
+    options.identity_window_ms = 60000;
+    options.receipt_retention_ms = 86400000;
+    options.text_task_provider = upstream_provider;
+    options.text_task_model = upstream_model;
+    options.text_task_config_version = config_version;
+    options.max_output_bytes_limit = 64;
+    options.text_task_partition = world.partition;
+    auto opened = CellService::open(std::move(options));
+    if (!opened) {
+        FAIL("CellService::open: " << opened.error().code << " / " << opened.error().message);
+    }
+    return std::move(*opened);
+}
+
+World seed_world(Fixture& fixture) {
+    World world;
+    world.dsn = fixture.dsn;
+    world.now = fixture.now;
+    // Worker/runner scans are partition-wide. Pick a stream whose partition has never
+    // been assigned so historical tasks from other integration cases cannot be
+    // claimed and retained-result scans cannot leak into this section.
+    world.stream = fixture.next_unassigned_stream();
+    world.principal = fixture.next_id<PrincipalId>();
+    const auto authority = fixture.seed(world.stream);
+    world.partition = partition_for(world.stream);
+    world.epoch = authority.epoch;
+
+    Args head;
+    head.id(world.stream.tenant);
+    head.id(world.stream.stream);
+    head.integer(world.partition.value);
+    sql(fixture.conn, "INSERT INTO oly_cell.stream_heads (tenant_id,stream_id,partition_id,"
+        "head_seq,state_revision,policy_revision,acl_revision,lifecycle,state_schema,current_state) "
+        "VALUES ($1,$2,$3,0,0,0,1,'active',1,''::bytea)", head);
+    Args acl;
+    acl.id(world.stream.tenant);
+    acl.id(world.stream.stream);
+    acl.id(world.principal);
+    sql(fixture.conn, "INSERT INTO oly_cell.acl (tenant_id,stream_id,principal_id,permissions,"
+        "revision) VALUES ($1,$2,$3,7,1)", acl);
+
+    world.service = make_text_service(world);
+    return world;
+}
+
+SubmitTaskResult submit_text(CellService& service, const SubmitTextTaskRequest& request) {
+    auto outcome = service.submit_text_task(request);
+    if (auto* result = std::get_if<SubmitTaskResult>(&outcome)) return *result;
+    if (auto* rejected = std::get_if<NotCommitted>(&outcome)) {
+        FAIL("submit_text_task rejected: " << rejected->reason.code << " / "
+                                           << rejected->reason.message);
+    }
+    const auto& unknown = std::get<UnknownCommit>(outcome);
+    FAIL("submit_text_task unknown: " << unknown.observation_error.code << " / "
+                                      << unknown.observation_error.message);
+    SubmitTaskResult unreachable;
+    return unreachable;
+}
+
+TextTaskEnvelope decode_envelope(const std::vector<std::byte>& bytes) {
+    auto decoded = decode_text_task_envelope(std::span<const std::byte>(bytes));
+    if (!decoded) FAIL("decode_text_task_envelope: " << decoded.error().code);
+    return std::move(*decoded);
+}
+
+gateway::HttpLLMProvider::Config provider_config(const LoopbackServer& server) {
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(server.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = upstream_model;
+    cfg.timeout = std::chrono::milliseconds{2000};
+    cfg.io_threads = 1;
+    return cfg;
+}
+
+PostgresStoreOptions worker_store_options(const std::string& dsn) {
+    PostgresStoreOptions options;
+    options.connection_string = dsn;
+    options.connect_timeout_seconds = 10;
+    options.statement_timeout_ms = 30000;
+    options.lock_timeout_ms = 5000;
+    options.verify_schema = true;
+    options.pool_size = 1;
+    return options;
+}
+
+std::unique_ptr<PostgresCellStore> open_manual_store(const std::string& dsn) {
+    auto options = worker_store_options(dsn);
+    auto opened = PostgresCellStore::open(std::move(options));
+    REQUIRE(opened);
+    return std::move(*opened);
+}
+
+oly::app::TextTaskExecutorOptions text_executor_options() {
+    oly::app::TextTaskExecutorOptions options;
+    options.max_in_flight = 2;
+    // Trusted supplier identity fixed by composition, not by transport naming.
+    options.trusted_provider = upstream_provider;
+    options.trusted_model = upstream_model;
+    options.trusted_config_version = config_version;
+    return options;
+}
+
+oly::app::TaskStorageWorkerOptions worker_options(const World& world) {
+    oly::app::TaskStorageWorkerOptions options;
+    options.runner.partition = world.partition;
+    options.runner.owner_epoch = world.epoch;
+    options.runner.max_claims_per_pump = 1;
+    options.runner.max_dispatches_per_pump = 1;
+    options.runner.max_completions_per_pump = 4;
+    options.runner.max_recoveries_per_pump = 1;
+    options.runner.max_in_flight = 2;
+    options.runner.max_pending_recoveries = 4;
+    options.runner.journal_required = true;
+    options.runner.max_retained_results_per_pump = 4;
+    options.require_result_journal = true;
+    options.pump_interval = std::chrono::milliseconds{5};
+    return options;
+}
+
+oly::app::TaskStorageWorker::TaskRevalidatorFactory
+text_revalidator_factory(std::int64_t fixed_now) {
+    return [fixed_now](TaskStore& store, const TaskRunnerOptions& runner)
+               -> std::unique_ptr<TaskResultRevalidator> {
+        auto* postgres = dynamic_cast<PostgresCellStore*>(&store);
+        if (postgres == nullptr) return nullptr;
+        auto clock = [fixed_now] { return UnixMillis{fixed_now}; };
+        return std::make_unique<TextTaskRevalidator>(*postgres, runner.partition,
+                                                     runner.owner_epoch, std::nullopt, clock);
+    };
+}
+
+struct ClosureRow {
+    std::string task_state;
+    std::int64_t generation{};
+    std::int64_t attempt{};
+    std::string receipt_state;
+    bool journal_installed{};
+};
+
+ClosureRow read_closure(Fixture& fixture, const StreamKey& stream, TaskId task) {
+    Args args;
+    args.id(stream.tenant);
+    args.id(task);
+    auto row = sql(fixture.conn,
+        "SELECT t.state::text,t.generation,t.attempt,r.state::text,"
+        "coalesce(j.installed_at_ms IS NOT NULL,false) "
+        "FROM oly_cell.tasks t JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id "
+        "AND r.principal_id=t.origin_principal_id AND r.stream_id=t.stream_id "
+        "AND r.action=t.origin_action AND r.command_id=t.origin_command_id "
+        "LEFT JOIN oly_cell.task_result_journal j ON j.tenant_id=t.tenant_id "
+        "AND j.task_id=t.task_id AND j.stream_id=t.stream_id "
+        "AND j.generation=t.generation AND j.attempt=t.attempt "
+        "WHERE t.tenant_id=$1 AND t.task_id=$2", args);
+    REQUIRE(PQntuples(row) == 1);
+    ClosureRow out;
+    out.task_state = text(row, 0, 0);
+    out.generation = integer(row, 0, 1);
+    out.attempt = integer(row, 0, 2);
+    out.receipt_state = text(row, 0, 3);
+    out.journal_installed = text(row, 0, 4) == "t";
+    return out;
+}
+
+struct ReceiptRow {
+    std::string state;
+    std::string result_code;
+    std::vector<std::byte> result;
+    std::int64_t identity_version{};
+    std::string tenant_hex;
+    std::string stream_hex;
+    std::string principal_hex;
+    std::string action;
+    std::string command_hex;
+    std::int64_t issuer_generation{};
+    std::int64_t issued_at_ms{};
+    std::int64_t admission_until_ms{};
+    std::string authentication_hex;
+    std::string digest_hex;
+};
+
+ReceiptRow read_receipt(Fixture& fixture, const World& world, CommandId command) {
+    Args args;
+    args.id(world.stream.tenant);
+    args.id(world.principal);
+    args.id(world.stream.stream);
+    args.add(model_text_action);
+    args.id(command);
+    auto row = sql(fixture.conn,
+        "SELECT state::text,result_code,encode(result,'hex'),identity_version,"
+        "encode(tenant_id,'hex'),encode(stream_id,'hex'),encode(principal_id,'hex'),action,"
+        "encode(command_id,'hex'),issuer_generation,issued_at_ms,admission_until_ms,"
+        "encode(identity_authentication,'hex'),encode(request_digest,'hex') "
+        "FROM oly_cell.receipts WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 "
+        "AND action=$4 AND command_id=$5", args);
+    REQUIRE(PQntuples(row) == 1);
+    ReceiptRow out;
+    out.state = text(row, 0, 0);
+    out.result_code = text(row, 0, 1);
+    out.result = from_hex(text(row, 0, 2));
+    out.identity_version = integer(row, 0, 3);
+    out.tenant_hex = text(row, 0, 4);
+    out.stream_hex = text(row, 0, 5);
+    out.principal_hex = text(row, 0, 6);
+    out.action = text(row, 0, 7);
+    out.command_hex = text(row, 0, 8);
+    out.issuer_generation = integer(row, 0, 9);
+    out.issued_at_ms = integer(row, 0, 10);
+    out.admission_until_ms = integer(row, 0, 11);
+    out.authentication_hex = text(row, 0, 12);
+    out.digest_hex = text(row, 0, 13);
+    return out;
+}
+
+struct JournalRow {
+    bool installed{};
+    std::string command_hex;
+    std::string action;
+    std::string digest_hex;
+};
+
+JournalRow read_journal(Fixture& fixture, const StreamKey& stream, TaskId task) {
+    Args args;
+    args.id(stream.tenant);
+    args.id(task);
+    auto row = sql(fixture.conn,
+        "SELECT coalesce(installed_at_ms IS NOT NULL,false),"
+        "coalesce(encode(installed_command_id,'hex'),''),"
+        "coalesce(installed_action,''),"
+        "coalesce(encode(installed_request_digest,'hex'),'') "
+        "FROM oly_cell.task_result_journal WHERE tenant_id=$1 AND task_id=$2", args);
+    REQUIRE(PQntuples(row) == 1);
+    JournalRow out;
+    out.installed = text(row, 0, 0) == "t";
+    out.command_hex = text(row, 0, 1);
+    out.action = text(row, 0, 2);
+    out.digest_hex = text(row, 0, 3);
+    return out;
+}
+
+struct FactRow {
+    std::string kind;
+    std::vector<std::byte> payload;
+};
+
+FactRow single_origin_fact(Fixture& fixture, const StreamKey& stream, CommandId command) {
+    Args args;
+    args.id(stream.tenant);
+    args.id(stream.stream);
+    args.id(command);
+    auto row = sql(fixture.conn,
+        "SELECT kind,encode(payload,'hex') FROM oly_cell.facts "
+        "WHERE tenant_id=$1 AND stream_id=$2 AND origin_command_id=$3 "
+        "ORDER BY seq LIMIT 2", args);
+    REQUIRE(PQntuples(row) == 1);
+    FactRow out;
+    out.kind = text(row, 0, 0);
+    out.payload = from_hex(text(row, 0, 1));
+    return out;
+}
+
+std::int64_t count_origin_facts(Fixture& fixture, const StreamKey& stream, CommandId command) {
+    Args args;
+    args.id(stream.tenant);
+    args.id(stream.stream);
+    args.id(command);
+    auto row = sql(fixture.conn,
+        "SELECT count(*) FROM oly_cell.facts WHERE tenant_id=$1 AND stream_id=$2 "
+        "AND origin_command_id=$3", args);
+    REQUIRE(PQntuples(row) == 1);
+    return integer(row, 0, 0);
+}
+
+std::int64_t count_receipts(Fixture& fixture, const World& world, CommandId command) {
+    Args args;
+    args.id(world.stream.tenant);
+    args.id(world.principal);
+    args.id(world.stream.stream);
+    args.add(model_text_action);
+    args.id(command);
+    auto row = sql(fixture.conn,
+        "SELECT count(*) FROM oly_cell.receipts WHERE tenant_id=$1 AND principal_id=$2 "
+        "AND stream_id=$3 AND action=$4 AND command_id=$5", args);
+    REQUIRE(PQntuples(row) == 1);
+    return integer(row, 0, 0);
+}
+
+std::int64_t count_journal_rows(Fixture& fixture, const StreamKey& stream, TaskId task) {
+    Args args;
+    args.id(stream.tenant);
+    args.id(task);
+    auto row = sql(fixture.conn,
+        "SELECT count(*) FROM oly_cell.task_result_journal "
+        "WHERE tenant_id=$1 AND task_id=$2", args);
+    REQUIRE(PQntuples(row) == 1);
+    return integer(row, 0, 0);
+}
+
+bool wait_until_running(const oly::app::TaskStorageWorker& worker,
+                        std::chrono::milliseconds cap) {
+    const auto deadline = std::chrono::steady_clock::now() + cap;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto snapshot = worker.snapshot();
+        if (snapshot.state == oly::app::TaskStorageState::running) return true;
+        if (snapshot.state == oly::app::TaskStorageState::failed || snapshot.lane_exited) {
+            return false;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    return false;
+}
+
+bool wait_until_closure(Fixture& fixture, const StreamKey& stream, TaskId task,
+                        std::chrono::milliseconds cap) {
+    const auto deadline = std::chrono::steady_clock::now() + cap;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto closure = read_closure(fixture, stream, task);
+        if (closure.task_state == "terminal" && closure.receipt_state == "committed" &&
+            closure.journal_installed) {
+            return true;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    return false;
+}
+
+void require_clean_stop(const oly::app::TaskStorageStopReport& report) {
+    CHECK(report.final.lane_exited);
+    CHECK(report.final.state == oly::app::TaskStorageState::stopped);
+    CHECK(report.final.journal_available);
+    CHECK(report.locally_drained);
+    CHECK_FALSE(report.deadline_reached);
+    CHECK(report.final.in_flight == 0);
+    CHECK(report.final.pending_results == 0);
+    CHECK(report.final.pending_recoveries == 0);
+    // After a clean drain the owned handoff is empty but fully readable; every
+    // remaining claim/result would have been transferred here instead.
+    CHECK(report.handoff.collection_error.code.empty());
+    CHECK(report.handoff.known_results.empty());
+    CHECK(report.handoff.unresolved_claims.empty());
+    CHECK(report.final.completed >= 1);
+}
+
+} // namespace
+
+TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
+          "[integration][cell_pg][model_task_worker]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+    apply_worker_migrations(fixture->conn);
+
+    SECTION("worker closure, journal install and idempotent replay") {
+        auto world = seed_world(*fixture);
+        const auto command = fixture->next_id<CommandId>();
+        const SubmitTextTaskRequest request{
+            world.stream, world.principal, command,
+            "close the durable text task loop", task_output_bound};
+        const auto accepted = submit_text(*world.service, request);
+        REQUIRE_FALSE(accepted.replayed);
+        REQUIRE(accepted.receipt.state == CommandState::accepted);
+        REQUIRE(accepted.task.has_value());
+        CHECK(accepted.task->state == TaskState::ready);
+        CHECK(accepted.task->generation == Generation{1});
+        CHECK(accepted.task->attempt == Attempt{0});
+        CHECK(accepted.task->stream == world.stream);
+        CHECK(accepted.task->origin == command);
+        const auto task_id = accepted.task->id;
+        const auto envelope = decode_envelope(accepted.task->input);
+        CHECK(same_identity(accepted.receipt.identity, envelope.origin));
+        CHECK(envelope.origin.key.action == model_text_action);
+        CHECK(envelope.origin.key.resource == world.stream);
+        CHECK(envelope.origin.key.principal == world.principal);
+        CHECK(envelope.origin.key.command == command);
+        CHECK(envelope.origin.issuer_generation == Generation{1});
+        CHECK(envelope.prompt == request.prompt);
+        CHECK(envelope.max_output_bytes == task_output_bound);
+        CHECK(envelope.provider == upstream_provider);
+        CHECK(envelope.model == upstream_model);
+        CHECK(envelope.config_version == config_version);
+        CHECK(envelope.required_permissions == write_permission);
+        CHECK(envelope.admission_guard.partition == world.partition);
+        CHECK(envelope.admission_guard.epoch == world.epoch);
+        CHECK(envelope.admission_guard.expected ==
+              (StreamVersion{Sequence{0}, Revision{0}, Revision{0}, Revision{1}}));
+        CHECK(envelope.admission_guard.required_permissions == write_permission);
+        CHECK(envelope.receipt_retention_ms == 86400000);
+
+        LoopbackServer upstream(upstream_body, 200);
+        upstream.start();
+        auto provider_result = gateway::HttpLLMProvider::create(provider_config(upstream));
+        REQUIRE(provider_result.has_value());
+        auto& provider = **provider_result;
+        auto source = std::make_shared<oly::app::HttpTextCompletionSource>(provider);
+
+        {
+            auto executor = std::make_unique<oly::app::TextTaskExecutor>(
+                source, text_executor_options());
+            oly::app::TaskStorageWorker worker(
+                worker_options(world),
+                oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+                std::move(executor), nullptr,
+                text_revalidator_factory(world.now + 1000));
+            REQUIRE(worker.start());
+            INFO("worker state=" << static_cast<int>(worker.snapshot().state)
+                 << " error=" << worker.snapshot().last_error.code << " / "
+                 << worker.snapshot().last_error.message);
+            REQUIRE(wait_until_running(worker, 2s));
+
+            const bool closed = wait_until_closure(*fixture, world.stream, task_id, 5s);
+            INFO("worker state=" << static_cast<int>(worker.snapshot().state)
+                 << " error=" << worker.snapshot().last_error.code << " / "
+                 << worker.snapshot().last_error.message);
+            REQUIRE(closed);
+
+            const auto closure = read_closure(*fixture, world.stream, task_id);
+            REQUIRE(closure.task_state == "terminal");
+            REQUIRE(closure.generation == 2);
+            REQUIRE(closure.attempt == 1);
+            REQUIRE(closure.receipt_state == "committed");
+            REQUIRE(closure.journal_installed);
+
+            const auto receipt = read_receipt(*fixture, world, command);
+            REQUIRE(receipt.state == "committed");
+            REQUIRE(receipt.result_code == result_code);
+            CHECK(receipt.identity_version ==
+                  static_cast<std::int64_t>(envelope.origin.format));
+            CHECK(receipt.tenant_hex == id_hex(envelope.origin.key.resource.tenant.bytes()));
+            CHECK(receipt.stream_hex == id_hex(envelope.origin.key.resource.stream.bytes()));
+            CHECK(receipt.principal_hex == id_hex(envelope.origin.key.principal.bytes()));
+            CHECK(receipt.action == envelope.origin.key.action);
+            CHECK(receipt.command_hex == id_hex(envelope.origin.key.command.bytes()));
+            CHECK(receipt.issuer_generation == envelope.origin.issuer_generation.value);
+            CHECK(receipt.issued_at_ms == envelope.origin.issued_at.value);
+            CHECK(receipt.admission_until_ms == envelope.origin.admission_until.value);
+            CHECK(receipt.authentication_hex == envelope.origin.authentication.str());
+            CHECK(receipt.digest_hex == envelope.digest.hash.str());
+
+            const auto decoded = decode_text_task_result(
+                std::span<const std::byte>(receipt.result.data(), receipt.result.size()));
+            REQUIRE(decoded);
+            CHECK(decoded->output == upstream_text);
+            CHECK(decoded->provider == upstream_provider);
+            CHECK(decoded->model == envelope.model);
+            REQUIRE(decoded->input_tokens.has_value());
+            REQUIRE(decoded->output_tokens.has_value());
+            CHECK(*decoded->input_tokens == upstream_input_tokens);
+            CHECK(*decoded->output_tokens == upstream_output_tokens);
+
+            const auto journal = read_journal(*fixture, world.stream, task_id);
+            CHECK(journal.installed);
+            CHECK(journal.command_hex == id_hex(envelope.origin.key.command.bytes()));
+            CHECK(journal.action == envelope.origin.key.action);
+            CHECK(journal.digest_hex == envelope.digest.hash.str());
+
+            REQUIRE(count_origin_facts(*fixture, world.stream, command) == 1);
+            const auto fact = single_origin_fact(*fixture, world.stream, command);
+            CHECK(fact.kind == observed_fact_kind);
+            CHECK(to_hex(std::span<const std::byte>(fact.payload.data(), fact.payload.size())) ==
+                  to_hex(std::span<const std::byte>(receipt.result.data(),
+                                                   receipt.result.size())));
+            CHECK(count_receipts(*fixture, world, command) == 1);
+            CHECK(upstream.requests() == 1);
+
+            // Same command + digest replay the original task and terminal receipt; the
+            // model must not be called a second time.
+            const auto replayed = submit_text(*world.service, request);
+            CHECK(replayed.replayed);
+            CHECK(replayed.receipt.state == CommandState::committed);
+            CHECK(same_identity(replayed.receipt.identity, envelope.origin));
+            CHECK(replayed.receipt.digest == envelope.digest);
+            REQUIRE(replayed.task.has_value());
+            CHECK(replayed.task->id == task_id);
+            CHECK(replayed.task->state == TaskState::terminal);
+            CHECK(replayed.task->generation == Generation{2});
+            CHECK(replayed.task->attempt == Attempt{1});
+            CHECK(replayed.receipt.result == receipt.result);
+            CHECK(upstream.requests() == 1);
+            CHECK(count_receipts(*fixture, world, command) == 1);
+            CHECK(count_origin_facts(*fixture, world.stream, command) == 1);
+            CHECK(count_journal_rows(*fixture, world.stream, task_id) == 1);
+
+            const auto stopped = worker.stop(
+                oly::app::TaskStorageWorker::Clock::now() + 2s);
+            REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+            const auto& report = stopped.get();
+            worker.join();
+            require_clean_stop(report);
+        }
+    }
+
+    SECTION("retained result is revalidated and installed without a second upstream request") {
+        auto world = seed_world(*fixture);
+        const auto command_a = fixture->next_id<CommandId>();
+        const SubmitTextTaskRequest request_a{
+            world.stream, world.principal, command_a,
+            "first task that produces the retained baseline", task_output_bound};
+        const auto accepted_a = submit_text(*world.service, request_a);
+        REQUIRE_FALSE(accepted_a.replayed);
+        REQUIRE(accepted_a.task.has_value());
+        REQUIRE(accepted_a.task->state == TaskState::ready);
+        const auto task_a = accepted_a.task->id;
+        const auto envelope_a = decode_envelope(accepted_a.task->input);
+        CHECK(envelope_a.origin.key.command == command_a);
+
+        LoopbackServer upstream(upstream_body, 200);
+        upstream.start();
+        auto provider_result = gateway::HttpLLMProvider::create(provider_config(upstream));
+        REQUIRE(provider_result.has_value());
+        auto& provider = **provider_result;
+        auto source = std::make_shared<oly::app::HttpTextCompletionSource>(provider);
+
+        {
+            auto executor = std::make_unique<oly::app::TextTaskExecutor>(
+                source, text_executor_options());
+            oly::app::TaskStorageWorker worker(
+                worker_options(world),
+                oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+                std::move(executor), nullptr,
+                text_revalidator_factory(world.now + 1000));
+            REQUIRE(worker.start());
+            INFO("worker state=" << static_cast<int>(worker.snapshot().state)
+                 << " error=" << worker.snapshot().last_error.code << " / "
+                 << worker.snapshot().last_error.message);
+            REQUIRE(wait_until_running(worker, 2s));
+            const bool closed = wait_until_closure(*fixture, world.stream, task_a, 5s);
+            INFO("worker state=" << static_cast<int>(worker.snapshot().state)
+                 << " error=" << worker.snapshot().last_error.code << " / "
+                 << worker.snapshot().last_error.message);
+            REQUIRE(closed);
+            const auto closure_a = read_closure(*fixture, world.stream, task_a);
+            REQUIRE(closure_a.task_state == "terminal");
+            REQUIRE(closure_a.receipt_state == "committed");
+            REQUIRE(closure_a.journal_installed);
+            CHECK(upstream.requests() == 1);
+
+            const auto stopped = worker.stop(
+                oly::app::TaskStorageWorker::Clock::now() + 2s);
+            REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+            const auto& report = stopped.get();
+            worker.join();
+            require_clean_stop(report);
+        }
+        REQUIRE(upstream.requests() == 1);
+
+        // A second task is admitted by the real service, claimed and dispatched by the
+        // public store boundary, then left dispatch-only: no executor ever sees it.
+        const auto command_b = fixture->next_id<CommandId>();
+        const SubmitTextTaskRequest request_b{
+            world.stream, world.principal, command_b,
+            "second task left dispatch-only for recovered installation", task_output_bound};
+        const auto accepted_b = submit_text(*world.service, request_b);
+        REQUIRE_FALSE(accepted_b.replayed);
+        REQUIRE(accepted_b.task.has_value());
+        CHECK(accepted_b.task->state == TaskState::ready);
+        const auto task_b = accepted_b.task->id;
+        const auto envelope_b = decode_envelope(accepted_b.task->input);
+        CHECK(envelope_b.origin.key.command == command_b);
+        CHECK(envelope_b.admission_guard.expected ==
+              (StreamVersion{Sequence{1}, Revision{0}, Revision{0}, Revision{1}}));
+
+        auto manual = open_manual_store(world.dsn);
+        // Claim after the admitted ready time but well before the execution deadline.
+        const auto claim_now = UnixMillis{db_now(*fixture) + 1000};
+        auto claims = manual->claim_due(world.partition, world.epoch, claim_now,
+                                        UnixMillis{claim_now.value + 60000}, 1);
+        REQUIRE(claims);
+        REQUIRE(claims->size() == 1);
+        REQUIRE(claims->front().task.id == task_b);
+        auto claim = std::move(claims->front());
+        REQUIRE(claim.generation == Generation{2});
+        REQUIRE(claim.task.attempt == Attempt{1});
+
+        const TaskDispatchIntent intent{
+            TaskClaimRef{claim.task.id, claim.task.stream, world.epoch, claim.generation,
+                         claim.task.attempt},
+            "openai-http-text", "recovery-effect-v1", false};
+        auto begun = manual->begin_dispatch(intent);
+        REQUIRE(begun.observation == TaskBoundaryObservation::confirmed);
+        auto sent = manual->confirm_dispatch_sent(intent);
+        REQUIRE(sent.observation == TaskBoundaryObservation::confirmed);
+
+        TextTaskResult payload;
+        payload.output = upstream_text;
+        payload.provider = upstream_provider;
+        payload.model = envelope_b.model;
+        payload.input_tokens = upstream_input_tokens;
+        payload.output_tokens = upstream_output_tokens;
+        auto encoded_result = encode_text_task_result(payload);
+        REQUIRE(encoded_result);
+
+        CommitBatch batch;
+        batch.identity = envelope_b.origin;
+        batch.digest = envelope_b.digest;
+        batch.guard = envelope_b.admission_guard;
+        batch.guard.required_permissions = envelope_b.required_permissions;
+        batch.now = claim_now;
+        batch.terminal_state = CommandState::committed;
+        batch.result_code = result_code;
+        batch.result = *encoded_result;
+        batch.retain_until = UnixMillis{claim_now.value + envelope_b.receipt_retention_ms};
+        batch.lifecycle = Lifecycle::active;
+        FactDraft fact;
+        fact.event = fixture->next_id<EventId>();
+        fact.schema_version = 1;
+        fact.kind = observed_fact_kind;
+        fact.payload = *encoded_result;
+        batch.facts.push_back(std::move(fact));
+        REQUIRE(validate_batch(batch));
+
+        TaskKnownResult known;
+        known.claim = claim;
+        known.intent = intent;
+        known.completion.kind = TaskCompletion::Kind::delivered;
+        known.completion.task = claim.task.id;
+        known.completion.stream = claim.task.stream;
+        known.completion.generation = claim.generation;
+        known.completion.result = batch;
+        auto known_payload = encode_task_known_result(known);
+        REQUIRE(known_payload);
+        TaskResultRecord record{intent.claim, task_result_codec_version, *known_payload,
+                                sha256(*known_payload)};
+        auto retained = manual->retain_result(record);
+        REQUIRE(retained.observation == TaskBoundaryObservation::confirmed);
+        auto page = manual->scan_retained_results(world.partition, world.epoch, 4);
+        REQUIRE(page);
+        REQUIRE(page->records.size() == 1);
+        CHECK(page->records.front().payload == *known_payload);
+        CHECK_FALSE(read_journal(*fixture, world.stream, task_b).installed);
+        manual.reset();
+
+        {
+            auto executor = std::make_unique<oly::app::TextTaskExecutor>(
+                source, text_executor_options());
+            oly::app::TaskStorageWorker worker(
+                worker_options(world),
+                oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+                std::move(executor), nullptr,
+                text_revalidator_factory(world.now + 1000));
+            REQUIRE(worker.start());
+            INFO("worker state=" << static_cast<int>(worker.snapshot().state)
+                 << " error=" << worker.snapshot().last_error.code << " / "
+                 << worker.snapshot().last_error.message);
+            REQUIRE(wait_until_running(worker, 2s));
+            const bool closed = wait_until_closure(*fixture, world.stream, task_b, 5s);
+            INFO("worker state=" << static_cast<int>(worker.snapshot().state)
+                 << " error=" << worker.snapshot().last_error.code << " / "
+                 << worker.snapshot().last_error.message);
+            REQUIRE(closed);
+            CHECK(upstream.requests() == 1);
+
+            const auto closure_b = read_closure(*fixture, world.stream, task_b);
+            REQUIRE(closure_b.task_state == "terminal");
+            REQUIRE(closure_b.generation == 2);
+            REQUIRE(closure_b.attempt == 1);
+            REQUIRE(closure_b.receipt_state == "committed");
+            REQUIRE(closure_b.journal_installed);
+
+            const auto receipt_b = read_receipt(*fixture, world, command_b);
+            REQUIRE(receipt_b.state == "committed");
+            REQUIRE(receipt_b.result_code == result_code);
+            CHECK(receipt_b.identity_version ==
+                  static_cast<std::int64_t>(envelope_b.origin.format));
+            CHECK(receipt_b.tenant_hex == id_hex(envelope_b.origin.key.resource.tenant.bytes()));
+            CHECK(receipt_b.stream_hex == id_hex(envelope_b.origin.key.resource.stream.bytes()));
+            CHECK(receipt_b.principal_hex == id_hex(envelope_b.origin.key.principal.bytes()));
+            CHECK(receipt_b.action == envelope_b.origin.key.action);
+            CHECK(receipt_b.command_hex == id_hex(envelope_b.origin.key.command.bytes()));
+            CHECK(receipt_b.issuer_generation == envelope_b.origin.issuer_generation.value);
+            CHECK(receipt_b.issued_at_ms == envelope_b.origin.issued_at.value);
+            CHECK(receipt_b.admission_until_ms == envelope_b.origin.admission_until.value);
+            CHECK(receipt_b.authentication_hex == envelope_b.origin.authentication.str());
+            CHECK(receipt_b.digest_hex == envelope_b.digest.hash.str());
+
+            const auto decoded_b = decode_text_task_result(
+                std::span<const std::byte>(receipt_b.result.data(), receipt_b.result.size()));
+            REQUIRE(decoded_b);
+            CHECK(decoded_b->output == upstream_text);
+            CHECK(decoded_b->provider == upstream_provider);
+            CHECK(decoded_b->model == envelope_b.model);
+            REQUIRE(decoded_b->input_tokens.has_value());
+            REQUIRE(decoded_b->output_tokens.has_value());
+            CHECK(*decoded_b->input_tokens == upstream_input_tokens);
+            CHECK(*decoded_b->output_tokens == upstream_output_tokens);
+
+            const auto journal_b = read_journal(*fixture, world.stream, task_b);
+            CHECK(journal_b.installed);
+            CHECK(journal_b.command_hex == id_hex(envelope_b.origin.key.command.bytes()));
+            CHECK(journal_b.action == envelope_b.origin.key.action);
+            CHECK(journal_b.digest_hex == envelope_b.digest.hash.str());
+
+            REQUIRE(count_origin_facts(*fixture, world.stream, command_b) == 1);
+            const auto fact_b = single_origin_fact(*fixture, world.stream, command_b);
+            CHECK(fact_b.kind == observed_fact_kind);
+            CHECK(to_hex(std::span<const std::byte>(fact_b.payload.data(),
+                                                    fact_b.payload.size())) ==
+                  to_hex(std::span<const std::byte>(receipt_b.result.data(),
+                                                   receipt_b.result.size())));
+            CHECK(count_receipts(*fixture, world, command_b) == 1);
+            CHECK(count_journal_rows(*fixture, world.stream, task_b) == 1);
+            CHECK(upstream.requests() == 1);
+
+            const auto stopped = worker.stop(
+                oly::app::TaskStorageWorker::Clock::now() + 2s);
+            REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+            const auto& report = stopped.get();
+            worker.join();
+            require_clean_stop(report);
+            CHECK(report.final.revalidated >= 1);
+        }
+        CHECK(upstream.requests() == 1);
+    }
+}

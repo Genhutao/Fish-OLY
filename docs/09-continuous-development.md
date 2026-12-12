@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-12。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-13。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 当前状态
 
@@ -12,9 +12,10 @@
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
+| N2 · 纯文本任务组件 | 原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory 已通过真实 HTTP+PG 闭环及重启安装；详见下方 | 正式入口仍 demo-only；宿主持久交接、积压额度、任务费用、取消 API 与 WS 完成通知未完成 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–5 的 14 张非空表逻辑恢复已通过 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–6 的 15 张非空表逻辑恢复已通过 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
@@ -58,16 +59,29 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 `schema/0006_task_result_journal.sql` 新增 immutable 16 MiB/record known-result journal，分页每页最多 64 条；retain 验证当前 ACTIVE epoch、origin ACL 与 exact generation/attempt，并阻止 outstanding 结果的 recover/retry/unknown/dispatch（含 sent replay）。prepare rejection 可没有 attempt。bounded versioned big-endian codec 覆盖完整 `TaskKnownResult` 与 16 字段 `CommitBatch`。runner 先 journal-confirm retain 再 install，未决则缓存重试；install 与精确 terminal receipt 同事务标记 installed，无独立 ack，旧 terminal receipt 不可确认。restart 仅有界扫描，并仅在显式 business revalidator 重验后安装；无 callback 不用旧 guard、不出网。已确认结果的版本冲突可进入显式重验证，原 journal payload 不变。无本地 active slot 的恢复路径在调用安装前接管原证据和完整 fresh 命令，UnknownCommit、异常或记录已提交后消失都按同一完整命令继续确认，并可通过 handoff 的 `requires_revalidation` 阻止直接安装旧 guard。worker 默认 require journal/readiness probe，shutdown 有界 flush 失败时 owned report 保留 handoff，`take_handoff` 不访问 PostgreSQL。详情见 07 §6.2。
 
-定向 **69 tests / 11881 assertions** 通过（含真实 PostgreSQL restart/fresh-owner 三用例）。最终 Release CTest **17/17** 通过、111.08 s（PG 46.85 s），**771 个用例、385699 条断言、无 SKIP**；三项 DSN 均显式设置。生产模型未接线、无通用 business revalidator；external completion 到 retain 前崩溃仍可能保持 unknown。**N2 仍未完成。**
+定向 **69 tests / 11881 assertions** 通过（含真实 PostgreSQL restart/fresh-owner 一个 TEST_CASE、三个 SECTION）。最终 Release CTest **17/17** 通过、111.08 s（PG 46.85 s），**771 个用例、385699 条断言、无 SKIP**；三项 DSN 均显式设置。生产模型未接线、无通用 business revalidator；external completion 到 retain 前崩溃仍可能保持 unknown。**N2 仍未完成。**
+
+## 纯文本模型任务组件（已验收）
+
+`CellService::submit_text_task` 与 `POST /v1/cell/streams/{stream}/model-tasks` 通过同一事务写入 accepted receipt、inbox 与 ready task。重放按完整 origin 查唯一原 task，并在事务内重验当前 ACL/lifecycle；缺失或多义关联拒绝。provider/model/config_version 由可信装配固定并进入摘要与版本化 envelope，输入/result codec 严格检查长度、UTF-8、版本和尾随数据。文本任务不把身份受理窗作为 execution_deadline，受理窗过期不撤销已接受任务的执行资格。
+
+`TextTaskExecutor` 绑定可信配置三元组后才可外拨，max_in_flight 为 1..32，所有待发布/就绪结果合计不超过 64。外拨前预分配完整业务批次、结果/fact 缓冲及转移载体；取得成功结果之后的物化、取消与所有权交接不再分配。`HttpLLMProvider::take_or_abort noexcept` 原子关闭发布，保留已经发表的结果，即使取消调度分配失败也不允许结果复活。缺失 usage 保持 absent，传输/上游错误保留外部效果 unknown，不声称供应商幂等或安全重送。
+
+纯文本 `TextTaskRevalidator` 严格校验原身份、摘要、配置、输出及唯一 `model.text.completed` fact，拒绝附带 ACL、state、task、outbox 或账本变更；读取当前 ACTIVE owner/ACL/head 后才生成 fresh guard，原证据不变。worker 的 revalidator factory 在存储车道绑定同一 store，启动失败不进入 running。真实回环 OpenAI-compatible HTTP+PG 覆盖受理→执行→journal→安装→重放，以及新 worker 对保留结果再验证安装；恢复不再次请求上游。分区级扫描测试显式选未分配分区，避免积累夹具跨租户撞分区。
+
+**正式入口仍 demo-only，未开放文本任务启动配置。** 宿主尚未持久接管全部停机/异常出口的 handoff，尤其原结果 codec 不包含 `pending_install_confirmation`，持久化时必须独立保留完整 fresh 安装批次。打印 handoff、join 或计数不构成接管。积压额度、任务费用、取消 API、WS 完成通知及远端真实供应商服务均未验收；N2 未完成。
 
 ## 最新验证
 
+- **纯文本组件最终全量**：Release CTest 17/17、126.46 s（PG 60.86 s），818 个用例/967082 条断言，无测试 SKIP；三项专用 PG DSN 均显式启用。定向含 executor、HTTP 和真实 PG，共 71 个用例/552177 条断言通过。最终 close/ownership 专项静态审查无新增发现；此结论受同车道、源关闭和生命周期契约约束。
+
 - **结果日志最终全量（含 0006 与 recovery 所有权修复）**：Release CTest 17/17 通过、111.08 s（PG 46.85 s），771 个用例/385699 条断言，无 SKIP；`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 三项 DSN 均显式。定向 69 个用例/11881 条断言通过。
-- **恢复演练扩展**：schema1–6 fixture 7/7 通过、5.354 s，journal retained=1/installed=1 与 FK `23503` 实际校验；source schema6 非空快照仍待单独执行。
+- **恢复演练扩展**：schema1–6 fixture 7/7 通过、5.354 s，journal retained=1/installed=1 与 FK `23503` 实际校验。
+- **source schema6 逻辑恢复**：对停止写入的专用源库执行逻辑备份/新库恢复成功；migration 1–6、15 张表全非空（`task_result_journal` 126 行），custom archive 1,155,000 bytes，schema/migrations/全行 hash 一致；临时恢复库按报告保留，UUID 与临时详单不入文档。仅证明 logical restore，不覆盖 HA/PITR、外部 keyring 或 role。
 - **核心历史回归（不含 CLI 新增测试及 0006）**：定向 54 个用例/6078 条断言通过；Release 全量 CTest 17/17、98.82 s（PG 35.05 s），732 个用例/376400 条断言，无 SKIP。`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 三项 DSN 均显式，普通 PG、deadline/断连与连接池故障测试实际启用。
 - **CLI 专项**：build 与 9 个用例/208 条断言通过；真实 exe 29 项通过，覆盖 first/replay/changed-limit conflict，used/reserved 保持 17/9，输出无 secret。
 - **上批最终全量（不含当前 0006）**：Release CTest 17/17 通过、99.45 s（PG 36.02 s），741 个用例、376645 条断言，无 SKIP；包含 CLI 新增 9 个测试。`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 三项 DSN 均显式设置。
-- **逻辑恢复证据（migration 1–5，不含 0006）**：PostgreSQL 18.4 的最后一次 source 只读 restore 成功；migration 1–5、14 tables 全非空，包含 `authority_provisions` 2 行，custom 归档 664610 bytes。source 无 sequence，sequence 恢复由独立 fixture 证明；脚本 7/7 真实独立库测试通过，FK 负例实际 SQLSTATE `23503`。临时数据库 UUID 详单不入文档。
+- **逻辑恢复证据（migration 1–5，历史）**：PostgreSQL 18.4 的 source 只读 restore 成功；migration 1–5、14 tables 全非空，包含 `authority_provisions` 2 行，custom 归档 664610 bytes。source 无 sequence，sequence 恢复由独立 fixture 证明；脚本 7/7 真实独立库测试通过，FK 负例实际 SQLSTATE `23503`。临时数据库 UUID 详单不入文档。该轮不含 0006，当前 schema6 证据见上。
 - **定向证据**：N1 API 40 个用例/35178 条断言；deadline 5/279；`[pool]` 14/4051（含既有 writer pool 用例）；memory identity 10/484；versioned review 11/638，两记忆组件独立复验 21/1122；最终 `[task_runner]` 26/2632（真实 PG 已启用）。各定向集合有自己的范围，不能相加后作为新增或全量用例总数。
 - **测试布局**：当前为 16 个普通分片加 `oly.pg`，使用独立工作目录，默认串行；门禁和 schema 通过 `OLY_SOURCE_ROOT`/`OLY_PG_SCHEMA_FILE` 定位。用例、断言及实际运行/SKIP 状态以当轮输出为准，不硬编码不可靠的源码声明总数。
 - **故障测试启用**：deadline/断连与 pool 故障用例分别要求显式 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、`dbname=oly_continuous_test` 的专用回环数据库；不设则显式 SKIP，不能拿普通 `OLY_PG_DSN` 的成功代替故障验收。故障注入不得指向业务库。
@@ -75,10 +89,10 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 ## 接续工作与约束
 
-本批 0006 结果日志与恢复演练测试均已提交，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
+本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
 1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。继续实现数据库 role isolation；生产入口仍 demo-only，生产装配与同语义容量证据仍待做，不宣称跨分区总额度。
-2. **N2 其余出口**：下一片为生产纯文本模型任务闭环：原子持久受理（receipt/inbox/ready task 同事务）、版本化任务输入 envelope、真实 HTTP 模型 executor、显式业务 revalidator、宿主消费 owned handoff 与真实启动装配。随后为 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描、epoch recovery 与 0006 已提交验收，N2 整体仍未完成。
+2. **N2 其余出口**：纯文本任务组件闭环已验收；下一片优先实现宿主持久接管 owned handoff（完整原证据、exact fresh 安装批次及 unresolved claims），覆盖正常 stop、启动后异常、timeout+join 和 flush 失败后再推进正式启动装配。随后为 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描、epoch recovery 与 0006 已提交验收，N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 

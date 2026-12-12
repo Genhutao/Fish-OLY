@@ -61,6 +61,10 @@ public:
     // shutdown. Backpressure must prevent overflow; known results must never be dropped.
     static constexpr std::uint32_t completion_capacity = 64;
     // Non-blocking drain. Returns at most `limit` completions and never waits.
+    // Caller supplies an empty out, or reserves at least limit
+    // additional slots in a nonempty out. The runner always clears its reserved buffer.
+    // Violating this precondition may throw before collection and is excluded from the
+    // following progress guarantee.
     // On exception, ownership already appended to out stays with the caller. If any
     // completion remains publishable, an exceptional call MUST transfer at least one
     // completion to out. Empty output (even on exception) proves none remain ready.

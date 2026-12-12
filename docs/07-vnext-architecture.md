@@ -1,6 +1,6 @@
 # OLY VNext · 架构契约
 
-**状态：目标契约，N0 与后续局部切片已实现；整体架构、容量与 HA 尚未完成验收。修订：2026-12-12。** 本文约束后续设计与实现；现行代码的能力、例外和历史基准分别见 [02-runtime.md](02-runtime.md)、[06-scale-architecture-audit.md](06-scale-architecture-audit.md)。[08-development-roadmap.md](08-development-roadmap.md) 定义执行顺序，[09-continuous-development.md](09-continuous-development.md) 记录当前状态与关键验收证据。文档修订不改变当前 API、数据格式或部署行为。
+**状态：目标契约，N0 与后续局部切片已实现；整体架构、容量与 HA 尚未完成验收。修订：2026-12-13。** 本文约束后续设计与实现；现行代码的能力、例外和历史基准分别见 [02-runtime.md](02-runtime.md)、[06-scale-architecture-audit.md](06-scale-architecture-audit.md)。[08-development-roadmap.md](08-development-roadmap.md) 定义执行顺序，[09-continuous-development.md](09-continuous-development.md) 记录当前状态与关键验收证据。文档修订不改变当前 API、数据格式或部署行为。
 
 本文中的“必须 / 不得”是验收要求，“建议 / 候选”是可替换设计。契约编号用于追踪代码和行为测试，不要求复制本文的对象、表名或线程布局。旧实现和旧测试不自动构成兼容义务；已对外发布的行为通过显式版本和迁移处理。
 
@@ -173,7 +173,7 @@ reactor 和活跃 lane 不执行同步磁盘、全史重放、长计算或阻塞
 
 `e569a84` 已提交 `TaskStorageWorker`：独立 1 条线程，注入 TaskStore factory/executor，PostgreSQL factory 在线程内打开独立单槽 store。control 队列默认 32、允许 1..1024，tick 合并，quiesce 为优先且可合并的屏障。stop 使用 steady-clock deadline，重复请求只可缩短期限，仅在 pump 之间检查，不能抢占当前阻塞调用；逐查询期限不保证整笔事务、启动、join 或总停机期限。stop report future 持有 owned handoff，已知结果保留原 claim/intent/completion，未决项保留 claim ref；宿主必须保留 future 并消费结果。handoff 只转移进程内所有权，不是 durable 结果交付；join 只证明线程退出，不代表业务完成，locally_drained 也不证明持久 ready/unknown 已收束。尚无生产模型任务接线。
 
-runner 在 poll 抛异常时保留已输出的部分结果，prepare rejection 保留完整业务结果批次，start 前先登记可能已发送的 active 项。`take_handoff() noexcept` 使用 open 时预分配容量，不分配也不调用存储。executor 的 `completion_capacity=64` 约束已排队及停机期间可发布的全部结果（含重复/迟到项）；异常 poll 如仍有可发布项必须交出至少一项，空 poll 证明没有就绪结果。cancel 返回前封闭该任务的 publication，保留已知结果并使其立即可 poll，之后不得再发布；每次 start 最多发布一个 completion，新 start 才重开发布资格。worker 收尾依赖这一契约。
+runner 在 poll 抛异常时保留已输出的部分结果，prepare rejection 保留完整业务结果批次，start 前先登记可能已发送的 active 项。`take_handoff() noexcept` 使用 open 时预分配容量，不分配也不调用存储。executor 的 `completion_capacity=64` 约束已排队及停机期间可发布的全部结果（含重复/迟到项）；poll 调用方须提供空 out，或预留至少 limit 个额外槽位，runner 始终清空其预留缓冲。违反容量前置条件可在收集前抛错，不适用后续进度保证。其余异常 poll 如仍有可发布项必须交出至少一项，空 poll 证明没有就绪结果。cancel 返回前封闭该任务的 publication，保留已知结果并使其立即可 poll，之后不得再发布；每次 start 最多发布一个 completion，新 start 才重开发布资格。worker 收尾依赖这一契约。
 
 `d6509e6` 已提交线程预算，新增 `cell_io`、`strict_read`、`task_storage`；API library 入口自身拒绝 `cell.io_threads > 64`（允许 0..64），不只依赖 CLI 检查。预算登记不代表已接入生产模型任务。
 
@@ -210,6 +210,8 @@ versioned 大端 bounded codec 编解码完整 `TaskKnownResult` 与 `CommitBatc
 重启后仅按当前 epoch 有界扫描 outstanding；只有显式装配的 `TaskResultRevalidator` 读取当前 authority 与完整业务状态并给出可安装 batch 时才尝试安装。没有 callback 时不安装、不用旧 guard、不发外部请求。扫描在没有本地 active slot 时，会先接管解码的原结果证据和完整 fresh 安装命令，再调用安装：UnknownCommit、适配器异常，或事务已提交导致记录从 outstanding 消失，都继续按同一完整命令核对；不再重新调用业务重验证生成另一批命令。handoff 的 `requires_revalidation` 标明原 guard 不得直接安装。journal_confirmed 的本地结果在版本冲突后可进入显式 revalidator，但原 journal payload 与 completion 不会被改写。
 
 `TaskStorageWorker` 默认要求 journal 并在 readiness probe 失败时不进入 running；shutdown 在 storage lane 做有界 flush，失败时 owned report 仍保留 handoff，`take_handoff()` 本身不访问 PostgreSQL。
+
+纯文本任务组件已通过实际回环 HTTP+PG 验收：同事务受理 receipt/inbox/ready task、严格有界 envelope/result、配置三元组绑定的 HTTP executor、同存储车道 factory 与纯文本 business revalidator。外拨前预分配结果批次，成功取结果后的物化和取消交接不再分配；源 `take_or_abort noexcept` 关闭 publication 时返回已经发表的结果。重验证只允许纯文本结果与唯一完成 fact，并读取当前 owner/ACL/head；不允许凭已知模型输出携带其他业务修改。缺失 usage 不当成零，外部未知不盲重发。此处仅接受组件能力；正式入口仍 demo-only，宿主需独立持久保存原证据及 exact `pending_install_confirmation`，方可消费 stop report。验证数字及剩余边界见 09。
 
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 

@@ -197,7 +197,8 @@ endif()
 # PostgreSQL CellStore 集成测试：模块存在才编译；无 OLY_PG_DSN 时用例显式 SKIP。
 if(TARGET Oly::cell_pg)
     target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp unit/test_cell_pg_deadline.cpp
-        unit/test_cell_pg_pool.cpp unit/test_cell_provision.cpp unit/test_cell_task_result_journal.cpp)
+        unit/test_cell_pg_pool.cpp unit/test_cell_provision.cpp unit/test_cell_task_result_journal.cpp
+        unit/test_cell_task_admission_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
     if(WIN32 AND PostgreSQL_ROOT)
         set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
@@ -208,6 +209,7 @@ endif()
 if(TARGET Oly::cell_svc)
     target_sources(oly_tests PRIVATE unit/test_cell_service.cpp unit/test_cell_task_runner.cpp
         unit/test_cell_task_runner_scope.cpp unit/test_cell_dispatch_acl.cpp unit/test_task_result_codec.cpp
+        unit/test_text_task_envelope.cpp unit/test_text_task_revalidator_pg.cpp
         unit/test_task_result_recovery_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
@@ -223,11 +225,20 @@ if(TARGET Oly::task_storage_worker)
     target_link_libraries(oly_tests PRIVATE Oly::task_storage_worker)
 endif()
 
+if(TARGET Oly::text_task_executor)
+    target_sources(oly_tests PRIVATE unit/test_text_task_executor.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::text_task_executor)
+    if(TARGET Oly::task_storage_worker)
+        target_sources(oly_tests PRIVATE golden/test_cell_model_task_pg.cpp)
+    endif()
+endif()
+
 # Real-PG HTTP/WS e2e uses the exact same gateway library as oly-server.
 # Keep both optional dependencies gated; missing OLY_PG_DSN is handled with SKIP.
 if(TARGET Oly::api AND TARGET Oly::cell_gateway)
     target_sources(oly_tests PRIVATE
         golden/test_cell_api_pg.cpp
+        golden/test_cell_model_task_api.cpp
         unit/test_cell_service_gateway.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_gateway)
 endif()
