@@ -4,6 +4,7 @@
 #include "oly/core/hash.hpp"
 
 #include <algorithm>
+#include <type_traits>
 #include <utility>
 
 namespace oly::memory {
@@ -171,11 +172,30 @@ Result<IdentityRegistrationResult> IdentityRegistry::apply(const IdentityRegistr
         (by_legacy != by_legacy_.end() && by_legacy->second != binding.memory)) {
         return unexpected(err("memory.identity_binding_conflict", "scope binding is not one-to-one"));
     }
-    // All semantic validation precedes any mutation. Single writer, like memory::Store.
-    by_id_.emplace(id_key, binding);
-    by_legacy_.emplace(legacy_key, binding.memory);
-    commands_.emplace(command, fact);
-    return IdentityRegistrationResult{binding, false};
+    // Prepare the return value before changing any map; returning it cannot throw.
+    Result<IdentityRegistrationResult> result{IdentityRegistrationResult{binding, false}};
+    static_assert(std::is_nothrow_move_constructible_v<decltype(result)>);
+    static_assert(std::is_nothrow_destructible_v<IdentityRegistration>);
+    static_assert(std::is_nothrow_destructible_v<IdentityBinding>);
+
+    // Single writer. Each try_emplace leaves its map unchanged on failure. Keep
+    // iterators so rollback neither allocates nor compares keys, and erase only
+    // nodes created by this command (an identical binding may already exist).
+    const auto installed_command = commands_.try_emplace(command, fact).first;
+    auto installed_id = by_id_.end();
+    bool inserted_id = false;
+    try {
+        const auto [position, inserted] = by_id_.try_emplace(id_key, binding);
+        installed_id = position;
+        inserted_id = inserted;
+        // Last potentially throwing step: no legacy rollback is needed after success.
+        by_legacy_.try_emplace(legacy_key, binding.memory);
+    } catch (...) {
+        if (inserted_id) by_id_.erase(installed_id);
+        commands_.erase(installed_command);
+        throw;
+    }
+    return result;
 }
 
 Result<IdentityRegistrationResult> IdentityRegistry::replay(const events::EventEnvelope& event) {

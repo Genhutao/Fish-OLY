@@ -199,6 +199,33 @@ TEST_CASE("Memory bindings enforce one-to-one registration before changing state
     REQUIRE(registry.size() == 2);
 }
 
+TEST_CASE("Memory identical bindings retain both distinct command replay records",
+          "[unit][memory][identity]") {
+    const auto first = registration(binding());
+    const auto second = registration(first.binding, 10);
+    IdentityRegistry registry;
+    REQUIRE(registry.apply(first));
+    const auto result = registry.apply(second);
+    REQUIRE(result);
+    REQUIRE_FALSE(result->replayed);
+    REQUIRE(result->binding == first.binding);
+    REQUIRE(registry.size() == 1);
+    REQUIRE(registry.resolve(first.binding.scope, first.binding.memory).value() == first.binding);
+    REQUIRE(registry.resolve_legacy(first.binding.scope, first.binding.legacy_fingerprint).value() ==
+            first.binding);
+    REQUIRE(registry.apply(first)->replayed);
+    REQUIRE(registry.apply(second)->replayed);
+
+    // The second command must have its own replay record even though neither
+    // binding index needed a new node.
+    auto changed = first.binding;
+    changed.memory = registry_id<MemoryId>(11);
+    changed.legacy_fingerprint = registry_fingerprint(12);
+    REQUIRE(registry.apply(registration(changed, 10)).error().code == "memory.identity_conflict");
+    REQUIRE(registry.size() == 1);
+    REQUIRE(registry.apply(second)->replayed);
+}
+
 TEST_CASE("Memory scope equality keeps all tenant owner persona and session bytes",
           "[unit][memory][identity][scope]") {
     const auto base = binding();
