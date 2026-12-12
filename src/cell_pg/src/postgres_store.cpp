@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -1601,30 +1602,83 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
 }
 
 struct PostgresCellStore::Impl {
-    explicit Impl(PostgresStoreOptions options_in) : options(std::move(options_in)) {}
+    struct Slot {
+        explicit Slot(const PostgresStoreOptions& options_in) : options(options_in) {}
 
-    Result<void> ensure_connected() {
-        if (conn && !conn->unusable && PQstatus(conn->raw) == CONNECTION_OK) {
-            if (PQtransactionStatus(conn->raw) == PQTRANS_IDLE) return {};
-            // A previous operation must never leak an open transaction into the next call.
-            abort_transaction(*conn);
-            if (!conn->unusable && PQstatus(conn->raw) == CONNECTION_OK &&
-                PQtransactionStatus(conn->raw) == PQTRANS_IDLE) {
-                return {};
-            }
+        Result<void> ensure_connected() {
+            if (conn && !conn->unusable && PQstatus(conn->raw) == CONNECTION_OK &&
+                PQtransactionStatus(conn->raw) == PQTRANS_IDLE) return {};
+            conn.reset();
+            auto replacement = make_connection(options);
+            if (!replacement) return unexpected(replacement.error());
+            conn = std::move(*replacement);
+            return {};
         }
-        if (conn) conn.reset();
-        auto replacement = make_connection(options);
-        if (!replacement) return unexpected(replacement.error());
-        conn = std::move(*replacement);
-        return {};
+
+        PostgresStoreOptions options;
+        std::unique_ptr<PgConn> conn;
+    };
+
+    // A lease owns its slot across connection setup and the entire transaction. The
+    // pool only transfers indices; no PGconn is ever shared by concurrent operations.
+    class Lease {
+    public:
+        Lease(Impl& owner, std::size_t index) noexcept : owner_(&owner), index_(index) {}
+        Lease(Lease&& other) noexcept : owner_(std::exchange(other.owner_, nullptr)), index_(other.index_) {}
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease& operator=(Lease&&) = delete;
+        ~Lease() { if (owner_) owner_->release(index_); }
+
+        Result<void> ensure_connected() { return owner_->slots[index_].ensure_connected(); }
+        PgConn& connection() { return *owner_->slots[index_].conn; }
+        const PostgresStoreOptions& options() const { return owner_->slots[index_].options; }
+        void drop_connection() noexcept { owner_->slots[index_].conn.reset(); }
+
+    private:
+        Impl* owner_;
+        std::size_t index_;
+    };
+
+    explicit Impl(PostgresStoreOptions options) {
+        const auto count = static_cast<std::size_t>(options.pool_size);
+        slots.reserve(count);
+        available.reserve(count); // Returning a lease must not allocate.
+        for (std::size_t index = 0; index < count; ++index) {
+            slots.emplace_back(options);
+            available.push_back(count - index - 1); // Slot zero is borrowed first.
+        }
     }
 
-    void drop_connection() noexcept { conn.reset(); }
+    Result<Lease> acquire() {
+        const auto deadline = PgClock::now() +
+            std::chrono::milliseconds(slots.front().options.pool_acquire_timeout_ms);
+        std::unique_lock<std::mutex> lock(pool_mutex);
+        if (!pool_ready.wait_until(lock, deadline, [&] { return !available.empty(); })) {
+            return unexpected(err("cell.pool_exhausted", "PostgreSQL connection pool acquire deadline exceeded"));
+        }
+        const auto index = available.back();
+        available.pop_back();
+        return Lease(*this, index);
+    }
 
-    PostgresStoreOptions options;
-    std::mutex mutex;
-    std::unique_ptr<PgConn> conn;
+    void release(std::size_t index) noexcept {
+        // No network calls or connection destruction under the pool mutex. An early
+        // return/exception must not leak a live transaction into the next borrower.
+        auto& conn = slots[index].conn;
+        if (conn && (conn->unusable || PQstatus(conn->raw) != CONNECTION_OK ||
+                     PQtransactionStatus(conn->raw) != PQTRANS_IDLE)) conn.reset();
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex);
+            available.push_back(index);
+        }
+        pool_ready.notify_one();
+    }
+
+    std::mutex pool_mutex;
+    std::condition_variable pool_ready;
+    std::vector<Slot> slots;
+    std::vector<std::size_t> available;
 };
 
 PostgresCellStore::PostgresCellStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -1635,13 +1689,15 @@ Result<std::unique_ptr<PostgresCellStore>> PostgresCellStore::open(PostgresStore
         return unexpected(err("cell.invalid_dsn", "connection string is empty"));
     }
     if (options.connect_timeout_seconds < 0 || options.statement_timeout_ms < 0 ||
-        options.lock_timeout_ms < 0 || options.client_query_timeout_ms <= 0) {
-        return unexpected(err("cell.invalid_options", "server timeouts must be non-negative and client query timeout positive"));
+        options.lock_timeout_ms < 0 || options.client_query_timeout_ms <= 0 ||
+        options.pool_size < 1 || options.pool_size > 64 || options.pool_acquire_timeout_ms <= 0) {
+        return unexpected(err("cell.invalid_options", "server timeouts must be non-negative, client timeouts positive, and pool size within 1..64"));
     }
     auto impl = std::make_unique<Impl>(std::move(options));
-    auto connection = make_connection(impl->options);
-    if (!connection) return unexpected(connection.error());
-    impl->conn = std::move(*connection);
+    // Verify one real connection immediately, independent of the configured slot count.
+    // Remaining slots connect lazily with the existing bounded connection/query helpers.
+    auto connected = impl->slots.front().ensure_connected();
+    if (!connected) return unexpected(connected.error());
     return std::unique_ptr<PostgresCellStore>(new PostgresCellStore(std::move(impl)));
 }
 
@@ -1653,19 +1709,20 @@ Result<AuthorityRead> PostgresCellStore::authority(const StreamKey& stream, Prin
     auto required = check_required_permissions(required_permissions);
     if (!required) return unexpected(required.error());
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, true);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<AuthorityRead> {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -1717,7 +1774,7 @@ Result<AuthorityRead> PostgresCellStore::authority(const StreamKey& stream, Prin
     auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions), required_permissions);
     if (!allowed) return fail(allowed.error());
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return fail(evidence.error());
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
@@ -1753,19 +1810,20 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         return NotCommitted{err("cell.invalid_admission", "negative execution deadline")};
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
     if (!connected) return NotCommitted{connected.error()};
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return NotCommitted{begin.error()};
     }
     const auto reject = [&](Error error) -> WriteOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return NotCommitted{std::move(error)};
     };
     const auto unknown = [&](Error error) -> WriteOutcome {
@@ -1818,15 +1876,15 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         if (!row) return reject(row.error());
         auto retry = validate_retry(row->receipt, identity, request.digest);
         if (!retry) return reject(retry.error());
-        if (impl_->conn->dispatch_authorization) {
+        if (lease->connection().dispatch_authorization) {
             auto permissions = check_admission_permissions(conn, identity.key,
                                                            request.guard.required_permissions);
             if (!permissions) return reject(permissions.error());
         }
-        auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+        auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
         auto attempt = try_commit(conn);
-        if (attempt.drop_connection) impl_->drop_connection();
+        if (attempt.drop_connection) lease->drop_connection();
         if (attempt.observation == PgCommitObservation::confirmed) {
             return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true};
         }
@@ -1879,9 +1937,9 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         request.execution_deadline
             ? std::optional<std::int64_t>{request.execution_deadline->value}
             : std::optional<std::int64_t>{});
-    const std::string insert_sql = impl_->conn->dispatch_authorization
+    const std::string insert_sql = lease->connection().dispatch_authorization
                                        ? authorized_receipt_insert_sql() : kReceiptInsertSql;
-    if (impl_->conn->dispatch_authorization) {
+    if (lease->connection().dispatch_authorization) {
         insert_params.add_i64(static_cast<std::int64_t>(request.guard.required_permissions));
     }
     auto inserted = exec_params(conn, insert_sql.c_str(), insert_params);
@@ -1900,10 +1958,10 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
     auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
     if (!inbox) return reject(inbox.error());
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return reject(evidence.error());
     auto attempt = try_commit(conn);
-    if (attempt.drop_connection) impl_->drop_connection();
+    if (attempt.drop_connection) lease->drop_connection();
     if (attempt.observation == PgCommitObservation::not_committed) {
         return NotCommitted{std::move(attempt.error)};
     }
@@ -1944,19 +2002,20 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
         return NotCommitted{err("cell.invalid_task", "invalid task termination scope")};
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
     if (!connected) return NotCommitted{connected.error()};
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return NotCommitted{begin.error()};
     }
     const auto reject = [&](Error error) -> WriteOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return NotCommitted{std::move(error)};
     };
     const auto unknown = [&](Error error) -> WriteOutcome {
@@ -2021,10 +2080,10 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
                 true);
             if (!terminated) return reject(terminated.error());
         }
-        auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+        auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
         auto attempt = try_commit(conn);
-        if (attempt.drop_connection) impl_->drop_connection();
+        if (attempt.drop_connection) lease->drop_connection();
         if (attempt.observation == PgCommitObservation::confirmed) {
             return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true};
         }
@@ -2258,10 +2317,10 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
         if (!terminated) return reject(terminated.error());
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return reject(evidence.error());
     auto attempt = try_commit(conn);
-    if (attempt.drop_connection) impl_->drop_connection();
+    if (attempt.drop_connection) lease->drop_connection();
     if (attempt.observation == PgCommitObservation::not_committed) {
         return NotCommitted{std::move(attempt.error)};
     }
@@ -2285,22 +2344,23 @@ TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& 
     auto shape = validate_dispatch_intent_shape(intent);
     if (!shape) return boundary_not_committed(shape.error());
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return boundary_not_committed(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return boundary_not_committed(connected.error());
-    if (!impl_->conn->dispatch_authorization) {
+    if (!lease->connection().dispatch_authorization) {
         return boundary_not_committed(err("cell.schema_upgrade_required", "dispatch requires migration 0003"));
     }
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2360,11 +2420,11 @@ TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& 
         if ((*attempt)->external_request_state != "intent") {
             return reject(err("cell.storage_corrupt", "unknown external request state"));
         }
-        auto evidence = collect_evidence(conn, impl_->conn->instance,
+        auto evidence = collect_evidence(conn, lease->connection().instance,
                                          static_cast<std::uint64_t>(*owner_epoch));
         if (!evidence) return reject(evidence.error());
         auto commit_attempt = try_commit(conn);
-        if (commit_attempt.drop_connection) impl_->drop_connection();
+        if (commit_attempt.drop_connection) lease->drop_connection();
         if (commit_attempt.observation == PgCommitObservation::not_committed) {
             return boundary_not_committed(std::move(commit_attempt.error));
         }
@@ -2411,11 +2471,11 @@ TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& 
         return reject(err("cell.claim_conflict", "task dispatching transition failed"));
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance,
+    auto evidence = collect_evidence(conn, lease->connection().instance,
                                      static_cast<std::uint64_t>(*owner_epoch));
     if (!evidence) return reject(evidence.error());
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation == PgCommitObservation::not_committed) {
         return boundary_not_committed(std::move(commit_attempt.error));
     }
@@ -2429,22 +2489,23 @@ TaskBoundaryOutcome PostgresCellStore::confirm_dispatch_sent(const TaskDispatchI
     auto shape = validate_dispatch_intent_shape(intent);
     if (!shape) return boundary_not_committed(shape.error());
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return boundary_not_committed(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return boundary_not_committed(connected.error());
-    if (!impl_->conn->dispatch_authorization) {
+    if (!lease->connection().dispatch_authorization) {
         return boundary_not_committed(err("cell.schema_upgrade_required", "dispatch requires migration 0003"));
     }
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2499,11 +2560,11 @@ TaskBoundaryOutcome PostgresCellStore::confirm_dispatch_sent(const TaskDispatchI
         return reject(err("cell.task_deadline_expired", intent.claim.task.str()));
     }
     if ((*attempt)->external_request_state == "sent") {
-        auto evidence = collect_evidence(conn, impl_->conn->instance,
+        auto evidence = collect_evidence(conn, lease->connection().instance,
                                          static_cast<std::uint64_t>(*owner_epoch));
         if (!evidence) return reject(evidence.error());
         auto commit_attempt = try_commit(conn);
-        if (commit_attempt.drop_connection) impl_->drop_connection();
+        if (commit_attempt.drop_connection) lease->drop_connection();
         if (commit_attempt.observation == PgCommitObservation::not_committed) {
             return boundary_not_committed(std::move(commit_attempt.error));
         }
@@ -2529,11 +2590,11 @@ TaskBoundaryOutcome PostgresCellStore::confirm_dispatch_sent(const TaskDispatchI
         return reject(err("cell.claim_conflict", "attempt sent transition failed"));
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance,
+    auto evidence = collect_evidence(conn, lease->connection().instance,
                                      static_cast<std::uint64_t>(*owner_epoch));
     if (!evidence) return reject(evidence.error());
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation == PgCommitObservation::not_committed) {
         return boundary_not_committed(std::move(commit_attempt.error));
     }
@@ -2547,19 +2608,20 @@ TaskBoundaryOutcome PostgresCellStore::retry_undispatched(const TaskClaimRef& cl
     auto shape = validate_claim_ref_shape(claim);
     if (!shape) return boundary_not_committed(shape.error());
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return boundary_not_committed(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return boundary_not_committed(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2590,11 +2652,11 @@ TaskBoundaryOutcome PostgresCellStore::retry_undispatched(const TaskClaimRef& cl
     if (!attempt) return reject(attempt.error());
 
     const auto confirm_replay = [&]() -> TaskBoundaryOutcome {
-        auto evidence = collect_evidence(conn, impl_->conn->instance,
+        auto evidence = collect_evidence(conn, lease->connection().instance,
                                          static_cast<std::uint64_t>(*owner_epoch));
         if (!evidence) return reject(evidence.error());
         auto commit_attempt = try_commit(conn);
-        if (commit_attempt.drop_connection) impl_->drop_connection();
+        if (commit_attempt.drop_connection) lease->drop_connection();
         if (commit_attempt.observation == PgCommitObservation::not_committed) {
             return boundary_not_committed(std::move(commit_attempt.error));
         }
@@ -2648,11 +2710,11 @@ TaskBoundaryOutcome PostgresCellStore::retry_undispatched(const TaskClaimRef& cl
         return reject(err("cell.dispatch_not_retryable", task->state));
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance,
+    auto evidence = collect_evidence(conn, lease->connection().instance,
                                      static_cast<std::uint64_t>(*owner_epoch));
     if (!evidence) return reject(evidence.error());
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation == PgCommitObservation::not_committed) {
         return boundary_not_committed(std::move(commit_attempt.error));
     }
@@ -2666,19 +2728,20 @@ TaskBoundaryOutcome PostgresCellStore::mark_dispatch_unknown(const TaskDispatchI
     auto shape = validate_dispatch_intent_shape(intent);
     if (!shape) return boundary_not_committed(shape.error());
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return boundary_not_committed(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return boundary_not_committed(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2757,11 +2820,11 @@ TaskBoundaryOutcome PostgresCellStore::mark_dispatch_unknown(const TaskDispatchI
         }
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance,
+    auto evidence = collect_evidence(conn, lease->connection().instance,
                                      static_cast<std::uint64_t>(*owner_epoch));
     if (!evidence) return reject(evidence.error());
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation == PgCommitObservation::not_committed) {
         return boundary_not_committed(std::move(commit_attempt.error));
     }
@@ -2785,19 +2848,20 @@ Result<std::vector<TaskClaim>> PostgresCellStore::claim_due(PartitionId partitio
         return unexpected(err("cell.invalid_claim", "claim window must end after now"));
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<std::vector<TaskClaim>> {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -2892,13 +2956,13 @@ Result<std::vector<TaskClaim>> PostgresCellStore::claim_due(PartitionId partitio
     // COMMIT below; an unknown/lost COMMIT returns an error and never a claim vector.
     std::optional<CommitEvidence> evidence;
     if (!claims.empty()) {
-        auto collected = collect_evidence(conn, impl_->conn->instance,
+        auto collected = collect_evidence(conn, lease->connection().instance,
                                           static_cast<std::uint64_t>(*owner_epoch));
         if (!collected) return fail(collected.error());
         evidence = std::move(*collected);
     }
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation == PgCommitObservation::not_committed) {
         return unexpected(std::move(commit_attempt.error));
     }
@@ -2918,19 +2982,20 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
         return unexpected(err("cell.invalid_task", "invalid recover_claim scope"));
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<void> {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -3089,7 +3154,7 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
     }
 
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation == PgCommitObservation::not_committed) {
         return unexpected(std::move(commit_attempt.error));
     }
@@ -3112,19 +3177,20 @@ Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId c
         return unexpected(err("cell.invalid_authority", "invalid authority bootstrap input"));
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<void> {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -3203,7 +3269,7 @@ Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId c
     }
 
     auto commit_attempt = try_commit(conn);
-    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.drop_connection) lease->drop_connection();
     if (commit_attempt.observation != PgCommitObservation::confirmed) {
         return unexpected(std::move(commit_attempt.error));
     }
@@ -3218,19 +3284,20 @@ GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
     const StreamKey& stream = request.stream;
     const auto& key = identity.key;
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
     if (!connected) return NotCommitted{connected.error()};
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, false);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return NotCommitted{begin.error()};
     }
     const auto reject = [&](Error error) -> GenesisOutcome {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return NotCommitted{std::move(error)};
     };
     const auto unknown = [&](Error error) -> GenesisOutcome {
@@ -3287,10 +3354,10 @@ GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
             return reject(err("cell.storage_corrupt", "genesis receipt lacks result version"));
         }
         auto evidence =
-            collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+            collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
         auto attempt = try_commit(conn);
-        if (attempt.drop_connection) impl_->drop_connection();
+        if (attempt.drop_connection) lease->drop_connection();
         if (attempt.observation == PgCommitObservation::confirmed) {
             StreamGenesis result;
             result.stream = stream;
@@ -3430,10 +3497,10 @@ GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
     if (!inbox_terminal) return reject(inbox_terminal.error());
     if (PQntuples(*inbox_terminal) != 1) return reject(err("cell.inbox_missing"));
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return reject(evidence.error());
     auto attempt = try_commit(conn);
-    if (attempt.drop_connection) impl_->drop_connection();
+    if (attempt.drop_connection) lease->drop_connection();
     if (attempt.observation == PgCommitObservation::not_committed) {
         return NotCommitted{std::move(attempt.error)};
     }
@@ -3463,19 +3530,20 @@ Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity,
     if (!shape) return unexpected(shape.error());
     if (reader.is_nil()) return unexpected(err("cell.invalid_command", "nil reader"));
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, true);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<ReceiptLookup> {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -3538,7 +3606,7 @@ Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity,
         out.observation = ReceiptObservation::absent;
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance, role_generation);
+    auto evidence = collect_evidence(conn, lease->connection().instance, role_generation);
     if (!evidence) return fail(evidence.error());
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
@@ -3564,19 +3632,20 @@ Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request
                               "local_flush is the only level this adapter can prove"));
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    auto connected = impl_->ensure_connected();
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PgConn& conn = *impl_->conn;
-    auto begin = begin_transaction(conn, impl_->options, true);
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
     if (!begin) {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<HistoryPage> {
         abort_transaction(conn);
-        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -3702,7 +3771,7 @@ Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request
         }
     }
 
-    auto evidence = collect_evidence(conn, impl_->conn->instance, role_generation);
+    auto evidence = collect_evidence(conn, lease->connection().instance, role_generation);
     if (!evidence) return fail(evidence.error());
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());

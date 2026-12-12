@@ -67,6 +67,12 @@ struct PostgresStoreOptions {
     // Uses a monotonic absolute deadline; does not bound mutex wait or a whole transaction.
     // A COMMIT whose reply is lost/times out after sending remains UnknownCommit.
     int client_query_timeout_ms{30000};
+    // Fixed slot bound (1..64). Open verifies one connection; other slots connect lazily.
+    // Each operation exclusively leases one slot for its entire transaction.
+    int pool_size{1};
+    // Positive monotonic budget for waiting on a slot, independent of connect/query IO.
+    // Saturation returns cell.pool_exhausted before a transaction/COMMIT is sent.
+    int pool_acquire_timeout_ms{5000};
 };
 
 // Classification of a COMMIT reply. Kept as a pure function so the safety rule

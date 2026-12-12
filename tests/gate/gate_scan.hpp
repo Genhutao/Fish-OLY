@@ -89,11 +89,11 @@ inline const std::vector<WhitelistEntry>& whitelist() {
          "Cell 流 ULID 分配短临界区"},
         {"src/api/include/oly/api/server.hpp", "std::mutex",
          "配置修订发布/服务生命周期写侧串行化（读侧原子快照无锁）"},
-        // N1 PostgreSQL 事务适配器（候选后端，尚未接入默认装配）：连接对象不跨线程共享，
-        // mutex 只保护单连接/PQResult 所有权；_commit( 是 SQL 辅助函数名，不是 Windows
-        // CRT 的落盘调用。接入生产路径前仍需通过事务/故障验收。
-        {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接与结果所有权"},
-        {"src/cell_pg/src/postgres_store.cpp", "std::lock_guard", "libpq 连接短临界区"},
+        // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
+        {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接池槽位所有权"},
+        {"src/cell_pg/src/postgres_store.cpp", "std::condition_variable", "有界连接池借用唤醒"},
+        {"src/cell_pg/src/postgres_store.cpp", "std::unique_lock", "连接槽位借用截止等待"},
+        {"src/cell_pg/src/postgres_store.cpp", "std::lock_guard", "连接槽位归还短临界区"},
         {"src/cell_pg/src/postgres_store.cpp", "_commit(", "SQL transaction helper name, not CRT _commit"},
         {"src/cell_svc/src/cell_service.cpp", "std::mutex", "命令/事件 ID 工厂的短串行化"},
         {"src/cell_svc/src/cell_service.cpp", "std::lock_guard", "ID 分配短临界区"},
