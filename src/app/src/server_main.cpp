@@ -76,6 +76,7 @@ const char* configured_cell_dsn() {
              "OLY_CELL_ISSUE_FROM_MS", "OLY_CELL_ISSUE_UNTIL_MS", "OLY_CELL_ISSUE_BEFORE_MS",
              "OLY_CELL_ISSUE_WINDOW_MS", "OLY_CELL_MAX_WINDOW_MS", "OLY_CELL_IDENTITY_WINDOW_MS",
              "OLY_CELL_CONNECT_TIMEOUT_S", "OLY_CELL_STATEMENT_TIMEOUT_MS", "OLY_CELL_LOCK_TIMEOUT_MS",
+             "OLY_CELL_CLIENT_QUERY_TIMEOUT_MS", "OLY_CELL_POOL_SIZE", "OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS",
              "OLY_CELL_MAX_APPEND_ATTEMPTS", "OLY_CELL_RECEIPT_RETENTION_MS", "OLY_CELL_BOOTSTRAP",
              "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS"}) {
         if (std::getenv(name) != nullptr) {
@@ -192,6 +193,12 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
         size_from_env("OLY_CELL_STATEMENT_TIMEOUT_MS", 30000, 0, 3600000));
     options.store.lock_timeout_ms = static_cast<int>(
         size_from_env("OLY_CELL_LOCK_TIMEOUT_MS", 5000, 0, 600000));
+    options.store.client_query_timeout_ms = static_cast<int>(
+        size_from_env("OLY_CELL_CLIENT_QUERY_TIMEOUT_MS", 30000, 1, 3600000));
+    options.store.pool_size = static_cast<int>(
+        size_from_env("OLY_CELL_POOL_SIZE", 1, 1, 64));
+    options.store.pool_acquire_timeout_ms = static_cast<int>(
+        size_from_env("OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS", 5000, 1, 600000));
     options.signing_key.generation = cell::Generation{generation};
     options.signing_key.secret = *secret;
     options.signing_key.issue_from = cell::UnixMillis{issue_from_ms};
