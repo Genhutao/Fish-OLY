@@ -1,0 +1,249 @@
+"""Run: python -m unittest discover -s scripts -p 'test_verify_postgres_logical_backup.py' -v
+
+Opt-in real drill: OLY_N4_INTEGRATION_DSN=<dedicated loopback URL>
+OLY_N4_PG_BIN=<absolute client directory>. Creates/retains only UUID databases;
+never seeds the supplied source. Integration evidence is printed as JSON.
+"""
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location('n4_backup', Path(__file__).with_name('verify_postgres_logical_backup.py'))
+b = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(b)
+
+
+class SafetyTests(unittest.TestCase):
+    def test_explicit_dedicated_loopback_only(self):
+        for url, name in [
+            ('postgresql://postgres@127.0.0.1:55432/oly_continuous_test', 'oly_continuous_test'),
+            ('postgresql://u:p%40ss@[::1]:55432/isolated_test', 'isolated_test')]:
+            self.assertEqual(b.connection(url, name)['PGDATABASE'], name)
+        for url in [
+            'postgresql://u@localhost:55432/oly_test',
+            'postgresql://u@192.168.1.2:55432/oly_test',
+            'postgresql://u@127.0.0.1/oly_test',
+            'postgresql://u@127.0.0.1:55432/production',
+            'postgresql://u@127.0.0.1:55432/oly_test?host=remote',
+            'postgresql://u@127.0.0.1:55432/oly_test?service=prod',
+            'postgresql://u@127.0.0.1:55432/oly_test#fragment',
+            'postgresql://u@127.0.0.1:55432/oly_test/extra',
+            'postgresql://u@127.0.0.1:55432/other_test',
+            'postgresql://u:secret%0Avalue@127.0.0.1:55432/oly_test']:
+            with self.subTest(url=url), self.assertRaises(b.DrillError):
+                b.connection(url, 'oly_test')
+
+    def test_environment_removes_libpq_overrides_and_dsn(self):
+        with mock.patch.dict(os.environ, {'PGSERVICE': 'production', 'PGHOSTADDR': 'remote',
+                'PGOPTIONS': 'danger', 'SECRET_DSN': 'postgresql://u:secret@127.0.0.1:1/a_test'}):
+            env = b.environment(b.connection('postgresql://u:p@127.0.0.1:55432/a_test', 'a_test'))
+        self.assertNotIn('PGSERVICE', env)
+        self.assertNotIn('PGHOSTADDR', env)
+        self.assertNotIn('SECRET_DSN', env)
+        self.assertEqual(env['PGPASSWORD'], 'p')
+        self.assertEqual(env['PGPASSFILE'], os.devnull)
+
+    def test_external_errors_never_echo_credentials(self):
+        tools = object.__new__(b.Tools)
+        tools.paths = {'psql': '/explicit/psql'}
+        for failure in [subprocess.CompletedProcess([], 1, '', 'postgresql://u:password@host/db password=secret'),
+                        subprocess.TimeoutExpired(['postgresql://u:secret@host/db'], 1)]:
+            with mock.patch.object(subprocess, 'run') as run:
+                if isinstance(failure, Exception):
+                    run.side_effect = failure
+                else:
+                    run.return_value = failure
+                with self.assertRaises(b.DrillError) as raised:
+                    tools.sql({}, 'SELECT 1')
+                self.assertNotIn('password', str(raised.exception))
+                self.assertNotIn('secret', str(raised.exception))
+
+    def test_full_keys_and_all_columns_affect_digest(self):
+        rows = [{'tenant': '0101', 'stream': 'aa', 'seq': 1, 'payload': '\\x00ff'},
+                {'tenant': '0102', 'stream': 'aa', 'seq': 1, 'payload': '\\x00ff'}]
+        base = b.digest_rows(rows)
+        for changed in [[rows[0]], [rows[0], rows[0]],
+                        [dict(rows[0], payload='\\x00fe'), rows[1]],
+                        [dict(rows[0], seq=2), rows[1]]]:
+            self.assertNotEqual(base, b.digest_rows(changed))
+        self.assertEqual(base, b.digest_rows([dict(reversed(list(r.items()))) for r in rows]))
+
+    def test_mismatch_fails_closed(self):
+        base = dict(tables={'acl': {'rows': 2, 'key': ['tenant', 'stream', 'principal'], 'sha256': 'a'}},
+                    sequences={'public.seq': [104, True]}, migrations=[[1, '0001']], schema_sha256='abc')
+        for field in base:
+            changed = copy.deepcopy(base)
+            changed[field] = None
+            with self.subTest(field=field), self.assertRaisesRegex(b.DrillError, field):
+                b.compare(base, changed)
+
+    def test_create_collision_never_reuses_or_drops_database(self):
+        tools = mock.Mock()
+        tools.sql.side_effect = b.DrillError('collision')
+        conn = b.connection('postgresql://u@127.0.0.1:55432/a_test', 'a_test')
+        with self.assertRaises(b.DrillError):
+            b.create_database(tools, conn, 'oly_n4_restore_')
+        query = tools.sql.call_args.args[1]
+        self.assertRegex(query, r'^CREATE DATABASE "oly_n4_restore_[a-f0-9]{32}" TEMPLATE template0;$')
+        self.assertNotIn('DROP', query)
+        self.assertEqual(tools.sql.call_count, 1)
+
+
+# Two tenants share stream/principal/command/task IDs: truncated identity comparison
+# cannot prove this fixture. All source writes below target our newly created UUID DB.
+SEED = r"""
+BEGIN;
+DO $$
+DECLARE t oly_cell.id16; s oly_cell.id16 := decode(repeat('22',16),'hex');
+ p oly_cell.id16 := decode(repeat('33',16),'hex');
+ c oly_cell.id16 := decode(repeat('44',16),'hex');
+ pending oly_cell.id16 := decode(repeat('45',16),'hex');
+ ticket oly_cell.id16 := decode(repeat('55',16),'hex');
+ task oly_cell.id16 := decode(repeat('66',16),'hex');
+ part integer; now_ms bigint; i integer;
+BEGIN
+FOR i IN 1..2 LOOP
+ t := decode(repeat('11',15)||lpad(to_hex(i),2,'0'),'hex');
+ part := oly_cell.partition_v1(t,s); now_ms := oly_cell.wall_ms();
+ INSERT INTO oly_cell.partitions(partition_id,cell_id,owner_epoch,phase)
+ VALUES(part,t,1,'active') ON CONFLICT DO NOTHING;
+ INSERT INTO oly_cell.identity_issuers VALUES(t,1,'external-keyring-reference',0,now_ms+1000000,2000000,true);
+ INSERT INTO oly_cell.stream_heads(tenant_id,stream_id,partition_id) VALUES(t,s,part);
+ INSERT INTO oly_cell.receipts(tenant_id,principal_id,stream_id,action,command_id,partition_id,
+ identity_version,issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,
+ digest_version,request_digest,state,accepted_at_ms,terminal_at_ms,retain_until_ms,
+ result_head_seq,result_state_revision,result_policy_revision,result_acl_revision,required_permissions)
+ VALUES(t,p,s,'append',c,part,1,1,now_ms-1,now_ms+1000000,decode(repeat('77',32),'hex'),
+ 1,decode(repeat('88',32),'hex'),'committed',now_ms,now_ms+1000,now_ms+2000000,1,1,0,1,1);
+ INSERT INTO oly_cell.facts VALUES(t,s,1,c,p,'append',c,1,'message',NULL,
+ decode('000aff80','hex'),now_ms);
+ UPDATE oly_cell.stream_heads SET head_seq=1,state_revision=1,acl_revision=1,
+ current_state=decode('00ff80','hex') WHERE tenant_id=t AND stream_id=s;
+ INSERT INTO oly_cell.acl VALUES(t,s,p,7,1);
+ INSERT INTO oly_cell.receipts(tenant_id,principal_id,stream_id,action,command_id,partition_id,
+ identity_version,issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,
+ digest_version,request_digest,state,accepted_at_ms,required_permissions)
+ VALUES(t,p,s,'append',pending,part,1,1,now_ms-1,now_ms+1000000,decode(repeat('77',32),'hex'),
+ 1,decode(repeat('88',32),'hex'),'accepted',now_ms,1);
+ INSERT INTO oly_cell.inbox(tenant_id,principal_id,stream_id,action,command_id,ready_at_ms,input_schema,canonical_input)
+ VALUES(t,p,s,'append',pending,now_ms,1,decode('000aff','hex'));
+ INSERT INTO oly_cell.quota_accounts VALUES(t,part,p,'credits',1000,0,0);
+ INSERT INTO oly_cell.charge_reservations(tenant_id,ticket_id,partition_id,principal_id,unit,
+ origin_principal_id,stream_id,origin_action,origin_command_id,reserved_amount)
+ VALUES(t,ticket,part,p,'credits',p,s,'append',c,10);
+ UPDATE oly_cell.charge_reservations SET state='settled',actual_amount=4,settled_at_ms=now_ms
+ WHERE tenant_id=t AND ticket_id= ticket;
+ INSERT INTO oly_cell.tasks(tenant_id,task_id,stream_id,partition_id,origin_principal_id,
+ origin_action,origin_command_id,ready_at_ms,ticket_id,input)
+ VALUES(t,task,s,part,p,'append',c,now_ms,ticket,decode('00ff','hex'));
+ UPDATE oly_cell.tasks SET state='claimed',generation=2,attempt=1,claim_until_ms=now_ms+1000
+ WHERE tenant_id=t AND task_id=task;
+ INSERT INTO oly_cell.task_attempts(tenant_id,task_id,attempt,generation,state,supplier,effect_key,
+ supplier_supports_idempotency,dispatch_intent_at_ms,external_request_state)
+ VALUES(t,task,1,2,'dispatching','fixture','effect',true,now_ms,'intent');
+ UPDATE oly_cell.tasks SET state='dispatching' WHERE tenant_id=t AND task_id=task;
+ INSERT INTO oly_cell.outbox(tenant_id,outbox_id,stream_id,partition_id,origin_principal_id,
+ origin_action,origin_command_id,task_id,effect_key,payload)
+ VALUES(t,c,s,part,p,'append',c,task,'outbound',decode('00ff80','hex'));
+END LOOP;
+END $$;
+CREATE SEQUENCE public.n4_sequence START 97 INCREMENT 7;
+CREATE SEQUENCE public.n4_unused_sequence START 401;
+CREATE TABLE public.n4_precision(id bigint PRIMARY KEY, amount numeric(50,20), data jsonb);
+INSERT INTO public.n4_precision VALUES
+ (9007199254740993,12345678901234567890.12345678901234567890,
+ '{"precise":12345678901234567890.12345678901234567890,"null":null}');
+SELECT nextval('public.n4_sequence');
+SELECT nextval('public.n4_sequence');
+COMMIT;
+"""
+
+
+@unittest.skipUnless(os.environ.get('OLY_N4_INTEGRATION_DSN'), 'explicit real drill opt-in required')
+class RealDrillTests(unittest.TestCase):
+    def test_full_backup_restore_and_negative_checks(self):
+        dsn = os.environ['OLY_N4_INTEGRATION_DSN']
+        from urllib.parse import unquote, urlsplit
+        conn = b.connection(dsn, unquote(urlsplit(dsn).path[1:]))
+        tools = b.Tools(os.environ['OLY_N4_PG_BIN'])
+        fixture = b.create_database(tools, conn, 'oly_n4_fixture_')
+        print(json.dumps({'fixture_database': fixture, 'retained': True}), flush=True)
+        fixture_conn = dict(conn, PGDATABASE=fixture)
+        fixture_env = b.environment(fixture_conn)
+        for migration in sorted((Path(__file__).resolve().parent.parent / 'schema').glob('*.sql')):
+            tools.sql(fixture_env, migration.read_text(encoding='utf-8'))
+        tools.sql(fixture_env, SEED)
+        report = {}
+        try:
+            b.verify(fixture_conn, tools, report)
+        finally:
+            print(json.dumps(report, sort_keys=True), flush=True)
+        self.assertEqual(report['status'], 'passed')
+        for name in b.REQUIRED - {'schema_migrations', 'partitions'}:
+            self.assertEqual(report['verified']['tables']['oly_cell.' + name]['rows'],
+                             4 if name == 'receipts' else 2)
+        self.assertEqual(report['verified']['sequences']['public.n4_sequence'], [104, True])
+        target_env = b.environment(conn, report['restore_database'])
+        # Real constraint and business-trigger rejection, each separate transaction.
+        for sql in [
+            'INSERT INTO oly_cell.partitions SELECT * FROM oly_cell.partitions LIMIT 1;',
+            'UPDATE oly_cell.quota_accounts SET limit_amount=-1;',
+            'UPDATE oly_cell.facts SET payload=decode(\'ff\',\'hex\');',
+            "UPDATE oly_cell.task_attempts SET state='terminal';"]:
+            with self.subTest(sql=sql), self.assertRaises(b.DrillError):
+                tools.sql(target_env, sql)
+        # ACL's missing-stream case reaches guard_acl first (P0002), not its FK.
+        # quota_accounts has no BEFORE INSERT guard: valid fields plus a missing
+        # partition reach the restored FK. Catch only to return SQLSTATE, preserving
+        # the actual diagnostic without printing server errors/data/credentials.
+        # The exception subtransaction and outer ROLLBACK leave no test writes.
+        fk_state = tools.sql(target_env, """
+            BEGIN;
+            CREATE FUNCTION pg_temp.n4_fk_sqlstate() RETURNS text
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO oly_cell.quota_accounts
+                    (tenant_id,partition_id,principal_id,unit,limit_amount)
+                SELECT decode(repeat('99',16),'hex'), candidate,
+                       decode(repeat('97',16),'hex'), 'fk_probe', 1000
+                FROM generate_series(0,65535) AS candidate
+                WHERE NOT EXISTS (SELECT 1 FROM oly_cell.partitions p
+                                  WHERE p.partition_id=candidate)
+                LIMIT 1;
+                RETURN 'no_error';
+            EXCEPTION WHEN OTHERS THEN
+                RETURN SQLSTATE;
+            END $$;
+            SELECT pg_temp.n4_fk_sqlstate();
+            ROLLBACK;
+        """).strip()
+        self.assertEqual(fk_state, '23503', 'restored FK must reject the missing partition')
+        print(json.dumps({'fk_sqlstate': fk_state, 'fk_probe': 'quota_accounts_missing_partition',
+                          'migrations': report['verified']['migrations']}), flush=True)
+        tools.sql(target_env, "UPDATE oly_cell.inbox SET canonical_input=decode('01','hex');")
+        tools.sql(target_env, 'UPDATE public.n4_precision SET amount=amount+0.00000000000000000001;')
+        tools.sql(target_env, "SELECT setval('public.n4_sequence',104,false);")
+        tools.sql(target_env, 'ALTER TABLE public.n4_precision ADD CONSTRAINT n4_positive CHECK(id>0);')
+        with b.Snapshot(tools, target_env) as changed:
+            altered = b.manifest(changed, report['verified']['migrations'])
+            altered['schema_sha256'] = b.schema_digest(tools, target_env, changed.snapshot)
+        for name in ('oly_cell.inbox', 'public.n4_precision'):
+            self.assertNotEqual(altered['tables'][name], report['verified']['tables'][name])
+        self.assertEqual(altered['sequences']['public.n4_sequence'], [104, False])
+        self.assertNotEqual(altered['schema_sha256'], report['verified']['schema_sha256'])
+        with self.assertRaisesRegex(b.DrillError, 'tables, sequences, schema_sha256'):
+            b.compare(report['verified'], altered)
+        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=4;")
+        with b.Snapshot(tools, target_env) as changed:
+            with self.assertRaisesRegex(b.DrillError, 'migration'):
+                b.manifest(changed, report['verified']['migrations'])
+        print(json.dumps({'negative_checks': 'passed', 'target_modified_only_after_positive_verification': True}), flush=True)
+
+
+if __name__ == '__main__':
+    unittest.main()
