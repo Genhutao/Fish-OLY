@@ -25,16 +25,16 @@
 - **N0 事务契约**：`src/cell` 已提供完整键、稳定虚拟分区（v1 = tenant‖stream FNV-1a → 65536 分区）、命令身份/摘要、提交批次与状态代数；`schema/0001_cell_kernel_v1.sql` 已在本机 PostgreSQL 18.4 全新库实际应用。
 - **PostgreSQL CellStore**：admit/commit/genesis/lookup/history/authority、TaskStore 与锁序、任务代数、版本/epoch/ACL/配额校验已落在真实事务中。`6c46e67` 已提交客户端逐查询 deadline/UnknownCommit；`7108a75` 已提交固定容量事务连接池。`pool_size` 为 1..64、默认 1，`pool_acquire_timeout_ms` 为正数、默认 5000 ms，`client_query_timeout_ms` 为正数、默认 30000 ms。首槽打开验证、其余懒连接，每笔事务独占槽位，坏连接回收；等槽独立计时，耗尽在事务开始前返回 `cell.pool_exhausted`（写操作 `NotCommitted`）。query 采用每条查询的绝对预算，不能当作整笔事务预算；DNS/connect-start 仍可能同步阻塞。deadline 定向 5 个用例/279 条断言；`[pool]` 定向 14 个用例/4051 条断言包含既有 writer pool 测试，并非 14 个新增 PG 用例。
 - **N1 CellService 与对外接口**：创建流/genesis、成员 ACL 变更、带界版本重试的幂等追加、历史分页和回执查询已接入 REST 与 WS `subscribe_cell`（补发→sync→实时）。`1450db8` 的真实 PostgreSQL HTTP/WS 定向 40 个用例、35178 条断言通过，含成员授权/撤权、read-bit、确认重放通知、大消息订阅与重启续传。数据面自动 bootstrap 仅在显式 `OLY_CELL_BOOTSTRAP=1` 下允许；受控发放可独立使用 `oly-provision`，默认数据面 fail-closed；固定 issuer 时间窗不随重启漂移。
-- **N2 持久任务切片**：`9bc3b62` 已提交迁移 0002/0003、intent/sent/unknown 与有界 TaskRunner；`8cc9398` 已提交 scoped recovery slot 预留。`f98744d` 已提交持久恢复扫描、epoch recovery 与 0004 索引：当前 epoch 可发现旧 owner claim，recover 校验完整 scope/attempt/generation、ACTIVE epoch 和 DB clock。runner 的本地过期 active 轮询与 durable 扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover；保护 `pending_result`，terminal 取消后移除 active。最终定向 26 个用例/2632 条断言通过，包含 scope 与真实 PG 的扫描前/后并发恢复；N2 整体未完成。
+- **N2 持久任务与恢复**：`9bc3b62`、`8cc9398`、`f98744d` 的 dispatch、恢复预留、0002–0004 与 epoch recovery 已提交并定向验收；扫描/recovery 校验完整 scope/attempt/generation、ACTIVE epoch 及 DB clock，共享有界预算并保护 `pending_result`。`e569a84` 已接入独立 TaskStorageWorker；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证（见 07 §6.2、09）。N2 整体仍未完成。
 - **任务执行域**：`e569a84` 已提交独立 TaskStorageWorker、runner 异常收尾与 owned handoff；宿主须消费 stop report，交接不 durable、join 不代表业务完成，生产模型任务仍未接线。执行/发布契约见 07 §4.5。
 - **线程预算与库入口**：`d6509e6` 已提交 `cell_io`、`strict_read`、`task_storage` 预算及 API library 的 `cell.io_threads <= 64` 校验。
 - **受控权威发放**：`705a036` 已提交 0005 partition/issuer/quota 原子发放；`1b1c91f` 严格 CLI 已编译，9 个用例/208 条断言及真实 exe 29 项通过，不重置 used/reserved、不输出 secret。role isolation 未实现，生产入口仍 demo-only。
-- **逻辑恢复**：`7df20d6` 已提交并验证 migration 1–5、14 张非空表（含 authority_provisions）、独立 sequence fixture 与实际 FK 负例；完整证据见 09，不覆盖 HA/PITR、外部 keyring 或 role。
+- **逻辑恢复**：`7df20d6` 已提交并验证 migration 1–5、14 张非空表（含 authority_provisions）、独立 sequence fixture 与实际 FK 负例；`314148f` 扩展 fixture 覆盖 0006 retained/installed 两态（7/7 通过），不含 source schema6 快照。完整证据见 09，不覆盖 HA/PITR、外部 keyring 或 role。
 - **N3 记忆组件切片**：`52b441a` 已提交 scoped 稳定 MemoryId 注册与 legacy 映射；`89f8db4` 修复部分插入的异常原子性，当前定向 10 个用例/484 条断言通过；`c0536b0` 已提交版本化 Edit/Delete/PinImportance/Restore 审阅组件，定向 11 个用例/638 条断言通过；两组件合计 21 个用例/1122 条断言。组件未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交；N3 未完成。
 - **启动配置**：`e5143c9` 已提交 `server_main` 的 query/pool 环境配置，Release 编译与 24 项实际启动边界校验通过；具体变量与范围见 README。
 - **存量正确性与构建**：写入统一背压/fail-stop、配置单一 revision、监听失败回滚、Windows 端口占用检测和 writer 通知收尾已修复。中文路径的 MSVC 依赖编码已统一，完整构建后 `ninja -n` 为 no work。历史 golden/e2e 收尾故障的定位与复验保留在 09，不再列作当前未解决阻塞。
 - **固定费用切片**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配。按 command ULID 时间选择连续且覆盖 issuer 窗口的可信价格，费用意图绑定摘要，完整命令生成稳定 ticket；append/member 与事实同 batch 预留并结算。同键重放只收费一次，费用意图变化返回 identity_conflict；genesis 不收费。settlement 拒绝跨 stream/partition 票据，允许同 stream 的后续命令按真实 payer 结算。账户范围为 tenant/partition/principal/unit；启动文件格式与限制见 README，提交点额度与 admission quota 分开。
-- **验证记录**：本批提交与验收证据统一见 [09 最新验证](09-continuous-development.md#最新验证)，不据局部通过扩大生产能力或阶段完成声明。 当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
+- **结果日志切片**：`0bf7db9` 已提交 0006 task_result_journal、versioned codec、journal-first 安装/重试、重启 fresh-owner 重验证及无本地槽未知安装的所有权保持；Release 全量 17/17，771 个用例/385699 条断言、无 SKIP（见 [09](09-continuous-development.md#结果日志切片已提交验收0bf7db9)）。N2 整体未完成；生产模型任务、通用 revalidator、unknown 对账与费用结算仍缺。当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
 
 尚未完成：
 

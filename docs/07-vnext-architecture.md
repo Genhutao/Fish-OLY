@@ -201,19 +201,31 @@ HTTP、WS、后台任务和模型上下文共用资源动作授权。历史披�
 
 worker 失主后的重新声明必须提升 generation，并拒绝旧代次后续提交和新的派发授权。只有持久证据能证明尚未进入 dispatching 的尝试，才能直接回到 ready；已经进入或可能越过派发边界的尝试转 unknown/对账，再依据供应商幂等或结果查询决定续做。派发资格由可验证的短期许可或受控出站域管理，撤销提交权不能被误认为已阻止旧 worker 继续外拨。无法证明旧派发者失效时暂停冲突尝试，不能一边启动新尝试一边寄望旧结果被提交栅栏丢弃。
 
-### 6.2 记忆、版本与保留
+### 6.2 已知任务结果日志（0006；已提交验收）
+
+`0bf7db9` 已提交 `schema/0006_task_result_journal.sql`。journal 保存不可变的完整 known-result 证据，单 record 上限 16 MiB；outstanding 结果按 key 分页，每页至多 64 条。retain 事务验证当前 ACTIVE owner epoch、结果 origin ACL，以及精确 task generation/attempt；prepare rejection 可在尚无外拨 attempt 时保留结果。outstanding evidence 会阻止 recovery/retry、转成 unknown 或再次 dispatch；attempt intent 插入及 sent 更新（包括 sent replay）亦受保护。
+
+versioned 大端 bounded codec 编解码完整 `TaskKnownResult` 与 `CommitBatch` 全 16 字段。runner 先确认 journal retain，再安装业务结果；retain/install 未决时缓存 known result 并重试。`install_result` 与对应精确 terminal receipt 同事务提交并标记 installed；没有 standalone ack，既有 terminal receipt 不能确认新安装。解码只恢复证据，不授权用原 `CommitGuard` 直接提交。
+
+重启后仅按当前 epoch 有界扫描 outstanding；只有显式装配的 `TaskResultRevalidator` 读取当前 authority 与完整业务状态并给出可安装 batch 时才尝试安装。没有 callback 时不安装、不用旧 guard、不发外部请求。扫描在没有本地 active slot 时，会先接管解码的原结果证据和完整 fresh 安装命令，再调用安装：UnknownCommit、适配器异常，或事务已提交导致记录从 outstanding 消失，都继续按同一完整命令核对；不再重新调用业务重验证生成另一批命令。handoff 的 `requires_revalidation` 标明原 guard 不得直接安装。journal_confirmed 的本地结果在版本冲突后可进入显式 revalidator，但原 journal payload 与 completion 不会被改写。
+
+`TaskStorageWorker` 默认要求 journal 并在 readiness probe 失败时不进入 running；shutdown 在 storage lane 做有界 flush，失败时 owned report 仍保留 handoff，`take_handoff()` 本身不访问 PostgreSQL。
+
+已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
+
+### 6.3 记忆、版本与保留
 
 来源、稳定 MemoryId、revision、结构 schema 和人工覆盖分开表达。内容哈希用于去重与完整性，不能独自承担审阅对象身份。抽取器/词表可版本化，升级保留旧来源和覆盖映射，无法判定的匹配显式待审，不静默丢弃人工劳动。
 
 记忆按归属分区增量构建索引；发布成本与变更及命中分区相关，不每次复制全册。派生重建遵循 §3.3，不能重新调用模型或执行工具；模型输出必须先记录为可重放输入。语义删除、前台隐藏、遗忘排序、审计保留与物理清除分别定义。可追溯不意味着派生条目永久驻留或数据永不清除。专题迁移见 [05-memory.md](05-memory.md)。
 
-### 6.3 时间线、权限与费用
+### 6.4 时间线、权限与费用
 
 暂停、冻结、单步、调速、注入、撤回、回滚和分叉各有明确状态转移。回滚追加事实、不复用 seq，不声称撤销已经发生的外部效果。分叉引用父流已确认 cutoff 与许可，保留依赖参与 GC。
 
 多维硬额度用事务预留；跨 Cell 消费明确划拨额度，合计不超父限额。旧消费者未隔离、在途未核对前不重复发放占用。降档、订阅撤销和账期切换具有明确生效边界；重启不重置消耗。身份与账本备份不能由一份落后聊天日志替代。
 
-### 6.4 当前固定费用切片（已验收）
+### 6.5 当前固定费用切片（已验收）
 
 `FixedPricingPolicy` 按 command ULID 的时间选择 `[from_ms, until_ms)` 窗口；schedule 须连续覆盖 issuer 签发窗。可信 operation 选择 `append_message` 或 `change_member` 费率，payer 分别为 sender 或 actor；genesis 不收费。费用意图进入请求摘要，以完整 `CommandKey` 加费用意图的 SHA-256 前 16 字节生成 ticket；append/member 在同一业务 batch 中 reserve+settle，与业务变更原子提交。`admit` 可以先 accepted，随后 commit 返回 `quota_exhausted`，这是提交点额度检查，不是 admission quota。历史价格、启用开关或版本变更造成费用意图变化时，同键返回 `identity_conflict`，不重复扣费；不承诺任意改价后仍能重放原结果。
 
