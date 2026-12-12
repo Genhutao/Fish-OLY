@@ -30,6 +30,9 @@ target_sources(oly_cell_pg PRIVATE
 # PUBLIC：测试/消费者需要 libpq 头（集成测试直接 seed 权威表）；同时让导入目标
 # 自带 include/link 要求，避免调用方手工猜 PostgreSQL 安装路径。
 target_link_libraries(oly_cell_pg PUBLIC PostgreSQL::PostgreSQL)
+if(WIN32)
+    target_link_libraries(oly_cell_pg PUBLIC ws2_32)
+endif()
 if(MSVC)
     target_compile_definitions(oly_cell_pg PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()

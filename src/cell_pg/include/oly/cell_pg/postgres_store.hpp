@@ -56,13 +56,17 @@ using GenesisOutcome = std::variant<StreamGenesis, NotCommitted, UnknownCommit>;
 struct PostgresStoreOptions {
     // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
     std::string connection_string;
+    // Socket handshake budget (minimum one second). libpq may resolve DNS synchronously;
+    // use hostaddr in conninfo when connection setup must avoid DNS blocking.
     int connect_timeout_seconds{10};
-    // Server-side timeouts for statements before COMMIT. libpq calls are blocking; this
-    // adapter does not add a client-side COMMIT deadline, so invoke it in a bounded IO
-    // domain. Zero disables the corresponding server-side timeout.
+    // Server-side timeouts. Zero disables the corresponding server-side timeout.
     int statement_timeout_ms{30000};
     int lock_timeout_ms{5000};
     bool verify_schema{true};
+    // Positive client-side budget per query, including COMMIT and protocol cleanup.
+    // Uses a monotonic absolute deadline; does not bound mutex wait or a whole transaction.
+    // A COMMIT whose reply is lost/times out after sending remains UnknownCommit.
+    int client_query_timeout_ms{30000};
 };
 
 // Classification of a COMMIT reply. Kept as a pure function so the safety rule

@@ -11,9 +11,20 @@
 
 #include "oly/cell_pg/postgres_store.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#else
+#include <poll.h>
+#endif
+
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -190,15 +201,116 @@ Error pg_error(const PGresult* result) {
     return Error{std::move(code), std::move(message)};
 }
 
-Result<PgResult> simple_query(PGconn* conn, const char* sql) {
-    PGresult* raw = PQexec(conn, sql);
-    if (!raw) {
-        const char* message = PQerrorMessage(conn);
-        return unexpected(err("cell.connection_lost", message ? message : "PQexec returned no result"));
+struct PgConn {
+    PGconn* raw{};
+    std::string instance;
+    bool dispatch_authorization{};
+    int query_timeout_ms{30000};
+    bool unusable{};
+
+    ~PgConn() {
+        if (raw) PQfinish(raw);
     }
-    PgResult result(raw);
-    if (!tuples_or_command(raw)) return unexpected(pg_error(raw));
-    return result;
+};
+
+using PgClock = std::chrono::steady_clock;
+using PgDeadline = PgClock::time_point;
+
+// libpq owns the socket. Re-read it on every wait: connect polling can replace it.
+Result<void> wait_socket(PGconn* conn, bool write, PgDeadline deadline) {
+    for (;;) {
+        const auto now = PgClock::now();
+        if (now >= deadline) return unexpected(err("cell.timeout", "PostgreSQL client deadline exceeded"));
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+        const int timeout = static_cast<int>(std::min<std::int64_t>(remaining, std::numeric_limits<int>::max()));
+        const int socket = PQsocket(conn);
+        if (socket < 0) return unexpected(err("cell.connection_lost", "PostgreSQL socket unavailable"));
+#ifdef _WIN32
+        WSAPOLLFD descriptor{};
+        descriptor.fd = static_cast<SOCKET>(socket);
+        descriptor.events = static_cast<SHORT>(POLLRDNORM | (write ? POLLWRNORM : 0));
+        const int ready = WSAPoll(&descriptor, 1, timeout);
+        const bool interrupted = ready == SOCKET_ERROR && WSAGetLastError() == WSAEINTR;
+#else
+        pollfd descriptor{};
+        descriptor.fd = socket;
+        descriptor.events = static_cast<short>(POLLIN | (write ? POLLOUT : 0));
+        const int ready = poll(&descriptor, 1, timeout);
+        const bool interrupted = ready < 0 && errno == EINTR;
+#endif
+        if (interrupted || ready == 0) continue; // Recompute the absolute budget.
+        if (ready < 0 || (descriptor.revents & POLLNVAL)) {
+            return unexpected(err("cell.connection_lost", "PostgreSQL socket wait failed"));
+        }
+        // Even HUP/ERR can accompany a complete reply. Let libpq consume it first.
+        return {};
+    }
+}
+
+Error connection_error(PGconn* conn) {
+    const char* message = PQerrorMessage(conn);
+    return err("cell.connection_lost", message ? message : "PostgreSQL connection lost");
+}
+
+// Preserve server ERROR results until the caller classifies them. Only transport/protocol
+// failures poison the connection; a drained SQL error is still safe for bounded ROLLBACK.
+Result<PgResult> receive_query(PgConn& conn, PgDeadline deadline) {
+    PgResult result;
+    const auto fail = [&](Error failure) -> Result<PgResult> {
+        conn.unusable = true;
+        return unexpected(std::move(failure));
+    };
+    for (;;) {
+        if (PgClock::now() >= deadline) {
+            return fail(err("cell.timeout", "PostgreSQL client query deadline exceeded"));
+        }
+        const int pending = PQflush(conn.raw);
+        if (pending < 0 || !PQconsumeInput(conn.raw)) return fail(connection_error(conn.raw));
+        if (pending == 0 && !PQisBusy(conn.raw)) {
+            PGresult* raw = PQgetResult(conn.raw);
+            if (!raw) {
+                if (!result.get() || PQstatus(conn.raw) != CONNECTION_OK) {
+                    return fail(connection_error(conn.raw));
+                }
+                return result;
+            }
+            PgResult next(raw);
+            const auto status = PQresultStatus(raw);
+            if (result.get() || (status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK &&
+                                 status != PGRES_FATAL_ERROR)) {
+                return fail(err("cell.storage_error", "unexpected PostgreSQL query result"));
+            }
+            result = std::move(next);
+            continue; // Check busy/deadline again, including the final ReadyForQuery.
+        }
+        auto ready = wait_socket(conn.raw, pending != 0, deadline);
+        if (!ready) return fail(ready.error());
+    }
+}
+
+template<class Send>
+Result<PgResult> send_query(PgConn& conn, Send send, bool* send_attempted = nullptr) {
+    const auto deadline = PgClock::now() + std::chrono::milliseconds(conn.query_timeout_ms);
+    if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) {
+        return unexpected(connection_error(conn.raw));
+    }
+    if (PgClock::now() >= deadline) {
+        return unexpected(err("cell.timeout", "PostgreSQL client query deadline exceeded before send"));
+    }
+    // A failed PQsend call does not prove that no bytes reached the server.
+    if (send_attempted) *send_attempted = true;
+    if (!send()) {
+        conn.unusable = true;
+        return unexpected(connection_error(conn.raw));
+    }
+    return receive_query(conn, deadline);
+}
+
+Result<PgResult> simple_query(PgConn& conn, const char* sql) {
+    auto result = send_query(conn, [&] { return PQsendQuery(conn.raw, sql); });
+    if (!result) return unexpected(result.error());
+    if (!tuples_or_command(result->get())) return unexpected(pg_error(result->get()));
+    return std::move(*result);
 }
 
 class Params {
@@ -246,16 +358,14 @@ private:
     std::vector<const char*> values_;
 };
 
-Result<PgResult> exec_params(PGconn* conn, const char* sql, const Params& params) {
-    PGresult* raw = PQexecParams(conn, sql, params.size(), nullptr, params.data(), nullptr,
+Result<PgResult> exec_params(PgConn& conn, const char* sql, const Params& params) {
+    auto result = send_query(conn, [&] {
+        return PQsendQueryParams(conn.raw, sql, params.size(), nullptr, params.data(), nullptr,
                                  nullptr, 0);
-    if (!raw) {
-        const char* message = PQerrorMessage(conn);
-        return unexpected(err("cell.connection_lost", message ? message : "PQexecParams returned no result"));
-    }
-    PgResult result(raw);
-    if (!tuples_or_command(raw)) return unexpected(pg_error(raw));
-    return result;
+    });
+    if (!result) return unexpected(result.error());
+    if (!tuples_or_command(result->get())) return unexpected(pg_error(result->get()));
+    return std::move(*result);
 }
 
 std::string text_at(const PGresult* result, int row, int column) {
@@ -433,20 +543,11 @@ Result<void> check_permissions(std::uint64_t actual, std::uint64_t required) {
     return {};
 }
 
-struct PgConn {
-    PGconn* raw{};
-    std::string instance;
-    bool dispatch_authorization{};
-
-    ~PgConn() {
-        if (raw) PQfinish(raw);
-    }
-};
-
 void notice_noop(void*, const char*) {}
 
-std::string read_instance_identifier(PGconn* conn) {
+Result<std::string> read_instance_identifier(PgConn& conn) {
     auto cluster = simple_query(conn, "SELECT NULLIF(current_setting('cluster_name', true), '')");
+    if (!cluster && conn.unusable) return unexpected(cluster.error());
     if (cluster && PQntuples(*cluster) == 1 && !PQgetisnull(cluster->get(), 0, 0)) {
         const std::string name = text_at(cluster->get(), 0, 0);
         if (std::any_of(name.begin(), name.end(), [](char c) { return c != ' ' && c != '\t'; })) {
@@ -454,6 +555,7 @@ std::string read_instance_identifier(PGconn* conn) {
         }
     }
     auto system = simple_query(conn, "SELECT system_identifier::text FROM pg_control_system()");
+    if (!system && conn.unusable) return unexpected(system.error());
     if (system && PQntuples(*system) == 1 && !PQgetisnull(system->get(), 0, 0)) {
         const std::string identifier = text_at(system->get(), 0, 0);
         if (!identifier.empty()) return "system_identifier/" + identifier;
@@ -468,14 +570,29 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
     const char* keys[] = {"dbname", "connect_timeout", "application_name", "client_encoding", nullptr};
     const char* values[] = {options.connection_string.c_str(), timeout.c_str(), "oly-cell-pg", "UTF8",
                             nullptr};
-    PGconn* raw = PQconnectdbParams(keys, values, 1);
+    // PQconnectStartParams can resolve DNS synchronously. Use hostaddr when DNS must
+    // be excluded; the monotonic budget below bounds libpq's socket handshake polling.
+    const auto deadline = PgClock::now() +
+                          std::chrono::seconds(std::max(1, options.connect_timeout_seconds));
+    PGconn* raw = PQconnectStartParams(keys, values, 1);
     if (!raw) return unexpected(err("cell.connect_failed", "out of memory"));
-    std::unique_ptr<PgConn> connection(new PgConn{raw, {}});
-    if (PQstatus(raw) != CONNECTION_OK) {
-        const char* message = PQerrorMessage(raw);
-        Error failure = err("cell.connect_failed", message ? message : "connection failed");
-        connection.reset();
-        return unexpected(std::move(failure));
+    std::unique_ptr<PgConn> connection(new PgConn{raw, {}, false,
+                                               options.client_query_timeout_ms, false});
+    for (;;) {
+        if (PgClock::now() >= deadline) {
+            return unexpected(err("cell.connect_failed", "PostgreSQL client connect deadline exceeded"));
+        }
+        const auto status = PQconnectPoll(raw);
+        if (status == PGRES_POLLING_OK) break;
+        if (status == PGRES_POLLING_FAILED) {
+            return unexpected(err("cell.connect_failed", PQerrorMessage(raw)));
+        }
+        if (status == PGRES_POLLING_ACTIVE) continue;
+        auto ready = wait_socket(raw, status == PGRES_POLLING_WRITING, deadline);
+        if (!ready) return unexpected(err("cell.connect_failed", ready.error().message));
+    }
+    if (PQsetnonblocking(raw, 1) != 0) {
+        return unexpected(err("cell.connect_failed", PQerrorMessage(raw)));
     }
     PQsetNoticeProcessor(raw, notice_noop, nullptr);
     if (PQserverVersion(raw) < 170000) {
@@ -483,9 +600,11 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
         connection.reset();
         return unexpected(std::move(failure));
     }
-    connection->instance = read_instance_identifier(raw);
+    auto instance = read_instance_identifier(*connection);
+    if (!instance) return unexpected(instance.error());
+    connection->instance = std::move(*instance);
     if (options.verify_schema) {
-        auto schema = simple_query(raw,
+        auto schema = simple_query(*connection,
             "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 1");
         if (!schema) {
             Error failure = err("cell.schema_missing", schema.error().message);
@@ -503,7 +622,7 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
             return unexpected(std::move(failure));
         }
     }
-    auto capability = simple_query(raw,
+    auto capability = simple_query(*connection,
         "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version = 3 "
         "AND candidate = '0003_dispatch_authorization') AND EXISTS ("
         "SELECT 1 FROM pg_attribute WHERE attrelid = 'oly_cell.receipts'::regclass "
@@ -515,13 +634,18 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
     return connection;
 }
 
-void abort_transaction(PGconn* conn) {
-    if (!conn) return;
-    PGresult* result = PQexec(conn, "ROLLBACK");
-    if (result) PQclear(result);
+void abort_transaction(PgConn& conn) {
+    // Never send cleanup on a timed-out/partially drained protocol. Closing the socket
+    // rolls back an uncommitted transaction without waiting for another server reply.
+    if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) {
+        conn.unusable = true;
+        return;
+    }
+    auto result = simple_query(conn, "ROLLBACK");
+    if (!result || PQtransactionStatus(conn.raw) != PQTRANS_IDLE) conn.unusable = true;
 }
 
-Result<void> begin_transaction(PGconn* conn, const PostgresStoreOptions& options, bool read_only) {
+Result<void> begin_transaction(PgConn& conn, const PostgresStoreOptions& options, bool read_only) {
     auto begin = simple_query(conn, read_only ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
     if (!begin) return unexpected(begin.error());
     auto bytea = simple_query(conn, "SET LOCAL bytea_output = 'hex'");
@@ -552,9 +676,13 @@ Result<void> begin_transaction(PGconn* conn, const PostgresStoreOptions& options
     return {};
 }
 
-Result<void> finish_read_transaction(PGconn* conn) {
+Result<void> finish_read_transaction(PgConn& conn) {
     auto commit = simple_query(conn, "COMMIT");
     if (!commit) return unexpected(commit.error());
+    if (std::string_view(PQcmdStatus(commit->get())) != "COMMIT") {
+        conn.unusable = true;
+        return unexpected(err("cell.transaction_rolled_back", "read COMMIT returned an unexpected command tag"));
+    }
     return {};
 }
 
@@ -567,23 +695,34 @@ struct CommitAttempt {
 // COMMIT is special: only a successful COMMIT reply is confirmation. Any ERROR reply
 // from a healthy, idle connection proves the transaction was rolled back. Anything else
 // (lost connection, cancel/timeout, malformed reply) is unknown, never failure.
-CommitAttempt try_commit(PGconn* conn) {
-    PGresult* raw = PQexec(conn, "COMMIT");
-    if (!raw) {
-        const char* message = PQerrorMessage(conn);
-        return {PgCommitObservation::unknown,
-                err("cell.commit_unknown", message ? message : "COMMIT reply lost"), true};
+CommitAttempt try_commit(PgConn& conn) {
+    bool send_attempted = false;
+    auto reply = send_query(conn, [&] { return PQsendQuery(conn.raw, "COMMIT"); }, &send_attempted);
+    if (!reply) {
+        Error failure = reply.error();
+        if (!send_attempted) {
+            // No COMMIT was attempted; closing this transaction cannot commit it.
+            conn.unusable = true;
+            return {PgCommitObservation::not_committed, std::move(failure), true};
+        }
+        failure.code = "cell.commit_unknown";
+        return {PgCommitObservation::unknown, std::move(failure), true};
     }
-    PgResult result(raw);
-    (void)result; // RAII owner; all inspection goes through the raw pointer above.
+    PGresult* raw = reply->get();
     const auto status = PQresultStatus(raw);
-    const bool healthy = PQstatus(conn) == CONNECTION_OK;
-    const bool idle = PQtransactionStatus(conn) == PQTRANS_IDLE;
+    const bool healthy = PQstatus(conn.raw) == CONNECTION_OK;
+    const bool idle = PQtransactionStatus(conn.raw) == PQTRANS_IDLE;
     const char* state_field = PQresultErrorField(raw, PG_DIAG_SQLSTATE);
     const std::string sqlstate = state_field ? state_field : std::string{};
+    const std::string_view tag = PQcmdStatus(raw);
 
+    // COMMIT in an aborted transaction can succeed as a command but report ROLLBACK.
+    if (status == PGRES_COMMAND_OK && tag == "ROLLBACK" && healthy && idle) {
+        return {PgCommitObservation::not_committed,
+                err("cell.transaction_rolled_back", "COMMIT returned ROLLBACK"), false};
+    }
     PgCommitReplyKind kind = PgCommitReplyKind::unexpected_status;
-    if (status == PGRES_COMMAND_OK) kind = PgCommitReplyKind::command_ok;
+    if (status == PGRES_COMMAND_OK && tag == "COMMIT") kind = PgCommitReplyKind::command_ok;
     else if (status == PGRES_FATAL_ERROR) kind = PgCommitReplyKind::server_error;
 
     const auto observation = classify_pg_commit_reply(kind, healthy, idle, sqlstate);
@@ -595,12 +734,13 @@ CommitAttempt try_commit(PGconn* conn) {
     }
     Error failure = status == PGRES_FATAL_ERROR
                         ? pg_error(raw)
-                        : err("cell.commit_unknown", "unexpected COMMIT status");
+                        : err("cell.commit_unknown", "unexpected COMMIT status or command tag");
     failure.code = "cell.commit_unknown";
+    conn.unusable = true;
     return {observation, std::move(failure), true};
 }
 
-Result<CommitEvidence> collect_evidence(PGconn* conn, const std::string& instance,
+Result<CommitEvidence> collect_evidence(PgConn& conn, const std::string& instance,
                                         std::uint64_t role_generation) {
     auto position = simple_query(conn, "SELECT pg_current_wal_flush_lsn()::text");
     if (!position) return unexpected(position.error());
@@ -754,7 +894,7 @@ constexpr const char* kReservationMetaSql =
 // Locks every quota account touched by the batch in deterministic (partition, principal,
 // unit) order before any charge row is written. Trigger-driven accounting otherwise locks
 // rows in caller order and can deadlock across concurrent commits.
-Result<void> lock_quota_scope(PGconn* conn, const CommitBatch& batch,
+Result<void> lock_quota_scope(PgConn& conn, const CommitBatch& batch,
                               std::int32_t partition) {
     std::map<AccountKey, std::int64_t> required;
     std::map<std::string, AccountKey> batch_tickets;
@@ -1072,7 +1212,7 @@ Result<void> validate_genesis_request(const GenesisRequest& request) {
 
 // Shared admission-window check used by admit and genesis. It deliberately ignores any
 // caller clock and re-reads oly_cell.wall_ms() inside the active transaction.
-Result<void> check_issuer_window(PGconn* conn, const CommandIdentity& identity) {
+Result<void> check_issuer_window(PgConn& conn, const CommandIdentity& identity) {
     Params issuer_params;
     issuer_params.add_id(identity.key.resource.tenant);
     issuer_params.add_i64(identity.issuer_generation.value);
@@ -1112,7 +1252,7 @@ Result<void> check_issuer_window(PGconn* conn, const CommandIdentity& identity) 
 
 // Authorization precedes the task/attempt locks. The caller already holds partition
 // SHARE; the head lock serializes every ACL writer through guard_acl.
-Result<void> check_dispatch_authorization(PGconn* conn, const StreamKey& stream, TaskId task) {
+Result<void> check_dispatch_authorization(PgConn& conn, const StreamKey& stream, TaskId task) {
     Params head_params;
     head_params.add_id(stream.tenant);
     head_params.add_id(stream.stream);
@@ -1158,7 +1298,7 @@ Result<void> check_dispatch_authorization(PGconn* conn, const StreamKey& stream,
                              static_cast<std::uint64_t>(**required));
 }
 
-Result<void> check_admission_permissions(PGconn* conn, const CommandKey& key,
+Result<void> check_admission_permissions(PgConn& conn, const CommandKey& key,
                                           std::uint64_t required) {
     Params params;
     params.add_id(key.resource.tenant);
@@ -1202,7 +1342,7 @@ struct DispatchTaskRow {
     std::int64_t db_now{};
 };
 
-Result<DispatchTaskRow> read_dispatch_task_row(PGconn* conn, const StreamKey& stream,
+Result<DispatchTaskRow> read_dispatch_task_row(PgConn& conn, const StreamKey& stream,
                                                TaskId task) {
     Params params;
     params.add_id(stream.tenant);
@@ -1269,7 +1409,7 @@ Result<void> validate_dispatch_intent_shape(const TaskDispatchIntent& intent) {
     return {};
 }
 
-Result<std::optional<DispatchAttemptRow>> read_dispatch_attempt(PGconn* conn,
+Result<std::optional<DispatchAttemptRow>> read_dispatch_attempt(PgConn& conn,
                                                                 const StreamKey& stream,
                                                                 TaskId task, Attempt attempt) {
     Params params;
@@ -1333,7 +1473,7 @@ TaskBoundaryOutcome boundary_confirmed(CommitEvidence evidence, bool replayed) {
 // task state are never committed partially. A task_attempts row for the current attempt is
 // resolved (dispatching/unknown -> result -> terminal) when present; its dispatch-intent
 // fields are immutable and remain the reconciliation evidence.
-Result<void> terminate_task_for_install(PGconn* conn, const StreamKey& stream, TaskId task_id,
+Result<void> terminate_task_for_install(PgConn& conn, const StreamKey& stream, TaskId task_id,
                                         Generation expected,
                                         const std::vector<std::byte>& result_bytes,
                                         bool allow_already_terminal) {
@@ -1464,11 +1604,11 @@ struct PostgresCellStore::Impl {
     explicit Impl(PostgresStoreOptions options_in) : options(std::move(options_in)) {}
 
     Result<void> ensure_connected() {
-        if (conn && PQstatus(conn->raw) == CONNECTION_OK) {
+        if (conn && !conn->unusable && PQstatus(conn->raw) == CONNECTION_OK) {
             if (PQtransactionStatus(conn->raw) == PQTRANS_IDLE) return {};
             // A previous operation must never leak an open transaction into the next call.
-            abort_transaction(conn->raw);
-            if (PQstatus(conn->raw) == CONNECTION_OK &&
+            abort_transaction(*conn);
+            if (!conn->unusable && PQstatus(conn->raw) == CONNECTION_OK &&
                 PQtransactionStatus(conn->raw) == PQTRANS_IDLE) {
                 return {};
             }
@@ -1495,8 +1635,8 @@ Result<std::unique_ptr<PostgresCellStore>> PostgresCellStore::open(PostgresStore
         return unexpected(err("cell.invalid_dsn", "connection string is empty"));
     }
     if (options.connect_timeout_seconds < 0 || options.statement_timeout_ms < 0 ||
-        options.lock_timeout_ms < 0) {
-        return unexpected(err("cell.invalid_options", "timeouts must be non-negative"));
+        options.lock_timeout_ms < 0 || options.client_query_timeout_ms <= 0) {
+        return unexpected(err("cell.invalid_options", "server timeouts must be non-negative and client query timeout positive"));
     }
     auto impl = std::make_unique<Impl>(std::move(options));
     auto connection = make_connection(impl->options);
@@ -1516,16 +1656,16 @@ Result<AuthorityRead> PostgresCellStore::authority(const StreamKey& stream, Prin
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, true);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<AuthorityRead> {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -1616,16 +1756,16 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return NotCommitted{connected.error()};
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return NotCommitted{begin.error()};
     }
     const auto reject = [&](Error error) -> WriteOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return NotCommitted{std::move(error)};
     };
     const auto unknown = [&](Error error) -> WriteOutcome {
@@ -1807,16 +1947,16 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return NotCommitted{connected.error()};
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return NotCommitted{begin.error()};
     }
     const auto reject = [&](Error error) -> WriteOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return NotCommitted{std::move(error)};
     };
     const auto unknown = [&](Error error) -> WriteOutcome {
@@ -2151,16 +2291,16 @@ TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& 
     if (!impl_->conn->dispatch_authorization) {
         return boundary_not_committed(err("cell.schema_upgrade_required", "dispatch requires migration 0003"));
     }
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2295,16 +2435,16 @@ TaskBoundaryOutcome PostgresCellStore::confirm_dispatch_sent(const TaskDispatchI
     if (!impl_->conn->dispatch_authorization) {
         return boundary_not_committed(err("cell.schema_upgrade_required", "dispatch requires migration 0003"));
     }
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2410,16 +2550,16 @@ TaskBoundaryOutcome PostgresCellStore::retry_undispatched(const TaskClaimRef& cl
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return boundary_not_committed(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2529,16 +2669,16 @@ TaskBoundaryOutcome PostgresCellStore::mark_dispatch_unknown(const TaskDispatchI
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return boundary_not_committed(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(begin.error());
     }
     const auto reject = [&](Error error) -> TaskBoundaryOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return boundary_not_committed(std::move(error));
     };
     const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
@@ -2648,16 +2788,16 @@ Result<std::vector<TaskClaim>> PostgresCellStore::claim_due(PartitionId partitio
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<std::vector<TaskClaim>> {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -2781,16 +2921,16 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<void> {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -2975,16 +3115,16 @@ Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId c
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<void> {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -3081,16 +3221,16 @@ GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return NotCommitted{connected.error()};
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, false);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return NotCommitted{begin.error()};
     }
     const auto reject = [&](Error error) -> GenesisOutcome {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return NotCommitted{std::move(error)};
     };
     const auto unknown = [&](Error error) -> GenesisOutcome {
@@ -3326,16 +3466,16 @@ Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity,
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, true);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<ReceiptLookup> {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(std::move(error));
     };
 
@@ -3427,16 +3567,16 @@ Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
     if (!connected) return unexpected(connected.error());
-    PGconn* conn = impl_->conn->raw;
+    PgConn& conn = *impl_->conn;
     auto begin = begin_transaction(conn, impl_->options, true);
     if (!begin) {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(begin.error());
     }
     const auto fail = [&](Error error) -> Result<HistoryPage> {
         abort_transaction(conn);
-        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) impl_->drop_connection();
         return unexpected(std::move(error));
     };
 

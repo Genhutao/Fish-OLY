@@ -1,0 +1,555 @@
+// Deadline faults require OLY_PG_DEADLINE_DSN for a disposable loopback database.
+// Never proxy arbitrary OLY_PG_DSN values, alter shared schema, or assert in the worker.
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <oly/cell_pg/postgres_store.hpp>
+#include <oly/core/ulid.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <libpq-fe.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+using namespace oly;
+using namespace oly::cell;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr std::string_view dedicated_dsn =
+    "postgres://postgres@127.0.0.1:55432/oly_continuous_test";
+constexpr int query_timeout_ms = 500;
+
+struct DeadlineDatabase {
+    std::string conninfo;
+    std::uint16_t port{};
+};
+
+std::optional<DeadlineDatabase> deadline_database() {
+    const char* dsn = std::getenv("OLY_PG_DEADLINE_DSN");
+    if (!dsn || !*dsn) return std::nullopt;
+    char* error = nullptr;
+    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> options(PQconninfoParse(dsn, &error), &PQconninfoFree);
+    if (error) PQfreemem(error); // Conninfo/errors may contain credentials; never print them.
+    REQUIRE(options);
+    const auto value = [&](std::string_view key) -> std::string_view {
+        for (auto* option = options.get(); option->keyword; ++option) {
+            if (key == option->keyword) return option->val ? option->val : "";
+        }
+        return {};
+    };
+    REQUIRE(value("service").empty()); // No service-file indirection to an unchecked endpoint.
+    REQUIRE(value("dbname") == "oly_continuous_test");
+    REQUIRE(value("user") == "postgres");
+    const auto host = value("host");
+    const auto hostaddr = value("hostaddr");
+    REQUIRE((host.empty() || host == "127.0.0.1" || host == "localhost"));
+    REQUIRE((hostaddr.empty() || hostaddr == "127.0.0.1"));
+    REQUIRE((!host.empty() || !hostaddr.empty()));
+    const auto port = value("port");
+    REQUIRE_FALSE(port.empty());
+    unsigned parsed_port{};
+    const auto parsed = std::from_chars(port.data(), port.data() + port.size(), parsed_port);
+    REQUIRE(parsed.ec == std::errc{});
+    REQUIRE(parsed.ptr == port.data() + port.size());
+    REQUIRE((parsed_port > 0 && parsed_port <= 65535));
+    DeadlineDatabase database;
+    database.port = static_cast<std::uint16_t>(parsed_port);
+    // Re-serialize parsed values so both URI spellings and keyword conninfo work,
+    // retaining credentials while safely appending proxy/transport overrides.
+    for (auto* option = options.get(); option->keyword; ++option) {
+        if (!option->val) continue;
+        database.conninfo += std::string(option->keyword) + "='";
+        for (const char* c = option->val; *c; ++c) {
+            if (*c == '\\' || *c == '\'') database.conninfo.push_back('\\');
+            database.conninfo.push_back(*c);
+        }
+        database.conninfo += "' ";
+    }
+    database.conninfo += "hostaddr='127.0.0.1' ";
+    return database;
+}
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+constexpr NativeSocket no_socket = INVALID_SOCKET;
+using SocketLength = int;
+struct Network {
+    Network() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) throw std::runtime_error("WSAStartup failed");
+    }
+    ~Network() { WSACleanup(); }
+};
+bool would_block() {
+    const int error = WSAGetLastError();
+    return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS || error == WSAEINTR;
+}
+void close_socket(NativeSocket value) { closesocket(value); }
+bool nonblocking(NativeSocket value) {
+    u_long enabled = 1;
+    return ioctlsocket(value, FIONBIO, &enabled) == 0;
+}
+#else
+using NativeSocket = int;
+constexpr NativeSocket no_socket = -1;
+using SocketLength = socklen_t;
+struct Network {};
+bool would_block() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS || errno == EINTR; }
+void close_socket(NativeSocket value) { close(value); }
+bool nonblocking(NativeSocket value) {
+    const int flags = fcntl(value, F_GETFL, 0);
+    return flags >= 0 && fcntl(value, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+#endif
+
+struct Socket {
+    NativeSocket value{no_socket};
+    explicit Socket(NativeSocket socket = no_socket) : value(socket) {}
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    ~Socket() { if (value != no_socket) close_socket(value); }
+};
+
+sockaddr_in loopback(std::uint16_t port) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    return address;
+}
+
+std::uint32_t length_at(std::string_view bytes, std::size_t offset) {
+    std::uint32_t length = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        length = (length << 8) | static_cast<unsigned char>(bytes[offset + i]);
+    }
+    return length;
+}
+
+std::string query_packet(std::string_view sql) {
+    std::string packet(5, '\0');
+    packet[0] = 'Q';
+    const auto length = static_cast<std::uint32_t>(sql.size() + 5);
+    for (unsigned i = 0; i < 4; ++i) {
+        packet[i + 1] = static_cast<char>((length >> (24 - i * 8)) & 0xff);
+    }
+    packet.append(sql);
+    packet.push_back('\0');
+    return packet;
+}
+
+enum class Fault { pass, handshake, query, params, trickle, commit, disconnect_commit, ready, rollback };
+
+// One fixed worker owns all accepted/upstream sockets. Every operation is nonblocking;
+// destructor signals stop then joins, including when a main-thread REQUIRE unwinds.
+class DeadlineProxy {
+public:
+    explicit DeadlineProxy(const DeadlineDatabase& database, Fault fault = Fault::pass)
+        : listener_(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)), armed_(fault),
+          upstream_port_(database.port), conninfo_(database.conninfo) {
+        if (listener_.value == no_socket || !nonblocking(listener_.value)) {
+            throw std::runtime_error("deadline proxy socket failed");
+        }
+        auto address = loopback(0);
+        if (bind(listener_.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+            listen(listener_.value, 4) != 0) throw std::runtime_error("deadline proxy listen failed");
+        SocketLength size = sizeof(address);
+        if (getsockname(listener_.value, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+            throw std::runtime_error("deadline proxy address failed");
+        }
+        port_ = ntohs(address.sin_port);
+        worker_ = std::thread([this] {
+            try { run(); } catch (...) { failed.store(true); }
+        });
+    }
+    DeadlineProxy(const DeadlineProxy&) = delete;
+    DeadlineProxy& operator=(const DeadlineProxy&) = delete;
+    ~DeadlineProxy() {
+        stop_.store(true);
+        if (worker_.joinable()) worker_.join();
+    }
+    void arm(Fault fault) { armed_.store(fault); }
+    PostgresStoreOptions options() const {
+        PostgresStoreOptions options;
+        options.connection_string = conninfo_ + " host='127.0.0.1' hostaddr='127.0.0.1' port='" +
+            std::to_string(port_) + "' sslmode=disable gssencmode=disable";
+        options.connect_timeout_seconds = 1;
+        options.statement_timeout_ms = 0; // Prove the client budget, independently of PG timers.
+        options.lock_timeout_ms = 0;
+        options.client_query_timeout_ms = query_timeout_ms;
+        return options;
+    }
+    std::atomic<bool> failed{};
+    std::atomic<bool> hit{};
+    std::atomic<bool> commit_complete{};
+    std::atomic<unsigned> connections{};
+    std::atomic<unsigned> commit_requests{};
+
+private:
+    static bool readable(NativeSocket socket) {
+        fd_set reads;
+        FD_ZERO(&reads);
+        FD_SET(socket, &reads);
+        timeval timeout{0, 10000};
+        return select(static_cast<int>(socket + 1), &reads, nullptr, nullptr, &timeout) > 0;
+    }
+    bool connect_upstream(NativeSocket socket) {
+        auto address = loopback(upstream_port_); // Only the validated dedicated loopback endpoint.
+        if (::connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) return true;
+        if (!would_block()) return false;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!stop_.load() && std::chrono::steady_clock::now() < deadline) {
+            fd_set writes;
+            FD_ZERO(&writes);
+            FD_SET(socket, &writes);
+            timeval timeout{0, 10000};
+            if (select(static_cast<int>(socket + 1), nullptr, &writes, nullptr, &timeout) > 0) {
+                int error = 0;
+                SocketLength size = sizeof(error);
+                return getsockopt(socket, SOL_SOCKET, SO_ERROR,
+                                  reinterpret_cast<char*>(&error), &size) == 0 && error == 0;
+            }
+        }
+        return false;
+    }
+    static bool receive(NativeSocket socket, std::string& buffer) {
+        std::array<char, 8192> bytes{};
+        const int count = static_cast<int>(recv(socket, bytes.data(), static_cast<int>(bytes.size()), 0));
+        if (count > 0) buffer.append(bytes.data(), static_cast<std::size_t>(count));
+        return count > 0 || (count < 0 && would_block());
+    }
+    static bool transmit(NativeSocket socket, std::string& buffer, std::size_t limit = 8192) {
+        if (buffer.empty()) return true;
+#ifdef _WIN32
+        constexpr int flags = 0;
+#else
+        constexpr int flags = MSG_NOSIGNAL;
+#endif
+        const auto size = static_cast<int>(std::min(buffer.size(), limit));
+        const int count = static_cast<int>(send(socket, buffer.data(), size, flags));
+        if (count > 0) buffer.erase(0, static_cast<std::size_t>(count));
+        return count > 0 || (count < 0 && would_block());
+    }
+    bool client_packets(std::string& input, std::string& output, bool& startup, Fault& active) {
+        for (;;) {
+            const std::size_t header = startup ? 0 : 1;
+            if (input.size() < header + 4) return true;
+            const auto length = length_at(input, header);
+            if (length < 4 || length > 8u * 1024u * 1024u) return false;
+            const auto size = static_cast<std::size_t>(length) + header;
+            if (input.size() < size) return true;
+            std::string packet = input.substr(0, size);
+            input.erase(0, size);
+            if (startup) {
+                startup = false;
+                if (armed_.load() == Fault::handshake) {
+                    active = armed_.exchange(Fault::pass);
+                    hit.store(true);
+                    continue; // Keep TCP open, never answer/forward the startup packet.
+                }
+            } else {
+                const bool query = packet[0] == 'Q';
+                const bool params = packet[0] == 'P';
+                const bool commit = query && std::string_view(packet).substr(5) == std::string_view("COMMIT\0", 7);
+                if (commit) commit_requests.fetch_add(1);
+                const auto fault = armed_.load();
+                const bool match = (fault == Fault::query && (query || params)) ||
+                    (fault == Fault::params && params) ||
+                    (fault == Fault::trickle && query) ||
+                    (commit && (fault == Fault::commit || fault == Fault::disconnect_commit ||
+                                fault == Fault::ready || fault == Fault::rollback));
+                if (match) {
+                    active = armed_.exchange(Fault::pass);
+                    hit.store(true);
+                    if (active == Fault::rollback) packet = query_packet("ROLLBACK");
+                }
+            }
+            output += packet;
+        }
+    }
+    bool server_packets(std::string& input, std::string& output, Fault active) {
+        while (input.size() >= 5) {
+            const auto length = length_at(input, 1);
+            if (length < 4 || length > 8u * 1024u * 1024u) return false;
+            const auto size = static_cast<std::size_t>(length) + 1;
+            if (input.size() < size) break;
+            const std::string_view packet(input.data(), size);
+            if (packet[0] == 'C' && packet.substr(5) == std::string_view("COMMIT\0", 7)) {
+                commit_complete.store(true);
+                if (active == Fault::disconnect_commit) return false;
+            }
+            const bool discard = active == Fault::query || active == Fault::params ||
+                active == Fault::commit || active == Fault::handshake ||
+                (active == Fault::ready && packet[0] == 'Z');
+            if (!discard) output.append(packet);
+            input.erase(0, size);
+        }
+        return true;
+    }
+    void serve(NativeSocket client, NativeSocket upstream) {
+        std::string from_client, to_server, from_server, to_client;
+        bool startup = true;
+        Fault active = Fault::pass;
+        auto next_byte = std::chrono::steady_clock::now();
+        while (!stop_.load()) {
+            fd_set reads;
+            FD_ZERO(&reads);
+            FD_SET(client, &reads);
+            FD_SET(upstream, &reads);
+            timeval timeout{0, 10000};
+            const auto highest = std::max(client, upstream);
+            const int selected = select(static_cast<int>(highest + 1), &reads, nullptr, nullptr, &timeout);
+            if (selected < 0) { failed.store(true); return; }
+            if (FD_ISSET(client, &reads) && !receive(client, from_client)) return;
+            if (!client_packets(from_client, to_server, startup, active)) { failed.store(true); return; }
+            if (FD_ISSET(upstream, &reads) && !receive(upstream, from_server)) return;
+            if (!server_packets(from_server, to_client, active)) return;
+            if (!transmit(upstream, to_server)) return;
+            if (active == Fault::trickle) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= next_byte) {
+                    if (!transmit(client, to_client, 1)) return;
+                    next_byte = now + 60ms; // Continued progress must never renew the deadline.
+                }
+            } else if (!transmit(client, to_client)) return;
+        }
+    }
+    void run() {
+        while (!stop_.load()) {
+            if (!readable(listener_.value)) continue;
+            Socket client(accept(listener_.value, nullptr, nullptr));
+            if (client.value == no_socket) continue;
+            connections.fetch_add(1);
+            Socket upstream(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+            if (upstream.value == no_socket || !nonblocking(client.value) ||
+                !nonblocking(upstream.value) || !connect_upstream(upstream.value)) {
+                if (!stop_.load()) failed.store(true);
+                continue;
+            }
+            serve(client.value, upstream.value);
+        }
+    }
+    Network network_;
+    Socket listener_;
+    std::atomic<Fault> armed_;
+    std::atomic<bool> stop_{};
+    std::uint16_t port_{};
+    std::uint16_t upstream_port_{};
+    std::string conninfo_;
+    std::thread worker_;
+};
+
+using ResultOwner = std::unique_ptr<PGresult, decltype(&PQclear)>;
+using ConnectionOwner = std::unique_ptr<PGconn, decltype(&PQfinish)>;
+
+ResultOwner sql(PGconn* conn, const std::string& statement) {
+    ResultOwner result(PQexec(conn, statement.c_str()), &PQclear);
+    REQUIRE(result);
+    INFO(PQresultErrorMessage(result.get()));
+    REQUIRE((PQresultStatus(result.get()) == PGRES_TUPLES_OK ||
+             PQresultStatus(result.get()) == PGRES_COMMAND_OK));
+    return result;
+}
+
+template<class Id>
+std::string hex_id(const Id& id) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string value;
+    for (const auto byte : id.bytes()) {
+        const auto b = std::to_integer<unsigned>(byte);
+        value.push_back(digits[b >> 4]);
+        value.push_back(digits[b & 15]);
+    }
+    return value;
+}
+
+struct AuthorityInput {
+    explicit AuthorityInput(const DeadlineDatabase& database)
+        : control(PQconnectdb((database.conninfo +
+            " connect_timeout=2 sslmode=disable gssencmode=disable").c_str()), &PQfinish) {
+        REQUIRE(control);
+        REQUIRE(PQstatus(control.get()) == CONNECTION_OK);
+        auto schema = sql(control.get(), "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 1");
+        REQUIRE(PQntuples(schema.get()) == 1);
+        REQUIRE(std::string_view(PQgetvalue(schema.get(), 0, 0)) == cell_schema_candidate);
+        UlidFactory ids;
+        tenant = TenantId::from_bytes(ids.next().bytes());
+        owner = CellId::from_bytes(ids.next().bytes());
+        const StreamKey stream{tenant, StreamId::from_bytes(ids.next().bytes())};
+        partition = partition_for(stream);
+        auto row = sql(control.get(), "SELECT encode(cell_id, 'hex'), owner_epoch FROM oly_cell.partitions "
+                       "WHERE partition_id = " + std::to_string(partition.value));
+        if (PQntuples(row.get()) == 1) {
+            // Reuse existing ownership instead of changing another fixture's partition.
+            const std::string hex = PQgetvalue(row.get(), 0, 0);
+            Ulid::Bytes bytes{};
+            REQUIRE(hex.size() == bytes.size() * 2);
+            for (std::size_t i = 0; i < bytes.size(); ++i) {
+                const auto digit = [](char c) -> unsigned {
+                    return static_cast<unsigned>(c <= '9' ? c - '0' : c - 'a' + 10);
+                };
+                bytes[i] = static_cast<std::byte>(digit(hex[i * 2]) * 16 + digit(hex[i * 2 + 1]));
+            }
+            owner = CellId::from_bytes(bytes);
+            epoch = OwnerEpoch{std::stoll(PQgetvalue(row.get(), 0, 1))};
+        }
+        key.generation = Generation{1};
+        key.issue_from = UnixMillis{1};
+        key.issue_until = UnixMillis{2000000000000LL};
+        key.max_window_ms = 60000;
+    }
+    Result<void> provision(PostgresCellStore& store) const {
+        return store.ensure_authority(partition, owner, epoch, tenant, key, "deadline-test-key");
+    }
+    bool issuer_exists() const {
+        auto result = sql(control.get(), "SELECT 1 FROM oly_cell.identity_issuers WHERE tenant_id = decode('" +
+                          hex_id(tenant) + "', 'hex') AND generation = 1");
+        return PQntuples(result.get()) == 1;
+    }
+    ConnectionOwner control;
+    TenantId tenant;
+    CellId owner;
+    PartitionId partition;
+    OwnerEpoch epoch{1};
+    IdentitySigningKey key;
+};
+
+void require_bounded(std::chrono::steady_clock::time_point start) {
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    INFO("elapsed ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+    REQUIRE(elapsed < 2500ms);
+}
+
+} // namespace
+
+TEST_CASE("PostgreSQL rejects a disabled client query deadline", "[cell_pg][deadline]") {
+    PostgresStoreOptions options;
+    options.connection_string = dedicated_dsn;
+    options.client_query_timeout_ms = 0;
+    auto zero = PostgresCellStore::open(options);
+    REQUIRE_FALSE(zero);
+    REQUIRE(zero.error().code == "cell.invalid_options");
+    options.client_query_timeout_ms = -1;
+    auto negative = PostgresCellStore::open(options);
+    REQUIRE_FALSE(negative);
+    REQUIRE(negative.error().code == "cell.invalid_options");
+}
+
+TEST_CASE("PostgreSQL handshake and initialization have client budgets", "[integration][cell_pg][deadline]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    AuthorityInput input(*database);
+    Fault fault = Fault::handshake;
+    SECTION("TCP connects but startup is unanswered") { fault = Fault::handshake; }
+    SECTION("initialization SQL response is swallowed") { fault = Fault::query; }
+    DeadlineProxy proxy(*database, fault);
+    const auto start = std::chrono::steady_clock::now();
+    auto opened = PostgresCellStore::open(proxy.options());
+    require_bounded(start);
+    REQUIRE_FALSE(opened);
+    REQUIRE(opened.error().code == (fault == Fault::handshake ? "cell.connect_failed" : "cell.timeout"));
+    REQUIRE(proxy.hit.load());
+    REQUIRE_FALSE(proxy.failed.load());
+}
+
+TEST_CASE("PostgreSQL query deadlines poison connections without blocking cleanup", "[integration][cell_pg][deadline]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    AuthorityInput input(*database);
+    DeadlineProxy proxy(*database);
+    auto opened = PostgresCellStore::open(proxy.options());
+    REQUIRE(opened);
+    Fault fault = Fault::query;
+    SECTION("simple query response is swallowed") { fault = Fault::query; }
+    SECTION("parameter query response is swallowed") { fault = Fault::params; }
+    SECTION("response bytes trickle but do not renew deadline") { fault = Fault::trickle; }
+    proxy.arm(fault);
+    const auto start = std::chrono::steady_clock::now();
+    auto outcome = input.provision(**opened);
+    require_bounded(start);
+    REQUIRE_FALSE(outcome);
+    REQUIRE(outcome.error().code == "cell.timeout");
+    REQUIRE(proxy.hit.load());
+    REQUIRE_FALSE(input.issuer_exists());
+    REQUIRE(proxy.commit_requests.load() == 0);
+    // Same store must reconnect, rather than ROLLBACK/reuse a partial protocol.
+    REQUIRE(input.provision(**opened));
+    REQUIRE(input.issuer_exists());
+    REQUIRE(proxy.connections.load() == 2);
+    REQUIRE_FALSE(proxy.failed.load());
+}
+
+TEST_CASE("PostgreSQL a lost COMMIT reply stays unknown even after real commit", "[integration][cell_pg][deadline]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    AuthorityInput input(*database);
+    DeadlineProxy proxy(*database);
+    auto opened = PostgresCellStore::open(proxy.options());
+    REQUIRE(opened);
+    Fault fault = Fault::commit;
+    SECTION("COMMIT response is swallowed on an open TCP connection") { fault = Fault::commit; }
+    SECTION("connection closes after the server commits") { fault = Fault::disconnect_commit; }
+    SECTION("CommandComplete arrives but ReadyForQuery is withheld") { fault = Fault::ready; }
+    proxy.arm(fault);
+    const auto start = std::chrono::steady_clock::now();
+    auto outcome = input.provision(**opened);
+    require_bounded(start);
+    REQUIRE_FALSE(outcome);
+    REQUIRE(outcome.error().code == "cell.commit_unknown");
+    REQUIRE(proxy.hit.load());
+    REQUIRE(proxy.commit_complete.load());
+    REQUIRE(proxy.commit_requests.load() == 1); // No automatic write replay.
+    REQUIRE(input.issuer_exists()); // Independent connection proves the write really committed.
+    REQUIRE(input.provision(**opened)); // Explicit idempotent reconciliation, new connection.
+    REQUIRE(proxy.connections.load() == 2);
+    REQUIRE_FALSE(proxy.failed.load());
+}
+
+TEST_CASE("PostgreSQL COMMIT returning ROLLBACK is never confirmed", "[integration][cell_pg][deadline]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    AuthorityInput input(*database);
+    DeadlineProxy proxy(*database);
+    auto opened = PostgresCellStore::open(proxy.options());
+    REQUIRE(opened);
+    proxy.arm(Fault::rollback);
+    auto outcome = input.provision(**opened);
+    REQUIRE_FALSE(outcome);
+    REQUIRE(outcome.error().code == "cell.transaction_rolled_back");
+    REQUIRE(proxy.hit.load());
+    REQUIRE_FALSE(input.issuer_exists());
+    REQUIRE(input.provision(**opened));
+    REQUIRE(proxy.connections.load() == 1); // A fully drained idle rollback is reusable.
+    REQUIRE_FALSE(proxy.failed.load());
+}
