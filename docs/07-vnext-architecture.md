@@ -169,6 +169,14 @@ reactor 和活跃 lane 不执行同步磁盘、全史重放、长计算或阻塞
 
 定向 `[pool]` 14 个用例、4051 条断言包含既有 writer pool 测试，并非 14 个新增 PostgreSQL 用例；deadline 定向 5 个用例、279 条断言。故障测试仅在显式专用回环测试库上启用，详情见 09。
 
+### 4.5 任务存储执行域（已提交）
+
+`e569a84` 已提交 `TaskStorageWorker`：独立 1 条线程，注入 TaskStore factory/executor，PostgreSQL factory 在线程内打开独立单槽 store。control 队列默认 32、允许 1..1024，tick 合并，quiesce 为优先且可合并的屏障。stop 使用 steady-clock deadline，重复请求只可缩短期限，仅在 pump 之间检查，不能抢占当前阻塞调用；逐查询期限不保证整笔事务、启动、join 或总停机期限。stop report future 持有 owned handoff，已知结果保留原 claim/intent/completion，未决项保留 claim ref；宿主必须保留 future 并消费结果。handoff 只转移进程内所有权，不是 durable 结果交付；join 只证明线程退出，不代表业务完成，locally_drained 也不证明持久 ready/unknown 已收束。尚无生产模型任务接线。
+
+runner 在 poll 抛异常时保留已输出的部分结果，prepare rejection 保留完整业务结果批次，start 前先登记可能已发送的 active 项。`take_handoff() noexcept` 使用 open 时预分配容量，不分配也不调用存储。executor 的 `completion_capacity=64` 约束已排队及停机期间可发布的全部结果（含重复/迟到项）；异常 poll 如仍有可发布项必须交出至少一项，空 poll 证明没有就绪结果。cancel 返回前封闭该任务的 publication，保留已知结果并使其立即可 poll，之后不得再发布；每次 start 最多发布一个 completion，新 start 才重开发布资格。worker 收尾依赖这一契约。
+
+`d6509e6` 已提交线程预算，新增 `cell_io`、`strict_read`、`task_storage`；API library 入口自身拒绝 `cell.io_threads > 64`（允许 0..64），不只依赖 CLI 检查。预算登记不代表已接入生产模型任务。
+
 ## 5. 查询、订阅与权限
 
 查询服务按索引分页读取权威范围或有来源水位的投影，不要求 actor 常驻。分页锚定上界、格式版本和权限域；历史 `at_seq` 使用合法检查点加有界折叠，超预算转重建任务或明确返回期限/保留范围。不能把截断结果伪装成完整历史。
@@ -213,7 +221,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 实际 app 通过 `OLY_CELL_PRICING_FILE` 加载定价 JSON；不配置时保留旧行为。文件最大 64 KiB，`schema` 为 1，`schedule` 最多 128 个 window，JSON 最大深度 8，未知字段拒绝。每个 window 必须包含 `from_ms`、`until_ms`、`append_message`、`change_member`；每条 rule 包含 ASCII `version`（最长 128）、ASCII `unit`（最长 64）和正数 `cost`。示例见 README。
 
-`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。 外部任务的 usage、unknown 对账及费用一次结算仍属 N2 未完成项；本切片不改变 N2/N3 整体未完成状态。
+`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。费用切片当轮 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。 外部任务的 usage、unknown 对账及费用一次结算仍属 N2 未完成项；本切片不改变 N2/N3 整体未完成状态。
 
 ## 7. 扩缩、迁移与故障处理
 
@@ -242,11 +250,17 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 配置解析和全量校验先于发布，形成单一不可变 revision。期望修订、发布与各域 applied revision 分开；失败无部分偷偷生效。无法跨域瞬时原子切换时使用显式 prepare/activate 和生效边界，客户端可以查询进度及失败；安全规则在各权威写入点验证版本，不要求唤醒全部休眠世界。审计保留变更摘要与来源，避免泄露凭据。
 
+`705a036` 已提交受控权威发放，迁移 `0005_authority_provision.sql` 与 `provision_authority` 已实现：partition、issuer 与最多 64 项 quota 在同一事务内发放，issuer 绑定由实际 key material 计算的 fingerprint。完整命令身份和完整请求 digest 持久记录，原请求可幂等 replay，同身份异摘要拒绝；既有 quota 的 used/reserved 不重置。旧 issuer 的 NULL fingerprint 按 `cell.issuer_unverified` 拒绝，不能自动补认可信；提交 unknown 必须按原命令身份和原请求核对，不创建新请求。`1b1c91f` 严格 CLI 已编译并通过专项验收，格式与示例见 README，证据见 09。数据库 role isolation 未实现，生产入口仍 demo-only。
+
 ### 8.3 服务生命周期与观测
 
 服务具备 `Created → Recovering → Ready → Draining → Stopped` 及 Failed 状态。启动每一步可回滚，部分绑定成功不等于 Ready；重试检查完整状态。停机先撤 readiness、停止新受理，再在期限内收束提交/任务/通知，最后关闭执行域；返回已完成与待恢复工作，不将 writer 排空等价于业务收束。
 
 liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。
+
+### 8.4 逻辑恢复边界（已验证）
+
+`7df20d6` 已提交只读 exported snapshot + custom dump + UUID 新库恢复工具，校验全部行、完整 PK、行数/hash、schema 与 sequence；migration 1–5 的 14 张非空表及独立 sequence fixture 已验证，证据见 09、操作见 README。运行前停止写入与 DDL；不覆盖 HA/PITR、外部 keyring、ownership/role grants 或 cluster-global 对象，不完成 N4/N5。
 
 ## 9. 验证、容量与发布顺序
 
@@ -283,15 +297,15 @@ liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢�
 
 | 项目 | 本次决定 | 当前证据与尚需实现或验证 |
 |---|---|---|
-| 权威与执行 | 分区事务、稳定虚拟分区、可驱逐执行缓存 | N0 已完成；N1 CellService/HTTP/WS 纵向切片已验收；dispatch/runner、scoped recovery slot 预留与持久恢复已提交，生产 worker 装配、业务模型任务、冷热执行/驱逐与公平性仍待做，N2 整体未完成 |
+| 权威与执行 | 分区事务、稳定虚拟分区、可驱逐执行缓存 | N0 已完成；N1 CellService/HTTP/WS 纵向切片已验收；dispatch/runner、scoped recovery slot 预留与持久恢复已提交，`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；生产模型任务接线、冷热执行/驱逐与公平性仍待做，N2 整体未完成 |
 | 存储 | PostgreSQL 为首个生产候选；原生布局退出多套生产协议竞争 | 真实事务、genesis、TaskStore、逐查询 deadline 与固定事务连接池已验收；`e5143c9` 启动 pool/query 配置编译及 24 项实际启动边界通过；query 与等槽独立计时，不保证整笔事务期限；同语义基准、容量与最终选型待验证 |
 | HA | 复用成熟存储/HA；停止扩张现有自研 quorum | 确认级别、证据方式、fencing 与接管演练未完成；当前适配器仅声明 `local_flush`，N4 未完成 |
 | 回执与任务 | 持久有效期身份、窗口索引和可恢复外部任务 | `9bc3b62` 已提交 0002/0003、intent/sent/unknown 与 runner，`8cc9398` 补齐 scoped recovery slot；`f98744d` 已提交恢复扫描、epoch recovery 和 0004 索引，当前 epoch 可发现旧 owner claim。recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 本地过期 active 轮询与持久扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 扫描前/后并发恢复；结果持久化/业务再验证、unknown 对账、费用结算与旧回执生命周期迁移仍待做 |
-| N1 对外装配 | REST 创建流、消息、成员 ACL 变更、历史/权威/回执查询；WS `subscribe_cell` 按 `since` 补发→`sync`→实时 | fake 与真实 PostgreSQL HTTP/WS 的创建、重放、成员管理、撤权、分页、完整回执和重启续传已验证，含 read-bit、确认重放通知与大消息订阅回归；定向 40 个用例、35178 条断言通过；运维发放、生产部署和跨 Cell 路由仍待验证 |
+| N1 对外装配 | REST 创建流、消息、成员 ACL 变更、历史/权威/回执查询；WS `subscribe_cell` 按 `since` 补发→`sync`→实时 | fake 与真实 PostgreSQL HTTP/WS 的创建、重放、成员管理、撤权、分页、完整回执和重启续传已验证，含 read-bit、确认重放通知与大消息订阅回归；定向 40 个用例、35178 条断言通过；`705a036` 已提交 0005 原子发放，`1b1c91f` CLI 已编译验收；role isolation、生产部署和跨 Cell 路由仍待完成或验证 |
 | 固定费用 / Quota 提交点 | 可信 operation 定价、费用摘要、完整命令 ticket，append/member 同 batch reserve+settle | `f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；genesis 不收费，未配置保留旧行为。commit 可在 admit accepted 后 quota_exhausted，不构成 admission quota；历史改价/开关/版本造成费用意图变化时同键 identity_conflict。account 为 tenant/partition/principal/unit；跨分区托管/划拨与外部任务费用闭环仍待做 |
 | 记忆与审阅 | 稳定身份、版本化人工覆盖与增量派生 | `52b441a` 已提交 scoped MemoryId 注册/legacy 映射，`89f8db4` 修复注册异常原子性（10 个用例/484 条断言）；`c0536b0` 已提交版本化审阅（11/638），两组件 21/1122。两者未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
 | 兼容 | 受测接口版本和离线转换；不长期双写 | 数据歧义处理、迁移工具和旧路径退出仍待做，N5 未完成 |
 
-最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。具体启用条件与历史证据见 09；通过不扩大生产装配、容量或 HA 保证。
+本批提交与验收证据统一见 [09 最新验证](09-continuous-development.md#最新验证)，不据局部通过扩大生产能力或阶段完成声明。 具体启用条件与历史证据见 09；通过不扩大生产装配、容量或 HA 保证。
 
 契约调整需写明被替代编号、业务原因、故障/资源影响、schema/API 迁移和验收变化。性能实现可替换，持久承诺不能静默降低。待验证项在冻结前保持显式，不能用文档中的设计名称宣称实现已完成。

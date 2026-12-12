@@ -7,14 +7,14 @@
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；定向 40 个用例、35178 条断言通过 | admission quota、运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；定向 40 个用例、35178 条断言通过 | admission quota；原子发放与 CLI 已提交验收；role isolation 未实现，生产入口 demo-only；跨 Cell 路由与容量基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
-| N2 · 持久 dispatch / runner / 恢复 | `9bc3b62` 已提交 0002/0003、派发边界与 runner；`8cc9398` 已提交 scoped recovery slot 预留；`f98744d` 已提交持久恢复、0004 索引与当前 epoch 扫描旧 owner claim；最终定向 26 个用例、2632 条断言通过 | 生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账、费用结算与冷热公平；N2 整体未完成 |
+| N2 · 持久 dispatch / runner / 恢复 | `9bc3b62` 已提交 0002/0003、派发边界与 runner；`8cc9398` 已提交 scoped recovery slot 预留；`f98744d` 已提交持久恢复、0004 索引与当前 epoch 扫描旧 owner claim；最终定向 26 个用例、2632 条断言通过 | `e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；生产模型任务接线、结果持久化/业务再验证、unknown 对账、费用结算与冷热公平仍缺，N2 未完成 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、备份恢复、离线转换及旧路径退出 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–5 的 14 张非空表逻辑恢复已通过 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
@@ -28,7 +28,7 @@ N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/
 
 `f98744d` 的恢复扫描使用 0004 索引，在当前 ACTIVE owner epoch 下发现旧 owner 留下的 claim；恢复不是只按 TaskId 操作，recover 在事务内验证完整 scope、attempt、generation 与当前 ACTIVE epoch，并按 DB clock 判断租约。runner 本地过期 active 轮询与 durable 扫描交替优先，共享 `max_recoveries_per_pump` 预算：每 pump 最多 1 次 scan 加预算次数的 recover，不能给两条路径各自一份完整 recover 预算。`pending_result` 受到保护，不因恢复丢弃已知待安装结果；terminal 取消后从 active 移除。scope 与真实 PostgreSQL 测试覆盖扫描前、扫描后的并发恢复，最终 `[task_runner]` 26/2632 通过。
 
-intent/sent/unknown、同 attempt 身份校验、未发送安全重试与 reservation 保留已有事务切片，未知外部效果不因 claim 过期而盲重送。runner 必须由装配放入独立定容存储执行域，当前生产 worker 装配与业务模型任务尚未实现，不能直接在 reactor 上调用阻塞 TaskStore。已知结果安装重试可留在有界进程内槽中；跨重启结果持久化、版本冲突后的业务再验证、unknown 对账与费用结算仍需实现，冷热执行/驱逐、端到端 credit 和公平性也未完成。
+intent/sent/unknown、同 attempt 身份校验、未发送安全重试与 reservation 保留已有事务切片，未知外部效果不因 claim 过期而盲重送。本批已实现独立 TaskStorageWorker 隔离阻塞 TaskStore，尚无生产模型任务接线，不能直接在 reactor 上调用阻塞 TaskStore。已知结果安装重试可留在有界进程内槽中；跨重启结果持久化、版本冲突后的业务再验证、unknown 对账与费用结算仍需实现，冷热执行/驱逐、端到端 credit 和公平性也未完成。
 
 记忆注册表以完整 tenant/owner/persona/session scope 和独立稳定 MemoryId 定址；审阅组件校验 candidate revision 与 overlay revision，保留原命令身份及幂等重放结果。两组件已提交并通过异常原子性回归，提供 codec、未封口事件和回放折叠，不提供提交证明。调用方仍须鉴权、使用原始认证身份并先持久提交事实，再按流序折叠；legacy 导出也不会自动写入旧 Store。组件通过不代表整个版本化结构/增量重建或业务迁移已完成。
 
@@ -40,12 +40,24 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 实际 app 通过 `OLY_CELL_PRICING_FILE` 加载定价 JSON；不配置时保留旧行为。文件最大 64 KiB，`schema` 为 1，`schedule` 最多 128 个 window，JSON 最大深度 8，未知字段拒绝。每个 window 必须包含 `from_ms`、`until_ms`、`append_message`、`change_member`；每条 rule 包含 ASCII `version`（最长 128）、ASCII `unit`（最长 64）和正数 `cost`。 JSON示例见 README。
 
-`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。
+`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。费用切片当轮 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。
+
+## 本批已提交切片
+
+| 提交 | 已实现与剩余边界 |
+|---|---|
+| `d6509e6` | API library 的 Cell IO 上界 64；线程预算登记 cell_io/strict_read/task_storage |
+| `705a036` | 0005 partition/issuer/material fingerprint/最多 64 quota 同事务发放；完整命令及请求 digest 幂等，不重置 used/reserved，旧 NULL fingerprint issuer 拒绝 unverified；unknown 按原完整请求核对 |
+| `e569a84` | 独立 1 线程 TaskStorageWorker、注入 factory/executor、有界控制、tick 合并、quiesce、runner 异常结果保留与预分配 noexcept handoff；契约详见 07 §4.5。stop 期限只在 pump 间检查；宿主须保留并消费 report future，handoff 不 durable，join 不证明业务完成，生产模型任务未接线 |
+| `1b1c91f` | 严格配置/参数 CLI，读取 key_file、受控输出；已编译验收，操作示例见 README；role isolation 未实现，生产入口 demo-only |
+| `7df20d6` | 只读 snapshot/custom dump/UUID 新库恢复，全行/完整 PK/hash/schema/sequence 比较；运行前停止写入/DDL，不提供 HA/PITR、外部 keyring 或 role 恢复 |
 
 ## 最新验证
 
-- **新费用切片验证**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。
-- **最新 Release 全量**：最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。专用回环库中实际启用了普通 PG、deadline/断连与连接池故障测试；包含恢复、记忆异常原子性和固定费用切片。
+- **核心历史回归（不含 CLI 新增测试）**：定向 54 个用例/6078 条断言通过；Release 全量 CTest 17/17、98.82 s（PG 35.05 s），732 个用例/376400 条断言，无 SKIP。`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 三项 DSN 均显式，普通 PG、deadline/断连与连接池故障测试实际启用。
+- **CLI 专项**：build 与 9 个用例/208 条断言通过；真实 exe 29 项通过，覆盖 first/replay/changed-limit conflict，used/reserved 保持 17/9，输出无 secret。
+- **最终全量（含 CLI，已冻结）**：Release CTest 17/17 通过、99.45 s（PG 36.02 s），741 个用例、376645 条断言，无 SKIP；包含 CLI 新增 9 个测试。`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 三项 DSN 均显式设置。
+- **逻辑恢复证据**：PostgreSQL 18.4 的最后一次 source 只读 restore 成功；migration 1–5、14 tables 全非空，包含 `authority_provisions` 2 行，custom 归档 664610 bytes。source 无 sequence，sequence 恢复由独立 fixture 证明；脚本 7/7 真实独立库测试通过，FK 负例实际 SQLSTATE `23503`。临时数据库 UUID 详单不入文档。
 - **定向证据**：N1 API 40 个用例/35178 条断言；deadline 5/279；`[pool]` 14/4051（含既有 writer pool 用例）；memory identity 10/484；versioned review 11/638，两记忆组件独立复验 21/1122；最终 `[task_runner]` 26/2632（真实 PG 已启用）。各定向集合有自己的范围，不能相加后作为新增或全量用例总数。
 - **测试布局**：当前为 16 个普通分片加 `oly.pg`，使用独立工作目录，默认串行；门禁和 schema 通过 `OLY_SOURCE_ROOT`/`OLY_PG_SCHEMA_FILE` 定位。用例、断言及实际运行/SKIP 状态以当轮输出为准，不硬编码不可靠的源码声明总数。
 - **故障测试启用**：deadline/断连与 pool 故障用例分别要求显式 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、`dbname=oly_continuous_test` 的专用回环数据库；不设则显式 SKIP，不能拿普通 `OLY_PG_DSN` 的成功代替故障验收。故障注入不得指向业务库。
@@ -53,10 +65,12 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 ## 接续工作与约束
 
-1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。推进受控运维发放、生产装配和同语义容量证据，不宣称跨分区总额度。
-2. **N2 其余出口**：生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账和费用一次结算；冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描与 epoch recovery 已提交验收，N2 整体仍未完成。
+本批五项实现均已提交，CLI 编译/专项检查与 0005 新表非空恢复已完成；核心历史回归与本批专项证据见上方，不以切片通过推定生产接线或阶段出口完成。
+
+1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。继续实现数据库 role isolation；生产入口仍 demo-only，生产装配与同语义容量证据仍待做，不宣称跨分区总额度。
+2. **N2 其余出口**：生产模型任务及宿主消费 owned handoff 的业务接线、跨重启结果持久化/业务再验证、unknown 对账和费用一次结算；冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描与 epoch recovery 已提交验收，N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。
-4. **N4/N5**：在外部 HA 环境具备后单独验收故障切换、持久证据和备份恢复，再按域转换与退出旧路径。当前 `local_flush` 不扩张为生产 HA 承诺。
+4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 
 当前未记录外部阻塞。已解决的构建编码、writer 通知收尾、客户端 deadline、连接池与启动配置、记忆异常原子性、持久恢复扫描及 epoch recovery 不再列作待实施项。旧路径的回执 claim 终生上限、全史恢复和拓扑耦合仍按 08 的边界推进。
 

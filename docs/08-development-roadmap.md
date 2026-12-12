@@ -24,20 +24,24 @@
 - **完整身份（C-ID）**：DomainRegistry、IdentitySnapshot、成员授权与 presence 使用完整强类型 ID；快照 v5 以 16 字节身份持久化，v3/v4 前缀缓存显式丢弃并由事件重建，定向与全量回归通过。
 - **N0 事务契约**：`src/cell` 已提供完整键、稳定虚拟分区（v1 = tenant‖stream FNV-1a → 65536 分区）、命令身份/摘要、提交批次与状态代数；`schema/0001_cell_kernel_v1.sql` 已在本机 PostgreSQL 18.4 全新库实际应用。
 - **PostgreSQL CellStore**：admit/commit/genesis/lookup/history/authority、TaskStore 与锁序、任务代数、版本/epoch/ACL/配额校验已落在真实事务中。`6c46e67` 已提交客户端逐查询 deadline/UnknownCommit；`7108a75` 已提交固定容量事务连接池。`pool_size` 为 1..64、默认 1，`pool_acquire_timeout_ms` 为正数、默认 5000 ms，`client_query_timeout_ms` 为正数、默认 30000 ms。首槽打开验证、其余懒连接，每笔事务独占槽位，坏连接回收；等槽独立计时，耗尽在事务开始前返回 `cell.pool_exhausted`（写操作 `NotCommitted`）。query 采用每条查询的绝对预算，不能当作整笔事务预算；DNS/connect-start 仍可能同步阻塞。deadline 定向 5 个用例/279 条断言；`[pool]` 定向 14 个用例/4051 条断言包含既有 writer pool 测试，并非 14 个新增 PG 用例。
-- **N1 CellService 与对外接口**：创建流/genesis、成员 ACL 变更、带界版本重试的幂等追加、历史分页和回执查询已接入 REST 与 WS `subscribe_cell`（补发→sync→实时）。`1450db8` 的真实 PostgreSQL HTTP/WS 定向 40 个用例、35178 条断言通过，含成员授权/撤权、read-bit、确认重放通知、大消息订阅与重启续传。权威发放仅在显式 `OLY_CELL_BOOTSTRAP=1` 下允许，默认 fail-closed；固定 issuer 时间窗不随重启漂移。
+- **N1 CellService 与对外接口**：创建流/genesis、成员 ACL 变更、带界版本重试的幂等追加、历史分页和回执查询已接入 REST 与 WS `subscribe_cell`（补发→sync→实时）。`1450db8` 的真实 PostgreSQL HTTP/WS 定向 40 个用例、35178 条断言通过，含成员授权/撤权、read-bit、确认重放通知、大消息订阅与重启续传。数据面自动 bootstrap 仅在显式 `OLY_CELL_BOOTSTRAP=1` 下允许；受控发放可独立使用 `oly-provision`，默认数据面 fail-closed；固定 issuer 时间窗不随重启漂移。
 - **N2 持久任务切片**：`9bc3b62` 已提交迁移 0002/0003、intent/sent/unknown 与有界 TaskRunner；`8cc9398` 已提交 scoped recovery slot 预留。`f98744d` 已提交持久恢复扫描、epoch recovery 与 0004 索引：当前 epoch 可发现旧 owner claim，recover 校验完整 scope/attempt/generation、ACTIVE epoch 和 DB clock。runner 的本地过期 active 轮询与 durable 扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover；保护 `pending_result`，terminal 取消后移除 active。最终定向 26 个用例/2632 条断言通过，包含 scope 与真实 PG 的扫描前/后并发恢复；N2 整体未完成。
+- **任务执行域**：`e569a84` 已提交独立 TaskStorageWorker、runner 异常收尾与 owned handoff；宿主须消费 stop report，交接不 durable、join 不代表业务完成，生产模型任务仍未接线。执行/发布契约见 07 §4.5。
+- **线程预算与库入口**：`d6509e6` 已提交 `cell_io`、`strict_read`、`task_storage` 预算及 API library 的 `cell.io_threads <= 64` 校验。
+- **受控权威发放**：`705a036` 已提交 0005 partition/issuer/quota 原子发放；`1b1c91f` 严格 CLI 已编译，9 个用例/208 条断言及真实 exe 29 项通过，不重置 used/reserved、不输出 secret。role isolation 未实现，生产入口仍 demo-only。
+- **逻辑恢复**：`7df20d6` 已提交并验证 migration 1–5、14 张非空表（含 authority_provisions）、独立 sequence fixture 与实际 FK 负例；完整证据见 09，不覆盖 HA/PITR、外部 keyring 或 role。
 - **N3 记忆组件切片**：`52b441a` 已提交 scoped 稳定 MemoryId 注册与 legacy 映射；`89f8db4` 修复部分插入的异常原子性，当前定向 10 个用例/484 条断言通过；`c0536b0` 已提交版本化 Edit/Delete/PinImportance/Restore 审阅组件，定向 11 个用例/638 条断言通过；两组件合计 21 个用例/1122 条断言。组件未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交；N3 未完成。
 - **启动配置**：`e5143c9` 已提交 `server_main` 的 query/pool 环境配置，Release 编译与 24 项实际启动边界校验通过；具体变量与范围见 README。
 - **存量正确性与构建**：写入统一背压/fail-stop、配置单一 revision、监听失败回滚、Windows 端口占用检测和 writer 通知收尾已修复。中文路径的 MSVC 依赖编码已统一，完整构建后 `ninja -n` 为 no work。历史 golden/e2e 收尾故障的定位与复验保留在 09，不再列作当前未解决阻塞。
 - **固定费用切片**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配。按 command ULID 时间选择连续且覆盖 issuer 窗口的可信价格，费用意图绑定摘要，完整命令生成稳定 ticket；append/member 与事实同 batch 预留并结算。同键重放只收费一次，费用意图变化返回 identity_conflict；genesis 不收费。settlement 拒绝跨 stream/partition 票据，允许同 stream 的后续命令按真实 payer 结算。账户范围为 tenant/partition/principal/unit；启动文件格式与限制见 README，提交点额度与 admission quota 分开。
-- **最新全量**：最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
+- **验证记录**：本批提交与验收证据统一见 [09 最新验证](09-continuous-development.md#最新验证)，不据局部通过扩大生产能力或阶段完成声明。 当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
 
 尚未完成：
 
-- **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。租户/owner cell/签发者运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
-- **N2**：生产 worker 装配、业务模型任务、结果持久化与业务再验证、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。已验收的恢复扫描与 epoch recovery 不再列作待实施项。
+- **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
+- **N2**：生产模型任务与宿主消费 stop report/handoff 的业务接线、跨重启结果持久化与业务再验证、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。`e569a84` 独立存储 worker 与异常收尾已提交验收；恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
-- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、备份恢复与离线转换/旧路径删除均未完成。当前 PG 证据仅为 `local_flush`。
+- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 14 张非空表及独立 sequence fixture 验证，不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 
 ### N0 与存量版本的正确性工作
 
@@ -56,7 +60,7 @@
 ### 选型与冻结点
 
 - **已决定的方向**：分区事务、稳定虚拟分区、可驱逐执行缓存、持久任务、完整身份、有界查询与恢复；不让存储布局改变业务语义。
-- **待验证后冻结**：PostgreSQL 的同语义容量、查询与维护成本（真实驱动/事务端口、逐查询 deadline 与连接池已有切片验收）；命令身份旧键升级与运维发放；HA 确认和 unknown 核对方式；目标 Cell 容量与分区空间。
+- **待验证后冻结**：PostgreSQL 的同语义容量、查询与维护成本（真实驱动/事务端口、逐查询 deadline 与连接池已有切片验收）；命令身份旧键升级与发放 role isolation；HA 确认和 unknown 核对方式；目标 Cell 容量与分区空间。
 - **不预设的实现**：io_uring、无锁算法、核亲和、微服务数量、逻辑解码作为所有读的前提。必须用故障/资源/维护证据支持选择。
 - **数值验收**：采用 07 §9 的开放环与故障矩阵。历史本机基准和新候选必须标注同一持久级别后才可比较；尚无新的容量或 HA SLA。
 
