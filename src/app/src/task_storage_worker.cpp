@@ -1,0 +1,347 @@
+#include <oly/app/task_storage_worker.hpp>
+
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+namespace oly::app {
+
+TaskStoreFactory make_task_postgres_store_factory(cell::PostgresStoreOptions options) {
+    options.pool_size = 1;
+    return [options = std::move(options)]() -> Result<std::unique_ptr<cell::TaskStore>> {
+        auto opened = cell::PostgresCellStore::open(options);
+        if (!opened) return unexpected(opened.error());
+        return std::unique_ptr<cell::TaskStore>(std::move(*opened));
+    };
+}
+
+struct TaskStorageWorker::Impl {
+    struct Cancel {
+        cell::StreamKey stream;
+        cell::TaskId task;
+        cell::Generation generation;
+        cell::UnixMillis now;
+    };
+    TaskStorageWorkerOptions options;
+    TaskStoreFactory factory;
+    std::unique_ptr<cell_svc::TaskExecutor> executor;
+    mutable std::mutex mutex;
+    mutable std::condition_variable changed;
+    std::thread lane;
+    std::mutex join_mutex;
+    std::deque<Cancel> controls;
+    std::optional<cell::UnixMillis> pending_tick;
+    bool quiesce_requested{};
+    bool stop_requested{};
+    Clock::time_point stop_deadline{Clock::time_point::max()};
+    TaskStorageSnapshot view;
+    // Reserve diagnostics/report before launching the lane; shutdown does no deep copy.
+    TaskStorageStopReport report;
+    Error exception_error{err("app.task_worker_exception")};
+    std::promise<TaskStorageStopReport> finished;
+    StopFuture future{finished.get_future().share()};
+
+    Impl(TaskStorageWorkerOptions value, TaskStoreFactory make,
+         std::unique_ptr<cell_svc::TaskExecutor> execute)
+        : options(std::move(value)), factory(std::move(make)), executor(std::move(execute)) {
+        view.last_error.code.reserve(128);
+        view.last_error.message.reserve(256);
+        report.final.last_error.code.reserve(128);
+        report.final.last_error.message.reserve(256);
+        static_assert(std::is_nothrow_move_constructible_v<TaskStorageStopReport>);
+        static_assert(std::is_nothrow_move_assignable_v<cell_svc::TaskRunnerHandoff>);
+    }
+
+    // Diagnostic text is bounded so even an allocation failure can finish shutdown.
+    static void copy_error(Error& target, const Error& source) noexcept {
+        const auto copy = [](std::string& to, const std::string& from) {
+            const auto size = std::min(to.capacity(), from.size());
+            to.resize(size);
+            std::copy_n(from.begin(), size, to.begin());
+        };
+        copy(target.code, source.code);
+        copy(target.message, source.message);
+    }
+
+    void mark_exception() {
+        std::lock_guard lock(mutex);
+        view.state = TaskStorageState::failed;
+        copy_error(view.last_error, exception_error);
+    }
+
+    void publish_report() {
+        std::lock_guard lock(mutex);
+        report.abandoned_controls = controls.size();
+        controls.clear();
+        pending_tick.reset();
+        if (view.state != TaskStorageState::failed) view.state = TaskStorageState::stopped;
+        view.lane_exited = true;
+        // Copy scalars and bounded diagnostics without allocating after handoff.
+        report.final.state = view.state;
+        report.final.quiesced = view.quiesced;
+        report.final.lane_exited = view.lane_exited;
+        report.final.queued_controls = view.queued_controls;
+        report.final.in_flight = view.in_flight;
+        report.final.pending_results = view.pending_results;
+        report.final.pending_recoveries = view.pending_recoveries;
+        report.final.pumps = view.pumps;
+        report.final.ticks_coalesced = view.ticks_coalesced;
+        report.final.controls_rejected = view.controls_rejected;
+        report.final.completed = view.completed;
+        report.final.unknown = view.unknown;
+        copy_error(report.final.last_error, view.last_error);
+        finished.set_value(std::move(report));
+        changed.notify_all();
+    }
+
+    cell::UnixMillis now() const {
+        if (options.clock) return options.clock();
+        return cell::UnixMillis{std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()};
+    }
+
+    void run() noexcept {
+        // Construction, all access, and destruction of opened resources occur on this lane.
+        auto local_executor = std::move(executor);
+        std::unique_ptr<cell::TaskStore> store;
+        std::optional<cell_svc::TaskRunner> runner;
+        bool handoff_transferred = false;
+        try {
+            auto opened = factory();
+            if (!opened) {
+                std::lock_guard lock(mutex);
+                view.state = TaskStorageState::failed;
+                copy_error(view.last_error, opened.error());
+            } else if (!*opened) {
+                std::lock_guard lock(mutex);
+                view.state = TaskStorageState::failed;
+                view.last_error = err("app.task_store_null");
+            } else {
+                store = std::move(*opened);
+                auto created = cell_svc::TaskRunner::open(options.runner, *store, *local_executor);
+                if (!created) {
+                    std::lock_guard lock(mutex);
+                    view.state = TaskStorageState::failed;
+                    copy_error(view.last_error, created.error());
+                } else {
+                    runner.emplace(std::move(*created));
+                    {
+                        std::lock_guard lock(mutex);
+                        view.state = TaskStorageState::running;
+                    }
+                    changed.notify_all();
+                    bool stop_seen = false;
+                    auto next = Clock::now();
+                    for (;;) {
+                        std::optional<Cancel> command;
+                        std::optional<cell::UnixMillis> tick_time;
+                        bool barrier;
+                        bool stopping;
+                        bool expired;
+                        {
+                            std::unique_lock lock(mutex);
+                            changed.wait_until(lock, std::min(next, stop_deadline), [&] {
+                                return !controls.empty() || pending_tick ||
+                                    (quiesce_requested && !runner->quiesced()) ||
+                                    (stop_requested && !stop_seen);
+                            });
+                            barrier = quiesce_requested;
+                            stopping = stop_requested;
+                            expired = stopping && Clock::now() >= stop_deadline;
+                            if (!controls.empty() && !expired) {
+                                command = std::move(controls.front());
+                                controls.pop_front();
+                            }
+                            tick_time = pending_tick;
+                            pending_tick.reset();
+                        }
+                        if (barrier) runner->quiesce();
+                        if (expired || (stopping && runner->locally_drained())) {
+                            report.deadline_reached = expired;
+                            break;
+                        }
+                        if (stopping && !stop_seen) {
+                            stop_seen = true;
+                            runner->cancel_all(now());
+                        }
+                        if (command) runner->request_cancel(command->stream, command->task,
+                                                           command->generation, command->now);
+                        const auto stats = runner->pump(tick_time ? *tick_time : now());
+                        {
+                            std::lock_guard lock(mutex);
+                            view.state = runner->quiesced() ? TaskStorageState::quiescing
+                                                           : TaskStorageState::running;
+                            view.quiesced = runner->quiesced();
+                            view.in_flight = runner->in_flight();
+                            view.pending_results = runner->pending_results();
+                            view.pending_recoveries = runner->pending_recoveries();
+                            ++view.pumps;
+                            view.completed += stats.completed + stats.rejected;
+                            view.unknown += stats.unknown;
+                            if (!stats.last_error.code.empty()) copy_error(view.last_error, stats.last_error);
+                        }
+                        changed.notify_all();
+                        next = Clock::now() + options.pump_interval;
+                    }
+                }
+            }
+        } catch (...) {
+            // Never expose adapter exception text (it may contain credentials).
+            try { mark_exception(); } catch (...) {}
+        }
+        try {
+            if (runner) {
+                runner->quiesce();
+                report.locally_drained = runner->locally_drained();
+                {
+                    std::lock_guard lock(mutex);
+                    view.quiesced = true;
+                    view.in_flight = runner->in_flight();
+                    view.pending_results = runner->pending_results();
+                    view.pending_recoveries = runner->pending_recoveries();
+                }
+                report.handoff = runner->take_handoff();
+                handoff_transferred = true;
+                {
+                    std::lock_guard lock(mutex);
+                    view.pending_results = report.handoff.known_results.size();
+                    if (!report.handoff.collection_error.code.empty()) {
+                        view.state = TaskStorageState::failed;
+                        copy_error(view.last_error, report.handoff.collection_error);
+                    }
+                }
+            }
+            runner.reset();
+            local_executor.reset();
+            store.reset();
+            publish_report();
+        } catch (...) {
+            // Includes the entire finalization path. Handoff itself is preallocated
+            // and noexcept; a later reporting exception must not destroy its ownership.
+            try {
+                try { mark_exception(); } catch (...) {}
+                if (runner && !handoff_transferred) {
+                    report.locally_drained = runner->locally_drained();
+                    report.handoff = runner->take_handoff();
+                }
+                runner.reset();
+                local_executor.reset();
+                store.reset();
+                publish_report();
+            } catch (...) {
+                // Keep the report owned by Impl for the host even if OS synchronization
+                // or promise publication fails. No adapter exception escapes the lane.
+                changed.notify_all();
+            }
+        }
+    }
+};
+
+TaskStorageWorker::TaskStorageWorker(TaskStorageWorkerOptions options,
+                                   TaskStoreFactory store_factory,
+                                   std::unique_ptr<cell_svc::TaskExecutor> executor)
+    : impl_(std::make_unique<Impl>(std::move(options), std::move(store_factory),
+                                 std::move(executor))) {}
+
+TaskStorageWorker::~TaskStorageWorker() {
+    stop(Clock::now());
+    join();
+}
+
+Result<void> TaskStorageWorker::start() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->view.state != TaskStorageState::created) {
+        return unexpected(err("app.task_worker_already_started"));
+    }
+    if (!impl_->factory || !impl_->executor || impl_->options.control_capacity == 0 ||
+        impl_->options.control_capacity > 1024 || impl_->options.pump_interval.count() <= 0) {
+        return unexpected(err("app.invalid_task_worker_options"));
+    }
+    impl_->view.state = TaskStorageState::starting;
+    try {
+        impl_->lane = std::thread([state = impl_.get()] { state->run(); });
+    } catch (...) {
+        impl_->view.state = TaskStorageState::failed;
+        impl_->view.lane_exited = true;
+        impl_->view.last_error = err("app.task_worker_thread_start");
+        TaskStorageStopReport report;
+        report.final = impl_->view;
+        impl_->finished.set_value(std::move(report));
+        return unexpected(impl_->view.last_error);
+    }
+    return {};
+}
+
+TaskStorageAdmission TaskStorageWorker::tick(cell::UnixMillis now) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->stop_requested || impl_->view.state == TaskStorageState::created ||
+        impl_->view.lane_exited) return TaskStorageAdmission::closed;
+    const bool merged = impl_->pending_tick.has_value();
+    impl_->pending_tick = now;
+    if (merged) ++impl_->view.ticks_coalesced;
+    impl_->changed.notify_all();
+    return merged ? TaskStorageAdmission::coalesced : TaskStorageAdmission::accepted;
+}
+
+TaskStorageAdmission TaskStorageWorker::cancel(cell::StreamKey stream, cell::TaskId task,
+                                              cell::Generation generation, cell::UnixMillis now) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->stop_requested || impl_->view.state == TaskStorageState::created ||
+        impl_->view.lane_exited) return TaskStorageAdmission::closed;
+    if (impl_->controls.size() == impl_->options.control_capacity) {
+        ++impl_->view.controls_rejected;
+        return TaskStorageAdmission::full;
+    }
+    impl_->controls.push_back({stream, task, generation, now});
+    impl_->changed.notify_all();
+    return TaskStorageAdmission::accepted;
+}
+
+bool TaskStorageWorker::quiesce() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->view.state == TaskStorageState::created || impl_->view.lane_exited) return false;
+    impl_->quiesce_requested = true;
+    impl_->changed.notify_all();
+    return true;
+}
+
+TaskStorageWorker::StopFuture TaskStorageWorker::stop(Clock::time_point deadline) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->stop_requested = true;
+    impl_->quiesce_requested = true;
+    impl_->stop_deadline = std::min(impl_->stop_deadline, deadline);
+    if (impl_->view.state == TaskStorageState::created) {
+        impl_->view.state = TaskStorageState::stopped;
+        impl_->view.lane_exited = true;
+        TaskStorageStopReport report;
+        report.final = impl_->view;
+        report.locally_drained = true;
+        impl_->finished.set_value(std::move(report));
+    }
+    impl_->changed.notify_all();
+    return impl_->future;
+}
+
+bool TaskStorageWorker::wait_until(Clock::time_point deadline) const {
+    return impl_->future.wait_until(deadline) == std::future_status::ready;
+}
+
+void TaskStorageWorker::join() {
+    std::lock_guard lock(impl_->join_mutex);
+    if (impl_->lane.joinable()) impl_->lane.join();
+}
+
+TaskStorageSnapshot TaskStorageWorker::snapshot() const {
+    std::lock_guard lock(impl_->mutex);
+    auto view = impl_->view;
+    view.queued_controls = impl_->controls.size();
+    return view;
+}
+
+} // namespace oly::app

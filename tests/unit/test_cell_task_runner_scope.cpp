@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -95,6 +97,7 @@ public:
 
     WriteOutcome install_result(const CommitBatch& result, TaskId task,
                                 Generation generation) override {
+        if (throw_install) throw std::runtime_error("test install");
         installs.push_back({result.identity.key.resource, task, generation});
         installed_results.push_back(result.result);
         if (install_outcomes.empty()) {
@@ -162,6 +165,7 @@ public:
         return {};
     }
 
+    bool throw_install{};
     bool oversized_page{};
     std::optional<Error> scan_error;
     std::optional<Error> recovery_error;
@@ -183,8 +187,11 @@ public:
     bool has_capacity() const noexcept override { return true; }
     cell_svc::TaskPreparation prepare(const TaskClaim&) override {
         cell_svc::TaskPreparation preparation;
-        preparation.kind = cell_svc::TaskPreparation::Kind::dispatch;
+        preparation.kind = reject ? cell_svc::TaskPreparation::Kind::rejected
+                                  : cell_svc::TaskPreparation::Kind::dispatch;
+        preparation.rejection = rejection;
         preparation.intent.supplier = "scope-test";
+        preparation.intent.supplier_supports_idempotency = idempotent;
         preparation.intent.effect_key = "scope-effect";
         return preparation;
     }
@@ -193,11 +200,13 @@ public:
     }
     std::uint32_t poll(std::vector<cell_svc::TaskCompletion>& out,
                        std::uint32_t limit) override {
+        ++polls;
         std::uint32_t count = 0;
         while (!completions.empty() && count < limit) {
             out.push_back(std::move(completions.front()));
             completions.pop_front();
             ++count;
+            if (throw_after_output) throw std::runtime_error("test partial poll");
         }
         return count;
     }
@@ -206,6 +215,11 @@ public:
         cancelled.push_back({stream, task, generation});
     }
 
+    bool reject{};
+    bool throw_after_output{};
+    unsigned polls{};
+    CommitBatch rejection;
+    bool idempotent{};
     std::vector<Scope> started;
     std::vector<Scope> cancelled;
     std::deque<cell_svc::TaskCompletion> completions;
@@ -685,4 +699,163 @@ TEST_CASE("TaskRunner retains a known pending result past cancellation expiry",
     REQUIRE(store.unknowns.empty());
     REQUIRE(store.recoveries == 0);
     REQUIRE(executor.started.size() == 1);
+}
+
+TEST_CASE("TaskRunner quiesce retains known result and transfers full ownership",
+          "[cell_svc][task_runner][quiesce]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.due.push_back(claim);
+    ScopeExecutor executor;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+    runner->quiesce();
+    REQUIRE(runner->quiesced());
+    store.due.push_back(claim);
+    store.install_outcomes.push_back(NotCommitted{err("cell.version_conflict")});
+    executor.completions.push_back(delivered(claim));
+    REQUIRE(runner->pump(UnixMillis{2}).claimed == 0);
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE_FALSE(runner->locally_drained());
+    auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.size() == 1);
+    REQUIRE(handoff.known_results.front().completion.result.result == delivered(claim).result.result);
+    REQUIRE(handoff.known_results.front().claim.task.stream == stream);
+    REQUIRE(handoff.known_results.front().intent.supplier == "scope-test");
+    REQUIRE(handoff.unresolved_claims.size() == 1);
+    REQUIRE(runner->locally_drained());
+    REQUIRE(store.due.size() == 1);
+    REQUIRE(executor.started.size() == 1);
+}
+
+TEST_CASE("TaskRunner quiesce forbids idempotent outbound retry",
+          "[cell_svc][task_runner][quiesce]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.due.push_back(claim);
+    ScopeExecutor executor;
+    executor.idempotent = true;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+    runner->quiesce();
+    auto completion = delivered(claim);
+    completion.kind = cell_svc::TaskCompletion::Kind::retryable;
+    executor.completions.push_back(std::move(completion));
+    REQUIRE(runner->pump(UnixMillis{2}).unknown == 1);
+    REQUIRE(executor.started.size() == 1);
+    REQUIRE(runner->locally_drained());
+    REQUIRE(store.unknowns.size() == 1);
+}
+
+TEST_CASE("TaskRunner takes partial poll ownership before propagating and drains the remainder",
+          "[cell_svc][task_runner][handoff][exception]") {
+    const auto [stream_a, stream_b] = colliding_tenants();
+    const auto a = make_claim(stream_a);
+    const auto b = make_claim(stream_b);
+    ScopeStore store;
+    store.due = {a, b};
+    ScopeExecutor executor;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream_a), store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 2);
+    executor.completions = {delivered(a), delivered(b)};
+    executor.throw_after_output = true;
+    REQUIRE_THROWS_AS(runner->pump(UnixMillis{2}), std::runtime_error);
+    REQUIRE(runner->quiesced());
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE(store.installs.empty());
+    auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.size() == 2);
+    REQUIRE(handoff.known_results[0].completion.result.result == delivered(a).result.result);
+    REQUIRE(handoff.known_results[1].completion.stream == stream_b);
+    REQUIRE(handoff.collection_error.code == "cell.executor_handoff_poll_failed");
+    REQUIRE(executor.completions.empty());
+    REQUIRE(runner->locally_drained());
+    REQUIRE(runner->take_handoff().known_results.empty());
+}
+
+TEST_CASE("TaskRunner install exception retains one result and leaves the next for handoff",
+          "[cell_svc][task_runner][handoff][exception]") {
+    const auto [stream_a, stream_b] = colliding_tenants();
+    const auto a = make_claim(stream_a);
+    const auto b = make_claim(stream_b);
+    ScopeStore store;
+    store.due = {a, b};
+    ScopeExecutor executor;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream_a), store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 2);
+    executor.completions = {delivered(a), delivered(b)};
+    store.throw_install = true;
+    REQUIRE_THROWS_AS(runner->pump(UnixMillis{2}), std::runtime_error);
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE(executor.completions.size() == 1);
+    auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.size() == 2);
+    REQUIRE(executor.completions.empty());
+}
+
+TEST_CASE("TaskRunner bounded final drain reaches current result behind a full stale backlog",
+          "[cell_svc][task_runner][handoff]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.due = {claim};
+    ScopeExecutor executor;
+    auto options = scope_options(stream);
+    options.max_in_flight = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+    auto stale = delivered(claim);
+    stale.generation = Generation{1};
+    for (unsigned i = 1; i < cell_svc::TaskExecutor::completion_capacity; ++i)
+        executor.completions.push_back(stale);
+    executor.completions.push_back(delivered(claim));
+    const auto before = executor.polls;
+    SECTION("normal drain") {}
+    SECTION("every nonempty poll throws after transfer") { executor.throw_after_output = true; }
+    // Test the runner member itself: Result::operator-> may throw independently.
+    static_assert(noexcept(std::declval<cell_svc::TaskRunner&>().take_handoff()));
+    static_assert(std::is_nothrow_move_constructible_v<cell_svc::TaskRunnerHandoff>);
+    static_assert(std::is_nothrow_move_constructible_v<cell_svc::TaskKnownResult>);
+    auto handoff = runner->take_handoff();
+    REQUIRE(executor.polls - before == cell_svc::TaskExecutor::completion_capacity);
+    REQUIRE(executor.completions.empty());
+    REQUIRE(handoff.known_results.size() == 1);
+    REQUIRE(handoff.known_results[0].completion.generation == claim.generation);
+    REQUIRE(handoff.known_results[0].intent.supplier == "scope-test");
+    REQUIRE(handoff.unresolved_claims.size() == 1);
+}
+
+TEST_CASE("TaskRunner retains preparation rejection across lease expiry and recovery scan",
+          "[cell_svc][task_runner][recovery][handoff]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.due = {claim};
+    store.install_outcomes = {NotCommitted{err("cell.version_conflict")},
+                              NotCommitted{err("cell.version_conflict")}};
+    ScopeExecutor executor;
+    executor.reject = true;
+    executor.rejection = delivered(claim).result;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).claimed == 1);
+    store.expired.push_back({claim.task.id, stream, OwnerEpoch{1}, claim.generation,
+                             claim.task.attempt});
+    REQUIRE(runner->pump(UnixMillis{1001}).install_retried == 1);
+    REQUIRE(store.recoveries == 0);
+    REQUIRE(runner->pending_results() == 1);
+    auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.size() == 1);
+    REQUIRE(handoff.known_results[0].completion.kind == cell_svc::TaskCompletion::Kind::rejected);
+    REQUIRE(handoff.known_results[0].intent.claim.stream == stream);
+    REQUIRE(handoff.known_results[0].intent.claim.task == claim.task.id);
+    REQUIRE(handoff.known_results[0].intent.claim.epoch == OwnerEpoch{1});
+    REQUIRE(executor.started.empty());
 }

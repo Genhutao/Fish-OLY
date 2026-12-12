@@ -211,6 +211,11 @@ if(TARGET Oly::cell_svc)
     target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
 
+if(TARGET Oly::task_storage_worker)
+    target_sources(oly_tests PRIVATE unit/test_task_storage_worker.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::task_storage_worker)
+endif()
+
 # Real-PG HTTP/WS e2e uses the exact same gateway library as oly-server.
 # Keep both optional dependencies gated; missing OLY_PG_DSN is handled with SKIP.
 if(TARGET Oly::api AND TARGET Oly::cell_gateway)

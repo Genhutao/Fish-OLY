@@ -17,6 +17,13 @@ if(TARGET Oly::cell_svc)
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/api/include>)
     target_link_libraries(oly_cell_gateway PUBLIC Oly::app Oly::cell_svc)
     target_link_libraries(oly_cell_gateway PRIVATE Oly::warnings)
+
+    find_package(Threads REQUIRED)
+    add_library(oly_task_storage_worker STATIC src/task_storage_worker.cpp)
+    add_library(Oly::task_storage_worker ALIAS oly_task_storage_worker)
+    target_compile_features(oly_task_storage_worker PUBLIC cxx_std_20)
+    target_link_libraries(oly_task_storage_worker PUBLIC Oly::app Oly::cell_svc Threads::Threads)
+    target_link_libraries(oly_task_storage_worker PRIVATE Oly::warnings)
 endif()
 
 add_executable(oly src/main.cpp)

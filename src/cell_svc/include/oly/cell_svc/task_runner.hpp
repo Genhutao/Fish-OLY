@@ -56,8 +56,20 @@ public:
     virtual TaskPreparation prepare(const cell::TaskClaim& claim) = 0;
     // Non-blocking hand-off. Must not block the caller and must not call out inline.
     virtual void start(const cell::TaskClaim& claim, const cell::TaskDispatchIntent& intent) = 0;
+    // Bounded completion ownership contract (including stale/duplicate completions):
+    // at most completion_capacity results may be queued or become publishable during
+    // shutdown. Backpressure must prevent overflow; known results must never be dropped.
+    static constexpr std::uint32_t completion_capacity = 64;
     // Non-blocking drain. Returns at most `limit` completions and never waits.
+    // On exception, ownership already appended to out stays with the caller. If any
+    // completion remains publishable, an exceptional call MUST transfer at least one
+    // completion to out. Empty output (even on exception) proves none remain ready.
+    // After publication is closed by cancellation, every retained result is immediately
+    // pollable: no hidden/deferred result may survive an empty poll.
     virtual std::uint32_t poll(std::vector<TaskCompletion>& out, std::uint32_t limit) = 0;
+    // Cancellation closes publication for this task before returning: preserve every
+    // already-known completion for poll/handoff, and prevent later publication. A start
+    // publishes at most one completion; a new start reopens that task publication gate.
     virtual void request_cancel(const cell::StreamKey& stream, cell::TaskId task,
                                 cell::Generation generation) noexcept = 0;
 };
@@ -93,6 +105,19 @@ struct TaskPumpStats {
     oly::Error last_error;
 };
 
+// Owned shutdown transfer. Known results must be installed/reconciled by the recipient;
+// unresolved claims remain durable and must NEVER be blindly redispatched.
+struct TaskKnownResult {
+    cell::TaskClaim claim;
+    cell::TaskDispatchIntent intent;
+    TaskCompletion completion;
+};
+struct TaskRunnerHandoff {
+    oly::Error collection_error; // unresolved refs remain authoritative if final poll failed
+    std::vector<TaskKnownResult> known_results;
+    std::vector<cell::TaskClaimRef> unresolved_claims;
+};
+
 class TaskRunner final {
 public:
     static Result<TaskRunner> open(TaskRunnerOptions options, cell::TaskStore& store,
@@ -121,8 +146,23 @@ public:
     bool request_cancel(const cell::StreamKey& stream, cell::TaskId task,
                         cell::Generation generation, cell::UnixMillis now);
 
+    // Same-lane, monotonic barrier: subsequent pumps cannot claim or retry outbound.
+    void quiesce() noexcept { quiesced_ = true; }
+    bool quiesced() const noexcept { return quiesced_; }
+    void cancel_all(cell::UnixMillis now);
+    std::size_t pending_results() const noexcept;
+    bool locally_drained() const noexcept {
+        return active_.empty() && pending_recoveries_.empty() && unprocessed_claims_.empty();
+    }
+    // Destructive, same-lane transfer; caller owns all returned results thereafter.
+    // Requires the executor bounded/progress/publication contract above. No allocation
+    // or storage calls: all transfer capacity was reserved by open().
+    TaskRunnerHandoff take_handoff() noexcept;
+
     std::size_t in_flight() const noexcept { return active_.size(); }
-    std::size_t pending_recoveries() const noexcept { return pending_recoveries_.size(); }
+    std::size_t pending_recoveries() const noexcept {
+        return pending_recoveries_.size() + unprocessed_claims_.size();
+    }
 
 private:
     struct ActiveDispatch {
@@ -161,15 +201,22 @@ private:
                                  TaskPumpStats& stats);
     void mark_active_unknown(std::size_t index, cell::UnixMillis now, TaskPumpStats& stats);
     void erase_active(std::size_t index);
+    void retain_polled_results() noexcept;
 
     TaskRunnerOptions options_;
     cell::TaskStore& store_;
     TaskExecutor& executor_;
     std::vector<ActiveDispatch> active_;
     std::vector<PendingRecovery> pending_recoveries_;
+    // Retain the complete claimed batch if preparation/start throws partway through it.
+    std::vector<cell::TaskClaim> unprocessed_claims_;
+    std::vector<TaskCompletion> completion_buffer_;
+    TaskRunnerHandoff handoff_;
+    bool handoff_taken_{};
     std::optional<cell::TaskRecoveryCursor> recovery_cursor_;
     std::size_t active_recovery_index_{};
     bool local_recovery_first_{};
+    bool quiesced_{};
 };
 
 } // namespace oly::cell_svc

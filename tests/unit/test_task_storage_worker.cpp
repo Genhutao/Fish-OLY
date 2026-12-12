@@ -1,0 +1,378 @@
+#include <oly/app/task_storage_worker.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+using namespace oly;
+using namespace oly::cell;
+using namespace oly::app;
+using namespace std::chrono_literals;
+
+namespace {
+struct Harness {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool block_claim{};
+    bool claim_entered{};
+    bool release{};
+    bool emit_claim{true};
+    bool conflict{};
+    bool throw_install{};
+    bool unknown_completion{};
+    bool throw_poll_after_output{};
+    bool stale_backlog{};
+    unsigned polls{};
+    unsigned pending_at_destruction{};
+    bool lane_violation{};
+    bool store_destroyed{};
+    bool executor_destroyed{};
+    unsigned starts{};
+    unsigned installs{};
+    unsigned unknowns{};
+    std::thread::id lane;
+    TaskClaim claim;
+
+    Harness() {
+        claim.task.state = TaskState::claimed;
+        claim.task.generation = Generation{2};
+        claim.task.attempt = Attempt{1};
+        claim.generation = Generation{2};
+        claim.claim_until = UnixMillis{10000};
+    }
+    void check_lane() { lane_violation |= lane != std::this_thread::get_id(); }
+    template<class Predicate> bool wait(Predicate predicate) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, 2s, predicate);
+    }
+    void unblock() {
+        std::lock_guard lock(mutex);
+        release = true;
+        changed.notify_all();
+    }
+};
+struct Unblock {
+    std::shared_ptr<Harness> h;
+    ~Unblock() { h->unblock(); }
+};
+TaskBoundaryOutcome confirmed() {
+    TaskBoundaryOutcome out;
+    out.observation = TaskBoundaryObservation::confirmed;
+    return out;
+}
+class FakeStore final : public TaskStore {
+public:
+    explicit FakeStore(std::shared_ptr<Harness> value) : h(std::move(value)) {}
+    ~FakeStore() override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        h->store_destroyed = true;
+    }
+    Result<std::vector<TaskClaim>> claim_due(PartitionId, OwnerEpoch, UnixMillis,
+                                             UnixMillis, std::uint32_t) override {
+        std::unique_lock lock(h->mutex);
+        h->check_lane();
+        h->claim_entered = true;
+        h->changed.notify_all();
+        if (h->block_claim) h->changed.wait(lock, [&] { return h->release; });
+        std::vector<TaskClaim> out;
+        if (h->emit_claim) { out.push_back(h->claim); h->emit_claim = false; }
+        return out;
+    }
+    WriteOutcome install_result(const CommitBatch&, TaskId, Generation) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->installs;
+        h->changed.notify_all();
+        if (h->throw_install) throw std::runtime_error("test-only");
+        if (h->conflict) return NotCommitted{err("cell.version_conflict")};
+        ConfirmedReceipt receipt;
+        return receipt;
+    }
+    TaskBoundaryOutcome begin_dispatch(const TaskDispatchIntent&) override { return boundary(); }
+    TaskBoundaryOutcome confirm_dispatch_sent(const TaskDispatchIntent&) override { return boundary(); }
+    TaskBoundaryOutcome retry_undispatched(const TaskClaimRef&) override { return boundary(); }
+    TaskBoundaryOutcome mark_dispatch_unknown(const TaskDispatchIntent&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->unknowns;
+        h->changed.notify_all();
+        return confirmed();
+    }
+    Result<TaskRecoveryPage> scan_expired_claims(PartitionId, OwnerEpoch, std::uint32_t,
+        const std::optional<TaskRecoveryCursor>&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        return TaskRecoveryPage{};
+    }
+    Result<void> recover_claim(const TaskClaimRef&, UnixMillis) override { return {}; }
+private:
+    TaskBoundaryOutcome boundary() {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        return confirmed();
+    }
+    std::shared_ptr<Harness> h;
+};
+class FakeExecutor final : public cell_svc::TaskExecutor {
+public:
+    explicit FakeExecutor(std::shared_ptr<Harness> value) : h(std::move(value)) {}
+    ~FakeExecutor() override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        h->executor_destroyed = true;
+        h->pending_at_destruction = static_cast<unsigned>(completions.size());
+    }
+    bool has_capacity() const noexcept override { return true; }
+    cell_svc::TaskPreparation prepare(const TaskClaim&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        cell_svc::TaskPreparation out;
+        out.kind = cell_svc::TaskPreparation::Kind::dispatch;
+        out.intent.supplier = "fake-only";
+        out.intent.effect_key = "stable-key";
+        out.intent.supplier_supports_idempotency = true;
+        return out;
+    }
+    void start(const TaskClaim& claim, const TaskDispatchIntent&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->starts;
+        cell_svc::TaskCompletion out;
+        out.kind = h->unknown_completion ? cell_svc::TaskCompletion::Kind::unknown
+                                        : cell_svc::TaskCompletion::Kind::delivered;
+        out.task = claim.task.id;
+        out.stream = claim.task.stream;
+        out.generation = claim.generation;
+        out.result.result = {std::byte{0x42}};
+        if (h->stale_backlog) {
+            auto stale = out;
+            stale.generation = Generation{1};
+            for (unsigned i = 1; i < completion_capacity; ++i)
+                completions.push_back(stale);
+        }
+        completions.push_back(std::move(out));
+    }
+    std::uint32_t poll(std::vector<cell_svc::TaskCompletion>& out, std::uint32_t limit) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->polls;
+        std::uint32_t count = 0;
+        while (!completions.empty() && count < limit) {
+            out.push_back(std::move(completions.front()));
+            completions.pop_front();
+            ++count;
+            if (h->throw_poll_after_output) throw std::runtime_error("test partial poll");
+        }
+        return count;
+    }
+    void request_cancel(const StreamKey&, TaskId, Generation) noexcept override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+    }
+private:
+    std::shared_ptr<Harness> h;
+    std::deque<cell_svc::TaskCompletion> completions;
+};
+TaskStoreFactory factory(const std::shared_ptr<Harness>& h) {
+    return [h]() -> Result<std::unique_ptr<TaskStore>> {
+        {
+            std::lock_guard lock(h->mutex);
+            h->lane = std::this_thread::get_id();
+        }
+        return std::unique_ptr<TaskStore>(std::make_unique<FakeStore>(h));
+    };
+}
+TaskStorageWorkerOptions options(const Harness& h) {
+    TaskStorageWorkerOptions out;
+    out.runner.partition = partition_for(h.claim.task.stream);
+    out.runner.owner_epoch = OwnerEpoch{1};
+    out.control_capacity = 1;
+    out.pump_interval = 1ms;
+    out.clock = [] { return UnixMillis{1}; };
+    return out;
+}
+} // namespace
+
+TEST_CASE("TaskStorageWorker isolates blocking storage, bounds controls and coalesces ticks",
+          "[app][task_storage_worker]") {
+    auto h = std::make_shared<Harness>();
+    h->block_claim = true;
+    TaskStorageWorker worker(options(*h), factory(h), std::make_unique<FakeExecutor>(h));
+    Unblock cleanup{h}; // releases the fake DB before worker destruction on assertion failure
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->claim_entered; }));
+    REQUIRE(h->lane != std::this_thread::get_id());
+    REQUIRE(worker.tick(UnixMillis{2}) == TaskStorageAdmission::accepted);
+    REQUIRE(worker.tick(UnixMillis{3}) == TaskStorageAdmission::coalesced);
+    REQUIRE(worker.cancel({}, {}, Generation{2}, UnixMillis{3}) == TaskStorageAdmission::accepted);
+    REQUIRE(worker.cancel({}, {}, Generation{2}, UnixMillis{3}) == TaskStorageAdmission::full);
+    REQUIRE(worker.quiesce());
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE_FALSE(worker.wait_until(TaskStorageWorker::Clock::now()));
+    REQUIRE(worker.tick(UnixMillis{4}) == TaskStorageAdmission::closed);
+    h->unblock();
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    const auto& report = stopped.get();
+    worker.join();
+    REQUIRE(report.deadline_reached);
+    REQUIRE_FALSE(report.locally_drained);
+    REQUIRE(report.handoff.unresolved_claims.size() == 1);
+    REQUIRE(report.abandoned_controls == 1);
+    REQUIRE(report.final.ticks_coalesced == 1);
+    REQUIRE(report.final.controls_rejected == 1);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker transfers known result on deadline or storage exception",
+          "[app][task_storage_worker]") {
+    auto h = std::make_shared<Harness>();
+    h->conflict = true;
+    SECTION("deadline ends repeated version conflicts") {}
+    SECTION("exception after poll retains completion") { h->throw_install = true; }
+    TaskStorageWorker::StopFuture stopped;
+    {
+        TaskStorageWorker worker(options(*h), factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(h->wait([&] { return h->installs > 0; }));
+        stopped = worker.stop(TaskStorageWorker::Clock::now());
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        worker.join();
+    }
+    const auto& report = stopped.get(); // owned handoff outlives the worker
+    REQUIRE_FALSE(report.locally_drained);
+    REQUIRE(report.handoff.known_results.size() == 1);
+    const auto& known = report.handoff.known_results.front();
+    REQUIRE(known.completion.result.result == std::vector<std::byte>{std::byte{0x42}});
+    REQUIRE(known.claim.generation == Generation{2});
+    REQUIRE(known.intent.supplier == "fake-only");
+    REQUIRE(known.intent.effect_key == "stable-key");
+    REQUIRE(report.handoff.unresolved_claims.size() == 1);
+    REQUIRE(h->starts == 1);
+    REQUIRE_FALSE(h->lane_violation);
+    if (h->throw_install) REQUIRE(report.final.state == TaskStorageState::failed);
+}
+
+TEST_CASE("TaskStorageWorker reports unknown without resending or claiming business completion",
+          "[app][task_storage_worker]") {
+    auto h = std::make_shared<Harness>();
+    h->unknown_completion = true;
+    TaskStorageWorker worker(options(*h), factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->unknowns == 1; }));
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    worker.join();
+    REQUIRE(stopped.get().locally_drained);
+    REQUIRE(stopped.get().final.unknown == 1);
+    REQUIRE(stopped.get().handoff.known_results.empty());
+    REQUIRE(h->starts == 1);
+    REQUIRE(h->installs == 0);
+}
+
+TEST_CASE("TaskStorageWorker startup failure closes admission and remains joinable",
+          "[app][task_storage_worker]") {
+    auto h = std::make_shared<Harness>();
+    auto failing = [h]() -> Result<std::unique_ptr<TaskStore>> {
+        { std::lock_guard lock(h->mutex); h->lane = std::this_thread::get_id(); }
+        return unexpected(err("test.open_failed"));
+    };
+    TaskStorageWorker worker(options(*h), failing, std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+    worker.join();
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(stopped.get().final.state == TaskStorageState::failed);
+    REQUIRE(stopped.get().final.last_error.code == "test.open_failed");
+    REQUIRE(worker.tick(UnixMillis{1}) == TaskStorageAdmission::closed);
+    REQUIRE_FALSE(worker.start());
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker catches partial poll exceptions and completes owned stop report",
+          "[app][task_storage_worker][exception]") {
+    auto h = std::make_shared<Harness>();
+    h->throw_poll_after_output = true;
+    SECTION("current result transferred by throwing pump poll") {}
+    SECTION("throwing stale output leaves current result for final bounded drain") {
+        h->stale_backlog = true;
+    }
+    auto opts = options(*h);
+    opts.runner.max_in_flight = 1;
+    TaskStorageWorker::StopFuture stopped;
+    {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+        stopped = worker.stop(TaskStorageWorker::Clock::now());
+        worker.join();
+    }
+    const auto& report = stopped.get();
+    REQUIRE(report.final.state == TaskStorageState::failed);
+    REQUIRE(report.final.lane_exited);
+    REQUIRE_FALSE(report.locally_drained);
+    REQUIRE(report.handoff.known_results.size() == 1);
+    REQUIRE(report.handoff.known_results[0].completion.result.result ==
+            std::vector<std::byte>{std::byte{0x42}});
+    REQUIRE(report.handoff.unresolved_claims.size() == 1);
+    REQUIRE(h->pending_at_destruction == 0);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+    REQUIRE(h->polls <= cell_svc::TaskExecutor::completion_capacity + 3);
+}
+
+TEST_CASE("TaskStorageWorker startup exception fulfills failed report on its lane",
+          "[app][task_storage_worker][exception]") {
+    auto h = std::make_shared<Harness>();
+    auto failing = [h]() -> Result<std::unique_ptr<TaskStore>> {
+        { std::lock_guard lock(h->mutex); h->lane = std::this_thread::get_id(); }
+        throw std::runtime_error("adapter-private-text");
+    };
+    TaskStorageWorker worker(options(*h), failing, std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    worker.join();
+    REQUIRE(stopped.get().final.state == TaskStorageState::failed);
+    REQUIRE(stopped.get().final.last_error.code == "app.task_worker_exception");
+    REQUIRE(stopped.get().final.last_error.message.empty());
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker deadline drains a bounded stale backlog before lane destruction",
+          "[app][task_storage_worker][handoff]") {
+    auto h = std::make_shared<Harness>();
+    h->block_claim = true;
+    h->stale_backlog = true;
+    auto opts = options(*h);
+    opts.runner.max_in_flight = 1;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+    Unblock cleanup{h};
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->claim_entered; }));
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    h->unblock();
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    worker.join();
+    const auto& report = stopped.get();
+    REQUIRE(report.deadline_reached);
+    REQUIRE(report.handoff.known_results.size() == 1);
+    REQUIRE(report.handoff.known_results[0].completion.generation == Generation{2});
+    REQUIRE(report.handoff.unresolved_claims.size() == 1);
+    REQUIRE(h->pending_at_destruction == 0);
+    REQUIRE(h->polls == cell_svc::TaskExecutor::completion_capacity + 1);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE(h->store_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}

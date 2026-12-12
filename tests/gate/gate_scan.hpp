@@ -89,6 +89,12 @@ inline const std::vector<WhitelistEntry>& whitelist() {
          "Cell 流 ULID 分配短临界区"},
         {"src/api/include/oly/api/server.hpp", "std::mutex",
          "配置修订发布/服务生命周期写侧串行化（读侧原子快照无锁）"},
+        // Dedicated task storage lane: fixed thread, bounded controls and joined lifecycle.
+        {"src/app/src/task_storage_worker.cpp", "std::thread", "固定任务存储专线"},
+        {"src/app/src/task_storage_worker.cpp", "std::mutex", "有界控制队列与生命周期状态"},
+        {"src/app/src/task_storage_worker.cpp", "std::condition_variable", "合并唤醒与状态等待"},
+        {"src/app/src/task_storage_worker.cpp", "std::lock_guard", "控制队列短临界区"},
+        {"src/app/src/task_storage_worker.cpp", "std::unique_lock", "停机与周期等待"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
         {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接池槽位所有权"},
         {"src/cell_pg/src/postgres_store.cpp", "std::condition_variable", "有界连接池借用唤醒"},

@@ -1,0 +1,90 @@
+// Assembly-owned fixed blocking-storage lane. This is infrastructure, not a model executor.
+#pragma once
+
+#include <oly/cell_svc/task_runner.hpp>
+#include <oly/cell_pg/postgres_store.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <future>
+#include <memory>
+
+namespace oly::app {
+
+using TaskStoreFactory = std::function<Result<std::unique_ptr<cell::TaskStore>>() >;
+// Opens an independent single-slot PostgreSQL store ON the worker lane.
+TaskStoreFactory make_task_postgres_store_factory(cell::PostgresStoreOptions options);
+
+struct TaskStorageWorkerOptions {
+    cell_svc::TaskRunnerOptions runner;
+    std::size_t control_capacity{32}; // cancellation commands; tick/barriers have separate slots
+    std::chrono::milliseconds pump_interval{10};
+    // Optional deterministic test clock. Called exclusively on the storage lane.
+    std::function<cell::UnixMillis()> clock;
+};
+
+enum class TaskStorageState { created, starting, running, quiescing, stopped, failed };
+enum class TaskStorageAdmission { accepted, coalesced, full, closed };
+
+struct TaskStorageSnapshot {
+    TaskStorageState state{TaskStorageState::created};
+    bool quiesced{}; // acknowledged by runner, not merely requested
+    bool lane_exited{};
+    std::size_t queued_controls{};
+    std::size_t in_flight{};
+    std::size_t pending_results{};
+    std::size_t pending_recoveries{};
+    std::uint64_t pumps{};
+    std::uint64_t ticks_coalesced{};
+    std::uint64_t controls_rejected{};
+    std::uint64_t completed{};
+    std::uint64_t unknown{}; // persisted/observed unknown is NOT successful business completion
+    Error last_error; // diagnostics bounded to 128 code / 256 message bytes
+};
+
+struct TaskStorageStopReport {
+    TaskStorageSnapshot final;
+    bool locally_drained{}; // no local claims/results; says nothing about durable ready/unknown
+    bool deadline_reached{};
+    std::size_t abandoned_controls{};
+    cell_svc::TaskRunnerHandoff handoff;
+};
+
+class TaskStorageWorker final {
+public:
+    using Clock = std::chrono::steady_clock;
+    using StopFuture = std::shared_future<TaskStorageStopReport>;
+
+    // Executor must implement TaskExecutor bounded completion/progress/publication
+    // contract. Shutdown closes publication and drains <= completion_capacity entries
+    // before destroying executor/store on the storage lane.
+    TaskStorageWorker(TaskStorageWorkerOptions options, TaskStoreFactory store_factory,
+                      std::unique_ptr<cell_svc::TaskExecutor> executor);
+    // Requests immediate handoff and joins. May wait for the CURRENT blocking store call;
+    // per-query timeouts do not bound a transaction, startup, join or overall shutdown.
+    // Host MUST retain stop()'s future and consume its owned handoff before destruction.
+    // Destruction without a retained future is NOT a durable delivery guarantee.
+    ~TaskStorageWorker();
+    TaskStorageWorker(const TaskStorageWorker&) = delete;
+    TaskStorageWorker& operator=(const TaskStorageWorker&) = delete;
+
+    Result<void> start(); // asynchronous startup; observe snapshot for ready/failure
+    TaskStorageAdmission tick(cell::UnixMillis now);
+    TaskStorageAdmission cancel(cell::StreamKey stream, cell::TaskId task,
+                                cell::Generation generation, cell::UnixMillis now);
+    bool quiesce(); // prioritized/coalesced barrier; cannot preempt an in-progress pump
+    // Monotonic stop; repeated calls may only shorten the deadline. Deadline is checked
+    // BETWEEN pumps. At expiry, transfer full known results and claim refs.
+    StopFuture stop(Clock::time_point deadline);
+    bool wait_until(Clock::time_point deadline) const; // observation only; never destroys state
+    void join(); // lane termination only, NOT business completion; may block on storage
+    TaskStorageSnapshot snapshot() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace oly::app
