@@ -13,6 +13,7 @@
 #include <boost/json.hpp>
 
 #include <atomic>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -200,7 +201,18 @@ struct HttpLLMProvider::Impl::Job
         std::string text;
         if (const auto* choices = v.as_object().if_contains("choices");
             choices != nullptr && choices->is_array() && !choices->as_array().empty()) {
-            if (const auto* msg = choices->as_array().front().as_object().if_contains("message")) {
+            const auto& first = choices->as_array().front();
+            if (!first.is_object()) {
+                Completion c;
+                c.request_ref = ref;
+                c.provider = "http";
+                c.error = "bad_json:choice";
+                c.error_class = ErrorClass::Upstream;
+                c.error_type = "bad_json";
+                return reply(std::move(c));
+            }
+            const auto* msg = first.as_object().if_contains("message");
+            if (msg != nullptr && msg->is_object()) {
                 if (const auto* content = msg->as_object().if_contains("content");
                     content != nullptr && content->is_string()) {
                     text = std::string(content->as_string());
@@ -222,14 +234,35 @@ struct HttpLLMProvider::Impl::Job
         c.provider = "http";
         c.ok = true;
         c.text = std::move(text);
-        if (const auto* usage = v.as_object().if_contains("usage"); usage != nullptr) {
-            if (const auto* in = usage->as_object().if_contains("prompt_tokens");
-                in != nullptr && in->is_int64()) {
-                c.tokens_in = static_cast<uint32_t>((*in).as_int64());
-            }
-            if (const auto* out = usage->as_object().if_contains("completion_tokens");
-                out != nullptr && out->is_int64()) {
-                c.tokens_out = static_cast<uint32_t>((*out).as_int64());
+        // Usage is all-or-nothing: both token fields must be valid uint32. An absent or
+        // malformed usage object must not masquerade as a measured zero (durable task
+        // settlement treats missing usage as unknown, never as zero).
+        if (const auto* usage = v.as_object().if_contains("usage"); usage != nullptr &&
+            usage->is_object()) {
+            const auto& u = usage->as_object();
+            const auto read_token = [](const json::value* field, uint32_t& out) {
+                if (field == nullptr) return false;
+                if (field->is_uint64()) {
+                    const auto n = field->as_uint64();
+                    if (n > std::numeric_limits<uint32_t>::max()) return false;
+                    out = static_cast<uint32_t>(n);
+                    return true;
+                }
+                if (field->is_int64()) {
+                    const auto n = field->as_int64();
+                    if (n < 0 || n > static_cast<std::int64_t>(std::numeric_limits<uint32_t>::max()))
+                        return false;
+                    out = static_cast<uint32_t>(n);
+                    return true;
+                }
+                return false;
+            };
+            uint32_t in = 0, out = 0;
+            if (read_token(u.if_contains("prompt_tokens"), in) &&
+                read_token(u.if_contains("completion_tokens"), out)) {
+                c.tokens_in = in;
+                c.tokens_out = out;
+                c.usage_present = true;
             }
         }
         reply(std::move(c));
@@ -329,15 +362,25 @@ std::optional<Completion> HttpLLMProvider::take(const uint64_t ref) {
 }
 
 void HttpLLMProvider::abort(const uint64_t ref) {
+    (void)take_or_abort(ref);
+}
+
+std::optional<Completion> HttpLLMProvider::take_or_abort(const uint64_t ref) {
     std::shared_ptr<Impl::Job> job;
     {
         std::lock_guard lk(impl_->mu);
+        // One lock decides the outcome: an already-published completion is transferred
+        // (never erased), otherwise the job is removed so no later reply can publish.
+        if (const auto it = impl_->done.find(ref); it != impl_->done.end()) {
+            auto out = std::move(it->second);
+            impl_->done.erase(it);
+            return out;
+        }
         auto slot = impl_->jobs.extract(ref);
         if (!slot.empty()) {
             job = std::move(slot.mapped());
             job->ready = {};
         }
-        impl_->done.erase(ref);
     }
     if (job) net::post(job->executor, [job] {
         if (job->finished) return;
@@ -347,6 +390,7 @@ void HttpLLMProvider::abort(const uint64_t ref) {
         boost::system::error_code ec;
         job->stream.socket().close(ec);
     });
+    return std::nullopt;
 }
 
 }   // namespace oly::gateway

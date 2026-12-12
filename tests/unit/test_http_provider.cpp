@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -171,6 +173,82 @@ TEST_CASE("HTTP 供应商：abort 之后不复活，同步面明确拒绝", "[ga
     const auto sync = (*prov)->complete(req);
     REQUIRE_FALSE(sync.ok);
     REQUIRE(sync.error_type == "async_only");
+}
+
+TEST_CASE("HTTP take_or_abort preserves an already published completion",
+          "[gateway][http][close]") {
+    LoopbackServer srv(
+        R"({"choices":[{"message":{"content":"已到货"}}],)"
+        R"("usage":{"prompt_tokens":5,"completion_tokens":2}})", 200);
+    srv.start();
+
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = std::chrono::milliseconds(2000);
+    auto prov = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(prov.has_value());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool published = false;
+    gateway::CompletionRequest req;
+    req.prompt = "x";
+    REQUIRE((*prov)->begin_notified(req, 31, [&] {
+        std::lock_guard lk(mu);
+        published = true;
+        cv.notify_all();
+    }));
+    {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::milliseconds(3000), [&] { return published; }));
+    }
+    // The result is already known when publication is closed: it must be transferred,
+    // not erased like a plain abort would.
+    const auto got = (*prov)->take_or_abort(31);
+    REQUIRE(got.has_value());
+    REQUIRE(got->ok);
+    REQUIRE(got->text == "已到货");
+    REQUIRE(got->usage_present);
+    REQUIRE(got->tokens_in == 5);
+    REQUIRE_FALSE((*prov)->take(31).has_value());
+}
+
+TEST_CASE("HTTP take_or_abort drops an in-flight reply without resurrection",
+          "[gateway][http][close]") {
+    LoopbackServer srv(R"({"choices":[{"message":{"content":"迟到"}}]})", 200);
+    srv.start();
+
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = std::chrono::milliseconds(2000);
+    auto prov = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(prov.has_value());
+
+    gateway::CompletionRequest req;
+    req.prompt = "x";
+    REQUIRE((*prov)->begin(req, 32));
+    REQUIRE_FALSE((*prov)->take_or_abort(32).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    REQUIRE_FALSE((*prov)->take(32).has_value());
+}
+
+TEST_CASE("HTTP reports missing usage as absent rather than zero", "[gateway][http][usage]") {
+    LoopbackServer srv(R"({"choices":[{"message":{"content":"无语用"}}]})", 200);
+    srv.start();
+
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.port = std::to_string(srv.port());
+    cfg.timeout = std::chrono::milliseconds(2000);
+    auto prov = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(prov.has_value());
+
+    gateway::CompletionRequest req;
+    req.prompt = "x";
+    REQUIRE((*prov)->begin(req, 33));
+    const auto got = poll_take(**prov, 33, std::chrono::milliseconds(3000));
+    REQUIRE(got.has_value());
+    REQUIRE(got->ok);
+    REQUIRE_FALSE(got->usage_present);
 }
 
 TEST_CASE("HTTP notifies the correct owner when two gateway shards share one provider",

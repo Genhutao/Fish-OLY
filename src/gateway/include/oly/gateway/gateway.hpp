@@ -106,6 +106,9 @@ struct Completion {
     std::string provider;
     uint32_t tokens_in = 0;
     uint32_t tokens_out = 0;
+    // True only when the upstream supplied a well-formed usage object. A missing usage
+    // must never be indistinguishable from a measured zero token count.
+    bool usage_present = false;
     // 五态：错误分桶 + 精确二级类型。
     // 成功也记 field（class=Success, type="ok"），让"五态之和 = 完成数"恒成立。
     ErrorClass error_class = ErrorClass::Success;

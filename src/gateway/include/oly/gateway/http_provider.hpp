@@ -53,6 +53,10 @@ public:
     bool notifies_ready() const noexcept override { return true; }
     bool begin_notified(const CompletionRequest& req, uint64_t ref, Ready ready) override;
     std::optional<Completion> take(uint64_t ref) override;
+    // Atomic close for durable task publication gates: if a result is already published it
+    // is returned; otherwise the request is aborted and later replies cannot be published.
+    // Unlike take-then-abort, no completion can fall into the gap between the two calls.
+    std::optional<Completion> take_or_abort(uint64_t ref);
     void abort(uint64_t ref) override;
 
     struct Impl;   // io/线程/结果槽（定义在实现文件，头保持轻量）
