@@ -153,6 +153,8 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
     build_world(reg);
     memory::Store store;
     memory::MemoryWriter writer(store);   // 单写者：submit+publish 不占会话 loop
+    gateway::FakeProvider prov({"【千鹤】嗯。"});
+    gateway::Gateway gw(prov);   // 驱动借用：须活到 Host 收尾之后
     session::ReflectionPolicy rp;
     rp.window_msgs = 2;   // 小窗口：两条消息即成为一个完整窗口
 
@@ -164,12 +166,15 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
     hd.reflection_policy = rp;
     auto host = session::Host::create(hd);
     REQUIRE(host.has_value());
+    // 未启动的池也须排空 writer 的完成通知，且断言失败时同样收尾。
+    struct StopHost {
+        session::Host& host;
+        ~StopHost() { host.stop(); }
+    } stop_host{*host};
     auto created = host->create_session(sid, 0);
     REQUIRE(created.has_value());
     auto* rt = *created;
 
-    gateway::FakeProvider prov({"【千鹤】嗯。"});
-    gateway::Gateway gw(prov);
     session::DeliberationConfig cfg;
     cfg.memory = &store;
     auto drv = std::make_unique<session::DeliberationDriver>(
@@ -213,7 +218,7 @@ TEST_CASE("反思：运行期新对话增量入册，写者在册外完成 publi
     tick(50);
     REQUIRE(wait_recall(store, "夜风"));
 
-    (void)rt->quiesce();   // 单线程收尾：滞留事实直写（池未启动，不走 Host::quiesce）
+    host->stop();   // 池未启动则内联 quiesce，并等待落盘之后的 writer notify 回投结束
     writer.wait_idle();
     REQUIRE(store.candidate_count() >= 2);
 }

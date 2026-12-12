@@ -20,8 +20,11 @@
 
 #include <chrono>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace oly;
 
@@ -81,14 +84,53 @@ bool wait_recall(const memory::Store& store, std::string_view needle) {
     return false;
 }
 
-void send_msg(session::SessionRuntime& rt, std::string_view text, std::string_view cid) {
+bool send_msg(session::SessionRuntime& rt, std::string_view text, std::string_view cid) {
     session::Command c;
     c.id = CommandId::from_string(cid).value();
     c.actor = pid_of(kRoot);
     c.action = session::CmdAction::SendMessage;
     c.text = std::string(text);
-    REQUIRE(rt.enqueue(std::move(c)) == session::SessionRuntime::Enqueue::Ok);
-    (void)rt.drain(64);
+    if (rt.enqueue(std::move(c)) != session::SessionRuntime::Enqueue::Ok) return false;
+    return rt.drain(64).has_value();
+}
+
+// Worker coroutine must not call Catch2 assertions (the framework is not thread-safe).
+// It records the first failure and the test thread asserts after fut.get().
+struct AsyncRunState {
+    void fail(std::string message) {
+        const std::lock_guard lock(mu);
+        if (error.empty()) error = std::move(message);
+    }
+    std::mutex mu;
+    std::string error;
+};
+
+boost::asio::awaitable<void> run_async_case(session::Host& host, memory::Store& store,
+                                            gateway::Gateway& gw,
+                                            std::shared_ptr<AsyncRunState> state) {
+    const auto sid = SessionId::from_string(kSess).value();
+    auto created = host.create_session(sid, 0);
+    if (!created) {
+        state->fail("create_session: " + created.error().code + " / " + created.error().message);
+        co_return;
+    }
+    auto* rt = *created;
+    session::DeliberationConfig cfg;
+    cfg.memory = &store;
+    auto drv = std::make_unique<session::DeliberationDriver>(
+        pid_of(kAlice), gw, std::vector<std::string>{"……"}, cfg);
+    if (!host.attach_autonomy(sid, pid_of(kAlice), std::move(drv))) {
+        state->fail("attach_autonomy failed");
+        co_return;
+    }
+    if (!send_msg(*rt, "青石上落了一片桂叶。", "01ARZ3NDEKTSV4RRFFQ69G5F01") ||
+        !send_msg(*rt, "她说今晚不必点灯。", "01ARZ3NDEKTSV4RRFFQ69G5F02")) {
+        state->fail("message enqueue/drain failed");
+        co_return;
+    }
+    // 走**生产**路径：不是 advance_clock → on_tick，而是 co_await async_on_tick。
+    (void)co_await rt->async_on_tick(50);
+    (void)rt->quiesce();
 }
 
 }   // namespace
@@ -100,6 +142,9 @@ TEST_CASE("反思：异步 tick 路径同样触发增量入册", "[golden][memor
     build_world(reg);
     memory::Store store;
     memory::MemoryWriter writer(store);
+    // Mounted drivers borrow the gateway, including beat turns during Host shutdown.
+    gateway::FakeProvider prov({"【千鹤】嗯。"});
+    gateway::Gateway gw(prov);
     session::ReflectionPolicy rp;
     rp.window_msgs = 2;
 
@@ -112,33 +157,20 @@ TEST_CASE("反思：异步 tick 路径同样触发增量入册", "[golden][memor
     auto host = session::Host::create(hd);
     REQUIRE(host.has_value());
 
-    pool->start();
+    // Stop through Host even when fut.get() or a REQUIRE throws. Runtime quiesce
+    // waits for slot.done; Host::stop also waits for the writer's later notify.
+    struct StopHost {
+        session::Host& host;
+        ~StopHost() { host.stop(); }
+    } stop_host{*host};
+    host->start();
+    auto state = std::make_shared<AsyncRunState>();
     auto fut = boost::asio::co_spawn(
-        pool->at(0),
-        [&]() -> boost::asio::awaitable<void> {
-            auto created = host->create_session(SessionId::from_string(kSess).value(), 0);
-            REQUIRE(created.has_value());
-            auto* rt = *created;
-            gateway::FakeProvider prov({"【千鹤】嗯。"});
-            gateway::Gateway gw(prov);
-            session::DeliberationConfig cfg;
-            cfg.memory = &store;
-            auto drv = std::make_unique<session::DeliberationDriver>(
-                pid_of(kAlice), gw, std::vector<std::string>{"……"}, cfg);
-            REQUIRE(host->attach_autonomy(SessionId::from_string(kSess).value(),
-                                          pid_of(kAlice), std::move(drv)));
-
-            send_msg(*rt, "青石上落了一片桂叶。", "01ARZ3NDEKTSV4RRFFQ69G5F01");
-            send_msg(*rt, "她说今晚不必点灯。", "01ARZ3NDEKTSV4RRFFQ69G5F02");
-            // 走**生产**路径：不是 advance_clock → on_tick，而是 co_await async_on_tick。
-            (void)co_await rt->async_on_tick(50);
-            (void)rt->quiesce();
-        },
-        boost::asio::use_future);
+        pool->at(0), run_async_case(*host, store, gw, state), boost::asio::use_future);
     fut.get();
+    host->stop();
     writer.wait_idle();
-
+    REQUIRE(state->error.empty());
     REQUIRE(wait_recall(store, "桂叶"));
     REQUIRE(store.candidate_count() >= 1);
-    pool->stop();
 }

@@ -1713,12 +1713,19 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
 
     Shard* src = shards_[from].get();
     Shard* dst = shards_[target_shard].get();
+    auto src_life = std::weak_ptr<const bool>{src->callback_life_};
+    auto dst_life = std::weak_ptr<const bool>{dst->callback_life_};
     auto router = router_;   // 捕获副本：迁移途中 Host 被销毁也不会留下悬垂引用
     auto migrating = migrating_;   // 同上：窗口标记的生命周期不绑 Host
 
     // ── 阶段 1（源 loop）：导出 → 落 out 事实 → 冻结 → 摘除 → 改绑 ──
-    boost::asio::post(src->io(), [src, dst, router, migrating, id, k, target_shard, from, actor,
+    boost::asio::post(src->io(), [src, dst, src_life, dst_life, router, migrating, id, k,
+                                  target_shard, from, actor,
                                   done = std::move(done)]() mutable {
+        if (src_life.expired()) {
+            done(unexpected(err("session:host-gone", "source shard lifetime ended")));
+            return;
+        }
         auto* rt = src->session(id);
         if (rt == nullptr) {
             done(unexpected(err("session:migrate-missing", "session not on its shard")));
@@ -1753,8 +1760,12 @@ bool Host::migrate_session(const domain::SessionId id, const std::size_t target_
 
         auto holder = std::make_shared<MigrationPlan>(std::move(plan.value()));
         // ── 阶段 2（目标 loop）：恢复 → 导入 → 落 in 事实 ──
-        boost::asio::post(dst->io(), [dst, id, from, actor, holder, mark,
+        boost::asio::post(dst->io(), [dst, dst_life, id, from, actor, holder, mark,
                                       done = std::move(done)]() mutable {
+            if (dst_life.expired()) {
+                done(unexpected(err("session:host-gone", "target shard lifetime ended")));
+                return;
+            }
             auto rt2 = dst->recover_session(id, dst->beat_now_ms());
             if (!rt2) {
                 // 事件流仍在磁盘：这是"内存丢失、可再恢复"，不是数据丢失。
@@ -1784,7 +1795,12 @@ bool Host::export_handoff(const domain::SessionId id, const domain::PrincipalId 
                           std::function<void(Result<std::string>)> done) {
     if (journal_backed() || durable_message_receipts_ || shards_.empty()) return false;
     Shard& src = shard_for(id);
-    boost::asio::post(src.io(), [&src, id, actor, done = std::move(done)]() mutable {
+    auto life = std::weak_ptr<const bool>{src.callback_life_};
+    boost::asio::post(src.io(), [&src, life, id, actor, done = std::move(done)]() mutable {
+        if (life.expired()) {
+            done(unexpected(err("session:host-gone", "source shard lifetime ended")));
+            return;
+        }
         done(src.export_handoff_sync(id, actor));
     });
     return true;
@@ -1795,8 +1811,13 @@ bool Host::import_handoff(const domain::SessionId id, std::string text,
                           std::function<void(Result<void>)> done) {
     if (journal_backed() || durable_message_receipts_ || shards_.empty()) return false;
     Shard& dst = shard_for(id);
-    boost::asio::post(dst.io(), [&dst, id, text = std::move(text), actor,
+    auto life = std::weak_ptr<const bool>{dst.callback_life_};
+    boost::asio::post(dst.io(), [&dst, life, id, text = std::move(text), actor,
                                  done = std::move(done)]() mutable {
+        if (life.expired()) {
+            done(unexpected(err("session:host-gone", "target shard lifetime ended")));
+            return;
+        }
         done(dst.import_handoff_sync(id, text, actor));
     });
     return true;
@@ -1915,6 +1936,7 @@ void Host::start() {
         return;
     }
     pool_->start();
+    runtime_started_ = true;
 }
 
 void Host::quiesce_shared_journal() {
@@ -2030,6 +2052,7 @@ void Host::quiesce() {
 }
 
 void Host::stop() noexcept {
+    runtime_started_ = false;
     quiesce();           // ① 先收尾（loop 存活：完成回投可达、批可直写）
     pool_->stop();       // ② 停池（分片析构须在其后）
     // ③ 车道排空（默认车道形态也须收口：在途批引用本 Host 的 stores）

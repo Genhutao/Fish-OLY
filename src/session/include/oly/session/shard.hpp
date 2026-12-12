@@ -433,7 +433,16 @@ public:
           bootstrap_fail_after_chunks_(other.bootstrap_fail_after_chunks_),
           shared_activation_attempted_(other.shared_activation_attempted_),
           shared_journal_active_(other.shared_journal_active_),
-          quiesced_(other.quiesced_.load(std::memory_order_relaxed)) {}
+          quiesced_(other.quiesced_.load(std::memory_order_relaxed)),
+          owns_runtime_(other.owns_runtime_), runtime_started_(other.runtime_started_) {
+        other.owns_runtime_ = false;
+        other.runtime_started_ = false;
+    }
+    ~Host() {
+        // Safety net: a started Host must quiesce/join before its shards and stores die.
+        // Only the owning instance stops the borrowed loop pool (move ctor clears the source).
+        if (owns_runtime_ && runtime_started_) stop();
+    }
     Host& operator=(Host&&) = delete;
     Host(const Host&) = delete;
     Host& operator=(const Host&) = delete;
@@ -633,6 +642,8 @@ private:
     bool shared_activation_attempted_ = false;  // control thread; never retry this generation
     bool shared_journal_active_ = false;        // control thread; owns the live-to-sealed transition
     std::atomic<bool> quiesced_{false};    // 幂等：重复 stop 不再向已停 loop 投递
+    bool owns_runtime_ = true;             // moved-from Host must not stop the borrowed pool
+    bool runtime_started_ = false;         // destructor only drains a Host that actually started
 };
 
 }   // namespace oly::session
