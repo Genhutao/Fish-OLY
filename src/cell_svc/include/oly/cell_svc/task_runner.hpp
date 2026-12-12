@@ -87,6 +87,8 @@ struct TaskRunnerOptions {
     std::int64_t claim_lease_ms{30000};
     std::int64_t cancel_grace_ms{5000};
     std::int64_t recovery_retry_ms{1000};
+    bool journal_required{}; // optional for direct legacy/test runners
+    std::uint32_t max_retained_results_per_pump{4}; // one bounded journal page
 };
 
 struct TaskPumpStats {
@@ -102,6 +104,8 @@ struct TaskPumpStats {
     std::uint32_t cancel_expired{};
     std::uint32_t errors{};
     std::uint32_t overload{};
+    std::uint32_t journal_retained{}, journal_retried{}, retained_scanned{}, revalidated{};
+    std::uint32_t retained_outstanding{}; // last bounded page; not a total journal count
     oly::Error last_error;
 };
 
@@ -111,6 +115,22 @@ struct TaskKnownResult {
     cell::TaskClaim claim;
     cell::TaskDispatchIntent intent;
     TaskCompletion completion;
+    // Runtime metadata excluded from the original-result codec payload.
+    std::optional<cell::TaskResultRecord> journal_record;
+    bool journal_confirmed{};
+    // Exact fresh batch whose install may have committed; retain its complete identity
+    // independently of the original external completion and original journal payload.
+    std::optional<cell::CommitBatch> pending_install_confirmation;
+    // True when completion is recovered evidence whose original CommitGuard must NOT be
+    // installed directly. Only an explicit TaskResultRevalidator may produce an installable
+    // batch; this flag also survives owned handoff transfer.
+    bool requires_revalidation{};
+};
+class TaskResultRevalidator {
+public:
+    virtual ~TaskResultRevalidator() = default;
+    // Read CURRENT authority and complete business state. Nullopt keeps evidence outstanding.
+    virtual Result<std::optional<cell::CommitBatch>> revalidate(const TaskKnownResult&) = 0;
 };
 struct TaskRunnerHandoff {
     oly::Error collection_error; // unresolved refs remain authoritative if final poll failed
@@ -118,10 +138,20 @@ struct TaskRunnerHandoff {
     std::vector<cell::TaskClaimRef> unresolved_claims;
 };
 
+struct TaskResultFlushStats {
+    std::uint32_t attempted{}, confirmed{}, failed{};
+    oly::Error last_error;
+};
+// Explicit storage-lane operation; <= limit retain calls. Ownership stays in handoff.
+TaskResultFlushStats flush_task_result_handoff(TaskRunnerHandoff&, cell::TaskResultJournal&,
+                                              cell::OwnerEpoch, std::uint32_t limit);
+
 class TaskRunner final {
 public:
     static Result<TaskRunner> open(TaskRunnerOptions options, cell::TaskStore& store,
-                                   TaskExecutor& executor);
+                                   TaskExecutor& executor,
+                                   cell::TaskResultJournal* journal = nullptr,
+                                   TaskResultRevalidator* revalidator = nullptr);
 
     TaskRunner(TaskRunner&&) noexcept = default;
     // Reference members cannot be assigned; this assignment is intentionally unavailable.
@@ -170,10 +200,15 @@ private:
         cell::TaskDispatchIntent intent;
         std::uint32_t retries{};
         std::optional<cell::UnixMillis> cancel_deadline;
-        // A known result whose install_result hit a recoverable NotCommitted/UnknownCommit.
+        // A known result awaiting journal confirmation or install_result reconciliation.
         // It stays in this bounded active slot and is retried by retry_pending_installs()
         // instead of being discarded or converted to an external-effect unknown.
         std::optional<TaskCompletion> pending_result;
+        std::optional<cell::TaskResultRecord> journal_record;
+        bool journal_confirmed{};
+        bool result_retained{}; // recovery evidence prevents resend/free
+        std::optional<cell::CommitBatch> pending_install_confirmation;
+        bool requires_revalidation{}; // recovered evidence: never install its old guard
     };
     struct PendingRecovery {
         cell::TaskClaimRef claim;
@@ -181,7 +216,8 @@ private:
         std::uint32_t attempts{};
     };
 
-    TaskRunner(TaskRunnerOptions options, cell::TaskStore& store, TaskExecutor& executor);
+    TaskRunner(TaskRunnerOptions options, cell::TaskStore& store, TaskExecutor& executor,
+               cell::TaskResultJournal* journal, TaskResultRevalidator* revalidator);
 
     cell::TaskClaimRef claim_ref(const cell::TaskClaim& claim) const;
     void process_expired_active(cell::UnixMillis now, TaskPumpStats& stats,
@@ -190,6 +226,9 @@ private:
                                  std::uint32_t& budget);
     void process_pending_recoveries(cell::UnixMillis now, TaskPumpStats& stats,
                                     std::uint32_t& budget);
+    bool install_pending(std::size_t index, TaskPumpStats& stats,
+                         bool fresh_confirmation = false);
+    void scan_retained_results(TaskPumpStats& stats);
     void retry_pending_installs(TaskPumpStats& stats);
     void process_completions(cell::UnixMillis now, TaskPumpStats& stats);
     void process_cancellation_deadlines(cell::UnixMillis now, TaskPumpStats& stats);
@@ -206,6 +245,9 @@ private:
     TaskRunnerOptions options_;
     cell::TaskStore& store_;
     TaskExecutor& executor_;
+    cell::TaskResultJournal* journal_{};
+    TaskResultRevalidator* revalidator_{};
+    std::optional<cell::TaskResultKey> result_cursor_;
     std::vector<ActiveDispatch> active_;
     std::vector<PendingRecovery> pending_recoveries_;
     // Retain the complete claimed batch if preparation/start throws partway through it.

@@ -1,4 +1,6 @@
 #include "oly/cell_svc/task_runner.hpp"
+#include "oly/cell_svc/task_result_codec.hpp"
+#include "oly/core/hash.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -35,17 +37,71 @@ std::optional<std::int64_t> checked_add_ms(std::int64_t base, std::int64_t delta
     return base + delta;
 }
 
+Result<cell::TaskResultRecord> result_record(const TaskKnownResult& known, cell::OwnerEpoch epoch) {
+    auto payload = encode_task_known_result(known);
+    if (!payload) return unexpected(payload.error());
+    cell::TaskResultRecord record;
+    record.claim = known.intent.claim;
+    record.claim.epoch = epoch;
+    record.codec_version = task_result_codec_version;
+    record.payload = std::move(*payload);
+    record.payload_digest = oly::sha256(record.payload);
+    return record;
+}
+bool same_result(const cell::TaskClaimRef& a, const cell::TaskClaimRef& b) {
+    return a.stream == b.stream && a.task == b.task &&
+           a.generation == b.generation && a.attempt == b.attempt;
+}
 } // namespace
 
+TaskResultFlushStats flush_task_result_handoff(TaskRunnerHandoff& handoff,
+    cell::TaskResultJournal& journal, cell::OwnerEpoch epoch, std::uint32_t limit) {
+    TaskResultFlushStats stats;
+    for (auto& known : handoff.known_results) {
+        if (known.journal_confirmed) continue;
+        if (stats.attempted == limit) break;
+        ++stats.attempted;
+        try {
+            if (!known.journal_record) {
+                auto record = result_record(known, epoch);
+                if (!record) {
+                    ++stats.failed;
+                    stats.last_error = record.error();
+                    continue;
+                }
+                known.journal_record = std::move(*record);
+            }
+            known.journal_record->claim.epoch = epoch;
+            auto outcome = journal.retain_result(*known.journal_record);
+            if (is_confirmed(outcome)) {
+                known.journal_confirmed = true;
+                ++stats.confirmed;
+            } else {
+                ++stats.failed;
+                stats.last_error = outcome.error;
+            }
+        } catch (...) {
+            ++stats.failed;
+            stats.last_error = err("cell.result_journal_flush_exception");
+        }
+    }
+    return stats;
+}
+
 Result<TaskRunner> TaskRunner::open(TaskRunnerOptions options, cell::TaskStore& store,
-                                    TaskExecutor& executor) {
+                                    TaskExecutor& executor, cell::TaskResultJournal* journal,
+                                    TaskResultRevalidator* revalidator) {
     if (options.partition.value >= cell::virtual_partition_count) {
         return unexpected(err("cell.invalid_partition", "partition out of range"));
     }
     if (options.owner_epoch.value <= 0) {
         return unexpected(err("cell.invalid_owner_epoch"));
     }
-    if (options.max_claims_per_pump == 0 ||
+    if (options.journal_required && !journal)
+        return unexpected(err("cell.result_journal_required"));
+    if (options.max_retained_results_per_pump == 0 ||
+        options.max_retained_results_per_pump > max_runner_batch ||
+        options.max_claims_per_pump == 0 ||
         options.max_claims_per_pump > max_runner_batch ||
         options.max_dispatches_per_pump == 0 ||
         options.max_dispatches_per_pump > max_runner_batch ||
@@ -62,12 +118,14 @@ Result<TaskRunner> TaskRunner::open(TaskRunnerOptions options, cell::TaskStore& 
         options.recovery_retry_ms < 0) {
         return unexpected(err("cell.invalid_runner_timing"));
     }
-    return TaskRunner(std::move(options), store, executor);
+    return TaskRunner(std::move(options), store, executor, journal, revalidator);
 }
 
 TaskRunner::TaskRunner(TaskRunnerOptions options, cell::TaskStore& store,
-                       TaskExecutor& executor)
-    : options_(std::move(options)), store_(store), executor_(executor) {
+                       TaskExecutor& executor, cell::TaskResultJournal* journal,
+                       TaskResultRevalidator* revalidator)
+    : options_(std::move(options)), store_(store), executor_(executor),
+      journal_(journal), revalidator_(revalidator) {
     active_.reserve(options_.max_in_flight);
     pending_recoveries_.reserve(options_.max_pending_recoveries);
     completion_buffer_.reserve(TaskExecutor::completion_capacity);
@@ -80,6 +138,9 @@ TaskRunner::TaskRunner(TaskRunnerOptions options, cell::TaskStore& store,
     static_assert(std::is_nothrow_move_constructible_v<TaskCompletion>);
     static_assert(std::is_nothrow_copy_constructible_v<cell::TaskClaimRef>);
     static_assert(std::is_nothrow_move_constructible_v<TaskRunnerHandoff>);
+    // Recovery takes an active slot by noexcept move after capacity was reserved; a
+    // throwing move could lose the exact install candidate mid-hand-off.
+    static_assert(std::is_nothrow_move_constructible_v<ActiveDispatch>);
 }
 
 cell::TaskClaimRef TaskRunner::claim_ref(const cell::TaskClaim& claim) const {
@@ -98,7 +159,11 @@ TaskPumpStats TaskRunner::pump(cell::UnixMillis now) {
     // Install/drain known results before expiry work. A retained known result must never
     // be replaced by recovery's external-effect unknown while installation is retried.
     retry_pending_installs(stats);
+    if (stats.last_error.code == "cell.stale_owner") return stats;
     process_completions(now, stats);
+    if (stats.last_error.code == "cell.stale_owner") return stats;
+    scan_retained_results(stats);
+    if (stats.last_error.code == "cell.stale_owner") return stats;
     process_cancellation_deadlines(now, stats);
     std::uint32_t recovery_budget = options_.max_recoveries_per_pump;
     // Alternate priority so neither local active claims nor durable discovery can
@@ -184,7 +249,7 @@ void TaskRunner::process_expired_active(cell::UnixMillis now, TaskPumpStats& sta
         const auto index = active_recovery_index_;
         active_recovery_index_ = (index + 1) % active_.size();
         const auto& active = active_[index];
-        if (active.pending_result || now < active.claim.claim_until) continue;
+        if (active.pending_result || active.result_retained || now < active.claim.claim_until) continue;
 
         // Local expiry is only a polling hint. The store rechecks the current epoch,
         // complete claim identity and DB clock, even when discovery no longer sees it.
@@ -198,6 +263,8 @@ void TaskRunner::process_expired_active(cell::UnixMillis now, TaskPumpStats& sta
         } else {
             ++stats.errors;
             stats.last_error = recovered.error();
+            if (recovered.error().code == "cell.result_retained")
+                active_[index].result_retained = true;
             if (recovered.error().code == "cell.stale_owner") return;
         }
     }
@@ -231,7 +298,7 @@ void TaskRunner::scan_durable_recoveries(cell::UnixMillis now, TaskPumpStats& st
         const auto active = std::find_if(active_.begin(), active_.end(), [&](const auto& item) {
             return same_claim(claim_ref(item.claim));
         });
-        if (active != active_.end() && active->pending_result) continue;
+        if (active != active_.end() && (active->pending_result || active->result_retained)) continue;
         // Defend the port boundary too: a malformed candidate must never borrow the
         // runner's epoch or recover another partition's work.
         if (claim.epoch != options_.owner_epoch ||
@@ -254,6 +321,8 @@ void TaskRunner::scan_durable_recoveries(cell::UnixMillis now, TaskPumpStats& st
         } else {
             ++stats.errors;
             stats.last_error = recovered.error();
+            if (recovered.error().code == "cell.result_retained" && active != active_.end())
+                active->result_retained = true;
             if (recovered.error().code == "cell.stale_owner") return;
         }
     }
@@ -296,46 +365,198 @@ void TaskRunner::process_pending_recoveries(cell::UnixMillis now, TaskPumpStats&
     }
 }
 
-void TaskRunner::retry_pending_installs(TaskPumpStats& stats) {
-    std::size_t index = 0;
-    while (index < active_.size()) {
-        auto& active = active_[index];
-        if (!active.pending_result) {
-            ++index;
-            continue;
-        }
-        auto outcome = store_.install_result(active.pending_result->result,
-                                             active.claim.task.id,
-                                             active.claim.generation);
+bool TaskRunner::install_pending(std::size_t index, TaskPumpStats& stats,
+                                  bool fresh_confirmation) {
+    auto& active = active_[index];
+    if (!active.pending_result) return false;
+    if (active.pending_install_confirmation) {
+        // Reconcile the exact fresh command, including authentication/digest/guard,
+        // even when its successful commit removed the outstanding journal record.
+        auto outcome = store_.install_result(*active.pending_install_confirmation,
+                                             active.claim.task.id, active.claim.generation);
         if (std::holds_alternative<cell::ConfirmedReceipt>(outcome)) {
-            if (active.pending_result->kind == TaskCompletion::Kind::delivered) {
-                ++stats.completed;
-            } else {
-                ++stats.rejected;
-            }
+            ++stats.revalidated;
+            if (active.pending_result->kind == TaskCompletion::Kind::delivered) ++stats.completed;
+            else ++stats.rejected;
+            const auto ref = claim_ref(active.claim);
+            executor_.request_cancel(ref.stream, ref.task, ref.generation);
+            pending_recoveries_.erase(std::remove_if(pending_recoveries_.begin(),
+                pending_recoveries_.end(), [&](const auto& pending) {
+                    return same_result(ref, pending.claim);
+                }), pending_recoveries_.end());
             erase_active(index);
-            continue;
+            return true;
         }
-        if (std::holds_alternative<cell::UnknownCommit>(outcome)) {
-            stats.last_error = std::get<cell::UnknownCommit>(outcome).observation_error;
-            ++stats.install_retried;
-            ++index;
-            continue;
+        if (auto* unknown = std::get_if<cell::UnknownCommit>(&outcome)) {
+            stats.last_error = unknown->observation_error;
+        } else {
+            stats.last_error = std::get<cell::NotCommitted>(outcome).reason;
+            // An initial positive noncommit allows another business revalidation.
+            // Once any observation is unknown, keep this exact command until confirmed.
+            if (fresh_confirmation) active.pending_install_confirmation.reset();
         }
+        ++stats.install_retried;
+        return false;
+    }
+    // Recovered evidence carries the ORIGINAL, stale guard. Only the explicit
+    // revalidator may turn it into an installable batch; never install it directly.
+    if (active.requires_revalidation) return false;
+    if (journal_ && !active.journal_confirmed) {
+        if (!active.journal_record) {
+            auto record = result_record(TaskKnownResult{active.claim, active.intent,
+                                                        *active.pending_result, std::nullopt, false,
+                                                        std::nullopt, false},
+                                        options_.owner_epoch);
+            if (!record) {
+                ++stats.errors;
+                ++stats.journal_retried;
+                stats.last_error = record.error();
+                return false;
+            }
+            active.journal_record = std::move(*record);
+        }
+        auto retained = journal_->retain_result(*active.journal_record);
+        if (!is_confirmed(retained)) {
+            ++stats.errors;
+            ++stats.journal_retried;
+            stats.last_error = retained.error;
+            return false;
+        }
+        active.journal_confirmed = true;
+        ++stats.journal_retained;
+    }
+    auto outcome = store_.install_result(active.pending_result->result,
+                                         active.claim.task.id, active.claim.generation);
+    if (std::holds_alternative<cell::ConfirmedReceipt>(outcome)) {
+        if (active.pending_result->kind == TaskCompletion::Kind::delivered) ++stats.completed;
+        else ++stats.rejected;
+        erase_active(index);
+        return true;
+    }
+    if (auto* unknown = std::get_if<cell::UnknownCommit>(&outcome)) {
+        stats.last_error = unknown->observation_error;
+    } else {
         const auto& reason = std::get<cell::NotCommitted>(outcome).reason;
         stats.last_error = reason;
-        if (reason.code == "cell.stale_generation" || reason.code == "cell.task_missing" ||
-            reason.code == "cell.task_not_installable") {
-            // The result belongs to an older/terminal attempt; the store already fenced it.
+        if (!journal_ && (reason.code == "cell.stale_generation" ||
+            reason.code == "cell.task_missing" || reason.code == "cell.task_not_installable")) {
             ++stats.late_fenced;
             erase_active(index);
+            return true;
+        }
+    }
+    ++stats.install_retried; // original guard is never rewritten
+    return false;
+}
+
+void TaskRunner::retry_pending_installs(TaskPumpStats& stats) {
+    for (std::size_t index = 0; index < active_.size();) {
+        if (!install_pending(index, stats)) ++index;
+        if (stats.last_error.code == "cell.stale_owner") return;
+    }
+}
+
+void TaskRunner::scan_retained_results(TaskPumpStats& stats) {
+    if (!journal_ || quiesced_) return;
+    auto page = journal_->scan_retained_results(options_.partition, options_.owner_epoch,
+        options_.max_retained_results_per_pump, result_cursor_);
+    if (!page) {
+        ++stats.errors;
+        stats.last_error = page.error();
+        return;
+    }
+    if (page->records.size() > options_.max_retained_results_per_pump) {
+        ++stats.errors;
+        stats.last_error = err("cell.invalid_result_page");
+        return;
+    }
+    std::size_t page_bytes = 0;
+    for (const auto& record : page->records) {
+        if (record.payload.size() > cell::max_task_result_payload_bytes - page_bytes) {
+            ++stats.errors;
+            stats.last_error = err("cell.invalid_result_page");
+            return;
+        }
+        page_bytes += record.payload.size();
+    }
+    result_cursor_ = page->next;
+    for (auto& record : page->records) {
+        ++stats.retained_scanned;
+        ++stats.retained_outstanding;
+        if (record.claim.epoch != options_.owner_epoch ||
+            cell::partition_for(record.claim.stream) != options_.partition ||
+            record.codec_version != task_result_codec_version ||
+            record.payload.size() > cell::max_task_result_payload_bytes ||
+            oly::sha256(record.payload) != record.payload_digest) {
+            ++stats.errors;
+            stats.last_error = err("cell.invalid_result_record");
             continue;
         }
-        // Keep the known result in the bounded active slot. Do NOT convert it to an
-        // external-effect unknown or drop it; version/serialization conflicts are retried
-        // here without freeing capacity for new work.
-        ++stats.install_retried;
-        ++index;
+        auto known = decode_task_known_result(record.payload);
+        if (!known || !same_result(record.claim, known->intent.claim)) {
+            ++stats.errors;
+            stats.last_error = known ? err("cell.task_scope_mismatch") : known.error();
+            continue;
+        }
+        auto local = std::find_if(active_.begin(), active_.end(), [&](const auto& item) {
+            return same_result(record.claim, claim_ref(item.claim));
+        });
+        if (local != active_.end()) local->result_retained = true;
+        if (local != active_.end() && (local->pending_install_confirmation ||
+            (local->pending_result && !local->journal_confirmed))) continue;
+        if (!revalidator_) continue;
+        if (local == active_.end() && active_.size() >= options_.max_in_flight) {
+            // A revalidation candidate must have a bounded owner before it may commit.
+            // Leave the outstanding evidence in place for a later sweep instead of
+            // calling the business callback and then dropping its result on the floor.
+            ++stats.overload;
+            continue;
+        }
+        auto batch = revalidator_->revalidate(*known);
+        if (!batch) {
+            ++stats.errors;
+            stats.last_error = batch.error();
+            if (stats.last_error.code == "cell.stale_owner") return;
+            continue;
+        }
+        if (!*batch) continue;
+        const auto& fresh = **batch;
+        if (fresh.identity.key != known->completion.result.identity.key ||
+            fresh.digest != known->completion.result.digest ||
+            fresh.guard.partition != options_.partition || fresh.guard.epoch != options_.owner_epoch) {
+            ++stats.errors;
+            stats.last_error = err("cell.result_revalidation_scope");
+            continue;
+        }
+        if (local != active_.end()) {
+            // Keep the original completion and immutable evidence alongside the fresh
+            // installation command. Cache BEFORE the adapter may commit or throw.
+            if (!local->journal_record) local->journal_record = std::move(record);
+            if (!local->pending_result) local->pending_result = std::move(known->completion);
+            local->journal_confirmed = true;
+            local->pending_install_confirmation = std::move(**batch);
+            if (install_pending(static_cast<std::size_t>(local - active_.begin()), stats, true))
+                --stats.retained_outstanding;
+            if (stats.last_error.code == "cell.stale_owner") return;
+            continue;
+        }
+        // No local slot: take ownership of the recovered evidence AND the exact fresh
+        // candidate BEFORE the adapter may commit or throw, then reuse the same bounded
+        // retry/handoff path as a locally produced result. Losing this state on an
+        // UnknownCommit would let the same-command install vanish from the outstanding
+        // scan without any evidence left to confirm it.
+        ActiveDispatch recovered;
+        recovered.claim = std::move(known->claim);
+        recovered.intent = std::move(known->intent);
+        recovered.pending_result = std::move(known->completion);
+        recovered.journal_record = std::move(record);
+        recovered.journal_confirmed = true;
+        recovered.result_retained = true;
+        recovered.requires_revalidation = true;
+        recovered.pending_install_confirmation = std::move(**batch);
+        active_.push_back(std::move(recovered));
+        if (install_pending(active_.size() - 1, stats, true)) --stats.retained_outstanding;
+        if (stats.last_error.code == "cell.stale_owner") return;
     }
 }
 
@@ -383,38 +604,13 @@ void TaskRunner::process_completions(cell::UnixMillis now, TaskPumpStats& stats)
             case TaskCompletion::Kind::rejected: {
                 // Retain ownership BEFORE calling a potentially throwing storage adapter.
                 active_[index].pending_result = std::move(completion);
-                const auto& known = *active_[index].pending_result;
-                auto outcome = store_.install_result(known.result, known.task, known.generation);
-                if (std::holds_alternative<cell::ConfirmedReceipt>(outcome)) {
-                    if (completion.kind == TaskCompletion::Kind::delivered) {
-                        ++stats.completed;
-                    } else {
-                        ++stats.rejected;
-                    }
-                    erase_active(index);
-                    break;
-                }
-                if (std::holds_alternative<cell::NotCommitted>(outcome)) {
-                    const auto& reason = std::get<cell::NotCommitted>(outcome).reason;
-                    stats.last_error = reason;
-                    if (reason.code == "cell.stale_generation" ||
-                        reason.code == "cell.task_missing" ||
-                        reason.code == "cell.task_not_installable") {
-                        ++stats.late_fenced;
-                        erase_active(index);
-                        break;
-                    }
-                } else {
-                    stats.last_error = std::get<cell::UnknownCommit>(outcome).observation_error;
-                }
-                // The result is known and the effect already crossed the boundary. Keep it in
-                // the bounded active slot and retry install_result; never redispatch and never
-                // silently replace the known result with an external-effect unknown.
-                ++stats.install_retried;
+                install_pending(index, stats);
+                if (stats.last_error.code == "cell.stale_owner") return;
                 break;
             }
             case TaskCompletion::Kind::retryable: {
                 auto& active = active_[index];
+                if (active.result_retained) break;
                 if (quiesced_ || active.cancel_deadline || !active.intent.supplier_supports_idempotency ||
                     active.retries >= options_.max_idempotent_retries) {
                     // Only a supplier-idempotent same-attempt retry is safe after hand-off.
@@ -450,7 +646,8 @@ void TaskRunner::process_cancellation_deadlines(cell::UnixMillis now,
     while (index < active_.size()) {
         // A known result must keep its active slot until installation is resolved.
         // Cancellation expiry cannot turn it into unknown or discard the result.
-        if (active_[index].pending_result || !active_[index].cancel_deadline ||
+        if (active_[index].pending_result || active_[index].result_retained ||
+            !active_[index].cancel_deadline ||
             now.value < active_[index].cancel_deadline->value) {
             ++index;
             continue;
@@ -466,8 +663,8 @@ void TaskRunner::process_claim(const cell::TaskClaim& claim, cell::UnixMillis no
     // Prepare the only deep claim copy before prepare can return a known rejection.
     // Once that result exists, retaining its slot requires only no-throw moves.
     cell::TaskDispatchIntent initial_intent;
-    ActiveDispatch retained{claim, std::move(initial_intent), 0,
-                            std::nullopt, std::nullopt};
+    ActiveDispatch retained{claim, std::move(initial_intent), 0, std::nullopt,
+                            std::nullopt, std::nullopt, false, false, std::nullopt, false};
     auto preparation = executor_.prepare(claim);
     const auto ref = claim_ref(claim);
 
@@ -567,6 +764,7 @@ void TaskRunner::handle_boundary_unknown(cell::TaskClaimRef claim,
 void TaskRunner::mark_active_unknown(std::size_t index, cell::UnixMillis now,
                                      TaskPumpStats& stats) {
     (void)now;
+    if (active_[index].result_retained) return;
     auto outcome = store_.mark_dispatch_unknown(active_[index].intent);
     if (is_confirmed(outcome)) {
         ++stats.unknown;
@@ -645,7 +843,10 @@ TaskRunnerHandoff TaskRunner::take_handoff() noexcept {
         handoff_.unresolved_claims.push_back(claim_ref(item.claim));
         if (item.pending_result) handoff_.known_results.push_back(
             TaskKnownResult{std::move(item.claim), std::move(item.intent),
-                            std::move(*item.pending_result)});
+                            std::move(*item.pending_result),
+                            std::move(item.journal_record), item.journal_confirmed,
+                            std::move(item.pending_install_confirmation),
+                            item.requires_revalidation});
     }
     for (const auto& item : pending_recoveries_) {
         handoff_.unresolved_claims.push_back(item.claim);

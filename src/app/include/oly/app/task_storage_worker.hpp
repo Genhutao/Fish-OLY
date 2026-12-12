@@ -19,6 +19,7 @@ TaskStoreFactory make_task_postgres_store_factory(cell::PostgresStoreOptions opt
 
 struct TaskStorageWorkerOptions {
     cell_svc::TaskRunnerOptions runner;
+    bool require_result_journal{true}; // legacy fake stores must opt out explicitly
     std::size_t control_capacity{32}; // cancellation commands; tick/barriers have separate slots
     std::chrono::milliseconds pump_interval{10};
     // Optional deterministic test clock. Called exclusively on the storage lane.
@@ -41,6 +42,9 @@ struct TaskStorageSnapshot {
     std::uint64_t controls_rejected{};
     std::uint64_t completed{};
     std::uint64_t unknown{}; // persisted/observed unknown is NOT successful business completion
+    bool journal_available{};
+    std::size_t retained_outstanding{}; // last journal page, not a global count
+    std::uint64_t journal_retained{}, journal_retried{}, retained_scanned{}, revalidated{};
     Error last_error; // diagnostics bounded to 128 code / 256 message bytes
 };
 
@@ -50,6 +54,7 @@ struct TaskStorageStopReport {
     bool deadline_reached{};
     std::size_t abandoned_controls{};
     cell_svc::TaskRunnerHandoff handoff;
+    cell_svc::TaskResultFlushStats journal_flush;
 };
 
 class TaskStorageWorker final {
@@ -61,10 +66,12 @@ public:
     // contract. Shutdown closes publication and drains <= completion_capacity entries
     // before destroying executor/store on the storage lane.
     TaskStorageWorker(TaskStorageWorkerOptions options, TaskStoreFactory store_factory,
-                      std::unique_ptr<cell_svc::TaskExecutor> executor);
+                      std::unique_ptr<cell_svc::TaskExecutor> executor,
+                      std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator = nullptr);
     // Requests immediate handoff and joins. May wait for the CURRENT blocking store call;
     // per-query timeouts do not bound a transaction, startup, join or overall shutdown.
     // Host MUST retain stop()'s future and consume its owned handoff before destruction.
+    // Final journal flush is bounded by max_in_flight retain attempts, on this lane.
     // Destruction without a retained future is NOT a durable delivery guarantee.
     ~TaskStorageWorker();
     TaskStorageWorker(const TaskStorageWorker&) = delete;

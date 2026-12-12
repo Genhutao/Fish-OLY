@@ -1486,6 +1486,100 @@ TaskBoundaryOutcome boundary_confirmed(CommitEvidence evidence, bool replayed) {
     return outcome;
 }
 
+// Probe within each transaction: pooled connections may predate migration 0006.
+Result<bool> has_result_journal(PgConn& conn) {
+    auto row = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version = 6 "
+        "AND candidate = '0006_task_result_journal')");
+    if (!row) return unexpected(row.error());
+    return bool_at(row->get(), 0, 0);
+}
+
+// Caller holds the task lock: serialize retained evidence against dispatch grants,
+// including otherwise-idempotent intent/sent replays.
+Result<void> reject_retained_dispatch(PgConn& conn, const TaskClaimRef& claim) {
+    auto capable = has_result_journal(conn);
+    if (!capable) return unexpected(capable.error());
+    if (!*capable) return {};
+    Params params;
+    params.add_id(claim.stream.tenant);
+    params.add_id(claim.stream.stream);
+    params.add_id(claim.task);
+    params.add_i64(claim.generation.value);
+    params.add_i64(claim.attempt.value);
+    auto row = exec_params(conn,
+        "SELECT 1 FROM oly_cell.task_result_journal WHERE tenant_id = $1 AND stream_id = $2 "
+        "AND task_id = $3 AND generation = $4 AND attempt = $5 AND installed_at_ms IS NULL", params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 0) return unexpected(err("cell.result_retained"));
+    return {};
+}
+
+Result<void> fence_result_journal(PgConn& conn, PartitionId partition, OwnerEpoch epoch) {
+    Params params;
+    params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, params);
+    if (!owner) return unexpected(owner.error());
+    if (PQntuples(*owner) != 1) return unexpected(err("cell.partition_missing"));
+    auto actual = i64_at(owner->get(), 0, 1);
+    if (!actual) return unexpected(actual.error());
+    if (*actual != epoch.value || text_at(owner->get(), 0, 2) != "active") {
+        return unexpected(err("cell.stale_owner"));
+    }
+    return {};
+}
+
+// Called only after task termination inside the BUSINESS transaction. A terminal
+// receipt replay cannot attach an outstanding record to an unrelated old receipt.
+Result<void> install_journal_result(PgConn& conn, const CommitBatch& batch, TaskId task,
+                                    Generation generation, bool replay) {
+    auto capable = has_result_journal(conn);
+    if (!capable) return unexpected(capable.error());
+    if (!*capable) return {};
+    const auto& key = batch.identity.key;
+    Params params;
+    params.add_id(key.resource.tenant);
+    params.add_id(task);
+    params.add_id(key.resource.stream);
+    params.add_i64(generation.value);
+    params.add_id(key.principal);
+    params.add(key.action);
+    params.add_id(key.command);
+    params.add_content(batch.digest.hash);
+    auto row = exec_params(conn,
+        "SELECT j.installed_at_ms IS NOT NULL, "
+        "coalesce(j.installed_principal_id = $5::bytea AND j.installed_action = $6 "
+        "AND j.installed_command_id = $7::bytea AND j.installed_request_digest = $8::bytea, false) "
+        "FROM oly_cell.task_result_journal j JOIN oly_cell.tasks t "
+        "ON t.tenant_id = j.tenant_id AND t.task_id = j.task_id "
+        "AND t.stream_id = j.stream_id AND t.generation = j.generation AND t.attempt = j.attempt "
+        "WHERE j.tenant_id = $1 AND j.task_id = $2 AND j.stream_id = $3 AND j.generation = $4 "
+        "FOR UPDATE OF j", params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return {};
+    auto installed = bool_at(row->get(), 0, 0);
+    auto matches = bool_at(row->get(), 0, 1);
+    if (!installed) return unexpected(installed.error());
+    if (!matches) return unexpected(matches.error());
+    if (*installed) {
+        if (replay && *matches) return {};
+        return unexpected(err("cell.result_installation_unproven"));
+    }
+    if (replay) return unexpected(err("cell.result_installation_unproven",
+                                      "terminal receipt cannot acknowledge an outstanding result"));
+    auto update = exec_params(conn,
+        "UPDATE oly_cell.task_result_journal j SET installed_at_ms = oly_cell.wall_ms(), "
+        "installed_principal_id = $5, installed_action = $6, installed_command_id = $7, "
+        "installed_request_digest = $8 FROM oly_cell.tasks t "
+        "WHERE j.tenant_id = $1 AND j.task_id = $2 AND j.stream_id = $3 AND j.generation = $4 "
+        "AND t.tenant_id = j.tenant_id AND t.task_id = j.task_id AND t.stream_id = j.stream_id "
+        "AND t.generation = j.generation AND t.attempt = j.attempt AND t.state = 'terminal' "
+        "AND j.installed_at_ms IS NULL RETURNING 1", params);
+    if (!update) return unexpected(update.error());
+    if (PQntuples(*update) != 1) return unexpected(err("cell.result_installation_unproven"));
+    return {};
+}
+
 // Locks the task row and terminalizes it inside the caller's transaction. A generation
 // mismatch or a non-installable state rejects the whole result batch, so facts, receipt and
 // task state are never committed partially. A task_attempts row for the current attempt is
@@ -2096,6 +2190,9 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
                 conn, key.resource, termination->task, termination->generation, batch.result,
                 true);
             if (!terminated) return reject(terminated.error());
+            auto journal = install_journal_result(conn, batch, termination->task,
+                                                   termination->generation, true);
+            if (!journal) return reject(journal.error());
         }
         auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
@@ -2332,6 +2429,9 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
         auto terminated = terminate_task_for_install(
             conn, key.resource, termination->task, termination->generation, batch.result, false);
         if (!terminated) return reject(terminated.error());
+        auto journal = install_journal_result(conn, batch, termination->task,
+                                               termination->generation, false);
+        if (!journal) return reject(journal.error());
     }
 
     auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
@@ -2413,6 +2513,8 @@ TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& 
         task->attempt != intent.claim.attempt.value) {
         return reject(err("cell.stale_generation", intent.claim.task.str()));
     }
+    auto retained = reject_retained_dispatch(conn, intent.claim);
+    if (!retained) return reject(retained.error());
 
     auto attempt = read_dispatch_attempt(conn, intent.claim.stream, intent.claim.task,
                                          intent.claim.attempt);
@@ -2552,9 +2654,13 @@ TaskBoundaryOutcome PostgresCellStore::confirm_dispatch_sent(const TaskDispatchI
         task->partition != static_cast<std::int64_t>(partition.value)) {
         return reject(err("cell.task_scope_mismatch", intent.claim.task.str()));
     }
-    if (task->state != "dispatching" ||
-        task->generation != intent.claim.generation.value ||
+    if (task->generation != intent.claim.generation.value ||
         task->attempt != intent.claim.attempt.value) {
+        return reject(err("cell.task_not_dispatchable", task->state));
+    }
+    auto retained = reject_retained_dispatch(conn, intent.claim);
+    if (!retained) return reject(retained.error());
+    if (task->state != "dispatching") {
         return reject(err("cell.task_not_dispatchable", task->state));
     }
 
@@ -3067,6 +3173,199 @@ Result<TaskRecoveryPage> PostgresCellStore::scan_expired_claims(
         page.next = TaskRecoveryCursor{UnixMillis{*until}, *tenant, *task};
     }
     if (page.claims.size() < limit) page.next.reset();
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation != PgCommitObservation::confirmed) {
+        return unexpected(std::move(committed.error));
+    }
+    return page;
+}
+
+TaskBoundaryOutcome PostgresCellStore::retain_result(const TaskResultRecord& record) {
+    auto shape = validate_claim_ref_shape(record.claim);
+    if (!shape) return boundary_not_committed(shape.error());
+    if (record.codec_version == 0 || record.payload.empty() ||
+        record.payload.size() > max_task_result_payload_bytes) {
+        return boundary_not_committed(err("cell.invalid_result_record"));
+    }
+    if (sha256(record.payload) != record.payload_digest) {
+        return boundary_not_committed(err("cell.result_digest_mismatch"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return boundary_not_committed(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return boundary_not_committed(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        return boundary_not_committed(begin.error());
+    }
+    const auto reject = [&](Error error) -> TaskBoundaryOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return boundary_not_committed(std::move(error));
+    };
+    auto capable = has_result_journal(conn);
+    if (!capable) return reject(capable.error());
+    if (!*capable) return reject(err("cell.schema_upgrade_required", "result journal requires migration 0006"));
+    const auto& claim = record.claim;
+    const auto partition = partition_for(claim.stream);
+    auto fenced = fence_result_journal(conn, partition, claim.epoch);
+    if (!fenced) return reject(fenced.error());
+    auto authorized = check_dispatch_authorization(conn, claim.stream, claim.task);
+    if (!authorized) return reject(authorized.error());
+    auto task = read_dispatch_task_row(conn, claim.stream, claim.task);
+    if (!task) return reject(task.error());
+    if (task->stream != claim.stream.stream || task->partition != partition.value) {
+        return reject(err("cell.task_scope_mismatch"));
+    }
+    if (task->generation != claim.generation.value) return reject(err("cell.stale_generation"));
+    if (task->attempt != claim.attempt.value) return reject(err("cell.stale_attempt"));
+    if (task->state != "claimed" && task->state != "dispatching" && task->state != "unknown") {
+        return reject(err("cell.task_not_installable", task->state));
+    }
+    // Lease expiry never discards a late known result. A preparation rejection has
+    // no attempt row; dispatched tasks must retain their authoritative intent.
+    auto attempt = read_dispatch_attempt(conn, claim.stream, claim.task, claim.attempt);
+    if (!attempt) return reject(attempt.error());
+    if (!*attempt && task->state != "claimed") {
+        return reject(err("cell.storage_corrupt", "dispatched task has no attempt evidence"));
+    }
+    if (*attempt && ((*attempt)->generation != claim.generation.value ||
+                     (*attempt)->attempt != claim.attempt.value)) {
+        return reject(err("cell.stale_attempt"));
+    }
+    Params params;
+    params.add_id(claim.stream.tenant);
+    params.add_id(claim.task);
+    params.add_id(claim.stream.stream);
+    params.add_i32(static_cast<std::int32_t>(partition.value));
+    params.add_i64(claim.generation.value);
+    params.add_i64(claim.attempt.value);
+    params.add_i64(claim.epoch.value);
+    params.add_i64(record.codec_version);
+    params.add_bytes(record.payload);
+    params.add_content(record.payload_digest);
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.task_result_journal "
+        "(tenant_id, task_id, stream_id, partition_id, generation, attempt, retained_epoch, "
+        "codec_version, payload, payload_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) "
+        "ON CONFLICT (tenant_id, task_id, generation, attempt) DO NOTHING RETURNING 1", params);
+    if (!inserted) return reject(inserted.error());
+    const bool replayed = PQntuples(*inserted) == 0;
+    if (replayed) {
+        auto same = exec_params(conn,
+            "SELECT stream_id = $3::bytea AND partition_id = $4 AND codec_version = $8 "
+            "AND payload = $9::bytea AND payload_digest = $10::bytea "
+            "FROM oly_cell.task_result_journal WHERE tenant_id = $1 AND task_id = $2 "
+            "AND generation = $5 AND attempt = $6 AND $7::bigint > 0", params);
+        if (!same) return reject(same.error());
+        if (PQntuples(*same) != 1) return reject(err("cell.storage_corrupt"));
+        auto matches = bool_at(same->get(), 0, 0);
+        if (!matches) return reject(matches.error());
+        if (!*matches) return reject(err("cell.result_conflict"));
+    }
+    auto evidence = collect_evidence(conn, conn.instance, static_cast<std::uint64_t>(claim.epoch.value));
+    if (!evidence) return reject(evidence.error());
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation == PgCommitObservation::not_committed) {
+        return boundary_not_committed(std::move(committed.error));
+    }
+    if (committed.observation == PgCommitObservation::unknown) {
+        return boundary_unknown(std::move(committed.error));
+    }
+    return boundary_confirmed(std::move(*evidence), replayed);
+}
+
+Result<TaskResultPage> PostgresCellStore::scan_retained_results(
+    PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
+    const std::optional<TaskResultKey>& after) {
+    if (partition.value >= virtual_partition_count) return unexpected(err("cell.invalid_partition"));
+    if (current_epoch.value <= 0) return unexpected(err("cell.invalid_owner_epoch"));
+    if (limit == 0 || limit > 64) return unexpected(err("cell.invalid_result_limit"));
+    if (after && (after->stream.tenant.is_nil() || after->stream.stream.is_nil() ||
+                  after->task.is_nil() || after->generation.value <= 0 || after->attempt.value <= 0 ||
+                  partition_for(after->stream) != partition)) {
+        return unexpected(err("cell.invalid_result_cursor"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<TaskResultPage> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto capable = has_result_journal(conn);
+    if (!capable) return fail(capable.error());
+    if (!*capable) return fail(err("cell.schema_upgrade_required", "result journal requires migration 0006"));
+    auto fenced = fence_result_journal(conn, partition, current_epoch);
+    if (!fenced) return fail(fenced.error());
+    Params params;
+    params.add_i32(static_cast<std::int32_t>(partition.value));
+    params.add_id(after ? after->stream.tenant : TenantId{});
+    params.add_id(after ? after->stream.stream : StreamId{});
+    params.add_id(after ? after->task : TaskId{});
+    params.add_i64(after ? after->generation.value : 0);
+    params.add_i64(after ? after->attempt.value : 0);
+    params.add_i64(limit);
+    // Materialize only keys/lengths first, bounding total TOAST payload bytes as well
+    // as row count. Resume at the last returned key, including byte-limited pages.
+    auto rows = exec_params(conn,
+        "WITH candidates AS MATERIALIZED (SELECT tenant_id, stream_id, task_id, generation, attempt, "
+        "octet_length(payload) AS bytes FROM oly_cell.task_result_journal "
+        "WHERE partition_id = $1 AND installed_at_ms IS NULL "
+        "AND (tenant_id,stream_id,task_id,generation,attempt) > "
+        "($2::bytea,$3::bytea,$4::bytea,$5::bigint,$6::bigint) "
+        "ORDER BY tenant_id,stream_id,task_id,generation,attempt LIMIT $7), "
+        "bounded AS (SELECT *, sum(bytes) OVER (ORDER BY tenant_id,stream_id,task_id,generation,attempt) "
+        "AS total FROM candidates) "
+        "SELECT j.tenant_id,j.stream_id,j.task_id,j.generation,j.attempt,j.codec_version,j.payload,j.payload_digest "
+        "FROM bounded b JOIN oly_cell.task_result_journal j USING (tenant_id,stream_id,task_id,generation,attempt) "
+        "WHERE b.total <= 16777216 ORDER BY j.tenant_id,j.stream_id,j.task_id,j.generation,j.attempt", params);
+    if (!rows) return fail(rows.error());
+    TaskResultPage page;
+    std::size_t total_bytes = 0;
+    for (int row = 0; row < PQntuples(*rows); ++row) {
+        auto tenant = id_at<TenantId>(rows->get(), row, 0);
+        auto stream = id_at<StreamId>(rows->get(), row, 1);
+        auto task = id_at<TaskId>(rows->get(), row, 2);
+        auto generation = i64_at(rows->get(), row, 3);
+        auto attempt = i64_at(rows->get(), row, 4);
+        auto codec = i64_at(rows->get(), row, 5);
+        auto payload = bytea_at(rows->get(), row, 6);
+        auto digest = content_at(rows->get(), row, 7);
+        if (!tenant) return fail(tenant.error());
+        if (!stream) return fail(stream.error());
+        if (!task) return fail(task.error());
+        if (!generation) return fail(generation.error());
+        if (!attempt) return fail(attempt.error());
+        if (!codec) return fail(codec.error());
+        if (!payload) return fail(payload.error());
+        if (!digest) return fail(digest.error());
+        StreamKey key{*tenant, *stream};
+        total_bytes += payload->size();
+        if (partition_for(key) != partition || *generation <= 0 || *attempt <= 0 ||
+            *codec <= 0 || *codec > std::numeric_limits<std::uint32_t>::max() || payload->empty() ||
+            total_bytes > max_task_result_payload_bytes || page.records.size() >= limit ||
+            sha256(*payload) != *digest) {
+            return fail(err("cell.storage_corrupt", "invalid retained result"));
+        }
+        page.records.push_back(TaskResultRecord{
+            TaskClaimRef{*task, key, current_epoch, Generation{*generation}, Attempt{*attempt}},
+            static_cast<std::uint32_t>(*codec), std::move(*payload), *digest});
+        page.next = TaskResultKey{key, *task, Generation{*generation}, Attempt{*attempt}};
+    }
+    // Nonempty pages always carry a cursor. An extra empty page ends the sweep.
     auto committed = try_commit(conn);
     if (committed.drop_connection) lease->drop_connection();
     if (committed.observation != PgCommitObservation::confirmed) {

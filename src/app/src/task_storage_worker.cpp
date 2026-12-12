@@ -17,6 +17,8 @@ TaskStoreFactory make_task_postgres_store_factory(cell::PostgresStoreOptions opt
     return [options = std::move(options)]() -> Result<std::unique_ptr<cell::TaskStore>> {
         auto opened = cell::PostgresCellStore::open(options);
         if (!opened) return unexpected(opened.error());
+        if (!dynamic_cast<cell::TaskResultJournal*>(opened->get()))
+            return unexpected(err("cell.result_journal_required"));
         return std::unique_ptr<cell::TaskStore>(std::move(*opened));
     };
 }
@@ -31,6 +33,7 @@ struct TaskStorageWorker::Impl {
     TaskStorageWorkerOptions options;
     TaskStoreFactory factory;
     std::unique_ptr<cell_svc::TaskExecutor> executor;
+    std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator;
     mutable std::mutex mutex;
     mutable std::condition_variable changed;
     std::thread lane;
@@ -48,8 +51,10 @@ struct TaskStorageWorker::Impl {
     StopFuture future{finished.get_future().share()};
 
     Impl(TaskStorageWorkerOptions value, TaskStoreFactory make,
-         std::unique_ptr<cell_svc::TaskExecutor> execute)
-        : options(std::move(value)), factory(std::move(make)), executor(std::move(execute)) {
+         std::unique_ptr<cell_svc::TaskExecutor> execute,
+         std::unique_ptr<cell_svc::TaskResultRevalidator> validate)
+        : options(std::move(value)), factory(std::move(make)), executor(std::move(execute)),
+          revalidator(std::move(validate)) {
         view.last_error.code.reserve(128);
         view.last_error.message.reserve(256);
         report.final.last_error.code.reserve(128);
@@ -95,6 +100,12 @@ struct TaskStorageWorker::Impl {
         report.final.controls_rejected = view.controls_rejected;
         report.final.completed = view.completed;
         report.final.unknown = view.unknown;
+        report.final.journal_available = view.journal_available;
+        report.final.retained_outstanding = view.retained_outstanding;
+        report.final.journal_retained = view.journal_retained;
+        report.final.journal_retried = view.journal_retried;
+        report.final.retained_scanned = view.retained_scanned;
+        report.final.revalidated = view.revalidated;
         copy_error(report.final.last_error, view.last_error);
         finished.set_value(std::move(report));
         changed.notify_all();
@@ -109,6 +120,7 @@ struct TaskStorageWorker::Impl {
     void run() noexcept {
         // Construction, all access, and destruction of opened resources occur on this lane.
         auto local_executor = std::move(executor);
+        auto local_revalidator = std::move(revalidator);
         std::unique_ptr<cell::TaskStore> store;
         std::optional<cell_svc::TaskRunner> runner;
         bool handoff_transferred = false;
@@ -124,7 +136,16 @@ struct TaskStorageWorker::Impl {
                 view.last_error = err("app.task_store_null");
             } else {
                 store = std::move(*opened);
-                auto created = cell_svc::TaskRunner::open(options.runner, *store, *local_executor);
+                auto* journal = dynamic_cast<cell::TaskResultJournal*>(store.get());
+                options.runner.journal_required = options.runner.journal_required || options.require_result_journal;
+                // Readiness checks schema/epoch on the storage lane before any outbound work.
+                Result<cell::TaskResultPage> probe = cell::TaskResultPage{};
+                if (journal) probe = journal->scan_retained_results(
+                    options.runner.partition, options.runner.owner_epoch, 1);
+                auto created = (!probe)
+                    ? Result<cell_svc::TaskRunner>(unexpected(probe.error()))
+                    : cell_svc::TaskRunner::open(options.runner, *store, *local_executor,
+                                                 journal, local_revalidator.get());
                 if (!created) {
                     std::lock_guard lock(mutex);
                     view.state = TaskStorageState::failed;
@@ -134,6 +155,7 @@ struct TaskStorageWorker::Impl {
                     {
                         std::lock_guard lock(mutex);
                         view.state = TaskStorageState::running;
+                        view.journal_available = journal != nullptr;
                     }
                     changed.notify_all();
                     bool stop_seen = false;
@@ -184,6 +206,11 @@ struct TaskStorageWorker::Impl {
                             ++view.pumps;
                             view.completed += stats.completed + stats.rejected;
                             view.unknown += stats.unknown;
+                            view.journal_retained += stats.journal_retained;
+                            view.journal_retried += stats.journal_retried;
+                            view.retained_scanned += stats.retained_scanned;
+                            if (!runner->quiesced()) view.retained_outstanding = stats.retained_outstanding;
+                            view.revalidated += stats.revalidated;
                             if (!stats.last_error.code.empty()) copy_error(view.last_error, stats.last_error);
                         }
                         changed.notify_all();
@@ -208,6 +235,17 @@ struct TaskStorageWorker::Impl {
                 }
                 report.handoff = runner->take_handoff();
                 handoff_transferred = true;
+                if (auto* journal = dynamic_cast<cell::TaskResultJournal*>(store.get())) {
+                    report.journal_flush = cell_svc::flush_task_result_handoff(report.handoff,
+                        *journal, options.runner.owner_epoch, options.runner.max_in_flight);
+                    std::lock_guard lock(mutex);
+                    view.journal_retained += report.journal_flush.confirmed;
+                    view.journal_retried += report.journal_flush.failed;
+                    if (report.journal_flush.failed) {
+                        view.state = TaskStorageState::failed;
+                        copy_error(view.last_error, report.journal_flush.last_error);
+                    }
+                }
                 {
                     std::lock_guard lock(mutex);
                     view.pending_results = report.handoff.known_results.size();
@@ -218,6 +256,7 @@ struct TaskStorageWorker::Impl {
                 }
             }
             runner.reset();
+            local_revalidator.reset();
             local_executor.reset();
             store.reset();
             publish_report();
@@ -231,6 +270,7 @@ struct TaskStorageWorker::Impl {
                     report.handoff = runner->take_handoff();
                 }
                 runner.reset();
+                local_revalidator.reset();
                 local_executor.reset();
                 store.reset();
                 publish_report();
@@ -245,9 +285,10 @@ struct TaskStorageWorker::Impl {
 
 TaskStorageWorker::TaskStorageWorker(TaskStorageWorkerOptions options,
                                    TaskStoreFactory store_factory,
-                                   std::unique_ptr<cell_svc::TaskExecutor> executor)
+                                   std::unique_ptr<cell_svc::TaskExecutor> executor,
+                                   std::unique_ptr<cell_svc::TaskResultRevalidator> revalidator)
     : impl_(std::make_unique<Impl>(std::move(options), std::move(store_factory),
-                                 std::move(executor))) {}
+                                 std::move(executor), std::move(revalidator))) {}
 
 TaskStorageWorker::~TaskStorageWorker() {
     stop(Clock::now());

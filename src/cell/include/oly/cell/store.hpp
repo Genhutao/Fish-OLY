@@ -127,6 +127,42 @@ struct TaskRecoveryPage {
     std::optional<TaskRecoveryCursor> next; // absent at end; callers wrap on a later pump
 };
 
+// Opaque, versioned evidence of a known result. The payload preserves the ORIGINAL
+// claim/intent/completion; claim.epoch below is the CURRENT caller's write authority.
+// Decoding this evidence never authorizes replay of its original CommitGuard.
+struct TaskResultKey {
+    StreamKey stream;
+    TaskId task;
+    Generation generation;
+    Attempt attempt;
+};
+struct TaskResultRecord {
+    TaskClaimRef claim;
+    std::uint32_t codec_version{};
+    std::vector<std::byte> payload;
+    ContentId payload_digest;
+};
+inline constexpr std::size_t max_task_result_payload_bytes = 16 * 1024 * 1024;
+struct TaskResultPage {
+    std::vector<TaskResultRecord> records;
+    std::optional<TaskResultKey> next;
+};
+// Blocking storage-lane port. UNKNOWN must retain caller ownership and be reconciled
+// with the identical record; it never authorizes another external dispatch.
+class TaskResultJournal {
+public:
+    virtual ~TaskResultJournal() = default;
+    // Current ACTIVE epoch, current origin ACL, and exact live task/gen/attempt are
+    // checked transactionally. Identical repeats are idempotent; payload conflicts fail.
+    virtual TaskBoundaryOutcome retain_result(const TaskResultRecord& record) = 0;
+    // Outstanding only, full-key order, limit 1..64. Returned claim.epoch is current_epoch;
+    // the original epoch remains untouched inside payload. next absent ends this sweep.
+    virtual Result<TaskResultPage> scan_retained_results(
+        PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>& after = std::nullopt) = 0;
+    // No standalone ack: installation and its exact terminal receipt must commit together.
+};
+
 class TaskStore {
 public:
     virtual ~TaskStore() = default;

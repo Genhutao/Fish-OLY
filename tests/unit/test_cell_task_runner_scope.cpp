@@ -1,4 +1,6 @@
 #include <oly/cell_svc/task_runner.hpp>
+#include <oly/cell_svc/task_result_codec.hpp>
+#include <oly/core/hash.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -56,6 +58,7 @@ TaskClaim make_claim(const StreamKey& stream) {
     TaskClaim claim;
     claim.task.stream = stream;
     claim.task.id = scope_id<TaskId>(1);
+    claim.task.origin = scope_id<CommandId>(1);
     claim.task.state = TaskState::claimed;
     claim.task.generation = Generation{2};
     claim.task.attempt = Attempt{1};
@@ -71,6 +74,20 @@ cell_svc::TaskCompletion delivered(const TaskClaim& claim) {
     completion.task = claim.task.id;
     completion.generation = claim.generation;
     completion.result.identity.key.resource = claim.task.stream;
+    auto& batch = completion.result;
+    batch.identity.key.command = claim.task.origin;
+    batch.identity.key.principal = scope_id<PrincipalId>(1);
+    batch.identity.key.action = "task.result";
+    batch.identity.format = command_identity_version;
+    batch.identity.issuer_generation = Generation{1};
+    batch.identity.admission_until = UnixMillis{1000};
+    batch.identity.authentication = sha256(std::span<const std::byte>{});
+    batch.digest.version = request_digest_version;
+    batch.digest.hash = batch.identity.authentication;
+    batch.guard.partition = partition_for(claim.task.stream);
+    batch.guard.epoch = OwnerEpoch{1};
+    batch.guard.required_permissions = 1;
+    batch.terminal_state = CommandState::committed;
     completion.result.result = {std::byte{0x42}};
     return completion;
 }
@@ -100,6 +117,7 @@ public:
         if (throw_install) throw std::runtime_error("test install");
         installs.push_back({result.identity.key.resource, task, generation});
         installed_results.push_back(result.result);
+        installed_batches.push_back(result);
         if (install_outcomes.empty()) {
             expired.erase(std::remove_if(expired.begin(), expired.end(), [&](const auto& item) {
                 return item.stream == result.identity.key.resource && item.task == task &&
@@ -178,6 +196,7 @@ public:
     std::deque<WriteOutcome> install_outcomes;
     std::vector<Scope> installs;
     std::vector<std::vector<std::byte>> installed_results;
+    std::vector<CommitBatch> installed_batches;
     std::vector<Scope> unknowns;
     std::uint32_t recoveries{};
 };
@@ -235,6 +254,56 @@ cell_svc::TaskRunnerOptions scope_options(const StreamKey& stream) {
     options.cancel_grace_ms = 10;
     return options;
 }
+
+class ScopeJournal final : public TaskResultJournal {
+public:
+    std::deque<TaskBoundaryOutcome> outcomes;
+    std::vector<TaskResultRecord> writes;
+    TaskResultPage page;
+    TaskBoundaryOutcome retain_result(const TaskResultRecord& record) override {
+        writes.push_back(record);
+        if (outcomes.empty()) return confirmed_boundary();
+        auto out = outcomes.front(); outcomes.pop_front(); return out;
+    }
+    Result<TaskResultPage> scan_retained_results(PartitionId, OwnerEpoch epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>&) override {
+        REQUIRE(page.records.size() <= limit);
+        auto out = page;
+        for (auto& record : out.records) record.claim.epoch = epoch;
+        return out;
+    }
+};
+cell_svc::TaskKnownResult journal_known(const TaskClaim& claim) {
+    cell_svc::TaskKnownResult known;
+    known.claim = claim;
+    known.intent.claim = {claim.task.id, claim.task.stream, OwnerEpoch{1},
+                          claim.generation, claim.task.attempt};
+    known.intent.supplier = "scope-test";
+    known.intent.effect_key = "scope-effect";
+    known.completion = delivered(claim);
+    return known;
+}
+TaskResultRecord journal_record(const cell_svc::TaskKnownResult& known) {
+    auto bytes = cell_svc::encode_task_known_result(known);
+    REQUIRE(bytes);
+    return {known.intent.claim, cell_svc::task_result_codec_version, *bytes, sha256(*bytes)};
+}
+class Revalidator final : public cell_svc::TaskResultRevalidator {
+public:
+    unsigned calls{};
+    bool defer{};
+    OwnerEpoch current_epoch{2};
+    Result<std::optional<CommitBatch>> revalidate(const cell_svc::TaskKnownResult& known) override {
+        ++calls;
+        REQUIRE(known.intent.claim.epoch == OwnerEpoch{1});
+        REQUIRE(known.completion.result.guard.epoch == OwnerEpoch{1});
+        if (defer) return std::optional<CommitBatch>{};
+        auto fresh = known.completion.result;
+        fresh.guard.epoch = current_epoch; // explicit business callback
+        fresh.result = {std::byte{0x55}};
+        return std::optional<CommitBatch>{std::move(fresh)};
+    }
+};
 
 } // namespace
 
@@ -859,3 +928,241 @@ TEST_CASE("TaskRunner retains preparation rejection across lease expiry and reco
     REQUIRE(handoff.known_results[0].intent.claim.epoch == OwnerEpoch{1});
     REQUIRE(executor.started.empty());
 }
+
+TEST_CASE("TaskRunner journals delivered and rejected results before installation", "[cell_svc][task_runner][journal]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; store.due.push_back(claim);
+    ScopeExecutor executor;
+    SECTION("delivered") {}
+    SECTION("prepare rejection") { executor.reject = true; executor.rejection = delivered(claim).result; }
+    ScopeJournal journal;
+    TaskBoundaryOutcome unknown; unknown.observation = TaskBoundaryObservation::unknown;
+    unknown.error = err("test.journal_unknown");
+    TaskBoundaryOutcome failed; failed.observation = TaskBoundaryObservation::not_committed;
+    failed.error = err("test.journal_failed");
+    journal.outcomes = {unknown, failed, confirmed_boundary()};
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor, &journal);
+    REQUIRE(runner);
+    runner->pump(UnixMillis{1});
+    if (!executor.reject) {
+        executor.completions.push_back(delivered(claim));
+        runner->pump(UnixMillis{2});
+    }
+    REQUIRE(store.installs.empty());
+    REQUIRE(runner->pending_results() == 1);
+    runner->pump(UnixMillis{1001});
+    REQUIRE(store.installs.empty());
+    const auto installed = runner->pump(UnixMillis{1002});
+    REQUIRE(installed.completed + installed.rejected == 1);
+    REQUIRE(journal.writes.size() == 3);
+    REQUIRE(journal.writes[0].payload == journal.writes[1].payload);
+    REQUIRE(journal.writes[0].payload_digest == journal.writes[2].payload_digest);
+    REQUIRE(executor.started.size() == (executor.reject ? 0u : 1u));
+    REQUIRE(store.unknowns.empty());
+}
+
+TEST_CASE("TaskRunner revalidates original retained evidence under current authority", "[cell_svc][task_runner][journal]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; ScopeExecutor executor; ScopeJournal journal; Revalidator validator;
+    journal.page.records.push_back(journal_record(journal_known(claim)));
+    auto opts = scope_options(stream); opts.owner_epoch = OwnerEpoch{2};
+    bool callback = true;
+    SECTION("explicit business revalidation installs old task generation") {}
+    SECTION("no callback keeps outstanding") { callback = false; }
+    SECTION("callback defers") { validator.defer = true; }
+    auto runner = cell_svc::TaskRunner::open(opts, store, executor, &journal, callback ? &validator : nullptr);
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(stats.retained_scanned == 1);
+    REQUIRE(validator.calls == (callback ? 1u : 0u));
+    if (callback && !validator.defer) {
+        REQUIRE(stats.revalidated == 1);
+        REQUIRE(store.installs.front() == scope_of(claim));
+        REQUIRE(store.installed_results.front() == std::vector<std::byte>{std::byte{0x55}});
+    } else { REQUIRE(store.installs.empty()); REQUIRE(stats.retained_outstanding == 1); }
+    REQUIRE(executor.started.empty());
+}
+
+TEST_CASE("TaskRunner protects retained active slots and owned flush payload", "[cell_svc][task_runner][journal]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; store.due.push_back(claim);
+    ScopeExecutor executor; ScopeJournal journal;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor, &journal);
+    REQUIRE(runner); runner->pump(UnixMillis{1});
+    store.recovery_error = err("cell.result_retained");
+    runner->pump(UnixMillis{1001});
+    REQUIRE(runner->in_flight() == 1);
+    REQUIRE(executor.cancelled.empty());
+    executor.completions.push_back(delivered(claim));
+    auto handoff = runner->take_handoff();
+    REQUIRE(journal.writes.empty());
+    TaskBoundaryOutcome unknown; unknown.observation = TaskBoundaryObservation::unknown;
+    journal.outcomes.push_back(unknown);
+    auto flush = cell_svc::flush_task_result_handoff(handoff, journal, OwnerEpoch{1}, 1);
+    REQUIRE(flush.failed == 1); REQUIRE(handoff.known_results.size() == 1);
+    REQUIRE_FALSE(handoff.known_results[0].journal_confirmed);
+    flush = cell_svc::flush_task_result_handoff(handoff, journal, OwnerEpoch{2}, 1);
+    REQUIRE(flush.confirmed == 1);
+    REQUIRE(journal.writes[0].payload == journal.writes[1].payload);
+    REQUIRE(journal.writes[1].claim.epoch == OwnerEpoch{2});
+}
+
+TEST_CASE("TaskRunner retains journal confirmation across unchanged guard conflicts", "[cell_svc][task_runner][journal]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; store.due.push_back(claim);
+    store.install_outcomes = {NotCommitted{err("cell.version_conflict")},
+                              NotCommitted{err("cell.result_installation_unproven")}};
+    ScopeExecutor executor; ScopeJournal journal;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor, &journal);
+    REQUIRE(runner); runner->pump(UnixMillis{1});
+    executor.completions.push_back(delivered(claim));
+    REQUIRE(runner->pump(UnixMillis{2}).install_retried == 1);
+    REQUIRE(runner->pump(UnixMillis{1001}).install_retried == 1);
+    REQUIRE(runner->pending_results() == 1); REQUIRE(journal.writes.size() == 1);
+    auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results[0].journal_confirmed);
+    REQUIRE(handoff.known_results[0].completion.result.guard.epoch == OwnerEpoch{1});
+    auto flush = cell_svc::flush_task_result_handoff(handoff, journal, OwnerEpoch{1}, 1);
+    REQUIRE(flush.attempted == 0); REQUIRE(executor.started.size() == 1);
+}
+
+TEST_CASE("TaskRunner revalidates a local journal confirmed version conflict", "[cell_svc][task_runner][journal]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; store.due.push_back(claim);
+    ScopeExecutor executor; ScopeJournal journal; Revalidator validator;
+    validator.current_epoch = OwnerEpoch{1};
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor, &journal, &validator);
+    REQUIRE(runner); runner->pump(UnixMillis{1});
+    store.install_outcomes.push_back(NotCommitted{err("cell.version_conflict")});
+    executor.completions.push_back(delivered(claim));
+    runner->pump(UnixMillis{2});
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE(journal.writes.size() == 1);
+    const auto original_payload = journal.writes.front().payload;
+    journal.page.records = {journal.writes.front()};
+    store.install_outcomes.push_back(NotCommitted{err("cell.version_conflict")});
+    const auto stats = runner->pump(UnixMillis{3});
+    REQUIRE(validator.calls == 1); REQUIRE(stats.revalidated == 1);
+    REQUIRE(runner->locally_drained()); REQUIRE(executor.started.size() == 1);
+    REQUIRE(store.installed_results.back() == std::vector<std::byte>{std::byte{0x55}});
+    REQUIRE(journal.writes.size() == 1); REQUIRE(journal.writes.front().payload == original_payload);
+}
+
+TEST_CASE("TaskRunner confirms a fresh unknown install after its journal record disappears", "[cell_svc][task_runner][journal]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; store.due.push_back(claim);
+    ScopeExecutor executor; ScopeJournal journal; Revalidator validator;
+    auto opts = scope_options(stream); opts.owner_epoch = OwnerEpoch{2};
+    auto runner = cell_svc::TaskRunner::open(opts, store, executor, &journal, &validator);
+    REQUIRE(runner); runner->pump(UnixMillis{1});
+    journal.page.records = {journal_record(journal_known(claim))};
+    store.install_outcomes.push_back(UnknownCommit{{}, err("test.fresh_commit_unknown")});
+    const auto unknown = runner->pump(UnixMillis{2});
+    REQUIRE(unknown.install_retried == 1);
+    REQUIRE(unknown.last_error.code == "test.fresh_commit_unknown");
+    REQUIRE(runner->pending_results() == 1); REQUIRE(validator.calls == 1);
+    journal.page.records.clear(); // transaction committed and removed it from outstanding scan
+    SECTION("next pump retries the exact fresh command and clears slot") {
+        const auto stats = runner->pump(UnixMillis{1001});
+        REQUIRE(stats.revalidated == 1); REQUIRE(runner->locally_drained());
+        REQUIRE(store.installed_batches.size() == 2);
+        auto first = journal_known(claim); first.completion.result = store.installed_batches[0];
+        auto retry = journal_known(claim); retry.completion.result = store.installed_batches[1];
+        // Encode with the fresh epoch solely to compare every batch field including identity.
+        first.intent.claim.epoch = retry.intent.claim.epoch = OwnerEpoch{2};
+        auto a = cell_svc::encode_task_known_result(first);
+        auto b = cell_svc::encode_task_known_result(retry);
+        REQUIRE(a); REQUIRE(b); REQUIRE(*a == *b);
+    }
+    SECTION("handoff preserves fresh confirmation separately from original evidence") {
+        auto handoff = runner->take_handoff();
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE(known.pending_install_confirmation.has_value());
+        REQUIRE(known.pending_install_confirmation->guard.epoch == OwnerEpoch{2});
+        REQUIRE(known.pending_install_confirmation->result == std::vector<std::byte>{std::byte{0x55}});
+        REQUIRE(known.completion.result.guard.epoch == OwnerEpoch{1});
+        REQUIRE(known.completion.result.result == std::vector<std::byte>{std::byte{0x42}});
+        REQUIRE(known.journal_record->payload == journal_record(journal_known(claim)).payload);
+    }
+    REQUIRE(validator.calls == 1); REQUIRE(executor.started.size() == 1);
+    REQUIRE(store.unknowns.empty()); REQUIRE(journal.writes.empty());
+}
+
+TEST_CASE("TaskRunner retains a recovered fresh install without a local active slot",
+          "[cell_svc][task_runner][journal][recovery]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; // no due claims: the evidence is discovered only through the journal
+    ScopeExecutor executor; ScopeJournal journal; Revalidator validator;
+    auto opts = scope_options(stream); opts.owner_epoch = OwnerEpoch{2};
+    journal.page.records.push_back(journal_record(journal_known(claim)));
+    auto runner = cell_svc::TaskRunner::open(opts, store, executor, &journal, &validator);
+    REQUIRE(runner);
+    store.install_outcomes.push_back(UnknownCommit{{}, err("test.recovered_unknown")});
+    const auto first = runner->pump(UnixMillis{1});
+    REQUIRE(first.retained_scanned == 1);
+    REQUIRE(first.install_retried == 1);
+    REQUIRE(first.last_error.code == "test.recovered_unknown");
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE(validator.calls == 1);
+    // The transaction may have committed and removed itself from the outstanding scan.
+    journal.page.records.clear();
+    SECTION("later pump confirms the exact recovered fresh command") {
+        const auto stats = runner->pump(UnixMillis{2});
+        REQUIRE(stats.revalidated == 1);
+        REQUIRE(runner->locally_drained());
+        REQUIRE(store.installed_batches.size() == 2);
+        auto first_batch = journal_known(claim); first_batch.completion.result = store.installed_batches[0];
+        auto retry = journal_known(claim); retry.completion.result = store.installed_batches[1];
+        first_batch.intent.claim.epoch = retry.intent.claim.epoch = OwnerEpoch{2};
+        auto a = cell_svc::encode_task_known_result(first_batch);
+        auto b = cell_svc::encode_task_known_result(retry);
+        REQUIRE(a); REQUIRE(b); REQUIRE(*a == *b);
+    }
+    SECTION("handoff preserves the uncertain recovered command and original evidence") {
+        auto handoff = runner->take_handoff();
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE(known.requires_revalidation);
+        REQUIRE(known.journal_confirmed);
+        REQUIRE(known.pending_install_confirmation.has_value());
+        REQUIRE(known.pending_install_confirmation->guard.epoch == OwnerEpoch{2});
+        REQUIRE(known.pending_install_confirmation->result == std::vector<std::byte>{std::byte{0x55}});
+        REQUIRE(known.completion.result.guard.epoch == OwnerEpoch{1});
+        REQUIRE(known.completion.result.result == delivered(claim).result.result);
+        REQUIRE(known.journal_record->payload == journal_record(journal_known(claim)).payload);
+    }
+    REQUIRE(validator.calls == 1);
+    REQUIRE(executor.started.empty()); // recovery never re-enters an external supplier
+}
+
+TEST_CASE("TaskRunner keeps a recovered fresh candidate when installation throws",
+          "[cell_svc][task_runner][journal][recovery][exception]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store; /* no local claim */ ScopeExecutor executor; ScopeJournal journal;
+    Revalidator validator;
+    auto opts = scope_options(stream); opts.owner_epoch = OwnerEpoch{2};
+    journal.page.records.push_back(journal_record(journal_known(claim)));
+    auto runner = cell_svc::TaskRunner::open(opts, store, executor, &journal, &validator);
+    REQUIRE(runner);
+    store.throw_install = true;
+    REQUIRE_THROWS_AS(runner->pump(UnixMillis{1}), std::runtime_error);
+    REQUIRE(runner->pending_results() == 1);
+    auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.size() == 1);
+    const auto& known = handoff.known_results.front();
+    REQUIRE(known.requires_revalidation);
+    REQUIRE(known.journal_confirmed);
+    REQUIRE(known.pending_install_confirmation.has_value());
+    REQUIRE(known.pending_install_confirmation->guard.epoch == OwnerEpoch{2});
+    REQUIRE(executor.started.empty());
+}
+

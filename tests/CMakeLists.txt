@@ -197,7 +197,7 @@ endif()
 # PostgreSQL CellStore 集成测试：模块存在才编译；无 OLY_PG_DSN 时用例显式 SKIP。
 if(TARGET Oly::cell_pg)
     target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp unit/test_cell_pg_deadline.cpp
-        unit/test_cell_pg_pool.cpp unit/test_cell_provision.cpp)
+        unit/test_cell_pg_pool.cpp unit/test_cell_provision.cpp unit/test_cell_task_result_journal.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
     if(WIN32 AND PostgreSQL_ROOT)
         set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
@@ -207,7 +207,8 @@ endif()
 
 if(TARGET Oly::cell_svc)
     target_sources(oly_tests PRIVATE unit/test_cell_service.cpp unit/test_cell_task_runner.cpp
-        unit/test_cell_task_runner_scope.cpp unit/test_cell_dispatch_acl.cpp)
+        unit/test_cell_task_runner_scope.cpp unit/test_cell_dispatch_acl.cpp unit/test_task_result_codec.cpp
+        unit/test_task_result_recovery_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
 

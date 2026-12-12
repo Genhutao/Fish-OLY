@@ -1,4 +1,5 @@
 #include <oly/app/task_storage_worker.hpp>
+#include <oly/core/hash.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -24,6 +25,11 @@ struct Harness {
     bool release{};
     bool emit_claim{true};
     bool conflict{};
+    bool journal_mode{};
+    bool journal_fail{};
+    bool journal_probe_fail{};
+    unsigned retains{};
+    unsigned journal_scans{};
     bool throw_install{};
     bool unknown_completion{};
     bool throw_poll_after_output{};
@@ -66,7 +72,7 @@ TaskBoundaryOutcome confirmed() {
     out.observation = TaskBoundaryObservation::confirmed;
     return out;
 }
-class FakeStore final : public TaskStore {
+class FakeStore : public TaskStore {
 public:
     explicit FakeStore(std::shared_ptr<Harness> value) : h(std::move(value)) {}
     ~FakeStore() override {
@@ -151,6 +157,21 @@ public:
         out.stream = claim.task.stream;
         out.generation = claim.generation;
         out.result.result = {std::byte{0x42}};
+        if (h->journal_mode) {
+            auto& b = out.result;
+            b.identity.key = {claim.task.stream, PrincipalId::from_bytes(claim.task.id.bytes()),
+                              "task.result", claim.task.origin};
+            b.identity.format = command_identity_version;
+            b.identity.issuer_generation = Generation{1};
+            b.identity.admission_until = UnixMillis{1000};
+            b.identity.authentication = sha256(std::span<const std::byte>{});
+            b.digest.version = request_digest_version;
+            b.digest.hash = b.identity.authentication;
+            b.guard.partition = partition_for(claim.task.stream);
+            b.guard.epoch = OwnerEpoch{1};
+            b.guard.required_permissions = 1;
+            b.terminal_state = CommandState::committed;
+        }
         if (h->stale_backlog) {
             auto stale = out;
             stale.generation = Generation{1};
@@ -180,17 +201,39 @@ private:
     std::shared_ptr<Harness> h;
     std::deque<cell_svc::TaskCompletion> completions;
 };
+class JournalStore final : public FakeStore, public TaskResultJournal {
+public:
+    explicit JournalStore(std::shared_ptr<Harness> value) : FakeStore(value), h(std::move(value)) {}
+    TaskBoundaryOutcome retain_result(const TaskResultRecord&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane(); ++h->retains; h->changed.notify_all();
+        if (!h->journal_fail) return confirmed();
+        TaskBoundaryOutcome out; out.observation = TaskBoundaryObservation::unknown;
+        out.error = err("test.journal_unknown"); return out;
+    }
+    Result<TaskResultPage> scan_retained_results(PartitionId, OwnerEpoch, std::uint32_t,
+        const std::optional<TaskResultKey>&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane(); ++h->journal_scans;
+        if (h->journal_probe_fail) return unexpected(err("test.journal_schema_missing"));
+        return TaskResultPage{};
+    }
+private:
+    std::shared_ptr<Harness> h;
+};
 TaskStoreFactory factory(const std::shared_ptr<Harness>& h) {
     return [h]() -> Result<std::unique_ptr<TaskStore>> {
         {
             std::lock_guard lock(h->mutex);
             h->lane = std::this_thread::get_id();
         }
+        if (h->journal_mode) return std::unique_ptr<TaskStore>(std::make_unique<JournalStore>(h));
         return std::unique_ptr<TaskStore>(std::make_unique<FakeStore>(h));
     };
 }
 TaskStorageWorkerOptions options(const Harness& h) {
     TaskStorageWorkerOptions out;
+    out.require_result_journal = false;
     out.runner.partition = partition_for(h.claim.task.stream);
     out.runner.owner_epoch = OwnerEpoch{1};
     out.control_capacity = 1;
@@ -375,4 +418,40 @@ TEST_CASE("TaskStorageWorker deadline drains a bounded stale backlog before lane
     REQUIRE(h->executor_destroyed);
     REQUIRE(h->store_destroyed);
     REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker fails closed when required journal is missing or unavailable", "[app][task_storage_worker][journal]") {
+    auto h = std::make_shared<Harness>();
+    SECTION("missing port") {}
+    SECTION("schema probe fails") { h->journal_mode = true; h->journal_probe_fail = true; }
+    auto opts = options(*h); opts.require_result_journal = true;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+    const auto report = worker.stop(TaskStorageWorker::Clock::now()); worker.join();
+    REQUIRE(report.get().final.state == TaskStorageState::failed);
+    REQUIRE(report.get().final.last_error.code == (h->journal_mode
+        ? "test.journal_schema_missing" : "cell.result_journal_required"));
+    REQUIRE(h->starts == 0); REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker final journal flush preserves failed owned results", "[app][task_storage_worker][journal]") {
+    auto h = std::make_shared<Harness>();
+    h->journal_mode = true; h->journal_fail = true;
+    Ulid::Bytes bytes{}; bytes.back() = std::byte{1};
+    h->claim.task.id = TaskId::from_bytes(bytes);
+    h->claim.task.origin = CommandId::from_bytes(bytes);
+    h->claim.task.stream = {TenantId::from_bytes(bytes), StreamId::from_bytes(bytes)};
+    auto opts = options(*h); opts.require_result_journal = true;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start()); REQUIRE(h->wait([&] { return h->retains > 0; }));
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready); worker.join();
+    const auto& report = stopped.get();
+    REQUIRE(report.journal_flush.attempted == 1); REQUIRE(report.journal_flush.failed == 1);
+    REQUIRE(report.handoff.known_results.size() == 1);
+    REQUIRE(report.handoff.known_results[0].journal_record.has_value());
+    REQUIRE_FALSE(report.handoff.known_results[0].journal_confirmed);
+    REQUIRE(report.final.journal_available); REQUIRE(h->installs == 0);
+    REQUIRE(h->starts == 1); REQUIRE_FALSE(h->lane_violation);
 }
