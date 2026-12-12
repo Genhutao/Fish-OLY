@@ -89,6 +89,32 @@ struct TaskClaim {
     UnixMillis claim_until;
     CommitEvidence evidence;
 };
+
+// Stable scope of one durable claim. Epoch is carried so every dispatch/recovery write
+// revalidates the partition owner instead of trusting a process cache.
+struct TaskClaimRef {
+    TaskId task;
+    StreamKey stream;
+    OwnerEpoch epoch;
+    Generation generation;
+    Attempt attempt;
+};
+// Supplier/effect identity is persisted before any outbound call. The same intent may be
+// replayed after an unknown COMMIT; a different intent for the same attempt is a conflict.
+struct TaskDispatchIntent {
+    TaskClaimRef claim;
+    std::string supplier;
+    std::string effect_key;
+    bool supplier_supports_idempotency{};
+};
+enum class TaskBoundaryObservation { confirmed, not_committed, unknown };
+struct TaskBoundaryOutcome {
+    TaskBoundaryObservation observation{TaskBoundaryObservation::unknown};
+    CommitEvidence evidence;
+    bool replayed{};
+    Error error;
+};
+
 class TaskStore {
 public:
     virtual ~TaskStore() = default;
@@ -97,8 +123,27 @@ public:
                                                     std::uint32_t limit) = 0;
     virtual WriteOutcome install_result(const CommitBatch& result, TaskId task,
                                         Generation generation) = 0;
+
+    // Persists the dispatch-intent boundary (task_attempts + tasks.dispatching) in one
+    // transaction before any outbound request. It revalidates owner/epoch, generation,
+    // attempt and the CURRENT DB lease. Repeating the identical intent is idempotent;
+    // another supplier/effect key for the same attempt is cell.dispatch_intent_conflict.
+    virtual TaskBoundaryOutcome begin_dispatch(const TaskDispatchIntent& intent) = 0;
+    // Records that the runner is about to hand this intent to the external executor. It
+    // must be called before starting the outbound request. Repeats are idempotent.
+    virtual TaskBoundaryOutcome confirm_dispatch_sent(const TaskDispatchIntent& intent) = 0;
+    // Safe retry is allowed ONLY after positive proof that no outbound request was made
+    // (no boundary yet, or a persisted boundary still marked intent-only). The attempt
+    // audit row is preserved; generation advances so old results are fenced.
+    virtual TaskBoundaryOutcome retry_undispatched(const TaskClaimRef& claim) = 0;
+    // Marks an already-sent/unknown dispatch as unknown using the database clock, without
+    // forcing a fake future time. The charge reservation and attempt evidence are retained.
+    virtual TaskBoundaryOutcome mark_dispatch_unknown(const TaskDispatchIntent& intent) = 0;
+
     // Reclaim increments generation. A possibly dispatched attempt becomes unknown;
     // expiry alone NEVER proves safe redispatch or releases the charge reservation.
+    // For a persisted intent-only boundary the row returns to ready while keeping its
+    // task_attempts audit row.
     virtual Result<void> recover_claim(TaskId task, const StreamKey& stream,
                                        Generation expected, UnixMillis now) = 0;
 };

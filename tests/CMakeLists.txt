@@ -203,7 +203,8 @@ if(TARGET Oly::cell_pg)
 endif()
 
 if(TARGET Oly::cell_svc)
-    target_sources(oly_tests PRIVATE unit/test_cell_service.cpp)
+    target_sources(oly_tests PRIVATE unit/test_cell_service.cpp unit/test_cell_task_runner.cpp
+        unit/test_cell_task_runner_scope.cpp unit/test_cell_dispatch_acl.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
 

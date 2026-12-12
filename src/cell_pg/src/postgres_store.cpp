@@ -436,6 +436,7 @@ Result<void> check_permissions(std::uint64_t actual, std::uint64_t required) {
 struct PgConn {
     PGconn* raw{};
     std::string instance;
+    bool dispatch_authorization{};
 
     ~PgConn() {
         if (raw) PQfinish(raw);
@@ -502,6 +503,15 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
             return unexpected(std::move(failure));
         }
     }
+    auto capability = simple_query(raw,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version = 3 "
+        "AND candidate = '0003_dispatch_authorization') AND EXISTS ("
+        "SELECT 1 FROM pg_attribute WHERE attrelid = 'oly_cell.receipts'::regclass "
+        "AND attname = 'required_permissions' AND NOT attisdropped)");
+    if (!capability) return unexpected(capability.error());
+    auto dispatch_authorization = bool_at(capability->get(), 0, 0);
+    if (!dispatch_authorization) return unexpected(dispatch_authorization.error());
+    connection->dispatch_authorization = *dispatch_authorization;
     return connection;
 }
 
@@ -829,6 +839,16 @@ constexpr const char* kReceiptInsertSql =
     "'accepted', oly_cell.wall_ms(), $14, NULL, NULL, '', ''::bytea, false) "
     "RETURNING accepted_at_ms";
 
+std::string authorized_receipt_insert_sql() {
+    std::string sql = kReceiptInsertSql;
+    const auto columns = sql.find("reconciliation_pending)");
+    sql.replace(columns, std::string_view("reconciliation_pending)").size(),
+                "reconciliation_pending, required_permissions)");
+    const auto values = sql.find("false) RETURNING");
+    sql.replace(values, std::string_view("false)").size(), "false, $15)");
+    return sql;
+}
+
 constexpr const char* kInboxInsertSql =
     "INSERT INTO oly_cell.inbox ("
     "tenant_id, principal_id, stream_id, action, command_id, state, ready_at_ms, "
@@ -937,6 +957,46 @@ constexpr const char* kTaskDispatchingToUnknownSql =
     "UPDATE oly_cell.tasks SET state = 'unknown' "
     "WHERE tenant_id = $1 AND task_id = $2 AND state = 'dispatching' AND generation = $3 "
     "RETURNING generation";
+// Dispatch boundary protocol (0002_task_runner_dispatch_guard). Authorization first
+// locks partition -> head and reads the immutable origin receipt and current ACL.
+// The task lock then serializes generation/lease checks and attempt changes.
+constexpr const char* kTaskDispatchLockSql =
+    "SELECT stream_id, partition_id, state::text, generation, attempt, claim_until_ms, "
+    "execution_deadline_ms, oly_cell.wall_ms() FROM oly_cell.tasks "
+    "WHERE tenant_id = $1 AND task_id = $2 FOR UPDATE";
+constexpr const char* kAttemptDispatchReadSql =
+    "SELECT state::text, generation, attempt, supplier, effect_key, "
+    "supplier_supports_idempotency, external_request_state "
+    "FROM oly_cell.task_attempts WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3 "
+    "FOR UPDATE";
+constexpr const char* kAttemptDispatchInsertSql =
+    "INSERT INTO oly_cell.task_attempts ("
+    "tenant_id, task_id, attempt, generation, state, supplier, effect_key, "
+    "supplier_supports_idempotency, dispatch_intent_at_ms, external_request_state) "
+    "VALUES ($1, $2, $3, $4, 'dispatching', $5, $6, $7, oly_cell.wall_ms(), 'intent')";
+constexpr const char* kTaskBeginDispatchSql =
+    "UPDATE oly_cell.tasks SET state = 'dispatching' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND state = 'claimed' "
+    "AND generation = $3 AND attempt = $4 RETURNING generation";
+constexpr const char* kAttemptMarkSentSql =
+    "UPDATE oly_cell.task_attempts SET external_request_state = 'sent' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3 "
+    "AND external_request_state = 'intent' RETURNING 1";
+constexpr const char* kAttemptMarkUnknownSql =
+    "UPDATE oly_cell.task_attempts SET external_request_state = 'unknown' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3 "
+    "AND external_request_state IN ('sent', 'unknown') RETURNING 1";
+constexpr const char* kAttemptForceUnknownSql =
+    "UPDATE oly_cell.task_attempts SET external_request_state = 'unknown' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3 RETURNING 1";
+constexpr const char* kTaskRetryReadyFromDispatchingSql =
+    "UPDATE oly_cell.tasks SET state = 'ready', generation = $3, claim_until_ms = NULL "
+    "WHERE tenant_id = $1 AND task_id = $2 AND state = 'dispatching' "
+    "AND generation = $4 AND attempt = $5 RETURNING generation";
+constexpr const char* kTaskRetryReadyFromClaimedSql =
+    "UPDATE oly_cell.tasks SET state = 'ready', generation = $3, claim_until_ms = NULL "
+    "WHERE tenant_id = $1 AND task_id = $2 AND state = 'claimed' "
+    "AND generation = $4 AND attempt = $5 RETURNING generation";
 constexpr const char* kTaskInstallResultSql =
     "UPDATE oly_cell.tasks SET state = 'result', result = $4 "
     "WHERE tenant_id = $1 AND task_id = $2 AND generation = $3 "
@@ -1048,6 +1108,224 @@ Result<void> check_issuer_window(PGconn* conn, const CommandIdentity& identity) 
         return unexpected(err("cell.identity_expired"));
     }
     return {};
+}
+
+// Authorization precedes the task/attempt locks. The caller already holds partition
+// SHARE; the head lock serializes every ACL writer through guard_acl.
+Result<void> check_dispatch_authorization(PGconn* conn, const StreamKey& stream, TaskId task) {
+    Params head_params;
+    head_params.add_id(stream.tenant);
+    head_params.add_id(stream.stream);
+    auto head = exec_params(conn, kStreamLockSql, head_params);
+    if (!head) return unexpected(head.error());
+    if (PQntuples(*head) != 1) return unexpected(err("cell.stream_missing"));
+    auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+    if (!lifecycle) return unexpected(err("cell.storage_corrupt", "unknown lifecycle"));
+    if (*lifecycle != Lifecycle::active) return unexpected(err("cell.lifecycle_denied"));
+
+    // Origin keys and the admitted mask are immutable. Read without locking tasks so
+    // ACL validation remains before the task lock, including on idempotent replays.
+    Params origin_params;
+    origin_params.add_id(stream.tenant);
+    origin_params.add_id(task);
+    origin_params.add_id(stream.stream);
+    auto origin = exec_params(conn,
+        "SELECT t.origin_principal_id, r.required_permissions FROM oly_cell.tasks t "
+        "JOIN oly_cell.receipts r ON r.tenant_id = t.tenant_id "
+        "AND r.principal_id = t.origin_principal_id AND r.stream_id = t.stream_id "
+        "AND r.action = t.origin_action AND r.command_id = t.origin_command_id "
+        "WHERE t.tenant_id = $1 AND t.task_id = $2 AND t.stream_id = $3", origin_params);
+    if (!origin) return unexpected(origin.error());
+    if (PQntuples(*origin) != 1) return unexpected(err("cell.task_scope_mismatch", task.str()));
+    auto principal = id_at<PrincipalId>(origin->get(), 0, 0);
+    auto required = optional_i64_at(origin->get(), 0, 1);
+    if (!principal) return unexpected(principal.error());
+    if (!required) return unexpected(required.error());
+    if (!*required || **required <= 0) {
+        return unexpected(err("cell.permission_denied", "origin admission permissions unavailable"));
+    }
+    Params acl_params;
+    acl_params.add_id(stream.tenant);
+    acl_params.add_id(stream.stream);
+    acl_params.add_id(*principal);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return unexpected(acl.error());
+    if (PQntuples(*acl) != 1) return unexpected(err("cell.permission_denied"));
+    auto actual = i64_at(acl->get(), 0, 0);
+    if (!actual) return unexpected(actual.error());
+    if (*actual < 0) return unexpected(err("cell.storage_corrupt", "negative permissions"));
+    return check_permissions(static_cast<std::uint64_t>(*actual),
+                             static_cast<std::uint64_t>(**required));
+}
+
+Result<void> check_admission_permissions(PGconn* conn, const CommandKey& key,
+                                          std::uint64_t required) {
+    Params params;
+    params.add_id(key.resource.tenant);
+    params.add_id(key.principal);
+    params.add_id(key.resource.stream);
+    params.add(key.action);
+    params.add_id(key.command);
+    auto row = exec_params(conn,
+        "SELECT required_permissions FROM oly_cell.receipts WHERE tenant_id = $1 "
+        "AND principal_id = $2 AND stream_id = $3 AND action = $4 AND command_id = $5", params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) return unexpected(err("cell.receipt_missing"));
+    auto stored = optional_i64_at(row->get(), 0, 0);
+    if (!stored) return unexpected(stored.error());
+    // Migration cannot reconstruct historical masks. Identity/digest validation has
+    // already authenticated this replay; preserve its NULL without backfilling it.
+    if (*stored && **stored != static_cast<std::int64_t>(required)) {
+        return unexpected(err("cell.identity_conflict", "admission permissions differ"));
+    }
+    return {};
+}
+
+struct DispatchAttemptRow {
+    std::string state;
+    std::int64_t generation{};
+    std::int64_t attempt{};
+    std::string supplier;
+    std::string effect_key;
+    bool supplier_supports_idempotency{};
+    std::string external_request_state;
+};
+
+struct DispatchTaskRow {
+    StreamId stream;
+    std::int64_t partition{};
+    std::string state;
+    std::int64_t generation{};
+    std::int64_t attempt{};
+    std::optional<std::int64_t> claim_until;
+    std::optional<std::int64_t> execution_deadline;
+    std::int64_t db_now{};
+};
+
+Result<DispatchTaskRow> read_dispatch_task_row(PGconn* conn, const StreamKey& stream,
+                                               TaskId task) {
+    Params params;
+    params.add_id(stream.tenant);
+    params.add_id(task);
+    auto row = exec_params(conn, kTaskDispatchLockSql, params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.task_missing", task.str()));
+    }
+    auto stream_id = id_at<StreamId>(row->get(), 0, 0);
+    auto partition = i64_at(row->get(), 0, 1);
+    auto generation = i64_at(row->get(), 0, 3);
+    auto attempt = i64_at(row->get(), 0, 4);
+    auto claim_until = optional_i64_at(row->get(), 0, 5);
+    auto deadline = optional_i64_at(row->get(), 0, 6);
+    auto db_now = i64_at(row->get(), 0, 7);
+    if (!stream_id) return unexpected(stream_id.error());
+    if (!partition) return unexpected(partition.error());
+    if (!generation) return unexpected(generation.error());
+    if (!attempt) return unexpected(attempt.error());
+    if (!claim_until) return unexpected(claim_until.error());
+    if (!deadline) return unexpected(deadline.error());
+    if (!db_now) return unexpected(db_now.error());
+    DispatchTaskRow result;
+    result.stream = *stream_id;
+    result.partition = *partition;
+    result.state = text_at(row->get(), 0, 2);
+    result.generation = *generation;
+    result.attempt = *attempt;
+    result.claim_until = *claim_until;
+    result.execution_deadline = *deadline;
+    result.db_now = *db_now;
+    return result;
+}
+
+Result<void> validate_claim_ref_shape(const TaskClaimRef& claim) {
+    if (claim.task.is_nil() || claim.stream.tenant.is_nil() || claim.stream.stream.is_nil() ||
+        claim.epoch.value <= 0 || claim.generation.value <= 0 || claim.attempt.value <= 0) {
+        return unexpected(err("cell.invalid_task", "invalid task claim scope"));
+    }
+    if (partition_for(claim.stream).value >= virtual_partition_count) {
+        return unexpected(err("cell.invalid_partition", "partition out of range"));
+    }
+    return {};
+}
+
+Result<void> validate_dispatch_intent_shape(const TaskDispatchIntent& intent) {
+    auto claim = validate_claim_ref_shape(intent.claim);
+    if (!claim) return claim;
+    if (intent.supplier.empty() || intent.supplier.size() > 128 ||
+        intent.effect_key.empty() || intent.effect_key.size() > 256) {
+        return unexpected(err("cell.invalid_dispatch_intent"));
+    }
+    for (const char c : intent.supplier) {
+        if (c == '\0' || c == '\n' || c == '\r') {
+            return unexpected(err("cell.invalid_dispatch_intent"));
+        }
+    }
+    for (const char c : intent.effect_key) {
+        if (c == '\0' || c == '\n' || c == '\r') {
+            return unexpected(err("cell.invalid_dispatch_intent"));
+        }
+    }
+    return {};
+}
+
+Result<std::optional<DispatchAttemptRow>> read_dispatch_attempt(PGconn* conn,
+                                                                const StreamKey& stream,
+                                                                TaskId task, Attempt attempt) {
+    Params params;
+    params.add_id(stream.tenant);
+    params.add_id(task);
+    params.add_i64(attempt.value);
+    auto row = exec_params(conn, kAttemptDispatchReadSql, params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return std::optional<DispatchAttemptRow>{};
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate task attempt row"));
+    }
+    auto generation = i64_at(row->get(), 0, 1);
+    auto attempt_value = i64_at(row->get(), 0, 2);
+    auto supports = bool_at(row->get(), 0, 5);
+    if (!generation) return unexpected(generation.error());
+    if (!attempt_value) return unexpected(attempt_value.error());
+    if (!supports) return unexpected(supports.error());
+    DispatchAttemptRow result;
+    result.state = text_at(row->get(), 0, 0);
+    result.generation = *generation;
+    result.attempt = *attempt_value;
+    result.supplier = text_at(row->get(), 0, 3);
+    result.effect_key = text_at(row->get(), 0, 4);
+    result.supplier_supports_idempotency = *supports;
+    result.external_request_state = text_at(row->get(), 0, 6);
+    return std::optional<DispatchAttemptRow>{std::move(result)};
+}
+
+bool dispatch_attempt_matches(const DispatchAttemptRow& row, const TaskDispatchIntent& intent) {
+    return row.generation == intent.claim.generation.value &&
+           row.attempt == intent.claim.attempt.value &&
+           row.supplier == intent.supplier && row.effect_key == intent.effect_key &&
+           row.supplier_supports_idempotency == intent.supplier_supports_idempotency;
+}
+
+TaskBoundaryOutcome boundary_not_committed(Error reason) {
+    TaskBoundaryOutcome outcome;
+    outcome.observation = TaskBoundaryObservation::not_committed;
+    outcome.error = std::move(reason);
+    return outcome;
+}
+
+TaskBoundaryOutcome boundary_unknown(Error reason) {
+    TaskBoundaryOutcome outcome;
+    outcome.observation = TaskBoundaryObservation::unknown;
+    outcome.error = std::move(reason);
+    return outcome;
+}
+
+TaskBoundaryOutcome boundary_confirmed(CommitEvidence evidence, bool replayed) {
+    TaskBoundaryOutcome outcome;
+    outcome.observation = TaskBoundaryObservation::confirmed;
+    outcome.evidence = std::move(evidence);
+    outcome.replayed = replayed;
+    return outcome;
 }
 
 // Locks the task row and terminalizes it inside the caller's transaction. A generation
@@ -1400,6 +1678,11 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         if (!row) return reject(row.error());
         auto retry = validate_retry(row->receipt, identity, request.digest);
         if (!retry) return reject(retry.error());
+        if (impl_->conn->dispatch_authorization) {
+            auto permissions = check_admission_permissions(conn, identity.key,
+                                                           request.guard.required_permissions);
+            if (!permissions) return reject(permissions.error());
+        }
         auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
         auto attempt = try_commit(conn);
@@ -1456,7 +1739,12 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         request.execution_deadline
             ? std::optional<std::int64_t>{request.execution_deadline->value}
             : std::optional<std::int64_t>{});
-    auto inserted = exec_params(conn, kReceiptInsertSql, insert_params);
+    const std::string insert_sql = impl_->conn->dispatch_authorization
+                                       ? authorized_receipt_insert_sql() : kReceiptInsertSql;
+    if (impl_->conn->dispatch_authorization) {
+        insert_params.add_i64(static_cast<std::int64_t>(request.guard.required_permissions));
+    }
+    auto inserted = exec_params(conn, insert_sql.c_str(), insert_params);
     if (!inserted) return reject(inserted.error());
     if (PQntuples(*inserted) != 1) return reject(err("cell.storage_error", "receipt insert returned no row"));
     auto accepted_at = i64_at(inserted->get(), 0, 0);
@@ -1853,6 +2141,496 @@ WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
 }
 
+TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& intent) {
+    auto shape = validate_dispatch_intent_shape(intent);
+    if (!shape) return boundary_not_committed(shape.error());
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return boundary_not_committed(connected.error());
+    if (!impl_->conn->dispatch_authorization) {
+        return boundary_not_committed(err("cell.schema_upgrade_required", "dispatch requires migration 0003"));
+    }
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(begin.error());
+    }
+    const auto reject = [&](Error error) -> TaskBoundaryOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(std::move(error));
+    };
+    const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
+        return boundary_unknown(std::move(error));
+    };
+
+    const PartitionId partition = partition_for(intent.claim.stream);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return reject(owner_epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != intent.claim.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    auto authorized = check_dispatch_authorization(conn, intent.claim.stream, intent.claim.task);
+    if (!authorized) return reject(authorized.error());
+
+    auto task = read_dispatch_task_row(conn, intent.claim.stream, intent.claim.task);
+    if (!task) return reject(task.error());
+    if (task->stream != intent.claim.stream.stream) {
+        return reject(err("cell.task_scope_mismatch", intent.claim.task.str()));
+    }
+    if (task->partition != static_cast<std::int64_t>(partition.value)) {
+        return reject(err("cell.storage_corrupt", "task partition does not match stream"));
+    }
+    if (task->generation != intent.claim.generation.value ||
+        task->attempt != intent.claim.attempt.value) {
+        return reject(err("cell.stale_generation", intent.claim.task.str()));
+    }
+
+    auto attempt = read_dispatch_attempt(conn, intent.claim.stream, intent.claim.task,
+                                         intent.claim.attempt);
+    if (!attempt) return reject(attempt.error());
+
+    if (task->state == "dispatching") {
+        if (!*attempt) {
+            return reject(err("cell.storage_corrupt", "dispatching task has no attempt row"));
+        }
+        if (!dispatch_attempt_matches(**attempt, intent)) {
+            return reject(err("cell.dispatch_intent_conflict", intent.claim.task.str()));
+        }
+        if ((*attempt)->state != "dispatching") {
+            return reject(err("cell.task_not_dispatchable", (*attempt)->state));
+        }
+        if ((*attempt)->external_request_state == "unknown") {
+            return reject(err("cell.dispatch_already_unknown", intent.claim.task.str()));
+        }
+        if ((*attempt)->external_request_state == "sent") {
+            return reject(err("cell.dispatch_already_sent", intent.claim.task.str()));
+        }
+        if ((*attempt)->external_request_state != "intent") {
+            return reject(err("cell.storage_corrupt", "unknown external request state"));
+        }
+        auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                         static_cast<std::uint64_t>(*owner_epoch));
+        if (!evidence) return reject(evidence.error());
+        auto commit_attempt = try_commit(conn);
+        if (commit_attempt.drop_connection) impl_->drop_connection();
+        if (commit_attempt.observation == PgCommitObservation::not_committed) {
+            return boundary_not_committed(std::move(commit_attempt.error));
+        }
+        if (commit_attempt.observation == PgCommitObservation::unknown) {
+            return unknown(std::move(commit_attempt.error));
+        }
+        return boundary_confirmed(std::move(*evidence), true);
+    }
+    if (task->state == "unknown") {
+        return reject(err("cell.dispatch_already_unknown", intent.claim.task.str()));
+    }
+    if (task->state != "claimed") {
+        return reject(err("cell.task_not_dispatchable", task->state));
+    }
+    if (*attempt) {
+        return reject(err("cell.storage_corrupt", "claimed task already has an attempt row"));
+    }
+    if (!task->claim_until || *task->claim_until <= task->db_now) {
+        return reject(err("cell.claim_expired", intent.claim.task.str()));
+    }
+    if (task->execution_deadline && *task->execution_deadline <= task->db_now) {
+        return reject(err("cell.task_deadline_expired", intent.claim.task.str()));
+    }
+
+    Params attempt_params;
+    attempt_params.add_id(intent.claim.stream.tenant);
+    attempt_params.add_id(intent.claim.task);
+    attempt_params.add_i64(intent.claim.attempt.value);
+    attempt_params.add_i64(intent.claim.generation.value);
+    attempt_params.add(intent.supplier);
+    attempt_params.add(intent.effect_key);
+    attempt_params.add(intent.supplier_supports_idempotency ? "true" : "false");
+    auto inserted = exec_params(conn, kAttemptDispatchInsertSql, attempt_params);
+    if (!inserted) return reject(inserted.error());
+
+    Params task_params;
+    task_params.add_id(intent.claim.stream.tenant);
+    task_params.add_id(intent.claim.task);
+    task_params.add_i64(intent.claim.generation.value);
+    task_params.add_i64(intent.claim.attempt.value);
+    auto dispatched = exec_params(conn, kTaskBeginDispatchSql, task_params);
+    if (!dispatched) return reject(dispatched.error());
+    if (PQntuples(*dispatched) != 1) {
+        return reject(err("cell.claim_conflict", "task dispatching transition failed"));
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                     static_cast<std::uint64_t>(*owner_epoch));
+    if (!evidence) return reject(evidence.error());
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation == PgCommitObservation::not_committed) {
+        return boundary_not_committed(std::move(commit_attempt.error));
+    }
+    if (commit_attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(commit_attempt.error));
+    }
+    return boundary_confirmed(std::move(*evidence), false);
+}
+
+TaskBoundaryOutcome PostgresCellStore::confirm_dispatch_sent(const TaskDispatchIntent& intent) {
+    auto shape = validate_dispatch_intent_shape(intent);
+    if (!shape) return boundary_not_committed(shape.error());
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return boundary_not_committed(connected.error());
+    if (!impl_->conn->dispatch_authorization) {
+        return boundary_not_committed(err("cell.schema_upgrade_required", "dispatch requires migration 0003"));
+    }
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(begin.error());
+    }
+    const auto reject = [&](Error error) -> TaskBoundaryOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(std::move(error));
+    };
+    const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
+        return boundary_unknown(std::move(error));
+    };
+
+    const PartitionId partition = partition_for(intent.claim.stream);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return reject(owner_epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != intent.claim.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    auto authorized = check_dispatch_authorization(conn, intent.claim.stream, intent.claim.task);
+    if (!authorized) return reject(authorized.error());
+
+    auto task = read_dispatch_task_row(conn, intent.claim.stream, intent.claim.task);
+    if (!task) return reject(task.error());
+    if (task->stream != intent.claim.stream.stream ||
+        task->partition != static_cast<std::int64_t>(partition.value)) {
+        return reject(err("cell.task_scope_mismatch", intent.claim.task.str()));
+    }
+    if (task->state != "dispatching" ||
+        task->generation != intent.claim.generation.value ||
+        task->attempt != intent.claim.attempt.value) {
+        return reject(err("cell.task_not_dispatchable", task->state));
+    }
+
+    auto attempt = read_dispatch_attempt(conn, intent.claim.stream, intent.claim.task,
+                                         intent.claim.attempt);
+    if (!attempt) return reject(attempt.error());
+    if (!*attempt) {
+        return reject(err("cell.storage_corrupt", "dispatching task has no attempt row"));
+    }
+    if (!dispatch_attempt_matches(**attempt, intent)) {
+        return reject(err("cell.dispatch_intent_conflict", intent.claim.task.str()));
+    }
+    if ((*attempt)->state != "dispatching") {
+        return reject(err("cell.storage_corrupt", "attempt is not dispatching"));
+    }
+    if (!task->claim_until || *task->claim_until <= task->db_now) {
+        return reject(err("cell.claim_expired", intent.claim.task.str()));
+    }
+    if (task->execution_deadline && *task->execution_deadline <= task->db_now) {
+        return reject(err("cell.task_deadline_expired", intent.claim.task.str()));
+    }
+    if ((*attempt)->external_request_state == "sent") {
+        auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                         static_cast<std::uint64_t>(*owner_epoch));
+        if (!evidence) return reject(evidence.error());
+        auto commit_attempt = try_commit(conn);
+        if (commit_attempt.drop_connection) impl_->drop_connection();
+        if (commit_attempt.observation == PgCommitObservation::not_committed) {
+            return boundary_not_committed(std::move(commit_attempt.error));
+        }
+        if (commit_attempt.observation == PgCommitObservation::unknown) {
+            return unknown(std::move(commit_attempt.error));
+        }
+        return boundary_confirmed(std::move(*evidence), true);
+    }
+    if ((*attempt)->external_request_state == "unknown") {
+        return reject(err("cell.dispatch_already_unknown", intent.claim.task.str()));
+    }
+    if ((*attempt)->external_request_state != "intent") {
+        return reject(err("cell.storage_corrupt", "unknown external request state"));
+    }
+
+    Params sent_params;
+    sent_params.add_id(intent.claim.stream.tenant);
+    sent_params.add_id(intent.claim.task);
+    sent_params.add_i64(intent.claim.attempt.value);
+    auto sent = exec_params(conn, kAttemptMarkSentSql, sent_params);
+    if (!sent) return reject(sent.error());
+    if (PQntuples(*sent) != 1) {
+        return reject(err("cell.claim_conflict", "attempt sent transition failed"));
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                     static_cast<std::uint64_t>(*owner_epoch));
+    if (!evidence) return reject(evidence.error());
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation == PgCommitObservation::not_committed) {
+        return boundary_not_committed(std::move(commit_attempt.error));
+    }
+    if (commit_attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(commit_attempt.error));
+    }
+    return boundary_confirmed(std::move(*evidence), false);
+}
+
+TaskBoundaryOutcome PostgresCellStore::retry_undispatched(const TaskClaimRef& claim) {
+    auto shape = validate_claim_ref_shape(claim);
+    if (!shape) return boundary_not_committed(shape.error());
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return boundary_not_committed(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(begin.error());
+    }
+    const auto reject = [&](Error error) -> TaskBoundaryOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(std::move(error));
+    };
+    const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
+        return boundary_unknown(std::move(error));
+    };
+
+    const PartitionId partition = partition_for(claim.stream);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return reject(owner_epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != claim.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    auto task = read_dispatch_task_row(conn, claim.stream, claim.task);
+    if (!task) return reject(task.error());
+    if (task->stream != claim.stream.stream ||
+        task->partition != static_cast<std::int64_t>(partition.value)) {
+        return reject(err("cell.task_scope_mismatch", claim.task.str()));
+    }
+    auto attempt = read_dispatch_attempt(conn, claim.stream, claim.task, claim.attempt);
+    if (!attempt) return reject(attempt.error());
+
+    const auto confirm_replay = [&]() -> TaskBoundaryOutcome {
+        auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                         static_cast<std::uint64_t>(*owner_epoch));
+        if (!evidence) return reject(evidence.error());
+        auto commit_attempt = try_commit(conn);
+        if (commit_attempt.drop_connection) impl_->drop_connection();
+        if (commit_attempt.observation == PgCommitObservation::not_committed) {
+            return boundary_not_committed(std::move(commit_attempt.error));
+        }
+        if (commit_attempt.observation == PgCommitObservation::unknown) {
+            return unknown(std::move(commit_attempt.error));
+        }
+        return boundary_confirmed(std::move(*evidence), true);
+    };
+
+    if (task->state == "ready" && task->generation == claim.generation.value + 1 &&
+        task->attempt == claim.attempt.value && attempt && *attempt &&
+        (*attempt)->state == "dispatching" && (*attempt)->external_request_state == "intent") {
+        return confirm_replay();
+    }
+    if (task->generation != claim.generation.value ||
+        task->attempt != claim.attempt.value) {
+        return reject(err("cell.stale_generation", claim.task.str()));
+    }
+    if (task->state == "claimed") {
+        if (*attempt) {
+            return reject(err("cell.dispatch_not_retryable", "claimed task has attempt evidence"));
+        }
+        Params update;
+        update.add_id(claim.stream.tenant);
+        update.add_id(claim.task);
+        update.add_i64(claim.generation.value + 1);
+        update.add_i64(claim.generation.value);
+        update.add_i64(claim.attempt.value);
+        auto ready = exec_params(conn, kTaskRetryReadyFromClaimedSql, update);
+        if (!ready) return reject(ready.error());
+        if (PQntuples(*ready) != 1) {
+            return reject(err("cell.claim_conflict", "claimed retry transition failed"));
+        }
+    } else if (task->state == "dispatching") {
+        if (!*attempt || (*attempt)->state != "dispatching" ||
+            (*attempt)->external_request_state != "intent") {
+            return reject(err("cell.dispatch_not_retryable", claim.task.str()));
+        }
+        Params update;
+        update.add_id(claim.stream.tenant);
+        update.add_id(claim.task);
+        update.add_i64(claim.generation.value + 1);
+        update.add_i64(claim.generation.value);
+        update.add_i64(claim.attempt.value);
+        auto ready = exec_params(conn, kTaskRetryReadyFromDispatchingSql, update);
+        if (!ready) return reject(ready.error());
+        if (PQntuples(*ready) != 1) {
+            return reject(err("cell.claim_conflict", "dispatching retry transition failed"));
+        }
+    } else {
+        return reject(err("cell.dispatch_not_retryable", task->state));
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                     static_cast<std::uint64_t>(*owner_epoch));
+    if (!evidence) return reject(evidence.error());
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation == PgCommitObservation::not_committed) {
+        return boundary_not_committed(std::move(commit_attempt.error));
+    }
+    if (commit_attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(commit_attempt.error));
+    }
+    return boundary_confirmed(std::move(*evidence), false);
+}
+
+TaskBoundaryOutcome PostgresCellStore::mark_dispatch_unknown(const TaskDispatchIntent& intent) {
+    auto shape = validate_dispatch_intent_shape(intent);
+    if (!shape) return boundary_not_committed(shape.error());
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return boundary_not_committed(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(begin.error());
+    }
+    const auto reject = [&](Error error) -> TaskBoundaryOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return boundary_not_committed(std::move(error));
+    };
+    const auto unknown = [&](Error error) -> TaskBoundaryOutcome {
+        return boundary_unknown(std::move(error));
+    };
+
+    const PartitionId partition = partition_for(intent.claim.stream);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return reject(owner_epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != intent.claim.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    auto task = read_dispatch_task_row(conn, intent.claim.stream, intent.claim.task);
+    if (!task) return reject(task.error());
+    if (task->stream != intent.claim.stream.stream ||
+        task->partition != static_cast<std::int64_t>(partition.value)) {
+        return reject(err("cell.task_scope_mismatch", intent.claim.task.str()));
+    }
+    if (task->generation != intent.claim.generation.value ||
+        task->attempt != intent.claim.attempt.value) {
+        return reject(err("cell.stale_generation", intent.claim.task.str()));
+    }
+    auto attempt = read_dispatch_attempt(conn, intent.claim.stream, intent.claim.task,
+                                         intent.claim.attempt);
+    if (!attempt) return reject(attempt.error());
+    if (!*attempt) {
+        return reject(err("cell.storage_corrupt", "dispatching task has no attempt row"));
+    }
+    if (!dispatch_attempt_matches(**attempt, intent)) {
+        return reject(err("cell.dispatch_intent_conflict", intent.claim.task.str()));
+    }
+    if ((*attempt)->state != "dispatching") {
+        return reject(err("cell.storage_corrupt", "attempt is not dispatching"));
+    }
+    if (task->state != "dispatching" && task->state != "unknown") {
+        return reject(err("cell.task_not_dispatchable", task->state));
+    }
+    if ((*attempt)->external_request_state == "intent") {
+        return reject(err("cell.dispatch_not_sent", "intent-only dispatch requires safe retry"));
+    }
+    if ((*attempt)->external_request_state != "sent" &&
+        (*attempt)->external_request_state != "unknown") {
+        return reject(err("cell.storage_corrupt", "unknown external request state"));
+    }
+
+    const bool already_unknown = task->state == "unknown" &&
+                                 (*attempt)->external_request_state == "unknown";
+    if (!already_unknown) {
+        Params attempt_params;
+        attempt_params.add_id(intent.claim.stream.tenant);
+        attempt_params.add_id(intent.claim.task);
+        attempt_params.add_i64(intent.claim.attempt.value);
+        auto attempt_unknown = exec_params(conn, kAttemptMarkUnknownSql, attempt_params);
+        if (!attempt_unknown) return reject(attempt_unknown.error());
+        if (PQntuples(*attempt_unknown) != 1) {
+            return reject(err("cell.claim_conflict", "attempt unknown transition failed"));
+        }
+        if (task->state == "dispatching") {
+            Params task_params;
+            task_params.add_id(intent.claim.stream.tenant);
+            task_params.add_id(intent.claim.task);
+            task_params.add_i64(intent.claim.generation.value);
+            auto task_unknown = exec_params(conn, kTaskDispatchingToUnknownSql, task_params);
+            if (!task_unknown) return reject(task_unknown.error());
+            if (PQntuples(*task_unknown) != 1) {
+                return reject(err("cell.claim_conflict", "task unknown transition failed"));
+            }
+        }
+    }
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance,
+                                     static_cast<std::uint64_t>(*owner_epoch));
+    if (!evidence) return reject(evidence.error());
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation == PgCommitObservation::not_committed) {
+        return boundary_not_committed(std::move(commit_attempt.error));
+    }
+    if (commit_attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(commit_attempt.error));
+    }
+    return boundary_confirmed(std::move(*evidence), already_unknown);
+}
+
 Result<std::vector<TaskClaim>> PostgresCellStore::claim_due(PartitionId partition,
                                                             OwnerEpoch epoch, UnixMillis now,
                                                             UnixMillis claim_until,
@@ -2058,60 +2836,115 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
     if (*stored_generation <= 0 || *stored_attempt < 0) {
         return fail(err("cell.storage_corrupt", "invalid task generation/attempt"));
     }
-    if (state != "claimed") {
+    if (state != "claimed" && state != "dispatching") {
         return fail(err("cell.claim_not_reclaimable", state));
     }
     if (*stored_generation != expected.value) {
         return fail(err("cell.stale_generation", task.str()));
     }
     if (!*claim_until) {
-        return fail(err("cell.storage_corrupt", "claimed task has no claim expiry"));
+        return fail(err("cell.storage_corrupt", "live task has no claim expiry"));
     }
-    if (**claim_until > now.value) {
+    // The legacy caller clock is shape-checked above, but cannot authorize reclaim.
+    // Read the database wall clock after acquiring the task lock, including lock waits.
+    auto clock = simple_query(conn, "SELECT oly_cell.wall_ms()");
+    if (!clock) return fail(clock.error());
+    auto db_now = i64_at(clock->get(), 0, 0);
+    if (!db_now) return fail(db_now.error());
+    if (**claim_until > *db_now) {
         return fail(err("cell.claim_not_expired", task.str()));
     }
 
-    Params attempt_params;
-    attempt_params.add_id(stream.tenant);
-    attempt_params.add_id(task);
-    attempt_params.add_i64(*stored_attempt);
-    auto attempt_row = exec_params(conn, kAttemptReadSql, attempt_params);
-    if (!attempt_row) return fail(attempt_row.error());
-
-    if (PQntuples(*attempt_row) == 0) {
-        // No persisted dispatch intent: safe to make the task ready again with a fresh
-        // generation so any previous claim's result is fenced out. The attempt counter is
-        // not decremented; the next claim increments it again.
-        if (*stored_generation == std::numeric_limits<std::int64_t>::max()) {
-            return fail(err("cell.counter_exhausted", "task generation cannot advance"));
+    if (state == "dispatching") {
+        auto attempt = read_dispatch_attempt(conn, stream, task, Attempt{*stored_attempt});
+        if (!attempt) return fail(attempt.error());
+        if (!*attempt) {
+            return fail(err("cell.storage_corrupt", "dispatching task has no attempt row"));
         }
-        Params update;
-        update.add_id(stream.tenant);
-        update.add_id(task);
-        update.add_i64(*stored_generation + 1);
-        update.add_i64(*stored_generation);
-        auto reclaimed = exec_params(conn, kTaskReclaimReadySql, update);
-        if (!reclaimed) return fail(reclaimed.error());
-        if (PQntuples(*reclaimed) != 1) {
-            return fail(err("cell.claim_conflict", "task reclaim row was not updated"));
+        if ((*attempt)->generation != *stored_generation ||
+            (*attempt)->attempt != *stored_attempt) {
+            return fail(err("cell.storage_corrupt", "attempt scope mismatch"));
+        }
+        if ((*attempt)->external_request_state == "intent") {
+            // The persisted boundary is still intent-only: no outbound request was handed
+            // off, so expiry may return the task to ready while preserving the audit row.
+            if (*stored_generation == std::numeric_limits<std::int64_t>::max()) {
+                return fail(err("cell.counter_exhausted", "task generation cannot advance"));
+            }
+            Params update;
+            update.add_id(stream.tenant);
+            update.add_id(task);
+            update.add_i64(*stored_generation + 1);
+            update.add_i64(*stored_generation);
+            update.add_i64(*stored_attempt);
+            auto reclaimed = exec_params(conn, kTaskRetryReadyFromDispatchingSql, update);
+            if (!reclaimed) return fail(reclaimed.error());
+            if (PQntuples(*reclaimed) != 1) {
+                return fail(err("cell.claim_conflict", "task reclaim row was not updated"));
+            }
+        } else {
+            // sent/unknown: the external effect may have happened. Route to unknown and
+            // retain the charge reservation and attempt evidence.
+            Params attempt_params;
+            attempt_params.add_id(stream.tenant);
+            attempt_params.add_id(task);
+            attempt_params.add_i64(*stored_attempt);
+            auto attempt_unknown = exec_params(conn, kAttemptForceUnknownSql, attempt_params);
+            if (!attempt_unknown) return fail(attempt_unknown.error());
+            if (PQntuples(*attempt_unknown) != 1) {
+                return fail(err("cell.claim_conflict", "attempt unknown transition failed"));
+            }
+            Params update;
+            update.add_id(stream.tenant);
+            update.add_id(task);
+            update.add_i64(*stored_generation);
+            auto unknown = exec_params(conn, kTaskDispatchingToUnknownSql, update);
+            if (!unknown) return fail(unknown.error());
+            if (PQntuples(*unknown) != 1) {
+                return fail(err("cell.claim_conflict", "task unknown transition failed"));
+            }
         }
     } else {
-        // A dispatch-intent attempt row exists, so the external effect may have happened.
-        // Route through dispatching to satisfy the task trigger, end in unknown, and leave
-        // the charge reservation and attempt evidence untouched.
-        Params update;
-        update.add_id(stream.tenant);
-        update.add_id(task);
-        update.add_i64(*stored_generation);
-        auto dispatched = exec_params(conn, kTaskClaimToDispatchingSql, update);
-        if (!dispatched) return fail(dispatched.error());
-        if (PQntuples(*dispatched) != 1) {
-            return fail(err("cell.claim_conflict", "task dispatching transition failed"));
-        }
-        auto unknown = exec_params(conn, kTaskDispatchingToUnknownSql, update);
-        if (!unknown) return fail(unknown.error());
-        if (PQntuples(*unknown) != 1) {
-            return fail(err("cell.claim_conflict", "task unknown transition failed"));
+        // Claimed path: use the original attempt-presence query so this method still works
+        // on databases that have not yet applied migration 0002. Any persisted attempt row
+        // means the effect may have happened; no row is positive proof of safe redispatch.
+        Params attempt_params;
+        attempt_params.add_id(stream.tenant);
+        attempt_params.add_id(task);
+        attempt_params.add_i64(*stored_attempt);
+        auto attempt_row = exec_params(conn, kAttemptReadSql, attempt_params);
+        if (!attempt_row) return fail(attempt_row.error());
+        if (PQntuples(*attempt_row) == 0) {
+            if (*stored_generation == std::numeric_limits<std::int64_t>::max()) {
+                return fail(err("cell.counter_exhausted", "task generation cannot advance"));
+            }
+            Params update;
+            update.add_id(stream.tenant);
+            update.add_id(task);
+            update.add_i64(*stored_generation + 1);
+            update.add_i64(*stored_generation);
+            auto reclaimed = exec_params(conn, kTaskReclaimReadySql, update);
+            if (!reclaimed) return fail(reclaimed.error());
+            if (PQntuples(*reclaimed) != 1) {
+                return fail(err("cell.claim_conflict", "task reclaim row was not updated"));
+            }
+        } else {
+            // Route through dispatching to satisfy the trigger, end in unknown, and leave
+            // the charge reservation and attempt evidence untouched.
+            Params update;
+            update.add_id(stream.tenant);
+            update.add_id(task);
+            update.add_i64(*stored_generation);
+            auto dispatched = exec_params(conn, kTaskClaimToDispatchingSql, update);
+            if (!dispatched) return fail(dispatched.error());
+            if (PQntuples(*dispatched) != 1) {
+                return fail(err("cell.claim_conflict", "task dispatching transition failed"));
+            }
+            auto unknown = exec_params(conn, kTaskDispatchingToUnknownSql, update);
+            if (!unknown) return fail(unknown.error());
+            if (PQntuples(*unknown) != 1) {
+                return fail(err("cell.claim_conflict", "task unknown transition failed"));
+            }
         }
     }
 

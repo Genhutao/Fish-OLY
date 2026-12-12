@@ -7,4 +7,5 @@ endif()
 
 oly_define_module(cell_svc DEPS Oly::core Oly::cell Oly::cell_pg)
 target_sources(oly_cell_svc PRIVATE
-    src/cell_service.cpp)
+    src/cell_service.cpp
+    src/task_runner.cpp)

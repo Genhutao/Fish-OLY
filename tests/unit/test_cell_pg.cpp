@@ -603,6 +603,17 @@ TaskSnapshot task_snapshot(PGconn* conn, const World& world, TaskId task) {
     return out;
 }
 
+void expire_task_claim(PGconn* conn, const World& world, TaskId task) {
+    Args args;
+    args.add_id(world.stream.tenant);
+    args.add_id(world.stream.stream);
+    args.add_id(task);
+    auto expired = run_params(conn,
+        "UPDATE oly_cell.tasks SET claim_until_ms = oly_cell.wall_ms() - 1 "
+        "WHERE tenant_id = $1 AND stream_id = $2 AND task_id = $3 RETURNING 1", args);
+    REQUIRE(PQntuples(expired) == 1);
+}
+
 std::optional<std::string> attempt_state(PGconn* conn, const World& world, TaskId task,
                                          std::int64_t attempt) {
     Args args;
@@ -1468,17 +1479,18 @@ TEST_CASE("PostgreSQL recover_claim returns an unrecorded attempt to ready",
     REQUIRE(claim->generation == Generation{2});
 
     auto stale = fixture->store->recover_claim(seed.task, world.stream, Generation{1},
-                                               UnixMillis{until});
+                                               UnixMillis{now});
     REQUIRE_FALSE(stale);
     REQUIRE(stale.error().code == "cell.stale_generation");
 
     auto early = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
-                                               UnixMillis{until - 1});
+                                               UnixMillis{now});
     REQUIRE_FALSE(early);
     REQUIRE(early.error().code == "cell.claim_not_expired");
 
+    expire_task_claim(fixture->conn, world, seed.task);
     auto recovered = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
-                                                   UnixMillis{until});
+                                                   UnixMillis{now});
     REQUIRE(recovered);
     REQUIRE(!attempt_state(fixture->conn, world, seed.task, 1).has_value());
 
@@ -1518,8 +1530,9 @@ TEST_CASE("PostgreSQL recover_claim marks a dispatched attempt unknown and keeps
     // A dispatch-intent row recorded before the external call makes expiry ambiguous.
     insert_dispatch_intent(fixture->conn, world, seed.task, 2, 1, now);
 
+    expire_task_claim(fixture->conn, world, seed.task);
     auto recovered = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
-                                                   UnixMillis{until});
+                                                   UnixMillis{now});
     REQUIRE(recovered);
 
     auto snapshot = task_snapshot(fixture->conn, world, seed.task);
@@ -1554,7 +1567,7 @@ TEST_CASE("PostgreSQL recover_claim marks a dispatched attempt unknown and keeps
     REQUIRE(i64_at(quota_row, 0, 1) == 0);
 
     auto again = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
-                                               UnixMillis{until + 1});
+                                               UnixMillis{now});
     REQUIRE_FALSE(again);
     REQUIRE(again.error().code == "cell.claim_not_reclaimable");
 }

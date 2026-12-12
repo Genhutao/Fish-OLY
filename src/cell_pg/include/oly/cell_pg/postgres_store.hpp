@@ -103,9 +103,24 @@ public:
     // already-terminal receipt terminates the still-pending task if its generation matches.
     WriteOutcome install_result(const CommitBatch& result, TaskId task,
                                 Generation generation) override;
-    // Expiry alone never proves safe redispatch: if a dispatch-intent attempt row exists the
-    // task becomes unknown (claimed -> dispatching -> unknown) and its charge reservation is
-    // retained. Only an attempt with no recorded dispatch intent returns to ready.
+    // Persisted outbound boundary. Validates partition owner/epoch, task stream/generation/
+    // attempt and the current DB lease, then writes task_attempts(intent) + tasks.dispatching
+    // atomically. Identical repeats are idempotent; different supplier/effect identity for
+    // the same attempt is an explicit conflict. No external call happens in this method.
+    TaskBoundaryOutcome begin_dispatch(const TaskDispatchIntent& intent) override;
+    // Persists "hand-off to the external executor is imminent" before the runner starts it.
+    // A COMMIT-unknown reply is reported as unknown and the runner must NOT call out.
+    TaskBoundaryOutcome confirm_dispatch_sent(const TaskDispatchIntent& intent) override;
+    // Safe retry is permitted only when the caller positively proves that no outbound
+    // request was made. A claimed task or an intent-only dispatching task returns to ready
+    // with generation+1; the task_attempts audit row is never deleted.
+    TaskBoundaryOutcome retry_undispatched(const TaskClaimRef& claim) override;
+    // Marks a sent dispatch unknown using the DB clock. It never fabricates a future lease
+    // time and never releases the charge reservation.
+    TaskBoundaryOutcome mark_dispatch_unknown(const TaskDispatchIntent& intent) override;
+    // Expiry alone never proves safe redispatch: a sent/unknown dispatch-intent attempt row
+    // makes the task unknown (claimed -> dispatching -> unknown) and retains its charge.
+    // An intent-only attempt or a claim with no recorded intent returns to ready.
     Result<void> recover_claim(TaskId task, const StreamKey& stream,
                                Generation expected, UnixMillis now) override;
 
