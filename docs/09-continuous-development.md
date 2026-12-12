@@ -1,39 +1,74 @@
-# 09 · 持续开发执行计划
+# 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-12。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文记录无人值守开发的可验收批次；设计目标、源码存在、测试通过和生产验收分别记载。
+修订：2026-12-12。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
-## 执行授权与纪律
+## 当前状态
 
-用户已授权持续开发、优化不合理旧实现、并行 agent 和及时本地提交；不推送。保留已有工作区成果，先审查和验证，再按完整增量提交。外部部署与对外发布不包含在本地提交授权内。
+| 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
+|---|---|---|
+| N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；定向 40 个用例、35178 条断言通过 | Admission/Quota 服务层组合、运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线 |
+| N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
+| N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
+| N2 · 持久 dispatch / runner / 恢复 | `9bc3b62` 已提交 0002/0003、派发边界与 runner；`8cc9398` 已提交 scoped recovery slot 预留；`f98744d` 已提交持久恢复、0004 索引与当前 epoch 扫描旧 owner claim；最终定向 26 个用例、2632 条断言通过 | 生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账、费用结算与冷热公平；N2 整体未完成 |
+| N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
+| N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、备份恢复、离线转换及旧路径退出 |
 
-正确性先于吞吐：保留完整身份、原命令幂等、UnknownCommit 核对、写权 epoch 栅栏、当前 ACL、明确持久证据和有界资源。性能优化采用相同持久语义下的 Release 基准；不凭提高常量宣称扩展性。
+N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
-各并行任务明确文件所有权；公共接口协调后改动。测试数据库使用隔离命名空间或专用数据库；不改动未知业务数据。验收缺环境或外部凭据时记录阻塞，继续独立工作。
+## 预算与组件边界
 
-## 批次与验收
+`PostgresStoreOptions.pool_size` 范围 1..64，默认 1；`pool_acquire_timeout_ms` 必须为正数，默认 5000 ms；`client_query_timeout_ms` 必须为正数，默认 30000 ms。打开时先连接并验证首槽，其余槽懒连接；每笔事务独占槽位，坏连接回收。等槽采用独立单调时钟预算，耗尽时在事务开始前返回 `cell.pool_exhausted`，写操作为 `NotCommitted`。
 
-| 批次 | 目标及依赖 | 验收 | 状态 |
-|---|---|---|---|
-| B0 | 审查既有 Cell/API/app/shard/test 改动；确定本机构建与测试基线 | 配置与编译可复现；定向 Cell/API/门禁和全量分片结果明确；既有故障留证据 | 进行中 |
-| B1 · N1 | 真实 PostgreSQL → CellService → HTTP/WS；成员变更、权限与身份闭环 | 创建、追加、同键重放/异载荷拒绝、历史分页、回执、撤权、WS 续传、重启均有真实链路验证 | 待实施 |
-| B2 · N1 | 存储 deadline、背压、准入/额度、运维发放与测试生命周期 | 慢存储不阻塞 reactor；资源封顶；超时不误报失败；默认禁止隐式权威发放；Release 同语义基线 | 待实施 |
-| B3 · N2 | 持久任务、dispatch 边界、恢复/取消/迟到结果/结算；热冷缓存与公平调度 | 驱逐不丢唤醒；未知外部效果不盲重送；慢模型/慢盘积压受限；结果唯一收束 | 依赖 B1/B2 |
-| B4 · N3 | 稳定 MemoryId 与版本化结构/人工覆盖；逐域迁入导演、分叉、配置、费用与权限 | 每域行为/权限/schema 回归；增量派生与预算重建；退出相应旧写路径 | 按域依赖 B1–B3 |
-| B5 · N4 | 存储 HA 证据、稳定分区目录、旧主隔离、可重入搬迁、备份恢复 | 故障矩阵内已确认数据零损失；旧 epoch 零提交；半导入/回复丢失/旧主复活收束；备份实际恢复 | 依赖 B1–B3；外部环境单列 |
-| B6 · N5 | 离线转换、完整身份歧义报告、逐流核验、封口切换与回切 | ACL/回执/任务/账本/人工覆盖不丢；单一权威写路径；仅在迁入域验收后删除旧实现 | 按域依赖 B4/B5 |
+客户端 query 期限是每条查询（包括 COMMIT 与协议清理）的绝对预算，响应持续到达不会续期，不能当作整笔事务预算。连接与等槽另有预算；libpq 的 DNS/connect-start 仍可能同步阻塞，需要规避 DNS 阻塞时使用 `hostaddr`。COMMIT 发出后丢失回复或超时，缺少确定证据时保持 `UnknownCommit`，按原命令身份核对，不重新创建命令。连接池没有改变这一语义。
 
-## 当前事实与待核实项
+`server_main` 已提供 `OLY_CELL_CLIENT_QUERY_TIMEOUT_MS`（默认 30000，范围 1..3600000）、`OLY_CELL_POOL_SIZE`（默认 1，范围 1..64）、`OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS`（默认 5000，范围 1..600000）；未设置 `OLY_CELL_DSN` 而单独设置这些变量也会拒绝。`e5143c9` 已提交该配置，Release 编译及 24 项实际启动检查通过：缺失 DSN、空值、零、越界、非法字符与负数均拒绝；合法上下边界通过解析并到达预设闭端口的连接失败检查，未修改数据库。
 
-- N0 已有契约、schema、完整键和真实 PostgreSQL 事务端口，本轮不重复实现。
-- 开始执行时已有未提交的 Cell API/WS、app gateway、shard 和测试修正；先纳入 B0 审查。
-- Cell API 的已有 golden 测试使用 fake gateway；真实 PostgreSQL HTTP/WS e2e 尚待本轮建立。
-- PostgreSQL 当前只声明 local_flush；HA 与跨 Cell 不因存在接口而视为验收。
-- 全量源码目前有 628 个 Catch2 测试声明，CTest 为 16 个普通分片加 oly.pg；实际通过/跳过数量以本轮输出为准。
+`f98744d` 的恢复扫描使用 0004 索引，在当前 ACTIVE owner epoch 下发现旧 owner 留下的 claim；恢复不是只按 TaskId 操作，recover 在事务内验证完整 scope、attempt、generation 与当前 ACTIVE epoch，并按 DB clock 判断租约。runner 本地过期 active 轮询与 durable 扫描交替优先，共享 `max_recoveries_per_pump` 预算：每 pump 最多 1 次 scan 加预算次数的 recover，不能给两条路径各自一份完整 recover 预算。`pending_result` 受到保护，不因恢复丢弃已知待安装结果；terminal 取消后从 active 移除。scope 与真实 PostgreSQL 测试覆盖扫描前、扫描后的并发恢复，最终 `[task_runner]` 26/2632 通过。
 
-## 验证与提交记录
+intent/sent/unknown、同 attempt 身份校验、未发送安全重试与 reservation 保留已有事务切片，未知外部效果不因 claim 过期而盲重送。runner 必须由装配放入独立定容存储执行域，当前生产 worker 装配与业务模型任务尚未实现，不能直接在 reactor 上调用阻塞 TaskStore。已知结果安装重试可留在有界进程内槽中；跨重启结果持久化、版本冲突后的业务再验证、unknown 对账与费用结算仍需实现，冷热执行/驱逐、端到端 credit 和公平性也未完成。
 
-尚未运行本轮构建或测试。执行后在这里记录命令、结果、局限和对应提交主题；不保存秘密值或数据库连接凭据。
+记忆注册表以完整 tenant/owner/persona/session scope 和独立稳定 MemoryId 定址；审阅组件校验 candidate revision 与 overlay revision，保留原命令身份及幂等重放结果。两组件已提交并通过异常原子性回归，提供 codec、未封口事件和回放折叠，不提供提交证明。调用方仍须鉴权、使用原始认证身份并先持久提交事实，再按流序折叠；legacy 导出也不会自动写入旧 Store。组件通过不代表整个版本化结构/增量重建或业务迁移已完成。
 
-## 阻塞
+Admission/Quota 服务层接线仍需可信定价版本、完整命令 ticket、原子预留/结算与重试幂等。account 粒度为 tenant/partition/principal/unit；本地账户事务不构成跨分区总额度保证。跨分区托管/划拨须另行实现与验收，不能从现有配额端口或数据库校验推导已接通。
 
-尚未确认外部阻塞。本机编译链、PostgreSQL 服务及可用测试数据库正在只读核对。
+## 最新验证
+
+- **最终 Release 全量**：`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 均显式指向独立回环测试库，CTest **17/17 通过，92.28 s**，其中 `oly.pg` **28.90 s**；该轮实际 **701 个用例、374693 条断言，无 SKIP**。包含持久恢复最终修复与记忆异常原子性修复；扫描并发窗口已修复并完成最终复验。
+- **定向证据**：N1 API 40 个用例/35178 条断言；deadline 5/279；`[pool]` 14/4051（含既有 writer pool 用例）；memory identity 10/484；versioned review 11/638，两记忆组件独立复验 21/1122；最终 `[task_runner]` 26/2632（真实 PG 已启用）。各定向集合有自己的范围，不能相加后作为新增或全量用例总数。
+- **测试布局**：当前为 16 个普通分片加 `oly.pg`，使用独立工作目录，默认串行；门禁和 schema 通过 `OLY_SOURCE_ROOT`/`OLY_PG_SCHEMA_FILE` 定位。用例、断言及实际运行/SKIP 状态以当轮输出为准，不硬编码不可靠的源码声明总数。
+- **故障测试启用**：deadline/断连与 pool 故障用例分别要求显式 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、`dbname=oly_continuous_test` 的专用回环数据库；不设则显式 SKIP，不能拿普通 `OLY_PG_DSN` 的成功代替故障验收。故障注入不得指向业务库。
+- **构建与启动**：Release 完整编译及 24 项 pool/query 实际启动边界检查通过；中文路径的 MSVC showIncludes 编码已修复，完整构建后 `ninja -n` 报 no work。后续源码增量仍需各自编译验证。
+
+## 接续工作与约束
+
+1. **N1 收口**：Admission/Quota 接入可信定价版本、完整命令 ticket、原子预留/结算与重试幂等，明确 tenant/partition/principal/unit 账户范围；推进受控运维发放、生产装配和同语义容量证据，不宣称跨分区总额度。
+2. **N2 其余出口**：生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账和费用一次结算；冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描与 epoch recovery 已提交验收，N2 整体仍未完成。
+3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。
+4. **N4/N5**：在外部 HA 环境具备后单独验收故障切换、持久证据和备份恢复，再按域转换与退出旧路径。当前 `local_flush` 不扩张为生产 HA 承诺。
+
+当前未记录外部阻塞。已解决的构建编码、writer 通知收尾、客户端 deadline、连接池与启动配置、记忆异常原子性、持久恢复扫描及 epoch recovery 不再列作待实施项。旧路径的回执 claim 终生上限、全史恢复和拓扑耦合仍按 08 的边界推进。
+
+各批次明确文件所有权，保留已有成果；先审查与验收，再由主代理按用户授权提交。测试使用隔离工作目录及专用数据库，不持久化或记录凭据；提交、部署、推送或外部发布均按用户实际授权执行。
+
+## 关键历史证据
+
+以下保留问题定位与早期验收的出处，不替代上方最新状态。
+
+| 记录 | 证据与当前解释 |
+|---|---|
+| `9fb7e49` | 最初持续开发计划；现按当前状态与历史证据重整 |
+| 本机构建/数据库基线 | MSVC 14.51 + Ninja + vcpkg（Boost 1.91、Catch2 3.15）；独立 PostgreSQL 18.4 临时 cluster，回环地址、独立数据目录，不改既有数据库目录或系统服务；0001 schema 实际应用 |
+| 首轮全量 15/17 | fake WS 空帧源于权威历史补读后 fake 数据模型未同步，已修；另有 reflection SIGSEGV，随后通过 CDB 定位前一异步用例 writer notify 回投已销毁 io_context |
+| `3550128` | Host 排空 writer 通知、RAII 异常收尾及 gateway 生命周期修复已提交；相关两例组合连续 25 轮通过，每轮 2 个用例/25 条断言，普通分片及后续全量通过。测试残留进程引起的 LNK1104 已随清理/重建解决，不作当前阻塞 |
+| `1450db8` | N1 成员管理与可续传 HTTP/WS 已提交；40 个定向用例/35178 条断言通过。早期独立 PG 13.40 s 是当时证据，现已被最终全量覆盖 |
+| `9bc3b62` | durable dispatch/runner 与 0002/0003 已提交；早期全量 17/17、79.93 s，DB 时钟恢复追加 PG 17.42 s；该提交未包含后续扫描恢复、生产装配或结算 |
+| `8cc9398` | scoped recovery slot reserve 已提交；恢复容量在 claim 前预留，后续持久扫描/epoch recovery 由 `f98744d` 实现 |
+| `6c46e67` | 客户端逐查询期限与 UnknownCommit 已提交；故障测试证明等待有界且不误报确定失败 |
+| `52b441a` / `89f8db4` | scoped 稳定记忆身份重新落地，随后修复注册异常原子性；当前 10 个用例/484 条断言 |
+| `7108a75` / `e5143c9` | pool 及启动 pool/query 配置分别提交，24 项实际启动边界检查通过；早期 pool 轮 17/17、92.30 s（PG 27.72 s）仅为历史证据 |
+| `c0536b0` | 版本化审阅已提交并验收，11 个用例/638 条断言；与身份组件合计 21/1122，未接入旧运行时 |
+| 恢复首版与并发审查 | 首版全量曾 17/17、93.00 s（PG 28.81 s），698 个用例/374444 条断言、无 SKIP；随后发现扫描前并发恢复窗口，已修复并由最终复验覆盖，不再列作当前问题 |
+| `f98744d` | 持久恢复、0004 索引、完整 scope/attempt/generation/ACTIVE epoch 与 DB clock 校验、runner 共享恢复预算已提交；scope/真实 PG 覆盖扫描前/后并发恢复。最终 task_runner 26/2632，全量 17/17、92.28 s（PG 28.90 s），701 个用例/374693 条断言、无 SKIP，三项 DSN 均显式 |
+| UTF-8 构建修复 | GBK showIncludes 曾导致 Ninja 重复全量编译；统一 UTF-8 并重新生成规则后，完整依赖记录与 full `ninja -n` no work 已确认，不再仅是 core 实验 |

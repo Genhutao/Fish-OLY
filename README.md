@@ -12,10 +12,11 @@
 | [04-engineering.md](docs/04-engineering.md) | 工程与验收；区分现行门禁和目标要求 |
 | [05-memory.md](docs/05-memory.md) | 记忆现状与稳定身份、版本化结构、增量重建目标 |
 | [06-scale-architecture-audit.md](docs/06-scale-architecture-audit.md) | 历史基准、成本证据与本轮静态校正 |
-| [07-vnext-architecture.md](docs/07-vnext-architecture.md) | **目标架构契约**：C-ID～C-EVOLVE、事务、恢复、任务、分区与运维（未实现） |
+| [07-vnext-architecture.md](docs/07-vnext-architecture.md) | **目标架构契约**：C-ID～C-EVOLVE；N0 与后续局部切片已实现，整体未完成 |
 | [08-development-roadmap.md](docs/08-development-roadmap.md) | **当前路线**：N0–N5；旧 P 系列保留作历史记录 |
+| [09-continuous-development.md](docs/09-continuous-development.md) | **当前开发状态与关键历史证据**：切片验收、提交记录和剩余边界 |
 
-文档使用顺序：07 定义目标契约，08 定义实施依赖；01–06 描述现状和历史证据。待验证选型、历史基准与设计目标均不代表已完成能力或 SLA。
+文档使用顺序：07 定义目标契约，08 定义实施依赖，09 记录当前状态与验收证据；01–06 描述现状和历史证据。待验证选型、历史基准与设计目标均不代表已完成能力或 SLA。
 
 源码注释中的 `NN §X` 是按上述文档内保留的原章节编号定位（例如 `01 §2` = 01-architecture.md 的第 01 章第 2 节）。
 
@@ -52,21 +53,40 @@ oly-engine/
 依赖走 vcpkg 清单（`catch2`、`boost-asio/beast/json`、`spdlog`）。在 VS x64 Native Tools 命令行中：
 
 ```bat
+chcp 65001
+set VSLANG=1033
 set VCPKG_ROOT=D:\Player\VS\vcpkg
 cmake --preset win-debug
 cmake --build --preset win-debug
 ctest --preset win-debug
 ```
 
+配置和编译应使用同一 UTF-8 控制台，特别是源码路径含中文时；否则 MSVC `/showIncludes` 的依赖前缀与路径编码可能不一致，导致 Ninja 重复全量编译或漏记依赖。旧构建目录切换编码后先重新配置，再完成一次构建；随后用 `ninja -n` 确认没有意外重编译。
+
 Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && ctest --preset linux-debug`。
 
-Boost 是主构建硬依赖；启用测试（默认）时缺少 Catch2 3 会在配置阶段失败，只有显式 `-DOLY_BUILD_TESTS=OFF` 才允许无测试构建。验收前用 `ctest --preset win-release -N` 确认测试已注册。预设见 `CMakePresets.json`；默认警告即错误。PostgreSQL/libpq 是可选依赖：找到时编译 `src/cell_pg` 集成测试，设置 `OLY_PG_DSN` 后才实际连接数据库，否则用例显式 SKIP。
+Boost 是主构建硬依赖；启用测试（默认）时缺少 Catch2 3 会在配置阶段失败，只有显式 `-DOLY_BUILD_TESTS=OFF` 才允许无测试构建。验收前用 `ctest --preset win-release -N` 确认测试已注册。预设见 `CMakePresets.json`；默认警告即错误。PostgreSQL/libpq 是可选依赖：找到时编译 `src/cell_pg` 集成测试，设置 `OLY_PG_DSN` 后才实际连接数据库，否则用例显式 SKIP。deadline/断连/连接池故障测试还须分别显式设置 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、库名 `oly_continuous_test` 的专用回环测试库；不得将故障注入指向业务库。只设置 `OLY_PG_DSN` 不代表这些故障用例已实际运行。
+
+Cell N1 后端默认关闭；设置 `OLY_CELL_DSN` 后 `server_main` 在启动期打开 PostgreSQL CellService，并要求 `OLY_CELL_TENANT`、`OLY_CELL_OWNER_CELL`、`OLY_CELL_OWNER_EPOCH`、`OLY_CELL_SIGNING_GENERATION`（正整数）与固定的签发窗 `OLY_CELL_ISSUE_FROM_MS`/`OLY_CELL_ISSUE_UNTIL_MS`（非负 Unix 毫秒，跨度不超过 30 天），以及 `OLY_CELL_SIGNING_KEY`（64 位 hex）或 `OLY_CELL_SIGNING_KEY_FILE`。旧版的 `OLY_CELL_ISSUE_BEFORE_MS`/`OLY_CELL_ISSUE_WINDOW_MS` 滚动窗口已停止接受：它们的窗口上界会随重启时间漂移，使同 generation 的创建重放在重启后与已持久化的签发者行冲突。`OLY_CELL_KEY_REFERENCE` 必须与数据库中 `identity_issuers.key_reference` 一致。生产装配应预先发放分区 owner 与签发者窗口并保持 `OLY_CELL_BOOTSTRAP=0`；只有开发/受控引导可显式设置 `OLY_CELL_BOOTSTRAP=1`，让生成流时幂等补齐并校验这些权威行。HTTP 面为 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS 用 `subscribe_cell`（tenant/stream/since）先补发再 `sync`，随后接收实时事件。创建流必须显式提供非 nil 的 stream 与 command；响应丢失后原样重试两者，否则会落到新的命令身份。
+
+Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默认 1），`pool_acquire_timeout_ms` 为正数（默认 5000 ms），`client_query_timeout_ms` 为正数（默认 30000 ms）。打开时先连接并验证一个槽，其余槽懒连接；每笔事务独占一个槽，超时或协议异常后的坏连接回收。等槽采用独立预算，耗尽时在事务开始前报告 `cell.pool_exhausted`（写操作为 `NotCommitted`）。客户端 query 预算是每条查询（包括 COMMIT 与协议清理）的单调时钟绝对期限，不因响应字节到达续期，也不构成整笔事务预算；等槽和 connect 有各自预算。libpq 的 DNS/connect-start 仍可能同步阻塞，需要规避 DNS 阻塞时使用 conninfo `hostaddr`。
+
+`server_main` 提供以下启动配置，Release 编译及 24 项实际启动边界检查通过。这些变量在未设置 `OLY_CELL_DSN` 时也会导致启动拒绝。
+
+| 环境变量 | 默认值 | 启动允许范围 | 含义 |
+|---|---|---|---|
+| `OLY_CELL_CLIENT_QUERY_TIMEOUT_MS` | 30000 | 1..3600000 | 每条查询客户端绝对预算（ms），含 COMMIT |
+| `OLY_CELL_POOL_SIZE` | 1 | 1..64 | 固定事务连接槽上限 |
+| `OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS` | 5000 | 1..600000 | 等待连接槽的独立预算（ms） |
 
 ## 当前状态
 
 - 现行版本已支持同进程会话迁移和跨节点交接；后者不是带写权栅栏的生产 HA。身份多片仍暂缓。开放与生态范围见 [03-decisions.md §22](docs/03-decisions.md)。
-- 后续开发按 [架构契约](docs/07-vnext-architecture.md) 和 [N0–N5 路线](docs/08-development-roadmap.md) 收敛为稳定分区、单一生产提交协议、可驱逐执行缓存与持久任务。**N0 已完成并验证**：完整强类型身份（快照 v5）、Cell 事务契约与 schema、命令身份，以及真实 PostgreSQL CellStore 适配器。N1 服务纵向切片进行中。
-- PostgreSQL 适配器通过 8 个真实事务集成用例（admit/commit/lookup/history/authority、配额、ACL 撤权、版本/epoch 拒绝、COMMIT 断连 `UnknownCommit`）。它只声明本机 `local_flush`，不构成生产 HA；连接池、COMMIT deadline 与 HA 证据仍待验证。
-- 已修复：完整身份比较、统一写入背压与 fail-stop、配置原子发布、可回滚启动、Windows 端口占用检测、回执窗口部分边界。仍待修复：回执 claim 终生上限、全史恢复与拓扑耦合等，见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
-- 全量回归由 CTest 运行 16 个独立分片（单测、黄金回放、门禁和 PG 集成）；分片默认串行。最新用例及断言数以本次运行输出为准。
+- 后续开发按 [架构契约](docs/07-vnext-architecture.md)、[N0–N5 路线](docs/08-development-roadmap.md) 和 [持续开发记录](docs/09-continuous-development.md) 收敛为稳定分区、单一生产提交协议、可驱逐执行缓存与持久任务。**N0 已完成并验证**；N1 的真实 PostgreSQL CellService/HTTP/WS 纵向切片已验收，N2/N3 整体仍未完成。
+- PostgreSQL CellStore 已覆盖 admit/commit/genesis/lookup/history/authority、配额、ACL、版本/epoch 校验及 TaskStore；客户端逐查询 deadline 与固定容量事务连接池已验收，COMMIT 发出后丢失回复仍返回 `UnknownCommit`，按原命令身份核对。`e5143c9` 已提交启动 pool/query 配置，Release 编译及 24 项实际启动边界检查通过。适配器只声明本机 `local_flush`；N4 的生产 HA、跨 Cell 与 N5 的离线迁移/旧路径退出均未完成。
+- 持久任务 dispatch 边界、迁移 0002/0003、有界 runner 与 scoped recovery slot 预留已提交。`f98744d` 已提交持久恢复扫描与 0004 索引：当前 epoch 可发现旧 owner claim，recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 交替优先处理本地过期 active 与持久扫描，共享 `max_recoveries_per_pump` 预算，每 pump 至多 1 次 scan 加预算次数的 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 的扫描前/后并发恢复覆盖。生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账、费用与冷热公平仍未完成。
+- 记忆身份注册的异常原子性修复已提交 `89f8db4`，当前 10 个用例/484 条断言；版本化 Edit/Delete/PinImportance/Restore 审阅已提交 `c0536b0`，11 个用例/638 条断言；两组件合计 21/1122。均未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交，N3 未完成。
+- Admission/Quota 服务层仍需接入可信定价版本、完整命令 ticket、原子预留/结算与重试幂等；account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。
+- 已修复：完整身份比较、统一写入背压与 fail-stop、配置原子发布、可回滚启动、Windows 端口占用检测、writer 通知收尾及中文路径构建依赖编码。回执 claim 终生上限、全史恢复与拓扑耦合等旧路径限制仍见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
+- 最终 Release 全量显式设置 `OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 指向独立回环测试库：CTest **17/17 通过，92.28 s**，其中 `oly.pg` **28.90 s**；该轮 **701 个用例、374693 条断言，无 SKIP**。数量仅对应本轮输出；完整构建后的 `ninja -n` 为 no work。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。

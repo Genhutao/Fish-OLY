@@ -1,6 +1,6 @@
 # OLY VNext · 架构契约
 
-**状态：目标契约，未实现、未完成容量或 HA 验收。修订：2026-12-12。** 本文约束后续设计与实现；现行代码的能力、例外和历史基准分别见 [02-runtime.md](02-runtime.md)、[06-scale-architecture-audit.md](06-scale-architecture-audit.md)。[08-development-roadmap.md](08-development-roadmap.md) 定义执行顺序。文档修订不改变当前 API、数据格式或部署行为。
+**状态：目标契约，N0 与后续局部切片已实现；整体架构、容量与 HA 尚未完成验收。修订：2026-12-12。** 本文约束后续设计与实现；现行代码的能力、例外和历史基准分别见 [02-runtime.md](02-runtime.md)、[06-scale-architecture-audit.md](06-scale-architecture-audit.md)。[08-development-roadmap.md](08-development-roadmap.md) 定义执行顺序，[09-continuous-development.md](09-continuous-development.md) 记录当前状态与关键验收证据。文档修订不改变当前 API、数据格式或部署行为。
 
 本文中的“必须 / 不得”是验收要求，“建议 / 候选”是可替换设计。契约编号用于追踪代码和行为测试，不要求复制本文的对象、表名或线程布局。旧实现和旧测试不自动构成兼容义务；已对外发布的行为通过显式版本和迁移处理。
 
@@ -161,6 +161,14 @@ reactor 和活跃 lane 不执行同步磁盘、全史重放、长计算或阻塞
 
 应用变更或生成大事实批之前取得下游额度；所有模式统一背压，不把积压从有界队列搬到 pending vector。拒绝发生在持久受理之前；已持久受理任务保留可恢复状态。批次同时受条数、字节和最大等待限制，后台 backlog、WAL、投影与归档积压也纳入容量。过载先合并可重算工作，再拒绝新请求，报告原因、重试策略和实际水位。
 
+### 4.4 当前 PostgreSQL 预算切片（已验收边界）
+
+`PostgresStoreOptions` 已提供固定容量连接池：`pool_size` 范围 1..64、默认 1，`pool_acquire_timeout_ms` 必须为正数、默认 5000 ms。打开时连接并验证首槽，其余槽懒连接；一次操作在整笔事务内独占槽位，坏连接回收后重连。等槽超时在事务发送前返回 `cell.pool_exhausted`，写操作归为 `NotCommitted`；不能把它解释为 COMMIT 未知。
+
+`client_query_timeout_ms` 必须为正数、默认 30000 ms，对每条查询（含 COMMIT 与协议清理）使用单调时钟绝对预算，响应持续到达不延长期限。它不是整笔事务预算；pool 等槽预算和 connect 预算独立。COMMIT 发出后超时/断连且缺乏确定证据时仍为 `UnknownCommit`，须按原命令身份核对。libpq 在 DNS/connect-start 阶段仍可能同步阻塞，需规避 DNS 阻塞时配置 `hostaddr`；该切片不证明所有调用均无阻塞，也不构成端到端延迟或 HA 保证。
+
+定向 `[pool]` 14 个用例、4051 条断言包含既有 writer pool 测试，并非 14 个新增 PostgreSQL 用例；deadline 定向 5 个用例、279 条断言。故障测试仅在显式专用回环测试库上启用，详情见 09。
+
 ## 5. 查询、订阅与权限
 
 查询服务按索引分页读取权威范围或有来源水位的投影，不要求 actor 常驻。分页锚定上界、格式版本和权限域；历史 `at_seq` 使用合法检查点加有界折叠，超预算转重建任务或明确返回期限/保留范围。不能把截断结果伪装成完整历史。
@@ -263,12 +271,17 @@ liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢�
 
 ## 10. 决策状态与变更规则
 
-| 项目 | 本次决定 | 尚需实现或验证 |
+| 项目 | 本次决定 | 当前证据与尚需实现或验证 |
 |---|---|---|
-| 权威与执行 | 分区事务、稳定虚拟分区、可驱逐执行缓存 | 契约/schema/端口/所有权代数已实现；冷热执行、驱逐与任务闭环待做 |
-| 存储 | PostgreSQL 为首个生产候选；原生布局退出多套生产协议竞争 | `src/cell_pg` 已实现真实事务端口，8 个集成用例通过；同语义基准、容量、连接池、COMMIT deadline 与最终选型待验证 |
-| HA | 复用成熟存储/HA；停止扩张现有自研 quorum | 确认级别、证据方式、fencing 与接管演练；当前适配器仅声明 `local_flush`，不构成 HA |
-| 回执与任务 | 持久有效期身份、窗口索引和可恢复外部任务 | 回执/admit/commit 已有真实事务；TaskStore claim/recover、unknown 对账及费用协议待做 |
-| 兼容 | 受测接口版本和离线转换；不长期双写 | 数据歧义处理、迁移工具、删除旧路径条件 |
+| 权威与执行 | 分区事务、稳定虚拟分区、可驱逐执行缓存 | N0 已完成；N1 CellService/HTTP/WS 纵向切片已验收；dispatch/runner、scoped recovery slot 预留与持久恢复已提交，生产 worker 装配、业务模型任务、冷热执行/驱逐与公平性仍待做，N2 整体未完成 |
+| 存储 | PostgreSQL 为首个生产候选；原生布局退出多套生产协议竞争 | 真实事务、genesis、TaskStore、逐查询 deadline 与固定事务连接池已验收；`e5143c9` 启动 pool/query 配置编译及 24 项实际启动边界通过；query 与等槽独立计时，不保证整笔事务期限；同语义基准、容量与最终选型待验证 |
+| HA | 复用成熟存储/HA；停止扩张现有自研 quorum | 确认级别、证据方式、fencing 与接管演练未完成；当前适配器仅声明 `local_flush`，N4 未完成 |
+| 回执与任务 | 持久有效期身份、窗口索引和可恢复外部任务 | `9bc3b62` 已提交 0002/0003、intent/sent/unknown 与 runner，`8cc9398` 补齐 scoped recovery slot；`f98744d` 已提交恢复扫描、epoch recovery 和 0004 索引，当前 epoch 可发现旧 owner claim。recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 本地过期 active 轮询与持久扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 扫描前/后并发恢复；结果持久化/业务再验证、unknown 对账、费用结算与旧回执生命周期迁移仍待做 |
+| N1 对外装配 | REST 创建流、消息、成员 ACL 变更、历史/权威/回执查询；WS `subscribe_cell` 按 `since` 补发→`sync`→实时 | fake 与真实 PostgreSQL HTTP/WS 的创建、重放、成员管理、撤权、分页、完整回执和重启续传已验证，含 read-bit、确认重放通知与大消息订阅回归；定向 40 个用例、35178 条断言通过；运维发放、生产部署和跨 Cell 路由仍待验证 |
+| Admission/Quota 接线 | 可信定价版本、完整命令 ticket、原子预留/结算与重试幂等 | 服务层组合仍待做；account 粒度为 tenant/partition/principal/unit，不能据此宣称跨分区总额度；跨分区托管/划拨须另行实现与验收 |
+| 记忆与审阅 | 稳定身份、版本化人工覆盖与增量派生 | `52b441a` 已提交 scoped MemoryId 注册/legacy 映射，`89f8db4` 修复注册异常原子性（10 个用例/484 条断言）；`c0536b0` 已提交版本化审阅（11/638），两组件 21/1122。两者未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
+| 兼容 | 受测接口版本和离线转换；不长期双写 | 数据歧义处理、迁移工具和旧路径退出仍待做，N5 未完成 |
+
+最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、92.28 s（PG 28.90 s），该轮实际 701 个用例、374693 条断言，无 SKIP；具体启用条件与历史证据见 09。该轮通过不扩大生产装配、容量或 HA 保证。
 
 契约调整需写明被替代编号、业务原因、故障/资源影响、schema/API 迁移和验收变化。性能实现可替换，持久承诺不能静默降低。待验证项在冻结前保持显式，不能用文档中的设计名称宣称实现已完成。
