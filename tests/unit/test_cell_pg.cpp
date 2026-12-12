@@ -277,9 +277,10 @@ IdentitySigningKey signer_for(const World& world) {
     return signer;
 }
 
-World seed_world(Fixture& fixture) {
+World seed_world(Fixture& fixture, std::optional<StreamKey> stream = std::nullopt) {
     World world;
-    world.stream = {fixture.next_id<TenantId>(), fixture.next_id<StreamId>()};
+    world.stream = stream.value_or(
+        StreamKey{fixture.next_id<TenantId>(), fixture.next_id<StreamId>()});
     world.writer = fixture.next_id<PrincipalId>();
     world.reader = fixture.next_id<PrincipalId>();
     world.revoked = fixture.next_id<PrincipalId>();
@@ -356,7 +357,8 @@ World seed_world(Fixture& fixture) {
                "INSERT INTO oly_cell.identity_issuers "
                "(tenant_id, generation, key_reference, issue_from_ms, issue_until_ms, "
                "max_window_ms, issuance_enabled) "
-               "VALUES ($1, 1, 'test-key', $2, $3, 7200000, true)",
+               "VALUES ($1, 1, 'test-key', $2, $3, 7200000, true) "
+               "ON CONFLICT (tenant_id, generation) DO NOTHING",
                issuer);
     run_sql(fixture.conn, "COMMIT");
     return world;
@@ -1123,6 +1125,18 @@ TEST_CASE("PostgreSQL quota reservation and settlement stay in one transaction",
     valid.principal = world.writer;
     valid.unit = "credit";
     valid.amount = 100;
+    SECTION("command principal pays") {}
+    SECTION("another principal pays for asynchronous work") {
+        valid.principal = world.reader;
+        Args payer;
+        payer.add_id(world.stream.tenant);
+        payer.add_i32(static_cast<std::int32_t>(world.partition.value));
+        payer.add_id(valid.principal);
+        run_params(fixture->conn,
+            "INSERT INTO oly_cell.quota_accounts "
+            "(tenant_id, partition_id, principal_id, unit, limit_amount) "
+            "VALUES ($1, $2, $3, 'credit', 1000)", payer);
+    }
     BatchOptions reserve;
     reserve.facts = 0;
     reserve.reservation = valid;
@@ -1148,7 +1162,7 @@ TEST_CASE("PostgreSQL quota reservation and settlement stay in one transaction",
     Args quota_query;
     quota_query.add_id(world.stream.tenant);
     quota_query.add_i32(static_cast<std::int32_t>(world.partition.value));
-    quota_query.add_id(world.writer);
+    quota_query.add_id(valid.principal);
     auto quota = run_params(fixture->conn,
         "SELECT reserved_amount, used_amount FROM oly_cell.quota_accounts "
         "WHERE tenant_id = $1 AND partition_id = $2 AND principal_id = $3 AND unit = 'credit'",
@@ -1159,12 +1173,110 @@ TEST_CASE("PostgreSQL quota reservation and settlement stay in one transaction",
     Args charge;
     charge.add_id(world.stream.tenant);
     charge.add_id(valid.ticket);
+    charge.add_i32(static_cast<std::int32_t>(world.partition.value));
+    charge.add_id(valid.principal);
+    charge.add_id(world.writer);
+    charge.add_id(world.stream.stream);
+    charge.add(command.identity.key.action);
+    charge.add_id(command.identity.key.command);
     auto row = run_params(fixture->conn,
-        "SELECT state::text, actual_amount FROM oly_cell.charge_reservations "
+        "SELECT state::text, actual_amount, "
+        "partition_id = $3 AND principal_id = $4 AND origin_principal_id = $5 "
+        "AND stream_id = $6 AND origin_action = $7 AND origin_command_id = $8 "
+        "FROM oly_cell.charge_reservations "
         "WHERE tenant_id = $1 AND ticket_id = $2",
         charge);
     REQUIRE(text_at(row, 0, 0) == "settled");
     REQUIRE(i64_at(row, 0, 1) == 40);
+    REQUIRE(text_at(row, 0, 2) == "t");
+}
+
+TEST_CASE("PostgreSQL quota settlement rejects tickets from another resource atomically",
+          "[integration][cell_pg][quota]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto source = seed_world(*fixture);
+    StreamKey target_stream{source.stream.tenant, source.stream.stream};
+    bool same_partition = false;
+    SECTION("another stream in the same partition") { same_partition = true; }
+    SECTION("another stream in a different partition") { same_partition = false; }
+    // Find a real hash collision rather than bypassing the partition constraints.
+    bool found = false;
+    for (std::size_t i = 0; i < 1048576; ++i) {
+        target_stream.stream = fixture->next_id<StreamId>();
+        if (target_stream.stream != source.stream.stream &&
+            (partition_for(target_stream) == source.partition) == same_partition) {
+            found = true;
+            break;
+        }
+    }
+    REQUIRE(found);
+    auto target = seed_world(*fixture, target_stream);
+    REQUIRE(target.stream.tenant == source.stream.tenant);
+    REQUIRE(target.stream.stream != source.stream.stream);
+    REQUIRE((target.partition == source.partition) == same_partition);
+
+    auto reserve_command = new_command(*fixture, source, source.now_ms,
+                                       source.now_ms + 60000, "reserve-source");
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(fixture->store->admit(
+        admission_for(source, reserve_command, source.version, source.now_ms))));
+    ChargeReservation original;
+    original.ticket = fixture->next_id<TicketId>();
+    original.principal = source.writer;
+    original.unit = "credit";
+    original.amount = 100;
+    BatchOptions reserve;
+    reserve.facts = 0;
+    reserve.reservation = original;
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(fixture->store->commit(
+        make_batch(*fixture, source, reserve_command, source.version, source.now_ms, reserve))));
+
+    auto command = new_command(*fixture, target, target.now_ms,
+                               target.now_ms + 60000, "settle-foreign-ticket");
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(fixture->store->admit(
+        admission_for(target, command, target.version, target.now_ms))));
+    // Compare complete tenant rows, including both payers and both stream heads.
+    const auto snapshot = [&] {
+        std::vector<std::string> rows;
+        Args tenant;
+        tenant.add_id(source.stream.tenant);
+        for (const char* table : {"quota_accounts", "charge_reservations", "receipts",
+                                  "inbox", "stream_heads", "facts", "acl", "tasks", "outbox"}) {
+            const std::string sql =
+                "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), "
+                "'[]'::jsonb)::text FROM oly_cell." + std::string(table) +
+                " t WHERE tenant_id = $1";
+            auto result = run_params(fixture->conn, sql.c_str(), tenant);
+            REQUIRE(PQntuples(result) == 1);
+            rows.push_back(text_at(result, 0, 0));
+        }
+        return rows;
+    };
+    const auto before = snapshot();
+    for (const auto state : {ReservationState::settled, ReservationState::released}) {
+        CAPTURE(same_partition, state == ReservationState::settled);
+        ChargeSettlement settlement;
+        settlement.ticket = original.ticket;
+        settlement.state = state;
+        if (state == ReservationState::settled) settlement.actual = 40;
+        ChargeReservation local;
+        local.ticket = fixture->next_id<TicketId>();
+        local.principal = target.writer;
+        local.unit = "credit";
+        local.amount = 7;
+        BatchOptions options;
+        options.full = true;
+        options.state = "must-roll-back";
+        options.acl_change = true;
+        options.reservation = local;
+        options.settlement = settlement;
+        auto rejected = fixture->store->commit(
+            make_batch(*fixture, target, command, target.version, target.now_ms, options));
+        REQUIRE(std::holds_alternative<NotCommitted>(rejected));
+        REQUIRE(std::get<NotCommitted>(rejected).reason.code == "cell.invalid_settlement");
+        REQUIRE(receipt_state(fixture->conn, command) == "accepted");
+        REQUIRE(snapshot() == before);
+    }
 }
 
 TEST_CASE("PostgreSQL COMMIT disconnect after send is UnknownCommit and reconcilable",

@@ -889,7 +889,8 @@ constexpr const char* kQuotaLockSql =
     "WHERE tenant_id = $1 AND partition_id = $2 AND principal_id = $3 AND unit = $4 FOR UPDATE";
 
 constexpr const char* kReservationMetaSql =
-    "SELECT partition_id, principal_id, unit, state::text FROM oly_cell.charge_reservations "
+    "SELECT partition_id, principal_id, unit, state::text, stream_id "
+    "FROM oly_cell.charge_reservations "
     "WHERE tenant_id = $1 AND ticket_id = $2";
 
 // Locks every quota account touched by the batch in deterministic (partition, principal,
@@ -931,8 +932,15 @@ Result<void> lock_quota_scope(PgConn& conn, const CommitBatch& batch,
         }
         auto meta_partition = i64_at(meta->get(), 0, 0);
         auto meta_principal = id_at<PrincipalId>(meta->get(), 0, 1);
+        auto meta_stream = id_at<StreamId>(meta->get(), 0, 4);
         if (!meta_partition) return unexpected(meta_partition.error());
         if (!meta_principal) return unexpected(meta_principal.error());
+        if (!meta_stream) return unexpected(meta_stream.error());
+        if (*meta_partition != partition || *meta_stream != batch.identity.key.resource.stream) {
+            return unexpected(err("cell.invalid_settlement", "ticket belongs to another resource"));
+        }
+        // A later command on this stream may settle asynchronous work. Lock the
+        // reservation's payer account, which need not belong to that command's principal.
         AccountKey key{static_cast<std::int32_t>(*meta_partition), raw_id(*meta_principal),
                        text_at(meta->get(), 0, 2)};
         required.emplace(key, 0);
