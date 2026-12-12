@@ -1,8 +1,8 @@
 #include "oly/core/hash.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
-#include <vector>
 
 namespace oly {
 namespace {
@@ -21,28 +21,59 @@ constexpr std::array<uint32_t, 64> kRoundK = {
 
 uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 
-std::vector<std::byte> padded(const std::span<const std::byte> data) {
-    const uint64_t bit_len = static_cast<uint64_t>(data.size()) * 8;
-    std::vector<std::byte> msg(data.begin(), data.end());
-    msg.push_back(std::byte{0x80});
-    while (msg.size() % 64 != 56) msg.push_back(std::byte{0x00});
-    for (int i = 7; i >= 0; --i) msg.push_back(std::byte{static_cast<uint8_t>((bit_len >> (8 * i)) & 0xFFu)});
-    return msg;
-}
+class Sha256State {
+public:
+    void update(std::span<const std::byte> data) {
+        // SHA-256 encodes the bit length modulo 2^64. Keep that arithmetic
+        // unsigned, without ever adding the sizes of separate input spans.
+        bit_len_ += static_cast<uint64_t>(data.size()) * uint64_t{8};
+        if (tail_size_ != 0 && !data.empty()) {
+            const std::size_t take = std::min(data.size(), 64 - tail_size_);
+            std::memcpy(tail_.data() + tail_size_, data.data(), take);
+            tail_size_ += take;
+            data = data.subspan(take);
+            if (tail_size_ == 64) {
+                compress(tail_.data());
+                tail_size_ = 0;
+            }
+        }
+        while (data.size() >= 64) {
+            compress(data.data());
+            data = data.subspan(64);
+        }
+        if (!data.empty()) {
+            std::memcpy(tail_.data(), data.data(), data.size());
+            tail_size_ = data.size();
+        }
+    }
 
-}   // namespace
+    ContentId finish() {
+        tail_[tail_size_++] = std::byte{0x80};
+        const std::size_t padded_size = tail_size_ <= 56 ? 64 : 128;
+        std::fill(tail_.begin() + tail_size_, tail_.begin() + padded_size, std::byte{0});
+        for (std::size_t i = 0; i < 8; ++i) {
+            tail_[padded_size - 1 - i] = std::byte{static_cast<uint8_t>(bit_len_ >> (8 * i))};
+        }
+        compress(tail_.data());
+        if (padded_size == 128) compress(tail_.data() + 64);
 
-ContentId sha256(const std::span<const std::byte> data) {
-    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+        ContentId out{};
+        for (std::size_t i = 0; i < 8; ++i) {
+            for (int k = 3; k >= 0; --k) {
+                out.bytes[i * 4 + static_cast<std::size_t>(3 - k)] =
+                    std::byte{static_cast<uint8_t>((h[i] >> (8 * k)) & 0xFFu)};
+            }
+        }
+        return out;
+    }
 
-    const std::vector<std::byte> msg = padded(data);
-    std::array<uint32_t, 64> w{};
-    for (std::size_t off = 0; off < msg.size(); off += 64) {
+private:
+    void compress(const std::byte* block) {
+        std::array<uint32_t, 64> w{};
         for (std::size_t t = 0; t < 16; ++t) {
             uint32_t v = 0;
             for (std::size_t k = 0; k < 4; ++k) {
-                v = (v << 8) | std::to_integer<uint32_t>(msg[off + t * 4 + k]);
+                v = (v << 8) | std::to_integer<uint32_t>(block[t * 4 + k]);
             }
             w[t] = v;
         }
@@ -68,21 +99,26 @@ ContentId sha256(const std::span<const std::byte> data) {
         h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
     }
 
-    ContentId out{};
-    for (std::size_t i = 0; i < 8; ++i) {
-        for (int k = 3; k >= 0; --k) {
-            out.bytes[i * 4 + static_cast<std::size_t>(3 - k)] = std::byte{static_cast<uint8_t>((h[i] >> (8 * k)) & 0xFFu)};
-        }
-    }
-    return out;
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    std::array<std::byte, 128> tail_{};
+    std::size_t tail_size_ = 0;
+    uint64_t bit_len_ = 0;
+};
+
+}   // namespace
+
+ContentId sha256(const std::span<const std::byte> data) {
+    Sha256State state;
+    state.update(data);
+    return state.finish();
 }
 
 ContentId chain_hash(const ContentId& prev, const std::span<const std::byte> canonical) {
-    std::vector<std::byte> buf;
-    buf.reserve(prev.bytes.size() + canonical.size());
-    buf.insert(buf.end(), prev.bytes.begin(), prev.bytes.end());
-    buf.insert(buf.end(), canonical.begin(), canonical.end());
-    return sha256(buf);
+    Sha256State state;
+    state.update(prev.bytes);
+    state.update(canonical);
+    return state.finish();
 }
 
 uint32_t crc32c(const std::span<const std::byte> data, uint32_t crc) {
