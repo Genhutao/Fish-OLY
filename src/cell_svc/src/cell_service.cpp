@@ -208,40 +208,32 @@ GenesisOutcome CellService::create_stream(const CreateStreamRequest& request) {
     return impl_->store->create_stream(genesis);
 }
 
-AppendOutcome CellService::append_message(const AppendMessageRequest& request) {
-    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
-        request.sender.is_nil() || request.action.empty() || request.action.size() > 128 ||
-        request.kind.empty() || request.kind.size() > 128 ||
-        request.payload.size() > max_fact_payload ||
-        request.canonical_input.size() > max_canonical_input ||
-        request.required_permissions == 0 ||
-        (request.required_permissions & forbidden_permission_bit) != 0) {
-        return NotCommitted{err("cell.invalid_command", "invalid append request")};
-    }
+namespace {
 
-    const CommandId command =
-        request.command.is_nil() ? impl_->next_id<CommandId>() : request.command;
+// Both service commands keep identity/digest/event outside the version retry loop.
+AppendOutcome execute_append(const CellServiceOptions& options, PostgresCellStore& store,
+                             const AppendMessageRequest& request,
+                             const CanonicalRequest& canonical,
+                             const std::vector<AclChange>& acl = {}) {
+    const CommandId command = request.command;
     const std::int64_t issued_at = command_issued_at(command);
     const CommandKey key{request.stream, request.sender, request.action, command};
-    auto issued = issue_for(impl_->options, key, issued_at);
+    auto issued = issue_for(options, key, issued_at);
     if (!issued) return NotCommitted{issued.error()};
 
-    CanonicalRequest canonical{1, {}};
-    canonical.fields.push_back({"kind", bytes_of(request.kind)});
-    canonical.fields.push_back({"payload", request.payload});
     auto digest = digest_request(key, canonical);
     if (!digest) return NotCommitted{digest.error()};
 
-    auto retain_until = add_ms(issued_at, impl_->options.receipt_retention_ms);
+    auto retain_until = add_ms(issued_at, options.receipt_retention_ms);
     if (!retain_until) return NotCommitted{retain_until.error()};
     const EventId event_id = EventId::from_bytes(command.bytes());
     const std::vector<std::byte> canonical_input =
         request.canonical_input.empty() ? request.payload : request.canonical_input;
 
     Error last_conflict;
-    for (std::uint32_t attempt = 1; attempt <= impl_->options.max_append_attempts; ++attempt) {
-        auto authority = impl_->store->authority(request.stream, request.sender,
-                                                 request.required_permissions);
+    for (std::uint32_t attempt = 1; attempt <= options.max_append_attempts; ++attempt) {
+        auto authority = store.authority(request.stream, request.sender,
+                                         request.required_permissions);
         if (!authority) return NotCommitted{authority.error()};
 
         AdmissionRequest admission;
@@ -253,7 +245,7 @@ AppendOutcome CellService::append_message(const AppendMessageRequest& request) {
         admission.execution_deadline = issued->admission_until;
         admission.canonical_input = canonical_input;
 
-        auto admitted = impl_->store->admit(admission);
+        auto admitted = store.admit(admission);
         if (std::holds_alternative<UnknownCommit>(admitted)) {
             return std::get<UnknownCommit>(std::move(admitted));
         }
@@ -293,8 +285,9 @@ AppendOutcome CellService::append_message(const AppendMessageRequest& request) {
         fact.kind = request.kind;
         fact.payload = request.payload;
         batch.facts.push_back(std::move(fact));
+        batch.acl = acl;
 
-        auto committed = impl_->store->commit(batch);
+        auto committed = store.commit(batch);
         if (std::holds_alternative<UnknownCommit>(committed)) {
             return std::get<UnknownCommit>(std::move(committed));
         }
@@ -318,8 +311,53 @@ AppendOutcome CellService::append_message(const AppendMessageRequest& request) {
         return NotCommitted{err("cell.retry_budget_exhausted", "append version retry budget exhausted")};
     }
     last_conflict.message = "append retry budget exhausted after " +
-                            std::to_string(impl_->options.max_append_attempts) + " attempts";
+                            std::to_string(options.max_append_attempts) + " attempts";
     return NotCommitted{std::move(last_conflict)};
+}
+
+} // namespace
+
+AppendOutcome CellService::append_message(const AppendMessageRequest& request) {
+    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
+        request.sender.is_nil() || request.action.empty() || request.action.size() > 128 ||
+        request.kind.empty() || request.kind.size() > 128 ||
+        request.payload.size() > max_fact_payload ||
+        request.canonical_input.size() > max_canonical_input ||
+        request.required_permissions == 0 ||
+        (request.required_permissions & forbidden_permission_bit) != 0) {
+        return NotCommitted{err("cell.invalid_command", "invalid append request")};
+    }
+    auto effective = request;
+    if (effective.command.is_nil()) effective.command = impl_->next_id<CommandId>();
+    effective.required_permissions |= message_write_permission;
+    CanonicalRequest canonical{1, {}};
+    canonical.fields.push_back({"kind", bytes_of(request.kind)});
+    canonical.fields.push_back({"payload", request.payload});
+    return execute_append(impl_->options, *impl_->store, effective, canonical);
+}
+
+AppendOutcome CellService::change_member(const ChangeMemberRequest& request) {
+    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
+        request.actor.is_nil() || request.member.is_nil() || request.command.is_nil() ||
+        (request.permissions & forbidden_permission_bit) != 0) {
+        return NotCommitted{err("cell.invalid_command", "invalid member change request")};
+    }
+    const std::vector<AclChange> acl{{request.member, request.permissions}};
+    // A stable, unambiguous representation is both the audit fact/result and inbox input.
+    // Digest binds the actual ACL mutation rather than caller-supplied descriptive bytes.
+    const auto payload = bytes_of(acl_digest_value(acl));
+    AppendMessageRequest append;
+    append.stream = request.stream;
+    append.sender = request.actor;
+    append.command = request.command;
+    append.required_permissions = member_manage_permission;
+    append.action = member_change_action;
+    append.kind = default_member_changed_kind;
+    append.payload = payload;
+    CanonicalRequest canonical{1, {}};
+    canonical.fields.push_back({"acl", payload});
+    canonical.fields.push_back({"kind", bytes_of(append.kind)});
+    return execute_append(impl_->options, *impl_->store, append, canonical, acl);
 }
 
 Result<AuthorityRead> CellService::authority(const StreamKey& stream, PrincipalId reader,

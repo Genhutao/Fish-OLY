@@ -6,6 +6,19 @@ target_include_directories(oly_app
 target_compile_features(oly_app INTERFACE cxx_std_20)
 target_link_libraries(oly_app INTERFACE Oly::log oly_warnings)
 
+# Shared Cell HTTP assembly. Keep the adapter in one library so server and tests
+# exercise the same object code. api headers are sufficient; no API runtime dependency.
+if(TARGET Oly::cell_svc)
+    add_library(oly_cell_gateway STATIC src/cell_service_gateway.cpp)
+    add_library(Oly::cell_gateway ALIAS oly_cell_gateway)
+    target_compile_features(oly_cell_gateway PUBLIC cxx_std_20)
+    target_include_directories(oly_cell_gateway PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/api/include>)
+    target_link_libraries(oly_cell_gateway PUBLIC Oly::app Oly::cell_svc)
+    target_link_libraries(oly_cell_gateway PRIVATE Oly::warnings)
+endif()
+
 add_executable(oly src/main.cpp)
 target_compile_features(oly PRIVATE cxx_std_20)
 target_compile_definitions(oly PRIVATE OLY_VERSION_STRING="${PROJECT_VERSION}")
@@ -21,6 +34,11 @@ if(TARGET Boost::json)
         target_compile_definitions(oly-server PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
     target_link_libraries(oly-server PRIVATE Oly::api Oly::app Oly::warnings)
+    # Optional Cell N1 HTTP assembly: only when the PostgreSQL-backed service is built.
+    if(TARGET Oly::cell_gateway)
+        target_link_libraries(oly-server PRIVATE Oly::cell_gateway)
+        target_compile_definitions(oly-server PRIVATE OLY_HAS_CELL_SVC=1)
+    endif()
     if(MSVC)
         target_compile_definitions(oly-server PRIVATE _WIN32_WINNT=0x0601)
     endif()

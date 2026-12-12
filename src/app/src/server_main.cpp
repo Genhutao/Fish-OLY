@@ -4,6 +4,12 @@
 #include <oly/api/server.hpp>
 #include <oly/app/budget.hpp>
 #include <oly/app/startup_config.hpp>
+
+#if defined(OLY_HAS_CELL_SVC)
+#include <oly/api/cell_gateway.hpp>
+#include <oly/app/cell_service_gateway.hpp>
+#include <oly/cell_svc/cell_service.hpp>
+#endif
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/domain/domain.hpp>
@@ -16,6 +22,7 @@
 #include <oly/session/deliberation.hpp>
 #include <oly/skill/skill.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -56,6 +63,187 @@ std::size_t size_from_env(const char* name, const std::size_t def,
                           const std::size_t lo, const std::size_t hi) {
     return app::startup::unsigned_or_default<std::size_t>(name, std::getenv(name), def, lo, hi);
 }
+
+const char* configured_cell_dsn() {
+    const char* dsn = std::getenv("OLY_CELL_DSN");
+    if (dsn != nullptr) {
+        if (*dsn == '\0') app::startup::reject("OLY_CELL_DSN", "must not be empty");
+        return dsn;
+    }
+    for (const char* name : {
+             "OLY_CELL_TENANT", "OLY_CELL_OWNER_CELL", "OLY_CELL_OWNER_EPOCH",
+             "OLY_CELL_SIGNING_KEY", "OLY_CELL_SIGNING_KEY_FILE", "OLY_CELL_SIGNING_GENERATION",
+             "OLY_CELL_ISSUE_FROM_MS", "OLY_CELL_ISSUE_UNTIL_MS", "OLY_CELL_ISSUE_BEFORE_MS",
+             "OLY_CELL_ISSUE_WINDOW_MS", "OLY_CELL_MAX_WINDOW_MS", "OLY_CELL_IDENTITY_WINDOW_MS",
+             "OLY_CELL_CONNECT_TIMEOUT_S", "OLY_CELL_STATEMENT_TIMEOUT_MS", "OLY_CELL_LOCK_TIMEOUT_MS",
+             "OLY_CELL_MAX_APPEND_ATTEMPTS", "OLY_CELL_RECEIPT_RETENTION_MS", "OLY_CELL_BOOTSTRAP",
+             "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS"}) {
+        if (std::getenv(name) != nullptr) {
+            app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
+        }
+    }
+    return nullptr;
+}
+
+#if defined(OLY_HAS_CELL_SVC)
+std::int64_t required_cell_integer(const char* name, const std::int64_t lo) {
+    const char* text = std::getenv(name);
+    if (text == nullptr) app::startup::reject(name, "is required with OLY_CELL_DSN");
+    return static_cast<std::int64_t>(app::startup::parse_unsigned<std::uint64_t>(
+        name, text, static_cast<std::uint64_t>(lo),
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+}
+
+std::array<std::byte, 32> parse_cell_secret(std::string_view text) {
+    if (text.size() != 64) {
+        app::startup::reject("OLY_CELL_SIGNING_KEY", "must be exactly 64 hex characters");
+    }
+    const auto nib = [](const char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::array<std::byte, 32> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const int hi = nib(text[i * 2]);
+        const int lo = nib(text[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            app::startup::reject("OLY_CELL_SIGNING_KEY", "contains a non-hex character");
+        }
+        out[i] = static_cast<std::byte>((hi << 4) | lo);
+    }
+    return out;
+}
+
+std::optional<std::array<std::byte, 32>> read_cell_secret() {
+    const char* inline_key = std::getenv("OLY_CELL_SIGNING_KEY");
+    const char* key_file = std::getenv("OLY_CELL_SIGNING_KEY_FILE");
+    if (inline_key != nullptr && key_file != nullptr) {
+        app::startup::reject("OLY_CELL_SIGNING_KEY",
+                             "must not be combined with OLY_CELL_SIGNING_KEY_FILE");
+    }
+    if (inline_key != nullptr) return parse_cell_secret(inline_key);
+    if (key_file == nullptr) return std::nullopt;
+    if (*key_file == '\0') {
+        app::startup::reject("OLY_CELL_SIGNING_KEY_FILE", "must not be empty");
+    }
+    std::ifstream in(key_file, std::ios::binary);
+    if (!in) app::startup::reject("OLY_CELL_SIGNING_KEY_FILE", "cannot be opened");
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    return parse_cell_secret(text);
+}
+
+// Opens the CellService before the API server exists; a configured but unreachable cell
+// backend must fail startup rather than serve a surface that silently refuses every write.
+void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
+    (void)port;
+    const char* dsn = configured_cell_dsn();
+    if (dsn == nullptr) return;
+    const char* tenant_text = std::getenv("OLY_CELL_TENANT");
+    const char* cell_text = std::getenv("OLY_CELL_OWNER_CELL");
+    if (tenant_text == nullptr || *tenant_text == '\0') {
+        app::startup::reject("OLY_CELL_TENANT", "is required with OLY_CELL_DSN");
+    }
+    if (cell_text == nullptr || *cell_text == '\0') {
+        app::startup::reject("OLY_CELL_OWNER_CELL", "is required with OLY_CELL_DSN");
+    }
+    const auto tenant = cell::TenantId::from_string(tenant_text);
+    const auto owner_cell = cell::CellId::from_string(cell_text);
+    if (!tenant || tenant->is_nil()) {
+        app::startup::reject("OLY_CELL_TENANT", "must be a non-nil ULID");
+    }
+    if (!owner_cell || owner_cell->is_nil()) {
+        app::startup::reject("OLY_CELL_OWNER_CELL", "must be a non-nil ULID");
+    }
+    const auto epoch = size_from_env("OLY_CELL_OWNER_EPOCH", 1, 1,
+                                     static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()));
+    const auto secret = read_cell_secret();
+    if (!secret) {
+        app::startup::reject("OLY_CELL_SIGNING_KEY",
+                             "or OLY_CELL_SIGNING_KEY_FILE is required with OLY_CELL_DSN");
+    }
+
+    // A generation has an immutable absolute issuance interval. Deriving it from startup
+    // time breaks bootstrap on restart and prevents authenticating previously issued work.
+    // Rotation is an explicit new generation/key/window; never extend an old nonce's lifetime.
+    if (std::getenv("OLY_CELL_ISSUE_BEFORE_MS") != nullptr ||
+        std::getenv("OLY_CELL_ISSUE_WINDOW_MS") != nullptr) {
+        app::startup::reject("OLY_CELL_ISSUE_BEFORE_MS/OLY_CELL_ISSUE_WINDOW_MS",
+                             "are no longer supported; configure fixed OLY_CELL_ISSUE_FROM_MS "
+                             "and OLY_CELL_ISSUE_UNTIL_MS for OLY_CELL_SIGNING_GENERATION");
+    }
+    const auto generation = required_cell_integer("OLY_CELL_SIGNING_GENERATION", 1);
+    const auto issue_from_ms = required_cell_integer("OLY_CELL_ISSUE_FROM_MS", 0);
+    const auto issue_until_ms = required_cell_integer("OLY_CELL_ISSUE_UNTIL_MS", 1);
+    constexpr std::int64_t max_issue_span_ms = 30ll * 24 * 3600 * 1000;
+    if (issue_until_ms <= issue_from_ms || issue_until_ms - issue_from_ms > max_issue_span_ms) {
+        app::startup::reject("OLY_CELL_ISSUE_UNTIL_MS",
+                             "must exceed OLY_CELL_ISSUE_FROM_MS by at most 30 days");
+    }
+    const auto max_window_ms = size_from_env("OLY_CELL_MAX_WINDOW_MS", 25ull * 3600 * 1000,
+                                             1000, 30ull * 24 * 3600 * 1000);
+    cell_svc::CellServiceOptions options;
+    options.store.connection_string = dsn;
+    options.store.connect_timeout_seconds = static_cast<int>(
+        size_from_env("OLY_CELL_CONNECT_TIMEOUT_S", 10, 1, 300));
+    options.store.statement_timeout_ms = static_cast<int>(
+        size_from_env("OLY_CELL_STATEMENT_TIMEOUT_MS", 30000, 0, 3600000));
+    options.store.lock_timeout_ms = static_cast<int>(
+        size_from_env("OLY_CELL_LOCK_TIMEOUT_MS", 5000, 0, 600000));
+    options.signing_key.generation = cell::Generation{generation};
+    options.signing_key.secret = *secret;
+    options.signing_key.issue_from = cell::UnixMillis{issue_from_ms};
+    options.signing_key.issue_until = cell::UnixMillis{issue_until_ms};
+    options.signing_key.max_window_ms = static_cast<std::int64_t>(max_window_ms);
+    options.identity_window_ms = static_cast<std::int64_t>(
+        size_from_env("OLY_CELL_IDENTITY_WINDOW_MS", 60000, 1, max_window_ms));
+    options.max_append_attempts = static_cast<std::uint32_t>(
+        size_from_env("OLY_CELL_MAX_APPEND_ATTEMPTS", 3, 1, 32));
+    options.receipt_retention_ms = static_cast<std::int64_t>(
+        size_from_env("OLY_CELL_RECEIPT_RETENTION_MS", 7ull * 24 * 3600 * 1000,
+                      1, 365ull * 24 * 3600 * 1000));
+    // Provisioning is explicit: normal production composition must not let create-stream
+    // invent partition ownership or issuer material.
+    options.bootstrap_authority = app::startup::bool_or_default(
+        "OLY_CELL_BOOTSTRAP", std::getenv("OLY_CELL_BOOTSTRAP"));
+    const char* key_ref = std::getenv("OLY_CELL_KEY_REFERENCE");
+    if (key_ref != nullptr) {
+        if (*key_ref == '\0' || std::string_view{key_ref}.size() > 256) {
+            app::startup::reject("OLY_CELL_KEY_REFERENCE", "must contain 1 to 256 characters");
+        }
+        options.issuer_key_reference = key_ref;
+    } else {
+        options.issuer_key_reference = std::getenv("OLY_CELL_SIGNING_KEY_FILE") != nullptr
+                                            ? "file:OLY_CELL_SIGNING_KEY_FILE"
+                                            : "env:OLY_CELL_SIGNING_KEY";
+    }
+
+    auto opened = cell_svc::CellService::open(std::move(options));
+    if (!opened) {
+        app::startup::reject("OLY_CELL_DSN",
+                             std::string{"cannot open cell service: "} + opened.error().code + " " +
+                                 opened.error().message);
+    }
+    auto service = std::shared_ptr<cell_svc::CellService>(std::move(opened).take());
+    cfg.cell.gateway = std::make_shared<app::CellServiceGateway>(std::move(service));
+    cfg.cell.tenant = tenant->str();
+    cfg.cell.owner_cell = owner_cell->str();
+    cfg.cell.owner_epoch = static_cast<std::int64_t>(epoch);
+    cfg.cell.io_threads = static_cast<std::uint32_t>(
+        size_from_env("OLY_CELL_IO_THREADS", 2, 1, 64));
+}
+#else
+void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
+    (void)cfg;
+    (void)port;
+    if (configured_cell_dsn() != nullptr) {
+        app::startup::reject("OLY_CELL_DSN",
+                             "is set but this build has no PostgreSQL cell_svc target");
+    }
+}
+#endif
 
 // R4 运营下发通道：平台包络从文件注入（`OLY_ENVELOPE_FILE`，JSON 对象）。
 // 纪律：**不认识的键 = 启动失败**。运营配置里写错一个键名，静默忽略就等于
@@ -462,6 +650,9 @@ int run_server(const int argc, char** argv) {
     const auto gateway_loops = size_from_env("OLY_GATEWAY_LOOPS", 1, 1, 64);
     const char* const llm_port = std::getenv("OLY_LLM_PORT");
     if (llm_port != nullptr) (void)app::startup::parse_port("OLY_LLM_PORT", llm_port);
+
+    // Cell N1 后端：显式配置才启用；连接/验签材料失败即启动失败，不提供半可用写面。
+    configure_cell(cfg, port);
 
     // CPU offload 池：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。

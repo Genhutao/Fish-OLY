@@ -1,4 +1,5 @@
 #include "oly/api/server.hpp"
+#include "oly/api/cell_gateway.hpp"
 #include "oly/api/contract.hpp"
 #include "oly/domain/permissions.hpp"
 
@@ -42,6 +43,7 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -364,6 +366,33 @@ std::optional<domain::PrincipalId> parse_pid(const std::string_view s) {
     return domain::PrincipalId::from_string(s);
 }
 
+std::string hex_bytes(const std::span<const std::byte> bytes) {
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const auto b : bytes) {
+        const auto v = std::to_integer<unsigned>(b);
+        out.push_back("0123456789abcdef"[v >> 4]);
+        out.push_back("0123456789abcdef"[v & 0x0f]);
+    }
+    return out;
+}
+
+std::string cell_stream_name(const cell::StreamKey& key) {
+    return "cell:" + key.tenant.str() + ":" + key.stream.str();
+}
+
+bool parse_cell_stream_name(const std::string_view name, cell::StreamKey& out) {
+    if (!name.starts_with("cell:")) return false;
+    const auto body = name.substr(5);
+    const auto sep = body.find(':');
+    if (sep == std::string_view::npos || sep == 0 || sep + 1 >= body.size()) return false;
+    const auto tenant = cell::TenantId::from_string(body.substr(0, sep));
+    const auto stream = cell::StreamId::from_string(body.substr(sep + 1));
+    if (!tenant || !stream) return false;
+    out = cell::StreamKey{*tenant, *stream};
+    return true;
+}
+
 // 定宽 hex → 字节（记忆审阅用）：ContentId = 64 hex（32B），MemoryId = 32 hex（16B）。
 // 不用 ULID 文本形式：这两个 id 是**内容指纹**，不是时间序 id，ULID 编解码会丢掉首字符约束。
 template <std::size_t N>
@@ -439,16 +468,32 @@ struct Sub {
     std::atomic<bool> attached{true};   // Reject in-flight frames from a superseded subscription.
 };
 
+// Cell WS subscription: exact tenant+stream identity (never a hash), with the same
+// resume semantics as session streams but a separate fan index.
+struct CellSub {
+    cell::StreamKey stream{};
+    std::atomic<uint64_t> next_seq{0};
+    std::atomic<bool> attached{true};
+    // Only the connection executor touches these flags. Notifications coalesce while one
+    // authorized history read is outstanding; no per-event frames accumulate here.
+    std::atomic<bool> notification_queued{false};
+    bool replaying = true;
+    bool draining = false;
+    bool pending = false;
+};
+
 struct WsConn : std::enable_shared_from_this<WsConn> {
     explicit WsConn(tcp::socket s, const std::size_t cap) : ws(std::move(s)), cap_(cap) {}
 
     beast::websocket::stream<tcp::socket> ws;
     beast::flat_buffer buf;
     domain::PrincipalId allowed_principal{};   // 订阅即鉴权（10 §5）
+    std::optional<api::Credential> credential; // WS 升级时的完整凭据（scope 门槛）
     std::mutex mu;                    // subs 增删（低频）：io 线程写、发布线程读
     // shared_ptr 容器：Sub 含原子成员不可拷贝/移动，且 publish 需在锁外
     // 稳定访问——指针稳定即可无锁推进 next_seq。
     std::vector<std::shared_ptr<Sub>> subs;
+    std::vector<std::shared_ptr<CellSub>> cell_subs;
     std::deque<std::string> out;      // io 线程独占
     bool sending = false;
     bool alive = true;
@@ -465,6 +510,16 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     // 扇出共享帧：同一 frame 投给 N 个订阅者时不逐连接拷贝整串（减少锁竞争窗口
     // 外的分配与内存压力；帧不可变，shared_ptr 拷贝即引用计数）。
     void post_shared_frame(std::shared_ptr<const std::string> frame, std::shared_ptr<Sub> sub = {}) {
+        net::post(ws.get_executor(),
+                  [self = shared_from_this(), f = std::move(frame), sub = std::move(sub)]() mutable {
+                      if (self->alive && (!sub || sub->attached.load(std::memory_order_acquire))) {
+                          self->enqueue(std::string{*f});
+                      }
+                  });
+    }
+
+    void post_shared_cell_frame(std::shared_ptr<const std::string> frame,
+                                std::shared_ptr<CellSub> sub = {}) {
         net::post(ws.get_executor(),
                   [self = shared_from_this(), f = std::move(frame), sub = std::move(sub)]() mutable {
                       if (self->alive && (!sub || sub->attached.load(std::memory_order_acquire))) {
@@ -627,6 +682,10 @@ bj::object event_to_json(const events::EventEnvelope& e, const std::string_view 
 struct Server::Impl {
     explicit Impl(Server* s) : owner(s) {
         if (cfg().durable_message_receipts) strict_read_pool_ = std::make_unique<net::thread_pool>(1);
+        if (cfg().cell.enabled()) {
+            const auto workers = cfg().cell.io_threads == 0 ? 2u : cfg().cell.io_threads;
+            cell_io_pool_ = std::make_unique<net::thread_pool>(workers);
+        }
     }
 
     Server* owner;
@@ -756,6 +815,181 @@ struct Server::Impl {
         }
         return out;
     }
+
+    // ── Cell fan (exact tenant/stream identity) ─────────────────────────────
+    void cell_fan_attach(const cell::StreamKey key, const std::shared_ptr<WsConn>& c) {
+        const std::lock_guard lock(cell_fan_mu_);
+        auto& v = cell_fan_[key];
+        std::erase_if(v, [](const std::weak_ptr<WsConn>& w) { return w.expired(); });
+        const bool already = std::any_of(v.begin(), v.end(), [&](const std::weak_ptr<WsConn>& w) {
+            const auto p = w.lock();
+            return p != nullptr && p.get() == c.get();
+        });
+        if (!already) v.push_back(c);
+    }
+
+    void cell_fan_detach(const cell::StreamKey key, const std::shared_ptr<WsConn>& c) {
+        const std::lock_guard lock(cell_fan_mu_);
+        const auto it = cell_fan_.find(key);
+        if (it == cell_fan_.end()) return;
+        std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+            const auto p = w.lock();
+            return p == nullptr || p.get() == c.get();
+        });
+        if (it->second.empty()) cell_fan_.erase(it);
+    }
+
+    void cell_fan_detach_all(const std::shared_ptr<WsConn>& c) {
+        const std::lock_guard lock(cell_fan_mu_);
+        for (auto it = cell_fan_.begin(); it != cell_fan_.end();) {
+            std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+                const auto p = w.lock();
+                return p == nullptr || p.get() == c.get();
+            });
+            it = it->second.empty() ? cell_fan_.erase(it) : std::next(it);
+        }
+    }
+
+    std::vector<std::shared_ptr<WsConn>> cell_fan_targets(const cell::StreamKey key) {
+        const std::lock_guard lock(cell_fan_mu_);
+        const auto it = cell_fan_.find(key);
+        if (it == cell_fan_.end()) return {};
+        std::vector<std::shared_ptr<WsConn>> out;
+        out.reserve(it->second.size());
+        for (const auto& w : it->second) {
+            if (auto p = w.lock()) out.push_back(std::move(p));
+        }
+        return out;
+    }
+
+    // Appends only notify. Facts, identity and ordering come from authorized history,
+    // including commits whose HTTP completions arrive out of sequence.
+    void publish_cell(const cell::StreamKey key) {
+        for (auto& conn : cell_fan_targets(key)) {
+            std::shared_ptr<CellSub> sub;
+            {
+                const std::scoped_lock lock(conn->mu);
+                for (const auto& candidate : conn->cell_subs) {
+                    if (candidate->stream == key) { sub = candidate; break; }
+                }
+            }
+            if (!sub || !sub->attached.load(std::memory_order_acquire) ||
+                sub->notification_queued.exchange(true, std::memory_order_acq_rel)) continue;
+            net::post(conn->ws.get_executor(), [this, conn, sub] {
+                sub->notification_queued.store(false, std::memory_order_release);
+                if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) return;
+                sub->pending = true;
+                if (sub->replaying || sub->draining) return;
+                sub->draining = true;
+                net::co_spawn(conn->ws.get_executor(), drain_cell(conn, sub, false), net::detached);
+            });
+        }
+    }
+
+    awaitable<void> drain_cell(std::shared_ptr<WsConn> conn,
+                              std::shared_ptr<CellSub> sub, bool initial) {
+        const auto since = sub->next_seq.load(std::memory_order_acquire) - 1;
+        auto fail = [&](const std::string& code) {
+            sub->attached.store(false, std::memory_order_release);
+            {
+                const std::scoped_lock lock(conn->mu);
+                std::erase(conn->cell_subs, sub);
+            }
+            cell_fan_detach(sub->stream, conn);
+            conn->enqueue_replay(bj::serialize(bj::object{
+                {"op", "error"}, {"code", code}, {"stream", cell_stream_name(sub->stream)}}));
+        };
+        try {
+            const auto gateway = cfg().cell.gateway;
+            cell::HistoryPageRequest request;
+            request.stream = sub->stream;
+            request.reader = conn->credential->principal;
+            request.max_events = 256;
+            constexpr std::uint32_t normal_history_bytes = 256 * 1024;
+            // A legal 4 MiB fact also needs room for its kind and history metadata.
+            constexpr std::uint32_t single_fact_history_bytes = 4 * 1024 * 1024 + 1024;
+            request.max_bytes = normal_history_bytes;
+            sub->pending = false;
+            for (int pages = 0; pages < 16; ++pages) {
+                if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) co_return;
+                const auto after = sub->next_seq.load(std::memory_order_acquire) - 1;
+                request.after = cell::Sequence{static_cast<std::int64_t>(after)};
+                auto page = co_await cell_offload<Result<cell::HistoryPage>>(
+                    [gateway, request] { return gateway->history(request); });
+                if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) co_return;
+                if (page && !page->has_value() &&
+                    page->error().code == "cell.history_item_too_large") {
+                    // Retry the same cursor within this page's budget; ordinary pages
+                    // retain their smaller byte limit and the 16-page cap is unchanged.
+                    request.max_bytes = single_fact_history_bytes;
+                    page = co_await cell_offload<Result<cell::HistoryPage>>(
+                        [gateway, request] { return gateway->history(request); });
+                    request.max_bytes = normal_history_bytes;
+                    if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) co_return;
+                }
+                if (!page || !page->has_value()) {
+                    fail(page ? page->error().code : page.error().code);
+                    co_return;
+                }
+                const auto& p = **page;
+                if (p.upper_bound.value < 0 || p.scanned_through.value < 0 ||
+                    static_cast<uint64_t>(p.upper_bound.value) < after ||
+                    p.scanned_through.value > p.upper_bound.value ||
+                    static_cast<uint64_t>(p.scanned_through.value) < after) {
+                    fail("bad_cursor");
+                    co_return;
+                }
+                if (!request.through) request.through = p.upper_bound;
+                for (const auto& fact : p.facts) {
+                    if (fact.sequence.value <= static_cast<std::int64_t>(after)) continue;
+                    if (fact.stream != sub->stream || fact.sequence.value > p.scanned_through.value) {
+                        fail("history_unavailable");
+                        co_return;
+                    }
+                    bj::object frame{{"op", "event"}, {"stream", cell_stream_name(sub->stream)},
+                                     {"seq", fact.sequence.value}, {"event", fact.data.event.str()},
+                                     {"kind", fact.data.kind},
+                                     {"payload_hex", hex_bytes(fact.data.payload)}};
+                    if (fact.data.caused_by) frame["caused_by"] = fact.data.caused_by->str();
+                    const auto text = bj::serialize(frame);
+                    if (initial) {
+                        if (!conn->enqueue_replay(text)) co_return;
+                    } else {
+                        conn->enqueue(text);
+                        if (!conn->alive) co_return;
+                    }
+                }
+                sub->next_seq.store(static_cast<uint64_t>(p.scanned_through.value) + 1,
+                                    std::memory_order_release);
+                if (p.more) {
+                    if (static_cast<uint64_t>(p.scanned_through.value) == after) {
+                        fail("history_unavailable");
+                        co_return;
+                    }
+                    continue;
+                }
+                if (initial) {
+                    if (!conn->enqueue_replay(bj::serialize(bj::object{
+                            {"op", "sync"}, {"stream", cell_stream_name(sub->stream)},
+                            {"from_seq", since + 1}, {"to_seq", p.scanned_through.value}}))) co_return;
+                    initial = false;
+                    sub->replaying = false;
+                }
+                if (!sub->pending) {
+                    sub->draining = false;
+                    co_return;
+                }
+                sub->pending = false;
+                request.through.reset();
+            }
+            fail("gap_too_large");
+        } catch (...) {
+            fail("cell_unavailable");
+        }
+    }
+
+    mutable std::mutex cell_fan_mu_;
+    std::map<cell::StreamKey, std::vector<std::weak_ptr<WsConn>>> cell_fan_;
     // 会话 ACL：绝大多数会话只有一个 owner。内联首个 key，只有多授权才分配
     // 溢出 vector；旧的每会话 unordered_set 桶数组在 100k 会话时约占 31MB。
     struct Grant {
@@ -824,6 +1058,11 @@ struct Server::Impl {
     std::unordered_map<SessionId, ReceiptCounts> receipt_counts_;
     std::unique_ptr<net::thread_pool> strict_read_pool_;
     std::atomic<std::size_t> strict_reads_{0};
+    // Cell storage is blocking: every gateway call runs here, never on a Beast reactor.
+    // Capacity is explicit so overload is reported instead of growing an unbounded queue.
+    static constexpr std::size_t kCellIoCapacity = 64;
+    std::unique_ptr<net::thread_pool> cell_io_pool_;
+    std::atomic<std::size_t> cell_ios_{0};
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
     // D2：尾窗由 api io0 的 record_on_api_ 写、任意 api io 线程的 GET /messages 读。
@@ -1132,6 +1371,44 @@ struct Server::Impl {
         boost::system::error_code ec;
         auto result = co_await done->async_receive(net::redirect_error(use_awaitable, ec));
         if (ec || !result) co_return unexpected(err("api:read-failed", "strict history read canceled"));
+        co_return std::move(*result);
+    }
+
+    // The admission count includes queued and running gateway calls, even when their
+    // waiter is cancelled. Accepted calls drain on stop; a write cannot be uncommitted
+    // by cancelling its HTTP/WS coroutine.
+    template <class T>
+    awaitable<Result<T>> cell_offload(std::function<T()> fn) {
+        if (!cell_io_pool_ || owner->stopped_.load(std::memory_order_acquire))
+            co_return unexpected(err("cell_unavailable", "cell storage domain is stopped"));
+        const auto executor = co_await net::this_coro::executor;
+        using Channel = net::experimental::concurrent_channel<
+            void(boost::system::error_code, std::optional<Result<T>>)>;
+        auto done = std::make_shared<Channel>(executor, 1);
+        auto used = cell_ios_.load(std::memory_order_relaxed);
+        do {
+            if (used >= kCellIoCapacity)
+                co_return unexpected(err("cell_busy", "cell storage domain is saturated"));
+        } while (!cell_ios_.compare_exchange_weak(used, used + 1, std::memory_order_relaxed));
+        try {
+            net::post(*cell_io_pool_, [this, done, fn = std::move(fn)] {
+                auto result = [&]() -> Result<T> {
+                    try { return fn(); }
+                    catch (...) {
+                        return unexpected(err("cell_unavailable", "cell storage call failed; write outcome may require reconciliation"));
+                    }
+                }();
+                cell_ios_.fetch_sub(1, std::memory_order_relaxed);
+                done->try_send(boost::system::error_code{}, std::optional<Result<T>>{std::move(result)});
+            });
+        } catch (...) {
+            cell_ios_.fetch_sub(1, std::memory_order_relaxed);
+            co_return unexpected(err("cell_unavailable", "cell storage submission failed"));
+        }
+        boost::system::error_code ec;
+        auto result = co_await done->async_receive(net::redirect_error(use_awaitable, ec));
+        if (ec || !result)
+            co_return unexpected(err("cell_cancelled", "cell storage wait cancelled; write outcome may require reconciliation"));
         co_return std::move(*result);
     }
 
@@ -4314,6 +4591,593 @@ awaitable<http::response<http::string_body>> strict_history(
     co_return json_res(200, {{"messages", std::move(*messages)}});
 }
 
+// ── Cell N1 HTTP surface (C-READ/C-AUTH) ─────────────────────────────────────
+// The gateway is storage-agnostic; this layer owns JSON parsing, scope checks and
+// deterministic status mapping. Binary fields are exposed as hex so no byte is lost.
+namespace cell_http {
+
+constexpr std::size_t kMaxCellBodyBytes = 4 * 1024 * 1024;
+
+const bj::value* field(const bj::object& o, const std::string_view key) {
+    const auto it = o.find(key);
+    return it == o.end() ? nullptr : &(*it).value();
+}
+
+Result<std::vector<std::byte>> read_bytes(const bj::object& o, const char* text_key,
+                                          const char* hex_key, const std::size_t max) {
+    if (const auto* v = field(o, hex_key); v != nullptr && !v->is_null()) {
+        if (!v->is_string()) return unexpected(err("cell.invalid_request", "hex field must be a string"));
+        const auto& text = v->as_string();
+        if (text.size() % 2 != 0 || text.size() / 2 > max) {
+            return unexpected(err("cell.invalid_request", "invalid hex field length"));
+        }
+        std::vector<std::byte> out;
+        out.reserve(text.size() / 2);
+        const auto nib = [](const char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (std::size_t i = 0; i < text.size(); i += 2) {
+            const int hi = nib(text[i]);
+            const int lo = nib(text[i + 1]);
+            if (hi < 0 || lo < 0) return unexpected(err("cell.invalid_request", "bad hex byte"));
+            out.push_back(static_cast<std::byte>((hi << 4) | lo));
+        }
+        return out;
+    }
+    if (const auto* v = field(o, text_key); v != nullptr && !v->is_null()) {
+        if (!v->is_string()) return unexpected(err("cell.invalid_request", "text field must be a string"));
+        const auto& text = v->as_string();
+        if (text.size() > max) return unexpected(err("cell.request_too_large", "text field exceeds limit"));
+        std::vector<std::byte> out;
+        out.reserve(text.size());
+        for (const char c : text) out.push_back(static_cast<std::byte>(c));
+        return out;
+    }
+    return std::vector<std::byte>{};
+}
+
+std::optional<std::string> string_field(const bj::object& o, const char* key) {
+    const auto* v = field(o, key);
+    if (v == nullptr || !v->is_string()) return std::nullopt;
+    const auto& s = v->as_string();
+    return std::string{s.c_str(), s.size()};
+}
+
+std::optional<std::int64_t> i64_field(const bj::object& o, const char* key) {
+    const auto* v = field(o, key);
+    if (v == nullptr) return std::nullopt;
+    if (v->is_int64()) return v->as_int64();
+    if (v->is_uint64() && v->as_uint64() <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return static_cast<std::int64_t>(v->as_uint64());
+    }
+    return std::nullopt;
+}
+
+template <class Id>
+std::optional<Id> id_field(const bj::object& o, const char* key) {
+    const auto text = string_field(o, key);
+    if (!text) return std::nullopt;
+    return Id::from_string(*text);
+}
+
+const char* command_state_text(const cell::CommandState state) noexcept {
+    switch (state) {
+    case cell::CommandState::accepted: return "accepted";
+    case cell::CommandState::running: return "running";
+    case cell::CommandState::committed: return "committed";
+    case cell::CommandState::denied: return "denied";
+    case cell::CommandState::cancelled: return "cancelled";
+    case cell::CommandState::failed: return "failed";
+    }
+    return "failed";
+}
+
+const char* durability_text(const cell::Durability level) noexcept {
+    return level == cell::Durability::approved_replica_flush ? "approved_replica_flush" : "local_flush";
+}
+
+bj::object version_json(const cell::StreamVersion v) {
+    return {{"head", v.head.value}, {"state", v.state.value},
+            {"policy", v.policy.value}, {"acl", v.acl.value}};
+}
+
+bj::object evidence_json(const cell::CommitEvidence& e) {
+    return {{"level", durability_text(e.level)},
+            {"database_instance", e.database_instance},
+            {"role_generation", e.role_generation.value},
+            {"commit_position", e.commit_position}};
+}
+
+std::string cell_hex(std::span<const std::byte> bytes);
+
+bj::object receipt_json(const cell::Receipt& r, const bool include_identity) {
+    bj::object out{{"state", command_state_text(r.state)},
+                   {"accepted_at_ms", r.accepted_at.value},
+                   {"result_code", r.result_code},
+                   {"reconciliation_pending", r.reconciliation_pending}};
+    if (include_identity) {
+        out["format"] = r.identity.format;
+        out["tenant"] = r.identity.key.resource.tenant.str();
+        out["stream"] = r.identity.key.resource.stream.str();
+        out["principal"] = r.identity.key.principal.str();
+        out["action"] = r.identity.key.action;
+        out["command"] = r.identity.key.command.str();
+        out["issuer_generation"] = r.identity.issuer_generation.value;
+        out["issued_at_ms"] = r.identity.issued_at.value;
+        out["admission_until_ms"] = r.identity.admission_until.value;
+        out["authentication_hex"] = cell_hex(r.identity.authentication.bytes);
+    }
+    if (r.execution_deadline) out["execution_deadline_ms"] = r.execution_deadline->value;
+    if (r.terminal_at) out["terminal_at_ms"] = r.terminal_at->value;
+    if (r.retain_until) out["retain_until_ms"] = r.retain_until->value;
+    if (r.result_version) out["version"] = version_json(*r.result_version);
+    if (!r.result.empty()) {
+        std::string hex;
+        hex.reserve(r.result.size() * 2);
+        for (const auto b : r.result) {
+            const auto v = std::to_integer<unsigned>(b);
+            hex.push_back("0123456789abcdef"[v >> 4]);
+            hex.push_back("0123456789abcdef"[v & 0x0f]);
+        }
+        out["result_hex"] = std::move(hex);
+    }
+    return out;
+}
+
+std::string cell_hex(std::span<const std::byte> bytes) { return hex_bytes(bytes); }
+
+// Identity authentication is a full 32-byte content id; accept only exact-width hex.
+std::optional<ContentId> authentication_field(const bj::object& o) {
+    const auto text = string_field(o, "authentication_hex");
+    if (!text) return std::nullopt;
+    if (text->size() != 64) return std::nullopt;
+    const auto nib = [](const char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    ContentId id{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        const int hi = nib((*text)[i * 2]);
+        const int lo = nib((*text)[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        id.bytes[i] = static_cast<std::byte>((hi << 4) | lo);
+    }
+    return id;
+}
+
+unsigned status_for(const Error& e) {
+    if (e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large") return 400;
+    if (e.code == "cell.permission_denied") return 403;
+    if (e.code == "cell.stream_missing" || e.code == "cell.task_missing") return 404;
+    if (e.code == "cell.stream_exists" || e.code == "cell.identity_conflict" ||
+        e.code == "cell.version_conflict" || e.code == "cell.lifecycle_denied" ||
+        e.code == "cell.stale_owner" || e.code == "cell.claim_active" ||
+        e.code == "cell.stale_generation" || e.code == "cell.task_not_reclaimable") {
+        return 409;
+    }
+    if (e.code == "cell.retry_budget_exhausted" || e.code == "cell.receipt_capacity" ||
+        e.code == "cell.commit_too_large") return 429;
+    return 503;
+}
+
+http::response<http::string_body> committed_response(const cell::Receipt& receipt,
+                                                     const cell::StreamVersion version,
+                                                     const cell::CommitEvidence& evidence,
+                                                     const bool replayed, const unsigned status = 200) {
+    bj::object body;
+    body["state"] = "committed";
+    body["replayed"] = replayed;
+    body["tenant"] = receipt.identity.key.resource.tenant.str();
+    body["stream"] = receipt.identity.key.resource.stream.str();
+    body["version"] = version_json(version);
+    body["evidence"] = evidence_json(evidence);
+    body["receipt"] = receipt_json(receipt, true);
+    return json_res(status, std::move(body));
+}
+
+http::response<http::string_body> unknown_response(const cell::CommandKey& key,
+                                                   const Error& reason) {
+    bj::object body;
+    body["state"] = "unknown";
+    body["reconciliation_required"] = true;
+    body["tenant"] = key.resource.tenant.str();
+    body["stream"] = key.resource.stream.str();
+    body["principal"] = key.principal.str();
+    body["action"] = key.action;
+    body["command"] = key.command.str();
+    if (!reason.code.empty()) {
+        bj::object detail;
+        detail["code"] = reason.code;
+        detail["message"] = reason.message;
+        body["reason"] = std::move(detail);
+    }
+    return json_res(200, std::move(body));
+}
+
+std::optional<std::uint64_t> query_u64(const std::string_view query, const std::string_view key) {
+    const std::string needle = std::string{key} + "=";
+    std::size_t pos = 0;
+    while ((pos = query.find(needle, pos)) != std::string_view::npos) {
+        const bool clean_head = pos == 0 || query[pos - 1] == '&';
+        pos += needle.size();
+        if (!clean_head) continue;
+        std::uint64_t value = 0;
+        const auto res = std::from_chars(query.data() + pos,
+                                         query.data() + query.size(), value);
+        if (res.ec == std::errc()) return value;
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+} // namespace cell_http
+
+awaitable<http::response<http::string_body>> handle_cell(
+    Server::Impl& impl, const http::request<http::string_body>& req) {
+    using cell::OwnerEpoch;
+    using cell::Revision;
+    using cell::Sequence;
+    using cell::StreamId;
+    using cell::StreamKey;
+
+    const std::string target{req.target()};
+    const auto qpos = target.find('?');
+    const auto seg = split_path(std::string_view{target}.substr(0, qpos));
+    const std::string_view query =
+        std::string_view{target}.substr(qpos == std::string::npos ? target.size() : qpos + 1);
+
+    const auto tenant = cell::TenantId::from_string(impl.cfg().cell.tenant);
+    const auto owner_cell = cell::CellId::from_string(impl.cfg().cell.owner_cell);
+    if (!tenant || !owner_cell || impl.cfg().cell.owner_epoch <= 0 ||
+        impl.cfg().cell.gateway == nullptr) {
+        co_return err_res(503, "cell_unavailable", "cell assembly is incomplete");
+    }
+    if (seg.size() < 3 || seg[0] != "v1" || seg[1] != "cell") {
+        co_return err_res(404, "not_found", "unknown cell path");
+    }
+
+    const auto cred = auth_credential(impl, req);
+    if (!cred) co_return err_res(401, "unauthorized", "missing or unknown token");
+    const auto gateway = impl.cfg().cell.gateway;
+
+    // ── POST /v1/cell/streams ─────────────────────────────────────────────
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[2] == "streams") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        CellCreateRequest request;
+        request.tenant = *tenant;
+        request.creator = cred->principal;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        if (const auto* v = cell_http::field(*body, "stream"); v != nullptr && !v->is_null()) {
+            auto parsed = cell_http::id_field<StreamId>(*body, "stream");
+            if (!parsed) co_return err_res(400, "validation_failed", "stream must be a ULID");
+            request.stream = *parsed;
+        }
+        if (const auto* v = cell_http::field(*body, "command"); v != nullptr && !v->is_null()) {
+            auto parsed = cell_http::id_field<CommandId>(*body, "command");
+            if (!parsed) co_return err_res(400, "validation_failed", "command must be a ULID");
+            request.command = *parsed;
+        }
+        auto state = cell_http::read_bytes(*body, "state", "state_hex",
+                                           cell_http::kMaxCellBodyBytes);
+        if (!state) co_return err_res(400, "validation_failed", state.error().message);
+        request.current_state = std::move(state.value());
+        auto payload = cell_http::read_bytes(*body, "payload", "payload_hex",
+                                             cell_http::kMaxCellBodyBytes);
+        if (!payload) co_return err_res(400, "validation_failed", payload.error().message);
+        request.genesis_payload = std::move(payload.value());
+        request.state_schema = 1;
+        if (const auto schema = cell_http::i64_field(*body, "state_schema");
+            schema.has_value()) {
+            if (*schema <= 0 || *schema > std::numeric_limits<std::uint32_t>::max()) {
+                co_return err_res(400, "validation_failed", "state_schema must be positive");
+            }
+            request.state_schema = static_cast<std::uint32_t>(*schema);
+        }
+        request.genesis_kind = cell_http::string_field(*body, "kind").value_or("world.created");
+        if (const auto* v = cell_http::field(*body, "acl"); v != nullptr && !v->is_null()) {
+            if (!v->is_array()) co_return err_res(400, "validation_failed", "acl must be an array");
+            for (const auto& item : v->as_array()) {
+                if (!item.is_object()) co_return err_res(400, "validation_failed", "acl entry must be an object");
+                const auto& entry = item.as_object();
+                const auto principal = cell_http::id_field<PrincipalId>(entry, "principal");
+                const auto permissions = cell_http::i64_field(entry, "permissions");
+                if (!principal || !permissions || *permissions < 0) {
+                    co_return err_res(400, "validation_failed", "acl entry requires principal and non-negative permissions");
+                }
+                request.acl.push_back(cell::AclChange{*principal,
+                                                      static_cast<std::uint64_t>(*permissions)});
+            }
+        }
+
+        auto outcome = co_await impl.cell_offload<CellCreateOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->create_stream(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* created = std::get_if<CellCreated>(&*outcome)) {
+            co_return cell_http::committed_response(
+                created->receipt, created->version, created->evidence,
+                created->replayed, created->replayed ? 200 : 201);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── POST /v1/cell/streams/{stream}/messages ──────────────────────────
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "streams" &&
+        seg[4] == "messages") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        CellAppendRequest request;
+        request.stream = StreamKey{*tenant, *stream};
+        request.sender = cred->principal;
+        if (const auto* v = cell_http::field(*body, "command"); v != nullptr && !v->is_null()) {
+            auto parsed = cell_http::id_field<CommandId>(*body, "command");
+            if (!parsed) co_return err_res(400, "validation_failed", "command must be a ULID");
+            request.command = *parsed;
+        }
+        request.required_permissions = 1ull << 1;
+        if (const auto* v = cell_http::field(*body, "required_permissions"); v != nullptr) {
+            if (!v->is_int64() || v->as_int64() <= 0 ||
+                static_cast<std::uint64_t>(v->as_int64()) >= (1ull << 63)) {
+                co_return err_res(400, "validation_failed", "required_permissions must be a positive 62-bit mask");
+            }
+            request.required_permissions |= static_cast<std::uint64_t>(v->as_int64());
+        }
+        request.action = cell_http::string_field(*body, "action").value_or("message.send");
+        request.kind = cell_http::string_field(*body, "kind").value_or("message.sent");
+        auto payload = cell_http::read_bytes(*body, "text", "payload_hex",
+                                             cell_http::kMaxCellBodyBytes);
+        if (!payload) co_return err_res(400, "validation_failed", payload.error().message);
+        request.payload = std::move(payload.value());
+        request.canonical_input = request.payload;
+        if (request.action.empty() || request.kind.empty()) {
+            co_return err_res(400, "validation_failed", "action and kind must not be empty");
+        }
+        const auto reply_stream = request.stream;
+
+        auto outcome = co_await impl.cell_offload<CellAppendOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->append_message(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* appended = std::get_if<CellAppended>(&*outcome)) {
+            // History cursors deduplicate replay notifications, including recovery
+            // after an unknown commit or a reused pending admission.
+            impl.publish_cell(reply_stream);
+            co_return cell_http::committed_response(
+                appended->receipt, appended->version, appended->evidence, appended->replayed);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── POST /v1/cell/streams/{stream}/members ───────────────────────────
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "streams" &&
+        seg[4] == "members") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto member = cell_http::id_field<PrincipalId>(*body, "member");
+        if (!member || member->is_nil())
+            co_return err_res(400, "validation_failed", "member must be a non-nil ULID");
+        const auto permissions = cell_http::i64_field(*body, "permissions");
+        if (!permissions || *permissions < 0 ||
+            static_cast<std::uint64_t>(*permissions) >= (1ull << 63)) {
+            co_return err_res(400, "validation_failed",
+                              "permissions must be a non-negative 62-bit mask");
+        }
+        const auto command = cell_http::id_field<CommandId>(*body, "command");
+        if (!command || command->is_nil())
+            co_return err_res(400, "validation_failed", "command must be a non-nil ULID");
+
+        CellChangeMemberRequest request;
+        request.stream = StreamKey{*tenant, *stream};
+        request.actor = cred->principal;
+        request.member = *member;
+        request.permissions = static_cast<std::uint64_t>(*permissions);
+        request.command = *command;
+        const auto notify_stream = request.stream;
+
+        auto outcome = co_await impl.cell_offload<CellAppendOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->change_member(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* appended = std::get_if<CellAppended>(&*outcome)) {
+            impl.publish_cell(notify_stream);
+            co_return cell_http::committed_response(
+                appended->receipt, appended->version, appended->evidence, appended->replayed);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── GET /v1/cell/streams/{stream}/history ────────────────────────────
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "streams" &&
+        seg[4] == "history") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+
+        cell::HistoryPageRequest request;
+        request.stream = StreamKey{*tenant, *stream};
+        request.reader = cred->principal;
+        request.after = Sequence{static_cast<std::int64_t>(
+            cell_http::query_u64(query, "after").value_or(0))};
+        if (const auto through = cell_http::query_u64(query, "through"); through.has_value()) {
+            request.through = Sequence{static_cast<std::int64_t>(*through)};
+        }
+        request.max_events = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(cell_http::query_u64(query, "max_events").value_or(128), 4096));
+        request.max_bytes = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(cell_http::query_u64(query, "max_bytes").value_or(256 * 1024),
+                                    4 * 1024 * 1024));
+        if (request.max_events == 0 || request.max_bytes == 0)
+            co_return err_res(400, "validation_failed", "page limits must be positive");
+
+        auto page = co_await impl.cell_offload<Result<cell::HistoryPage>>(
+            [gateway, request]() { return gateway->history(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        const auto& p = **page;
+        bj::array facts;
+        for (const auto& f : p.facts) {
+            bj::object item;
+            item["seq"] = f.sequence.value;
+            item["event"] = f.data.event.str();
+            item["schema_version"] = f.data.schema_version;
+            item["kind"] = f.data.kind;
+            item["payload_hex"] = cell_http::cell_hex(
+                std::span<const std::byte>{f.data.payload.data(), f.data.payload.size()});
+            if (f.data.caused_by) item["caused_by"] = f.data.caused_by->str();
+            facts.push_back(std::move(item));
+        }
+        bj::object body;
+        body["facts"] = std::move(facts);
+        body["scanned_through"] = p.scanned_through.value;
+        body["upper_bound"] = p.upper_bound.value;
+        body["more"] = p.more;
+        body["evidence"] = cell_http::evidence_json(p.evidence);
+        co_return json_res(200, std::move(body));
+    }
+
+    // ── GET /v1/cell/streams/{stream}/authority ──────────────────────────
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "streams" &&
+        seg[4] == "authority") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+        const auto permissions = cell_http::query_u64(query, "permissions");
+        if (!permissions || *permissions == 0 || (*permissions & (1ull << 63)) != 0)
+            co_return err_res(400, "validation_failed", "permissions must be a positive 62-bit mask");
+
+        auto read = co_await impl.cell_offload<Result<CellAuthority>>(
+            [gateway, stream_key = StreamKey{*tenant, *stream}, reader = cred->principal,
+             required = *permissions]() {
+                return gateway->authority(stream_key, reader, required);
+            });
+        if (!read) co_return err_res(503, read.error().code, read.error().message);
+        if (!read->has_value()) {
+            co_return err_res(cell_http::status_for(read->error()), read->error().code,
+                              read->error().message);
+        }
+        const auto& a = **read;
+        bj::object body;
+        body["partition"] = a.snapshot.owner.partition.value;
+        body["cell"] = a.snapshot.owner.cell.str();
+        body["owner_epoch"] = a.snapshot.owner.epoch.value;
+        body["lifecycle"] = a.snapshot.lifecycle == cell::Lifecycle::active ? "active"
+                            : a.snapshot.lifecycle == cell::Lifecycle::frozen ? "frozen"
+                                                                             : "archived";
+        body["permissions"] = a.snapshot.permissions;
+        body["version"] = cell_http::version_json(a.snapshot.version);
+        body["evidence"] = cell_http::evidence_json(a.evidence);
+        co_return json_res(200, std::move(body));
+    }
+
+    // ── POST /v1/cell/receipts (full signed identity, never a bare command id) ──
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[2] == "receipts") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto stream = cell_http::id_field<StreamId>(*body, "stream");
+        const auto principal = cell_http::id_field<PrincipalId>(*body, "principal");
+        const auto command = cell_http::id_field<CommandId>(*body, "command");
+        const auto action = cell_http::string_field(*body, "action");
+        const auto generation = cell_http::i64_field(*body, "issuer_generation");
+        const auto issued_at = cell_http::i64_field(*body, "issued_at_ms");
+        const auto admission_until = cell_http::i64_field(*body, "admission_until_ms");
+        const auto authentication = cell_http::authentication_field(*body);
+        if (!stream || !principal || !command || !action || action->empty() ||
+            !generation || *generation <= 0 || !issued_at || *issued_at < 0 ||
+            !admission_until || *admission_until <= *issued_at || !authentication) {
+            co_return err_res(400, "validation_failed", "complete command identity fields are required");
+        }
+        if (const auto* value = cell_http::field(*body, "format"); value != nullptr) {
+            const auto format = cell_http::i64_field(*body, "format");
+            if (!format || *format != cell::command_identity_version)
+                co_return err_res(400, "validation_failed", "unsupported command identity format");
+        }
+        if (const auto* value = cell_http::field(*body, "tenant"); value != nullptr) {
+            const auto supplied_tenant = cell_http::id_field<cell::TenantId>(*body, "tenant");
+            if (!supplied_tenant || *supplied_tenant != *tenant)
+                co_return err_res(400, "validation_failed", "command identity tenant does not match");
+        }
+        cell::CommandIdentity identity;
+        identity.format = cell::command_identity_version;
+        identity.key.resource = StreamKey{*tenant, *stream};
+        identity.key.principal = *principal;
+        identity.key.action = *action;
+        identity.key.command = *command;
+        identity.issuer_generation = cell::Generation{*generation};
+        identity.issued_at = cell::UnixMillis{*issued_at};
+        identity.admission_until = cell::UnixMillis{*admission_until};
+        identity.authentication = *authentication;
+
+        auto lookup = co_await impl.cell_offload<Result<cell::ReceiptLookup>>(
+            [gateway, identity, reader = cred->principal]() {
+                return gateway->lookup(identity, reader);
+            });
+        if (!lookup) co_return err_res(503, lookup.error().code, lookup.error().message);
+        if (!lookup->has_value()) {
+            co_return err_res(cell_http::status_for(lookup->error()), lookup->error().code,
+                              lookup->error().message);
+        }
+        const auto& found = **lookup;
+        std::string observation;
+        switch (found.observation) {
+        case cell::ReceiptObservation::found: observation = "found"; break;
+        case cell::ReceiptObservation::absent: observation = "absent"; break;
+        case cell::ReceiptObservation::expired: observation = "expired"; break;
+        case cell::ReceiptObservation::unknown: observation = "unknown"; break;
+        }
+        bj::object out{{"state", observation}};
+        if (found.receipt) out["receipt"] = cell_http::receipt_json(*found.receipt, true);
+        if (found.evidence) out["evidence"] = cell_http::evidence_json(*found.evidence);
+        co_return json_res(200, std::move(out));
+    }
+
+    co_return err_res(404, "not_found", "unknown cell path");
+}
+
 awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
                                                         const http::request<http::string_body>& req) {
     const std::string target{req.target()};
@@ -4359,7 +5223,10 @@ awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
     try {
         const auto qpos = target.find('?');
         const std::string_view path{target.data(), qpos == std::string::npos ? target.size() : qpos};
-        if (impl.cfg().durable_message_receipts && req.method() == http::verb::get) {
+        if (impl.cfg().cell.enabled() &&
+            (path == "/v1/cell" || path.starts_with("/v1/cell/"))) {
+            res = co_await handle_cell(impl, req);
+        } else if (impl.cfg().durable_message_receipts && req.method() == http::verb::get) {
             const auto parts = split_path(path);
             if (parts.size() == 4 && parts[0] == "v1" && parts[1] == "sessions" &&
                 parts[3] == "messages") {
@@ -4606,6 +5473,75 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 }
                 impl.fan_attach(Server::Impl::stream_key(sid->bytes()), conn);   // E3.5
             }
+        } else if (op == "subscribe_cell") {
+            OLY_LOG_DEBUG(api, "api ws subscribe_cell begin");
+            if (!conn->credential || !conn->credential->allows(api::kScopeRead)) {
+                bj::object errf;
+                errf["op"] = "error";
+                errf["code"] = "insufficient_scope";
+                conn->post_text(bj::serialize(bj::value{std::move(errf)}));
+                continue;
+            }
+            const std::string tenant_text =
+                msg.contains("tenant") && msg["tenant"].is_string()
+                    ? bj::value_to<std::string>(msg["tenant"]) : std::string{};
+            const std::string stream_text =
+                msg.contains("stream") && msg["stream"].is_string()
+                    ? bj::value_to<std::string>(msg["stream"]) : std::string{};
+            cell::StreamKey stream_key{};
+            if (!parse_cell_stream_name("cell:" + tenant_text + ":" + stream_text, stream_key)) {
+                bj::object errf;
+                errf["op"] = "error";
+                errf["code"] = "bad_stream";
+                conn->post_text(bj::serialize(bj::value{std::move(errf)}));
+                continue;
+            }
+            uint64_t since = 0;
+            if (msg.contains("since")) {
+                const auto& since_value = msg["since"];
+                if (since_value.is_uint64()) since = since_value.as_uint64();
+                else if (since_value.is_int64() && since_value.as_int64() >= 0)
+                    since = static_cast<uint64_t>(since_value.as_int64());
+                else {
+                    bj::object errf;
+                    errf["op"] = "error";
+                    errf["code"] = "bad_cursor";
+                    errf["stream"] = cell_stream_name(stream_key);
+                    conn->post_text(bj::serialize(bj::value{std::move(errf)}));
+                    continue;
+                }
+            }
+            const auto configured_tenant = cell::TenantId::from_string(impl.cfg().cell.tenant);
+            if (!impl.cfg().cell.enabled() || !configured_tenant ||
+                *configured_tenant != stream_key.tenant) {
+                conn->post_text(bj::serialize(bj::object{
+                    {"op", "error"}, {"code", "cell_unavailable"},
+                    {"stream", cell_stream_name(stream_key)}}));
+                continue;
+            }
+            if (since > static_cast<uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                conn->post_text(bj::serialize(bj::object{
+                    {"op", "error"}, {"code", "bad_cursor"},
+                    {"stream", cell_stream_name(stream_key)}}));
+                continue;
+            }
+            auto sub = std::make_shared<CellSub>();
+            sub->stream = stream_key;
+            sub->next_seq.store(since + 1, std::memory_order_release);
+            sub->draining = true;
+            {
+                const std::scoped_lock lk(conn->mu);
+                std::erase_if(conn->cell_subs, [&](const auto& previous) {
+                    if (previous->stream != stream_key) return false;
+                    previous->attached.store(false, std::memory_order_release);
+                    return true;
+                });
+                conn->cell_subs.push_back(sub);
+            }
+            // Attach before the first history snapshot. Appends during replay mark pending
+            // and are read after sync, so no commit can fall between snapshot and live fan.
+            impl.cell_fan_attach(stream_key, conn);
+            co_await impl.drain_cell(conn, sub, true);
         } else if (op == "unsubscribe" && msg.contains("streams")) {
             {
                 const std::scoped_lock lk(conn->mu);
@@ -4627,6 +5563,20 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 if (!str.starts_with("session:")) continue;
                 const auto sid = SessionId::from_string(str.substr(8));
                 if (sid.has_value()) impl.fan_detach(Server::Impl::stream_key(sid->bytes()), conn);
+            }
+            for (const auto& s : msg["streams"].as_array()) {
+                const auto str = bj::value_to<std::string>(s);
+                cell::StreamKey key{};
+                if (!parse_cell_stream_name(str, key)) continue;
+                {
+                    const std::scoped_lock lk(conn->mu);
+                    std::erase_if(conn->cell_subs, [&](const std::shared_ptr<CellSub>& sub) {
+                        if (sub->stream != key) return false;
+                        sub->attached.store(false, std::memory_order_release);
+                        return true;
+                    });
+                }
+                impl.cell_fan_detach(key, conn);
             }
         } else if (op == "signal" && msg.contains("stream")) {
             // 瞬态信令（01 §4.1）：零持久化、不占 seq、不重放
@@ -4670,6 +5620,7 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
     }
 
     impl.fan_detach_all(conn);   // E3.5：从所有流的扇出索引摘除
+    impl.cell_fan_detach_all(conn);
 }
 awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
     beast::flat_buffer buf;
@@ -4688,8 +5639,9 @@ awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
             boost::system::error_code wec;
             co_await conn->ws.async_accept(req, net::redirect_error(use_awaitable, wec));
             if (wec) co_return;
-            if (const auto a = auth_actor(impl, req); a.has_value()) {
-                conn->allowed_principal = *a;
+            if (const auto c = auth_credential(impl, req); c.has_value()) {
+                conn->allowed_principal = c->principal;
+                conn->credential = *c;
             }
             co_await run_ws(std::move(conn), impl);
             co_return;
@@ -5484,9 +6436,10 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
 }
 
 Server::~Server() {
-    // D1：先摘掉指向 host_ 的回调，避免身份 loop 残留协程在 host_ 析构后触碰它。
-    if (identity_) identity_->set_session_applied_hook({});
+    // D1：先停身份 loop（stop 内部 join identity_pool_），再摘掉指向 host_ 的回调。
+    // 反过来会在 loop 仍可能执行 hook 时改写 std::function，构成数据竞争。
     stop();
+    if (identity_) identity_->set_session_applied_hook({});
 }
 
 uint64_t Server::quota_now_ms() const noexcept {
@@ -6192,6 +7145,8 @@ void Server::stop_locked() noexcept {
     // No more read submissions. Drain the capped disk lane before the API executors are destroyed;
     // completion delivery to a stopped executor will never run inline on the disk thread.
     if (impl_->strict_read_pool_) impl_->strict_read_pool_->join();
+    // No new cell submissions after API executors stop; join the bounded storage domain.
+    if (impl_->cell_io_pool_) impl_->cell_io_pool_->join();
     impl_->guards_.clear();
     if (impl_->acceptor) {
         boost::system::error_code ignored;
@@ -6208,7 +7163,9 @@ void Server::stop_locked() noexcept {
     if (replica_server_ != nullptr) replica_server_->stop();
     if (replica_ != nullptr) replica_->stop();
     if (handoff_server_ != nullptr) handoff_server_->stop();
-    if (host_.has_value()) host_->quiesce();
+    // Host owns the drain/stop decision: calling stop here clears its runtime flag so the
+    // destructor safety net cannot touch a writer lane that the Server is about to destroy.
+    if (host_.has_value()) host_->stop();
     // R10 记忆册落盘：停机是唯一"无写入"的时刻（不会与写者线程争夺）。
     // 失败只告警：下次启动退回重放，不能因为它卡住停机。
     if (!cfg_.memory_dump_path.empty() && memory_.candidate_count() != 0) {

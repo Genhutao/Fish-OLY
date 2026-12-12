@@ -36,6 +36,9 @@ namespace oly::cell {
 namespace {
 
 constexpr std::uint64_t permission_bit_63 = 1ull << 63;
+// Disclosure policy: read history/receipts requires the service read bit, not merely a
+// non-zero membership mask. Write/manage-only ACLs must not unlock history or receipts.
+constexpr std::uint64_t cell_read_permission = 1ull << 0;
 constexpr std::size_t max_canonical_input_bytes = 1024 * 1024;
 constexpr std::uint32_t max_history_events = 4096;
 constexpr std::uint32_t max_history_bytes = 16u * 1024u * 1024u;
@@ -2515,7 +2518,11 @@ Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity,
     if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
     auto permissions = i64_at(acl->get(), 0, 0);
     if (!permissions) return fail(permissions.error());
-    if (*permissions <= 0) return fail(err("cell.permission_denied"));
+    if (*permissions < 0) return fail(err("cell.storage_corrupt", "negative permissions"));
+    if ((static_cast<std::uint64_t>(*permissions) & cell_read_permission) !=
+        cell_read_permission) {
+        return fail(err("cell.permission_denied"));
+    }
 
     Params partition_params;
     partition_params.add_i32(static_cast<std::int32_t>(partition.value));
@@ -2612,7 +2619,11 @@ Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request
     if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
     auto permissions = i64_at(acl->get(), 0, 0);
     if (!permissions) return fail(permissions.error());
-    if (*permissions <= 0) return fail(err("cell.permission_denied"));
+    if (*permissions < 0) return fail(err("cell.storage_corrupt", "negative permissions"));
+    if ((static_cast<std::uint64_t>(*permissions) & cell_read_permission) !=
+        cell_read_permission) {
+        return fail(err("cell.permission_denied"));
+    }
 
     Params stream_params;
     stream_params.add_id(stream.tenant);

@@ -351,6 +351,18 @@ AppendMessageRequest make_append_request(Fixture& fixture, const StreamKey& stre
     return request;
 }
 
+ChangeMemberRequest make_member_request(Fixture& fixture, const StreamKey& stream,
+                                         PrincipalId actor, PrincipalId member,
+                                         std::uint64_t permissions) {
+    ChangeMemberRequest request;
+    request.stream = stream;
+    request.actor = actor;
+    request.member = member;
+    request.permissions = permissions;
+    request.command = fixture.next_id<CommandId>();
+    return request;
+}
+
 std::int64_t head_field(PGconn* conn, const StreamKey& stream, const char* column) {
     Args args;
     args.add_id(stream.tenant);
@@ -363,28 +375,53 @@ std::int64_t head_field(PGconn* conn, const StreamKey& stream, const char* colum
     return i64_at(result, 0, 0);
 }
 
-void set_acl(Fixture& fixture, const StreamKey& stream, PrincipalId principal,
-             std::int64_t permissions, std::int64_t revision) {
-    run_sql(fixture.conn, "BEGIN");
-    Args head;
-    head.add_id(stream.tenant);
-    head.add_id(stream.stream);
-    head.add_i64(revision);
-    run_params(fixture.conn,
-               "UPDATE oly_cell.stream_heads SET acl_revision = $3 "
-               "WHERE tenant_id = $1 AND stream_id = $2",
-               head);
-    Args acl;
-    acl.add_id(stream.tenant);
-    acl.add_id(stream.stream);
-    acl.add_id(principal);
-    acl.add_i64(permissions);
-    acl.add_i64(revision);
-    run_params(fixture.conn,
-               "UPDATE oly_cell.acl SET permissions = $4, revision = $5 "
-               "WHERE tenant_id = $1 AND stream_id = $2 AND principal_id = $3",
-               acl);
-    run_sql(fixture.conn, "COMMIT");
+void require_member_commit(Fixture& fixture, const ChangeMemberRequest& request,
+                           const AppendResult& committed) {
+    Args args;
+    args.add_id(request.stream.tenant);
+    args.add_id(request.stream.stream);
+    args.add_id(request.actor);
+    args.add_id(request.command);
+    args.add_id(request.member);
+    auto rows = run_params(
+        fixture.conn,
+        "SELECT a.permissions, a.revision, h.head_seq, h.acl_revision, f.seq, "
+        "r.result_head_seq, r.result_acl_revision, r.state::text, i.state::text, "
+        "f.payload = r.result, f.payload = i.canonical_input, "
+        "h.current_state, f.event_id "
+        "FROM oly_cell.stream_heads h "
+        "JOIN oly_cell.acl a USING (tenant_id, stream_id) "
+        "JOIN oly_cell.facts f USING (tenant_id, stream_id) "
+        "JOIN oly_cell.receipts r ON r.tenant_id = f.tenant_id AND r.stream_id = f.stream_id "
+        "AND r.principal_id = f.origin_principal_id AND r.command_id = f.origin_command_id "
+        "AND r.action = f.origin_action "
+        "JOIN oly_cell.inbox i ON i.tenant_id = r.tenant_id AND i.stream_id = r.stream_id "
+        "AND i.principal_id = r.principal_id AND i.command_id = r.command_id AND i.action = r.action "
+        "WHERE h.tenant_id = $1 AND h.stream_id = $2 AND r.principal_id = $3 "
+        "AND r.command_id = $4 AND a.principal_id = $5 "
+        "AND r.action = 'member.change' AND f.kind = 'member.changed'",
+        args);
+    REQUIRE(PQntuples(rows) == 1);
+    REQUIRE(i64_at(rows, 0, 0) == static_cast<std::int64_t>(request.permissions));
+    REQUIRE(i64_at(rows, 0, 1) == committed.version.acl.value);
+    REQUIRE(i64_at(rows, 0, 2) == committed.version.head.value);
+    REQUIRE(i64_at(rows, 0, 3) == committed.version.acl.value);
+    REQUIRE(i64_at(rows, 0, 4) == committed.version.head.value);
+    REQUIRE(i64_at(rows, 0, 5) == committed.version.head.value);
+    REQUIRE(i64_at(rows, 0, 6) == committed.version.acl.value);
+    REQUIRE(text_at(rows, 0, 7) == "committed");
+    REQUIRE(text_at(rows, 0, 8) == "committed");
+    REQUIRE(text_at(rows, 0, 9) == "t");
+    REQUIRE(text_at(rows, 0, 10) == "t");
+    REQUIRE(decode_hex_bytea(text_at(rows, 0, 11)) == bytes_of("world-state-0"));
+    REQUIRE(decode_hex_bytea(text_at(rows, 0, 12)) ==
+            std::vector<std::byte>(request.command.bytes().begin(), request.command.bytes().end()));
+    REQUIRE(committed.receipt.identity.key.command == request.command);
+    REQUIRE(committed.receipt.identity.issued_at.value ==
+            static_cast<std::int64_t>(Ulid::from_bytes(request.command.bytes()).timestamp_ms()));
+    REQUIRE(committed.receipt.identity.admission_until.value ==
+            committed.receipt.identity.issued_at.value + 60000);
+    require_evidence(committed.evidence);
 }
 
 struct DeferredTrigger {
@@ -544,7 +581,10 @@ TEST_CASE("N1 current ACL revocation denies history, receipts and new appends",
     REQUIRE(std::holds_alternative<AppendResult>(appended));
     const auto& message = std::get<AppendResult>(appended);
 
-    set_acl(*fixture, stream, reader, 0, 2);
+    auto revoke_reader = service->change_member(
+        make_member_request(*fixture, stream, creator, reader, 0));
+    REQUIRE(std::holds_alternative<AppendResult>(revoke_reader));
+    REQUIRE(std::get<AppendResult>(revoke_reader).version.acl == Revision{2});
     HistoryPageRequest history;
     history.stream = stream;
     history.reader = reader;
@@ -559,12 +599,23 @@ TEST_CASE("N1 current ACL revocation denies history, receipts and new appends",
     REQUIRE_FALSE(denied_receipt);
     REQUIRE(denied_receipt.error().code == "cell.permission_denied");
 
-    set_acl(*fixture, stream, creator, 0, 3);
+    auto revoke_creator = service->change_member(
+        make_member_request(*fixture, stream, creator, creator, 0));
+    REQUIRE(std::holds_alternative<AppendResult>(revoke_creator));
+    REQUIRE(std::get<AppendResult>(revoke_creator).version.acl == Revision{3});
     auto denied_append =
         service->append_message(make_append_request(*fixture, stream, creator, "after-revoke"));
     REQUIRE(std::holds_alternative<NotCommitted>(denied_append));
     REQUIRE(std::get<NotCommitted>(denied_append).reason.code == "cell.permission_denied");
-    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 4);
+
+    auto denied_replay = service->append_message(append);
+    REQUIRE(std::holds_alternative<NotCommitted>(denied_replay));
+    REQUIRE(std::get<NotCommitted>(denied_replay).reason.code == "cell.permission_denied");
+    auto denied_change = service->change_member(
+        make_member_request(*fixture, stream, creator, creator, 255));
+    REQUIRE(std::holds_alternative<NotCommitted>(denied_change));
+    REQUIRE(std::get<NotCommitted>(denied_change).reason.code == "cell.permission_denied");
 
     // The creator can still read its own old receipt; the read path is ACL-based, not
     // historical membership, so after the revoke this is also refused.
@@ -573,8 +624,207 @@ TEST_CASE("N1 current ACL revocation denies history, receipts and new appends",
     REQUIRE(self_receipt.error().code == "cell.permission_denied");
 }
 
-TEST_CASE("N1 append retries a stale version and converges with a concurrent writer",
-          "[cell_svc][n1][retry][integration]") {
+TEST_CASE("N1 member changes atomically persist ACL fact and receipt with same-key replay",
+          "[cell_svc][n1][member][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+
+    const auto grant = make_member_request(*fixture, stream, creator, member, 3);
+    auto changed = service->change_member(grant);
+    REQUIRE(std::holds_alternative<AppendResult>(changed));
+    const auto committed = std::get<AppendResult>(changed);
+    REQUIRE_FALSE(committed.replayed);
+    REQUIRE(committed.version.head == Sequence{2});
+    REQUIRE(committed.version.acl == Revision{2});
+    REQUIRE(committed.version.state == Revision{1});
+    REQUIRE(committed.version.policy == Revision{0});
+    require_member_commit(*fixture, grant, committed);
+    REQUIRE(service->authority(stream, member, write_permission));
+
+    // Reopening keeps the command identity, original window and result stable.
+    service = fixture->make_service(seed.now_ms);
+    auto replay = service->change_member(grant);
+    REQUIRE(std::holds_alternative<AppendResult>(replay));
+    const auto& original = std::get<AppendResult>(replay);
+    REQUIRE(original.replayed);
+    REQUIRE(original.version == committed.version);
+    REQUIRE(original.receipt.identity.authentication == committed.receipt.identity.authentication);
+    REQUIRE(original.receipt.terminal_at == committed.receipt.terminal_at);
+    REQUIRE(original.receipt.digest == committed.receipt.digest);
+
+    auto conflicting = grant;
+    conflicting.permissions = 1;
+    auto conflict = service->change_member(conflicting);
+    REQUIRE(std::holds_alternative<NotCommitted>(conflict));
+    REQUIRE(std::get<NotCommitted>(conflict).reason.code == "cell.identity_conflict");
+    conflicting = grant;
+    conflicting.member = reader;
+    conflict = service->change_member(conflicting);
+    REQUIRE(std::holds_alternative<NotCommitted>(conflict));
+    REQUIRE(std::get<NotCommitted>(conflict).reason.code == "cell.identity_conflict");
+    require_member_commit(*fixture, grant, committed);
+
+    auto written = service->append_message(make_append_request(*fixture, stream, member, "allowed"));
+    REQUIRE(std::holds_alternative<AppendResult>(written));
+    const auto revoke = make_member_request(*fixture, stream, creator, member, 0);
+    auto revoked = service->change_member(revoke);
+    REQUIRE(std::holds_alternative<AppendResult>(revoked));
+    require_member_commit(*fixture, revoke, std::get<AppendResult>(revoked));
+    auto denied_write = service->append_message(make_append_request(*fixture, stream, member, "denied"));
+    REQUIRE(std::holds_alternative<NotCommitted>(denied_write));
+    REQUIRE(std::get<NotCommitted>(denied_write).reason.code == "cell.permission_denied");
+    HistoryPageRequest history;
+    history.stream = stream;
+    history.reader = member;
+    history.max_events = 8;
+    history.max_bytes = 4096;
+    auto denied_history = service->get_history(history);
+    REQUIRE_FALSE(denied_history);
+    REQUIRE(denied_history.error().code == "cell.permission_denied");
+    auto denied_receipt = service->get_receipt(committed.receipt.identity, member);
+    REQUIRE_FALSE(denied_receipt);
+    REQUIRE(denied_receipt.error().code == "cell.permission_denied");
+}
+
+TEST_CASE("N1 member authority cannot be self-granted or lowered by service callers",
+          "[cell_svc][n1][member][acl][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    create.initial_acl = {{creator, member_manage_permission}, {reader, 1}, {member, 3}};
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+
+    for (const auto actor : {reader, member}) {
+        auto self_grant = service->change_member(
+            make_member_request(*fixture, stream, actor, actor, 255));
+        REQUIRE(std::holds_alternative<NotCommitted>(self_grant));
+        REQUIRE(std::get<NotCommitted>(self_grant).reason.code == "cell.permission_denied");
+    }
+    auto lowered_write = make_append_request(*fixture, stream, reader, "cannot lower write mask");
+    lowered_write.required_permissions = 1;
+    auto denied = service->append_message(lowered_write);
+    REQUIRE(std::holds_alternative<NotCommitted>(denied));
+    REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.permission_denied");
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+
+    auto invalid = make_member_request(*fixture, stream, creator, member, 3);
+    invalid.command = CommandId{};
+    REQUIRE(std::holds_alternative<NotCommitted>(service->change_member(invalid)));
+    invalid.command = fixture->next_id<CommandId>();
+    invalid.permissions = 1ull << 63;
+    REQUIRE(std::holds_alternative<NotCommitted>(service->change_member(invalid)));
+
+    // A manager with mask 4 needs no message-write bit to change members.
+    const auto grant = make_member_request(*fixture, stream, creator, member, 7);
+    auto granted = service->change_member(grant);
+    REQUIRE(std::holds_alternative<AppendResult>(granted));
+    const auto revocation = make_member_request(*fixture, stream, creator, creator, 1);
+    REQUIRE(std::holds_alternative<AppendResult>(service->change_member(revocation)));
+    // Still readable, but the current management authority is gone, even for an old key.
+    auto denied_replay = service->change_member(grant);
+    REQUIRE(std::holds_alternative<NotCommitted>(denied_replay));
+    REQUIRE(std::get<NotCommitted>(denied_replay).reason.code == "cell.permission_denied");
+    auto denied_manage = service->change_member(
+        make_member_request(*fixture, stream, creator, creator, 255));
+    REQUIRE(std::holds_alternative<NotCommitted>(denied_manage));
+    REQUIRE(std::get<NotCommitted>(denied_manage).reason.code == "cell.permission_denied");
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 3);
+    REQUIRE(head_field(fixture->conn, stream, "acl_revision") == 3);
+}
+
+TEST_CASE("N1 history and receipts require read bit independently of write and management",
+          "[cell_svc][n1][member][acl][read_bit][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    REQUIRE(read_permission == 1);
+    REQUIRE(message_write_permission == 2);
+    REQUIRE(member_manage_permission == 4);
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    create.initial_acl = {{creator, 255}, {reader, 0}, {member, 0}};
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    const auto message = make_append_request(*fixture, stream, creator, "read-bit-protected");
+    auto appended = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(appended));
+    const auto identity = std::get<AppendResult>(appended).receipt.identity;
+    HistoryPageRequest history;
+    history.stream = stream;
+    history.reader = reader;
+    history.after = Sequence{0};
+    history.max_events = 32;
+    history.max_bytes = 16384;
+
+    for (const auto permissions : {message_write_permission, member_manage_permission}) {
+        CAPTURE(permissions);
+        REQUIRE(std::holds_alternative<AppendResult>(service->change_member(
+            make_member_request(*fixture, stream, creator, reader, permissions))));
+        auto authority = service->authority(stream, reader, permissions);
+        REQUIRE(authority);
+        REQUIRE(authority->snapshot.permissions == permissions);
+        auto denied_read_authority = service->authority(stream, reader, read_permission);
+        REQUIRE_FALSE(denied_read_authority);
+        REQUIRE(denied_read_authority.error().code == "cell.permission_denied");
+
+        const auto require_reads_denied = [&] {
+            auto denied_history = service->get_history(history);
+            REQUIRE_FALSE(denied_history);
+            REQUIRE(denied_history.error().code == "cell.permission_denied");
+            auto denied_receipt = service->get_receipt(identity, reader);
+            REQUIRE_FALSE(denied_receipt);
+            REQUIRE(denied_receipt.error().code == "cell.permission_denied");
+        };
+        require_reads_denied();
+        if (permissions == message_write_permission) {
+            auto written = service->append_message(
+                make_append_request(*fixture, stream, reader, "write without read"));
+            REQUIRE(std::holds_alternative<AppendResult>(written));
+        } else {
+            auto managed = service->change_member(
+                make_member_request(*fixture, stream, reader, member, read_permission));
+            REQUIRE(std::holds_alternative<AppendResult>(managed));
+            REQUIRE(service->authority(stream, member, read_permission));
+        }
+        // Performing an authorized mutation does not implicitly grant read access.
+        require_reads_denied();
+        REQUIRE(std::holds_alternative<AppendResult>(service->change_member(
+            make_member_request(*fixture, stream, creator, reader, read_permission))));
+        auto readable = service->authority(stream, reader, read_permission);
+        REQUIRE(readable);
+        REQUIRE(readable->snapshot.permissions == read_permission);
+        auto page = service->get_history(history);
+        REQUIRE(page);
+        REQUIRE(page->facts.size() >= 2);
+        REQUIRE(page->facts[1].data.payload == message.payload);
+        auto receipt = service->get_receipt(identity, reader);
+        REQUIRE(receipt);
+        REQUIRE(receipt->observation == ReceiptObservation::found);
+        REQUIRE(receipt->receipt);
+        REQUIRE(receipt->receipt->identity.key == identity.key);
+        REQUIRE(receipt->receipt->state == CommandState::committed);
+    }
+}
+
+TEST_CASE("N1 append and member change retry stale versions with a concurrent writer",
+          "[cell_svc][n1][member][retry][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
@@ -591,14 +841,19 @@ TEST_CASE("N1 append retries a stale version and converges with a concurrent wri
     DeferredTrigger cleanup{fixture->conn, "test_append_sleep", "test_append_sleep"};
     install_sleep_trigger(*fixture, cleanup, 1.0);
 
+    bool member_change = false;
+    SECTION("concurrent message append") {}
+    SECTION("concurrent member change") { member_change = true; }
     auto request_a = make_append_request(*fixture, stream, creator, "concurrent-a");
-    auto request_b = make_append_request(*fixture, stream, creator, "concurrent-b");
+    auto request_b = make_member_request(*fixture, stream, creator, revoked, 3);
+    auto message_b = make_append_request(*fixture, stream, creator, "concurrent-b");
     std::variant<AppendResult, NotCommitted, UnknownCommit> outcome_a =
         NotCommitted{err("cell.test_unset", "outcome not set")};
 
     std::thread writer([&] { outcome_a = service_a->append_message(request_a); });
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    auto outcome_b = service_b->append_message(request_b);
+    auto outcome_b = member_change ? service_b->change_member(request_b) :
+                                     service_b->append_message(message_b);
     writer.join();
 
     REQUIRE(std::holds_alternative<AppendResult>(outcome_a));
@@ -607,6 +862,8 @@ TEST_CASE("N1 append retries a stale version and converges with a concurrent wri
     const auto& appended_b = std::get<AppendResult>(outcome_b);
     REQUIRE(appended_a.receipt.state == CommandState::committed);
     REQUIRE(appended_b.receipt.state == CommandState::committed);
+    REQUIRE(appended_a.attempts <= 3);
+    REQUIRE(appended_b.attempts <= 3);
     const bool retried = appended_a.attempts >= 2 || appended_b.attempts >= 2;
     REQUIRE(retried);
     REQUIRE(head_field(fixture->conn, stream, "head_seq") == 3);
@@ -622,14 +879,81 @@ TEST_CASE("N1 append retries a stale version and converges with a concurrent wri
     REQUIRE(page->facts.size() == 3);
     const bool saw_a = page->facts[1].data.payload == request_a.payload ||
                        page->facts[2].data.payload == request_a.payload;
-    const bool saw_b = page->facts[1].data.payload == request_b.payload ||
-                       page->facts[2].data.payload == request_b.payload;
+    const bool saw_b = member_change ?
+        (page->facts[1].data.kind == default_member_changed_kind ||
+         page->facts[2].data.kind == default_member_changed_kind) :
+        (page->facts[1].data.payload == message_b.payload ||
+         page->facts[2].data.payload == message_b.payload);
     REQUIRE(saw_a);
     REQUIRE(saw_b);
+    if (member_change) {
+        REQUIRE(appended_b.attempts >= 2);
+        require_member_commit(*fixture, request_b, appended_b);
+        auto replay = service_b->change_member(request_b);
+        REQUIRE(std::holds_alternative<AppendResult>(replay));
+        REQUIRE(std::get<AppendResult>(replay).replayed);
+        REQUIRE(std::get<AppendResult>(replay).receipt.identity.authentication ==
+                appended_b.receipt.identity.authentication);
+    }
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 3);
 }
 
-TEST_CASE("N1 unknown commit remains unknown and same-key retry reconciles",
-          "[cell_svc][n1][unknown][integration]") {
+TEST_CASE("N1 member commit failure leaves no partial fact ACL head or terminal receipt",
+          "[cell_svc][n1][member][atomic][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    const auto request = make_member_request(*fixture, stream, creator, member, 3);
+    {
+        DeferredTrigger cleanup{fixture->conn, "test_member_abort", "test_member_abort"};
+        run_sql(fixture->conn,
+                "CREATE OR REPLACE FUNCTION oly_cell.test_member_abort() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test member rollback'; END $$");
+        run_sql(fixture->conn,
+                "CREATE CONSTRAINT TRIGGER test_member_abort AFTER INSERT ON oly_cell.facts "
+                "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+                "EXECUTE FUNCTION oly_cell.test_member_abort()");
+        auto failed = service->change_member(request);
+        REQUIRE(std::holds_alternative<NotCommitted>(failed));
+        REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+        REQUIRE(head_field(fixture->conn, stream, "acl_revision") == 1);
+        auto denied = service->authority(stream, member, write_permission);
+        REQUIRE_FALSE(denied);
+        REQUIRE(denied.error().code == "cell.permission_denied");
+        Args args;
+        args.add_id(stream.tenant);
+        args.add_id(stream.stream);
+        args.add_id(request.command);
+        args.add_id(member);
+        auto rows = run_params(
+            fixture->conn,
+            "SELECT r.state::text, r.result_head_seq IS NULL, "
+            "(SELECT count(*) FROM oly_cell.facts f WHERE f.tenant_id = $1 AND f.stream_id = $2), "
+            "(SELECT permissions FROM oly_cell.acl a WHERE a.tenant_id = r.tenant_id "
+            "AND a.stream_id = r.stream_id AND a.principal_id = $4) "
+            "FROM oly_cell.receipts r WHERE tenant_id = $1 AND stream_id = $2 AND command_id = $3",
+            args);
+        REQUIRE(PQntuples(rows) == 1);
+        REQUIRE(text_at(rows, 0, 0) == "accepted");
+        REQUIRE(text_at(rows, 0, 1) == "t");
+        REQUIRE(i64_at(rows, 0, 2) == 1);
+        REQUIRE(i64_at(rows, 0, 3) == 0);
+    }
+    auto retried = service->change_member(request);
+    REQUIRE(std::holds_alternative<AppendResult>(retried));
+    REQUIRE(std::get<AppendResult>(retried).replayed);
+    require_member_commit(*fixture, request, std::get<AppendResult>(retried));
+}
+
+TEST_CASE("N1 append and member unknown commits retain identity for same-key reconciliation",
+          "[cell_svc][n1][member][unknown][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
@@ -642,7 +966,14 @@ TEST_CASE("N1 unknown commit remains unknown and same-key retry reconciles",
     auto genesis = service->create_stream(create);
     REQUIRE(std::holds_alternative<StreamGenesis>(genesis));
 
+    bool member_change = false;
+    SECTION("message append") {}
+    SECTION("member change") { member_change = true; }
     auto request = make_append_request(*fixture, stream, creator, "unknown-effect");
+    const auto member_request = make_member_request(*fixture, stream, creator, revoked, 3);
+    const auto execute = [&] {
+        return member_change ? service->change_member(member_request) : service->append_message(request);
+    };
     DeferredTrigger cleanup{fixture->conn, "test_service_disconnect",
                             "test_service_disconnect"};
     run_sql(fixture->conn,
@@ -654,7 +985,7 @@ TEST_CASE("N1 unknown commit remains unknown and same-key retry reconciles",
             "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
             "EXECUTE FUNCTION oly_cell.test_service_disconnect()");
 
-    auto uncertain = service->append_message(request);
+    auto uncertain = execute();
     REQUIRE(std::holds_alternative<UnknownCommit>(uncertain));
     const auto& unknown = std::get<UnknownCommit>(uncertain);
     REQUIRE(unknown.observation_error.code == "cell.commit_unknown");
@@ -671,10 +1002,12 @@ TEST_CASE("N1 unknown commit remains unknown and same-key retry reconciles",
     }
     cleanup.conn = nullptr;
 
-    auto retry = service->append_message(request);
+    auto retry = execute();
     REQUIRE(std::holds_alternative<AppendResult>(retry));
     const auto& recovered = std::get<AppendResult>(retry);
     REQUIRE(recovered.receipt.state == CommandState::committed);
+    REQUIRE(recovered.receipt.identity.key == unknown.key);
+    if (member_change) require_member_commit(*fixture, member_request, recovered);
     auto receipt = service->get_receipt(recovered.receipt.identity, reader);
     REQUIRE(receipt);
     REQUIRE(receipt->observation == ReceiptObservation::found);

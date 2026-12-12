@@ -160,7 +160,8 @@ target_link_libraries(oly_tests PRIVATE
 # support/ 下的共用头（memory_eval.hpp 等）：评测与回归闸共用一份实现。
 target_include_directories(oly_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # 分片运行：每个 shard 是独立进程，既并行又隔离跨用例的全局/堆状态。
-# Catch2 的 --shard-count/--shard-index 覆盖全部用例且不重叠。
+# Catch2 默认随机排序；若不固定 --order，--shard-count/--shard-index 在每个进程
+# 会切分不同的随机列表，既可能重复也可能漏测。lex 排序给出稳定、可复现的覆盖。
 set(OLY_TEST_SHARDS 16)
 set(OLY_TEST_NAMES)
 set(OLY_TEST_WORK_ROOT "${CMAKE_BINARY_DIR}/test-work")
@@ -169,17 +170,17 @@ foreach(_shard RANGE 0 15)
     set(_work "${OLY_TEST_WORK_ROOT}/shard-${_shard}")
     file(MAKE_DIRECTORY "${_work}")
     add_test(NAME oly.shard.${_shard}
-             COMMAND oly_tests --shard-count ${OLY_TEST_SHARDS} --shard-index ${_shard}
-                               "~[integration]" -r compact)
+             COMMAND oly_tests --order lex --shard-count ${OLY_TEST_SHARDS}
+                               --shard-index ${_shard} "~[integration]" -r compact)
     list(APPEND OLY_TEST_NAMES oly.shard.${_shard})
     set_tests_properties(oly.shard.${_shard} PROPERTIES WORKING_DIRECTORY "${_work}")
 endforeach()
 # PostgreSQL 集成用例共享一个测试库，必须放在单独进程且不与其他分片交错。
 set(_pg_work "${OLY_TEST_WORK_ROOT}/pg")
 file(MAKE_DIRECTORY "${_pg_work}")
-add_test(NAME oly.pg COMMAND oly_tests "[integration]" -r compact)
+add_test(NAME oly.pg COMMAND oly_tests --order lex "[integration]" -r compact)
 list(APPEND OLY_TEST_NAMES oly.pg)
-set_tests_properties(oly.pg PROPERTIES WORKING_DIRECTORY "${_pg_work}")
+set_tests_properties(oly.pg PROPERTIES WORKING_DIRECTORY "${_pg_work}" RUN_SERIAL TRUE)
 # 测试进程使用各自工作目录，避免快照/临时文件跨分片污染；静态门禁经环境变量定位源码根，
 # PostgreSQL 集成夹具经 OLY_PG_SCHEMA_FILE 定位 schema，不再依赖 cwd。
 set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
@@ -206,9 +207,18 @@ if(TARGET Oly::cell_svc)
     target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
 
+# Real-PG HTTP/WS e2e uses the exact same gateway library as oly-server.
+# Keep both optional dependencies gated; missing OLY_PG_DSN is handled with SKIP.
+if(TARGET Oly::api AND TARGET Oly::cell_gateway)
+    target_sources(oly_tests PRIVATE
+        golden/test_cell_api_pg.cpp
+        unit/test_cell_service_gateway.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::cell_gateway)
+endif()
+
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
-    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp golden/test_api_config_lifecycle.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp)
+    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp golden/test_api_config_lifecycle.cpp golden/test_cell_api.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::api)
     if(MSVC)
         target_compile_definitions(oly_tests PRIVATE _WIN32_WINNT=0x0601)

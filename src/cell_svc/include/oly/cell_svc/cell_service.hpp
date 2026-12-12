@@ -20,6 +20,15 @@ inline constexpr const char* stream_genesis_action = "stream.genesis";
 inline constexpr const char* message_send_action = "message.send";
 inline constexpr const char* default_genesis_kind = "stream.genesis";
 inline constexpr const char* default_message_kind = "message.sent";
+inline constexpr const char* member_change_action = "member.change";
+inline constexpr const char* default_member_changed_kind = "member.changed";
+// N1 Cell ACL policy, independent of platform token scopes and legacy domain roles.
+// Callers may add requirements but cannot lower these service-owned write/manage masks.
+// A member holding member_manage_permission may grant or revoke any permission bits,
+// including its own. Platform token scopes are checked separately at the HTTP edge.
+inline constexpr std::uint64_t read_permission = 1ull << 0;
+inline constexpr std::uint64_t message_write_permission = 1ull << 1;
+inline constexpr std::uint64_t member_manage_permission = 1ull << 2;
 
 struct CellServiceOptions {
     cell::PostgresStoreOptions store;
@@ -59,11 +68,22 @@ struct AppendMessageRequest {
     oly::PrincipalId sender;
     // Stable caller-retry key; same key means the same command, never a second effect.
     oly::CommandId command;
-    std::uint64_t required_permissions{1ull << 1};
+    std::uint64_t required_permissions{message_write_permission};
     std::string action{message_send_action};
     std::string kind{default_message_kind};
     std::vector<std::byte> payload;
     std::vector<std::byte> canonical_input;
+};
+
+struct ChangeMemberRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId actor;
+    oly::PrincipalId member;
+    // Exact replacement mask, bits 0..62; zero preserves an explicit revoked entry.
+    std::uint64_t permissions{};
+    // Required stable retry key, including after an UnknownCommit. Unlike append, this
+    // endpoint rejects nil so an uncertain ACL change never loses its retry identity.
+    oly::CommandId command;
 };
 
 struct AppendResult {
@@ -92,6 +112,11 @@ public:
     // Authority read -> admit -> commit, retrying only version conflicts within the configured
     // attempt budget. Duplicate command keys replay the original receipt/result.
     AppendOutcome append_message(const AppendMessageRequest& request);
+
+    // Atomically records a member.changed fact, ACL replacement/revocation and receipt.
+    // Requires the actor's CURRENT member_manage_permission, including on replay; changing
+    // one's own ACL does not grant authority to perform that change.
+    AppendOutcome change_member(const ChangeMemberRequest& request);
 
     Result<cell::AuthorityRead> authority(const cell::StreamKey& stream, oly::PrincipalId reader,
                                           std::uint64_t required_permissions);

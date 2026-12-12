@@ -60,6 +60,20 @@ class TcpServer;
 
 namespace oly::api {
 
+class CellGateway;
+
+// Cell HTTP/WS assembly. A null gateway keeps the legacy session-only surface and is the
+// default; a configured gateway must carry explicit tenant/owner identity (no demo defaults).
+struct CellApiConfig {
+    std::shared_ptr<CellGateway> gateway;
+    std::string tenant;      // ULID text; required when gateway is set
+    std::string owner_cell;  // ULID text; required for stream genesis
+    std::int64_t owner_epoch = 0;
+    // Bounded blocking-store executor threads. Zero selects a conservative default (2).
+    std::uint32_t io_threads = 0;
+    bool enabled() const noexcept { return gateway != nullptr; }
+};
+
 // 对外投影策略（docs/02-runtime.md）：publish 与 WS 重放共用同一判定 + 同一帧形态。
 // 暴露为自由函数是为了让"哪些事件下发、帧里带什么"可被单元测试钉住——
 // 撤回事件曾因漏进可见表而出现"写了、重放了、客户端永远收不到"的静默缺陷。
@@ -243,6 +257,10 @@ struct ServerConfig {
     // Server 只借用它做两件事：准入早退（读水位，不写）+ `GET /v1/quota` 读面。
     // 真正的强制执行在网关（预留-结算），那是配额册的**唯一写侧**（单写者）。
     quota::Ledger* quota_ledger = nullptr;
+
+    // Optional Cell N1 surface (create/append/history/receipts). Off by default so the
+    // legacy session assembly and its tests remain byte-for-byte unaffected.
+    CellApiConfig cell{};
 };
 
 // 持久回执窗口的运行读数（GET /v1/receipts/status）。运维要看的是"窗口还剩多少、
