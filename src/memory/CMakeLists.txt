@@ -2,6 +2,7 @@
 oly_define_module(memory DEPS Oly::core Oly::codec Oly::log Oly::cell Oly::events)
 target_sources(oly_memory PRIVATE
     src/identity_registry.cpp
+    src/versioned_review.cpp
     src/memory.cpp
     src/fact_shape.cpp
     src/memory_writer.cpp
