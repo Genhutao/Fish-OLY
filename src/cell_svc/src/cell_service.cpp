@@ -2,6 +2,7 @@
 #include "oly/cell_svc/cell_service.hpp"
 
 #include "oly/core/ulid.hpp"
+#include "oly/core/hash.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +69,94 @@ std::string acl_digest_value(const std::vector<AclChange>& acl) {
     return text;
 }
 
+enum class PricedOperation { append_message, change_member };
+
+bool pricing_name(std::string_view name, std::size_t maximum) {
+    return !name.empty() && name.size() <= maximum &&
+           std::all_of(name.begin(), name.end(), [](unsigned char c) {
+               return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+           });
+}
+
+Result<void> validate_pricing(const CellServiceOptions& options) {
+    if (!options.fixed_pricing) return {};
+    const auto& schedule = options.fixed_pricing->schedule;
+    if (schedule.empty() || schedule.front().from > options.signing_key.issue_from ||
+        schedule.back().until < options.signing_key.issue_until) {
+        return unexpected(err("cell.invalid_pricing", "schedule must cover signing issue interval"));
+    }
+    std::vector<const FixedChargeRule*> rules;
+    for (std::size_t i = 0; i < schedule.size(); ++i) {
+        const auto& window = schedule[i];
+        if (window.from.value < 0 || window.until <= window.from ||
+            (i != 0 && schedule[i - 1].until != window.from)) {
+            return unexpected(err("cell.invalid_pricing", "pricing windows must be ordered and contiguous"));
+        }
+        for (const auto* rule : {&window.append_message, &window.change_member}) {
+            if (!pricing_name(rule->version, 128) || !pricing_name(rule->unit, 64) || rule->cost <= 0) {
+                return unexpected(err("cell.invalid_pricing", "invalid fixed charge rule"));
+            }
+            for (const auto* previous : rules) {
+                if (previous->version == rule->version &&
+                    (previous->unit != rule->unit || previous->cost != rule->cost)) {
+                    return unexpected(err("cell.invalid_pricing", "immutable rule version was repriced"));
+                }
+            }
+            rules.push_back(rule);
+        }
+    }
+    return {};
+}
+
+// Length framing and a domain tag bind every CommandKey component and fee item. This
+// explicitly includes command (canonical request digests intentionally omit it).
+TicketId charge_ticket(const CommandKey& key, const CanonicalRequest& fee) {
+    auto bytes = bytes_of("oly.cell-svc.fixed-charge-ticket.v1");
+    const auto append = [&bytes](const std::vector<std::byte>& value) {
+        const auto size = static_cast<std::uint64_t>(value.size());
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            bytes.push_back(static_cast<std::byte>((size >> shift) & 0xffu));
+        }
+        bytes.insert(bytes.end(), value.begin(), value.end());
+    };
+    append(id_bytes(key.resource.tenant));
+    append(id_bytes(key.resource.stream));
+    append(id_bytes(key.principal));
+    append(bytes_of(key.action));
+    append(id_bytes(key.command));
+    for (const auto& field : fee.fields) {
+        append(bytes_of(field.name));
+        append(field.value);
+    }
+    const auto hash = sha256(bytes);
+    std::array<std::byte, 16> ticket{};
+    std::copy_n(hash.bytes.begin(), ticket.size(), ticket.begin());
+    return TicketId::from_bytes(ticket);
+}
+
+Result<std::optional<ChargeReservation>> price_command(
+    const CellServiceOptions& options, const CommandKey& key, PricedOperation operation,
+    std::int64_t issued_at, CanonicalRequest& canonical) {
+    if (!options.fixed_pricing) return std::optional<ChargeReservation>{};
+    for (const auto& window : options.fixed_pricing->schedule) {
+        if (issued_at < window.from.value || issued_at >= window.until.value) continue;
+        const auto& rule = operation == PricedOperation::append_message ?
+                           window.append_message : window.change_member;
+        CanonicalRequest fee{1, {}};
+        fee.fields.push_back({"fee.operation", bytes_of(operation == PricedOperation::append_message ?
+                                                       "append_message" : "change_member")});
+        fee.fields.push_back({"fee.version", bytes_of(rule.version)});
+        fee.fields.push_back({"fee.unit", bytes_of(rule.unit)});
+        fee.fields.push_back({"fee.amount", decimal_bytes(rule.cost)});
+        fee.fields.push_back({"fee.payer", id_bytes(key.principal)});
+        canonical.fields.insert(canonical.fields.end(), fee.fields.begin(), fee.fields.end());
+        return std::optional<ChargeReservation>{ChargeReservation{
+            charge_ticket(key, fee), key.principal, rule.unit, rule.cost}};
+    }
+    return unexpected(err("cell.pricing_unavailable", "no fixed price for command issue time"));
+}
+
 Result<void> validate_options(const CellServiceOptions& options) {
     if (options.signing_key.generation.value <= 0 ||
         options.signing_key.secret == std::array<std::byte, 32>{} ||
@@ -81,7 +170,7 @@ Result<void> validate_options(const CellServiceOptions& options) {
          (options.issuer_key_reference.empty() || options.issuer_key_reference.size() > 256))) {
         return unexpected(err("cell.invalid_options", "invalid CellService options"));
     }
-    return {};
+    return validate_pricing(options);
 }
 
 struct IssuedIdentity {
@@ -213,7 +302,7 @@ namespace {
 // Both service commands keep identity/digest/event outside the version retry loop.
 AppendOutcome execute_append(const CellServiceOptions& options, PostgresCellStore& store,
                              const AppendMessageRequest& request,
-                             const CanonicalRequest& canonical,
+                             CanonicalRequest canonical, PricedOperation operation,
                              const std::vector<AclChange>& acl = {}) {
     const CommandId command = request.command;
     const std::int64_t issued_at = command_issued_at(command);
@@ -221,6 +310,8 @@ AppendOutcome execute_append(const CellServiceOptions& options, PostgresCellStor
     auto issued = issue_for(options, key, issued_at);
     if (!issued) return NotCommitted{issued.error()};
 
+    auto charge = price_command(options, key, operation, issued_at, canonical);
+    if (!charge) return NotCommitted{charge.error()};
     auto digest = digest_request(key, canonical);
     if (!digest) return NotCommitted{digest.error()};
 
@@ -286,6 +377,13 @@ AppendOutcome execute_append(const CellServiceOptions& options, PostgresCellStor
         fact.payload = request.payload;
         batch.facts.push_back(std::move(fact));
         batch.acl = acl;
+        if (*charge) {
+            // Admission can already be accepted when quota fails here. Only the business
+            // transaction reserves quota; a successful synchronous command leaves none held.
+            batch.reservations.push_back(**charge);
+            batch.settlements.push_back({(**charge).ticket, ReservationState::settled,
+                                         (**charge).amount});
+        }
 
         auto committed = store.commit(batch);
         if (std::holds_alternative<UnknownCommit>(committed)) {
@@ -327,13 +425,17 @@ AppendOutcome CellService::append_message(const AppendMessageRequest& request) {
         (request.required_permissions & forbidden_permission_bit) != 0) {
         return NotCommitted{err("cell.invalid_command", "invalid append request")};
     }
+    if (impl_->options.fixed_pricing && request.action != message_send_action) {
+        return NotCommitted{err("cell.invalid_action", "priced append requires message.send")};
+    }
     auto effective = request;
     if (effective.command.is_nil()) effective.command = impl_->next_id<CommandId>();
     effective.required_permissions |= message_write_permission;
     CanonicalRequest canonical{1, {}};
     canonical.fields.push_back({"kind", bytes_of(request.kind)});
     canonical.fields.push_back({"payload", request.payload});
-    return execute_append(impl_->options, *impl_->store, effective, canonical);
+    return execute_append(impl_->options, *impl_->store, effective, canonical,
+                          PricedOperation::append_message);
 }
 
 AppendOutcome CellService::change_member(const ChangeMemberRequest& request) {
@@ -357,7 +459,8 @@ AppendOutcome CellService::change_member(const ChangeMemberRequest& request) {
     CanonicalRequest canonical{1, {}};
     canonical.fields.push_back({"acl", payload});
     canonical.fields.push_back({"kind", bytes_of(append.kind)});
-    return execute_append(impl_->options, *impl_->store, append, canonical, acl);
+    return execute_append(impl_->options, *impl_->store, append, canonical,
+                          PricedOperation::change_member, acl);
 }
 
 Result<AuthorityRead> CellService::authority(const StreamKey& stream, PrincipalId reader,

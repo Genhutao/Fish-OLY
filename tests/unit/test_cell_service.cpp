@@ -12,6 +12,7 @@
 
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -237,7 +238,8 @@ struct Fixture {
         return Id::from_bytes(ids->next().bytes());
     }
 
-    std::unique_ptr<CellService> make_service(std::int64_t now) {
+    CellServiceOptions service_options(std::int64_t now,
+                                      std::optional<FixedPricingPolicy> pricing = std::nullopt) {
         CellServiceOptions options;
         options.store.connection_string = dsn;
         options.store.connect_timeout_seconds = 10;
@@ -252,7 +254,13 @@ struct Fixture {
         options.max_append_attempts = 3;
         options.identity_window_ms = 60000;
         options.receipt_retention_ms = 86400000;
-        auto service = CellService::open(std::move(options));
+        options.fixed_pricing = std::move(pricing);
+        return options;
+    }
+
+    std::unique_ptr<CellService> make_service(
+        std::int64_t now, std::optional<FixedPricingPolicy> pricing = std::nullopt) {
+        auto service = CellService::open(service_options(now, std::move(pricing)));
         if (!service) {
             FAIL("CellService::open failed: " << service.error().code << " / "
                                                 << service.error().message);
@@ -454,7 +462,442 @@ void install_sleep_trigger(Fixture& fixture, DeferredTrigger& cleanup, double se
                 .c_str());
 }
 
+FixedPricingPolicy fixed_policy(std::int64_t now) {
+    return {{{UnixMillis{now - 86400000}, UnixMillis{now + 86400000},
+              {"message.v1", "credit", 3}, {"member.v1", "credit", 5}}}};
+}
+
+void seed_quota(Fixture& fixture, const StreamKey& stream, PrincipalId payer,
+                std::int64_t limit) {
+    Args args;
+    args.add_id(stream.tenant);
+    args.add_i32(static_cast<std::int32_t>(partition_for(stream).value));
+    args.add_id(payer);
+    args.add_i64(limit);
+    run_params(fixture.conn,
+               "INSERT INTO oly_cell.quota_accounts "
+               "(tenant_id, partition_id, principal_id, unit, limit_amount) "
+               "VALUES ($1, $2, $3, 'credit', $4)", args);
+}
+
+void require_quota(Fixture& fixture, const StreamKey& stream, PrincipalId payer,
+                   std::int64_t used) {
+    Args args;
+    args.add_id(stream.tenant);
+    args.add_i32(static_cast<std::int32_t>(partition_for(stream).value));
+    args.add_id(payer);
+    auto rows = run_params(fixture.conn,
+                          "SELECT used_amount, reserved_amount FROM oly_cell.quota_accounts "
+                          "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 "
+                          "AND unit='credit'", args);
+    REQUIRE(PQntuples(rows) == 1);
+    REQUIRE(i64_at(rows, 0, 0) == used);
+    REQUIRE(i64_at(rows, 0, 1) == 0);
+}
+
+void require_charge_count(Fixture& fixture, const StreamKey& stream, std::int64_t count) {
+    Args args;
+    args.add_id(stream.tenant);
+    args.add_id(stream.stream);
+    auto rows = run_params(fixture.conn,
+                          "SELECT count(*), count(*) FILTER (WHERE state='reserved') "
+                          "FROM oly_cell.charge_reservations WHERE tenant_id=$1 AND stream_id=$2",
+                          args);
+    REQUIRE(i64_at(rows, 0, 0) == count);
+    REQUIRE(i64_at(rows, 0, 1) == 0);
+}
+
+std::string require_fixed_charge(Fixture& fixture, const Receipt& receipt, std::int64_t cost) {
+    const auto& key = receipt.identity.key;
+    Args args;
+    args.add_id(key.resource.tenant);
+    args.add_id(key.resource.stream);
+    args.add_id(key.principal);
+    args.add(key.action);
+    args.add_id(key.command);
+    auto rows = run_params(fixture.conn,
+                          "SELECT ticket_id, principal_id, unit, reserved_amount, actual_amount, "
+                          "state::text, partition_id FROM oly_cell.charge_reservations "
+                          "WHERE tenant_id=$1 AND stream_id=$2 AND origin_principal_id=$3 "
+                          "AND origin_action=$4 AND origin_command_id=$5", args);
+    REQUIRE(PQntuples(rows) == 1);
+    REQUIRE(decode_hex_bytea(text_at(rows, 0, 1)) ==
+            std::vector<std::byte>(key.principal.bytes().begin(), key.principal.bytes().end()));
+    REQUIRE(text_at(rows, 0, 2) == "credit");
+    REQUIRE(i64_at(rows, 0, 3) == cost);
+    REQUIRE(i64_at(rows, 0, 4) == cost);
+    REQUIRE(text_at(rows, 0, 5) == "settled");
+    REQUIRE(i64_at(rows, 0, 6) == partition_for(key.resource).value);
+    REQUIRE(decode_hex_bytea(text_at(rows, 0, 0)) !=
+            std::vector<std::byte>(key.command.bytes().begin(), key.command.bytes().end()));
+    return text_at(rows, 0, 0);
+}
+
 } // namespace
+
+TEST_CASE("N1 fixed pricing rejects incomplete or mutable schedules before connecting",
+          "[cell_svc][n1][pricing]") {
+    Fixture fixture;
+    constexpr std::int64_t now = 172800000;
+    auto options = fixture.service_options(now, fixed_policy(now));
+    options.store.connection_string = "not a valid DSN";
+    auto& schedule = options.fixed_pricing->schedule;
+    SECTION("explicit empty policy") { schedule.clear(); }
+    SECTION("uncovered start") { ++schedule.front().from.value; }
+    SECTION("uncovered exclusive end") { --schedule.back().until.value; }
+    SECTION("negative start") { schedule.front().from.value = -1; }
+    SECTION("empty window") { schedule.front().until = schedule.front().from; }
+    SECTION("gap") {
+        auto next = schedule.front();
+        schedule.front().until = UnixMillis{now};
+        next.from = UnixMillis{now + 1};
+        schedule.push_back(next);
+    }
+    SECTION("overlap") {
+        auto next = schedule.front();
+        schedule.front().until = UnixMillis{now};
+        next.from = UnixMillis{now - 1};
+        schedule.push_back(next);
+    }
+    SECTION("missing operation rule") { schedule.front().change_member = {}; }
+    SECTION("empty version") { schedule.front().append_message.version.clear(); }
+    SECTION("zero cost") { schedule.front().append_message.cost = 0; }
+    SECTION("negative cost") { schedule.front().change_member.cost = -1; }
+    SECTION("empty unit") { schedule.front().append_message.unit.clear(); }
+    SECTION("oversize unit") { schedule.front().append_message.unit.assign(65, 'x'); }
+    SECTION("unit contains whitespace") { schedule.front().append_message.unit = "credit "; }
+    SECTION("unit contains NUL") {
+        schedule.front().append_message.unit = std::string("cr\0edit", 7);
+    }
+    SECTION("same version across operations has different price") {
+        schedule.front().change_member.version = schedule.front().append_message.version;
+    }
+    SECTION("same version across operations has different unit") {
+        schedule.front().change_member = schedule.front().append_message;
+        schedule.front().change_member.unit = "other";
+    }
+    SECTION("historical version repriced in later window") {
+        auto next = schedule.front();
+        schedule.front().until = UnixMillis{now};
+        next.from = UnixMillis{now};
+        ++next.append_message.cost;
+        schedule.push_back(next);
+    }
+    auto service = CellService::open(std::move(options));
+    REQUIRE_FALSE(service);
+    REQUIRE(service.error().code == "cell.invalid_pricing");
+}
+
+TEST_CASE("N1 fixed charges settle once and historical schedules survive reopen",
+          "[cell_svc][n1][pricing][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto policy = fixed_policy(seed.now_ms);
+    auto service = fixture->make_service(seed.now_ms, policy);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    require_charge_count(*fixture, stream, 0); // Genesis deliberately has no pricing rule.
+    seed_quota(*fixture, stream, creator, 100);
+    auto message = make_append_request(*fixture, stream, creator, "priced");
+    auto member_change = make_member_request(*fixture, stream, creator, member, 3);
+    auto appended = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(appended));
+    auto changed = service->change_member(member_change);
+    REQUIRE(std::holds_alternative<AppendResult>(changed));
+    const auto message_receipt = std::get<AppendResult>(appended).receipt;
+    const auto member_receipt = std::get<AppendResult>(changed).receipt;
+    const auto ticket = require_fixed_charge(*fixture, message_receipt, 3);
+    REQUIRE(require_fixed_charge(*fixture, member_receipt, 5) != ticket);
+    require_quota(*fixture, stream, creator, 8);
+    CanonicalRequest legacy{1, {{"kind", bytes_of(message.kind)}, {"payload", message.payload}}};
+    auto legacy_digest = digest_request(message_receipt.identity.key, legacy);
+    REQUIRE(legacy_digest);
+    REQUIRE(message_receipt.digest != *legacy_digest);
+
+    auto same = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(same));
+    REQUIRE(std::get<AppendResult>(same).replayed);
+    // Add a new immutable future window, preserving all historical rule material.
+    const auto boundary = std::max(
+        Ulid::from_bytes(message.command.bytes()).timestamp_ms(),
+        Ulid::from_bytes(member_change.command.bytes()).timestamp_ms()) + 1000;
+    auto future = policy.schedule.front();
+    policy.schedule.front().until = UnixMillis{static_cast<std::int64_t>(boundary)};
+    future.from = policy.schedule.front().until;
+    future.append_message = {"message.v2", "credit", 7};
+    future.change_member = {"member.v2", "credit", 11};
+    policy.schedule.push_back(future);
+    service.reset();
+    service = fixture->make_service(seed.now_ms, policy);
+    auto replay = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(replay));
+    REQUIRE(std::get<AppendResult>(replay).replayed);
+    REQUIRE(std::get<AppendResult>(replay).receipt.digest == message_receipt.digest);
+    REQUIRE(std::get<AppendResult>(replay).receipt.identity.authentication ==
+            message_receipt.identity.authentication);
+    REQUIRE(require_fixed_charge(*fixture, message_receipt, 3) == ticket);
+    auto member_replay = service->change_member(member_change);
+    REQUIRE(std::holds_alternative<AppendResult>(member_replay));
+    REQUIRE(std::get<AppendResult>(member_replay).replayed);
+    require_quota(*fixture, stream, creator, 8);
+
+    // This intentionally violates trusted publication discipline across restarts. Persisted
+    // fee intent still rejects the old key, even if a publisher reused a version identifier.
+    for (int mutation = 0; mutation < 4; ++mutation) {
+        auto changed_policy = policy;
+        if (mutation == 0) ++changed_policy.schedule.front().append_message.cost;
+        if (mutation == 1) changed_policy.schedule.front().append_message.unit = "other";
+        if (mutation == 2) changed_policy.schedule.front().append_message.version = "message.repriced";
+        std::optional<FixedPricingPolicy> config = changed_policy;
+        if (mutation == 3) config.reset();
+        auto repriced = fixture->make_service(seed.now_ms, config);
+        auto conflict = repriced->append_message(message);
+        REQUIRE(std::holds_alternative<NotCommitted>(conflict));
+        REQUIRE(std::get<NotCommitted>(conflict).reason.code == "cell.identity_conflict");
+    }
+    require_quota(*fixture, stream, creator, 8);
+    require_charge_count(*fixture, stream, 2);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 3);
+}
+
+TEST_CASE("N1 quota failures roll back message and member business commits",
+          "[cell_svc][n1][pricing][atomic][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms, fixed_policy(seed.now_ms));
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    bool missing = false;
+    SECTION("quota missing") { missing = true; }
+    SECTION("quota insufficient") {}
+    const auto initial_acl = head_field(fixture->conn, stream, "acl_revision");
+    if (!missing) seed_quota(*fixture, stream, creator, 2);
+    auto message = make_append_request(*fixture, stream, creator, "cannot afford");
+    auto member_change = make_member_request(*fixture, stream, creator, member, 3);
+    for (const auto& outcome : {service->append_message(message), service->change_member(member_change)}) {
+        REQUIRE(std::holds_alternative<NotCommitted>(outcome));
+        REQUIRE(std::get<NotCommitted>(outcome).reason.code == "cell.quota_exhausted");
+    }
+    require_charge_count(*fixture, stream, 0);
+    if (!missing) require_quota(*fixture, stream, creator, 0);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+    REQUIRE(head_field(fixture->conn, stream, "acl_revision") == initial_acl);
+    Args args;
+    args.add_id(stream.tenant);
+    args.add_id(stream.stream);
+    args.add_id(member);
+    auto state = run_params(fixture->conn,
+        "SELECT (SELECT count(*) FROM oly_cell.facts WHERE tenant_id=$1 AND stream_id=$2), "
+        "(SELECT count(*) FROM oly_cell.receipts WHERE tenant_id=$1 AND stream_id=$2 AND state='accepted'), "
+        "(SELECT count(*) FROM oly_cell.inbox WHERE tenant_id=$1 AND stream_id=$2 AND state='accepted'), "
+        "(SELECT permissions FROM oly_cell.acl WHERE tenant_id=$1 AND stream_id=$2 AND principal_id=$3), "
+        "(SELECT current_state FROM oly_cell.stream_heads WHERE tenant_id=$1 AND stream_id=$2)", args);
+    REQUIRE(i64_at(state, 0, 0) == 1);
+    REQUIRE(i64_at(state, 0, 1) == 2);
+    REQUIRE(i64_at(state, 0, 2) == 2);
+    REQUIRE(i64_at(state, 0, 3) == 0);
+    REQUIRE(decode_hex_bytea(text_at(state, 0, 4)) == create.current_state);
+    // Admission has no quota promise; accepted work can commit after trusted funding.
+    if (missing) {
+        seed_quota(*fixture, stream, creator, 100);
+    } else {
+        Args fund;
+        fund.add_id(stream.tenant);
+        run_params(fixture->conn,
+                   "UPDATE oly_cell.quota_accounts SET limit_amount=100 WHERE tenant_id=$1", fund);
+    }
+    REQUIRE(std::holds_alternative<AppendResult>(service->append_message(message)));
+    REQUIRE(std::holds_alternative<AppendResult>(service->change_member(member_change)));
+    require_quota(*fixture, stream, creator, 8);
+    require_charge_count(*fixture, stream, 2);
+}
+
+TEST_CASE("N1 priced actions and current ACL cannot bypass or incur unauthorized fees",
+          "[cell_svc][n1][pricing][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms, fixed_policy(seed.now_ms));
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    seed_quota(*fixture, stream, creator, 100);
+    seed_quota(*fixture, stream, reader, 100);
+    auto message = make_append_request(*fixture, stream, creator, "action bypass");
+    for (const auto* action : {"stream.genesis", "member.change", "free.action"}) {
+        message.action = action;
+        auto denied = service->append_message(message);
+        REQUIRE(std::holds_alternative<NotCommitted>(denied));
+        REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.invalid_action");
+    }
+    message.action = message_send_action;
+    message.sender = reader;
+    auto denied_message = service->append_message(message);
+    auto denied_member = service->change_member(make_member_request(*fixture, stream, reader, member, 3));
+    for (const auto& denied : {denied_message, denied_member}) {
+        REQUIRE(std::holds_alternative<NotCommitted>(denied));
+        REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.permission_denied");
+    }
+    require_quota(*fixture, stream, creator, 0);
+    require_quota(*fixture, stream, reader, 0);
+    require_charge_count(*fixture, stream, 0);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+    Args args;
+    args.add_id(stream.tenant);
+    auto receipts = run_params(fixture->conn,
+        "SELECT count(*) FROM oly_cell.receipts WHERE tenant_id=$1", args);
+    REQUIRE(i64_at(receipts, 0, 0) == 1);
+    message.sender = creator;
+    auto success = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(success));
+    require_fixed_charge(*fixture, std::get<AppendResult>(success).receipt, 3);
+    require_quota(*fixture, stream, creator, 3);
+    require_quota(*fixture, stream, reader, 0);
+}
+
+TEST_CASE("N1 independent services cannot spend the last quota twice",
+          "[cell_svc][n1][pricing][concurrent][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    const auto policy = fixed_policy(seed.now_ms);
+    auto service_a = fixture->make_service(seed.now_ms, policy);
+    auto service_b = fixture->make_service(seed.now_ms, policy);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service_a->create_stream(
+        make_create_request(*fixture, seed, stream, creator, reader, member))));
+    seed_quota(*fixture, stream, creator, 3);
+    auto request_a = make_append_request(*fixture, stream, creator, "last credit a");
+    auto request_b = make_append_request(*fixture, stream, creator, "last credit b");
+    AppendOutcome outcome_a = NotCommitted{err("test.unset")};
+    AppendOutcome outcome_b = NotCommitted{err("test.unset")};
+    std::atomic<int> ready{0};
+    std::atomic<bool> start{false};
+    std::thread writer_a([&] {
+        ++ready;
+        while (!start.load()) std::this_thread::yield();
+        outcome_a = service_a->append_message(request_a);
+    });
+    std::thread writer_b([&] {
+        ++ready;
+        while (!start.load()) std::this_thread::yield();
+        outcome_b = service_b->append_message(request_b);
+    });
+    while (ready.load() != 2) std::this_thread::yield();
+    start = true;
+    writer_a.join();
+    writer_b.join();
+    REQUIRE(static_cast<int>(std::holds_alternative<AppendResult>(outcome_a)) +
+            static_cast<int>(std::holds_alternative<AppendResult>(outcome_b)) == 1);
+    const auto& failed = std::holds_alternative<NotCommitted>(outcome_a) ? outcome_a : outcome_b;
+    REQUIRE(std::holds_alternative<NotCommitted>(failed));
+    REQUIRE(std::get<NotCommitted>(failed).reason.code == "cell.quota_exhausted");
+    require_quota(*fixture, stream, creator, 3);
+    require_charge_count(*fixture, stream, 1);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
+    const auto& winner = std::holds_alternative<AppendResult>(outcome_a) ? request_a : request_b;
+    auto replay = service_b->append_message(winner);
+    REQUIRE(std::holds_alternative<AppendResult>(replay));
+    REQUIRE(std::get<AppendResult>(replay).replayed);
+    require_quota(*fixture, stream, creator, 3);
+}
+
+TEST_CASE("N1 fixed pricing selects ULID window boundaries and scopes tickets beyond command",
+          "[cell_svc][n1][pricing][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const auto command = fixture->next_id<CommandId>();
+    const auto boundary = static_cast<std::int64_t>(Ulid::from_bytes(command.bytes()).timestamp_ms());
+    std::string first_ticket;
+    for (int scope = 0; scope < 2; ++scope) {
+        // The exact command ULID is deliberately reused across different authenticated scopes.
+        const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+        const auto creator = fixture->next_id<PrincipalId>();
+        const auto reader = fixture->next_id<PrincipalId>();
+        const auto member = fixture->next_id<PrincipalId>();
+        const auto seed = seed_authority(*fixture, stream);
+        auto policy = fixed_policy(seed.now_ms);
+        auto later = policy.schedule.front();
+        policy.schedule.front().until = UnixMillis{boundary};
+        later.from = UnixMillis{boundary};
+        later.append_message = {"message.v2", "credit", 7};
+        policy.schedule.push_back(later);
+        auto service = fixture->make_service(seed.now_ms, policy);
+        REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(
+            make_create_request(*fixture, seed, stream, creator, reader, member))));
+        seed_quota(*fixture, stream, creator, 100);
+        auto message = make_append_request(*fixture, stream, creator, "boundary");
+        message.command = command;
+        auto at_boundary = service->append_message(message);
+        REQUIRE(std::holds_alternative<AppendResult>(at_boundary));
+        const auto ticket = require_fixed_charge(*fixture, std::get<AppendResult>(at_boundary).receipt, 7);
+        if (scope == 0) first_ticket = ticket;
+        else REQUIRE(ticket != first_ticket);
+        // One millisecond before the same boundary selects the historical rule even though
+        // the service was opened with the later rule already present.
+        auto older_bytes = command.bytes();
+        const auto older_time = static_cast<std::uint64_t>(boundary - 1);
+        for (std::size_t i = 0; i < 6; ++i) {
+            older_bytes[i] = static_cast<std::byte>((older_time >> ((5 - i) * 8)) & 0xffu);
+        }
+        message.command = CommandId::from_bytes(older_bytes);
+        auto older = service->append_message(message);
+        REQUIRE(std::holds_alternative<AppendResult>(older));
+        require_fixed_charge(*fixture, std::get<AppendResult>(older).receipt, 3);
+        require_quota(*fixture, stream, creator, 10);
+        require_charge_count(*fixture, stream, 2);
+    }
+}
+
+TEST_CASE("N1 disabled pricing preserves legacy digest and enabling refuses an old key",
+          "[cell_svc][n1][pricing][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(
+        make_create_request(*fixture, seed, stream, creator, reader, member))));
+    auto message = make_append_request(*fixture, stream, creator, "legacy digest");
+    auto original = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(original));
+    const auto receipt = std::get<AppendResult>(original).receipt;
+    CanonicalRequest legacy{1, {{"kind", bytes_of(message.kind)}, {"payload", message.payload}}};
+    auto digest = digest_request(receipt.identity.key, legacy);
+    REQUIRE(digest);
+    REQUIRE(receipt.digest == *digest);
+    service.reset();
+    service = fixture->make_service(seed.now_ms, fixed_policy(seed.now_ms));
+    auto conflict = service->append_message(message);
+    REQUIRE(std::holds_alternative<NotCommitted>(conflict));
+    REQUIRE(std::get<NotCommitted>(conflict).reason.code == "cell.identity_conflict");
+    require_charge_count(*fixture, stream, 0);
+    service.reset();
+    service = fixture->make_service(seed.now_ms);
+    message.command = fixture->next_id<CommandId>();
+    message.action = "legacy.custom";
+    REQUIRE(std::holds_alternative<AppendResult>(service->append_message(message)));
+    require_charge_count(*fixture, stream, 0);
+}
 
 TEST_CASE("N1 create world is idempotent and append is same-key idempotent",
           "[cell_svc][n1][integration]") {
@@ -1021,7 +1464,21 @@ TEST_CASE("CellService bootstrap ensures partition/issuer and refuses foreign ow
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     const auto now = db_now(fixture->conn);
     const auto tenant = fixture->next_id<TenantId>();
-    const auto stream = fixture->next_id<StreamId>();
+    // Partition ownership is global, even across isolated tenants. Repeated suites leave
+    // valid owners behind; bootstrap requires an unassigned partition, never overwrites one.
+    const auto unassigned_stream = [&] {
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            const auto candidate = fixture->next_id<StreamId>();
+            Args args;
+            args.add_i32(static_cast<std::int32_t>(partition_for(StreamKey{tenant, candidate}).value));
+            auto existing = run_params(fixture->conn,
+                "SELECT 1 FROM oly_cell.partitions WHERE partition_id = $1", args);
+            if (PQntuples(existing) == 0) return candidate;
+        }
+        FAIL("no unassigned test partition found for explicit bootstrap");
+        return StreamId{};
+    };
+    const auto stream = unassigned_stream();
     const auto cell = fixture->next_id<CellId>();
     const auto creator = fixture->next_id<PrincipalId>();
 
@@ -1055,6 +1512,10 @@ TEST_CASE("CellService bootstrap ensures partition/issuer and refuses foreign ow
     request.genesis_payload = bytes_of("boot");
     request.canonical_input = bytes_of("boot");
     auto created = svc->create_stream(request);
+    if (const auto* refused = std::get_if<NotCommitted>(&created)) {
+        INFO(refused->reason.code << ": " << refused->reason.message);
+        REQUIRE(std::holds_alternative<StreamGenesis>(created));
+    }
     REQUIRE(std::holds_alternative<StreamGenesis>(created));
     const auto& genesis = std::get<StreamGenesis>(created);
     REQUIRE(genesis.version.head == Sequence{1});
@@ -1088,7 +1549,7 @@ TEST_CASE("CellService bootstrap ensures partition/issuer and refuses foreign ow
     REQUIRE(text_at(issuer, 0, 1) == "t");
 
     // A foreign owner already present on another stream's partition must not be overwritten.
-    const auto foreign_stream = fixture->next_id<StreamId>();
+    const auto foreign_stream = unassigned_stream();
     const auto foreign_cell = fixture->next_id<CellId>();
     Args foreign_args;
     foreign_args.add_i32(static_cast<std::int32_t>(partition_for(StreamKey{tenant, foreign_stream}).value));

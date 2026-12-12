@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -30,6 +31,26 @@ inline constexpr std::uint64_t read_permission = 1ull << 0;
 inline constexpr std::uint64_t message_write_permission = 1ull << 1;
 inline constexpr std::uint64_t member_manage_permission = 1ull << 2;
 
+// Trusted composition only: clients never supply raw charges or select a pricing rule.
+struct FixedChargeRule {
+    std::string version; // Global immutable rule identity within this policy.
+    std::string unit;    // ASCII letters/digits/_.-, 1..64 bytes.
+    std::int64_t cost{}; // Strictly positive, synchronously reserved and settled in full.
+};
+struct FixedPricingWindow {
+    cell::UnixMillis from;
+    cell::UnixMillis until; // [from, until), selected by command ULID time, never restart time.
+    FixedChargeRule append_message;
+    FixedChargeRule change_member;
+};
+struct FixedPricingPolicy {
+    // Ordered, contiguous windows covering the entire signing issue interval. Keep old
+    // windows on every restart. The trusted publisher must never rewrite historical rules;
+    // open checks same-version consistency within this snapshot, not across restarts.
+    // Repricing an existing key conflicts with its persisted digest; it cannot debit twice.
+    std::vector<FixedPricingWindow> schedule;
+};
+
 struct CellServiceOptions {
     cell::PostgresStoreOptions store;
     // Trusted application composition key. The service signs fresh admissions; it never
@@ -44,6 +65,9 @@ struct CellServiceOptions {
     // before genesis; existing incompatible ownership/material is refused, never overwritten.
     bool bootstrap_authority{false};
     std::string issuer_key_reference{"env:OLY_CELL_SIGNING_KEY"};
+    // nullopt preserves legacy digests/behavior. Explicitly enabled empty/invalid schedules
+    // fail closed. Only append_message/change_member are priced; genesis remains uncharged.
+    std::optional<FixedPricingPolicy> fixed_pricing;
 };
 
 struct CreateStreamRequest {
@@ -65,10 +89,11 @@ struct CreateStreamRequest {
 
 struct AppendMessageRequest {
     cell::StreamKey stream;
-    oly::PrincipalId sender;
+    oly::PrincipalId sender; // Authenticated application principal, supplied by the trusted edge.
     // Stable caller-retry key; same key means the same command, never a second effect.
     oly::CommandId command;
     std::uint64_t required_permissions{message_write_permission};
+    // Legacy action override only when pricing is disabled; priced append rejects other actions.
     std::string action{message_send_action};
     std::string kind{default_message_kind};
     std::vector<std::byte> payload;
@@ -77,7 +102,7 @@ struct AppendMessageRequest {
 
 struct ChangeMemberRequest {
     cell::StreamKey stream;
-    oly::PrincipalId actor;
+    oly::PrincipalId actor; // Authenticated application principal; also the fixed-charge payer.
     oly::PrincipalId member;
     // Exact replacement mask, bits 0..62; zero preserves an explicit revoked entry.
     std::uint64_t permissions{};
