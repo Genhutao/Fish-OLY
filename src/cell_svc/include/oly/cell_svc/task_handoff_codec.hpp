@@ -27,6 +27,16 @@ struct TaskHandoffSnapshot {
     TaskRunnerHandoff handoff;
 };
 
+// Borrow immutable worker reports without copying their result object graph.
+// The referenced handoff must remain alive and unchanged throughout encoding.
+struct TaskHandoffSnapshotView {
+    ContentId store_namespace;
+    CommandId handoff_id;
+    cell::PartitionId partition;
+    cell::OwnerEpoch source_epoch;
+    const TaskRunnerHandoff& handoff;
+};
+
 // Wire v1, in order: ASCII OLYH; u32 version, cell schema version, total frame
 // bytes; namespace[32]; handoff ULID[16]; u32 partition; i64 source epoch;
 // u32 known count, unresolved count; u32-length-prefixed collection error code
@@ -44,6 +54,7 @@ struct TaskHandoffSnapshot {
 // freshness, current ownership or installation authority is provided: decoded
 // flags, IDs and epochs are evidence only, to be checked against current state.
 Result<std::vector<std::byte>> encode_task_handoff_snapshot(const TaskHandoffSnapshot& value);
+Result<std::vector<std::byte>> encode_task_handoff_snapshot(TaskHandoffSnapshotView value);
 Result<TaskHandoffSnapshot> decode_task_handoff_snapshot(std::span<const std::byte> payload);
 
 } // namespace oly::cell_svc

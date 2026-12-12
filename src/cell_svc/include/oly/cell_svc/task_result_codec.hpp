@@ -49,6 +49,9 @@ inline constexpr std::size_t max_task_result_recovery_record_bytes =
 // requires_revalidation is false or an exact pending confirmation is present.
 Result<std::vector<std::byte>> encode_task_result_recovery_record(const TaskKnownResult& value);
 Result<TaskKnownResult> decode_task_result_recovery_record(std::span<const std::byte> payload);
+// Full shape, bounds and original/journal/fresh linkage validation without allocating
+// a recovery frame. Business validation may allocate; no authority is granted.
+Result<void> validate_task_result_recovery_record(const TaskKnownResult& value);
 // Allocation-free structural sizing / wire preflight for bounded outer frames.
 // These check budgets, wire domains and framing only; encode/decode additionally
 // validate business structure, full identity linkage and journal SHA-256/bytes.

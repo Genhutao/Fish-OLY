@@ -11,5 +11,6 @@ target_sources(oly_cell_svc PRIVATE
     src/task_runner.cpp
     src/task_result_codec.cpp
     src/task_handoff_codec.cpp
+    src/task_handoff_reconciler.cpp
     src/text_task.cpp
     src/text_task_revalidator.cpp)

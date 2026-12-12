@@ -95,6 +95,11 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/task_storage_worker.cpp", "std::condition_variable", "合并唤醒与状态等待"},
         {"src/app/src/task_storage_worker.cpp", "std::lock_guard", "控制队列短临界区"},
         {"src/app/src/task_storage_worker.cpp", "std::unique_lock", "停机与周期等待"},
+        // Blocking host shutdown/recovery only; never a reactor/IO lane. The mutex
+        // covers filesystem publication/capacity as one operation, not a short lock.
+        {"src/app/src/task_handoff_spool.cpp", "std::mutex", "宿主本地交接文件发布与容量串行化"},
+        {"src/app/src/task_handoff_spool.cpp", "std::lock_guard", "宿主交接/恢复同步文件操作串行化"},
+        {"src/app/src/task_handoff_spool.cpp", "fsync(", "本地交接证据文件及目录持久发布（POSIX）"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
         {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接池槽位所有权"},
         {"src/cell_pg/src/postgres_store.cpp", "std::condition_variable", "有界连接池借用唤醒"},

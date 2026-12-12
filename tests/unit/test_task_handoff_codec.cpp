@@ -119,6 +119,10 @@ void roundtrip(const TaskHandoffSnapshot& v) {
     auto bytes = encode_task_handoff_snapshot(v);
     INFO("Snapshot encode error: " << (bytes ? "" : bytes.error().code));
     REQUIRE(bytes);
+    auto borrowed = encode_task_handoff_snapshot(TaskHandoffSnapshotView{
+        v.store_namespace, v.handoff_id, v.partition, v.source_epoch, v.handoff});
+    REQUIRE(borrowed);
+    CHECK(*borrowed == *bytes);
     auto decoded = decode_task_handoff_snapshot(*bytes);
     INFO("Snapshot decode error: " << (decoded ? "" : decoded.error().code));
     REQUIRE(decoded);

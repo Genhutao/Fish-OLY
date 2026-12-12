@@ -166,6 +166,16 @@ TEST_CASE("P21 反向测试：违规注入必红", "[gate][reverse]") {
     }
 }
 
+TEST_CASE("Host handoff IO registration is exact and does not allow adjacent lanes", "[gate][reverse]") {
+    for (const auto* token : {"std::mutex", "std::lock_guard", "fsync("}) {
+        CHECK(oly::gate::whitelisted({"src/app/src/task_handoff_spool.cpp", 1, token}));
+        CHECK_FALSE(oly::gate::whitelisted({"src/api/src/task_handoff_spool.cpp", 1, token}));
+        CHECK_FALSE(oly::gate::whitelisted({"src/app/src/task_handoff_spool_other.cpp", 1, token}));
+    }
+    CHECK_FALSE(oly::gate::whitelisted({"src/app/src/task_handoff_spool.cpp", 1, "std::thread"}));
+    CHECK_FALSE(oly::gate::whitelisted({"src/app/src/task_handoff_spool.cpp", 1, "sleep_for"}));
+}
+
 TEST_CASE("P21 反向测试：合规形态零误报", "[gate][reverse]") {
     Fixture fx{"ok"};
     fx.write("ok.hpp",

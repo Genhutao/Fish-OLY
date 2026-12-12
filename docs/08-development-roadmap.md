@@ -38,7 +38,9 @@
 
 - **纯文本任务组件**：原子受理、版本化 envelope/result、可信 provider/model/config 绑定的有界 HTTP executor、严格纯文本 revalidator 与同车道 factory 已验收。真实回环 HTTP+PG 覆盖首次执行、保留结果重启安装与不重复请求上游；最终 Release 17/17、818 个用例/967082 条断言，无 SKIP。正式入口仍 demo-only；宿主持久接管 handoff、积压额度和任务费用尚未完成，详情见 09。
 
-- **宿主恢复证据基础**：完整运行元数据与 exact fresh batch 的 `OLYC v1`、有界 SHA-256 `OLYH v1` handoff 帧、join 后原报告访问、当前 epoch 下只读安装确认已实现；定向真实 PG/HTTP 与 codec/SHA/worker 47 个用例、484822 条断言通过。尚需文件独占、原子持久发布、恢复接管与退役，不能当作完整宿主持久交接。SHA-256/chain_hash 去除整段临时副本，标准与分块边界向量通过；最终 Release CTest 17/17、842 个用例/1442659 条断言，无测试 SKIP；完整证据见 09。
+- **宿主恢复证据基础**：完整运行元数据与 exact fresh batch 的 `OLYC v1`、有界 SHA-256 `OLYH v1` handoff 帧、join 后原报告访问、当前 epoch 下只读安装确认已实现；定向真实 PG/HTTP 与 codec/SHA/worker 47 个用例、484822 条断言通过。后续本地 spool/协调器见下一项；恢复接管、未决 claims 收束、文件退役及安装前 write-ahead 尚缺，不能当作完整宿主持久交接。SHA-256/chain_hash 去除整段临时副本，标准与分块边界向量通过；最终 Release CTest 17/17、842 个用例/1442659 条断言，无测试 SKIP；完整证据见 09。
+
+- **本地 handoff spool 与宿主协调器**：独占预配置目录、no-replace 不可变发布、exact-ID unknown 重试、有界读取与 orphan 容量计入已实现；外置 shutdown slot 在异常展开时仍保留 worker/future，确认后才释放，未解决销毁由独立子进程验证 fail-stop。保守核对有 pending 只确认、无 pending 只回存原 journal，不授予 ack/退役。定向 60 通过/1 因 OS 符号链接权限跳过、501654 条断言通过；最终 CTest 18/18、134.62 s，Catch2 877 通过/1 跳过、1686154 条断言通过，另含独立 fail-stop 探针。Windows 路径实际运行，POSIX 只审查，完整证据见 09。正式 server 入口未接入。
 
 尚未完成：
 

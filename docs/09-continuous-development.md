@@ -83,9 +83,23 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 worker 新增 join 后不分配/不等待的报告借用通道，正常时指向 future-owned report，发布失败时指向 Impl 保留的报告；不得在 worker 销毁后使用。测试覆盖正常、启动失败、期限与 exact fresh 批次保留，promise 发布失败尚未注入。SHA-256/chain_hash 改为直接处理输入块及固定栈尾缓冲，去除整段输入与拼接临时副本，标准/边界摘要保持兼容。
 
-这些是宿主持久交接的基础：尚未实现文件独占/原子发布/fsync、runner 恢复接管、文件退役及全部宿主出口收束，不能据此开放正式入口或声明跨崩溃交付。shutdown spool 即使完成，也不覆盖外部完成至 retain、fresh candidate 安装前未先持久化的崩溃窗口。
+这些编码与确认读取是宿主持久交接的基础，不独自提供文件持久发布或宿主出口收束；后续本地 spool/协调器切片见下一节。runner 恢复接管、文件安全退役和安装前 write-ahead 仍未完成，不能据此开放正式入口。shutdown spool 即使成功发布，也不覆盖外部完成至 retain、fresh candidate 安装前未先持久化的崩溃窗口。
+
+## 宿主本地交接与保守核对（组件已验收）
+
+`TaskHandoffSpool` 使用预配置的 trusted-admin 目录和全生命周期 OS 独占锁，按 handoff ID 发布不可变 `.pending`。默认目录预算 256 个证据文件、256 MiB，orphan temp 也计入；POSIX 在 link/unlink 窗口保守预留双文件/双长度，Windows 使用 no-replace `MoveFileExW(MOVEFILE_WRITE_THROUGH)`，两者都检查写入、file flush 和 close。发布后同步失败、exact-ID 重试的前置 IO 错误保持 `publication_unknown`；调用方保留原 ID/bytes，不能推断文件不存在。完全相同重试再次同步后报告 replayed，异字节同 ID 拒绝；未知名称、损坏帧、scope/filename 不符均 fail-closed。scan 以完整解码 ID 排序和比较游标，不假设旧 ULID 格式化字符串字典序等于数值序。本组件不提供删除或 ack，不自动清理未决证据。
+
+`reconcile_task_handoff` 每次最多处理 1..64 条、最多一次 storage 调用/条。有 exact pending fresh batch 时只确认原身份/摘要的记录安装，unresolved/error 不进入 retain 或重新验证；无 pending 时将 canonical ORIGINAL OLYR 回存 journal，忽略本地 journal_confirmed 标志。snapshot 保持 const 原样，未决 claims 和 collection_error 原样保留；报告明确 `is_acknowledgment=false`、`permits_retirement=false`，即使全部条目 confirmed 也不能退役文件。不调用 executor、install、recover 或 revalidator。
+
+`TaskStorageShutdownSlot` 在 worker 启动前持有 worker、future 与固定 snapshot identity，并在协调器作用域外存活。`TaskStorageHost` 显式停机与析构收尾都执行 stop→join→借用 joined report→spool publish；通过 `TaskHandoffSnapshotView` 不深拷贝 handoff，编码仍分配有界帧。失败保留完整所有权，重试不换 ID；confirmed 后才允许 release。销毁尚未确认或仍附着 host 的 slot 会诊断并 terminate，而非静默丢失证据。独立 CTest 子进程探针验证 unresolved slot 终止；future promise 发布失败与 allocation-exception 路径仍未注入。
+
+定向 Release：61 个用例，60 通过/1 跳过，501654 条断言通过；真实文件重开+PG 覆盖原证据回存、两次 epoch 后确认、outstanding pending 保留与当前 ACL 撤销拒绝。跳过项是本机 OS 未授予符号链接创建权限，未改权限或绕过；Windows 路径已运行，POSIX 发布分支本轮只做静态审查。独立 fail-stop 探针 1/1、0.05 s 通过。首轮测试发现数值游标/文件名字典序不一致，现按完整 ID 排序；PG 撤权夹具修复为 ACL/head revision 同事务推进，未弱化生产约束。
+
+当前 `oly-server` 未接入该协调器或开放文本任务配置；runner adoption、unresolved claims 的权威收束、文件安全退役及安装前 candidate write-ahead 仍未实现。本地 spool 的确认依赖文件系统和设备兑现 flush，不构成 HA/PITR 或任意断电保证，也不覆盖成功发布前的进程崩溃。
 
 ## 最新验证
+
+- **本地交接最终全量**：冻结 Release build 与门禁定向 7 个用例/3170 条断言通过；CTest 18/18、134.62 s（PG 69.10 s，独立 fail-stop 0.05 s）。Catch2 共 878 个用例，877 通过/1 因 OS 符号链接权限跳过，1686154 条断言全部通过；三项专用 PG DSN 显式启用，不把 CTest 进程成功写成无 SKIP。首轮全量 17/18 的唯一失败是新增宿主同步 IO/锁未登记；已按精确执行域/令牌登记并补相邻文件与线程/休眠反向拒绝测试，未关闭扫描或放宽全局门禁。初次 fail-stop 探针检查未链接，随后缺少 PG DLL 路径超时；统一 CTest 依赖路径后复验通过。
 
 - **宿主恢复基础最终全量**：Release CTest 17/17、132.67 s（PG 67.20 s），842 个用例/1442659 条断言，无测试 SKIP，三项专用 PG DSN 均显式启用。覆盖 OLYR 兼容、OLYC/OLYH 完整元数据/敌意帧边界、join 后原报告访问、真实 PG 跨 epoch 只读确认及 SHA 标准/边界向量。此前一次编译因 MSVC explicit Number 聚合初始化失败，已修；首轮定向 6 项外层夹具身份不匹配失败，保留完整原身份后复验通过，未放宽生产校验。
 - **宿主恢复基础定向**：冻结版 Release build 通过，codec/SHA/worker、跨 epoch 安装确认及既有恢复/真实 HTTP+PG 集合共 47 个用例/484822 条断言通过；无测试 SKIP。专项静态审查未发现新增问题，受可信装配与现有数据库不可变/安装约束限制。
@@ -100,7 +114,7 @@ worker 新增 join 后不分配/不等待的报告借用通道，正常时指向
 - **上批最终全量（不含当前 0006）**：Release CTest 17/17 通过、99.45 s（PG 36.02 s），741 个用例、376645 条断言，无 SKIP；包含 CLI 新增 9 个测试。`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 三项 DSN 均显式设置。
 - **逻辑恢复证据（migration 1–5，历史）**：PostgreSQL 18.4 的 source 只读 restore 成功；migration 1–5、14 tables 全非空，包含 `authority_provisions` 2 行，custom 归档 664610 bytes。source 无 sequence，sequence 恢复由独立 fixture 证明；脚本 7/7 真实独立库测试通过，FK 负例实际 SQLSTATE `23503`。临时数据库 UUID 详单不入文档。该轮不含 0006，当前 schema6 证据见上。
 - **定向证据**：N1 API 40 个用例/35178 条断言；deadline 5/279；`[pool]` 14/4051（含既有 writer pool 用例）；memory identity 10/484；versioned review 11/638，两记忆组件独立复验 21/1122；最终 `[task_runner]` 26/2632（真实 PG 已启用）。各定向集合有自己的范围，不能相加后作为新增或全量用例总数。
-- **测试布局**：当前为 16 个普通分片加 `oly.pg`，使用独立工作目录，默认串行；门禁和 schema 通过 `OLY_SOURCE_ROOT`/`OLY_PG_SCHEMA_FILE` 定位。用例、断言及实际运行/SKIP 状态以当轮输出为准，不硬编码不可靠的源码声明总数。
+- **测试布局**：当前为 16 个普通分片、`oly.pg` 与独立 `oly.task_host_failstop`（共 18 个 CTest 进程）；分片使用独立工作目录，默认串行，fail-stop 探针不连接数据库。门禁和 schema 通过 `OLY_SOURCE_ROOT`/`OLY_PG_SCHEMA_FILE` 定位。用例、断言及实际运行/SKIP 状态以当轮输出为准，不硬编码不可靠的源码声明总数。
 - **故障测试启用**：deadline/断连与 pool 故障用例分别要求显式 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、`dbname=oly_continuous_test` 的专用回环数据库；不设则显式 SKIP，不能拿普通 `OLY_PG_DSN` 的成功代替故障验收。故障注入不得指向业务库。
 - **构建与启动**：Release 完整编译及 24 项 pool/query 实际启动边界检查通过；中文路径的 MSVC showIncludes 编码已修复，完整构建后 `ninja -n` 报 no work。后续源码增量仍需各自编译验证。
 
@@ -109,8 +123,8 @@ worker 新增 join 后不分配/不等待的报告借用通道，正常时指向
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
 1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。继续实现数据库 role isolation；生产入口仍 demo-only，生产装配与同语义容量证据仍待做，不宣称跨分区总额度。
-2. **N2 其余出口**：纯文本任务组件闭环已验收；恢复基础已有 OLYC/OLYH、join 后报告访问与跨 epoch 只读确认。下一片实现文件独占/原子发布/刷盘、runner 恢复接管及安全退役，持久接管完整原证据、exact fresh 安装批次及 unresolved claims，覆盖正常 stop、启动后异常、timeout+join 和 flush 失败后再推进正式启动装配。fresh 安装前的 write-ahead 持久化须单独关闭运行中崩溃窗口，不能拿 shutdown spool 代替。随后为 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描、epoch recovery 与 0006 已提交验收，N2 整体仍未完成。
-3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。
+2. **N2 其余出口**：纯文本任务组件闭环已验收；恢复基础已有 OLYC/OLYH、join 后报告访问与跨 epoch 只读确认。本地文件独占/原子发布/刷盘、保守核对和外置 shutdown slot 收尾组件已验收；尚未接入正式入口。下一片实现 runner 恢复接管、未决 claims 的权威收束及文件安全退役，完整保留原证据与 exact fresh 安装批次，再推进正式启动装配。fresh 安装前的 write-ahead 持久化须单独关闭运行中崩溃窗口，不能拿 shutdown spool 代替。下一步候选设计为独立 immutable install-candidate journal：在安装前保存完整批次与 canonical hash，业务安装原子绑定 candidate；已安装但未确认的候选也须可发现。旧 identity/digest 确认不等于逐字段证明 batch；Unknown 后的某次 NotCommitted 也不能证明前次未提交，候选替换必须经过权威事务排空在途安装并栅栏后续旧候选，不能仅重新调用 revalidator。该设计尚未实施。随后为 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描、epoch recovery 与 0006 已提交验收，N2 整体仍未完成。
+3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 
 当前未记录外部阻塞。已解决的构建编码、writer 通知收尾、客户端 deadline、连接池与启动配置、记忆异常原子性、持久恢复扫描、epoch recovery 及 known-result journal 不再列作待实施项。旧路径的回执 claim 终生上限、全史恢复和拓扑耦合仍按 08 的边界推进。

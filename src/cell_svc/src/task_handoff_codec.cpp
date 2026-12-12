@@ -21,7 +21,7 @@ constexpr std::size_t minimum_frame_bytes = 124;
 constexpr const char* scope_error = "cell_svc.task_handoff_scope";
 constexpr const char* size_error = "cell_svc.task_handoff_too_large";
 
-bool valid_header(const TaskHandoffSnapshot& v) {
+template <class Snapshot> bool valid_header(const Snapshot& v) {
     return !v.store_namespace.is_nil() && !v.handoff_id.is_nil() &&
            v.partition.value < cell::virtual_partition_count && v.source_epoch.value > 0;
 }
@@ -174,6 +174,11 @@ void assign_string(std::string& out, std::span<const std::byte> bytes) {
 } // namespace
 
 Result<std::vector<std::byte>> encode_task_handoff_snapshot(const TaskHandoffSnapshot& value) {
+    return encode_task_handoff_snapshot(TaskHandoffSnapshotView{
+        value.store_namespace, value.handoff_id, value.partition, value.source_epoch, value.handoff});
+}
+
+Result<std::vector<std::byte>> encode_task_handoff_snapshot(TaskHandoffSnapshotView value) {
     try {
         if (!valid_header(value)) return unexpected(err(scope_error));
         const auto& h = value.handoff;

@@ -215,7 +215,11 @@ versioned 大端 bounded `OLYR v1` codec 编解码原始 `TaskKnownResult` 的 c
 
 独立恢复格式 `OLYC v1` 保留完整运行元数据及 exact fresh 安装批次，单帧上限 50,331,904 bytes；`OLYH v1` 包含 store namespace、唯一 handoff ID、来源分区/epoch、collection_error、至多 64 个 known results 和 192 个 unresolved refs，整体上限 64 MiB，SHA-256 覆盖 header 与 payload。完整结构预检先于解码分配。fresh 与原始认证身份/摘要保持一致，journal bytes 与原始 canonical evidence 相等；guard/epoch/版本/时间独立保留。解码不授权安装，标志不是持久确认，超限保留调用方所有权。
 
-`TaskResultInstallationReader` 是当前 ACTIVE epoch 与当前 origin ACL/lifecycle 下的只读权威确认端口：一致事务按 partition→stream→task→journal 锁序核对 immutable evidence、installed 命令/摘要、完整认证终态回执及 task.result。它可确认 epoch 已推进后的原身份/摘要安装，不改写旧 guard，也不证明任意旧 batch 字段逐一相等。missing/outstanding/unproven/error 均不能丢弃待确认记录或启动外拨。文件独占、原子发布/刷盘、恢复接管和安全退役尚未实现，这些基础组件不是完整宿主持久交接。
+`TaskResultInstallationReader` 是当前 ACTIVE epoch 与当前 origin ACL/lifecycle 下的只读权威确认端口：一致事务按 partition→stream→task→journal 锁序核对 immutable evidence、installed 命令/摘要、完整认证终态回执及 task.result。它可确认 epoch 已推进后的原身份/摘要安装，不改写旧 guard，也不证明任意旧 batch 字段逐一相等。missing/outstanding/unproven/error 均不能丢弃待确认记录或启动外拨。编码和确认读取本身不是完整宿主持久交接。
+
+本地 `TaskHandoffSpool` 已实现独占目录、不可变 no-replace 发布、逐项检查 flush/close、exact-ID 幂等重试及有界验证读取。未知发布保持原 ID/bytes，目录内 orphan temp 计入预算且不自动删除。POSIX 使用文件 fsync 和 parent fsync、link/unlink 保守双份预留；Windows 使用 FlushFileBuffers 与 MoveFileExW WRITE_THROUGH，本轮只有 Windows 实际运行，不能扩张为通用断电/HA 保证。格式化 ID 不作数值排序依据。
+
+`TaskStorageHost` 借用报告发布，外置 shutdown slot 保留 worker 和 future；失败重试同一身份，未确认发布不得释放所有权，未解决 slot 销毁为 fail-stop，独立子进程验收。保守核对器有 pending 只做权威确认，无 pending 只回存原 journal，不触发外拨、安装或业务重验证；无 ack/退役资格。正式入口尚未接入，runner 恢复接管、未决 claims 收束、文件退役和安装前 write-ahead 仍需独立实现；promise 发布失败与 allocation-exception 路径尚未注入。详细测试及跳过项见 09。
 
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 

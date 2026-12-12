@@ -157,6 +157,8 @@ Content-Type: application/json
 
 受理事务同时写 accepted receipt、inbox 与 ready task，确认后返回 `202` 及签名 receipt、task 和 `local_flush` evidence。同 command 同请求重放返回原 task/receipt，终态后返回 `200`；UnknownCommit 仍要求按原身份核对。结果读取复用 receipts/history。任务不把命令受理时间窗用作执行期限，积压不会仅因受理窗结束失去执行资格。执行组件使用单存储车道、有界 HTTP executor 与严格纯文本业务 revalidator；可信 provider/model/config_version 必须与受理 envelope 一致，缺失 usage 保持缺失，外部未知效果不自动重发。真实回环 HTTP+PG 闭环和保留结果重启安装已通过，Release 全量 17/17、818 个用例/967082 条断言。组件验收与正式入口完成分别记录在 [09](docs/09-continuous-development.md)。
 
+本地交接库现已提供 `TaskHandoffSpool`、`TaskStorageHost` 与保守核对器：独占目录、不覆盖发布、exact-ID 未知重试，发布失败保留 worker/future，恢复核对不重派发。它们尚未接入正式入口，且不提供文件 ack/退役或安装前 write-ahead；不能据此声明 N2 完成。最新 Release CTest 18/18；Catch2 877 通过/1 因 OS 符号链接权限跳过，1,686,154 条断言通过；独立子进程验证未解决 slot 的 fail-stop。平台及故障验证边界见 [09](docs/09-continuous-development.md)。
+
 ### 逻辑备份恢复演练
 
 以下命令从仓库根目录执行。先停止专用源库业务写入及 DDL，并在受控环境中设置 `OLY_N4_DSN` 为 PostgreSQL URL；须显式提供数字回环地址（127.0.0.1 或 ::1）、端口、用户和库名，不接受 query/fragment。源库名仅允许 `*_test` 或脚本识别的 fixture 名，且须与 `--source-db` 完全一致。客户端须为 PostgreSQL 17+，major 与服务器一致。示例假定源库名为 `oly_continuous_test`，安装目录按本机调整。

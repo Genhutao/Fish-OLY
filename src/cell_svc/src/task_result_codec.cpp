@@ -478,6 +478,18 @@ Result<void> preflight_task_result_recovery_record(std::span<const std::byte> pa
     return {};
 }
 
+Result<void> validate_task_result_recovery_record(const TaskKnownResult& value) {
+    try {
+        std::size_t size{};
+        if (const auto* invalid = measure_recovery(value, size)) return unexpected(err(invalid));
+        return validate_recovery(value);
+    } catch (const std::bad_alloc&) {
+        return unexpected(err("cell_svc.task_result_allocation"));
+    } catch (const std::length_error&) {
+        return unexpected(err("cell_svc.task_result_too_large"));
+    }
+}
+
 Result<std::vector<std::byte>> encode_task_result_recovery_record(const TaskKnownResult& value) {
     try {
         std::size_t size{};

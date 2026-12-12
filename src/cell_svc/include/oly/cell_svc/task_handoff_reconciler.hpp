@@ -1,0 +1,68 @@
+// Conservative host checkpoint only; no dispatch, install, recovery or revalidation authority.
+#pragma once
+
+#include "oly/cell_svc/task_handoff_codec.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace oly::cell_svc {
+
+enum class TaskHandoffEntryStatus {
+    installed_confirmed,
+    original_evidence_retained,
+    unresolved,
+    error
+};
+
+struct TaskHandoffReconcileOptions {
+    ContentId expected_namespace;
+    cell::PartitionId expected_partition;
+    cell::OwnerEpoch current_epoch;
+    std::size_t cursor{}; // Index into the same immutable snapshot's known_results.
+    std::uint32_t max_entries{1}; // 1..64, including malformed entries and failures.
+};
+
+struct TaskHandoffEntryReport {
+    std::size_t index{};
+    TaskHandoffEntryStatus status{TaskHandoffEntryStatus::unresolved};
+    // Store-returned receipt/evidence only, present on installed_confirmed.
+    std::optional<cell::TaskResultInstallation> installation;
+    Error error; // Stable local code; adapter messages/exceptions are never exposed.
+};
+
+struct TaskHandoffReconcileReport {
+    std::vector<TaskHandoffEntryReport> entries;
+    std::size_t next_cursor{}; // Advances over failures too; caller chooses when to retry.
+    bool end_of_known_results{}; // End of this sweep, never proof of consumption.
+    std::size_t unresolved_claims{}; // Refs remain unchanged in the caller's snapshot.
+    bool collection_error_present{};
+    static constexpr bool is_acknowledgment = false;
+    static constexpr bool permits_retirement = false;
+};
+
+// Blocking storage lane ONLY. Validate configuration/header before any storage call;
+// validate each selected record before its call. At most max_entries storage calls,
+// and at most one current-epoch TaskResultRecord copy is live at a time. The const
+// snapshot must remain stable throughout this call and cursor continuation.
+//
+// Pending: confirm the EXACT saved identity/digest first, with original canonical
+// evidence and CURRENT reader epoch. Unresolved/error never rewrites, regenerates,
+// retains in place of, or clears pending evidence. No pending: retain the canonical
+// ORIGINAL OLYR under current write authority, regardless of journal_confirmed.
+// Confirmed retention proves evidence durability only, never business installation.
+//
+// All original fields, epochs, flags, refs, pending batches and collection errors
+// remain caller owned, unchanged even on exceptions/unknown outcomes. Result errors
+// reject configuration/header; per-entry errors allow progress past bad records.
+// No executor, TaskStore, revalidator, runner adoption, runtime write-ahead protocol,
+// unknown-claim recovery, spool acknowledgment or whole-file retirement is provided.
+// Even an empty/all-confirmed report is NOT an ack. Unresolved refs or ANY nonempty
+// collection_error additionally block any future independent retirement policy.
+Result<TaskHandoffReconcileReport> reconcile_task_handoff(
+    const TaskHandoffSnapshot& snapshot, const TaskHandoffReconcileOptions& options,
+    cell::TaskResultJournal& journal, cell::TaskResultInstallationReader& installation_reader);
+
+} // namespace oly::cell_svc

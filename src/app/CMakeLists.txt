@@ -25,6 +25,19 @@ if(TARGET Oly::cell_svc)
     target_link_libraries(oly_task_storage_worker PUBLIC Oly::app Oly::cell_svc Threads::Threads)
     target_link_libraries(oly_task_storage_worker PRIVATE Oly::warnings)
 
+    add_library(oly_task_handoff_spool STATIC src/task_handoff_spool.cpp)
+    add_library(Oly::task_handoff_spool ALIAS oly_task_handoff_spool)
+    target_compile_features(oly_task_handoff_spool PUBLIC cxx_std_20)
+    target_link_libraries(oly_task_handoff_spool PUBLIC Oly::app Oly::cell_svc)
+    target_link_libraries(oly_task_handoff_spool PRIVATE Oly::warnings)
+
+    add_library(oly_task_storage_host STATIC src/task_storage_host.cpp)
+    add_library(Oly::task_storage_host ALIAS oly_task_storage_host)
+    target_compile_features(oly_task_storage_host PUBLIC cxx_std_20)
+    target_link_libraries(oly_task_storage_host PUBLIC
+        Oly::task_storage_worker Oly::task_handoff_spool)
+    target_link_libraries(oly_task_storage_host PRIVATE Oly::warnings)
+
     if(TARGET Oly::gateway)
         add_library(oly_text_task_executor STATIC src/text_task_executor.cpp)
         add_library(Oly::text_task_executor ALIAS oly_text_task_executor)
