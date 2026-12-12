@@ -54,6 +54,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 | `7df20d6` | 只读 snapshot/custom dump/UUID 新库恢复，全行/完整 PK/hash/schema/sequence 比较；运行前停止写入/DDL，不提供 HA/PITR、外部 keyring 或 role 恢复 |
 | `0bf7db9` | 0006 不可变 known-result journal、完整 versioned codec、journal-first 安装/精确确认、重启 fresh-owner 重验证；无本地槽的恢复安装在 UnknownCommit 或异常前先接管完整 fresh 命令，handoff 保留原证据与 `requires_revalidation`。外部效果完成至 retain 前崩溃仍可能 unknown；生产模型未接线 |
 | `314148f` | 逻辑恢复 fixture 扩展 schema1–6，覆盖 journal retained/installed 两态；7/7 真实独立库测试通过，不替代 source schema6 快照 |
+| `c75a171` | 本地不可变 handoff spool、精确 unknown 重试、保守核对与外置 shutdown slot；真实文件重开/PG、fault stages 与 fail-stop 子进程已验收。18/18，Catch2 877 通过/1 OS 权限跳过；正式入口、runner adoption、文件退役与安装前候选持久化仍缺 |
 | `c3f200d` | SHA-256 直接处理输入块与固定栈尾缓冲，chain_hash 顺序处理 prefix/body，消除输入等量和拼接临时副本；公开接口及摘要兼容，标准/百万字节/分块边界向量通过 |
 | `4cb6176` | 纯文本任务受理/协议/API、配置绑定 HTTP executor、严格业务再验证与 storage-lane factory，真实 HTTP+PG 首次执行及保留结果重启安装已验收；正式入口、宿主持久交接、积压额度与任务费用仍缺 |
 
@@ -97,7 +98,13 @@ worker 新增 join 后不分配/不等待的报告借用通道，正常时指向
 
 当前 `oly-server` 未接入该协调器或开放文本任务配置；runner adoption、unresolved claims 的权威收束、文件安全退役及安装前 candidate write-ahead 仍未实现。本地 spool 的确认依赖文件系统和设备兑现 flush，不构成 HA/PITR 或任意断电保证，也不覆盖成功发布前的进程崩溃。
 
+## ULID 溢出输入边界（已验收）
+
+26 位 Base32 文本共有 130 bit，前两位必须为零，因此首字符只能为 `0..7`。旧解码忽略这两位，会把非法首字符映射为合法身份的别名；现于位写入前拒绝溢出，并通过底层 decode、Ulid::parse 与 CommandId::from_string 三个入口覆盖全部 26 个位置/256 种字节。合法大小写规则、旧格式化位序与持久 raw ID 均不改动，兼容锚点明确冻结旧 byte/text 映射。标准 ULID 字节互通仍需独立版本化迁移；本修复不把现有非标准位序改写为标准格式。
+
 ## 最新验证
+
+- **ULID 溢出边界最终全量**：Release CTest 18/18、131.23 s（PG 68.06 s，fail-stop 0.04 s）；Catch2 880 个用例，879 通过/1 OS 符号链接权限跳过，1779044 条断言全部通过，三项专用 PG DSN 显式启用。ULID/认证/交接关联定向 36 个用例，35 通过/1 同权限跳过，28065 条断言通过；底层、强类型身份和 HTTP/WS/RPC/配置解析调用方的有限静态检查未发现新增失败解引用。合法旧 ID 编码/字节映射不变；该结果不代表标准 ULID 字节互通已迁移。
 
 - **本地交接最终全量**：冻结 Release build 与门禁定向 7 个用例/3170 条断言通过；CTest 18/18、134.62 s（PG 69.10 s，独立 fail-stop 0.05 s）。Catch2 共 878 个用例，877 通过/1 因 OS 符号链接权限跳过，1686154 条断言全部通过；三项专用 PG DSN 显式启用，不把 CTest 进程成功写成无 SKIP。首轮全量 17/18 的唯一失败是新增宿主同步 IO/锁未登记；已按精确执行域/令牌登记并补相邻文件与线程/休眠反向拒绝测试，未关闭扫描或放宽全局门禁。初次 fail-stop 探针检查未链接，随后缺少 PG DLL 路径超时；统一 CTest 依赖路径后复验通过。
 

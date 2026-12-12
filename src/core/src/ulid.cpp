@@ -68,6 +68,9 @@ std::optional<std::array<std::byte, 16>> decode_ulid(std::string_view text) {
         const char* pos = std::strchr(kCrockford, c);
         if (pos == nullptr || c == '\0') return std::nullopt;   // 含 I/L/O/U 及非法字符
         const uint32_t v = static_cast<uint32_t>(pos - kCrockford);
+        // A 26-digit frame has two padding bits, not additional identity bits.
+        // Reject overflow instead of silently discarding it as a textual alias.
+        if (d == 0 && v > 7u) return std::nullopt;
         const uint32_t base = static_cast<uint32_t>(5 * d);
         for (uint32_t bit = 0; bit < 5; ++bit) {
             set_padded_bit(out, base + bit, (v >> (4 - bit)) & 1u);
