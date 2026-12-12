@@ -111,7 +111,9 @@ void speak(session::SessionRuntime& rt, const domain::PrincipalId who, int n,
 
 std::vector<events::EventEnvelope> dump(logdb::SegmentStore& store) {
     auto all = store.read_range(0, 4096);
-    REQUIRE(all.has_value());
+    if (!all) {
+        FAIL("read_range failed: " << all.error().code << " / " << all.error().message);
+    }
     return all.value();
 }
 

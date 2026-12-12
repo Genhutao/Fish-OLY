@@ -1,0 +1,10 @@
+# OLY · cell_svc：N1 纵向切片（命令身份签发 + authority + append/history/receipt）。
+# 依赖真实 PostgreSQL 适配器；cell_pg 被跳过时本模块同样跳过。
+if(NOT TARGET Oly::cell_pg)
+    message(STATUS "Oly::cell_svc skipped: Oly::cell_pg unavailable")
+    return()
+endif()
+
+oly_define_module(cell_svc DEPS Oly::core Oly::cell Oly::cell_pg)
+target_sources(oly_cell_svc PRIVATE
+    src/cell_service.cpp)

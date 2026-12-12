@@ -163,13 +163,27 @@ target_include_directories(oly_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # Catch2 的 --shard-count/--shard-index 覆盖全部用例且不重叠。
 set(OLY_TEST_SHARDS 16)
 set(OLY_TEST_NAMES)
+set(OLY_TEST_WORK_ROOT "${CMAKE_BINARY_DIR}/test-work")
+file(MAKE_DIRECTORY "${OLY_TEST_WORK_ROOT}")
 foreach(_shard RANGE 0 15)
+    set(_work "${OLY_TEST_WORK_ROOT}/shard-${_shard}")
+    file(MAKE_DIRECTORY "${_work}")
     add_test(NAME oly.shard.${_shard}
-             COMMAND oly_tests --shard-count ${OLY_TEST_SHARDS} --shard-index ${_shard} -r compact)
+             COMMAND oly_tests --shard-count ${OLY_TEST_SHARDS} --shard-index ${_shard}
+                               "~[integration]" -r compact)
     list(APPEND OLY_TEST_NAMES oly.shard.${_shard})
+    set_tests_properties(oly.shard.${_shard} PROPERTIES WORKING_DIRECTORY "${_work}")
 endforeach()
-# 静态门禁从 cwd 定位源码；显式固定到源码根，支持仓库外构建目录。
-set_tests_properties(${OLY_TEST_NAMES} PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+# PostgreSQL 集成用例共享一个测试库，必须放在单独进程且不与其他分片交错。
+set(_pg_work "${OLY_TEST_WORK_ROOT}/pg")
+file(MAKE_DIRECTORY "${_pg_work}")
+add_test(NAME oly.pg COMMAND oly_tests "[integration]" -r compact)
+list(APPEND OLY_TEST_NAMES oly.pg)
+set_tests_properties(oly.pg PROPERTIES WORKING_DIRECTORY "${_pg_work}")
+# 测试进程使用各自工作目录，避免快照/临时文件跨分片污染；静态门禁经环境变量定位源码根，
+# PostgreSQL 集成夹具经 OLY_PG_SCHEMA_FILE 定位 schema，不再依赖 cwd。
+set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
+    ENVIRONMENT "OLY_SOURCE_ROOT=${PROJECT_SOURCE_DIR};OLY_PG_SCHEMA_FILE=${PROJECT_SOURCE_DIR}/schema/0001_cell_kernel_v1.sql")
 
 # tool 闸口/缓存（tool 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::tool)
@@ -185,6 +199,11 @@ if(TARGET Oly::cell_pg)
         set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PostgreSQL_ROOT}/bin")
     endif()
+endif()
+
+if(TARGET Oly::cell_svc)
+    target_sources(oly_tests PRIVATE unit/test_cell_service.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
 
 # api e2e（api 模块就绪时纳入；Boost::json 门控）

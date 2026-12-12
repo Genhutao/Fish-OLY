@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -900,6 +901,105 @@ constexpr const char* kHistoryFactsSql =
     "origin_command_id, schema_version, kind, caused_by, payload FROM oly_cell.facts "
     "WHERE tenant_id = $1 AND stream_id = $2 AND seq > $3 AND seq <= $4 "
     "ORDER BY seq LIMIT $5";
+constexpr const char* kStreamHeadGenesisInsertSql =
+    "INSERT INTO oly_cell.stream_heads ("
+    "tenant_id, stream_id, partition_id, head_seq, state_revision, policy_revision, "
+    "acl_revision, lifecycle, state_schema, current_state) "
+    "VALUES ($1, $2, $3, 0, $4, 0, 1, 'active', $5, $6)";
+constexpr const char* kAclGenesisInsertSql =
+    "INSERT INTO oly_cell.acl (tenant_id, stream_id, principal_id, permissions, revision) "
+    "VALUES ($1, $2, $3, $4, 1)";
+constexpr const char* kGenesisHeadBumpSql =
+    "UPDATE oly_cell.stream_heads SET head_seq = 1 "
+    "WHERE tenant_id = $1 AND stream_id = $2 RETURNING head_seq";
+
+Result<void> validate_genesis_request(const GenesisRequest& request) {
+    auto identity = validate_identity_shape(request.identity);
+    if (!identity) return identity;
+    if (request.digest.version != request_digest_version || request.digest.hash.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid request digest"));
+    }
+    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
+        request.identity.key.resource != request.stream ||
+        request.owner_cell.is_nil() || request.owner_epoch.value <= 0) {
+        return unexpected(err("cell.invalid_genesis", "invalid stream owner/identity scope"));
+    }
+    if (request.initial_acl.empty()) {
+        return unexpected(err("cell.invalid_genesis", "initial ACL required"));
+    }
+    std::set<PrincipalId> members;
+    bool creator_present = false;
+    for (const auto& acl : request.initial_acl) {
+        if (acl.principal.is_nil() ||
+            acl.permissions > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            !members.insert(acl.principal).second) {
+            return unexpected(err("cell.invalid_acl"));
+        }
+        if (acl.principal == request.identity.key.principal) {
+            if (acl.permissions == 0) {
+                return unexpected(err("cell.invalid_genesis", "creator ACL must be non-zero"));
+            }
+            creator_present = true;
+        }
+    }
+    if (!creator_present) {
+        return unexpected(err("cell.invalid_genesis", "creator must appear in initial ACL"));
+    }
+    if (request.state_schema == 0 || request.current_state.size() > 4 * 1024 * 1024) {
+        return unexpected(err("cell.invalid_genesis", "invalid current state"));
+    }
+    if (request.genesis_fact.event.is_nil() || request.genesis_fact.schema_version == 0 ||
+        request.genesis_fact.kind.empty() || request.genesis_fact.kind.size() > 128 ||
+        (request.genesis_fact.caused_by && request.genesis_fact.caused_by->is_nil()) ||
+        request.genesis_fact.payload.size() > 4 * 1024 * 1024) {
+        return unexpected(err("cell.invalid_fact"));
+    }
+    if (request.canonical_input.size() > max_canonical_input_bytes ||
+        request.retain_until.value < 0) {
+        return unexpected(err("cell.invalid_genesis", "input or retention out of range"));
+    }
+    return {};
+}
+
+// Shared admission-window check used by admit and genesis. It deliberately ignores any
+// caller clock and re-reads oly_cell.wall_ms() inside the active transaction.
+Result<void> check_issuer_window(PGconn* conn, const CommandIdentity& identity) {
+    Params issuer_params;
+    issuer_params.add_id(identity.key.resource.tenant);
+    issuer_params.add_i64(identity.issuer_generation.value);
+    auto issuer = exec_params(conn, kIssuerReadSql, issuer_params);
+    if (!issuer) return unexpected(issuer.error());
+    if (PQntuples(*issuer) != 1) return unexpected(err("cell.issuer_unknown"));
+    auto issue_from = i64_at(issuer->get(), 0, 0);
+    auto issue_until = i64_at(issuer->get(), 0, 1);
+    auto max_window = i64_at(issuer->get(), 0, 2);
+    auto enabled = bool_at(issuer->get(), 0, 3);
+    if (!issue_from) return unexpected(issue_from.error());
+    if (!issue_until) return unexpected(issue_until.error());
+    if (!max_window) return unexpected(max_window.error());
+    if (!enabled) return unexpected(enabled.error());
+    if (!*enabled) return unexpected(err("cell.issuer_disabled"));
+    if (identity.issued_at.value < *issue_from) {
+        return unexpected(err("cell.identity_not_yet_valid"));
+    }
+    if (identity.issued_at.value >= *issue_until) {
+        return unexpected(err("cell.identity_expired", "issuer generation window closed"));
+    }
+    if (identity.admission_until.value - identity.issued_at.value > *max_window) {
+        return unexpected(err("cell.identity_window_too_large"));
+    }
+    auto now_query = simple_query(conn, "SELECT oly_cell.wall_ms()");
+    if (!now_query) return unexpected(now_query.error());
+    auto now = i64_at(now_query->get(), 0, 0);
+    if (!now) return unexpected(now.error());
+    if (*now < identity.issued_at.value) {
+        return unexpected(err("cell.identity_not_yet_valid"));
+    }
+    if (*now >= identity.admission_until.value) {
+        return unexpected(err("cell.identity_expired"));
+    }
+    return {};
+}
 
 } // namespace
 
@@ -1171,37 +1271,8 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
                                      request.guard.required_permissions);
     if (!allowed) return reject(allowed.error());
 
-    Params issuer_params;
-    issuer_params.add_id(identity.key.resource.tenant);
-    issuer_params.add_i64(identity.issuer_generation.value);
-    auto issuer = exec_params(conn, kIssuerReadSql, issuer_params);
-    if (!issuer) return reject(issuer.error());
-    if (PQntuples(*issuer) != 1) return reject(err("cell.issuer_unknown"));
-    auto issue_from = i64_at(issuer->get(), 0, 0);
-    auto issue_until = i64_at(issuer->get(), 0, 1);
-    auto max_window = i64_at(issuer->get(), 0, 2);
-    auto enabled = bool_at(issuer->get(), 0, 3);
-    if (!issue_from) return reject(issue_from.error());
-    if (!issue_until) return reject(issue_until.error());
-    if (!max_window) return reject(max_window.error());
-    if (!enabled) return reject(enabled.error());
-    if (!*enabled) return reject(err("cell.issuer_disabled"));
-    if (identity.issued_at.value < *issue_from) {
-        return reject(err("cell.identity_not_yet_valid"));
-    }
-    if (identity.issued_at.value >= *issue_until) {
-        return reject(err("cell.identity_expired", "issuer generation window closed"));
-    }
-    if (identity.admission_until.value - identity.issued_at.value > *max_window) {
-        return reject(err("cell.identity_window_too_large"));
-    }
-
-    auto now_query = simple_query(conn, "SELECT oly_cell.wall_ms()");
-    if (!now_query) return reject(now_query.error());
-    auto now = i64_at(now_query->get(), 0, 0);
-    if (!now) return reject(now.error());
-    if (*now < identity.issued_at.value) return reject(err("cell.identity_not_yet_valid"));
-    if (*now >= identity.admission_until.value) return reject(err("cell.identity_expired"));
+    auto window = check_issuer_window(conn, identity);
+    if (!window) return reject(window.error());
 
     Params insert_params;
     insert_params.add_id(identity.key.resource.tenant);
@@ -1376,10 +1447,15 @@ WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
 
     const std::int64_t maximum = std::numeric_limits<std::int64_t>::max();
     const bool policy_changed = batch.lifecycle != *lifecycle;
+    // CommitBatch has no separate "state absent" flag. For this adapter an empty
+    // current_state means "do not rewrite current state"; a non-empty value replaces it.
+    // This is required so a message append does not clear state or bump state_revision.
+    const bool state_written = !batch.current_state.empty();
     // check_head_append treats (current_state, lifecycle) as one state tuple: even a
     // lifecycle-only change requires a state revision advance, and a lifecycle change
     // additionally requires a policy revision advance.
-    const bool state_changed = batch.current_state != *old_state || policy_changed;
+    const bool state_changed = (state_written && batch.current_state != *old_state) ||
+                               policy_changed;
     if (state_changed && *state_rev == maximum) return reject(err("cell.revision_exhausted"));
     if (policy_changed && *policy_rev == maximum) return reject(err("cell.revision_exhausted"));
     if (!batch.acl.empty() && *acl_rev == maximum) return reject(err("cell.revision_exhausted"));
@@ -1416,7 +1492,8 @@ WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
     head_params.add_i64(new_policy_rev);
     head_params.add_i64(new_acl_rev);
     head_params.add(text_of(batch.lifecycle));
-    head_params.add_bytes(batch.current_state);
+    if (state_written) head_params.add_bytes(batch.current_state);
+    else head_params.add_bytes(*old_state);
     auto head_update = exec_params(conn, kHeadUpdateSql, head_params);
     if (!head_update) return reject(head_update.error());
     if (PQntuples(*head_update) != 1) return reject(err("cell.stream_missing"));
@@ -1585,6 +1662,254 @@ WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
     row->receipt.result = batch.result;
     row->receipt.reconciliation_pending = false;
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
+}
+
+GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
+    auto shape = validate_genesis_request(request);
+    if (!shape) return NotCommitted{shape.error()};
+
+    const CommandIdentity& identity = request.identity;
+    const StreamKey& stream = request.stream;
+    const auto& key = identity.key;
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> GenesisOutcome {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> GenesisOutcome {
+        return UnknownCommit{key, std::move(error)};
+    };
+
+    const PartitionId partition = partition_for(stream);
+    const std::int32_t partition_id = static_cast<std::int32_t>(partition.value);
+
+    Params partition_params;
+    partition_params.add_i32(partition_id);
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto cell = id_at<CellId>(owner->get(), 0, 0);
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!cell) return reject(cell.error());
+    if (!epoch) return reject(epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *epoch != request.owner_epoch.value ||
+        *cell != request.owner_cell) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    Params stream_params;
+    stream_params.add_id(stream.tenant);
+    stream_params.add_id(stream.stream);
+    auto head = exec_params(conn, kStreamLockSql, stream_params);
+    if (!head) return reject(head.error());
+    const bool stream_exists = PQntuples(*head) == 1;
+
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const std::string receipt_query = receipt_select_sql(true);
+    auto existing = exec_params(conn, receipt_query.c_str(), receipt_params);
+    if (!existing) return reject(existing.error());
+    const bool receipt_exists = PQntuples(*existing) == 1;
+
+    if (stream_exists) {
+        if (!receipt_exists) return reject(err("cell.stream_exists"));
+        auto row = receipt_from_row(existing->get(), 0);
+        if (!row) return reject(row.error());
+        auto retry = validate_retry(row->receipt, identity, request.digest);
+        if (!retry) return reject(retry.error());
+        if (row->receipt.state != CommandState::committed) {
+            return reject(err("cell.genesis_pending", "genesis receipt is not terminal"));
+        }
+        if (!row->receipt.result_version) {
+            return reject(err("cell.storage_corrupt", "genesis receipt lacks result version"));
+        }
+        auto evidence =
+            collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+        if (!evidence) return reject(evidence.error());
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) impl_->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) {
+            StreamGenesis result;
+            result.stream = stream;
+            result.version = *row->receipt.result_version;
+            result.receipt = std::move(row->receipt);
+            result.evidence = std::move(*evidence);
+            result.replayed = true;
+            return result;
+        }
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+    if (receipt_exists) {
+        return reject(err("cell.storage_corrupt", "receipt exists without stream head"));
+    }
+
+    auto window = check_issuer_window(conn, identity);
+    if (!window) return reject(window.error());
+
+    const std::int64_t state_revision = request.current_state.empty() ? 0 : 1;
+    Params head_insert;
+    head_insert.add_id(stream.tenant);
+    head_insert.add_id(stream.stream);
+    head_insert.add_i32(partition_id);
+    head_insert.add_i64(state_revision);
+    head_insert.add_i32(static_cast<std::int32_t>(request.state_schema));
+    head_insert.add_bytes(request.current_state);
+    auto head_written = exec_params(conn, kStreamHeadGenesisInsertSql, head_insert);
+    if (!head_written) {
+        if (head_written.error().message.find("stream_heads_pkey") != std::string::npos) {
+            return reject(err("cell.stream_exists"));
+        }
+        return reject(head_written.error());
+    }
+
+    std::vector<const AclChange*> acl_entries;
+    acl_entries.reserve(request.initial_acl.size());
+    for (const auto& acl : request.initial_acl) acl_entries.push_back(&acl);
+    std::sort(acl_entries.begin(), acl_entries.end(),
+              [](const AclChange* a, const AclChange* b) { return a->principal < b->principal; });
+    for (const AclChange* acl : acl_entries) {
+        Params params;
+        params.add_id(stream.tenant);
+        params.add_id(stream.stream);
+        params.add_id(acl->principal);
+        params.add_i64(static_cast<std::int64_t>(acl->permissions));
+        auto inserted = exec_params(conn, kAclGenesisInsertSql, params);
+        if (!inserted) return reject(inserted.error());
+    }
+
+    Params fact_params;
+    fact_params.add_id(stream.tenant);
+    fact_params.add_id(stream.stream);
+    fact_params.add_i64(1);
+    fact_params.add_id(request.genesis_fact.event);
+    fact_params.add_id(key.principal);
+    fact_params.add(key.action);
+    fact_params.add_id(key.command);
+    fact_params.add_i32(static_cast<std::int32_t>(request.genesis_fact.schema_version));
+    fact_params.add(request.genesis_fact.kind);
+    if (request.genesis_fact.caused_by) fact_params.add_id(*request.genesis_fact.caused_by);
+    else fact_params.add_null();
+    fact_params.add_bytes(request.genesis_fact.payload);
+    auto fact_written = exec_params(conn, kFactInsertSql, fact_params);
+    if (!fact_written) return reject(fact_written.error());
+
+    Params head_bump;
+    head_bump.add_id(stream.tenant);
+    head_bump.add_id(stream.stream);
+    auto bumped = exec_params(conn, kGenesisHeadBumpSql, head_bump);
+    if (!bumped) return reject(bumped.error());
+    if (PQntuples(*bumped) != 1) return reject(err("cell.stream_missing"));
+
+    Params insert_params;
+    insert_params.add_id(key.resource.tenant);
+    insert_params.add_id(key.principal);
+    insert_params.add_id(key.resource.stream);
+    insert_params.add(key.action);
+    insert_params.add_id(key.command);
+    insert_params.add_i32(partition_id);
+    insert_params.add_i64(static_cast<std::int64_t>(identity.format));
+    insert_params.add_i64(identity.issuer_generation.value);
+    insert_params.add_i64(identity.issued_at.value);
+    insert_params.add_i64(identity.admission_until.value);
+    insert_params.add_content(identity.authentication);
+    insert_params.add_i64(static_cast<std::int64_t>(request.digest.version));
+    insert_params.add_content(request.digest.hash);
+    insert_params.add_null(); // No execution deadline for a synchronous genesis.
+    auto receipt_inserted = exec_params(conn, kReceiptInsertSql, insert_params);
+    if (!receipt_inserted) return reject(receipt_inserted.error());
+    if (PQntuples(*receipt_inserted) != 1) {
+        return reject(err("cell.storage_error", "receipt insert returned no row"));
+    }
+    auto accepted_at = i64_at(receipt_inserted->get(), 0, 0);
+    if (!accepted_at) return reject(accepted_at.error());
+
+    Params inbox_params;
+    inbox_params.add_id(key.resource.tenant);
+    inbox_params.add_id(key.principal);
+    inbox_params.add_id(key.resource.stream);
+    inbox_params.add(key.action);
+    inbox_params.add_id(key.command);
+    inbox_params.add_bytes(request.canonical_input);
+    auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
+    if (!inbox) return reject(inbox.error());
+
+    Params receipt_update;
+    receipt_update.add_id(key.resource.tenant);
+    receipt_update.add_id(key.principal);
+    receipt_update.add_id(key.resource.stream);
+    receipt_update.add(key.action);
+    receipt_update.add_id(key.command);
+    receipt_update.add("committed");
+    receipt_update.add_i64(request.retain_until.value);
+    receipt_update.add_i64(1);
+    receipt_update.add_i64(state_revision);
+    receipt_update.add_i64(0);
+    receipt_update.add_i64(1);
+    receipt_update.add("stream.created");
+    receipt_update.add_bytea(nullptr, 0);
+    auto terminalized = exec_params(conn, kReceiptUpdateSql, receipt_update);
+    if (!terminalized) return reject(terminalized.error());
+    if (PQntuples(*terminalized) != 1) return reject(err("cell.receipt_missing"));
+    auto terminal_at = i64_at(terminalized->get(), 0, 0);
+    if (!terminal_at) return reject(terminal_at.error());
+
+    Params inbox_update;
+    inbox_update.add_id(key.resource.tenant);
+    inbox_update.add_id(key.principal);
+    inbox_update.add_id(key.resource.stream);
+    inbox_update.add(key.action);
+    inbox_update.add_id(key.command);
+    inbox_update.add("committed");
+    auto inbox_terminal = exec_params(conn, kInboxUpdateSql, inbox_update);
+    if (!inbox_terminal) return reject(inbox_terminal.error());
+    if (PQntuples(*inbox_terminal) != 1) return reject(err("cell.inbox_missing"));
+
+    auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
+    if (!evidence) return reject(evidence.error());
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) impl_->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+
+    StreamGenesis result;
+    result.stream = stream;
+    result.version = StreamVersion{Sequence{1}, Revision{state_revision}, Revision{0}, Revision{1}};
+    result.receipt.identity = identity;
+    result.receipt.digest = request.digest;
+    result.receipt.state = CommandState::committed;
+    result.receipt.accepted_at = UnixMillis{*accepted_at};
+    result.receipt.terminal_at = UnixMillis{*terminal_at};
+    result.receipt.retain_until = request.retain_until;
+    result.receipt.result_version = result.version;
+    result.receipt.result_code = "stream.created";
+    result.receipt.reconciliation_pending = false;
+    result.evidence = std::move(*evidence);
+    result.replayed = false;
+    return result;
 }
 
 Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity, PrincipalId reader) {

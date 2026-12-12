@@ -1,0 +1,683 @@
+// OLY · cell_svc N1 vertical-slice integration tests. Real PostgreSQL only; without
+// OLY_PG_DSN every integration case SKIPs explicitly. OLY_PG_SCHEMA_FILE locates the
+// 0001 schema when the target database is fresh; cwd is an isolated test work dir.
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
+#include <oly/cell_svc/cell_service.hpp>
+#include <oly/core/ulid.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <libpq-fe.h>
+
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+using namespace oly;
+using namespace oly::cell;
+using namespace oly::cell_svc;
+
+namespace {
+
+constexpr std::uint64_t write_permission = 1ull << 1;
+
+class PgResult {
+public:
+    explicit PgResult(PGresult* result = nullptr) noexcept : result_(result) {}
+    PgResult(PgResult&& other) noexcept : result_(other.result_) { other.result_ = nullptr; }
+    PgResult& operator=(PgResult&& other) noexcept {
+        if (this != &other) {
+            if (result_) PQclear(result_);
+            result_ = other.result_;
+            other.result_ = nullptr;
+        }
+        return *this;
+    }
+    PgResult(const PgResult&) = delete;
+    PgResult& operator=(const PgResult&) = delete;
+    ~PgResult() {
+        if (result_) PQclear(result_);
+    }
+    PGresult* get() const noexcept { return result_; }
+    operator PGresult*() const noexcept { return result_; }
+
+private:
+    PGresult* result_{};
+};
+
+struct Args {
+    void add(std::string value) {
+        owned_.push_back(std::move(value));
+        values_.push_back(owned_.back().c_str());
+    }
+    void add_i64(std::int64_t value) { add(std::to_string(value)); }
+    void add_i32(std::int32_t value) { add(std::to_string(value)); }
+    void add_bytea(const std::byte* data, std::size_t size) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string text;
+        text.reserve(2 + size * 2);
+        text += "\\x";
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto value = std::to_integer<std::uint8_t>(data[i]);
+            text.push_back(digits[value >> 4]);
+            text.push_back(digits[value & 0x0f]);
+        }
+        add(std::move(text));
+    }
+    template <typename Id>
+    void add_id(const Id& id) {
+        add_bytea(id.bytes().data(), id.bytes().size());
+    }
+    int size() const { return static_cast<int>(values_.size()); }
+    const char* const* data() const { return values_.data(); }
+
+private:
+    std::deque<std::string> owned_;
+    std::vector<const char*> values_;
+};
+
+PgResult run_sql(PGconn* conn, const char* sql) {
+    PGresult* raw = PQexec(conn, sql);
+    if (!raw) FAIL("PQexec returned no result: " << PQerrorMessage(conn));
+    PgResult result(raw);
+    const auto status = PQresultStatus(raw);
+    if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+        FAIL("SQL failed: " << PQresultErrorMessage(raw) << " | sql=" << sql);
+    }
+    return result;
+}
+
+PgResult run_params(PGconn* conn, const char* sql, const Args& args) {
+    PGresult* raw = PQexecParams(conn, sql, args.size(), nullptr, args.data(), nullptr, nullptr, 0);
+    if (!raw) FAIL("PQexecParams returned no result: " << PQerrorMessage(conn));
+    PgResult result(raw);
+    const auto status = PQresultStatus(raw);
+    if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+        FAIL("SQL failed: " << PQresultErrorMessage(raw) << " | sql=" << sql);
+    }
+    return result;
+}
+
+std::string text_at(const PGresult* result, int row, int column) {
+    return std::string(PQgetvalue(result, row, column),
+                       static_cast<std::size_t>(PQgetlength(result, row, column)));
+}
+
+std::int64_t i64_at(const PGresult* result, int row, int column) {
+    REQUIRE(!PQgetisnull(result, row, column));
+    const std::string text = text_at(result, row, column);
+    std::int64_t value = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto parsed = std::from_chars(begin, end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) FAIL("invalid bigint result: " << text);
+    return value;
+}
+
+std::vector<std::byte> bytes_of(std::string_view text) {
+    std::vector<std::byte> bytes;
+    bytes.resize(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) bytes[i] = static_cast<std::byte>(text[i]);
+    return bytes;
+}
+
+std::vector<std::byte> decode_hex_bytea(std::string_view text) {
+    if (text.size() < 2 || text[0] != '\\' || (text[1] != 'x' && text[1] != 'X')) return {};
+    const auto hex_digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<std::byte> bytes;
+    bytes.reserve((text.size() - 2) / 2);
+    for (std::size_t i = 2; i + 1 < text.size(); i += 2) {
+        const int high = hex_digit(text[i]);
+        const int low = hex_digit(text[i + 1]);
+        REQUIRE(high >= 0);
+        REQUIRE(low >= 0);
+        bytes.push_back(static_cast<std::byte>((high << 4) | low));
+    }
+    return bytes;
+}
+
+std::int64_t db_now(PGconn* conn) {
+    auto result = run_sql(conn, "SELECT oly_cell.wall_ms()");
+    REQUIRE(PQntuples(result) == 1);
+    return i64_at(result, 0, 0);
+}
+
+void require_evidence(const CommitEvidence& evidence) {
+    REQUIRE(evidence.level == Durability::local_flush);
+    REQUIRE(evidence.level != Durability::approved_replica_flush);
+    REQUIRE(!evidence.database_instance.empty());
+    const bool known_identifier =
+        evidence.database_instance.rfind("degraded/", 0) == 0 ||
+        evidence.database_instance.rfind("cluster_name/", 0) == 0 ||
+        evidence.database_instance.rfind("system_identifier/", 0) == 0;
+    REQUIRE(known_identifier);
+    REQUIRE(!evidence.commit_position.empty());
+}
+
+void apply_schema_if_absent(PGconn* conn) {
+    bool candidate_ok = false;
+    {
+        PGresult* raw =
+            PQexec(conn, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 1");
+        if (raw && PQresultStatus(raw) == PGRES_TUPLES_OK && PQntuples(raw) == 1) {
+            REQUIRE(text_at(raw, 0, 0) == cell_schema_candidate);
+            candidate_ok = true;
+        }
+        if (raw) PQclear(raw);
+    }
+    if (candidate_ok) return;
+
+    auto schema = run_sql(conn, "SELECT 1 FROM pg_namespace WHERE nspname = 'oly_cell'");
+    if (PQntuples(schema) != 0) {
+        FAIL("oly_cell schema exists without schema_migrations row 1; refusing to guess");
+    }
+
+    const char* env_path = std::getenv("OLY_PG_SCHEMA_FILE");
+    const std::string path = env_path && *env_path ? env_path : "schema/0001_cell_kernel_v1.sql";
+    std::ifstream file(path, std::ios::binary);
+    if (!file) FAIL("schema file not found: " << path);
+    const std::string sql{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    if (sql.empty()) FAIL("schema file is empty: " << path);
+
+    run_sql(conn, sql.c_str());
+    auto version = run_sql(conn, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 1");
+    REQUIRE(PQntuples(version) == 1);
+    REQUIRE(text_at(version, 0, 0) == cell_schema_candidate);
+}
+
+struct Fixture {
+    static std::unique_ptr<Fixture> open() {
+        const char* dsn = std::getenv("OLY_PG_DSN");
+        if (!dsn || !*dsn) return nullptr;
+        auto fixture = std::make_unique<Fixture>();
+        fixture->dsn = dsn;
+        fixture->conn = PQconnectdb(fixture->dsn.c_str());
+        if (!fixture->conn || PQstatus(fixture->conn) != CONNECTION_OK) {
+            const std::string error =
+                fixture->conn ? PQerrorMessage(fixture->conn) : "PQconnectdb returned null";
+            if (fixture->conn) PQfinish(fixture->conn);
+            fixture->conn = nullptr;
+            FAIL("PostgreSQL connect failed: " << error);
+        }
+        apply_schema_if_absent(fixture->conn);
+        fixture->ids = std::make_unique<UlidFactory>();
+        return fixture;
+    }
+
+    ~Fixture() {
+        if (conn) PQfinish(conn);
+    }
+
+    template <typename Id>
+    Id next_id() {
+        return Id::from_bytes(ids->next().bytes());
+    }
+
+    std::unique_ptr<CellService> make_service(std::int64_t now) {
+        CellServiceOptions options;
+        options.store.connection_string = dsn;
+        options.store.connect_timeout_seconds = 10;
+        options.store.statement_timeout_ms = 30000;
+        options.store.lock_timeout_ms = 5000;
+        options.store.verify_schema = true;
+        options.signing_key.generation = Generation{1};
+        options.signing_key.secret.fill(std::byte{0x5a});
+        options.signing_key.issue_from = UnixMillis{now - 86400000};
+        options.signing_key.issue_until = UnixMillis{now + 86400000};
+        options.signing_key.max_window_ms = 172800000;
+        options.max_append_attempts = 3;
+        options.identity_window_ms = 60000;
+        options.receipt_retention_ms = 86400000;
+        auto service = CellService::open(std::move(options));
+        if (!service) {
+            FAIL("CellService::open failed: " << service.error().code << " / "
+                                                << service.error().message);
+        }
+        return std::move(*service);
+    }
+
+    PGconn* conn{};
+    std::string dsn;
+    std::unique_ptr<UlidFactory> ids;
+};
+
+struct AuthoritySeed {
+    CellId cell;
+    OwnerEpoch epoch;
+    std::int64_t now_ms{};
+};
+
+AuthoritySeed seed_authority(Fixture& fixture, const StreamKey& stream) {
+    AuthoritySeed seed;
+    seed.now_ms = db_now(fixture.conn);
+    const PartitionId partition = partition_for(stream);
+
+    Args query;
+    query.add_i32(static_cast<std::int32_t>(partition.value));
+    auto existing = run_params(
+        fixture.conn,
+        "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions "
+        "WHERE partition_id = $1",
+        query);
+    if (PQntuples(existing) == 1) {
+        auto decoded = decode_hex_bytea(text_at(existing, 0, 0));
+        REQUIRE(decoded.size() == 16);
+        Ulid::Bytes cell_bytes{};
+        std::copy(decoded.begin(), decoded.end(), cell_bytes.begin());
+        seed.cell = CellId::from_bytes(cell_bytes);
+        seed.epoch = OwnerEpoch{i64_at(existing, 0, 1)};
+        REQUIRE(text_at(existing, 0, 2) == "active");
+    } else {
+        seed.cell = fixture.next_id<CellId>();
+        seed.epoch = OwnerEpoch{1};
+        Args insert;
+        insert.add_i32(static_cast<std::int32_t>(partition.value));
+        insert.add_id(seed.cell);
+        insert.add_i64(seed.epoch.value);
+        run_params(fixture.conn,
+                   "INSERT INTO oly_cell.partitions "
+                   "(partition_id, mapping_version, hash_algorithm, partition_count, cell_id, "
+                   "owner_epoch, phase) VALUES ($1, 1, 'fnv1a64-tenant-stream-v1', 65536, $2, $3, "
+                   "'active')",
+                   insert);
+    }
+
+    Args issuer;
+    issuer.add_id(stream.tenant);
+    issuer.add_i64(seed.now_ms - 86400000);
+    issuer.add_i64(seed.now_ms + 86400000);
+    run_params(fixture.conn,
+               "INSERT INTO oly_cell.identity_issuers "
+               "(tenant_id, generation, key_reference, issue_from_ms, issue_until_ms, "
+               "max_window_ms, issuance_enabled) "
+               "VALUES ($1, 1, 'test-key', $2, $3, 172800000, true)",
+               issuer);
+    return seed;
+}
+
+CreateStreamRequest make_create_request(Fixture& fixture, const AuthoritySeed& seed,
+                                        const StreamKey& stream, PrincipalId creator,
+                                        PrincipalId reader, PrincipalId revoked) {
+    CreateStreamRequest request;
+    request.stream = stream;
+    request.creator = creator;
+    request.owner_cell = seed.cell;
+    request.owner_epoch = seed.epoch;
+    request.initial_acl = {{creator, 255}, {reader, 1}, {revoked, 0}};
+    request.command = fixture.next_id<CommandId>();
+    request.current_state = bytes_of("world-state-0");
+    request.state_schema = 1;
+    request.genesis_kind = "world.created";
+    request.genesis_payload = bytes_of("genesis");
+    request.canonical_input = bytes_of("genesis");
+    return request;
+}
+
+AppendMessageRequest make_append_request(Fixture& fixture, const StreamKey& stream,
+                                         PrincipalId sender, std::string_view payload) {
+    AppendMessageRequest request;
+    request.stream = stream;
+    request.sender = sender;
+    request.command = fixture.next_id<CommandId>();
+    request.required_permissions = write_permission;
+    request.action = "message.send";
+    request.kind = "message.sent";
+    request.payload = bytes_of(payload);
+    request.canonical_input = request.payload;
+    return request;
+}
+
+std::int64_t head_field(PGconn* conn, const StreamKey& stream, const char* column) {
+    Args args;
+    args.add_id(stream.tenant);
+    args.add_id(stream.stream);
+    const std::string sql =
+        "SELECT " + std::string(column) +
+        " FROM oly_cell.stream_heads WHERE tenant_id = $1 AND stream_id = $2";
+    auto result = run_params(conn, sql.c_str(), args);
+    REQUIRE(PQntuples(result) == 1);
+    return i64_at(result, 0, 0);
+}
+
+void set_acl(Fixture& fixture, const StreamKey& stream, PrincipalId principal,
+             std::int64_t permissions, std::int64_t revision) {
+    run_sql(fixture.conn, "BEGIN");
+    Args head;
+    head.add_id(stream.tenant);
+    head.add_id(stream.stream);
+    head.add_i64(revision);
+    run_params(fixture.conn,
+               "UPDATE oly_cell.stream_heads SET acl_revision = $3 "
+               "WHERE tenant_id = $1 AND stream_id = $2",
+               head);
+    Args acl;
+    acl.add_id(stream.tenant);
+    acl.add_id(stream.stream);
+    acl.add_id(principal);
+    acl.add_i64(permissions);
+    acl.add_i64(revision);
+    run_params(fixture.conn,
+               "UPDATE oly_cell.acl SET permissions = $4, revision = $5 "
+               "WHERE tenant_id = $1 AND stream_id = $2 AND principal_id = $3",
+               acl);
+    run_sql(fixture.conn, "COMMIT");
+}
+
+struct DeferredTrigger {
+    PGconn* conn{};
+    const char* name{};
+    const char* function{};
+    ~DeferredTrigger() {
+        if (!conn) return;
+        const std::string drop_trigger =
+            "DROP TRIGGER IF EXISTS " + std::string(name) + " ON oly_cell.facts";
+        PGresult* trigger = PQexec(conn, drop_trigger.c_str());
+        if (trigger) PQclear(trigger);
+        const std::string drop_function =
+            "DROP FUNCTION IF EXISTS oly_cell." + std::string(function) + "()";
+        PGresult* fn = PQexec(conn, drop_function.c_str());
+        if (fn) PQclear(fn);
+    }
+};
+
+void install_sleep_trigger(Fixture& fixture, DeferredTrigger& cleanup, double seconds) {
+    run_sql(fixture.conn,
+            ("CREATE OR REPLACE FUNCTION oly_cell." + std::string(cleanup.function) +
+             "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(" +
+             std::to_string(seconds) + "); RETURN NULL; END $$")
+                .c_str());
+    run_sql(fixture.conn,
+            ("CREATE CONSTRAINT TRIGGER " + std::string(cleanup.name) +
+             " AFTER INSERT ON oly_cell.facts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+             "EXECUTE FUNCTION oly_cell." + std::string(cleanup.function) + "()")
+                .c_str());
+}
+
+} // namespace
+
+TEST_CASE("N1 create world is idempotent and append is same-key idempotent",
+          "[cell_svc][n1][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const PrincipalId creator = fixture->next_id<PrincipalId>();
+    const PrincipalId reader = fixture->next_id<PrincipalId>();
+    const PrincipalId revoked = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, revoked);
+    auto genesis = service->create_stream(create);
+    REQUIRE(std::holds_alternative<StreamGenesis>(genesis));
+    const auto& world = std::get<StreamGenesis>(genesis);
+    REQUIRE_FALSE(world.replayed);
+    REQUIRE(world.version.head == Sequence{1});
+    REQUIRE(world.version.state == Revision{1});
+    REQUIRE(world.version.policy == Revision{0});
+    REQUIRE(world.version.acl == Revision{1});
+    REQUIRE(world.receipt.state == CommandState::committed);
+    REQUIRE(world.receipt.result_version);
+    REQUIRE(*world.receipt.result_version == world.version);
+    require_evidence(world.evidence);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+
+    auto replay = service->create_stream(create);
+    REQUIRE(std::holds_alternative<StreamGenesis>(replay));
+    REQUIRE(std::get<StreamGenesis>(replay).replayed);
+    REQUIRE(std::get<StreamGenesis>(replay).version == world.version);
+
+    auto other_create = create;
+    other_create.command = fixture->next_id<CommandId>();
+    auto overwrite = service->create_stream(other_create);
+    REQUIRE(std::holds_alternative<NotCommitted>(overwrite));
+    REQUIRE(std::get<NotCommitted>(overwrite).reason.code == "cell.stream_exists");
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+
+    auto first_append = make_append_request(*fixture, stream, creator, "hello-1");
+    auto appended = service->append_message(first_append);
+    REQUIRE(std::holds_alternative<AppendResult>(appended));
+    const auto& message = std::get<AppendResult>(appended);
+    REQUIRE(message.receipt.state == CommandState::committed);
+    REQUIRE(message.version.head == Sequence{2});
+    REQUIRE(message.version.state == Revision{1});
+    REQUIRE(message.version.policy == Revision{0});
+    REQUIRE(message.version.acl == Revision{1});
+    REQUIRE(message.attempts == 1);
+    REQUIRE_FALSE(message.replayed);
+    require_evidence(message.evidence);
+
+    auto duplicate = service->append_message(first_append);
+    REQUIRE(std::holds_alternative<AppendResult>(duplicate));
+    const auto& replayed = std::get<AppendResult>(duplicate);
+    REQUIRE(replayed.replayed);
+    REQUIRE(replayed.version == message.version);
+    REQUIRE(replayed.receipt.terminal_at == message.receipt.terminal_at);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
+
+    auto second_append = make_append_request(*fixture, stream, creator, "hello-2");
+    auto second = service->append_message(second_append);
+    REQUIRE(std::holds_alternative<AppendResult>(second));
+    REQUIRE(std::get<AppendResult>(second).version.head == Sequence{3});
+
+    auto receipt = service->get_receipt(message.receipt.identity, reader);
+    REQUIRE(receipt);
+    REQUIRE(receipt->observation == ReceiptObservation::found);
+    REQUIRE(receipt->receipt);
+    REQUIRE(receipt->receipt->state == CommandState::committed);
+    REQUIRE(receipt->evidence);
+    require_evidence(*receipt->evidence);
+
+    // 写权限属于 creator；reader 只有读位（ACL=1），不能要求 write_permission。
+    auto authority = service->authority(stream, creator, write_permission);
+    REQUIRE(authority);
+    REQUIRE(authority->snapshot.version.head == Sequence{3});
+
+    HistoryPageRequest history;
+    history.stream = stream;
+    history.reader = reader;
+    history.after = Sequence{0};
+    history.max_events = 2;
+    history.max_bytes = 4096;
+    history.required = Durability::local_flush;
+    auto first_page = service->get_history(history);
+    REQUIRE(first_page);
+    REQUIRE(first_page->facts.size() == 2);
+    REQUIRE(first_page->upper_bound == Sequence{3});
+    REQUIRE(first_page->more);
+    REQUIRE(first_page->facts[0].sequence == Sequence{1});
+    REQUIRE(first_page->facts[0].data.kind == "world.created");
+    REQUIRE(first_page->facts[1].sequence == Sequence{2});
+    REQUIRE(first_page->facts[1].data.kind == "message.sent");
+    require_evidence(first_page->evidence);
+
+    HistoryPageRequest next_page = history;
+    next_page.after = first_page->facts.back().sequence;
+    next_page.through = first_page->upper_bound;
+    auto second_page = service->get_history(next_page);
+    REQUIRE(second_page);
+    REQUIRE(second_page->facts.size() == 1);
+    REQUIRE(second_page->facts[0].sequence == Sequence{3});
+    REQUIRE_FALSE(second_page->more);
+    REQUIRE(second_page->upper_bound == Sequence{3});
+}
+
+TEST_CASE("N1 current ACL revocation denies history, receipts and new appends",
+          "[cell_svc][n1][acl][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const PrincipalId creator = fixture->next_id<PrincipalId>();
+    const PrincipalId reader = fixture->next_id<PrincipalId>();
+    const PrincipalId revoked = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, revoked);
+    auto genesis = service->create_stream(create);
+    REQUIRE(std::holds_alternative<StreamGenesis>(genesis));
+
+    auto append = make_append_request(*fixture, stream, creator, "before-revoke");
+    auto appended = service->append_message(append);
+    REQUIRE(std::holds_alternative<AppendResult>(appended));
+    const auto& message = std::get<AppendResult>(appended);
+
+    set_acl(*fixture, stream, reader, 0, 2);
+    HistoryPageRequest history;
+    history.stream = stream;
+    history.reader = reader;
+    history.after = Sequence{0};
+    history.max_events = 8;
+    history.max_bytes = 4096;
+    auto denied_history = service->get_history(history);
+    REQUIRE_FALSE(denied_history);
+    REQUIRE(denied_history.error().code == "cell.permission_denied");
+
+    auto denied_receipt = service->get_receipt(message.receipt.identity, reader);
+    REQUIRE_FALSE(denied_receipt);
+    REQUIRE(denied_receipt.error().code == "cell.permission_denied");
+
+    set_acl(*fixture, stream, creator, 0, 3);
+    auto denied_append =
+        service->append_message(make_append_request(*fixture, stream, creator, "after-revoke"));
+    REQUIRE(std::holds_alternative<NotCommitted>(denied_append));
+    REQUIRE(std::get<NotCommitted>(denied_append).reason.code == "cell.permission_denied");
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
+
+    // The creator can still read its own old receipt; the read path is ACL-based, not
+    // historical membership, so after the revoke this is also refused.
+    auto self_receipt = service->get_receipt(message.receipt.identity, creator);
+    REQUIRE_FALSE(self_receipt);
+    REQUIRE(self_receipt.error().code == "cell.permission_denied");
+}
+
+TEST_CASE("N1 append retries a stale version and converges with a concurrent writer",
+          "[cell_svc][n1][retry][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const PrincipalId creator = fixture->next_id<PrincipalId>();
+    const PrincipalId reader = fixture->next_id<PrincipalId>();
+    const PrincipalId revoked = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service_a = fixture->make_service(seed.now_ms);
+    auto service_b = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, revoked);
+    auto genesis = service_a->create_stream(create);
+    REQUIRE(std::holds_alternative<StreamGenesis>(genesis));
+
+    DeferredTrigger cleanup{fixture->conn, "test_append_sleep", "test_append_sleep"};
+    install_sleep_trigger(*fixture, cleanup, 1.0);
+
+    auto request_a = make_append_request(*fixture, stream, creator, "concurrent-a");
+    auto request_b = make_append_request(*fixture, stream, creator, "concurrent-b");
+    std::variant<AppendResult, NotCommitted, UnknownCommit> outcome_a =
+        NotCommitted{err("cell.test_unset", "outcome not set")};
+
+    std::thread writer([&] { outcome_a = service_a->append_message(request_a); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    auto outcome_b = service_b->append_message(request_b);
+    writer.join();
+
+    REQUIRE(std::holds_alternative<AppendResult>(outcome_a));
+    REQUIRE(std::holds_alternative<AppendResult>(outcome_b));
+    const auto& appended_a = std::get<AppendResult>(outcome_a);
+    const auto& appended_b = std::get<AppendResult>(outcome_b);
+    REQUIRE(appended_a.receipt.state == CommandState::committed);
+    REQUIRE(appended_b.receipt.state == CommandState::committed);
+    const bool retried = appended_a.attempts >= 2 || appended_b.attempts >= 2;
+    REQUIRE(retried);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 3);
+
+    HistoryPageRequest history;
+    history.stream = stream;
+    history.reader = reader;
+    history.after = Sequence{0};
+    history.max_events = 8;
+    history.max_bytes = 4096;
+    auto page = service_a->get_history(history);
+    REQUIRE(page);
+    REQUIRE(page->facts.size() == 3);
+    const bool saw_a = page->facts[1].data.payload == request_a.payload ||
+                       page->facts[2].data.payload == request_a.payload;
+    const bool saw_b = page->facts[1].data.payload == request_b.payload ||
+                       page->facts[2].data.payload == request_b.payload;
+    REQUIRE(saw_a);
+    REQUIRE(saw_b);
+}
+
+TEST_CASE("N1 unknown commit remains unknown and same-key retry reconciles",
+          "[cell_svc][n1][unknown][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const PrincipalId creator = fixture->next_id<PrincipalId>();
+    const PrincipalId reader = fixture->next_id<PrincipalId>();
+    const PrincipalId revoked = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, revoked);
+    auto genesis = service->create_stream(create);
+    REQUIRE(std::holds_alternative<StreamGenesis>(genesis));
+
+    auto request = make_append_request(*fixture, stream, creator, "unknown-effect");
+    DeferredTrigger cleanup{fixture->conn, "test_service_disconnect",
+                            "test_service_disconnect"};
+    run_sql(fixture->conn,
+            "CREATE OR REPLACE FUNCTION oly_cell.test_service_disconnect() RETURNS trigger "
+            "LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); "
+            "RETURN NULL; END $$");
+    run_sql(fixture->conn,
+            "CREATE CONSTRAINT TRIGGER test_service_disconnect AFTER INSERT ON oly_cell.facts "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+            "EXECUTE FUNCTION oly_cell.test_service_disconnect()");
+
+    auto uncertain = service->append_message(request);
+    REQUIRE(std::holds_alternative<UnknownCommit>(uncertain));
+    const auto& unknown = std::get<UnknownCommit>(uncertain);
+    REQUIRE(unknown.observation_error.code == "cell.commit_unknown");
+
+    {
+        PGresult* drop_trigger =
+            PQexec(fixture->conn, "DROP TRIGGER IF EXISTS test_service_disconnect ON oly_cell.facts");
+        REQUIRE(drop_trigger);
+        PQclear(drop_trigger);
+        PGresult* drop_function =
+            PQexec(fixture->conn, "DROP FUNCTION IF EXISTS oly_cell.test_service_disconnect()");
+        REQUIRE(drop_function);
+        PQclear(drop_function);
+    }
+    cleanup.conn = nullptr;
+
+    auto retry = service->append_message(request);
+    REQUIRE(std::holds_alternative<AppendResult>(retry));
+    const auto& recovered = std::get<AppendResult>(retry);
+    REQUIRE(recovered.receipt.state == CommandState::committed);
+    auto receipt = service->get_receipt(recovered.receipt.identity, reader);
+    REQUIRE(receipt);
+    REQUIRE(receipt->observation == ReceiptObservation::found);
+    REQUIRE(receipt->receipt->state == CommandState::committed);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
+}

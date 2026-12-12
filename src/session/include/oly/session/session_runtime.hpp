@@ -28,6 +28,8 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <atomic>
+
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -487,7 +489,9 @@ public:
                !receipt_write_error_.has_value() && pending() == 0 && in_flight_ == nullptr &&
                pending_facts_.empty() && active_turns_ == 0 && !retry_cmd_.has_value();
     }
-    uint64_t ticks() const noexcept { return ticks_; }
+    // Owner-thread state with a relaxed published mirror: observers may poll progress
+    // without racing the loop. After quiesce both values are equal.
+    uint64_t ticks() const noexcept { return published_ticks_.load(); }
     uint64_t dropped_background() const noexcept { return queue_.dropped_background(); }
     const domain::Session& session() const noexcept { return *registry_->session(id_); }
     const domain::SessionId& id() const noexcept { return id_; }
@@ -556,7 +560,25 @@ private:
     logdb::StreamLog* store_ = nullptr;
     exec::TickWheel* wheel_ = nullptr;
     uint64_t tick_period_ms_ = 1000;
-    uint64_t ticks_ = 0;
+    // 可移动的原子发布面：SessionRuntime 的默认移动构造仍可用（std::atomic 本身
+    // 不可移动），而观察者可在 owner 线程运行期间无竞态地轮询进度。
+    struct PublishedTicks {
+        PublishedTicks() = default;
+        PublishedTicks(const PublishedTicks&) = delete;
+        PublishedTicks& operator=(const PublishedTicks&) = delete;
+        PublishedTicks(PublishedTicks&& other) noexcept
+            : value(other.value.load(std::memory_order_relaxed)) {}
+        PublishedTicks& operator=(PublishedTicks&& other) noexcept {
+            value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+        void store(uint64_t v) noexcept { value.store(v, std::memory_order_relaxed); }
+        uint64_t load() const noexcept { return value.load(std::memory_order_relaxed); }
+        std::atomic<uint64_t> value{0};
+    };
+
+    uint64_t ticks_ = 0;   // owner-thread only
+    PublishedTicks published_ticks_;
     exec::LaneQueue<Command> queue_{256, 1024};
     AutonomyTable drivers_;
     // P2：快照里的驱动态（完整 PrincipalId），恢复期装载、attach_autonomy 时回灌。

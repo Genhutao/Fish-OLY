@@ -90,6 +90,8 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接与结果所有权"},
         {"src/cell_pg/src/postgres_store.cpp", "std::lock_guard", "libpq 连接短临界区"},
         {"src/cell_pg/src/postgres_store.cpp", "_commit(", "SQL transaction helper name, not CRT _commit"},
+        {"src/cell_svc/src/cell_service.cpp", "std::mutex", "命令/事件 ID 工厂的短串行化"},
+        {"src/cell_svc/src/cell_service.cpp", "std::lock_guard", "ID 分配短临界区"},
         {"src/exec/include/oly/exec/session_router.hpp", "std::mutex", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/exec/src/session_router.cpp", "std::scoped_lock", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         // Wave 1 计算池：固定 M 线程（预算表 compute_pool_size），有界队列 + 内联回退。

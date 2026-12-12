@@ -1,0 +1,102 @@
+// OLY · cell_svc: N1 vertical slice over the PostgreSQL CellStore candidate.
+// Composes command-identity issuance, authority reads, append (admit+commit with bounded
+// version retry), history and receipt lookup. It never upgrades local_flush or turns an
+// unknown commit into failure.
+#pragma once
+
+#include "oly/cell_pg/postgres_store.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace oly::cell_svc {
+
+namespace cell = oly::cell;
+
+inline constexpr const char* stream_genesis_action = "stream.genesis";
+inline constexpr const char* message_send_action = "message.send";
+inline constexpr const char* default_genesis_kind = "stream.genesis";
+inline constexpr const char* default_message_kind = "message.sent";
+
+struct CellServiceOptions {
+    cell::PostgresStoreOptions store;
+    // Trusted application composition key. The service signs fresh admissions; it never
+    // re-signs an old command with a later window.
+    cell::IdentitySigningKey signing_key;
+    std::uint32_t max_append_attempts{3};
+    std::int64_t identity_window_ms{60000};
+    std::int64_t receipt_retention_ms{7 * 24 * 60 * 60 * 1000};
+};
+
+struct CreateStreamRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId creator;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    // Empty means a single creator entry with permissions 0x1ff. Otherwise the creator must
+    // be present with non-zero permissions.
+    std::vector<cell::AclChange> initial_acl;
+    // Stable caller-retry key. If nil the service allocates one and returns it in the receipt.
+    oly::CommandId command;
+    std::vector<std::byte> current_state;
+    std::uint32_t state_schema{1};
+    std::string genesis_kind{default_genesis_kind};
+    std::vector<std::byte> genesis_payload;
+    std::vector<std::byte> canonical_input;
+};
+
+struct AppendMessageRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId sender;
+    // Stable caller-retry key; same key means the same command, never a second effect.
+    oly::CommandId command;
+    std::uint64_t required_permissions{1ull << 1};
+    std::string action{message_send_action};
+    std::string kind{default_message_kind};
+    std::vector<std::byte> payload;
+    std::vector<std::byte> canonical_input;
+};
+
+struct AppendResult {
+    cell::Receipt receipt;
+    cell::StreamVersion version;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+    std::uint32_t attempts{1};
+};
+
+using AppendOutcome = std::variant<AppendResult, cell::NotCommitted, cell::UnknownCommit>;
+using GenesisOutcome = cell::GenesisOutcome;
+
+class CellService final {
+public:
+    static Result<std::unique_ptr<CellService>> open(CellServiceOptions options);
+
+    ~CellService();
+    CellService(const CellService&) = delete;
+    CellService& operator=(const CellService&) = delete;
+
+    // Issues a genesis identity and atomically creates head/ACL/first fact/receipt/inbox.
+    // Repeating the exact request returns the original genesis; another key is refused.
+    GenesisOutcome create_stream(const CreateStreamRequest& request);
+
+    // Authority read -> admit -> commit, retrying only version conflicts within the configured
+    // attempt budget. Duplicate command keys replay the original receipt/result.
+    AppendOutcome append_message(const AppendMessageRequest& request);
+
+    Result<cell::AuthorityRead> authority(const cell::StreamKey& stream, oly::PrincipalId reader,
+                                          std::uint64_t required_permissions);
+    Result<cell::HistoryPage> get_history(const cell::HistoryPageRequest& request);
+    Result<cell::ReceiptLookup> get_receipt(const cell::CommandIdentity& identity,
+                                            oly::PrincipalId reader);
+
+private:
+    struct Impl;
+    explicit CellService(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace oly::cell_svc

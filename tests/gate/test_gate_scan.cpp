@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -12,10 +13,31 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// 仓库根定位：自 cwd 逐级上寻标记文件（避开非 ASCII 路径经窄字面量时的
-// 代码页歧义——Windows 窄路径按 ACP 解释，UTF-8 字面量会失配）。
+std::string env_value(const char* name) {
+#if defined(_MSC_VER)
+    char* raw = nullptr;
+    std::size_t length = 0;
+    std::string value;
+    if (_dupenv_s(&raw, &length, name) == 0 && raw != nullptr) value = raw;
+    std::free(raw);
+    return value;
+#else
+    if (const char* raw = std::getenv(name); raw != nullptr) return raw;
+    return {};
+#endif
+}
+
+// 仓库根定位：优先读取 CTest 注入的 OLY_SOURCE_ROOT（各分片有独立工作目录，
+// 不能依赖 cwd 上溯）；否则自 cwd 逐级上寻标记文件（避开非 ASCII 路径经窄
+// 字面量时的代码页歧义——Windows 窄路径按 ACP 解释，UTF-8 字面量会失配）。
 const fs::path& src_root() {
     static const fs::path p = [] {
+        const std::string root = env_value("OLY_SOURCE_ROOT");
+        if (!root.empty()) {
+            std::error_code ec;
+            fs::path candidate = fs::path{root} / "src";
+            if (fs::exists(candidate / "log" / "CMakeLists.txt", ec)) return candidate;
+        }
         auto cwd = fs::current_path();
         for (int i = 0; i < 8; ++i, cwd = cwd.parent_path()) {
             std::error_code ec;

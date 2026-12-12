@@ -9,6 +9,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 namespace oly::cell {
 
@@ -20,6 +22,35 @@ struct AuthorityRead {
     AuthoritySnapshot snapshot;
     CommitEvidence evidence;
 };
+
+// Atomic stream genesis: head 0 -> head 1 with one fact, initial ACL, terminal receipt and
+// inbox in the same transaction. The schema requires facts.seq > 0, so "seq 0" is represented
+// by the first fact at sequence 1 immediately after head 0. Repeated identical genesis
+// identity/digest returns the original result; any other request for an existing stream is
+// refused rather than overwriting it.
+struct GenesisRequest {
+    CommandIdentity identity;
+    RequestDigest digest;
+    StreamKey stream;
+    CellId owner_cell;
+    OwnerEpoch owner_epoch;
+    std::vector<AclChange> initial_acl;
+    std::uint32_t state_schema{1};
+    std::vector<std::byte> current_state;
+    FactDraft genesis_fact;
+    std::vector<std::byte> canonical_input;
+    UnixMillis retain_until;
+};
+
+struct StreamGenesis {
+    StreamKey stream;
+    StreamVersion version;
+    Receipt receipt;
+    CommitEvidence evidence;
+    bool replayed{};
+};
+
+using GenesisOutcome = std::variant<StreamGenesis, NotCommitted, UnknownCommit>;
 
 struct PostgresStoreOptions {
     // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
@@ -51,9 +82,16 @@ public:
     PostgresCellStore& operator=(const PostgresCellStore&) = delete;
 
     WriteOutcome admit(const AdmissionRequest& request) override;
+    // CommitBatch.current_state empty means "do not rewrite current state" in this adapter;
+    // a non-empty value replaces it. This keeps message appends from bumping state_revision.
     WriteOutcome commit(const CommitBatch& batch) override;
     Result<ReceiptLookup> lookup(const CommandIdentity& identity, PrincipalId reader) override;
     Result<HistoryPage> history(const HistoryPageRequest& request) override;
+
+    // Genesis/create-stream. Exactly one of {new stream, idempotent replay} can succeed;
+    // an existing stream under another identity/digest is not overwritten.
+    GenesisOutcome create_stream(const GenesisRequest& request);
+    GenesisOutcome genesis(const GenesisRequest& request) { return create_stream(request); }
 
     // Reads the current authority snapshot under a consistent read transaction and
     // validates that the partition is ACTIVE and the reader holds required_permissions.

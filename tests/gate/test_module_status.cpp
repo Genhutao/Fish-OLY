@@ -5,6 +5,7 @@
 // 本门禁是静态提示，生产接线保证必须来自对应行为/集成测试。
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <regex>
@@ -65,9 +66,30 @@ constexpr Module kModules[] = {
      "配额：OLY_QUOTA_* 未配置则不实例化（默认旁路）；网关预留-结算为唯一写侧"},
 };
 
-// 仓库根定位：自 cwd 逐级上寻（与 gate_scan 同法，避开非 ASCII 路径）。
+std::string env_value(const char* name) {
+#if defined(_MSC_VER)
+    char* raw = nullptr;
+    std::size_t length = 0;
+    std::string value;
+    if (_dupenv_s(&raw, &length, name) == 0 && raw != nullptr) value = raw;
+    std::free(raw);
+    return value;
+#else
+    if (const char* raw = std::getenv(name); raw != nullptr) return raw;
+    return {};
+#endif
+}
+
+// 仓库根定位：优先 CTest 注入的 OLY_SOURCE_ROOT（分片工作目录不在仓内）；
+// 回退自 cwd 逐级上寻（避开非 ASCII 路径）。
 const fs::path& repo_root() {
     static const fs::path p = [] {
+        const std::string root = env_value("OLY_SOURCE_ROOT");
+        if (!root.empty()) {
+            std::error_code ec;
+            fs::path candidate = fs::path{root};
+            if (fs::exists(candidate / "src" / "log" / "CMakeLists.txt", ec)) return candidate;
+        }
         auto cwd = fs::current_path();
         for (int i = 0; i < 8; ++i, cwd = cwd.parent_path()) {
             std::error_code ec;

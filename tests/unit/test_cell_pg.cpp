@@ -538,7 +538,7 @@ void set_lifecycle(Fixture& fixture, const World& world, const char* lifecycle,
 } // namespace
 
 TEST_CASE("PostgreSQL COMMIT classification distinguishes rollback from uncertainty",
-          "[cell_pg][commit][unit]") {
+          "[integration][cell_pg][commit][unit]") {
     using Reply = PgCommitReplyKind;
     using Observation = PgCommitObservation;
     REQUIRE(classify_pg_commit_reply(Reply::command_ok, true, true, "00000") ==
@@ -563,7 +563,7 @@ TEST_CASE("PostgreSQL COMMIT classification distinguishes rollback from uncertai
 }
 
 TEST_CASE("PostgreSQL authority is transactional and requires current ACL",
-          "[cell_pg][authority][integration]") {
+          "[integration][cell_pg][authority][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     auto world = seed_world(*fixture);
@@ -602,7 +602,7 @@ TEST_CASE("PostgreSQL authority is transactional and requires current ACL",
 }
 
 TEST_CASE("PostgreSQL admit is durable, DB-clocked and idempotent",
-          "[cell_pg][admission][integration]") {
+          "[integration][cell_pg][admission][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     auto world = seed_world(*fixture);
@@ -682,7 +682,7 @@ TEST_CASE("PostgreSQL admit is durable, DB-clocked and idempotent",
 }
 
 TEST_CASE("PostgreSQL commit atomically writes facts, head, ACL, receipt, inbox and work",
-          "[cell_pg][commit][integration]") {
+          "[integration][cell_pg][commit][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     auto world = seed_world(*fixture);
@@ -854,7 +854,7 @@ TEST_CASE("PostgreSQL commit atomically writes facts, head, ACL, receipt, inbox 
 }
 
 TEST_CASE("PostgreSQL commit rejects stale version/epoch and revoked ACL after admit recheck",
-          "[cell_pg][commit][integration]") {
+          "[integration][cell_pg][commit][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
 
@@ -978,7 +978,7 @@ TEST_CASE("PostgreSQL commit rejects stale version/epoch and revoked ACL after a
 }
 
 TEST_CASE("PostgreSQL quota reservation and settlement stay in one transaction",
-          "[cell_pg][quota][integration]") {
+          "[integration][cell_pg][quota][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     auto world = seed_world(*fixture);
@@ -1051,7 +1051,7 @@ TEST_CASE("PostgreSQL quota reservation and settlement stay in one transaction",
 }
 
 TEST_CASE("PostgreSQL COMMIT disconnect after send is UnknownCommit and reconcilable",
-          "[cell_pg][commit][unknown][integration]") {
+          "[integration][cell_pg][commit][unknown][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     auto world = seed_world(*fixture);
@@ -1133,7 +1133,7 @@ TEST_CASE("PostgreSQL COMMIT disconnect after send is UnknownCommit and reconcil
 }
 
 TEST_CASE("PostgreSQL history pagination is ACL-checked, bounded and fixed at an upper bound",
-          "[cell_pg][history][integration]") {
+          "[integration][cell_pg][history][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     auto world = seed_world(*fixture);

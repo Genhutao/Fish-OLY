@@ -259,6 +259,7 @@ Result<SessionRuntime> SessionRuntime::recover_impl(const domain::SessionId id, 
     rt.committed_seq_ = rt.store_->committed_seq().value_or(0);
     rt.durable_head_ = rec->durable_head;   // P23：保留窗锚点随重放复原
     rt.ticks_ = rec->ticks;
+    rt.published_ticks_.store(rt.ticks_);
     rt.perceived_seq_ = rec->head_seq - 1;   // 锚内消息已在窗口中，后续增量才属新到
     for (const auto& cid : rec->command_ids) rt.remember(cid);
     for (const auto& receipt : rec->message_receipts) {
@@ -863,6 +864,7 @@ boost::asio::awaitable<std::size_t> SessionRuntime::async_on_tick(const uint64_t
 
 void SessionRuntime::open_turn(const uint64_t now_ms, const bool manual) {
     ++ticks_;
+    published_ticks_.store(ticks_);
     ++turn_;
     step_ = 0;                 // 新 turn：步号从 0 起（被 reject 的步不占号，见 begin_step）
     manual_step_ = manual;
@@ -1479,6 +1481,7 @@ Result<uint64_t> SessionRuntime::apply_command(const Command& cmd) {
             uint64_t max_tick = 0;
             for (const auto& e : kept.value()) max_tick = std::max(max_tick, e.tick);
             ticks_ = max_tick;
+            published_ticks_.store(ticks_);
             superseded_from_ = target + 1;   // 有效时间线 = rolled_back 之后；seq 单调不复用
             perceived_seq_ = target;         // 感知消费游标随时间线回拨（≤target 视同已消费）
             // P34：驱动态随投影一起回退——残留 trace/manifest 会把已撤回的决策继续
