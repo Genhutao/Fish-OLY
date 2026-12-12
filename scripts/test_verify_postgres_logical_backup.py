@@ -150,6 +150,23 @@ FOR i IN 1..2 LOOP
  INSERT INTO oly_cell.outbox(tenant_id,outbox_id,stream_id,partition_id,origin_principal_id,
  origin_action,origin_command_id,task_id,effect_key,payload)
  VALUES(t,c,s,part,p,'append',c,task,'outbound',decode('00ff80','hex'));
+ -- Migration 0006: one retained result, one installed result under full keys.
+ INSERT INTO oly_cell.task_result_journal
+ (tenant_id,task_id,stream_id,partition_id,generation,attempt,retained_epoch,
+  codec_version,payload,payload_digest)
+ VALUES(t,task,s,part,2,1,1,1,decode('000aff80','hex'),
+        decode(repeat('99',32),'hex'));
+ IF i=2 THEN
+  UPDATE oly_cell.task_attempts SET state='result',result=''::bytea
+  WHERE tenant_id=t AND task_id=task;
+  UPDATE oly_cell.tasks SET state='result',result=''::bytea
+  WHERE tenant_id=t AND task_id=task;
+  UPDATE oly_cell.tasks SET state='terminal' WHERE tenant_id=t AND task_id=task;
+  UPDATE oly_cell.task_result_journal SET installed_at_ms=now_ms,
+   installed_principal_id=p,installed_action='append',installed_command_id=c,
+   installed_request_digest=decode(repeat('88',32),'hex')
+  WHERE tenant_id=t AND task_id=task AND generation=2 AND attempt=1;
+ END IF;
 END LOOP;
 END $$;
 CREATE SEQUENCE public.n4_sequence START 97 INCREMENT 7;
@@ -189,6 +206,15 @@ class RealDrillTests(unittest.TestCase):
                              4 if name == 'receipts' else 2)
         self.assertEqual(report['verified']['sequences']['public.n4_sequence'], [104, True])
         target_env = b.environment(conn, report['restore_database'])
+        self.assertEqual(report['verified']['tables']['oly_cell.task_result_journal']['rows'], 2)
+        journal_states = """SELECT json_build_array(
+            count(*) FILTER (WHERE installed_at_ms IS NULL),
+            count(*) FILTER (WHERE installed_at_ms IS NOT NULL))
+            FROM oly_cell.task_result_journal;"""
+        for env in (fixture_env, target_env):
+            self.assertEqual(json.loads(tools.sql(env, journal_states)), [1, 1])
+        print(json.dumps({'journal_scenarios': {'retained': 1, 'installed': 1},
+                          'journal_rows_restored': 2}), flush=True)
         # Real constraint and business-trigger rejection, each separate transaction.
         for sql in [
             'INSERT INTO oly_cell.partitions SELECT * FROM oly_cell.partitions LIMIT 1;',
