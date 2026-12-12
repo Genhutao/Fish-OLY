@@ -10,6 +10,7 @@
 //    nothing and becomes UnknownCommit. Evidence is always local_flush.
 
 #include "oly/cell_pg/postgres_store.hpp"
+#include "oly/core/hash.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -3266,6 +3267,255 @@ Result<void> PostgresCellStore::recover_claim(const TaskClaimRef& claim, UnixMil
         return unexpected(std::move(commit_attempt.error));
     }
     return {};
+}
+
+namespace {
+
+// Length-prefixed strings, fixed-width big-endian integers, raw fixed-width IDs.
+void provision_u64(std::vector<std::byte>& bytes, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        bytes.push_back(static_cast<std::byte>((value >> shift) & 0xff));
+    }
+}
+void provision_text(std::vector<std::byte>& bytes, std::string_view text) {
+    provision_u64(bytes, text.size());
+    for (const unsigned char c : text) bytes.push_back(static_cast<std::byte>(c));
+}
+template <typename Id>
+void provision_id(std::vector<std::byte>& bytes, const Id& id) {
+    bytes.insert(bytes.end(), id.bytes().begin(), id.bytes().end());
+}
+ContentId provision_fingerprint(const AuthorityProvisionRequest& request) {
+    std::vector<std::byte> bytes;
+    provision_text(bytes, "oly.authority.issuer-key.v1");
+    provision_id(bytes, request.tenant);
+    provision_u64(bytes, static_cast<std::uint64_t>(request.signing_key.generation.value));
+    bytes.insert(bytes.end(), request.signing_key.secret.begin(), request.signing_key.secret.end());
+    const auto result = sha256(bytes);
+    // The only persisted material is the fingerprint, never these secret-bearing bytes.
+    std::fill(bytes.begin(), bytes.end(), std::byte{});
+    return result;
+}
+bool provision_quota_less(const AuthorityQuota& a, const AuthorityQuota& b) {
+    return std::tie(a.principal, a.unit) < std::tie(b.principal, b.unit);
+}
+// Text parameters must not be silently truncated by libpq's NUL-terminated protocol.
+// Bounds are in bytes; UTF-8 references/units remain canonical opaque text.
+bool provision_text_valid(std::string_view text, std::size_t limit) {
+    return !text.empty() && text.size() <= limit && text.find('\0') == std::string_view::npos;
+}
+
+} // namespace
+
+Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest& request) {
+    const auto& key = request.signing_key;
+    if (request.tenant.is_nil() || request.command.is_nil() || request.cell.is_nil() ||
+        request.partition.value >= virtual_partition_count || request.epoch.value <= 0 ||
+        key.generation.value <= 0 || key.issue_from.value < 0 || key.issue_until <= key.issue_from ||
+        key.max_window_ms <= 0 || !provision_text_valid(request.issuer_key_reference, 256) ||
+        request.quotas.size() > 64) {
+        return unexpected(err("cell.invalid_authority", "invalid authority provisioning input"));
+    }
+    auto quotas = request.quotas;
+    std::sort(quotas.begin(), quotas.end(), provision_quota_less);
+    for (std::size_t i = 0; i < quotas.size(); ++i) {
+        const auto& quota = quotas[i];
+        if (quota.principal.is_nil() || quota.limit_amount < 0 ||
+            !provision_text_valid(quota.unit, 64) ||
+            (i > 0 && quota.principal == quotas[i - 1].principal && quota.unit == quotas[i - 1].unit)) {
+            return unexpected(err("cell.invalid_authority", "invalid or duplicate initial quota account"));
+        }
+    }
+    std::vector<std::byte> bytes;
+    provision_text(bytes, "oly.authority.provision.v1");
+    provision_id(bytes, request.tenant);
+    provision_u64(bytes, request.partition.value);
+    provision_id(bytes, request.command);
+    provision_id(bytes, request.cell);
+    provision_u64(bytes, static_cast<std::uint64_t>(request.epoch.value));
+    provision_u64(bytes, static_cast<std::uint64_t>(key.generation.value));
+    provision_text(bytes, request.issuer_key_reference);
+    provision_u64(bytes, static_cast<std::uint64_t>(key.issue_from.value));
+    provision_u64(bytes, static_cast<std::uint64_t>(key.issue_until.value));
+    provision_u64(bytes, static_cast<std::uint64_t>(key.max_window_ms));
+    const auto fingerprint = provision_fingerprint(request);
+    bytes.insert(bytes.end(), fingerprint.bytes.begin(), fingerprint.bytes.end());
+    provision_u64(bytes, quotas.size());
+    for (const auto& quota : quotas) {
+        provision_id(bytes, quota.principal);
+        provision_text(bytes, quota.unit);
+        provision_u64(bytes, static_cast<std::uint64_t>(quota.limit_amount));
+    }
+    return RequestDigest{1, sha256(bytes)};
+}
+
+AuthorityProvisionOutcome PostgresCellStore::provision_authority(
+    const AuthorityProvisionRequest& request) {
+    auto digest = digest_authority_provision(request);
+    if (!digest) return NotCommitted{digest.error()};
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    const auto fail = [&](Error error) -> AuthorityProvisionOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) return fail(begin.error());
+    // Probe the actual capability even when general schema verification was disabled.
+    auto capability = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version = 5 "
+        "AND candidate = '0005_authority_provision') AND "
+        "to_regclass('oly_cell.authority_provisions') IS NOT NULL AND EXISTS ("
+        "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('oly_cell.identity_issuers') "
+        "AND attname = 'key_fingerprint' AND atttypid = 'bytea'::regtype AND NOT attisdropped)");
+    if (!capability) return fail(capability.error());
+    auto capable = bool_at(capability->get(), 0, 0);
+    if (!capable) return fail(capable.error());
+    if (!*capable) return fail(err("cell.schema_upgrade_required", "provisioning requires migration 0005"));
+
+    Params claim;
+    claim.add_id(request.tenant);
+    claim.add_i32(static_cast<std::int32_t>(request.partition.value));
+    claim.add_id(request.command);
+    claim.add_i32(static_cast<std::int32_t>(digest->version));
+    claim.add_content(digest->hash);
+    // An uncommitted unique claim serializes every concurrent caller of this command.
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.authority_provisions "
+        "(tenant_id, partition_id, command_id, digest_version, request_digest) "
+        "VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id, partition_id, command_id) DO NOTHING "
+        "RETURNING request_digest", claim);
+    if (!inserted) return fail(inserted.error());
+    const bool replayed = PQntuples(*inserted) == 0;
+    Params scope;
+    scope.add_id(request.tenant);
+    scope.add_i32(static_cast<std::int32_t>(request.partition.value));
+    scope.add_id(request.command);
+    auto saved = exec_params(conn,
+        "SELECT digest_version, request_digest FROM oly_cell.authority_provisions "
+        "WHERE tenant_id=$1 AND partition_id=$2 AND command_id=$3 FOR UPDATE", scope);
+    if (!saved) return fail(saved.error());
+    if (PQntuples(*saved) != 1) return fail(err("cell.storage_corrupt", "provision claim missing"));
+    auto saved_version = i64_at(saved->get(), 0, 0);
+    auto saved_hash = content_at(saved->get(), 0, 1);
+    if (!saved_version) return fail(saved_version.error());
+    if (!saved_hash) return fail(saved_hash.error());
+    if (*saved_version != digest->version || *saved_hash != digest->hash) {
+        return fail(err("cell.identity_conflict", "provision command has different parameters"));
+    }
+
+    Params owner_args;
+    owner_args.add_i32(static_cast<std::int32_t>(request.partition.value));
+    owner_args.add_id(request.cell);
+    owner_args.add_i64(request.epoch.value);
+    if (!replayed) {
+        auto created = exec_params(conn,
+            "INSERT INTO oly_cell.partitions (partition_id, cell_id, owner_epoch, phase) "
+            "VALUES ($1,$2,$3,'active') ON CONFLICT (partition_id) DO NOTHING", owner_args);
+        if (!created) return fail(created.error());
+    }
+    Params partition;
+    partition.add_i32(static_cast<std::int32_t>(request.partition.value));
+    auto owner = exec_params(conn,
+        "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions "
+        "WHERE partition_id=$1 FOR UPDATE", partition);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    auto cell = id_at<CellId>(owner->get(), 0, 0);
+    auto epoch = i64_at(owner->get(), 0, 1);
+    if (!cell) return fail(cell.error());
+    if (!epoch) return fail(epoch.error());
+    if (*cell != request.cell || *epoch != request.epoch.value || text_at(owner->get(), 0, 2) != "active") {
+        return fail(err("cell.stale_owner", "partition ownership does not match provision request"));
+    }
+
+    const auto& key = request.signing_key;
+    const auto fingerprint = provision_fingerprint(request);
+    Params issuer_args;
+    issuer_args.add_id(request.tenant);
+    issuer_args.add_i64(key.generation.value);
+    issuer_args.add(request.issuer_key_reference);
+    issuer_args.add_i64(key.issue_from.value);
+    issuer_args.add_i64(key.issue_until.value);
+    issuer_args.add_i64(key.max_window_ms);
+    issuer_args.add_content(fingerprint);
+    if (!replayed) {
+        auto created = exec_params(conn,
+            "INSERT INTO oly_cell.identity_issuers (tenant_id,generation,key_reference,issue_from_ms,"
+            "issue_until_ms,max_window_ms,key_fingerprint,issuance_enabled) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,true) ON CONFLICT (tenant_id,generation) DO NOTHING", issuer_args);
+        if (!created) return fail(created.error());
+    }
+    Params issuer_scope;
+    issuer_scope.add_id(request.tenant);
+    issuer_scope.add_i64(key.generation.value);
+    auto issuer = exec_params(conn,
+        "SELECT key_reference,issue_from_ms,issue_until_ms,max_window_ms,issuance_enabled,key_fingerprint "
+        "FROM oly_cell.identity_issuers WHERE tenant_id=$1 AND generation=$2 FOR UPDATE", issuer_scope);
+    if (!issuer) return fail(issuer.error());
+    if (PQntuples(*issuer) != 1) return fail(err("cell.issuer_missing"));
+    if (PQgetisnull(issuer->get(), 0, 5)) {
+        return fail(err("cell.issuer_unverified", "existing issuer has no verified fingerprint"));
+    }
+    auto from = i64_at(issuer->get(), 0, 1);
+    auto until = i64_at(issuer->get(), 0, 2);
+    auto window = i64_at(issuer->get(), 0, 3);
+    auto enabled = bool_at(issuer->get(), 0, 4);
+    auto saved_fingerprint = content_at(issuer->get(), 0, 5);
+    if (!from) return fail(from.error());
+    if (!until) return fail(until.error());
+    if (!window) return fail(window.error());
+    if (!enabled) return fail(enabled.error());
+    if (!saved_fingerprint) return fail(saved_fingerprint.error());
+    if (text_at(issuer->get(), 0, 0) != request.issuer_key_reference ||
+        *from != key.issue_from.value || *until != key.issue_until.value ||
+        *window != key.max_window_ms || !*enabled || *saved_fingerprint != fingerprint) {
+        return fail(err("cell.issuer_conflict", "existing issuer does not exactly match provision request"));
+    }
+
+    auto quotas = request.quotas;
+    std::sort(quotas.begin(), quotas.end(), provision_quota_less);
+    for (const auto& quota : quotas) {
+        Params args;
+        args.add_id(request.tenant);
+        args.add_i32(static_cast<std::int32_t>(request.partition.value));
+        args.add_id(quota.principal);
+        args.add(quota.unit);
+        args.add_i64(quota.limit_amount);
+        if (!replayed) {
+            auto created = exec_params(conn,
+                "INSERT INTO oly_cell.quota_accounts (tenant_id,partition_id,principal_id,unit,limit_amount) "
+                "VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id,partition_id,principal_id,unit) DO NOTHING", args);
+            if (!created) return fail(created.error());
+        }
+        Params account;
+        account.add_id(request.tenant);
+        account.add_i32(static_cast<std::int32_t>(request.partition.value));
+        account.add_id(quota.principal);
+        account.add(quota.unit);
+        auto existing = exec_params(conn,
+            "SELECT limit_amount FROM oly_cell.quota_accounts "
+            "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 AND unit=$4 FOR UPDATE", account);
+        if (!existing) return fail(existing.error());
+        if (PQntuples(*existing) != 1) return fail(err("cell.quota_conflict", "provisioned quota missing"));
+        auto limit = i64_at(existing->get(), 0, 0);
+        if (!limit) return fail(limit.error());
+        if (*limit != quota.limit_amount) return fail(err("cell.quota_conflict", "initial quota limit differs"));
+    }
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation == PgCommitObservation::unknown) {
+        return AuthorityProvisionUnknown{request.tenant, request.partition, request.command,
+                                         *digest, std::move(committed.error)};
+    }
+    if (committed.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(committed.error)};
+    }
+    return AuthorityProvisioned{*digest, replayed};
 }
 
 Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId cell,

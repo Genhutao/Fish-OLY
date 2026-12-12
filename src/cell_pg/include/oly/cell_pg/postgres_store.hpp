@@ -53,6 +53,40 @@ struct StreamGenesis {
 
 using GenesisOutcome = std::variant<StreamGenesis, NotCommitted, UnknownCommit>;
 
+// Trusted control-plane input; command is fixed across retries, including unknown COMMIT.
+// No caller digest is accepted. Secrets are hashed locally and never sent to PostgreSQL.
+struct AuthorityQuota {
+    PrincipalId principal;
+    std::string unit;
+    std::int64_t limit_amount{};
+};
+struct AuthorityProvisionRequest {
+    TenantId tenant;
+    PartitionId partition;
+    CommandId command;
+    CellId cell;
+    OwnerEpoch epoch;
+    IdentitySigningKey signing_key;
+    std::string issuer_key_reference;
+    std::vector<AuthorityQuota> quotas; // At most 64 unique (principal, unit) accounts.
+};
+struct AuthorityProvisioned {
+    RequestDigest digest;
+    bool replayed{};
+};
+struct AuthorityProvisionUnknown {
+    TenantId tenant;
+    PartitionId partition;
+    CommandId command;
+    RequestDigest digest;
+    Error observation_error;
+};
+using AuthorityProvisionOutcome =
+    std::variant<AuthorityProvisioned, NotCommitted, AuthorityProvisionUnknown>;
+
+// Pure canonical digest/validation helper. The store always recomputes this itself.
+Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest& request);
+
 struct PostgresStoreOptions {
     // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
     std::string connection_string;
@@ -146,6 +180,12 @@ public:
     Result<void> ensure_authority(PartitionId partition, CellId cell, OwnerEpoch epoch,
                                   TenantId tenant, const IdentitySigningKey& signing_key,
                                   std::string_view issuer_key_reference);
+
+    // Atomic partition + exact issuer + initial quota provisioning (migration 0005).
+    // A matching durable command is replayed without recreating resources or resetting
+    // quota usage. Unknown COMMIT must be reconciled with this SAME complete request.
+    // This seam assumes trusted control-plane composition; it does not isolate DB roles.
+    AuthorityProvisionOutcome provision_authority(const AuthorityProvisionRequest& request);
 
     // Genesis/create-stream. Exactly one of {new stream, idempotent replay} can succeed;
     // an existing stream under another identity/digest is not overwritten.
