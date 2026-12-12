@@ -1,0 +1,291 @@
+#include <oly/app/provision_config.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+namespace provision = oly::app::provision;
+namespace json = boost::json;
+
+json::object fixture() {
+    return json::parse(R"({
+        "schema":1,
+        "tenant":"00000000000000000000000001",
+        "partition":17,
+        "command":"00000000000000000000000002",
+        "cell":"00000000000000000000000003",
+        "epoch":1,
+        "issuer":{"generation":1,"issue_from_ms":1000,"issue_until_ms":100000,
+                  "max_window_ms":5000,"key_reference":"test/key","key_file":"issuer.hex"},
+        "quotas":[{"principal":"00000000000000000000000004","unit":"tokens","limit_amount":100}]
+    })").as_object();
+}
+provision::Config parse(const json::object& obj) { return provision::parse_config(json::serialize(obj)); }
+std::string encoded_fixture() { return json::serialize(fixture()); }
+
+// Tests never open a DB or consult any DSN environment variable.
+struct Files {
+    std::filesystem::path directory;
+    Files() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        for (unsigned i = 0; i < 100; ++i) {
+            const auto candidate = std::filesystem::temp_directory_path() /
+                ("oly-provision-config-" + std::to_string(stamp) + "-" + std::to_string(i));
+            if (std::filesystem::create_directory(candidate)) { directory = candidate; return; }
+        }
+        throw std::runtime_error("Unable to allocate provisioning test directory.");
+    }
+    ~Files() { std::error_code ignored; std::filesystem::remove_all(directory, ignored); }
+    void write(const char* name, std::string_view contents) const {
+        std::ofstream out(directory / name, std::ios::binary);
+        out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        if (!out) throw std::runtime_error("Unable to write provisioning test fixture.");
+    }
+};
+} // namespace
+
+TEST_CASE("provision schema maps explicit scope and issuer without generating material", "[unit][app][provision]") {
+    const auto config = parse(fixture());
+    const auto& request = config.request;
+    REQUIRE(request.tenant.str() == "00000000000000000000000001");
+    REQUIRE(request.partition.value == 17);
+    REQUIRE(request.command.str() == "00000000000000000000000002");
+    REQUIRE(request.cell.str() == "00000000000000000000000003");
+    REQUIRE(request.epoch.value == 1);
+    REQUIRE(request.signing_key.generation.value == 1);
+    REQUIRE(request.signing_key.issue_from.value == 1000);
+    REQUIRE(request.signing_key.issue_until.value == 100000);
+    REQUIRE(request.signing_key.max_window_ms == 5000);
+    REQUIRE(request.issuer_key_reference == "test/key");
+    REQUIRE(config.key_file == std::filesystem::path("issuer.hex"));
+    REQUIRE(request.quotas.size() == 1);
+    REQUIRE(request.quotas[0].unit == "tokens");
+    REQUIRE(request.quotas[0].limit_amount == 100);
+}
+
+TEST_CASE("provision rejects missing unknown inline secret and mistyped fields", "[unit][app][provision]") {
+    for (const auto field : {"schema", "tenant", "partition", "command", "cell", "epoch", "issuer", "quotas"}) {
+        auto obj = fixture(); obj.erase(field);
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto field : {"generation", "issue_from_ms", "issue_until_ms", "max_window_ms", "key_reference", "key_file"}) {
+        auto obj = fixture(); obj["issuer"].as_object().erase(field);
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto field : {"principal", "unit", "limit_amount"}) {
+        auto obj = fixture(); obj["quotas"].as_array()[0].as_object().erase(field);
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto parent : {"root", "issuer", "quota"}) {
+        auto obj = fixture();
+        auto& target = std::string_view(parent) == "root" ? obj :
+            std::string_view(parent) == "issuer" ? obj["issuer"].as_object() : obj["quotas"].as_array()[0].as_object();
+        target["secret"] = std::string(64, 'a');
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto field : {"schema", "partition", "epoch"}) {
+        for (const auto& bad : std::vector<json::value>{true, "1", 1.0, nullptr, -1, 18446744073709551615ULL}) {
+            auto obj = fixture(); obj[field] = bad;
+            REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+        }
+    }
+    for (const auto field : {"tenant", "command", "cell"}) {
+        for (const auto bad : {"", "invalid", "00000000000000000000000000"}) {
+            auto obj = fixture(); obj[field] = bad;
+            REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+        }
+    }
+    auto obj = fixture(); obj["schema"] = 2;
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    obj = fixture(); obj["partition"] = 65536;
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    obj["partition"] = 65535;
+    REQUIRE_NOTHROW(parse(obj));
+    obj["partition"] = 0;
+    REQUIRE_NOTHROW(parse(obj));
+    obj["epoch"] = 0;
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+}
+
+TEST_CASE("provision strict JSON rejects duplicates including escaped keys at every object level", "[unit][app][provision]") {
+    const auto base = encoded_fixture();
+    REQUIRE_THROWS_AS(provision::parse_config("{\"schema\":1," + base.substr(1)), provision::ConfigError);
+    REQUIRE_THROWS_AS(provision::parse_config("{\"\\u0073chema\":1," + base.substr(1)), provision::ConfigError);
+    for (const auto token : {"\"generation\":1", "\"unit\":\"tokens\""}) {
+        auto duplicate = base;
+        const auto pos = duplicate.find(token);
+        REQUIRE(pos != std::string::npos);
+        duplicate.insert(pos, std::string(token) + ",");
+        REQUIRE_THROWS_AS(provision::parse_config(duplicate), provision::ConfigError);
+    }
+    for (const auto bad : {"", "[]", "null", "{}", "{\"schema\":1,}", "/*comment*/{}", "{\"schema\":NaN}",
+                           "{\"schema\":01}", "[[[[[[[]]]]]]]", "{\"x\":\"unterminated}"})
+        REQUIRE_THROWS_AS(provision::parse_config(bad), provision::ConfigError);
+    REQUIRE_THROWS_AS(provision::parse_config(base + "{}"), provision::ConfigError);
+    auto invalid_utf8 = base;
+    invalid_utf8.insert(invalid_utf8.find("tokens"), 1, static_cast<char>(0xff));
+    REQUIRE_THROWS_AS(provision::parse_config(invalid_utf8), provision::ConfigError);
+    std::string exact = base + std::string(provision::max_config_bytes - base.size(), ' ');
+    REQUIRE_NOTHROW(provision::parse_config(exact));
+    exact += ' ';
+    REQUIRE_THROWS_AS(provision::parse_config(exact), provision::ConfigError);
+}
+
+TEST_CASE("provision validates issuer integer ranges windows and bounded text", "[unit][app][provision]") {
+    for (const auto field : {"generation", "issue_from_ms", "issue_until_ms", "max_window_ms"}) {
+        for (const auto& bad : std::vector<json::value>{true, "1", 1.5, -1, 18446744073709551615ULL}) {
+            auto obj = fixture(); obj["issuer"].as_object()[field] = bad;
+            REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+        }
+    }
+    for (const auto field : {"generation", "issue_until_ms", "max_window_ms"}) {
+        auto obj = fixture(); obj["issuer"].as_object()[field] = 0;
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    auto obj = fixture(); obj["issuer"].as_object()["issue_until_ms"] = 1000;
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    obj = fixture(); obj["issuer"].as_object()["issue_from_ms"] = 0;
+    obj["issuer"].as_object()["issue_until_ms"] = std::numeric_limits<std::int64_t>::max();
+    REQUIRE_NOTHROW(parse(obj));
+    for (const auto field : {"key_reference", "key_file"}) {
+        const std::size_t bound = std::string_view(field) == "key_reference" ? 256 : 4096;
+        obj = fixture(); obj["issuer"].as_object()[field] = std::string(bound, 'x');
+        REQUIRE_NOTHROW(parse(obj));
+        obj["issuer"].as_object()[field] = std::string(bound + 1, 'x');
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+        obj["issuer"].as_object()[field] = std::string("x\0y", 3);
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+        obj["issuer"].as_object()[field] = "";
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+}
+
+TEST_CASE("provision quotas enforce count unique accounts opaque units and integer limits", "[unit][app][provision]") {
+    auto obj = fixture();
+    auto& quotas = obj["quotas"].as_array();
+    const auto first = quotas.front();
+    quotas.clear();
+    REQUIRE_NOTHROW(parse(obj));
+    for (int i = 0; i < 64; ++i) {
+        auto quota = first; quota.as_object()["unit"] = "unit" + std::to_string(i);
+        quotas.push_back(quota);
+    }
+    REQUIRE_NOTHROW(parse(obj));
+    quotas.push_back(first);
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    obj = fixture(); obj["quotas"].as_array().push_back(first);
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    for (const auto& bad : std::vector<json::value>{-1, 1.25, true, "100", 18446744073709551615ULL}) {
+        obj = fixture(); obj["quotas"].as_array()[0].as_object()["limit_amount"] = bad;
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto limit : {std::int64_t{0}, std::numeric_limits<std::int64_t>::max()}) {
+        obj = fixture(); obj["quotas"].as_array()[0].as_object()["limit_amount"] = limit;
+        REQUIRE_NOTHROW(parse(obj));
+    }
+    for (const auto& good : {std::string("custom/unit"), std::string(64, 'u'), std::string("\xc3\xa9")}) {
+        obj = fixture(); obj["quotas"].as_array()[0].as_object()["unit"] = good;
+        REQUIRE_NOTHROW(parse(obj));
+    }
+    for (const auto& bad : {std::string{}, std::string(65, 'u'), std::string("a\0b", 3)}) {
+        obj = fixture(); obj["quotas"].as_array()[0].as_object()["unit"] = bad;
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    obj = fixture(); obj["quotas"].as_array()[0].as_object()["principal"] = "00000000000000000000000000";
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+}
+
+TEST_CASE("provision secret accepts exactly hex with optional single line ending", "[unit][app][provision]") {
+    const std::string hex = "0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789";
+    REQUIRE(hex.size() == 64);
+    const auto secret = provision::parse_secret(hex);
+    REQUIRE(secret[0] == std::byte{0x01});
+    REQUIRE(provision::parse_secret(hex + "\n") == secret);
+    REQUIRE(provision::parse_secret(hex + "\r\n") == secret);
+    for (const auto& bad : {std::string{}, hex.substr(1), hex + "0", hex + "\r", hex + "\n\n", hex + " ",
+                            " " + hex, std::string(64, 'g'), std::string(100000, 'a')})
+        REQUIRE_THROWS_AS(provision::parse_secret(bad), provision::ConfigError);
+}
+
+TEST_CASE("provision file loads bound reads and resolve key relative to configuration", "[unit][app][provision]") {
+    Files files;
+    const auto config = files.directory / "config.json";
+    files.write("config.json", encoded_fixture());
+    files.write("issuer.hex", std::string(64, 'a') + "\r\n");
+    const auto request = provision::load_config(config);
+    REQUIRE(request.signing_key.secret[0] == std::byte{0xaa});
+    files.write("issuer.hex", std::string(67, 'a'));
+    REQUIRE_THROWS_AS(provision::load_config(config), provision::ConfigError);
+    files.write("issuer.hex", std::string(64, 'a'));
+    const auto base = encoded_fixture();
+    files.write("config.json", base + std::string(provision::max_config_bytes - base.size(), ' '));
+    REQUIRE_NOTHROW(provision::load_config(config));
+    files.write("config.json", std::string(provision::max_config_bytes + 1, ' '));
+    REQUIRE_THROWS_AS(provision::load_config(config), provision::ConfigError);
+    files.write("config.json", encoded_fixture());
+    std::filesystem::remove(files.directory / "issuer.hex");
+    REQUIRE_THROWS_AS(provision::load_config(config), provision::ConfigError);
+    REQUIRE_THROWS_AS(provision::load_config(files.directory / "absent.json"), provision::ConfigError);
+    REQUIRE_THROWS_AS(provision::load_config(files.directory), provision::ConfigError);
+}
+
+TEST_CASE("provision same key and command still digest every change of intent", "[unit][app][provision]") {
+    auto original = parse(fixture()).request;
+    original.signing_key.secret = provision::parse_secret(std::string(64, 'a'));
+    const auto digest = oly::cell::digest_authority_provision(original);
+    REQUIRE(digest);
+    std::vector<oly::cell::AuthorityProvisionRequest> changed;
+    auto request = original; request.quotas[0].limit_amount++; changed.push_back(request);
+    request = original; request.quotas[0].unit = "other"; changed.push_back(request);
+    request = original; request.epoch = oly::cell::OwnerEpoch{2}; changed.push_back(request);
+    request = original; request.signing_key.issue_until.value--; changed.push_back(request);
+    request = original; request.issuer_key_reference += "-other"; changed.push_back(request);
+    request = original; request.partition = oly::cell::PartitionId{18}; changed.push_back(request);
+    for (const auto& variant : changed) {
+        REQUIRE(variant.command == original.command);
+        REQUIRE(variant.signing_key.secret == original.signing_key.secret);
+        const auto different = oly::cell::digest_authority_provision(variant);
+        REQUIRE(different);
+        REQUIRE(*different != *digest);
+    }
+    request = original;
+    request.quotas.push_back({original.quotas[0].principal, "second-unit", 10});
+    const auto ordered = oly::cell::digest_authority_provision(request);
+    REQUIRE(ordered);
+    std::swap(request.quotas[0], request.quotas[1]);
+    const auto reordered = oly::cell::digest_authority_provision(request);
+    REQUIRE(reordered);
+    REQUIRE(*ordered == *reordered);
+}
+
+TEST_CASE("provision CLI is explicit and unknown output contains only safe scope", "[unit][app][provision]") {
+    const std::array help{std::string_view{"--help"}};
+    REQUIRE(provision::parse_arguments(help).help);
+    const std::array args{std::string_view{"--config"}, std::string_view{"intent.json"}};
+    REQUIRE(provision::parse_arguments(args).config_file == std::filesystem::path("intent.json"));
+    for (const auto& bad : std::vector<std::vector<std::string_view>>{
+             {}, {"--config"}, {"--config", ""}, {"--config", "--help"}, {"--help", "extra"},
+             {"--dsn", "secret"}, {"--config", "intent.json", "--config", "other.json"}})
+        REQUIRE_THROWS_AS(provision::parse_arguments(bad), provision::ConfigError);
+    auto request = parse(fixture()).request;
+    request.issuer_key_reference = "private-reference";
+    request.signing_key.secret = provision::parse_secret(std::string(64, 'a'));
+    const auto output = provision::unknown_report(request);
+    const auto obj = json::parse(output).as_object();
+    REQUIRE(obj.at("status") == "unknown");
+    REQUIRE(obj.at("code") == "cell.commit_unknown");
+    const auto& output_command = obj.at("scope").as_object().at("command").as_string();
+    REQUIRE(std::string_view(output_command.data(), output_command.size()) == std::string_view(request.command.str()));
+    REQUIRE(obj.at("scope").as_object().size() == 5);
+    for (const auto forbidden : {"private-reference", "issuer.hex", "digest", "hash", "dsn", "secret", "aaaaaaaa"})
+        REQUIRE(output.find(forbidden) == std::string::npos);
+    REQUIRE(provision::safe_rejection_code("postgres://password@host") == "provision.not_committed");
+    REQUIRE(provision::safe_rejection_code("cell.identity_conflict") == "cell.identity_conflict");
+    const provision::ConfigError error("provision.invalid_config");
+    REQUIRE(std::string(error.what()).find("secret") == std::string::npos);
+}

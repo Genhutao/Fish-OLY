@@ -211,6 +211,12 @@ if(TARGET Oly::cell_svc)
     target_link_libraries(oly_tests PRIVATE Oly::cell_svc)
 endif()
 
+if(TARGET oly-provision)
+    find_package(Boost CONFIG REQUIRED COMPONENTS json)
+    target_sources(oly_tests PRIVATE unit/test_provision_config.cpp)
+    target_link_libraries(oly_tests PRIVATE Boost::json)
+endif()
+
 if(TARGET Oly::task_storage_worker)
     target_sources(oly_tests PRIVATE unit/test_task_storage_worker.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::task_storage_worker)
