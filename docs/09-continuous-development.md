@@ -7,7 +7,8 @@
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；定向 40 个用例、35178 条断言通过 | Admission/Quota 服务层组合、运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；定向 40 个用例、35178 条断言通过 | admission quota、运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线 |
+| N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62` 已提交 0002/0003、派发边界与 runner；`8cc9398` 已提交 scoped recovery slot 预留；`f98744d` 已提交持久恢复、0004 索引与当前 epoch 扫描旧 owner claim；最终定向 26 个用例、2632 条断言通过 | 生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账、费用结算与冷热公平；N2 整体未完成 |
@@ -31,11 +32,20 @@ intent/sent/unknown、同 attempt 身份校验、未发送安全重试与 reserv
 
 记忆注册表以完整 tenant/owner/persona/session scope 和独立稳定 MemoryId 定址；审阅组件校验 candidate revision 与 overlay revision，保留原命令身份及幂等重放结果。两组件已提交并通过异常原子性回归，提供 codec、未封口事件和回放折叠，不提供提交证明。调用方仍须鉴权、使用原始认证身份并先持久提交事实，再按流序折叠；legacy 导出也不会自动写入旧 Store。组件通过不代表整个版本化结构/增量重建或业务迁移已完成。
 
-Admission/Quota 服务层接线仍需可信定价版本、完整命令 ticket、原子预留/结算与重试幂等。account 粒度为 tenant/partition/principal/unit；本地账户事务不构成跨分区总额度保证。跨分区托管/划拨须另行实现与验收，不能从现有配额端口或数据库校验推导已接通。
+### 固定费用切片（已验收）
+
+`FixedPricingPolicy` 按 command ULID 的时间选择 `[from_ms, until_ms)` 窗口；schedule 须连续覆盖 issuer 签发窗。可信 operation 选择 `append_message` 或 `change_member` 费率，payer 分别为 sender 或 actor；genesis 不收费。费用意图进入请求摘要，以完整 `CommandKey` 加费用意图的 SHA-256 前 16 字节生成 ticket；append/member 在同一业务 batch 中 reserve+settle，与业务变更原子提交。`admit` 可以先 accepted，随后 commit 返回 `quota_exhausted`，这是提交点额度检查，不是 admission quota。历史价格、启用开关或版本变更造成费用意图变化时，同键返回 `identity_conflict`，不重复扣费；不承诺任意改价后仍能重放原结果。
+
+PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒绝跨流结算；允许同 stream 跨命令结算及不同 payer，锁定 reservation 实际 payer 的账户，不能借用当前命令 actor 的账户。account 粒度仍为 tenant/partition/principal/unit，不构成跨分区总额度保证。
+
+实际 app 通过 `OLY_CELL_PRICING_FILE` 加载定价 JSON；不配置时保留旧行为。文件最大 64 KiB，`schema` 为 1，`schedule` 最多 128 个 window，JSON 最大深度 8，未知字段拒绝。每个 window 必须包含 `from_ms`、`until_ms`、`append_message`、`change_member`；每条 rule 包含 ASCII `version`（最长 128）、ASCII `unit`（最长 64）和正数 `cost`。 JSON示例见 README。
+
+`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。
 
 ## 最新验证
 
-- **最终 Release 全量**：`OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 均显式指向独立回环测试库，CTest **17/17 通过，92.28 s**，其中 `oly.pg` **28.90 s**；该轮实际 **701 个用例、374693 条断言，无 SKIP**。包含持久恢复最终修复与记忆异常原子性修复；扫描并发窗口已修复并完成最终复验。
+- **新费用切片验证**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。
+- **最新 Release 全量**：最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。专用回环库中实际启用了普通 PG、deadline/断连与连接池故障测试；包含恢复、记忆异常原子性和固定费用切片。
 - **定向证据**：N1 API 40 个用例/35178 条断言；deadline 5/279；`[pool]` 14/4051（含既有 writer pool 用例）；memory identity 10/484；versioned review 11/638，两记忆组件独立复验 21/1122；最终 `[task_runner]` 26/2632（真实 PG 已启用）。各定向集合有自己的范围，不能相加后作为新增或全量用例总数。
 - **测试布局**：当前为 16 个普通分片加 `oly.pg`，使用独立工作目录，默认串行；门禁和 schema 通过 `OLY_SOURCE_ROOT`/`OLY_PG_SCHEMA_FILE` 定位。用例、断言及实际运行/SKIP 状态以当轮输出为准，不硬编码不可靠的源码声明总数。
 - **故障测试启用**：deadline/断连与 pool 故障用例分别要求显式 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、`dbname=oly_continuous_test` 的专用回环数据库；不设则显式 SKIP，不能拿普通 `OLY_PG_DSN` 的成功代替故障验收。故障注入不得指向业务库。
@@ -43,7 +53,7 @@ Admission/Quota 服务层接线仍需可信定价版本、完整命令 ticket、
 
 ## 接续工作与约束
 
-1. **N1 收口**：Admission/Quota 接入可信定价版本、完整命令 ticket、原子预留/结算与重试幂等，明确 tenant/partition/principal/unit 账户范围；推进受控运维发放、生产装配和同语义容量证据，不宣称跨分区总额度。
+1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。推进受控运维发放、生产装配和同语义容量证据，不宣称跨分区总额度。
 2. **N2 其余出口**：生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账和费用一次结算；冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。持久恢复扫描与 epoch recovery 已提交验收，N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。
 4. **N4/N5**：在外部 HA 环境具备后单独验收故障切换、持久证据和备份恢复，再按域转换与退出旧路径。当前 `local_flush` 不扩张为生产 HA 承诺。
@@ -72,3 +82,4 @@ Admission/Quota 服务层接线仍需可信定价版本、完整命令 ticket、
 | 恢复首版与并发审查 | 首版全量曾 17/17、93.00 s（PG 28.81 s），698 个用例/374444 条断言、无 SKIP；随后发现扫描前并发恢复窗口，已修复并由最终复验覆盖，不再列作当前问题 |
 | `f98744d` | 持久恢复、0004 索引、完整 scope/attempt/generation/ACTIVE epoch 与 DB clock 校验、runner 共享恢复预算已提交；scope/真实 PG 覆盖扫描前/后并发恢复。最终 task_runner 26/2632，全量 17/17、92.28 s（PG 28.90 s），701 个用例/374693 条断言、无 SKIP，三项 DSN 均显式 |
 | UTF-8 构建修复 | GBK showIncludes 曾导致 Ninja 重复全量编译；统一 UTF-8 并重新生成规则后，完整依赖记录与 full `ninja -n` no work 已确认，不再仅是 core 实验 |
+| `f43d596` / `2a88f71` / `4571e0c` | 费用结算归属、固定费用服务和有界启动文件已提交；最终 17/17、96.45 s（PG 32.16 s），711 个用例/375934 条断言、无 SKIP；11 项定价启动检查及联合复验 11/1051 通过。此前全量暴露 bootstrap 夹具随机撞已有全局分区，现显式选未分配分区，生产拒绝外来 owner 的保护保留 |

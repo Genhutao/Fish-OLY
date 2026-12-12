@@ -205,6 +205,16 @@ worker 失主后的重新声明必须提升 generation，并拒绝旧代次后�
 
 多维硬额度用事务预留；跨 Cell 消费明确划拨额度，合计不超父限额。旧消费者未隔离、在途未核对前不重复发放占用。降档、订阅撤销和账期切换具有明确生效边界；重启不重置消耗。身份与账本备份不能由一份落后聊天日志替代。
 
+### 6.4 当前固定费用切片（已验收）
+
+`FixedPricingPolicy` 按 command ULID 的时间选择 `[from_ms, until_ms)` 窗口；schedule 须连续覆盖 issuer 签发窗。可信 operation 选择 `append_message` 或 `change_member` 费率，payer 分别为 sender 或 actor；genesis 不收费。费用意图进入请求摘要，以完整 `CommandKey` 加费用意图的 SHA-256 前 16 字节生成 ticket；append/member 在同一业务 batch 中 reserve+settle，与业务变更原子提交。`admit` 可以先 accepted，随后 commit 返回 `quota_exhausted`，这是提交点额度检查，不是 admission quota。历史价格、启用开关或版本变更造成费用意图变化时，同键返回 `identity_conflict`，不重复扣费；不承诺任意改价后仍能重放原结果。
+
+PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒绝跨流结算；允许同 stream 跨命令结算及不同 payer，锁定 reservation 实际 payer 的账户，不能借用当前命令 actor 的账户。account 粒度仍为 tenant/partition/principal/unit，不构成跨分区总额度保证。
+
+实际 app 通过 `OLY_CELL_PRICING_FILE` 加载定价 JSON；不配置时保留旧行为。文件最大 64 KiB，`schema` 为 1，`schedule` 最多 128 个 window，JSON 最大深度 8，未知字段拒绝。每个 window 必须包含 `from_ms`、`until_ms`、`append_message`、`change_member`；每条 rule 包含 ASCII `version`（最长 128）、ASCII `unit`（最长 64）和正数 `cost`。示例见 README。
+
+`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；新增 11 项实际启动检查、parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。 外部任务的 usage、unknown 对账及费用一次结算仍属 N2 未完成项；本切片不改变 N2/N3 整体未完成状态。
+
 ## 7. 扩缩、迁移与故障处理
 
 同一 Cell 内换 worker/lane 不搬权威数据，旧 runtime 可丢弃；迟到写由流版本和 owner epoch 拒绝。RPC 复用连接、相关 ID 和有界超时，传输层不自动重放业务命令。
@@ -278,10 +288,10 @@ liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢�
 | HA | 复用成熟存储/HA；停止扩张现有自研 quorum | 确认级别、证据方式、fencing 与接管演练未完成；当前适配器仅声明 `local_flush`，N4 未完成 |
 | 回执与任务 | 持久有效期身份、窗口索引和可恢复外部任务 | `9bc3b62` 已提交 0002/0003、intent/sent/unknown 与 runner，`8cc9398` 补齐 scoped recovery slot；`f98744d` 已提交恢复扫描、epoch recovery 和 0004 索引，当前 epoch 可发现旧 owner claim。recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 本地过期 active 轮询与持久扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 扫描前/后并发恢复；结果持久化/业务再验证、unknown 对账、费用结算与旧回执生命周期迁移仍待做 |
 | N1 对外装配 | REST 创建流、消息、成员 ACL 变更、历史/权威/回执查询；WS `subscribe_cell` 按 `since` 补发→`sync`→实时 | fake 与真实 PostgreSQL HTTP/WS 的创建、重放、成员管理、撤权、分页、完整回执和重启续传已验证，含 read-bit、确认重放通知与大消息订阅回归；定向 40 个用例、35178 条断言通过；运维发放、生产部署和跨 Cell 路由仍待验证 |
-| Admission/Quota 接线 | 可信定价版本、完整命令 ticket、原子预留/结算与重试幂等 | 服务层组合仍待做；account 粒度为 tenant/partition/principal/unit，不能据此宣称跨分区总额度；跨分区托管/划拨须另行实现与验收 |
+| 固定费用 / Quota 提交点 | 可信 operation 定价、费用摘要、完整命令 ticket，append/member 同 batch reserve+settle | `f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；genesis 不收费，未配置保留旧行为。commit 可在 admit accepted 后 quota_exhausted，不构成 admission quota；历史改价/开关/版本造成费用意图变化时同键 identity_conflict。account 为 tenant/partition/principal/unit；跨分区托管/划拨与外部任务费用闭环仍待做 |
 | 记忆与审阅 | 稳定身份、版本化人工覆盖与增量派生 | `52b441a` 已提交 scoped MemoryId 注册/legacy 映射，`89f8db4` 修复注册异常原子性（10 个用例/484 条断言）；`c0536b0` 已提交版本化审阅（11/638），两组件 21/1122。两者未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
 | 兼容 | 受测接口版本和离线转换；不长期双写 | 数据歧义处理、迁移工具和旧路径退出仍待做，N5 未完成 |
 
-最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、92.28 s（PG 28.90 s），该轮实际 701 个用例、374693 条断言，无 SKIP；具体启用条件与历史证据见 09。该轮通过不扩大生产装配、容量或 HA 保证。
+最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。具体启用条件与历史证据见 09；通过不扩大生产装配、容量或 HA 保证。
 
 契约调整需写明被替代编号、业务原因、故障/资源影响、schema/API 迁移和验收变化。性能实现可替换，持久承诺不能静默降低。待验证项在冻结前保持显式，不能用文档中的设计名称宣称实现已完成。

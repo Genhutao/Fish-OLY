@@ -79,6 +79,32 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 | `OLY_CELL_POOL_SIZE` | 1 | 1..64 | 固定事务连接槽上限 |
 | `OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS` | 5000 | 1..600000 | 等待连接槽的独立预算（ms） |
 
+### 固定费用配置（已验收）
+
+`FixedPricingPolicy` 按 command ULID 的时间选择 `[from_ms, until_ms)` 窗口；schedule 须连续覆盖 issuer 签发窗。可信 operation 选择 `append_message` 或 `change_member` 费率，payer 分别为 sender 或 actor；genesis 不收费。费用意图进入请求摘要，以完整 `CommandKey` 加费用意图的 SHA-256 前 16 字节生成 ticket；append/member 在同一业务 batch 中 reserve+settle，与业务变更原子提交。`admit` 可以先 accepted，随后 commit 返回 `quota_exhausted`，这是提交点额度检查，不是 admission quota。历史价格、启用开关或版本变更造成费用意图变化时，同键返回 `identity_conflict`，不重复扣费；不承诺任意改价后仍能重放原结果。
+
+PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒绝跨流结算；允许同 stream 跨命令结算及不同 payer，锁定 reservation 实际 payer 的账户，不能借用当前命令 actor 的账户。account 粒度仍为 tenant/partition/principal/unit，不构成跨分区总额度保证。
+
+实际 app 通过 `OLY_CELL_PRICING_FILE` 加载定价 JSON；不配置时保留旧行为。文件最大 64 KiB，`schema` 为 1，`schedule` 最多 128 个 window，JSON 最大深度 8，未知字段拒绝。每个 window 必须包含 `from_ms`、`until_ms`、`append_message`、`change_member`；每条 rule 包含 ASCII `version`（最长 128）、ASCII `unit`（最长 64）和正数 `cost`。
+
+例如设置 `OLY_CELL_PRICING_FILE` 指向以下内容的文件；示例窗口须与部署实际 issuer 签发窗匹配并完整覆盖，不能原样用于任意签发窗。
+
+```json
+{
+  "schema": 1,
+  "schedule": [
+    {
+      "from_ms": 1797033600000,
+      "until_ms": 1797120000000,
+      "append_message": {"version": "message-v1", "unit": "credit", "cost": 1},
+      "change_member": {"version": "member-v1", "unit": "credit", "cost": 2}
+    }
+  ]
+}
+```
+
+费用切片已提交：`f43d596` 加固票据归属，`2a88f71` 接入固定费用服务，`4571e0c` 接入定价文件；新增 11 项实际启动检查及 parser 2 个测试通过，费用/解析/bootstrap 联合复验 11 个用例、1051 条断言通过。最终完整回归包含显式启用的网络与连接池故障测试，17/17 通过，无 SKIP。规则版本在整份配置内代表不可变价格，同一 version 的 unit/cost 必须一致；不同价格应使用不同版本。
+
 ## 当前状态
 
 - 现行版本已支持同进程会话迁移和跨节点交接；后者不是带写权栅栏的生产 HA。身份多片仍暂缓。开放与生态范围见 [03-decisions.md §22](docs/03-decisions.md)。
@@ -86,7 +112,7 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 - PostgreSQL CellStore 已覆盖 admit/commit/genesis/lookup/history/authority、配额、ACL、版本/epoch 校验及 TaskStore；客户端逐查询 deadline 与固定容量事务连接池已验收，COMMIT 发出后丢失回复仍返回 `UnknownCommit`，按原命令身份核对。`e5143c9` 已提交启动 pool/query 配置，Release 编译及 24 项实际启动边界检查通过。适配器只声明本机 `local_flush`；N4 的生产 HA、跨 Cell 与 N5 的离线迁移/旧路径退出均未完成。
 - 持久任务 dispatch 边界、迁移 0002/0003、有界 runner 与 scoped recovery slot 预留已提交。`f98744d` 已提交持久恢复扫描与 0004 索引：当前 epoch 可发现旧 owner claim，recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 交替优先处理本地过期 active 与持久扫描，共享 `max_recoveries_per_pump` 预算，每 pump 至多 1 次 scan 加预算次数的 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 的扫描前/后并发恢复覆盖。生产 worker 装配、业务模型任务、结果持久化/业务再验证、unknown 对账、费用与冷热公平仍未完成。
 - 记忆身份注册的异常原子性修复已提交 `89f8db4`，当前 10 个用例/484 条断言；版本化 Edit/Delete/PinImportance/Restore 审阅已提交 `c0536b0`，11 个用例/638 条断言；两组件合计 21/1122。均未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交，N3 未完成。
-- Admission/Quota 服务层仍需接入可信定价版本、完整命令 ticket、原子预留/结算与重试幂等；account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。
+- 新费用切片已接入可信固定定价、完整命令 ticket 与 append/member 同 batch reserve+settle；genesis 不收费，未配置定价保留旧行为。上述实现已提交并通过最终全量验收；不构成 admission quota、外部任务费用闭环或跨分区总额度保证。
 - 已修复：完整身份比较、统一写入背压与 fail-stop、配置原子发布、可回滚启动、Windows 端口占用检测、writer 通知收尾及中文路径构建依赖编码。回执 claim 终生上限、全史恢复与拓扑耦合等旧路径限制仍见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
-- 最终 Release 全量显式设置 `OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 指向独立回环测试库：CTest **17/17 通过，92.28 s**，其中 `oly.pg` **28.90 s**；该轮 **701 个用例、374693 条断言，无 SKIP**。数量仅对应本轮输出；完整构建后的 `ninja -n` 为 no work。
+- 最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。使用独立回环测试库，网络与连接池故障用例均实际启用。此前完整构建后的 `ninja -n` 为 no work。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。

@@ -29,11 +29,12 @@
 - **N3 记忆组件切片**：`52b441a` 已提交 scoped 稳定 MemoryId 注册与 legacy 映射；`89f8db4` 修复部分插入的异常原子性，当前定向 10 个用例/484 条断言通过；`c0536b0` 已提交版本化 Edit/Delete/PinImportance/Restore 审阅组件，定向 11 个用例/638 条断言通过；两组件合计 21 个用例/1122 条断言。组件未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交；N3 未完成。
 - **启动配置**：`e5143c9` 已提交 `server_main` 的 query/pool 环境配置，Release 编译与 24 项实际启动边界校验通过；具体变量与范围见 README。
 - **存量正确性与构建**：写入统一背压/fail-stop、配置单一 revision、监听失败回滚、Windows 端口占用检测和 writer 通知收尾已修复。中文路径的 MSVC 依赖编码已统一，完整构建后 `ninja -n` 为 no work。历史 golden/e2e 收尾故障的定位与复验保留在 09，不再列作当前未解决阻塞。
-- **最终全量**：显式设置 `OLY_PG_DSN`、`OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN` 指向独立回环测试库，Release CTest **17/17 通过，92.28 s**，其中 `oly.pg` **28.90 s**；该轮实际 **701 个用例、374693 条断言，无 SKIP**。当前为 16 个普通分片加 `oly.pg`，默认串行；数量仅代表当轮输出，不固定源码声明总数。故障测试只能显式指向专用测试库启用。
+- **固定费用切片**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配。按 command ULID 时间选择连续且覆盖 issuer 窗口的可信价格，费用意图绑定摘要，完整命令生成稳定 ticket；append/member 与事实同 batch 预留并结算。同键重放只收费一次，费用意图变化返回 identity_conflict；genesis 不收费。settlement 拒绝跨 stream/partition 票据，允许同 stream 的后续命令按真实 payer 结算。账户范围为 tenant/partition/principal/unit；启动文件格式与限制见 README，提交点额度与 admission quota 分开。
+- **最新全量**：最终 Release 全量三项 DSN 均显式设置，CTest 17/17 通过、96.45 s（PG 32.16 s），实际 711 个用例、375934 条断言，无 SKIP。当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
 
 尚未完成：
 
-- **N1 阶段出口**：真实 Admission/Quota 服务层组合仍需可信定价版本、完整命令 ticket、原子预留/结算与重试幂等；account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。租户/owner cell/签发者运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
+- **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。租户/owner cell/签发者运维发放、生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
 - **N2**：生产 worker 装配、业务模型任务、结果持久化与业务再验证、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。已验收的恢复扫描与 epoch recovery 不再列作待实施项。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
 - **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、备份恢复与离线转换/旧路径删除均未完成。当前 PG 证据仅为 `local_flush`。
