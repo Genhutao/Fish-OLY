@@ -89,16 +89,18 @@ TaskPumpStats TaskRunner::pump(cell::UnixMillis now) {
     process_cancellation_deadlines(now, stats);
 
     if (active_.size() >= options_.max_in_flight ||
-        pending_recoveries_.size() >= options_.max_pending_recoveries ||
+        pending_recoveries_.size() + active_.size() >= options_.max_pending_recoveries ||
         !executor_.has_capacity()) {
         return stats;
     }
 
     const auto free_in_flight =
         static_cast<std::uint32_t>(options_.max_in_flight - active_.size());
+    const auto free_recoveries = static_cast<std::uint32_t>(
+        options_.max_pending_recoveries - pending_recoveries_.size() - active_.size());
     const std::uint32_t limit =
         std::min({options_.max_claims_per_pump, options_.max_dispatches_per_pump,
-                  free_in_flight});
+                  free_in_flight, free_recoveries});
     if (limit == 0) return stats;
 
     const auto claim_until = checked_add_ms(now.value, options_.claim_lease_ms);
@@ -417,7 +419,7 @@ void TaskRunner::handle_boundary_unknown(cell::TaskClaimRef claim,
                                          TaskPumpStats& stats) {
     ++stats.unknown;
     for (const auto& pending : pending_recoveries_) {
-        if (pending.claim.task == claim.task &&
+        if (pending.claim.stream == claim.stream && pending.claim.task == claim.task &&
             pending.claim.generation == claim.generation) {
             return; // already scheduled; the durable row is not lost
         }

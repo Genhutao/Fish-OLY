@@ -107,6 +107,12 @@ public:
     }
 
     TaskBoundaryOutcome begin_dispatch(const TaskDispatchIntent&) override {
+        if (begin_unknown) {
+            TaskBoundaryOutcome outcome;
+            outcome.observation = TaskBoundaryObservation::unknown;
+            outcome.error = err("test.commit_unknown");
+            return outcome;
+        }
         return confirmed_boundary();
     }
     TaskBoundaryOutcome confirm_dispatch_sent(const TaskDispatchIntent&) override {
@@ -124,6 +130,7 @@ public:
         return {};
     }
 
+    bool begin_unknown{};
     std::deque<TaskClaim> due;
     std::deque<WriteOutcome> install_outcomes;
     std::vector<Scope> installs;
@@ -177,6 +184,52 @@ cell_svc::TaskRunnerOptions scope_options(const StreamKey& stream) {
 }
 
 } // namespace
+
+TEST_CASE("TaskRunner recovery backlog keeps tenant scope and reserves capacity",
+          "[cell_svc][task_runner][scope]") {
+    const auto [stream_a, stream_b] = colliding_tenants();
+    ScopeStore store;
+    store.begin_unknown = true;
+    store.due = {make_claim(stream_a), make_claim(stream_b)};
+    ScopeExecutor executor;
+    auto options = scope_options(stream_a);
+    SECTION("colliding task IDs have independent recovery slots") {
+        options.max_pending_recoveries = 2;
+        auto runner = cell_svc::TaskRunner::open(options, store, executor);
+        REQUIRE(runner.has_value());
+        REQUIRE(runner->pump(UnixMillis{100}).claimed == 2);
+        REQUIRE(runner->pending_recoveries() == 2);
+        REQUIRE(runner->pump(UnixMillis{1001}).recovered == 2);
+        REQUIRE(store.recoveries == 2);
+    }
+    SECTION("active dispatches reserve future recovery capacity") {
+        options.max_pending_recoveries = 1;
+        store.begin_unknown = false;
+        auto runner = cell_svc::TaskRunner::open(options, store, executor);
+        REQUIRE(runner.has_value());
+        REQUIRE(runner->pump(UnixMillis{100}).started == 1);
+        REQUIRE(runner->pump(UnixMillis{101}).claimed == 0);
+        REQUIRE(store.due.size() == 1);
+        REQUIRE(runner->in_flight() == 1);
+    }
+    SECTION("claim batch fits remaining recovery capacity") {
+        options.max_pending_recoveries = 1;
+        auto runner = cell_svc::TaskRunner::open(options, store, executor);
+        REQUIRE(runner.has_value());
+        const auto first = runner->pump(UnixMillis{100});
+        REQUIRE(first.claimed == 1);
+        REQUIRE(first.overload == 0);
+        REQUIRE(store.due.size() == 1);
+        REQUIRE(runner->pending_recoveries() == 1);
+        REQUIRE(runner->pump(UnixMillis{101}).claimed == 0);
+        REQUIRE(store.due.size() == 1);
+        const auto recovered = runner->pump(UnixMillis{1001});
+        REQUIRE(recovered.recovered == 1);
+        REQUIRE(recovered.claimed == 1);
+        REQUIRE(recovered.overload == 0);
+    }
+    REQUIRE(executor.started.size() == (store.begin_unknown ? 0u : 1u));
+}
 
 TEST_CASE("TaskRunner matches colliding tenant completions by complete task scope",
           "[cell_svc][task_runner][scope]") {
