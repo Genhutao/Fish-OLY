@@ -128,11 +128,15 @@ public:
     // Marks a sent dispatch unknown using the DB clock. It never fabricates a future lease
     // time and never releases the charge reservation.
     TaskBoundaryOutcome mark_dispatch_unknown(const TaskDispatchIntent& intent) override;
-    // Expiry alone never proves safe redispatch: a sent/unknown dispatch-intent attempt row
-    // makes the task unknown (claimed -> dispatching -> unknown) and retains its charge.
-    // An intent-only attempt or a claim with no recorded intent returns to ready.
-    Result<void> recover_claim(TaskId task, const StreamKey& stream,
-                               Generation expected, UnixMillis now) override;
+    // Current ACTIVE(epoch) authorizes discovery of ALL expired claims in the partition,
+    // including those left by a previous owner. Keyset pages use the durable expiry index;
+    // no task input/result payload is loaded. Limit is 1..64, expiry uses the DB clock.
+    Result<TaskRecoveryPage> scan_expired_claims(
+        PartitionId partition, OwnerEpoch epoch, std::uint32_t limit,
+        const std::optional<TaskRecoveryCursor>& after = std::nullopt) override;
+    // Rechecks current owner epoch and full claim scope after locking, then DB expiry.
+    // sent/unknown attempts retain their reservation and become unknown, never ready.
+    Result<void> recover_claim(const TaskClaimRef& claim, UnixMillis now) override;
 
     // Explicit single-cell authority bootstrap/control-plane seam. It atomically ensures a
     // partition owner row and the tenant's signing-issuer window, verifying that existing

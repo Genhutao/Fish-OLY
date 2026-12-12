@@ -105,9 +105,14 @@ public:
     TaskRunner& operator=(const TaskRunner&) = delete;
 
     // One bounded scheduler step. It claims at most max_claims_per_pump rows, prepares/
-    // begins at most max_dispatches_per_pump, polls at most max_completions_per_pump and
-    // recovers at most max_recoveries_per_pump. It never waits for external completion,
-    // but TaskStore calls are blocking: call ONLY from a dedicated storage worker/lane.
+    // begins at most max_dispatches_per_pump, polls at most max_completions_per_pump.
+    // Recovery performs at most one indexed scan and max_recoveries_per_pump total
+    // recover_claim calls, shared by expired active claims, durable candidates and local
+    // waiters. Local active polling and durable discovery alternate priority; active
+    // polling rotates past failures and skips known results. A spent budget skips the scan.
+    // Thus recovery uses <= 1 + max_recoveries_per_pump store operations per pump.
+    // It never waits for external completion; TaskStore calls are blocking and require
+    // a dedicated storage worker/lane.
     TaskPumpStats pump(cell::UnixMillis now);
 
     // Same-lane cancellation of an ACTIVE dispatch, scoped by stream/task/generation.
@@ -139,7 +144,12 @@ private:
     TaskRunner(TaskRunnerOptions options, cell::TaskStore& store, TaskExecutor& executor);
 
     cell::TaskClaimRef claim_ref(const cell::TaskClaim& claim) const;
-    void process_pending_recoveries(cell::UnixMillis now, TaskPumpStats& stats);
+    void process_expired_active(cell::UnixMillis now, TaskPumpStats& stats,
+                                std::uint32_t& budget);
+    void scan_durable_recoveries(cell::UnixMillis now, TaskPumpStats& stats,
+                                 std::uint32_t& budget);
+    void process_pending_recoveries(cell::UnixMillis now, TaskPumpStats& stats,
+                                    std::uint32_t& budget);
     void retry_pending_installs(TaskPumpStats& stats);
     void process_completions(cell::UnixMillis now, TaskPumpStats& stats);
     void process_cancellation_deadlines(cell::UnixMillis now, TaskPumpStats& stats);
@@ -157,6 +167,9 @@ private:
     TaskExecutor& executor_;
     std::vector<ActiveDispatch> active_;
     std::vector<PendingRecovery> pending_recoveries_;
+    std::optional<cell::TaskRecoveryCursor> recovery_cursor_;
+    std::size_t active_recovery_index_{};
+    bool local_recovery_first_{};
 };
 
 } // namespace oly::cell_svc

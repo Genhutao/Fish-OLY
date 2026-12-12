@@ -95,6 +95,7 @@ void apply_task_runner_migration(PGconn* conn) {
 void apply_dispatch_authorization_migration(PGconn* conn) {
     apply_task_runner_migration(conn);
     apply_task_migration(conn, 3, "0003_dispatch_authorization");
+    apply_task_migration(conn, 4, "0004_task_recovery_scan");
 }
 
 struct World {
@@ -583,7 +584,7 @@ TEST_CASE("0002 migration backfills historical attempts as sent and recovery sta
                 .external_request_state == "sent");
 
     expire_claim(fixture->conn, world, world.task);
-    auto recovered = store->recover_claim(world.task, world.stream, claim.generation,
+    auto recovered = store->recover_claim(claim_ref(world, claim),
                                           UnixMillis{db_now(fixture->conn)});
     REQUIRE(recovered);
     REQUIRE(snapshot(fixture->conn, world, world.task).state == "unknown");
@@ -685,7 +686,7 @@ TEST_CASE("PostgreSQL recover_claim recovers intent-only and marks sent dispatch
     REQUIRE(store->begin_dispatch(first_intent).observation ==
             TaskBoundaryObservation::confirmed);
     expire_claim(fixture->conn, world, first.task.id);
-    auto recovered = store->recover_claim(first.task.id, first.task.stream, first.generation,
+    auto recovered = store->recover_claim(first_intent.claim,
                                           UnixMillis{db_now(fixture->conn)});
     REQUIRE(recovered);
     auto first_state = snapshot(fixture->conn, world, first.task.id);
@@ -703,13 +704,205 @@ TEST_CASE("PostgreSQL recover_claim recovers intent-only and marks sent dispatch
     REQUIRE(store->confirm_dispatch_sent(second_intent).observation ==
             TaskBoundaryObservation::confirmed);
     expire_claim(fixture->conn, world, second.task.id);
-    auto unknown = store->recover_claim(second.task.id, second.task.stream, second.generation,
+    auto unknown = store->recover_claim(second_intent.claim,
                                         UnixMillis{db_now(fixture->conn)});
     REQUIRE(unknown);
     auto second_state = snapshot(fixture->conn, world, second.task.id);
     REQUIRE(second_state.state == "unknown");
     REQUIRE(attempt_snapshot(fixture->conn, world, second.task.id, 2).external_request_state ==
             "unknown");
+}
+
+TEST_CASE("PostgreSQL recovery scan fences old owners and discovers their durable claims",
+          "[integration][cell_pg][task_runner][task_recover]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+    auto world = seed_world(*fixture);
+    auto store = open_store(fixture->dsn);
+    const auto claim = claim_one(*store, world, world.task, world.now.value);
+    const auto old_ref = claim_ref(world, claim);
+    auto live = store->scan_expired_claims(world.partition, world.epoch, 1);
+    REQUIRE(live);
+    REQUIRE(live->claims.empty()); // DB lease, independent of any caller time
+    expire_claim(fixture->conn, world, world.task);
+
+    Args owner;
+    owner.integer(world.partition.value);
+    owner.integer(world.epoch.value + 1);
+    sql(fixture->conn,
+        "UPDATE oly_cell.partitions SET owner_epoch = $2 WHERE partition_id = $1", owner);
+    auto stale_scan = store->scan_expired_claims(world.partition, world.epoch, 1);
+    REQUIRE_FALSE(stale_scan);
+    REQUIRE(stale_scan.error().code == "cell.stale_owner");
+    auto stale_recovery = store->recover_claim(old_ref, world.now);
+    REQUIRE_FALSE(stale_recovery);
+    REQUIRE(stale_recovery.error().code == "cell.stale_owner");
+    REQUIRE(snapshot(fixture->conn, world, world.task).generation == claim.generation.value);
+
+    const OwnerEpoch new_epoch{world.epoch.value + 1};
+    auto discovered = store->scan_expired_claims(world.partition, new_epoch, 1);
+    REQUIRE(discovered);
+    REQUIRE(discovered->claims.size() == 1);
+    auto current = discovered->claims.front();
+    REQUIRE(current.task == world.task);
+    REQUIRE(current.stream == world.stream);
+    REQUIRE(current.epoch == new_epoch);
+    REQUIRE(current.generation == old_ref.generation);
+    REQUIRE(current.attempt == old_ref.attempt);
+    auto wrong_attempt = current;
+    ++wrong_attempt.attempt.value;
+    auto stale_attempt = store->recover_claim(wrong_attempt, world.now);
+    REQUIRE_FALSE(stale_attempt);
+    REQUIRE(stale_attempt.error().code == "cell.stale_attempt");
+    REQUIRE(store->recover_claim(current, UnixMillis{0})); // DB expiry, no fabricated future time
+    REQUIRE(snapshot(fixture->conn, world, world.task).state == "ready");
+    REQUIRE(snapshot(fixture->conn, world, world.task).generation == claim.generation.value + 1);
+    REQUIRE(store->scan_expired_claims(world.partition, new_epoch, 0).error().code ==
+            "cell.invalid_recovery_limit");
+    REQUIRE(store->scan_expired_claims(world.partition, new_epoch, 65).error().code ==
+            "cell.invalid_recovery_limit");
+    REQUIRE(store->scan_expired_claims(world.partition, new_epoch, 1,
+                TaskRecoveryCursor{UnixMillis{-1}, world.stream.tenant, world.task})
+                .error().code == "cell.invalid_recovery_cursor");
+}
+
+TEST_CASE("PostgreSQL restarted runner discovers expired claims without redispatching sent effects",
+          "[integration][cell_pg][task_runner][task_recover]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+    auto world = seed_world(*fixture);
+    auto store = open_store(fixture->dsn);
+    const auto claim = claim_one(*store, world, world.task, world.now.value);
+    const auto intent = dispatch_intent(world, claim);
+    SECTION("unrecorded claim returns to ready") {}
+    SECTION("intent-only boundary returns to ready") {
+        REQUIRE(store->begin_dispatch(intent).observation == TaskBoundaryObservation::confirmed);
+    }
+    SECTION("sent boundary becomes unknown without another outbound request") {
+        REQUIRE(store->begin_dispatch(intent).observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(store->confirm_dispatch_sent(intent).observation == TaskBoundaryObservation::confirmed);
+    }
+    const auto before = snapshot(fixture->conn, world, world.task);
+    const auto attempt = attempt_state(fixture->conn, world, world.task, claim.task.attempt.value);
+    const bool sent = attempt && attempt_snapshot(fixture->conn, world, world.task,
+        claim.task.attempt.value).external_request_state == "sent";
+    expire_claim(fixture->conn, world, world.task);
+    store.reset(); // all process-local discovery state is gone
+    store = open_store(fixture->dsn);
+    FakeExecutor executor;
+    // Recover even when the executor has no capacity and no new claims may be taken.
+    executor.capacity = false;
+    auto options = runner_options(world);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, *store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pending_recoveries() == 0);
+    const auto stats = runner->pump(UnixMillis{0});
+    REQUIRE(stats.recovered == 1);
+    REQUIRE(stats.claimed == 0);
+    REQUIRE(stats.started == 0);
+    REQUIRE(executor.started.empty());
+    const auto after = snapshot(fixture->conn, world, world.task);
+    REQUIRE(after.state == (sent ? "unknown" : "ready"));
+    REQUIRE(after.generation == before.generation + (sent ? 0 : 1));
+    if (attempt) {
+        REQUIRE(attempt_snapshot(fixture->conn, world, world.task, claim.task.attempt.value)
+                    .external_request_state == (sent ? "unknown" : "intent"));
+    }
+    const auto again = runner->pump(UnixMillis{0});
+    REQUIRE(again.recovered == 0);
+    REQUIRE(executor.started.empty());
+}
+
+TEST_CASE("PostgreSQL expiry scan keyset reaches other streams with tied leases",
+          "[integration][cell_pg][task_runner][task_recover]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+    auto world = seed_world(*fixture);
+    StreamKey other{world.stream.tenant, {}};
+    for (std::uint32_t i = 0; i < 1048576; ++i) {
+        other.stream = fixture->next_id<StreamId>();
+        if (partition_for(other) == world.partition) break;
+    }
+    REQUIRE(other != world.stream);
+    REQUIRE(partition_for(other) == world.partition);
+    const auto other_task = fixture->next_id<TaskId>();
+    Args clone;
+    clone.id(world.stream.tenant);
+    clone.id(world.stream.stream);
+    clone.id(other.stream);
+    clone.id(other_task);
+    clone.id(world.task);
+    SeedTransaction transaction(fixture->conn);
+    sql(fixture->conn,
+        "INSERT INTO oly_cell.stream_heads "
+        "(tenant_id, stream_id, partition_id, head_seq, state_revision, policy_revision, "
+        "acl_revision, lifecycle, state_schema, current_state) "
+        "SELECT tenant_id, $3, partition_id, head_seq, state_revision, policy_revision, "
+        "acl_revision, lifecycle, state_schema, current_state FROM oly_cell.stream_heads "
+        "WHERE tenant_id = $1 AND stream_id = $2 AND $4::bytea IS NOT NULL AND $5::bytea IS NOT NULL",
+        clone);
+    sql(fixture->conn,
+        "INSERT INTO oly_cell.receipts "
+        "(tenant_id, principal_id, stream_id, action, command_id, partition_id, "
+        "identity_version, issuer_generation, issued_at_ms, admission_until_ms, "
+        "identity_authentication, digest_version, request_digest, state, accepted_at_ms, "
+        "execution_deadline_ms, result_code, required_permissions) "
+        "SELECT tenant_id, principal_id, $3, action, command_id, partition_id, "
+        "identity_version, issuer_generation, issued_at_ms, admission_until_ms, "
+        "identity_authentication, digest_version, request_digest, state, accepted_at_ms, "
+        "execution_deadline_ms, result_code, required_permissions FROM oly_cell.receipts "
+        "WHERE tenant_id = $1 AND stream_id = $2 AND $4::bytea IS NOT NULL AND $5::bytea IS NOT NULL",
+        clone);
+    sql(fixture->conn,
+        "INSERT INTO oly_cell.inbox "
+        "(tenant_id, principal_id, stream_id, action, command_id, state, ready_at_ms, "
+        "input_schema, canonical_input, generation, claim_until_ms) "
+        "SELECT tenant_id, principal_id, $3, action, command_id, state, ready_at_ms, "
+        "input_schema, canonical_input, generation, claim_until_ms FROM oly_cell.inbox "
+        "WHERE tenant_id = $1 AND stream_id = $2 AND $4::bytea IS NOT NULL AND $5::bytea IS NOT NULL",
+        clone);
+    sql(fixture->conn,
+        "INSERT INTO oly_cell.tasks "
+        "(tenant_id, task_id, stream_id, partition_id, origin_principal_id, origin_action, "
+        "origin_command_id, state, generation, attempt, ready_at_ms, execution_deadline_ms, "
+        "claim_until_ms, ticket_id, input_schema, input, result) "
+        "SELECT tenant_id, $4, $3, partition_id, origin_principal_id, origin_action, "
+        "origin_command_id, state, generation, attempt, ready_at_ms, execution_deadline_ms, "
+        "claim_until_ms, ticket_id, input_schema, input, result FROM oly_cell.tasks "
+        "WHERE tenant_id = $1 AND stream_id = $2 AND task_id = $5", clone);
+    transaction.commit();
+    auto store = open_store(fixture->dsn);
+    auto claims = store->claim_due(world.partition, world.epoch, world.now,
+                                   UnixMillis{world.now.value + 60000}, 2);
+    REQUIRE(claims);
+    REQUIRE(claims->size() == 2);
+    Args partition;
+    partition.integer(world.partition.value);
+    sql(fixture->conn,
+        "UPDATE oly_cell.tasks SET claim_until_ms = 1 WHERE partition_id = $1 "
+        "AND state = 'claimed'", partition);
+    auto first = store->scan_expired_claims(world.partition, world.epoch, 1);
+    REQUIRE(first);
+    REQUIRE(first->claims.size() == 1);
+    REQUIRE(first->next.has_value());
+    auto second = store->scan_expired_claims(world.partition, world.epoch, 1, first->next);
+    REQUIRE(second);
+    REQUIRE(second->claims.size() == 1);
+    REQUIRE(second->next.has_value());
+    REQUIRE(second->claims.front().stream != first->claims.front().stream);
+    REQUIRE(second->claims.front().task != first->claims.front().task);
+    // Leaving the first row unrecovered cannot monopolize the second page.
+    auto end = store->scan_expired_claims(world.partition, world.epoch, 1, second->next);
+    REQUIRE(end);
+    REQUIRE(end->claims.empty());
+    REQUIRE_FALSE(end->next);
+    auto wrong_stream = first->claims.front();
+    wrong_stream.stream = second->claims.front().stream;
+    auto mismatch = store->recover_claim(wrong_stream, world.now);
+    REQUIRE_FALSE(mismatch);
+    REQUIRE(mismatch.error().code == "cell.task_scope_mismatch");
+    REQUIRE(store->recover_claim(second->claims.front(), world.now));
 }
 
 TEST_CASE("TaskRunner completes a delivered result and fences late generations",

@@ -1070,6 +1070,14 @@ constexpr const char* kDueTaskSelectSql =
     "WHERE partition_id = $1 AND state = 'ready' AND ready_at_ms <= $2 "
     "AND (execution_deadline_ms IS NULL OR execution_deadline_ms > $2) "
     "ORDER BY ready_at_ms, task_id LIMIT $3 FOR UPDATE SKIP LOCKED";
+constexpr const char* kExpiredTaskSelectSql =
+    "WITH clock AS MATERIALIZED (SELECT oly_cell.wall_ms() AS now) "
+    "SELECT tenant_id, task_id, stream_id, generation, attempt, claim_until_ms "
+    "FROM oly_cell.tasks WHERE partition_id = $1 "
+    "AND state IN ('claimed', 'dispatching') "
+    "AND claim_until_ms <= (SELECT now FROM clock) "
+    "AND (claim_until_ms, tenant_id, task_id) > ($2::bigint, $3::bytea, $4::bytea) "
+    "ORDER BY claim_until_ms, tenant_id, task_id LIMIT $5";
 constexpr const char* kTaskClaimSql =
     "UPDATE oly_cell.tasks SET state = 'claimed', generation = $3, attempt = $4, "
     "claim_until_ms = $5 WHERE tenant_id = $1 AND task_id = $2 AND state = 'ready' "
@@ -2975,12 +2983,99 @@ Result<std::vector<TaskClaim>> PostgresCellStore::claim_due(PartitionId partitio
     return claims;
 }
 
-Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stream,
-                                              Generation expected, UnixMillis now) {
+Result<TaskRecoveryPage> PostgresCellStore::scan_expired_claims(
+    PartitionId partition, OwnerEpoch epoch, std::uint32_t limit,
+    const std::optional<TaskRecoveryCursor>& after) {
+    if (partition.value >= virtual_partition_count) {
+        return unexpected(err("cell.invalid_partition"));
+    }
+    if (epoch.value <= 0) return unexpected(err("cell.invalid_owner_epoch"));
+    if (limit == 0 || limit > 64) return unexpected(err("cell.invalid_recovery_limit"));
+    if (after && (after->claim_until.value < 0 || after->tenant.is_nil() ||
+                  after->task.is_nil())) {
+        return unexpected(err("cell.invalid_recovery_cursor"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<TaskRecoveryPage> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return fail(owner_epoch.error());
+    if (!phase) return fail(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != epoch.value) {
+        return fail(err("cell.stale_owner"));
+    }
+
+    Params params;
+    params.add_i32(static_cast<std::int32_t>(partition.value));
+    params.add_i64(after ? after->claim_until.value : -1);
+    params.add_id(after ? after->tenant : TenantId{});
+    params.add_id(after ? after->task : TaskId{});
+    params.add_i64(limit);
+    auto rows = exec_params(conn, kExpiredTaskSelectSql, params);
+    if (!rows) return fail(rows.error());
+    TaskRecoveryPage page;
+    page.claims.reserve(static_cast<std::size_t>(PQntuples(*rows)));
+    for (int row = 0; row < PQntuples(*rows); ++row) {
+        auto tenant = id_at<TenantId>(rows->get(), row, 0);
+        auto task = id_at<TaskId>(rows->get(), row, 1);
+        auto stream = id_at<StreamId>(rows->get(), row, 2);
+        auto generation = i64_at(rows->get(), row, 3);
+        auto attempt = i64_at(rows->get(), row, 4);
+        auto until = i64_at(rows->get(), row, 5);
+        if (!tenant) return fail(tenant.error());
+        if (!task) return fail(task.error());
+        if (!stream) return fail(stream.error());
+        if (!generation) return fail(generation.error());
+        if (!attempt) return fail(attempt.error());
+        if (!until) return fail(until.error());
+        const StreamKey key{*tenant, *stream};
+        if (partition_for(key) != partition || *generation <= 0 || *attempt <= 0 ||
+            *until < 0) {
+            return fail(err("cell.storage_corrupt", "invalid recovery candidate scope"));
+        }
+        page.claims.push_back(TaskClaimRef{*task, key, epoch,
+                                          Generation{*generation}, Attempt{*attempt}});
+        page.next = TaskRecoveryCursor{UnixMillis{*until}, *tenant, *task};
+    }
+    if (page.claims.size() < limit) page.next.reset();
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation != PgCommitObservation::confirmed) {
+        return unexpected(std::move(committed.error));
+    }
+    return page;
+}
+
+Result<void> PostgresCellStore::recover_claim(const TaskClaimRef& claim, UnixMillis now) {
+    const auto task = claim.task;
+    const auto& stream = claim.stream;
+    const auto expected = claim.generation;
     if (task.is_nil() || stream.tenant.is_nil() || stream.stream.is_nil() ||
-        expected.value <= 0 || now.value < 0) {
+        expected.value <= 0 || claim.attempt.value <= 0 || now.value < 0) {
         return unexpected(err("cell.invalid_task", "invalid recover_claim scope"));
     }
+
+    if (claim.epoch.value <= 0) return unexpected(err("cell.invalid_owner_epoch"));
 
     auto lease = impl_->acquire();
     if (!lease) return unexpected(lease.error());
@@ -3009,10 +3104,8 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
     auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
     if (!owner_epoch) return fail(owner_epoch.error());
     if (!phase) return fail(err("cell.storage_corrupt", "unknown partition phase"));
-    // recover_claim carries no owner epoch, so the epoch cannot be fenced here; refuse
-    // only a clearly non-authoritative partition phase.
-    if (*phase != PartitionPhase::active || *owner_epoch <= 0) {
-        return fail(err("cell.stale_owner", "partition is not ACTIVE"));
+    if (*phase != PartitionPhase::active || *owner_epoch != claim.epoch.value) {
+        return fail(err("cell.stale_owner"));
     }
 
     Params task_params;
@@ -3046,6 +3139,9 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
     }
     if (*stored_generation != expected.value) {
         return fail(err("cell.stale_generation", task.str()));
+    }
+    if (*stored_attempt != claim.attempt.value) {
+        return fail(err("cell.stale_attempt", task.str()));
     }
     if (!*claim_until) {
         return fail(err("cell.storage_corrupt", "live task has no claim expiry"));

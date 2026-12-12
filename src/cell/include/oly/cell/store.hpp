@@ -115,6 +115,18 @@ struct TaskBoundaryOutcome {
     Error error;
 };
 
+// Keyset position in the durable expiry index. The complete ordering prevents one
+// unrepairable/locally active task from starving other streams with the same expiry.
+struct TaskRecoveryCursor {
+    UnixMillis claim_until;
+    TenantId tenant;
+    TaskId task;
+};
+struct TaskRecoveryPage {
+    std::vector<TaskClaimRef> claims;
+    std::optional<TaskRecoveryCursor> next; // absent at end; callers wrap on a later pump
+};
+
 class TaskStore {
 public:
     virtual ~TaskStore() = default;
@@ -140,12 +152,19 @@ public:
     // forcing a fake future time. The charge reservation and attempt evidence are retained.
     virtual TaskBoundaryOutcome mark_dispatch_unknown(const TaskDispatchIntent& intent) = 0;
 
-    // Reclaim increments generation. A possibly dispatched attempt becomes unknown;
-    // expiry alone NEVER proves safe redispatch or releases the charge reservation.
-    // For a persisted intent-only boundary the row returns to ready while keeping its
-    // task_attempts audit row.
-    virtual Result<void> recover_claim(TaskId task, const StreamKey& stream,
-                                       Generation expected, UnixMillis now) = 0;
+    // Authoritative, bounded discovery after restart. Epoch is the CURRENT caller's
+    // ACTIVE partition authority, not the epoch that originally claimed a task. Expiry
+    // is evaluated using the database clock. Only claimed/dispatching rows are returned;
+    // unknown effects remain for reconciliation and are never eligible for redispatch.
+    // Limit must be 1..64. A candidate is only a hint: recover_claim rechecks every guard.
+    virtual Result<TaskRecoveryPage> scan_expired_claims(
+        PartitionId partition, OwnerEpoch epoch, std::uint32_t limit,
+        const std::optional<TaskRecoveryCursor>& after = std::nullopt) = 0;
+
+    // Reclaim fences the CURRENT caller epoch, complete stream/task/generation/attempt
+    // and DB lease under locks. Safe retry advances generation; possibly sent attempts
+    // become unknown, retaining charge and evidence. Caller time never authorizes expiry.
+    virtual Result<void> recover_claim(const TaskClaimRef& claim, UnixMillis now) = 0;
 };
 
 } // namespace oly::cell

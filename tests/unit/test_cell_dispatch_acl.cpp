@@ -283,8 +283,8 @@ TEST_CASE("Recovery ignores future caller time while the database lease is live"
         "WHERE tenant_id = $1 AND stream_id = $2 AND task_id = $3";
     auto lease = sql(fixture->conn, snapshot, task);
     REQUIRE(PQntuples(lease) == 1);
-    auto recovered = world.store->recover_claim(world.intent.claim.task, world.stream,
-        world.intent.claim.generation, UnixMillis{std::numeric_limits<std::int64_t>::max()});
+    auto recovered = world.store->recover_claim(world.intent.claim,
+        UnixMillis{std::numeric_limits<std::int64_t>::max()});
     REQUIRE_FALSE(recovered);
     REQUIRE(recovered.error().code == "cell.claim_not_expired");
     REQUIRE(boundary_state(*fixture, world) == before);

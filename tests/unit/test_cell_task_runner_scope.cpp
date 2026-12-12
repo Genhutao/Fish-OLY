@@ -98,6 +98,10 @@ public:
         installs.push_back({result.identity.key.resource, task, generation});
         installed_results.push_back(result.result);
         if (install_outcomes.empty()) {
+            expired.erase(std::remove_if(expired.begin(), expired.end(), [&](const auto& item) {
+                return item.stream == result.identity.key.resource && item.task == task &&
+                       item.generation == generation;
+            }), expired.end());
             ConfirmedReceipt confirmed;
             return confirmed;
         }
@@ -125,11 +129,46 @@ public:
         unknowns.push_back({intent.claim.stream, intent.claim.task, intent.claim.generation});
         return confirmed_boundary();
     }
-    Result<void> recover_claim(TaskId, const StreamKey&, Generation, UnixMillis) override {
+    Result<TaskRecoveryPage> scan_expired_claims(
+        PartitionId partition, OwnerEpoch epoch, std::uint32_t limit,
+        const std::optional<TaskRecoveryCursor>& after) override {
+        scan_limits.push_back(limit);
+        scan_cursors.push_back(after);
+        REQUIRE(limit > 0);
+        if (scan_error) return unexpected(*scan_error);
+        TaskRecoveryPage page;
+        for (const auto& claim : expired) {
+            REQUIRE(partition_for(claim.stream) == partition);
+            REQUIRE(claim.epoch == epoch);
+            if (after && (claim.stream.tenant < after->tenant ||
+                (claim.stream.tenant == after->tenant && claim.task <= after->task))) continue;
+            page.claims.push_back(claim);
+            if (page.claims.size() == limit) {
+                page.next = TaskRecoveryCursor{UnixMillis{1000}, claim.stream.tenant, claim.task};
+                break;
+            }
+        }
+        if (oversized_page && !page.claims.empty()) page.claims.push_back(page.claims.front());
+        return page;
+    }
+    Result<void> recover_claim(const TaskClaimRef& claim, UnixMillis) override {
         ++recoveries;
+        recovered_claims.push_back(claim);
+        if (recovery_error) return unexpected(*recovery_error);
+        expired.erase(std::remove_if(expired.begin(), expired.end(), [&](const auto& item) {
+            return item.stream == claim.stream && item.task == claim.task &&
+                   item.generation == claim.generation;
+        }), expired.end());
         return {};
     }
 
+    bool oversized_page{};
+    std::optional<Error> scan_error;
+    std::optional<Error> recovery_error;
+    std::vector<TaskClaimRef> expired;
+    std::vector<TaskClaimRef> recovered_claims;
+    std::vector<std::uint32_t> scan_limits;
+    std::vector<std::optional<TaskRecoveryCursor>> scan_cursors;
     bool begin_unknown{};
     std::deque<TaskClaim> due;
     std::deque<WriteOutcome> install_outcomes;
@@ -184,6 +223,311 @@ cell_svc::TaskRunnerOptions scope_options(const StreamKey& stream) {
 }
 
 } // namespace
+
+TEST_CASE("TaskRunner discovers durable orphans after restart within one recovery budget",
+          "[cell_svc][task_runner][recovery]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.expired.push_back({claim.task.id, stream, OwnerEpoch{1}, claim.generation,
+                             claim.task.attempt});
+    ScopeExecutor executor;
+    auto options = scope_options(stream);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pending_recoveries() == 0);
+    REQUIRE(runner->pump(UnixMillis{1}).recovered == 1);
+    REQUIRE(store.recovered_claims.size() == 1);
+    REQUIRE(store.recovered_claims.front().stream == stream);
+    REQUIRE(store.recovered_claims.front().epoch == options.owner_epoch);
+    REQUIRE(store.scan_limits.front() == 1);
+    REQUIRE(executor.started.empty());
+}
+
+TEST_CASE("TaskRunner recovery cursor advances past blocked streams and wraps",
+          "[cell_svc][task_runner][recovery][scope]") {
+    const auto [stream_a, stream_b] = colliding_tenants();
+    const auto a = make_claim(stream_a);
+    const auto b = make_claim(stream_b);
+    ScopeStore store;
+    store.expired = {{a.task.id, stream_a, OwnerEpoch{1}, a.generation, a.task.attempt},
+                     {b.task.id, stream_b, OwnerEpoch{1}, b.generation, b.task.attempt}};
+    store.recovery_error = err("cell.commit_unknown");
+    ScopeExecutor executor;
+    auto options = scope_options(stream_a);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).errors == 1);
+    REQUIRE(runner->pump(UnixMillis{2}).errors == 1);
+    REQUIRE(store.recovered_claims.size() == 2);
+    REQUIRE(store.recovered_claims[0].stream == stream_a);
+    REQUIRE(store.recovered_claims[1].stream == stream_b);
+    REQUIRE(store.scan_cursors[1].has_value());
+    REQUIRE(runner->pump(UnixMillis{3}).recovered == 0); // reached end
+    store.recovery_error.reset();
+    REQUIRE(runner->pump(UnixMillis{4}).recovered == 1); // wrapped, original row still durable
+    REQUIRE_FALSE(store.scan_cursors.back().has_value());
+    REQUIRE(executor.started.empty());
+}
+
+TEST_CASE("TaskRunner shares recovery budget between durable scan and local unknown waiters",
+          "[cell_svc][task_runner][recovery]") {
+    const auto [stream_a, stream_b] = colliding_tenants();
+    const auto a = make_claim(stream_a);
+    const auto b = make_claim(stream_b);
+    ScopeStore store;
+    store.due.push_back(a);
+    store.begin_unknown = true;
+    ScopeExecutor executor;
+    auto options = scope_options(stream_a);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).unknown == 1);
+    store.expired.push_back({b.task.id, stream_b, OwnerEpoch{1}, b.generation, b.task.attempt});
+    REQUIRE(runner->pump(UnixMillis{1001}).recovered == 1);
+    REQUIRE(store.recoveries == 1);
+    REQUIRE(runner->pending_recoveries() == 1);
+    REQUIRE(runner->pump(UnixMillis{1002}).recovered == 1);
+    REQUIRE(store.recoveries == 2);
+    REQUIRE(runner->pending_recoveries() == 0);
+    REQUIRE(executor.started.empty());
+}
+
+TEST_CASE("TaskRunner retires expired active dispatch and fences its late completion",
+          "[cell_svc][task_runner][recovery]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.due.push_back(claim);
+    ScopeExecutor executor;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+    store.expired.push_back({claim.task.id, stream, OwnerEpoch{1}, claim.generation,
+                             claim.task.attempt});
+    REQUIRE(runner->pump(UnixMillis{2}).recovered == 1);
+    REQUIRE(runner->in_flight() == 0);
+    REQUIRE(executor.cancelled.size() == 1);
+    executor.completions.push_back(delivered(claim));
+    REQUIRE(runner->pump(UnixMillis{3}).late_fenced == 1);
+    REQUIRE(store.installs.empty());
+    REQUIRE(executor.started.size() == 1);
+}
+
+TEST_CASE("TaskRunner retires active claims already fenced by another recovery",
+          "[cell_svc][task_runner][recovery]") {
+    for (const auto code : {"cell.stale_generation", "cell.stale_attempt", "cell.task_missing",
+                            "cell.claim_not_reclaimable"}) {
+        INFO(code);
+        const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+        const auto claim = make_claim(stream);
+        ScopeStore store;
+        store.due.push_back(claim);
+        ScopeExecutor executor;
+        auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor);
+        REQUIRE(runner);
+        REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+        store.expired.push_back({claim.task.id, stream, OwnerEpoch{1}, claim.generation,
+                                 claim.task.attempt});
+        store.recovery_error = err(code);
+        const auto stats = runner->pump(UnixMillis{2});
+        REQUIRE(stats.errors == 0);
+        REQUIRE(stats.recovered == 0);
+        REQUIRE(runner->in_flight() == 0);
+        REQUIRE(executor.cancelled.size() == 1);
+    }
+}
+
+TEST_CASE("TaskRunner releases active claims recovered before scanning without a completion",
+          "[cell_svc][task_runner][recovery]") {
+    for (const auto code : {"", "cell.claim_not_reclaimable", "cell.stale_generation",
+                            "cell.stale_attempt", "cell.task_missing"}) {
+        INFO(code);
+        const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+        const auto claim = make_claim(stream);
+        ScopeStore store;
+        store.due.push_back(claim);
+        ScopeExecutor executor;
+        auto options = scope_options(stream);
+        options.max_in_flight = 1;
+        options.max_recoveries_per_pump = 1;
+        auto runner = cell_svc::TaskRunner::open(options, store, executor);
+        REQUIRE(runner);
+        REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+        REQUIRE(runner->pump(UnixMillis{999}).recovered == 0);
+        REQUIRE(store.recoveries == 0);
+        REQUIRE(runner->in_flight() == 1);
+
+        // Another actor has already removed this claim from durable discovery.
+        // The executor never provides a completion or a cancellation deadline.
+        REQUIRE(store.expired.empty());
+        if (*code != '\0') store.recovery_error = err(code);
+        const auto scans = store.scan_limits.size();
+        const auto stats = runner->pump(UnixMillis{1001});
+        REQUIRE(stats.errors == 0);
+        REQUIRE(stats.recovered == (*code == '\0' ? 1u : 0u));
+        REQUIRE(store.scan_limits.size() == scans + 1);
+        REQUIRE(store.recoveries == 1);
+        REQUIRE(runner->in_flight() == 0);
+        REQUIRE(executor.completions.empty());
+        REQUIRE(executor.cancelled.size() == 1);
+        REQUIRE(executor.cancelled.front() == scope_of(claim));
+        REQUIRE(store.recovered_claims.front().stream == stream);
+        REQUIRE(store.recovered_claims.front().task == claim.task.id);
+        REQUIRE(store.recovered_claims.front().epoch == options.owner_epoch);
+        REQUIRE(store.recovered_claims.front().generation == claim.generation);
+        REQUIRE(store.recovered_claims.front().attempt == claim.task.attempt);
+        REQUIRE(store.unknowns.empty());
+        REQUIRE(store.installs.empty());
+
+        auto next = make_claim(stream);
+        next.task.id = scope_id<TaskId>(2);
+        store.due.push_back(next);
+        REQUIRE(runner->pump(UnixMillis{1002}).started == 1);
+        REQUIRE(executor.started.size() == 2);
+        REQUIRE(executor.started.back() == scope_of(next));
+    }
+}
+
+TEST_CASE("TaskRunner alternates local and durable recovery and rotates past failing active claims",
+          "[cell_svc][task_runner][recovery][scope]") {
+    const auto [stream_a, stream_b] = colliding_tenants();
+    const auto a = make_claim(stream_a);
+    const auto b = make_claim(stream_b);
+    auto orphan = make_claim(stream_a);
+    orphan.task.id = scope_id<TaskId>(2);
+    ScopeStore store;
+    store.due = {a, b};
+    ScopeExecutor executor;
+    auto options = scope_options(stream_a);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    const auto pump_bounded = [&](std::int64_t now) {
+        const auto scans = store.scan_limits.size();
+        const auto recoveries = store.recoveries;
+        const auto stats = runner->pump(UnixMillis{now});
+        REQUIRE(store.scan_limits.size() - scans <= 1);
+        REQUIRE(store.recoveries - recoveries <= options.max_recoveries_per_pump);
+        REQUIRE(store.scan_limits.size() - scans + store.recoveries - recoveries <=
+                1 + options.max_recoveries_per_pump);
+        return stats;
+    };
+    REQUIRE(pump_bounded(1).started == 2);
+    store.expired.push_back({orphan.task.id, stream_a, options.owner_epoch,
+                             orphan.generation, orphan.task.attempt});
+    // A fast caller clock cannot authorize removal while the authoritative store
+    // still reports a live lease. Both failing rows must retain their active slots.
+    store.recovery_error = err("cell.claim_not_expired");
+    const auto scans = store.scan_limits.size();
+    REQUIRE(pump_bounded(1001).errors == 1);
+    REQUIRE(store.scan_limits.size() == scans); // local work spent the entire budget
+    REQUIRE(store.recovered_claims.back().stream == stream_a);
+    REQUIRE(store.recovered_claims.back().task == a.task.id);
+    REQUIRE(pump_bounded(1002).errors == 1);
+    REQUIRE(store.scan_limits.size() == scans + 1);
+    REQUIRE(store.recovered_claims.back().task == orphan.task.id);
+    REQUIRE(pump_bounded(1003).errors == 1);
+    REQUIRE(store.scan_limits.size() == scans + 1);
+    REQUIRE(store.recovered_claims.back().stream == stream_b);
+    REQUIRE(store.recovered_claims.back().task == b.task.id);
+    REQUIRE(runner->in_flight() == 2);
+    REQUIRE(executor.cancelled.empty());
+
+    store.recovery_error.reset();
+    REQUIRE(pump_bounded(1004).recovered == 1); // scan reaches end, local cursor wraps to A
+    REQUIRE(runner->in_flight() == 1);
+    REQUIRE(executor.cancelled.back() == scope_of(a));
+    REQUIRE(pump_bounded(1005).recovered == 1); // erasing A preserves the next slot, B
+    REQUIRE(runner->in_flight() == 0);
+    REQUIRE(executor.cancelled.back() == scope_of(b));
+    REQUIRE(pump_bounded(1006).recovered == 1); // durable sweep wraps to the orphan
+    REQUIRE(store.recovered_claims.back().task == orphan.task.id);
+    REQUIRE(store.expired.empty());
+    REQUIRE(executor.started.size() == 2);
+}
+
+TEST_CASE("TaskRunner local expiry polling preserves a known result absent from durable scan",
+          "[cell_svc][task_runner][recovery]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.due.push_back(claim);
+    SECTION("installation positively did not commit") {
+        for (int i = 0; i < 2; ++i) {
+            store.install_outcomes.push_back(NotCommitted{err("cell.version_conflict")});
+        }
+    }
+    SECTION("installation commit observation is unknown") {
+        for (int i = 0; i < 2; ++i) {
+            store.install_outcomes.push_back(UnknownCommit{{}, err("test.commit_unknown")});
+        }
+    }
+    ScopeExecutor executor;
+    auto options = scope_options(stream);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+    executor.completions.push_back(delivered(claim));
+    REQUIRE(runner->pump(UnixMillis{1001}).install_retried == 1); // local priority
+    REQUIRE(runner->in_flight() == 1);
+    REQUIRE(runner->pump(UnixMillis{1002}).install_retried == 1); // durable priority
+    REQUIRE(runner->in_flight() == 1);
+    REQUIRE(store.expired.empty());
+    REQUIRE(store.recoveries == 0);
+    REQUIRE(store.scan_limits.size() == 3); // known results do not spend recovery budget
+    REQUIRE(executor.cancelled.empty());
+    REQUIRE(store.unknowns.empty());
+    REQUIRE(runner->pump(UnixMillis{1003}).completed == 1);
+    REQUIRE(runner->in_flight() == 0);
+    REQUIRE(store.installs.size() == 3);
+    for (std::size_t i = 0; i < store.installs.size(); ++i) {
+        REQUIRE(store.installs[i] == scope_of(claim));
+        REQUIRE(store.installed_results[i] == delivered(claim).result.result);
+    }
+    REQUIRE(store.recoveries == 0);
+    REQUIRE(executor.started.size() == 1);
+}
+
+TEST_CASE("TaskRunner rejects an oversized recovery page without mutating claims",
+          "[cell_svc][task_runner][recovery]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    const auto claim = make_claim(stream);
+    ScopeStore store;
+    store.expired.push_back({claim.task.id, stream, OwnerEpoch{1}, claim.generation,
+                             claim.task.attempt});
+    store.oversized_page = true;
+    ScopeExecutor executor;
+    auto options = scope_options(stream);
+    options.max_recoveries_per_pump = 1;
+    auto runner = cell_svc::TaskRunner::open(options, store, executor);
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(stats.errors == 1);
+    REQUIRE(stats.last_error.code == "cell.invalid_recovery_page");
+    REQUIRE(store.recoveries == 0);
+}
+
+TEST_CASE("TaskRunner stops new claims when recovery scan fences its epoch",
+          "[cell_svc][task_runner][recovery]") {
+    const StreamKey stream{scope_id<TenantId>(1), scope_id<StreamId>(1)};
+    ScopeStore store;
+    store.due.push_back(make_claim(stream));
+    store.scan_error = err("cell.stale_owner");
+    ScopeExecutor executor;
+    auto runner = cell_svc::TaskRunner::open(scope_options(stream), store, executor);
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(stats.errors == 1);
+    REQUIRE(stats.last_error.code == "cell.stale_owner");
+    REQUIRE(stats.claimed == 0);
+    REQUIRE(store.due.size() == 1);
+    REQUIRE(executor.started.empty());
+}
 
 TEST_CASE("TaskRunner recovery backlog keeps tenant scope and reserves capacity",
           "[cell_svc][task_runner][scope]") {
@@ -321,14 +665,17 @@ TEST_CASE("TaskRunner retains a known pending result past cancellation expiry",
     REQUIRE(runner->pump(UnixMillis{101}).install_retried == 1);
     REQUIRE(runner->in_flight() == 1);
 
-    const auto expired = runner->pump(UnixMillis{111});
+    store.expired.push_back({claim.task.id, stream, OwnerEpoch{1}, claim.generation,
+                             claim.task.attempt});
+    const auto expired = runner->pump(UnixMillis{1001});
     REQUIRE(expired.install_retried == 1);
     REQUIRE(expired.cancel_expired == 0);
     REQUIRE(store.unknowns.empty());
+    REQUIRE(store.recoveries == 0);
     REQUIRE(runner->in_flight() == 1);
     REQUIRE(runner->pending_recoveries() == 0);
 
-    REQUIRE(runner->pump(UnixMillis{112}).completed == 1);
+    REQUIRE(runner->pump(UnixMillis{1002}).completed == 1);
     REQUIRE(runner->in_flight() == 0);
     REQUIRE(store.installs.size() == 3);
     for (std::size_t i = 0; i < store.installs.size(); ++i) {

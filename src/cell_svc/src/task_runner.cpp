@@ -23,7 +23,7 @@ const oly::Error& outcome_error(const cell::TaskBoundaryOutcome& outcome) {
 }
 bool terminal_recovery_error(const Error& error) {
     return error.code == "cell.claim_not_reclaimable" || error.code == "cell.task_missing" ||
-           error.code == "cell.stale_generation";
+           error.code == "cell.stale_generation" || error.code == "cell.stale_attempt";
 }
 
 std::optional<std::int64_t> checked_add_ms(std::int64_t base, std::int64_t delta) {
@@ -83,10 +83,28 @@ TaskPumpStats TaskRunner::pump(cell::UnixMillis now) {
         return stats;
     }
 
-    process_pending_recoveries(now, stats);
+    // Install/drain known results before expiry work. A retained known result must never
+    // be replaced by recovery's external-effect unknown while installation is retried.
     retry_pending_installs(stats);
     process_completions(now, stats);
     process_cancellation_deadlines(now, stats);
+    std::uint32_t recovery_budget = options_.max_recoveries_per_pump;
+    // Alternate priority so neither local active claims nor durable discovery can
+    // monopolize a one-call budget. A zero-budget scan is skipped entirely.
+    const bool local_first = local_recovery_first_;
+    local_recovery_first_ = !local_recovery_first_;
+    if (local_first) {
+        process_expired_active(now, stats, recovery_budget);
+        if (stats.last_error.code == "cell.stale_owner") return stats;
+    }
+    scan_durable_recoveries(now, stats, recovery_budget);
+    if (stats.last_error.code == "cell.stale_owner") return stats;
+    if (!local_first) {
+        process_expired_active(now, stats, recovery_budget);
+        if (stats.last_error.code == "cell.stale_owner") return stats;
+    }
+    process_pending_recoveries(now, stats, recovery_budget);
+    if (stats.last_error.code == "cell.stale_owner") return stats;
 
     if (active_.size() >= options_.max_in_flight ||
         pending_recoveries_.size() + active_.size() >= options_.max_pending_recoveries ||
@@ -140,8 +158,91 @@ bool TaskRunner::request_cancel(const cell::StreamKey& stream, cell::TaskId task
     return false;
 }
 
-void TaskRunner::process_pending_recoveries(cell::UnixMillis now, TaskPumpStats& stats) {
-    std::uint32_t budget = options_.max_recoveries_per_pump;
+void TaskRunner::process_expired_active(cell::UnixMillis now, TaskPumpStats& stats,
+                                        std::uint32_t& budget) {
+    const auto count = active_.size();
+    for (std::size_t visited = 0;
+         visited < count && !active_.empty() && budget > 0; ++visited) {
+        const auto index = active_recovery_index_;
+        active_recovery_index_ = (index + 1) % active_.size();
+        const auto& active = active_[index];
+        if (active.pending_result || now < active.claim.claim_until) continue;
+
+        // Local expiry is only a polling hint. The store rechecks the current epoch,
+        // complete claim identity and DB clock, even when discovery no longer sees it.
+        const auto claim = active.intent.claim;
+        --budget;
+        auto recovered = store_.recover_claim(claim, now);
+        if (recovered || terminal_recovery_error(recovered.error())) {
+            if (recovered) ++stats.recovered;
+            executor_.request_cancel(claim.stream, claim.task, claim.generation);
+            erase_active(index);
+        } else {
+            ++stats.errors;
+            stats.last_error = recovered.error();
+            if (recovered.error().code == "cell.stale_owner") return;
+        }
+    }
+}
+
+void TaskRunner::scan_durable_recoveries(cell::UnixMillis now, TaskPumpStats& stats,
+                                         std::uint32_t& budget) {
+    if (budget == 0) return;
+    auto page = store_.scan_expired_claims(options_.partition, options_.owner_epoch,
+                                           budget, recovery_cursor_);
+    if (!page) {
+        ++stats.errors;
+        stats.last_error = page.error();
+        return;
+    }
+    if (page->claims.size() > budget) {
+        ++stats.errors;
+        stats.last_error = err("cell.invalid_recovery_page", "store exceeded requested limit");
+        return;
+    }
+    // Advance even if a candidate cannot currently be recovered. On the next sweep it
+    // remains discoverable, while other streams are guaranteed a turn in this sweep.
+    recovery_cursor_ = page->next;
+    for (const auto& claim : page->claims) {
+        if (budget == 0) break;
+        --budget;
+        const auto same_claim = [&](const auto& ref) {
+            return ref.stream == claim.stream && ref.task == claim.task &&
+                   ref.generation == claim.generation && ref.attempt == claim.attempt;
+        };
+        const auto active = std::find_if(active_.begin(), active_.end(), [&](const auto& item) {
+            return same_claim(item.intent.claim);
+        });
+        if (active != active_.end() && active->pending_result) continue;
+        // Defend the port boundary too: a malformed candidate must never borrow the
+        // runner's epoch or recover another partition's work.
+        if (claim.epoch != options_.owner_epoch ||
+            cell::partition_for(claim.stream) != options_.partition) {
+            ++stats.errors;
+            stats.last_error = err("cell.task_scope_mismatch");
+            continue;
+        }
+        auto recovered = store_.recover_claim(claim, now);
+        if (recovered || terminal_recovery_error(recovered.error())) {
+            if (recovered) ++stats.recovered;
+            if (active != active_.end()) {
+                executor_.request_cancel(claim.stream, claim.task, claim.generation);
+                erase_active(static_cast<std::size_t>(active - active_.begin()));
+            }
+            pending_recoveries_.erase(std::remove_if(pending_recoveries_.begin(),
+                pending_recoveries_.end(), [&](const auto& pending) {
+                    return same_claim(pending.claim);
+                }), pending_recoveries_.end());
+        } else {
+            ++stats.errors;
+            stats.last_error = recovered.error();
+            if (recovered.error().code == "cell.stale_owner") return;
+        }
+    }
+}
+
+void TaskRunner::process_pending_recoveries(cell::UnixMillis now, TaskPumpStats& stats,
+                                            std::uint32_t& budget) {
     std::size_t index = 0;
     while (index < pending_recoveries_.size() && budget > 0) {
         auto& pending = pending_recoveries_[index];
@@ -150,8 +251,7 @@ void TaskRunner::process_pending_recoveries(cell::UnixMillis now, TaskPumpStats&
             continue;
         }
         --budget;
-        auto recovered = store_.recover_claim(pending.claim.task, pending.claim.stream,
-                                              pending.claim.generation, now);
+        auto recovered = store_.recover_claim(pending.claim, now);
         if (recovered) {
             ++stats.recovered;
             pending_recoveries_.erase(pending_recoveries_.begin() +
@@ -168,9 +268,9 @@ void TaskRunner::process_pending_recoveries(cell::UnixMillis now, TaskPumpStats&
         }
         ++stats.errors;
         stats.last_error = recovered.error();
-        // Keep the unresolved claim in the bounded recovery queue. When it fills, pump
-        // stops claiming new work instead of silently forgetting a durable task. A
-        // separate authoritative recovery scan is still required after a crash.
+        if (recovered.error().code == "cell.stale_owner") return;
+        // Keep the unresolved claim in this bounded queue; durable indexed discovery also
+        // finds it after restart, independently of this process-local retry schedule.
         const auto next = checked_add_ms(now.value, options_.recovery_retry_ms);
         pending.not_before = cell::UnixMillis{
             next.value_or(std::numeric_limits<std::int64_t>::max())};
@@ -449,6 +549,14 @@ void TaskRunner::mark_active_unknown(std::size_t index, cell::UnixMillis now,
 
 void TaskRunner::erase_active(std::size_t index) {
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(index));
+    // Keep the next unvisited slot when completion, cancellation or either recovery
+    // path erases an element before the round-robin cursor.
+    if (index < active_recovery_index_) --active_recovery_index_;
+    if (active_.empty()) {
+        active_recovery_index_ = 0;
+    } else {
+        active_recovery_index_ %= active_.size();
+    }
 }
 
 } // namespace oly::cell_svc

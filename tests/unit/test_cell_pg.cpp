@@ -1478,18 +1478,18 @@ TEST_CASE("PostgreSQL recover_claim returns an unrecorded attempt to ready",
     REQUIRE(claim != nullptr);
     REQUIRE(claim->generation == Generation{2});
 
-    auto stale = fixture->store->recover_claim(seed.task, world.stream, Generation{1},
+    auto stale = fixture->store->recover_claim(TaskClaimRef{seed.task, world.stream, world.epoch, Generation{1}, Attempt{1}},
                                                UnixMillis{now});
     REQUIRE_FALSE(stale);
     REQUIRE(stale.error().code == "cell.stale_generation");
 
-    auto early = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+    auto early = fixture->store->recover_claim(TaskClaimRef{seed.task, world.stream, world.epoch, Generation{2}, Attempt{1}},
                                                UnixMillis{now});
     REQUIRE_FALSE(early);
     REQUIRE(early.error().code == "cell.claim_not_expired");
 
     expire_task_claim(fixture->conn, world, seed.task);
-    auto recovered = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+    auto recovered = fixture->store->recover_claim(TaskClaimRef{seed.task, world.stream, world.epoch, Generation{2}, Attempt{1}},
                                                    UnixMillis{now});
     REQUIRE(recovered);
     REQUIRE(!attempt_state(fixture->conn, world, seed.task, 1).has_value());
@@ -1531,7 +1531,7 @@ TEST_CASE("PostgreSQL recover_claim marks a dispatched attempt unknown and keeps
     insert_dispatch_intent(fixture->conn, world, seed.task, 2, 1, now);
 
     expire_task_claim(fixture->conn, world, seed.task);
-    auto recovered = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+    auto recovered = fixture->store->recover_claim(TaskClaimRef{seed.task, world.stream, world.epoch, Generation{2}, Attempt{1}},
                                                    UnixMillis{now});
     REQUIRE(recovered);
 
@@ -1566,7 +1566,7 @@ TEST_CASE("PostgreSQL recover_claim marks a dispatched attempt unknown and keeps
     REQUIRE(i64_at(quota_row, 0, 0) == 10);
     REQUIRE(i64_at(quota_row, 0, 1) == 0);
 
-    auto again = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+    auto again = fixture->store->recover_claim(TaskClaimRef{seed.task, world.stream, world.epoch, Generation{2}, Attempt{1}},
                                                UnixMillis{now});
     REQUIRE_FALSE(again);
     REQUIRE(again.error().code == "cell.claim_not_reclaimable");
