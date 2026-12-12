@@ -76,7 +76,9 @@ Result<void> validate_options(const CellServiceOptions& options) {
         options.signing_key.max_window_ms <= 0 || options.max_append_attempts == 0 ||
         options.identity_window_ms <= 0 ||
         options.identity_window_ms > options.signing_key.max_window_ms ||
-        options.receipt_retention_ms <= 0) {
+        options.receipt_retention_ms <= 0 ||
+        (options.bootstrap_authority &&
+         (options.issuer_key_reference.empty() || options.issuer_key_reference.size() > 256))) {
         return unexpected(err("cell.invalid_options", "invalid CellService options"));
     }
     return {};
@@ -154,6 +156,13 @@ GenesisOutcome CellService::create_stream(const CreateStreamRequest& request) {
         request.current_state.size() > max_fact_payload ||
         request.canonical_input.size() > max_canonical_input) {
         return NotCommitted{err("cell.invalid_genesis")};
+    }
+    if (impl_->options.bootstrap_authority) {
+        auto ensured = impl_->store->ensure_authority(
+            partition_for(request.stream), request.owner_cell, request.owner_epoch,
+            request.stream.tenant, impl_->options.signing_key,
+            impl_->options.issuer_key_reference);
+        if (!ensured) return NotCommitted{std::move(ensured.error())};
     }
 
     std::vector<AclChange> acl = request.initial_acl;

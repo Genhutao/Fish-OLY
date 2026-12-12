@@ -29,6 +29,12 @@ struct CellServiceOptions {
     std::uint32_t max_append_attempts{3};
     std::int64_t identity_window_ms{60000};
     std::int64_t receipt_retention_ms{7 * 24 * 60 * 60 * 1000};
+    // Explicit single-cell bootstrap/control-plane opt-in. Normal data-plane composition
+    // leaves it false and fails closed when partition/issuer rows are missing. When true,
+    // create_stream atomically ensures the stream partition owner and tenant issuer window
+    // before genesis; existing incompatible ownership/material is refused, never overwritten.
+    bool bootstrap_authority{false};
+    std::string issuer_key_reference{"env:OLY_CELL_SIGNING_KEY"};
 };
 
 struct CreateStreamRequest {

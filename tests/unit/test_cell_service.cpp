@@ -681,3 +681,99 @@ TEST_CASE("N1 unknown commit remains unknown and same-key retry reconciles",
     REQUIRE(receipt->receipt->state == CommandState::committed);
     REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
 }
+
+TEST_CASE("CellService bootstrap ensures partition/issuer and refuses foreign ownership",
+          "[integration][cell_service][bootstrap]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    const auto now = db_now(fixture->conn);
+    const auto tenant = fixture->next_id<TenantId>();
+    const auto stream = fixture->next_id<StreamId>();
+    const auto cell = fixture->next_id<CellId>();
+    const auto creator = fixture->next_id<PrincipalId>();
+
+    CellServiceOptions options;
+    options.store.connection_string = fixture->dsn;
+    options.store.connect_timeout_seconds = 10;
+    options.store.statement_timeout_ms = 30000;
+    options.store.lock_timeout_ms = 5000;
+    options.signing_key.generation = Generation{1};
+    options.signing_key.secret.fill(std::byte{0x5a});
+    options.signing_key.issue_from = UnixMillis{now - 86400000};
+    options.signing_key.issue_until = UnixMillis{now + 86400000};
+    options.signing_key.max_window_ms = 172800000;
+    options.identity_window_ms = 60000;
+    options.receipt_retention_ms = 86400000;
+    options.bootstrap_authority = true;
+    options.issuer_key_reference = "test-key";
+    auto service = CellService::open(std::move(options));
+    REQUIRE(service.has_value());
+    auto svc = std::move(*service);
+
+    CreateStreamRequest request;
+    request.stream = StreamKey{tenant, stream};
+    request.creator = creator;
+    request.owner_cell = cell;
+    request.owner_epoch = OwnerEpoch{1};
+    request.initial_acl = {{creator, 255}};
+    request.command = fixture->next_id<CommandId>();
+    request.current_state = bytes_of("boot-state");
+    request.genesis_kind = "world.created";
+    request.genesis_payload = bytes_of("boot");
+    request.canonical_input = bytes_of("boot");
+    auto created = svc->create_stream(request);
+    REQUIRE(std::holds_alternative<StreamGenesis>(created));
+    const auto& genesis = std::get<StreamGenesis>(created);
+    REQUIRE(genesis.version.head == Sequence{1});
+
+    Args partition_args;
+    partition_args.add_i32(static_cast<std::int32_t>(partition_for(request.stream).value));
+    auto partition = run_params(
+        fixture->conn,
+        "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions WHERE partition_id = $1",
+        partition_args);
+    REQUIRE(PQntuples(partition) == 1);
+    auto stored = decode_hex_bytea(text_at(partition, 0, 0));
+    REQUIRE(stored.size() == 16);
+    REQUIRE(CellId::from_bytes(Ulid::Bytes{stored[0], stored[1], stored[2], stored[3],
+                                           stored[4], stored[5], stored[6], stored[7],
+                                           stored[8], stored[9], stored[10], stored[11],
+                                           stored[12], stored[13], stored[14], stored[15]}) == cell);
+    REQUIRE(i64_at(partition, 0, 1) == 1);
+    REQUIRE(text_at(partition, 0, 2) == "active");
+
+    Args issuer_args;
+    issuer_args.add_id(tenant);
+    issuer_args.add_i64(1);
+    auto issuer = run_params(
+        fixture->conn,
+        "SELECT key_reference, issuance_enabled FROM oly_cell.identity_issuers "
+        "WHERE tenant_id = $1 AND generation = $2",
+        issuer_args);
+    REQUIRE(PQntuples(issuer) == 1);
+    REQUIRE(text_at(issuer, 0, 0) == "test-key");
+    REQUIRE(text_at(issuer, 0, 1) == "t");
+
+    // A foreign owner already present on another stream's partition must not be overwritten.
+    const auto foreign_stream = fixture->next_id<StreamId>();
+    const auto foreign_cell = fixture->next_id<CellId>();
+    Args foreign_args;
+    foreign_args.add_i32(static_cast<std::int32_t>(partition_for(StreamKey{tenant, foreign_stream}).value));
+    foreign_args.add_id(foreign_cell);
+    foreign_args.add_i64(1);
+    run_params(fixture->conn,
+               "INSERT INTO oly_cell.partitions (partition_id, cell_id, owner_epoch, phase) "
+               "VALUES ($1, $2, $3, 'active')",
+               foreign_args);
+    CreateStreamRequest conflicting;
+    conflicting.stream = StreamKey{tenant, foreign_stream};
+    conflicting.creator = creator;
+    conflicting.owner_cell = cell;
+    conflicting.owner_epoch = OwnerEpoch{1};
+    conflicting.initial_acl = {{creator, 255}};
+    conflicting.command = fixture->next_id<CommandId>();
+    conflicting.genesis_payload = bytes_of("boot");
+    auto refused = svc->create_stream(conflicting);
+    REQUIRE(std::holds_alternative<NotCommitted>(refused));
+    REQUIRE(std::get<NotCommitted>(refused).reason.code == "cell.stale_owner");
+}

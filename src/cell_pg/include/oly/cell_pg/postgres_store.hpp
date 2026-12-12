@@ -109,6 +109,15 @@ public:
     Result<void> recover_claim(TaskId task, const StreamKey& stream,
                                Generation expected, UnixMillis now) override;
 
+    // Explicit single-cell authority bootstrap/control-plane seam. It atomically ensures a
+    // partition owner row and the tenant's signing-issuer window, verifying that existing
+    // ownership/material is compatible instead of overwriting it. Data-plane callers may use
+    // it only when a deployment explicitly opts into provisioning; normal writes never create
+    // ownership. A lost COMMIT is reported as unknown/error, never as success.
+    Result<void> ensure_authority(PartitionId partition, CellId cell, OwnerEpoch epoch,
+                                  TenantId tenant, const IdentitySigningKey& signing_key,
+                                  std::string_view issuer_key_reference);
+
     // Genesis/create-stream. Exactly one of {new stream, idempotent replay} can succeed;
     // an existing stream under another identity/digest is not overwritten.
     GenesisOutcome create_stream(const GenesisRequest& request);

@@ -2123,6 +2123,117 @@ Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stre
     return {};
 }
 
+Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId cell,
+                                                 OwnerEpoch epoch, TenantId tenant,
+                                                 const IdentitySigningKey& signing_key,
+                                                 std::string_view issuer_key_reference) {
+    if (partition.value >= virtual_partition_count || cell.is_nil() || tenant.is_nil() ||
+        epoch.value <= 0 || signing_key.generation.value <= 0 ||
+        signing_key.issue_from.value < 0 ||
+        signing_key.issue_until <= signing_key.issue_from ||
+        signing_key.max_window_ms <= 0 || issuer_key_reference.empty() ||
+        issuer_key_reference.size() > 256) {
+        return unexpected(err("cell.invalid_authority", "invalid authority bootstrap input"));
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<void> {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    partition_params.add_id(cell);
+    partition_params.add_i64(epoch.value);
+    auto inserted_partition = exec_params(
+        conn,
+        "INSERT INTO oly_cell.partitions (partition_id, cell_id, owner_epoch, phase) "
+        "VALUES ($1, $2, $3, 'active') ON CONFLICT (partition_id) DO NOTHING",
+        partition_params);
+    if (!inserted_partition) return fail(inserted_partition.error());
+
+    Params owner_params;
+    owner_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(
+        conn,
+        "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions "
+        "WHERE partition_id = $1 FOR UPDATE",
+        owner_params);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    auto owner_cell = id_at<CellId>(owner->get(), 0, 0);
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto owner_phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_cell) return fail(owner_cell.error());
+    if (!owner_epoch) return fail(owner_epoch.error());
+    if (!owner_phase) return fail(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*owner_cell != cell || *owner_epoch != epoch.value ||
+        *owner_phase != PartitionPhase::active) {
+        return fail(err("cell.stale_owner", "partition owner does not match the requested cell/epoch"));
+    }
+
+    Params issuer_params;
+    issuer_params.add_id(tenant);
+    issuer_params.add_i64(signing_key.generation.value);
+    issuer_params.add(std::string{issuer_key_reference});
+    issuer_params.add_i64(signing_key.issue_from.value);
+    issuer_params.add_i64(signing_key.issue_until.value);
+    issuer_params.add_i64(signing_key.max_window_ms);
+    auto inserted_issuer = exec_params(
+        conn,
+        "INSERT INTO oly_cell.identity_issuers "
+        "(tenant_id, generation, key_reference, issue_from_ms, issue_until_ms, "
+        "max_window_ms, issuance_enabled) VALUES ($1, $2, $3, $4, $5, $6, true) "
+        "ON CONFLICT (tenant_id, generation) DO NOTHING",
+        issuer_params);
+    if (!inserted_issuer) return fail(inserted_issuer.error());
+
+    Params verify_params;
+    verify_params.add_id(tenant);
+    verify_params.add_i64(signing_key.generation.value);
+    auto issuer = exec_params(
+        conn,
+        "SELECT key_reference, issue_from_ms, issue_until_ms, max_window_ms, issuance_enabled "
+        "FROM oly_cell.identity_issuers WHERE tenant_id = $1 AND generation = $2 FOR UPDATE",
+        verify_params);
+    if (!issuer) return fail(issuer.error());
+    if (PQntuples(*issuer) != 1) return fail(err("cell.issuer_missing"));
+    const std::string key_reference = text_at(issuer->get(), 0, 0);
+    auto from_ms = i64_at(issuer->get(), 0, 1);
+    auto until_ms = i64_at(issuer->get(), 0, 2);
+    auto max_window = i64_at(issuer->get(), 0, 3);
+    auto enabled = bool_at(issuer->get(), 0, 4);
+    if (!from_ms) return fail(from_ms.error());
+    if (!until_ms) return fail(until_ms.error());
+    if (!max_window) return fail(max_window.error());
+    if (!enabled) return fail(enabled.error());
+    if (!*enabled || std::string_view{key_reference} != issuer_key_reference ||
+        *from_ms > signing_key.issue_from.value ||
+        *until_ms < signing_key.issue_until.value ||
+        *max_window < signing_key.max_window_ms) {
+        return fail(err("cell.issuer_conflict",
+                        "existing issuer material does not cover the configured signing key"));
+    }
+
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation != PgCommitObservation::confirmed) {
+        return unexpected(std::move(commit_attempt.error));
+    }
+    return {};
+}
+
 GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
     auto shape = validate_genesis_request(request);
     if (!shape) return NotCommitted{shape.error()};
