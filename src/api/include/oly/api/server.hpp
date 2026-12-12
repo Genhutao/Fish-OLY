@@ -71,6 +71,7 @@ struct CellApiConfig {
     std::int64_t owner_epoch = 0;
     // Bounded blocking-store executor threads. Zero selects a conservative default (2).
     std::uint32_t io_threads = 0;
+    std::uint32_t effective_io_threads() const noexcept { return io_threads == 0 ? 2u : io_threads; }
     bool enabled() const noexcept { return gateway != nullptr; }
 };
 

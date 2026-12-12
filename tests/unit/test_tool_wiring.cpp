@@ -7,6 +7,19 @@
 
 using namespace oly;
 
+TEST_CASE("Server rejects unbounded Cell storage threads before resource creation", "[api][cell][bounds]") {
+    api::ServerConfig cfg;
+    cfg.cell.io_threads = 65;
+    const auto result = api::Server::create(cfg);
+    REQUIRE_FALSE(result);
+    REQUIRE(result.error().code == "api:invalid-config");
+    REQUIRE(result.error().message.find("cell.io_threads") != std::string::npos);
+    cfg.cell.io_threads = 0;
+    REQUIRE(cfg.cell.effective_io_threads() == 2);
+    cfg.cell.io_threads = 64;
+    REQUIRE(cfg.cell.effective_io_threads() == 64);
+}
+
 TEST_CASE("Server 装配：工具面默认启用且声明就绪", "[api][tool][wiring]") {
     api::ServerConfig cfg;
     cfg.store_root = std::filesystem::temp_directory_path() / "oly-toolwiring-seg";

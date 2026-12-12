@@ -683,8 +683,7 @@ struct Server::Impl {
     explicit Impl(Server* s) : owner(s) {
         if (cfg().durable_message_receipts) strict_read_pool_ = std::make_unique<net::thread_pool>(1);
         if (cfg().cell.enabled()) {
-            const auto workers = cfg().cell.io_threads == 0 ? 2u : cfg().cell.io_threads;
-            cell_io_pool_ = std::make_unique<net::thread_pool>(workers);
+            cell_io_pool_ = std::make_unique<net::thread_pool>(cfg().cell.effective_io_threads());
         }
     }
 
@@ -6080,6 +6079,9 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
         return unexpected(err("api:invalid-config",
                               "api_io_threads must be in [1,256] (got " +
                                   std::to_string(cfg.api_io_threads) + ")"));
+    }
+    if (cfg.cell.io_threads > 64) {
+        return unexpected(err("api:invalid-config", "cell.io_threads must be in [0,64]"));
     }
     if (cfg.max_resident_sessions == 0 || cfg.max_resident_sessions > kMaxResidentPerShard) {
         return unexpected(err("api:invalid-config",

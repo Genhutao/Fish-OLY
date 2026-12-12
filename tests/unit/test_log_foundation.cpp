@@ -102,4 +102,13 @@ TEST_CASE("P25 线程预算表：总额核对 + 失配定位", "[app][budget]") 
     const auto bad_snap = b.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 0);
     REQUIRE(bad_snap.size() == 1);
     REQUIRE(bad_snap[0].name == "snapshot_writer");
+
+    const auto storage = app::ThreadBudget::standard(2, 2, 0, 0, 0, 0, 0, 3, 1, 1);
+    REQUIRE(storage.total() == b.total() + 5);
+    REQUIRE(storage.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 3, 1, 1).empty());
+    const auto missing = storage.check(1, 2, 2, 1, 1, 1);
+    REQUIRE(missing.size() == 3);
+    REQUIRE(missing[0].name == "cell_io");
+    REQUIRE(missing[1].name == "strict_read");
+    REQUIRE(missing[2].name == "task_storage");
 }

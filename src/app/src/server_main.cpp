@@ -903,11 +903,15 @@ int run_server(const int argc, char** argv) {
         const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads,
                                                        gdeps.loop_count, llm_io_threads,
                                                        compute_threads, archive_threads,
-                                                       replica_threads);
+                                                       replica_threads,
+                                                       cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
+                                                       cfg.durable_message_receipts ? 1 : 0);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
-                                     replica_threads);
+                                     replica_threads,
+                                     cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
+                                     cfg.durable_message_receipts ? 1 : 0);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
