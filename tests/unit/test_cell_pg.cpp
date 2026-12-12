@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -533,6 +534,111 @@ void set_lifecycle(Fixture& fixture, const World& world, const char* lifecycle,
                "policy_revision = $4, state_revision = state_revision + 1 "
                "WHERE tenant_id = $1 AND stream_id = $2",
                args);
+}
+
+struct TaskSeed {
+    Command command;
+    TaskId task;
+    TicketId ticket;
+    StreamVersion version;
+};
+
+// Creates one durable task (plus its outbox and charge reservation) through the ordinary
+// admit/commit path so the claim tests start from a real ready row.
+TaskSeed seed_task(Fixture& fixture, const World& world, std::string_view text) {
+    auto command = new_command(fixture, world, world.now_ms, world.now_ms + 60000, text);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(
+        fixture.store->admit(admission_for(world, command, world.version, world.now_ms))));
+
+    ChargeReservation reservation;
+    reservation.ticket = fixture.next_id<TicketId>();
+    reservation.principal = world.writer;
+    reservation.unit = "credit";
+    reservation.amount = 10;
+
+    BatchOptions options;
+    options.full = true;
+    options.facts = 0;
+    options.reservation = reservation;
+    auto batch = make_batch(fixture, world, command, world.version, world.now_ms, options);
+    auto outcome = fixture.store->commit(batch);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(outcome));
+    const auto& confirmed = std::get<ConfirmedReceipt>(outcome);
+    REQUIRE(confirmed.receipt.result_version);
+
+    TaskSeed seed;
+    seed.command = command;
+    seed.task = batch.tasks[0].id;
+    seed.ticket = reservation.ticket;
+    seed.version = *confirmed.receipt.result_version;
+    return seed;
+}
+
+struct TaskSnapshot {
+    std::string state;
+    std::int64_t generation{};
+    std::int64_t attempt{};
+    std::int64_t partition_id{};
+    std::optional<std::int64_t> claim_until;
+    std::string result_hex;
+};
+
+TaskSnapshot task_snapshot(PGconn* conn, const World& world, TaskId task) {
+    Args args;
+    args.add_id(world.stream.tenant);
+    args.add_id(task);
+    auto row = run_params(conn,
+        "SELECT state::text, generation, attempt, partition_id, claim_until_ms, "
+        "coalesce(encode(result, 'hex'), '') FROM oly_cell.tasks "
+        "WHERE tenant_id = $1 AND task_id = $2",
+        args);
+    REQUIRE(PQntuples(row) == 1);
+    TaskSnapshot out;
+    out.state = text_at(row, 0, 0);
+    out.generation = i64_at(row, 0, 1);
+    out.attempt = i64_at(row, 0, 2);
+    out.partition_id = i64_at(row, 0, 3);
+    if (!PQgetisnull(row, 0, 4)) out.claim_until = i64_at(row, 0, 4);
+    out.result_hex = text_at(row, 0, 5);
+    return out;
+}
+
+std::optional<std::string> attempt_state(PGconn* conn, const World& world, TaskId task,
+                                         std::int64_t attempt) {
+    Args args;
+    args.add_id(world.stream.tenant);
+    args.add_id(task);
+    args.add_i64(attempt);
+    auto row = run_params(conn,
+        "SELECT state::text FROM oly_cell.task_attempts "
+        "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3",
+        args);
+    if (PQntuples(row) == 0) return std::nullopt;
+    REQUIRE(PQntuples(row) == 1);
+    return text_at(row, 0, 0);
+}
+
+const TaskClaim* find_claim(const std::vector<TaskClaim>& claims, TaskId task) {
+    for (const auto& claim : claims) {
+        if (claim.task.id == task) return &claim;
+    }
+    return nullptr;
+}
+
+void insert_dispatch_intent(PGconn* conn, const World& world, TaskId task, std::int64_t generation,
+                            std::int64_t attempt, std::int64_t intent_at) {
+    Args args;
+    args.add_id(world.stream.tenant);
+    args.add_id(task);
+    args.add_i64(attempt);
+    args.add_i64(generation);
+    args.add_i64(intent_at);
+    run_params(conn,
+        "INSERT INTO oly_cell.task_attempts "
+        "(tenant_id, task_id, attempt, generation, state, supplier, effect_key, "
+        "supplier_supports_idempotency, dispatch_intent_at_ms) "
+        "VALUES ($1, $2, $3, $4, 'dispatching', 'test-supplier', 'effect-key', false, $5)",
+        args);
 }
 
 } // namespace
@@ -1231,4 +1337,313 @@ TEST_CASE("PostgreSQL history pagination is ACL-checked, bounded and fixed at an
     auto invalid_page = fixture->store->history(invalid);
     REQUIRE_FALSE(invalid_page);
     REQUIRE(invalid_page.error().code == "cell.history_bound_invalid");
+}
+
+TEST_CASE("PostgreSQL claim_due leases a due task with fresh generation and attempt",
+          "[integration][cell_pg][task_claim][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto world = seed_world(*fixture);
+    auto seed = seed_task(*fixture, world, "claim-due");
+    const std::int64_t now = world.now_ms;
+    const std::int64_t until = now + 60000;
+
+    auto claims = fixture->store->claim_due(world.partition, world.epoch, UnixMillis{now},
+                                            UnixMillis{until}, 64);
+    REQUIRE(claims);
+    const TaskClaim* claim = find_claim(*claims, seed.task);
+    REQUIRE(claim != nullptr);
+    REQUIRE(claim->generation == Generation{2});
+    REQUIRE(claim->claim_until == UnixMillis{until});
+    REQUIRE(claim->task.id == seed.task);
+    REQUIRE(claim->task.stream == world.stream);
+    REQUIRE(claim->task.state == TaskState::claimed);
+    REQUIRE(claim->task.generation == Generation{2});
+    REQUIRE(claim->task.attempt == Attempt{1});
+    REQUIRE(claim->task.ready_at == UnixMillis{now});
+    REQUIRE(claim->task.ticket == seed.ticket);
+    REQUIRE(claim->task.input == bytes_of("task-input"));
+    require_evidence(claim->evidence);
+    REQUIRE(claim->evidence.role_generation == Generation{world.epoch.value});
+
+    auto snapshot = task_snapshot(fixture->conn, world, seed.task);
+    REQUIRE(snapshot.state == "claimed");
+    REQUIRE(snapshot.generation == 2);
+    REQUIRE(snapshot.attempt == 1);
+    REQUIRE(snapshot.claim_until == until);
+    REQUIRE(snapshot.result_hex.empty());
+
+    // A subsequent claim cannot return the leased row again.
+    auto again = fixture->store->claim_due(world.partition, world.epoch, UnixMillis{now},
+                                           UnixMillis{until}, 64);
+    REQUIRE(again);
+    REQUIRE(find_claim(*again, seed.task) == nullptr);
+}
+
+TEST_CASE("PostgreSQL claim_due fences a stale partition epoch",
+          "[integration][cell_pg][task_claim][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto world = seed_world(*fixture);
+    auto seed = seed_task(*fixture, world, "claim-fence");
+    const std::int64_t now = world.now_ms;
+    const std::int64_t until = now + 60000;
+
+    auto fenced = fixture->store->claim_due(world.partition,
+                                            OwnerEpoch{world.epoch.value + 1}, UnixMillis{now},
+                                            UnixMillis{until}, 8);
+    REQUIRE_FALSE(fenced);
+    REQUIRE(fenced.error().code == "cell.stale_owner");
+
+    auto snapshot = task_snapshot(fixture->conn, world, seed.task);
+    REQUIRE(snapshot.state == "ready");
+    REQUIRE(snapshot.generation == 1);
+    REQUIRE(snapshot.attempt == 0);
+    REQUIRE(!snapshot.claim_until);
+
+    auto claims = fixture->store->claim_due(world.partition, world.epoch, UnixMillis{now},
+                                            UnixMillis{until}, 8);
+    REQUIRE(claims);
+    REQUIRE(find_claim(*claims, seed.task) != nullptr);
+}
+
+TEST_CASE("PostgreSQL concurrent claim_due never double-claims a task",
+          "[integration][cell_pg][task_claim][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto world = seed_world(*fixture);
+    auto seed = seed_task(*fixture, world, "claim-concurrent");
+    const std::int64_t now = world.now_ms;
+    const std::int64_t until = now + 60000;
+
+    PostgresStoreOptions options;
+    options.connection_string = fixture->dsn;
+    options.connect_timeout_seconds = 10;
+    options.statement_timeout_ms = 30000;
+    options.lock_timeout_ms = 5000;
+    options.verify_schema = true;
+    auto other_store = PostgresCellStore::open(options);
+    REQUIRE(other_store);
+    PostgresCellStore& second = *(*other_store);
+
+    const auto claim = [&](PostgresCellStore& store) {
+        return store.claim_due(world.partition, world.epoch, UnixMillis{now}, UnixMillis{until},
+                               64);
+    };
+    auto first_future = std::async(std::launch::async, [&] { return claim(*fixture->store); });
+    auto second_future = std::async(std::launch::async, [&] { return claim(second); });
+    auto first = first_future.get();
+    auto second_result = second_future.get();
+    REQUIRE(first);
+    REQUIRE(second_result);
+
+    const TaskClaim* left = find_claim(*first, seed.task);
+    const TaskClaim* right = find_claim(*second_result, seed.task);
+    REQUIRE((left == nullptr) != (right == nullptr));
+    const TaskClaim& winner = left ? *left : *right;
+    REQUIRE(winner.generation == Generation{2});
+    REQUIRE(winner.task.attempt == Attempt{1});
+    REQUIRE(winner.task.state == TaskState::claimed);
+
+    auto snapshot = task_snapshot(fixture->conn, world, seed.task);
+    REQUIRE(snapshot.state == "claimed");
+    REQUIRE(snapshot.generation == 2);
+    REQUIRE(snapshot.attempt == 1);
+}
+
+TEST_CASE("PostgreSQL recover_claim returns an unrecorded attempt to ready",
+          "[integration][cell_pg][task_recover][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto world = seed_world(*fixture);
+    auto seed = seed_task(*fixture, world, "recover-ready");
+    const std::int64_t now = world.now_ms;
+    const std::int64_t until = now + 60000;
+
+    auto claims = fixture->store->claim_due(world.partition, world.epoch, UnixMillis{now},
+                                            UnixMillis{until}, 64);
+    REQUIRE(claims);
+    const TaskClaim* claim = find_claim(*claims, seed.task);
+    REQUIRE(claim != nullptr);
+    REQUIRE(claim->generation == Generation{2});
+
+    auto stale = fixture->store->recover_claim(seed.task, world.stream, Generation{1},
+                                               UnixMillis{until});
+    REQUIRE_FALSE(stale);
+    REQUIRE(stale.error().code == "cell.stale_generation");
+
+    auto early = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+                                               UnixMillis{until - 1});
+    REQUIRE_FALSE(early);
+    REQUIRE(early.error().code == "cell.claim_not_expired");
+
+    auto recovered = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+                                                   UnixMillis{until});
+    REQUIRE(recovered);
+    REQUIRE(!attempt_state(fixture->conn, world, seed.task, 1).has_value());
+
+    auto snapshot = task_snapshot(fixture->conn, world, seed.task);
+    REQUIRE(snapshot.state == "ready");
+    REQUIRE(snapshot.generation == 3);
+    REQUIRE(snapshot.attempt == 1);
+    REQUIRE(!snapshot.claim_until);
+
+    // The safe ready row can be claimed again with another generation/attempt bump.
+    auto reclaimed = fixture->store->claim_due(world.partition, world.epoch,
+                                               UnixMillis{now + 1}, UnixMillis{until + 60000},
+                                               64);
+    REQUIRE(reclaimed);
+    const TaskClaim* next = find_claim(*reclaimed, seed.task);
+    REQUIRE(next != nullptr);
+    REQUIRE(next->generation == Generation{4});
+    REQUIRE(next->task.attempt == Attempt{2});
+}
+
+TEST_CASE("PostgreSQL recover_claim marks a dispatched attempt unknown and keeps the charge",
+          "[integration][cell_pg][task_recover][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto world = seed_world(*fixture);
+    auto seed = seed_task(*fixture, world, "recover-unknown");
+    const std::int64_t now = world.now_ms;
+    const std::int64_t until = now + 60000;
+
+    auto claims = fixture->store->claim_due(world.partition, world.epoch, UnixMillis{now},
+                                            UnixMillis{until}, 64);
+    REQUIRE(claims);
+    const TaskClaim* claim = find_claim(*claims, seed.task);
+    REQUIRE(claim != nullptr);
+    REQUIRE(claim->generation == Generation{2});
+
+    // A dispatch-intent row recorded before the external call makes expiry ambiguous.
+    insert_dispatch_intent(fixture->conn, world, seed.task, 2, 1, now);
+
+    auto recovered = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+                                                   UnixMillis{until});
+    REQUIRE(recovered);
+
+    auto snapshot = task_snapshot(fixture->conn, world, seed.task);
+    REQUIRE(snapshot.state == "unknown");
+    REQUIRE(snapshot.generation == 2);
+    REQUIRE(snapshot.attempt == 1);
+    REQUIRE(attempt_state(fixture->conn, world, seed.task, 1) ==
+            std::optional<std::string>{"dispatching"});
+
+    Args charge;
+    charge.add_id(world.stream.tenant);
+    charge.add_id(seed.ticket);
+    auto charge_row = run_params(fixture->conn,
+        "SELECT state::text, actual_amount, settled_at_ms FROM oly_cell.charge_reservations "
+        "WHERE tenant_id = $1 AND ticket_id = $2",
+        charge);
+    REQUIRE(PQntuples(charge_row) == 1);
+    REQUIRE(text_at(charge_row, 0, 0) == "reserved");
+    REQUIRE(PQgetisnull(charge_row, 0, 1));
+    REQUIRE(PQgetisnull(charge_row, 0, 2));
+
+    Args quota;
+    quota.add_id(world.stream.tenant);
+    quota.add_i32(static_cast<std::int32_t>(world.partition.value));
+    quota.add_id(world.writer);
+    auto quota_row = run_params(fixture->conn,
+        "SELECT reserved_amount, used_amount FROM oly_cell.quota_accounts "
+        "WHERE tenant_id = $1 AND partition_id = $2 AND principal_id = $3 AND unit = 'credit'",
+        quota);
+    REQUIRE(PQntuples(quota_row) == 1);
+    REQUIRE(i64_at(quota_row, 0, 0) == 10);
+    REQUIRE(i64_at(quota_row, 0, 1) == 0);
+
+    auto again = fixture->store->recover_claim(seed.task, world.stream, Generation{2},
+                                               UnixMillis{until + 1});
+    REQUIRE_FALSE(again);
+    REQUIRE(again.error().code == "cell.claim_not_reclaimable");
+}
+
+TEST_CASE("PostgreSQL install_result commits receipt, facts and terminal task together",
+          "[integration][cell_pg][task_result][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    auto world = seed_world(*fixture);
+    auto seed = seed_task(*fixture, world, "install-result");
+    const std::int64_t now = world.now_ms;
+    const std::int64_t until = now + 60000;
+
+    auto claims = fixture->store->claim_due(world.partition, world.epoch, UnixMillis{now},
+                                            UnixMillis{until}, 64);
+    REQUIRE(claims);
+    const TaskClaim* claim = find_claim(*claims, seed.task);
+    REQUIRE(claim != nullptr);
+    REQUIRE(claim->generation == Generation{2});
+
+    // Persisted dispatch boundary before the external call.
+    insert_dispatch_intent(fixture->conn, world, seed.task, 2, 1, now);
+    Args dispatch;
+    dispatch.add_id(world.stream.tenant);
+    dispatch.add_id(seed.task);
+    run_params(fixture->conn,
+               "UPDATE oly_cell.tasks SET state = 'dispatching' "
+               "WHERE tenant_id = $1 AND task_id = $2",
+               dispatch);
+    REQUIRE(task_snapshot(fixture->conn, world, seed.task).state == "dispatching");
+
+    auto result_command = new_command(*fixture, world, now, now + 60000, "install-result-cmd");
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(
+        fixture->store->admit(admission_for(world, result_command, seed.version, now))));
+
+    BatchOptions options;
+    options.facts = 1;
+    options.state = "state-after-task";
+    auto batch = make_batch(*fixture, world, result_command, seed.version, now, options);
+
+    // A stale stream version rolls back the task terminalization in the same transaction.
+    auto stale = batch;
+    stale.guard.expected.state = Revision{99};
+    auto rejected = fixture->store->install_result(stale, seed.task, Generation{2});
+    REQUIRE(std::holds_alternative<NotCommitted>(rejected));
+    REQUIRE(std::get<NotCommitted>(rejected).reason.code == "cell.version_conflict");
+    REQUIRE(task_snapshot(fixture->conn, world, seed.task).state == "dispatching");
+    REQUIRE(receipt_state(fixture->conn, result_command) == "accepted");
+    REQUIRE(head_field(fixture->conn, world, "head_seq") == seed.version.head.value);
+
+    auto outcome = fixture->store->install_result(batch, seed.task, Generation{2});
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(outcome));
+    const auto& confirmed = std::get<ConfirmedReceipt>(outcome);
+    REQUIRE_FALSE(confirmed.replayed);
+    REQUIRE(confirmed.receipt.state == CommandState::committed);
+    REQUIRE(confirmed.receipt.result_version);
+    REQUIRE(confirmed.receipt.result_version->head ==
+            Sequence{seed.version.head.value + 1});
+    require_evidence(confirmed.evidence);
+
+    auto snapshot = task_snapshot(fixture->conn, world, seed.task);
+    REQUIRE(snapshot.state == "terminal");
+    REQUIRE(snapshot.generation == 2);
+    REQUIRE(snapshot.attempt == 1);
+    REQUIRE(!snapshot.claim_until);
+    REQUIRE(snapshot.result_hex == hex_of(batch.result));
+    REQUIRE(attempt_state(fixture->conn, world, seed.task, 1) ==
+            std::optional<std::string>{"terminal"});
+    REQUIRE(receipt_state(fixture->conn, result_command) == "committed");
+    REQUIRE(head_field(fixture->conn, world, "head_seq") ==
+            seed.version.head.value + 1);
+
+    Args facts;
+    facts.add_id(world.stream.tenant);
+    facts.add_id(world.stream.stream);
+    auto fact_row = run_params(fixture->conn,
+        "SELECT count(*), min(seq), max(seq) FROM oly_cell.facts "
+        "WHERE tenant_id = $1 AND stream_id = $2",
+        facts);
+    REQUIRE(i64_at(fact_row, 0, 0) == 1);
+    REQUIRE(i64_at(fact_row, 0, 1) == seed.version.head.value + 1);
+    REQUIRE(i64_at(fact_row, 0, 2) == seed.version.head.value + 1);
+
+    // Replaying the same receipt is idempotent, while a stale generation is fenced.
+    auto replay = fixture->store->install_result(batch, seed.task, Generation{2});
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(replay));
+    REQUIRE(std::get<ConfirmedReceipt>(replay).replayed);
+
+    auto stale_generation = fixture->store->install_result(batch, seed.task, Generation{1});
+    REQUIRE(std::holds_alternative<NotCommitted>(stale_generation));
+    REQUIRE(std::get<NotCommitted>(stale_generation).reason.code == "cell.stale_generation");
 }

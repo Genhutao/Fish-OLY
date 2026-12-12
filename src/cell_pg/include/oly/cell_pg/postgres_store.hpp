@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -72,7 +73,7 @@ enum class PgCommitObservation { confirmed, not_committed, unknown };
 PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool connection_healthy,
                                              bool transaction_idle, std::string_view sqlstate);
 
-class PostgresCellStore final : public CellStore {
+class PostgresCellStore final : public CellStore, public TaskStore {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -87,6 +88,26 @@ public:
     WriteOutcome commit(const CommitBatch& batch) override;
     Result<ReceiptLookup> lookup(const CommandIdentity& identity, PrincipalId reader) override;
     Result<HistoryPage> history(const HistoryPageRequest& request) override;
+
+    // Durable task claim. Every claim is a real row-locked transaction:
+    //  * the partition must be ACTIVE at the supplied epoch, otherwise cell.stale_owner;
+    //  * ready tasks are selected in (ready_at, task_id) order with FOR UPDATE SKIP LOCKED;
+    //  * state becomes claimed with generation+1, attempt+1 and claim_until;
+    //  * a lost COMMIT reply is an explicit cell.commit_unknown error, never a claim.
+    Result<std::vector<TaskClaim>> claim_due(PartitionId partition, OwnerEpoch epoch,
+                                             UnixMillis now, UnixMillis claim_until,
+                                             std::uint32_t limit) override;
+    // Atomically commits the result batch and terminalizes the task in the SAME transaction.
+    // The task row is locked and validated (stream, current generation, non-terminal state)
+    // before COMMIT; a stale generation/stage rolls the whole batch back. A replay of an
+    // already-terminal receipt terminates the still-pending task if its generation matches.
+    WriteOutcome install_result(const CommitBatch& result, TaskId task,
+                                Generation generation) override;
+    // Expiry alone never proves safe redispatch: if a dispatch-intent attempt row exists the
+    // task becomes unknown (claimed -> dispatching -> unknown) and its charge reservation is
+    // retained. Only an attempt with no recorded dispatch intent returns to ready.
+    Result<void> recover_claim(TaskId task, const StreamKey& stream,
+                               Generation expected, UnixMillis now) override;
 
     // Genesis/create-stream. Exactly one of {new stream, idempotent replay} can succeed;
     // an existing stream under another identity/digest is not overwritten.
@@ -104,6 +125,15 @@ public:
 private:
     struct Impl;
     explicit PostgresCellStore(std::unique_ptr<Impl> impl);
+
+    // Optional task termination folded into one CommitBatch transaction. The whole
+    // business commit is rolled back if the task cannot be terminalized at the same point.
+    struct TaskTermination {
+        TaskId task;
+        Generation generation;
+    };
+    WriteOutcome commit_batch(const CommitBatch& batch,
+                              const std::optional<TaskTermination>& termination);
 
     std::unique_ptr<Impl> impl_;
 };

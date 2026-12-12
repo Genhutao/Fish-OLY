@@ -896,6 +896,52 @@ constexpr const char* kOutboxInsertSql =
     "tenant_id, outbox_id, stream_id, partition_id, origin_principal_id, origin_action, "
     "origin_command_id, task_id, generation, state, effect_key, payload, claim_until_ms) "
     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 'pending', $9, $10, NULL)";
+
+// Task claim/recovery protocol. Due tasks are locked with SKIP LOCKED so two owners
+// cannot claim the same row; ORDER BY makes batches deterministic. A claim must bump
+// both generation and attempt, which the schema trigger rechecks.
+constexpr const char* kDueTaskSelectSql =
+    "SELECT tenant_id, task_id, stream_id, origin_command_id, partition_id, generation, "
+    "attempt, ready_at_ms, execution_deadline_ms, ticket_id, input FROM oly_cell.tasks "
+    "WHERE partition_id = $1 AND state = 'ready' AND ready_at_ms <= $2 "
+    "AND (execution_deadline_ms IS NULL OR execution_deadline_ms > $2) "
+    "ORDER BY ready_at_ms, task_id LIMIT $3 FOR UPDATE SKIP LOCKED";
+constexpr const char* kTaskClaimSql =
+    "UPDATE oly_cell.tasks SET state = 'claimed', generation = $3, attempt = $4, "
+    "claim_until_ms = $5 WHERE tenant_id = $1 AND task_id = $2 AND state = 'ready' "
+    "AND generation = $6 RETURNING generation";
+constexpr const char* kTaskLockSql =
+    "SELECT stream_id, partition_id, state::text, generation, attempt, claim_until_ms "
+    "FROM oly_cell.tasks WHERE tenant_id = $1 AND task_id = $2 FOR UPDATE";
+constexpr const char* kAttemptReadSql =
+    "SELECT state::text FROM oly_cell.task_attempts "
+    "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3";
+constexpr const char* kAttemptResolveSql =
+    "UPDATE oly_cell.task_attempts SET state = $4::oly_cell.task_state, result = $5 "
+    "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3 RETURNING 1";
+constexpr const char* kAttemptTerminalSql =
+    "UPDATE oly_cell.task_attempts SET state = 'terminal' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND attempt = $3 RETURNING 1";
+constexpr const char* kTaskReclaimReadySql =
+    "UPDATE oly_cell.tasks SET state = 'ready', generation = $3, claim_until_ms = NULL "
+    "WHERE tenant_id = $1 AND task_id = $2 AND state = 'claimed' AND generation = $4 "
+    "RETURNING generation";
+constexpr const char* kTaskClaimToDispatchingSql =
+    "UPDATE oly_cell.tasks SET state = 'dispatching' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND state = 'claimed' AND generation = $3 "
+    "RETURNING generation";
+constexpr const char* kTaskDispatchingToUnknownSql =
+    "UPDATE oly_cell.tasks SET state = 'unknown' "
+    "WHERE tenant_id = $1 AND task_id = $2 AND state = 'dispatching' AND generation = $3 "
+    "RETURNING generation";
+constexpr const char* kTaskInstallResultSql =
+    "UPDATE oly_cell.tasks SET state = 'result', result = $4 "
+    "WHERE tenant_id = $1 AND task_id = $2 AND generation = $3 "
+    "AND state = $5::oly_cell.task_state RETURNING generation";
+constexpr const char* kTaskInstallTerminalSql =
+    "UPDATE oly_cell.tasks SET state = 'terminal', result = $4, claim_until_ms = NULL "
+    "WHERE tenant_id = $1 AND task_id = $2 AND generation = $3 "
+    "AND state IN ('claimed', 'result') RETURNING generation";
 constexpr const char* kHistoryFactsSql =
     "SELECT tenant_id, stream_id, seq, event_id, origin_principal_id, origin_action, "
     "origin_command_id, schema_version, kind, caused_by, payload FROM oly_cell.facts "
@@ -997,6 +1043,121 @@ Result<void> check_issuer_window(PGconn* conn, const CommandIdentity& identity) 
     }
     if (*now >= identity.admission_until.value) {
         return unexpected(err("cell.identity_expired"));
+    }
+    return {};
+}
+
+// Locks the task row and terminalizes it inside the caller's transaction. A generation
+// mismatch or a non-installable state rejects the whole result batch, so facts, receipt and
+// task state are never committed partially. A task_attempts row for the current attempt is
+// resolved (dispatching/unknown -> result -> terminal) when present; its dispatch-intent
+// fields are immutable and remain the reconciliation evidence.
+Result<void> terminate_task_for_install(PGconn* conn, const StreamKey& stream, TaskId task_id,
+                                        Generation expected,
+                                        const std::vector<std::byte>& result_bytes,
+                                        bool allow_already_terminal) {
+    Params task_params;
+    task_params.add_id(stream.tenant);
+    task_params.add_id(task_id);
+    auto row = exec_params(conn, kTaskLockSql, task_params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.task_missing", task_id.str()));
+    }
+    auto stream_id = id_at<StreamId>(row->get(), 0, 0);
+    auto partition_id = i64_at(row->get(), 0, 1);
+    const std::string state = text_at(row->get(), 0, 2);
+    auto generation = i64_at(row->get(), 0, 3);
+    auto attempt = i64_at(row->get(), 0, 4);
+    if (!stream_id) return unexpected(stream_id.error());
+    if (!partition_id) return unexpected(partition_id.error());
+    if (!generation) return unexpected(generation.error());
+    if (!attempt) return unexpected(attempt.error());
+    if (*stream_id != stream.stream) {
+        return unexpected(err("cell.task_scope_mismatch", task_id.str()));
+    }
+    if (*partition_id != static_cast<std::int64_t>(partition_for(stream).value)) {
+        return unexpected(err("cell.storage_corrupt", "task partition does not match stream"));
+    }
+    if (*generation <= 0 || *attempt < 0) {
+        return unexpected(err("cell.storage_corrupt", "invalid task generation/attempt"));
+    }
+    if (*generation != expected.value) {
+        return unexpected(err("cell.stale_generation", task_id.str()));
+    }
+    if (state == "terminal") {
+        // A terminal task can only be acknowledged by a replay of the receipt that
+        // installed that result; a fresh result batch must not attach a second outcome.
+        if (allow_already_terminal) return {};
+        return unexpected(err("cell.task_not_installable", "task is already terminal"));
+    }
+    if (state != "claimed" && state != "dispatching" && state != "unknown" && state != "result") {
+        return unexpected(err("cell.task_not_installable", state));
+    }
+
+    Params attempt_params;
+    attempt_params.add_id(stream.tenant);
+    attempt_params.add_id(task_id);
+    attempt_params.add_i64(*attempt);
+    auto attempt_row = exec_params(conn, kAttemptReadSql, attempt_params);
+    if (!attempt_row) return unexpected(attempt_row.error());
+    const bool has_attempt = PQntuples(*attempt_row) == 1;
+    if (has_attempt) {
+        const std::string attempt_state = text_at(attempt_row->get(), 0, 0);
+        if (attempt_state == "dispatching" || attempt_state == "unknown") {
+            Params update;
+            update.add_id(stream.tenant);
+            update.add_id(task_id);
+            update.add_i64(*attempt);
+            update.add("result");
+            update.add_bytes(result_bytes);
+            auto resolved = exec_params(conn, kAttemptResolveSql, update);
+            if (!resolved) return unexpected(resolved.error());
+            if (PQntuples(*resolved) != 1) {
+                return unexpected(err("cell.storage_corrupt", "attempt result transition failed"));
+            }
+        } else if (attempt_state != "result" && attempt_state != "terminal") {
+            return unexpected(err("cell.storage_corrupt", "unknown attempt state"));
+        }
+    }
+
+    // dispatching/unknown cannot jump to terminal directly: the trigger requires the
+    // result state first. claimed and result can terminalize in one step.
+    if (state == "dispatching" || state == "unknown") {
+        Params update;
+        update.add_id(stream.tenant);
+        update.add_id(task_id);
+        update.add_i64(*generation);
+        update.add_bytes(result_bytes);
+        update.add(state);
+        auto intermediate = exec_params(conn, kTaskInstallResultSql, update);
+        if (!intermediate) return unexpected(intermediate.error());
+        if (PQntuples(*intermediate) != 1) {
+            return unexpected(err("cell.storage_corrupt", "task result transition failed"));
+        }
+    }
+    Params terminal;
+    terminal.add_id(stream.tenant);
+    terminal.add_id(task_id);
+    terminal.add_i64(*generation);
+    terminal.add_bytes(result_bytes);
+    auto finalized = exec_params(conn, kTaskInstallTerminalSql, terminal);
+    if (!finalized) return unexpected(finalized.error());
+    if (PQntuples(*finalized) != 1) {
+        return unexpected(err("cell.storage_corrupt", "task terminal transition failed"));
+    }
+    if (has_attempt) {
+        // Terminal task => its recorded attempt is resolved too, so receipt GC is not
+        // blocked by an unresolved dispatch row.
+        Params attempt_terminal;
+        attempt_terminal.add_id(stream.tenant);
+        attempt_terminal.add_id(task_id);
+        attempt_terminal.add_i64(*attempt);
+        auto attempt_finalized = exec_params(conn, kAttemptTerminalSql, attempt_terminal);
+        if (!attempt_finalized) return unexpected(attempt_finalized.error());
+        if (PQntuples(*attempt_finalized) != 1) {
+            return unexpected(err("cell.storage_corrupt", "attempt terminal transition failed"));
+        }
     }
     return {};
 }
@@ -1332,12 +1493,25 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
 }
 
 WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
+    return commit_batch(batch, std::nullopt);
+}
+
+WriteOutcome PostgresCellStore::install_result(const CommitBatch& result, TaskId task,
+                                               Generation generation) {
+    return commit_batch(result, TaskTermination{task, generation});
+}
+
+WriteOutcome PostgresCellStore::commit_batch(const CommitBatch& batch,
+                                             const std::optional<TaskTermination>& termination) {
     auto shape = validate_batch(batch);
     if (!shape) return NotCommitted{shape.error()};
     auto identity_shape = validate_identity_shape(batch.identity);
     if (!identity_shape) return NotCommitted{identity_shape.error()};
     auto required = check_required_permissions(batch.guard.required_permissions);
     if (!required) return NotCommitted{required.error()};
+    if (termination && (termination->task.is_nil() || termination->generation.value <= 0)) {
+        return NotCommitted{err("cell.invalid_task", "invalid task termination scope")};
+    }
 
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto connected = impl_->ensure_connected();
@@ -1410,6 +1584,12 @@ WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
 
     // Replays return the original receipt/result regardless of later stream versions.
     if (is_terminal(row->receipt.state)) {
+        if (termination) {
+            auto terminated = terminate_task_for_install(
+                conn, key.resource, termination->task, termination->generation, batch.result,
+                true);
+            if (!terminated) return reject(terminated.error());
+        }
         auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
         if (!evidence) return reject(evidence.error());
         auto attempt = try_commit(conn);
@@ -1641,6 +1821,12 @@ WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
         if (!inserted) return reject(inserted.error());
     }
 
+    if (termination) {
+        auto terminated = terminate_task_for_install(
+            conn, key.resource, termination->task, termination->generation, batch.result, false);
+        if (!terminated) return reject(terminated.error());
+    }
+
     auto evidence = collect_evidence(conn, impl_->conn->instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return reject(evidence.error());
     auto attempt = try_commit(conn);
@@ -1662,6 +1848,279 @@ WriteOutcome PostgresCellStore::commit(const CommitBatch& batch) {
     row->receipt.result = batch.result;
     row->receipt.reconciliation_pending = false;
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
+}
+
+Result<std::vector<TaskClaim>> PostgresCellStore::claim_due(PartitionId partition,
+                                                            OwnerEpoch epoch, UnixMillis now,
+                                                            UnixMillis claim_until,
+                                                            std::uint32_t limit) {
+    if (partition.value >= virtual_partition_count) {
+        return unexpected(err("cell.invalid_partition", "partition out of range"));
+    }
+    if (epoch.value <= 0) {
+        return unexpected(err("cell.invalid_owner_epoch"));
+    }
+    if (now.value < 0 || claim_until.value <= now.value) {
+        return unexpected(err("cell.invalid_claim", "claim window must end after now"));
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<TaskClaim>> {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return fail(owner_epoch.error());
+    if (!phase) return fail(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != epoch.value) {
+        return fail(err("cell.stale_owner"));
+    }
+
+    Params due_params;
+    due_params.add_i32(static_cast<std::int32_t>(partition.value));
+    due_params.add_i64(now.value);
+    due_params.add_i64(static_cast<std::int64_t>(limit));
+    auto due = exec_params(conn, kDueTaskSelectSql, due_params);
+    if (!due) return fail(due.error());
+
+    std::vector<TaskClaim> claims;
+    claims.reserve(static_cast<std::size_t>(PQntuples(*due)));
+    for (int row_index = 0; row_index < PQntuples(*due); ++row_index) {
+        auto tenant = id_at<TenantId>(due->get(), row_index, 0);
+        auto task = id_at<TaskId>(due->get(), row_index, 1);
+        auto stream_id = id_at<StreamId>(due->get(), row_index, 2);
+        auto origin = id_at<CommandId>(due->get(), row_index, 3);
+        auto row_partition = i64_at(due->get(), row_index, 4);
+        auto due_generation = i64_at(due->get(), row_index, 5);
+        auto due_attempt = i64_at(due->get(), row_index, 6);
+        auto ready_at = i64_at(due->get(), row_index, 7);
+        auto deadline = optional_i64_at(due->get(), row_index, 8);
+        auto input = bytea_at(due->get(), row_index, 10);
+        if (!tenant) return fail(tenant.error());
+        if (!task) return fail(task.error());
+        if (!stream_id) return fail(stream_id.error());
+        if (!origin) return fail(origin.error());
+        if (!row_partition) return fail(row_partition.error());
+        if (!due_generation) return fail(due_generation.error());
+        if (!due_attempt) return fail(due_attempt.error());
+        if (!ready_at) return fail(ready_at.error());
+        if (!deadline) return fail(deadline.error());
+        if (!input) return fail(input.error());
+        if (*row_partition != static_cast<std::int64_t>(partition.value)) {
+            return fail(err("cell.storage_corrupt", "task row escaped its partition"));
+        }
+        constexpr auto counter_max = std::numeric_limits<std::int64_t>::max();
+        if (*due_generation <= 0 || *due_generation == counter_max ||
+            *due_attempt < 0 || *due_attempt == counter_max) {
+            return fail(err("cell.counter_exhausted", "task generation/attempt cannot advance"));
+        }
+        const std::int64_t new_generation = *due_generation + 1;
+        const std::int64_t new_attempt = *due_attempt + 1;
+
+        Params claim_params;
+        claim_params.add_id(*tenant);
+        claim_params.add_id(*task);
+        claim_params.add_i64(new_generation);
+        claim_params.add_i64(new_attempt);
+        claim_params.add_i64(claim_until.value);
+        claim_params.add_i64(*due_generation);
+        auto claimed = exec_params(conn, kTaskClaimSql, claim_params);
+        if (!claimed) return fail(claimed.error());
+        if (PQntuples(*claimed) != 1) {
+            return fail(err("cell.claim_conflict", "task claim row was not updated"));
+        }
+
+        TaskClaim claim;
+        claim.task.id = *task;
+        claim.task.stream = {*tenant, *stream_id};
+        claim.task.origin = *origin;
+        claim.task.state = TaskState::claimed;
+        claim.task.generation = Generation{new_generation};
+        claim.task.attempt = Attempt{new_attempt};
+        claim.task.ready_at = UnixMillis{*ready_at};
+        if (*deadline) claim.task.execution_deadline = UnixMillis{**deadline};
+        if (!PQgetisnull(due->get(), row_index, 9)) {
+            auto ticket = id_at<TicketId>(due->get(), row_index, 9);
+            if (!ticket) return fail(ticket.error());
+            claim.task.ticket = *ticket;
+        }
+        claim.task.input = std::move(*input);
+        claim.generation = Generation{new_generation};
+        claim.claim_until = claim_until;
+        claims.push_back(std::move(claim));
+    }
+
+    // Evidence requires a real WAL flush position. It is only attached after a confirmed
+    // COMMIT below; an unknown/lost COMMIT returns an error and never a claim vector.
+    std::optional<CommitEvidence> evidence;
+    if (!claims.empty()) {
+        auto collected = collect_evidence(conn, impl_->conn->instance,
+                                          static_cast<std::uint64_t>(*owner_epoch));
+        if (!collected) return fail(collected.error());
+        evidence = std::move(*collected);
+    }
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation == PgCommitObservation::not_committed) {
+        return unexpected(std::move(commit_attempt.error));
+    }
+    if (commit_attempt.observation == PgCommitObservation::unknown) {
+        return unexpected(std::move(commit_attempt.error));
+    }
+    if (evidence) {
+        for (auto& claim : claims) claim.evidence = *evidence;
+    }
+    return claims;
+}
+
+Result<void> PostgresCellStore::recover_claim(TaskId task, const StreamKey& stream,
+                                              Generation expected, UnixMillis now) {
+    if (task.is_nil() || stream.tenant.is_nil() || stream.stream.is_nil() ||
+        expected.value <= 0 || now.value < 0) {
+        return unexpected(err("cell.invalid_task", "invalid recover_claim scope"));
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto connected = impl_->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PGconn* conn = impl_->conn->raw;
+    auto begin = begin_transaction(conn, impl_->options, false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<void> {
+        abort_transaction(conn);
+        if (PQstatus(conn) != CONNECTION_OK) impl_->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    const PartitionId partition = partition_for(stream);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return fail(owner_epoch.error());
+    if (!phase) return fail(err("cell.storage_corrupt", "unknown partition phase"));
+    // recover_claim carries no owner epoch, so the epoch cannot be fenced here; refuse
+    // only a clearly non-authoritative partition phase.
+    if (*phase != PartitionPhase::active || *owner_epoch <= 0) {
+        return fail(err("cell.stale_owner", "partition is not ACTIVE"));
+    }
+
+    Params task_params;
+    task_params.add_id(stream.tenant);
+    task_params.add_id(task);
+    auto row = exec_params(conn, kTaskLockSql, task_params);
+    if (!row) return fail(row.error());
+    if (PQntuples(*row) != 1) return fail(err("cell.task_missing", task.str()));
+    auto stream_id = id_at<StreamId>(row->get(), 0, 0);
+    auto row_partition = i64_at(row->get(), 0, 1);
+    const std::string state = text_at(row->get(), 0, 2);
+    auto stored_generation = i64_at(row->get(), 0, 3);
+    auto stored_attempt = i64_at(row->get(), 0, 4);
+    auto claim_until = optional_i64_at(row->get(), 0, 5);
+    if (!stream_id) return fail(stream_id.error());
+    if (!row_partition) return fail(row_partition.error());
+    if (!stored_generation) return fail(stored_generation.error());
+    if (!stored_attempt) return fail(stored_attempt.error());
+    if (!claim_until) return fail(claim_until.error());
+    if (*stream_id != stream.stream) {
+        return fail(err("cell.task_scope_mismatch", task.str()));
+    }
+    if (*row_partition != static_cast<std::int64_t>(partition.value)) {
+        return fail(err("cell.storage_corrupt", "task partition does not match stream"));
+    }
+    if (*stored_generation <= 0 || *stored_attempt < 0) {
+        return fail(err("cell.storage_corrupt", "invalid task generation/attempt"));
+    }
+    if (state != "claimed") {
+        return fail(err("cell.claim_not_reclaimable", state));
+    }
+    if (*stored_generation != expected.value) {
+        return fail(err("cell.stale_generation", task.str()));
+    }
+    if (!*claim_until) {
+        return fail(err("cell.storage_corrupt", "claimed task has no claim expiry"));
+    }
+    if (**claim_until > now.value) {
+        return fail(err("cell.claim_not_expired", task.str()));
+    }
+
+    Params attempt_params;
+    attempt_params.add_id(stream.tenant);
+    attempt_params.add_id(task);
+    attempt_params.add_i64(*stored_attempt);
+    auto attempt_row = exec_params(conn, kAttemptReadSql, attempt_params);
+    if (!attempt_row) return fail(attempt_row.error());
+
+    if (PQntuples(*attempt_row) == 0) {
+        // No persisted dispatch intent: safe to make the task ready again with a fresh
+        // generation so any previous claim's result is fenced out. The attempt counter is
+        // not decremented; the next claim increments it again.
+        if (*stored_generation == std::numeric_limits<std::int64_t>::max()) {
+            return fail(err("cell.counter_exhausted", "task generation cannot advance"));
+        }
+        Params update;
+        update.add_id(stream.tenant);
+        update.add_id(task);
+        update.add_i64(*stored_generation + 1);
+        update.add_i64(*stored_generation);
+        auto reclaimed = exec_params(conn, kTaskReclaimReadySql, update);
+        if (!reclaimed) return fail(reclaimed.error());
+        if (PQntuples(*reclaimed) != 1) {
+            return fail(err("cell.claim_conflict", "task reclaim row was not updated"));
+        }
+    } else {
+        // A dispatch-intent attempt row exists, so the external effect may have happened.
+        // Route through dispatching to satisfy the task trigger, end in unknown, and leave
+        // the charge reservation and attempt evidence untouched.
+        Params update;
+        update.add_id(stream.tenant);
+        update.add_id(task);
+        update.add_i64(*stored_generation);
+        auto dispatched = exec_params(conn, kTaskClaimToDispatchingSql, update);
+        if (!dispatched) return fail(dispatched.error());
+        if (PQntuples(*dispatched) != 1) {
+            return fail(err("cell.claim_conflict", "task dispatching transition failed"));
+        }
+        auto unknown = exec_params(conn, kTaskDispatchingToUnknownSql, update);
+        if (!unknown) return fail(unknown.error());
+        if (PQntuples(*unknown) != 1) {
+            return fail(err("cell.claim_conflict", "task unknown transition failed"));
+        }
+    }
+
+    auto commit_attempt = try_commit(conn);
+    if (commit_attempt.drop_connection) impl_->drop_connection();
+    if (commit_attempt.observation == PgCommitObservation::not_committed) {
+        return unexpected(std::move(commit_attempt.error));
+    }
+    if (commit_attempt.observation == PgCommitObservation::unknown) {
+        return unexpected(std::move(commit_attempt.error));
+    }
+    return {};
 }
 
 GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
