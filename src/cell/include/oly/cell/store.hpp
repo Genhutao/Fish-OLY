@@ -262,9 +262,19 @@ public:
         const TaskResultInstallationRequest& request) = 0;
 };
 
+// Independent permanent prevention port. The exact candidate reference and ORIGINAL
+// journal bytes are the immutable idempotent request; only claim.epoch is current.
+// This prevents installation only: it proves no external failure and grants no retry,
+// redispatch or fee release. UNKNOWN is reconciled with this identical request.
+class TaskInstallCandidatePrevention {
+public:
+    virtual ~TaskInstallCandidatePrevention() = default;
+    virtual TaskBoundaryOutcome prevent_candidate(const TaskInstallCandidateRequest& request) = 0;
+};
+
 // Blocking port for one immutable fresh install candidate per original result key.
-// Candidates are retained before business install, never replaced or negatively resolved,
-// and remain indexed until positive confirmation. Candidate identity is deterministic from
+// Candidates are retained before business install, never replaced, and remain indexed
+// until positive confirmation or permanent prevention. Candidate identity is deterministic from
 // the full key and canonical batch; UNKNOWN therefore retains the same retry reference.
 class TaskInstallCandidateStore {
 public:

@@ -46,12 +46,14 @@
 
 - **精确候选恢复（组件已验收）**：独立 `TaskInstallCandidateLookup` 与 PG 当前权威事务读取、runner journal-only 恢复及 fresh 提案 retain 竞争协调已实现；完整身份/原证据/canonical 校验、有界 ownership、Unknown/异常后 fixed pending 保留不变。支持 lookup 的适配器可精确判定当时 absence 后显式重验证；不支持端口仍阻塞。核心及完整依赖编译通过，真实 PG、fake 与 HTTP 重启定向 28/455551，Release CTest 18/18、94.48 s；Catch2 914 个用例，913 通过/1 OS 符号链接权限跳过，4006031 条断言通过，三项专用 PG DSN 显式启用。不改 schema/wire，不提供 negative/successor。
 
+- **永久安装栅栏（组件已验收）**：schema8 与独立 prevention 端口已实现。完整候选引用为唯一不可逆动作的幂等身份，当前权威事务核对未安装候选及原结果后，更新 candidate 本行和 stream 的行版本，排空在途安装并栅栏未来旧安装及旧 RR 快照。真实 PG 联合定向 35/1030616、Release CTest 18/18（99.52 s）通过，Catch2 921 个用例，920 通过/1 OS 符号链接权限跳过，4828422 条断言通过；独立 schema8 恢复 7/7、4.067 s 无跳过。runner 不自动负向决议、不释放 fixed pending；先验收此屏障再引入 successor，永久禁止不构成完整负向收束或阶段完成。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
 - **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、negative/successor 协议及文件退役、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
-- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–7 的 16 张非空表（candidate 35 行、journal 1112 行、归档 3017591 bytes）及独立 sequence fixture 验证；本轮 schema 7 独立 fixture 的对比与恢复后约束检查亦通过（见上方）。不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
+- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–8 的 16 张非空表（candidate 229 行、journal 1505 行、归档 3767098 bytes）及独立 sequence fixture 验证；schema8 独立 fixture 的三种候选状态与恢复后约束检查亦通过。不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 
 ### N0 与存量版本的正确性工作
 

@@ -16,7 +16,7 @@
 | N2 · 安装候选 | `f4b343a` 已提交 OLYB/schema7、候选绑定安装与正向确认、installed/unconfirmed 发现；定向 30/113962 及完整回归已验收 | 精确 lookup 与 journal-only 恢复协调增量已通过定向及全量；无负向决议或 successor，旧 guard 失效可能长期阻塞；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–7 的 16 张非空表逻辑恢复已通过 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–8 的 16 张非空表逻辑恢复已通过 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
@@ -120,7 +120,19 @@ runner 的 `candidate_required` 与 worker 的 `require_install_candidates` 为�
 
 首次完整依赖构建通过，首轮定向 27/28 通过，唯一失败为新增 lifecycle 拒绝夹具未推进 state revision；初次修正只推进 state 仍缺 policy revision。已按既有合法切换同时推进两者，保留 `check_head_append` 约束后复验。真实 HTTP journal-only candidate 重启、runner Unknown/并发测试在这两轮均通过，不将夹具触发器错误计作成功的 lifecycle 拒绝证据。双 revision 修正后的下一轮 lifecycle 用例通过，但 golden 观察连接在 worker 确认并发期间 lookup 返回错误；已增加错误码诊断，仅 `cell.serialization_failure` 在原 5 秒期限内重试，其他错误仍立即失败。生产 lookup 继续返回错误，不折算 absence。
 
+## 候选永久安装栅栏（组件已验收）
+
+在 `8ef6df3` 基础上增加 schema8 与独立 `TaskInstallCandidatePrevention`。对完整原 journal 与精确 candidate ref 执行唯一的不可逆 `prevent_candidate`，请求不引入可变原因或独立写身份；同候选引用即幂等身份。当前 ACTIVE owner、ACL/lifecycle、原完整认证身份与摘要、task/generation/attempt、canonical batch/ref 都在同一事务核对，只有候选与 journal 尚未安装且任务/回执合法时可首次禁止。COMMIT 未确认保持 Unknown，同请求重试；禁止不表示外部效果失败，不授予重发、费用释放或证据退役资格。
+
+schema8 以 candidate 的 `prevented_at_ms/prevention_epoch` 单向更新建立行版本屏障，与 installed/confirmed 互斥。共享 stream 锁排空已进入安装事务，候选行版本变化拒绝旧 REPEATABLE READ 快照；数据库触发器阻挡旧 schema7 installer 的后续 installed link，并回滚整笔业务事务。迁移须先停止写入准入、排空旧写事务/旧快照/prepared，再原子安装约束；不能仅以 DDL 锁宣称已排空。本片先验收永久栅栏，不提供 successor、不改原批次/原 guard、不改 OLYR/OLYC/OLYH/OLYB 格式，runner 不自动执行负向决议。prevented journal 仍 outstanding；恢复扫描接管后 lookup 返回禁止错误，已有结果与 exact pending 保留，可能长期占用有界 active 槽并阻塞其他任务；永久栅栏不等于恢复进展或所有权退出。
+
+初版独立恢复 fixture 在 SEED 提交时因 PL/pgSQL 记录变量与表别名 `c` 歧义失败，已更名修复。独立静态审查还发现旧快照看不到 prevention 更新、以及快照早于 candidate INSERT 两类窗口；已补 candidate/stream 行版本屏障和依赖写精确锁后复审无具体残留。schema8 独立恢复测试 **7/7、4.067 s、无 SKIP** 通过，pending/installed-unconfirmed/prevented 各一条，原 journal retained=2/installed=1；完整键、全行 hash、schema/sequence 与恢复后不可变/安装拒绝通过，FK `23503` 实测。bytes 仍是不透明 SQL fixture，不证明 OLYB 业务合法性；真实 adapter 与并发定向首轮 **33/35**：两失败为测试按自定义 application_name 观测锁等待（被适配器固定名称覆盖），以及测试预期 COMMIT 拒绝而新 BEFORE trigger 已更早拒绝。已改用单槽新连接的精确 backend PID 差集观测、前置错误断言与显式回滚，保留两种锁胜序和旧 RR `40001` 检查；最终复验 **35 个用例/1030616 条断言**全部通过，随后 Release CTest **18/18、99.52 s**（PG 39.40 s、fail-stop 0.04 s）通过；完整 Catch2 计数见下方。
+
 ## 最新验证
+
+- **source schema8 逻辑恢复**：测试写入结束后，专用源库只读 snapshot/custom dump→全新 UUID 库恢复通过；migration 1–8、16 张表全非空，candidate 229 行、journal 1505 行，归档 3767098 bytes，完整主键/全行 hash、schema/migrations 一致。恢复库保留；源库无 sequence，sequence 由独立 fixture 验证。仅 logical restore，不覆盖 HA/PITR、外部 keyring 或 role。
+
+- **永久安装栅栏最终全量**：完整 Release build、联合定向 **35 个用例/1030616 条断言**通过；Release CTest **18/18、99.52 s**（PG 39.40 s，fail-stop 0.04 s）。Catch2 **921 个用例，920 通过/1 OS 符号链接权限跳过，4828422 条断言全部通过**；三项专用 PG DSN 显式启用。真实 PG 覆盖 prevention/install 两种受控锁胜序、精确重放与当前权限、旧 RR 可见候选及候选插入前快照的版本屏障、跨表半状态拒绝；schema8 独立逻辑恢复 **7/7、4.067 s、无 SKIP**。schema 与 PG 专项静态复审未发现具体残留。禁止安装不证明外部失败，不释放 fixed pending、不提供 successor/文件退役/正式装配，N2 未完成。
 
 - **精确候选恢复最终全量**：完整 Release build 与定向 **28 个用例/455551 条断言**通过，含真实 PG lookup absence/跨 store retain 竞争/confirmed 行/当前权限与精确证据、runner Unknown/异常/固定 pending，以及真实 HTTP journal-only candidate 重启。Release CTest **18/18、94.48 s**（PG 35.12 s、fail-stop 0.04 s）；Catch2 **914 个用例，913 通过/1 OS 符号链接权限跳过，4006031 条断言全部通过**。三项专用 PG DSN 显式启用。独立核心静态审查无具体残留发现；测试观察连接仅重试明确序列化冲突，生产错误不转 absence。schema/wire 未变，本片未重跑逻辑恢复，schema7 fixture/source 证据仍为下方已提交切片结果。无负向/替换协议、文件退役或正式装配，N2 未完成。
 
@@ -158,7 +170,7 @@ runner 的 `candidate_required` 与 worker 的 `require_install_candidates` 为�
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
 1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。继续实现数据库 role isolation；生产入口仍 demo-only，生产装配与同语义容量证据仍待做，不宣称跨分区总额度。
-2. **N2 其余出口**：纯文本任务组件闭环、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。本批实现独立 immutable install-candidate journal：完整原始或 fresh 批次在安装前确认保留，业务安装原子关联，已安装但未确认的候选可发现并精确确认。当前定向与完整回归已通过。精确候选恢复已实现并验收：lookup 返回包括 confirmed 的精确候选，只有已验证 outstanding 原 journal 的事务性 absence 才允许无 pending 的结果进入显式重验证；absence 不证明安装失败，也不释放证据。lookup 与后续 retain 之间的并发 winner 已独立协调，仅从未 Unknown/异常/安装的本次 fresh 提案可在明确 retain conflict 后采用权威 winner；已有 pending 始终固定。下一步补负向权威决议及 successor；Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须先排空在途安装并栅栏后续旧候选，不能仅重新调用 revalidator。runner 恢复接管、未决 claims 权威收束和文件安全退役仍缺，不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。随后推进 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
+2. **N2 其余出口**：纯文本任务组件闭环、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。本批实现独立 immutable install-candidate journal：完整原始或 fresh 批次在安装前确认保留，业务安装原子关联，已安装但未确认的候选可发现并精确确认。当前定向与完整回归已通过。精确候选恢复已实现并验收：lookup 返回包括 confirmed 的精确候选，只有已验证 outstanding 原 journal 的事务性 absence 才允许无 pending 的结果进入显式重验证；absence 不证明安装失败，也不释放证据。lookup 与后续 retain 之间的并发 winner 已独立协调，仅从未 Unknown/异常/安装的本次 fresh 提案可在明确 retain conflict 后采用权威 winner；已有 pending 始终固定。永久安装栅栏已由 schema8 与独立端口验收：共享 stream 屏障排空在途安装，candidate/stream 行版本与依赖写触发器拒绝未来旧安装及旧快照。下一步在此基础上实现 successor；保留原 root 历史，新增版本化后继与唯一 head、精确安装绑定，并同步升级 schema8 的跨表 proof，不能仅因存在 successor 豁免历史禁止约束。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。runner 恢复接管、未决 claims 权威收束和文件安全退役仍缺，不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。随后推进 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 

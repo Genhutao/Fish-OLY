@@ -119,7 +119,7 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
 
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
                                 public TaskResultInstallationReader, public TaskInstallCandidateStore,
-                                public TaskInstallCandidateLookup {
+                                public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -193,6 +193,7 @@ public:
         PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
         const std::optional<TaskResultKey>& after = std::nullopt) override;
     WriteOutcome install_candidate(const TaskInstallCandidateRequest& request) override;
+    TaskBoundaryOutcome prevent_candidate(const TaskInstallCandidateRequest& request) override;
     Result<TaskResultInstallation> confirm_candidate(
         const TaskInstallCandidateRequest& request) override;
 

@@ -4,18 +4,23 @@
 #include "oly/cell_pg/postgres_store.hpp"
 #include "oly/core/hash.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <thread>
 
 using namespace oly;
 using namespace oly::cell;
 using namespace oly::test::cell_pg;
 
 namespace {
-void apply_migrations(Fixture& f) {
+void apply_migrations(Fixture& f, bool prevention = true) {
     const char* root = std::getenv("OLY_SOURCE_ROOT");
     for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
-                             "0006_task_result_journal", "0007_task_install_candidates"}) {
+                             "0006_task_result_journal", "0007_task_install_candidates",
+                             "0008_task_candidate_prevention"}) {
+        if (!prevention && std::string{name} == "0008_task_candidate_prevention") break;
         Args args;
         args.add(name);
         auto found = sql(f.conn, "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1", args);
@@ -37,8 +42,10 @@ struct World {
     CommitBatch batch;
 };
 
-World seed(Fixture& f) {
-    apply_migrations(f);
+World seed(Fixture& f, bool prevention = false) {
+    // Existing schema-7 cases retain their original migration scope. Prevention cases
+    // opt in to schema 8 without hiding an older adapter's missing capability.
+    apply_migrations(f, prevention);
     const auto stream = f.next_unassigned_stream();
     const auto owner = f.seed(stream);
     const auto principal = f.next_id<PrincipalId>();
@@ -140,6 +147,97 @@ OwnerEpoch advance_owner(Fixture& f, const World& w) {
         "WHERE partition_id=$1 RETURNING owner_epoch", partition);
     REQUIRE(PQntuples(changed) == 1);
     return OwnerEpoch{integer(changed, 0, 0)};
+}
+
+TaskInstallCandidateRequest pending_candidate(World& w) {
+    REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+    auto retained = w.store->retain_candidate(w.record, w.batch);
+    REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(retained.candidate);
+    return {w.record, *retained.candidate};
+}
+
+Args candidate_scope(const World& w) {
+    Args args;
+    args.id(w.record.claim.stream.tenant); args.id(w.record.claim.task);
+    return args;
+}
+
+// Always release locks before async futures are destroyed, including assertion unwinding.
+struct Rollback {
+    PGconn* conn;
+    ~Rollback() { PgResult ignored{PQexec(conn, "ROLLBACK")}; }
+};
+using Connection = std::unique_ptr<PGconn, decltype(&PQfinish)>;
+Connection connect(const Fixture& f) {
+    Connection conn{PQconnectdb(f.dsn.c_str()), &PQfinish};
+    REQUIRE(conn);
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    sql(conn.get(), "SET statement_timeout='10s'");
+    sql(conn.get(), "SET lock_timeout='8s'");
+    return conn;
+}
+
+struct ObservedStore {
+    std::unique_ptr<PostgresCellStore> store;
+    std::int64_t backend_pid{};
+};
+
+ObservedStore observed_store(const Fixture& f) {
+    auto before = sql(f.conn, "SELECT pid FROM pg_stat_activity WHERE datname=current_database()");
+    std::vector<std::int64_t> existing;
+    for (int row = 0; row < PQntuples(before); ++row) existing.push_back(integer(before, row, 0));
+    PostgresStoreOptions options;
+    options.connection_string = f.dsn;
+    options.lock_timeout_ms = 15000;
+    options.statement_timeout_ms = 20000;
+    auto opened = PostgresCellStore::open(options);
+    REQUIRE(opened);
+    // The adapter owns application_name. Identify its newly opened single pool slot
+    // by the exact backend PID difference while this serial fixture opens no others.
+    auto after = sql(f.conn, "SELECT pid FROM pg_stat_activity WHERE datname=current_database()");
+    std::vector<std::int64_t> added;
+    for (int row = 0; row < PQntuples(after); ++row) {
+        const auto pid = integer(after, row, 0);
+        if (std::find(existing.begin(), existing.end(), pid) == existing.end()) added.push_back(pid);
+    }
+    REQUIRE(added.size() == 1);
+    return {std::move(*opened), added.front()};
+}
+
+bool wait_for_lock(PGconn* observer, std::int64_t backend_pid) {
+    Args args; args.integer(backend_pid);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    do {
+        auto rows = sql(observer,
+            "SELECT 1 FROM pg_stat_activity WHERE datname=current_database() "
+            "AND pid=$1 AND state='active' AND wait_event_type='Lock' "
+            "AND cardinality(pg_blocking_pids(pid))>0", args);
+        if (PQntuples(rows) == 1) return true;
+        // Polling cadence only; the observed server lock is the synchronization barrier.
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+void require_sql_rejected(PGconn* conn, const char* statement, const Args& args,
+                          const char* expected_state = nullptr) {
+    sql(conn, "BEGIN");
+    Rollback rollback{conn};
+    PgResult changed{PQexecParams(conn, statement, static_cast<int>(args.values.size()),
+                                 nullptr, args.values.data(), nullptr, nullptr, 0)};
+    REQUIRE(static_cast<PGresult*>(changed) != nullptr);
+    if (PQresultStatus(changed) != PGRES_FATAL_ERROR) {
+        REQUIRE(PQresultStatus(changed) == PGRES_COMMAND_OK);
+        PgResult commit{PQexec(conn, "COMMIT")};
+        REQUIRE(static_cast<PGresult*>(commit) != nullptr);
+        INFO(PQresultErrorMessage(commit));
+        REQUIRE(PQresultStatus(commit) == PGRES_FATAL_ERROR);
+        if (expected_state) REQUIRE(std::string{PQresultErrorField(commit, PG_DIAG_SQLSTATE)} == expected_state);
+    } else {
+        INFO(PQresultErrorMessage(changed));
+        if (expected_state) REQUIRE(std::string{PQresultErrorField(changed, PG_DIAG_SQLSTATE)} == expected_state);
+    }
 }
 } // namespace
 
@@ -558,4 +656,443 @@ TEST_CASE("PostgreSQL candidate scan rejects invalid bounds", "[integration][cel
     REQUIRE(store);
     REQUIRE_FALSE((*store)->scan_candidates(PartitionId{virtual_partition_count}, OwnerEpoch{1}, 1));
     REQUIRE_FALSE((*store)->scan_candidates(PartitionId{0}, OwnerEpoch{1}, 65));
+}
+
+TEST_CASE("PostgreSQL candidate prevention is durable exact replay under current authority",
+          "[integration][cell_pg][task_install_candidates][prevention]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    const auto request = pending_candidate(w);
+    TaskInstallCandidatePrevention& prevention = *w.store;
+    const auto first = prevention.prevent_candidate(request);
+    REQUIRE(first.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE_FALSE(first.replayed);
+    auto scope = candidate_scope(w);
+    auto saved = sql(f->conn, "SELECT prevented_at_ms,prevention_epoch FROM "
+        "oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(PQntuples(saved) == 1);
+    const auto prevented_at = integer(saved, 0, 0);
+    REQUIRE(integer(saved, 0, 1) == request.record.claim.epoch.value);
+    auto replay_request = request;
+    SECTION("same exact request") {}
+    SECTION("reopen after prevention reply is discarded") {
+        w.store.reset();
+        PostgresStoreOptions options; options.connection_string = f->dsn;
+        auto reopened = PostgresCellStore::open(options);
+        REQUIRE(reopened);
+        w.store = std::move(*reopened);
+    }
+    SECTION("current owner may replay original bytes and reference") {
+        replay_request.record.claim.epoch = advance_owner(*f, w);
+        const auto stale = w.store->prevent_candidate(request);
+        REQUIRE(stale.observation == TaskBoundaryObservation::not_committed);
+        REQUIRE(stale.error.code == "cell.stale_owner");
+    }
+    auto replay = w.store->prevent_candidate(replay_request);
+    REQUIRE(replay.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(replay.replayed);
+    auto unchanged = sql(f->conn, "SELECT prevented_at_ms,prevention_epoch FROM "
+        "oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(integer(unchanged, 0, 0) == prevented_at);
+    REQUIRE(integer(unchanged, 0, 1) == request.record.claim.epoch.value);
+    auto original = w.store->retain_candidate(replay_request.record, w.batch);
+    REQUIRE(original.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(original.candidate == std::optional<InstallCandidateRef>{request.candidate});
+    auto changed = w.batch;
+    changed.result.push_back(std::byte{0xa1});
+    auto conflict = w.store->retain_candidate(replay_request.record, changed);
+    REQUIRE(conflict.boundary.observation == TaskBoundaryObservation::not_committed);
+    REQUIRE(conflict.boundary.error.code == "cell.candidate_conflict");
+}
+
+TEST_CASE("PostgreSQL prevented candidate is never installed or disclosed as absence",
+          "[integration][cell_pg][task_install_candidates][prevention]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    const auto request = pending_candidate(w);
+    REQUIRE(w.store->prevent_candidate(request).observation == TaskBoundaryObservation::confirmed);
+    SECTION("install confirm and lookup preserve permanent prevention") {
+        auto installed = w.store->install_candidate(request);
+        REQUIRE(std::holds_alternative<NotCommitted>(installed));
+        REQUIRE(std::get<NotCommitted>(installed).reason.code == "cell.candidate_never_install");
+        auto confirmed = w.store->confirm_candidate(request);
+        REQUIRE_FALSE(confirmed);
+        REQUIRE(confirmed.error().code == "cell.candidate_never_install");
+        auto found = w.store->lookup_candidate({w.record, w.batch.identity, w.batch.digest});
+        REQUIRE_FALSE(found);
+        REQUIRE(found.error().code == "cell.candidate_never_install");
+        auto page = w.store->scan_candidates(partition_for(w.record.claim.stream), w.record.claim.epoch, 64);
+        REQUIRE(page);
+        REQUIRE(page->candidates.empty());
+        REQUIRE_FALSE(page->next);
+    }
+    SECTION("plain commit and journal-only install still require candidate") {
+        for (auto outcome : {w.store->commit(w.batch),
+                w.store->install_result(w.batch, w.record.claim.task, w.record.claim.generation)}) {
+            REQUIRE(std::holds_alternative<NotCommitted>(outcome));
+            REQUIRE(std::get<NotCommitted>(outcome).reason.code == "cell.candidate_required");
+        }
+    }
+    // Prevention records no external failure, task terminalization or receipt result.
+    auto scope = candidate_scope(w);
+    auto state = sql(f->conn, "SELECT t.state::text,j.installed_at_ms IS NULL,"
+        "c.installed_at_ms IS NULL,c.confirmed_at_ms IS NULL,r.terminal_at_ms IS NULL "
+        "FROM oly_cell.tasks t JOIN oly_cell.task_result_journal j USING (tenant_id,task_id,generation,attempt) "
+        "JOIN oly_cell.task_install_candidates c USING (tenant_id,task_id,generation,attempt) "
+        "JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id AND r.stream_id=t.stream_id "
+        "AND r.principal_id=t.origin_principal_id AND r.action=t.origin_action "
+        "AND r.command_id=t.origin_command_id WHERE t.tenant_id=$1 AND t.task_id=$2", scope);
+    REQUIRE(PQntuples(state) == 1);
+    REQUIRE(text(state, 0, 0) == "claimed");
+    for (int column = 1; column < 5; ++column) REQUIRE(text(state, 0, column) == "t");
+}
+
+TEST_CASE("PostgreSQL installed and confirmed candidates cannot be prevented",
+          "[integration][cell_pg][task_install_candidates][prevention]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    const auto request = pending_candidate(w);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_candidate(request)));
+    SECTION("installed but not confirmed") {}
+    SECTION("confirmed installation") {
+        auto proof = w.store->confirm_candidate(request);
+        REQUIRE(proof);
+        REQUIRE(proof->observation == TaskResultInstallationObservation::confirmed);
+    }
+    auto prevented = w.store->prevent_candidate(request);
+    REQUIRE(prevented.observation == TaskBoundaryObservation::not_committed);
+    REQUIRE(prevented.error.code == "cell.candidate_already_installed");
+    auto proof = w.store->confirm_candidate(request);
+    REQUIRE(proof);
+    REQUIRE(proof->observation == TaskResultInstallationObservation::confirmed);
+    auto scope = candidate_scope(w);
+    auto row = sql(f->conn, "SELECT prevented_at_ms IS NULL,prevention_epoch IS NULL FROM "
+        "oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(text(row, 0, 0) == "t");
+    REQUIRE(text(row, 0, 1) == "t");
+}
+
+TEST_CASE("PostgreSQL prevention authenticates exact evidence and current authority before replay",
+          "[integration][cell_pg][task_install_candidates][prevention]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    const auto original = pending_candidate(w);
+    SECTION("first prevention validates all evidence") {
+        SECTION("exact pending candidate") {}
+        SECTION("missing journal is not a prevention") {
+            auto absent = seed(*f, true);
+            auto ref = install_candidate_ref(TaskResultKey{absent.record.claim.stream,
+                absent.record.claim.task, absent.record.claim.generation, absent.record.claim.attempt}, absent.batch);
+            REQUIRE(ref);
+            auto result = absent.store->prevent_candidate({absent.record, *ref});
+            REQUIRE(result.observation == TaskBoundaryObservation::not_committed);
+            return;
+        }
+        SECTION("outstanding journal without candidate is not a prevention") {
+            auto absent = seed(*f, true);
+            REQUIRE(absent.store->retain_result(absent.record).observation == TaskBoundaryObservation::confirmed);
+            auto ref = install_candidate_ref(TaskResultKey{absent.record.claim.stream,
+                absent.record.claim.task, absent.record.claim.generation, absent.record.claim.attempt}, absent.batch);
+            REQUIRE(ref);
+            auto result = absent.store->prevent_candidate({absent.record, *ref});
+            REQUIRE(result.observation == TaskBoundaryObservation::not_committed);
+            return;
+        }
+        SECTION("terminal task with outstanding journal is not a prevention") {
+            auto scope = candidate_scope(w);
+            sql(f->conn, "UPDATE oly_cell.tasks SET state='terminal',result=''::bytea,claim_until_ms=NULL "
+                "WHERE tenant_id=$1 AND task_id=$2", scope);
+            auto result = w.store->prevent_candidate(original);
+            REQUIRE(result.observation == TaskBoundaryObservation::not_committed);
+            return;
+        }
+        SECTION("terminal origin receipt cannot authorize prevention") {
+            auto scope = candidate_scope(w);
+            sql(f->conn, "BEGIN");
+            Rollback rollback{f->conn};
+            sql(f->conn, "UPDATE oly_cell.receipts r SET state='failed',terminal_at_ms=oly_cell.wall_ms(),"
+                "retain_until_ms=oly_cell.wall_ms()+86400000,result_code='origin-terminal' "
+                "FROM oly_cell.tasks t WHERE t.tenant_id=$1 AND t.task_id=$2 "
+                "AND r.tenant_id=t.tenant_id AND r.stream_id=t.stream_id "
+                "AND r.principal_id=t.origin_principal_id AND r.action=t.origin_action "
+                "AND r.command_id=t.origin_command_id", scope);
+            sql(f->conn, "UPDATE oly_cell.inbox i SET state='failed' FROM oly_cell.tasks t "
+                "WHERE t.tenant_id=$1 AND t.task_id=$2 AND i.tenant_id=t.tenant_id "
+                "AND i.stream_id=t.stream_id AND i.principal_id=t.origin_principal_id "
+                "AND i.action=t.origin_action AND i.command_id=t.origin_command_id", scope);
+            sql(f->conn, "COMMIT");
+            auto result = w.store->prevent_candidate(original);
+            REQUIRE(result.observation == TaskBoundaryObservation::not_committed);
+            REQUIRE(result.error.code == "cell.result_installation_unproven");
+            return;
+        }
+        SECTION("inactive partition cannot authorize first prevention") {
+            Args partition; partition.integer(partition_for(w.record.claim.stream).value);
+            sql(f->conn, "UPDATE oly_cell.partitions SET phase='sealed' WHERE partition_id=$1", partition);
+            auto result = w.store->prevent_candidate(original);
+            REQUIRE(result.observation == TaskBoundaryObservation::not_committed);
+            REQUIRE(result.error.code == "cell.stale_owner");
+            return;
+        }
+    }
+    SECTION("already prevented still validates evidence and authority") {
+        REQUIRE(w.store->prevent_candidate(original).observation == TaskBoundaryObservation::confirmed);
+    }
+    const auto rejected = [&](const TaskInstallCandidateRequest& request, const char* code = nullptr) {
+        auto result = w.store->prevent_candidate(request);
+        REQUIRE(result.observation == TaskBoundaryObservation::not_committed);
+        REQUIRE_FALSE(result.replayed);
+        if (code) REQUIRE(result.error.code == code);
+    };
+    auto wrong = original;
+    ++wrong.record.codec_version; rejected(wrong, "cell.result_conflict");
+    wrong = original; wrong.record.payload.push_back(std::byte{0xa2});
+    rejected(wrong, "cell.invalid_result_record");
+    wrong.record.payload_digest = sha256(wrong.record.payload);
+    rejected(wrong, "cell.result_conflict");
+    wrong = original; wrong.candidate.id = f->next_id<CommandId>(); rejected(wrong);
+    wrong = original; wrong.candidate.batch_digest = sha256(std::vector<std::byte>{std::byte{0xa3}});
+    rejected(wrong);
+    wrong = original; wrong.record.claim.task = f->next_id<TaskId>(); rejected(wrong);
+    wrong = original; wrong.record.claim.stream.stream = f->next_id<StreamId>(); rejected(wrong);
+    wrong = original; ++wrong.record.claim.generation.value; rejected(wrong, "cell.stale_generation");
+    wrong = original; ++wrong.record.claim.attempt.value; rejected(wrong, "cell.stale_attempt");
+    wrong = original; ++wrong.record.claim.epoch.value; rejected(wrong, "cell.stale_owner");
+    f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 0, 2);
+    rejected(original, "cell.permission_denied");
+    f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 2, 3);
+    rejected(original, "cell.permission_denied");
+    f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 7, 4);
+    Args stream; stream.id(w.record.claim.stream.tenant); stream.id(w.record.claim.stream.stream);
+    sql(f->conn, "UPDATE oly_cell.stream_heads SET lifecycle='frozen',"
+        "state_revision=state_revision+1,policy_revision=policy_revision+1 "
+        "WHERE tenant_id=$1 AND stream_id=$2", stream);
+    rejected(original, "cell.lifecycle_denied");
+}
+
+TEST_CASE("PostgreSQL schema8 prevention is one way and cannot leave cross table half states",
+          "[integration][cell_pg][task_install_candidates][prevention]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    const auto request = pending_candidate(w);
+    auto scope = candidate_scope(w);
+    SECTION("both prevention fields are required and epoch is positive") {
+        for (const auto* statement : {
+                "UPDATE oly_cell.task_install_candidates SET prevented_at_ms=oly_cell.wall_ms() WHERE tenant_id=$1 AND task_id=$2",
+                "UPDATE oly_cell.task_install_candidates SET prevention_epoch=1 WHERE tenant_id=$1 AND task_id=$2",
+                "UPDATE oly_cell.task_install_candidates SET prevented_at_ms=oly_cell.wall_ms(),prevention_epoch=0 WHERE tenant_id=$1 AND task_id=$2"})
+            require_sql_rejected(f->conn, statement, scope);
+    }
+    SECTION("prevented row cannot clear change delete install or confirm") {
+        REQUIRE(w.store->prevent_candidate(request).observation == TaskBoundaryObservation::confirmed);
+        for (const auto* statement : {
+                "UPDATE oly_cell.task_install_candidates SET prevented_at_ms=NULL,prevention_epoch=NULL WHERE tenant_id=$1 AND task_id=$2",
+                "UPDATE oly_cell.task_install_candidates SET prevented_at_ms=prevented_at_ms+1 WHERE tenant_id=$1 AND task_id=$2",
+                "UPDATE oly_cell.task_install_candidates SET prevention_epoch=prevention_epoch+1 WHERE tenant_id=$1 AND task_id=$2",
+                "UPDATE oly_cell.task_install_candidates SET batch_bytes=batch_bytes || '\\x00'::bytea WHERE tenant_id=$1 AND task_id=$2",
+                "UPDATE oly_cell.task_install_candidates SET confirmed_at_ms=oly_cell.wall_ms() WHERE tenant_id=$1 AND task_id=$2",
+                "DELETE FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2"})
+            require_sql_rejected(f->conn, statement, scope);
+        require_sql_rejected(f->conn,
+            "UPDATE oly_cell.task_install_candidates c SET installed_at_ms=oly_cell.wall_ms(),"
+            "installed_principal_id=t.origin_principal_id,installed_action=t.origin_action,"
+            "installed_command_id=t.origin_command_id,installed_request_digest=r.request_digest "
+            "FROM oly_cell.tasks t JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id "
+            "AND r.stream_id=t.stream_id AND r.principal_id=t.origin_principal_id "
+            "AND r.action=t.origin_action AND r.command_id=t.origin_command_id "
+            "WHERE c.tenant_id=$1 AND c.task_id=$2 AND t.tenant_id=c.tenant_id AND t.task_id=c.task_id",
+            scope, "P0001");
+    }
+    SECTION("installed link and prevention cannot be written together") {
+        require_sql_rejected(f->conn,
+            "UPDATE oly_cell.task_install_candidates SET installed_at_ms=oly_cell.wall_ms(),"
+            "prevented_at_ms=oly_cell.wall_ms(),prevention_epoch=created_epoch "
+            "WHERE tenant_id=$1 AND task_id=$2", scope);
+    }
+    SECTION("prevention then task terminalization in one transaction is rejected") {
+        sql(f->conn, "BEGIN");
+        Rollback rollback{f->conn};
+        sql(f->conn, "UPDATE oly_cell.task_install_candidates SET prevented_at_ms=oly_cell.wall_ms(),"
+            "prevention_epoch=created_epoch WHERE tenant_id=$1 AND task_id=$2", scope);
+        PgResult changed{PQexecParams(f->conn,
+            "UPDATE oly_cell.tasks SET state='terminal',result=''::bytea,claim_until_ms=NULL "
+            "WHERE tenant_id=$1 AND task_id=$2", static_cast<int>(scope.values.size()),
+            nullptr, scope.values.data(), nullptr, nullptr, 0)};
+        REQUIRE(static_cast<PGresult*>(changed) != nullptr);
+        REQUIRE(PQresultStatus(changed) == PGRES_FATAL_ERROR);
+        REQUIRE(std::string{PQresultErrorField(changed, PG_DIAG_SQLSTATE)} == "P0001");
+        REQUIRE(std::string{PQresultErrorMessage(changed)}.find("cell.candidate_never_install") != std::string::npos);
+        sql(f->conn, "ROLLBACK");
+    }
+    SECTION("later task or receipt half state cannot bypass existing prevention") {
+        REQUIRE(w.store->prevent_candidate(request).observation == TaskBoundaryObservation::confirmed);
+        require_sql_rejected(f->conn, "UPDATE oly_cell.tasks SET state='terminal',result=''::bytea,"
+            "claim_until_ms=NULL WHERE tenant_id=$1 AND task_id=$2", scope, "P0001");
+        require_sql_rejected(f->conn,
+            "UPDATE oly_cell.receipts r SET state='failed',result_code='direct-sql',result=''::bytea,"
+            "terminal_at_ms=oly_cell.wall_ms(),retain_until_ms=oly_cell.wall_ms()+86400000 "
+            "FROM oly_cell.tasks t WHERE t.tenant_id=$1 "
+            "AND t.task_id=$2 AND r.tenant_id=t.tenant_id AND r.stream_id=t.stream_id "
+            "AND r.principal_id=t.origin_principal_id AND r.action=t.origin_action "
+            "AND r.command_id=t.origin_command_id", scope);
+        require_sql_rejected(f->conn,
+            "UPDATE oly_cell.task_result_journal j SET installed_at_ms=oly_cell.wall_ms(),"
+            "installed_principal_id=t.origin_principal_id,installed_action=t.origin_action,"
+            "installed_command_id=t.origin_command_id,installed_request_digest=r.request_digest "
+            "FROM oly_cell.tasks t JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id "
+            "AND r.stream_id=t.stream_id AND r.principal_id=t.origin_principal_id "
+            "AND r.action=t.origin_action AND r.command_id=t.origin_command_id "
+            "WHERE j.tenant_id=$1 AND j.task_id=$2 AND t.tenant_id=j.tenant_id AND t.task_id=j.task_id",
+            scope, "P0001");
+    }
+    auto state = sql(f->conn, "SELECT t.state::text,j.installed_at_ms IS NULL,c.installed_at_ms IS NULL "
+        "FROM oly_cell.tasks t JOIN oly_cell.task_result_journal j USING (tenant_id,task_id,generation,attempt) "
+        "JOIN oly_cell.task_install_candidates c USING (tenant_id,task_id,generation,attempt) "
+        "WHERE t.tenant_id=$1 AND t.task_id=$2", scope);
+    REQUIRE(text(state, 0, 0) == "claimed");
+    REQUIRE(text(state, 0, 1) == "t");
+    REQUIRE(text(state, 0, 2) == "t");
+}
+
+TEST_CASE("PostgreSQL stream lock orders both prevention and candidate installation winners",
+          "[integration][cell_pg][task_install_candidates][prevention][concurrency]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    const auto request = pending_candidate(w);
+    bool prevent_first = false;
+    SECTION("pre read candidate batch cannot install after prevention wins") { prevent_first = true; }
+    SECTION("installer queued first wins and prevention cannot confirm") {}
+    auto preread = w.store->lookup_candidate({w.record, w.batch.identity, w.batch.digest});
+    REQUIRE(preread);
+    REQUIRE(preread->has_value());
+    REQUIRE((**preread).candidate == request.candidate);
+    auto encoded = encode_commit_batch((**preread).batch);
+    auto expected = encode_commit_batch(w.batch);
+    REQUIRE(encoded);
+    REQUIRE(expected);
+    REQUIRE(*encoded == *expected);
+    auto prevention_connection = observed_store(*f);
+    auto installation_connection = observed_store(*f);
+    auto& preventer = prevention_connection.store;
+    auto& installer = installation_connection.store;
+    auto observer = connect(*f);
+    Args stream; stream.id(w.record.claim.stream.tenant); stream.id(w.record.claim.stream.stream);
+    // Futures precede rollback so failure unwinding releases holder before joining workers.
+    std::future<TaskBoundaryOutcome> prevention;
+    std::future<WriteOutcome> installation;
+    sql(f->conn, "BEGIN");
+    Rollback rollback{f->conn};
+    sql(f->conn, "SELECT 1 FROM oly_cell.stream_heads WHERE tenant_id=$1 AND stream_id=$2 FOR UPDATE", stream);
+    if (prevent_first) {
+        prevention = std::async(std::launch::async, [&] { return preventer->prevent_candidate(request); });
+        REQUIRE(wait_for_lock(observer.get(), prevention_connection.backend_pid));
+        installation = std::async(std::launch::async, [&] { return installer->install_candidate(request); });
+        REQUIRE(wait_for_lock(observer.get(), installation_connection.backend_pid));
+    } else {
+        installation = std::async(std::launch::async, [&] { return installer->install_candidate(request); });
+        REQUIRE(wait_for_lock(observer.get(), installation_connection.backend_pid));
+        prevention = std::async(std::launch::async, [&] { return preventer->prevent_candidate(request); });
+        REQUIRE(wait_for_lock(observer.get(), prevention_connection.backend_pid));
+    }
+    sql(f->conn, "COMMIT");
+    auto prevented = prevention.get();
+    auto installed = installation.get();
+    if (prevent_first) {
+        REQUIRE(prevented.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(std::holds_alternative<NotCommitted>(installed));
+        REQUIRE(std::get<NotCommitted>(installed).reason.code == "cell.candidate_never_install");
+        auto proof = w.store->confirm_candidate(request);
+        REQUIRE_FALSE(proof);
+        REQUIRE(proof.error().code == "cell.candidate_never_install");
+    } else {
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(installed));
+        REQUIRE(prevented.observation == TaskBoundaryObservation::not_committed);
+        REQUIRE(prevented.error.code == "cell.candidate_already_installed");
+        auto proof = w.store->confirm_candidate(request);
+        REQUIRE(proof);
+        REQUIRE(proof->observation == TaskResultInstallationObservation::confirmed);
+    }
+}
+
+TEST_CASE("PostgreSQL prevention changes candidate tuple to fence old repeatable read writers",
+          "[integration][cell_pg][task_install_candidates][prevention][concurrency]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, true);
+    SECTION("snapshot before candidate insert cannot terminalize task after prevention") {
+        REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+        auto old = connect(*f);
+        auto scope = candidate_scope(w);
+        sql(old.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        Rollback rollback{old.get()};
+        auto absent = sql(old.get(), "SELECT 1 FROM oly_cell.task_install_candidates "
+            "WHERE tenant_id=$1 AND task_id=$2", scope);
+        REQUIRE(PQntuples(absent) == 0);
+        auto retained = w.store->retain_candidate(w.record, w.batch);
+        REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(retained.candidate);
+        const TaskInstallCandidateRequest request{w.record, *retained.candidate};
+        REQUIRE(w.store->prevent_candidate(request).observation == TaskBoundaryObservation::confirmed);
+        auto still_absent = sql(old.get(), "SELECT 1 FROM oly_cell.task_install_candidates "
+            "WHERE tenant_id=$1 AND task_id=$2", scope);
+        REQUIRE(PQntuples(still_absent) == 0);
+        // This task transition is legal under schema 2; only the new stream version
+        // barrier can stop a snapshot that cannot see the candidate at all.
+        PgResult terminal{PQexecParams(old.get(), "UPDATE oly_cell.tasks SET state='terminal',"
+            "result=''::bytea,claim_until_ms=NULL WHERE tenant_id=$1 AND task_id=$2",
+            static_cast<int>(scope.values.size()), nullptr, scope.values.data(), nullptr, nullptr, 0)};
+        REQUIRE(static_cast<PGresult*>(terminal) != nullptr);
+        REQUIRE(PQresultStatus(terminal) == PGRES_FATAL_ERROR);
+        REQUIRE(std::string{PQresultErrorField(terminal, PG_DIAG_SQLSTATE)} == "40001");
+        return;
+    }
+    SECTION("snapshot includes pending candidate") {
+    const auto request = pending_candidate(w);
+    auto old = connect(*f);
+    auto scope = candidate_scope(w);
+    sql(old.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    Rollback rollback{old.get()};
+    auto snapshot = sql(old.get(), "SELECT prevented_at_ms IS NULL,xmin::text FROM "
+        "oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(PQntuples(snapshot) == 1);
+    REQUIRE(text(snapshot, 0, 0) == "t");
+    REQUIRE(w.store->prevent_candidate(request).observation == TaskBoundaryObservation::confirmed);
+    auto stale = sql(old.get(), "SELECT prevented_at_ms IS NULL,xmin::text FROM "
+        "oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(text(stale, 0, 0) == "t");
+    REQUIRE(text(stale, 0, 1) == text(snapshot, 0, 1));
+    auto current = sql(f->conn, "SELECT prevented_at_ms IS NOT NULL,xmin::text FROM "
+        "oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(text(current, 0, 0) == "t");
+    REQUIRE(text(current, 0, 1) != text(snapshot, 0, 1));
+    const char* statement = nullptr;
+    SECTION("old SELECT FOR UPDATE must serialize rather than lock stale absence") {
+        statement = "SELECT 1 FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2 FOR UPDATE";
+    }
+    SECTION("old schema7 installed link UPDATE must serialize") {
+        statement = "UPDATE oly_cell.task_install_candidates c SET installed_at_ms=oly_cell.wall_ms(),"
+            "installed_principal_id=t.origin_principal_id,installed_action=t.origin_action,"
+            "installed_command_id=t.origin_command_id,installed_request_digest=r.request_digest "
+            "FROM oly_cell.tasks t JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id "
+            "AND r.stream_id=t.stream_id AND r.principal_id=t.origin_principal_id "
+            "AND r.action=t.origin_action AND r.command_id=t.origin_command_id "
+            "WHERE c.tenant_id=$1 AND c.task_id=$2 AND t.tenant_id=c.tenant_id AND t.task_id=c.task_id";
+    }
+    REQUIRE(statement != nullptr);
+    PgResult attempted{PQexecParams(old.get(), statement, static_cast<int>(scope.values.size()),
+                                   nullptr, scope.values.data(), nullptr, nullptr, 0)};
+    REQUIRE(static_cast<PGresult*>(attempted) != nullptr);
+    REQUIRE(PQresultStatus(attempted) == PGRES_FATAL_ERROR);
+    REQUIRE(std::string{PQresultErrorField(attempted, PG_DIAG_SQLSTATE)} == "40001");
+    sql(old.get(), "ROLLBACK");
+    auto replay = w.store->prevent_candidate(request);
+    REQUIRE(replay.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(replay.replayed);
+    }
 }

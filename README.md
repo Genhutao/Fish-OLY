@@ -161,6 +161,8 @@ Content-Type: application/json
 
 安装候选切片已验收：`OLYB v1` canonical codec 保存 `CommitBatch` 全 16 字段，整帧上限 16 MiB；schema 7 每个完整 result key 仅保留一个 immutable candidate。原结果 journal 与 candidate 均 retain 确认后才安装，业务事务原子关联 candidate/journal installed、task terminal 与精确终态 receipt；有界扫描包含 installed/unconfirmed，只有当前权威下的 positive confirmation 才标记 confirmed。runner 的 `candidate_required` 与 worker 的 `require_install_candidates` 均为显式 opt-in、默认 `false`，启用要求 journal 与 schema 7 readiness。`f4b343a` 基线缺 exact-key candidate lookup，候选模式禁用 journal-only 恢复；当前精确查找与恢复协调增量已验收（定向 28/455551；Release CTest 18/18、94.48 s；914 个用例中 913 通过/1 OS 符号链接权限跳过，4006031 条断言通过），支持端口的适配器可在当前权威下确认缺失后显式业务重验证，固定 pending 不变。未实现该端口仍保守阻塞；尚无 negative resolution、successor candidate、文件退役或正式 server 装配。candidate 定向 30 个用例/113962 条断言通过；schema 7 独立 restore fixture 7/7、3.534 s、无 SKIP，通过全键/全行/schema/sequence 对比及恢复后约束检查。修复 5 处旧 PG 夹具的随机分区碰撞后，最终 Release CTest 18/18、93.19 s，Catch2 898 个用例中 897 通过/1 因 OS 符号链接权限跳过，3499336 条断言全部通过；三项专用 PG DSN 显式启用。N2 仍未完成，细节见 [07 §6.2](docs/07-vnext-architecture.md#62-已知任务结果日志0006已提交验收) 和 [09](docs/09-continuous-development.md)。
 
+schema8 永久安装栅栏已验收：独立端口按精确候选引用执行不可逆禁止，数据库行版本与触发器栅栏阻挡后续旧安装；原始日志、pending 及外部效果不确定性保留。独立逻辑恢复 7/7、定向 35/1030616 与 Release CTest 18/18（99.52 s）通过；Catch2 921 个用例，920 通过/1 OS 符号链接权限跳过，4828422 条断言通过。当前不提供后继候选、自动禁止或文件退役。迁移须先停写并排空旧事务/快照/prepared，不能仅依赖 DDL 锁。当前进度见 [09](docs/09-continuous-development.md)。
+
 ### 逻辑备份恢复演练
 
 以下命令从仓库根目录执行。先停止专用源库业务写入及 DDL，并在受控环境中设置 `OLY_N4_DSN` 为 PostgreSQL URL；须显式提供数字回环地址（127.0.0.1 或 ::1）、端口、用户和库名，不接受 query/fragment。源库名仅允许 `*_test` 或脚本识别的 fixture 名，且须与 `--source-db` 完全一致。客户端须为 PostgreSQL 17+，major 与服务器一致。示例假定源库名为 `oly_continuous_test`，安装目录按本机调整。
