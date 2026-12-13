@@ -29,6 +29,13 @@ struct Harness {
     bool journal_mode{};
     bool journal_fail{};
     bool journal_probe_fail{};
+    bool candidate_mode{};
+    bool candidate_probe_fail{};
+    bool candidate_probe_scoped{};
+    bool candidate_probe_before_claim{};
+    unsigned candidate_scans{};
+    unsigned candidate_writes{};
+    std::thread::id candidate_lane;
     bool replay_retained{};
     std::optional<TaskResultRecord> retained_record;
     unsigned fresh_installs{};
@@ -229,7 +236,7 @@ public:
         return std::optional<CommitBatch>{std::move(batch)};
     }
 };
-class JournalStore final : public FakeStore, public TaskResultJournal {
+class JournalStore : public FakeStore, public TaskResultJournal {
 public:
     explicit JournalStore(std::shared_ptr<Harness> value) : FakeStore(value), h(std::move(value)) {}
     TaskBoundaryOutcome retain_result(const TaskResultRecord& record) override {
@@ -252,12 +259,59 @@ public:
 private:
     std::shared_ptr<Harness> h;
 };
+class CandidateStore final : public JournalStore, public TaskInstallCandidateStore {
+public:
+    explicit CandidateStore(std::shared_ptr<Harness> value)
+        : JournalStore(value), h(std::move(value)) {}
+    TaskInstallCandidateOutcome retain_candidate(const TaskResultRecord&, const CommitBatch&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->candidate_writes;
+        TaskInstallCandidateOutcome out;
+        out.boundary.observation = TaskBoundaryObservation::not_committed;
+        out.boundary.error = err("test.unexpected_candidate_retain");
+        return out;
+    }
+    Result<TaskInstallCandidatePage> scan_candidates(PartitionId partition, OwnerEpoch epoch,
+        std::uint32_t limit, const std::optional<TaskResultKey>& after) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        if (h->candidate_scans == 0) {
+            h->candidate_lane = std::this_thread::get_id();
+            h->candidate_probe_scoped = partition == partition_for(h->claim.task.stream) &&
+                epoch == OwnerEpoch{1} && limit == 1 && !after.has_value();
+            h->candidate_probe_before_claim = !h->claim_entered;
+        }
+        ++h->candidate_scans;
+        h->changed.notify_all();
+        if (h->candidate_probe_fail) return unexpected(err("test.candidate_schema_missing"));
+        TaskInstallCandidatePage page;
+        return page;
+    }
+    WriteOutcome install_candidate(const TaskInstallCandidateRequest&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->candidate_writes;
+        NotCommitted out;
+        out.reason = err("test.unexpected_candidate_install");
+        return out;
+    }
+    Result<TaskResultInstallation> confirm_candidate(const TaskInstallCandidateRequest&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->candidate_writes;
+        return unexpected(err("test.unexpected_candidate_confirm"));
+    }
+private:
+    std::shared_ptr<Harness> h;
+};
 TaskStoreFactory factory(const std::shared_ptr<Harness>& h) {
     return [h]() -> Result<std::unique_ptr<TaskStore>> {
         {
             std::lock_guard lock(h->mutex);
             h->lane = std::this_thread::get_id();
         }
+        if (h->candidate_mode) return std::unique_ptr<TaskStore>(std::make_unique<CandidateStore>(h));
         if (h->journal_mode) return std::unique_ptr<TaskStore>(std::make_unique<JournalStore>(h));
         return std::unique_ptr<TaskStore>(std::make_unique<FakeStore>(h));
     };
@@ -540,6 +594,135 @@ TEST_CASE("TaskStorageWorker fails closed when required journal is missing or un
     REQUIRE(report.get().final.last_error.code == (h->journal_mode
         ? "test.journal_schema_missing" : "cell.result_journal_required"));
     REQUIRE(h->starts == 0); REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker fails startup when required candidate port is missing",
+          "[app][task_storage_worker][candidates]") {
+    std::shared_ptr<Harness> h = std::make_shared<Harness>();
+    h->journal_mode = true;
+    h->emit_claim = false;
+    TaskStorageWorkerOptions opts = options(*h);
+    SECTION("worker option requires the candidate port") { opts.require_install_candidates = true; }
+    SECTION("runner option requires the candidate port") { opts.runner.candidate_required = true; }
+    TaskStorageWorker::StopFuture stopped;
+    {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+        stopped = worker.stop(TaskStorageWorker::Clock::now());
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        REQUIRE(worker.stop_report_after_join() == nullptr);
+        worker.join();
+        REQUIRE(worker.stop_report_after_join() == &stopped.get());
+        REQUIRE(worker.tick(UnixMillis{2}) == TaskStorageAdmission::closed);
+    }
+    const TaskStorageStopReport& report = stopped.get();
+    REQUIRE(report.final.state == TaskStorageState::failed);
+    REQUIRE(report.final.last_error.code == "app.task_candidates_missing");
+    REQUIRE(report.final.lane_exited);
+    REQUIRE(report.handoff.known_results.empty());
+    REQUIRE(report.handoff.unresolved_claims.empty());
+    REQUIRE_FALSE(h->claim_entered);
+    REQUIRE(h->starts == 0);
+    REQUIRE(h->installs == 0);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker fails startup when the candidate scan probe fails",
+          "[app][task_storage_worker][candidates]") {
+    std::shared_ptr<Harness> h = std::make_shared<Harness>();
+    h->candidate_mode = true;
+    h->candidate_probe_fail = true;
+    h->emit_claim = false;
+    TaskStorageWorkerOptions opts = options(*h);
+    opts.require_install_candidates = true;
+    TaskStorageWorker::StopFuture stopped;
+    {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+        stopped = worker.stop(TaskStorageWorker::Clock::now());
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        REQUIRE(worker.stop_report_after_join() == nullptr);
+        worker.join();
+        REQUIRE(worker.stop_report_after_join() == &stopped.get());
+        REQUIRE(worker.tick(UnixMillis{2}) == TaskStorageAdmission::closed);
+    }
+    const TaskStorageStopReport& report = stopped.get();
+    REQUIRE(report.final.state == TaskStorageState::failed);
+    REQUIRE(report.final.last_error.code == "test.candidate_schema_missing");
+    REQUIRE(report.final.lane_exited);
+    REQUIRE(report.handoff.known_results.empty());
+    REQUIRE(report.handoff.unresolved_claims.empty());
+    REQUIRE(h->candidate_scans == 1);
+    REQUIRE(h->candidate_probe_scoped);
+    REQUIRE(h->candidate_probe_before_claim);
+    REQUIRE(h->candidate_lane == h->lane);
+    REQUIRE(h->candidate_lane != std::this_thread::get_id());
+    REQUIRE_FALSE(h->claim_entered);
+    REQUIRE(h->starts == 0);
+    REQUIRE(h->installs == 0);
+    REQUIRE(h->candidate_writes == 0);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker candidate readiness is opt-in and probes on the storage lane",
+          "[app][task_storage_worker][candidates]") {
+    std::shared_ptr<Harness> h = std::make_shared<Harness>();
+    h->candidate_mode = true;
+    h->emit_claim = false; // Readiness coverage must never produce a completion or candidate write.
+    TaskStorageWorkerOptions opts = options(*h);
+    REQUIRE_FALSE(opts.require_install_candidates);
+    SECTION("default legacy mode skips even an unavailable optional candidate port") {
+        h->candidate_probe_fail = true;
+    }
+    SECTION("required available candidate port reaches running") {
+        opts.require_install_candidates = true;
+    }
+    TaskStorageWorker::StopFuture stopped;
+    {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        const TaskStorageWorker::Clock::time_point deadline = TaskStorageWorker::Clock::now() + 2s;
+        while (worker.snapshot().state == TaskStorageState::starting &&
+               TaskStorageWorker::Clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(worker.snapshot().state == TaskStorageState::running);
+        REQUIRE(worker.snapshot().journal_available);
+        stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        REQUIRE(worker.stop_report_after_join() == nullptr);
+        worker.join();
+        REQUIRE(worker.stop_report_after_join() == &stopped.get());
+    }
+    const TaskStorageStopReport& report = stopped.get();
+    REQUIRE(report.final.state == TaskStorageState::stopped);
+    REQUIRE(report.final.last_error.code.empty());
+    REQUIRE(report.final.lane_exited);
+    REQUIRE(report.locally_drained);
+    REQUIRE_FALSE(report.deadline_reached);
+    REQUIRE(report.handoff.known_results.empty());
+    REQUIRE(report.handoff.unresolved_claims.empty());
+    if (opts.require_install_candidates) {
+        REQUIRE(h->candidate_scans >= 1);
+        REQUIRE(h->candidate_probe_scoped);
+        REQUIRE(h->candidate_probe_before_claim);
+        REQUIRE(h->candidate_lane == h->lane);
+        REQUIRE(h->candidate_lane != std::this_thread::get_id());
+    } else {
+        REQUIRE(h->candidate_scans == 0);
+    }
+    REQUIRE(h->starts == 0);
+    REQUIRE(h->installs == 0);
+    REQUIRE(h->candidate_writes == 0);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
 }
 
 TEST_CASE("TaskStorageWorker exposes a never-started stop report only after join",

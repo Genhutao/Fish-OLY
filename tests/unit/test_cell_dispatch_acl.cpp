@@ -46,7 +46,7 @@ struct DispatchWorld {
 DispatchWorld seed_dispatch(Fixture& fixture, bool legacy = false) {
     apply_dispatch_migrations(fixture.conn);
     DispatchWorld world;
-    world.stream = {fixture.next_id<TenantId>(), fixture.next_id<StreamId>()};
+    world.stream = fixture.next_unassigned_stream();
     world.principal = fixture.next_id<PrincipalId>();
     const auto authority = fixture.seed(world.stream);
     const auto partition = partition_for(world.stream);

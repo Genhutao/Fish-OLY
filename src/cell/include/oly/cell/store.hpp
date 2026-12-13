@@ -162,6 +162,35 @@ struct TaskResultPage {
     std::vector<TaskResultRecord> records;
     std::optional<TaskResultKey> next;
 };
+
+// Stable reference to the exact canonical original or revalidated installation batch.
+// The reference is deterministic and can be reconstructed after a lost COMMIT reply.
+struct InstallCandidateRef {
+    CommandId id;
+    ContentId batch_digest;
+    friend bool operator==(const InstallCandidateRef&, const InstallCandidateRef&) = default;
+};
+struct TaskInstallCandidateRequest {
+    TaskResultRecord record; // Original immutable schema-6 evidence; claim.epoch is current.
+    InstallCandidateRef candidate;
+};
+struct TaskInstallCandidate {
+    TaskResultRecord record;
+    InstallCandidateRef candidate;
+    CommitBatch batch; // Decoded canonical OLYB bytes persisted before installation.
+    OwnerEpoch created_epoch;
+    bool installed{};
+};
+struct TaskInstallCandidatePage {
+    std::vector<TaskInstallCandidate> candidates;
+    std::optional<TaskResultKey> next;
+};
+struct TaskInstallCandidateOutcome {
+    TaskBoundaryOutcome boundary;
+    // Present whenever the supplied batch can be canonically encoded, including UNKNOWN.
+    std::optional<InstallCandidateRef> candidate;
+};
+
 // Blocking storage-lane port. UNKNOWN must retain caller ownership and be reconciled
 // with the identical record; it never authorizes another external dispatch.
 class TaskResultJournal {
@@ -212,6 +241,30 @@ public:
     // or error must retain caller ownership of pending evidence; never infer a failed write.
     virtual Result<TaskResultInstallation> confirm_result_installation(
         const TaskResultInstallationRequest& request) = 0;
+};
+
+// Blocking port for one immutable fresh install candidate per original result key.
+// Candidates are retained before business install, never replaced or negatively resolved,
+// and remain indexed until positive confirmation. Candidate identity is deterministic from
+// the full key and canonical batch; UNKNOWN therefore retains the same retry reference.
+class TaskInstallCandidateStore {
+public:
+    virtual ~TaskInstallCandidateStore() = default;
+    virtual TaskInstallCandidateOutcome retain_candidate(const TaskResultRecord& record,
+                                                         const CommitBatch& batch) = 0;
+    // Current ACTIVE epoch, keyset ordered by the complete TaskResultKey, limit 1..64,
+    // combined original+batch payload bytes bounded to 16 MiB (one maximum row may exceed).
+    // Includes installed but not yet confirmed candidates.
+    virtual Result<TaskInstallCandidatePage> scan_candidates(
+        PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>& after = std::nullopt) = 0;
+    // Loads the persisted canonical batch and binds its exact candidate reference to the
+    // business transaction. No caller-provided batch or proof of non-commit is accepted.
+    virtual WriteOutcome install_candidate(const TaskInstallCandidateRequest& request) = 0;
+    // Marks confirmation only after exact candidate link + task/receipt/journal proof under
+    // current authority. A missing/mismatched proof remains unresolved, never negative.
+    virtual Result<TaskResultInstallation> confirm_candidate(
+        const TaskInstallCandidateRequest& request) = 0;
 };
 
 class TaskStore {

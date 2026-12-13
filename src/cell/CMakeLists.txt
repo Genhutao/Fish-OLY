@@ -2,4 +2,5 @@
 oly_define_module(cell DEPS Oly::core)
 target_sources(oly_cell PRIVATE
     src/command_identity.cpp
-    src/contract.cpp)
+    src/contract.cpp
+    src/commit_batch_codec.cpp)

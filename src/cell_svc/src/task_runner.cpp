@@ -1,10 +1,12 @@
 #include "oly/cell_svc/task_runner.hpp"
 #include "oly/cell_svc/task_result_codec.hpp"
+#include "oly/cell/commit_batch_codec.hpp"
 #include "oly/core/hash.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <iterator>
 #include <type_traits>
 #include <limits>
 #include <utility>
@@ -51,6 +53,13 @@ Result<cell::TaskResultRecord> result_record(const TaskKnownResult& known, cell:
 bool same_result(const cell::TaskClaimRef& a, const cell::TaskClaimRef& b) {
     return a.stream == b.stream && a.task == b.task &&
            a.generation == b.generation && a.attempt == b.attempt;
+}
+bool confirmed_candidate_installation(const cell::TaskResultInstallation& installation,
+                                      const cell::CommitBatch& batch) {
+    if (installation.observation != cell::TaskResultInstallationObservation::confirmed ||
+        !installation.receipt || !installation.evidence ||
+        !cell::is_terminal(installation.receipt->state)) return false;
+    return cell::validate_retry(*installation.receipt, batch.identity, batch.digest).has_value();
 }
 } // namespace
 
@@ -99,6 +108,12 @@ Result<TaskRunner> TaskRunner::open(TaskRunnerOptions options, cell::TaskStore& 
     }
     if (options.journal_required && !journal)
         return unexpected(err("cell.result_journal_required"));
+    if (options.candidate_required && !journal)
+        return unexpected(err("cell.result_journal_required"));
+    auto* candidates = options.candidate_required
+        ? dynamic_cast<cell::TaskInstallCandidateStore*>(&store) : nullptr;
+    if (options.candidate_required && !candidates)
+        return unexpected(err("cell.install_candidate_store_required"));
     if (options.max_retained_results_per_pump == 0 ||
         options.max_retained_results_per_pump > max_runner_batch ||
         options.max_claims_per_pump == 0 ||
@@ -125,7 +140,10 @@ TaskRunner::TaskRunner(TaskRunnerOptions options, cell::TaskStore& store,
                        TaskExecutor& executor, cell::TaskResultJournal* journal,
                        TaskResultRevalidator* revalidator)
     : options_(std::move(options)), store_(store), executor_(executor),
-      journal_(journal), revalidator_(revalidator) {
+      journal_(journal),
+      candidate_store_(options_.candidate_required
+          ? dynamic_cast<cell::TaskInstallCandidateStore*>(&store) : nullptr),
+      revalidator_(revalidator) {
     active_.reserve(options_.max_in_flight);
     pending_recoveries_.reserve(options_.max_pending_recoveries);
     completion_buffer_.reserve(TaskExecutor::completion_capacity);
@@ -161,6 +179,8 @@ TaskPumpStats TaskRunner::pump(cell::UnixMillis now) {
     retry_pending_installs(stats);
     if (stats.last_error.code == "cell.stale_owner") return stats;
     process_completions(now, stats);
+    if (stats.last_error.code == "cell.stale_owner") return stats;
+    scan_install_candidates(stats);
     if (stats.last_error.code == "cell.stale_owner") return stats;
     scan_retained_results(stats);
     if (stats.last_error.code == "cell.stale_owner") return stats;
@@ -369,6 +389,117 @@ bool TaskRunner::install_pending(std::size_t index, TaskPumpStats& stats,
                                   bool fresh_confirmation) {
     auto& active = active_[index];
     if (!active.pending_result) return false;
+
+    if (options_.candidate_required && !active.pending_install_confirmation &&
+        !active.requires_revalidation) {
+        // OLYC v1 already durably carries this exact batch across owned handoff.
+        // Cache before any journal/candidate/install call; never use the direct path
+        // for a journal-managed production result when candidate mode is enabled.
+        active.pending_install_confirmation = active.pending_result->result;
+    }
+
+    if (options_.candidate_required) {
+        if (!candidate_store_ || !journal_) {
+            ++stats.errors;
+            stats.last_error = err("cell.install_candidate_store_required");
+            return false;
+        }
+        if (!active.pending_install_confirmation) {
+            // Recovered original journal evidence without a candidate is deliberately
+            // not revalidated in candidate mode: there is no exact-key lookup, so a
+            // bounded page cannot prove that a successor candidate does not exist.
+            return false;
+        }
+        if (!active.journal_record) {
+            auto record = result_record(TaskKnownResult{active.claim, active.intent,
+                                                        *active.pending_result, std::nullopt, false,
+                                                        std::nullopt, false},
+                                        options_.owner_epoch);
+            if (!record) {
+                ++stats.errors;
+                ++stats.journal_retried;
+                stats.last_error = record.error();
+                return false;
+            }
+            active.journal_record = std::move(*record);
+        }
+        if (!active.journal_confirmed) {
+            auto retained = journal_->retain_result(*active.journal_record);
+            if (!is_confirmed(retained)) {
+                ++stats.errors;
+                ++stats.journal_retried;
+                stats.last_error = retained.error;
+                return false;
+            }
+            active.journal_confirmed = true;
+            ++stats.journal_retained;
+        }
+
+        const auto& batch = *active.pending_install_confirmation;
+        const cell::TaskResultKey key{active.journal_record->claim.stream,
+            active.journal_record->claim.task, active.journal_record->claim.generation,
+            active.journal_record->claim.attempt};
+        auto expected = cell::install_candidate_ref(key, batch);
+        if (!expected) {
+            ++stats.errors;
+            stats.last_error = expected.error();
+            return false;
+        }
+        auto retained = candidate_store_->retain_candidate(*active.journal_record, batch);
+        if (!retained.candidate || *retained.candidate != *expected) {
+            ++stats.errors;
+            ++stats.install_retried;
+            stats.last_error = retained.boundary.error.code.empty()
+                ? err("cell.invalid_install_candidate") : retained.boundary.error;
+            return false;
+        }
+        if (!is_confirmed(retained.boundary)) {
+            ++stats.errors;
+            ++stats.install_retried;
+            stats.last_error = retained.boundary.error;
+            return false;
+        }
+
+        const cell::TaskInstallCandidateRequest request{*active.journal_record, *expected};
+        if (!active.candidate_installed) {
+            auto installed = candidate_store_->install_candidate(request);
+            if (!std::holds_alternative<cell::ConfirmedReceipt>(installed)) {
+                if (auto* unknown = std::get_if<cell::UnknownCommit>(&installed)) {
+                    stats.last_error = unknown->observation_error;
+                } else {
+                    stats.last_error = std::get<cell::NotCommitted>(installed).reason;
+                }
+                ++stats.install_retried;
+                return false; // exact pending batch/ref stay owned for the same retry
+            }
+            active.candidate_installed = true;
+        }
+        auto confirmed = candidate_store_->confirm_candidate(request);
+        if (!confirmed) {
+            ++stats.errors;
+            ++stats.install_retried;
+            stats.last_error = confirmed.error();
+            return false;
+        }
+        if (!confirmed_candidate_installation(*confirmed, batch)) {
+            ++stats.install_retried;
+            stats.last_error = confirmed->reason.code.empty()
+                ? err("cell.install_candidate_unconfirmed") : confirmed->reason;
+            return false;
+        }
+
+        if (active.pending_result->kind == TaskCompletion::Kind::delivered) ++stats.completed;
+        else ++stats.rejected;
+        const auto ref = claim_ref(active.claim);
+        executor_.request_cancel(ref.stream, ref.task, ref.generation);
+        pending_recoveries_.erase(std::remove_if(pending_recoveries_.begin(),
+            pending_recoveries_.end(), [&](const auto& pending) {
+                return same_result(ref, pending.claim);
+            }), pending_recoveries_.end());
+        erase_active(index);
+        return true;
+    }
+
     if (active.pending_install_confirmation) {
         // Reconcile the exact fresh command, including authentication/digest/guard,
         // even when its successful commit removed the outstanding journal record.
@@ -456,8 +587,166 @@ void TaskRunner::retry_pending_installs(TaskPumpStats& stats) {
     }
 }
 
+void TaskRunner::scan_install_candidates(TaskPumpStats& stats) {
+    if (!options_.candidate_required || !journal_ || !candidate_store_) return;
+    auto page = candidate_store_->scan_candidates(options_.partition, options_.owner_epoch,
+        options_.max_retained_results_per_pump, candidate_cursor_);
+    if (!page) {
+        ++stats.errors;
+        stats.last_error = page.error();
+        return;
+    }
+    if (page->candidates.size() > options_.max_retained_results_per_pump) {
+        ++stats.errors;
+        stats.last_error = err("cell.invalid_install_candidate_page");
+        return;
+    }
+
+    std::size_t page_bytes = 0;
+    for (std::size_t i = 0; i < page->candidates.size(); ++i) {
+        const auto& candidate = page->candidates[i];
+        if (candidate.record.claim.epoch != options_.owner_epoch ||
+            cell::partition_for(candidate.record.claim.stream) != options_.partition ||
+            candidate.record.codec_version != task_result_codec_version ||
+            candidate.record.payload.empty() ||
+            candidate.record.payload.size() > cell::max_task_result_payload_bytes ||
+            oly::sha256(candidate.record.payload) != candidate.record.payload_digest ||
+            candidate.created_epoch.value <= 0) {
+            ++stats.errors;
+            stats.last_error = err("cell.invalid_install_candidate");
+            return;
+        }
+        auto known = decode_task_known_result(candidate.record.payload);
+        if (!known || !same_result(candidate.record.claim, known->intent.claim)) {
+            ++stats.errors;
+            stats.last_error = known ? err("cell.task_scope_mismatch") : known.error();
+            return;
+        }
+        const auto& original = known->completion.result;
+        const auto& batch = candidate.batch;
+        const auto& original_identity = original.identity;
+        const auto& candidate_identity = batch.identity;
+        if (candidate_identity.key != original_identity.key ||
+            candidate_identity.format != original_identity.format ||
+            candidate_identity.issuer_generation != original_identity.issuer_generation ||
+            candidate_identity.issued_at != original_identity.issued_at ||
+            candidate_identity.admission_until != original_identity.admission_until ||
+            candidate_identity.authentication != original_identity.authentication ||
+            batch.digest != original.digest || batch.guard.partition != options_.partition ||
+            cell::partition_for(batch.identity.key.resource) != options_.partition) {
+            ++stats.errors;
+            stats.last_error = err("cell.result_revalidation_scope");
+            return;
+        }
+        auto bytes = cell::encode_commit_batch(batch);
+        if (!bytes) {
+            ++stats.errors;
+            stats.last_error = bytes.error();
+            return;
+        }
+        const auto combined = candidate.record.payload.size() + bytes->size();
+        if (combined > cell::max_task_result_payload_bytes +
+                           cell::max_commit_batch_payload_bytes ||
+            (i != 0 && (combined > cell::max_task_result_payload_bytes ||
+                        page_bytes > cell::max_task_result_payload_bytes - combined))) {
+            ++stats.errors;
+            stats.last_error = err("cell.invalid_install_candidate_page");
+            return;
+        }
+        page_bytes += combined;
+        const cell::TaskResultKey key{candidate.record.claim.stream,
+            candidate.record.claim.task, candidate.record.claim.generation,
+            candidate.record.claim.attempt};
+        auto expected = cell::install_candidate_ref(key, batch);
+        if (!expected || *expected != candidate.candidate) {
+            ++stats.errors;
+            stats.last_error = expected ? err("cell.install_candidate_reference_mismatch")
+                                        : expected.error();
+            return;
+        }
+    }
+
+    // The port may return a short page because the byte budget cut it off. Keep a
+    // keyset cursor at its final returned key; an extra empty page, not a short page,
+    // ends and wraps the bounded sweep.
+    if (page->candidates.empty()) {
+        candidate_cursor_.reset();
+    } else if (page->next) {
+        candidate_cursor_ = page->next;
+    } else {
+        const auto& last = page->candidates.back().record.claim;
+        candidate_cursor_ = cell::TaskResultKey{last.stream, last.task, last.generation,
+                                                last.attempt};
+    }
+
+    for (auto& candidate : page->candidates) {
+        ++stats.retained_scanned;
+        ++stats.retained_outstanding;
+        auto known = decode_task_known_result(candidate.record.payload);
+        if (!known) { // validated above; retain defensive failure semantics
+            ++stats.errors;
+            stats.last_error = known.error();
+            continue;
+        }
+        auto local = std::find_if(active_.begin(), active_.end(), [&](const auto& item) {
+            return same_result(candidate.record.claim, claim_ref(item.claim));
+        });
+        if (local == active_.end() && active_.size() >= options_.max_in_flight) {
+            ++stats.overload;
+            continue;
+        }
+        if (local == active_.end()) {
+            ActiveDispatch recovered;
+            recovered.claim = std::move(known->claim);
+            recovered.intent = std::move(known->intent);
+            recovered.pending_result = std::move(known->completion);
+            recovered.journal_record = std::move(candidate.record);
+            recovered.journal_confirmed = true;
+            recovered.result_retained = true;
+            recovered.requires_revalidation = true;
+            recovered.pending_install_confirmation = std::move(candidate.batch);
+            recovered.candidate_installed = candidate.installed;
+            active_.push_back(std::move(recovered));
+            local = std::prev(active_.end());
+        } else {
+            if (local->journal_record &&
+                (local->journal_record->payload_digest != candidate.record.payload_digest ||
+                 local->journal_record->payload != candidate.record.payload)) {
+                ++stats.errors;
+                stats.last_error = err("cell.result_conflict");
+                continue;
+            }
+            if (local->pending_install_confirmation) {
+                auto existing = cell::encode_commit_batch(*local->pending_install_confirmation);
+                auto scanned = cell::encode_commit_batch(candidate.batch);
+                if (!existing || !scanned || *existing != *scanned) {
+                    ++stats.errors;
+                    stats.last_error = (!existing || !scanned)
+                        ? err("cell.invalid_install_candidate")
+                        : err("cell.install_candidate_conflict");
+                    continue; // never replace an already-owned exact batch
+                }
+            }
+            local->journal_record = std::move(candidate.record);
+            local->journal_confirmed = true;
+            local->result_retained = true;
+            local->pending_result = std::move(known->completion);
+            if (!local->pending_install_confirmation)
+                local->pending_install_confirmation = std::move(candidate.batch);
+            local->requires_revalidation = true;
+            local->candidate_installed = candidate.installed;
+        }
+        const auto index = static_cast<std::size_t>(local - active_.begin());
+        if (install_pending(index, stats)) --stats.retained_outstanding;
+        if (stats.last_error.code == "cell.stale_owner") return;
+    }
+}
+
 void TaskRunner::scan_retained_results(TaskPumpStats& stats) {
-    if (!journal_ || quiesced_) return;
+    // Without an exact-key candidate lookup, a bounded scan cannot prove that a
+    // candidate is absent for a particular original result. Never create a successor
+    // from recovered journal evidence in candidate mode.
+    if (!journal_ || quiesced_ || options_.candidate_required) return;
     auto page = journal_->scan_retained_results(options_.partition, options_.owner_epoch,
         options_.max_retained_results_per_pump, result_cursor_);
     if (!page) {

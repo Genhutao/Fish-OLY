@@ -93,6 +93,7 @@ struct TaskRunnerOptions {
     std::int64_t recovery_retry_ms{1000};
     bool journal_required{}; // optional for direct legacy/test runners
     std::uint32_t max_retained_results_per_pump{4}; // one bounded journal page
+    bool candidate_required{}; // opt-in immutable candidate gate; requires journal + schema 7
 };
 
 struct TaskPumpStats {
@@ -213,6 +214,8 @@ private:
         bool result_retained{}; // recovery evidence prevents resend/free
         std::optional<cell::CommitBatch> pending_install_confirmation;
         bool requires_revalidation{}; // recovered evidence: never install its old guard
+        // Reconstructed from the durable candidate scan; omitted from OLYC v1.
+        bool candidate_installed{};
     };
     struct PendingRecovery {
         cell::TaskClaimRef claim;
@@ -232,6 +235,7 @@ private:
                                     std::uint32_t& budget);
     bool install_pending(std::size_t index, TaskPumpStats& stats,
                          bool fresh_confirmation = false);
+    void scan_install_candidates(TaskPumpStats& stats);
     void scan_retained_results(TaskPumpStats& stats);
     void retry_pending_installs(TaskPumpStats& stats);
     void process_completions(cell::UnixMillis now, TaskPumpStats& stats);
@@ -250,8 +254,10 @@ private:
     cell::TaskStore& store_;
     TaskExecutor& executor_;
     cell::TaskResultJournal* journal_{};
+    cell::TaskInstallCandidateStore* candidate_store_{};
     TaskResultRevalidator* revalidator_{};
     std::optional<cell::TaskResultKey> result_cursor_;
+    std::optional<cell::TaskResultKey> candidate_cursor_;
     std::vector<ActiveDispatch> active_;
     std::vector<PendingRecovery> pending_recoveries_;
     // Retain the complete claimed batch if preparation/start throws partway through it.

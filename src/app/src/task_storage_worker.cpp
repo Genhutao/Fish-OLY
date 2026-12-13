@@ -156,10 +156,22 @@ struct TaskStorageWorker::Impl {
                 } else {
                     auto* journal = dynamic_cast<cell::TaskResultJournal*>(store.get());
                     options.runner.journal_required = options.runner.journal_required || options.require_result_journal;
+                    options.runner.candidate_required = options.runner.candidate_required || options.require_install_candidates;
+                    options.runner.journal_required = options.runner.journal_required || options.runner.candidate_required;
                     // Readiness checks schema/epoch on the storage lane before any outbound work.
                     Result<cell::TaskResultPage> probe = cell::TaskResultPage{};
                     if (journal) probe = journal->scan_retained_results(
                         options.runner.partition, options.runner.owner_epoch, 1);
+                    if (probe && options.runner.candidate_required) {
+                        auto* candidates = dynamic_cast<cell::TaskInstallCandidateStore*>(store.get());
+                        if (!candidates) {
+                            probe = unexpected(err("app.task_candidates_missing"));
+                        } else {
+                            auto candidate_probe = candidates->scan_candidates(
+                                options.runner.partition, options.runner.owner_epoch, 1);
+                            if (!candidate_probe) probe = unexpected(candidate_probe.error());
+                        }
+                    }
                     auto created = (!probe)
                         ? Result<cell_svc::TaskRunner>(unexpected(probe.error()))
                         : cell_svc::TaskRunner::open(options.runner, *store, *local_executor,

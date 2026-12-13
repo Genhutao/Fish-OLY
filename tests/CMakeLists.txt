@@ -78,6 +78,7 @@ add_executable(oly_tests
     unit/test_values_mapping.cpp
     unit/test_event_projection.cpp
     unit/test_startup_config.cpp
+    unit/test_commit_batch_codec.cpp
     unit/test_cell_contract.cpp
     unit/test_command_identity.cpp
     golden/test_replay_seed.cpp
@@ -198,7 +199,8 @@ endif()
 if(TARGET Oly::cell_pg)
     target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp unit/test_cell_pg_deadline.cpp
         unit/test_cell_pg_pool.cpp unit/test_cell_provision.cpp unit/test_cell_task_result_journal.cpp
-        unit/test_cell_task_admission_pg.cpp unit/test_task_result_confirmation_pg.cpp)
+        unit/test_cell_task_admission_pg.cpp unit/test_task_result_confirmation_pg.cpp
+        unit/test_task_install_candidates_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
     if(WIN32 AND PostgreSQL_ROOT)
         set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
@@ -208,7 +210,8 @@ endif()
 
 if(TARGET Oly::cell_svc)
     target_sources(oly_tests PRIVATE unit/test_cell_service.cpp unit/test_cell_task_runner.cpp
-        unit/test_cell_task_runner_scope.cpp unit/test_cell_dispatch_acl.cpp unit/test_task_result_codec.cpp
+        unit/test_cell_task_runner_scope.cpp unit/test_task_runner_candidates.cpp
+        unit/test_cell_dispatch_acl.cpp unit/test_task_result_codec.cpp
         unit/test_task_handoff_codec.cpp
         unit/test_task_handoff_reconciler.cpp
         unit/test_text_task_envelope.cpp unit/test_text_task_revalidator_pg.cpp

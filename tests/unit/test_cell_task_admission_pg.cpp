@@ -64,7 +64,7 @@ World seed(Fixture& f, std::string_view action = "task.admit") {
     apply_task_migrations(f.conn);
     World w;
     w.dsn = f.dsn;
-    w.stream = {f.next_id<TenantId>(), f.next_id<StreamId>()};
+    w.stream = f.next_unassigned_stream();
     w.principal = f.next_id<PrincipalId>();
     const auto authority = f.seed(w.stream);
     w.epoch = authority.epoch;

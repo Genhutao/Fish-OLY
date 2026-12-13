@@ -1,6 +1,6 @@
 # OLY VNext · 架构契约
 
-**状态：目标契约，N0 与后续局部切片已实现；整体架构、容量与 HA 尚未完成验收。修订：2026-12-13。** 本文约束后续设计与实现；现行代码的能力、例外和历史基准分别见 [02-runtime.md](02-runtime.md)、[06-scale-architecture-audit.md](06-scale-architecture-audit.md)。[08-development-roadmap.md](08-development-roadmap.md) 定义执行顺序，[09-continuous-development.md](09-continuous-development.md) 记录当前状态与关键验收证据。文档修订不改变当前 API、数据格式或部署行为。
+**状态：目标契约，N0 与后续局部切片已实现；整体架构、容量与 HA 尚未完成验收。修订：2026-12-14。** 本文约束后续设计与实现；现行代码的能力、例外和历史基准分别见 [02-runtime.md](02-runtime.md)、[06-scale-architecture-audit.md](06-scale-architecture-audit.md)。[08-development-roadmap.md](08-development-roadmap.md) 定义执行顺序，[09-continuous-development.md](09-continuous-development.md) 记录当前状态与关键验收证据。文档修订不改变当前 API、数据格式或部署行为。
 
 本文中的“必须 / 不得”是验收要求，“建议 / 候选”是可替换设计。契约编号用于追踪代码和行为测试，不要求复制本文的对象、表名或线程布局。旧实现和旧测试不自动构成兼容义务；已对外发布的行为通过显式版本和迁移处理。
 
@@ -207,7 +207,7 @@ worker 失主后的重新声明必须提升 generation，并拒绝旧代次后�
 
 versioned 大端 bounded `OLYR v1` codec 编解码原始 `TaskKnownResult` 的 claim/intent/completion 与 `CommitBatch` 全 16 字段；运行元数据和待确认 fresh 批次不属于此不可变 journal payload。runner 先确认 journal retain，再安装业务结果；retain/install 未决时缓存 known result 并重试。`install_result` 与对应精确 terminal receipt 同事务提交并标记 installed；没有 standalone ack，既有 terminal receipt 不能确认新安装。解码只恢复证据，不授权用原 `CommitGuard` 直接提交。
 
-重启后仅按当前 epoch 有界扫描 outstanding；只有显式装配的 `TaskResultRevalidator` 读取当前 authority 与完整业务状态并给出可安装 batch 时才尝试安装。没有 callback 时不安装、不用旧 guard、不发外部请求。扫描在没有本地 active slot 时，会先接管解码的原结果证据和完整 fresh 安装命令，再调用安装：UnknownCommit、适配器异常，或事务已提交导致记录从 outstanding 消失，都继续按同一完整命令核对；不再重新调用业务重验证生成另一批命令。handoff 的 `requires_revalidation` 标明原 guard 不得直接安装。journal_confirmed 的本地结果在版本冲突后可进入显式 revalidator，但原 journal payload 与 completion 不会被改写。
+未启用 candidate 的 schema 6 路径在重启后仅按当前 epoch 有界扫描 outstanding；只有显式装配的 `TaskResultRevalidator` 读取当前 authority 与完整业务状态并给出可安装 batch 时才尝试安装。没有 callback 时不安装、不用旧 guard、不发外部请求。扫描在没有本地 active slot 时，会先接管解码的原结果证据和完整 fresh 安装命令，再调用安装：UnknownCommit、适配器异常，或事务已提交导致记录从 outstanding 消失，都继续按同一完整命令核对；不再重新调用业务重验证生成另一批命令。handoff 的 `requires_revalidation` 标明原 guard 不得直接安装。journal_confirmed 的本地结果在版本冲突后可进入显式 revalidator，但原 journal payload 与 completion 不会被改写。
 
 `TaskStorageWorker` 默认要求 journal 并在 readiness probe 失败时不进入 running；shutdown 在 storage lane 做有界 flush，失败时 owned report 仍保留 handoff，`take_handoff()` 本身不访问 PostgreSQL。宿主在 join 后可通过 `stop_report_after_join() noexcept` 借用 future 中的原报告，promise 发布失败时借用 worker 保留的报告；join 前返回 null，指针仅在 worker 存活期间有效。此读取不分配、不等待、不转移所有权，也不构成持久交付；promise 发布失败尚无故障注入验收。
 
@@ -219,7 +219,17 @@ versioned 大端 bounded `OLYR v1` codec 编解码原始 `TaskKnownResult` 的 c
 
 本地 `TaskHandoffSpool` 已实现独占目录、不可变 no-replace 发布、逐项检查 flush/close、exact-ID 幂等重试及有界验证读取。未知发布保持原 ID/bytes，目录内 orphan temp 计入预算且不自动删除。POSIX 使用文件 fsync 和 parent fsync、link/unlink 保守双份预留；Windows 使用 FlushFileBuffers 与 MoveFileExW WRITE_THROUGH，本轮只有 Windows 实际运行，不能扩张为通用断电/HA 保证。格式化 ID 不作数值排序依据。
 
-`TaskStorageHost` 借用报告发布，外置 shutdown slot 保留 worker 和 future；失败重试同一身份，未确认发布不得释放所有权，未解决 slot 销毁为 fail-stop，独立子进程验收。保守核对器有 pending 只做权威确认，无 pending 只回存原 journal，不触发外拨、安装或业务重验证；无 ack/退役资格。正式入口尚未接入，runner 恢复接管、未决 claims 收束、文件退役和安装前 write-ahead 仍需独立实现；promise 发布失败与 allocation-exception 路径尚未注入。详细测试及跳过项见 09。
+`TaskStorageHost` 借用报告发布，外置 shutdown slot 保留 worker 和 future；失败重试同一身份，未确认发布不得释放所有权，未解决 slot 销毁为 fail-stop，独立子进程验收。保守核对器有 pending 只做权威确认，无 pending 只回存原 journal，不触发外拨、安装或业务重验证；无 ack/退役资格。正式入口尚未接入；runner 的 candidate 恢复接管与安装前持久候选已在下述显式 opt-in 切片落地，完整宿主恢复接管、未决 claims 收束及文件退役仍未完成。promise 发布失败与 allocation-exception 路径尚未注入。详细测试及跳过项见 09。
+
+**安装候选（0007；组件已验收）**：独立 canonical `OLYB v1` codec 按声明顺序保存 `CommitBatch` 全 16 字段，含完整认证字节；大端编码、整帧（含 header）上限 16 MiB，完整结构预检先于解码分配，编解码均调用 `validate_batch`。编码不认证、不证明 freshness，也不授权安装。
+
+`schema/0007_task_install_candidates.sql` 与 `TaskInstallCandidateStore` 已实现每个完整 `TaskResultKey`（tenant/stream/task/generation/attempt）至多一个 immutable candidate，绑定原始 journal digest、canonical batch bytes/digest 与确定性 candidate ID。完整 scope 在事务中校验；同候选重试幂等，异候选冲突，不替换或删除。runner 先确认原结果 journal retain，再确认 candidate retain，之后才安装；retain/安装未知时保持同一完整 batch/ref 的所有权。`install_candidate` 只加载已持久化 batch，在业务事务内原子关联 candidate installed、journal installed、task terminal 与精确终态 receipt；直接绕过 candidate 的 journal 安装由 schema 栅栏拒绝。
+
+当前 ACTIVE epoch 下按完整结果键扫描 unconfirmed candidates，每页 1..64 条，原 journal 与 batch 合计按 16 MiB 页预算（首个最大行可超页预算，最多 32 MiB）；installed/unconfirmed 仍可扫描，不能因 journal 不再 outstanding 而丢失确认资格。runner 接管已保存的 exact batch，不改写旧 guard、不生成 successor；`confirm_candidate` 在当前 authority/ACL 下核对精确 candidate link、原 journal、task.result 和完整认证终态 receipt，只有 positive confirmation 后才记录 confirmed 并退出未确认索引。缺失、冲突、版本失效、未知或未证明均保留证据并保守阻塞，不构成 negative proof。
+
+`TaskRunnerOptions.candidate_required` 与 `TaskStorageWorkerOptions.require_install_candidates` 都须显式 opt-in，默认 `false`；启用要求 journal、candidate store 与 schema 7，worker 在存储车道先做 readiness probe。当前端口没有 exact-key candidate lookup，有界分页不能证明某个原结果不存在候选，因此 candidate 模式禁用 journal-only 恢复扫描/业务重验证；仅有 journal、无已保存 candidate 的结果保持阻塞。尚无 negative resolution、successor candidate、文件 ack/退役或正式 server 装配，不能据此声明完整宿主持久交接或 N2 完成。
+
+本轮 candidate 定向 30 个用例/113962 条断言通过；schema 7 独立 restore fixture 7/7、3.534 s、无 SKIP，包含 pending 1、installed/unconfirmed 1、confirmed 0，全键/全行/schema/sequence 对比及恢复后 immutable/delete/deferred-proof 拒绝、FK 23503 检查通过。修复 5 处旧 PG 夹具的随机分区碰撞后，最终 Release CTest 18/18、93.19 s（PG 32.97 s、fail-stop 0.05 s），Catch2 898 个用例中 897 通过/1 因 OS 符号链接权限跳过，3499336 条断言全部通过，三项专用 PG DSN 显式启用。首轮失败诊断及恢复证据见 09；不覆盖断电或 HA 保证。
 
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 
@@ -322,7 +332,7 @@ liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢�
 | 权威与执行 | 分区事务、稳定虚拟分区、可驱逐执行缓存 | N0 已完成；N1 CellService/HTTP/WS 纵向切片已验收；dispatch/runner、scoped recovery slot 预留与持久恢复已提交，`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；生产模型任务接线、冷热执行/驱逐与公平性仍待做，N2 整体未完成 |
 | 存储 | PostgreSQL 为首个生产候选；原生布局退出多套生产协议竞争 | 真实事务、genesis、TaskStore、逐查询 deadline 与固定事务连接池已验收；`e5143c9` 启动 pool/query 配置编译及 24 项实际启动边界通过；query 与等槽独立计时，不保证整笔事务期限；同语义基准、容量与最终选型待验证 |
 | HA | 复用成熟存储/HA；停止扩张现有自研 quorum | 确认级别、证据方式、fencing 与接管演练未完成；当前适配器仅声明 `local_flush`，N4 未完成 |
-| 回执与任务 | 持久有效期身份、窗口索引和可恢复外部任务 | `9bc3b62` 已提交 0002/0003、intent/sent/unknown 与 runner，`8cc9398` 补齐 scoped recovery slot；`f98744d` 已提交恢复扫描、epoch recovery 和 0004 索引，当前 epoch 可发现旧 owner claim。recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 本地过期 active 轮询与持久扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 扫描前/后并发恢复；结果持久化/业务再验证、unknown 对账、费用结算与旧回执生命周期迁移仍待做 |
+| 回执与任务 | 持久有效期身份、窗口索引和可恢复外部任务 | `9bc3b62` 已提交 0002/0003、intent/sent/unknown 与 runner，`8cc9398` 补齐 scoped recovery slot；`f98744d` 已提交恢复扫描、epoch recovery 和 0004 索引，当前 epoch 可发现旧 owner claim。recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 本地过期 active 轮询与持久扫描交替优先，共享 `max_recoveries_per_pump`，每 pump 至多 1 次 scan 加预算次数 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 扫描前/后并发恢复；`0bf7db9` 的 0006 结果持久化/业务再验证已提交验收，0007 immutable candidate、安装原子关联及 positive 确认组件已验收（见 §6.2），默认关闭。候选模式的 journal-only 恢复因缺 exact-key lookup 保守阻塞；unknown 对账、费用结算与旧回执生命周期迁移仍待做 |
 | N1 对外装配 | REST 创建流、消息、成员 ACL 变更、历史/权威/回执查询；WS `subscribe_cell` 按 `since` 补发→`sync`→实时 | fake 与真实 PostgreSQL HTTP/WS 的创建、重放、成员管理、撤权、分页、完整回执和重启续传已验证，含 read-bit、确认重放通知与大消息订阅回归；定向 40 个用例、35178 条断言通过；`705a036` 已提交 0005 原子发放，`1b1c91f` CLI 已编译验收；role isolation、生产部署和跨 Cell 路由仍待完成或验证 |
 | 固定费用 / Quota 提交点 | 可信 operation 定价、费用摘要、完整命令 ticket，append/member 同 batch reserve+settle | `f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配；genesis 不收费，未配置保留旧行为。commit 可在 admit accepted 后 quota_exhausted，不构成 admission quota；历史改价/开关/版本造成费用意图变化时同键 identity_conflict。account 为 tenant/partition/principal/unit；跨分区托管/划拨与外部任务费用闭环仍待做 |
 | 记忆与审阅 | 稳定身份、版本化人工覆盖与增量派生 | `52b441a` 已提交 scoped MemoryId 注册/legacy 映射，`89f8db4` 修复注册异常原子性（10 个用例/484 条断言）；`c0536b0` 已提交版本化审阅（11/638），两组件 21/1122。两者未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |

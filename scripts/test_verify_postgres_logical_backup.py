@@ -105,6 +105,8 @@ DECLARE t oly_cell.id16; s oly_cell.id16 := decode(repeat('22',16),'hex');
  pending oly_cell.id16 := decode(repeat('45',16),'hex');
  ticket oly_cell.id16 := decode(repeat('55',16),'hex');
  task oly_cell.id16 := decode(repeat('66',16),'hex');
+ candidate oly_cell.id16 := decode(repeat('aa',16),'hex');
+ candidate_bytes bytea;
  part integer; now_ms bigint; i integer;
 BEGIN
 FOR i IN 1..2 LOOP
@@ -155,13 +157,29 @@ FOR i IN 1..2 LOOP
  (tenant_id,task_id,stream_id,partition_id,generation,attempt,retained_epoch,
   codec_version,payload,payload_digest)
  VALUES(t,task,s,part,2,1,1,1,decode('000aff80','hex'),
-        decode(repeat('99',32),'hex'));
+        sha256(decode('000aff80','hex')));
+ -- Migration 0007: opaque SQL bytea fixtures exercise logical restoration only.
+ -- These are not OLYB batches and make no adapter codec validity claim.
+ -- Reuse candidate/task IDs across tenants; bytes and SHA256 differ per tenant.
+ candidate_bytes := decode('00ff80'||lpad(to_hex(i),2,'0'),'hex');
+ INSERT INTO oly_cell.task_install_candidates
+ (tenant_id,task_id,stream_id,partition_id,generation,attempt,original_payload_digest,
+  candidate_id,batch_digest,batch_bytes,created_epoch,created_at_ms)
+ VALUES(t,task,s,part,2,1,sha256(decode('000aff80','hex')),
+        candidate,sha256(candidate_bytes),candidate_bytes,1,now_ms);
  IF i=2 THEN
   UPDATE oly_cell.task_attempts SET state='result',result=''::bytea
   WHERE tenant_id=t AND task_id=task;
   UPDATE oly_cell.tasks SET state='result',result=''::bytea
   WHERE tenant_id=t AND task_id=task;
   UPDATE oly_cell.tasks SET state='terminal' WHERE tenant_id=t AND task_id=task;
+  -- Terminal receipt c has the same empty result as the terminal task. Write
+  -- candidate then journal links in this transaction; deferred proof runs at COMMIT.
+  -- Leave confirmed_at_ms NULL to retain installed-but-unconfirmed recovery evidence.
+  UPDATE oly_cell.task_install_candidates SET installed_at_ms=now_ms,
+   installed_principal_id=p,installed_action='append',installed_command_id=c,
+   installed_request_digest=decode(repeat('88',32),'hex')
+  WHERE tenant_id=t AND task_id=task AND generation=2 AND attempt=1;
   UPDATE oly_cell.task_result_journal SET installed_at_ms=now_ms,
    installed_principal_id=p,installed_action='append',installed_command_id=c,
    installed_request_digest=decode(repeat('88',32),'hex')
@@ -207,20 +225,67 @@ class RealDrillTests(unittest.TestCase):
         self.assertEqual(report['verified']['sequences']['public.n4_sequence'], [104, True])
         target_env = b.environment(conn, report['restore_database'])
         self.assertEqual(report['verified']['tables']['oly_cell.task_result_journal']['rows'], 2)
+        candidates = report['verified']['tables']['oly_cell.task_install_candidates']
+        self.assertEqual(candidates['rows'], 2)
+        self.assertEqual(candidates['key'], ['tenant_id', 'task_id', 'generation', 'attempt'])
+        self.assertIn([7, '0007_task_install_candidates'], report['verified']['migrations'])
         journal_states = """SELECT json_build_array(
             count(*) FILTER (WHERE installed_at_ms IS NULL),
             count(*) FILTER (WHERE installed_at_ms IS NOT NULL))
             FROM oly_cell.task_result_journal;"""
+        # b.verify compares all columns of every discovered table, including schema7,
+        # by complete primary key. Check both source and restore scenario/proof counts.
+        candidate_states = """SELECT json_build_array(
+            count(*) FILTER (WHERE c.installed_at_ms IS NULL AND c.confirmed_at_ms IS NULL
+                             AND j.installed_at_ms IS NULL AND t.state='dispatching'),
+            count(*) FILTER (WHERE c.installed_at_ms IS NOT NULL AND c.confirmed_at_ms IS NULL),
+            count(*) FILTER (WHERE c.confirmed_at_ms IS NOT NULL),
+            count(*) FILTER (WHERE c.batch_digest=sha256(c.batch_bytes)
+                             AND c.batch_bytes=decode('00ff80'||right(encode(c.tenant_id,'hex'),2),'hex')),
+            count(*) FILTER (WHERE j.payload_digest=c.original_payload_digest
+                             AND j.payload_digest=sha256(j.payload)
+                             AND t.generation=c.generation AND t.attempt=c.attempt),
+            count(*) FILTER (WHERE c.installed_at_ms IS NOT NULL
+                             AND j.installed_at_ms=c.installed_at_ms
+                             AND j.installed_principal_id=c.installed_principal_id
+                             AND j.installed_action=c.installed_action
+                             AND j.installed_command_id=c.installed_command_id
+                             AND j.installed_request_digest=c.installed_request_digest
+                             AND t.state='terminal' AND t.result=r.result
+                             AND r.state IN ('committed','denied','cancelled','failed')))
+            FROM oly_cell.task_install_candidates c
+            LEFT JOIN oly_cell.task_result_journal j
+              ON (j.tenant_id,j.task_id,j.stream_id,j.partition_id,j.generation,j.attempt)=
+                 (c.tenant_id,c.task_id,c.stream_id,c.partition_id,c.generation,c.attempt)
+            LEFT JOIN oly_cell.tasks t
+              ON (t.tenant_id,t.task_id,t.stream_id,t.partition_id)=
+                 (c.tenant_id,c.task_id,c.stream_id,c.partition_id)
+            LEFT JOIN oly_cell.receipts r
+              ON (r.tenant_id,r.principal_id,r.stream_id,r.action,r.command_id,r.request_digest)=
+                 (c.tenant_id,c.installed_principal_id,c.stream_id,c.installed_action,
+                  c.installed_command_id,c.installed_request_digest);"""
         for env in (fixture_env, target_env):
             self.assertEqual(json.loads(tools.sql(env, journal_states)), [1, 1])
+            self.assertEqual(json.loads(tools.sql(env, candidate_states)), [1, 1, 0, 2, 2, 1])
         print(json.dumps({'journal_scenarios': {'retained': 1, 'installed': 1},
-                          'journal_rows_restored': 2}), flush=True)
+                          'journal_rows_restored': 2,
+                          'candidate_scenarios': {'pending': 1, 'installed_unconfirmed': 1, 'confirmed': 0},
+                          'candidate_rows_restored': 2,
+                          'candidate_bytes_scope': 'opaque SQL fixture; no adapter codec validity claim'}), flush=True)
         # Real constraint and business-trigger rejection, each separate transaction.
         for sql in [
             'INSERT INTO oly_cell.partitions SELECT * FROM oly_cell.partitions LIMIT 1;',
             'UPDATE oly_cell.quota_accounts SET limit_amount=-1;',
             'UPDATE oly_cell.facts SET payload=decode(\'ff\',\'hex\');',
-            "UPDATE oly_cell.task_attempts SET state='terminal';"]:
+            "UPDATE oly_cell.task_attempts SET state='terminal';",
+            "UPDATE oly_cell.task_install_candidates SET batch_bytes=decode('01','hex');",
+            'DELETE FROM oly_cell.task_install_candidates;',
+            # Valid receipt FK but no terminal task/journal: deferred proof must fail.
+            """UPDATE oly_cell.task_install_candidates SET installed_at_ms=created_at_ms,
+                installed_principal_id=decode(repeat('33',16),'hex'), installed_action='append',
+                installed_command_id=decode(repeat('44',16),'hex'),
+                installed_request_digest=decode(repeat('88',32),'hex')
+                WHERE installed_at_ms IS NULL;"""]:
             with self.subTest(sql=sql), self.assertRaises(b.DrillError):
                 tools.sql(target_env, sql)
         # ACL's missing-stream case reaches guard_acl first (P0002), not its FK.

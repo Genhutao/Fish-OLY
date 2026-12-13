@@ -1,6 +1,6 @@
 # 08 · 架构收敛与后续开发路线
 
-**修订：2026-12-13。状态：N0 已完成并验证；N1 纵向切片已验收，阶段出口仍在收口；N2/N3 局部组件推进中，N4/N5 未完成。** 本文定义执行顺序；权威状态和验收规则以 [07-vnext-architecture.md](07-vnext-architecture.md) 的 C-ID～C-EVOLVE 为准。下方旧 P 系列记录保留为历史基线，不继续作为默认排期；“完成”只表示当时切片，不能推出满足新契约。
+**修订：2026-12-14。状态：N0 已完成并验证；N1 纵向切片已验收，阶段出口仍在收口；N2/N3 局部组件推进中，N4/N5 未完成。** 本文定义执行顺序；权威状态和验收规则以 [07-vnext-architecture.md](07-vnext-architecture.md) 的 C-ID～C-EVOLVE 为准。下方旧 P 系列记录保留为历史基线，不继续作为默认排期；“完成”只表示当时切片，不能推出满足新契约。
 
 ## 当前执行路线：N0–N5
 
@@ -17,7 +17,7 @@
 
 阶段按依赖安排，不按日历承诺工期。N1 不等待全部生态或 HA 功能；N4 的设计与故障实验可提前进行，生产启用仍有独立门槛。N5 可逐域进行，不能为了“兼容层尚在”长期保留两套可写权威。
 
-### 实施状态（2026-12-13）
+### 实施状态（2026-12-14）
 
 当前切片与验收记录见 [09 持续开发记录](09-continuous-development.md)；阶段未完成项不得由组件测试通过推定完成。
 
@@ -38,16 +38,18 @@
 
 - **纯文本任务组件**：原子受理、版本化 envelope/result、可信 provider/model/config 绑定的有界 HTTP executor、严格纯文本 revalidator 与同车道 factory 已验收。真实回环 HTTP+PG 覆盖首次执行、保留结果重启安装与不重复请求上游；最终 Release 17/17、818 个用例/967082 条断言，无 SKIP。正式入口仍 demo-only；宿主持久接管 handoff、积压额度和任务费用尚未完成，详情见 09。
 
-- **宿主恢复证据基础**：完整运行元数据与 exact fresh batch 的 `OLYC v1`、有界 SHA-256 `OLYH v1` handoff 帧、join 后原报告访问、当前 epoch 下只读安装确认已实现；定向真实 PG/HTTP 与 codec/SHA/worker 47 个用例、484822 条断言通过。后续本地 spool/协调器见下一项；恢复接管、未决 claims 收束、文件退役及安装前 write-ahead 尚缺，不能当作完整宿主持久交接。SHA-256/chain_hash 去除整段临时副本，标准与分块边界向量通过；最终 Release CTest 17/17、842 个用例/1442659 条断言，无测试 SKIP；完整证据见 09。
+- **宿主恢复证据基础**：完整运行元数据与 exact fresh batch 的 `OLYC v1`、有界 SHA-256 `OLYH v1` handoff 帧、join 后原报告访问、当前 epoch 下只读安装确认已实现；定向真实 PG/HTTP 与 codec/SHA/worker 47 个用例、484822 条断言通过。后续本地 spool/协调器与 candidate 进展见下方；宿主恢复接管、未决 claims 收束及文件退役尚缺，安装前持久候选已在显式 opt-in 切片落地，不能当作完整宿主持久交接。SHA-256/chain_hash 去除整段临时副本，标准与分块边界向量通过；最终 Release CTest 17/17、842 个用例/1442659 条断言，无测试 SKIP；完整证据见 09。
 
 - **本地 handoff spool 与宿主协调器**：独占预配置目录、no-replace 不可变发布、exact-ID unknown 重试、有界读取与 orphan 容量计入已实现；外置 shutdown slot 在异常展开时仍保留 worker/future，确认后才释放，未解决销毁由独立子进程验证 fail-stop。保守核对有 pending 只确认、无 pending 只回存原 journal，不授予 ack/退役。定向 60 通过/1 因 OS 符号链接权限跳过、501654 条断言通过；最终 CTest 18/18、134.62 s，Catch2 877 通过/1 跳过、1686154 条断言通过，另含独立 fail-stop 探针。Windows 路径实际运行，POSIX 只审查，完整证据见 09。正式 server 入口未接入。
+
+- **持久安装候选（组件已验收）**：`OLYB v1` 按声明顺序保存 `CommitBatch` 全 16 字段及完整认证字节，整帧上限 16 MiB，完整结构预检先于解码分配。schema 7 与 `TaskInstallCandidateStore` 每个完整 result key 只允许一个 immutable candidate，绑定原 journal 与 canonical batch/ref；原 journal 及 candidate retain 确认后才 install。业务事务原子关联 candidate/journal installed、task terminal 和精确终态 receipt；当前 ACTIVE epoch 的有界扫描包含 installed/unconfirmed，positive confirmation 才标记 confirmed。runner `candidate_required` 与 worker `require_install_candidates` 均显式 opt-in、默认 `false`，要求 journal/schema 7 readiness。缺 exact-key lookup，因此候选模式禁用 journal-only 恢复扫描/业务重验证，不能用分页缺失证明不存在；冲突、未知或 guard 失效均保持证据并保守阻塞。尚无 negative resolution、successor、文件 ack/退役或正式 server 装配。定向 30 个用例/113962 条断言通过；schema 7 独立 restore fixture 7/7、3.534 s、无 SKIP，pending 1、installed/unconfirmed 1、confirmed 0，全键/全行/schema/sequence 对比与恢复后 immutable/delete/deferred-proof 拒绝、FK 23503 检查通过。修复 5 处旧 PG 夹具的随机分区碰撞后，最终 Release CTest 18/18、93.19 s；Catch2 898 个用例中 897 通过/1 因 OS 符号链接权限跳过，3499336 条断言全部通过，三项专用 PG DSN 显式启用。组件验收不代表 N2 完成，详见 07 §6.2 与 09。
 
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
-- **N2**：生产模型任务的正式入口与宿主持久消费 stop report/handoff、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及跨重启已知结果业务再验证已验收；`e569a84` 独立存储 worker 与异常收尾已提交验收；恢复扫描与 epoch recovery 已提交验收。
+- **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、exact-key candidate lookup 与 journal-only 恢复闭环、negative/successor 协议及文件退役、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
-- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–6 的 15 张非空表及独立 sequence fixture 验证，不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
+- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–7 的 16 张非空表（candidate 35 行、journal 1112 行、归档 3017591 bytes）及独立 sequence fixture 验证；本轮 schema 7 独立 fixture 的对比与恢复后约束检查亦通过（见上方）。不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 
 ### N0 与存量版本的正确性工作
 

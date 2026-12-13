@@ -139,7 +139,7 @@ std::shared_ptr<cell_svc::CellService> make_text_service(const PgFixture& pg,
 struct ApiFixture {
     ApiFixture(PgFixture& fixture, const bool configured)
         : pg(fixture), text_tasks_configured(configured),
-          stream{pg.next_id<cell::TenantId>(), pg.next_id<cell::StreamId>()},
+          stream(pg.next_unassigned_stream()),
           creator(pg.next_id<PrincipalId>()), reader(pg.next_id<PrincipalId>()),
           denied(pg.next_id<PrincipalId>()), authority(pg.seed(stream)),
           dir(std::filesystem::temp_directory_path() /

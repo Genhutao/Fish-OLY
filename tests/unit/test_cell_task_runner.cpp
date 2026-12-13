@@ -149,16 +149,9 @@ World seed_world(Fixture& fixture) {
     // migrations before opening the fixture's data transaction.
     apply_dispatch_authorization_migration(fixture.conn);
     World world;
-    bool isolated = false;
-    for (int attempt = 0; attempt < 16; ++attempt) {
-        world.stream = {fixture.next_id<TenantId>(), fixture.next_id<StreamId>()};
-        world.partition = partition_for(world.stream);
-        if (task_count(fixture.conn, world.partition) == 0) {
-            isolated = true;
-            break;
-        }
-    }
-    REQUIRE(isolated);
+    world.stream = fixture.next_unassigned_stream();
+    world.partition = partition_for(world.stream);
+    REQUIRE(task_count(fixture.conn, world.partition) == 0);
     SeedTransaction transaction(fixture.conn);
     const auto authority = fixture.seed(world.stream);
     world.epoch = authority.epoch;

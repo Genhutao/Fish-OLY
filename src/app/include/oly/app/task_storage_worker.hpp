@@ -24,6 +24,7 @@ struct TaskStorageWorkerOptions {
     std::chrono::milliseconds pump_interval{10};
     // Optional deterministic test clock. Called exclusively on the storage lane.
     std::function<cell::UnixMillis()> clock;
+    bool require_install_candidates{}; // opt-in schema-7 readiness; legacy mode remains available
 };
 
 enum class TaskStorageState { created, starting, running, quiescing, stopped, failed };

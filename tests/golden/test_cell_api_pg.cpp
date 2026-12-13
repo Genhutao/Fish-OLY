@@ -88,7 +88,7 @@ bj::object receipt_identity(const bj::object& receipt) {
 
 struct ApiFixture {
     explicit ApiFixture(PgFixture& fixture)
-        : pg(fixture), stream{pg.next_id<cell::TenantId>(), pg.next_id<cell::StreamId>()},
+        : pg(fixture), stream(pg.next_unassigned_stream()),
           creator(pg.next_id<PrincipalId>()), reader(pg.next_id<PrincipalId>()),
           denied(pg.next_id<PrincipalId>()), authority(pg.seed(stream)),
           dir(std::filesystem::temp_directory_path() /

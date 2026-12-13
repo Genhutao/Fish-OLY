@@ -118,7 +118,7 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
                                              bool transaction_idle, std::string_view sqlstate);
 
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
-                                public TaskResultInstallationReader {
+                                public TaskResultInstallationReader, public TaskInstallCandidateStore {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -183,6 +183,15 @@ public:
     Result<TaskResultInstallation> confirm_result_installation(
         const TaskResultInstallationRequest& request) override;
 
+    TaskInstallCandidateOutcome retain_candidate(const TaskResultRecord& record,
+                                                const CommitBatch& batch) override;
+    Result<TaskInstallCandidatePage> scan_candidates(
+        PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>& after = std::nullopt) override;
+    WriteOutcome install_candidate(const TaskInstallCandidateRequest& request) override;
+    Result<TaskResultInstallation> confirm_candidate(
+        const TaskInstallCandidateRequest& request) override;
+
     // Explicit single-cell authority bootstrap/control-plane seam. It atomically ensures a
     // partition owner row and the tenant's signing-issuer window, verifying that existing
     // ownership/material is compatible instead of overwriting it. Data-plane callers may use
@@ -222,7 +231,8 @@ private:
         Generation generation;
     };
     WriteOutcome commit_batch(const CommitBatch& batch,
-                              const std::optional<TaskTermination>& termination);
+                              const std::optional<TaskTermination>& termination,
+                              const std::optional<TaskInstallCandidateRequest>& candidate = std::nullopt);
 
     std::unique_ptr<Impl> impl_;
 };
