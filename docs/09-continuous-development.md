@@ -48,6 +48,8 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `0747b2a` | schema8 独立 prevention、candidate/stream MVCC 屏障与跨表守卫，永久禁止精确候选；定向 35/1030616、全量 18/18、schema8 fixture/source 逻辑恢复通过，不提供 successor 或所有权退出 |
+| `8ef6df3` | 权威 exact-key lookup、journal-only 候选恢复与 retain 竞争协调；定向 28/455551、全量 18/18，通过保留 Unknown/异常固定批次语义 |
 | `d6509e6` | API library 的 Cell IO 上界 64；线程预算登记 cell_io/strict_read/task_storage |
 | `705a036` | 0005 partition/issuer/material fingerprint/最多 64 quota 同事务发放；完整命令及请求 digest 幂等，不重置 used/reserved，旧 NULL fingerprint issuer 拒绝 unverified；unknown 按原完整请求核对 |
 | `e569a84` | 独立 1 线程 TaskStorageWorker、注入 factory/executor、有界控制、tick 合并、quiesce、runner 异常结果保留与预分配 noexcept handoff；契约详见 07 §4.5。stop 期限只在 pump 间检查；宿主须保留并消费 report future，handoff 不 durable，join 不证明业务完成，生产模型任务未接线 |
@@ -128,7 +130,13 @@ schema8 以 candidate 的 `prevented_at_ms/prevention_epoch` 单向更新建立�
 
 初版独立恢复 fixture 在 SEED 提交时因 PL/pgSQL 记录变量与表别名 `c` 歧义失败，已更名修复。独立静态审查还发现旧快照看不到 prevention 更新、以及快照早于 candidate INSERT 两类窗口；已补 candidate/stream 行版本屏障和依赖写精确锁后复审无具体残留。schema8 独立恢复测试 **7/7、4.067 s、无 SKIP** 通过，pending/installed-unconfirmed/prevented 各一条，原 journal retained=2/installed=1；完整键、全行 hash、schema/sequence 与恢复后不可变/安装拒绝通过，FK `23503` 实测。bytes 仍是不透明 SQL fixture，不证明 OLYB 业务合法性；真实 adapter 与并发定向首轮 **33/35**：两失败为测试按自定义 application_name 观测锁等待（被适配器固定名称覆盖），以及测试预期 COMMIT 拒绝而新 BEFORE trigger 已更早拒绝。已改用单槽新连接的精确 backend PID 差集观测、前置错误断言与显式回滚，保留两种锁胜序和旧 RR `40001` 检查；最终复验 **35 个用例/1030616 条断言**全部通过，随后 Release CTest **18/18、99.52 s**（PG 39.40 s、fail-stop 0.04 s）通过；完整 Catch2 计数见下方。
 
+## 已禁止结果的恢复槽进度（组件已验收）
+
+`0747b2a` 已提交永久安装栅栏。本片仅优化尚未拥有 active/pending 的新 journal 扫描项：在创建槽位前执行权威 lookup，明确返回 `cell.candidate_never_install` 才可继续游标并保留 durable journal，不接管到 active。其他错误维持保守接管，已拥有 active 或 exact pending 一律不释放、不替换。本片不自动 prevent、不授予 redispatch 或文件退役；已新增有界 fake 与单槽真实 PG 两结果进度回归，定向 **24 个用例/130435 条断言**全部通过，完整 Release CTest **18/18、99.43 s**（PG 40.35 s、fail-stop 0.04 s）通过。真实 PG 同页单槽可继续安装并正向确认后一个结果，前一个仍 prevented/journal outstanding，executor/source starts 均为 0；独立静态审查无具体残留。核心库编译通过；首次测试整编因 3 处新 fake 断言的 signed/unsigned 三元常量比较被 `/WX` 拒绝，已改为无符号期望值后复验，未更改生产路径。
+
 ## 最新验证
+
+- **恢复槽进度最终全量**：Release build 与定向 **24 个用例/130435 条断言**通过；Release CTest **18/18、99.43 s**（PG 40.35 s、fail-stop 0.04 s）。Catch2 **926 个用例，925 通过/1 OS 符号链接权限跳过，5082033 条断言全部通过**，三项专用 PG DSN 显式启用。覆盖单槽同页/跨页、分区游标回绕、固定 active/pending、异常先接管和真实 PG 两结果进度及零外拨。schema/wire 未变，本片未重跑逻辑恢复，沿用 `0747b2a` 的 schema8 fixture/source 证据。已有 active 仍可阻塞，successor、文件退役与正式装配未完成。
 
 - **source schema8 逻辑恢复**：测试写入结束后，专用源库只读 snapshot/custom dump→全新 UUID 库恢复通过；migration 1–8、16 张表全非空，candidate 229 行、journal 1505 行，归档 3767098 bytes，完整主键/全行 hash、schema/migrations 一致。恢复库保留；源库无 sequence，sequence 由独立 fixture 验证。仅 logical restore，不覆盖 HA/PITR、外部 keyring 或 role。
 

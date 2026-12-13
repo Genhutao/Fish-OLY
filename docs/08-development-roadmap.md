@@ -48,6 +48,8 @@
 
 - **永久安装栅栏（组件已验收）**：schema8 与独立 prevention 端口已实现。完整候选引用为唯一不可逆动作的幂等身份，当前权威事务核对未安装候选及原结果后，更新 candidate 本行和 stream 的行版本，排空在途安装并栅栏未来旧安装及旧 RR 快照。真实 PG 联合定向 35/1030616、Release CTest 18/18（99.52 s）通过，Catch2 921 个用例，920 通过/1 OS 符号链接权限跳过，4828422 条断言通过；独立 schema8 恢复 7/7、4.067 s 无跳过。runner 不自动负向决议、不释放 fixed pending；先验收此屏障再引入 successor，永久禁止不构成完整负向收束或阶段完成。
 
+- **恢复槽进度（组件已验收）**：针对新扫描且尚无本地 owner 的结果，在占槽前精确查询；明确 never_install 可继续游标且 durable journal 保留，其他错误/异常仍接管，已有 active/exact pending 不释放。核心库及测试编译通过，单槽 fake 与真实 PG 进度定向 24/130435 通过，完整 Release CTest 18/18、99.43 s 通过，详细计数与边界见 09。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。

@@ -137,12 +137,18 @@ private:
     std::thread thread_;
 };
 
-void apply_worker_migrations(PGconn* conn, bool install_candidates = false) {
+void apply_worker_migrations(PGconn* conn, bool install_candidates = false,
+                             bool candidate_prevention = false) {
     const char* root = std::getenv("OLY_SOURCE_ROOT");
     for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
                              "0004_task_recovery_scan", "0006_task_result_journal",
-                             "0007_task_install_candidates"}) {
-        if (!install_candidates && std::string_view{name} == "0007_task_install_candidates") {
+                             "0007_task_install_candidates", "0008_task_candidate_prevention"}) {
+        if (!install_candidates && !candidate_prevention &&
+            std::string_view{name} == "0007_task_install_candidates") {
+            continue;
+        }
+        if (!candidate_prevention &&
+            std::string_view{name} == "0008_task_candidate_prevention") {
             continue;
         }
         Args args;
@@ -1351,4 +1357,262 @@ TEST_CASE("Real PostgreSQL and loopback HTTP confirm a candidate-managed text ta
     CHECK(replayed.task->id == task_id);
     CHECK(replayed.task->state == TaskState::terminal);
     CHECK(upstream.requests() == 1);
+}
+
+TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for journal recovery",
+          "[integration][cell_pg][prevention_progress][model_task_worker]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+    apply_worker_migrations(fixture->conn, true, true);
+    auto world = seed_world(*fixture);
+    auto manual = open_manual_store(world.dsn);
+
+    // Both commands are admitted by the real service on a fresh partition. No
+    // executor or HTTP provider runs while the two original results are journaled.
+    for (const auto* prompt : {"prevent one known text result", "recover another known text result"}) {
+        const auto accepted = submit_text(*world.service, SubmitTextTaskRequest{
+            world.stream, world.principal, fixture->next_id<CommandId>(),
+            prompt, task_output_bound});
+        REQUIRE_FALSE(accepted.replayed);
+        REQUIRE(accepted.task.has_value());
+        REQUIRE(accepted.task->state == TaskState::ready);
+    }
+    const auto claim_now = UnixMillis{db_now(*fixture) + 1000};
+    auto claims = manual->claim_due(world.partition, world.epoch, claim_now,
+                                    UnixMillis{claim_now.value + 60000}, 2);
+    REQUIRE(claims);
+    REQUIRE(claims->size() == 2);
+    for (const auto& claim : *claims) {
+        REQUIRE(claim.generation == Generation{2});
+        REQUIRE(claim.task.attempt == Attempt{1});
+        const auto envelope = decode_envelope(claim.task.input);
+        const TaskDispatchIntent intent{
+            TaskClaimRef{claim.task.id, claim.task.stream, world.epoch, claim.generation,
+                         claim.task.attempt},
+            "openai-http-text", "prevention-progress-" + id_hex(claim.task.id.bytes()), false};
+        REQUIRE(manual->begin_dispatch(intent).observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(manual->confirm_dispatch_sent(intent).observation == TaskBoundaryObservation::confirmed);
+        TextTaskResult payload;
+        payload.output = upstream_text;
+        payload.provider = upstream_provider;
+        payload.model = envelope.model;
+        payload.input_tokens = upstream_input_tokens;
+        payload.output_tokens = upstream_output_tokens;
+        auto encoded = encode_text_task_result(payload);
+        REQUIRE(encoded);
+        CommitBatch batch;
+        batch.identity = envelope.origin;
+        batch.digest = envelope.digest;
+        batch.guard = envelope.admission_guard;
+        batch.guard.required_permissions = envelope.required_permissions;
+        batch.now = claim_now;
+        batch.terminal_state = CommandState::committed;
+        batch.result_code = result_code;
+        batch.result = *encoded;
+        batch.retain_until = UnixMillis{claim_now.value + envelope.receipt_retention_ms};
+        batch.lifecycle = Lifecycle::active;
+        FactDraft fact;
+        fact.event = fixture->next_id<EventId>();
+        fact.schema_version = 1;
+        fact.kind = observed_fact_kind;
+        fact.payload = *encoded;
+        batch.facts.push_back(std::move(fact));
+        REQUIRE(validate_batch(batch));
+        TaskKnownResult known;
+        known.claim = claim;
+        known.intent = intent;
+        known.completion.kind = TaskCompletion::Kind::delivered;
+        known.completion.task = claim.task.id;
+        known.completion.stream = claim.task.stream;
+        known.completion.generation = claim.generation;
+        known.completion.result = std::move(batch);
+        auto bytes = encode_task_known_result(known);
+        REQUIRE(bytes);
+        const TaskResultRecord record{intent.claim, task_result_codec_version, *bytes, sha256(*bytes)};
+        REQUIRE(manual->retain_result(record).observation == TaskBoundaryObservation::confirmed);
+    }
+
+    // Choose roles by the actual full-key journal ordering, never by raw ID or
+    // admission/ULID generation order. Both records fit in the runner's first page.
+    auto page = manual->scan_retained_results(world.partition, world.epoch, 2);
+    REQUIRE(page);
+    REQUIRE(page->records.size() == 2);
+    const auto first = page->records[0];
+    const auto second = page->records[1];
+    Args order;
+    order.id(first.claim.stream.tenant);
+    order.id(first.claim.task);
+    order.id(second.claim.stream.tenant);
+    order.id(second.claim.task);
+    auto ordered = sql(fixture->conn,
+        "SELECT (a.tenant_id,a.stream_id,a.task_id,a.generation,a.attempt) < "
+        "(b.tenant_id,b.stream_id,b.task_id,b.generation,b.attempt) "
+        "FROM oly_cell.task_result_journal a CROSS JOIN oly_cell.task_result_journal b "
+        "WHERE a.tenant_id=$1 AND a.task_id=$2 AND b.tenant_id=$3 AND b.task_id=$4", order);
+    REQUIRE(PQntuples(ordered) == 1);
+    REQUIRE(text(ordered, 0, 0) == "t");
+    auto first_known = decode_task_known_result(first.payload);
+    auto second_known = decode_task_known_result(second.payload);
+    REQUIRE(first_known);
+    REQUIRE(second_known);
+    const auto& first_batch = first_known->completion.result;
+    const auto& second_batch = second_known->completion.result;
+    const TaskResultInstallationRequest first_lookup{first, first_batch.identity, first_batch.digest};
+    const TaskResultInstallationRequest second_lookup{second, second_batch.identity, second_batch.digest};
+    auto retained = manual->retain_candidate(first, first_batch);
+    REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(retained.candidate.has_value());
+    const TaskInstallCandidateRequest prevent{first, *retained.candidate};
+    REQUIRE(manual->prevent_candidate(prevent).observation == TaskBoundaryObservation::confirmed);
+    auto forbidden = manual->lookup_candidate(first_lookup);
+    REQUIRE_FALSE(forbidden);
+    REQUIRE(forbidden.error().code == "cell.candidate_never_install");
+    auto absent = manual->lookup_candidate(second_lookup);
+    REQUIRE(absent);
+    REQUIRE_FALSE(absent->has_value());
+    auto candidates = manual->scan_candidates(world.partition, world.epoch, 2);
+    REQUIRE(candidates);
+    REQUIRE(candidates->candidates.empty());
+    REQUIRE_FALSE(candidates->next.has_value());
+    REQUIRE_FALSE(read_journal(*fixture, world.stream, first.claim.task).installed);
+    REQUIRE_FALSE(read_journal(*fixture, world.stream, second.claim.task).installed);
+
+    // A closed source cannot issue HTTP. The executor spy separately detects any
+    // attempted redispatch, including one rejected before reaching that source.
+    class ClosedSource final : public oly::app::TextCompletionSource {
+    public:
+        std::atomic<unsigned> starts{0};
+        bool begin_notified(const gateway::CompletionRequest&, std::uint64_t, Ready) override {
+            ++starts;
+            return false;
+        }
+        std::optional<gateway::Completion> take(std::uint64_t) override { return std::nullopt; }
+        std::optional<gateway::Completion> take_or_abort(std::uint64_t) noexcept override {
+            return std::nullopt;
+        }
+    };
+    class ExecutorSpy final : public TaskExecutor {
+    public:
+        ExecutorSpy(std::shared_ptr<ClosedSource> source, std::atomic<unsigned>& starts)
+            : delegate_(std::move(source), options()), starts_(starts) {}
+        bool has_capacity() const noexcept override { return delegate_.has_capacity(); }
+        TaskPreparation prepare(const TaskClaim& claim) override { return delegate_.prepare(claim); }
+        void start(const TaskClaim& claim, const TaskDispatchIntent& intent) override {
+            ++starts_;
+            delegate_.start(claim, intent);
+        }
+        std::uint32_t poll(std::vector<TaskCompletion>& out, std::uint32_t limit) override {
+            return delegate_.poll(out, limit);
+        }
+        void request_cancel(const StreamKey& stream, TaskId task, Generation generation) noexcept override {
+            delegate_.request_cancel(stream, task, generation);
+        }
+    private:
+        static oly::app::TextTaskExecutorOptions options() {
+            auto result = text_executor_options();
+            result.max_in_flight = 1;
+            return result;
+        }
+        oly::app::TextTaskExecutor delegate_;
+        std::atomic<unsigned>& starts_;
+    };
+    auto source = std::make_shared<ClosedSource>();
+    std::atomic<unsigned> executor_starts{0};
+    auto options = worker_options(world);
+    options.runner.max_in_flight = 1;
+    options.runner.max_retained_results_per_pump = 2;
+    options.runner.candidate_required = true;
+    options.require_install_candidates = true;
+    const auto recovery_now = UnixMillis{claim_now.value + 1000};
+    oly::app::TaskStorageWorker worker(
+        options, oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+        std::make_unique<ExecutorSpy>(source, executor_starts), nullptr,
+        text_revalidator_factory(recovery_now.value));
+    REQUIRE(worker.start());
+    REQUIRE(wait_until_running(worker, 2s));
+    bool positively_confirmed = false;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto snapshot = worker.snapshot();
+        REQUIRE(snapshot.in_flight <= 1);
+        INFO("worker error=" << snapshot.last_error.code << " / " << snapshot.last_error.message);
+        Args args;
+        args.id(second.claim.stream.tenant);
+        args.id(second.claim.task);
+        auto proof = sql(fixture->conn,
+            "SELECT installed_at_ms IS NOT NULL AND confirmed_at_ms IS NOT NULL "
+            "FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2", args);
+        if (PQntuples(proof) == 1 && text(proof, 0, 0) == "t") {
+            positively_confirmed = true;
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(positively_confirmed);
+    const auto stopped = worker.stop(oly::app::TaskStorageWorker::Clock::now() + 2s);
+    REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+    const auto& report = stopped.get();
+    worker.join();
+    require_clean_stop(report);
+    CHECK(report.final.revalidated >= 1);
+    CHECK(executor_starts.load() == 0);
+    CHECK(source->starts.load() == 0);
+
+    const auto first_closure = read_closure(*fixture, world.stream, first.claim.task);
+    CHECK(first_closure.task_state != "terminal");
+    CHECK(first_closure.receipt_state != "committed");
+    CHECK(first_closure.generation == first.claim.generation.value);
+    CHECK(first_closure.attempt == first.claim.attempt.value);
+    CHECK_FALSE(first_closure.journal_installed);
+    CHECK(count_origin_facts(*fixture, world.stream, first_batch.identity.key.command) == 0);
+    auto still_forbidden = manual->lookup_candidate(first_lookup);
+    REQUIRE_FALSE(still_forbidden);
+    CHECK(still_forbidden.error().code == "cell.candidate_never_install");
+    Args prevented;
+    prevented.id(first.claim.stream.tenant);
+    prevented.id(first.claim.task);
+    auto prevention = sql(fixture->conn,
+        "SELECT prevented_at_ms IS NOT NULL,prevention_epoch,installed_at_ms IS NULL,"
+        "confirmed_at_ms IS NULL FROM oly_cell.task_install_candidates "
+        "WHERE tenant_id=$1 AND task_id=$2", prevented);
+    REQUIRE(PQntuples(prevention) == 1);
+    CHECK(text(prevention, 0, 0) == "t");
+    CHECK(integer(prevention, 0, 1) == world.epoch.value);
+    CHECK(text(prevention, 0, 2) == "t");
+    CHECK(text(prevention, 0, 3) == "t");
+    const auto second_closure = read_closure(*fixture, world.stream, second.claim.task);
+    CHECK(second_closure.task_state == "terminal");
+    CHECK(second_closure.receipt_state == "committed");
+    CHECK(second_closure.journal_installed);
+    auto saved = manual->lookup_candidate(second_lookup);
+    REQUIRE(saved);
+    REQUIRE(saved->has_value());
+    CHECK((**saved).installed);
+    CHECK((**saved).record.payload == second.payload);
+    CHECK((**saved).record.payload_digest == second.payload_digest);
+    CHECK((**saved).batch.now == recovery_now);
+    const auto original_bytes = encode_commit_batch(second_batch);
+    const auto fresh_bytes = encode_commit_batch((**saved).batch);
+    REQUIRE(original_bytes);
+    REQUIRE(fresh_bytes);
+    CHECK(*original_bytes != *fresh_bytes);
+    auto confirmed = manual->confirm_candidate(TaskInstallCandidateRequest{second, (**saved).candidate});
+    REQUIRE(confirmed);
+    REQUIRE(confirmed->observation == TaskResultInstallationObservation::confirmed);
+    REQUIRE(confirmed->receipt.has_value());
+    REQUIRE(confirmed->evidence.has_value());
+    CHECK(same_identity(confirmed->receipt->identity, second_batch.identity));
+    CHECK(confirmed->receipt->digest == second_batch.digest);
+    CHECK(confirmed->receipt->result == second_batch.result);
+    CHECK(count_origin_facts(*fixture, world.stream, second_batch.identity.key.command) == 1);
+    auto outstanding = manual->scan_retained_results(world.partition, world.epoch, 2);
+    REQUIRE(outstanding);
+    REQUIRE(outstanding->records.size() == 1);
+    CHECK(outstanding->records.front().claim.task == first.claim.task);
+    CHECK(outstanding->records.front().payload == first.payload);
+    CHECK(outstanding->records.front().payload_digest == first.payload_digest);
+    auto remaining = manual->scan_candidates(world.partition, world.epoch, 2);
+    REQUIRE(remaining);
+    CHECK(remaining->candidates.empty());
+    CHECK_FALSE(remaining->next.has_value());
 }

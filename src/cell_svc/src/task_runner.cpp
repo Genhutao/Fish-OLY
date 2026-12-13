@@ -844,21 +844,44 @@ void TaskRunner::scan_retained_results(TaskPumpStats& stats) {
         if (local != active_.end() && (local->pending_install_confirmation ||
             (local->pending_result && !local->journal_confirmed))) continue;
         if (options_.candidate_required) {
+            std::optional<Result<std::optional<cell::TaskInstallCandidate>>> lookup_result;
             if (local == active_.end()) {
                 if (active_.size() >= options_.max_in_flight) {
                     ++stats.overload;
                     continue;
                 }
-                ActiveDispatch recovered;
-                recovered.claim = std::move(known->claim);
-                recovered.intent = std::move(known->intent);
-                recovered.pending_result = std::move(known->completion);
-                recovered.journal_record = std::move(record);
-                recovered.journal_confirmed = true;
-                recovered.result_retained = true;
-                recovered.requires_revalidation = true;
-                active_.push_back(std::move(recovered));
-                local = std::prev(active_.end());
+                // Only an unowned journal scan may leave an authoritative never-install
+                // result durable without taking a slot. Absence and all other errors
+                // still take ownership before revalidation, writes or error handling.
+                const auto take_ownership = [&] {
+                    ActiveDispatch recovered;
+                    recovered.claim = std::move(known->claim);
+                    recovered.intent = std::move(known->intent);
+                    recovered.pending_result = std::move(known->completion);
+                    recovered.journal_record = std::move(record);
+                    recovered.journal_confirmed = true;
+                    recovered.result_retained = true;
+                    recovered.requires_revalidation = true;
+                    active_.push_back(std::move(recovered));
+                    local = std::prev(active_.end());
+                };
+                try {
+                    const auto& original = known->completion.result;
+                    const cell::TaskResultInstallationRequest request{record,
+                        original.identity, original.digest};
+                    lookup_result.emplace(candidate_lookup_->lookup_candidate(request));
+                } catch (...) {
+                    // Preserve the prior handoff contract even if this read throws.
+                    take_ownership();
+                    throw;
+                }
+                if (!*lookup_result &&
+                    lookup_result->error().code == "cell.candidate_never_install") {
+                    ++stats.errors;
+                    stats.last_error = lookup_result->error();
+                    continue;
+                }
+                take_ownership();
             } else {
                 if (!local->journal_record) local->journal_record = std::move(record);
                 if (!local->pending_result) local->pending_result = std::move(known->completion);
@@ -867,9 +890,12 @@ void TaskRunner::scan_retained_results(TaskPumpStats& stats) {
             }
             const auto index = static_cast<std::size_t>(local - active_.begin());
             const auto& original = local->pending_result->result;
-            const cell::TaskResultInstallationRequest request{*local->journal_record,
-                original.identity, original.digest};
-            auto found = candidate_lookup_->lookup_candidate(request);
+            if (!lookup_result) {
+                const cell::TaskResultInstallationRequest request{*local->journal_record,
+                    original.identity, original.digest};
+                lookup_result.emplace(candidate_lookup_->lookup_candidate(request));
+            }
+            auto& found = *lookup_result;
             if (!found) {
                 ++stats.errors;
                 stats.last_error = found.error();
