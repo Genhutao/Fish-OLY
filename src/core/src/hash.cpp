@@ -114,11 +114,16 @@ ContentId sha256(const std::span<const std::byte> data) {
     return state.finish();
 }
 
-ContentId chain_hash(const ContentId& prev, const std::span<const std::byte> canonical) {
+ContentId sha256_concat(const std::span<const std::byte> prefix,
+                        const std::span<const std::byte> suffix) {
     Sha256State state;
-    state.update(prev.bytes);
-    state.update(canonical);
+    state.update(prefix);
+    state.update(suffix);
     return state.finish();
+}
+
+ContentId chain_hash(const ContentId& prev, const std::span<const std::byte> canonical) {
+    return sha256_concat(prev.bytes, canonical);
 }
 
 uint32_t crc32c(const std::span<const std::byte> data, uint32_t crc) {

@@ -134,7 +134,13 @@ schema8 以 candidate 的 `prevented_at_ms/prevention_epoch` 单向更新建立�
 
 `0747b2a` 已提交永久安装栅栏。本片仅优化尚未拥有 active/pending 的新 journal 扫描项：在创建槽位前执行权威 lookup，明确返回 `cell.candidate_never_install` 才可继续游标并保留 durable journal，不接管到 active。其他错误维持保守接管，已拥有 active 或 exact pending 一律不释放、不替换。本片不自动 prevent、不授予 redispatch 或文件退役；已新增有界 fake 与单槽真实 PG 两结果进度回归，定向 **24 个用例/130435 条断言**全部通过，完整 Release CTest **18/18、99.43 s**（PG 40.35 s、fail-stop 0.04 s）通过。真实 PG 同页单槽可继续安装并正向确认后一个结果，前一个仍 prevented/journal outstanding，executor/source starts 均为 0；独立静态审查无具体残留。核心库编译通过；首次测试整编因 3 处新 fake 断言的 signed/unsigned 三元常量比较被 `/WX` 拒绝，已改为无符号期望值后复验，未更改生产路径。
 
+## 候选引用哈希临时内存（已验收）
+
+`401b0f7` 已提交恢复槽进度修复。旧 `install_candidate_ref` 先编码 OLYB，再构造含完整批次副本的哈希 material；本片增加双 span 顺序 SHA-256 入口，候选身份前缀改用固定数组，消除第二份批次拼接缓冲。候选 v1 域、完整键、字节序及结果必须与旧拼接算法一致；不改变 schema/wire，不宣称编码本身零分配。先验证 SHA 分块/空段/非对齐边界与旧引用 oracle，再运行关联回归。实现已冻结：固定前缀为 domain+64 bytes，双段 SHA 状态机不变，链式哈希复用新入口；核心库编译通过。新增冻结 SHA 全切点、独立旧拼接 oracle 的 9 组完整键/10 组 padding 边界测试，统一 build、定向及完整回归均通过，结果见下方。不以现有无候选工作负载的 benchmark 声称本片性能数字。
+
 ## 最新验证
+
+- **候选引用哈希内存最终全量**：Release build、关联定向 **52 个用例/1176599 条断言**通过；完整 Release CTest **18/18、101.07 s**（PG 41.31 s、fail-stop 0.04 s）。Catch2 **929 个用例，928 通过/1 OS 符号链接权限跳过，5351741 条断言全部通过**，三项专用 PG DSN 显式启用。冻结 SHA 全切点与旧拼接 oracle 证明候选 v1 字节兼容；生产路径去除整批次拼接分配/复制，编码缓冲仍存在。未运行候选吞吐/时延基准，不宣称实测速度提升；schema/wire 不变，本片未重跑逻辑恢复。
 
 - **恢复槽进度最终全量**：Release build 与定向 **24 个用例/130435 条断言**通过；Release CTest **18/18、99.43 s**（PG 40.35 s、fail-stop 0.04 s）。Catch2 **926 个用例，925 通过/1 OS 符号链接权限跳过，5082033 条断言全部通过**，三项专用 PG DSN 显式启用。覆盖单槽同页/跨页、分区游标回绕、固定 active/pending、异常先接管和真实 PG 两结果进度及零外拨。schema/wire 未变，本片未重跑逻辑恢复，沿用 `0747b2a` 的 schema8 fixture/source 证据。已有 active 仍可阻塞，successor、文件退役与正式装配未完成。
 

@@ -50,6 +50,8 @@
 
 - **恢复槽进度（组件已验收）**：针对新扫描且尚无本地 owner 的结果，在占槽前精确查询；明确 never_install 可继续游标且 durable journal 保留，其他错误/异常仍接管，已有 active/exact pending 不释放。核心库及测试编译通过，单槽 fake 与真实 PG 进度定向 24/130435 通过，完整 Release CTest 18/18、99.43 s 通过，详细计数与边界见 09。
 
+- **候选引用哈希内存（已验收）**：双 span SHA-256 与固定 domain/full-key 前缀已实现，去除 canonical OLYB 的整批次拼接副本；原编码缓冲保留，候选 v1 格式不变。冻结 SHA 边界和旧引用 oracle 验证通过；关联定向 52/1176599，Release CTest 18/18、101.07 s，Catch2 929 个用例，928 通过/1 OS 符号链接权限跳过、5351741 条断言通过。不宣称未经测量的性能数字。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。

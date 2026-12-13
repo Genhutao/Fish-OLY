@@ -156,6 +156,37 @@ void same_batch(const CommitBatch& a, const CommitBatch& b) {
     }
 }
 
+// Independent v1 oracle: deliberately retain the old contiguous concatenation
+// and one-span SHA-256, rather than sharing the production prefix or concat path.
+InstallCandidateRef concatenated_candidate_ref(const TaskResultKey& key,
+                                              std::span<const std::byte> encoded) {
+    constexpr char domain[] = "oly.cell.install_candidate_ref.v1";
+    std::vector<std::byte> material;
+    material.reserve(sizeof(domain) - 1 + 16 + 16 + 16 + 8 + 8 + encoded.size());
+    const auto domain_bytes = std::as_bytes(
+        std::span<const char>(domain, sizeof(domain) - 1));
+    material.insert(material.end(), domain_bytes.begin(), domain_bytes.end());
+    const auto append_id = [&material](const auto& value) {
+        const auto raw = value.bytes();
+        material.insert(material.end(), raw.begin(), raw.end());
+    };
+    const auto append_i64 = [&material](std::int64_t value) {
+        const auto raw = static_cast<std::uint64_t>(value);
+        for (int shift = 56; shift >= 0; shift -= 8)
+            material.push_back(static_cast<std::byte>((raw >> shift) & 0xffu));
+    };
+    append_id(key.stream.tenant);
+    append_id(key.stream.stream);
+    append_id(key.task);
+    append_i64(key.generation.value);
+    append_i64(key.attempt.value);
+    material.insert(material.end(), encoded.begin(), encoded.end());
+    const auto hash = sha256(material);
+    Ulid::Bytes command{};
+    std::copy_n(hash.bytes.begin(), command.size(), command.begin());
+    return {CommandId::from_bytes(command), sha256(encoded)};
+}
+
 void put32(std::vector<std::byte>& data, std::size_t offset, std::uint32_t value) {
     for (int shift = 24; shift >= 0; shift -= 8)
         data[offset++] = static_cast<std::byte>((value >> shift) & 0xffu);
@@ -329,4 +360,69 @@ TEST_CASE("CommitBatch OLYB enforces whole-frame and business bounds", "[cell][c
     REQUIRE(changed);
     CHECK(changed->batch_digest != first->batch_digest);
     CHECK(changed->id != first->id);
+}
+
+TEST_CASE("Install candidate ref v1 matches old concatenation for the full result key", "[cell][commit_batch_codec]") {
+    const auto batch = sample();
+    const auto encoded = encode_commit_batch(batch);
+    REQUIRE(encoded);
+    const TaskResultKey key{batch.identity.key.resource, id<TaskId>(31), Generation{32}, Attempt{33}};
+    std::array<TaskResultKey, 9> keys;
+    keys.fill(key);
+    keys[1].stream.tenant = id<TenantId>(0x01020304);
+    keys[2].stream.stream = id<StreamId>(0x8090a0b0);
+    keys[3].task = id<TaskId>(0xfedcba98);
+    keys[4].generation = Generation{0x0102030405060708ll};
+    keys[5].attempt = Attempt{0x1020304050607080ll};
+    keys[6].generation = Generation{0};
+    keys[6].attempt = Attempt{0};
+    keys[7].generation = Generation{std::numeric_limits<std::int64_t>::min()};
+    keys[7].attempt = Attempt{std::numeric_limits<std::int64_t>::max()};
+    keys[8].generation = Generation{std::numeric_limits<std::int64_t>::max()};
+    keys[8].attempt = Attempt{-1};
+    // Cover every byte of all three IDs, including their high-order bytes.
+    Ulid::Bytes raw{};
+    for (std::size_t i = 0; i != raw.size(); ++i)
+        raw[i] = static_cast<std::byte>(0x80u + i);
+    keys[8].stream.tenant = TenantId::from_bytes(raw);
+    std::reverse(raw.begin(), raw.end());
+    keys[8].stream.stream = StreamId::from_bytes(raw);
+    raw[0] = std::byte{0xff};
+    keys[8].task = TaskId::from_bytes(raw);
+
+    for (std::size_t i = 0; i != keys.size(); ++i) {
+        INFO("key variant " << i);
+        const auto expected = concatenated_candidate_ref(keys[i], *encoded);
+        const auto actual = install_candidate_ref(keys[i], batch);
+        REQUIRE(actual);
+        CHECK(actual->id == expected.id);
+        CHECK(actual->batch_digest == expected.batch_digest);
+    }
+}
+
+TEST_CASE("Install candidate ref v1 matches old concatenation at SHA-256 batch boundaries", "[cell][commit_batch_codec]") {
+    auto batch = sample();
+    batch.result.clear();
+    const auto base = encode_commit_batch(batch);
+    REQUIRE(base);
+    const TaskResultKey key{batch.identity.key.resource, id<TaskId>(31), Generation{32}, Attempt{33}};
+    constexpr char domain[] = "oly.cell.install_candidate_ref.v1";
+    constexpr std::size_t prefix_size = sizeof(domain) - 1 + 16 * 3 + 8 * 2;
+    // Exercise padding and block transitions for both the OLYB digest and the
+    // domain/key + OLYB candidate ID, with different valid encoded batch bytes.
+    for (const auto prefix : {std::size_t{0}, prefix_size}) {
+        for (const auto remainder : {0u, 1u, 55u, 56u, 63u}) {
+            INFO("prefix bytes " << prefix << ", SHA-256 remainder " << remainder);
+            const auto padding = (remainder + 64 - (base->size() + prefix) % 64) % 64;
+            batch.result.assign(padding, std::byte{0xa5});
+            const auto encoded = encode_commit_batch(batch);
+            REQUIRE(encoded);
+            REQUIRE((encoded->size() + prefix) % 64 == remainder);
+            const auto expected = concatenated_candidate_ref(key, *encoded);
+            const auto actual = install_candidate_ref(key, batch);
+            REQUIRE(actual);
+            CHECK(actual->id == expected.id);
+            CHECK(actual->batch_digest == expected.batch_digest);
+        }
+    }
 }

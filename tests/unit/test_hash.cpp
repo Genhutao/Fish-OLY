@@ -45,10 +45,31 @@ TEST_CASE("SHA-256 已知向量", "[core][hash]") {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 }
 
+TEST_CASE("sha256_concat published abc across input boundaries", "[core][hash]") {
+    // Separate, word-unaligned inputs prevent relying on contiguous storage.
+    alignas(4) const std::array<std::byte, 4> prefix_storage{
+        std::byte{0}, std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+    alignas(4) const std::array<std::byte, 4> suffix_storage{
+        std::byte{0}, std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+    const auto prefix = std::span<const std::byte>(prefix_storage).subspan(1);
+    const auto suffix = std::span<const std::byte>(suffix_storage).subspan(1);
+    constexpr std::string_view digest =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    for (std::size_t split = 0; split <= 3; ++split) {
+        CAPTURE(split);
+        REQUIRE(oly::to_hex(oly::sha256_concat(prefix.first(split), suffix.subspan(split)).bytes) ==
+                digest);
+    }
+    REQUIRE(oly::to_hex(oly::sha256_concat({}, suffix).bytes) == digest);
+    REQUIRE(oly::to_hex(oly::sha256_concat(prefix, {}).bytes) == digest);
+    REQUIRE(oly::to_hex(oly::sha256_concat({}, {}).bytes) ==
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
 TEST_CASE("SHA-256 padding and block boundaries", "[core][hash]") {
     // Frozen Python hashlib.sha256(bytes((i * 37 + 11) & 255 for i in range(n))).hexdigest().
     // Start at an offset to exercise byte loads without assuming word alignment.
-    std::array<std::byte, 129> storage{};
+    alignas(4) std::array<std::byte, 129> storage{};
     for (std::size_t i = 0; i < 128; ++i) {
         storage[i + 1] = std::byte{static_cast<uint8_t>((i * 37 + 11) & 255)};
     }
@@ -69,7 +90,17 @@ TEST_CASE("SHA-256 padding and block boundaries", "[core][hash]") {
     };
     for (const auto& test : cases) {
         CAPTURE(test.size);
-        REQUIRE(oly::to_hex(oly::sha256(data.subspan(1, test.size)).bytes) == test.digest);
+        const auto input = data.subspan(1, test.size);
+        REQUIRE(oly::to_hex(oly::sha256(input).bytes) == test.digest);
+        // Check every split against the frozen digest, including empty spans,
+        // partial tails, filling a tail, and processing blocks after a tail.
+        for (std::size_t split = 0; split <= input.size(); ++split) {
+            CAPTURE(split);
+            REQUIRE(oly::to_hex(oly::sha256_concat(input.first(split), input.subspan(split)).bytes) ==
+                    test.digest);
+        }
+        REQUIRE(oly::to_hex(oly::sha256_concat({}, input).bytes) == test.digest);
+        REQUIRE(oly::to_hex(oly::sha256_concat(input, {}).bytes) == test.digest);
     }
 }
 

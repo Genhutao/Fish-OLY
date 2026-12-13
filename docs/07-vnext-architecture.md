@@ -223,6 +223,8 @@ versioned 大端 bounded `OLYR v1` codec 编解码原始 `TaskKnownResult` 的 c
 
 **安装候选（0007；组件已验收）**：独立 canonical `OLYB v1` codec 按声明顺序保存 `CommitBatch` 全 16 字段，含完整认证字节；大端编码、整帧（含 header）上限 16 MiB，完整结构预检先于解码分配，编解码均调用 `validate_batch`。编码不认证、不证明 freshness，也不授权安装。
 
+候选引用计算的内存优化已验收：固定 v1 domain/full-key 前缀以栈数组保存，双 span SHA 顺序处理 prefix 与 OLYB，去除包含整批次的拼接副本。原 OLYB 编码缓冲仍有界分配，候选引用格式与摘要算法不变；兼容性由冻结 SHA 向量与旧拼接 oracle 比较，未提供候选时延或吞吐基准结论。
+
 `schema/0007_task_install_candidates.sql` 与 `TaskInstallCandidateStore` 已实现每个完整 `TaskResultKey`（tenant/stream/task/generation/attempt）至多一个 immutable candidate，绑定原始 journal digest、canonical batch bytes/digest 与确定性 candidate ID。完整 scope 在事务中校验；同候选重试幂等，异候选冲突，不替换或删除。runner 先确认原结果 journal retain，再确认 candidate retain，之后才安装；retain/安装未知时保持同一完整 batch/ref 的所有权。`install_candidate` 只加载已持久化 batch，在业务事务内原子关联 candidate installed、journal installed、task terminal 与精确终态 receipt；直接绕过 candidate 的 journal 安装由 schema 栅栏拒绝。
 
 当前 ACTIVE epoch 下按完整结果键扫描 unconfirmed candidates，每页 1..64 条，原 journal 与 batch 合计按 16 MiB 页预算（首个最大行可超页预算，最多 32 MiB）；installed/unconfirmed 仍可扫描，不能因 journal 不再 outstanding 而丢失确认资格。runner 接管已保存的 exact batch，不改写旧 guard、不生成 successor；`confirm_candidate` 在当前 authority/ACL 下核对精确 candidate link、原 journal、task.result 和完整认证终态 receipt，只有 positive confirmation 后才记录 confirmed 并退出未确认索引。缺失、冲突、版本失效、未知或未证明均保留证据并保守阻塞，不构成 negative proof。

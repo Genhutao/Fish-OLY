@@ -13,6 +13,9 @@ namespace oly {
 
 ContentId sha256(std::span<const std::byte> data);
 
+// SHA-256(prefix ‖ suffix)，不分配或复制拼接输入缓冲。
+ContentId sha256_concat(std::span<const std::byte> prefix, std::span<const std::byte> suffix);
+
 // 链式哈希：hash = SHA-256(prev ‖ canonical)。事件流哈希链（04 §3）。
 ContentId chain_hash(const ContentId& prev, std::span<const std::byte> canonical);
 

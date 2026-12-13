@@ -307,27 +307,27 @@ Result<InstallCandidateRef> install_candidate_ref(const TaskResultKey& key,
 
         const auto digest = sha256(*encoded);
         constexpr char domain[] = "oly.cell.install_candidate_ref.v1";
-        std::vector<std::byte> material;
-        material.reserve(sizeof(domain) - 1 + 16 + 16 + 16 + 8 + 8 + encoded->size());
+        // Keep only the fixed v1 domain/key prefix here; hash the encoded frame
+        // in place instead of copying it into a second batch-sized allocation.
+        std::array<std::byte, sizeof(domain) - 1 + 16 * 3 + 8 * 2> prefix{};
         const auto domain_bytes = std::as_bytes(
             std::span<const char>(domain, sizeof(domain) - 1));
-        material.insert(material.end(), domain_bytes.begin(), domain_bytes.end());
-        const auto append_id = [&material](const auto& id) {
-            const auto bytes = id.bytes();
-            material.insert(material.end(), bytes.begin(), bytes.end());
+        auto next = std::copy(domain_bytes.begin(), domain_bytes.end(), prefix.begin());
+        const auto append_id = [&next](const auto& id) {
+            const auto& bytes = id.bytes();
+            next = std::copy(bytes.begin(), bytes.end(), next);
         };
-        const auto append_i64 = [&material](const std::int64_t value) {
+        const auto append_i64 = [&next](const std::int64_t value) {
             const auto u = static_cast<std::uint64_t>(value);
             for (int shift = 56; shift >= 0; shift -= 8)
-                material.push_back(static_cast<std::byte>((u >> shift) & 0xffu));
+                *next++ = static_cast<std::byte>((u >> shift) & 0xffu);
         };
         append_id(key.stream.tenant);
         append_id(key.stream.stream);
         append_id(key.task);
         append_i64(key.generation.value);
         append_i64(key.attempt.value);
-        material.insert(material.end(), encoded->begin(), encoded->end());
-        const auto id_hash = sha256(material);
+        const auto id_hash = sha256_concat(prefix, *encoded);
         Ulid::Bytes id_bytes{};
         std::copy_n(id_hash.bytes.begin(), id_bytes.size(), id_bytes.begin());
         return InstallCandidateRef{CommandId::from_bytes(id_bytes), digest};
