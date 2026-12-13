@@ -206,7 +206,10 @@ public:
         stop_.store(true);
         if (worker_.joinable()) worker_.join();
     }
-    void arm(Fault fault) { armed_.store(fault); }
+    void arm(Fault fault, unsigned skip_commit_count = 0) {
+        skip_commits_.store(skip_commit_count);
+        armed_.store(fault);
+    }
     PostgresStoreOptions options() const {
         PostgresStoreOptions options;
         options.connection_string = conninfo_ + " host='127.0.0.1' hostaddr='127.0.0.1' port='" +
@@ -291,12 +294,15 @@ private:
                 const bool commit = query && std::string_view(packet).substr(5) == std::string_view("COMMIT\0", 7);
                 if (commit) commit_requests.fetch_add(1);
                 const auto fault = armed_.load();
+                const bool commit_fault = commit && (fault == Fault::commit || fault == Fault::disconnect_commit ||
+                                                     fault == Fault::ready || fault == Fault::rollback);
+                const bool skip_commit = commit_fault && skip_commits_.load() > 0;
+                if (skip_commit) skip_commits_.fetch_sub(1); // Forward preliminary read COMMITs without consuming the fault.
                 const bool match = (fault == Fault::query && (query || params)) ||
                     (fault == Fault::params && params) ||
-                    (fault == Fault::trickle && query) ||
-                    (commit && (fault == Fault::commit || fault == Fault::disconnect_commit ||
-                                fault == Fault::ready || fault == Fault::rollback));
+                    (fault == Fault::trickle && query) || (commit_fault && !skip_commit);
                 if (match) {
+                    if (commit_fault) commit_complete.store(false); // Only the targeted COMMIT's reply proves completion.
                     active = armed_.exchange(Fault::pass);
                     hit.store(true);
                     if (active == Fault::rollback) packet = query_packet("ROLLBACK");
@@ -370,6 +376,7 @@ private:
     Network network_;
     Socket listener_;
     std::atomic<Fault> armed_;
+    std::atomic<unsigned> skip_commits_{};
     std::atomic<bool> stop_{};
     std::uint16_t port_{};
     std::uint16_t upstream_port_{};
@@ -409,10 +416,11 @@ std::string hex_id(const Id& id) {
 // reset: check exact markers, apply only missing scripts on the validated deadline DSN.
 void require_successor_schema(PGconn* control) {
     const char* source_root = std::getenv("OLY_SOURCE_ROOT");
-    for (const auto& [version, name] : std::array<std::pair<int, const char*>, 6>{{
+    for (const auto& [version, name] : std::array<std::pair<int, const char*>, 7>{{
              {2, "0002_task_runner_dispatch_guard"}, {3, "0003_dispatch_authorization"},
              {6, "0006_task_result_journal"}, {7, "0007_task_install_candidates"},
-             {8, "0008_task_candidate_prevention"}, {9, "0009_task_candidate_successor_proposals"}}}) {
+             {8, "0008_task_candidate_prevention"}, {9, "0009_task_candidate_successor_proposals"},
+             {10, "0010_task_candidate_successor_installation"}}}) {
         const auto check = "SELECT candidate FROM oly_cell.schema_migrations WHERE version=" +
             std::to_string(version);
         auto marker = sql(control, check);
@@ -427,8 +435,10 @@ void require_successor_schema(PGconn* control) {
         REQUIRE(PQntuples(marker.get()) == 1);
         REQUIRE(std::string_view(PQgetvalue(marker.get(), 0, 0)) == name);
     }
-    auto table = sql(control, "SELECT to_regclass('oly_cell.task_candidate_successor_proposals') IS NOT NULL");
+    auto table = sql(control, "SELECT to_regclass('oly_cell.task_candidate_successor_proposals') IS NOT NULL,"
+                             "to_regclass('oly_cell.task_candidate_successor_activations') IS NOT NULL");
     REQUIRE(std::string_view(PQgetvalue(table.get(), 0, 0)) == "t");
+    REQUIRE(std::string_view(PQgetvalue(table.get(), 0, 1)) == "t");
 }
 
 struct AuthorityInput {
@@ -733,6 +743,294 @@ TEST_CASE("PostgreSQL successor proposal lost COMMIT reply preserves committed e
     REQUIRE(std::get<NotCommitted>(blocked_root).reason.code == "cell.candidate_never_install");
     REQUIRE(original_evidence() == before);
     REQUIRE(saved_proposal() == committed);
+}
+
+TEST_CASE("PostgreSQL schema10 successor methods preserve committed bindings after lost COMMIT replies",
+          "[integration][cell_pg][deadline][successor_installation]") {
+    enum class Operation { activate, install, confirm };
+    const auto exercise = [](Operation operation) {
+        Fault fault = Fault::disconnect_commit;
+        SECTION("connection closes after real COMMIT") { fault = Fault::disconnect_commit; }
+        SECTION("real COMMIT reply is swallowed on open TCP") { fault = Fault::commit; }
+        const auto database = deadline_database();
+        if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+        AuthorityInput input(*database);
+        require_successor_schema(input.control.get());
+        // Prerequisites never lease the tested pool or traverse its proxy.
+        PostgresStoreOptions direct_options;
+        direct_options.connection_string = database->conninfo;
+        auto direct = PostgresCellStore::open(direct_options);
+        REQUIRE(direct);
+        REQUIRE(input.provision(**direct));
+        UlidFactory ids;
+        const auto principal = PrincipalId::from_bytes(ids.next().bytes());
+        const auto task = TaskId::from_bytes(ids.next().bytes());
+        const auto event = EventId::from_bytes(ids.next().bytes());
+        const auto binary = [](const auto& id) { return "decode('" + hex_id(id) + "','hex')"; };
+        const auto bytes = [](std::span<const std::byte> value) {
+            return "decode('" + hex_bytes(value) + "','hex')";
+        };
+        const auto tenant = binary(input.tenant);
+        const auto stream = binary(input.stream.stream);
+        const auto task_scope = "tenant_id=" + tenant + " AND task_id=" + binary(task);
+        const auto stream_scope = "tenant_id=" + tenant + " AND stream_id=" + stream;
+        auto clock = sql(input.control.get(), "SELECT oly_cell.wall_ms()");
+        const auto now = std::stoll(PQgetvalue(clock.get(), 0, 0));
+        sql(input.control.get(), "INSERT INTO oly_cell.stream_heads (tenant_id,stream_id,partition_id,head_seq,"
+            "state_revision,policy_revision,acl_revision,lifecycle,state_schema,current_state) VALUES (" +
+            tenant + "," + stream + "," + std::to_string(input.partition.value) + ",0,0,0,1,'active',1,''::bytea)");
+        sql(input.control.get(), "INSERT INTO oly_cell.acl (tenant_id,stream_id,principal_id,permissions,revision) "
+            "VALUES (" + tenant + "," + stream + "," + binary(principal) + ",7,1)");
+        AdmissionRequest admission;
+        admission.identity.key = {input.stream, principal, "task.successor.deadline", CommandId::from_bytes(ids.next().bytes())};
+        admission.identity.issuer_generation = Generation{1};
+        admission.identity.issued_at = UnixMillis{now};
+        admission.identity.admission_until = UnixMillis{now + 60000};
+        admission.identity.authentication = sha256(std::vector<std::byte>{std::byte{0xe1}});
+        admission.digest = {request_digest_version, sha256(std::vector<std::byte>{std::byte{0xe2}})};
+        admission.guard = {input.partition, input.epoch, {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 6};
+        admission.now = UnixMillis{now};
+        admission.canonical_input = {std::byte{0xe3}};
+        admission.task = AdmissionRequest::TaskAdmission{task, UnixMillis{now}, std::nullopt, 1, {}};
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>((*direct)->admit(admission)));
+        sql(input.control.get(), "UPDATE oly_cell.tasks SET state='claimed',generation=2,attempt=1,"
+            "claim_until_ms=oly_cell.wall_ms()+60000 WHERE " + task_scope);
+        const TaskResultRecord record{{task, input.stream, input.epoch, Generation{2}, Attempt{1}},
+            1, {std::byte{0xe4}, std::byte{0xe5}}, sha256(std::vector<std::byte>{std::byte{0xe4}, std::byte{0xe5}})};
+        REQUIRE((*direct)->retain_result(record).observation == TaskBoundaryObservation::confirmed);
+        CommitBatch original;
+        original.identity = admission.identity;
+        original.digest = admission.digest;
+        original.guard = admission.guard;
+        original.now = admission.now;
+        original.result_code = "root-never-installed";
+        original.result = {std::byte{0xe6}};
+        original.retain_until = UnixMillis{now + 86400000};
+        const auto retained_root = (*direct)->retain_candidate(record, original);
+        REQUIRE(retained_root.boundary.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(retained_root.candidate);
+        const TaskInstallCandidateRequest root{record, *retained_root.candidate};
+        REQUIRE((*direct)->prevent_candidate(root).observation == TaskBoundaryObservation::confirmed);
+        auto proposal = original;
+        proposal.result_code = "successor-installed-once";
+        proposal.result = {std::byte{0xe7}, std::byte{0xe8}};
+        proposal.facts.push_back(FactDraft{event, 1, "task.successor.deadline.fact", {std::byte{0xe9}}, std::nullopt});
+        // Deterministic references and complete canonical bytes exist before any fault.
+        const auto expected = install_candidate_ref(TaskResultKey{input.stream, task, Generation{2}, Attempt{1}}, proposal);
+        const auto canonical = encode_commit_batch(proposal);
+        const auto root_canonical = encode_commit_batch(original);
+        REQUIRE(expected);
+        REQUIRE(canonical);
+        REQUIRE(root_canonical);
+        REQUIRE(*expected != root.candidate);
+        const TaskInstallSuccessorRequest request{record, root.candidate, *expected};
+        const auto retained = (*direct)->retain_successor_proposal(record, root.candidate, proposal);
+        REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(retained.candidate);
+        REQUIRE(*retained.candidate == *expected);
+        const auto require_receipt = [&](const Receipt& receipt) {
+            REQUIRE(validate_retry(receipt, proposal.identity, proposal.digest));
+            REQUIRE(receipt.state == CommandState::committed);
+            REQUIRE_FALSE(receipt.reconciliation_pending);
+            REQUIRE(receipt.result == proposal.result);
+            REQUIRE(receipt.result_code == proposal.result_code);
+            REQUIRE(receipt.result_version);
+            const StreamVersion version{Sequence{1}, Revision{0}, Revision{0}, Revision{1}};
+            REQUIRE(*receipt.result_version == version);
+            REQUIRE(receipt.terminal_at);
+            REQUIRE(receipt.retain_until);
+            REQUIRE(*receipt.retain_until == proposal.retain_until);
+        };
+        if (operation != Operation::activate) {
+            const auto activated = (*direct)->activate_successor(request);
+            REQUIRE(activated.observation == TaskBoundaryObservation::confirmed);
+            REQUIRE_FALSE(activated.replayed);
+        }
+        if (operation == Operation::confirm) {
+            const auto installed = (*direct)->install_successor(request);
+            REQUIRE(std::holds_alternative<ConfirmedReceipt>(installed));
+            REQUIRE_FALSE(std::get<ConfirmedReceipt>(installed).replayed);
+            require_receipt(std::get<ConfirmedReceipt>(installed).receipt);
+        }
+        ConnectionOwner observer(PQconnectdb((database->conninfo +
+            " connect_timeout=2 sslmode=disable gssencmode=disable").c_str()), &PQfinish);
+        REQUIRE(observer);
+        REQUIRE(PQstatus(observer.get()) == CONNECTION_OK);
+        const auto snapshot = [&](bool activated, bool installed, bool confirmed) {
+            // Full rows include all creation/install/confirmation timestamps and auth/version/result fields.
+            // Exact predicates independently bind those rows; equality alone cannot bless a wrong seed.
+            std::string where = "t.tenant_id=" + tenant + " AND t.task_id=" + binary(task) +
+                " AND t.stream_id=" + stream + " AND t.partition_id=" + std::to_string(input.partition.value) +
+                " AND t.generation=2 AND t.attempt=1 AND t.origin_principal_id=" + binary(principal) +
+                " AND t.origin_action='task.successor.deadline' AND t.origin_command_id=" + binary(proposal.identity.key.command) +
+                " AND j.stream_id=t.stream_id AND j.partition_id=t.partition_id AND j.codec_version=1"
+                " AND j.payload=" + bytes(record.payload) + " AND j.payload_digest=" + bytes(record.payload_digest.bytes) +
+                " AND j.retained_epoch=" + std::to_string(input.epoch.value) + " AND j.retained_at_ms>0"
+                " AND c.stream_id=t.stream_id AND c.partition_id=t.partition_id AND c.original_payload_digest=j.payload_digest"
+                " AND c.candidate_id=" + binary(root.candidate.id) + " AND c.batch_digest=" + bytes(root.candidate.batch_digest.bytes) +
+                " AND c.batch_bytes=" + bytes(*root_canonical) + " AND c.created_epoch=" + std::to_string(input.epoch.value) +
+                " AND c.created_at_ms>0 AND c.prevented_at_ms>0 AND c.prevention_epoch=" + std::to_string(input.epoch.value) +
+                " AND c.installed_at_ms IS NULL AND c.confirmed_at_ms IS NULL AND c.installed_principal_id IS NULL"
+                " AND c.installed_action IS NULL AND c.installed_command_id IS NULL AND c.installed_request_digest IS NULL"
+                " AND p.stream_id=t.stream_id AND p.partition_id=t.partition_id AND p.original_payload_digest=j.payload_digest"
+                " AND p.predecessor_id=c.candidate_id AND p.predecessor_batch_digest=c.batch_digest"
+                " AND p.candidate_id=" + binary(expected->id) + " AND p.batch_digest=" + bytes(expected->batch_digest.bytes) +
+                " AND p.batch_bytes=" + bytes(*canonical) + " AND p.created_epoch=" + std::to_string(input.epoch.value) +
+                " AND p.created_at_ms>0 AND r.partition_id=t.partition_id AND r.identity_version=" + std::to_string(proposal.identity.format) +
+                " AND r.issuer_generation=" + std::to_string(proposal.identity.issuer_generation.value) +
+                " AND r.issued_at_ms=" + std::to_string(proposal.identity.issued_at.value) +
+                " AND r.admission_until_ms=" + std::to_string(proposal.identity.admission_until.value) +
+                " AND r.identity_authentication=" + bytes(proposal.identity.authentication.bytes) +
+                " AND r.digest_version=" + std::to_string(proposal.digest.version) +
+                " AND r.request_digest=" + bytes(proposal.digest.hash.bytes) +
+                " AND r.required_permissions=6 AND NOT r.reconciliation_pending AND h.lifecycle='active'"
+                " AND h.state_revision=0 AND h.policy_revision=0 AND h.acl_revision=1 AND h.current_state=''::bytea";
+            if (activated) {
+                where += " AND a.stream_id=p.stream_id AND a.partition_id=p.partition_id"
+                    " AND a.original_payload_digest=p.original_payload_digest AND a.predecessor_id=p.predecessor_id"
+                    " AND a.predecessor_batch_digest=p.predecessor_batch_digest AND a.candidate_id=p.candidate_id"
+                    " AND a.batch_digest=p.batch_digest AND a.activation_epoch=" + std::to_string(input.epoch.value) +
+                    " AND a.activated_at_ms>0";
+            } else where += " AND a.task_id IS NULL";
+            if (installed) {
+                where += " AND t.state='terminal' AND t.claim_until_ms IS NULL AND t.result=r.result"
+                    " AND r.state='committed' AND i.state=r.state AND r.terminal_at_ms>0 AND r.retain_until_ms=" +
+                    std::to_string(proposal.retain_until.value) + " AND r.result_code='successor-installed-once' AND r.result=" + bytes(proposal.result) +
+                    " AND (r.result_head_seq,r.result_state_revision,r.result_policy_revision,r.result_acl_revision)=(1,0,0,1)"
+                    " AND h.head_seq=1 AND j.installed_at_ms>0 AND a.installed_at_ms>0 AND a.installed_epoch=" +
+                    std::to_string(input.epoch.value) +
+                    " AND (j.installed_principal_id,j.installed_action,j.installed_command_id,j.installed_request_digest)="
+                    "(r.principal_id,r.action,r.command_id,r.request_digest)"
+                    " AND (a.installed_principal_id,a.installed_action,a.installed_command_id,a.installed_request_digest)="
+                    "(r.principal_id,r.action,r.command_id,r.request_digest)";
+            } else {
+                where += " AND t.state='claimed' AND t.result IS NULL AND t.claim_until_ms IS NOT NULL"
+                    " AND r.state='accepted' AND i.state=r.state AND r.terminal_at_ms IS NULL AND r.retain_until_ms IS NULL"
+                    " AND r.result=''::bytea AND r.result_code='' AND r.result_head_seq IS NULL"
+                    " AND r.result_state_revision IS NULL AND r.result_policy_revision IS NULL AND r.result_acl_revision IS NULL"
+                    " AND h.head_seq=0 AND j.installed_at_ms IS NULL AND j.installed_principal_id IS NULL"
+                    " AND j.installed_action IS NULL AND j.installed_command_id IS NULL AND j.installed_request_digest IS NULL"
+                    " AND a.installed_at_ms IS NULL AND a.installed_epoch IS NULL AND a.installed_principal_id IS NULL"
+                    " AND a.installed_action IS NULL AND a.installed_command_id IS NULL AND a.installed_request_digest IS NULL";
+            }
+            where += confirmed ? " AND a.confirmed_at_ms>0" : " AND a.confirmed_at_ms IS NULL";
+            auto saved = sql(observer.get(), "SELECT COALESCE(row_to_json(a)::text,'null'),row_to_json(p)::text,"
+                "row_to_json(c)::text,row_to_json(j)::text,row_to_json(t)::text,row_to_json(r)::text,"
+                "row_to_json(h)::text,row_to_json(i)::text,"
+                "(SELECT COALESCE(json_agg(row_to_json(f) ORDER BY f.seq)::text,'[]') FROM oly_cell.facts f "
+                "WHERE f.tenant_id=t.tenant_id AND f.stream_id=t.stream_id) "
+                "FROM oly_cell.tasks t JOIN oly_cell.task_result_journal j USING (tenant_id,task_id,generation,attempt) "
+                "JOIN oly_cell.task_install_candidates c USING (tenant_id,task_id,generation,attempt) "
+                "JOIN oly_cell.task_candidate_successor_proposals p USING (tenant_id,task_id,generation,attempt) "
+                "LEFT JOIN oly_cell.task_candidate_successor_activations a USING (tenant_id,task_id,generation,attempt) "
+                "JOIN oly_cell.stream_heads h ON h.tenant_id=t.tenant_id AND h.stream_id=t.stream_id "
+                "JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id AND r.stream_id=t.stream_id "
+                "AND r.principal_id=t.origin_principal_id AND r.action=t.origin_action AND r.command_id=t.origin_command_id "
+                "JOIN oly_cell.inbox i ON (i.tenant_id,i.stream_id,i.principal_id,i.action,i.command_id)="
+                "(r.tenant_id,r.stream_id,r.principal_id,r.action,r.command_id) WHERE " + where);
+            REQUIRE(PQntuples(saved.get()) == 1);
+            std::array<std::string, 9> result;
+            for (int col = 0; col < 9; ++col) {
+                REQUIRE_FALSE(PQgetisnull(saved.get(), 0, col));
+                result[col] = PQgetvalue(saved.get(), 0, col);
+            }
+            for (const auto* table : {"tasks", "receipts", "inbox", "task_result_journal", "task_install_candidates",
+                                      "task_candidate_successor_proposals", "task_candidate_successor_activations", "facts"}) {
+                const std::string name = table;
+                auto count = sql(observer.get(), "SELECT count(*) FROM oly_cell." + name + " WHERE " + stream_scope);
+                const auto expected_count = name == "facts" ? (installed ? "1" : "0") :
+                    (name == "task_candidate_successor_activations" ? (activated ? "1" : "0") : "1");
+                REQUIRE(std::string_view(PQgetvalue(count.get(), 0, 0)) == expected_count);
+            }
+            if (installed) {
+                auto fact = sql(observer.get(), "SELECT 1 FROM oly_cell.facts WHERE " + stream_scope +
+                    " AND seq=1 AND event_id=" + binary(event) + " AND schema_version=1"
+                    " AND kind='task.successor.deadline.fact' AND payload=decode('e9','hex') AND caused_by IS NULL"
+                    " AND origin_principal_id=" + binary(principal) + " AND origin_action='task.successor.deadline'"
+                    " AND origin_command_id=" + binary(proposal.identity.key.command));
+                REQUIRE(PQntuples(fact.get()) == 1);
+            }
+            return result;
+        };
+        const auto before = snapshot(operation != Operation::activate, operation == Operation::confirm, false);
+        DeadlineProxy proxy(*database);
+        auto options = proxy.options();
+        options.pool_size = 1;
+        auto opened = PostgresCellStore::open(options);
+        REQUIRE(opened);
+        REQUIRE(proxy.connections.load() == 1);
+        REQUIRE(proxy.commit_requests.load() == 0);
+        // Preload is a read transaction: let its COMMIT succeed so only the business
+        // COMMIT becomes UnknownCommit. Losing the preload reply would be NotCommitted.
+        proxy.arm(fault, operation == Operation::install ? 1u : 0u);
+        const unsigned initial_commits = operation == Operation::install ? 2u : 1u;
+        const auto start = std::chrono::steady_clock::now();
+        if (operation == Operation::activate) {
+            const auto lost = (*opened)->activate_successor(request);
+            REQUIRE(lost.observation == TaskBoundaryObservation::unknown);
+            REQUIRE_FALSE(lost.replayed);
+            REQUIRE(lost.error.code == "cell.commit_unknown");
+        } else if (operation == Operation::install) {
+            const auto lost = (*opened)->install_successor(request);
+            REQUIRE(std::holds_alternative<UnknownCommit>(lost));
+            REQUIRE(std::get<UnknownCommit>(lost).key == proposal.identity.key);
+            REQUIRE(std::get<UnknownCommit>(lost).observation_error.code == "cell.commit_unknown");
+        } else {
+            // Even with a positively known installed receipt, an unknown confirmation
+            // cannot return that receipt/evidence or lose ownership of this exact request.
+            const auto lost = (*opened)->confirm_successor(request);
+            REQUIRE(lost);
+            REQUIRE(lost->observation == TaskResultInstallationObservation::unresolved);
+            REQUIRE(lost->reason.code == "cell.commit_unknown");
+            REQUIRE_FALSE(lost->receipt);
+            REQUIRE_FALSE(lost->evidence);
+        }
+        require_bounded(start);
+        REQUIRE(proxy.hit.load());
+        REQUIRE(proxy.commit_complete.load());
+        REQUIRE(proxy.commit_requests.load() == initial_commits);
+        REQUIRE(proxy.connections.load() == 1);
+        REQUIRE_FALSE(proxy.failed.load());
+        // This complete visibility proof MUST precede the only explicit same-binding retry.
+        const auto committed = snapshot(true, operation != Operation::activate, operation == Operation::confirm);
+        REQUIRE(committed[1] == before[1]); // Exact immutable proposal, including created_at_ms.
+        REQUIRE(committed[2] == before[2]); // Root remains permanently prevented and never installed/confirmed.
+        if (operation != Operation::install) {
+            for (std::size_t col = 1; col < before.size(); ++col) REQUIRE(committed[col] == before[col]);
+        }
+        REQUIRE(committed[0] != before[0]); // Activation creation, install link or first confirmation really changed.
+        REQUIRE(proxy.commit_requests.load() == initial_commits);
+        if (operation == Operation::activate) {
+            const auto retry = (*opened)->activate_successor(request);
+            REQUIRE(retry.observation == TaskBoundaryObservation::confirmed);
+            REQUIRE(retry.replayed);
+        } else if (operation == Operation::install) {
+            const auto retry = (*opened)->install_successor(request);
+            REQUIRE(std::holds_alternative<ConfirmedReceipt>(retry));
+            REQUIRE(std::get<ConfirmedReceipt>(retry).replayed);
+            require_receipt(std::get<ConfirmedReceipt>(retry).receipt);
+        } else {
+            const auto retry = (*opened)->confirm_successor(request);
+            REQUIRE(retry);
+            REQUIRE(retry->observation == TaskResultInstallationObservation::confirmed);
+            REQUIRE(retry->receipt);
+            REQUIRE(retry->evidence);
+            require_receipt(*retry->receipt);
+        }
+        // Install repeats both preload and business COMMITs; confirmation replay also
+        // sends a read COMMIT, while preserving the original confirmed_at_ms.
+        REQUIRE(proxy.commit_requests.load() == (operation == Operation::install ? 4u : 2u));
+        REQUIRE(proxy.connections.load() == 2);
+        REQUIRE_FALSE(proxy.failed.load());
+        REQUIRE(snapshot(true, operation != Operation::activate, operation == Operation::confirm) == committed);
+        const auto blocked = (*direct)->install_candidate(root);
+        REQUIRE(std::holds_alternative<NotCommitted>(blocked));
+        REQUIRE(std::get<NotCommitted>(blocked).reason.code == "cell.candidate_never_install");
+        REQUIRE(snapshot(true, operation != Operation::activate, operation == Operation::confirm) == committed);
+    };
+    SECTION("activate_successor") { exercise(Operation::activate); }
+    SECTION("install_successor") { exercise(Operation::install); }
+    SECTION("confirm_successor") { exercise(Operation::confirm); }
 }
 
 TEST_CASE("PostgreSQL COMMIT returning ROLLBACK is never confirmed", "[integration][cell_pg][deadline]") {

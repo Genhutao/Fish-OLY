@@ -48,6 +48,8 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `9e4330a` | schema10 显式唯一 activation、事务内 exact 安装与正向确认；59/2918633、Release 18/18、六状态 fixture/source 恢复通过；runner adoption 与 fixed pending 退出未接入 |
+| `21a564e` | 真实 retain COMMIT 丢回复的 UNKNOWN、重试前可见性与同请求核对；定向 12/400614、Release 18/18，不代替三个新安装边界的故障实测 |
 | `c3173a9` | schema9 不可变后继证据提案、精确 retain/lookup 与安装隔离；定向 46/1635052、Release 18/18、schema9 fixture/source 恢复通过，提案无安装资格 |
 | `0747b2a` | schema8 独立 prevention、candidate/stream MVCC 屏障与跨表守卫，永久禁止精确候选；定向 35/1030616、全量 18/18、schema8 fixture/source 逻辑恢复通过，不提供 successor 或所有权退出 |
 | `8ef6df3` | 权威 exact-key lookup、journal-only 候选恢复与 retain 竞争协调；定向 28/455551、全量 18/18，通过保留 Unknown/异常固定批次语义 |
@@ -157,7 +159,19 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 端口/schema/PG、独立十二组 PG 用例、六场景逻辑恢复 fixture 分文件并行实施，SQL 和 PG 各有独立静审。公共接口、表列、生产实现与测试已冻结；核心 PG target 编译通过。独立 schema10 恢复 fixture **7/7、12.966 s、无 SKIP**，保留原三场景并新增 activated-outstanding、installed-unconfirmed、confirmed，完整全键/全列/schema/sequence 与恢复后约束检查通过；opaque SQL bytes 不证明 OLYB 适配器合法。完整依赖首轮构建因新测试 seed 的 optional-ref 与 Result-ref 直接比较报 C2678；已在成功检查后比较解引用值，重建通过，首轮真实 PG 联合定向 **59 个用例中 57 通过、2 失败，2902307/2902309 条断言通过**。失败定位为新增测试：不可变 SQL 使用全零 ID 被 domain 提前拒绝（23514 而非期望 P0001）；跨 owner root 安装即使请求携带当前 epoch，旧入口仍先校验保存 batch 的旧 guard，因此返回 stale_owner 早于永久禁止。已将 SQL 改合法不同 ID，root install 断言按保存 epoch 是否当前精确区分 stale_owner/never_install，当前权限确认仍须 never_install；生产验证顺序不变。最终完整 Release build、联合定向 **59 个用例/2918633 条断言**全部通过，Release CTest **18/18、107.41 s**（PG 47.04 s、fail-stop 0.04 s）及 schema10 源库逻辑恢复通过。
 
+## 后继三边界 UNKNOWN 故障补强（已验收）
+
+在 `9e4330a` 后为 activation、install、confirm 分别注入真实 COMMIT 完成后断线与吞回复；代理完成消息、重试前独立可见性及 exact 请求重放必须同时证明。预期 activation 返回 boundary unknown、install 返回 UnknownCommit、confirm 返回 unresolved/commit_unknown；重试不能重写历史创建/安装/确认时间或重复业务 fact。仅测试与文档增量，生产协议保持冻结。首轮完整编译通过，定向 **19 个用例中 18 通过/1 失败，1137740/1137742 条断言通过**；两个失败断言暴露测试误判：安装预加载的只读事务也发 COMMIT，代理先命中了其结束点；确认的只读重试同样增加 COMMIT 计数。已增加代理可跳过预加载 COMMIT 的精确故障落点，目标提交消费时重置完成标记；安装初次两次/重试后四次 COMMIT，激活及确认初次一次/重试后两次。冻结版本完整 Release build、定向 **19 个用例/1146940 条断言**全通过；Release CTest **18/18、110.62 s**（PG 53.71 s、fail-stop 0.04 s），三项专用 PG DSN 显式启用，不改变生产 UNKNOWN 语义。仅测试与文档变更，无 schema/wire 改动，未重跑逻辑恢复，沿用 `9e4330a` 的 schema10 fixture/source 证据。
+
+## 后续恢复采用前置
+
+只采用已显式激活的 successor，不自动 prevent/propose/activate，不切换已有 root fixed pending。现有 root lookup 的 never_install 不返回 predecessor ref，新发现需要独立、当前权威的只读 exact lookup：原 journal+完整身份/digest 输入，返回双引用和已激活状态，proposal-only 为 absence，错误不转 absence。只对新扫描无 owner 的项允许选择，found 先接管完整绑定；已有 active 保持不动。
+
+启用采用前须以 OLYC v2 保存可选双引用，继续读 root-only v1；OLYH v1 可承载带长度的嵌套新帧。spool exact bytes/ID 不重编码，reconciler 须独立只读 exact successor 安装证明，不能用只验身份/digest 的原确认替代，也不能偷偷调用写 confirmed_at 的端口。除此之外，还需有界 activation 扫描发现 installed-unconfirmed：仅 outstanding journal 扫描会漏掉安装已提交、journal 退出后且 handoff 发布前崩溃的结果。以上为只读研究后的后续方向，尚未实现；单一 successor guard 失效和 root fixed pending 长期占槽仍保持保守阻塞。
+
 ## 最新验证
+
+- **后继三边界 UNKNOWN 最终全量**：完整 Release build、`[deadline],[successor_installation]` 定向 **19 个用例/1146940 条断言**全通过；Release CTest **18/18、110.62 s**（PG 53.71 s、fail-stop 0.04 s），Catch2 **949 个用例，948 通过/1 OS 符号链接权限跳过，8417184 条断言全部通过**。三项专用 PG DSN 显式启用。activation/install/confirm 各断线和吞回复两路径，目标 COMMIT 完成、显式重试前独立可见性、完整快照/时间不变与单次 fact 均实测。安装故障显式跳过预加载读 COMMIT，确认读重试也计入 COMMIT；首轮错误计数与修复见上。生产/schema/wire 未变，本片未重跑逻辑恢复。
 
 - **后继激活与精确安装最终全量**：完整 Release build、联合定向 **59 个用例/2918633 条断言**全部通过；Release CTest **18/18、107.41 s**（PG 47.04 s、fail-stop 0.04 s），Catch2 **948 个用例，947 通过/1 OS 符号链接权限跳过，7953201 条断言全部通过**，三项专用 PG DSN 显式启用。覆盖显式 activation/安装/确认、当前权威与完整证据、四版本 guard、exact replay/reopen/跨 owner 确认、业务失败原子回滚、PID 双胜序、旧 RR 屏障、半状态与 IMMEDIATE 后依赖破坏拒绝；旧候选、runner、worker 回归保留。独立 schema10 restore fixture **7/7、12.966 s、无 SKIP**，六状态、完整键/全列/schema/sequence 与恢复后约束通过。新 activation/install/confirm 的 COMMIT 丢回复尚无方法级故障注入，沿用公共 try_commit 语义与 exact 重放；不以 schema9 retain 的故障测试代替这三个新方法的故障实测。runner adoption、fixed pending 退出、文件退役与正式装配均未完成。
 
