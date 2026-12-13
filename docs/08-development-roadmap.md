@@ -52,12 +52,14 @@
 
 - **候选引用哈希内存（已验收）**：双 span SHA-256 与固定 domain/full-key 前缀已实现，去除 canonical OLYB 的整批次拼接副本；原编码缓冲保留，候选 v1 格式不变。冻结 SHA 边界和旧引用 oracle 验证通过；关联定向 52/1176599，Release CTest 18/18、101.07 s，Catch2 929 个用例，928 通过/1 OS 符号链接权限跳过、5351741 条断言通过。不宣称未经测量的性能数字。
 
+- **后继提案持久化（组件已验收）**：schema9 与独立端口保存精确 permanently prevented root 的一条不可变提案，首写验证当前完整 guard/权限，精确重放保留旧 guard 与创建信息；不激活 head、不开放安装、不改 schema8 proof。完整 Release build、真实 PG 联合定向 46/1635052、Release CTest 18/18（100.66 s）通过，独立恢复 fixture 7/7、6.337 s 无跳过，source migration 1–9 的 17 张非空表恢复通过。唯一安装资格与后继绑定仍待实现，详情见 09。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
 - **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、negative/successor 协议及文件退役、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
-- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–8 的 16 张非空表（candidate 229 行、journal 1505 行、归档 3767098 bytes）及独立 sequence fixture 验证；schema8 独立 fixture 的三种候选状态与恢复后约束检查亦通过。不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
+- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–9 的 17 张非空表（proposal 21 行、root candidate 509 行、journal 2050 行、归档 4623777 bytes）及独立 sequence fixture 验证；schema9 独立 fixture 的三种候选状态、精确后继提案与恢复后约束检查亦通过。不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 
 ### N0 与存量版本的正确性工作
 

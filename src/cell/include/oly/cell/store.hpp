@@ -296,6 +296,30 @@ public:
         const TaskInstallCandidateRequest& request) = 0;
 };
 
+// Independent evidence-only port: one immutable successor proposal per original result
+// key, bound to the exact permanently prevented root candidate. This never replaces the
+// root, grants installation authority, activates a head, or authorizes redispatch.
+class TaskInstallSuccessorProposalStore {
+public:
+    virtual ~TaskInstallSuccessorProposalStore() = default;
+    // record is the exact original journal evidence with CURRENT claim.epoch. On first
+    // retention the complete fresh batch must pass current epoch/full-version/write
+    // guards and differ from root bytes/ref. Identical retries recheck CURRENT authority
+    // and exact evidence but do not reauthorize the saved guard after head/epoch changes;
+    // they preserve the original created_epoch. UNKNOWN retains the same deterministic
+    // candidate reference. A different proposal permanently conflicts. Confirmation of
+    // retention is evidence only and never grants installation authority.
+    virtual TaskInstallCandidateOutcome retain_successor_proposal(
+        const TaskResultRecord& record, const InstallCandidateRef& predecessor,
+        const CommitBatch& batch) = 0;
+    // request.candidate is the exact root predecessor. Current authority, exact original,
+    // canonical root and permanent prevention are checked before returning nullopt.
+    // Returns saved batch/guard, current record.claim.epoch, original created_epoch and
+    // installed=false. Saved guards are never rewritten or authorized by this read.
+    virtual Result<std::optional<TaskInstallCandidate>> lookup_successor_proposal(
+        const TaskInstallCandidateRequest& predecessor) = 0;
+};
+
 class TaskStore {
 public:
     virtual ~TaskStore() = default;

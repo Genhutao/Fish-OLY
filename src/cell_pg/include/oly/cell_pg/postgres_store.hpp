@@ -119,7 +119,8 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
 
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
                                 public TaskResultInstallationReader, public TaskInstallCandidateStore,
-                                public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention {
+                                public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention,
+                                public TaskInstallSuccessorProposalStore {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -186,6 +187,12 @@ public:
 
     Result<std::optional<TaskInstallCandidate>> lookup_candidate(
         const TaskResultInstallationRequest& request) override;
+
+    TaskInstallCandidateOutcome retain_successor_proposal(
+        const TaskResultRecord& record, const InstallCandidateRef& predecessor,
+        const CommitBatch& batch) override;
+    Result<std::optional<TaskInstallCandidate>> lookup_successor_proposal(
+        const TaskInstallCandidateRequest& predecessor) override;
 
     TaskInstallCandidateOutcome retain_candidate(const TaskResultRecord& record,
                                                 const CommitBatch& batch) override;

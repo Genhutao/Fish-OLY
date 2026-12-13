@@ -233,7 +233,9 @@ versioned 大端 bounded `OLYR v1` codec 编解码原始 `TaskKnownResult` 的 c
 
 本轮 candidate 定向 30 个用例/113962 条断言通过；schema 7 独立 restore fixture 7/7、3.534 s、无 SKIP，包含 pending 1、installed/unconfirmed 1、confirmed 0，全键/全行/schema/sequence 对比及恢复后 immutable/delete/deferred-proof 拒绝、FK 23503 检查通过。修复 5 处旧 PG 夹具的随机分区碰撞后，最终 Release CTest 18/18、93.19 s（PG 32.97 s、fail-stop 0.05 s），Catch2 898 个用例中 897 通过/1 因 OS 符号链接权限跳过，3499336 条断言全部通过，三项专用 PG DSN 显式启用。首轮失败诊断及恢复证据见 09；不覆盖断电或 HA 保证。
 
-schema8 永久安装栅栏已通过定向与全量验收：独立 prevention 端口以 exact candidate ref 与原证据为幂等请求，当前权威事务确认尚未安装后禁止该候选；candidate 与 stream 的行版本屏障及依赖写检查防止旧 RR 快照绕过。scan 排除 prevented，lookup/confirm 返回 `cell.candidate_never_install` 而非 absence；原 journal 与 pending 仍保留。runner 不自动禁止、重派发或释放证据；`0747b2a` 基线中的 prevented 恢复项仍可能占用有界 active 槽。当前进度增量已通过定向与完整回归：仅尚无本地 owner 的新 journal 项先 lookup，明确 never_install 则保留 durable journal 并继续游标，不建槽；其他错误和异常先接管，已有 active/exact pending 不释放。该变化不构成所有权退出。迁移先停写并排空旧写事务、快照与 prepared；不以 DDL 锁替代该前置条件。当前仍无 successor、文件 ack/退役或正式 server 装配，不改变前述已提交切片的验收范围。
+schema8 永久安装栅栏已通过定向与全量验收：独立 prevention 端口以 exact candidate ref 与原证据为幂等请求，当前权威事务确认尚未安装后禁止该候选；candidate 与 stream 的行版本屏障及依赖写检查防止旧 RR 快照绕过。scan 排除 prevented，lookup/confirm 返回 `cell.candidate_never_install` 而非 absence；原 journal 与 pending 仍保留。runner 不自动禁止、重派发或释放证据；`0747b2a` 基线中的 prevented 恢复项仍可能占用有界 active 槽。当前进度增量已通过定向与完整回归：仅尚无本地 owner 的新 journal 项先 lookup，明确 never_install 则保留 durable journal 并继续游标，不建槽；其他错误和异常先接管，已有 active/exact pending 不释放。该变化不构成所有权退出。迁移先停写并排空旧写事务、快照与 prepared；不以 DDL 锁替代该前置条件。当前仍无 successor 安装、文件 ack/退役或正式 server 装配；证据提案进度见下一段，不改变前述已提交切片的验收范围。
+
+schema9 新增独立 `TaskInstallSuccessorProposalStore` 与不可变后继提案表，每个完整 result key 至多一条提案，以完整 scope、原 journal digest 与精确前驱引用绑定永久 prevented root。首次 retain 验证当前 ACTIVE epoch、完整四版本 head、完整认证身份/摘要及当前权限；精确 replay 在当前权威校验后保留原 batch、guard、创建 epoch 与时间。lookup 仅在上述关系完整有效时返回 absence，错误不转换为 absence。每次操作独占一个连接 lease，UNKNOWN 保留确定性提案引用供原请求核对。提案只保存证据；没有 head 激活、安装资格、runner 自动提案或旧路径豁免，root 的永久禁止与 schema8 proof 继续成立。编译和运行验收证据见 09；唯一安装资格及精确 successor binding 仍待下一协议增量。
 
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 

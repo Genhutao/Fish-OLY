@@ -107,7 +107,7 @@ DECLARE t oly_cell.id16; s oly_cell.id16 := decode(repeat('22',16),'hex');
  ticket oly_cell.id16 := decode(repeat('55',16),'hex');
  task oly_cell.id16 := decode(repeat('66',16),'hex');
  candidate oly_cell.id16 := decode(repeat('aa',16),'hex');
- candidate_bytes bytea;
+ candidate_bytes bytea; proposal_bytes bytea;
  part integer; now_ms bigint; i integer;
 BEGIN
 FOR i IN 1..3 LOOP
@@ -193,6 +193,17 @@ FOR i IN 1..3 LOOP
   UPDATE oly_cell.task_install_candidates
    SET prevented_at_ms=oly_cell.wall_ms(),prevention_epoch=1
   WHERE tenant_id=t AND task_id=task AND generation=2 AND attempt=1;
+  -- Migration 0009 retains one immutable successor proposal for this prevented
+  -- root/result key. Opaque SQL bytes are evidence, not an OLYB/installable batch.
+  proposal_bytes := decode('00fe8103','hex');
+  INSERT INTO oly_cell.task_candidate_successor_proposals
+  (tenant_id,task_id,stream_id,partition_id,generation,attempt,original_payload_digest,
+   predecessor_id,predecessor_batch_digest,candidate_id,batch_digest,batch_bytes,
+   created_epoch,created_at_ms)
+  VALUES(t,task,s,part,2,1,sha256(decode('000aff80','hex')),
+         candidate,sha256(candidate_bytes),decode(repeat('bb',16),'hex'),
+         sha256(proposal_bytes),proposal_bytes,1,0);
+  -- The guard supplies created_at_ms; no candidate installation or head change.
  END IF;
 END LOOP;
 END $$;
@@ -239,11 +250,15 @@ class RealDrillTests(unittest.TestCase):
         self.assertEqual(candidates['key'], ['tenant_id', 'task_id', 'generation', 'attempt'])
         self.assertIn([7, '0007_task_install_candidates'], report['verified']['migrations'])
         self.assertIn([8, '0008_task_candidate_prevention'], report['verified']['migrations'])
+        self.assertIn([9, '0009_task_candidate_successor_proposals'], report['verified']['migrations'])
+        proposals = report['verified']['tables']['oly_cell.task_candidate_successor_proposals']
+        self.assertEqual(proposals['rows'], 1)
+        self.assertEqual(proposals['key'], ['tenant_id', 'task_id', 'generation', 'attempt'])
         journal_states = """SELECT json_build_array(
             count(*) FILTER (WHERE installed_at_ms IS NULL),
             count(*) FILTER (WHERE installed_at_ms IS NOT NULL))
             FROM oly_cell.task_result_journal;"""
-        # b.verify compares all columns of every discovered table, including schema8,
+        # b.verify compares all columns of every discovered table, including schema8/9,
         # by complete primary key. Check source and restore state/proof counts too.
         candidate_states = """SELECT json_build_array(
             count(*) FILTER (WHERE c.installed_at_ms IS NULL AND c.confirmed_at_ms IS NULL
@@ -294,6 +309,47 @@ class RealDrillTests(unittest.TestCase):
             prevented_at_ms,prevention_epoch)
             ORDER BY tenant_id,task_id,generation,attempt)
             FROM oly_cell.task_install_candidates;"""
+        proposal_rows = """SELECT json_agg(json_build_array(
+            encode(tenant_id,'hex'),encode(task_id,'hex'),encode(stream_id,'hex'),partition_id,
+            generation,attempt,encode(original_payload_digest,'hex'),encode(predecessor_id,'hex'),
+            encode(predecessor_batch_digest,'hex'),encode(candidate_id,'hex'),
+            encode(batch_digest,'hex'),encode(batch_bytes,'hex'),created_epoch,created_at_ms)
+            ORDER BY tenant_id,task_id,generation,attempt)
+            FROM oly_cell.task_candidate_successor_proposals;"""
+        proposal_bindings = """SELECT json_build_array(
+            count(*) FILTER (WHERE p.predecessor_id=c.candidate_id
+                             AND p.predecessor_batch_digest=c.batch_digest
+                             AND p.original_payload_digest=c.original_payload_digest
+                             AND p.original_payload_digest=j.payload_digest
+                             AND j.payload_digest=sha256(j.payload)
+                             AND p.batch_digest=sha256(p.batch_bytes)
+                             AND p.candidate_id<>c.candidate_id AND p.batch_digest<>c.batch_digest
+                             AND p.batch_bytes<>c.batch_bytes),
+            count(*) FILTER (WHERE p.created_epoch=1 AND p.created_epoch=c.prevention_epoch
+                             AND p.created_at_ms>0 AND p.created_at_ms>=c.prevented_at_ms
+                             AND c.prevented_at_ms>=c.created_at_ms),
+            count(*) FILTER (WHERE c.prevented_at_ms IS NOT NULL
+                             AND c.installed_at_ms IS NULL AND c.confirmed_at_ms IS NULL
+                             AND j.installed_at_ms IS NULL AND t.state='dispatching'
+                             AND origin.state='accepted' AND origin.terminal_at_ms IS NULL
+                             AND origin.required_permissions=1
+                             AND h.head_seq=1 AND h.state_revision=1 AND h.acl_revision=1
+                             AND h.current_state=decode('00ff80','hex')))
+            FROM oly_cell.task_candidate_successor_proposals p
+            JOIN oly_cell.task_install_candidates c
+              ON (c.tenant_id,c.task_id,c.stream_id,c.partition_id,c.generation,c.attempt)=
+                 (p.tenant_id,p.task_id,p.stream_id,p.partition_id,p.generation,p.attempt)
+            JOIN oly_cell.task_result_journal j
+              ON (j.tenant_id,j.task_id,j.stream_id,j.partition_id,j.generation,j.attempt)=
+                 (p.tenant_id,p.task_id,p.stream_id,p.partition_id,p.generation,p.attempt)
+            JOIN oly_cell.tasks t
+              ON (t.tenant_id,t.task_id,t.stream_id,t.partition_id)=
+                 (p.tenant_id,p.task_id,p.stream_id,p.partition_id)
+            JOIN oly_cell.receipts origin
+              ON (origin.tenant_id,origin.principal_id,origin.stream_id,origin.action,origin.command_id)=
+                 (t.tenant_id,t.origin_principal_id,t.stream_id,t.origin_action,t.origin_command_id)
+            JOIN oly_cell.stream_heads h
+              ON (h.tenant_id,h.stream_id,h.partition_id)=(p.tenant_id,p.stream_id,p.partition_id);"""
         source_candidates = json.loads(tools.sql(fixture_env, candidate_rows))
         expected_candidates = [
             ['11' * 15 + f'{i:02x}', '66' * 16, 2, 1, '22' * 16, 'aa' * 16,
@@ -305,15 +361,33 @@ class RealDrillTests(unittest.TestCase):
         self.assertGreater(source_candidates[2][9], 0)
         expected_candidates[2][9:] = [source_candidates[2][9], 1]
         self.assertEqual(source_candidates, expected_candidates)
+        source_proposals = json.loads(tools.sql(fixture_env, proposal_rows))
+        self.assertEqual(len(source_proposals), 1)
+        proposal_created_at = source_proposals[0][13]
+        self.assertIsInstance(proposal_created_at, int)
+        self.assertGreater(proposal_created_at, 0)  # INSERT supplied 0; guard must replace it.
+        proposal_partition = int(tools.sql(fixture_env, """SELECT oly_cell.partition_v1(
+            decode(repeat('11',15)||'03','hex'),decode(repeat('22',16),'hex'));"""))
+        expected_proposals = [[
+            '11' * 15 + '03', '66' * 16, '22' * 16, proposal_partition, 2, 1,
+            hashlib.sha256(bytes.fromhex('000aff80')).hexdigest(), 'aa' * 16,
+            hashlib.sha256(bytes.fromhex('00ff8003')).hexdigest(), 'bb' * 16,
+            hashlib.sha256(bytes.fromhex('00fe8103')).hexdigest(), '00fe8103', 1,
+            proposal_created_at]]
+        self.assertEqual(source_proposals, expected_proposals)
         for env in (fixture_env, target_env):
             self.assertEqual(json.loads(tools.sql(env, journal_states)), [2, 1])
             self.assertEqual(json.loads(tools.sql(env, candidate_states)), [1, 1, 1, 0, 3, 3, 1])
             self.assertEqual(json.loads(tools.sql(env, candidate_rows)), expected_candidates)
+            self.assertEqual(json.loads(tools.sql(env, proposal_rows)), expected_proposals)
+            self.assertEqual(json.loads(tools.sql(env, proposal_bindings)), [1, 1, 1])
         print(json.dumps({'journal_scenarios': {'retained': 2, 'installed': 1},
                           'journal_rows_restored': 3,
                           'candidate_scenarios': {'pending': 1, 'installed_unconfirmed': 1,
                                                   'prevented': 1, 'confirmed': 0},
                           'candidate_rows_restored': 3,
+                          'successor_proposal_rows_restored': 1,
+                          'successor_proposal_root_binding': 'exact prevented root; no installation or head switch',
                           'candidate_bytes_scope': 'opaque SQL fixture; no adapter codec validity claim'}), flush=True)
         # Real constraint and business-trigger rejection, each separate transaction.
         for sql in [
@@ -351,6 +425,91 @@ class RealDrillTests(unittest.TestCase):
             with self.subTest(prevented_mutation=name), self.assertRaises(b.DrillError):
                 tools.sql(target_env, f'UPDATE oly_cell.task_install_candidates SET {assignments} '
                                       f'WHERE {prevented_key};')
+        # Capture the guard diagnostic, not just a generic failed INSERT/duplicate PK.
+        # Each probe and its temporary function are rolled back; a no-op is a failure.
+        def assert_guard(sql, message):
+            probe = tools.sql(target_env, f"""
+                BEGIN;
+                CREATE FUNCTION pg_temp.n4_proposal_guard() RETURNS json
+                LANGUAGE plpgsql AS $$
+                DECLARE affected bigint;
+                BEGIN
+                    EXECUTE {b.literal(sql)};
+                    GET DIAGNOSTICS affected = ROW_COUNT;
+                    SET CONSTRAINTS ALL IMMEDIATE;
+                    RETURN json_build_array('no_error',affected);
+                EXCEPTION WHEN OTHERS THEN
+                    RETURN json_build_array(SQLSTATE,SQLERRM);
+                END $$;
+                SELECT pg_temp.n4_proposal_guard();
+                ROLLBACK;
+            """)
+            self.assertEqual(json.loads(probe), ['P0001', message])
+
+        for assignments in [
+                "batch_bytes=decode('01','hex'),batch_digest=sha256(decode('01','hex'))",
+                "predecessor_id=decode(repeat('cc',16),'hex')",
+                'created_epoch=created_epoch+1', 'created_at_ms=created_at_ms+1']:
+            with self.subTest(proposal_update=assignments):
+                assert_guard(f'UPDATE oly_cell.task_candidate_successor_proposals '
+                             f'SET {assignments};', 'cell.successor_proposal_immutable')
+        assert_guard('DELETE FROM oly_cell.task_candidate_successor_proposals;',
+                     'cell.successor_proposal_immutable')
+        # Tenant 1 has no proposal. Wrong predecessor and nonprevented-root probes
+        # therefore cannot be satisfied by a duplicate-key rejection. Its root is
+        # otherwise real, with the same task/result key shape as tenant 3.
+        self.assertEqual(tools.sql(target_env, """SELECT count(*)
+            FROM oly_cell.task_candidate_successor_proposals
+            WHERE tenant_id=decode(repeat('11',15)||'01','hex');""").strip(), '0')
+        proposal_insert = """INSERT INTO oly_cell.task_candidate_successor_proposals
+            (tenant_id,task_id,stream_id,partition_id,generation,attempt,original_payload_digest,
+             predecessor_id,predecessor_batch_digest,candidate_id,batch_digest,batch_bytes,
+             created_epoch,created_at_ms)
+            SELECT c.tenant_id,c.task_id,{stream},c.partition_id,c.generation,c.attempt,
+                   {original_digest},{predecessor},{predecessor_digest},
+                   decode(repeat('bb',16),'hex'),sha256(decode('00fe8101','hex')),
+                   decode('00fe8101','hex'),1,0
+            FROM oly_cell.task_install_candidates c
+            WHERE c.tenant_id=decode(repeat('11',15)||'01','hex');"""
+        root_fields = dict(stream='c.stream_id', original_digest='c.original_payload_digest',
+                           predecessor='c.candidate_id', predecessor_digest='c.batch_digest')
+        for name, overrides, message in [
+                ('nonprevented_root', {}, 'cell.successor_predecessor_not_prevented'),
+                ('wrong_predecessor', {'predecessor': "decode(repeat('cc',16),'hex')"},
+                 'cell.candidate_conflict'),
+                ('cross_tenant_predecessor_digest',
+                 {'predecessor_digest': "sha256(decode('00ff8003','hex'))"},
+                 'cell.candidate_conflict'),
+                ('wrong_original_digest',
+                 {'original_digest': "sha256(decode('01','hex'))"},
+                 'cell.result_installation_unproven'),
+                ('cross_stream', {'stream': "decode(repeat('23',16),'hex')"},
+                 'cell.task_scope_mismatch')]:
+            with self.subTest(proposal_insert=name):
+                assert_guard(proposal_insert.format(**dict(root_fields, **overrides)), message)
+        # A retained proposal grants no installation/terminal authority. Check the
+        # original root and its dependencies still reject installation after restore.
+        for sql in [
+                f"""UPDATE oly_cell.task_install_candidates SET
+                    installed_at_ms=oly_cell.wall_ms(),
+                    installed_principal_id=decode(repeat('33',16),'hex'),installed_action='append',
+                    installed_command_id=decode(repeat('44',16),'hex'),
+                    installed_request_digest=decode(repeat('88',32),'hex')
+                    WHERE {prevented_key};""",
+                f"""UPDATE oly_cell.task_result_journal SET installed_at_ms=oly_cell.wall_ms(),
+                    installed_principal_id=decode(repeat('33',16),'hex'),installed_action='append',
+                    installed_command_id=decode(repeat('45',16),'hex'),
+                    installed_request_digest=decode(repeat('88',32),'hex')
+                    WHERE {prevented_key};""",
+                """UPDATE oly_cell.receipts SET state='committed',terminal_at_ms=oly_cell.wall_ms()
+                    WHERE tenant_id=decode(repeat('11',15)||'03','hex')
+                      AND principal_id=decode(repeat('33',16),'hex')
+                      AND stream_id=decode(repeat('22',16),'hex') AND action='append'
+                      AND command_id=decode(repeat('45',16),'hex');"""]:
+            with self.subTest(proposal_grants_no_authority=sql):
+                assert_guard(sql, 'cell.candidate_never_install')
+        self.assertEqual(json.loads(tools.sql(target_env, proposal_rows)), expected_proposals)
+        self.assertEqual(json.loads(tools.sql(target_env, proposal_bindings)), [1, 1, 1])
         self.assertEqual(json.loads(tools.sql(target_env, candidate_rows)), expected_candidates)
         self.assertEqual(json.loads(tools.sql(target_env, candidate_states)), [1, 1, 1, 0, 3, 3, 1])
         self.assertEqual(json.loads(tools.sql(target_env, journal_states)), [2, 1])

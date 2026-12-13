@@ -1604,6 +1604,14 @@ Result<bool> has_candidate_prevention(PgConn& conn) {
     return bool_at(row->get(), 0, 0);
 }
 
+Result<bool> has_successor_proposals(PgConn& conn) {
+    auto row = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version = 9 "
+        "AND candidate = '0009_task_candidate_successor_proposals')");
+    if (!row) return unexpected(row.error());
+    return bool_at(row->get(), 0, 0);
+}
+
 // Called after journal/candidate locking; never touches schema-8 columns on schema 7.
 Result<bool> candidate_prevented(PgConn& conn, const TaskClaimRef& claim) {
     auto capable = has_candidate_prevention(conn);
@@ -1731,6 +1739,208 @@ Result<void> fence_result_journal(PgConn& conn, PartitionId partition, OwnerEpoc
         return unexpected(err("cell.stale_owner"));
     }
     return {};
+}
+
+// Successor operations use one lease and the same partition -> stream -> task -> journal
+// -> root order. They authenticate saved evidence, never replay the root's old guard.
+Result<void> validate_successor_request(const TaskInstallCandidateRequest& request) {
+    auto shape = validate_claim_ref_shape(request.record.claim);
+    if (!shape) return shape;
+    const auto& record = request.record;
+    if (record.codec_version == 0 || record.payload.empty() ||
+        record.payload.size() > max_task_result_payload_bytes || request.candidate.id.is_nil() ||
+        request.candidate.batch_digest.is_nil()) return unexpected(err("cell.invalid_result_record"));
+    if (sha256(record.payload) != record.payload_digest) return unexpected(err("cell.result_digest_mismatch"));
+    return {};
+}
+
+struct SuccessorRoot {
+    CommitBatch batch;
+    std::vector<std::byte> bytes;
+};
+
+Result<SuccessorRoot> lock_successor_root(PgConn& conn, const TaskInstallCandidateRequest& request) {
+    const auto& record = request.record;
+    const auto& claim = record.claim;
+    const auto partition = partition_for(claim.stream);
+    auto fenced = fence_result_journal(conn, partition, claim.epoch);
+    if (!fenced) return unexpected(fenced.error());
+    auto authorized = check_dispatch_authorization(conn, claim.stream, claim.task);
+    if (!authorized) return unexpected(authorized.error());
+    auto task = read_dispatch_task_row(conn, claim.stream, claim.task);
+    if (!task) return unexpected(task.error());
+    if (task->stream != claim.stream.stream || task->partition != partition.value) {
+        return unexpected(err("cell.task_scope_mismatch"));
+    }
+    if (task->generation != claim.generation.value) return unexpected(err("cell.stale_generation"));
+    if (task->attempt != claim.attempt.value) return unexpected(err("cell.stale_attempt"));
+    if (task->state != "claimed" && task->state != "dispatching" && task->state != "unknown" &&
+        task->state != "result") return unexpected(err("cell.task_not_installable"));
+    Params scope;
+    scope.add_id(claim.stream.tenant);
+    scope.add_id(claim.task);
+    scope.add_i64(claim.generation.value);
+    scope.add_i64(claim.attempt.value);
+    auto journal = exec_params(conn,
+        "SELECT stream_id,partition_id,codec_version,payload,payload_digest,installed_at_ms IS NOT NULL "
+        "FROM oly_cell.task_result_journal WHERE tenant_id=$1 AND task_id=$2 "
+        "AND generation=$3 AND attempt=$4 FOR UPDATE", scope);
+    if (!journal) return unexpected(journal.error());
+    if (PQntuples(*journal) != 1) return unexpected(err("cell.result_journal_missing"));
+    auto stream = id_at<StreamId>(journal->get(), 0, 0);
+    auto part = i64_at(journal->get(), 0, 1);
+    auto codec = i64_at(journal->get(), 0, 2);
+    auto payload = bytea_at(journal->get(), 0, 3);
+    auto digest = content_at(journal->get(), 0, 4);
+    auto journal_installed = bool_at(journal->get(), 0, 5);
+    if (!stream) return unexpected(stream.error());
+    if (!part) return unexpected(part.error());
+    if (!codec) return unexpected(codec.error());
+    if (!payload) return unexpected(payload.error());
+    if (!digest) return unexpected(digest.error());
+    if (!journal_installed) return unexpected(journal_installed.error());
+    if (*stream != claim.stream.stream || *part != partition.value) return unexpected(err("cell.task_scope_mismatch"));
+    if (*codec != record.codec_version || *payload != record.payload || *digest != record.payload_digest ||
+        sha256(*payload) != *digest) return unexpected(err("cell.result_conflict"));
+    if (*journal_installed) return unexpected(err("cell.result_installation_unproven"));
+    auto row = exec_params(conn,
+        "SELECT stream_id,partition_id,original_payload_digest,candidate_id,batch_digest,batch_bytes,"
+        "installed_at_ms IS NOT NULL,confirmed_at_ms IS NOT NULL,prevented_at_ms IS NOT NULL,"
+        "created_epoch,prevention_epoch FROM oly_cell.task_install_candidates "
+        "WHERE tenant_id=$1 AND task_id=$2 AND generation=$3 AND attempt=$4 FOR UPDATE", scope);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) return unexpected(err("cell.candidate_conflict"));
+    auto root_stream = id_at<StreamId>(row->get(), 0, 0);
+    auto root_partition = i64_at(row->get(), 0, 1);
+    auto original_digest = content_at(row->get(), 0, 2);
+    auto id = id_at<CommandId>(row->get(), 0, 3);
+    auto batch_digest = content_at(row->get(), 0, 4);
+    auto bytes = bytea_at(row->get(), 0, 5);
+    auto installed = bool_at(row->get(), 0, 6);
+    auto confirmed = bool_at(row->get(), 0, 7);
+    auto prevented = bool_at(row->get(), 0, 8);
+    auto created = i64_at(row->get(), 0, 9);
+    auto prevention_epoch = optional_i64_at(row->get(), 0, 10);
+    if (!root_stream) return unexpected(root_stream.error());
+    if (!root_partition) return unexpected(root_partition.error());
+    if (!original_digest) return unexpected(original_digest.error());
+    if (!id) return unexpected(id.error());
+    if (!batch_digest) return unexpected(batch_digest.error());
+    if (!bytes) return unexpected(bytes.error());
+    if (!installed) return unexpected(installed.error());
+    if (!confirmed) return unexpected(confirmed.error());
+    if (!prevented) return unexpected(prevented.error());
+    if (!created) return unexpected(created.error());
+    if (!prevention_epoch) return unexpected(prevention_epoch.error());
+    if (*root_stream != claim.stream.stream || *root_partition != partition.value ||
+        *original_digest != record.payload_digest || *id != request.candidate.id ||
+        *batch_digest != request.candidate.batch_digest) return unexpected(err("cell.candidate_conflict"));
+    if (*installed || *confirmed) return unexpected(err("cell.candidate_already_installed"));
+    if (!*prevented || !*prevention_epoch || **prevention_epoch <= 0) {
+        return unexpected(err("cell.successor_predecessor_not_prevented"));
+    }
+    if (*created <= 0 || bytes->empty() || bytes->size() > max_commit_batch_payload_bytes ||
+        sha256(*bytes) != *batch_digest) return unexpected(err("cell.storage_corrupt", "invalid successor root"));
+    auto batch = decode_commit_batch(*bytes);
+    if (!batch) return unexpected(batch.error());
+    auto canonical = encode_commit_batch(*batch);
+    if (!canonical) return unexpected(canonical.error());
+    auto expected = install_candidate_ref(TaskResultKey{claim.stream, claim.task, claim.generation, claim.attempt}, *batch);
+    if (!expected || *expected != request.candidate || *canonical != *bytes) return unexpected(err("cell.candidate_conflict"));
+    if (batch->identity.key.resource != claim.stream || batch->guard.partition != partition ||
+        batch->guard.epoch.value <= 0) return unexpected(err("cell.task_scope_mismatch"));
+    auto identity_shape = validate_identity_shape(batch->identity);
+    if (!identity_shape) return unexpected(identity_shape.error());
+    const auto& key = batch->identity.key;
+    Params origin;
+    origin.add_id(claim.stream.tenant);
+    origin.add_id(claim.task);
+    origin.add_id(key.principal);
+    origin.add(key.action);
+    origin.add_id(key.command);
+    auto match = exec_params(conn, "SELECT 1 FROM oly_cell.tasks WHERE tenant_id=$1 AND task_id=$2 "
+        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5", origin);
+    if (!match) return unexpected(match.error());
+    if (PQntuples(*match) != 1) return unexpected(err("cell.identity_conflict"));
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const auto sql = receipt_select_sql(false);
+    auto receipt = exec_params(conn, sql.c_str(), receipt_params);
+    if (!receipt) return unexpected(receipt.error());
+    if (PQntuples(*receipt) != 1) return unexpected(err("cell.receipt_missing"));
+    auto parsed = receipt_from_row(receipt->get(), 0);
+    if (!parsed) return unexpected(parsed.error());
+    auto retry = validate_retry(parsed->receipt, batch->identity, batch->digest);
+    if (!retry) return unexpected(retry.error());
+    if (parsed->partition_id != static_cast<std::int32_t>(partition.value)) return unexpected(err("cell.task_scope_mismatch"));
+    if (is_terminal(parsed->receipt.state) || parsed->receipt.terminal_at || parsed->receipt.reconciliation_pending) {
+        return unexpected(err("cell.result_installation_unproven"));
+    }
+    return SuccessorRoot{std::move(*batch), std::move(*bytes)};
+}
+
+Result<std::optional<TaskInstallCandidate>> read_successor_proposal(
+    PgConn& conn, const TaskInstallCandidateRequest& request, const SuccessorRoot& root) {
+    const auto& record = request.record;
+    const auto& claim = record.claim;
+    Params scope;
+    scope.add_id(claim.stream.tenant);
+    scope.add_id(claim.task);
+    scope.add_i64(claim.generation.value);
+    scope.add_i64(claim.attempt.value);
+    auto row = exec_params(conn,
+        "SELECT stream_id,partition_id,original_payload_digest,predecessor_id,predecessor_batch_digest,"
+        "candidate_id,batch_digest,batch_bytes,created_epoch FROM oly_cell.task_candidate_successor_proposals "
+        "WHERE tenant_id=$1 AND task_id=$2 AND generation=$3 AND attempt=$4 FOR UPDATE", scope);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return std::optional<TaskInstallCandidate>{};
+    if (PQntuples(*row) != 1) return unexpected(err("cell.storage_corrupt", "duplicate successor proposal"));
+    auto stream = id_at<StreamId>(row->get(), 0, 0);
+    auto partition = i64_at(row->get(), 0, 1);
+    auto original = content_at(row->get(), 0, 2);
+    auto predecessor = id_at<CommandId>(row->get(), 0, 3);
+    auto predecessor_digest = content_at(row->get(), 0, 4);
+    auto id = id_at<CommandId>(row->get(), 0, 5);
+    auto digest = content_at(row->get(), 0, 6);
+    auto bytes = bytea_at(row->get(), 0, 7);
+    auto created = i64_at(row->get(), 0, 8);
+    if (!stream) return unexpected(stream.error());
+    if (!partition) return unexpected(partition.error());
+    if (!original) return unexpected(original.error());
+    if (!predecessor) return unexpected(predecessor.error());
+    if (!predecessor_digest) return unexpected(predecessor_digest.error());
+    if (!id) return unexpected(id.error());
+    if (!digest) return unexpected(digest.error());
+    if (!bytes) return unexpected(bytes.error());
+    if (!created) return unexpected(created.error());
+    if (*stream != claim.stream.stream || *partition != partition_for(claim.stream).value ||
+        *original != record.payload_digest || *predecessor != request.candidate.id ||
+        *predecessor_digest != request.candidate.batch_digest || *id == *predecessor ||
+        *digest == *predecessor_digest || *bytes == root.bytes || *created <= 0 ||
+        bytes->empty() || bytes->size() > max_commit_batch_payload_bytes || sha256(*bytes) != *digest) {
+        return unexpected(err("cell.storage_corrupt", "invalid successor proposal"));
+    }
+    auto batch = decode_commit_batch(*bytes);
+    if (!batch) return unexpected(batch.error());
+    auto canonical = encode_commit_batch(*batch);
+    if (!canonical) return unexpected(canonical.error());
+    auto required = check_required_permissions(batch->guard.required_permissions);
+    if (!required) return unexpected(required.error());
+    auto expected = install_candidate_ref(TaskResultKey{claim.stream, claim.task, claim.generation, claim.attempt}, *batch);
+    if (!expected || expected->id != *id || expected->batch_digest != *digest || *canonical != *bytes) {
+        return unexpected(err("cell.storage_corrupt", "successor reference mismatch"));
+    }
+    if (!same_identity(batch->identity, root.batch.identity) || batch->digest.version != root.batch.digest.version ||
+        batch->digest.hash != root.batch.digest.hash) return unexpected(err("cell.identity_conflict"));
+    if (batch->guard.partition != partition_for(claim.stream) || batch->guard.epoch.value != *created) {
+        return unexpected(err("cell.storage_corrupt", "successor guard scope mismatch"));
+    }
+    return std::optional<TaskInstallCandidate>{TaskInstallCandidate{
+        record, InstallCandidateRef{*id, *digest}, std::move(*batch), OwnerEpoch{*created}, false}};
 }
 
 // Called only after task termination inside the BUSINESS transaction. A terminal
@@ -3680,6 +3890,168 @@ TaskBoundaryOutcome PostgresCellStore::retain_result(const TaskResultRecord& rec
         return boundary_unknown(std::move(committed.error));
     }
     return boundary_confirmed(std::move(*evidence), replayed);
+}
+
+TaskInstallCandidateOutcome PostgresCellStore::retain_successor_proposal(
+    const TaskResultRecord& record, const InstallCandidateRef& predecessor, const CommitBatch& batch) {
+    TaskInstallCandidateOutcome outcome;
+    const auto reject_before_transaction = [&](Error error) {
+        outcome.boundary = boundary_not_committed(std::move(error));
+        return outcome;
+    };
+    auto encoded = encode_commit_batch(batch);
+    if (!encoded) return reject_before_transaction(encoded.error());
+    auto ref = install_candidate_ref(TaskResultKey{record.claim.stream, record.claim.task,
+        record.claim.generation, record.claim.attempt}, batch);
+    if (!ref) return reject_before_transaction(ref.error());
+    outcome.candidate = *ref; // Deterministic even for an unknown COMMIT reply.
+    const TaskInstallCandidateRequest request{record, predecessor};
+    auto shape = validate_successor_request(request);
+    if (!shape) return reject_before_transaction(shape.error());
+    auto identity_shape = validate_identity_shape(batch.identity);
+    if (!identity_shape) return reject_before_transaction(identity_shape.error());
+    auto required = check_required_permissions(batch.guard.required_permissions);
+    if (!required) return reject_before_transaction(required.error());
+    const auto partition = partition_for(record.claim.stream);
+    if (batch.identity.key.resource != record.claim.stream || batch.guard.partition != partition ||
+        batch.guard.epoch.value <= 0) return reject_before_transaction(err("cell.task_scope_mismatch"));
+    if (ref->id == predecessor.id || ref->batch_digest == predecessor.batch_digest) {
+        return reject_before_transaction(err("cell.successor_proposal_conflict"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return reject_before_transaction(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return reject_before_transaction(connected.error());
+    PgConn& conn = lease->connection();
+    const auto reject = [&](Error error) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        outcome.boundary = boundary_not_committed(std::move(error));
+        return outcome;
+    };
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) return reject(begin.error());
+    auto capable = has_successor_proposals(conn);
+    if (!capable) return reject(capable.error());
+    if (!*capable) return reject(err("cell.schema_upgrade_required", "successor proposals require migration 0009"));
+    auto root = lock_successor_root(conn, request);
+    if (!root) return reject(root.error());
+    if (!same_identity(batch.identity, root->batch.identity) || batch.digest.version != root->batch.digest.version ||
+        batch.digest.hash != root->batch.digest.hash) return reject(err("cell.identity_conflict"));
+    if (*encoded == root->bytes) return reject(err("cell.successor_proposal_conflict"));
+    auto existing = read_successor_proposal(conn, request, *root);
+    if (!existing) return reject(existing.error());
+    const bool replayed = existing->has_value();
+    if (replayed) {
+        auto saved = encode_commit_batch((**existing).batch);
+        if (!saved) return reject(saved.error());
+        if ((**existing).candidate != *ref || *saved != *encoded) {
+            return reject(err("cell.successor_proposal_conflict"));
+        }
+        // Current owner/ACL above authorize evidence reconciliation. The original guard
+        // and first epoch survive head/epoch advancement; retention grants no install right.
+    } else {
+        // Only the first retention validates a fresh write guard. No head/state write,
+        // activation, business install, dispatch or reservation settlement follows it.
+        if (batch.guard.epoch != record.claim.epoch) return reject(err("cell.stale_owner"));
+        auto admitted = check_admission_permissions(conn, batch.identity.key, batch.guard.required_permissions);
+        if (!admitted) return reject(admitted.error());
+        Params head_params;
+        head_params.add_id(record.claim.stream.tenant);
+        head_params.add_id(record.claim.stream.stream);
+        auto head = exec_params(conn, kStreamLockSql, head_params); // Already owned stream lock.
+        if (!head) return reject(head.error());
+        if (PQntuples(*head) != 1) return reject(err("cell.stream_missing"));
+        auto head_seq = i64_at(head->get(), 0, 0);
+        auto state = i64_at(head->get(), 0, 1);
+        auto policy = i64_at(head->get(), 0, 2);
+        auto acl_revision = i64_at(head->get(), 0, 3);
+        if (!head_seq) return reject(head_seq.error());
+        if (!state) return reject(state.error());
+        if (!policy) return reject(policy.error());
+        if (!acl_revision) return reject(acl_revision.error());
+        if (*head_seq != batch.guard.expected.head.value || *state != batch.guard.expected.state.value ||
+            *policy != batch.guard.expected.policy.value || *acl_revision != batch.guard.expected.acl.value) {
+            return reject(err("cell.version_conflict"));
+        }
+        if (text_at(head->get(), 0, 4) != "active") return reject(err("cell.lifecycle_denied"));
+        Params acl_params;
+        acl_params.add_id(record.claim.stream.tenant);
+        acl_params.add_id(record.claim.stream.stream);
+        acl_params.add_id(batch.identity.key.principal);
+        auto acl = exec_params(conn, kAclReadSql, acl_params);
+        if (!acl) return reject(acl.error());
+        if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
+        auto actual = i64_at(acl->get(), 0, 0);
+        if (!actual) return reject(actual.error());
+        if (*actual < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
+        auto allowed = check_permissions(static_cast<std::uint64_t>(*actual), batch.guard.required_permissions);
+        if (!allowed) return reject(allowed.error());
+        Params insert;
+        insert.add_id(record.claim.stream.tenant);
+        insert.add_id(record.claim.task);
+        insert.add_id(record.claim.stream.stream);
+        insert.add_i32(static_cast<std::int32_t>(partition.value));
+        insert.add_i64(record.claim.generation.value);
+        insert.add_i64(record.claim.attempt.value);
+        insert.add_content(record.payload_digest);
+        insert.add_id(predecessor.id);
+        insert.add_content(predecessor.batch_digest);
+        insert.add_id(ref->id);
+        insert.add_content(ref->batch_digest);
+        insert.add_bytes(*encoded);
+        insert.add_i64(record.claim.epoch.value);
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.task_candidate_successor_proposals "
+            "(tenant_id,task_id,stream_id,partition_id,generation,attempt,original_payload_digest,"
+            "predecessor_id,predecessor_batch_digest,candidate_id,batch_digest,batch_bytes,created_epoch) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING 1", insert);
+        if (!inserted) return reject(inserted.error());
+        if (PQntuples(*inserted) != 1) return reject(err("cell.successor_proposal_conflict"));
+    }
+    auto evidence = collect_evidence(conn, conn.instance, static_cast<std::uint64_t>(record.claim.epoch.value));
+    if (!evidence) return reject(evidence.error());
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation == PgCommitObservation::not_committed) {
+        outcome.boundary = boundary_not_committed(std::move(committed.error));
+    } else if (committed.observation == PgCommitObservation::unknown) {
+        outcome.boundary = boundary_unknown(std::move(committed.error));
+    } else {
+        outcome.boundary = boundary_confirmed(std::move(*evidence), replayed);
+    }
+    return outcome;
+}
+
+Result<std::optional<TaskInstallCandidate>> PostgresCellStore::lookup_successor_proposal(
+    const TaskInstallCandidateRequest& predecessor) {
+    auto shape = validate_successor_request(predecessor);
+    if (!shape) return unexpected(shape.error());
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    const auto fail = [&](Error error) -> Result<std::optional<TaskInstallCandidate>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) return fail(begin.error());
+    auto isolation = simple_query(conn, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    if (!isolation) return fail(isolation.error());
+    auto capable = has_successor_proposals(conn);
+    if (!capable) return fail(capable.error());
+    if (!*capable) return fail(err("cell.schema_upgrade_required", "successor proposals require migration 0009"));
+    auto root = lock_successor_root(conn, predecessor);
+    if (!root) return fail(root.error());
+    auto proposal = read_successor_proposal(conn, predecessor, *root);
+    if (!proposal) return fail(proposal.error());
+    // Saved guard and created_epoch are returned intact; this read grants no installation.
+    auto committed = finish_read_transaction(conn);
+    if (!committed) return fail(committed.error());
+    return std::move(*proposal);
 }
 
 TaskInstallCandidateOutcome PostgresCellStore::retain_candidate(const TaskResultRecord& record,
