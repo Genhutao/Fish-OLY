@@ -237,6 +237,8 @@ schema8 永久安装栅栏已通过定向与全量验收：独立 prevention 端
 
 schema9 新增独立 `TaskInstallSuccessorProposalStore` 与不可变后继提案表，每个完整 result key 至多一条提案，以完整 scope、原 journal digest 与精确前驱引用绑定永久 prevented root。首次 retain 验证当前 ACTIVE epoch、完整四版本 head、完整认证身份/摘要及当前权限；精确 replay 在当前权威校验后保留原 batch、guard、创建 epoch 与时间。lookup 仅在上述关系完整有效时返回 absence，错误不转换为 absence。每次操作独占一个连接 lease，UNKNOWN 保留确定性提案引用供原请求核对。提案只保存证据；没有 head 激活、安装资格、runner 自动提案或旧路径豁免，root 的永久禁止与 schema8 proof 继续成立。编译和运行验收证据见 09；唯一安装资格及精确 successor binding 仍待下一协议增量。
 
+schema10 的显式 successor 激活、精确安装及正向确认组件已验收。每个结果键至多一条 activation，引用不可变 proposal 与 prevented root；首次 installed link 在同一业务事务的第一条 DML 前预绑定，最终依赖 proof 核对 journal/task/完整终态 receipt，原 root 永不补装。旧路径保持禁止，runner 不自动采用，fixed pending 不释放。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）、独立六场景和 source schema10 逻辑恢复通过，完整计数与失败修正见 09。SQL 证明精确关联及最终状态，不独立证明 opaque OLYB 的每项业务效果；任意 direct SQL 的完整业务执行证明与 role isolation 不在此片验收内。
+
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 
 ### 6.3 记忆、版本与保留

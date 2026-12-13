@@ -200,6 +200,7 @@ if(TARGET Oly::cell_pg)
     target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp unit/test_cell_pg_deadline.cpp
         unit/test_cell_pg_pool.cpp unit/test_cell_provision.cpp unit/test_cell_task_result_journal.cpp
         unit/test_cell_task_admission_pg.cpp unit/test_task_result_confirmation_pg.cpp
+        unit/test_task_successor_installation_pg.cpp
         unit/test_task_install_candidates_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
     if(WIN32 AND PostgreSQL_ROOT)

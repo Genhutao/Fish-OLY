@@ -120,7 +120,7 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
                                 public TaskResultInstallationReader, public TaskInstallCandidateStore,
                                 public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention,
-                                public TaskInstallSuccessorProposalStore {
+                                public TaskInstallSuccessorProposalStore, public TaskInstallSuccessorStore {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -194,6 +194,13 @@ public:
     Result<std::optional<TaskInstallCandidate>> lookup_successor_proposal(
         const TaskInstallCandidateRequest& predecessor) override;
 
+    TaskBoundaryOutcome activate_successor(const TaskInstallSuccessorRequest& request) override;
+    Result<std::optional<TaskInstallSuccessorActivation>> lookup_successor_activation(
+        const TaskInstallSuccessorRequest& request) override;
+    WriteOutcome install_successor(const TaskInstallSuccessorRequest& request) override;
+    Result<TaskResultInstallation> confirm_successor(
+        const TaskInstallSuccessorRequest& request) override;
+
     TaskInstallCandidateOutcome retain_candidate(const TaskResultRecord& record,
                                                 const CommitBatch& batch) override;
     Result<TaskInstallCandidatePage> scan_candidates(
@@ -242,9 +249,16 @@ private:
         TaskId task;
         Generation generation;
     };
+    struct SuccessorBinding {
+        TaskInstallSuccessorRequest request;
+    };
+    Result<std::optional<TaskInstallSuccessorActivation>> observe_successor(
+        const TaskInstallSuccessorRequest& request, TaskBoundaryOutcome* activation,
+        TaskResultInstallation* confirmation);
     WriteOutcome commit_batch(const CommitBatch& batch,
                               const std::optional<TaskTermination>& termination,
-                              const std::optional<TaskInstallCandidateRequest>& candidate = std::nullopt);
+                              const std::optional<TaskInstallCandidateRequest>& candidate = std::nullopt,
+                              const std::optional<SuccessorBinding>& successor = std::nullopt);
 
     std::unique_ptr<Impl> impl_;
 };

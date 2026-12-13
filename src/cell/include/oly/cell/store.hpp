@@ -320,6 +320,36 @@ public:
         const TaskInstallCandidateRequest& predecessor) = 0;
 };
 
+// Explicit activation and installation of the single saved proposal. UNKNOWN retains
+// this complete immutable binding; only record.claim.epoch is current authority.
+struct TaskInstallSuccessorRequest {
+    TaskResultRecord record;
+    InstallCandidateRef predecessor;
+    InstallCandidateRef successor;
+};
+struct TaskInstallSuccessorActivation {
+    TaskInstallCandidate candidate;
+    OwnerEpoch activation_epoch;
+    UnixMillis activated_at;
+    std::optional<OwnerEpoch> installed_epoch;
+    std::optional<UnixMillis> installed_at;
+    std::optional<UnixMillis> confirmed_at;
+};
+class TaskInstallSuccessorStore {
+public:
+    virtual ~TaskInstallSuccessorStore() = default;
+    // First activation requires the saved full fresh guard; exact replays require
+    // current authority, preserving the saved guard and activation epoch.
+    virtual TaskBoundaryOutcome activate_successor(const TaskInstallSuccessorRequest& request) = 0;
+    // nullopt requires exact outstanding evidence and the exact saved proposal.
+    // Installed rows require positive task/journal/full-origin-receipt proof.
+    virtual Result<std::optional<TaskInstallSuccessorActivation>> lookup_successor_activation(
+        const TaskInstallSuccessorRequest& request) = 0;
+    virtual WriteOutcome install_successor(const TaskInstallSuccessorRequest& request) = 0;
+    virtual Result<TaskResultInstallation> confirm_successor(
+        const TaskInstallSuccessorRequest& request) = 0;
+};
+
 class TaskStore {
 public:
     virtual ~TaskStore() = default;
