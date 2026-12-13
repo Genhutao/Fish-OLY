@@ -48,6 +48,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `c3173a9` | schema9 不可变后继证据提案、精确 retain/lookup 与安装隔离；定向 46/1635052、Release 18/18、schema9 fixture/source 恢复通过，提案无安装资格 |
 | `0747b2a` | schema8 独立 prevention、candidate/stream MVCC 屏障与跨表守卫，永久禁止精确候选；定向 35/1030616、全量 18/18、schema8 fixture/source 逻辑恢复通过，不提供 successor 或所有权退出 |
 | `8ef6df3` | 权威 exact-key lookup、journal-only 候选恢复与 retain 竞争协调；定向 28/455551、全量 18/18，通过保留 Unknown/异常固定批次语义 |
 | `d6509e6` | API library 的 Cell IO 上界 64；线程预算登记 cell_io/strict_read/task_storage |
@@ -145,6 +146,10 @@ schema8 以 candidate 的 `prevented_at_ms/prevention_epoch` 单向更新建立�
 实施与六组真实 PG 用例已冻结，独立静审未发现可复现阻塞项。核心 PG target 编译通过；schema9 独立逻辑恢复 fixture **7/7、6.337 s、无 SKIP**，覆盖 pending/installed-unconfirmed/prevented root 各一条与精确绑定的一条 proposal，完整 PK/全行 hash/schema/sequence、创建时间及恢复后不可变/安装隔离检查通过。候选 bytes 是不透明 SQL fixture，不代表 OLYB 适配器有效性。完整依赖首轮构建在新增测试三处 optional-ref 与 Result-ref 比较时报 C2678；已改为在 Result 成功断言后比较其引用值，完整 Release 重建通过，生产校验未变。测试复审另补 confirmed-root 的 observation 断言及身份/digest 篡改的明确 identity_conflict 断言；saved proposal 的 guard 改动按不可变字节冲突处理，不将其视作重新校验旧 guard 的证据。真实 PG 首轮定向 46 个用例中 45 通过、1 失败（1617024/1617026 条断言通过），原因为新增 digest-version 错误码断言错误：通用 codec/批次校验先返回 invalid_command。已修正该期望，保留身份及有效版本摘要变化的 identity_conflict 断言，最终定向 **46 个用例/1635052 条断言**全通过；Release CTest **18/18、100.66 s**（PG 42.12 s、fail-stop 0.04 s）通过，schema9 source 逻辑恢复亦通过，详细证据见下方。真实 COMMIT 丢回复 UNKNOWN 尚未注入，不将丢弃首次返回值后 reopen/replay 等同于该故障验证。此阶段不声明 successor 闭环完成。
 
 下一协议增量采用每个完整 result key 唯一的激活记录，完整关联 root/proposal，首次激活重验提案 guard，精确重放保留创建信息。安装须在业务 DML 前建立事务内 exact successor binding，随后以延迟 proof 原子核对 activation/journal/task/完整终态 receipt；schema7 journal guard 与 schema8 BEFORE/deferred 两层都须同步升级，不能凭 activation 存在放行。统一锁序延伸为 partition→stream→task→journal→root→proposal→activation，直接 SQL 向前取锁使用 NOWAIT；保留 stream 行版本屏障，覆盖早于 activation INSERT 的旧 RR。已安装后的 lookup/replay/confirm 需独立正向 proof，不能直接复用只接受 outstanding root 的现 helper。既有 root fixed pending 不转成 successor，提案失效仍保守阻塞。此为只读研究后的实施方向，尚未编码或验收。
+
+## 后继提案 UNKNOWN 故障补强（已验收）
+
+在 `c3173a9` 后复用真实 PostgreSQL deadline 代理，分别吞掉 COMMIT 回复与在服务器 CommandComplete 后断线；独立直连须在任何重试前证明 proposal 已提交，调用方须得到 UNKNOWN 和原确定性引用。同 store 原请求显式重试必须得到 confirmed/replayed，原 canonical bytes、created epoch/time 不变，root 仍永久禁装。仅新增方法级故障证据，不改生产实现或 schema。完整 Release 编译、`[deadline],[successor_proposal]` 定向 **12 个用例/400614 条断言**全部通过；Release CTest **18/18、103.66 s**（PG 43.84 s、fail-stop 0.04 s）通过，Catch2 **936 个用例，935 通过/1 OS 符号链接权限跳过，6367438 条断言全部通过**，三项专用 PG DSN 显式启用。该增量未重跑逻辑恢复，沿用 `c3173a9` schema9 恢复证据；只证明本机已提交数据可见与未知核对，不扩张 HA 或断电保证。
 
 ## 最新验证
 
