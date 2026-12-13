@@ -109,6 +109,8 @@ struct TaskPumpStats {
     std::uint32_t cancel_expired{};
     std::uint32_t errors{};
     std::uint32_t overload{};
+    // Candidate mode counts a successfully validated fresh proposal taken into ownership;
+    // adopting a saved candidate without calling the revalidator contributes zero.
     std::uint32_t journal_retained{}, journal_retried{}, retained_scanned{}, revalidated{};
     std::uint32_t retained_outstanding{}; // last bounded page; not a total journal count
     oly::Error last_error;
@@ -216,6 +218,7 @@ private:
         bool requires_revalidation{}; // recovered evidence: never install its old guard
         // Reconstructed from the durable candidate scan; omitted from OLYC v1.
         bool candidate_installed{};
+        bool candidate_retained{}; // exact saved candidate already observed/retained
     };
     struct PendingRecovery {
         cell::TaskClaimRef claim;
@@ -234,7 +237,7 @@ private:
     void process_pending_recoveries(cell::UnixMillis now, TaskPumpStats& stats,
                                     std::uint32_t& budget);
     bool install_pending(std::size_t index, TaskPumpStats& stats,
-                         bool fresh_confirmation = false);
+                         bool fresh_confirmation = false, bool fresh_proposal = false);
     void scan_install_candidates(TaskPumpStats& stats);
     void scan_retained_results(TaskPumpStats& stats);
     void retry_pending_installs(TaskPumpStats& stats);
@@ -255,6 +258,7 @@ private:
     TaskExecutor& executor_;
     cell::TaskResultJournal* journal_{};
     cell::TaskInstallCandidateStore* candidate_store_{};
+    cell::TaskInstallCandidateLookup* candidate_lookup_{};
     TaskResultRevalidator* revalidator_{};
     std::optional<cell::TaskResultKey> result_cursor_;
     std::optional<cell::TaskResultKey> candidate_cursor_;

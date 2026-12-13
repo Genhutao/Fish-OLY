@@ -118,7 +118,8 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
                                              bool transaction_idle, std::string_view sqlstate);
 
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
-                                public TaskResultInstallationReader, public TaskInstallCandidateStore {
+                                public TaskResultInstallationReader, public TaskInstallCandidateStore,
+                                public TaskInstallCandidateLookup {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -181,6 +182,9 @@ public:
     // Locks partition -> stream -> task -> journal without writing any durable rows.
     // Current epoch authorizes the read; original evidence and pending identity stay intact.
     Result<TaskResultInstallation> confirm_result_installation(
+        const TaskResultInstallationRequest& request) override;
+
+    Result<std::optional<TaskInstallCandidate>> lookup_candidate(
         const TaskResultInstallationRequest& request) override;
 
     TaskInstallCandidateOutcome retain_candidate(const TaskResultRecord& record,

@@ -243,6 +243,25 @@ public:
         const TaskResultInstallationRequest& request) = 0;
 };
 
+// Independent read port: candidate-store implementations/fakes need not opt in.
+// The request carries the exact ORIGINAL journal and full admitted identity/digest;
+// only record.claim.epoch is CURRENT. No saved guard is rewritten or authorized.
+class TaskInstallCandidateLookup {
+public:
+    virtual ~TaskInstallCandidateLookup() = default;
+    // Blocking authoritative snapshot under CURRENT ACTIVE partition + origin ACL and
+    // lifecycle, locking partition -> stream -> task -> journal -> candidate. Includes
+    // installed and confirmed rows. Validates immutable journal and canonical candidate
+    // bytes/reference, scope and complete authenticated command identity/digest.
+    // nullopt is permitted only for an exact outstanding journal and installable task;
+    // missing journal, installed-without-candidate and all mismatches/IO failures are
+    // errors. Absence describes this snapshot only: a later retain may win/conflict.
+    // Returns the saved batch/guard and installed flag without install/confirm writes
+    // or dispatch authority. The storage lease is released before returning.
+    virtual Result<std::optional<TaskInstallCandidate>> lookup_candidate(
+        const TaskResultInstallationRequest& request) = 0;
+};
+
 // Blocking port for one immutable fresh install candidate per original result key.
 // Candidates are retained before business install, never replaced or negatively resolved,
 // and remain indexed until positive confirmation. Candidate identity is deterministic from

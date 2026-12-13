@@ -4017,6 +4017,196 @@ Result<TaskInstallCandidatePage> PostgresCellStore::scan_candidates(
     return page;
 }
 
+Result<std::optional<TaskInstallCandidate>> PostgresCellStore::lookup_candidate(
+    const TaskResultInstallationRequest& request) {
+    const auto& record = request.record;
+    const auto& claim = record.claim;
+    auto shape = validate_claim_ref_shape(claim);
+    if (!shape) return unexpected(shape.error());
+    if (record.codec_version == 0 || record.payload.empty() ||
+        record.payload.size() > max_task_result_payload_bytes) {
+        return unexpected(err("cell.invalid_result_record"));
+    }
+    if (sha256(record.payload) != record.payload_digest) {
+        return unexpected(err("cell.result_digest_mismatch"));
+    }
+    auto identity_shape = validate_identity_shape(request.identity);
+    if (!identity_shape) return unexpected(identity_shape.error());
+    if (request.identity.key.resource != claim.stream) {
+        return unexpected(err("cell.task_scope_mismatch"));
+    }
+    if (request.digest.version != request_digest_version || request.digest.hash.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid request digest"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    const auto fail = [&](Error error) -> Result<std::optional<TaskInstallCandidate>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    // Row locks need a read/write transaction, but this operation performs no DML.
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) return fail(begin.error());
+    auto isolation = simple_query(conn, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    if (!isolation) return fail(isolation.error());
+    const auto finish = [&](std::optional<TaskInstallCandidate> candidate)
+        -> Result<std::optional<TaskInstallCandidate>> {
+        auto committed = finish_read_transaction(conn);
+        if (!committed) return fail(committed.error());
+        return candidate;
+    };
+    auto capable = has_install_candidates(conn);
+    if (!capable) return fail(capable.error());
+    if (!*capable) return fail(err("cell.schema_upgrade_required", "install candidates require migration 0007"));
+    const auto partition = partition_for(claim.stream);
+    auto fenced = fence_result_journal(conn, partition, claim.epoch);
+    if (!fenced) return fail(fenced.error());
+    auto authorized = check_dispatch_authorization(conn, claim.stream, claim.task);
+    if (!authorized) return fail(authorized.error());
+    auto task = read_dispatch_task_row(conn, claim.stream, claim.task);
+    if (!task) return fail(task.error());
+    if (task->stream != claim.stream.stream || task->partition != partition.value) {
+        return fail(err("cell.task_scope_mismatch"));
+    }
+    if (task->generation != claim.generation.value) return fail(err("cell.stale_generation"));
+    if (task->attempt != claim.attempt.value) return fail(err("cell.stale_attempt"));
+
+    // Bind the full original command, including authentication, even on an absent read.
+    // Origin fields are immutable; the stream lock serializes receipt/ACL writers.
+    const auto& key = request.identity.key;
+    Params origin;
+    origin.add_id(claim.stream.tenant);
+    origin.add_id(claim.task);
+    origin.add_id(key.principal);
+    origin.add(key.action);
+    origin.add_id(key.command);
+    auto origin_match = exec_params(conn,
+        "SELECT 1 FROM oly_cell.tasks WHERE tenant_id=$1 AND task_id=$2 "
+        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5", origin);
+    if (!origin_match) return fail(origin_match.error());
+    if (PQntuples(*origin_match) != 1) return fail(err("cell.identity_conflict"));
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const auto receipt_sql = receipt_select_sql(false);
+    auto receipt = exec_params(conn, receipt_sql.c_str(), receipt_params);
+    if (!receipt) return fail(receipt.error());
+    if (PQntuples(*receipt) != 1) return fail(err("cell.receipt_missing"));
+    auto parsed = receipt_from_row(receipt->get(), 0);
+    if (!parsed) return fail(parsed.error());
+    auto retry = validate_retry(parsed->receipt, request.identity, request.digest);
+    if (!retry) return fail(retry.error());
+    if (parsed->partition_id != static_cast<std::int32_t>(partition.value)) {
+        return fail(err("cell.task_scope_mismatch"));
+    }
+
+    Params scope;
+    scope.add_id(claim.stream.tenant);
+    scope.add_id(claim.task);
+    scope.add_i64(claim.generation.value);
+    scope.add_i64(claim.attempt.value);
+    auto journal = exec_params(conn,
+        "SELECT stream_id,partition_id,codec_version,payload,payload_digest,"
+        "installed_at_ms IS NOT NULL FROM oly_cell.task_result_journal "
+        "WHERE tenant_id=$1 AND task_id=$2 AND generation=$3 AND attempt=$4 FOR UPDATE", scope);
+    if (!journal) return fail(journal.error());
+    if (PQntuples(*journal) == 0) return fail(err("cell.result_journal_missing"));
+    if (PQntuples(*journal) != 1) return fail(err("cell.storage_corrupt", "duplicate result journal"));
+    auto stream = id_at<StreamId>(journal->get(), 0, 0);
+    auto stored_partition = i64_at(journal->get(), 0, 1);
+    auto codec = i64_at(journal->get(), 0, 2);
+    auto payload = bytea_at(journal->get(), 0, 3);
+    auto digest = content_at(journal->get(), 0, 4);
+    auto journal_installed = bool_at(journal->get(), 0, 5);
+    if (!stream) return fail(stream.error());
+    if (!stored_partition) return fail(stored_partition.error());
+    if (!codec) return fail(codec.error());
+    if (!payload) return fail(payload.error());
+    if (!digest) return fail(digest.error());
+    if (!journal_installed) return fail(journal_installed.error());
+    if (*stream != claim.stream.stream || *stored_partition != partition.value) {
+        return fail(err("cell.task_scope_mismatch"));
+    }
+    if (*codec <= 0 || *codec > std::numeric_limits<std::uint32_t>::max() || payload->empty() ||
+        payload->size() > max_task_result_payload_bytes || sha256(*payload) != *digest) {
+        return fail(err("cell.storage_corrupt", "invalid retained result"));
+    }
+    if (*codec != record.codec_version || *payload != record.payload || *digest != record.payload_digest) {
+        return fail(err("cell.result_conflict"));
+    }
+    // No unconfirmed predicate: an immutable winner remains discoverable after confirmation.
+    auto row = exec_params(conn,
+        "SELECT stream_id,partition_id,original_payload_digest,candidate_id,batch_digest,"
+        "batch_bytes,created_epoch,installed_at_ms IS NOT NULL "
+        "FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2 "
+        "AND generation=$3 AND attempt=$4 FOR UPDATE", scope);
+    if (!row) return fail(row.error());
+    if (PQntuples(*row) == 0) {
+        if (*journal_installed) return fail(err("cell.result_installation_unproven"));
+        if (task->state != "claimed" && task->state != "dispatching" &&
+            task->state != "unknown" && task->state != "result") {
+            return fail(err("cell.task_not_installable", task->state));
+        }
+        if (is_terminal(parsed->receipt.state) || parsed->receipt.reconciliation_pending) {
+            return fail(err("cell.result_installation_unproven"));
+        }
+        // This snapshot is not a reservation: another retain may win after locks release.
+        return finish(std::nullopt);
+    }
+    if (PQntuples(*row) != 1) return fail(err("cell.storage_corrupt", "duplicate install candidate"));
+    auto candidate_stream = id_at<StreamId>(row->get(), 0, 0);
+    auto candidate_partition = i64_at(row->get(), 0, 1);
+    auto original_digest = content_at(row->get(), 0, 2);
+    auto candidate_id = id_at<CommandId>(row->get(), 0, 3);
+    auto batch_digest = content_at(row->get(), 0, 4);
+    auto bytes = bytea_at(row->get(), 0, 5);
+    auto created_epoch = i64_at(row->get(), 0, 6);
+    auto installed = bool_at(row->get(), 0, 7);
+    if (!candidate_stream) return fail(candidate_stream.error());
+    if (!candidate_partition) return fail(candidate_partition.error());
+    if (!original_digest) return fail(original_digest.error());
+    if (!candidate_id) return fail(candidate_id.error());
+    if (!batch_digest) return fail(batch_digest.error());
+    if (!bytes) return fail(bytes.error());
+    if (!created_epoch) return fail(created_epoch.error());
+    if (!installed) return fail(installed.error());
+    if (*candidate_stream != claim.stream.stream || *candidate_partition != partition.value ||
+        *original_digest != record.payload_digest || *created_epoch <= 0 || bytes->empty() ||
+        bytes->size() > max_commit_batch_payload_bytes || sha256(*bytes) != *batch_digest) {
+        return fail(err("cell.storage_corrupt", "invalid install candidate"));
+    }
+    auto batch = decode_commit_batch(*bytes);
+    if (!batch) return fail(batch.error());
+    auto expected = install_candidate_ref(
+        TaskResultKey{claim.stream, claim.task, claim.generation, claim.attempt}, *batch);
+    if (!expected) return fail(expected.error());
+    if (expected->id != *candidate_id || expected->batch_digest != *batch_digest) {
+        return fail(err("cell.storage_corrupt", "candidate reference mismatch"));
+    }
+    if (!same_identity(batch->identity, request.identity) || batch->digest.version != request.digest.version ||
+        batch->digest.hash != request.digest.hash) return fail(err("cell.identity_conflict"));
+    if (batch->guard.partition != partition || batch->guard.epoch.value <= 0) {
+        return fail(err("cell.task_scope_mismatch"));
+    }
+    if (*installed != *journal_installed ||
+        (*installed ? task->state != "terminal" :
+            (task->state != "claimed" && task->state != "dispatching" &&
+             task->state != "unknown" && task->state != "result"))) {
+        return fail(err("cell.result_installation_unproven"));
+    }
+    // Preserve the canonical original guard. Only the returned record's epoch is current.
+    return finish(TaskInstallCandidate{record, InstallCandidateRef{*candidate_id, *batch_digest},
+                                      std::move(*batch), OwnerEpoch{*created_epoch}, *installed});
+} // The sole pool lease is destroyed before the result reaches the caller.
+
 Result<TaskResultInstallation> PostgresCellStore::confirm_result_installation(
     const TaskResultInstallationRequest& request) {
     const auto& record = request.record;

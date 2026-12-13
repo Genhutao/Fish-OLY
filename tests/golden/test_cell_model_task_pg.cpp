@@ -580,7 +580,7 @@ void require_clean_stop(const oly::app::TaskStorageStopReport& report) {
 } // namespace
 
 TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
-          "[integration][cell_pg][model_task_worker]") {
+          "[integration][cell_pg][model_task_worker][candidate_recovery]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set");
     apply_worker_migrations(fixture->conn);
@@ -725,6 +725,13 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
     }
 
     SECTION("retained result is revalidated and installed without a second upstream request") {
+        bool candidate_recovery = false;
+        SECTION("legacy journal recovery") {}
+        SECTION("candidate-mode journal-only restart") {
+            candidate_recovery = true;
+            apply_worker_migrations(fixture->conn, true);
+        }
+        CAPTURE(candidate_recovery);
         auto world = seed_world(*fixture);
         const auto command_a = fixture->next_id<CommandId>();
         const SubmitTextTaskRequest request_a{
@@ -862,16 +869,51 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
         REQUIRE(page->records.size() == 1);
         CHECK(page->records.front().payload == *known_payload);
         CHECK_FALSE(read_journal(*fixture, world.stream, task_b).installed);
+        const TaskResultInstallationRequest lookup_request{record, batch.identity, batch.digest};
+        // Keep the legacy clock unchanged; candidate recovery must persist a fresh
+        // batch whose canonical bytes differ from the original journal completion.
+        const auto recovery_now = UnixMillis{
+            candidate_recovery ? claim_now.value + 1000 : world.now + 1000};
+        auto expected_fresh = batch;
+        expected_fresh.guard = envelope_b.admission_guard;
+        expected_fresh.guard.required_permissions = envelope_b.required_permissions;
+        expected_fresh.now = recovery_now;
+        expected_fresh.retain_until =
+            UnixMillis{recovery_now.value + envelope_b.receipt_retention_ms};
+        const auto expected_bytes = encode_commit_batch(expected_fresh);
+        REQUIRE(expected_bytes);
+        const TaskResultKey key{world.stream, task_b, claim.generation, claim.task.attempt};
+        const auto expected_candidate = install_candidate_ref(key, expected_fresh);
+        REQUIRE(expected_candidate);
+        if (candidate_recovery) {
+            auto absent = manual->lookup_candidate(lookup_request);
+            REQUIRE(absent);
+            REQUIRE_FALSE(absent->has_value());
+            auto candidates = manual->scan_candidates(world.partition, world.epoch, 4);
+            REQUIRE(candidates);
+            REQUIRE(candidates->candidates.empty());
+            REQUIRE_FALSE(candidates->next.has_value());
+            const auto original_batch = encode_commit_batch(batch);
+            REQUIRE(original_batch);
+            REQUIRE(*original_batch != *expected_bytes);
+            REQUIRE(count_origin_facts(*fixture, world.stream, command_b) == 0);
+            REQUIRE(read_receipt(*fixture, world, command_b).state == "accepted");
+            REQUIRE(upstream.requests() == 1);
+        }
         manual.reset();
 
         {
             auto executor = std::make_unique<oly::app::TextTaskExecutor>(
                 source, text_executor_options());
+            auto options = worker_options(world);
+            options.require_install_candidates = candidate_recovery;
+            options.runner.candidate_required = candidate_recovery;
+            auto observer = candidate_recovery ? open_manual_store(world.dsn) : nullptr;
             oly::app::TaskStorageWorker worker(
-                worker_options(world),
+                options,
                 oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
                 std::move(executor), nullptr,
-                text_revalidator_factory(world.now + 1000));
+                text_revalidator_factory(recovery_now.value));
             REQUIRE(worker.start());
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
                  << " error=" << worker.snapshot().last_error.code << " / "
@@ -934,6 +976,114 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
             CHECK(count_receipts(*fixture, world, command_b) == 1);
             CHECK(count_journal_rows(*fixture, world.stream, task_b) == 1);
             CHECK(upstream.requests() == 1);
+
+            if (candidate_recovery) {
+                // Terminal + installed is insufficient: wait for the worker's positive
+                // confirmation before stopping. Lookup also includes confirmed rows.
+                bool positively_confirmed = false;
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (std::chrono::steady_clock::now() < deadline) {
+                    auto saved = observer->lookup_candidate(lookup_request);
+                    if (!saved) {
+                        INFO("candidate lookup error=" << saved.error().code);
+                        REQUIRE(saved.error().code == "cell.serialization_failure");
+                        std::this_thread::sleep_for(5ms);
+                        continue;
+                    }
+                    REQUIRE(saved->has_value());
+                    if ((**saved).installed) {
+                        auto outstanding = observer->scan_candidates(
+                            world.partition, world.epoch, 4);
+                        REQUIRE(outstanding);
+                        if (outstanding->candidates.empty() && !outstanding->next) {
+                            positively_confirmed = true;
+                            break;
+                        }
+                    }
+                    std::this_thread::sleep_for(5ms);
+                }
+                REQUIRE(positively_confirmed);
+                auto saved = observer->lookup_candidate(lookup_request);
+                REQUIRE(saved);
+                REQUIRE(saved->has_value());
+                const auto& candidate = **saved;
+                REQUIRE(candidate.installed);
+                CHECK(candidate.created_epoch == world.epoch);
+                CHECK(candidate.candidate == *expected_candidate);
+                CHECK(candidate.record.claim.stream == record.claim.stream);
+                CHECK(candidate.record.claim.task == record.claim.task);
+                CHECK(candidate.record.claim.epoch == world.epoch);
+                CHECK(candidate.record.claim.generation == record.claim.generation);
+                CHECK(candidate.record.claim.attempt == record.claim.attempt);
+                CHECK(candidate.record.codec_version == record.codec_version);
+                CHECK(candidate.record.payload == record.payload);
+                CHECK(candidate.record.payload_digest == record.payload_digest);
+                const auto canonical = encode_commit_batch(candidate.batch);
+                REQUIRE(canonical);
+                CHECK(*canonical == *expected_bytes);
+                CHECK(sha256(*canonical) == candidate.candidate.batch_digest);
+                CHECK(same_identity(candidate.batch.identity, envelope_b.origin));
+                CHECK(candidate.batch.digest == envelope_b.digest);
+                CHECK(candidate.batch.now == recovery_now);
+                CHECK(candidate.batch.retain_until == expected_fresh.retain_until);
+                CHECK(candidate.batch.result == receipt_b.result);
+                REQUIRE(candidate.batch.facts.size() == 1);
+                CHECK(candidate.batch.facts.front().event == batch.facts.front().event);
+                CHECK(candidate.batch.facts.front().payload == fact_b.payload);
+
+                Args args;
+                args.id(world.stream.tenant);
+                args.id(task_b);
+                auto proof = sql(fixture->conn,
+                    "SELECT encode(j.payload,'hex'),encode(j.payload_digest,'hex'),"
+                    "j.codec_version,encode(c.batch_bytes,'hex'),encode(c.batch_digest,'hex'),"
+                    "encode(c.original_payload_digest,'hex'),encode(c.candidate_id,'hex'),"
+                    "j.retained_at_ms<=c.created_at_ms,c.created_at_ms<=c.installed_at_ms,"
+                    "c.installed_at_ms<=c.confirmed_at_ms,c.confirmed_at_ms IS NOT NULL "
+                    "FROM oly_cell.task_result_journal j "
+                    "JOIN oly_cell.task_install_candidates c ON c.tenant_id=j.tenant_id "
+                    "AND c.task_id=j.task_id AND c.stream_id=j.stream_id "
+                    "AND c.partition_id=j.partition_id AND c.generation=j.generation "
+                    "AND c.attempt=j.attempt WHERE j.tenant_id=$1 AND j.task_id=$2", args);
+                REQUIRE(PQntuples(proof) == 1);
+                REQUIRE(text(proof, 0, 10) == "t");
+                CHECK(from_hex(text(proof, 0, 0)) == *known_payload);
+                CHECK(text(proof, 0, 1) == record.payload_digest.str());
+                CHECK(integer(proof, 0, 2) == record.codec_version);
+                CHECK(from_hex(text(proof, 0, 3)) == *expected_bytes);
+                CHECK(text(proof, 0, 4) == expected_candidate->batch_digest.str());
+                CHECK(text(proof, 0, 5) == record.payload_digest.str());
+                CHECK(text(proof, 0, 6) == id_hex(expected_candidate->id.bytes()));
+                for (int column = 7; column <= 10; ++column) {
+                    CAPTURE(column);
+                    CHECK(text(proof, 0, column) == "t");
+                }
+
+                // Replaying the exact positive proof must preserve the saved candidate
+                // and full authenticated receipt, without another business effect.
+                auto confirmed = observer->confirm_candidate(
+                    TaskInstallCandidateRequest{record, candidate.candidate});
+                REQUIRE(confirmed);
+                REQUIRE(confirmed->observation == TaskResultInstallationObservation::confirmed);
+                REQUIRE(confirmed->receipt.has_value());
+                REQUIRE(confirmed->evidence.has_value());
+                CHECK(same_identity(confirmed->receipt->identity, envelope_b.origin));
+                CHECK(confirmed->receipt->digest == envelope_b.digest);
+                CHECK(confirmed->receipt->state == candidate.batch.terminal_state);
+                CHECK(confirmed->receipt->result_code == candidate.batch.result_code);
+                CHECK(confirmed->receipt->result == candidate.batch.result);
+                REQUIRE(confirmed->receipt->retain_until.has_value());
+                CHECK(*confirmed->receipt->retain_until == candidate.batch.retain_until);
+                auto outstanding = observer->scan_retained_results(
+                    world.partition, world.epoch, 4);
+                REQUIRE(outstanding);
+                CHECK(outstanding->records.empty());
+                CHECK_FALSE(outstanding->next.has_value());
+                CHECK(count_origin_facts(*fixture, world.stream, command_b) == 1);
+                CHECK(count_receipts(*fixture, world, command_b) == 1);
+                CHECK(count_journal_rows(*fixture, world.stream, task_b) == 1);
+                CHECK(upstream.requests() == 1);
+            }
 
             const auto stopped = worker.stop(
                 oly::app::TaskStorageWorker::Clock::now() + 2s);

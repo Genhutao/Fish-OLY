@@ -111,6 +111,26 @@ World second_task(Fixture& f, const World& first) {
     return w;
 }
 
+void require_candidate_lookup(PostgresCellStore& store, const World& w,
+                              const InstallCandidateRef& expected, bool installed) {
+    TaskInstallCandidateLookup& lookup = store;
+    auto found = lookup.lookup_candidate({w.record, w.batch.identity, w.batch.digest});
+    REQUIRE(found);
+    REQUIRE(found->has_value());
+    REQUIRE((**found).candidate == expected);
+    REQUIRE((**found).installed == installed);
+    REQUIRE((**found).record.claim.epoch == w.record.claim.epoch);
+    REQUIRE((**found).record.codec_version == w.record.codec_version);
+    REQUIRE((**found).record.payload == w.record.payload);
+    REQUIRE((**found).record.payload_digest == w.record.payload_digest);
+    REQUIRE((**found).created_epoch == w.batch.guard.epoch);
+    auto encoded = encode_commit_batch((**found).batch);
+    auto original = encode_commit_batch(w.batch);
+    REQUIRE(encoded);
+    REQUIRE(original);
+    REQUIRE(*encoded == *original);
+}
+
 OwnerEpoch advance_owner(Fixture& f, const World& w) {
     Args partition;
     partition.integer(partition_for(w.record.claim.stream).value);
@@ -146,6 +166,7 @@ TEST_CASE("PostgreSQL persists one immutable candidate and fences untagged insta
     REQUIRE(scan);
     REQUIRE(scan->candidates.size() == 1);
     REQUIRE(scan->candidates.front().candidate == *candidate.candidate);
+    require_candidate_lookup(*w.store, w, *candidate.candidate, false);
     TaskInstallCandidateRequest request{w.record, *candidate.candidate};
     auto outstanding = w.store->confirm_candidate(request);
     REQUIRE(outstanding);
@@ -184,6 +205,7 @@ TEST_CASE("PostgreSQL persists one immutable candidate and fences untagged insta
     REQUIRE(installed_scan->candidates.size() == 1);
     REQUIRE(installed_scan->candidates.front().installed);
     REQUIRE(installed_scan->candidates.front().candidate == *candidate.candidate);
+    require_candidate_lookup(*w.store, w, *candidate.candidate, true);
     auto confirmed = w.store->confirm_candidate(request);
     REQUIRE(confirmed);
     REQUIRE(confirmed->observation == TaskResultInstallationObservation::confirmed);
@@ -198,12 +220,218 @@ TEST_CASE("PostgreSQL persists one immutable candidate and fences untagged insta
     REQUIRE(done);
     REQUIRE(done->candidates.empty());
     REQUIRE_FALSE(done->next);
+    require_candidate_lookup(*w.store, w, *candidate.candidate, true);
     auto retained_again = w.store->retain_candidate(w.record, w.batch);
     REQUIRE(retained_again.boundary.observation == TaskBoundaryObservation::confirmed);
     REQUIRE(retained_again.candidate == candidate.candidate);
     auto terminal_bypass = w.store->install_result(w.batch, w.record.claim.task, w.record.claim.generation);
     REQUIRE(std::holds_alternative<NotCommitted>(terminal_bypass));
     REQUIRE(std::get<NotCommitted>(terminal_bypass).reason.code == "cell.candidate_required");
+}
+
+TEST_CASE("PostgreSQL candidate lookup absence does not reserve a later retain",
+          "[integration][cell_pg][task_install_candidates]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+    TaskResultInstallationRequest request{w.record, w.batch.identity, w.batch.digest};
+    auto absent = w.store->lookup_candidate(request);
+    REQUIRE(absent);
+    REQUIRE_FALSE(absent->has_value());
+
+    // Another connection wins after the absence snapshot has completed (default pool=1).
+    PostgresStoreOptions options; options.connection_string = f->dsn;
+    auto second = PostgresCellStore::open(options);
+    REQUIRE(second);
+    auto retained = (*second)->retain_candidate(w.record, w.batch);
+    REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(retained.candidate);
+    auto different = w.batch;
+    different.result.push_back(std::byte{0x61});
+    auto conflict = w.store->retain_candidate(w.record, different);
+    REQUIRE(conflict.boundary.observation == TaskBoundaryObservation::not_committed);
+    REQUIRE(conflict.boundary.error.code == "cell.candidate_conflict");
+    REQUIRE(conflict.candidate);
+    REQUIRE(*conflict.candidate != *retained.candidate);
+    require_candidate_lookup(*w.store, w, *retained.candidate, false);
+    // A read creates no installation, confirmation or permission to dispatch.
+    Args scope; scope.id(w.record.claim.stream.tenant); scope.id(w.record.claim.task);
+    auto state = sql(f->conn,
+        "SELECT t.state::text,c.installed_at_ms IS NULL,c.confirmed_at_ms IS NULL "
+        "FROM oly_cell.tasks t JOIN oly_cell.task_install_candidates c "
+        "ON c.tenant_id=t.tenant_id AND c.task_id=t.task_id WHERE t.tenant_id=$1 AND t.task_id=$2", scope);
+    REQUIRE(PQntuples(state) == 1);
+    REQUIRE(text(state, 0, 0) == "claimed");
+    REQUIRE(text(state, 0, 1) == "t");
+    REQUIRE(text(state, 0, 2) == "t");
+    TaskDispatchIntent intent{w.record.claim, "supplier", "effect", true};
+    auto dispatch = w.store->begin_dispatch(intent);
+    REQUIRE(dispatch.observation == TaskBoundaryObservation::not_committed);
+    REQUIRE(dispatch.error.code == "cell.result_retained");
+}
+
+TEST_CASE("PostgreSQL candidate lookup authenticates evidence before absent or saved disclosure",
+          "[integration][cell_pg][task_install_candidates]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+    SECTION("outstanding without candidate") {}
+    SECTION("pending candidate") {
+        REQUIRE(w.store->retain_candidate(w.record, w.batch).boundary.observation == TaskBoundaryObservation::confirmed);
+    }
+    SECTION("confirmed candidate") {
+        auto retained = w.store->retain_candidate(w.record, w.batch);
+        REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(retained.candidate);
+        TaskInstallCandidateRequest candidate{w.record, *retained.candidate};
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_candidate(candidate)));
+        auto confirmed = w.store->confirm_candidate(candidate);
+        REQUIRE(confirmed);
+        REQUIRE(confirmed->observation == TaskResultInstallationObservation::confirmed);
+    }
+    const TaskResultInstallationRequest original{w.record, w.batch.identity, w.batch.digest};
+    const auto rejected = [&](const TaskResultInstallationRequest& request, const char* code) {
+        auto result = w.store->lookup_candidate(request);
+        REQUIRE_FALSE(result);
+        REQUIRE(result.error().code == code);
+    };
+    auto wrong = original;
+    wrong.identity.authentication = sha256(std::vector<std::byte>{std::byte{0x70}});
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; ++wrong.identity.issuer_generation.value;
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; ++wrong.identity.issued_at.value;
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; ++wrong.identity.admission_until.value;
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; wrong.identity.key.command = f->next_id<CommandId>();
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; wrong.identity.key.principal = f->next_id<PrincipalId>();
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; wrong.identity.key.action += ".other";
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; wrong.digest.hash = sha256(std::vector<std::byte>{std::byte{0x71}});
+    rejected(wrong, "cell.identity_conflict");
+    wrong = original; ++wrong.digest.version;
+    rejected(wrong, "cell.invalid_command");
+    wrong = original; wrong.record.payload.push_back(std::byte{0x72});
+    rejected(wrong, "cell.result_digest_mismatch");
+    wrong.record.payload_digest = sha256(wrong.record.payload);
+    rejected(wrong, "cell.result_conflict");
+    wrong = original; ++wrong.record.codec_version;
+    rejected(wrong, "cell.result_conflict");
+    wrong = original; wrong.identity.key.resource.stream = f->next_id<StreamId>();
+    rejected(wrong, "cell.task_scope_mismatch");
+    wrong = original; wrong.record.claim.task = f->next_id<TaskId>();
+    rejected(wrong, "cell.task_scope_mismatch");
+    wrong = original; ++wrong.record.claim.generation.value;
+    rejected(wrong, "cell.stale_generation");
+    wrong = original; ++wrong.record.claim.attempt.value;
+    rejected(wrong, "cell.stale_attempt");
+    wrong = original; ++wrong.record.claim.epoch.value;
+    rejected(wrong, "cell.stale_owner");
+    f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 0, 2);
+    rejected(original, "cell.permission_denied");
+    f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 2, 3);
+    rejected(original, "cell.permission_denied");
+    f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 7, 4);
+    REQUIRE(w.store->lookup_candidate(original));
+    Args stream; stream.id(w.record.claim.stream.tenant); stream.id(w.record.claim.stream.stream);
+    sql(f->conn, "UPDATE oly_cell.stream_heads SET lifecycle='frozen',state_revision=state_revision+1,"
+        "policy_revision=policy_revision+1 "
+        "WHERE tenant_id=$1 AND stream_id=$2", stream);
+    rejected(original, "cell.lifecycle_denied");
+}
+
+TEST_CASE("PostgreSQL candidate lookup never folds missing journal or installed evidence into absence",
+          "[integration][cell_pg][task_install_candidates]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    TaskResultInstallationRequest request{w.record, w.batch.identity, w.batch.digest};
+    SECTION("missing journal") {
+        auto result = w.store->lookup_candidate(request);
+        REQUIRE_FALSE(result);
+        REQUIRE(result.error().code == "cell.result_journal_missing");
+    }
+    SECTION("installed through journal-only path") {
+        REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(
+            w.store->install_result(w.batch, w.record.claim.task, w.record.claim.generation)));
+        auto result = w.store->lookup_candidate(request);
+        REQUIRE_FALSE(result);
+        REQUIRE(result.error().code == "cell.result_installation_unproven");
+    }
+    SECTION("outstanding journal with terminal task") {
+        REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+        // A claimed task may terminalize without claiming any journal installation.
+        Args task; task.id(w.record.claim.stream.tenant); task.id(w.record.claim.task);
+        sql(f->conn, "UPDATE oly_cell.tasks SET state='terminal',result=''::bytea,claim_until_ms=NULL "
+            "WHERE tenant_id=$1 AND task_id=$2", task);
+        auto result = w.store->lookup_candidate(request);
+        REQUIRE_FALSE(result);
+        REQUIRE(result.error().code == "cell.task_not_installable");
+    }
+}
+
+TEST_CASE("PostgreSQL candidate lookup validates saved canonical bytes reference and identity",
+          "[integration][cell_pg][task_install_candidates]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+    auto batch = w.batch;
+    bool malformed = false;
+    bool wrong_reference = false;
+    SECTION("malformed OLYB with matching byte digest") { malformed = true; }
+    SECTION("deterministic reference mismatch") { wrong_reference = true; }
+    SECTION("different authenticated identity in canonical batch") {
+        batch.identity.authentication = sha256(std::vector<std::byte>{std::byte{0x81}});
+    }
+    SECTION("different request digest in canonical batch") {
+        batch.digest.hash = sha256(std::vector<std::byte>{std::byte{0x82}});
+    }
+    SECTION("different stream scope in canonical batch") {
+        batch.identity.key.resource.stream = f->next_id<StreamId>();
+        batch.guard.partition = partition_for(batch.identity.key.resource);
+    }
+    auto encoded = encode_commit_batch(batch);
+    REQUIRE(encoded);
+    auto reference = install_candidate_ref(
+        TaskResultKey{w.record.claim.stream, w.record.claim.task, w.record.claim.generation, w.record.claim.attempt}, batch);
+    REQUIRE(reference);
+    if (malformed) {
+        *encoded = {std::byte{'X'}};
+        reference->batch_digest = sha256(*encoded);
+    }
+    if (wrong_reference) reference->id = f->next_id<CommandId>();
+    const auto bytea = [](const auto& bytes) {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string value = "\\x";
+        for (auto byte : bytes) {
+            const auto b = std::to_integer<unsigned>(byte);
+            value.push_back(digits[b >> 4]); value.push_back(digits[b & 15]);
+        }
+        return value;
+    };
+    // Valid schema evidence with deliberately invalid application-level canonical data.
+    // No trigger is disabled: lookup must independently validate stored candidate bytes.
+    Args args;
+    args.id(w.record.claim.stream.tenant); args.id(w.record.claim.task);
+    args.id(w.record.claim.stream.stream); args.integer(partition_for(w.record.claim.stream).value);
+    args.integer(w.record.claim.generation.value); args.integer(w.record.claim.attempt.value);
+    args.add(bytea(w.record.payload_digest.bytes)); args.id(reference->id);
+    args.add(bytea(reference->batch_digest.bytes)); args.add(bytea(*encoded));
+    args.integer(w.record.claim.epoch.value);
+    sql(f->conn, "INSERT INTO oly_cell.task_install_candidates "
+        "(tenant_id,task_id,stream_id,partition_id,generation,attempt,original_payload_digest,"
+        "candidate_id,batch_digest,batch_bytes,created_epoch) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)", args);
+    auto result = w.store->lookup_candidate({w.record, w.batch.identity, w.batch.digest});
+    REQUIRE_FALSE(result);
+    if (wrong_reference) REQUIRE(result.error().code == "cell.storage_corrupt");
+    else if (!malformed) REQUIRE(result.error().code == "cell.identity_conflict");
 }
 
 TEST_CASE("PostgreSQL candidate discovery survives owner advance and enforces current ACL",
@@ -221,6 +449,9 @@ TEST_CASE("PostgreSQL candidate discovery survives owner advance and enforces cu
     }
     SECTION("uninstalled old guard remains fenced") {}
     const auto epoch = advance_owner(*f, w);
+    auto stale_lookup = w.store->lookup_candidate({w.record, w.batch.identity, w.batch.digest});
+    REQUIRE_FALSE(stale_lookup);
+    REQUIRE(stale_lookup.error().code == "cell.stale_owner");
     auto stale = w.store->install_candidate(request);
     REQUIRE(std::holds_alternative<NotCommitted>(stale));
     REQUIRE(std::get<NotCommitted>(stale).reason.code == "cell.stale_owner");
@@ -231,10 +462,25 @@ TEST_CASE("PostgreSQL candidate discovery survives owner advance and enforces cu
     REQUIRE(found->candidates.size() == 1);
     REQUIRE(found->candidates.front().record.claim.epoch == epoch);
     REQUIRE(found->candidates.front().batch.guard.epoch == w.batch.guard.epoch);
+    TaskResultInstallationRequest current{request.record, w.batch.identity, w.batch.digest};
+    auto current_lookup = w.store->lookup_candidate(current);
+    REQUIRE(current_lookup);
+    REQUIRE(current_lookup->has_value());
+    REQUIRE((**current_lookup).candidate == *retained.candidate);
+    REQUIRE((**current_lookup).record.claim.epoch == epoch);
+    REQUIRE((**current_lookup).created_epoch == w.batch.guard.epoch);
+    auto saved = encode_commit_batch((**current_lookup).batch);
+    auto original = encode_commit_batch(w.batch);
+    REQUIRE(saved);
+    REQUIRE(original);
+    REQUIRE(*saved == *original);
     f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 0, 2);
     auto denied = w.store->confirm_candidate(request);
     REQUIRE_FALSE(denied);
     REQUIRE(denied.error().code == "cell.permission_denied");
+    auto denied_lookup = w.store->lookup_candidate(current);
+    REQUIRE_FALSE(denied_lookup);
+    REQUIRE(denied_lookup.error().code == "cell.permission_denied");
     f->set_acl(w.record.claim.stream, w.batch.identity.key.principal, 7, 3);
     auto proof = w.store->confirm_candidate(request);
     REQUIRE(proof);
