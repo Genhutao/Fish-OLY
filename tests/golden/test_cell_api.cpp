@@ -92,8 +92,16 @@ public:
         return created;
     }
 
+    void reject_next_append(Error reason) {
+        const std::lock_guard lock(mu_);
+        append_rejection_ = std::move(reason);
+    }
+
     api::CellAppendOutcome append_message(const api::CellAppendRequest& request) override {
         const std::lock_guard lock(mu_);
+        if (auto reason = std::exchange(append_rejection_, std::nullopt)) {
+            return cell::NotCommitted{std::move(*reason)};
+        }
         write_permissions.store(request.required_permissions);
         const auto key = command_key(request.stream, request.sender, request.action,
                                      request.command);
@@ -291,6 +299,7 @@ private:
     }
 
     std::mutex mu_;
+    std::optional<Error> append_rejection_;
     std::map<std::string, cell::Receipt> receipts_;
     std::map<cell::StreamKey, std::vector<cell::Fact>> facts_;
 };
@@ -558,6 +567,25 @@ TEST_CASE("Cell HTTP: scope gates, create/append/history/receipt mapping", "[gol
     CHECK(http_call(*port, http::verb::get, "/v1/cell/nope", {},
                     {{"Authorization", "Bearer tok-read"}}).result_int() == 404);
 
+    SECTION("Only exhausted admission quota rate-limits Cell writes") {
+        const auto check_rejection = [&](const std::string& code, unsigned status) {
+            CAPTURE(code);
+            gateway->reject_next_append(err(code));
+            const auto body = bj::serialize(bj::object{{"text", "quota check"},
+                                                       {"command", UlidFactory{}.next().str()}});
+            const auto response = http_call(*port, http::verb::post, messages_path, body,
+                                            {{"Authorization", "Bearer tok-reply"}});
+            REQUIRE(response.result_int() == status);
+            const auto rejected = parse_body(response);
+            CHECK(rejected.at("error").at("code").as_string() == code);
+            CHECK_FALSE(rejected.contains("reconciliation_required"));
+            CHECK_FALSE(rejected.contains("receipt"));
+        };
+        check_rejection("cell.admission_quota_exhausted", 429);
+        check_rejection("cell.admission_quota_missing", 503);
+        check_rejection("cell.quota_exhausted", 503);
+    }
+
     SECTION("Confirmed replays notify subscribed readers without duplicate events") {
         const bool member_write = GENERATE(false, true);
         const bool unknown_first = GENERATE(false, true);
@@ -577,7 +605,13 @@ TEST_CASE("Cell HTTP: scope gates, create/append/history/receipt mapping", "[gol
         auto response = http_call(*port, http::verb::post, path, body,
                                   {{"Authorization", authorization}});
         if (unknown_first) {
-            REQUIRE(parse_body(response).at("state").as_string() == "unknown");
+            REQUIRE(response.result_int() == 200);
+            const auto unknown = parse_body(response);
+            REQUIRE(unknown.at("state").as_string() == "unknown");
+            CHECK(unknown.at("reconciliation_required").as_bool());
+            CHECK(unknown.at("command").as_string() == retry_command);
+            CHECK(unknown.at("reason").at("code").as_string() == "cell.commit_unknown");
+            CHECK_FALSE(unknown.contains("error"));
             response = http_call(*port, http::verb::post, path, body,
                                  {{"Authorization", authorization}});
         }

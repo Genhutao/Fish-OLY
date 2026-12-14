@@ -78,6 +78,9 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 | `OLY_CELL_CLIENT_QUERY_TIMEOUT_MS` | 30000 | 1..3600000 | 每条查询客户端绝对预算（ms），含 COMMIT |
 | `OLY_CELL_POOL_SIZE` | 1 | 1..64 | 固定事务连接槽上限 |
 | `OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS` | 5000 | 1..600000 | 等待连接槽的独立预算（ms） |
+| `OLY_CELL_REQUIRE_ADMISSION_QUOTA` | 0 | 0 或 1 | 启用后要求迁移 0012，缺额度账户拒绝新受理 |
+
+迁移 0012 后，由受控管理端在 `oly_cell.admission_accounts` 按 `tenant_id, partition_id, principal_id` 预置 `max_pending`。配置账户即对后续受理计量，开关控制是否允许无账户受理。限制单位是未完成命令数，满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不会追溯扣减。更新上限须保留当前 `pending`，启用前排空写入并检查既有积压。
 
 ### 固定费用配置（已验收）
 

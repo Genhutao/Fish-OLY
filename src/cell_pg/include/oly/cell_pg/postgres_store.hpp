@@ -107,6 +107,9 @@ struct PostgresStoreOptions {
     // Positive monotonic budget for waiting on a slot, independent of connect/query IO.
     // Saturation returns cell.pool_exhausted before a transaction/COMMIT is sent.
     int pool_acquire_timeout_ms{5000};
+    // Migration 0012 meters configured accounts in the receipt transaction for
+    // all writers. Strict mode also refuses new admit() calls without an account.
+    bool require_admission_quota{};
 };
 
 // Classification of a COMMIT reply. Kept as a pure function so the safety rule

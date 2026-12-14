@@ -30,7 +30,7 @@ import uuid
 from urllib.parse import unquote, urlsplit
 
 REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads',
-            'facts', 'acl', 'receipts', 'inbox', 'quota_accounts',
+            'facts', 'acl', 'receipts', 'inbox', 'admission_accounts', 'quota_accounts',
             'charge_reservations', 'tasks', 'task_attempts', 'outbox'}
 BOUNDARY = 'logical_backup_restore_only; no HA/PITR/external keyring/role grants'
 
@@ -222,6 +222,19 @@ def manifest(reader, expected_migrations):
         WHERE h.head_seq<>f.n OR h.head_seq<>f.m LIMIT 1;""")
     if broken:
         raise DrillError('fact sequence/head invariant failed')
+    # Pre-0012 receipts can be unmetered. Include idle accounts and detect any
+    # outstanding metered receipt whose full account key is missing.
+    broken = reader.query("""WITH occupancy AS (
+        SELECT tenant_id,partition_id,principal_id,count(*) AS used
+        FROM oly_cell.receipts
+        WHERE admission_metered AND state IN ('accepted','running')
+        GROUP BY tenant_id,partition_id,principal_id)
+        SELECT 1 FROM oly_cell.admission_accounts a
+        FULL JOIN occupancy o USING (tenant_id,partition_id,principal_id)
+        WHERE a.pending IS DISTINCT FROM coalesce(o.used,0)
+           OR a.max_pending IS NULL OR a.pending > a.max_pending LIMIT 1;""")
+    if broken:
+        raise DrillError('admission account occupancy invariant failed')
     invalid = reader.query("""SELECT 1 FROM pg_constraint c JOIN pg_namespace n
         ON n.oid=c.connamespace WHERE n.nspname='oly_cell' AND NOT c.convalidated LIMIT 1;""")
     if invalid:
@@ -255,8 +268,9 @@ def create_database(tools, conn, prefix):
 def verify(conn, tools, report):
     expected = [[int(p.name[:4]), p.stem] for p in
                 sorted((Path(__file__).resolve().parent.parent / 'schema').glob('[0-9][0-9][0-9][0-9]_*.sql'))]
-    if not expected:
-        raise DrillError('repository schema migration chain missing')
+    if (not expected or [12, '0012_admission_quota'] not in expected or
+            [version for version, _ in expected] != list(range(1, len(expected) + 1))):
+        raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)
     report.update(boundary=BOUNDARY, tools={'paths': tools.paths, 'versions': tools.versions},
                   source={'host': conn['PGHOST'], 'port': conn['PGPORT'], 'database': conn['PGDATABASE']},

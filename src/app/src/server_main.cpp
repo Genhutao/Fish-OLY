@@ -79,7 +79,8 @@ const char* configured_cell_dsn() {
              "OLY_CELL_CONNECT_TIMEOUT_S", "OLY_CELL_STATEMENT_TIMEOUT_MS", "OLY_CELL_LOCK_TIMEOUT_MS",
              "OLY_CELL_CLIENT_QUERY_TIMEOUT_MS", "OLY_CELL_POOL_SIZE", "OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS",
              "OLY_CELL_MAX_APPEND_ATTEMPTS", "OLY_CELL_RECEIPT_RETENTION_MS", "OLY_CELL_BOOTSTRAP",
-             "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS", "OLY_CELL_PRICING_FILE"}) {
+             "OLY_CELL_REQUIRE_ADMISSION_QUOTA", "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS",
+             "OLY_CELL_PRICING_FILE"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -188,6 +189,8 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
                                              1000, 30ull * 24 * 3600 * 1000);
     cell_svc::CellServiceOptions options;
     options.store.connection_string = dsn;
+    options.store.require_admission_quota = app::startup::bool_or_default(
+        "OLY_CELL_REQUIRE_ADMISSION_QUOTA", std::getenv("OLY_CELL_REQUIRE_ADMISSION_QUOTA"));
     options.store.connect_timeout_seconds = static_cast<int>(
         size_from_env("OLY_CELL_CONNECT_TIMEOUT_S", 10, 1, 300));
     options.store.statement_timeout_ms = static_cast<int>(

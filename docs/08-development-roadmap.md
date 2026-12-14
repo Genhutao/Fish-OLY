@@ -62,13 +62,15 @@
 
 - **候选核对与恢复索引**。schema11 新增按分区和完整结果键排序的未确认后继索引，运行时仍兼容 schema10。交接核对可显式要求精确 root 证明，已验证原批次永久禁止与同身份后继安装可区分。该报告没有所有权释放或文件退役权限。
 
+- **受理额度**。schema12 按租户、分区、主体限制未终态命令数。已受理工作在收费失败、换主和提交不确定期间继续占用，直至回执终态。未计量历史积压、字节预算、受控账户发放和失效命令最终收束仍有独立要求。
+
 - **宿主运行中移交**。已支持独立的单项移交与关停合并收尾，验证停止竞态、同 ID 重试、真实 PG 单槽恢复和两份快照重开。文件退役仍需独立证明。
 
 - **固定原批次显式移交**。存储车道可调用 `take_prevented_root` 取回精确禁装批次，解除对应槽占用。单槽跨代恢复已用真实 PG 验证。陈旧后继退出和文件退役仍待解决。
 
 尚未完成：
 
-- **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
+- **N1 阶段出口**：固定费用提交点已验收，受理条数额度已实现，仍需字节预算和运维接线。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
 - **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、negative/successor 协议及文件退役、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
 - **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–10 的 18 张非空表（activation 66 行、proposal 169 行、root candidate 845 行、journal 2563 行、归档 5336381 bytes）及独立 sequence fixture 验证；schema10 独立六状态 fixture、精确后继绑定与恢复后约束检查亦通过。不覆盖 HA/PITR、外部 keyring 或 role 恢复。当前 PG 证据仅为 `local_flush`。

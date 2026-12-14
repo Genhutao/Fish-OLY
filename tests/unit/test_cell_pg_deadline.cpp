@@ -414,26 +414,30 @@ std::string hex_id(const Id& id) {
 
 // Same opt-in migration sequence as the candidate PG fixture. No database/schema
 // reset: check exact markers, apply only missing scripts on the validated deadline DSN.
+void require_deadline_migration(PGconn* control, int version, const char* name) {
+    const auto check = "SELECT candidate FROM oly_cell.schema_migrations WHERE version=" +
+        std::to_string(version);
+    auto marker = sql(control, check);
+    if (PQntuples(marker.get()) == 0) {
+        const char* source_root = std::getenv("OLY_SOURCE_ROOT");
+        std::ifstream file(std::string(source_root && *source_root ? source_root : ".") +
+                           "/schema/" + name + ".sql", std::ios::binary);
+        REQUIRE(file.good());
+        const std::string script{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        sql(control, script);
+        marker = sql(control, check);
+    }
+    REQUIRE(PQntuples(marker.get()) == 1);
+    REQUIRE(std::string_view(PQgetvalue(marker.get(), 0, 0)) == name);
+}
+
 void require_successor_schema(PGconn* control) {
-    const char* source_root = std::getenv("OLY_SOURCE_ROOT");
     for (const auto& [version, name] : std::array<std::pair<int, const char*>, 7>{{
              {2, "0002_task_runner_dispatch_guard"}, {3, "0003_dispatch_authorization"},
              {6, "0006_task_result_journal"}, {7, "0007_task_install_candidates"},
              {8, "0008_task_candidate_prevention"}, {9, "0009_task_candidate_successor_proposals"},
              {10, "0010_task_candidate_successor_installation"}}}) {
-        const auto check = "SELECT candidate FROM oly_cell.schema_migrations WHERE version=" +
-            std::to_string(version);
-        auto marker = sql(control, check);
-        if (PQntuples(marker.get()) == 0) {
-            std::ifstream file(std::string(source_root && *source_root ? source_root : ".") +
-                               "/schema/" + name + ".sql", std::ios::binary);
-            REQUIRE(file.good());
-            const std::string script{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-            sql(control, script);
-            marker = sql(control, check);
-        }
-        REQUIRE(PQntuples(marker.get()) == 1);
-        REQUIRE(std::string_view(PQgetvalue(marker.get(), 0, 0)) == name);
+        require_deadline_migration(control, version, name);
     }
     auto table = sql(control, "SELECT to_regclass('oly_cell.task_candidate_successor_proposals') IS NOT NULL,"
                              "to_regclass('oly_cell.task_candidate_successor_activations') IS NOT NULL");
@@ -581,6 +585,143 @@ TEST_CASE("PostgreSQL a lost COMMIT reply stays unknown even after real commit",
     REQUIRE(input.issuer_exists()); // Independent connection proves the write really committed.
     REQUIRE(input.provision(**opened)); // Explicit idempotent reconciliation, new connection.
     REQUIRE(proxy.connections.load() == 2);
+    REQUIRE_FALSE(proxy.failed.load());
+}
+
+TEST_CASE("PostgreSQL lost admission COMMIT reply charges and releases pending quota once",
+          "[integration][cell_pg][deadline][admission_quota]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    Fault fault = Fault::disconnect_commit;
+    SECTION("connection closes after admission commits") { fault = Fault::disconnect_commit; }
+    SECTION("admission COMMIT reply is swallowed on open TCP") { fault = Fault::commit; }
+
+    AuthorityInput input(*database);
+    require_successor_schema(input.control.get());
+    require_deadline_migration(input.control.get(), 11, "0011_task_successor_recovery_index");
+    require_deadline_migration(input.control.get(), 12, "0012_admission_quota");
+    PostgresStoreOptions direct_options;
+    direct_options.connection_string = database->conninfo;
+    auto direct = PostgresCellStore::open(direct_options);
+    REQUIRE(direct);
+    REQUIRE(input.provision(**direct));
+
+    UlidFactory ids;
+    const auto principal = PrincipalId::from_bytes(ids.next().bytes());
+    const auto binary = [](const auto& id) { return "decode('" + hex_id(id) + "','hex')"; };
+    const auto tenant = binary(input.tenant);
+    const auto stream = binary(input.stream.stream);
+    const auto partition = std::to_string(input.partition.value);
+    sql(input.control.get(), "INSERT INTO oly_cell.stream_heads (tenant_id,stream_id,partition_id,head_seq,"
+        "state_revision,policy_revision,acl_revision,lifecycle,state_schema,current_state) VALUES (" +
+        tenant + "," + stream + "," + partition + ",0,0,0,1,'active',1,''::bytea)");
+    sql(input.control.get(), "INSERT INTO oly_cell.acl (tenant_id,stream_id,principal_id,permissions,revision) "
+        "VALUES (" + tenant + "," + stream + "," + binary(principal) + ",7,1)");
+    sql(input.control.get(), "INSERT INTO oly_cell.admission_accounts (tenant_id,partition_id,principal_id,max_pending) "
+        "VALUES (" + tenant + "," + partition + "," + binary(principal) + ",1)");
+
+    auto clock = sql(input.control.get(), "SELECT oly_cell.wall_ms()");
+    const auto now = std::stoll(PQgetvalue(clock.get(), 0, 0));
+    AdmissionRequest admission;
+    admission.identity.key = {input.stream, principal, "quota.deadline", CommandId::from_bytes(ids.next().bytes())};
+    admission.identity.issuer_generation = Generation{1};
+    admission.identity.issued_at = UnixMillis{now};
+    admission.identity.admission_until = UnixMillis{now + 60000};
+    admission.identity.authentication = sha256(std::vector<std::byte>{std::byte{0x41}});
+    admission.digest = {request_digest_version, sha256(std::vector<std::byte>{std::byte{0x42}})};
+    admission.guard = {input.partition, input.epoch, {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 6};
+    admission.now = UnixMillis{now};
+    admission.canonical_input = {std::byte{0x43}};
+
+    // Observe the account and the exact receipt in one snapshot, outside the tested pool.
+    ConnectionOwner observer(PQconnectdb((database->conninfo +
+        " connect_timeout=2 sslmode=disable gssencmode=disable").c_str()), &PQfinish);
+    REQUIRE(observer);
+    REQUIRE(PQstatus(observer.get()) == CONNECTION_OK);
+    const auto snapshot = [&](const AdmissionRequest& request, int pending, std::string_view state) {
+        auto row = sql(observer.get(), "SELECT a.pending,r.state,r.admission_metered,encode(r.request_digest,'hex'),"
+            "row_to_json(r)::text FROM oly_cell.admission_accounts a LEFT JOIN oly_cell.receipts r "
+            "ON r.tenant_id=a.tenant_id AND r.partition_id=a.partition_id AND r.principal_id=a.principal_id "
+            "AND r.stream_id=" + stream + " AND r.action='quota.deadline' AND r.command_id=" +
+            binary(request.identity.key.command) + " WHERE a.tenant_id=" + tenant + " AND a.partition_id=" +
+            partition + " AND a.principal_id=" + binary(principal) + " AND a.max_pending=1");
+        REQUIRE(PQntuples(row.get()) == 1);
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 0)) == std::to_string(pending));
+        if (state.empty()) {
+            REQUIRE(PQgetisnull(row.get(), 0, 1));
+            return std::string{};
+        }
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 1)) == state);
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 2)) == "t");
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 3)) == hex_bytes(request.digest.hash.bytes));
+        return std::string(PQgetvalue(row.get(), 0, 4));
+    };
+    snapshot(admission, 0, {});
+
+    DeadlineProxy proxy(*database);
+    auto opened = PostgresCellStore::open(proxy.options());
+    REQUIRE(opened);
+    REQUIRE(proxy.commit_requests.load() == 0);
+    proxy.arm(fault);
+    const auto start = std::chrono::steady_clock::now();
+    const auto lost = (*opened)->admit(admission);
+    require_bounded(start);
+    REQUIRE(std::holds_alternative<UnknownCommit>(lost));
+    REQUIRE(std::get<UnknownCommit>(lost).key == admission.identity.key);
+    REQUIRE(std::get<UnknownCommit>(lost).observation_error.code == "cell.commit_unknown");
+    REQUIRE(proxy.hit.load());
+    REQUIRE(proxy.commit_complete.load());
+    REQUIRE(proxy.commit_requests.load() == 1);
+    REQUIRE(proxy.connections.load() == 1);
+    REQUIRE_FALSE(proxy.failed.load());
+
+    // Before any retry the lost COMMIT has already filled the only slot.
+    const auto accepted = snapshot(admission, 1, "accepted");
+    const auto retry = (*opened)->admit(admission);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(retry));
+    const auto& replay = std::get<ConfirmedReceipt>(retry);
+    REQUIRE(replay.replayed);
+    REQUIRE(replay.receipt.state == CommandState::accepted);
+    REQUIRE(validate_retry(replay.receipt, admission.identity, admission.digest));
+    REQUIRE(proxy.connections.load() == 2);
+    REQUIRE(proxy.commit_requests.load() == 2);
+    REQUIRE(snapshot(admission, 1, "accepted") == accepted);
+
+    CommitBatch batch;
+    batch.identity = admission.identity;
+    batch.digest = admission.digest;
+    batch.guard = admission.guard;
+    batch.now = admission.now;
+    batch.result_code = "quota-ok";
+    batch.result = {std::byte{0x44}};
+    batch.retain_until = UnixMillis{now + 86400000};
+    const auto commit = [&](bool replayed) {
+        const auto outcome = (*opened)->commit(batch);
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(outcome));
+        const auto& confirmed = std::get<ConfirmedReceipt>(outcome);
+        REQUIRE(confirmed.replayed == replayed);
+        REQUIRE(confirmed.receipt.state == CommandState::committed);
+        REQUIRE(validate_retry(confirmed.receipt, batch.identity, batch.digest));
+        REQUIRE(confirmed.receipt.result == batch.result);
+    };
+    commit(false);
+    const auto terminal = snapshot(admission, 0, "committed");
+    commit(true);
+    REQUIRE(snapshot(admission, 0, "committed") == terminal);
+
+    // Refill the slot so even a double release clamped at zero would be observable.
+    auto next = admission;
+    next.identity.key.command = CommandId::from_bytes(ids.next().bytes());
+    const auto refill = (*opened)->admit(next);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(refill));
+    REQUIRE_FALSE(std::get<ConfirmedReceipt>(refill).replayed);
+    const auto pending = snapshot(next, 1, "accepted");
+    commit(true);
+    REQUIRE(snapshot(next, 1, "accepted") == pending);
+    REQUIRE(snapshot(admission, 1, "committed") == terminal);
+    batch.identity = next.identity;
+    commit(false);
+    snapshot(next, 0, "committed");
     REQUIRE_FALSE(proxy.failed.load());
 }
 

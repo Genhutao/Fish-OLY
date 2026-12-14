@@ -467,6 +467,33 @@ FixedPricingPolicy fixed_policy(std::int64_t now) {
               {"message.v1", "credit", 3}, {"member.v1", "credit", 5}}}};
 }
 
+void apply_admission_quota_schema(PGconn* conn) {
+    const char* schema_file = std::getenv("OLY_PG_SCHEMA_FILE");
+    const char* root = std::getenv("OLY_SOURCE_ROOT");
+    std::string directory = std::string(root && *root ? root : ".") + "/schema/";
+    if (schema_file && *schema_file) {
+        const std::string path = schema_file;
+        directory = path.substr(0, path.find_last_of("/\\") + 1);
+    }
+    for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
+                             "0006_task_result_journal", "0007_task_install_candidates",
+                             "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
+                             "0010_task_candidate_successor_installation",
+                             "0011_task_successor_recovery_index", "0012_admission_quota"}) {
+        Args args;
+        args.add(name);
+        auto installed = run_params(conn, "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1",
+                                    args);
+        if (PQntuples(installed) == 1) continue;
+        const auto path = directory + name + ".sql";
+        INFO("required migration: " << path);
+        std::ifstream file(path, std::ios::binary);
+        REQUIRE(file.good());
+        const std::string script{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        run_sql(conn, script.c_str());
+    }
+}
+
 void seed_quota(Fixture& fixture, const StreamKey& stream, PrincipalId payer,
                 std::int64_t limit) {
     Args args;
@@ -720,6 +747,99 @@ TEST_CASE("N1 quota failures roll back message and member business commits",
     REQUIRE(std::holds_alternative<AppendResult>(service->change_member(member_change)));
     require_quota(*fixture, stream, creator, 8);
     require_charge_count(*fixture, stream, 2);
+}
+
+TEST_CASE("N1 fixed charge failure holds admission until the funded command commits once",
+          "[cell_svc][n1][pricing][admission_quota][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    apply_admission_quota_schema(fixture->conn);
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto member = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto service = fixture->make_service(seed.now_ms, fixed_policy(seed.now_ms));
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, member);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    seed_quota(*fixture, stream, creator, 2); // A message costs 3 credits.
+    Args account;
+    account.add_id(stream.tenant);
+    account.add_i32(static_cast<std::int32_t>(partition_for(stream).value));
+    account.add_id(creator);
+    auto inserted = run_params(fixture->conn,
+        "INSERT INTO oly_cell.admission_accounts (tenant_id, partition_id, principal_id, max_pending) "
+        "VALUES ($1, $2, $3, 1) RETURNING pending", account);
+    REQUIRE(PQntuples(inserted) == 1);
+    REQUIRE(i64_at(inserted, 0, 0) == 0);
+
+    const auto message = make_append_request(*fixture, stream, creator, "fund later");
+    const auto other = make_append_request(*fixture, stream, creator, "new command");
+    Args commands;
+    commands.add_id(stream.tenant);
+    commands.add_id(stream.stream);
+    commands.add_id(creator);
+    commands.add_id(message.command);
+    commands.add_id(other.command);
+    const auto require_admission = [&](const char* state, std::int64_t pending) {
+        auto rows = run_params(fixture->conn,
+            "SELECT a.pending, r.admission_metered, r.state::text, i.state::text, "
+            "(SELECT count(*) FROM oly_cell.receipts WHERE tenant_id=$1 AND stream_id=$2 AND command_id=$5), "
+            "(SELECT count(*) FROM oly_cell.inbox WHERE tenant_id=$1 AND stream_id=$2 AND command_id=$5) "
+            "FROM oly_cell.receipts r JOIN oly_cell.inbox i "
+            "USING (tenant_id, stream_id, principal_id, action, command_id) "
+            "JOIN oly_cell.admission_accounts a USING (tenant_id, partition_id, principal_id) "
+            "WHERE r.tenant_id=$1 AND r.stream_id=$2 AND r.principal_id=$3 "
+            "AND r.action='message.send' AND r.command_id=$4", commands);
+        REQUIRE(PQntuples(rows) == 1);
+        REQUIRE(i64_at(rows, 0, 0) == pending);
+        REQUIRE(text_at(rows, 0, 1) == "t");
+        REQUIRE(text_at(rows, 0, 2) == state);
+        REQUIRE(text_at(rows, 0, 3) == state);
+        REQUIRE(i64_at(rows, 0, 4) == 0);
+        REQUIRE(i64_at(rows, 0, 5) == 0);
+    };
+
+    auto failed = service->append_message(message);
+    REQUIRE(std::holds_alternative<NotCommitted>(failed));
+    REQUIRE(std::get<NotCommitted>(failed).reason.code == "cell.quota_exhausted");
+    require_admission("accepted", 1);
+    require_quota(*fixture, stream, creator, 0);
+    require_charge_count(*fixture, stream, 0);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+
+    // Fund both messages so only the occupied admission slot can block the new key.
+    run_params(fixture->conn,
+        "UPDATE oly_cell.quota_accounts SET limit_amount=100 "
+        "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 AND unit='credit'", account);
+    auto denied = service->append_message(other);
+    REQUIRE(std::holds_alternative<NotCommitted>(denied));
+    REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.admission_quota_exhausted");
+    require_admission("accepted", 1);
+    require_quota(*fixture, stream, creator, 0);
+    require_charge_count(*fixture, stream, 0);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 1);
+
+    auto retried = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(retried));
+    const auto& committed = std::get<AppendResult>(retried);
+    REQUIRE(committed.receipt.identity.key.command == message.command);
+    REQUIRE(committed.receipt.state == CommandState::committed);
+    const auto ticket = require_fixed_charge(*fixture, committed.receipt, 3);
+    require_admission("committed", 0);
+    require_quota(*fixture, stream, creator, 3);
+    require_charge_count(*fixture, stream, 1);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
+
+    auto replay = service->append_message(message);
+    REQUIRE(std::holds_alternative<AppendResult>(replay));
+    const auto& repeated = std::get<AppendResult>(replay);
+    REQUIRE(repeated.replayed);
+    REQUIRE(require_fixed_charge(*fixture, repeated.receipt, 3) == ticket);
+    require_admission("committed", 0);
+    require_quota(*fixture, stream, creator, 3);
+    require_charge_count(*fixture, stream, 1);
+    REQUIRE(head_field(fixture->conn, stream, "head_seq") == 2);
 }
 
 TEST_CASE("N1 priced actions and current ACL cannot bypass or incur unauthorized fees",

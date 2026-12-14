@@ -4921,7 +4921,7 @@ unsigned status_for(const Error& e) {
         return 409;
     }
     if (e.code == "cell.retry_budget_exhausted" || e.code == "cell.receipt_capacity" ||
-        e.code == "cell.commit_too_large") return 429;
+        e.code == "cell.commit_too_large" || e.code == "cell.admission_quota_exhausted") return 429;
     return 503;
 }
 

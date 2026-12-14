@@ -663,6 +663,21 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
     auto dispatch_authorization = bool_at(capability->get(), 0, 0);
     if (!dispatch_authorization) return unexpected(dispatch_authorization.error());
     connection->dispatch_authorization = *dispatch_authorization;
+    if (options.require_admission_quota) {
+        auto quota = simple_query(*connection,
+            "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=12 "
+            "AND candidate='0012_admission_quota') AND "
+            "to_regclass('oly_cell.admission_accounts') IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM pg_attribute WHERE attrelid='oly_cell.receipts'::regclass "
+            "AND attname='admission_metered' AND NOT attisdropped) AND "
+            "(SELECT count(*) FROM pg_trigger WHERE tgrelid='oly_cell.receipts'::regclass "
+            "AND tgname IN ('receipt_admission_marker','receipt_admission_account') "
+            "AND tgenabled IN ('O','A'))=2");
+        if (!quota) return unexpected(quota.error());
+        auto ready = bool_at(quota->get(), 0, 0);
+        if (!ready) return unexpected(ready.error());
+        if (!*ready) return unexpected(err("cell.schema_upgrade_required", "admission quota requires migration 0012"));
+    }
     return connection;
 }
 
@@ -2798,14 +2813,27 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         request.execution_deadline
             ? std::optional<std::int64_t>{request.execution_deadline->value}
             : std::optional<std::int64_t>{});
-    const std::string insert_sql = lease->connection().dispatch_authorization
-                                       ? authorized_receipt_insert_sql() : kReceiptInsertSql;
+    // The receipt trigger chooses the account and charges it in this transaction.
+    // Strict admission checks that decision on the inserted row, without a separate
+    // account probe racing provisioning or affecting the existing-receipt branch.
+    static const std::string authorized = authorized_receipt_insert_sql();
+    static const std::string metered = authorized + ", admission_metered";
+    const bool require_quota = lease->options().require_admission_quota;
+    const char* insert_sql = kReceiptInsertSql;
     if (lease->connection().dispatch_authorization) {
+        insert_sql = require_quota ? metered.c_str() : authorized.c_str();
         insert_params.add_i64(static_cast<std::int64_t>(request.guard.required_permissions));
+    } else if (require_quota) {
+        return reject(err("cell.schema_upgrade_required"));
     }
-    auto inserted = exec_params(conn, insert_sql.c_str(), insert_params);
+    auto inserted = exec_params(conn, insert_sql, insert_params);
     if (!inserted) return reject(inserted.error());
     if (PQntuples(*inserted) != 1) return reject(err("cell.storage_error", "receipt insert returned no row"));
+    if (require_quota) {
+        auto charged = bool_at(inserted->get(), 0, 1);
+        if (!charged) return reject(charged.error());
+        if (!*charged) return reject(err("cell.admission_quota_missing"));
+    }
     auto accepted_at = i64_at(inserted->get(), 0, 0);
     if (!accepted_at) return reject(accepted_at.error());
 
