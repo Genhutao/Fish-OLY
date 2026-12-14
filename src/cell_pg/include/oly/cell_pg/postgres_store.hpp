@@ -60,6 +60,10 @@ struct AuthorityQuota {
     std::string unit;
     std::int64_t limit_amount{};
 };
+struct AuthorityAdmissionAccount {
+    PrincipalId principal;
+    std::int64_t max_pending{};
+};
 struct AuthorityProvisionRequest {
     TenantId tenant;
     PartitionId partition;
@@ -69,6 +73,8 @@ struct AuthorityProvisionRequest {
     IdentitySigningKey signing_key;
     std::string issuer_key_reference;
     std::vector<AuthorityQuota> quotas; // At most 64 unique (principal, unit) accounts.
+    // At most 64 unique principals. Empty retains the original v1 provision digest.
+    std::vector<AuthorityAdmissionAccount> admission_accounts;
 };
 struct AuthorityProvisioned {
     RequestDigest digest;

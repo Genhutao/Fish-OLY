@@ -302,7 +302,15 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 配置解析和全量校验先于发布，形成单一不可变 revision。期望修订、发布与各域 applied revision 分开；失败无部分偷偷生效。无法跨域瞬时原子切换时使用显式 prepare/activate 和生效边界，客户端可以查询进度及失败；安全规则在各权威写入点验证版本，不要求唤醒全部休眠世界。审计保留变更摘要与来源，避免泄露凭据。
 
-`705a036` 已提交受控权威发放，迁移 `0005_authority_provision.sql` 与 `provision_authority` 已实现：partition、issuer 与最多 64 项 quota 在同一事务内发放，issuer 绑定由实际 key material 计算的 fingerprint。完整命令身份和完整请求 digest 持久记录，原请求可幂等 replay，同身份异摘要拒绝；既有 quota 的 used/reserved 不重置。旧 issuer 的 NULL fingerprint 按 `cell.issuer_unverified` 拒绝，不能自动补认可信；提交 unknown 必须按原命令身份和原请求核对，不创建新请求。`1b1c91f` 严格 CLI 已编译并通过专项验收，格式与示例见 README，证据见 09。数据库 role isolation 未实现，生产入口仍 demo-only。
+#### 受控权威发放
+
+`705a036` 的 `provision_authority` 与 `1b1c91f` 的严格 CLI 是 schema5 发放基线，专项验收见 09。受理账户发放沿用同一事务与 CLI，专项验收见 09。[README 发放示例](../README.md#受控权威发放) 使用 JSON schema 1。
+
+- **输入与版本**。必填 `quotas` 按 `(principal, unit)` 唯一，可选 `admission_accounts` 按完整非 nil `principal` 唯一。两组各最多 64 项，可包含同一主体。受理上限 `max_pending` 是非负 int64，零表示不允许新增计量占用。省略受理数组与 `[]` 等价，仍兼容数据库 schema5。非空要求 schema12，即使未开启严格受理模式也要检查迁移 0012 记录、账户保护触发器、回执的布尔列 `admission_metered` 及两个计量触发器。检查发现条件不满足时返回 `cell.schema_upgrade_required`。
+- **身份与摘要**。`authority_provisions` 按 `(tenant_id, partition_id, command_id)` 持久记录发放摘要。存储端重新计算 v1 SHA-256 摘要。受理数组为空时编码仍止于费用额度，旧摘要逐字节不变。非空时追加域标识 `oly.authority.admission_accounts.v1`、条数及按完整主体 ID 排序的 `(principal, max_pending)`，保留上限的全部 64 位。重排不影响摘要。摘要比对先于 schema12 检查，因此即使在 schema5 上给旧命令追加受理账户，也优先返回 `cell.identity_conflict`。签发者指纹由实际密钥材料计算，旧 NULL 指纹仍按 `cell.issuer_unverified` 拒绝。
+- **原子性与重放**。发放记录、分区归属、签发者、费用账户与受理账户共用一个事务，任一冲突回滚本次全部写入。新命令按 `(tenant_id, partition_id, principal_id)` 创建缺失的受理账户，初始 `pending` 为 0。已有账户必须匹配 `max_pending`。同身份同摘要重放仍核对所列账户，缺行不补建。上限不符或重放缺行均返回 `cell.admission_quota_conflict`。新命令和重放均不重置 `pending`、`used_amount` 或 `reserved_amount`。提交结果未知时按原命令、完整请求与原密钥材料核对。
+
+该接口只创建或核对所列账户，不调额、不删除、不追溯计量旧回执。受理额度限制分区内的命令条数，不提供字节预算或跨分区总额度。数据库角色隔离未实现，生产入口仍 demo-only。
 
 ### 8.3 服务生命周期与观测
 

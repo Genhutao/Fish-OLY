@@ -598,6 +598,24 @@ Result<std::string> read_instance_identifier(PgConn& conn) {
     return "degraded/instance-identifier-unavailable";
 }
 
+Result<void> require_admission_schema(PgConn& conn) {
+    auto quota = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=12 "
+        "AND candidate='0012_admission_quota') AND EXISTS ("
+        "SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('oly_cell.admission_accounts') "
+        "AND tgname='admission_account_guard' AND tgenabled IN ('O','A')) AND EXISTS ("
+        "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('oly_cell.receipts') "
+        "AND attname='admission_metered' AND atttypid='boolean'::regtype AND NOT attisdropped) AND "
+        "(SELECT count(*) FROM pg_trigger WHERE tgrelid=to_regclass('oly_cell.receipts') "
+        "AND tgname IN ('receipt_admission_marker','receipt_admission_account') "
+        "AND tgenabled IN ('O','A'))=2");
+    if (!quota) return unexpected(quota.error());
+    auto ready = bool_at(quota->get(), 0, 0);
+    if (!ready) return unexpected(ready.error());
+    if (!*ready) return unexpected(err("cell.schema_upgrade_required", "admission quota requires migration 0012"));
+    return {};
+}
+
 Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& options) {
     const std::string timeout = std::to_string(std::max(1, options.connect_timeout_seconds));
     const char* keys[] = {"dbname", "connect_timeout", "application_name", "client_encoding", nullptr};
@@ -671,19 +689,8 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
     if (!synchronous) return unexpected(synchronous.error());
     connection->synchronous_genesis = *synchronous;
     if (options.require_admission_quota) {
-        auto quota = simple_query(*connection,
-            "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=12 "
-            "AND candidate='0012_admission_quota') AND "
-            "to_regclass('oly_cell.admission_accounts') IS NOT NULL AND EXISTS ("
-            "SELECT 1 FROM pg_attribute WHERE attrelid='oly_cell.receipts'::regclass "
-            "AND attname='admission_metered' AND NOT attisdropped) AND "
-            "(SELECT count(*) FROM pg_trigger WHERE tgrelid='oly_cell.receipts'::regclass "
-            "AND tgname IN ('receipt_admission_marker','receipt_admission_account') "
-            "AND tgenabled IN ('O','A'))=2");
+        auto quota = require_admission_schema(*connection);
         if (!quota) return unexpected(quota.error());
-        auto ready = bool_at(quota->get(), 0, 0);
-        if (!ready) return unexpected(ready.error());
-        if (!*ready) return unexpected(err("cell.schema_upgrade_required", "admission quota requires migration 0012"));
     }
     return connection;
 }
@@ -6372,6 +6379,44 @@ bool provision_text_valid(std::string_view text, std::size_t limit) {
     return !text.empty() && text.size() <= limit && text.find('\0') == std::string_view::npos;
 }
 
+// The caller already holds the partition and issuer locks. Use at most two
+// parameterized statements regardless of the number of admission accounts.
+Result<void> provision_admission_accounts(PgConn& conn, const AuthorityProvisionRequest& request,
+                                          bool replayed) {
+    Params params;
+    params.add_id(request.tenant);
+    params.add_i32(static_cast<std::int32_t>(request.partition.value));
+    std::string accounts = "WITH desired(principal_id,max_pending) AS (VALUES ";
+    for (const auto& account : request.admission_accounts) {
+        const auto n = params.size();
+        if (n != 2) accounts += ',';
+        accounts += "($" + std::to_string(n + 1) + "::bytea,$" + std::to_string(n + 2) + "::bigint)";
+        params.add_id(account.principal);
+        params.add_i64(account.max_pending);
+    }
+    accounts += ") ";
+    if (!replayed) {
+        const auto insert = accounts +
+            "INSERT INTO oly_cell.admission_accounts(tenant_id,partition_id,principal_id,max_pending) "
+            "SELECT $1::bytea,$2::integer,principal_id,max_pending FROM desired ORDER BY principal_id "
+            "ON CONFLICT (tenant_id,partition_id,principal_id) DO NOTHING";
+        auto created = exec_params(conn, insert.c_str(), params);
+        if (!created) return unexpected(created.error());
+    }
+    // Never repair a replay or overwrite pending usage. Both inputs have unique
+    // principals, so a complete match proves every requested limit is present.
+    const auto verify = accounts +
+        "SELECT 1 FROM oly_cell.admission_accounts a JOIN desired d "
+        "ON a.principal_id=d.principal_id AND a.max_pending=d.max_pending "
+        "WHERE a.tenant_id=$1::bytea AND a.partition_id=$2::integer "
+        "ORDER BY a.principal_id FOR UPDATE OF a";
+    auto rows = exec_params(conn, verify.c_str(), params);
+    if (!rows) return unexpected(rows.error());
+    if (static_cast<std::size_t>(PQntuples(*rows)) != request.admission_accounts.size())
+        return unexpected(err("cell.admission_quota_conflict"));
+    return {};
+}
+
 } // namespace
 
 Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest& request) {
@@ -6380,7 +6425,7 @@ Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest
         request.partition.value >= virtual_partition_count || request.epoch.value <= 0 ||
         key.generation.value <= 0 || key.issue_from.value < 0 || key.issue_until <= key.issue_from ||
         key.max_window_ms <= 0 || !provision_text_valid(request.issuer_key_reference, 256) ||
-        request.quotas.size() > 64) {
+        request.quotas.size() > 64 || request.admission_accounts.size() > 64) {
         return unexpected(err("cell.invalid_authority", "invalid authority provisioning input"));
     }
     auto quotas = request.quotas;
@@ -6412,6 +6457,21 @@ Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest
         provision_id(bytes, quota.principal);
         provision_text(bytes, quota.unit);
         provision_u64(bytes, static_cast<std::uint64_t>(quota.limit_amount));
+    }
+    // Omit the extension entirely for legacy commands, including explicit [].
+    if (!request.admission_accounts.empty()) {
+        auto accounts = request.admission_accounts;
+        std::ranges::sort(accounts, {}, &AuthorityAdmissionAccount::principal);
+        provision_text(bytes, "oly.authority.admission_accounts.v1");
+        provision_u64(bytes, accounts.size());
+        PrincipalId previous;
+        for (const auto& account : accounts) {
+            if (account.principal.is_nil() || account.principal == previous || account.max_pending < 0)
+                return unexpected(err("cell.invalid_authority", "invalid or duplicate admission account"));
+            provision_id(bytes, account.principal);
+            provision_u64(bytes, static_cast<std::uint64_t>(account.max_pending));
+            previous = account.principal;
+        }
     }
     return RequestDigest{1, sha256(bytes)};
 }
@@ -6473,6 +6533,11 @@ AuthorityProvisionOutcome PostgresCellStore::provision_authority(
     if (!saved_hash) return fail(saved_hash.error());
     if (*saved_version != digest->version || *saved_hash != digest->hash) {
         return fail(err("cell.identity_conflict", "provision command has different parameters"));
+    }
+    // Preserve conflict precedence for legacy commands even on a schema 5 database.
+    if (!request.admission_accounts.empty()) {
+        auto admission = require_admission_schema(conn);
+        if (!admission) return fail(admission.error());
     }
 
     Params owner_args;
@@ -6544,6 +6609,8 @@ AuthorityProvisionOutcome PostgresCellStore::provision_authority(
         return fail(err("cell.issuer_conflict", "existing issuer does not exactly match provision request"));
     }
 
+    // The partition UPDATE lock excludes business commits, which may acquire
+    // these two kinds of account locks in the opposite order at terminalization.
     auto quotas = request.quotas;
     std::sort(quotas.begin(), quotas.end(), provision_quota_less);
     for (const auto& quota : quotas) {
@@ -6572,6 +6639,10 @@ AuthorityProvisionOutcome PostgresCellStore::provision_authority(
         auto limit = i64_at(existing->get(), 0, 0);
         if (!limit) return fail(limit.error());
         if (*limit != quota.limit_amount) return fail(err("cell.quota_conflict", "initial quota limit differs"));
+    }
+    if (!request.admission_accounts.empty()) {
+        auto provisioned = provision_admission_accounts(conn, request, replayed);
+        if (!provisioned) return fail(provisioned.error());
     }
     auto committed = try_commit(conn);
     if (committed.drop_connection) lease->drop_connection();

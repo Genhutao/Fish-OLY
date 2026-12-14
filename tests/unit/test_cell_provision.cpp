@@ -1,17 +1,21 @@
-// Real PostgreSQL tests require OLY_PG_DSN and migrations 0001..0005 already applied.
-// This fixture never applies migrations; use a disposable integration database.
+// Real PostgreSQL tests require OLY_PG_DSN pointing at a disposable integration database.
+// Original tests expect 0001..0005. Admission provisioning loads missing migrations after 0001 through 0012.
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include <oly/cell_pg/postgres_store.hpp>
+#include <oly/core/hash.hpp>
 #include <oly/core/ulid.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <barrier>
 #include <cstdlib>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -73,18 +77,40 @@ void require_rejected(const AuthorityProvisionOutcome& outcome, const std::strin
     REQUIRE(std::holds_alternative<NotCommitted>(outcome));
     REQUIRE(std::get<NotCommitted>(outcome).reason.code == code);
 }
+void ensure_admission_schema(PGconn* conn) {
+    REQUIRE(scalar(conn, "SELECT count(*) FROM oly_cell.schema_migrations WHERE version=1 "
+                         "AND candidate='0001_cell_kernel_v1'") == 1);
+    const char* root = std::getenv("OLY_SOURCE_ROOT");
+    for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
+                             "0004_task_recovery_scan", "0005_authority_provision",
+                             "0006_task_result_journal", "0007_task_install_candidates",
+                             "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
+                             "0010_task_candidate_successor_installation",
+                             "0011_task_successor_recovery_index", "0012_admission_quota"}) {
+        if (scalar(conn, std::string("SELECT count(*) FROM oly_cell.schema_migrations WHERE candidate='") +
+                         name + "'") == 1) continue;
+        INFO("required migration: " << name);
+        std::ifstream file(std::string(root && *root ? root : ".") + "/schema/" + name + ".sql",
+                           std::ios::binary);
+        REQUIRE(file.good());
+        sql(conn, std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()});
+    }
+}
+
 struct Fixture {
     Connection connection;
     std::unique_ptr<PostgresCellStore> store;
     AuthorityProvisionRequest request;
+    bool retain_stream{}; // ACLs cannot be deleted and receipts must outlive their admission window.
 
-    static std::unique_ptr<Fixture> open() {
+    static std::unique_ptr<Fixture> open(bool admission = false) {
         const char* dsn = std::getenv("OLY_PG_DSN");
         if (!dsn || !*dsn) return nullptr;
         auto fixture = std::make_unique<Fixture>();
         fixture->connection.reset(PQconnectdb(dsn));
         REQUIRE(fixture->connection);
         REQUIRE(PQstatus(fixture->connection.get()) == CONNECTION_OK);
+        if (admission) ensure_admission_schema(fixture->connection.get());
         REQUIRE(scalar(fixture->connection.get(),
             "SELECT count(*) FROM oly_cell.schema_migrations WHERE version=5 "
             "AND candidate='0005_authority_provision'") == 1);
@@ -95,6 +121,7 @@ struct Fixture {
         PostgresStoreOptions options;
         options.connection_string = dsn;
         options.pool_size = 2;
+        options.require_admission_quota = admission;
         auto opened = PostgresCellStore::open(std::move(options));
         REQUIRE(opened);
         fixture->store = std::move(*opened);
@@ -106,10 +133,22 @@ struct Fixture {
         return scalar(connection.get(), "SELECT count(*) FROM oly_cell." + table + " WHERE " +
                       (table == "partitions" ? partition_scope() : tenant_scope()));
     }
+    std::string admission_scope(PrincipalId principal) const {
+        return tenant_scope() + " AND " + partition_scope() + " AND principal_id=" + sql_id(principal);
+    }
+    void require_account(PrincipalId principal, std::int64_t limit, std::int64_t pending) const {
+        REQUIRE(scalar(connection.get(), "SELECT count(*) FROM oly_cell.admission_accounts WHERE " +
+            admission_scope(principal) + " AND max_pending=" + std::to_string(limit) +
+            " AND pending=" + std::to_string(pending)) == 1);
+    }
     ~Fixture() {
         store.reset();
-        if (!connection || request.tenant.is_nil()) return;
+        if (!connection || request.tenant.is_nil() || retain_stream) return;
         // Best-effort cleanup restricted to generated identities and the selected free partition.
+        if (!request.admission_accounts.empty()) {
+            SqlResult removed(PQexec(connection.get(), ("DELETE FROM oly_cell.admission_accounts WHERE " +
+                tenant_scope() + " AND pending=0").c_str()));
+        }
         for (const char* table : {"authority_provisions", "quota_accounts", "identity_issuers"}) {
             SqlResult ignored(PQexec(connection.get(), ("DELETE FROM oly_cell." + std::string(table) +
                 " WHERE " + tenant_scope()).c_str()));
@@ -118,6 +157,26 @@ struct Fixture {
             partition_scope() + " AND cell_id=" + sql_id(request.cell)).c_str()));
     }
 };
+
+// Distinct full-width principals with the same 64-bit prefix, in known sort order.
+Ulid::Bytes numbered_id(unsigned value) {
+    Ulid::Bytes bytes{};
+    bytes.back() = static_cast<std::byte>(value);
+    return bytes;
+}
+PrincipalId principal_for(unsigned value) {
+    return PrincipalId::from_bytes(numbered_id(value));
+}
+void require_provisioned(const AuthorityProvisionOutcome& outcome, const AuthorityProvisionRequest& request,
+                         bool replayed) {
+    if (const auto* failure = std::get_if<NotCommitted>(&outcome)) FAIL(failure->reason.code);
+    const auto* success = std::get_if<AuthorityProvisioned>(&outcome);
+    REQUIRE(success != nullptr);
+    REQUIRE(success->replayed == replayed);
+    const auto digest = digest_authority_provision(request);
+    REQUIRE(digest);
+    REQUIRE(success->digest == *digest);
+}
 } // namespace
 
 TEST_CASE("authority provision canonical digest validates scope and unique quota accounts",
@@ -165,6 +224,296 @@ TEST_CASE("authority provision canonical digest validates scope and unique quota
     REQUIRE(digest_authority_provision(changed));
     changed.quotas.push_back({request.quotas.front().principal, "too-many", 0});
     REQUIRE_FALSE(digest_authority_provision(changed));
+}
+
+TEST_CASE("empty admission accounts preserve the pre-admission v1 authority digest",
+          "[cell_pg][provision][unit][admission_provision]") {
+    auto request = request_for_test();
+    request.tenant = TenantId::from_bytes(numbered_id(1));
+    request.command = CommandId::from_bytes(numbered_id(2));
+    request.cell = CellId::from_bytes(numbered_id(3));
+    request.quotas = {{principal_for(4), "a", 100}, {principal_for(4), "z", 200}};
+    REQUIRE(request.admission_accounts.empty());
+    const auto digest = digest_authority_provision(request);
+    REQUIRE(digest);
+    REQUIRE(digest->version == 1);
+    // Frozen v1 encoding ends immediately after the final monetary quota.
+    REQUIRE(digest->hash.str() == "3403f0088c18fde236c3f4ae72c002928dd5182714d1870b3d5df7673af0f6e0");
+}
+
+TEST_CASE("authority digest binds each admission principal to its full limit independent of order",
+          "[cell_pg][provision][unit][admission_provision]") {
+    auto request = request_for_test();
+    const auto empty = digest_authority_provision(request);
+    REQUIRE(empty);
+    request.admission_accounts = {{principal_for(1), 0}, {principal_for(2), 7}};
+    const auto original = digest_authority_provision(request);
+    REQUIRE(original);
+    REQUIRE(*original != *empty);
+    std::reverse(request.admission_accounts.begin(), request.admission_accounts.end());
+    const auto reordered = digest_authority_provision(request);
+    REQUIRE(reordered);
+    REQUIRE(*reordered == *original);
+
+    const auto differs = [&](const AuthorityProvisionRequest& changed) {
+        const auto digest = digest_authority_provision(changed);
+        REQUIRE(digest);
+        REQUIRE(*digest != *original);
+    };
+    auto changed = request;
+    changed.admission_accounts[0].max_pending += (std::int64_t{1} << 32);
+    differs(changed);
+    changed = request;
+    changed.admission_accounts[0].principal = principal_for(3);
+    differs(changed);
+    changed = request;
+    std::swap(changed.admission_accounts[0].max_pending, changed.admission_accounts[1].max_pending);
+    differs(changed);
+    changed = request;
+    changed.admission_accounts.pop_back(); // A zero-capacity account is distinct from no account.
+    differs(changed);
+    changed = request;
+    changed.quotas.front().limit_amount++;
+    differs(changed);
+}
+
+TEST_CASE("authority digest accepts 64 admission principals and rejects invalid accounts",
+          "[cell_pg][provision][unit][admission_provision]") {
+    auto request = request_for_test();
+    const auto invalid = [&] {
+        const auto digest = digest_authority_provision(request);
+        REQUIRE_FALSE(digest);
+        REQUIRE(digest.error().code == "cell.invalid_authority");
+    };
+    for (unsigned i = 1; i <= 64; ++i) request.admission_accounts.push_back({principal_for(i), 0});
+    REQUIRE(digest_authority_provision(request)); // Independent of the monetary quotas.
+    request.admission_accounts.push_back({principal_for(65), 1});
+    invalid();
+    request.admission_accounts = {{principal_for(1), 2}, {principal_for(2), 3}, {principal_for(1), 2}};
+    invalid();
+    request.admission_accounts.back().max_pending = 4;
+    invalid();
+    request.admission_accounts = {{PrincipalId{}, 1}};
+    invalid();
+    request.admission_accounts = {{principal_for(1), -1}};
+    invalid();
+}
+
+TEST_CASE("admission provisioning commits all accounts and enforces the original command on replay",
+          "[integration][cell_pg][provision][admission_provision]") {
+    auto f = Fixture::open(true);
+    if (!f) SKIP("OLY_PG_DSN not configured");
+    auto& request = f->request;
+    const auto a = principal_for(1);
+    const auto b = principal_for(2);
+    request.admission_accounts = {{b, 0}, {a, 7}};
+    auto invalid = request;
+    invalid.admission_accounts.push_back({b, 1});
+    require_rejected(f->store->provision_authority(invalid), "cell.invalid_authority");
+    invalid = request;
+    invalid.admission_accounts.front().max_pending = -1;
+    require_rejected(f->store->provision_authority(invalid), "cell.invalid_authority");
+    REQUIRE(f->count("authority_provisions") == 0);
+    REQUIRE(f->count("partitions") == 0);
+    require_provisioned(f->store->provision_authority(request), request, false);
+    REQUIRE(f->count("partitions") == 1);
+    REQUIRE(f->count("identity_issuers") == 1);
+    REQUIRE(f->count("quota_accounts") == 2);
+    REQUIRE(f->count("admission_accounts") == 2);
+    REQUIRE(f->count("authority_provisions") == 1);
+    f->require_account(a, 7, 0);
+    f->require_account(b, 0, 0);
+
+    auto retry = request;
+    std::reverse(retry.admission_accounts.begin(), retry.admission_accounts.end());
+    require_provisioned(f->store->provision_authority(retry), request, true);
+    retry.admission_accounts.front().max_pending++;
+    require_rejected(f->store->provision_authority(retry), "cell.identity_conflict");
+    retry = request;
+    retry.admission_accounts.clear();
+    require_rejected(f->store->provision_authority(retry), "cell.identity_conflict");
+    f->require_account(a, 7, 0);
+    f->require_account(b, 0, 0);
+
+    SECTION("a missing account is never recreated by replay") {
+        sql(f->connection.get(), "DELETE FROM oly_cell.admission_accounts WHERE " + f->admission_scope(b));
+        REQUIRE(f->count("admission_accounts") == 1);
+        require_rejected(f->store->provision_authority(request), "cell.admission_quota_conflict");
+        REQUIRE(f->count("admission_accounts") == 1);
+    }
+    SECTION("a changed limit is never repaired by replay") {
+        sql(f->connection.get(), "UPDATE oly_cell.admission_accounts SET max_pending=5 WHERE " +
+            f->admission_scope(b));
+        require_rejected(f->store->provision_authority(request), "cell.admission_quota_conflict");
+        f->require_account(b, 5, 0);
+    }
+    f->require_account(a, 7, 0);
+    REQUIRE(f->count("authority_provisions") == 1);
+}
+
+TEST_CASE("admission provisioning rolls back earlier accounts, quotas, issuer and claim on conflict",
+          "[integration][cell_pg][provision][admission_provision]") {
+    auto f = Fixture::open(true);
+    if (!f) SKIP("OLY_PG_DSN not configured");
+    auto& request = f->request;
+    const auto a = principal_for(1);
+    const auto b = principal_for(2);
+    const auto c = principal_for(3);
+    request.admission_accounts = {{a, 1}, {b, 2}, {c, 3}};
+    sql(f->connection.get(), "INSERT INTO oly_cell.partitions(partition_id,cell_id,owner_epoch,phase) VALUES (" +
+        std::to_string(request.partition.value) + "," + sql_id(request.cell) + ",1,'active')");
+    sql(f->connection.get(), "INSERT INTO oly_cell.admission_accounts "
+        "(tenant_id,partition_id,principal_id,max_pending) VALUES (" + sql_id(request.tenant) + "," +
+        std::to_string(request.partition.value) + "," + sql_id(b) + ",9)");
+    require_rejected(f->store->provision_authority(request), "cell.admission_quota_conflict");
+    REQUIRE(f->count("partitions") == 1);
+    REQUIRE(f->count("identity_issuers") == 0);
+    REQUIRE(f->count("quota_accounts") == 0);
+    REQUIRE(f->count("authority_provisions") == 0);
+    REQUIRE(f->count("admission_accounts") == 1);
+    f->require_account(b, 9, 0);
+
+    request.admission_accounts[1].max_pending = 9;
+    require_provisioned(f->store->provision_authority(request), request, false);
+    REQUIRE(f->count("authority_provisions") == 1);
+    REQUIRE(f->count("quota_accounts") == 2);
+    REQUIRE(f->count("admission_accounts") == 3);
+    f->require_account(a, 1, 0);
+    f->require_account(b, 9, 0);
+    f->require_account(c, 3, 0);
+}
+
+TEST_CASE("concurrent admission provisions with reversed overlapping accounts commit only one command",
+          "[integration][cell_pg][provision][admission_provision]") {
+    auto f = Fixture::open(true);
+    if (!f) SKIP("OLY_PG_DSN not configured");
+    auto& first = f->request;
+    auto second = first;
+    second.command = CommandId::from_bytes(second.cell.bytes());
+    // Both private accounts sort before the shared accounts, so either loser must roll back its insert.
+    const auto a = principal_for(3);
+    const auto b = principal_for(4);
+    first.admission_accounts = {{principal_for(1), 1}, {a, 3}, {b, 4}};
+    second.admission_accounts = {{b, 40}, {a, 30}, {principal_for(2), 2}};
+    first.quotas.push_back({principal_for(1), "a", 10});
+    second.quotas.push_back({principal_for(2), "a", 20});
+
+    std::barrier start(2);
+    auto task = std::async(std::launch::async, [&] {
+        start.arrive_and_wait();
+        return f->store->provision_authority(first);
+    });
+    start.arrive_and_wait();
+    const auto right = f->store->provision_authority(second);
+    const auto left = task.get();
+    const bool first_won = std::holds_alternative<AuthorityProvisioned>(left);
+    REQUIRE(first_won != std::holds_alternative<AuthorityProvisioned>(right));
+    const auto& winner = first_won ? first : second;
+    require_provisioned(first_won ? left : right, winner, false);
+    require_rejected(first_won ? right : left, "cell.admission_quota_conflict");
+
+    // All winning rows must retain their original inserting transaction, even on replay.
+    const auto claim = " FROM oly_cell.authority_provisions WHERE " + f->tenant_scope() +
+        " AND " + f->partition_scope() + " AND command_id=" + sql_id(winner.command);
+    const auto xid = scalar(f->connection.get(), "SELECT xmin::text::bigint" + claim);
+    const auto unchanged = " AND xmin::text::bigint=" + std::to_string(xid);
+    const auto require_winner_only = [&] {
+        REQUIRE(f->count("partitions") == 1);
+        REQUIRE(f->count("identity_issuers") == 1);
+        REQUIRE(f->count("authority_provisions") == 1);
+        REQUIRE(scalar(f->connection.get(), "SELECT count(*)" + claim + unchanged) == 1);
+        REQUIRE(f->count("quota_accounts") == 3);
+        for (const auto& quota : winner.quotas) {
+            REQUIRE(scalar(f->connection.get(), "SELECT count(*) FROM oly_cell.quota_accounts WHERE " +
+                f->admission_scope(quota.principal) + " AND unit='" + quota.unit + "' AND limit_amount=" +
+                std::to_string(quota.limit_amount) + unchanged) == 1);
+        }
+        REQUIRE(f->count("admission_accounts") == 3);
+        REQUIRE(scalar(f->connection.get(), "SELECT count(*) FROM oly_cell.admission_accounts WHERE " +
+            f->tenant_scope() + unchanged) == 3);
+        for (const auto& account : winner.admission_accounts)
+            f->require_account(account.principal, account.max_pending, 0);
+    };
+    require_winner_only();
+    auto retry = winner;
+    std::reverse(retry.admission_accounts.begin(), retry.admission_accounts.end());
+    require_provisioned(f->store->provision_authority(retry), winner, true);
+    require_winner_only();
+}
+
+TEST_CASE("admission provisioning preserves a metered pending receipt across replay and a fresh command",
+          "[integration][cell_pg][provision][admission_provision]") {
+    auto f = Fixture::open(true);
+    if (!f) SKIP("OLY_PG_DSN not configured");
+    auto& request = f->request;
+    UlidFactory ids;
+    StreamKey stream{request.tenant, StreamId{}};
+    // Pick an unused partition by the real stream mapping before provisioning its owner.
+    for (unsigned attempt = 0; attempt < 1000; ++attempt) {
+        stream.stream = StreamId::from_bytes(ids.next().bytes());
+        request.partition = partition_for(stream);
+        if (f->count("partitions") == 0) break;
+    }
+    REQUIRE(f->count("partitions") == 0);
+    const auto now = scalar(f->connection.get(), "SELECT oly_cell.wall_ms()");
+    request.signing_key.issue_from = UnixMillis{now - 1000};
+    request.signing_key.issue_until = UnixMillis{now + 120000};
+    request.signing_key.max_window_ms = 120000;
+    const auto principal = request.quotas.front().principal;
+    request.admission_accounts = {{principal, 1}, {principal_for(2), 3}};
+    require_provisioned(f->store->provision_authority(request), request, false);
+    const auto scope = sql_id(stream.tenant) + "," + sql_id(stream.stream) + ",";
+    sql(f->connection.get(), "INSERT INTO oly_cell.stream_heads "
+        "(tenant_id,stream_id,partition_id,acl_revision,lifecycle) VALUES (" + scope +
+        std::to_string(request.partition.value) + ",1,'active')");
+    sql(f->connection.get(), "INSERT INTO oly_cell.acl "
+        "(tenant_id,stream_id,principal_id,permissions,revision) VALUES (" + scope + sql_id(principal) + ",7,1)");
+    f->retain_stream = true;
+
+    const CommitGuard guard{request.partition, request.epoch,
+                            {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 2};
+    const auto admit = [&] {
+        const CommandKey key{stream, principal, "provision.admit", CommandId::from_bytes(ids.next().bytes())};
+        const auto identity = issue_identity(key, UnixMillis{now}, UnixMillis{now + 60000}, request.signing_key);
+        REQUIRE(identity);
+        AdmissionRequest admission;
+        admission.identity = *identity;
+        admission.canonical_input = {std::byte{0x42}};
+        admission.digest = {request_digest_version, sha256(admission.canonical_input)};
+        admission.guard = guard;
+        admission.now = UnixMillis{now};
+        return f->store->admit(admission);
+    };
+    const auto first = admit();
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(first));
+    const auto& receipt = std::get<ConfirmedReceipt>(first).receipt;
+    REQUIRE(receipt.state == CommandState::accepted);
+    f->require_account(principal, 1, 1);
+
+    auto retry = request;
+    std::reverse(retry.admission_accounts.begin(), retry.admission_accounts.end());
+    require_provisioned(f->store->provision_authority(retry), request, true);
+    f->require_account(principal, 1, 1);
+    retry.command = CommandId::from_bytes(ids.next().bytes());
+    require_provisioned(f->store->provision_authority(retry), retry, false);
+    f->require_account(principal, 1, 1);
+    f->require_account(principal_for(2), 3, 0);
+    const auto blocked = admit();
+    REQUIRE(std::holds_alternative<NotCommitted>(blocked));
+    REQUIRE(std::get<NotCommitted>(blocked).reason.code == "cell.admission_quota_exhausted");
+    REQUIRE(scalar(f->connection.get(), "SELECT count(*) FROM oly_cell.receipts WHERE " +
+        f->admission_scope(principal) + " AND command_id=" + sql_id(receipt.identity.key.command) +
+        " AND state='accepted' AND admission_metered") == 1);
+
+    CommitBatch terminal;
+    terminal.identity = receipt.identity;
+    terminal.digest = receipt.digest;
+    terminal.guard = guard;
+    terminal.now = UnixMillis{now};
+    terminal.result_code = "done";
+    terminal.retain_until = UnixMillis{now + 86400000};
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(f->store->commit(terminal)));
+    f->require_account(principal, 1, 0);
 }
 
 TEST_CASE("authority provision first commit and replay preserve quota consumption",

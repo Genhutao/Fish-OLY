@@ -27,6 +27,8 @@ int run(int argc, char** argv) {
                      "Schema 1 requires tenant, partition, command, cell, epoch, issuer, quotas.\n"
                      "issuer requires generation, issue_from_ms, issue_until_ms, max_window_ms, key_reference, key_file.\n"
                      "quotas contains {principal, unit, limit_amount}; at most 64 entries.\n"
+                     "Optional admission_accounts defaults to [] and contains {principal, max_pending} entries.\n"
+                     "At most 64 entries with unique principals. max_pending is an integer in [0, 9223372036854775807].\n"
                      "Config is strict JSON, at most 64 KiB; unknown and duplicate fields are rejected.\n"
                      "key_file contains 64 hex digits with optional LF or CRLF; relative paths use the config directory.\n"
                      "DSN is read only from OLY_PROVISION_DSN. Commands must be explicit and stable across retries.\n"

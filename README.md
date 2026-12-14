@@ -80,7 +80,7 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 | `OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS` | 5000 | 1..600000 | 等待连接槽的独立预算（ms） |
 | `OLY_CELL_REQUIRE_ADMISSION_QUOTA` | 0 | 0 或 1 | 启用后要求迁移 0012，缺额度账户拒绝新受理 |
 
-迁移 0012 后，由受控管理端在 `oly_cell.admission_accounts` 按 `tenant_id, partition_id, principal_id` 预置 `max_pending`。配置账户即对后续受理计量，开关控制是否允许无账户受理。限制单位是未完成命令数，满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不会追溯扣减。更新上限须保留当前 `pending`，启用前排空写入并检查既有积压。
+迁移 0012 后，可用下方的 `oly-provision` 按 `(tenant_id, partition_id, principal_id)` 发放 `oly_cell.admission_accounts`。已有账户即按未完成命令数计量，`OLY_CELL_REQUIRE_ADMISSION_QUOTA` 只控制是否允许无账户受理。满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不追溯扣减，启用前须排空写入并检查既有积压。发放工具不提供调额或删除操作。
 
 迁移 0013 后重新打开连接池。同步建流在同一事务中直接写入终态回执和 inbox，数据库以受理时刻作为完成时刻。即使账户上限为零或已满，建流也不占用积压额度。普通 `admit` 即使使用同名操作仍受限。旧连接和旧版本适配器继续使用先受理再提交的路径。
 
@@ -116,7 +116,9 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 ### 受控权威发放
 
-先应用 migration 0001–0005，在受控环境设置 `OLY_PROVISION_DSN`。将以下 schema 1 示例保存为 `provision.json`，完整 ID、分区、owner/epoch、issuer 时间窗及 quota 须按实际发放意图调整；窗口不能随重启重算。密钥只通过 `key_file` 引用，此处不展示内容。
+在受控环境设置 `OLY_PROVISION_DSN`。`oly-provision` 的 JSON 配置仍用 `schema: 1`。省略 `admission_accounts` 或传 `[]` 时，数据库迁移到 0005 即可，旧请求的 v1 摘要不变。下例同时发放费用和受理额度，**非空 `admission_accounts` 要求数据库迁移到 0012 或更高版本**。工具先核对命令摘要，再检查 0012 是否就绪。新命令在检查未通过时返回 `cell.schema_upgrade_required`，不会部分发放。
+
+将示例保存为 `provision.json`，按实际发放意图调整完整 ID、分区、owner/epoch、issuer 时间窗和两类额度。窗口不能随重启重算。密钥只通过 `key_file` 引用。
 
 ```json
 {
@@ -136,6 +138,9 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
   },
   "quotas": [
     {"principal": "01ARZ3NDEKTSV4RRFFQ69G5FAY", "unit": "credit", "limit_amount": 1000}
+  ],
+  "admission_accounts": [
+    {"principal": "01ARZ3NDEKTSV4RRFFQ69G5FAY", "max_pending": 8}
   ]
 }
 ```
@@ -144,7 +149,18 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 oly-provision --config provision.json
 ```
 
-仅接受 `--config <file>` 或 `--help`；DSN 仅从上述环境变量读取。配置最大 64 KiB、深度 4，所有层级字段须准确匹配，拒绝未知/缺失/重复字段（含转义后重复键）；数值须为 JSON 整数，quota 最多 64 项。`key_file` 相对配置文件目录解析，文件须为 64 位 hex，可带末尾 LF 或 CRLF；示例不含密钥内容。partition/issuer/quota 同事务提交，完整命令与请求摘要控制重放，不重置 used/reserved；旧 NULL fingerprint issuer 拒绝为 unverified。退出码：0 已发放/重放，2 输入错误，3 未提交/打开失败，4 unknown；unknown 须以同 command、完整配置与同 key material 核对。输出不披露 secret、路径、key reference 或 digest。
+仅接受 `--config <file>` 或 `--help`，DSN 仅从上述环境变量读取。配置最大 64 KiB、深度 4，拒绝未知字段、缺失必填字段和重复键（含转义后重复）。数值须为 JSON 整数。`key_file` 相对配置文件目录解析，文件须为 64 位 hex，可带末尾 LF 或 CRLF。
+
+| 数组 | 每次发放的独立上限 | 账户约束 |
+|---|---|---|
+| `quotas` | 必填，可为 `[]`，最多 64 项 | `(principal, unit)` 唯一，`limit_amount` 为费用额度 |
+| `admission_accounts` | 可选，最多 64 项 | 每项仅含非 nil 且数组内唯一的 `principal` 和 `max_pending`，后者范围为 `0..9223372036854775807` |
+
+示例为同一主体发放 1000 credit，允许最多 8 条已计量命令同时待完成。`max_pending: 0` 仍创建账户，拒绝需要占用额度的新受理。省略账户不会删除既有配置。
+
+分区、签发者、两类账户与发放记录在同一事务内提交，任一冲突整笔回滚。数组重排不改变摘要。同一发放命令增删账户或改变上限会返回 `cell.identity_conflict`。新命令只能创建缺失账户或核对相同上限，重放只核对原请求中的账户。受理上限不符或重放时账户缺失返回 `cell.admission_quota_conflict`，不自动修复。两种路径都保留 `pending` 和费用账户的 `used/reserved`。旧 issuer 的 NULL fingerprint 仍按 `cell.issuer_unverified` 拒绝。
+
+退出码 0 表示已发放或重放，2 表示输入错误，3 表示未提交或打开失败，4 表示结果未知。遇到 `unknown` 须以同一 `command`、完整配置和相同密钥材料重试核对。仅 `provisioned` 和 `replayed` 输出请求项数 `quota_count` 与 `admission_account_count`，不披露密钥、路径、key reference 或摘要。
 
 ### 纯文本模型任务（组件已验收）
 

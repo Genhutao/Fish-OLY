@@ -588,6 +588,101 @@ TEST_CASE("PostgreSQL a lost COMMIT reply stays unknown even after real commit",
     REQUIRE_FALSE(proxy.failed.load());
 }
 
+TEST_CASE("PostgreSQL lost authority provision COMMIT reply preserves admission and quota accounts",
+          "[integration][cell_pg][deadline][admission_provision]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    Fault fault = Fault::commit;
+    SECTION("provision COMMIT reply is swallowed on open TCP") { fault = Fault::commit; }
+    SECTION("connection closes after provisioning commits") { fault = Fault::disconnect_commit; }
+
+    AuthorityInput input(*database);
+    require_deadline_migration(input.control.get(), 5, "0005_authority_provision");
+    require_successor_schema(input.control.get());
+    require_deadline_migration(input.control.get(), 11, "0011_task_successor_recovery_index");
+    require_deadline_migration(input.control.get(), 12, "0012_admission_quota");
+
+    UlidFactory ids;
+    const auto principal = PrincipalId::from_bytes(ids.next().bytes());
+    AuthorityProvisionRequest request;
+    request.tenant = input.tenant;
+    request.partition = input.partition;
+    request.command = CommandId::from_bytes(ids.next().bytes());
+    request.cell = input.owner;
+    request.epoch = input.epoch;
+    request.signing_key = input.key;
+    request.signing_key.secret.fill(std::byte{0x65});
+    request.issuer_key_reference = "deadline-test-key";
+    request.admission_accounts = {AuthorityAdmissionAccount{principal, 7}};
+    request.quotas = {{principal, "credit", 125}};
+    const auto expected = digest_authority_provision(request);
+    REQUIRE(expected);
+
+    ConnectionOwner observer(PQconnectdb((database->conninfo +
+        " connect_timeout=2 sslmode=disable gssencmode=disable").c_str()), &PQfinish);
+    REQUIRE(observer);
+    REQUIRE(PQstatus(observer.get()) == CONNECTION_OK);
+    const auto snapshot = [&] {
+        // One statement sees all three rows together. xmin detects even a same-value rewrite.
+        auto row = sql(observer.get(),
+            "SELECT encode(p.command_id,'hex'),p.digest_version,encode(p.request_digest,'hex'),"
+            "encode(a.principal_id,'hex'),a.max_pending,a.pending,encode(q.principal_id,'hex'),"
+            "q.unit,q.limit_amount,q.used_amount,q.reserved_amount,"
+            "json_build_array(p,p.xmin,a,a.xmin,q,q.xmin)::text "
+            "FROM oly_cell.authority_provisions p "
+            "JOIN oly_cell.admission_accounts a USING (tenant_id,partition_id) "
+            "JOIN oly_cell.quota_accounts q USING (tenant_id,partition_id) "
+            "WHERE p.tenant_id=decode('" + hex_id(request.tenant) + "','hex') AND p.partition_id=" +
+            std::to_string(request.partition.value));
+        REQUIRE(PQntuples(row.get()) == 1);
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 0)) == hex_id(request.command));
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 1)) == std::to_string(expected->version));
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 2)) == hex_bytes(expected->hash.bytes));
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 3)) == hex_id(principal));
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 4)) == "7");
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 5)) == "0");
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 6)) == hex_id(principal));
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 7)) == "credit");
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 8)) == "125");
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 9)) == "0");
+        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 10)) == "0");
+        return std::string(PQgetvalue(row.get(), 0, 11));
+    };
+
+    DeadlineProxy proxy(*database);
+    auto opened = PostgresCellStore::open(proxy.options());
+    REQUIRE(opened);
+    REQUIRE(proxy.commit_requests.load() == 0);
+    proxy.arm(fault);
+    const auto start = std::chrono::steady_clock::now();
+    const auto lost = (*opened)->provision_authority(request);
+    require_bounded(start);
+    REQUIRE(std::holds_alternative<AuthorityProvisionUnknown>(lost));
+    const auto& unknown = std::get<AuthorityProvisionUnknown>(lost);
+    REQUIRE(unknown.tenant == request.tenant);
+    REQUIRE(unknown.partition == request.partition);
+    REQUIRE(unknown.command == request.command);
+    REQUIRE(unknown.digest == *expected);
+    REQUIRE(unknown.observation_error.code == "cell.commit_unknown");
+    REQUIRE(proxy.hit.load());
+    REQUIRE(proxy.commit_complete.load());
+    REQUIRE(proxy.commit_requests.load() == 1);
+    REQUIRE(proxy.connections.load() == 1);
+    REQUIRE_FALSE(proxy.failed.load());
+
+    // Prove the original write is visible before the only explicit retry.
+    const auto committed = snapshot();
+    const auto retry = (*opened)->provision_authority(request);
+    REQUIRE(std::holds_alternative<AuthorityProvisioned>(retry));
+    const auto& replay = std::get<AuthorityProvisioned>(retry);
+    REQUIRE(replay.replayed);
+    REQUIRE(replay.digest == *expected);
+    REQUIRE(proxy.connections.load() == 2);
+    REQUIRE(proxy.commit_requests.load() == 2);
+    REQUIRE(snapshot() == committed);
+    REQUIRE_FALSE(proxy.failed.load());
+}
+
 TEST_CASE("PostgreSQL lost admission COMMIT reply charges and releases pending quota once",
           "[integration][cell_pg][deadline][admission_quota]") {
     const auto database = deadline_database();

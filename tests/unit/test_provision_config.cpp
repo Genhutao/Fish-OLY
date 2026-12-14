@@ -25,6 +25,14 @@ json::object fixture() {
         "quotas":[{"principal":"00000000000000000000000004","unit":"tokens","limit_amount":100}]
     })").as_object();
 }
+json::object admission_fixture() {
+    auto obj = fixture();
+    obj["admission_accounts"] = json::array{
+        json::object{{"principal", "00000000000000000000000004"}, {"max_pending", 0}},
+        json::object{{"principal", "00000000000000000000000005"},
+                     {"max_pending", std::numeric_limits<std::int64_t>::max()}}};
+    return obj;
+}
 provision::Config parse(const json::object& obj) { return provision::parse_config(json::serialize(obj)); }
 std::string encoded_fixture() { return json::serialize(fixture()); }
 
@@ -200,6 +208,99 @@ TEST_CASE("provision quotas enforce count unique accounts opaque units and integ
     REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
 }
 
+TEST_CASE("provision admission accounts are optional and independent of required quotas", "[unit][app][provision]") {
+    auto obj = fixture();
+    REQUIRE(parse(obj).request.admission_accounts.empty());
+    obj["admission_accounts"] = json::array{};
+    REQUIRE(parse(obj).request.admission_accounts.empty());
+
+    obj = admission_fixture();
+    const auto request = parse(obj).request;
+    REQUIRE(request.quotas.size() == 1);
+    REQUIRE(request.admission_accounts.size() == 2);
+    REQUIRE(request.admission_accounts[0].principal == request.quotas[0].principal);
+    REQUIRE(request.admission_accounts[0].max_pending == 0);
+    REQUIRE(request.admission_accounts[1].principal.str() == "00000000000000000000000005");
+    REQUIRE(request.admission_accounts[1].max_pending == std::numeric_limits<std::int64_t>::max());
+    obj["quotas"] = json::array{};
+    REQUIRE(parse(obj).request.admission_accounts.size() == 2);
+    obj.erase("quotas");
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    obj["unknown"] = json::array{};
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+}
+
+TEST_CASE("provision admission accounts require exact fields and valid types and ranges", "[unit][app][provision]") {
+    for (const auto& bad : std::vector<json::value>{nullptr, true, 1, "[]", json::object{}}) {
+        auto obj = fixture(); obj["admission_accounts"] = bad;
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+        obj["admission_accounts"] = json::array{bad};
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto field : {"principal", "max_pending"}) {
+        auto obj = admission_fixture(); obj["admission_accounts"].as_array()[0].as_object().erase(field);
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    auto obj = admission_fixture(); obj["admission_accounts"].as_array()[0].as_object()["unit"] = "tokens";
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    for (const auto& bad : std::vector<json::value>{nullptr, 1, "", "invalid", "00000000000000000000000000"}) {
+        obj = admission_fixture(); obj["admission_accounts"].as_array()[0].as_object()["principal"] = bad;
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+    for (const auto& bad : std::vector<json::value>{nullptr, true, "1", 1.5, -1, 9223372036854775808ULL}) {
+        obj = admission_fixture(); obj["admission_accounts"].as_array()[0].as_object()["max_pending"] = bad;
+        REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    }
+}
+
+TEST_CASE("provision admission accounts allow at most 64 unique principals", "[unit][app][provision]") {
+    auto obj = admission_fixture();
+    auto& accounts = obj["admission_accounts"].as_array();
+    accounts.clear();
+    for (int i = 1; i <= 64; ++i) {
+        const auto suffix = std::to_string(i);
+        accounts.push_back(json::object{{"principal", std::string(26 - suffix.size(), '0') + suffix},
+                                        {"max_pending", i}});
+    }
+    REQUIRE(parse(obj).request.admission_accounts.size() == 64);
+    accounts.push_back(json::object{{"principal", "00000000000000000000000065"}, {"max_pending", 65}});
+    REQUIRE_THROWS_AS(parse(obj), provision::ConfigError);
+    for (const auto limit : {0, 1}) {
+        auto duplicate = admission_fixture();
+        auto& second = duplicate["admission_accounts"].as_array()[1].as_object();
+        second["principal"] = "00000000000000000000000004";
+        second["max_pending"] = limit;
+        REQUIRE_THROWS_AS(parse(duplicate), provision::ConfigError);
+    }
+}
+
+TEST_CASE("provision rejects duplicate admission keys before JSON normalization", "[unit][app][provision]") {
+    const auto base = json::serialize(admission_fixture());
+    REQUIRE_THROWS_AS(provision::parse_config(R"({"admission_accounts":[],)" + base.substr(1)), provision::ConfigError);
+    const auto pos = base.find(R"("max_pending":)");
+    REQUIRE(pos != std::string::npos);
+    for (const auto duplicate : {R"("max_pending":1,)", R"("\u006dax_pending":1,)",
+                                 R"("principal":"00000000000000000000000004",)"}) {
+        auto input = base;
+        input.insert(pos, duplicate);
+        REQUIRE_THROWS_AS(provision::parse_config(input), provision::ConfigError);
+    }
+}
+
+TEST_CASE("provision reports only counts for quota and admission entries on success", "[unit][app][provision]") {
+    const auto request = parse(admission_fixture()).request;
+    for (const auto status : {"provisioned", "replayed"}) {
+        const auto output = provision::report(status, "provision.ok", "Authority provisioning confirmed.", &request);
+        const auto obj = json::parse(output).as_object();
+        REQUIRE(obj.at("quota_count").as_int64() == 1);
+        REQUIRE(obj.at("admission_account_count").as_int64() == 2);
+        for (const auto forbidden : {"principal", "00000000000000000000000004", "00000000000000000000000005",
+                                     "tokens", "max_pending", "9223372036854775807", "test/key", "issuer.hex"})
+            REQUIRE(output.find(forbidden) == std::string::npos);
+    }
+    REQUIRE(provision::unknown_report(request).find("_count") == std::string::npos);
+}
+
 TEST_CASE("provision secret accepts exactly hex with optional single line ending", "[unit][app][provision]") {
     const std::string hex = "0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789";
     REQUIRE(hex.size() == 64);
@@ -286,6 +387,7 @@ TEST_CASE("provision CLI is explicit and unknown output contains only safe scope
         REQUIRE(output.find(forbidden) == std::string::npos);
     REQUIRE(provision::safe_rejection_code("postgres://password@host") == "provision.not_committed");
     REQUIRE(provision::safe_rejection_code("cell.identity_conflict") == "cell.identity_conflict");
+    REQUIRE(provision::safe_rejection_code("cell.admission_quota_conflict") == "cell.admission_quota_conflict");
     const provision::ConfigError error("provision.invalid_config");
     REQUIRE(std::string(error.what()).find("secret") == std::string::npos);
 }

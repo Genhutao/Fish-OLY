@@ -115,10 +115,14 @@ private:
 };
 
 inline const boost::json::object& object(const boost::json::value& value,
-                                        std::initializer_list<std::string_view> fields) {
+                                        std::initializer_list<std::string_view> fields,
+                                        std::initializer_list<std::string_view> optional = {}) {
     if (!value.is_object()) invalid();
     const auto& obj = value.as_object();
-    if (obj.size() != fields.size()) invalid();
+    auto expected = fields.size();
+    for (const auto field : optional)
+        if (obj.if_contains(boost::json::string_view(field.data(), field.size()))) ++expected;
+    if (obj.size() != expected) invalid();
     for (const auto field : fields)
         if (!obj.if_contains(boost::json::string_view(field.data(), field.size()))) invalid();
     return obj;
@@ -185,7 +189,8 @@ inline Config parse_config(std::string_view input) {
     options.max_depth = 4;
     const auto json = boost::json::parse(input, ec, {}, options);
     if (ec) invalid();
-    const auto& root = object(json, {"schema", "tenant", "partition", "command", "cell", "epoch", "issuer", "quotas"});
+    const auto& root = object(json, {"schema", "tenant", "partition", "command", "cell", "epoch", "issuer", "quotas"},
+                              {"admission_accounts"});
     if (integer(field(root, "schema"), 1, 1) != 1) invalid();
     Config config;
     auto& request = config.request;
@@ -212,6 +217,15 @@ inline Config parse_config(std::string_view input) {
         const auto& obj = object(quota, {"principal", "unit", "limit_amount"});
         request.quotas.push_back({id<PrincipalId>(field(obj, "principal")), text(field(obj, "unit"), 64),
                                   integer(field(obj, "limit_amount"), 0)});
+    }
+    if (const auto* accounts = root.if_contains("admission_accounts")) {
+        if (!accounts->is_array() || accounts->as_array().size() > 64) invalid();
+        auto& entries = request.admission_accounts;
+        entries.reserve(accounts->as_array().size());
+        for (const auto& account : accounts->as_array()) {
+            const auto& obj = object(account, {"principal", "max_pending"});
+            entries.push_back({id<PrincipalId>(field(obj, "principal")), integer(field(obj, "max_pending"), 0)});
+        }
     }
     validate(request);
     return config;
@@ -256,7 +270,7 @@ inline Arguments parse_arguments(std::span<const std::string_view> args) {
     return {false, std::filesystem::path(std::u8string(args[1].begin(), args[1].end()))};
 }
 
-// Only fixed messages and typed, non-secret scope may be disclosed. Never serialize
+// Only fixed messages, typed scope, and confirmed entry counts may be disclosed. Never serialize
 // Error.message, exception.what(), key references, file paths, secrets, or digests.
 inline std::string report(std::string_view status, std::string_view code, std::string_view message,
                            const cell::AuthorityProvisionRequest* request = nullptr) {
@@ -268,6 +282,10 @@ inline std::string report(std::string_view status, std::string_view code, std::s
         output["scope"] = {{"tenant", request->tenant.str()}, {"partition", request->partition.value},
                             {"command", request->command.str()}, {"cell", request->cell.str()},
                             {"epoch", request->epoch.value}};
+        if (status == "provisioned" || status == "replayed") {
+            output["quota_count"] = request->quotas.size();
+            output["admission_account_count"] = request->admission_accounts.size();
+        }
     }
     return boost::json::serialize(output);
 }
@@ -279,7 +297,7 @@ inline std::string unknown_report(const cell::AuthorityProvisionRequest& request
 inline std::string_view safe_rejection_code(std::string_view code) {
     for (const auto allowed : {"cell.invalid_authority", "cell.identity_conflict", "cell.issuer_conflict",
              "cell.issuer_unverified", "cell.stale_owner", "cell.quota_conflict", "cell.schema_upgrade_required",
-             "cell.partition_missing", "cell.pool_exhausted", "cell.storage_corrupt"})
+             "cell.admission_quota_conflict", "cell.partition_missing", "cell.pool_exhausted", "cell.storage_corrupt"})
         if (code == allowed) return allowed;
     return "provision.not_committed";
 }
