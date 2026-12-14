@@ -118,30 +118,23 @@ struct Fixture {
     }
     Input input(std::optional<PartitionId> different_from = std::nullopt) {
         Input result;
-        do {
-            result.tenant = TenantId::from_bytes(ids.next().bytes());
-            const StreamKey stream{result.tenant, StreamId::from_bytes(ids.next().bytes())};
-            result.partition = partition_for(stream);
-        } while (different_from && result.partition == *different_from);
+        // Only lock rows created by this fixture. A random key may otherwise hit
+        // a sealed partition left by an earlier ownership test on the shared DB.
+        result.tenant = TenantId::from_bytes(ids.next().bytes());
         result.owner = CellId::from_bytes(ids.next().bytes());
-        sql(control.get(), "INSERT INTO oly_cell.partitions(partition_id, cell_id, owner_epoch, phase) VALUES (" +
-            std::to_string(result.partition.value) + ", decode('" + hex_id(result.owner) +
-            "', 'hex'), 1, 'active') ON CONFLICT (partition_id) DO NOTHING");
-        auto row = sql(control.get(), "SELECT encode(cell_id, 'hex'), owner_epoch, phase::text FROM oly_cell.partitions "
-            "WHERE partition_id = " + std::to_string(result.partition.value));
-        REQUIRE(PQntuples(row.get()) == 1);
-        REQUIRE(std::string_view(PQgetvalue(row.get(), 0, 2)) == "active");
-        const std::string hex = PQgetvalue(row.get(), 0, 0);
-        Ulid::Bytes bytes{};
-        REQUIRE(hex.size() == bytes.size() * 2);
-        for (std::size_t i = 0; i < bytes.size(); ++i) {
-            unsigned byte{};
-            const auto parsed = std::from_chars(hex.data() + i * 2, hex.data() + i * 2 + 2, byte, 16);
-            REQUIRE(parsed.ec == std::errc{});
-            bytes[i] = static_cast<std::byte>(byte);
+        bool allocated = false;
+        for (unsigned attempt = 0; attempt < 128 && !allocated; ++attempt) {
+            result.partition = partition_for({result.tenant, StreamId::from_bytes(ids.next().bytes())});
+            if (different_from && result.partition == *different_from) continue;
+            auto inserted = sql(control.get(),
+                "INSERT INTO oly_cell.partitions(partition_id, cell_id, owner_epoch, phase) VALUES (" +
+                std::to_string(result.partition.value) + ", decode('" + hex_id(result.owner) +
+                "', 'hex'), 1, 'active') ON CONFLICT (partition_id) DO NOTHING RETURNING phase::text");
+            if (PQntuples(inserted.get()) == 0) continue;
+            REQUIRE(std::string_view(PQgetvalue(inserted.get(), 0, 0)) == "active");
+            allocated = true;
         }
-        result.owner = CellId::from_bytes(bytes);
-        result.epoch = OwnerEpoch{std::stoll(PQgetvalue(row.get(), 0, 1))};
+        REQUIRE(allocated);
         result.key.generation = Generation{1};
         result.key.issue_from = UnixMillis{1};
         result.key.issue_until = UnixMillis{2000000000000LL};

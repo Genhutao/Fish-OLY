@@ -208,6 +208,7 @@ struct PgConn {
     PGconn* raw{};
     std::string instance;
     bool dispatch_authorization{};
+    bool synchronous_genesis{};
     int query_timeout_ms{30000};
     bool unusable{};
 
@@ -606,10 +607,11 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
     // be excluded; the monotonic budget below bounds libpq's socket handshake polling.
     const auto deadline = PgClock::now() +
                           std::chrono::seconds(std::max(1, options.connect_timeout_seconds));
-    PGconn* raw = PQconnectStartParams(keys, values, 1);
+    auto connection = std::make_unique<PgConn>();
+    connection->query_timeout_ms = options.client_query_timeout_ms;
+    connection->raw = PQconnectStartParams(keys, values, 1);
+    PGconn* raw = connection->raw;
     if (!raw) return unexpected(err("cell.connect_failed", "out of memory"));
-    std::unique_ptr<PgConn> connection(new PgConn{raw, {}, false,
-                                               options.client_query_timeout_ms, false});
     for (;;) {
         if (PgClock::now() >= deadline) {
             return unexpected(err("cell.connect_failed", "PostgreSQL client connect deadline exceeded"));
@@ -658,11 +660,16 @@ Result<std::unique_ptr<PgConn>> make_connection(const PostgresStoreOptions& opti
         "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version = 3 "
         "AND candidate = '0003_dispatch_authorization') AND EXISTS ("
         "SELECT 1 FROM pg_attribute WHERE attrelid = 'oly_cell.receipts'::regclass "
-        "AND attname = 'required_permissions' AND NOT attisdropped)");
+        "AND attname = 'required_permissions' AND NOT attisdropped), "
+        "EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=13 "
+        "AND candidate='0013_synchronous_genesis')");
     if (!capability) return unexpected(capability.error());
     auto dispatch_authorization = bool_at(capability->get(), 0, 0);
     if (!dispatch_authorization) return unexpected(dispatch_authorization.error());
     connection->dispatch_authorization = *dispatch_authorization;
+    auto synchronous = bool_at(capability->get(), 0, 1);
+    if (!synchronous) return unexpected(synchronous.error());
+    connection->synchronous_genesis = *synchronous;
     if (options.require_admission_quota) {
         auto quota = simple_query(*connection,
             "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=12 "
@@ -1284,6 +1291,21 @@ constexpr const char* kStreamHeadGenesisInsertSql =
 constexpr const char* kAclGenesisInsertSql =
     "INSERT INTO oly_cell.acl (tenant_id, stream_id, principal_id, permissions, revision) "
     "VALUES ($1, $2, $3, $4, 1)";
+// The issuer trigger supplies accepted_at_ms. Migration 0013 uses that same
+// instant for terminal_at_ms. A synchronous command never occupies a pending slot.
+constexpr const char* kSynchronousGenesisSql =
+    "WITH receipt AS (INSERT INTO oly_cell.receipts ("
+    "tenant_id,principal_id,stream_id,action,command_id,partition_id,identity_version,"
+    "issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,digest_version,"
+    "request_digest,state,retain_until_ms,result_head_seq,result_state_revision,"
+    "result_policy_revision,result_acl_revision,result_code) VALUES ("
+    "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'committed',$14,1,$15,0,1,'stream.created') "
+    "RETURNING tenant_id,principal_id,stream_id,action,command_id,accepted_at_ms,terminal_at_ms), "
+    "inbox AS (INSERT INTO oly_cell.inbox (tenant_id,principal_id,stream_id,action,command_id,"
+    "state,ready_at_ms,input_schema,canonical_input) SELECT tenant_id,principal_id,stream_id,"
+    "action,command_id,'committed',accepted_at_ms,1,$16 FROM receipt RETURNING 1) "
+    "SELECT accepted_at_ms,terminal_at_ms FROM receipt CROSS JOIN inbox";
+
 constexpr const char* kGenesisHeadBumpSql =
     "UPDATE oly_cell.stream_heads SET head_seq = 1 "
     "WHERE tenant_id = $1 AND stream_id = $2 RETURNING head_seq";
@@ -6846,55 +6868,75 @@ GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
     insert_params.add_content(identity.authentication);
     insert_params.add_i64(static_cast<std::int64_t>(request.digest.version));
     insert_params.add_content(request.digest.hash);
-    insert_params.add_null(); // No execution deadline for a synchronous genesis.
-    auto receipt_inserted = exec_params(conn, kReceiptInsertSql, insert_params);
-    if (!receipt_inserted) return reject(receipt_inserted.error());
-    if (PQntuples(*receipt_inserted) != 1) {
-        return reject(err("cell.storage_error", "receipt insert returned no row"));
+    std::int64_t accepted_at;
+    std::int64_t terminal_at;
+    if (conn.synchronous_genesis) {
+        insert_params.add_i64(request.retain_until.value);
+        insert_params.add_i64(state_revision);
+        insert_params.add_bytes(request.canonical_input);
+        auto created = exec_params(conn, kSynchronousGenesisSql, insert_params);
+        if (!created) return reject(created.error());
+        if (PQntuples(*created) != 1) return reject(err("cell.storage_error"));
+        auto accepted = i64_at(created->get(), 0, 0);
+        auto terminal = i64_at(created->get(), 0, 1);
+        if (!accepted) return reject(accepted.error());
+        if (!terminal) return reject(terminal.error());
+        if (*accepted != *terminal) return reject(err("cell.storage_corrupt"));
+        accepted_at = *accepted;
+        terminal_at = *terminal;
+    } else {
+        insert_params.add_null(); // No execution deadline for a synchronous genesis.
+        auto receipt_inserted = exec_params(conn, kReceiptInsertSql, insert_params);
+        if (!receipt_inserted) return reject(receipt_inserted.error());
+        if (PQntuples(*receipt_inserted) != 1) {
+            return reject(err("cell.storage_error", "receipt insert returned no row"));
+        }
+        auto accepted = i64_at(receipt_inserted->get(), 0, 0);
+        if (!accepted) return reject(accepted.error());
+        accepted_at = *accepted;
+
+        Params inbox_params;
+        inbox_params.add_id(key.resource.tenant);
+        inbox_params.add_id(key.principal);
+        inbox_params.add_id(key.resource.stream);
+        inbox_params.add(key.action);
+        inbox_params.add_id(key.command);
+        inbox_params.add_bytes(request.canonical_input);
+        auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
+        if (!inbox) return reject(inbox.error());
+
+        Params receipt_update;
+        receipt_update.add_id(key.resource.tenant);
+        receipt_update.add_id(key.principal);
+        receipt_update.add_id(key.resource.stream);
+        receipt_update.add(key.action);
+        receipt_update.add_id(key.command);
+        receipt_update.add("committed");
+        receipt_update.add_i64(request.retain_until.value);
+        receipt_update.add_i64(1);
+        receipt_update.add_i64(state_revision);
+        receipt_update.add_i64(0);
+        receipt_update.add_i64(1);
+        receipt_update.add("stream.created");
+        receipt_update.add_bytea(nullptr, 0);
+        auto terminalized = exec_params(conn, kReceiptUpdateSql, receipt_update);
+        if (!terminalized) return reject(terminalized.error());
+        if (PQntuples(*terminalized) != 1) return reject(err("cell.receipt_missing"));
+        auto terminal = i64_at(terminalized->get(), 0, 0);
+        if (!terminal) return reject(terminal.error());
+        terminal_at = *terminal;
+
+        Params inbox_update;
+        inbox_update.add_id(key.resource.tenant);
+        inbox_update.add_id(key.principal);
+        inbox_update.add_id(key.resource.stream);
+        inbox_update.add(key.action);
+        inbox_update.add_id(key.command);
+        inbox_update.add("committed");
+        auto inbox_terminal = exec_params(conn, kInboxUpdateSql, inbox_update);
+        if (!inbox_terminal) return reject(inbox_terminal.error());
+        if (PQntuples(*inbox_terminal) != 1) return reject(err("cell.inbox_missing"));
     }
-    auto accepted_at = i64_at(receipt_inserted->get(), 0, 0);
-    if (!accepted_at) return reject(accepted_at.error());
-
-    Params inbox_params;
-    inbox_params.add_id(key.resource.tenant);
-    inbox_params.add_id(key.principal);
-    inbox_params.add_id(key.resource.stream);
-    inbox_params.add(key.action);
-    inbox_params.add_id(key.command);
-    inbox_params.add_bytes(request.canonical_input);
-    auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
-    if (!inbox) return reject(inbox.error());
-
-    Params receipt_update;
-    receipt_update.add_id(key.resource.tenant);
-    receipt_update.add_id(key.principal);
-    receipt_update.add_id(key.resource.stream);
-    receipt_update.add(key.action);
-    receipt_update.add_id(key.command);
-    receipt_update.add("committed");
-    receipt_update.add_i64(request.retain_until.value);
-    receipt_update.add_i64(1);
-    receipt_update.add_i64(state_revision);
-    receipt_update.add_i64(0);
-    receipt_update.add_i64(1);
-    receipt_update.add("stream.created");
-    receipt_update.add_bytea(nullptr, 0);
-    auto terminalized = exec_params(conn, kReceiptUpdateSql, receipt_update);
-    if (!terminalized) return reject(terminalized.error());
-    if (PQntuples(*terminalized) != 1) return reject(err("cell.receipt_missing"));
-    auto terminal_at = i64_at(terminalized->get(), 0, 0);
-    if (!terminal_at) return reject(terminal_at.error());
-
-    Params inbox_update;
-    inbox_update.add_id(key.resource.tenant);
-    inbox_update.add_id(key.principal);
-    inbox_update.add_id(key.resource.stream);
-    inbox_update.add(key.action);
-    inbox_update.add_id(key.command);
-    inbox_update.add("committed");
-    auto inbox_terminal = exec_params(conn, kInboxUpdateSql, inbox_update);
-    if (!inbox_terminal) return reject(inbox_terminal.error());
-    if (PQntuples(*inbox_terminal) != 1) return reject(err("cell.inbox_missing"));
 
     auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
     if (!evidence) return reject(evidence.error());
@@ -6913,8 +6955,8 @@ GenesisOutcome PostgresCellStore::create_stream(const GenesisRequest& request) {
     result.receipt.identity = identity;
     result.receipt.digest = request.digest;
     result.receipt.state = CommandState::committed;
-    result.receipt.accepted_at = UnixMillis{*accepted_at};
-    result.receipt.terminal_at = UnixMillis{*terminal_at};
+    result.receipt.accepted_at = UnixMillis{accepted_at};
+    result.receipt.terminal_at = UnixMillis{terminal_at};
     result.receipt.retain_until = request.retain_until;
     result.receipt.result_version = result.version;
     result.receipt.result_code = "stream.created";

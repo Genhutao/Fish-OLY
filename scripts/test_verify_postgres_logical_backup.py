@@ -18,6 +18,22 @@ spec = importlib.util.spec_from_file_location('n4_backup', Path(__file__).with_n
 b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
 
+EXPECTED_MIGRATIONS = [
+    [1, '0001_cell_kernel_v1'],
+    [2, '0002_task_runner_dispatch_guard'],
+    [3, '0003_dispatch_authorization'],
+    [4, '0004_task_recovery_scan'],
+    [5, '0005_authority_provision'],
+    [6, '0006_task_result_journal'],
+    [7, '0007_task_install_candidates'],
+    [8, '0008_task_candidate_prevention'],
+    [9, '0009_task_candidate_successor_proposals'],
+    [10, '0010_task_candidate_successor_installation'],
+    [11, '0011_task_successor_recovery_index'],
+    [12, '0012_admission_quota'],
+    [13, '0013_synchronous_genesis'],
+]
+
 
 class SafetyTests(unittest.TestCase):
     def test_explicit_dedicated_loopback_only(self):
@@ -83,14 +99,23 @@ class SafetyTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(b.DrillError, field):
                 b.compare(base, changed)
 
+    def test_repository_migration_chain(self):
+        schema = Path(__file__).resolve().parent.parent / 'schema'
+        self.assertEqual([[int(path.name[:4]), path.stem] for path in sorted(schema.glob('*.sql'))],
+                         EXPECTED_MIGRATIONS)
+
     def test_manifest_rejects_missing_admission_table_migration_or_invalid_occupancy(self):
         reader = mock.Mock()
         tables = [json.dumps(['oly_cell', name, ['id']]) for name in sorted(b.REQUIRED)]
-        migrations = [[11, '0011_task_successor_recovery_index'], [12, '0012_admission_quota']]
+        migrations = EXPECTED_MIGRATIONS
         reader.query.return_value = [row for row in tables if 'admission_accounts' not in row]
         with self.assertRaisesRegex(b.DrillError, 'required OLY'):
             b.manifest(reader, migrations)
-        reader.query.side_effect = [tables, [json.dumps(migrations[0])]]
+        for missing in migrations:
+            reader.query.side_effect = [tables, [json.dumps(row) for row in migrations if row != missing]]
+            with self.subTest(missing=missing), self.assertRaisesRegex(b.DrillError, 'migration'):
+                b.manifest(reader, migrations)
+        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[13, 'tampered']]))]
         with self.assertRaisesRegex(b.DrillError, 'migration'):
             b.manifest(reader, migrations)
 
@@ -133,19 +158,24 @@ def constraint_probe(tools, env, sql):
 
     A multi-statement probe may explicitly SET CONSTRAINTS ALL IMMEDIATE before
     changing a dependency. The final check also catches initially deferred proofs.
-    Return the real SQLSTATE/message; successful or zero-row probes fail assertions.
+    Return SQLSTATE with the CHECK identity or error message. Successful probes
+    report the affected row count so a no-op cannot pass as a valid insert.
     """
     return json.loads(tools.sql(env, f"""
         BEGIN;
         CREATE FUNCTION pg_temp.n4_constraint_probe() RETURNS json
         LANGUAGE plpgsql AS $$
-        DECLARE affected bigint;
+        DECLARE affected bigint; failed_schema text; failed_table text; failed_check text;
         BEGIN
             EXECUTE {b.literal(sql)};
             GET DIAGNOSTICS affected = ROW_COUNT;
             SET CONSTRAINTS ALL IMMEDIATE;
             RETURN json_build_array('no_error',affected);
-        EXCEPTION WHEN OTHERS THEN
+        EXCEPTION WHEN check_violation THEN
+            GET STACKED DIAGNOSTICS failed_schema = SCHEMA_NAME, failed_table = TABLE_NAME,
+                                    failed_check = CONSTRAINT_NAME;
+            RETURN json_build_array(SQLSTATE,failed_schema,failed_table,failed_check);
+        WHEN OTHERS THEN
             RETURN json_build_array(SQLSTATE,SQLERRM);
         END $$;
         SELECT pg_temp.n4_constraint_probe();
@@ -373,6 +403,41 @@ class RealDrillTests(unittest.TestCase):
             with self.subTest(database=env['PGDATABASE'], admission_guard=message):
                 self.assertEqual(constraint_probe(tools, env, sql), ['P0001', message])
 
+    def check_synchronous_genesis(self, tools, env):
+        # Reuse tenant 1's valid identity window with a fresh command. The issue
+        # guard must replace 0 before genesis copies the database acceptance time.
+        insert = """WITH inserted AS (
+            INSERT INTO oly_cell.receipts(tenant_id,principal_id,stream_id,action,command_id,partition_id,
+                identity_version,issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,
+                digest_version,request_digest,state,result_code,accepted_at_ms,terminal_at_ms,
+                retain_until_ms,required_permissions)
+            SELECT tenant_id,principal_id,stream_id,'stream.create',decode(repeat('47',16),'hex'),partition_id,
+                   identity_version,issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,
+                   digest_version,request_digest,'{state}','{code}',0,{terminal},retain_until_ms,required_permissions
+            FROM oly_cell.receipts WHERE tenant_id=decode(repeat('11',15)||'01','hex')
+              AND principal_id=decode(repeat('33',16),'hex') AND stream_id=decode(repeat('22',16),'hex')
+              AND action='append' AND command_id=decode(repeat('44',16),'hex')
+            RETURNING accepted_at_ms,terminal_at_ms,admission_until_ms,admission_metered)
+            SELECT 1 FROM inserted WHERE accepted_at_ms>0 AND accepted_at_ms<admission_until_ms
+              AND NOT admission_metered AND terminal_at_ms={expected};"""
+        # Admission always precedes admission_until_ms, so an explicit timestamp
+        # equal to that boundary cannot be mistaken for an automatic stamp.
+        for terminal, expected in [('NULL', 'accepted_at_ms'), ('admission_until_ms', 'admission_until_ms')]:
+            sql = insert.format(state='committed', code='stream.created', terminal=terminal, expected=expected)
+            self.assertEqual(constraint_probe(tools, env, sql), ['no_error', 1], (env['PGDATABASE'], terminal))
+
+        # 0001 leaves the terminal-time CHECK unnamed. Identify it by column,
+        # independently of generated names and localized PostgreSQL messages.
+        checks = tools.sql(env, """SELECT c.conname FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+            WHERE c.conrelid='oly_cell.receipts'::regclass AND c.contype='c'
+              AND c.convalidated AND a.attname='terminal_at_ms';""").splitlines()
+        self.assertEqual(len(checks), 1, env['PGDATABASE'])
+        for state, code in [('failed', 'stream.created'), ('committed', 'stream.updated')]:
+            sql = insert.format(state=state, code=code, terminal='NULL', expected='accepted_at_ms')
+            self.assertEqual(constraint_probe(tools, env, sql), ['23514', 'oly_cell', 'receipts', checks[0]],
+                             (env['PGDATABASE'], state, code))
+
     def check_successor_restore_guards(self, tools, env):
         def key(i):
             return (f"tenant_id=decode(repeat('11',15)||'{i:02x}','hex') "
@@ -568,13 +633,8 @@ class RealDrillTests(unittest.TestCase):
         candidates = report['verified']['tables']['oly_cell.task_install_candidates']
         self.assertEqual(candidates['rows'], 6)
         self.assertEqual(candidates['key'], ['tenant_id', 'task_id', 'generation', 'attempt'])
-        self.assertIn([7, '0007_task_install_candidates'], report['verified']['migrations'])
-        self.assertIn([8, '0008_task_candidate_prevention'], report['verified']['migrations'])
-        self.assertIn([9, '0009_task_candidate_successor_proposals'], report['verified']['migrations'])
-        self.assertIn([10, '0010_task_candidate_successor_installation'], report['verified']['migrations'])
+        self.assertEqual(report['verified']['migrations'], EXPECTED_MIGRATIONS)
         recovery_migration = [11, '0011_task_successor_recovery_index']
-        self.assertIn(recovery_migration, report['verified']['migrations'])
-        self.assertIn([12, '0012_admission_quota'], report['verified']['migrations'])
         account_key = ['tenant_id', 'partition_id', 'principal_id']
         self.assertEqual(report['verified']['tables']['oly_cell.admission_accounts']['key'], account_key)
         proposals = report['verified']['tables']['oly_cell.task_candidate_successor_proposals']
@@ -863,10 +923,13 @@ class RealDrillTests(unittest.TestCase):
         for env in (fixture_env, target_env):
             assert_restored_fixture(env)
             self.check_admission_guards(tools, env)
+            self.check_synchronous_genesis(tools, env)
             for table in ('admission_accounts', 'receipts'):
-                self.assertEqual(fixture_rows(tools, env, table, snapshot_keys[table]), exact_source[table])
+                self.assertEqual(fixture_rows(tools, env, table, snapshot_keys[table]), exact_source[table],
+                                 (env['PGDATABASE'], table))
         print(json.dumps({'admission_pending_by_tenant': [1, 1, 1, 1, 0, 0],
                           'admission_guard_probes': 'source and restore checked, rolled back',
+                          'synchronous_genesis_probes': 'source and restore checked, rolled back',
                           'journal_scenarios': {'retained': 3, 'installed': 3},
                           'journal_rows_restored': 6,
                           'candidate_scenarios': {'pending': 1, 'installed_unconfirmed': 1,

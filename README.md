@@ -82,6 +82,8 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 
 迁移 0012 后，由受控管理端在 `oly_cell.admission_accounts` 按 `tenant_id, partition_id, principal_id` 预置 `max_pending`。配置账户即对后续受理计量，开关控制是否允许无账户受理。限制单位是未完成命令数，满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不会追溯扣减。更新上限须保留当前 `pending`，启用前排空写入并检查既有积压。
 
+迁移 0013 后重新打开连接池。同步建流在同一事务中直接写入终态回执和 inbox，数据库以受理时刻作为完成时刻。即使账户上限为零或已满，建流也不占用积压额度。普通 `admit` 即使使用同名操作仍受限。旧连接和旧版本适配器继续使用先受理再提交的路径。
+
 ### 固定费用配置（已验收）
 
 `FixedPricingPolicy` 按 command ULID 的时间选择 `[from_ms, until_ms)` 窗口；schedule 须连续覆盖 issuer 签发窗。可信 operation 选择 `append_message` 或 `change_member` 费率，payer 分别为 sender 或 actor；genesis 不收费。费用意图进入请求摘要，以完整 `CommandKey` 加费用意图的 SHA-256 前 16 字节生成 ticket；append/member 在同一业务 batch 中 reserve+settle，与业务变更原子提交。`admit` 可以先 accepted，随后 commit 返回 `quota_exhausted`，这是提交点额度检查，不是 admission quota。历史价格、启用开关或版本变更造成费用意图变化时，同键返回 `identity_conflict`，不重复扣费；不承诺任意改价后仍能重放原结果。

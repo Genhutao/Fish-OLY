@@ -34,7 +34,8 @@ std::unique_ptr<Fixture> open_fixture() {
                              "0006_task_result_journal", "0007_task_install_candidates",
                              "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
                              "0010_task_candidate_successor_installation",
-                             "0011_task_successor_recovery_index", "0012_admission_quota"}) {
+                             "0011_task_successor_recovery_index", "0012_admission_quota",
+                             "0013_synchronous_genesis"}) {
         Args args;
         args.add(name);
         auto found = sql(f->conn, "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1", args);
@@ -77,11 +78,8 @@ void seed_stream(Fixture& f, const StreamKey& stream, PrincipalId principal) {
         "VALUES ($1,$2,$3,7,1)", acl);
 }
 
-AdmissionRequest seed(Fixture& f) {
-    const auto stream = f.next_unassigned_stream();
-    const auto owner = f.seed(stream);
-    const auto principal = f.next_id<PrincipalId>();
-    seed_stream(f, stream, principal);
+AdmissionRequest make_admission(Fixture& f, const StreamKey& stream, OwnerEpoch epoch,
+                                PrincipalId principal) {
     AdmissionRequest request;
     request.identity.key = {stream, principal, "quota.admit", f.next_id<CommandId>()};
     request.identity.issuer_generation = Generation{1};
@@ -90,15 +88,33 @@ AdmissionRequest seed(Fixture& f) {
     request.identity.authentication = sha256(std::vector<std::byte>{std::byte{0x41}});
     request.canonical_input = {std::byte{0x42}};
     request.digest = {request_digest_version, sha256(request.canonical_input)};
-    request.guard = {partition_for(stream), owner.epoch,
+    request.guard = {partition_for(stream), epoch,
                      {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 2};
     request.now = UnixMillis{f.now};
     return request;
 }
 
+AdmissionRequest seed(Fixture& f) {
+    const auto stream = f.next_unassigned_stream();
+    const auto owner = f.seed(stream);
+    const auto principal = f.next_id<PrincipalId>();
+    seed_stream(f, stream, principal);
+    return make_admission(f, stream, owner.epoch, principal);
+}
+
 AdmissionRequest next_command(Fixture& f, AdmissionRequest request) {
     request.identity.key.command = f.next_id<CommandId>();
     return request;
+}
+
+StreamKey other_stream_in_partition(Fixture& f, const StreamKey& stream) {
+    const auto partition = partition_for(stream);
+    for (std::size_t i = 0; i < 1048576; ++i) {
+        const StreamKey other{stream.tenant, f.next_id<StreamId>()};
+        if (other != stream && partition_for(other) == partition) return other;
+    }
+    FAIL("cannot find a second stream in the same partition");
+    return {};
 }
 
 Args account_key(const AdmissionRequest& request) {
@@ -124,15 +140,19 @@ void configure(Fixture& f, const AdmissionRequest& request, std::int64_t capacit
     require_pending(f, request, 0);
 }
 
-// nullopt means no admission rows should have survived the transaction.
-void require_rows(Fixture& f, const AdmissionRequest& request, std::optional<bool> metered) {
-    const auto& key = request.identity.key;
+Args command_key(const CommandKey& key) {
     Args args;
     args.id(key.resource.tenant);
     args.id(key.resource.stream);
     args.id(key.principal);
     args.add(key.action);
     args.id(key.command);
+    return args;
+}
+
+// nullopt means no admission rows should have survived the transaction.
+void require_rows(Fixture& f, const AdmissionRequest& request, std::optional<bool> metered) {
+    const auto args = command_key(request.identity.key);
     auto rows = sql(f.conn,
         "SELECT (SELECT admission_metered FROM oly_cell.receipts WHERE tenant_id=$1 "
         "AND stream_id=$2 AND principal_id=$3 AND action=$4 AND command_id=$5), "
@@ -165,6 +185,44 @@ void require_receipt(const WriteOutcome& outcome, bool replayed,
     REQUIRE(confirmed->receipt.state == state);
 }
 
+UnixMillis require_genesis(Fixture& f, const GenesisRequest& request,
+                           const GenesisOutcome& outcome, bool replayed) {
+    if (const auto* failure = std::get_if<NotCommitted>(&outcome)) FAIL(failure->reason.code);
+    const auto* created = std::get_if<StreamGenesis>(&outcome);
+    REQUIRE(created != nullptr);
+    REQUIRE(created->replayed == replayed);
+    REQUIRE(created->stream == request.stream);
+    const StreamVersion expected{Sequence{1}, Revision{0}, Revision{0}, Revision{1}};
+    REQUIRE(created->version == expected);
+    const auto& receipt = created->receipt;
+    REQUIRE(receipt.identity.key == request.identity.key);
+    REQUIRE(receipt.digest == request.digest);
+    REQUIRE(receipt.state == CommandState::committed);
+    REQUIRE(receipt.result_code == "stream.created");
+    REQUIRE(receipt.result_version == expected);
+    REQUIRE(receipt.terminal_at == receipt.accepted_at);
+    REQUIRE(receipt.retain_until == request.retain_until);
+
+    auto rows = sql(f.conn,
+        "SELECT r.state, i.state, r.result_code, r.accepted_at_ms, r.terminal_at_ms, "
+        "r.admission_metered, h.head_seq, (SELECT count(*) FROM oly_cell.facts "
+        "WHERE tenant_id=$1 AND stream_id=$2) FROM oly_cell.receipts r "
+        "JOIN oly_cell.inbox i USING (tenant_id,stream_id,principal_id,action,command_id) "
+        "JOIN oly_cell.stream_heads h USING (tenant_id,stream_id) "
+        "WHERE r.tenant_id=$1 AND r.stream_id=$2 AND r.principal_id=$3 "
+        "AND r.action=$4 AND r.command_id=$5", command_key(request.identity.key));
+    REQUIRE(PQntuples(rows) == 1);
+    REQUIRE(text(rows, 0, 0) == "committed");
+    REQUIRE(text(rows, 0, 1) == "committed");
+    REQUIRE(text(rows, 0, 2) == "stream.created");
+    REQUIRE(integer(rows, 0, 3) == receipt.accepted_at.value);
+    REQUIRE(integer(rows, 0, 4) == receipt.accepted_at.value);
+    REQUIRE(text(rows, 0, 5) == "f");
+    REQUIRE(integer(rows, 0, 6) == 1);
+    REQUIRE(integer(rows, 0, 7) == 1);
+    return receipt.accepted_at;
+}
+
 CommitBatch terminal(const AdmissionRequest& request, CommandState state) {
     CommitBatch batch;
     batch.identity = request.identity;
@@ -177,6 +235,59 @@ CommitBatch terminal(const AdmissionRequest& request, CommandState state) {
     return batch;
 }
 } // namespace
+
+TEST_CASE("PostgreSQL synchronous genesis leaves exhausted admission quota untouched",
+          "[integration][cell_pg][admission_quota][synchronous_genesis]") {
+    auto f = open_fixture();
+    const auto stream = f->next_unassigned_stream();
+    const auto owner = f->seed(stream);
+    const auto principal = f->next_id<PrincipalId>();
+    auto command = make_admission(*f, stream, owner.epoch, principal);
+    command.identity.key.action = cell_svc::stream_genesis_action;
+    auto store = open_store(*f, true);
+    std::int64_t pending = 0;
+    SECTION("zero capacity") {
+        configure(*f, command, 0);
+    }
+    SECTION("the only slot is occupied on another stream") {
+        configure(*f, command, 1);
+        const auto other = other_stream_in_partition(*f, stream);
+        seed_stream(*f, other, principal);
+        const auto blocker = make_admission(*f, other, owner.epoch, principal);
+        require_receipt(store->admit(blocker), false);
+        require_rows(*f, blocker, true);
+        pending = 1;
+    }
+    require_pending(*f, command, pending);
+
+    GenesisRequest genesis;
+    genesis.identity = command.identity;
+    genesis.digest = command.digest;
+    genesis.stream = stream;
+    genesis.owner_cell = owner.owner;
+    genesis.owner_epoch = owner.epoch;
+    genesis.initial_acl = {{principal, 7}};
+    genesis.genesis_fact.event = f->next_id<EventId>();
+    genesis.genesis_fact.kind = cell_svc::default_genesis_kind;
+    genesis.genesis_fact.payload = command.canonical_input;
+    genesis.canonical_input = command.canonical_input;
+    genesis.retain_until = UnixMillis{f->now + 86400000};
+    const auto accepted = require_genesis(*f, genesis, store->create_stream(genesis), false);
+    require_pending(*f, command, pending);
+
+    store.reset();
+    store = open_store(*f, true);
+    const auto replayed = require_genesis(*f, genesis, store->create_stream(genesis), true);
+    REQUIRE(replayed == accepted);
+    require_pending(*f, command, pending);
+
+    // The same action on a fresh command still goes through ordinary admission.
+    auto ordinary = next_command(*f, command);
+    ordinary.guard.expected.head = Sequence{1};
+    require_error(store->admit(ordinary), "cell.admission_quota_exhausted");
+    require_rows(*f, ordinary, std::nullopt);
+    require_pending(*f, command, pending);
+}
 
 TEST_CASE("PostgreSQL admission quota preserves replay and conflict precedence at capacity one",
           "[integration][cell_pg][admission_quota]") {
@@ -233,11 +344,7 @@ TEST_CASE("PostgreSQL admission quota serializes the last slot across streams in
     auto second = next_command(*f, first);
     auto& other = second.identity.key.resource;
     // Find a real partition collision without changing the tenant, principal or owner.
-    for (std::size_t i = 0; i < 1048576; ++i) {
-        other.stream = f->next_id<StreamId>();
-        if (other.stream != first.identity.key.resource.stream &&
-            partition_for(other) == first.guard.partition) break;
-    }
+    other = other_stream_in_partition(*f, first.identity.key.resource);
     REQUIRE(other.stream != first.identity.key.resource.stream);
     REQUIRE(partition_for(other) == first.guard.partition);
     seed_stream(*f, other, second.identity.key.principal);
