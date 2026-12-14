@@ -1,5 +1,6 @@
 #include <oly/cell_svc/task_handoff_codec.hpp>
 #include <oly/cell_svc/task_result_codec.hpp>
+#include <oly/cell/commit_batch_codec.hpp>
 #include <oly/core/hash.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -188,6 +189,54 @@ TEST_CASE("Handoff snapshot preserves exact original and fresh recovery evidence
     value.handoff.known_results[0].journal_record.reset();
     value.handoff.known_results[0].pending_install_confirmation.reset();
     roundtrip(value);
+}
+
+TEST_CASE("Handoff v1 preserves mixed OLYC versions and exact successor evidence", "[cell_svc][task_handoff_codec]") {
+    auto value = snapshot();
+    auto successor = known();
+    const auto& c = successor.journal_record->claim;
+    const auto ref = install_candidate_ref(
+        TaskResultKey{c.stream, c.task, c.generation, c.attempt},
+        *successor.pending_install_confirmation);
+    REQUIRE(ref);
+    const InstallCandidateRef predecessor{id<CommandId>(901), hash(91)};
+    REQUIRE(predecessor != *ref);
+    successor.successor_binding = TaskInstallSuccessorBinding{predecessor, *ref};
+    value.handoff.known_results.push_back(successor);
+    const auto encoded = encode_task_handoff_snapshot(value);
+    REQUIRE(encoded);
+    CHECK(get32(*encoded, 4) == 1); // Outer OLYHv1 is unchanged.
+    const Layout layout(*encoded);
+    REQUIRE(layout.known_lengths.size() == 2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto start = layout.known_lengths[i] + 4;
+        CHECK((*encoded)[start + 3] == std::byte{'C'});
+        CHECK(get32(*encoded, start + 4) == i + 1);
+        const auto expected = encode_task_result_recovery_record(value.handoff.known_results[i]);
+        REQUIRE(expected);
+        const auto nested = std::span<const std::byte>(*encoded).subspan(start, get32(*encoded, start - 4));
+        CHECK(std::equal(nested.begin(), nested.end(), expected->begin(), expected->end()));
+    }
+    const auto decoded = decode_task_handoff_snapshot(*encoded);
+    REQUIRE(decoded);
+    REQUIRE(decoded->handoff.known_results.size() == 2);
+    CHECK_FALSE(decoded->handoff.known_results[0].successor_binding);
+    const auto& restored = decoded->handoff.known_results[1];
+    REQUIRE(restored.successor_binding);
+    CHECK(restored.successor_binding->predecessor == predecessor);
+    CHECK(restored.successor_binding->successor == *ref);
+    roundtrip(value);
+    // Recomputed outer checksums cannot hide a nested downgrade or changed ref.
+    const auto start = layout.known_lengths[1] + 4;
+    auto corrupt = *encoded; put32(corrupt, start + 4, 1); resign(corrupt);
+    CHECK_FALSE(decode_task_handoff_snapshot(corrupt));
+    corrupt = *encoded;
+    const auto trailer = start + get32(corrupt, start - 4) - 96;
+    corrupt[trailer + 64] ^= std::byte{1}; resign(corrupt);
+    CHECK_FALSE(decode_task_handoff_snapshot(corrupt));
+    corrupt = *encoded;
+    corrupt[trailer - 1] = std::byte{2}; resign(corrupt); // Invalid v2 requires_revalidation flag.
+    CHECK_FALSE(decode_task_handoff_snapshot(corrupt));
 }
 
 TEST_CASE("Handoff snapshot supports empty and unresolved-only transfers", "[cell_svc][task_handoff_codec]") {

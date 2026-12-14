@@ -5,6 +5,7 @@
 #include "oly/core/hash.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -933,4 +934,133 @@ TEST_CASE("PostgreSQL schema10 old repeatable read snapshots hit activation and 
     sql(old.get(), "ROLLBACK");
     if (before_activation) require_activation(w, false);
     else require_installed(*f, w);
+}
+
+TEST_CASE("PostgreSQL successor recovery discovers exact activation only under current authority",
+          "[integration][cell_pg][successor_installation][successor_recovery]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    const TaskResultInstallationRequest discovery{w.record, w.proposal.identity, w.proposal.digest};
+    auto absent = w.store->discover_successor_activation(discovery);
+    REQUIRE(absent);
+    REQUIRE_FALSE(absent->has_value()); // Proposal-only is not activation authority.
+    bool installed = false;
+    bool confirmed = false;
+    SECTION("activated but not installed") {}
+    SECTION("installed but unconfirmed") { installed = true; }
+    SECTION("positively confirmed") { installed = true; confirmed = true; }
+    REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
+    if (installed) {
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_successor(w.request)));
+        require_installed(*f, w);
+    }
+    if (confirmed) {
+        REQUIRE(w.store->confirm_successor(w.request));
+        require_installed(*f, w, true);
+    }
+    auto found = w.store->discover_successor_activation(discovery);
+    REQUIRE(found);
+    REQUIRE(found->has_value());
+    CHECK((**found).predecessor == w.request.predecessor);
+    CHECK((**found).activation.candidate.candidate == w.request.successor);
+    CHECK((**found).activation.candidate.installed == installed);
+    CHECK((**found).activation.installed_epoch.has_value() == installed);
+    CHECK((**found).activation.installed_at.has_value() == installed);
+    CHECK((**found).activation.confirmed_at.has_value() == confirmed);
+    auto wrong = discovery;
+    wrong.identity.authentication = sha256(std::vector<std::byte>{std::byte{0xdb}});
+    REQUIRE_FALSE(w.store->discover_successor_activation(wrong));
+    wrong = discovery;
+    wrong.digest.hash = sha256(std::vector<std::byte>{std::byte{0xdc}});
+    REQUIRE_FALSE(w.store->discover_successor_activation(wrong));
+    w.record.payload.push_back(std::byte{0xdd});
+    w.record.payload_digest = sha256(w.record.payload);
+    REQUIRE_FALSE(w.store->discover_successor_activation({w.record, w.proposal.identity, w.proposal.digest}));
+    f->set_acl(w.record.claim.stream, w.proposal.identity.key.principal, 0, 2);
+    REQUIRE_FALSE(w.store->discover_successor_activation(discovery));
+}
+
+TEST_CASE("PostgreSQL successor read-only confirmation never writes confirmed_at",
+          "[integration][cell_pg][successor_installation][successor_recovery]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    auto activation_row = [&] {
+        auto args = scope(w);
+        auto row = sql(f->conn, "SELECT COALESCE(row_to_json(a)::text,'null'),COALESCE(xmin::text,'none') "
+            "FROM oly_cell.task_candidate_successor_activations a WHERE tenant_id=$1 AND task_id=$2", args);
+        REQUIRE(PQntuples(row) <= 1);
+        return std::array<std::string, 2>{text(row, 0, 0), text(row, 0, 1)};
+    };
+    auto outcome = w.store->confirm_successor_installation(w.request);
+    REQUIRE(outcome);
+    REQUIRE(outcome->observation == TaskResultInstallationObservation::unresolved);
+    CHECK(outcome->reason.code == "cell.successor_activation_required");
+    CHECK_FALSE(outcome->receipt);
+    CHECK_FALSE(outcome->evidence);
+    REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
+    const auto before_uninstalled = activation_row();
+    outcome = w.store->confirm_successor_installation(w.request);
+    REQUIRE(outcome);
+    REQUIRE(outcome->observation == TaskResultInstallationObservation::unresolved);
+    CHECK(outcome->reason.code == "cell.successor_installation_unproven");
+    CHECK_FALSE(outcome->receipt);
+    CHECK(activation_row() == before_uninstalled);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_successor(w.request)));
+    require_installed(*f, w);
+    const auto before_readonly = activation_row();
+    outcome = w.store->confirm_successor_installation(w.request);
+    REQUIRE(outcome);
+    REQUIRE(outcome->observation == TaskResultInstallationObservation::confirmed);
+    REQUIRE(outcome->receipt);
+    REQUIRE(outcome->evidence);
+    CHECK(outcome->receipt->result == w.proposal.result);
+    CHECK(outcome->receipt->result_code == w.proposal.result_code);
+    CHECK(activation_row() == before_readonly); // No confirmed_at UPDATE on the read path.
+    REQUIRE(w.store->confirm_successor(w.request));
+    CHECK(activation_row() != before_readonly); // The writing port, not the reader, records confirmation.
+    require_installed(*f, w, true);
+}
+
+TEST_CASE("PostgreSQL successor activation scan pages current proof and excludes confirmed rows",
+          "[integration][cell_pg][successor_installation][successor_recovery]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f);
+    const auto partition = partition_for(w.record.claim.stream);
+    const auto epoch = w.record.claim.epoch;
+    REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
+    auto page = w.store->scan_successor_activations(partition, epoch, 64);
+    REQUIRE(page);
+    REQUIRE(page->activations.size() == 1);
+    REQUIRE(page->next);
+    CHECK(page->activations[0].predecessor == w.request.predecessor);
+    CHECK(page->activations[0].activation.candidate.candidate == w.request.successor);
+    CHECK_FALSE(page->activations[0].activation.candidate.installed);
+    auto after = w.store->scan_successor_activations(partition, epoch, 64, *page->next);
+    REQUIRE(after);
+    CHECK(after->activations.empty());
+    CHECK_FALSE(after->next);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_successor(w.request)));
+    require_installed(*f, w);
+    page = w.store->scan_successor_activations(partition, epoch, 64);
+    REQUIRE(page);
+    REQUIRE(page->activations.size() == 1);
+    CHECK(page->activations[0].activation.candidate.installed);
+    CHECK(page->activations[0].activation.installed_epoch.has_value());
+    CHECK(page->activations[0].activation.installed_at.has_value());
+    REQUIRE(w.store->confirm_successor(w.request));
+    require_installed(*f, w, true);
+    page = w.store->scan_successor_activations(partition, epoch, 64);
+    REQUIRE(page);
+    CHECK(page->activations.empty());
+    CHECK_FALSE(page->next);
+    REQUIRE_FALSE(w.store->scan_successor_activations(partition, epoch, 0));
+    REQUIRE_FALSE(w.store->scan_successor_activations(partition, epoch, 65));
+    auto other_stream = f->next_unassigned_stream();
+    while (partition_for(other_stream) == partition) other_stream.stream = f->next_id<StreamId>();
+    auto cursor = TaskResultKey{other_stream, w.record.claim.task, w.record.claim.generation,
+                                w.record.claim.attempt};
+    REQUIRE_FALSE(w.store->scan_successor_activations(partition, epoch, 64, cursor));
 }

@@ -1,4 +1,7 @@
 #include <oly/app/task_handoff_spool.hpp>
+#include <oly/cell/commit_batch_codec.hpp>
+#include <oly/cell_svc/task_result_codec.hpp>
+#include <oly/core/hash.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -52,6 +55,76 @@ TaskHandoffSnapshot snapshot(unsigned n = 1) {
     value.handoff.unresolved_claims = {{identity<TaskId>(4), stream, OwnerEpoch{11}, Generation{6}, Attempt{2}}};
     return value;
 }
+TaskHandoffSnapshot successor_snapshot() {
+    auto value = snapshot();
+    TaskKnownResult known;
+    known.intent.claim = value.handoff.unresolved_claims.front();
+    known.intent.supplier = "supplier"; known.intent.effect_key = std::string("effect\0key", 10);
+    known.intent.supplier_supports_idempotency = true;
+    auto& task = known.claim.task;
+    task.id = known.intent.claim.task; task.stream = known.intent.claim.stream;
+    task.origin = identity<CommandId>(80); task.state = TaskState::dispatching;
+    task.generation = known.intent.claim.generation; task.attempt = known.intent.claim.attempt;
+    task.ready_at = UnixMillis{10}; task.input = {std::byte{0}, std::byte{255}};
+    known.claim.generation = task.generation; known.claim.claim_until = UnixMillis{100};
+    auto& completion = known.completion;
+    completion.kind = TaskCompletion::Kind::delivered;
+    completion.task = task.id; completion.stream = task.stream; completion.generation = task.generation;
+    completion.reason = {"original", std::string("opaque\0result", 13)};
+    auto& batch = completion.result;
+    batch.identity.key = {task.stream, identity<PrincipalId>(81), "task.complete", task.origin};
+    batch.identity.issuer_generation = Generation{1};
+    batch.identity.issued_at = UnixMillis{1}; batch.identity.admission_until = UnixMillis{200};
+    batch.identity.authentication = store_id(82); batch.digest.hash = store_id(83);
+    batch.guard.partition = value.partition; batch.guard.epoch = known.intent.claim.epoch;
+    batch.guard.expected = {Sequence{1}, Revision{2}, Revision{3}, Revision{4}};
+    batch.now = UnixMillis{20}; batch.retain_until = UnixMillis{300};
+    batch.terminal_state = CommandState::committed; batch.result_code = "original";
+    batch.result = {std::byte{84}}; batch.current_state = {std::byte{85}};
+    auto original = encode_task_known_result(known); REQUIRE(original);
+    known.journal_record = TaskResultRecord{known.intent.claim, task_result_codec_version,
+                                          *original, sha256(*original)};
+    known.journal_record->claim.epoch = OwnerEpoch{22};
+    known.journal_confirmed = true; known.requires_revalidation = true;
+    known.pending_install_confirmation = batch;
+    auto& fresh = *known.pending_install_confirmation;
+    fresh.guard.epoch = OwnerEpoch{33};
+    fresh.guard.expected = {Sequence{101}, Revision{102}, Revision{103}, Revision{104}};
+    fresh.now = UnixMillis{40}; fresh.retain_until = UnixMillis{400};
+    fresh.result_code = std::string("fresh\0code", 10);
+    fresh.result = {std::byte{0}, std::byte{255}, std::byte{128}};
+    fresh.lifecycle = Lifecycle::archived; fresh.current_state = {std::byte{86}};
+    fresh.facts = {{identity<EventId>(87), 2, "fresh", {std::byte{88}}, std::nullopt}};
+    fresh.acl = {{identity<PrincipalId>(89), 7}};
+    auto child = task; child.id = identity<TaskId>(90); child.state = TaskState::ready;
+    child.generation = Generation{1}; child.attempt = Attempt{0}; fresh.tasks = {child};
+    fresh.outbox = {{identity<OutboxId>(91), task.stream, task.origin, OutboxState::pending,
+                     task.id, Generation{1}, "fresh-effect", {std::byte{92}}}};
+    fresh.reservations = {{identity<TicketId>(93), identity<PrincipalId>(94), "unit", 95}};
+    fresh.settlements = {{identity<TicketId>(96), ReservationState::released, std::nullopt}};
+    const auto& c = known.journal_record->claim;
+    const auto successor = install_candidate_ref(TaskResultKey{c.stream, c.task, c.generation, c.attempt}, fresh);
+    REQUIRE(successor);
+    const InstallCandidateRef predecessor{identity<CommandId>(97), store_id(98)};
+    REQUIRE(predecessor != *successor);
+    known.successor_binding = TaskInstallSuccessorBinding{predecessor, *successor};
+    value.handoff.known_results.push_back(std::move(known));
+    return value;
+}
+void same_binding(const TaskHandoffSnapshot& expected, const TaskHandoffSnapshot& restored) {
+    CHECK(restored.handoff_id == expected.handoff_id);
+    REQUIRE(expected.handoff.known_results.size() == 1);
+    REQUIRE(restored.handoff.known_results.size() == 1);
+    const auto& original = expected.handoff.known_results.front();
+    const auto& known = restored.handoff.known_results.front();
+    REQUIRE(original.successor_binding); REQUIRE(known.successor_binding);
+    CHECK(known.successor_binding->predecessor == original.successor_binding->predecessor);
+    CHECK(known.successor_binding->successor == original.successor_binding->successor);
+    const auto before = encode_task_result_recovery_record(original); REQUIRE(before);
+    const auto after = encode_task_result_recovery_record(known); REQUIRE(after);
+    CHECK((*after)[7] == std::byte{2});
+    CHECK(*after == *before);
+}
 struct Directory {
     std::filesystem::path path;
     Directory() {
@@ -87,6 +160,17 @@ void write_bytes(const std::filesystem::path& path, const std::vector<std::byte>
     out.close();
     REQUIRE_FALSE(out.fail());
 }
+std::vector<std::byte> read_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    REQUIRE(in.is_open());
+    const auto size = in.tellg(); REQUIRE(size >= 0);
+    REQUIRE(static_cast<std::uintmax_t>(size) <= max_task_handoff_snapshot_bytes);
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(in.good());
+    return bytes;
+}
 std::vector<std::byte> encoded(const TaskHandoffSnapshot& value) {
     auto result = encode_task_handoff_snapshot(value);
     REQUIRE(result);
@@ -101,9 +185,9 @@ std::size_t files(const Directory& dir) {
 }
 } // namespace
 
-TEST_CASE("Handoff spool preserves immutable evidence across close and reopen", tags) {
+TEST_CASE("Handoff spool preserves immutable successor evidence across close and reopen", tags) {
     Directory dir;
-    auto value = snapshot();
+    auto value = successor_snapshot();
     const auto before = encoded(value);
     {
         auto opened = Spool::open(dir.options()); REQUIRE(opened);
@@ -112,6 +196,7 @@ TEST_CASE("Handoff spool preserves immutable evidence across close and reopen", 
         CHECK_FALSE(result->replayed);
         auto replay = (*opened)->publish(value); REQUIRE(replay); CHECK(replay->replayed);
         CHECK(encoded(value) == before);
+        CHECK(read_bytes(committed(dir)) == before);
         CHECK(files(dir) == 1);
     }
     auto reopened = Spool::open(dir.options()); REQUIRE(reopened);
@@ -119,6 +204,7 @@ TEST_CASE("Handoff spool preserves immutable evidence across close and reopen", 
     CHECK(ids->front() == value.handoff_id);
     auto restored = (*reopened)->read(ids->front()); REQUIRE(restored);
     CHECK(encoded(*restored) == before);
+    same_binding(value, *restored);
     CHECK(restored->source_epoch == OwnerEpoch{71});
     REQUIRE(restored->handoff.unresolved_claims.size() == 1);
     CHECK(restored->handoff.unresolved_claims[0].epoch == OwnerEpoch{11});
@@ -260,24 +346,36 @@ TEST_CASE("Handoff spool stage failures preserve input and do not replay temps",
     }
 }
 
-TEST_CASE("Handoff spool uncertain post-publication sync reconciles same bytes", tags) {
+TEST_CASE("Handoff spool uncertain post-publication sync reconciles exact successor binding", tags) {
     Directory dir;
     bool enabled = true;
     auto options = dir.options();
     options.fault_hook = [&](auto stage) { return enabled && stage == Spool::FaultStage::dir_sync; };
     auto opened = Spool::open(options); REQUIRE(opened);
-    const auto value = snapshot(); const auto before = encoded(value);
+    const auto value = successor_snapshot(); const auto before = encoded(value);
     auto uncertain = (*opened)->publish(value); REQUIRE_FALSE(uncertain);
     CHECK(uncertain.error().code == "app.task_handoff_spool.publication_unknown");
     CHECK(std::filesystem::exists(committed(dir))); CHECK(encoded(value) == before);
+    CHECK(read_bytes(committed(dir)) == before);
     auto still_uncertain = (*opened)->publish(value); REQUIRE_FALSE(still_uncertain);
     CHECK(still_uncertain.error().code == "app.task_handoff_spool.publication_unknown");
+    auto retained = (*opened)->read(value.handoff_id); REQUIRE(retained);
+    CHECK(encoded(*retained) == before); same_binding(value, *retained);
     enabled = false;
     auto retry = (*opened)->publish(value); REQUIRE(retry); CHECK(retry->replayed);
+    CHECK(retry->state == Spool::PublicationState::confirmed);
+    CHECK(encoded(value) == before);
     CHECK(files(dir) == 1);
     opened->reset();
     auto reopened = Spool::open(dir.options()); REQUIRE(reopened);
-    auto replay = (*reopened)->publish(value); REQUIRE(replay); CHECK(replay->replayed);
+    auto ids = (*reopened)->scan(); REQUIRE(ids); REQUIRE(ids->size() == 1);
+    CHECK(ids->front() == value.handoff_id);
+    retained = (*reopened)->read(value.handoff_id); REQUIRE(retained);
+    CHECK(encoded(*retained) == before); same_binding(value, *retained);
+    auto replay = (*reopened)->publish(*retained); REQUIRE(replay); CHECK(replay->replayed);
+    CHECK(encoded(*retained) == before);
+    CHECK(read_bytes(committed(dir)) == before);
+    CHECK(files(dir) == 1);
 }
 
 #ifdef _WIN32

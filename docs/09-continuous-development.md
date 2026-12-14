@@ -167,9 +167,11 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 只采用已显式激活的 successor，不自动 prevent/propose/activate，不切换已有 root fixed pending。现有 root lookup 的 never_install 不返回 predecessor ref，新发现需要独立、当前权威的只读 exact lookup：原 journal+完整身份/digest 输入，返回双引用和已激活状态，proposal-only 为 absence，错误不转 absence。只对新扫描无 owner 的项允许选择，found 先接管完整绑定；已有 active 保持不动。
 
-启用采用前须以 OLYC v2 保存可选双引用，继续读 root-only v1；OLYH v1 可承载带长度的嵌套新帧。spool exact bytes/ID 不重编码，reconciler 须独立只读 exact successor 安装证明，不能用只验身份/digest 的原确认替代，也不能偷偷调用写 confirmed_at 的端口。除此之外，还需有界 activation 扫描发现 installed-unconfirmed：仅 outstanding journal 扫描会漏掉安装已提交、journal 退出后且 handoff 发布前崩溃的结果。以上为只读研究后的后续方向，尚未实现；单一 successor guard 失效和 root fixed pending 长期占槽仍保持保守阻塞。
+启用采用前须以 OLYC v2 保存可选双引用，继续读 root-only v1；OLYH v1 可承载带长度的嵌套新帧。spool exact bytes/ID 不重编码，reconciler 须独立只读 exact successor 安装证明，不能用只验身份/digest 的原确认替代，也不能偷偷调用写 confirmed_at 的端口。除此之外，还需有界 activation 扫描发现 installed-unconfirmed：仅 outstanding journal 扫描会漏掉安装已提交、journal 退出后且 handoff 发布前崩溃的结果。前置分片已实现并通过完整验收：OLYC v2 可选双引用与 root-only v1 原字节兼容，OLYH v1 继续承载嵌套 v1/v2（96 字节尾部、组件与整帧上限不扩大）；codec/handoff/spool 定向 **55 个用例，54 通过/1 OS 权限跳过，32057 条断言通过**。独立 discovery、只读 exact confirmation 与有界 activation scan 的真实 PG 用例 **4 个/215129 条断言**全通过，覆盖 proposal-only absence、activated/installed/confirmed 状态、当前权威与 ACL 拒绝、只读确认不写 `confirmed_at`、confirmed 行扫描排除及 cursor 结束。完整 Release CTest **18/18、110.20 s**（PG 53.02 s）通过，Catch2 **958 个用例，957 通过/1 OS 权限跳过，9363129 条断言通过**。runner adoption 与安全接线尚未实现验收；当前仍不自动 prevent/propose/activate 或切换 root fixed pending。schema 未变，本片未重跑逻辑恢复。
 
 ## 最新验证
+
+- **后继绑定与恢复读取前置最终全量**：完整 Release build、codec/handoff/spool 定向 **55 个用例/32057 条断言**（54 通过/1 OS 符号链接权限跳过）及真实 PG `[successor_recovery]` **4 个用例/215129 条断言**全部通过；Release CTest **18/18、110.20 s**（PG 53.02 s、fail-stop 0.05 s），Catch2 **958 个用例，957 通过/1 OS 符号链接权限跳过，9363129 条断言全部通过**。OLYC v1 字节 oracle 与 v2 固定 96 字节双引用/整帧 cap 通过；OLYH v1 嵌套 v1/v2、spool publish/reopen 保留完整 binding；discovery 状态矩阵、非 prevented/proposal-only absence、当前 ACL/identity 拒绝、只读确认不写 confirmed_at、scan 排除 confirmed 与 cursor 结束均实测。schema 未变，本片未重跑逻辑恢复；runner adoption 仍未实现。
 
 - **后继三边界 UNKNOWN 最终全量**：完整 Release build、`[deadline],[successor_installation]` 定向 **19 个用例/1146940 条断言**全通过；Release CTest **18/18、110.62 s**（PG 53.71 s、fail-stop 0.04 s），Catch2 **949 个用例，948 通过/1 OS 符号链接权限跳过，8417184 条断言全部通过**。三项专用 PG DSN 显式启用。activation/install/confirm 各断线和吞回复两路径，目标 COMMIT 完成、显式重试前独立可见性、完整快照/时间不变与单次 fact 均实测。安装故障显式跳过预加载读 COMMIT，确认读重试也计入 COMMIT；首轮错误计数与修复见上。生产/schema/wire 未变，本片未重跑逻辑恢复。
 

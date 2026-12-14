@@ -1,4 +1,5 @@
 #include "oly/cell_svc/task_result_codec.hpp"
+#include "oly/cell/commit_batch_codec.hpp"
 #include "oly/core/hash.hpp"
 
 #include <algorithm>
@@ -22,6 +23,10 @@ void fields(A& a, T& v) {
         a(v.claim, v.intent, v.completion);
     else if constexpr (std::is_same_v<V, TaskResultRecord>)
         a(v.claim, v.codec_version, v.payload, v.payload_digest);
+    else if constexpr (std::is_same_v<V, InstallCandidateRef>)
+        a(v.id, v.batch_digest);
+    else if constexpr (std::is_same_v<V, TaskInstallSuccessorBinding>)
+        a(v.predecessor, v.successor);
     else if constexpr (std::is_same_v<V, TaskClaim>)
         a(v.task, v.generation, v.claim_until, v.evidence);
     else if constexpr (std::is_same_v<V, TaskRecord>)
@@ -329,13 +334,30 @@ void Reader::one(TaskResultRecord& v) {
     if (!error && !preflight) v.payload.assign(bytes.begin(), bytes.end());
 }
 
+constexpr std::uint32_t recovery_v1 = 1;
+constexpr std::size_t successor_binding_bytes = 2 * (16 + 32);
+static_assert(116 + successor_binding_bytes <= 256);
+
+std::uint32_t recovery_version(const TaskKnownResult& v) {
+    return v.successor_binding ? task_result_recovery_codec_version : recovery_v1;
+}
+bool valid_binding_refs(const TaskInstallSuccessorBinding& binding) {
+    return !binding.predecessor.id.is_nil() && !binding.predecessor.batch_digest.is_nil() &&
+           !binding.successor.id.is_nil() && !binding.successor.batch_digest.is_nil() &&
+           binding.predecessor != binding.successor;
+}
+
 template <class A, class T> void recovery_fields(A& a, T& v) {
     a(v.claim, v.intent, v.completion, v.journal_record, v.journal_confirmed,
       v.pending_install_confirmation, v.requires_revalidation);
+    // Version 2 implies presence; the fixed binding has no optional tag.
+    if (v.successor_binding) a(*v.successor_binding);
 }
 
 // Bounds each independently owned component as well as the complete recovery frame.
 const char* measure_recovery(const TaskKnownResult& v, std::size_t& size) {
+    if (v.successor_binding && (!v.journal_record || !v.pending_install_confirmation ||
+        !valid_binding_refs(*v.successor_binding))) return "cell_svc.task_result_scope";
     Writer original;
     original(magic, task_result_codec_version, cell_schema_version, v);
     if (original.error) return original.error;
@@ -345,12 +367,16 @@ const char* measure_recovery(const TaskKnownResult& v, std::size_t& size) {
         if (const auto* invalid = preflight_original(v.journal_record->payload)) return invalid;
     }
     if (v.pending_install_confirmation) {
-        Writer pending;
+        // A successor reference hashes canonical OLYB, including its 12-byte header.
+        // Keep that existing component cap during allocation-free sizing as well.
+        Writer pending{nullptr, v.successor_binding ? 12u : 0u, nullptr,
+                       v.successor_binding ? max_commit_batch_payload_bytes
+                                           : max_task_result_payload_bytes};
         pending(*v.pending_install_confirmation);
         if (pending.error) return pending.error;
     }
     Writer measure{nullptr, 0, nullptr, max_task_result_recovery_record_bytes};
-    measure(recovery_magic, task_result_recovery_codec_version, cell_schema_version);
+    measure(recovery_magic, recovery_version(v), cell_schema_version);
     recovery_fields(measure, v);
     size = measure.size;
     return measure.error;
@@ -361,21 +387,51 @@ const char* read_recovery(Reader& reader, TaskKnownResult& v) {
     std::uint32_t version{}, schema{};
     reader(marker, version, schema);
     if (reader.error) return reader.error;
-    if (marker != recovery_magic || version != task_result_recovery_codec_version ||
+    if (marker != recovery_magic ||
+        (version != recovery_v1 && version != task_result_recovery_codec_version) ||
         schema != cell_schema_version) return "cell_svc.task_result_version";
     const auto original_start = reader.remaining.size();
     reader(v);
     if (reader.error) return reader.error;
     if (original_start - reader.remaining.size() > max_task_result_payload_bytes - 12)
         return "cell_svc.task_result_too_large";
-    reader(v.journal_record, v.journal_confirmed);
-    const auto pending_start = reader.remaining.size();
-    reader(v.pending_install_confirmation);
+    // Retain presence tags even during allocation-free preflight: optional decoding
+    // deliberately does not publish owned values in that pass.
+    bool has_journal{};
+    reader(has_journal);
     if (reader.error) return reader.error;
-    if (pending_start - reader.remaining.size() > max_task_result_payload_bytes + 1)
+    if (has_journal) {
+        TaskResultRecord record;
+        reader(record);
+        if (reader.error) return reader.error;
+        if (!reader.preflight) v.journal_record = std::move(record);
+    }
+    reader(v.journal_confirmed);
+    const auto pending_start = reader.remaining.size();
+    bool has_pending{};
+    reader(has_pending);
+    if (reader.error) return reader.error;
+    if (has_pending) {
+        CommitBatch batch;
+        reader(batch);
+        if (reader.error) return reader.error;
+        if (!reader.preflight) v.pending_install_confirmation = std::move(batch);
+    }
+    const auto pending_bytes = pending_start - reader.remaining.size();
+    const auto pending_limit = version == task_result_recovery_codec_version
+        ? max_commit_batch_payload_bytes - 12 : max_task_result_payload_bytes;
+    if (pending_bytes > pending_limit + 1)
         return "cell_svc.task_result_too_large";
     reader(v.requires_revalidation);
     if (reader.error) return reader.error;
+    if (version == task_result_recovery_codec_version) {
+        TaskInstallSuccessorBinding binding;
+        reader(binding);
+        if (reader.error) return reader.error;
+        if (!has_journal || !has_pending || !valid_binding_refs(binding))
+            return "cell_svc.task_result_scope";
+        if (!reader.preflight) v.successor_binding = std::move(binding);
+    }
     return reader.remaining.empty() ? nullptr : "cell_svc.task_result_trailing";
 }
 
@@ -413,6 +469,19 @@ Result<void> validate_recovery(const TaskKnownResult& v) {
         Writer canonical{nullptr, 0, nullptr, max_task_result_payload_bytes, record.payload};
         canonical(magic, task_result_codec_version, cell_schema_version, v);
         if (canonical.error || canonical.size != record.payload.size())
+            return unexpected(err("cell_svc.task_result_scope"));
+    }
+    if (v.successor_binding) {
+        const auto& binding = *v.successor_binding;
+        if (!v.journal_record || !v.pending_install_confirmation || !valid_binding_refs(binding))
+            return unexpected(err("cell_svc.task_result_scope"));
+        const auto& claim = v.journal_record->claim;
+        const TaskResultKey key{claim.stream, claim.task, claim.generation, claim.attempt};
+        // This is the same full-key/canonical OLYB reference used by the candidate
+        // store. Never infer the predecessor from original completion bytes.
+        auto successor = install_candidate_ref(key, *v.pending_install_confirmation);
+        if (!successor) return unexpected(successor.error());
+        if (*successor != binding.successor)
             return unexpected(err("cell_svc.task_result_scope"));
     }
     return {};
@@ -498,7 +567,7 @@ Result<std::vector<std::byte>> encode_task_result_recovery_record(const TaskKnow
         std::vector<std::byte> bytes;
         bytes.reserve(size);
         Writer writer{&bytes, 0, nullptr, max_task_result_recovery_record_bytes};
-        writer(recovery_magic, task_result_recovery_codec_version, cell_schema_version);
+        writer(recovery_magic, recovery_version(value), cell_schema_version);
         recovery_fields(writer, value);
         if (writer.error) return unexpected(err(writer.error));
         return bytes;

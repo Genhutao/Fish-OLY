@@ -120,7 +120,9 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
                                 public TaskResultInstallationReader, public TaskInstallCandidateStore,
                                 public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention,
-                                public TaskInstallSuccessorProposalStore, public TaskInstallSuccessorStore {
+                                public TaskInstallSuccessorProposalStore, public TaskInstallSuccessorStore,
+                                public TaskInstallSuccessorRecoveryReader,
+                                public TaskInstallSuccessorInstallationReader {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -193,6 +195,14 @@ public:
         const CommitBatch& batch) override;
     Result<std::optional<TaskInstallCandidate>> lookup_successor_proposal(
         const TaskInstallCandidateRequest& predecessor) override;
+
+    Result<std::optional<TaskInstallSuccessorDiscovery>> discover_successor_activation(
+        const TaskResultInstallationRequest& request) override;
+    Result<TaskInstallSuccessorPage> scan_successor_activations(
+        PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>& after = std::nullopt) override;
+    Result<TaskResultInstallation> confirm_successor_installation(
+        const TaskInstallSuccessorRequest& request) override;
 
     TaskBoundaryOutcome activate_successor(const TaskInstallSuccessorRequest& request) override;
     Result<std::optional<TaskInstallSuccessorActivation>> lookup_successor_activation(

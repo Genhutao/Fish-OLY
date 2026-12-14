@@ -116,7 +116,8 @@ struct Layout {
 };
 
 // No strings/vectors/hashes are allocated until the complete frame AND all
-// nested OLYC structures have passed this pass. Stack storage has fixed bounds.
+// nested OLYC v1/v2 structures have passed this pass. Stack storage has fixed bounds.
+// The OLYH v1 framing and 64 MiB aggregate budget do not change with nested versions.
 Result<void> preflight(std::span<const std::byte> payload, Layout& out) {
     if (payload.size() > max_task_handoff_snapshot_bytes) return unexpected(err(size_error));
     if (payload.size() < minimum_frame_bytes)

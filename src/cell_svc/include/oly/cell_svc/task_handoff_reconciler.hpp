@@ -53,6 +53,11 @@ struct TaskHandoffReconcileReport {
 // retains in place of, or clears pending evidence. No pending: retain the canonical
 // ORIGINAL OLYR under current write authority, regardless of journal_confirmed.
 // Confirmed retention proves evidence durability only, never business installation.
+// Successor binding: require the independent read-only successor_reader; absent port
+// is a stable per-entry unsupported error with no storage call. Pass the exact original
+// and both saved refs under CURRENT authority; never use the general reader or retain
+// as fallback. Confirmed successor receipt must also match pending state/code/result.
+// This read never writes successor confirmation timestamps.
 //
 // All original fields, epochs, flags, refs, pending batches and collection errors
 // remain caller owned, unchanged even on exceptions/unknown outcomes. Result errors
@@ -63,6 +68,7 @@ struct TaskHandoffReconcileReport {
 // collection_error additionally block any future independent retirement policy.
 Result<TaskHandoffReconcileReport> reconcile_task_handoff(
     const TaskHandoffSnapshot& snapshot, const TaskHandoffReconcileOptions& options,
-    cell::TaskResultJournal& journal, cell::TaskResultInstallationReader& installation_reader);
+    cell::TaskResultJournal& journal, cell::TaskResultInstallationReader& installation_reader,
+    cell::TaskInstallSuccessorInstallationReader* successor_reader = nullptr);
 
 } // namespace oly::cell_svc

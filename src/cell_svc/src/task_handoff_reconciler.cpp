@@ -57,17 +57,29 @@ cell::TaskResultRecord current_record(const TaskKnownResult& value, cell::OwnerE
 
 void reconcile_entry(const TaskKnownResult& value, const TaskHandoffReconcileOptions& options,
                      cell::TaskResultJournal& journal,
-                     cell::TaskResultInstallationReader& reader, TaskHandoffEntryReport& entry) {
+                     cell::TaskResultInstallationReader& reader,
+                     cell::TaskInstallSuccessorInstallationReader* successor_reader,
+                     TaskHandoffEntryReport& entry) {
     if (!valid_scope(value, options.expected_partition) || !valid_record(value)) {
         fail(entry, "cell_svc.task_handoff_invalid_record");
+        return;
+    }
+    if (value.successor_binding && !successor_reader) {
+        fail(entry, "cell_svc.task_handoff_successor_confirmation_unsupported");
         return;
     }
     auto record = current_record(value, options.current_epoch);
     if (value.pending_install_confirmation) {
         const auto& pending = *value.pending_install_confirmation;
-        const cell::TaskResultInstallationRequest request{
-            std::move(record), pending.identity, pending.digest};
-        auto outcome = reader.confirm_result_installation(request);
+        auto outcome = [&]() -> Result<cell::TaskResultInstallation> {
+            if (value.successor_binding) {
+                const auto& binding = *value.successor_binding;
+                return successor_reader->confirm_successor_installation(
+                    {std::move(record), binding.predecessor, binding.successor});
+            }
+            return reader.confirm_result_installation(
+                {std::move(record), pending.identity, pending.digest});
+        }();
         if (!outcome) {
             fail(entry, "cell_svc.task_handoff_confirmation_failed");
         } else if (outcome->observation == cell::TaskResultInstallationObservation::unresolved) {
@@ -75,7 +87,11 @@ void reconcile_entry(const TaskKnownResult& value, const TaskHandoffReconcileOpt
         } else if (outcome->observation != cell::TaskResultInstallationObservation::confirmed ||
                    !outcome->receipt || !outcome->evidence ||
                    !cell::is_terminal(outcome->receipt->state) ||
-                   !cell::validate_retry(*outcome->receipt, pending.identity, pending.digest)) {
+                   !cell::validate_retry(*outcome->receipt, pending.identity, pending.digest) ||
+                   (value.successor_binding &&
+                    (outcome->receipt->state != pending.terminal_state ||
+                     outcome->receipt->result_code != pending.result_code ||
+                     outcome->receipt->result != pending.result))) {
             fail(entry, "cell_svc.task_handoff_invalid_confirmation");
         } else {
             // Never expose an arbitrary adapter reason message in the report.
@@ -103,7 +119,8 @@ void reconcile_entry(const TaskKnownResult& value, const TaskHandoffReconcileOpt
 
 Result<TaskHandoffReconcileReport> reconcile_task_handoff(
     const TaskHandoffSnapshot& snapshot, const TaskHandoffReconcileOptions& options,
-    cell::TaskResultJournal& journal, cell::TaskResultInstallationReader& installation_reader) {
+    cell::TaskResultJournal& journal, cell::TaskResultInstallationReader& installation_reader,
+    cell::TaskInstallSuccessorInstallationReader* successor_reader) {
     try {
         if (options.expected_namespace.is_nil() ||
             options.expected_partition.value >= cell::virtual_partition_count ||
@@ -136,7 +153,7 @@ Result<TaskHandoffReconcileReport> reconcile_task_handoff(
             entry.index = options.cursor + offset;
             try {
                 reconcile_entry(handoff.known_results[entry.index], options, journal,
-                                installation_reader, entry);
+                                installation_reader, successor_reader, entry);
             } catch (const std::bad_alloc&) {
                 fail(entry, "cell_svc.task_handoff_reconcile_allocation");
             } catch (const std::length_error&) {

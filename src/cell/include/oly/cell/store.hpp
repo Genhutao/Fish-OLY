@@ -335,6 +335,39 @@ struct TaskInstallSuccessorActivation {
     std::optional<UnixMillis> installed_at;
     std::optional<UnixMillis> confirmed_at;
 };
+struct TaskInstallSuccessorDiscovery {
+    InstallCandidateRef predecessor;
+    TaskInstallSuccessorActivation activation;
+};
+struct TaskInstallSuccessorPage {
+    std::vector<TaskInstallSuccessorDiscovery> activations;
+    std::optional<TaskResultKey> next;
+};
+
+// Independent authoritative read ports. Reads preserve original evidence, saved guards
+// and confirmation timestamps and grant no activation, installation or dispatch authority.
+class TaskInstallSuccessorRecoveryReader {
+public:
+    virtual ~TaskInstallSuccessorRecoveryReader() = default;
+    // Full original journal + authenticated identity/digest discover the root binding,
+    // including confirmed activations, under current ACTIVE epoch and origin authority.
+    virtual Result<std::optional<TaskInstallSuccessorDiscovery>> discover_successor_activation(
+        const TaskResultInstallationRequest& request) = 0;
+    // Unconfirmed activations, including installed rows, in full result-key order.
+    // Limit 1..64; original+canonical batch budget 16 MiB (first row at most 32 MiB).
+    // Every nonempty page carries the last actual key, even for a short page.
+    virtual Result<TaskInstallSuccessorPage> scan_successor_activations(
+        PartitionId partition, OwnerEpoch current_epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>& after = std::nullopt) = 0;
+};
+class TaskInstallSuccessorInstallationReader {
+public:
+    virtual ~TaskInstallSuccessorInstallationReader() = default;
+    // Exact read-only task/journal/receipt proof; never writes confirmed_at.
+    virtual Result<TaskResultInstallation> confirm_successor_installation(
+        const TaskInstallSuccessorRequest& request) = 0;
+};
+
 class TaskInstallSuccessorStore {
 public:
     virtual ~TaskInstallSuccessorStore() = default;

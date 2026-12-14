@@ -239,6 +239,8 @@ schema9 新增独立 `TaskInstallSuccessorProposalStore` 与不可变后继提�
 
 schema10 的显式 successor 激活、精确安装及正向确认组件已验收。每个结果键至多一条 activation，引用不可变 proposal 与 prevented root；首次 installed link 在同一业务事务的第一条 DML 前预绑定，最终依赖 proof 核对 journal/task/完整终态 receipt，原 root 永不补装。旧路径保持禁止，runner 不自动采用，fixed pending 不释放。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）、独立六场景和 source schema10 逻辑恢复通过，完整计数与失败修正见 09。SQL 证明精确关联及最终状态，不独立证明 opaque OLYB 的每项业务效果；任意 direct SQL 的完整业务执行证明与 role isolation 不在此片验收内。
 
+后继恢复前置组件已验收：OLYC v2 在完整 v1 帧后追加固定 96 字节 predecessor/successor 引用，无 binding 仍写原 v1；OLYH v1 承载嵌套 v1/v2 且外层预算不变。独立只读端口提供 exact discovery（proposal-only 为 absence、错误不转 absence）、有界 unconfirmed activation 扫描（包含 installed、排除 confirmed、完整 key cursor）和零 DML 的 exact installation confirmation（不写 confirmed_at）。完整 Release CTest 18/18、958 个用例/9363129 条断言（1 OS 权限跳过），真实 PG 恢复读取 4/215129；schema 未变。runner adoption、fixed pending 退出与文件退役仍未实现。
+
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 
 ### 6.3 记忆、版本与保留

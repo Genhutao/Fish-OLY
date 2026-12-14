@@ -1,5 +1,6 @@
 #include <oly/cell_svc/task_handoff_reconciler.hpp>
 #include <oly/cell_svc/task_result_codec.hpp>
+#include <oly/cell/commit_batch_codec.hpp>
 #include <oly/core/hash.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -99,6 +100,17 @@ void add_pending(TaskKnownResult& value) {
     pending.facts[0].payload = {std::byte{44}};
     value.requires_revalidation = true;
 }
+void add_successor(TaskKnownResult& value) {
+    add_journal(value);
+    add_pending(value);
+    const auto& claim = value.journal_record->claim;
+    const auto successor = install_candidate_ref(
+        TaskResultKey{claim.stream, claim.task, claim.generation, claim.attempt},
+        *value.pending_install_confirmation);
+    REQUIRE(successor);
+    value.successor_binding = TaskInstallSuccessorBinding{
+        {id<CommandId>(901), hash(90)}, *successor};
+}
 TaskHandoffSnapshot snapshot() {
     TaskHandoffSnapshot value;
     value.store_namespace = hash(61);
@@ -160,6 +172,34 @@ public:
     bool throws{}, fails{}, missing_proof{}, bad_identity{};
     TaskResultInstallationObservation observation{TaskResultInstallationObservation::confirmed};
     std::optional<TaskResultInstallationRequest> last;
+};
+class SuccessorReader final : public TaskInstallSuccessorInstallationReader {
+public:
+    Result<TaskResultInstallation> confirm_successor_installation(
+        const TaskInstallSuccessorRequest& request) override {
+        ++calls;
+        last = request;
+        if (throws) throw std::runtime_error("SECRET successor exception");
+        if (fails) return unexpected(err("SECRET successor code", "SECRET successor message"));
+        auto result = outcome;
+        result.reason = err("SECRET successor code", "SECRET successor message");
+        return result;
+    }
+    void confirm(const CommitBatch& pending) {
+        outcome.observation = TaskResultInstallationObservation::confirmed;
+        Receipt receipt;
+        receipt.identity = pending.identity;
+        receipt.digest = pending.digest;
+        receipt.state = pending.terminal_state;
+        receipt.result_code = pending.result_code;
+        receipt.result = pending.result;
+        outcome.receipt = std::move(receipt);
+        outcome.evidence = CommitEvidence{Durability::local_flush, "successor-db", Generation{88}, "0/BEEF"};
+    }
+    unsigned calls{};
+    bool throws{}, fails{};
+    TaskResultInstallation outcome;
+    std::optional<TaskInstallSuccessorRequest> last;
 };
 void same_record(const TaskResultRecord& actual, const TaskResultRecord& expected, OwnerEpoch epoch) {
     CHECK(actual.claim.task == expected.claim.task);
@@ -449,6 +489,91 @@ TEST_CASE("A storage exception does not prevent later entries from being classif
     CHECK(report->next_cursor == 2);
     CHECK(reader.calls == 1);
     CHECK(journal.calls == 1);
+    not_ack(*report);
+    const auto after = encode_task_handoff_snapshot(value);
+    REQUIRE(after);
+    CHECK(*after == *before);
+}
+
+TEST_CASE("Successor handoff entries require the independent exact read-only confirmation port",
+          "[cell_svc][task_handoff_reconciler][successor_recovery]") {
+    auto value = snapshot();
+    auto& result = value.handoff.known_results[0];
+    add_successor(result);
+    const auto before = encode_task_handoff_snapshot(value);
+    REQUIRE(before);
+    const auto canonical = encode_task_known_result(result);
+    REQUIRE(canonical);
+    Journal journal;
+    Reader reader;
+    SuccessorReader successor;
+    successor.confirm(*result.pending_install_confirmation);
+    auto status = TaskHandoffEntryStatus::installed_confirmed;
+    const char* code = "";
+    bool provide_reader = true;
+    bool expect_journal = false;
+    bool expect_reader = false;
+    SECTION("exact successor confirmation") {}
+    SECTION("missing successor port is a stable unsupported error with no storage call") {
+        provide_reader = false;
+        status = TaskHandoffEntryStatus::error;
+        code = "cell_svc.task_handoff_successor_confirmation_unsupported";
+    }
+    SECTION("unresolved successor proof never falls back") {
+        successor.outcome.observation = TaskResultInstallationObservation::unresolved;
+        status = TaskHandoffEntryStatus::unresolved;
+        code = "cell_svc.task_handoff_installation_unresolved";
+    }
+    SECTION("successor adapter error is not retried through the general reader") {
+        successor.fails = true;
+        status = TaskHandoffEntryStatus::error;
+        code = "cell_svc.task_handoff_confirmation_failed";
+    }
+    SECTION("successor adapter exception is isolated to this entry") {
+        successor.throws = true;
+        status = TaskHandoffEntryStatus::error;
+        code = "cell_svc.task_handoff_reconcile_exception";
+    }
+    SECTION("successor receipt result mismatch is not accepted as exact") {
+        successor.outcome.receipt->result = {std::byte{99}};
+        status = TaskHandoffEntryStatus::error;
+        code = "cell_svc.task_handoff_invalid_confirmation";
+    }
+    SECTION("successor receipt state mismatch is not accepted as exact") {
+        successor.outcome.receipt->state = CommandState::denied;
+        status = TaskHandoffEntryStatus::error;
+        code = "cell_svc.task_handoff_invalid_confirmation";
+    }
+    SECTION("successor receipt code mismatch is not accepted as exact") {
+        successor.outcome.receipt->result_code = "not-the-saved-code";
+        status = TaskHandoffEntryStatus::error;
+        code = "cell_svc.task_handoff_invalid_confirmation";
+    }
+    const auto config = options(value);
+    const auto report = reconcile_task_handoff(
+        value, config, journal, reader, provide_reader ? &successor : nullptr);
+    REQUIRE(report);
+    REQUIRE(report->entries.size() == 1);
+    CHECK(report->entries[0].status == status);
+    CHECK(report->entries[0].error.code == code);
+    CHECK(report->entries[0].error.message.empty());
+    CHECK(journal.calls == (expect_journal ? 1u : 0u));
+    CHECK(reader.calls == (expect_reader ? 1u : 0u));
+    CHECK(successor.calls == (provide_reader && !successor.throws ? 1u : (successor.throws ? 1u : 0u)));
+    if (provide_reader && !successor.fails && !successor.throws &&
+        status == TaskHandoffEntryStatus::installed_confirmed) {
+        REQUIRE(successor.last);
+        REQUIRE(result.successor_binding);
+        CHECK(successor.last->predecessor == result.successor_binding->predecessor);
+        CHECK(successor.last->successor == result.successor_binding->successor);
+        CHECK(successor.last->record.claim.epoch == config.current_epoch);
+        CHECK(successor.last->record.payload == *canonical);
+        CHECK(successor.last->record.payload_digest == sha256(*canonical));
+        REQUIRE(report->entries[0].installation);
+        CHECK(report->entries[0].installation->reason.code.empty());
+    } else {
+        CHECK_FALSE(report->entries[0].installation);
+    }
     not_ack(*report);
     const auto after = encode_task_handoff_snapshot(value);
     REQUIRE(after);

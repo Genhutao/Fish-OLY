@@ -56,6 +56,8 @@
 
 - **后继激活与精确安装（组件已验收）**：schema10 独立唯一 activation、事务内安装预绑定及正向确认已实现，root 永久禁止、proposal 不改写，旧路径不借 activation 绕过。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）通过；Catch2 948 个用例，947 通过/1 OS 权限跳过，7953201 条断言通过。独立六场景恢复 7/7、12.966 s 无跳过，source migration 1–10 的 18 张非空表恢复通过。runner adoption、固定 pending 退出与文件退役仍缺，实际证据见 09。
 
+- **后继恢复前置（组件已验收）**：OLYC v2 可选双引用、OLYH 嵌套兼容、独立 discovery/只读 exact confirmation/有界 activation scan 已实现。完整 Release CTest 18/18（110.20 s），Catch2 958 个用例、957 通过/1 OS 权限跳过、9363129 条断言通过；真实 PG 恢复读取 4/215129。runner adoption、fixed pending 退出与文件退役仍未实现，详见 09。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。

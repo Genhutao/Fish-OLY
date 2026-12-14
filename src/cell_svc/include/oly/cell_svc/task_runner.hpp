@@ -116,6 +116,13 @@ struct TaskPumpStats {
     oly::Error last_error;
 };
 
+// Exact candidate linkage for a saved successor proposal; the original journal and
+// successor batch remain owned once by TaskKnownResult's existing evidence fields.
+struct TaskInstallSuccessorBinding {
+    cell::InstallCandidateRef predecessor;
+    cell::InstallCandidateRef successor;
+};
+
 // Owned shutdown transfer. Known results must be installed/reconciled by the recipient;
 // unresolved claims remain durable and must NEVER be blindly redispatched.
 struct TaskKnownResult {
@@ -132,6 +139,9 @@ struct TaskKnownResult {
     // installed directly. Only an explicit TaskResultRevalidator may produce an installable
     // batch; this flag also survives owned handoff transfer.
     bool requires_revalidation{};
+    // Evidence only: exact predecessor reference plus the successor reference derived
+    // from journal_record's full result key and pending_install_confirmation.
+    std::optional<TaskInstallSuccessorBinding> successor_binding;
 };
 class TaskResultRevalidator {
 public:
