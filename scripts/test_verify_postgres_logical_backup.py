@@ -500,6 +500,8 @@ class RealDrillTests(unittest.TestCase):
         self.assertIn([8, '0008_task_candidate_prevention'], report['verified']['migrations'])
         self.assertIn([9, '0009_task_candidate_successor_proposals'], report['verified']['migrations'])
         self.assertIn([10, '0010_task_candidate_successor_installation'], report['verified']['migrations'])
+        recovery_migration = [11, '0011_task_successor_recovery_index']
+        self.assertIn(recovery_migration, report['verified']['migrations'])
         proposals = report['verified']['tables']['oly_cell.task_candidate_successor_proposals']
         self.assertEqual(proposals['rows'], 4)
         self.assertEqual(proposals['key'], ['tenant_id', 'task_id', 'generation', 'attempt'])
@@ -731,7 +733,26 @@ class RealDrillTests(unittest.TestCase):
                 expected_activation['confirmed_at_ms'] = activation['confirmed_at_ms']
             self.assertEqual(activation, expected_activation)  # Every frozen activation column.
 
+        # Check each database against the intended DDL even if both schema hashes match.
+        recovery_schema = """SELECT json_build_object(
+            'migration', (SELECT json_build_array(version, candidate)
+                          FROM oly_cell.schema_migrations WHERE version=11),
+            'index', (SELECT pg_get_indexdef(i.indexrelid)
+                      FROM pg_index i
+                      WHERE i.indexrelid=to_regclass('oly_cell.task_candidate_successor_activations_unconfirmed')
+                        AND i.indrelid='oly_cell.task_candidate_successor_activations'::regclass
+                        AND i.indisvalid AND i.indisready AND i.indislive));"""
+        expected_recovery_schema = {
+            'migration': recovery_migration,
+            'index': ('CREATE INDEX task_candidate_successor_activations_unconfirmed '
+                      'ON oly_cell.task_candidate_successor_activations USING btree '
+                      '(partition_id, tenant_id, stream_id, task_id, generation, attempt) '
+                      'WHERE (confirmed_at_ms IS NULL)'),
+        }
+
         def assert_restored_fixture(env):
+            self.assertEqual(json.loads(tools.sql(env, recovery_schema)),
+                             expected_recovery_schema, env['PGDATABASE'])
             self.assertEqual(json.loads(tools.sql(env, journal_states)), [3, 3])
             self.assertEqual(json.loads(tools.sql(env, candidate_states)), [1, 1, 1, 0, 6, 6, 1])
             self.assertEqual(json.loads(tools.sql(env, candidate_rows)), expected_candidates)
