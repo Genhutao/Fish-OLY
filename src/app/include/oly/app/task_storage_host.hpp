@@ -52,6 +52,8 @@ private:
     const TaskStorageHandoffIdentity identity_;
     std::unique_ptr<TaskStorageWorker> worker_;
     TaskStorageWorker::StopFuture future_;
+    std::shared_ptr<detail::PreventedRootTransfer> transfer_;
+    TaskHandoffSpool::PublishReport transfer_publication_;
     TaskStorageShutdownStatus status_{TaskStorageShutdownStatus::armed};
     TaskHandoffSpool::PublishReport publication_;
     Error last_error_;
@@ -70,6 +72,15 @@ public:
     ~TaskStorageHost() noexcept;
     TaskStorageHost(const TaskStorageHost&) = delete;
     TaskStorageHost& operator=(const TaskStorageHost&) = delete;
+
+    // One outstanding transfer. Supply a fresh, unique ID distinct from shutdown.
+    // Admission does not imply prevention, publication, or business completion.
+    TaskStorageAdmission request_prevented_root(const cell::TaskResultKey& key,
+        const cell::InstallCandidateRef& candidate, CommandId handoff_id);
+    PreventedRootState prevented_root_state() const noexcept;
+    // Blocking host thread. Errors keep the exact ID and bytes for retry, including
+    // across host destruction. Shutdown also publishes any retained transfer first.
+    Result<TaskHandoffSpool::PublishReport> publish_prevented_root();
 
     // Join before borrowing the report; never waits/gets a possibly unready future.
     // Every error retains ownership, even invalid input and other permanent errors.

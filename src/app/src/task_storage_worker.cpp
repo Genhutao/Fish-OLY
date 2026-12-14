@@ -41,6 +41,7 @@ struct TaskStorageWorker::Impl {
     std::thread lane;
     std::mutex join_mutex;
     std::deque<Cancel> controls;
+    std::shared_ptr<detail::PreventedRootTransfer> queued_transfer;
     std::optional<cell::UnixMillis> pending_tick;
     bool quiesce_requested{};
     bool stop_requested{};
@@ -86,8 +87,36 @@ struct TaskStorageWorker::Impl {
         copy_error(view.last_error, exception_error);
     }
 
+    void close_transfer_locked() noexcept {
+        if (queued_transfer) {
+            queued_transfer->state.store(PreventedRootState::closed, std::memory_order_release);
+            queued_transfer.reset();
+        }
+    }
+
+    static void transfer_root(cell_svc::TaskRunner& runner, detail::PreventedRootTransfer& request) {
+        try {
+            auto result = runner.take_prevented_root(request.key, request.candidate);
+            if (!result) {
+                request.state.store(PreventedRootState::failed, std::memory_order_release);
+                return;
+            }
+            // Both single-entry vectors were reserved before enqueue. No throwing
+            // operation may intervene between extracting ownership and publication.
+            static_assert(std::is_nothrow_move_constructible_v<cell_svc::TaskKnownResult>);
+            static_assert(std::is_nothrow_copy_constructible_v<cell::TaskClaimRef>);
+            request.handoff.unresolved_claims.push_back(result->journal_record->claim);
+            request.handoff.known_results.push_back(std::move(*result));
+            request.state.store(PreventedRootState::retained, std::memory_order_release);
+        } catch (...) {
+            request.state.store(PreventedRootState::failed, std::memory_order_release);
+            throw;
+        }
+    }
+
     void publish_report() {
         std::lock_guard lock(mutex);
+        close_transfer_locked();
         report.abandoned_controls = controls.size();
         controls.clear();
         pending_tick.reset();
@@ -213,6 +242,7 @@ struct TaskStorageWorker::Impl {
                         auto next = Clock::now();
                         for (;;) {
                             std::optional<Cancel> command;
+                            std::shared_ptr<detail::PreventedRootTransfer> transfer;
                             std::optional<cell::UnixMillis> tick_time;
                             bool barrier;
                             bool stopping;
@@ -220,19 +250,32 @@ struct TaskStorageWorker::Impl {
                             {
                                 std::unique_lock lock(mutex);
                                 changed.wait_until(lock, std::min(next, stop_deadline), [&] {
-                                    return !controls.empty() || pending_tick ||
+                                    return queued_transfer || !controls.empty() || pending_tick ||
                                         (quiesce_requested && !runner->quiesced()) ||
                                         (stop_requested && !stop_seen);
                                 });
                                 barrier = quiesce_requested;
                                 stopping = stop_requested;
                                 expired = stopping && Clock::now() >= stop_deadline;
+                                if (queued_transfer && !barrier && !stopping) {
+                                    transfer = std::move(queued_transfer);
+                                    transfer->state.store(PreventedRootState::executing, std::memory_order_release);
+                                }
                                 if (!controls.empty() && !expired) {
                                     command = std::move(controls.front());
                                     controls.pop_front();
                                 }
                                 tick_time = pending_tick;
                                 pending_tick.reset();
+                            }
+                            if (transfer) {
+                                transfer_root(*runner, *transfer);
+                                // A blocking proof may span a stop or quiesce request.
+                                // Respect it before another pump can claim any work.
+                                std::lock_guard lock(mutex);
+                                barrier = quiesce_requested;
+                                stopping = stop_requested;
+                                expired = stopping && Clock::now() >= stop_deadline;
                             }
                             if (barrier) runner->quiesce();
                             if (expired || (stopping && runner->locally_drained())) {
@@ -398,10 +441,26 @@ TaskStorageAdmission TaskStorageWorker::cancel(cell::StreamKey stream, cell::Tas
     return TaskStorageAdmission::accepted;
 }
 
+TaskStorageAdmission TaskStorageWorker::enqueue_prevented_root(
+    const std::shared_ptr<detail::PreventedRootTransfer>& transfer,
+    cell::PartitionId partition, cell::OwnerEpoch epoch) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->view.state != TaskStorageState::running || impl_->quiesce_requested ||
+        impl_->stop_requested || !impl_->options.runner.successor_recovery ||
+        impl_->options.runner.partition != partition || impl_->options.runner.owner_epoch != epoch)
+        return TaskStorageAdmission::closed;
+    if (impl_->queued_transfer) return TaskStorageAdmission::full;
+    impl_->queued_transfer = transfer;
+    transfer->state.store(PreventedRootState::queued, std::memory_order_release);
+    impl_->changed.notify_all();
+    return TaskStorageAdmission::accepted;
+}
+
 bool TaskStorageWorker::quiesce() {
     std::lock_guard lock(impl_->mutex);
     if (impl_->view.state == TaskStorageState::created || impl_->view.lane_exited) return false;
     impl_->quiesce_requested = true;
+    impl_->close_transfer_locked();
     impl_->changed.notify_all();
     return true;
 }
@@ -410,6 +469,7 @@ TaskStorageWorker::StopFuture TaskStorageWorker::stop(Clock::time_point deadline
     std::lock_guard lock(impl_->mutex);
     impl_->stop_requested = true;
     impl_->quiesce_requested = true;
+    impl_->close_transfer_locked();
     impl_->stop_deadline = std::min(impl_->stop_deadline, deadline);
     if (impl_->view.state == TaskStorageState::created) {
         impl_->view.state = TaskStorageState::stopped;

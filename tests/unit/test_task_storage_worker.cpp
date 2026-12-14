@@ -1,4 +1,7 @@
+#include <oly/app/task_storage_host.hpp>
 #include <oly/app/task_storage_worker.hpp>
+#include <oly/cell/commit_batch_codec.hpp>
+#include <oly/cell_svc/task_result_codec.hpp>
 #include <oly/core/hash.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -6,9 +9,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -18,6 +24,7 @@ using namespace oly::app;
 using namespace std::chrono_literals;
 
 namespace {
+enum class RootScenario { queued, executing, resolution_error, resolution_exception };
 struct Harness {
     std::mutex mutex;
     std::condition_variable changed;
@@ -40,6 +47,13 @@ struct Harness {
     bool successor_probe_scoped{};
     bool successor_probe_ordered{};
     unsigned successor_scans{};
+    RootScenario scenario{};
+    TaskInstallCandidate root;
+    bool root_loaded{};
+    bool root_retried{};
+    bool resolution_matched{};
+    unsigned resolutions{};
+    bool gate_timed_out{};
     bool replay_retained{};
     std::optional<TaskResultRecord> retained_record;
     unsigned fresh_installs{};
@@ -166,10 +180,7 @@ public:
         out.intent.supplier_supports_idempotency = true;
         return out;
     }
-    void start(const TaskClaim& claim, const TaskDispatchIntent&) override {
-        std::lock_guard lock(h->mutex);
-        h->check_lane();
-        ++h->starts;
+    cell_svc::TaskCompletion completion_for(const TaskClaim& claim) const {
         cell_svc::TaskCompletion out;
         out.kind = h->unknown_completion ? cell_svc::TaskCompletion::Kind::unknown
                                         : cell_svc::TaskCompletion::Kind::delivered;
@@ -192,6 +203,13 @@ public:
             b.guard.required_permissions = 1;
             b.terminal_state = CommandState::committed;
         }
+        return out;
+    }
+    void start(const TaskClaim& claim, const TaskDispatchIntent&) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->starts;
+        auto out = completion_for(claim);
         if (h->stale_backlog) {
             auto stale = out;
             stale.generation = Generation{1};
@@ -360,6 +378,53 @@ struct WithPorts final : Base, Ports... {
 };
 using RecoveryStore = WithPorts<ReaderStore, LookupPort, SuccessorPort>;
 
+class RootStore final : public ReaderStore, public LookupPort, public SuccessorPort,
+                        public TaskInstallCandidateResolutionReader {
+public:
+    using ReaderStore::ReaderStore;
+    Result<TaskInstallCandidatePage> scan_candidates(PartitionId, OwnerEpoch, std::uint32_t,
+        const std::optional<TaskResultKey>& after) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        TaskInstallCandidatePage page;
+        if (!after && !h->root_loaded) page.candidates.push_back(h->root);
+        return page;
+    }
+    Result<TaskResultInstallation> confirm_candidate(const TaskInstallCandidateRequest& request) override {
+        std::unique_lock lock(h->mutex);
+        h->check_lane();
+        if (request.candidate != h->root.candidate) return unexpected(err("test.wrong_root"));
+        // Only a real pump, never the readiness probe, owns the historical root here.
+        h->root_loaded = true;
+        h->root_retried = h->resolutions != 0;
+        h->changed.notify_all();
+        if (h->scenario == RootScenario::queued) wait_for_release(lock);
+        return TaskResultInstallation{}; // unresolved under the historical guard
+    }
+    Result<TaskInstallCandidateResolution> resolve_candidate(
+        const TaskResultInstallationRequest& request, const InstallCandidateRef& ref) override {
+        std::unique_lock lock(h->mutex);
+        h->check_lane();
+        ++h->resolutions;
+        h->changed.notify_all();
+        h->resolution_matched = ref == h->root.candidate &&
+            request.record.payload == h->root.record.payload &&
+            request.record.claim.epoch == h->root.record.claim.epoch;
+        if (!h->resolution_matched) return unexpected(err("test.wrong_evidence"));
+        if (h->scenario == RootScenario::resolution_exception)
+            throw std::runtime_error("test resolution exception");
+        if (h->scenario == RootScenario::resolution_error)
+            return unexpected(err("test.resolution_failed"));
+        if (h->scenario == RootScenario::executing) wait_for_release(lock);
+        return TaskInstallCandidateResolution{TaskInstallCandidateResolutionKind::root_prevented,
+                                              ref, std::nullopt};
+    }
+private:
+    void wait_for_release(std::unique_lock<std::mutex>& lock) {
+        if (!h->changed.wait_for(lock, 5s, [&] { return h->release; })) h->gate_timed_out = true;
+    }
+};
+
 template<class Store = CandidateStore>
 TaskStoreFactory factory(const std::shared_ptr<Harness>& h) {
     return [h]() -> Result<std::unique_ptr<TaskStore>> {
@@ -382,7 +447,181 @@ TaskStorageWorkerOptions options(const Harness& h) {
     out.clock = [] { return UnixMillis{1}; };
     return out;
 }
+
+struct WorkerSpoolDirectory {
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+        (std::string{"oly-worker-root-"} + UlidFactory{}.next().str());
+    WorkerSpoolDirectory() { REQUIRE(std::filesystem::create_directory(path)); }
+    ~WorkerSpoolDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+TaskResultKey seed_root(Harness& h, const FakeExecutor& executor, OwnerEpoch current) {
+    h.emit_claim = false;
+    h.journal_mode = h.candidate_mode = true;
+    Ulid::Bytes bytes{};
+    bytes.back() = std::byte{1};
+    auto& task = h.claim.task;
+    task.id = TaskId::from_bytes(bytes);
+    task.origin = CommandId::from_bytes(bytes);
+    task.stream = {TenantId::from_bytes(bytes), StreamId::from_bytes(bytes)};
+    const TaskResultKey key{task.stream, task.id, task.generation, task.attempt};
+    cell_svc::TaskKnownResult original;
+    original.claim = h.claim;
+    original.intent.claim = {task.id, task.stream, OwnerEpoch{1}, task.generation, task.attempt};
+    original.intent.supplier = "fake-only";
+    original.intent.effect_key = "stable-key";
+    original.completion = executor.completion_for(h.claim);
+    auto payload = cell_svc::encode_task_known_result(original);
+    REQUIRE(payload);
+    auto& root = h.root;
+    root.record = {original.intent.claim, cell_svc::task_result_codec_version, std::move(*payload), {}};
+    root.record.claim.epoch = current;
+    root.record.payload_digest = sha256(root.record.payload);
+    root.batch = original.completion.result;
+    root.batch.result_code = "saved-root";
+    root.created_epoch = root.batch.guard.epoch;
+    auto ref = install_candidate_ref(key, root.batch);
+    REQUIRE(ref);
+    root.candidate = *ref;
+    return key;
+}
+
+void check_root_evidence(const cell_svc::TaskRunnerHandoff& handoff, const TaskResultKey& key,
+                         const TaskInstallCandidate& root) {
+    REQUIRE(handoff.known_results.size() == 1);
+    const auto& known = handoff.known_results.front();
+    REQUIRE(known.journal_confirmed);
+    REQUIRE(known.requires_revalidation);
+    REQUIRE_FALSE(known.successor_binding);
+    REQUIRE(known.journal_record);
+    CHECK(known.journal_record->payload == root.record.payload);
+    CHECK(known.journal_record->payload_digest == root.record.payload_digest);
+    CHECK(known.journal_record->claim.epoch == root.record.claim.epoch);
+    CHECK(known.intent.claim.epoch == OwnerEpoch{1});
+    auto original = cell_svc::encode_task_known_result(known);
+    REQUIRE(original);
+    CHECK(*original == root.record.payload);
+    REQUIRE(known.pending_install_confirmation);
+    auto ref = install_candidate_ref(key, *known.pending_install_confirmation);
+    REQUIRE(ref);
+    CHECK(*ref == root.candidate);
+    REQUIRE(handoff.unresolved_claims.size() == 1);
+    const auto& claim = handoff.unresolved_claims.front();
+    CHECK(claim.stream == key.stream);
+    CHECK(claim.task == key.task);
+    CHECK(claim.generation == key.generation);
+    CHECK(claim.attempt == key.attempt);
+    CHECK(claim.epoch == root.record.claim.epoch);
+}
 } // namespace
+
+TEST_CASE("TaskStorageWorker preserves prevented root evidence through host shutdown",
+          "[app][task_storage_worker][prevented_host]") {
+    auto h = std::make_shared<Harness>();
+    SECTION("stop cancels a queued request before resolution") { h->scenario = RootScenario::queued; }
+    SECTION("stop waits for executing resolution and the host publishes separately") {
+        h->scenario = RootScenario::executing;
+    }
+    SECTION("a resolution error leaves the root for ordinary shutdown") {
+        h->scenario = RootScenario::resolution_error;
+    }
+    SECTION("a throwing resolution leaves the root for ordinary shutdown") {
+        h->scenario = RootScenario::resolution_exception;
+    }
+    auto executor = std::make_unique<FakeExecutor>(h);
+    const OwnerEpoch current{7};
+    const auto key = seed_root(*h, *executor, current);
+    auto opts = options(*h);
+    opts.runner.owner_epoch = current;
+    opts.require_successor_recovery = true;
+    WorkerSpoolDirectory directory;
+    TaskHandoffSpool::Options spool_options;
+    spool_options.directory = directory.path;
+    spool_options.partition = opts.runner.partition;
+    spool_options.store_namespace.bytes.back() = std::byte{7};
+    Ulid::Bytes bytes{};
+    bytes.back() = std::byte{2};
+    const TaskStorageHandoffIdentity id{spool_options.store_namespace, CommandId::from_bytes(bytes),
+                                        opts.runner.partition, current};
+    bytes.back() = std::byte{3};
+    const auto root_id = CommandId::from_bytes(bytes);
+    auto spool = TaskHandoffSpool::open(std::move(spool_options));
+    REQUIRE(spool);
+    TaskStorageShutdownSlot slot(id, std::make_unique<TaskStorageWorker>(
+        opts, factory<RootStore>(h), std::move(executor)));
+    TaskStorageHost host(slot, **spool);
+    Unblock cleanup{h}; // Unwind before host joins, then detach the host before slot destruction.
+    auto& worker = *slot.worker();
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->root_loaded; }));
+    REQUIRE(host.request_prevented_root(key, h->root.candidate, root_id) == TaskStorageAdmission::accepted);
+
+    const bool queued = h->scenario == RootScenario::queued;
+    const bool executing = h->scenario == RootScenario::executing;
+    if (queued || executing) {
+        if (executing) REQUIRE(h->wait([&] { return h->resolutions == 1; }));
+        REQUIRE(host.prevented_root_state() == (queued ? PreventedRootState::queued
+                                                       : PreventedRootState::executing));
+        auto stopped = worker.stop(TaskStorageWorker::Clock::now());
+        CHECK(host.prevented_root_state() == (queued ? PreventedRootState::closed
+                                                    : PreventedRootState::executing));
+        CHECK(stopped.wait_for(0s) == std::future_status::timeout);
+        CHECK_FALSE(slot.release_after_confirmed());
+        h->unblock();
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        CHECK(host.prevented_root_state() == (queued ? PreventedRootState::closed
+                                                    : PreventedRootState::retained));
+    } else {
+        // The next candidate retry proves that the lane finished the failed request.
+        REQUIRE(h->wait([&] { return h->root_retried; }));
+        CHECK(host.prevented_root_state() == PreventedRootState::failed);
+        CHECK(worker.snapshot().state == TaskStorageState::running);
+    }
+    auto before = (*spool)->scan();
+    REQUIRE(before);
+    CHECK(before->empty());
+    REQUIRE(host.stop_join_publish(TaskStorageWorker::Clock::now()));
+    REQUIRE(slot.status() == TaskStorageShutdownStatus::confirmed);
+    const auto* report = slot.stop_report_after_join();
+    REQUIRE(report);
+    CHECK(report->final.state == TaskStorageState::stopped);
+    CHECK(report->final.lane_exited);
+    CHECK(report->locally_drained == executing);
+    CHECK_FALSE(h->gate_timed_out);
+    CHECK_FALSE(h->lane_violation);
+    CHECK(h->resolutions == (queued ? 0u : 1u));
+    CHECK(h->resolution_matched == !queued);
+    CHECK(h->starts == 0);
+    CHECK(h->candidate_writes == 0);
+    CHECK(h->installs == 0);
+    auto ids = (*spool)->scan();
+    REQUIRE(ids);
+    auto ordinary = (*spool)->read(id.handoff_id);
+    REQUIRE(ordinary);
+    if (executing) {
+        CHECK(host.prevented_root_state() == PreventedRootState::confirmed);
+        CHECK(ids->size() == 2);
+        CHECK(report->handoff.known_results.empty());
+        CHECK(report->handoff.unresolved_claims.empty());
+        CHECK(ordinary->handoff.known_results.empty());
+        CHECK(ordinary->handoff.unresolved_claims.empty());
+        auto separate = (*spool)->read(root_id);
+        REQUIRE(separate);
+        CHECK(separate->source_epoch == current);
+        check_root_evidence(separate->handoff, key, h->root);
+    } else {
+        CHECK(host.prevented_root_state() == (queued ? PreventedRootState::closed
+                                                    : PreventedRootState::failed));
+        REQUIRE(ids->size() == 1);
+        CHECK(ids->front() == id.handoff_id);
+        check_root_evidence(report->handoff, key, h->root);
+        check_root_evidence(ordinary->handoff, key, h->root);
+    }
+    REQUIRE(slot.release_after_confirmed());
+}
 
 TEST_CASE("TaskStorageWorker isolates blocking storage, bounds controls and coalesces ticks",
           "[app][task_storage_worker]") {

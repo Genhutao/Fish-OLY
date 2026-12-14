@@ -12,6 +12,7 @@
 // interfaces.
 #include "support/cell_pg_fixture.hpp"
 
+#include <oly/app/task_storage_host.hpp>
 #include <oly/app/task_storage_worker.hpp>
 #include <oly/app/text_task_executor.hpp>
 #include <oly/cell/commit_batch_codec.hpp>
@@ -37,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iterator>
@@ -1613,7 +1615,64 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
 
 namespace {
 
-enum class SuccessorScenario { outstanding, installed, changed_before_install, prevented_transfer };
+enum class SuccessorScenario {
+    outstanding, installed, changed_before_install, prevented_transfer, prevented_host
+};
+
+struct HostSpoolDirectory {
+    std::filesystem::path path;
+    explicit HostSpoolDirectory(CommandId id)
+        : path(std::filesystem::temp_directory_path() / ("oly-prevented-pg-" + id.str())) {
+        REQUIRE(std::filesystem::create_directory(path));
+    }
+    ~HostSpoolDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+struct PreventedHost {
+    using Spool = oly::app::TaskHandoffSpool;
+    using Worker = oly::app::TaskStorageWorker;
+
+    static std::unique_ptr<Spool> open_spool(const HostSpoolDirectory& directory,
+                                             const oly::app::TaskStorageHandoffIdentity& id) {
+        Spool::Options options;
+        options.directory = directory.path;
+        options.store_namespace = id.store_namespace;
+        options.partition = id.partition;
+        auto opened = Spool::open(std::move(options));
+        REQUIRE(opened);
+        return std::move(*opened);
+    }
+
+    // Open the spool before arming the fail-stop slot. The host detaches before
+    // slot destruction, and the directory survives both publications and joins.
+    HostSpoolDirectory directory;
+    std::unique_ptr<Spool> spool;
+    oly::app::TaskStorageShutdownSlot slot;
+    // The host's noexcept destructor also joins and publishes on assertion failure.
+    std::optional<oly::app::TaskStorageHost> host;
+
+    PreventedHost(oly::app::TaskStorageHandoffIdentity id, std::unique_ptr<Worker> worker)
+        : directory(id.handoff_id), spool(open_spool(directory, id)),
+          slot(id, std::move(worker)), host(std::in_place, slot, *spool) {}
+
+    template<class Predicate>
+    void wait_running(Predicate ready) const {
+        const auto deadline = Worker::Clock::now() + 5s;
+        for (;;) {
+            const auto view = slot.worker()->snapshot();
+            INFO("worker error=" << view.last_error.code << " pumps=" << view.pumps);
+            REQUIRE(view.state == oly::app::TaskStorageState::running);
+            REQUIRE(view.in_flight <= 1);
+            REQUIRE(view.unknown == 0);
+            if (ready(view)) return;
+            REQUIRE(Worker::Clock::now() < deadline);
+            std::this_thread::sleep_for(5ms);
+        }
+    }
+};
 
 void check_text_successor_recovery(SuccessorScenario scenario) {
     auto fixture = Fixture::open();
@@ -1700,14 +1759,34 @@ void check_text_successor_recovery(SuccessorScenario scenario) {
     std::atomic<unsigned> executor_starts{0};
     auto executor = std::make_unique<ExecutorSpy>(source, executor_starts);
     std::optional<TaskRunner> transfer_runner;
+    std::optional<PreventedHost> hosted;
     const TaskResultKey key{world.stream, task, claim.generation, claim.task.attempt};
     TaskInstallCandidateRequest predecessor{record, *root.candidate};
-    if (scenario == SuccessorScenario::prevented_transfer) {
+    const auto fresh_now = UnixMillis{original.now.value + 1000};
+    const bool transfer = scenario == SuccessorScenario::prevented_transfer ||
+                          scenario == SuccessorScenario::prevented_host;
+    if (transfer) {
         // Only the outer journal claim follows the new owner. The saved root still
         // carries the old guard, so the first pump must keep it pending.
         change_owner();
         predecessor.record.claim.epoch = world.epoch;
         REQUIRE(original.guard.epoch != world.epoch);
+    }
+    if (scenario == SuccessorScenario::prevented_host) {
+        const oly::app::TaskStorageHandoffIdentity stop_id{sha256(world.stream.tenant.bytes()),
+            fixture->next_id<CommandId>(), world.partition, world.epoch};
+        hosted.emplace(stop_id, std::make_unique<oly::app::TaskStorageWorker>(
+            recovery_options(), oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+            std::move(executor), nullptr, text_revalidator_factory(fresh_now.value + 1000)));
+        auto& worker = *hosted->slot.worker();
+        REQUIRE(worker.start());
+        REQUIRE(wait_until_running(worker, 2s));
+        hosted->wait_running([](const auto& view) {
+            REQUIRE(view.completed == 0);
+            return view.in_flight == 1 && view.pending_results == 1 &&
+                   view.last_error.code == "cell.result_outstanding";
+        });
+    } else if (scenario == SuccessorScenario::prevented_transfer) {
         auto opened = TaskRunner::open(recovery_options().runner, *manual, *executor, manual.get());
         REQUIRE(opened);
         transfer_runner.emplace(std::move(*opened));
@@ -1722,7 +1801,6 @@ void check_text_successor_recovery(SuccessorScenario scenario) {
     REQUIRE(manual->prevent_candidate(predecessor).observation == TaskBoundaryObservation::confirmed);
 
     // A fresh model batch has the same result and event but a distinct receipt lifetime.
-    const auto fresh_now = UnixMillis{original.now.value + 1000};
     TextTaskRevalidator revalidator(*manual, world.partition, world.epoch, std::nullopt,
                                    [fresh_now] { return fresh_now; });
     auto fresh = revalidator.revalidate(known);
@@ -1737,8 +1815,19 @@ void check_text_successor_recovery(SuccessorScenario scenario) {
     REQUIRE(*proposal.candidate != *root.candidate);
     TaskInstallSuccessorRequest successor{predecessor.record, predecessor.candidate, *proposal.candidate};
     REQUIRE(manual->activate_successor(successor).observation == TaskBoundaryObservation::confirmed);
+    if (hosted) {
+        // Allow a pump already in progress to finish, then observe a full sweep
+        // with the activation visible. The sole slot must still own the root.
+        const auto pumps = hosted->slot.worker()->snapshot().pumps;
+        hosted->wait_running([&](const auto& view) {
+            REQUIRE(view.in_flight == 1);
+            REQUIRE(view.pending_results == 1);
+            REQUIRE(view.completed == 0);
+            return view.pumps >= pumps + 2 && view.last_error.code == "cell.candidate_never_install";
+        });
+    }
     // A historical root fails the owner fence before the prevention check.
-    if (!transfer_runner) {
+    if (!transfer) {
         auto denied = manual->install_candidate(predecessor);
         REQUIRE(std::holds_alternative<NotCommitted>(denied));
         REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.candidate_never_install");
@@ -1933,7 +2022,96 @@ void check_text_successor_recovery(SuccessorScenario scenario) {
         CHECK(upstream.requests() == 2);
         return;
     }
-    if (transfer_runner) {
+    const auto expected_root = [&] {
+        auto expected = known;
+        expected.journal_record = predecessor.record;
+        expected.journal_confirmed = true;
+        expected.requires_revalidation = true;
+        expected.pending_install_confirmation = original;
+        return expected;
+    };
+    if (hosted) {
+        using State = oly::app::PreventedRootState;
+        auto& slot = hosted->slot;
+        auto& host = *hosted->host;
+        auto& spool = hosted->spool;
+        const auto stop_id = slot.identity();
+        const auto transfer_id = fixture->next_id<CommandId>();
+        REQUIRE(transfer_id != stop_id.handoff_id);
+        REQUIRE(before.activation_epoch == world.epoch);
+        REQUIRE(host.prevented_root_state() == State::empty);
+        REQUIRE(host.request_prevented_root(key, successor.predecessor, transfer_id) ==
+                oly::app::TaskStorageAdmission::accepted);
+
+        // No tick, stop or publication drives recovery. The lane must reuse the
+        // freed slot while the host still owns the unpublished predecessor.
+        hosted->wait_running([&](const auto& view) {
+            const auto state = host.prevented_root_state();
+            REQUIRE(state != State::failed);
+            REQUIRE(state != State::closed);
+            return state == State::retained && view.completed == 1 &&
+                   view.in_flight == 0 && view.pending_results == 0;
+        });
+        REQUIRE(wait_until_closure(*fixture, world.stream, task, 5s));
+        REQUIRE(executor_starts.load() == 0);
+        REQUIRE(upstream.requests() == 1);
+        const auto unpublished = spool->scan();
+        REQUIRE(unpublished);
+        REQUIRE(unpublished->empty());
+        const auto published = host.publish_prevented_root();
+        REQUIRE(published);
+        CHECK_FALSE(published->replayed);
+        REQUIRE(host.prevented_root_state() == State::confirmed);
+        REQUIRE(slot.status() == oly::app::TaskStorageShutdownStatus::armed);
+        const auto first = spool->scan();
+        REQUIRE(first);
+        REQUIRE(first->size() == 1);
+        REQUIRE(first->front() == transfer_id);
+        const auto initial = spool->read(transfer_id);
+        REQUIRE(initial);
+        TaskHandoffSnapshot expected{stop_id.store_namespace, transfer_id, world.partition, world.epoch, {}};
+        expected.handoff.known_results.push_back(expected_root());
+        expected.handoff.unresolved_claims.push_back(predecessor.record.claim);
+        const auto expected_bytes = encode_task_handoff_snapshot(expected);
+        const auto initial_bytes = encode_task_handoff_snapshot(*initial);
+        REQUIRE(expected_bytes);
+        REQUIRE(initial_bytes);
+        REQUIRE(*initial_bytes == *expected_bytes);
+
+        const auto stopped = host.stop_join_publish(oly::app::TaskStorageWorker::Clock::now() + 2s);
+        REQUIRE(stopped);
+        CHECK_FALSE(stopped->replayed);
+        REQUIRE(slot.status() == oly::app::TaskStorageShutdownStatus::confirmed);
+        const auto* report = slot.stop_report_after_join();
+        REQUIRE(report);
+        require_clean_stop(*report);
+        CHECK(report->final.completed == 1);
+        CHECK(report->final.unknown == 0);
+        CHECK(report->final.revalidated == 0);
+        // Encode the borrowed report before releasing its owning worker.
+        const auto stop_bytes = encode_task_handoff_snapshot(TaskHandoffSnapshotView{
+            stop_id.store_namespace, stop_id.handoff_id, world.partition, world.epoch, report->handoff});
+        REQUIRE(stop_bytes);
+        hosted->host.reset();
+        REQUIRE(slot.release_after_confirmed());
+
+        // Reopen under a fresh spool lock. Shutdown must not rewrite the first frame.
+        spool.reset();
+        spool = PreventedHost::open_spool(hosted->directory, stop_id);
+        const auto ids = spool->scan();
+        REQUIRE(ids);
+        REQUIRE(ids->size() == 2);
+        const auto transferred = spool->read(transfer_id);
+        REQUIRE(transferred);
+        const auto transferred_bytes = encode_task_handoff_snapshot(*transferred);
+        REQUIRE(transferred_bytes);
+        CHECK(*transferred_bytes == *initial_bytes);
+        const auto drained = spool->read(stop_id.handoff_id);
+        REQUIRE(drained);
+        const auto drained_bytes = encode_task_handoff_snapshot(*drained);
+        REQUIRE(drained_bytes);
+        CHECK(*drained_bytes == *stop_bytes);
+    } else if (transfer_runner) {
         auto& runner = *transfer_runner;
         REQUIRE(before.activation_epoch == world.epoch);
         // Sweep both the activation and the journal past their keyset cursors.
@@ -1955,12 +2133,7 @@ void check_text_successor_recovery(SuccessorScenario scenario) {
         REQUIRE(runner.pending_results() == 0);
         REQUIRE(runner.locally_drained());
         REQUIRE_FALSE(taken->successor_binding);
-        auto expected = known;
-        expected.journal_record = predecessor.record;
-        expected.journal_confirmed = true;
-        expected.requires_revalidation = true;
-        expected.pending_install_confirmation = original;
-        const auto expected_bytes = encode_task_result_recovery_record(expected);
+        const auto expected_bytes = encode_task_result_recovery_record(expected_root());
         const auto actual_bytes = encode_task_result_recovery_record(*taken);
         REQUIRE(expected_bytes);
         REQUIRE(actual_bytes);
@@ -2083,4 +2256,9 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
 TEST_CASE("Real PostgreSQL runner recovers a successor only after explicit prevented root transfer",
           "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution][prevented_transfer]") {
     check_text_successor_recovery(SuccessorScenario::prevented_transfer);
+}
+
+TEST_CASE("Real PostgreSQL host transfers a prevented root and recovers its successor without redispatch",
+          "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution][prevented_host]") {
+    check_text_successor_recovery(SuccessorScenario::prevented_host);
 }

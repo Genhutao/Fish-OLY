@@ -4,6 +4,7 @@
 #include <oly/cell_svc/task_runner.hpp>
 #include <oly/cell_pg/postgres_store.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,21 @@ struct TaskStorageWorkerOptions {
 
 enum class TaskStorageState { created, starting, running, quiescing, stopped, failed };
 enum class TaskStorageAdmission { accepted, coalesced, full, closed };
+
+enum class PreventedRootState { empty, queued, executing, retained, failed, closed, confirmed };
+
+namespace detail {
+// The host shutdown slot owns this object before admission. Only the lane writes
+// the handoff, then publishes retained with release ordering. No completion future
+// owns the result, and no worker lock is needed for the host's filesystem work.
+struct PreventedRootTransfer {
+    cell::TaskResultKey key;
+    cell::InstallCandidateRef candidate;
+    CommandId handoff_id;
+    cell_svc::TaskRunnerHandoff handoff;
+    std::atomic<PreventedRootState> state{PreventedRootState::empty};
+};
+} // namespace detail
 
 struct TaskStorageSnapshot {
     TaskStorageState state{TaskStorageState::created};
@@ -107,6 +123,10 @@ public:
     TaskStorageSnapshot snapshot() const;
 
 private:
+    friend class TaskStorageHost;
+    TaskStorageAdmission enqueue_prevented_root(
+        const std::shared_ptr<detail::PreventedRootTransfer>& transfer,
+        cell::PartitionId partition, cell::OwnerEpoch epoch);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
