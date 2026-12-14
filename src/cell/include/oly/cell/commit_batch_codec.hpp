@@ -31,6 +31,13 @@ Result<CommitBatch> decode_commit_batch(std::span<const std::byte> payload);
 // Stable reference material for a durable candidate. The command ID is derived
 // from the full TaskResultKey and canonical OLYB bytes; the digest covers OLYB
 // bytes only. This is identity/deduplication material, not authorization.
+// Use the same encoding pass for page byte accounting and reference verification.
+struct MeasuredInstallCandidateRef {
+    InstallCandidateRef ref;
+    std::size_t encoded_bytes{};
+};
+Result<MeasuredInstallCandidateRef> measure_install_candidate_ref(const TaskResultKey& key,
+                                                                 const CommitBatch& batch);
 Result<InstallCandidateRef> install_candidate_ref(const TaskResultKey& key,
                                                    const CommitBatch& batch);
 

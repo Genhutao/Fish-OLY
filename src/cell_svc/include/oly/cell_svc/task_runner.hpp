@@ -94,6 +94,8 @@ struct TaskRunnerOptions {
     bool journal_required{}; // optional for direct legacy/test runners
     std::uint32_t max_retained_results_per_pump{4}; // one bounded journal page
     bool candidate_required{}; // opt-in immutable candidate gate; requires journal + schema 7
+    // Requires both gates and schema 10. Only explicitly activated successors qualify.
+    bool successor_recovery{};
 };
 
 struct TaskPumpStats {
@@ -121,6 +123,12 @@ struct TaskPumpStats {
 struct TaskInstallSuccessorBinding {
     cell::InstallCandidateRef predecessor;
     cell::InstallCandidateRef successor;
+
+    bool valid() const noexcept {
+        return !predecessor.id.is_nil() && !predecessor.batch_digest.is_nil() &&
+               !successor.id.is_nil() && !successor.batch_digest.is_nil() &&
+               predecessor.id != successor.id && predecessor.batch_digest != successor.batch_digest;
+    }
 };
 
 // Owned shutdown transfer. Known results must be installed/reconciled by the recipient;
@@ -229,6 +237,10 @@ private:
         // Reconstructed from the durable candidate scan; omitted from OLYC v1.
         bool candidate_installed{};
         bool candidate_retained{}; // exact saved candidate already observed/retained
+        // Only a NEW, unowned prevented journal may enter discovery. A failed read
+        // keeps that ownership distinct from a pre-existing root or live dispatch.
+        bool discovering_successor{};
+        std::optional<TaskInstallSuccessorBinding> successor_binding;
     };
     struct PendingRecovery {
         cell::TaskClaimRef claim;
@@ -248,6 +260,12 @@ private:
                                     std::uint32_t& budget);
     bool install_pending(std::size_t index, TaskPumpStats& stats,
                          bool fresh_confirmation = false, bool fresh_proposal = false);
+    enum class DiscoveryResult { pending, absent, confirmed };
+    DiscoveryResult discover_successor(std::size_t index, TaskPumpStats& stats);
+    void bind_successor(ActiveDispatch&, cell::TaskInstallSuccessorDiscovery&&) noexcept;
+    bool install_successor(std::size_t index, TaskPumpStats& stats);
+    void finish_candidate(std::size_t index, TaskPumpStats& stats);
+    void scan_successors(TaskPumpStats& stats);
     void scan_install_candidates(TaskPumpStats& stats);
     void scan_retained_results(TaskPumpStats& stats);
     void retry_pending_installs(TaskPumpStats& stats);
@@ -269,6 +287,10 @@ private:
     cell::TaskResultJournal* journal_{};
     cell::TaskInstallCandidateStore* candidate_store_{};
     cell::TaskInstallCandidateLookup* candidate_lookup_{};
+    cell::TaskInstallSuccessorRecoveryReader* successor_reader_{};
+    cell::TaskInstallSuccessorStore* successor_store_{};
+    std::optional<cell::TaskResultKey> successor_cursor_;
+    std::vector<cell::TaskClaimRef> handled_successors_; // full keys for this pump only
     TaskResultRevalidator* revalidator_{};
     std::optional<cell::TaskResultKey> result_cursor_;
     std::optional<cell::TaskResultKey> candidate_cursor_;

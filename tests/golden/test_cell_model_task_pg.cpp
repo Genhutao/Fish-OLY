@@ -137,20 +137,20 @@ private:
     std::thread thread_;
 };
 
-void apply_worker_migrations(PGconn* conn, bool install_candidates = false,
-                             bool candidate_prevention = false) {
+enum class WorkerSchema { journal, candidates, prevention, successor };
+
+void apply_worker_migrations(PGconn* conn, WorkerSchema schema = WorkerSchema::journal) {
     const char* root = std::getenv("OLY_SOURCE_ROOT");
-    for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
-                             "0004_task_recovery_scan", "0006_task_result_journal",
-                             "0007_task_install_candidates", "0008_task_candidate_prevention"}) {
-        if (!install_candidates && !candidate_prevention &&
-            std::string_view{name} == "0007_task_install_candidates") {
-            continue;
-        }
-        if (!candidate_prevention &&
-            std::string_view{name} == "0008_task_candidate_prevention") {
-            continue;
-        }
+    for (const auto& [level, name] : {
+             std::pair{WorkerSchema::journal, "0002_task_runner_dispatch_guard"},
+             std::pair{WorkerSchema::journal, "0003_dispatch_authorization"},
+             std::pair{WorkerSchema::journal, "0004_task_recovery_scan"},
+             std::pair{WorkerSchema::journal, "0006_task_result_journal"},
+             std::pair{WorkerSchema::candidates, "0007_task_install_candidates"},
+             std::pair{WorkerSchema::prevention, "0008_task_candidate_prevention"},
+             std::pair{WorkerSchema::successor, "0009_task_candidate_successor_proposals"},
+             std::pair{WorkerSchema::successor, "0010_task_candidate_successor_installation"}}) {
+        if (level > schema) break;
         Args args;
         args.add(name);
         auto installed = sql(conn, "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1",
@@ -163,7 +163,7 @@ void apply_worker_migrations(PGconn* conn, bool install_candidates = false,
                                  std::istreambuf_iterator<char>()};
         PgResult result{PQexec(conn, script.c_str())};
         REQUIRE(static_cast<PGresult*>(result) != nullptr);
-        INFO(PQresultErrorMessage(result));
+        INFO("worker migration=" << name);
         REQUIRE(PQresultStatus(result) == PGRES_COMMAND_OK);
     }
 }
@@ -248,7 +248,7 @@ std::unique_ptr<CellService> make_text_service(const World& world) {
     options.text_task_partition = world.partition;
     auto opened = CellService::open(std::move(options));
     if (!opened) {
-        FAIL("CellService::open: " << opened.error().code << " / " << opened.error().message);
+        FAIL("CellService::open: " << opened.error().code);
     }
     return std::move(*opened);
 }
@@ -288,12 +288,10 @@ SubmitTaskResult submit_text(CellService& service, const SubmitTextTaskRequest& 
     auto outcome = service.submit_text_task(request);
     if (auto* result = std::get_if<SubmitTaskResult>(&outcome)) return *result;
     if (auto* rejected = std::get_if<NotCommitted>(&outcome)) {
-        FAIL("submit_text_task rejected: " << rejected->reason.code << " / "
-                                           << rejected->reason.message);
+        FAIL("submit_text_task rejected: " << rejected->reason.code);
     }
     const auto& unknown = std::get<UnknownCommit>(outcome);
-    FAIL("submit_text_task unknown: " << unknown.observation_error.code << " / "
-                                      << unknown.observation_error.message);
+    FAIL("submit_text_task unknown: " << unknown.observation_error.code);
     SubmitTaskResult unreachable;
     return unreachable;
 }
@@ -342,6 +340,32 @@ oly::app::TextTaskExecutorOptions text_executor_options() {
     options.trusted_config_version = config_version;
     return options;
 }
+
+class ExecutorSpy final : public TaskExecutor {
+public:
+    ExecutorSpy(std::shared_ptr<oly::app::TextCompletionSource> source, std::atomic<unsigned>& starts)
+        : delegate_(std::move(source), options()), starts_(starts) {}
+    bool has_capacity() const noexcept override { return delegate_.has_capacity(); }
+    TaskPreparation prepare(const TaskClaim& claim) override { return delegate_.prepare(claim); }
+    void start(const TaskClaim& claim, const TaskDispatchIntent& intent) override {
+        ++starts_;
+        delegate_.start(claim, intent);
+    }
+    std::uint32_t poll(std::vector<TaskCompletion>& out, std::uint32_t limit) override {
+        return delegate_.poll(out, limit);
+    }
+    void request_cancel(const StreamKey& stream, TaskId task, Generation generation) noexcept override {
+        delegate_.request_cancel(stream, task, generation);
+    }
+private:
+    static oly::app::TextTaskExecutorOptions options() {
+        auto result = text_executor_options();
+        result.max_in_flight = 1;
+        return result;
+    }
+    oly::app::TextTaskExecutor delegate_;
+    std::atomic<unsigned>& starts_;
+};
 
 oly::app::TaskStorageWorkerOptions worker_options(const World& world) {
     oly::app::TaskStorageWorkerOptions options;
@@ -644,14 +668,12 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
                 text_revalidator_factory(world.now + 1000));
             REQUIRE(worker.start());
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-                 << " error=" << worker.snapshot().last_error.code << " / "
-                 << worker.snapshot().last_error.message);
+                 << " error=" << worker.snapshot().last_error.code);
             REQUIRE(wait_until_running(worker, 2s));
 
             const bool closed = wait_until_closure(*fixture, world.stream, task_id, 5s);
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-                 << " error=" << worker.snapshot().last_error.code << " / "
-                 << worker.snapshot().last_error.message);
+                 << " error=" << worker.snapshot().last_error.code);
             REQUIRE(closed);
 
             const auto closure = read_closure(*fixture, world.stream, task_id);
@@ -735,7 +757,7 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
         SECTION("legacy journal recovery") {}
         SECTION("candidate-mode journal-only restart") {
             candidate_recovery = true;
-            apply_worker_migrations(fixture->conn, true);
+            apply_worker_migrations(fixture->conn, WorkerSchema::candidates);
         }
         CAPTURE(candidate_recovery);
         auto world = seed_world(*fixture);
@@ -768,13 +790,11 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
                 text_revalidator_factory(world.now + 1000));
             REQUIRE(worker.start());
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-                 << " error=" << worker.snapshot().last_error.code << " / "
-                 << worker.snapshot().last_error.message);
+                 << " error=" << worker.snapshot().last_error.code);
             REQUIRE(wait_until_running(worker, 2s));
             const bool closed = wait_until_closure(*fixture, world.stream, task_a, 5s);
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-                 << " error=" << worker.snapshot().last_error.code << " / "
-                 << worker.snapshot().last_error.message);
+                 << " error=" << worker.snapshot().last_error.code);
             REQUIRE(closed);
             const auto closure_a = read_closure(*fixture, world.stream, task_a);
             REQUIRE(closure_a.task_state == "terminal");
@@ -922,13 +942,11 @@ TEST_CASE("Real PostgreSQL and loopback HTTP close a durable text model task",
                 text_revalidator_factory(recovery_now.value));
             REQUIRE(worker.start());
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-                 << " error=" << worker.snapshot().last_error.code << " / "
-                 << worker.snapshot().last_error.message);
+                 << " error=" << worker.snapshot().last_error.code);
             REQUIRE(wait_until_running(worker, 2s));
             const bool closed = wait_until_closure(*fixture, world.stream, task_b, 5s);
             INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-                 << " error=" << worker.snapshot().last_error.code << " / "
-                 << worker.snapshot().last_error.message);
+                 << " error=" << worker.snapshot().last_error.code);
             REQUIRE(closed);
             CHECK(upstream.requests() == 1);
 
@@ -1108,7 +1126,7 @@ TEST_CASE("Real PostgreSQL and loopback HTTP confirm a candidate-managed text ta
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set");
     // Schema 7 is opt-in here; the two legacy sections keep their original setup.
-    apply_worker_migrations(fixture->conn, true);
+    apply_worker_migrations(fixture->conn, WorkerSchema::candidates);
     auto world = seed_world(*fixture);
     const auto command = fixture->next_id<CommandId>();
     const SubmitTextTaskRequest request{
@@ -1181,8 +1199,7 @@ TEST_CASE("Real PostgreSQL and loopback HTTP confirm a candidate-managed text ta
         std::this_thread::sleep_for(5ms);
     }
     INFO("worker state=" << static_cast<int>(worker.snapshot().state)
-         << " error=" << worker.snapshot().last_error.code << " / "
-         << worker.snapshot().last_error.message);
+         << " error=" << worker.snapshot().last_error.code);
     REQUIRE(closed_and_confirmed);
     const auto stopped = worker.stop(oly::app::TaskStorageWorker::Clock::now() + 2s);
     REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
@@ -1363,7 +1380,7 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
           "[integration][cell_pg][prevention_progress][model_task_worker]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set");
-    apply_worker_migrations(fixture->conn, true, true);
+    apply_worker_migrations(fixture->conn, WorkerSchema::prevention);
     auto world = seed_world(*fixture);
     auto manual = open_manual_store(world.dsn);
 
@@ -1491,31 +1508,6 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
             return std::nullopt;
         }
     };
-    class ExecutorSpy final : public TaskExecutor {
-    public:
-        ExecutorSpy(std::shared_ptr<ClosedSource> source, std::atomic<unsigned>& starts)
-            : delegate_(std::move(source), options()), starts_(starts) {}
-        bool has_capacity() const noexcept override { return delegate_.has_capacity(); }
-        TaskPreparation prepare(const TaskClaim& claim) override { return delegate_.prepare(claim); }
-        void start(const TaskClaim& claim, const TaskDispatchIntent& intent) override {
-            ++starts_;
-            delegate_.start(claim, intent);
-        }
-        std::uint32_t poll(std::vector<TaskCompletion>& out, std::uint32_t limit) override {
-            return delegate_.poll(out, limit);
-        }
-        void request_cancel(const StreamKey& stream, TaskId task, Generation generation) noexcept override {
-            delegate_.request_cancel(stream, task, generation);
-        }
-    private:
-        static oly::app::TextTaskExecutorOptions options() {
-            auto result = text_executor_options();
-            result.max_in_flight = 1;
-            return result;
-        }
-        oly::app::TextTaskExecutor delegate_;
-        std::atomic<unsigned>& starts_;
-    };
     auto source = std::make_shared<ClosedSource>();
     std::atomic<unsigned> executor_starts{0};
     auto options = worker_options(world);
@@ -1535,7 +1527,7 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
     while (std::chrono::steady_clock::now() < deadline) {
         const auto snapshot = worker.snapshot();
         REQUIRE(snapshot.in_flight <= 1);
-        INFO("worker error=" << snapshot.last_error.code << " / " << snapshot.last_error.message);
+        INFO("worker error=" << snapshot.last_error.code);
         Args args;
         args.id(second.claim.stream.tenant);
         args.id(second.claim.task);
@@ -1615,4 +1607,311 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
     REQUIRE(remaining);
     CHECK(remaining->candidates.empty());
     CHECK_FALSE(remaining->next.has_value());
+}
+
+TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
+          "[integration][cell_pg][model_task_worker][successor_recovery]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+    bool installed = false;
+    bool changed_before_install = false;
+    SECTION("activated successor still outstanding in the journal") {}
+    SECTION("new owner confirms an installed successor absent from the journal scan") {
+        installed = true;
+    }
+    SECTION("new owner keeps an uninstalled successor and progresses in the other slot") {
+        changed_before_install = true;
+    }
+    apply_worker_migrations(fixture->conn, WorkerSchema::successor);
+    auto world = seed_world(*fixture);
+    auto manual = open_manual_store(world.dsn);
+    const auto command = fixture->next_id<CommandId>();
+    const SubmitTextTaskRequest request{world.stream, world.principal, command,
+                                        "recover a saved text successor", task_output_bound};
+    const auto accepted = submit_text(*world.service, request);
+    REQUIRE_FALSE(accepted.replayed);
+    REQUIRE(accepted.task);
+    const auto task = accepted.task->id;
+    // Drive each delivery up to the journal boundary on the real model executor.
+    LoopbackServer upstream(upstream_body, 200);
+    upstream.start();
+    auto provider = gateway::HttpLLMProvider::create(provider_config(upstream));
+    REQUIRE(provider);
+    auto source = std::make_shared<oly::app::HttpTextCompletionSource>(**provider);
+    oly::app::TextTaskExecutor producer(source, text_executor_options());
+    const auto deliver = [&](TaskId id) {
+        const auto now = UnixMillis{db_now(*fixture) + 1000};
+        auto claims = manual->claim_due(world.partition, world.epoch, now,
+                                        UnixMillis{now.value + 60000}, 1);
+        REQUIRE(claims);
+        REQUIRE(claims->size() == 1);
+        TaskKnownResult known;
+        known.claim = std::move(claims->front());
+        const auto& claim = known.claim;
+        REQUIRE(claim.task.id == id);
+        REQUIRE(claim.generation == Generation{2});
+        REQUIRE(claim.task.attempt == Attempt{1});
+        auto prepared = producer.prepare(claim);
+        REQUIRE(prepared.kind == TaskPreparation::Kind::dispatch);
+        known.intent = std::move(prepared.intent);
+        REQUIRE(known.intent.claim.epoch == world.epoch);
+        REQUIRE(manual->begin_dispatch(known.intent).observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(manual->confirm_dispatch_sent(known.intent).observation == TaskBoundaryObservation::confirmed);
+        producer.start(claim, known.intent);
+        std::vector<TaskCompletion> out;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (producer.poll(out, 1)) break;
+            std::this_thread::sleep_for(2ms);
+        }
+        REQUIRE(out.size() == 1);
+        REQUIRE(out.front().kind == TaskCompletion::Kind::delivered);
+        known.completion = std::move(out.front());
+        auto bytes = encode_task_known_result(known);
+        REQUIRE(bytes);
+        TaskResultRecord record{known.intent.claim, task_result_codec_version, *bytes, sha256(*bytes)};
+        REQUIRE(manual->retain_result(record).observation == TaskBoundaryObservation::confirmed);
+        return std::pair{std::move(known), std::move(record)};
+    };
+    const auto [known, record] = deliver(task);
+    const auto& claim = known.claim;
+    REQUIRE(upstream.requests() == 1);
+    const auto& original = known.completion.result;
+    auto root = manual->retain_candidate(record, original);
+    REQUIRE(root.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(root.candidate);
+    const TaskInstallCandidateRequest predecessor{record, *root.candidate};
+    REQUIRE(manual->prevent_candidate(predecessor).observation == TaskBoundaryObservation::confirmed);
+
+    // A fresh model batch has the same result and event but a distinct receipt lifetime.
+    const auto fresh_now = UnixMillis{original.now.value + 1000};
+    TextTaskRevalidator revalidator(*manual, world.partition, world.epoch, std::nullopt,
+                                   [fresh_now] { return fresh_now; });
+    auto fresh = revalidator.revalidate(known);
+    REQUIRE(fresh);
+    REQUIRE(fresh->has_value());
+    const auto& batch = **fresh;
+    REQUIRE(batch.retain_until != original.retain_until);
+    auto proposal = manual->retain_successor_proposal(record, *root.candidate, batch);
+    REQUIRE(proposal.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(proposal.candidate);
+    REQUIRE(*proposal.candidate != *root.candidate);
+    TaskInstallSuccessorRequest successor{record, *root.candidate, *proposal.candidate};
+    REQUIRE(manual->activate_successor(successor).observation == TaskBoundaryObservation::confirmed);
+    auto denied = manual->install_candidate(predecessor);
+    REQUIRE(std::holds_alternative<NotCommitted>(denied));
+    REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.candidate_never_install");
+    if (installed) {
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(manual->install_successor(successor)));
+    }
+    if (installed || changed_before_install) {
+        Args owner;
+        owner.integer(world.partition.value);
+        owner.id(fixture->next_id<CellId>());
+        auto changed = sql(fixture->conn, "UPDATE oly_cell.partitions SET cell_id=$2,"
+            "owner_epoch=owner_epoch+1 WHERE partition_id=$1 RETURNING owner_epoch", owner);
+        REQUIRE(PQntuples(changed) == 1);
+        world.epoch = OwnerEpoch{integer(changed, 0, 0)};
+        REQUIRE(world.epoch != record.claim.epoch);
+        successor.record.claim.epoch = world.epoch;
+    }
+    // Read-only proof can already succeed for the installed row. It must still
+    // be visible to the worker until the separate confirmation write succeeds.
+    const auto prior = manual->confirm_successor_installation(successor);
+    REQUIRE(prior);
+    if (installed) {
+        REQUIRE(prior->observation == TaskResultInstallationObservation::confirmed);
+        REQUIRE(prior->receipt);
+        REQUIRE(prior->receipt->terminal_at);
+    } else {
+        REQUIRE(prior->observation == TaskResultInstallationObservation::unresolved);
+        REQUIRE_FALSE(prior->receipt);
+    }
+    auto journal = manual->scan_retained_results(world.partition, world.epoch, 1);
+    REQUIRE(journal);
+    REQUIRE(journal->records.size() == (installed ? 0u : 1u));
+    if (!installed) CHECK(journal->records.front().payload == record.payload);
+    auto candidates = manual->scan_candidates(world.partition, world.epoch, 1);
+    REQUIRE(candidates);
+    REQUIRE(candidates->candidates.empty());
+    auto page = manual->scan_successor_activations(world.partition, world.epoch, 1);
+    REQUIRE(page);
+    REQUIRE(page->activations.size() == 1);
+    const auto& before = page->activations.front().activation;
+    REQUIRE(page->activations.front().predecessor == successor.predecessor);
+    REQUIRE(before.candidate.candidate == successor.successor);
+    REQUIRE(before.candidate.installed == installed);
+    REQUIRE_FALSE(before.confirmed_at);
+    REQUIRE(read_journal(*fixture, world.stream, task).installed == installed);
+    REQUIRE(count_origin_facts(*fixture, world.stream, command) == (installed ? 1 : 0));
+    REQUIRE(read_receipt(*fixture, world, command).state == (installed ? "committed" : "accepted"));
+
+    std::atomic<unsigned> executor_starts{0};
+    auto options = worker_options(world);
+    options.runner.max_in_flight = 1;
+    options.runner.journal_required = true;
+    options.runner.candidate_required = true;
+    options.runner.successor_recovery = true;
+    options.require_install_candidates = true;
+    if (changed_before_install) {
+        // Discover the old guard before the second task even exists. A retry that
+        // reports stale_owner would exit the next pump before scan_candidates().
+        options.runner.max_in_flight = 2;
+        ExecutorSpy executor(source, executor_starts);
+        auto runner = TaskRunner::open(options.runner, *manual, executor, manual.get());
+        REQUIRE(runner);
+        const auto pump = [&](std::uint32_t expected_completed) {
+            const auto stats = runner->pump(UnixMillis{db_now(*fixture)});
+            INFO("runner error=" << stats.last_error.code);
+            REQUIRE(stats.last_error.code == "cell.successor_installation_unproven");
+            REQUIRE(stats.install_retried == 1);
+            REQUIRE(stats.started == 0);
+            REQUIRE(stats.unknown == 0);
+            REQUIRE(stats.revalidated == 0);
+            REQUIRE(runner->in_flight() == 1);
+            REQUIRE(runner->pending_results() == 1);
+            REQUIRE(stats.completed == expected_completed);
+        };
+        pump(0);
+        const auto other_command = fixture->next_id<CommandId>();
+        const auto other = submit_text(*world.service, SubmitTextTaskRequest{
+            world.stream, world.principal, other_command, "progress under current owner", task_output_bound});
+        REQUIRE(other.task);
+        REQUIRE(other.task->id != task);
+        const auto [second, second_record] = deliver(other.task->id);
+        REQUIRE(second.completion.result.guard.epoch == world.epoch);
+        auto candidate = manual->retain_candidate(second_record, second.completion.result);
+        REQUIRE(candidate.boundary.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(candidate.candidate);
+        REQUIRE(count_origin_facts(*fixture, world.stream, other_command) == 0);
+        pump(1);
+        pump(0);
+        const auto closed = read_closure(*fixture, world.stream, other.task->id);
+        CHECK(closed.task_state == "terminal");
+        CHECK(closed.receipt_state == "committed");
+        CHECK(closed.journal_installed);
+        CHECK(count_origin_facts(*fixture, world.stream, other_command) == 1);
+        auto remaining = manual->scan_candidates(world.partition, world.epoch, 1);
+        REQUIRE(remaining);
+        CHECK(remaining->candidates.empty());
+
+        auto pending = manual->lookup_successor_activation(successor);
+        REQUIRE(pending);
+        REQUIRE(pending->has_value());
+        CHECK((**pending).activation_epoch == record.claim.epoch);
+        CHECK((**pending).activated_at == before.activated_at);
+        CHECK_FALSE((**pending).candidate.installed);
+        CHECK_FALSE((**pending).installed_at);
+        CHECK_FALSE((**pending).confirmed_at);
+        const auto open = read_closure(*fixture, world.stream, task);
+        CHECK(open.task_state != "terminal");
+        CHECK(open.receipt_state == "accepted");
+        CHECK_FALSE(open.journal_installed);
+        CHECK(count_origin_facts(*fixture, world.stream, command) == 0);
+
+        // Compare the entire OLYC v2 frame, including the original intent, the
+        // current journal epoch, both immutable refs and the historical batch.
+        auto expected = known;
+        expected.journal_record = successor.record;
+        expected.journal_confirmed = true;
+        expected.requires_revalidation = true;
+        expected.pending_install_confirmation = batch;
+        expected.successor_binding = TaskInstallSuccessorBinding{successor.predecessor, successor.successor};
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.collection_error.code.empty());
+        REQUIRE(handoff.unresolved_claims.size() == 1);
+        CHECK(handoff.unresolved_claims.front().task == task);
+        CHECK(handoff.unresolved_claims.front().epoch == world.epoch);
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto expected_bytes = encode_task_result_recovery_record(expected);
+        const auto actual_bytes = encode_task_result_recovery_record(handoff.known_results.front());
+        REQUIRE(expected_bytes);
+        REQUIRE(actual_bytes);
+        CHECK(*actual_bytes == *expected_bytes);
+        CHECK(executor_starts.load() == 0);
+        CHECK(upstream.requests() == 2);
+        return;
+    }
+    oly::app::TaskStorageWorker worker(
+        options, oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+        std::make_unique<ExecutorSpy>(source, executor_starts), nullptr,
+        text_revalidator_factory(fresh_now.value + 1000));
+    REQUIRE(worker.start());
+    REQUIRE(wait_until_running(worker, 2s));
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto snapshot = worker.snapshot();
+        if (snapshot.completed || snapshot.lane_exited) break;
+        std::this_thread::sleep_for(5ms);
+    }
+    const auto stopped = worker.stop(oly::app::TaskStorageWorker::Clock::now() + 2s);
+    REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+    const auto& report = stopped.get();
+    worker.join();
+    INFO("worker error=" << report.final.last_error.code);
+    require_clean_stop(report);
+    CHECK(report.final.completed == 1);
+    CHECK(report.final.unknown == 0);
+    CHECK(report.final.revalidated == 0);
+    CHECK(executor_starts.load() == 0);
+    CHECK(upstream.requests() == 1);
+
+    // The worker must have recorded positive confirmation itself. This independent
+    // observer uses only the read port for the successor proof.
+    auto saved = manual->lookup_successor_activation(successor);
+    REQUIRE(saved);
+    REQUIRE(saved->has_value());
+    const auto& after = **saved;
+    REQUIRE(after.confirmed_at);
+    CHECK(after.activation_epoch == record.claim.epoch);
+    CHECK(after.activated_at == before.activated_at);
+    CHECK(after.installed_epoch == record.claim.epoch);
+    REQUIRE(after.installed_at);
+    if (installed) CHECK(after.installed_at == before.installed_at);
+    CHECK(after.candidate.record.claim.epoch == world.epoch);
+    CHECK(after.candidate.record.payload == record.payload);
+    CHECK(after.candidate.batch.guard.epoch == record.claim.epoch);
+    CHECK(after.candidate.candidate == successor.successor);
+    auto proof = manual->confirm_successor_installation(successor);
+    REQUIRE(proof);
+    REQUIRE(proof->observation == TaskResultInstallationObservation::confirmed);
+    REQUIRE(proof->receipt);
+    REQUIRE(proof->evidence);
+    CHECK(same_identity(proof->receipt->identity, accepted.receipt.identity));
+    CHECK(proof->receipt->digest == accepted.receipt.digest);
+    CHECK(proof->receipt->state == CommandState::committed);
+    CHECK(proof->receipt->result_code == result_code);
+    CHECK(proof->receipt->result == original.result);
+    CHECK(proof->receipt->retain_until == batch.retain_until);
+    REQUIRE(proof->receipt->result_version);
+    CHECK(proof->receipt->result_version->head == Sequence{1});
+    if (installed) CHECK(proof->receipt->terminal_at == prior->receipt->terminal_at);
+    auto forbidden = manual->confirm_candidate({successor.record, successor.predecessor});
+    REQUIRE_FALSE(forbidden);
+    CHECK(forbidden.error().code == "cell.candidate_never_install");
+    Args scope;
+    scope.id(world.stream.tenant);
+    scope.id(task);
+    auto root_state = sql(fixture->conn, "SELECT prevented_at_ms IS NOT NULL AND installed_at_ms "
+        "IS NULL AND confirmed_at_ms IS NULL FROM oly_cell.task_install_candidates "
+        "WHERE tenant_id=$1 AND task_id=$2", scope);
+    REQUIRE(PQntuples(root_state) == 1);
+    CHECK(text(root_state, 0, 0) == "t");
+    auto pending = manual->scan_successor_activations(world.partition, world.epoch, 1);
+    REQUIRE(pending);
+    CHECK(pending->activations.empty());
+    auto outstanding = manual->scan_retained_results(world.partition, world.epoch, 1);
+    REQUIRE(outstanding);
+    CHECK(outstanding->records.empty());
+    const auto closure = read_closure(*fixture, world.stream, task);
+    CHECK(closure.task_state == "terminal");
+    CHECK(closure.generation == claim.generation.value);
+    CHECK(closure.attempt == claim.task.attempt.value);
+    CHECK(closure.receipt_state == "committed");
+    CHECK(closure.journal_installed);
+    CHECK(count_receipts(*fixture, world, command) == 1);
+    CHECK(count_journal_rows(*fixture, world.stream, task) == 1);
+    const auto fact = single_origin_fact(*fixture, world.stream, command);
+    CHECK(fact.kind == observed_fact_kind);
+    CHECK(fact.payload == original.result);
 }

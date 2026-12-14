@@ -25,6 +25,9 @@ struct TaskStorageWorkerOptions {
     // Optional deterministic test clock. Called exclusively on the storage lane.
     std::function<cell::UnixMillis()> clock;
     bool require_install_candidates{}; // opt-in schema-7 readiness; legacy mode remains available
+    // Either this or runner.successor_recovery enables schema-10 readiness and requires
+    // journal + candidates. Merely exposing the successor ports never enables recovery.
+    bool require_successor_recovery{};
 };
 
 enum class TaskStorageState { created, starting, running, quiescing, stopped, failed };

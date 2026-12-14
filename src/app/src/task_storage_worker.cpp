@@ -124,6 +124,35 @@ struct TaskStorageWorker::Impl {
             std::chrono::system_clock::now().time_since_epoch()).count()};
     }
 
+    // Probe reads only, on the storage lane before opening the runner or claiming work.
+    Result<void> probe_storage(cell::TaskStore& store, cell::TaskResultJournal* journal) const {
+        const auto& config = options.runner;
+        if (journal) {
+            auto page = journal->scan_retained_results(config.partition, config.owner_epoch, 1);
+            if (!page) return unexpected(page.error());
+        } else if (config.successor_recovery) {
+            return unexpected(err("cell.result_journal_required"));
+        }
+        if (config.candidate_required) {
+            auto* candidates = dynamic_cast<cell::TaskInstallCandidateStore*>(&store);
+            if (!candidates) return unexpected(err("app.task_candidates_missing"));
+            auto page = candidates->scan_candidates(config.partition, config.owner_epoch, 1);
+            if (!page) return unexpected(page.error());
+        }
+        if (config.successor_recovery) {
+            if (!dynamic_cast<cell::TaskInstallCandidateLookup*>(&store))
+                return unexpected(err("app.task_candidate_lookup_missing"));
+            auto* reader = dynamic_cast<cell::TaskInstallSuccessorRecoveryReader*>(&store);
+            if (!reader) return unexpected(err("app.task_successor_reader_missing"));
+            if (!dynamic_cast<cell::TaskInstallSuccessorStore*>(&store))
+                return unexpected(err("app.task_successor_store_missing"));
+            // PostgreSQL checks migration 0010 even for an empty partition.
+            auto page = reader->scan_successor_activations(config.partition, config.owner_epoch, 1);
+            if (!page) return unexpected(page.error());
+        }
+        return {};
+    }
+
     void run() noexcept {
         // Construction, all access, and destruction of opened resources occur on this lane.
         auto local_executor = std::move(executor);
@@ -143,6 +172,11 @@ struct TaskStorageWorker::Impl {
                 view.last_error = err("app.task_store_null");
             } else {
                 store = std::move(*opened);
+                if (options.require_successor_recovery || options.runner.successor_recovery) {
+                    options.runner.successor_recovery = true;
+                    options.runner.candidate_required = true;
+                    options.runner.journal_required = true;
+                }
                 // A business revalidator must bind to the store opened on this lane, after
                 // open and before the readiness probe. A throwing/null factory fails startup.
                 if (revalidator_factory) {
@@ -158,20 +192,7 @@ struct TaskStorageWorker::Impl {
                     options.runner.journal_required = options.runner.journal_required || options.require_result_journal;
                     options.runner.candidate_required = options.runner.candidate_required || options.require_install_candidates;
                     options.runner.journal_required = options.runner.journal_required || options.runner.candidate_required;
-                    // Readiness checks schema/epoch on the storage lane before any outbound work.
-                    Result<cell::TaskResultPage> probe = cell::TaskResultPage{};
-                    if (journal) probe = journal->scan_retained_results(
-                        options.runner.partition, options.runner.owner_epoch, 1);
-                    if (probe && options.runner.candidate_required) {
-                        auto* candidates = dynamic_cast<cell::TaskInstallCandidateStore*>(store.get());
-                        if (!candidates) {
-                            probe = unexpected(err("app.task_candidates_missing"));
-                        } else {
-                            auto candidate_probe = candidates->scan_candidates(
-                                options.runner.partition, options.runner.owner_epoch, 1);
-                            if (!candidate_probe) probe = unexpected(candidate_probe.error());
-                        }
-                    }
+                    auto probe = probe_storage(*store, journal);
                     auto created = (!probe)
                         ? Result<cell_svc::TaskRunner>(unexpected(probe.error()))
                         : cell_svc::TaskRunner::open(options.runner, *store, *local_executor,

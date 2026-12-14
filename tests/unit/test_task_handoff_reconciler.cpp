@@ -511,8 +511,6 @@ TEST_CASE("Successor handoff entries require the independent exact read-only con
     auto status = TaskHandoffEntryStatus::installed_confirmed;
     const char* code = "";
     bool provide_reader = true;
-    bool expect_journal = false;
-    bool expect_reader = false;
     SECTION("exact successor confirmation") {}
     SECTION("missing successor port is a stable unsupported error with no storage call") {
         provide_reader = false;
@@ -557,9 +555,9 @@ TEST_CASE("Successor handoff entries require the independent exact read-only con
     CHECK(report->entries[0].status == status);
     CHECK(report->entries[0].error.code == code);
     CHECK(report->entries[0].error.message.empty());
-    CHECK(journal.calls == (expect_journal ? 1u : 0u));
-    CHECK(reader.calls == (expect_reader ? 1u : 0u));
-    CHECK(successor.calls == (provide_reader && !successor.throws ? 1u : (successor.throws ? 1u : 0u)));
+    CHECK(journal.calls == 0u);
+    CHECK(reader.calls == 0u);
+    CHECK(successor.calls == (provide_reader ? 1u : 0u));
     if (provide_reader && !successor.fails && !successor.throws &&
         status == TaskHandoffEntryStatus::installed_confirmed) {
         REQUIRE(successor.last);

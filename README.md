@@ -182,8 +182,8 @@ python -I scripts/verify_postgres_logical_backup.py --dsn-env OLY_N4_DSN --sourc
 - 记忆身份注册的异常原子性修复已提交 `89f8db4`，当前 10 个用例/484 条断言；版本化 Edit/Delete/PinImportance/Restore 审阅已提交 `c0536b0`，11 个用例/638 条断言；两组件合计 21/1122。均未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交，N3 未完成。
 - 新费用切片已接入可信固定定价、完整命令 ticket 与 append/member 同 batch reserve+settle；genesis 不收费，未配置定价保留旧行为。上述实现已提交并通过最终全量验收；不构成 admission quota、外部任务费用闭环或跨分区总额度保证。
 - 已修复：完整身份比较、统一写入背压与 fail-stop、配置原子发布、可回滚启动、Windows 端口占用检测、writer 通知收尾及中文路径构建依赖编码。回执 claim 终生上限、全史恢复与拓扑耦合等旧路径限制仍见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
-- 后继提案持久化：schema9 与独立 `TaskInstallSuccessorProposalStore` 保存精确 permanently prevented root 的唯一不可变提案；首写校验当前完整 guard，精确重放保留原字节与创建信息。提案尚无安装资格，root 永久禁装、旧安装门禁和 runner 默认行为继续适用。验收与剩余激活协议见 [09](docs/09-continuous-development.md)。
-- 后继安装协议：schema10 的独立 `TaskInstallSuccessorStore` 提供显式激活、精确安装及正向确认，已通过联合定向、全量 Release 和逻辑恢复验收。安装事务先预绑定唯一 successor，再原子提交业务变化；root 永久禁装、proposal 不改写。runner 自动恢复采用、固定 pending 退出及文件退役仍未完成，实际运行证据见 [09](docs/09-continuous-development.md)。
-- 后继恢复前置：OLYC v2 可选双引用与 OLYH 嵌套兼容、只读 discovery/有界 activation 扫描/零 DML 精确确认已通过完整回归与真实 PG 定向；runner 自动采用、固定 pending 退出及文件退役仍未接入。证据见 [09](docs/09-continuous-development.md)。
+- 后继提案持久化：schema9 与独立 `TaskInstallSuccessorProposalStore` 保存精确 permanently prevented root 的唯一不可变提案；首写校验当前完整 guard，精确重放保留原字节与创建信息。提案尚无安装资格，root 永久禁装、旧安装门禁和 runner 默认行为继续适用。验收与激活协议见 [09](docs/09-continuous-development.md)。
+- 后继安装协议：schema10 的独立 `TaskInstallSuccessorStore` 提供显式激活、精确安装及正向确认，已通过联合定向、全量 Release 和逻辑恢复验收。安装事务先预绑定唯一 successor，再原子提交业务变化；root 永久禁装、proposal 不改写。实际运行证据见 [09](docs/09-continuous-development.md)。
+- 后继恢复前置：OLYC v2 可选双引用与 OLYH 嵌套兼容、只读 discovery/有界 activation 扫描/零 DML 精确确认已通过完整回归与真实 PG 定向；`TaskRunnerOptions::successor_recovery` 或 `TaskStorageWorkerOptions::require_successor_recovery` 显式开启已激活后继恢复，默认关闭。已有固定批次继续保留，文件退役尚未接入。证据见 [09](docs/09-continuous-development.md)。
 - 验证记录：本批提交与验收证据见 [09 最新验证](docs/09-continuous-development.md#最新验证)，不据局部通过扩大生产能力或阶段完成声明。
 - 性能基线与 CI 闸门见 [04-engineering.md](docs/04-engineering.md)。

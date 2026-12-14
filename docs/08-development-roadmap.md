@@ -52,11 +52,13 @@
 
 - **候选引用哈希内存（已验收）**：双 span SHA-256 与固定 domain/full-key 前缀已实现，去除 canonical OLYB 的整批次拼接副本；原编码缓冲保留，候选 v1 格式不变。冻结 SHA 边界和旧引用 oracle 验证通过；关联定向 52/1176599，Release CTest 18/18、101.07 s，Catch2 929 个用例，928 通过/1 OS 符号链接权限跳过、5351741 条断言通过。不宣称未经测量的性能数字。
 
-- **后继提案持久化（组件已验收）**：schema9 与独立端口保存精确 permanently prevented root 的一条不可变提案，首写验证当前完整 guard/权限，精确重放保留旧 guard 与创建信息；不激活 head、不开放安装、不改 schema8 proof。完整 Release build、真实 PG 联合定向 46/1635052、Release CTest 18/18（100.66 s）通过，独立恢复 fixture 7/7、6.337 s 无跳过，source migration 1–9 的 17 张非空表恢复通过。唯一安装资格与后继绑定仍待实现，详情见 09。
+- **后继提案持久化（组件已验收）**：schema9 与独立端口保存精确 permanently prevented root 的一条不可变提案，首写验证当前完整 guard/权限，精确重放保留旧 guard 与创建信息；不激活 head、不开放安装、不改 schema8 proof。完整 Release build、真实 PG 联合定向 46/1635052、Release CTest 18/18（100.66 s）通过，独立恢复 fixture 7/7、6.337 s 无跳过，source migration 1–9 的 17 张非空表恢复通过。后续激活与绑定见下文。
 
-- **后继激活与精确安装（组件已验收）**：schema10 独立唯一 activation、事务内安装预绑定及正向确认已实现，root 永久禁止、proposal 不改写，旧路径不借 activation 绕过。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）通过；Catch2 948 个用例，947 通过/1 OS 权限跳过，7953201 条断言通过。独立六场景恢复 7/7、12.966 s 无跳过，source migration 1–10 的 18 张非空表恢复通过。runner adoption、固定 pending 退出与文件退役仍缺，实际证据见 09。
+- **后继激活与精确安装（组件已验收）**：schema10 独立唯一 activation、事务内安装预绑定及正向确认已实现，root 永久禁止、proposal 不改写，旧路径不借 activation 绕过。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）通过；Catch2 948 个用例，947 通过/1 OS 权限跳过，7953201 条断言通过。独立六场景恢复 7/7、12.966 s 无跳过，source migration 1–10 的 18 张非空表恢复通过。实际证据见 09。
 
-- **后继恢复前置（组件已验收）**：OLYC v2 可选双引用、OLYH 嵌套兼容、独立 discovery/只读 exact confirmation/有界 activation scan 已实现。完整 Release CTest 18/18（110.20 s），Catch2 958 个用例、957 通过/1 OS 权限跳过、9363129 条断言通过；真实 PG 恢复读取 4/215129。runner adoption、fixed pending 退出与文件退役仍未实现，详见 09。
+- **后继恢复前置（组件已验收）**：OLYC v2 可选双引用、OLYH 嵌套兼容、独立 discovery/只读 exact confirmation/有界 activation scan 已实现。完整 Release CTest 18/18（110.20 s），Catch2 958 个用例、957 通过/1 OS 权限跳过、9363129 条断言通过；恢复读取组合定向 4/215129（3 个真实 PG、1 个模拟端口）。后续 runner 接线详见 09。
+
+- **显式恢复已激活后继（组件已验收）**。runner 和存储线程均默认关闭该功能。新 owner 可确认已安装后继，旧 epoch 未安装的批次保留原绑定，只做确认。schema10 定向 129 个用例通过，Release CTest 18/18。固定 root 退出、陈旧后继退出与文件退役仍待解决。
 
 尚未完成：
 

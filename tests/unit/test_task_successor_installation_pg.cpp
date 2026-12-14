@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <iterator>
 #include <thread>
 
@@ -38,8 +39,7 @@ void apply_successor_schema(Fixture& f) {
     }
 }
 
-struct World {
-    std::unique_ptr<PostgresCellStore> store;
+struct SeededTask {
     TaskResultRecord record;
     CommitBatch original;
     CommitBatch proposal;
@@ -47,6 +47,75 @@ struct World {
     TaskId child;
     EventId event;
 };
+
+struct World : SeededTask {
+    std::unique_ptr<PostgresCellStore> store;
+};
+
+SeededTask seed_task(Fixture& f, PostgresCellStore& store, const StreamKey& stream,
+                     PrincipalId principal, OwnerEpoch epoch, bool retain_proposal,
+                     std::size_t payload_bytes = 2) {
+    SeededTask w;
+    AdmissionRequest admission;
+    admission.identity.key = {stream, principal, "task.successor.install", f.next_id<CommandId>()};
+    admission.identity.issuer_generation = Generation{1};
+    admission.identity.issued_at = UnixMillis{f.now - 1000};
+    admission.identity.admission_until = UnixMillis{f.now + 60000};
+    admission.identity.authentication = sha256(std::vector<std::byte>{std::byte{0xd1}});
+    admission.digest = {request_digest_version, sha256(std::vector<std::byte>{std::byte{0xd2}})};
+    admission.guard = {partition_for(stream), epoch,
+                       {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 6};
+    admission.now = UnixMillis{f.now};
+    admission.canonical_input = {std::byte{0xd3}};
+    const auto task = f.next_id<TaskId>();
+    admission.task = AdmissionRequest::TaskAdmission{task, UnixMillis{f.now}, std::nullopt, 1, {}};
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(store.admit(admission)));
+    Args scope; scope.id(stream.tenant); scope.id(task);
+    auto claimed = sql(f.conn, "UPDATE oly_cell.tasks SET state='claimed',generation=2,attempt=1,"
+        "claim_until_ms=oly_cell.wall_ms()+60000 WHERE tenant_id=$1 AND task_id=$2 RETURNING 1", scope);
+    REQUIRE(PQntuples(claimed) == 1);
+    w.record = {TaskClaimRef{task, stream, epoch, Generation{2}, Attempt{1}},
+                1, {std::byte{0xd4}, std::byte{0xd5}}, {}};
+    w.record.payload.resize(payload_bytes, std::byte{0xd5});
+    w.record.payload_digest = sha256(w.record.payload);
+    w.original.identity = admission.identity;
+    w.original.digest = admission.digest;
+    w.original.guard = admission.guard;
+    w.original.now = admission.now;
+    w.original.result_code = "original-never-installed";
+    w.original.result = {std::byte{0xd6}};
+    w.original.retain_until = UnixMillis{f.now + 86400000};
+    REQUIRE(store.retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
+    auto root = store.retain_candidate(w.record, w.original);
+    REQUIRE(root.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(root.candidate);
+    REQUIRE(store.prevent_candidate({w.record, *root.candidate}).observation ==
+            TaskBoundaryObservation::confirmed);
+    w.proposal = w.original;
+    w.proposal.result_code = "successor-installed";
+    w.proposal.result = {std::byte{0xd7}, std::byte{0xd8}};
+    w.child = f.next_id<TaskId>();
+    w.event = f.next_id<EventId>();
+    w.proposal.facts.push_back(FactDraft{w.event, 1, "task.successor.fact",
+                                        {std::byte{0xd9}}, std::nullopt});
+    TaskRecord child;
+    child.id = w.child;
+    child.stream = stream;
+    child.origin = w.proposal.identity.key.command;
+    child.ready_at = UnixMillis{f.now};
+    child.input = {std::byte{0xda}};
+    w.proposal.tasks.push_back(child);
+    // Full authenticated admitted identity and canonical OLYB bytes precede activation.
+    auto successor = install_candidate_ref(TaskResultKey{stream, task, Generation{2}, Attempt{1}}, w.proposal);
+    REQUIRE(successor);
+    w.request = {w.record, *root.candidate, *successor};
+    if (retain_proposal) {
+        auto retained = store.retain_successor_proposal(w.record, *root.candidate, w.proposal);
+        REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(retained.candidate == *successor);
+    }
+    return w;
+}
 
 World seed(Fixture& f, bool retain_proposal = true) {
     apply_successor_schema(f);
@@ -64,72 +133,76 @@ World seed(Fixture& f, bool retain_proposal = true) {
     PostgresStoreOptions options; options.connection_string = f.dsn;
     auto opened = PostgresCellStore::open(options);
     REQUIRE(opened);
-    World w; w.store = std::move(*opened);
-    AdmissionRequest admission;
-    admission.identity.key = {stream, principal, "task.successor.install", f.next_id<CommandId>()};
-    admission.identity.issuer_generation = Generation{1};
-    admission.identity.issued_at = UnixMillis{f.now - 1000};
-    admission.identity.admission_until = UnixMillis{f.now + 60000};
-    admission.identity.authentication = sha256(std::vector<std::byte>{std::byte{0xd1}});
-    admission.digest = {request_digest_version, sha256(std::vector<std::byte>{std::byte{0xd2}})};
-    admission.guard = {partition_for(stream), owner.epoch,
-                       {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 6};
-    admission.now = UnixMillis{f.now};
-    admission.canonical_input = {std::byte{0xd3}};
-    const auto task = f.next_id<TaskId>();
-    admission.task = AdmissionRequest::TaskAdmission{task, UnixMillis{f.now}, std::nullopt, 1, {}};
-    REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->admit(admission)));
-    Args scope; scope.id(stream.tenant); scope.id(task);
-    sql(f.conn, "UPDATE oly_cell.tasks SET state='claimed',generation=2,attempt=1,"
-        "claim_until_ms=oly_cell.wall_ms()+60000 WHERE tenant_id=$1 AND task_id=$2", scope);
-    w.record = {TaskClaimRef{task, stream, owner.epoch, Generation{2}, Attempt{1}},
-                1, {std::byte{0xd4}, std::byte{0xd5}}, {}};
-    w.record.payload_digest = sha256(w.record.payload);
-    w.original.identity = admission.identity;
-    w.original.digest = admission.digest;
-    w.original.guard = admission.guard;
-    w.original.now = admission.now;
-    w.original.result_code = "original-never-installed";
-    w.original.result = {std::byte{0xd6}};
-    w.original.retain_until = UnixMillis{f.now + 86400000};
-    REQUIRE(w.store->retain_result(w.record).observation == TaskBoundaryObservation::confirmed);
-    auto root = w.store->retain_candidate(w.record, w.original);
-    REQUIRE(root.boundary.observation == TaskBoundaryObservation::confirmed);
-    REQUIRE(root.candidate);
-    REQUIRE(w.store->prevent_candidate({w.record, *root.candidate}).observation ==
-            TaskBoundaryObservation::confirmed);
-    w.proposal = w.original;
-    w.proposal.result_code = "successor-installed";
-    w.proposal.result = {std::byte{0xd7}, std::byte{0xd8}};
-    w.child = f.next_id<TaskId>();
-    w.event = f.next_id<EventId>();
-    w.proposal.facts.push_back(FactDraft{w.event, 1, "task.successor.fact",
-                                        {std::byte{0xd9}}, std::nullopt});
-    TaskRecord child;
-    child.id = w.child;
-    child.stream = stream;
-    child.origin = w.proposal.identity.key.command;
-    child.ready_at = UnixMillis{f.now};
-    child.input = {std::byte{0xda}};
-    w.proposal.tasks.push_back(child);
-    // Full authenticated admitted identity and canonical OLYB bytes precede activation.
-    auto bytes = encode_commit_batch(w.proposal);
-    REQUIRE(bytes);
-    auto successor = install_candidate_ref(TaskResultKey{stream, task, Generation{2}, Attempt{1}}, w.proposal);
-    REQUIRE(successor);
-    w.request = {w.record, *root.candidate, *successor};
+    World w{seed_task(f, **opened, stream, principal, owner.epoch, retain_proposal), std::move(*opened)};
     if (retain_proposal) {
-        auto retained = w.store->retain_successor_proposal(w.record, *root.candidate, w.proposal);
-        REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
-        REQUIRE(retained.candidate == *successor);
-        auto saved = w.store->lookup_successor_proposal({w.record, *root.candidate});
+        auto saved = w.store->lookup_successor_proposal({w.record, w.request.predecessor});
         REQUIRE(saved);
         REQUIRE(saved->has_value());
+        auto bytes = encode_commit_batch(w.proposal);
+        REQUIRE(bytes);
         auto canonical = encode_commit_batch((**saved).batch);
         REQUIRE(canonical);
         REQUIRE(*canonical == *bytes);
     }
     return w;
+}
+
+SeededTask sibling(Fixture& f, World& first, std::size_t payload_bytes = 2) {
+    return seed_task(f, *first.store, first.record.claim.stream, first.original.identity.key.principal,
+                     first.record.claim.epoch, true, payload_bytes);
+}
+
+std::optional<TaskResultKey> require_scan(
+    World& w, OwnerEpoch epoch, std::uint32_t limit, const std::optional<TaskResultKey>& after,
+    std::initializer_list<const SeededTask*> expected, const SeededTask* installed = nullptr) {
+    auto page = w.store->scan_successor_activations(partition_for(w.record.claim.stream), epoch, limit, after);
+    REQUIRE(page);
+    REQUIRE(page->activations.size() == expected.size());
+    if (expected.size() == 0) {
+        REQUIRE_FALSE(page->next);
+        return std::nullopt;
+    }
+    REQUIRE(page->next);
+    std::size_t index = 0;
+    for (const auto* task : expected) {
+        CAPTURE(index);
+        const auto& row = page->activations[index++];
+        const auto& activation = row.activation;
+        const auto& candidate = activation.candidate;
+        const auto& claim = task->record.claim;
+        REQUIRE(row.predecessor == task->request.predecessor);
+        REQUIRE(candidate.candidate == task->request.successor);
+        REQUIRE(candidate.record.claim.stream == claim.stream);
+        REQUIRE(candidate.record.claim.task == claim.task);
+        REQUIRE(candidate.record.claim.generation == claim.generation);
+        REQUIRE(candidate.record.claim.attempt == claim.attempt);
+        REQUIRE(candidate.record.claim.epoch == epoch);
+        REQUIRE(candidate.record.codec_version == task->record.codec_version);
+        REQUIRE(candidate.record.payload.size() == task->record.payload.size());
+        REQUIRE(std::equal(candidate.record.payload.begin(), candidate.record.payload.end(),
+                           task->record.payload.begin()));
+        REQUIRE(candidate.record.payload_digest == task->record.payload_digest);
+        REQUIRE(candidate.created_epoch == claim.epoch);
+        REQUIRE(candidate.batch.guard.epoch == task->proposal.guard.epoch);
+        const auto actual = encode_commit_batch(candidate.batch);
+        const auto saved = encode_commit_batch(task->proposal);
+        REQUIRE(actual);
+        REQUIRE(saved);
+        REQUIRE(*actual == *saved);
+        REQUIRE(activation.activation_epoch == claim.epoch);
+        REQUIRE(candidate.installed == (task == installed));
+        REQUIRE(activation.installed_at.has_value() == (task == installed));
+        REQUIRE(activation.installed_epoch.has_value() == (task == installed));
+        if (task == installed) REQUIRE(*activation.installed_epoch == claim.epoch);
+        REQUIRE_FALSE(activation.confirmed_at);
+        if (index == expected.size()) {
+            REQUIRE(page->next->stream == claim.stream);
+            REQUIRE(page->next->task == claim.task);
+            REQUIRE(page->next->generation == claim.generation);
+            REQUIRE(page->next->attempt == claim.attempt);
+        }
+    }
+    return page->next;
 }
 
 Args scope(const World& w) {
@@ -244,6 +317,7 @@ void require_installed(Fixture& f, World& w, bool confirmed = false) {
     auto counts = sql(f.conn, "SELECT (SELECT count(*) FROM oly_cell.facts WHERE tenant_id=$1 AND stream_id=$2),"
         "(SELECT count(*) FROM oly_cell.tasks WHERE tenant_id=$1 AND stream_id=$2),head_seq "
         "FROM oly_cell.stream_heads WHERE tenant_id=$1 AND stream_id=$2", stream);
+    REQUIRE(PQntuples(counts) == 1);
     REQUIRE(integer(counts, 0, 0) == 1);
     REQUIRE(integer(counts, 0, 1) == 2);
     REQUIRE(integer(counts, 0, 2) == 1);
@@ -459,6 +533,7 @@ TEST_CASE("PostgreSQL schema10 first activation checks all four saved guards and
     auto args = scope(w);
     auto rows = sql(f->conn, "SELECT count(*) FROM oly_cell.task_candidate_successor_activations "
         "WHERE tenant_id=$1 AND task_id=$2", args);
+    REQUIRE(PQntuples(rows) == 1);
     REQUIRE(integer(rows, 0, 0) == 0);
 }
 
@@ -604,6 +679,7 @@ TEST_CASE("PostgreSQL schema10 successor atomically installs business task journ
     auto args = scope(w);
     auto marker = sql(f->conn, "SELECT row_to_json(a)::text FROM oly_cell.task_candidate_successor_activations a "
         "WHERE tenant_id=$1 AND task_id=$2", args);
+    REQUIRE(PQntuples(marker) == 1);
     const auto original_marker = text(marker, 0, 0);
     SECTION("identical install repeat") {}
     SECTION("reopen after discarded successful install reply") {
@@ -619,6 +695,7 @@ TEST_CASE("PostgreSQL schema10 successor atomically installs business task journ
     REQUIRE(business_snapshot(*f, w) == installed);
     auto replay_marker = sql(f->conn, "SELECT row_to_json(a)::text FROM oly_cell.task_candidate_successor_activations a "
         "WHERE tenant_id=$1 AND task_id=$2", args);
+    REQUIRE(PQntuples(replay_marker) == 1);
     REQUIRE(text(replay_marker, 0, 0) == original_marker);
     auto proof = w.store->confirm_successor(w.request);
     REQUIRE(proof);
@@ -703,6 +780,7 @@ TEST_CASE("PostgreSQL schema10 SQL activation bindings and immutable fields cann
         REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
         auto saved = sql(f->conn, "SELECT row_to_json(a)::text FROM oly_cell.task_candidate_successor_activations a "
             "WHERE tenant_id=$1 AND task_id=$2", args);
+        REQUIRE(PQntuples(saved) == 1);
         const auto original = text(saved, 0, 0);
         for (const auto* assignment : {
                 "tenant_id='\\x01010101010101010101010101010101'::bytea",
@@ -721,6 +799,7 @@ TEST_CASE("PostgreSQL schema10 SQL activation bindings and immutable fields cann
             "WHERE tenant_id=$1 AND task_id=$2", args, "P0001");
         auto unchanged = sql(f->conn, "SELECT row_to_json(a)::text FROM oly_cell.task_candidate_successor_activations a "
             "WHERE tenant_id=$1 AND task_id=$2", args);
+        REQUIRE(PQntuples(unchanged) == 1);
         REQUIRE(text(unchanged, 0, 0) == original);
     }
 }
@@ -914,6 +993,7 @@ TEST_CASE("PostgreSQL schema10 old repeatable read snapshots hit activation and 
         "WHERE tenant_id=$1 AND task_id=$2", args);
     REQUIRE(PQntuples(snapshot) == (before_activation ? 0 : 1));
     auto barrier = sql(old.get(), "SELECT xmin::text FROM oly_cell.stream_heads WHERE tenant_id=$1 AND stream_id=$2", stream);
+    REQUIRE(PQntuples(barrier) == 1);
     const auto old_xmin = text(barrier, 0, 0);
     if (before_activation)
         REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
@@ -924,6 +1004,7 @@ TEST_CASE("PostgreSQL schema10 old repeatable read snapshots hit activation and 
     REQUIRE(PQntuples(invisible) == (before_activation ? 0 : 1));
     if (!before_activation) REQUIRE(text(invisible, 0, 0) == "t");
     auto published = sql(f->conn, "SELECT xmin::text FROM oly_cell.stream_heads WHERE tenant_id=$1 AND stream_id=$2", stream);
+    REQUIRE(PQntuples(published) == 1);
     REQUIRE(text(published, 0, 0) != old_xmin);
     // A mutable-state no-op is intentional: every dependency UPDATE must acquire
     // the full-scope stream barrier even when an old snapshot sees no activation.
@@ -990,7 +1071,7 @@ TEST_CASE("PostgreSQL successor read-only confirmation never writes confirmed_at
         auto args = scope(w);
         auto row = sql(f->conn, "SELECT COALESCE(row_to_json(a)::text,'null'),COALESCE(xmin::text,'none') "
             "FROM oly_cell.task_candidate_successor_activations a WHERE tenant_id=$1 AND task_id=$2", args);
-        REQUIRE(PQntuples(row) <= 1);
+        REQUIRE(PQntuples(row) == 1);
         return std::array<std::string, 2>{text(row, 0, 0), text(row, 0, 1)};
     };
     auto outcome = w.store->confirm_successor_installation(w.request);
@@ -1021,6 +1102,65 @@ TEST_CASE("PostgreSQL successor read-only confirmation never writes confirmed_at
     REQUIRE(w.store->confirm_successor(w.request));
     CHECK(activation_row() != before_readonly); // The writing port, not the reader, records confirmation.
     require_installed(*f, w, true);
+}
+
+TEST_CASE("PostgreSQL successor keyset pages survive owner changes and skip confirmed keys",
+          "[integration][cell_pg][successor_installation][successor_recovery]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto first = seed(*f);
+    auto middle = sibling(*f, first);
+    auto last = sibling(*f, first);
+    REQUIRE(first.record.claim.task < middle.record.claim.task);
+    REQUIRE(middle.record.claim.task < last.record.claim.task);
+    const auto partition = partition_for(first.record.claim.stream);
+    const auto old = first.record.claim.epoch;
+    auto& store = *first.store;
+    // Activate out of key order. Install only after every proposal has passed its head guard.
+    for (const auto* request : {&last.request, &middle.request, &first.request})
+        REQUIRE(store.activate_successor(*request).observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(store.install_successor(middle.request)));
+    const auto cursor = require_scan(first, old, 2, std::nullopt, {&first, &middle}, &middle);
+    const auto current = advance_owner(*f, first);
+    auto stale = store.scan_successor_activations(partition, old, 2, cursor);
+    REQUIRE_FALSE(stale);
+    REQUIRE(stale.error().code == "cell.stale_owner");
+    const auto end = require_scan(first, current, 2, cursor, {&last});
+    require_scan(first, current, 2, end, {});
+
+    const auto start = require_scan(first, current, 1, std::nullopt, {&first});
+    require_scan(first, current, 2, start, {&middle, &last}, &middle);
+    middle.request.record.claim.epoch = current;
+    auto proof = store.confirm_successor(middle.request);
+    REQUIRE(proof);
+    REQUIRE(proof->observation == TaskResultInstallationObservation::confirmed);
+    // Filtering must precede LIMIT, and a cursor remains valid after its row is confirmed.
+    require_scan(first, current, 2, std::nullopt, {&first, &last});
+    require_scan(first, current, 1, start, {&last});
+    require_scan(first, current, 2, cursor, {&last});
+}
+
+TEST_CASE("PostgreSQL successor scan truncates before an oversized row and returns it alone on resume",
+          "[integration][cell_pg][successor_installation][successor_recovery]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto first = seed(*f);
+    constexpr std::size_t budget = 16 * 1024 * 1024;
+    // Just one large journal. Both payloads together fit exactly without the canonical batches.
+    auto large = sibling(*f, first, budget - first.record.payload.size());
+    auto last = sibling(*f, first);
+    REQUIRE(first.record.claim.task < large.record.claim.task);
+    REQUIRE(large.record.claim.task < last.record.claim.task);
+    auto bytes = encode_commit_batch(large.proposal);
+    REQUIRE(bytes);
+    REQUIRE(large.record.payload.size() + bytes->size() > budget);
+    for (const auto* request : {&first.request, &large.request, &last.request})
+        REQUIRE(first.store->activate_successor(*request).observation == TaskBoundaryObservation::confirmed);
+    const auto epoch = first.record.claim.epoch;
+    const auto before = require_scan(first, epoch, 64, std::nullopt, {&first});
+    const auto alone = require_scan(first, epoch, 64, before, {&large});
+    const auto end = require_scan(first, epoch, 64, alone, {&last});
+    require_scan(first, epoch, 64, end, {});
 }
 
 TEST_CASE("PostgreSQL successor activation scan pages current proof and excludes confirmed rows",

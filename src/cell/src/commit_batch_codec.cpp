@@ -301,6 +301,13 @@ Result<CommitBatch> decode_commit_batch(std::span<const std::byte> payload) {
 
 Result<InstallCandidateRef> install_candidate_ref(const TaskResultKey& key,
                                                    const CommitBatch& batch) {
+    auto measured = measure_install_candidate_ref(key, batch);
+    if (!measured) return unexpected(measured.error());
+    return measured->ref;
+}
+
+Result<MeasuredInstallCandidateRef> measure_install_candidate_ref(const TaskResultKey& key,
+                                                                 const CommitBatch& batch) {
     try {
         auto encoded = encode_commit_batch(batch);
         if (!encoded) return unexpected(encoded.error());
@@ -330,7 +337,7 @@ Result<InstallCandidateRef> install_candidate_ref(const TaskResultKey& key,
         const auto id_hash = sha256_concat(prefix, *encoded);
         Ulid::Bytes id_bytes{};
         std::copy_n(id_hash.bytes.begin(), id_bytes.size(), id_bytes.begin());
-        return InstallCandidateRef{CommandId::from_bytes(id_bytes), digest};
+        return MeasuredInstallCandidateRef{{CommandId::from_bytes(id_bytes), digest}, encoded->size()};
     } catch (const std::bad_alloc&) {
         return unexpected(err("cell.commit_batch_allocation"));
     } catch (const std::length_error&) {

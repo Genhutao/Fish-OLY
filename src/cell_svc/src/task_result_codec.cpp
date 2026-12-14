@@ -341,11 +341,6 @@ static_assert(116 + successor_binding_bytes <= 256);
 std::uint32_t recovery_version(const TaskKnownResult& v) {
     return v.successor_binding ? task_result_recovery_codec_version : recovery_v1;
 }
-bool valid_binding_refs(const TaskInstallSuccessorBinding& binding) {
-    return !binding.predecessor.id.is_nil() && !binding.predecessor.batch_digest.is_nil() &&
-           !binding.successor.id.is_nil() && !binding.successor.batch_digest.is_nil() &&
-           binding.predecessor != binding.successor;
-}
 
 template <class A, class T> void recovery_fields(A& a, T& v) {
     a(v.claim, v.intent, v.completion, v.journal_record, v.journal_confirmed,
@@ -357,7 +352,7 @@ template <class A, class T> void recovery_fields(A& a, T& v) {
 // Bounds each independently owned component as well as the complete recovery frame.
 const char* measure_recovery(const TaskKnownResult& v, std::size_t& size) {
     if (v.successor_binding && (!v.journal_record || !v.pending_install_confirmation ||
-        !valid_binding_refs(*v.successor_binding))) return "cell_svc.task_result_scope";
+        !v.successor_binding->valid())) return "cell_svc.task_result_scope";
     Writer original;
     original(magic, task_result_codec_version, cell_schema_version, v);
     if (original.error) return original.error;
@@ -428,7 +423,7 @@ const char* read_recovery(Reader& reader, TaskKnownResult& v) {
         TaskInstallSuccessorBinding binding;
         reader(binding);
         if (reader.error) return reader.error;
-        if (!has_journal || !has_pending || !valid_binding_refs(binding))
+        if (!has_journal || !has_pending || !binding.valid())
             return "cell_svc.task_result_scope";
         if (!reader.preflight) v.successor_binding = std::move(binding);
     }
@@ -473,7 +468,7 @@ Result<void> validate_recovery(const TaskKnownResult& v) {
     }
     if (v.successor_binding) {
         const auto& binding = *v.successor_binding;
-        if (!v.journal_record || !v.pending_install_confirmation || !valid_binding_refs(binding))
+        if (!v.journal_record || !v.pending_install_confirmation || !binding.valid())
             return unexpected(err("cell_svc.task_result_scope"));
         const auto& claim = v.journal_record->claim;
         const TaskResultKey key{claim.stream, claim.task, claim.generation, claim.attempt};

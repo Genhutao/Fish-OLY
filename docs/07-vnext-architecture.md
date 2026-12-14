@@ -237,9 +237,13 @@ schema8 永久安装栅栏已通过定向与全量验收：独立 prevention 端
 
 schema9 新增独立 `TaskInstallSuccessorProposalStore` 与不可变后继提案表，每个完整 result key 至多一条提案，以完整 scope、原 journal digest 与精确前驱引用绑定永久 prevented root。首次 retain 验证当前 ACTIVE epoch、完整四版本 head、完整认证身份/摘要及当前权限；精确 replay 在当前权威校验后保留原 batch、guard、创建 epoch 与时间。lookup 仅在上述关系完整有效时返回 absence，错误不转换为 absence。每次操作独占一个连接 lease，UNKNOWN 保留确定性提案引用供原请求核对。提案只保存证据；没有 head 激活、安装资格、runner 自动提案或旧路径豁免，root 的永久禁止与 schema8 proof 继续成立。编译和运行验收证据见 09；唯一安装资格及精确 successor binding 仍待下一协议增量。
 
-schema10 的显式 successor 激活、精确安装及正向确认组件已验收。每个结果键至多一条 activation，引用不可变 proposal 与 prevented root；首次 installed link 在同一业务事务的第一条 DML 前预绑定，最终依赖 proof 核对 journal/task/完整终态 receipt，原 root 永不补装。旧路径保持禁止，runner 不自动采用，fixed pending 不释放。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）、独立六场景和 source schema10 逻辑恢复通过，完整计数与失败修正见 09。SQL 证明精确关联及最终状态，不独立证明 opaque OLYB 的每项业务效果；任意 direct SQL 的完整业务执行证明与 role isolation 不在此片验收内。
+schema10 的显式 successor 激活、精确安装及正向确认组件已验收。每个结果键至多一条 activation，引用不可变 proposal 与 prevented root；首次 installed link 在同一业务事务的第一条 DML 前预绑定，最终依赖 proof 核对 journal/task/完整终态 receipt，原 root 永不补装。旧路径保持禁止，runner 默认不采用，fixed pending 不释放。完整 Release build、联合定向 59/2918633、CTest 18/18（107.41 s）、独立六场景和 source schema10 逻辑恢复通过，完整计数与失败修正见 09。SQL 证明精确关联及最终状态，不独立证明 opaque OLYB 的每项业务效果；任意 direct SQL 的完整业务执行证明与 role isolation 不在此片验收内。
 
-后继恢复前置组件已验收：OLYC v2 在完整 v1 帧后追加固定 96 字节 predecessor/successor 引用，无 binding 仍写原 v1；OLYH v1 承载嵌套 v1/v2 且外层预算不变。独立只读端口提供 exact discovery（proposal-only 为 absence、错误不转 absence）、有界 unconfirmed activation 扫描（包含 installed、排除 confirmed、完整 key cursor）和零 DML 的 exact installation confirmation（不写 confirmed_at）。完整 Release CTest 18/18、958 个用例/9363129 条断言（1 OS 权限跳过），真实 PG 恢复读取 4/215129；schema 未变。runner adoption、fixed pending 退出与文件退役仍未实现。
+后继恢复前置组件已验收：OLYC v2 在完整 v1 帧后追加固定 96 字节 predecessor/successor 引用，无 binding 仍写原 v1；OLYH v1 承载嵌套 v1/v2 且外层预算不变。独立只读端口提供 exact discovery（proposal-only 为 absence、错误不转 absence）、有界 unconfirmed activation 扫描（包含 installed、排除 confirmed、完整 key cursor）和零 DML 的 exact installation confirmation（不写 confirmed_at）。完整 Release CTest 18/18、958 个用例/9363129 条断言（1 OS 权限跳过），恢复读取组合定向 4/215129（3 个真实 PG、1 个模拟端口）；schema 未变。
+
+`TaskRunnerOptions::successor_recovery` 默认关闭，直接开启要求 journal、候选门禁及同一个 TaskStore 的精确候选查询、后继读取和后继安装端口。存储线程也可用 `require_successor_recovery` 开启，启动前在存储车道检查 schema10、权限和当前 epoch。每轮另读至多一页未确认 activation，独立游标与原扫描共用每页数目上限，只有空页重置游标。先验证全页顺序、完整键、累计字节和批次引用，再按可用槽位接管。新 journal 行遇到永久禁止时，精确发现确认尚无 activation 才可释放临时槽。发现失败会保留原证据并独立重试。已有活动项及固定 root 不被替换。
+
+接管后仅向专用端口传递原 journal 和双引用。确认必须同时匹配完整身份、摘要、终态、结果码和结果字节，且包含提交证据和结果版本。已知安装成功时仅重试确认。其余写入观察仍可通过同绑定正向证明完成，旧 owner 则立即停止本轮。未完成项通过 OLYC v2 交接。恢复不执行 prevent、propose、activate 或再次派发。旧 root 的固定批次退出与交接文件退役仍待独立证明。
 
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 

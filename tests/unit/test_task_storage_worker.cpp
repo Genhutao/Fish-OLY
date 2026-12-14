@@ -36,6 +36,10 @@ struct Harness {
     unsigned candidate_scans{};
     unsigned candidate_writes{};
     std::thread::id candidate_lane;
+    bool successor_probe_fail{};
+    bool successor_probe_scoped{};
+    bool successor_probe_ordered{};
+    unsigned successor_scans{};
     bool replay_retained{};
     std::optional<TaskResultRecord> retained_record;
     unsigned fresh_installs{};
@@ -259,7 +263,7 @@ public:
 private:
     std::shared_ptr<Harness> h;
 };
-class CandidateStore final : public JournalStore, public TaskInstallCandidateStore {
+class CandidateStore : public JournalStore, public TaskInstallCandidateStore {
 public:
     explicit CandidateStore(std::shared_ptr<Harness> value)
         : JournalStore(value), h(std::move(value)) {}
@@ -302,16 +306,68 @@ public:
         ++h->candidate_writes;
         return unexpected(err("test.unexpected_candidate_confirm"));
     }
-private:
+protected:
     std::shared_ptr<Harness> h;
 };
+
+// The readiness scan is the only successor operation permitted with an empty store.
+class ReaderStore : public CandidateStore, public TaskInstallSuccessorRecoveryReader {
+public:
+    using CandidateStore::CandidateStore;
+    Result<std::optional<TaskInstallSuccessorDiscovery>> discover_successor_activation(
+        const TaskResultInstallationRequest&) override {
+        throw std::logic_error("unexpected successor discovery");
+    }
+    Result<TaskInstallSuccessorPage> scan_successor_activations(PartitionId partition,
+        OwnerEpoch epoch, std::uint32_t limit, const std::optional<TaskResultKey>& after) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        if (h->successor_scans++ == 0) {
+            h->successor_probe_scoped = partition == partition_for(h->claim.task.stream) &&
+                epoch == OwnerEpoch{1} && limit == 1 && !after;
+            h->successor_probe_ordered = h->journal_scans == 1 && h->candidate_scans == 1 &&
+                !h->claim_entered && h->polls == 0;
+        }
+        if (h->successor_probe_fail)
+            return unexpected(err("cell.schema_upgrade_required", "successors require migration 0010"));
+        return TaskInstallSuccessorPage{};
+    }
+};
+struct LookupPort : TaskInstallCandidateLookup {
+    Result<std::optional<TaskInstallCandidate>> lookup_candidate(
+        const TaskResultInstallationRequest&) override {
+        throw std::logic_error("unexpected candidate lookup");
+    }
+};
+struct SuccessorPort : TaskInstallSuccessorStore {
+    TaskBoundaryOutcome activate_successor(const TaskInstallSuccessorRequest&) override {
+        throw std::logic_error("unexpected successor activation");
+    }
+    Result<std::optional<TaskInstallSuccessorActivation>> lookup_successor_activation(
+        const TaskInstallSuccessorRequest&) override {
+        throw std::logic_error("unexpected successor lookup");
+    }
+    WriteOutcome install_successor(const TaskInstallSuccessorRequest&) override {
+        throw std::logic_error("unexpected successor installation");
+    }
+    Result<TaskResultInstallation> confirm_successor(const TaskInstallSuccessorRequest&) override {
+        throw std::logic_error("unexpected successor confirmation");
+    }
+};
+template<class Base, class... Ports>
+struct WithPorts final : Base, Ports... {
+    using Base::Base;
+};
+using RecoveryStore = WithPorts<ReaderStore, LookupPort, SuccessorPort>;
+
+template<class Store = CandidateStore>
 TaskStoreFactory factory(const std::shared_ptr<Harness>& h) {
     return [h]() -> Result<std::unique_ptr<TaskStore>> {
         {
             std::lock_guard lock(h->mutex);
             h->lane = std::this_thread::get_id();
         }
-        if (h->candidate_mode) return std::unique_ptr<TaskStore>(std::make_unique<CandidateStore>(h));
+        if (h->candidate_mode) return std::unique_ptr<TaskStore>(std::make_unique<Store>(h));
         if (h->journal_mode) return std::unique_ptr<TaskStore>(std::make_unique<JournalStore>(h));
         return std::unique_ptr<TaskStore>(std::make_unique<FakeStore>(h));
     };
@@ -722,6 +778,125 @@ TEST_CASE("TaskStorageWorker candidate readiness is opt-in and probes on the sto
     REQUIRE(h->candidate_writes == 0);
     REQUIRE(h->store_destroyed);
     REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker rejects incomplete successor recovery before the first pump",
+          "[app][task_storage_worker][successor_recovery]") {
+    auto h = std::make_shared<Harness>();
+    h->candidate_mode = true;
+    auto opts = options(*h);
+    opts.require_successor_recovery = true;
+    auto make = factory<RecoveryStore>(h);
+    const char* expected = "";
+    SECTION("journal is required even when the worker journal flag is off") {
+        h->candidate_mode = false;
+        expected = "cell.result_journal_required";
+    }
+    SECTION("journal probe failure stops the remaining probes") {
+        h->journal_probe_fail = true;
+        expected = "test.journal_schema_missing";
+    }
+    SECTION("candidate store is required") {
+        h->candidate_mode = false;
+        h->journal_mode = true;
+        expected = "app.task_candidates_missing";
+    }
+    SECTION("candidate probe failure stops successor readiness") {
+        h->candidate_probe_fail = true;
+        expected = "test.candidate_schema_missing";
+    }
+    SECTION("candidate lookup is required") {
+        make = factory<WithPorts<ReaderStore, SuccessorPort>>(h);
+        expected = "app.task_candidate_lookup_missing";
+    }
+    SECTION("successor recovery reader is required") {
+        make = factory<WithPorts<CandidateStore, LookupPort, SuccessorPort>>(h);
+        expected = "app.task_successor_reader_missing";
+    }
+    SECTION("successor store is required even for an empty scan") {
+        make = factory<WithPorts<ReaderStore, LookupPort>>(h);
+        expected = "app.task_successor_store_missing";
+    }
+    SECTION("old schema fails explicitly without falling back to candidates") {
+        opts.require_successor_recovery = false;
+        opts.runner.successor_recovery = true;
+        h->successor_probe_fail = true;
+        expected = "cell.schema_upgrade_required";
+    }
+    TaskStorageWorker worker(opts, make, std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+    worker.join();
+    const auto* report = worker.stop_report_after_join();
+    REQUIRE(report != nullptr);
+    REQUIRE(report->final.state == TaskStorageState::failed);
+    REQUIRE(report->final.last_error.code == expected);
+    REQUIRE(report->final.pumps == 0);
+    REQUIRE(worker.tick(UnixMillis{2}) == TaskStorageAdmission::closed);
+    REQUIRE(h->successor_scans == (h->successor_probe_fail ? 1u : 0u));
+    if (h->successor_probe_fail) {
+        REQUIRE(report->final.last_error.message == "successors require migration 0010");
+        REQUIRE(h->successor_probe_scoped);
+        REQUIRE(h->successor_probe_ordered);
+    }
+    if (h->journal_probe_fail) REQUIRE(h->candidate_scans == 0);
+    REQUIRE_FALSE(h->claim_entered);
+    REQUIRE(h->starts == 0);
+    REQUIRE(h->candidate_writes == 0);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker probes successor readiness only on explicit opt-in",
+          "[app][task_storage_worker][successor_recovery]") {
+    auto h = std::make_shared<Harness>();
+    h->candidate_mode = true;
+    h->emit_claim = false;
+    auto opts = options(*h);
+    REQUIRE_FALSE(opts.require_successor_recovery);
+    REQUIRE_FALSE(opts.runner.successor_recovery);
+    SECTION("legacy mode ignores optional successor ports") { h->successor_probe_fail = true; }
+    SECTION("candidate mode remains compatible with pre-0010 schemas") {
+        opts.require_install_candidates = true;
+        h->successor_probe_fail = true;
+    }
+    SECTION("worker opt-in implies candidate and journal readiness") {
+        opts.require_successor_recovery = true;
+    }
+    SECTION("runner opt-in implies candidate and journal readiness") {
+        opts.runner.successor_recovery = true;
+    }
+    const bool enabled = opts.require_successor_recovery || opts.runner.successor_recovery;
+    cell_svc::TaskRunnerOptions observed;
+    TaskStorageWorker worker(opts, factory<RecoveryStore>(h), std::make_unique<FakeExecutor>(h),
+        nullptr, [&](TaskStore&, const cell_svc::TaskRunnerOptions& config) {
+            observed = config;
+            return std::make_unique<DummyRevalidator>();
+        });
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->claim_entered; }));
+    REQUIRE(worker.snapshot().state == TaskStorageState::running);
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    worker.join();
+    REQUIRE(stopped.get().final.state == TaskStorageState::stopped);
+    REQUIRE(stopped.get().final.last_error.code.empty());
+    REQUIRE(observed.successor_recovery == enabled);
+    if (enabled) {
+        REQUIRE(observed.journal_required);
+        REQUIRE(observed.candidate_required);
+        REQUIRE(h->candidate_probe_scoped);
+        REQUIRE(h->successor_scans >= 1);
+        REQUIRE(h->successor_probe_scoped);
+        REQUIRE(h->successor_probe_ordered);
+        REQUIRE(h->lane != std::this_thread::get_id());
+    } else {
+        REQUIRE(h->successor_scans == 0);
+    }
+    REQUIRE(h->starts == 0);
+    REQUIRE(h->candidate_writes == 0);
     REQUIRE_FALSE(h->lane_violation);
 }
 

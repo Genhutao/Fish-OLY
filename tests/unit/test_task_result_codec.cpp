@@ -881,6 +881,10 @@ TEST_CASE("Recovery v2 rejects incomplete nil equal and noncanonical successor b
     reject([](auto& v) { v.successor_binding->successor.id = CommandId{}; });
     reject([](auto& v) { v.successor_binding->successor.batch_digest = ContentId{}; });
     reject([](auto& v) { v.successor_binding->predecessor = v.successor_binding->successor; });
+    reject([](auto& v) { v.successor_binding->predecessor.id = v.successor_binding->successor.id; });
+    reject([](auto& v) {
+        v.successor_binding->predecessor.batch_digest = v.successor_binding->successor.batch_digest;
+    });
     reject([](auto& v) { v.successor_binding->successor.id = id<CommandId>(902); });
     reject([](auto& v) { v.successor_binding->successor.batch_digest.bytes[0] ^= std::byte{1}; });
     // Identity/digest remain valid, but a changed fresh batch requires a new canonical ref.

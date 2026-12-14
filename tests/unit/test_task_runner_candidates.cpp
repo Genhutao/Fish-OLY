@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -328,7 +329,7 @@ public:
     bool include_installed{true};
 };
 
-class LookupCandidateFake final : public CandidateFake, public TaskInstallCandidateLookup {
+class LookupCandidateFake : public CandidateFake, public TaskInstallCandidateLookup {
 public:
     Result<std::optional<TaskInstallCandidate>> lookup_candidate(
         const TaskResultInstallationRequest& request) override {
@@ -368,6 +369,11 @@ public:
     bool has_capacity() const noexcept override { return true; }
     cell_svc::TaskPreparation prepare(const TaskClaim&) override {
         cell_svc::TaskPreparation prepared;
+        if (rejection) {
+            prepared.kind = cell_svc::TaskPreparation::Kind::rejected;
+            prepared.rejection = *rejection;
+            return prepared;
+        }
         prepared.kind = cell_svc::TaskPreparation::Kind::dispatch;
         prepared.intent.supplier = "candidate-test";
         prepared.intent.effect_key = "effect-11";
@@ -391,6 +397,7 @@ public:
     void request_cancel(const StreamKey&, TaskId, Generation) noexcept override {}
 
     std::uint32_t starts{};
+    std::optional<CommitBatch> rejection;
     std::deque<cell_svc::TaskCompletion> completions;
 };
 
@@ -1220,4 +1227,765 @@ TEST_CASE("never-install journal cursor wraps to new work with bounded partition
     REQUIRE(store.direct_installs == 0);
     REQUIRE(executor.starts == 0);
     REQUIRE(runner->locally_drained());
+}
+
+namespace {
+
+// Drive journal discovery and activation scans independently, including short pages.
+struct SuccessorReads : TaskInstallSuccessorRecoveryReader {
+    Result<std::optional<TaskInstallSuccessorDiscovery>> discover_successor_activation(
+        const TaskResultInstallationRequest& request) override {
+        discoveries.push_back(request);
+        if (throw_on_discovery) throw std::runtime_error("successor discovery exception");
+        if (discovery_error) return unexpected(*discovery_error);
+        return discovery;
+    }
+    Result<TaskInstallSuccessorPage> scan_successor_activations(
+        PartitionId partition, OwnerEpoch epoch, std::uint32_t limit,
+        const std::optional<TaskResultKey>& after) override {
+        scans.push_back({partition, epoch, limit, after});
+        if (pages.empty()) return TaskInstallSuccessorPage{};
+        auto page = std::move(pages.front());
+        pages.pop_front();
+        return page;
+    }
+    struct Scan {
+        PartitionId partition;
+        OwnerEpoch epoch;
+        std::uint32_t limit;
+        std::optional<TaskResultKey> after;
+    };
+    std::vector<Scan> scans;
+    std::deque<TaskInstallSuccessorPage> pages;
+    std::vector<TaskResultInstallationRequest> discoveries;
+    std::optional<TaskInstallSuccessorDiscovery> discovery;
+    std::optional<Error> discovery_error;
+    bool throw_on_discovery{};
+};
+
+struct SuccessorWrites : TaskInstallSuccessorStore {
+    TaskBoundaryOutcome activate_successor(const TaskInstallSuccessorRequest&) override {
+        ++activations;
+        return confirmed_boundary();
+    }
+    Result<std::optional<TaskInstallSuccessorActivation>> lookup_successor_activation(
+        const TaskInstallSuccessorRequest&) override { return activation; }
+    WriteOutcome install_successor(const TaskInstallSuccessorRequest& request) override {
+        installs.push_back(request);
+        if (throw_on_install) throw std::runtime_error("successor install exception");
+        if (install_failure) return *install_failure;
+        return installed;
+    }
+    Result<TaskResultInstallation> confirm_successor(
+        const TaskInstallSuccessorRequest& request) override {
+        confirmations.push_back(request);
+        if (activation && !activation->candidate.installed &&
+            activation->candidate.batch.guard.epoch == request.record.claim.epoch)
+            REQUIRE_FALSE(installs.empty());
+        if (throw_on_confirm) throw std::runtime_error("successor confirm exception");
+        if (confirm_error) return unexpected(*confirm_error);
+        return proof;
+    }
+    std::optional<TaskInstallSuccessorActivation> activation;
+    std::uint32_t activations{};
+    std::vector<TaskInstallSuccessorRequest> installs, confirmations;
+    ConfirmedReceipt installed;
+    std::optional<WriteOutcome> install_failure;
+    bool throw_on_install{}, throw_on_confirm{};
+    std::optional<Error> confirm_error;
+    TaskResultInstallation proof;
+};
+
+struct SuccessorFake final : LookupCandidateFake, SuccessorReads, SuccessorWrites,
+                             TaskInstallSuccessorProposalStore {
+    TaskInstallCandidateOutcome retain_successor_proposal(const TaskResultRecord&,
+        const InstallCandidateRef&, const CommitBatch&) override {
+        ++proposal_retains;
+        return TaskInstallCandidateOutcome{not_committed_boundary(), std::nullopt};
+    }
+    Result<std::optional<TaskInstallCandidate>> lookup_successor_proposal(
+        const TaskInstallCandidateRequest&) override { return proposal; }
+    std::optional<TaskInstallCandidate> proposal;
+    std::uint32_t proposal_retains{};
+};
+
+void require_record(const TaskResultRecord& actual, const TaskResultRecord& expected) {
+    REQUIRE(same_key(result_key(actual), result_key(expected)));
+    REQUIRE(actual.claim.epoch == expected.claim.epoch);
+    REQUIRE(actual.codec_version == expected.codec_version);
+    REQUIRE(actual.payload == expected.payload);
+    REQUIRE(actual.payload_digest == expected.payload_digest);
+}
+
+struct SuccessorFixture {
+    const StreamKey stream{id<TenantId>(55), id<StreamId>(56)};
+    const TaskClaim claim = claim_for(stream);
+    cell_svc::TaskRunnerOptions options = options_for(stream);
+    SuccessorFake store;
+    RunnerExecutor executor;
+    CountingRevalidator revalidator;
+    TaskInstallSuccessorDiscovery row;
+
+    explicit SuccessorFixture(bool installed = false, std::optional<OwnerEpoch> saved_epoch = std::nullopt) {
+        options.journal_required = true;
+        options.candidate_required = true;
+        options.successor_recovery = true;
+        options.owner_epoch = OwnerEpoch{7};
+        auto record = record_for(claim);
+        record.claim.epoch = options.owner_epoch;
+        auto saved = fresh_for(claim);
+        saved.guard.epoch = saved_epoch.value_or(installed ? OwnerEpoch{2} : options.owner_epoch);
+        saved.result_code = "activated-successor";
+        row.predecessor = candidate_for(record, batch_for(claim)).candidate;
+        auto& activation = row.activation;
+        activation.candidate = candidate_for(record, saved, installed);
+        activation.candidate.created_epoch = saved.guard.epoch;
+        activation.activation_epoch = saved.guard.epoch;
+        activation.activated_at = UnixMillis{410};
+        if (installed) {
+            activation.installed_epoch = saved.guard.epoch;
+            activation.installed_at = UnixMillis{450};
+        }
+        store.activation = activation;
+        auto& receipt = store.installed.receipt;
+        receipt.identity = saved.identity;
+        receipt.digest = saved.digest;
+        receipt.state = saved.terminal_state;
+        receipt.terminal_at = UnixMillis{450};
+        receipt.result_version = saved.guard.expected;
+        receipt.result_code = saved.result_code;
+        receipt.result = saved.result;
+        store.installed.evidence = {Durability::local_flush, "successor-db", Generation{3}, "0/BEEF"};
+        store.proof.observation = TaskResultInstallationObservation::confirmed;
+        store.proof.receipt = receipt;
+        store.proof.evidence = store.installed.evidence;
+    }
+    auto open() {
+        return cell_svc::TaskRunner::open(options, store, executor, &store, &revalidator);
+    }
+    void journal_only() {
+        store.outstanding.push_back(record_for(claim));
+        store.never_install_keys.push_back(result_key(row.activation.candidate.record));
+        store.discovery = row;
+    }
+    void scan_only() {
+        store.pages.push_back({{row}, result_key(row.activation.candidate.record)});
+    }
+    void require_no_fallback() const {
+        REQUIRE(store.activations == 0);
+        REQUIRE(store.proposal_retains == 0);
+        REQUIRE(store.candidate_retains == 0);
+        REQUIRE(store.install_requests.empty());
+        REQUIRE(store.confirm_requests.empty());
+        REQUIRE(store.direct_installs == 0);
+        REQUIRE(revalidator.calls == 0);
+        REQUIRE(executor.starts == 0);
+    }
+    void require_discovery_requests() const {
+        REQUIRE_FALSE(store.discoveries.empty());
+        const auto original = batch_for(claim);
+        for (const auto& request : store.discoveries) {
+            require_record(request.record, row.activation.candidate.record);
+            REQUIRE(request.identity.key == original.identity.key);
+            REQUIRE(request.identity.format == original.identity.format);
+            REQUIRE(request.identity.issuer_generation == original.identity.issuer_generation);
+            REQUIRE(request.identity.issued_at == original.identity.issued_at);
+            REQUIRE(request.identity.admission_until == original.identity.admission_until);
+            REQUIRE(request.identity.authentication == original.identity.authentication);
+            REQUIRE(request.digest == original.digest);
+        }
+    }
+    void require_exact_requests() const {
+        const auto check = [&](const TaskInstallSuccessorRequest& request) {
+            require_record(request.record, row.activation.candidate.record);
+            REQUIRE(request.predecessor == row.predecessor);
+            REQUIRE(request.successor == row.activation.candidate.candidate);
+        };
+        for (const auto& request : store.installs) check(request);
+        for (const auto& request : store.confirmations) check(request);
+        require_no_fallback();
+    }
+    void require_pending(cell_svc::TaskRunner& runner) const {
+        REQUIRE(runner.pending_results() == 1);
+        const auto handoff = runner.take_handoff();
+        REQUIRE(handoff.unresolved_claims.size() == 1);
+        const auto& ref = handoff.unresolved_claims.front();
+        REQUIRE(ref.stream == stream);
+        REQUIRE(ref.task == claim.task.id);
+        REQUIRE(ref.epoch == options.owner_epoch);
+        REQUIRE(ref.generation == claim.generation);
+        REQUIRE(ref.attempt == claim.task.attempt);
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE(known.requires_revalidation);
+        REQUIRE(known.journal_confirmed);
+        REQUIRE(known.journal_record);
+        require_record(*known.journal_record, row.activation.candidate.record);
+        const auto original = cell_svc::encode_task_known_result(known);
+        REQUIRE(original);
+        REQUIRE(*original == row.activation.candidate.record.payload);
+        REQUIRE(known.pending_install_confirmation);
+        require_same_batch(*known.pending_install_confirmation, row.activation.candidate.batch);
+        REQUIRE(known.successor_binding);
+        REQUIRE(known.successor_binding->predecessor == row.predecessor);
+        REQUIRE(known.successor_binding->successor == row.activation.candidate.candidate);
+        require_exact_requests();
+    }
+};
+
+} // namespace
+
+TEST_CASE("successor recovery is explicitly enabled and requires both gates and all ports",
+          "[cell_svc][task_runner][candidate][successor_recovery][config]") {
+    static_assert(std::is_same_v<decltype(cell_svc::TaskRunnerOptions::successor_recovery), bool>);
+    SuccessorFixture f;
+    SECTION("default ignores both discovery and scan even when the ports exist") {
+        const auto defaults = options_for(f.stream);
+        REQUIRE_FALSE(defaults.successor_recovery);
+        f.options.successor_recovery = defaults.successor_recovery;
+        f.journal_only();
+        f.scan_only();
+        auto runner = f.open();
+        REQUIRE(runner);
+        REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+        REQUIRE(f.store.scans.empty());
+        REQUIRE(f.store.discoveries.empty());
+        REQUIRE(f.store.installs.empty());
+        REQUIRE(f.store.confirmations.empty());
+        f.require_no_fallback();
+    }
+    SECTION("both gates are mandatory even with a complete adapter") {
+        if (GENERATE(false, true)) f.options.journal_required = false;
+        else f.options.candidate_required = false;
+        REQUIRE_FALSE(f.open());
+    }
+    SECTION("missing journal") {
+        REQUIRE_FALSE(cell_svc::TaskRunner::open(f.options, f.store, f.executor));
+    }
+    SECTION("missing recovery reader") {
+        struct WithoutReads : LookupCandidateFake, SuccessorWrites {} store;
+        REQUIRE_FALSE(cell_svc::TaskRunner::open(f.options, store, f.executor, &store));
+    }
+    SECTION("missing successor store") {
+        struct WithoutWrites : LookupCandidateFake, SuccessorReads {} store;
+        REQUIRE_FALSE(cell_svc::TaskRunner::open(f.options, store, f.executor, &store));
+    }
+    SECTION("missing root lookup") {
+        struct WithoutLookup : CandidateFake, SuccessorReads, SuccessorWrites {} store;
+        REQUIRE_FALSE(cell_svc::TaskRunner::open(f.options, store, f.executor, &store));
+    }
+}
+
+TEST_CASE("never-install journal discovery requires an explicit successor activation",
+          "[cell_svc][task_runner][candidate][successor_recovery][journal]") {
+    SuccessorFixture f;
+    f.journal_only();
+    f.store.discovery.reset();
+    f.store.activation.reset();
+    f.store.proposal = f.row.activation.candidate;
+    SECTION("proposal alone leaves the slot free") {}
+    SECTION("discovery failure never authorizes installation") {
+        f.store.discovery_error = err("test.discovery_io");
+    }
+    SECTION("ordinary lookup errors do not authorize discovery") {
+        f.store.never_install_keys.clear();
+        f.store.lookup_error = err("test.lookup_io");
+        f.store.discovery = f.row;
+    }
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE_FALSE(f.store.lookup_requests.empty());
+    REQUIRE(f.store.discoveries.empty() == f.store.lookup_error.has_value());
+    if (!f.store.discovery_error && !f.store.lookup_error) REQUIRE(runner->locally_drained());
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    f.require_no_fallback();
+}
+
+TEST_CASE("never-install discovery uses the exact journal and authenticated origin",
+          "[cell_svc][task_runner][candidate][successor_recovery][journal]") {
+    const auto state = GENERATE(0, 1, 2); // activated, installed, confirmed
+    SuccessorFixture f(state != 0);
+    if (state == 2) f.row.activation.confirmed_at = UnixMillis{480};
+    f.journal_only();
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 1);
+    REQUIRE_FALSE(f.store.lookup_requests.empty());
+    f.require_discovery_requests();
+    REQUIRE(f.store.installs.size() == (state == 0 ? 1u : 0u));
+    REQUIRE(f.store.confirmations.size() == 1);
+    f.require_exact_requests();
+    REQUIRE(runner->locally_drained());
+}
+
+TEST_CASE("successor scan uses its own bounded cursor and wraps only after an empty page",
+          "[cell_svc][task_runner][candidate][successor_recovery][cursor]") {
+    const bool installed = GENERATE(false, true);
+    SuccessorFixture f(installed);
+    f.options.max_retained_results_per_pump = 2;
+    f.scan_only(); // Short page. The journal is scanning unrelated prevented roots.
+    for (auto task : {81u, 82u}) {
+        auto claim = f.claim;
+        claim.task.id = id<TaskId>(task);
+        f.store.outstanding.push_back(record_for(claim));
+        f.store.never_install_keys.push_back(result_key(f.store.outstanding.back()));
+    }
+    auto runner = f.open();
+    REQUIRE(runner);
+    std::uint32_t completed = 0;
+    for (int tick = 1; tick <= 6 && f.store.scans.size() < 3; ++tick) {
+        const auto before = f.store.scans.size();
+        completed += runner->pump(UnixMillis{tick}).completed;
+        REQUIRE(f.store.scans.size() <= before + 1);
+    }
+    REQUIRE(completed == 1);
+    REQUIRE(f.store.scans.size() == 3);
+    for (const auto& scan : f.store.scans) {
+        REQUIRE(scan.partition == f.options.partition);
+        REQUIRE(scan.epoch == f.options.owner_epoch);
+        REQUIRE(scan.limit == f.options.max_retained_results_per_pump);
+    }
+    REQUIRE_FALSE(f.store.scans[0].after);
+    REQUIRE(f.store.scans[1].after);
+    REQUIRE(same_key(*f.store.scans[1].after, result_key(f.row.activation.candidate.record)));
+    REQUIRE_FALSE(f.store.scans[2].after);
+    REQUIRE(f.store.journal_cursors.size() >= 2);
+    REQUIRE(f.store.journal_cursors[1]);
+    REQUIRE(same_key(*f.store.journal_cursors[1], f.store.never_install_keys.back()));
+    REQUIRE(f.store.installs.size() == (installed ? 0u : 1u));
+    REQUIRE(f.store.confirmations.size() == 1);
+    f.require_exact_requests();
+    REQUIRE(runner->locally_drained());
+}
+
+TEST_CASE("an uninstalled old-epoch successor only seeks proof and leaves other work runnable",
+          "[cell_svc][task_runner][candidate][successor_recovery][liveness][handoff]") {
+    SuccessorFixture f(false, OwnerEpoch{2});
+    if (GENERATE(false, true)) f.journal_only();
+    else f.scan_only();
+    f.store.install_failure = NotCommitted{err("cell.stale_owner")};
+    f.store.proof = {};
+    f.store.proof.reason = err("cell.successor_installation_unproven");
+    auto runner = f.open();
+    REQUIRE(runner);
+    const auto first = runner->pump(UnixMillis{1});
+    REQUIRE(first.last_error.code != "cell.stale_owner");
+    REQUIRE(first.completed == 0);
+    REQUIRE(f.store.installs.empty());
+    REQUIRE_FALSE(f.store.confirmations.empty());
+    f.require_exact_requests();
+    REQUIRE(runner->pending_results() == 1);
+
+    f.store.outstanding.clear(); // Retry the local binding without a fresh discovery.
+    const auto before = f.store.confirmations.size();
+    SECTION("the retry preserves every saved byte and both references") {
+        const auto retry = runner->pump(UnixMillis{2});
+        REQUIRE(retry.last_error.code != "cell.stale_owner");
+        REQUIRE(f.store.confirmations.size() > before);
+        REQUIRE(f.store.installs.empty());
+        f.require_pending(*runner);
+    }
+    SECTION("an unrelated installed root can finish during the retry") {
+        auto other = f.claim;
+        other.task.id = id<TaskId>(93);
+        other.task.origin = id<CommandId>(94);
+        auto record = record_for(other);
+        record.claim.epoch = f.options.owner_epoch;
+        f.store.candidates.push_back(candidate_for(record, batch_for(other), true));
+        const auto retry = runner->pump(UnixMillis{2});
+        REQUIRE(retry.last_error.code != "cell.stale_owner");
+        REQUIRE(retry.completed == 1);
+        REQUIRE(f.store.confirmations.size() > before);
+        REQUIRE(f.store.installs.empty());
+        REQUIRE(f.store.confirm_requests.size() == 1);
+        require_record(f.store.confirm_requests.front().record, record);
+        REQUIRE(runner->pending_results() == 1);
+        REQUIRE(f.revalidator.calls == 0);
+        REQUIRE(f.executor.starts == 0);
+    }
+}
+
+TEST_CASE("scan and journal count one outstanding successor when confirmation fails",
+          "[cell_svc][task_runner][candidate][successor_recovery][journal]") {
+    SuccessorFixture f;
+    f.scan_only();
+    f.journal_only();
+    f.store.install_failure = UnknownCommit{batch_for(f.claim).identity.key, err("test.unknown")};
+    f.store.proof = {};
+    f.store.proof.reason = err("cell.successor_installation_unproven");
+    auto runner = f.open();
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(f.store.pages.empty());
+    REQUIRE(f.store.journal_scans > 0);
+    REQUIRE_FALSE(f.store.installs.empty());
+    REQUIRE_FALSE(f.store.confirmations.empty());
+    REQUIRE(stats.completed == 0);
+    REQUIRE(stats.retained_outstanding == 1);
+    f.require_pending(*runner);
+}
+
+TEST_CASE("successor activation must preserve the creation epoch of its saved guard",
+          "[cell_svc][task_runner][candidate][successor_recovery][scope]") {
+    SuccessorFixture f;
+    f.row.activation.candidate.created_epoch = OwnerEpoch{6};
+    if (GENERATE(false, true)) f.journal_only();
+    else f.scan_only();
+    auto runner = f.open();
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(stats.errors > 0);
+    REQUIRE(stats.completed == 0);
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    f.require_no_fallback();
+    const auto handoff = runner->take_handoff();
+    for (const auto& known : handoff.known_results) {
+        REQUIRE_FALSE(known.successor_binding);
+        REQUIRE_FALSE(known.pending_install_confirmation);
+    }
+}
+
+TEST_CASE("successor recovery rejects malformed activation pages before installation",
+          "[cell_svc][task_runner][candidate][successor_recovery][scope]") {
+    SuccessorFixture f(true);
+    f.scan_only();
+    auto& page = f.store.pages.front();
+    auto& row = page.activations.front();
+    auto& activation = row.activation;
+    auto& candidate = activation.candidate;
+    SECTION("missing cursor") { page.next.reset(); }
+    SECTION("cursor differs only in attempt") { page.next->attempt = Attempt{2}; }
+    SECTION("confirmed rows belong only in discovery") { activation.confirmed_at = UnixMillis{480}; }
+    SECTION("invalid activation epoch") { activation.activation_epoch = OwnerEpoch{0}; }
+    SECTION("invalid activation time") { activation.activated_at = UnixMillis{-1}; }
+    SECTION("missing installed epoch") { activation.installed_epoch.reset(); }
+    SECTION("missing installed time") { activation.installed_at.reset(); }
+    SECTION("uninstalled with install metadata") { candidate.installed = false; }
+    SECTION("predecessor equals successor") { row.predecessor = candidate.candidate; }
+    SECTION("wrong saved reference") { candidate.candidate.batch_digest.bytes[0] ^= std::byte{1}; }
+    SECTION("wrong original evidence") { candidate.record.payload_digest.bytes[0] ^= std::byte{1}; }
+    SECTION("different authenticated origin with a valid reference") {
+        candidate.batch.identity.authentication.bytes[0] ^= std::byte{1};
+        candidate.candidate = candidate_for(candidate.record, candidate.batch).candidate;
+    }
+    auto runner = f.open();
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(stats.errors > 0);
+    REQUIRE(stats.completed == 0);
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    REQUIRE(runner->locally_drained());
+    f.require_no_fallback();
+}
+
+TEST_CASE("successor discovery rejects different original evidence under the same result key",
+          "[cell_svc][task_runner][candidate][successor_recovery][scope]") {
+    SuccessorFixture f;
+    f.journal_only();
+    auto altered = known_for(f.claim);
+    altered.intent.effect_key = "another-effect";
+    auto payload = cell_svc::encode_task_known_result(altered);
+    REQUIRE(payload);
+    auto& record = f.store.discovery->activation.candidate.record;
+    record.payload = std::move(*payload);
+    record.payload_digest = sha256(record.payload);
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE_FALSE(f.store.discoveries.empty());
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    f.require_no_fallback();
+}
+
+TEST_CASE("successor unknown and not-committed installs keep the exact binding until proof",
+          "[cell_svc][task_runner][candidate][successor_recovery][handoff]") {
+    const bool unknown = GENERATE(false, true);
+    SuccessorFixture f;
+    f.scan_only();
+    if (unknown) {
+        f.store.install_failure = UnknownCommit{batch_for(f.claim).identity.key, err("test.unknown")};
+    } else {
+        f.store.install_failure = NotCommitted{err("test.not_committed")};
+    }
+    const auto proof = f.store.proof;
+    f.store.proof = {};
+    f.store.proof.reason = err("cell.successor_installation_unproven");
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE_FALSE(f.store.installs.empty());
+    REQUIRE(runner->pending_results() == 1);
+    SECTION("handoff before proof") {
+        f.require_pending(*runner);
+    }
+    SECTION("confirmation alone resolves it after the row leaves both scans") {
+        // Keep returning the same unsuccessful write outcome, even if a retry is attempted.
+        f.store.proof = proof;
+        const auto before = f.store.confirmations.size();
+        REQUIRE(runner->pump(UnixMillis{2}).completed == 1);
+        REQUIRE(f.store.confirmations.size() > before);
+        f.require_exact_requests();
+        REQUIRE(runner->locally_drained());
+        REQUIRE(runner->take_handoff().known_results.empty());
+    }
+}
+
+TEST_CASE("successor installation and confirmation exceptions preserve exact handoff",
+          "[cell_svc][task_runner][candidate][successor_recovery][exception][handoff]") {
+    SuccessorFixture f;
+    f.journal_only();
+    SECTION("install throws") { f.store.throw_on_install = true; }
+    SECTION("confirmation throws after successful install") { f.store.throw_on_confirm = true; }
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE_THROWS_AS(runner->pump(UnixMillis{1}), std::runtime_error);
+    REQUIRE_FALSE(f.store.installs.empty());
+    if (f.store.throw_on_confirm) REQUIRE_FALSE(f.store.confirmations.empty());
+    f.require_pending(*runner);
+}
+
+TEST_CASE("successor confirmation failure retries only confirmation after a successful install",
+          "[cell_svc][task_runner][candidate][successor_recovery][retry]") {
+    SuccessorFixture f;
+    f.scan_only();
+    f.store.confirm_error = err("test.confirm_io");
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE(f.store.installs.size() == 1);
+    REQUIRE_FALSE(f.store.confirmations.empty());
+    SECTION("handoff after confirmation error") { f.require_pending(*runner); }
+    SECTION("retry without rediscovery or reinstallation") {
+        f.store.confirm_error.reset();
+        const auto before = f.store.confirmations.size();
+        REQUIRE(runner->pump(UnixMillis{2}).completed == 1);
+        REQUIRE(f.store.confirmations.size() > before);
+        REQUIRE(f.store.installs.size() == 1);
+        REQUIRE(runner->locally_drained());
+        f.require_exact_requests();
+    }
+}
+
+TEST_CASE("only complete and exact successor proof releases an installed binding",
+          "[cell_svc][task_runner][candidate][successor_recovery][proof][handoff]") {
+    SuccessorFixture f(true);
+    f.scan_only();
+    auto& proof = f.store.proof;
+    SECTION("unresolved despite receipt") {
+        proof.observation = TaskResultInstallationObservation::unresolved;
+    }
+    SECTION("no receipt") { proof.receipt.reset(); }
+    SECTION("no evidence") { proof.evidence.reset(); }
+    SECTION("wrong key") { proof.receipt->identity.key.command = id<CommandId>(333); }
+    SECTION("wrong format") { ++proof.receipt->identity.format; }
+    SECTION("wrong issuer") { proof.receipt->identity.issuer_generation = Generation{9}; }
+    SECTION("wrong issue time") { proof.receipt->identity.issued_at = UnixMillis{101}; }
+    SECTION("wrong admission window") { proof.receipt->identity.admission_until = UnixMillis{9999}; }
+    SECTION("wrong authentication") { proof.receipt->identity.authentication.bytes[0] ^= std::byte{1}; }
+    SECTION("wrong digest") { proof.receipt->digest.hash.bytes[0] ^= std::byte{1}; }
+    SECTION("nonterminal") { proof.receipt->state = CommandState::accepted; }
+    SECTION("other terminal state") { proof.receipt->state = CommandState::denied; }
+    SECTION("missing terminal time") { proof.receipt->terminal_at.reset(); }
+    SECTION("missing result version") { proof.receipt->result_version.reset(); }
+    SECTION("pending reconciliation") { proof.receipt->reconciliation_pending = true; }
+    SECTION("original result code") { proof.receipt->result_code = batch_for(f.claim).result_code; }
+    SECTION("original result bytes") { proof.receipt->result = batch_for(f.claim).result; }
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE(f.store.installs.empty());
+    REQUIRE_FALSE(f.store.confirmations.empty());
+    f.require_pending(*runner);
+}
+
+TEST_CASE("failed successor discovery retains original evidence for handoff or rediscovery",
+          "[cell_svc][task_runner][candidate][successor_recovery][journal][handoff]") {
+    SuccessorFixture f;
+    f.journal_only();
+    f.store.throw_on_discovery = GENERATE(false, true);
+    if (!f.store.throw_on_discovery) f.store.discovery_error = err("test.discovery_io");
+    auto runner = f.open();
+    REQUIRE(runner);
+    if (f.store.throw_on_discovery) {
+        REQUIRE_THROWS_AS(runner->pump(UnixMillis{1}), std::runtime_error);
+    } else {
+        REQUIRE(runner->pump(UnixMillis{1}).errors > 0);
+    }
+    REQUIRE(runner->pending_results() == 1);
+    f.require_discovery_requests();
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    f.require_no_fallback();
+    SECTION("no binding before authoritative discovery") {
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.unresolved_claims.size() == 1);
+        REQUIRE(handoff.unresolved_claims.front().task == f.claim.task.id);
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE(known.journal_confirmed);
+        REQUIRE(known.requires_revalidation);
+        REQUIRE(known.journal_record);
+        require_record(*known.journal_record, f.row.activation.candidate.record);
+        REQUIRE_FALSE(known.pending_install_confirmation);
+        REQUIRE_FALSE(known.successor_binding);
+    }
+    SECTION("authoritative absence on retry releases the discovery slot") {
+        f.store.outstanding.clear();
+        f.store.throw_on_discovery = false;
+        f.store.discovery_error.reset();
+        f.store.discovery.reset();
+        f.store.activation.reset();
+        const auto before = f.store.discoveries.size();
+        REQUIRE(runner->pump(UnixMillis{2}).completed == 0);
+        REQUIRE(f.store.discoveries.size() > before);
+        f.require_discovery_requests();
+        REQUIRE(f.store.installs.empty());
+        REQUIRE(f.store.confirmations.empty());
+        f.require_no_fallback();
+        REQUIRE(runner->locally_drained());
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.known_results.empty());
+        REQUIRE(handoff.unresolved_claims.empty());
+    }
+    SECTION("retry exact discovery even if the journal no longer lists the result") {
+        f.store.outstanding.clear();
+        f.store.throw_on_discovery = false;
+        f.store.discovery_error.reset();
+        const auto before = f.store.discoveries.size();
+        REQUIRE(runner->pump(UnixMillis{2}).completed == 1);
+        REQUIRE(f.store.discoveries.size() > before);
+        f.require_discovery_requests();
+        REQUIRE(f.store.installs.size() == 1);
+        REQUIRE(f.store.confirmations.size() == 1);
+        f.require_exact_requests();
+        REQUIRE(runner->locally_drained());
+    }
+}
+
+TEST_CASE("absent discovery on retry releases only its slot alongside a running task or fixed root",
+          "[cell_svc][task_runner][candidate][successor_recovery][liveness][handoff]") {
+    const bool fixed_root = GENERATE(false, true);
+    SuccessorFixture f;
+    auto other = f.claim;
+    other.task.id = id<TaskId>(95);
+    other.task.origin = id<CommandId>(96);
+    auto record = record_for(other);
+    record.claim.epoch = f.options.owner_epoch;
+    auto batch = fresh_for(other);
+    batch.guard.epoch = f.options.owner_epoch;
+    auto root = candidate_for(record, batch);
+    root.created_epoch = batch.guard.epoch;
+    if (fixed_root) {
+        f.store.candidates.push_back(root);
+        for (int i = 0; i < 3; ++i)
+            f.store.install_outcomes.push_back(UnknownCommit{batch.identity.key, err("test.root_unknown")});
+    } else {
+        f.store.due.push_back(other);
+    }
+    auto runner = f.open();
+    REQUIRE(runner);
+    runner->pump(UnixMillis{1});
+    REQUIRE(runner->in_flight() == 1);
+    f.executor.completions.clear(); // Keep the running dispatch open.
+    f.store.hide_candidates = true;
+    f.journal_only();
+    f.store.discovery_error = err("test.discovery_io");
+    runner->pump(UnixMillis{2});
+    REQUIRE(runner->in_flight() == 2);
+    const auto before = f.store.discoveries.size();
+    REQUIRE(before > 0);
+
+    f.store.outstanding.clear();
+    f.store.discovery_error.reset();
+    f.store.discovery.reset();
+    f.store.activation.reset();
+    REQUIRE(runner->pump(UnixMillis{3}).completed == 0);
+    REQUIRE(f.store.discoveries.size() > before);
+    f.require_discovery_requests();
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    REQUIRE(f.revalidator.calls == 0);
+    REQUIRE(f.executor.starts == (fixed_root ? 0u : 1u));
+    REQUIRE(runner->in_flight() == 1);
+    const auto handoff = runner->take_handoff();
+    REQUIRE(handoff.unresolved_claims.size() == 1);
+    REQUIRE(handoff.unresolved_claims.front().task == other.task.id);
+    REQUIRE(handoff.known_results.size() == (fixed_root ? 1u : 0u));
+    if (fixed_root) {
+        const auto& known = handoff.known_results.front();
+        REQUIRE_FALSE(known.successor_binding);
+        REQUIRE(known.journal_record);
+        require_record(*known.journal_record, record);
+        REQUIRE(known.pending_install_confirmation);
+        require_same_batch(*known.pending_install_confirmation, batch);
+    }
+}
+
+TEST_CASE("a new prepare rejection does not retry another owned successor twice in one pump",
+          "[cell_svc][task_runner][candidate][successor_recovery][retry]") {
+    SuccessorFixture f(true);
+    f.scan_only();
+    f.store.confirm_error = err("test.confirm_io");
+    auto runner = f.open();
+    REQUIRE(runner);
+    runner->pump(UnixMillis{1});
+    REQUIRE(runner->pending_results() == 1);
+    const auto before = f.store.confirmations.size();
+    REQUIRE(before > 0);
+    auto other = f.claim;
+    other.task.id = id<TaskId>(91);
+    other.task.origin = id<CommandId>(92);
+    f.store.due.push_back(other);
+    f.executor.rejection = batch_for(other);
+    f.executor.rejection->guard.epoch = f.options.owner_epoch;
+    REQUIRE(runner->pump(UnixMillis{2}).rejected == 1);
+    REQUIRE(f.store.confirmations.size() == before + 1);
+    REQUIRE(f.store.confirmations.back().successor == f.row.activation.candidate.candidate);
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.install_requests.size() == 1);
+    REQUIRE(f.store.install_requests.front().record.claim.task == other.task.id);
+    REQUIRE(f.executor.starts == 0);
+    REQUIRE(f.revalidator.calls == 0);
+    REQUIRE(runner->pending_results() == 1);
+}
+
+TEST_CASE("activation cannot replace an owned root pending installation",
+          "[cell_svc][task_runner][candidate][successor_recovery][conflict][handoff]") {
+    SuccessorFixture f;
+    const auto& record = f.row.activation.candidate.record;
+    const auto root = candidate_for(record, batch_for(f.claim));
+    f.store.candidates.push_back(root);
+    f.store.install_outcomes.push_back(UnknownCommit{root.batch.identity.key, err("test.root_unknown")});
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE_FALSE(f.store.install_requests.empty());
+    f.store.candidates.clear();
+    f.store.install_outcomes.push_back(NotCommitted{err("cell.candidate_never_install")});
+    f.journal_only();
+    f.scan_only();
+    REQUIRE(runner->pump(UnixMillis{2}).completed == 0);
+    REQUIRE(f.store.pages.empty());
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    for (const auto& request : f.store.install_requests) REQUIRE(request.candidate == root.candidate);
+    const auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.size() == 1);
+    const auto& known = handoff.known_results.front();
+    REQUIRE_FALSE(known.successor_binding);
+    REQUIRE(known.journal_record);
+    require_record(*known.journal_record, record);
+    REQUIRE(known.pending_install_confirmation);
+    require_same_batch(*known.pending_install_confirmation, root.batch);
+    REQUIRE(f.store.activations == 0);
+    REQUIRE(f.store.candidate_retains == 0);
+    REQUIRE(f.store.direct_installs == 0);
+    REQUIRE(f.revalidator.calls == 0);
+    REQUIRE(f.executor.starts == 0);
 }
