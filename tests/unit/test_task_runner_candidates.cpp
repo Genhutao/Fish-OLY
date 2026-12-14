@@ -401,8 +401,13 @@ public:
         }
         return count;
     }
-    void request_cancel(const StreamKey&, TaskId, Generation) noexcept override {}
+    void request_cancel(const StreamKey& stream, TaskId task, Generation generation) noexcept override {
+        ++cancellations;
+        last_cancel = std::make_tuple(stream, task, generation);
+    }
 
+    std::uint32_t cancellations{};
+    std::tuple<StreamKey, TaskId, Generation> last_cancel;
     std::uint32_t starts{};
     std::optional<CommitBatch> rejection;
     std::deque<cell_svc::TaskCompletion> completions;
@@ -1309,8 +1314,8 @@ struct SuccessorWrites : TaskInstallSuccessorStore {
     TaskResultInstallation proof;
 };
 
-struct SuccessorFake final : LookupCandidateFake, SuccessorReads, SuccessorWrites,
-                             TaskInstallSuccessorProposalStore {
+struct SuccessorFake : LookupCandidateFake, SuccessorReads, SuccessorWrites,
+                       TaskInstallSuccessorProposalStore {
     TaskInstallCandidateOutcome retain_successor_proposal(const TaskResultRecord&,
         const InstallCandidateRef&, const CommitBatch&) override {
         ++proposal_retains;
@@ -1330,16 +1335,18 @@ void require_record(const TaskResultRecord& actual, const TaskResultRecord& expe
     REQUIRE(actual.payload_digest == expected.payload_digest);
 }
 
-struct SuccessorFixture {
+template <class Store>
+struct BasicSuccessorFixture {
     const StreamKey stream{id<TenantId>(55), id<StreamId>(56)};
     const TaskClaim claim = claim_for(stream);
     cell_svc::TaskRunnerOptions options = options_for(stream);
-    SuccessorFake store;
+    Store store;
     RunnerExecutor executor;
     CountingRevalidator revalidator;
     TaskInstallSuccessorDiscovery row;
 
-    explicit SuccessorFixture(bool installed = false, std::optional<OwnerEpoch> saved_epoch = std::nullopt) {
+    explicit BasicSuccessorFixture(bool installed = false,
+                                   std::optional<OwnerEpoch> saved_epoch = std::nullopt) {
         options.journal_required = true;
         options.candidate_required = true;
         options.successor_recovery = true;
@@ -1403,19 +1410,20 @@ struct SuccessorFixture {
         REQUIRE(revalidator.calls == 0);
         REQUIRE(executor.starts == 0);
     }
+    void require_original_request(const TaskResultInstallationRequest& request) const {
+        const auto original = batch_for(claim);
+        require_record(request.record, row.activation.candidate.record);
+        REQUIRE(request.identity.key == original.identity.key);
+        REQUIRE(request.identity.format == original.identity.format);
+        REQUIRE(request.identity.issuer_generation == original.identity.issuer_generation);
+        REQUIRE(request.identity.issued_at == original.identity.issued_at);
+        REQUIRE(request.identity.admission_until == original.identity.admission_until);
+        REQUIRE(request.identity.authentication == original.identity.authentication);
+        REQUIRE(request.digest == original.digest);
+    }
     void require_discovery_requests() const {
         REQUIRE_FALSE(store.discoveries.empty());
-        const auto original = batch_for(claim);
-        for (const auto& request : store.discoveries) {
-            require_record(request.record, row.activation.candidate.record);
-            REQUIRE(request.identity.key == original.identity.key);
-            REQUIRE(request.identity.format == original.identity.format);
-            REQUIRE(request.identity.issuer_generation == original.identity.issuer_generation);
-            REQUIRE(request.identity.issued_at == original.identity.issued_at);
-            REQUIRE(request.identity.admission_until == original.identity.admission_until);
-            REQUIRE(request.identity.authentication == original.identity.authentication);
-            REQUIRE(request.digest == original.digest);
-        }
+        for (const auto& request : store.discoveries) require_original_request(request);
     }
     void require_successor_requests() const {
         const auto check = [&](const TaskInstallSuccessorRequest& request) {
@@ -1457,6 +1465,8 @@ struct SuccessorFixture {
         require_exact_requests();
     }
 };
+
+using SuccessorFixture = BasicSuccessorFixture<SuccessorFake>;
 
 } // namespace
 
@@ -2113,4 +2123,328 @@ TEST_CASE("activation cannot replace an owned root pending installation",
     REQUIRE(f.store.direct_installs == 0);
     REQUIRE(f.revalidator.calls == 0);
     REQUIRE(f.executor.starts == 0);
+}
+
+namespace {
+
+struct ResolvingSuccessorFake final : SuccessorFake, TaskInstallCandidateResolutionReader {
+    Result<TaskInstallCandidateResolution> resolve_candidate(
+        const TaskResultInstallationRequest& request, const InstallCandidateRef& candidate) override {
+        resolutions.emplace_back(request, candidate);
+        if (throw_on_resolution) throw std::runtime_error("resolution exception");
+        if (resolution_error) return unexpected(*resolution_error);
+        return resolution;
+    }
+    TaskBoundaryOutcome begin_dispatch(const TaskDispatchIntent& intent) override {
+        if (unknown_dispatch) return unknown_boundary();
+        return SuccessorFake::begin_dispatch(intent);
+    }
+    std::vector<std::pair<TaskResultInstallationRequest, InstallCandidateRef>> resolutions;
+    TaskInstallCandidateResolution resolution;
+    std::optional<Error> resolution_error;
+    bool throw_on_resolution{}, unknown_dispatch{};
+};
+
+void require_root_evidence(const cell_svc::TaskKnownResult& known, const TaskInstallCandidate& root) {
+    REQUIRE(known.requires_revalidation);
+    REQUIRE(known.journal_confirmed);
+    REQUIRE(known.journal_record);
+    require_record(*known.journal_record, root.record);
+    const auto payload = cell_svc::encode_task_known_result(known);
+    REQUIRE(payload);
+    REQUIRE(*payload == root.record.payload);
+    REQUIRE(known.pending_install_confirmation);
+    require_same_batch(*known.pending_install_confirmation, root.batch);
+    REQUIRE_FALSE(known.successor_binding);
+}
+
+struct TransferFixture : BasicSuccessorFixture<ResolvingSuccessorFake> {
+    const TaskResultKey key = result_key(row.activation.candidate.record);
+    const TaskInstallCandidate root = [this] {
+        auto batch = fresh_for(claim);
+        batch.guard.epoch = options.owner_epoch;
+        return candidate_for(row.activation.candidate.record, batch);
+    }();
+
+    TransferFixture() {
+        row.predecessor = root.candidate;
+        store.resolution = {TaskInstallCandidateResolutionKind::root_prevented, root.candidate, std::nullopt};
+    }
+    void own_unknown_root(cell_svc::TaskRunner& runner, UnixMillis now = UnixMillis{1}) {
+        store.candidates.push_back(root);
+        store.install_outcomes.push_back(UnknownCommit{root.batch.identity.key, err("test.root_unknown")});
+        REQUIRE(runner.pump(now).completed == 0);
+        REQUIRE(store.install_requests.size() == 1);
+        REQUIRE(store.install_requests.front().candidate == root.candidate);
+        REQUIRE(runner.pending_results() == 1);
+        REQUIRE(store.resolutions.empty());
+        store.candidates.clear(); // A prevented root no longer appears in the install scan.
+    }
+    void require_reads(std::size_t count) const {
+        REQUIRE(store.resolutions.size() == count);
+        for (const auto& [request, candidate] : store.resolutions) {
+            require_original_request(request);
+            REQUIRE(candidate == root.candidate);
+        }
+        REQUIRE(store.install_requests.size() == 1);
+        REQUIRE(store.confirm_requests.empty());
+        REQUIRE(store.candidate_retains == 0);
+        REQUIRE(store.direct_installs == 0);
+        REQUIRE(store.installs.empty());
+        REQUIRE(store.confirmations.empty());
+        REQUIRE(store.activations == 0);
+        REQUIRE(store.proposal_retains == 0);
+        REQUIRE(revalidator.calls == 0);
+        REQUIRE(executor.starts == 0);
+    }
+    void require_root_handoff(cell_svc::TaskRunner& runner) const {
+        REQUIRE_FALSE(runner.quiesced());
+        REQUIRE(runner.in_flight() == 1);
+        REQUIRE(runner.pending_results() == 1);
+        REQUIRE(executor.cancellations == 0);
+        const auto handoff = runner.take_handoff();
+        REQUIRE(handoff.unresolved_claims.size() == 1);
+        const auto& ref = handoff.unresolved_claims.front();
+        REQUIRE(ref.stream == key.stream);
+        REQUIRE(ref.task == key.task);
+        REQUIRE(ref.generation == key.generation);
+        REQUIRE(ref.attempt == key.attempt);
+        REQUIRE(ref.epoch == options.owner_epoch);
+        REQUIRE(handoff.known_results.size() == 1);
+        require_root_evidence(handoff.known_results.front(), root);
+    }
+};
+
+} // namespace
+
+TEST_CASE("prevented root transfer requires the exact local key and both reference fields",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    auto runner = f.open();
+    REQUIRE(runner);
+    f.own_unknown_root(*runner);
+    auto key = f.key;
+    auto ref = f.root.candidate;
+    SECTION("stream") { key.stream.stream = id<StreamId>(123); }
+    SECTION("tenant") { key.stream.tenant = id<TenantId>(123); }
+    SECTION("task") { key.task = id<TaskId>(123); }
+    SECTION("generation") { key.generation = Generation{3}; }
+    SECTION("attempt") { key.attempt = Attempt{2}; }
+    SECTION("candidate id") { ref.id = id<CommandId>(123); }
+    SECTION("batch digest") { ref.batch_digest.bytes[0] ^= std::byte{1}; }
+    SECTION("original completion instead of fixed batch") {
+        ref = candidate_for(f.root.record, batch_for(f.claim)).candidate;
+    }
+    f.store.resolution.candidate = ref; // Even a reader willing to echo the wrong ref cannot authorize it.
+    REQUIRE_FALSE(runner->take_prevented_root(key, ref));
+    f.require_reads(0);
+    f.require_root_handoff(*runner);
+}
+
+TEST_CASE("prevented root transfer needs successor recovery and resolution on the task store",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    SECTION("disabled with a capable store") {
+        f.options.successor_recovery = false;
+        auto runner = f.open();
+        REQUIRE(runner);
+        f.own_unknown_root(*runner);
+        REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+        f.require_reads(0);
+        f.require_root_handoff(*runner);
+    }
+    SECTION("a separate journal reader cannot provide task store authority") {
+        SuccessorFake store;
+        store.candidates.push_back(f.root);
+        store.install_outcomes.push_back(UnknownCommit{f.root.batch.identity.key, err("test.unknown")});
+        auto runner = cell_svc::TaskRunner::open(f.options, store, f.executor, &f.store, &f.revalidator);
+        REQUIRE(runner);
+        REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+        REQUIRE(store.install_requests.size() == 1);
+        REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+        REQUIRE(f.store.resolutions.empty());
+        f.require_root_handoff(*runner);
+    }
+}
+
+TEST_CASE("prevented root transfer requires known evidence, confirmed journal and fixed batch",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    auto runner = f.open();
+    REQUIRE(runner);
+    SECTION("running dispatch without a completion") {
+        f.store.due.push_back(f.claim);
+        REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+        f.executor.completions.clear();
+        REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+        REQUIRE(f.executor.cancellations == 0);
+        REQUIRE(runner->in_flight() == 1);
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.unresolved_claims.size() == 1);
+        REQUIRE(handoff.known_results.empty());
+    }
+    SECTION("fixed live result awaiting journal confirmation") {
+        f.store.due.push_back(f.claim);
+        f.store.journal_outcomes.push_back(unknown_boundary());
+        REQUIRE(runner->pump(UnixMillis{1}).started == 1);
+        f.executor.completions.front().result = f.root.batch;
+        REQUIRE(runner->pump(UnixMillis{2}).journal_retried == 1);
+        REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+        REQUIRE(f.executor.cancellations == 0);
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE_FALSE(known.journal_confirmed);
+        REQUIRE(known.journal_record);
+        REQUIRE(f.store.journal_records.size() == 1);
+        require_record(*known.journal_record, f.store.journal_records.front());
+        REQUIRE(known.pending_install_confirmation);
+        require_same_batch(*known.pending_install_confirmation, f.root.batch);
+    }
+    SECTION("confirmed journal without fixed pending bytes") {
+        f.store.outstanding.push_back(f.root.record);
+        REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+        const auto original = candidate_for(f.root.record, batch_for(f.claim)).candidate;
+        f.store.resolution.candidate = original;
+        REQUIRE_FALSE(runner->take_prevented_root(f.key, original));
+        REQUIRE(f.executor.cancellations == 0);
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE(known.journal_confirmed);
+        REQUIRE(known.journal_record);
+        require_record(*known.journal_record, f.root.record);
+        REQUIRE_FALSE(known.pending_install_confirmation);
+    }
+    REQUIRE(f.store.resolutions.empty());
+}
+
+TEST_CASE("only matching authoritative prevention without installation releases an unknown root",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    auto runner = f.open();
+    REQUIRE(runner);
+    f.own_unknown_root(*runner);
+    auto& answer = f.store.resolution;
+    SECTION("read error") { f.store.resolution_error = err("test.resolution_io"); }
+    SECTION("reader throws") { f.store.throw_on_resolution = true; }
+    SECTION("different candidate id") { answer.candidate.id = id<CommandId>(123); }
+    SECTION("different batch digest") { answer.candidate.batch_digest.bytes[0] ^= std::byte{1}; }
+    SECTION("unresolved") { answer.kind = TaskInstallCandidateResolutionKind::unresolved; }
+    SECTION("installed") {
+        answer.kind = TaskInstallCandidateResolutionKind::root_installed;
+        answer.installation = f.store.proof;
+        answer.installation->receipt->result_code = f.root.batch.result_code;
+    }
+    SECTION("installed without proof") { answer.kind = TaskInstallCandidateResolutionKind::root_installed; }
+    SECTION("prevention with installation") { answer.installation.emplace(); }
+    const auto failed = runner->take_prevented_root(f.key, f.root.candidate);
+    REQUIRE_FALSE(failed);
+    if (f.store.throw_on_resolution) {
+        REQUIRE_FALSE(failed.error().code.empty());
+        const auto retry = runner->take_prevented_root(f.key, f.root.candidate);
+        REQUIRE_FALSE(retry);
+        REQUIRE(retry.error().code == failed.error().code);
+    }
+    f.require_reads(f.store.throw_on_resolution ? 2 : 1);
+    f.require_root_handoff(*runner);
+}
+
+TEST_CASE("explicit prevented root transfer frees the only slot for its activated successor once",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    f.options.max_in_flight = 1;
+    auto runner = f.open();
+    REQUIRE(runner);
+    f.scan_only();
+    f.own_unknown_root(*runner);
+    REQUIRE(f.store.pages.empty());
+    f.store.resolution.kind = TaskInstallCandidateResolutionKind::unresolved;
+    REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+    REQUIRE(runner->in_flight() == 1);
+    REQUIRE(f.executor.cancellations == 0);
+    f.store.resolution.kind = TaskInstallCandidateResolutionKind::root_prevented;
+    const auto transferred = runner->take_prevented_root(f.key, f.root.candidate);
+    REQUIRE(transferred);
+    require_root_evidence(*transferred, f.root);
+    REQUIRE(runner->locally_drained());
+    REQUIRE(runner->pending_results() == 0);
+    REQUIRE_FALSE(runner->quiesced());
+    REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+    REQUIRE(f.executor.cancellations == 1);
+    REQUIRE(f.executor.last_cancel == std::make_tuple(f.key.stream, f.key.task, f.key.generation));
+    f.require_reads(2);
+
+    f.journal_only();
+    REQUIRE(runner->pump(UnixMillis{2}).completed == 1);
+    f.require_discovery_requests();
+    f.require_successor_requests();
+    REQUIRE(f.store.installs.size() == 1);
+    REQUIRE(f.store.confirmations.size() == 1);
+    REQUIRE(f.store.install_requests.size() == 1);
+    REQUIRE(f.executor.starts == 0);
+    REQUIRE(f.revalidator.calls == 0);
+    REQUIRE(runner->locally_drained());
+    const auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.empty());
+    REQUIRE(handoff.unresolved_claims.empty());
+}
+
+TEST_CASE("prevented root transfer removes only its matching recovery waiter",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    auto other = f.claim;
+    other.task.id = id<TaskId>(97);
+    f.store.unknown_dispatch = true;
+    f.store.due = {f.claim, other};
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).unknown == 2);
+    auto running = f.claim;
+    running.task.id = id<TaskId>(98);
+    f.store.unknown_dispatch = false;
+    f.store.due.push_back(running);
+    f.own_unknown_root(*runner, UnixMillis{2});
+    REQUIRE(f.executor.starts == 1);
+    f.executor.completions.clear(); // Keep the unrelated dispatch running through transfer.
+    REQUIRE(runner->in_flight() == 2);
+    REQUIRE(runner->pending_recoveries() == 2);
+    f.store.resolution_error = err("test.read_error");
+    REQUIRE_FALSE(runner->take_prevented_root(f.key, f.root.candidate));
+    REQUIRE(runner->in_flight() == 2);
+    REQUIRE(runner->pending_recoveries() == 2);
+    REQUIRE(f.executor.cancellations == 0);
+    f.store.resolution_error.reset();
+    const auto transferred = runner->take_prevented_root(f.key, f.root.candidate);
+    REQUIRE(transferred);
+    require_root_evidence(*transferred, f.root);
+    REQUIRE(runner->in_flight() == 1);
+    REQUIRE(runner->pending_recoveries() == 1);
+    REQUIRE(f.executor.cancellations == 1);
+    REQUIRE(f.executor.last_cancel == std::make_tuple(f.key.stream, f.key.task, f.key.generation));
+    const auto handoff = runner->take_handoff();
+    REQUIRE(handoff.known_results.empty());
+    REQUIRE(handoff.unresolved_claims.size() == 2);
+    for (const auto& claim : {running, other}) {
+        REQUIRE(std::any_of(handoff.unresolved_claims.begin(), handoff.unresolved_claims.end(),
+                            [&](const auto& ref) { return ref.task == claim.task.id; }));
+    }
+}
+
+TEST_CASE("an owned successor cannot be transferred as a prevented root by either reference",
+          "[cell_svc][task_runner][candidate][successor_recovery][prevented_transfer]") {
+    TransferFixture f;
+    f.scan_only();
+    f.store.confirm_error = err("test.confirm_io");
+    auto runner = f.open();
+    REQUIRE(runner);
+    REQUIRE(runner->pump(UnixMillis{1}).completed == 0);
+    REQUIRE(f.store.installs.size() == 1);
+    for (const auto& ref : {f.row.predecessor, f.row.activation.candidate.candidate}) {
+        f.store.resolution.candidate = ref;
+        REQUIRE_FALSE(runner->take_prevented_root(f.key, ref));
+    }
+    REQUIRE(f.store.resolutions.empty());
+    REQUIRE(f.executor.cancellations == 0);
+    f.require_pending(*runner);
 }

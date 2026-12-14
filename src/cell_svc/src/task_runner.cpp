@@ -494,7 +494,12 @@ void TaskRunner::finish_candidate(std::size_t index, TaskPumpStats& stats) {
     auto& active = active_[index];
     if (active.pending_result->kind == TaskCompletion::Kind::delivered) ++stats.completed;
     else ++stats.rejected;
-    const auto ref = claim_ref(active.claim);
+    release_candidate(index, claim_ref(active.claim));
+}
+
+void TaskRunner::release_candidate(std::size_t index, const cell::TaskClaimRef& ref) noexcept {
+    static_assert(std::is_nothrow_move_assignable_v<ActiveDispatch>);
+    static_assert(std::is_nothrow_move_assignable_v<PendingRecovery>);
     executor_.request_cancel(ref.stream, ref.task, ref.generation);
     pending_recoveries_.erase(std::remove_if(pending_recoveries_.begin(),
         pending_recoveries_.end(), [&](const auto& pending) {
@@ -1484,6 +1489,52 @@ void TaskRunner::retain_polled_results() noexcept {
     }
 }
 
+TaskKnownResult TaskRunner::move_known_result(ActiveDispatch& item) noexcept {
+    return {std::move(item.claim), std::move(item.intent), std::move(*item.pending_result),
+            std::move(item.journal_record), item.journal_confirmed,
+            std::move(item.pending_install_confirmation), item.requires_revalidation,
+            std::move(item.successor_binding)};
+}
+
+Result<TaskKnownResult> TaskRunner::take_prevented_root(
+    const cell::TaskResultKey& key, const cell::InstallCandidateRef& expected) {
+    auto* reader = options_.successor_recovery
+        ? dynamic_cast<cell::TaskInstallCandidateResolutionReader*>(&store_) : nullptr;
+    if (!reader) return unexpected(err("cell.root_resolution_required"));
+    const cell::TaskClaimRef ref{key.task, key.stream, options_.owner_epoch, key.generation, key.attempt};
+    auto item = std::find_if(active_.begin(), active_.end(), [&](const auto& active) {
+        return same_result(ref, claim_ref(active.claim));
+    });
+    if (item == active_.end() || !item->pending_result || !item->journal_confirmed ||
+        !item->journal_record || !item->pending_install_confirmation || item->candidate_installed ||
+        item->discovering_successor || item->successor_binding ||
+        !same_result(ref, item->journal_record->claim) || item->journal_record->claim.epoch != ref.epoch)
+        return unexpected(err("cell.root_not_transferable"));
+
+    const auto& batch = *item->pending_install_confirmation;
+    auto candidate = cell::install_candidate_ref(key, batch);
+    if (!candidate) return unexpected(candidate.error());
+    if (*candidate != expected) return unexpected(err("cell.candidate_conflict"));
+    try {
+        auto proof = reader->resolve_candidate({*item->journal_record, batch.identity, batch.digest}, expected);
+        if (!proof) return unexpected(err("cell.root_resolution_failed"));
+        if (proof->kind != cell::TaskInstallCandidateResolutionKind::root_prevented ||
+            proof->candidate != expected || proof->installation)
+            return unexpected(err("cell.root_prevention_unproven"));
+    } catch (...) {
+        return unexpected(err("cell.root_resolution_exception"));
+    }
+
+    // All allocations and fallible operations precede the destructive transfer.
+    static_assert(std::is_nothrow_move_constructible_v<Result<TaskKnownResult>>);
+    static_assert(std::is_nothrow_move_assignable_v<TaskKnownResult>);
+    TaskKnownResult empty;
+    Result<TaskKnownResult> transferred{std::move(empty)};
+    *transferred = move_known_result(*item);
+    release_candidate(static_cast<std::size_t>(item - active_.begin()), ref);
+    return transferred;
+}
+
 TaskRunnerHandoff TaskRunner::take_handoff() noexcept {
     if (handoff_taken_) return {};
     handoff_taken_ = true;
@@ -1517,12 +1568,7 @@ TaskRunnerHandoff TaskRunner::take_handoff() noexcept {
     // copying claims/intents after moving any result. Every operation below is no-throw.
     for (auto& item : active_) {
         handoff_.unresolved_claims.push_back(claim_ref(item.claim));
-        if (item.pending_result) handoff_.known_results.push_back(
-            TaskKnownResult{std::move(item.claim), std::move(item.intent),
-                            std::move(*item.pending_result),
-                            std::move(item.journal_record), item.journal_confirmed,
-                            std::move(item.pending_install_confirmation),
-                            item.requires_revalidation, std::move(item.successor_binding)});
+        if (item.pending_result) handoff_.known_results.push_back(move_known_result(item));
     }
     for (const auto& item : pending_recoveries_) {
         handoff_.unresolved_claims.push_back(item.claim);

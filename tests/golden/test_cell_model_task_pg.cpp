@@ -1611,19 +1611,15 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
     CHECK_FALSE(remaining->next.has_value());
 }
 
-TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
-          "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution]") {
+namespace {
+
+enum class SuccessorScenario { outstanding, installed, changed_before_install, prevented_transfer };
+
+void check_text_successor_recovery(SuccessorScenario scenario) {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set");
-    bool installed = false;
-    bool changed_before_install = false;
-    SECTION("activated successor still outstanding in the journal") {}
-    SECTION("new owner confirms an installed successor absent from the journal scan") {
-        installed = true;
-    }
-    SECTION("new owner keeps an uninstalled successor and progresses in the other slot") {
-        changed_before_install = true;
-    }
+    const bool installed = scenario == SuccessorScenario::installed;
+    const bool changed_before_install = scenario == SuccessorScenario::changed_before_install;
     apply_worker_migrations(fixture->conn, WorkerSchema::successor);
     auto world = seed_world(*fixture);
     auto manual = open_manual_store(world.dsn);
@@ -1682,7 +1678,47 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
     auto root = manual->retain_candidate(record, original);
     REQUIRE(root.boundary.observation == TaskBoundaryObservation::confirmed);
     REQUIRE(root.candidate);
-    const TaskInstallCandidateRequest predecessor{record, *root.candidate};
+    const auto change_owner = [&] {
+        Args owner;
+        owner.integer(world.partition.value);
+        owner.id(fixture->next_id<CellId>());
+        auto changed = sql(fixture->conn, "UPDATE oly_cell.partitions SET cell_id=$2,"
+            "owner_epoch=owner_epoch+1 WHERE partition_id=$1 RETURNING owner_epoch", owner);
+        REQUIRE(PQntuples(changed) == 1);
+        world.epoch = OwnerEpoch{integer(changed, 0, 0)};
+        REQUIRE(world.epoch != record.claim.epoch);
+    };
+    const auto recovery_options = [&] {
+        auto options = worker_options(world);
+        options.runner.max_in_flight = 1;
+        options.runner.journal_required = true;
+        options.runner.candidate_required = true;
+        options.runner.successor_recovery = true;
+        options.require_install_candidates = true;
+        return options;
+    };
+    std::atomic<unsigned> executor_starts{0};
+    auto executor = std::make_unique<ExecutorSpy>(source, executor_starts);
+    std::optional<TaskRunner> transfer_runner;
+    const TaskResultKey key{world.stream, task, claim.generation, claim.task.attempt};
+    TaskInstallCandidateRequest predecessor{record, *root.candidate};
+    if (scenario == SuccessorScenario::prevented_transfer) {
+        // Only the outer journal claim follows the new owner. The saved root still
+        // carries the old guard, so the first pump must keep it pending.
+        change_owner();
+        predecessor.record.claim.epoch = world.epoch;
+        REQUIRE(original.guard.epoch != world.epoch);
+        auto opened = TaskRunner::open(recovery_options().runner, *manual, *executor, manual.get());
+        REQUIRE(opened);
+        transfer_runner.emplace(std::move(*opened));
+        const auto held = transfer_runner->pump(UnixMillis{db_now(*fixture)});
+        REQUIRE(held.last_error.code == "cell.result_outstanding");
+        REQUIRE(held.install_retried == 1);
+        REQUIRE(held.completed == 0);
+        REQUIRE(transfer_runner->in_flight() == 1);
+        REQUIRE(transfer_runner->pending_results() == 1);
+        REQUIRE_FALSE(transfer_runner->take_prevented_root(key, predecessor.candidate));
+    }
     REQUIRE(manual->prevent_candidate(predecessor).observation == TaskBoundaryObservation::confirmed);
 
     // A fresh model batch has the same result and event but a distinct receipt lifetime.
@@ -1694,15 +1730,19 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
     REQUIRE(fresh->has_value());
     const auto& batch = **fresh;
     REQUIRE(batch.retain_until != original.retain_until);
-    auto proposal = manual->retain_successor_proposal(record, *root.candidate, batch);
+    REQUIRE(batch.guard.epoch == world.epoch);
+    auto proposal = manual->retain_successor_proposal(predecessor.record, predecessor.candidate, batch);
     REQUIRE(proposal.boundary.observation == TaskBoundaryObservation::confirmed);
     REQUIRE(proposal.candidate);
     REQUIRE(*proposal.candidate != *root.candidate);
-    TaskInstallSuccessorRequest successor{record, *root.candidate, *proposal.candidate};
+    TaskInstallSuccessorRequest successor{predecessor.record, predecessor.candidate, *proposal.candidate};
     REQUIRE(manual->activate_successor(successor).observation == TaskBoundaryObservation::confirmed);
-    auto denied = manual->install_candidate(predecessor);
-    REQUIRE(std::holds_alternative<NotCommitted>(denied));
-    REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.candidate_never_install");
+    // A historical root fails the owner fence before the prevention check.
+    if (!transfer_runner) {
+        auto denied = manual->install_candidate(predecessor);
+        REQUIRE(std::holds_alternative<NotCommitted>(denied));
+        REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.candidate_never_install");
+    }
     std::vector<std::byte> handoff_bytes;
     if (installed) {
         // Both pending batches share the same OLYR and business result. Only the
@@ -1730,14 +1770,7 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
         REQUIRE(std::holds_alternative<ConfirmedReceipt>(manual->install_successor(successor)));
     }
     if (installed || changed_before_install) {
-        Args owner;
-        owner.integer(world.partition.value);
-        owner.id(fixture->next_id<CellId>());
-        auto changed = sql(fixture->conn, "UPDATE oly_cell.partitions SET cell_id=$2,"
-            "owner_epoch=owner_epoch+1 WHERE partition_id=$1 RETURNING owner_epoch", owner);
-        REQUIRE(PQntuples(changed) == 1);
-        world.epoch = OwnerEpoch{integer(changed, 0, 0)};
-        REQUIRE(world.epoch != record.claim.epoch);
+        change_owner();
         successor.record.claim.epoch = world.epoch;
     }
     if (installed) {
@@ -1821,19 +1854,12 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
     REQUIRE(count_origin_facts(*fixture, world.stream, command) == (installed ? 1 : 0));
     REQUIRE(read_receipt(*fixture, world, command).state == (installed ? "committed" : "accepted"));
 
-    std::atomic<unsigned> executor_starts{0};
-    auto options = worker_options(world);
-    options.runner.max_in_flight = 1;
-    options.runner.journal_required = true;
-    options.runner.candidate_required = true;
-    options.runner.successor_recovery = true;
-    options.require_install_candidates = true;
+    auto options = recovery_options();
     if (changed_before_install) {
         // Discover the old guard before the second task even exists. A retry that
         // reports stale_owner would exit the next pump before scan_candidates().
         options.runner.max_in_flight = 2;
-        ExecutorSpy executor(source, executor_starts);
-        auto runner = TaskRunner::open(options.runner, *manual, executor, manual.get());
+        auto runner = TaskRunner::open(options.runner, *manual, *executor, manual.get());
         REQUIRE(runner);
         const auto pump = [&](std::uint32_t expected_completed) {
             const auto stats = runner->pump(UnixMillis{db_now(*fixture)});
@@ -1907,45 +1933,93 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
         CHECK(upstream.requests() == 2);
         return;
     }
-    oly::app::TaskStorageWorker worker(
-        options, oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
-        std::make_unique<ExecutorSpy>(source, executor_starts), nullptr,
-        text_revalidator_factory(fresh_now.value + 1000));
-    REQUIRE(worker.start());
-    REQUIRE(wait_until_running(worker, 2s));
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (std::chrono::steady_clock::now() < deadline) {
-        const auto snapshot = worker.snapshot();
-        if (snapshot.completed || snapshot.lane_exited) break;
-        std::this_thread::sleep_for(5ms);
+    if (transfer_runner) {
+        auto& runner = *transfer_runner;
+        REQUIRE(before.activation_epoch == world.epoch);
+        // Sweep both the activation and the journal past their keyset cursors.
+        // Neither scan may substitute the successor for an already owned root.
+        for (int turn = 0; turn < 2; ++turn) {
+            const auto blocked = runner.pump(UnixMillis{db_now(*fixture)});
+            REQUIRE(blocked.last_error.code == "cell.candidate_never_install");
+            REQUIRE(blocked.install_retried == 1);
+            REQUIRE(blocked.retained_scanned >= 1);
+            REQUIRE(blocked.completed == 0);
+            REQUIRE(blocked.unknown == 0);
+            REQUIRE(runner.in_flight() == 1);
+            REQUIRE(runner.pending_results() == 1);
+        }
+        REQUIRE_FALSE(runner.take_prevented_root(key, successor.successor));
+        auto taken = runner.take_prevented_root(key, successor.predecessor);
+        REQUIRE(taken);
+        REQUIRE(runner.in_flight() == 0);
+        REQUIRE(runner.pending_results() == 0);
+        REQUIRE(runner.locally_drained());
+        REQUIRE_FALSE(taken->successor_binding);
+        auto expected = known;
+        expected.journal_record = predecessor.record;
+        expected.journal_confirmed = true;
+        expected.requires_revalidation = true;
+        expected.pending_install_confirmation = original;
+        const auto expected_bytes = encode_task_result_recovery_record(expected);
+        const auto actual_bytes = encode_task_result_recovery_record(*taken);
+        REQUIRE(expected_bytes);
+        REQUIRE(actual_bytes);
+        REQUIRE(*actual_bytes == *expected_bytes);
+
+        auto pending = manual->lookup_successor_activation(successor);
+        REQUIRE(pending);
+        REQUIRE(pending->has_value());
+        REQUIRE_FALSE((**pending).candidate.installed);
+        REQUIRE_FALSE((**pending).confirmed_at);
+        REQUIRE_FALSE(read_journal(*fixture, world.stream, task).installed);
+        REQUIRE(count_origin_facts(*fixture, world.stream, command) == 0);
+        const auto recovered = runner.pump(UnixMillis{db_now(*fixture)});
+        INFO("runner error=" << recovered.last_error.code);
+        REQUIRE(recovered.completed == 1);
+        CHECK(recovered.errors == 0);
+        CHECK(recovered.unknown == 0);
+        CHECK(recovered.revalidated == 0);
+        CHECK(runner.locally_drained());
+    } else {
+        oly::app::TaskStorageWorker worker(
+            options, oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+            std::move(executor), nullptr, text_revalidator_factory(fresh_now.value + 1000));
+        REQUIRE(worker.start());
+        REQUIRE(wait_until_running(worker, 2s));
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto snapshot = worker.snapshot();
+            if (snapshot.completed || snapshot.lane_exited) break;
+            std::this_thread::sleep_for(5ms);
+        }
+        const auto stopped = worker.stop(oly::app::TaskStorageWorker::Clock::now() + 2s);
+        REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+        const auto& report = stopped.get();
+        worker.join();
+        INFO("worker error=" << report.final.last_error.code);
+        require_clean_stop(report);
+        CHECK(report.final.completed == 1);
+        CHECK(report.final.unknown == 0);
+        CHECK(report.final.revalidated == 0);
     }
-    const auto stopped = worker.stop(oly::app::TaskStorageWorker::Clock::now() + 2s);
-    REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
-    const auto& report = stopped.get();
-    worker.join();
-    INFO("worker error=" << report.final.last_error.code);
-    require_clean_stop(report);
-    CHECK(report.final.completed == 1);
-    CHECK(report.final.unknown == 0);
-    CHECK(report.final.revalidated == 0);
     CHECK(executor_starts.load() == 0);
     CHECK(upstream.requests() == 1);
 
-    // The worker must have recorded positive confirmation itself. This independent
+    // Recovery must have recorded positive confirmation itself. This independent
     // observer uses only the read port for the successor proof.
     auto saved = manual->lookup_successor_activation(successor);
     REQUIRE(saved);
     REQUIRE(saved->has_value());
     const auto& after = **saved;
     REQUIRE(after.confirmed_at);
-    CHECK(after.activation_epoch == record.claim.epoch);
+    CHECK(after.activation_epoch == batch.guard.epoch);
     CHECK(after.activated_at == before.activated_at);
-    CHECK(after.installed_epoch == record.claim.epoch);
+    CHECK(after.installed_epoch == batch.guard.epoch);
     REQUIRE(after.installed_at);
     if (installed) CHECK(after.installed_at == before.installed_at);
     CHECK(after.candidate.record.claim.epoch == world.epoch);
     CHECK(after.candidate.record.payload == record.payload);
-    CHECK(after.candidate.batch.guard.epoch == record.claim.epoch);
+    CHECK(after.candidate.batch.guard.epoch == batch.guard.epoch);
     CHECK(after.candidate.candidate == successor.successor);
     auto proof = manual->confirm_successor_installation(successor);
     REQUIRE(proof);
@@ -1989,4 +2063,24 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
     const auto fact = single_origin_fact(*fixture, world.stream, command);
     CHECK(fact.kind == observed_fact_kind);
     CHECK(fact.payload == original.result);
+}
+
+} // namespace
+
+TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
+          "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution]") {
+    SECTION("activated successor still outstanding in the journal") {
+        check_text_successor_recovery(SuccessorScenario::outstanding);
+    }
+    SECTION("new owner confirms an installed successor absent from the journal scan") {
+        check_text_successor_recovery(SuccessorScenario::installed);
+    }
+    SECTION("new owner keeps an uninstalled successor and progresses in the other slot") {
+        check_text_successor_recovery(SuccessorScenario::changed_before_install);
+    }
+}
+
+TEST_CASE("Real PostgreSQL runner recovers a successor only after explicit prevented root transfer",
+          "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution][prevented_transfer]") {
+    check_text_successor_recovery(SuccessorScenario::prevented_transfer);
 }

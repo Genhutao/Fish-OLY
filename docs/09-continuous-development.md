@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **显式移交永久禁装的原批次**。`TaskRunner::take_prevented_root` 只接受完整结果键和精确候选引用。调用方接管完整原始证据，runner 仅在当前权威确认永久禁装后才释放对应槽。模拟端口 7 个用例、1238 条断言，真实 PG 单槽用例 44735 条断言全部通过。换主后两次扫描都保留原批次，移交后下一轮恢复已激活后继，上游 HTTP 请求共一次、业务 fact 一条。Release CTest 18/18、126.06 s（PG 65.57 s、fail-stop 0.04 s）。Catch2 996 个用例，995 通过，Windows 符号链接权限跳过 1 个，11966462 条断言通过。首次构建 C2607 暴露 C++20 Result 值构造缺少 noexcept 保证，现先构造返回容器再无异常移动。并行编辑期间测试夹具曾报 C1075，完整文件重建后通过。
+
 - **固定原批次只读裁决**。启用 `exact_root_required` 后，无后继绑定的待确认批次走独立 `resolve_candidate`，由保存的批次和完整任务键派生引用。真实 PG 在同一事务校验当前权限、原证据、精确候选、安装关联与任务结果。原批次永久禁止时返回 `root_prevented` 和该引用，不附安装证明。混合 OLYH 重开后同身份、同结果的后继独立获得正向证明。runner 对历史 epoch 的 root 也只尝试精确确认，保留原批次，真正失权仍短路。组合定向 104 个用例、1378794 条断言通过。Release CTest 18/18，121.73 s（PG 61.92 s、fail-stop 0.06 s）。Catch2 988 个用例，987 通过，Windows 符号链接权限跳过 1 个，11533750 条断言通过。此片未改 schema 或 wire。前一片 `d6950ec` 的停写恢复验证了 1–11 迁移、18 张非空表、439 行 activation 和 7394555 字节归档。
 
 - **未确认后继索引**。`0011_task_successor_recovery_index` 增加以 partition 和完整结果键排序的部分 B-tree，仅过滤已确认行。安装后未确认的记录仍在索引中。普通 `CREATE INDEX` 会阻塞该表写入，迁移时需排空写入。运行时保持 schema10 门槛，当前仓库的逻辑恢复验证要求完整 1–11 迁移链。PG 18.4 的专用库在 355 条 activation（277 条未确认）上，对同一空分区、起始游标和 LIMIT 4 的键查询，迁移前顺序扫描过滤 355 行并排序，迁移后 `Index Only Scan`、0 次回表。只测了选键步骤，未据此推算端到端加速。定向 `[successor_recovery],[successor_installation]` 39 个用例、1889903 条断言通过。Release CTest 18/18，123.78 s。独立六状态恢复演练 7/7，14.819 s，源库和恢复库均校验迁移登记及索引完整定义。专用测试源库的停写逻辑恢复通过，保留 UUID 恢复库。

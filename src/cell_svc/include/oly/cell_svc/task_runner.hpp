@@ -214,6 +214,12 @@ public:
     // or storage calls: all transfer capacity was reserved by open().
     TaskRunnerHandoff take_handoff() noexcept;
 
+    // Explicit storage-lane transfer of one exact, permanently prevented root.
+    // Requires successor recovery and a current authoritative resolution. The caller
+    // owns the returned evidence. No installation, fee release or file ack is implied.
+    [[nodiscard]] Result<TaskKnownResult> take_prevented_root(
+        const cell::TaskResultKey& key, const cell::InstallCandidateRef& expected);
+
     std::size_t in_flight() const noexcept { return active_.size(); }
     std::size_t pending_recoveries() const noexcept {
         return pending_recoveries_.size() + unprocessed_claims_.size();
@@ -264,6 +270,8 @@ private:
     DiscoveryResult discover_successor(std::size_t index, TaskPumpStats& stats);
     void bind_successor(ActiveDispatch&, cell::TaskInstallSuccessorDiscovery&&) noexcept;
     bool install_successor(std::size_t index, TaskPumpStats& stats);
+    static TaskKnownResult move_known_result(ActiveDispatch& item) noexcept;
+    void release_candidate(std::size_t index, const cell::TaskClaimRef& ref) noexcept;
     void finish_candidate(std::size_t index, TaskPumpStats& stats);
     void scan_successors(TaskPumpStats& stats);
     void scan_install_candidates(TaskPumpStats& stats);
