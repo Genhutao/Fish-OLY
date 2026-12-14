@@ -84,6 +84,8 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 
 迁移 0013 后重新打开连接池。同步建流在同一事务中直接写入终态回执和 inbox，数据库以受理时刻作为完成时刻。即使账户上限为零或已满，建流也不占用积压额度。普通 `admit` 即使使用同名操作仍受限。旧连接和旧版本适配器继续使用先受理再提交的路径。
 
+迁移 0014 前停写并排空进行中的事务。之后新计量的回执还会累计待处理输入字节。`max_pending_bytes` 为 NULL 时仍记录用量，零只允许空输入。计量包括 inbox 和任务各自保存的输入，同一内容存两份就计两份。首次终态同时归还条数和字节。旧回执保留原条数计量方式，不追溯字节。启用硬上限前需单独核对并排空历史积压。
+
 ### 固定费用配置（已验收）
 
 `FixedPricingPolicy` 按 command ULID 的时间选择 `[from_ms, until_ms)` 窗口；schedule 须连续覆盖 issuer 签发窗。可信 operation 选择 `append_message` 或 `change_member` 费率，payer 分别为 sender 或 actor；genesis 不收费。费用意图进入请求摘要，以完整 `CommandKey` 加费用意图的 SHA-256 前 16 字节生成 ticket；append/member 在同一业务 batch 中 reserve+settle，与业务变更原子提交。`admit` 可以先 accepted，随后 commit 返回 `quota_exhausted`，这是提交点额度检查，不是 admission quota。历史价格、启用开关或版本变更造成费用意图变化时，同键返回 `identity_conflict`，不重复扣费；不承诺任意改价后仍能重放原结果。

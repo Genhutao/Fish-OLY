@@ -222,19 +222,40 @@ def manifest(reader, expected_migrations):
         WHERE h.head_seq<>f.n OR h.head_seq<>f.m LIMIT 1;""")
     if broken:
         raise DrillError('fact sequence/head invariant failed')
-    # Pre-0012 receipts can be unmetered. Include idle accounts and detect any
-    # outstanding metered receipt whose full account key is missing.
+    # Pre-0012 receipts can be unmetered. Pre-0014 slots still count, but
+    # their NULL byte markers contribute nothing, even on bounded accounts.
     broken = reader.query("""WITH occupancy AS (
-        SELECT tenant_id,partition_id,principal_id,count(*) AS used
+        SELECT tenant_id,partition_id,principal_id,count(*) AS used,
+               sum(admission_bytes) AS used_bytes
         FROM oly_cell.receipts
         WHERE admission_metered AND state IN ('accepted','running')
         GROUP BY tenant_id,partition_id,principal_id)
         SELECT 1 FROM oly_cell.admission_accounts a
         FULL JOIN occupancy o USING (tenant_id,partition_id,principal_id)
         WHERE a.pending IS DISTINCT FROM coalesce(o.used,0)
-           OR a.max_pending IS NULL OR a.pending > a.max_pending LIMIT 1;""")
+           OR a.max_pending IS NULL OR a.pending > a.max_pending
+           OR a.pending_bytes IS DISTINCT FROM coalesce(o.used_bytes,0)
+           OR (a.max_pending_bytes IS NOT NULL AND a.pending_bytes > a.max_pending_bytes)
+        LIMIT 1;""")
     if broken:
         raise DrillError('admission account occupancy invariant failed')
+    # Recompute each live marker independently. Count the inbox once, even
+    # with multiple tasks. Terminal origins retain the amount at release and
+    # may acquire later tasks, so their current inputs cannot prove that amount.
+    broken = reader.query("""SELECT 1 FROM oly_cell.receipts r
+        LEFT JOIN oly_cell.inbox i USING (tenant_id,principal_id,stream_id,action,command_id,state)
+        WHERE r.admission_bytes IS NOT NULL AND (
+            NOT r.admission_metered OR r.admission_bytes < 0 OR
+            (r.state IN ('accepted','running') AND r.admission_bytes IS DISTINCT FROM
+                octet_length(i.canonical_input) + coalesce((
+                    SELECT sum(octet_length(t.input)) FROM oly_cell.tasks t
+                    WHERE (t.tenant_id,t.origin_principal_id,t.stream_id,t.origin_action,
+                           t.origin_command_id,t.partition_id) =
+                          (r.tenant_id,r.principal_id,r.stream_id,r.action,
+                           r.command_id,r.partition_id)),0)))
+        LIMIT 1;""")
+    if broken:
+        raise DrillError('admission receipt bytes invariant failed')
     invalid = reader.query("""SELECT 1 FROM pg_constraint c JOIN pg_namespace n
         ON n.oid=c.connamespace WHERE n.nspname='oly_cell' AND NOT c.convalidated LIMIT 1;""")
     if invalid:
@@ -268,7 +289,7 @@ def create_database(tools, conn, prefix):
 def verify(conn, tools, report):
     expected = [[int(p.name[:4]), p.stem] for p in
                 sorted((Path(__file__).resolve().parent.parent / 'schema').glob('[0-9][0-9][0-9][0-9]_*.sql'))]
-    if (not expected or [12, '0012_admission_quota'] not in expected or
+    if ([12, '0012_admission_quota'] not in expected or [14, '0014_admission_bytes'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

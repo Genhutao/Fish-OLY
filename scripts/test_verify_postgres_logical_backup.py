@@ -32,6 +32,7 @@ EXPECTED_MIGRATIONS = [
     [11, '0011_task_successor_recovery_index'],
     [12, '0012_admission_quota'],
     [13, '0013_synchronous_genesis'],
+    [14, '0014_admission_bytes'],
 ]
 
 
@@ -115,7 +116,7 @@ class SafetyTests(unittest.TestCase):
             reader.query.side_effect = [tables, [json.dumps(row) for row in migrations if row != missing]]
             with self.subTest(missing=missing), self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(reader, migrations)
-        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[13, 'tampered']]))]
+        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[14, 'tampered']]))]
         with self.assertRaisesRegex(b.DrillError, 'migration'):
             b.manifest(reader, migrations)
 
@@ -124,13 +125,13 @@ class SafetyTests(unittest.TestCase):
                 return tables
             if 'FROM oly_cell.schema_migrations' in sql:
                 return list(map(json.dumps, migrations))
-            if 'FROM oly_cell.admission_accounts' in sql:
-                return ['1']
-            return []
+            return ['1'] if failure in sql else []
 
         reader.query.side_effect = query
-        with self.assertRaisesRegex(b.DrillError, 'admission account occupancy'):
-            b.manifest(reader, migrations)
+        for failure, message in [('FROM oly_cell.admission_accounts', 'admission account occupancy'),
+                                 ('octet_length(i.canonical_input)', 'admission receipt bytes')]:
+            with self.subTest(failure=failure), self.assertRaisesRegex(b.DrillError, message):
+                b.manifest(reader, migrations)
 
     def test_create_collision_never_reuses_or_drops_database(self):
         tools = mock.Mock()
@@ -185,7 +186,7 @@ def constraint_probe(tools, env, sql):
 
 # Tenants share stream/principal/command/task IDs: truncated identity comparison
 # cannot prove this fixture. All source writes below target our newly created UUID DB.
-SEED = r"""
+SEED_TENANTS = r"""
 BEGIN;
 DO $$
 DECLARE t oly_cell.id16; s oly_cell.id16 := decode(repeat('22',16),'hex');
@@ -198,7 +199,7 @@ DECLARE t oly_cell.id16; s oly_cell.id16 := decode(repeat('22',16),'hex');
  candidate_bytes bytea; proposal_bytes bytea;
  part integer; now_ms bigint; i integer;
 BEGIN
-FOR i IN 1..6 LOOP
+FOREACH i IN ARRAY ARRAY[{tenants}] LOOP
  t := decode(repeat('11',15)||lpad(to_hex(i),2,'0'),'hex');
  part := oly_cell.partition_v1(t,s); now_ms := oly_cell.wall_ms();
  -- No ON CONFLICT: each scenario must own an independent partition.
@@ -344,6 +345,14 @@ FOR i IN 1..6 LOOP
  END IF;
 END LOOP;
 END $$;
+COMMIT;
+"""
+
+SEED = SEED_TENANTS.format(tenants='1,3,4,5,6') + r"""
+BEGIN;
+-- Tenants 4 and 6 have the same five-byte charge, live and released.
+UPDATE oly_cell.admission_accounts SET max_pending_bytes=5
+ WHERE tenant_id IN (decode(repeat('11',15)||'04','hex'),decode(repeat('11',15)||'06','hex'));
 CREATE SEQUENCE public.n4_sequence START 97 INCREMENT 7;
 CREATE SEQUENCE public.n4_unused_sequence START 401;
 CREATE TABLE public.n4_precision(id bigint PRIMARY KEY, amount numeric(50,20), data jsonb);
@@ -390,12 +399,38 @@ class RealDrillTests(unittest.TestCase):
         # release it twice. Each probe flushes deferred proofs and rolls back.
         for transition, state, pending in [('', 'running', 10), (terminal, 'cancelled', 9)]:
             check = f"""SELECT 1 FROM oly_cell.admission_accounts WHERE {account}
-                AND pending={pending} AND max_pending=10 AND EXISTS (
-                    SELECT 1 FROM oly_cell.receipts WHERE {command} AND state='{state}' AND admission_metered);"""
+                AND pending={pending} AND max_pending=10 AND pending_bytes={pending * 3}
+                AND max_pending_bytes IS NULL AND EXISTS (
+                    SELECT 1 FROM oly_cell.receipts WHERE {command} AND state='{state}'
+                      AND admission_metered AND admission_bytes=3);"""
             self.assertEqual(constraint_probe(tools, env, fill.format(count=9) + running + transition + check),
                              ['no_error', 1], state)
+        # Two task inputs add 2+2 bytes to a running command's 3-byte inbox.
+        # After release, a new task must leave both the counter and marker alone.
+        limit = f'UPDATE oly_cell.admission_accounts SET max_pending_bytes=7 WHERE {account};'
+        add_task = f"""INSERT INTO oly_cell.tasks(tenant_id,task_id,stream_id,partition_id,
+                origin_principal_id,origin_action,origin_command_id,ready_at_ms,input)
+            SELECT tenant_id,decode(repeat('{{id}}',16),'hex'),stream_id,partition_id,
+                   principal_id,action,command_id,accepted_at_ms,decode('00ff','hex')
+            FROM oly_cell.receipts WHERE {command};"""
+        at_limit = limit + running + add_task.format(id='68') + add_task.format(id='69')
+        late_task = add_task.format(id='70')
+        for transition, pending, size in [('', 1, 7), (terminal + late_task, 0, 0)]:
+            check = f"""SELECT 1 FROM oly_cell.admission_accounts WHERE {account}
+                AND pending={pending} AND pending_bytes={size} AND max_pending_bytes=7
+                AND EXISTS (SELECT 1 FROM oly_cell.receipts WHERE {command} AND admission_bytes=7);"""
+            self.assertEqual(constraint_probe(tools, env, at_limit + transition + check),
+                             ['no_error', 1], (env['PGDATABASE'], size))
         for sql, message in [
                 (fill.format(count=10), 'cell.admission_quota_exhausted'),
+                (limit + fill.format(count=2), 'cell.admission_quota_exhausted'),
+                (at_limit + late_task, 'cell.admission_quota_exhausted'),
+                (f'UPDATE oly_cell.admission_accounts SET pending_bytes=4 WHERE {account};',
+                 'cell.admission_counter_immutable'),
+                (f'UPDATE oly_cell.receipts SET admission_bytes=NULL WHERE {command};',
+                 'cell.admission_marker_immutable'),
+                (f"UPDATE oly_cell.inbox SET canonical_input=decode('01','hex') WHERE {command};",
+                 'cell.admission_input_immutable'),
                 (f'UPDATE oly_cell.receipts SET admission_metered=false WHERE {command};',
                  'cell.admission_marker_immutable'),
                 (f'UPDATE oly_cell.admission_accounts SET pending=pending+1 WHERE {account};',
@@ -417,9 +452,9 @@ class RealDrillTests(unittest.TestCase):
             FROM oly_cell.receipts WHERE tenant_id=decode(repeat('11',15)||'01','hex')
               AND principal_id=decode(repeat('33',16),'hex') AND stream_id=decode(repeat('22',16),'hex')
               AND action='append' AND command_id=decode(repeat('44',16),'hex')
-            RETURNING accepted_at_ms,terminal_at_ms,admission_until_ms,admission_metered)
+            RETURNING accepted_at_ms,terminal_at_ms,admission_until_ms,admission_metered,admission_bytes)
             SELECT 1 FROM inserted WHERE accepted_at_ms>0 AND accepted_at_ms<admission_until_ms
-              AND NOT admission_metered AND terminal_at_ms={expected};"""
+              AND NOT admission_metered AND admission_bytes IS NULL AND terminal_at_ms={expected};"""
         # Admission always precedes admission_until_ms, so an explicit timestamp
         # equal to that boundary cannot be mistaken for an automatic stamp.
         for terminal, expected in [('NULL', 'accepted_at_ms'), ('admission_until_ms', 'admission_until_ms')]:
@@ -616,6 +651,9 @@ class RealDrillTests(unittest.TestCase):
         fixture_conn = dict(conn, PGDATABASE=fixture)
         fixture_env = b.environment(fixture_conn)
         for migration in sorted((Path(__file__).resolve().parent.parent / 'schema').glob('*.sql')):
+            if migration.stem == '0014_admission_bytes':
+                # A real count-only acceptance survives migration with its nonempty inbox.
+                tools.sql(fixture_env, SEED_TENANTS.format(tenants='2'))
             tools.sql(fixture_env, migration.read_text(encoding='utf-8'))
         tools.sql(fixture_env, SEED)
         report = {}
@@ -775,6 +813,7 @@ class RealDrillTests(unittest.TestCase):
             'tasks': ['tenant_id', 'task_id'],
             'task_attempts': ['tenant_id', 'task_id', 'attempt'],
             'receipts': ['tenant_id', 'principal_id', 'stream_id', 'action', 'command_id'],
+            'inbox': ['tenant_id', 'principal_id', 'stream_id', 'action', 'command_id'],
             'admission_accounts': account_key,
             'stream_heads': ['tenant_id', 'stream_id'],
         }
@@ -793,15 +832,19 @@ class RealDrillTests(unittest.TestCase):
             principal, stream = hx('33' * 16), hx('22' * 16)
             self.assertEqual(rows['admission_accounts'], [dict(
                 tenant_id=tenant, partition_id=head['partition_id'], principal_id=principal,
-                max_pending=10, pending=1 if i<=4 else 0)])
-            # Direct terminal inserts never occupied a slot. The accepted command
-            # retains its marker even after tenants 5 and 6 release their slots.
+                max_pending=10, pending=1 if i<=4 else 0,
+                max_pending_bytes=5 if i in (4, 6) else None,
+                pending_bytes=[3, 0, 5, 5, 0, 0][i-1])])
+            # Tenant 2 predates byte metering. For tenants 3..6 the two task
+            # bytes belong to the accepted origin, including after its release.
+            self.assertEqual(rows['inbox'][0]['canonical_input'], hx('000aff'))
+            self.assertEqual(task_row['input'], hx('00ff'))
             self.assertEqual([[r[k] for k in ('principal_id', 'partition_id', 'stream_id',
-                              'action', 'command_id', 'state', 'admission_metered')]
+                              'action', 'command_id', 'state', 'admission_metered', 'admission_bytes')]
                               for r in rows['receipts']], [
-                [principal, head['partition_id'], stream, 'append', hx('44' * 16), 'committed', False],
+                [principal, head['partition_id'], stream, 'append', hx('44' * 16), 'committed', False, None],
                 [principal, head['partition_id'], stream, 'append', hx('45' * 16),
-                 'accepted' if i<=4 else 'committed', True]])
+                 'accepted' if i<=4 else 'committed', True, [3, None, 5, 5, 5, 5][i-1]]])
             self.assertEqual(head['partition_id'], expected_proposals[i-3][3] if i>=3
                              else root['partition_id'])
             self.assertEqual([head[k] for k in ('head_seq', 'state_revision', 'policy_revision',
@@ -903,12 +946,17 @@ class RealDrillTests(unittest.TestCase):
                 ORDER BY table_name,column_name)
             FROM information_schema.columns WHERE table_schema='oly_cell'
               AND (table_name,column_name) IN (('admission_accounts','max_pending'),
-                  ('admission_accounts','pending'),('receipts','admission_metered'));"""
+                  ('admission_accounts','pending'),('receipts','admission_metered'),
+                  ('admission_accounts','max_pending_bytes'),('admission_accounts','pending_bytes'),
+                  ('receipts','admission_bytes'));"""
 
         def assert_restored_fixture(env):
             self.assertEqual(json.loads(tools.sql(env, admission_schema)), [
                 ['admission_accounts', 'max_pending', 'bigint', 'NO', None],
+                ['admission_accounts', 'max_pending_bytes', 'bigint', 'YES', None],
                 ['admission_accounts', 'pending', 'bigint', 'NO', '0'],
+                ['admission_accounts', 'pending_bytes', 'bigint', 'NO', '0'],
+                ['receipts', 'admission_bytes', 'bigint', 'YES', None],
                 ['receipts', 'admission_metered', 'boolean', 'NO', 'false']], env['PGDATABASE'])
             self.assertEqual(json.loads(tools.sql(env, recovery_schema)),
                              expected_recovery_schema, env['PGDATABASE'])
@@ -924,10 +972,11 @@ class RealDrillTests(unittest.TestCase):
             assert_restored_fixture(env)
             self.check_admission_guards(tools, env)
             self.check_synchronous_genesis(tools, env)
-            for table in ('admission_accounts', 'receipts'):
+            for table in ('admission_accounts', 'receipts', 'inbox', 'tasks'):
                 self.assertEqual(fixture_rows(tools, env, table, snapshot_keys[table]), exact_source[table],
                                  (env['PGDATABASE'], table))
         print(json.dumps({'admission_pending_by_tenant': [1, 1, 1, 1, 0, 0],
+                          'admission_pending_bytes_by_tenant': [3, 0, 5, 5, 0, 0],
                           'admission_guard_probes': 'source and restore checked, rolled back',
                           'synchronous_genesis_probes': 'source and restore checked, rolled back',
                           'journal_scenarios': {'retained': 3, 'installed': 3},
@@ -1079,7 +1128,8 @@ class RealDrillTests(unittest.TestCase):
         self.assertEqual(fk_state, '23503', 'restored FK must reject the missing partition')
         print(json.dumps({'fk_sqlstate': fk_state, 'fk_probe': 'quota_accounts_missing_partition',
                           'migrations': report['verified']['migrations']}), flush=True)
-        tools.sql(target_env, "UPDATE oly_cell.inbox SET canonical_input=decode('01','hex');")
+        # Byte-metered inputs are immutable. Change scheduling metadata for the digest probe.
+        tools.sql(target_env, 'UPDATE oly_cell.inbox SET ready_at_ms=ready_at_ms+1;')
         tools.sql(target_env, 'UPDATE public.n4_precision SET amount=amount+0.00000000000000000001;')
         tools.sql(target_env, "SELECT setval('public.n4_sequence',104,false);")
         tools.sql(target_env, 'ALTER TABLE public.n4_precision ADD CONSTRAINT n4_positive CHECK(id>0);')

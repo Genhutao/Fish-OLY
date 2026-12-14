@@ -35,7 +35,7 @@ std::unique_ptr<Fixture> open_fixture() {
                              "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
                              "0010_task_candidate_successor_installation",
                              "0011_task_successor_recovery_index", "0012_admission_quota",
-                             "0013_synchronous_genesis"}) {
+                             "0013_synchronous_genesis", "0014_admission_bytes"}) {
         Args args;
         args.add(name);
         auto found = sql(f->conn, "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1", args);
@@ -125,19 +125,24 @@ Args account_key(const AdmissionRequest& request) {
     return args;
 }
 
-void require_pending(Fixture& f, const AdmissionRequest& request, std::int64_t expected) {
-    auto row = sql(f.conn, "SELECT pending FROM oly_cell.admission_accounts WHERE tenant_id=$1 "
+void require_pending(Fixture& f, const AdmissionRequest& request, std::int64_t expected,
+                     std::int64_t expected_bytes) {
+    auto row = sql(f.conn, "SELECT pending,pending_bytes FROM oly_cell.admission_accounts WHERE tenant_id=$1 "
                    "AND partition_id=$2 AND principal_id=$3", account_key(request));
     REQUIRE(PQntuples(row) == 1);
     REQUIRE(integer(row, 0, 0) == expected);
+    REQUIRE(integer(row, 0, 1) == expected_bytes);
 }
 
-void configure(Fixture& f, const AdmissionRequest& request, std::int64_t capacity = 1) {
+void configure(Fixture& f, const AdmissionRequest& request, std::int64_t capacity = 1,
+               std::optional<std::int64_t> byte_limit = std::nullopt) {
     auto args = account_key(request);
     args.integer(capacity);
+    if (byte_limit) args.integer(*byte_limit);
+    else args.values.push_back(nullptr);
     sql(f.conn, "INSERT INTO oly_cell.admission_accounts "
-        "(tenant_id,partition_id,principal_id,max_pending) VALUES ($1,$2,$3,$4)", args);
-    require_pending(f, request, 0);
+        "(tenant_id,partition_id,principal_id,max_pending,max_pending_bytes) VALUES ($1,$2,$3,$4,$5)", args);
+    require_pending(f, request, 0, 0);
 }
 
 Args command_key(const CommandKey& key) {
@@ -159,7 +164,9 @@ void require_rows(Fixture& f, const AdmissionRequest& request, std::optional<boo
         "(SELECT count(*) FROM oly_cell.inbox WHERE tenant_id=$1 AND stream_id=$2 "
         "AND principal_id=$3 AND action=$4 AND command_id=$5), "
         "(SELECT count(*) FROM oly_cell.tasks WHERE tenant_id=$1 AND stream_id=$2 "
-        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5)", args);
+        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5), "
+        "(SELECT admission_bytes FROM oly_cell.receipts WHERE tenant_id=$1 "
+        "AND stream_id=$2 AND principal_id=$3 AND action=$4 AND command_id=$5)", args);
     REQUIRE(PQntuples(rows) == 1);
     if (metered.has_value()) {
         REQUIRE(text(rows, 0, 0) == (*metered ? "t" : "f"));
@@ -168,6 +175,12 @@ void require_rows(Fixture& f, const AdmissionRequest& request, std::optional<boo
     }
     REQUIRE(integer(rows, 0, 1) == (metered.has_value() ? 1 : 0));
     REQUIRE(integer(rows, 0, 2) == (metered.has_value() && request.task ? 1 : 0));
+    if (metered.value_or(false)) {
+        const auto bytes = request.canonical_input.size() + (request.task ? request.task->input.size() : 0);
+        REQUIRE(integer(rows, 0, 3) == static_cast<std::int64_t>(bytes));
+    } else {
+        REQUIRE(PQgetisnull(rows, 0, 3));
+    }
 }
 
 void require_error(const WriteOutcome& outcome, std::string_view code) {
@@ -206,7 +219,7 @@ UnixMillis require_genesis(Fixture& f, const GenesisRequest& request,
     auto rows = sql(f.conn,
         "SELECT r.state, i.state, r.result_code, r.accepted_at_ms, r.terminal_at_ms, "
         "r.admission_metered, h.head_seq, (SELECT count(*) FROM oly_cell.facts "
-        "WHERE tenant_id=$1 AND stream_id=$2) FROM oly_cell.receipts r "
+        "WHERE tenant_id=$1 AND stream_id=$2), r.admission_bytes FROM oly_cell.receipts r "
         "JOIN oly_cell.inbox i USING (tenant_id,stream_id,principal_id,action,command_id) "
         "JOIN oly_cell.stream_heads h USING (tenant_id,stream_id) "
         "WHERE r.tenant_id=$1 AND r.stream_id=$2 AND r.principal_id=$3 "
@@ -220,6 +233,7 @@ UnixMillis require_genesis(Fixture& f, const GenesisRequest& request,
     REQUIRE(text(rows, 0, 5) == "f");
     REQUIRE(integer(rows, 0, 6) == 1);
     REQUIRE(integer(rows, 0, 7) == 1);
+    REQUIRE(PQgetisnull(rows, 0, 8));
     return receipt.accepted_at;
 }
 
@@ -237,7 +251,7 @@ CommitBatch terminal(const AdmissionRequest& request, CommandState state) {
 } // namespace
 
 TEST_CASE("PostgreSQL synchronous genesis leaves exhausted admission quota untouched",
-          "[integration][cell_pg][admission_quota][synchronous_genesis]") {
+          "[integration][cell_pg][admission_quota][admission_bytes][synchronous_genesis]") {
     auto f = open_fixture();
     const auto stream = f->next_unassigned_stream();
     const auto owner = f->seed(stream);
@@ -249,6 +263,9 @@ TEST_CASE("PostgreSQL synchronous genesis leaves exhausted admission quota untou
     SECTION("zero capacity") {
         configure(*f, command, 0);
     }
+    SECTION("zero byte capacity with a free slot") {
+        configure(*f, command, 1, 0);
+    }
     SECTION("the only slot is occupied on another stream") {
         configure(*f, command, 1);
         const auto other = other_stream_in_partition(*f, stream);
@@ -258,7 +275,7 @@ TEST_CASE("PostgreSQL synchronous genesis leaves exhausted admission quota untou
         require_rows(*f, blocker, true);
         pending = 1;
     }
-    require_pending(*f, command, pending);
+    require_pending(*f, command, pending, pending);
 
     GenesisRequest genesis;
     genesis.identity = command.identity;
@@ -273,31 +290,31 @@ TEST_CASE("PostgreSQL synchronous genesis leaves exhausted admission quota untou
     genesis.canonical_input = command.canonical_input;
     genesis.retain_until = UnixMillis{f->now + 86400000};
     const auto accepted = require_genesis(*f, genesis, store->create_stream(genesis), false);
-    require_pending(*f, command, pending);
+    require_pending(*f, command, pending, pending);
 
     store.reset();
     store = open_store(*f, true);
     const auto replayed = require_genesis(*f, genesis, store->create_stream(genesis), true);
     REQUIRE(replayed == accepted);
-    require_pending(*f, command, pending);
+    require_pending(*f, command, pending, pending);
 
     // The same action on a fresh command still goes through ordinary admission.
     auto ordinary = next_command(*f, command);
     ordinary.guard.expected.head = Sequence{1};
     require_error(store->admit(ordinary), "cell.admission_quota_exhausted");
     require_rows(*f, ordinary, std::nullopt);
-    require_pending(*f, command, pending);
+    require_pending(*f, command, pending, pending);
 }
 
 TEST_CASE("PostgreSQL admission quota preserves replay and conflict precedence at capacity one",
-          "[integration][cell_pg][admission_quota]") {
+          "[integration][cell_pg][admission_quota][admission_bytes]") {
     auto f = open_fixture();
     const auto first = seed(*f);
     configure(*f, first);
     auto store = open_store(*f, true);
     require_receipt(store->admit(first), false);
     require_rows(*f, first, true);
-    require_pending(*f, first, 1);
+    require_pending(*f, first, 1, 1);
     require_receipt(store->admit(first), true);
     store.reset();
     store = open_store(*f, true);
@@ -311,11 +328,11 @@ TEST_CASE("PostgreSQL admission quota preserves replay and conflict precedence a
     require_error(store->admit(second), "cell.admission_quota_exhausted");
     require_rows(*f, second, std::nullopt);
     require_rows(*f, first, true);
-    require_pending(*f, first, 1);
+    require_pending(*f, first, 1, 1);
 }
 
 TEST_CASE("PostgreSQL admission quota keeps pre-account receipts unmetered through completion",
-          "[integration][cell_pg][admission_quota]") {
+          "[integration][cell_pg][admission_quota][admission_bytes]") {
     auto f = open_fixture();
     const auto old = seed(*f);
     auto strict = open_store(*f, true);
@@ -329,16 +346,16 @@ TEST_CASE("PostgreSQL admission quota keeps pre-account receipts unmetered throu
     const auto current = next_command(*f, old);
     require_receipt(store->admit(current), false);
     require_rows(*f, current, true);
-    require_pending(*f, current, 1);
+    require_pending(*f, current, 1, 1);
     require_receipt(store->admit(old), true);
     require_receipt(store->commit(terminal(old, CommandState::committed)), false, CommandState::committed);
     require_rows(*f, old, false);
-    require_pending(*f, current, 1);
+    require_pending(*f, current, 1, 1);
     require_error(store->admit(next_command(*f, old)), "cell.admission_quota_exhausted");
 }
 
 TEST_CASE("PostgreSQL admission quota serializes the last slot across streams in one partition",
-          "[integration][cell_pg][admission_quota]") {
+          "[integration][cell_pg][admission_quota][admission_bytes]") {
     auto f = open_fixture();
     const auto first = seed(*f);
     auto second = next_command(*f, first);
@@ -348,7 +365,8 @@ TEST_CASE("PostgreSQL admission quota serializes the last slot across streams in
     REQUIRE(other.stream != first.identity.key.resource.stream);
     REQUIRE(partition_for(other) == first.guard.partition);
     seed_stream(*f, other, second.identity.key.principal);
-    configure(*f, first);
+    SECTION("last command slot") { configure(*f, first); }
+    SECTION("last byte with two command slots") { configure(*f, first, 2, 1); }
     auto a = open_store(*f, true);
     auto b = open_store(*f, true);
     std::barrier start{2};
@@ -364,38 +382,82 @@ TEST_CASE("PostgreSQL admission quota serializes the last slot across streams in
     require_error(first_won ? right : left, "cell.admission_quota_exhausted");
     require_rows(*f, first_won ? first : second, true);
     require_rows(*f, first_won ? second : first, std::nullopt);
-    require_pending(*f, first, 1);
+    require_pending(*f, first, 1, 1);
 }
 
 TEST_CASE("PostgreSQL admission quota rolls back the entire admission on task ID conflict",
-          "[integration][cell_pg][admission_quota]") {
+          "[integration][cell_pg][admission_quota][admission_bytes]") {
     auto f = open_fixture();
     auto first = seed(*f);
-    first.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), first.now, std::nullopt, 1, {}};
-    configure(*f, first, 2);
+    first.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), first.now, std::nullopt, 1,
+                                                 {std::byte{0}, std::byte{0xff}}};
+    configure(*f, first, 2); // NULL byte limit still meters both inputs.
     auto store = open_store(*f, true);
     require_receipt(store->admit(first), false);
-    require_pending(*f, first, 1);
+    require_pending(*f, first, 1, 3);
     auto second = next_command(*f, first);
     require_error(store->admit(second), "cell.task_conflict");
     require_rows(*f, second, std::nullopt);
     require_rows(*f, first, true);
-    require_pending(*f, first, 1);
+    require_pending(*f, first, 1, 3);
 
     second.task->task = f->next_id<TaskId>();
     require_receipt(store->admit(second), false);
     require_rows(*f, second, true);
-    require_pending(*f, first, 2);
+    require_pending(*f, first, 2, 6);
+}
+
+TEST_CASE("PostgreSQL admission bytes roll back task overflow and allow an exact fit",
+          "[integration][cell_pg][admission_quota][admission_bytes]") {
+    auto f = open_fixture();
+    const auto first = seed(*f);
+    configure(*f, first, 3, 6);
+    auto store = open_store(*f, true);
+    require_receipt(store->admit(first), false);
+    require_pending(*f, first, 1, 1);
+
+    // Two inbox bytes fit; the four task bytes put the account one byte over.
+    auto request = next_command(*f, first);
+    request.canonical_input.push_back(std::byte{0});
+    request.digest.hash = sha256(request.canonical_input);
+    request.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), request.now, std::nullopt, 1,
+        {std::byte{0}, std::byte{0x80}, std::byte{0xff}, std::byte{1}}};
+    require_error(store->admit(request), "cell.admission_quota_exhausted");
+    require_rows(*f, request, std::nullopt);
+    require_rows(*f, first, true);
+    require_pending(*f, first, 1, 1);
+
+    // Retry the identical command and task IDs after freeing exactly one byte.
+    require_receipt(store->commit(terminal(first, CommandState::committed)), false, CommandState::committed);
+    require_pending(*f, first, 0, 0);
+    require_receipt(store->admit(request), false);
+    require_rows(*f, request, true);
+    require_pending(*f, request, 1, 6);
+    store.reset();
+    store = open_store(*f, true);
+    require_receipt(store->admit(request), true);
+    auto conflict = request;
+    conflict.canonical_input.push_back(std::byte{1});
+    conflict.digest.hash = sha256(conflict.canonical_input);
+    require_error(store->admit(conflict), "cell.identity_conflict");
+    const auto extra = next_command(*f, first);
+    require_error(store->admit(extra), "cell.admission_quota_exhausted");
+    require_rows(*f, extra, std::nullopt);
+    require_rows(*f, request, true);
+    require_pending(*f, request, 1, 6);
 }
 
 TEST_CASE("PostgreSQL admission quota releases exactly once for each terminal state",
-          "[integration][cell_pg][admission_quota]") {
+          "[integration][cell_pg][admission_quota][admission_bytes]") {
     auto f = open_fixture();
-    const auto first = seed(*f);
+    auto first = seed(*f);
+    first.canonical_input = {std::byte{0}, std::byte{0x80}, std::byte{0xff}};
+    first.digest.hash = sha256(first.canonical_input);
     configure(*f, first);
     auto store = open_store(*f, true);
     require_receipt(store->admit(first), false);
-    require_pending(*f, first, 1);
+    require_rows(*f, first, true);
+    require_pending(*f, first, 1, 3);
     CommandState state = CommandState::committed;
     SECTION("committed") { state = CommandState::committed; }
     SECTION("denied") { state = CommandState::denied; }
@@ -403,15 +465,15 @@ TEST_CASE("PostgreSQL admission quota releases exactly once for each terminal st
     SECTION("failed") { state = CommandState::failed; }
     const auto batch = terminal(first, state);
     require_receipt(store->commit(batch), false, state);
-    require_pending(*f, first, 0);
+    require_pending(*f, first, 0, 0);
     require_rows(*f, first, true);
 
     // Refill before replay so even a decrement clamped at zero would be observable.
     const auto second = next_command(*f, first);
     require_receipt(store->admit(second), false);
-    require_pending(*f, second, 1);
+    require_pending(*f, second, 1, 3);
     require_receipt(store->commit(batch), true, state);
     require_receipt(store->admit(first), true, state);
-    require_pending(*f, second, 1);
+    require_pending(*f, second, 1, 3);
     require_error(store->admit(next_command(*f, first)), "cell.admission_quota_exhausted");
 }
