@@ -262,6 +262,21 @@ public:
         const TaskResultInstallationRequest& request) = 0;
 };
 
+// A terminal command can belong to a successor with the same identity and digest.
+// Resolve the exact root separately, without confirming, installing or retiring it.
+enum class TaskInstallCandidateResolutionKind { unresolved, root_prevented, root_installed };
+struct TaskInstallCandidateResolution {
+    TaskInstallCandidateResolutionKind kind{TaskInstallCandidateResolutionKind::unresolved};
+    InstallCandidateRef candidate;
+    std::optional<TaskResultInstallation> installation; // only for root_installed
+};
+class TaskInstallCandidateResolutionReader {
+public:
+    virtual ~TaskInstallCandidateResolutionReader() = default;
+    virtual Result<TaskInstallCandidateResolution> resolve_candidate(
+        const TaskResultInstallationRequest& request, const InstallCandidateRef& candidate) = 0;
+};
+
 // Independent permanent prevention port. The exact candidate reference and ORIGINAL
 // journal bytes are the immutable idempotent request; only claim.epoch is current.
 // This prevents installation only: it proves no external failure and grants no retry,

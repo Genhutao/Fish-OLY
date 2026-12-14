@@ -60,6 +60,8 @@
 
 - **显式恢复已激活后继（组件已验收）**。runner 和存储线程均默认关闭该功能。新 owner 可确认已安装后继，旧 epoch 未安装的批次保留原绑定，只做确认。schema10 定向 129 个用例通过，Release CTest 18/18。固定 root 退出、陈旧后继退出与文件退役仍待解决。
 
+- **候选核对与恢复索引**。schema11 新增按分区和完整结果键排序的未确认后继索引，运行时仍兼容 schema10。交接核对可显式要求精确 root 证明，已验证原批次永久禁止与同身份后继安装可区分。该报告没有所有权释放或文件退役权限。
+
 尚未完成：
 
 - **N1 阶段出口**：固定费用提交点已验收，admission quota 仍需实现。account 粒度为 tenant/partition/principal/unit，不宣称跨分区总额度。`705a036` 原子发放与 `1b1c91f` 严格 CLI 已提交验收；role isolation 未实现，生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。

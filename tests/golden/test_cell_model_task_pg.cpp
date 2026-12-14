@@ -17,6 +17,8 @@
 #include <oly/cell/commit_batch_codec.hpp>
 #include <oly/cell_pg/postgres_store.hpp>
 #include <oly/cell_svc/cell_service.hpp>
+#include <oly/cell_svc/task_handoff_codec.hpp>
+#include <oly/cell_svc/task_handoff_reconciler.hpp>
 #include <oly/cell_svc/task_result_codec.hpp>
 #include <oly/cell_svc/text_task.hpp>
 #include <oly/cell_svc/text_task_revalidator.hpp>
@@ -1610,7 +1612,7 @@ TEST_CASE("Real PostgreSQL prevented candidate leaves the sole runner slot for j
 }
 
 TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
-          "[integration][cell_pg][model_task_worker][successor_recovery]") {
+          "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set");
     bool installed = false;
@@ -1701,7 +1703,30 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
     auto denied = manual->install_candidate(predecessor);
     REQUIRE(std::holds_alternative<NotCommitted>(denied));
     REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.candidate_never_install");
+    std::vector<std::byte> handoff_bytes;
     if (installed) {
+        // Both pending batches share the same OLYR and business result. Only the
+        // exact candidate can distinguish the prevented root from its successor.
+        REQUIRE(same_identity(original.identity, batch.identity));
+        REQUIRE(original.digest == batch.digest);
+        REQUIRE(original.result_code == batch.result_code);
+        REQUIRE(original.result == batch.result);
+        REQUIRE(successor.predecessor.batch_digest != successor.successor.batch_digest);
+
+        TaskHandoffSnapshot snapshot{sha256(world.stream.tenant.bytes()),
+            fixture->next_id<CommandId>(), world.partition, world.epoch, {}};
+        auto pending = known;
+        pending.journal_record = record;
+        pending.journal_confirmed = true;
+        pending.requires_revalidation = true;
+        pending.pending_install_confirmation = original;
+        snapshot.handoff.known_results.push_back(pending); // OLYC v1
+        pending.pending_install_confirmation = batch;
+        pending.successor_binding = TaskInstallSuccessorBinding{successor.predecessor, successor.successor};
+        snapshot.handoff.known_results.push_back(std::move(pending)); // OLYC v2
+        auto encoded = encode_task_handoff_snapshot(snapshot);
+        REQUIRE(encoded);
+        handoff_bytes = std::move(*encoded);
         REQUIRE(std::holds_alternative<ConfirmedReceipt>(manual->install_successor(successor)));
     }
     if (installed || changed_before_install) {
@@ -1714,6 +1739,56 @@ TEST_CASE("Real PostgreSQL worker recovers a text successor without redispatch",
         world.epoch = OwnerEpoch{integer(changed, 0, 0)};
         REQUIRE(world.epoch != record.claim.epoch);
         successor.record.claim.epoch = world.epoch;
+    }
+    if (installed) {
+        const auto reopened = decode_task_handoff_snapshot(handoff_bytes);
+        REQUIRE(reopened);
+        REQUIRE(reopened->source_epoch == record.claim.epoch);
+        REQUIRE(reopened->source_epoch != world.epoch);
+        const auto& results = reopened->handoff.known_results;
+        REQUIRE(results.size() == 2);
+        const auto v1 = encode_task_result_recovery_record(results[0]);
+        const auto v2 = encode_task_result_recovery_record(results[1]);
+        REQUIRE(v1);
+        REQUIRE(v2);
+        REQUIRE(v1->size() >= 8);
+        REQUIRE(v2->size() >= 8);
+        REQUIRE(to_hex(std::span<const std::byte>(*v1).first(8)) == "4f4c594300000001");
+        REQUIRE(to_hex(std::span<const std::byte>(*v2).first(8)) == "4f4c594300000002");
+
+        TaskHandoffReconcileOptions reconcile;
+        reconcile.expected_namespace = sha256(world.stream.tenant.bytes());
+        reconcile.expected_partition = world.partition;
+        reconcile.current_epoch = world.epoch;
+        reconcile.max_entries = 2;
+        reconcile.exact_root_required = true;
+        const auto report = reconcile_task_handoff(
+            *reopened, reconcile, *manual, *manual, manual.get(), manual.get());
+        REQUIRE(report);
+        REQUIRE(report->entries.size() == 2);
+        CHECK(report->next_cursor == 2);
+        CHECK(report->end_of_known_results);
+        CHECK_FALSE(report->is_acknowledgment);
+        CHECK_FALSE(report->permits_retirement);
+        const auto& prevented = report->entries[0];
+        CHECK(prevented.index == 0);
+        REQUIRE(prevented.status == TaskHandoffEntryStatus::root_prevented);
+        REQUIRE(prevented.prevented_root);
+        CHECK(*prevented.prevented_root == successor.predecessor);
+        CHECK_FALSE(prevented.installation);
+        const auto& confirmed = report->entries[1];
+        CHECK(confirmed.index == 1);
+        REQUIRE(confirmed.status == TaskHandoffEntryStatus::installed_confirmed);
+        CHECK_FALSE(confirmed.prevented_root);
+        REQUIRE(confirmed.installation);
+        CHECK(confirmed.installation->observation == TaskResultInstallationObservation::confirmed);
+        REQUIRE(confirmed.installation->evidence);
+        REQUIRE(confirmed.installation->receipt);
+        CHECK(confirmed.installation->receipt->result == batch.result);
+        CHECK(confirmed.installation->receipt->retain_until == batch.retain_until);
+        const auto unchanged = encode_task_handoff_snapshot(*reopened);
+        REQUIRE(unchanged);
+        CHECK(*unchanged == handoff_bytes);
     }
     // Read-only proof can already succeed for the installed row. It must still
     // be visible to the worker until the separate confirmation write succeeds.

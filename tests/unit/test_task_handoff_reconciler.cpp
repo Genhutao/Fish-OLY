@@ -201,6 +201,46 @@ public:
     TaskResultInstallation outcome;
     std::optional<TaskInstallSuccessorRequest> last;
 };
+class RootReader final : public TaskInstallCandidateResolutionReader {
+public:
+    Result<TaskInstallCandidateResolution> resolve_candidate(
+        const TaskResultInstallationRequest& request, const InstallCandidateRef& candidate) override {
+        ++calls;
+        last = request;
+        requested = candidate;
+        if (throws) throw std::runtime_error("SECRET resolution exception");
+        if (fails) return unexpected(err("SECRET resolution code", "SECRET resolution message"));
+        return outcome;
+    }
+    void installed(const TaskKnownResult& value) {
+        const auto& pending = *value.pending_install_confirmation;
+        const auto& claim = value.intent.claim;
+        const auto root = install_candidate_ref(
+            {claim.stream, claim.task, claim.generation, claim.attempt}, pending);
+        REQUIRE(root);
+        outcome.kind = TaskInstallCandidateResolutionKind::root_installed;
+        outcome.candidate = *root;
+        auto& proof = outcome.installation.emplace();
+        proof.observation = TaskResultInstallationObservation::confirmed;
+        proof.evidence = CommitEvidence{Durability::local_flush, "root-db", Generation{88}, "0/BEAD"};
+        proof.reason = err("SECRET reason", "SECRET message");
+        auto& receipt = proof.receipt.emplace();
+        receipt.identity = pending.identity;
+        receipt.digest = pending.digest;
+        receipt.state = pending.terminal_state;
+        receipt.accepted_at = UnixMillis{150};
+        receipt.terminal_at = UnixMillis{710};
+        receipt.retain_until = pending.retain_until;
+        receipt.result_version = StreamVersion{Sequence{100}, Revision{17}, Revision{17}, Revision{19}};
+        receipt.result_code = pending.result_code;
+        receipt.result = pending.result;
+    }
+    unsigned calls{};
+    bool throws{}, fails{};
+    TaskInstallCandidateResolution outcome;
+    std::optional<TaskResultInstallationRequest> last;
+    InstallCandidateRef requested;
+};
 void same_record(const TaskResultRecord& actual, const TaskResultRecord& expected, OwnerEpoch epoch) {
     CHECK(actual.claim.task == expected.claim.task);
     CHECK(actual.claim.stream == expected.claim.stream);
@@ -576,6 +616,216 @@ TEST_CASE("Successor handoff entries require the independent exact read-only con
     const auto after = encode_task_handoff_snapshot(value);
     REQUIRE(after);
     CHECK(*after == *before);
+}
+
+TEST_CASE("Exact root resolution uses original evidence and the complete pending candidate",
+          "[cell_svc][task_handoff_reconciler][candidate_resolution]") {
+    auto value = snapshot();
+    auto& result = value.handoff.known_results[0];
+    add_pending(result);
+    RootReader root;
+    root.installed(result);
+    SECTION("permanent prevention reports only the exact root") {
+        add_journal(result);
+        root.outcome.kind = TaskInstallCandidateResolutionKind::root_prevented;
+        root.outcome.installation.reset();
+    }
+    SECTION("installed with saved journal") { add_journal(result); }
+    SECTION("installed with reconstructed original and unchanged state bytes") {
+        root.outcome.installation->receipt->result_version->state = Revision{16};
+    }
+    const auto before = encode_task_handoff_snapshot(value);
+    REQUIRE(before);
+    const auto original = encode_task_known_result(result);
+    REQUIRE(original);
+    const auto& pending = *result.pending_install_confirmation;
+    const auto& task = result.claim.task;
+    const auto expected = install_candidate_ref({task.stream, task.id, task.generation, task.attempt}, pending);
+    REQUIRE(expected);
+    Journal journal;
+    Reader reader;
+    SuccessorReader successor;
+    auto config = options(value);
+    config.exact_root_required = true;
+    const auto report = reconcile_task_handoff(value, config, journal, reader, &successor, &root);
+    REQUIRE(report);
+    REQUIRE(report->entries.size() == 1);
+    CHECK(journal.calls == 0);
+    CHECK(reader.calls == 0);
+    CHECK(successor.calls == 0);
+    CHECK(root.calls == 1);
+    REQUIRE(root.last);
+    CHECK(root.requested == *expected);
+    same_record(root.last->record, {result.intent.claim, task_result_codec_version, *original, sha256(*original)},
+                config.current_epoch);
+    CHECK(root.last->identity.key == pending.identity.key);
+    CHECK(root.last->identity.format == pending.identity.format);
+    CHECK(root.last->identity.issuer_generation == pending.identity.issuer_generation);
+    CHECK(root.last->identity.issued_at == pending.identity.issued_at);
+    CHECK(root.last->identity.admission_until == pending.identity.admission_until);
+    CHECK(root.last->identity.authentication == pending.identity.authentication);
+    CHECK(root.last->digest == pending.digest);
+    const auto& entry = report->entries[0];
+    CHECK(entry.error.code.empty());
+    if (root.outcome.kind == TaskInstallCandidateResolutionKind::root_prevented) {
+        CHECK(entry.status == TaskHandoffEntryStatus::root_prevented);
+        REQUIRE(entry.prevented_root);
+        CHECK(*entry.prevented_root == *expected);
+        CHECK_FALSE(entry.installation);
+    } else {
+        CHECK(entry.status == TaskHandoffEntryStatus::installed_confirmed);
+        CHECK_FALSE(entry.prevented_root);
+        REQUIRE(entry.installation);
+        REQUIRE(entry.installation->receipt);
+        CHECK(entry.installation->receipt->result == pending.result);
+        CHECK(entry.installation->receipt->result_version == root.outcome.installation->receipt->result_version);
+        REQUIRE(entry.installation->evidence);
+        CHECK(entry.installation->evidence->database_instance == "root-db");
+        CHECK(entry.installation->reason.code.empty());
+        CHECK(entry.installation->reason.message.empty());
+    }
+    not_ack(*report);
+    const auto after = encode_task_handoff_snapshot(value);
+    REQUIRE(after);
+    CHECK(*after == *before);
+}
+
+TEST_CASE("Exact root uncertainty and contradictory proofs never fall back or release evidence",
+          "[cell_svc][task_handoff_reconciler][candidate_resolution]") {
+    using Kind = TaskInstallCandidateResolutionKind;
+    auto value = snapshot();
+    auto& result = value.handoff.known_results[0];
+    add_journal(result);
+    add_pending(result);
+    const auto before = encode_task_handoff_snapshot(value);
+    REQUIRE(before);
+    Journal journal;
+    Reader reader;
+    SuccessorReader successor;
+    successor.confirm(*result.pending_install_confirmation);
+    RootReader root;
+    root.installed(result);
+    auto& resolution = root.outcome;
+    auto& proof = *resolution.installation;
+    auto& receipt = *proof.receipt;
+    auto status = TaskHandoffEntryStatus::error;
+    const char* code = "cell_svc.task_handoff_invalid_confirmation";
+    bool provide_reader = true;
+    SECTION("missing port") {
+        provide_reader = false;
+        code = "cell_svc.task_handoff_root_resolution_unsupported";
+    }
+    SECTION("adapter error") { root.fails = true; code = "cell_svc.task_handoff_confirmation_failed"; }
+    SECTION("exception") { root.throws = true; code = "cell_svc.task_handoff_reconcile_exception"; }
+    SECTION("unresolved") {
+        resolution.kind = Kind::unresolved;
+        resolution.installation.reset();
+        status = TaskHandoffEntryStatus::unresolved;
+        code = "cell_svc.task_handoff_installation_unresolved";
+    }
+    SECTION("unresolved with proof") { resolution.kind = Kind::unresolved; }
+    SECTION("prevention with proof") { resolution.kind = Kind::root_prevented; }
+    SECTION("prevention for a different candidate id") {
+        resolution.kind = Kind::root_prevented;
+        resolution.installation.reset();
+        resolution.candidate.id = id<CommandId>(902);
+    }
+    SECTION("installed with a different candidate digest") { resolution.candidate.batch_digest = hash(90); }
+    SECTION("successor with identical command, digest and terminal result cannot stand in for root") {
+        auto other = *result.pending_install_confirmation;
+        other.facts[0].payload = {std::byte{99}};
+        const auto& claim = result.intent.claim;
+        const auto ref = install_candidate_ref({claim.stream, claim.task, claim.generation, claim.attempt}, other);
+        REQUIRE(ref);
+        REQUIRE(*ref != resolution.candidate);
+        resolution.candidate = *ref;
+    }
+    SECTION("missing installation") { resolution.installation.reset(); }
+    SECTION("unconfirmed installation") { proof.observation = TaskResultInstallationObservation::unresolved; }
+    SECTION("missing receipt") { proof.receipt.reset(); }
+    SECTION("missing evidence") { proof.evidence.reset(); }
+    SECTION("identity changed") { receipt.identity.authentication = hash(99); }
+    SECTION("digest changed") { receipt.digest.hash = hash(99); }
+    SECTION("not terminal") { receipt.state = CommandState::running; }
+    SECTION("different terminal state") { receipt.state = CommandState::denied; }
+    SECTION("different result code") { receipt.result_code = "other"; }
+    SECTION("different result bytes") { receipt.result = {std::byte{99}}; }
+    SECTION("pending reconciliation") { receipt.reconciliation_pending = true; }
+    SECTION("missing terminal time") { receipt.terminal_at.reset(); }
+    SECTION("terminal before acceptance") { receipt.terminal_at = UnixMillis{149}; }
+    SECTION("missing retention") { receipt.retain_until.reset(); }
+    SECTION("retention before terminal") { receipt.terminal_at = UnixMillis{801}; }
+    SECTION("different retention") { receipt.retain_until = UnixMillis{801}; }
+    SECTION("missing result version") { receipt.result_version.reset(); }
+    SECTION("wrong head") { --receipt.result_version->head.value; }
+    SECTION("impossible state revision") { ++receipt.result_version->state.value; }
+    SECTION("wrong policy revision") { ++receipt.result_version->policy.value; }
+    SECTION("wrong ACL revision") { --receipt.result_version->acl.value; }
+    auto config = options(value);
+    config.exact_root_required = true;
+    const auto report = reconcile_task_handoff(value, config, journal, reader, &successor,
+                                               provide_reader ? &root : nullptr);
+    REQUIRE(report);
+    REQUIRE(report->entries.size() == 1);
+    const auto& entry = report->entries[0];
+    CHECK(entry.status == status);
+    CHECK(entry.error.code == code);
+    CHECK(entry.error.message.empty());
+    CHECK_FALSE(entry.installation);
+    CHECK_FALSE(entry.prevented_root);
+    CHECK(root.calls == (provide_reader ? 1u : 0u));
+    CHECK(journal.calls == 0);
+    CHECK(reader.calls == 0);
+    CHECK(successor.calls == 0);
+    CHECK(report->next_cursor == 1);
+    not_ack(*report);
+    const auto after = encode_task_handoff_snapshot(value);
+    REQUIRE(after);
+    CHECK(*after == *before);
+}
+
+TEST_CASE("Root resolution is opt-in and preserves successor and retention routing",
+          "[cell_svc][task_handoff_reconciler][candidate_resolution]") {
+    auto value = snapshot();
+    auto& results = value.handoff.known_results;
+    results.resize(3, known());
+    add_pending(results[0]);
+    add_successor(results[1]);
+    Journal journal;
+    Reader reader;
+    SuccessorReader successor;
+    successor.confirm(*results[1].pending_install_confirmation);
+    RootReader root;
+    root.throws = true;
+    auto config = options(value);
+    config.max_entries = 3;
+    bool provide_successor = true;
+    SECTION("legacy mode ignores the supplied root port") { CHECK_FALSE(config.exact_root_required); }
+    SECTION("strict mode continues past a root error") { config.exact_root_required = true; }
+    SECTION("strict mode cannot use root resolution for a missing successor port") {
+        config.exact_root_required = true;
+        provide_successor = false;
+    }
+    const auto report = reconcile_task_handoff(value, config, journal, reader,
+                                               provide_successor ? &successor : nullptr, &root);
+    REQUIRE(report);
+    REQUIRE(report->entries.size() == 3);
+    CHECK(report->entries[0].status == (config.exact_root_required ? TaskHandoffEntryStatus::error
+                                                                 : TaskHandoffEntryStatus::installed_confirmed));
+    if (provide_successor) {
+        CHECK(report->entries[1].status == TaskHandoffEntryStatus::installed_confirmed);
+    } else {
+        CHECK(report->entries[1].status == TaskHandoffEntryStatus::error);
+        CHECK(report->entries[1].error.code == "cell_svc.task_handoff_successor_confirmation_unsupported");
+    }
+    CHECK(report->entries[2].status == TaskHandoffEntryStatus::original_evidence_retained);
+    CHECK(root.calls == (config.exact_root_required ? 1u : 0u));
+    CHECK(reader.calls == (config.exact_root_required ? 0u : 1u));
+    CHECK(successor.calls == (provide_successor ? 1u : 0u));
+    CHECK(journal.calls == 1);
+    CHECK(report->next_cursor == 3);
+    CHECK(report->end_of_known_results);
+    not_ack(*report);
 }
 
 TEST_CASE("A 64 entry sweep is bounded and an empty snapshot is still not an ack",

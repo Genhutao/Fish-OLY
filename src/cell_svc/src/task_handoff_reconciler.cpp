@@ -1,5 +1,6 @@
 #include "oly/cell_svc/task_handoff_reconciler.hpp"
 
+#include "oly/cell/commit_batch_codec.hpp"
 #include "oly/cell_svc/task_result_codec.hpp"
 #include "oly/core/hash.hpp"
 
@@ -55,13 +56,93 @@ cell::TaskResultRecord current_record(const TaskKnownResult& value, cell::OwnerE
     return {claim, task_result_codec_version, std::move(*encoded), digest};
 }
 
+bool valid_root_terminal(const cell::Receipt& receipt, const cell::CommitBatch& pending) {
+    // Terminal time is assigned by storage, independently of the batch's caller clock.
+    if (receipt.reconciliation_pending || receipt.accepted_at.value < 0 || !receipt.terminal_at ||
+        *receipt.terminal_at < receipt.accepted_at || !receipt.retain_until ||
+        *receipt.retain_until < *receipt.terminal_at || *receipt.retain_until != pending.retain_until ||
+        !receipt.result_version) return false;
+
+    // validate_batch already checked sequence/revision overflow. The previous state
+    // bytes aren't in the handoff, so a nonempty replacement can also be a no-op.
+    const auto& before = pending.guard.expected;
+    const auto& after = *receipt.result_version;
+    const auto head = cell::advance(before.head, pending.facts.size());
+    const bool lifecycle_changed = pending.lifecycle != cell::Lifecycle::active;
+    const bool state_unchanged = !lifecycle_changed && after.state == before.state;
+    const bool state_changed = (lifecycle_changed || !pending.current_state.empty()) &&
+                               after.state.value == before.state.value + 1;
+    return head && after.head == *head && (state_unchanged || state_changed) &&
+           after.policy.value == before.policy.value + (lifecycle_changed ? 1 : 0) &&
+           after.acl.value == before.acl.value + (pending.acl.empty() ? 0 : 1);
+}
+
+void report_installation(cell::TaskResultInstallation&& outcome, const TaskKnownResult& value,
+                         bool exact_root, TaskHandoffEntryReport& entry) {
+    const auto& pending = *value.pending_install_confirmation;
+    const auto& receipt = outcome.receipt;
+    if (outcome.observation != cell::TaskResultInstallationObservation::confirmed ||
+        !receipt || !outcome.evidence || !cell::is_terminal(receipt->state) ||
+        !cell::validate_retry(*receipt, pending.identity, pending.digest) ||
+        ((exact_root || value.successor_binding) &&
+         (receipt->state != pending.terminal_state || receipt->result_code != pending.result_code ||
+          receipt->result != pending.result)) ||
+        (exact_root && !valid_root_terminal(*receipt, pending))) {
+        fail(entry, "cell_svc.task_handoff_invalid_confirmation");
+        return;
+    }
+    // Never expose an arbitrary adapter reason message in the report.
+    outcome.reason = {};
+    entry.installation = std::move(outcome);
+    entry.status = TaskHandoffEntryStatus::installed_confirmed;
+}
+
+void resolve_root(const TaskKnownResult& value, cell::OwnerEpoch epoch,
+                  cell::TaskInstallCandidateResolutionReader* reader, TaskHandoffEntryReport& entry) {
+    if (!reader) {
+        fail(entry, "cell_svc.task_handoff_root_resolution_unsupported");
+        return;
+    }
+    const auto& claim = value.intent.claim;
+    const auto& pending = *value.pending_install_confirmation;
+    const auto root = cell::install_candidate_ref(
+        {claim.stream, claim.task, claim.generation, claim.attempt}, pending);
+    if (!root) {
+        fail(entry, "cell_svc.task_handoff_invalid_record");
+        return;
+    }
+    auto resolution = reader->resolve_candidate(
+        {current_record(value, epoch), pending.identity, pending.digest}, *root);
+    using Kind = cell::TaskInstallCandidateResolutionKind;
+    if (!resolution) {
+        fail(entry, "cell_svc.task_handoff_confirmation_failed");
+    } else if (resolution->candidate != *root ||
+               resolution->installation.has_value() != (resolution->kind == Kind::root_installed)) {
+        fail(entry, "cell_svc.task_handoff_invalid_confirmation");
+    } else if (resolution->kind == Kind::root_prevented) {
+        entry.prevented_root = *root;
+        entry.status = TaskHandoffEntryStatus::root_prevented;
+    } else if (resolution->kind == Kind::root_installed) {
+        report_installation(std::move(*resolution->installation), value, true, entry);
+    } else if (resolution->kind == Kind::unresolved) {
+        fail(entry, "cell_svc.task_handoff_installation_unresolved", TaskHandoffEntryStatus::unresolved);
+    } else {
+        fail(entry, "cell_svc.task_handoff_invalid_confirmation");
+    }
+}
+
 void reconcile_entry(const TaskKnownResult& value, const TaskHandoffReconcileOptions& options,
                      cell::TaskResultJournal& journal,
                      cell::TaskResultInstallationReader& reader,
                      cell::TaskInstallSuccessorInstallationReader* successor_reader,
+                     cell::TaskInstallCandidateResolutionReader* root_reader,
                      TaskHandoffEntryReport& entry) {
     if (!valid_scope(value, options.expected_partition) || !valid_record(value)) {
         fail(entry, "cell_svc.task_handoff_invalid_record");
+        return;
+    }
+    if (options.exact_root_required && value.pending_install_confirmation && !value.successor_binding) {
+        resolve_root(value, options.current_epoch, root_reader, entry);
         return;
     }
     if (value.successor_binding && !successor_reader) {
@@ -84,20 +165,8 @@ void reconcile_entry(const TaskKnownResult& value, const TaskHandoffReconcileOpt
             fail(entry, "cell_svc.task_handoff_confirmation_failed");
         } else if (outcome->observation == cell::TaskResultInstallationObservation::unresolved) {
             fail(entry, "cell_svc.task_handoff_installation_unresolved", TaskHandoffEntryStatus::unresolved);
-        } else if (outcome->observation != cell::TaskResultInstallationObservation::confirmed ||
-                   !outcome->receipt || !outcome->evidence ||
-                   !cell::is_terminal(outcome->receipt->state) ||
-                   !cell::validate_retry(*outcome->receipt, pending.identity, pending.digest) ||
-                   (value.successor_binding &&
-                    (outcome->receipt->state != pending.terminal_state ||
-                     outcome->receipt->result_code != pending.result_code ||
-                     outcome->receipt->result != pending.result))) {
-            fail(entry, "cell_svc.task_handoff_invalid_confirmation");
         } else {
-            // Never expose an arbitrary adapter reason message in the report.
-            outcome->reason = {};
-            entry.installation = std::move(*outcome);
-            entry.status = TaskHandoffEntryStatus::installed_confirmed;
+            report_installation(std::move(*outcome), value, false, entry);
         }
         return; // Pending uncertainty MUST NOT fall through to a retain/write.
     }
@@ -120,7 +189,8 @@ void reconcile_entry(const TaskKnownResult& value, const TaskHandoffReconcileOpt
 Result<TaskHandoffReconcileReport> reconcile_task_handoff(
     const TaskHandoffSnapshot& snapshot, const TaskHandoffReconcileOptions& options,
     cell::TaskResultJournal& journal, cell::TaskResultInstallationReader& installation_reader,
-    cell::TaskInstallSuccessorInstallationReader* successor_reader) {
+    cell::TaskInstallSuccessorInstallationReader* successor_reader,
+    cell::TaskInstallCandidateResolutionReader* root_reader) {
     try {
         if (options.expected_namespace.is_nil() ||
             options.expected_partition.value >= cell::virtual_partition_count ||
@@ -153,7 +223,7 @@ Result<TaskHandoffReconcileReport> reconcile_task_handoff(
             entry.index = options.cursor + offset;
             try {
                 reconcile_entry(handoff.known_results[entry.index], options, journal,
-                                installation_reader, successor_reader, entry);
+                                installation_reader, successor_reader, root_reader, entry);
             } catch (const std::bad_alloc&) {
                 fail(entry, "cell_svc.task_handoff_reconcile_allocation");
             } catch (const std::length_error&) {

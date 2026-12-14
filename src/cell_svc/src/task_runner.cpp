@@ -618,7 +618,9 @@ bool TaskRunner::install_pending(std::size_t index, TaskPumpStats& stats,
         }
 
         const cell::TaskInstallCandidateRequest request{*active.journal_record, *expected};
-        if (!active.candidate_installed) {
+        // A historical guard cannot authorize a first install. Keep the exact root
+        // and check for an earlier commit under the current journal claim's epoch.
+        if (!active.candidate_installed && batch.guard.epoch == options_.owner_epoch) {
             auto installed = candidate_store_->install_candidate(request);
             if (!std::holds_alternative<cell::ConfirmedReceipt>(installed)) {
                 if (auto* unknown = std::get_if<cell::UnknownCommit>(&installed)) {

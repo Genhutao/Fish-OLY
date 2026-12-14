@@ -245,6 +245,8 @@ schema10 的显式 successor 激活、精确安装及正向确认组件已验收
 
 接管后仅向专用端口传递原 journal 和双引用。确认必须同时匹配完整身份、摘要、终态、结果码和结果字节，且包含提交证据和结果版本。已知安装成功时仅重试确认。其余写入观察仍可通过同绑定正向证明完成，旧 owner 则立即停止本轮。未完成项通过 OLYC v2 交接。恢复不执行 prevent、propose、activate 或再次派发。旧 root 的固定批次退出与交接文件退役仍待独立证明。
 
+OLYC v1 未标明候选模式。核对候选管理的交接记录时，调用方须显式选择 `TaskHandoffReconcileOptions::exact_root_required` 并传入 `TaskInstallCandidateResolutionReader`。通用旧路径只证明命令身份与摘要对应的安装，不能区分结果相同的原批次和后继。严格模式从完整结果键和原待确认批次派生 root 引用，每项最多一次存储调用，缺端口或出错时禁止回退。`root_prevented` 只证明该引用永久禁止，不能用作业务完成、费用释放、重派发、删除文件或释放活动槽的依据。带双引用的后继始终走后继专用只读证明。
+
 已验收边界：外部效果已完成但在 journal retain 前崩溃时，结果证据尚未持久化，该尝试仍可能保持 unknown。生产模型未接线，也没有通用 business revalidator；N2 不因此视为完成。验收数字见 09。
 
 ### 6.3 记忆、版本与保留

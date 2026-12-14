@@ -5253,6 +5253,24 @@ Result<TaskInstallCandidatePage> PostgresCellStore::scan_candidates(
 
 Result<std::optional<TaskInstallCandidate>> PostgresCellStore::lookup_candidate(
     const TaskResultInstallationRequest& request) {
+    return observe_candidate(request, nullptr);
+}
+
+Result<TaskInstallCandidateResolution> PostgresCellStore::resolve_candidate(
+    const TaskResultInstallationRequest& request, const InstallCandidateRef& candidate) {
+    if (candidate.id.is_nil() || candidate.batch_digest.is_nil())
+        return unexpected(err("cell.invalid_install_candidate"));
+    TaskInstallCandidateResolution resolution;
+    resolution.candidate = candidate;
+    auto observed = observe_candidate(request, &resolution);
+    if (!observed) return unexpected(observed.error());
+    return resolution;
+}
+
+// Lookup and strict handoff resolution share one authority snapshot and one lease.
+// No caller can observe a provisional resolution if the read COMMIT fails.
+Result<std::optional<TaskInstallCandidate>> PostgresCellStore::observe_candidate(
+    const TaskResultInstallationRequest& request, TaskInstallCandidateResolution* resolution) {
     const auto& record = request.record;
     const auto& claim = record.claim;
     auto shape = validate_claim_ref_shape(claim);
@@ -5379,7 +5397,7 @@ Result<std::optional<TaskInstallCandidate>> PostgresCellStore::lookup_candidate(
     // No unconfirmed predicate: an immutable winner remains discoverable after confirmation.
     auto row = exec_params(conn,
         "SELECT stream_id,partition_id,original_payload_digest,candidate_id,batch_digest,"
-        "batch_bytes,created_epoch,installed_at_ms IS NOT NULL "
+        "batch_bytes,created_epoch,installed_at_ms IS NOT NULL,confirmed_at_ms IS NOT NULL "
         "FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2 "
         "AND generation=$3 AND attempt=$4 FOR UPDATE", scope);
     if (!row) return fail(row.error());
@@ -5430,14 +5448,57 @@ Result<std::optional<TaskInstallCandidate>> PostgresCellStore::lookup_candidate(
     if (batch->guard.partition != partition || batch->guard.epoch.value <= 0) {
         return fail(err("cell.task_scope_mismatch"));
     }
+    if (resolution && resolution->candidate != *expected)
+        return fail(err("cell.candidate_conflict"));
     auto prevented = candidate_prevented(conn, claim);
     if (!prevented) return fail(prevented.error());
-    if (*prevented) return fail(err("cell.candidate_never_install"));
+    if (*prevented) {
+        if (!resolution) return fail(err("cell.candidate_never_install"));
+        auto confirmed = bool_at(row->get(), 0, 8);
+        if (!confirmed) return fail(confirmed.error());
+        if (*installed || *confirmed) return fail(err("cell.storage_corrupt"));
+        // A successor may have installed the original journal. It cannot install
+        // this root. Never attribute the successor's receipt to the saved root.
+        resolution->kind = TaskInstallCandidateResolutionKind::root_prevented;
+        return finish(std::nullopt);
+    }
     if (*installed != *journal_installed ||
         (*installed ? task->state != "terminal" :
             (task->state != "claimed" && task->state != "dispatching" &&
              task->state != "unknown" && task->state != "result"))) {
         return fail(err("cell.result_installation_unproven"));
+    }
+    if (resolution) {
+        if (!*installed) return finish(std::nullopt);
+        // Scope, exact references, original payload and authenticated origin were
+        // checked above. Require both installed links and the same terminal result.
+        const auto& terminal = parsed->receipt;
+        if (!is_terminal(terminal.state) || !terminal.terminal_at || !terminal.result_version ||
+            terminal.reconciliation_pending || terminal.state != batch->terminal_state ||
+            terminal.result_code != batch->result_code || terminal.result != batch->result)
+            return fail(err("cell.result_installation_unproven"));
+        scope.add_id(key.principal);
+        scope.add(key.action);
+        scope.add_id(key.command);
+        scope.add_content(request.digest.hash);
+        scope.add_bytes(batch->result);
+        auto proof = exec_params(conn,
+            "SELECT 1 FROM oly_cell.task_install_candidates c "
+            "JOIN oly_cell.task_result_journal j USING (tenant_id,stream_id,task_id,generation,attempt) "
+            "JOIN oly_cell.tasks t USING (tenant_id,stream_id,task_id,generation,attempt) "
+            "WHERE c.tenant_id=$1 AND c.task_id=$2 AND c.generation=$3 AND c.attempt=$4 "
+            "AND (c.installed_principal_id,c.installed_action,c.installed_command_id,c.installed_request_digest) "
+            "= ($5::bytea,$6::text,$7::bytea,$8::bytea) "
+            "AND (j.installed_principal_id,j.installed_action,j.installed_command_id,j.installed_request_digest) "
+            "= ($5::bytea,$6::text,$7::bytea,$8::bytea) AND t.result=$9::bytea", scope);
+        if (!proof) return fail(proof.error());
+        if (PQntuples(*proof) != 1) return fail(err("cell.result_installation_unproven"));
+        auto evidence = collect_evidence(conn, conn.instance, static_cast<std::uint64_t>(claim.epoch.value));
+        if (!evidence) return fail(evidence.error());
+        resolution->kind = TaskInstallCandidateResolutionKind::root_installed;
+        resolution->installation = TaskResultInstallation{TaskResultInstallationObservation::confirmed,
+            std::move(parsed->receipt), std::move(*evidence), {}};
+        return finish(std::nullopt);
     }
     // Preserve the canonical original guard. Only the returned record's epoch is current.
     return finish(TaskInstallCandidate{record, InstallCandidateRef{*candidate_id, *batch_digest},

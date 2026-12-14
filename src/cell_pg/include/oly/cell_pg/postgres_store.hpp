@@ -120,6 +120,7 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
                                 public TaskResultInstallationReader, public TaskInstallCandidateStore,
                                 public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention,
+                                public TaskInstallCandidateResolutionReader,
                                 public TaskInstallSuccessorProposalStore, public TaskInstallSuccessorStore,
                                 public TaskInstallSuccessorRecoveryReader,
                                 public TaskInstallSuccessorInstallationReader {
@@ -190,6 +191,9 @@ public:
     Result<std::optional<TaskInstallCandidate>> lookup_candidate(
         const TaskResultInstallationRequest& request) override;
 
+    Result<TaskInstallCandidateResolution> resolve_candidate(
+        const TaskResultInstallationRequest& request, const InstallCandidateRef& candidate) override;
+
     TaskInstallCandidateOutcome retain_successor_proposal(
         const TaskResultRecord& record, const InstallCandidateRef& predecessor,
         const CommitBatch& batch) override;
@@ -250,6 +254,8 @@ public:
                                     std::uint64_t required_permissions);
 
 private:
+    Result<std::optional<TaskInstallCandidate>> observe_candidate(
+        const TaskResultInstallationRequest& request, TaskInstallCandidateResolution* resolution);
     struct Impl;
     explicit PostgresCellStore(std::unique_ptr<Impl> impl);
 

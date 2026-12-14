@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **固定原批次只读裁决**。启用 `exact_root_required` 后，无后继绑定的待确认批次走独立 `resolve_candidate`，由保存的批次和完整任务键派生引用。真实 PG 在同一事务校验当前权限、原证据、精确候选、安装关联与任务结果。原批次永久禁止时返回 `root_prevented` 和该引用，不附安装证明。混合 OLYH 重开后同身份、同结果的后继独立获得正向证明。runner 对历史 epoch 的 root 也只尝试精确确认，保留原批次，真正失权仍短路。组合定向 104 个用例、1378794 条断言通过。Release CTest 18/18，121.73 s（PG 61.92 s、fail-stop 0.06 s）。Catch2 988 个用例，987 通过，Windows 符号链接权限跳过 1 个，11533750 条断言通过。此片未改 schema 或 wire。前一片 `d6950ec` 的停写恢复验证了 1–11 迁移、18 张非空表、439 行 activation 和 7394555 字节归档。
+
 - **未确认后继索引**。`0011_task_successor_recovery_index` 增加以 partition 和完整结果键排序的部分 B-tree，仅过滤已确认行。安装后未确认的记录仍在索引中。普通 `CREATE INDEX` 会阻塞该表写入，迁移时需排空写入。运行时保持 schema10 门槛，当前仓库的逻辑恢复验证要求完整 1–11 迁移链。PG 18.4 的专用库在 355 条 activation（277 条未确认）上，对同一空分区、起始游标和 LIMIT 4 的键查询，迁移前顺序扫描过滤 355 行并排序，迁移后 `Index Only Scan`、0 次回表。只测了选键步骤，未据此推算端到端加速。定向 `[successor_recovery],[successor_installation]` 39 个用例、1889903 条断言通过。Release CTest 18/18，123.78 s。独立六状态恢复演练 7/7，14.819 s，源库和恢复库均校验迁移登记及索引完整定义。专用测试源库的停写逻辑恢复通过，保留 UUID 恢复库。
 
 - **显式恢复已激活后继**。schema10 下 Release 定向 `[successor_recovery],[task_storage_worker],[task_runner],[task_result_codec],[task_handoff_reconciler]` 129 个用例、1092722 条断言通过。完整 CTest 18/18，112.94 s（PG 54.85 s、fail-stop 0.04 s）。Catch2 980 个用例，979 通过，1 个因 Windows 账户无符号链接权限跳过，10423518 条断言通过。真实回环 HTTP 与 PG 覆盖首次安装、安装后换主确认、安装前换主保留原批次并用空槽完成另一任务。恢复期间执行器启动次数为零。多项分页和超预算首行续扫通过。初次并行编辑期间跨代夹具编译报 C2143，完整夹具落盘后重建通过。未改数据库结构。尚未解决所有槽都被陈旧批次占用时的进度问题。

@@ -52,8 +52,10 @@ struct World : SeededTask {
     std::unique_ptr<PostgresCellStore> store;
 };
 
+enum class SeedStage { root, prevented, proposal };
+
 SeededTask seed_task(Fixture& f, PostgresCellStore& store, const StreamKey& stream,
-                     PrincipalId principal, OwnerEpoch epoch, bool retain_proposal,
+                     PrincipalId principal, OwnerEpoch epoch, SeedStage stage,
                      std::size_t payload_bytes = 2) {
     SeededTask w;
     AdmissionRequest admission;
@@ -89,8 +91,10 @@ SeededTask seed_task(Fixture& f, PostgresCellStore& store, const StreamKey& stre
     auto root = store.retain_candidate(w.record, w.original);
     REQUIRE(root.boundary.observation == TaskBoundaryObservation::confirmed);
     REQUIRE(root.candidate);
-    REQUIRE(store.prevent_candidate({w.record, *root.candidate}).observation ==
-            TaskBoundaryObservation::confirmed);
+    if (stage != SeedStage::root) {
+        REQUIRE(store.prevent_candidate({w.record, *root.candidate}).observation ==
+                TaskBoundaryObservation::confirmed);
+    }
     w.proposal = w.original;
     w.proposal.result_code = "successor-installed";
     w.proposal.result = {std::byte{0xd7}, std::byte{0xd8}};
@@ -109,7 +113,7 @@ SeededTask seed_task(Fixture& f, PostgresCellStore& store, const StreamKey& stre
     auto successor = install_candidate_ref(TaskResultKey{stream, task, Generation{2}, Attempt{1}}, w.proposal);
     REQUIRE(successor);
     w.request = {w.record, *root.candidate, *successor};
-    if (retain_proposal) {
+    if (stage == SeedStage::proposal) {
         auto retained = store.retain_successor_proposal(w.record, *root.candidate, w.proposal);
         REQUIRE(retained.boundary.observation == TaskBoundaryObservation::confirmed);
         REQUIRE(retained.candidate == *successor);
@@ -117,7 +121,7 @@ SeededTask seed_task(Fixture& f, PostgresCellStore& store, const StreamKey& stre
     return w;
 }
 
-World seed(Fixture& f, bool retain_proposal = true) {
+World seed(Fixture& f, SeedStage stage = SeedStage::proposal) {
     apply_successor_schema(f);
     const auto stream = f.next_unassigned_stream();
     const auto owner = f.seed(stream);
@@ -133,8 +137,8 @@ World seed(Fixture& f, bool retain_proposal = true) {
     PostgresStoreOptions options; options.connection_string = f.dsn;
     auto opened = PostgresCellStore::open(options);
     REQUIRE(opened);
-    World w{seed_task(f, **opened, stream, principal, owner.epoch, retain_proposal), std::move(*opened)};
-    if (retain_proposal) {
+    World w{seed_task(f, **opened, stream, principal, owner.epoch, stage), std::move(*opened)};
+    if (stage == SeedStage::proposal) {
         auto saved = w.store->lookup_successor_proposal({w.record, w.request.predecessor});
         REQUIRE(saved);
         REQUIRE(saved->has_value());
@@ -149,7 +153,7 @@ World seed(Fixture& f, bool retain_proposal = true) {
 
 SeededTask sibling(Fixture& f, World& first, std::size_t payload_bytes = 2) {
     return seed_task(f, *first.store, first.record.claim.stream, first.original.identity.key.principal,
-                     first.record.claim.epoch, true, payload_bytes);
+                     first.record.claim.epoch, SeedStage::proposal, payload_bytes);
 }
 
 std::optional<TaskResultKey> require_scan(
@@ -271,6 +275,28 @@ std::vector<std::string> business_snapshot(Fixture& f, const World& w) {
     for (int col = 0; col < 8; ++col) snapshot.push_back(text(rows, 0, col));
     return snapshot;
 }
+// Include row versions so even a no-op UPDATE on either confirmation path is visible.
+auto resolve_read_only(Fixture& f, World& w, const TaskResultInstallationRequest& request,
+                       const InstallCandidateRef& candidate) {
+    const auto snapshot = [&] {
+        auto state = business_snapshot(f, w);
+        auto rows = sql(f.conn, "SELECT c.confirmed_at_ms IS NULL,"
+            "json_build_array(c.xmin,p.xmin,a.xmin,a.confirmed_at_ms)::text "
+            "FROM oly_cell.task_install_candidates c "
+            "LEFT JOIN oly_cell.task_candidate_successor_proposals p USING (tenant_id,task_id,generation,attempt) "
+            "LEFT JOIN oly_cell.task_candidate_successor_activations a USING (tenant_id,task_id,generation,attempt) "
+            "WHERE c.tenant_id=$1 AND c.task_id=$2", scope(w));
+        REQUIRE(PQntuples(rows) == 1);
+        REQUIRE(text(rows, 0, 0) == "t");
+        state.push_back(text(rows, 0, 1));
+        return state;
+    };
+    const auto before = snapshot();
+    auto resolved = w.store->resolve_candidate(request, candidate);
+    REQUIRE(snapshot() == before);
+    return resolved;
+}
+
 void require_activation(World& w, bool installed, bool confirmed = false) {
     auto found = w.store->lookup_successor_activation(w.request);
     REQUIRE(found);
@@ -403,7 +429,7 @@ TEST_CASE("PostgreSQL schema10 activation absence requires the exact saved succe
     bool saved = true;
     SECTION("exact proposal returns unreserved absence") {}
     SECTION("missing proposal never discloses activation absence") { saved = false; }
-    auto w = seed(*f, saved);
+    auto w = seed(*f, saved ? SeedStage::proposal : SeedStage::prevented);
     auto absent = w.store->lookup_successor_activation(w.request);
     if (!saved) {
         REQUIRE_FALSE(absent);
@@ -541,7 +567,7 @@ TEST_CASE("PostgreSQL schema10 successor prerequisites bind full authenticated c
           "[integration][cell_pg][successor_installation]") {
     auto f = Fixture::open();
     if (!f) SKIP("OLY_PG_DSN is not set");
-    auto w = seed(*f, false);
+    auto w = seed(*f, SeedStage::prevented);
     const auto rejected = [&](const CommitBatch& batch) {
         auto saved = w.store->retain_successor_proposal(w.record, w.request.predecessor, batch);
         boundary_rejected(saved.boundary);
@@ -1015,6 +1041,127 @@ TEST_CASE("PostgreSQL schema10 old repeatable read snapshots hit activation and 
     sql(old.get(), "ROLLBACK");
     if (before_activation) require_activation(w, false);
     else require_installed(*f, w);
+}
+
+TEST_CASE("PostgreSQL resolves an outstanding then installed root without confirming it",
+          "[integration][cell_pg][successor_installation][candidate_resolution]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, SeedStage::root);
+    const auto& root = w.request.predecessor;
+    const TaskResultInstallationRequest request{w.record, w.original.identity, w.original.digest};
+    auto pending = resolve_read_only(*f, w, request, root);
+    REQUIRE(pending);
+    CHECK(pending->kind == TaskInstallCandidateResolutionKind::unresolved);
+    CHECK(pending->candidate == root);
+    CHECK_FALSE(pending->installation);
+
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_candidate({w.record, root})));
+    auto installed = resolve_read_only(*f, w, request, root);
+    REQUIRE(installed);
+    CHECK(installed->kind == TaskInstallCandidateResolutionKind::root_installed);
+    CHECK(installed->candidate == root);
+    REQUIRE(installed->installation);
+    const auto& proof = *installed->installation;
+    REQUIRE(proof.observation == TaskResultInstallationObservation::confirmed);
+    REQUIRE(proof.receipt);
+    REQUIRE(proof.evidence);
+    CHECK(validate_retry(*proof.receipt, request.identity, request.digest));
+    CHECK(proof.receipt->result == w.original.result);
+    CHECK(proof.receipt->result_code == w.original.result_code);
+}
+
+TEST_CASE("PostgreSQL keeps a prevented root distinct through successor confirmation",
+          "[integration][cell_pg][successor_installation][candidate_resolution]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto w = seed(*f, SeedStage::prevented);
+    const auto& root = w.request.predecessor;
+    const TaskResultInstallationRequest request{w.record, w.original.identity, w.original.digest};
+    const auto prevented = [&](const char* stage) {
+        CAPTURE(stage);
+        auto resolved = resolve_read_only(*f, w, request, root);
+        REQUIRE(resolved);
+        CHECK(resolved->kind == TaskInstallCandidateResolutionKind::root_prevented);
+        CHECK(resolved->candidate == root);
+        CHECK_FALSE(resolved->installation);
+    };
+    prevented("no proposal");
+    auto saved = w.store->retain_successor_proposal(w.record, root, w.proposal);
+    REQUIRE(saved.boundary.observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(saved.candidate == w.request.successor);
+    prevented("proposal only");
+    REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
+    prevented("activated");
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_successor(w.request)));
+    prevented("installed");
+    require_activation(w, true, false);
+    auto proof = w.store->confirm_successor(w.request);
+    REQUIRE(proof);
+    REQUIRE(proof->observation == TaskResultInstallationObservation::confirmed);
+    REQUIRE(proof->receipt);
+    REQUIRE(validate_retry(*proof->receipt, request.identity, request.digest));
+    REQUIRE(proof->receipt->result == w.proposal.result);
+    prevented("confirmed");
+    require_activation(w, true, true);
+    REQUIRE_FALSE(resolve_read_only(*f, w, request, w.request.successor));
+}
+
+TEST_CASE("PostgreSQL root resolution requires the exact reference, evidence and current authority",
+          "[integration][cell_pg][successor_installation][candidate_resolution]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    auto expected = TaskInstallCandidateResolutionKind::unresolved;
+    SECTION("outstanding root") {}
+    SECTION("installed root") { expected = TaskInstallCandidateResolutionKind::root_installed; }
+    SECTION("prevented root with an installed successor") {
+        expected = TaskInstallCandidateResolutionKind::root_prevented;
+    }
+    auto w = seed(*f, expected == TaskInstallCandidateResolutionKind::root_prevented
+                          ? SeedStage::proposal : SeedStage::root);
+    const auto& root = w.request.predecessor;
+    if (expected == TaskInstallCandidateResolutionKind::root_installed) {
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_candidate({w.record, root})));
+    } else if (expected == TaskInstallCandidateResolutionKind::root_prevented) {
+        REQUIRE(w.store->activate_successor(w.request).observation == TaskBoundaryObservation::confirmed);
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(w.store->install_successor(w.request)));
+    }
+    TaskResultInstallationRequest request{w.record, w.original.identity, w.original.digest};
+    auto ref = root;
+    ref.id = f->next_id<CommandId>();
+    REQUIRE_FALSE(resolve_read_only(*f, w, request, ref));
+    ref = root;
+    ref.batch_digest = w.request.successor.batch_digest;
+    REQUIRE_FALSE(resolve_read_only(*f, w, request, ref));
+    auto wrong = request;
+    wrong.identity.authentication = sha256(std::vector<std::byte>{std::byte{0xdb}});
+    REQUIRE_FALSE(resolve_read_only(*f, w, wrong, root));
+    wrong = request;
+    wrong.identity.key.command = f->next_id<CommandId>();
+    REQUIRE_FALSE(resolve_read_only(*f, w, wrong, root));
+    wrong = request;
+    wrong.digest.hash = sha256(std::vector<std::byte>{std::byte{0xdc}});
+    REQUIRE_FALSE(resolve_read_only(*f, w, wrong, root));
+    wrong = request;
+    wrong.record.payload.push_back(std::byte{0xdd});
+    wrong.record.payload_digest = sha256(wrong.record.payload);
+    REQUIRE_FALSE(resolve_read_only(*f, w, wrong, root));
+
+    f->set_acl(w.record.claim.stream, request.identity.key.principal, 0, 2);
+    REQUIRE_FALSE(resolve_read_only(*f, w, request, root));
+    f->set_acl(w.record.claim.stream, request.identity.key.principal, 2, 3);
+    REQUIRE_FALSE(resolve_read_only(*f, w, request, root));
+    f->set_acl(w.record.claim.stream, request.identity.key.principal, 7, 4);
+    const auto current = advance_owner(*f, w);
+    auto stale = resolve_read_only(*f, w, request, root);
+    REQUIRE_FALSE(stale);
+    CHECK(stale.error().code == "cell.stale_owner");
+    request.record.claim.epoch = current;
+    auto resolved = resolve_read_only(*f, w, request, root);
+    REQUIRE(resolved);
+    CHECK(resolved->kind == expected);
+    CHECK(resolved->candidate == root);
+    CHECK(resolved->installation.has_value() == (expected == TaskInstallCandidateResolutionKind::root_installed));
 }
 
 TEST_CASE("PostgreSQL successor recovery discovers exact activation only under current authority",

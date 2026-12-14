@@ -235,7 +235,7 @@ public:
                 return same_key(result_key(item.record), result_key(record));
             });
             if (found == candidates.end()) {
-                candidates.push_back({record, *expected, batch, OwnerEpoch{1}, false});
+                candidates.push_back({record, *expected, batch, record.claim.epoch, false});
             } else if (found->candidate == *expected) {
                 found->record = record;
                 found->batch = batch;
@@ -284,12 +284,18 @@ public:
     Result<TaskResultInstallation> confirm_candidate(
         const TaskInstallCandidateRequest& request) override {
         confirm_requests.push_back(request);
+        if (candidate_confirm_error) return unexpected(*candidate_confirm_error);
         auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto& item) {
             return same_key(result_key(item.record), result_key(request.record)) &&
                    item.candidate == request.candidate;
         });
         if (found == candidates.end()) return unexpected(err("test.candidate_missing"));
         TaskResultInstallation result;
+        if (!found->installed) {
+            result.observation = TaskResultInstallationObservation::unresolved;
+            result.reason = err("cell.install_candidate_unconfirmed");
+            return result;
+        }
         result.observation = TaskResultInstallationObservation::confirmed;
         result.receipt.emplace();
         result.receipt->identity = found->batch.identity;
@@ -307,6 +313,7 @@ public:
     std::deque<TaskBoundaryOutcome> journal_outcomes;
     std::deque<TaskBoundaryOutcome> candidate_retain_outcomes;
     std::deque<WriteOutcome> install_outcomes;
+    std::optional<Error> candidate_confirm_error;
     std::vector<TaskResultRecord> journal_records;
     std::vector<TaskResultRecord> outstanding;
     std::vector<InstallCandidateRef> confirmed_refs;
@@ -427,7 +434,7 @@ TaskInstallCandidate candidate_for(const TaskResultRecord& record, const CommitB
                                    bool installed = false) {
     auto ref = install_candidate_ref(result_key(record), batch);
     REQUIRE(ref);
-    return {record, *ref, batch, OwnerEpoch{1}, installed};
+    return {record, *ref, batch, batch.guard.epoch, installed};
 }
 
 void require_same_batch(const CommitBatch& a, const CommitBatch& b) {
@@ -637,14 +644,15 @@ TEST_CASE("candidate journal lookup adopts saved and confirmed rows without reva
     store.hide_candidates = true;
     const auto record = record_for(claim);
     store.outstanding.push_back(record);
+    auto options = options_for(stream);
+    options.candidate_required = true;
+    options.owner_epoch = OwnerEpoch{7};
     auto saved = fresh_for(claim);
-    saved.guard.epoch = OwnerEpoch{7}; // preserved saved authority, never rewritten
+    saved.guard.epoch = installed ? OwnerEpoch{2} : options.owner_epoch;
     store.candidates.push_back(candidate_for(record, saved, installed));
     if (installed) store.confirmed_refs.push_back(store.candidates.front().candidate);
     RunnerExecutor executor;
     CountingRevalidator revalidator;
-    auto options = options_for(stream);
-    options.candidate_required = true;
     auto runner = cell_svc::TaskRunner::open(options, store, executor, &store, &revalidator);
     REQUIRE(runner);
 
@@ -654,7 +662,12 @@ TEST_CASE("candidate journal lookup adopts saved and confirmed rows without reva
     REQUIRE(revalidator.calls == 0);
     REQUIRE(store.candidate_retains == 0);
     REQUIRE(store.install_requests.size() == (installed ? 0 : 1));
+    if (!installed) {
+        REQUIRE(store.install_requests.front().record.claim.epoch == options.owner_epoch);
+        REQUIRE(store.install_requests.front().candidate == store.candidates.front().candidate);
+    }
     REQUIRE(store.confirm_requests.size() == 1);
+    REQUIRE(store.confirm_requests.front().record.claim.epoch == options.owner_epoch);
     REQUIRE(store.confirm_requests.front().candidate == store.candidates.front().candidate);
     require_same_batch(store.candidates.front().batch, saved);
     REQUIRE(executor.starts == 0);
@@ -1339,7 +1352,6 @@ struct SuccessorFixture {
         row.predecessor = candidate_for(record, batch_for(claim)).candidate;
         auto& activation = row.activation;
         activation.candidate = candidate_for(record, saved, installed);
-        activation.candidate.created_epoch = saved.guard.epoch;
         activation.activation_epoch = saved.guard.epoch;
         activation.activated_at = UnixMillis{410};
         if (installed) {
@@ -1371,6 +1383,16 @@ struct SuccessorFixture {
     void scan_only() {
         store.pages.push_back({{row}, result_key(row.activation.candidate.record)});
     }
+    TaskInstallCandidate unrelated_root(OwnerEpoch guard_epoch) const {
+        auto other = claim;
+        other.task.id = id<TaskId>(97);
+        other.task.origin = id<CommandId>(98);
+        auto record = record_for(other);
+        record.claim.epoch = options.owner_epoch;
+        auto batch = fresh_for(other);
+        batch.guard.epoch = guard_epoch;
+        return candidate_for(record, batch);
+    }
     void require_no_fallback() const {
         REQUIRE(store.activations == 0);
         REQUIRE(store.proposal_retains == 0);
@@ -1395,7 +1417,7 @@ struct SuccessorFixture {
             REQUIRE(request.digest == original.digest);
         }
     }
-    void require_exact_requests() const {
+    void require_successor_requests() const {
         const auto check = [&](const TaskInstallSuccessorRequest& request) {
             require_record(request.record, row.activation.candidate.record);
             REQUIRE(request.predecessor == row.predecessor);
@@ -1403,6 +1425,9 @@ struct SuccessorFixture {
         };
         for (const auto& request : store.installs) check(request);
         for (const auto& request : store.confirmations) check(request);
+    }
+    void require_exact_requests() const {
+        require_successor_requests();
         require_no_fallback();
     }
     void require_pending(cell_svc::TaskRunner& runner) const {
@@ -1558,6 +1583,104 @@ TEST_CASE("successor scan uses its own bounded cursor and wraps only after an em
     REQUIRE(f.store.confirmations.size() == 1);
     f.require_exact_requests();
     REQUIRE(runner->locally_drained());
+}
+
+TEST_CASE("an uninstalled historical root only seeks proof alongside a current successor",
+          "[cell_svc][task_runner][candidate][successor_recovery][liveness][handoff]") {
+    SuccessorFixture f;
+    const auto root = f.unrelated_root(OwnerEpoch{2});
+    f.store.candidates.push_back(root);
+    f.store.install_outcomes.push_back(NotCommitted{err("cell.stale_owner")});
+    f.scan_only();
+    auto runner = f.open();
+    REQUIRE(runner);
+
+    const auto first = runner->pump(UnixMillis{1});
+    REQUIRE(first.errors == 0);
+    REQUIRE(first.last_error.code == "cell.install_candidate_unconfirmed");
+    REQUIRE(first.install_retried == 1);
+    REQUIRE(first.completed == 1);
+    REQUIRE(first.retained_outstanding == 1);
+    REQUIRE(runner->pending_results() == 1);
+    REQUIRE(f.store.install_requests.empty());
+    REQUIRE(f.store.confirm_requests.size() == 1);
+    REQUIRE(f.store.installs.size() == 1);
+    REQUIRE(f.store.confirmations.size() == 1);
+    f.require_successor_requests();
+
+    f.store.hide_candidates = true; // The retry must use the locally owned root.
+    SECTION("unresolved confirmation preserves the complete root handoff") {
+        const auto retry = runner->pump(UnixMillis{2});
+        REQUIRE(retry.last_error.code == "cell.install_candidate_unconfirmed");
+        REQUIRE(retry.install_retried == 1);
+        REQUIRE(retry.completed == 0);
+        REQUIRE(runner->pending_results() == 1);
+        const auto handoff = runner->take_handoff();
+        REQUIRE(handoff.unresolved_claims.size() == 1);
+        const auto& ref = handoff.unresolved_claims.front();
+        REQUIRE(ref.stream == root.record.claim.stream);
+        REQUIRE(ref.task == root.record.claim.task);
+        REQUIRE(ref.epoch == f.options.owner_epoch);
+        REQUIRE(ref.generation == root.record.claim.generation);
+        REQUIRE(ref.attempt == root.record.claim.attempt);
+        REQUIRE(handoff.known_results.size() == 1);
+        const auto& known = handoff.known_results.front();
+        REQUIRE(known.requires_revalidation);
+        REQUIRE(known.journal_confirmed);
+        REQUIRE(known.journal_record);
+        require_record(*known.journal_record, root.record);
+        const auto original = cell_svc::encode_task_known_result(known);
+        REQUIRE(original);
+        REQUIRE(*original == root.record.payload);
+        REQUIRE_FALSE(known.successor_binding);
+        REQUIRE(known.pending_install_confirmation);
+        require_same_batch(*known.pending_install_confirmation, root.batch);
+    }
+    SECTION("later authoritative proof alone releases the root") {
+        f.store.candidates.front().installed = true;
+        REQUIRE(runner->pump(UnixMillis{2}).completed == 1);
+        REQUIRE(runner->locally_drained());
+        REQUIRE(runner->take_handoff().known_results.empty());
+    }
+    REQUIRE(f.store.confirm_requests.size() == 2);
+    for (const auto& request : f.store.confirm_requests) {
+        require_record(request.record, root.record);
+        REQUIRE(request.candidate == root.candidate);
+    }
+    REQUIRE(f.store.install_requests.empty());
+    REQUIRE(f.store.candidate_retains == 0);
+    REQUIRE(f.store.lookup_requests.empty());
+    REQUIRE(f.store.direct_installs == 0);
+    REQUIRE(f.revalidator.calls == 0);
+    REQUIRE(f.executor.starts == 0);
+}
+
+TEST_CASE("current owner loss during root installation or proof stops successor recovery",
+          "[cell_svc][task_runner][candidate][successor_recovery][stale_owner]") {
+    const bool historical = GENERATE(false, true);
+    SuccessorFixture f;
+    const auto root = f.unrelated_root(historical ? OwnerEpoch{2} : f.options.owner_epoch);
+    f.store.candidates.push_back(root);
+    if (historical) f.store.candidate_confirm_error = err("cell.stale_owner");
+    else f.store.install_outcomes.push_back(NotCommitted{err("cell.stale_owner")});
+    f.scan_only();
+    auto runner = f.open();
+    REQUIRE(runner);
+    const auto stats = runner->pump(UnixMillis{1});
+    REQUIRE(stats.last_error.code == "cell.stale_owner");
+    REQUIRE(stats.completed == 0);
+    REQUIRE(stats.install_retried == 1);
+    REQUIRE(f.store.install_requests.size() == (historical ? 0u : 1u));
+    REQUIRE(f.store.confirm_requests.size() == (historical ? 1u : 0u));
+    const auto& request = historical ? f.store.confirm_requests.front()
+                                     : f.store.install_requests.front();
+    require_record(request.record, root.record);
+    REQUIRE(request.candidate == root.candidate);
+    REQUIRE(f.store.scans.empty());
+    REQUIRE(f.store.installs.empty());
+    REQUIRE(f.store.confirmations.empty());
+    REQUIRE(f.store.journal_scans == 0);
+    REQUIRE(runner->pending_results() == 1);
 }
 
 TEST_CASE("an uninstalled old-epoch successor only seeks proof and leaves other work runnable",
@@ -1878,8 +2001,7 @@ TEST_CASE("absent discovery on retry releases only its slot alongside a running 
     record.claim.epoch = f.options.owner_epoch;
     auto batch = fresh_for(other);
     batch.guard.epoch = f.options.owner_epoch;
-    auto root = candidate_for(record, batch);
-    root.created_epoch = batch.guard.epoch;
+    const auto root = candidate_for(record, batch);
     if (fixed_root) {
         f.store.candidates.push_back(root);
         for (int i = 0; i < 3; ++i)
@@ -1958,7 +2080,10 @@ TEST_CASE("activation cannot replace an owned root pending installation",
           "[cell_svc][task_runner][candidate][successor_recovery][conflict][handoff]") {
     SuccessorFixture f;
     const auto& record = f.row.activation.candidate.record;
-    const auto root = candidate_for(record, batch_for(f.claim));
+    auto batch = batch_for(f.claim);
+    batch.guard.epoch = f.options.owner_epoch;
+    const auto root = candidate_for(record, batch);
+    f.row.predecessor = root.candidate;
     f.store.candidates.push_back(root);
     f.store.install_outcomes.push_back(UnknownCommit{root.batch.identity.key, err("test.root_unknown")});
     auto runner = f.open();
