@@ -121,7 +121,8 @@ SeededTask seed_task(Fixture& f, PostgresCellStore& store, const StreamKey& stre
     return w;
 }
 
-World seed(Fixture& f, SeedStage stage = SeedStage::proposal) {
+World seed(Fixture& f, SeedStage stage = SeedStage::proposal,
+           std::optional<PrincipalId> other_principal = std::nullopt) {
     apply_successor_schema(f);
     const auto stream = f.next_unassigned_stream();
     const auto owner = f.seed(stream);
@@ -131,9 +132,13 @@ World seed(Fixture& f, SeedStage stage = SeedStage::proposal) {
     sql(f.conn, "INSERT INTO oly_cell.stream_heads (tenant_id,stream_id,partition_id,head_seq,"
         "state_revision,policy_revision,acl_revision,lifecycle,state_schema,current_state) "
         "VALUES ($1,$2,$3,0,0,0,1,'active',1,''::bytea)", head);
-    Args acl; acl.id(stream.tenant); acl.id(stream.stream); acl.id(principal);
-    sql(f.conn, "INSERT INTO oly_cell.acl (tenant_id,stream_id,principal_id,permissions,revision) "
-        "VALUES ($1,$2,$3,7,1)", acl);
+    const auto grant = [&](PrincipalId id) {
+        Args acl; acl.id(stream.tenant); acl.id(stream.stream); acl.id(id);
+        sql(f.conn, "INSERT INTO oly_cell.acl (tenant_id,stream_id,principal_id,permissions,revision) "
+            "VALUES ($1,$2,$3,7,1)", acl);
+    };
+    grant(principal);
+    if (other_principal) grant(*other_principal);
     PostgresStoreOptions options; options.connection_string = f.dsn;
     auto opened = PostgresCellStore::open(options);
     REQUIRE(opened);
@@ -1285,6 +1290,55 @@ TEST_CASE("PostgreSQL successor keyset pages survive owner changes and skip conf
     require_scan(first, current, 2, std::nullopt, {&first, &last});
     require_scan(first, current, 1, start, {&last});
     require_scan(first, current, 2, cursor, {&last});
+}
+
+TEST_CASE("PostgreSQL successor scan rejects the whole page when a later principal loses access",
+          "[integration][cell_pg][successor_installation][successor_recovery]") {
+    auto f = Fixture::open();
+    if (!f) SKIP("OLY_PG_DSN is not set");
+    const auto other = f->next_id<PrincipalId>();
+    auto first = seed(*f, SeedStage::proposal, other);
+    const auto& stream = first.record.claim.stream;
+    const auto epoch = first.record.claim.epoch;
+    auto& store = *first.store;
+    auto middle = sibling(*f, first);
+    auto last = seed_task(*f, store, stream, other, epoch, SeedStage::proposal);
+    REQUIRE(first.record.claim.task < middle.record.claim.task);
+    REQUIRE(middle.record.claim.task < last.record.claim.task);
+    for (const auto* request : {&first.request, &middle.request, &last.request})
+        REQUIRE(store.activate_successor(*request).observation == TaskBoundaryObservation::confirmed);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(store.install_successor(middle.request)));
+    const auto cursor = require_scan(first, epoch, 1, std::nullopt, {&first});
+
+    f->set_acl(stream, other, 0, 2);
+    // The installed, unconfirmed prefix is still readable under the new ACL revision.
+    require_scan(first, epoch, 1, cursor, {&middle}, &middle);
+    const auto snapshot = [&] {
+        // Include the cursor row and both page rows. xmin also catches no-op writes.
+        auto rows = sql(f->conn, "SELECT json_build_array(a.task_id,a.xmin,a.confirmed_at_ms,"
+            "p.xmin,c.xmin,j.xmin,t.xmin,r.xmin,h.xmin)::text "
+            "FROM oly_cell.task_candidate_successor_activations a "
+            "JOIN oly_cell.task_candidate_successor_proposals p USING (tenant_id,task_id,generation,attempt) "
+            "JOIN oly_cell.task_install_candidates c USING (tenant_id,task_id,generation,attempt) "
+            "JOIN oly_cell.task_result_journal j USING (tenant_id,task_id,generation,attempt) "
+            "JOIN oly_cell.tasks t USING (tenant_id,task_id,generation,attempt) "
+            "JOIN oly_cell.receipts r ON r.tenant_id=t.tenant_id AND r.stream_id=t.stream_id "
+            "AND r.principal_id=t.origin_principal_id AND r.action=t.origin_action "
+            "AND r.command_id=t.origin_command_id "
+            "JOIN oly_cell.stream_heads h ON h.tenant_id=t.tenant_id AND h.stream_id=t.stream_id "
+            "WHERE a.tenant_id=$1 AND a.stream_id=$2 ORDER BY a.task_id", stream_scope(first));
+        REQUIRE(PQntuples(rows) == 3);
+        return std::array<std::string, 3>{text(rows, 0, 0), text(rows, 1, 0), text(rows, 2, 0)};
+    };
+    const auto before = snapshot();
+    const auto denied = store.scan_successor_activations(partition_for(stream), epoch, 2, cursor);
+    REQUIRE_FALSE(denied);
+    REQUIRE(denied.error().code == "cell.permission_denied");
+    REQUIRE(snapshot() == before);
+
+    f->set_acl(stream, other, 7, 3);
+    const auto end = require_scan(first, epoch, 2, cursor, {&middle, &last}, &middle);
+    require_scan(first, epoch, 2, end, {});
 }
 
 TEST_CASE("PostgreSQL successor scan truncates before an oversized row and returns it alone on resume",

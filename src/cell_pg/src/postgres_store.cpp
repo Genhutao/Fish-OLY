@@ -1757,17 +1757,39 @@ Result<void> validate_successor_request(const TaskInstallCandidateRequest& reque
 struct SuccessorRoot {
     CommitBatch batch;
     std::vector<std::byte> bytes;
+    TaskResultRecord journal;
+    Receipt receipt;
+};
+
+// A scan selects metadata under the partition lock in the same repeatable-read
+// transaction. Stream and task authorization still run for each result.
+struct SuccessorPageRow {
+    PartitionId partition;
+    OwnerEpoch epoch;
+    std::size_t payload_bytes;
+    std::size_t batch_bytes;
+};
+
+struct SuccessorPredecessor {
+    const TaskResultRecord& record;
+    const InstallCandidateRef& candidate;
 };
 
 enum class SuccessorRootMode { outstanding, installation_proof };
 
-Result<SuccessorRoot> lock_successor_root(PgConn& conn, const TaskInstallCandidateRequest& request,
-                                        SuccessorRootMode mode = SuccessorRootMode::outstanding) {
+Result<SuccessorRoot> lock_successor_root(PgConn& conn, SuccessorPredecessor request,
+                                        SuccessorRootMode mode = SuccessorRootMode::outstanding,
+                                        const SuccessorPageRow* scanned = nullptr) {
     const auto& record = request.record;
     const auto& claim = record.claim;
     const auto partition = partition_for(claim.stream);
-    auto fenced = fence_result_journal(conn, partition, claim.epoch);
-    if (!fenced) return unexpected(fenced.error());
+    if (scanned) {
+        if (partition != scanned->partition || claim.epoch != scanned->epoch || !record.payload.empty())
+            return unexpected(err("cell.task_scope_mismatch"));
+    } else {
+        auto fenced = fence_result_journal(conn, partition, claim.epoch);
+        if (!fenced) return unexpected(fenced.error());
+    }
     auto authorized = check_dispatch_authorization(conn, claim.stream, claim.task);
     if (!authorized) return unexpected(authorized.error());
     auto task = read_dispatch_task_row(conn, claim.stream, claim.task);
@@ -1806,7 +1828,8 @@ Result<SuccessorRoot> lock_successor_root(PgConn& conn, const TaskInstallCandida
     if (!digest) return unexpected(digest.error());
     if (!journal_installed) return unexpected(journal_installed.error());
     if (*stream != claim.stream.stream || *part != partition.value) return unexpected(err("cell.task_scope_mismatch"));
-    if (*codec != record.codec_version || *payload != record.payload || *digest != record.payload_digest ||
+    if (*codec != record.codec_version || *digest != record.payload_digest ||
+        (scanned ? payload->size() != scanned->payload_bytes : *payload != record.payload) ||
         sha256(*payload) != *digest) return unexpected(err("cell.result_conflict"));
     if (*journal_installed && mode == SuccessorRootMode::outstanding) {
         return unexpected(err("cell.result_installation_unproven"));
@@ -1889,11 +1912,14 @@ Result<SuccessorRoot> lock_successor_root(PgConn& conn, const TaskInstallCandida
         (is_terminal(parsed->receipt.state) || parsed->receipt.terminal_at || parsed->receipt.reconciliation_pending)) {
         return unexpected(err("cell.result_installation_unproven"));
     }
-    return SuccessorRoot{std::move(*batch), std::move(*bytes)};
+    return SuccessorRoot{std::move(*batch), std::move(*bytes),
+        TaskResultRecord{claim, record.codec_version, std::move(*payload), *digest},
+        std::move(parsed->receipt)};
 }
 
 Result<std::optional<TaskInstallCandidate>> read_successor_proposal(
-    PgConn& conn, const TaskInstallCandidateRequest& request, const SuccessorRoot& root) {
+    PgConn& conn, SuccessorPredecessor request, SuccessorRoot& root,
+    const SuccessorPageRow* scanned = nullptr) {
     const auto& record = request.record;
     const auto& claim = record.claim;
     Params scope;
@@ -1930,6 +1956,7 @@ Result<std::optional<TaskInstallCandidate>> read_successor_proposal(
         *original != record.payload_digest || *predecessor != request.candidate.id ||
         *predecessor_digest != request.candidate.batch_digest || *id == *predecessor ||
         *digest == *predecessor_digest || *bytes == root.bytes || *created <= 0 ||
+        (scanned && bytes->size() != scanned->batch_bytes) ||
         bytes->empty() || bytes->size() > max_commit_batch_payload_bytes || sha256(*bytes) != *digest) {
         return unexpected(err("cell.storage_corrupt", "invalid successor proposal"));
     }
@@ -1949,7 +1976,7 @@ Result<std::optional<TaskInstallCandidate>> read_successor_proposal(
         return unexpected(err("cell.storage_corrupt", "successor guard scope mismatch"));
     }
     return std::optional<TaskInstallCandidate>{TaskInstallCandidate{
-        record, InstallCandidateRef{*id, *digest}, std::move(*batch), OwnerEpoch{*created}, false}};
+        std::move(root.journal), InstallCandidateRef{*id, *digest}, std::move(*batch), OwnerEpoch{*created}, false}};
 }
 
 Result<void> require_successor_installation(PgConn& conn) {
@@ -1984,21 +2011,38 @@ Params successor_scope(const TaskInstallSuccessorRequest& request) {
     return scope;
 }
 
+struct ActivationTimes {
+    OwnerEpoch activation_epoch;
+    UnixMillis activated_at;
+    std::optional<OwnerEpoch> installed_epoch;
+    std::optional<UnixMillis> installed_at;
+    std::optional<UnixMillis> confirmed_at;
+};
+
 struct SuccessorState {
     TaskInstallCandidate proposal;
-    std::optional<TaskInstallSuccessorActivation> activation;
+    std::optional<ActivationTimes> activation;
     std::optional<Receipt> receipt;
+
+    // Keep one owner for the large journal and proposal until returning the result.
+    TaskInstallSuccessorActivation take_activation() && {
+        return {std::move(proposal), activation->activation_epoch, activation->activated_at,
+                activation->installed_epoch, activation->installed_at, activation->confirmed_at};
+    }
 };
 
 // This path admits terminal tasks only to prove an already-installed link. It never
 // applies an outstanding-only root check to installed lookup or positive confirmation.
-Result<SuccessorState> lock_successor_state(PgConn& conn, const TaskInstallSuccessorRequest& request) {
-    auto capable = require_successor_installation(conn);
-    if (!capable) return unexpected(capable.error());
-    const TaskInstallCandidateRequest predecessor{request.record, request.predecessor};
-    auto root = lock_successor_root(conn, predecessor, SuccessorRootMode::installation_proof);
+Result<SuccessorState> lock_successor_state(PgConn& conn, const TaskInstallSuccessorRequest& request,
+                                            const SuccessorPageRow* scanned = nullptr) {
+    if (!scanned) {
+        auto capable = require_successor_installation(conn);
+        if (!capable) return unexpected(capable.error());
+    }
+    const SuccessorPredecessor predecessor{request.record, request.predecessor};
+    auto root = lock_successor_root(conn, predecessor, SuccessorRootMode::installation_proof, scanned);
     if (!root) return unexpected(root.error());
-    auto proposal = read_successor_proposal(conn, predecessor, *root);
+    auto proposal = read_successor_proposal(conn, predecessor, *root, scanned);
     if (!proposal) return unexpected(proposal.error());
     if (!*proposal || (**proposal).candidate != request.successor) {
         return unexpected(err("cell.successor_activation_conflict"));
@@ -2046,7 +2090,7 @@ Result<SuccessorState> lock_successor_state(PgConn& conn, const TaskInstallSucce
             return unexpected(err("cell.successor_activation_conflict"));
         }
         state.proposal.installed = installed->has_value();
-        TaskInstallSuccessorActivation activation{state.proposal, OwnerEpoch{*epoch}, UnixMillis{*activated}};
+        ActivationTimes activation{OwnerEpoch{*epoch}, UnixMillis{*activated}};
         if (*installed_epoch) activation.installed_epoch = OwnerEpoch{**installed_epoch};
         if (*installed) activation.installed_at = UnixMillis{**installed};
         if (*confirmed) activation.confirmed_at = UnixMillis{**confirmed};
@@ -2066,32 +2110,23 @@ Result<SuccessorState> lock_successor_state(PgConn& conn, const TaskInstallSucce
     if (!*valid) return unexpected(err("cell.successor_installation_unproven"));
     const auto& batch = state.proposal.batch;
     const auto& key = batch.identity.key;
-    Params receipt_params;
-    receipt_params.add_id(key.resource.tenant);
-    receipt_params.add_id(key.principal);
-    receipt_params.add_id(key.resource.stream);
-    receipt_params.add(key.action);
-    receipt_params.add_id(key.command);
-    const auto sql = receipt_select_sql(false);
-    auto receipt = exec_params(conn, sql.c_str(), receipt_params);
-    if (!receipt) return unexpected(receipt.error());
-    if (PQntuples(*receipt) != 1) return unexpected(err("cell.successor_installation_unproven"));
-    auto parsed = receipt_from_row(receipt->get(), 0);
-    if (!parsed) return unexpected(parsed.error());
-    auto retry = validate_retry(parsed->receipt, batch.identity, batch.digest);
+    // The stream lock serializes receipt updates. The root read authenticated this
+    // receipt, and the proposal must have the identical command and request digest.
+    auto& receipt = root->receipt;
+    auto retry = validate_retry(receipt, batch.identity, batch.digest);
     if (!retry) return unexpected(retry.error());
     auto admitted = check_admission_permissions(conn, key, batch.guard.required_permissions);
     if (!admitted) return unexpected(admitted.error());
     if (state.proposal.installed) {
-        if (!is_terminal(parsed->receipt.state) || !parsed->receipt.terminal_at ||
-            parsed->receipt.reconciliation_pending || !parsed->receipt.result_version ||
-            parsed->receipt.result != batch.result || parsed->receipt.state != batch.terminal_state ||
-            parsed->receipt.result_code != batch.result_code) {
+        if (!is_terminal(receipt.state) || !receipt.terminal_at ||
+            receipt.reconciliation_pending || !receipt.result_version ||
+            receipt.result != batch.result || receipt.state != batch.terminal_state ||
+            receipt.result_code != batch.result_code) {
             return unexpected(err("cell.successor_installation_unproven"));
         }
-        state.receipt = std::move(parsed->receipt);
-    } else if (is_terminal(parsed->receipt.state) || parsed->receipt.terminal_at ||
-               parsed->receipt.reconciliation_pending) {
+        state.receipt = std::move(receipt);
+    } else if (is_terminal(receipt.state) || receipt.terminal_at ||
+               receipt.reconciliation_pending) {
         return unexpected(err("cell.successor_installation_unproven"));
     }
     return state;
@@ -4225,7 +4260,8 @@ Result<std::optional<TaskInstallSuccessorActivation>> PostgresCellStore::observe
         confirmation->observation = TaskResultInstallationObservation::confirmed;
         confirmation->evidence = std::move(*evidence);
     }
-    return std::move(state->activation);
+    if (!state->activation) return std::optional<TaskInstallSuccessorActivation>{};
+    return std::optional<TaskInstallSuccessorActivation>{std::move(*state).take_activation()};
 }
 
 Result<std::optional<TaskInstallSuccessorDiscovery>> PostgresCellStore::discover_successor_activation(
@@ -4468,7 +4504,7 @@ Result<std::optional<TaskInstallSuccessorDiscovery>> PostgresCellStore::discover
     }
     if (!state->activation) return finish(std::nullopt);
     return finish(std::optional<TaskInstallSuccessorDiscovery>{TaskInstallSuccessorDiscovery{
-        root_ref, std::move(*state->activation)}});
+        root_ref, std::move(*state).take_activation()}});
 }
 
 Result<TaskInstallSuccessorPage> PostgresCellStore::scan_successor_activations(
@@ -4510,32 +4546,34 @@ Result<TaskInstallSuccessorPage> PostgresCellStore::scan_successor_activations(
     params.add_i64(limit);
     auto rows = exec_params(conn,
         "WITH candidates AS MATERIALIZED (SELECT a.tenant_id,a.stream_id,a.task_id,a.generation,a.attempt,"
-        "coalesce(octet_length(j.payload),0)+coalesce(octet_length(p.batch_bytes),0) AS bytes "
+        "j.codec_version,octet_length(j.payload) AS payload_bytes,j.payload_digest,"
+        "p.predecessor_id,p.predecessor_batch_digest,p.candidate_id,p.batch_digest,"
+        "octet_length(p.batch_bytes) AS batch_bytes "
         "FROM oly_cell.task_candidate_successor_activations a "
         "LEFT JOIN oly_cell.task_result_journal j ON (j.tenant_id,j.task_id,j.generation,j.attempt)="
         "(a.tenant_id,a.task_id,a.generation,a.attempt) "
+        "AND j.stream_id=a.stream_id "
         "LEFT JOIN oly_cell.task_candidate_successor_proposals p ON (p.tenant_id,p.task_id,p.generation,p.attempt)="
         "(a.tenant_id,a.task_id,a.generation,a.attempt) "
+        "AND p.stream_id=a.stream_id "
         "WHERE a.partition_id=$1 AND a.confirmed_at_ms IS NULL "
         "AND (a.tenant_id,a.stream_id,a.task_id,a.generation,a.attempt) > "
         "($2::bytea,$3::bytea,$4::bytea,$5::bigint,$6::bigint) "
         "ORDER BY a.tenant_id,a.stream_id,a.task_id,a.generation,a.attempt LIMIT $7), "
-        "bounded AS (SELECT *, sum(bytes) OVER (ORDER BY tenant_id,stream_id,task_id,generation,attempt) "
+        "bounded AS (SELECT *, sum(coalesce(payload_bytes,0)+coalesce(batch_bytes,0)) "
+        "OVER (ORDER BY tenant_id,stream_id,task_id,generation,attempt) "
         "AS total, row_number() OVER (ORDER BY tenant_id,stream_id,task_id,generation,attempt) AS rn "
         "FROM candidates) "
-        "SELECT j.tenant_id,j.stream_id,j.task_id,j.generation,j.attempt,j.codec_version,j.payload,"
-        "j.payload_digest,p.predecessor_id,p.predecessor_batch_digest,p.candidate_id,p.batch_digest "
-        "FROM bounded b LEFT JOIN oly_cell.task_result_journal j "
-        "USING (tenant_id,stream_id,task_id,generation,attempt) "
-        "LEFT JOIN oly_cell.task_candidate_successor_proposals p "
-        "USING (tenant_id,stream_id,task_id,generation,attempt) "
-        "WHERE b.total <= 16777216 OR b.rn = 1 "
-        "ORDER BY j.tenant_id,j.stream_id,j.task_id,j.generation,j.attempt", params);
+        "SELECT tenant_id,stream_id,task_id,generation,attempt,codec_version,payload_bytes,"
+        "payload_digest,predecessor_id,predecessor_batch_digest,candidate_id,batch_digest,batch_bytes "
+        "FROM bounded WHERE total <= 16777216 OR rn = 1 "
+        "ORDER BY tenant_id,stream_id,task_id,generation,attempt", params);
     if (!rows) return fail(rows.error());
     TaskInstallSuccessorPage page;
+    page.activations.reserve(static_cast<std::size_t>(PQntuples(*rows)));
     std::size_t total_bytes = 0;
     for (int row = 0; row < PQntuples(*rows); ++row) {
-        for (int column = 0; column < 12; ++column) {
+        for (int column = 0; column < 13; ++column) {
             if (PQgetisnull(rows->get(), row, column))
                 return fail(err("cell.storage_corrupt", "activation dependency missing"));
         }
@@ -4545,7 +4583,8 @@ Result<TaskInstallSuccessorPage> PostgresCellStore::scan_successor_activations(
         auto generation = i64_at(rows->get(), row, 3);
         auto attempt = i64_at(rows->get(), row, 4);
         auto codec = i64_at(rows->get(), row, 5);
-        auto payload = bytea_at(rows->get(), row, 6);
+        auto payload_bytes = i64_at(rows->get(), row, 6);
+        auto batch_bytes = i64_at(rows->get(), row, 12);
         auto digest = content_at(rows->get(), row, 7);
         auto predecessor_id = id_at<CommandId>(rows->get(), row, 8);
         auto predecessor_digest = content_at(rows->get(), row, 9);
@@ -4557,7 +4596,8 @@ Result<TaskInstallSuccessorPage> PostgresCellStore::scan_successor_activations(
         if (!generation) return fail(generation.error());
         if (!attempt) return fail(attempt.error());
         if (!codec) return fail(codec.error());
-        if (!payload) return fail(payload.error());
+        if (!payload_bytes) return fail(payload_bytes.error());
+        if (!batch_bytes) return fail(batch_bytes.error());
         if (!digest) return fail(digest.error());
         if (!predecessor_id) return fail(predecessor_id.error());
         if (!predecessor_digest) return fail(predecessor_digest.error());
@@ -4565,8 +4605,9 @@ Result<TaskInstallSuccessorPage> PostgresCellStore::scan_successor_activations(
         if (!successor_digest) return fail(successor_digest.error());
         StreamKey key{*tenant, *stream};
         if (partition_for(key) != partition || *generation <= 0 || *attempt <= 0 || *codec <= 0 ||
-            *codec > std::numeric_limits<std::uint32_t>::max() || payload->empty() ||
-            payload->size() > max_task_result_payload_bytes || sha256(*payload) != *digest ||
+            *codec > std::numeric_limits<std::uint32_t>::max() || *payload_bytes <= 0 ||
+            *payload_bytes > static_cast<std::int64_t>(max_task_result_payload_bytes) ||
+            *batch_bytes <= 0 || *batch_bytes > static_cast<std::int64_t>(max_commit_batch_payload_bytes) ||
             predecessor_id->is_nil() || predecessor_digest->is_nil() ||
             successor_id->is_nil() || successor_digest->is_nil() ||
             *successor_id == *predecessor_id || *successor_digest == *predecessor_digest) {
@@ -4574,25 +4615,20 @@ Result<TaskInstallSuccessorPage> PostgresCellStore::scan_successor_activations(
         }
         const InstallCandidateRef predecessor{*predecessor_id, *predecessor_digest};
         const InstallCandidateRef successor{*successor_id, *successor_digest};
-        TaskResultRecord record{
-            TaskClaimRef{*task, key, current_epoch, Generation{*generation}, Attempt{*attempt}},
-            static_cast<std::uint32_t>(*codec), std::move(*payload), *digest};
-        const TaskInstallSuccessorRequest request{record, predecessor, successor};
-        auto state = lock_successor_state(conn, request);
-        if (!state) return fail(state.error());
-        if (!state->activation) return fail(err("cell.storage_corrupt", "missing successor activation"));
-        auto encoded = encode_commit_batch(state->proposal.batch);
-        if (!encoded) return fail(encoded.error());
-        total_bytes += record.payload.size() + encoded->size();
-        if (total_bytes > 16777216 && !page.activations.empty()) {
+        const SuccessorPageRow scanned{partition, current_epoch,
+            static_cast<std::size_t>(*payload_bytes), static_cast<std::size_t>(*batch_bytes)};
+        total_bytes += scanned.payload_bytes + scanned.batch_bytes;
+        if (total_bytes > max_task_result_payload_bytes && !page.activations.empty())
             return fail(err("cell.storage_corrupt", "successor activation page budget"));
-        }
-        if (record.payload.size() > max_task_result_payload_bytes ||
-            encoded->size() > max_commit_batch_payload_bytes) {
-            return fail(err("cell.storage_corrupt", "successor activation component too large"));
-        }
+        const TaskInstallSuccessorRequest request{
+            {{*task, key, current_epoch, Generation{*generation}, Attempt{*attempt}},
+             static_cast<std::uint32_t>(*codec), {}, *digest}, predecessor, successor};
+        auto state = lock_successor_state(conn, request, &scanned);
+        if (!state) return fail(state.error());
+        if (!state->activation || state->activation->confirmed_at)
+            return fail(err("cell.storage_corrupt", "invalid unconfirmed activation"));
         page.activations.push_back(TaskInstallSuccessorDiscovery{predecessor,
-            std::move(*state->activation)});
+            std::move(*state).take_activation()});
         page.next = TaskResultKey{key, *task, Generation{*generation}, Attempt{*attempt}};
     }
     auto committed = finish_read_transaction(conn);
@@ -4758,12 +4794,12 @@ TaskInstallCandidateOutcome PostgresCellStore::retain_successor_proposal(
     auto capable = has_successor_proposals(conn);
     if (!capable) return reject(capable.error());
     if (!*capable) return reject(err("cell.schema_upgrade_required", "successor proposals require migration 0009"));
-    auto root = lock_successor_root(conn, request);
+    auto root = lock_successor_root(conn, {request.record, request.candidate});
     if (!root) return reject(root.error());
     if (!same_identity(batch.identity, root->batch.identity) || batch.digest.version != root->batch.digest.version ||
         batch.digest.hash != root->batch.digest.hash) return reject(err("cell.identity_conflict"));
     if (*encoded == root->bytes) return reject(err("cell.successor_proposal_conflict"));
-    auto existing = read_successor_proposal(conn, request, *root);
+    auto existing = read_successor_proposal(conn, {request.record, request.candidate}, *root);
     if (!existing) return reject(existing.error());
     const bool replayed = existing->has_value();
     if (replayed) {
@@ -4868,9 +4904,9 @@ Result<std::optional<TaskInstallCandidate>> PostgresCellStore::lookup_successor_
     auto capable = has_successor_proposals(conn);
     if (!capable) return fail(capable.error());
     if (!*capable) return fail(err("cell.schema_upgrade_required", "successor proposals require migration 0009"));
-    auto root = lock_successor_root(conn, predecessor);
+    auto root = lock_successor_root(conn, {predecessor.record, predecessor.candidate});
     if (!root) return fail(root.error());
-    auto proposal = read_successor_proposal(conn, predecessor, *root);
+    auto proposal = read_successor_proposal(conn, {predecessor.record, predecessor.candidate}, *root);
     if (!proposal) return fail(proposal.error());
     // Saved guard and created_epoch are returned intact; this read grants no installation.
     auto committed = finish_read_transaction(conn);
