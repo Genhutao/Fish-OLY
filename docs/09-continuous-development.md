@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **退役账户与 64 位边界定向**。`[admission_reconfigure]` 2 个用例/410 条断言通过：补充 `pending=0` 时 `retired=true` 仍拒绝新计量受理（排除仅因满额失败）、在途命令期间退役后经存储 `cancel_command` 原子取消并归还条数/字节且重放保持幂等，以及 `max_pending`/`max_pending_bytes` 取 `INT64_MAX` 的摘要、数据库写入与状态往返。独立审查未发现最近取消/调额提交的可复现正确性缺陷；文档明确 schema 1 发放不会解除 `retired`。完整 Release CTest 18/18、126.51 s（PG 65.50 s、fail-stop 0.04 s）通过。
+
 - **source schema15 逻辑恢复**。在测试写入结束后对专用源库执行只读快照/逻辑备份→全新 UUID 库恢复成功；迁移 1–15（含 `0015_admission_account_lifecycle`）、20 张表非空，归档 12,703,978 字节，schema/migrations/完整主键与全行 hash 一致。恢复库保留，UUID 与临时详单不入文档；仍只证明逻辑恢复，不覆盖 HA/PITR、外部 keyring 或角色恢复。
 
 - **管理面代他人取消与取消兼容性回归**。`CancelSubmittedCommandRequest`/`CellCommandCancelRequest` 增加可选 `actor`/`principal` 语义：自身取消要求当前 `message_write`，当前持有 `member_manage` 的调用者可通过通用 cancel 请求体的可选 `principal` 取消同一流内其他主体的 pending 命令，仍由存储事务重验当前 ACL/epoch/lifecycle 并执行相同的效果边界检查。真实 HTTP 验证仅 write 权限成员越权返回 403、`member_manage` 成功取消与重放、未知 target 404 与非法/冗余字段 400。同步验证 denied/failed 终态任务结果安装的精确重放、无 result 的取消任务拒绝迟到安装、取消重放忽略后续 retention 配置变化；修复 `test_cell_pg` 默认夹具随机命中共享测试库 sealed 分区的问题，只分配未占用分区。完整 Release CTest 18/18、123.44 s（PG 65.04 s、fail-stop 0.04 s），Catch2 1039 个用例，1038 通过、1 个 Windows 符号链接权限跳过，19,231,498 条断言。

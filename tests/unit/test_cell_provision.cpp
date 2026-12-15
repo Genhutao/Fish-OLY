@@ -17,6 +17,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1148,6 +1149,18 @@ TEST_CASE("schema 15 reconfigures and retires admission accounts idempotently wi
         "receipt.action AND oly_cell.inbox.command_id=receipt.command_id");
     require_state(a, 1, 1, true, 0, 0);
 
+    // Release must not make the retirement flag vacuous: a retired account with
+    // zero usage still refuses new metered admissions.
+    {
+        SqlResult idle_blocked(PQexec(f->connection.get(),
+            pending_sql(CommandId::from_bytes(ids.next().bytes())).c_str()));
+        REQUIRE(idle_blocked);
+        REQUIRE(PQresultStatus(idle_blocked.get()) == PGRES_FATAL_ERROR);
+        REQUIRE(std::string(PQresultErrorMessage(idle_blocked.get()))
+                    .find("cell.admission_quota_exhausted") != std::string::npos);
+        require_state(a, 1, 1, true, 0, 0);
+    }
+
     // Exact replay of the earlier command is claim-only and never rewrites newer state.
     require_reconfigured(f->store->reconfigure_admission_accounts(cmd1), cmd1, true);
     require_state(a, 1, 1, true, 0, 0);
@@ -1159,4 +1172,57 @@ TEST_CASE("schema 15 reconfigures and retires admission accounts idempotently wi
     reprovision.admission_accounts = {{a, 1, 1}};
     require_provisioned(f->store->provision_authority(reprovision), reprovision, false);
     require_state(a, 1, 1, true, 0, 0);
+
+    // Retiring an account with a live command preserves its occupancy, and the
+    // store cancellation path releases count and bytes while the account stays retired.
+    {
+        const auto enable = make(CommandId::from_bytes(ids.next().bytes()),
+                                 {change(a, 1, 1, false, 1, 1, true)});
+        require_reconfigured(f->store->reconfigure_admission_accounts(enable), enable, false);
+        require_state(a, 1, 1, false, 0, 0);
+        const auto live = CommandId::from_bytes(ids.next().bytes());
+        sql(f->connection.get(), pending_sql(live));
+        require_state(a, 1, 1, false, 1, 1);
+        const auto retire_live = make(CommandId::from_bytes(ids.next().bytes()),
+                                      {change(a, 1, 1, true, 1, 1, false)});
+        require_reconfigured(f->store->reconfigure_admission_accounts(retire_live),
+                             retire_live, false);
+        require_state(a, 1, 1, true, 1, 1);
+        sql(f->connection.get(),
+            "INSERT INTO oly_cell.acl(tenant_id,stream_id,principal_id,permissions,revision) "
+            "VALUES (" + sql_id(request.tenant) + "," + sql_id(stream.stream) + "," +
+            sql_id(a) + ",7,1) ON CONFLICT (tenant_id,stream_id,principal_id) DO UPDATE "
+            "SET permissions=EXCLUDED.permissions");
+        CancelCommandRequest cancel;
+        cancel.key = {stream, a, "provision.pending", live};
+        cancel.actor = a;
+        cancel.owner_epoch = request.epoch;
+        cancel.required_permissions = 2;
+        cancel.retention_ms = 3600000;
+        auto outcome = f->store->cancel_command(cancel);
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(outcome));
+        const auto& cancelled = std::get<ConfirmedReceipt>(outcome);
+        REQUIRE_FALSE(cancelled.replayed);
+        REQUIRE(cancelled.receipt.state == CommandState::cancelled);
+        require_state(a, 1, 1, true, 0, 0);
+        auto replay = f->store->cancel_command(cancel);
+        REQUIRE(std::holds_alternative<ConfirmedReceipt>(replay));
+        REQUIRE(std::get<ConfirmedReceipt>(replay).replayed);
+        require_state(a, 1, 1, true, 0, 0);
+    }
+
+    // Signed 64-bit upper bounds round-trip through digest, database bigint, and
+    // state verification without narrowing or treating INT64_MAX as nullable.
+    {
+        constexpr auto imax = std::numeric_limits<std::int64_t>::max();
+        const auto widen = make(CommandId::from_bytes(ids.next().bytes()),
+                                {change(b, imax, std::nullopt, false, 4, 8, false)});
+        require_reconfigured(f->store->reconfigure_admission_accounts(widen), widen, false);
+        require_state(b, imax, std::nullopt, false, 0, 0);
+        const auto bytes_max = make(CommandId::from_bytes(ids.next().bytes()),
+                                    {change(b, imax, imax, false, imax, std::nullopt, false)});
+        require_reconfigured(f->store->reconfigure_admission_accounts(bytes_max), bytes_max, false);
+        require_state(b, imax, imax, false, 0, 0);
+        REQUIRE(f->count("admission_account_commands") == 8);
+    }
 }

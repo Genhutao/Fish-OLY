@@ -166,7 +166,7 @@ oly-provision --config provision.json
 
 退出码 0 表示已发放或重放，2 表示输入错误，3 表示未提交或打开失败，4 表示结果未知。遇到 `unknown` 须以同一 `command`、完整配置和相同密钥材料重试核对。仅 `provisioned` 和 `replayed` 输出请求项数 `quota_count` 与 `admission_account_count`，不披露密钥、路径、key reference 或摘要。
 
-迁移 0015 后可用同一工具接受 `schema: 2` 对既有受理账户在线调额或退役，不改变 `schema: 1` 的发放行为：
+迁移 0015 后可用同一工具接受 `schema: 2` 对既有受理账户在线调额或退役，不改变 `schema: 1` 的发放行为。`schema: 1` 只创建或核对账户，不会解除已有 `retired` 标记，也不会修改限额；需要解冻或调额时必须使用对应期望值的 `schema: 2` 命令：
 
 ```json
 {
