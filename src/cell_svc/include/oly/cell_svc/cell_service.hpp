@@ -181,9 +181,12 @@ using CancelTextTaskOutcome =
 // cancel_text_task: no attempt/journal/candidate/charge/outbox evidence may exist.
 struct CancelSubmittedCommandRequest {
     cell::StreamKey stream;
-    oly::PrincipalId principal;
+    oly::PrincipalId principal; // Original command principal.
     std::string action;
     oly::CommandId command;
+    // Authenticated actor; nil means principal. A different actor needs current
+    // member_manage_permission on the stream; self-cancellation needs message_write.
+    oly::PrincipalId actor;
 };
 using CancelCommandOutcome = CancelTextTaskOutcome;
 

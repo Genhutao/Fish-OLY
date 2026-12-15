@@ -5303,17 +5303,26 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return err_res(400, "validation_failed", "command must be a non-nil ULID");
         const auto body = body_object(req);
         if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
-        if (body->size() != 1 || body->if_contains("action") == nullptr)
-            co_return err_res(400, "validation_failed", "body requires only action");
+        const bool has_principal = body->if_contains("principal") != nullptr;
+        if (body->if_contains("action") == nullptr || body->size() != (has_principal ? 2u : 1u))
+            co_return err_res(400, "validation_failed", "body requires action and optional principal");
         const auto action = cell_http::string_field(*body, "action");
         if (!action || action->empty() || action->size() > 128)
             co_return err_res(400, "validation_failed", "action must be 1..128 bytes");
+        PrincipalId origin_principal = cred->principal;
+        if (has_principal) {
+            const auto principal = cell_http::id_field<PrincipalId>(*body, "principal");
+            if (!principal || principal->is_nil())
+                co_return err_res(400, "validation_failed", "principal must be a non-nil ULID");
+            origin_principal = *principal;
+        }
 
         CellCommandCancelRequest request;
         request.stream = StreamKey{*tenant, *stream};
-        request.principal = cred->principal;
+        request.principal = origin_principal;
         request.action = *action;
         request.command = *command;
+        request.actor = cred->principal;
         auto outcome = co_await impl.cell_offload<CellCommandCancelOutcome>(
             [gateway, request]() mutable {
                 return gateway->cancel_command(request);

@@ -177,6 +177,7 @@ api::CellCommandCancelOutcome CellServiceGateway::cancel_command(
     converted.principal = request.principal;
     converted.action = request.action;
     converted.command = request.command;
+    converted.actor = request.actor;
 
     auto outcome = service_->cancel_submitted_command(converted);
     if (auto* cancelled = std::get_if<cell_svc::CancelTextTaskResult>(&outcome)) {

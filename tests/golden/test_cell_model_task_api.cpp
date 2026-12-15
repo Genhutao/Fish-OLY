@@ -699,3 +699,58 @@ TEST_CASE("Cell PG HTTP cancels pending commands before dispatch and rejects in-
     }
 }
 
+TEST_CASE("Cell PG HTTP member_manage may cancel another principal's pending command",
+          "[integration][api][cell][cancel][manager]") {
+    auto pg = PgFixture::open();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL manager cancellation HTTP test skipped");
+    ApiFixture api{*pg, true};
+    api.create(pg->next_id<CommandId>());
+    const auto command = pg->next_id<CommandId>();
+    REQUIRE(api.submit(api.task_request(command, "owned by creator", 16u)).at("state").as_string() ==
+            "accepted");
+
+    // A write-only member cannot cancel a different principal's command.
+    const auto grant_write = body_at(api.call(http::verb::post, api.path("/members"),
+        bj::object{{"member", api.denied.str()}, {"permissions", 2},
+                   {"command", pg->next_id<CommandId>().str()}}, "pg-admin"), 200);
+    CHECK(grant_write.at("state").as_string() == "committed");
+    api.server->auth().register_service_token("pg-writeonly", api.denied, api::kScopeReply);
+    const auto cancel_body = bj::object{{"action", "model.text.generate"},
+                                        {"principal", api.creator.str()}};
+    const auto cancel_path = api.path("/commands/" + command.str() + "/cancel");
+    const auto denied = body_at(api.call(http::verb::post, cancel_path, cancel_body,
+                                         "pg-writeonly"), 403);
+    CHECK(denied.at("error").at("code").as_string() == "cell.permission_denied");
+
+    // A member with current member_manage permission may cancel the pending command.
+    const auto grant_manage = body_at(api.call(http::verb::post, api.path("/members"),
+        bj::object{{"member", api.reader.str()}, {"permissions", 4},
+                   {"command", pg->next_id<CommandId>().str()}}, "pg-admin"), 200);
+    CHECK(grant_manage.at("state").as_string() == "committed");
+    api.server->auth().register_service_token("pg-manager", api.reader, api::kScopeReply);
+    const auto cancelled = body_at(api.call(http::verb::post, cancel_path, cancel_body,
+                                            "pg-manager"), 200);
+    CHECK(cancelled.at("state").as_string() == "cancelled");
+    CHECK(cancelled.at("replayed").as_bool() == false);
+    CHECK(cancelled.at("receipt").at("state").as_string() == "cancelled");
+    CHECK(cancelled.at("receipt").at("principal").as_string() == api.creator.str());
+    CHECK(cancelled.at("receipt").at("action").as_string() == "model.text.generate");
+    const auto replay = body_at(api.call(http::verb::post, cancel_path, cancel_body,
+                                         "pg-manager"), 200);
+    CHECK(replay.at("replayed").as_bool());
+    CHECK(replay.at("receipt") == cancelled.at("receipt"));
+
+    // Unknown target principal and malformed optional field fail closed.
+    const auto missing = body_at(api.call(http::verb::post,
+        api.path("/commands/" + pg->next_id<CommandId>().str() + "/cancel"), cancel_body,
+        "pg-manager"), 404);
+    CHECK(missing.at("error").at("code").as_string() == "cell.receipt_missing");
+    const auto bad_principal = api.call(http::verb::post, cancel_path,
+        bj::object{{"action", "model.text.generate"}, {"principal", "not-a-ulid"}}, "pg-manager");
+    CHECK(bad_principal.result_int() == 400);
+    const auto extra = api.call(http::verb::post, cancel_path,
+        bj::object{{"action", "model.text.generate"}, {"principal", api.creator.str()},
+                   {"extra", true}}, "pg-manager");
+    CHECK(extra.result_int() == 400);
+}
+

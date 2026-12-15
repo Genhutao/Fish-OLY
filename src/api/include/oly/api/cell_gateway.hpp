@@ -113,6 +113,9 @@ struct CellCommandCancelRequest {
     oly::PrincipalId principal;
     std::string action;
     oly::CommandId command;
+    // Authenticated actor; nil means principal. A different actor must currently hold
+    // member_manage permission on the stream.
+    oly::PrincipalId actor;
 };
 using CellCommandCancelOutcome = CellModelTaskCancelOutcome;
 

@@ -615,20 +615,22 @@ SubmitTaskOutcome CellService::submit_text_task(const SubmitTextTaskRequest& req
 
 CancelCommandOutcome CellService::cancel_submitted_command(
     const CancelSubmittedCommandRequest& request) {
+    const PrincipalId actor = request.actor.is_nil() ? request.principal : request.actor;
     if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
-        request.principal.is_nil() || request.command.is_nil() ||
+        request.principal.is_nil() || actor.is_nil() || request.command.is_nil() ||
         request.action.empty() || request.action.size() > 128) {
         return NotCommitted{err("cell.invalid_cancel", "invalid command cancel request")};
     }
-    auto authority = impl_->store->authority(request.stream, request.principal,
-                                             message_write_permission);
+    const auto required = actor == request.principal ? message_write_permission
+                                                      : member_manage_permission;
+    auto authority = impl_->store->authority(request.stream, actor, required);
     if (!authority) return NotCommitted{authority.error()};
 
     cell::CancelCommandRequest cancel;
     cancel.key = {request.stream, request.principal, request.action, request.command};
-    cancel.actor = request.principal;
+    cancel.actor = actor;
     cancel.owner_epoch = authority->snapshot.owner.epoch;
-    cancel.required_permissions = message_write_permission;
+    cancel.required_permissions = required;
     cancel.retention_ms = impl_->options.receipt_retention_ms;
 
     auto outcome = impl_->store->cancel_command(cancel);
@@ -649,6 +651,7 @@ CancelTextTaskOutcome CellService::cancel_text_task(const CancelTextTaskRequest&
     cancel.principal = request.principal;
     cancel.action = model_text_action;
     cancel.command = request.command;
+    cancel.actor = request.principal;
     return cancel_submitted_command(cancel);
 }
 
