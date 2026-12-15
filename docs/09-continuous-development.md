@@ -7,16 +7,16 @@
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；定向 40 个用例、35178 条断言通过 | admission quota；原子发放与 CLI 已提交验收；role isolation 未实现，生产入口 demo-only；跨 Cell 路由与容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）及受控/管理代取消已验收 | 执行期限自动收束、历史积压核对、控制命令保留容量、role isolation、生产入口装配、跨 Cell 路由与同语义容量基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
-| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory，已通过真实 HTTP+PG 闭环及重启安装；详见下方 | 正式入口仍 demo-only；宿主持久交接、积压额度、任务费用、取消 API 与 WS 完成通知未完成 |
+| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收 | 正式入口仍 demo-only；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
 | N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认已通过定向、全量与恢复验收 | 单一不可变后继失效仍可阻塞；runner adoption、固定 pending 退出与文件退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–10 的 18 张非空表逻辑恢复已通过 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–15 的 20 张非空表逻辑恢复已通过 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
@@ -176,6 +176,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 候选扫描复用一次 OLYB 编码得到引用和字节数。OLYC v2 的前驱与后继 ID、摘要均须分别不同。准备阶段拒绝新任务只安装其自身的结果，避免同一轮额外重试其他待确认项。没有新增吞吐量或延迟基准。首次编译发现 fake 返回值默认构造失败（MSVC C2512），改为显式构造未提交结果。
 
 ## 最新验证
+
+- **source schema15 逻辑恢复**。在测试写入结束后对专用源库执行只读快照/逻辑备份→全新 UUID 库恢复成功；迁移 1–15（含 `0015_admission_account_lifecycle`）、20 张表非空，归档 12,703,978 字节，schema/migrations/完整主键与全行 hash 一致。恢复库保留，UUID 与临时详单不入文档；仍只证明逻辑恢复，不覆盖 HA/PITR、外部 keyring 或角色恢复。
 
 - **管理面代他人取消与取消兼容性回归**。`CancelSubmittedCommandRequest`/`CellCommandCancelRequest` 增加可选 `actor`/`principal` 语义：自身取消要求当前 `message_write`，当前持有 `member_manage` 的调用者可通过通用 cancel 请求体的可选 `principal` 取消同一流内其他主体的 pending 命令，仍由存储事务重验当前 ACL/epoch/lifecycle 并执行相同的效果边界检查。真实 HTTP 验证仅 write 权限成员越权返回 403、`member_manage` 成功取消与重放、未知 target 404 与非法/冗余字段 400。同步验证 denied/failed 终态任务结果安装的精确重放、无 result 的取消任务拒绝迟到安装、取消重放忽略后续 retention 配置变化；修复 `test_cell_pg` 默认夹具随机命中共享测试库 sealed 分区的问题，只分配未占用分区。完整 Release CTest 18/18、123.44 s（PG 65.04 s、fail-stop 0.04 s），Catch2 1039 个用例，1038 通过、1 个 Windows 符号链接权限跳过，19,231,498 条断言。
 
