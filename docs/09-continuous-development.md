@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **PostgreSQL 最小权限运行角色**。新增 `scripts/provision_postgres_runtime_role.py` 与 `test_provision_postgres_runtime_role.py`：在迁移 15 数据库上幂等创建受限 NOLOGIN 组角色，撤销 PUBLIC 对 schema/表/函数/序列的权限，授予运行操作所需 SELECT/INSERT/UPDATE 与函数 EXECUTE，同时保持 `schema_migrations`、`partitions`、`identity_issuers`、`authority_provisions`、`admission_account_commands` 只读；不授予 DELETE、TRUNCATE、DDL、TRIGGER、GRANT OPTION 或 `session_replication_role`。真实专用库测试 6 项（4 单元 + 2 集成）通过，覆盖重复执行、角色属性、权限与拒绝矩阵、已有登录角色安全拒绝及临时角色清理；DSN/凭据与外部错误不回显。该脚本只发放组角色，登录角色成员关系、正式双角色部署与连接冒烟仍需运维配置，不构成备份角色恢复或生产 HA 证据。
+
 - **退役账户与 64 位边界定向**。`[admission_reconfigure]` 2 个用例/410 条断言通过：补充 `pending=0` 时 `retired=true` 仍拒绝新计量受理（排除仅因满额失败）、在途命令期间退役后经存储 `cancel_command` 原子取消并归还条数/字节且重放保持幂等，以及 `max_pending`/`max_pending_bytes` 取 `INT64_MAX` 的摘要、数据库写入与状态往返。独立审查未发现最近取消/调额提交的可复现正确性缺陷；文档明确 schema 1 发放不会解除 `retired`。完整 Release CTest 18/18、126.51 s（PG 65.50 s、fail-stop 0.04 s）通过。
 
 - **source schema15 逻辑恢复**。在测试写入结束后对专用源库执行只读快照/逻辑备份→全新 UUID 库恢复成功；迁移 1–15（含 `0015_admission_account_lifecycle`）、20 张表非空，归档 12,703,978 字节，schema/migrations/完整主键与全行 hash 一致。恢复库保留，UUID 与临时详单不入文档；仍只证明逻辑恢复，不覆盖 HA/PITR、外部 keyring 或角色恢复。

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Provision a least-privilege PostgreSQL runtime group role (stdlib + psql).
+
+Example (DSN is read from one environment variable, never passed to child argv):
+  python scripts/provision_postgres_runtime_role.py --dsn-env OLY_PROVISION_DSN \
+    --pg-bin "C:/Program Files/PostgreSQL/18/bin" --role oly_cell_runtime
+
+The role is a NOLOGIN group: an operator must create/authenticate a separate
+login role and grant membership in this group. The script creates no passwords,
+does not create databases, and never prints DSNs, SQL errors, or row contents.
+It requires the target database to contain the migration-15 OLY cell schema.
+Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
+access to schema_migrations and authority/provisioning tables, USAGE on the schema,
+and EXECUTE on existing schema functions. DDL, DELETE, TRUNCATE, REFERENCES,
+TRIGGER, role administration, and session_replication_role remain unavailable.
+Re-run after future schema migrations add tables/functions. This is one layer of
+database isolation, not a substitute for authentication, TLS, or backup/HA.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import unquote, urlsplit
+
+
+class RoleError(Exception):
+    pass
+
+
+ROLE_RE = re.compile(r"[a-z][a-z0-9_]{0,62}")
+ADMIN_READ_TABLES = (
+    "schema_migrations",
+    "partitions",
+    "identity_issuers",
+    "authority_provisions",
+    "admission_account_commands",
+)
+
+
+def validate_role(value):
+    if not isinstance(value, str) or not ROLE_RE.fullmatch(value) or value.startswith("pg_"):
+        raise RoleError("role must match [a-z][a-z0-9_]{0,62} and not start with pg_")
+    return value
+
+
+def ident(value):
+    return '"' + value.replace('"', '""') + '"'
+
+
+def connection(dsn):
+    """Parse an explicit URL; never emit query/options overrides or credentials."""
+    try:
+        u = urlsplit(dsn)
+        database = unquote(u.path[1:])
+        port = u.port
+        if (u.scheme not in ("postgres", "postgresql") or not u.hostname or not port or
+                u.query or u.fragment or u.path.count("/") != 1 or not database or
+                not u.username):
+            raise ValueError()
+        values = dict(PGHOST=u.hostname, PGPORT=str(port), PGDATABASE=database,
+                      PGUSER=unquote(u.username), PGPASSWORD=unquote(u.password or ""))
+        if any("\x00" in v or "\n" in v or "\r" in v for v in values.values()):
+            raise ValueError()
+        return values
+    except (ValueError, TypeError):
+        raise RoleError("invalid explicit PostgreSQL DSN") from None
+
+
+def environment(conn):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PG")}
+    env = {k: v for k, v in env.items()
+           if "postgresql://" not in v and "postgres://" not in v}
+    env.update(conn)
+    env.update(PGCONNECT_TIMEOUT="5", PGCLIENTENCODING="UTF8",
+               PGOPTIONS="-c statement_timeout=120000 -c lock_timeout=5000 "
+                         "-c timezone=UTC -c datestyle=ISO",
+               PGPASSFILE=os.devnull)
+    return env
+
+
+def psql_path(pg_bin):
+    root = Path(pg_bin)
+    if not root.is_absolute():
+        raise RoleError("--pg-bin must be an absolute directory")
+    path = root / ("psql.exe" if os.name == "nt" else "psql")
+    if not path.is_file():
+        raise RoleError("missing PostgreSQL psql executable")
+    return str(path.resolve())
+
+
+def run_psql(psql, env, sql, ok=True):
+    try:
+        proc = subprocess.run([psql, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
+                               "-d", env["PGDATABASE"]],
+                              env=env, input=sql, capture_output=True, text=True,
+                              encoding="utf-8", timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        raise RoleError("psql execution failed (external details suppressed)") from None
+    if not ok:
+        return proc.returncode, proc.stdout
+    if proc.returncode:
+        # stderr may contain SQL, connection details, or credential echoes.
+        raise RoleError(f"psql failed (exit {proc.returncode}; external details suppressed)")
+    return proc.stdout
+
+
+def provisioning_sql(role):
+    validate_role(role)
+    qrole = ident(role)
+    admin = ", ".join("oly_cell." + ident(t) for t in ADMIN_READ_TABLES)
+    return f"""BEGIN;
+DO $oly_role$
+DECLARE
+    target text := {role!r};
+    existing record;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=15
+                   AND candidate='0015_admission_account_lifecycle') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 0015';
+    END IF;
+    SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
+      INTO existing FROM pg_roles WHERE rolname = target;
+    IF FOUND THEN
+        IF existing.rolsuper OR existing.rolcreatedb OR existing.rolcreaterole OR
+           existing.rolcanlogin OR existing.rolreplication OR existing.rolbypassrls THEN
+            RAISE EXCEPTION 'existing role is not a restricted NOLOGIN group role';
+        END IF;
+    ELSE
+        EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                       'NOREPLICATION NOBYPASSRLS', target);
+    END IF;
+END $oly_role$;
+REVOKE ALL ON SCHEMA oly_cell FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA oly_cell FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA oly_cell FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA oly_cell FROM PUBLIC;
+REVOKE ALL ON SCHEMA oly_cell FROM {qrole};
+REVOKE ALL ON ALL TABLES IN SCHEMA oly_cell FROM {qrole};
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA oly_cell FROM {qrole};
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA oly_cell FROM {qrole};
+GRANT USAGE ON SCHEMA oly_cell TO {qrole};
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA oly_cell TO {qrole};
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON {admin} FROM {qrole};
+REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
+  ON ALL TABLES IN SCHEMA oly_cell FROM {qrole};
+REVOKE CREATE ON SCHEMA oly_cell FROM {qrole};
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell TO {qrole};
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA oly_cell TO {qrole};
+COMMIT;
+"""
+
+
+def provision(dsn, pg_bin, role):
+    validate_role(role)
+    conn = connection(dsn)
+    psql = psql_path(pg_bin)
+    script = provisioning_sql(role)
+    run_psql(psql, environment(conn), script)
+    return {"status": "provisioned", "role": role,
+            "read_only_tables": list(ADMIN_READ_TABLES)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dsn-env", required=True)
+    parser.add_argument("--pg-bin", required=True)
+    parser.add_argument("--role", default="oly_cell_runtime")
+    args = parser.parse_args(argv)
+    try:
+        validate_role(args.role)
+        dsn = os.environ.get(args.dsn_env)
+        if not dsn:
+            raise RoleError("DSN environment variable is missing or empty")
+        result = provision(dsn, args.pg_bin, args.role)
+    except RoleError as exc:
+        print("error: " + str(exc), file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

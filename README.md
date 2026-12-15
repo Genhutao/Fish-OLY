@@ -214,6 +214,16 @@ Content-Type: application/json
 
 schema8 永久安装栅栏已验收：独立端口按精确候选引用执行不可逆禁止，数据库行版本与触发器栅栏阻挡后续旧安装；原始日志、pending 及外部效果不确定性保留。独立逻辑恢复 7/7、定向 35/1030616 与 Release CTest 18/18（99.52 s）通过；Catch2 921 个用例，920 通过/1 OS 符号链接权限跳过，4828422 条断言通过。当前不提供后继候选、自动禁止或文件退役。迁移须先停写并排空旧事务/快照/prepared，不能仅依赖 DDL 锁。当前进度见 [09](docs/09-continuous-development.md)。
 
+### PostgreSQL 最小权限运行角色
+
+迁移 15 的数据库上可用独立脚本发放受限 NOLOGIN 组角色（脚本只创建/核对组角色，不创建登录账号或密码，不创建数据库）：
+
+```bat
+python -I scripts/provision_postgres_runtime_role.py --dsn-env OLY_PROVISION_DSN --pg-bin "C:/Program Files/PostgreSQL/18/bin" --role oly_cell_runtime
+```
+
+操作者另建登录角色并授权成员关系（例如 `CREATE ROLE oly_app LOGIN ...; GRANT oly_cell_runtime TO oly_app;`），须使用独立管理角色执行迁移、`oly-provision`、引导和角色发放。脚本可重复执行且不输出 DSN/错误细节；它撤销 PUBLIC 对 schema/表/函数/序列的权限，给运行角色授予 schema USAGE、所有表的 `SELECT/INSERT/UPDATE`、函数 EXECUTE 及序列读取，但 `schema_migrations`、`partitions`、`identity_issuers`、`authority_provisions`、`admission_account_commands` 仅保留 `SELECT`；不授予 DDL、DELETE、TRUNCATE、REFERENCES、TRIGGER、WITH GRANT OPTION 或 `session_replication_role`。后续迁移新增对象后需重新执行脚本。该隔离不替代认证/TLS/备份，也不改变现有单连接测试方式。
+
 ### 逻辑备份恢复演练
 
 以下命令从仓库根目录执行。先停止专用源库业务写入及 DDL，并在受控环境中设置 `OLY_N4_DSN` 为 PostgreSQL URL；须显式提供数字回环地址（127.0.0.1 或 ::1）、端口、用户和库名，不接受 query/fragment。源库名仅允许 `*_test` 或脚本识别的 fixture 名，且须与 `--source-db` 完全一致。客户端须为 PostgreSQL 17+，major 与服务器一致。示例假定源库名为 `oly_continuous_test`，安装目录按本机调整。
@@ -222,7 +232,7 @@ schema8 永久安装栅栏已验收：独立端口按精确候选引用执行不
 python -I scripts/verify_postgres_logical_backup.py --dsn-env OLY_N4_DSN --source-db oly_continuous_test --pg-bin "C:/Program Files/PostgreSQL/18/bin"
 ```
 
-三个参数已按脚本核实：`--dsn-env` 是保存源库 DSN 的环境变量名，`--source-db` 是显式源库名，`--pg-bin` 是 psql/pg_dump/pg_restore 所在绝对目录。脚本从环境读取 DSN，不将其放进子进程 argv；操作账号须具备源库读取和 CREATE DATABASE 等演练权限，角色隔离尚未实现。成功返回码为 0，stdout JSON 的 `status` 为 `passed`；报告只输出摘要/计数等校验信息，不输出行数据或凭据。每次 CREATE 新库，拒绝复用已有库，不使用 `--clean` 或 DROP；成功与失败的恢复库均保留，由操作者按报告确认后显式清理。custom archive 是临时文件，退出时删除；该工具用于恢复完整性演练，不能充当持久备份仓库。文档不记录临时数据库 UUID 详单。
+三个参数已按脚本核实：`--dsn-env` 是保存源库 DSN 的环境变量名，`--source-db` 是显式源库名，`--pg-bin` 是 psql/pg_dump/pg_restore 所在绝对目录。脚本从环境读取 DSN，不将其放进子进程 argv；操作账号须具备源库读取和 CREATE DATABASE 等演练权限；备份恢复工具不迁移 ownership、角色授权或 cluster-global 对象，运行角色隔离由独立脚本负责。成功返回码为 0，stdout JSON 的 `status` 为 `passed`；报告只输出摘要/计数等校验信息，不输出行数据或凭据。每次 CREATE 新库，拒绝复用已有库，不使用 `--clean` 或 DROP；成功与失败的恢复库均保留，由操作者按报告确认后显式清理。custom archive 是临时文件，退出时删除；该工具用于恢复完整性演练，不能充当持久备份仓库。文档不记录临时数据库 UUID 详单。
 
 ## 当前状态
 
