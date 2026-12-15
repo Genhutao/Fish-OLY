@@ -35,40 +35,77 @@ int run(int argc, char** argv) {
                      "key_file contains 64 hex digits with optional LF or CRLF; relative paths use the config directory.\n"
                      "DSN is read only from OLY_PROVISION_DSN. Commands must be explicit and stable across retries.\n"
                      "On unknown, retry the same complete intent, command, and key material.\n"
+                     "Schema 2 reconfigures existing admission accounts: tenant, partition, command, changes[].\n"
+                     "Each change requires principal, max_pending, max_pending_bytes (integer or null), retired,\n"
+                     "expected_max_pending, expected_max_pending_bytes (integer or null), expected_retired.\n"
+                     "Schema 2 requires migration 0015. New limits must cover current pending usage; retired\n"
+                     "accounts refuse new admissions while existing commands still drain. It creates no credentials.\n"
                      "DB role isolation is not implemented; this tool is not a complete production control plane.\n"
                      "Exit: 0 confirmed/replayed, 2 input, 3 not committed/open failure, 4 unknown.\n";
         return 0;
     }
 
-    auto request = provision::load_config(options.config_file);
+    auto document = provision::load_config_document(options.config_file);
     const char* dsn = std::getenv("OLY_PROVISION_DSN");
     if (!dsn || !*dsn) throw provision::ConfigError("provision.dsn_required");
     oly::cell::PostgresStoreOptions store_options;
     store_options.connection_string = dsn;
-    auto opened = oly::cell::PostgresCellStore::open(std::move(store_options));
+
+    if (auto* request = std::get_if<oly::cell::AuthorityProvisionRequest>(&document.request)) {
+        auto opened = oly::cell::PostgresCellStore::open(store_options);
+        if (!opened) {
+            std::cerr << provision::report("error", "provision.open_failed", "Database open failed.", request) << '\n';
+            return not_committed;
+        }
+        // Once the write seam is entered, unexpected exceptions are conservative unknowns.
+        // A thrown exception must never be interpreted as proof that COMMIT did not happen.
+        try {
+            const auto outcome = (*opened)->provision_authority(*request);
+            if (const auto* confirmed = std::get_if<oly::cell::AuthorityProvisioned>(&outcome)) {
+                std::cout << provision::report(confirmed->replayed ? "replayed" : "provisioned", "provision.ok",
+                                              "Authority provisioning confirmed.", request) << '\n';
+                return 0;
+            }
+            if (std::holds_alternative<oly::cell::AuthorityProvisionUnknown>(outcome)) {
+                std::cerr << provision::unknown_report(*request) << '\n';
+                return unknown_commit;
+            }
+            const auto& rejected = std::get<oly::cell::NotCommitted>(outcome);
+            std::cerr << provision::report("not_committed", provision::safe_rejection_code(rejected.reason.code),
+                                           "Authority provisioning was not committed.", request) << '\n';
+            return not_committed;
+        } catch (...) {
+            std::cerr << provision::unknown_report(*request) << '\n';
+            return unknown_commit;
+        }
+    }
+
+    const auto& request = std::get<oly::cell::AdmissionReconfigureRequest>(document.request);
+    auto opened = oly::cell::PostgresCellStore::open(store_options);
     if (!opened) {
-        std::cerr << provision::report("error", "provision.open_failed", "Database open failed.", &request) << '\n';
+        std::cerr << provision::reconfigure_report("error", "provision.open_failed",
+                                                   "Database open failed.", &request) << '\n';
         return not_committed;
     }
-    // Once the write seam is entered, unexpected exceptions are conservative unknowns.
-    // A thrown exception must never be interpreted as proof that COMMIT did not happen.
     try {
-        const auto outcome = (*opened)->provision_authority(request);
-        if (const auto* confirmed = std::get_if<oly::cell::AuthorityProvisioned>(&outcome)) {
-            std::cout << provision::report(confirmed->replayed ? "replayed" : "provisioned", "provision.ok",
-                                          "Authority provisioning confirmed.", &request) << '\n';
+        const auto outcome = (*opened)->reconfigure_admission_accounts(request);
+        if (const auto* confirmed = std::get_if<oly::cell::AdmissionReconfigured>(&outcome)) {
+            std::cout << provision::reconfigure_report(
+                confirmed->replayed ? "replayed" : "reconfigured", "provision.ok",
+                "Admission account reconfiguration confirmed.", &request) << '\n';
             return 0;
         }
-        if (std::holds_alternative<oly::cell::AuthorityProvisionUnknown>(outcome)) {
-            std::cerr << provision::unknown_report(request) << '\n';
+        if (std::holds_alternative<oly::cell::AdmissionReconfigureUnknown>(outcome)) {
+            std::cerr << provision::reconfigure_unknown_report(request) << '\n';
             return unknown_commit;
         }
         const auto& rejected = std::get<oly::cell::NotCommitted>(outcome);
-        std::cerr << provision::report("not_committed", provision::safe_rejection_code(rejected.reason.code),
-                                       "Authority provisioning was not committed.", &request) << '\n';
+        std::cerr << provision::reconfigure_report(
+            "not_committed", provision::safe_rejection_code(rejected.reason.code),
+            "Admission account reconfiguration was not committed.", &request) << '\n';
         return not_committed;
     } catch (...) {
-        std::cerr << provision::unknown_report(request) << '\n';
+        std::cerr << provision::reconfigure_unknown_report(request) << '\n';
         return unknown_commit;
     }
 }

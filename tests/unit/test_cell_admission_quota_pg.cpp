@@ -514,6 +514,29 @@ TEST_CASE("PostgreSQL command cancellation releases admission quotas and rejects
     REQUIRE(repeated.receipt.terminal_at == cancelled.receipt.terminal_at);
     REQUIRE(repeated.receipt.retain_until == cancelled.receipt.retain_until);
     require_pending(*f, first, 0, 0);
+    // A later service retention configuration does not change terminal replay.
+    auto changed_retention = cancel;
+    changed_retention.retention_ms = 1;
+    auto replayed_retention = store->cancel_command(changed_retention);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(replayed_retention));
+    REQUIRE(std::get<ConfirmedReceipt>(replayed_retention).replayed);
+    REQUIRE(std::get<ConfirmedReceipt>(replayed_retention).receipt.retain_until ==
+            cancelled.receipt.retain_until);
+    require_pending(*f, first, 0, 0);
+
+    // A late result batch cannot confirm a task cancelled without any installed result.
+    CommitBatch late_batch;
+    late_batch.identity = first.identity;
+    late_batch.digest = first.digest;
+    late_batch.guard = first.guard;
+    late_batch.now = first.now;
+    late_batch.terminal_state = CommandState::committed;
+    late_batch.result_code = "late";
+    late_batch.result = {std::byte{0x55}};
+    late_batch.retain_until = UnixMillis{first.now.value + 86400000};
+    require_error(store->install_result(late_batch, first.task->task, Generation{1}),
+                  "cell.task_not_installable");
+    require_pending(*f, first, 0, 0);
 
     const auto args = command_key(first.identity.key);
     auto rows = sql(f->conn,
@@ -577,4 +600,62 @@ TEST_CASE("PostgreSQL command cancellation releases admission quotas and rejects
     REQUIRE(text(untouched, 0, 0) == "accepted");
     REQUIRE(text(untouched, 0, 1) == "dispatching");
     REQUIRE(integer(untouched, 0, 2) == 1);
+}
+
+TEST_CASE("PostgreSQL task result installation replays denied and failed terminal results",
+          "[integration][cell_pg][task_result_installation][cancel]") {
+    auto f = open_fixture();
+    auto request = seed(*f);
+    request.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), request.now, std::nullopt, 1,
+                                                   {std::byte{0xff}}};
+    configure(*f, request, 2, 100);
+    auto store = open_store(*f, true);
+    require_receipt(store->admit(request), false);
+    auto claims = store->claim_due(request.guard.partition, request.guard.epoch,
+                                   UnixMillis{f->now + 1000},
+                                   UnixMillis{f->now + 61000}, 64);
+    REQUIRE(claims);
+    const TaskClaim* claimed = nullptr;
+    for (const auto& claim : *claims)
+        if (claim.task.id == request.task->task &&
+            claim.task.stream == request.identity.key.resource)
+            claimed = &claim;
+    REQUIRE(claimed != nullptr);
+    CommandState state = CommandState::denied;
+    SECTION("denied") { state = CommandState::denied; }
+    SECTION("failed") { state = CommandState::failed; }
+    CommitBatch batch;
+    batch.identity = request.identity;
+    batch.digest = request.digest;
+    batch.guard = request.guard;
+    batch.now = request.now;
+    batch.terminal_state = state;
+    batch.result_code = "rejected";
+    batch.result = {std::byte{0x55}, std::byte{0x00}};
+    batch.retain_until = UnixMillis{request.now.value + 86400000};
+    const auto installed = store->install_result(batch, request.task->task, claimed->generation);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(installed));
+    const auto& first = std::get<ConfirmedReceipt>(installed);
+    REQUIRE_FALSE(first.replayed);
+    REQUIRE(first.receipt.state == state);
+    REQUIRE(first.receipt.result == batch.result);
+    require_pending(*f, request, 0, 0);
+
+    const auto replay = store->install_result(batch, request.task->task, claimed->generation);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(replay));
+    const auto& repeated = std::get<ConfirmedReceipt>(replay);
+    REQUIRE(repeated.replayed);
+    REQUIRE(repeated.receipt.state == state);
+    REQUIRE(repeated.receipt.terminal_at == first.receipt.terminal_at);
+    REQUIRE(repeated.receipt.result == batch.result);
+
+    // Replay binds the command identity and digest; reconstructed batch fields are
+    // not compared against the caller's copy.
+    auto other = batch;
+    other.result = {std::byte{0x99}};
+    const auto reconstructed = store->install_result(other, request.task->task, claimed->generation);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(reconstructed));
+    REQUIRE(std::get<ConfirmedReceipt>(reconstructed).replayed);
+    REQUIRE(std::get<ConfirmedReceipt>(reconstructed).receipt.result == batch.result);
+    REQUIRE(std::get<ConfirmedReceipt>(reconstructed).receipt.state == state);
 }

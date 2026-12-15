@@ -279,26 +279,13 @@ IdentitySigningKey signer_for(const World& world) {
 
 World seed_world(Fixture& fixture, std::optional<StreamKey> stream = std::nullopt) {
     World world;
-    world.stream = stream.value_or(
-        StreamKey{fixture.next_id<TenantId>(), fixture.next_id<StreamId>()});
     world.writer = fixture.next_id<PrincipalId>();
     world.reader = fixture.next_id<PrincipalId>();
     world.revoked = fixture.next_id<PrincipalId>();
-    world.partition = partition_for(world.stream);
     world.now_ms = db_now(fixture.conn);
     world.secret.fill(std::byte{0x5a});
 
-    Args partition_query;
-    partition_query.add_i32(static_cast<std::int32_t>(world.partition.value));
-    auto existing = run_params(
-        fixture.conn,
-        "SELECT owner_epoch, phase::text FROM oly_cell.partitions WHERE partition_id = $1",
-        partition_query);
-    if (PQntuples(existing) == 1) {
-        world.epoch = OwnerEpoch{i64_at(existing, 0, 0)};
-        REQUIRE(text_at(existing, 0, 1) == "active");
-    } else {
-        world.epoch = OwnerEpoch{1};
+    const auto insert_partition = [&] {
         Args partition_insert;
         partition_insert.add_i32(static_cast<std::int32_t>(world.partition.value));
         partition_insert.add_id(fixture.next_id<CellId>());
@@ -309,6 +296,44 @@ World seed_world(Fixture& fixture, std::optional<StreamKey> stream = std::nullop
                    "owner_epoch, phase) VALUES ($1, 1, 'fnv1a64-tenant-stream-v1', 65536, $2, $3, "
                    "'active')",
                    partition_insert);
+    };
+    if (stream) {
+        world.stream = *stream;
+        world.partition = partition_for(world.stream);
+        Args partition_query;
+        partition_query.add_i32(static_cast<std::int32_t>(world.partition.value));
+        auto existing = run_params(
+            fixture.conn,
+            "SELECT owner_epoch, phase::text FROM oly_cell.partitions WHERE partition_id = $1",
+            partition_query);
+        if (PQntuples(existing) == 1) {
+            world.epoch = OwnerEpoch{i64_at(existing, 0, 0)};
+            REQUIRE(text_at(existing, 0, 1) == "active");
+        } else {
+            world.epoch = OwnerEpoch{1};
+            insert_partition();
+        }
+    } else {
+        // Historical fixtures leave sealed/retired partitions in the shared test
+        // database. Allocate only a partition not owned by any earlier test.
+        bool allocated = false;
+        for (unsigned attempt = 0; attempt < 128 && !allocated; ++attempt) {
+            const StreamKey candidate{fixture.next_id<TenantId>(), fixture.next_id<StreamId>()};
+            const auto partition = partition_for(candidate);
+            Args partition_query;
+            partition_query.add_i32(static_cast<std::int32_t>(partition.value));
+            auto existing = run_params(
+                fixture.conn,
+                "SELECT 1 FROM oly_cell.partitions WHERE partition_id = $1", partition_query);
+            if (PQntuples(existing) == 0) {
+                world.stream = candidate;
+                world.partition = partition;
+                world.epoch = OwnerEpoch{1};
+                allocated = true;
+            }
+        }
+        REQUIRE(allocated);
+        insert_partition();
     }
 
     run_sql(fixture.conn, "BEGIN");

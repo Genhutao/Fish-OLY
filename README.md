@@ -80,7 +80,7 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 | `OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS` | 5000 | 1..600000 | 等待连接槽的独立预算（ms） |
 | `OLY_CELL_REQUIRE_ADMISSION_QUOTA` | 0 | 0 或 1 | 启用后要求迁移 0012，缺额度账户拒绝新受理 |
 
-迁移 0012 后，可用下方的 `oly-provision` 按 `(tenant_id, partition_id, principal_id)` 发放 `oly_cell.admission_accounts`。已有账户即按未完成命令数计量，`OLY_CELL_REQUIRE_ADMISSION_QUOTA` 只控制是否允许无账户受理。满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不追溯扣减，启用前须排空写入并检查既有积压。发放工具不提供调额或删除操作。
+迁移 0012 后，可用下方的 `oly-provision` 按 `(tenant_id, partition_id, principal_id)` 发放 `oly_cell.admission_accounts`。已有账户即按未完成命令数计量，`OLY_CELL_REQUIRE_ADMISSION_QUOTA` 只控制是否允许无账户受理。满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不追溯扣减，启用前须排空写入并检查既有积压。发放工具不提供删除操作；迁移 0015 后可通过 `schema: 2` 在线调额或将账户标记 `retired`（见下方“受控权威发放”）。
 
 迁移 0013 后重新打开连接池。同步建流在同一事务中直接写入终态回执和 inbox，数据库以受理时刻作为完成时刻。即使账户上限为零或已满，建流也不占用积压额度。普通 `admit` 即使使用同名操作仍受限。旧连接和旧版本适配器继续使用先受理再提交的路径。
 
@@ -165,6 +165,30 @@ oly-provision --config provision.json
 分区、签发者、两类账户与发放记录在同一事务内提交，任一冲突整笔回滚。数组重排不改变摘要。同一发放命令增删账户或改变上限会返回 `cell.identity_conflict`。新命令只能创建缺失账户或核对相同上限，重放只核对原请求中的账户。受理上限不符或重放时账户缺失返回 `cell.admission_quota_conflict`，不自动修复。两种路径都保留 `pending` 和费用账户的 `used/reserved`。旧 issuer 的 NULL fingerprint 仍按 `cell.issuer_unverified` 拒绝。
 
 退出码 0 表示已发放或重放，2 表示输入错误，3 表示未提交或打开失败，4 表示结果未知。遇到 `unknown` 须以同一 `command`、完整配置和相同密钥材料重试核对。仅 `provisioned` 和 `replayed` 输出请求项数 `quota_count` 与 `admission_account_count`，不披露密钥、路径、key reference 或摘要。
+
+迁移 0015 后可用同一工具接受 `schema: 2` 对既有受理账户在线调额或退役，不改变 `schema: 1` 的发放行为：
+
+```json
+{
+  "schema": 2,
+  "tenant": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "partition": 1,
+  "command": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+  "changes": [
+    {
+      "principal": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+      "max_pending": 12,
+      "max_pending_bytes": null,
+      "retired": false,
+      "expected_max_pending": 8,
+      "expected_max_pending_bytes": null,
+      "expected_retired": false
+    }
+  ]
+}
+```
+
+`changes` 为 1..64 项且主体唯一；每项必须显式给出新配置和 `expected_*` 当前值，`max_pending_bytes` 与 `expected_max_pending_bytes` 为整数或 `null`（无字节上限），布尔字段必须是 JSON 布尔值。新上限不得低于当前 `pending` 或 `pending_bytes`；期望值不匹配、账户缺失或越界分别返回 `cell.admission_quota_conflict`、`cell.admission_account_missing`、`cell.admission_limit_below_usage`，整笔事务回滚。`retired: true` 仍计量并允许在途命令结束归还额度，但拒绝新的受理；不会删除账户或重置计数。同一 `command` 同参数的精确重试返回 `replayed`，即使之后账户又被其他命令修改，仅返回原命令成功记录而不再次改写；同键改参数返回 `cell.identity_conflict`。UnknownCommit 仍按同一完整配置核对。仅 `reconfigured` 与 `replayed` 输出 `change_count`，不披露密钥、路径、reference 或摘要。
 
 ### 纯文本模型任务（组件已验收）
 

@@ -95,6 +95,41 @@ using AuthorityProvisionOutcome =
 // Pure canonical digest/validation helper. The store always recomputes this itself.
 Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest& request);
 
+// Controlled online admission-account reconfiguration (migration 0015). Existing
+// pending counts/bytes and metered receipts are never rewritten. Expected configuration
+// values give optimistic concurrency; one durable command claim makes exact retries
+// idempotent. active=false rejects all new metered admissions while allowing current
+// commands to drain and release quota normally.
+struct AuthorityAdmissionChange {
+    PrincipalId principal;
+    std::int64_t max_pending{};
+    std::optional<std::int64_t> max_pending_bytes{}; // nullopt = unlimited bytes
+    bool retired{};
+    std::int64_t expected_max_pending{};
+    std::optional<std::int64_t> expected_max_pending_bytes{};
+    bool expected_retired{};
+};
+struct AdmissionReconfigureRequest {
+    TenantId tenant;
+    PartitionId partition;
+    CommandId command;
+    std::vector<AuthorityAdmissionChange> changes; // 1..64 unique principals
+};
+struct AdmissionReconfigured {
+    RequestDigest digest;
+    bool replayed{};
+};
+struct AdmissionReconfigureUnknown {
+    TenantId tenant;
+    PartitionId partition;
+    CommandId command;
+    RequestDigest digest;
+    Error observation_error;
+};
+using AdmissionReconfigureOutcome =
+    std::variant<AdmissionReconfigured, NotCommitted, AdmissionReconfigureUnknown>;
+Result<RequestDigest> digest_admission_reconfigure(const AdmissionReconfigureRequest& request);
+
 struct PostgresStoreOptions {
     // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
     std::string connection_string;
@@ -256,6 +291,13 @@ public:
     // quota usage. Unknown COMMIT must be reconciled with this SAME complete request.
     // This seam assumes trusted control-plane composition; it does not isolate DB roles.
     AuthorityProvisionOutcome provision_authority(const AuthorityProvisionRequest& request);
+
+    // Reconfigures existing admission accounts atomically (migration 0015). New limits
+    // cannot fall below current pending counts/bytes; matching expected values are
+    // required. Retired accounts keep metering current commands but refuse new ones.
+    // Exact replay of a durable command returns replayed without rechecking changed state.
+    AdmissionReconfigureOutcome reconfigure_admission_accounts(
+        const AdmissionReconfigureRequest& request);
 
     // Genesis/create-stream. Exactly one of {new stream, idempotent replay} can succeed;
     // an existing stream under another identity/digest is not overwritten.

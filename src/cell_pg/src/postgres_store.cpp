@@ -2354,8 +2354,9 @@ Result<void> terminate_task_for_install(PgConn& conn, const StreamKey& stream, T
     }
     if (state == "terminal") {
         // A terminal task can only be acknowledged by a replay of the receipt that
-        // installed that exact result; a fresh result or a cancelled task must not
-        // attach a second outcome.
+        // installed a result; a user-cancelled task has terminal state without any
+        // installed result and must never be acknowledged. Do not compare caller
+        // reconstructed batch fields: the replay contract binds identity and digest.
         if (!allow_already_terminal) {
             return unexpected(err("cell.task_not_installable", "task is already terminal"));
         }
@@ -2363,18 +2364,16 @@ Result<void> terminate_task_for_install(PgConn& conn, const StreamKey& stream, T
         result_params.add_id(stream.tenant);
         result_params.add_id(task_id);
         auto stored = exec_params(conn,
-            "SELECT result FROM oly_cell.tasks WHERE tenant_id=$1 AND task_id=$2", result_params);
+            "SELECT result IS NOT NULL FROM oly_cell.tasks WHERE tenant_id=$1 AND task_id=$2",
+            result_params);
         if (!stored) return unexpected(stored.error());
         if (PQntuples(*stored) != 1) {
             return unexpected(err("cell.task_missing", task_id.str()));
         }
-        if (PQgetisnull(stored->get(), 0, 0)) {
-            return unexpected(err("cell.task_not_installable", "terminal task has no installed result"));
-        }
-        auto installed = bytea_at(stored->get(), 0, 0);
+        auto installed = bool_at(stored->get(), 0, 0);
         if (!installed) return unexpected(installed.error());
-        if (*installed != result_bytes) {
-            return unexpected(err("cell.result_conflict", "terminal task result differs"));
+        if (!*installed) {
+            return unexpected(err("cell.task_not_installable", "terminal task has no installed result"));
         }
         return {};
     }
@@ -3126,12 +3125,6 @@ WriteOutcome PostgresCellStore::commit_batch(
 
     // Replays return the original receipt/result regardless of later stream versions.
     if (is_terminal(row->receipt.state)) {
-        // Result installation can only be confirmed against a committed receipt; a
-        // cancelled/denied/failed terminal command never acknowledges a result batch.
-        if (termination && row->receipt.state != CommandState::committed) {
-            return reject(err("cell.task_not_installable",
-                              "terminal receipt is not committed"));
-        }
         if (successor && (!successor_state->proposal.installed || !successor_state->receipt)) {
             return reject(err("cell.successor_installation_unproven"));
         }
@@ -3426,14 +3419,12 @@ WriteOutcome PostgresCellStore::commit_batch(
 
 WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& request) {
     const auto& key = request.key;
-    constexpr std::int64_t max_cancel_retention_ms =
-        std::int64_t{366} * 24 * 60 * 60 * 1000;
     if (key.resource.tenant.is_nil() || key.resource.stream.is_nil() ||
         key.principal.is_nil() || key.command.is_nil() || !valid_action(key.action) ||
         request.actor.is_nil() || request.owner_epoch.value <= 0 ||
         request.required_permissions == 0 ||
         (request.required_permissions & permission_bit_63) != 0 ||
-        request.retention_ms <= 0 || request.retention_ms > max_cancel_retention_ms) {
+        request.retention_ms <= 0) {
         return NotCommitted{err("cell.invalid_cancel", "invalid command cancellation request")};
     }
 
@@ -3523,9 +3514,6 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
     if (*saved_partition != static_cast<std::int64_t>(partition.value)) {
         return reject(err("cell.storage_corrupt", "receipt partition does not match stream"));
     }
-    if (*accepted_at > std::numeric_limits<std::int64_t>::max() - request.retention_ms) {
-        return reject(err("cell.invalid_cancel", "receipt retention horizon overflow"));
-    }
     if (is_terminal(*parsed_state)) {
         if (*parsed_state != CommandState::cancelled) {
             return reject(err("cell.command_terminal", "command already reached another terminal state"));
@@ -3546,6 +3534,10 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
     }
     if (*reconciliation || *audit_hold || *recovery_hold) {
         return reject(err("cell.command_hold", "command has reconciliation or retention holds"));
+    }
+    // Retention is irrelevant to deterministic replay of an already-cancelled receipt.
+    if (*accepted_at > std::numeric_limits<std::int64_t>::max() - request.retention_ms) {
+        return reject(err("cell.invalid_cancel", "invalid receipt retention horizon"));
     }
 
     auto tasks = exec_params(conn,
@@ -3649,8 +3641,12 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
         "retain_until_ms=GREATEST(s.now_ms, r.accepted_at_ms) + $6 "
         "FROM stamp s WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 "
         "AND r.action=$4 AND r.command_id=$5 AND r.state IN ('accepted','running') "
+        "AND GREATEST(s.now_ms, r.accepted_at_ms) <= 9223372036854775807::bigint - $6 "
         "RETURNING terminal_at_ms, retain_until_ms", cancel_params);
     if (!cancelled) return reject(cancelled.error());
+    if (PQntuples(*cancelled) == 0) {
+        return reject(err("cell.invalid_cancel", "receipt retention horizon overflow"));
+    }
     if (PQntuples(*cancelled) != 1) {
         return reject(err("cell.storage_corrupt", "receipt cancellation transition failed"));
     }
@@ -6735,6 +6731,47 @@ Result<void> provision_admission_accounts(PgConn& conn, const AuthorityProvision
 
 } // namespace
 
+Result<RequestDigest> digest_admission_reconfigure(const AdmissionReconfigureRequest& request) {
+    if (request.tenant.is_nil() || request.command.is_nil() ||
+        request.partition.value >= virtual_partition_count ||
+        request.changes.empty() || request.changes.size() > 64) {
+        return unexpected(err("cell.invalid_admission_change", "invalid reconfiguration request"));
+    }
+    auto changes = request.changes;
+    std::ranges::sort(changes, {}, &AuthorityAdmissionChange::principal);
+    PrincipalId previous;
+    for (const auto& change : changes) {
+        if (change.principal.is_nil() || change.principal == previous ||
+            change.max_pending < 0 ||
+            (change.max_pending_bytes && *change.max_pending_bytes < 0) ||
+            change.expected_max_pending < 0 ||
+            (change.expected_max_pending_bytes && *change.expected_max_pending_bytes < 0)) {
+            return unexpected(err("cell.invalid_admission_change", "invalid or duplicate account change"));
+        }
+        previous = change.principal;
+    }
+    std::vector<std::byte> bytes;
+    provision_text(bytes, "oly.admission.reconfigure.v1");
+    provision_id(bytes, request.tenant);
+    provision_u64(bytes, request.partition.value);
+    provision_id(bytes, request.command);
+    provision_u64(bytes, changes.size());
+    for (const auto& change : changes) {
+        provision_id(bytes, change.principal);
+        provision_u64(bytes, static_cast<std::uint64_t>(change.max_pending));
+        provision_u64(bytes, change.max_pending_bytes.has_value() ? 1 : 0);
+        if (change.max_pending_bytes)
+            provision_u64(bytes, static_cast<std::uint64_t>(*change.max_pending_bytes));
+        provision_u64(bytes, change.retired ? 1 : 0);
+        provision_u64(bytes, static_cast<std::uint64_t>(change.expected_max_pending));
+        provision_u64(bytes, change.expected_max_pending_bytes.has_value() ? 1 : 0);
+        if (change.expected_max_pending_bytes)
+            provision_u64(bytes, static_cast<std::uint64_t>(*change.expected_max_pending_bytes));
+        provision_u64(bytes, change.expected_retired ? 1 : 0);
+    }
+    return RequestDigest{1, sha256(bytes)};
+}
+
 Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest& request) {
     const auto& key = request.signing_key;
     if (request.tenant.is_nil() || request.command.is_nil() || request.cell.is_nil() ||
@@ -6984,6 +7021,147 @@ AuthorityProvisionOutcome PostgresCellStore::provision_authority(
         return NotCommitted{std::move(committed.error)};
     }
     return AuthorityProvisioned{*digest, replayed};
+}
+
+AdmissionReconfigureOutcome PostgresCellStore::reconfigure_admission_accounts(
+    const AdmissionReconfigureRequest& request) {
+    auto digest = digest_admission_reconfigure(request);
+    if (!digest) return NotCommitted{digest.error()};
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    const auto fail = [&](Error error) -> AdmissionReconfigureOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) return fail(begin.error());
+    auto capability = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=15 "
+        "AND candidate='0015_admission_account_lifecycle') AND EXISTS ("
+        "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('oly_cell.admission_accounts') "
+        "AND attname='retired' AND atttypid='boolean'::regtype AND NOT attisdropped) AND "
+        "to_regclass('oly_cell.admission_account_commands') IS NOT NULL");
+    if (!capability) return fail(capability.error());
+    auto ready = bool_at(capability->get(), 0, 0);
+    if (!ready) return fail(ready.error());
+    if (!*ready) {
+        return fail(err("cell.schema_upgrade_required", "reconfiguration requires migration 0015"));
+    }
+
+    Params claim;
+    claim.add_id(request.tenant);
+    claim.add_i32(static_cast<std::int32_t>(request.partition.value));
+    claim.add_id(request.command);
+    claim.add_i32(static_cast<std::int32_t>(digest->version));
+    claim.add_content(digest->hash);
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.admission_account_commands "
+        "(tenant_id,partition_id,command_id,digest_version,request_digest) "
+        "VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id,partition_id,command_id) DO NOTHING "
+        "RETURNING request_digest", claim);
+    if (!inserted) return fail(inserted.error());
+    if (PQntuples(*inserted) == 0) {
+        Params scope;
+        scope.add_id(request.tenant);
+        scope.add_i32(static_cast<std::int32_t>(request.partition.value));
+        scope.add_id(request.command);
+        auto saved = exec_params(conn,
+            "SELECT digest_version, request_digest FROM oly_cell.admission_account_commands "
+            "WHERE tenant_id=$1 AND partition_id=$2 AND command_id=$3 FOR UPDATE", scope);
+        if (!saved) return fail(saved.error());
+        if (PQntuples(*saved) != 1) {
+            return fail(err("cell.storage_corrupt", "reconfiguration claim missing"));
+        }
+        auto version = i64_at(saved->get(), 0, 0);
+        auto saved_digest = content_at(saved->get(), 0, 1);
+        if (!version) return fail(version.error());
+        if (!saved_digest) return fail(saved_digest.error());
+        if (*version != digest->version || *saved_digest != digest->hash) {
+            return fail(err("cell.identity_conflict", "reconfiguration command has different parameters"));
+        }
+        const RequestDigest replay = *digest;
+        // Exact committed retry: no writes were made by this attempt.
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return AdmissionReconfigured{replay, true};
+    }
+
+    Params partition;
+    partition.add_i32(static_cast<std::int32_t>(request.partition.value));
+    auto owner = exec_params(conn,
+        "SELECT phase::text FROM oly_cell.partitions WHERE partition_id=$1 FOR UPDATE", partition);
+    if (!owner) return fail(owner.error());
+    if (PQntuples(*owner) != 1) return fail(err("cell.partition_missing"));
+    if (text_at(owner->get(), 0, 0) != "active") {
+        return fail(err("cell.stale_owner", "partition is not ACTIVE"));
+    }
+
+    auto changes = request.changes;
+    std::ranges::sort(changes, {}, &AuthorityAdmissionChange::principal);
+    for (const auto& change : changes) {
+        Params account;
+        account.add_id(request.tenant);
+        account.add_i32(static_cast<std::int32_t>(request.partition.value));
+        account.add_id(change.principal);
+        auto current = exec_params(conn,
+            "SELECT max_pending, max_pending_bytes, pending, pending_bytes, retired "
+            "FROM oly_cell.admission_accounts WHERE tenant_id=$1 AND partition_id=$2 "
+            "AND principal_id=$3 FOR UPDATE", account);
+        if (!current) return fail(current.error());
+        if (PQntuples(*current) != 1) return fail(err("cell.admission_account_missing"));
+        auto current_pending_limit = i64_at(current->get(), 0, 0);
+        auto current_byte_limit = optional_i64_at(current->get(), 0, 1);
+        auto pending = i64_at(current->get(), 0, 2);
+        auto pending_bytes = i64_at(current->get(), 0, 3);
+        auto retired = bool_at(current->get(), 0, 4);
+        if (!current_pending_limit) return fail(current_pending_limit.error());
+        if (!current_byte_limit) return fail(current_byte_limit.error());
+        if (!pending) return fail(pending.error());
+        if (!pending_bytes) return fail(pending_bytes.error());
+        if (!retired) return fail(retired.error());
+        if (*current_pending_limit != change.expected_max_pending ||
+            *current_byte_limit != change.expected_max_pending_bytes ||
+            *retired != change.expected_retired) {
+            return fail(err("cell.admission_quota_conflict", "account configuration changed"));
+        }
+        if (*pending < 0 || *pending_bytes < 0 ||
+            change.max_pending < *pending ||
+            (change.max_pending_bytes && *change.max_pending_bytes < *pending_bytes)) {
+            return fail(err("cell.admission_limit_below_usage", "new limit is below current usage"));
+        }
+        Params update;
+        update.add_id(request.tenant);
+        update.add_i32(static_cast<std::int32_t>(request.partition.value));
+        update.add_id(change.principal);
+        update.add_i64(change.max_pending);
+        update.add_optional_i64(change.max_pending_bytes);
+        update.add_bool(change.retired);
+        update.add_i64(change.expected_max_pending);
+        update.add_optional_i64(change.expected_max_pending_bytes);
+        update.add_bool(change.expected_retired);
+        auto updated = exec_params(conn,
+            "UPDATE oly_cell.admission_accounts SET max_pending=$4, max_pending_bytes=$5, retired=$6 "
+            "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 AND max_pending=$7 "
+            "AND max_pending_bytes IS NOT DISTINCT FROM $8 AND retired=$9 RETURNING 1", update);
+        if (!updated) return fail(updated.error());
+        if (PQntuples(*updated) != 1) {
+            return fail(err("cell.admission_quota_conflict", "account configuration changed"));
+        }
+    }
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation == PgCommitObservation::unknown) {
+        return AdmissionReconfigureUnknown{request.tenant, request.partition, request.command,
+                                            *digest, std::move(committed.error)};
+    }
+    if (committed.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(committed.error)};
+    }
+    return AdmissionReconfigured{*digest, false};
 }
 
 Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId cell,

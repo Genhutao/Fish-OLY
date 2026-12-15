@@ -80,7 +80,23 @@ void require_rejected(const AuthorityProvisionOutcome& outcome, const std::strin
     REQUIRE(std::holds_alternative<NotCommitted>(outcome));
     REQUIRE(std::get<NotCommitted>(outcome).reason.code == code);
 }
-enum class AdmissionSchema { none, quota, bytes };
+void require_reconfigured(const AdmissionReconfigureOutcome& outcome,
+                          const AdmissionReconfigureRequest& request, bool replayed) {
+    if (const auto* failure = std::get_if<NotCommitted>(&outcome))
+        FAIL(failure->reason.code + ": " + failure->reason.message);
+    REQUIRE(std::holds_alternative<AdmissionReconfigured>(outcome));
+    const auto& ok = std::get<AdmissionReconfigured>(outcome);
+    REQUIRE(ok.replayed == replayed);
+    auto digest = digest_admission_reconfigure(request);
+    REQUIRE(digest);
+    REQUIRE(ok.digest == *digest);
+}
+void require_reconfigure_rejected(const AdmissionReconfigureOutcome& outcome,
+                                  const std::string& code) {
+    REQUIRE(std::holds_alternative<NotCommitted>(outcome));
+    REQUIRE(std::get<NotCommitted>(outcome).reason.code == code);
+}
+enum class AdmissionSchema { none, quota, bytes, lifecycle };
 void ensure_admission_schema(PGconn* conn, AdmissionSchema schema) {
     REQUIRE(scalar(conn, "SELECT count(*) FROM oly_cell.schema_migrations WHERE version=1 "
                          "AND candidate='0001_cell_kernel_v1'") == 1);
@@ -100,9 +116,12 @@ void ensure_admission_schema(PGconn* conn, AdmissionSchema schema) {
                              "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
                              "0010_task_candidate_successor_installation",
                              "0011_task_successor_recovery_index", "0012_admission_quota"}) load(name);
-    if (schema == AdmissionSchema::bytes) {
+    if (schema == AdmissionSchema::bytes || schema == AdmissionSchema::lifecycle) {
         load("0013_synchronous_genesis");
         load("0014_admission_bytes");
+    }
+    if (schema == AdmissionSchema::lifecycle) {
+        load("0015_admission_account_lifecycle");
     }
 }
 
@@ -164,7 +183,8 @@ struct Fixture {
             SqlResult removed(PQexec(connection.get(), ("DELETE FROM oly_cell.admission_accounts WHERE " +
                 tenant_scope() + " AND pending=0").c_str()));
         }
-        for (const char* table : {"authority_provisions", "quota_accounts", "identity_issuers"}) {
+        for (const char* table : {"authority_provisions", "admission_account_commands",
+                                  "quota_accounts", "identity_issuers"}) {
             SqlResult ignored(PQexec(connection.get(), ("DELETE FROM oly_cell." + std::string(table) +
                 " WHERE " + tenant_scope()).c_str()));
         }
@@ -879,4 +899,264 @@ TEST_CASE("authority provision same command concurrency serializes identical and
     REQUIRE(fixture->count("authority_provisions") == 1);
     REQUIRE(fixture->count("identity_issuers") == 1);
     REQUIRE(fixture->count("quota_accounts") == 2);
+}
+
+TEST_CASE("admission reconfiguration digest binds limits retirement and expected configuration",
+          "[cell_pg][unit][admission_reconfigure]") {
+    UlidFactory ids;
+    AdmissionReconfigureRequest request;
+    request.tenant = TenantId::from_bytes(ids.next().bytes());
+    request.command = CommandId::from_bytes(ids.next().bytes());
+    request.partition = PartitionId{17};
+    const auto p1 = PrincipalId::from_bytes(ids.next().bytes());
+    const auto p2 = PrincipalId::from_bytes(ids.next().bytes());
+    request.changes = {
+        {p2, 4, std::nullopt, false, 3, std::nullopt, false},
+        {p1, 5, (std::int64_t{1} << 40), true, 2, std::int64_t{10}, false}};
+    const auto digest = [](const AdmissionReconfigureRequest& r) {
+        auto d = digest_admission_reconfigure(r);
+        REQUIRE(d);
+        return *d;
+    };
+    const auto base = digest(request);
+    REQUIRE(base.version == 1);
+    auto reordered = request;
+    std::reverse(reordered.changes.begin(), reordered.changes.end());
+    REQUIRE(digest(reordered) == base);
+    {
+        auto changed = request;
+        changed.changes[0].max_pending++;
+        REQUIRE(digest(changed) != base);
+    }
+    {
+        auto changed = request;
+        changed.changes[0].max_pending_bytes = 0;
+        REQUIRE(digest(changed) != base);
+    }
+    {
+        auto changed = request;
+        changed.changes[1].max_pending_bytes.reset();
+        REQUIRE(digest(changed) != base);
+    }
+    {
+        auto changed = request;
+        changed.changes[1].retired = false;
+        REQUIRE(digest(changed) != base);
+    }
+    {
+        auto changed = request;
+        changed.changes[0].expected_max_pending++;
+        REQUIRE(digest(changed) != base);
+    }
+    {
+        auto changed = request;
+        changed.changes[0].expected_max_pending_bytes = 0;
+        REQUIRE(digest(changed) != base);
+    }
+    {
+        auto changed = request;
+        changed.changes[1].expected_retired = true;
+        REQUIRE(digest(changed) != base);
+    }
+    const auto invalid = [](const AdmissionReconfigureRequest& r) {
+        auto d = digest_admission_reconfigure(r);
+        REQUIRE_FALSE(d);
+        REQUIRE(d.error().code == "cell.invalid_admission_change");
+    };
+    invalid([&] {
+        auto changed = request;
+        changed.changes.clear();
+        return changed;
+    }());
+    invalid([&] {
+        auto changed = request;
+        changed.changes[0].principal = changed.changes[1].principal;
+        return changed;
+    }());
+    invalid([&] {
+        auto changed = request;
+        changed.changes[0].max_pending = -1;
+        return changed;
+    }());
+    invalid([&] {
+        auto changed = request;
+        changed.changes[0].expected_max_pending_bytes = -1;
+        return changed;
+    }());
+    invalid([&] {
+        auto changed = request;
+        changed.changes[0].principal = PrincipalId{};
+        return changed;
+    }());
+    invalid([&] {
+        auto changed = request;
+        changed.command = CommandId{};
+        return changed;
+    }());
+    invalid([&] {
+        auto changed = request;
+        changed.changes.assign(65, request.changes[1]);
+        for (unsigned i = 0; i < 65; ++i)
+            changed.changes[i].principal = PrincipalId::from_bytes(ids.next().bytes());
+        return changed;
+    }());
+}
+
+TEST_CASE("schema 15 reconfigures and retires admission accounts idempotently without resetting usage",
+          "[integration][cell_pg][admission_reconfigure]") {
+    auto f = Fixture::open(AdmissionSchema::lifecycle);
+    if (!f) SKIP("OLY_PG_DSN not configured");
+    auto& request = f->request;
+    UlidFactory ids;
+    StreamKey stream{request.tenant, StreamId{}};
+    for (unsigned attempt = 0; attempt < 1000; ++attempt) {
+        stream.stream = StreamId::from_bytes(ids.next().bytes());
+        request.partition = partition_for(stream);
+        if (f->count("partitions") == 0) break;
+    }
+    REQUIRE(f->count("partitions") == 0);
+    const auto now = scalar(f->connection.get(), "SELECT oly_cell.wall_ms()");
+    request.signing_key.issue_from = UnixMillis{now - 1000};
+    request.signing_key.issue_until = UnixMillis{now + 120000};
+    request.signing_key.max_window_ms = 120000;
+    const auto a = principal_for(1);
+    const auto b = principal_for(2);
+    request.admission_accounts = {{a, 2, 10}, {b, 3, std::nullopt}};
+    require_provisioned(f->store->provision_authority(request), request, false);
+    REQUIRE(f->count("admission_account_commands") == 0);
+
+    const auto change = [](PrincipalId p, std::int64_t max_pending,
+                           std::optional<std::int64_t> max_bytes, bool retired,
+                           std::int64_t expected_pending,
+                           std::optional<std::int64_t> expected_bytes, bool expected_retired) {
+        return AuthorityAdmissionChange{p, max_pending, max_bytes, retired,
+                                        expected_pending, expected_bytes, expected_retired};
+    };
+    const auto make = [&](CommandId command, std::vector<AuthorityAdmissionChange> changes) {
+        AdmissionReconfigureRequest out;
+        out.tenant = request.tenant;
+        out.partition = request.partition;
+        out.command = command;
+        out.changes = std::move(changes);
+        return out;
+    };
+    const auto require_state = [&](PrincipalId p, std::int64_t max_pending,
+                                   std::optional<std::int64_t> max_bytes, bool retired,
+                                   std::int64_t pending, std::int64_t pending_bytes) {
+        auto row = sql(f->connection.get(),
+            "SELECT max_pending, COALESCE(max_pending_bytes::text, 'null'), pending, pending_bytes, "
+            "retired::text FROM oly_cell.admission_accounts WHERE " + f->admission_scope(p));
+        REQUIRE(PQntuples(row.get()) == 1);
+        REQUIRE(std::string(PQgetvalue(row.get(), 0, 0)) == std::to_string(max_pending));
+        REQUIRE(std::string(PQgetvalue(row.get(), 0, 1)) ==
+                (max_bytes ? std::to_string(*max_bytes) : "null"));
+        REQUIRE(std::stoll(PQgetvalue(row.get(), 0, 2)) == pending);
+        REQUIRE(std::stoll(PQgetvalue(row.get(), 0, 3)) == pending_bytes);
+        REQUIRE((std::string(PQgetvalue(row.get(), 0, 4)) == "true") == retired);
+    };
+
+    const auto cmd1 = make(CommandId::from_bytes(ids.next().bytes()),
+        {change(a, 5, 20, true, 2, 10, false), change(b, 4, 8, false, 3, std::nullopt, false)});
+    require_reconfigured(f->store->reconfigure_admission_accounts(cmd1), cmd1, false);
+    require_state(a, 5, 20, true, 0, 0);
+    require_state(b, 4, 8, false, 0, 0);
+    REQUIRE(f->count("admission_account_commands") == 1);
+
+    auto reversed = cmd1;
+    std::reverse(reversed.changes.begin(), reversed.changes.end());
+    require_reconfigured(f->store->reconfigure_admission_accounts(reversed), reversed, true);
+    require_state(a, 5, 20, true, 0, 0);
+    require_state(b, 4, 8, false, 0, 0);
+    auto changed = cmd1;
+    changed.changes[0].max_pending = 6;
+    require_reconfigure_rejected(f->store->reconfigure_admission_accounts(changed),
+                                 "cell.identity_conflict");
+    auto stale = make(CommandId::from_bytes(ids.next().bytes()), {change(a, 6, 20, true, 2, 10, false)});
+    require_reconfigure_rejected(f->store->reconfigure_admission_accounts(stale),
+                                 "cell.admission_quota_conflict");
+    auto missing = make(CommandId::from_bytes(ids.next().bytes()),
+                        {change(principal_for(3), 1, 1, false, 1, 1, false)});
+    require_reconfigure_rejected(f->store->reconfigure_admission_accounts(missing),
+                                 "cell.admission_account_missing");
+    require_state(a, 5, 20, true, 0, 0);
+    REQUIRE(f->count("admission_account_commands") == 1);
+
+    auto enabled = make(CommandId::from_bytes(ids.next().bytes()),
+                        {change(a, 5, 20, false, 5, 20, true)});
+    require_reconfigured(f->store->reconfigure_admission_accounts(enabled), enabled, false);
+    require_state(a, 5, 20, false, 0, 0);
+
+    sql(f->connection.get(), "INSERT INTO oly_cell.stream_heads "
+        "(tenant_id,stream_id,partition_id,acl_revision,lifecycle) VALUES (" +
+        sql_id(stream.tenant) + "," + sql_id(stream.stream) + "," +
+        std::to_string(request.partition.value) + ",1,'active')");
+    f->retain_stream = true;
+    const auto pending_command = CommandId::from_bytes(ids.next().bytes());
+    const auto pending_sql = [&](CommandId command) {
+        return std::string{"WITH receipt AS (INSERT INTO oly_cell.receipts "
+            "(tenant_id,principal_id,stream_id,action,command_id,partition_id,identity_version,"
+            "issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,digest_version,"
+            "request_digest,state,required_permissions) VALUES (" +
+            sql_id(request.tenant) + "," + sql_id(a) + "," + sql_id(stream.stream) +
+            ",'provision.pending'," + sql_id(command) + "," +
+            std::to_string(request.partition.value) + ",1,1," + std::to_string(now - 500) + "," +
+            std::to_string(now + 60000) +
+            ",decode(repeat('01',32),'hex'),1,decode(repeat('02',32),'hex'),'accepted',7) RETURNING *) "
+            "INSERT INTO oly_cell.inbox(tenant_id,principal_id,stream_id,action,command_id,"
+            "ready_at_ms,input_schema,canonical_input) SELECT tenant_id,principal_id,stream_id,action,"
+            "command_id,accepted_at_ms,1,'x'::bytea FROM receipt"};
+    };
+    sql(f->connection.get(), pending_sql(pending_command));
+    require_state(a, 5, 20, false, 1, 1);
+
+    auto below_count = make(CommandId::from_bytes(ids.next().bytes()),
+                            {change(a, 0, 20, false, 5, 20, false)});
+    require_reconfigure_rejected(f->store->reconfigure_admission_accounts(below_count),
+                                 "cell.admission_limit_below_usage");
+    auto below_bytes = make(CommandId::from_bytes(ids.next().bytes()),
+                            {change(a, 5, 0, false, 5, 20, false)});
+    require_reconfigure_rejected(f->store->reconfigure_admission_accounts(below_bytes),
+                                 "cell.admission_limit_below_usage");
+    require_state(a, 5, 20, false, 1, 1);
+
+    auto tightened = make(CommandId::from_bytes(ids.next().bytes()),
+                          {change(a, 1, 1, false, 5, 20, false)});
+    require_reconfigured(f->store->reconfigure_admission_accounts(tightened), tightened, false);
+    require_state(a, 1, 1, false, 1, 1);
+    auto retired = make(CommandId::from_bytes(ids.next().bytes()),
+                        {change(a, 1, 1, true, 1, 1, false)});
+    require_reconfigured(f->store->reconfigure_admission_accounts(retired), retired, false);
+    require_state(a, 1, 1, true, 1, 1);
+
+    const auto blocked_sql = pending_sql(CommandId::from_bytes(ids.next().bytes()));
+    SqlResult blocked(PQexec(f->connection.get(), blocked_sql.c_str()));
+    REQUIRE(blocked);
+    REQUIRE(PQresultStatus(blocked.get()) == PGRES_FATAL_ERROR);
+    const std::string blocked_error = PQresultErrorMessage(blocked.get());
+    REQUIRE(blocked_error.find("cell.admission_quota_exhausted") != std::string::npos);
+    require_state(a, 1, 1, true, 1, 1);
+
+    sql(f->connection.get(),
+        "WITH receipt AS (UPDATE oly_cell.receipts SET state='cancelled', "
+        "terminal_at_ms=oly_cell.wall_ms(), retain_until_ms=oly_cell.wall_ms()+86400000 "
+        "WHERE tenant_id=" + sql_id(request.tenant) + " AND principal_id=" + sql_id(a) +
+        " AND stream_id=" + sql_id(stream.stream) + " AND action='provision.pending' AND command_id=" +
+        sql_id(pending_command) + " AND state='accepted' RETURNING tenant_id,principal_id,stream_id,"
+        "action,command_id) UPDATE oly_cell.inbox SET state='cancelled', claim_until_ms=NULL "
+        "FROM receipt WHERE oly_cell.inbox.tenant_id=receipt.tenant_id AND oly_cell.inbox.principal_id="
+        "receipt.principal_id AND oly_cell.inbox.stream_id=receipt.stream_id AND oly_cell.inbox.action="
+        "receipt.action AND oly_cell.inbox.command_id=receipt.command_id");
+    require_state(a, 1, 1, true, 0, 0);
+
+    // Exact replay of the earlier command is claim-only and never rewrites newer state.
+    require_reconfigured(f->store->reconfigure_admission_accounts(cmd1), cmd1, true);
+    require_state(a, 1, 1, true, 0, 0);
+    require_state(b, 4, 8, false, 0, 0);
+    REQUIRE(f->count("admission_account_commands") == 4);
+
+    auto reprovision = request;
+    reprovision.command = CommandId::from_bytes(ids.next().bytes());
+    reprovision.admission_accounts = {{a, 1, 1}};
+    require_provisioned(f->store->provision_authority(reprovision), reprovision, false);
+    require_state(a, 1, 1, true, 0, 0);
 }

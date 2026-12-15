@@ -33,6 +33,7 @@ EXPECTED_MIGRATIONS = [
     [12, '0012_admission_quota'],
     [13, '0013_synchronous_genesis'],
     [14, '0014_admission_bytes'],
+    [15, '0015_admission_account_lifecycle'],
 ]
 
 
@@ -116,7 +117,7 @@ class SafetyTests(unittest.TestCase):
             reader.query.side_effect = [tables, [json.dumps(row) for row in migrations if row != missing]]
             with self.subTest(missing=missing), self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(reader, migrations)
-        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[14, 'tampered']]))]
+        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[15, 'tampered']]))]
         with self.assertRaisesRegex(b.DrillError, 'migration'):
             b.manifest(reader, migrations)
 
@@ -405,6 +406,13 @@ class RealDrillTests(unittest.TestCase):
                       AND admission_metered AND admission_bytes=3);"""
             self.assertEqual(constraint_probe(tools, env, fill.format(count=9) + running + transition + check),
                              ['no_error', 1], state)
+        retired = f'UPDATE oly_cell.admission_accounts SET retired=true WHERE {account};'
+        retired_check = (f"SELECT 1 FROM oly_cell.admission_accounts WHERE {account} "
+                         "AND retired AND pending=9 AND pending_bytes=27;")
+        self.assertEqual(constraint_probe(tools, env, fill.format(count=9) + running + terminal +
+                                          retired + retired_check), ['no_error', 1])
+        self.assertEqual(constraint_probe(tools, env, retired + fill.format(count=1)),
+                         ['P0001', 'cell.admission_quota_exhausted'])
         # Two task inputs add 2+2 bytes to a running command's 3-byte inbox.
         # After release, a new task must leave both the counter and marker alone.
         limit = f'UPDATE oly_cell.admission_accounts SET max_pending_bytes=7 WHERE {account};'
@@ -663,8 +671,9 @@ class RealDrillTests(unittest.TestCase):
             print(json.dumps(report, sort_keys=True), flush=True)
         self.assertEqual(report['status'], 'passed')
         for name in b.REQUIRED - {'schema_migrations', 'partitions'}:
-            self.assertEqual(report['verified']['tables']['oly_cell.' + name]['rows'],
-                             12 if name == 'receipts' else 6)
+            expected_rows = 12 if name == 'receipts' else (
+                0 if name == 'admission_account_commands' else 6)
+            self.assertEqual(report['verified']['tables']['oly_cell.' + name]['rows'], expected_rows)
         self.assertEqual(report['verified']['sequences']['public.n4_sequence'], [104, True])
         target_env = b.environment(conn, report['restore_database'])
         self.assertEqual(report['verified']['tables']['oly_cell.task_result_journal']['rows'], 6)
@@ -834,7 +843,7 @@ class RealDrillTests(unittest.TestCase):
                 tenant_id=tenant, partition_id=head['partition_id'], principal_id=principal,
                 max_pending=10, pending=1 if i<=4 else 0,
                 max_pending_bytes=5 if i in (4, 6) else None,
-                pending_bytes=[3, 0, 5, 5, 0, 0][i-1])])
+                pending_bytes=[3, 0, 5, 5, 0, 0][i-1], retired=False)])
             # Tenant 2 predates byte metering. For tenants 3..6 the two task
             # bytes belong to the accepted origin, including after its release.
             self.assertEqual(rows['inbox'][0]['canonical_input'], hx('000aff'))
@@ -948,7 +957,7 @@ class RealDrillTests(unittest.TestCase):
               AND (table_name,column_name) IN (('admission_accounts','max_pending'),
                   ('admission_accounts','pending'),('receipts','admission_metered'),
                   ('admission_accounts','max_pending_bytes'),('admission_accounts','pending_bytes'),
-                  ('receipts','admission_bytes'));"""
+                  ('admission_accounts','retired'),('receipts','admission_bytes'));"""
 
         def assert_restored_fixture(env):
             self.assertEqual(json.loads(tools.sql(env, admission_schema)), [
@@ -956,6 +965,7 @@ class RealDrillTests(unittest.TestCase):
                 ['admission_accounts', 'max_pending_bytes', 'bigint', 'YES', None],
                 ['admission_accounts', 'pending', 'bigint', 'NO', '0'],
                 ['admission_accounts', 'pending_bytes', 'bigint', 'NO', '0'],
+                ['admission_accounts', 'retired', 'boolean', 'NO', 'false'],
                 ['receipts', 'admission_bytes', 'bigint', 'YES', None],
                 ['receipts', 'admission_metered', 'boolean', 'NO', 'false']], env['PGDATABASE'])
             self.assertEqual(json.loads(tools.sql(env, recovery_schema)),

@@ -30,8 +30,9 @@ import uuid
 from urllib.parse import unquote, urlsplit
 
 REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads',
-            'facts', 'acl', 'receipts', 'inbox', 'admission_accounts', 'quota_accounts',
-            'charge_reservations', 'tasks', 'task_attempts', 'outbox'}
+            'facts', 'acl', 'receipts', 'inbox', 'admission_accounts',
+            'admission_account_commands', 'quota_accounts', 'charge_reservations',
+            'tasks', 'task_attempts', 'outbox'}
 BOUNDARY = 'logical_backup_restore_only; no HA/PITR/external keyring/role grants'
 
 
@@ -289,7 +290,9 @@ def create_database(tools, conn, prefix):
 def verify(conn, tools, report):
     expected = [[int(p.name[:4]), p.stem] for p in
                 sorted((Path(__file__).resolve().parent.parent / 'schema').glob('[0-9][0-9][0-9][0-9]_*.sql'))]
-    if ([12, '0012_admission_quota'] not in expected or [14, '0014_admission_bytes'] not in expected or
+    if ([12, '0012_admission_quota'] not in expected or
+            [14, '0014_admission_bytes'] not in expected or
+            [15, '0015_admission_account_lifecycle'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

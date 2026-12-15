@@ -412,3 +412,117 @@ TEST_CASE("provision CLI is explicit and unknown output contains only safe scope
     const provision::ConfigError error("provision.invalid_config");
     REQUIRE(std::string(error.what()).find("secret") == std::string::npos);
 }
+
+TEST_CASE("schema 2 reconfiguration config strictly parses nullable limits and expected values",
+          "[provision]") {
+    json::object change{{"principal", "00000000000000000000000002"},
+                        {"max_pending", 5},
+                        {"max_pending_bytes", nullptr},
+                        {"retired", true},
+                        {"expected_max_pending", 2},
+                        {"expected_max_pending_bytes", 10},
+                        {"expected_retired", false}};
+    json::object root{{"schema", 2},
+                      {"tenant", "00000000000000000000000001"},
+                      {"partition", 17},
+                      {"command", "00000000000000000000000003"},
+                      {"changes", json::array{change}}};
+    const auto request = provision::parse_reconfigure_config(json::serialize(root));
+    REQUIRE(request.tenant.str() == "00000000000000000000000001");
+    REQUIRE(request.partition.value == 17);
+    REQUIRE(request.command.str() == "00000000000000000000000003");
+    REQUIRE(request.changes.size() == 1);
+    REQUIRE(request.changes[0].principal.str() == "00000000000000000000000002");
+    REQUIRE(request.changes[0].max_pending == 5);
+    REQUIRE_FALSE(request.changes[0].max_pending_bytes);
+    REQUIRE(request.changes[0].retired);
+    REQUIRE(request.changes[0].expected_max_pending == 2);
+    REQUIRE(request.changes[0].expected_max_pending_bytes == 10);
+    REQUIRE_FALSE(request.changes[0].expected_retired);
+
+    auto invalid = [](json::object obj) {
+        REQUIRE_THROWS_AS(provision::parse_reconfigure_config(json::serialize(obj)),
+                          provision::ConfigError);
+    };
+    {
+        auto obj = root;
+        obj["schema"] = 1;
+        invalid(obj);
+    }
+    {
+        auto obj = root;
+        obj["extra"] = true;
+        invalid(obj);
+    }
+    {
+        auto obj = root;
+        obj["changes"] = json::array{};
+        invalid(obj);
+    }
+    {
+        auto obj = change;
+        obj["max_pending"] = -1;
+        invalid(json::object{{"schema", 2}, {"tenant", "00000000000000000000000001"},
+                             {"partition", 17}, {"command", "00000000000000000000000003"},
+                             {"changes", json::array{obj}}});
+    }
+    {
+        auto obj = change;
+        obj["max_pending_bytes"] = "7";
+        invalid(json::object{{"schema", 2}, {"tenant", "00000000000000000000000001"},
+                             {"partition", 17}, {"command", "00000000000000000000000003"},
+                             {"changes", json::array{obj}}});
+    }
+    {
+        auto obj = change;
+        obj["retired"] = 1;
+        invalid(json::object{{"schema", 2}, {"tenant", "00000000000000000000000001"},
+                             {"partition", 17}, {"command", "00000000000000000000000003"},
+                             {"changes", json::array{obj}}});
+    }
+    {
+        auto obj = change;
+        obj["expected_max_pending_bytes"] = -1;
+        invalid(json::object{{"schema", 2}, {"tenant", "00000000000000000000000001"},
+                             {"partition", 17}, {"command", "00000000000000000000000003"},
+                             {"changes", json::array{obj}}});
+    }
+    {
+        auto obj = change;
+        obj.erase("expected_retired");
+        invalid(json::object{{"schema", 2}, {"tenant", "00000000000000000000000001"},
+                             {"partition", 17}, {"command", "00000000000000000000000003"},
+                             {"changes", json::array{obj}}});
+    }
+    {
+        auto duplicate = change;
+        duplicate["max_pending_bytes"] = 1;
+        auto array = json::array{change, duplicate};
+        invalid(json::object{{"schema", 2}, {"tenant", "00000000000000000000000001"},
+                             {"partition", 17}, {"command", "00000000000000000000000003"},
+                             {"changes", array}});
+    }
+    {
+        auto obj = root;
+        const auto duplicate_json = json::serialize(obj);
+        // Duplicate top-level keys are rejected before DOM collapsing.
+        const std::string raw = duplicate_json.substr(0, duplicate_json.size() - 1) +
+                                ",\"schema\":2}";
+        REQUIRE_THROWS_AS(provision::parse_reconfigure_config(raw), provision::ConfigError);
+    }
+    REQUIRE(provision::safe_rejection_code("cell.admission_account_missing") ==
+            "cell.admission_account_missing");
+    REQUIRE(provision::safe_rejection_code("cell.admission_limit_below_usage") ==
+            "cell.admission_limit_below_usage");
+    REQUIRE(provision::safe_rejection_code("cell.invalid_admission_change") ==
+            "cell.invalid_admission_change");
+    const auto report = provision::reconfigure_report("reconfigured", "provision.ok",
+                                                      "Admission account reconfiguration confirmed.",
+                                                      &request);
+    const auto parsed = json::parse(report).as_object();
+    REQUIRE(parsed.at("status") == "reconfigured");
+    REQUIRE(parsed.at("change_count") == 1);
+    REQUIRE(parsed.at("scope").as_object().size() == 3);
+    REQUIRE(report.find("secret") == std::string::npos);
+    REQUIRE(report.find("postgresql://") == std::string::npos);
+}

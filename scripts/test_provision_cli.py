@@ -41,6 +41,31 @@ class ProvisionCli(unittest.TestCase):
             observed = next((item for item in known if item.encode() in output), 'unrecognized')
             self.fail(f'unexpected CLI report or output channel for {code} (observed {observed})')
 
+    def invoke_reconfigure(self, config, status, code='provision.ok'):
+        self.config.write_text(json.dumps(config), encoding='utf-8')
+        result = subprocess.run([self.exe, '--config', str(self.config)], env=self.env,
+                                capture_output=True, timeout=30)
+        expected_exit, message = {
+            'reconfigured': (0, 'Admission account reconfiguration confirmed.'),
+            'replayed': (0, 'Admission account reconfiguration confirmed.'),
+            'not_committed': (3, 'Admission account reconfiguration was not committed.'),
+            'error': (2, 'Invalid provisioning input or unreadable input file.'),
+        }[status]
+        expected = dict(status=status, code=code, message=message)
+        if status != 'error':
+            expected['scope'] = {k: config[k] for k in ('tenant', 'partition', 'command')}
+        if expected_exit == 0:
+            expected['change_count'] = len(config['changes'])
+        self.assertEqual(result.returncode, expected_exit, code)
+        output, other = (result.stderr, result.stdout) if expected_exit else (result.stdout, result.stderr)
+        if other or output.splitlines() != [json.dumps(expected, separators=(',', ':')).encode()]:
+            known = ('cell.identity_conflict', 'cell.admission_quota_conflict',
+                     'cell.admission_account_missing', 'cell.admission_limit_below_usage',
+                     'cell.schema_upgrade_required', 'provision.not_committed',
+                     'provision.open_failed', 'provision.invalid_config')
+            observed = next((item for item in known if item.encode() in output), 'unrecognized')
+            self.fail(f'unexpected CLI reconfiguration report or output channel for {code} (observed {observed})')
+
     def test_upgrade_and_replay(self):
         self.exe = str(Path(os.environ['OLY_PROVISION_TEST_EXE']).resolve(strict=True))
         tools = pg.Tools(os.environ['OLY_N4_PG_BIN'])
@@ -186,3 +211,54 @@ class ProvisionCli(unittest.TestCase):
             self.invoke(dict(base, command=command.zfill(26), admission_accounts=omitted), 'provisioned')
             self.assertEqual(sql(byte_snapshot), metered)
         self.assertEqual(sql('SELECT count(*) FROM oly_cell.authority_provisions;'), '5')
+
+        # Schema 15 online reconfiguration and retirement through the real CLI process.
+        p100 = str(100).zfill(26)
+        p101 = str(101).zfill(26)
+        reconfig = dict(schema=2, tenant=base['tenant'], partition=partition,
+                        command='20'.zfill(26), changes=[
+            dict(principal=p101, max_pending=105, max_pending_bytes=1000, retired=False,
+                 expected_max_pending=101, expected_max_pending_bytes=2**63 - 1,
+                 expected_retired=False),
+            dict(principal=p100, max_pending=101, max_pending_bytes=None, retired=True,
+                 expected_max_pending=100, expected_max_pending_bytes=0,
+                 expected_retired=False)])
+        self.invoke_reconfigure(reconfig, 'not_committed', 'cell.schema_upgrade_required')
+        self.assertEqual(sql(f'SELECT count(*) FROM oly_cell.admission_accounts WHERE principal_id={zero} '
+                             f'AND max_pending=100 AND max_pending_bytes=0;'), '1')
+        migrate(15, 15)
+        self.invoke_reconfigure(reconfig, 'reconfigured')
+        self.assertEqual(sql(f'SELECT max_pending,COALESCE(max_pending_bytes::text,\'null\'),retired::text,'
+                             f'pending,pending_bytes FROM oly_cell.admission_accounts WHERE principal_id={zero};'),
+                         '101|null|true|0|0')
+        self.assertEqual(sql(f'SELECT max_pending,max_pending_bytes,retired::text,pending,pending_bytes '
+                             f'FROM oly_cell.admission_accounts WHERE principal_id={max_bytes_principal};'),
+                         '105|1000|false|1|5')
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.admission_account_commands;'), '1')
+        replay = dict(reconfig, changes=reconfig['changes'][::-1])
+        self.invoke_reconfigure(replay, 'replayed')
+        changed_reconfig = dict(reconfig, changes=[dict(reconfig['changes'][0], max_pending=106),
+                                                   reconfig['changes'][1]])
+        self.invoke_reconfigure(changed_reconfig, 'not_committed', 'cell.identity_conflict')
+        stale_reconfig = dict(reconfig, command='21'.zfill(26), changes=[
+            dict(reconfig['changes'][1], expected_max_pending=100, expected_max_pending_bytes=0)])
+        self.invoke_reconfigure(stale_reconfig, 'not_committed', 'cell.admission_quota_conflict')
+        below = dict(reconfig, command='22'.zfill(26), changes=[
+            dict(principal=p101, max_pending=0, max_pending_bytes=1000, retired=False,
+                 expected_max_pending=105, expected_max_pending_bytes=1000, expected_retired=False)])
+        self.invoke_reconfigure(below, 'not_committed', 'cell.admission_limit_below_usage')
+        below_bytes = dict(reconfig, command='23'.zfill(26), changes=[
+            dict(principal=p101, max_pending=105, max_pending_bytes=4, retired=False,
+                 expected_max_pending=105, expected_max_pending_bytes=1000, expected_retired=False)])
+        self.invoke_reconfigure(below_bytes, 'not_committed', 'cell.admission_limit_below_usage')
+        tighten = dict(reconfig, command='24'.zfill(26), changes=[
+            dict(principal=p101, max_pending=1, max_pending_bytes=5, retired=True,
+                 expected_max_pending=105, expected_max_pending_bytes=1000, expected_retired=False)])
+        self.invoke_reconfigure(tighten, 'reconfigured')
+        self.assertEqual(sql(f'SELECT max_pending,max_pending_bytes,retired::text,pending,pending_bytes '
+                             f'FROM oly_cell.admission_accounts WHERE principal_id={max_bytes_principal};'),
+                         '1|5|true|1|5')
+        incomplete = dict(reconfig, command='25'.zfill(26), changes=[
+            {k: v for k, v in reconfig['changes'][0].items() if k != 'expected_retired'}])
+        self.invoke_reconfigure(incomplete, 'error', 'provision.invalid_config')
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.admission_account_commands;'), '2')

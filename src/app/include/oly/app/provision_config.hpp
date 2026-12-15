@@ -11,12 +11,14 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace oly::app::provision {
 
@@ -158,6 +160,14 @@ inline void validate(const cell::AuthorityProvisionRequest& request) {
     // Frozen pure helper is the single source of authority/quota semantics.
     if (!cell::digest_authority_provision(request)) invalid();
 }
+inline bool boolean(const boost::json::value& value) {
+    if (!value.is_bool()) invalid();
+    return value.as_bool();
+}
+inline std::optional<std::int64_t> optional_integer(const boost::json::value& value) {
+    if (value.is_null()) return std::nullopt;
+    return integer(value, 0);
+}
 inline std::string read_bounded(const std::filesystem::path& path, std::size_t bound,
                                 std::string_view error_code) {
     std::error_code ec;
@@ -260,6 +270,75 @@ inline cell::AuthorityProvisionRequest load_config(const std::filesystem::path& 
     return std::move(config.request);
 }
 
+// Schema 2: controlled online admission-account reconfiguration. Limits may be set
+// explicitly (with null meaning unlimited bytes) and accounts may be retired without
+// deleting their pending counters. Expected values must match the current row.
+inline cell::AdmissionReconfigureRequest parse_reconfigure_config(std::string_view input) {
+    using namespace detail;
+    if (input.empty() || input.size() > max_config_bytes) invalid();
+    UniqueKeys(input).check();
+    boost::system::error_code ec;
+    boost::json::parse_options options;
+    options.max_depth = 4;
+    const auto json = boost::json::parse(input, ec, {}, options);
+    if (ec) invalid();
+    const auto& root = object(json, {"schema", "tenant", "partition", "command", "changes"});
+    if (integer(field(root, "schema"), 2, 2) != 2) invalid();
+    cell::AdmissionReconfigureRequest request;
+    request.tenant = id<cell::TenantId>(field(root, "tenant"));
+    request.partition = cell::PartitionId{static_cast<std::uint32_t>(integer(
+        field(root, "partition"), 0, cell::virtual_partition_count - 1))};
+    request.command = id<CommandId>(field(root, "command"));
+    const auto& changes = field(root, "changes");
+    if (!changes.is_array() || changes.as_array().empty() || changes.as_array().size() > 64) invalid();
+    request.changes.reserve(changes.as_array().size());
+    for (const auto& item : changes.as_array()) {
+        const auto& obj = object(item,
+            {"principal", "max_pending", "max_pending_bytes", "retired",
+             "expected_max_pending", "expected_max_pending_bytes", "expected_retired"});
+        cell::AuthorityAdmissionChange change;
+        change.principal = id<PrincipalId>(field(obj, "principal"));
+        change.max_pending = integer(field(obj, "max_pending"), 0);
+        change.max_pending_bytes = optional_integer(field(obj, "max_pending_bytes"));
+        change.retired = boolean(field(obj, "retired"));
+        change.expected_max_pending = integer(field(obj, "expected_max_pending"), 0);
+        change.expected_max_pending_bytes = optional_integer(field(obj, "expected_max_pending_bytes"));
+        change.expected_retired = boolean(field(obj, "expected_retired"));
+        request.changes.push_back(change);
+    }
+    if (!cell::digest_admission_reconfigure(request)) invalid();
+    return request;
+}
+
+struct ConfigDocument {
+    std::variant<cell::AuthorityProvisionRequest, cell::AdmissionReconfigureRequest> request;
+};
+
+inline ConfigDocument load_config_document(const std::filesystem::path& filename) {
+    auto data = detail::read_bounded(filename, max_config_bytes, "provision.config_file");
+    detail::UniqueKeys(data).check();
+    boost::system::error_code ec;
+    boost::json::parse_options options;
+    options.max_depth = 4;
+    const auto json = boost::json::parse(data, ec, {}, options);
+    if (ec || !json.is_object()) detail::invalid();
+    const auto* schema = json.as_object().if_contains("schema");
+    if (!schema || !schema->is_int64()) detail::invalid();
+    if (schema->as_int64() == 1) {
+        auto config = parse_config(data);
+        const auto key_path = config.key_file.is_absolute() ? config.key_file
+                                                            : filename.parent_path() / config.key_file;
+        config.request.signing_key.secret = parse_secret(
+            detail::read_bounded(key_path, max_secret_bytes, "provision.secret_file"));
+        detail::validate(config.request);
+        return ConfigDocument{std::move(config.request)};
+    }
+    if (schema->as_int64() == 2) {
+        return ConfigDocument{parse_reconfigure_config(data)};
+    }
+    detail::invalid();
+}
+
 struct Arguments {
     bool help{};
     std::filesystem::path config_file;
@@ -296,10 +375,31 @@ inline std::string unknown_report(const cell::AuthorityProvisionRequest& request
                   "Commit outcome unknown. Retry the same complete configuration and key material with the same command.",
                   &request);
 }
+inline std::string reconfigure_report(std::string_view status, std::string_view code,
+                                      std::string_view message,
+                                      const cell::AdmissionReconfigureRequest* request = nullptr) {
+    boost::json::object output;
+    output["status"] = boost::json::string_view(status.data(), status.size());
+    output["code"] = boost::json::string_view(code.data(), code.size());
+    output["message"] = boost::json::string_view(message.data(), message.size());
+    if (request) {
+        output["scope"] = {{"tenant", request->tenant.str()}, {"partition", request->partition.value},
+                            {"command", request->command.str()}};
+        if (status == "reconfigured" || status == "replayed")
+            output["change_count"] = request->changes.size();
+    }
+    return boost::json::serialize(output);
+}
+inline std::string reconfigure_unknown_report(const cell::AdmissionReconfigureRequest& request) {
+    return reconfigure_report("unknown", "cell.commit_unknown",
+        "Commit outcome unknown. Retry the same complete configuration with the same command.", &request);
+}
 inline std::string_view safe_rejection_code(std::string_view code) {
-    for (const auto allowed : {"cell.invalid_authority", "cell.identity_conflict", "cell.issuer_conflict",
-             "cell.issuer_unverified", "cell.stale_owner", "cell.quota_conflict", "cell.schema_upgrade_required",
-             "cell.admission_quota_conflict", "cell.partition_missing", "cell.pool_exhausted", "cell.storage_corrupt"})
+    for (const auto allowed : {"cell.invalid_authority", "cell.invalid_admission_change", "cell.identity_conflict",
+             "cell.issuer_conflict", "cell.issuer_unverified", "cell.stale_owner", "cell.quota_conflict",
+             "cell.schema_upgrade_required", "cell.admission_quota_conflict", "cell.admission_account_missing",
+             "cell.admission_limit_below_usage", "cell.partition_missing", "cell.pool_exhausted",
+             "cell.storage_corrupt"})
         if (code == allowed) return allowed;
     return "provision.not_committed";
 }
