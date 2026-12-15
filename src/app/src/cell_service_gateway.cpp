@@ -137,6 +137,59 @@ api::CellModelTaskOutcome CellServiceGateway::submit_model_task(
     return std::get<cell::UnknownCommit>(std::move(outcome));
 }
 
+api::CellModelTaskCancelOutcome CellServiceGateway::cancel_model_task(
+    const api::CellModelTaskCancelRequest& request) {
+    if (request.command.is_nil()) {
+        return cell::NotCommitted{err(
+            "cell.invalid_cancel",
+            "command must be an explicit non-nil ULID; reuse the same request on retry")};
+    }
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::CancelTextTaskRequest converted;
+    converted.stream = request.stream;
+    converted.principal = request.principal;
+    converted.command = request.command;
+
+    auto outcome = service_->cancel_text_task(converted);
+    if (auto* cancelled = std::get_if<cell_svc::CancelTextTaskResult>(&outcome)) {
+        api::CellModelTaskCancelled out;
+        out.receipt = cancelled->receipt;
+        out.evidence = cancelled->evidence;
+        out.replayed = cancelled->replayed;
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellCommandCancelOutcome CellServiceGateway::cancel_command(
+    const api::CellCommandCancelRequest& request) {
+    if (request.command.is_nil()) {
+        return cell::NotCommitted{err(
+            "cell.invalid_cancel",
+            "command must be an explicit non-nil ULID; reuse the same request on retry")};
+    }
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::CancelSubmittedCommandRequest converted;
+    converted.stream = request.stream;
+    converted.principal = request.principal;
+    converted.action = request.action;
+    converted.command = request.command;
+
+    auto outcome = service_->cancel_submitted_command(converted);
+    if (auto* cancelled = std::get_if<cell_svc::CancelTextTaskResult>(&outcome)) {
+        api::CellModelTaskCancelled out;
+        out.receipt = cancelled->receipt;
+        out.evidence = cancelled->evidence;
+        out.replayed = cancelled->replayed;
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
 Result<api::CellAuthority> CellServiceGateway::authority(const cell::StreamKey& stream,
                                                          oly::PrincipalId reader,
                                                          std::uint64_t required_permissions) {

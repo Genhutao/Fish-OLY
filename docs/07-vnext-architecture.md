@@ -88,7 +88,7 @@ Cell：权威事务存储 + 短状态转移 + 有预算的查询
 
 - 短命令可直接提交终态。异步接口的 `202 accepted` 必须表示 inbox 和待处理回执已达到声明的持久级别；易失排队只能作为明确命名的实验协议，不能冒充持久受理。
 - `accepted → running → committed / denied / cancelled / failed` 是命令业务状态的示例；状态转换须持久、可重入。`unknown` 是观察者或外部尝试的不确定性，不能凭超时把可能已提交的命令改成失败。
-- 取消已受理命令须与执行竞争；已经提交时返回原结果，不能报告取消成功。已派发的外部效果另按 §6 对账。
+- 取消已受理命令须与执行竞争；已经提交时返回原结果，不能报告取消成功。当前 PostgreSQL 适配器提供受控取消：锁序为 partition SHARE → stream UPDATE → receipt UPDATE → task UPDATE，重验当前 owner epoch、流 lifecycle 与 actor 当前 ACL；仅当命令没有 attempt、结果日志、候选、费用或 outbox 证据且无核对/审计/恢复 hold 时，将回执和 inbox 置为 `cancelled`，把 ready/claimed 且无 attempt 的任务置为终态，并在同一事务释放受理条数与字节。已有派发尝试或结果证据时返回明确拒绝，不猜测外部效果；同键重放返回原 `cancelled` 终态，COMMIT 回复丢失保持 UnknownCommit。已派发的外部效果另按 §6 对账。
 - 持久受理后再次检查当前 ACL 和生命周期；失效命令以可查询拒绝终态收束。接入鉴权与资源限流先于占用昂贵资源；无权限的未受理请求不强制写进目标世界事实流。
 
 ### 3.2 持久级别与结果证据

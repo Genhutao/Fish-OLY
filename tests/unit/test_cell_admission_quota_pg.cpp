@@ -477,3 +477,104 @@ TEST_CASE("PostgreSQL admission quota releases exactly once for each terminal st
     require_pending(*f, second, 1, 3);
     require_error(store->admit(next_command(*f, first)), "cell.admission_quota_exhausted");
 }
+
+TEST_CASE("PostgreSQL command cancellation releases admission quotas and rejects in-flight tasks",
+          "[integration][cell_pg][admission_quota][admission_bytes][cancel]") {
+    auto f = open_fixture();
+    auto first = seed(*f);
+    first.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), first.now, std::nullopt, 1,
+                                                 {std::byte{0}, std::byte{0xff}}};
+    configure(*f, first, 1, 3);
+    auto store = open_store(*f, true);
+    require_receipt(store->admit(first), false);
+    require_rows(*f, first, true);
+    require_pending(*f, first, 1, 3);
+
+    CancelCommandRequest cancel;
+    cancel.key = first.identity.key;
+    cancel.actor = first.identity.key.principal;
+    cancel.owner_epoch = first.guard.epoch;
+    cancel.required_permissions = 2;
+    cancel.retention_ms = 86400000;
+    auto outcome = store->cancel_command(cancel);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(outcome));
+    const auto& cancelled = std::get<ConfirmedReceipt>(outcome);
+    REQUIRE_FALSE(cancelled.replayed);
+    REQUIRE(cancelled.receipt.state == CommandState::cancelled);
+    REQUIRE(cancelled.receipt.terminal_at);
+    REQUIRE(cancelled.receipt.retain_until);
+    REQUIRE(*cancelled.receipt.retain_until >= *cancelled.receipt.terminal_at);
+    require_pending(*f, first, 0, 0);
+
+    auto replay = store->cancel_command(cancel);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(replay));
+    const auto& repeated = std::get<ConfirmedReceipt>(replay);
+    REQUIRE(repeated.replayed);
+    REQUIRE(repeated.receipt.state == CommandState::cancelled);
+    REQUIRE(repeated.receipt.terminal_at == cancelled.receipt.terminal_at);
+    REQUIRE(repeated.receipt.retain_until == cancelled.receipt.retain_until);
+    require_pending(*f, first, 0, 0);
+
+    const auto args = command_key(first.identity.key);
+    auto rows = sql(f->conn,
+        "SELECT r.state::text, i.state::text, t.state::text, "
+        "(SELECT count(*) FROM oly_cell.task_attempts a WHERE a.tenant_id=t.tenant_id "
+        "AND a.task_id=t.task_id), (SELECT count(*) FROM oly_cell.facts f WHERE f.tenant_id=r.tenant_id "
+        "AND f.stream_id=r.stream_id) FROM oly_cell.receipts r JOIN oly_cell.inbox i "
+        "ON i.tenant_id=r.tenant_id AND i.principal_id=r.principal_id AND i.stream_id=r.stream_id "
+        "AND i.action=r.action AND i.command_id=r.command_id JOIN oly_cell.tasks t "
+        "ON t.tenant_id=r.tenant_id AND t.stream_id=r.stream_id AND t.origin_principal_id=r.principal_id "
+        "AND t.origin_action=r.action AND t.origin_command_id=r.command_id WHERE r.tenant_id=$1 "
+        "AND r.stream_id=$2 AND r.principal_id=$3 AND r.action=$4 AND r.command_id=$5", args);
+    REQUIRE(PQntuples(rows) == 1);
+    REQUIRE(text(rows, 0, 0) == "cancelled");
+    REQUIRE(text(rows, 0, 1) == "cancelled");
+    REQUIRE(text(rows, 0, 2) == "terminal");
+    REQUIRE(integer(rows, 0, 3) == 0);
+    REQUIRE(integer(rows, 0, 4) == 0);
+
+    auto second = next_command(*f, first);
+    second.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), second.now, std::nullopt, 1,
+                                                 {std::byte{0}, std::byte{0xff}}};
+    require_receipt(store->admit(second), false);
+    require_pending(*f, second, 1, 3);
+    auto claims = store->claim_due(first.guard.partition, first.guard.epoch,
+                                   UnixMillis{f->now + 1000},
+                                   UnixMillis{f->now + 61000}, 64);
+    REQUIRE(claims);
+    const TaskClaim* claimed = nullptr;
+    for (const auto& claim : *claims)
+        if (claim.task.id == second.task->task && claim.task.stream == second.identity.key.resource)
+            claimed = &claim;
+    REQUIRE(claimed != nullptr);
+    TaskDispatchIntent intent;
+    intent.claim = {claimed->task.id, claimed->task.stream, first.guard.epoch,
+                    claimed->generation, claimed->task.attempt};
+    intent.supplier = "cancel-test";
+    intent.effect_key = "cancel-effect";
+    intent.supplier_supports_idempotency = true;
+    const auto dispatched = store->begin_dispatch(intent);
+    REQUIRE(dispatched.observation == TaskBoundaryObservation::confirmed);
+
+    CancelCommandRequest second_cancel = cancel;
+    second_cancel.key = second.identity.key;
+    require_error(store->cancel_command(second_cancel), "cell.command_in_flight");
+    require_pending(*f, second, 1, 3);
+    auto denied = second_cancel;
+    denied.required_permissions = 8;
+    require_error(store->cancel_command(denied), "cell.permission_denied");
+    auto stale = second_cancel;
+    stale.owner_epoch = OwnerEpoch{first.guard.epoch.value + 1};
+    require_error(store->cancel_command(stale), "cell.stale_owner");
+    auto untouched = sql(f->conn,
+        "SELECT r.state::text, t.state::text, (SELECT count(*) FROM oly_cell.task_attempts a "
+        "WHERE a.tenant_id=t.tenant_id AND a.task_id=t.task_id) FROM oly_cell.receipts r JOIN "
+        "oly_cell.tasks t ON t.tenant_id=r.tenant_id AND t.stream_id=r.stream_id "
+        "AND t.origin_principal_id=r.principal_id AND t.origin_action=r.action "
+        "AND t.origin_command_id=r.command_id WHERE r.tenant_id=$1 AND r.stream_id=$2 "
+        "AND r.principal_id=$3 AND r.action=$4 AND r.command_id=$5", command_key(second.identity.key));
+    REQUIRE(PQntuples(untouched) == 1);
+    REQUIRE(text(untouched, 0, 0) == "accepted");
+    REQUIRE(text(untouched, 0, 1) == "dispatching");
+    REQUIRE(integer(untouched, 0, 2) == 1);
+}

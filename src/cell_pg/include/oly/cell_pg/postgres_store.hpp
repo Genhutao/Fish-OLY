@@ -150,6 +150,12 @@ public:
     Result<ReceiptLookup> lookup(const CommandIdentity& identity, PrincipalId reader) override;
     Result<HistoryPage> history(const HistoryPageRequest& request) override;
 
+    // Cancels an accepted/running command only after proving no dispatch, result
+    // journal, candidate, charge or outbox evidence exists for it. Terminalizes its
+    // receipt, inbox and undispatched ready/claimed tasks atomically. Replaying the
+    // same key returns the stored cancelled receipt; other terminal states are refused.
+    WriteOutcome cancel_command(const CancelCommandRequest& request);
+
     // Durable task claim. Every claim is a real row-locked transaction:
     //  * the partition must be ACTIVE at the supplied epoch, otherwise cell.stale_owner;
     //  * ready tasks are selected in (ready_at, task_id) order with FOR UPDATE SKIP LOCKED;

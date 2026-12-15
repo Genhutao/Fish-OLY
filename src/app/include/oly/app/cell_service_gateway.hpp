@@ -22,6 +22,10 @@ public:
     api::CellAppendOutcome append_message(const api::CellAppendRequest& request) override;
     api::CellAppendOutcome change_member(const api::CellChangeMemberRequest& request) override;
     api::CellModelTaskOutcome submit_model_task(const api::CellModelTaskRequest& request) override;
+    api::CellModelTaskCancelOutcome cancel_model_task(
+        const api::CellModelTaskCancelRequest& request) override;
+    api::CellCommandCancelOutcome cancel_command(
+        const api::CellCommandCancelRequest& request) override;
     Result<api::CellAuthority> authority(const cell::StreamKey& stream,
                                          oly::PrincipalId reader,
                                          std::uint64_t required_permissions) override;

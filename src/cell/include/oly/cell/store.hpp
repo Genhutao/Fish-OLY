@@ -44,6 +44,18 @@ struct UnknownCommit {
 };
 using WriteOutcome = std::variant<ConfirmedReceipt, NotCommitted, UnknownCommit>;
 
+// Explicit cancellation of a pending (accepted/running) command. The actor's current
+// ACL and stream lifecycle are rechecked under partition/stream locks. Only commands
+// with no attempt, journal, candidate, charge or outbox evidence may be cancelled;
+// deterministic replay of the same key returns the stored cancelled receipt.
+struct CancelCommandRequest {
+    CommandKey key;
+    PrincipalId actor;
+    OwnerEpoch owner_epoch;
+    std::uint64_t required_permissions{};
+    std::int64_t retention_ms{};
+};
+
 enum class ReceiptObservation { found, absent, expired, unknown };
 struct ReceiptLookup {
     ReceiptObservation observation{ReceiptObservation::unknown};

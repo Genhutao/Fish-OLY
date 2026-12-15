@@ -4913,10 +4913,13 @@ unsigned status_for(const Error& e) {
     if (e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large" ||
         e.code.starts_with("cell_svc.text_task_")) return 400;
     if (e.code == "cell.permission_denied") return 403;
-    if (e.code == "cell.stream_missing" || e.code == "cell.task_missing") return 404;
+    if (e.code == "cell.stream_missing" || e.code == "cell.task_missing" ||
+        e.code == "cell.receipt_missing") return 404;
     if (e.code == "cell.stream_exists" || e.code == "cell.identity_conflict" ||
         e.code == "cell.version_conflict" || e.code == "cell.lifecycle_denied" ||
         e.code == "cell.stale_owner" || e.code == "cell.claim_active" ||
+        e.code == "cell.command_terminal" || e.code == "cell.command_in_flight" ||
+        e.code == "cell.command_hold" ||
         e.code == "cell.stale_generation" || e.code == "cell.task_not_reclaimable") {
         return 409;
     }
@@ -4966,6 +4969,17 @@ http::response<http::string_body> model_task_response(const CellModelTaskAccepte
     const bool terminal_replay =
         accepted.replayed && cell::is_terminal(accepted.receipt.state);
     return json_res(terminal_replay ? 200 : 202, std::move(body));
+}
+
+http::response<http::string_body> cancelled_response(const CellModelTaskCancelled& cancelled) {
+    bj::object body;
+    body["state"] = command_state_text(cancelled.receipt.state);
+    body["replayed"] = cancelled.replayed;
+    body["tenant"] = cancelled.receipt.identity.key.resource.tenant.str();
+    body["stream"] = cancelled.receipt.identity.key.resource.stream.str();
+    body["evidence"] = evidence_json(cancelled.evidence);
+    body["receipt"] = receipt_json(cancelled.receipt, true);
+    return json_res(200, std::move(body));
 }
 
 http::response<http::string_body> unknown_response(const cell::CommandKey& key,
@@ -5237,6 +5251,76 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
         if (auto* accepted = std::get_if<CellModelTaskAccepted>(&*outcome)) {
             co_return cell_http::model_task_response(*accepted);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── POST /v1/cell/streams/{stream}/model-tasks/{command}/cancel ───────
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "streams" &&
+        seg[4] == "model-tasks" && seg[6] == "cancel") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+        const auto command = CommandId::from_string(seg[5]);
+        if (!command || command->is_nil())
+            co_return err_res(400, "validation_failed", "command must be a non-nil ULID");
+
+        CellModelTaskCancelRequest request;
+        request.stream = StreamKey{*tenant, *stream};
+        request.principal = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellModelTaskCancelOutcome>(
+            [gateway, request]() mutable {
+                return gateway->cancel_model_task(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* cancelled = std::get_if<CellModelTaskCancelled>(&*outcome)) {
+            co_return cell_http::cancelled_response(*cancelled);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── POST /v1/cell/streams/{stream}/commands/{command}/cancel ──────────
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "streams" &&
+        seg[4] == "commands" && seg[6] == "cancel") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto stream = StreamId::from_string(seg[3]);
+        if (!stream) co_return err_res(400, "validation_failed", "stream must be a ULID");
+        const auto command = CommandId::from_string(seg[5]);
+        if (!command || command->is_nil())
+            co_return err_res(400, "validation_failed", "command must be a non-nil ULID");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        if (body->size() != 1 || body->if_contains("action") == nullptr)
+            co_return err_res(400, "validation_failed", "body requires only action");
+        const auto action = cell_http::string_field(*body, "action");
+        if (!action || action->empty() || action->size() > 128)
+            co_return err_res(400, "validation_failed", "action must be 1..128 bytes");
+
+        CellCommandCancelRequest request;
+        request.stream = StreamKey{*tenant, *stream};
+        request.principal = cred->principal;
+        request.action = *action;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellCommandCancelOutcome>(
+            [gateway, request]() mutable {
+                return gateway->cancel_command(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* cancelled = std::get_if<CellModelTaskCancelled>(&*outcome)) {
+            co_return cell_http::cancelled_response(*cancelled);
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
             co_return err_res(cell_http::status_for(rejected->reason),

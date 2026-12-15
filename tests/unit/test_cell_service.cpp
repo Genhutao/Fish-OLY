@@ -1691,3 +1691,96 @@ TEST_CASE("CellService bootstrap ensures partition/issuer and refuses foreign ow
     REQUIRE(std::holds_alternative<NotCommitted>(refused));
     REQUIRE(std::get<NotCommitted>(refused).reason.code == "cell.stale_owner");
 }
+
+TEST_CASE("CellService cancels a pending text task before dispatch and replays the terminal result",
+          "[cell_svc][cancel][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    apply_admission_quota_schema(fixture->conn);
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto revoked = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+    auto options = fixture->service_options(seed.now_ms);
+    options.text_task_provider = "test-provider";
+    options.text_task_model = "test-model";
+    options.text_task_config_version = "cfg-v1";
+    options.max_output_bytes_limit = 64;
+    auto service = CellService::open(options);
+    REQUIRE(service.has_value());
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, revoked);
+    REQUIRE(std::holds_alternative<StreamGenesis>((*service)->create_stream(create)));
+
+    SubmitTextTaskRequest submit;
+    submit.stream = stream;
+    submit.principal = creator;
+    submit.command = fixture->next_id<CommandId>();
+    submit.prompt = "cancel before dispatch";
+    submit.max_output_bytes = 32;
+    auto submitted = (*service)->submit_text_task(submit);
+    REQUIRE(std::holds_alternative<SubmitTaskResult>(submitted));
+    auto accepted = std::get<SubmitTaskResult>(submitted);
+    REQUIRE(accepted.receipt.state == CommandState::accepted);
+    REQUIRE(accepted.task);
+    REQUIRE(accepted.task->state == TaskState::ready);
+
+    CancelTextTaskRequest cancel;
+    cancel.stream = stream;
+    cancel.principal = creator;
+    cancel.command = submit.command;
+    auto outcome = (*service)->cancel_text_task(cancel);
+    REQUIRE(std::holds_alternative<CancelTextTaskResult>(outcome));
+    const auto cancelled = std::get<CancelTextTaskResult>(outcome);
+    REQUIRE(cancelled.receipt.state == CommandState::cancelled);
+    REQUIRE_FALSE(cancelled.replayed);
+    REQUIRE(cancelled.receipt.terminal_at);
+    REQUIRE(cancelled.receipt.retain_until);
+    REQUIRE(*cancelled.receipt.retain_until >= *cancelled.receipt.terminal_at);
+    REQUIRE(cancelled.evidence.level == Durability::local_flush);
+
+    auto replay = (*service)->cancel_text_task(cancel);
+    REQUIRE(std::holds_alternative<CancelTextTaskResult>(replay));
+    const auto& repeated = std::get<CancelTextTaskResult>(replay);
+    REQUIRE(repeated.replayed);
+    REQUIRE(repeated.receipt.terminal_at == cancelled.receipt.terminal_at);
+    REQUIRE(repeated.receipt.retain_until == cancelled.receipt.retain_until);
+
+    Args args;
+    args.add_id(stream.tenant);
+    args.add_id(creator);
+    args.add_id(stream.stream);
+    args.add(model_text_action);
+    args.add_id(submit.command);
+    auto rows = run_params(fixture->conn,
+        "SELECT r.state::text, i.state::text, t.state::text, "
+        "r.terminal_at_ms IS NOT NULL, r.retain_until_ms >= r.terminal_at_ms "
+        "FROM oly_cell.receipts r JOIN oly_cell.inbox i ON i.tenant_id=r.tenant_id "
+        "AND i.principal_id=r.principal_id AND i.stream_id=r.stream_id AND i.action=r.action "
+        "AND i.command_id=r.command_id JOIN oly_cell.tasks t ON t.tenant_id=r.tenant_id "
+        "AND t.stream_id=r.stream_id AND t.origin_principal_id=r.principal_id "
+        "AND t.origin_action=r.action AND t.origin_command_id=r.command_id "
+        "WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 AND r.action=$4 "
+        "AND r.command_id=$5", args);
+    REQUIRE(PQntuples(rows) == 1);
+    REQUIRE(text_at(rows, 0, 0) == "cancelled");
+    REQUIRE(text_at(rows, 0, 1) == "cancelled");
+    REQUIRE(text_at(rows, 0, 2) == "terminal");
+    REQUIRE(text_at(rows, 0, 3) == "t");
+    REQUIRE(text_at(rows, 0, 4) == "t");
+
+    // Re-submitting the same command returns the cancelled receipt instead of executing again.
+    auto resubmitted = (*service)->submit_text_task(submit);
+    REQUIRE(std::holds_alternative<SubmitTaskResult>(resubmitted));
+    const auto& replay_receipt = std::get<SubmitTaskResult>(resubmitted);
+    REQUIRE(replay_receipt.replayed);
+    REQUIRE(replay_receipt.receipt.state == CommandState::cancelled);
+    REQUIRE(replay_receipt.task);
+    REQUIRE(replay_receipt.task->state == TaskState::terminal);
+
+    auto revoke = make_member_request(*fixture, stream, creator, creator, 0);
+    REQUIRE(std::holds_alternative<AppendResult>((*service)->change_member(revoke)));
+    auto denied = (*service)->cancel_text_task(cancel);
+    REQUIRE(std::holds_alternative<NotCommitted>(denied));
+    REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.permission_denied");
+}

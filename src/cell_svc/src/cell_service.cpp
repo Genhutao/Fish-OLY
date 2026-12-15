@@ -613,6 +613,45 @@ SubmitTaskOutcome CellService::submit_text_task(const SubmitTextTaskRequest& req
     return NotCommitted{std::move(last_conflict)};
 }
 
+CancelCommandOutcome CellService::cancel_submitted_command(
+    const CancelSubmittedCommandRequest& request) {
+    if (request.stream.tenant.is_nil() || request.stream.stream.is_nil() ||
+        request.principal.is_nil() || request.command.is_nil() ||
+        request.action.empty() || request.action.size() > 128) {
+        return NotCommitted{err("cell.invalid_cancel", "invalid command cancel request")};
+    }
+    auto authority = impl_->store->authority(request.stream, request.principal,
+                                             message_write_permission);
+    if (!authority) return NotCommitted{authority.error()};
+
+    cell::CancelCommandRequest cancel;
+    cancel.key = {request.stream, request.principal, request.action, request.command};
+    cancel.actor = request.principal;
+    cancel.owner_epoch = authority->snapshot.owner.epoch;
+    cancel.required_permissions = message_write_permission;
+    cancel.retention_ms = impl_->options.receipt_retention_ms;
+
+    auto outcome = impl_->store->cancel_command(cancel);
+    if (auto* confirmed = std::get_if<cell::ConfirmedReceipt>(&outcome)) {
+        CancelTextTaskResult result;
+        result.receipt = confirmed->receipt;
+        result.evidence = confirmed->evidence;
+        result.replayed = confirmed->replayed;
+        return result;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+CancelTextTaskOutcome CellService::cancel_text_task(const CancelTextTaskRequest& request) {
+    CancelSubmittedCommandRequest cancel;
+    cancel.stream = request.stream;
+    cancel.principal = request.principal;
+    cancel.action = model_text_action;
+    cancel.command = request.command;
+    return cancel_submitted_command(cancel);
+}
+
 Result<AuthorityRead> CellService::authority(const StreamKey& stream, PrincipalId reader,
                                              std::uint64_t required_permissions) {
     return impl_->store->authority(stream, reader, required_permissions);

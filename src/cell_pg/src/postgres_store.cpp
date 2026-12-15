@@ -2354,9 +2354,29 @@ Result<void> terminate_task_for_install(PgConn& conn, const StreamKey& stream, T
     }
     if (state == "terminal") {
         // A terminal task can only be acknowledged by a replay of the receipt that
-        // installed that result; a fresh result batch must not attach a second outcome.
-        if (allow_already_terminal) return {};
-        return unexpected(err("cell.task_not_installable", "task is already terminal"));
+        // installed that exact result; a fresh result or a cancelled task must not
+        // attach a second outcome.
+        if (!allow_already_terminal) {
+            return unexpected(err("cell.task_not_installable", "task is already terminal"));
+        }
+        Params result_params;
+        result_params.add_id(stream.tenant);
+        result_params.add_id(task_id);
+        auto stored = exec_params(conn,
+            "SELECT result FROM oly_cell.tasks WHERE tenant_id=$1 AND task_id=$2", result_params);
+        if (!stored) return unexpected(stored.error());
+        if (PQntuples(*stored) != 1) {
+            return unexpected(err("cell.task_missing", task_id.str()));
+        }
+        if (PQgetisnull(stored->get(), 0, 0)) {
+            return unexpected(err("cell.task_not_installable", "terminal task has no installed result"));
+        }
+        auto installed = bytea_at(stored->get(), 0, 0);
+        if (!installed) return unexpected(installed.error());
+        if (*installed != result_bytes) {
+            return unexpected(err("cell.result_conflict", "terminal task result differs"));
+        }
+        return {};
     }
     if (state != "claimed" && state != "dispatching" && state != "unknown" && state != "result") {
         return unexpected(err("cell.task_not_installable", state));
@@ -3106,6 +3126,12 @@ WriteOutcome PostgresCellStore::commit_batch(
 
     // Replays return the original receipt/result regardless of later stream versions.
     if (is_terminal(row->receipt.state)) {
+        // Result installation can only be confirmed against a committed receipt; a
+        // cancelled/denied/failed terminal command never acknowledges a result batch.
+        if (termination && row->receipt.state != CommandState::committed) {
+            return reject(err("cell.task_not_installable",
+                              "terminal receipt is not committed"));
+        }
         if (successor && (!successor_state->proposal.installed || !successor_state->receipt)) {
             return reject(err("cell.successor_installation_unproven"));
         }
@@ -3395,6 +3421,265 @@ WriteOutcome PostgresCellStore::commit_batch(
     row->receipt.result_code = batch.result_code;
     row->receipt.result = batch.result;
     row->receipt.reconciliation_pending = false;
+    return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
+}
+
+WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& request) {
+    const auto& key = request.key;
+    constexpr std::int64_t max_cancel_retention_ms =
+        std::int64_t{366} * 24 * 60 * 60 * 1000;
+    if (key.resource.tenant.is_nil() || key.resource.stream.is_nil() ||
+        key.principal.is_nil() || key.command.is_nil() || !valid_action(key.action) ||
+        request.actor.is_nil() || request.owner_epoch.value <= 0 ||
+        request.required_permissions == 0 ||
+        (request.required_permissions & permission_bit_63) != 0 ||
+        request.retention_ms <= 0 || request.retention_ms > max_cancel_retention_ms) {
+        return NotCommitted{err("cell.invalid_cancel", "invalid command cancellation request")};
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> WriteOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> WriteOutcome {
+        return UnknownCommit{key, std::move(error)};
+    };
+
+    const PartitionId partition = partition_for(key.resource);
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return reject(owner_epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != request.owner_epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    Params stream_params;
+    stream_params.add_id(key.resource.tenant);
+    stream_params.add_id(key.resource.stream);
+    auto head = exec_params(conn, kStreamLockSql, stream_params);
+    if (!head) return reject(head.error());
+    if (PQntuples(*head) != 1) return reject(err("cell.stream_missing"));
+    auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+    if (!lifecycle) return reject(err("cell.storage_corrupt", "unknown lifecycle"));
+    if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
+
+    Params acl_params;
+    acl_params.add_id(key.resource.tenant);
+    acl_params.add_id(key.resource.stream);
+    acl_params.add_id(request.actor);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return reject(acl.error());
+    if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
+    auto permissions = i64_at(acl->get(), 0, 0);
+    if (!permissions) return reject(permissions.error());
+    if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
+    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
+                                     request.required_permissions);
+    if (!allowed) return reject(allowed.error());
+
+    Params key_params;
+    key_params.add_id(key.resource.tenant);
+    key_params.add_id(key.principal);
+    key_params.add_id(key.resource.stream);
+    key_params.add(key.action);
+    key_params.add_id(key.command);
+    auto current = exec_params(conn,
+        "SELECT partition_id, state::text, accepted_at_ms, reconciliation_pending, "
+        "audit_hold, recovery_hold FROM oly_cell.receipts "
+        "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 AND command_id=$5 "
+        "FOR UPDATE", key_params);
+    if (!current) return reject(current.error());
+    if (PQntuples(*current) != 1) return reject(err("cell.receipt_missing", key.command.str()));
+    auto saved_partition = i64_at(current->get(), 0, 0);
+    auto parsed_state = command_state_from(text_at(current->get(), 0, 1));
+    auto accepted_at = i64_at(current->get(), 0, 2);
+    auto reconciliation = bool_at(current->get(), 0, 3);
+    auto audit_hold = bool_at(current->get(), 0, 4);
+    auto recovery_hold = bool_at(current->get(), 0, 5);
+    if (!saved_partition) return reject(saved_partition.error());
+    if (!parsed_state) return reject(err("cell.storage_corrupt", "unknown command state"));
+    if (!accepted_at) return reject(accepted_at.error());
+    if (!reconciliation) return reject(reconciliation.error());
+    if (!audit_hold) return reject(audit_hold.error());
+    if (!recovery_hold) return reject(recovery_hold.error());
+    if (*saved_partition != static_cast<std::int64_t>(partition.value)) {
+        return reject(err("cell.storage_corrupt", "receipt partition does not match stream"));
+    }
+    if (*accepted_at > std::numeric_limits<std::int64_t>::max() - request.retention_ms) {
+        return reject(err("cell.invalid_cancel", "receipt retention horizon overflow"));
+    }
+    if (is_terminal(*parsed_state)) {
+        if (*parsed_state != CommandState::cancelled) {
+            return reject(err("cell.command_terminal", "command already reached another terminal state"));
+        }
+        auto stored = exec_params(conn, receipt_select_sql(false).c_str(), key_params);
+        if (!stored) return reject(stored.error());
+        if (PQntuples(*stored) != 1) return reject(err("cell.storage_corrupt", "receipt missing"));
+        auto row = receipt_from_row(stored->get(), 0);
+        if (!row) return reject(row.error());
+        auto evidence = collect_evidence(conn, lease->connection().instance,
+                                         static_cast<std::uint64_t>(*owner_epoch));
+        if (!evidence) return reject(evidence.error());
+        // No writes were made; never turn a cleanup failure into NotCommitted for an
+        // already-observed terminal cancellation.
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), true};
+    }
+    if (*reconciliation || *audit_hold || *recovery_hold) {
+        return reject(err("cell.command_hold", "command has reconciliation or retention holds"));
+    }
+
+    auto tasks = exec_params(conn,
+        "SELECT task_id, state::text, generation, attempt FROM oly_cell.tasks "
+        "WHERE tenant_id=$1 AND origin_principal_id=$2 AND stream_id=$3 "
+        "AND origin_action=$4 AND origin_command_id=$5 ORDER BY task_id FOR UPDATE", key_params);
+    if (!tasks) return reject(tasks.error());
+    auto journal_capable = has_result_journal(conn);
+    if (!journal_capable) return reject(journal_capable.error());
+    auto candidate_capable = has_install_candidates(conn);
+    if (!candidate_capable) return reject(candidate_capable.error());
+    struct CancelTask {
+        TaskId id;
+        std::int64_t generation;
+        std::int64_t attempt;
+    };
+    std::vector<CancelTask> undispatched;
+    const auto rows = static_cast<std::size_t>(PQntuples(*tasks));
+    undispatched.reserve(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+        auto task_id = id_at<TaskId>(tasks->get(), static_cast<int>(i), 0);
+        const std::string task_state = text_at(tasks->get(), static_cast<int>(i), 1);
+        auto generation = i64_at(tasks->get(), static_cast<int>(i), 2);
+        auto attempt = i64_at(tasks->get(), static_cast<int>(i), 3);
+        if (!task_id) return reject(task_id.error());
+        if (!generation) return reject(generation.error());
+        if (!attempt) return reject(attempt.error());
+        if (task_state != "ready" && task_state != "claimed") {
+            return reject(err("cell.command_in_flight", task_id->str()));
+        }
+        Params task_params;
+        task_params.add_id(key.resource.tenant);
+        task_params.add_id(*task_id);
+        auto attempts = exec_params(conn,
+            "SELECT 1 FROM oly_cell.task_attempts WHERE tenant_id=$1 AND task_id=$2 "
+            "LIMIT 1 FOR UPDATE", task_params);
+        if (!attempts) return reject(attempts.error());
+        if (PQntuples(*attempts) != 0) {
+            return reject(err("cell.command_in_flight", task_id->str()));
+        }
+        if (*journal_capable) {
+            auto journal = exec_params(conn,
+                "SELECT 1 FROM oly_cell.task_result_journal WHERE tenant_id=$1 AND task_id=$2 "
+                "LIMIT 1 FOR UPDATE", task_params);
+            if (!journal) return reject(journal.error());
+            if (PQntuples(*journal) != 0) {
+                return reject(err("cell.command_in_flight", task_id->str()));
+            }
+        }
+        if (*candidate_capable) {
+            auto candidate = exec_params(conn,
+                "SELECT 1 FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2 "
+                "LIMIT 1 FOR UPDATE", task_params);
+            if (!candidate) return reject(candidate.error());
+            if (PQntuples(*candidate) != 0) {
+                return reject(err("cell.command_in_flight", task_id->str()));
+            }
+        }
+        undispatched.push_back({*task_id, *generation, *attempt});
+    }
+    auto other = exec_params(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.charge_reservations WHERE tenant_id=$1 "
+        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5) "
+        "OR EXISTS (SELECT 1 FROM oly_cell.outbox WHERE tenant_id=$1 "
+        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5)",
+        key_params);
+    if (!other) return reject(other.error());
+    auto blocked = bool_at(other->get(), 0, 0);
+    if (!blocked) return reject(blocked.error());
+    if (*blocked) {
+        return reject(err("cell.command_in_flight", "command has charge or outbox evidence"));
+    }
+
+    for (const auto& task : undispatched) {
+        Params update;
+        update.add_id(key.resource.tenant);
+        update.add_id(task.id);
+        update.add_i64(task.generation);
+        update.add_i64(task.attempt);
+        auto done = exec_params(conn,
+            "UPDATE oly_cell.tasks SET state='terminal', claim_until_ms=NULL "
+            "WHERE tenant_id=$1 AND task_id=$2 AND generation=$3 AND attempt=$4 "
+            "AND state IN ('ready','claimed') RETURNING task_id", update);
+        if (!done) return reject(done.error());
+        if (PQntuples(*done) != 1) {
+            return reject(err("cell.storage_corrupt", "task cancellation transition failed"));
+        }
+    }
+
+    Params cancel_params;
+    cancel_params.add_id(key.resource.tenant);
+    cancel_params.add_id(key.principal);
+    cancel_params.add_id(key.resource.stream);
+    cancel_params.add(key.action);
+    cancel_params.add_id(key.command);
+    cancel_params.add_i64(request.retention_ms);
+    auto cancelled = exec_params(conn,
+        "WITH stamp AS MATERIALIZED (SELECT oly_cell.wall_ms() AS now_ms) "
+        "UPDATE oly_cell.receipts r SET state='cancelled', "
+        "terminal_at_ms=GREATEST(s.now_ms, r.accepted_at_ms), "
+        "retain_until_ms=GREATEST(s.now_ms, r.accepted_at_ms) + $6 "
+        "FROM stamp s WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 "
+        "AND r.action=$4 AND r.command_id=$5 AND r.state IN ('accepted','running') "
+        "RETURNING terminal_at_ms, retain_until_ms", cancel_params);
+    if (!cancelled) return reject(cancelled.error());
+    if (PQntuples(*cancelled) != 1) {
+        return reject(err("cell.storage_corrupt", "receipt cancellation transition failed"));
+    }
+
+    auto inbox = exec_params(conn,
+        "UPDATE oly_cell.inbox SET state='cancelled', claim_until_ms=NULL "
+        "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 "
+        "AND command_id=$5 AND state IN ('accepted','running') RETURNING 1", key_params);
+    if (!inbox) return reject(inbox.error());
+    if (PQntuples(*inbox) != 1) {
+        return reject(err("cell.storage_corrupt", "inbox cancellation transition failed"));
+    }
+
+    auto stored = exec_params(conn, receipt_select_sql(false).c_str(), key_params);
+    if (!stored) return reject(stored.error());
+    if (PQntuples(*stored) != 1) return reject(err("cell.storage_corrupt", "cancelled receipt missing"));
+    auto row = receipt_from_row(stored->get(), 0);
+    if (!row) return reject(row.error());
+    auto evidence = collect_evidence(conn, lease->connection().instance,
+                                     static_cast<std::uint64_t>(*owner_epoch));
+    if (!evidence) return reject(evidence.error());
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
 }
 

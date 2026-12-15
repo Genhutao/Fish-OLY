@@ -1286,3 +1286,239 @@ TEST_CASE("PostgreSQL COMMIT returning ROLLBACK is never confirmed", "[integrati
     REQUIRE(proxy.connections.load() == 1); // A fully drained idle rollback is reusable.
     REQUIRE_FALSE(proxy.failed.load());
 }
+
+TEST_CASE("PostgreSQL lost cancellation COMMIT reply stays unknown and explicit retry preserves terminal receipt",
+          "[integration][cell_pg][deadline][cancel]") {
+    const auto database = deadline_database();
+    if (!database) SKIP("set OLY_PG_DEADLINE_DSN to an explicit loopback postgres DSN with port and dbname=oly_continuous_test");
+    Fault fault = Fault::disconnect_commit;
+    SECTION("connection closes after cancellation commits") { fault = Fault::disconnect_commit; }
+    SECTION("cancellation COMMIT reply is swallowed on open TCP") { fault = Fault::commit; }
+
+    AuthorityInput input(*database);
+    require_successor_schema(input.control.get());
+    require_deadline_migration(input.control.get(), 11, "0011_task_successor_recovery_index");
+    require_deadline_migration(input.control.get(), 12, "0012_admission_quota");
+    PostgresStoreOptions direct_options;
+    direct_options.connection_string = database->conninfo;
+    auto direct = PostgresCellStore::open(direct_options);
+    REQUIRE(direct);
+    REQUIRE(input.provision(**direct));
+
+    UlidFactory ids;
+    const auto principal = PrincipalId::from_bytes(ids.next().bytes());
+    const auto task = TaskId::from_bytes(ids.next().bytes());
+    const auto binary = [](const auto& id) { return "decode('" + hex_id(id) + "','hex')"; };
+    const auto tenant = binary(input.tenant);
+    const auto stream = binary(input.stream.stream);
+    const auto partition = std::to_string(input.partition.value);
+    sql(input.control.get(), "INSERT INTO oly_cell.stream_heads (tenant_id,stream_id,partition_id,head_seq,"
+        "state_revision,policy_revision,acl_revision,lifecycle,state_schema,current_state) VALUES (" +
+        tenant + "," + stream + "," + partition + ",0,0,0,1,'active',1,''::bytea)");
+    sql(input.control.get(), "INSERT INTO oly_cell.acl (tenant_id,stream_id,principal_id,permissions,revision) "
+        "VALUES (" + tenant + "," + stream + "," + binary(principal) + ",7,1)");
+    sql(input.control.get(), "INSERT INTO oly_cell.admission_accounts (tenant_id,partition_id,principal_id,max_pending) "
+        "VALUES (" + tenant + "," + partition + "," + binary(principal) + ",1)");
+
+    auto clock = sql(input.control.get(), "SELECT oly_cell.wall_ms()");
+    const auto now = std::stoll(PQgetvalue(clock.get(), 0, 0));
+    AdmissionRequest admission;
+    admission.identity.key = {input.stream, principal, "deadline.cancel", CommandId::from_bytes(ids.next().bytes())};
+    admission.identity.issuer_generation = Generation{1};
+    admission.identity.issued_at = UnixMillis{now};
+    admission.identity.admission_until = UnixMillis{now + 60000};
+    admission.identity.authentication = sha256(std::vector<std::byte>{std::byte{0x51}});
+    admission.digest = {request_digest_version, sha256(std::vector<std::byte>{std::byte{0x52}})};
+    admission.guard = {input.partition, input.epoch, {Sequence{0}, Revision{0}, Revision{0}, Revision{1}}, 6};
+    admission.now = UnixMillis{now};
+    admission.canonical_input = {std::byte{0x53}};
+    admission.task = AdmissionRequest::TaskAdmission{
+        task, UnixMillis{now}, std::nullopt, 1, {std::byte{0x54}, std::byte{0x55}}};
+    const auto admitted = (*direct)->admit(admission);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(admitted));
+    const auto& accepted = std::get<ConfirmedReceipt>(admitted);
+    REQUIRE_FALSE(accepted.replayed);
+    REQUIRE(accepted.receipt.state == CommandState::accepted);
+    REQUIRE(accepted.task);
+    REQUIRE(accepted.task->state == TaskState::ready);
+
+    ConnectionOwner observer(PQconnectdb((database->conninfo +
+        " connect_timeout=2 sslmode=disable gssencmode=disable").c_str()), &PQfinish);
+    REQUIRE(observer);
+    REQUIRE(PQstatus(observer.get()) == CONNECTION_OK);
+    struct CancelSnapshot {
+        std::string receipt_state;
+        std::string inbox_state;
+        std::optional<std::string> inbox_claim_until;
+        std::string task_state;
+        std::optional<std::string> task_claim_until;
+        std::string pending;
+        std::string max_pending;
+        std::string accepted_at;
+        std::optional<std::string> terminal_at;
+        std::optional<std::string> retain_until;
+        std::string facts;
+        std::string charges;
+        std::string outbox;
+        std::string attempts;
+        std::string journal;
+        std::string candidates;
+        std::string rows;
+    };
+    const auto snapshot = [&] {
+        auto row = sql(observer.get(),
+            "SELECT r.state::text,i.state::text,i.claim_until_ms,t.state::text,t.claim_until_ms,"
+            "a.pending,a.max_pending,r.accepted_at_ms,r.terminal_at_ms,r.retain_until_ms,"
+            "(SELECT count(*) FROM oly_cell.facts f WHERE f.tenant_id=r.tenant_id AND f.stream_id=r.stream_id),"
+            "(SELECT count(*) FROM oly_cell.charge_reservations c WHERE c.tenant_id=r.tenant_id "
+            "AND c.origin_principal_id=r.principal_id AND c.stream_id=r.stream_id "
+            "AND c.origin_action=r.action AND c.origin_command_id=r.command_id),"
+            "(SELECT count(*) FROM oly_cell.outbox o WHERE o.tenant_id=r.tenant_id "
+            "AND o.origin_principal_id=r.principal_id AND o.stream_id=r.stream_id "
+            "AND o.origin_action=r.action AND o.origin_command_id=r.command_id),"
+            "(SELECT count(*) FROM oly_cell.task_attempts ta WHERE ta.tenant_id=r.tenant_id AND ta.task_id=t.task_id),"
+            "(SELECT count(*) FROM oly_cell.task_result_journal j WHERE j.tenant_id=r.tenant_id AND j.task_id=t.task_id),"
+            "(SELECT count(*) FROM oly_cell.task_install_candidates k WHERE k.tenant_id=r.tenant_id AND k.task_id=t.task_id),"
+            "json_build_array(r,r.xmin,i,i.xmin,t,t.xmin,a,a.xmin)::text "
+            "FROM oly_cell.receipts r "
+            "JOIN oly_cell.inbox i ON (i.tenant_id,i.principal_id,i.stream_id,i.action,i.command_id)="
+            "(r.tenant_id,r.principal_id,r.stream_id,r.action,r.command_id) "
+            "JOIN oly_cell.tasks t ON (t.tenant_id,t.origin_principal_id,t.stream_id,t.origin_action,t.origin_command_id)="
+            "(r.tenant_id,r.principal_id,r.stream_id,r.action,r.command_id) "
+            "JOIN oly_cell.admission_accounts a ON (a.tenant_id,a.partition_id,a.principal_id)="
+            "(r.tenant_id,r.partition_id,r.principal_id) "
+            "WHERE r.tenant_id=" + tenant + " AND r.principal_id=" + binary(principal) +
+            " AND r.stream_id=" + stream + " AND r.action='" + admission.identity.key.action +
+            "' AND r.command_id=" + binary(admission.identity.key.command));
+        REQUIRE(PQntuples(row.get()) == 1);
+        const auto value = [&](int column) -> std::optional<std::string> {
+            if (PQgetisnull(row.get(), 0, column)) return std::nullopt;
+            return std::string(PQgetvalue(row.get(), 0, column));
+        };
+        const auto required = [&](int column) {
+            auto text = value(column);
+            REQUIRE(text);
+            return *text;
+        };
+        CancelSnapshot out;
+        out.receipt_state = required(0);
+        out.inbox_state = required(1);
+        out.inbox_claim_until = value(2);
+        out.task_state = required(3);
+        out.task_claim_until = value(4);
+        out.pending = required(5);
+        out.max_pending = required(6);
+        out.accepted_at = required(7);
+        out.terminal_at = value(8);
+        out.retain_until = value(9);
+        out.facts = required(10);
+        out.charges = required(11);
+        out.outbox = required(12);
+        out.attempts = required(13);
+        out.journal = required(14);
+        out.candidates = required(15);
+        out.rows = required(16);
+        return out;
+    };
+    const auto unchanged = [](const CancelSnapshot& before, const CancelSnapshot& after) {
+        return before.receipt_state == after.receipt_state && before.inbox_state == after.inbox_state &&
+            before.inbox_claim_until == after.inbox_claim_until && before.task_state == after.task_state &&
+            before.task_claim_until == after.task_claim_until && before.pending == after.pending &&
+            before.max_pending == after.max_pending && before.accepted_at == after.accepted_at &&
+            before.terminal_at == after.terminal_at && before.retain_until == after.retain_until &&
+            before.facts == after.facts && before.charges == after.charges && before.outbox == after.outbox &&
+            before.attempts == after.attempts && before.journal == after.journal &&
+            before.candidates == after.candidates && before.rows == after.rows;
+    };
+
+    const auto before = snapshot();
+    REQUIRE(before.receipt_state == "accepted");
+    REQUIRE(before.inbox_state == "accepted");
+    REQUIRE_FALSE(before.inbox_claim_until);
+    REQUIRE(before.task_state == "ready");
+    REQUIRE_FALSE(before.task_claim_until);
+    REQUIRE(before.pending == "1");
+    REQUIRE(before.max_pending == "1");
+    REQUIRE_FALSE(before.terminal_at);
+    REQUIRE_FALSE(before.retain_until);
+    REQUIRE(before.facts == "0");
+    REQUIRE(before.charges == "0");
+    REQUIRE(before.outbox == "0");
+    REQUIRE(before.attempts == "0");
+    REQUIRE(before.journal == "0");
+    REQUIRE(before.candidates == "0");
+
+    CancelCommandRequest cancel;
+    cancel.key = admission.identity.key;
+    cancel.actor = principal;
+    cancel.owner_epoch = input.epoch;
+    cancel.required_permissions = 6;
+    cancel.retention_ms = 60000;
+
+    CancelSnapshot committed;
+    std::int64_t terminal_at = 0;
+    std::int64_t retain_until = 0;
+    {
+        DeadlineProxy proxy(*database);
+        auto options = proxy.options();
+        options.pool_size = 1;
+        auto opened = PostgresCellStore::open(options);
+        REQUIRE(opened);
+        REQUIRE(proxy.connections.load() == 1);
+        REQUIRE(proxy.commit_requests.load() == 0);
+        proxy.arm(fault);
+        const auto start = std::chrono::steady_clock::now();
+        const auto lost = (*opened)->cancel_command(cancel);
+        require_bounded(start);
+        REQUIRE(std::holds_alternative<UnknownCommit>(lost));
+        const auto& unknown = std::get<UnknownCommit>(lost);
+        REQUIRE(unknown.key == admission.identity.key);
+        REQUIRE(unknown.observation_error.code == "cell.commit_unknown");
+        REQUIRE(proxy.hit.load());
+        REQUIRE(proxy.commit_complete.load());
+        REQUIRE(proxy.commit_requests.load() == 1);
+        REQUIRE(proxy.connections.load() == 1);
+        REQUIRE_FALSE(proxy.failed.load());
+
+        // Independent observer verifies the real commit before the proxy stops.
+        committed = snapshot();
+        REQUIRE(committed.receipt_state == "cancelled");
+        REQUIRE(committed.inbox_state == "cancelled");
+        REQUIRE_FALSE(committed.inbox_claim_until);
+        REQUIRE(committed.task_state == "terminal");
+        REQUIRE_FALSE(committed.task_claim_until);
+        REQUIRE(committed.pending == "0");
+        REQUIRE(committed.max_pending == "1");
+        REQUIRE(committed.terminal_at);
+        REQUIRE(committed.retain_until);
+        terminal_at = std::stoll(*committed.terminal_at);
+        retain_until = std::stoll(*committed.retain_until);
+        REQUIRE(terminal_at > 0);
+        REQUIRE(terminal_at >= std::stoll(committed.accepted_at));
+        REQUIRE(retain_until == terminal_at + cancel.retention_ms);
+        REQUIRE(committed.facts == "0");
+        REQUIRE(committed.charges == "0");
+        REQUIRE(committed.outbox == "0");
+        REQUIRE(committed.attempts == "0");
+        REQUIRE(committed.journal == "0");
+        REQUIRE(committed.candidates == "0");
+        REQUIRE(committed.rows != before.rows);
+    }
+
+    const auto retried = (*direct)->cancel_command(cancel);
+    REQUIRE(std::holds_alternative<ConfirmedReceipt>(retried));
+    const auto& replay = std::get<ConfirmedReceipt>(retried);
+    REQUIRE(replay.replayed);
+    REQUIRE(replay.receipt.state == CommandState::cancelled);
+    REQUIRE(validate_retry(replay.receipt, admission.identity, admission.digest));
+    REQUIRE(replay.receipt.terminal_at);
+    REQUIRE(replay.receipt.retain_until);
+    REQUIRE(replay.receipt.terminal_at->value == terminal_at);
+    REQUIRE(replay.receipt.retain_until->value == retain_until);
+
+    const auto after = snapshot();
+    REQUIRE(unchanged(committed, after));
+    REQUIRE(after.pending == "0");
+    REQUIRE(after.task_state == "terminal");
+    REQUIRE(after.inbox_state == "cancelled");
+}

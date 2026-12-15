@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **受控命令取消**。`PostgresCellStore::cancel_command` 在 partition→stream→receipt→task 锁序下重验当前 epoch、生命周期与 actor ACL，仅在无 attempt、结果日志、候选、费用或 outbox 证据且无 hold/reconciliation 时原子写入 receipt/inbox cancelled 与 ready/claimed 任务 terminal，并释放受理条数/字节。`CellService::cancel_text_task` / `cancel_submitted_command` 及 `POST /v1/cell/streams/{stream}/model-tasks/{command}/cancel`、`POST /v1/cell/streams/{stream}/commands/{command}/cancel` 已接入；终态非 cancelled、in-flight、hold、缺失和越权分别返回 409/404/403。收紧终态安装 replay：仅 committed 回执可确认结果，终态任务必须具有逐字节相同的已安装 result。定向 `[cancel]` 5 个用例、122441 条断言通过；Release CTest 18/18、128.21 s（PG 66.78 s、fail-stop 0.04 s），Catch2 1034 个用例、1033 通过、1 个 Windows 符号链接权限跳过、17269692 条断言。未实现按执行期限自动收束或管理面代他人取消；schema 未改。
+
 - **发放字节上限**。`oly-provision` 的 `admission_accounts` 新增可选 `max_pending_bytes`，显式指定要求 schema14 的字节列和四个输入触发器；省略兼容旧摘要、保留已有上限且新账户不设字节上限。显式值进入独立摘要域，记录约定 `oly.authority.admission_bytes.v1`。新命令只读核对既有上限，重放不补建、不改写占用。真实进程验证 schema12 拒绝、迁移至 14 后 64 项混合发放、逆序重放、身份与账户上限冲突及触发器停用回滚。联合定向 43 个用例、773887 条断言，CLI 6.053 s，Release CTest 18/18、125.54 s（PG 67.29 s、fail-stop 0.05 s），Catch2 1030 个用例、1029 通过、1 个 Windows 符号链接权限跳过、16685662 条断言。
 
 - **受理字节预算与恢复**。0014 按实际写入的 inbox 与任务输入计量。条数和字节定向 9 个用例、732206 条断言，覆盖跨流竞争、任务超额回滚和终态归还。修正并行编写测试时 `require_pending` 参数数量不一致后，含发放切片的 Release CTest 18/18，130.22 s（PG 68.73 s），Catch2 1025 个用例，1024 通过，1 个 Windows 符号链接权限跳过，15860289 条断言。独立恢复测试 9/9，16.555 s，含迁移前条数占用和源库、恢复库逐回执核对。停写专用库完整逻辑恢复通过，迁移 1–14，19 张非空表，归档 10523113 字节。

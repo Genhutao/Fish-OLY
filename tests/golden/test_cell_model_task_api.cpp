@@ -533,3 +533,169 @@ TEST_CASE("Cell PG HTTP rejects oversized, malformed and unconfigured text tasks
     CHECK(unconfigured_inbox == 0);
 }
 
+TEST_CASE("Cell PG HTTP cancels pending commands before dispatch and rejects in-flight or committed cancellation",
+          "[integration][api][cell][model_task][cancel]") {
+    auto pg = PgFixture::open();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL task cancellation HTTP test skipped");
+    ApiFixture api{*pg, true};
+    api.create(pg->next_id<CommandId>());
+
+    const auto command = pg->next_id<CommandId>();
+    const auto request = api.task_request(command, "cancel this task", 32u);
+    const auto accepted = api.submit(request);
+    REQUIRE(accepted.at("state").as_string() == "accepted");
+    const auto task_id_text = std::string{accepted.at("task").at("id").as_string().c_str(),
+                                          accepted.at("task").at("id").as_string().size()};
+    const auto cancel_path = api.path("/model-tasks/" + command.str() + "/cancel");
+    const auto response = api.call(http::verb::post, cancel_path, {}, "pg-writer");
+    const auto cancelled = body_at(response, 200);
+    CHECK(cancelled.at("state").as_string() == "cancelled");
+    CHECK_FALSE(cancelled.at("replayed").as_bool());
+    CHECK(cancelled.at("tenant").as_string() == api.stream.tenant.str());
+    CHECK(cancelled.at("stream").as_string() == api.stream.stream.str());
+    require_evidence(cancelled.at("evidence").as_object());
+    const auto cancelled_receipt = cancelled.at("receipt").as_object();
+    CHECK(cancelled_receipt.at("state").as_string() == "cancelled");
+    CHECK(cancelled_receipt.at("principal").as_string() == api.creator.str());
+    CHECK(cancelled_receipt.at("action").as_string() == "model.text.generate");
+    CHECK(cancelled_receipt.at("command").as_string() == command.str());
+    CHECK(number(cancelled_receipt.at("terminal_at_ms")) >=
+          number(cancelled_receipt.at("accepted_at_ms")));
+    CHECK(number(cancelled_receipt.at("retain_until_ms")) >=
+          number(cancelled_receipt.at("terminal_at_ms")));
+
+    const auto replay = body_at(
+        api.call(http::verb::post, cancel_path, {}, "pg-writer"), 200);
+    CHECK(replay.at("replayed").as_bool());
+    CHECK(replay.at("receipt") == cancelled_receipt);
+
+    {
+        oly::test::cell_pg::Args args;
+        fill_task_args(args, api, command);
+        auto rows = oly::test::cell_pg::sql(pg->conn,
+            "SELECT r.state::text, i.state::text, t.state::text "
+            "FROM oly_cell.receipts r JOIN oly_cell.inbox i ON i.tenant_id=r.tenant_id "
+            "AND i.principal_id=r.principal_id AND i.stream_id=r.stream_id AND i.action=r.action "
+            "AND i.command_id=r.command_id JOIN oly_cell.tasks t ON t.tenant_id=r.tenant_id "
+            "AND t.stream_id=r.stream_id AND t.origin_principal_id=r.principal_id "
+            "AND t.origin_action=r.action AND t.origin_command_id=r.command_id "
+            "WHERE r.tenant_id=$1 AND r.stream_id=$2 AND r.principal_id=$3 AND r.action=$4 "
+            "AND r.command_id=$5", args);
+        REQUIRE(PQntuples(rows) == 1);
+        CHECK(oly::test::cell_pg::text(rows, 0, 0) == "cancelled");
+        CHECK(oly::test::cell_pg::text(rows, 0, 1) == "cancelled");
+        CHECK(oly::test::cell_pg::text(rows, 0, 2) == "terminal");
+    }
+
+    // Same command submission replays the cancelled terminal result, never dispatching again.
+    const auto resubmitted = api.submit(request, 200);
+    CHECK(resubmitted.at("state").as_string() == "cancelled");
+    CHECK(resubmitted.at("replayed").as_bool());
+    CHECK(resubmitted.at("receipt").as_object() == cancelled_receipt);
+    CHECK(resubmitted.at("task").at("state").as_string() == "terminal");
+    CHECK(count_rows(pg->conn, "tasks", api, command) == 1);
+
+    // A generic pending command cancellation uses the same atomic terminalization path.
+    const auto generic_command = pg->next_id<CommandId>();
+    const auto generic_task = api.task_request(generic_command, "generic cancel", 16u);
+    REQUIRE(api.submit(generic_task).at("state").as_string() == "accepted");
+    const auto generic_path =
+        api.path("/commands/" + generic_command.str() + "/cancel");
+    const auto generic_bad = api.call(http::verb::post, generic_path,
+                                      bj::object{{"action", "model.text.generate"}, {"extra", true}},
+                                      "pg-writer");
+    CHECK(generic_bad.result_int() == 400);
+    const auto generic = body_at(api.call(http::verb::post, generic_path,
+                                          bj::object{{"action", "model.text.generate"}},
+                                          "pg-writer"), 200);
+    CHECK(generic.at("state").as_string() == "cancelled");
+    CHECK(generic.at("receipt").at("action").as_string() == "model.text.generate");
+    CHECK(generic.at("receipt").at("principal").as_string() == api.creator.str());
+    CHECK_FALSE(generic.at("replayed").as_bool());
+
+    // Committed commands cannot be cancelled; they return the stable terminal conflict.
+    const auto message_command = pg->next_id<CommandId>();
+    const auto message = body_at(api.call(http::verb::post, api.path("/messages"),
+        bj::object{{"command", message_command.str()}, {"text", "committed"}}, "pg-writer"), 200);
+    CHECK(message.at("state").as_string() == "committed");
+    const auto terminal = body_at(api.call(http::verb::post,
+        api.path("/commands/" + message_command.str() + "/cancel"),
+        bj::object{{"action", "message.send"}}, "pg-writer"), 409);
+    CHECK(terminal.at("error").at("code").as_string() == "cell.command_terminal");
+
+    // Missing commands and revoked principals fail closed.
+    const auto missing = body_at(api.call(http::verb::post,
+        api.path("/commands/" + pg->next_id<CommandId>().str() + "/cancel"),
+        bj::object{{"action", "message.send"}}, "pg-writer"), 404);
+    CHECK(missing.at("error").at("code").as_string() == "cell.receipt_missing");
+    const auto bad_ulid = api.call(http::verb::post, api.path("/commands/not-a-ulid/cancel"),
+                                   bj::object{{"action", "message.send"}}, "pg-writer");
+    CHECK(bad_ulid.result_int() == 400);
+    const auto insufficient_scope = api.call(http::verb::post, generic_path,
+                                             bj::object{{"action", "model.text.generate"}},
+                                             "pg-reader");
+    CHECK(insufficient_scope.result_int() == 403);
+    const auto denied_acl = api.call(http::verb::post,
+        api.path("/commands/" + pg->next_id<CommandId>().str() + "/cancel"),
+        bj::object{{"action", "message.send"}}, "pg-denied-writer");
+    CHECK(denied_acl.result_int() == 403);
+
+    // Once a dispatch intent exists the command is in flight and cancellation is refused.
+    const auto inflight_command = pg->next_id<CommandId>();
+    const auto inflight_task = api.task_request(inflight_command, "in flight", 16u);
+    const auto inflight_accepted = api.submit(inflight_task);
+    const auto inflight_task_text =
+        std::string{inflight_accepted.at("task").at("id").as_string().c_str(),
+                    inflight_accepted.at("task").at("id").as_string().size()};
+    const auto inflight_task_id = cell::TaskId::from_string(inflight_task_text);
+    REQUIRE(inflight_task_id);
+
+    cell::PostgresStoreOptions store_options;
+    store_options.connection_string = pg->dsn;
+    store_options.connect_timeout_seconds = 10;
+    store_options.statement_timeout_ms = 30000;
+    store_options.lock_timeout_ms = 5000;
+    auto store = cell::PostgresCellStore::open(std::move(store_options));
+    REQUIRE(store);
+    const cell::UnixMillis claim_now{number(inflight_accepted.at("task").at("ready_at_ms"))};
+    const cell::UnixMillis claim_until{claim_now.value + 60000};
+    auto claims = (*store)->claim_due(cell::partition_for(api.stream), api.authority.epoch,
+                                      claim_now, claim_until, 64u);
+    REQUIRE(claims);
+    const cell::TaskClaim* claimed = nullptr;
+    for (const auto& claim : *claims) {
+        if (claim.task.id == *inflight_task_id && claim.task.stream == api.stream) {
+            claimed = &claim;
+            break;
+        }
+    }
+    REQUIRE(claimed != nullptr);
+    cell::TaskDispatchIntent intent;
+    intent.claim = {claimed->task.id, claimed->task.stream, api.authority.epoch,
+                    claimed->generation, claimed->task.attempt};
+    intent.supplier = "cancel-test";
+    intent.effect_key = "cancel-test-" + inflight_task_text;
+    intent.supplier_supports_idempotency = true;
+    auto dispatched = (*store)->begin_dispatch(intent);
+    REQUIRE(dispatched.observation == cell::TaskBoundaryObservation::confirmed);
+    const auto inflight = body_at(api.call(http::verb::post,
+        api.path("/model-tasks/" + inflight_command.str() + "/cancel"), {}, "pg-writer"), 409);
+    CHECK(inflight.at("error").at("code").as_string() == "cell.command_in_flight");
+    {
+        oly::test::cell_pg::Args args;
+        fill_task_args(args, api, inflight_command);
+        auto row = oly::test::cell_pg::sql(pg->conn,
+            "SELECT r.state::text, t.state::text, "
+            "(SELECT count(*) FROM oly_cell.task_attempts a WHERE a.tenant_id=t.tenant_id "
+            "AND a.task_id=t.task_id) FROM oly_cell.receipts r JOIN oly_cell.tasks t "
+            "ON t.tenant_id=r.tenant_id AND t.stream_id=r.stream_id "
+            "AND t.origin_principal_id=r.principal_id AND t.origin_action=r.action "
+            "AND t.origin_command_id=r.command_id WHERE r.tenant_id=$1 AND r.stream_id=$2 "
+            "AND r.principal_id=$3 AND r.action=$4 AND r.command_id=$5", args);
+        REQUIRE(PQntuples(row) == 1);
+        CHECK(oly::test::cell_pg::text(row, 0, 0) == "accepted");
+        CHECK(oly::test::cell_pg::text(row, 0, 1) == "dispatching");
+        CHECK(oly::test::cell_pg::integer(row, 0, 2) == 1);
+    }
+}
+

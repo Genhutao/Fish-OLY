@@ -160,6 +160,33 @@ struct SubmitTaskResult {
 };
 using SubmitTaskOutcome = std::variant<SubmitTaskResult, cell::NotCommitted, cell::UnknownCommit>;
 
+// Explicit cancellation of a caller-owned pending text task. Cancellation is allowed
+// only before any dispatch intent/attempt, result journal, candidate, charge or outbox
+// evidence exists. Repeating the exact key returns the stored cancelled receipt.
+struct CancelTextTaskRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId principal; // Authenticated original submitter; current write required.
+    oly::CommandId command;     // Original non-nil submission command.
+};
+struct CancelTextTaskResult {
+    cell::Receipt receipt;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+};
+using CancelTextTaskOutcome =
+    std::variant<CancelTextTaskResult, cell::NotCommitted, cell::UnknownCommit>;
+
+// Explicit cancellation of any caller-owned pending command (message, member change,
+// text task, ...) identified by its original action/command. Same safety boundary as
+// cancel_text_task: no attempt/journal/candidate/charge/outbox evidence may exist.
+struct CancelSubmittedCommandRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId principal;
+    std::string action;
+    oly::CommandId command;
+};
+using CancelCommandOutcome = CancelTextTaskOutcome;
+
 class CellService final {
 public:
     static Result<std::unique_ptr<CellService>> open(CellServiceOptions options);
@@ -186,6 +213,16 @@ public:
     // receipt and task; a different digest is an identity conflict. UnknownCommit is
     // returned unchanged and must be reconciled under the same command.
     SubmitTaskOutcome submit_text_task(const SubmitTextTaskRequest& request);
+
+    // Cancels a pending text task before any dispatch/result evidence exists. Requires
+    // the submitter's current message_write_permission and active stream/partition.
+    CancelTextTaskOutcome cancel_text_task(const CancelTextTaskRequest& request);
+
+    // Cancels a pending caller-owned command for an explicit action before any
+    // dispatch/result/candidate/charge/outbox evidence exists. Requires the principal's
+    // current message_write_permission, active partition and stream lifecycle.
+    CancelCommandOutcome cancel_submitted_command(
+        const CancelSubmittedCommandRequest& request);
 
     Result<cell::AuthorityRead> authority(const cell::StreamKey& stream, oly::PrincipalId reader,
                                           std::uint64_t required_permissions);

@@ -93,6 +93,29 @@ struct CellModelTaskAccepted {
 using CellModelTaskOutcome =
     std::variant<CellModelTaskAccepted, cell::NotCommitted, cell::UnknownCommit>;
 
+// Explicit cancellation of a caller-owned pending text task before dispatch/result evidence.
+struct CellModelTaskCancelRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId principal;
+    oly::CommandId command;
+};
+struct CellModelTaskCancelled {
+    cell::Receipt receipt;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+};
+using CellModelTaskCancelOutcome =
+    std::variant<CellModelTaskCancelled, cell::NotCommitted, cell::UnknownCommit>;
+
+// Explicit cancellation of any caller-owned pending command for an explicit action.
+struct CellCommandCancelRequest {
+    cell::StreamKey stream;
+    oly::PrincipalId principal;
+    std::string action;
+    oly::CommandId command;
+};
+using CellCommandCancelOutcome = CellModelTaskCancelOutcome;
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -115,6 +138,14 @@ public:
     // Optional for existing adapters; unsupported implementations must fail closed.
     virtual CellModelTaskOutcome submit_model_task(const CellModelTaskRequest&) {
         return cell::NotCommitted{err("cell.unsupported", "model tasks are not supported")};
+    }
+    // Optional for existing adapters; unsupported implementations must fail closed.
+    virtual CellModelTaskCancelOutcome cancel_model_task(const CellModelTaskCancelRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "model task cancellation is not supported")};
+    }
+    // Optional for existing adapters; unsupported implementations must fail closed.
+    virtual CellCommandCancelOutcome cancel_command(const CellCommandCancelRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "command cancellation is not supported")};
     }
     virtual Result<CellAuthority> authority(const cell::StreamKey& stream,
                                             oly::PrincipalId reader,
