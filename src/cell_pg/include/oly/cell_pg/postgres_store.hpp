@@ -63,6 +63,8 @@ struct AuthorityQuota {
 struct AuthorityAdmissionAccount {
     PrincipalId principal;
     std::int64_t max_pending{};
+    // Omission preserves existing limits and permits creation without a byte cap.
+    std::optional<std::int64_t> max_pending_bytes{};
 };
 struct AuthorityProvisionRequest {
     TenantId tenant;

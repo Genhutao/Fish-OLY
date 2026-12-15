@@ -6379,26 +6379,56 @@ bool provision_text_valid(std::string_view text, std::size_t limit) {
     return !text.empty() && text.size() <= limit && text.find('\0') == std::string_view::npos;
 }
 
+Result<void> require_admission_bytes_schema(PgConn& conn) {
+    auto result = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=14 "
+        "AND candidate='0014_admission_bytes') AND "
+        "(SELECT count(*) FROM pg_attribute WHERE NOT attisdropped AND atttypid='bigint'::regtype AND ("
+        "(attrelid=to_regclass('oly_cell.admission_accounts') AND attname IN ('pending_bytes','max_pending_bytes')) "
+        "OR (attrelid=to_regclass('oly_cell.receipts') AND attname='admission_bytes')))=3 AND "
+        "(SELECT count(*) FROM pg_trigger WHERE tgenabled IN ('O','A') AND ("
+        "(tgrelid=to_regclass('oly_cell.inbox') AND tgname IN ('inbox_admission_input','inbox_admission_guard')) "
+        "OR (tgrelid=to_regclass('oly_cell.tasks') AND tgname IN ('task_admission_input','task_admission_guard'))))=4");
+    if (!result) return unexpected(result.error());
+    auto ready = bool_at(result->get(), 0, 0);
+    if (!ready) return unexpected(ready.error());
+    if (!*ready) return unexpected(err("cell.schema_upgrade_required", "admission bytes require migration 0014"));
+    return {};
+}
+
 // The caller already holds the partition and issuer locks. Use at most two
-// parameterized statements regardless of the number of admission accounts.
+// parameterized statements for account creation and verification after capability checks.
 Result<void> provision_admission_accounts(PgConn& conn, const AuthorityProvisionRequest& request,
                                           bool replayed) {
     Params params;
     params.add_id(request.tenant);
     params.add_i32(static_cast<std::int32_t>(request.partition.value));
-    std::string accounts = "WITH desired(principal_id,max_pending) AS (VALUES ";
+    const bool bytes = std::ranges::any_of(request.admission_accounts, [](const auto& account) {
+        return account.max_pending_bytes.has_value();
+    });
+    if (bytes) {
+        auto ready = require_admission_bytes_schema(conn);
+        if (!ready) return unexpected(ready.error());
+    }
+    const std::string columns = bytes ? "principal_id,max_pending,max_pending_bytes" : "principal_id,max_pending";
+    std::string accounts = "WITH desired(" + columns + ") AS (VALUES ";
     for (const auto& account : request.admission_accounts) {
         const auto n = params.size();
         if (n != 2) accounts += ',';
-        accounts += "($" + std::to_string(n + 1) + "::bytea,$" + std::to_string(n + 2) + "::bigint)";
+        accounts += "($" + std::to_string(n + 1) + "::bytea,$" + std::to_string(n + 2) + "::bigint";
         params.add_id(account.principal);
         params.add_i64(account.max_pending);
+        if (bytes) {
+            accounts += ",$" + std::to_string(n + 3) + "::bigint";
+            params.add_optional_i64(account.max_pending_bytes);
+        }
+        accounts += ')';
     }
     accounts += ") ";
     if (!replayed) {
         const auto insert = accounts +
-            "INSERT INTO oly_cell.admission_accounts(tenant_id,partition_id,principal_id,max_pending) "
-            "SELECT $1::bytea,$2::integer,principal_id,max_pending FROM desired ORDER BY principal_id "
+            "INSERT INTO oly_cell.admission_accounts(tenant_id,partition_id," + columns + ") "
+            "SELECT $1::bytea,$2::integer," + columns + " FROM desired ORDER BY principal_id "
             "ON CONFLICT (tenant_id,partition_id,principal_id) DO NOTHING";
         auto created = exec_params(conn, insert.c_str(), params);
         if (!created) return unexpected(created.error());
@@ -6407,7 +6437,8 @@ Result<void> provision_admission_accounts(PgConn& conn, const AuthorityProvision
     // principals, so a complete match proves every requested limit is present.
     const auto verify = accounts +
         "SELECT 1 FROM oly_cell.admission_accounts a JOIN desired d "
-        "ON a.principal_id=d.principal_id AND a.max_pending=d.max_pending "
+        "ON a.principal_id=d.principal_id AND a.max_pending=d.max_pending " +
+        (bytes ? "AND (d.max_pending_bytes IS NULL OR a.max_pending_bytes=d.max_pending_bytes) " : "") +
         "WHERE a.tenant_id=$1::bytea AND a.partition_id=$2::integer "
         "ORDER BY a.principal_id FOR UPDATE OF a";
     auto rows = exec_params(conn, verify.c_str(), params);
@@ -6466,11 +6497,25 @@ Result<RequestDigest> digest_authority_provision(const AuthorityProvisionRequest
         provision_u64(bytes, accounts.size());
         PrincipalId previous;
         for (const auto& account : accounts) {
-            if (account.principal.is_nil() || account.principal == previous || account.max_pending < 0)
+            if (account.principal.is_nil() || account.principal == previous || account.max_pending < 0 ||
+                (account.max_pending_bytes && *account.max_pending_bytes < 0))
                 return unexpected(err("cell.invalid_authority", "invalid or duplicate admission account"));
             provision_id(bytes, account.principal);
             provision_u64(bytes, static_cast<std::uint64_t>(account.max_pending));
             previous = account.principal;
+        }
+        // Bind only explicit caps. In particular, zero is distinct from omission.
+        const auto capped = std::ranges::count_if(accounts, [](const auto& account) {
+            return account.max_pending_bytes.has_value();
+        });
+        if (capped != 0) {
+            provision_text(bytes, "oly.authority.admission_bytes.v1");
+            provision_u64(bytes, static_cast<std::uint64_t>(capped));
+            for (const auto& account : accounts) {
+                if (!account.max_pending_bytes) continue;
+                provision_id(bytes, account.principal);
+                provision_u64(bytes, static_cast<std::uint64_t>(*account.max_pending_bytes));
+            }
         }
     }
     return RequestDigest{1, sha256(bytes)};

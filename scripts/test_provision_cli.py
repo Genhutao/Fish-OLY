@@ -99,20 +99,24 @@ class ProvisionCli(unittest.TestCase):
         self.assertEqual(sql('SELECT count(*),min(max_pending),max(max_pending),sum(pending) '
                              'FROM oly_cell.admission_accounts;'), '64|0|9223372036854775807|0')
         # Exercise the database accounting triggers with a pending receipt/inbox pair.
-        sql(f"""BEGIN;
-            INSERT INTO oly_cell.stream_heads(tenant_id,stream_id,partition_id)
-              VALUES ({tenant},{stream},{partition});
-            WITH receipt AS (INSERT INTO oly_cell.receipts
-              (tenant_id,principal_id,stream_id,action,command_id,partition_id,identity_version,
-               issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,
-               digest_version,request_digest,state,required_permissions)
-              VALUES ({tenant},{stream},{stream},'fixture',{tenant},{partition},1,1,{now},{now+3600000},
-                      decode(repeat('01',32),'hex'),1,decode(repeat('02',32),'hex'),'accepted',1)
-              RETURNING *)
-            INSERT INTO oly_cell.inbox(tenant_id,principal_id,stream_id,action,command_id,
-                                      ready_at_ms,input_schema,canonical_input)
-              SELECT tenant_id,principal_id,stream_id,action,command_id,accepted_at_ms,1,'input' FROM receipt;
-            COMMIT;""")
+        sql(f'INSERT INTO oly_cell.stream_heads(tenant_id,stream_id,partition_id) '
+            f'VALUES ({tenant},{stream},{partition});')
+
+        def add_pending(principal):
+            sql(f"""BEGIN;
+                WITH receipt AS (INSERT INTO oly_cell.receipts
+                  (tenant_id,principal_id,stream_id,action,command_id,partition_id,identity_version,
+                   issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,
+                   digest_version,request_digest,state,required_permissions)
+                  VALUES ({tenant},{principal},{stream},'fixture',{tenant},{partition},1,1,{now},{now+3600000},
+                          decode(repeat('01',32),'hex'),1,decode(repeat('02',32),'hex'),'accepted',1)
+                  RETURNING *)
+                INSERT INTO oly_cell.inbox(tenant_id,principal_id,stream_id,action,command_id,
+                                          ready_at_ms,input_schema,canonical_input)
+                  SELECT tenant_id,principal_id,stream_id,action,command_id,accepted_at_ms,1,'input' FROM receipt;
+                COMMIT;""")
+
+        add_pending(stream)
         snapshot = 'SELECT principal_id,max_pending,pending,xmin FROM oly_cell.admission_accounts ORDER BY 1;'
         before = sql(snapshot)
         self.assertEqual(sql(f'SELECT pending FROM oly_cell.admission_accounts WHERE principal_id={stream};'), '1')
@@ -126,3 +130,59 @@ class ProvisionCli(unittest.TestCase):
             self.invoke(dict(request, admission_accounts=invalid), 'error', 'provision.invalid_config')
         self.assertEqual(sql('SELECT count(*) FROM oly_cell.authority_provisions;'), '2')
         self.assertEqual(sql(snapshot), before)
+
+        # Use fresh principals so explicit limits never depend on changing an existing account.
+        mixed = [dict(principal=str(i).zfill(26), max_pending=i) for i in range(100, 164)]
+        mixed[0]['max_pending_bytes'] = 0
+        mixed[1]['max_pending_bytes'] = 2**63 - 1
+        byte_request = dict(base, command='7'.zfill(26), admission_accounts=mixed)
+        self.invoke(byte_request, 'not_committed', 'cell.schema_upgrade_required')
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.authority_provisions;'), '2')
+        self.assertEqual(sql(snapshot), before)
+
+        migrate(13, 14)
+        byte_snapshot = ('SELECT principal_id,max_pending,pending,max_pending_bytes,pending_bytes,xmin '
+                         'FROM oly_cell.admission_accounts ORDER BY 1;')
+        before_upgrade_request = sql(byte_snapshot)
+        for table, trigger in [('inbox', 'inbox_admission_input'), ('tasks', 'task_admission_input'),
+                               ('inbox', 'inbox_admission_guard'), ('tasks', 'task_admission_guard')]:
+            with self.subTest(trigger=trigger):
+                sql(f'ALTER TABLE oly_cell.{table} DISABLE TRIGGER {trigger};')
+                try:
+                    self.invoke(byte_request, 'not_committed', 'cell.schema_upgrade_required')
+                    self.assertEqual(sql('SELECT count(*) FROM oly_cell.authority_provisions;'), '2')
+                    self.assertEqual(sql(byte_snapshot), before_upgrade_request)
+                finally:
+                    sql(f'ALTER TABLE oly_cell.{table} ENABLE TRIGGER {trigger};')
+
+        self.invoke(byte_request, 'provisioned')
+        # Text suffixes 100 and 101 map to these byte prefixes under project v1.
+        zero = "decode('0020'||repeat('00',14),'hex')"
+        max_bytes_principal = "decode('8020'||repeat('00',14),'hex')"
+        self.assertEqual(sql(f"""SELECT count(*),count(max_pending_bytes),sum(pending_bytes),
+                                     count(*) FILTER (WHERE principal_id={zero} AND max_pending_bytes=0),
+                                     count(*) FILTER (WHERE principal_id={max_bytes_principal}
+                                                      AND max_pending_bytes=9223372036854775807)
+                                FROM oly_cell.admission_accounts;"""), '128|2|0|1|1')
+        self.assertEqual(sql(f'SELECT pending,pending_bytes FROM oly_cell.admission_accounts '
+                             f'WHERE principal_id={stream};'), '1|0')
+        add_pending(max_bytes_principal)
+        self.assertEqual(sql(f'SELECT pending,pending_bytes FROM oly_cell.admission_accounts '
+                             f'WHERE principal_id={max_bytes_principal};'), '1|5')
+        metered = sql(byte_snapshot)
+        self.invoke(dict(byte_request, admission_accounts=mixed[::-1]), 'replayed')
+        changed_bytes = dict(byte_request, admission_accounts=[dict(mixed[0], max_pending_bytes=1), *mixed[1:]])
+        self.invoke(changed_bytes, 'not_committed', 'cell.identity_conflict')
+        self.invoke(dict(changed_bytes, command='8'.zfill(26)), 'not_committed', 'cell.admission_quota_conflict')
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.authority_provisions;'), '3')
+        self.assertEqual(sql(byte_snapshot), metered)
+
+        # Presence belongs to command identity. A new command skips comparison for omitted limits
+        # even when another item in the same batch explicitly requests a byte limit.
+        for index, command in [(0, '9'), (1, '10')]:
+            omitted = [dict(item) for item in mixed]
+            del omitted[index]['max_pending_bytes']
+            self.invoke(dict(byte_request, admission_accounts=omitted), 'not_committed', 'cell.identity_conflict')
+            self.invoke(dict(base, command=command.zfill(26), admission_accounts=omitted), 'provisioned')
+            self.assertEqual(sql(byte_snapshot), metered)
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.authority_provisions;'), '5')

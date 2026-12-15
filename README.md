@@ -156,9 +156,11 @@ oly-provision --config provision.json
 | 数组 | 每次发放的独立上限 | 账户约束 |
 |---|---|---|
 | `quotas` | 必填，可为 `[]`，最多 64 项 | `(principal, unit)` 唯一，`limit_amount` 为费用额度 |
-| `admission_accounts` | 可选，最多 64 项 | 每项仅含非 nil 且数组内唯一的 `principal` 和 `max_pending`，后者范围为 `0..9223372036854775807` |
+| `admission_accounts` | 可选，最多 64 项 | 必填非 nil 且唯一的 `principal` 和 `max_pending`，可选 `max_pending_bytes`。两个上限均为 `0..9223372036854775807` 的整数 |
 
 示例为同一主体发放 1000 credit，允许最多 8 条已计量命令同时待完成。`max_pending: 0` 仍创建账户，拒绝需要占用额度的新受理。省略账户不会删除既有配置。
+
+迁移到 0014 后，可在同一项中增加 `"max_pending_bytes": 1048576`，把待处理输入限制为 1 MiB。省略时，新账户不设字节上限，已有账户保留原值。显式指定时必须与已有上限完全一致，不能借发放调整上限。JSON `null` 无效。
 
 分区、签发者、两类账户与发放记录在同一事务内提交，任一冲突整笔回滚。数组重排不改变摘要。同一发放命令增删账户或改变上限会返回 `cell.identity_conflict`。新命令只能创建缺失账户或核对相同上限，重放只核对原请求中的账户。受理上限不符或重放时账户缺失返回 `cell.admission_quota_conflict`，不自动修复。两种路径都保留 `pending` 和费用账户的 `used/reserved`。旧 issuer 的 NULL fingerprint 仍按 `cell.issuer_unverified` 拒绝。
 

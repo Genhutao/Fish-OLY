@@ -223,8 +223,10 @@ inline Config parse_config(std::string_view input) {
         auto& entries = request.admission_accounts;
         entries.reserve(accounts->as_array().size());
         for (const auto& account : accounts->as_array()) {
-            const auto& obj = object(account, {"principal", "max_pending"});
+            const auto& obj = object(account, {"principal", "max_pending"}, {"max_pending_bytes"});
             entries.push_back({id<PrincipalId>(field(obj, "principal")), integer(field(obj, "max_pending"), 0)});
+            if (const auto* bytes = obj.if_contains("max_pending_bytes"))
+                entries.back().max_pending_bytes = integer(*bytes, 0);
         }
     }
     validate(request);

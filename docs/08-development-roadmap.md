@@ -29,7 +29,7 @@
 - **任务执行域**：`e569a84` 已提交独立 TaskStorageWorker、runner 异常收尾与 owned handoff；宿主须消费 stop report，交接不 durable、join 不代表业务完成，生产模型任务仍未接线。执行/发布契约见 07 §4.5。
 - **线程预算与库入口**：`d6509e6` 已提交 `cell_io`、`strict_read`、`task_storage` 预算及 API library 的 `cell.io_threads <= 64` 校验。
 - **受控权威发放**。`705a036` 的 schema5 原子发放覆盖 partition、issuer 与费用账户。`1b1c91f` 严格 CLI 当轮通过 9 个用例/208 条断言及真实 exe 29 项。受理账户发放的独立验证见 09。
-- **受理账户发放（组件已验收）**。`oly-provision` 保持配置 schema 1。省略 `admission_accounts` 或传 `[]` 兼容数据库 schema5 和旧 v1 摘要，非空要求 schema12。`quotas` 和 `admission_accounts` 各最多 64 项。已验证乱序重放、同命令异摘要优先拒绝、重放缺行或上限冲突时不修复、并发冲突原子回滚，以及 COMMIT 回复丢失后按原命令核对。重放和新命令核对均保留 `pending` 与费用消耗。详见 [07 §8.2](07-vnext-architecture.md#82-生产装配与配置) 和 [发放示例](../README.md#受控权威发放)。
+- **受理账户发放（组件已验收）**。`oly-provision` 保持配置 schema 1。省略 `admission_accounts` 或传 `[]` 兼容数据库 schema5 和旧 v1 摘要，非空要求 schema12，显式 `max_pending_bytes` 要求 schema14。`quotas` 和 `admission_accounts` 各最多 64 项。已验证乱序重放、同命令异摘要优先拒绝、重放缺行或上限冲突时不修复、并发冲突原子回滚、字节上限混合发放，以及 COMMIT 回复丢失后按原命令核对。重放和新命令核对均保留 `pending` 与费用消耗。详见 [07 §8.2](07-vnext-architecture.md#82-生产装配与配置) 和 [发放示例](../README.md#受控权威发放)。
 - **逻辑恢复**：`7df20d6` 的逻辑恢复工具与 `314148f` 的 schema6 fixture 扩展已提交；source migration 1–6、15 张表全非空（journal 126 行）、归档 1155000 bytes 的恢复比较通过。fixture 7/7 覆盖 retained/installed 两态、sequence 与实际 FK 负例。完整证据见 09，不覆盖 HA/PITR、外部 keyring 或 role。
 - **N3 记忆组件切片**：`52b441a` 已提交 scoped 稳定 MemoryId 注册与 legacy 映射；`89f8db4` 修复部分插入的异常原子性，当前定向 10 个用例/484 条断言通过；`c0536b0` 已提交版本化 Edit/Delete/PinImportance/Restore 审阅组件，定向 11 个用例/638 条断言通过；两组件合计 21 个用例/1122 条断言。组件未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交；N3 未完成。
 - **启动配置**：`e5143c9` 已提交 `server_main` 的 query/pool 环境配置，Release 编译与 24 项实际启动边界校验通过；具体变量与范围见 README。
@@ -63,7 +63,7 @@
 
 - **候选核对与恢复索引**。schema11 新增按分区和完整结果键排序的未确认后继索引，运行时仍兼容 schema10。交接核对可显式要求精确 root 证明，已验证原批次永久禁止与同身份后继安装可区分。该报告没有所有权释放或文件退役权限。
 
-- **受理额度**。schema12 按租户、分区、主体限制未终态命令数。已受理工作在收费失败、换主和提交不确定期间继续占用，直至回执终态。发放账户不会追溯计量历史积压。schema14 另计回执未终态期间的 inbox 与任务输入字节，恢复时按完整键重算。既有积压的核对、在线调额与账户退役、控制命令保留容量和失效命令的最终收束仍待解决。
+- **受理额度**。schema12 按租户、分区、主体限制未终态命令数。已受理工作在收费失败、换主和提交不确定期间继续占用，直至回执终态。发放账户不会追溯计量历史积压。schema14 另计回执未终态期间的 inbox 与任务输入字节，恢复时按完整键重算；`oly-provision` 可显式配置可选 `max_pending_bytes`，省略保留既有上限。既有积压的核对、在线调额与账户退役、控制命令保留容量和失效命令的最终收束仍待解决。
 
 - **宿主运行中移交**。已支持独立的单项移交与关停合并收尾，验证停止竞态、同 ID 重试、真实 PG 单槽恢复和两份快照重开。文件退役仍需独立证明。
 

@@ -1,5 +1,5 @@
 // Real PostgreSQL tests require OLY_PG_DSN pointing at a disposable integration database.
-// Original tests expect 0001..0005. Admission provisioning loads missing migrations after 0001 through 0012.
+// Original tests expect 0001..0005. Admission tests load missing migrations through 0012 or 0014.
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -12,12 +12,15 @@
 
 #include <algorithm>
 #include <barrier>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -77,23 +80,29 @@ void require_rejected(const AuthorityProvisionOutcome& outcome, const std::strin
     REQUIRE(std::holds_alternative<NotCommitted>(outcome));
     REQUIRE(std::get<NotCommitted>(outcome).reason.code == code);
 }
-void ensure_admission_schema(PGconn* conn) {
+enum class AdmissionSchema { none, quota, bytes };
+void ensure_admission_schema(PGconn* conn, AdmissionSchema schema) {
     REQUIRE(scalar(conn, "SELECT count(*) FROM oly_cell.schema_migrations WHERE version=1 "
                          "AND candidate='0001_cell_kernel_v1'") == 1);
     const char* root = std::getenv("OLY_SOURCE_ROOT");
-    for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
-                             "0004_task_recovery_scan", "0005_authority_provision",
-                             "0006_task_result_journal", "0007_task_install_candidates",
-                             "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
-                             "0010_task_candidate_successor_installation",
-                             "0011_task_successor_recovery_index", "0012_admission_quota"}) {
+    const auto load = [&](const char* name) {
         if (scalar(conn, std::string("SELECT count(*) FROM oly_cell.schema_migrations WHERE candidate='") +
-                         name + "'") == 1) continue;
+                         name + "'") == 1) return;
         INFO("required migration: " << name);
         std::ifstream file(std::string(root && *root ? root : ".") + "/schema/" + name + ".sql",
                            std::ios::binary);
         REQUIRE(file.good());
         sql(conn, std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()});
+    };
+    for (const auto* name : {"0002_task_runner_dispatch_guard", "0003_dispatch_authorization",
+                             "0004_task_recovery_scan", "0005_authority_provision",
+                             "0006_task_result_journal", "0007_task_install_candidates",
+                             "0008_task_candidate_prevention", "0009_task_candidate_successor_proposals",
+                             "0010_task_candidate_successor_installation",
+                             "0011_task_successor_recovery_index", "0012_admission_quota"}) load(name);
+    if (schema == AdmissionSchema::bytes) {
+        load("0013_synchronous_genesis");
+        load("0014_admission_bytes");
     }
 }
 
@@ -103,14 +112,15 @@ struct Fixture {
     AuthorityProvisionRequest request;
     bool retain_stream{}; // ACLs cannot be deleted and receipts must outlive their admission window.
 
-    static std::unique_ptr<Fixture> open(bool admission = false) {
+    static std::unique_ptr<Fixture> open(AdmissionSchema schema = AdmissionSchema::none) {
         const char* dsn = std::getenv("OLY_PG_DSN");
         if (!dsn || !*dsn) return nullptr;
         auto fixture = std::make_unique<Fixture>();
         fixture->connection.reset(PQconnectdb(dsn));
         REQUIRE(fixture->connection);
         REQUIRE(PQstatus(fixture->connection.get()) == CONNECTION_OK);
-        if (admission) ensure_admission_schema(fixture->connection.get());
+        const bool admission = schema != AdmissionSchema::none;
+        if (admission) ensure_admission_schema(fixture->connection.get(), schema);
         REQUIRE(scalar(fixture->connection.get(),
             "SELECT count(*) FROM oly_cell.schema_migrations WHERE version=5 "
             "AND candidate='0005_authority_provision'") == 1);
@@ -140,6 +150,11 @@ struct Fixture {
         REQUIRE(scalar(connection.get(), "SELECT count(*) FROM oly_cell.admission_accounts WHERE " +
             admission_scope(principal) + " AND max_pending=" + std::to_string(limit) +
             " AND pending=" + std::to_string(pending)) == 1);
+    }
+    void require_bytes(PrincipalId principal, std::optional<std::int64_t> limit, std::int64_t pending) const {
+        REQUIRE(scalar(connection.get(), "SELECT count(*) FROM oly_cell.admission_accounts WHERE " +
+            admission_scope(principal) + " AND max_pending_bytes IS NOT DISTINCT FROM " +
+            (limit ? std::to_string(*limit) : "NULL") + " AND pending_bytes=" + std::to_string(pending)) == 1);
     }
     ~Fixture() {
         store.reset();
@@ -299,9 +314,83 @@ TEST_CASE("authority digest accepts 64 admission principals and rejects invalid 
     invalid();
 }
 
+TEST_CASE("omitted byte limits retain the exact count-only v1 authority digest",
+          "[cell_pg][unit][admission_byte_provision][provision]") {
+    auto request = request_for_test();
+    request.tenant = TenantId::from_bytes(numbered_id(1));
+    request.command = CommandId::from_bytes(numbered_id(2));
+    request.cell = CellId::from_bytes(numbered_id(3));
+    request.quotas.clear();
+    request.admission_accounts = {{principal_for(5), 7}, {principal_for(4), 0}};
+    REQUIRE_FALSE(request.admission_accounts.front().max_pending_bytes.has_value());
+
+    // Independent v1 fixture: the final byte belongs to the last max_pending.
+    std::vector<std::byte> bytes;
+    const auto u64 = [&](std::uint64_t value) {
+        for (int shift = 56; shift >= 0; shift -= 8)
+            bytes.push_back(static_cast<std::byte>((value >> shift) & 0xff));
+    };
+    const auto text = [&](std::string_view value) {
+        u64(value.size());
+        for (const auto c : value) bytes.push_back(static_cast<std::byte>(c));
+    };
+    const auto id = [&](unsigned n) {
+        const auto raw = numbered_id(n);
+        bytes.insert(bytes.end(), raw.begin(), raw.end());
+    };
+    text("oly.authority.issuer-key.v1");
+    id(1); u64(1);
+    bytes.insert(bytes.end(), 32, std::byte{0x65});
+    const auto fingerprint = sha256(bytes);
+    bytes.clear();
+    text("oly.authority.provision.v1");
+    id(1); u64(17); id(2); id(3); u64(1); u64(1);
+    text("test/provision-key");
+    u64(1000); u64(100000); u64(5000);
+    bytes.insert(bytes.end(), fingerprint.bytes.begin(), fingerprint.bytes.end());
+    u64(0); // monetary quotas
+    text("oly.authority.admission_accounts.v1");
+    u64(2);
+    id(4); u64(0);
+    id(5); u64(7);
+    const auto digest = digest_authority_provision(request);
+    REQUIRE(digest);
+    REQUIRE(digest->version == 1);
+    REQUIRE(digest->hash == sha256(bytes));
+}
+
+TEST_CASE("authority digest binds optional full-width byte limits to sorted admission principals",
+          "[cell_pg][unit][admission_byte_provision][provision]") {
+    auto request = request_for_test();
+    request.admission_accounts = {{principal_for(3), 7}, {principal_for(1), 7}, {principal_for(2), 7}};
+    const auto digest = [&] {
+        const auto result = digest_authority_provision(request);
+        REQUIRE(result);
+        return *result;
+    };
+    const auto omitted = digest();
+    auto& accounts = request.admission_accounts;
+    accounts[0].max_pending_bytes = 0;
+    const auto zero = digest();
+    REQUIRE(zero != omitted);
+    accounts[1].max_pending_bytes = 9;
+    const auto low = digest();
+    accounts[1].max_pending_bytes = (std::int64_t{1} << 32) + 9;
+    const auto high = digest();
+    REQUIRE(high != low);
+    std::reverse(accounts.begin(), accounts.end());
+    REQUIRE(digest() == high);
+    std::swap(accounts[0].max_pending_bytes, accounts[2].max_pending_bytes);
+    REQUIRE(digest() != high); // Move explicit zero to the previously omitted principal.
+    accounts[1].max_pending_bytes = -1;
+    const auto invalid = digest_authority_provision(request);
+    REQUIRE_FALSE(invalid);
+    REQUIRE(invalid.error().code == "cell.invalid_authority");
+}
+
 TEST_CASE("admission provisioning commits all accounts and enforces the original command on replay",
           "[integration][cell_pg][provision][admission_provision]") {
-    auto f = Fixture::open(true);
+    auto f = Fixture::open(AdmissionSchema::quota);
     if (!f) SKIP("OLY_PG_DSN not configured");
     auto& request = f->request;
     const auto a = principal_for(1);
@@ -353,7 +442,7 @@ TEST_CASE("admission provisioning commits all accounts and enforces the original
 
 TEST_CASE("admission provisioning rolls back earlier accounts, quotas, issuer and claim on conflict",
           "[integration][cell_pg][provision][admission_provision]") {
-    auto f = Fixture::open(true);
+    auto f = Fixture::open(AdmissionSchema::quota);
     if (!f) SKIP("OLY_PG_DSN not configured");
     auto& request = f->request;
     const auto a = principal_for(1);
@@ -385,7 +474,7 @@ TEST_CASE("admission provisioning rolls back earlier accounts, quotas, issuer an
 
 TEST_CASE("concurrent admission provisions with reversed overlapping accounts commit only one command",
           "[integration][cell_pg][provision][admission_provision]") {
-    auto f = Fixture::open(true);
+    auto f = Fixture::open(AdmissionSchema::quota);
     if (!f) SKIP("OLY_PG_DSN not configured");
     auto& first = f->request;
     auto second = first;
@@ -441,9 +530,75 @@ TEST_CASE("concurrent admission provisions with reversed overlapping accounts co
     require_winner_only();
 }
 
-TEST_CASE("admission provisioning preserves a metered pending receipt across replay and a fresh command",
-          "[integration][cell_pg][provision][admission_provision]") {
-    auto f = Fixture::open(true);
+TEST_CASE("schema 14 provisions mixed byte limits and replays them in reverse order",
+          "[integration][cell_pg][admission_byte_provision][provision]") {
+    auto f = Fixture::open(AdmissionSchema::bytes);
+    if (!f) SKIP("OLY_PG_DSN not configured");
+    auto& request = f->request;
+    const auto a = principal_for(1);
+    const auto b = principal_for(2);
+    const auto c = principal_for(3);
+    constexpr auto limit = (std::int64_t{1} << 32) + 9;
+    request.admission_accounts = {{c, 3, limit}, {a, 1}, {b, 2, 0}};
+    auto invalid = request;
+    invalid.admission_accounts.front().max_pending_bytes = -1;
+    require_rejected(f->store->provision_authority(invalid), "cell.invalid_authority");
+    REQUIRE(f->count("authority_provisions") == 0);
+    REQUIRE(f->count("admission_accounts") == 0);
+
+    const auto require_original = [&] {
+        REQUIRE(f->count("authority_provisions") == 1);
+        REQUIRE(f->count("admission_accounts") == 3);
+        f->require_account(a, 1, 0);
+        f->require_account(b, 2, 0);
+        f->require_account(c, 3, 0);
+        f->require_bytes(a, std::nullopt, 0);
+        f->require_bytes(b, 0, 0);
+        f->require_bytes(c, limit, 0);
+    };
+    require_provisioned(f->store->provision_authority(request), request, false);
+    require_original();
+    auto retry = request;
+    std::reverse(retry.admission_accounts.begin(), retry.admission_accounts.end());
+    require_provisioned(f->store->provision_authority(retry), request, true);
+    require_original();
+
+    auto changed = request;
+    changed.admission_accounts[0].max_pending_bytes = 9;
+    require_rejected(f->store->provision_authority(changed), "cell.identity_conflict");
+    changed = request;
+    changed.admission_accounts[2].max_pending_bytes.reset();
+    require_rejected(f->store->provision_authority(changed), "cell.identity_conflict");
+    changed = request;
+    changed.admission_accounts[1].max_pending_bytes = 0;
+    require_rejected(f->store->provision_authority(changed), "cell.identity_conflict");
+    require_original();
+
+    // A fresh command cannot install even a zero limit over an existing NULL.
+    changed.command = CommandId::from_bytes(request.cell.bytes());
+    require_rejected(f->store->provision_authority(changed), "cell.admission_quota_conflict");
+    require_original();
+    sql(f->connection.get(), "UPDATE oly_cell.admission_accounts SET max_pending_bytes=17 WHERE " +
+        f->admission_scope(a));
+    require_provisioned(f->store->provision_authority(retry), request, true);
+    f->require_bytes(a, 17, 0);
+    retry.command = changed.command;
+    require_provisioned(f->store->provision_authority(retry), retry, false);
+    f->require_bytes(a, 17, 0);
+
+    // An explicit limit must still match on replay, even when only the high bits drift.
+    sql(f->connection.get(), "UPDATE oly_cell.admission_accounts SET max_pending_bytes=9 WHERE " +
+        f->admission_scope(c));
+    require_rejected(f->store->provision_authority(request), "cell.admission_quota_conflict");
+    f->require_bytes(c, 9, 0);
+    f->require_bytes(b, 0, 0);
+    f->require_bytes(a, 17, 0);
+    REQUIRE(f->count("authority_provisions") == 2);
+}
+
+namespace {
+void check_pending_receipt(AdmissionSchema schema) {
+    auto f = Fixture::open(schema);
     if (!f) SKIP("OLY_PG_DSN not configured");
     auto& request = f->request;
     UlidFactory ids;
@@ -461,6 +616,8 @@ TEST_CASE("admission provisioning preserves a metered pending receipt across rep
     request.signing_key.max_window_ms = 120000;
     const auto principal = request.quotas.front().principal;
     request.admission_accounts = {{principal, 1}, {principal_for(2), 3}};
+    const bool bytes = schema == AdmissionSchema::bytes;
+    if (bytes) request.admission_accounts.front().max_pending_bytes = 64;
     require_provisioned(f->store->provision_authority(request), request, false);
     const auto scope = sql_id(stream.tenant) + "," + sql_id(stream.stream) + ",";
     sql(f->connection.get(), "INSERT INTO oly_cell.stream_heads "
@@ -478,7 +635,7 @@ TEST_CASE("admission provisioning preserves a metered pending receipt across rep
         REQUIRE(identity);
         AdmissionRequest admission;
         admission.identity = *identity;
-        admission.canonical_input = {std::byte{0x42}};
+        admission.canonical_input = {std::byte{0x42}, std::byte{0x00}, std::byte{0x43}};
         admission.digest = {request_digest_version, sha256(admission.canonical_input)};
         admission.guard = guard;
         admission.now = UnixMillis{now};
@@ -488,15 +645,33 @@ TEST_CASE("admission provisioning preserves a metered pending receipt across rep
     REQUIRE(std::holds_alternative<ConfirmedReceipt>(first));
     const auto& receipt = std::get<ConfirmedReceipt>(first).receipt;
     REQUIRE(receipt.state == CommandState::accepted);
-    f->require_account(principal, 1, 1);
+    const auto require_pending = [&] {
+        f->require_account(principal, 1, 1);
+        if (bytes) f->require_bytes(principal, 64, 3);
+    };
+    require_pending();
 
     auto retry = request;
     std::reverse(retry.admission_accounts.begin(), retry.admission_accounts.end());
     require_provisioned(f->store->provision_authority(retry), request, true);
-    f->require_account(principal, 1, 1);
+    require_pending();
     retry.command = CommandId::from_bytes(ids.next().bytes());
     require_provisioned(f->store->provision_authority(retry), retry, false);
-    f->require_account(principal, 1, 1);
+    require_pending();
+    if (bytes) {
+        retry.admission_accounts.back().max_pending_bytes = 65;
+        require_rejected(f->store->provision_authority(retry), "cell.identity_conflict");
+        require_pending();
+        retry.command = CommandId::from_bytes(ids.next().bytes());
+        require_rejected(f->store->provision_authority(retry), "cell.admission_quota_conflict");
+        REQUIRE(f->count("authority_provisions") == 2);
+        require_pending();
+        retry.admission_accounts.back().max_pending_bytes.reset();
+        require_provisioned(f->store->provision_authority(retry), retry, false);
+        require_pending();
+        require_provisioned(f->store->provision_authority(retry), retry, true);
+        require_pending();
+    }
     f->require_account(principal_for(2), 3, 0);
     const auto blocked = admit();
     REQUIRE(std::holds_alternative<NotCommitted>(blocked));
@@ -514,6 +689,18 @@ TEST_CASE("admission provisioning preserves a metered pending receipt across rep
     terminal.retain_until = UnixMillis{now + 86400000};
     REQUIRE(std::holds_alternative<ConfirmedReceipt>(f->store->commit(terminal)));
     f->require_account(principal, 1, 0);
+    if (bytes) f->require_bytes(principal, 64, 0);
+}
+} // namespace
+
+TEST_CASE("admission provisioning preserves a metered pending receipt across replay and a fresh command",
+          "[integration][cell_pg][provision][admission_provision]") {
+    check_pending_receipt(AdmissionSchema::quota);
+}
+
+TEST_CASE("schema 14 preserves existing byte limits and metered input across provisions and conflicts",
+          "[integration][cell_pg][admission_byte_provision][provision]") {
+    check_pending_receipt(AdmissionSchema::bytes);
 }
 
 TEST_CASE("authority provision first commit and replay preserve quota consumption",

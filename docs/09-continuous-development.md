@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **发放字节上限**。`oly-provision` 的 `admission_accounts` 新增可选 `max_pending_bytes`，显式指定要求 schema14 的字节列和四个输入触发器；省略兼容旧摘要、保留已有上限且新账户不设字节上限。显式值进入独立摘要域，记录约定 `oly.authority.admission_bytes.v1`。新命令只读核对既有上限，重放不补建、不改写占用。真实进程验证 schema12 拒绝、迁移至 14 后 64 项混合发放、逆序重放、身份与账户上限冲突及触发器停用回滚。联合定向 43 个用例、773887 条断言，CLI 6.053 s，Release CTest 18/18、125.54 s（PG 67.29 s、fail-stop 0.05 s），Catch2 1030 个用例、1029 通过、1 个 Windows 符号链接权限跳过、16685662 条断言。
+
 - **受理字节预算与恢复**。0014 按实际写入的 inbox 与任务输入计量。条数和字节定向 9 个用例、732206 条断言，覆盖跨流竞争、任务超额回滚和终态归还。修正并行编写测试时 `require_pending` 参数数量不一致后，含发放切片的 Release CTest 18/18，130.22 s（PG 68.73 s），Catch2 1025 个用例，1024 通过，1 个 Windows 符号链接权限跳过，15860289 条断言。独立恢复测试 9/9，16.555 s，含迁移前条数占用和源库、恢复库逐回执核对。停写专用库完整逻辑恢复通过，迁移 1–14，19 张非空表，归档 10523113 字节。
 
 - **受理账户原子发放**。发放定向 29 个用例、1619 条断言通过，包含重叠账户反序竞争、丢失 COMMIT 回复和保留已占额度。`scripts/test_provision_cli.py` 在全新 UUID 数据库用真实进程验证 schema5 旧摘要与冲突优先级、升级到 0012、逐个停用三个触发器后的拒绝和回滚、64 项发放、非零占用逆序重放、配置错误与退出码 0/2/3，核对两个输出通道。夹具已按项目 v1 的 ID 位序修正。设置 `OLY_PROVISION_TEST_EXE`、`OLY_N4_PG_BIN` 和专用回环 `OLY_N4_INTEGRATION_DSN` 后运行 `python -I -B -m unittest discover -s scripts -p test_provision_cli.py -v`。测试保留新库。
