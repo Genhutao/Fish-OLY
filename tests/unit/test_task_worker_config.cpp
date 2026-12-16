@@ -1,0 +1,273 @@
+#include <oly/app/task_worker_config.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace {
+
+namespace tw = oly::app::task_worker;
+using Env = std::map<std::string, std::string, std::less<>>;
+
+struct Lookup {
+    const Env& values;
+    std::optional<std::string_view> operator()(const std::string_view name) const {
+        const auto it = values.find(name);
+        if (it == values.end()) return std::nullopt;
+        return std::string_view{it->second};
+    }
+};
+
+Env base_env() {
+    return {
+        {"OLY_CELL_DSN", "postgresql://user:secret@localhost/oly"},
+        {"OLY_CELL_PARTITION", "7"},
+        {"OLY_CELL_OWNER_EPOCH", "3"},
+        {"OLY_TEXT_TASK_PROVIDER", "openai-http-text"},
+        {"OLY_TEXT_TASK_MODEL", "gpt-4o-mini"},
+        {"OLY_TEXT_TASK_CONFIG_VERSION", "cfg-v1"},
+        {"OLY_LLM_HOST", "127.0.0.1"},
+    };
+}
+
+tw::Config parse(const Env& env) { return tw::parse_config(Lookup{env}); }
+
+void reject_values(const char* const name,
+                   const std::initializer_list<const char*> values) {
+    for (const char* const value : values) {
+        auto env = base_env();
+        env[name] = value;
+        INFO(name << "=" << value);
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+    }
+}
+
+} // namespace
+
+TEST_CASE("task worker configuration defaults are strict and production-safe",
+          "[unit][app][task_worker]") {
+    const auto config = parse(base_env());
+    REQUIRE(config.cell_dsn == "postgresql://user:secret@localhost/oly");
+    REQUIRE(config.cell_partition == std::uint32_t{7});
+    REQUIRE(config.cell_owner_epoch == std::int64_t{3});
+    REQUIRE(config.text_task_provider == "openai-http-text");
+    REQUIRE(config.text_task_model == "gpt-4o-mini");
+    REQUIRE(config.text_task_config_version == "cfg-v1");
+    REQUIRE(config.llm_host == "127.0.0.1");
+    REQUIRE(config.llm_port == std::uint16_t{8080});
+    REQUIRE(config.llm_target == "/v1/chat/completions");
+    REQUIRE(config.llm_model == "gpt-4o-mini");
+    REQUIRE_FALSE(config.llm_key.has_value());
+    REQUIRE(config.llm_io_threads == std::size_t{1});
+    REQUIRE(config.max_in_flight == std::uint32_t{4});
+    REQUIRE(config.pump_interval_ms == std::uint32_t{10});
+    REQUIRE(config.require_install_candidates);
+    REQUIRE(config.require_successor_recovery);
+    REQUIRE(config.expire_due_commands);
+    REQUIRE(config.receipt_retention_ms == std::int64_t{7ll * 24 * 60 * 60 * 1000});
+    REQUIRE(config.expiry_interval_ms == std::uint32_t{1000});
+    REQUIRE(config.max_expiries_per_pump == std::uint32_t{8});
+}
+
+TEST_CASE("task worker configuration rejects missing or empty required keys",
+          "[unit][app][task_worker]") {
+    for (const char* const name : {"OLY_CELL_DSN", "OLY_CELL_PARTITION",
+                                   "OLY_CELL_OWNER_EPOCH", "OLY_TEXT_TASK_PROVIDER",
+                                   "OLY_TEXT_TASK_MODEL", "OLY_TEXT_TASK_CONFIG_VERSION",
+                                   "OLY_LLM_HOST"}) {
+        auto env = base_env();
+        env.erase(name);
+        INFO(name << " missing");
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+        env[name] = "";
+        INFO(name << " empty");
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+    }
+    auto env = base_env();
+    env.erase("OLY_CELL_DSN");
+    try {
+        (void)parse(env);
+        FAIL("missing DSN must fail");
+    } catch (const tw::ConfigError& error) {
+        REQUIRE(error.code() == "task_worker.cell_dsn");
+    }
+}
+
+TEST_CASE("task worker configuration enforces partition, epoch, and optional bounds",
+          "[unit][app][task_worker]") {
+    {
+        auto env = base_env();
+        env["OLY_CELL_PARTITION"] = "0";
+        REQUIRE(parse(env).cell_partition == std::uint32_t{0});
+        env["OLY_CELL_PARTITION"] = "65535";
+        REQUIRE(parse(env).cell_partition == std::uint32_t{65535});
+    }
+    reject_values("OLY_CELL_PARTITION",
+                  {"", "-1", "65536", "+1", "1x", " 1", "1 ", "4294967296"});
+
+    {
+        auto env = base_env();
+        env["OLY_CELL_OWNER_EPOCH"] = "1";
+        REQUIRE(parse(env).cell_owner_epoch == std::int64_t{1});
+        env["OLY_CELL_OWNER_EPOCH"] = std::to_string(std::numeric_limits<std::int64_t>::max());
+        REQUIRE(parse(env).cell_owner_epoch == std::numeric_limits<std::int64_t>::max());
+    }
+    reject_values("OLY_CELL_OWNER_EPOCH",
+                  {"", "0", "-1", "+1", "9223372036854775808", " 1", "1x"});
+
+    reject_values("OLY_LLM_PORT", {"", "0", "65536", "-1", "80x"});
+    reject_values("OLY_LLM_TARGET", {""});
+    reject_values("OLY_LLM_MODEL", {""});
+    reject_values("OLY_LLM_KEY", {""});
+    reject_values("OLY_LLM_IO_THREADS", {"", "0", "9", "-1", "2x"});
+    reject_values("OLY_TASK_MAX_IN_FLIGHT", {"", "0", "33", "-1"});
+    reject_values("OLY_TASK_PUMP_INTERVAL_MS", {"", "0", "60001", "-1"});
+    reject_values("OLY_CELL_RECEIPT_RETENTION_MS", {"", "0", "31536000001", "-1"});
+    reject_values("OLY_TASK_EXPIRY_INTERVAL_MS", {"", "0", "3600001", "-1"});
+    reject_values("OLY_TASK_MAX_EXPIRIES_PER_PUMP", {"", "0", "65", "-1"});
+}
+
+TEST_CASE("task worker configuration accepts documented optional extremes",
+          "[unit][app][task_worker]") {
+    auto env = base_env();
+    env["OLY_LLM_PORT"] = "1";
+    env["OLY_LLM_TARGET"] = "/custom";
+    env["OLY_LLM_MODEL"] = "other-model";
+    env["OLY_LLM_KEY"] = "sk-test-key";
+    env["OLY_LLM_IO_THREADS"] = "1";
+    env["OLY_TASK_MAX_IN_FLIGHT"] = "1";
+    env["OLY_TASK_PUMP_INTERVAL_MS"] = "1";
+    env["OLY_CELL_RECEIPT_RETENTION_MS"] = "1";
+    env["OLY_TASK_EXPIRY_INTERVAL_MS"] = "1";
+    env["OLY_TASK_MAX_EXPIRIES_PER_PUMP"] = "1";
+    const auto low = parse(env);
+    REQUIRE(low.llm_port == std::uint16_t{1});
+    REQUIRE(low.llm_target == "/custom");
+    REQUIRE(low.llm_model == "other-model");
+    REQUIRE(low.llm_key.has_value());
+    REQUIRE(*low.llm_key == "sk-test-key");
+    REQUIRE(low.llm_io_threads == std::size_t{1});
+    REQUIRE(low.max_in_flight == std::uint32_t{1});
+    REQUIRE(low.pump_interval_ms == std::uint32_t{1});
+    REQUIRE(low.receipt_retention_ms == std::int64_t{1});
+    REQUIRE(low.expiry_interval_ms == std::uint32_t{1});
+    REQUIRE(low.max_expiries_per_pump == std::uint32_t{1});
+
+    env["OLY_LLM_PORT"] = "65535";
+    env["OLY_LLM_IO_THREADS"] = "8";
+    env["OLY_TASK_MAX_IN_FLIGHT"] = "32";
+    env["OLY_TASK_PUMP_INTERVAL_MS"] = "60000";
+    env["OLY_CELL_RECEIPT_RETENTION_MS"] = "31536000000";
+    env["OLY_TASK_EXPIRY_INTERVAL_MS"] = "3600000";
+    env["OLY_TASK_MAX_EXPIRIES_PER_PUMP"] = "64";
+    env["OLY_TASK_REQUIRE_INSTALL_CANDIDATES"] = "0";
+    env["OLY_TASK_REQUIRE_SUCCESSOR_RECOVERY"] = "0";
+    env["OLY_TASK_EXPIRE_DUE_COMMANDS"] = "0";
+    const auto high = parse(env);
+    REQUIRE(high.llm_port == std::uint16_t{65535});
+    REQUIRE(high.llm_io_threads == std::size_t{8});
+    REQUIRE(high.max_in_flight == std::uint32_t{32});
+    REQUIRE(high.pump_interval_ms == std::uint32_t{60000});
+    REQUIRE(high.receipt_retention_ms == std::int64_t{31536000000ll});
+    REQUIRE(high.expiry_interval_ms == std::uint32_t{3600000});
+    REQUIRE(high.max_expiries_per_pump == std::uint32_t{64});
+    REQUIRE_FALSE(high.require_install_candidates);
+    REQUIRE_FALSE(high.require_successor_recovery);
+    REQUIRE_FALSE(high.expire_due_commands);
+}
+
+TEST_CASE("task worker configuration binds text task names to codec bounds",
+          "[unit][app][task_worker]") {
+    for (const char* const name : {"OLY_TEXT_TASK_PROVIDER", "OLY_TEXT_TASK_MODEL",
+                                   "OLY_TEXT_TASK_CONFIG_VERSION"}) {
+        auto env = base_env();
+        env[name] = std::string(128, 'a');
+        REQUIRE_NOTHROW(parse(env));
+        env[name] = std::string(129, 'a');
+        INFO(name << " length");
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+        for (const char* const bad : {"has space", "bad\tname", "bad\nname",
+                                      "\x7f", "\xc3\xa9"}) {
+            auto bad_env = base_env();
+            bad_env[name] = bad;
+            INFO(name << " invalid char");
+            REQUIRE_THROWS_AS(parse(bad_env), tw::ConfigError);
+        }
+        auto nul_env = base_env();
+        nul_env[name] = std::string{"a\0b", 3};
+        REQUIRE_THROWS_AS(parse(nul_env), tw::ConfigError);
+    }
+}
+
+TEST_CASE("task worker configuration booleans accept only strict zero or one",
+          "[unit][app][task_worker]") {
+    for (const char* const name : {"OLY_TASK_REQUIRE_INSTALL_CANDIDATES",
+                                   "OLY_TASK_REQUIRE_SUCCESSOR_RECOVERY",
+                                   "OLY_TASK_EXPIRE_DUE_COMMANDS"}) {
+        for (const char* const bad : {"", "true", "false", "yes", "no", "01", "2", " 1",
+                                      "1 ", "-1"}) {
+            auto env = base_env();
+            env[name] = bad;
+            INFO(name << "=" << bad);
+            REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+        }
+    }
+    auto env = base_env();
+    env["OLY_TASK_REQUIRE_INSTALL_CANDIDATES"] = "1";
+    env["OLY_TASK_REQUIRE_SUCCESSOR_RECOVERY"] = "1";
+    env["OLY_TASK_EXPIRE_DUE_COMMANDS"] = "1";
+    const auto on = parse(env);
+    REQUIRE(on.require_install_candidates);
+    REQUIRE(on.require_successor_recovery);
+    REQUIRE(on.expire_due_commands);
+}
+
+TEST_CASE("task worker configuration diagnostics never echo secrets",
+          "[unit][app][task_worker]") {
+    auto env = base_env();
+    env["OLY_CELL_DSN"] = "postgresql://user:supersecret@db/oly?sslmode=require";
+    env["OLY_LLM_KEY"] = "sk-supersecret";
+    env["OLY_CELL_PARTITION"] = "65536";
+    try {
+        (void)parse(env);
+        FAIL("invalid partition must fail");
+    } catch (const tw::ConfigError& error) {
+        const std::string_view message{error.what()};
+        REQUIRE(message == "Invalid task worker configuration.");
+        REQUIRE(message.find("supersecret") == std::string_view::npos);
+        REQUIRE(error.code() == "task_worker.cell_partition");
+        REQUIRE(error.code().find("supersecret") == std::string_view::npos);
+        REQUIRE(error.code().find("postgresql") == std::string_view::npos);
+    }
+}
+
+TEST_CASE("task worker arguments accept only --help or no arguments",
+          "[unit][app][task_worker]") {
+    const std::span<const std::string_view> none{};
+    REQUIRE_FALSE(tw::parse_arguments(none).help);
+    const std::array<std::string_view, 1> help{"--help"};
+    REQUIRE(tw::parse_arguments(help).help);
+    const auto reject_args = [](const std::span<const std::string_view> args) {
+        REQUIRE_THROWS_AS(tw::parse_arguments(args), tw::ConfigError);
+    };
+    const std::array<std::string_view, 1> short_help{"-h"};
+    const std::array<std::string_view, 1> empty_arg{""};
+    const std::array<std::string_view, 1> assignment{"--help=1"};
+    const std::array<std::string_view, 1> positional{"8080"};
+    const std::array<std::string_view, 2> extra{"--help", "extra"};
+    const std::array<std::string_view, 2> repeated{"--help", "--help"};
+    reject_args(short_help);
+    reject_args(empty_arg);
+    reject_args(assignment);
+    reject_args(positional);
+    reject_args(extra);
+    reject_args(repeated);
+}

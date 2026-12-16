@@ -45,6 +45,27 @@ if(TARGET Oly::cell_svc)
         target_link_libraries(oly_text_task_executor PUBLIC
             Oly::app Oly::cell_svc Oly::gateway)
         target_link_libraries(oly_text_task_executor PRIVATE Oly::warnings)
+
+        if(TARGET Oly::task_storage_worker)
+            find_package(Boost CONFIG QUIET COMPONENTS json)
+            if(TARGET Boost::json)
+                add_executable(oly-task-worker src/task_worker_main.cpp)
+                target_compile_features(oly-task-worker PRIVATE cxx_std_20)
+                target_link_libraries(oly-task-worker PRIVATE
+                    Oly::app
+                    Oly::task_storage_worker
+                    Oly::text_task_executor
+                    Oly::cell_pg
+                    Oly::cell_svc
+                    Oly::gateway
+                    Boost::json
+                    Oly::warnings)
+                if(MSVC)
+                    target_compile_definitions(oly-task-worker PRIVATE
+                        _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)
+                endif()
+            endif()
+        endif()
     endif()
 endif()
 

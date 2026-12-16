@@ -2262,3 +2262,398 @@ TEST_CASE("Real PostgreSQL host transfers a prevented root and recovers its succ
           "[integration][cell_pg][model_task_worker][successor_recovery][candidate_resolution][prevented_host]") {
     check_text_successor_recovery(SuccessorScenario::prevented_host);
 }
+
+TEST_CASE("Real PostgreSQL worker expires due commands and preserves in-flight evidence",
+          "[integration][cell_pg][model_task_worker][command_expiry]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set");
+
+    // Ensure the full schema required by admission quota and command deadline expiry.
+    const char* root = std::getenv("OLY_SOURCE_ROOT");
+    for (const char* name : {
+             "0002_task_runner_dispatch_guard",
+             "0003_dispatch_authorization",
+             "0004_task_recovery_scan",
+             "0005_authority_provision",
+             "0006_task_result_journal",
+             "0007_task_install_candidates",
+             "0008_task_candidate_prevention",
+             "0009_task_candidate_successor_proposals",
+             "0010_task_candidate_successor_installation",
+             "0011_task_successor_recovery_index",
+             "0012_admission_quota",
+             "0013_synchronous_genesis",
+             "0014_admission_bytes",
+             "0015_admission_account_lifecycle",
+             "0016_command_deadline_expiry"}) {
+        Args args;
+        args.add(name);
+        auto installed = sql(fixture->conn,
+            "SELECT 1 FROM oly_cell.schema_migrations WHERE candidate=$1", args);
+        if (PQntuples(installed) == 1) continue;
+        std::ifstream file(std::string(root && *root ? root : ".") + "/schema/" + name + ".sql",
+                           std::ios::binary);
+        REQUIRE(file.good());
+        const std::string script{std::istreambuf_iterator<char>(file),
+                                 std::istreambuf_iterator<char>()};
+        PgResult result{PQexec(fixture->conn, script.c_str())};
+        REQUIRE(static_cast<PGresult*>(result) != nullptr);
+        INFO("required migration=" << name);
+        REQUIRE(PQresultStatus(result) == PGRES_COMMAND_OK);
+    }
+
+    // The worker must never claim or dispatch an expired task in these cases.
+    struct IdleExecutor final : TaskExecutor {
+        bool has_capacity() const noexcept override { return false; }
+        TaskPreparation prepare(const TaskClaim&) override {
+            TaskPreparation out;
+            out.kind = TaskPreparation::Kind::retryable;
+            out.reason = oly::err("test.idle_executor_unused");
+            return out;
+        }
+        void start(const TaskClaim&, const TaskDispatchIntent&) override {}
+        std::uint32_t poll(std::vector<TaskCompletion>&, std::uint32_t) override { return 0; }
+        void request_cancel(const StreamKey&, TaskId, Generation) noexcept override {}
+    };
+
+    auto expiry_worker_options = [&](const World& world) {
+        auto options = worker_options(world);
+        options.expire_due_commands = true;
+        options.expiry_retention_ms = 3600000;
+        options.expiry_interval = 1ms;
+        options.max_expiries_per_pump = 8;
+        return options;
+    };
+
+    auto configure_account = [&](const World& world) {
+        Args args;
+        args.id(world.stream.tenant);
+        args.integer(world.partition.value);
+        args.id(world.principal);
+        sql(fixture->conn,
+            "INSERT INTO oly_cell.admission_accounts "
+            "(tenant_id,partition_id,principal_id,max_pending,max_pending_bytes) "
+            "VALUES ($1,$2,$3,1,4096)", args);
+    };
+
+    auto account_usage = [&](const World& world) {
+        Args args;
+        args.id(world.stream.tenant);
+        args.integer(world.partition.value);
+        args.id(world.principal);
+        auto row = sql(fixture->conn,
+            "SELECT pending,pending_bytes FROM oly_cell.admission_accounts "
+            "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3", args);
+        REQUIRE(PQntuples(row) == 1);
+        return std::pair<std::int64_t, std::int64_t>{integer(row, 0, 0),
+                                                     integer(row, 0, 1)};
+    };
+
+    auto make_request = [&](const World& world, std::optional<UnixMillis> deadline,
+                            std::optional<TaskId> task_id) {
+        AdmissionRequest request;
+        request.identity.key = {world.stream, world.principal, model_text_action,
+                                fixture->next_id<CommandId>()};
+        request.identity.issuer_generation = Generation{1};
+        request.identity.issued_at = UnixMillis{world.now - 1000};
+        request.identity.admission_until = UnixMillis{world.now + 60000};
+        request.identity.authentication = sha256(std::vector<std::byte>{std::byte{0x41}});
+        request.canonical_input = {std::byte{0x42}, std::byte{0x43}, std::byte{0x44}};
+        request.digest = {request_digest_version, sha256(request.canonical_input)};
+        request.guard = {world.partition, world.epoch,
+                         {Sequence{0}, Revision{0}, Revision{0}, Revision{1}},
+                         write_permission};
+        request.now = UnixMillis{world.now};
+        request.execution_deadline = deadline;
+        if (task_id) {
+            AdmissionRequest::TaskAdmission task;
+            task.task = *task_id;
+            task.ready_at = UnixMillis{world.now - 1000};
+            task.ticket = std::nullopt;
+            task.input_schema = 1;
+            task.input = {std::byte{0x51}, std::byte{0x52}};
+            request.task = std::move(task);
+        }
+        return request;
+    };
+
+    auto admit_request = [&](PostgresCellStore& store, const AdmissionRequest& request) {
+        auto outcome = store.admit(request);
+        if (auto* rejected = std::get_if<NotCommitted>(&outcome)) {
+            FAIL("admission rejected: " << rejected->reason.code << " "
+                                        << rejected->reason.message);
+        }
+        if (auto* unknown = std::get_if<UnknownCommit>(&outcome)) {
+            FAIL("admission unknown: " << unknown->observation_error.code);
+        }
+        auto* confirmed = std::get_if<ConfirmedReceipt>(&outcome);
+        REQUIRE(confirmed != nullptr);
+        REQUIRE_FALSE(confirmed->replayed);
+        REQUIRE(confirmed->receipt.state == CommandState::accepted);
+        if (request.task) {
+            REQUIRE(confirmed->task.has_value());
+            CHECK(confirmed->task->id == request.task->task);
+            CHECK(confirmed->task->state == TaskState::ready);
+            CHECK(confirmed->task->generation == Generation{1});
+            CHECK(confirmed->task->attempt == Attempt{0});
+        } else {
+            CHECK_FALSE(confirmed->task.has_value());
+        }
+    };
+
+    struct ExpiryState {
+        std::string receipt_state;
+        std::string result_code;
+        bool reconciliation_pending{};
+        std::string inbox_state;
+        std::string task_state;
+        bool task_present{};
+        std::int64_t task_generation{};
+        std::int64_t task_attempt{};
+        bool claim_until_set{};
+    };
+
+    auto read_expiry_state = [&](const World& world, CommandId command) {
+        Args args;
+        args.id(world.stream.tenant);
+        args.id(world.principal);
+        args.id(world.stream.stream);
+        args.add(model_text_action);
+        args.id(command);
+        auto row = sql(fixture->conn,
+            "SELECT r.state::text, coalesce(r.result_code,''), r.reconciliation_pending, "
+            "i.state::text, coalesce(t.state::text,''), t.task_id IS NOT NULL, "
+            "coalesce(t.generation,0), coalesce(t.attempt,0), "
+            "t.claim_until_ms IS NOT NULL "
+            "FROM oly_cell.receipts r JOIN oly_cell.inbox i "
+            "ON i.tenant_id=r.tenant_id AND i.principal_id=r.principal_id "
+            "AND i.stream_id=r.stream_id AND i.action=r.action "
+            "AND i.command_id=r.command_id "
+            "LEFT JOIN oly_cell.tasks t ON t.tenant_id=r.tenant_id "
+            "AND t.stream_id=r.stream_id AND t.origin_principal_id=r.principal_id "
+            "AND t.origin_action=r.action AND t.origin_command_id=r.command_id "
+            "WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 "
+            "AND r.action=$4 AND r.command_id=$5", args);
+        REQUIRE(PQntuples(row) == 1);
+        ExpiryState out;
+        out.receipt_state = text(row, 0, 0);
+        out.result_code = text(row, 0, 1);
+        out.reconciliation_pending = text(row, 0, 2) == "t";
+        out.inbox_state = text(row, 0, 3);
+        out.task_state = text(row, 0, 4);
+        out.task_present = text(row, 0, 5) == "t";
+        out.task_generation = integer(row, 0, 6);
+        out.task_attempt = integer(row, 0, 7);
+        out.claim_until_set = text(row, 0, 8) == "t";
+        return out;
+    };
+
+    auto wait_until = [&](auto&& predicate, std::chrono::milliseconds cap) {
+        const auto deadline = std::chrono::steady_clock::now() + cap;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (predicate()) return true;
+            std::this_thread::sleep_for(2ms);
+        }
+        return predicate();
+    };
+
+    auto stop_worker = [&](oly::app::TaskStorageWorker& worker) {
+        const auto stopped = worker.stop(
+            oly::app::TaskStorageWorker::Clock::now() + 2s);
+        REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
+        const auto report = stopped.get();
+        worker.join();
+        return report;
+    };
+
+    SECTION("due ready task expires, releases quota and reports cleanly") {
+        auto world = seed_world(*fixture);
+        configure_account(world);
+        const auto task_id = fixture->next_id<TaskId>();
+        auto request = make_request(world, UnixMillis{world.now - 1000}, task_id);
+        const auto command = request.identity.key.command;
+        auto store = open_manual_store(world.dsn);
+        admit_request(*store, request);
+        const auto held = account_usage(world);
+        REQUIRE(held.first == 1);
+        REQUIRE(held.second > 0);
+
+        oly::app::TaskStorageWorker worker(
+            expiry_worker_options(world),
+            oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+            std::make_unique<IdleExecutor>());
+        REQUIRE(worker.start());
+        REQUIRE(wait_until_running(worker, 2s));
+        REQUIRE(wait_until([&] {
+            const auto state = read_expiry_state(world, command);
+            return state.receipt_state == "failed" && state.inbox_state == "failed" &&
+                   state.task_state == "terminal" &&
+                   worker.snapshot().commands_expired >= 1;
+        }, 3s));
+
+        const auto report = stop_worker(worker);
+        CHECK(report.final.lane_exited);
+        CHECK(report.final.state == oly::app::TaskStorageState::stopped);
+        CHECK(report.final.commands_expired >= 1);
+        CHECK(report.final.command_expiries_marked == 0);
+        CHECK(report.final.command_expiry_errors == 0);
+
+        const auto state = read_expiry_state(world, command);
+        CHECK(state.receipt_state == "failed");
+        CHECK(state.result_code == "deadline_exceeded");
+        CHECK_FALSE(state.reconciliation_pending);
+        CHECK(state.inbox_state == "failed");
+        CHECK(state.task_state == "terminal");
+        CHECK(state.task_present);
+        CHECK(state.task_generation == 1);
+        CHECK(state.task_attempt == 0);
+        CHECK_FALSE(state.claim_until_set);
+
+        const auto released = account_usage(world);
+        CHECK(released.first == 0);
+        CHECK(released.second == 0);
+
+        Args args;
+        args.id(world.stream.tenant);
+        args.id(world.principal);
+        args.id(world.stream.stream);
+        args.add(model_text_action);
+        args.id(command);
+        args.id(task_id);
+        auto detail = sql(fixture->conn,
+            "SELECT r.terminal_at_ms IS NOT NULL, r.admission_metered, "
+            "coalesce(r.admission_bytes,0), "
+            "(SELECT count(*) FROM oly_cell.task_attempts a WHERE a.tenant_id=r.tenant_id "
+            "AND a.task_id=$6) "
+            "FROM oly_cell.receipts r "
+            "WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 "
+            "AND r.action=$4 AND r.command_id=$5", args);
+        REQUIRE(PQntuples(detail) == 1);
+        CHECK(text(detail, 0, 0) == "t");
+        CHECK(text(detail, 0, 1) == "t");
+        CHECK(integer(detail, 0, 2) > 0);
+        CHECK(integer(detail, 0, 3) == 0);
+    }
+
+    SECTION("expired command with attempt evidence is marked for reconciliation") {
+        auto world = seed_world(*fixture);
+        configure_account(world);
+        const auto task_id = fixture->next_id<TaskId>();
+        auto request = make_request(world, UnixMillis{world.now + 60000}, task_id);
+        const auto command = request.identity.key.command;
+        auto store = open_manual_store(world.dsn);
+        admit_request(*store, request);
+        const auto held = account_usage(world);
+        REQUIRE(held.first == 1);
+        REQUIRE(held.second > 0);
+
+        const auto claim_now = db_now(*fixture);
+        auto claims = store->claim_due(world.partition, world.epoch,
+                                       UnixMillis{claim_now + 1000},
+                                       UnixMillis{claim_now + 60000}, 64);
+        REQUIRE(claims);
+        const TaskClaim* claimed = nullptr;
+        for (const auto& claim : *claims) {
+            if (claim.task.id == task_id) claimed = &claim;
+        }
+        REQUIRE(claimed != nullptr);
+        TaskDispatchIntent intent;
+        intent.claim = {claimed->task.id, claimed->task.stream, world.epoch,
+                        claimed->generation, claimed->task.attempt};
+        intent.supplier = "expiry-test";
+        intent.effect_key = "expiry-effect";
+        intent.supplier_supports_idempotency = true;
+        const auto dispatched = store->begin_dispatch(intent);
+        REQUIRE(dispatched.observation == TaskBoundaryObservation::confirmed);
+
+        Args args;
+        args.id(world.stream.tenant);
+        args.id(world.principal);
+        args.id(world.stream.stream);
+        args.add(model_text_action);
+        args.id(command);
+        sql(fixture->conn,
+            "UPDATE oly_cell.receipts SET execution_deadline_ms=oly_cell.wall_ms()-1 "
+            "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 "
+            "AND command_id=$5", args);
+
+        oly::app::TaskStorageWorker worker(
+            expiry_worker_options(world),
+            oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+            std::make_unique<IdleExecutor>());
+        REQUIRE(worker.start());
+        REQUIRE(wait_until_running(worker, 2s));
+        REQUIRE(wait_until([&] {
+            const auto state = read_expiry_state(world, command);
+            return state.reconciliation_pending &&
+                   worker.snapshot().command_expiries_marked >= 1;
+        }, 3s));
+
+        const auto report = stop_worker(worker);
+        CHECK(report.final.lane_exited);
+        CHECK(report.final.state == oly::app::TaskStorageState::stopped);
+        CHECK(report.final.commands_expired == 0);
+        CHECK(report.final.command_expiries_marked >= 1);
+        CHECK(report.final.command_expiry_errors == 0);
+
+        const auto state = read_expiry_state(world, command);
+        CHECK(state.receipt_state == "accepted");
+        CHECK(state.result_code.empty());
+        CHECK(state.reconciliation_pending);
+        CHECK(state.inbox_state == "accepted");
+        CHECK(state.task_state == "dispatching");
+        CHECK(state.task_present);
+        CHECK(state.task_generation == 2);
+        CHECK(state.task_attempt == 1);
+        CHECK(state.claim_until_set);
+        const auto retained = account_usage(world);
+        CHECK(retained.first == 1);
+        CHECK(retained.second == held.second);
+
+        Args scope;
+        scope.id(world.stream.tenant);
+        scope.id(task_id);
+        auto attempts = sql(fixture->conn,
+            "SELECT count(*) FROM oly_cell.task_attempts WHERE tenant_id=$1 AND task_id=$2",
+            scope);
+        REQUIRE(PQntuples(attempts) == 1);
+        CHECK(integer(attempts, 0, 0) == 1);
+    }
+
+    SECTION("ordinary unexpired command keeps accepted state and pending quota") {
+        auto world = seed_world(*fixture);
+        configure_account(world);
+        auto request = make_request(world, UnixMillis{world.now + 60000}, std::nullopt);
+        const auto command = request.identity.key.command;
+        auto store = open_manual_store(world.dsn);
+        admit_request(*store, request);
+        const auto held = account_usage(world);
+        REQUIRE(held.first == 1);
+        REQUIRE(held.second > 0);
+
+        oly::app::TaskStorageWorker worker(
+            expiry_worker_options(world),
+            oly::app::make_task_postgres_store_factory(worker_store_options(world.dsn)),
+            std::make_unique<IdleExecutor>());
+        REQUIRE(worker.start());
+        REQUIRE(wait_until_running(worker, 2s));
+        REQUIRE(wait_until([&] { return worker.snapshot().pumps >= 3; }, 3s));
+
+        const auto report = stop_worker(worker);
+        CHECK(report.final.lane_exited);
+        CHECK(report.final.state == oly::app::TaskStorageState::stopped);
+        CHECK(report.final.commands_expired == 0);
+        CHECK(report.final.command_expiries_marked == 0);
+        CHECK(report.final.command_expiry_errors == 0);
+
+        const auto state = read_expiry_state(world, command);
+        CHECK(state.receipt_state == "accepted");
+        CHECK(state.result_code.empty());
+        CHECK_FALSE(state.reconciliation_pending);
+        CHECK(state.inbox_state == "accepted");
+        CHECK_FALSE(state.task_present);
+        const auto still_held = account_usage(world);
+        CHECK(still_held.first == 1);
+        CHECK(still_held.second == held.second);
+    }
+}

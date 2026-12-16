@@ -1,22 +1,22 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-16。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-17。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本、只读积压/计数审计（CLI schema 3）及期限收束端口/worker opt-in（0016）已验收 | 正式入口期限收束默认启用与告警、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本、只读积压/计数审计（CLI schema 3）及期限收束端口/独立 worker 入口（0016）已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
-| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收 | 正式入口仍 demo-only；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
+| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收；独立 `oly-task-worker` 正式入口已构建（strict env、真实 HTTP、默认期限收束/恢复检查、优雅停机） | 与 `oly-server`/统一运维编排和就绪探测未接线；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
 | N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认、已激活后继的显式恢复与固定原批次移交已通过定向、全量与恢复验收 | 陈旧后继退出、固定 pending 释放与文件安全退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–15 的 20 张非空表逻辑恢复已通过 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–16 的 20 张非空表逻辑恢复已通过 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
@@ -176,6 +176,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 候选扫描复用一次 OLYB 编码得到引用和字节数。OLYC v2 的前驱与后继 ID、摘要均须分别不同。准备阶段拒绝新任务只安装其自身的结果，避免同一轮额外重试其他待确认项。没有新增吞吐量或延迟基准。首次编译发现 fake 返回值默认构造失败（MSVC C2512），改为显式构造未提交结果。
 
 ## 最新验证
+
+- **独立任务入口与真实 PG 自动收束**。新增 `oly-task-worker` 正式进程入口：严格环境配置（DSN 必填、partition/epoch/文本任务标识与真实 `HttpLLMProvider`；无 FakeProvider 降级；错误仅固定码）、单独存储车道运行 `TextTaskExecutor`/`TextTaskRevalidator`、journal/candidate/successor 默认要求、默认启用期限收束（保留期 1..365 天，默认 7 天）及有界 SIGINT/SIGTERM 停机。真实 PG golden 测试覆盖 worker 自动收束 ready 过期命令（回执/inbox failed、result_code=deadline_exceeded、任务 terminal、配额释放、report 计数）、带 attempt 证据只置 reconciliation_pending 并保留占用，以及未过期命令保持 accepted。并行实现入口/配置测试与真实 PG 集成测试；定向 `[task_worker],[command_expiry],[expiry],[task_storage_worker]` 33 个用例/509678 条断言通过；`--help` 与非法配置退出码 2 实际进程验证通过。源库迁移 16 后逻辑恢复成功：migration 1–16、20 张表非空、归档 13,385,516 字节、schema/全行 hash 与恢复约束检查通过。未运行完整 CTest；独立 worker 与 `oly-server` 编排/就绪探测尚未接线。
 
 - **命令执行期限自动收束（0016 + worker opt-in）**。新增 `CommandExpiryStore::expire_due_commands` 与 `PostgresCellStore` 实现：以数据库时钟扫描有 `execution_deadline_ms` 的到期 accepted/running 回执，按 partition→stream→receipt→task 锁序检查 attempt/journal/候选/费用/outbox 证据；无证据时原子终态化 `failed`/`deadline_exceeded` 并归还条数/字节，有证据时只置 `reconciliation_pending=true` 保留占用与状态，非 active 生命周期/hold/并发变化跳过。schema 0016 增加到期 partial index。`TaskStorageWorkerOptions` 增加默认关闭的 `expire_due_commands`、`expiry_retention_ms`、`max_expiries_per_pump(1..64)` 与 `expiry_interval(1..3600000 ms，默认 1000)`，仅在存储车道 running 且非 quiesce/stop 时节流调用；Unknown/NotCommitted 只计 `command_expiry_errors` 并重试。并行实现新建 0016 索引/恢复脚本预期、worker 接线与测试；定向 `[expiry],[cancel],[provision],[task_storage_worker]` 66 个用例/656300 条断言通过。逻辑恢复真实 fixture 9/9、15.919 s 通过（迁移 1–16、schema/全行 hash 与恢复约束检查）。本轮未运行完整 CTest，正式入口默认启用与告警仍待接线。
 

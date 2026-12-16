@@ -78,6 +78,7 @@ add_executable(oly_tests
     unit/test_values_mapping.cpp
     unit/test_event_projection.cpp
     unit/test_startup_config.cpp
+    unit/test_task_worker_config.cpp
     unit/test_commit_batch_codec.cpp
     unit/test_cell_contract.cpp
     unit/test_command_identity.cpp
