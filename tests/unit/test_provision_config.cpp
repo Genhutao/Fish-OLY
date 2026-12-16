@@ -526,3 +526,100 @@ TEST_CASE("schema 2 reconfiguration config strictly parses nullable limits and e
     REQUIRE(report.find("secret") == std::string::npos);
     REQUIRE(report.find("postgresql://") == std::string::npos);
 }
+
+TEST_CASE("provision schema 3 parses audit scope and reports aggregates only",
+          "[unit][app][provision]") {
+    const auto root = json::object{{"schema", 3}, {"tenant", "00000000000000000000000001"},
+                                   {"partition", 17}};
+    const auto scope = provision::parse_audit_config(json::serialize(root));
+    REQUIRE(scope.tenant.str() == "00000000000000000000000001");
+    REQUIRE(scope.partition.value == 17);
+    {
+        Files files;
+        files.write("audit.json", json::serialize(root));
+        const auto document = provision::load_config_document(files.directory / "audit.json");
+        const auto* parsed = std::get_if<provision::AdmissionAuditScope>(&document.request);
+        REQUIRE(parsed != nullptr);
+        REQUIRE(parsed->tenant == scope.tenant);
+        REQUIRE(parsed->partition == scope.partition);
+    }
+    const auto invalid = [](json::object obj) {
+        REQUIRE_THROWS_AS(provision::parse_audit_config(json::serialize(obj)),
+                          provision::ConfigError);
+    };
+    for (const auto field : {"schema", "tenant", "partition"}) {
+        auto obj = root;
+        obj.erase(field);
+        invalid(obj);
+    }
+    {
+        auto obj = root;
+        obj["schema"] = 2;
+        invalid(obj);
+    }
+    {
+        auto obj = root;
+        obj["extra"] = true;
+        invalid(obj);
+    }
+    {
+        auto obj = root;
+        obj["tenant"] = "00000000000000000000000000";
+        invalid(obj);
+    }
+    {
+        auto obj = root;
+        obj["tenant"] = "invalid";
+        invalid(obj);
+    }
+    for (const auto& bad : std::vector<json::value>{-1, 65536, "17", 17.0, true, nullptr}) {
+        auto obj = root;
+        obj["partition"] = bad;
+        invalid(obj);
+    }
+
+    oly::cell::AdmissionAccountAudit audit;
+    audit.accounts = 3;
+    audit.retired_accounts = 1;
+    audit.pending_accounts = 2;
+    audit.pending_account_bytes = 7;
+    audit.metered_pending_receipts = 2;
+    audit.metered_pending_bytes = 7;
+    audit.count_only_pending_receipts = 1;
+    audit.unmetered_pending_receipts = 1;
+    audit.unmetered_pending_input_bytes = 4;
+    audit.overdue_pending_receipts = 1;
+    REQUIRE(audit.clean());
+    const auto clean = json::parse(provision::audit_summary_report(scope, audit)).as_object();
+    REQUIRE(clean.at("status") == "clean");
+    REQUIRE(clean.at("code") == "provision.ok");
+    REQUIRE(clean.at("scope").as_object().size() == 2);
+    REQUIRE(clean.at("accounts").as_object().at("total") == 3);
+    REQUIRE(clean.at("accounts").as_object().at("retired") == 1);
+    REQUIRE(clean.at("accounts").as_object().at("pending") == 2);
+    REQUIRE(clean.at("accounts").as_object().at("pending_bytes") == 7);
+    REQUIRE(clean.at("receipts").as_object().at("metered_pending") == 2);
+    REQUIRE(clean.at("receipts").as_object().at("metered_pending_bytes") == 7);
+    REQUIRE(clean.at("receipts").as_object().at("count_only_pending") == 1);
+    REQUIRE(clean.at("receipts").as_object().at("unmetered_pending") == 1);
+    REQUIRE(clean.at("receipts").as_object().at("unmetered_pending_input_bytes") == 4);
+    REQUIRE(clean.at("receipts").as_object().at("overdue_pending") == 1);
+    REQUIRE(clean.at("checks").as_object().at("account_count_mismatch") == 0);
+    audit.account_count_mismatches = 1;
+    audit.receipt_bytes_mismatches = 2;
+    REQUIRE_FALSE(audit.clean());
+    const auto drift_text = provision::audit_summary_report(scope, audit);
+    const auto drift = json::parse(drift_text).as_object();
+    REQUIRE(drift.at("status") == "drift");
+    REQUIRE(drift.at("code") == "cell.admission_audit_drift");
+    REQUIRE(drift.at("checks").as_object().at("account_count_mismatch") == 1);
+    REQUIRE(drift.at("checks").as_object().at("account_bytes_mismatch") == 0);
+    REQUIRE(drift.at("checks").as_object().at("receipt_bytes_mismatch") == 2);
+    REQUIRE(drift_text.find("postgresql://") == std::string::npos);
+    REQUIRE(drift_text.find("secret") == std::string::npos);
+    const auto failure = json::parse(provision::audit_error_report(
+        scope, "cell.schema_upgrade_required", "Admission account audit could not complete.")).as_object();
+    REQUIRE(failure.at("status") == "error");
+    REQUIRE(failure.at("code") == "cell.schema_upgrade_required");
+    REQUIRE(provision::safe_rejection_code("cell.invalid_audit") == "cell.invalid_audit");
+}

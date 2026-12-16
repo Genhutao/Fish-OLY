@@ -7164,6 +7164,112 @@ AdmissionReconfigureOutcome PostgresCellStore::reconfigure_admission_accounts(
     return AdmissionReconfigured{*digest, false};
 }
 
+Result<AdmissionAccountAudit> PostgresCellStore::audit_admission_accounts(
+    TenantId tenant, PartitionId partition) {
+    if (tenant.is_nil() || partition.value >= virtual_partition_count) {
+        return unexpected(err("cell.invalid_audit", "invalid admission audit scope"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    const auto failed = [&](Error error) -> Result<AdmissionAccountAudit> {
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto capability = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=15 "
+        "AND candidate='0015_admission_account_lifecycle') AND EXISTS ("
+        "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('oly_cell.admission_accounts') "
+        "AND attname='retired' AND atttypid='boolean'::regtype AND NOT attisdropped)");
+    if (!capability) return failed(capability.error());
+    auto ready = bool_at(capability->get(), 0, 0);
+    if (!ready) return failed(ready.error());
+    if (!*ready) {
+        return unexpected(err("cell.schema_upgrade_required",
+                              "admission audit requires migration 0015"));
+    }
+
+    Params params;
+    params.add_id(tenant);
+    params.add_i32(static_cast<std::int32_t>(partition.value));
+    auto audit = exec_params(conn,
+        "WITH live AS ("
+        " SELECT r.tenant_id, r.principal_id, r.admission_metered, r.admission_bytes,"
+        "        r.execution_deadline_ms,"
+        "        COALESCE((SELECT sum(octet_length(i.canonical_input)) FROM oly_cell.inbox i"
+        "                  WHERE i.tenant_id=r.tenant_id AND i.principal_id=r.principal_id"
+        "                    AND i.stream_id=r.stream_id AND i.action=r.action"
+        "                    AND i.command_id=r.command_id),0)"
+        "        + COALESCE((SELECT sum(octet_length(t.input)) FROM oly_cell.tasks t"
+        "                    WHERE t.tenant_id=r.tenant_id"
+        "                      AND t.origin_principal_id=r.principal_id"
+        "                      AND t.stream_id=r.stream_id AND t.origin_action=r.action"
+        "                      AND t.origin_command_id=r.command_id),0) AS input_bytes"
+        " FROM oly_cell.receipts r"
+        " WHERE r.tenant_id=$1 AND r.partition_id=$2"
+        "   AND r.state IN ('accepted','running')"
+        "), metered AS ("
+        " SELECT principal_id, admission_bytes, input_bytes,"
+        "        CASE WHEN admission_bytes IS NULL THEN 1 ELSE 0 END AS count_only"
+        " FROM live WHERE admission_metered"
+        "), metered_sums AS ("
+        " SELECT principal_id, count(*) AS receipt_count,"
+        "        COALESCE(sum(COALESCE(admission_bytes,0)),0) AS byte_count"
+        " FROM metered GROUP BY principal_id"
+        "), accounts AS ("
+        " SELECT principal_id, pending, pending_bytes, retired"
+        " FROM oly_cell.admission_accounts"
+        " WHERE tenant_id=$1 AND partition_id=$2"
+        "), joined AS ("
+        " SELECT COALESCE(a.pending,0) AS pending,"
+        "        COALESCE(a.pending_bytes,0) AS pending_bytes,"
+        "        COALESCE(s.receipt_count,0) AS receipt_count,"
+        "        COALESCE(s.byte_count,0) AS byte_count"
+        " FROM accounts a FULL OUTER JOIN metered_sums s USING (principal_id)"
+        ") SELECT"
+        " (SELECT count(*) FROM accounts),"
+        " (SELECT count(*) FROM accounts WHERE retired),"
+        " (SELECT COALESCE(sum(pending),0)::bigint FROM accounts),"
+        " (SELECT COALESCE(sum(pending_bytes),0)::bigint FROM accounts),"
+        " (SELECT count(*) FROM metered),"
+        " (SELECT COALESCE(sum(COALESCE(admission_bytes,0)),0)::bigint FROM metered),"
+        " (SELECT COALESCE(sum(count_only),0)::bigint FROM metered),"
+        " (SELECT count(*) FROM live WHERE NOT admission_metered),"
+        " (SELECT COALESCE(sum(input_bytes),0)::bigint FROM live WHERE NOT admission_metered),"
+        " (SELECT count(*) FROM live WHERE execution_deadline_ms IS NOT NULL"
+        "    AND execution_deadline_ms <= oly_cell.wall_ms()),"
+        " (SELECT count(*) FROM joined WHERE pending <> receipt_count),"
+        " (SELECT count(*) FROM joined WHERE pending_bytes <> byte_count),"
+        " (SELECT count(*) FROM metered WHERE admission_bytes IS NOT NULL"
+        "    AND admission_bytes <> input_bytes)", params);
+    if (!audit) return failed(audit.error());
+    if (PQntuples(*audit) != 1 || PQnfields(*audit) != 13) {
+        return failed(err("cell.storage_corrupt", "admission audit shape mismatch"));
+    }
+    AdmissionAccountAudit result;
+    const auto read = [&](int column, std::int64_t& target) -> bool {
+        auto value = i64_at(audit->get(), 0, column);
+        if (!value || *value < 0) return false;
+        target = *value;
+        return true;
+    };
+    if (!read(0, result.accounts) || !read(1, result.retired_accounts) ||
+        !read(2, result.pending_accounts) || !read(3, result.pending_account_bytes) ||
+        !read(4, result.metered_pending_receipts) || !read(5, result.metered_pending_bytes) ||
+        !read(6, result.count_only_pending_receipts) ||
+        !read(7, result.unmetered_pending_receipts) ||
+        !read(8, result.unmetered_pending_input_bytes) ||
+        !read(9, result.overdue_pending_receipts) ||
+        !read(10, result.account_count_mismatches) ||
+        !read(11, result.account_bytes_mismatches) ||
+        !read(12, result.receipt_bytes_mismatches)) {
+        return failed(err("cell.storage_corrupt", "invalid admission audit integer"));
+    }
+    return result;
+}
+
 Result<void> PostgresCellStore::ensure_authority(PartitionId partition, CellId cell,
                                                  OwnerEpoch epoch, TenantId tenant,
                                                  const IdentitySigningKey& signing_key,

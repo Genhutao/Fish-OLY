@@ -130,6 +130,31 @@ using AdmissionReconfigureOutcome =
     std::variant<AdmissionReconfigured, NotCommitted, AdmissionReconfigureUnknown>;
 Result<RequestDigest> digest_admission_reconfigure(const AdmissionReconfigureRequest& request);
 
+// Read-only admission-account/backlog audit for one tenant/partition (migration 0015).
+// All values are aggregates for counters that operators can query without exposing
+// principal IDs or command rows. Unmetered pending receipts predate a matching account
+// (or were admitted in non-strict mode); count-only pending receipts were metered before
+// migration 0014 and intentionally have no admission_bytes. Drift fields must be zero.
+struct AdmissionAccountAudit {
+    std::int64_t accounts{};
+    std::int64_t retired_accounts{};
+    std::int64_t pending_accounts{};
+    std::int64_t pending_account_bytes{};
+    std::int64_t metered_pending_receipts{};
+    std::int64_t metered_pending_bytes{};
+    std::int64_t count_only_pending_receipts{};
+    std::int64_t unmetered_pending_receipts{};
+    std::int64_t unmetered_pending_input_bytes{};
+    std::int64_t overdue_pending_receipts{};
+    std::int64_t account_count_mismatches{};
+    std::int64_t account_bytes_mismatches{};
+    std::int64_t receipt_bytes_mismatches{};
+    bool clean() const noexcept {
+        return account_count_mismatches == 0 && account_bytes_mismatches == 0 &&
+               receipt_bytes_mismatches == 0;
+    }
+};
+
 struct PostgresStoreOptions {
     // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
     std::string connection_string;
@@ -298,6 +323,11 @@ public:
     // Exact replay of a durable command returns replayed without rechecking changed state.
     AdmissionReconfigureOutcome reconfigure_admission_accounts(
         const AdmissionReconfigureRequest& request);
+
+    // Read-only audit of admission counters, live input bytes, and unmetered backlog.
+    // Requires migration 0015 and returns aggregates only; it never writes or changes
+    // retained evidence. Reads a single SQL snapshot using the database clock.
+    Result<AdmissionAccountAudit> audit_admission_accounts(TenantId tenant, PartitionId partition);
 
     // Genesis/create-stream. Exactly one of {new stream, idempotent replay} can succeed;
     // an existing stream under another identity/digest is not overwritten.

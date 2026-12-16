@@ -1062,6 +1062,23 @@ TEST_CASE("schema 15 reconfigures and retires admission accounts idempotently wi
     require_state(a, 5, 20, true, 0, 0);
     require_state(b, 4, 8, false, 0, 0);
     REQUIRE(f->count("admission_account_commands") == 1);
+    {
+        auto audit = f->store->audit_admission_accounts(request.tenant, request.partition);
+        REQUIRE(audit);
+        REQUIRE(audit->clean());
+        REQUIRE(audit->accounts == 2);
+        REQUIRE(audit->pending_accounts == 0);
+        REQUIRE(audit->pending_account_bytes == 0);
+        REQUIRE(audit->metered_pending_receipts == 0);
+        REQUIRE(audit->unmetered_pending_receipts == 0);
+        auto invalid_tenant = f->store->audit_admission_accounts(TenantId{}, request.partition);
+        REQUIRE_FALSE(invalid_tenant);
+        REQUIRE(invalid_tenant.error().code == "cell.invalid_audit");
+        auto invalid_partition = f->store->audit_admission_accounts(
+            request.tenant, PartitionId{virtual_partition_count});
+        REQUIRE_FALSE(invalid_partition);
+        REQUIRE(invalid_partition.error().code == "cell.invalid_audit");
+    }
 
     auto reversed = cmd1;
     std::reverse(reversed.changes.begin(), reversed.changes.end());
@@ -1109,6 +1126,21 @@ TEST_CASE("schema 15 reconfigures and retires admission accounts idempotently wi
     };
     sql(f->connection.get(), pending_sql(pending_command));
     require_state(a, 5, 20, false, 1, 1);
+    {
+        auto audit = f->store->audit_admission_accounts(request.tenant, request.partition);
+        REQUIRE(audit);
+        REQUIRE(audit->clean());
+        REQUIRE(audit->accounts == 2);
+        REQUIRE(audit->pending_accounts == 1);
+        REQUIRE(audit->pending_account_bytes == 1);
+        REQUIRE(audit->metered_pending_receipts == 1);
+        REQUIRE(audit->metered_pending_bytes == 1);
+        REQUIRE(audit->count_only_pending_receipts == 0);
+        REQUIRE(audit->unmetered_pending_receipts == 0);
+        REQUIRE(audit->account_count_mismatches == 0);
+        REQUIRE(audit->account_bytes_mismatches == 0);
+        REQUIRE(audit->receipt_bytes_mismatches == 0);
+    }
 
     auto below_count = make(CommandId::from_bytes(ids.next().bytes()),
                             {change(a, 0, 20, false, 5, 20, false)});
@@ -1224,5 +1256,38 @@ TEST_CASE("schema 15 reconfigures and retires admission accounts idempotently wi
         require_reconfigured(f->store->reconfigure_admission_accounts(bytes_max), bytes_max, false);
         require_state(b, imax, imax, false, 0, 0);
         REQUIRE(f->count("admission_account_commands") == 8);
+    }
+
+    // A receipt for a principal without an account remains visible as unmetered
+    // backlog (predating strict accounts or admitted in non-strict mode) and does
+    // not poison the counter invariants.
+    {
+        const auto c = principal_for(3);
+        const auto unmetered = CommandId::from_bytes(ids.next().bytes());
+        sql(f->connection.get(),
+            "WITH receipt AS (INSERT INTO oly_cell.receipts "
+            "(tenant_id,principal_id,stream_id,action,command_id,partition_id,identity_version,"
+            "issuer_generation,issued_at_ms,admission_until_ms,identity_authentication,digest_version,"
+            "request_digest,state,required_permissions) VALUES (" +
+            sql_id(request.tenant) + "," + sql_id(c) + "," + sql_id(stream.stream) +
+            ",'provision.unmetered'," + sql_id(unmetered) + "," +
+            std::to_string(request.partition.value) + ",1,1," + std::to_string(now - 500) +
+            "," + std::to_string(now + 60000) +
+            ",decode(repeat('01',32),'hex'),1,decode(repeat('02',32),'hex'),'accepted',1) RETURNING *) "
+            "INSERT INTO oly_cell.inbox(tenant_id,principal_id,stream_id,action,command_id,"
+            "ready_at_ms,input_schema,canonical_input) SELECT tenant_id,principal_id,stream_id,"
+            "action,command_id,accepted_at_ms,1,'legacy'::bytea FROM receipt");
+        auto audit = f->store->audit_admission_accounts(request.tenant, request.partition);
+        REQUIRE(audit);
+        REQUIRE(audit->clean());
+        REQUIRE(audit->accounts == 2);
+        REQUIRE(audit->pending_accounts == 0);
+        REQUIRE(audit->pending_account_bytes == 0);
+        REQUIRE(audit->metered_pending_receipts == 0);
+        REQUIRE(audit->unmetered_pending_receipts == 1);
+        REQUIRE(audit->unmetered_pending_input_bytes == 6);
+        REQUIRE(audit->account_count_mismatches == 0);
+        REQUIRE(audit->account_bytes_mismatches == 0);
+        REQUIRE(audit->receipt_bytes_mismatches == 0);
     }
 }

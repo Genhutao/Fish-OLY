@@ -190,6 +190,14 @@ oly-provision --config provision.json
 
 `changes` 为 1..64 项且主体唯一；每项必须显式给出新配置和 `expected_*` 当前值，`max_pending_bytes` 与 `expected_max_pending_bytes` 为整数或 `null`（无字节上限），布尔字段必须是 JSON 布尔值。新上限不得低于当前 `pending` 或 `pending_bytes`；期望值不匹配、账户缺失或越界分别返回 `cell.admission_quota_conflict`、`cell.admission_account_missing`、`cell.admission_limit_below_usage`，整笔事务回滚。`retired: true` 仍计量并允许在途命令结束归还额度，但拒绝新的受理；不会删除账户或重置计数。同一 `command` 同参数的精确重试返回 `replayed`，即使之后账户又被其他命令修改，仅返回原命令成功记录而不再次改写；同键改参数返回 `cell.identity_conflict`。UnknownCommit 仍按同一完整配置核对。仅 `reconfigured` 与 `replayed` 输出 `change_count`，不披露密钥、路径、reference 或摘要。
 
+迁移 0015 后，同一工具还接受只读 `schema: 3` 审计某个 `(tenant, partition)` 的受理账户与积压，不写入任何状态、不返回主体或命令身份：
+
+```json
+{"schema": 3, "tenant": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "partition": 1}
+```
+
+输出固定结构 `scope/accounts/receipts/checks`：`accounts` 为账户数、退役数、待处理条数与字节总数；`receipts` 区分已计量待处理、旧 0014 前仅计条数的待处理、未计量积压及其实际输入字节、已超过 `execution_deadline_ms` 的待处理数；`checks` 报告账户条数、账户字节、逐回执输入字节三类漂移计数。三者全为 0 时 `status=clean` 并退出 0；存在漂移时向 stderr 输出 `status=drift` 并退出 5；数据库/schema 不可用退出 3，输入非法退出 2。该工具只核对，不取消、不排空、不自动收束积压。
+
 ### 纯文本模型任务（组件已验收）
 
 库接口新增 `CellService::submit_text_task` 和 `POST /v1/cell/streams/{stream}/model-tasks`，由可信装配设置 `CellServiceOptions.text_task_provider`、`text_task_model`、`text_task_config_version` 和可选 `text_task_partition`。未装配时端点返回 `cell.text_task_unconfigured`。当前 `oly-server` 仍为 demo-only 入口，尚未开放文本任务启动配置：宿主持久消费 shutdown handoff、积压额度与任务费用闭环仍待完成。

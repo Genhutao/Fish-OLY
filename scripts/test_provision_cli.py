@@ -262,3 +262,42 @@ class ProvisionCli(unittest.TestCase):
             {k: v for k, v in reconfig['changes'][0].items() if k != 'expected_retired'}])
         self.invoke_reconfigure(incomplete, 'error', 'provision.invalid_config')
         self.assertEqual(sql('SELECT count(*) FROM oly_cell.admission_account_commands;'), '2')
+
+        # Schema 3 is a read-only audit: two pending receipts (one count-only from
+        # before migration 14 and one metered with 5 input bytes) and no drift.
+        audit_config = dict(schema=3, tenant=base['tenant'], partition=partition)
+        expected_clean = dict(
+            status='clean', code='provision.ok',
+            message='Admission account audit is clean.',
+            scope=dict(tenant=base['tenant'], partition=partition),
+            accounts=dict(total=128, retired=2, pending=2, pending_bytes=5),
+            receipts=dict(metered_pending=2, metered_pending_bytes=5,
+                          count_only_pending=1, unmetered_pending=0,
+                          unmetered_pending_input_bytes=0, overdue_pending=0),
+            checks=dict(account_count_mismatch=0, account_bytes_mismatch=0,
+                        receipt_bytes_mismatch=0))
+        self.config.write_text(json.dumps(audit_config), encoding='utf-8')
+        result = subprocess.run([self.exe, '--config', str(self.config)], env=self.env,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(result.stdout.splitlines(),
+                         [json.dumps(expected_clean, separators=(',', ':')).encode()])
+        for bad in [
+            dict(audit_config, extra=True),
+            {k: v for k, v in audit_config.items() if k != 'partition'},
+            dict(audit_config, partition=65536),
+            dict(audit_config, schema=4),
+        ]:
+            self.config.write_text(json.dumps(bad), encoding='utf-8')
+            result = subprocess.run([self.exe, '--config', str(self.config)], env=self.env,
+                                    capture_output=True, timeout=30)
+            expected = dict(status='error', code='provision.invalid_config',
+                            message='Invalid provisioning input or unreadable input file.')
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, b'')
+            self.assertEqual(result.stderr.splitlines(),
+                             [json.dumps(expected, separators=(',', ':')).encode()])
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.admission_account_commands;'), '2')
+        self.assertEqual(sql('SELECT pending,pending_bytes FROM oly_cell.admission_accounts '
+                             f'WHERE principal_id={max_bytes_principal};'), '1|5')

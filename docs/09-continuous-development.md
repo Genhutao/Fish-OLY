@@ -7,7 +7,7 @@
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消及最小权限运行组角色发放脚本已验收 | 执行期限自动收束、历史积压核对/排空、控制命令保留容量、正式双角色部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本及只读积压/计数审计（CLI schema 3）已验收 | 执行期限自动收束、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **受理账户只读审计（CLI schema 3）**。`PostgresCellStore::audit_admission_accounts` 与 `oly-provision` schema 3 在单个 SQL 快照中按 `(tenant, partition)` 汇总账户与未终态回执，核对账户条数/字节守恒及逐回执实际 inbox/task 输入字节；区分 0014 前仅计条数待处理、未计量历史积压及按数据库时钟已超过执行期限的待处理数，只输出聚合值和三类漂移计数。存在漂移时报告输出至 stderr 并退出 5，成功退出 0，不执行取消/排空/自动收束，不披露身份或凭据。联合定向 `[provision],[admission_reconfigure]` 37 个用例/2458 条断言通过；真实 `oly-provision` 进程测试 1/1、6.664 s 通过，覆盖 schema3 clean 报告、三处漂移计数为 0、只读不改变 pending/命令表及非法配置拒绝。完整 Release CTest 18/18、121.86 s（PG 64.62 s、fail-stop 0.04 s）通过。
+
 - **PostgreSQL 最小权限运行角色**。新增 `scripts/provision_postgres_runtime_role.py` 与 `test_provision_postgres_runtime_role.py`：在迁移 15 数据库上幂等创建受限 NOLOGIN 组角色，撤销 PUBLIC 对 schema/表/函数/序列的权限，授予运行操作所需 SELECT/INSERT/UPDATE 与函数 EXECUTE，同时保持 `schema_migrations`、`partitions`、`identity_issuers`、`authority_provisions`、`admission_account_commands` 只读；不授予 DELETE、TRUNCATE、DDL、TRIGGER、GRANT OPTION 或 `session_replication_role`。真实专用库测试 6 项（4 单元 + 2 集成）通过，覆盖重复执行、角色属性、权限与拒绝矩阵、已有登录角色安全拒绝及临时角色清理；DSN/凭据与外部错误不回显。该脚本只发放组角色，登录角色成员关系、正式双角色部署与连接冒烟仍需运维配置，不构成备份角色恢复或生产 HA 证据。
 
 - **退役账户与 64 位边界定向**。`[admission_reconfigure]` 2 个用例/410 条断言通过：补充 `pending=0` 时 `retired=true` 仍拒绝新计量受理（排除仅因满额失败）、在途命令期间退役后经存储 `cancel_command` 原子取消并归还条数/字节且重放保持幂等，以及 `max_pending`/`max_pending_bytes` 取 `INT64_MAX` 的摘要、数据库写入与状态往返。独立审查未发现最近取消/调额提交的可复现正确性缺陷；文档明确 schema 1 发放不会解除 `retired`。完整 Release CTest 18/18、126.51 s（PG 65.50 s、fail-stop 0.04 s）通过。
@@ -266,7 +268,7 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
-1. **N1 收口**：固定费用提交点、受理条数/字节额度、原子发放/CLI、在线调额/退役、受控/管理代取消及最小权限运行组角色脚本已验收；继续完成执行期限自动收束、历史受理积压核对/排空、控制命令保留容量、正式双角色部署与 `oly-server` 生产装配、跨 Cell 路由及同语义 Release 容量基线，不宣称跨分区总额度。
+1. **N1 收口**：固定费用提交点、受理条数/字节额度、原子发放/CLI、在线调额/退役、受控/管理代取消、最小权限运行组角色脚本及只读积压/计数审计已验收；继续完成执行期限自动收束、历史积压排空、控制命令保留容量、正式双角色部署与 `oly-server` 生产装配、跨 Cell 路由及同语义 Release 容量基线，不宣称跨分区总额度。
 2. **N2 其余出口**：纯文本任务组件闭环、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。精确候选恢复、永久安装栅栏、schema9 提案与 schema10 显式激活/安装/确认、已激活后继的显式恢复及固定原批次移交已实现并验收；继续补陈旧后继退出、未决 claims 权威收束与文件安全退役。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。继续推进 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。

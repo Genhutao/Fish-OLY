@@ -310,8 +310,33 @@ inline cell::AdmissionReconfigureRequest parse_reconfigure_config(std::string_vi
     return request;
 }
 
+struct AdmissionAuditScope {
+    cell::TenantId tenant;
+    cell::PartitionId partition{};
+};
+
+// Schema 3: read-only admission backlog/counter audit scope.
+inline AdmissionAuditScope parse_audit_config(std::string_view input) {
+    using namespace detail;
+    if (input.empty() || input.size() > max_config_bytes) invalid();
+    UniqueKeys(input).check();
+    boost::system::error_code ec;
+    boost::json::parse_options options;
+    options.max_depth = 4;
+    const auto json = boost::json::parse(input, ec, {}, options);
+    if (ec || !json.is_object()) invalid();
+    const auto& root = object(json, {"schema", "tenant", "partition"});
+    if (integer(field(root, "schema"), 3, 3) != 3) invalid();
+    AdmissionAuditScope scope;
+    scope.tenant = id<cell::TenantId>(field(root, "tenant"));
+    scope.partition = cell::PartitionId{static_cast<std::uint32_t>(integer(
+        field(root, "partition"), 0, cell::virtual_partition_count - 1))};
+    return scope;
+}
+
 struct ConfigDocument {
-    std::variant<cell::AuthorityProvisionRequest, cell::AdmissionReconfigureRequest> request;
+    std::variant<cell::AuthorityProvisionRequest, cell::AdmissionReconfigureRequest,
+                 AdmissionAuditScope> request;
 };
 
 inline ConfigDocument load_config_document(const std::filesystem::path& filename) {
@@ -335,6 +360,9 @@ inline ConfigDocument load_config_document(const std::filesystem::path& filename
     }
     if (schema->as_int64() == 2) {
         return ConfigDocument{parse_reconfigure_config(data)};
+    }
+    if (schema->as_int64() == 3) {
+        return ConfigDocument{parse_audit_config(data)};
     }
     detail::invalid();
 }
@@ -394,9 +422,42 @@ inline std::string reconfigure_unknown_report(const cell::AdmissionReconfigureRe
     return reconfigure_report("unknown", "cell.commit_unknown",
         "Commit outcome unknown. Retry the same complete configuration with the same command.", &request);
 }
+inline std::string audit_summary_report(const AdmissionAuditScope& scope,
+                                        const cell::AdmissionAccountAudit& audit) {
+    boost::json::object output;
+    output["status"] = audit.clean() ? "clean" : "drift";
+    output["code"] = audit.clean() ? "provision.ok" : "cell.admission_audit_drift";
+    output["message"] = audit.clean()
+        ? "Admission account audit is clean."
+        : "Admission account audit found counter or input-byte drift.";
+    output["scope"] = {{"tenant", scope.tenant.str()}, {"partition", scope.partition.value}};
+    output["accounts"] = {{"total", audit.accounts}, {"retired", audit.retired_accounts},
+                          {"pending", audit.pending_accounts},
+                          {"pending_bytes", audit.pending_account_bytes}};
+    output["receipts"] = {{"metered_pending", audit.metered_pending_receipts},
+                          {"metered_pending_bytes", audit.metered_pending_bytes},
+                          {"count_only_pending", audit.count_only_pending_receipts},
+                          {"unmetered_pending", audit.unmetered_pending_receipts},
+                          {"unmetered_pending_input_bytes", audit.unmetered_pending_input_bytes},
+                          {"overdue_pending", audit.overdue_pending_receipts}};
+    output["checks"] = {{"account_count_mismatch", audit.account_count_mismatches},
+                        {"account_bytes_mismatch", audit.account_bytes_mismatches},
+                        {"receipt_bytes_mismatch", audit.receipt_bytes_mismatches}};
+    return boost::json::serialize(output);
+}
+inline std::string audit_error_report(const AdmissionAuditScope& scope, std::string_view code,
+                                      std::string_view message) {
+    boost::json::object output;
+    output["status"] = "error";
+    output["code"] = code;
+    output["message"] = message;
+    output["scope"] = {{"tenant", scope.tenant.str()}, {"partition", scope.partition.value}};
+    return boost::json::serialize(output);
+}
 inline std::string_view safe_rejection_code(std::string_view code) {
     for (const auto allowed : {"cell.invalid_authority", "cell.invalid_admission_change", "cell.identity_conflict",
-             "cell.issuer_conflict", "cell.issuer_unverified", "cell.stale_owner", "cell.quota_conflict",
+             "cell.invalid_audit", "cell.issuer_conflict", "cell.issuer_unverified", "cell.stale_owner",
+             "cell.quota_conflict",
              "cell.schema_upgrade_required", "cell.admission_quota_conflict", "cell.admission_account_missing",
              "cell.admission_limit_below_usage", "cell.partition_missing", "cell.pool_exhausted",
              "cell.storage_corrupt"})

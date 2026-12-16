@@ -13,6 +13,7 @@ namespace provision = oly::app::provision;
 constexpr int invalid_input = 2;
 constexpr int not_committed = 3;
 constexpr int unknown_commit = 4;
+constexpr int audit_drift = 5;
 
 int run(int argc, char** argv) {
     // Only two arguments are legal; bound argument collection before allocation.
@@ -40,8 +41,11 @@ int run(int argc, char** argv) {
                      "expected_max_pending, expected_max_pending_bytes (integer or null), expected_retired.\n"
                      "Schema 2 requires migration 0015. New limits must cover current pending usage; retired\n"
                      "accounts refuse new admissions while existing commands still drain. It creates no credentials.\n"
-                     "DB role isolation is not implemented; this tool is not a complete production control plane.\n"
-                     "Exit: 0 confirmed/replayed, 2 input, 3 not committed/open failure, 4 unknown.\n";
+                     "Schema 3 audits admission counters/backlog read-only: tenant, partition. It reports only\n"
+                     "aggregates and drift counts; it never modifies state or prints principal/command identities.\n"
+                     "Use a dedicated admin DSN for writes; runtime least-privilege roles use a separate script.\n"
+                     "Exit: 0 clean/confirmed/replayed, 2 input, 3 not committed/open/audit failure, 4 unknown,\n"
+                     "5 audit drift.\n";
         return 0;
     }
 
@@ -77,6 +81,35 @@ int run(int argc, char** argv) {
         } catch (...) {
             std::cerr << provision::unknown_report(*request) << '\n';
             return unknown_commit;
+        }
+    }
+
+    if (auto* scope = std::get_if<provision::AdmissionAuditScope>(&document.request)) {
+        auto opened = oly::cell::PostgresCellStore::open(store_options);
+        if (!opened) {
+            std::cerr << provision::audit_error_report(
+                *scope, "provision.open_failed", "Database open failed.") << '\n';
+            return not_committed;
+        }
+        try {
+            auto audit = (*opened)->audit_admission_accounts(scope->tenant, scope->partition);
+            if (!audit) {
+                std::cerr << provision::audit_error_report(
+                    *scope, provision::safe_rejection_code(audit.error().code),
+                    "Admission account audit could not complete.") << '\n';
+                return not_committed;
+            }
+            const auto summary = provision::audit_summary_report(*scope, *audit);
+            if (audit->clean()) {
+                std::cout << summary << '\n';
+                return 0;
+            }
+            std::cerr << summary << '\n';
+            return audit_drift;
+        } catch (...) {
+            std::cerr << provision::audit_error_report(
+                *scope, "provision.internal", "Admission account audit could not complete.") << '\n';
+            return not_committed;
         }
     }
 
