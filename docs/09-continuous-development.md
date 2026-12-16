@@ -12,7 +12,7 @@
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
-| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收；独立 `oly-task-worker` 正式入口已构建（strict env、真实 HTTP、默认期限收束/恢复检查、优雅停机） | 与 `oly-server`/统一运维编排和就绪探测未接线；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
+| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收；独立 `oly-task-worker` 正式入口已构建（strict env、真实 HTTP、默认期限收束/恢复检查、优雅停机），并支持可选 `TaskStorageHost`/spool 持久停机报告发布 | 与 `oly-server`/统一运维编排和就绪探测未接线；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
 | N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认、已激活后继的显式恢复与固定原批次移交已通过定向、全量与恢复验收 | 陈旧后继退出、固定 pending 释放与文件安全退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
@@ -176,6 +176,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 候选扫描复用一次 OLYB 编码得到引用和字节数。OLYC v2 的前驱与后继 ID、摘要均须分别不同。准备阶段拒绝新任务只安装其自身的结果，避免同一轮额外重试其他待确认项。没有新增吞吐量或延迟基准。首次编译发现 fake 返回值默认构造失败（MSVC C2512），改为显式构造未提交结果。
 
 ## 最新验证
+
+- **任务入口可选持久停机报告（TaskStorageHost/spool）**。`oly-task-worker` 新增环境组 `OLY_TASK_SPOOL_DIR` + `OLY_TASK_STORE_NAMESPACE`（非零 64 hex；可选 `OLY_TASK_HANDOFF_ID` 非 nil ULID，缺省启动生成）：要么全部缺省沿用原进程内报告路径，要么完整提供并经 `TaskStorageHost`/`TaskHandoffSpool` 在停机时发布完整 stop report/handoff，只有发布确认且本地收束/无 collection_error 才正常退出；缺项、空/非法命名空间、非法 handoff 或目录/发布失败 fail closed，未确认所有权保留并由 slot 的 fail-stop 语义阻止静默丢弃。`[task_worker]` 定向 9 个用例/203 条断言通过；实际进程验证 `--help` 暴露新配置且不完整 spool 组返回固定码 `task_worker.spool_incomplete` 退出 2。未运行完整 CTest，也未做真实 SIGINT+spool 发布的进程级链路测试；与 `oly-server`/统一编排、就绪探测仍待接线。
 
 - **CellService→PostgreSQL 同语义基准入口**。新增 `bench/cell_pg_bench.cpp` 与 Release 目标 `oly-cell-bench`，按显式回环专用库 gate 验证 DSN，真实执行签名/Admission/Commit/重放/授权回执查询/历史分页并输出单调时钟 p50/p95/p99/max 与吞吐。Release 单线程/单连接池小规格实测（messages=100、replays=20、lookups=20、history=10、warmup=5）：append 160.48 ops/s（p50 6003us/p95 8072us/p99 8319us/max 9516us）、replay 584.83 ops/s（p50 1562us）、lookup 1220.41 ops/s（p50 733us）、history 1062.25 ops/s（p50 909us），全部 errors=0，setup 88.829ms、total 772.073ms；语义固定 `local_flush; cell_service; postgresql; no_http`。仅单次冒烟样本，不构成容量 SLA 或跨存储对比结论；未运行完整 CTest。
 

@@ -1,11 +1,13 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
+#include <oly/app/task_storage_host.hpp>
 #include <oly/app/task_storage_worker.hpp>
 #include <oly/app/task_worker_config.hpp>
 #include <oly/app/text_task_executor.hpp>
 #include <oly/cell_pg/postgres_store.hpp>
 #include <oly/cell_svc/text_task_revalidator.hpp>
+#include <oly/core/ulid.hpp>
 #include <oly/gateway/http_provider.hpp>
 
 #include <array>
@@ -67,15 +69,11 @@ struct StopOutcome {
     bool deadline_reached{};
     bool journal_flush_failed{};
     bool has_handoff{};
+    bool collection_error{};
     std::size_t abandoned_controls{};
 };
 
-// Joins before borrowing the report; every field is copied while the worker owns it.
-StopOutcome stop_and_join(oly::app::TaskStorageWorker& worker) {
-    const auto retained_future =
-        worker.stop(oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
-    (void)retained_future;
-    worker.join();
+StopOutcome read_stop_outcome(const oly::app::TaskStorageWorker& worker) {
     const auto* const report = worker.stop_report_after_join();
     StopOutcome out;
     if (report == nullptr) return out;
@@ -86,16 +84,26 @@ StopOutcome stop_and_join(oly::app::TaskStorageWorker& worker) {
     out.deadline_reached = report->deadline_reached;
     out.journal_flush_failed = report->journal_flush.failed != 0;
     out.has_handoff = !report->handoff.known_results.empty() ||
-                      !report->handoff.unresolved_claims.empty() ||
-                      !report->handoff.collection_error.code.empty();
+                      !report->handoff.unresolved_claims.empty();
+    out.collection_error = !report->handoff.collection_error.code.empty();
     out.abandoned_controls = report->abandoned_controls;
     return out;
 }
 
-bool clean_stop(const StopOutcome& outcome) noexcept {
+// Joins before borrowing the report; every field is copied while the worker owns it.
+StopOutcome stop_and_join(oly::app::TaskStorageWorker& worker) {
+    const auto retained_future =
+        worker.stop(oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
+    (void)retained_future;
+    worker.join();
+    return read_stop_outcome(worker);
+}
+
+bool clean_stop(const StopOutcome& outcome, const bool handoff_published) noexcept {
     return outcome.have_report && outcome.state == oly::app::TaskStorageState::stopped &&
            outcome.lane_exited && outcome.locally_drained && !outcome.deadline_reached &&
-           !outcome.journal_flush_failed && !outcome.has_handoff &&
+           !outcome.journal_flush_failed && !outcome.collection_error &&
+           (handoff_published || !outcome.has_handoff) &&
            outcome.abandoned_controls == 0;
 }
 
@@ -127,6 +135,9 @@ int run(int argc, char** argv) {
                      "    OLY_CELL_RECEIPT_RETENTION_MS (1..365 days),\n"
                      "    OLY_TASK_EXPIRY_INTERVAL_MS (1..3600000),\n"
                      "    OLY_TASK_MAX_EXPIRIES_PER_PUMP (1..64)\n"
+                     "  optional durable stop report group: OLY_TASK_SPOOL_DIR +\n"
+                     "    OLY_TASK_STORE_NAMESPACE (64 hex, non-zero); optional\n"
+                     "    OLY_TASK_HANDOFF_ID (26-char non-nil ULID; generated when absent).\n"
                      "Exit: 0 clean shutdown, 2 invalid arguments/configuration, 1 startup/stop failure.\n";
         return 0;
     }
@@ -216,8 +227,62 @@ int run(int argc, char** argv) {
 
     if (std::signal(SIGINT, on_stop_signal) == SIG_ERR ||
         std::signal(SIGTERM, on_stop_signal) == SIG_ERR) {
-        (void)stop_and_join(*worker);
+        worker.reset();
         return report_failure("task_worker.start_failed", "Task worker failed to start.");
+    }
+
+    if (config.spool_enabled()) {
+        const oly::CommandId handoff_id = config.handoff_id.value_or(
+            oly::CommandId::from_bytes(oly::UlidFactory{}.next().bytes()));
+        const oly::app::TaskStorageHandoffIdentity identity{
+            *config.store_namespace, handoff_id, partition, owner_epoch};
+        oly::app::TaskHandoffSpool::Options spool_options;
+        spool_options.directory = *config.spool_directory;
+        spool_options.store_namespace = *config.store_namespace;
+        spool_options.partition = partition;
+        auto spool = oly::app::TaskHandoffSpool::open(std::move(spool_options));
+        if (!spool) {
+            worker.reset();
+            return report_failure("task_worker.spool_open_failed",
+                                  "Task worker failed to start.");
+        }
+        oly::app::TaskStorageShutdownSlot slot(identity, std::move(worker));
+        {
+            oly::app::TaskStorageHost host(slot, **spool);
+            const auto started = slot.worker()->start();
+            if (!started) {
+                (void)host.stop_join_publish(
+                    oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
+                return report_failure("task_worker.start_failed", "Task worker failed to start.");
+            }
+            bool observed_failure = false;
+            for (;;) {
+                if (g_stop_requested.load(std::memory_order_relaxed)) break;
+                const auto snapshot = slot.worker()->snapshot();
+                if (snapshot.state == oly::app::TaskStorageState::failed ||
+                    snapshot.lane_exited) {
+                    observed_failure = true;
+                    break;
+                }
+                std::this_thread::sleep_for(stop_poll_interval);
+            }
+            const auto published = host.stop_join_publish(
+                oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
+            if (!published) {
+                return report_failure("task_worker.stop_failed",
+                                      "Task worker failed to stop cleanly.");
+            }
+            const auto outcome = read_stop_outcome(*slot.worker());
+            if (observed_failure) {
+                return report_failure("task_worker.start_failed",
+                                      "Task worker failed to start or run.");
+            }
+            if (!clean_stop(outcome, true)) {
+                return report_failure("task_worker.stop_failed",
+                                      "Task worker failed to stop cleanly.");
+            }
+            return 0;
+        }
     }
 
     const auto started = worker->start();
@@ -241,7 +306,7 @@ int run(int argc, char** argv) {
     if (observed_failure) {
         return report_failure("task_worker.start_failed", "Task worker failed to start or run.");
     }
-    if (!clean_stop(outcome)) {
+    if (!clean_stop(outcome, false)) {
         return report_failure("task_worker.stop_failed", "Task worker failed to stop cleanly.");
     }
     return 0;

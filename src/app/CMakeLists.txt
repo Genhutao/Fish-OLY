@@ -53,7 +53,7 @@ if(TARGET Oly::cell_svc)
                 target_compile_features(oly-task-worker PRIVATE cxx_std_20)
                 target_link_libraries(oly-task-worker PRIVATE
                     Oly::app
-                    Oly::task_storage_worker
+                    Oly::task_storage_host
                     Oly::text_task_executor
                     Oly::cell_pg
                     Oly::cell_svc

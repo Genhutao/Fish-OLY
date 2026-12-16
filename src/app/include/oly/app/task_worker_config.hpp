@@ -3,10 +3,12 @@
 // Error diagnostics are stable codes only and never include values or credentials.
 #pragma once
 
+#include <array>
 #include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <span>
@@ -14,6 +16,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+
+#include <oly/core/id.hpp>
 
 namespace oly::app::task_worker {
 
@@ -53,6 +57,17 @@ struct Config {
     std::int64_t receipt_retention_ms{default_receipt_retention_ms};
     std::uint32_t expiry_interval_ms{1000};
     std::uint32_t max_expiries_per_pump{8};
+    // Optional durable stop-report publication. All three keys form one group:
+    // spool directory + store namespace are required together; handoff_id is optional
+    // (generated once when absent). Without the group the worker keeps its in-memory
+    // stop report behavior and fails on non-empty handoff.
+    std::optional<std::filesystem::path> spool_directory;
+    std::optional<oly::ContentId> store_namespace;
+    std::optional<oly::CommandId> handoff_id;
+
+    [[nodiscard]] bool spool_enabled() const noexcept {
+        return spool_directory.has_value();
+    }
 };
 
 struct CommandLine {
@@ -130,6 +145,35 @@ template <std::unsigned_integral T>
     throw ConfigError(code);
 }
 
+[[nodiscard]] inline oly::ContentId store_namespace_id(
+    const std::string_view code, const std::string_view text) {
+    if (text.size() != 64) throw ConfigError(code);
+    std::array<std::byte, 32> bytes{};
+    bool nonzero = false;
+    const auto nibble = [&](const char raw) -> unsigned {
+        if (raw >= '0' && raw <= '9') return static_cast<unsigned>(raw - '0');
+        if (raw >= 'a' && raw <= 'f') return static_cast<unsigned>(raw - 'a') + 10;
+        if (raw >= 'A' && raw <= 'F') return static_cast<unsigned>(raw - 'A') + 10;
+        throw ConfigError(code);
+    };
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const auto value = static_cast<std::byte>((nibble(text[2 * i]) << 4) |
+                                                  nibble(text[2 * i + 1]));
+        if (value != std::byte{}) nonzero = true;
+        bytes[i] = value;
+    }
+    if (!nonzero) throw ConfigError(code);
+    return oly::ContentId::from_bytes(bytes);
+}
+
+[[nodiscard]] inline oly::CommandId handoff_command_id(
+    const std::string_view code, const std::string_view text) {
+    if (text.size() != 26) throw ConfigError(code);
+    const auto parsed = oly::CommandId::from_string(text);
+    if (!parsed || parsed->is_nil()) throw ConfigError(code);
+    return *parsed;
+}
+
 } // namespace detail
 
 // Getter must be callable as optional<string_view> get(string_view) and return a view
@@ -185,6 +229,21 @@ template <typename Getter>
         "task_worker.expiry_interval_ms", get("OLY_TASK_EXPIRY_INTERVAL_MS"), 1000, 1, 3600000);
     out.max_expiries_per_pump = detail::optional_unsigned<std::uint32_t>(
         "task_worker.max_expiries_per_pump", get("OLY_TASK_MAX_EXPIRIES_PER_PUMP"), 8, 1, 64);
+    const auto spool_dir = get("OLY_TASK_SPOOL_DIR");
+    const auto store_namespace = get("OLY_TASK_STORE_NAMESPACE");
+    const auto handoff_id = get("OLY_TASK_HANDOFF_ID");
+    if (spool_dir || store_namespace || handoff_id) {
+        if (!spool_dir || !store_namespace) throw ConfigError("task_worker.spool_incomplete");
+        if (spool_dir->empty() || spool_dir->find('\0') != std::string_view::npos)
+            throw ConfigError("task_worker.spool_directory");
+        out.spool_directory = std::filesystem::path(
+            std::u8string(spool_dir->begin(), spool_dir->end()));
+        out.store_namespace = detail::store_namespace_id(
+            "task_worker.store_namespace", *store_namespace);
+        if (handoff_id) {
+            out.handoff_id = detail::handoff_command_id("task_worker.handoff_id", *handoff_id);
+        }
+    }
     return out;
 }
 

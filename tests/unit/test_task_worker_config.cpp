@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -11,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -246,6 +248,71 @@ TEST_CASE("task worker configuration diagnostics never echo secrets",
         REQUIRE(error.code() == "task_worker.cell_partition");
         REQUIRE(error.code().find("supersecret") == std::string_view::npos);
         REQUIRE(error.code().find("postgresql") == std::string_view::npos);
+    }
+}
+
+TEST_CASE("task worker spool group is optional but strictly validated as a whole",
+          "[unit][app][task_worker]") {
+    auto env = base_env();
+    const auto plain = parse(env);
+    REQUIRE_FALSE(plain.spool_enabled());
+    REQUIRE_FALSE(plain.store_namespace.has_value());
+    REQUIRE_FALSE(plain.handoff_id.has_value());
+
+    env["OLY_TASK_SPOOL_DIR"] = "C:/preprovisioned/oly-spool";
+    const std::string test_namespace(64, 'a');
+    env["OLY_TASK_STORE_NAMESPACE"] = test_namespace;
+    env["OLY_TASK_HANDOFF_ID"] = "00000000000000000000000001";
+    const auto grouped = parse(env);
+    REQUIRE(grouped.spool_enabled());
+    REQUIRE(grouped.spool_directory == std::filesystem::path("C:/preprovisioned/oly-spool"));
+    REQUIRE(grouped.store_namespace.has_value());
+    REQUIRE(grouped.store_namespace->str() == test_namespace);
+    REQUIRE(grouped.handoff_id.has_value());
+    REQUIRE(grouped.handoff_id->str() ==
+            oly::CommandId::from_string("00000000000000000000000001")->str());
+
+    auto uppercase_env = env;
+    uppercase_env["OLY_TASK_STORE_NAMESPACE"] = std::string(63, 'A') + "F";
+    REQUIRE(parse(uppercase_env).store_namespace->str() == std::string(63, 'a') + "f");
+
+    {
+        auto only_dir = base_env();
+        only_dir["OLY_TASK_SPOOL_DIR"] = "C:/spool";
+        REQUIRE_THROWS_AS(parse(only_dir), tw::ConfigError);
+    }
+    {
+        auto only_namespace = base_env();
+        only_namespace["OLY_TASK_STORE_NAMESPACE"] = std::string(64, 'a');
+        REQUIRE_THROWS_AS(parse(only_namespace), tw::ConfigError);
+    }
+    {
+        auto only_handoff = base_env();
+        only_handoff["OLY_TASK_HANDOFF_ID"] = "00000000000000000000000001";
+        REQUIRE_THROWS_AS(parse(only_handoff), tw::ConfigError);
+    }
+    for (const auto& dir : {std::string{}, std::string{"a\0b", 3}}) {
+        auto bad = env;
+        bad["OLY_TASK_SPOOL_DIR"] = dir;
+        REQUIRE_THROWS_AS(parse(bad), tw::ConfigError);
+    }
+    const std::vector<std::string> bad_namespaces{
+        "", std::string(63, 'a'), std::string(64, '0'),
+        std::string(64, 'a') + "b", std::string(63, 'a') + "g"};
+    for (const auto& bad : bad_namespaces) {
+        auto bad_env = env;
+        bad_env["OLY_TASK_STORE_NAMESPACE"] = bad;
+        INFO("namespace length=" << bad.size());
+        REQUIRE_THROWS_AS(parse(bad_env), tw::ConfigError);
+    }
+    const std::vector<std::string> bad_handoffs{
+        "", "bad", "0000000000000000000000000", "000000000000000000000000000",
+        std::string(26, '0')};
+    for (const auto& bad : bad_handoffs) {
+        auto bad_env = env;
+        bad_env["OLY_TASK_HANDOFF_ID"] = bad;
+        INFO("handoff length=" << bad.size());
+        REQUIRE_THROWS_AS(parse(bad_env), tw::ConfigError);
     }
 }
 
