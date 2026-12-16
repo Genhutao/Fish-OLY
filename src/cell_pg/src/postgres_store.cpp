@@ -3417,6 +3417,116 @@ WriteOutcome PostgresCellStore::commit_batch(
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
 }
 
+struct PendingTaskTerminalization {
+    TaskId id;
+    std::int64_t generation{};
+    std::int64_t attempt{};
+};
+struct PendingCommandInspection {
+    std::vector<PendingTaskTerminalization> tasks;
+    Error blocker; // empty code means terminalizable (subject to caller's receipt checks)
+};
+Result<PendingCommandInspection> inspect_pending_command(
+    PgConn& conn, const CommandKey& key, bool journal_capable, bool candidate_capable) {
+    const auto add_key = [&](Params& params) {
+        params.add_id(key.resource.tenant);
+        params.add_id(key.principal);
+        params.add_id(key.resource.stream);
+        params.add(key.action);
+        params.add_id(key.command);
+    };
+    Params tasks_params;
+    add_key(tasks_params);
+    auto tasks = exec_params(conn,
+        "SELECT task_id, state::text, generation, attempt FROM oly_cell.tasks "
+        "WHERE tenant_id=$1 AND origin_principal_id=$2 AND stream_id=$3 "
+        "AND origin_action=$4 AND origin_command_id=$5 ORDER BY task_id FOR UPDATE", tasks_params);
+    if (!tasks) return unexpected(tasks.error());
+    PendingCommandInspection inspection;
+    const auto rows = static_cast<std::size_t>(PQntuples(*tasks));
+    inspection.tasks.reserve(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+        auto task_id = id_at<TaskId>(tasks->get(), static_cast<int>(i), 0);
+        const std::string task_state = text_at(tasks->get(), static_cast<int>(i), 1);
+        auto generation = i64_at(tasks->get(), static_cast<int>(i), 2);
+        auto attempt = i64_at(tasks->get(), static_cast<int>(i), 3);
+        if (!task_id) return unexpected(task_id.error());
+        if (!generation) return unexpected(generation.error());
+        if (!attempt) return unexpected(attempt.error());
+        if (task_state != "ready" && task_state != "claimed") {
+            inspection.blocker = err("cell.command_in_flight", task_id->str());
+            return inspection;
+        }
+        Params task_params;
+        task_params.add_id(key.resource.tenant);
+        task_params.add_id(*task_id);
+        auto attempts = exec_params(conn,
+            "SELECT 1 FROM oly_cell.task_attempts WHERE tenant_id=$1 AND task_id=$2 "
+            "LIMIT 1 FOR UPDATE", task_params);
+        if (!attempts) return unexpected(attempts.error());
+        if (PQntuples(*attempts) != 0) {
+            inspection.blocker = err("cell.command_in_flight", task_id->str());
+            return inspection;
+        }
+        if (journal_capable) {
+            auto journal = exec_params(conn,
+                "SELECT 1 FROM oly_cell.task_result_journal WHERE tenant_id=$1 AND task_id=$2 "
+                "LIMIT 1 FOR UPDATE", task_params);
+            if (!journal) return unexpected(journal.error());
+            if (PQntuples(*journal) != 0) {
+                inspection.blocker = err("cell.command_in_flight", task_id->str());
+                return inspection;
+            }
+        }
+        if (candidate_capable) {
+            auto candidate = exec_params(conn,
+                "SELECT 1 FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2 "
+                "LIMIT 1 FOR UPDATE", task_params);
+            if (!candidate) return unexpected(candidate.error());
+            if (PQntuples(*candidate) != 0) {
+                inspection.blocker = err("cell.command_in_flight", task_id->str());
+                return inspection;
+            }
+        }
+        inspection.tasks.push_back({*task_id, *generation, *attempt});
+    }
+    Params other_params;
+    add_key(other_params);
+    auto other = exec_params(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.charge_reservations WHERE tenant_id=$1 "
+        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5) "
+        "OR EXISTS (SELECT 1 FROM oly_cell.outbox WHERE tenant_id=$1 "
+        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5)",
+        other_params);
+    if (!other) return unexpected(other.error());
+    auto blocked = bool_at(other->get(), 0, 0);
+    if (!blocked) return unexpected(blocked.error());
+    if (*blocked) inspection.blocker = err("cell.command_in_flight",
+                                            "command has charge or outbox evidence");
+    return inspection;
+}
+
+Result<void> terminalize_pending_tasks(PgConn& conn, const CommandKey& key,
+                                       const std::vector<PendingTaskTerminalization>& tasks,
+                                       const char* failure_message) {
+    for (const auto& task : tasks) {
+        Params update;
+        update.add_id(key.resource.tenant);
+        update.add_id(task.id);
+        update.add_i64(task.generation);
+        update.add_i64(task.attempt);
+        auto done = exec_params(conn,
+            "UPDATE oly_cell.tasks SET state='terminal', claim_until_ms=NULL "
+            "WHERE tenant_id=$1 AND task_id=$2 AND generation=$3 AND attempt=$4 "
+            "AND state IN ('ready','claimed') RETURNING task_id", update);
+        if (!done) return unexpected(done.error());
+        if (PQntuples(*done) != 1) {
+            return unexpected(err("cell.storage_corrupt", failure_message));
+        }
+    }
+    return {};
+}
+
 WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& request) {
     const auto& key = request.key;
     if (key.resource.tenant.is_nil() || key.resource.stream.is_nil() ||
@@ -3540,92 +3650,16 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
         return reject(err("cell.invalid_cancel", "invalid receipt retention horizon"));
     }
 
-    auto tasks = exec_params(conn,
-        "SELECT task_id, state::text, generation, attempt FROM oly_cell.tasks "
-        "WHERE tenant_id=$1 AND origin_principal_id=$2 AND stream_id=$3 "
-        "AND origin_action=$4 AND origin_command_id=$5 ORDER BY task_id FOR UPDATE", key_params);
-    if (!tasks) return reject(tasks.error());
     auto journal_capable = has_result_journal(conn);
     if (!journal_capable) return reject(journal_capable.error());
     auto candidate_capable = has_install_candidates(conn);
     if (!candidate_capable) return reject(candidate_capable.error());
-    struct CancelTask {
-        TaskId id;
-        std::int64_t generation;
-        std::int64_t attempt;
-    };
-    std::vector<CancelTask> undispatched;
-    const auto rows = static_cast<std::size_t>(PQntuples(*tasks));
-    undispatched.reserve(rows);
-    for (std::size_t i = 0; i < rows; ++i) {
-        auto task_id = id_at<TaskId>(tasks->get(), static_cast<int>(i), 0);
-        const std::string task_state = text_at(tasks->get(), static_cast<int>(i), 1);
-        auto generation = i64_at(tasks->get(), static_cast<int>(i), 2);
-        auto attempt = i64_at(tasks->get(), static_cast<int>(i), 3);
-        if (!task_id) return reject(task_id.error());
-        if (!generation) return reject(generation.error());
-        if (!attempt) return reject(attempt.error());
-        if (task_state != "ready" && task_state != "claimed") {
-            return reject(err("cell.command_in_flight", task_id->str()));
-        }
-        Params task_params;
-        task_params.add_id(key.resource.tenant);
-        task_params.add_id(*task_id);
-        auto attempts = exec_params(conn,
-            "SELECT 1 FROM oly_cell.task_attempts WHERE tenant_id=$1 AND task_id=$2 "
-            "LIMIT 1 FOR UPDATE", task_params);
-        if (!attempts) return reject(attempts.error());
-        if (PQntuples(*attempts) != 0) {
-            return reject(err("cell.command_in_flight", task_id->str()));
-        }
-        if (*journal_capable) {
-            auto journal = exec_params(conn,
-                "SELECT 1 FROM oly_cell.task_result_journal WHERE tenant_id=$1 AND task_id=$2 "
-                "LIMIT 1 FOR UPDATE", task_params);
-            if (!journal) return reject(journal.error());
-            if (PQntuples(*journal) != 0) {
-                return reject(err("cell.command_in_flight", task_id->str()));
-            }
-        }
-        if (*candidate_capable) {
-            auto candidate = exec_params(conn,
-                "SELECT 1 FROM oly_cell.task_install_candidates WHERE tenant_id=$1 AND task_id=$2 "
-                "LIMIT 1 FOR UPDATE", task_params);
-            if (!candidate) return reject(candidate.error());
-            if (PQntuples(*candidate) != 0) {
-                return reject(err("cell.command_in_flight", task_id->str()));
-            }
-        }
-        undispatched.push_back({*task_id, *generation, *attempt});
-    }
-    auto other = exec_params(conn,
-        "SELECT EXISTS (SELECT 1 FROM oly_cell.charge_reservations WHERE tenant_id=$1 "
-        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5) "
-        "OR EXISTS (SELECT 1 FROM oly_cell.outbox WHERE tenant_id=$1 "
-        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5)",
-        key_params);
-    if (!other) return reject(other.error());
-    auto blocked = bool_at(other->get(), 0, 0);
-    if (!blocked) return reject(blocked.error());
-    if (*blocked) {
-        return reject(err("cell.command_in_flight", "command has charge or outbox evidence"));
-    }
-
-    for (const auto& task : undispatched) {
-        Params update;
-        update.add_id(key.resource.tenant);
-        update.add_id(task.id);
-        update.add_i64(task.generation);
-        update.add_i64(task.attempt);
-        auto done = exec_params(conn,
-            "UPDATE oly_cell.tasks SET state='terminal', claim_until_ms=NULL "
-            "WHERE tenant_id=$1 AND task_id=$2 AND generation=$3 AND attempt=$4 "
-            "AND state IN ('ready','claimed') RETURNING task_id", update);
-        if (!done) return reject(done.error());
-        if (PQntuples(*done) != 1) {
-            return reject(err("cell.storage_corrupt", "task cancellation transition failed"));
-        }
-    }
+    auto inspected = inspect_pending_command(conn, key, *journal_capable, *candidate_capable);
+    if (!inspected) return reject(inspected.error());
+    if (!inspected->blocker.code.empty()) return reject(inspected->blocker);
+    auto terminalized = terminalize_pending_tasks(conn, key, inspected->tasks,
+                                                  "task cancellation transition failed");
+    if (!terminalized) return reject(terminalized.error());
 
     Params cancel_params;
     cancel_params.add_id(key.resource.tenant);
@@ -3677,6 +3711,223 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
         return unknown(std::move(attempt.error));
     }
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
+}
+
+CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryRequest& request) {
+    if (request.partition.value >= virtual_partition_count || request.owner_epoch.value <= 0 ||
+        request.retention_ms <= 0 || request.limit == 0 || request.limit > 64) {
+        return NotCommitted{err("cell.invalid_expiry", "invalid command expiry request")};
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> CommandExpiryOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> CommandExpiryOutcome {
+        return CommandExpiryUnknown{request.partition, request.owner_epoch, std::move(error)};
+    };
+
+    Params partition_params;
+    partition_params.add_i32(static_cast<std::int32_t>(request.partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_epoch) return reject(owner_epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *owner_epoch != request.owner_epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+    auto admission = require_admission_schema(conn);
+    if (!admission) return reject(admission.error());
+    auto journal_capable = has_result_journal(conn);
+    if (!journal_capable) return reject(journal_capable.error());
+    auto candidate_capable = has_install_candidates(conn);
+    if (!candidate_capable) return reject(candidate_capable.error());
+
+    Params scan;
+    scan.add_i32(static_cast<std::int32_t>(request.partition.value));
+    scan.add_i64(static_cast<std::int64_t>(request.limit));
+    auto due = exec_params(conn,
+        "SELECT r.tenant_id, r.principal_id, r.stream_id, r.action, r.command_id "
+        "FROM oly_cell.receipts r "
+        "WHERE r.partition_id=$1 AND r.state IN ('accepted','running') "
+        "AND r.execution_deadline_ms IS NOT NULL AND r.execution_deadline_ms <= oly_cell.wall_ms() "
+        "AND NOT r.reconciliation_pending AND NOT r.audit_hold AND NOT r.recovery_hold "
+        "AND EXISTS (SELECT 1 FROM oly_cell.stream_heads h WHERE h.tenant_id=r.tenant_id "
+        "AND h.stream_id=r.stream_id AND h.lifecycle='active') "
+        "ORDER BY r.execution_deadline_ms, r.tenant_id, r.principal_id, r.stream_id, r.action, "
+        "r.command_id LIMIT $2", scan);
+    if (!due) return reject(due.error());
+
+    struct DueCommand { CommandKey key; };
+    std::vector<DueCommand> commands;
+    commands.reserve(static_cast<std::size_t>(PQntuples(*due)));
+    for (int row = 0; row < PQntuples(*due); ++row) {
+        auto tenant = id_at<TenantId>(due->get(), row, 0);
+        auto principal = id_at<PrincipalId>(due->get(), row, 1);
+        auto stream_id = id_at<StreamId>(due->get(), row, 2);
+        const std::string action = text_at(due->get(), row, 3);
+        auto command = id_at<CommandId>(due->get(), row, 4);
+        if (!tenant) return reject(tenant.error());
+        if (!principal) return reject(principal.error());
+        if (!stream_id) return reject(stream_id.error());
+        if (!command) return reject(command.error());
+        commands.push_back({{StreamKey{*tenant, *stream_id}, *principal, action, *command}});
+    }
+
+    CommandExpiryReport report;
+    bool wrote = false;
+    for (const auto& item : commands) {
+        const auto& key = item.key;
+        Params stream_params;
+        stream_params.add_id(key.resource.tenant);
+        stream_params.add_id(key.resource.stream);
+        auto head = exec_params(conn, kStreamLockSql, stream_params);
+        if (!head) return reject(head.error());
+        if (PQntuples(*head) != 1) {
+            return reject(err("cell.storage_corrupt", "expired receipt stream is missing"));
+        }
+        auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+        if (!lifecycle) return reject(err("cell.storage_corrupt", "unknown lifecycle"));
+        if (*lifecycle != Lifecycle::active) {
+            ++report.skipped;
+            continue;
+        }
+
+        const auto add_key = [&](Params& params) {
+            params.add_id(key.resource.tenant);
+            params.add_id(key.principal);
+            params.add_id(key.resource.stream);
+            params.add(key.action);
+            params.add_id(key.command);
+        };
+        Params receipt_params;
+        add_key(receipt_params);
+        auto current = exec_params(conn,
+            "SELECT partition_id, state::text, accepted_at_ms, reconciliation_pending, "
+            "audit_hold, recovery_hold, execution_deadline_ms, oly_cell.wall_ms() "
+            "FROM oly_cell.receipts WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 "
+            "AND action=$4 AND command_id=$5 FOR UPDATE", receipt_params);
+        if (!current) return reject(current.error());
+        if (PQntuples(*current) != 1) {
+            ++report.skipped;
+            continue;
+        }
+        auto saved_partition = i64_at(current->get(), 0, 0);
+        auto parsed_state = command_state_from(text_at(current->get(), 0, 1));
+        auto accepted_at = i64_at(current->get(), 0, 2);
+        auto reconciliation = bool_at(current->get(), 0, 3);
+        auto audit_hold = bool_at(current->get(), 0, 4);
+        auto recovery_hold = bool_at(current->get(), 0, 5);
+        auto deadline = optional_i64_at(current->get(), 0, 6);
+        auto db_now = i64_at(current->get(), 0, 7);
+        if (!saved_partition) return reject(saved_partition.error());
+        if (!parsed_state) return reject(err("cell.storage_corrupt", "unknown command state"));
+        if (!accepted_at) return reject(accepted_at.error());
+        if (!reconciliation) return reject(reconciliation.error());
+        if (!audit_hold) return reject(audit_hold.error());
+        if (!recovery_hold) return reject(recovery_hold.error());
+        if (!deadline) return reject(deadline.error());
+        if (!db_now) return reject(db_now.error());
+        if (*saved_partition != static_cast<std::int64_t>(request.partition.value)) {
+            return reject(err("cell.storage_corrupt", "receipt partition does not match stream"));
+        }
+        if ((*parsed_state != CommandState::accepted && *parsed_state != CommandState::running) ||
+            !*deadline || **deadline > *db_now || *reconciliation || *audit_hold || *recovery_hold) {
+            ++report.skipped;
+            continue;
+        }
+
+        auto inspected = inspect_pending_command(conn, key, *journal_capable, *candidate_capable);
+        if (!inspected) return reject(inspected.error());
+        if (!inspected->blocker.code.empty()) {
+            Params mark;
+            mark.add_id(key.resource.tenant);
+            mark.add_id(key.principal);
+            mark.add_id(key.resource.stream);
+            mark.add(key.action);
+            mark.add_id(key.command);
+            auto marked = exec_params(conn,
+                "UPDATE oly_cell.receipts SET reconciliation_pending=true "
+                "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 "
+                "AND command_id=$5 AND state IN ('accepted','running') "
+                "AND execution_deadline_ms IS NOT NULL AND execution_deadline_ms <= oly_cell.wall_ms() "
+                "AND NOT reconciliation_pending AND NOT audit_hold AND NOT recovery_hold RETURNING 1",
+                mark);
+            if (!marked) return reject(marked.error());
+            if (PQntuples(*marked) != 1) {
+                return reject(err("cell.storage_corrupt", "expiry reconciliation mark failed"));
+            }
+            ++report.reconciliation_marked;
+            wrote = true;
+            continue;
+        }
+        auto terminalized = terminalize_pending_tasks(conn, key, inspected->tasks,
+                                                      "task expiry transition failed");
+        if (!terminalized) return reject(terminalized.error());
+
+        Params expire;
+        add_key(expire);
+        expire.add_i64(request.retention_ms);
+        auto expired = exec_params(conn,
+            "WITH stamp AS MATERIALIZED (SELECT oly_cell.wall_ms() AS now_ms) "
+            "UPDATE oly_cell.receipts r SET state='failed', result_code='deadline_exceeded', "
+            "terminal_at_ms=GREATEST(s.now_ms, r.accepted_at_ms), "
+            "retain_until_ms=GREATEST(s.now_ms, r.accepted_at_ms) + $6 "
+            "FROM stamp s WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 "
+            "AND r.action=$4 AND r.command_id=$5 AND r.state IN ('accepted','running') "
+            "AND r.execution_deadline_ms IS NOT NULL AND r.execution_deadline_ms <= s.now_ms "
+            "AND NOT r.reconciliation_pending AND NOT r.audit_hold AND NOT r.recovery_hold "
+            "AND GREATEST(s.now_ms, r.accepted_at_ms) <= 9223372036854775807::bigint - $6 "
+            "RETURNING 1", expire);
+        if (!expired) return reject(expired.error());
+        if (PQntuples(*expired) == 0) {
+            return reject(err("cell.invalid_expiry", "receipt retention horizon overflow"));
+        }
+        if (PQntuples(*expired) != 1) {
+            return reject(err("cell.storage_corrupt", "receipt expiry transition failed"));
+        }
+        Params inbox_params;
+        add_key(inbox_params);
+        auto inbox = exec_params(conn,
+            "UPDATE oly_cell.inbox SET state='failed', claim_until_ms=NULL "
+            "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 "
+            "AND command_id=$5 AND state IN ('accepted','running') RETURNING 1", inbox_params);
+        if (!inbox) return reject(inbox.error());
+        if (PQntuples(*inbox) != 1) {
+            return reject(err("cell.storage_corrupt", "inbox expiry transition failed"));
+        }
+        ++report.expired;
+        wrote = true;
+    }
+
+    if (!wrote) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return report;
+    }
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(committed.error));
+    }
+    if (committed.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(committed.error)};
+    }
+    return report;
 }
 
 TaskBoundaryOutcome PostgresCellStore::begin_dispatch(const TaskDispatchIntent& intent) {

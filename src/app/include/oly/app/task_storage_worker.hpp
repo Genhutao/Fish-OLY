@@ -29,6 +29,13 @@ struct TaskStorageWorkerOptions {
     // Either this or runner.successor_recovery enables schema-10 readiness and requires
     // journal + candidates. Merely exposing the successor ports never enables recovery.
     bool require_successor_recovery{};
+    // Explicit opt-in command deadline convergence on the storage lane. When enabled the
+    // opened store must implement cell::CommandExpiryStore and the sweep runs on the
+    // storage lane at expiry_interval while running (never while quiescing or stopping).
+    bool expire_due_commands{false};
+    std::int64_t expiry_retention_ms{}; // must be > 0 when enabled
+    std::uint32_t max_expiries_per_pump{8}; // 1..64 when enabled
+    std::chrono::milliseconds expiry_interval{1000}; // 1..3600000 ms when enabled
 };
 
 enum class TaskStorageState { created, starting, running, quiescing, stopped, failed };
@@ -62,6 +69,9 @@ struct TaskStorageSnapshot {
     std::uint64_t controls_rejected{};
     std::uint64_t completed{};
     std::uint64_t unknown{}; // persisted/observed unknown is NOT successful business completion
+    std::uint64_t commands_expired{};
+    std::uint64_t command_expiries_marked{};
+    std::uint64_t command_expiry_errors{}; // unknown/not-committed outcomes, retried next pump
     bool journal_available{};
     std::size_t retained_outstanding{}; // last journal page, not a global count
     std::uint64_t journal_retained{}, journal_retried{}, retained_scanned{}, revalidated{};

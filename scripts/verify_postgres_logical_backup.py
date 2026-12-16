@@ -293,6 +293,7 @@ def verify(conn, tools, report):
     if ([12, '0012_admission_quota'] not in expected or
             [14, '0014_admission_bytes'] not in expected or
             [15, '0015_admission_account_lifecycle'] not in expected or
+            [16, '0016_command_deadline_expiry'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

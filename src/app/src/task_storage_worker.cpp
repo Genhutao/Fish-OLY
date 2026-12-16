@@ -10,6 +10,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace oly::app {
 
@@ -135,6 +136,9 @@ struct TaskStorageWorker::Impl {
         report.final.controls_rejected = view.controls_rejected;
         report.final.completed = view.completed;
         report.final.unknown = view.unknown;
+        report.final.commands_expired = view.commands_expired;
+        report.final.command_expiries_marked = view.command_expiries_marked;
+        report.final.command_expiry_errors = view.command_expiry_errors;
         report.final.journal_available = view.journal_available;
         report.final.retained_outstanding = view.retained_outstanding;
         report.final.journal_retained = view.journal_retained;
@@ -156,6 +160,9 @@ struct TaskStorageWorker::Impl {
     // Probe reads only, on the storage lane before opening the runner or claiming work.
     Result<void> probe_storage(cell::TaskStore& store, cell::TaskResultJournal* journal) const {
         const auto& config = options.runner;
+        if (options.expire_due_commands &&
+            dynamic_cast<cell::CommandExpiryStore*>(&store) == nullptr)
+            return unexpected(err("app.command_expiry_missing"));
         if (journal) {
             auto page = journal->scan_retained_results(config.partition, config.owner_epoch, 1);
             if (!page) return unexpected(page.error());
@@ -182,12 +189,35 @@ struct TaskStorageWorker::Impl {
         return {};
     }
 
+    void record_expiry_outcome(const cell::CommandExpiryOutcome& outcome) {
+        if (const auto* expiry_report = std::get_if<cell::CommandExpiryReport>(&outcome)) {
+            std::lock_guard lock(mutex);
+            view.commands_expired += expiry_report->expired;
+            view.command_expiries_marked += expiry_report->reconciliation_marked;
+            return;
+        }
+        Error error;
+        if (const auto* not_committed = std::get_if<cell::NotCommitted>(&outcome)) {
+            error = not_committed->reason;
+            if (error.code.empty()) error.code = "cell.command_expiry_not_committed";
+        } else if (const auto* unknown = std::get_if<cell::CommandExpiryUnknown>(&outcome)) {
+            error = unknown->observation_error;
+            if (error.code.empty()) error.code = "cell.command_expiry_unknown";
+        } else {
+            error.code = "cell.command_expiry_unknown";
+        }
+        std::lock_guard lock(mutex);
+        ++view.command_expiry_errors;
+        copy_error(view.last_error, error);
+    }
+
     void run() noexcept {
         // Construction, all access, and destruction of opened resources occur on this lane.
         auto local_executor = std::move(executor);
         auto local_revalidator = std::move(revalidator);
         std::unique_ptr<cell::TaskStore> store;
         std::optional<cell_svc::TaskRunner> runner;
+        cell::CommandExpiryStore* expiry_store = nullptr;
         bool handoff_transferred = false;
         try {
             auto opened = factory();
@@ -232,6 +262,8 @@ struct TaskStorageWorker::Impl {
                         copy_error(view.last_error, created.error());
                     } else {
                         runner.emplace(std::move(*created));
+                        expiry_store = options.expire_due_commands
+                            ? dynamic_cast<cell::CommandExpiryStore*>(store.get()) : nullptr;
                         {
                             std::lock_guard lock(mutex);
                             view.state = TaskStorageState::running;
@@ -240,6 +272,7 @@ struct TaskStorageWorker::Impl {
                         changed.notify_all();
                         bool stop_seen = false;
                         auto next = Clock::now();
+                        auto next_expiry = Clock::now();
                         for (;;) {
                             std::optional<Cancel> command;
                             std::shared_ptr<detail::PreventedRootTransfer> transfer;
@@ -289,6 +322,8 @@ struct TaskStorageWorker::Impl {
                             if (command) runner->request_cancel(command->stream, command->task,
                                                                command->generation, command->now);
                             const auto stats = runner->pump(tick_time ? *tick_time : now());
+                            const auto loop_now = Clock::now();
+                            bool expire_now = false;
                             {
                                 std::lock_guard lock(mutex);
                                 view.state = runner->quiesced() ? TaskStorageState::quiescing
@@ -306,6 +341,17 @@ struct TaskStorageWorker::Impl {
                                 if (!runner->quiesced()) view.retained_outstanding = stats.retained_outstanding;
                                 view.revalidated += stats.revalidated;
                                 if (!stats.last_error.code.empty()) copy_error(view.last_error, stats.last_error);
+                                expire_now = options.expire_due_commands && expiry_store != nullptr &&
+                                    !quiesce_requested && !stop_requested && !runner->quiesced() &&
+                                    loop_now >= next_expiry;
+                            }
+                            if (expire_now) {
+                                const auto outcome = expiry_store->expire_due_commands(
+                                    cell::CommandExpiryRequest{options.runner.partition,
+                                        options.runner.owner_epoch, options.expiry_retention_ms,
+                                        options.max_expiries_per_pump});
+                                next_expiry = Clock::now() + options.expiry_interval;
+                                record_expiry_outcome(outcome);
                             }
                             changed.notify_all();
                             next = Clock::now() + options.pump_interval;
@@ -399,6 +445,14 @@ Result<void> TaskStorageWorker::start() {
     }
     if (!impl_->factory || !impl_->executor || impl_->options.control_capacity == 0 ||
         impl_->options.control_capacity > 1024 || impl_->options.pump_interval.count() <= 0) {
+        return unexpected(err("app.invalid_task_worker_options"));
+    }
+    if (impl_->options.expire_due_commands &&
+        (impl_->options.expiry_retention_ms <= 0 ||
+         impl_->options.expiry_interval.count() <= 0 ||
+         impl_->options.expiry_interval.count() > 3600000 ||
+         impl_->options.max_expiries_per_pump == 0 ||
+         impl_->options.max_expiries_per_pump > 64)) {
         return unexpected(err("app.invalid_task_worker_options"));
     }
     impl_->view.state = TaskStorageState::starting;

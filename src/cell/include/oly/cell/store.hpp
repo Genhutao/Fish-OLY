@@ -450,4 +450,37 @@ public:
     virtual Result<void> recover_claim(const TaskClaimRef& claim, UnixMillis now) = 0;
 };
 
+// Maintenance port for accepted/running commands whose persisted execution_deadline
+// has elapsed. It is separate from TaskStore so stores opt in explicitly. A bounded
+// call locks partition -> stream -> receipt -> task, terminalizes only commands with
+// no attempt/journal/candidate/charge/outbox evidence (releasing admission counters via
+// the normal triggers), and marks evidence-bearing commands reconciliation_pending
+// without faking a terminal result. Expiry never invents external-effect proof.
+struct CommandExpiryRequest {
+    PartitionId partition;
+    OwnerEpoch owner_epoch;
+    std::int64_t retention_ms{}; // terminal receipt retention horizon, > 0
+    std::uint32_t limit{};       // bounded scan size, 1..64
+};
+struct CommandExpiryReport {
+    std::uint32_t expired{};
+    std::uint32_t reconciliation_marked{};
+    std::uint32_t skipped{}; // no longer due, held, non-active lifecycle or raced
+};
+struct CommandExpiryUnknown {
+    PartitionId partition;
+    OwnerEpoch owner_epoch;
+    Error observation_error;
+};
+using CommandExpiryOutcome =
+    std::variant<CommandExpiryReport, NotCommitted, CommandExpiryUnknown>;
+
+class CommandExpiryStore {
+public:
+    virtual ~CommandExpiryStore() = default;
+    // Outcomes are idempotent across exact retries: terminalized receipts are not
+    // selected again and reconciliation_pending rows are excluded from future scans.
+    virtual CommandExpiryOutcome expire_due_commands(const CommandExpiryRequest& request) = 0;
+};
+
 } // namespace oly::cell

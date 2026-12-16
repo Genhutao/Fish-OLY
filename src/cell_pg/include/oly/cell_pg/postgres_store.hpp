@@ -189,6 +189,7 @@ PgCommitObservation classify_pg_commit_reply(PgCommitReplyKind reply, bool conne
                                              bool transaction_idle, std::string_view sqlstate);
 
 class PostgresCellStore final : public CellStore, public TaskStore, public TaskResultJournal,
+                                public CommandExpiryStore,
                                 public TaskResultInstallationReader, public TaskInstallCandidateStore,
                                 public TaskInstallCandidateLookup, public TaskInstallCandidatePrevention,
                                 public TaskInstallCandidateResolutionReader,
@@ -323,6 +324,7 @@ public:
     // Exact replay of a durable command returns replayed without rechecking changed state.
     AdmissionReconfigureOutcome reconfigure_admission_accounts(
         const AdmissionReconfigureRequest& request);
+    CommandExpiryOutcome expire_due_commands(const CommandExpiryRequest& request) override;
 
     // Read-only audit of admission counters, live input bytes, and unmetered backlog.
     // Requires migration 0015 and returns aggregates only; it never writes or changes

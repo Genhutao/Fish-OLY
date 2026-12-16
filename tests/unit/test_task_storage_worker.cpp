@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace oly;
 using namespace oly::cell;
@@ -71,6 +72,13 @@ struct Harness {
     unsigned starts{};
     unsigned installs{};
     unsigned unknowns{};
+    bool expiry_mode{};
+    unsigned expiries{};
+    unsigned expiry_unknown{};
+    unsigned expiry_not_committed{};
+    std::uint32_t expiry_expired{};
+    std::uint32_t expiry_marked{};
+    std::vector<CommandExpiryRequest> expiry_requests;
     std::thread::id lane;
     TaskClaim claim;
 
@@ -281,6 +289,33 @@ public:
 private:
     std::shared_ptr<Harness> h;
 };
+class ExpiryStore : public FakeStore, public CommandExpiryStore {
+public:
+    explicit ExpiryStore(std::shared_ptr<Harness> value)
+        : FakeStore(value), h(std::move(value)) {}
+    CommandExpiryOutcome expire_due_commands(const CommandExpiryRequest& request) override {
+        std::lock_guard lock(h->mutex);
+        h->check_lane();
+        ++h->expiries;
+        h->expiry_requests.push_back(request);
+        h->changed.notify_all();
+        if (h->expiry_unknown > 0) {
+            --h->expiry_unknown;
+            return CommandExpiryUnknown{request.partition, request.owner_epoch,
+                                        err("test.expiry_unknown")};
+        }
+        if (h->expiry_not_committed > 0) {
+            --h->expiry_not_committed;
+            return NotCommitted{err("test.expiry_not_committed")};
+        }
+        CommandExpiryReport report;
+        report.expired = h->expiry_expired;
+        report.reconciliation_marked = h->expiry_marked;
+        return report;
+    }
+private:
+    std::shared_ptr<Harness> h;
+};
 class CandidateStore : public JournalStore, public TaskInstallCandidateStore {
 public:
     explicit CandidateStore(std::shared_ptr<Harness> value)
@@ -432,10 +467,15 @@ TaskStoreFactory factory(const std::shared_ptr<Harness>& h) {
             std::lock_guard lock(h->mutex);
             h->lane = std::this_thread::get_id();
         }
+        if (h->expiry_mode) return std::unique_ptr<TaskStore>(std::make_unique<ExpiryStore>(h));
         if (h->candidate_mode) return std::unique_ptr<TaskStore>(std::make_unique<Store>(h));
         if (h->journal_mode) return std::unique_ptr<TaskStore>(std::make_unique<JournalStore>(h));
         return std::unique_ptr<TaskStore>(std::make_unique<FakeStore>(h));
     };
+}
+unsigned expiry_calls(const std::shared_ptr<Harness>& h) {
+    std::lock_guard lock(h->mutex);
+    return h->expiries;
 }
 TaskStorageWorkerOptions options(const Harness& h) {
     TaskStorageWorkerOptions out;
@@ -444,6 +484,7 @@ TaskStorageWorkerOptions options(const Harness& h) {
     out.runner.owner_epoch = OwnerEpoch{1};
     out.control_capacity = 1;
     out.pump_interval = 1ms;
+    out.expiry_interval = 1ms;
     out.clock = [] { return UnixMillis{1}; };
     return out;
 }
@@ -748,6 +789,235 @@ TEST_CASE("TaskStorageWorker transfers known result on deadline or storage excep
     REQUIRE(h->starts == 1);
     REQUIRE_FALSE(h->lane_violation);
     if (h->throw_install) REQUIRE(report.final.state == TaskStorageState::failed);
+}
+
+TEST_CASE("TaskStorageWorker command expiry is explicit opt-in and validates options",
+          "[app][task_storage_worker][expiry]") {
+    auto h = std::make_shared<Harness>();
+    h->expiry_mode = true;
+    h->emit_claim = false;
+    auto opts = options(*h);
+    REQUIRE_FALSE(opts.expire_due_commands);
+    REQUIRE(opts.max_expiries_per_pump == 8);
+    REQUIRE(opts.expiry_retention_ms == 0);
+
+    SECTION("default disabled never calls expire_due_commands") {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(h->wait([&] { return h->claim_entered; }));
+        auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        worker.join();
+        REQUIRE(expiry_calls(h) == 0);
+        REQUIRE(stopped.get().final.state == TaskStorageState::stopped);
+        REQUIRE(stopped.get().final.commands_expired == 0);
+        REQUIRE(stopped.get().final.command_expiries_marked == 0);
+        REQUIRE(stopped.get().final.command_expiry_errors == 0);
+    }
+    SECTION("enabled requires positive retention") {
+        opts.expire_due_commands = true;
+        opts.expiry_retention_ms = 0;
+    }
+    SECTION("enabled rejects negative retention") {
+        opts.expire_due_commands = true;
+        opts.expiry_retention_ms = -5;
+    }
+    SECTION("enabled rejects zero limit") {
+        opts.expire_due_commands = true;
+        opts.expiry_retention_ms = 1000;
+        opts.max_expiries_per_pump = 0;
+    }
+    SECTION("enabled rejects limit above 64") {
+        opts.expire_due_commands = true;
+        opts.expiry_retention_ms = 1000;
+        opts.max_expiries_per_pump = 65;
+    }
+    SECTION("enabled rejects nonpositive expiry interval") {
+        opts.expire_due_commands = true;
+        opts.expiry_retention_ms = 1000;
+        opts.expiry_interval = std::chrono::milliseconds{0};
+    }
+    SECTION("enabled rejects expiry interval above one hour") {
+        opts.expire_due_commands = true;
+        opts.expiry_retention_ms = 1000;
+        opts.expiry_interval = std::chrono::milliseconds{3600001};
+    }
+    if (opts.expire_due_commands) {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        auto started = worker.start();
+        REQUIRE_FALSE(started);
+        REQUIRE(started.error().code == "app.invalid_task_worker_options");
+        REQUIRE(expiry_calls(h) == 0);
+    }
+}
+
+TEST_CASE("TaskStorageWorker fails startup when enabled command expiry port is missing",
+          "[app][task_storage_worker][expiry]") {
+    auto h = std::make_shared<Harness>();
+    h->emit_claim = false;
+    auto opts = options(*h);
+    opts.expire_due_commands = true;
+    opts.expiry_retention_ms = 60000;
+    opts.max_expiries_per_pump = 4;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(worker.wait_until(TaskStorageWorker::Clock::now() + 2s));
+    worker.join();
+    const auto* report = worker.stop_report_after_join();
+    REQUIRE(report != nullptr);
+    REQUIRE(report->final.state == TaskStorageState::failed);
+    REQUIRE(report->final.last_error.code == "app.command_expiry_missing");
+    REQUIRE(report->final.pumps == 0);
+    REQUIRE_FALSE(h->claim_entered);
+    REQUIRE(h->expiries == 0);
+    REQUIRE(h->store_destroyed);
+    REQUIRE(h->executor_destroyed);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker command expiry passes bounded request and counts confirmed results",
+          "[app][task_storage_worker][expiry]") {
+    auto h = std::make_shared<Harness>();
+    h->expiry_mode = true;
+    h->emit_claim = false;
+    h->expiry_expired = 2;
+    h->expiry_marked = 3;
+    auto opts = options(*h);
+    opts.expire_due_commands = true;
+    opts.expiry_retention_ms = 45000;
+    opts.max_expiries_per_pump = 17;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->expiries >= 2; }));
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    worker.join();
+    const auto& report = stopped.get();
+    const auto calls = h->expiries;
+    REQUIRE(calls >= 2);
+    REQUIRE(report.final.state == TaskStorageState::stopped);
+    REQUIRE(report.final.last_error.code.empty());
+    REQUIRE(report.final.command_expiry_errors == 0);
+    REQUIRE(h->expiry_requests.size() == calls);
+    for (const auto& request : h->expiry_requests) {
+        REQUIRE(request.partition == opts.runner.partition);
+        REQUIRE(request.owner_epoch == opts.runner.owner_epoch);
+        REQUIRE(request.retention_ms == 45000);
+        REQUIRE(request.limit == 17);
+    }
+    REQUIRE(report.final.commands_expired == 2u * calls);
+    REQUIRE(report.final.command_expiries_marked == 3u * calls);
+    REQUIRE(report.final.pumps >= calls);
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker keeps running and retries failed command expiry outcomes",
+          "[app][task_storage_worker][expiry]") {
+    auto h = std::make_shared<Harness>();
+    h->expiry_mode = true;
+    h->emit_claim = false;
+    h->expiry_expired = 1;
+    h->expiry_marked = 2;
+    const char* expected_error = "";
+    SECTION("unknown outcome is retried on the next pump") {
+        h->expiry_unknown = 1;
+        expected_error = "test.expiry_unknown";
+    }
+    SECTION("not committed outcome is retried on the next pump") {
+        h->expiry_not_committed = 1;
+        expected_error = "test.expiry_not_committed";
+    }
+    auto opts = options(*h);
+    opts.expire_due_commands = true;
+    opts.expiry_retention_ms = 60000;
+    opts.max_expiries_per_pump = 8;
+    TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->expiries >= 2; }));
+    REQUIRE(worker.snapshot().state == TaskStorageState::running);
+    REQUIRE(worker.snapshot().command_expiry_errors == 1);
+    REQUIRE(worker.snapshot().last_error.code == expected_error);
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    worker.join();
+    const auto& report = stopped.get();
+    const auto calls = h->expiries;
+    REQUIRE(calls >= 2);
+    REQUIRE(report.final.state == TaskStorageState::stopped);
+    REQUIRE(report.final.last_error.code == expected_error);
+    REQUIRE(report.final.command_expiry_errors == 1);
+    REQUIRE(report.final.commands_expired == calls - 1);
+    REQUIRE(report.final.command_expiries_marked == 2u * (calls - 1));
+    REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker suppresses command expiry during quiesce and stop",
+          "[app][task_storage_worker][expiry]") {
+    auto h = std::make_shared<Harness>();
+    h->expiry_mode = true;
+    h->emit_claim = false;
+    h->expiry_expired = 1;
+    h->expiry_marked = 1;
+    auto opts = options(*h);
+    opts.expire_due_commands = true;
+    opts.expiry_retention_ms = 60000;
+    opts.max_expiries_per_pump = 8;
+    SECTION("quiesce suppresses expiry while the lane keeps pumping") {
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(h->wait([&] { return h->expiries >= 1; }));
+        REQUIRE(worker.quiesce());
+        const auto quiesce_deadline = TaskStorageWorker::Clock::now() + 2s;
+        while (worker.snapshot().state != TaskStorageState::quiescing &&
+               TaskStorageWorker::Clock::now() < quiesce_deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(worker.snapshot().state == TaskStorageState::quiescing);
+        REQUIRE(worker.snapshot().quiesced);
+        const auto calls = expiry_calls(h);
+        const auto pumps = worker.snapshot().pumps;
+        const auto pump_deadline = TaskStorageWorker::Clock::now() + 2s;
+        while (worker.snapshot().pumps < pumps + 2 &&
+               TaskStorageWorker::Clock::now() < pump_deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(worker.snapshot().pumps >= pumps + 2);
+        REQUIRE(expiry_calls(h) == calls);
+        auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 1s);
+        REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+        worker.join();
+        REQUIRE(stopped.get().final.state == TaskStorageState::stopped);
+        REQUIRE(stopped.get().final.command_expiry_errors == 0);
+        REQUIRE(stopped.get().final.commands_expired == calls);
+    }
+    SECTION("stop suppresses expiry while the lane keeps draining") {
+        h->emit_claim = true;
+        h->conflict = true;
+        TaskStorageWorker worker(opts, factory(h), std::make_unique<FakeExecutor>(h));
+        REQUIRE(worker.start());
+        REQUIRE(h->wait([&] { return h->installs > 0 && h->expiries >= 1; }));
+        auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 2s);
+        const auto quiesce_deadline = TaskStorageWorker::Clock::now() + 2s;
+        while (!worker.snapshot().quiesced && TaskStorageWorker::Clock::now() < quiesce_deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(worker.snapshot().quiesced);
+        const auto calls = expiry_calls(h);
+        const auto pumps = worker.snapshot().pumps;
+        const auto pump_deadline = TaskStorageWorker::Clock::now() + 2s;
+        while (worker.snapshot().pumps < pumps + 2 &&
+               TaskStorageWorker::Clock::now() < pump_deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(worker.snapshot().pumps >= pumps + 2);
+        REQUIRE(expiry_calls(h) == calls);
+        auto shortened = worker.stop(TaskStorageWorker::Clock::now());
+        REQUIRE(shortened.wait_for(2s) == std::future_status::ready);
+        worker.join();
+        REQUIRE(stopped.get().final.state == TaskStorageState::stopped);
+        REQUIRE(stopped.get().final.command_expiry_errors == 0);
+        REQUIRE(stopped.get().final.commands_expired == calls);
+    }
 }
 
 TEST_CASE("TaskStorageWorker reports unknown without resending or claiming business completion",

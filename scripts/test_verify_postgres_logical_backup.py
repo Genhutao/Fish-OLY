@@ -34,6 +34,7 @@ EXPECTED_MIGRATIONS = [
     [13, '0013_synchronous_genesis'],
     [14, '0014_admission_bytes'],
     [15, '0015_admission_account_lifecycle'],
+    [16, '0016_command_deadline_expiry'],
 ]
 
 
@@ -117,7 +118,7 @@ class SafetyTests(unittest.TestCase):
             reader.query.side_effect = [tables, [json.dumps(row) for row in migrations if row != missing]]
             with self.subTest(missing=missing), self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(reader, migrations)
-        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[15, 'tampered']]))]
+        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[16, 'tampered']]))]
         with self.assertRaisesRegex(b.DrillError, 'migration'):
             b.manifest(reader, migrations)
 

@@ -189,6 +189,18 @@ void require_error(const WriteOutcome& outcome, std::string_view code) {
     REQUIRE(failure->reason.code == code);
 }
 
+void require_expiry_error(const CommandExpiryOutcome& outcome, std::string_view code) {
+    const auto* failure = std::get_if<NotCommitted>(&outcome);
+    REQUIRE(failure != nullptr);
+    REQUIRE(failure->reason.code == code);
+}
+
+CommandExpiryReport require_expiry(const CommandExpiryOutcome& outcome) {
+    const auto* report = std::get_if<CommandExpiryReport>(&outcome);
+    REQUIRE(report != nullptr);
+    return *report;
+}
+
 void require_receipt(const WriteOutcome& outcome, bool replayed,
                      CommandState state = CommandState::accepted) {
     if (const auto* failure = std::get_if<NotCommitted>(&outcome)) FAIL(failure->reason.code);
@@ -658,4 +670,188 @@ TEST_CASE("PostgreSQL task result installation replays denied and failed termina
     REQUIRE(std::get<ConfirmedReceipt>(reconstructed).replayed);
     REQUIRE(std::get<ConfirmedReceipt>(reconstructed).receipt.result == batch.result);
     REQUIRE(std::get<ConfirmedReceipt>(reconstructed).receipt.state == state);
+}
+
+TEST_CASE("PostgreSQL deadline expiry terminalizes undispatched work and marks effects",
+          "[integration][cell_pg][admission_quota][expiry]") {
+    auto f = open_fixture();
+
+    SECTION("undispatched command expires once and remains failed on replay") {
+        auto request = seed(*f);
+        request.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), request.now,
+                                                       std::nullopt, 1,
+                                                       {std::byte{0xff}, std::byte{0xee}}};
+        configure(*f, request, 1, 3);
+        request.execution_deadline = UnixMillis{f->now - 1000};
+        auto store = open_store(*f, true);
+        require_receipt(store->admit(request), false);
+        require_rows(*f, request, true);
+        require_pending(*f, request, 1, 3);
+
+        CommandExpiryRequest expiry{request.guard.partition, request.guard.epoch, 3600000, 8};
+        for (const auto& invalid : {
+                 CommandExpiryRequest{request.guard.partition, request.guard.epoch, 0, 8},
+                 CommandExpiryRequest{request.guard.partition, request.guard.epoch, 3600000, 0},
+                 CommandExpiryRequest{request.guard.partition, request.guard.epoch, 3600000, 65},
+                 CommandExpiryRequest{PartitionId{virtual_partition_count}, request.guard.epoch,
+                                      3600000, 8}}) {
+            require_expiry_error(store->expire_due_commands(invalid), "cell.invalid_expiry");
+        }
+        auto stale = expiry;
+        stale.owner_epoch = OwnerEpoch{expiry.owner_epoch.value + 1};
+        require_expiry_error(store->expire_due_commands(stale), "cell.stale_owner");
+        require_pending(*f, request, 1, 3);
+
+        const auto report = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(report.expired == 1);
+        REQUIRE(report.reconciliation_marked == 0);
+        REQUIRE(report.skipped == 0);
+        require_pending(*f, request, 0, 0);
+
+        auto rows = sql(f->conn,
+            "SELECT r.state::text, r.result_code, r.terminal_at_ms IS NOT NULL, "
+            "r.retain_until_ms, i.state::text, t.state::text, t.claim_until_ms IS NULL, "
+            "(SELECT count(*) FROM oly_cell.task_attempts a WHERE a.tenant_id=t.tenant_id "
+            "AND a.task_id=t.task_id), (SELECT count(*) FROM oly_cell.facts f2 "
+            "WHERE f2.tenant_id=r.tenant_id AND f2.stream_id=r.stream_id) "
+            "FROM oly_cell.receipts r JOIN oly_cell.inbox i "
+            "ON i.tenant_id=r.tenant_id AND i.principal_id=r.principal_id "
+            "AND i.stream_id=r.stream_id AND i.action=r.action AND i.command_id=r.command_id "
+            "JOIN oly_cell.tasks t ON t.tenant_id=r.tenant_id AND t.stream_id=r.stream_id "
+            "AND t.origin_principal_id=r.principal_id AND t.origin_action=r.action "
+            "AND t.origin_command_id=r.command_id WHERE r.tenant_id=$1 AND r.stream_id=$2 "
+            "AND r.principal_id=$3 AND r.action=$4 AND r.command_id=$5",
+            command_key(request.identity.key));
+        REQUIRE(PQntuples(rows) == 1);
+        REQUIRE(text(rows, 0, 0) == "failed");
+        REQUIRE(text(rows, 0, 1) == "deadline_exceeded");
+        REQUIRE(text(rows, 0, 2) == "t");
+        REQUIRE(integer(rows, 0, 3) > 0);
+        REQUIRE(text(rows, 0, 4) == "failed");
+        REQUIRE(text(rows, 0, 5) == "terminal");
+        REQUIRE(text(rows, 0, 6) == "t");
+        REQUIRE(integer(rows, 0, 7) == 0);
+        REQUIRE(integer(rows, 0, 8) == 0);
+
+        require_receipt(store->admit(request), true, CommandState::failed);
+        require_pending(*f, request, 0, 0);
+        const auto again = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(again.expired == 0);
+        REQUIRE(again.reconciliation_marked == 0);
+    }
+
+    SECTION("future episode scan skips commands until the database clock reaches their deadline") {
+        auto request = seed(*f);
+        request.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), request.now,
+                                                       std::nullopt, 1, {std::byte{0xff}}};
+        configure(*f, request, 1, 2);
+        request.execution_deadline = UnixMillis{f->now + 60000};
+        auto store = open_store(*f, true);
+        require_receipt(store->admit(request), false);
+        CommandExpiryRequest expiry{request.guard.partition, request.guard.epoch, 3600000, 8};
+        const auto early = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(early.expired == 0);
+        REQUIRE(early.reconciliation_marked == 0);
+        require_pending(*f, request, 1, 2);
+
+        // Advance only the receipt's persisted deadline past the database clock;
+        // execution_deadline_ms is mutable metadata, unlike identity/digest fields.
+        auto args = command_key(request.identity.key);
+        sql(f->conn, "UPDATE oly_cell.receipts SET execution_deadline_ms=oly_cell.wall_ms()-1 "
+            "WHERE tenant_id=$1 AND stream_id=$2 AND principal_id=$3 AND action=$4 AND command_id=$5",
+            args);
+        const auto due = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(due.expired == 1);
+        require_pending(*f, request, 0, 0);
+    }
+
+    SECTION("attempt evidence marks reconciliation and retains occupancy") {
+        auto request = seed(*f);
+        request.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), request.now,
+                                                       std::nullopt, 1,
+                                                       {std::byte{0xcc}, std::byte{0xdd}}};
+        configure(*f, request, 1, 3);
+        request.execution_deadline = UnixMillis{f->now + 60000};
+        auto store = open_store(*f, true);
+        require_receipt(store->admit(request), false);
+        require_pending(*f, request, 1, 3);
+        auto claims = store->claim_due(request.guard.partition, request.guard.epoch,
+                                       UnixMillis{f->now + 1000},
+                                       UnixMillis{f->now + 61000}, 64);
+        REQUIRE(claims);
+        const TaskClaim* claimed = nullptr;
+        for (const auto& claim : *claims)
+            if (claim.task.id == request.task->task &&
+                claim.task.stream == request.identity.key.resource) claimed = &claim;
+        REQUIRE(claimed != nullptr);
+        TaskDispatchIntent intent;
+        intent.claim = {claimed->task.id, claimed->task.stream, request.guard.epoch,
+                        claimed->generation, claimed->task.attempt};
+        intent.supplier = "expiry-test";
+        intent.effect_key = "expiry-effect";
+        intent.supplier_supports_idempotency = true;
+        const auto dispatched = store->begin_dispatch(intent);
+        REQUIRE(dispatched.observation == TaskBoundaryObservation::confirmed);
+        auto args = command_key(request.identity.key);
+        sql(f->conn, "UPDATE oly_cell.receipts SET execution_deadline_ms=oly_cell.wall_ms()-1 "
+            "WHERE tenant_id=$1 AND stream_id=$2 AND principal_id=$3 AND action=$4 AND command_id=$5",
+            args);
+
+        CommandExpiryRequest expiry{request.guard.partition, request.guard.epoch, 3600000, 8};
+        const auto report = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(report.expired == 0);
+        REQUIRE(report.reconciliation_marked == 1);
+        REQUIRE(report.skipped == 0);
+        require_pending(*f, request, 1, 3);
+        auto row = sql(f->conn,
+            "SELECT r.state::text, r.reconciliation_pending, t.state::text, "
+            "(SELECT count(*) FROM oly_cell.task_attempts a WHERE a.tenant_id=t.tenant_id "
+            "AND a.task_id=t.task_id) FROM oly_cell.receipts r JOIN oly_cell.tasks t "
+            "ON t.tenant_id=r.tenant_id AND t.stream_id=r.stream_id "
+            "AND t.origin_principal_id=r.principal_id AND t.origin_action=r.action "
+            "AND t.origin_command_id=r.command_id WHERE r.tenant_id=$1 AND r.stream_id=$2 "
+            "AND r.principal_id=$3 AND r.action=$4 AND r.command_id=$5", args);
+        REQUIRE(PQntuples(row) == 1);
+        REQUIRE(text(row, 0, 0) == "accepted");
+        REQUIRE(text(row, 0, 1) == "t");
+        REQUIRE(text(row, 0, 2) == "dispatching");
+        REQUIRE(integer(row, 0, 3) == 1);
+        const auto again = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(again.expired == 0);
+        REQUIRE(again.reconciliation_marked == 0);
+        require_pending(*f, request, 1, 3);
+
+        CancelCommandRequest cancel;
+        cancel.key = request.identity.key;
+        cancel.actor = request.identity.key.principal;
+        cancel.owner_epoch = request.guard.epoch;
+        cancel.required_permissions = 2;
+        cancel.retention_ms = 3600000;
+        require_error(store->cancel_command(cancel), "cell.command_hold");
+    }
+
+    SECTION("bounded scans make progress one command per call") {
+        auto first = seed(*f);
+        first.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), first.now,
+                                                     std::nullopt, 1, {std::byte{0xaa}}};
+        configure(*f, first, 2, 4);
+        first.execution_deadline = UnixMillis{f->now - 2000};
+        auto second = next_command(*f, first);
+        second.task = AdmissionRequest::TaskAdmission{f->next_id<TaskId>(), second.now,
+                                                      std::nullopt, 1, {std::byte{0xbb}}};
+        second.execution_deadline = UnixMillis{f->now - 1000};
+        auto store = open_store(*f, true);
+        require_receipt(store->admit(first), false);
+        require_receipt(store->admit(second), false);
+        require_pending(*f, first, 2, 4);
+        CommandExpiryRequest expiry{first.guard.partition, first.guard.epoch, 3600000, 1};
+        const auto one = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(one.expired == 1);
+        require_pending(*f, first, 1, 2);
+        const auto two = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(two.expired == 1);
+        require_pending(*f, first, 0, 0);
+        const auto done = require_expiry(store->expire_due_commands(expiry));
+        REQUIRE(done.expired == 0);
+    }
 }
