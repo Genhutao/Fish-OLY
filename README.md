@@ -114,7 +114,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 ## 已提交切片与运维操作
 
-`d6509e6` 已提交线程上界/预算，`705a036` 原子权威发放，`e569a84` 任务存储专线与 owned handoff，`1b1c91f` 严格 CLI，`7df20d6` 逻辑恢复工具，`0bf7db9` 持久 known-result journal 与重启业务再验证；CLI 与非空数据库恢复已通过专项验证，证据见 [09](docs/09-continuous-development.md#最新验证)。worker 独立 1 线程、control 默认 32/上限 1024、合并 tick；stop 仅在 pump 间检查 steady deadline，宿主须消费 report future 中的 handoff。handoff 不 durable，join 不等于业务完成，生产模型任务尚未接线；数据库 role isolation 未实现，生产入口仍 demo-only。0006 已验收：Release 全量 17/17、771 个用例/385699 条断言、无 SKIP，真实 PG 覆盖 restart/fresh-owner 重验证；external completion 至 retain 前崩溃仍可能 unknown，N2 不视为完成。细节见 [07](docs/07-vnext-architecture.md#62-已知任务结果日志0006已提交验收) 和 [09](docs/09-continuous-development.md#结果日志切片已提交验收0bf7db9)。
+`d6509e6` 已提交线程上界/预算，`705a036` 原子权威发放，`e569a84` 任务存储专线与 owned handoff，`1b1c91f` 严格 CLI，`7df20d6` 逻辑恢复工具，`0bf7db9` 持久 known-result journal 与重启业务再验证；CLI 与非空数据库恢复已通过专项验证，证据见 [09](docs/09-continuous-development.md#最新验证)。worker 独立 1 线程、control 默认 32/上限 1024、合并 tick；stop 仅在 pump 间检查 steady deadline，宿主须消费 report future 中的 handoff。handoff 不 durable，join 不等于业务完成，生产模型任务尚未接线；最小权限运行组角色发放脚本已通过真实 PostgreSQL 权限测试，正式双角色部署与连接冒烟仍待完成，生产入口仍 demo-only。0006 已验收：Release 全量 17/17、771 个用例/385699 条断言、无 SKIP，真实 PG 覆盖 restart/fresh-owner 重验证；external completion 至 retain 前崩溃仍可能 unknown，N2 不视为完成。细节见 [07](docs/07-vnext-architecture.md#62-已知任务结果日志0006已提交验收) 和 [09](docs/09-continuous-development.md#结果日志切片已提交验收0bf7db9)。
 
 ### 受控权威发放
 

@@ -1,19 +1,19 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-14。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-16。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）及受控/管理代取消已验收 | 执行期限自动收束、历史积压核对、控制命令保留容量、role isolation、生产入口装配、跨 Cell 路由与同语义容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消及最小权限运行组角色发放脚本已验收 | 执行期限自动收束、历史积压核对/排空、控制命令保留容量、正式双角色部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
 | N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收 | 正式入口仍 demo-only；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
-| N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认已通过定向、全量与恢复验收 | 单一不可变后继失效仍可阻塞；runner adoption、固定 pending 退出与文件退役仍缺；默认关闭，未装配正式入口 |
+| N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认、已激活后继的显式恢复与固定原批次移交已通过定向、全量与恢复验收 | 陈旧后继退出、固定 pending 释放与文件安全退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
 | N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–15 的 20 张非空表逻辑恢复已通过 |
@@ -266,8 +266,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
-1. **N1 收口**：固定费用提交点已验收，继续实现 admission quota；明确 tenant/partition/principal/unit 账户范围与改价重放限制。继续实现数据库 role isolation；生产入口仍 demo-only，生产装配与同语义容量证据仍待做，不宣称跨分区总额度。
-2. **N2 其余出口**：纯文本任务组件闭环、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。本批实现独立 immutable install-candidate journal：完整原始或 fresh 批次在安装前确认保留，业务安装原子关联，已安装但未确认的候选可发现并精确确认。当前定向与完整回归已通过。精确候选恢复已实现并验收：lookup 返回包括 confirmed 的精确候选，只有已验证 outstanding 原 journal 的事务性 absence 才允许无 pending 的结果进入显式重验证；absence 不证明安装失败，也不释放证据。lookup 与后续 retain 之间的并发 winner 已独立协调，仅从未 Unknown/异常/安装的本次 fresh 提案可在明确 retain conflict 后采用权威 winner；已有 pending 始终固定。永久安装栅栏已由 schema8 与独立端口验收：共享 stream 屏障排空在途安装，candidate/stream 行版本与依赖写触发器拒绝未来旧安装及旧快照。schema9 提案与 schema10 显式激活/安装/确认已验收；下一步补新边界的真实 UNKNOWN 故障注入与 runner 的显式恢复采用，保留原 root 历史及固定 pending，不能仅因 successor 存在释放旧 ownership。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。runner 恢复接管、未决 claims 权威收束和文件安全退役仍缺，不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。随后推进 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
+1. **N1 收口**：固定费用提交点、受理条数/字节额度、原子发放/CLI、在线调额/退役、受控/管理代取消及最小权限运行组角色脚本已验收；继续完成执行期限自动收束、历史受理积压核对/排空、控制命令保留容量、正式双角色部署与 `oly-server` 生产装配、跨 Cell 路由及同语义 Release 容量基线，不宣称跨分区总额度。
+2. **N2 其余出口**：纯文本任务组件闭环、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。精确候选恢复、永久安装栅栏、schema9 提案与 schema10 显式激活/安装/确认、已激活后继的显式恢复及固定原批次移交已实现并验收；继续补陈旧后继退出、未决 claims 权威收束与文件安全退役。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。继续推进 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 
