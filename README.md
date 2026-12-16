@@ -236,6 +236,10 @@ python -I scripts/provision_postgres_runtime_role.py --dsn-env OLY_PROVISION_DSN
 
 操作者另建登录角色并授权成员关系（例如 `CREATE ROLE oly_app LOGIN ...; GRANT oly_cell_runtime TO oly_app;`），须使用独立管理角色执行迁移、`oly-provision`、引导和角色发放。脚本可重复执行且不输出 DSN/错误细节；它撤销 PUBLIC 对 schema/表/函数/序列的权限，给运行角色授予 schema USAGE、所有表的 `SELECT/INSERT/UPDATE`、函数 EXECUTE 及序列读取，但 `schema_migrations`、`partitions`、`identity_issuers`、`authority_provisions`、`admission_account_commands` 仅保留 `SELECT`；不授予 DDL、DELETE、TRUNCATE、REFERENCES、TRIGGER、WITH GRANT OPTION 或 `session_replication_role`。后续迁移新增对象后需重新执行脚本。该隔离不替代认证/TLS/备份，也不改变现有单连接测试方式。
 
+### Cell PostgreSQL 同语义基准
+
+Release 构建提供 `oly-cell-bench`，用于在专用回环 PostgreSQL 测试库上直接度量真实 `CellService → PostgresCellStore` 路径（签名、Admission、Commit、重放、授权回执查询、历史分页，无 HTTP/代理/RTT），输出单调时钟延迟分位数与吞吐 JSON。`OLY_CELL_BENCH_DSN` 必须显式设置，且仅接受 host `127.0.0.1`/`::1`、显式端口、`*_test` 或 `oly_cell_bench_*` 数据库，不接受 URI query/fragment、service 覆盖或非回环地址；专用库会保留随机 tenant/stream 测试数据，不用于生产库。参数：`--messages`（默认 200，1..100000）、`--replays`（100）、`--lookups`（100）、`--history`（50）、`--clients`（1..16）、`--pool`（1..16）、`--warmup`（10）、`--out <file>`；错误只输出固定 JSON 码，不输出 DSN/密钥/异常文本。结果语义为 `local_flush; cell_service; postgresql; no_http`，不含 HTTP、网络 RTT、HA/PITR，也不构成跨存储选型的容量承诺。
+
 ### 逻辑备份恢复演练
 
 以下命令从仓库根目录执行。先停止专用源库业务写入及 DDL，并在受控环境中设置 `OLY_N4_DSN` 为 PostgreSQL URL；须显式提供数字回环地址（127.0.0.1 或 ::1）、端口、用户和库名，不接受 query/fragment。源库名仅允许 `*_test` 或脚本识别的 fixture 名，且须与 `--source-db` 完全一致。客户端须为 PostgreSQL 17+，major 与服务器一致。示例假定源库名为 `oly_continuous_test`，安装目录按本机调整。

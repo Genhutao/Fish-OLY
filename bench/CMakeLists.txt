@@ -27,3 +27,23 @@ if(TARGET Oly::api AND TARGET Boost::json)
         target_compile_options(oly_scale PRIVATE /bigobj)
     endif()
 endif()
+
+# oly-cell-bench：真实 CellService -> PostgreSQL 同语义基准（libpq 专用回环测试库）。
+# cell_pg 因缺少 libpq 被跳过时 cell_svc 也会被跳过，本目标随之不构建。
+if(TARGET Oly::cell_svc AND TARGET Oly::cell_pg)
+    find_package(Threads QUIET)
+    add_executable(oly-cell-bench cell_pg_bench.cpp)
+    target_compile_features(oly-cell-bench PRIVATE cxx_std_20)
+    target_link_libraries(oly-cell-bench PRIVATE
+        Oly::cell_svc
+        Oly::cell_pg
+        Oly::core
+        Oly::warnings)
+    if(TARGET Threads::Threads)
+        target_link_libraries(oly-cell-bench PRIVATE Threads::Threads)
+    endif()
+    if(MSVC)
+        target_compile_definitions(oly-cell-bench PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)
+        target_compile_options(oly-cell-bench PRIVATE /bigobj)
+    endif()
+endif()

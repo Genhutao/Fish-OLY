@@ -3,7 +3,8 @@
 Opt-in real role test:
   OLY_RUNTIME_ROLE_DSN=<dedicated loopback PostgreSQL URL>
   OLY_RUNTIME_ROLE_PG_BIN=<absolute PostgreSQL client directory>
-Creates a temporary NOLOGIN role and drops it in cleanup; no business rows are changed.
+Creates temporary NOLOGIN group and LOGIN test roles and drops them in cleanup; no
+business rows are changed (runtime checks roll back).
 """
 import importlib.util
 import os
@@ -17,6 +18,35 @@ spec = importlib.util.spec_from_file_location(
     'runtime_role', Path(__file__).with_name('provision_postgres_runtime_role.py'))
 r = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(r)
+
+
+def _login_environment(base_env, login):
+    """Build a passwordless LOGIN env from the sanitized admin base env."""
+    keep = ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGPASSFILE',
+            'PGCONNECT_TIMEOUT', 'PGCLIENTENCODING', 'PGOPTIONS')
+    env = {k: v for k, v in base_env.items() if not k.upper().startswith('PG')}
+    env.update({k: base_env[k] for k in keep if k in base_env})
+    env.setdefault('PGPASSFILE', os.devnull)
+    env.update(PGUSER=login, PGPASSWORD='')
+    return env
+
+
+def _run_psql_process(psql, env, sql):
+    """Same psql invocation as production, returning the process for probes."""
+    try:
+        return subprocess.run(
+            [psql, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
+             "-d", env["PGDATABASE"]],
+            env=env, input=sql, capture_output=True, text=True,
+            encoding="utf-8", timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        raise r.RoleError("psql execution failed (external details suppressed)") from None
+
+
+def _authentication_failed(stderr):
+    text = (stderr or '').lower()
+    return any(marker in text for marker in (
+        'authentication', 'password', 'fe_sendauth', 'pg_hba'))
 
 
 class UnitTests(unittest.TestCase):
@@ -159,6 +189,99 @@ INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts WHERE false;
         finally:
             r.run_psql(self.psql, self.env,
                 f"DROP OWNED BY {r.ident(role)}; DROP ROLE {r.ident(role)};", ok=False)
+
+    def test_login_role_inherits_group_grants_are_real(self):
+        token = uuid.uuid4().hex[:16]
+        group = 'oly_rt_' + token
+        login = 'oly_rt_login_' + token
+        try:
+            first = r.provision(self.dsn, self.pg_bin, group)
+            self.assertEqual(first['role'], group)
+            r.run_psql(
+                self.psql, self.env,
+                f"CREATE ROLE {r.ident(login)} LOGIN NOSUPERUSER NOCREATEDB "
+                "NOCREATEROLE NOREPLICATION NOBYPASSRLS;\n"
+                f"GRANT {r.ident(group)} TO {r.ident(login)};")
+            login_env = _login_environment(self.env, login)
+            probe = _run_psql_process(self.psql, login_env, "SELECT current_user;")
+            if probe.returncode:
+                if _authentication_failed(probe.stderr):
+                    self.skipTest('temporary LOGIN role requires non-trust '
+                                  'authentication; skipping real inheritance test')
+                self.fail(f"LOGIN role connection failed (exit {probe.returncode}; "
+                          "external details suppressed)")
+            self.assertEqual(probe.stdout.strip(), login)
+
+            attrs = r.run_psql(
+                self.psql, login_env,
+                "SELECT rolcanlogin::text || '|' || rolinherit::text || '|' || "
+                "rolsuper::text || '|' || rolcreatedb::text || '|' || "
+                "rolcreaterole::text || '|' || rolreplication::text || '|' || "
+                "rolbypassrls::text FROM pg_roles WHERE rolname = current_user;")
+            self.assertEqual(attrs.strip(), 'true|true|false|false|false|false|false')
+
+            r.run_psql(self.psql, login_env, f"""
+DO $login_grants$
+BEGIN
+    IF current_user <> {login!r} THEN
+        RAISE EXCEPTION 'unexpected current_user'; END IF;
+    IF NOT has_schema_privilege(current_user, 'oly_cell', 'USAGE') THEN
+        RAISE EXCEPTION 'missing inherited schema usage'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.receipts', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.receipts', 'UPDATE') THEN
+        RAISE EXCEPTION 'missing inherited receipts DML'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
+        RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
+    IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
+        RAISE EXCEPTION 'unexpected schema create'; END IF;
+    IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
+        RAISE EXCEPTION 'missing inherited wall_ms execute'; END IF;
+END $login_grants$;
+""")
+            has_accounts = r.run_psql(
+                self.psql, login_env,
+                "SELECT EXISTS (SELECT 1 FROM oly_cell.admission_accounts)::text;"
+            ).strip()
+            self.assertIn(has_accounts, ('true', 'false'))
+            runtime = [
+                "UPDATE oly_cell.receipts SET reconciliation_pending = "
+                "reconciliation_pending WHERE false;",
+                "INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts "
+                "WHERE false;",
+            ]
+            if has_accounts == 'true':
+                # Exercise a real row's trigger only when the table is non-empty.
+                runtime.append(
+                    "UPDATE oly_cell.admission_accounts SET retired = retired WHERE "
+                    "ctid = (SELECT ctid FROM oly_cell.admission_accounts LIMIT 1);")
+            r.run_psql(self.psql, login_env,
+                       "BEGIN;\n" + "\n".join(runtime) + "\nROLLBACK;")
+
+            denied = [
+                "INSERT INTO oly_cell.schema_migrations(version, candidate) "
+                "VALUES (999999, 'x');",
+                "DELETE FROM oly_cell.receipts WHERE false;",
+                "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
+            ]
+            for statement in denied:
+                with self.subTest(statement=statement):
+                    rc, _ = r.run_psql(
+                        self.psql, login_env,
+                        f"BEGIN;\n{statement}\nROLLBACK;", ok=False)
+                    self.assertNotEqual(
+                        rc, 0, "LOGIN role unexpectedly executed: " + statement)
+        finally:
+            for statement in (
+                f"DROP OWNED BY {r.ident(login)};",
+                f"REVOKE {r.ident(group)} FROM {r.ident(login)};",
+                f"DROP OWNED BY {r.ident(group)};",
+                f"DROP ROLE IF EXISTS {r.ident(login)};",
+                f"DROP ROLE IF EXISTS {r.ident(group)};",
+            ):
+                try:
+                    r.run_psql(self.psql, self.env, statement, ok=False)
+                except Exception:
+                    pass
 
     def test_existing_privileged_role_is_rejected_without_changes(self):
         role = 'oly_bad_' + uuid.uuid4().hex[:16]

@@ -7,7 +7,7 @@
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
-| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本、只读积压/计数审计（CLI schema 3）及期限收束端口/独立 worker 入口（0016）已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量基线 |
+| N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本（含真实 LOGIN 继承验证）、只读积压/计数审计（CLI schema 3）、期限收束端口/独立 worker 入口（0016）及 Cell PG 同语义基准入口已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色服务部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量对比基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
@@ -176,6 +176,10 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 候选扫描复用一次 OLYB 编码得到引用和字节数。OLYC v2 的前驱与后继 ID、摘要均须分别不同。准备阶段拒绝新任务只安装其自身的结果，避免同一轮额外重试其他待确认项。没有新增吞吐量或延迟基准。首次编译发现 fake 返回值默认构造失败（MSVC C2512），改为显式构造未提交结果。
 
 ## 最新验证
+
+- **CellService→PostgreSQL 同语义基准入口**。新增 `bench/cell_pg_bench.cpp` 与 Release 目标 `oly-cell-bench`，按显式回环专用库 gate 验证 DSN，真实执行签名/Admission/Commit/重放/授权回执查询/历史分页并输出单调时钟 p50/p95/p99/max 与吞吐。Release 单线程/单连接池小规格实测（messages=100、replays=20、lookups=20、history=10、warmup=5）：append 160.48 ops/s（p50 6003us/p95 8072us/p99 8319us/max 9516us）、replay 584.83 ops/s（p50 1562us）、lookup 1220.41 ops/s（p50 733us）、history 1062.25 ops/s（p50 909us），全部 errors=0，setup 88.829ms、total 772.073ms；语义固定 `local_flush; cell_service; postgresql; no_http`。仅单次冒烟样本，不构成容量 SLA 或跨存储对比结论；未运行完整 CTest。
+
+- **运行角色真实 LOGIN 继承冒烟**。`scripts/test_provision_postgres_runtime_role.py` 新增真实 LOGIN 角色继承测试：管理员创建无密码临时 LOGIN 角色并授予受限运行组，直接以 LOGIN 身份连接（不 `SET ROLE`）验证 `current_user`、INHERIT 属性、schema/表/函数权限继承、代表性运行操作事务（含触发器行）可回滚执行，以及 schema_migrations 写入/删除/DDL 拒绝；本地非 trust 认证环境明确 SKIP，临时角色与授权在 finally 清理。真实专用 PG 库测试 7/7、2.671 s 通过。
 
 - **独立任务入口与真实 PG 自动收束**。新增 `oly-task-worker` 正式进程入口：严格环境配置（DSN 必填、partition/epoch/文本任务标识与真实 `HttpLLMProvider`；无 FakeProvider 降级；错误仅固定码）、单独存储车道运行 `TextTaskExecutor`/`TextTaskRevalidator`、journal/candidate/successor 默认要求、默认启用期限收束（保留期 1..365 天，默认 7 天）及有界 SIGINT/SIGTERM 停机。真实 PG golden 测试覆盖 worker 自动收束 ready 过期命令（回执/inbox failed、result_code=deadline_exceeded、任务 terminal、配额释放、report 计数）、带 attempt 证据只置 reconciliation_pending 并保留占用，以及未过期命令保持 accepted。并行实现入口/配置测试与真实 PG 集成测试；定向 `[task_worker],[command_expiry],[expiry],[task_storage_worker]` 33 个用例/509678 条断言通过；`--help` 与非法配置退出码 2 实际进程验证通过。源库迁移 16 后逻辑恢复成功：migration 1–16、20 张表非空、归档 13,385,516 字节、schema/全行 hash 与恢复约束检查通过。未运行完整 CTest；独立 worker 与 `oly-server` 编排/就绪探测尚未接线。
 

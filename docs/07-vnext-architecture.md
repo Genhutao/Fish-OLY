@@ -169,9 +169,11 @@ reactor 和活跃 lane 不执行同步磁盘、全史重放、长计算或阻塞
 
 定向 `[pool]` 14 个用例、4051 条断言包含既有 writer pool 测试，并非 14 个新增 PostgreSQL 用例；deadline 定向 5 个用例、279 条断言。故障测试仅在显式专用回环测试库上启用，详情见 09。
 
+`bench/cell_pg_bench.cpp`（`oly-cell-bench`）提供 Release CellService→PostgreSQL 同语义基准：真实签名/Admission/Commit/重放/授权回执查询/历史分页，按单调时钟输出 p50/p95/p99/max 与吞吐；DSN 仅接受显式回环专用测试库并脱敏错误。该基准只声明 `local_flush; cell_service; postgresql; no_http`，不含 HTTP/网络 RTT/HA/PITR，专用库会保留随机测试数据。
+
 ### 4.5 任务存储执行域（已提交）
 
-`e569a84` 已提交 `TaskStorageWorker`：独立 1 条线程，注入 TaskStore factory/executor，PostgreSQL factory 在线程内打开独立单槽 store。control 队列默认 32、允许 1..1024，tick 合并，quiesce 为优先且可合并的屏障。stop 使用 steady-clock deadline，重复请求只可缩短期限，仅在 pump 之间检查，不能抢占当前阻塞调用；逐查询期限不保证整笔事务、启动、join 或总停机期限。stop report future 持有 owned handoff，已知结果保留原 claim/intent/completion，未决项保留 claim ref；宿主必须保留 future 并消费结果。handoff 只转移进程内所有权，不是 durable 结果交付；join 只证明线程退出，不代表业务完成，locally_drained 也不证明持久 ready/unknown 已收束。尚无生产模型任务接线。
+`e569a84` 已提交 `TaskStorageWorker`：独立 1 条线程，注入 TaskStore factory/executor，PostgreSQL factory 在线程内打开独立单槽 store。control 队列默认 32、允许 1..1024，tick 合并，quiesce 为优先且可合并的屏障。stop 使用 steady-clock deadline，重复请求只可缩短期限，仅在 pump 之间检查，不能抢占当前阻塞调用；逐查询期限不保证整笔事务、启动、join 或总停机期限。stop report future 持有 owned handoff，已知结果保留原 claim/intent/completion，未决项保留 claim ref；宿主必须保留 future 并消费结果。handoff 只转移进程内所有权，不是 durable 结果交付；join 只证明线程退出，不代表业务完成，locally_drained 也不证明持久 ready/unknown 已收束。独立 `oly-task-worker` 正式入口已提供（真实 HTTP provider、strict env、默认期限收束与恢复要求、优雅停机）；`oly-server` 与统一运维编排尚未接线。
 
 runner 在 poll 抛异常时保留已输出的部分结果，prepare rejection 保留完整业务结果批次，start 前先登记可能已发送的 active 项。`take_handoff() noexcept` 使用 open 时预分配容量，不分配也不调用存储。executor 的 `completion_capacity=64` 约束已排队及停机期间可发布的全部结果（含重复/迟到项）；poll 调用方须提供空 out，或预留至少 limit 个额外槽位，runner 始终清空其预留缓冲。违反容量前置条件可在收集前抛错，不适用后续进度保证。其余异常 poll 如仍有可发布项必须交出至少一项，空 poll 证明没有就绪结果。cancel 返回前封闭该任务的 publication，保留已知结果并使其立即可 poll，之后不得再发布；每次 start 最多发布一个 completion，新 start 才重开发布资格。worker 收尾依赖这一契约。
 

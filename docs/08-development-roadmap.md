@@ -71,10 +71,10 @@
 
 尚未完成：
 
-- **N1 阶段出口**。固定费用提交点已验收，受理条数额度已实现。费用账户按 tenant/partition/principal/unit 定址，受理账户按 tenant/partition/principal 定址，均不保证跨分区总额度。受理账户发放需按最终核对路径使用独立管理角色；字节预算与在线调额/退役已接线，最小权限运行组角色发放脚本已通过真实 PostgreSQL 权限测试，正式双角色部署、运维接线与连接冒烟仍待完成。生产入口仍 demo-only。生产部署、跨 Cell 路由与同语义 Release 容量基线仍待做。
+- **N1 阶段出口**。固定费用提交点已验收，受理条数额度已实现。费用账户按 tenant/partition/principal/unit 定址，受理账户按 tenant/partition/principal 定址，均不保证跨分区总额度。受理账户发放需按最终核对路径使用独立管理角色；字节预算与在线调额/退役已接线，最小权限运行组角色发放脚本已通过真实 PostgreSQL 权限与真实 LOGIN 继承测试，正式双角色服务部署与运维接线仍待完成。生产入口仍 demo-only。CellService→PostgreSQL 同语义基准入口已提供，容量对比基线与最终存储选型仍待完成；生产部署、跨 Cell 路由仍需推进。
 - **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、negative/successor 协议及文件退役、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
-- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–15 的 20 张非空表及独立 sequence fixture 验证，schema15 fixture/约束探针亦通过。不覆盖 HA/PITR、外部 keyring、ownership 或 role 恢复。当前 PG 证据仅为 `local_flush`。
+- **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–16 的 20 张非空表及独立 sequence fixture 验证，schema16 fixture/约束探针亦通过。不覆盖 HA/PITR、外部 keyring、ownership 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 
 ### N0 与存量版本的正确性工作
 
