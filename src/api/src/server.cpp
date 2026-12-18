@@ -22,6 +22,8 @@
 #include "oly/rpc/tcp.hpp"
 #include "oly/session/explain.hpp"
 #include "oly/session/replay.hpp"
+#include "oly/world/codec.hpp"
+#include "oly/world/world.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
@@ -4662,6 +4664,101 @@ std::optional<Id> id_field(const bj::object& o, const char* key) {
     return Id::from_string(*text);
 }
 
+// ── F1 world / role / permission request helpers ─────────────────────────────
+std::optional<cell::Lifecycle> parse_lifecycle(const std::string_view text) {
+    if (text == "active") return cell::Lifecycle::active;
+    if (text == "frozen") return cell::Lifecycle::frozen;
+    if (text == "archived") return cell::Lifecycle::archived;
+    return std::nullopt;
+}
+
+const char* lifecycle_text(const cell::Lifecycle lifecycle) noexcept {
+    switch (lifecycle) {
+    case cell::Lifecycle::active: return "active";
+    case cell::Lifecycle::frozen: return "frozen";
+    case cell::Lifecycle::archived: return "archived";
+    }
+    return "active";
+}
+
+Result<CommandId> require_command(const bj::object& o) {
+    const auto* value = field(o, "command");
+    if (value == nullptr || value->is_null()) {
+        return unexpected(err("cell.invalid_request", "command must be a non-nil ULID"));
+    }
+    const auto parsed = id_field<CommandId>(o, "command");
+    if (!parsed || parsed->is_nil()) {
+        return unexpected(err("cell.invalid_request", "command must be a non-nil ULID"));
+    }
+    return *parsed;
+}
+
+template <class Id>
+Result<Id> parse_path_id(const std::string_view text, const char* what) {
+    const auto parsed = Id::from_string(text);
+    if (!parsed || parsed->is_nil()) {
+        return unexpected(err("cell.invalid_request",
+                              std::string{what} + " must be a non-nil ULID"));
+    }
+    return *parsed;
+}
+
+Result<world::WorldId> world_id_field(const bj::object& o) {
+    const auto parsed = id_field<world::WorldId>(o, "world");
+    if (!parsed || parsed->is_nil()) {
+        return unexpected(err("cell.invalid_request", "world must be a non-nil ULID"));
+    }
+    return *parsed;
+}
+
+Result<PrincipalId> principal_field(const bj::object& o, const char* key) {
+    const auto parsed = id_field<PrincipalId>(o, key);
+    if (!parsed || parsed->is_nil()) {
+        return unexpected(err("cell.invalid_request",
+                              std::string{key} + " must be a non-nil ULID"));
+    }
+    return *parsed;
+}
+
+Result<std::string> role_name_field(const bj::object& o) {
+    const auto role = string_field(o, "role");
+    if (!role || !world::valid_role_name(*role)) {
+        return unexpected(err("cell.invalid_request",
+                              "role must be a valid lowercase role name (1..64 bytes)"));
+    }
+    return *role;
+}
+
+Result<std::uint64_t> permission_mask_field(const bj::object& o, const char* key,
+                                            const bool required) {
+    const auto* value = field(o, key);
+    if (value == nullptr || value->is_null()) {
+        if (!required) return std::uint64_t{0};
+        return unexpected(err("cell.invalid_request", std::string{key} + " is required"));
+    }
+    const auto parsed = i64_field(o, key);
+    if (!parsed || *parsed < 0 ||
+        static_cast<std::uint64_t>(*parsed) >= (1ull << 62)) {
+        return unexpected(err("cell.invalid_request",
+                              std::string{key} + " must be a non-negative 62-bit mask"));
+    }
+    return static_cast<std::uint64_t>(*parsed);
+}
+
+Result<cell::Lifecycle> lifecycle_field(const bj::object& o) {
+    const auto text = string_field(o, "lifecycle");
+    if (!text) {
+        return unexpected(err("cell.invalid_request",
+                              "lifecycle must be one of active, frozen, archived"));
+    }
+    const auto parsed = parse_lifecycle(*text);
+    if (!parsed) {
+        return unexpected(err("cell.invalid_request",
+                              "lifecycle must be one of active, frozen, archived"));
+    }
+    return *parsed;
+}
+
 // ── Strict model-task body members ───────────────────────────────────────────
 // boost::json objects cannot retain duplicate member names, so a strict endpoint
 // scans the raw object first. Only plain (unescaped) top-level names are accepted;
@@ -4910,21 +5007,46 @@ std::optional<ContentId> authentication_field(const bj::object& o) {
 }
 
 unsigned status_for(const Error& e) {
-    if (e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large" ||
-        e.code.starts_with("cell_svc.text_task_")) return 400;
-    if (e.code == "cell.permission_denied") return 403;
+    if (e.code == "cell.invalid" || e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large" ||
+        e.code.starts_with("cell_svc.text_task_") ||
+        e.code.starts_with("world.invalid") || e.code == "world.codec_invalid" ||
+        e.code == "world.grant_id_nil" || e.code == "world.canon_too_large") return 400;
+    if (e.code == "cell.permission_denied" || e.code == "world.permission_denied" ||
+        e.code == "world.delegation_denied" || e.code == "world.no_delegation_authority" ||
+        e.code == "world.delegation_depth_exhausted") return 403;
     if (e.code == "cell.stream_missing" || e.code == "cell.task_missing" ||
-        e.code == "cell.receipt_missing") return 404;
+        e.code == "cell.receipt_missing" || e.code == "world.not_found" ||
+        e.code == "world.world_not_found" || e.code == "world.role_not_found" ||
+        e.code == "world.grant_not_found" || e.code == "world.owner_missing" ||
+        e.code == "world.owner_not_found") return 404;
     if (e.code == "cell.stream_exists" || e.code == "cell.identity_conflict" ||
         e.code == "cell.version_conflict" || e.code == "cell.lifecycle_denied" ||
         e.code == "cell.stale_owner" || e.code == "cell.claim_active" ||
         e.code == "cell.command_terminal" || e.code == "cell.command_in_flight" ||
         e.code == "cell.command_hold" ||
-        e.code == "cell.stale_generation" || e.code == "cell.task_not_reclaimable") {
+        e.code == "cell.stale_generation" || e.code == "cell.task_not_reclaimable" ||
+        e.code == "world.world_exists" || e.code == "world.identity_conflict" ||
+        e.code == "world.version_conflict" || e.code == "world.lifecycle_denied" ||
+        e.code == "world.lifecycle_unchanged" || e.code == "world.last_owner" ||
+        e.code == "world.owner_exists" || e.code == "world.role_exists" ||
+        e.code == "world.grant_conflict" || e.code == "world.grant_exists" ||
+        e.code == "world.grant_already_revoked" || e.code == "world.grant_parent_invalid" ||
+        e.code == "world.role_immutable" || e.code == "world.grant_immutable" ||
+        e.code == "world.role_revision_conflict" || e.code == "world.exists" ||
+        e.code == "world.owner_immutable" || e.code == "world.immutable" ||
+        e.code == "world.grant_cascade_required" || e.code == "world.truncate_denied" ||
+        e.code == "world.role_revision_exhausted") {
         return 409;
     }
+    if (e.code == "world.read_limit_exceeded" || e.code == "world.output_too_large") {
+        return 413;
+    }
     if (e.code == "cell.retry_budget_exhausted" || e.code == "cell.receipt_capacity" ||
-        e.code == "cell.commit_too_large" || e.code == "cell.admission_quota_exhausted") return 429;
+        e.code == "cell.commit_too_large" || e.code == "cell.admission_quota_exhausted" ||
+        e.code == "world.retry_budget_exhausted" ||
+        e.code.starts_with("world.retry")) return 429;
+    if (e.code == "cell.schema_upgrade_required" ||
+        e.code == "world.schema_upgrade_required") return 503;
     return 503;
 }
 
@@ -4941,6 +5063,81 @@ http::response<http::string_body> committed_response(const cell::Receipt& receip
     body["evidence"] = evidence_json(evidence);
     body["receipt"] = receipt_json(receipt, true);
     return json_res(status, std::move(body));
+}
+
+// World command responses share the committed_response envelope and carry a uniform
+// effect block whose kind-specific fields describe the applied mutation.
+bj::object world_effect_json(const world::WorldCommandEffect& effect) {
+    bj::object out;
+    const char* kind = "none";
+    switch (effect.kind) {
+    case world::WorldEffectKind::none: kind = "none"; break;
+    case world::WorldEffectKind::role_published: kind = "role_published"; break;
+    case world::WorldEffectKind::grant_issued: kind = "grant_issued"; break;
+    case world::WorldEffectKind::grant_revoked: kind = "grant_revoked"; break;
+    case world::WorldEffectKind::owner_added: kind = "owner_added"; break;
+    case world::WorldEffectKind::owner_removed: kind = "owner_removed"; break;
+    case world::WorldEffectKind::lifecycle_changed: kind = "lifecycle_changed"; break;
+    }
+    out["kind"] = kind;
+    switch (effect.kind) {
+    case world::WorldEffectKind::role_published:
+        out["role"] = effect.role_name;
+        out["revision"] = effect.role_revision;
+        out["role_revision"] = effect.role_revision;
+        break;
+    case world::WorldEffectKind::grant_issued:
+        out["grant"] = effect.grant_id.str();
+        out["role"] = effect.role_name;
+        out["revision"] = effect.role_revision;
+        out["role_revision"] = effect.role_revision;
+        if (effect.parent_grant_id) out["parent_grant"] = effect.parent_grant_id->str();
+        out["delegation_depth"] = static_cast<std::uint64_t>(effect.delegation_depth);
+        out["remaining_delegation"] =
+            static_cast<std::uint64_t>(effect.remaining_delegation);
+        break;
+    case world::WorldEffectKind::grant_revoked:
+        out["grant"] = effect.grant_id.str();
+        out["cascaded_revocations"] = effect.cascaded_revocations;
+        break;
+    case world::WorldEffectKind::owner_added:
+    case world::WorldEffectKind::owner_removed:
+        break;
+    case world::WorldEffectKind::lifecycle_changed:
+        out["lifecycle"] = lifecycle_text(effect.lifecycle);
+        break;
+    case world::WorldEffectKind::none:
+        break;
+    }
+    return out;
+}
+
+http::response<http::string_body> world_created_response(const CellWorldCreated& created) {
+    bj::object body;
+    body["state"] = "committed";
+    body["replayed"] = created.replayed;
+    body["tenant"] = created.key.tenant.str();
+    body["world"] = created.key.world.str();
+    body["stream"] = world::world_stream_id(created.key.world).str();
+    body["version"] = version_json(created.version);
+    body["evidence"] = evidence_json(created.evidence);
+    body["receipt"] = receipt_json(created.receipt, true);
+    return json_res(created.replayed ? 200 : 201, std::move(body));
+}
+
+http::response<http::string_body> world_command_response(
+    const CellWorldCommandResult& result, const world::WorldKey& key) {
+    bj::object body;
+    body["state"] = "committed";
+    body["replayed"] = result.replayed;
+    body["tenant"] = key.tenant.str();
+    body["world"] = key.world.str();
+    body["stream"] = world::world_stream_id(key.world).str();
+    body["version"] = version_json(result.version);
+    body["evidence"] = evidence_json(result.evidence);
+    body["receipt"] = receipt_json(result.receipt, true);
+    body["effect"] = world_effect_json(result.effect);
+    return json_res(200, std::move(body));
 }
 
 // 202 means admitted (pending/terminal replay may be 200). The task block carries only
@@ -5537,6 +5734,478 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (found.receipt) out["receipt"] = cell_http::receipt_json(*found.receipt, true);
         if (found.evidence) out["evidence"] = cell_http::evidence_json(*found.evidence);
         co_return json_res(200, std::move(out));
+    }
+
+    // ── F1 world / role / permission routes ───────────────────────────────
+    // POST /v1/cell/worlds
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[2] == "worlds") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto world_id = cell_http::world_id_field(*body);
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        auto canon = cell_http::read_bytes(*body, "canon", "canon_hex",
+                                           world::max_world_canon_bytes);
+        if (!canon) co_return err_res(400, "validation_failed", canon.error().message);
+
+        CellCreateWorldRequest request;
+        request.key = world::WorldKey{*tenant, *world_id};
+        request.creator = cred->principal;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        request.canon = std::move(canon.value());
+        request.command = *command;
+        if (const auto* v = cell_http::field(*body, "canon_schema");
+            v != nullptr && !v->is_null()) {
+            const auto schema = cell_http::i64_field(*body, "canon_schema");
+            if (!schema || *schema <= 0 ||
+                static_cast<std::uint64_t>(*schema) >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                co_return err_res(400, "validation_failed",
+                                  "canon_schema must be a positive u32");
+            }
+            request.canon_schema = static_cast<std::uint32_t>(*schema);
+        }
+        if (const auto* v = cell_http::field(*body, "lifecycle");
+            v != nullptr && !v->is_null()) {
+            const auto lifecycle = cell_http::lifecycle_field(*body);
+            if (!lifecycle) {
+                co_return err_res(400, "validation_failed", lifecycle.error().message);
+            }
+            request.lifecycle = *lifecycle;
+        }
+
+        auto outcome = co_await impl.cell_offload<CellCreateWorldOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->create_world(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* created = std::get_if<CellWorldCreated>(&*outcome)) {
+            impl.publish_cell(StreamKey{*tenant, world::world_stream_id(created->key.world)});
+            co_return cell_http::world_created_response(*created);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[2] == "worlds") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+
+        CellWorldReadRequest request;
+        request.world = world::WorldKey{*tenant, *world_id};
+        request.reader = cred->principal;
+        auto view = co_await impl.cell_offload<Result<world::WorldView>>(
+            [gateway, request]() { return gateway->get_world(request); });
+        if (!view) co_return err_res(503, view.error().code, view.error().message);
+        if (!view->has_value()) {
+            co_return err_res(cell_http::status_for(view->error()), view->error().code,
+                              view->error().message);
+        }
+        const auto& w = **view;
+        bj::array owners;
+        for (const auto& owner : w.world.owners) {
+            bj::object item;
+            item["principal"] = owner.principal.str();
+            item["granted_by"] = owner.granted_by.str();
+            item["created_at_ms"] = owner.created_at.value;
+            owners.push_back(std::move(item));
+        }
+        bj::object body;
+        body["world"] = w.world.key.world.str();
+        body["tenant"] = w.world.key.tenant.str();
+        body["canon_hex"] = cell_http::cell_hex(
+            std::span<const std::byte>{w.world.canon.data(), w.world.canon.size()});
+        body["canon_schema"] = w.world.canon_schema;
+        body["canon_digest"] = w.world.canon_digest.str();
+        body["lifecycle"] = cell_http::lifecycle_text(w.world.lifecycle);
+        body["owners"] = std::move(owners);
+        body["created_at_ms"] = w.world.created_at.value;
+        body["created_by"] = w.world.created_by.str();
+        body["version"] = cell_http::version_json(w.version);
+        body["permissions"] = w.reader_permissions;
+        co_return json_res(200, std::move(body));
+    }
+
+    // POST /v1/cell/worlds/{world}/roles
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "roles") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto role = cell_http::role_name_field(*body);
+        if (!role) co_return err_res(400, "validation_failed", role.error().message);
+        const auto permissions = cell_http::permission_mask_field(*body, "permissions", true);
+        if (!permissions) {
+            co_return err_res(400, "validation_failed", permissions.error().message);
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellPublishWorldRoleRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.role_name = std::move(*role);
+        request.permissions = *permissions;
+        if (const auto* v = cell_http::field(*body, "max_delegation_depth");
+            v != nullptr && !v->is_null()) {
+            const auto depth = cell_http::i64_field(*body, "max_delegation_depth");
+            if (!depth || *depth < 0 ||
+                static_cast<std::uint64_t>(*depth) >
+                    static_cast<std::uint64_t>(world::max_world_delegation_depth)) {
+                co_return err_res(400, "validation_failed",
+                                  "max_delegation_depth must be an integer 0..8");
+            }
+            request.max_delegation_depth = static_cast<std::uint8_t>(*depth);
+        }
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->publish_world_role(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/roles
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "roles") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const world::WorldKey world_key{*tenant, *world_id};
+
+        CellWorldReadRequest request;
+        request.world = world_key;
+        request.reader = cred->principal;
+        auto roles = co_await impl.cell_offload<Result<std::vector<world::RoleView>>>(
+            [gateway, request]() { return gateway->list_world_roles(request); });
+        if (!roles) co_return err_res(503, roles.error().code, roles.error().message);
+        if (!roles->has_value()) {
+            co_return err_res(cell_http::status_for(roles->error()), roles->error().code,
+                              roles->error().message);
+        }
+        bj::array items;
+        for (const auto& role : **roles) {
+            bj::object item;
+            item["role"] = role.policy.name;
+            item["revision"] = role.policy.revision;
+            item["permissions"] = role.policy.permissions;
+            item["max_delegation_depth"] =
+                static_cast<std::uint64_t>(role.policy.max_delegation_depth);
+            item["created_at_ms"] = role.created_at.value;
+            item["created_by"] = role.created_by.str();
+            items.push_back(std::move(item));
+        }
+        bj::object body;
+        body["world"] = world_key.world.str();
+        body["roles"] = std::move(items);
+        co_return json_res(200, std::move(body));
+    }
+
+    // GET /v1/cell/worlds/{world}/grants
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "grants") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const world::WorldKey world_key{*tenant, *world_id};
+
+        CellWorldReadRequest request;
+        request.world = world_key;
+        request.reader = cred->principal;
+        auto grants = co_await impl.cell_offload<Result<std::vector<world::GrantView>>>(
+            [gateway, request]() { return gateway->list_world_grants(request); });
+        if (!grants) co_return err_res(503, grants.error().code, grants.error().message);
+        if (!grants->has_value()) {
+            co_return err_res(cell_http::status_for(grants->error()), grants->error().code,
+                              grants->error().message);
+        }
+        bj::array items;
+        for (const auto& view : **grants) {
+            const auto& grant = view.grant;
+            bj::object item;
+            item["grant"] = grant.id.str();
+            item["principal"] = grant.principal.str();
+            item["role"] = grant.role_name;
+            item["role_revision"] = grant.role_revision;
+            item["role_permissions"] = view.role_permissions;
+            item["extra_permissions"] = grant.extra_permissions;
+            item["effective_permissions"] = view.effective_permissions;
+            if (grant.parent_grant_id) item["parent_grant"] = grant.parent_grant_id->str();
+            item["delegation_depth"] = static_cast<std::uint64_t>(grant.delegation_depth);
+            item["remaining_delegation"] =
+                static_cast<std::uint64_t>(grant.remaining_delegation);
+            item["granted_by"] = grant.granted_by.str();
+            item["issued_at_ms"] = grant.issued_at.value;
+            if (grant.expires_at) item["expires_at_ms"] = grant.expires_at->value;
+            if (grant.revoked_at) item["revoked_at_ms"] = grant.revoked_at->value;
+            items.push_back(std::move(item));
+        }
+        bj::object body;
+        body["world"] = world_key.world.str();
+        body["grants"] = std::move(items);
+        co_return json_res(200, std::move(body));
+    }
+
+    // POST /v1/cell/worlds/{world}/grants
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "grants") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto principal = cell_http::principal_field(*body, "principal");
+        if (!principal) {
+            co_return err_res(400, "validation_failed", principal.error().message);
+        }
+        const auto role = cell_http::role_name_field(*body);
+        if (!role) co_return err_res(400, "validation_failed", role.error().message);
+        const auto extra = cell_http::permission_mask_field(*body, "extra_permissions", false);
+        if (!extra) co_return err_res(400, "validation_failed", extra.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellIssueWorldGrantRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.principal = *principal;
+        request.role_name = std::move(*role);
+        request.role_revision = 0;
+        request.extra_permissions = *extra;
+        if (const auto* v = cell_http::field(*body, "role_revision");
+            v != nullptr && !v->is_null()) {
+            const auto revision = cell_http::i64_field(*body, "role_revision");
+            if (!revision || *revision < 0 ||
+                static_cast<std::uint64_t>(*revision) >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                co_return err_res(400, "validation_failed",
+                                  "role_revision must be a non-negative u32");
+            }
+            request.role_revision = static_cast<std::uint32_t>(*revision);
+        }
+        if (const auto* v = cell_http::field(*body, "expires_at_ms");
+            v != nullptr && !v->is_null()) {
+            const auto expires = cell_http::i64_field(*body, "expires_at_ms");
+            if (!expires || *expires < 0) {
+                co_return err_res(400, "validation_failed",
+                                  "expires_at_ms must be a non-negative integer");
+            }
+            request.expires_at = cell::UnixMillis{*expires};
+        }
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->issue_world_grant(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/grants/{grant}/revoke
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "grants" && seg[6] == "revoke") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto grant = cell_http::parse_path_id<world::GrantId>(seg[5], "grant");
+        if (!grant) co_return err_res(400, "validation_failed", grant.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellRevokeWorldGrantRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.grant = *grant;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->revoke_world_grant(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/owners
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "owners") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto principal = cell_http::principal_field(*body, "principal");
+        if (!principal) {
+            co_return err_res(400, "validation_failed", principal.error().message);
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellAddWorldOwnerRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.principal = *principal;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->add_world_owner(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/owners/{principal}/remove
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "owners" && seg[6] == "remove") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto principal = cell_http::parse_path_id<PrincipalId>(seg[5], "principal");
+        if (!principal) {
+            co_return err_res(400, "validation_failed", principal.error().message);
+        }
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellRemoveWorldOwnerRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.principal = *principal;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->remove_world_owner(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/lifecycle
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "lifecycle") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto lifecycle = cell_http::lifecycle_field(*body);
+        if (!lifecycle) {
+            co_return err_res(400, "validation_failed", lifecycle.error().message);
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellSetWorldLifecycleRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.lifecycle = *lifecycle;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->set_world_lifecycle(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
     co_return err_res(404, "not_found", "unknown cell path");

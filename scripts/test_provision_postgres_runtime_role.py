@@ -82,6 +82,16 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
+        self.assertIn('version=17', sql)
+        self.assertIn("candidate='0017_world_roles'", sql)
+        self.assertIn('role provisioning requires migration 0017', sql)
+        self.assertNotIn('migration 0015', sql)
+        self.assertIn('migration-17 OLY cell schema', r.__doc__)
+        revoke = sql.index('REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER\n'
+                           '  ON ALL TABLES IN SCHEMA oly_cell')
+        grant = sql.index('GRANT DELETE ON oly_cell.world_owners TO "oly_runtime";')
+        self.assertLess(revoke, grant)
+        self.assertEqual(sql.count('GRANT DELETE'), 1)
         with self.assertRaises(r.RoleError):
             r.provisioning_sql('bad;role')
 
@@ -113,6 +123,19 @@ class IntegrationTests(unittest.TestCase):
             self.skipTest('role integration requires explicit loopback *_test DSN')
         self.env = r.environment(self.conn)
         self.psql = r.psql_path(self.pg_bin)
+        self._ensure_migrations()
+
+    def _ensure_migrations(self):
+        """Apply only missing additive migrations to the dedicated loopback test DB."""
+        schema = Path(__file__).resolve().parents[1] / 'schema'
+        rc, out = r.run_psql(
+            self.psql, self.env,
+            "SELECT version FROM oly_cell.schema_migrations ORDER BY version;", ok=False)
+        applied = ({int(line.strip()) for line in out.splitlines() if line.strip()}
+                   if rc == 0 else set())
+        for path in sorted(schema.glob('[0-9][0-9][0-9][0-9]_*.sql')):
+            if int(path.name[:4]) not in applied:
+                r.run_psql(self.psql, self.env, path.read_text(encoding='utf-8'))
 
     def test_role_grants_and_denials_are_real(self):
         role = 'oly_rt_' + uuid.uuid4().hex[:16]
@@ -142,6 +165,20 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.tasks', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.admission_accounts', 'UPDATE') THEN
         RAISE EXCEPTION 'missing operational DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.worlds', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.worlds', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.worlds', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_roles', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_roles', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_roles', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'UPDATE') THEN
+        RAISE EXCEPTION 'missing world table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.schema_migrations', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.partitions', 'INSERT') OR
@@ -154,15 +191,28 @@ BEGIN
     IF has_table_privilege(current_user, 'oly_cell.receipts', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.receipts', 'TRUNCATE') OR
        has_table_privilege(current_user, 'oly_cell.receipts', 'TRIGGER') OR
-       has_table_privilege(current_user, 'oly_cell.receipts', 'SELECT WITH GRANT OPTION') THEN
+       has_table_privilege(current_user, 'oly_cell.receipts', 'SELECT WITH GRANT OPTION') OR
+       has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.world_roles', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected destructive or grant privilege'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
         RAISE EXCEPTION 'missing function execute'; END IF;
 END $check$;
 SELECT count(*) FROM oly_cell.schema_migrations;
+SELECT count(*) FROM oly_cell.worlds;
 SELECT oly_cell.wall_ms() >= 0;
 UPDATE oly_cell.receipts SET result_code = result_code WHERE false;
 INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts WHERE false;
+UPDATE oly_cell.worlds SET lifecycle = lifecycle WHERE false;
+INSERT INTO oly_cell.worlds SELECT * FROM oly_cell.worlds WHERE false;
+UPDATE oly_cell.world_owners SET principal_id = principal_id WHERE false;
+INSERT INTO oly_cell.world_owners SELECT * FROM oly_cell.world_owners WHERE false;
+DELETE FROM oly_cell.world_owners WHERE false;
+UPDATE oly_cell.world_roles SET revision = revision WHERE false;
+INSERT INTO oly_cell.world_roles SELECT * FROM oly_cell.world_roles WHERE false;
+UPDATE oly_cell.world_grants SET extra_permissions = extra_permissions WHERE false;
+INSERT INTO oly_cell.world_grants SELECT * FROM oly_cell.world_grants WHERE false;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -175,6 +225,9 @@ INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts WHERE false;
                 "digest_version,request_digest) VALUES (decode(repeat('00',16),'hex'),0,"
                 "decode(repeat('00',16),'hex'),1,decode(repeat('00',32),'hex'));",
                 "DELETE FROM oly_cell.receipts WHERE false;",
+                "DELETE FROM oly_cell.worlds WHERE false;",
+                "DELETE FROM oly_cell.world_roles WHERE false;",
+                "DELETE FROM oly_cell.world_grants WHERE false;",
                 "TRUNCATE oly_cell.receipts;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
@@ -186,6 +239,75 @@ INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts WHERE false;
                     rc, _ = r.run_psql(self.psql, self.env,
                                        f"SET ROLE {r.ident(role)};\n{statement}", ok=False)
                     self.assertNotEqual(rc, 0)
+            # A runtime DELETE on world_owners is allowed but the guard trigger
+            # still rejects removing the last owner. Fixture writes roll back.
+            world_guard_probe = f"""
+BEGIN;
+DO $world_fixture$
+DECLARE
+    n integer;
+    t oly_cell.id16;
+    w oly_cell.id16;
+    part integer;
+    p1 oly_cell.id16 := decode(repeat('41',16),'hex');
+    p2 oly_cell.id16 := decode(repeat('42',16),'hex');
+BEGIN
+    FOR n IN 1..1000 LOOP
+        t := decode(md5('oly_rt_world_t_' || n || ':' || random()::text), 'hex');
+        w := decode(md5('oly_rt_world_w_' || n || ':' || random()::text), 'hex');
+        part := oly_cell.partition_v1(t, w);
+        EXIT WHEN NOT EXISTS (SELECT 1 FROM oly_cell.partitions WHERE partition_id = part);
+    END LOOP;
+    IF EXISTS (SELECT 1 FROM oly_cell.partitions WHERE partition_id = part) THEN
+        RAISE EXCEPTION 'no free partition for world guard probe';
+    END IF;
+    INSERT INTO oly_cell.partitions(partition_id, cell_id, owner_epoch, phase)
+        VALUES (part, t, 1, 'active');
+    INSERT INTO oly_cell.stream_heads(tenant_id, stream_id, partition_id)
+        VALUES (t, w, part);
+    INSERT INTO oly_cell.worlds(tenant_id, world_id, partition_id, canon,
+        canon_digest, created_at_ms, created_by)
+        VALUES (t, w, part, decode('00ff80','hex'), sha256(decode('00ff80','hex')),
+                oly_cell.wall_ms(), p1);
+    INSERT INTO oly_cell.world_owners(tenant_id, world_id, principal_id, granted_by,
+        created_at_ms)
+        VALUES (t, w, p1, p1, oly_cell.wall_ms()),
+               (t, w, p2, p1, oly_cell.wall_ms());
+    PERFORM set_config('oly_rt_probe.tenant', encode(t,'hex'), true);
+    PERFORM set_config('oly_rt_probe.world', encode(w,'hex'), true);
+    PERFORM set_config('oly_rt_probe.owner1', encode(p1,'hex'), true);
+    PERFORM set_config('oly_rt_probe.owner2', encode(p2,'hex'), true);
+END $world_fixture$;
+SET LOCAL ROLE {r.ident(role)};
+DO $world_guard$
+DECLARE
+    t oly_cell.id16 := decode(current_setting('oly_rt_probe.tenant'),'hex');
+    w oly_cell.id16 := decode(current_setting('oly_rt_probe.world'),'hex');
+    p1 oly_cell.id16 := decode(current_setting('oly_rt_probe.owner1'),'hex');
+    p2 oly_cell.id16 := decode(current_setting('oly_rt_probe.owner2'),'hex');
+    affected bigint;
+    state text;
+    message text;
+BEGIN
+    DELETE FROM oly_cell.world_owners
+     WHERE tenant_id = t AND world_id = w AND principal_id = p2;
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> 1 THEN
+        RAISE EXCEPTION 'world_owners delete probe affected % rows', affected;
+    END IF;
+    BEGIN
+        DELETE FROM oly_cell.world_owners
+         WHERE tenant_id = t AND world_id = w AND principal_id = p1;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS state = RETURNED_SQLSTATE, message = MESSAGE_TEXT;
+    END;
+    IF state IS DISTINCT FROM 'P0001' OR message IS DISTINCT FROM 'world.last_owner' THEN
+        RAISE EXCEPTION 'world last-owner guard probe failed: % / %', state, message;
+    END IF;
+END $world_guard$;
+ROLLBACK;
+"""
+            r.run_psql(self.psql, self.env, world_guard_probe)
         finally:
             r.run_psql(self.psql, self.env,
                 f"DROP OWNED BY {r.ident(role)}; DROP ROLE {r.ident(role)};", ok=False)
@@ -230,6 +352,16 @@ BEGIN
     IF NOT has_table_privilege(current_user, 'oly_cell.receipts', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.receipts', 'UPDATE') THEN
         RAISE EXCEPTION 'missing inherited receipts DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.worlds', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_roles', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'DELETE') THEN
+        RAISE EXCEPTION 'missing inherited world table DML'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.world_roles', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected inherited world delete'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -248,6 +380,7 @@ END $login_grants$;
                 "reconciliation_pending WHERE false;",
                 "INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts "
                 "WHERE false;",
+                "DELETE FROM oly_cell.world_owners WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -261,6 +394,8 @@ END $login_grants$;
                 "INSERT INTO oly_cell.schema_migrations(version, candidate) "
                 "VALUES (999999, 'x');",
                 "DELETE FROM oly_cell.receipts WHERE false;",
+                "DELETE FROM oly_cell.worlds WHERE false;",
+                "DELETE FROM oly_cell.world_grants WHERE false;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

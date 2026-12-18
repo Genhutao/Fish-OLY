@@ -1,10 +1,10 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-18。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-19。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
-本轮起停止继续扩张窄恢复/正确性子协议，转入功能架构主线 F1（World/Role/Permission）。已提交基线仍为 `8e5d596`；详细决策与设计见 07 §8.1.1/§8.1.2，阶段与冻结清单见 08。F1 实施与验收结果在完成后回填；未验收前不得把规划视为完成。
+本轮起停止继续扩张窄恢复/正确性子协议，转入功能架构主线 F1（World/Role/Permission）。已提交基线为 `5785325`；详细决策与设计见 07 §8.1.1/§8.1.2，阶段与冻结清单见 08。F1 已实现纯领域模块 `src/world`、schema `0017_world_roles`、PostgreSQL `WorldStore`、`CellService` 世界服务与 REST 路由/网关，领域、真实 PostgreSQL 与 HTTP 定向验证记录见下方“最新验证”。本切片验收不改变 N2–N5 未完成状态。
 
 ## 当前状态
 
@@ -20,7 +20,7 @@
 | N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认、已激活后继的显式恢复与固定原批次移交已通过定向、全量与恢复验收 | 陈旧后继退出、固定 pending 释放与文件安全退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–16 的 20 张非空表逻辑恢复已通过 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–16 的 20 张非空表逻辑恢复已通过，0017 兼容脚本已更新并通过真实 PG 逻辑恢复 fixture 9/9（报告含迁移 1–17 与空 0017 表），未重跑专用主测试库完整演练 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 
@@ -180,6 +180,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 候选扫描复用一次 OLYB 编码得到引用和字节数。OLYC v2 的前驱与后继 ID、摘要均须分别不同。准备阶段拒绝新任务只安装其自身的结果，避免同一轮额外重试其他待确认项。没有新增吞吐量或延迟基准。首次编译发现 fake 返回值默认构造失败（MSVC C2512），改为显式构造未提交结果。
 
 ## 最新验证
+
+- **F1 世界/角色/权限功能主干（schema 0017）**。新增纯领域模块 `src/world`（强类型 `WorldId`/`GrantId`、权限位/角色名校验、生命周期矩阵、确定性父授权选择、有界委托与过期约束、域分离 SHA-256 `GrantId`、OLYW v1 事件与命令效果编解码）、`schema/0017_world_roles.sql`（`worlds`/`world_owners`/`world_roles`/`world_grants`、索引及不可变/单向撤销/父子深度与过期/权限子集/撤销级联/最后 owner 延迟提交检查/TRUNCATE/生命周期触发器）、`PostgresCellStore` 的 `WorldStore` 实现（分区 `ACTIVE(epoch)`→控制流头→世界行锁序，提交点权限、事件事实、规范化投影、ACL 镜像、回执与 inbox 同事务，`UnknownCommit` 保留）、`CellService` 世界命令（固定命令身份/摘要/EventId 的版本冲突有界重试，冲突创建重放一次）以及 `CellGateway`/`CellServiceGateway` 与 REST `/v1/cell/worlds*` 路由（写操作 admin scope、读操作 read scope）。评审后补强：通用 Cell authority/lookup/history/admit/commit/cancel/successor 权限检查对世界控制流改为按当前数据库时间动态计算授权，过期授权即时失权；冻结世界非生命周期命令在 `admit` 前拒绝，避免遗留 accepted 回执；读面先鉴权再读取/哈希最多 4 MiB canon，并对 owner/role/grant 列表与主体活跃授权设 1024 行读取上界（`world.read_limit_exceeded`）；回执重放校验版本、result code 与效果/动作一致性；领域委托过期语义与 SQL 触发器保持一致。验证：Release 增量编译与重链通过（未全量重编）；在测试创建的全新专用回环库应用迁移 0001–0017 后，`[world]` 合计 19 个用例/4,645 条断言全部通过（含新增领域 8、真实 PostgreSQL 集成 7、真实 HTTP→网关→服务→PG 端到端 2 个用例，以及既有 `test_world_ref` 2 个用例），其中新增用例覆盖过期短时授权在 `get_world`、`authority` 与 `get_receipt` 上即时失权。首次真实 PG 运行发现的 `world.created` 事件未编码 actor/at 问题已修复（现编码/解码并校验非 nil actor 与非负时间）。本轮未运行完整 CTest 或故障注入矩阵；0017 兼容脚本已同步更新并通过真实 PG 运行角色测试 7/7、逻辑恢复 fixture 9/9（报告含迁移 1–17 与空 0017 表），未重跑专用主测试库完整逻辑恢复演练。N2–N5 仍未完成。
 
 - **持久任务固定费用一次结算（`text_task`）**。`FixedPricingWindow` 新增可选 `text_task` 规则（定价 JSON 第五字段，缺省窗口保持任务不计费且旧摘要不变）；`CellService::submit_text_task` 把费用字段绑定请求摘要，并经 `AdmissionRequest::charge` 与 `task.ticket` 在受理事务中原子插入 `reserved` 票据。真实 PostgreSQL 在 fresh 结果安装时预锁实际 payer 账户并按终态自动结算/释放任务票据一次（`committed` 全额 `settled`，其他终态 `released`；终态回执重放不重复结算）；无证据取消/到期收束释放本命令待处理任务名下的 `reserved` 票据，存在 attempt/journal/候选/outbox 或其他费用证据时继续拒绝/保留。`expire_due_commands` 改为先按确定键序锁定 stream/receipt，再按全局 `(tenant, partition, principal, unit)` 预锁批次内全部 quota accounts，随后逐命令按 reservation→task 顺序检查。验证：Release 构建通过；`[cell_pricing]` 4 个用例/82 条断言、`[task_fee],[expiry]` 14 个用例/1,240,586 条断言、`[integration][cell_pg]` 154 个用例/18,815,515 条断言通过。未运行完整 CTest，未做 COMMIT 丢回复故障注入或 HA 验收；结果中缺失 token usage 仍保持 absent，本片为固定费用而非 usage 动态计费。
 

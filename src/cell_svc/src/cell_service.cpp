@@ -1,6 +1,8 @@
 // OLY · cell_svc: N1 vertical slice over the real PostgreSQL CellStore candidate.
 #include "oly/cell_svc/cell_service.hpp"
 
+#include "world_service_impl.hpp"
+
 #include "oly/cell_svc/text_task.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/core/hash.hpp"
@@ -691,6 +693,55 @@ Result<HistoryPage> CellService::get_history(const HistoryPageRequest& request) 
 Result<ReceiptLookup> CellService::get_receipt(const CommandIdentity& identity,
                                                PrincipalId reader) {
     return impl_->store->lookup(identity, reader);
+}
+
+WorldCreateOutcome CellService::create_world(const CreateWorldRequest& request) {
+    return detail::execute_create_world(impl_->options, *impl_->store, impl_->ids,
+                                        impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::publish_world_role(const PublishWorldRoleRequest& request) {
+    return detail::execute_publish_world_role(impl_->options, *impl_->store, impl_->ids,
+                                              impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::issue_world_grant(const IssueWorldGrantRequest& request) {
+    return detail::execute_issue_world_grant(impl_->options, *impl_->store, impl_->ids,
+                                             impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::revoke_world_grant(const RevokeWorldGrantRequest& request) {
+    return detail::execute_revoke_world_grant(impl_->options, *impl_->store, impl_->ids,
+                                              impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::add_world_owner(const AddWorldOwnerRequest& request) {
+    return detail::execute_add_world_owner(impl_->options, *impl_->store, impl_->ids,
+                                           impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::remove_world_owner(const RemoveWorldOwnerRequest& request) {
+    return detail::execute_remove_world_owner(impl_->options, *impl_->store, impl_->ids,
+                                              impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::set_world_lifecycle(const SetWorldLifecycleRequest& request) {
+    return detail::execute_set_world_lifecycle(impl_->options, *impl_->store, impl_->ids,
+                                               impl_->id_mutex, request);
+}
+
+Result<world::WorldView> CellService::get_world(const WorldReadRequest& request) {
+    return detail::read_world(*impl_->store, request);
+}
+
+Result<std::vector<world::RoleView>> CellService::list_world_roles(
+    const WorldReadRequest& request) {
+    return detail::read_world_roles(*impl_->store, request);
+}
+
+Result<std::vector<world::GrantView>> CellService::list_world_grants(
+    const WorldReadRequest& request) {
+    return detail::read_world_grants(*impl_->store, request);
 }
 
 } // namespace oly::cell_svc

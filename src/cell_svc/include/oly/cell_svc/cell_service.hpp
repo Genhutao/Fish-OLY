@@ -5,6 +5,7 @@
 #pragma once
 
 #include "oly/cell_pg/postgres_store.hpp"
+#include "oly/cell_svc/world_service.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -238,6 +239,20 @@ public:
     Result<cell::HistoryPage> get_history(const cell::HistoryPageRequest& request);
     Result<cell::ReceiptLookup> get_receipt(const cell::CommandIdentity& identity,
                                             oly::PrincipalId reader);
+
+    // F1 world / role / permission operations. Mutations issue signed Cell command
+    // identities/digests and reuse durable receipt/epoch/UnknownCommit semantics;
+    // reads require current world read permission and never mutate or activate.
+    WorldCreateOutcome create_world(const CreateWorldRequest& request);
+    WorldCommandOutcome publish_world_role(const PublishWorldRoleRequest& request);
+    WorldCommandOutcome issue_world_grant(const IssueWorldGrantRequest& request);
+    WorldCommandOutcome revoke_world_grant(const RevokeWorldGrantRequest& request);
+    WorldCommandOutcome add_world_owner(const AddWorldOwnerRequest& request);
+    WorldCommandOutcome remove_world_owner(const RemoveWorldOwnerRequest& request);
+    WorldCommandOutcome set_world_lifecycle(const SetWorldLifecycleRequest& request);
+    Result<world::WorldView> get_world(const WorldReadRequest& request);
+    Result<std::vector<world::RoleView>> list_world_roles(const WorldReadRequest& request);
+    Result<std::vector<world::GrantView>> list_world_grants(const WorldReadRequest& request);
 
 private:
     struct Impl;

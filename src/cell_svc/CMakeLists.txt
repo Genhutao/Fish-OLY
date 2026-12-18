@@ -5,9 +5,10 @@ if(NOT TARGET Oly::cell_pg)
     return()
 endif()
 
-oly_define_module(cell_svc DEPS Oly::core Oly::cell Oly::cell_pg)
+oly_define_module(cell_svc DEPS Oly::core Oly::cell Oly::cell_pg Oly::world)
 target_sources(oly_cell_svc PRIVATE
     src/cell_service.cpp
+    src/world_service.cpp
     src/task_runner.cpp
     src/task_result_codec.cpp
     src/task_handoff_codec.cpp

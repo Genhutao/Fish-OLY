@@ -148,6 +148,15 @@ Error pg_error(const PGresult* result) {
         code = "cell.storage_unavailable";
     } else if (state == "23505") {
         code = "cell.constraint_violation";
+        if (message.find("world_grants_pkey") != std::string::npos) {
+            code = "world.grant_exists";
+        } else if (message.find("world_owners_pkey") != std::string::npos) {
+            code = "world.owner_exists";
+        } else if (message.find("world_roles_pkey") != std::string::npos) {
+            code = "world.role_revision_conflict";
+        } else if (message.find("worlds_pkey") != std::string::npos) {
+            code = "world.exists";
+        }
     } else if (state == "23503" || state == "23514" || state == "23502") {
         code = "cell.constraint_violation";
     } else if (state == "42P01" || state == "3F000") {
@@ -157,7 +166,7 @@ Error pg_error(const PGresult* result) {
     } else if (state == "22001" || state == "22003" || state == "22P02") {
         code = "cell.invalid_value";
     } else if (state == "P0001") {
-        if (message.rfind("cell.", 0) == 0) {
+        if (message.rfind("cell.", 0) == 0 || message.rfind("world.", 0) == 0) {
             code = message;
         } else if (message == "invalid issuer generation/window") {
             code = "cell.invalid_issuer_window";
@@ -211,6 +220,8 @@ struct PgConn {
     bool synchronous_genesis{};
     int query_timeout_ms{30000};
     bool unusable{};
+    bool world_schema_checked{};
+    bool world_schema_ready{};
 
     ~PgConn() {
         if (raw) PQfinish(raw);
@@ -1561,6 +1572,185 @@ Result<void> validate_genesis_request(const GenesisRequest& request) {
     return {};
 }
 
+constexpr const char* kWorldSchemaCheckSql =
+    "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=17 "
+    "AND candidate='0017_world_roles')";
+constexpr const char* kWorldRowLockSql =
+    "SELECT lifecycle::text, partition_id FROM oly_cell.worlds "
+    "WHERE tenant_id = $1 AND world_id = $2 FOR UPDATE";
+constexpr std::size_t max_world_read_rows = 1024;
+
+// The old-schema fixtures never create migration 17 objects. Cache the capability on the
+// connection (operators reopen pools after migrations) so pre-17 deployments pay at most one
+// catalog read per connection and never reference missing world tables.
+Result<bool> connection_has_world_schema(PgConn& conn) {
+    if (conn.world_schema_checked) return conn.world_schema_ready;
+    auto row = simple_query(conn, kWorldSchemaCheckSql);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "world schema check returned no row"));
+    }
+    auto ready = bool_at(row->get(), 0, 0);
+    if (!ready) return unexpected(ready.error());
+    conn.world_schema_checked = true;
+    conn.world_schema_ready = *ready;
+    return *ready;
+}
+
+struct WorldActorAccess {
+    bool owner{};
+    world::PermissionMask effective{};
+    std::vector<world::GrantCandidate> candidates;
+};
+
+// Owner rows grant every defined world permission implicitly. Non-owners derive their
+// effective mask from active, unexpired grants joined to the exact pinned role revision.
+Result<WorldActorAccess> read_world_actor_access(PgConn& conn, const world::WorldKey& key,
+                                                 PrincipalId principal, UnixMillis now) {
+    Params owner_params;
+    owner_params.add_id(key.tenant);
+    owner_params.add_id(key.world);
+    owner_params.add_id(principal);
+    auto owner = exec_params(conn,
+        "SELECT 1 FROM oly_cell.world_owners WHERE tenant_id = $1 AND world_id = $2 "
+        "AND principal_id = $3 LIMIT 2", owner_params);
+    if (!owner) return unexpected(owner.error());
+    if (PQntuples(*owner) > 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate world owner row"));
+    }
+    if (PQntuples(*owner) == 1) {
+        return WorldActorAccess{true, world::all_world_permissions, {}};
+    }
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(principal);
+    params.add_i64(now.value);
+    auto rows = exec_params(conn,
+        "SELECT g.grant_id, g.extra_permissions, g.delegation_depth, g.remaining_delegation, "
+        "g.expires_at_ms, r.permissions FROM oly_cell.world_grants g "
+        "JOIN oly_cell.world_roles r ON r.tenant_id = g.tenant_id "
+        "AND r.world_id = g.world_id AND r.role_name = g.role_name "
+        "AND r.revision = g.role_revision "
+        "WHERE g.tenant_id = $1 AND g.world_id = $2 AND g.principal_id = $3 "
+        "AND g.revoked_at_ms IS NULL "
+        "AND (g.expires_at_ms IS NULL OR g.expires_at_ms > $4) "
+        "ORDER BY g.grant_id LIMIT 1025", params);
+    if (!rows) return unexpected(rows.error());
+
+    WorldActorAccess access;
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(max_world_read_rows)) {
+        return unexpected(err("world.read_limit_exceeded", "active world grants exceed bound"));
+    }
+    access.candidates.reserve(static_cast<std::size_t>(count));
+    for (int row = 0; row < count; ++row) {
+        auto grant_id = id_at<world::GrantId>(rows->get(), row, 0);
+        auto extra = i64_at(rows->get(), row, 1);
+        auto depth = i64_at(rows->get(), row, 2);
+        auto remaining = i64_at(rows->get(), row, 3);
+        auto expires = optional_i64_at(rows->get(), row, 4);
+        auto role_permissions = i64_at(rows->get(), row, 5);
+        if (!grant_id) return unexpected(grant_id.error());
+        if (!extra) return unexpected(extra.error());
+        if (!depth) return unexpected(depth.error());
+        if (!remaining) return unexpected(remaining.error());
+        if (!expires) return unexpected(expires.error());
+        if (!role_permissions) return unexpected(role_permissions.error());
+        if (grant_id->is_nil() || *extra < 0 ||
+            !world::is_known_world_permission_mask(static_cast<world::PermissionMask>(*extra)) ||
+            *role_permissions <= 0 ||
+            !world::valid_world_permission_mask(
+                static_cast<world::PermissionMask>(*role_permissions)) ||
+            *depth < 0 || *depth > static_cast<std::int64_t>(world::max_world_delegation_depth) ||
+            *remaining < 0 ||
+            *remaining > static_cast<std::int64_t>(world::max_world_delegation_depth) ||
+            (*expires && **expires < 0)) {
+            return unexpected(err("cell.storage_corrupt", "invalid world grant row"));
+        }
+        world::GrantCandidate candidate;
+        candidate.id = *grant_id;
+        candidate.effective_permissions = world::combine_grant_permissions(
+            static_cast<world::PermissionMask>(*role_permissions),
+            static_cast<world::PermissionMask>(*extra));
+        candidate.delegation_depth = static_cast<std::uint8_t>(*depth);
+        candidate.remaining_delegation = static_cast<std::uint8_t>(*remaining);
+        if (*expires) candidate.expires_at = UnixMillis{**expires};
+        access.effective = world::combine_grant_permissions(access.effective,
+                                                            candidate.effective_permissions);
+        access.candidates.push_back(candidate);
+    }
+    return access;
+}
+
+// World control-stream ACK/commit checks need expiry-adjusted permissions, not only the
+// last-mutated ACL mirror. Non-world streams and schema<17 deployments retain the mirror
+// fast path.
+Result<std::uint64_t> read_stream_effective_permissions(PgConn& conn, const StreamKey& stream,
+                                                        PrincipalId principal) {
+    auto world_schema = connection_has_world_schema(conn);
+    if (!world_schema) return unexpected(world_schema.error());
+    if (*world_schema) {
+        Params world_params;
+        world_params.add_id(stream.tenant);
+        world_params.add_id(stream.stream);
+        auto world_row = exec_params(conn,
+            "SELECT 1 FROM oly_cell.worlds WHERE tenant_id = $1 AND world_id = $2", world_params);
+        if (!world_row) return unexpected(world_row.error());
+        if (PQntuples(*world_row) > 1) {
+            return unexpected(err("cell.storage_corrupt", "duplicate world row"));
+        }
+        if (PQntuples(*world_row) == 1) {
+            auto now_row = simple_query(conn, "SELECT oly_cell.wall_ms()");
+            if (!now_row) return unexpected(now_row.error());
+            if (PQntuples(*now_row) != 1) {
+                return unexpected(err("cell.storage_corrupt", "wall_ms returned no row"));
+            }
+            auto now = i64_at(now_row->get(), 0, 0);
+            if (!now) return unexpected(now.error());
+            const world::WorldKey key{stream.tenant, world::world_id_from_stream(stream.stream)};
+            auto access = read_world_actor_access(conn, key, principal, UnixMillis{*now});
+            if (!access) return unexpected(access.error());
+            return access->effective;
+        }
+    }
+    Params acl_params;
+    acl_params.add_id(stream.tenant);
+    acl_params.add_id(stream.stream);
+    acl_params.add_id(principal);
+    auto acl = exec_params(conn, kAclReadSql, acl_params);
+    if (!acl) return unexpected(acl.error());
+    if (PQntuples(*acl) != 1) return unexpected(err("cell.permission_denied"));
+    auto permissions = i64_at(acl->get(), 0, 0);
+    if (!permissions) return unexpected(permissions.error());
+    if (*permissions < 0) return unexpected(err("cell.storage_corrupt", "negative permissions"));
+    return static_cast<std::uint64_t>(*permissions);
+}
+
+Result<void> check_world_admission_lifecycle(PgConn& conn, const StreamKey& stream,
+                                             const std::string& action) {
+    auto world_schema = connection_has_world_schema(conn);
+    if (!world_schema) return unexpected(world_schema.error());
+    if (!*world_schema) return {};
+    Params params;
+    params.add_id(stream.tenant);
+    params.add_id(stream.stream);
+    auto row = exec_params(conn,
+        "SELECT lifecycle::text FROM oly_cell.worlds WHERE tenant_id = $1 AND world_id = $2",
+        params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return {};
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate world row"));
+    }
+    auto lifecycle = lifecycle_from(text_at(row->get(), 0, 0));
+    if (!lifecycle) return unexpected(err("cell.storage_corrupt", "unknown world lifecycle"));
+    if (*lifecycle == Lifecycle::active) return {};
+    if (*lifecycle == Lifecycle::frozen && action == "world.lifecycle.set") return {};
+    return unexpected(err("world.lifecycle_denied"));
+}
+
 // Shared admission-window check used by admit and genesis. It deliberately ignores any
 // caller clock and re-reads oly_cell.wall_ms() inside the active transaction.
 Result<void> check_issuer_window(PgConn& conn, const CommandIdentity& identity) {
@@ -1635,18 +1825,9 @@ Result<void> check_dispatch_authorization(PgConn& conn, const StreamKey& stream,
     if (!*required || **required <= 0) {
         return unexpected(err("cell.permission_denied", "origin admission permissions unavailable"));
     }
-    Params acl_params;
-    acl_params.add_id(stream.tenant);
-    acl_params.add_id(stream.stream);
-    acl_params.add_id(*principal);
-    auto acl = exec_params(conn, kAclReadSql, acl_params);
-    if (!acl) return unexpected(acl.error());
-    if (PQntuples(*acl) != 1) return unexpected(err("cell.permission_denied"));
-    auto actual = i64_at(acl->get(), 0, 0);
-    if (!actual) return unexpected(actual.error());
-    if (*actual < 0) return unexpected(err("cell.storage_corrupt", "negative permissions"));
-    return check_permissions(static_cast<std::uint64_t>(*actual),
-                             static_cast<std::uint64_t>(**required));
+    auto effective = read_stream_effective_permissions(conn, stream, *principal);
+    if (!effective) return unexpected(effective.error());
+    return check_permissions(*effective, static_cast<std::uint64_t>(**required));
 }
 
 Result<void> check_admission_permissions(PgConn& conn, const CommandKey& key,
@@ -2388,17 +2569,10 @@ Result<void> check_successor_fresh_guard(PgConn& conn, const TaskInstallCandidat
             batch.guard.expected.policy.value, batch.guard.expected.acl.value};
         if (*actual != expected[i]) return unexpected(err("cell.version_conflict"));
     }
-    Params acl_scope;
-    acl_scope.add_id(batch.identity.key.resource.tenant);
-    acl_scope.add_id(batch.identity.key.resource.stream);
-    acl_scope.add_id(batch.identity.key.principal);
-    auto acl = exec_params(conn, kAclReadSql, acl_scope);
-    if (!acl) return unexpected(acl.error());
-    if (PQntuples(*acl) != 1) return unexpected(err("cell.permission_denied"));
-    auto permissions = i64_at(acl->get(), 0, 0);
+    auto permissions = read_stream_effective_permissions(
+        conn, batch.identity.key.resource, batch.identity.key.principal);
     if (!permissions) return unexpected(permissions.error());
-    if (*permissions < 0) return unexpected(err("cell.permission_denied"));
-    return check_permissions(static_cast<std::uint64_t>(*permissions), batch.guard.required_permissions);
+    return check_permissions(*permissions, batch.guard.required_permissions);
 }
 
 Result<void> prebind_successor_installation(PgConn& conn, const TaskInstallSuccessorRequest& request,
@@ -2821,17 +2995,9 @@ Result<AuthorityRead> PostgresCellStore::authority(const StreamKey& stream, Prin
     if (!lifecycle) return fail(err("cell.storage_corrupt", "unknown lifecycle"));
     if (*lifecycle != Lifecycle::active) return fail(err("cell.lifecycle_denied"));
 
-    Params acl_params;
-    acl_params.add_id(stream.tenant);
-    acl_params.add_id(stream.stream);
-    acl_params.add_id(reader);
-    auto acl = exec_params(conn, kAclReadSql, acl_params);
-    if (!acl) return fail(acl.error());
-    if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
-    auto permissions = i64_at(acl->get(), 0, 0);
-    if (!permissions) return fail(permissions.error());
-    if (*permissions < 0) return fail(err("cell.storage_corrupt", "negative permissions"));
-    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions), required_permissions);
+    auto effective = read_stream_effective_permissions(conn, stream, reader);
+    if (!effective) return fail(effective.error());
+    auto allowed = check_permissions(*effective, required_permissions);
     if (!allowed) return fail(allowed.error());
 
     auto evidence = collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
@@ -2844,7 +3010,7 @@ Result<AuthorityRead> PostgresCellStore::authority(const StreamKey& stream, Prin
     out.snapshot.version = {Sequence{*head_seq}, Revision{*state_rev}, Revision{*policy_rev},
                             Revision{*acl_rev}};
     out.snapshot.lifecycle = *lifecycle;
-    out.snapshot.permissions = static_cast<std::uint64_t>(*permissions);
+    out.snapshot.permissions = *effective;
     out.evidence = std::move(*evidence);
     return out;
 }
@@ -2988,18 +3154,10 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
             // The stream head remains locked in this transaction. Revalidate current
             // authority before returning durable task input, even for an accepted retry.
             if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
-            Params acl_params;
-            acl_params.add_id(identity.key.resource.tenant);
-            acl_params.add_id(identity.key.resource.stream);
-            acl_params.add_id(identity.key.principal);
-            auto acl = exec_params(conn, kAclReadSql, acl_params);
-            if (!acl) return reject(acl.error());
-            if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
-            auto permissions = i64_at(acl->get(), 0, 0);
+            auto permissions = read_stream_effective_permissions(
+                conn, identity.key.resource, identity.key.principal);
             if (!permissions) return reject(permissions.error());
-            if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
-            auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
-                                             request.guard.required_permissions);
+            auto allowed = check_permissions(*permissions, request.guard.required_permissions);
             if (!allowed) return reject(allowed.error());
 
             Params task_params;
@@ -3044,19 +3202,16 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
         return reject(err("cell.version_conflict"));
     }
     if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
+    // A frozen world keeps its control stream ACTIVE to permit lifecycle commands; other
+    // admissions must fail before a pending receipt is created. Archived worlds reject all.
+    auto world_lifecycle =
+        check_world_admission_lifecycle(conn, identity.key.resource, identity.key.action);
+    if (!world_lifecycle) return reject(world_lifecycle.error());
 
-    Params acl_params;
-    acl_params.add_id(identity.key.resource.tenant);
-    acl_params.add_id(identity.key.resource.stream);
-    acl_params.add_id(identity.key.principal);
-    auto acl = exec_params(conn, kAclReadSql, acl_params);
-    if (!acl) return reject(acl.error());
-    if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
-    auto permissions = i64_at(acl->get(), 0, 0);
+    auto permissions = read_stream_effective_permissions(
+        conn, identity.key.resource, identity.key.principal);
     if (!permissions) return reject(permissions.error());
-    if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
-    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
-                                     request.guard.required_permissions);
+    auto allowed = check_permissions(*permissions, request.guard.required_permissions);
     if (!allowed) return reject(allowed.error());
 
     auto window = check_issuer_window(conn, identity);
@@ -3401,18 +3556,10 @@ WriteOutcome PostgresCellStore::commit_batch(
     }
     if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
 
-    Params acl_check_params;
-    acl_check_params.add_id(key.resource.tenant);
-    acl_check_params.add_id(key.resource.stream);
-    acl_check_params.add_id(key.principal);
-    auto acl_check = exec_params(conn, kAclReadSql, acl_check_params);
-    if (!acl_check) return reject(acl_check.error());
-    if (PQntuples(*acl_check) != 1) return reject(err("cell.permission_denied"));
-    auto permissions = i64_at(acl_check->get(), 0, 0);
+    auto permissions =
+        read_stream_effective_permissions(conn, key.resource, key.principal);
     if (!permissions) return reject(permissions.error());
-    if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
-    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
-                                     batch.guard.required_permissions);
+    auto allowed = check_permissions(*permissions, batch.guard.required_permissions);
     if (!allowed) return reject(allowed.error());
 
     // An installed successor can only replay its exact original terminal receipt.
@@ -3919,18 +4066,10 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
     if (!lifecycle) return reject(err("cell.storage_corrupt", "unknown lifecycle"));
     if (*lifecycle != Lifecycle::active) return reject(err("cell.lifecycle_denied"));
 
-    Params acl_params;
-    acl_params.add_id(key.resource.tenant);
-    acl_params.add_id(key.resource.stream);
-    acl_params.add_id(request.actor);
-    auto acl = exec_params(conn, kAclReadSql, acl_params);
-    if (!acl) return reject(acl.error());
-    if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
-    auto permissions = i64_at(acl->get(), 0, 0);
+    auto permissions =
+        read_stream_effective_permissions(conn, key.resource, request.actor);
     if (!permissions) return reject(permissions.error());
-    if (*permissions < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
-    auto allowed = check_permissions(static_cast<std::uint64_t>(*permissions),
-                                     request.required_permissions);
+    auto allowed = check_permissions(*permissions, request.required_permissions);
     if (!allowed) return reject(allowed.error());
 
     Params key_params;
@@ -5822,17 +5961,10 @@ TaskInstallCandidateOutcome PostgresCellStore::retain_successor_proposal(
             return reject(err("cell.version_conflict"));
         }
         if (text_at(head->get(), 0, 4) != "active") return reject(err("cell.lifecycle_denied"));
-        Params acl_params;
-        acl_params.add_id(record.claim.stream.tenant);
-        acl_params.add_id(record.claim.stream.stream);
-        acl_params.add_id(batch.identity.key.principal);
-        auto acl = exec_params(conn, kAclReadSql, acl_params);
-        if (!acl) return reject(acl.error());
-        if (PQntuples(*acl) != 1) return reject(err("cell.permission_denied"));
-        auto actual = i64_at(acl->get(), 0, 0);
+        auto actual = read_stream_effective_permissions(
+            conn, record.claim.stream, batch.identity.key.principal);
         if (!actual) return reject(actual.error());
-        if (*actual < 0) return reject(err("cell.storage_corrupt", "negative permissions"));
-        auto allowed = check_permissions(static_cast<std::uint64_t>(*actual), batch.guard.required_permissions);
+        auto allowed = check_permissions(*actual, batch.guard.required_permissions);
         if (!allowed) return reject(allowed.error());
         Params insert;
         insert.add_id(record.claim.stream.tenant);
@@ -8325,18 +8457,10 @@ Result<ReceiptLookup> PostgresCellStore::lookup(const CommandIdentity& identity,
     const auto& key = identity.key;
     const PartitionId partition = partition_for(key.resource);
 
-    Params acl_params;
-    acl_params.add_id(key.resource.tenant);
-    acl_params.add_id(key.resource.stream);
-    acl_params.add_id(reader);
-    auto acl = exec_params(conn, kAclReadSql, acl_params);
-    if (!acl) return fail(acl.error());
-    if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
-    auto permissions = i64_at(acl->get(), 0, 0);
+    auto permissions =
+        read_stream_effective_permissions(conn, key.resource, reader);
     if (!permissions) return fail(permissions.error());
-    if (*permissions < 0) return fail(err("cell.storage_corrupt", "negative permissions"));
-    if ((static_cast<std::uint64_t>(*permissions) & cell_read_permission) !=
-        cell_read_permission) {
+    if ((*permissions & cell_read_permission) != cell_read_permission) {
         return fail(err("cell.permission_denied"));
     }
 
@@ -8427,18 +8551,10 @@ Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request
     const auto& stream = request.stream;
     const PartitionId partition = partition_for(stream);
 
-    Params acl_params;
-    acl_params.add_id(stream.tenant);
-    acl_params.add_id(stream.stream);
-    acl_params.add_id(request.reader);
-    auto acl = exec_params(conn, kAclReadSql, acl_params);
-    if (!acl) return fail(acl.error());
-    if (PQntuples(*acl) != 1) return fail(err("cell.permission_denied"));
-    auto permissions = i64_at(acl->get(), 0, 0);
+    auto permissions =
+        read_stream_effective_permissions(conn, stream, request.reader);
     if (!permissions) return fail(permissions.error());
-    if (*permissions < 0) return fail(err("cell.storage_corrupt", "negative permissions"));
-    if ((static_cast<std::uint64_t>(*permissions) & cell_read_permission) !=
-        cell_read_permission) {
+    if ((*permissions & cell_read_permission) != cell_read_permission) {
         return fail(err("cell.permission_denied"));
     }
 
@@ -8552,6 +8668,1605 @@ Result<HistoryPage> PostgresCellStore::history(const HistoryPageRequest& request
     if (!finished) return fail(finished.error());
     page.evidence = std::move(*evidence);
     return page;
+}
+
+namespace {
+
+Result<void> require_world_schema(PgConn& conn) {
+    auto row = simple_query(conn, kWorldSchemaCheckSql);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "world schema check returned no row"));
+    }
+    auto ready = bool_at(row->get(), 0, 0);
+    if (!ready) return unexpected(ready.error());
+    if (!*ready) {
+        return unexpected(err("cell.schema_upgrade_required", "world roles require migration 0017"));
+    }
+    return {};
+}
+
+Result<std::int64_t> read_db_wall_ms(PgConn& conn) {
+    auto row = simple_query(conn, "SELECT oly_cell.wall_ms()");
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "wall_ms returned no row"));
+    }
+    return i64_at(row->get(), 0, 0);
+}
+
+StreamKey world_control_stream(const world::WorldKey& key) {
+    return StreamKey{key.tenant, world::world_stream_id(key.world)};
+}
+
+const char* world_head_lifecycle_text(Lifecycle lifecycle) {
+    // A frozen world keeps the control stream ACTIVE so lifecycle mutations can still be
+    // admitted; the world row remains authoritative for frozen/active semantics.
+    return lifecycle == Lifecycle::archived ? "archived" : "active";
+}
+
+Result<StreamKey> validate_world_create_request(const world::WorldCreateRequest& request) {
+    auto shape = validate_identity_shape(request.identity);
+    if (!shape) return unexpected(shape.error());
+    if (request.key.tenant.is_nil() || request.key.world.is_nil()) {
+        return unexpected(err("world.invalid_world"));
+    }
+    if (request.digest.version != request_digest_version || request.digest.hash.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid request digest"));
+    }
+    const StreamKey stream{request.key.tenant, world::world_stream_id(request.key.world)};
+    if (request.identity.key.resource != stream) {
+        return unexpected(err("cell.invalid_command",
+                              "command identity scope does not match world control stream"));
+    }
+    if (request.creator.is_nil() || request.identity.key.principal != request.creator) {
+        return unexpected(err("cell.invalid_command",
+                              "world creator must equal the command principal"));
+    }
+    if (request.owner_cell.is_nil() || request.owner_epoch.value <= 0) {
+        return unexpected(err("cell.invalid_genesis", "invalid world partition owner"));
+    }
+    if (request.canon.size() > world::max_world_canon_bytes) {
+        return unexpected(err("world.canon_too_large", "world canon exceeds 4 MiB"));
+    }
+    if (request.canon_schema == 0 ||
+        request.canon_schema >
+            static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+        return unexpected(err("world.invalid_canon_schema", "invalid world canon schema"));
+    }
+    switch (request.lifecycle) {
+    case Lifecycle::active:
+        break;
+    case Lifecycle::frozen:
+    case Lifecycle::archived:
+        return unexpected(err("world.lifecycle_denied", "a world must be created active"));
+    default:
+        return unexpected(err("world.lifecycle_denied", "invalid world lifecycle"));
+    }
+    if (request.fact_event.is_nil()) {
+        return unexpected(err("cell.invalid_fact", "world creation event id is nil"));
+    }
+    if (request.canonical_input.size() > max_canonical_input_bytes) {
+        return unexpected(err("cell.commit_too_large", "canonical input exceeds 1 MiB"));
+    }
+    if (request.retain_until.value < 0) {
+        return unexpected(err("cell.invalid_genesis", "negative retain_until"));
+    }
+    return stream;
+}
+
+Result<void> validate_world_mutation_shape(const world::WorldMutation& mutation) {
+    if (const auto* publish = std::get_if<world::PublishRoleMutation>(&mutation)) {
+        if (publish->policy.revision != 0) {
+            return unexpected(err("world.invalid_role_revision",
+                                  "role revision is assigned by the store"));
+        }
+        world::RolePolicy policy = publish->policy;
+        policy.revision = 1;
+        auto valid = world::validate_role_policy(policy);
+        if (!valid) return unexpected(valid.error());
+        return {};
+    }
+    if (const auto* issue = std::get_if<world::IssueGrantMutation>(&mutation)) {
+        if (issue->grant_id.is_nil()) return unexpected(err("world.grant_id_nil"));
+        if (issue->principal.is_nil()) return unexpected(err("world.invalid_grant"));
+        if (!world::valid_role_name(issue->role_name)) {
+            return unexpected(err("world.invalid_role_name"));
+        }
+        if (!world::is_known_world_permission_mask(issue->extra_permissions)) {
+            return unexpected(err("world.invalid_grant_permissions"));
+        }
+        if (issue->role_revision >
+            static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+            return unexpected(err("world.invalid_role_revision"));
+        }
+        if (issue->expires_at && issue->expires_at->value < 0) {
+            return unexpected(err("world.invalid_grant_expiry"));
+        }
+        return {};
+    }
+    if (const auto* revoke = std::get_if<world::RevokeGrantMutation>(&mutation)) {
+        if (revoke->grant_id.is_nil()) return unexpected(err("world.invalid_grant"));
+        return {};
+    }
+    if (const auto* add = std::get_if<world::AddOwnerMutation>(&mutation)) {
+        if (add->principal.is_nil()) return unexpected(err("world.invalid_principal"));
+        return {};
+    }
+    if (const auto* remove = std::get_if<world::RemoveOwnerMutation>(&mutation)) {
+        if (remove->principal.is_nil()) return unexpected(err("world.invalid_principal"));
+        return {};
+    }
+    if (const auto* set = std::get_if<world::SetLifecycleMutation>(&mutation)) {
+        switch (set->lifecycle) {
+        case Lifecycle::active:
+        case Lifecycle::frozen:
+        case Lifecycle::archived:
+            return {};
+        }
+        return unexpected(err("world.invalid_lifecycle"));
+    }
+    return unexpected(err("world.invalid_mutation"));
+}
+
+world::WorldEffectKind expected_world_effect_kind(const world::WorldMutation& mutation) {
+    return std::visit(
+        [](const auto& value) -> world::WorldEffectKind {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, world::PublishRoleMutation>) {
+                return world::WorldEffectKind::role_published;
+            } else if constexpr (std::is_same_v<T, world::IssueGrantMutation>) {
+                return world::WorldEffectKind::grant_issued;
+            } else if constexpr (std::is_same_v<T, world::RevokeGrantMutation>) {
+                return world::WorldEffectKind::grant_revoked;
+            } else if constexpr (std::is_same_v<T, world::AddOwnerMutation>) {
+                return world::WorldEffectKind::owner_added;
+            } else if constexpr (std::is_same_v<T, world::RemoveOwnerMutation>) {
+                return world::WorldEffectKind::owner_removed;
+            } else {
+                return world::WorldEffectKind::lifecycle_changed;
+            }
+        },
+        mutation);
+}
+
+Result<StreamKey> validate_world_commit_request(const world::WorldCommitRequest& request) {
+    auto shape = validate_identity_shape(request.identity);
+    if (!shape) return unexpected(shape.error());
+    if (request.digest.version != request_digest_version || request.digest.hash.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid request digest"));
+    }
+    const StreamKey stream = request.identity.key.resource;
+    const auto& guard = request.guard;
+    if (guard.partition != partition_for(stream) || guard.epoch.value <= 0 ||
+        guard.expected.head.value < 0 || guard.expected.state.value < 0 ||
+        guard.expected.policy.value < 0 || guard.expected.acl.value < 0) {
+        return unexpected(err("cell.invalid_commit", "invalid world commit guard"));
+    }
+    const world::PermissionMask required = world::required_world_permission(request.mutation);
+    if (required == 0 || guard.required_permissions != required) {
+        return unexpected(err("cell.invalid_commit",
+                              "world commit permission guard must equal mutation permission"));
+    }
+    if (request.fact_event.is_nil()) {
+        return unexpected(err("cell.invalid_fact", "world event id is nil"));
+    }
+    if (request.retain_until.value < 0) {
+        return unexpected(err("cell.invalid_commit", "negative retain_until"));
+    }
+    auto mutation_shape = validate_world_mutation_shape(request.mutation);
+    if (!mutation_shape) return unexpected(mutation_shape.error());
+    return stream;
+}
+
+Result<world::PermissionMask> require_world_read_access(PgConn& conn, const world::WorldKey& key,
+                                                       PrincipalId reader, UnixMillis now) {
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    auto row = exec_params(conn,
+        "SELECT partition_id FROM oly_cell.worlds WHERE tenant_id = $1 AND world_id = $2", params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return unexpected(err("world.not_found"));
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate world row"));
+    }
+    auto partition = i64_at(row->get(), 0, 0);
+    if (!partition) return unexpected(partition.error());
+    if (*partition != static_cast<std::int64_t>(partition_for(world_control_stream(key)).value)) {
+        return unexpected(err("cell.storage_corrupt", "world partition binding mismatch"));
+    }
+    auto access = read_world_actor_access(conn, key, reader, now);
+    if (!access) return unexpected(access.error());
+    if (!world::has_world_permission(access->effective, world::perm_read_world)) {
+        return unexpected(err("world.permission_denied"));
+    }
+    return access->effective;
+}
+
+struct ResolvedRole {
+    std::uint32_t revision{};
+    world::PermissionMask permissions{};
+    std::uint8_t max_delegation_depth{};
+};
+
+Result<ResolvedRole> resolve_world_role(PgConn& conn, const world::WorldKey& key,
+                                        const std::string& name,
+                                        std::uint32_t requested_revision) {
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add(name);
+    const char* sql = nullptr;
+    if (requested_revision == 0) {
+        sql = "SELECT revision, permissions, max_delegation_depth FROM oly_cell.world_roles "
+              "WHERE tenant_id = $1 AND world_id = $2 AND role_name = $3 "
+              "ORDER BY revision DESC LIMIT 1";
+    } else {
+        params.add_i64(static_cast<std::int64_t>(requested_revision));
+        sql = "SELECT revision, permissions, max_delegation_depth FROM oly_cell.world_roles "
+              "WHERE tenant_id = $1 AND world_id = $2 AND role_name = $3 AND revision = $4";
+    }
+    auto row = exec_params(conn, sql, params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return unexpected(err("world.role_not_found"));
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate world role revision"));
+    }
+    auto revision = i64_at(row->get(), 0, 0);
+    auto permissions = i64_at(row->get(), 0, 1);
+    auto depth = i64_at(row->get(), 0, 2);
+    if (!revision) return unexpected(revision.error());
+    if (!permissions) return unexpected(permissions.error());
+    if (!depth) return unexpected(depth.error());
+    if (*revision <= 0 ||
+        *revision > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) ||
+        *permissions <= 0 ||
+        !world::valid_world_permission_mask(
+            static_cast<world::PermissionMask>(*permissions)) ||
+        *depth < 0 ||
+        *depth > static_cast<std::int64_t>(world::max_world_delegation_depth)) {
+        return unexpected(err("cell.storage_corrupt", "invalid world role row"));
+    }
+    return ResolvedRole{static_cast<std::uint32_t>(*revision),
+                        static_cast<world::PermissionMask>(*permissions),
+                        static_cast<std::uint8_t>(*depth)};
+}
+
+Result<void> insert_world_fact(PgConn& conn, const StreamKey& stream, EventId event_id,
+                               std::int64_t seq, const CommandIdentity& identity,
+                               const std::string& kind, const std::vector<std::byte>& payload) {
+    Params params;
+    params.add_id(stream.tenant);
+    params.add_id(stream.stream);
+    params.add_i64(seq);
+    params.add_id(event_id);
+    params.add_id(identity.key.principal);
+    params.add(identity.key.action);
+    params.add_id(identity.key.command);
+    params.add_i32(1);
+    params.add(kind);
+    params.add_null();
+    params.add_bytes(payload);
+    auto inserted = exec_params(conn, kFactInsertSql, params);
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+Result<void> upsert_world_acl(PgConn& conn, const world::WorldKey& key, PrincipalId principal,
+                              world::PermissionMask permissions, std::int64_t revision) {
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(world::world_stream_id(key.world));
+    params.add_id(principal);
+    params.add_i64(static_cast<std::int64_t>(permissions));
+    params.add_i64(revision);
+    auto acl = exec_params(conn, kAclUpsertSql, params);
+    if (!acl) return unexpected(acl.error());
+    return {};
+}
+
+} // namespace
+
+world::WorldCreateOutcome PostgresCellStore::world_create(const world::WorldCreateRequest& request) {
+    auto validated = validate_world_create_request(request);
+    if (!validated) return NotCommitted{validated.error()};
+
+    const StreamKey stream = *validated;
+    const CommandIdentity& identity = request.identity;
+    const auto& key = identity.key;
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> world::WorldCreateOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> world::WorldCreateOutcome {
+        return UnknownCommit{key, std::move(error)};
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return reject(schema.error());
+
+    const PartitionId partition = partition_for(stream);
+    const std::int32_t partition_id = static_cast<std::int32_t>(partition.value);
+
+    Params partition_params;
+    partition_params.add_i32(partition_id);
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto owner_cell = id_at<CellId>(owner->get(), 0, 0);
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!owner_cell) return reject(owner_cell.error());
+    if (!epoch) return reject(epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *epoch != request.owner_epoch.value ||
+        *owner_cell != request.owner_cell) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    Params stream_params;
+    stream_params.add_id(stream.tenant);
+    stream_params.add_id(stream.stream);
+    auto head = exec_params(conn, kStreamLockSql, stream_params);
+    if (!head) return reject(head.error());
+    if (PQntuples(*head) > 1) return reject(err("cell.storage_corrupt", "duplicate stream head"));
+    const bool stream_exists = PQntuples(*head) == 1;
+
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const std::string receipt_query = receipt_select_sql(true);
+    auto existing = exec_params(conn, receipt_query.c_str(), receipt_params);
+    if (!existing) return reject(existing.error());
+    if (PQntuples(*existing) > 1) return reject(err("cell.storage_corrupt", "duplicate receipt"));
+    const bool receipt_exists = PQntuples(*existing) == 1;
+
+    if (stream_exists) {
+        if (!receipt_exists) return reject(err("cell.stream_exists"));
+        auto row = receipt_from_row(existing->get(), 0);
+        if (!row) return reject(row.error());
+        auto retry = validate_retry(row->receipt, identity, request.digest);
+        if (!retry) return reject(retry.error());
+        if (row->receipt.state != CommandState::committed) {
+            return reject(err("cell.genesis_pending", "world creation receipt is not terminal"));
+        }
+        if (!row->receipt.result_version) {
+            return reject(err("cell.storage_corrupt", "world creation receipt lacks result version"));
+        }
+        Params world_params;
+        world_params.add_id(request.key.tenant);
+        world_params.add_id(request.key.world);
+        world_params.add_i32(partition_id);
+        auto world_row = exec_params(conn,
+            "SELECT 1 FROM oly_cell.worlds WHERE tenant_id = $1 AND world_id = $2 "
+            "AND partition_id = $3", world_params);
+        if (!world_row) return reject(world_row.error());
+        if (PQntuples(*world_row) != 1) {
+            return reject(err("cell.storage_corrupt", "world row missing for replayed creation"));
+        }
+        auto evidence =
+            collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
+        if (!evidence) return reject(evidence.error());
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) lease->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) {
+            world::WorldCreated result;
+            result.key = request.key;
+            result.version = *row->receipt.result_version;
+            result.receipt = std::move(row->receipt);
+            result.evidence = std::move(*evidence);
+            result.replayed = true;
+            return result;
+        }
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+    if (receipt_exists) {
+        return reject(err("cell.storage_corrupt", "world creation receipt exists without stream head"));
+    }
+
+    auto window = check_issuer_window(conn, identity);
+    if (!window) return reject(window.error());
+    auto now = read_db_wall_ms(conn);
+    if (!now) return reject(now.error());
+    const ContentId canon_digest = sha256(request.canon);
+
+    world::WorldEvent created_event;
+    created_event.kind = world::WorldEventKind::world_created;
+    created_event.canon_schema = request.canon_schema;
+    created_event.canon_digest = canon_digest;
+    created_event.actor = request.creator;
+    created_event.at = UnixMillis{*now};
+    auto event_payload = world::encode_world_event(created_event);
+    if (!event_payload) return reject(event_payload.error());
+
+    const std::vector<std::byte> empty_state;
+    Params head_insert;
+    head_insert.add_id(stream.tenant);
+    head_insert.add_id(stream.stream);
+    head_insert.add_i32(partition_id);
+    head_insert.add_i64(0); // empty current_state => state_revision 0
+    head_insert.add_i32(1); // stream state_schema; world canon_schema lives in worlds
+    head_insert.add_bytes(empty_state);
+    auto head_written = exec_params(conn, kStreamHeadGenesisInsertSql, head_insert);
+    if (!head_written) {
+        if (head_written.error().message.find("stream_heads_pkey") != std::string::npos) {
+            return reject(err("cell.stream_exists"));
+        }
+        return reject(head_written.error());
+    }
+
+    Params world_insert;
+    world_insert.add_id(request.key.tenant);
+    world_insert.add_id(request.key.world);
+    world_insert.add_i32(partition_id);
+    world_insert.add_bytes(request.canon);
+    world_insert.add_i32(static_cast<std::int32_t>(request.canon_schema));
+    world_insert.add_content(canon_digest);
+    world_insert.add(text_of(request.lifecycle));
+    world_insert.add_i64(*now);
+    world_insert.add_id(request.creator);
+    auto world_written = exec_params(conn,
+        "INSERT INTO oly_cell.worlds (tenant_id, world_id, partition_id, canon, canon_schema, "
+        "canon_digest, lifecycle, created_at_ms, created_by) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7::oly_cell.lifecycle, $8, $9)", world_insert);
+    if (!world_written) return reject(world_written.error());
+
+    Params owner_insert;
+    owner_insert.add_id(request.key.tenant);
+    owner_insert.add_id(request.key.world);
+    owner_insert.add_id(request.creator);
+    owner_insert.add_id(request.creator);
+    owner_insert.add_i64(*now);
+    auto owner_written = exec_params(conn,
+        "INSERT INTO oly_cell.world_owners (tenant_id, world_id, principal_id, granted_by, "
+        "created_at_ms) VALUES ($1, $2, $3, $4, $5)", owner_insert);
+    if (!owner_written) return reject(owner_written.error());
+
+    Params acl_params;
+    acl_params.add_id(stream.tenant);
+    acl_params.add_id(stream.stream);
+    acl_params.add_id(request.creator);
+    acl_params.add_i64(static_cast<std::int64_t>(world::all_world_permissions));
+    auto acl_inserted = exec_params(conn, kAclGenesisInsertSql, acl_params);
+    if (!acl_inserted) return reject(acl_inserted.error());
+
+    auto fact_inserted = insert_world_fact(conn, stream, request.fact_event, 1, identity,
+                                           "world.created", *event_payload);
+    if (!fact_inserted) return reject(fact_inserted.error());
+
+    Params head_bump;
+    head_bump.add_id(stream.tenant);
+    head_bump.add_id(stream.stream);
+    auto bumped = exec_params(conn, kGenesisHeadBumpSql, head_bump);
+    if (!bumped) return reject(bumped.error());
+    if (PQntuples(*bumped) != 1) return reject(err("cell.stream_missing"));
+
+    Params insert_params;
+    insert_params.add_id(key.resource.tenant);
+    insert_params.add_id(key.principal);
+    insert_params.add_id(key.resource.stream);
+    insert_params.add(key.action);
+    insert_params.add_id(key.command);
+    insert_params.add_i32(partition_id);
+    insert_params.add_i64(static_cast<std::int64_t>(identity.format));
+    insert_params.add_i64(identity.issuer_generation.value);
+    insert_params.add_i64(identity.issued_at.value);
+    insert_params.add_i64(identity.admission_until.value);
+    insert_params.add_content(identity.authentication);
+    insert_params.add_i64(static_cast<std::int64_t>(request.digest.version));
+    insert_params.add_content(request.digest.hash);
+    insert_params.add_null(); // No execution deadline for synchronous world genesis.
+    auto receipt_inserted = exec_params(conn, kReceiptInsertSql, insert_params);
+    if (!receipt_inserted) return reject(receipt_inserted.error());
+    if (PQntuples(*receipt_inserted) != 1) {
+        return reject(err("cell.storage_error", "receipt insert returned no row"));
+    }
+    auto accepted_at = i64_at(receipt_inserted->get(), 0, 0);
+    if (!accepted_at) return reject(accepted_at.error());
+
+    Params inbox_params;
+    inbox_params.add_id(key.resource.tenant);
+    inbox_params.add_id(key.principal);
+    inbox_params.add_id(key.resource.stream);
+    inbox_params.add(key.action);
+    inbox_params.add_id(key.command);
+    inbox_params.add_bytes(request.canonical_input);
+    auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
+    if (!inbox) return reject(inbox.error());
+
+    // The synchronous-genesis SQL trigger only recognizes result_code='stream.created'.
+    // World genesis uses result_code='world.created', so perform the same accepted ->
+    // committed steps explicitly inside this transaction.
+    Params receipt_update;
+    receipt_update.add_id(key.resource.tenant);
+    receipt_update.add_id(key.principal);
+    receipt_update.add_id(key.resource.stream);
+    receipt_update.add(key.action);
+    receipt_update.add_id(key.command);
+    receipt_update.add("committed");
+    receipt_update.add_i64(request.retain_until.value);
+    receipt_update.add_i64(1);
+    receipt_update.add_i64(0);
+    receipt_update.add_i64(0);
+    receipt_update.add_i64(1);
+    receipt_update.add("world.created");
+    receipt_update.add_bytes(empty_state);
+    auto terminalized = exec_params(conn, kReceiptUpdateSql, receipt_update);
+    if (!terminalized) return reject(terminalized.error());
+    if (PQntuples(*terminalized) != 1) return reject(err("cell.receipt_missing"));
+    auto terminal_at = i64_at(terminalized->get(), 0, 0);
+    if (!terminal_at) return reject(terminal_at.error());
+
+    Params inbox_update;
+    inbox_update.add_id(key.resource.tenant);
+    inbox_update.add_id(key.principal);
+    inbox_update.add_id(key.resource.stream);
+    inbox_update.add(key.action);
+    inbox_update.add_id(key.command);
+    inbox_update.add("committed");
+    auto inbox_terminal = exec_params(conn, kInboxUpdateSql, inbox_update);
+    if (!inbox_terminal) return reject(inbox_terminal.error());
+    if (PQntuples(*inbox_terminal) != 1) return reject(err("cell.inbox_missing"));
+
+    auto evidence =
+        collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
+    if (!evidence) return reject(evidence.error());
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+
+    world::WorldCreated result;
+    result.key = request.key;
+    result.version = StreamVersion{Sequence{1}, Revision{0}, Revision{0}, Revision{1}};
+    result.receipt.identity = identity;
+    result.receipt.digest = request.digest;
+    result.receipt.state = CommandState::committed;
+    result.receipt.accepted_at = UnixMillis{*accepted_at};
+    result.receipt.terminal_at = UnixMillis{*terminal_at};
+    result.receipt.retain_until = request.retain_until;
+    result.receipt.result_version = result.version;
+    result.receipt.result_code = "world.created";
+    result.receipt.reconciliation_pending = false;
+    result.evidence = std::move(*evidence);
+    result.replayed = false;
+    return result;
+}
+
+world::WorldCommandOutcome PostgresCellStore::world_commit(const world::WorldCommitRequest& request) {
+    auto validated = validate_world_commit_request(request);
+    if (!validated) return NotCommitted{validated.error()};
+
+    const StreamKey stream = *validated;
+    const world::WorldKey world_key{stream.tenant, world::world_id_from_stream(stream.stream)};
+    const CommandIdentity& identity = request.identity;
+    const auto& key = identity.key;
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> world::WorldCommandOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> world::WorldCommandOutcome {
+        return UnknownCommit{key, std::move(error)};
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return reject(schema.error());
+
+    const PartitionId partition = partition_for(stream);
+    const std::int32_t partition_id = static_cast<std::int32_t>(partition.value);
+
+    Params partition_params;
+    partition_params.add_i32(partition_id);
+    auto owner = exec_params(conn, kPartitionLockSql, partition_params);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!epoch) return reject(epoch.error());
+    if (!phase) return reject(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *epoch != request.guard.epoch.value) {
+        return reject(err("cell.stale_owner"));
+    }
+
+    Params stream_params;
+    stream_params.add_id(stream.tenant);
+    stream_params.add_id(stream.stream);
+    auto head = exec_params(conn, kStreamLockSql, stream_params);
+    if (!head) return reject(head.error());
+    if (PQntuples(*head) != 1) return reject(err("cell.stream_missing"));
+    auto head_seq = i64_at(head->get(), 0, 0);
+    auto state_rev = i64_at(head->get(), 0, 1);
+    auto policy_rev = i64_at(head->get(), 0, 2);
+    auto acl_rev = i64_at(head->get(), 0, 3);
+    auto head_lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+    auto old_state = bytea_at(head->get(), 0, 5);
+    if (!head_seq) return reject(head_seq.error());
+    if (!state_rev) return reject(state_rev.error());
+    if (!policy_rev) return reject(policy_rev.error());
+    if (!acl_rev) return reject(acl_rev.error());
+    if (!head_lifecycle) return reject(err("cell.storage_corrupt", "unknown stream lifecycle"));
+    if (!old_state) return reject(old_state.error());
+    if (*head_seq < 0 || *state_rev < 0 || *policy_rev < 0 || *acl_rev < 0) {
+        return reject(err("cell.storage_corrupt", "negative stream head counters"));
+    }
+
+    Params world_params;
+    world_params.add_id(world_key.tenant);
+    world_params.add_id(world_key.world);
+    auto world_row = exec_params(conn, kWorldRowLockSql, world_params);
+    if (!world_row) return reject(world_row.error());
+    if (PQntuples(*world_row) == 0) return reject(err("world.not_found"));
+    if (PQntuples(*world_row) != 1) {
+        return reject(err("cell.storage_corrupt", "duplicate world row"));
+    }
+    auto world_lifecycle = lifecycle_from(text_at(world_row->get(), 0, 0));
+    auto world_partition = i64_at(world_row->get(), 0, 1);
+    if (!world_lifecycle) return reject(err("cell.storage_corrupt", "unknown world lifecycle"));
+    if (!world_partition) return reject(world_partition.error());
+    if (*world_partition != static_cast<std::int64_t>(partition.value)) {
+        return reject(err("cell.storage_corrupt", "world partition binding mismatch"));
+    }
+    const Lifecycle expected_head_lifecycle =
+        *world_lifecycle == Lifecycle::archived ? Lifecycle::archived : Lifecycle::active;
+    if (*head_lifecycle != expected_head_lifecycle) {
+        return reject(err("cell.storage_corrupt", "world and control stream lifecycle disagree"));
+    }
+
+    Params receipt_params;
+    receipt_params.add_id(key.resource.tenant);
+    receipt_params.add_id(key.principal);
+    receipt_params.add_id(key.resource.stream);
+    receipt_params.add(key.action);
+    receipt_params.add_id(key.command);
+    const std::string receipt_query = receipt_select_sql(true);
+    auto existing = exec_params(conn, receipt_query.c_str(), receipt_params);
+    if (!existing) return reject(existing.error());
+    if (PQntuples(*existing) == 0) return reject(err("cell.receipt_missing"));
+    if (PQntuples(*existing) != 1) return reject(err("cell.storage_corrupt", "duplicate receipt"));
+    auto row = receipt_from_row(existing->get(), 0);
+    if (!row) return reject(row.error());
+    auto retry = validate_retry(row->receipt, identity, request.digest);
+    if (!retry) return reject(retry.error());
+
+    // Existing terminal receipts replay before version/lifecycle/permission rechecks.
+    if (is_terminal(row->receipt.state)) {
+        if (row->receipt.state != CommandState::committed) {
+            return reject(err("cell.command_terminal", "world command receipt is non-committed"));
+        }
+        if (!row->receipt.result_version) {
+            return reject(err("cell.storage_corrupt", "world receipt lacks result version"));
+        }
+        if (row->receipt.result_version->head.value < 0 ||
+            row->receipt.result_version->state.value < 0 ||
+            row->receipt.result_version->policy.value < 0 ||
+            row->receipt.result_version->acl.value < 0) {
+            return reject(err("cell.storage_corrupt", "world receipt has negative result version"));
+        }
+        if (row->receipt.result.empty()) {
+            return reject(err("cell.storage_corrupt", "world receipt lacks encoded effect"));
+        }
+        if (row->receipt.result_code != "world.committed") {
+            return reject(err("cell.storage_corrupt", "world receipt result code is invalid"));
+        }
+        auto effect = world::decode_world_command_effect(row->receipt.result);
+        if (!effect) {
+            return reject(err("cell.storage_corrupt", "world receipt effect is invalid"));
+        }
+        if (effect->kind != expected_world_effect_kind(request.mutation)) {
+            return reject(err("cell.storage_corrupt", "world receipt effect kind mismatches mutation"));
+        }
+        auto evidence =
+            collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
+        if (!evidence) return reject(evidence.error());
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) lease->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) {
+            world::WorldCommandConfirmed result;
+            result.version = *row->receipt.result_version;
+            result.receipt = std::move(row->receipt);
+            result.evidence = std::move(*evidence);
+            result.replayed = true;
+            result.effect = std::move(*effect);
+            return result;
+        }
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+
+    if (*head_seq != request.guard.expected.head.value ||
+        *state_rev != request.guard.expected.state.value ||
+        *policy_rev != request.guard.expected.policy.value ||
+        *acl_rev != request.guard.expected.acl.value) {
+        return reject(err("cell.version_conflict"));
+    }
+
+    auto now = read_db_wall_ms(conn);
+    if (!now) return reject(now.error());
+
+    const bool lifecycle_mutation =
+        std::holds_alternative<world::SetLifecycleMutation>(request.mutation);
+    Lifecycle next_world_lifecycle = *world_lifecycle;
+    if (!lifecycle_mutation) {
+        if (*world_lifecycle != Lifecycle::active) {
+            return reject(err("world.lifecycle_denied"));
+        }
+    } else {
+        const auto& set = std::get<world::SetLifecycleMutation>(request.mutation);
+        if (*world_lifecycle == Lifecycle::archived) {
+            return reject(err("world.lifecycle_denied"));
+        }
+        if (*world_lifecycle == set.lifecycle) {
+            return reject(err("world.lifecycle_unchanged"));
+        }
+        if (!world::legal_world_lifecycle_transition(*world_lifecycle, set.lifecycle)) {
+            return reject(err("world.lifecycle_denied"));
+        }
+        next_world_lifecycle = set.lifecycle;
+    }
+
+    auto access = read_world_actor_access(conn, world_key, key.principal, UnixMillis{*now});
+    if (!access) return reject(access.error());
+    const world::PermissionMask required = world::required_world_permission(request.mutation);
+    if (!world::has_world_permission(access->effective, required)) {
+        return reject(err("world.permission_denied"));
+    }
+
+    bool policy_changed = false;
+    bool state_changed = false;
+    bool acl_changed = false;
+    std::set<PrincipalId> affected_principals;
+    world::WorldEvent event;
+    std::string fact_kind;
+    world::WorldCommandEffect effect;
+
+    if (const auto* publish = std::get_if<world::PublishRoleMutation>(&request.mutation)) {
+        Params max_params;
+        max_params.add_id(world_key.tenant);
+        max_params.add_id(world_key.world);
+        max_params.add(publish->policy.name);
+        auto max_row = exec_params(conn,
+            "SELECT COALESCE(MAX(revision), 0) + 1 FROM oly_cell.world_roles "
+            "WHERE tenant_id = $1 AND world_id = $2 AND role_name = $3", max_params);
+        if (!max_row) return reject(max_row.error());
+        if (PQntuples(*max_row) != 1) {
+            return reject(err("cell.storage_corrupt", "role revision query returned no row"));
+        }
+        auto next_revision = i64_at(max_row->get(), 0, 0);
+        if (!next_revision) return reject(next_revision.error());
+        if (*next_revision <= 0 ||
+            *next_revision >
+                static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())) {
+            return reject(err("world.role_revision_exhausted"));
+        }
+        world::RolePolicy policy = publish->policy;
+        policy.revision = static_cast<std::uint32_t>(*next_revision);
+        auto valid = world::validate_role_policy(policy);
+        if (!valid) return reject(valid.error());
+
+        Params insert;
+        insert.add_id(world_key.tenant);
+        insert.add_id(world_key.world);
+        insert.add(policy.name);
+        insert.add_i32(static_cast<std::int32_t>(policy.revision));
+        insert.add_i64(static_cast<std::int64_t>(policy.permissions));
+        insert.add_i32(static_cast<std::int32_t>(policy.max_delegation_depth));
+        insert.add_i64(*now);
+        insert.add_id(key.principal);
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.world_roles (tenant_id, world_id, role_name, revision, "
+            "permissions, max_delegation_depth, created_at_ms, created_by) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", insert);
+        if (!inserted) return reject(inserted.error());
+
+        event.kind = world::WorldEventKind::role_published;
+        event.role = policy;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.role.published";
+        effect.kind = world::WorldEffectKind::role_published;
+        effect.role_revision = policy.revision;
+        effect.role_name = policy.name;
+        effect.lifecycle = *world_lifecycle;
+        policy_changed = true;
+    } else if (const auto* issue = std::get_if<world::IssueGrantMutation>(&request.mutation)) {
+        auto role = resolve_world_role(conn, world_key, issue->role_name, issue->role_revision);
+        if (!role) return reject(role.error());
+        const world::PermissionMask requested =
+            world::combine_grant_permissions(role->permissions, issue->extra_permissions);
+        if (requested == 0 || !world::valid_world_permission_mask(requested)) {
+            return reject(err("world.invalid_grant_permissions"));
+        }
+        if (!world::has_world_permission(access->effective, requested)) {
+            return reject(err("world.permission_denied"));
+        }
+        if (issue->expires_at && issue->expires_at->value <= *now) {
+            return reject(err("world.invalid_grant_expiry"));
+        }
+
+        std::optional<world::GrantId> parent_id;
+        std::uint8_t delegation_depth = 0;
+        std::uint8_t remaining_delegation = 0;
+        if (access->owner) {
+            remaining_delegation = role->max_delegation_depth;
+        } else {
+            auto chosen = world::choose_authorizing_grant(access->candidates, requested,
+                                                          UnixMillis{*now});
+            if (!chosen) return reject(chosen.error());
+            if (chosen->expires_at &&
+                (!issue->expires_at || issue->expires_at->value > chosen->expires_at->value)) {
+                return reject(err("world.invalid_grant_expiry"));
+            }
+            auto terms = world::validate_child_grant_terms(*chosen, issue->expires_at,
+                                                           role->max_delegation_depth);
+            if (!terms) return reject(terms.error());
+            auto bounds = world::delegated_grant_bounds(*chosen, role->max_delegation_depth);
+            if (!bounds) return reject(bounds.error());
+            parent_id = chosen->id;
+            delegation_depth = bounds->delegation_depth;
+            remaining_delegation = bounds->remaining_delegation;
+        }
+
+        Params existing_params;
+        existing_params.add_id(world_key.tenant);
+        existing_params.add_id(world_key.world);
+        existing_params.add_id(issue->grant_id);
+        auto existing_grant = exec_params(conn,
+            "SELECT 1 FROM oly_cell.world_grants "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3", existing_params);
+        if (!existing_grant) return reject(existing_grant.error());
+        if (PQntuples(*existing_grant) != 0) return reject(err("world.grant_exists"));
+
+        world::Grant grant;
+        grant.id = issue->grant_id;
+        grant.principal = issue->principal;
+        grant.role_name = issue->role_name;
+        grant.role_revision = role->revision;
+        grant.extra_permissions = issue->extra_permissions;
+        grant.parent_grant_id = parent_id;
+        grant.delegation_depth = delegation_depth;
+        grant.remaining_delegation = remaining_delegation;
+        grant.granted_by = key.principal;
+        grant.issued_at = UnixMillis{*now};
+        grant.expires_at = issue->expires_at;
+        grant.revoked_at = std::nullopt;
+
+        Params insert;
+        insert.add_id(world_key.tenant);
+        insert.add_id(world_key.world);
+        insert.add_id(grant.id);
+        insert.add_id(grant.principal);
+        insert.add(grant.role_name);
+        insert.add_i32(static_cast<std::int32_t>(grant.role_revision));
+        insert.add_i64(static_cast<std::int64_t>(grant.extra_permissions));
+        if (grant.parent_grant_id) insert.add_id(*grant.parent_grant_id);
+        else insert.add_null();
+        insert.add_i32(static_cast<std::int32_t>(grant.delegation_depth));
+        insert.add_i32(static_cast<std::int32_t>(grant.remaining_delegation));
+        insert.add_id(grant.granted_by);
+        insert.add_i64(grant.issued_at.value);
+        if (grant.expires_at) insert.add_i64(grant.expires_at->value);
+        else insert.add_null();
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.world_grants (tenant_id, world_id, grant_id, principal_id, "
+            "role_name, role_revision, extra_permissions, parent_grant_id, delegation_depth, "
+            "remaining_delegation, granted_by, issued_at_ms, expires_at_ms) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)", insert);
+        if (!inserted) {
+            if (inserted.error().message.find("world_grants_pkey") != std::string::npos) {
+                return reject(err("world.grant_exists"));
+            }
+            return reject(inserted.error());
+        }
+
+        event.kind = world::WorldEventKind::grant_issued;
+        event.grant = grant;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.grant.issued";
+        effect.kind = world::WorldEffectKind::grant_issued;
+        effect.role_revision = grant.role_revision;
+        effect.role_name = grant.role_name;
+        effect.grant_id = grant.id;
+        effect.parent_grant_id = grant.parent_grant_id;
+        effect.delegation_depth = grant.delegation_depth;
+        effect.remaining_delegation = grant.remaining_delegation;
+        effect.lifecycle = *world_lifecycle;
+        acl_changed = true;
+        affected_principals.insert(grant.principal);
+    } else if (const auto* revoke = std::get_if<world::RevokeGrantMutation>(&request.mutation)) {
+        Params grant_params;
+        grant_params.add_id(world_key.tenant);
+        grant_params.add_id(world_key.world);
+        grant_params.add_id(revoke->grant_id);
+        auto root = exec_params(conn,
+            "SELECT revoked_at_ms FROM oly_cell.world_grants "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 FOR UPDATE", grant_params);
+        if (!root) return reject(root.error());
+        if (PQntuples(*root) == 0) return reject(err("world.grant_not_found"));
+        if (PQntuples(*root) != 1) {
+            return reject(err("cell.storage_corrupt", "duplicate grant row"));
+        }
+        auto revoked_at = optional_i64_at(root->get(), 0, 0);
+        if (!revoked_at) return reject(revoked_at.error());
+        if (*revoked_at) return reject(err("world.grant_already_revoked"));
+
+        Params revoke_params;
+        revoke_params.add_id(world_key.tenant);
+        revoke_params.add_id(world_key.world);
+        revoke_params.add_id(revoke->grant_id);
+        revoke_params.add_i64(*now);
+        auto revoked_rows = exec_params(conn,
+            "WITH RECURSIVE sub AS ("
+            " SELECT grant_id FROM oly_cell.world_grants "
+            " WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 "
+            " AND revoked_at_ms IS NULL "
+            " UNION ALL "
+            " SELECT g.grant_id FROM oly_cell.world_grants g "
+            " JOIN sub s ON g.parent_grant_id = s.grant_id "
+            " WHERE g.tenant_id = $1 AND g.world_id = $2 AND g.revoked_at_ms IS NULL"
+            ") UPDATE oly_cell.world_grants SET revoked_at_ms = $4 "
+            "WHERE tenant_id = $1 AND world_id = $2 "
+            "AND grant_id IN (SELECT grant_id FROM sub) "
+            "RETURNING grant_id, principal_id", revoke_params);
+        if (!revoked_rows) return reject(revoked_rows.error());
+        const int revoked_count = PQntuples(*revoked_rows);
+        if (revoked_count <= 0) {
+            return reject(err("cell.storage_corrupt", "world grant revocation matched no rows"));
+        }
+        bool root_seen = false;
+        for (int i = 0; i < revoked_count; ++i) {
+            auto gid = id_at<world::GrantId>(revoked_rows->get(), i, 0);
+            auto pid = id_at<PrincipalId>(revoked_rows->get(), i, 1);
+            if (!gid) return reject(gid.error());
+            if (!pid) return reject(pid.error());
+            if (pid->is_nil()) {
+                return reject(err("cell.storage_corrupt", "nil grant principal"));
+            }
+            if (*gid == revoke->grant_id) root_seen = true;
+            affected_principals.insert(*pid);
+        }
+        if (!root_seen) {
+            return reject(err("cell.storage_corrupt", "revoked grant root missing"));
+        }
+        const auto cascaded = static_cast<std::uint32_t>(revoked_count - 1);
+        event.kind = world::WorldEventKind::grant_revoked;
+        event.grant_id = revoke->grant_id;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        event.cascaded_revocations = cascaded;
+        fact_kind = "world.grant.revoked";
+        effect.kind = world::WorldEffectKind::grant_revoked;
+        effect.grant_id = revoke->grant_id;
+        effect.cascaded_revocations = cascaded;
+        effect.lifecycle = *world_lifecycle;
+        acl_changed = true;
+    } else if (const auto* add = std::get_if<world::AddOwnerMutation>(&request.mutation)) {
+        Params existing_params;
+        existing_params.add_id(world_key.tenant);
+        existing_params.add_id(world_key.world);
+        existing_params.add_id(add->principal);
+        auto existing_owner = exec_params(conn,
+            "SELECT 1 FROM oly_cell.world_owners "
+            "WHERE tenant_id = $1 AND world_id = $2 AND principal_id = $3", existing_params);
+        if (!existing_owner) return reject(existing_owner.error());
+        if (PQntuples(*existing_owner) != 0) return reject(err("world.owner_exists"));
+
+        Params insert;
+        insert.add_id(world_key.tenant);
+        insert.add_id(world_key.world);
+        insert.add_id(add->principal);
+        insert.add_id(key.principal);
+        insert.add_i64(*now);
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.world_owners (tenant_id, world_id, principal_id, granted_by, "
+            "created_at_ms) VALUES ($1, $2, $3, $4, $5)", insert);
+        if (!inserted) return reject(inserted.error());
+
+        event.kind = world::WorldEventKind::owner_added;
+        event.principal = add->principal;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.owner.added";
+        effect.kind = world::WorldEffectKind::owner_added;
+        effect.lifecycle = *world_lifecycle;
+        acl_changed = true;
+        affected_principals.insert(add->principal);
+    } else if (const auto* remove =
+                   std::get_if<world::RemoveOwnerMutation>(&request.mutation)) {
+        Params existing_params;
+        existing_params.add_id(world_key.tenant);
+        existing_params.add_id(world_key.world);
+        existing_params.add_id(remove->principal);
+        auto existing_owner = exec_params(conn,
+            "SELECT 1 FROM oly_cell.world_owners "
+            "WHERE tenant_id = $1 AND world_id = $2 AND principal_id = $3", existing_params);
+        if (!existing_owner) return reject(existing_owner.error());
+        if (PQntuples(*existing_owner) == 0) return reject(err("world.owner_not_found"));
+        if (PQntuples(*existing_owner) != 1) {
+            return reject(err("cell.storage_corrupt", "duplicate world owner row"));
+        }
+        Params count_params;
+        count_params.add_id(world_key.tenant);
+        count_params.add_id(world_key.world);
+        auto count_row = exec_params(conn,
+            "SELECT count(*) FROM oly_cell.world_owners "
+            "WHERE tenant_id = $1 AND world_id = $2", count_params);
+        if (!count_row) return reject(count_row.error());
+        if (PQntuples(*count_row) != 1) {
+            return reject(err("cell.storage_corrupt", "world owner count returned no row"));
+        }
+        auto owner_count = i64_at(count_row->get(), 0, 0);
+        if (!owner_count) return reject(owner_count.error());
+        if (*owner_count <= 1) return reject(err("world.last_owner"));
+
+        Params delete_params;
+        delete_params.add_id(world_key.tenant);
+        delete_params.add_id(world_key.world);
+        delete_params.add_id(remove->principal);
+        auto deleted = exec_params(conn,
+            "DELETE FROM oly_cell.world_owners "
+            "WHERE tenant_id = $1 AND world_id = $2 AND principal_id = $3 RETURNING 1",
+            delete_params);
+        if (!deleted) return reject(deleted.error());
+        if (PQntuples(*deleted) != 1) {
+            return reject(err("cell.storage_corrupt", "world owner delete affected unexpected rows"));
+        }
+
+        event.kind = world::WorldEventKind::owner_removed;
+        event.principal = remove->principal;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.owner.removed";
+        effect.kind = world::WorldEffectKind::owner_removed;
+        effect.lifecycle = *world_lifecycle;
+        acl_changed = true;
+        affected_principals.insert(remove->principal);
+    } else if (const auto* set = std::get_if<world::SetLifecycleMutation>(&request.mutation)) {
+        Params update;
+        update.add_id(world_key.tenant);
+        update.add_id(world_key.world);
+        update.add(text_of(set->lifecycle));
+        auto updated = exec_params(conn,
+            "UPDATE oly_cell.worlds SET lifecycle = $3::oly_cell.lifecycle "
+            "WHERE tenant_id = $1 AND world_id = $2 RETURNING lifecycle::text", update);
+        if (!updated) return reject(updated.error());
+        if (PQntuples(*updated) != 1) {
+            return reject(err("cell.storage_corrupt", "world lifecycle update affected unexpected rows"));
+        }
+        auto stored_lifecycle = lifecycle_from(text_at(updated->get(), 0, 0));
+        if (!stored_lifecycle) {
+            return reject(err("cell.storage_corrupt", "unknown stored world lifecycle"));
+        }
+        if (*stored_lifecycle != set->lifecycle) {
+            return reject(err("cell.storage_corrupt", "world lifecycle update mismatch"));
+        }
+        event.kind = world::WorldEventKind::lifecycle_changed;
+        event.from_lifecycle = *world_lifecycle;
+        event.to_lifecycle = set->lifecycle;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.lifecycle.changed";
+        effect.kind = world::WorldEffectKind::lifecycle_changed;
+        effect.lifecycle = set->lifecycle;
+        state_changed = true;
+        policy_changed = true;
+    } else {
+        return reject(err("world.invalid_mutation"));
+    }
+
+    const std::int64_t maximum = std::numeric_limits<std::int64_t>::max();
+    if (*head_seq == maximum || (state_changed && *state_rev == maximum) ||
+        (policy_changed && *policy_rev == maximum) || (acl_changed && *acl_rev == maximum)) {
+        return reject(err("cell.revision_exhausted"));
+    }
+    const std::int64_t new_head = *head_seq + 1;
+    const std::int64_t new_state_rev = *state_rev + (state_changed ? 1 : 0);
+    const std::int64_t new_policy_rev = *policy_rev + (policy_changed ? 1 : 0);
+    const std::int64_t new_acl_rev = *acl_rev + (acl_changed ? 1 : 0);
+
+    auto event_payload = world::encode_world_event(event);
+    if (!event_payload) return reject(event_payload.error());
+    auto effect_payload = world::encode_world_command_effect(effect);
+    if (!effect_payload) return reject(effect_payload.error());
+
+    auto fact_inserted = insert_world_fact(conn, stream, request.fact_event, new_head, identity,
+                                           fact_kind, *event_payload);
+    if (!fact_inserted) return reject(fact_inserted.error());
+
+    Params head_update;
+    head_update.add_id(key.resource.tenant);
+    head_update.add_id(key.resource.stream);
+    head_update.add_i64(new_head);
+    head_update.add_i64(new_state_rev);
+    head_update.add_i64(new_policy_rev);
+    head_update.add_i64(new_acl_rev);
+    head_update.add(world_head_lifecycle_text(next_world_lifecycle));
+    head_update.add_bytes(*old_state);
+    auto updated_head = exec_params(conn, kHeadUpdateSql, head_update);
+    if (!updated_head) return reject(updated_head.error());
+    if (PQntuples(*updated_head) != 1) return reject(err("cell.stream_missing"));
+
+    if (acl_changed) {
+        for (const auto& principal : affected_principals) {
+            auto effective =
+                read_world_actor_access(conn, world_key, principal, UnixMillis{*now});
+            if (!effective) return reject(effective.error());
+            auto acl = upsert_world_acl(conn, world_key, principal, effective->effective,
+                                        new_acl_rev);
+            if (!acl) return reject(acl.error());
+        }
+    }
+
+    Params receipt_update;
+    receipt_update.add_id(key.resource.tenant);
+    receipt_update.add_id(key.principal);
+    receipt_update.add_id(key.resource.stream);
+    receipt_update.add(key.action);
+    receipt_update.add_id(key.command);
+    receipt_update.add("committed");
+    receipt_update.add_i64(request.retain_until.value);
+    receipt_update.add_i64(new_head);
+    receipt_update.add_i64(new_state_rev);
+    receipt_update.add_i64(new_policy_rev);
+    receipt_update.add_i64(new_acl_rev);
+    receipt_update.add("world.committed");
+    receipt_update.add_bytes(*effect_payload);
+    auto receipt_updated = exec_params(conn, kReceiptUpdateSql, receipt_update);
+    if (!receipt_updated) return reject(receipt_updated.error());
+    if (PQntuples(*receipt_updated) != 1) return reject(err("cell.receipt_missing"));
+    auto terminal_at = i64_at(receipt_updated->get(), 0, 0);
+    if (!terminal_at) return reject(terminal_at.error());
+
+    Params inbox_update;
+    inbox_update.add_id(key.resource.tenant);
+    inbox_update.add_id(key.principal);
+    inbox_update.add_id(key.resource.stream);
+    inbox_update.add(key.action);
+    inbox_update.add_id(key.command);
+    inbox_update.add("committed");
+    auto inbox_updated = exec_params(conn, kInboxUpdateSql, inbox_update);
+    if (!inbox_updated) return reject(inbox_updated.error());
+    if (PQntuples(*inbox_updated) != 1) return reject(err("cell.inbox_missing"));
+
+    auto evidence =
+        collect_evidence(conn, lease->connection().instance, static_cast<std::uint64_t>(*epoch));
+    if (!evidence) return reject(evidence.error());
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+
+    world::WorldCommandConfirmed result;
+    result.version = StreamVersion{Sequence{new_head}, Revision{new_state_rev},
+                                   Revision{new_policy_rev}, Revision{new_acl_rev}};
+    Receipt receipt = row->receipt;
+    receipt.state = CommandState::committed;
+    receipt.terminal_at = UnixMillis{*terminal_at};
+    receipt.retain_until = request.retain_until;
+    receipt.result_version = result.version;
+    receipt.result_code = "world.committed";
+    receipt.result = *effect_payload;
+    receipt.reconciliation_pending = false;
+    result.receipt = std::move(receipt);
+    result.evidence = std::move(*evidence);
+    result.replayed = false;
+    result.effect = std::move(effect);
+    return result;
+}
+
+Result<world::WorldView> PostgresCellStore::read_world(const world::WorldKey& key,
+                                                        PrincipalId reader) {
+    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<world::WorldView> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now = read_db_wall_ms(conn);
+    if (!now) return fail(now.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    auto row = exec_params(conn,
+        "SELECT w.tenant_id, w.world_id, w.canon_schema, w.canon_digest, "
+        "w.lifecycle::text, w.created_at_ms, w.created_by, h.head_seq, h.state_revision, "
+        "h.policy_revision, h.acl_revision, w.partition_id "
+        "FROM oly_cell.worlds w JOIN oly_cell.stream_heads h "
+        "ON h.tenant_id = w.tenant_id AND h.stream_id = w.world_id "
+        "WHERE w.tenant_id = $1 AND w.world_id = $2", params);
+    if (!row) return fail(row.error());
+    if (PQntuples(*row) == 0) return fail(err("world.not_found"));
+    if (PQntuples(*row) != 1) return fail(err("cell.storage_corrupt", "duplicate world row"));
+
+    auto tenant = id_at<TenantId>(row->get(), 0, 0);
+    auto world_id = id_at<world::WorldId>(row->get(), 0, 1);
+    auto canon_schema = i64_at(row->get(), 0, 2);
+    auto canon_digest = content_at(row->get(), 0, 3);
+    auto lifecycle = lifecycle_from(text_at(row->get(), 0, 4));
+    auto created_at = i64_at(row->get(), 0, 5);
+    auto created_by = id_at<PrincipalId>(row->get(), 0, 6);
+    auto head_seq = i64_at(row->get(), 0, 7);
+    auto state_rev = i64_at(row->get(), 0, 8);
+    auto policy_rev = i64_at(row->get(), 0, 9);
+    auto acl_rev = i64_at(row->get(), 0, 10);
+    auto partition = i64_at(row->get(), 0, 11);
+    if (!tenant) return fail(tenant.error());
+    if (!world_id) return fail(world_id.error());
+    if (!canon_schema) return fail(canon_schema.error());
+    if (!canon_digest) return fail(canon_digest.error());
+    if (!lifecycle) return fail(err("cell.storage_corrupt", "unknown world lifecycle"));
+    if (!created_at) return fail(created_at.error());
+    if (!created_by) return fail(created_by.error());
+    if (!head_seq) return fail(head_seq.error());
+    if (!state_rev) return fail(state_rev.error());
+    if (!policy_rev) return fail(policy_rev.error());
+    if (!acl_rev) return fail(acl_rev.error());
+    if (!partition) return fail(partition.error());
+    if (*tenant != key.tenant || *world_id != key.world || *canon_schema <= 0 ||
+        *canon_schema > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) ||
+        canon_digest->is_nil() || *created_at < 0 || created_by->is_nil() ||
+        *head_seq < 0 || *state_rev < 0 || *policy_rev < 0 || *acl_rev < 0 ||
+        *partition != static_cast<std::int64_t>(partition_for(world_control_stream(key)).value)) {
+        return fail(err("cell.storage_corrupt", "world row failed integrity validation"));
+    }
+
+    // Authorize before fetching/hashing up to 4 MiB of canon so unauthorized callers
+    // cannot turn repeated reads into an amplification surface.
+    auto access = read_world_actor_access(conn, key, reader, UnixMillis{*now});
+    if (!access) return fail(access.error());
+    if (!world::has_world_permission(access->effective, world::perm_read_world)) {
+        return fail(err("world.permission_denied"));
+    }
+
+    Params canon_params;
+    canon_params.add_id(key.tenant);
+    canon_params.add_id(key.world);
+    auto canon_row = exec_params(conn,
+        "SELECT canon FROM oly_cell.worlds WHERE tenant_id = $1 AND world_id = $2",
+        canon_params);
+    if (!canon_row) return fail(canon_row.error());
+    if (PQntuples(*canon_row) != 1) {
+        return fail(err("cell.storage_corrupt", "world canon row disappeared"));
+    }
+    auto canon = bytea_at(canon_row->get(), 0, 0);
+    if (!canon) return fail(canon.error());
+    if (canon->size() > world::max_world_canon_bytes || sha256(*canon) != *canon_digest) {
+        return fail(err("cell.storage_corrupt", "world canon failed integrity validation"));
+    }
+
+    Params owner_params;
+    owner_params.add_id(key.tenant);
+    owner_params.add_id(key.world);
+    auto owner_rows = exec_params(conn,
+        "SELECT principal_id, granted_by, created_at_ms FROM oly_cell.world_owners "
+        "WHERE tenant_id = $1 AND world_id = $2 ORDER BY principal_id LIMIT 1025", owner_params);
+    if (!owner_rows) return fail(owner_rows.error());
+    if (PQntuples(*owner_rows) == 0) {
+        return fail(err("cell.storage_corrupt", "world has no owners"));
+    }
+    if (PQntuples(*owner_rows) > static_cast<int>(max_world_read_rows)) {
+        return fail(err("world.read_limit_exceeded", "world owners exceed read bound"));
+    }
+    std::vector<world::OwnerEntry> owners;
+    owners.reserve(static_cast<std::size_t>(PQntuples(*owner_rows)));
+    for (int i = 0; i < PQntuples(*owner_rows); ++i) {
+        auto principal = id_at<PrincipalId>(owner_rows->get(), i, 0);
+        auto granted_by = id_at<PrincipalId>(owner_rows->get(), i, 1);
+        auto created = i64_at(owner_rows->get(), i, 2);
+        if (!principal) return fail(principal.error());
+        if (!granted_by) return fail(granted_by.error());
+        if (!created) return fail(created.error());
+        if (principal->is_nil() || granted_by->is_nil() || *created < 0) {
+            return fail(err("cell.storage_corrupt", "invalid world owner row"));
+        }
+        world::OwnerEntry entry;
+        entry.principal = *principal;
+        entry.granted_by = *granted_by;
+        entry.created_at = UnixMillis{*created};
+        owners.push_back(entry);
+    }
+
+    world::WorldView view;
+    view.world.key = world::WorldKey{*tenant, *world_id};
+    view.world.canon = std::move(*canon);
+    view.world.canon_schema = static_cast<std::uint32_t>(*canon_schema);
+    view.world.canon_digest = *canon_digest;
+    view.world.lifecycle = *lifecycle;
+    view.world.owners = std::move(owners);
+    view.world.created_at = UnixMillis{*created_at};
+    view.world.created_by = *created_by;
+    view.version = StreamVersion{Sequence{*head_seq}, Revision{*state_rev},
+                                 Revision{*policy_rev}, Revision{*acl_rev}};
+    view.reader_permissions = access->effective;
+
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return view;
+}
+
+Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
+    const world::WorldKey& key, PrincipalId reader) {
+    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<world::RoleView>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now = read_db_wall_ms(conn);
+    if (!now) return fail(now.error());
+    auto permissions = require_world_read_access(conn, key, reader, UnixMillis{*now});
+    if (!permissions) return fail(permissions.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    auto rows = exec_params(conn,
+        "SELECT DISTINCT ON (role_name) role_name, revision, permissions, "
+        "max_delegation_depth, created_at_ms, created_by FROM oly_cell.world_roles "
+        "WHERE tenant_id = $1 AND world_id = $2 "
+        "ORDER BY role_name, revision DESC LIMIT 1025", params);
+    if (!rows) return fail(rows.error());
+
+    std::vector<world::RoleView> out;
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(max_world_read_rows)) {
+        return fail(err("world.read_limit_exceeded", "world roles exceed read bound"));
+    }
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const std::string name = text_at(rows->get(), i, 0);
+        auto revision = i64_at(rows->get(), i, 1);
+        auto role_permissions = i64_at(rows->get(), i, 2);
+        auto depth = i64_at(rows->get(), i, 3);
+        auto created = i64_at(rows->get(), i, 4);
+        auto created_by = id_at<PrincipalId>(rows->get(), i, 5);
+        if (!world::valid_role_name(name)) {
+            return fail(err("cell.storage_corrupt", "invalid stored world role name"));
+        }
+        if (!revision) return fail(revision.error());
+        if (!role_permissions) return fail(role_permissions.error());
+        if (!depth) return fail(depth.error());
+        if (!created) return fail(created.error());
+        if (!created_by) return fail(created_by.error());
+        if (*revision <= 0 ||
+            *revision > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) ||
+            *role_permissions <= 0 ||
+            !world::valid_world_permission_mask(
+                static_cast<world::PermissionMask>(*role_permissions)) ||
+            *depth < 0 ||
+            *depth > static_cast<std::int64_t>(world::max_world_delegation_depth) ||
+            *created < 0 || created_by->is_nil()) {
+            return fail(err("cell.storage_corrupt", "invalid world role row"));
+        }
+        world::RoleView view;
+        view.policy.name = name;
+        view.policy.revision = static_cast<std::uint32_t>(*revision);
+        view.policy.permissions = static_cast<world::PermissionMask>(*role_permissions);
+        view.policy.max_delegation_depth = static_cast<std::uint8_t>(*depth);
+        view.created_at = UnixMillis{*created};
+        view.created_by = *created_by;
+        out.push_back(std::move(view));
+    }
+    std::sort(out.begin(), out.end(), [](const world::RoleView& a, const world::RoleView& b) {
+        return a.policy.name < b.policy.name;
+    });
+
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return out;
+}
+
+Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
+    const world::WorldKey& key, PrincipalId reader) {
+    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<world::GrantView>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now = read_db_wall_ms(conn);
+    if (!now) return fail(now.error());
+    auto permissions = require_world_read_access(conn, key, reader, UnixMillis{*now});
+    if (!permissions) return fail(permissions.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    auto rows = exec_params(conn,
+        "SELECT g.grant_id, g.principal_id, g.role_name, g.role_revision, "
+        "g.extra_permissions, g.parent_grant_id, g.delegation_depth, g.remaining_delegation, "
+        "g.granted_by, g.issued_at_ms, g.expires_at_ms, g.revoked_at_ms, r.permissions "
+        "FROM oly_cell.world_grants g JOIN oly_cell.world_roles r "
+        "ON r.tenant_id = g.tenant_id AND r.world_id = g.world_id "
+        "AND r.role_name = g.role_name AND r.revision = g.role_revision "
+        "WHERE g.tenant_id = $1 AND g.world_id = $2 AND g.revoked_at_ms IS NULL "
+        "ORDER BY g.grant_id LIMIT 1025", params);
+    if (!rows) return fail(rows.error());
+
+    std::vector<world::GrantView> out;
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(max_world_read_rows)) {
+        return fail(err("world.read_limit_exceeded", "world grants exceed read bound"));
+    }
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        auto grant_id = id_at<world::GrantId>(rows->get(), i, 0);
+        auto principal = id_at<PrincipalId>(rows->get(), i, 1);
+        const std::string role_name = text_at(rows->get(), i, 2);
+        auto role_revision = i64_at(rows->get(), i, 3);
+        auto extra = i64_at(rows->get(), i, 4);
+        auto depth = i64_at(rows->get(), i, 6);
+        auto remaining = i64_at(rows->get(), i, 7);
+        auto granted_by = id_at<PrincipalId>(rows->get(), i, 8);
+        auto issued = i64_at(rows->get(), i, 9);
+        auto expires = optional_i64_at(rows->get(), i, 10);
+        auto revoked = optional_i64_at(rows->get(), i, 11);
+        auto role_permissions = i64_at(rows->get(), i, 12);
+        if (!grant_id) return fail(grant_id.error());
+        if (!principal) return fail(principal.error());
+        if (!role_revision) return fail(role_revision.error());
+        if (!extra) return fail(extra.error());
+        if (!depth) return fail(depth.error());
+        if (!remaining) return fail(remaining.error());
+        if (!granted_by) return fail(granted_by.error());
+        if (!issued) return fail(issued.error());
+        if (!expires) return fail(expires.error());
+        if (!revoked) return fail(revoked.error());
+        if (!role_permissions) return fail(role_permissions.error());
+
+        std::optional<world::GrantId> parent;
+        if (!PQgetisnull(rows->get(), i, 5)) {
+            auto parsed = id_at<world::GrantId>(rows->get(), i, 5);
+            if (!parsed) return fail(parsed.error());
+            if (parsed->is_nil()) {
+                return fail(err("cell.storage_corrupt", "nil parent grant identifier"));
+            }
+            parent = *parsed;
+        }
+        if (grant_id->is_nil() || principal->is_nil() || granted_by->is_nil() ||
+            !world::valid_role_name(role_name) || *role_revision <= 0 ||
+            *role_revision > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) ||
+            *extra < 0 ||
+            !world::is_known_world_permission_mask(
+                static_cast<world::PermissionMask>(*extra)) ||
+            *depth < 0 ||
+            *depth > static_cast<std::int64_t>(world::max_world_delegation_depth) ||
+            *remaining < 0 ||
+            *remaining > static_cast<std::int64_t>(world::max_world_delegation_depth) ||
+            *issued < 0 || (*expires && **expires < 0) || (*revoked && **revoked < 0) ||
+            *role_permissions <= 0 ||
+            !world::valid_world_permission_mask(
+                static_cast<world::PermissionMask>(*role_permissions))) {
+            return fail(err("cell.storage_corrupt", "invalid world grant view row"));
+        }
+
+        world::Grant grant;
+        grant.id = *grant_id;
+        grant.principal = *principal;
+        grant.role_name = role_name;
+        grant.role_revision = static_cast<std::uint32_t>(*role_revision);
+        grant.extra_permissions = static_cast<world::PermissionMask>(*extra);
+        grant.parent_grant_id = parent;
+        grant.delegation_depth = static_cast<std::uint8_t>(*depth);
+        grant.remaining_delegation = static_cast<std::uint8_t>(*remaining);
+        grant.granted_by = *granted_by;
+        grant.issued_at = UnixMillis{*issued};
+        if (*expires) grant.expires_at = UnixMillis{**expires};
+        if (*revoked) grant.revoked_at = UnixMillis{**revoked};
+
+        world::GrantView view;
+        view.grant = grant;
+        view.role_permissions = static_cast<world::PermissionMask>(*role_permissions);
+        if (grant.expires_at && grant.expires_at->value <= *now) {
+            view.effective_permissions = 0;
+        } else {
+            view.effective_permissions = world::combine_grant_permissions(
+                view.role_permissions, grant.extra_permissions);
+        }
+        out.push_back(std::move(view));
+    }
+    std::sort(out.begin(), out.end(), [](const world::GrantView& a, const world::GrantView& b) {
+        return a.grant.id < b.grant.id;
+    });
+
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return out;
 }
 
 } // namespace oly::cell

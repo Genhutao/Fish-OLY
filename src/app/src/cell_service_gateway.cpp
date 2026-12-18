@@ -3,6 +3,28 @@
 #include <utility>
 
 namespace oly::app {
+namespace {
+
+api::CellWorldCommandOutcome map_world_command(cell_svc::WorldCommandOutcome outcome) {
+    if (auto* confirmed = std::get_if<cell_svc::WorldCommandResult>(&outcome)) {
+        api::CellWorldCommandResult out;
+        out.version = confirmed->version;
+        out.receipt = confirmed->receipt;
+        out.evidence = confirmed->evidence;
+        out.replayed = confirmed->replayed;
+        out.effect = confirmed->effect;
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+Error missing_command() {
+    return err("cell.invalid_command",
+               "command must be an explicit non-nil ULID; reuse the same request on retry");
+}
+
+} // namespace
 
 CellServiceGateway::CellServiceGateway(std::shared_ptr<cell_svc::CellService> service)
     : service_(std::move(service)) {}
@@ -209,6 +231,145 @@ Result<cell::ReceiptLookup> CellServiceGateway::lookup(const cell::CommandIdenti
                                                        oly::PrincipalId reader) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
     return service_->get_receipt(identity, reader);
+}
+
+api::CellCreateWorldOutcome CellServiceGateway::create_world(
+    const api::CellCreateWorldRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::CreateWorldRequest converted;
+    converted.key = request.key;
+    converted.creator = request.creator;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    converted.canon = request.canon;
+    converted.canon_schema = request.canon_schema;
+    converted.lifecycle = request.lifecycle;
+    converted.command = request.command;
+
+    auto outcome = service_->create_world(converted);
+    if (auto* created = std::get_if<cell_svc::WorldCreateResult>(&outcome)) {
+        api::CellWorldCreated out;
+        out.key = created->key;
+        out.version = created->version;
+        out.receipt = created->receipt;
+        out.evidence = created->evidence;
+        out.replayed = created->replayed;
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::publish_world_role(
+    const api::CellPublishWorldRoleRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::PublishWorldRoleRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.role_name = request.role_name;
+    converted.permissions = request.permissions;
+    converted.max_delegation_depth = request.max_delegation_depth;
+    return map_world_command(service_->publish_world_role(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::issue_world_grant(
+    const api::CellIssueWorldGrantRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::IssueWorldGrantRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.principal = request.principal;
+    converted.role_name = request.role_name;
+    converted.role_revision = request.role_revision;
+    converted.extra_permissions = request.extra_permissions;
+    converted.expires_at = request.expires_at;
+    return map_world_command(service_->issue_world_grant(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::revoke_world_grant(
+    const api::CellRevokeWorldGrantRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::RevokeWorldGrantRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.grant = request.grant;
+    return map_world_command(service_->revoke_world_grant(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::add_world_owner(
+    const api::CellAddWorldOwnerRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::AddWorldOwnerRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.principal = request.principal;
+    return map_world_command(service_->add_world_owner(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::remove_world_owner(
+    const api::CellRemoveWorldOwnerRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::RemoveWorldOwnerRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.principal = request.principal;
+    return map_world_command(service_->remove_world_owner(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::set_world_lifecycle(
+    const api::CellSetWorldLifecycleRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::SetWorldLifecycleRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.lifecycle = request.lifecycle;
+    return map_world_command(service_->set_world_lifecycle(converted));
+}
+
+Result<world::WorldView> CellServiceGateway::get_world(const api::CellWorldReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::WorldReadRequest converted;
+    converted.world = request.world;
+    converted.reader = request.reader;
+    return service_->get_world(converted);
+}
+
+Result<std::vector<world::RoleView>> CellServiceGateway::list_world_roles(
+    const api::CellWorldReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::WorldReadRequest converted;
+    converted.world = request.world;
+    converted.reader = request.reader;
+    return service_->list_world_roles(converted);
+}
+
+Result<std::vector<world::GrantView>> CellServiceGateway::list_world_grants(
+    const api::CellWorldReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::WorldReadRequest converted;
+    converted.world = request.world;
+    converted.reader = request.reader;
+    return service_->list_world_grants(converted);
 }
 
 } // namespace oly::app

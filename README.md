@@ -38,6 +38,10 @@ oly-engine/
 │   ├── config/ / quota/  配置面 / 配额
 │   ├── gateway/          模型网关：优先级车道、预留结算、熔断
 │   ├── api/              REST + WS：鉴权、命令受理、流订阅
+│   ├── cell/             Cell 契约：完整身份、命令摘要、提交批次与状态代数
+│   ├── cell_pg/          PostgreSQL Cell 存储适配器
+│   ├── cell_svc/         CellService 事务业务编排与有界重试
+│   ├── world/            世界聚合领域：权限位、角色策略、授权委托与确定性编解码
 │   ├── lineage/          会话谱系：fork / discard / 父链重放
 │   └── app/              oly / oly-server 可执行入口
 └── tests/
@@ -68,6 +72,8 @@ Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && cte
 Boost 是主构建硬依赖；启用测试（默认）时缺少 Catch2 3 会在配置阶段失败，只有显式 `-DOLY_BUILD_TESTS=OFF` 才允许无测试构建。验收前用 `ctest --preset win-release -N` 确认测试已注册。预设见 `CMakePresets.json`；默认警告即错误。PostgreSQL/libpq 是可选依赖：找到时编译 `src/cell_pg` 集成测试，设置 `OLY_PG_DSN` 后才实际连接数据库，否则用例显式 SKIP。deadline/断连/连接池故障测试还须分别显式设置 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，仅接受带明确端口、库名 `oly_continuous_test` 的专用回环测试库；不得将故障注入指向业务库。只设置 `OLY_PG_DSN` 不代表这些故障用例已实际运行。
 
 Cell N1 后端默认关闭；设置 `OLY_CELL_DSN` 后 `server_main` 在启动期打开 PostgreSQL CellService，并要求 `OLY_CELL_TENANT`、`OLY_CELL_OWNER_CELL`、`OLY_CELL_OWNER_EPOCH`、`OLY_CELL_SIGNING_GENERATION`（正整数）与固定的签发窗 `OLY_CELL_ISSUE_FROM_MS`/`OLY_CELL_ISSUE_UNTIL_MS`（非负 Unix 毫秒，跨度不超过 30 天），以及 `OLY_CELL_SIGNING_KEY`（64 位 hex）或 `OLY_CELL_SIGNING_KEY_FILE`。旧版的 `OLY_CELL_ISSUE_BEFORE_MS`/`OLY_CELL_ISSUE_WINDOW_MS` 滚动窗口已停止接受：它们的窗口上界会随重启时间漂移，使同 generation 的创建重放在重启后与已持久化的签发者行冲突。`OLY_CELL_KEY_REFERENCE` 必须与数据库中 `identity_issuers.key_reference` 一致。生产装配应预先发放分区 owner 与签发者窗口并保持 `OLY_CELL_BOOTSTRAP=0`；只有开发/受控引导可显式设置 `OLY_CELL_BOOTSTRAP=1`，让生成流时幂等补齐并校验这些权威行。HTTP 面为 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`POST /v1/cell/streams/{stream}/model-tasks`、`POST /v1/cell/streams/{stream}/model-tasks/{command}/cancel`、`POST /v1/cell/streams/{stream}/commands/{command}/cancel`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS 用 `subscribe_cell`（tenant/stream/since）先补发再 `sync`，随后接收实时事件。创建流必须显式提供非 nil 的 stream 与 command；响应丢失后原样重试两者，否则会落到新的命令身份。
+
+F1 世界/角色/权限面（迁移 0017）为 `POST /v1/cell/worlds`、`GET /v1/cell/worlds/{world}`、`GET|POST /v1/cell/worlds/{world}/roles`、`GET|POST /v1/cell/worlds/{world}/grants`、`POST /v1/cell/worlds/{world}/grants/{grant}/revoke`、`POST /v1/cell/worlds/{world}/owners`、`POST /v1/cell/worlds/{world}/owners/{principal}/remove`、`POST /v1/cell/worlds/{world}/lifecycle`。写操作要求 admin service-token scope，读操作要求 read scope。`WorldId` 与控制流 `stream_id` 共用同一 16 字节 ULID，分区沿用 `partition_v1(tenant, world_id)`；世界命令复用 Cell 身份/摘要/回执/epoch/UnknownCommit 语义，世界元数据、版本化角色 revision、授权/委托、owner、生命周期、控制流事实与 ACL 镜像在同一事务维护。owner 隐式拥有全部已定义世界权限；非 owner 权限来自活跃未过期授权并固定引用角色 revision；委托受限深度与过期时间、撤销父授权级联后代、最后 owner 不可移除。写命令响应包含 `state/replayed/tenant/world/stream/version/evidence/receipt/effect`，同键同摘要重放返回原效果。
 
 Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默认 1），`pool_acquire_timeout_ms` 为正数（默认 5000 ms），`client_query_timeout_ms` 为正数（默认 30000 ms）。打开时先连接并验证一个槽，其余槽懒连接；每笔事务独占一个槽，超时或协议异常后的坏连接回收。等槽采用独立预算，耗尽时在事务开始前报告 `cell.pool_exhausted`（写操作为 `NotCommitted`）。客户端 query 预算是每条查询（包括 COMMIT 与协议清理）的单调时钟绝对期限，不因响应字节到达续期，也不构成整笔事务预算；等槽和 connect 有各自预算。libpq 的 DNS/connect-start 仍可能同步阻塞，需要规避 DNS 阻塞时使用 conninfo `hostaddr`。
 
@@ -230,13 +236,13 @@ schema8 永久安装栅栏已验收：独立端口按精确候选引用执行不
 
 ### PostgreSQL 最小权限运行角色
 
-迁移 15 的数据库上可用独立脚本发放受限 NOLOGIN 组角色（脚本只创建/核对组角色，不创建登录账号或密码，不创建数据库）：
+迁移 17 的数据库上可用独立脚本发放受限 NOLOGIN 组角色（脚本只创建/核对组角色，不创建登录账号或密码，不创建数据库）：
 
 ```bat
 python -I scripts/provision_postgres_runtime_role.py --dsn-env OLY_PROVISION_DSN --pg-bin "C:/Program Files/PostgreSQL/18/bin" --role oly_cell_runtime
 ```
 
-操作者另建登录角色并授权成员关系（例如 `CREATE ROLE oly_app LOGIN ...; GRANT oly_cell_runtime TO oly_app;`），须使用独立管理角色执行迁移、`oly-provision`、引导和角色发放。脚本可重复执行且不输出 DSN/错误细节；它撤销 PUBLIC 对 schema/表/函数/序列的权限，给运行角色授予 schema USAGE、所有表的 `SELECT/INSERT/UPDATE`、函数 EXECUTE 及序列读取，但 `schema_migrations`、`partitions`、`identity_issuers`、`authority_provisions`、`admission_account_commands` 仅保留 `SELECT`；不授予 DDL、DELETE、TRUNCATE、REFERENCES、TRIGGER、WITH GRANT OPTION 或 `session_replication_role`。后续迁移新增对象后需重新执行脚本。该隔离不替代认证/TLS/备份，也不改变现有单连接测试方式。
+操作者另建登录角色并授权成员关系（例如 `CREATE ROLE oly_app LOGIN ...; GRANT oly_cell_runtime TO oly_app;`），须使用独立管理角色执行迁移、`oly-provision`、引导和角色发放。脚本可重复执行且不输出 DSN/错误细节；它撤销 PUBLIC 对 schema/表/函数/序列的权限，给运行角色授予 schema USAGE、所有表的 `SELECT/INSERT/UPDATE`、函数 EXECUTE 及序列读取，但 `schema_migrations`、`partitions`、`identity_issuers`、`authority_provisions`、`admission_account_commands` 仅保留 `SELECT`；迁移 17 的世界表同样纳入运行授权，仅对 `oly_cell.world_owners` 额外授予 `DELETE` 以支持 owner 移除（数据库触发器仍强制至少保留一个 owner），其余世界表继续拒绝 DELETE。脚本不授予 DDL、TRUNCATE、REFERENCES、TRIGGER、WITH GRANT OPTION 或 `session_replication_role`。后续迁移新增对象后需重新执行脚本。该隔离不替代认证/TLS/备份，也不改变现有单连接测试方式。
 
 ### Cell PostgreSQL 同语义基准
 
@@ -260,6 +266,7 @@ python -I scripts/verify_postgres_logical_backup.py --dsn-env OLY_N4_DSN --sourc
 - 持久任务 dispatch 边界、迁移 0002/0003、有界 runner 与 scoped recovery slot 预留已提交。`f98744d` 已提交持久恢复扫描与 0004 索引：当前 epoch 可发现旧 owner claim，recover 校验完整 scope/attempt/generation、ACTIVE epoch 与 DB clock；runner 交替优先处理本地过期 active 与持久扫描，共享 `max_recoveries_per_pump` 预算，每 pump 至多 1 次 scan 加预算次数的 recover，保护 `pending_result`，terminal 取消后移除 active。定向 26 个用例/2632 条断言通过，含 scope 与真实 PG 的扫描前/后并发恢复覆盖。`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证：没有显式 revalidator 时保留证据、不重发外部效果；恢复安装先接管完整 fresh 命令，UnknownCommit 或异常后继续按同一命令核对。生产模型任务接线、unknown 对账与冷热公平仍未完成。
 - 记忆身份注册的异常原子性修复已提交 `89f8db4`，当前 10 个用例/484 条断言；版本化 Edit/Delete/PinImportance/Restore 审阅已提交 `c0536b0`，11 个用例/638 条断言；两组件合计 21/1122。均未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交，N3 未完成。
 - 固定费用已覆盖 append/member 同 batch reserve+settle 与纯文本任务可选 `text_task` 固定费率的受理预留、结果一次结算、取消/到期释放；genesis 不收费，未配置定价保留旧行为。文本结果中的 token usage 仍只作为结果数据保留，缺失不默认为零；不构成 admission quota、可变 usage 计费、外部任务未知效果对账或跨分区总额度保证。
+- F1 世界/角色/权限功能主干已落地：`World` 为 Cell 一等聚合，`WorldId` 与控制流共享 ULID，schema 0017 维护 `worlds`/`world_owners`/`world_roles`/`world_grants` 与触发器保护；不可变角色 revision、固定 revision 的授权、显式额外权限、有界委托/过期约束、递归撤销级联、最后 owner 保护与 active/frozen/archived 生命周期均在 PostgreSQL 提交事务中执行，并复用 Cell 命令身份、请求摘要、幂等回执、epoch 与 `UnknownCommit` 语义。世界命令先经 `CellService` 的 admit→commit 路径并物化 ACL 镜像，REST 面见上文；领域、真实 PG 与 HTTP 验收记录见 [09](docs/09-continuous-development.md#最新验证)。
 - 已修复：完整身份比较、统一写入背压与 fail-stop、配置原子发布、可回滚启动、Windows 端口占用检测、writer 通知收尾及中文路径构建依赖编码。回执 claim 终生上限、全史恢复与拓扑耦合等旧路径限制仍见 [静态限制校正](docs/06-scale-architecture-audit.md#static-limits)。
 - 后继提案持久化：schema9 与独立 `TaskInstallSuccessorProposalStore` 保存精确 permanently prevented root 的唯一不可变提案；首写校验当前完整 guard，精确重放保留原字节与创建信息。提案尚无安装资格，root 永久禁装、旧安装门禁和 runner 默认行为继续适用。验收与激活协议见 [09](docs/09-continuous-development.md)。
 - 后继安装协议：schema10 的独立 `TaskInstallSuccessorStore` 提供显式激活、精确安装及正向确认，已通过联合定向、全量 Release 和逻辑恢复验收。安装事务先预绑定唯一 successor，再原子提交业务变化；root 永久禁装、proposal 不改写。实际运行证据见 [09](docs/09-continuous-development.md)。

@@ -6,6 +6,8 @@
 
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
+#include "oly/world/codec.hpp"
+#include "oly/world/world.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -119,6 +121,95 @@ struct CellCommandCancelRequest {
 };
 using CellCommandCancelOutcome = CellModelTaskCancelOutcome;
 
+// ── F1 world / role / permission slice ──────────────────────────────────
+// The world control stream shares the Cell ULID space and durable receipt/epoch
+// semantics, but has its own canonical projection, role policies and delegated grants.
+
+struct CellCreateWorldRequest {
+    world::WorldKey key;
+    oly::PrincipalId creator;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::vector<std::byte> canon;
+    std::uint32_t canon_schema{1};
+    cell::Lifecycle lifecycle{cell::Lifecycle::active};
+    oly::CommandId command;
+};
+
+struct CellWorldCreated {
+    world::WorldKey key;
+    cell::StreamVersion version;
+    cell::Receipt receipt;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+};
+using CellCreateWorldOutcome =
+    std::variant<CellWorldCreated, cell::NotCommitted, cell::UnknownCommit>;
+using CellWorldCreateOutcome = CellCreateWorldOutcome;
+
+struct CellPublishWorldRoleRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    std::string role_name;
+    world::PermissionMask permissions{};
+    std::uint8_t max_delegation_depth{};
+};
+
+struct CellIssueWorldGrantRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    oly::PrincipalId principal;
+    std::string role_name;
+    std::uint32_t role_revision{};
+    world::PermissionMask extra_permissions{};
+    std::optional<cell::UnixMillis> expires_at;
+};
+
+struct CellRevokeWorldGrantRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    world::GrantId grant;
+};
+
+struct CellAddWorldOwnerRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    oly::PrincipalId principal;
+};
+
+struct CellRemoveWorldOwnerRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    oly::PrincipalId principal;
+};
+
+struct CellSetWorldLifecycleRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    cell::Lifecycle lifecycle{cell::Lifecycle::active};
+};
+
+struct CellWorldCommandResult {
+    cell::StreamVersion version;
+    cell::Receipt receipt;
+    cell::CommitEvidence evidence;
+    bool replayed{};
+    world::WorldCommandEffect effect;
+};
+using CellWorldCommandOutcome =
+    std::variant<CellWorldCommandResult, cell::NotCommitted, cell::UnknownCommit>;
+
+struct CellWorldReadRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+};
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -149,6 +240,37 @@ public:
     // Optional for existing adapters; unsupported implementations must fail closed.
     virtual CellCommandCancelOutcome cancel_command(const CellCommandCancelRequest&) {
         return cell::NotCommitted{err("cell.unsupported", "command cancellation is not supported")};
+    }
+    // Optional F1 world/role/permission port for existing adapters.
+    virtual CellCreateWorldOutcome create_world(const CellCreateWorldRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world creation is not supported")};
+    }
+    virtual CellWorldCommandOutcome publish_world_role(const CellPublishWorldRoleRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world role publishing is not supported")};
+    }
+    virtual CellWorldCommandOutcome issue_world_grant(const CellIssueWorldGrantRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world grant issuance is not supported")};
+    }
+    virtual CellWorldCommandOutcome revoke_world_grant(const CellRevokeWorldGrantRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world grant revocation is not supported")};
+    }
+    virtual CellWorldCommandOutcome add_world_owner(const CellAddWorldOwnerRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world owner addition is not supported")};
+    }
+    virtual CellWorldCommandOutcome remove_world_owner(const CellRemoveWorldOwnerRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world owner removal is not supported")};
+    }
+    virtual CellWorldCommandOutcome set_world_lifecycle(const CellSetWorldLifecycleRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "world lifecycle changes are not supported")};
+    }
+    virtual Result<world::WorldView> get_world(const CellWorldReadRequest&) {
+        return unexpected(err("cell.unsupported", "world reads are not supported"));
+    }
+    virtual Result<std::vector<world::RoleView>> list_world_roles(const CellWorldReadRequest&) {
+        return unexpected(err("cell.unsupported", "world role listing is not supported"));
+    }
+    virtual Result<std::vector<world::GrantView>> list_world_grants(const CellWorldReadRequest&) {
+        return unexpected(err("cell.unsupported", "world grant listing is not supported"));
     }
     virtual Result<CellAuthority> authority(const cell::StreamKey& stream,
                                             oly::PrincipalId reader,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "oly/cell/store.hpp"
+#include "oly/world/store.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -195,7 +196,8 @@ class PostgresCellStore final : public CellStore, public TaskStore, public TaskR
                                 public TaskInstallCandidateResolutionReader,
                                 public TaskInstallSuccessorProposalStore, public TaskInstallSuccessorStore,
                                 public TaskInstallSuccessorRecoveryReader,
-                                public TaskInstallSuccessorInstallationReader {
+                                public TaskInstallSuccessorInstallationReader,
+                                public world::WorldStore {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -343,6 +345,18 @@ public:
     // (a local fencing generation, NOT an HA promotion generation).
     Result<AuthorityRead> authority(const StreamKey& stream, PrincipalId reader,
                                     std::uint64_t required_permissions);
+
+    // World/Role/Permission store (migration 0017). World identities are bound to the
+    // control stream whose stream_id equals the world's 16-byte WorldId. All operations
+    // fail closed with cell.schema_upgrade_required when migration 0017 is absent.
+    world::WorldCreateOutcome world_create(const world::WorldCreateRequest& request) override;
+    world::WorldCommandOutcome world_commit(const world::WorldCommitRequest& request) override;
+    Result<world::WorldView> read_world(const world::WorldKey& key,
+                                        PrincipalId reader) override;
+    Result<std::vector<world::RoleView>> list_world_roles(const world::WorldKey& key,
+                                                          PrincipalId reader) override;
+    Result<std::vector<world::GrantView>> list_world_grants(const world::WorldKey& key,
+                                                             PrincipalId reader) override;
 
 private:
     Result<std::optional<TaskInstallCandidate>> observe_candidate(
