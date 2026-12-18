@@ -7,8 +7,8 @@
 - 项目：`D:/Administrator/桌面/OLY/oly-engine`，C++20，CMake + Ninja，MSVC `/W4 /WX`，Boost.Asio/Beast/JSON，Catch2 3，PostgreSQL 18/libpq，OpenSSL，spdlog/fmt。
 - 分层：API/HTTP/WS → `api::CellGateway` → `app::CellServiceGateway` → `cell_svc::CellService` → `PostgresCellStore` → PostgreSQL；旧会话引擎（`domain/identity/session/memory/lineage/visit/quota/billing`）仍存在，新持久主线是 Cell/PostgreSQL。
 - **2026-12-18 方向重排**：停止在窄正确性/可恢复性故障窗口继续扩张；优先功能架构主干。见 `docs/07-vnext-architecture.md` §8.1.1/§8.1.2、`docs/08-development-roadmap.md`：
-  - **F1 当前**：一等 World + 版本化 RolePolicy + Grant/委托/权限/owner 保护 + 生命周期，落在 Cell 流/事务/回执/epoch/ACL 底座。
-  - F2 场景/共处/在场租约；F3 记忆作用域与检索；F4 预算会计/治理/权益；F5 持久导演/时间线/分叉。
+  - **F1 已切片验收（`bcfbe40`）**：一等 World + 版本化 RolePolicy + Grant/委托/权限/owner 保护 + 生命周期，落在 Cell 流/事务/回执/epoch/ACL 底座。
+  - **F2 已切片验收（2026-12-19）**：场景/共处/在场租约/访客能力/场景消息，共置世界分区 + schema 0018 + 世界控制面 v2 编解码 + 数据面场景行。下一功能主线为 F3 记忆作用域与检索，再到 F4 预算治理、F5 持久导演/时间线/分叉（详见 07 §8.1.3、08）。
   - 冻结：不再扩展 `0009–0011` 后继提案/激活/恢复索引/文件退役；不扩展 handoff spool/fail-stop 边角；不启动控制命令预留容量 schema；不继续自研 HA/quorum/fencing/DR/逻辑恢复。
 - 必须保留的底座语义：完整强类型 ULID 身份、`CommandKey` + 请求摘要、幂等回执重放、分区 `ACTIVE(epoch)`/所有权、提交点 ACL/lifecycle 检查、有界查询/IO/连接池、`local_flush` 证据、`UnknownCommit` 语义。
 - `UnknownCommit`：COMMIT 发出后超时/断连/未知回复只能保留原命令身份核对；不能把它当失败，不能因后来的 `NotCommitted` 推定先前未提交，不能盲目重派外部效果。不得降低现有 ACL/issuer/epoch/lifecycle/状态机检查。
@@ -49,7 +49,7 @@
   export PATH="$PWD/build/win-release/tests:$PWD/build/win-release/vcpkg_installed/x64-windows/bin:/c/Program Files/PostgreSQL/18/bin:$PATH"
   build/win-release/tests/oly_tests.exe "[world]" -r compact
   ```
-  常用 tag：`[integration]` 需要数据库的分片、`[integration][api][cell]`、`[integration][cell_pg]`、`[world]` 纯领域、`[cell_task_fee]`、`[expiry]`、`[pricing]` 等。
+  常用 tag：`[integration]` 需要数据库的分片、`[integration][api][cell]`、`[integration][cell_pg]`、`[world]` 纯领域、`[scene]` 场景切片、`[cell_task_fee]`、`[expiry]`、`[pricing]` 等。
 - 真实 PostgreSQL 测试：必须显式设置 `OLY_PG_DSN`；未设置时测试 SKIP，不等于通过。专用测试库：
   `postgresql://postgres@127.0.0.1:55432/oly_continuous_test`
   （仅本机回环专用测试库；不得指向业务库或带真实密码的库）。故障注入测试还需要分别设置 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，且只接受专用 `oly_continuous_test` 回环库；只设置 `OLY_PG_DSN` 不代表故障用例执行。
@@ -64,21 +64,26 @@
   ```
 - 测试节奏：日常用定向 tag/单个用例；阶段收口再跑 `[integration]`/相关分片或 CTest。不要每改一行就做完整回归。当前 CTest 为 16 个普通分片 + `oly.pg` + 独立 fail-stop 进程；默认串行。既有全量断言数很大，避免无意义的重复全量运行；但与本次切片直接相关的真实 PG/HTTP 用例必须实跑并记录结果。
 - 世界/权限切片测试（F1）：纯领域 `tests/unit/test_world_domain.cpp`（`[world]`）；真实 PG `tests/unit/test_world_pg.cpp`（`[integration][cell_pg][world]`）；HTTP `tests/golden/test_world_api_pg.cpp`（`[integration][api][cell][world]`）。需要迁移 `schema/0017_world_roles.sql`（依赖 0001–0016 迁移行）。
+- 场景/共处/在场切片测试（F2）：纯领域 `tests/unit/test_scene_domain.cpp`（`[scene]`）；真实 PG `tests/unit/test_scene_pg.cpp`（`[integration][cell_pg][scene]`）；HTTP `tests/golden/test_scene_api_pg.cpp`（`[integration][api][cell][scene]`）。需要迁移 `schema/0018_scenes.sql`（依赖 0001–0017 迁移行）；共享夹具 `tests/support/world_pg_fixture.hpp` 会按序补齐 0002–0018 缺失迁移。
 
-## 4. 关键模块与当前 F1 设计摘要
+## 4. 关键模块与当前 F1/F2 设计摘要
 
 - `src/world/`（纯领域，依赖 `Oly::core` + `Oly::cell`）：
   - `world.hpp`：类型与权限代数；`WorldId`、`GrantId` 强类型 ULID；世界控制流与 `WorldId` 共享 16 字节（`world_stream_id`）。
   - 权限位：`perm_read_world=bit0`、`perm_manage_members=bit8`、`perm_manage_roles=bit9`、`perm_manage_lifecycle=bit10`、`perm_manage_owners=bit11`、`perm_create_scene=bit12`、`perm_enter_scene=bit13`；未知/bit62/63 位拒绝。owner 隐式全部已定义世界权限。
   - 角色名：小写 ASCII 字母开头，`[a-z0-9_.-]`，1..64，`owner` 保留。`RolePolicy` 不可变 revision；授权固定 `(role_name, role_revision)`，可带 `extra_permissions`、过期时间；`grant_id_for(CommandKey)` 域分离 SHA-256 前 16 字节。
   - 委托：非 owner 需当前 `manage_members`、请求权限 ⊆ 当前有效权限、父授权剩余深度>0 且覆盖请求权限；`delegated_grant_bounds` 限制深度/剩余深度 ≤8；子过期不得晚于父；撤销父授权在同一事务递归撤销全部后代。
-  - `codec.hpp`：`WorldEvent` / `WorldCommandEffect` 确定性二进制编解码（OLYW v1），畸形/截断/尾随拒绝。
+  - `codec.hpp`：`WorldEvent` / `WorldCommandEffect` 确定性二进制编解码；F1 kinds 保持 OLYW v1 字节布局，场景控制面 kinds 使用 v2 帧并拒绝 version/kind 不匹配、畸形/截断/尾随。
   - `store.hpp`：`WorldStore` 端口（`world_create`、`world_commit`、`read_world`、`list_world_roles`、`list_world_grants`）。
 - `schema/0017_world_roles.sql`：`oly_cell.worlds`（引 `stream_heads`，`partition_id = partition_v1(tenant, world_id)`）、`world_owners`、`world_roles`、`world_grants`；触发器保护角色/授权不可变、授权单向撤销、父链/深度/过期、最后 owner、世界生命周期 `active <-> frozen` 或 `-> archived`。`oly_cell.acl` 存世界流有效权限镜像。
 - 世界控制流：`StreamKey{tenant, world_stream_id(world_id)}`，复用 `stream_heads/facts/receipts/inbox`、命令身份/摘要、分区 epoch 与幂等重放。世界命令来临时先 `admit` 再 `commit_world`（同事务另写规范化表与 ACL 镜像）；`world.created` 等事件入控制流事实。角色发布推进 `policy_revision`；授权/owner 变更推进 `acl_revision` 并更新镜像；生命周期变更推进 `policy_revision` + `state_revision`。为允许 frozen -> active，`frozen` 世界在 `stream_heads.lifecycle` 仍映射为 `active` 以便 `admit`，真正的冻结拒绝在 `worlds.lifecycle`/`commit_world` 判断；`archived` 才映射流生命周期 `archived`。
 - `src/cell_svc/`：`world_service.hpp` 公开请求/结果类型；`CellService` 增加世界读写方法；实现签发身份/规范摘要/重试/UnknownCommit 映射，复用 `issue_for`/`digest_request`/`store.authority`/`store.admit`/`store.world_commit`。
 - `src/api/` + `src/app/`：`api::CellGateway` 的世界方法必须保持**可选虚函数默认 unsupported**，避免破坏既有 fake gateway；`CellServiceGateway` 实现转换；HTTP `/v1/cell/worlds*`（创建/读取/角色/授权/撤销/owner/生命周期），世界写操作要求 admin service-token scope，读要求 read scope；返回 `state/replayed/tenant/world/stream/version/evidence/receipt` + `effect` 字段。
-- 旧路径与兼容：旧会话/身份/记忆/配额/计费模块仍独立存在；不要用世界切片破坏旧接口。所有新模块遵循 `Result<T>`/`err(...)`/`unexpected(...)` 风格，C++20 零新依赖，`/W4 /WX` 无警告。
+- `src/scene/`（纯领域，依赖 `Oly::core` + `Oly::cell` + `Oly::world`）：`id.hpp` 定义 `SceneId`/`SceneVisitorGrantId`/`SceneMessageId`、场景权限位 `view=1/enter=2/speak=4`、标题 UTF-8/容量/TTL/正文边界常量与校验；`scene.hpp`/`store.hpp` 定义 `SceneView`、`SceneParticipantView`、`ScenePresenceView`、`SceneVisitorGrantView`、`SceneMessageView/Page`、数据面 `SceneStore` 端口与请求（`digest` 驱动幂等）；`scene_visitor_grant_id_for`/`scene_message_id_for` 对完整 `CommandKey` 域分离 SHA-256 前 16 字节。
+- `schema/0018_scenes.sql`：`scenes`（`partition_id = partition_v1(tenant, world_id)`，生命周期 active<->frozen/archived、revision 仅随更新递增、`next_message_seq` 由场景行锁推进）、`scene_participants`（present/left 与 join/left 命令/摘要证据，触发器保护不可变并允许过期后同事务两段重入）、`scene_presence`（generation>0、TTL、过期索引、可选最近心跳命令/摘要重放证据列）、`scene_visitor_grants`（单场景、权限 1..7、单向撤销、保留历史）、`scene_messages`（每场景 seq 主键、命令/消息 ID 唯一、正文 ≤16 KiB、不可变）；每表截断触发器保护。
+- F2 语义要点：控制面 5 个 mutation（create/update/lifecycle/visitor grant/revoke）走世界命令，要求 `perm_create_scene`（owner 隐式），与事实/回执同事务；数据面 enter/leave/heartbeat/message 校验世界分区 `ACTIVE(epoch)` 与 owner guard。进入需世界 `perm_enter_scene` 或访客 grant 的 enter 位；发言需世界 enter 或访客 speak 位；访客读面仅 view/enter 位允许单场景与消息，管理员列表需世界权限。心跳同命令同摘要重放返回原 presence 不推进代次；不同命令代次不匹配 `stale_lease`，过期 `lease_expired`；过期租约读面隐藏且参与者显示不在场；消息同键同摘要重放、异摘要/重复命令 `identity_conflict`；读面边界 1024 行 / 消息页 256 行且 256 KiB。REST 路由控制写 admin、数据写 reply、读 read；响应 JSON `state`（committed/present/left/recorded）与 `effect` 场景字段见 `src/api/src/server.cpp`。
+- `scripts/` 兼容：迁移 18 后 `provision_postgres_runtime_role.py` 要求 0018 迁移行，只额外授予 `world_owners` 与 `scene_presence` DELETE（其余世界/场景表拒绝 DELETE）；`verify_postgres_logical_backup.py` 预期迁移 1–18 与 5 张场景表（fixture 验证空表）；运行脚本单元/真实 PG 测试记录见 09。
+- 旧路径与兼容：旧会话/身份/记忆/配额/计费模块仍独立存在；不要用世界/场景切片破坏旧接口。所有新模块遵循 `Result<T>`/`err(...)`/`unexpected(...)` 风格，C++20 零新依赖，`/W4 /WX` 无警告。
 
 ## 5. 协作与提交纪律
 

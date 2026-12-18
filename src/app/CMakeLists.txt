@@ -15,7 +15,7 @@ if(TARGET Oly::cell_svc)
     target_include_directories(oly_cell_gateway PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/api/include>)
-    target_link_libraries(oly_cell_gateway PUBLIC Oly::app Oly::cell_svc)
+    target_link_libraries(oly_cell_gateway PUBLIC Oly::app Oly::cell_svc Oly::scene)
     target_link_libraries(oly_cell_gateway PRIVATE Oly::warnings)
 
     find_package(Threads REQUIRED)

@@ -1,10 +1,21 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-19。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-19。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2/§8.1.3 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
 本轮起停止继续扩张窄恢复/正确性子协议，转入功能架构主线 F1（World/Role/Permission）。已提交基线为 `5785325`；详细决策与设计见 07 §8.1.1/§8.1.2，阶段与冻结清单见 08。F1 已实现纯领域模块 `src/world`、schema `0017_world_roles`、PostgreSQL `WorldStore`、`CellService` 世界服务与 REST 路由/网关，领域、真实 PostgreSQL 与 HTTP 定向验证记录见下方“最新验证”。本切片验收不改变 N2–N5 未完成状态。
+
+## 2026-12-19 F2 场景/共处/在场实施记录
+
+F2 已实现纯领域模块 `src/scene`（强类型 Scene/VisitorGrant/Message ID、场景权限位、标题/容量/TTL/正文校验、确定性域分离 ID）、schema `0018_scenes`、World 控制面 v2 版本化事件/效果编解码、`WorldStore` 扩展与 PostgreSQL `SceneStore` 数据面、`CellService` 场景服务、`CellGateway`/应用网关与 REST 路由，以及领域/真实 PostgreSQL/HTTP e2e 测试。决策与接口契约见 07 §8.1.3，阶段路线见 08。
+
+- 场景与所属世界共置在同一分区，不建立独立 Cell 流：创建/更新/生命周期/访客能力签发与撤销经世界控制流命令、完整摘要/回执/epoch 与 `UnknownCommit` 语义提交；进入/离开/心跳/消息数据面直接操作场景行并校验世界分区 `ACTIVE(epoch)`。
+- 心跳只更新 `scene_presence` 租约行并记录最近心跳命令身份/摘要，支持同命令同摘要重放而不推进代次或世界流头；不同命令代次不匹配返回 `stale_lease`，超时后返回 `lease_expired` 并允许重新进入。TTL 过期通过与数据库时间比较和 `scene_presence_expiry` 索引判定，读面隐藏/派生不在场而不依赖后台任务。
+- 访客能力绑定单场景和主体，权限位限定 `view/enter/speak` 且支持到期和一次性撤销；撤销保留历史行，访客只能读取/进入被授予场景及消息，不能枚举场景或管理员访客列表。
+- 场景消息在场景行锁下分配每场景 `seq`，同键同摘要重放原消息、异摘要或重复命令冲突；正文上限 16 KiB，分页有界 256 条/256 KiB，场景/参与者/在场/访客列表上限 1024 行；控制面与数据面均不将心跳/消息写入世界事实流。
+- schema 0018 在全新专用回环测试库 `oly_scene_f2_1797616975_test` 应用；`[scene]` 13 个用例/2,709 条断言通过（领域、5 个真实 PostgreSQL 用例、3 个真实 HTTP + PG 用例），`[world]` 19 个用例/5,050 条断言回归通过。运行角色脚本单元与真实 PG 7/7 通过（含新 LOGIN 继承实测、仅 `scene_presence`/`world_owners` 允许 DELETE、其他世界/场景表拒绝 DELETE）；逻辑备份恢复单元与真实演练 9/9 通过（迁移 1–18、5 张新场景表为空表、全行/完整键/schema/sequence 对比与负例通过，恢复库保留）。
+- 尚未覆盖：场景消息的 WebSocket/增量订阅广播与慢消费者扇出、跨分区/跨 Cell 场景搬迁协议、场景审核/封禁/历史归档清理、端到端性能基准；不改变 N2–N5 未完成状态。
 
 ## 当前状态
 
@@ -13,6 +24,7 @@
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
 | N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本（含真实 LOGIN 继承验证）、只读积压/计数审计（CLI schema 3）、期限收束端口/独立 worker 入口（0016）及 Cell PG 同语义基准入口已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色服务部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量对比基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；窗口可选 `text_task` 固定费支持纯文本任务受理预留、fresh 安装一次结算/释放及无证据取消/到期释放；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过定向真实 PG 验收；genesis 不收费，不构成 admission quota、可变 usage 计费、外部未知效果对账或跨分区总额度保证 |
+| F2 · 场景/共处/在场 | schema 0018 与 `src/scene` 已落地；真实 PG/HTTP 覆盖控制面、心跳/TTL/并发/重放、访客隔离、消息序号/分页与事实流不变性；`[scene]` 13/2,709、`[world]` 19/5,050 通过 | 场景消息实时广播/WS 订阅扇出、跨 Cell/分区搬迁、审核与历史清理、端到端性能基准；不改变 F3–F5、N4–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
@@ -20,7 +32,7 @@
 | N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认、已激活后继的显式恢复与固定原批次移交已通过定向、全量与恢复验收 | 陈旧后继退出、固定 pending 释放与文件安全退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
-| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–16 的 20 张非空表逻辑恢复已通过，0017 兼容脚本已更新并通过真实 PG 逻辑恢复 fixture 9/9（报告含迁移 1–17 与空 0017 表），未重跑专用主测试库完整演练 |
+| N4 / N5 | 均未完成；当前 PG 证据只声明 `local_flush` | 成熟 HA 证据、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备、离线转换及旧路径退出；migration 1–16 的 20 张非空表逻辑恢复已通过，0018 兼容脚本与迁移链预期已更新并通过真实 PG 逻辑恢复 fixture 9/9（迁移 1–18，含 5 张空场景表），未重跑专用主测试库完整演练 |
 
 N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/messages|members`、`GET /v1/cell/streams/{stream}/history|authority`、`POST /v1/cell/receipts`；WS `subscribe_cell` 按 since 补发→sync→实时。已覆盖创建、消息、同键重放/异载荷拒绝、分页、完整身份回执、成员授权/撤权、重启续传，以及 read-bit、确认重放通知和大消息订阅回归。正常数据面不隐式发放权威：仅显式 `OLY_CELL_BOOTSTRAP=1` 允许受控引导，issuer 使用固定时间窗。
 

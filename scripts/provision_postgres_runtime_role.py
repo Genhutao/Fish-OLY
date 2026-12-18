@@ -8,12 +8,13 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-17 OLY cell schema.
+It requires the target database to contain the migration-18 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
-oly_cell.world_owners (owner removal is guarded by its last-owner trigger); DDL,
-DELETE on other tables, TRUNCATE, REFERENCES, TRIGGER, role administration, and
+oly_cell.world_owners (owner removal is guarded by its last-owner trigger) and
+oly_cell.scene_presence (scene leave removes the presence row); DDL, DELETE on
+other tables, TRUNCATE, REFERENCES, TRIGGER, role administration, and
 session_replication_role remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
 database isolation, not a substitute for authentication, TLS, or backup/HA.
@@ -121,9 +122,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=17
-                   AND candidate='0017_world_roles') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 0017';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=18
+                   AND candidate='0018_scenes') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 0018';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -151,8 +152,10 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON {admin} FROM {qr
 REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
   ON ALL TABLES IN SCHEMA oly_cell FROM {qrole};
 -- Owner memberships are insert/delete-only for the store; the world_owners guard
--- trigger still rejects removing the last owner.
+-- trigger still rejects removing the last owner. Scene presence leave deletes its
+-- presence row; no other scene table grants DELETE.
 GRANT DELETE ON oly_cell.world_owners TO {qrole};
+GRANT DELETE ON oly_cell.scene_presence TO {qrole};
 REVOKE CREATE ON SCHEMA oly_cell FROM {qrole};
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell TO {qrole};
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA oly_cell TO {qrole};

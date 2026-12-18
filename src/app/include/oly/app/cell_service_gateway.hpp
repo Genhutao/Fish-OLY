@@ -44,6 +44,34 @@ public:
         const api::CellWorldReadRequest& request) override;
     Result<std::vector<world::GrantView>> list_world_grants(
         const api::CellWorldReadRequest& request) override;
+    api::CellWorldCommandOutcome create_scene(
+        const api::CellCreateSceneRequest& request) override;
+    api::CellWorldCommandOutcome update_scene(
+        const api::CellUpdateSceneRequest& request) override;
+    api::CellWorldCommandOutcome set_scene_lifecycle(
+        const api::CellSetSceneLifecycleRequest& request) override;
+    api::CellWorldCommandOutcome grant_scene_visitor(
+        const api::CellGrantSceneVisitorRequest& request) override;
+    api::CellWorldCommandOutcome revoke_scene_visitor(
+        const api::CellRevokeSceneVisitorRequest& request) override;
+    scene::ScenePresenceOutcome enter_scene(
+        const api::CellEnterSceneRequest& request) override;
+    scene::SceneLeaveOutcome leave_scene(const api::CellLeaveSceneRequest& request) override;
+    scene::ScenePresenceOutcome heartbeat_scene(
+        const api::CellHeartbeatSceneRequest& request) override;
+    scene::SceneMessageOutcome send_scene_message(
+        const api::CellSendSceneMessageRequest& request) override;
+    Result<scene::SceneView> get_scene(const api::CellSceneReadRequest& request) override;
+    Result<std::vector<scene::SceneView>> list_scenes(
+        const api::CellSceneListRequest& request) override;
+    Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
+        const api::CellSceneReadRequest& request) override;
+    Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
+        const api::CellSceneReadRequest& request) override;
+    Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
+        const api::CellSceneReadRequest& request) override;
+    Result<scene::SceneMessagePage> list_scene_messages(
+        const api::CellSceneMessageReadRequest& request) override;
     Result<api::CellAuthority> authority(const cell::StreamKey& stream,
                                          oly::PrincipalId reader,
                                          std::uint64_t required_permissions) override;

@@ -131,6 +131,17 @@ std::optional<world::WorldEffectKind> expected_effect_kind_for_action(std::strin
     if (action == world_owner_add_action) return world::WorldEffectKind::owner_added;
     if (action == world_owner_remove_action) return world::WorldEffectKind::owner_removed;
     if (action == world_lifecycle_action) return world::WorldEffectKind::lifecycle_changed;
+    if (action == world_scene_create_action) return world::WorldEffectKind::scene_created;
+    if (action == world_scene_update_action) return world::WorldEffectKind::scene_updated;
+    if (action == world_scene_lifecycle_action) {
+        return world::WorldEffectKind::scene_lifecycle_changed;
+    }
+    if (action == world_scene_visitor_grant_action) {
+        return world::WorldEffectKind::scene_visitor_granted;
+    }
+    if (action == world_scene_visitor_revoke_action) {
+        return world::WorldEffectKind::scene_visitor_revoked;
+    }
     return std::nullopt;
 }
 
@@ -176,6 +187,8 @@ Result<WorldCommandResult> world_command_result_from(cell::Receipt receipt,
     result.effect = std::move(*effect);
     return result;
 }
+
+} // namespace
 
 WorldCommandOutcome execute_world_command(const CellServiceOptions& options,
                                           cell::PostgresCellStore& store,
@@ -282,8 +295,6 @@ WorldCommandOutcome execute_world_command(const CellServiceOptions& options,
                             std::to_string(options.max_append_attempts) + " attempts";
     return cell::NotCommitted{std::move(last_conflict)};
 }
-
-} // namespace
 
 WorldCreateOutcome execute_create_world(const CellServiceOptions& options,
                                         cell::PostgresCellStore& store,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "oly/cell/store.hpp"
+#include "oly/scene/store.hpp"
 #include "oly/world/store.hpp"
 
 #include <cstdint>
@@ -197,7 +198,7 @@ class PostgresCellStore final : public CellStore, public TaskStore, public TaskR
                                 public TaskInstallSuccessorProposalStore, public TaskInstallSuccessorStore,
                                 public TaskInstallSuccessorRecoveryReader,
                                 public TaskInstallSuccessorInstallationReader,
-                                public world::WorldStore {
+                                public world::WorldStore, public scene::SceneStore {
 public:
     // Connects immediately and (by default) verifies schema candidate 0001.
     static Result<std::unique_ptr<PostgresCellStore>> open(PostgresStoreOptions options);
@@ -357,6 +358,29 @@ public:
                                                           PrincipalId reader) override;
     Result<std::vector<world::GrantView>> list_world_grants(const world::WorldKey& key,
                                                              PrincipalId reader) override;
+
+    // Scene / co-presence store (migration 0018). Control-plane mutations ride
+    // world_commit; data-plane writes validate the world partition ACTIVE(epoch)
+    // and reuse command identity/digest replay semantics. Heartbeats update only
+    // the presence lease row and never advance the world stream head.
+    scene::ScenePresenceOutcome enter_scene(const scene::SceneEnterRequest& request) override;
+    scene::ScenePresenceOutcome heartbeat_scene(const scene::SceneHeartbeatRequest& request) override;
+    scene::SceneLeaveOutcome leave_scene(const scene::SceneLeaveRequest& request) override;
+    scene::SceneMessageOutcome send_scene_message(
+        const scene::SceneMessageSendRequest& request) override;
+    Result<scene::SceneView> get_scene(const scene::SceneKey& key,
+                                       PrincipalId reader) override;
+    Result<std::vector<scene::SceneView>> list_scenes(const world::WorldKey& key,
+                                                      PrincipalId reader) override;
+    Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
+        const scene::SceneKey& key, PrincipalId reader) override;
+    Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
+        const scene::SceneKey& key, PrincipalId reader) override;
+    Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
+        const scene::SceneKey& key, PrincipalId reader) override;
+    Result<scene::SceneMessagePage> list_scene_messages(
+        const scene::SceneKey& key, PrincipalId reader, std::uint64_t after_seq,
+        std::uint32_t limit, std::uint32_t max_bytes) override;
 
 private:
     Result<std::optional<TaskInstallCandidate>> observe_candidate(

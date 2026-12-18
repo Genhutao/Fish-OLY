@@ -156,6 +156,16 @@ Error pg_error(const PGresult* result) {
             code = "world.role_revision_conflict";
         } else if (message.find("worlds_pkey") != std::string::npos) {
             code = "world.exists";
+        } else if (message.find("scenes_pkey") != std::string::npos) {
+            code = "scene.exists";
+        } else if (message.find("scene_visitor_grants_pkey") != std::string::npos) {
+            code = "scene.visitor_exists";
+        } else if (message.find("scene_participants_pkey") != std::string::npos) {
+            code = "scene.participant_exists";
+        } else if (message.find("scene_presence_pkey") != std::string::npos) {
+            code = "scene.presence_exists";
+        } else if (message.find("scene_messages_") != std::string::npos) {
+            code = "scene.identity_conflict";
         }
     } else if (state == "23503" || state == "23514" || state == "23502") {
         code = "cell.constraint_violation";
@@ -166,7 +176,8 @@ Error pg_error(const PGresult* result) {
     } else if (state == "22001" || state == "22003" || state == "22P02") {
         code = "cell.invalid_value";
     } else if (state == "P0001") {
-        if (message.rfind("cell.", 0) == 0 || message.rfind("world.", 0) == 0) {
+        if (message.rfind("cell.", 0) == 0 || message.rfind("world.", 0) == 0 ||
+            message.rfind("scene.", 0) == 0) {
             code = message;
         } else if (message == "invalid issuer generation/window") {
             code = "cell.invalid_issuer_window";
@@ -8699,6 +8710,430 @@ StreamKey world_control_stream(const world::WorldKey& key) {
     return StreamKey{key.tenant, world::world_stream_id(key.world)};
 }
 
+constexpr const char* kSceneSchemaCheckSql =
+    "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=18 "
+    "AND candidate='0018_scenes')";
+
+Result<void> require_scene_schema(PgConn& conn) {
+    auto row = simple_query(conn, kSceneSchemaCheckSql);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "scene schema check returned no row"));
+    }
+    auto ready = bool_at(row->get(), 0, 0);
+    if (!ready) return unexpected(ready.error());
+    if (!*ready) {
+        return unexpected(err("cell.schema_upgrade_required", "scenes require migration 0018"));
+    }
+    return {};
+}
+
+bool is_scene_mutation(const world::WorldMutation& mutation) {
+    return std::holds_alternative<world::CreateSceneMutation>(mutation) ||
+           std::holds_alternative<world::UpdateSceneMutation>(mutation) ||
+           std::holds_alternative<world::SetSceneLifecycleMutation>(mutation) ||
+           std::holds_alternative<world::IssueSceneVisitorMutation>(mutation) ||
+           std::holds_alternative<world::RevokeSceneVisitorMutation>(mutation);
+}
+
+Result<void> validate_scene_key(const scene::SceneKey& key) {
+    if (key.tenant.is_nil() || key.world.is_nil() || key.scene.is_nil()) {
+        return unexpected(err("scene.invalid_scene"));
+    }
+    return {};
+}
+
+Result<void> validate_scene_guard(const scene::SceneKey& key,
+                                  const scene::SceneWriteGuard& guard) {
+    if (key.tenant.is_nil() || key.world.is_nil()) {
+        return unexpected(err("scene.invalid_scene"));
+    }
+    const PartitionId expected =
+        partition_for(world_control_stream(world::WorldKey{key.tenant, key.world}));
+    if (guard.partition != expected || guard.owner_epoch.value <= 0 ||
+        guard.owner_cell.is_nil()) {
+        return unexpected(err("cell.stale_owner"));
+    }
+    return {};
+}
+
+Result<void> lock_scene_partition(PgConn& conn, const scene::SceneWriteGuard& guard) {
+    Params params;
+    params.add_i32(static_cast<std::int32_t>(guard.partition.value));
+    auto owner = exec_params(conn, kPartitionLockSql, params);
+    if (!owner) return unexpected(owner.error());
+    if (PQntuples(*owner) != 1) return unexpected(err("cell.partition_missing"));
+    auto cell_id = id_at<CellId>(owner->get(), 0, 0);
+    auto epoch = i64_at(owner->get(), 0, 1);
+    auto phase = partition_phase_from(text_at(owner->get(), 0, 2));
+    if (!cell_id) return unexpected(cell_id.error());
+    if (!epoch) return unexpected(epoch.error());
+    if (!phase) return unexpected(err("cell.storage_corrupt", "unknown partition phase"));
+    if (*phase != PartitionPhase::active || *epoch != guard.owner_epoch.value ||
+        *cell_id != guard.owner_cell) {
+        return unexpected(err("cell.stale_owner"));
+    }
+    return {};
+}
+
+Result<void> validate_scene_command(const scene::SceneKey& key, PrincipalId principal,
+                                    const CommandKey& command, std::string_view action) {
+    if (key.tenant.is_nil() || key.world.is_nil() || key.scene.is_nil() ||
+        principal.is_nil()) {
+        return unexpected(err("scene.invalid_scene"));
+    }
+    const StreamKey expected = world_control_stream(world::WorldKey{key.tenant, key.world});
+    if (command.resource != expected || command.principal != principal ||
+        command.action != action || command.command.is_nil()) {
+        return unexpected(err("scene.invalid_command"));
+    }
+    return {};
+}
+
+Result<void> validate_scene_digest(const RequestDigest& digest) {
+    if (digest.version != request_digest_version || digest.hash.is_nil()) {
+        return unexpected(err("scene.invalid_command"));
+    }
+    return {};
+}
+
+enum class SceneRowLock { none, share, update };
+
+constexpr const char* kSceneSelectColumns =
+    "scene_id, partition_id, title, capacity, lifecycle::text, revision, next_message_seq, "
+    "created_at_ms, created_by, updated_at_ms, updated_by";
+
+Result<scene::SceneView> parse_scene_view_row(const PGresult* result, int row,
+                                              const scene::SceneKey& key,
+                                              std::int64_t expected_partition) {
+    auto scene_id = id_at<scene::SceneId>(result, row, 0);
+    auto partition = i64_at(result, row, 1);
+    const std::string title = text_at(result, row, 2);
+    auto capacity = i64_at(result, row, 3);
+    auto lifecycle = lifecycle_from(text_at(result, row, 4));
+    auto revision = i64_at(result, row, 5);
+    auto next_seq = i64_at(result, row, 6);
+    auto created_at = i64_at(result, row, 7);
+    auto created_by = id_at<PrincipalId>(result, row, 8);
+    auto updated_at = i64_at(result, row, 9);
+    auto updated_by = id_at<PrincipalId>(result, row, 10);
+    if (!scene_id) return unexpected(scene_id.error());
+    if (!partition) return unexpected(partition.error());
+    if (!capacity) return unexpected(capacity.error());
+    if (!revision) return unexpected(revision.error());
+    if (!next_seq) return unexpected(next_seq.error());
+    if (!created_at) return unexpected(created_at.error());
+    if (!created_by) return unexpected(created_by.error());
+    if (!updated_at) return unexpected(updated_at.error());
+    if (!updated_by) return unexpected(updated_by.error());
+    if (*scene_id != key.scene || *partition != expected_partition ||
+        !scene::valid_scene_title(title) ||
+        *capacity < static_cast<std::int64_t>(scene::min_scene_capacity) ||
+        *capacity > static_cast<std::int64_t>(scene::max_scene_capacity) ||
+        !lifecycle || *revision <= 0 || *next_seq < 0 || *created_at < 0 ||
+        created_by->is_nil() || *updated_at < 0 || updated_by->is_nil()) {
+        return unexpected(err("cell.storage_corrupt", "invalid scene row"));
+    }
+    scene::SceneView view;
+    view.key = key;
+    view.title = title;
+    view.capacity = static_cast<std::uint32_t>(*capacity);
+    view.lifecycle = *lifecycle;
+    view.revision = static_cast<std::uint64_t>(*revision);
+    view.next_message_seq = static_cast<std::uint64_t>(*next_seq);
+    view.created_at = UnixMillis{*created_at};
+    view.created_by = *created_by;
+    view.updated_at = UnixMillis{*updated_at};
+    view.updated_by = *updated_by;
+    return view;
+}
+
+Result<scene::SceneView> load_scene_row(PgConn& conn, const scene::SceneKey& key,
+                                        std::int64_t expected_partition, SceneRowLock lock) {
+    std::string sql = "SELECT ";
+    sql += kSceneSelectColumns;
+    sql += " FROM oly_cell.scenes WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3";
+    if (lock == SceneRowLock::share) sql += " FOR SHARE";
+    else if (lock == SceneRowLock::update) sql += " FOR UPDATE";
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    auto row = exec_params(conn, sql.c_str(), params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return unexpected(err("scene.not_found"));
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate scene row"));
+    }
+    return parse_scene_view_row(row->get(), 0, key, expected_partition);
+}
+
+Result<void> require_scene_world_row(PgConn& conn, const world::WorldKey& key) {
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    auto row = exec_params(conn,
+        "SELECT partition_id FROM oly_cell.worlds WHERE tenant_id = $1 AND world_id = $2",
+        params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return unexpected(err("world.not_found"));
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate world row"));
+    }
+    auto partition = i64_at(row->get(), 0, 0);
+    if (!partition) return unexpected(partition.error());
+    if (*partition !=
+        static_cast<std::int64_t>(partition_for(world_control_stream(key)).value)) {
+        return unexpected(err("cell.storage_corrupt", "world partition binding mismatch"));
+    }
+    return {};
+}
+
+Result<scene::ScenePermissionMask> read_scene_visitor_permissions(
+    PgConn& conn, const scene::SceneKey& key, PrincipalId principal, UnixMillis now) {
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    params.add_id(principal);
+    params.add_i64(now.value);
+    auto rows = exec_params(conn,
+        "SELECT permissions FROM oly_cell.scene_visitor_grants "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND principal_id = $4 "
+        "AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms > $5) "
+        "ORDER BY grant_id LIMIT 1025",
+        params);
+    if (!rows) return unexpected(rows.error());
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(scene::max_scene_list_rows)) {
+        return unexpected(err("scene.read_limit_exceeded",
+                              "active scene visitor grants exceed bound"));
+    }
+    scene::ScenePermissionMask mask = 0;
+    for (int i = 0; i < count; ++i) {
+        auto permissions = i64_at(rows->get(), i, 0);
+        if (!permissions) return unexpected(permissions.error());
+        if (*permissions <= 0 ||
+            !scene::valid_scene_permission_mask(
+                static_cast<scene::ScenePermissionMask>(*permissions))) {
+            return unexpected(err("cell.storage_corrupt", "invalid scene visitor permission row"));
+        }
+        mask |= static_cast<scene::ScenePermissionMask>(*permissions);
+    }
+    return mask;
+}
+
+Result<void> require_scene_enter_access(PgConn& conn, const scene::SceneKey& key,
+                                        PrincipalId principal, UnixMillis now,
+                                        scene::ScenePermissionMask visitor_required) {
+    auto access = read_world_actor_access(conn, world::WorldKey{key.tenant, key.world},
+                                          principal, now);
+    if (!access) return unexpected(access.error());
+    if (world::has_world_permission(access->effective, world::perm_enter_scene)) return {};
+    auto visitor = read_scene_visitor_permissions(conn, key, principal, now);
+    if (!visitor) return unexpected(visitor.error());
+    if ((*visitor & visitor_required) == 0) {
+        return unexpected(err("scene.permission_denied"));
+    }
+    return {};
+}
+
+Result<void> require_scene_world_access(PgConn& conn, const world::WorldKey& key,
+                                        PrincipalId reader, UnixMillis now,
+                                        world::PermissionMask allowed) {
+    auto world_ok = require_scene_world_row(conn, key);
+    if (!world_ok) return unexpected(world_ok.error());
+    auto access = read_world_actor_access(conn, key, reader, now);
+    if (!access) return unexpected(access.error());
+    if ((access->effective & allowed) == 0) {
+        return unexpected(err("scene.permission_denied"));
+    }
+    return {};
+}
+
+Result<void> require_scene_read_access(PgConn& conn, const scene::SceneKey& key,
+                                       PrincipalId reader, UnixMillis now) {
+    const world::PermissionMask world_scene_read =
+        world::perm_read_world | world::perm_create_scene | world::perm_enter_scene;
+    auto world_ok = require_scene_world_access(
+        conn, world::WorldKey{key.tenant, key.world}, reader, now, world_scene_read);
+    if (world_ok) return {};
+    if (world_ok.error().code != "scene.permission_denied") {
+        return unexpected(world_ok.error());
+    }
+    auto visitor = read_scene_visitor_permissions(conn, key, reader, now);
+    if (!visitor) return unexpected(visitor.error());
+    if ((*visitor & (scene::scene_perm_view | scene::scene_perm_enter)) == 0) {
+        return unexpected(err("scene.permission_denied"));
+    }
+    return {};
+}
+
+struct SceneParticipantRow {
+    bool present{};
+    CommandId join_command;
+    std::int64_t join_digest_version{};
+    ContentId join_digest_hash;
+    std::int64_t joined_at_ms{};
+    std::optional<CommandId> left_command;
+    std::optional<std::int64_t> left_digest_version;
+    std::optional<ContentId> left_digest_hash;
+    std::optional<std::int64_t> left_at_ms;
+    std::int64_t updated_at_ms{};
+};
+
+Result<std::optional<SceneParticipantRow>> read_scene_participant(
+    PgConn& conn, const scene::SceneKey& key, PrincipalId principal, bool for_update) {
+    std::string sql =
+        "SELECT state::text, join_command_id, join_digest_version, join_digest_hash, "
+        "joined_at_ms, left_command_id, left_digest_version, left_digest_hash, left_at_ms, "
+        "updated_at_ms FROM oly_cell.scene_participants "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND principal_id = $4";
+    if (for_update) sql += " FOR UPDATE";
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    params.add_id(principal);
+    auto row = exec_params(conn, sql.c_str(), params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return std::optional<SceneParticipantRow>{};
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate scene participant row"));
+    }
+    const PGresult* r = row->get();
+    const std::string state = text_at(r, 0, 0);
+    auto join_command = id_at<CommandId>(r, 0, 1);
+    auto join_digest_version = i64_at(r, 0, 2);
+    auto join_digest_hash = content_at(r, 0, 3);
+    auto joined_at = i64_at(r, 0, 4);
+    auto updated_at = i64_at(r, 0, 9);
+    if (!join_command) return unexpected(join_command.error());
+    if (!join_digest_version) return unexpected(join_digest_version.error());
+    if (!join_digest_hash) return unexpected(join_digest_hash.error());
+    if (!joined_at) return unexpected(joined_at.error());
+    if (!updated_at) return unexpected(updated_at.error());
+    if ((state != "present" && state != "left") || join_command->is_nil() ||
+        *join_digest_version <= 0 || join_digest_hash->is_nil() || *joined_at < 0 ||
+        *updated_at < 0) {
+        return unexpected(err("cell.storage_corrupt", "invalid scene participant row"));
+    }
+    SceneParticipantRow out;
+    out.present = state == "present";
+    out.join_command = *join_command;
+    out.join_digest_version = *join_digest_version;
+    out.join_digest_hash = *join_digest_hash;
+    out.joined_at_ms = *joined_at;
+    out.updated_at_ms = *updated_at;
+    if (out.present) {
+        for (int col = 5; col <= 8; ++col) {
+            if (!PQgetisnull(r, 0, col)) {
+                return unexpected(err("cell.storage_corrupt",
+                                      "present scene participant has leave evidence"));
+            }
+        }
+    } else {
+        if (PQgetisnull(r, 0, 5) || PQgetisnull(r, 0, 6) || PQgetisnull(r, 0, 7) ||
+            PQgetisnull(r, 0, 8)) {
+            return unexpected(err("cell.storage_corrupt",
+                                  "left scene participant lacks leave evidence"));
+        }
+        auto left_command = id_at<CommandId>(r, 0, 5);
+        auto left_digest_version = i64_at(r, 0, 6);
+        auto left_digest_hash = content_at(r, 0, 7);
+        auto left_at = i64_at(r, 0, 8);
+        if (!left_command) return unexpected(left_command.error());
+        if (!left_digest_version) return unexpected(left_digest_version.error());
+        if (!left_digest_hash) return unexpected(left_digest_hash.error());
+        if (!left_at) return unexpected(left_at.error());
+        if (left_command->is_nil() || *left_digest_version <= 0 ||
+            left_digest_hash->is_nil() || *left_at < *joined_at ||
+            *updated_at < *left_at) {
+            return unexpected(err("cell.storage_corrupt", "invalid scene participant row"));
+        }
+        out.left_command = *left_command;
+        out.left_digest_version = *left_digest_version;
+        out.left_digest_hash = *left_digest_hash;
+        out.left_at_ms = *left_at;
+    }
+    return std::optional<SceneParticipantRow>{std::move(out)};
+}
+
+struct ScenePresenceRow {
+    std::uint64_t generation{};
+    std::int64_t last_heartbeat_ms{};
+    std::int64_t expires_at_ms{};
+    std::optional<CommandId> last_heartbeat_command;
+    std::optional<std::int64_t> last_heartbeat_digest_version;
+    std::optional<ContentId> last_heartbeat_digest_hash;
+};
+
+Result<std::optional<ScenePresenceRow>> read_scene_presence(
+    PgConn& conn, const scene::SceneKey& key, PrincipalId principal, bool for_update) {
+    std::string sql =
+        "SELECT generation, last_heartbeat_ms, expires_at_ms, last_heartbeat_command_id, "
+        "last_heartbeat_digest_version, last_heartbeat_digest_hash "
+        "FROM oly_cell.scene_presence "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND principal_id = $4";
+    if (for_update) sql += " FOR UPDATE";
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    params.add_id(principal);
+    auto row = exec_params(conn, sql.c_str(), params);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) == 0) return std::optional<ScenePresenceRow>{};
+    if (PQntuples(*row) != 1) {
+        return unexpected(err("cell.storage_corrupt", "duplicate scene presence row"));
+    }
+    const PGresult* r = row->get();
+    auto generation = i64_at(r, 0, 0);
+    auto last_heartbeat = i64_at(r, 0, 1);
+    auto expires = i64_at(r, 0, 2);
+    if (!generation) return unexpected(generation.error());
+    if (!last_heartbeat) return unexpected(last_heartbeat.error());
+    if (!expires) return unexpected(expires.error());
+    if (*generation <= 0 || *last_heartbeat < 0 || *expires <= *last_heartbeat) {
+        return unexpected(err("cell.storage_corrupt", "invalid scene presence row"));
+    }
+    ScenePresenceRow out;
+    out.generation = static_cast<std::uint64_t>(*generation);
+    out.last_heartbeat_ms = *last_heartbeat;
+    out.expires_at_ms = *expires;
+    const bool null_command = PQgetisnull(r, 0, 3);
+    const bool null_version = PQgetisnull(r, 0, 4);
+    const bool null_hash = PQgetisnull(r, 0, 5);
+    if (!(null_command && null_version && null_hash)) {
+        if (null_command || null_version || null_hash) {
+            return unexpected(err("cell.storage_corrupt",
+                                  "partial scene heartbeat replay evidence"));
+        }
+        auto command_id = id_at<CommandId>(r, 0, 3);
+        auto digest_version = i64_at(r, 0, 4);
+        auto digest_hash = content_at(r, 0, 5);
+        if (!command_id) return unexpected(command_id.error());
+        if (!digest_version) return unexpected(digest_version.error());
+        if (!digest_hash) return unexpected(digest_hash.error());
+        if (command_id->is_nil() || *digest_version <= 0 || digest_hash->is_nil()) {
+            return unexpected(err("cell.storage_corrupt",
+                                  "invalid scene heartbeat replay evidence"));
+        }
+        out.last_heartbeat_command = *command_id;
+        out.last_heartbeat_digest_version = *digest_version;
+        out.last_heartbeat_digest_hash = *digest_hash;
+    }
+    return std::optional<ScenePresenceRow>{std::move(out)};
+}
+
+Result<std::int64_t> scene_lease_expiry(std::int64_t now, std::int64_t ttl_ms) {
+    if (now < 0 || ttl_ms <= 0 ||
+        now > std::numeric_limits<std::int64_t>::max() - ttl_ms) {
+        return unexpected(err("scene.invalid_lease_ttl"));
+    }
+    return now + ttl_ms;
+}
+
 const char* world_head_lifecycle_text(Lifecycle lifecycle) {
     // A frozen world keeps the control stream ACTIVE so lifecycle mutations can still be
     // admitted; the world row remains authoritative for frozen/active semantics.
@@ -8806,6 +9241,60 @@ Result<void> validate_world_mutation_shape(const world::WorldMutation& mutation)
         }
         return unexpected(err("world.invalid_lifecycle"));
     }
+    if (const auto* create = std::get_if<world::CreateSceneMutation>(&mutation)) {
+        if (create->scene.is_nil()) return unexpected(err("scene.invalid_scene"));
+        if (!scene::valid_scene_title(create->title)) {
+            return unexpected(err("scene.invalid_title"));
+        }
+        if (!scene::valid_scene_capacity(create->capacity)) {
+            return unexpected(err("scene.invalid_capacity"));
+        }
+        return {};
+    }
+    if (const auto* update = std::get_if<world::UpdateSceneMutation>(&mutation)) {
+        if (update->scene.is_nil()) return unexpected(err("scene.invalid_scene"));
+        if (!scene::valid_scene_title(update->title)) {
+            return unexpected(err("scene.invalid_title"));
+        }
+        if (!scene::valid_scene_capacity(update->capacity)) {
+            return unexpected(err("scene.invalid_capacity"));
+        }
+        if (update->expected_revision == 0 ||
+            update->expected_revision >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return unexpected(err("scene.invalid_revision"));
+        }
+        return {};
+    }
+    if (const auto* lifecycle = std::get_if<world::SetSceneLifecycleMutation>(&mutation)) {
+        if (lifecycle->scene.is_nil()) return unexpected(err("scene.invalid_scene"));
+        switch (lifecycle->lifecycle) {
+        case Lifecycle::active:
+        case Lifecycle::frozen:
+        case Lifecycle::archived:
+            return {};
+        }
+        return unexpected(err("scene.invalid_lifecycle"));
+    }
+    if (const auto* grant = std::get_if<world::IssueSceneVisitorMutation>(&mutation)) {
+        if (grant->grant.is_nil() || grant->scene.is_nil() ||
+            grant->principal.is_nil()) {
+            return unexpected(err("scene.invalid_visitor"));
+        }
+        if (!scene::valid_scene_permission_mask(grant->permissions)) {
+            return unexpected(err("scene.invalid_visitor_permissions"));
+        }
+        if (grant->expires_at && grant->expires_at->value < 0) {
+            return unexpected(err("scene.invalid_visitor_expiry"));
+        }
+        return {};
+    }
+    if (const auto* revoke = std::get_if<world::RevokeSceneVisitorMutation>(&mutation)) {
+        if (revoke->grant.is_nil() || revoke->scene.is_nil()) {
+            return unexpected(err("scene.invalid_visitor"));
+        }
+        return {};
+    }
     return unexpected(err("world.invalid_mutation"));
 }
 
@@ -8823,6 +9312,16 @@ world::WorldEffectKind expected_world_effect_kind(const world::WorldMutation& mu
                 return world::WorldEffectKind::owner_added;
             } else if constexpr (std::is_same_v<T, world::RemoveOwnerMutation>) {
                 return world::WorldEffectKind::owner_removed;
+            } else if constexpr (std::is_same_v<T, world::CreateSceneMutation>) {
+                return world::WorldEffectKind::scene_created;
+            } else if constexpr (std::is_same_v<T, world::UpdateSceneMutation>) {
+                return world::WorldEffectKind::scene_updated;
+            } else if constexpr (std::is_same_v<T, world::SetSceneLifecycleMutation>) {
+                return world::WorldEffectKind::scene_lifecycle_changed;
+            } else if constexpr (std::is_same_v<T, world::IssueSceneVisitorMutation>) {
+                return world::WorldEffectKind::scene_visitor_granted;
+            } else if constexpr (std::is_same_v<T, world::RevokeSceneVisitorMutation>) {
+                return world::WorldEffectKind::scene_visitor_revoked;
             } else {
                 return world::WorldEffectKind::lifecycle_changed;
             }
@@ -9288,6 +9787,10 @@ world::WorldCommandOutcome PostgresCellStore::world_commit(const world::WorldCom
 
     auto schema = require_world_schema(conn);
     if (!schema) return reject(schema.error());
+    if (is_scene_mutation(request.mutation)) {
+        auto scene_schema = require_scene_schema(conn);
+        if (!scene_schema) return reject(scene_schema.error());
+    }
 
     const PartitionId partition = partition_for(stream);
     const std::int32_t partition_id = static_cast<std::int32_t>(partition.value);
@@ -9789,6 +10292,262 @@ world::WorldCommandOutcome PostgresCellStore::world_commit(const world::WorldCom
         effect.lifecycle = set->lifecycle;
         state_changed = true;
         policy_changed = true;
+    } else if (const auto* create = std::get_if<world::CreateSceneMutation>(&request.mutation)) {
+        Params insert;
+        insert.add_id(world_key.tenant);
+        insert.add_id(world_key.world);
+        insert.add_id(create->scene);
+        insert.add_i32(partition_id);
+        insert.add(create->title);
+        insert.add_i32(static_cast<std::int32_t>(create->capacity));
+        insert.add_i64(*now);
+        insert.add_id(key.principal);
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.scenes (tenant_id, world_id, scene_id, partition_id, title, "
+            "capacity, lifecycle, revision, next_message_seq, created_at_ms, created_by, "
+            "updated_at_ms, updated_by) VALUES ($1, $2, $3, $4, $5, $6, "
+            "'active'::oly_cell.lifecycle, 1, 0, $7, $8, $7, $8)", insert);
+        if (!inserted) {
+            if (inserted.error().code == "scene.exists" ||
+                inserted.error().message.find("scenes_pkey") != std::string::npos) {
+                return reject(err("scene.exists"));
+            }
+            return reject(inserted.error());
+        }
+        event.kind = world::WorldEventKind::scene_created;
+        event.scene_id = create->scene;
+        event.scene_title = create->title;
+        event.scene_capacity = create->capacity;
+        event.scene_revision = 1;
+        event.to_lifecycle = Lifecycle::active;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.scene.created";
+        effect.kind = world::WorldEffectKind::scene_created;
+        effect.scene_id = create->scene;
+        effect.scene_title = create->title;
+        effect.scene_capacity = create->capacity;
+        effect.scene_revision = 1;
+        effect.lifecycle = Lifecycle::active;
+    } else if (const auto* update = std::get_if<world::UpdateSceneMutation>(&request.mutation)) {
+        auto scene_row = load_scene_row(
+            conn, scene::SceneKey{world_key.tenant, world_key.world, update->scene},
+            static_cast<std::int64_t>(partition_id), SceneRowLock::update);
+        if (!scene_row) return reject(scene_row.error());
+        if (scene_row->lifecycle != Lifecycle::active) {
+            return reject(err("scene.lifecycle_denied"));
+        }
+        if (scene_row->revision != update->expected_revision) {
+            return reject(err("scene.version_conflict"));
+        }
+        if (scene_row->revision ==
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return reject(err("scene.revision_exhausted"));
+        }
+        const std::uint64_t next_revision = scene_row->revision + 1;
+        Params params;
+        params.add_id(world_key.tenant);
+        params.add_id(world_key.world);
+        params.add_id(update->scene);
+        params.add(update->title);
+        params.add_i32(static_cast<std::int32_t>(update->capacity));
+        params.add_i64(static_cast<std::int64_t>(next_revision));
+        params.add_i64(*now);
+        params.add_id(key.principal);
+        params.add_i64(static_cast<std::int64_t>(update->expected_revision));
+        auto updated = exec_params(conn,
+            "UPDATE oly_cell.scenes SET title = $4, capacity = $5, revision = $6, "
+            "updated_at_ms = $7, updated_by = $8 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND revision = $9 "
+            "RETURNING revision", params);
+        if (!updated) return reject(updated.error());
+        if (PQntuples(*updated) != 1) {
+            return reject(err("cell.storage_corrupt", "scene update affected unexpected rows"));
+        }
+        auto stored_revision = i64_at(updated->get(), 0, 0);
+        if (!stored_revision) return reject(stored_revision.error());
+        if (static_cast<std::uint64_t>(*stored_revision) != next_revision) {
+            return reject(err("cell.storage_corrupt", "scene revision update mismatch"));
+        }
+        event.kind = world::WorldEventKind::scene_updated;
+        event.scene_id = update->scene;
+        event.scene_title = update->title;
+        event.scene_capacity = update->capacity;
+        event.scene_revision = next_revision;
+        event.to_lifecycle = scene_row->lifecycle;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.scene.updated";
+        effect.kind = world::WorldEffectKind::scene_updated;
+        effect.scene_id = update->scene;
+        effect.scene_title = update->title;
+        effect.scene_capacity = update->capacity;
+        effect.scene_revision = next_revision;
+        effect.lifecycle = scene_row->lifecycle;
+    } else if (const auto* set_scene =
+                   std::get_if<world::SetSceneLifecycleMutation>(&request.mutation)) {
+        auto scene_row = load_scene_row(
+            conn, scene::SceneKey{world_key.tenant, world_key.world, set_scene->scene},
+            static_cast<std::int64_t>(partition_id), SceneRowLock::update);
+        if (!scene_row) return reject(scene_row.error());
+        if (scene_row->lifecycle == Lifecycle::archived) {
+            return reject(err("scene.lifecycle_denied"));
+        }
+        if (scene_row->lifecycle == set_scene->lifecycle) {
+            return reject(err("scene.lifecycle_unchanged"));
+        }
+        if (!world::legal_world_lifecycle_transition(scene_row->lifecycle,
+                                                     set_scene->lifecycle)) {
+            return reject(err("scene.lifecycle_denied"));
+        }
+        // Lifecycle transitions update metadata audit fields but do not change the
+        // optimistic-concurrency revision, which tracks title/capacity edits.
+        Params params;
+        params.add_id(world_key.tenant);
+        params.add_id(world_key.world);
+        params.add_id(set_scene->scene);
+        params.add(text_of(set_scene->lifecycle));
+        params.add_i64(*now);
+        params.add_id(key.principal);
+        params.add_i64(static_cast<std::int64_t>(scene_row->revision));
+        auto updated = exec_params(conn,
+            "UPDATE oly_cell.scenes SET lifecycle = $4::oly_cell.lifecycle, "
+            "updated_at_ms = $5, updated_by = $6 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND revision = $7 "
+            "RETURNING lifecycle::text, revision", params);
+        if (!updated) return reject(updated.error());
+        if (PQntuples(*updated) != 1) {
+            return reject(err("cell.storage_corrupt",
+                              "scene lifecycle update affected unexpected rows"));
+        }
+        auto stored_lifecycle = lifecycle_from(text_at(updated->get(), 0, 0));
+        auto stored_revision = i64_at(updated->get(), 0, 1);
+        if (!stored_lifecycle) {
+            return reject(err("cell.storage_corrupt", "unknown stored scene lifecycle"));
+        }
+        if (!stored_revision) return reject(stored_revision.error());
+        if (*stored_lifecycle != set_scene->lifecycle ||
+            static_cast<std::uint64_t>(*stored_revision) != scene_row->revision) {
+            return reject(err("cell.storage_corrupt", "scene lifecycle update mismatch"));
+        }
+        event.kind = world::WorldEventKind::scene_lifecycle_changed;
+        event.scene_id = set_scene->scene;
+        event.from_lifecycle = scene_row->lifecycle;
+        event.to_lifecycle = set_scene->lifecycle;
+        event.scene_revision = scene_row->revision;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.scene.lifecycle_changed";
+        effect.kind = world::WorldEffectKind::scene_lifecycle_changed;
+        effect.scene_id = set_scene->scene;
+        effect.scene_revision = scene_row->revision;
+        effect.lifecycle = set_scene->lifecycle;
+    } else if (const auto* grant =
+                   std::get_if<world::IssueSceneVisitorMutation>(&request.mutation)) {
+        auto scene_row = load_scene_row(
+            conn, scene::SceneKey{world_key.tenant, world_key.world, grant->scene},
+            static_cast<std::int64_t>(partition_id), SceneRowLock::update);
+        if (!scene_row) return reject(scene_row.error());
+        if (scene_row->lifecycle != Lifecycle::active) {
+            return reject(err("scene.lifecycle_denied"));
+        }
+        if (grant->expires_at && grant->expires_at->value <= *now) {
+            return reject(err("scene.invalid_visitor_expiry"));
+        }
+        Params existing_grant_params;
+        existing_grant_params.add_id(world_key.tenant);
+        existing_grant_params.add_id(world_key.world);
+        existing_grant_params.add_id(grant->grant);
+        auto existing_grant = exec_params(conn,
+            "SELECT 1 FROM oly_cell.scene_visitor_grants "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 FOR UPDATE",
+            existing_grant_params);
+        if (!existing_grant) return reject(existing_grant.error());
+        if (PQntuples(*existing_grant) != 0) return reject(err("scene.visitor_exists"));
+
+        Params insert;
+        insert.add_id(world_key.tenant);
+        insert.add_id(world_key.world);
+        insert.add_id(grant->scene);
+        insert.add_id(grant->grant);
+        insert.add_id(grant->principal);
+        insert.add_i64(static_cast<std::int64_t>(grant->permissions));
+        insert.add_id(key.principal);
+        insert.add_i64(*now);
+        if (grant->expires_at) insert.add_i64(grant->expires_at->value);
+        else insert.add_null();
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.scene_visitor_grants (tenant_id, world_id, scene_id, grant_id, "
+            "principal_id, permissions, issued_by, issued_at_ms, expires_at_ms, revoked_at_ms) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)", insert);
+        if (!inserted) {
+            if (inserted.error().code == "scene.visitor_exists" ||
+                inserted.error().message.find("scene_visitor_grants_pkey") !=
+                    std::string::npos) {
+                return reject(err("scene.visitor_exists"));
+            }
+            return reject(inserted.error());
+        }
+        event.kind = world::WorldEventKind::scene_visitor_granted;
+        event.scene_grant_id = grant->grant;
+        event.scene_id = grant->scene;
+        event.principal = grant->principal;
+        event.scene_permissions = grant->permissions;
+        event.scene_expires_at = grant->expires_at;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.scene.visitor_granted";
+        effect.kind = world::WorldEffectKind::scene_visitor_granted;
+        effect.scene_id = grant->scene;
+        effect.scene_grant_id = grant->grant;
+        effect.scene_permissions = grant->permissions;
+        effect.scene_expires_at = grant->expires_at;
+        effect.lifecycle = scene_row->lifecycle;
+    } else if (const auto* scene_revoke =
+                   std::get_if<world::RevokeSceneVisitorMutation>(&request.mutation)) {
+        Params lock;
+        lock.add_id(world_key.tenant);
+        lock.add_id(world_key.world);
+        lock.add_id(scene_revoke->grant);
+        auto grant_row = exec_params(conn,
+            "SELECT scene_id, revoked_at_ms FROM oly_cell.scene_visitor_grants "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 FOR UPDATE", lock);
+        if (!grant_row) return reject(grant_row.error());
+        if (PQntuples(*grant_row) == 0) return reject(err("scene.visitor_not_found"));
+        if (PQntuples(*grant_row) != 1) {
+            return reject(err("cell.storage_corrupt", "duplicate scene visitor grant"));
+        }
+        auto stored_scene = id_at<scene::SceneId>(grant_row->get(), 0, 0);
+        auto revoked_at = optional_i64_at(grant_row->get(), 0, 1);
+        if (!stored_scene) return reject(stored_scene.error());
+        if (!revoked_at) return reject(revoked_at.error());
+        if (*stored_scene != scene_revoke->scene) {
+            return reject(err("scene.visitor_not_found"));
+        }
+        if (*revoked_at) return reject(err("scene.visitor_already_revoked"));
+        Params revoke_update;
+        revoke_update.add_id(world_key.tenant);
+        revoke_update.add_id(world_key.world);
+        revoke_update.add_id(scene_revoke->grant);
+        revoke_update.add_i64(*now);
+        auto revoke_updated = exec_params(conn,
+            "UPDATE oly_cell.scene_visitor_grants SET revoked_at_ms = $4 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 "
+            "AND revoked_at_ms IS NULL RETURNING 1", revoke_update);
+        if (!revoke_updated) return reject(revoke_updated.error());
+        if (PQntuples(*revoke_updated) != 1) {
+            return reject(err("cell.storage_corrupt", "scene visitor grant revocation failed"));
+        }
+        event.kind = world::WorldEventKind::scene_visitor_revoked;
+        event.scene_grant_id = scene_revoke->grant;
+        event.scene_id = scene_revoke->scene;
+        event.actor = key.principal;
+        event.at = UnixMillis{*now};
+        fact_kind = "world.scene.visitor_revoked";
+        effect.kind = world::WorldEffectKind::scene_visitor_revoked;
+        effect.scene_id = scene_revoke->scene;
+        effect.scene_grant_id = scene_revoke->grant;
+        effect.lifecycle = *world_lifecycle;
     } else {
         return reject(err("world.invalid_mutation"));
     }
@@ -10267,6 +11026,1241 @@ Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
     return out;
+}
+
+scene::ScenePresenceOutcome PostgresCellStore::enter_scene(const scene::SceneEnterRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return NotCommitted{key_ok.error()};
+    auto command_ok = validate_scene_command(request.key, request.principal, request.command,
+                                             "scene.enter");
+    if (!command_ok) return NotCommitted{command_ok.error()};
+    auto digest_ok = validate_scene_digest(request.digest);
+    if (!digest_ok) return NotCommitted{digest_ok.error()};
+    if (!scene::valid_scene_lease_ttl_ms(request.ttl_ms)) {
+        return NotCommitted{err("scene.invalid_lease_ttl")};
+    }
+    auto guard_ok = validate_scene_guard(request.key, request.guard);
+    if (!guard_ok) return NotCommitted{guard_ok.error()};
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> scene::ScenePresenceOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> scene::ScenePresenceOutcome {
+        return UnknownCommit{request.command, std::move(error)};
+    };
+
+    auto schema = require_scene_schema(conn);
+    if (!schema) return reject(schema.error());
+    auto partition_ok = lock_scene_partition(conn, request.guard);
+    if (!partition_ok) return reject(partition_ok.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return reject(now_value.error());
+    const std::int64_t now = *now_value;
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, request.key, expected_partition, SceneRowLock::update);
+    if (!scene_row) return reject(scene_row.error());
+    if (scene_row->lifecycle != Lifecycle::active) return reject(err("scene.lifecycle_denied"));
+    auto allowed = require_scene_enter_access(conn, request.key, request.principal,
+                                              UnixMillis{now}, scene::scene_perm_enter);
+    if (!allowed) return reject(allowed.error());
+    auto expiry = scene_lease_expiry(now, request.ttl_ms);
+    if (!expiry) return reject(expiry.error());
+
+    auto participant = read_scene_participant(conn, request.key, request.principal, true);
+    if (!participant) return reject(participant.error());
+    auto presence = read_scene_presence(conn, request.key, request.principal, true);
+    if (!presence) return reject(presence.error());
+    const bool participant_exists = participant && participant->has_value();
+    const bool participant_present = participant_exists && (*participant)->present;
+    const bool presence_exists = presence && presence->has_value();
+
+    if (participant_present && presence_exists && (*presence)->expires_at_ms > now) {
+        if ((*participant)->join_command == request.command.command &&
+            (*participant)->join_digest_version ==
+                static_cast<std::int64_t>(request.digest.version) &&
+            (*participant)->join_digest_hash == request.digest.hash) {
+            scene::ScenePresenceResult result;
+            result.presence.key = request.key;
+            result.presence.principal = request.principal;
+            result.presence.generation = (*presence)->generation;
+            result.presence.last_heartbeat_at = UnixMillis{(*presence)->last_heartbeat_ms};
+            result.presence.expires_at = UnixMillis{(*presence)->expires_at_ms};
+            result.replayed = true;
+            auto attempt = try_commit(conn);
+            if (attempt.drop_connection) lease->drop_connection();
+            if (attempt.observation == PgCommitObservation::confirmed) return result;
+            if (attempt.observation == PgCommitObservation::not_committed) {
+                return NotCommitted{std::move(attempt.error)};
+            }
+            return unknown(std::move(attempt.error));
+        }
+        if ((*participant)->join_command == request.command.command) {
+            return reject(err("cell.identity_conflict"));
+        }
+        return reject(err("scene.already_present"));
+    }
+
+    {
+        Params count_params;
+        count_params.add_id(request.key.tenant);
+        count_params.add_id(request.key.world);
+        count_params.add_id(request.key.scene);
+        count_params.add_id(request.principal);
+        count_params.add_i64(now);
+        auto counted = exec_params(conn,
+            "SELECT count(*) FROM oly_cell.scene_participants p "
+            "WHERE p.tenant_id = $1 AND p.world_id = $2 AND p.scene_id = $3 "
+            "AND p.state = 'present' AND p.principal_id <> $4 "
+            "AND EXISTS (SELECT 1 FROM oly_cell.scene_presence pr "
+            "WHERE pr.tenant_id = p.tenant_id AND pr.world_id = p.world_id "
+            "AND pr.scene_id = p.scene_id AND pr.principal_id = p.principal_id "
+            "AND pr.expires_at_ms > $5)",
+            count_params);
+        if (!counted) return reject(counted.error());
+        if (PQntuples(*counted) != 1) {
+            return reject(err("cell.storage_corrupt", "scene capacity count failed"));
+        }
+        auto active_count = i64_at(counted->get(), 0, 0);
+        if (!active_count) return reject(active_count.error());
+        if (*active_count < 0) {
+            return reject(err("cell.storage_corrupt", "negative scene capacity count"));
+        }
+        if (static_cast<std::uint64_t>(*active_count) >=
+            static_cast<std::uint64_t>(scene_row->capacity)) {
+            return reject(err("scene.capacity_exceeded"));
+        }
+    }
+
+    if (!participant_exists) {
+        Params insert;
+        insert.add_id(request.key.tenant);
+        insert.add_id(request.key.world);
+        insert.add_id(request.key.scene);
+        insert.add_id(request.principal);
+        insert.add_id(request.command.command);
+        insert.add_i64(static_cast<std::int64_t>(request.digest.version));
+        insert.add_content(request.digest.hash);
+        insert.add_i64(now);
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.scene_participants (tenant_id, world_id, scene_id, principal_id, "
+            "state, join_command_id, join_digest_version, join_digest_hash, joined_at_ms, "
+            "left_command_id, left_digest_version, left_digest_hash, left_at_ms, updated_at_ms) "
+            "VALUES ($1, $2, $3, $4, 'present', $5, $6, $7, $8, NULL, NULL, NULL, NULL, $8)",
+            insert);
+        if (!inserted) return reject(inserted.error());
+    } else if (participant_present) {
+        Params transition;
+        transition.add_id(request.key.tenant);
+        transition.add_id(request.key.world);
+        transition.add_id(request.key.scene);
+        transition.add_id(request.principal);
+        transition.add_id(request.command.command);
+        transition.add_i64(static_cast<std::int64_t>(request.digest.version));
+        transition.add_content(request.digest.hash);
+        transition.add_i64(now);
+        transition.add_i64(now);
+        auto left = exec_params(conn,
+            "UPDATE oly_cell.scene_participants SET state = 'left', left_command_id = $5, "
+            "left_digest_version = $6, left_digest_hash = $7, left_at_ms = $8, "
+            "updated_at_ms = $9 WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+            "AND principal_id = $4 AND state = 'present' RETURNING 1",
+            transition);
+        if (!left) return reject(left.error());
+        if (PQntuples(*left) != 1) {
+            return reject(err("cell.storage_corrupt",
+                              "scene participant rejoin boundary failed"));
+        }
+        Params rejoin;
+        rejoin.add_id(request.key.tenant);
+        rejoin.add_id(request.key.world);
+        rejoin.add_id(request.key.scene);
+        rejoin.add_id(request.principal);
+        rejoin.add_id(request.command.command);
+        rejoin.add_i64(static_cast<std::int64_t>(request.digest.version));
+        rejoin.add_content(request.digest.hash);
+        rejoin.add_i64(now);
+        auto rejoined = exec_params(conn,
+            "UPDATE oly_cell.scene_participants SET state = 'present', "
+            "join_command_id = $5, join_digest_version = $6, join_digest_hash = $7, "
+            "joined_at_ms = $8, left_command_id = NULL, left_digest_version = NULL, "
+            "left_digest_hash = NULL, left_at_ms = NULL, updated_at_ms = $8 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND principal_id = $4 "
+            "AND state = 'left' RETURNING 1",
+            rejoin);
+        if (!rejoined) return reject(rejoined.error());
+        if (PQntuples(*rejoined) != 1) {
+            return reject(err("cell.storage_corrupt", "scene participant rejoin failed"));
+        }
+    } else {
+        Params rejoin;
+        rejoin.add_id(request.key.tenant);
+        rejoin.add_id(request.key.world);
+        rejoin.add_id(request.key.scene);
+        rejoin.add_id(request.principal);
+        rejoin.add_id(request.command.command);
+        rejoin.add_i64(static_cast<std::int64_t>(request.digest.version));
+        rejoin.add_content(request.digest.hash);
+        rejoin.add_i64(now);
+        auto rejoined = exec_params(conn,
+            "UPDATE oly_cell.scene_participants SET state = 'present', "
+            "join_command_id = $5, join_digest_version = $6, join_digest_hash = $7, "
+            "joined_at_ms = $8, left_command_id = NULL, left_digest_version = NULL, "
+            "left_digest_hash = NULL, left_at_ms = NULL, updated_at_ms = $8 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND principal_id = $4 "
+            "AND state = 'left' RETURNING 1",
+            rejoin);
+        if (!rejoined) return reject(rejoined.error());
+        if (PQntuples(*rejoined) != 1) {
+            return reject(err("cell.storage_corrupt", "scene participant rejoin failed"));
+        }
+    }
+
+    const std::uint64_t previous_generation = presence_exists ? (*presence)->generation : 0;
+    if (previous_generation >=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return reject(err("scene.lease_generation_exhausted"));
+    }
+    const std::uint64_t new_generation = previous_generation + 1;
+    if (presence_exists) {
+        Params update;
+        update.add_id(request.key.tenant);
+        update.add_id(request.key.world);
+        update.add_id(request.key.scene);
+        update.add_id(request.principal);
+        update.add_i64(static_cast<std::int64_t>(new_generation));
+        update.add_i64(now);
+        update.add_i64(*expiry);
+        auto updated = exec_params(conn,
+            "UPDATE oly_cell.scene_presence SET generation = $5, last_heartbeat_ms = $6, "
+            "expires_at_ms = $7, last_heartbeat_command_id = NULL, "
+            "last_heartbeat_digest_version = NULL, last_heartbeat_digest_hash = NULL "
+            "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+            "AND principal_id = $4 RETURNING generation",
+            update);
+        if (!updated) return reject(updated.error());
+        if (PQntuples(*updated) != 1) {
+            return reject(err("cell.storage_corrupt", "scene presence update failed"));
+        }
+        auto stored_generation = i64_at(updated->get(), 0, 0);
+        if (!stored_generation) return reject(stored_generation.error());
+        if (static_cast<std::uint64_t>(*stored_generation) != new_generation) {
+            return reject(err("cell.storage_corrupt", "scene presence generation mismatch"));
+        }
+    } else {
+        Params insert;
+        insert.add_id(request.key.tenant);
+        insert.add_id(request.key.world);
+        insert.add_id(request.key.scene);
+        insert.add_id(request.principal);
+        insert.add_i64(static_cast<std::int64_t>(new_generation));
+        insert.add_i64(now);
+        insert.add_i64(*expiry);
+        auto inserted = exec_params(conn,
+            "INSERT INTO oly_cell.scene_presence (tenant_id, world_id, scene_id, principal_id, "
+            "generation, last_heartbeat_ms, expires_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            insert);
+        if (!inserted) return reject(inserted.error());
+    }
+
+    scene::ScenePresenceResult result;
+    result.presence.key = request.key;
+    result.presence.principal = request.principal;
+    result.presence.generation = new_generation;
+    result.presence.last_heartbeat_at = UnixMillis{now};
+    result.presence.expires_at = UnixMillis{*expiry};
+    result.replayed = false;
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+    return result;
+}
+
+scene::ScenePresenceOutcome PostgresCellStore::heartbeat_scene(
+    const scene::SceneHeartbeatRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return NotCommitted{key_ok.error()};
+    auto command_ok = validate_scene_command(request.key, request.principal, request.command,
+                                             "scene.heartbeat");
+    if (!command_ok) return NotCommitted{command_ok.error()};
+    auto digest_ok = validate_scene_digest(request.digest);
+    if (!digest_ok) return NotCommitted{digest_ok.error()};
+    if (!scene::valid_scene_lease_ttl_ms(request.ttl_ms)) {
+        return NotCommitted{err("scene.invalid_lease_ttl")};
+    }
+    auto guard_ok = validate_scene_guard(request.key, request.guard);
+    if (!guard_ok) return NotCommitted{guard_ok.error()};
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> scene::ScenePresenceOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> scene::ScenePresenceOutcome {
+        return UnknownCommit{request.command, std::move(error)};
+    };
+
+    auto schema = require_scene_schema(conn);
+    if (!schema) return reject(schema.error());
+    auto partition_ok = lock_scene_partition(conn, request.guard);
+    if (!partition_ok) return reject(partition_ok.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return reject(now_value.error());
+    const std::int64_t now = *now_value;
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, request.key, expected_partition, SceneRowLock::share);
+    if (!scene_row) return reject(scene_row.error());
+    if (scene_row->lifecycle != Lifecycle::active) return reject(err("scene.lifecycle_denied"));
+    auto allowed = require_scene_enter_access(conn, request.key, request.principal,
+                                              UnixMillis{now}, scene::scene_perm_enter);
+    if (!allowed) return reject(allowed.error());
+
+    auto participant = read_scene_participant(conn, request.key, request.principal, false);
+    if (!participant) return reject(participant.error());
+    if (!participant || !*participant || !(*participant)->present) {
+        return reject(err("scene.not_present"));
+    }
+    auto presence = read_scene_presence(conn, request.key, request.principal, true);
+    if (!presence) return reject(presence.error());
+    if (!presence || !*presence) return reject(err("scene.lease_expired"));
+    const ScenePresenceRow& current = **presence;
+    if (current.last_heartbeat_command &&
+        *current.last_heartbeat_command == request.command.command) {
+        const bool same_digest =
+            current.last_heartbeat_digest_version &&
+            *current.last_heartbeat_digest_version ==
+                static_cast<std::int64_t>(request.digest.version) &&
+            current.last_heartbeat_digest_hash &&
+            *current.last_heartbeat_digest_hash == request.digest.hash;
+        if (!same_digest) return reject(err("scene.identity_conflict"));
+        scene::ScenePresenceResult result;
+        result.presence.key = request.key;
+        result.presence.principal = request.principal;
+        result.presence.generation = current.generation;
+        result.presence.last_heartbeat_at = UnixMillis{current.last_heartbeat_ms};
+        result.presence.expires_at = UnixMillis{current.expires_at_ms};
+        result.replayed = true;
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) lease->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) return result;
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+    if (current.generation != request.expected_generation) {
+        return reject(err("scene.stale_lease"));
+    }
+    if (current.expires_at_ms <= now) return reject(err("scene.lease_expired"));
+    if (current.generation >=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return reject(err("scene.lease_generation_exhausted"));
+    }
+    auto expiry = scene_lease_expiry(now, request.ttl_ms);
+    if (!expiry) return reject(expiry.error());
+    const std::uint64_t new_generation = current.generation + 1;
+    Params update;
+    update.add_id(request.key.tenant);
+    update.add_id(request.key.world);
+    update.add_id(request.key.scene);
+    update.add_id(request.principal);
+    update.add_i64(static_cast<std::int64_t>(new_generation));
+    update.add_i64(now);
+    update.add_i64(*expiry);
+    update.add_id(request.command.command);
+    update.add_i64(static_cast<std::int64_t>(request.digest.version));
+    update.add_content(request.digest.hash);
+    update.add_i64(static_cast<std::int64_t>(current.generation));
+    auto updated = exec_params(conn,
+        "UPDATE oly_cell.scene_presence SET generation = $5, last_heartbeat_ms = $6, "
+        "expires_at_ms = $7, last_heartbeat_command_id = $8, "
+        "last_heartbeat_digest_version = $9, last_heartbeat_digest_hash = $10 "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+        "AND principal_id = $4 AND generation = $11 "
+        "RETURNING generation, last_heartbeat_ms, expires_at_ms",
+        update);
+    if (!updated) return reject(updated.error());
+    if (PQntuples(*updated) != 1) {
+        return reject(err("cell.storage_corrupt", "scene heartbeat update failed"));
+    }
+    auto stored_generation = i64_at(updated->get(), 0, 0);
+    auto stored_last = i64_at(updated->get(), 0, 1);
+    auto stored_expires = i64_at(updated->get(), 0, 2);
+    if (!stored_generation) return reject(stored_generation.error());
+    if (!stored_last) return reject(stored_last.error());
+    if (!stored_expires) return reject(stored_expires.error());
+    if (static_cast<std::uint64_t>(*stored_generation) != new_generation ||
+        *stored_last != now || *stored_expires != *expiry) {
+        return reject(err("cell.storage_corrupt", "scene heartbeat update mismatch"));
+    }
+
+    scene::ScenePresenceResult result;
+    result.presence.key = request.key;
+    result.presence.principal = request.principal;
+    result.presence.generation = new_generation;
+    result.presence.last_heartbeat_at = UnixMillis{now};
+    result.presence.expires_at = UnixMillis{*expiry};
+    result.replayed = false;
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+    return result;
+}
+
+scene::SceneLeaveOutcome PostgresCellStore::leave_scene(const scene::SceneLeaveRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return NotCommitted{key_ok.error()};
+    auto command_ok = validate_scene_command(request.key, request.principal, request.command,
+                                             "scene.leave");
+    if (!command_ok) return NotCommitted{command_ok.error()};
+    auto digest_ok = validate_scene_digest(request.digest);
+    if (!digest_ok) return NotCommitted{digest_ok.error()};
+    auto guard_ok = validate_scene_guard(request.key, request.guard);
+    if (!guard_ok) return NotCommitted{guard_ok.error()};
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> scene::SceneLeaveOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> scene::SceneLeaveOutcome {
+        return UnknownCommit{request.command, std::move(error)};
+    };
+
+    auto schema = require_scene_schema(conn);
+    if (!schema) return reject(schema.error());
+    auto partition_ok = lock_scene_partition(conn, request.guard);
+    if (!partition_ok) return reject(partition_ok.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return reject(now_value.error());
+    const std::int64_t now = *now_value;
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, request.key, expected_partition, SceneRowLock::update);
+    if (!scene_row) return reject(scene_row.error());
+    if (scene_row->lifecycle != Lifecycle::active) return reject(err("scene.lifecycle_denied"));
+    auto allowed = require_scene_enter_access(conn, request.key, request.principal,
+                                              UnixMillis{now}, scene::scene_perm_enter);
+    if (!allowed) return reject(allowed.error());
+
+    auto participant = read_scene_participant(conn, request.key, request.principal, true);
+    if (!participant) return reject(participant.error());
+    if (!participant || !*participant) return reject(err("scene.not_present"));
+    const SceneParticipantRow& p = **participant;
+    if (!p.present) {
+        if (p.left_command && *p.left_command == request.command.command &&
+            p.left_digest_version &&
+            *p.left_digest_version == static_cast<std::int64_t>(request.digest.version) &&
+            p.left_digest_hash && *p.left_digest_hash == request.digest.hash) {
+            scene::SceneLeaveResult result;
+            result.replayed = true;
+            auto attempt = try_commit(conn);
+            if (attempt.drop_connection) lease->drop_connection();
+            if (attempt.observation == PgCommitObservation::confirmed) return result;
+            if (attempt.observation == PgCommitObservation::not_committed) {
+                return NotCommitted{std::move(attempt.error)};
+            }
+            return unknown(std::move(attempt.error));
+        }
+        if (p.left_command && *p.left_command == request.command.command) {
+            return reject(err("cell.identity_conflict"));
+        }
+        return reject(err("scene.not_present"));
+    }
+
+    Params delete_params;
+    delete_params.add_id(request.key.tenant);
+    delete_params.add_id(request.key.world);
+    delete_params.add_id(request.key.scene);
+    delete_params.add_id(request.principal);
+    auto deleted = exec_params(conn,
+        "DELETE FROM oly_cell.scene_presence WHERE tenant_id = $1 AND world_id = $2 "
+        "AND scene_id = $3 AND principal_id = $4",
+        delete_params);
+    if (!deleted) return reject(deleted.error());
+
+    Params update;
+    update.add_id(request.key.tenant);
+    update.add_id(request.key.world);
+    update.add_id(request.key.scene);
+    update.add_id(request.principal);
+    update.add_id(request.command.command);
+    update.add_i64(static_cast<std::int64_t>(request.digest.version));
+    update.add_content(request.digest.hash);
+    update.add_i64(now);
+    auto updated = exec_params(conn,
+        "UPDATE oly_cell.scene_participants SET state = 'left', left_command_id = $5, "
+        "left_digest_version = $6, left_digest_hash = $7, left_at_ms = $8, updated_at_ms = $8 "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND principal_id = $4 "
+        "AND state = 'present' RETURNING 1",
+        update);
+    if (!updated) return reject(updated.error());
+    if (PQntuples(*updated) != 1) {
+        return reject(err("cell.storage_corrupt", "scene participant leave update failed"));
+    }
+    scene::SceneLeaveResult result;
+    result.replayed = false;
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+    return result;
+}
+
+scene::SceneMessageOutcome PostgresCellStore::send_scene_message(
+    const scene::SceneMessageSendRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return NotCommitted{key_ok.error()};
+    auto command_ok = validate_scene_command(request.key, request.sender, request.command,
+                                             "scene.message.send");
+    if (!command_ok) return NotCommitted{command_ok.error()};
+    auto digest_ok = validate_scene_digest(request.digest);
+    if (!digest_ok) return NotCommitted{digest_ok.error()};
+    if (request.body.size() > scene::max_scene_message_body_bytes) {
+        return NotCommitted{err("scene.invalid_message")};
+    }
+    auto guard_ok = validate_scene_guard(request.key, request.guard);
+    if (!guard_ok) return NotCommitted{guard_ok.error()};
+    auto message_id = scene::scene_message_id_for(request.command);
+    if (!message_id) return NotCommitted{message_id.error()};
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> scene::SceneMessageOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> scene::SceneMessageOutcome {
+        return UnknownCommit{request.command, std::move(error)};
+    };
+
+    auto schema = require_scene_schema(conn);
+    if (!schema) return reject(schema.error());
+    auto partition_ok = lock_scene_partition(conn, request.guard);
+    if (!partition_ok) return reject(partition_ok.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return reject(now_value.error());
+    const std::int64_t now = *now_value;
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, request.key, expected_partition, SceneRowLock::update);
+    if (!scene_row) return reject(scene_row.error());
+    if (scene_row->lifecycle != Lifecycle::active) return reject(err("scene.lifecycle_denied"));
+    auto allowed = require_scene_enter_access(conn, request.key, request.sender,
+                                              UnixMillis{now}, scene::scene_perm_speak);
+    if (!allowed) return reject(allowed.error());
+
+    auto participant = read_scene_participant(conn, request.key, request.sender, false);
+    if (!participant) return reject(participant.error());
+    if (!participant || !*participant || !(*participant)->present) {
+        return reject(err("scene.presence_required"));
+    }
+    auto presence = read_scene_presence(conn, request.key, request.sender, false);
+    if (!presence) return reject(presence.error());
+    if (!presence || !*presence || (*presence)->expires_at_ms <= now) {
+        return reject(err("scene.presence_required"));
+    }
+
+    Params existing_params;
+    existing_params.add_id(request.key.tenant);
+    existing_params.add_id(request.key.world);
+    existing_params.add_id(request.key.scene);
+    existing_params.add_id(request.command.command);
+    existing_params.add_id(*message_id);
+    auto existing = exec_params(conn,
+        "SELECT seq, message_id, sender_principal_id, command_id, digest_version, digest_hash, "
+        "body, created_at_ms FROM oly_cell.scene_messages "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+        "AND (command_id = $4 OR message_id = $5) ORDER BY seq LIMIT 2",
+        existing_params);
+    if (!existing) return reject(existing.error());
+    const int existing_count = PQntuples(*existing);
+    if (existing_count > 1) return reject(err("scene.identity_conflict"));
+    if (existing_count == 1) {
+        const PGresult* r = existing->get();
+        auto stored_seq = i64_at(r, 0, 0);
+        auto stored_id = id_at<scene::SceneMessageId>(r, 0, 1);
+        auto stored_sender = id_at<PrincipalId>(r, 0, 2);
+        auto stored_command = id_at<CommandId>(r, 0, 3);
+        auto stored_version = i64_at(r, 0, 4);
+        auto stored_hash = content_at(r, 0, 5);
+        auto stored_body = bytea_at(r, 0, 6);
+        auto stored_created = i64_at(r, 0, 7);
+        if (!stored_seq) return reject(stored_seq.error());
+        if (!stored_id) return reject(stored_id.error());
+        if (!stored_sender) return reject(stored_sender.error());
+        if (!stored_command) return reject(stored_command.error());
+        if (!stored_version) return reject(stored_version.error());
+        if (!stored_hash) return reject(stored_hash.error());
+        if (!stored_body) return reject(stored_body.error());
+        if (!stored_created) return reject(stored_created.error());
+        if (*stored_seq <= 0 || stored_id->is_nil() || stored_sender->is_nil() ||
+            stored_command->is_nil() || *stored_version <= 0 || stored_hash->is_nil() ||
+            *stored_created < 0 || stored_body->size() > scene::max_scene_message_body_bytes) {
+            return reject(err("cell.storage_corrupt", "invalid scene message row"));
+        }
+        const bool matches =
+            *stored_id == *message_id && *stored_sender == request.sender &&
+            *stored_command == request.command.command &&
+            *stored_version == static_cast<std::int64_t>(request.digest.version) &&
+            *stored_hash == request.digest.hash && *stored_body == request.body;
+        if (!matches) return reject(err("scene.identity_conflict"));
+        scene::SceneMessageResult result;
+        result.message.id = *stored_id;
+        result.message.key = request.key;
+        result.message.seq = static_cast<std::uint64_t>(*stored_seq);
+        result.message.sender = *stored_sender;
+        result.message.body = std::move(*stored_body);
+        result.message.created_at = UnixMillis{*stored_created};
+        result.replayed = true;
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) lease->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) return result;
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+
+    if (scene_row->next_message_seq >=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return reject(err("scene.sequence_exhausted"));
+    }
+    const std::uint64_t next_seq = scene_row->next_message_seq + 1;
+    Params seq_update;
+    seq_update.add_id(request.key.tenant);
+    seq_update.add_id(request.key.world);
+    seq_update.add_id(request.key.scene);
+    seq_update.add_i64(static_cast<std::int64_t>(next_seq));
+    seq_update.add_i64(static_cast<std::int64_t>(scene_row->next_message_seq));
+    auto seq_updated = exec_params(conn,
+        "UPDATE oly_cell.scenes SET next_message_seq = $4 "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND next_message_seq = $5 "
+        "RETURNING next_message_seq",
+        seq_update);
+    if (!seq_updated) return reject(seq_updated.error());
+    if (PQntuples(*seq_updated) != 1) {
+        return reject(err("cell.storage_corrupt", "scene message sequence update failed"));
+    }
+    auto stored_next = i64_at(seq_updated->get(), 0, 0);
+    if (!stored_next) return reject(stored_next.error());
+    if (static_cast<std::uint64_t>(*stored_next) != next_seq) {
+        return reject(err("cell.storage_corrupt", "scene message sequence mismatch"));
+    }
+
+    Params insert;
+    insert.add_id(request.key.tenant);
+    insert.add_id(request.key.world);
+    insert.add_id(request.key.scene);
+    insert.add_i64(static_cast<std::int64_t>(next_seq));
+    insert.add_id(*message_id);
+    insert.add_id(request.sender);
+    insert.add_id(request.command.command);
+    insert.add_i64(static_cast<std::int64_t>(request.digest.version));
+    insert.add_content(request.digest.hash);
+    insert.add_bytes(request.body);
+    insert.add_i64(now);
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.scene_messages (tenant_id, world_id, scene_id, seq, message_id, "
+        "sender_principal_id, command_id, digest_version, digest_hash, body, created_at_ms) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        insert);
+    if (!inserted) {
+        if (inserted.error().code == "scene.identity_conflict") {
+            return reject(err("scene.identity_conflict"));
+        }
+        return reject(inserted.error());
+    }
+
+    scene::SceneMessageResult result;
+    result.message.id = *message_id;
+    result.message.key = request.key;
+    result.message.seq = next_seq;
+    result.message.sender = request.sender;
+    result.message.body = request.body;
+    result.message.created_at = UnixMillis{now};
+    result.replayed = false;
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+    return result;
+}
+
+Result<scene::SceneView> PostgresCellStore::get_scene(const scene::SceneKey& key,
+                                                      PrincipalId reader) {
+    auto key_ok = validate_scene_key(key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<scene::SceneView> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{*now_value});
+    if (!allowed) return fail(allowed.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{key.tenant, key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return std::move(*scene_row);
+}
+
+Result<std::vector<scene::SceneView>> PostgresCellStore::list_scenes(
+    const world::WorldKey& key, PrincipalId reader) {
+    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
+        return unexpected(err("scene.invalid_scene"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<scene::SceneView>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    const world::PermissionMask allowed_mask =
+        world::perm_read_world | world::perm_create_scene | world::perm_enter_scene;
+    auto allowed = require_scene_world_access(conn, key, reader, UnixMillis{*now_value},
+                                              allowed_mask);
+    if (!allowed) return fail(allowed.error());
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    auto rows = exec_params(conn,
+        "SELECT scene_id, partition_id, title, capacity, lifecycle::text, revision, "
+        "next_message_seq, created_at_ms, created_by, updated_at_ms, updated_by "
+        "FROM oly_cell.scenes WHERE tenant_id = $1 AND world_id = $2 "
+        "ORDER BY scene_id LIMIT 1025",
+        params);
+    if (!rows) return fail(rows.error());
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(scene::max_scene_list_rows)) {
+        return fail(err("scene.read_limit_exceeded", "scene list exceeds read bound"));
+    }
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(key)).value);
+    std::vector<scene::SceneView> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        auto scene_id = id_at<scene::SceneId>(rows->get(), i, 0);
+        if (!scene_id) return fail(scene_id.error());
+        if (scene_id->is_nil()) {
+            return fail(err("cell.storage_corrupt", "nil scene identifier"));
+        }
+        const scene::SceneKey row_key{key.tenant, key.world, *scene_id};
+        auto view = parse_scene_view_row(rows->get(), i, row_key, expected_partition);
+        if (!view) return fail(view.error());
+        out.push_back(std::move(*view));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return out;
+}
+
+Result<std::vector<scene::SceneParticipantView>>
+PostgresCellStore::list_scene_participants(const scene::SceneKey& key, PrincipalId reader) {
+    auto key_ok = validate_scene_key(key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<scene::SceneParticipantView>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    const std::int64_t now = *now_value;
+    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{now});
+    if (!allowed) return fail(allowed.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{key.tenant, key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    params.add_i64(now);
+    auto rows = exec_params(conn,
+        "SELECT p.principal_id, p.state::text, p.joined_at_ms, p.left_at_ms, "
+        "pr.generation, pr.last_heartbeat_ms, pr.expires_at_ms "
+        "FROM oly_cell.scene_participants p "
+        "LEFT JOIN oly_cell.scene_presence pr ON pr.tenant_id = p.tenant_id "
+        "AND pr.world_id = p.world_id AND pr.scene_id = p.scene_id "
+        "AND pr.principal_id = p.principal_id AND pr.expires_at_ms > $4 "
+        "WHERE p.tenant_id = $1 AND p.world_id = $2 AND p.scene_id = $3 "
+        "ORDER BY p.principal_id LIMIT 1025",
+        params);
+    if (!rows) return fail(rows.error());
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(scene::max_scene_list_rows)) {
+        return fail(err("scene.read_limit_exceeded", "scene participants exceed read bound"));
+    }
+    std::vector<scene::SceneParticipantView> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        auto principal = id_at<PrincipalId>(rows->get(), i, 0);
+        const std::string state = text_at(rows->get(), i, 1);
+        auto joined_at = i64_at(rows->get(), i, 2);
+        auto left_at = optional_i64_at(rows->get(), i, 3);
+        auto generation = optional_i64_at(rows->get(), i, 4);
+        auto last_heartbeat = optional_i64_at(rows->get(), i, 5);
+        auto expires = optional_i64_at(rows->get(), i, 6);
+        if (!principal) return fail(principal.error());
+        if (!joined_at) return fail(joined_at.error());
+        if (!left_at) return fail(left_at.error());
+        if (!generation) return fail(generation.error());
+        if (!last_heartbeat) return fail(last_heartbeat.error());
+        if (!expires) return fail(expires.error());
+        if (principal->is_nil() || *joined_at < 0 ||
+            (state != "present" && state != "left")) {
+            return fail(err("cell.storage_corrupt", "invalid scene participant view row"));
+        }
+        const bool present = state == "present";
+        if (present) {
+            if (left_at->has_value()) {
+                return fail(err("cell.storage_corrupt",
+                                "present participant has leave timestamp"));
+            }
+        } else if (!left_at->has_value() || **left_at < *joined_at) {
+            return fail(err("cell.storage_corrupt", "left participant lacks valid leave timestamp"));
+        }
+        std::optional<scene::ScenePresenceView> presence;
+        const bool any_presence = generation->has_value() || last_heartbeat->has_value() ||
+                                  expires->has_value();
+        if (any_presence) {
+            if (!generation->has_value() || !last_heartbeat->has_value() ||
+                !expires->has_value()) {
+                return fail(err("cell.storage_corrupt", "partial scene presence columns"));
+            }
+            if (**generation <= 0 || **last_heartbeat < 0 || **expires < 0 ||
+                **expires <= **last_heartbeat) {
+                return fail(err("cell.storage_corrupt", "invalid scene presence view row"));
+            }
+            if (present) {
+                scene::ScenePresenceView presence_view;
+                presence_view.key = key;
+                presence_view.principal = *principal;
+                presence_view.generation = static_cast<std::uint64_t>(**generation);
+                presence_view.last_heartbeat_at = UnixMillis{**last_heartbeat};
+                presence_view.expires_at = UnixMillis{**expires};
+                presence = presence_view;
+            }
+        }
+        scene::SceneParticipantView view;
+        view.key = key;
+        view.principal = *principal;
+        // A stored 'present' participant is only actively present while its lease is live.
+        view.present = present && presence.has_value();
+        view.joined_at = UnixMillis{*joined_at};
+        if (left_at->has_value()) view.left_at = UnixMillis{**left_at};
+        view.presence = presence;
+        out.push_back(std::move(view));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return out;
+}
+
+Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_presence(
+    const scene::SceneKey& key, PrincipalId reader) {
+    auto key_ok = validate_scene_key(key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<scene::ScenePresenceView>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    const std::int64_t now = *now_value;
+    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{now});
+    if (!allowed) return fail(allowed.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{key.tenant, key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    params.add_i64(now);
+    auto rows = exec_params(conn,
+        "SELECT pr.principal_id, pr.generation, pr.last_heartbeat_ms, pr.expires_at_ms "
+        "FROM oly_cell.scene_presence pr JOIN oly_cell.scene_participants p "
+        "ON p.tenant_id = pr.tenant_id AND p.world_id = pr.world_id "
+        "AND p.scene_id = pr.scene_id AND p.principal_id = pr.principal_id "
+        "WHERE pr.tenant_id = $1 AND pr.world_id = $2 AND pr.scene_id = $3 "
+        "AND p.state = 'present' AND pr.expires_at_ms > $4 "
+        "ORDER BY pr.principal_id LIMIT 1025",
+        params);
+    if (!rows) return fail(rows.error());
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(scene::max_scene_list_rows)) {
+        return fail(err("scene.read_limit_exceeded", "scene presence exceeds read bound"));
+    }
+    std::vector<scene::ScenePresenceView> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        auto principal = id_at<PrincipalId>(rows->get(), i, 0);
+        auto generation = i64_at(rows->get(), i, 1);
+        auto last_heartbeat = i64_at(rows->get(), i, 2);
+        auto expires = i64_at(rows->get(), i, 3);
+        if (!principal) return fail(principal.error());
+        if (!generation) return fail(generation.error());
+        if (!last_heartbeat) return fail(last_heartbeat.error());
+        if (!expires) return fail(expires.error());
+        if (principal->is_nil() || *generation <= 0 || *last_heartbeat < 0 || *expires < 0 ||
+            *expires <= *last_heartbeat) {
+            return fail(err("cell.storage_corrupt", "invalid scene presence view row"));
+        }
+        scene::ScenePresenceView view;
+        view.key = key;
+        view.principal = *principal;
+        view.generation = static_cast<std::uint64_t>(*generation);
+        view.last_heartbeat_at = UnixMillis{*last_heartbeat};
+        view.expires_at = UnixMillis{*expires};
+        out.push_back(std::move(view));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return out;
+}
+
+Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_visitors(
+    const scene::SceneKey& key, PrincipalId reader) {
+    auto key_ok = validate_scene_key(key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<std::vector<scene::SceneVisitorGrantView>> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    const std::int64_t now = *now_value;
+    auto allowed = require_scene_world_access(
+        conn, world::WorldKey{key.tenant, key.world}, reader, UnixMillis{now},
+        world::perm_create_scene);
+    if (!allowed) return fail(allowed.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{key.tenant, key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    auto rows = exec_params(conn,
+        "SELECT grant_id, principal_id, permissions, issued_by, issued_at_ms, expires_at_ms, "
+        "revoked_at_ms FROM oly_cell.scene_visitor_grants "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+        "ORDER BY grant_id LIMIT 1025",
+        params);
+    if (!rows) return fail(rows.error());
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(scene::max_scene_list_rows)) {
+        return fail(err("scene.read_limit_exceeded", "scene visitor grants exceed read bound"));
+    }
+    std::vector<scene::SceneVisitorGrantView> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        auto grant_id = id_at<scene::SceneVisitorGrantId>(rows->get(), i, 0);
+        auto principal = id_at<PrincipalId>(rows->get(), i, 1);
+        auto permissions = i64_at(rows->get(), i, 2);
+        auto issued_by = id_at<PrincipalId>(rows->get(), i, 3);
+        auto issued_at = i64_at(rows->get(), i, 4);
+        auto expires = optional_i64_at(rows->get(), i, 5);
+        auto revoked = optional_i64_at(rows->get(), i, 6);
+        if (!grant_id) return fail(grant_id.error());
+        if (!principal) return fail(principal.error());
+        if (!permissions) return fail(permissions.error());
+        if (!issued_by) return fail(issued_by.error());
+        if (!issued_at) return fail(issued_at.error());
+        if (!expires) return fail(expires.error());
+        if (!revoked) return fail(revoked.error());
+        if (grant_id->is_nil() || principal->is_nil() || issued_by->is_nil() ||
+            *permissions <= 0 ||
+            !scene::valid_scene_permission_mask(
+                static_cast<scene::ScenePermissionMask>(*permissions)) ||
+            *issued_at < 0 || (*expires && **expires <= *issued_at) ||
+            (*revoked && **revoked < *issued_at)) {
+            return fail(err("cell.storage_corrupt", "invalid scene visitor grant view row"));
+        }
+        scene::SceneVisitorGrantView view;
+        view.id = *grant_id;
+        view.key = key;
+        view.principal = *principal;
+        view.permissions = static_cast<scene::ScenePermissionMask>(*permissions);
+        view.issued_by = *issued_by;
+        view.issued_at = UnixMillis{*issued_at};
+        if (*expires) view.expires_at = UnixMillis{**expires};
+        if (*revoked) view.revoked_at = UnixMillis{**revoked};
+        out.push_back(std::move(view));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return out;
+}
+
+Result<scene::SceneMessagePage> PostgresCellStore::list_scene_messages(
+    const scene::SceneKey& key, PrincipalId reader, std::uint64_t after_seq,
+    std::uint32_t limit, std::uint32_t max_bytes) {
+    auto key_ok = validate_scene_key(key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    if (limit == 0 || limit > scene::max_scene_message_page_rows ||
+        max_bytes == 0 || max_bytes > scene::max_scene_message_page_bytes ||
+        after_seq >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("scene.page_bound_invalid"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<scene::SceneMessagePage> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{*now_value});
+    if (!allowed) return fail(allowed.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{key.tenant, key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    params.add_i64(static_cast<std::int64_t>(after_seq));
+    params.add_i64(static_cast<std::int64_t>(limit) + 1);
+    auto rows = exec_params(conn,
+        "SELECT seq, message_id, sender_principal_id, body, created_at_ms "
+        "FROM oly_cell.scene_messages WHERE tenant_id = $1 AND world_id = $2 "
+        "AND scene_id = $3 AND seq > $4 ORDER BY seq LIMIT $5",
+        params);
+    if (!rows) return fail(rows.error());
+
+    scene::SceneMessagePage page;
+    page.upper_seq = after_seq;
+    std::size_t bytes = 0;
+    std::int64_t last_seq = 0;
+    const int count = PQntuples(*rows);
+    for (int i = 0; i < count; ++i) {
+        if (page.messages.size() >= static_cast<std::size_t>(limit)) {
+            page.more = true;
+            break;
+        }
+        auto seq = i64_at(rows->get(), i, 0);
+        auto message_id = id_at<scene::SceneMessageId>(rows->get(), i, 1);
+        auto sender = id_at<PrincipalId>(rows->get(), i, 2);
+        auto body = bytea_at(rows->get(), i, 3);
+        auto created_at = i64_at(rows->get(), i, 4);
+        if (!seq) return fail(seq.error());
+        if (!message_id) return fail(message_id.error());
+        if (!sender) return fail(sender.error());
+        if (!body) return fail(body.error());
+        if (!created_at) return fail(created_at.error());
+        if (*seq <= 0 || *seq <= static_cast<std::int64_t>(after_seq) ||
+            *seq <= last_seq || message_id->is_nil() || sender->is_nil() ||
+            *created_at < 0 || body->size() > scene::max_scene_message_body_bytes) {
+            return fail(err("cell.storage_corrupt", "invalid scene message row"));
+        }
+        if (page.messages.empty() &&
+            body->size() > static_cast<std::size_t>(max_bytes)) {
+            return fail(err("scene.page_bound_invalid",
+                            "first scene message exceeds max_bytes bound"));
+        }
+        if (!page.messages.empty() &&
+            body->size() > static_cast<std::size_t>(max_bytes) - bytes) {
+            page.more = true;
+            break;
+        }
+        bytes += body->size();
+        last_seq = *seq;
+        scene::SceneMessageView view;
+        view.id = *message_id;
+        view.key = key;
+        view.seq = static_cast<std::uint64_t>(*seq);
+        view.sender = *sender;
+        view.body = std::move(*body);
+        view.created_at = UnixMillis{*created_at};
+        page.upper_seq = view.seq;
+        page.messages.push_back(std::move(view));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return page;
 }
 
 } // namespace oly::cell

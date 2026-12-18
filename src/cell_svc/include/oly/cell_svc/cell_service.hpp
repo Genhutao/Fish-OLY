@@ -5,6 +5,7 @@
 #pragma once
 
 #include "oly/cell_pg/postgres_store.hpp"
+#include "oly/cell_svc/scene_service.hpp"
 #include "oly/cell_svc/world_service.hpp"
 
 #include <cstdint>
@@ -253,6 +254,28 @@ public:
     Result<world::WorldView> get_world(const WorldReadRequest& request);
     Result<std::vector<world::RoleView>> list_world_roles(const WorldReadRequest& request);
     Result<std::vector<world::GrantView>> list_world_grants(const WorldReadRequest& request);
+
+    // F2 scene / co-presence operations. Control-plane mutations ride the world
+    // control stream and retain F1 identity/receipt/UnknownCommit semantics. Data-plane
+    // writes validate the world partition guard and return explicit scene outcomes.
+    WorldCommandOutcome create_scene(const CreateSceneRequest& request);
+    WorldCommandOutcome update_scene(const UpdateSceneRequest& request);
+    WorldCommandOutcome set_scene_lifecycle(const SetSceneLifecycleRequest& request);
+    WorldCommandOutcome grant_scene_visitor(const GrantSceneVisitorRequest& request);
+    WorldCommandOutcome revoke_scene_visitor(const RevokeSceneVisitorRequest& request);
+    scene::ScenePresenceOutcome enter_scene(const EnterSceneRequest& request);
+    scene::SceneLeaveOutcome leave_scene(const LeaveSceneRequest& request);
+    scene::ScenePresenceOutcome heartbeat_scene(const HeartbeatSceneRequest& request);
+    scene::SceneMessageOutcome send_scene_message(const SendSceneMessageRequest& request);
+    Result<scene::SceneView> get_scene(const SceneReadRequest& request);
+    Result<std::vector<scene::SceneView>> list_scenes(const SceneListRequest& request);
+    Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
+        const SceneReadRequest& request);
+    Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
+        const SceneReadRequest& request);
+    Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
+        const SceneReadRequest& request);
+    Result<scene::SceneMessagePage> list_scene_messages(const SceneMessageReadRequest& request);
 
 private:
     struct Impl;

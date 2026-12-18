@@ -82,16 +82,19 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=17', sql)
-        self.assertIn("candidate='0017_world_roles'", sql)
-        self.assertIn('role provisioning requires migration 0017', sql)
-        self.assertNotIn('migration 0015', sql)
-        self.assertIn('migration-17 OLY cell schema', r.__doc__)
+        self.assertIn('version=18', sql)
+        self.assertIn("candidate='0018_scenes'", sql)
+        self.assertIn('role provisioning requires migration 0018', sql)
+        self.assertNotIn('migration 0017', sql)
+        self.assertIn('migration-18 OLY cell schema', r.__doc__)
+        self.assertIn('oly_cell.scene_presence (scene leave removes the presence row)', r.__doc__)
         revoke = sql.index('REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER\n'
                            '  ON ALL TABLES IN SCHEMA oly_cell')
-        grant = sql.index('GRANT DELETE ON oly_cell.world_owners TO "oly_runtime";')
-        self.assertLess(revoke, grant)
-        self.assertEqual(sql.count('GRANT DELETE'), 1)
+        owner_grant = sql.index('GRANT DELETE ON oly_cell.world_owners TO "oly_runtime";')
+        presence_grant = sql.index('GRANT DELETE ON oly_cell.scene_presence TO "oly_runtime";')
+        self.assertLess(revoke, owner_grant)
+        self.assertLess(revoke, presence_grant)
+        self.assertEqual(sql.count('GRANT DELETE'), 2)
         with self.assertRaises(r.RoleError):
             r.provisioning_sql('bad;role')
 
@@ -179,6 +182,23 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'UPDATE') THEN
         RAISE EXCEPTION 'missing world table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.scenes', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scenes', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scenes', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_participants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_participants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_participants', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') THEN
+        RAISE EXCEPTION 'missing scene table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.schema_migrations', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.partitions', 'INSERT') OR
@@ -193,6 +213,10 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.receipts', 'TRIGGER') OR
        has_table_privilege(current_user, 'oly_cell.receipts', 'SELECT WITH GRANT OPTION') OR
        has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scenes', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_participants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.world_roles', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected destructive or grant privilege'; END IF;
@@ -213,6 +237,17 @@ UPDATE oly_cell.world_roles SET revision = revision WHERE false;
 INSERT INTO oly_cell.world_roles SELECT * FROM oly_cell.world_roles WHERE false;
 UPDATE oly_cell.world_grants SET extra_permissions = extra_permissions WHERE false;
 INSERT INTO oly_cell.world_grants SELECT * FROM oly_cell.world_grants WHERE false;
+SELECT count(*) FROM oly_cell.scenes;
+SELECT count(*) FROM oly_cell.scene_participants;
+SELECT count(*) FROM oly_cell.scene_presence;
+SELECT count(*) FROM oly_cell.scene_visitor_grants;
+SELECT count(*) FROM oly_cell.scene_messages;
+INSERT INTO oly_cell.scenes SELECT * FROM oly_cell.scenes WHERE false;
+INSERT INTO oly_cell.scene_participants SELECT * FROM oly_cell.scene_participants WHERE false;
+INSERT INTO oly_cell.scene_presence SELECT * FROM oly_cell.scene_presence WHERE false;
+INSERT INTO oly_cell.scene_visitor_grants SELECT * FROM oly_cell.scene_visitor_grants WHERE false;
+INSERT INTO oly_cell.scene_messages SELECT * FROM oly_cell.scene_messages WHERE false;
+DELETE FROM oly_cell.scene_presence WHERE false;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -228,6 +263,10 @@ INSERT INTO oly_cell.world_grants SELECT * FROM oly_cell.world_grants WHERE fals
                 "DELETE FROM oly_cell.worlds WHERE false;",
                 "DELETE FROM oly_cell.world_roles WHERE false;",
                 "DELETE FROM oly_cell.world_grants WHERE false;",
+                "DELETE FROM oly_cell.scenes WHERE false;",
+                "DELETE FROM oly_cell.scene_participants WHERE false;",
+                "DELETE FROM oly_cell.scene_visitor_grants WHERE false;",
+                "DELETE FROM oly_cell.scene_messages WHERE false;",
                 "TRUNCATE oly_cell.receipts;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
@@ -356,12 +395,32 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.world_roles', 'UPDATE') OR
        NOT has_table_privilege(current_user, 'oly_cell.world_grants', 'SELECT') OR
-       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'DELETE') THEN
-        RAISE EXCEPTION 'missing inherited world table DML'; END IF;
+       NOT has_table_privilege(current_user, 'oly_cell.world_owners', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scenes', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scenes', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scenes', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_participants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_participants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_participants', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_presence', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') THEN
+        RAISE EXCEPTION 'missing inherited world/scene table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scenes', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_participants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.world_roles', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') THEN
-        RAISE EXCEPTION 'unexpected inherited world delete'; END IF;
+        RAISE EXCEPTION 'unexpected inherited world/scene delete'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -381,6 +440,7 @@ END $login_grants$;
                 "INSERT INTO oly_cell.receipts SELECT * FROM oly_cell.receipts "
                 "WHERE false;",
                 "DELETE FROM oly_cell.world_owners WHERE false;",
+                "DELETE FROM oly_cell.scene_presence WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -396,6 +456,10 @@ END $login_grants$;
                 "DELETE FROM oly_cell.receipts WHERE false;",
                 "DELETE FROM oly_cell.worlds WHERE false;",
                 "DELETE FROM oly_cell.world_grants WHERE false;",
+                "DELETE FROM oly_cell.scenes WHERE false;",
+                "DELETE FROM oly_cell.scene_participants WHERE false;",
+                "DELETE FROM oly_cell.scene_visitor_grants WHERE false;",
+                "DELETE FROM oly_cell.scene_messages WHERE false;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

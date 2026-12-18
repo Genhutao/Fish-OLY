@@ -17,6 +17,20 @@ inline constexpr const char* world_grant_revoke_action = "world.grant.revoke";
 inline constexpr const char* world_owner_add_action = "world.owner.add";
 inline constexpr const char* world_owner_remove_action = "world.owner.remove";
 inline constexpr const char* world_lifecycle_action = "world.lifecycle.set";
+inline constexpr const char* world_scene_create_action = "world.scene.create";
+inline constexpr const char* world_scene_update_action = "world.scene.update";
+inline constexpr const char* world_scene_lifecycle_action = "world.scene.lifecycle";
+inline constexpr const char* world_scene_visitor_grant_action = "world.scene.visitor.grant";
+inline constexpr const char* world_scene_visitor_revoke_action = "world.scene.visitor.revoke";
+
+// Shared world-command driver (fixed identity/digest/EventId across version retries).
+WorldCommandOutcome execute_world_command(const CellServiceOptions& options,
+                                          cell::PostgresCellStore& store,
+                                          UlidFactory& ids,
+                                          std::mutex& id_mutex,
+                                          const cell::CommandKey& key,
+                                          cell::CanonicalRequest canonical,
+                                          world::WorldMutation mutation);
 
 WorldCreateOutcome execute_create_world(const CellServiceOptions& options,
                                         cell::PostgresCellStore& store,
@@ -66,5 +80,56 @@ Result<std::vector<world::RoleView>> read_world_roles(cell::PostgresCellStore& s
                                                       const WorldReadRequest& request);
 Result<std::vector<world::GrantView>> read_world_grants(cell::PostgresCellStore& store,
                                                         const WorldReadRequest& request);
+
+// F2 scene control-plane commands ride the world control stream and reuse the
+// shared driver above.
+WorldCommandOutcome execute_create_scene(const CellServiceOptions& options,
+                                         cell::PostgresCellStore& store,
+                                         UlidFactory& ids,
+                                         std::mutex& id_mutex,
+                                         const CreateSceneRequest& request);
+WorldCommandOutcome execute_update_scene(const CellServiceOptions& options,
+                                         cell::PostgresCellStore& store,
+                                         UlidFactory& ids,
+                                         std::mutex& id_mutex,
+                                         const UpdateSceneRequest& request);
+WorldCommandOutcome execute_set_scene_lifecycle(const CellServiceOptions& options,
+                                                cell::PostgresCellStore& store,
+                                                UlidFactory& ids,
+                                                std::mutex& id_mutex,
+                                                const SetSceneLifecycleRequest& request);
+WorldCommandOutcome execute_grant_scene_visitor(const CellServiceOptions& options,
+                                                cell::PostgresCellStore& store,
+                                                UlidFactory& ids,
+                                                std::mutex& id_mutex,
+                                                const GrantSceneVisitorRequest& request);
+WorldCommandOutcome execute_revoke_scene_visitor(const CellServiceOptions& options,
+                                                 cell::PostgresCellStore& store,
+                                                 UlidFactory& ids,
+                                                 std::mutex& id_mutex,
+                                                 const RevokeSceneVisitorRequest& request);
+
+// F2 scene data-plane operations and bounded read surfaces.
+scene::ScenePresenceOutcome execute_enter_scene(cell::PostgresCellStore& store,
+                                                const EnterSceneRequest& request);
+scene::SceneLeaveOutcome execute_leave_scene(cell::PostgresCellStore& store,
+                                             const LeaveSceneRequest& request);
+scene::ScenePresenceOutcome execute_heartbeat_scene(cell::PostgresCellStore& store,
+                                                    const HeartbeatSceneRequest& request);
+scene::SceneMessageOutcome execute_send_scene_message(cell::PostgresCellStore& store,
+                                                      const SendSceneMessageRequest& request);
+
+Result<scene::SceneView> read_scene(cell::PostgresCellStore& store,
+                                    const SceneReadRequest& request);
+Result<std::vector<scene::SceneView>> read_scenes(cell::PostgresCellStore& store,
+                                                  const SceneListRequest& request);
+Result<std::vector<scene::SceneParticipantView>> read_scene_participants(
+    cell::PostgresCellStore& store, const SceneReadRequest& request);
+Result<std::vector<scene::ScenePresenceView>> read_scene_presence(
+    cell::PostgresCellStore& store, const SceneReadRequest& request);
+Result<std::vector<scene::SceneVisitorGrantView>> read_scene_visitors(
+    cell::PostgresCellStore& store, const SceneReadRequest& request);
+Result<scene::SceneMessagePage> read_scene_messages(cell::PostgresCellStore& store,
+                                                    const SceneMessageReadRequest& request);
 
 } // namespace oly::cell_svc::detail

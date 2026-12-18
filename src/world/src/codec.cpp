@@ -229,6 +229,36 @@ std::optional<cell::Lifecycle> lifecycle_from_tag(std::uint8_t tag) noexcept {
     }
 }
 
+bool valid_scene_capacity_value(std::uint32_t capacity) noexcept {
+    return capacity >= scene::min_scene_capacity && capacity <= scene::max_scene_capacity;
+}
+
+bool is_scene_event_kind(WorldEventKind kind) noexcept {
+    switch (kind) {
+    case WorldEventKind::scene_created:
+    case WorldEventKind::scene_updated:
+    case WorldEventKind::scene_lifecycle_changed:
+    case WorldEventKind::scene_visitor_granted:
+    case WorldEventKind::scene_visitor_revoked:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_scene_effect_kind(WorldEffectKind kind) noexcept {
+    switch (kind) {
+    case WorldEffectKind::scene_created:
+    case WorldEffectKind::scene_updated:
+    case WorldEffectKind::scene_lifecycle_changed:
+    case WorldEffectKind::scene_visitor_granted:
+    case WorldEffectKind::scene_visitor_revoked:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool valid_event_kind(WorldEventKind kind) noexcept {
     switch (kind) {
     case WorldEventKind::world_created:
@@ -238,6 +268,11 @@ bool valid_event_kind(WorldEventKind kind) noexcept {
     case WorldEventKind::grant_revoked:
     case WorldEventKind::owner_added:
     case WorldEventKind::owner_removed:
+    case WorldEventKind::scene_created:
+    case WorldEventKind::scene_updated:
+    case WorldEventKind::scene_lifecycle_changed:
+    case WorldEventKind::scene_visitor_granted:
+    case WorldEventKind::scene_visitor_revoked:
         return true;
     }
     return false;
@@ -252,9 +287,70 @@ bool valid_effect_kind(WorldEffectKind kind) noexcept {
     case WorldEffectKind::owner_added:
     case WorldEffectKind::owner_removed:
     case WorldEffectKind::lifecycle_changed:
+    case WorldEffectKind::scene_created:
+    case WorldEffectKind::scene_updated:
+    case WorldEffectKind::scene_lifecycle_changed:
+    case WorldEffectKind::scene_visitor_granted:
+    case WorldEffectKind::scene_visitor_revoked:
         return true;
     }
     return false;
+}
+
+bool valid_scene_event_fields(const WorldEvent& event) {
+    if (event.actor.is_nil() || event.at.value < 0) return false;
+    switch (event.kind) {
+    case WorldEventKind::scene_created:
+    case WorldEventKind::scene_updated:
+        return !event.scene_id.is_nil() && scene::valid_scene_title(event.scene_title) &&
+               valid_scene_capacity_value(event.scene_capacity) && event.scene_revision >= 1;
+    case WorldEventKind::scene_lifecycle_changed: {
+        std::uint8_t from = 0;
+        std::uint8_t to = 0;
+        return !event.scene_id.is_nil() &&
+               valid_lifecycle(event.from_lifecycle, from) &&
+               valid_lifecycle(event.to_lifecycle, to) &&
+               legal_world_lifecycle_transition(event.from_lifecycle, event.to_lifecycle);
+    }
+    case WorldEventKind::scene_visitor_granted:
+        return !event.scene_grant_id.is_nil() && !event.scene_id.is_nil() &&
+               !event.principal.is_nil() &&
+               scene::valid_scene_permission_mask(event.scene_permissions) &&
+               (!event.scene_expires_at || event.scene_expires_at->value >= 0);
+    case WorldEventKind::scene_visitor_revoked:
+        return !event.scene_grant_id.is_nil() && !event.scene_id.is_nil();
+    default:
+        return false;
+    }
+}
+
+bool valid_scene_effect_fields(const WorldCommandEffect& effect) {
+    if (effect.scene_id.is_nil()) return false;
+    if (effect.scene_title.size() > scene::max_scene_title_bytes) return false;
+    if (!effect.scene_title.empty() && !scene::valid_scene_title(effect.scene_title)) {
+        return false;
+    }
+    if (effect.scene_capacity != 0 && !valid_scene_capacity_value(effect.scene_capacity)) {
+        return false;
+    }
+    if (!scene::is_known_scene_permission_mask(effect.scene_permissions)) return false;
+    if (effect.scene_expires_at && effect.scene_expires_at->value < 0) return false;
+    switch (effect.kind) {
+    case WorldEffectKind::scene_created:
+    case WorldEffectKind::scene_updated:
+        return scene::valid_scene_title(effect.scene_title) &&
+               valid_scene_capacity_value(effect.scene_capacity) &&
+               effect.scene_revision >= 1;
+    case WorldEffectKind::scene_lifecycle_changed:
+        return true;
+    case WorldEffectKind::scene_visitor_granted:
+        return !effect.scene_grant_id.is_nil() &&
+               scene::valid_scene_permission_mask(effect.scene_permissions);
+    case WorldEffectKind::scene_visitor_revoked:
+        return !effect.scene_grant_id.is_nil();
+    default:
+        return false;
+    }
 }
 
 bool valid_grant(const Grant& grant) {
@@ -314,13 +410,11 @@ Result<std::vector<std::byte>> wrap_frame(std::uint32_t version, std::uint8_t re
     return out;
 }
 
-bool read_frame_header(Reader& reader, std::uint32_t expected_version, std::uint8_t expected_record) {
+bool read_frame_header(Reader& reader, std::uint32_t& version, std::uint8_t& record) {
     std::array<std::byte, 4> magic{};
-    std::uint32_t version = 0;
-    std::uint8_t record = 0;
     if (!reader.read_bytes(magic) || magic != frame_magic) return false;
-    if (!reader.read_u32(version) || version != expected_version) return false;
-    if (!reader.read_u8(record) || record != expected_record) return false;
+    if (!reader.read_u32(version)) return false;
+    if (!reader.read_u8(record)) return false;
     return true;
 }
 
@@ -393,20 +487,74 @@ Result<std::vector<std::byte>> encode_world_event(const WorldEvent& event) {
         append_u64(body, static_cast<std::uint64_t>(event.at.value));
         break;
     }
+    case WorldEventKind::scene_created:
+    case WorldEventKind::scene_updated: {
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        append_id(body, event.scene_id);
+        append_text(body, event.scene_title);
+        append_u32(body, event.scene_capacity);
+        append_u64(body, event.scene_revision);
+        append_id(body, event.actor);
+        append_u64(body, static_cast<std::uint64_t>(event.at.value));
+        break;
     }
-    return wrap_frame(world_event_codec_version, record_event, body, max_world_event_payload_bytes);
+    case WorldEventKind::scene_lifecycle_changed: {
+        std::uint8_t from = 0;
+        std::uint8_t to = 0;
+        if (!valid_lifecycle(event.from_lifecycle, from) ||
+            !valid_lifecycle(event.to_lifecycle, to) ||
+            !valid_scene_event_fields(event)) {
+            return unexpected(invalid_frame());
+        }
+        append_id(body, event.scene_id);
+        append_u8(body, from);
+        append_u8(body, to);
+        append_id(body, event.actor);
+        append_u64(body, static_cast<std::uint64_t>(event.at.value));
+        break;
+    }
+    case WorldEventKind::scene_visitor_granted: {
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        append_id(body, event.scene_grant_id);
+        append_id(body, event.scene_id);
+        append_id(body, event.principal);
+        append_u64(body, event.scene_permissions);
+        append_optional_time(body, event.scene_expires_at);
+        append_id(body, event.actor);
+        append_u64(body, static_cast<std::uint64_t>(event.at.value));
+        break;
+    }
+    case WorldEventKind::scene_visitor_revoked: {
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        append_id(body, event.scene_grant_id);
+        append_id(body, event.scene_id);
+        append_id(body, event.actor);
+        append_u64(body, static_cast<std::uint64_t>(event.at.value));
+        break;
+    }
+    }
+    const auto version = is_scene_event_kind(event.kind)
+                             ? world_scene_event_codec_version
+                             : world_event_codec_version;
+    return wrap_frame(version, record_event, body, max_world_event_payload_bytes);
 }
 
 Result<WorldEvent> decode_world_event(std::span<const std::byte> payload) {
     if (payload.size() > max_world_event_payload_bytes) return unexpected(invalid_frame());
     Reader reader{payload};
-    if (!read_frame_header(reader, world_event_codec_version, record_event)) {
+    std::uint32_t version = 0;
+    std::uint8_t record = 0;
+    if (!read_frame_header(reader, version, record) || record != record_event) {
         return unexpected(invalid_frame());
     }
     std::uint8_t raw_kind = 0;
     if (!reader.read_u8(raw_kind)) return unexpected(invalid_frame());
     const auto kind = static_cast<WorldEventKind>(raw_kind);
     if (!valid_event_kind(kind)) return unexpected(invalid_frame());
+    if (version != (is_scene_event_kind(kind) ? world_scene_event_codec_version
+                                              : world_event_codec_version)) {
+        return unexpected(invalid_frame());
+    }
 
     WorldEvent event;
     event.kind = kind;
@@ -474,6 +622,52 @@ Result<WorldEvent> decode_world_event(std::span<const std::byte> payload) {
         }
         break;
     }
+    case WorldEventKind::scene_created:
+    case WorldEventKind::scene_updated: {
+        if (!reader.read_id(event.scene_id) ||
+            !reader.read_text(event.scene_title, scene::max_scene_title_bytes) ||
+            !reader.read_u32(event.scene_capacity) ||
+            !reader.read_u64(event.scene_revision) || !reader.read_id(event.actor) ||
+            !reader.read_time(event.at)) {
+            return unexpected(invalid_frame());
+        }
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        break;
+    }
+    case WorldEventKind::scene_lifecycle_changed: {
+        std::uint8_t from = 0;
+        std::uint8_t to = 0;
+        if (!reader.read_id(event.scene_id) || !reader.read_u8(from) ||
+            !reader.read_u8(to) || !reader.read_id(event.actor) ||
+            !reader.read_time(event.at)) {
+            return unexpected(invalid_frame());
+        }
+        const auto from_lifecycle = lifecycle_from_tag(from);
+        const auto to_lifecycle = lifecycle_from_tag(to);
+        if (!from_lifecycle || !to_lifecycle) return unexpected(invalid_frame());
+        event.from_lifecycle = *from_lifecycle;
+        event.to_lifecycle = *to_lifecycle;
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        break;
+    }
+    case WorldEventKind::scene_visitor_granted: {
+        if (!reader.read_id(event.scene_grant_id) || !reader.read_id(event.scene_id) ||
+            !reader.read_id(event.principal) || !reader.read_u64(event.scene_permissions) ||
+            !reader.read_optional_time(event.scene_expires_at) ||
+            !reader.read_id(event.actor) || !reader.read_time(event.at)) {
+            return unexpected(invalid_frame());
+        }
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        break;
+    }
+    case WorldEventKind::scene_visitor_revoked: {
+        if (!reader.read_id(event.scene_grant_id) || !reader.read_id(event.scene_id) ||
+            !reader.read_id(event.actor) || !reader.read_time(event.at)) {
+            return unexpected(invalid_frame());
+        }
+        if (!valid_scene_event_fields(event)) return unexpected(invalid_frame());
+        break;
+    }
     }
     if (reader.remaining() != 0) return unexpected(invalid_frame());
     return event;
@@ -494,6 +688,10 @@ Result<std::vector<std::byte>> encode_world_command_effect(const WorldCommandEff
     if (effect.parent_grant_id && effect.parent_grant_id->is_nil()) {
         return unexpected(invalid_frame());
     }
+    const bool scene_kind = is_scene_effect_kind(effect.kind);
+    if (scene_kind && !valid_scene_effect_fields(effect)) {
+        return unexpected(invalid_frame());
+    }
     switch (effect.kind) {
     case WorldEffectKind::role_published:
         if (effect.role_revision == 0 || effect.role_name.empty()) {
@@ -508,6 +706,11 @@ Result<std::vector<std::byte>> encode_world_command_effect(const WorldCommandEff
     case WorldEffectKind::owner_added:
     case WorldEffectKind::owner_removed:
     case WorldEffectKind::lifecycle_changed:
+    case WorldEffectKind::scene_created:
+    case WorldEffectKind::scene_updated:
+    case WorldEffectKind::scene_lifecycle_changed:
+    case WorldEffectKind::scene_visitor_granted:
+    case WorldEffectKind::scene_visitor_revoked:
         break;
     }
 
@@ -521,20 +724,37 @@ Result<std::vector<std::byte>> encode_world_command_effect(const WorldCommandEff
     append_u8(body, effect.remaining_delegation);
     append_u32(body, effect.cascaded_revocations);
     append_u8(body, lifecycle);
-    return wrap_frame(world_effect_codec_version, record_effect, body,
-                      max_world_effect_payload_bytes);
+    if (scene_kind) {
+        append_id(body, effect.scene_id);
+        append_id(body, effect.scene_grant_id);
+        append_text(body, effect.scene_title);
+        append_u32(body, effect.scene_capacity);
+        append_u64(body, effect.scene_revision);
+        append_u64(body, effect.scene_permissions);
+        append_optional_time(body, effect.scene_expires_at);
+    }
+    const auto version = scene_kind ? world_scene_effect_codec_version
+                                    : world_effect_codec_version;
+    return wrap_frame(version, record_effect, body, max_world_effect_payload_bytes);
 }
 
 Result<WorldCommandEffect> decode_world_command_effect(std::span<const std::byte> payload) {
     if (payload.size() > max_world_effect_payload_bytes) return unexpected(invalid_frame());
     Reader reader{payload};
-    if (!read_frame_header(reader, world_effect_codec_version, record_effect)) {
+    std::uint32_t version = 0;
+    std::uint8_t record = 0;
+    if (!read_frame_header(reader, version, record) || record != record_effect) {
         return unexpected(invalid_frame());
     }
     std::uint8_t raw_kind = 0;
     if (!reader.read_u8(raw_kind)) return unexpected(invalid_frame());
     const auto kind = static_cast<WorldEffectKind>(raw_kind);
     if (!valid_effect_kind(kind)) return unexpected(invalid_frame());
+    const bool scene_kind = is_scene_effect_kind(kind);
+    if (version != (scene_kind ? world_scene_effect_codec_version
+                               : world_effect_codec_version)) {
+        return unexpected(invalid_frame());
+    }
 
     WorldCommandEffect effect;
     effect.kind = kind;
@@ -548,6 +768,17 @@ Result<WorldCommandEffect> decode_world_command_effect(std::span<const std::byte
         !reader.read_u32(effect.cascaded_revocations) ||
         !reader.read_u8(lifecycle_raw)) {
         return unexpected(invalid_frame());
+    }
+    if (scene_kind) {
+        if (!reader.read_id(effect.scene_id) ||
+            !reader.read_id(effect.scene_grant_id) ||
+            !reader.read_text(effect.scene_title, scene::max_scene_title_bytes) ||
+            !reader.read_u32(effect.scene_capacity) ||
+            !reader.read_u64(effect.scene_revision) ||
+            !reader.read_u64(effect.scene_permissions) ||
+            !reader.read_optional_time(effect.scene_expires_at)) {
+            return unexpected(invalid_frame());
+        }
     }
     if (reader.remaining() != 0) return unexpected(invalid_frame());
     const auto lifecycle = lifecycle_from_tag(lifecycle_raw);
@@ -574,7 +805,15 @@ Result<WorldCommandEffect> decode_world_command_effect(std::span<const std::byte
     case WorldEffectKind::owner_added:
     case WorldEffectKind::owner_removed:
     case WorldEffectKind::lifecycle_changed:
+    case WorldEffectKind::scene_created:
+    case WorldEffectKind::scene_updated:
+    case WorldEffectKind::scene_lifecycle_changed:
+    case WorldEffectKind::scene_visitor_granted:
+    case WorldEffectKind::scene_visitor_revoked:
         break;
+    }
+    if (scene_kind && !valid_scene_effect_fields(effect)) {
+        return unexpected(invalid_frame());
     }
     return effect;
 }

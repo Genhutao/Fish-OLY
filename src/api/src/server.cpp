@@ -22,6 +22,7 @@
 #include "oly/rpc/tcp.hpp"
 #include "oly/session/explain.hpp"
 #include "oly/session/replay.hpp"
+#include "oly/scene/scene.hpp"
 #include "oly/world/codec.hpp"
 #include "oly/world/world.hpp"
 
@@ -4759,6 +4760,96 @@ Result<cell::Lifecycle> lifecycle_field(const bj::object& o) {
     return *parsed;
 }
 
+// ── F2 scene request helpers ────────────────────────────────────────────────
+Result<scene::SceneId> scene_id_field(const bj::object& o) {
+    const auto parsed = id_field<scene::SceneId>(o, "scene");
+    if (!parsed || parsed->is_nil()) {
+        return unexpected(err("cell.invalid_request", "scene must be a non-nil ULID"));
+    }
+    return *parsed;
+}
+
+Result<std::string> scene_title_field(const bj::object& o) {
+    const auto title = string_field(o, "title");
+    if (!title || !scene::valid_scene_title(*title)) {
+        return unexpected(err("cell.invalid_request",
+                              "title must be 1..200 UTF-8 bytes without control characters"));
+    }
+    return *title;
+}
+
+Result<std::uint32_t> scene_capacity_field(const bj::object& o) {
+    const auto capacity = i64_field(o, "capacity");
+    if (!capacity ||
+        *capacity < static_cast<std::int64_t>(scene::min_scene_capacity) ||
+        *capacity > static_cast<std::int64_t>(scene::max_scene_capacity)) {
+        return unexpected(err("cell.invalid_request", "capacity must be an integer 1..1024"));
+    }
+    return static_cast<std::uint32_t>(*capacity);
+}
+
+Result<std::uint64_t> scene_positive_u64_field(const bj::object& o, const char* key,
+                                               const char* message) {
+    const auto value = i64_field(o, key);
+    if (!value || *value <= 0) {
+        return unexpected(err("cell.invalid_request", message));
+    }
+    return static_cast<std::uint64_t>(*value);
+}
+
+Result<std::int64_t> scene_ttl_field(const bj::object& o) {
+    const auto ttl = i64_field(o, "ttl_ms");
+    if (!ttl || !scene::valid_scene_lease_ttl_ms(*ttl)) {
+        return unexpected(err("cell.invalid_request",
+                              "ttl_ms must be an integer 50..300000"));
+    }
+    return *ttl;
+}
+
+Result<scene::ScenePermissionMask> scene_permissions_field(const bj::object& o) {
+    const auto mask = permission_mask_field(o, "permissions", true);
+    if (!mask) return unexpected(mask.error());
+    if (!scene::valid_scene_permission_mask(*mask)) {
+        return unexpected(err("cell.invalid_request",
+                              "permissions must be a non-zero scene permission mask (bits 0..2)"));
+    }
+    return *mask;
+}
+
+Result<std::vector<std::byte>> scene_body_hex_field(const bj::object& o) {
+    const auto* value = field(o, "body_hex");
+    if (value == nullptr || value->is_null()) {
+        return unexpected(err("cell.invalid_request", "body_hex is required"));
+    }
+    if (!value->is_string()) {
+        return unexpected(err("cell.invalid_request", "body_hex must be a string"));
+    }
+    const auto& text = value->as_string();
+    if (text.size() % 2 != 0) {
+        return unexpected(err("cell.invalid_request", "body_hex must have even length"));
+    }
+    if (text.size() / 2 > scene::max_scene_message_body_bytes) {
+        return unexpected(err("cell.invalid_request", "body_hex exceeds 16384 bytes"));
+    }
+    const auto nib = [](const char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<std::byte> out;
+    out.reserve(text.size() / 2);
+    for (std::size_t i = 0; i < text.size(); i += 2) {
+        const int hi = nib(text[i]);
+        const int lo = nib(text[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return unexpected(err("cell.invalid_request", "body_hex contains non-hex characters"));
+        }
+        out.push_back(static_cast<std::byte>((hi << 4) | lo));
+    }
+    return out;
+}
+
 // ── Strict model-task body members ───────────────────────────────────────────
 // boost::json objects cannot retain duplicate member names, so a strict endpoint
 // scans the raw object first. Only plain (unescaped) top-level names are accepted;
@@ -5010,15 +5101,19 @@ unsigned status_for(const Error& e) {
     if (e.code == "cell.invalid" || e.code.starts_with("cell.invalid") || e.code == "cell.request_too_large" ||
         e.code.starts_with("cell_svc.text_task_") ||
         e.code.starts_with("world.invalid") || e.code == "world.codec_invalid" ||
-        e.code == "world.grant_id_nil" || e.code == "world.canon_too_large") return 400;
+        e.code == "world.grant_id_nil" || e.code == "world.canon_too_large" ||
+        e.code.starts_with("scene.invalid") || e.code == "scene.id_nil") return 400;
     if (e.code == "cell.permission_denied" || e.code == "world.permission_denied" ||
         e.code == "world.delegation_denied" || e.code == "world.no_delegation_authority" ||
-        e.code == "world.delegation_depth_exhausted") return 403;
+        e.code == "world.delegation_depth_exhausted" ||
+        e.code == "scene.permission_denied") return 403;
     if (e.code == "cell.stream_missing" || e.code == "cell.task_missing" ||
         e.code == "cell.receipt_missing" || e.code == "world.not_found" ||
         e.code == "world.world_not_found" || e.code == "world.role_not_found" ||
         e.code == "world.grant_not_found" || e.code == "world.owner_missing" ||
-        e.code == "world.owner_not_found") return 404;
+        e.code == "world.owner_not_found" ||
+        e.code == "scene.not_found" || e.code == "scene.scene_not_found" ||
+        e.code == "scene.visitor_not_found" || e.code == "scene.grant_not_found") return 404;
     if (e.code == "cell.stream_exists" || e.code == "cell.identity_conflict" ||
         e.code == "cell.version_conflict" || e.code == "cell.lifecycle_denied" ||
         e.code == "cell.stale_owner" || e.code == "cell.claim_active" ||
@@ -5035,18 +5130,32 @@ unsigned status_for(const Error& e) {
         e.code == "world.role_revision_conflict" || e.code == "world.exists" ||
         e.code == "world.owner_immutable" || e.code == "world.immutable" ||
         e.code == "world.grant_cascade_required" || e.code == "world.truncate_denied" ||
-        e.code == "world.role_revision_exhausted") {
+        e.code == "world.role_revision_exhausted" ||
+        e.code == "scene.exists" || e.code == "scene.scene_exists" ||
+        e.code == "scene.version_conflict" || e.code == "scene.lifecycle_denied" ||
+        e.code == "scene.lifecycle_unchanged" || e.code == "scene.visitor_exists" ||
+        e.code == "scene.visitor_already_revoked" || e.code == "scene.capacity_exceeded" ||
+        e.code == "scene.already_present" || e.code == "scene.not_present" ||
+        e.code == "scene.stale_lease" || e.code == "scene.lease_expired" ||
+        e.code == "scene.identity_conflict" || e.code == "scene.presence_required" ||
+        e.code == "scene.visitor_immutable" || e.code == "scene.truncate_denied" ||
+        e.code == "scene.scene_immutable" || e.code == "scene.participant_immutable" ||
+        e.code == "scene.presence_immutable" || e.code == "scene.message_immutable" ||
+        e.code == "scene.visitor_grant_immutable") {
         return 409;
     }
-    if (e.code == "world.read_limit_exceeded" || e.code == "world.output_too_large") {
+    if (e.code == "world.read_limit_exceeded" || e.code == "world.output_too_large" ||
+        e.code == "scene.read_limit_exceeded" || e.code == "scene.page_bound_invalid") {
         return 413;
     }
     if (e.code == "cell.retry_budget_exhausted" || e.code == "cell.receipt_capacity" ||
         e.code == "cell.commit_too_large" || e.code == "cell.admission_quota_exhausted" ||
         e.code == "world.retry_budget_exhausted" ||
-        e.code.starts_with("world.retry")) return 429;
+        e.code.starts_with("world.retry") ||
+        e.code == "scene.retry_budget_exhausted") return 429;
     if (e.code == "cell.schema_upgrade_required" ||
-        e.code == "world.schema_upgrade_required") return 503;
+        e.code == "world.schema_upgrade_required" ||
+        e.code == "scene.schema_upgrade_required") return 503;
     return 503;
 }
 
@@ -5067,7 +5176,8 @@ http::response<http::string_body> committed_response(const cell::Receipt& receip
 
 // World command responses share the committed_response envelope and carry a uniform
 // effect block whose kind-specific fields describe the applied mutation.
-bj::object world_effect_json(const world::WorldCommandEffect& effect) {
+bj::object world_effect_json(const world::WorldCommandEffect& effect,
+                             const PrincipalId* visitor_principal = nullptr) {
     bj::object out;
     const char* kind = "none";
     switch (effect.kind) {
@@ -5078,6 +5188,17 @@ bj::object world_effect_json(const world::WorldCommandEffect& effect) {
     case world::WorldEffectKind::owner_added: kind = "owner_added"; break;
     case world::WorldEffectKind::owner_removed: kind = "owner_removed"; break;
     case world::WorldEffectKind::lifecycle_changed: kind = "lifecycle_changed"; break;
+    case world::WorldEffectKind::scene_created: kind = "scene_created"; break;
+    case world::WorldEffectKind::scene_updated: kind = "scene_updated"; break;
+    case world::WorldEffectKind::scene_lifecycle_changed:
+        kind = "scene_lifecycle_changed";
+        break;
+    case world::WorldEffectKind::scene_visitor_granted:
+        kind = "scene_visitor_granted";
+        break;
+    case world::WorldEffectKind::scene_visitor_revoked:
+        kind = "scene_visitor_revoked";
+        break;
     }
     out["kind"] = kind;
     switch (effect.kind) {
@@ -5106,6 +5227,35 @@ bj::object world_effect_json(const world::WorldCommandEffect& effect) {
     case world::WorldEffectKind::lifecycle_changed:
         out["lifecycle"] = lifecycle_text(effect.lifecycle);
         break;
+    case world::WorldEffectKind::scene_created:
+    case world::WorldEffectKind::scene_updated:
+        out["scene"] = effect.scene_id.str();
+        out["title"] = effect.scene_title;
+        out["capacity"] = static_cast<std::uint64_t>(effect.scene_capacity);
+        out["revision"] = effect.scene_revision;
+        out["lifecycle"] = lifecycle_text(effect.lifecycle);
+        break;
+    case world::WorldEffectKind::scene_lifecycle_changed:
+        out["scene"] = effect.scene_id.str();
+        if (!effect.scene_title.empty()) out["title"] = effect.scene_title;
+        if (effect.scene_capacity != 0) {
+            out["capacity"] = static_cast<std::uint64_t>(effect.scene_capacity);
+        }
+        if (effect.scene_revision != 0) out["revision"] = effect.scene_revision;
+        out["lifecycle"] = lifecycle_text(effect.lifecycle);
+        break;
+    case world::WorldEffectKind::scene_visitor_granted:
+    case world::WorldEffectKind::scene_visitor_revoked:
+        out["scene"] = effect.scene_id.str();
+        out["grant"] = effect.scene_grant_id.str();
+        if (visitor_principal != nullptr && !visitor_principal->is_nil()) {
+            out["principal"] = visitor_principal->str();
+        }
+        if (effect.scene_permissions != 0) {
+            out["permissions"] = static_cast<std::uint64_t>(effect.scene_permissions);
+        }
+        if (effect.scene_expires_at) out["expires_at_ms"] = effect.scene_expires_at->value;
+        break;
     case world::WorldEffectKind::none:
         break;
     }
@@ -5126,7 +5276,8 @@ http::response<http::string_body> world_created_response(const CellWorldCreated&
 }
 
 http::response<http::string_body> world_command_response(
-    const CellWorldCommandResult& result, const world::WorldKey& key) {
+    const CellWorldCommandResult& result, const world::WorldKey& key,
+    const unsigned status = 200, const PrincipalId* visitor_principal = nullptr) {
     bj::object body;
     body["state"] = "committed";
     body["replayed"] = result.replayed;
@@ -5136,8 +5287,8 @@ http::response<http::string_body> world_command_response(
     body["version"] = version_json(result.version);
     body["evidence"] = evidence_json(result.evidence);
     body["receipt"] = receipt_json(result.receipt, true);
-    body["effect"] = world_effect_json(result.effect);
-    return json_res(200, std::move(body));
+    body["effect"] = world_effect_json(result.effect, visitor_principal);
+    return json_res(status, std::move(body));
 }
 
 // 202 means admitted (pending/terminal replay may be 200). The task block carries only
@@ -5198,6 +5349,84 @@ http::response<http::string_body> unknown_response(const cell::CommandKey& key,
     return json_res(200, std::move(body));
 }
 
+// ── F2 scene / co-presence response helpers ─────────────────────────────────
+bj::object scene_json(const scene::SceneView& view) {
+    bj::object out;
+    out["scene"] = view.key.scene.str();
+    out["world"] = view.key.world.str();
+    out["tenant"] = view.key.tenant.str();
+    out["title"] = view.title;
+    out["capacity"] = static_cast<std::uint64_t>(view.capacity);
+    out["lifecycle"] = lifecycle_text(view.lifecycle);
+    out["revision"] = view.revision;
+    out["next_message_seq"] = view.next_message_seq;
+    out["created_at_ms"] = view.created_at.value;
+    out["created_by"] = view.created_by.str();
+    out["updated_at_ms"] = view.updated_at.value;
+    out["updated_by"] = view.updated_by.str();
+    return out;
+}
+
+bj::object scene_presence_json(const scene::ScenePresenceView& presence) {
+    bj::object out;
+    out["principal"] = presence.principal.str();
+    out["generation"] = presence.generation;
+    out["last_heartbeat_ms"] = presence.last_heartbeat_at.value;
+    out["expires_at_ms"] = presence.expires_at.value;
+    return out;
+}
+
+http::response<http::string_body> scene_presence_response(
+    const scene::ScenePresenceResult& result) {
+    bj::object body;
+    body["state"] = "present";
+    body["replayed"] = result.replayed;
+    body["scene"] = result.presence.key.scene.str();
+    body["world"] = result.presence.key.world.str();
+    body["tenant"] = result.presence.key.tenant.str();
+    body["principal"] = result.presence.principal.str();
+    body["generation"] = result.presence.generation;
+    body["last_heartbeat_ms"] = result.presence.last_heartbeat_at.value;
+    body["expires_at_ms"] = result.presence.expires_at.value;
+    return json_res(200, std::move(body));
+}
+
+http::response<http::string_body> scene_leave_response(
+    const scene::SceneLeaveResult& result, const scene::SceneKey& key,
+    const PrincipalId& principal) {
+    bj::object body;
+    body["state"] = "left";
+    body["replayed"] = result.replayed;
+    body["scene"] = key.scene.str();
+    body["world"] = key.world.str();
+    body["tenant"] = key.tenant.str();
+    body["principal"] = principal.str();
+    return json_res(200, std::move(body));
+}
+
+bj::object scene_message_json(const scene::SceneMessageView& message) {
+    bj::object out;
+    out["id"] = message.id.str();
+    out["seq"] = message.seq;
+    out["sender"] = message.sender.str();
+    out["body_hex"] = cell_hex(
+        std::span<const std::byte>{message.body.data(), message.body.size()});
+    out["created_at_ms"] = message.created_at.value;
+    return out;
+}
+
+http::response<http::string_body> scene_message_response(
+    const scene::SceneMessageResult& result) {
+    bj::object body;
+    body["state"] = "recorded";
+    body["replayed"] = result.replayed;
+    body["scene"] = result.message.key.scene.str();
+    body["world"] = result.message.key.world.str();
+    body["tenant"] = result.message.key.tenant.str();
+    body["message"] = scene_message_json(result.message);
+    return json_res(200, std::move(body));
+}
+
 std::optional<std::uint64_t> query_u64(const std::string_view query, const std::string_view key) {
     const std::string needle = std::string{key} + "=";
     std::size_t pos = 0;
@@ -5212,6 +5441,35 @@ std::optional<std::uint64_t> query_u64(const std::string_view query, const std::
         return std::nullopt;
     }
     return std::nullopt;
+}
+
+struct QueryU64 {
+    bool present{};
+    bool valid{};
+    std::uint64_t value{};
+};
+
+QueryU64 query_u64_checked(const std::string_view query, const std::string_view key) {
+    const std::string needle = std::string{key} + "=";
+    std::size_t pos = 0;
+    while ((pos = query.find(needle, pos)) != std::string_view::npos) {
+        const bool clean_head = pos == 0 || query[pos - 1] == '&';
+        const std::size_t begin = pos + needle.size();
+        pos = begin;
+        if (!clean_head) continue;
+        const std::size_t end = query.find('&', begin);
+        const auto text =
+            query.substr(begin, end == std::string_view::npos ? std::string_view::npos
+                                                              : end - begin);
+        if (text.empty()) return QueryU64{};
+        std::uint64_t value = 0;
+        const auto res = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
+            return QueryU64{true, true, value};
+        }
+        return QueryU64{true, false, 0};
+    }
+    return QueryU64{};
 }
 
 } // namespace cell_http
@@ -6206,6 +6464,665 @@ awaitable<http::response<http::string_body>> handle_cell(
         }
         const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ── F2 scene / co-presence routes ─────────────────────────────────────
+    // POST /v1/cell/worlds/{world}/scenes
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "scenes") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto scene_id = cell_http::scene_id_field(*body);
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto title = cell_http::scene_title_field(*body);
+        if (!title) co_return err_res(400, "validation_failed", title.error().message);
+        const auto capacity = cell_http::scene_capacity_field(*body);
+        if (!capacity) co_return err_res(400, "validation_failed", capacity.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellCreateSceneRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.scene = *scene_id;
+        request.title = *title;
+        request.capacity = *capacity;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->create_scene(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(
+                *confirmed, world_key, confirmed->replayed ? 200 : 201);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "scenes") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellSceneListRequest request;
+        request.world = world_key;
+        request.reader = cred->principal;
+        auto scenes = co_await impl.cell_offload<Result<std::vector<scene::SceneView>>>(
+            [gateway, request]() { return gateway->list_scenes(request); });
+        if (!scenes) co_return err_res(503, scenes.error().code, scenes.error().message);
+        if (!scenes->has_value()) {
+            co_return err_res(cell_http::status_for(scenes->error()), scenes->error().code,
+                              scenes->error().message);
+        }
+        bj::array items;
+        for (const auto& view : **scenes) items.push_back(cell_http::scene_json(view));
+        bj::object response;
+        response["world"] = world_key.world.str();
+        response["scenes"] = std::move(items);
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}
+    if (req.method() == http::verb::get && seg.size() == 6 && seg[2] == "worlds" &&
+        seg[4] == "scenes") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellSceneReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        auto view = co_await impl.cell_offload<Result<scene::SceneView>>(
+            [gateway, request]() { return gateway->get_scene(request); });
+        if (!view) co_return err_res(503, view.error().code, view.error().message);
+        if (!view->has_value()) {
+            co_return err_res(cell_http::status_for(view->error()), view->error().code,
+                              view->error().message);
+        }
+        co_return json_res(200, cell_http::scene_json(**view));
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/update
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "update") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto title = cell_http::scene_title_field(*body);
+        if (!title) co_return err_res(400, "validation_failed", title.error().message);
+        const auto capacity = cell_http::scene_capacity_field(*body);
+        if (!capacity) co_return err_res(400, "validation_failed", capacity.error().message);
+        const auto expected_revision = cell_http::scene_positive_u64_field(
+            *body, "expected_revision", "expected_revision must be a positive integer");
+        if (!expected_revision) {
+            co_return err_res(400, "validation_failed", expected_revision.error().message);
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellUpdateSceneRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.scene = *scene_id;
+        request.title = *title;
+        request.capacity = *capacity;
+        request.expected_revision = *expected_revision;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->update_scene(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/lifecycle
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "lifecycle") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto lifecycle = cell_http::lifecycle_field(*body);
+        if (!lifecycle) co_return err_res(400, "validation_failed", lifecycle.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellSetSceneLifecycleRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.scene = *scene_id;
+        request.lifecycle = *lifecycle;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->set_scene_lifecycle(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/visitors
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "visitors") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+
+        const auto principal = cell_http::principal_field(*body, "principal");
+        if (!principal) co_return err_res(400, "validation_failed", principal.error().message);
+        const auto permissions = cell_http::scene_permissions_field(*body);
+        if (!permissions) {
+            co_return err_res(400, "validation_failed", permissions.error().message);
+        }
+        std::optional<cell::UnixMillis> expires_at;
+        if (const auto* value = cell_http::field(*body, "expires_at_ms");
+            value != nullptr && !value->is_null()) {
+            const auto expires = cell_http::i64_field(*body, "expires_at_ms");
+            if (!expires || *expires < 0) {
+                co_return err_res(400, "validation_failed",
+                                  "expires_at_ms must be a non-negative integer");
+            }
+            expires_at = cell::UnixMillis{*expires};
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        const PrincipalId visitor_principal = *principal;
+        CellGrantSceneVisitorRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.scene = *scene_id;
+        request.principal = visitor_principal;
+        request.permissions = *permissions;
+        request.expires_at = expires_at;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->grant_scene_visitor(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(
+                *confirmed, world_key, 200, &visitor_principal);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/visitors
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "visitors") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+
+        CellSceneReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        auto grants = co_await impl.cell_offload<
+            Result<std::vector<scene::SceneVisitorGrantView>>>(
+            [gateway, request]() { return gateway->list_scene_visitors(request); });
+        if (!grants) co_return err_res(503, grants.error().code, grants.error().message);
+        if (!grants->has_value()) {
+            co_return err_res(cell_http::status_for(grants->error()), grants->error().code,
+                              grants->error().message);
+        }
+        bj::array visitors;
+        for (const auto& grant : **grants) {
+            bj::object item;
+            item["grant"] = grant.id.str();
+            item["principal"] = grant.principal.str();
+            item["permissions"] = static_cast<std::uint64_t>(grant.permissions);
+            item["issued_by"] = grant.issued_by.str();
+            item["issued_at_ms"] = grant.issued_at.value;
+            if (grant.expires_at) item["expires_at_ms"] = grant.expires_at->value;
+            if (grant.revoked_at) item["revoked_at_ms"] = grant.revoked_at->value;
+            visitors.push_back(std::move(item));
+        }
+        bj::object response;
+        response["scene"] = scene_key.scene.str();
+        response["visitors"] = std::move(visitors);
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/visitors/{grant}/revoke
+    if (req.method() == http::verb::post && seg.size() == 9 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "visitors" && seg[8] == "revoke") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto grant = cell_http::parse_path_id<scene::SceneVisitorGrantId>(
+            seg[7], "grant");
+        if (!grant) co_return err_res(400, "validation_failed", grant.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const world::WorldKey world_key{*tenant, *world_id};
+        CellRevokeSceneVisitorRequest request;
+        request.world = world_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.scene = *scene_id;
+        request.grant = *grant;
+
+        auto outcome = co_await impl.cell_offload<CellWorldCommandOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->revoke_scene_visitor(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
+            impl.publish_cell(
+                StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            co_return cell_http::world_command_response(*confirmed, world_key);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/enter
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "enter") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        const auto ttl = cell_http::scene_ttl_field(*body);
+        if (!ttl) co_return err_res(400, "validation_failed", ttl.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellEnterSceneRequest request;
+        request.key = scene_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        request.ttl_ms = *ttl;
+
+        auto outcome = co_await impl.cell_offload<scene::ScenePresenceOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->enter_scene(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* present = std::get_if<scene::ScenePresenceResult>(&*outcome)) {
+            co_return cell_http::scene_presence_response(*present);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/leave
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "leave") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellLeaveSceneRequest request;
+        request.key = scene_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+
+        auto outcome = co_await impl.cell_offload<scene::SceneLeaveOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->leave_scene(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* left = std::get_if<scene::SceneLeaveResult>(&*outcome)) {
+            co_return cell_http::scene_leave_response(*left, scene_key, cred->principal);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/heartbeat
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "heartbeat") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        const auto generation = cell_http::scene_positive_u64_field(
+            *body, "generation", "generation must be a positive integer");
+        if (!generation) {
+            co_return err_res(400, "validation_failed", generation.error().message);
+        }
+        const auto ttl = cell_http::scene_ttl_field(*body);
+        if (!ttl) co_return err_res(400, "validation_failed", ttl.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellHeartbeatSceneRequest request;
+        request.key = scene_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        request.expected_generation = *generation;
+        request.ttl_ms = *ttl;
+
+        auto outcome = co_await impl.cell_offload<scene::ScenePresenceOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->heartbeat_scene(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* present = std::get_if<scene::ScenePresenceResult>(&*outcome)) {
+            co_return cell_http::scene_presence_response(*present);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/messages
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "messages") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        auto message_body = cell_http::scene_body_hex_field(*body);
+        if (!message_body) {
+            co_return err_res(400, "validation_failed", message_body.error().message);
+        }
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellSendSceneMessageRequest request;
+        request.key = scene_key;
+        request.sender = cred->principal;
+        request.command = *command;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        request.body = std::move(*message_body);
+
+        auto outcome = co_await impl.cell_offload<scene::SceneMessageOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->send_scene_message(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<scene::SceneMessageResult>(&*outcome)) {
+            co_return cell_http::scene_message_response(*recorded);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/messages
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "messages") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+
+        const auto after_q = cell_http::query_u64_checked(query, "after");
+        if (after_q.present && !after_q.valid) {
+            co_return err_res(400, "validation_failed",
+                              "after must be a non-negative integer");
+        }
+        if (after_q.present &&
+            after_q.value >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            co_return err_res(400, "validation_failed",
+                              "after must be a non-negative integer");
+        }
+        const auto limit_q = cell_http::query_u64_checked(query, "limit");
+        if (limit_q.present && !limit_q.valid) {
+            co_return err_res(400, "validation_failed",
+                              "limit must be a non-negative integer");
+        }
+        if (limit_q.present && (limit_q.value == 0 ||
+                                limit_q.value > scene::max_scene_message_page_rows)) {
+            co_return err_res(413, "scene.page_bound_invalid",
+                              "message page limit is out of range");
+        }
+        const auto max_bytes_q = cell_http::query_u64_checked(query, "max_bytes");
+        if (max_bytes_q.present && !max_bytes_q.valid) {
+            co_return err_res(400, "validation_failed",
+                              "max_bytes must be a non-negative integer");
+        }
+        if (max_bytes_q.present && (max_bytes_q.value == 0 ||
+                                    max_bytes_q.value > scene::max_scene_message_page_bytes)) {
+            co_return err_res(413, "scene.page_bound_invalid",
+                              "message page byte bound is out of range");
+        }
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellSceneMessageReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        request.after_seq = after_q.present ? after_q.value : 0;
+        request.limit = limit_q.present ? static_cast<std::uint32_t>(limit_q.value)
+                                        : static_cast<std::uint32_t>(64);
+        request.max_bytes = max_bytes_q.present
+                                ? static_cast<std::uint32_t>(max_bytes_q.value)
+                                : static_cast<std::uint32_t>(64 * 1024);
+
+        auto page = co_await impl.cell_offload<Result<scene::SceneMessagePage>>(
+            [gateway, request]() { return gateway->list_scene_messages(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        const auto& p = **page;
+        bj::array messages;
+        for (const auto& message : p.messages) {
+            messages.push_back(cell_http::scene_message_json(message));
+        }
+        bj::object response;
+        response["scene"] = scene_key.scene.str();
+        response["messages"] = std::move(messages);
+        response["more"] = p.more;
+        response["upper_seq"] = p.upper_seq;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/participants
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "participants") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+
+        CellSceneReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        auto participants = co_await impl.cell_offload<
+            Result<std::vector<scene::SceneParticipantView>>>(
+            [gateway, request]() { return gateway->list_scene_participants(request); });
+        if (!participants) {
+            co_return err_res(503, participants.error().code, participants.error().message);
+        }
+        if (!participants->has_value()) {
+            co_return err_res(cell_http::status_for(participants->error()),
+                              participants->error().code, participants->error().message);
+        }
+        bj::array items;
+        for (const auto& participant : **participants) {
+            bj::object item;
+            item["principal"] = participant.principal.str();
+            item["present"] = participant.present;
+            item["joined_at_ms"] = participant.joined_at.value;
+            if (participant.left_at) item["left_at_ms"] = participant.left_at->value;
+            if (participant.presence) {
+                bj::object presence;
+                presence["generation"] = participant.presence->generation;
+                presence["last_heartbeat_ms"] =
+                    participant.presence->last_heartbeat_at.value;
+                presence["expires_at_ms"] = participant.presence->expires_at.value;
+                item["presence"] = std::move(presence);
+            }
+            items.push_back(std::move(item));
+        }
+        bj::object response;
+        response["scene"] = scene_key.scene.str();
+        response["participants"] = std::move(items);
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/presence
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "presence") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+
+        CellSceneReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        auto presence = co_await impl.cell_offload<
+            Result<std::vector<scene::ScenePresenceView>>>(
+            [gateway, request]() { return gateway->list_scene_presence(request); });
+        if (!presence) co_return err_res(503, presence.error().code, presence.error().message);
+        if (!presence->has_value()) {
+            co_return err_res(cell_http::status_for(presence->error()), presence->error().code,
+                              presence->error().message);
+        }
+        bj::array items;
+        for (const auto& entry : **presence) {
+            items.push_back(cell_http::scene_presence_json(entry));
+        }
+        bj::object response;
+        response["scene"] = scene_key.scene.str();
+        response["presence"] = std::move(items);
+        co_return json_res(200, std::move(response));
     }
 
     co_return err_res(404, "not_found", "unknown cell path");

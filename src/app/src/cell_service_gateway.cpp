@@ -372,4 +372,195 @@ Result<std::vector<world::GrantView>> CellServiceGateway::list_world_grants(
     return service_->list_world_grants(converted);
 }
 
+api::CellWorldCommandOutcome CellServiceGateway::create_scene(
+    const api::CellCreateSceneRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::CreateSceneRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.scene = request.scene;
+    converted.title = request.title;
+    converted.capacity = request.capacity;
+    return map_world_command(service_->create_scene(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::update_scene(
+    const api::CellUpdateSceneRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::UpdateSceneRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.scene = request.scene;
+    converted.title = request.title;
+    converted.capacity = request.capacity;
+    converted.expected_revision = request.expected_revision;
+    return map_world_command(service_->update_scene(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::set_scene_lifecycle(
+    const api::CellSetSceneLifecycleRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::SetSceneLifecycleRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.scene = request.scene;
+    converted.lifecycle = request.lifecycle;
+    return map_world_command(service_->set_scene_lifecycle(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::grant_scene_visitor(
+    const api::CellGrantSceneVisitorRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::GrantSceneVisitorRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.scene = request.scene;
+    converted.principal = request.principal;
+    converted.permissions = request.permissions;
+    converted.expires_at = request.expires_at;
+    return map_world_command(service_->grant_scene_visitor(converted));
+}
+
+api::CellWorldCommandOutcome CellServiceGateway::revoke_scene_visitor(
+    const api::CellRevokeSceneVisitorRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::RevokeSceneVisitorRequest converted;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.scene = request.scene;
+    converted.grant = request.grant;
+    return map_world_command(service_->revoke_scene_visitor(converted));
+}
+
+scene::ScenePresenceOutcome CellServiceGateway::enter_scene(
+    const api::CellEnterSceneRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::EnterSceneRequest converted;
+    converted.key = request.key;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    converted.ttl_ms = request.ttl_ms;
+    return service_->enter_scene(converted);
+}
+
+scene::SceneLeaveOutcome CellServiceGateway::leave_scene(
+    const api::CellLeaveSceneRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::LeaveSceneRequest converted;
+    converted.key = request.key;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    return service_->leave_scene(converted);
+}
+
+scene::ScenePresenceOutcome CellServiceGateway::heartbeat_scene(
+    const api::CellHeartbeatSceneRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::HeartbeatSceneRequest converted;
+    converted.key = request.key;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    converted.expected_generation = request.expected_generation;
+    converted.ttl_ms = request.ttl_ms;
+    return service_->heartbeat_scene(converted);
+}
+
+scene::SceneMessageOutcome CellServiceGateway::send_scene_message(
+    const api::CellSendSceneMessageRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+
+    cell_svc::SendSceneMessageRequest converted;
+    converted.key = request.key;
+    converted.sender = request.sender;
+    converted.command = request.command;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    converted.body = request.body;
+    return service_->send_scene_message(converted);
+}
+
+Result<scene::SceneView> CellServiceGateway::get_scene(const api::CellSceneReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneReadRequest converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    return service_->get_scene(converted);
+}
+
+Result<std::vector<scene::SceneView>> CellServiceGateway::list_scenes(
+    const api::CellSceneListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneListRequest converted;
+    converted.world = request.world;
+    converted.reader = request.reader;
+    return service_->list_scenes(converted);
+}
+
+Result<std::vector<scene::SceneParticipantView>> CellServiceGateway::list_scene_participants(
+    const api::CellSceneReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneReadRequest converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    return service_->list_scene_participants(converted);
+}
+
+Result<std::vector<scene::ScenePresenceView>> CellServiceGateway::list_scene_presence(
+    const api::CellSceneReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneReadRequest converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    return service_->list_scene_presence(converted);
+}
+
+Result<std::vector<scene::SceneVisitorGrantView>> CellServiceGateway::list_scene_visitors(
+    const api::CellSceneReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneReadRequest converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    return service_->list_scene_visitors(converted);
+}
+
+Result<scene::SceneMessagePage> CellServiceGateway::list_scene_messages(
+    const api::CellSceneMessageReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneMessageReadRequest converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    converted.after_seq = request.after_seq;
+    converted.limit = request.limit;
+    converted.max_bytes = request.max_bytes;
+    return service_->list_scene_messages(converted);
+}
+
 } // namespace oly::app

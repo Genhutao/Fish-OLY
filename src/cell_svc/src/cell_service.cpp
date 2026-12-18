@@ -744,4 +744,73 @@ Result<std::vector<world::GrantView>> CellService::list_world_grants(
     return detail::read_world_grants(*impl_->store, request);
 }
 
+WorldCommandOutcome CellService::create_scene(const CreateSceneRequest& request) {
+    return detail::execute_create_scene(impl_->options, *impl_->store, impl_->ids,
+                                        impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::update_scene(const UpdateSceneRequest& request) {
+    return detail::execute_update_scene(impl_->options, *impl_->store, impl_->ids,
+                                        impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::set_scene_lifecycle(const SetSceneLifecycleRequest& request) {
+    return detail::execute_set_scene_lifecycle(impl_->options, *impl_->store, impl_->ids,
+                                               impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::grant_scene_visitor(const GrantSceneVisitorRequest& request) {
+    return detail::execute_grant_scene_visitor(impl_->options, *impl_->store, impl_->ids,
+                                               impl_->id_mutex, request);
+}
+
+WorldCommandOutcome CellService::revoke_scene_visitor(const RevokeSceneVisitorRequest& request) {
+    return detail::execute_revoke_scene_visitor(impl_->options, *impl_->store, impl_->ids,
+                                                impl_->id_mutex, request);
+}
+
+scene::ScenePresenceOutcome CellService::enter_scene(const EnterSceneRequest& request) {
+    return detail::execute_enter_scene(*impl_->store, request);
+}
+
+scene::SceneLeaveOutcome CellService::leave_scene(const LeaveSceneRequest& request) {
+    return detail::execute_leave_scene(*impl_->store, request);
+}
+
+scene::ScenePresenceOutcome CellService::heartbeat_scene(const HeartbeatSceneRequest& request) {
+    return detail::execute_heartbeat_scene(*impl_->store, request);
+}
+
+scene::SceneMessageOutcome CellService::send_scene_message(const SendSceneMessageRequest& request) {
+    return detail::execute_send_scene_message(*impl_->store, request);
+}
+
+Result<scene::SceneView> CellService::get_scene(const SceneReadRequest& request) {
+    return detail::read_scene(*impl_->store, request);
+}
+
+Result<std::vector<scene::SceneView>> CellService::list_scenes(const SceneListRequest& request) {
+    return detail::read_scenes(*impl_->store, request);
+}
+
+Result<std::vector<scene::SceneParticipantView>> CellService::list_scene_participants(
+    const SceneReadRequest& request) {
+    return detail::read_scene_participants(*impl_->store, request);
+}
+
+Result<std::vector<scene::ScenePresenceView>> CellService::list_scene_presence(
+    const SceneReadRequest& request) {
+    return detail::read_scene_presence(*impl_->store, request);
+}
+
+Result<std::vector<scene::SceneVisitorGrantView>> CellService::list_scene_visitors(
+    const SceneReadRequest& request) {
+    return detail::read_scene_visitors(*impl_->store, request);
+}
+
+Result<scene::SceneMessagePage> CellService::list_scene_messages(
+    const SceneMessageReadRequest& request) {
+    return detail::read_scene_messages(*impl_->store, request);
+}
+
 } // namespace oly::cell_svc

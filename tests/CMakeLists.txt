@@ -83,6 +83,7 @@ add_executable(oly_tests
     unit/test_cell_contract.cpp
     unit/test_command_identity.cpp
     unit/test_world_domain.cpp
+    unit/test_scene_domain.cpp
     golden/test_replay_seed.cpp
     golden/test_session_e2e.cpp
     golden/test_turn_step_clock.cpp
@@ -161,6 +162,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::session
     Oly::cell
     Oly::world
+    Oly::scene
     Oly::warnings
     Catch2::Catch2WithMain)
 # support/ 下的共用头（memory_eval.hpp 等）：评测与回归闸共用一份实现。
@@ -207,7 +209,8 @@ if(TARGET Oly::cell_pg)
         unit/test_cell_task_admission_pg.cpp unit/test_task_result_confirmation_pg.cpp
         unit/test_task_successor_installation_pg.cpp
         unit/test_task_install_candidates_pg.cpp
-        unit/test_world_pg.cpp)
+        unit/test_world_pg.cpp
+        unit/test_scene_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_pg)
     if(WIN32 AND PostgreSQL_ROOT)
         set_tests_properties(${OLY_TEST_NAMES} PROPERTIES
@@ -272,6 +275,7 @@ if(TARGET Oly::api AND TARGET Oly::cell_gateway)
         golden/test_cell_api_pg.cpp
         golden/test_cell_model_task_api.cpp
         golden/test_world_api_pg.cpp
+        golden/test_scene_api_pg.cpp
         unit/test_cell_service_gateway.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_gateway)
 endif()

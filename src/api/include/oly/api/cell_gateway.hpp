@@ -6,6 +6,7 @@
 
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
+#include "oly/scene/store.hpp"
 #include "oly/world/codec.hpp"
 #include "oly/world/world.hpp"
 
@@ -210,6 +211,110 @@ struct CellWorldReadRequest {
     oly::PrincipalId reader;
 };
 
+// ── F2 scene / co-presence slice ─────────────────────────────────────────
+// Scene control-plane commands ride the world control stream and reuse the world
+// command result/receipt/UnknownCommit envelope. Data-plane writes return scene/store
+// outcomes directly and preserve UnknownCommit carrying the original CommandKey.
+
+struct CellCreateSceneRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    scene::SceneId scene;
+    std::string title;
+    std::uint32_t capacity{};
+};
+
+struct CellUpdateSceneRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    scene::SceneId scene;
+    std::string title;
+    std::uint32_t capacity{};
+    std::uint64_t expected_revision{};
+};
+
+struct CellSetSceneLifecycleRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    scene::SceneId scene;
+    cell::Lifecycle lifecycle{cell::Lifecycle::active};
+};
+
+struct CellGrantSceneVisitorRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    scene::SceneId scene;
+    oly::PrincipalId principal;
+    ::oly::scene::ScenePermissionMask permissions{};
+    std::optional<cell::UnixMillis> expires_at;
+};
+
+struct CellRevokeSceneVisitorRequest {
+    world::WorldKey world;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    scene::SceneId scene;
+    ::oly::scene::SceneVisitorGrantId grant;
+};
+
+struct CellSceneReadRequest {
+    scene::SceneKey key;
+    oly::PrincipalId reader;
+};
+
+struct CellSceneListRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+};
+
+struct CellSceneMessageReadRequest {
+    scene::SceneKey key;
+    oly::PrincipalId reader;
+    std::uint64_t after_seq{};
+    std::uint32_t limit{64};
+    std::uint32_t max_bytes{64 * 1024};
+};
+
+struct CellEnterSceneRequest {
+    scene::SceneKey key;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::int64_t ttl_ms{};
+};
+
+struct CellLeaveSceneRequest {
+    scene::SceneKey key;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+};
+
+struct CellHeartbeatSceneRequest {
+    scene::SceneKey key;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::uint64_t expected_generation{};
+    std::int64_t ttl_ms{};
+};
+
+struct CellSendSceneMessageRequest {
+    scene::SceneKey key;
+    oly::PrincipalId sender;
+    oly::CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::vector<std::byte> body;
+};
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -278,6 +383,65 @@ public:
     virtual Result<cell::HistoryPage> history(const cell::HistoryPageRequest& request) = 0;
     virtual Result<cell::ReceiptLookup> lookup(const cell::CommandIdentity& identity,
                                                oly::PrincipalId reader) = 0;
+    // Optional F2 scene/co-presence port for existing adapters (appended after the
+    // established virtual surface so adapters compiled against earlier headers keep
+    // their existing vtable slots; unsupported implementations fail closed).
+    virtual CellWorldCommandOutcome create_scene(const CellCreateSceneRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "scene creation is not supported")};
+    }
+    virtual CellWorldCommandOutcome update_scene(const CellUpdateSceneRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "scene updates are not supported")};
+    }
+    virtual CellWorldCommandOutcome set_scene_lifecycle(
+        const CellSetSceneLifecycleRequest&) {
+        return cell::NotCommitted{err("cell.unsupported",
+                                      "scene lifecycle changes are not supported")};
+    }
+    virtual CellWorldCommandOutcome grant_scene_visitor(
+        const CellGrantSceneVisitorRequest&) {
+        return cell::NotCommitted{err("cell.unsupported",
+                                      "scene visitor grant issuance is not supported")};
+    }
+    virtual CellWorldCommandOutcome revoke_scene_visitor(
+        const CellRevokeSceneVisitorRequest&) {
+        return cell::NotCommitted{err("cell.unsupported",
+                                      "scene visitor grant revocation is not supported")};
+    }
+    virtual scene::ScenePresenceOutcome enter_scene(const CellEnterSceneRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "scene entry is not supported")};
+    }
+    virtual scene::SceneLeaveOutcome leave_scene(const CellLeaveSceneRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "scene leave is not supported")};
+    }
+    virtual scene::ScenePresenceOutcome heartbeat_scene(const CellHeartbeatSceneRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "scene heartbeats are not supported")};
+    }
+    virtual scene::SceneMessageOutcome send_scene_message(
+        const CellSendSceneMessageRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "scene messages are not supported")};
+    }
+    virtual Result<scene::SceneView> get_scene(const CellSceneReadRequest&) {
+        return unexpected(err("cell.unsupported", "scene reads are not supported"));
+    }
+    virtual Result<std::vector<scene::SceneView>> list_scenes(const CellSceneListRequest&) {
+        return unexpected(err("cell.unsupported", "scene listing is not supported"));
+    }
+    virtual Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
+        const CellSceneReadRequest&) {
+        return unexpected(err("cell.unsupported", "scene participant listing is not supported"));
+    }
+    virtual Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
+        const CellSceneReadRequest&) {
+        return unexpected(err("cell.unsupported", "scene presence listing is not supported"));
+    }
+    virtual Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
+        const CellSceneReadRequest&) {
+        return unexpected(err("cell.unsupported", "scene visitor listing is not supported"));
+    }
+    virtual Result<scene::SceneMessagePage> list_scene_messages(
+        const CellSceneMessageReadRequest&) {
+        return unexpected(err("cell.unsupported", "scene message listing is not supported"));
+    }
 };
 
 } // namespace oly::api

@@ -6,9 +6,11 @@
 
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
+#include "oly/scene/id.hpp"
 #include "oly/world/codec.hpp"
 #include "oly/world/world.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -76,8 +78,49 @@ struct SetLifecycleMutation {
     cell::Lifecycle lifecycle{cell::Lifecycle::active};
 };
 
+// Scene control-plane mutations ride the world control stream and commit in the
+// same transaction as scene rows and world facts. All five require
+// perm_create_scene (owner implicit, or a role/grant carrying that bit).
+// CreateSceneMutation: title must satisfy valid_scene_title and capacity must
+// satisfy valid_scene_capacity; the store assigns revision 1.
+// UpdateSceneMutation: expected_revision guards optimistic concurrency; title
+// and capacity are validated identically and revision increases by one.
+struct CreateSceneMutation {
+    scene::SceneId scene;
+    std::string title;
+    std::uint32_t capacity{};
+};
+
+struct UpdateSceneMutation {
+    scene::SceneId scene;
+    std::string title;
+    std::uint32_t capacity{};
+    std::uint64_t expected_revision{};
+};
+
+struct SetSceneLifecycleMutation {
+    scene::SceneId scene;
+    cell::Lifecycle lifecycle{cell::Lifecycle::active};
+};
+
+struct IssueSceneVisitorMutation {
+    scene::SceneVisitorGrantId grant;
+    scene::SceneId scene;
+    PrincipalId principal;
+    oly::scene::ScenePermissionMask permissions{};
+    std::optional<cell::UnixMillis> expires_at;
+};
+
+struct RevokeSceneVisitorMutation {
+    scene::SceneVisitorGrantId grant;
+    scene::SceneId scene;
+};
+
 using WorldMutation = std::variant<PublishRoleMutation, IssueGrantMutation, RevokeGrantMutation,
-                                   AddOwnerMutation, RemoveOwnerMutation, SetLifecycleMutation>;
+                                   AddOwnerMutation, RemoveOwnerMutation, SetLifecycleMutation,
+                                   CreateSceneMutation, UpdateSceneMutation,
+                                   SetSceneLifecycleMutation, IssueSceneVisitorMutation,
+                                   RevokeSceneVisitorMutation>;
 
 inline PermissionMask required_world_permission(const WorldMutation& mutation) noexcept {
     return std::visit(
@@ -88,6 +131,12 @@ inline PermissionMask required_world_permission(const WorldMutation& mutation) n
             else if constexpr (std::is_same_v<T, RevokeGrantMutation>) return perm_manage_members;
             else if constexpr (std::is_same_v<T, AddOwnerMutation>) return perm_manage_owners;
             else if constexpr (std::is_same_v<T, RemoveOwnerMutation>) return perm_manage_owners;
+            else if constexpr (std::is_same_v<T, SetLifecycleMutation>) return perm_manage_lifecycle;
+            else if constexpr (std::is_same_v<T, CreateSceneMutation>) return perm_create_scene;
+            else if constexpr (std::is_same_v<T, UpdateSceneMutation>) return perm_create_scene;
+            else if constexpr (std::is_same_v<T, SetSceneLifecycleMutation>) return perm_create_scene;
+            else if constexpr (std::is_same_v<T, IssueSceneVisitorMutation>) return perm_create_scene;
+            else if constexpr (std::is_same_v<T, RevokeSceneVisitorMutation>) return perm_create_scene;
             else return perm_manage_lifecycle;
         },
         mutation);
