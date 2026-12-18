@@ -64,7 +64,10 @@ inline Result<cell_svc::FixedPricingPolicy> parse_cell_pricing(std::string_view 
     for (const auto& item : schedule) {
         if (!item.is_object()) return unexpected(invalid());
         const auto& window = item.as_object();
-        if (window.size() != 4 || !window.contains("from_ms") || !window.contains("until_ms") ||
+        const bool has_text_task = window.contains("text_task");
+        if ((window.size() != 4 && window.size() != 5) ||
+            has_text_task != (window.size() == 5) ||
+            !window.contains("from_ms") || !window.contains("until_ms") ||
             !window.contains("append_message") || !window.contains("change_member")) {
             return unexpected(invalid());
         }
@@ -79,6 +82,11 @@ inline Result<cell_svc::FixedPricingPolicy> parse_cell_pricing(std::string_view 
         result.until = cell::UnixMillis{*until};
         result.append_message = std::move(*message);
         result.change_member = std::move(*member);
+        if (has_text_task) {
+            auto text_task = rule(window.at("text_task"));
+            if (!text_task) return unexpected(invalid());
+            result.text_task = std::move(*text_task);
+        }
         policy.schedule.push_back(std::move(result));
     }
     // CellService::open validates rule identities, schedule continuity and issuer coverage.

@@ -14,6 +14,13 @@ std::string pricing_json() {
         "change_member":{"version":"member.v1","unit":"credit","cost":5}}]})";
 }
 
+std::string pricing_with_task_json() {
+    return std::string{R"({"schema":1,"schedule":[{"from_ms":0,"until_ms":2000,)"
+                       R"("append_message":{"version":"message.v1","unit":"credit","cost":3},)"
+                       R"("change_member":{"version":"member.v1","unit":"credit","cost":5},)"
+                       R"("text_task":{"version":"task.v1","unit":"credit","cost":7}}]})"};
+}
+
 oly::api::CellCreateRequest identified_create() {
     oly::api::CellCreateRequest request;
     request.stream = oly::cell::StreamId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
@@ -72,6 +79,56 @@ TEST_CASE("Cell pricing configuration parses explicit fixed rule windows", "[uni
     REQUIRE(window.append_message.unit == "credit");
     REQUIRE(window.append_message.cost == 3);
     REQUIRE(window.change_member.cost == 5);
+    REQUIRE_FALSE(window.text_task.has_value());
+}
+
+TEST_CASE("Cell pricing configuration parses optional text task rule windows", "[unit][cell_pricing]") {
+    const auto result = oly::app::parse_cell_pricing(pricing_with_task_json());
+    REQUIRE(result);
+    REQUIRE(result->schedule.size() == 1);
+    const auto& window = result->schedule.front();
+    REQUIRE(window.from.value == 0);
+    REQUIRE(window.until.value == 2000);
+    REQUIRE(window.append_message.version == "message.v1");
+    REQUIRE(window.change_member.cost == 5);
+    REQUIRE(window.text_task.has_value());
+    REQUIRE(window.text_task->version == "task.v1");
+    REQUIRE(window.text_task->unit == "credit");
+    REQUIRE(window.text_task->cost == 7);
+}
+
+TEST_CASE("Cell pricing configuration rejects invalid optional text task rules",
+          "[unit][cell_pricing]") {
+    const auto text = pricing_with_task_json();
+    const auto replace = [&](const std::string& old, const std::string& value) {
+        auto copy = text;
+        const auto position = copy.find(old);
+        REQUIRE(position != std::string::npos);
+        copy.replace(position, old.size(), value);
+        return copy;
+    };
+    const std::string task_rule =
+        R"("text_task":{"version":"task.v1","unit":"credit","cost":7})";
+    for (const auto* replacement : {"null", "[]", R"("task.v1")",
+                                    R"({"version":"task.v1","unit":"credit"})",
+                                    R"({"unit":"credit","cost":7})",
+                                    R"({"version":"task.v1","cost":7})",
+                                    R"({"version":"task.v1","unit":"credit","cost":7,"typo":true})"}) {
+        INFO(replacement);
+        REQUIRE_FALSE(oly::app::parse_cell_pricing(replace(task_rule, replacement)));
+    }
+    for (const auto* replacement : {"0", "-1", "3.0", "true", "\"7\"", "9223372036854775808"}) {
+        INFO(replacement);
+        REQUIRE_FALSE(oly::app::parse_cell_pricing(
+            replace("\"cost\":7", std::string{"\"cost\":"} + replacement)));
+    }
+    // A fifth window field that is not text_task, a missing required field, and an
+    // unknown extra window field are all rejected.
+    REQUIRE_FALSE(oly::app::parse_cell_pricing(replace("\"text_task\"", "\"task_rule\"")));
+    REQUIRE_FALSE(oly::app::parse_cell_pricing(replace(
+        R"("change_member":{"version":"member.v1","unit":"credit","cost":5},)", "")));
+    REQUIRE_FALSE(oly::app::parse_cell_pricing(replace(
+        "\"cost\":7}}", "\"cost\":7},\"extra\":true}}")));
 }
 
 TEST_CASE("Cell pricing configuration rejects unknown shape and lossy numeric values",

@@ -1784,3 +1784,128 @@ TEST_CASE("CellService cancels a pending text task before dispatch and replays t
     REQUIRE(std::holds_alternative<NotCommitted>(denied));
     REQUIRE(std::get<NotCommitted>(denied).reason.code == "cell.permission_denied");
 }
+
+TEST_CASE("CellService binds a fixed text task fee into admission and releases it on cancel",
+          "[cell_svc][task_fee][pricing][integration]") {
+    auto fixture = Fixture::open();
+    if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
+    apply_admission_quota_schema(fixture->conn);
+    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const auto creator = fixture->next_id<PrincipalId>();
+    const auto reader = fixture->next_id<PrincipalId>();
+    const auto revoked = fixture->next_id<PrincipalId>();
+    const auto seed = seed_authority(*fixture, stream);
+
+    auto policy = fixed_policy(seed.now_ms);
+    policy.schedule.front().text_task = FixedChargeRule{"task.v1", "credit", 7};
+    const auto configure = [&](const FixedPricingPolicy& pricing) {
+        auto options = fixture->service_options(seed.now_ms, pricing);
+        options.text_task_provider = "test-provider";
+        options.text_task_model = "test-model";
+        options.text_task_config_version = "cfg-v1";
+        options.max_output_bytes_limit = 64;
+        auto opened = CellService::open(std::move(options));
+        REQUIRE(opened.has_value());
+        return std::move(*opened);
+    };
+    auto service = configure(policy);
+    auto create = make_create_request(*fixture, seed, stream, creator, reader, revoked);
+    REQUIRE(std::holds_alternative<StreamGenesis>(service->create_stream(create)));
+    seed_quota(*fixture, stream, creator, 100);
+
+    SubmitTextTaskRequest submit;
+    submit.stream = stream;
+    submit.principal = creator;
+    submit.command = fixture->next_id<CommandId>();
+    submit.prompt = "priced text task";
+    submit.max_output_bytes = 32;
+    auto submitted = service->submit_text_task(submit);
+    REQUIRE(std::holds_alternative<SubmitTaskResult>(submitted));
+    auto accepted = std::get<SubmitTaskResult>(submitted);
+    REQUIRE(accepted.receipt.state == CommandState::accepted);
+    REQUIRE(accepted.task);
+    REQUIRE(accepted.task->ticket.has_value());
+    const TicketId ticket = *accepted.task->ticket;
+
+    Args charge_args;
+    charge_args.add_id(stream.tenant);
+    charge_args.add_id(stream.stream);
+    charge_args.add_id(creator);
+    charge_args.add(model_text_action);
+    charge_args.add_id(submit.command);
+    charge_args.add_id(ticket);
+    auto charge = run_params(fixture->conn,
+        "SELECT ticket_id = $6::bytea, unit, reserved_amount, actual_amount IS NULL, state::text "
+        "FROM oly_cell.charge_reservations WHERE tenant_id=$1 AND stream_id=$2 "
+        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5", charge_args);
+    REQUIRE(PQntuples(charge) == 1);
+    REQUIRE(text_at(charge, 0, 0) == "t");
+    REQUIRE(text_at(charge, 0, 1) == "credit");
+    REQUIRE(i64_at(charge, 0, 2) == 7);
+    REQUIRE(text_at(charge, 0, 3) == "t");
+    REQUIRE(text_at(charge, 0, 4) == "reserved");
+    Args quota_args;
+    quota_args.add_id(stream.tenant);
+    quota_args.add_i32(static_cast<std::int32_t>(partition_for(stream).value));
+    quota_args.add_id(creator);
+    auto quota = run_params(fixture->conn,
+        "SELECT used_amount, reserved_amount, limit_amount FROM oly_cell.quota_accounts "
+        "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 AND unit='credit'",
+        quota_args);
+    REQUIRE(PQntuples(quota) == 1);
+    REQUIRE(i64_at(quota, 0, 0) == 0);
+    REQUIRE(i64_at(quota, 0, 1) == 7);
+    REQUIRE(i64_at(quota, 0, 2) == 100);
+
+    // Exact retry returns the original task/ticket without a second reservation.
+    auto replay = service->submit_text_task(submit);
+    REQUIRE(std::holds_alternative<SubmitTaskResult>(replay));
+    const auto& repeated = std::get<SubmitTaskResult>(replay);
+    REQUIRE(repeated.replayed);
+    REQUIRE(repeated.task);
+    REQUIRE(repeated.task->id == accepted.task->id);
+    REQUIRE(repeated.task->ticket.has_value());
+    REQUIRE(*repeated.task->ticket == ticket);
+    auto charge_count = run_params(fixture->conn,
+        "SELECT count(*) FROM oly_cell.charge_reservations WHERE tenant_id=$1 AND stream_id=$2 "
+        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5 "
+        "AND ticket_id=$6::bytea", charge_args);
+    REQUIRE(i64_at(charge_count, 0, 0) == 1);
+    quota = run_params(fixture->conn,
+        "SELECT used_amount, reserved_amount FROM oly_cell.quota_accounts "
+        "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 AND unit='credit'",
+        quota_args);
+    REQUIRE(i64_at(quota, 0, 0) == 0);
+    REQUIRE(i64_at(quota, 0, 1) == 7);
+
+    // Repricing the same rule after acceptance changes the digest and is never a new charge.
+    auto repriced = policy;
+    repriced.schedule.front().text_task->cost = 9;
+    auto changed_service = configure(repriced);
+    auto conflict = changed_service->submit_text_task(submit);
+    REQUIRE(std::holds_alternative<NotCommitted>(conflict));
+    REQUIRE(std::get<NotCommitted>(conflict).reason.code == "cell.identity_conflict");
+
+    CancelTextTaskRequest cancel;
+    cancel.stream = stream;
+    cancel.principal = creator;
+    cancel.command = submit.command;
+    auto cancelled = service->cancel_text_task(cancel);
+    REQUIRE(std::holds_alternative<CancelTextTaskResult>(cancelled));
+    REQUIRE(std::get<CancelTextTaskResult>(cancelled).receipt.state == CommandState::cancelled);
+    charge = run_params(fixture->conn,
+        "SELECT ticket_id = $6::bytea, reserved_amount, actual_amount IS NULL, state::text "
+        "FROM oly_cell.charge_reservations WHERE tenant_id=$1 AND stream_id=$2 "
+        "AND origin_principal_id=$3 AND origin_action=$4 AND origin_command_id=$5", charge_args);
+    REQUIRE(PQntuples(charge) == 1);
+    REQUIRE(text_at(charge, 0, 0) == "t");
+    REQUIRE(i64_at(charge, 0, 1) == 7);
+    REQUIRE(text_at(charge, 0, 2) == "t");
+    REQUIRE(text_at(charge, 0, 3) == "released");
+    quota = run_params(fixture->conn,
+        "SELECT used_amount, reserved_amount FROM oly_cell.quota_accounts "
+        "WHERE tenant_id=$1 AND partition_id=$2 AND principal_id=$3 AND unit='credit'",
+        quota_args);
+    REQUIRE(i64_at(quota, 0, 0) == 0);
+    REQUIRE(i64_at(quota, 0, 1) == 0);
+}

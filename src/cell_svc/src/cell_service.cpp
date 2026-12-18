@@ -70,7 +70,7 @@ std::string acl_digest_value(const std::vector<AclChange>& acl) {
     return text;
 }
 
-enum class PricedOperation { append_message, change_member };
+enum class PricedOperation { append_message, change_member, text_task };
 
 bool pricing_name(std::string_view name, std::size_t maximum) {
     return !name.empty() && name.size() <= maximum &&
@@ -94,7 +94,9 @@ Result<void> validate_pricing(const CellServiceOptions& options) {
             (i != 0 && schedule[i - 1].until != window.from)) {
             return unexpected(err("cell.invalid_pricing", "pricing windows must be ordered and contiguous"));
         }
-        for (const auto* rule : {&window.append_message, &window.change_member}) {
+        for (const auto* rule : {&window.append_message, &window.change_member,
+                                 window.text_task ? &*window.text_task : nullptr}) {
+            if (!rule) continue;
             if (!pricing_name(rule->version, 128) || !pricing_name(rule->unit, 64) || rule->cost <= 0) {
                 return unexpected(err("cell.invalid_pricing", "invalid fixed charge rule"));
             }
@@ -142,18 +144,32 @@ Result<std::optional<ChargeReservation>> price_command(
     if (!options.fixed_pricing) return std::optional<ChargeReservation>{};
     for (const auto& window : options.fixed_pricing->schedule) {
         if (issued_at < window.from.value || issued_at >= window.until.value) continue;
-        const auto& rule = operation == PricedOperation::append_message ?
-                           window.append_message : window.change_member;
+        const FixedChargeRule* rule = nullptr;
+        std::string_view operation_name;
+        switch (operation) {
+        case PricedOperation::append_message:
+            rule = &window.append_message;
+            operation_name = "append_message";
+            break;
+        case PricedOperation::change_member:
+            rule = &window.change_member;
+            operation_name = "change_member";
+            break;
+        case PricedOperation::text_task:
+            if (!window.text_task) return std::optional<ChargeReservation>{};
+            rule = &*window.text_task;
+            operation_name = "text_task";
+            break;
+        }
         CanonicalRequest fee{1, {}};
-        fee.fields.push_back({"fee.operation", bytes_of(operation == PricedOperation::append_message ?
-                                                       "append_message" : "change_member")});
-        fee.fields.push_back({"fee.version", bytes_of(rule.version)});
-        fee.fields.push_back({"fee.unit", bytes_of(rule.unit)});
-        fee.fields.push_back({"fee.amount", decimal_bytes(rule.cost)});
+        fee.fields.push_back({"fee.operation", bytes_of(operation_name)});
+        fee.fields.push_back({"fee.version", bytes_of(rule->version)});
+        fee.fields.push_back({"fee.unit", bytes_of(rule->unit)});
+        fee.fields.push_back({"fee.amount", decimal_bytes(rule->cost)});
         fee.fields.push_back({"fee.payer", id_bytes(key.principal)});
         canonical.fields.insert(canonical.fields.end(), fee.fields.begin(), fee.fields.end());
         return std::optional<ChargeReservation>{ChargeReservation{
-            charge_ticket(key, fee), key.principal, rule.unit, rule.cost}};
+            charge_ticket(key, fee), key.principal, rule->unit, rule->cost}};
     }
     return unexpected(err("cell.pricing_unavailable", "no fixed price for command issue time"));
 }
@@ -529,6 +545,10 @@ SubmitTaskOutcome CellService::submit_text_task(const SubmitTextTaskRequest& req
     canonical.fields.push_back({"model", bytes_of(options.text_task_model)});
     canonical.fields.push_back({"prompt", bytes_of(request.prompt)});
     canonical.fields.push_back({"provider", bytes_of(options.text_task_provider)});
+    // Like execute_append, appending the fee before digesting binds any configured fixed
+    // text_task price into the persisted request digest. An unpriced window appends nothing.
+    auto charge = price_command(options, key, PricedOperation::text_task, issued_at, canonical);
+    if (!charge) return NotCommitted{charge.error()};
     auto digest = digest_request(key, canonical);
     if (!digest) return NotCommitted{digest.error()};
 
@@ -575,6 +595,10 @@ SubmitTaskOutcome CellService::submit_text_task(const SubmitTextTaskRequest& req
         task.ticket = std::nullopt;
         task.input_schema = 1;
         task.input = *encoded;
+        if (*charge) {
+            task.ticket = (**charge).ticket;
+            admission.charge = **charge;
+        }
         admission.task = std::move(task);
 
         auto admitted = impl_->store->admit(admission);

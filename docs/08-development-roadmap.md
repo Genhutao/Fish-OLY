@@ -34,10 +34,10 @@
 - **N3 记忆组件切片**：`52b441a` 已提交 scoped 稳定 MemoryId 注册与 legacy 映射；`89f8db4` 修复部分插入的异常原子性，当前定向 10 个用例/484 条断言通过；`c0536b0` 已提交版本化 Edit/Delete/PinImportance/Restore 审阅组件，定向 11 个用例/638 条断言通过；两组件合计 21 个用例/1122 条断言。组件未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交；N3 未完成。
 - **启动配置**：`e5143c9` 已提交 `server_main` 的 query/pool 环境配置，Release 编译与 24 项实际启动边界校验通过；具体变量与范围见 README。
 - **存量正确性与构建**：写入统一背压/fail-stop、配置单一 revision、监听失败回滚、Windows 端口占用检测和 writer 通知收尾已修复。中文路径的 MSVC 依赖编码已统一，完整构建后 `ninja -n` 为 no work。历史 golden/e2e 收尾故障的定位与复验保留在 09，不再列作当前未解决阻塞。
-- **固定费用切片**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配。按 command ULID 时间选择连续且覆盖 issuer 窗口的可信价格，费用意图绑定摘要，完整命令生成稳定 ticket；append/member 与事实同 batch 预留并结算。同键重放只收费一次，费用意图变化返回 identity_conflict；genesis 不收费。settlement 拒绝跨 stream/partition 票据，允许同 stream 的后续命令按真实 payer 结算。账户范围为 tenant/partition/principal/unit；启动文件格式与限制见 README，提交点额度与 admission quota 分开。
-- **结果日志切片**：`0bf7db9` 已提交 0006 task_result_journal、versioned codec、journal-first 安装/重试、重启 fresh-owner 重验证及无本地槽未知安装的所有权保持；Release 全量 17/17，771 个用例/385699 条断言、无 SKIP（见 [09](09-continuous-development.md#结果日志切片已提交验收0bf7db9)）。N2 整体未完成；生产模型任务、通用 revalidator、unknown 对账与费用结算仍缺。当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
+- **固定费用切片**：`f43d596` 已提交结算资源归属校验，`2a88f71` 已提交固定费用服务，`4571e0c` 已提交有界定价文件装配。按 command ULID 时间选择连续且覆盖 issuer 窗口的可信价格，费用意图绑定摘要，完整命令生成稳定 ticket；append/member 与事实同 batch 预留并结算。可选第五个 `text_task` 规则将纯文本任务固定费用绑定摘要并在受理事务中预留 ticket，fresh 结果安装按终态结算/释放一次，无证据取消/到期收束释放本命令待处理任务票据，有证据或 unknown 保留。同键重放只收费一次，费用意图变化返回 identity_conflict；genesis 不收费。settlement 拒绝跨 stream/partition 票据，允许同 stream 的后续命令按真实 payer 结算。账户范围为 tenant/partition/principal/unit；启动文件格式与限制见 README，提交点额度与 admission quota 分开。
+- **结果日志切片**：`0bf7db9` 已提交 0006 task_result_journal、versioned codec、journal-first 安装/重试、重启 fresh-owner 重验证及无本地槽未知安装的所有权保持；Release 全量 17/17，771 个用例/385699 条断言、无 SKIP（见 [09](09-continuous-development.md#结果日志切片已提交验收0bf7db9)）。N2 整体未完成；生产模型任务、通用 revalidator、unknown 对账与可变 usage 计费仍缺；固定任务费用结算已由可选 `text_task` 切片覆盖。当前为 16 个普通分片加 oly.pg，默认串行；数量仅代表该轮输出。
 
-- **纯文本任务组件**：原子受理、版本化 envelope/result、可信 provider/model/config 绑定的有界 HTTP executor、严格纯文本 revalidator 与同车道 factory 已验收。真实回环 HTTP+PG 覆盖首次执行、保留结果重启安装与不重复请求上游；最终 Release 17/17、818 个用例/967082 条断言，无 SKIP。正式入口仍 demo-only；宿主持久接管 handoff、积压额度和任务费用尚未完成，详情见 09。
+- **纯文本任务组件**：原子受理、版本化 envelope/result、可信 provider/model/config 绑定的有界 HTTP executor、严格纯文本 revalidator 与同车道 factory 已验收。真实回环 HTTP+PG 覆盖首次执行、保留结果重启安装与不重复请求上游；最终 Release 17/17、818 个用例/967082 条断言，无 SKIP。正式入口仍 demo-only；宿主持久接管 handoff 与积压额度尚未完成，可选 `text_task` 固定费预留/一次结算/取消释放已接入，详情见 09。
 
 - **宿主恢复证据基础**：完整运行元数据与 exact fresh batch 的 `OLYC v1`、有界 SHA-256 `OLYH v1` handoff 帧、join 后原报告访问、当前 epoch 下只读安装确认已实现；定向真实 PG/HTTP 与 codec/SHA/worker 47 个用例、484822 条断言通过。后续本地 spool/协调器与 candidate 进展见下方；宿主恢复接管、未决 claims 收束及文件退役尚缺，安装前持久候选已在显式 opt-in 切片落地，不能当作完整宿主持久交接。SHA-256/chain_hash 去除整段临时副本，标准与分块边界向量通过；最终 Release CTest 17/17、842 个用例/1442659 条断言，无测试 SKIP；完整证据见 09。
 
@@ -63,7 +63,7 @@
 
 - **候选核对与恢复索引**。schema11 新增按分区和完整结果键排序的未确认后继索引，运行时仍兼容 schema10。交接核对可显式要求精确 root 证明，已验证原批次永久禁止与同身份后继安装可区分。该报告没有所有权释放或文件退役权限。
 
-- **受理额度**。schema12 按租户、分区、主体限制未终态命令数。已受理工作在收费失败、换主和提交不确定期间继续占用，直至回执终态。发放账户不会追溯计量历史积压。schema14 另计回执未终态期间的 inbox 与任务输入字节，恢复时按完整键重算；`oly-provision` 可显式配置可选 `max_pending_bytes`，省略保留既有上限。schema15 提供受控在线调额与 `retired` 退役（显式期望值、命令摘要幂等、不得低于当前占用、退役不重置或提前释放计数），并接入 CLI schema 2；schema 3 只读审计已验收，覆盖账户计数/字节守恒、逐回执实际输入字节、0014 前仅计条数待处理、未计量历史积压与超期待处理计数。只读审计不排空积压，历史积压排空和控制命令保留容量仍待解决。已提供文本任务与通用命令取消（无派发/结果/候选/费用证据时原子终态化并归还额度，当前 `member_manage` 可代同一流内其他主体取消）；执行期限自动收束端口与 worker 显式 opt-in（schema 0016 索引、批量上限与节流、有证据仅标记 reconciliation_pending）已实现并通过真实 PG/worker 定向，正式入口默认启用与运营告警仍待完成。
+- **受理额度**。schema12 按租户、分区、主体限制未终态命令数。已受理工作在收费失败、换主和提交不确定期间继续占用，直至回执终态。发放账户不会追溯计量历史积压。schema14 另计回执未终态期间的 inbox 与任务输入字节，恢复时按完整键重算；`oly-provision` 可显式配置可选 `max_pending_bytes`，省略保留既有上限。schema15 提供受控在线调额与 `retired` 退役（显式期望值、命令摘要幂等、不得低于当前占用、退役不重置或提前释放计数），并接入 CLI schema 2；schema 3 只读审计已验收，覆盖账户计数/字节守恒、逐回执实际输入字节、0014 前仅计条数待处理、未计量历史积压与超期待处理计数。只读审计不排空积压，历史积压排空和控制命令保留容量仍待解决。已提供文本任务与通用命令取消（无派发/结果/候选/outbox/不可归属费用证据时原子终态化并归还额度，释放属于本命令待处理任务的 reserved 票据；当前 `member_manage` 可代同一流内其他主体取消）；执行期限自动收束端口与 worker 显式 opt-in（schema 0016 索引、批量上限与节流、有证据仅标记 reconciliation_pending）已实现并通过真实 PG/worker 定向，正式入口默认启用与运营告警仍待完成。
 
 - **宿主运行中移交**。已支持独立的单项移交与关停合并收尾，验证停止竞态、同 ID 重试、真实 PG 单槽恢复和两份快照重开。文件退役仍需独立证明。
 
@@ -72,7 +72,7 @@
 尚未完成：
 
 - **N1 阶段出口**。固定费用提交点已验收，受理条数额度已实现。费用账户按 tenant/partition/principal/unit 定址，受理账户按 tenant/partition/principal 定址，均不保证跨分区总额度。受理账户发放需按最终核对路径使用独立管理角色；字节预算与在线调额/退役已接线，最小权限运行组角色发放脚本已通过真实 PostgreSQL 权限与真实 LOGIN 继承测试，正式双角色服务部署与运维接线仍待完成。生产入口仍 demo-only。CellService→PostgreSQL 同语义基准入口已提供，容量对比基线与最终存储选型仍待完成；生产部署、跨 Cell 路由仍需推进。
-- **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、negative/successor 协议及文件退役、unknown 外部效果对账、费用结算，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
+- **N2**：生产模型任务的正式入口与完整宿主持久消费 stop report/handoff、negative/successor 协议及文件退役、unknown 外部效果对账、可变 usage 计费，以及冷热缓存/驱逐、端到端 credit 与公平调度。纯文本组件及 schema 6 跨重启已知结果业务再验证已验收；可选 `text_task` 固定费一次结算已接入；schema 7 安装前 immutable candidate、恢复扫描和 positive 确认组件已通过完整回归，默认关闭且保守阻塞未判明项。`e569a84` 独立存储 worker 与异常收尾、恢复扫描与 epoch recovery 已提交验收。
 - **N3**：记忆组件的应用授权/提交接线、旧 Store/View/runtime 迁入、版本化结构与增量/预算重建，以及导演、分叉、费用、权限和配置按域迁移。
 - **N4/N5**：生产 HA、同步备库/晋升/fencing、跨 Cell 搬迁、完整灾备及离线转换/旧路径删除仍未完成。逻辑恢复已通过 migration 1–16 的 20 张非空表及独立 sequence fixture 验证，schema16 fixture/约束探针亦通过。不覆盖 HA/PITR、外部 keyring、ownership 或 role 恢复。当前 PG 证据仅为 `local_flush`。
 

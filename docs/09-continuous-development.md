@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-17。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-18。执行依据为 [07 目标契约](07-vnext-architecture.md) 和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 当前状态
 
@@ -8,11 +8,11 @@
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
 | N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本（含真实 LOGIN 继承验证）、只读积压/计数审计（CLI schema 3）、期限收束端口/独立 worker 入口（0016）及 Cell PG 同语义基准入口已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色服务部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量对比基线 |
-| N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过最终全量验收；genesis 不收费，不构成 admission quota、外部任务费用闭环或跨分区总额度保证 |
+| N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；窗口可选 `text_task` 固定费支持纯文本任务受理预留、fresh 安装一次结算/释放及无证据取消/到期释放；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过定向真实 PG 验收；genesis 不收费，不构成 admission quota、可变 usage 计费、外部未知效果对账或跨分区总额度保证 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
-| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收；独立 `oly-task-worker` 正式入口已构建（strict env、真实 HTTP、默认期限收束/恢复检查、优雅停机），并支持可选 `TaskStorageHost`/spool 持久停机报告发布 | 与 `oly-server`/统一运维编排和就绪探测未接线；宿主重启接管/文件退役、任务费用一次结算、外部效果未知对账与 WS 完成通知未完成 |
+| N2 · 纯文本任务组件 | `4cb6176` 已提交原子 receipt/inbox/ready task 受理、版本化 envelope/result、配置绑定的有界 HTTP executor、严格业务 revalidator 与同车道 factory；受理条数/字节预算与受控取消 API 已接入并验收；独立 `oly-task-worker` 正式入口已构建（strict env、真实 HTTP、默认期限收束/恢复检查、优雅停机），并支持可选 `TaskStorageHost`/spool 持久停机报告发布；可选 `text_task` 固定费一次结算已接入 | 与 `oly-server`/统一运维编排和就绪探测未接线；宿主重启接管/文件退役、可变 usage 计费、外部效果未知对账与 WS 完成通知未完成 |
 | N2 · 安装候选 | `f4b343a` 的 OLYB/schema7、精确恢复、schema8 永久禁止及恢复槽进度已提交验收；schema10 显式激活、精确安装及正向确认、已激活后继的显式恢复与固定原批次移交已通过定向、全量与恢复验收 | 陈旧后继退出、固定 pending 释放与文件安全退役仍缺；默认关闭，未装配正式入口 |
 | N3 · 稳定记忆身份 | `52b441a` 已提交 scoped MemoryId 注册、legacy fingerprint/旧截断 ID 映射；`89f8db4` 修复注册表部分插入的异常原子性，当前定向 10 个用例、484 条断言通过 | 尚未接入旧 Store/View/runtime，不执行鉴权、签名或持久事实提交 |
 | N3 · 版本化审阅 | `c0536b0` 已提交 Edit/Delete/PinImportance/Restore、CAS 和原命令重放，包含状态与去重更新的异常原子性修复；定向 11 个用例、638 条断言通过；记忆两组件合计 21/1122 | 同样未接入旧 Store/View/runtime，不鉴权、不签名、不提交持久事实；N3 未完成 |
@@ -30,7 +30,7 @@ N1 的 REST 面包括 `POST /v1/cell/streams`、`POST /v1/cell/streams/{stream}/
 
 `f98744d` 的恢复扫描使用 0004 索引，在当前 ACTIVE owner epoch 下发现旧 owner 留下的 claim；恢复不是只按 TaskId 操作，recover 在事务内验证完整 scope、attempt、generation 与当前 ACTIVE epoch，并按 DB clock 判断租约。runner 本地过期 active 轮询与 durable 扫描交替优先，共享 `max_recoveries_per_pump` 预算：每 pump 最多 1 次 scan 加预算次数的 recover，不能给两条路径各自一份完整 recover 预算。`pending_result` 受到保护，不因恢复丢弃已知待安装结果；terminal 取消后从 active 移除。scope 与真实 PostgreSQL 测试覆盖扫描前、扫描后的并发恢复，最终 `[task_runner]` 26/2632 通过。
 
-intent/sent/unknown、同 attempt 身份校验、未发送安全重试与 reservation 保留已有事务切片，未知外部效果不因 claim 过期而盲重送。独立 TaskStorageWorker 隔离阻塞 TaskStore，尚无生产模型任务接线，不能直接在 reactor 上调用阻塞 TaskStore。`0bf7db9` 已提交跨重启 known-result journal 与显式业务再验证；unknown 外部效果对账、任务费用一次结算、冷热执行/驱逐、端到端 credit 和公平性仍未完成。
+intent/sent/unknown、同 attempt 身份校验、未发送安全重试与 reservation 保留已有事务切片，未知外部效果不因 claim 过期而盲重送。独立 TaskStorageWorker 隔离阻塞 TaskStore，尚无生产模型任务接线，不能直接在 reactor 上调用阻塞 TaskStore。`0bf7db9` 已提交跨重启 known-result journal 与显式业务再验证；固定任务费用的受理预留/一次结算已接入，unknown 外部效果对账、可变 usage 计费、冷热执行/驱逐、端到端 credit 和公平性仍未完成。
 
 记忆注册表以完整 tenant/owner/persona/session scope 和独立稳定 MemoryId 定址；审阅组件校验 candidate revision 与 overlay revision，保留原命令身份及幂等重放结果。两组件已提交并通过异常原子性回归，提供 codec、未封口事件和回放折叠，不提供提交证明。调用方仍须鉴权、使用原始认证身份并先持久提交事实，再按流序折叠；legacy 导出也不会自动写入旧 Store。组件通过不代表整个版本化结构/增量重建或业务迁移已完成。
 
@@ -177,6 +177,8 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 ## 最新验证
 
+- **持久任务固定费用一次结算（`text_task`）**。`FixedPricingWindow` 新增可选 `text_task` 规则（定价 JSON 第五字段，缺省窗口保持任务不计费且旧摘要不变）；`CellService::submit_text_task` 把费用字段绑定请求摘要，并经 `AdmissionRequest::charge` 与 `task.ticket` 在受理事务中原子插入 `reserved` 票据。真实 PostgreSQL 在 fresh 结果安装时预锁实际 payer 账户并按终态自动结算/释放任务票据一次（`committed` 全额 `settled`，其他终态 `released`；终态回执重放不重复结算）；无证据取消/到期收束释放本命令待处理任务名下的 `reserved` 票据，存在 attempt/journal/候选/outbox 或其他费用证据时继续拒绝/保留。`expire_due_commands` 改为先按确定键序锁定 stream/receipt，再按全局 `(tenant, partition, principal, unit)` 预锁批次内全部 quota accounts，随后逐命令按 reservation→task 顺序检查。验证：Release 构建通过；`[cell_pricing]` 4 个用例/82 条断言、`[task_fee],[expiry]` 14 个用例/1,240,586 条断言、`[integration][cell_pg]` 154 个用例/18,815,515 条断言通过。未运行完整 CTest，未做 COMMIT 丢回复故障注入或 HA 验收；结果中缺失 token usage 仍保持 absent，本片为固定费用而非 usage 动态计费。
+
 - **任务入口可选持久停机报告（TaskStorageHost/spool）**。`oly-task-worker` 新增环境组 `OLY_TASK_SPOOL_DIR` + `OLY_TASK_STORE_NAMESPACE`（非零 64 hex；可选 `OLY_TASK_HANDOFF_ID` 非 nil ULID，缺省启动生成）：要么全部缺省沿用原进程内报告路径，要么完整提供并经 `TaskStorageHost`/`TaskHandoffSpool` 在停机时发布完整 stop report/handoff，只有发布确认且本地收束/无 collection_error 才正常退出；缺项、空/非法命名空间、非法 handoff 或目录/发布失败 fail closed，未确认所有权保留并由 slot 的 fail-stop 语义阻止静默丢弃。`[task_worker]` 定向 9 个用例/203 条断言通过；实际进程验证 `--help` 暴露新配置且不完整 spool 组返回固定码 `task_worker.spool_incomplete` 退出 2。未运行完整 CTest，也未做真实 SIGINT+spool 发布的进程级链路测试；与 `oly-server`/统一编排、就绪探测仍待接线。
 
 - **CellService→PostgreSQL 同语义基准入口**。新增 `bench/cell_pg_bench.cpp` 与 Release 目标 `oly-cell-bench`，按显式回环专用库 gate 验证 DSN，真实执行签名/Admission/Commit/重放/授权回执查询/历史分页并输出单调时钟 p50/p95/p99/max 与吞吐。Release 单线程/单连接池小规格实测（messages=100、replays=20、lookups=20、history=10、warmup=5）：append 160.48 ops/s（p50 6003us/p95 8072us/p99 8319us/max 9516us）、replay 584.83 ops/s（p50 1562us）、lookup 1220.41 ops/s（p50 733us）、history 1062.25 ops/s（p50 909us），全部 errors=0，setup 88.829ms、total 772.073ms；语义固定 `local_flush; cell_service; postgresql; no_http`。仅单次冒烟样本，不构成容量 SLA 或跨存储对比结论；未运行完整 CTest。
@@ -279,7 +281,7 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
 1. **N1 收口**：固定费用提交点、受理条数/字节额度、原子发放/CLI、在线调额/退役、受控/管理代取消、最小权限运行组角色脚本、只读积压/计数审计及期限收束端口/worker opt-in 已验收；继续完成正式入口期限收束默认启用与告警、历史积压排空、控制命令保留容量、正式双角色部署与 `oly-server` 生产装配、跨 Cell 路由及同语义 Release 容量基线，不宣称跨分区总额度。
-2. **N2 其余出口**：纯文本任务组件闭环、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。精确候选恢复、永久安装栅栏、schema9 提案与 schema10 显式激活/安装/确认、已激活后继的显式恢复及固定原批次移交已实现并验收；继续补陈旧后继退出、未决 claims 权威收束与文件安全退役。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。继续推进 unknown 外部效果对账、任务费用一次结算、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
+2. **N2 其余出口**：纯文本任务组件闭环、可选固定任务费用一次结算、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。精确候选恢复、永久安装栅栏、schema9 提案与 schema10 显式激活/安装/确认、已激活后继的显式恢复及固定原批次移交已实现并验收；继续补陈旧后继退出、未决 claims 权威收束与文件安全退役。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。继续推进 unknown 外部效果对账、可变 usage 计费、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 

@@ -46,6 +46,9 @@ struct FixedPricingWindow {
     cell::UnixMillis until; // [from, until), selected by command ULID time, never restart time.
     FixedChargeRule append_message;
     FixedChargeRule change_member;
+    // Optional pure-text task price. Absent means model.text.generate commands admitted
+    // in this window stay unpriced; present reserves the fixed charge with the task.
+    std::optional<FixedChargeRule> text_task;
 };
 struct FixedPricingPolicy {
     // Ordered, contiguous windows covering the entire signing issue interval. Keep old
@@ -70,7 +73,8 @@ struct CellServiceOptions {
     bool bootstrap_authority{false};
     std::string issuer_key_reference{"env:OLY_CELL_SIGNING_KEY"};
     // nullopt preserves legacy digests/behavior. Explicitly enabled empty/invalid schedules
-    // fail closed. Only append_message/change_member are priced; genesis remains uncharged.
+    // fail closed. Only append_message/change_member and an optional text_task rule are
+    // priced; genesis remains uncharged and absent text_task leaves tasks unpriced.
     std::optional<FixedPricingPolicy> fixed_pricing;
     // Trusted composition only: the server fixes the text-task supplier identity. Submit
     // refuses without all three values; it never accepts a client-selected model or
@@ -212,9 +216,11 @@ public:
     AppendOutcome change_member(const ChangeMemberRequest& request);
 
     // Issues a server identity and admits one durable text task and its pending receipt/
-    // inbox in a single store transaction. Same command + digest replays the original
-    // receipt and task; a different digest is an identity conflict. UnknownCommit is
-    // returned unchanged and must be reconciled under the same command.
+    // inbox in a single store transaction. When fixed pricing carries a text_task rule,
+    // the fixed charge is bound into the digest and reserved atomically with the task.
+    // Same command + digest replays the original receipt and task; a different digest is
+    // an identity conflict. UnknownCommit is returned unchanged and must be reconciled
+    // under the same command.
     SubmitTaskOutcome submit_text_task(const SubmitTextTaskRequest& request);
 
     // Cancels a pending text task before any dispatch/result evidence exists. Requires

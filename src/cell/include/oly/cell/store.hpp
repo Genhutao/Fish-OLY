@@ -25,6 +25,11 @@ struct AdmissionRequest {
         std::vector<std::byte> input; // Versioned opaque task input, <= 4 MiB.
     };
     std::optional<TaskAdmission> task;
+    // Optional fixed task charge reserved atomically with the accepted receipt/task.
+    // The reservation's origin must match this command and its ticket must be the
+    // admitted task's ticket. Replay returns the original receipt/task without
+    // reserving a second ticket; settlement/release happens once at terminalization.
+    std::optional<ChargeReservation> charge;
 };
 inline constexpr std::size_t max_task_input_bytes = 4 * 1024 * 1024;
 struct ConfirmedReceipt {

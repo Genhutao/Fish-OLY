@@ -986,6 +986,20 @@ struct AccountKey {
     }
 };
 
+// Partition-scoped maintenance (deadline expiry) can touch multiple tenants in one
+// transaction. Include tenant in the sort key so quota-account locks are globally
+// ordered rather than acquired in per-command scan order.
+struct TenantAccountKey {
+    TenantId tenant;
+    AccountKey account;
+
+    friend bool operator<(const TenantAccountKey& a, const TenantAccountKey& b) {
+        if (a.tenant < b.tenant) return true;
+        if (b.tenant < a.tenant) return false;
+        return a.account < b.account;
+    }
+};
+
 std::string raw_id(const auto& id) {
     const auto& bytes = id.bytes();
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -996,15 +1010,109 @@ constexpr const char* kQuotaLockSql =
     "WHERE tenant_id = $1 AND partition_id = $2 AND principal_id = $3 AND unit = $4 FOR UPDATE";
 
 constexpr const char* kReservationMetaSql =
-    "SELECT partition_id, principal_id, unit, state::text, stream_id "
+    "SELECT partition_id, principal_id, unit, state::text, stream_id, reserved_amount "
     "FROM oly_cell.charge_reservations "
     "WHERE tenant_id = $1 AND ticket_id = $2";
+
+struct ReservationMetadata {
+    std::int32_t partition{};
+    PrincipalId principal;
+    std::string unit;
+    std::string state;
+    StreamId stream;
+    std::int64_t reserved_amount{};
+};
+
+Result<ReservationMetadata> read_reservation_metadata(
+    PgConn& conn, const TenantId& tenant, TicketId ticket) {
+    Params params;
+    params.add_id(tenant);
+    params.add_id(ticket);
+    auto meta = exec_params(conn, kReservationMetaSql, params);
+    if (!meta) return unexpected(meta.error());
+    if (PQntuples(*meta) != 1) {
+        return unexpected(err("cell.reservation_missing", ticket.str()));
+    }
+    auto partition = i64_at(meta->get(), 0, 0);
+    auto principal = id_at<PrincipalId>(meta->get(), 0, 1);
+    auto stream = id_at<StreamId>(meta->get(), 0, 4);
+    auto reserved = i64_at(meta->get(), 0, 5);
+    if (!partition) return unexpected(partition.error());
+    if (!principal) return unexpected(principal.error());
+    if (!stream) return unexpected(stream.error());
+    if (!reserved) return unexpected(reserved.error());
+    if (*partition < std::numeric_limits<std::int32_t>::min() ||
+        *partition > std::numeric_limits<std::int32_t>::max()) {
+        return unexpected(err("cell.storage_corrupt", "charge reservation partition out of range"));
+    }
+    const std::string state = text_at(meta->get(), 0, 3);
+    if (state != "reserved" && state != "settled" && state != "released") {
+        return unexpected(err("cell.storage_corrupt", "unknown charge reservation state"));
+    }
+    ReservationMetadata out;
+    out.partition = static_cast<std::int32_t>(*partition);
+    out.principal = *principal;
+    out.unit = text_at(meta->get(), 0, 2);
+    out.state = state;
+    out.stream = *stream;
+    out.reserved_amount = *reserved;
+    return out;
+}
+
+// Locks the listed quota accounts in globally deterministic (tenant, partition, principal,
+// unit) order. Missing accounts fail the same way for every caller so trigger-driven
+// accounting can never race provisioning or lock rows in caller order.
+Result<void> lock_quota_accounts(PgConn& conn,
+                                 const std::map<TenantAccountKey, std::int64_t>& required) {
+    for (const auto& [key, amount] : required) {
+        Params params;
+        params.add_id(key.tenant);
+        params.add_i32(key.account.partition);
+        Ulid::Bytes principal{};
+        for (std::size_t i = 0;
+             i < key.account.principal.size() && i < principal.size(); ++i) {
+            principal[i] = static_cast<std::byte>(key.account.principal[i]);
+        }
+        params.add_id(PrincipalId::from_bytes(principal));
+        params.add(key.account.unit);
+        auto quota = exec_params(conn, kQuotaLockSql, params);
+        if (!quota) return unexpected(quota.error());
+        if (PQntuples(*quota) != 1) {
+            return unexpected(err("cell.quota_exhausted",
+                                  "quota account missing for unit " + key.account.unit));
+        }
+        auto limit = i64_at(quota->get(), 0, 0);
+        auto used = i64_at(quota->get(), 0, 1);
+        auto reserved = i64_at(quota->get(), 0, 2);
+        if (!limit) return unexpected(limit.error());
+        if (!used) return unexpected(used.error());
+        if (!reserved) return unexpected(reserved.error());
+        const std::int64_t available = *limit - *used - *reserved;
+        if (amount > available) {
+            return unexpected(err("cell.quota_exhausted",
+                                  "unit " + key.account.unit + " needs " +
+                                      std::to_string(amount) + " available " +
+                                      std::to_string(available)));
+        }
+    }
+    return {};
+}
+
+Result<void> lock_quota_accounts(PgConn& conn, const TenantId& tenant,
+                                 const std::map<AccountKey, std::int64_t>& required) {
+    std::map<TenantAccountKey, std::int64_t> expanded;
+    for (const auto& [key, amount] : required) {
+        expanded.emplace(TenantAccountKey{tenant, key}, amount);
+    }
+    return lock_quota_accounts(conn, expanded);
+}
 
 // Locks every quota account touched by the batch in deterministic (partition, principal,
 // unit) order before any charge row is written. Trigger-driven accounting otherwise locks
 // rows in caller order and can deadlock across concurrent commits.
 Result<void> lock_quota_scope(PgConn& conn, const CommitBatch& batch,
-                              std::int32_t partition) {
+                              std::int32_t partition,
+                              const std::optional<AccountKey>& extra_account = std::nullopt) {
     std::map<AccountKey, std::int64_t> required;
     std::map<std::string, AccountKey> batch_tickets;
 
@@ -1053,32 +1161,120 @@ Result<void> lock_quota_scope(PgConn& conn, const CommitBatch& batch,
         required.emplace(key, 0);
     }
 
-    for (const auto& [key, amount] : required) {
+    // Result installation may auto-settle/release the terminated task's own ticket. Its
+    // payer account is prelocked at amount zero before any reservation row is updated.
+    if (extra_account) required.emplace(*extra_account, 0);
+    return lock_quota_accounts(conn, batch.identity.key.resource.tenant, required);
+}
+
+const std::string& command_reservation_select_sql(bool for_update) {
+    static const std::string sql =
+        "SELECT c.ticket_id, c.partition_id, c.principal_id, c.unit, c.state::text, "
+        "c.stream_id, c.origin_principal_id, c.origin_action, c.origin_command_id "
+        "FROM oly_cell.charge_reservations c "
+        "WHERE c.tenant_id = $1 AND ("
+        "(c.origin_principal_id = $2 AND c.stream_id = $3 AND c.origin_action = $4 "
+        "AND c.origin_command_id = $5) OR c.ticket_id IN ("
+        "SELECT t.ticket_id FROM oly_cell.tasks t WHERE t.tenant_id = $1 "
+        "AND t.origin_principal_id = $2 AND t.stream_id = $3 AND t.origin_action = $4 "
+        "AND t.origin_command_id = $5 AND t.ticket_id IS NOT NULL)) "
+        "ORDER BY c.ticket_id";
+    static const std::string locked = sql + " FOR UPDATE OF c";
+    return for_update ? locked : sql;
+}
+
+struct CommandReservationRow {
+    TicketId ticket;
+    std::int64_t partition{};
+    PrincipalId principal;
+    std::string unit;
+    std::string state;
+    StreamId stream;
+    PrincipalId origin_principal;
+    std::string origin_action;
+    CommandId origin_command;
+};
+
+Result<std::vector<CommandReservationRow>> read_command_reservations(
+    PgConn& conn, const CommandKey& key, bool lock) {
+    Params params;
+    params.add_id(key.resource.tenant);
+    params.add_id(key.principal);
+    params.add_id(key.resource.stream);
+    params.add(key.action);
+    params.add_id(key.command);
+    const auto& sql = command_reservation_select_sql(lock);
+    auto rows = exec_params(conn, sql.c_str(), params);
+    if (!rows) return unexpected(rows.error());
+    std::vector<CommandReservationRow> out;
+    const auto count = static_cast<std::size_t>(PQntuples(*rows));
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const int row = static_cast<int>(i);
+        auto ticket = id_at<TicketId>(rows->get(), row, 0);
+        auto partition = i64_at(rows->get(), row, 1);
+        auto principal = id_at<PrincipalId>(rows->get(), row, 2);
+        auto stream = id_at<StreamId>(rows->get(), row, 5);
+        auto origin_principal = id_at<PrincipalId>(rows->get(), row, 6);
+        auto origin_command = id_at<CommandId>(rows->get(), row, 8);
+        if (!ticket) return unexpected(ticket.error());
+        if (!partition) return unexpected(partition.error());
+        if (!principal) return unexpected(principal.error());
+        if (!stream) return unexpected(stream.error());
+        if (!origin_principal) return unexpected(origin_principal.error());
+        if (!origin_command) return unexpected(origin_command.error());
+        if (*partition < std::numeric_limits<std::int32_t>::min() ||
+            *partition > std::numeric_limits<std::int32_t>::max()) {
+            return unexpected(err("cell.storage_corrupt", "charge reservation partition out of range"));
+        }
+        const std::string state = text_at(rows->get(), row, 4);
+        if (state != "reserved" && state != "settled" && state != "released") {
+            return unexpected(err("cell.storage_corrupt", "unknown charge reservation state"));
+        }
+        CommandReservationRow entry;
+        entry.ticket = *ticket;
+        entry.partition = *partition;
+        entry.principal = *principal;
+        entry.unit = text_at(rows->get(), row, 3);
+        entry.state = state;
+        entry.stream = *stream;
+        entry.origin_principal = *origin_principal;
+        entry.origin_action = text_at(rows->get(), row, 7);
+        entry.origin_command = *origin_command;
+        out.push_back(std::move(entry));
+    }
+    return out;
+}
+
+// Pre-locks the quota accounts referenced by a pending command's charge reservations in
+// deterministic order. Reservation rows themselves are locked later by inspection, after
+// this call and before any task lock, preserving quota -> reservations -> tasks/outbox.
+Result<void> lock_command_quota_accounts(PgConn& conn, const CommandKey& key) {
+    auto reservations = read_command_reservations(conn, key, false);
+    if (!reservations) return unexpected(reservations.error());
+    std::map<AccountKey, std::int64_t> required;
+    for (const auto& reservation : *reservations) {
+        required.emplace(AccountKey{static_cast<std::int32_t>(reservation.partition),
+                                    raw_id(reservation.principal), reservation.unit},
+                         0);
+    }
+    return lock_quota_accounts(conn, key.resource.tenant, required);
+}
+
+Result<void> release_command_tickets(PgConn& conn, const TenantId& tenant,
+                                     const std::vector<TicketId>& tickets,
+                                     const char* failure_message) {
+    for (const auto& ticket : tickets) {
         Params params;
-        params.add_id(batch.identity.key.resource.tenant);
-        params.add_i32(key.partition);
-        Ulid::Bytes principal{};
-        for (std::size_t i = 0; i < key.principal.size() && i < principal.size(); ++i) {
-            principal[i] = static_cast<std::byte>(key.principal[i]);
-        }
-        params.add_id(PrincipalId::from_bytes(principal));
-        params.add(key.unit);
-        auto quota = exec_params(conn, kQuotaLockSql, params);
-        if (!quota) return unexpected(quota.error());
-        if (PQntuples(*quota) != 1) {
-            return unexpected(err("cell.quota_exhausted", "quota account missing for unit " + key.unit));
-        }
-        auto limit = i64_at(quota->get(), 0, 0);
-        auto used = i64_at(quota->get(), 0, 1);
-        auto reserved = i64_at(quota->get(), 0, 2);
-        if (!limit) return unexpected(limit.error());
-        if (!used) return unexpected(used.error());
-        if (!reserved) return unexpected(reserved.error());
-        const std::int64_t available = *limit - *used - *reserved;
-        if (amount > available) {
-            return unexpected(err("cell.quota_exhausted",
-                                  "unit " + key.unit + " needs " + std::to_string(amount) +
-                                      " available " + std::to_string(available)));
+        params.add_id(tenant);
+        params.add_id(ticket);
+        auto updated = exec_params(conn,
+            "UPDATE oly_cell.charge_reservations SET state='released', actual_amount=NULL, "
+            "settled_at_ms=oly_cell.wall_ms() WHERE tenant_id=$1 AND ticket_id=$2 "
+            "AND state='reserved' RETURNING 1", params);
+        if (!updated) return unexpected(updated.error());
+        if (PQntuples(*updated) != 1) {
+            return unexpected(err("cell.storage_corrupt", failure_message));
         }
     }
     return {};
@@ -2692,6 +2888,29 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
             return NotCommitted{err("cell.invalid_task", "nil task ticket")};
         }
     }
+    if (request.charge) {
+        if (!request.task) {
+            return NotCommitted{err("cell.invalid_charge", "charge requires a task admission")};
+        }
+        if (request.charge->ticket.is_nil()) {
+            return NotCommitted{err("cell.invalid_charge", "nil charge ticket")};
+        }
+        if (!request.task->ticket || request.task->ticket->is_nil() ||
+            *request.task->ticket != request.charge->ticket) {
+            return NotCommitted{err("cell.invalid_task", "charge ticket must match task ticket")};
+        }
+        if (request.charge->principal.is_nil() ||
+            request.charge->principal != identity.key.principal) {
+            return NotCommitted{err("cell.invalid_charge", "charge principal must match command principal")};
+        }
+        const auto& unit = request.charge->unit;
+        if (unit.empty() || unit.size() > 64 || unit.find('\0') != std::string::npos) {
+            return NotCommitted{err("cell.invalid_charge", "charge unit must be 1..64 bytes without NUL")};
+        }
+        if (request.charge->amount <= 0) {
+            return NotCommitted{err("cell.invalid_charge", "charge amount must be positive")};
+        }
+    }
 
     auto lease = impl_->acquire();
     if (!lease) return NotCommitted{lease.error()};
@@ -2894,6 +3113,26 @@ WriteOutcome PostgresCellStore::admit(const AdmissionRequest& request) {
     inbox_params.add_bytes(request.canonical_input);
     auto inbox = exec_params(conn, kInboxInsertSql, inbox_params);
     if (!inbox) return reject(inbox.error());
+
+    // Reserve the fixed task fee in the same transaction as receipt, inbox and task. The
+    // trigger locks and debits the quota account; a missing/insufficient account raises
+    // cell.quota_exhausted and rolls back every admission write. The task insert below
+    // depends on this reservation's ticket FK.
+    if (request.charge) {
+        Params charge_params;
+        charge_params.add_id(identity.key.resource.tenant);
+        charge_params.add_id(request.charge->ticket);
+        charge_params.add_i32(static_cast<std::int32_t>(partition.value));
+        charge_params.add_id(request.charge->principal);
+        charge_params.add(request.charge->unit);
+        charge_params.add_id(identity.key.principal);
+        charge_params.add_id(identity.key.resource.stream);
+        charge_params.add(identity.key.action);
+        charge_params.add_id(identity.key.command);
+        charge_params.add_i64(request.charge->amount);
+        auto reserved = exec_params(conn, kReservationInsertSql, charge_params);
+        if (!reserved) return reject(reserved.error());
+    }
 
     // The ready task is part of the same transaction as the accepted receipt and inbox.
     // A duplicate task id (PK or stream-scoped unique) aborts the whole admission.
@@ -3286,7 +3525,57 @@ WriteOutcome PostgresCellStore::commit_batch(
     if (!inbox_update) return reject(inbox_update.error());
     if (PQntuples(*inbox_update) != 1) return reject(err("cell.inbox_missing"));
 
-    auto quota = lock_quota_scope(conn, batch, partition_id);
+    // A fresh result installation resolves the terminated task's own ticket exactly once.
+    // The ticket is immutable, so read it without locking before the quota account prelock
+    // set is computed. Terminal receipt replays returned above and never touch charge.
+    std::optional<AccountKey> task_ticket_account;
+    std::optional<TicketId> task_ticket_settlement;
+    std::optional<std::int64_t> task_ticket_actual;
+    if (termination) {
+        Params task_ticket_params;
+        task_ticket_params.add_id(key.resource.tenant);
+        task_ticket_params.add_id(termination->task);
+        task_ticket_params.add_id(key.resource.stream);
+        auto ticket_row = exec_params(conn,
+            "SELECT ticket_id FROM oly_cell.tasks "
+            "WHERE tenant_id=$1 AND task_id=$2 AND stream_id=$3", task_ticket_params);
+        if (!ticket_row) return reject(ticket_row.error());
+        if (PQntuples(*ticket_row) > 1) {
+            return reject(err("cell.storage_corrupt", "duplicate task row"));
+        }
+        if (PQntuples(*ticket_row) == 1 && !PQgetisnull(ticket_row->get(), 0, 0)) {
+            auto ticket = id_at<TicketId>(ticket_row->get(), 0, 0);
+            if (!ticket) return reject(ticket.error());
+            if (ticket->is_nil()) {
+                return reject(err("cell.storage_corrupt", "nil task ticket"));
+            }
+            bool explicit_settlement = false;
+            for (const auto& settlement : batch.settlements) {
+                if (settlement.ticket == *ticket) {
+                    explicit_settlement = true;
+                    break;
+                }
+            }
+            if (!explicit_settlement) {
+                auto meta = read_reservation_metadata(conn, key.resource.tenant, *ticket);
+                if (!meta) return reject(meta.error());
+                if (meta->partition != partition_id ||
+                    meta->stream != key.resource.stream) {
+                    return reject(err("cell.invalid_settlement",
+                                      "task ticket belongs to another resource"));
+                }
+                if (meta->state == "reserved") {
+                    task_ticket_account = AccountKey{meta->partition, raw_id(meta->principal),
+                                                     meta->unit};
+                    task_ticket_settlement = *ticket;
+                    if (batch.terminal_state == CommandState::committed) {
+                        task_ticket_actual = meta->reserved_amount;
+                    }
+                }
+            }
+        }
+    }
+    auto quota = lock_quota_scope(conn, batch, partition_id, task_ticket_account);
     if (!quota) return reject(quota.error());
 
     std::vector<const ChargeReservation*> reservations;
@@ -3332,6 +3621,21 @@ WriteOutcome PostgresCellStore::commit_batch(
         if (!update) return reject(update.error());
         if (PQntuples(*update) != 1) {
             return reject(err("cell.reservation_missing", settlement->ticket.str()));
+        }
+    }
+
+    if (task_ticket_settlement) {
+        Params params;
+        params.add_id(key.resource.tenant);
+        params.add_id(*task_ticket_settlement);
+        params.add(text_of(batch.terminal_state == CommandState::committed
+                               ? ReservationState::settled
+                               : ReservationState::released));
+        params.add_optional_i64(task_ticket_actual);
+        auto update = exec_params(conn, kSettlementUpdateSql, params);
+        if (!update) return reject(update.error());
+        if (PQntuples(*update) != 1) {
+            return reject(err("cell.reservation_missing", task_ticket_settlement->str()));
         }
     }
 
@@ -3424,10 +3728,16 @@ struct PendingTaskTerminalization {
 };
 struct PendingCommandInspection {
     std::vector<PendingTaskTerminalization> tasks;
+    std::vector<TicketId> release_tickets;
     Error blocker; // empty code means terminalizable (subject to caller's receipt checks)
 };
 Result<PendingCommandInspection> inspect_pending_command(
     PgConn& conn, const CommandKey& key, bool journal_capable, bool candidate_capable) {
+    // Lock the command's reservations (and any reservation referenced by a command task's
+    // ticket) before tasks. The quota accounts were already prelocked by the caller.
+    auto reservations = read_command_reservations(conn, key, true);
+    if (!reservations) return unexpected(reservations.error());
+
     const auto add_key = [&](Params& params) {
         params.add_id(key.resource.tenant);
         params.add_id(key.principal);
@@ -3438,21 +3748,28 @@ Result<PendingCommandInspection> inspect_pending_command(
     Params tasks_params;
     add_key(tasks_params);
     auto tasks = exec_params(conn,
-        "SELECT task_id, state::text, generation, attempt FROM oly_cell.tasks "
+        "SELECT task_id, state::text, generation, attempt, ticket_id FROM oly_cell.tasks "
         "WHERE tenant_id=$1 AND origin_principal_id=$2 AND stream_id=$3 "
         "AND origin_action=$4 AND origin_command_id=$5 ORDER BY task_id FOR UPDATE", tasks_params);
     if (!tasks) return unexpected(tasks.error());
     PendingCommandInspection inspection;
+    std::set<TicketId> pending_tickets;
     const auto rows = static_cast<std::size_t>(PQntuples(*tasks));
     inspection.tasks.reserve(rows);
     for (std::size_t i = 0; i < rows; ++i) {
-        auto task_id = id_at<TaskId>(tasks->get(), static_cast<int>(i), 0);
-        const std::string task_state = text_at(tasks->get(), static_cast<int>(i), 1);
-        auto generation = i64_at(tasks->get(), static_cast<int>(i), 2);
-        auto attempt = i64_at(tasks->get(), static_cast<int>(i), 3);
+        const int row = static_cast<int>(i);
+        auto task_id = id_at<TaskId>(tasks->get(), row, 0);
+        const std::string task_state = text_at(tasks->get(), row, 1);
+        auto generation = i64_at(tasks->get(), row, 2);
+        auto attempt = i64_at(tasks->get(), row, 3);
         if (!task_id) return unexpected(task_id.error());
         if (!generation) return unexpected(generation.error());
         if (!attempt) return unexpected(attempt.error());
+        if (!PQgetisnull(tasks->get(), row, 4)) {
+            auto ticket = id_at<TicketId>(tasks->get(), row, 4);
+            if (!ticket) return unexpected(ticket.error());
+            pending_tickets.insert(*ticket);
+        }
         if (task_state != "ready" && task_state != "claimed") {
             inspection.blocker = err("cell.command_in_flight", task_id->str());
             return inspection;
@@ -3493,16 +3810,36 @@ Result<PendingCommandInspection> inspect_pending_command(
     Params other_params;
     add_key(other_params);
     auto other = exec_params(conn,
-        "SELECT EXISTS (SELECT 1 FROM oly_cell.charge_reservations WHERE tenant_id=$1 "
-        "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5) "
-        "OR EXISTS (SELECT 1 FROM oly_cell.outbox WHERE tenant_id=$1 "
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.outbox WHERE tenant_id=$1 "
         "AND origin_principal_id=$2 AND stream_id=$3 AND origin_action=$4 AND origin_command_id=$5)",
         other_params);
     if (!other) return unexpected(other.error());
     auto blocked = bool_at(other->get(), 0, 0);
     if (!blocked) return unexpected(blocked.error());
-    if (*blocked) inspection.blocker = err("cell.command_in_flight",
-                                            "command has charge or outbox evidence");
+    if (*blocked) {
+        inspection.blocker = err("cell.command_in_flight", "command has outbox evidence");
+        return inspection;
+    }
+
+    const std::int64_t expected_partition =
+        static_cast<std::int64_t>(partition_for(key.resource).value);
+    for (const auto& reservation : *reservations) {
+        if (reservation.partition != expected_partition ||
+            reservation.stream != key.resource.stream) {
+            return unexpected(err("cell.storage_corrupt",
+                                  "charge reservation partition/stream mismatch"));
+        }
+        const bool belongs_to_command =
+            reservation.origin_principal == key.principal &&
+            reservation.origin_action == key.action &&
+            reservation.origin_command == key.command;
+        if (!belongs_to_command || reservation.state != "reserved" ||
+            !pending_tickets.contains(reservation.ticket)) {
+            inspection.blocker = err("cell.command_in_flight", reservation.ticket.str());
+            return inspection;
+        }
+        inspection.release_tickets.push_back(reservation.ticket);
+    }
     return inspection;
 }
 
@@ -3654,12 +3991,17 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
     if (!journal_capable) return reject(journal_capable.error());
     auto candidate_capable = has_install_candidates(conn);
     if (!candidate_capable) return reject(candidate_capable.error());
+    auto quota_locked = lock_command_quota_accounts(conn, key);
+    if (!quota_locked) return reject(quota_locked.error());
     auto inspected = inspect_pending_command(conn, key, *journal_capable, *candidate_capable);
     if (!inspected) return reject(inspected.error());
     if (!inspected->blocker.code.empty()) return reject(inspected->blocker);
     auto terminalized = terminalize_pending_tasks(conn, key, inspected->tasks,
                                                   "task cancellation transition failed");
     if (!terminalized) return reject(terminalized.error());
+    auto released = release_command_tickets(conn, key.resource.tenant, inspected->release_tickets,
+                                            "task cancellation ticket release failed");
+    if (!released) return reject(released.error());
 
     Params cancel_params;
     cancel_params.add_id(key.resource.tenant);
@@ -3790,6 +4132,31 @@ CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryR
 
     CommandExpiryReport report;
     bool wrote = false;
+
+    // Lock streams and receipts in deterministic key order before any quota account.
+    // Keeping every command in partition -> stream -> receipt -> quota -> reservations ->
+    // tasks order while prelocking the whole bounded batch's accounts once in globally
+    // sorted (tenant, partition, principal, unit) order avoids cross-command deadlocks
+    // with concurrent commits/cancellations and with another expiry sweep.
+    std::sort(commands.begin(), commands.end(), [](const DueCommand& a, const DueCommand& b) {
+        const auto& left = a.key;
+        const auto& right = b.key;
+        if (left.resource.tenant != right.resource.tenant)
+            return left.resource.tenant < right.resource.tenant;
+        if (left.resource.stream != right.resource.stream)
+            return left.resource.stream < right.resource.stream;
+        if (left.principal != right.principal) return left.principal < right.principal;
+        if (left.action != right.action) return left.action < right.action;
+        return left.command < right.command;
+    });
+
+    struct ExpiryCandidate {
+        CommandKey key;
+        bool eligible{};
+    };
+    std::vector<ExpiryCandidate> candidates;
+    candidates.reserve(commands.size());
+
     for (const auto& item : commands) {
         const auto& key = item.key;
         Params stream_params;
@@ -3806,16 +4173,21 @@ CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryR
             ++report.skipped;
             continue;
         }
+        candidates.push_back({key, false});
+    }
 
-        const auto add_key = [&](Params& params) {
-            params.add_id(key.resource.tenant);
-            params.add_id(key.principal);
-            params.add_id(key.resource.stream);
-            params.add(key.action);
-            params.add_id(key.command);
-        };
+    const auto add_key = [](const CommandKey& key, Params& params) {
+        params.add_id(key.resource.tenant);
+        params.add_id(key.principal);
+        params.add_id(key.resource.stream);
+        params.add(key.action);
+        params.add_id(key.command);
+    };
+
+    for (auto& candidate : candidates) {
+        const auto& key = candidate.key;
         Params receipt_params;
-        add_key(receipt_params);
+        add_key(key, receipt_params);
         auto current = exec_params(conn,
             "SELECT partition_id, state::text, accepted_at_ms, reconciliation_pending, "
             "audit_hold, recovery_hold, execution_deadline_ms, oly_cell.wall_ms() "
@@ -3850,7 +4222,30 @@ CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryR
             ++report.skipped;
             continue;
         }
+        candidate.eligible = true;
+    }
 
+    std::map<TenantAccountKey, std::int64_t> quota_accounts;
+    for (const auto& candidate : candidates) {
+        if (!candidate.eligible) continue;
+        auto reservations = read_command_reservations(conn, candidate.key, false);
+        if (!reservations) return reject(reservations.error());
+        for (const auto& reservation : *reservations) {
+            quota_accounts.emplace(
+                TenantAccountKey{candidate.key.resource.tenant,
+                                 AccountKey{static_cast<std::int32_t>(reservation.partition),
+                                            raw_id(reservation.principal), reservation.unit}},
+                0);
+        }
+    }
+    if (!quota_accounts.empty()) {
+        auto locked = lock_quota_accounts(conn, quota_accounts);
+        if (!locked) return reject(locked.error());
+    }
+
+    for (const auto& candidate : candidates) {
+        if (!candidate.eligible) continue;
+        const auto& key = candidate.key;
         auto inspected = inspect_pending_command(conn, key, *journal_capable, *candidate_capable);
         if (!inspected) return reject(inspected.error());
         if (!inspected->blocker.code.empty()) {
@@ -3878,9 +4273,12 @@ CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryR
         auto terminalized = terminalize_pending_tasks(conn, key, inspected->tasks,
                                                       "task expiry transition failed");
         if (!terminalized) return reject(terminalized.error());
+        auto released = release_command_tickets(conn, key.resource.tenant, inspected->release_tickets,
+                                                "task expiry ticket release failed");
+        if (!released) return reject(released.error());
 
         Params expire;
-        add_key(expire);
+        add_key(key, expire);
         expire.add_i64(request.retention_ms);
         auto expired = exec_params(conn,
             "WITH stamp AS MATERIALIZED (SELECT oly_cell.wall_ms() AS now_ms) "
@@ -3901,7 +4299,7 @@ CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryR
             return reject(err("cell.storage_corrupt", "receipt expiry transition failed"));
         }
         Params inbox_params;
-        add_key(inbox_params);
+        add_key(key, inbox_params);
         auto inbox = exec_params(conn,
             "UPDATE oly_cell.inbox SET state='failed', claim_until_ms=NULL "
             "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 "
