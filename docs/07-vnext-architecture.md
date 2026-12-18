@@ -300,6 +300,46 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 稳定客户端通过受测适配层或显式接口升级迁移。旧格式保留只读解码/离线转换能力，有退出版本和条件；不长期双写，不永久维护模式 × 能力矩阵。新字段、事件 schema、错误语义和游标均版本化；跨版本以业务语义与持久承诺验收，同版本保留确定性回放。
 
+### 8.1.1 功能架构优先与第一切片决策（2026-12-18）
+
+**投入原则。** 已验证的事务/身份/回执/ACL/费用基础继续保留并冻结；停止在尚未接入产品路径的窄故障窗口上继续扩张状态机。后续提交以“世界—角色/权限—场景/共处—记忆—预算”功能主干为主动线；不变量只为真实产品语义服务，测试预算从故障组合数量转向功能场景、并发冲突与可测量的算法/数据成本。
+
+**冻结清单（不删除已有实现，仅停止扩张）：**
+
+- 不再扩展 `0009–0011` 后继提案/激活/恢复索引、文件退役、陈旧后继退出等窄恢复子协议；相关组件保持默认关闭与保守阻塞。
+- 不再扩展 host handoff spool / fail-stop 子进程边角协议与生产任务编排外壳，除非真实部署阻塞。
+- 不启动控制命令预留容量 schema；不再扩张受理账户审计/运营外壳。
+- 不继续自研 HA/quorum/fencing/跨区域灾备/逻辑恢复新能力；生产 HA 后续复用成熟 PostgreSQL 设施。
+
+**D-WORLD-1：World 是 Cell 原生一等聚合。** `WorldId` 是强类型 ULID；其控制流使用同一 16 字节作为 Cell `stream_id`，分区由既有 `partition_v1(tenant, world_id)` 决定。世界元数据、所有者、版本化角色策略与授权记录是与控制流事实/回执/epoch/ACL 同事务维护的规范化投影；世界命令必须经过既有命令身份、请求摘要、幂等回执和提交点权限校验，不建立独立内存注册表或第二套写入协议。世界控制流保留事件历史与通用 `history`/`receipts` 读面；`world` 端点拥有世界语义，客户端不得把世界控制流当作普通消息流使用。
+
+**D-PERM-1：版本化角色与授权代数。** 产品层以命名角色与授权（grant）管理权限，不直接暴露 Cell 原始 ACL 位。权限是 64 位动作集合：低层 Cell 读位保持 bit0；世界权限使用独立动作位（bit8..），未知位拒绝。世界 owner 隐式拥有全部已定义世界权限；非 owner 的有效权限是活跃且未过期授权的角色策略权限与显式 `extra_permissions` 的并集。角色策略不可变，每次发布产生新 revision；授权固定引用 `(role_name, role_revision)`，角色升级不静默改写已有授权。授权可由 owner 或持有相应权限的成员签发，但被委托权限必须是自己当前有效权限的子集；委托记录父授权、深度与剩余深度，有界 ≤8，子授权过期不得晚于父授权，撤销父授权递归撤销后代。世界始终至少保留一个 owner；最后 owner 保护在数据库约束/触发器与提交事务内同时成立。生命周期复用 `cell::Lifecycle`（active/frozen/archived），转换在提交点校验。
+
+**D-PERM-2：提交点权威。** 世界命令在分区 ACTIVE(epoch)、控制流版本、当前世界权限和回执重放规则下裁决；并发授权/撤销由世界行锁串行化，重放返回原回执而不重复变更或重复撤销。读面要求当前 `read_world` 权限（owner 隐式满足），不在读路径重新计算或激活 actor。世界 ACL 行是有效世界权限的物化镜像，随世界权限变更以同一 `acl_revision` 更新，供通用回执/历史读面使用。
+
+**D-PARTITION-1：分区映射保持 v1。** 不静默改变既有 `partition_v1(tenant, stream)` 或已提交数据的分区归属；世界控制流直接使用世界 ULID 的 v1 分区。未来把场景/会话子流与所属世界共置、或向子流分区镜像世界策略，必须通过显式映射版本/版本化 ACL 协议选定并单独验收；当前切片不推定跨分区事务或隐式权限继承。
+
+### 8.1.2 F1 世界/角色/权限切片设计
+
+**数据模型（schema 0017）：** `worlds` 保存世界控制流元数据（canon 内容与摘要、schema、生命周期、创建者/时间，主键 `(tenant_id, world_id)`，外键指向控制流 `stream_heads`，`partition_id = partition_v1(tenant_id, world_id)`）；`world_owners` 保存多 owner 集合；`world_roles` 保存不可变角色策略 revision（命名角色、权限位掩码、最大委托深度）；`world_grants` 保存固定引用角色 revision 的授权（主体、显式额外权限、父授权、委托深度、剩余委托深度、签发/到期/撤销时间；主键 `grant_id`）。世界控制流的 `facts` 记录事件化变更（`world.created`、`world.lifecycle.changed`、`world.role.published`、`world.grant.issued`、`world.grant.revoked`、`world.owner.added`、`world.owner.removed`），`oly_cell.acl` 按有效世界权限保存镜像行并随 `acl_revision` 更新。
+
+**权限与委托代数：** 世界权限使用独立动作位：`read_world` bit0、`manage_members` bit8、`manage_roles` bit9、`manage_lifecycle` bit10、`manage_owners` bit11，bit12/13 预留给场景创建/进入；未定义位拒绝。owner 隐式拥有全部已定义世界权限；其他主体权限 = 活跃且未过期授权的 `role.permissions | extra_permissions` 并集。角色策略发布产生递增不可变 revision，授权保存其使用的 `role_revision`，不随角色更新静默变化。非 owner 签发授权时必须持有 `manage_members`，请求权限 ⊆ 当前有效权限，且存在剩余委托深度 >0、覆盖请求权限的授权作为父授权（按剩余深度最大、grant_id 最小确定性选择）；子授权深度 = 父深度+1，剩余深度 = min(角色最大深度, 父剩余-1)，过期时间不得晚于父授权。撤销授权在同一事务递归撤销全部后代授权。数据库触发器同时禁止删除/改写不可变角色、改写/删除授权或恢复已撤销授权、删除最后 owner 及非法生命周期转换；服务层与提交事务再校验。
+
+**提交与锁序：** 世界变更作为世界控制流上的普通 Cell 命令：签发命令身份与规范摘要 → 分区 ACTIVE(epoch) 与流版本 guard → 取得 `stream_heads` 行锁与世界行锁 → 检查当前世界有效权限（owner 短路；非 owner 查询活跃授权并合并角色策略）→ 已存在终态回执直接重放，不重复扣费/不重复变更 → 重新核对生命周期/版本/请求摘要 → 单事务写事件事实、头版本、角色/授权/owner 行、受影响主体的 ACL 镜像、回执与 inbox → COMMIT。角色发布推进 `policy_revision`；授权/owner 变更推进 `acl_revision`；生命周期变更推进 `policy_revision` 与 `state_revision` 并同步控制流生命周期。COMMIT 回复丢失仍按 `UnknownCommit` 保留原命令身份核对。授权/角色/成员读面使用索引 `(tenant, world, principal)` 与 `(tenant, world, role_name, revision DESC)`；配置写按世界行串行化，读面不锁世界行。
+
+**REST 读面（经 CellGateway，鉴权与 scope 复用现有 API 入口）：**
+- `POST /v1/cell/worlds`（创建世界 + 控制流/owner/ACL，需要非 nil `world` 与 `command`）
+- `GET /v1/cell/worlds/{world}`（canon、lifecycle、owners、版本、调用者有效权限）
+- `POST /v1/cell/worlds/{world}/roles`（发布不可变角色 revision）
+- `GET /v1/cell/worlds/{world}/roles`
+- `POST /v1/cell/worlds/{world}/grants`（签发授权，可带 `role_revision`/`expires_at_ms`/`extra_permissions`）
+- `GET /v1/cell/worlds/{world}/grants`
+- `POST /v1/cell/worlds/{world}/grants/{grant}/revoke`
+- `POST /v1/cell/worlds/{world}/owners` 增 owner；`POST /v1/cell/worlds/{world}/owners/{principal}/remove` 移除 owner（最后 owner 拒绝）
+- `POST /v1/cell/worlds/{world}/lifecycle`（active/frozen/archived 合法转换）
+
+**验证要求：** 领域模块单测覆盖权限位、角色名校验、生命周期矩阵、授权选择/委托边界、确定性 `GrantId`、事件与结果 codec；真实 PostgreSQL 集成覆盖创建重放、创建摘要冲突、角色 revision、授权/委托防提权、委托深度/过期约束、撤销级联、最后 owner、非法生命周期、ACL 镜像与重启后读回、直接 SQL 触发器保护；HTTP 端到端覆盖相同主流程与权限拒绝。测试不需要重复既有底层故障注入矩阵。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
