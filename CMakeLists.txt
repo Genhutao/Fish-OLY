@@ -62,6 +62,10 @@ add_subdirectory(src/timeline_pg)
 # PostgreSQL adapter; cell_svc composes the port with world permission checks.
 add_subdirectory(src/director)
 add_subdirectory(src/director_pg)
+# F4+ subscription/entitlement intent ledger translating into budget root grants:
+# pure domain, then its PostgreSQL adapter; cell_svc composes both ports.
+add_subdirectory(src/entitlement)
+add_subdirectory(src/entitlement_pg)
 add_subdirectory(src/cell_svc)
 add_subdirectory(src/logdb)
 add_subdirectory(src/schedule)

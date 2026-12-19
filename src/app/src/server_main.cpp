@@ -11,9 +11,13 @@
 #include <oly/app/cell_pricing.hpp>
 #include <oly/cell_svc/cell_service.hpp>
 #include <oly/budget/budget_store.hpp>
+#include <oly/entitlement/entitlement_store.hpp>
 #include <oly/timeline/timeline_store.hpp>
 #if defined(OLY_HAS_DIRECTOR_PG)
 #include <oly/director_pg/postgres_director_store.hpp>
+#endif
+#if defined(OLY_HAS_ENTITLEMENT_PG)
+#include <oly/entitlement_pg/postgres_entitlement_store.hpp>
 #endif
 #if defined(OLY_HAS_MEMORY_PG)
 #include <oly/memory_pg/postgres_memory_store.hpp>
@@ -97,7 +101,8 @@ const char* configured_cell_dsn() {
              "OLY_CELL_PRICING_FILE", "OLY_MEMORY_DSN", "OLY_MEMORY_POOL_SIZE",
              "OLY_BUDGET_DSN", "OLY_BUDGET_POOL_SIZE",
              "OLY_TIMELINE_DSN", "OLY_TIMELINE_POOL_SIZE",
-             "OLY_DIRECTOR_DSN", "OLY_DIRECTOR_POOL_SIZE"}) {
+             "OLY_DIRECTOR_DSN", "OLY_DIRECTOR_POOL_SIZE",
+             "OLY_ENTITLEMENT_DSN", "OLY_ENTITLEMENT_POOL_SIZE"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -352,6 +357,31 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
         }
         options.director_store =
             std::shared_ptr<director::DirectorStore>(std::move(*store));
+    }
+#endif
+#if defined(OLY_HAS_ENTITLEMENT_PG)
+    if (const char* entitlement_dsn = std::getenv("OLY_ENTITLEMENT_DSN")) {
+        if (*entitlement_dsn == '\0') {
+            app::startup::reject("OLY_ENTITLEMENT_DSN", "must not be empty");
+        }
+        entitlement_pg::PostgresEntitlementStoreOptions entitlement_options;
+        entitlement_options.connection_string = entitlement_dsn;
+        entitlement_options.connect_timeout_seconds = options.store.connect_timeout_seconds;
+        entitlement_options.statement_timeout_ms = options.store.statement_timeout_ms;
+        entitlement_options.lock_timeout_ms = options.store.lock_timeout_ms;
+        entitlement_options.client_query_timeout_ms = options.store.client_query_timeout_ms;
+        entitlement_options.pool_size = static_cast<int>(
+            size_from_env("OLY_ENTITLEMENT_POOL_SIZE", 4, 1, 16));
+        entitlement_options.pool_acquire_timeout_ms = options.store.pool_acquire_timeout_ms;
+        auto store =
+            entitlement_pg::PostgresEntitlementStore::open(std::move(entitlement_options));
+        if (!store) {
+            app::startup::reject("OLY_ENTITLEMENT_DSN",
+                                 std::string{"cannot open entitlement store: "} +
+                                     store.error().code);
+        }
+        options.entitlement_store =
+            std::shared_ptr<entitlement::EntitlementStore>(std::move(*store));
     }
 #endif
 

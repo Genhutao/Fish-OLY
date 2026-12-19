@@ -8,6 +8,7 @@
 #include "oly/cell/store.hpp"
 #include "oly/budget/budget_store.hpp"
 #include "oly/director/director.hpp"
+#include "oly/entitlement/entitlement.hpp"
 #include "oly/memory/scoped_memory.hpp"
 #include "oly/scene/store.hpp"
 #include "oly/timeline/timeline.hpp"
@@ -834,6 +835,107 @@ using CellDirectorInjectionOutcome = std::variant<director::DirectorInjectionRes
 using CellDirectorRecallOutcome = std::variant<director::DirectorRecallResult,
                                                cell::NotCommitted, cell::UnknownCommit>;
 
+struct CellEntitlementSubscribeRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    oly::PrincipalId subscriber;
+    std::string plan_id;
+    std::int64_t grant_amount{};
+    std::uint64_t period_no{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellEntitlementUpgradeRequest {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::string plan_id;
+    std::int64_t new_grant_amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellEntitlementDowngradeRequest {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::string plan_id;
+    std::int64_t new_grant_amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellEntitlementCancelRequest {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellEntitlementApplyRequest {
+    cell::TenantId tenant;
+    std::uint32_t limit{entitlement::default_entitlement_translation_batch};
+    bool retry_blocked{};
+    oly::PrincipalId actor;
+};
+
+struct CellEntitlementSubscriptionReadRequest {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    oly::PrincipalId reader;
+};
+
+struct CellEntitlementSubscriptionsRequest {
+    cell::TenantId tenant;
+    std::optional<std::string> unit;
+    std::uint32_t limit{entitlement::default_entitlement_subscription_page};
+    std::optional<entitlement::EntitlementSubscriptionId> after_subscription;
+    oly::PrincipalId reader;
+};
+
+struct CellEntitlementSubscriptionTranslationsRequest {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::uint32_t limit{entitlement::default_entitlement_translation_page};
+    std::optional<std::uint64_t> after_revision;
+    oly::PrincipalId reader;
+};
+
+struct CellEntitlementTranslationsRequest {
+    cell::TenantId tenant;
+    std::optional<entitlement::EntitlementTranslationStatus> status;
+    std::uint32_t limit{entitlement::default_entitlement_translation_page};
+    std::optional<entitlement::EntitlementTranslationId> after_translation;
+    oly::PrincipalId reader;
+};
+
+using CellEntitlementSubscriptionOutcome = std::variant<
+    entitlement::EntitlementSubscriptionResult, cell::NotCommitted, cell::UnknownCommit>;
+
+struct CellEntitlementApplyItem {
+    entitlement::EntitlementTranslationId translation;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::uint64_t revision{};
+    entitlement::EntitlementTranslationAction action{
+        entitlement::EntitlementTranslationAction::grant};
+    std::int64_t amount{};
+    std::string unit;
+    std::uint64_t period_no{};
+    entitlement::EntitlementTranslationStatus status{
+        entitlement::EntitlementTranslationStatus::pending};
+    std::optional<budget::BudgetEntryId> budget_entry;
+    std::string error_code;
+    bool budget_replayed{};
+    bool unknown{};
+};
+
+struct CellEntitlementApplyResult {
+    std::vector<CellEntitlementApplyItem> items;
+    std::size_t applied{};
+    std::size_t blocked{};
+    std::size_t unknown{};
+    bool truncated{};
+};
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -1194,6 +1296,53 @@ public:
         const CellDirectorRecallsRequest&) {
         return unexpected(
             err("cell.unsupported", "director recall listing is not supported"));
+    }
+
+    virtual CellEntitlementSubscriptionOutcome subscribe_entitlement(
+        const CellEntitlementSubscribeRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "entitlement subscribe is not supported")};
+    }
+    virtual CellEntitlementSubscriptionOutcome upgrade_entitlement(
+        const CellEntitlementUpgradeRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "entitlement upgrade is not supported")};
+    }
+    virtual CellEntitlementSubscriptionOutcome downgrade_entitlement(
+        const CellEntitlementDowngradeRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "entitlement downgrade is not supported")};
+    }
+    virtual CellEntitlementSubscriptionOutcome cancel_entitlement(
+        const CellEntitlementCancelRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "entitlement cancel is not supported")};
+    }
+    virtual Result<CellEntitlementApplyResult> apply_entitlement_translations(
+        const CellEntitlementApplyRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement translation apply is not supported"));
+    }
+    virtual Result<entitlement::EntitlementSubscription> get_entitlement_subscription(
+        const CellEntitlementSubscriptionReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement subscription reads are not supported"));
+    }
+    virtual Result<entitlement::EntitlementSubscriptionPage> list_entitlement_subscriptions(
+        const CellEntitlementSubscriptionsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement subscription listing is not supported"));
+    }
+    virtual Result<entitlement::EntitlementTranslationPage>
+    list_entitlement_subscription_translations(
+        const CellEntitlementSubscriptionTranslationsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement translation listing is not supported"));
+    }
+    virtual Result<entitlement::EntitlementTranslationPage> list_entitlement_translations(
+        const CellEntitlementTranslationsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement translation listing is not supported"));
     }
 };
 

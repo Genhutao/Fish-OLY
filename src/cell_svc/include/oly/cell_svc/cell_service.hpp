@@ -7,6 +7,7 @@
 #include "oly/cell_pg/postgres_store.hpp"
 #include "oly/cell_svc/budget_service.hpp"
 #include "oly/cell_svc/director_service.hpp"
+#include "oly/cell_svc/entitlement_service.hpp"
 #include "oly/cell_svc/memory_service.hpp"
 #include "oly/cell_svc/scene_service.hpp"
 #include "oly/cell_svc/timeline_service.hpp"
@@ -79,6 +80,10 @@ struct CellServiceOptions {
     // Persistent director control plane over timeline sessions. Null keeps every director
     // endpoint closed with director.unavailable; no in-process control fallback exists.
     std::shared_ptr<director::DirectorStore> director_store;
+    // F4+ subscription/entitlement intent ledger. Null (or a missing budget_store) keeps
+    // every entitlement endpoint closed with entitlement.unavailable; translations only
+    // reconcile through the budget store's root grant/downgrade path.
+    std::shared_ptr<entitlement::EntitlementStore> entitlement_store;
     // Trusted application composition key. The service signs fresh admissions; it never
     // re-signs an old command with a later window.
     cell::IdentitySigningKey signing_key;
@@ -386,6 +391,31 @@ public:
         const DirectorListInjectionsQuery& query);
     Result<director::DirectorRecallPage> list_director_recalls(
         const DirectorListRecallsQuery& query);
+
+    // F4+ subscription/entitlement ledger. Mutations issue signed command identities over
+    // the deterministic per-tenant entitlement control resource; the store owns
+    // subscription lifecycle, translation ordering and receipts. Permission checks reuse
+    // tenant budget governance. Translation apply reconciles pending rows into budget
+    // root grants/downgrades with deterministic budget commands.
+    EntitlementSubscriptionOutcome subscribe_entitlement(
+        const SubscribeEntitlementCommand& command);
+    EntitlementSubscriptionOutcome upgrade_entitlement(
+        const UpgradeEntitlementCommand& command);
+    EntitlementSubscriptionOutcome downgrade_entitlement(
+        const DowngradeEntitlementCommand& command);
+    EntitlementSubscriptionOutcome cancel_entitlement(
+        const CancelEntitlementCommand& command);
+    Result<EntitlementApplyResult> apply_entitlement_translations(
+        const ApplyEntitlementTranslationsCommand& command);
+    Result<entitlement::EntitlementSubscription> get_entitlement_subscription(
+        const EntitlementSubscriptionQuery& query);
+    Result<entitlement::EntitlementSubscriptionPage> list_entitlement_subscriptions(
+        const EntitlementListSubscriptionsQuery& query);
+    Result<entitlement::EntitlementTranslationPage>
+    list_entitlement_subscription_translations(
+        const EntitlementSubscriptionTranslationsQuery& query);
+    Result<entitlement::EntitlementTranslationPage> list_entitlement_translations(
+        const EntitlementListTranslationsQuery& query);
 
 private:
     struct Impl;

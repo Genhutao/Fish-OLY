@@ -188,6 +188,25 @@ public:
         const api::CellDirectorInjectionsRequest& request) override;
     Result<director::DirectorRecallPage> list_director_recalls(
         const api::CellDirectorRecallsRequest& request) override;
+    api::CellEntitlementSubscriptionOutcome subscribe_entitlement(
+        const api::CellEntitlementSubscribeRequest& request) override;
+    api::CellEntitlementSubscriptionOutcome upgrade_entitlement(
+        const api::CellEntitlementUpgradeRequest& request) override;
+    api::CellEntitlementSubscriptionOutcome downgrade_entitlement(
+        const api::CellEntitlementDowngradeRequest& request) override;
+    api::CellEntitlementSubscriptionOutcome cancel_entitlement(
+        const api::CellEntitlementCancelRequest& request) override;
+    Result<api::CellEntitlementApplyResult> apply_entitlement_translations(
+        const api::CellEntitlementApplyRequest& request) override;
+    Result<entitlement::EntitlementSubscription> get_entitlement_subscription(
+        const api::CellEntitlementSubscriptionReadRequest& request) override;
+    Result<entitlement::EntitlementSubscriptionPage> list_entitlement_subscriptions(
+        const api::CellEntitlementSubscriptionsRequest& request) override;
+    Result<entitlement::EntitlementTranslationPage>
+    list_entitlement_subscription_translations(
+        const api::CellEntitlementSubscriptionTranslationsRequest& request) override;
+    Result<entitlement::EntitlementTranslationPage> list_entitlement_translations(
+        const api::CellEntitlementTranslationsRequest& request) override;
 
 private:
     std::shared_ptr<cell_svc::CellService> service_;

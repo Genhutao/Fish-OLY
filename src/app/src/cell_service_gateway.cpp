@@ -1432,4 +1432,155 @@ Result<director::DirectorRecallPage> CellServiceGateway::list_director_recalls(
     return service_->list_director_recalls(query);
 }
 
+// ── Subscription / entitlement ledger ──────────────────────────────────────
+
+api::CellEntitlementSubscriptionOutcome CellServiceGateway::subscribe_entitlement(
+    const api::CellEntitlementSubscribeRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::SubscribeEntitlementCommand converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.subscriber = request.subscriber;
+    converted.plan_id = request.plan_id;
+    converted.grant_amount = request.grant_amount;
+    converted.period_no = request.period_no;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->subscribe_entitlement(converted);
+}
+
+api::CellEntitlementSubscriptionOutcome CellServiceGateway::upgrade_entitlement(
+    const api::CellEntitlementUpgradeRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::UpgradeEntitlementCommand converted;
+    converted.tenant = request.tenant;
+    converted.subscription = request.subscription;
+    converted.plan_id = request.plan_id;
+    converted.new_grant_amount = request.new_grant_amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->upgrade_entitlement(converted);
+}
+
+api::CellEntitlementSubscriptionOutcome CellServiceGateway::downgrade_entitlement(
+    const api::CellEntitlementDowngradeRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::DowngradeEntitlementCommand converted;
+    converted.tenant = request.tenant;
+    converted.subscription = request.subscription;
+    converted.plan_id = request.plan_id;
+    converted.new_grant_amount = request.new_grant_amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->downgrade_entitlement(converted);
+}
+
+api::CellEntitlementSubscriptionOutcome CellServiceGateway::cancel_entitlement(
+    const api::CellEntitlementCancelRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::CancelEntitlementCommand converted;
+    converted.tenant = request.tenant;
+    converted.subscription = request.subscription;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->cancel_entitlement(converted);
+}
+
+Result<api::CellEntitlementApplyResult> CellServiceGateway::apply_entitlement_translations(
+    const api::CellEntitlementApplyRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ApplyEntitlementTranslationsCommand converted;
+    converted.tenant = request.tenant;
+    converted.limit = request.limit;
+    converted.retry_blocked = request.retry_blocked;
+    converted.actor = request.actor;
+    auto applied = service_->apply_entitlement_translations(converted);
+    if (!applied) return unexpected(applied.error());
+    api::CellEntitlementApplyResult out;
+    out.applied = applied->applied;
+    out.blocked = applied->blocked;
+    out.unknown = applied->unknown;
+    out.truncated = applied->truncated;
+    out.items.reserve(applied->items.size());
+    for (const auto& item : applied->items) {
+        api::CellEntitlementApplyItem converted_item;
+        converted_item.translation = item.translation;
+        converted_item.subscription = item.subscription;
+        converted_item.revision = item.revision;
+        converted_item.action = item.action;
+        converted_item.amount = item.amount;
+        converted_item.unit = item.unit;
+        converted_item.period_no = item.period_no;
+        converted_item.status = item.status;
+        converted_item.budget_entry = item.budget_entry;
+        converted_item.error_code = item.error_code;
+        converted_item.budget_replayed = item.budget_replayed;
+        converted_item.unknown = item.unknown;
+        out.items.push_back(std::move(converted_item));
+    }
+    return out;
+}
+
+Result<entitlement::EntitlementSubscription>
+CellServiceGateway::get_entitlement_subscription(
+    const api::CellEntitlementSubscriptionReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::EntitlementSubscriptionQuery query;
+    query.tenant = request.tenant;
+    query.subscription = request.subscription;
+    query.reader = request.reader;
+    return service_->get_entitlement_subscription(query);
+}
+
+Result<entitlement::EntitlementSubscriptionPage>
+CellServiceGateway::list_entitlement_subscriptions(
+    const api::CellEntitlementSubscriptionsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::EntitlementListSubscriptionsQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.limit = request.limit;
+    query.after_subscription = request.after_subscription;
+    query.reader = request.reader;
+    return service_->list_entitlement_subscriptions(query);
+}
+
+Result<entitlement::EntitlementTranslationPage>
+CellServiceGateway::list_entitlement_subscription_translations(
+    const api::CellEntitlementSubscriptionTranslationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::EntitlementSubscriptionTranslationsQuery query;
+    query.tenant = request.tenant;
+    query.subscription = request.subscription;
+    query.limit = request.limit;
+    query.after_revision = request.after_revision;
+    query.reader = request.reader;
+    return service_->list_entitlement_subscription_translations(query);
+}
+
+Result<entitlement::EntitlementTranslationPage>
+CellServiceGateway::list_entitlement_translations(
+    const api::CellEntitlementTranslationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::EntitlementListTranslationsQuery query;
+    query.tenant = request.tenant;
+    query.status = request.status;
+    query.limit = request.limit;
+    query.after_translation = request.after_translation;
+    query.reader = request.reader;
+    return service_->list_entitlement_translations(query);
+}
+
 } // namespace oly::app

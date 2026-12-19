@@ -5285,6 +5285,49 @@ unsigned status_for(const Error& e) {
         e.code == "director.timeout" || e.code == "director.serialization_failure") {
         return 503;
     }
+    // ── F4+ subscription / entitlement ledger ──────────────────────────────
+    if (e.code.starts_with("entitlement.invalid")) return 400;
+    if (e.code == "entitlement.permission_denied") return 403;
+    if (e.code == "entitlement.subscription_not_found" ||
+        e.code == "entitlement.translation_not_found") {
+        return 404;
+    }
+    if (e.code == "entitlement.identity_conflict" ||
+        e.code == "entitlement.subscription_exists" ||
+        e.code == "entitlement.subscription_state_conflict" ||
+        e.code == "entitlement.amount_not_greater" ||
+        e.code == "entitlement.amount_not_smaller" ||
+        e.code == "entitlement.amount_overflow" ||
+        e.code == "entitlement.state_conflict" ||
+        e.code == "entitlement.subscription_immutable" ||
+        e.code == "entitlement.subscription_initial_invalid" ||
+        e.code == "entitlement.subscription_revision_invalid" ||
+        e.code == "entitlement.subscription_progress_invalid" ||
+        e.code == "entitlement.subscription_transition_invalid" ||
+        e.code == "entitlement.subscription_timestamp_invalid" ||
+        e.code == "entitlement.subscription_delete_denied" ||
+        e.code == "entitlement.translation_immutable" ||
+        e.code == "entitlement.translation_initial_invalid" ||
+        e.code == "entitlement.translation_transition_invalid" ||
+        e.code == "entitlement.translation_order_invalid" ||
+        e.code == "entitlement.translation_state_conflict" ||
+        e.code == "entitlement.translation_timestamp_invalid" ||
+        e.code == "entitlement.translation_delete_denied" ||
+        e.code == "entitlement.command_immutable" ||
+        e.code == "entitlement.truncate_denied" ||
+        e.code == "entitlement.replay_unavailable" ||
+        e.code == "entitlement.policy_rejected" ||
+        e.code == "entitlement.constraint_violation") {
+        return 409;
+    }
+    if (e.code == "entitlement.unavailable" || e.code == "entitlement.unsupported" ||
+        e.code == "entitlement.schema_upgrade_required" ||
+        e.code == "entitlement.storage_unavailable" ||
+        e.code == "entitlement.storage_error" || e.code == "entitlement.commit_unknown" ||
+        e.code == "entitlement.pool_exhausted" || e.code == "entitlement.timeout" ||
+        e.code == "entitlement.serialization_failure") {
+        return 503;
+    }
     return 503;
 }
 
@@ -6400,6 +6443,116 @@ bj::object director_recall_json(const director::DirectorRecall& recall) {
     out["actor"] = recall.actor.str();
     out["command"] = recall.command.str();
     out["created_at_ms"] = recall.created_at_ms;
+    return out;
+}
+
+// ── Subscription / entitlement request/response helpers ────────────────────
+Result<entitlement::EntitlementSubscriptionId> entitlement_subscription_path(
+    const std::string_view text) {
+    return parse_path_id<entitlement::EntitlementSubscriptionId>(text, "subscription");
+}
+
+Result<std::string> entitlement_plan_field(const bj::object& body) {
+    const auto plan = string_field(body, "plan");
+    if (!plan || !entitlement::valid_entitlement_plan(*plan)) {
+        return unexpected(err("entitlement.invalid_plan",
+                              "plan must be 1..64 bytes of [a-z0-9_.-] starting lowercase"));
+    }
+    return *plan;
+}
+
+Result<std::int64_t> entitlement_amount_field(const bj::object& body) {
+    const auto amount = i64_field(body, "grant_amount");
+    if (!amount || *amount < 1) {
+        return unexpected(err("entitlement.invalid_amount",
+                              "grant_amount must be a positive integer"));
+    }
+    return *amount;
+}
+
+Result<entitlement::EntitlementTranslationStatus> entitlement_status_query(
+    const std::string_view query) {
+    const auto text = query_text(query, "status");
+    if (!text) return unexpected(err("entitlement.invalid_status", "status is required"));
+    const auto status = entitlement::entitlement_translation_status_from_name(*text);
+    if (!status) {
+        return unexpected(err("entitlement.invalid_status",
+                              "status must be pending, applied or blocked"));
+    }
+    return *status;
+}
+
+bj::object entitlement_subscription_json(const entitlement::EntitlementSubscription& sub) {
+    bj::object out;
+    out["subscription_id"] = sub.subscription_id.str();
+    out["tenant"] = sub.tenant.str();
+    out["unit"] = sub.unit;
+    out["subscriber"] = sub.subscriber.str();
+    out["plan"] = sub.plan_id;
+    out["grant_amount"] = sub.grant_amount;
+    out["period_no"] = sub.period_no;
+    out["state"] = entitlement::entitlement_state_name(sub.state);
+    out["revision"] = sub.revision;
+    out["applied_revision"] = sub.applied_revision;
+    out["created_at_ms"] = sub.created_at_ms;
+    out["updated_at_ms"] = sub.updated_at_ms;
+    return out;
+}
+
+bj::object entitlement_translation_json(const entitlement::EntitlementTranslation& tr) {
+    bj::object out;
+    out["translation_id"] = tr.translation_id.str();
+    out["tenant"] = tr.tenant.str();
+    out["unit"] = tr.unit;
+    out["subscription"] = tr.subscription.str();
+    out["revision"] = tr.revision;
+    out["action"] = entitlement::entitlement_translation_action_name(tr.action);
+    out["amount"] = tr.amount;
+    out["period_no"] = tr.period_no;
+    out["actor"] = tr.actor.str();
+    out["command"] = tr.command.str();
+    out["budget_command"] = tr.budget_command.str();
+    out["status"] = entitlement::entitlement_translation_status_name(tr.status);
+    if (tr.budget_entry) out["budget_entry"] = tr.budget_entry->str();
+    else out["budget_entry"] = nullptr;
+    out["error_code"] = tr.error_code;
+    out["created_at_ms"] = tr.created_at_ms;
+    out["updated_at_ms"] = tr.updated_at_ms;
+    if (tr.applied_at_ms) out["applied_at_ms"] = *tr.applied_at_ms;
+    else out["applied_at_ms"] = nullptr;
+    return out;
+}
+
+http::response<http::string_body> entitlement_command_response(
+    const char* state, const bool replayed, cell::TenantId tenant,
+    const entitlement::EntitlementSubscription& subscription,
+    const entitlement::EntitlementTranslation& translation, const unsigned status = 200) {
+    bj::object effect;
+    effect["subscription"] = entitlement_subscription_json(subscription);
+    effect["translation"] = entitlement_translation_json(translation);
+    bj::object body;
+    body["state"] = state;
+    body["replayed"] = replayed;
+    body["tenant"] = tenant.str();
+    body["effect"] = std::move(effect);
+    return json_res(status, std::move(body));
+}
+
+bj::object entitlement_apply_item_json(const CellEntitlementApplyItem& item) {
+    bj::object out;
+    out["translation"] = item.translation.str();
+    out["subscription"] = item.subscription.str();
+    out["revision"] = item.revision;
+    out["action"] = entitlement::entitlement_translation_action_name(item.action);
+    out["amount"] = item.amount;
+    out["unit"] = item.unit;
+    out["period_no"] = item.period_no;
+    out["status"] = entitlement::entitlement_translation_status_name(item.status);
+    if (item.budget_entry) out["budget_entry"] = item.budget_entry->str();
+    else out["budget_entry"] = nullptr;
+    out["error_code"] = item.error_code;
+    out["budget_replayed"] = item.budget_replayed;
+    out["unknown"] = item.unknown;
     return out;
 }
 
@@ -9650,6 +9803,419 @@ awaitable<http::response<http::string_body>> handle_cell(
         response["permissions"] = static_cast<std::uint64_t>(effective.permissions);
         response["grants"] = std::move(grants);
         co_return json_res(200, std::move(response));
+    }
+
+    // ══ F4+ subscription / entitlement ledger ══════════════════════════════
+    // Writes and translation reconciliation need admin scope; reads need read scope.
+    // tenant is fixed by the assembly and actor/reader is always the authenticated
+    // principal. Budget governance (read / manage_periods) is checked in the service.
+    if (seg[2] == "entitlement") {
+        // POST /v1/cell/entitlement/subscriptions
+        if (req.method() == http::verb::post && seg.size() == 4 &&
+            seg[3] == "subscriptions") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto unit = cell_http::string_field(*body, "unit");
+            if (!unit || !budget::valid_budget_unit(*unit)) {
+                co_return err_res(400, "validation_failed",
+                                  "unit must be 1..64 bytes of [a-z0-9_.-] starting alphanumeric");
+            }
+            const auto subscriber = cell_http::id_field<PrincipalId>(*body, "subscriber");
+            if (!subscriber || subscriber->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "subscriber must be a non-nil ULID");
+            }
+            const auto plan = cell_http::entitlement_plan_field(*body);
+            if (!plan) {
+                co_return err_res(400, "validation_failed", plan.error().message);
+            }
+            const auto amount = cell_http::entitlement_amount_field(*body);
+            if (!amount) {
+                co_return err_res(400, "validation_failed", amount.error().message);
+            }
+            const auto period = cell_http::budget_period_field(*body);
+            if (!period) {
+                co_return err_res(400, "validation_failed", period.error().message);
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellEntitlementSubscribeRequest request;
+            request.tenant = *tenant;
+            request.unit = *unit;
+            request.subscriber = *subscriber;
+            request.plan_id = *plan;
+            request.grant_amount = *amount;
+            request.period_no = *period;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellEntitlementSubscriptionOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->subscribe_entitlement(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* ok = std::get_if<entitlement::EntitlementSubscriptionResult>(&*outcome)) {
+                co_return cell_http::entitlement_command_response(
+                    "subscribed", ok->replayed, *tenant, ok->subscription, ok->translation,
+                    ok->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // GET /v1/cell/entitlement/subscriptions
+        if (req.method() == http::verb::get && seg.size() == 4 &&
+            seg[3] == "subscriptions") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            CellEntitlementSubscriptionsRequest request;
+            request.tenant = *tenant;
+            request.reader = cred->principal;
+            if (const auto unit = cell_http::query_text(query, "unit"); unit) {
+                if (!budget::valid_budget_unit(*unit)) {
+                    co_return err_res(400, "validation_failed", "unit is invalid");
+                }
+                request.unit = *unit;
+            }
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > entitlement::max_entitlement_subscription_page)) {
+                co_return err_res(400, "validation_failed", "limit is out of range");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            if (const auto after = cell_http::query_text(query, "after_subscription");
+                after) {
+                const auto parsed =
+                    entitlement::EntitlementSubscriptionId::from_string(*after);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_subscription is invalid");
+                }
+                request.after_subscription = *parsed;
+            }
+            auto page = co_await impl.cell_offload<
+                Result<entitlement::EntitlementSubscriptionPage>>(
+                [gateway, request]() { return gateway->list_entitlement_subscriptions(request); });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array subscriptions;
+            for (const auto& sub : (**page).subscriptions) {
+                subscriptions.push_back(cell_http::entitlement_subscription_json(sub));
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["subscriptions"] = std::move(subscriptions);
+            response["truncated"] = (**page).truncated;
+            co_return json_res(200, std::move(response));
+        }
+
+        // GET /v1/cell/entitlement/subscriptions/{subscription}
+        if (req.method() == http::verb::get && seg.size() == 5 &&
+            seg[3] == "subscriptions") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto subscription =
+                cell_http::entitlement_subscription_path(seg[4]);
+            if (!subscription) {
+                co_return err_res(400, "validation_failed", subscription.error().message);
+            }
+            CellEntitlementSubscriptionReadRequest request;
+            request.tenant = *tenant;
+            request.subscription = *subscription;
+            request.reader = cred->principal;
+            auto view = co_await impl.cell_offload<Result<entitlement::EntitlementSubscription>>(
+                [gateway, request]() { return gateway->get_entitlement_subscription(request); });
+            if (!view) co_return err_res(503, view.error().code, view.error().message);
+            if (!view->has_value()) {
+                co_return err_res(cell_http::status_for(view->error()), view->error().code,
+                                  view->error().message);
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["state"] = "ok";
+            response["subscription"] = cell_http::entitlement_subscription_json(**view);
+            co_return json_res(200, std::move(response));
+        }
+
+        // POST .../subscriptions/{subscription}/upgrade|downgrade|cancel
+        if (req.method() == http::verb::post && seg.size() == 6 &&
+            seg[3] == "subscriptions" &&
+            (seg[5] == "upgrade" || seg[5] == "downgrade" || seg[5] == "cancel")) {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto subscription =
+                cell_http::entitlement_subscription_path(seg[4]);
+            if (!subscription) {
+                co_return err_res(400, "validation_failed", subscription.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            if (seg[5] == "upgrade" || seg[5] == "downgrade") {
+                const auto plan = cell_http::entitlement_plan_field(*body);
+                if (!plan) {
+                    co_return err_res(400, "validation_failed", plan.error().message);
+                }
+                const auto amount = cell_http::entitlement_amount_field(*body);
+                if (!amount) {
+                    co_return err_res(400, "validation_failed", amount.error().message);
+                }
+                if (seg[5] == "upgrade") {
+                    CellEntitlementUpgradeRequest request;
+                    request.tenant = *tenant;
+                    request.subscription = *subscription;
+                    request.plan_id = *plan;
+                    request.new_grant_amount = *amount;
+                    request.actor = cred->principal;
+                    request.command = *command;
+                    auto outcome = co_await impl.cell_offload<CellEntitlementSubscriptionOutcome>(
+                        [gateway, request = std::move(request)]() mutable {
+                            return gateway->upgrade_entitlement(request);
+                        });
+                    if (!outcome) {
+                        co_return err_res(503, outcome.error().code, outcome.error().message);
+                    }
+                    if (auto* ok = std::get_if<entitlement::EntitlementSubscriptionResult>(
+                            &*outcome)) {
+                        co_return cell_http::entitlement_command_response(
+                            "upgraded", ok->replayed, *tenant, ok->subscription,
+                            ok->translation, ok->replayed ? 200 : 201);
+                    }
+                    if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                        co_return err_res(cell_http::status_for(rejected->reason),
+                                          rejected->reason.code, rejected->reason.message);
+                    }
+                    const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                    co_return cell_http::unknown_response(unknown.key,
+                                                          unknown.observation_error);
+                }
+                CellEntitlementDowngradeRequest request;
+                request.tenant = *tenant;
+                request.subscription = *subscription;
+                request.plan_id = *plan;
+                request.new_grant_amount = *amount;
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellEntitlementSubscriptionOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->downgrade_entitlement(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* ok = std::get_if<entitlement::EntitlementSubscriptionResult>(
+                        &*outcome)) {
+                    co_return cell_http::entitlement_command_response(
+                        "downgraded", ok->replayed, *tenant, ok->subscription,
+                        ok->translation, ok->replayed ? 200 : 201);
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key,
+                                                      unknown.observation_error);
+            }
+            if (seg[5] == "cancel") {
+                CellEntitlementCancelRequest request;
+                request.tenant = *tenant;
+                request.subscription = *subscription;
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellEntitlementSubscriptionOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->cancel_entitlement(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* ok = std::get_if<entitlement::EntitlementSubscriptionResult>(
+                        &*outcome)) {
+                    co_return cell_http::entitlement_command_response(
+                        "cancelled", ok->replayed, *tenant, ok->subscription,
+                        ok->translation, ok->replayed ? 200 : 201);
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key,
+                                                      unknown.observation_error);
+            }
+        }
+
+        // GET .../subscriptions/{subscription}/translations
+        if (req.method() == http::verb::get && seg.size() == 6 &&
+            seg[3] == "subscriptions" && seg[5] == "translations") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto subscription =
+                cell_http::entitlement_subscription_path(seg[4]);
+            if (!subscription) {
+                co_return err_res(400, "validation_failed", subscription.error().message);
+            }
+            CellEntitlementSubscriptionTranslationsRequest request;
+            request.tenant = *tenant;
+            request.subscription = *subscription;
+            request.reader = cred->principal;
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > entitlement::max_entitlement_translation_page)) {
+                co_return err_res(400, "validation_failed", "limit is out of range");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            const auto after = cell_http::query_u64_checked(query, "after_revision");
+            if (after.present && (!after.valid || after.value == 0)) {
+                co_return err_res(400, "validation_failed", "after_revision is invalid");
+            }
+            if (after.present) request.after_revision = after.value;
+            auto page = co_await impl.cell_offload<
+                Result<entitlement::EntitlementTranslationPage>>(
+                [gateway, request]() {
+                    return gateway->list_entitlement_subscription_translations(request);
+                });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array translations;
+            for (const auto& tr : (**page).translations) {
+                translations.push_back(cell_http::entitlement_translation_json(tr));
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["subscription"] = subscription->str();
+            response["translations"] = std::move(translations);
+            response["truncated"] = (**page).truncated;
+            co_return json_res(200, std::move(response));
+        }
+
+        // GET /v1/cell/entitlement/translations
+        if (req.method() == http::verb::get && seg.size() == 4 &&
+            seg[3] == "translations") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            CellEntitlementTranslationsRequest request;
+            request.tenant = *tenant;
+            request.reader = cred->principal;
+            if (cell_http::query_text(query, "status").has_value()) {
+                const auto status = cell_http::entitlement_status_query(query);
+                if (!status) {
+                    co_return err_res(400, "validation_failed", status.error().message);
+                }
+                request.status = *status;
+            }
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > entitlement::max_entitlement_translation_page)) {
+                co_return err_res(400, "validation_failed", "limit is out of range");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            if (const auto after = cell_http::query_text(query, "after_translation");
+                after) {
+                const auto parsed =
+                    entitlement::EntitlementTranslationId::from_string(*after);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_translation is invalid");
+                }
+                request.after_translation = *parsed;
+            }
+            auto page = co_await impl.cell_offload<
+                Result<entitlement::EntitlementTranslationPage>>(
+                [gateway, request]() { return gateway->list_entitlement_translations(request); });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array translations;
+            for (const auto& tr : (**page).translations) {
+                translations.push_back(cell_http::entitlement_translation_json(tr));
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["translations"] = std::move(translations);
+            response["truncated"] = (**page).truncated;
+            co_return json_res(200, std::move(response));
+        }
+
+        // POST /v1/cell/entitlement/translations/apply
+        if (req.method() == http::verb::post && seg.size() == 5 &&
+            seg[3] == "translations" && seg[4] == "apply") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            CellEntitlementApplyRequest request;
+            request.tenant = *tenant;
+            request.actor = cred->principal;
+            if (const auto limit = cell_http::i64_field(*body, "limit"); limit) {
+                if (*limit < 1 ||
+                    *limit > static_cast<std::int64_t>(
+                                 entitlement::max_entitlement_translation_batch)) {
+                    co_return err_res(400, "validation_failed", "limit is out of range");
+                }
+                request.limit = static_cast<std::uint32_t>(*limit);
+            }
+            if (const auto* retry = cell_http::field(*body, "retry_blocked");
+                retry != nullptr && !retry->is_null()) {
+                if (!retry->is_bool()) {
+                    co_return err_res(400, "validation_failed",
+                                      "retry_blocked must be a boolean");
+                }
+                request.retry_blocked = retry->as_bool();
+            }
+            auto result = co_await impl.cell_offload<Result<CellEntitlementApplyResult>>(
+                [gateway, request]() {
+                    return gateway->apply_entitlement_translations(request);
+                });
+            if (!result) co_return err_res(503, result.error().code, result.error().message);
+            if (!result->has_value()) {
+                co_return err_res(cell_http::status_for(result->error()),
+                                  result->error().code, result->error().message);
+            }
+            bj::array items;
+            for (const auto& item : (**result).items) {
+                items.push_back(cell_http::entitlement_apply_item_json(item));
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["state"] = "reconciled";
+            response["applied"] = static_cast<std::uint64_t>((**result).applied);
+            response["blocked"] = static_cast<std::uint64_t>((**result).blocked);
+            response["unknown"] = static_cast<std::uint64_t>((**result).unknown);
+            response["truncated"] = (**result).truncated;
+            response["items"] = std::move(items);
+            co_return json_res(200, std::move(response));
+        }
     }
 
     // ══ F5 persistent timeline / lineage ═══════════════════════════════════

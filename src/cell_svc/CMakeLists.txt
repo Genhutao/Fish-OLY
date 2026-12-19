@@ -5,7 +5,7 @@ if(NOT TARGET Oly::cell_pg)
     return()
 endif()
 
-oly_define_module(cell_svc DEPS Oly::core Oly::cell Oly::cell_pg Oly::world Oly::scene Oly::memory Oly::budget Oly::timeline Oly::director)
+oly_define_module(cell_svc DEPS Oly::core Oly::cell Oly::cell_pg Oly::world Oly::scene Oly::memory Oly::budget Oly::timeline Oly::director Oly::entitlement)
 target_sources(oly_cell_svc PRIVATE
     src/cell_service.cpp
     src/world_service.cpp
@@ -14,6 +14,7 @@ target_sources(oly_cell_svc PRIVATE
     src/budget_service.cpp
     src/timeline_service.cpp
     src/director_service.cpp
+    src/entitlement_service.cpp
     src/task_runner.cpp
     src/task_result_codec.cpp
     src/task_handoff_codec.cpp

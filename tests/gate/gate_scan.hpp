@@ -135,6 +135,10 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/director_pg/src/postgres_director_store.cpp", "std::condition_variable", "有界导演连接池借用唤醒"},
         {"src/director_pg/src/postgres_director_store.cpp", "std::unique_lock", "导演连接槽位借用截止等待"},
         {"src/director_pg/src/postgres_director_store.cpp", "std::lock_guard", "导演连接槽位归还短临界区"},
+        {"src/entitlement_pg/src/postgres_entitlement_store.cpp", "std::mutex", "libpq 权益连接池槽位所有权"},
+        {"src/entitlement_pg/src/postgres_entitlement_store.cpp", "std::condition_variable", "有界权益连接池借用唤醒"},
+        {"src/entitlement_pg/src/postgres_entitlement_store.cpp", "std::unique_lock", "权益连接槽位借用截止等待"},
+        {"src/entitlement_pg/src/postgres_entitlement_store.cpp", "std::lock_guard", "权益连接槽位归还短临界区"},
         {"src/cell_svc/src/cell_service.cpp", "std::mutex", "命令/事件 ID 工厂的短串行化"},
         {"src/cell_svc/src/cell_service.cpp", "std::lock_guard", "ID 分配短临界区"},
         // F1/F2 世界/场景服务沿用同一 ID 工厂串行化模式：锁只包住命令身份分配，

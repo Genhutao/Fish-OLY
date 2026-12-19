@@ -3,6 +3,7 @@
 
 #include "budget_service_impl.hpp"
 #include "director_service_impl.hpp"
+#include "entitlement_service_impl.hpp"
 #include "memory_service_impl.hpp"
 #include "timeline_service_impl.hpp"
 #include "world_service_impl.hpp"
@@ -1094,6 +1095,54 @@ Result<director::DirectorInjectionPage> CellService::list_director_injections(
 Result<director::DirectorRecallPage> CellService::list_director_recalls(
     const DirectorListRecallsQuery& query) {
     return detail::list_director_recalls(impl_->options, query);
+}
+
+// ── Subscription / entitlement ledger ──────────────────────────────────────
+
+EntitlementSubscriptionOutcome CellService::subscribe_entitlement(
+    const SubscribeEntitlementCommand& command) {
+    return detail::execute_subscribe_entitlement(impl_->options, command);
+}
+
+EntitlementSubscriptionOutcome CellService::upgrade_entitlement(
+    const UpgradeEntitlementCommand& command) {
+    return detail::execute_upgrade_entitlement(impl_->options, command);
+}
+
+EntitlementSubscriptionOutcome CellService::downgrade_entitlement(
+    const DowngradeEntitlementCommand& command) {
+    return detail::execute_downgrade_entitlement(impl_->options, command);
+}
+
+EntitlementSubscriptionOutcome CellService::cancel_entitlement(
+    const CancelEntitlementCommand& command) {
+    return detail::execute_cancel_entitlement(impl_->options, command);
+}
+
+Result<EntitlementApplyResult> CellService::apply_entitlement_translations(
+    const ApplyEntitlementTranslationsCommand& command) {
+    return detail::apply_entitlement_translations(impl_->options, command);
+}
+
+Result<entitlement::EntitlementSubscription> CellService::get_entitlement_subscription(
+    const EntitlementSubscriptionQuery& query) {
+    return detail::read_entitlement_subscription(impl_->options, query);
+}
+
+Result<entitlement::EntitlementSubscriptionPage> CellService::list_entitlement_subscriptions(
+    const EntitlementListSubscriptionsQuery& query) {
+    return detail::list_entitlement_subscriptions(impl_->options, query);
+}
+
+Result<entitlement::EntitlementTranslationPage>
+CellService::list_entitlement_subscription_translations(
+    const EntitlementSubscriptionTranslationsQuery& query) {
+    return detail::list_entitlement_subscription_translations(impl_->options, query);
+}
+
+Result<entitlement::EntitlementTranslationPage> CellService::list_entitlement_translations(
+    const EntitlementListTranslationsQuery& query) {
+    return detail::list_entitlement_translations(impl_->options, query);
 }
 
 } // namespace oly::cell_svc
