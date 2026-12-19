@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-21 OLY cell schema.
+It requires the target database to contain the migration-22 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -22,7 +22,8 @@ revisions, overlays, legacy bindings, and command receipts are append-only
 SELECT/INSERT/UPDATE. F4 budget entries, command receipts, and role policies are
 append-only (SELECT/INSERT only, no UPDATE/DELETE); budget periods, nodes,
 reservations, and role grants stay SELECT/INSERT/UPDATE (role grants only update
-for one-way revocation) and never receive DELETE. F5 lineage cutpoints and command
+for one-way revocation) and never receive DELETE. Escrow transfer entries live in
+the append-only budget journal and need no additional table grants. F5 lineage cutpoints and command
 receipts are append-only (SELECT/INSERT only, no UPDATE/DELETE); lineage sessions
 and cut pins stay SELECT/INSERT/UPDATE (cut pins update only for one-time release)
 and never receive DELETE. DDL, DELETE on other tables, TRUNCATE, REFERENCES, TRIGGER,
@@ -162,9 +163,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=21
-                   AND candidate='0021_timeline') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 21';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=22
+                   AND candidate='0022_budget_transfer') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 22';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;

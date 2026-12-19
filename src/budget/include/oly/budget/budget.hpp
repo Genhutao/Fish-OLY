@@ -31,6 +31,7 @@ inline constexpr const char* budget_action_grant = "budget.grant";
 inline constexpr const char* budget_action_downgrade = "budget.downgrade";
 inline constexpr const char* budget_action_allocate = "budget.allocate";
 inline constexpr const char* budget_action_reclaim = "budget.reclaim";
+inline constexpr const char* budget_action_transfer = "budget.transfer";
 inline constexpr const char* budget_action_reserve = "budget.reserve";
 inline constexpr const char* budget_action_settle = "budget.settle";
 inline constexpr const char* budget_action_release = "budget.release";
@@ -67,6 +68,9 @@ enum class BudgetEntryKind : std::uint8_t {
     carry_in = 8,
     downgrade = 9,
     forfeit = 10,
+    // Escrow relocation between two disjoint subtrees of the same period tree.
+    transfer_out = 11,
+    transfer_in = 12,
 };
 
 const char* budget_node_kind_name(BudgetNodeKind kind) noexcept;
@@ -298,6 +302,52 @@ struct BudgetOwnerPage {
     bool truncated{};
 };
 
+// Bounded reservation audit face. Reservations are listed by reservation_id keyset with
+// optional state/node filters so operators can find outstanding or stale in-flight work
+// without touching the immutable entry journal.
+struct ListBudgetReservationsRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::optional<BudgetReservationState> state;
+    std::optional<BudgetNodeId> node;
+    std::uint32_t limit{max_budget_reservation_page};
+    std::optional<BudgetReservationId> after_reservation;
+    PrincipalId actor;
+};
+
+struct BudgetReservationPage {
+    std::vector<BudgetReservation> reservations;
+    bool truncated{};
+};
+
+// Period report: one bounded aggregate over every node/entry of one period. Totals are
+// the sum of the mutable heads; `entry_totals` aggregates the immutable journal by kind,
+// and `reconciled` is true only when the per-kind delta sums reproduce the head totals.
+struct BudgetPeriodReport {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    BudgetPeriodState state{BudgetPeriodState::open};
+    std::uint64_t revision{};
+    std::uint64_t node_count{};
+    std::int64_t limit_total{};
+    std::int64_t allocated_total{};
+    std::int64_t consumed_total{};
+    std::int64_t reserved_total{};
+    std::int64_t available_total{};
+    std::vector<BudgetEntryKindTotal> entry_totals;
+    std::uint64_t entries_scanned{};
+    bool reconciled{};
+};
+
+struct BudgetPeriodReportRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    PrincipalId actor;
+};
+
 // ── Mutation requests (domain/store layer; identity is already signed) ───────
 
 struct OpenBudgetPeriodRequest {
@@ -365,13 +415,29 @@ struct AllocateBudgetRequest {
     cell::RequestDigest digest;
 };
 
-// Reclaim only unused child limit (limit - consumed - reserved); a reclaim can never
-// move already consumed or in-flight reserved amounts back up the tree.
+// Reclaim only unused child limit (limit - allocated_out - consumed - reserved); a
+// reclaim can never move already allocated, consumed or in-flight reserved amounts back
+// up the tree.
 struct ReclaimBudgetRequest {
     cell::TenantId tenant;
     std::string unit;
     std::uint64_t period_no{};
     BudgetNodeId node;
+    std::int64_t amount{};
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+// Move still-unused capacity between two non-root nodes of the same period tree whose
+// subtrees do not contain each other. The source loses limit, the target gains it, and
+// each affected parent's allocated_out moves by the same amount (same-parent transfers
+// net to zero on the shared parent). Consumed/reserved amounts are never moved.
+struct TransferBudgetRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    BudgetNodeId source_node;
+    BudgetNodeId target_node;
     std::int64_t amount{};
     cell::CommandIdentity identity;
     cell::RequestDigest digest;
@@ -556,6 +622,7 @@ Result<cell::RequestDigest> digest_grant_budget(const GrantBudgetRequest& reques
 Result<cell::RequestDigest> digest_downgrade_budget(const DowngradeBudgetRequest& request);
 Result<cell::RequestDigest> digest_allocate_budget(const AllocateBudgetRequest& request);
 Result<cell::RequestDigest> digest_reclaim_budget(const ReclaimBudgetRequest& request);
+Result<cell::RequestDigest> digest_transfer_budget(const TransferBudgetRequest& request);
 Result<cell::RequestDigest> digest_reserve_budget(const ReserveBudgetRequest& request);
 Result<cell::RequestDigest> digest_settle_budget(const SettleBudgetRequest& request);
 Result<cell::RequestDigest> digest_release_budget(const ReleaseBudgetRequest& request);
@@ -581,6 +648,7 @@ Result<void> validate_grant_budget_request(const GrantBudgetRequest& request);
 Result<void> validate_downgrade_budget_request(const DowngradeBudgetRequest& request);
 Result<void> validate_allocate_budget_request(const AllocateBudgetRequest& request);
 Result<void> validate_reclaim_budget_request(const ReclaimBudgetRequest& request);
+Result<void> validate_transfer_budget_request(const TransferBudgetRequest& request);
 Result<void> validate_reserve_budget_request(const ReserveBudgetRequest& request);
 Result<void> validate_settle_budget_request(const SettleBudgetRequest& request);
 Result<void> validate_release_budget_request(const ReleaseBudgetRequest& request);
@@ -590,6 +658,10 @@ Result<void> validate_revoke_budget_grant_request(const RevokeBudgetGrantRequest
 Result<void> validate_list_budget_entries_request(const ListBudgetEntriesRequest& request);
 Result<void> validate_list_budget_nodes_request(const ListBudgetNodesRequest& request);
 Result<void> validate_list_budget_periods_request(const ListBudgetPeriodsRequest& request);
+Result<void> validate_list_budget_reservations_request(
+    const ListBudgetReservationsRequest& request);
+Result<void> validate_budget_period_report_request(
+    const BudgetPeriodReportRequest& request);
 
 // Every mutation must carry the exact action expected for its command key and a
 // non-nil tenant/actor/command; signing authenticity itself is the service's contract.
@@ -611,7 +683,9 @@ Result<void> validate_budget_node_totals(std::int64_t limit_amount,
                                          std::int64_t consumed,
                                          std::int64_t reserved);
 
-// Number of whole unused units available to reclaim from a child node.
+// Number of whole unused units available to reclaim from a child node: its limit minus
+// allocated_out, consumed and reserved (i.e. the node's available remainder), so a
+// parent allocation can never drop below its children's allocated limits.
 Result<std::int64_t> budget_reclaimable(const BudgetNodeView& node);
 
 // Amount that a closing root may carry into the next period. Only the root's own

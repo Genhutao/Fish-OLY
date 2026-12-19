@@ -308,6 +308,8 @@ const char* budget_entry_kind_name(BudgetEntryKind kind) noexcept {
         case BudgetEntryKind::carry_in: return "carry_in";
         case BudgetEntryKind::downgrade: return "downgrade";
         case BudgetEntryKind::forfeit: return "forfeit";
+        case BudgetEntryKind::transfer_out: return "transfer_out";
+        case BudgetEntryKind::transfer_in: return "transfer_in";
     }
     return "";
 }
@@ -323,6 +325,8 @@ std::optional<BudgetEntryKind> budget_entry_kind_from_name(std::string_view name
     if (name == "carry_in") return BudgetEntryKind::carry_in;
     if (name == "downgrade") return BudgetEntryKind::downgrade;
     if (name == "forfeit") return BudgetEntryKind::forfeit;
+    if (name == "transfer_out") return BudgetEntryKind::transfer_out;
+    if (name == "transfer_in") return BudgetEntryKind::transfer_in;
     return std::nullopt;
 }
 
@@ -399,7 +403,7 @@ BudgetNodeId budget_node_id_for(const cell::CommandKey& key) {
 }
 
 BudgetEntryId budget_entry_id_for(const cell::CommandKey& key, std::uint32_t ordinal) {
-    // The ordinal is the command-local entry sequence (at most two heads change per
+    // The ordinal is the command-local entry sequence (at most four heads change per
     // command); it is part of the canonical derivation so paired entries never collide.
     return derive_id<BudgetEntryId>(key, "oly.budget.entry-id.v1", ordinal);
 }
@@ -497,6 +501,20 @@ Result<cell::RequestDigest> digest_reclaim_budget(const ReclaimBudgetRequest& re
     add_text(canonical, "unit", request.unit);
     add_u64(canonical, "period_no", request.period_no);
     add_id(canonical, "node_id", request.node);
+    add_i64(canonical, "amount", request.amount);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_transfer_budget(const TransferBudgetRequest& request) {
+    cell::CanonicalRequest canonical{};
+    add_u64(canonical, "schema", budget_ledger_version);
+    add_id(canonical, "tenant", request.tenant);
+    add_text(canonical, "unit", request.unit);
+    add_u64(canonical, "period_no", request.period_no);
+    // Direction is semantic: swapping source and target is a different relocation, so
+    // both roles are encoded under distinct names rather than as an unordered pair.
+    add_id(canonical, "source_node", request.source_node);
+    add_id(canonical, "target_node", request.target_node);
     add_i64(canonical, "amount", request.amount);
     return cell::digest_request(request.identity.key, canonical);
 }
@@ -716,23 +734,21 @@ Result<void> validate_budget_node_totals(std::int64_t limit_amount,
 }
 
 Result<std::int64_t> budget_reclaimable(const BudgetNodeView& node) {
-    // Reclaim only moves limit that is neither consumed nor in flight; allocated_out is
-    // the child's own downward allocation and does not constrain reclaiming its remaining
-    // limit back to the parent.
+    // Reclaim only moves limit that is neither allocated to children nor consumed nor
+    // reserved in flight. The node's own downward allocation must stay covered by its
+    // limit (allocated_out + consumed + reserved <= limit), so the reclaimable amount is
+    // exactly its available remainder.
     if (auto totals = validate_budget_node_totals(node.limit_amount, node.allocated_out,
                                                   node.consumed, node.reserved);
         !totals) {
         return unexpected(totals.error());
     }
-    auto remaining = budget_checked_sub(node.limit_amount, node.consumed);
-    if (!remaining.has_value()) return unexpected(remaining.error());
-    auto reclaimable = budget_checked_sub(*remaining, node.reserved);
-    if (!reclaimable.has_value()) return unexpected(reclaimable.error());
-    if (*reclaimable < 0) {
+    auto available = budget_node_available(node);
+    if (available < 0) {
         return unexpected(err("budget.invalid_node_totals",
-                              "consumed + reserved exceeds the node limit"));
+                              "allocated + consumed + reserved exceeds the node limit"));
     }
-    return *reclaimable;
+    return available;
 }
 
 Result<std::int64_t> budget_carryover_amount(const BudgetNodeView& root) {
@@ -847,6 +863,26 @@ Result<void> validate_reclaim_budget_request(const ReclaimBudgetRequest& request
         return identity;
     }
     return require_digest(request.digest, digest_reclaim_budget(request));
+}
+
+Result<void> validate_transfer_budget_request(const TransferBudgetRequest& request) {
+    if (auto scope = validate_ledger_scope(request.tenant, request.unit); !scope) return scope;
+    if (auto period = validate_budget_period_no(request.period_no); !period) return period;
+    if (request.source_node.is_nil() || request.target_node.is_nil()) {
+        return unexpected(err("budget.invalid_transfer",
+                              "source_node and target_node are required"));
+    }
+    if (request.source_node == request.target_node) {
+        return unexpected(err("budget.invalid_transfer",
+                              "source_node and target_node must differ"));
+    }
+    if (auto amount = validate_budget_amount(request.amount); !amount) return amount;
+    if (auto identity = validate_mutation(request.identity, budget_action_transfer,
+                                          request.tenant);
+        !identity) {
+        return identity;
+    }
+    return require_digest(request.digest, digest_transfer_budget(request));
 }
 
 Result<void> validate_reserve_budget_request(const ReserveBudgetRequest& request) {
@@ -1024,6 +1060,36 @@ Result<void> validate_list_budget_periods_request(const ListBudgetPeriodsRequest
             return period;
         }
     }
+    return {};
+}
+
+Result<void> validate_list_budget_reservations_request(
+    const ListBudgetReservationsRequest& request) {
+    if (auto scope = validate_ledger_scope(request.tenant, request.unit); !scope) return scope;
+    if (auto period = validate_budget_period_no(request.period_no); !period) return period;
+    if (auto actor = validate_actor(request.actor); !actor) return actor;
+    if (auto page = validate_page_limit(request.limit, max_budget_reservation_page); !page) {
+        return page;
+    }
+    if (request.state.has_value() &&
+        budget_reservation_state_name(*request.state)[0] == '\0') {
+        return unexpected(err("budget.invalid_reservation_state",
+                              "unknown reservation state filter"));
+    }
+    if (request.node.has_value() && request.node->is_nil()) {
+        return unexpected(err("budget.invalid_node_ref", "node filter must be non-nil"));
+    }
+    if (request.after_reservation.has_value() && request.after_reservation->is_nil()) {
+        return unexpected(err("budget.invalid_cursor", "reservation cursor must be non-nil"));
+    }
+    return {};
+}
+
+Result<void> validate_budget_period_report_request(
+    const BudgetPeriodReportRequest& request) {
+    if (auto scope = validate_ledger_scope(request.tenant, request.unit); !scope) return scope;
+    if (auto period = validate_budget_period_no(request.period_no); !period) return period;
+    if (auto actor = validate_actor(request.actor); !actor) return actor;
     return {};
 }
 

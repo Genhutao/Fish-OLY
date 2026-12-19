@@ -6090,6 +6090,32 @@ bj::object budget_usage_json(const budget::BudgetUsageView& usage) {
     return out;
 }
 
+bj::object budget_period_report_json(const budget::BudgetPeriodReport& report) {
+    bj::object out;
+    out["unit"] = report.unit;
+    out["period_no"] = report.period_no;
+    out["state"] = budget::budget_period_state_name(report.state);
+    out["revision"] = report.revision;
+    out["node_count"] = report.node_count;
+    out["limit_total"] = report.limit_total;
+    out["allocated_total"] = report.allocated_total;
+    out["consumed_total"] = report.consumed_total;
+    out["reserved_total"] = report.reserved_total;
+    out["available_total"] = report.available_total;
+    bj::array totals;
+    for (const auto& total : report.entry_totals) {
+        bj::object item;
+        item["kind"] = budget::budget_entry_kind_name(total.kind);
+        item["count"] = total.count;
+        item["amount"] = total.amount;
+        totals.push_back(std::move(item));
+    }
+    out["entry_totals"] = std::move(totals);
+    out["entries_scanned"] = report.entries_scanned;
+    out["reconciled"] = report.reconciled;
+    return out;
+}
+
 bj::object budget_effect_json(const budget::BudgetPeriodView& period,
                              const budget::BudgetNodeView* root) {
     bj::object out = budget_period_json(period);
@@ -8588,6 +8614,66 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
+    // POST /v1/cell/budget/periods/{unit}/{period}/transfers
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "transfers") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto source_node =
+            cell_http::id_field<budget::BudgetNodeId>(*body, "source_node");
+        if (!source_node || source_node->is_nil()) {
+            co_return err_res(400, "validation_failed", "source_node must be a non-nil ULID");
+        }
+        const auto target_node =
+            cell_http::id_field<budget::BudgetNodeId>(*body, "target_node");
+        if (!target_node || target_node->is_nil()) {
+            co_return err_res(400, "validation_failed", "target_node must be a non-nil ULID");
+        }
+        const auto amount = cell_http::budget_integer_field(*body, "amount");
+        if (!amount) co_return err_res(400, "validation_failed", amount.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetTransferRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.source_node = *source_node;
+        request.target_node = *target_node;
+        request.amount = *amount;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetTransferOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->transfer_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* transferred = std::get_if<budget::BudgetTransferResult>(&*outcome)) {
+            bj::object effect;
+            effect["source"] = cell_http::budget_node_json(transferred->source);
+            effect["target"] = cell_http::budget_node_json(transferred->target);
+            bj::array entries;
+            for (const auto& entry : transferred->entries) {
+                entries.push_back(cell_http::budget_entry_json(entry));
+            }
+            effect["entries"] = std::move(entries);
+            co_return cell_http::budget_command_response(
+                "transferred", transferred->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
     // POST /v1/cell/budget/periods/{unit}/{period}/reserve
     if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
         seg[6] == "reserve") {
@@ -8891,6 +8977,96 @@ awaitable<http::response<http::string_body>> handle_cell(
         response["period_no"] = *period_no;
         response["entries"] = std::move(entries);
         response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}/reservations
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "reservations") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        CellBudgetListReservationsRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reader = cred->principal;
+        if (const auto state = cell_http::query_text(query, "state"); state) {
+            request.state = budget::budget_reservation_state_from_name(*state);
+            if (!request.state) {
+                co_return err_res(400, "validation_failed", "state is unknown");
+            }
+        }
+        if (const auto node = cell_http::query_text(query, "node"); node) {
+            const auto parsed = budget::BudgetNodeId::from_string(*node);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "node is invalid");
+            }
+            request.node = *parsed;
+        }
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > budget::max_budget_reservation_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_reservation"); after) {
+            const auto parsed = budget::BudgetReservationId::from_string(*after);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "after_reservation is invalid");
+            }
+            request.after_reservation = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<budget::BudgetReservationPage>>(
+            [gateway, request]() { return gateway->list_budget_reservations(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array reservations;
+        for (const auto& reservation : (**page).reservations) {
+            reservations.push_back(cell_http::budget_reservation_json(reservation));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["period_no"] = *period_no;
+        response["reservations"] = std::move(reservations);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}/report
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "report") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        CellBudgetPeriodReportRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reader = cred->principal;
+        auto report = co_await impl.cell_offload<Result<budget::BudgetPeriodReport>>(
+            [gateway, request]() { return gateway->budget_period_report(request); });
+        if (!report) co_return err_res(503, report.error().code, report.error().message);
+        if (!report->has_value()) {
+            co_return err_res(cell_http::status_for(report->error()), report->error().code,
+                              report->error().message);
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["period_no"] = *period_no;
+        response["report"] = cell_http::budget_period_report_json(**report);
         co_return json_res(200, std::move(response));
     }
 

@@ -761,6 +761,29 @@ api::CellBudgetAllocationOutcome CellServiceGateway::reclaim_budget(
     return std::get<cell::UnknownCommit>(std::move(outcome));
 }
 
+api::CellBudgetTransferOutcome CellServiceGateway::transfer_budget(
+    const api::CellBudgetTransferRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::TransferBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.source_node = request.source_node;
+    converted.target_node = request.target_node;
+    converted.amount = request.amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->transfer_budget(converted);
+    if (auto* transferred = std::get_if<budget::BudgetTransferResult>(&outcome)) {
+        return *transferred;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
 api::CellBudgetReservationOutcome CellServiceGateway::reserve_budget(
     const api::CellBudgetReserveRequest& request) {
     if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
@@ -984,6 +1007,21 @@ Result<budget::BudgetEntryPage> CellServiceGateway::list_budget_entries(
     return service_->list_budget_entries(query);
 }
 
+Result<budget::BudgetReservationPage> CellServiceGateway::list_budget_reservations(
+    const api::CellBudgetListReservationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetReservationsQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.state = request.state;
+    query.node = request.node;
+    query.limit = request.limit;
+    query.after_reservation = request.after_reservation;
+    query.reader = request.reader;
+    return service_->list_budget_reservations(query);
+}
+
 Result<budget::BudgetUsageView> CellServiceGateway::budget_usage(
     const api::CellBudgetUsageRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
@@ -995,6 +1033,17 @@ Result<budget::BudgetUsageView> CellServiceGateway::budget_usage(
     query.kind = request.kind;
     query.reader = request.reader;
     return service_->budget_usage(query);
+}
+
+Result<budget::BudgetPeriodReport> CellServiceGateway::budget_period_report(
+    const api::CellBudgetPeriodReportRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::BudgetPeriodReportQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.reader = request.reader;
+    return service_->budget_period_report(query);
 }
 
 Result<budget::BudgetRolePage> CellServiceGateway::list_budget_roles(

@@ -20,6 +20,8 @@ BudgetAllocationOutcome execute_allocate_budget(const CellServiceOptions& option
                                                 const AllocateBudgetRequest& request);
 BudgetAllocationOutcome execute_reclaim_budget(const CellServiceOptions& options,
                                                const ReclaimBudgetRequest& request);
+BudgetTransferOutcome execute_transfer_budget(const CellServiceOptions& options,
+                                              const TransferBudgetRequest& request);
 BudgetReservationOutcome execute_reserve_budget(const CellServiceOptions& options,
                                                 const ReserveBudgetRequest& request);
 BudgetReservationOutcome execute_settle_budget(const CellServiceOptions& options,
@@ -47,8 +49,12 @@ Result<budget::BudgetNodePage> list_budget_nodes(const CellServiceOptions& optio
                                                  const ListBudgetNodesQuery& query);
 Result<budget::BudgetEntryPage> list_budget_entries(const CellServiceOptions& options,
                                                     const ListBudgetEntriesQuery& query);
+Result<budget::BudgetReservationPage> list_budget_reservations(
+    const CellServiceOptions& options, const ListBudgetReservationsQuery& query);
 Result<budget::BudgetUsageView> read_budget_usage(const CellServiceOptions& options,
                                                   const BudgetUsageQuery& query);
+Result<budget::BudgetPeriodReport> read_budget_period_report(
+    const CellServiceOptions& options, const BudgetPeriodReportQuery& query);
 Result<budget::BudgetRolePage> list_budget_roles(const CellServiceOptions& options,
                                                  const ListBudgetRolesQuery& query);
 Result<budget::BudgetGrantPage> list_budget_grants(const CellServiceOptions& options,

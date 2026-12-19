@@ -55,6 +55,9 @@ public:
         const budget::AllocateBudgetRequest& request) override;
     Result<budget::BudgetAllocationResult> reclaim(
         const budget::ReclaimBudgetRequest& request) override;
+    // Escrow relocation between disjoint non-root subtrees of one open period.
+    Result<budget::BudgetTransferResult> transfer(
+        const budget::TransferBudgetRequest& request) override;
 
     // In-flight reservations. Reserve is the only hot-path mutation; settle/release
     // finalize exactly once.
@@ -89,7 +92,11 @@ public:
         const budget::ListBudgetNodesRequest& request) override;
     Result<budget::BudgetEntryPage> list_entries(
         const budget::ListBudgetEntriesRequest& request) override;
+    Result<budget::BudgetReservationPage> list_reservations(
+        const budget::ListBudgetReservationsRequest& request) override;
     Result<budget::BudgetUsageView> usage(const budget::BudgetUsageRequest& request) override;
+    Result<budget::BudgetPeriodReport> period_report(
+        const budget::BudgetPeriodReportRequest& request) override;
     Result<budget::BudgetRolePage> list_roles(
         const budget::ListBudgetRolesRequest& request) override;
     Result<budget::BudgetGrantPage> list_grants(

@@ -418,6 +418,17 @@ struct CellBudgetReclaimRequest {
     oly::CommandId command;
 };
 
+struct CellBudgetTransferRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetNodeId source_node;
+    budget::BudgetNodeId target_node;
+    std::int64_t amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
 struct CellBudgetReserveRequest {
     cell::TenantId tenant;
     std::string unit;
@@ -544,6 +555,24 @@ struct CellBudgetUsageRequest {
     oly::PrincipalId reader;
 };
 
+struct CellBudgetListReservationsRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::optional<budget::BudgetReservationState> state;
+    std::optional<budget::BudgetNodeId> node;
+    std::uint32_t limit{budget::max_budget_reservation_page};
+    std::optional<budget::BudgetReservationId> after_reservation;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetPeriodReportRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    oly::PrincipalId reader;
+};
+
 struct CellBudgetListRolesRequest {
     cell::TenantId tenant;
     std::uint32_t limit{budget::max_budget_role_page};
@@ -582,6 +611,8 @@ using CellBudgetGrantOutcome =
     std::variant<budget::BudgetGrantResult, cell::NotCommitted, cell::UnknownCommit>;
 using CellBudgetAllocationOutcome =
     std::variant<budget::BudgetAllocationResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetTransferOutcome =
+    std::variant<budget::BudgetTransferResult, cell::NotCommitted, cell::UnknownCommit>;
 using CellBudgetReservationOutcome =
     std::variant<budget::BudgetReservationResult, cell::NotCommitted, cell::UnknownCommit>;
 using CellBudgetRoleOutcome =
@@ -960,6 +991,22 @@ public:
     }
     virtual Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
         const CellBudgetPermissionsRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    // F4 boundary increment (appended after the original budget surface): escrow
+    // transfer between disjoint non-root subtrees, reservation audit listing and period
+    // reconciliation report. Optional defaults keep existing adapters compiling and
+    // fail closed with budget.unsupported.
+    virtual CellBudgetTransferOutcome transfer_budget(const CellBudgetTransferRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget transfer is not supported")};
+    }
+    virtual Result<budget::BudgetReservationPage> list_budget_reservations(
+        const CellBudgetListReservationsRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetPeriodReport> budget_period_report(
+        const CellBudgetPeriodReportRequest&) {
         return unexpected(err("budget.unsupported", "budget reads are not supported"));
     }
     // Optional F5 persistent timeline/lineage port (appended after the F4 surface). Every

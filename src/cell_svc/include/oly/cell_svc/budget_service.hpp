@@ -29,6 +29,8 @@ using BudgetGrantOutcome =
     std::variant<budget::BudgetGrantResult, cell::NotCommitted, cell::UnknownCommit>;
 using BudgetAllocationOutcome =
     std::variant<budget::BudgetAllocationResult, cell::NotCommitted, cell::UnknownCommit>;
+using BudgetTransferOutcome =
+    std::variant<budget::BudgetTransferResult, cell::NotCommitted, cell::UnknownCommit>;
 using BudgetReservationOutcome =
     std::variant<budget::BudgetReservationResult, cell::NotCommitted, cell::UnknownCommit>;
 using BudgetRoleOutcome =
@@ -111,6 +113,19 @@ struct ReclaimBudgetRequest {
     std::string unit;
     std::uint64_t period_no{};
     budget::BudgetNodeId node;
+    std::int64_t amount{};
+    PrincipalId actor;
+    CommandId command;
+};
+
+// Escrow relocation between two disjoint non-root subtrees of one open period: moves
+// only still-unused capacity; consumed/reserved amounts never move.
+struct TransferBudgetRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetNodeId source_node;
+    budget::BudgetNodeId target_node;
     std::int64_t amount{};
     PrincipalId actor;
     CommandId command;
@@ -236,6 +251,24 @@ struct ListBudgetEntriesQuery {
     std::uint32_t limit{budget::max_budget_entry_page};
     std::optional<std::int64_t> after_at_ms;
     std::optional<budget::BudgetEntryId> after_entry;
+    PrincipalId reader;
+};
+
+struct ListBudgetReservationsQuery {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::optional<budget::BudgetReservationState> state;
+    std::optional<budget::BudgetNodeId> node;
+    std::uint32_t limit{budget::max_budget_reservation_page};
+    std::optional<budget::BudgetReservationId> after_reservation;
+    PrincipalId reader;
+};
+
+struct BudgetPeriodReportQuery {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
     PrincipalId reader;
 };
 

@@ -199,6 +199,19 @@ ReclaimBudgetRequest reclaim_request() {
     return request;
 }
 
+TransferBudgetRequest transfer_request() {
+    TransferBudgetRequest request;
+    request.tenant = tenant_a();
+    request.unit = "credit";
+    request.period_no = 3;
+    request.source_node = node_a();
+    request.target_node = node_b();
+    request.amount = 25;
+    request.identity = identity_for(budget_action_transfer);
+    request.digest = require_digest(digest_transfer_budget(request));
+    return request;
+}
+
 ReserveBudgetRequest reserve_request() {
     ReserveBudgetRequest request;
     request.tenant = tenant_a();
@@ -323,6 +336,28 @@ ListBudgetPeriodsRequest list_periods_request() {
     return request;
 }
 
+ListBudgetReservationsRequest list_reservations_request() {
+    ListBudgetReservationsRequest request;
+    request.tenant = tenant_a();
+    request.unit = "credit";
+    request.period_no = 3;
+    request.state = std::nullopt;
+    request.node = std::nullopt;
+    request.limit = 16;
+    request.after_reservation = std::nullopt;
+    request.actor = principal_a();
+    return request;
+}
+
+BudgetPeriodReportRequest period_report_request() {
+    BudgetPeriodReportRequest request;
+    request.tenant = tenant_a();
+    request.unit = "credit";
+    request.period_no = 3;
+    request.actor = principal_a();
+    return request;
+}
+
 } // namespace
 
 // ── Vocabulary ─────────────────────────────────────────────────────────────
@@ -398,7 +433,8 @@ TEST_CASE("Budget vocabulary names round-trip and reject unknown input", "[budge
              {BudgetEntryKind::grant, BudgetEntryKind::allocate, BudgetEntryKind::reclaim,
               BudgetEntryKind::reserve, BudgetEntryKind::release, BudgetEntryKind::settle,
               BudgetEntryKind::carry_out, BudgetEntryKind::carry_in,
-              BudgetEntryKind::downgrade, BudgetEntryKind::forfeit}) {
+              BudgetEntryKind::downgrade, BudgetEntryKind::forfeit,
+              BudgetEntryKind::transfer_out, BudgetEntryKind::transfer_in}) {
             const char* name = budget_entry_kind_name(kind);
             REQUIRE(name != nullptr);
             CHECK(!std::string_view(name).empty());
@@ -408,7 +444,12 @@ TEST_CASE("Budget vocabulary names round-trip and reject unknown input", "[budge
               "carry_out");
         CHECK(std::string_view(budget_entry_kind_name(BudgetEntryKind::downgrade)) ==
               "downgrade");
+        CHECK(std::string_view(budget_entry_kind_name(BudgetEntryKind::transfer_out)) ==
+              "transfer_out");
+        CHECK(std::string_view(budget_entry_kind_name(BudgetEntryKind::transfer_in)) ==
+              "transfer_in");
         CHECK_FALSE(budget_entry_kind_from_name("carry").has_value());
+        CHECK_FALSE(budget_entry_kind_from_name("transfer").has_value());
         CHECK_FALSE(budget_entry_kind_from_name("Grant").has_value());
     }
 }
@@ -644,17 +685,26 @@ TEST_CASE("Available, reclaimable and carryover amounts are exact", "[budget]") 
     CHECK(budget_node_available(node_view(10, 5, 5, 0)) == 0);
     CHECK(budget_node_available(node_view(0, 0, 0, 0)) == 0);
 
-    // Reclaim only moves limit - consumed - reserved; allocated_out is the node's own
-    // downward allocation and never constrains reclaiming the remainder.
+    // Reclaim only moves the node's available remainder (limit - allocated_out -
+    // consumed - reserved): allocations to children must stay covered by the node's
+    // limit, and consumed/in-flight amounts never move back up the tree.
     auto reclaimable = budget_reclaimable(node);
     REQUIRE(reclaimable.has_value());
-    CHECK(*reclaimable == 60);
+    CHECK(*reclaimable == 40);
+    CHECK(*reclaimable == budget_node_available(node));
     auto reclaimable_no_alloc = budget_reclaimable(node_view(100, 0, 30, 10));
     REQUIRE(reclaimable_no_alloc.has_value());
     CHECK(*reclaimable_no_alloc == 60);
     auto reclaimable_none = budget_reclaimable(node_view(100, 0, 70, 30));
     REQUIRE(reclaimable_none.has_value());
     CHECK(*reclaimable_none == 0);
+    CHECK(*reclaimable_none == budget_node_available(node_view(100, 0, 70, 30)));
+    auto child_full = budget_reclaimable(node_view(100, 100, 0, 0));
+    REQUIRE(child_full.has_value());
+    CHECK(*child_full == 0);
+    auto child_partial = budget_reclaimable(node_view(100, 60, 20, 10));
+    REQUIRE(child_partial.has_value());
+    CHECK(*child_partial == 10);
     check_error(budget_reclaimable(node_view(100, 0, 70, 31)),
                 "budget.node_overcommitted");
     check_error(budget_reclaimable(node_view(100, 0, -1, 0)),
@@ -925,6 +975,49 @@ TEST_CASE("Budget request digests are canonical, nonce-free and field sensitive"
             auto other = base;
             other.period_no = 4;
             CHECK_FALSE(require_digest(digest_reclaim_budget(other)) == digest);
+        }
+    }
+
+    SECTION("escrow transfer: direction, endpoints and amount are all semantic") {
+        const auto base = transfer_request();
+        const auto digest = require_digest(digest_transfer_budget(base));
+        CHECK(require_digest(digest_transfer_budget(base)) == digest);
+        {
+            // Swapping the two endpoints is the reverse relocation, not a replay.
+            auto other = base;
+            other.source_node = node_b();
+            other.target_node = node_a();
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.source_node = node_b();
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.target_node = node_a();
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.amount = 26;
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.tenant = tenant_b();
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.unit = "token";
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.period_no = 4;
+            CHECK_FALSE(require_digest(digest_transfer_budget(other)) == digest);
         }
     }
 
@@ -1379,6 +1472,7 @@ TEST_CASE("Budget mutation request validators accept canonical requests", "[budg
     CHECK(validate_downgrade_budget_request(downgrade_request()).has_value());
     CHECK(validate_allocate_budget_request(allocate_request()).has_value());
     CHECK(validate_reclaim_budget_request(reclaim_request()).has_value());
+    CHECK(validate_transfer_budget_request(transfer_request()).has_value());
     CHECK(validate_reserve_budget_request(reserve_request()).has_value());
     CHECK(validate_settle_budget_request(settle_request()).has_value());
     CHECK(validate_release_budget_request(release_request()).has_value());
@@ -1521,6 +1615,31 @@ TEST_CASE("Budget mutation request validators reject invalid fields", "[budget]"
         reclaim.digest.hash = content_fill(0x17u);
         check_error(validate_reclaim_budget_request(reclaim), "budget.identity_conflict");
 
+        auto transfer = transfer_request();
+        transfer.source_node = BudgetNodeId{};
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_transfer");
+        transfer = transfer_request();
+        transfer.target_node = BudgetNodeId{};
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_transfer");
+        transfer = transfer_request();
+        transfer.target_node = transfer.source_node;
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_transfer");
+        transfer = transfer_request();
+        transfer.amount = 0;
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_amount");
+        transfer = transfer_request();
+        transfer.unit = "Credit";
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_unit");
+        transfer = transfer_request();
+        transfer.period_no = 0;
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_period_no");
+        transfer = transfer_request();
+        transfer.identity = identity_for(budget_action_reclaim);
+        check_error(validate_transfer_budget_request(transfer), "budget.invalid_identity");
+        transfer = transfer_request();
+        transfer.digest.hash = content_fill(0x71u);
+        check_error(validate_transfer_budget_request(transfer), "budget.identity_conflict");
+
         auto reserve = reserve_request();
         reserve.node = BudgetNodeId{};
         check_error(validate_reserve_budget_request(reserve), "budget.invalid_node_ref");
@@ -1609,6 +1728,8 @@ TEST_CASE("Budget read page validators bound limits and keyset cursors", "[budge
     CHECK(validate_list_budget_entries_request(list_entries_request()).has_value());
     CHECK(validate_list_budget_nodes_request(list_nodes_request()).has_value());
     CHECK(validate_list_budget_periods_request(list_periods_request()).has_value());
+    CHECK(validate_list_budget_reservations_request(list_reservations_request()).has_value());
+    CHECK(validate_budget_period_report_request(period_report_request()).has_value());
 
     auto entries = list_entries_request();
     entries.limit = 0;
@@ -1696,4 +1817,62 @@ TEST_CASE("Budget read page validators bound limits and keyset cursors", "[budge
     periods = list_periods_request();
     periods.tenant = cell::TenantId{};
     check_error(validate_list_budget_periods_request(periods), "budget.invalid_tenant");
+
+    auto reservations = list_reservations_request();
+    reservations.limit = 0;
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_page");
+    reservations = list_reservations_request();
+    reservations.limit = max_budget_reservation_page + 1;
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_page");
+    reservations = list_reservations_request();
+    reservations.limit = max_budget_reservation_page;
+    CHECK(validate_list_budget_reservations_request(reservations).has_value());
+    reservations = list_reservations_request();
+    reservations.state = static_cast<BudgetReservationState>(9);
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_reservation_state");
+    reservations = list_reservations_request();
+    reservations.state = BudgetReservationState::settled;
+    CHECK(validate_list_budget_reservations_request(reservations).has_value());
+    reservations = list_reservations_request();
+    reservations.node = BudgetNodeId{};
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_node_ref");
+    reservations = list_reservations_request();
+    reservations.node = node_a();
+    CHECK(validate_list_budget_reservations_request(reservations).has_value());
+    reservations = list_reservations_request();
+    reservations.after_reservation = BudgetReservationId{};
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_cursor");
+    reservations = list_reservations_request();
+    reservations.after_reservation = reservation_a();
+    CHECK(validate_list_budget_reservations_request(reservations).has_value());
+    reservations = list_reservations_request();
+    reservations.actor = PrincipalId{};
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_actor");
+    reservations = list_reservations_request();
+    reservations.unit = "Credit";
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_unit");
+    reservations = list_reservations_request();
+    reservations.period_no = 0;
+    check_error(validate_list_budget_reservations_request(reservations),
+                "budget.invalid_period_no");
+
+    auto report = period_report_request();
+    report.actor = PrincipalId{};
+    check_error(validate_budget_period_report_request(report), "budget.invalid_actor");
+    report = period_report_request();
+    report.tenant = cell::TenantId{};
+    check_error(validate_budget_period_report_request(report), "budget.invalid_tenant");
+    report = period_report_request();
+    report.unit = "Credit";
+    check_error(validate_budget_period_report_request(report), "budget.invalid_unit");
+    report = period_report_request();
+    report.period_no = 0;
+    check_error(validate_budget_period_report_request(report), "budget.invalid_period_no");
 }

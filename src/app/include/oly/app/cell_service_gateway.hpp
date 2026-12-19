@@ -138,6 +138,12 @@ public:
         const api::CellBudgetListOwnersRequest& request) override;
     Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
         const api::CellBudgetPermissionsRequest& request) override;
+    api::CellBudgetTransferOutcome transfer_budget(
+        const api::CellBudgetTransferRequest& request) override;
+    Result<budget::BudgetReservationPage> list_budget_reservations(
+        const api::CellBudgetListReservationsRequest& request) override;
+    Result<budget::BudgetPeriodReport> budget_period_report(
+        const api::CellBudgetPeriodReportRequest& request) override;
     api::CellTimelineNodeOutcome register_timeline_root(
         const api::CellTimelineRegisterRootRequest& request) override;
     api::CellTimelineNodeOutcome advance_timeline(

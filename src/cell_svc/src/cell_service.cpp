@@ -887,6 +887,10 @@ BudgetAllocationOutcome CellService::reclaim_budget(const ReclaimBudgetRequest& 
     return detail::execute_reclaim_budget(impl_->options, request);
 }
 
+BudgetTransferOutcome CellService::transfer_budget(const TransferBudgetRequest& request) {
+    return detail::execute_transfer_budget(impl_->options, request);
+}
+
 BudgetReservationOutcome CellService::reserve_budget(const ReserveBudgetRequest& request) {
     return detail::execute_reserve_budget(impl_->options, request);
 }
@@ -946,8 +950,18 @@ Result<budget::BudgetEntryPage> CellService::list_budget_entries(
     return detail::list_budget_entries(impl_->options, query);
 }
 
+Result<budget::BudgetReservationPage> CellService::list_budget_reservations(
+    const ListBudgetReservationsQuery& query) {
+    return detail::list_budget_reservations(impl_->options, query);
+}
+
 Result<budget::BudgetUsageView> CellService::budget_usage(const BudgetUsageQuery& query) {
     return detail::read_budget_usage(impl_->options, query);
+}
+
+Result<budget::BudgetPeriodReport> CellService::budget_period_report(
+    const BudgetPeriodReportQuery& query) {
+    return detail::read_budget_period_report(impl_->options, query);
 }
 
 Result<budget::BudgetRolePage> CellService::list_budget_roles(

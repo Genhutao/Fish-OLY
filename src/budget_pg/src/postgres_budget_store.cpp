@@ -413,6 +413,7 @@ constexpr const char* kReceiptPeriodState = "period_state";
 constexpr const char* kReceiptGrant = "grant";
 constexpr const char* kReceiptDowngrade = "downgrade";
 constexpr const char* kReceiptAllocation = "allocation";
+constexpr const char* kReceiptTransfer = "transfer";
 constexpr const char* kReceiptReservation = "reservation";
 constexpr const char* kReceiptRolePrefix = "role.r";
 constexpr const char* kReceiptGrantIssue = "grant_issue";
@@ -927,6 +928,50 @@ Result<std::vector<BudgetNodeView>> lock_node_pair(Sql& sql, cell::TenantId tena
         nodes.push_back(std::move(*parsed));
     }
     if (nodes.size() != 2) {
+        return unexpected(err("budget.node_not_found", "budget node row is missing"));
+    }
+    return nodes;
+}
+
+// Locks a set of budget node rows in ascending node_id byte order so a transfer between
+// two subtrees always acquires its four heads in the same global order as allocate and
+// reclaim. Duplicate ids are collapsed; the caller must pass only non-nil ids.
+Result<std::vector<BudgetNodeView>> lock_node_set(Sql& sql, cell::TenantId tenant,
+                                                  const std::string& unit,
+                                                  std::uint64_t period_no,
+                                                  std::vector<BudgetNodeId> ids) {
+    for (const auto& id : ids) {
+        if (id.is_nil()) {
+            return unexpected(err("budget.invalid_node_ref", "budget node is required"));
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::string statement = "SELECT ";
+    statement += kNodeColumns;
+    statement +=
+        " FROM oly_cell.budget_nodes WHERE tenant_id = $1 AND unit = $2 "
+        "AND period_no = $3 AND node_id IN (";
+    Params params;
+    params.add_id(tenant);
+    params.add(unit);
+    params.add_u64(period_no);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i != 0) statement += ", ";
+        statement += "$" + std::to_string(i + 4);
+        params.add_id(ids[i]);
+    }
+    statement += ") ORDER BY node_id FOR UPDATE";
+    auto rows = sql.run(statement, params, "nodes.set.lock");
+    if (!rows) return unexpected(rows.error());
+    std::vector<BudgetNodeView> nodes;
+    nodes.reserve(ids.size());
+    for (int row = 0; row < PQntuples(rows->get()); ++row) {
+        auto parsed = node_row(rows->get(), row);
+        if (!parsed) return unexpected(parsed.error());
+        nodes.push_back(std::move(*parsed));
+    }
+    if (nodes.size() != ids.size()) {
         return unexpected(err("budget.node_not_found", "budget node row is missing"));
     }
     return nodes;
@@ -1594,6 +1639,81 @@ Result<std::vector<BudgetEntry>> replayed_entries(Sql& sql, cell::TenantId tenan
     }
     if (matching.empty()) return unexpected(replay_unavailable());
     return matching;
+}
+
+// Re-reads the exact rows a receipted transfer committed: the source comes from the
+// signed request (its digest pins the id), the target from the receipt, and the journal
+// entries are placed back into the fixed [source, target, source_parent?, target_parent?]
+// order. A command whose journal does not match that shape cannot be answered.
+Result<BudgetTransferResult> replayed_transfer(Sql& sql,
+                                               const TransferBudgetRequest& request,
+                                               const StoredReceipt& receipt) {
+    if (!receipt.result_id) return unexpected(replay_unavailable());
+    auto source = require_replayed_row(load_node(sql, request.tenant, request.unit,
+                                                 request.period_no, request.source_node,
+                                                 false));
+    if (!source) return unexpected(source.error());
+    auto target = require_replayed_row(load_node(
+        sql, request.tenant, request.unit, request.period_no,
+        id_from_bytes<BudgetNodeId>(*receipt.result_id), false));
+    if (!target) return unexpected(target.error());
+    if (target->node_id != request.target_node) return unexpected(replay_unavailable());
+    auto journal = entries_for_command(sql, request.tenant, request.identity.key.command);
+    if (!journal) return unexpected(journal.error());
+    const BudgetEntry* source_entry = nullptr;
+    const BudgetEntry* target_entry = nullptr;
+    const BudgetEntry* source_parent_entry = nullptr;
+    const BudgetEntry* target_parent_entry = nullptr;
+    for (const auto& entry : *journal) {
+        if (entry.node_id == source->node_id &&
+            entry.kind == BudgetEntryKind::transfer_out) {
+            source_entry = &entry;
+        } else if (entry.node_id == target->node_id &&
+                   entry.kind == BudgetEntryKind::transfer_in) {
+            target_entry = &entry;
+        } else if (entry.kind == BudgetEntryKind::transfer_out) {
+            source_parent_entry = &entry;
+        } else if (entry.kind == BudgetEntryKind::transfer_in) {
+            target_parent_entry = &entry;
+        } else {
+            return unexpected(replay_unavailable());
+        }
+    }
+    if (source_entry == nullptr || target_entry == nullptr) {
+        return unexpected(replay_unavailable());
+    }
+    const bool same_parent = source->parent_node == target->parent_node;
+    if (same_parent) {
+        if (source_parent_entry != nullptr || target_parent_entry != nullptr) {
+            return unexpected(replay_unavailable());
+        }
+    } else if (!source->parent_node || !target->parent_node ||
+               source_parent_entry == nullptr || target_parent_entry == nullptr ||
+               source_parent_entry->node_id != *source->parent_node ||
+               target_parent_entry->node_id != *target->parent_node) {
+        return unexpected(replay_unavailable());
+    }
+    BudgetTransferResult replayed;
+    replayed.source = std::move(*source);
+    replayed.target = std::move(*target);
+    replayed.entries.push_back(*source_entry);
+    replayed.entries.push_back(*target_entry);
+    if (!same_parent) {
+        replayed.entries.push_back(*source_parent_entry);
+        replayed.entries.push_back(*target_parent_entry);
+    }
+    replayed.replayed = true;
+    return replayed;
+}
+
+// A non-negative aggregate sum read as bigint; SQL guards the cast with a NULL when the
+// numeric sum exceeds int64 so overflow is reported instead of silently parsed as zero.
+Result<std::int64_t> checked_sum_at(PGresult* rows, int row, int column) {
+    if (null_at(rows, row, column)) {
+        return unexpected(err("budget.amount_overflow",
+                              "budget aggregate total overflows int64"));
+    }
+    return i64_at(rows, row, column);
 }
 
 // ── Request shape checks for requests without a pure-domain validator ───────
@@ -2597,6 +2717,222 @@ struct PostgresBudgetStore::Impl {
         });
     }
 
+    // ── Escrow transfer between disjoint non-root subtrees ────────────────
+
+    Result<BudgetTransferResult> transfer(const TransferBudgetRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql,
+                               [&](std::int64_t now) -> Result<BudgetTransferResult> {
+            auto existing = lookup_receipt(sql, request.tenant,
+                                           request.identity.key.command,
+                                           budget_action_transfer, request.digest);
+            if (!existing) return unexpected(existing.error());
+            if (*existing) return replayed_transfer(sql, request, **existing);
+            auto allowed = require_permission(sql, request.tenant,
+                                              request.identity.key.principal, now,
+                                              budget_perm_allocate);
+            if (!allowed) return unexpected(allowed.error());
+            auto period = require_present(
+                load_period(sql, request.tenant, request.unit, request.period_no, true),
+                err("budget.period_not_found", "budget period does not exist"));
+            if (!period) return unexpected(period.error());
+            if (period->state != BudgetPeriodState::open) {
+                return unexpected(err("budget.period_state_conflict",
+                                      "period is not open"));
+            }
+            // Parent links are immutable after node creation, so probing them before the
+            // lock set is assembled cannot race with a concurrent change.
+            auto source_probe = require_present(
+                load_node(sql, request.tenant, request.unit, request.period_no,
+                          request.source_node, false),
+                err("budget.node_not_found", "source budget node does not exist"));
+            if (!source_probe) return unexpected(source_probe.error());
+            auto target_probe = require_present(
+                load_node(sql, request.tenant, request.unit, request.period_no,
+                          request.target_node, false),
+                err("budget.node_not_found", "target budget node does not exist"));
+            if (!target_probe) return unexpected(target_probe.error());
+            if (!source_probe->parent_node || !target_probe->parent_node) {
+                return unexpected(err("budget.invalid_transfer",
+                                      "the tenant root cannot take part in a transfer"));
+            }
+            std::vector<BudgetNodeId> lock_ids{
+                request.source_node, request.target_node, *source_probe->parent_node,
+                *target_probe->parent_node};
+            auto locked = lock_node_set(sql, request.tenant, request.unit,
+                                        request.period_no, std::move(lock_ids));
+            if (!locked) return unexpected(locked.error());
+            const auto find_locked = [&](BudgetNodeId id) -> const BudgetNodeView* {
+                for (const auto& node : *locked) {
+                    if (node.node_id == id) return &node;
+                }
+                return nullptr;
+            };
+            const BudgetNodeView* source = find_locked(request.source_node);
+            const BudgetNodeView* target = find_locked(request.target_node);
+            if (source == nullptr || target == nullptr) {
+                return unexpected(storage_corruption("transfer pair"));
+            }
+            const BudgetNodeView* source_parent = find_locked(*source->parent_node);
+            const BudgetNodeView* target_parent = find_locked(*target->parent_node);
+            if (source_parent == nullptr || target_parent == nullptr) {
+                return unexpected(storage_corruption("transfer parent"));
+            }
+            // Disjoint subtrees only: neither endpoint may be an ancestor of the other.
+            Params ancestry_params;
+            ancestry_params.add_id(request.tenant);
+            ancestry_params.add(request.unit);
+            ancestry_params.add_u64(request.period_no);
+            ancestry_params.add_id(request.source_node);
+            ancestry_params.add_id(request.target_node);
+            auto ancestry = sql.run(
+                "WITH RECURSIVE src_anc AS ("
+                "  SELECT parent_node_id AS node_id FROM oly_cell.budget_nodes"
+                "  WHERE tenant_id = $1 AND unit = $2 AND period_no = $3"
+                "    AND node_id = $4"
+                "  UNION ALL"
+                "  SELECT n.parent_node_id FROM oly_cell.budget_nodes n"
+                "  JOIN src_anc a ON n.node_id = a.node_id"
+                "  WHERE n.tenant_id = $1 AND n.unit = $2 AND n.period_no = $3"
+                "    AND n.parent_node_id IS NOT NULL"
+                "), tgt_anc AS ("
+                "  SELECT parent_node_id AS node_id FROM oly_cell.budget_nodes"
+                "  WHERE tenant_id = $1 AND unit = $2 AND period_no = $3"
+                "    AND node_id = $5"
+                "  UNION ALL"
+                "  SELECT n.parent_node_id FROM oly_cell.budget_nodes n"
+                "  JOIN tgt_anc a ON n.node_id = a.node_id"
+                "  WHERE n.tenant_id = $1 AND n.unit = $2 AND n.period_no = $3"
+                "    AND n.parent_node_id IS NOT NULL"
+                ") SELECT EXISTS (SELECT 1 FROM src_anc WHERE node_id = $5), "
+                "         EXISTS (SELECT 1 FROM tgt_anc WHERE node_id = $4)",
+                ancestry_params, "transfer.ancestry");
+            if (!ancestry) return unexpected(ancestry.error());
+            if (PQntuples(ancestry->get()) != 1) {
+                return unexpected(storage_corruption("transfer ancestry"));
+            }
+            if (bool_at(ancestry->get(), 0, 0) || bool_at(ancestry->get(), 0, 1)) {
+                return unexpected(err("budget.invalid_transfer",
+                                      "source and target must be disjoint non-root "
+                                      "subtrees"));
+            }
+            auto source_reclaimable = budget_reclaimable(*source);
+            if (!source_reclaimable) return unexpected(source_reclaimable.error());
+            if (request.amount > *source_reclaimable) {
+                return unexpected(err("budget.insufficient_available",
+                                      "source has less available limit than requested"));
+            }
+            const bool same_parent = source->parent_node == target->parent_node;
+            std::int64_t source_parent_allocated = source_parent->allocated_out;
+            std::int64_t target_parent_allocated = target_parent->allocated_out;
+            if (!same_parent) {
+                if (request.amount > budget_node_available(*target_parent)) {
+                    return unexpected(err(
+                        "budget.insufficient_available",
+                        "target parent has less available limit than requested"));
+                }
+                auto sp = budget_checked_sub(source_parent->allocated_out,
+                                             request.amount);
+                if (!sp) return unexpected(sp.error());
+                auto tp = budget_checked_add(target_parent->allocated_out,
+                                             request.amount);
+                if (!tp) return unexpected(tp.error());
+                source_parent_allocated = *sp;
+                target_parent_allocated = *tp;
+            }
+            auto source_limit =
+                budget_checked_sub(source->limit_amount, request.amount);
+            if (!source_limit) return unexpected(source_limit.error());
+            auto target_limit =
+                budget_checked_add(target->limit_amount, request.amount);
+            if (!target_limit) return unexpected(target_limit.error());
+
+            auto source_updated = update_node(sql, *source, *source_limit,
+                                              source->allocated_out, source->consumed,
+                                              source->reserved, now);
+            if (!source_updated) return unexpected(source_updated.error());
+            BudgetNodeView source_after = *source;
+            source_after.limit_amount = *source_limit;
+            source_after.revision = source->revision + 1;
+            source_after.updated_at_ms = now;
+            auto target_updated = update_node(sql, *target, *target_limit,
+                                              target->allocated_out, target->consumed,
+                                              target->reserved, now);
+            if (!target_updated) return unexpected(target_updated.error());
+            BudgetNodeView target_after = *target;
+            target_after.limit_amount = *target_limit;
+            target_after.revision = target->revision + 1;
+            target_after.updated_at_ms = now;
+            BudgetNodeView source_parent_after;
+            BudgetNodeView target_parent_after;
+            if (!same_parent) {
+                auto sp_updated =
+                    update_node(sql, *source_parent, source_parent->limit_amount,
+                                source_parent_allocated, source_parent->consumed,
+                                source_parent->reserved, now);
+                if (!sp_updated) return unexpected(sp_updated.error());
+                source_parent_after = *source_parent;
+                source_parent_after.allocated_out = source_parent_allocated;
+                source_parent_after.revision = source_parent->revision + 1;
+                source_parent_after.updated_at_ms = now;
+                auto tp_updated =
+                    update_node(sql, *target_parent, target_parent->limit_amount,
+                                target_parent_allocated, target_parent->consumed,
+                                target_parent->reserved, now);
+                if (!tp_updated) return unexpected(tp_updated.error());
+                target_parent_after = *target_parent;
+                target_parent_after.allocated_out = target_parent_allocated;
+                target_parent_after.revision = target_parent->revision + 1;
+                target_parent_after.updated_at_ms = now;
+            }
+            // Entry ordinals: 0 source limit, 1 target limit, 2 source parent
+            // allocated_out, 3 target parent allocated_out. Parents only enter the
+            // journal when the two subtrees do not share the same parent.
+            auto source_entry = append_entry(
+                sql, request.identity.key, 0, source_after, BudgetEntryKind::transfer_out,
+                request.amount, -request.amount, 0, 0, 0, request.identity,
+                request.digest, now);
+            if (!source_entry) return unexpected(source_entry.error());
+            auto target_entry = append_entry(
+                sql, request.identity.key, 1, target_after, BudgetEntryKind::transfer_in,
+                request.amount, request.amount, 0, 0, 0, request.identity,
+                request.digest, now);
+            if (!target_entry) return unexpected(target_entry.error());
+            std::vector<BudgetEntry> entries;
+            entries.reserve(same_parent ? 2 : 4);
+            entries.push_back(std::move(*source_entry));
+            entries.push_back(std::move(*target_entry));
+            if (!same_parent) {
+                auto source_parent_entry = append_entry(
+                    sql, request.identity.key, 2, source_parent_after,
+                    BudgetEntryKind::transfer_out, request.amount, 0, -request.amount, 0,
+                    0, request.identity, request.digest, now);
+                if (!source_parent_entry) return unexpected(source_parent_entry.error());
+                auto target_parent_entry = append_entry(
+                    sql, request.identity.key, 3, target_parent_after,
+                    BudgetEntryKind::transfer_in, request.amount, 0, request.amount, 0, 0,
+                    request.identity, request.digest, now);
+                if (!target_parent_entry) {
+                    return unexpected(target_parent_entry.error());
+                }
+                entries.push_back(std::move(*source_parent_entry));
+                entries.push_back(std::move(*target_parent_entry));
+            }
+            auto receipt = write_receipt(
+                sql, request.tenant, request.identity.key.command, budget_action_transfer,
+                request.digest, kReceiptTransfer, to_id_bytes(target_after.node_id), now);
+            if (!receipt) return unexpected(receipt.error());
+            BudgetTransferResult result;
+            result.source = std::move(source_after);
+            result.target = std::move(target_after);
+            result.entries = std::move(entries);
+            result.replayed = false;
+            return result;
+        });
+    }
+
     // ── In-flight reservations (hot path: period -> node -> reservation) ────
 
     Result<BudgetReservationResult> reserve(const ReserveBudgetRequest& request) {
@@ -3342,6 +3678,55 @@ struct PostgresBudgetStore::Impl {
         });
     }
 
+    Result<BudgetReservationPage> list_reservations(
+        const ListBudgetReservationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql,
+                               [&](std::int64_t now) -> Result<BudgetReservationPage> {
+            auto allowed = require_read(sql, request.tenant, request.actor, now);
+            if (!allowed) return unexpected(allowed.error());
+            std::string statement = "SELECT ";
+            statement += kReservationColumns;
+            statement +=
+                " FROM oly_cell.budget_reservations WHERE tenant_id = $1 AND unit = $2 "
+                "AND period_no = $3";
+            Params params;
+            params.add_id(request.tenant);
+            params.add(request.unit);
+            params.add_u64(request.period_no);
+            int index = 4;
+            if (request.state.has_value()) {
+                params.add(std::string{budget_reservation_state_name(*request.state)});
+                statement += " AND state = $" + std::to_string(index++);
+            }
+            if (request.node.has_value()) {
+                params.add_id(*request.node);
+                statement += " AND node_id = $" + std::to_string(index++);
+            }
+            if (request.after_reservation.has_value()) {
+                params.add_id(*request.after_reservation);
+                statement += " AND reservation_id > $" + std::to_string(index++);
+            }
+            statement += " ORDER BY reservation_id LIMIT $" + std::to_string(index);
+            params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+            auto rows = sql.run(statement, params, "reservation.list");
+            if (!rows) return unexpected(rows.error());
+            const int available = PQntuples(rows->get());
+            const int take = std::min<int>(available, static_cast<int>(request.limit));
+            BudgetReservationPage page;
+            page.reservations.reserve(static_cast<std::size_t>(take));
+            for (int row = 0; row < take; ++row) {
+                auto parsed = reservation_row(rows->get(), row);
+                if (!parsed) return unexpected(parsed.error());
+                page.reservations.push_back(std::move(*parsed));
+            }
+            page.truncated = available > take;
+            return page;
+        });
+    }
+
     Result<BudgetUsageView> usage(const BudgetUsageRequest& request) {
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
@@ -3440,6 +3825,171 @@ struct PostgresBudgetStore::Impl {
             }
             view.reconciled = reconciled;
             return view;
+        });
+    }
+
+    Result<BudgetPeriodReport> period_report(
+        const BudgetPeriodReportRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql,
+                               [&](std::int64_t now) -> Result<BudgetPeriodReport> {
+            auto allowed = require_read(sql, request.tenant, request.actor, now);
+            if (!allowed) return unexpected(allowed.error());
+            auto period = require_present(
+                load_period(sql, request.tenant, request.unit, request.period_no, false),
+                err("budget.period_not_found", "budget period does not exist"));
+            if (!period) return unexpected(period.error());
+            Params params;
+            params.add_id(request.tenant);
+            params.add(request.unit);
+            params.add_u64(request.period_no);
+            // SQL guards each int64 cast behind a NULL so an overflowing aggregate is
+            // reported explicitly instead of being truncated by libpq text parsing.
+            const auto guarded_sum = [](const char* column) {
+                return std::string{"CASE WHEN COALESCE(sum("} + column +
+                       "),0) > 9223372036854775807 THEN NULL ELSE COALESCE(sum(" +
+                       column + "),0)::bigint END";
+            };
+            auto sums = sql.run(
+                "SELECT count(*)::bigint, " + guarded_sum("limit_amount") + ", " +
+                    guarded_sum("allocated_out") + ", " + guarded_sum("consumed") +
+                    ", " + guarded_sum("reserved") +
+                    " FROM oly_cell.budget_nodes WHERE tenant_id = $1 AND unit = $2 "
+                    "AND period_no = $3",
+                params, "report.sums");
+            if (!sums) return unexpected(sums.error());
+            if (PQntuples(sums->get()) != 1) {
+                return unexpected(storage_corruption("period report sums"));
+            }
+            auto limit_total = checked_sum_at(sums->get(), 0, 1);
+            if (!limit_total) return unexpected(limit_total.error());
+            auto allocated_total = checked_sum_at(sums->get(), 0, 2);
+            if (!allocated_total) return unexpected(allocated_total.error());
+            auto consumed_total = checked_sum_at(sums->get(), 0, 3);
+            if (!consumed_total) return unexpected(consumed_total.error());
+            auto reserved_total = checked_sum_at(sums->get(), 0, 4);
+            if (!reserved_total) return unexpected(reserved_total.error());
+            auto committed = budget_checked_add(*allocated_total, *consumed_total);
+            if (!committed) return unexpected(committed.error());
+            auto committed_all = budget_checked_add(*committed, *reserved_total);
+            if (!committed_all) return unexpected(committed_all.error());
+            auto available_total = budget_checked_sub(*limit_total, *committed_all);
+            if (!available_total) return unexpected(available_total.error());
+            if (*available_total < 0) {
+                return unexpected(storage_corruption("period node totals"));
+            }
+
+            auto journal = sql.run(
+                "SELECT count(*)::bigint, "
+                "CASE WHEN sum(limit_delta) IS NULL THEN 0 "
+                "     WHEN sum(limit_delta) BETWEEN -9223372036854775808 "
+                "          AND 9223372036854775807 THEN sum(limit_delta)::bigint END, "
+                "CASE WHEN sum(allocated_out_delta) IS NULL THEN 0 "
+                "     WHEN sum(allocated_out_delta) BETWEEN -9223372036854775808 "
+                "          AND 9223372036854775807 THEN sum(allocated_out_delta)::bigint END, "
+                "CASE WHEN sum(consumed_delta) IS NULL THEN 0 "
+                "     WHEN sum(consumed_delta) BETWEEN -9223372036854775808 "
+                "          AND 9223372036854775807 THEN sum(consumed_delta)::bigint END, "
+                "CASE WHEN sum(reserved_delta) IS NULL THEN 0 "
+                "     WHEN sum(reserved_delta) BETWEEN -9223372036854775808 "
+                "          AND 9223372036854775807 THEN sum(reserved_delta)::bigint END "
+                "FROM oly_cell.budget_entries WHERE tenant_id = $1 AND unit = $2 "
+                "AND period_no = $3",
+                params, "report.journal");
+            if (!journal) return unexpected(journal.error());
+            if (PQntuples(journal->get()) != 1) {
+                return unexpected(storage_corruption("period report journal"));
+            }
+            bool reconciled = true;
+            const auto matches = [&](int column, std::int64_t head) {
+                if (null_at(journal->get(), 0, column)) return false;
+                return i64_at(journal->get(), 0, column) == head;
+            };
+            reconciled = reconciled && matches(1, *limit_total) &&
+                         matches(2, *allocated_total) && matches(3, *consumed_total) &&
+                         matches(4, *reserved_total);
+
+            auto totals = sql.run(
+                "SELECT kind, count(*)::bigint, " + guarded_sum("amount") +
+                    " FROM oly_cell.budget_entries WHERE tenant_id = $1 AND unit = $2 "
+                    "AND period_no = $3 GROUP BY kind ORDER BY kind",
+                params, "report.totals");
+            if (!totals) return unexpected(totals.error());
+            BudgetPeriodReport report;
+            report.tenant = request.tenant;
+            report.unit = request.unit;
+            report.period_no = request.period_no;
+            report.state = period->state;
+            report.revision = period->revision;
+            report.node_count =
+                static_cast<std::uint64_t>(i64_at(sums->get(), 0, 0));
+            report.limit_total = *limit_total;
+            report.allocated_total = *allocated_total;
+            report.consumed_total = *consumed_total;
+            report.reserved_total = *reserved_total;
+            report.available_total = *available_total;
+            std::uint64_t scanned = 0;
+            for (int row = 0; row < PQntuples(totals->get()); ++row) {
+                const auto kind =
+                    budget_entry_kind_from_name(text_at(totals->get(), row, 0));
+                if (!kind) return unexpected(storage_corruption("entry kind"));
+                auto amount = checked_sum_at(totals->get(), row, 2);
+                if (!amount) return unexpected(amount.error());
+                BudgetEntryKindTotal total;
+                total.kind = *kind;
+                total.count =
+                    static_cast<std::uint64_t>(i64_at(totals->get(), row, 1));
+                total.amount = *amount;
+                scanned += total.count;
+                report.entry_totals.push_back(total);
+            }
+            report.entries_scanned = scanned;
+
+            // Per-node agreement: every node's delta sums and latest snapshot must equal
+            // its mutable head. Aggregate equality alone could hide two offsetting
+            // node-level disagreements, so the report requires both.
+            auto mismatches = sql.run(
+                "SELECT count(*)::bigint FROM ("
+                " SELECT 1 FROM oly_cell.budget_nodes n"
+                " LEFT JOIN ("
+                "   SELECT node_id, sum(limit_delta) AS ld,"
+                "          sum(allocated_out_delta) AS ad,"
+                "          sum(consumed_delta) AS cd,"
+                "          sum(reserved_delta) AS rd"
+                "   FROM oly_cell.budget_entries"
+                "   WHERE tenant_id = $1 AND unit = $2 AND period_no = $3"
+                "   GROUP BY node_id"
+                " ) e ON e.node_id = n.node_id"
+                " LEFT JOIN LATERAL ("
+                "   SELECT l.limit_after, l.allocated_after, l.consumed_after,"
+                "          l.reserved_after"
+                "   FROM oly_cell.budget_entries l"
+                "   WHERE l.tenant_id = n.tenant_id AND l.unit = n.unit"
+                "     AND l.period_no = n.period_no AND l.node_id = n.node_id"
+                "   ORDER BY l.at_ms DESC, l.entry_id DESC LIMIT 1"
+                " ) s ON true"
+                " WHERE n.tenant_id = $1 AND n.unit = $2 AND n.period_no = $3"
+                "   AND (COALESCE(e.ld, 0) <> n.limit_amount::numeric"
+                "        OR COALESCE(e.ad, 0) <> n.allocated_out::numeric"
+                "        OR COALESCE(e.cd, 0) <> n.consumed::numeric"
+                "        OR COALESCE(e.rd, 0) <> n.reserved::numeric"
+                "        OR (s.limit_after IS NOT NULL AND ("
+                "            s.limit_after <> n.limit_amount"
+                "            OR s.allocated_after <> n.allocated_out"
+                "            OR s.consumed_after <> n.consumed"
+                "            OR s.reserved_after <> n.reserved)))"
+                ") AS mismatches",
+                params, "report.mismatches");
+            if (!mismatches) return unexpected(mismatches.error());
+            if (PQntuples(mismatches->get()) != 1) {
+                return unexpected(storage_corruption("period report mismatches"));
+            }
+            reconciled =
+                reconciled && i64_at(mismatches->get(), 0, 0) == 0;
+            report.reconciled = reconciled;
+            return report;
         });
     }
 
@@ -3614,14 +4164,14 @@ Result<std::unique_ptr<PostgresBudgetStore>> PostgresBudgetStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 20");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 22");
     const bool migrated =
         migration && PQntuples(migration->get()) == 1 &&
-        text_at(migration->get(), 0, 0) == "0020_budget";
+        text_at(migration->get(), 0, 0) == "0022_budget_transfer";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("budget.schema_upgrade_required",
-                              "migration 0020_budget is required"));
+                              "migration 0022_budget_transfer is required"));
     }
     auto tables = execute_simple(
         first,
@@ -3638,6 +4188,8 @@ Result<std::unique_ptr<PostgresBudgetStore>> PostgresBudgetStore::open(
         return unexpected(err("budget.schema_upgrade_required",
                               "the budget tables from migration 0020 are incomplete"));
     }
+    // 0022_budget_transfer widens the entry-kind constraint; the table check above
+    // already proved 0020 is applied, so the exact migration row is the transfer gate.
     return std::unique_ptr<PostgresBudgetStore>(
         new PostgresBudgetStore(std::move(impl)));
 }
@@ -3689,6 +4241,13 @@ Result<budget::BudgetAllocationResult> PostgresBudgetStore::reclaim(
     auto valid = budget::validate_reclaim_budget_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->reclaim(request);
+}
+
+Result<budget::BudgetTransferResult> PostgresBudgetStore::transfer(
+    const budget::TransferBudgetRequest& request) {
+    auto valid = budget::validate_transfer_budget_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->transfer(request);
 }
 
 Result<budget::BudgetReservationResult> PostgresBudgetStore::reserve(
@@ -3783,11 +4342,25 @@ Result<budget::BudgetEntryPage> PostgresBudgetStore::list_entries(
     return impl_->list_entries(request);
 }
 
+Result<budget::BudgetReservationPage> PostgresBudgetStore::list_reservations(
+    const budget::ListBudgetReservationsRequest& request) {
+    auto valid = budget::validate_list_budget_reservations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_reservations(request);
+}
+
 Result<budget::BudgetUsageView> PostgresBudgetStore::usage(
     const budget::BudgetUsageRequest& request) {
     auto valid = validate_usage_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->usage(request);
+}
+
+Result<budget::BudgetPeriodReport> PostgresBudgetStore::period_report(
+    const budget::BudgetPeriodReportRequest& request) {
+    auto valid = budget::validate_budget_period_report_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->period_report(request);
 }
 
 Result<budget::BudgetRolePage> PostgresBudgetStore::list_roles(

@@ -940,6 +940,290 @@ TEST_CASE("F4 budget HTTP lifecycle, tree, reservations, governance and carry",
                   409, "budget.last_owner");
 }
 
+TEST_CASE("F4 budget HTTP escrow transfer, reservation audit and period report",
+          "[integration][api][cell][budget]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL budget HTTP e2e skipped");
+    BudgetApiFixture api{*pg, true};
+    const std::string credit = "credit";
+    const std::int64_t p1_start = pg->now - 3600000;
+    const std::int64_t p1_end = pg->now + 3600000;
+    const auto p1 = api.period_path(credit, 1);
+    const auto sub = [&](std::string_view suffix) { return api.period_sub(credit, 1, suffix); };
+
+    auto opened = body_at(api.post("/v1/cell/budget/periods",
+                                   BudgetApiFixture::open_body(credit, 1, p1_start, p1_end,
+                                                               "none",
+                                                               pg->next_id<CommandId>()),
+                                   "budget-owner-admin"),
+                          201);
+    const auto root_node = bg::BudgetNodeId::from_string(
+        jstr(effect_of(opened).at("root").as_object().at("node_id")));
+    REQUIRE(root_node.has_value());
+    body_at(api.post(sub("/grants"),
+                     BudgetApiFixture::grant_body(100, pg->next_id<CommandId>()),
+                     "budget-owner-admin"),
+            200);
+    auto allocated_world = body_at(
+        api.post(sub("/allocations"),
+                 BudgetApiFixture::allocate_world_body(*root_node, api.world, 50,
+                                                       pg->next_id<CommandId>()),
+                 "budget-owner-admin"),
+        200);
+    const auto world_node = bg::BudgetNodeId::from_string(
+        jstr(effect_of(allocated_world).at("child").as_object().at("node_id")));
+    REQUIRE(world_node.has_value());
+    auto allocated_p3 = body_at(
+        api.post(sub("/allocations"),
+                 BudgetApiFixture::allocate_partition_body(*world_node, 3, 30,
+                                                           pg->next_id<CommandId>()),
+                 "budget-owner-admin"),
+        200);
+    const auto p3_node = bg::BudgetNodeId::from_string(
+        jstr(effect_of(allocated_p3).at("child").as_object().at("node_id")));
+    REQUIRE(p3_node.has_value());
+    auto allocated_p7 = body_at(
+        api.post(sub("/allocations"),
+                 BudgetApiFixture::allocate_partition_body(*root_node, 7, 20,
+                                                           pg->next_id<CommandId>()),
+                 "budget-owner-admin"),
+        200);
+    const auto p7_node = bg::BudgetNodeId::from_string(
+        jstr(effect_of(allocated_p7).at("child").as_object().at("node_id")));
+    REQUIRE(p7_node.has_value());
+
+    // Three reservations: world 10 reserved, p7 5 -> settle 4, world 6 -> release.
+    const auto reserved_world = body_at(
+        api.post(sub("/reserve"),
+                 BudgetApiFixture::reserve_body(*world_node, 10, pg->next_id<CommandId>()),
+                 "budget-owner-reply"),
+        200);
+    const auto world_reserved_id = bg::BudgetReservationId::from_string(jstr(
+        effect_of(reserved_world).at("reservation").as_object().at("reservation_id")));
+    REQUIRE(world_reserved_id.has_value());
+    const auto reserved_p7 = body_at(
+        api.post(sub("/reserve"),
+                 BudgetApiFixture::reserve_body(*p7_node, 5, pg->next_id<CommandId>()),
+                 "budget-owner-reply"),
+        200);
+    const auto p7_reserved_id = bg::BudgetReservationId::from_string(jstr(
+        effect_of(reserved_p7).at("reservation").as_object().at("reservation_id")));
+    REQUIRE(p7_reserved_id.has_value());
+    const auto settled_p7 = body_at(
+        api.post(sub("/reservations/" + p7_reserved_id->str() + "/settle"),
+                 BudgetApiFixture::settle_body(4, pg->next_id<CommandId>()),
+                 "budget-owner-reply"),
+        200);
+    CHECK(jstr(effect_of(settled_p7).at("reservation").as_object().at("state")) == "settled");
+    CHECK(number(effect_of(settled_p7).at("node").as_object().at("consumed")) == 4);
+    const auto released_world = body_at(
+        api.post(sub("/reserve"),
+                 BudgetApiFixture::reserve_body(*world_node, 6, pg->next_id<CommandId>()),
+                 "budget-owner-reply"),
+        200);
+    const auto world_released_id = bg::BudgetReservationId::from_string(jstr(
+        effect_of(released_world).at("reservation").as_object().at("reservation_id")));
+    REQUIRE(world_released_id.has_value());
+    body_at(api.post(sub("/reservations/" + world_released_id->str() + "/release"),
+                     BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                     "budget-owner-reply"),
+            200);
+
+    // ── Escrow transfer: p7 (root child) -> p3 (world child), 5 unused units ──
+    const auto transfer_body = [&](bg::BudgetNodeId source, bg::BudgetNodeId target,
+                                   std::int64_t amount, const CommandId& command) {
+        return bj::object{{"source_node", source.str()},
+                          {"target_node", target.str()},
+                          {"amount", amount},
+                          {"command", command.str()}};
+    };
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*p7_node, *p3_node, 5, pg->next_id<CommandId>()),
+                           "budget-owner-read"),
+                  403, "insufficient_scope");
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*p7_node, *p3_node, 5, pg->next_id<CommandId>()),
+                           "budget-owner-reply"),
+                  403, "insufficient_scope");
+    const auto transfer_cmd = pg->next_id<CommandId>();
+    const auto transfer_request = transfer_body(*p7_node, *p3_node, 5, transfer_cmd);
+    const auto transferred = body_at(
+        api.post(sub("/transfers"), transfer_request, "budget-owner-admin"), 200);
+    CHECK(jstr(transferred.at("state")) == "transferred");
+    CHECK_FALSE(transferred.at("replayed").as_bool());
+    const auto& transfer_effect = effect_of(transferred);
+    CHECK(jstr(transfer_effect.at("source").as_object().at("node_id")) == p7_node->str());
+    CHECK(number(transfer_effect.at("source").as_object().at("limit")) == 15);
+    CHECK(number(transfer_effect.at("source").as_object().at("consumed")) == 4);
+    CHECK(jstr(transfer_effect.at("target").as_object().at("node_id")) == p3_node->str());
+    CHECK(number(transfer_effect.at("target").as_object().at("limit")) == 35);
+    REQUIRE(transfer_effect.at("entries").as_array().size() == 4);
+    const auto& transfer_entries = transfer_effect.at("entries").as_array();
+    CHECK(jstr(transfer_entries[0].as_object().at("node_id")) == p7_node->str());
+    CHECK(jstr(transfer_entries[0].as_object().at("kind")) == "transfer_out");
+    CHECK(number(transfer_entries[0].as_object().at("limit_delta")) == -5);
+    CHECK(jstr(transfer_entries[1].as_object().at("node_id")) == p3_node->str());
+    CHECK(jstr(transfer_entries[1].as_object().at("kind")) == "transfer_in");
+    CHECK(number(transfer_entries[1].as_object().at("limit_delta")) == 5);
+    CHECK(jstr(transfer_entries[2].as_object().at("node_id")) == root_node->str());
+    CHECK(jstr(transfer_entries[2].as_object().at("kind")) == "transfer_out");
+    CHECK(number(transfer_entries[2].as_object().at("allocated_delta")) == -5);
+    CHECK(jstr(transfer_entries[3].as_object().at("node_id")) == world_node->str());
+    CHECK(jstr(transfer_entries[3].as_object().at("kind")) == "transfer_in");
+    CHECK(number(transfer_entries[3].as_object().at("allocated_delta")) == 5);
+
+    const auto transfer_replay = body_at(
+        api.post(sub("/transfers"), transfer_request, "budget-owner-admin"), 200);
+    CHECK(transfer_replay.at("replayed").as_bool());
+    CHECK(jstr(effect_of(transfer_replay).at("source").as_object().at("node_id")) ==
+          p7_node->str());
+    CHECK(number(effect_of(transfer_replay).at("source").as_object().at("limit")) == 15);
+    REQUIRE(effect_of(transfer_replay).at("entries").as_array().size() == 4);
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*p7_node, *p3_node, 6, transfer_cmd),
+                           "budget-owner-admin"),
+                  409, "budget.identity_conflict");
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*root_node, *p3_node, 1, pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  400, "budget.invalid_transfer");
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*world_node, *p3_node, 1, pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  400, "budget.invalid_transfer");
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*p7_node, *p7_node, 1, pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  400, "budget.invalid_transfer");
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*p7_node, *p3_node, 0, pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  400, "budget.invalid_amount");
+    // world available after the transfer is 50 - 35 - 10 reserved = 5; 6 would overfund
+    // the target's parent even though the source still has 11 available.
+    require_error(api.post(sub("/transfers"),
+                           transfer_body(*p7_node, *p3_node, 6, pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  409, "budget.insufficient_available");
+
+    // ── Reservation audit over HTTP ──────────────────────────────────────────
+    require_error(api.get(sub("/reservations"), "budget-owner-reply"), 403,
+                  "insufficient_scope");
+    const auto reservations = body_at(
+        api.get(sub("/reservations"), "budget-owner-read"), 200);
+    CHECK(jstr(reservations.at("tenant")) == api.tenant.str());
+    CHECK(jstr(reservations.at("unit")) == credit);
+    REQUIRE(reservations.at("reservations").as_array().size() == 3);
+    CHECK_FALSE(reservations.at("truncated").as_bool());
+    bool saw_reserved = false;
+    bool saw_settled = false;
+    bool saw_released = false;
+    for (const auto& item : reservations.at("reservations").as_array()) {
+        const auto& row = item.as_object();
+        const auto state = jstr(row.at("state"));
+        if (state == "reserved") saw_reserved = true;
+        if (state == "settled") {
+            saw_settled = true;
+            CHECK(number(row.at("settled_amount")) == 4);
+        }
+        if (state == "released") {
+            saw_released = true;
+            CHECK(row.at("settled_amount").is_null());
+        }
+    }
+    CHECK(saw_reserved);
+    CHECK(saw_settled);
+    CHECK(saw_released);
+
+    const auto filtered_settled = body_at(
+        api.get(sub("/reservations") + "?state=settled&node=" + p7_node->str(),
+                "budget-owner-read"),
+        200);
+    REQUIRE(filtered_settled.at("reservations").as_array().size() == 1);
+    CHECK(jstr(filtered_settled.at("reservations").as_array()[0].as_object().at(
+                   "reservation_id")) == p7_reserved_id->str());
+    const auto filtered_node = body_at(
+        api.get(sub("/reservations") + "?node=" + world_node->str(), "budget-owner-read"),
+        200);
+    REQUIRE(filtered_node.at("reservations").as_array().size() == 2);
+
+    const auto first_page = body_at(
+        api.get(sub("/reservations") + "?limit=1", "budget-owner-read"), 200);
+    CHECK(first_page.at("truncated").as_bool());
+    REQUIRE(first_page.at("reservations").as_array().size() == 1);
+    const std::string first_id =
+        jstr(first_page.at("reservations").as_array()[0].as_object().at("reservation_id"));
+    const auto second_page = body_at(
+        api.get(sub("/reservations") + "?limit=1&after_reservation=" + first_id,
+                "budget-owner-read"),
+        200);
+    REQUIRE(second_page.at("reservations").as_array().size() == 1);
+    CHECK(jstr(second_page.at("reservations").as_array()[0].as_object().at(
+                   "reservation_id")) != first_id);
+
+    require_error(api.get(sub("/reservations") + "?state=bogus", "budget-owner-read"),
+                  400, "validation_failed");
+    require_error(api.get(sub("/reservations") + "?limit=0", "budget-owner-read"), 400,
+                  "validation_failed");
+    require_error(api.get(sub("/reservations") + "?limit=257", "budget-owner-read"), 400,
+                  "validation_failed");
+    require_error(api.get(sub("/reservations") + "?node=not-a-ulid", "budget-owner-read"),
+                  400, "validation_failed");
+    require_error(api.get(sub("/reservations") + "?after_reservation=not-a-ulid",
+                           "budget-owner-read"),
+                  400, "validation_failed");
+    require_error(api.get(sub("/reservations"), "budget-limited-read"), 403,
+                  "budget.permission_denied");
+
+    // ── Period report over HTTP ──────────────────────────────────────────────
+    require_error(api.get(sub("/report"), "budget-owner-reply"), 403,
+                  "insufficient_scope");
+    const auto report_body = body_at(api.get(sub("/report"), "budget-owner-read"), 200);
+    CHECK(jstr(report_body.at("tenant")) == api.tenant.str());
+    CHECK(jstr(report_body.at("unit")) == credit);
+    const auto& report = report_body.at("report").as_object();
+    CHECK(jstr(report.at("state")) == "open");
+    CHECK(number(report.at("revision")) == 1);
+    CHECK(number(report.at("node_count")) == 4);
+    CHECK(number(report.at("limit_total")) == 200);
+    CHECK(number(report.at("allocated_total")) == 100);
+    CHECK(number(report.at("consumed_total")) == 4);
+    CHECK(number(report.at("reserved_total")) == 10);
+    CHECK(number(report.at("available_total")) == 86);
+    CHECK(number(report.at("entries_scanned")) == 16);
+    CHECK(report.at("reconciled").as_bool());
+    bool saw_transfer_out = false;
+    bool saw_transfer_in = false;
+    for (const auto& item : report.at("entry_totals").as_array()) {
+        const auto& total = item.as_object();
+        if (jstr(total.at("kind")) == "transfer_out") {
+            saw_transfer_out = true;
+            CHECK(number(total.at("count")) == 2);
+            CHECK(number(total.at("amount")) == 10);
+        }
+        if (jstr(total.at("kind")) == "transfer_in") {
+            saw_transfer_in = true;
+            CHECK(number(total.at("count")) == 2);
+            CHECK(number(total.at("amount")) == 10);
+        }
+    }
+    CHECK(saw_transfer_out);
+    CHECK(saw_transfer_in);
+    require_error(api.get(api.period_sub(credit, 2, "/report"), "budget-owner-read"), 404,
+                  "budget.period_not_found");
+    require_error(api.get(sub("/report"), "budget-limited-read"), 403,
+                  "budget.permission_denied");
+    // Usage unchanged and still reconciled for the moved nodes.
+    for (const auto node : {*root_node, *world_node, *p3_node, *p7_node}) {
+        const auto usage = body_at(
+            api.get(sub("/usage") + "?node=" + node.str(), "budget-owner-read"), 200);
+        CHECK(usage.at("usage").as_object().at("reconciled").as_bool());
+    }
+    // Sanity: the period path itself is unaffected by the new sub-resources.
+    CHECK(jstr(body_at(api.get(p1, "budget-owner-read"), 200).at("period").as_object().at(
+                   "state")) == "open");
+}
+
 TEST_CASE("F4 budget endpoints fail closed without a budget store",
           "[integration][api][cell][budget]") {
     auto pg = world_pg::open_world_fixture();
@@ -977,4 +1261,15 @@ TEST_CASE("F4 budget endpoints fail closed without a budget store",
                                                        pg->next_id<CommandId>()),
                            "budget-owner-admin"),
                   503, "budget.unavailable");
+    require_error(api.post(api.period_sub(unit, 1, "/transfers"),
+                           bj::object{{"source_node", pg->next_id<bg::BudgetNodeId>().str()},
+                                      {"target_node", pg->next_id<bg::BudgetNodeId>().str()},
+                                      {"amount", 1},
+                                      {"command", pg->next_id<CommandId>().str()}},
+                           "budget-owner-admin"),
+                  503, "budget.unavailable");
+    require_error(api.get(api.period_sub(unit, 1, "/reservations"), "budget-owner-read"),
+                  503, "budget.unavailable");
+    require_error(api.get(api.period_sub(unit, 1, "/report"), "budget-owner-read"), 503,
+                  "budget.unavailable");
 }

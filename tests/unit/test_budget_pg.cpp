@@ -11,6 +11,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <barrier>
 #include <cstdint>
 #include <memory>
@@ -168,6 +169,42 @@ struct BudgetHarness {
         request.amount = amount;
         request.identity = identity(tenant, actor, budget_action_reclaim);
         request.digest = digest_reclaim_budget(request).value();
+        return request;
+    }
+
+    TransferBudgetRequest transfer_request(cell::TenantId tenant, PrincipalId actor,
+                                           std::uint64_t period_no, BudgetNodeId source,
+                                           BudgetNodeId target, std::int64_t amount) {
+        TransferBudgetRequest request;
+        request.tenant = tenant;
+        request.unit = kUnit;
+        request.period_no = period_no;
+        request.source_node = source;
+        request.target_node = target;
+        request.amount = amount;
+        request.identity = identity(tenant, actor, budget_action_transfer);
+        request.digest = digest_transfer_budget(request).value();
+        return request;
+    }
+
+    ListBudgetReservationsRequest list_reservations_request(cell::TenantId tenant,
+                                                            PrincipalId actor,
+                                                            std::uint64_t period_no) {
+        ListBudgetReservationsRequest request;
+        request.tenant = tenant;
+        request.unit = kUnit;
+        request.period_no = period_no;
+        request.actor = actor;
+        return request;
+    }
+
+    BudgetPeriodReportRequest period_report_request(cell::TenantId tenant, PrincipalId actor,
+                                                    std::uint64_t period_no) {
+        BudgetPeriodReportRequest request;
+        request.tenant = tenant;
+        request.unit = kUnit;
+        request.period_no = period_no;
+        request.actor = actor;
         return request;
     }
 
@@ -426,6 +463,12 @@ TEST_CASE("F4 budget PostgreSQL gates schema 0020, opens a period once and repla
     CHECK(world_pg::count_rows(fixture->conn,
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 20 "
         "AND candidate = '0020_budget'") == 1);
+    CHECK(world_pg::count_rows(fixture->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 22 "
+        "AND candidate = '0022_budget_transfer'") == 1);
+    CHECK(world_pg::count_rows(fixture->conn,
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = 'oly_cell' "
+        "AND indexname = 'budget_reservations_audit'") == 1);
     CHECK(world_pg::count_rows(fixture->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('budget_periods','budget_nodes',"
@@ -2281,4 +2324,485 @@ TEST_CASE("F4 budget PostgreSQL bounds every page and keyset cursor",
     usage_request.actor = harness.new_id<PrincipalId>();
     require_error(harness.store->usage(usage_request), "budget.permission_denied",
                   "usage without read");
+}
+
+TEST_CASE("F4 budget PostgreSQL transfers unused capacity between disjoint subtrees",
+          "[integration][cell_pg][budget]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    BudgetHarness harness{*fixture};
+
+    const auto ledger = open_ledger(harness);
+    const BudgetNodeId root_id = ledger.opened.root.node_id;
+    fund(harness, ledger, 1000);
+
+    // Tree: root(1000) -> world(400) -> {p11(150), p12(100)}; root -> p22(200).
+    auto world_ref_value = world_ref(harness);
+    auto allocated_world = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         root_id, world_ref_value, 400)),
+        "allocate world");
+    const BudgetNodeId world_id = allocated_world.child.node_id;
+    auto allocated_p11 = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         world_id, partition_ref(11), 150)),
+        "allocate p11");
+    const BudgetNodeId p11_id = allocated_p11.child.node_id;
+    auto allocated_p12 = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         world_id, partition_ref(12), 100)),
+        "allocate p12");
+    const BudgetNodeId p12_id = allocated_p12.child.node_id;
+    auto allocated_p22 = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         root_id, partition_ref(22), 200)),
+        "allocate p22");
+    const BudgetNodeId p22_id = allocated_p22.child.node_id;
+
+    // p12 consumes 10 and keeps 25 in flight: neither may ever be moved by a transfer.
+    auto r1 = require_ok(harness.store->reserve(harness.reserve_request(
+                             ledger.tenant, ledger.owner, 1, p12_id, 20)),
+                         "reserve 20 on p12");
+    require_ok(harness.store->settle(harness.settle_request(
+                   ledger.tenant, ledger.owner, 1, r1.reservation.reservation_id, 10)),
+               "settle 10 on p12");
+    require_ok(harness.store->reserve(harness.reserve_request(
+                   ledger.tenant, ledger.owner, 1, p12_id, 25)),
+               "reserve 25 on p12");
+    // p12 available = 100 - 10 consumed - 25 reserved = 65.
+
+    // ── Same-parent transfer: siblings under world net to zero on their parent ──
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p12_id, p11_id, 66)),
+                  "budget.insufficient_available", "transfer beyond p12 available");
+    auto same_request = harness.transfer_request(ledger.tenant, ledger.owner, 1, p12_id,
+                                                 p11_id, 65);
+    auto same = require_ok(harness.store->transfer(same_request), "same-parent transfer");
+    CHECK_FALSE(same.replayed);
+    CHECK(same.source.node_id == p12_id);
+    CHECK(same.source.limit_amount == 35);
+    CHECK(same.source.allocated_out == 0);
+    CHECK(same.source.consumed == 10);
+    CHECK(same.source.reserved == 25);
+    CHECK(budget_node_available(same.source) == 0);
+    CHECK(same.target.node_id == p11_id);
+    CHECK(same.target.limit_amount == 215);
+    CHECK(same.target.allocated_out == 0);
+    CHECK(same.target.consumed == 0);
+    CHECK(same.target.reserved == 0);
+    require_ok(harness.store->get_node(GetBudgetNodeRequest{ledger.tenant, kUnit, 1,
+                                                            world_id, ledger.owner}),
+               "world after same-parent transfer");
+    REQUIRE(same.entries.size() == 2);
+    CHECK(same.entries[0].node_id == p12_id);
+    CHECK(same.entries[0].kind == BudgetEntryKind::transfer_out);
+    CHECK(same.entries[0].amount == 65);
+    CHECK(same.entries[0].limit_delta == -65);
+    CHECK(same.entries[0].allocated_out_delta == 0);
+    CHECK(same.entries[0].limit_after == 35);
+    CHECK(same.entries[0].reserved_after == 25);
+    CHECK(same.entries[1].node_id == p11_id);
+    CHECK(same.entries[1].kind == BudgetEntryKind::transfer_in);
+    CHECK(same.entries[1].amount == 65);
+    CHECK(same.entries[1].limit_delta == 65);
+    CHECK(same.entries[1].limit_after == 215);
+
+    // Replay re-reads the same heads and journal rows; same key with a different
+    // semantic payload is an identity conflict.
+    auto same_replay = require_ok(harness.store->transfer(same_request), "replay transfer");
+    CHECK(same_replay.replayed);
+    CHECK(same_replay.source == same.source);
+    CHECK(same_replay.target == same.target);
+    REQUIRE(same_replay.entries.size() == same.entries.size());
+    for (std::size_t i = 0; i < same.entries.size(); ++i) {
+        CHECK(same_replay.entries[i] == same.entries[i]);
+    }
+    auto same_conflict = same_request;
+    same_conflict.amount = 10;
+    same_conflict.digest = digest_transfer_budget(same_conflict).value();
+    require_error(harness.store->transfer(same_conflict), "budget.identity_conflict",
+                  "transfer command digest conflict");
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p12_id, p11_id, 0)),
+                  "budget.invalid_amount", "zero transfer");
+
+    // ── Different-parent transfer: both parents move allocated_out ──────────────
+    auto cross_request = harness.transfer_request(ledger.tenant, ledger.owner, 1, p22_id,
+                                                  p11_id, 60);
+    auto cross = require_ok(harness.store->transfer(cross_request), "cross-parent transfer");
+    CHECK_FALSE(cross.replayed);
+    CHECK(cross.source.node_id == p22_id);
+    CHECK(cross.source.limit_amount == 140);
+    CHECK(cross.source.allocated_out == 0);
+    CHECK(cross.target.node_id == p11_id);
+    CHECK(cross.target.limit_amount == 275);
+    REQUIRE(cross.entries.size() == 4);
+    CHECK(cross.entries[0].node_id == p22_id);
+    CHECK(cross.entries[0].kind == BudgetEntryKind::transfer_out);
+    CHECK(cross.entries[0].limit_delta == -60);
+    CHECK(cross.entries[0].allocated_out_delta == 0);
+    CHECK(cross.entries[0].limit_after == 140);
+    CHECK(cross.entries[1].node_id == p11_id);
+    CHECK(cross.entries[1].kind == BudgetEntryKind::transfer_in);
+    CHECK(cross.entries[1].limit_delta == 60);
+    CHECK(cross.entries[1].limit_after == 275);
+    CHECK(cross.entries[2].node_id == root_id);
+    CHECK(cross.entries[2].kind == BudgetEntryKind::transfer_out);
+    CHECK(cross.entries[2].limit_delta == 0);
+    CHECK(cross.entries[2].allocated_out_delta == -60);
+    CHECK(cross.entries[2].allocated_after == 540);
+    CHECK(cross.entries[3].node_id == world_id);
+    CHECK(cross.entries[3].kind == BudgetEntryKind::transfer_in);
+    CHECK(cross.entries[3].limit_delta == 0);
+    CHECK(cross.entries[3].allocated_out_delta == 60);
+    CHECK(cross.entries[3].allocated_after == 310);
+
+    auto cross_replay = require_ok(harness.store->transfer(cross_request),
+                                   "replay cross-parent transfer");
+    CHECK(cross_replay.replayed);
+    CHECK(cross_replay.source == cross.source);
+    CHECK(cross_replay.target == cross.target);
+    REQUIRE(cross_replay.entries.size() == 4);
+    for (std::size_t i = 0; i < cross.entries.size(); ++i) {
+        CHECK(cross_replay.entries[i] == cross.entries[i]);
+    }
+
+    // ── Structural refusals ─────────────────────────────────────────────────────
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, root_id, p11_id, 10)),
+                  "budget.invalid_transfer", "root as source");
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p11_id, root_id, 10)),
+                  "budget.invalid_transfer", "root as target");
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, world_id, p11_id, 10)),
+                  "budget.invalid_transfer", "target inside source subtree");
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p11_id, world_id, 10)),
+                  "budget.invalid_transfer", "source inside target subtree");
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p11_id, p11_id, 10)),
+                  "budget.invalid_transfer", "same endpoint");
+    // p12 has nothing available (consumed + reserved are locked in place).
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p12_id, p11_id, 1)),
+                  "budget.insufficient_available", "consumed/reserved never move");
+    // Target parent (world) has available = 400 - 310 = 90; a 91 transfer would
+    // over-allocate its parent even though the source leaf still has 140 available.
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, ledger.owner, 1, p22_id, p11_id, 91)),
+                  "budget.insufficient_available", "target parent funded check");
+    // A reader cannot move capacity.
+    const auto outsider = harness.new_id<PrincipalId>();
+    require_ok(harness.store->publish_role(harness.publish_role_request(
+                   ledger.tenant, ledger.owner, "auditor",
+                   budget_perm_read | budget_perm_spend, 2)),
+               "publish auditor role");
+    require_ok(harness.store->issue_grant(harness.issue_grant_request(
+                   ledger.tenant, ledger.owner, outsider, "auditor", 1)),
+               "issue auditor grant");
+    require_error(harness.store->transfer(harness.transfer_request(
+                      ledger.tenant, outsider, 1, p22_id, p11_id, 1)),
+                  "budget.permission_denied", "transfer requires allocate permission");
+
+    // ── Usage and period report reconcile every touched head ────────────────────
+    for (const auto node_id : {root_id, world_id, p11_id, p12_id, p22_id}) {
+        auto usage = require_ok(harness.store->usage(harness.usage_request(
+                                    ledger.tenant, ledger.owner, 1, node_id)),
+                                "usage after transfer");
+        CHECK(usage.reconciled);
+    }
+    auto report = require_ok(
+        harness.store->period_report(harness.period_report_request(
+            ledger.tenant, ledger.owner, 1)),
+        "period report after transfer");
+    CHECK(report.state == BudgetPeriodState::open);
+    CHECK(report.revision == 1);
+    CHECK(report.node_count == 5);
+    CHECK(report.limit_total == 1850);
+    CHECK(report.allocated_total == 850);
+    CHECK(report.consumed_total == 10);
+    CHECK(report.reserved_total == 25);
+    CHECK(report.available_total == 965);
+    CHECK(report.entries_scanned == 18);
+    CHECK(report.reconciled);
+    const auto report_total = [&](BudgetEntryKind kind) -> const BudgetEntryKindTotal* {
+        for (const auto& total : report.entry_totals) {
+            if (total.kind == kind) return &total;
+        }
+        return nullptr;
+    };
+    const auto* transfer_out_total = report_total(BudgetEntryKind::transfer_out);
+    REQUIRE(transfer_out_total != nullptr);
+    CHECK(transfer_out_total->count == 3);
+    CHECK(transfer_out_total->amount == 185);
+    const auto* transfer_in_total = report_total(BudgetEntryKind::transfer_in);
+    REQUIRE(transfer_in_total != nullptr);
+    CHECK(transfer_in_total->count == 3);
+    CHECK(transfer_in_total->amount == 185);
+    const auto* allocate_total = report_total(BudgetEntryKind::allocate);
+    REQUIRE(allocate_total != nullptr);
+    CHECK(allocate_total->count == 8);
+    CHECK(allocate_total->amount == 1700);
+
+    // ── Reclaim of a parent node is bounded by its own available remainder ──────
+    // world: limit 400, allocated_out 310 -> only 90 may move back to root. Under the
+    // old limit - consumed - reserved rule this would have over-claimed 400.
+    require_error(harness.store->reclaim(harness.reclaim_request(
+                      ledger.tenant, ledger.owner, 1, world_id, 91)),
+                  "budget.insufficient_available", "reclaim parent beyond available");
+    auto reclaimed_world = require_ok(harness.store->reclaim(harness.reclaim_request(
+                                          ledger.tenant, ledger.owner, 1, world_id, 90)),
+                                      "reclaim parent available remainder");
+    CHECK(reclaimed_world.child.node_id == world_id);
+    CHECK(reclaimed_world.child.limit_amount == 310);
+    CHECK(reclaimed_world.child.allocated_out == 310);
+    CHECK(budget_node_available(reclaimed_world.child) == 0);
+    CHECK(reclaimed_world.parent.node_id == root_id);
+    CHECK(reclaimed_world.parent.allocated_out == 450);
+    CHECK(reclaimed_world.parent.limit_amount == 1000);
+    REQUIRE(reclaimed_world.entries.size() == 2);
+    CHECK(reclaimed_world.entries[0].kind == BudgetEntryKind::reclaim);
+    CHECK(reclaimed_world.entries[0].limit_delta == -90);
+    CHECK(reclaimed_world.entries[1].kind == BudgetEntryKind::reclaim);
+    CHECK(reclaimed_world.entries[1].allocated_out_delta == -90);
+    for (const auto node_id : {root_id, world_id}) {
+        auto usage = require_ok(harness.store->usage(harness.usage_request(
+                                    ledger.tenant, ledger.owner, 1, node_id)),
+                                "usage after parent reclaim");
+        CHECK(usage.reconciled);
+    }
+    auto report_after_reclaim = require_ok(
+        harness.store->period_report(harness.period_report_request(
+            ledger.tenant, ledger.owner, 1)),
+        "report after parent reclaim");
+    CHECK(report_after_reclaim.reconciled);
+    CHECK(report_after_reclaim.limit_total == 1760);
+    CHECK(report_after_reclaim.allocated_total == 760);
+    CHECK(report_after_reclaim.entries_scanned == 20);
+}
+
+TEST_CASE("F4 budget PostgreSQL audits reservations and reports period reconciliation",
+          "[integration][cell_pg][budget]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    BudgetHarness harness{*fixture};
+
+    const auto ledger = open_ledger(harness);
+    const BudgetNodeId root_id = ledger.opened.root.node_id;
+    fund(harness, ledger, 600);
+    auto allocated_world = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         root_id, world_ref(harness), 400)),
+        "allocate world");
+    const BudgetNodeId world_id = allocated_world.child.node_id;
+    auto allocated_leaf = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         world_id, principal_ref(harness), 120)),
+        "allocate leaf");
+    const BudgetNodeId leaf_id = allocated_leaf.child.node_id;
+    auto allocated_part = require_ok(
+        harness.store->allocate(harness.allocate_request(ledger.tenant, ledger.owner, 1,
+                                                         root_id, partition_ref(33), 150)),
+        "allocate partition");
+    const BudgetNodeId part_id = allocated_part.child.node_id;
+
+    auto r1 = require_ok(harness.store->reserve(harness.reserve_request(
+                             ledger.tenant, ledger.owner, 1, leaf_id, 50)),
+                         "reserve r1");
+    auto r2 = require_ok(harness.store->reserve(harness.reserve_request(
+                             ledger.tenant, ledger.owner, 1, leaf_id, 30)),
+                         "reserve r2");
+    require_ok(harness.store->settle(harness.settle_request(
+                   ledger.tenant, ledger.owner, 1, r2.reservation.reservation_id, 20)),
+               "settle r2");
+    auto r3 = require_ok(harness.store->reserve(harness.reserve_request(
+                             ledger.tenant, ledger.owner, 1, part_id, 40)),
+                         "reserve r3");
+    require_ok(harness.store->release(harness.release_request(
+                   ledger.tenant, ledger.owner, 1, r3.reservation.reservation_id)),
+               "release r3");
+    auto r4 = require_ok(harness.store->reserve(harness.reserve_request(
+                             ledger.tenant, ledger.owner, 1, leaf_id, 10)),
+                         "reserve r4");
+
+    std::vector<BudgetReservationId> expected_ids{
+        r1.reservation.reservation_id, r2.reservation.reservation_id,
+        r3.reservation.reservation_id, r4.reservation.reservation_id};
+    std::sort(expected_ids.begin(), expected_ids.end());
+
+    // ── Reservation audit: ordered keyset, filters and truncation ───────────────
+    auto first = require_ok(
+        harness.store->list_reservations(harness.list_reservations_request(
+            ledger.tenant, ledger.owner, 1)),
+        "list all reservations");
+    CHECK_FALSE(first.truncated);
+    REQUIRE(first.reservations.size() == 4);
+    for (std::size_t i = 0; i < expected_ids.size(); ++i) {
+        CHECK(first.reservations[i].reservation_id == expected_ids[i]);
+    }
+    auto page_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    page_request.limit = 2;
+    auto page_one = require_ok(harness.store->list_reservations(page_request),
+                               "reservations page one");
+    CHECK(page_one.truncated);
+    REQUIRE(page_one.reservations.size() == 2);
+    CHECK(page_one.reservations[0].reservation_id == expected_ids[0]);
+    CHECK(page_one.reservations[1].reservation_id == expected_ids[1]);
+    page_request.after_reservation = page_one.reservations.back().reservation_id;
+    auto page_two = require_ok(harness.store->list_reservations(page_request),
+                               "reservations page two");
+    CHECK_FALSE(page_two.truncated);
+    REQUIRE(page_two.reservations.size() == 2);
+    CHECK(page_two.reservations[0].reservation_id == expected_ids[2]);
+    CHECK(page_two.reservations[1].reservation_id == expected_ids[3]);
+    page_request.after_reservation = page_two.reservations.back().reservation_id;
+    auto page_three = require_ok(harness.store->list_reservations(page_request),
+                                 "reservations page three");
+    CHECK_FALSE(page_three.truncated);
+    CHECK(page_three.reservations.empty());
+
+    auto reserved_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    reserved_request.state = BudgetReservationState::reserved;
+    auto reserved_page = require_ok(harness.store->list_reservations(reserved_request),
+                                    "reserved reservations");
+    REQUIRE(reserved_page.reservations.size() == 2);
+    std::vector<BudgetReservationId> expected_reserved{
+        r1.reservation.reservation_id, r4.reservation.reservation_id};
+    std::sort(expected_reserved.begin(), expected_reserved.end());
+    CHECK(reserved_page.reservations[0].reservation_id == expected_reserved[0]);
+    CHECK(reserved_page.reservations[1].reservation_id == expected_reserved[1]);
+    auto settled_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    settled_request.state = BudgetReservationState::settled;
+    auto settled_page = require_ok(harness.store->list_reservations(settled_request),
+                                   "settled reservations");
+    REQUIRE(settled_page.reservations.size() == 1);
+    CHECK(settled_page.reservations[0].reservation_id == r2.reservation.reservation_id);
+    CHECK(settled_page.reservations[0].settled_amount == std::optional<std::int64_t>{20});
+    auto released_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    released_request.state = BudgetReservationState::released;
+    auto released_page = require_ok(harness.store->list_reservations(released_request),
+                                    "released reservations");
+    REQUIRE(released_page.reservations.size() == 1);
+    CHECK(released_page.reservations[0].reservation_id == r3.reservation.reservation_id);
+    auto leaf_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    leaf_request.node = leaf_id;
+    auto leaf_page = require_ok(harness.store->list_reservations(leaf_request),
+                                "leaf reservations");
+    REQUIRE(leaf_page.reservations.size() == 3);
+    auto empty_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    empty_request.node = part_id;
+    empty_request.state = BudgetReservationState::reserved;
+    auto empty_page = require_ok(harness.store->list_reservations(empty_request),
+                                 "combined filter");
+    CHECK(empty_page.reservations.empty());
+    CHECK_FALSE(empty_page.truncated);
+
+    auto bound_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    bound_request.limit = 0;
+    require_error(harness.store->list_reservations(bound_request), "budget.invalid_page",
+                  "reservation page zero");
+    bound_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    bound_request.limit = max_budget_reservation_page + 1;
+    require_error(harness.store->list_reservations(bound_request), "budget.invalid_page",
+                  "reservation page above bound");
+    bound_request = harness.list_reservations_request(ledger.tenant, ledger.owner, 1);
+    bound_request.after_reservation = BudgetReservationId{};
+    require_error(harness.store->list_reservations(bound_request), "budget.invalid_cursor",
+                  "reservation nil cursor");
+    auto denied_request = harness.list_reservations_request(
+        ledger.tenant, harness.new_id<PrincipalId>(), 1);
+    require_error(harness.store->list_reservations(denied_request),
+                  "budget.permission_denied", "reservation audit needs read");
+
+    // ── Period report: bounded totals across every head and journal entry ───────
+    auto report = require_ok(
+        harness.store->period_report(harness.period_report_request(
+            ledger.tenant, ledger.owner, 1)),
+        "period report");
+    CHECK(report.tenant == ledger.tenant);
+    CHECK(report.unit == std::string{kUnit});
+    CHECK(report.period_no == 1);
+    CHECK(report.state == BudgetPeriodState::open);
+    CHECK(report.revision == 1);
+    CHECK(report.node_count == 4);
+    CHECK(report.limit_total == 1270);
+    CHECK(report.allocated_total == 670);
+    CHECK(report.consumed_total == 20);
+    CHECK(report.reserved_total == 60);
+    CHECK(report.available_total == 520);
+    CHECK(report.entries_scanned == 13);
+    CHECK(report.reconciled);
+    const auto report_total = [&](BudgetEntryKind kind) -> const BudgetEntryKindTotal* {
+        for (const auto& total : report.entry_totals) {
+            if (total.kind == kind) return &total;
+        }
+        return nullptr;
+    };
+    const auto* reserve_total = report_total(BudgetEntryKind::reserve);
+    REQUIRE(reserve_total != nullptr);
+    CHECK(reserve_total->count == 4);
+    CHECK(reserve_total->amount == 130);
+    const auto* settle_total = report_total(BudgetEntryKind::settle);
+    REQUIRE(settle_total != nullptr);
+    CHECK(settle_total->count == 1);
+    CHECK(settle_total->amount == 20);
+    const auto* release_total = report_total(BudgetEntryKind::release);
+    REQUIRE(release_total != nullptr);
+    CHECK(release_total->count == 1);
+    CHECK(release_total->amount == 40);
+    const auto* allocate_total = report_total(BudgetEntryKind::allocate);
+    REQUIRE(allocate_total != nullptr);
+    CHECK(allocate_total->count == 6);
+    CHECK(allocate_total->amount == 1340);
+
+    require_error(harness.store->period_report(harness.period_report_request(
+                      ledger.tenant, ledger.owner, 2)),
+                  "budget.period_not_found", "report missing period");
+    auto report_denied = harness.period_report_request(
+        ledger.tenant, harness.new_id<PrincipalId>(), 1);
+    require_error(harness.store->period_report(report_denied), "budget.permission_denied",
+                  "report needs read");
+
+    // Offset two heads by +1 / -1: aggregate totals stay equal to the journal, but
+    // per-node agreement breaks, so the report must still refuse to reconcile.
+    world_pg::Args bump_world;
+    bump_world.id(ledger.tenant);
+    bump_world.add(kUnit);
+    bump_world.integer(1);
+    bump_world.id(world_id);
+    world_pg::Args bump_leaf;
+    bump_leaf.id(ledger.tenant);
+    bump_leaf.add(kUnit);
+    bump_leaf.integer(1);
+    bump_leaf.id(leaf_id);
+    cell_pg::sql(fixture->conn,
+        "UPDATE oly_cell.budget_nodes SET limit_amount = limit_amount + 1, "
+        "revision = revision + 1 WHERE tenant_id = $1 AND unit = $2 AND period_no = $3 "
+        "AND node_id = $4", bump_world);
+    cell_pg::sql(fixture->conn,
+        "UPDATE oly_cell.budget_nodes SET limit_amount = limit_amount - 1, "
+        "revision = revision + 1 WHERE tenant_id = $1 AND unit = $2 AND period_no = $3 "
+        "AND node_id = $4", bump_leaf);
+    auto tampered = require_ok(
+        harness.store->period_report(harness.period_report_request(
+            ledger.tenant, ledger.owner, 1)),
+        "report after offsetting tamper");
+    CHECK(tampered.limit_total == report.limit_total);
+    CHECK(tampered.available_total == report.available_total);
+    CHECK_FALSE(tampered.reconciled);
+    auto world_usage = require_ok(harness.store->usage(harness.usage_request(
+                                      ledger.tenant, ledger.owner, 1, world_id)),
+                                  "world usage after tamper");
+    CHECK_FALSE(world_usage.reconciled);
+    auto leaf_usage = require_ok(harness.store->usage(harness.usage_request(
+                                     ledger.tenant, ledger.owner, 1, leaf_id)),
+                                 "leaf usage after tamper");
+    CHECK_FALSE(leaf_usage.reconciled);
+    auto root_usage = require_ok(harness.store->usage(harness.usage_request(
+                                     ledger.tenant, ledger.owner, 1, root_id)),
+                                 "root usage unaffected by leaf tamper");
+    CHECK(root_usage.reconciled);
 }

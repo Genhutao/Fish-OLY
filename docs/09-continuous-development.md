@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-19。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2/§8.1.3 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-20。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2/§8.1.3 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -59,6 +59,19 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - 尚未覆盖：会话内容事实的 checkpoint 复制与跨分区/跨 Cell fork 共置协议、持久导演暂停/冻结/单步/调速/注入/撤回命令、切点 GC 与保留到期执行、时间线实时订阅与端到端性能基准；本切片不改变 N2–N5 未完成状态。
 - **定向验证**：纯领域 `[timeline]` 36 个用例/599 条断言通过（节点/链/摘要/ID/水位/链→lineage 复现 `replay_chain`/`memory_visible`）；真实 PostgreSQL `[integration][cell_pg][timeline]` 8 个用例/1657 条断言通过（迁移 0021、register/advance/fork/discard/rollback、切点/pin 双连接并发、重启读回、重放与异摘要冲突、直接 SQL 篡改拒绝）；HTTP + PG `[integration][api][cell][timeline]` 5 个用例/956 条断言通过（完整图操作、切点与保留、scope 门禁、`include_ancestors` 记忆祖先/旁支/跨 owner 隔离、未配置存储 fail closed）；完整 Release CTest 18/18（174.14 s，无 SKIP）通过；运行角色脚本 7/7 与逻辑恢复 9/9（迁移 1–21、4 张时间线表空表核对）通过。
 
+## 2026-12-20 F4 边界增量：跨子树划拨、预留审计与账期报表实施记录
+
+本切片在 F4 主切片上补齐预算树内部跨分区/跨子树额度调拨原语、在途预留审计读面和账期级对账报表，并修正回收上界缺陷；schema 0022 仅扩宽分录种类约束并新增审计索引，无新表、无新权限位、无第二套写协议。决策与接口契约见 07 §8.1.7（`D-BUD-7..10`），路线见 08。
+
+- 新增 `budget.transfer`（要求 `allocate` 权限与账期 `open`）：在同一 `(tenant, unit, period_no)` 树内把未用额度从 `source_node` 移到 `target_node`，两端均非根、互不相同且无祖先-后代关系（递归 CTE 在行锁下校验）。源 `limit` 减、目标 `limit` 加；父节点不同时源父 `allocated_out` 减、目标父 `allocated_out` 加（分别校验源端可用额与目标父可用额），同父时父行净变化为零、不写父分录；两端 `allocated_out`/`consumed`/`reserved` 永不移动。提交事务按 `node_id` 字节序一次性锁定至多四个节点，与 allocate/reclaim 共用固定锁序。
+- 分录词汇扩展 `transfer_out`/`transfer_in`：端点与（跨父时的）父节点各写一条不可变分录，命令内序号固定 0..3（源、目标、源父、目标父）；快照触发器继续强制四条 `*_after` 等于当前 head。摘要分别绑定 `source_node` 与 `target_node`（交换方向即不同命令）；同命令同摘要重放返回当前 head 与原分录证据并 `replayed=true`，异摘要 `budget.identity_conflict`，COMMIT 缺失回复仍为 `budget.commit_unknown` → `UnknownCommit`。
+- schema `0022_budget_transfer.sql`：要求迁移 0021，重建 `budget_entries.kind` 约束接纳 `transfer_out`/`transfer_in`（原十种保持有效），新增 `budget_reservations_audit(tenant_id, unit, period_no, reservation_id)` 索引；记录迁移行 22。`PostgresBudgetStore::open` 门禁提升为迁移 22；运行角色脚本要求迁移 22（8 张预算表授权不变，分录仍只读+插入）；逻辑恢复预期迁移 1–22、8 张预算表空表核对。
+- `GET /v1/cell/budget/periods/{unit}/{period}/reservations`（read scope + 预算 `read` 权限）：按 `reservation_id` 键序，支持可选 `state`/`node` 过滤、`limit`（1..256）+ `after_reservation` 独占游标与 `truncated`；未知状态、空游标、越界页在纯领域校验/HTTP 解析处拒绝。`GET .../report`：单事务快照返回账期状态/修订、节点数、head 合计、按种类分录汇总、扫描条目数与 `reconciled`；SQL 溢出守卫使 int64 溢出显式返回 `budget.amount_overflow`。`reconciled=true` 同时要求会计分录合计等于 head 合计，且每个节点的增量合计与最新快照均等于其 head（两个节点以相反方向被直接 SQL 改动、总账仍一致时依然 `reconciled=false`）。缺失账期 `budget.period_not_found`；未装配预算存储时 fail closed 为 `budget.unavailable`。
+- 回收上界修正：`budget_reclaimable` 返回 `limit - allocated_out - consumed - reserved`（即 `budget_node_available`），不再忽略向下分配。此前对已向下分配子节点的 world 等中间节点，旧实现会按 `limit - consumed - reserved` 声称可回收超出可用余额的额度，并在更新时触发 `node_overcommitted`；现域校验、提交事务与数据库总量不变量一致，父节点越界回收返回 `budget.insufficient_available`，合法可用余额回收成功且账本继续对账。
+- **定向验证**：纯领域 `[budget]` 19 个用例/973 条断言通过（新词汇、划拨摘要/方向与形状校验、预留审计/报表请求校验、含子节点分配的回收上界）；真实 PostgreSQL `[integration][cell_pg][budget]` 13 个用例/3105 条断言通过（迁移 0022 与新索引、同父/跨父划拨与 4 分录、重放/冲突、根/同节点/祖先-后代/目标父可用不足/消费预留锁定/权限拒绝、usage 与 report 对账、父节点回收上界、预留过滤/分页/截断、报表汇总与反向篡改不 reconcile、缺失账期）；真实 HTTP+PG `[integration][api][cell][budget]` 3 个用例/823 条断言通过（`transfers`/`reservations`/`report` 路由、scope 与预算权限门禁、错误状态映射、未装配 fail closed 503）。
+- **回归与脚本**：完整 Release CTest 18/18（316.90 s）通过，保留既有 1 个 OS 符号链接权限跳过（`test_task_handoff_spool`）；运行角色脚本 7/7（真实 PG，要求迁移 22）通过；逻辑恢复 9/9（真实演练迁移 1–22、8 张预算表空表、全行/schema/sequence 对比与负例，46.155 s）通过。首轮全量中新增 PG 用例把两条并发预留 ID 的期望顺序写死为调用顺序，实际按 `reservation_id` 键序返回，已改为按 ULID 排序期望值后复验通过。
+- 尚未覆盖：跨 Cell 搬迁/导入导出协议、订阅/权益到根授信与角色授予的正式装配、预留到期后台收束、预算容量/性能基准；本切片不改变 N2–N5 未完成状态。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -69,6 +82,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | F2 · 场景/共处/在场 | schema 0018 与 `src/scene` 已落地；真实 PG/HTTP 覆盖控制面、心跳/TTL/并发/重放、访客隔离、消息序号/分页与事实流不变性；`[scene]` 13/2,709、`[world]` 19/5,050 通过 | 场景消息实时广播/WS 订阅扇出、跨 Cell/分区搬迁、审核与历史清理、端到端性能基准；不改变 F3–F5、N4–N5 未完成状态 |
 | F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
 | F4 · 预算会计与治理 | `src/budget` 纯领域、schema 0020、`src/budget_pg`、CellService/HTTP 已落地并定向验收：`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538；脚本 7/7 + 逻辑恢复 9/9（迁移 1–20） | 跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束、性能基准；不影响 N2–N5 未完成状态 |
+| F4+ · 跨子树划拨/预留审计/报表 | schema 0022、`transfer`/`list_reservations`/`period_report`、HTTP `transfers`/`reservations`/`report` 与 `budget_reclaimable` 修正已落地并验收：`[budget]` 19/973、真实 PG 13/3105、HTTP 3/823；完整 CTest 18/18（316.90 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–22） | 跨 Cell 搬迁/导入导出协议、订阅/权益装配、预留到期后台收束、预算容量/性能基准；不影响 N2–N5 未完成状态 |
 | F5 · 时间线/谱系分支/切点 | `src/timeline`、schema 0021、`src/timeline_pg`、CellService/HTTP 与 F3 记忆 `include_ancestors` 已落地并定向验收：`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956；完整 CTest 18/18（174.14 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–21） | 内容级 checkpoint/跨分区 fork、持久导演暂停/调速/注入/撤回、切点 GC/保留到期、实时订阅与性能基准；不影响 N2–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |

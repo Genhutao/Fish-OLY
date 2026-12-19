@@ -42,6 +42,15 @@ struct BudgetAllocationResult {
     bool replayed{};
 };
 
+// Transfer moves unused capacity between two disjoint non-root subtrees of one period.
+// Source, target and (when they differ) both parents change heads, each with one entry.
+struct BudgetTransferResult {
+    BudgetNodeView source;
+    BudgetNodeView target;
+    std::vector<BudgetEntry> entries;
+    bool replayed{};
+};
+
 struct BudgetReservationResult {
     BudgetReservation reservation;
     BudgetNodeView node;
@@ -89,6 +98,8 @@ public:
     // Tree allocation and reclaim. Reclaim only moves unused (never consumed/reserved).
     virtual Result<BudgetAllocationResult> allocate(const AllocateBudgetRequest& request) = 0;
     virtual Result<BudgetAllocationResult> reclaim(const ReclaimBudgetRequest& request) = 0;
+    // Escrow relocation between disjoint non-root subtrees; never moves consumed/reserved.
+    virtual Result<BudgetTransferResult> transfer(const TransferBudgetRequest& request) = 0;
 
     // In-flight reservations. Reserve is the only hot-path mutation; settle/release
     // finalize exactly once.
@@ -112,7 +123,11 @@ public:
     virtual Result<BudgetNodeView> get_node(const GetBudgetNodeRequest& request) = 0;
     virtual Result<BudgetNodePage> list_nodes(const ListBudgetNodesRequest& request) = 0;
     virtual Result<BudgetEntryPage> list_entries(const ListBudgetEntriesRequest& request) = 0;
+    virtual Result<BudgetReservationPage> list_reservations(
+        const ListBudgetReservationsRequest& request) = 0;
     virtual Result<BudgetUsageView> usage(const BudgetUsageRequest& request) = 0;
+    virtual Result<BudgetPeriodReport> period_report(
+        const BudgetPeriodReportRequest& request) = 0;
     virtual Result<BudgetRolePage> list_roles(const ListBudgetRolesRequest& request) = 0;
     virtual Result<BudgetGrantPage> list_grants(const ListBudgetGrantsRequest& request) = 0;
     virtual Result<BudgetOwnerPage> list_owners(const ListBudgetOwnersRequest& request) = 0;

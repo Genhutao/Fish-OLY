@@ -315,6 +315,7 @@ public:
     BudgetGrantOutcome downgrade_budget(const DowngradeBudgetRequest& request);
     BudgetAllocationOutcome allocate_budget(const AllocateBudgetRequest& request);
     BudgetAllocationOutcome reclaim_budget(const ReclaimBudgetRequest& request);
+    BudgetTransferOutcome transfer_budget(const TransferBudgetRequest& request);
     BudgetReservationOutcome reserve_budget(const ReserveBudgetRequest& request);
     BudgetReservationOutcome settle_budget(const SettleBudgetRequest& request);
     BudgetReservationOutcome release_budget(const ReleaseBudgetRequest& request);
@@ -328,7 +329,11 @@ public:
     Result<budget::BudgetNodeView> get_budget_node(const GetBudgetNodeQuery& query);
     Result<budget::BudgetNodePage> list_budget_nodes(const ListBudgetNodesQuery& query);
     Result<budget::BudgetEntryPage> list_budget_entries(const ListBudgetEntriesQuery& query);
+    Result<budget::BudgetReservationPage> list_budget_reservations(
+        const ListBudgetReservationsQuery& query);
     Result<budget::BudgetUsageView> budget_usage(const BudgetUsageQuery& query);
+    Result<budget::BudgetPeriodReport> budget_period_report(
+        const BudgetPeriodReportQuery& query);
     Result<budget::BudgetRolePage> list_budget_roles(const ListBudgetRolesQuery& query);
     Result<budget::BudgetGrantPage> list_budget_grants(const ListBudgetGrantsQuery& query);
     Result<budget::BudgetOwnerPage> list_budget_owners(const ListBudgetOwnersQuery& query);

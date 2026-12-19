@@ -341,6 +341,40 @@ BudgetAllocationOutcome execute_reclaim_budget(const CellServiceOptions& options
     return cell::NotCommitted{error};
 }
 
+BudgetTransferOutcome execute_transfer_budget(const CellServiceOptions& options,
+                                              const TransferBudgetRequest& request) {
+    Error rejected{};
+    if (common_mutation_rejected(options.budget_store, request.tenant, request.actor,
+                                 request.command, rejected)) {
+        return cell::NotCommitted{std::move(rejected)};
+    }
+    auto identity = issue_budget_identity(options, request.tenant, request.actor,
+                                          budget::budget_action_transfer, request.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+
+    budget::TransferBudgetRequest store_request;
+    store_request.tenant = request.tenant;
+    store_request.unit = request.unit;
+    store_request.period_no = request.period_no;
+    store_request.source_node = request.source_node;
+    store_request.target_node = request.target_node;
+    store_request.amount = request.amount;
+    store_request.identity = std::move(*identity);
+    auto digest = budget::digest_transfer_budget(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    if (auto valid = budget::validate_transfer_budget_request(store_request); !valid) {
+        return cell::NotCommitted{valid.error()};
+    }
+    auto result = options.budget_store->transfer(store_request);
+    if (result) return std::move(*result);
+    std::optional<cell::UnknownCommit> unknown;
+    const auto error = store_error_for(
+        store_request.identity, result.error(), unknown);
+    if (unknown) return std::move(*unknown);
+    return cell::NotCommitted{error};
+}
+
 // ── Hot-path reservations ───────────────────────────────────────────────────
 
 BudgetReservationOutcome execute_reserve_budget(const CellServiceOptions& options,
@@ -692,6 +726,27 @@ Result<budget::BudgetEntryPage> list_budget_entries(const CellServiceOptions& op
     return options.budget_store->list_entries(request);
 }
 
+Result<budget::BudgetReservationPage> list_budget_reservations(
+    const CellServiceOptions& options, const ListBudgetReservationsQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.budget_store, query.tenant, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    budget::ListBudgetReservationsRequest request;
+    request.tenant = query.tenant;
+    request.unit = query.unit;
+    request.period_no = query.period_no;
+    request.state = query.state;
+    request.node = query.node;
+    request.limit = query.limit;
+    request.after_reservation = query.after_reservation;
+    request.actor = query.reader;
+    if (auto valid = budget::validate_list_budget_reservations_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.budget_store->list_reservations(request);
+}
+
 Result<budget::BudgetUsageView> read_budget_usage(const CellServiceOptions& options,
                                                   const BudgetUsageQuery& query) {
     Error rejected{};
@@ -706,6 +761,23 @@ Result<budget::BudgetUsageView> read_budget_usage(const CellServiceOptions& opti
     request.kind = query.kind;
     request.actor = query.reader;
     return options.budget_store->usage(request);
+}
+
+Result<budget::BudgetPeriodReport> read_budget_period_report(
+    const CellServiceOptions& options, const BudgetPeriodReportQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.budget_store, query.tenant, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    budget::BudgetPeriodReportRequest request;
+    request.tenant = query.tenant;
+    request.unit = query.unit;
+    request.period_no = query.period_no;
+    request.actor = query.reader;
+    if (auto valid = budget::validate_budget_period_report_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.budget_store->period_report(request);
 }
 
 Result<budget::BudgetRolePage> list_budget_roles(const CellServiceOptions& options,

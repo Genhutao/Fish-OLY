@@ -143,7 +143,7 @@ struct MigrationFile {
     const char* candidate;
 };
 
-inline constexpr std::array<MigrationFile, 20> world_migrations{{
+inline constexpr std::array<MigrationFile, 21> world_migrations{{
     {2, "0002_task_runner_dispatch_guard"},
     {3, "0003_dispatch_authorization"},
     {4, "0004_task_recovery_scan"},
@@ -164,10 +164,11 @@ inline constexpr std::array<MigrationFile, 20> world_migrations{{
     {19, "0019_memory_scopes"},
     {20, "0020_budget"},
     {21, "0021_timeline"},
+    {22, "0022_budget_transfer"},
 }};
 
 // Applies 0001 when the database is empty, then every missing prerequisite migration
-// 0002..0021 in order. Safe to call from every test in the serial PostgreSQL process.
+// 0002..0022 in order. Safe to call from every test in the serial PostgreSQL process.
 // Returns false only when OLY_PG_DSN is absent (callers SKIP).
 inline bool prepare_world_database() {
     const char* dsn = std::getenv("OLY_PG_DSN");
