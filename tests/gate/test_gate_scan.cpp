@@ -134,6 +134,14 @@ TEST_CASE("P21 反向测试：违规注入必红", "[gate][reverse]") {
         REQUIRE(hits.size() == 1);
         REQUIRE(hits[0].token == "sleep_for");
     }
+    SECTION("标识符边界：world_commit 不误报为 CRT _commit") {
+        Fixture fx{"bounds"};
+        fx.write("a.cpp", "int world_commit(int x);\nvoid f() { ::_commit(3); }\n");
+        const auto hits = oly::gate::scan_tree(fx.dir, fx.dir.generic_string());
+        REQUIRE(hits.size() == 1);
+        REQUIRE(hits[0].token == "_commit(");
+        REQUIRE_FALSE(oly::gate::whitelisted(hits[0]));
+    }
     SECTION("新锁不登记即红") {
         Fixture fx{"lock"};
         fx.write("a.hpp", "struct C { std::mutex m; };\n");

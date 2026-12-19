@@ -238,6 +238,21 @@ struct Fixture {
         return Id::from_bytes(ids->next().bytes());
     }
 
+    // 分区所有权是跨租户全局的；重复运行的测试套件会在共享库里留下 active 甚至
+    // sealed 分区。测试必须只拿未分配分区，不能依赖另一轮运行留下的生命周期阶段。
+    StreamKey next_unassigned_stream() {
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            const StreamKey candidate{next_id<TenantId>(), next_id<StreamId>()};
+            Args query;
+            query.add_i32(static_cast<std::int32_t>(partition_for(candidate).value));
+            auto existing = run_params(
+                conn, "SELECT 1 FROM oly_cell.partitions WHERE partition_id = $1", query);
+            if (PQntuples(existing) == 0) return candidate;
+        }
+        FAIL("no unassigned test partition found");
+        return StreamKey{};
+    }
+
     CellServiceOptions service_options(std::int64_t now,
                                       std::optional<FixedPricingPolicy> pricing = std::nullopt) {
         CellServiceOptions options;
@@ -619,7 +634,7 @@ TEST_CASE("N1 fixed charges settle once and historical schedules survive reopen"
           "[cell_svc][n1][pricing][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -696,7 +711,7 @@ TEST_CASE("N1 quota failures roll back message and member business commits",
           "[cell_svc][n1][pricing][atomic][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -754,7 +769,7 @@ TEST_CASE("N1 fixed charge failure holds admission until the funded command comm
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     apply_admission_quota_schema(fixture->conn);
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -846,7 +861,7 @@ TEST_CASE("N1 priced actions and current ACL cannot bypass or incur unauthorized
           "[cell_svc][n1][pricing][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -892,7 +907,7 @@ TEST_CASE("N1 independent services cannot spend the last quota twice",
           "[cell_svc][n1][pricing][concurrent][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -947,7 +962,7 @@ TEST_CASE("N1 fixed pricing selects ULID window boundaries and scopes tickets be
     std::string first_ticket;
     for (int scope = 0; scope < 2; ++scope) {
         // The exact command ULID is deliberately reused across different authenticated scopes.
-        const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+        const StreamKey stream = fixture->next_unassigned_stream();
         const auto creator = fixture->next_id<PrincipalId>();
         const auto reader = fixture->next_id<PrincipalId>();
         const auto member = fixture->next_id<PrincipalId>();
@@ -989,7 +1004,7 @@ TEST_CASE("N1 disabled pricing preserves legacy digest and enabling refuses an o
           "[cell_svc][n1][pricing][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -1023,7 +1038,7 @@ TEST_CASE("N1 create world is idempotent and append is same-key idempotent",
           "[cell_svc][n1][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const PrincipalId creator = fixture->next_id<PrincipalId>();
     const PrincipalId reader = fixture->next_id<PrincipalId>();
     const PrincipalId revoked = fixture->next_id<PrincipalId>();
@@ -1129,7 +1144,7 @@ TEST_CASE("N1 current ACL revocation denies history, receipts and new appends",
           "[cell_svc][n1][acl][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const PrincipalId creator = fixture->next_id<PrincipalId>();
     const PrincipalId reader = fixture->next_id<PrincipalId>();
     const PrincipalId revoked = fixture->next_id<PrincipalId>();
@@ -1191,7 +1206,7 @@ TEST_CASE("N1 member changes atomically persist ACL fact and receipt with same-k
           "[cell_svc][n1][member][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -1261,7 +1276,7 @@ TEST_CASE("N1 member authority cannot be self-granted or lowered by service call
           "[cell_svc][n1][member][acl][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -1316,7 +1331,7 @@ TEST_CASE("N1 history and receipts require read bit independently of write and m
     REQUIRE(read_permission == 1);
     REQUIRE(message_write_permission == 2);
     REQUIRE(member_manage_permission == 4);
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -1390,7 +1405,7 @@ TEST_CASE("N1 append and member change retry stale versions with a concurrent wr
           "[cell_svc][n1][member][retry][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const PrincipalId creator = fixture->next_id<PrincipalId>();
     const PrincipalId reader = fixture->next_id<PrincipalId>();
     const PrincipalId revoked = fixture->next_id<PrincipalId>();
@@ -1465,7 +1480,7 @@ TEST_CASE("N1 member commit failure leaves no partial fact ACL head or terminal 
           "[cell_svc][n1][member][atomic][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto member = fixture->next_id<PrincipalId>();
@@ -1519,7 +1534,7 @@ TEST_CASE("N1 append and member unknown commits retain identity for same-key rec
           "[cell_svc][n1][member][unknown][integration]") {
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const PrincipalId creator = fixture->next_id<PrincipalId>();
     const PrincipalId reader = fixture->next_id<PrincipalId>();
     const PrincipalId revoked = fixture->next_id<PrincipalId>();
@@ -1697,7 +1712,7 @@ TEST_CASE("CellService cancels a pending text task before dispatch and replays t
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     apply_admission_quota_schema(fixture->conn);
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto revoked = fixture->next_id<PrincipalId>();
@@ -1790,7 +1805,7 @@ TEST_CASE("CellService binds a fixed text task fee into admission and releases i
     auto fixture = Fixture::open();
     if (!fixture) SKIP("OLY_PG_DSN is not set; PostgreSQL integration test skipped");
     apply_admission_quota_schema(fixture->conn);
-    const StreamKey stream{fixture->next_id<TenantId>(), fixture->next_id<StreamId>()};
+    const StreamKey stream = fixture->next_unassigned_stream();
     const auto creator = fixture->next_id<PrincipalId>();
     const auto reader = fixture->next_id<PrincipalId>();
     const auto revoked = fixture->next_id<PrincipalId>();

@@ -67,6 +67,8 @@ inline const std::vector<WhitelistEntry>& whitelist() {
     static const std::vector<WhitelistEntry> v{
         // main 保活循环（无别处可达的进程驻留形态；M1 后随信号面收敛）
         {"src/app/src/server_main.cpp", "sleep_for", "main 保活循环"},
+        // 独立任务 worker 的停机轮询：不在 reactor/API IO 车道，按固定间隔检查停止旗标。
+        {"src/app/src/task_worker_main.cpp", "sleep_for", "worker 优雅停机轮询（非 reactor 热路径）"},
         // 固定线程预算角色：LoopPool N 个 reactor + API server 的 asio 线程。
         // 与"禁止随请求增长线程"不冲突——数量由装配期定容，不随并发增长。
         {"src/exec/include/oly/exec/loop_pool.hpp", "std::jthread", "LoopPool reactor 线程（预算表 N）"},
@@ -106,8 +108,21 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/cell_pg/src/postgres_store.cpp", "std::unique_lock", "连接槽位借用截止等待"},
         {"src/cell_pg/src/postgres_store.cpp", "std::lock_guard", "连接槽位归还短临界区"},
         {"src/cell_pg/src/postgres_store.cpp", "_commit(", "SQL transaction helper name, not CRT _commit"},
+        // F3 scoped memory PostgreSQL adapter: bounded connection pool slots; lock protects
+        // only slot borrow/return, never SQL/network work while held.
+        {"src/memory_pg/src/postgres_memory_store.cpp", "std::mutex", "libpq 记忆连接池槽位所有权"},
+        {"src/memory_pg/src/postgres_memory_store.cpp", "std::condition_variable", "有界记忆连接池借用唤醒"},
+        {"src/memory_pg/src/postgres_memory_store.cpp", "std::unique_lock", "记忆连接槽位借用截止等待"},
+        {"src/memory_pg/src/postgres_memory_store.cpp", "std::lock_guard", "记忆连接槽位归还短临界区"},
+        {"src/memory_pg/src/postgres_memory_store.cpp", "std::scoped_lock", "记忆连接槽位短临界区"},
         {"src/cell_svc/src/cell_service.cpp", "std::mutex", "命令/事件 ID 工厂的短串行化"},
         {"src/cell_svc/src/cell_service.cpp", "std::lock_guard", "ID 分配短临界区"},
+        // F1/F2 世界/场景服务沿用同一 ID 工厂串行化模式：锁只包住命令身份分配，
+        // 不持有 SQL/网络/事务；锁对象由调用方传入，不在服务内自建线程或全局表。
+        {"src/cell_svc/src/world_service.cpp", "std::mutex", "世界命令 ID 工厂短串行化（参数传递）"},
+        {"src/cell_svc/src/world_service.cpp", "std::lock_guard", "ID 分配短临界区"},
+        {"src/cell_svc/src/world_service_impl.hpp", "std::mutex", "世界服务 ID 工厂参数声明"},
+        {"src/cell_svc/src/scene_service.cpp", "std::mutex", "场景命令 ID 工厂短串行化（参数传递）"},
         {"src/exec/include/oly/exec/session_router.hpp", "std::mutex", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/exec/src/session_router.cpp", "std::scoped_lock", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         // Wave 1 计算池：固定 M 线程（预算表 compute_pool_size），有界队列 + 内联回退。
@@ -260,6 +275,27 @@ inline bool whitelisted(const Hit& h) {
     return false;
 }
 
+// 令牌按标识符边界匹配：`_commit(` 不得匹配 `world_commit(`（F1 世界存储的普通
+// 方法名），`sleep_for` 不得匹配 `busy_sleep_forever` 之类的相邻标识符。非标识符
+// 边界的令牌（如协程 lambda 尾形态 `]() -> awaitable`）保持逐字匹配。
+inline bool identifier_char(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+inline std::size_t find_token(const std::string& line, const std::string& token) {
+    for (std::size_t pos = line.find(token); pos != std::string::npos;
+         pos = line.find(token, pos + 1)) {
+        const bool left_ok =
+            pos == 0 || !identifier_char(token.front()) || !identifier_char(line[pos - 1]);
+        const std::size_t end = pos + token.size();
+        const bool right_ok = end >= line.size() || !identifier_char(token.back()) ||
+                              !identifier_char(line[end]);
+        if (left_ok && right_ok) return pos;
+    }
+    return std::string::npos;
+}
+
 // 扫描目录树内全部 .hpp/.cpp；返回未豁免命中。path 前缀会从命中路径中剥离
 // （用于把临时夹具目录映射为登记制路径）。
 inline std::vector<Hit> scan_tree(const std::filesystem::path& root,
@@ -279,7 +315,7 @@ inline std::vector<Hit> scan_tree(const std::filesystem::path& root,
         while (std::getline(f, line)) {
             ++ln;
             const auto check = [&](const std::string& tok) {
-                if (line.find(tok) != std::string::npos) hits.push_back({p, ln, tok});
+                if (find_token(line, tok) != std::string::npos) hits.push_back({p, ln, tok});
             };
             for (const auto& t : banned_tokens()) check(t);
             for (const auto& t : lock_tokens()) check(t);
