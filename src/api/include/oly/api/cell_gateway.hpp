@@ -6,6 +6,7 @@
 
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
+#include "oly/memory/scoped_memory.hpp"
 #include "oly/scene/store.hpp"
 #include "oly/world/codec.hpp"
 #include "oly/world/world.hpp"
@@ -315,6 +316,36 @@ struct CellSendSceneMessageRequest {
     std::vector<std::byte> body;
 };
 
+// ── F3 scoped memory slice ───────────────────────────────────────────────
+// Scope is fully explicit; owner always comes from the authenticated credential at
+// the HTTP edge, never from a request body.
+struct CellMemoryPutRequest {
+    memory::MemoryScope scope;
+    oly::MemoryId memory;
+    std::uint64_t expected_revision{};
+    memory::MemoryRevisionInput input;
+    oly::CommandId command;
+};
+struct CellMemoryReviewRequest {
+    memory::MemoryScope scope;
+    oly::MemoryId memory;
+    std::uint64_t expected_candidate_revision{};
+    std::uint64_t expected_overlay_revision{};
+    memory::MemoryOverlayOp op{memory::MemoryOverlayOp::Accept};
+    std::string content;
+    double importance{};
+    oly::MemoryId merge_target;
+    oly::CommandId command;
+};
+struct CellMemoryGetRequest {
+    memory::MemoryScope scope;
+    oly::MemoryId memory;
+};
+using CellMemoryPutOutcome = std::variant<memory::MemoryRevisionResult,
+                                          cell::NotCommitted, cell::UnknownCommit>;
+using CellMemoryReviewOutcome = std::variant<memory::MemoryReviewResult,
+                                             cell::NotCommitted, cell::UnknownCommit>;
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -441,6 +472,24 @@ public:
     virtual Result<scene::SceneMessagePage> list_scene_messages(
         const CellSceneMessageReadRequest&) {
         return unexpected(err("cell.unsupported", "scene message listing is not supported"));
+    }
+    // Optional F3 scoped-memory port (appended after the F2 surface).
+    virtual CellMemoryPutOutcome put_memory_revision(const CellMemoryPutRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "memory writes are not supported")};
+    }
+    virtual CellMemoryReviewOutcome review_memory(const CellMemoryReviewRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "memory reviews are not supported")};
+    }
+    virtual Result<memory::MemoryRecordView> get_memory(const CellMemoryGetRequest&) {
+        return unexpected(err("cell.unsupported", "memory reads are not supported"));
+    }
+    virtual Result<memory::MemoryRecallResult> recall_memory(
+        const memory::MemoryRecallRequest&) {
+        return unexpected(err("cell.unsupported", "memory recall is not supported"));
+    }
+    virtual Result<memory::MemoryExplainResult> explain_memory(
+        const memory::MemoryRecallRequest&) {
+        return unexpected(err("cell.unsupported", "memory explain is not supported"));
     }
 };
 

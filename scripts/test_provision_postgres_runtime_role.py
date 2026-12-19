@@ -82,19 +82,33 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=18', sql)
-        self.assertIn("candidate='0018_scenes'", sql)
-        self.assertIn('role provisioning requires migration 0018', sql)
-        self.assertNotIn('migration 0017', sql)
-        self.assertIn('migration-18 OLY cell schema', r.__doc__)
-        self.assertIn('oly_cell.scene_presence (scene leave removes the presence row)', r.__doc__)
+        self.assertIn('version=19', sql)
+        self.assertIn("candidate='0019_memory_scopes'", sql)
+        self.assertIn('role provisioning requires migration 19', sql)
+        self.assertNotIn('migration 18', sql)
+        self.assertIn('migration-19 OLY cell schema', r.__doc__)
+        self.assertIn('rebuildable memory projection tables', r.__doc__)
+        self.assertIn('memory scope and head rows remain', r.__doc__)
         revoke = sql.index('REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER\n'
                            '  ON ALL TABLES IN SCHEMA oly_cell')
+        memory_revoke = sql.index('REVOKE UPDATE ON oly_cell."memory_revisions", '
+                                  'oly_cell."memory_overlays", '
+                                  'oly_cell."memory_legacy_bindings", '
+                                  'oly_cell."memory_commands"')
         owner_grant = sql.index('GRANT DELETE ON oly_cell.world_owners TO "oly_runtime";')
         presence_grant = sql.index('GRANT DELETE ON oly_cell.scene_presence TO "oly_runtime";')
         self.assertLess(revoke, owner_grant)
         self.assertLess(revoke, presence_grant)
-        self.assertEqual(sql.count('GRANT DELETE'), 2)
+        self.assertLess(revoke, memory_revoke)
+        self.assertLess(memory_revoke, owner_grant)
+        for table in r.MEMORY_DELETE_TABLES:
+            grant = sql.index(f'GRANT DELETE ON oly_cell."{table}" TO "oly_runtime";')
+            self.assertLess(revoke, grant)
+            self.assertLess(memory_revoke, grant)
+        self.assertEqual(sql.count('GRANT DELETE'), 7)
+        for table in r.MEMORY_APPEND_ONLY_TABLES:
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
         with self.assertRaises(r.RoleError):
             r.provisioning_sql('bad;role')
 
@@ -199,6 +213,41 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') THEN
         RAISE EXCEPTION 'missing scene table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_heads', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_heads', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_heads', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_revisions', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_revisions', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_overlays', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_overlays', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') THEN
+        RAISE EXCEPTION 'missing memory table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.schema_migrations', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.partitions', 'INSERT') OR
@@ -218,7 +267,19 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.world_roles', 'DELETE') OR
-       has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') THEN
+       has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_scopes', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_heads', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_revisions', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_revisions', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_overlays', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_overlays', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_commands', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_revisions', 'TRUNCATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_heads', 'TRUNCATE') THEN
         RAISE EXCEPTION 'unexpected destructive or grant privilege'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
         RAISE EXCEPTION 'missing function execute'; END IF;
@@ -248,6 +309,40 @@ INSERT INTO oly_cell.scene_presence SELECT * FROM oly_cell.scene_presence WHERE 
 INSERT INTO oly_cell.scene_visitor_grants SELECT * FROM oly_cell.scene_visitor_grants WHERE false;
 INSERT INTO oly_cell.scene_messages SELECT * FROM oly_cell.scene_messages WHERE false;
 DELETE FROM oly_cell.scene_presence WHERE false;
+SELECT count(*) FROM oly_cell.memory_scopes;
+SELECT count(*) FROM oly_cell.memory_heads;
+SELECT count(*) FROM oly_cell.memory_revisions;
+SELECT count(*) FROM oly_cell.memory_overlays;
+SELECT count(*) FROM oly_cell.memory_legacy_bindings;
+SELECT count(*) FROM oly_cell.memory_commands;
+SELECT count(*) FROM oly_cell.memory_search_docs;
+SELECT count(*) FROM oly_cell.memory_search_terms;
+SELECT count(*) FROM oly_cell.memory_entities;
+SELECT count(*) FROM oly_cell.memory_predicates;
+SELECT count(*) FROM oly_cell.memory_index_meta;
+UPDATE oly_cell.memory_scopes SET updated_at_ms = updated_at_ms WHERE false;
+INSERT INTO oly_cell.memory_scopes SELECT * FROM oly_cell.memory_scopes WHERE false;
+UPDATE oly_cell.memory_heads SET updated_at_ms = updated_at_ms WHERE false;
+INSERT INTO oly_cell.memory_heads SELECT * FROM oly_cell.memory_heads WHERE false;
+INSERT INTO oly_cell.memory_revisions SELECT * FROM oly_cell.memory_revisions WHERE false;
+INSERT INTO oly_cell.memory_overlays SELECT * FROM oly_cell.memory_overlays WHERE false;
+INSERT INTO oly_cell.memory_legacy_bindings SELECT * FROM oly_cell.memory_legacy_bindings WHERE false;
+INSERT INTO oly_cell.memory_commands SELECT * FROM oly_cell.memory_commands WHERE false;
+UPDATE oly_cell.memory_search_docs SET updated_at_ms = updated_at_ms WHERE false;
+INSERT INTO oly_cell.memory_search_docs SELECT * FROM oly_cell.memory_search_docs WHERE false;
+DELETE FROM oly_cell.memory_search_docs WHERE false;
+UPDATE oly_cell.memory_search_terms SET tf = tf WHERE false;
+INSERT INTO oly_cell.memory_search_terms SELECT * FROM oly_cell.memory_search_terms WHERE false;
+DELETE FROM oly_cell.memory_search_terms WHERE false;
+UPDATE oly_cell.memory_entities SET role = role WHERE false;
+INSERT INTO oly_cell.memory_entities SELECT * FROM oly_cell.memory_entities WHERE false;
+DELETE FROM oly_cell.memory_entities WHERE false;
+UPDATE oly_cell.memory_predicates SET predicate = predicate WHERE false;
+INSERT INTO oly_cell.memory_predicates SELECT * FROM oly_cell.memory_predicates WHERE false;
+DELETE FROM oly_cell.memory_predicates WHERE false;
+UPDATE oly_cell.memory_index_meta SET watermark = watermark WHERE false;
+INSERT INTO oly_cell.memory_index_meta SELECT * FROM oly_cell.memory_index_meta WHERE false;
+DELETE FROM oly_cell.memory_index_meta WHERE false;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -267,6 +362,17 @@ DELETE FROM oly_cell.scene_presence WHERE false;
                 "DELETE FROM oly_cell.scene_participants WHERE false;",
                 "DELETE FROM oly_cell.scene_visitor_grants WHERE false;",
                 "DELETE FROM oly_cell.scene_messages WHERE false;",
+                "DELETE FROM oly_cell.memory_scopes WHERE false;",
+                "DELETE FROM oly_cell.memory_heads WHERE false;",
+                "DELETE FROM oly_cell.memory_revisions WHERE false;",
+                "UPDATE oly_cell.memory_revisions SET content = content WHERE false;",
+                "DELETE FROM oly_cell.memory_overlays WHERE false;",
+                "UPDATE oly_cell.memory_overlays SET op = op WHERE false;",
+                "DELETE FROM oly_cell.memory_legacy_bindings WHERE false;",
+                "UPDATE oly_cell.memory_legacy_bindings SET bound_at_ms = bound_at_ms WHERE false;",
+                "DELETE FROM oly_cell.memory_commands WHERE false;",
+                "UPDATE oly_cell.memory_commands SET action = action WHERE false;",
+                "TRUNCATE oly_cell.memory_commands;",
                 "TRUNCATE oly_cell.receipts;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
@@ -413,14 +519,59 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') THEN
         RAISE EXCEPTION 'missing inherited world/scene table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_heads', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_heads', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_heads', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_revisions', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_revisions', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_overlays', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_overlays', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_search_terms', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_entities', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_predicates', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') THEN
+        RAISE EXCEPTION 'missing inherited memory table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scenes', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_participants', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.world_roles', 'DELETE') OR
-       has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') THEN
-        RAISE EXCEPTION 'unexpected inherited world/scene delete'; END IF;
+       has_table_privilege(current_user, 'oly_cell.world_grants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_scopes', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_heads', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_revisions', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_revisions', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_overlays', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_overlays', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_commands', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected inherited world/scene/memory delete'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -441,6 +592,21 @@ END $login_grants$;
                 "WHERE false;",
                 "DELETE FROM oly_cell.world_owners WHERE false;",
                 "DELETE FROM oly_cell.scene_presence WHERE false;",
+                "UPDATE oly_cell.memory_scopes SET updated_at_ms = updated_at_ms WHERE false;",
+                "INSERT INTO oly_cell.memory_scopes SELECT * FROM oly_cell.memory_scopes "
+                "WHERE false;",
+                "UPDATE oly_cell.memory_heads SET updated_at_ms = updated_at_ms WHERE false;",
+                "INSERT INTO oly_cell.memory_revisions SELECT * FROM oly_cell.memory_revisions "
+                "WHERE false;",
+                "UPDATE oly_cell.memory_search_docs SET updated_at_ms = updated_at_ms "
+                "WHERE false;",
+                "INSERT INTO oly_cell.memory_index_meta SELECT * FROM oly_cell.memory_index_meta "
+                "WHERE false;",
+                "DELETE FROM oly_cell.memory_search_docs WHERE false;",
+                "DELETE FROM oly_cell.memory_search_terms WHERE false;",
+                "DELETE FROM oly_cell.memory_entities WHERE false;",
+                "DELETE FROM oly_cell.memory_predicates WHERE false;",
+                "DELETE FROM oly_cell.memory_index_meta WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -460,6 +626,14 @@ END $login_grants$;
                 "DELETE FROM oly_cell.scene_participants WHERE false;",
                 "DELETE FROM oly_cell.scene_visitor_grants WHERE false;",
                 "DELETE FROM oly_cell.scene_messages WHERE false;",
+                "DELETE FROM oly_cell.memory_scopes WHERE false;",
+                "DELETE FROM oly_cell.memory_heads WHERE false;",
+                "DELETE FROM oly_cell.memory_revisions WHERE false;",
+                "UPDATE oly_cell.memory_revisions SET content = content WHERE false;",
+                "DELETE FROM oly_cell.memory_overlays WHERE false;",
+                "DELETE FROM oly_cell.memory_legacy_bindings WHERE false;",
+                "DELETE FROM oly_cell.memory_commands WHERE false;",
+                "UPDATE oly_cell.memory_commands SET action = action WHERE false;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

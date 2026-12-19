@@ -1,8 +1,11 @@
 # memory 模块：长期记忆管线（02 §5、03 §6）——候选 × 覆盖 × 召回 × 重建。
-oly_define_module(memory DEPS Oly::core Oly::codec Oly::log Oly::cell Oly::events)
+oly_define_module(memory DEPS Oly::core Oly::codec Oly::log Oly::cell Oly::events
+                          Oly::world Oly::lineage)
 target_sources(oly_memory PRIVATE
     src/identity_registry.cpp
     src/versioned_review.cpp
+    src/scoped_memory.cpp
+    src/scoped_memory_store.cpp
     src/memory.cpp
     src/fact_shape.cpp
     src/memory_writer.cpp

@@ -1,0 +1,697 @@
+// F3 pure scoped memory domain tests: scope isolation, stable revisions,
+// independent overlays, exact legacy fingerprint migration, lineage cutoffs,
+// structured temporal scoring, shared recall/explain and incremental indexes.
+#include <oly/memory/scoped_memory_store.hpp>
+
+#include <oly/core/hash.hpp>
+#include <oly/lineage/lineage.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace oly;
+using namespace oly::memory;
+
+namespace {
+
+template <typename Id>
+Id test_id(unsigned char group, unsigned char suffix) {
+    Ulid::Bytes bytes{};
+    bytes[0] = static_cast<std::byte>(0x02);
+    bytes[14] = static_cast<std::byte>(group);
+    bytes[15] = static_cast<std::byte>(suffix);
+    return Id::from_bytes(bytes);
+}
+
+MemoryScope make_scope(unsigned char owner = 1, unsigned char persona = 2,
+                       unsigned char session = 3, unsigned char world = 4,
+                       unsigned char tenant = 5) {
+    return MemoryScope{test_id<cell::TenantId>(9, tenant),
+                       test_id<world::WorldId>(8, world),
+                       test_id<PrincipalId>(1, owner),
+                       test_id<PrincipalId>(2, persona),
+                       test_id<SessionId>(3, session)};
+}
+
+ContentId fingerprint(unsigned char suffix, std::uint16_t prefix = 0x33) {
+    ContentId fp;
+    fp.bytes.fill(static_cast<std::byte>(prefix));
+    fp.bytes.back() = static_cast<std::byte>(suffix);
+    return fp;
+}
+
+cell::CommandIdentity command_identity(const MemoryScope& scope, const char* action,
+                                       unsigned char nonce) {
+    cell::CommandIdentity identity;
+    identity.format = cell::command_identity_version;
+    identity.key.resource =
+        cell::StreamKey{scope.tenant, cell::StreamId::from_bytes(scope.session.bytes())};
+    identity.key.principal = scope.owner;
+    identity.key.action = action;
+    identity.key.command = test_id<CommandId>(7, nonce);
+    identity.issuer_generation = cell::Generation{1};
+    identity.issued_at = cell::UnixMillis{1000};
+    identity.admission_until = cell::UnixMillis{2000};
+    identity.authentication = fingerprint(0xaa, 0x44);
+    return identity;
+}
+
+MemoryPutRevisionRequest put_request(const MemoryScope& scope, MemoryId memory,
+                                     std::uint64_t expected, std::string content,
+                                     unsigned char nonce, std::uint64_t source_seq = 1,
+                                     std::int64_t observed_at = 1000) {
+    MemoryPutRevisionRequest request;
+    request.scope = scope;
+    request.memory = memory;
+    request.expected_revision = expected;
+    request.input.content = std::move(content);
+    request.input.source_seq = source_seq;
+    request.input.observed_at_ms = observed_at;
+    request.identity = command_identity(scope, memory_revision_put_action, nonce);
+    request.digest = digest_memory_put_revision(request).value();
+    return request;
+}
+
+MemoryReviewRequest review_request(const MemoryScope& scope, MemoryId memory,
+                                   std::uint64_t expected_candidate,
+                                   std::uint64_t expected_overlay, MemoryOverlayOp op,
+                                   std::string content, double importance,
+                                   MemoryId merge_target, unsigned char nonce) {
+    MemoryReviewRequest request;
+    request.scope = scope;
+    request.memory = memory;
+    request.expected_candidate_revision = expected_candidate;
+    request.expected_overlay_revision = expected_overlay;
+    request.op = op;
+    request.content = std::move(content);
+    request.importance = importance;
+    request.merge_target = merge_target;
+    request.identity = command_identity(scope, memory_review_action, nonce);
+    request.digest = digest_memory_review(request).value();
+    return request;
+}
+
+MemoryLegacyBindRequest bind_request(const MemoryScope& scope, ContentId legacy,
+                                     MemoryId memory, std::uint64_t revision,
+                                     unsigned char nonce) {
+    MemoryLegacyBindRequest request;
+    request.scope = scope;
+    request.legacy_fingerprint = legacy;
+    request.memory = memory;
+    request.candidate_revision = revision;
+    request.identity = command_identity(scope, memory_legacy_bind_action, nonce);
+    request.digest = digest_memory_legacy_bind(request).value();
+    return request;
+}
+
+MemoryRecallRequest query_for(const MemoryScope& scope, std::string query) {
+    MemoryRecallRequest request;
+    request.scope = scope;
+    request.query = std::move(query);
+    request.reference_time_ms = 1000;
+    return request;
+}
+
+} // namespace
+
+TEST_CASE("F3 validation, tokenizer, and command digests are strict",
+          "[memory_scope]") {
+    const MemoryScope scope = make_scope();
+    InMemoryScopedMemoryStore store;
+
+    CHECK(validate_memory_scope(scope));
+    MemoryScope nil_scope = scope;
+    nil_scope.world = world::WorldId{};
+    CHECK_FALSE(validate_memory_scope(nil_scope));
+
+    auto bad_utf8 = put_request(scope, test_id<MemoryId>(0, 1), 0, "ok", 1);
+    bad_utf8.input.content = std::string("\xc3\x28", 2);
+    bad_utf8.digest = digest_memory_put_revision(bad_utf8).value();
+    auto bad_utf8_result = store.put_revision(bad_utf8);
+    REQUIRE_FALSE(bad_utf8_result);
+    CHECK(bad_utf8_result.error().code == "memory.invalid_content");
+
+    auto bad_digest = put_request(scope, test_id<MemoryId>(0, 2), 0, "ok", 2);
+    bad_digest.digest.hash = fingerprint(0x01);
+    auto bad_digest_result = store.put_revision(bad_digest);
+    REQUIRE_FALSE(bad_digest_result);
+    CHECK(bad_digest_result.error().code == "memory.identity_conflict");
+
+    auto bad_structure = put_request(scope, test_id<MemoryId>(0, 3), 0, "ok", 3);
+    MemoryStructure structure{"v1", "subject", "BadPredicate", "object",
+                              MemoryObjectType::entity};
+    bad_structure.input.structure = structure;
+    bad_structure.digest = digest_memory_put_revision(bad_structure).value();
+    auto bad_structure_result = store.put_revision(bad_structure);
+    REQUIRE_FALSE(bad_structure_result);
+    CHECK(bad_structure_result.error().code == "memory.invalid_structure");
+
+    auto bad_confidence = put_request(scope, test_id<MemoryId>(0, 4), 0, "ok", 4);
+    bad_confidence.input.confidence = -0.0;
+    bad_confidence.digest = digest_memory_put_revision(bad_confidence).value();
+    REQUIRE_FALSE(store.put_revision(bad_confidence));
+    CHECK(store.put_revision(bad_confidence).error().code == "memory.invalid_confidence");
+
+    auto bad_review = review_request(scope, test_id<MemoryId>(0, 5), 1, 0,
+                                     MemoryOverlayOp::Delete, "unexpected", 0.0,
+                                     MemoryId{}, 5);
+    REQUIRE_FALSE(store.review(bad_review));
+    CHECK(store.review(bad_review).error().code == "memory.review_invalid");
+
+    auto wrong_identity = put_request(scope, test_id<MemoryId>(0, 6), 0, "ok", 6);
+    wrong_identity.identity.key.principal = test_id<PrincipalId>(1, 99);
+    wrong_identity.digest = digest_memory_put_revision(wrong_identity).value();
+    REQUIRE_FALSE(store.put_revision(wrong_identity));
+    CHECK(store.put_revision(wrong_identity).error().code == "memory.invalid_identity");
+
+    const auto english = memory_document_terms("Copper Lock copper!");
+    REQUIRE(english);
+    REQUIRE(english->size() == 2);
+    CHECK((*english)[0] == MemoryTermFrequency{"copper", 2});
+    CHECK((*english)[1] == MemoryTermFrequency{"lock", 1});
+
+    const auto chinese = memory_document_terms("铜锁为旧制");
+    REQUIRE(chinese);
+    REQUIRE(chinese->size() == 4);
+    bool saw_tong_suo = false;
+    bool saw_jiu_zhi = false;
+    for (const auto& term : *chinese) {
+        saw_tong_suo |= term.term == "铜锁";
+        saw_jiu_zhi |= term.term == "旧制";
+    }
+    CHECK(saw_tong_suo);
+    CHECK(saw_jiu_zhi);
+
+    auto bad_term = memory_document_terms(std::string("\xff", 1));
+    REQUIRE_FALSE(bad_term);
+    CHECK(bad_term.error().code == "memory.invalid_text");
+
+    auto bad_limit = query_for(scope, "x");
+    bad_limit.limit = 0;
+    CHECK_FALSE(store.recall(bad_limit));
+    CHECK(store.recall(bad_limit).error().code == "memory.invalid_limit");
+    bad_limit = query_for(scope, "x");
+    bad_limit.candidate_limit = 1025;
+    CHECK_FALSE(store.recall(bad_limit));
+    CHECK(store.recall(bad_limit).error().code == "memory.invalid_candidate_limit");
+}
+
+TEST_CASE("F3 stable revisions and versioned overlays preserve authority",
+          "[memory_scope]") {
+    const MemoryScope scope = make_scope(1, 2, 3);
+    InMemoryScopedMemoryStore store;
+    const MemoryId memory = test_id<MemoryId>(0, 1);
+    const MemoryId other = test_id<MemoryId>(0, 2);
+
+    auto created = store.put_revision(put_request(scope, memory, 0, "base content", 1));
+    REQUIRE(created);
+    CHECK(created->revision == 1);
+    CHECK(created->overlay_revision == 0);
+    CHECK(created->effective_state == MemoryEffectiveState::active);
+    CHECK_FALSE(created->replayed);
+
+    auto replayed_request = put_request(scope, memory, 0, "different content", 1);
+    // Same command key + same digest is replay; a changed request conflicts before state.
+    auto replay = store.put_revision(replayed_request);
+    REQUIRE_FALSE(replay);
+    CHECK(replay.error().code == "memory.identity_conflict");
+
+    auto stale = store.put_revision(put_request(scope, memory, 0, "stale", 2));
+    REQUIRE_FALSE(stale);
+    CHECK(stale.error().code == "memory.revision_conflict");
+
+    auto edited = store.review(review_request(scope, memory, 1, 0, MemoryOverlayOp::Edit,
+                                              "manually edited", 0.0, MemoryId{}, 3));
+    REQUIRE(edited);
+    CHECK(edited->overlay_revision == 1);
+    CHECK(edited->overlay_base_revision == 1);
+    CHECK(edited->overlay.last_op == MemoryOverlayOp::Edit);
+    CHECK(edited->overlay.edited_content == std::optional<std::string>{"manually edited"});
+
+    auto second = store.put_revision(put_request(scope, memory, 1, "base revision two", 4));
+    REQUIRE(second);
+    CHECK(second->revision == 2);
+    CHECK(second->overlay_revision == 1);
+    CHECK(second->overlay_base_revision == 1);
+
+    auto view = store.get(MemoryGetRequest{scope, memory});
+    REQUIRE(view);
+    CHECK(view->candidate_revision == 2);
+    CHECK(view->revision.content == "base revision two");
+    CHECK(view->effective_content == "manually edited");
+    CHECK(view->overlay.base_candidate_revision == 1);
+    CHECK(view->reviewed);
+
+    auto candidate_conflict =
+        store.review(review_request(scope, memory, 1, 1, MemoryOverlayOp::Delete, "", 0.0,
+                                    MemoryId{}, 5));
+    REQUIRE_FALSE(candidate_conflict);
+    CHECK(candidate_conflict.error().code == "memory.review_candidate_conflict");
+    auto overlay_conflict =
+        store.review(review_request(scope, memory, 2, 0, MemoryOverlayOp::Delete, "", 0.0,
+                                    MemoryId{}, 6));
+    REQUIRE_FALSE(overlay_conflict);
+    CHECK(overlay_conflict.error().code == "memory.review_overlay_conflict");
+
+    auto deleted = store.review(review_request(scope, memory, 2, 1, MemoryOverlayOp::Delete, "",
+                                               0.0, MemoryId{}, 7));
+    REQUIRE(deleted);
+    CHECK(deleted->effective_state == MemoryEffectiveState::deleted);
+    auto hidden_query = query_for(scope, "manually");
+    REQUIRE(store.recall(hidden_query));
+    CHECK(store.recall(hidden_query)->hits.empty());
+    CHECK(store.get(MemoryGetRequest{scope, memory})->effective_state ==
+          MemoryEffectiveState::deleted);
+
+    auto restored = store.review(review_request(scope, memory, 2, 2, MemoryOverlayOp::Restore,
+                                                "", 0.0, MemoryId{}, 8));
+    REQUIRE(restored);
+    CHECK(restored->effective_state == MemoryEffectiveState::active);
+    CHECK(store.recall(hidden_query)->hits.size() == 1);
+
+    auto pin = store.review(review_request(scope, memory, 2, 3,
+                                           MemoryOverlayOp::PinImportance, "", 0.75,
+                                           MemoryId{}, 9));
+    REQUIRE(pin);
+    CHECK(pin->overlay.importance == std::optional<double>{0.75});
+    CHECK(store.recall(hidden_query)->hits.front().effective_importance == 0.75);
+
+    REQUIRE(store.put_revision(put_request(scope, other, 0, "merge target", 10)));
+    auto merge = store.review(review_request(scope, memory, 2, 4, MemoryOverlayOp::Merge, "",
+                                             0.0, other, 11));
+    REQUIRE(merge);
+    CHECK(merge->effective_state == MemoryEffectiveState::merged);
+    CHECK(merge->overlay.merge_target == std::optional<MemoryId>{other});
+    CHECK(store.recall(hidden_query)->hits.empty());
+
+    auto missing_merge =
+        store.review(review_request(scope, memory, 2, 5, MemoryOverlayOp::Merge, "", 0.0,
+                                    test_id<MemoryId>(0, 99), 12));
+    REQUIRE_FALSE(missing_merge);
+    CHECK(missing_merge.error().code == "memory.review_merge_target_missing");
+
+    auto accepted = store.review(review_request(scope, memory, 2, 5, MemoryOverlayOp::Accept,
+                                                "", 0.0, MemoryId{}, 13));
+    REQUIRE(accepted);
+    CHECK(accepted->effective_state == MemoryEffectiveState::active);
+    CHECK_FALSE(accepted->overlay.merge_target.has_value());
+    CHECK(accepted->overlay.edited_content == std::optional<std::string>{"manually edited"});
+
+    auto duplicate_review =
+        store.review(review_request(scope, memory, 2, 5, MemoryOverlayOp::Accept, "", 0.0,
+                                    MemoryId{}, 13));
+    REQUIRE(duplicate_review);
+    CHECK(duplicate_review->replayed);
+    CHECK(duplicate_review->overlay_revision == 6);
+
+    auto duplicate_put = store.put_revision(put_request(scope, other, 0, "merge target", 10));
+    REQUIRE(duplicate_put);
+    CHECK(duplicate_put->replayed);
+    CHECK(duplicate_put->revision == 1);
+}
+
+TEST_CASE("F3 scopes and sessions isolate identical memory ids",
+          "[memory_scope]") {
+    InMemoryScopedMemoryStore store;
+    const MemoryScope scope = make_scope(1, 2, 3, 4, 5);
+    const MemoryId memory = test_id<MemoryId>(0, 1);
+
+    const MemoryScope other_owner = make_scope(11, 2, 3, 4, 5);
+    const MemoryScope other_persona = make_scope(1, 12, 3, 4, 5);
+    const MemoryScope other_session = make_scope(1, 2, 13, 4, 5);
+    const MemoryScope other_world = make_scope(1, 2, 3, 14, 5);
+    const MemoryScope other_tenant = make_scope(1, 2, 3, 4, 15);
+
+    REQUIRE(store.put_revision(put_request(scope, memory, 0, "owner one secret", 1)));
+    REQUIRE(store.put_revision(put_request(other_owner, memory, 0, "owner two secret", 1)));
+    REQUIRE(store.put_revision(put_request(other_session, memory, 0, "session two secret", 1)));
+
+    auto q = query_for(scope, "secret");
+    auto result = store.recall(q);
+    REQUIRE(result);
+    REQUIRE(result->hits.size() == 1);
+    CHECK(result->hits.front().content == "owner one secret");
+    CHECK(result->hits.front().scope == scope);
+
+    for (const MemoryScope& different :
+         {other_persona, other_world, other_tenant}) {
+        auto hidden = store.recall(query_for(different, "secret"));
+        REQUIRE(hidden);
+        CHECK(hidden->hits.empty());
+    }
+    auto other_owner_result = store.recall(query_for(other_owner, "secret"));
+    REQUIRE(other_owner_result);
+    REQUIRE(other_owner_result->hits.size() == 1);
+    CHECK(other_owner_result->hits.front().content == "owner two secret");
+
+    auto exact_session = store.recall(query_for(other_session, "secret"));
+    REQUIRE(exact_session);
+    REQUIRE(exact_session->hits.size() == 1);
+    CHECK(exact_session->hits.front().content == "session two secret");
+
+    auto missing = store.get(MemoryGetRequest{other_persona, memory});
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error().code == "memory.not_found");
+}
+
+TEST_CASE("F3 lineage filtering enforces fork cutoffs and branch isolation",
+          "[memory_scope]") {
+    InMemoryScopedMemoryStore store;
+    const MemoryScope root = make_scope(1, 2, 3);
+    MemoryScope child = root;
+    child.session = test_id<SessionId>(3, 30);
+    MemoryScope sibling = root;
+    sibling.session = test_id<SessionId>(3, 31);
+    MemoryScope unknown = root;
+    unknown.session = test_id<SessionId>(3, 32);
+
+    lineage::Lineage lineage;
+    REQUIRE(lineage.register_root(root.session, test_id<SessionId>(3, 99)));
+    REQUIRE(lineage.advance(root.session, 10));
+    REQUIRE(lineage.fork(root.session, 5, child.session));
+    REQUIRE(lineage.advance(child.session, 6));
+    REQUIRE(lineage.fork(root.session, 4, sibling.session));
+    REQUIRE(lineage.advance(sibling.session, 5));
+
+    const MemoryId root_early = test_id<MemoryId>(0, 1);
+    const MemoryId root_late = test_id<MemoryId>(0, 2);
+    const MemoryId child_mem = test_id<MemoryId>(0, 3);
+    const MemoryId sibling_mem = test_id<MemoryId>(0, 4);
+    REQUIRE(store.put_revision(put_request(root, root_early, 0, "shared root fact", 1, 2)));
+    REQUIRE(store.put_revision(put_request(root, root_late, 0, "late parent fact", 2, 7)));
+    REQUIRE(store.put_revision(put_request(child, child_mem, 0, "child branch fact", 3, 6)));
+    REQUIRE(store.put_revision(put_request(sibling, sibling_mem, 0, "sibling branch fact", 4,
+                                           5)));
+
+    auto child_query = query_for(child, "fact");
+    child_query.lineage = &lineage;
+    auto from_child = store.recall(child_query);
+    REQUIRE(from_child);
+    REQUIRE(from_child->hits.size() == 2);
+    bool saw_early = false;
+    bool saw_child = false;
+    for (const auto& hit : from_child->hits) {
+        saw_early |= hit.memory == root_early;
+        saw_child |= hit.memory == child_mem;
+        CHECK(hit.memory != root_late);
+        CHECK(hit.memory != sibling_mem);
+    }
+    CHECK(saw_early);
+    CHECK(saw_child);
+    CHECK(from_child->stats.visible_scopes == 2);
+
+    auto sibling_query = query_for(sibling, "fact");
+    sibling_query.lineage = &lineage;
+    auto from_sibling = store.recall(sibling_query);
+    REQUIRE(from_sibling);
+    REQUIRE(from_sibling->hits.size() == 2);
+    for (const auto& hit : from_sibling->hits) {
+        CHECK(hit.memory != child_mem);
+        CHECK(hit.memory != root_late);
+    }
+
+    auto root_query = query_for(root, "fact");
+    root_query.lineage = &lineage;
+    auto from_root = store.recall(root_query);
+    REQUIRE(from_root);
+    REQUIRE(from_root->hits.size() == 2);
+    for (const auto& hit : from_root->hits) {
+        CHECK((hit.memory == root_early || hit.memory == root_late));
+    }
+
+    auto unknown_query = query_for(unknown, "fact");
+    unknown_query.lineage = &lineage;
+    auto unknown_result = store.recall(unknown_query);
+    REQUIRE_FALSE(unknown_result);
+    CHECK(unknown_result.error().code == "memory.lineage_unknown");
+
+    auto exact = store.recall(query_for(root, "fact"));
+    REQUIRE(exact);
+    REQUIRE(exact->hits.size() == 2);
+    for (const auto& hit : exact->hits) CHECK(hit.scope.session == root.session);
+    CHECK(exact->stats.visible_scopes == 1);
+}
+
+TEST_CASE("F3 legacy fingerprint bindings are exact and conflicts never rewrite",
+          "[memory_scope]") {
+    const MemoryScope scope = make_scope(1, 2, 3);
+    InMemoryScopedMemoryStore store;
+    const MemoryId memory_a = test_id<MemoryId>(0, 1);
+    const MemoryId memory_b = test_id<MemoryId>(0, 2);
+    REQUIRE(store.put_revision(put_request(scope, memory_a, 0, "alpha memory", 1)));
+    REQUIRE(store.put_revision(put_request(scope, memory_b, 0, "beta memory", 2)));
+
+    const ContentId fp_a = fingerprint(1, 0x77);
+    const ContentId fp_b = fingerprint(2, 0x77);
+    CHECK(std::equal(fp_a.bytes.begin(), fp_a.bytes.begin() + 16, fp_b.bytes.begin()));
+    CHECK(fp_a != fp_b);
+
+    auto bound_a = store.bind_legacy(bind_request(scope, fp_a, memory_a, 1, 3));
+    REQUIRE(bound_a);
+    CHECK(bound_a->memory == memory_a);
+    CHECK_FALSE(bound_a->replayed);
+    auto bound_b = store.bind_legacy(bind_request(scope, fp_b, memory_b, 1, 4));
+    REQUIRE(bound_b);
+
+    const auto resolved_a = store.resolve_legacy(MemoryLegacyResolveRequest{scope, fp_a});
+    REQUIRE(resolved_a);
+    CHECK(resolved_a->memory == memory_a);
+    CHECK(resolved_a->candidate_revision == 1);
+    const auto resolved_b = store.resolve_legacy(MemoryLegacyResolveRequest{scope, fp_b});
+    REQUIRE(resolved_b);
+    CHECK(resolved_b->memory == memory_b);
+    CHECK(resolved_b->candidate_revision == 1);
+
+    auto conflict = store.bind_legacy(bind_request(scope, fp_a, memory_b, 1, 5));
+    REQUIRE_FALSE(conflict);
+    CHECK(conflict.error().code == "memory.legacy_binding_conflict");
+    const auto still_a = store.resolve_legacy(MemoryLegacyResolveRequest{scope, fp_a});
+    REQUIRE(still_a);
+    CHECK(still_a->memory == memory_a);
+
+    auto reverse_conflict =
+        store.bind_legacy(bind_request(scope, fingerprint(3, 0x77), memory_a, 1, 6));
+    REQUIRE_FALSE(reverse_conflict);
+    CHECK(reverse_conflict.error().code == "memory.legacy_binding_conflict");
+
+    auto unknown =
+        store.resolve_legacy(MemoryLegacyResolveRequest{scope, fingerprint(9, 0x77)});
+    REQUIRE_FALSE(unknown);
+    CHECK(unknown.error().code == "memory.legacy_fingerprint_unknown");
+
+    auto target_missing =
+        store.bind_legacy(bind_request(scope, fingerprint(4, 0x77), memory_a, 2, 7));
+    REQUIRE_FALSE(target_missing);
+    CHECK(target_missing.error().code == "memory.legacy_target_missing");
+
+    // Migrating an old overlay resolves the full fingerprint first and then targets
+    // only that stable memory; an identical prefix never selects memory B.
+    struct PendingLegacyOverlay {
+        ContentId old_fingerprint;
+        std::string content;
+    };
+    const std::vector<PendingLegacyOverlay> old_overlays{
+        {fp_a, "migrated overlay text"}};
+    for (const auto& old : old_overlays) {
+        auto target = store.resolve_legacy(MemoryLegacyResolveRequest{scope,
+                                                                      old.old_fingerprint});
+        REQUIRE(target);
+        auto reviewed = store.review(review_request(scope, target->memory,
+                                                    target->candidate_revision, 0,
+                                                    MemoryOverlayOp::Edit, old.content, 0.0,
+                                                    MemoryId{}, 8));
+        REQUIRE(reviewed);
+    }
+    CHECK(store.get(MemoryGetRequest{scope, memory_a})->effective_content ==
+          "migrated overlay text");
+    CHECK(store.get(MemoryGetRequest{scope, memory_b})->effective_content == "beta memory");
+}
+
+TEST_CASE("F3 temporal, structure, decay scoring and explain share one source",
+          "[memory_scope]") {
+    const MemoryScope scope = make_scope(1, 2, 3);
+    InMemoryScopedMemoryStore store;
+
+    auto structured = put_request(scope, test_id<MemoryId>(0, 1), 0, "copper lock old", 1, 1,
+                                  1000);
+    structured.input.valid_from_ms = 100;
+    structured.input.valid_to_ms = 200;
+    structured.input.observed_at_ms = 50;
+    structured.input.importance = 1.0;
+    structured.input.decay_half_life_ms = 1000;
+    structured.input.structure = MemoryStructure{"v1", "台灯", "has_part", "铜锁",
+                                                 MemoryObjectType::entity};
+    structured.digest = digest_memory_put_revision(structured).value();
+    REQUIRE(store.put_revision(structured));
+
+    auto plain = put_request(scope, test_id<MemoryId>(0, 2), 0, "copper lock other", 2, 1,
+                             1000);
+    plain.input.observed_at_ms = 1000;
+    plain.digest = digest_memory_put_revision(plain).value();
+    REQUIRE(store.put_revision(plain));
+
+    auto valid = query_for(scope, "copper");
+    valid.valid_at_ms = 150;
+    valid.subject = "台灯";
+    valid.predicate = "has_part";
+    valid.object = "铜锁";
+    auto filtered = store.recall(valid);
+    REQUIRE(filtered);
+    REQUIRE(filtered->hits.size() == 1);
+    CHECK(filtered->hits.front().memory == test_id<MemoryId>(0, 1));
+    CHECK(filtered->hits.front().score.structure_q16 == 65536);
+    CHECK(filtered->hits.front().score.matched_terms ==
+          std::vector<std::string>{"copper"});
+
+    valid.valid_at_ms = 200;
+    CHECK(store.recall(valid)->hits.empty());
+    valid.valid_at_ms = 99;
+    CHECK(store.recall(valid)->hits.empty());
+
+    auto observed = query_for(scope, "copper");
+    observed.as_of_ms = 49;
+    CHECK(store.recall(observed)->hits.empty());
+    observed.as_of_ms = 50;
+    REQUIRE(store.recall(observed)->hits.size() == 1);
+    CHECK(store.recall(observed)->hits.front().memory == test_id<MemoryId>(0, 1));
+
+    auto early = query_for(scope, "copper lock other");
+    early.reference_time_ms = 1000;
+    early.recency_window_ms = 1000;
+    auto early_res = store.recall(early);
+    REQUIRE(early_res);
+    REQUIRE_FALSE(early_res->hits.empty());
+    const MemoryId plain_memory = test_id<MemoryId>(0, 2);
+    const auto find_hit = [](const MemoryRecallResult& result,
+                             const MemoryId id) -> const MemoryHit* {
+        for (const auto& hit : result.hits) {
+            if (hit.memory == id) return &hit;
+        }
+        return nullptr;
+    };
+    const MemoryHit* early_plain = find_hit(*early_res, plain_memory);
+    REQUIRE(early_plain != nullptr);
+
+    auto late = early;
+    late.reference_time_ms = 11000;
+    auto late_res = store.recall(late);
+    REQUIRE(late_res);
+    const MemoryHit* late_plain = find_hit(*late_res, plain_memory);
+    REQUIRE(late_plain != nullptr);
+    CHECK(late_plain->score.recency_q16 < early_plain->score.recency_q16);
+    CHECK(late_plain->score.total_q16 < early_plain->score.total_q16);
+
+    auto decay_query = query_for(scope, "copper");
+    decay_query.reference_time_ms = 1050;
+    decay_query.subject = "台灯";
+    auto decayed = store.recall(decay_query);
+    REQUIRE(decayed);
+    REQUIRE(decayed->hits.size() == 1);
+    CHECK(decayed->hits.front().score.decay_factor_q16 == 32768);
+    CHECK(decayed->hits.front().score.importance_q16 == 32768);
+
+    auto pin = store.review(review_request(scope, test_id<MemoryId>(0, 1), 1, 0,
+                                           MemoryOverlayOp::PinImportance, "", 1.0,
+                                           MemoryId{}, 3));
+    REQUIRE(pin);
+    auto pinned = store.recall(decay_query);
+    REQUIRE(pinned);
+    REQUIRE(pinned->hits.size() == 1);
+    CHECK(pinned->hits.front().score.decay_factor_q16 == 65536);
+    CHECK(pinned->hits.front().score.importance_q16 == 65536);
+
+    auto recourse = query_for(scope, "copper lock");
+    auto recall_result = store.recall(recourse);
+    auto explain_result = store.explain(recourse);
+    REQUIRE(recall_result);
+    REQUIRE(explain_result);
+    CHECK(explain_result->recall == *recall_result);
+    CHECK(explain_result->query_terms == std::vector<std::string>{"copper", "lock"});
+    CHECK(explain_result->candidate_limit == recourse.candidate_limit);
+    REQUIRE(explain_result->visibility.size() == 1);
+    CHECK(explain_result->visibility.front().session == scope.session);
+    CHECK(explain_result->visibility.front().from_seq == 1);
+
+    auto capped = recourse;
+    capped.candidate_limit = 1;
+    auto capped_result = store.recall(capped);
+    REQUIRE(capped_result);
+    CHECK(capped_result->hits.size() <= 1);
+    CHECK(capped_result->stats.candidates_considered <= 1);
+    CHECK(capped_result->stats.truncated);
+}
+
+TEST_CASE("F3 incremental index updates one memory and rebuild is equivalent",
+          "[memory_scope]") {
+    const MemoryScope scope = make_scope(1, 2, 3);
+    InMemoryScopedMemoryStore store;
+    const std::vector<MemoryId> ids{test_id<MemoryId>(0, 1), test_id<MemoryId>(0, 2),
+                                    test_id<MemoryId>(0, 3)};
+    REQUIRE(store.put_revision(put_request(scope, ids[0], 0, "alpha one", 1)));
+    REQUIRE(store.put_revision(put_request(scope, ids[1], 0, "beta two", 2)));
+    REQUIRE(store.put_revision(put_request(scope, ids[2], 0, "gamma three", 3)));
+
+    auto stats = store.index_stats(scope);
+    REQUIRE(stats);
+    CHECK(stats->watermark == 3);
+    CHECK(stats->active_docs == 3);
+    CHECK(stats->index_version == memory_index_version);
+
+    auto edit = store.review(review_request(scope, ids[0], 1, 0, MemoryOverlayOp::Edit,
+                                            "delta replacement", 0.0, MemoryId{}, 4));
+    REQUIRE(edit);
+    stats = store.index_stats(scope);
+    REQUIRE(stats);
+    CHECK(stats->watermark == 4);
+    CHECK(stats->active_docs == 3);
+    CHECK(stats->last_update_changed_records == 1);
+    CHECK(stats->last_update_terms_added >= 2);
+    CHECK(stats->last_update_terms_removed >= 2);
+
+    CHECK(store.recall(query_for(scope, "alpha"))->hits.empty());
+    auto delta = store.recall(query_for(scope, "delta"));
+    REQUIRE(delta);
+    REQUIRE(delta->hits.size() == 1);
+    CHECK(delta->hits.front().memory == ids[0]);
+    CHECK(store.recall(query_for(scope, "beta"))->hits.size() == 1);
+    CHECK(store.recall(query_for(scope, "gamma"))->hits.size() == 1);
+
+    auto before_recall = store.recall(query_for(scope, "delta beta gamma"));
+    auto before_explain = store.explain(query_for(scope, "delta beta gamma"));
+    REQUIRE(before_recall);
+    REQUIRE(before_explain);
+
+    auto rebuilt = store.rebuild_scope(scope);
+    REQUIRE(rebuilt);
+    CHECK(rebuilt->rebuilt_records == 3);
+    CHECK(rebuilt->active_docs == 3);
+    CHECK(rebuilt->watermark == 4);
+    const auto after_stats = store.index_stats(scope);
+    REQUIRE(after_stats);
+    CHECK(after_stats->last_rebuild_records == 3);
+    CHECK(after_stats->watermark == 4);
+
+    auto after_recall = store.recall(query_for(scope, "delta beta gamma"));
+    auto after_explain = store.explain(query_for(scope, "delta beta gamma"));
+    REQUIRE(after_recall);
+    REQUIRE(after_explain);
+    CHECK(*after_recall == *before_recall);
+    CHECK(after_recall->hits.size() == 3);
+    CHECK(after_explain->recall == before_explain->recall);
+
+    REQUIRE(store.review(review_request(scope, ids[0], 1, 1, MemoryOverlayOp::Delete, "", 0.0,
+                                        MemoryId{}, 5)));
+    auto hidden_stats = store.index_stats(scope);
+    REQUIRE(hidden_stats);
+    CHECK(hidden_stats->active_docs == 2);
+    CHECK(hidden_stats->watermark == 5);
+    CHECK(store.recall(query_for(scope, "delta"))->hits.empty());
+    REQUIRE(store.review(review_request(scope, ids[0], 1, 2, MemoryOverlayOp::Restore, "", 0.0,
+                                        MemoryId{}, 6)));
+    CHECK(store.recall(query_for(scope, "delta"))->hits.size() == 1);
+    CHECK(store.index_stats(scope)->active_docs == 3);
+}

@@ -8,7 +8,8 @@
 - 分层：API/HTTP/WS → `api::CellGateway` → `app::CellServiceGateway` → `cell_svc::CellService` → `PostgresCellStore` → PostgreSQL；旧会话引擎（`domain/identity/session/memory/lineage/visit/quota/billing`）仍存在，新持久主线是 Cell/PostgreSQL。
 - **2026-12-18 方向重排**：停止在窄正确性/可恢复性故障窗口继续扩张；优先功能架构主干。见 `docs/07-vnext-architecture.md` §8.1.1/§8.1.2、`docs/08-development-roadmap.md`：
   - **F1 已切片验收（`bcfbe40`）**：一等 World + 版本化 RolePolicy + Grant/委托/权限/owner 保护 + 生命周期，落在 Cell 流/事务/回执/epoch/ACL 底座。
-  - **F2 已切片验收（2026-12-19）**：场景/共处/在场租约/访客能力/场景消息，共置世界分区 + schema 0018 + 世界控制面 v2 编解码 + 数据面场景行。下一功能主线为 F3 记忆作用域与检索，再到 F4 预算治理、F5 持久导演/时间线/分叉（详见 07 §8.1.3、08）。
+  - **F2 已切片验收（2026-12-19）**：场景/共处/在场租约/访客能力/场景消息，共置世界分区 + schema 0018 + 世界控制面 v2 编解码 + 数据面场景行。
+  - **F3 已切片验收（2026-12-19）**：显式 `MemoryScope(tenant/world/owner/persona/session)`、稳定 `MemoryId`+不可变 candidate revision、独立 overlay revision、旧 32 字节指纹精确绑定、谱系切点召回、结构化时态/衰减、确定性 Q16.16 recall/explain 同源与按 scope 增量投影；schema 0019 + `src/memory_pg` + CellService/HTTP。定向 7/251 + 6/850 + 1/186，完整 CTest 18/18，脚本 7/7 与逻辑恢复 9/9。下一功能主线为 F4 预算治理、F5 持久导演/时间线/分叉（详见 07 §8.1.4、08）。
   - 冻结：不再扩展 `0009–0011` 后继提案/激活/恢复索引/文件退役；不扩展 handoff spool/fail-stop 边角；不启动控制命令预留容量 schema；不继续自研 HA/quorum/fencing/DR/逻辑恢复。
 - 必须保留的底座语义：完整强类型 ULID 身份、`CommandKey` + 请求摘要、幂等回执重放、分区 `ACTIVE(epoch)`/所有权、提交点 ACL/lifecycle 检查、有界查询/IO/连接池、`local_flush` 证据、`UnknownCommit` 语义。
 - `UnknownCommit`：COMMIT 发出后超时/断连/未知回复只能保留原命令身份核对；不能把它当失败，不能因后来的 `NotCommitted` 推定先前未提交，不能盲目重派外部效果。不得降低现有 ACL/issuer/epoch/lifecycle/状态机检查。
@@ -28,7 +29,7 @@
   ```bash
   cmd //d //s //c "call D:\Player\VS\VS2026\VC\Auxiliary\Build\vcvars64.bat >nul && D:\Player\VS\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe --build build\win-release --target oly_tests -j 4"
   ```
-  常用目标：`oly_tests`、`oly-server`、`oly-task-worker`、`oly-provision`、`oly-cell-bench`；只改库时可先构建对应 `Oly::*` target（如 `oly_cell_pg`、`oly_cell_svc`、`oly_world`）再构建 `oly_tests`。
+  常用目标：`oly_tests`、`oly-server`、`oly-task-worker`、`oly-provision`、`oly-cell-bench`；只改库时可先构建对应 `Oly::*` target（如 `oly_cell_pg`、`oly_cell_svc`、`oly_world`、`oly_memory_pg`）再构建 `oly_tests`。
 - **VS x64 Native Tools / cmd 中重新配置或构建**：
   ```bat
   chcp 65001
@@ -63,8 +64,10 @@
   'C:/Program Files/PostgreSQL/18/bin/pg_ctl.exe' -D '<专用临时data目录>' -l '<server.log>' -o '-p 55432 -h 127.0.0.1' -w -t 60 start
   ```
 - 测试节奏：日常用定向 tag/单个用例；阶段收口再跑 `[integration]`/相关分片或 CTest。不要每改一行就做完整回归。当前 CTest 为 16 个普通分片 + `oly.pg` + 独立 fail-stop 进程；默认串行。既有全量断言数很大，避免无意义的重复全量运行；但与本次切片直接相关的真实 PG/HTTP 用例必须实跑并记录结果。
+- 门禁自扫按标识符边界匹配令牌（`world_commit(` 不算 CRT `_commit(`）；新增锁/线程/`sleep_for` 必须登记 `tests/gate/gate_scan.hpp`。共享测试库会遗留 sealed 分区，PG 夹具只分配未分配分区（`next_unassigned_stream`/`cell_pg::Fixture::seed` 模式），不要复用旧运行的分区生命周期。
 - 世界/权限切片测试（F1）：纯领域 `tests/unit/test_world_domain.cpp`（`[world]`）；真实 PG `tests/unit/test_world_pg.cpp`（`[integration][cell_pg][world]`）；HTTP `tests/golden/test_world_api_pg.cpp`（`[integration][api][cell][world]`）。需要迁移 `schema/0017_world_roles.sql`（依赖 0001–0016 迁移行）。
 - 场景/共处/在场切片测试（F2）：纯领域 `tests/unit/test_scene_domain.cpp`（`[scene]`）；真实 PG `tests/unit/test_scene_pg.cpp`（`[integration][cell_pg][scene]`）；HTTP `tests/golden/test_scene_api_pg.cpp`（`[integration][api][cell][scene]`）。需要迁移 `schema/0018_scenes.sql`（依赖 0001–0017 迁移行）；共享夹具 `tests/support/world_pg_fixture.hpp` 会按序补齐 0002–0018 缺失迁移。
+- 记忆作用域/检索切片测试（F3）：纯领域 `tests/unit/test_memory_scope.cpp`（`[memory_scope]`）；真实 PG `tests/unit/test_memory_pg.cpp`（`[integration][cell_pg][memory]`）；HTTP `tests/golden/test_memory_api_pg.cpp`（`[integration][api][cell][memory]`）。需要迁移 `schema/0019_memory_scopes.sql`（依赖 0001–0018）；共享夹具 `world_pg_fixture.hpp` 已补齐到 0019。
 
 ## 4. 关键模块与当前 F1/F2 设计摘要
 
@@ -82,7 +85,11 @@
 - `src/scene/`（纯领域，依赖 `Oly::core` + `Oly::cell` + `Oly::world`）：`id.hpp` 定义 `SceneId`/`SceneVisitorGrantId`/`SceneMessageId`、场景权限位 `view=1/enter=2/speak=4`、标题 UTF-8/容量/TTL/正文边界常量与校验；`scene.hpp`/`store.hpp` 定义 `SceneView`、`SceneParticipantView`、`ScenePresenceView`、`SceneVisitorGrantView`、`SceneMessageView/Page`、数据面 `SceneStore` 端口与请求（`digest` 驱动幂等）；`scene_visitor_grant_id_for`/`scene_message_id_for` 对完整 `CommandKey` 域分离 SHA-256 前 16 字节。
 - `schema/0018_scenes.sql`：`scenes`（`partition_id = partition_v1(tenant, world_id)`，生命周期 active<->frozen/archived、revision 仅随更新递增、`next_message_seq` 由场景行锁推进）、`scene_participants`（present/left 与 join/left 命令/摘要证据，触发器保护不可变并允许过期后同事务两段重入）、`scene_presence`（generation>0、TTL、过期索引、可选最近心跳命令/摘要重放证据列）、`scene_visitor_grants`（单场景、权限 1..7、单向撤销、保留历史）、`scene_messages`（每场景 seq 主键、命令/消息 ID 唯一、正文 ≤16 KiB、不可变）；每表截断触发器保护。
 - F2 语义要点：控制面 5 个 mutation（create/update/lifecycle/visitor grant/revoke）走世界命令，要求 `perm_create_scene`（owner 隐式），与事实/回执同事务；数据面 enter/leave/heartbeat/message 校验世界分区 `ACTIVE(epoch)` 与 owner guard。进入需世界 `perm_enter_scene` 或访客 grant 的 enter 位；发言需世界 enter 或访客 speak 位；访客读面仅 view/enter 位允许单场景与消息，管理员列表需世界权限。心跳同命令同摘要重放返回原 presence 不推进代次；不同命令代次不匹配 `stale_lease`，过期 `lease_expired`；过期租约读面隐藏且参与者显示不在场；消息同键同摘要重放、异摘要/重复命令 `identity_conflict`；读面边界 1024 行 / 消息页 256 行且 256 KiB。REST 路由控制写 admin、数据写 reply、读 read；响应 JSON `state`（committed/present/left/recorded）与 `effect` 场景字段见 `src/api/src/server.cpp`。
-- `scripts/` 兼容：迁移 18 后 `provision_postgres_runtime_role.py` 要求 0018 迁移行，只额外授予 `world_owners` 与 `scene_presence` DELETE（其余世界/场景表拒绝 DELETE）；`verify_postgres_logical_backup.py` 预期迁移 1–18 与 5 张场景表（fixture 验证空表）；运行脚本单元/真实 PG 测试记录见 09。
+- `src/memory/`（F3 scoped 引擎，依赖 `Oly::core`+`Oly::cell`+`Oly::world`+`Oly::lineage`）：`scoped_memory.hpp` 定义 `MemoryScope(tenant/world/owner/persona/session)`、稳定 `MemoryId`+不可变 candidate revision、版本化结构 v1（lexicon/subject/predicate/object/object_type）、有效/观测时间、confidence/importance/decay、独立 overlay 历史（accept/edit/merge/delete/pin_importance/restore）与双期望值 CAS、旧 32 字节指纹精确绑定、确定性 Q16.16 五信号评分、ASCII/CJK 词法 tokenizer 与 `replay_chain` 可见段；`scoped_memory_store.hpp` 定义 `ScopedMemoryStore` 端口及同源 `recall`/`explain`、scope 增量投影/rebuild/watermark。
+- `schema/0019_memory_scopes.sql`：权威表 `memory_scopes`（单调 watermark）、不可变 `memory_revisions`/`memory_overlays`/`memory_legacy_bindings`/`memory_commands`（幂等命令快照）、可变 `memory_heads`（候选/覆盖 revision 单调、folded state 与最新 overlay 一致性触发器）与可重建投影 `memory_search_docs`/`memory_search_terms`/`memory_entities`/`memory_predicates`/`memory_index_meta`；所有 ID 使用 `oly_cell.id16`，权威表拒绝 UPDATE/DELETE/TRUNCATE，投影允许增量重建。
+- `src/memory_pg/`：`PostgresMemoryStore` 实现 `ScopedMemoryStore`，有界连接池、migration 0019 门禁、scope/head 行锁、幂等 `memory_commands` 回执、候选/overlay CAS、精确 legacy 绑定、失效投影 `memory.index_stale`、只在受影响 memory 上重建 docs/postings、COMMIT 无确定回复返回 `memory.commit_unknown`；检索 SQL 先按完整 scope、可见 lineage 段、active state、valid/as-of 和结构/词项/实体/谓词 postings 过滤，再将行交给共享纯评分函数。
+- F3 语义要点：`owner` 是认证主体，HTTP body/query 不提供 owner；同一 `MemoryId` 在不同 scope 独立；新候选不清除既有 overlay（保留 based-on revision）；同命令同摘要重放、异摘要 `memory.identity_conflict`；旧指纹只全 32 字节精确映射，冲突拒绝且不改写；删除/合并隐藏可恢复，merge target 必须同 scope；无谱系仅精确 session，有谱系用分叉切点/祖先段隔离；`recall` 与 `explain` 同源、同 watermark；陈旧投影 fail closed，重建只读权威、不调用模型/工具。REST 写 reply、读 read，`OLY_MEMORY_DSN` 显式 opt-in。
+- `scripts/` 兼容：迁移 19 后 `provision_postgres_runtime_role.py` 要求 0019 迁移行；权威 `memory_revisions/overlays/legacy_bindings/commands` 只授 SELECT/INSERT，`memory_scopes/heads` 授 SELECT/INSERT/UPDATE，可重建投影表授 SELECT/INSERT/UPDATE/DELETE；DELETE 例外仅 `world_owners`、`scene_presence` 与 5 张记忆投影表。`verify_postgres_logical_backup.py` 预期迁移 1–19 与 5 张场景 + 11 张记忆表（fixture 验证空表）；运行脚本单元/真实 PG 测试记录见 09。
 - 旧路径与兼容：旧会话/身份/记忆/配额/计费模块仍独立存在；不要用世界/场景切片破坏旧接口。所有新模块遵循 `Result<T>`/`err(...)`/`unexpected(...)` 风格，C++20 零新依赖，`/W4 /WX` 无警告。
 
 ## 5. 协作与提交纪律

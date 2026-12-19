@@ -34,7 +34,8 @@ oly-engine/
 │   ├── domain/           领域内核：主体/卡片/会话/权限 + 权威注册表
 │   ├── identity/         身份分片：单写者 + 原子快照 + 谱系
 │   ├── session/          会话运行时：准入/估分/提示板/决策/记忆/重放
-│   ├── memory/           长期记忆：候选 × 覆盖 × 结构化 × 召回
+│   ├── memory/           长期记忆：候选 × 覆盖 × 结构化 × 召回；F3 scope/revision/retrieval
+│   ├── memory_pg/        F3 记忆 PostgreSQL 权威/投影适配器
 │   ├── config/ / quota/  配置面 / 配额
 │   ├── gateway/          模型网关：优先级车道、预留结算、熔断
 │   ├── api/              REST + WS：鉴权、命令受理、流订阅
@@ -77,6 +78,8 @@ Cell N1 后端默认关闭；设置 `OLY_CELL_DSN` 后 `server_main` 在启动�
 F1 世界/角色/权限面（迁移 0017）为 `POST /v1/cell/worlds`、`GET /v1/cell/worlds/{world}`、`GET|POST /v1/cell/worlds/{world}/roles`、`GET|POST /v1/cell/worlds/{world}/grants`、`POST /v1/cell/worlds/{world}/grants/{grant}/revoke`、`POST /v1/cell/worlds/{world}/owners`、`POST /v1/cell/worlds/{world}/owners/{principal}/remove`、`POST /v1/cell/worlds/{world}/lifecycle`。写操作要求 admin service-token scope，读操作要求 read scope。`WorldId` 与控制流 `stream_id` 共用同一 16 字节 ULID，分区沿用 `partition_v1(tenant, world_id)`；世界命令复用 Cell 身份/摘要/回执/epoch/UnknownCommit 语义，世界元数据、版本化角色 revision、授权/委托、owner、生命周期、控制流事实与 ACL 镜像在同一事务维护。owner 隐式拥有全部已定义世界权限；非 owner 权限来自活跃未过期授权并固定引用角色 revision；委托受限深度与过期时间、撤销父授权级联后代、最后 owner 不可移除。写命令响应包含 `state/replayed/tenant/world/stream/version/evidence/receipt/effect`，同键同摘要重放返回原效果。
 
 F2 场景/共处/在场面（迁移 0018）为 `POST|GET /v1/cell/worlds/{world}/scenes`、`GET /v1/cell/worlds/{world}/scenes/{scene}`、`POST .../scenes/{scene}/update|lifecycle`、`POST|GET .../scenes/{scene}/visitors`、`POST .../scenes/{scene}/visitors/{grant}/revoke`，以及数据面 `POST .../scenes/{scene}/enter|leave|heartbeat|messages`、`GET .../scenes/{scene}/participants|presence|messages`。场景与所属世界共置在同一分区，不建立独立 Cell 流：创建/更新/生命周期/访客能力经世界控制流命令与回执提交，进入/离开/心跳/消息走场景行，均先校验世界分区 `ACTIVE(epoch)`；心跳仅更新在场租约行并记录最近命令身份/摘要，支持同命令同摘要重放且不推进世界流头/不写事实，过期按数据库时间与过期索引判定。进入需要世界 `perm_enter_scene` 或该场景有效访客能力（`view/enter/speak` 位），访客隔离在单个场景。场景消息在场景行锁下分配每场景递增 `seq`，同键同摘要重放返回原消息、异摘要冲突；读面有界（场景/参与者/在场/访客最多 1024 行，消息页最多 256 条且 256 KiB）。写 scope 沿用 read/admin/reply 门禁；领域、真实 PG/HTTP 与 `[world]` 回归证据见 [09](docs/09-continuous-development.md)。
+
+F3 记忆作用域与检索面（迁移 0019）为 `POST /v1/cell/worlds/{world}/memories`、`POST .../memories/{memory}/reviews`、`GET .../memories/{memory}?persona=&session=`、`GET .../memories/recall|explain?persona=&session=&q=...`。写使用 reply scope、读使用 read scope；`owner` 始终取自认证主体，`persona/session` 显式构成完整 `(tenant,world,owner,persona,session)` 隐私 scope。候选 revision 不可变，人工覆盖独立版本化并以候选/覆盖双期望值 CAS；`MemoryId` 与内容哈希和旧 32 字节指纹分离，旧指纹仅精确一对一绑定、冲突不改写。召回在评分前应用完整 scope、谱系 `replay_chain` 切点、active/logical-hide、有效时间 `[valid_from,valid_to)`、观测上界和 subject/predicate/object 硬过滤；词法/实体/谓词/时间投影按 scope 增量更新并带 watermark，`recall` 与 `explain` 读取同一索引版本并共享同一求值路径。`OLY_MEMORY_DSN` 为显式 opt-in；配置后 `server_main` 打开迁移 0019 的 PostgreSQL 记忆存储，未配置时记忆端点 fail closed 为 `memory.unavailable`。
 
 Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默认 1），`pool_acquire_timeout_ms` 为正数（默认 5000 ms），`client_query_timeout_ms` 为正数（默认 30000 ms）。打开时先连接并验证一个槽，其余槽懒连接；每笔事务独占一个槽，超时或协议异常后的坏连接回收。等槽采用独立预算，耗尽时在事务开始前报告 `cell.pool_exhausted`（写操作为 `NotCommitted`）。客户端 query 预算是每条查询（包括 COMMIT 与协议清理）的单调时钟绝对期限，不因响应字节到达续期，也不构成整笔事务预算；等槽和 connect 有各自预算。libpq 的 DNS/connect-start 仍可能同步阻塞，需要规避 DNS 阻塞时使用 conninfo `hostaddr`。
 

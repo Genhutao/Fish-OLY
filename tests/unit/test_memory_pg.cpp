@@ -1,0 +1,603 @@
+// Real PostgreSQL tests for F3 scoped memory authority and derived projections.
+// OLY_PG_DSN is an explicit opt-in to a dedicated test database; without it every
+// case SKIPs. Shared tables are never cleared: each case allocates unique scopes.
+#include "support/world_pg_fixture.hpp"
+
+#include <oly/lineage/lineage.hpp>
+#include <oly/memory/scoped_memory_store.hpp>
+#include <oly/memory_pg/postgres_memory_store.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace oly;
+using namespace oly::test;
+namespace cell = oly::cell;
+namespace w = oly::world;
+namespace mp = oly::memory_pg;
+using memory::MemoryEffectiveState;
+using oly::MemoryId;
+using memory::MemoryLegacyBindRequest;
+using memory::MemoryLegacyResolveRequest;
+using memory::MemoryObjectType;
+using memory::MemoryOverlayOp;
+using memory::MemoryPutRevisionRequest;
+using memory::MemoryRecallRequest;
+using memory::MemoryReviewRequest;
+using memory::MemoryRevisionInput;
+using memory::MemoryScope;
+using memory::MemoryStructure;
+
+namespace {
+
+struct MemoryHarness {
+    explicit MemoryHarness(cell_pg::Fixture& fixture)
+        : pg(fixture), store(open_store(fixture.dsn)) {}
+
+    PrincipalId new_principal() { return pg.next_id<PrincipalId>(); }
+    MemoryId new_memory() { return pg.next_id<MemoryId>(); }
+    CommandId new_command() { return pg.next_id<CommandId>(); }
+    SessionId new_session() { return pg.next_id<SessionId>(); }
+
+    MemoryScope scope(unsigned char owner_suffix = 1, unsigned char persona_suffix = 2,
+                      unsigned char session_suffix = 3, unsigned char world_suffix = 4) {
+        MemoryScope value;
+        value.tenant = pg.next_id<cell::TenantId>();
+        value.world = pg.next_id<w::WorldId>();
+        value.owner = pg.next_id<PrincipalId>();
+        value.persona = pg.next_id<PrincipalId>();
+        value.session = pg.next_id<SessionId>();
+        // Suffixes are unused: each scope is a fully random identity to avoid collision
+        // with the retained shared test database. The parameters keep call sites readable.
+        (void)owner_suffix;
+        (void)persona_suffix;
+        (void)session_suffix;
+        (void)world_suffix;
+        return value;
+    }
+
+    static std::shared_ptr<mp::PostgresMemoryStore> open_store(const std::string& dsn) {
+        mp::PostgresMemoryStoreOptions options;
+        options.connection_string = dsn;
+        options.connect_timeout_seconds = 10;
+        options.statement_timeout_ms = 30000;
+        options.lock_timeout_ms = 5000;
+        options.client_query_timeout_ms = 30000;
+        options.pool_size = 2;
+        options.pool_acquire_timeout_ms = 5000;
+        auto opened = mp::PostgresMemoryStore::open(std::move(options));
+        REQUIRE(opened);
+        return std::shared_ptr<mp::PostgresMemoryStore>{std::move(*opened)};
+    }
+
+    cell::CommandIdentity identity(const MemoryScope& scope, const char* action,
+                                   const CommandId& command) const {
+        cell::CommandIdentity value;
+        value.format = cell::command_identity_version;
+        value.key.resource =
+            cell::StreamKey{scope.tenant, cell::StreamId::from_bytes(scope.session.bytes())};
+        value.key.principal = scope.owner;
+        value.key.action = action;
+        value.key.command = command;
+        value.issuer_generation = cell::Generation{1};
+        value.issued_at = cell::UnixMillis{1000};
+        value.admission_until = cell::UnixMillis{2000};
+        value.authentication.bytes.fill(std::byte{0xa5});
+        return value;
+    }
+
+    MemoryPutRevisionRequest put(const MemoryScope& scope, MemoryId memory,
+                                  std::uint64_t expected, std::string content,
+                                  std::uint64_t source_seq = 1,
+                                  std::int64_t observed_at = 1000) {
+        MemoryPutRevisionRequest request;
+        request.scope = scope;
+        request.memory = memory;
+        request.expected_revision = expected;
+        request.input.content = std::move(content);
+        request.input.source_seq = source_seq;
+        request.input.observed_at_ms = observed_at;
+        request.identity = identity(scope, memory::memory_revision_put_action, new_command());
+        request.digest = memory::digest_memory_put_revision(request).value();
+        return request;
+    }
+
+    MemoryReviewRequest review(const MemoryScope& scope, MemoryId memory,
+                               std::uint64_t candidate, std::uint64_t overlay,
+                               MemoryOverlayOp op, std::string content, double importance,
+                               MemoryId merge_target = MemoryId{}) {
+        MemoryReviewRequest request;
+        request.scope = scope;
+        request.memory = memory;
+        request.expected_candidate_revision = candidate;
+        request.expected_overlay_revision = overlay;
+        request.op = op;
+        request.content = std::move(content);
+        request.importance = importance;
+        request.merge_target = merge_target;
+        request.identity = identity(scope, memory::memory_review_action, new_command());
+        request.digest = memory::digest_memory_review(request).value();
+        return request;
+    }
+
+    MemoryLegacyBindRequest bind(const MemoryScope& scope, ContentId fingerprint,
+                                 MemoryId memory, std::uint64_t revision) {
+        MemoryLegacyBindRequest request;
+        request.scope = scope;
+        request.legacy_fingerprint = fingerprint;
+        request.memory = memory;
+        request.candidate_revision = revision;
+        request.identity = identity(scope, memory::memory_legacy_bind_action, new_command());
+        request.digest = memory::digest_memory_legacy_bind(request).value();
+        return request;
+    }
+
+    MemoryRecallRequest query(const MemoryScope& scope, std::string text) const {
+        MemoryRecallRequest request;
+        request.scope = scope;
+        request.query = std::move(text);
+        request.reference_time_ms = 1000;
+        return request;
+    }
+
+    cell_pg::Fixture& pg;
+    std::shared_ptr<mp::PostgresMemoryStore> store;
+};
+
+ContentId fingerprint(unsigned char marker) {
+    ContentId value;
+    value.bytes.fill(std::byte{0x4d});
+    value.bytes.back() = static_cast<std::byte>(marker);
+    return value;
+}
+
+void require_active(const memory::MemoryRevisionResult& result) {
+    CHECK(result.effective_state == MemoryEffectiveState::active);
+}
+
+template <typename T>
+void require_ok(const Result<T>& result, const char* label) {
+    const std::string detail =
+        result ? std::string{"ok"}
+               : result.error().code + " / " + result.error().message;
+    INFO(label << ": " << detail);
+    REQUIRE(result);
+}
+
+} // namespace
+
+TEST_CASE("F3 PostgreSQL revisions persist, replay and reject stale commands",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    const auto scope = harness.scope();
+    const MemoryId memory = harness.new_memory();
+
+    auto first_request = harness.put(scope, memory, 0, "copper lock fact");
+    auto first = harness.store->put_revision(first_request);
+    REQUIRE(first);
+    CHECK(first->revision == 1);
+    CHECK(first->overlay_revision == 0);
+    require_active(*first);
+
+    auto view = harness.store->get(memory::MemoryGetRequest{scope, memory});
+    require_ok(view, "get");
+    CHECK(view->candidate_revision == 1);
+    CHECK(view->revision.content == "copper lock fact");
+    CHECK(view->effective_content == "copper lock fact");
+    CHECK_FALSE(view->reviewed);
+
+    auto replayed = harness.store->put_revision(first_request);
+    REQUIRE(replayed);
+    CHECK(replayed->replayed);
+    CHECK(replayed->revision == 1);
+
+    auto changed = first_request;
+    changed.input.content = "different content";
+    changed.digest = memory::digest_memory_put_revision(changed).value();
+    auto conflict = harness.store->put_revision(changed);
+    REQUIRE_FALSE(conflict);
+    CHECK(conflict.error().code == "memory.identity_conflict");
+
+    auto stale = harness.store->put_revision(harness.put(scope, memory, 0, "stale"));
+    REQUIRE_FALSE(stale);
+    CHECK(stale.error().code == "memory.revision_conflict");
+
+    auto second = harness.store->put_revision(
+        harness.put(scope, memory, 1, "second candidate", 2, 1100));
+    REQUIRE(second);
+    CHECK(second->revision == 2);
+    CHECK(harness.store->get(memory::MemoryGetRequest{scope, memory})->revision.content ==
+          "second candidate");
+
+    auto reopened = MemoryHarness::open_store(fixture->dsn);
+    const auto reopened_view = reopened->get(memory::MemoryGetRequest{scope, memory});
+    REQUIRE(reopened_view);
+    CHECK(reopened_view->candidate_revision == 2);
+    CHECK(reopened_view->revision.content == "second candidate");
+}
+
+TEST_CASE("F3 PostgreSQL overlays keep revision bases and immutable history",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    const auto scope = harness.scope();
+    const MemoryId memory = harness.new_memory();
+    const MemoryId merge_target = harness.new_memory();
+
+    REQUIRE(harness.store->put_revision(harness.put(scope, memory, 0, "base text")));
+    REQUIRE(harness.store->put_revision(harness.put(scope, merge_target, 0, "merge text")));
+
+    auto edited = harness.store->review(harness.review(scope, memory, 1, 0,
+                                                       MemoryOverlayOp::Edit, "edited text",
+                                                       0.0));
+    require_ok(edited, "edit");
+    CHECK(edited->overlay_revision == 1);
+    CHECK(edited->overlay_base_revision == 1);
+    CHECK(edited->overlay.edited_content == std::optional<std::string>{"edited text"});
+    CHECK(harness.store->get(memory::MemoryGetRequest{scope, memory})->effective_content ==
+          "edited text");
+
+    auto second = harness.store->put_revision(
+        harness.put(scope, memory, 1, "candidate two", 2, 1200));
+    REQUIRE(second);
+    CHECK(second->revision == 2);
+    CHECK(second->overlay_revision == 1);
+    CHECK(second->overlay_base_revision == 1);
+    CHECK(harness.store->get(memory::MemoryGetRequest{scope, memory})->effective_content ==
+          "edited text");
+
+    auto pin = harness.store->review(harness.review(scope, memory, 2, 1,
+                                                    MemoryOverlayOp::PinImportance, "", 0.8));
+    REQUIRE(pin);
+    CHECK(pin->overlay.importance == std::optional<double>{0.8});
+
+    auto removed = harness.store->review(harness.review(scope, memory, 2, 2,
+                                                         MemoryOverlayOp::Delete, "", 0.0));
+    REQUIRE(removed);
+    CHECK(removed->effective_state == MemoryEffectiveState::deleted);
+    auto hidden = harness.store->recall(harness.query(scope, "edited"));
+    REQUIRE(hidden);
+    CHECK(hidden->hits.empty());
+
+    auto restored = harness.store->review(harness.review(scope, memory, 2, 3,
+                                                         MemoryOverlayOp::Restore, "", 0.0));
+    REQUIRE(restored);
+    CHECK(restored->effective_state == MemoryEffectiveState::active);
+    CHECK(harness.store->recall(harness.query(scope, "edited"))->hits.size() == 1);
+
+    auto merged = harness.store->review(harness.review(scope, memory, 2, 4,
+                                                       MemoryOverlayOp::Merge, "", 0.0,
+                                                       merge_target));
+    REQUIRE(merged);
+    CHECK(merged->effective_state == MemoryEffectiveState::merged);
+    CHECK(harness.store->recall(harness.query(scope, "edited"))->hits.empty());
+
+    auto missing = harness.store->review(harness.review(scope, memory, 2, 5,
+                                                        MemoryOverlayOp::Merge, "", 0.0,
+                                                        harness.new_memory()));
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error().code == "memory.review_merge_target_missing");
+
+    auto accepted = harness.store->review(harness.review(scope, memory, 2, 5,
+                                                         MemoryOverlayOp::Accept, "", 0.0));
+    REQUIRE(accepted);
+    CHECK(accepted->effective_state == MemoryEffectiveState::active);
+    CHECK(harness.store->recall(harness.query(scope, "edited"))->hits.size() == 1);
+
+    // Direct SQL cannot rewrite immutable authority or make a head state inconsistent.
+    world_pg::Args revision_args;
+    revision_args.id(scope.tenant);
+    revision_args.id(scope.world);
+    revision_args.id(scope.owner);
+    revision_args.id(scope.persona);
+    revision_args.id(scope.session);
+    revision_args.id(memory);
+    revision_args.integer(1);
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.memory_revisions SET content = 'tampered' "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6 AND revision=$7",
+        revision_args, "memory.revision_immutable");
+    world_pg::expect_sql_error(fixture->conn,
+        "DELETE FROM oly_cell.memory_overlays "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6 AND overlay_revision=$7",
+        revision_args, "memory.overlay_immutable");
+    world_pg::Args head_args;
+    head_args.id(scope.tenant);
+    head_args.id(scope.world);
+    head_args.id(scope.owner);
+    head_args.id(scope.persona);
+    head_args.id(scope.session);
+    head_args.id(memory);
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.memory_heads SET effective_state = 'merged' "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6",
+        head_args, "memory.head_invalid");
+}
+
+TEST_CASE("F3 PostgreSQL legacy fingerprints resolve exactly and never rewrite",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    const auto scope = harness.scope();
+    const MemoryId memory_a = harness.new_memory();
+    const MemoryId memory_b = harness.new_memory();
+    REQUIRE(harness.store->put_revision(harness.put(scope, memory_a, 0, "legacy alpha")));
+    REQUIRE(harness.store->put_revision(harness.put(scope, memory_b, 0, "legacy beta")));
+
+    ContentId fp_a = fingerprint(1);
+    ContentId fp_b = fingerprint(2);
+    CHECK(std::equal(fp_a.bytes.begin(), fp_a.bytes.begin() + 16, fp_b.bytes.begin()));
+    CHECK(fp_a != fp_b);
+
+    auto bound_a = harness.store->bind_legacy(harness.bind(scope, fp_a, memory_a, 1));
+    REQUIRE(bound_a);
+    auto bound_b = harness.store->bind_legacy(harness.bind(scope, fp_b, memory_b, 1));
+    REQUIRE(bound_b);
+    auto resolved_a = harness.store->resolve_legacy(MemoryLegacyResolveRequest{scope, fp_a});
+    REQUIRE(resolved_a);
+    CHECK(resolved_a->memory == memory_a);
+    auto resolved_b = harness.store->resolve_legacy(MemoryLegacyResolveRequest{scope, fp_b});
+    REQUIRE(resolved_b);
+    CHECK(resolved_b->memory == memory_b);
+
+    auto conflict = harness.store->bind_legacy(harness.bind(scope, fp_a, memory_b, 1));
+    REQUIRE_FALSE(conflict);
+    CHECK(conflict.error().code == "memory.legacy_binding_conflict");
+    const auto still_a = harness.store->resolve_legacy(
+        MemoryLegacyResolveRequest{scope, fp_a});
+    REQUIRE(still_a);
+    CHECK(still_a->memory == memory_a);
+
+    auto unknown = harness.store->resolve_legacy(
+        MemoryLegacyResolveRequest{scope, fingerprint(9)});
+    REQUIRE_FALSE(unknown);
+    CHECK(unknown.error().code == "memory.legacy_fingerprint_unknown");
+
+    auto target_missing = harness.store->bind_legacy(harness.bind(scope, fp_a, memory_a, 9));
+    REQUIRE_FALSE(target_missing);
+    CHECK(target_missing.error().code == "memory.legacy_target_missing");
+}
+
+TEST_CASE("F3 PostgreSQL scopes isolate reads and projection updates stay incremental",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    const auto scope = harness.scope();
+    const auto other_owner = harness.scope();
+    const MemoryId memory = harness.new_memory();
+    const MemoryId untouched = harness.new_memory();
+    REQUIRE(harness.store->put_revision(harness.put(scope, untouched, 0, "stable beta")));
+    REQUIRE(harness.store->put_revision(harness.put(scope, memory, 0, "alpha secret")));
+    REQUIRE(harness.store->put_revision(harness.put(other_owner, memory, 0,
+                                                   "other owner secret")));
+
+    auto own = harness.store->recall(harness.query(scope, "secret"));
+    require_ok(own, "recall own");
+    REQUIRE(own->hits.size() == 1);
+    CHECK(own->hits.front().content == "alpha secret");
+    auto other = harness.store->recall(harness.query(other_owner, "secret"));
+    REQUIRE(other);
+    REQUIRE(other->hits.size() == 1);
+    CHECK(other->hits.front().content == "other owner secret");
+    CHECK(harness.store->recall(harness.query(scope, "other"))->hits.empty());
+
+    const auto started = std::chrono::steady_clock::now();
+    auto edit = harness.store->review(harness.review(scope, memory, 1, 0,
+                                                     MemoryOverlayOp::Edit, "delta gamma", 0.0));
+    REQUIRE(edit);
+    const auto update_elapsed = std::chrono::steady_clock::now() - started;
+    CHECK(harness.store->recall(harness.query(scope, "alpha"))->hits.empty());
+    auto delta = harness.store->recall(harness.query(scope, "delta"));
+    REQUIRE(delta);
+    REQUIRE(delta->hits.size() == 1);
+    CHECK(delta->hits.front().memory == memory);
+    CHECK(harness.store->recall(harness.query(scope, "stable"))->hits.size() == 1);
+
+    // Only the edited memory's projection changed; the untouched memory keeps its rows.
+    world_pg::Args untouched_args;
+    untouched_args.id(scope.tenant);
+    untouched_args.id(scope.world);
+    untouched_args.id(scope.owner);
+    untouched_args.id(scope.persona);
+    untouched_args.id(scope.session);
+    untouched_args.id(untouched);
+    const auto untouched_posting_rows = world_pg::count_rows(fixture->conn,
+        "SELECT count(*) FROM oly_cell.memory_search_terms "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6", untouched_args);
+    CHECK(untouched_posting_rows >= 2);
+    INFO("PostgreSQL scoped memory update elapsed_us="
+         << std::chrono::duration_cast<std::chrono::microseconds>(update_elapsed).count());
+
+    auto stats = harness.store->index_stats(scope);
+    REQUIRE(stats);
+    CHECK(stats->active_docs == 2);
+    CHECK(stats->watermark >= 3);
+
+    auto deleted = harness.store->review(harness.review(scope, memory, 1, 1,
+                                                        MemoryOverlayOp::Delete, "", 0.0));
+    REQUIRE(deleted);
+    CHECK(harness.store->recall(harness.query(scope, "delta"))->hits.empty());
+    CHECK(harness.store->index_stats(scope)->active_docs == 1);
+    auto restored = harness.store->review(harness.review(scope, memory, 1, 2,
+                                                         MemoryOverlayOp::Restore, "", 0.0));
+    REQUIRE(restored);
+    REQUIRE(harness.store->recall(harness.query(scope, "delta"))->hits.size() == 1);
+    CHECK(harness.store->index_stats(scope)->active_docs == 2);
+}
+
+TEST_CASE("F3 PostgreSQL recall applies lineage cutoffs before scoring",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    MemoryScope root = harness.scope();
+    MemoryScope child = root;
+    child.session = harness.new_session();
+    MemoryScope sibling = root;
+    sibling.session = harness.new_session();
+    MemoryScope unknown = root;
+    unknown.session = harness.new_session();
+
+    lineage::Lineage lineage;
+    REQUIRE(lineage.register_root(root.session, harness.new_session()));
+    REQUIRE(lineage.advance(root.session, 10));
+    REQUIRE(lineage.fork(root.session, 5, child.session));
+    REQUIRE(lineage.advance(child.session, 6));
+    REQUIRE(lineage.fork(root.session, 4, sibling.session));
+    REQUIRE(lineage.advance(sibling.session, 5));
+
+    const MemoryId root_early = harness.new_memory();
+    const MemoryId root_late = harness.new_memory();
+    const MemoryId child_mem = harness.new_memory();
+    const MemoryId sibling_mem = harness.new_memory();
+    REQUIRE(harness.store->put_revision(harness.put(root, root_early, 0, "root shared", 2)));
+    REQUIRE(harness.store->put_revision(harness.put(root, root_late, 0, "root late", 7)));
+    REQUIRE(harness.store->put_revision(harness.put(child, child_mem, 0, "child own", 6)));
+    REQUIRE(harness.store->put_revision(harness.put(sibling, sibling_mem, 0, "sibling own",
+                                                    5)));
+    auto from_child = harness.query(child, "own");
+    from_child.lineage = &lineage;
+    auto child_result = harness.store->recall(from_child);
+    REQUIRE(child_result);
+    REQUIRE(child_result->hits.size() == 1);
+    CHECK(child_result->hits.front().memory == child_mem);
+    auto from_child_shared = harness.query(child, "root");
+    from_child_shared.lineage = &lineage;
+    auto shared_result = harness.store->recall(from_child_shared);
+    require_ok(shared_result, "lineage recall");
+    REQUIRE(shared_result->hits.size() == 1);
+    CHECK(shared_result->hits.front().memory == root_early);
+    CHECK(shared_result->stats.visible_scopes == 2);
+
+    auto from_sibling = harness.query(sibling, "own");
+    from_sibling.lineage = &lineage;
+    auto sibling_result = harness.store->recall(from_sibling);
+    REQUIRE(sibling_result);
+    REQUIRE(sibling_result->hits.size() == 1);
+    CHECK(sibling_result->hits.front().memory == sibling_mem);
+
+    auto from_root = harness.query(root, "own");
+    from_root.lineage = &lineage;
+    CHECK(harness.store->recall(from_root)->hits.empty());
+
+    auto unknown_query = harness.query(unknown, "root");
+    unknown_query.lineage = &lineage;
+    auto unknown_result = harness.store->recall(unknown_query);
+    REQUIRE_FALSE(unknown_result);
+    CHECK(unknown_result.error().code == "memory.lineage_unknown");
+
+    auto exact = harness.store->recall(harness.query(root, "root"));
+    REQUIRE(exact);
+    REQUIRE(exact->hits.size() == 2);
+    for (const auto& hit : exact->hits) CHECK(hit.scope.session == root.session);
+}
+
+TEST_CASE("F3 PostgreSQL recall and explain share one index and rebuild recovers",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    const auto scope = harness.scope();
+    const MemoryId structured = harness.new_memory();
+    const MemoryId plain = harness.new_memory();
+
+    MemoryPutRevisionRequest structured_request =
+        harness.put(scope, structured, 0, "台灯 铜锁 旧制", 1, 1000);
+    structured_request.input.valid_from_ms = 100;
+    structured_request.input.valid_to_ms = 200;
+    structured_request.input.structure =
+        MemoryStructure{"v1", "台灯", "has_part", "铜锁", MemoryObjectType::entity};
+    structured_request.input.importance = 1.0;
+    structured_request.digest =
+        memory::digest_memory_put_revision(structured_request).value();
+    REQUIRE(harness.store->put_revision(structured_request));
+    REQUIRE(harness.store->put_revision(harness.put(scope, plain, 0, "plain copper", 1, 1000)));
+
+    MemoryRecallRequest structured_query = harness.query(scope, "铜锁");
+    structured_query.subject = "台灯";
+    structured_query.predicate = "has_part";
+    structured_query.object = "铜锁";
+    structured_query.valid_at_ms = 150;
+    auto recall_result = harness.store->recall(structured_query);
+    require_ok(recall_result, "structure recall");
+    REQUIRE(recall_result->hits.size() == 1);
+    CHECK(recall_result->hits.front().memory == structured);
+    CHECK(recall_result->hits.front().score.structure_q16 == 65536);
+    auto explain_result = harness.store->explain(structured_query);
+    REQUIRE(explain_result);
+    CHECK(explain_result->recall == *recall_result);
+    CHECK(explain_result->query_terms == std::vector<std::string>{"铜锁"});
+    CHECK(explain_result->candidate_limit == structured_query.candidate_limit);
+
+    auto word = harness.store->recall(harness.query(scope, "copper"));
+    REQUIRE(word);
+    REQUIRE(word->hits.size() == 1);
+    CHECK(word->hits.front().memory == plain);
+
+    MemoryRecallRequest late_query = harness.query(scope, "copper");
+    late_query.recency_window_ms = 1000;
+    late_query.reference_time_ms = 11000;
+    auto late = harness.store->recall(late_query);
+    REQUIRE(late);
+    REQUIRE(late->hits.size() == 1);
+    CHECK(late->hits.front().score.recency_q16 < 65536);
+
+    // Deliberately make the derived projection stale; reads fail closed and rebuild
+    // restores identical hits without changing authority rows.
+    world_pg::Args meta_args;
+    meta_args.id(scope.tenant);
+    meta_args.id(scope.world);
+    meta_args.id(scope.owner);
+    meta_args.id(scope.persona);
+    meta_args.id(scope.session);
+    cell_pg::sql(fixture->conn,
+        "UPDATE oly_cell.memory_index_meta SET watermark = 0 WHERE tenant_id=$1 "
+        "AND world_id=$2 AND owner_id=$3 AND persona_id=$4 AND session_id=$5",
+        meta_args);
+    auto stale = harness.store->recall(harness.query(scope, "copper"));
+    REQUIRE_FALSE(stale);
+    CHECK(stale.error().code == "memory.index_stale");
+
+    const auto rebuild_started = std::chrono::steady_clock::now();
+    auto rebuilt = harness.store->rebuild_scope(scope);
+    REQUIRE(rebuilt);
+    const auto rebuild_elapsed = std::chrono::steady_clock::now() - rebuild_started;
+    CHECK(rebuilt->rebuilt_records == 2);
+    CHECK(rebuilt->active_docs == 2);
+    auto restored = harness.store->recall(harness.query(scope, "copper"));
+    REQUIRE(restored);
+    REQUIRE(restored->hits.size() == 1);
+    CHECK(restored->hits.front().memory == plain);
+    auto restored_explain = harness.store->explain(harness.query(scope, "copper"));
+    REQUIRE(restored_explain);
+    CHECK(restored_explain->recall == *restored);
+    auto stats = harness.store->index_stats(scope);
+    REQUIRE(stats);
+    CHECK(stats->active_docs == 2);
+    CHECK(stats->watermark == rebuilt->watermark);
+    INFO("PostgreSQL scoped memory rebuild elapsed_us="
+         << std::chrono::duration_cast<std::chrono::microseconds>(rebuild_elapsed).count());
+}

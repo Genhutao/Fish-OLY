@@ -10,6 +10,9 @@
 #include <oly/app/cell_service_gateway.hpp>
 #include <oly/app/cell_pricing.hpp>
 #include <oly/cell_svc/cell_service.hpp>
+#if defined(OLY_HAS_MEMORY_PG)
+#include <oly/memory_pg/postgres_memory_store.hpp>
+#endif
 #endif
 #include <oly/core/id.hpp>
 #include <oly/core/ulid.hpp>
@@ -80,7 +83,7 @@ const char* configured_cell_dsn() {
              "OLY_CELL_CLIENT_QUERY_TIMEOUT_MS", "OLY_CELL_POOL_SIZE", "OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS",
              "OLY_CELL_MAX_APPEND_ATTEMPTS", "OLY_CELL_RECEIPT_RETENTION_MS", "OLY_CELL_BOOTSTRAP",
              "OLY_CELL_REQUIRE_ADMISSION_QUOTA", "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS",
-             "OLY_CELL_PRICING_FILE"}) {
+             "OLY_CELL_PRICING_FILE", "OLY_MEMORY_DSN", "OLY_MEMORY_POOL_SIZE"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -245,6 +248,29 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
         if (!policy) app::startup::reject("OLY_CELL_PRICING_FILE", policy.error().code);
         options.fixed_pricing = std::move(*policy);
     }
+#if defined(OLY_HAS_MEMORY_PG)
+    if (const char* memory_dsn = std::getenv("OLY_MEMORY_DSN")) {
+        if (*memory_dsn == '\0') app::startup::reject("OLY_MEMORY_DSN", "must not be empty");
+        memory_pg::PostgresMemoryStoreOptions memory_options;
+        memory_options.connection_string = memory_dsn;
+        memory_options.connect_timeout_seconds = options.store.connect_timeout_seconds;
+        memory_options.statement_timeout_ms = options.store.statement_timeout_ms;
+        memory_options.lock_timeout_ms = options.store.lock_timeout_ms;
+        memory_options.client_query_timeout_ms = options.store.client_query_timeout_ms;
+        memory_options.pool_size = static_cast<int>(
+            size_from_env("OLY_MEMORY_POOL_SIZE", 4, 1, 16));
+        memory_options.pool_acquire_timeout_ms = options.store.pool_acquire_timeout_ms;
+        auto store = memory_pg::PostgresMemoryStore::open(std::move(memory_options));
+        if (!store) {
+            app::startup::reject("OLY_MEMORY_DSN",
+                                 std::string{"cannot open memory store: "} +
+                                     store.error().code);
+        }
+        options.memory_store =
+            std::shared_ptr<memory::ScopedMemoryStore>(std::move(*store));
+    }
+#endif
+
     auto opened = cell_svc::CellService::open(std::move(options));
     if (!opened) {
         app::startup::reject("OLY_CELL_DSN",

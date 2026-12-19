@@ -5,6 +5,7 @@
 #pragma once
 
 #include "oly/cell_pg/postgres_store.hpp"
+#include "oly/cell_svc/memory_service.hpp"
 #include "oly/cell_svc/scene_service.hpp"
 #include "oly/cell_svc/world_service.hpp"
 
@@ -62,6 +63,9 @@ struct FixedPricingPolicy {
 
 struct CellServiceOptions {
     cell::PostgresStoreOptions store;
+    // F3 scoped memory authority/projection port. Null keeps memory endpoints closed
+    // with memory.unavailable; it never falls back to a legacy in-process ledger.
+    std::shared_ptr<memory::ScopedMemoryStore> memory_store;
     // Trusted application composition key. The service signs fresh admissions; it never
     // re-signs an old command with a later window.
     cell::IdentitySigningKey signing_key;
@@ -276,6 +280,20 @@ public:
     Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
         const SceneReadRequest& request);
     Result<scene::SceneMessagePage> list_scene_messages(const SceneMessageReadRequest& request);
+
+    // F3 scoped memories. Mutations issue signed command identities over the session's
+    // deterministic Cell stream identity; storage retains idempotent receipts and full
+    // candidate/overlay revisions. Reads enforce the complete owner/privacy scope.
+    MemoryPutOutcome put_memory_revision(const PutMemoryRevisionRequest& request);
+    MemoryReviewOutcome review_memory(const ReviewMemoryRequest& request);
+    Result<memory::MemoryRecordView> get_memory(const GetMemoryRequest& request);
+    Result<memory::MemoryRecallResult> recall_memory(
+        const memory::MemoryRecallRequest& request);
+    Result<memory::MemoryExplainResult> explain_memory(
+        const memory::MemoryRecallRequest& request);
+    Result<memory::MemoryRebuildResult> rebuild_memory_scope(
+        const memory::MemoryScope& scope);
+    Result<memory::MemoryIndexStats> memory_index_stats(const memory::MemoryScope& scope);
 
 private:
     struct Impl;

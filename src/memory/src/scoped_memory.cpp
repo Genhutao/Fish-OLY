@@ -1,0 +1,876 @@
+// OLY · memory: F3 scoped memory validation, canonical digests, tokenizer,
+// lineage visibility, overlay folding and deterministic Q16.16 scoring.
+#include "oly/memory/scoped_memory.hpp"
+
+#include "oly/core/hash.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace oly::memory {
+namespace {
+
+std::vector<std::byte> bytes_of(std::string_view text) {
+    std::vector<std::byte> out;
+    out.reserve(text.size());
+    for (const char raw : text) {
+        out.push_back(static_cast<std::byte>(static_cast<unsigned char>(raw)));
+    }
+    return out;
+}
+
+std::vector<std::byte> u64_bytes(std::uint64_t value) {
+    std::vector<std::byte> out(8);
+    for (std::size_t i = 0; i < 8; ++i) {
+        out[i] = static_cast<std::byte>((value >> (56 - i * 8)) & 0xffu);
+    }
+    return out;
+}
+
+std::vector<std::byte> i64_bytes(std::int64_t value) {
+    return u64_bytes(static_cast<std::uint64_t>(value));
+}
+
+std::vector<std::byte> double_bytes(double value) {
+    return u64_bytes(std::bit_cast<std::uint64_t>(value));
+}
+
+template <typename Id>
+std::vector<std::byte> id_bytes(const Id& id) {
+    const auto& bytes = id.bytes();
+    return std::vector<std::byte>(bytes.begin(), bytes.end());
+}
+
+std::vector<std::byte> content_bytes(const ContentId& id) {
+    return std::vector<std::byte>(id.bytes.begin(), id.bytes.end());
+}
+
+void add(cell::CanonicalRequest& canonical, std::string name,
+         std::vector<std::byte> value) {
+    canonical.fields.push_back(cell::RequestField{std::move(name), std::move(value)});
+}
+
+void add_text(cell::CanonicalRequest& canonical, std::string name, std::string_view text) {
+    add(canonical, std::move(name), bytes_of(text));
+}
+
+void add_u64(cell::CanonicalRequest& canonical, std::string name, std::uint64_t value) {
+    add(canonical, std::move(name), u64_bytes(value));
+}
+
+void add_i64(cell::CanonicalRequest& canonical, std::string name, std::int64_t value) {
+    add(canonical, std::move(name), i64_bytes(value));
+}
+
+void add_double(cell::CanonicalRequest& canonical, std::string name, double value) {
+    add(canonical, std::move(name), double_bytes(value));
+}
+
+void add_scope(cell::CanonicalRequest& canonical, const MemoryScope& scope) {
+    add(canonical, "scope.tenant", id_bytes(scope.tenant));
+    add(canonical, "scope.world", id_bytes(scope.world));
+    add(canonical, "scope.owner", id_bytes(scope.owner));
+    add(canonical, "scope.persona", id_bytes(scope.persona));
+    add(canonical, "scope.session", id_bytes(scope.session));
+}
+
+void add_revision_input(cell::CanonicalRequest& canonical, const MemoryRevisionInput& input) {
+    add_u64(canonical, "input.kind", static_cast<std::uint64_t>(input.kind));
+    add_text(canonical, "input.content", input.content);
+    add_u64(canonical, "input.has_structure", input.structure ? 1u : 0u);
+    if (input.structure) {
+        add_u64(canonical, "input.structure.schema", 1u);
+        add_text(canonical, "input.structure.lexicon", input.structure->lexicon_version);
+        add_text(canonical, "input.structure.subject", input.structure->subject);
+        add_text(canonical, "input.structure.predicate", input.structure->predicate);
+        add_text(canonical, "input.structure.object", input.structure->object);
+        add_u64(canonical, "input.structure.object_type",
+                static_cast<std::uint64_t>(input.structure->object_type));
+    }
+    add_i64(canonical, "input.valid_from_ms", input.valid_from_ms);
+    add_u64(canonical, "input.has_valid_to", input.valid_to_ms ? 1u : 0u);
+    if (input.valid_to_ms) add_i64(canonical, "input.valid_to_ms", *input.valid_to_ms);
+    add_i64(canonical, "input.observed_at_ms", input.observed_at_ms);
+    add_double(canonical, "input.confidence", input.confidence);
+    add_double(canonical, "input.importance", input.importance);
+    add_i64(canonical, "input.decay_half_life_ms", input.decay_half_life_ms);
+    add_u64(canonical, "input.source_seq", input.source_seq);
+    add_text(canonical, "input.inducer_version", input.inducer_version);
+}
+
+bool valid_ascii_name(std::string_view text, std::size_t max_len) noexcept {
+    if (text.empty() || text.size() > max_len) return false;
+    for (const char raw : text) {
+        const auto c = static_cast<unsigned char>(raw);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_predicate(std::string_view text) noexcept {
+    if (text.empty() || text.size() > max_scoped_memory_predicate) return false;
+    const auto first = static_cast<unsigned char>(text.front());
+    if (!(first >= 'a' && first <= 'z')) return false;
+    for (const char raw : text) {
+        const auto c = static_cast<unsigned char>(raw);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+              c == '.' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_object_type(MemoryObjectType type) noexcept {
+    return type == MemoryObjectType::entity || type == MemoryObjectType::literal ||
+           type == MemoryObjectType::time;
+}
+
+bool valid_kind(MemoryKind kind) noexcept {
+    return kind == MemoryKind::fact || kind == MemoryKind::summary ||
+           kind == MemoryKind::episode;
+}
+
+bool valid_utf8(std::string_view text) noexcept {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char first = static_cast<unsigned char>(text[i]);
+        if (first == 0) return false;
+        if (first < 0x80) {
+            ++i;
+            continue;
+        }
+        std::uint32_t cp = 0;
+        std::size_t len = 0;
+        std::uint32_t minimum = 0;
+        if ((first & 0xe0) == 0xc0) {
+            cp = first & 0x1f;
+            len = 2;
+            minimum = 0x80;
+        } else if ((first & 0xf0) == 0xe0) {
+            cp = first & 0x0f;
+            len = 3;
+            minimum = 0x800;
+        } else if ((first & 0xf8) == 0xf0) {
+            cp = first & 0x07;
+            len = 4;
+            minimum = 0x10000;
+        } else {
+            return false;
+        }
+        if (i + len > text.size()) return false;
+        for (std::size_t j = 1; j < len; ++j) {
+            const unsigned char next = static_cast<unsigned char>(text[i + j]);
+            if ((next & 0xc0) != 0x80) return false;
+            cp = (cp << 6) | (next & 0x3f);
+        }
+        if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) || cp == 0) {
+            return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+Result<std::vector<std::uint32_t>> decode_utf8_codepoints(std::string_view text) {
+    std::vector<std::uint32_t> cps;
+    cps.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char first = static_cast<unsigned char>(text[i]);
+        if (first == 0) return unexpected(err("memory.invalid_text", "NUL codepoint"));
+        if (first < 0x80) {
+            cps.push_back(first);
+            ++i;
+            continue;
+        }
+        std::uint32_t cp = 0;
+        std::size_t len = 0;
+        std::uint32_t minimum = 0;
+        if ((first & 0xe0) == 0xc0) {
+            cp = first & 0x1f;
+            len = 2;
+            minimum = 0x80;
+        } else if ((first & 0xf0) == 0xe0) {
+            cp = first & 0x0f;
+            len = 3;
+            minimum = 0x800;
+        } else if ((first & 0xf8) == 0xf0) {
+            cp = first & 0x07;
+            len = 4;
+            minimum = 0x10000;
+        } else {
+            return unexpected(err("memory.invalid_text", "invalid UTF-8 lead byte"));
+        }
+        if (i + len > text.size()) {
+            return unexpected(err("memory.invalid_text", "truncated UTF-8 sequence"));
+        }
+        for (std::size_t j = 1; j < len; ++j) {
+            const unsigned char next = static_cast<unsigned char>(text[i + j]);
+            if ((next & 0xc0) != 0x80) {
+                return unexpected(err("memory.invalid_text", "invalid UTF-8 continuation"));
+            }
+            cp = (cp << 6) | (next & 0x3f);
+        }
+        if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) || cp == 0) {
+            return unexpected(err("memory.invalid_text", "invalid UTF-8 codepoint"));
+        }
+        cps.push_back(cp);
+        i += len;
+    }
+    return cps;
+}
+
+void append_utf8(std::string& out, std::uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+}
+
+Result<std::vector<std::string>> tokenize_utf8_tokens(std::string_view text) {
+    auto decoded = decode_utf8_codepoints(text);
+    if (!decoded) return unexpected(decoded.error());
+    const auto& codepoints = *decoded;
+    std::vector<std::string> tokens;
+    std::size_t i = 0;
+    while (i < codepoints.size()) {
+        const std::uint32_t cp = codepoints[i];
+        if (cp < 0x80 && ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
+                          (cp >= 'a' && cp <= 'z'))) {
+            std::string run;
+            run.reserve(64);
+            while (i < codepoints.size()) {
+                const std::uint32_t c = codepoints[i];
+                if (c >= 0x80 || !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                                   (c >= 'a' && c <= 'z'))) {
+                    break;
+                }
+                char ch = static_cast<char>(c);
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                run.push_back(ch);
+                ++i;
+                if (run.size() == 64) {
+                    tokens.push_back(run);
+                    run.clear();
+                }
+            }
+            if (!run.empty()) tokens.push_back(std::move(run));
+            continue;
+        }
+        if (cp >= 0x80) {
+            std::vector<std::uint32_t> run;
+            while (i < codepoints.size() && codepoints[i] >= 0x80) {
+                run.push_back(codepoints[i]);
+                ++i;
+            }
+            if (run.size() == 1) {
+                std::string token;
+                append_utf8(token, run.front());
+                tokens.push_back(std::move(token));
+            } else if (run.size() >= 2) {
+                for (std::size_t j = 0; j + 1 < run.size(); ++j) {
+                    std::string token;
+                    append_utf8(token, run[j]);
+                    append_utf8(token, run[j + 1]);
+                    tokens.push_back(std::move(token));
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+    return tokens;
+}
+
+bool valid_importance_or_zero(double value) noexcept {
+    // Non-pin operations require exactly positive zero for their unused field.
+    return value == 0.0 && !std::signbit(value);
+}
+
+bool valid_confidence(double value) noexcept {
+    return std::isfinite(value) && value >= 0.0 && value <= 1.0 &&
+           !(value == 0.0 && std::signbit(value));
+}
+
+bool valid_structure(const MemoryStructure& structure,
+                     std::size_t max_lexicon, std::size_t max_subject,
+                     std::size_t max_object, std::string& error) {
+    if (!valid_ascii_name(structure.lexicon_version, max_lexicon)) {
+        error = "invalid lexicon version";
+        return false;
+    }
+    if (structure.subject.empty() || structure.subject.size() > max_subject ||
+        !valid_utf8(structure.subject)) {
+        error = "invalid structure subject";
+        return false;
+    }
+    if (!valid_predicate(structure.predicate)) {
+        error = "invalid structure predicate";
+        return false;
+    }
+    if (structure.object.empty() || structure.object.size() > max_object ||
+        !valid_utf8(structure.object)) {
+        error = "invalid structure object";
+        return false;
+    }
+    if (!valid_object_type(structure.object_type)) {
+        error = "invalid structure object type";
+        return false;
+    }
+    return true;
+}
+
+std::uint32_t q16_from_unit(double value) noexcept {
+    if (!std::isfinite(value) || value <= 0.0) return 0;
+    if (value >= 1.0) return 65536;
+    const double scaled = std::floor(value * 65536.0 + 0.5);
+    if (scaled <= 0.0) return 0;
+    if (scaled >= 65536.0) return 65536;
+    return static_cast<std::uint32_t>(scaled);
+}
+
+std::uint32_t ratio_q16(std::uint64_t numerator, std::uint64_t age) noexcept {
+    if (numerator == 0) return 0;
+    if (age == 0) return 65536;
+    if (numerator > std::numeric_limits<std::uint64_t>::max() - age) return 0;
+    if (numerator > std::numeric_limits<std::uint64_t>::max() / 65536ull) return 0;
+    const std::uint64_t denominator = numerator + age;
+    const std::uint64_t scaled = numerator * 65536ull;
+    const std::uint64_t quotient = scaled / denominator;
+    const std::uint64_t remainder = scaled % denominator;
+    const std::uint64_t rounded =
+        quotient + (remainder >= denominator - remainder ? 1ull : 0ull);
+    if (rounded >= 65536ull) return 65536;
+    return static_cast<std::uint32_t>(rounded);
+}
+
+std::uint32_t mul_q16(std::uint32_t a, std::uint32_t b) noexcept {
+    const std::uint64_t product = static_cast<std::uint64_t>(a) * b;
+    return static_cast<std::uint32_t>((product + 32768ull) / 65536ull);
+}
+
+} // namespace
+
+const char* memory_overlay_op_name(MemoryOverlayOp op) noexcept {
+    switch (op) {
+        case MemoryOverlayOp::Accept: return "accept";
+        case MemoryOverlayOp::Edit: return "edit";
+        case MemoryOverlayOp::Merge: return "merge";
+        case MemoryOverlayOp::Delete: return "delete";
+        case MemoryOverlayOp::PinImportance: return "pin_importance";
+        case MemoryOverlayOp::Restore: return "restore";
+    }
+    return "";
+}
+
+std::optional<MemoryOverlayOp> memory_overlay_op_from_name(std::string_view name) noexcept {
+    if (name == "accept") return MemoryOverlayOp::Accept;
+    if (name == "edit") return MemoryOverlayOp::Edit;
+    if (name == "merge") return MemoryOverlayOp::Merge;
+    if (name == "delete") return MemoryOverlayOp::Delete;
+    if (name == "pin_importance") return MemoryOverlayOp::PinImportance;
+    if (name == "restore") return MemoryOverlayOp::Restore;
+    return std::nullopt;
+}
+
+const char* memory_effective_state_name(MemoryEffectiveState state) noexcept {
+    switch (state) {
+        case MemoryEffectiveState::active: return "active";
+        case MemoryEffectiveState::deleted: return "deleted";
+        case MemoryEffectiveState::merged: return "merged";
+    }
+    return "";
+}
+
+MemoryEffectiveState effective_memory_state(const MemoryOverlayState& overlay) noexcept {
+    if (overlay.merge_target.has_value()) return MemoryEffectiveState::merged;
+    if (overlay.deleted) return MemoryEffectiveState::deleted;
+    return MemoryEffectiveState::active;
+}
+
+std::size_t MemoryScopeHash::operator()(const MemoryScope& scope) const noexcept {
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&hash](const auto& id) {
+        for (const auto byte : id.bytes()) {
+            hash ^= static_cast<std::uint64_t>(
+                std::to_integer<unsigned char>(byte));
+            hash *= 1099511628211ull;
+        }
+    };
+    mix(scope.tenant);
+    mix(scope.world);
+    mix(scope.owner);
+    mix(scope.persona);
+    mix(scope.session);
+    return static_cast<std::size_t>(hash);
+}
+
+Result<void> validate_memory_scope(const MemoryScope& scope) {
+    if (scope.tenant.is_nil() || scope.world.is_nil() || scope.owner.is_nil() ||
+        scope.persona.is_nil() || scope.session.is_nil()) {
+        return unexpected(err("memory.invalid_scope", "all scope identifiers are required"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_mutation_identity(const MemoryScope& scope,
+                                               const cell::CommandIdentity& identity,
+                                               std::string_view expected_action) {
+    const auto& key = identity.key;
+    if (identity.format != cell::command_identity_version ||
+        key.resource.tenant.is_nil() || key.resource.stream.is_nil() ||
+        key.principal.is_nil() || key.command.is_nil() ||
+        key.resource.tenant != scope.tenant ||
+        key.resource.stream.bytes() != scope.session.bytes() ||
+        key.principal != scope.owner ||
+        std::string_view(key.action) != expected_action ||
+        identity.issuer_generation.value <= 0 ||
+        identity.issued_at.value < 0 ||
+        identity.admission_until.value <= identity.issued_at.value ||
+        identity.authentication.is_nil()) {
+        return unexpected(err("memory.invalid_identity",
+                              "command identity does not match scope or action"));
+    }
+    return {};
+}
+
+Result<cell::RequestDigest> digest_memory_put_revision(
+    const MemoryPutRevisionRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add_scope(canonical, request.scope);
+    add(canonical, "memory", id_bytes(request.memory));
+    add_u64(canonical, "expected_revision", request.expected_revision);
+    add_revision_input(canonical, request.input);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_memory_review(const MemoryReviewRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add_scope(canonical, request.scope);
+    add(canonical, "memory", id_bytes(request.memory));
+    add_u64(canonical, "expected_candidate_revision",
+            request.expected_candidate_revision);
+    add_u64(canonical, "expected_overlay_revision", request.expected_overlay_revision);
+    add_text(canonical, "op", memory_overlay_op_name(request.op));
+    add_text(canonical, "content", request.content);
+    add_double(canonical, "importance", request.importance);
+    add(canonical, "merge_target", id_bytes(request.merge_target));
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_memory_legacy_bind(
+    const MemoryLegacyBindRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add_scope(canonical, request.scope);
+    add(canonical, "legacy_fingerprint", content_bytes(request.legacy_fingerprint));
+    add(canonical, "memory", id_bytes(request.memory));
+    add_u64(canonical, "candidate_revision", request.candidate_revision);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<void> validate_memory_put_revision_request(const MemoryPutRevisionRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (request.memory.is_nil()) {
+        return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
+    }
+    if (request.expected_revision >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() - 1)) {
+        return unexpected(err("memory.invalid_revision", "revision overflow"));
+    }
+    const auto& input = request.input;
+    if (!valid_kind(input.kind)) {
+        return unexpected(err("memory.invalid_kind", "unsupported memory kind"));
+    }
+    if (input.content.empty() || input.content.size() > max_scoped_memory_content ||
+        !valid_utf8(input.content)) {
+        return unexpected(err("memory.invalid_content",
+                              "content must be 1..65536 bytes of valid UTF-8"));
+    }
+    if (input.structure) {
+        std::string reason;
+        if (!valid_structure(*input.structure, max_scoped_memory_lexicon_version,
+                             max_scoped_memory_subject, max_scoped_memory_object, reason)) {
+            return unexpected(err("memory.invalid_structure", reason));
+        }
+    }
+    if (input.valid_from_ms < 0) {
+        return unexpected(err("memory.invalid_time", "valid_from_ms must be non-negative"));
+    }
+    if (input.valid_to_ms && *input.valid_to_ms <= input.valid_from_ms) {
+        return unexpected(err("memory.invalid_time", "valid_to_ms must exceed valid_from_ms"));
+    }
+    if (input.observed_at_ms < 0) {
+        return unexpected(err("memory.invalid_time", "observed_at_ms must be non-negative"));
+    }
+    if (!valid_confidence(input.confidence)) {
+        return unexpected(err("memory.invalid_confidence", "confidence must be in [0,1]"));
+    }
+    if (!valid_confidence(input.importance)) {
+        return unexpected(err("memory.invalid_importance", "importance must be in [0,1]"));
+    }
+    if (input.decay_half_life_ms < 0 ||
+        input.decay_half_life_ms > max_scoped_memory_decay_half_life_ms) {
+        return unexpected(err("memory.invalid_decay", "decay half-life out of range"));
+    }
+    if (input.source_seq == 0 ||
+        input.source_seq >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("memory.invalid_source_seq",
+                              "source_seq must fit a positive signed bigint"));
+    }
+    if (!valid_ascii_name(input.inducer_version, max_scoped_memory_inducer_version)) {
+        return unexpected(err("memory.invalid_inducer", "invalid inducer version"));
+    }
+    auto identity = validate_memory_mutation_identity(request.scope, request.identity,
+                                                       memory_revision_put_action);
+    if (!identity) return identity;
+    auto digest = digest_memory_put_revision(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "digest mismatch"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_review_request(const MemoryReviewRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (request.memory.is_nil()) {
+        return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
+    }
+    if (request.expected_candidate_revision == 0) {
+        return unexpected(err("memory.review_invalid",
+                              "expected candidate revision must be positive"));
+    }
+    if (request.expected_overlay_revision >=
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("memory.review_invalid", "revision expectation out of range"));
+    }
+    auto identity = validate_memory_mutation_identity(request.scope, request.identity,
+                                                       memory_review_action);
+    if (!identity) return identity;
+    auto digest = digest_memory_review(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "digest mismatch"));
+    }
+    switch (request.op) {
+        case MemoryOverlayOp::Edit:
+            if (request.content.empty() ||
+                request.content.size() > max_scoped_memory_content ||
+                !valid_utf8(request.content) || !valid_importance_or_zero(request.importance) ||
+                !request.merge_target.is_nil()) {
+                return unexpected(err("memory.review_invalid", "Edit requires only nonempty content"));
+            }
+            break;
+        case MemoryOverlayOp::Merge:
+            if (!request.content.empty() || !valid_importance_or_zero(request.importance) ||
+                request.merge_target.is_nil() || request.merge_target == request.memory) {
+                return unexpected(err("memory.review_invalid",
+                                      "Merge requires a distinct merge target only"));
+            }
+            break;
+        case MemoryOverlayOp::PinImportance:
+            if (!request.content.empty() || !valid_confidence(request.importance) ||
+                !request.merge_target.is_nil()) {
+                return unexpected(err("memory.review_invalid",
+                                      "PinImportance requires only importance in [0,1]"));
+            }
+            break;
+        case MemoryOverlayOp::Accept:
+        case MemoryOverlayOp::Delete:
+        case MemoryOverlayOp::Restore:
+            if (!request.content.empty() || !valid_importance_or_zero(request.importance) ||
+                !request.merge_target.is_nil()) {
+                return unexpected(err("memory.review_invalid", "unexpected review operation fields"));
+            }
+            break;
+        default:
+            return unexpected(err("memory.review_invalid", "unsupported review operation"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_legacy_bind_request(const MemoryLegacyBindRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (request.memory.is_nil()) {
+        return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
+    }
+    if (request.legacy_fingerprint.is_nil()) {
+        return unexpected(err("memory.invalid_legacy_fingerprint",
+                              "legacy fingerprint must be non-zero"));
+    }
+    if (request.candidate_revision == 0) {
+        return unexpected(err("memory.invalid_revision", "candidate revision must be positive"));
+    }
+    auto identity = validate_memory_mutation_identity(request.scope, request.identity,
+                                                       memory_legacy_bind_action);
+    if (!identity) return identity;
+    auto digest = digest_memory_legacy_bind(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "digest mismatch"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (request.query.size() > max_scoped_memory_query || !valid_utf8(request.query)) {
+        return unexpected(err("memory.invalid_query", "query must be <=4096 bytes of valid UTF-8"));
+    }
+    if (request.subject) {
+        if (request.subject->empty() || request.subject->size() > max_scoped_memory_subject ||
+            !valid_utf8(*request.subject)) {
+            return unexpected(err("memory.invalid_query", "invalid subject filter"));
+        }
+    }
+    if (request.predicate) {
+        if (!valid_predicate(*request.predicate)) {
+            return unexpected(err("memory.invalid_query", "invalid predicate filter"));
+        }
+    }
+    if (request.object) {
+        if (request.object->empty() || request.object->size() > max_scoped_memory_object ||
+            !valid_utf8(*request.object)) {
+            return unexpected(err("memory.invalid_query", "invalid object filter"));
+        }
+    }
+    if (request.valid_at_ms && *request.valid_at_ms < 0) {
+        return unexpected(err("memory.invalid_query", "valid_at_ms must be non-negative"));
+    }
+    if (request.as_of_ms && *request.as_of_ms < 0) {
+        return unexpected(err("memory.invalid_query", "as_of_ms must be non-negative"));
+    }
+    if (request.reference_time_ms < 0) {
+        return unexpected(err("memory.invalid_query", "reference_time_ms must be non-negative"));
+    }
+    if (request.recency_window_ms <= 0 ||
+        request.recency_window_ms > max_scoped_memory_decay_half_life_ms) {
+        return unexpected(err("memory.invalid_query", "recency_window_ms out of range"));
+    }
+    if (request.limit == 0 || request.limit > max_scoped_memory_result_limit) {
+        return unexpected(err("memory.invalid_limit", "limit must be 1..64"));
+    }
+    if (request.candidate_limit == 0 ||
+        request.candidate_limit > max_scoped_memory_candidate_limit) {
+        return unexpected(err("memory.invalid_candidate_limit",
+                              "candidate_limit must be 1..1024"));
+    }
+    auto terms = memory_query_terms(request.query);
+    if (!terms) return unexpected(terms.error());
+    auto segments = memory_visibility_segments(request);
+    if (!segments) return unexpected(segments.error());
+    return {};
+}
+
+Result<MemoryOverlayState> fold_memory_overlay(const MemoryOverlayState& current,
+                                                const MemoryReviewRequest& request) {
+    if (current.revision >=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("memory.review_revision_exhausted", "overlay revision overflow"));
+    }
+    MemoryOverlayState next = current;
+    next.revision = current.revision + 1;
+    next.base_candidate_revision = request.expected_candidate_revision;
+    next.last_op = request.op;
+    switch (request.op) {
+        case MemoryOverlayOp::Accept:
+            next.deleted = false;
+            next.merge_target.reset();
+            break;
+        case MemoryOverlayOp::Edit:
+            next.edited_content = request.content;
+            next.deleted = false;
+            next.merge_target.reset();
+            break;
+        case MemoryOverlayOp::Merge:
+            next.merge_target = request.merge_target;
+            break;
+        case MemoryOverlayOp::Delete:
+            next.deleted = true;
+            break;
+        case MemoryOverlayOp::Restore:
+            next.deleted = false;
+            next.merge_target.reset();
+            break;
+        case MemoryOverlayOp::PinImportance:
+            next.importance = request.importance;
+            break;
+        default:
+            return unexpected(err("memory.review_invalid", "unsupported review operation"));
+    }
+    return next;
+}
+
+ContentId memory_content_digest(std::string_view content) {
+    auto bytes = bytes_of("oly.memory.content.v1");
+    const auto length = u64_bytes(content.size());
+    bytes.insert(bytes.end(), length.begin(), length.end());
+    const auto body = bytes_of(content);
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return sha256(bytes);
+}
+
+Result<std::vector<MemoryTermFrequency>> memory_document_terms(std::string_view text) {
+    if (text.size() > max_scoped_memory_content) {
+        return unexpected(err("memory.invalid_text", "text exceeds 65536 bytes"));
+    }
+    auto tokens = tokenize_utf8_tokens(text);
+    if (!tokens) return unexpected(tokens.error());
+    std::map<std::string, std::int32_t> counts;
+    for (const std::string& token : *tokens) {
+        const auto it = counts.find(token);
+        if (it != counts.end()) {
+            if (it->second < 65535) ++it->second;
+        } else if (counts.size() < 128) {
+            counts.emplace(token, 1);
+        }
+    }
+    std::vector<MemoryTermFrequency> out;
+    out.reserve(counts.size());
+    for (const auto& entry : counts) {
+        out.push_back(MemoryTermFrequency{entry.first, entry.second});
+    }
+    return out;
+}
+
+Result<std::vector<std::string>> memory_query_terms(std::string_view text) {
+    if (text.size() > max_scoped_memory_query) {
+        return unexpected(err("memory.invalid_query", "query exceeds 4096 bytes"));
+    }
+    auto tokens = tokenize_utf8_tokens(text);
+    if (!tokens) return unexpected(tokens.error());
+    std::set<std::string> unique(tokens->begin(), tokens->end());
+    std::vector<std::string> terms;
+    terms.reserve(std::min<std::size_t>(unique.size(), 64));
+    for (const std::string& term : unique) {
+        if (terms.size() == 64) break;
+        terms.push_back(term);
+    }
+    return terms;
+}
+
+Result<std::vector<lineage::Segment>> memory_visibility_segments(
+    const MemoryRecallRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return unexpected(scope.error());
+    if (request.lineage == nullptr) {
+        // The PostgreSQL projection stores source positions in bigint. Use the largest
+        // representable signed value so a default exact-session visibility segment is
+        // valid SQL as well as pure in-memory filtering.
+        return std::vector<lineage::Segment>{
+            lineage::Segment{request.scope.session, std::uint64_t{1},
+                             static_cast<std::uint64_t>(
+                                 std::numeric_limits<std::int64_t>::max())}};
+    }
+    if (!request.lineage->node(request.scope.session).has_value()) {
+        return unexpected(err("memory.lineage_unknown", "viewer session is not registered"));
+    }
+    return request.lineage->replay_chain(request.scope.session);
+}
+
+Result<MemoryScoreBreakdown> score_memory_record(const MemoryRecordView& record,
+                                                  const MemoryRecallRequest& request,
+                                                  const std::vector<std::string>& query_terms) {
+    if (request.reference_time_ms < 0 || request.recency_window_ms <= 0 ||
+        record.revision.observed_at_ms < 0) {
+        return unexpected(err("memory.invalid_query", "invalid scoring time"));
+    }
+    auto doc_terms = memory_document_terms(record.effective_content);
+    if (!doc_terms) return unexpected(doc_terms.error());
+    std::set<std::string> doc_term_set;
+    for (const auto& entry : *doc_terms) doc_term_set.insert(entry.term);
+
+    std::set<std::string> query_set(query_terms.begin(), query_terms.end());
+    std::vector<std::string> matched;
+    for (const auto& term : query_set) {
+        if (doc_term_set.contains(term)) matched.push_back(term);
+    }
+    const std::uint64_t lexical =
+        query_set.empty()
+            ? 0ull
+            : ([&]() {
+                  const std::uint64_t numerator =
+                      static_cast<std::uint64_t>(matched.size()) * 65536ull;
+                  const std::uint64_t denominator =
+                      static_cast<std::uint64_t>(query_set.size());
+                  return (numerator + denominator / 2) / denominator;
+              })();
+
+    const std::uint64_t reference = static_cast<std::uint64_t>(request.reference_time_ms);
+    const std::uint64_t observed = static_cast<std::uint64_t>(record.revision.observed_at_ms);
+    const std::uint64_t age = reference > observed ? reference - observed : 0ull;
+
+    std::uint32_t importance = 0;
+    std::uint32_t decay = 65536;
+    if (record.overlay.importance.has_value()) {
+        importance = q16_from_unit(*record.overlay.importance);
+        decay = 65536;
+    } else {
+        const std::uint32_t base = q16_from_unit(record.revision.importance);
+        if (record.revision.decay_half_life_ms > 0 && age > 0) {
+            decay = ratio_q16(static_cast<std::uint64_t>(record.revision.decay_half_life_ms),
+                              age);
+            importance = mul_q16(base, decay);
+        } else {
+            importance = base;
+        }
+    }
+    const std::uint32_t recency =
+        ratio_q16(static_cast<std::uint64_t>(request.recency_window_ms), age);
+    const std::uint32_t confidence = q16_from_unit(record.revision.confidence);
+    const bool structure_filter =
+        request.subject.has_value() || request.predicate.has_value() ||
+        request.object.has_value();
+    const std::uint32_t structure =
+        structure_filter ? 65536u : (record.revision.structure ? 32768u : 0u);
+    const std::uint64_t weighted =
+        lexical * memory_weight_lexical_q16 +
+        static_cast<std::uint64_t>(importance) * memory_weight_importance_q16 +
+        static_cast<std::uint64_t>(recency) * memory_weight_recency_q16 +
+        static_cast<std::uint64_t>(confidence) * memory_weight_confidence_q16 +
+        static_cast<std::uint64_t>(structure) * memory_weight_structure_q16;
+    std::uint64_t total = (weighted + 32768ull) / 65536ull;
+    if (total > 65536ull) total = 65536ull;
+
+    MemoryScoreBreakdown score;
+    score.lexical_q16 = static_cast<std::uint32_t>(lexical);
+    score.importance_q16 = importance;
+    score.decay_factor_q16 = decay;
+    score.recency_q16 = recency;
+    score.confidence_q16 = confidence;
+    score.structure_q16 = structure;
+    score.total_q16 = static_cast<std::uint32_t>(total);
+    score.matched_terms = std::move(matched);
+    return score;
+}
+
+} // namespace oly::memory

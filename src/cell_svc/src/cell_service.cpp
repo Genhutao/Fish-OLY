@@ -1,6 +1,7 @@
 // OLY · cell_svc: N1 vertical slice over the real PostgreSQL CellStore candidate.
 #include "oly/cell_svc/cell_service.hpp"
 
+#include "memory_service_impl.hpp"
 #include "world_service_impl.hpp"
 
 #include "oly/cell_svc/text_task.hpp"
@@ -811,6 +812,44 @@ Result<std::vector<scene::SceneVisitorGrantView>> CellService::list_scene_visito
 Result<scene::SceneMessagePage> CellService::list_scene_messages(
     const SceneMessageReadRequest& request) {
     return detail::read_scene_messages(*impl_->store, request);
+}
+
+MemoryPutOutcome CellService::put_memory_revision(const PutMemoryRevisionRequest& request) {
+    return detail::execute_put_memory(impl_->options, request);
+}
+
+MemoryReviewOutcome CellService::review_memory(const ReviewMemoryRequest& request) {
+    return detail::execute_review_memory(impl_->options, request);
+}
+
+Result<memory::MemoryRecordView> CellService::get_memory(const GetMemoryRequest& request) {
+    return detail::read_memory(impl_->options, request);
+}
+
+Result<memory::MemoryRecallResult> CellService::recall_memory(
+    const memory::MemoryRecallRequest& request) {
+    return detail::recall_memory(impl_->options, request);
+}
+
+Result<memory::MemoryExplainResult> CellService::explain_memory(
+    const memory::MemoryRecallRequest& request) {
+    return detail::explain_memory(impl_->options, request);
+}
+
+Result<memory::MemoryRebuildResult> CellService::rebuild_memory_scope(
+    const memory::MemoryScope& scope) {
+    if (!impl_->options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    return impl_->options.memory_store->rebuild_scope(scope);
+}
+
+Result<memory::MemoryIndexStats> CellService::memory_index_stats(
+    const memory::MemoryScope& scope) {
+    if (!impl_->options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    return impl_->options.memory_store->index_stats(scope);
 }
 
 } // namespace oly::cell_svc

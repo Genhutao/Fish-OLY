@@ -5156,6 +5156,25 @@ unsigned status_for(const Error& e) {
     if (e.code == "cell.schema_upgrade_required" ||
         e.code == "world.schema_upgrade_required" ||
         e.code == "scene.schema_upgrade_required") return 503;
+    if (e.code.starts_with("memory.invalid") || e.code == "memory.review_invalid" ||
+        e.code == "memory.invalid_command" || e.code == "memory.invalid_query" ||
+        e.code == "memory.invalid_limit" || e.code == "memory.invalid_candidate_limit" ||
+        e.code == "memory.lineage_unknown") return 400;
+    if (e.code == "memory.permission_denied") return 403;
+    if (e.code == "memory.not_found" || e.code == "memory.review_target_missing" ||
+        e.code == "memory.legacy_fingerprint_unknown" ||
+        e.code == "memory.legacy_target_missing") return 404;
+    if (e.code == "memory.identity_conflict" || e.code == "memory.revision_conflict" ||
+        e.code == "memory.review_candidate_conflict" ||
+        e.code == "memory.review_overlay_conflict" ||
+        e.code == "memory.legacy_binding_conflict") return 409;
+    if (e.code == "memory.unavailable" || e.code == "memory.schema_upgrade_required" ||
+        e.code == "memory.index_stale" || e.code == "memory.pool_exhausted" ||
+        e.code == "memory.storage_unavailable" || e.code == "memory.commit_unknown" ||
+        e.code == "memory.timeout" || e.code == "memory.serialization_failure" ||
+        e.code == "memory.storage_error" || e.code == "memory.constraint_violation") {
+        return 503;
+    }
     return 503;
 }
 
@@ -5367,6 +5386,256 @@ bj::object scene_json(const scene::SceneView& view) {
     return out;
 }
 
+// Scalar query extraction is defined below; the scoped-memory scope helper uses it, so
+// keep an explicit declaration instead of relying on definition order.
+std::optional<std::string> query_text(std::string_view query, std::string_view key);
+
+// ── F3 scoped-memory response helpers ───────────────────────────────────────
+bj::object memory_scope_json(const memory::MemoryScope& scope) {
+    bj::object out;
+    out["tenant"] = scope.tenant.str();
+    out["world"] = scope.world.str();
+    out["owner"] = scope.owner.str();
+    out["persona"] = scope.persona.str();
+    out["session"] = scope.session.str();
+    return out;
+}
+
+const char* memory_object_type_text(memory::MemoryObjectType type) {
+    switch (type) {
+        case memory::MemoryObjectType::entity: return "entity";
+        case memory::MemoryObjectType::literal: return "literal";
+        case memory::MemoryObjectType::time: return "time";
+    }
+    return "literal";
+}
+
+bj::object memory_structure_json(const memory::MemoryStructure& structure) {
+    bj::object out;
+    out["lexicon_version"] = structure.lexicon_version;
+    out["subject"] = structure.subject;
+    out["predicate"] = structure.predicate;
+    out["object"] = structure.object;
+    out["object_type"] = memory_object_type_text(structure.object_type);
+    return out;
+}
+
+bj::object memory_revision_json(const memory::MemoryRevisionInput& revision) {
+    bj::object out;
+    out["kind"] = static_cast<std::uint64_t>(revision.kind);
+    out["content"] = revision.content;
+    if (revision.structure) out["structure"] = memory_structure_json(*revision.structure);
+    out["valid_from_ms"] = revision.valid_from_ms;
+    if (revision.valid_to_ms) out["valid_to_ms"] = *revision.valid_to_ms;
+    out["observed_at_ms"] = revision.observed_at_ms;
+    out["confidence"] = revision.confidence;
+    out["importance"] = revision.importance;
+    out["decay_half_life_ms"] = revision.decay_half_life_ms;
+    out["source_seq"] = revision.source_seq;
+    out["inducer_version"] = revision.inducer_version;
+    return out;
+}
+
+bj::object memory_overlay_json(const memory::MemoryOverlayState& overlay,
+                               memory::MemoryEffectiveState state) {
+    bj::object out;
+    out["revision"] = overlay.revision;
+    out["base_candidate_revision"] = overlay.base_candidate_revision;
+    out["op"] = memory::memory_overlay_op_name(overlay.last_op);
+    out["deleted"] = overlay.deleted;
+    if (overlay.edited_content) out["edited_content"] = *overlay.edited_content;
+    else out["edited_content"] = nullptr;
+    if (overlay.merge_target) out["merge_target"] = overlay.merge_target->str();
+    else out["merge_target"] = nullptr;
+    if (overlay.importance) out["importance"] = *overlay.importance;
+    else out["importance"] = nullptr;
+    out["effective_state"] = memory::memory_effective_state_name(state);
+    return out;
+}
+
+bj::object memory_record_json(const memory::MemoryRecordView& view) {
+    bj::object out = memory_scope_json(view.scope);
+    out["memory"] = view.memory.str();
+    out["candidate_revision"] = view.candidate_revision;
+    out["overlay_revision"] = view.overlay.revision;
+    out["overlay_base_revision"] = view.overlay.base_candidate_revision;
+    out["effective_state"] = memory::memory_effective_state_name(view.effective_state);
+    out["effective_content"] = view.effective_content;
+    out["effective_importance"] = view.effective_importance;
+    out["reviewed"] = view.reviewed;
+    out["revision"] = memory_revision_json(view.revision);
+    out["overlay"] = memory_overlay_json(view.overlay, view.effective_state);
+    return out;
+}
+
+bj::object memory_score_json(const memory::MemoryScoreBreakdown& score) {
+    bj::object out;
+    out["lexical_q16"] = score.lexical_q16;
+    out["importance_q16"] = score.importance_q16;
+    out["decay_factor_q16"] = score.decay_factor_q16;
+    out["recency_q16"] = score.recency_q16;
+    out["confidence_q16"] = score.confidence_q16;
+    out["structure_q16"] = score.structure_q16;
+    out["total_q16"] = score.total_q16;
+    bj::array matched;
+    for (const auto& term : score.matched_terms) {
+        matched.push_back(bj::value{term});
+    }
+    out["matched_terms"] = std::move(matched);
+    return out;
+}
+
+bj::object memory_hit_json(const memory::MemoryHit& hit) {
+    bj::object out;
+    out["memory"] = hit.memory.str();
+    out["session"] = hit.scope.session.str();
+    out["candidate_revision"] = hit.candidate_revision;
+    out["overlay_revision"] = hit.overlay_revision;
+    out["overlay_base_revision"] = hit.overlay_base_revision;
+    out["content"] = hit.content;
+    out["effective_importance"] = hit.effective_importance;
+    out["state"] = memory::memory_effective_state_name(hit.state);
+    out["reviewed"] = hit.reviewed;
+    out["score"] = memory_score_json(hit.score);
+    return out;
+}
+
+bj::object memory_stats_json(const memory::MemoryQueryStats& stats) {
+    bj::object out;
+    out["index_version"] = stats.index_version;
+    out["watermark"] = stats.watermark;
+    out["projection_lag"] = stats.projection_lag;
+    out["visible_scopes"] = stats.visible_scopes;
+    out["query_terms"] = stats.query_terms;
+    out["candidates_considered"] = stats.candidates_considered;
+    out["rejected_scope"] = stats.rejected_scope;
+    out["rejected_lineage"] = stats.rejected_lineage;
+    out["rejected_hidden"] = stats.rejected_hidden;
+    out["rejected_temporal"] = stats.rejected_temporal;
+    out["rejected_structure"] = stats.rejected_structure;
+    out["truncated"] = stats.truncated;
+    return out;
+}
+
+bj::object memory_recall_json(const memory::MemoryScope& scope,
+                              const memory::MemoryRecallResult& result) {
+    bj::object out = memory_scope_json(scope);
+    out["state"] = "ok";
+    bj::array hits;
+    for (const auto& hit : result.hits) hits.push_back(memory_hit_json(hit));
+    out["hits"] = std::move(hits);
+    out["stats"] = memory_stats_json(result.stats);
+    return out;
+}
+
+Result<memory::MemoryScope> memory_scope_from_body(const bj::object& body,
+                                                    cell::TenantId tenant,
+                                                    world::WorldId world,
+                                                    PrincipalId owner) {
+    auto persona = id_field<PrincipalId>(body, "persona");
+    if (!persona || persona->is_nil()) {
+        return unexpected(err("memory.invalid_scope",
+                              "persona must be a non-nil ULID"));
+    }
+    auto session = id_field<SessionId>(body, "session");
+    if (!session || session->is_nil()) {
+        return unexpected(err("memory.invalid_scope",
+                              "session must be a non-nil ULID"));
+    }
+    return memory::MemoryScope{tenant, world, owner, *persona, *session};
+}
+
+Result<memory::MemoryScope> memory_scope_from_query(std::string_view query,
+                                                     cell::TenantId tenant,
+                                                     world::WorldId world,
+                                                     PrincipalId owner) {
+    const auto persona_text = query_text(query, "persona");
+    if (!persona_text) {
+        return unexpected(err("memory.invalid_scope", "persona query parameter is required"));
+    }
+    const auto persona = PrincipalId::from_string(*persona_text);
+    if (!persona || persona->is_nil()) {
+        return unexpected(err("memory.invalid_scope", "persona must be a non-nil ULID"));
+    }
+    const auto session_text = query_text(query, "session");
+    if (!session_text) {
+        return unexpected(err("memory.invalid_scope", "session query parameter is required"));
+    }
+    const auto session = SessionId::from_string(*session_text);
+    if (!session || session->is_nil()) {
+        return unexpected(err("memory.invalid_scope", "session must be a non-nil ULID"));
+    }
+    return memory::MemoryScope{tenant, world, owner, *persona, *session};
+}
+
+Result<memory::MemoryKind> memory_kind_field(const bj::object& body) {
+    const auto* value = field(body, "kind");
+    if (value == nullptr || value->is_null()) return memory::MemoryKind::fact;
+    if (value->is_string()) {
+        const std::string text{value->as_string().c_str(), value->as_string().size()};
+        if (text == "fact") return memory::MemoryKind::fact;
+        if (text == "summary") return memory::MemoryKind::summary;
+        if (text == "episode") return memory::MemoryKind::episode;
+        return unexpected(err("memory.invalid_kind", "kind must be fact, summary or episode"));
+    }
+    if (value->is_int64()) {
+        const auto number = value->as_int64();
+        if (number == 1) return memory::MemoryKind::fact;
+        if (number == 2) return memory::MemoryKind::summary;
+        if (number == 3) return memory::MemoryKind::episode;
+    }
+    return unexpected(err("memory.invalid_kind", "kind must be fact, summary or episode"));
+}
+
+Result<std::optional<memory::MemoryStructure>> memory_structure_field(
+    const bj::object& body) {
+    const auto* value = field(body, "structure");
+    if (value == nullptr || value->is_null()) {
+        return std::optional<memory::MemoryStructure>{};
+    }
+    if (!value->is_object()) {
+        return unexpected(err("memory.invalid_structure", "structure must be an object"));
+    }
+    const auto& object = value->as_object();
+    const auto lexicon = string_field(object, "lexicon_version");
+    const auto subject = string_field(object, "subject");
+    const auto predicate = string_field(object, "predicate");
+    const auto object_value = string_field(object, "object");
+    const auto object_type = string_field(object, "object_type");
+    if (!lexicon || !subject || !predicate || !object_value || !object_type) {
+        return unexpected(err("memory.invalid_structure",
+                              "structure requires lexicon_version, subject, predicate, "
+                              "object and object_type"));
+    }
+    memory::MemoryStructure structure;
+    structure.lexicon_version = *lexicon;
+    structure.subject = *subject;
+    structure.predicate = *predicate;
+    structure.object = *object_value;
+    if (*object_type == "entity") structure.object_type = memory::MemoryObjectType::entity;
+    else if (*object_type == "literal") structure.object_type = memory::MemoryObjectType::literal;
+    else if (*object_type == "time") structure.object_type = memory::MemoryObjectType::time;
+    else return unexpected(err("memory.invalid_structure",
+                               "object_type must be entity, literal or time"));
+    return std::optional<memory::MemoryStructure>{std::move(structure)};
+}
+
+Result<memory::MemoryOverlayOp> memory_overlay_op_field(const bj::object& body) {
+    const auto value = string_field(body, "op");
+    if (!value) return unexpected(err("memory.review_invalid", "op is required"));
+    if (const auto op = memory::memory_overlay_op_from_name(*value)) return *op;
+    return unexpected(err("memory.review_invalid", "unsupported overlay operation"));
+}
+
+std::optional<double> memory_number_field(const bj::object& body, const char* name) {
+    const auto* value = field(body, name);
+    if (value == nullptr || value->is_null() || (!value->is_double() && !value->is_int64() &&
+                                                !value->is_uint64())) {
+        return std::nullopt;
+    }
+    return value->to_number<double>();
+}
+
 bj::object scene_presence_json(const scene::ScenePresenceView& presence) {
     bj::object out;
     out["principal"] = presence.principal.str();
@@ -5449,8 +5718,7 @@ struct QueryU64 {
     std::uint64_t value{};
 };
 
-QueryU64 query_u64_checked(const std::string_view query, const std::string_view key) {
-    const std::string needle = std::string{key} + "=";
+QueryU64 query_u64_checked(const std::string_view query, const std::string_view key) {    const std::string needle = std::string{key} + "=";
     std::size_t pos = 0;
     while ((pos = query.find(needle, pos)) != std::string_view::npos) {
         const bool clean_head = pos == 0 || query[pos - 1] == '&';
@@ -5470,6 +5738,28 @@ QueryU64 query_u64_checked(const std::string_view query, const std::string_view 
         return QueryU64{true, false, 0};
     }
     return QueryU64{};
+}
+
+// Scalar query extraction for ULID path adjuncts (persona/session). ULID text is ASCII
+// alphanumeric, so no percent-decoding is needed or accepted here.
+std::optional<std::string> query_text(const std::string_view query, const std::string_view key) {
+    const std::string needle = std::string{key} + "=";
+    std::size_t pos = 0;
+    while ((pos = query.find(needle, pos)) != std::string_view::npos) {
+        const bool clean_head = pos == 0 || query[pos - 1] == '&';
+        const std::size_t begin = pos + needle.size();
+        if (!clean_head) {
+            pos = begin;
+            continue;
+        }
+        const std::size_t end = query.find('&', begin);
+        const auto text = query.substr(begin, end == std::string_view::npos
+                                                  ? std::string_view::npos
+                                                  : end - begin);
+        if (text.empty() || text.size() > 128) return std::nullopt;
+        return std::string{text};
+    }
+    return std::nullopt;
 }
 
 } // namespace cell_http
@@ -7122,6 +7412,311 @@ awaitable<http::response<http::string_body>> handle_cell(
         bj::object response;
         response["scene"] = scene_key.scene.str();
         response["presence"] = std::move(items);
+        co_return json_res(200, std::move(response));
+    }
+
+    // ══ F3 scoped memory ═══════════════════════════════════════════════════
+    // POST /v1/cell/worlds/{world}/memories — append one immutable candidate revision.
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "memories") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto scope = cell_http::memory_scope_from_body(*body, *tenant, *world_id,
+                                                            cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+        const auto memory = cell_http::id_field<memory::MemoryId>(*body, "memory");
+        if (!memory || memory->is_nil())
+            co_return err_res(400, "validation_failed", "memory must be a non-nil ULID");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellMemoryPutRequest request;
+        request.scope = *scope;
+        request.memory = *memory;
+        request.command = *command;
+        if (const auto* value = cell_http::field(*body, "expected_revision");
+            value != nullptr && !value->is_null()) {
+            const auto expected = cell_http::i64_field(*body, "expected_revision");
+            if (!expected || *expected < 0) {
+                co_return err_res(400, "validation_failed",
+                                  "expected_revision must be a non-negative integer");
+            }
+            request.expected_revision = static_cast<std::uint64_t>(*expected);
+        }
+        auto kind = cell_http::memory_kind_field(*body);
+        if (!kind) co_return err_res(400, "validation_failed", kind.error().message);
+        request.input.kind = *kind;
+        const auto content = cell_http::string_field(*body, "content");
+        if (!content) co_return err_res(400, "validation_failed", "content is required");
+        request.input.content = *content;
+        auto structure = cell_http::memory_structure_field(*body);
+        if (!structure) co_return err_res(400, "validation_failed", structure.error().message);
+        request.input.structure = std::move(*structure);
+        if (const auto* value = cell_http::field(*body, "valid_from_ms");
+            value != nullptr && !value->is_null()) {
+            const auto parsed = cell_http::i64_field(*body, "valid_from_ms");
+            if (!parsed || *parsed < 0)
+                co_return err_res(400, "validation_failed", "valid_from_ms is invalid");
+            request.input.valid_from_ms = *parsed;
+        }
+        if (const auto* value = cell_http::field(*body, "valid_to_ms");
+            value != nullptr && !value->is_null()) {
+            const auto parsed = cell_http::i64_field(*body, "valid_to_ms");
+            if (!parsed || *parsed < 0)
+                co_return err_res(400, "validation_failed", "valid_to_ms is invalid");
+            request.input.valid_to_ms = *parsed;
+        }
+        if (const auto* value = cell_http::field(*body, "observed_at_ms");
+            value != nullptr && !value->is_null()) {
+            const auto parsed = cell_http::i64_field(*body, "observed_at_ms");
+            if (!parsed || *parsed < 0)
+                co_return err_res(400, "validation_failed", "observed_at_ms is invalid");
+            request.input.observed_at_ms = *parsed;
+        }
+        if (const auto confidence = cell_http::memory_number_field(*body, "confidence");
+            confidence) request.input.confidence = *confidence;
+        if (const auto importance = cell_http::memory_number_field(*body, "importance");
+            importance) request.input.importance = *importance;
+        if (const auto* value = cell_http::field(*body, "decay_half_life_ms");
+            value != nullptr && !value->is_null()) {
+            const auto parsed = cell_http::i64_field(*body, "decay_half_life_ms");
+            if (!parsed || *parsed < 0)
+                co_return err_res(400, "validation_failed", "decay_half_life_ms is invalid");
+            request.input.decay_half_life_ms = *parsed;
+        }
+        if (const auto* value = cell_http::field(*body, "source_seq");
+            value != nullptr && !value->is_null()) {
+            const auto parsed = cell_http::i64_field(*body, "source_seq");
+            if (!parsed || *parsed <= 0)
+                co_return err_res(400, "validation_failed", "source_seq must be >= 1");
+            request.input.source_seq = static_cast<std::uint64_t>(*parsed);
+        }
+        if (const auto inducer = cell_http::string_field(*body, "inducer_version");
+            inducer) request.input.inducer_version = *inducer;
+
+        auto outcome = co_await impl.cell_offload<CellMemoryPutOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->put_memory_revision(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<memory::MemoryRevisionResult>(&*outcome)) {
+            bj::object response = cell_http::memory_scope_json(recorded->scope);
+            response["state"] = "recorded";
+            response["replayed"] = recorded->replayed;
+            response["memory"] = recorded->memory.str();
+            response["revision"] = recorded->revision;
+            response["overlay_revision"] = recorded->overlay_revision;
+            response["overlay_base_revision"] = recorded->overlay_base_revision;
+            response["effective_state"] =
+                memory::memory_effective_state_name(recorded->effective_state);
+            response["overlay"] = cell_http::memory_overlay_json(recorded->overlay,
+                                                                 recorded->effective_state);
+            co_return json_res(recorded->replayed ? 200 : 201, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/memories/{memory}/reviews
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "memories" && seg[6] == "reviews") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto memory = cell_http::parse_path_id<memory::MemoryId>(seg[5], "memory");
+        if (!memory) co_return err_res(400, "validation_failed", memory.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto scope = cell_http::memory_scope_from_body(*body, *tenant, *world_id,
+                                                            cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellMemoryReviewRequest request;
+        request.scope = *scope;
+        request.memory = *memory;
+        request.command = *command;
+        const auto candidate = cell_http::i64_field(*body, "expected_candidate_revision");
+        if (!candidate || *candidate <= 0)
+            co_return err_res(400, "validation_failed",
+                              "expected_candidate_revision must be positive");
+        request.expected_candidate_revision = static_cast<std::uint64_t>(*candidate);
+        const auto overlay = cell_http::i64_field(*body, "expected_overlay_revision");
+        if (!overlay || *overlay < 0)
+            co_return err_res(400, "validation_failed",
+                              "expected_overlay_revision must be non-negative");
+        request.expected_overlay_revision = static_cast<std::uint64_t>(*overlay);
+        auto op = cell_http::memory_overlay_op_field(*body);
+        if (!op) co_return err_res(400, "validation_failed", op.error().message);
+        request.op = *op;
+        if (const auto content = cell_http::string_field(*body, "content"); content) {
+            request.content = *content;
+        }
+        if (const auto importance = cell_http::memory_number_field(*body, "importance");
+            importance) request.importance = *importance;
+        if (const auto* value = cell_http::field(*body, "merge_target");
+            value != nullptr && !value->is_null()) {
+            const auto merge_target_id =
+                cell_http::id_field<memory::MemoryId>(*body, "merge_target");
+            if (!merge_target_id || merge_target_id->is_nil())
+                co_return err_res(400, "validation_failed",
+                                  "merge_target must be a non-nil ULID");
+            request.merge_target = *merge_target_id;
+        }
+
+        auto outcome = co_await impl.cell_offload<CellMemoryReviewOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->review_memory(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<memory::MemoryReviewResult>(&*outcome)) {
+            bj::object response = cell_http::memory_scope_json(recorded->scope);
+            response["state"] = "recorded";
+            response["replayed"] = recorded->replayed;
+            response["memory"] = recorded->memory.str();
+            response["candidate_revision"] = recorded->candidate_revision;
+            response["overlay_revision"] = recorded->overlay_revision;
+            response["overlay_base_revision"] = recorded->overlay_base_revision;
+            response["effective_state"] =
+                memory::memory_effective_state_name(recorded->effective_state);
+            response["overlay"] = cell_http::memory_overlay_json(recorded->overlay,
+                                                                 recorded->effective_state);
+            co_return json_res(200, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/memories/{memory}
+    if (req.method() == http::verb::get && seg.size() == 6 && seg[2] == "worlds" &&
+        seg[4] == "memories" && seg[5] != "recall" && seg[5] != "explain") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto memory = cell_http::parse_path_id<memory::MemoryId>(seg[5], "memory");
+        if (!memory) co_return err_res(400, "validation_failed", memory.error().message);
+        const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
+                                                              cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+
+        CellMemoryGetRequest request;
+        request.scope = *scope;
+        request.memory = *memory;
+        auto view = co_await impl.cell_offload<Result<memory::MemoryRecordView>>(
+            [gateway, request]() { return gateway->get_memory(request); });
+        if (!view) co_return err_res(503, view.error().code, view.error().message);
+        if (!view->has_value()) {
+            co_return err_res(cell_http::status_for(view->error()), view->error().code,
+                              view->error().message);
+        }
+        bj::object response = cell_http::memory_record_json(**view);
+        response["state"] = "ok";
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/worlds/{world}/memories/recall|explain
+    if (req.method() == http::verb::get && seg.size() == 6 && seg[2] == "worlds" &&
+        seg[4] == "memories" && (seg[5] == "recall" || seg[5] == "explain")) {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
+                                                              cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+
+        memory::MemoryRecallRequest request;
+        request.scope = *scope;
+        request.query = cell_http::query_text(query, "q").value_or(std::string{});
+        request.subject = cell_http::query_text(query, "subject");
+        request.predicate = cell_http::query_text(query, "predicate");
+        request.object = cell_http::query_text(query, "object");
+        const auto valid_at = cell_http::query_u64_checked(query, "valid_at_ms");
+        if (valid_at.present && !valid_at.valid)
+            co_return err_res(400, "validation_failed", "valid_at_ms is invalid");
+        if (valid_at.present) request.valid_at_ms = static_cast<std::int64_t>(valid_at.value);
+        const auto as_of = cell_http::query_u64_checked(query, "as_of_ms");
+        if (as_of.present && !as_of.valid)
+            co_return err_res(400, "validation_failed", "as_of_ms is invalid");
+        if (as_of.present) request.as_of_ms = static_cast<std::int64_t>(as_of.value);
+        const auto reference = cell_http::query_u64_checked(query, "reference_time_ms");
+        if (reference.present && !reference.valid)
+            co_return err_res(400, "validation_failed", "reference_time_ms is invalid");
+        request.reference_time_ms =
+            reference.present
+                ? static_cast<std::int64_t>(reference.value)
+                : std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto window = cell_http::query_u64_checked(query, "recency_window_ms");
+        if (window.present && !window.valid)
+            co_return err_res(400, "validation_failed", "recency_window_ms is invalid");
+        if (window.present) request.recency_window_ms = static_cast<std::int64_t>(window.value);
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present && (!limit.valid || limit.value == 0 ||
+                              limit.value > memory::max_scoped_memory_result_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..64");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto candidate_limit = cell_http::query_u64_checked(query, "candidate_limit");
+        if (candidate_limit.present &&
+            (!candidate_limit.valid || candidate_limit.value == 0 ||
+             candidate_limit.value > memory::max_scoped_memory_candidate_limit)) {
+            co_return err_res(400, "validation_failed", "candidate_limit must be 1..1024");
+        }
+        if (candidate_limit.present) {
+            request.candidate_limit = static_cast<std::uint32_t>(candidate_limit.value);
+        }
+
+        if (seg[5] == "recall") {
+            auto result = co_await impl.cell_offload<Result<memory::MemoryRecallResult>>(
+                [gateway, request]() { return gateway->recall_memory(request); });
+            if (!result) co_return err_res(503, result.error().code, result.error().message);
+            if (!result->has_value()) {
+                co_return err_res(cell_http::status_for(result->error()),
+                                  result->error().code, result->error().message);
+            }
+            co_return json_res(200, cell_http::memory_recall_json(*scope, **result));
+        }
+        auto explained = co_await impl.cell_offload<Result<memory::MemoryExplainResult>>(
+            [gateway, request]() { return gateway->explain_memory(request); });
+        if (!explained) co_return err_res(503, explained.error().code, explained.error().message);
+        if (!explained->has_value()) {
+            co_return err_res(cell_http::status_for(explained->error()),
+                              explained->error().code, explained->error().message);
+        }
+        bj::object response = cell_http::memory_scope_json(*scope);
+        response["state"] = "ok";
+        bj::array terms;
+        for (const auto& term : (**explained).query_terms) {
+            terms.push_back(bj::value{term});
+        }
+        response["query_terms"] = std::move(terms);
+        bj::array visibility;
+        for (const auto& segment : (**explained).visibility) {
+            bj::object item;
+            item["session"] = segment.session.str();
+            item["from_seq"] = segment.from_seq;
+            item["to_seq"] = segment.to_seq;
+            visibility.push_back(std::move(item));
+        }
+        response["visibility"] = std::move(visibility);
+        response["candidate_limit"] = (**explained).candidate_limit;
+        response["recall"] = cell_http::memory_recall_json(*scope, (**explained).recall);
         co_return json_res(200, std::move(response));
     }
 

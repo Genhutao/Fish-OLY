@@ -563,4 +563,59 @@ Result<scene::SceneMessagePage> CellServiceGateway::list_scene_messages(
     return service_->list_scene_messages(converted);
 }
 
+api::CellMemoryPutOutcome CellServiceGateway::put_memory_revision(
+    const api::CellMemoryPutRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::PutMemoryRevisionRequest converted;
+    converted.scope = request.scope;
+    converted.memory = request.memory;
+    converted.expected_revision = request.expected_revision;
+    converted.input = request.input;
+    converted.command = request.command;
+    return service_->put_memory_revision(converted);
+}
+
+api::CellMemoryReviewOutcome CellServiceGateway::review_memory(
+    const api::CellMemoryReviewRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ReviewMemoryRequest converted;
+    converted.scope = request.scope;
+    converted.memory = request.memory;
+    converted.expected_candidate_revision = request.expected_candidate_revision;
+    converted.expected_overlay_revision = request.expected_overlay_revision;
+    converted.op = request.op;
+    converted.content = request.content;
+    converted.importance = request.importance;
+    converted.merge_target = request.merge_target;
+    converted.command = request.command;
+    return service_->review_memory(converted);
+}
+
+Result<memory::MemoryRecordView> CellServiceGateway::get_memory(
+    const api::CellMemoryGetRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::GetMemoryRequest converted;
+    converted.scope = request.scope;
+    converted.memory = request.memory;
+    return service_->get_memory(converted);
+}
+
+Result<memory::MemoryRecallResult> CellServiceGateway::recall_memory(
+    const memory::MemoryRecallRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->recall_memory(request);
+}
+
+Result<memory::MemoryExplainResult> CellServiceGateway::explain_memory(
+    const memory::MemoryRecallRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->explain_memory(request);
+}
+
 } // namespace oly::app

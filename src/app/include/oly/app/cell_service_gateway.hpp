@@ -78,6 +78,16 @@ public:
     Result<cell::HistoryPage> history(const cell::HistoryPageRequest& request) override;
     Result<cell::ReceiptLookup> lookup(const cell::CommandIdentity& identity,
                                        oly::PrincipalId reader) override;
+    api::CellMemoryPutOutcome put_memory_revision(
+        const api::CellMemoryPutRequest& request) override;
+    api::CellMemoryReviewOutcome review_memory(
+        const api::CellMemoryReviewRequest& request) override;
+    Result<memory::MemoryRecordView> get_memory(
+        const api::CellMemoryGetRequest& request) override;
+    Result<memory::MemoryRecallResult> recall_memory(
+        const memory::MemoryRecallRequest& request) override;
+    Result<memory::MemoryExplainResult> explain_memory(
+        const memory::MemoryRecallRequest& request) override;
 
 private:
     std::shared_ptr<cell_svc::CellService> service_;

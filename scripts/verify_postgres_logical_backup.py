@@ -34,8 +34,12 @@ REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads
             'admission_account_commands', 'quota_accounts', 'charge_reservations',
             'tasks', 'task_attempts', 'outbox',
             'worlds', 'world_owners', 'world_roles', 'world_grants',
-            'scenes', 'scene_participants', 'scene_presence', 'scene_visitor_grants',
-            'scene_messages'}
+    'scenes', 'scene_participants', 'scene_presence', 'scene_visitor_grants',
+    'scene_messages',
+    'memory_scopes', 'memory_revisions', 'memory_overlays', 'memory_heads',
+    'memory_legacy_bindings', 'memory_commands',
+    'memory_search_docs', 'memory_search_terms', 'memory_entities',
+    'memory_predicates', 'memory_index_meta'}
 BOUNDARY = 'logical_backup_restore_only; no HA/PITR/external keyring/role grants'
 
 
@@ -299,6 +303,7 @@ def verify(conn, tools, report):
             [16, '0016_command_deadline_expiry'] not in expected or
             [17, '0017_world_roles'] not in expected or
             [18, '0018_scenes'] not in expected or
+            [19, '0019_memory_scopes'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

@@ -17,6 +17,21 @@ F2 已实现纯领域模块 `src/scene`（强类型 Scene/VisitorGrant/Message I
 - schema 0018 在全新专用回环测试库 `oly_scene_f2_1797616975_test` 应用；`[scene]` 13 个用例/2,709 条断言通过（领域、5 个真实 PostgreSQL 用例、3 个真实 HTTP + PG 用例），`[world]` 19 个用例/5,050 条断言回归通过。运行角色脚本单元与真实 PG 7/7 通过（含新 LOGIN 继承实测、仅 `scene_presence`/`world_owners` 允许 DELETE、其他世界/场景表拒绝 DELETE）；逻辑备份恢复单元与真实演练 9/9 通过（迁移 1–18、5 张新场景表为空表、全行/完整键/schema/sequence 对比与负例通过，恢复库保留）。
 - 尚未覆盖：场景消息的 WebSocket/增量订阅广播与慢消费者扇出、跨分区/跨 Cell 场景搬迁协议、场景审核/封禁/历史归档清理、端到端性能基准；不改变 N2–N5 未完成状态。
 
+## 2026-12-19 F3 记忆作用域与检索实施记录
+
+F3 已实现纯领域 scoped memory 引擎 `src/memory/{scoped_memory,scoped_memory_store}.{hpp,cpp}`、schema `0019_memory_scopes`、PostgreSQL 权威/投影适配器 `src/memory_pg`、`CellService` 记忆命令/读面、`CellGateway`/应用网关与 REST 路由，以及纯领域/真实 PostgreSQL/HTTP 测试。决策与契约见 07 §8.1.4，路线见 08。
+
+- `MemoryScope(tenant/world/owner/persona/session)` 是隐私硬边界：查询、读取、召回、explain、重建和审阅都先按完整 owner/persona/world/tenant 与可见 session 段过滤，再做评分；同一 `MemoryId` 在不同 scope 中独立。`owner` 由认证主体注入，客户端不能指定或借用其他 owner 的 scope。
+- `MemoryId` 与内容哈希/旧 32 字节指纹/旧截断 16 字节 ID 分离。候选 revision 不可变，保存版本化结构 v1、正文、有效/观测时间、置信度、重要度、衰减半衰期、来源 seq 与 inducer；人工覆盖独立追加并记录 `overlay_revision`、`base_candidate_revision`、操作者与命令；候选/覆盖双期望值 CAS，过期/冲突显式拒绝。旧指纹全 32 字节一对一精确绑定，前缀相同互不干扰，冲突绑定拒绝且不改写原映射；旧 overlay 迁移先精确解析完整指纹再版本化审阅，不重写旧事件。
+- 谱系过滤下沉到索引候选：无谱系时仅精确 session；有 `lineage::Lineage` 时使用 `replay_chain(viewer)` 的 `(session, [from_seq,to_seq])` 段，分叉位点后父会话新增、兄弟/旁支、父看不到子均零泄露。查询硬过滤还包括 active/logical-hide、`valid_at` 半开区间、as-of 观测上界与 subject/predicate/object 精确结构条件，全部先于评分。
+- 结构化/时态/衰减与确定性评分：ASCII 字母数字词与 UTF-8 码点 unigram/bigram 词法索引、subject/object 实体倒排、predicate 倒排、有效/观测时间索引；Q16.16 五信号（词法 19661、重要度 26214、最近度 6554、置信度 6554、结构 6553）排序以 `MemoryId`/session/revision 确定性打破平局。`recall` 与 `explain` 共享同一求值路径、索引版本与 watermark，返回相同命中、分值分解、匹配词、可见谱系段与过滤统计。
+- schema 0019 分离权威表（`memory_scopes/revisions/overlays/heads/legacy_bindings/commands`）与可重建投影（`memory_search_docs/search_terms/entities/predicates/index_meta`）。全部身份列使用既有 `oly_cell.id16` 域，与 Cell/世界/场景共用完整 16 字节 ID 约定。权威 revision/overlay/binding/command 不可变并有触发器/截断守卫，head 指针单调且折叠状态与最新 overlay 一致；投影按 scope 增量维护，写入只清理/重建受影响 memory 的文档与倒排并推进 watermark。写事务锁 scope 行与 head 行、校验签名命令身份/完整摘要、写幂等命令回执；COMMIT 回复丢失保留 `memory.commit_unknown` 供原命令核对，不回退为失败。
+- `CellService` 为记忆写入签发命令身份并复用 `UnknownCommit` 映射；HTTP 写使用 reply scope、读使用 read scope。路由：`POST/GET /v1/cell/worlds/{world}/memories`、`POST .../memories/{memory}/reviews`、`GET .../memories/{memory}`、`GET .../memories/recall|explain`；`OLY_MEMORY_DSN` 为显式装配 opt-in，未配置时记忆端点 fail closed。
+- 尚未覆盖：持久谱系跨重启/时间线分叉（F5）、物理擦除/保留/遗忘策略、模型抽取输入记录与旧 `memory.reviewed` 批量迁移工具、跨 Cell/分区搬迁、记忆消息实时订阅与端到端性能 SLA；本切片不改变 N2–N5 未完成状态。
+- **定向验证**：纯领域 `[memory_scope]` 7 个用例/251 条断言通过，覆盖 scope 隔离、稳定 revision/overlay CAS、旧指纹全 32 字节一对一与冲突不改写、谱系切点/旁支零泄露、结构/有效时间/观测时间/衰减评分、CJK/ASCII 分词、recall/explain 同源、增量更新与重建一致性。真实 PostgreSQL `[integration][cell_pg][memory]` 6 个用例/850 条断言通过，覆盖迁移 0019 应用、命令重放/异摘要冲突/回滚、跨 owner/persona/world/session 零泄露、谱系切点前置过滤、投影增量更新/陈旧显式失败/重建一致性；真实 HTTP+PG `[integration][api][cell][memory]` 1 个用例/186 条断言通过，覆盖 candidate/review/read/recall/explain、scope 拒绝与跨主体隔离。
+- **回归与脚本复验**：完整 Release CTest 18/18 通过、159.07 s（16 个普通分片 + `oly.pg` 84.24 s + 独立 fail-stop 0.05 s），三项专用 PG DSN 显式启用、无 SKIP；运行角色脚本 7/7（真实 PG，4.158 s，要求迁移 19，记忆权威表只授 SELECT/INSERT、5 张可重建投影表允许 DELETE、其余拒绝）；逻辑恢复 9/9（真实演练 19.016 s，迁移 1–19、11 张记忆表为空表，全行/完整键/schema/sequence 对比与负例通过，恢复库保留）。
+- **验收中修复的旧测试基础设施缺口**：门禁自扫此前只做子串匹配，`world_commit(` 会被误判为 CRT `_commit(`，且 F1/F2 的世界/场景服务 ID 工厂锁与任务 worker 停机轮询未登记。现改为标识符边界匹配（新增反向用例），并补齐登记。`test_cell_service` 的 authority 夹具会复用共享测试库上一轮遗留的 sealed 分区；现只分配未分配分区，不再依赖旧运行的生命周期阶段。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -25,6 +40,7 @@ F2 已实现纯领域模块 `src/scene`（强类型 Scene/VisitorGrant/Message I
 | N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本（含真实 LOGIN 继承验证）、只读积压/计数审计（CLI schema 3）、期限收束端口/独立 worker 入口（0016）及 Cell PG 同语义基准入口已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色服务部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量对比基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；窗口可选 `text_task` 固定费支持纯文本任务受理预留、fresh 安装一次结算/释放及无证据取消/到期释放；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过定向真实 PG 验收；genesis 不收费，不构成 admission quota、可变 usage 计费、外部未知效果对账或跨分区总额度保证 |
 | F2 · 场景/共处/在场 | schema 0018 与 `src/scene` 已落地；真实 PG/HTTP 覆盖控制面、心跳/TTL/并发/重放、访客隔离、消息序号/分页与事实流不变性；`[scene]` 13/2,709、`[world]` 19/5,050 通过 | 场景消息实时广播/WS 订阅扇出、跨 Cell/分区搬迁、审核与历史清理、端到端性能基准；不改变 F3–F5、N4–N5 未完成状态 |
+| F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
