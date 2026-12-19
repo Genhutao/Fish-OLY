@@ -1305,4 +1305,131 @@ Result<timeline::TimelineCutpointPage> CellServiceGateway::list_timeline_cutpoin
     return service_->list_timeline_cutpoints(query);
 }
 
+// ── Persistent director control plane ──────────────────────────────────────
+
+api::CellDirectorStateOutcome CellServiceGateway::pause_director(
+    const api::CellDirectorPauseRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::PauseDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.mode = request.mode;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->pause_director(converted);
+}
+
+api::CellDirectorStateOutcome CellServiceGateway::resume_director(
+    const api::CellDirectorResumeRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ResumeDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->resume_director(converted);
+}
+
+api::CellDirectorStateOutcome CellServiceGateway::step_director(
+    const api::CellDirectorStepRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::StepDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.count = request.count;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->step_director(converted);
+}
+
+api::CellDirectorStateOutcome CellServiceGateway::set_director_rate(
+    const api::CellDirectorRateRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::SetDirectorRateCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.rate_q16 = request.rate_q16;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->set_director_rate(converted);
+}
+
+api::CellDirectorInjectionOutcome CellServiceGateway::inject_director(
+    const api::CellDirectorInjectRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::InjectDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.kind = request.kind;
+    converted.text = request.text;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->inject_director(converted);
+}
+
+api::CellDirectorRecallOutcome CellServiceGateway::recall_director(
+    const api::CellDirectorRecallRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RecallDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.target_seq = request.target_seq;
+    converted.reason = request.reason;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->recall_director(converted);
+}
+
+Result<director::DirectorState> CellServiceGateway::get_director_state(
+    const api::CellDirectorStateReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorStateQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.reader = request.reader;
+    return service_->get_director_state(query);
+}
+
+Result<director::DirectorInjectionPage> CellServiceGateway::list_director_injections(
+    const api::CellDirectorInjectionsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorListInjectionsQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.limit = request.limit;
+    query.after_seq = request.after_seq;
+    query.reader = request.reader;
+    return service_->list_director_injections(query);
+}
+
+Result<director::DirectorRecallPage> CellServiceGateway::list_director_recalls(
+    const api::CellDirectorRecallsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorListRecallsQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.limit = request.limit;
+    query.after_seq = request.after_seq;
+    query.reader = request.reader;
+    return service_->list_director_recalls(query);
+}
+
 } // namespace oly::app

@@ -12,6 +12,9 @@
 #include <oly/cell_svc/cell_service.hpp>
 #include <oly/budget/budget_store.hpp>
 #include <oly/timeline/timeline_store.hpp>
+#if defined(OLY_HAS_DIRECTOR_PG)
+#include <oly/director_pg/postgres_director_store.hpp>
+#endif
 #if defined(OLY_HAS_MEMORY_PG)
 #include <oly/memory_pg/postgres_memory_store.hpp>
 #endif
@@ -93,7 +96,8 @@ const char* configured_cell_dsn() {
              "OLY_CELL_REQUIRE_ADMISSION_QUOTA", "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS",
              "OLY_CELL_PRICING_FILE", "OLY_MEMORY_DSN", "OLY_MEMORY_POOL_SIZE",
              "OLY_BUDGET_DSN", "OLY_BUDGET_POOL_SIZE",
-             "OLY_TIMELINE_DSN", "OLY_TIMELINE_POOL_SIZE"}) {
+             "OLY_TIMELINE_DSN", "OLY_TIMELINE_POOL_SIZE",
+             "OLY_DIRECTOR_DSN", "OLY_DIRECTOR_POOL_SIZE"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -324,6 +328,30 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
         }
         options.timeline_store =
             std::shared_ptr<timeline::TimelineStore>(std::move(*store));
+    }
+#endif
+#if defined(OLY_HAS_DIRECTOR_PG)
+    if (const char* director_dsn = std::getenv("OLY_DIRECTOR_DSN")) {
+        if (*director_dsn == '\0') {
+            app::startup::reject("OLY_DIRECTOR_DSN", "must not be empty");
+        }
+        director_pg::PostgresDirectorStoreOptions director_options;
+        director_options.connection_string = director_dsn;
+        director_options.connect_timeout_seconds = options.store.connect_timeout_seconds;
+        director_options.statement_timeout_ms = options.store.statement_timeout_ms;
+        director_options.lock_timeout_ms = options.store.lock_timeout_ms;
+        director_options.client_query_timeout_ms = options.store.client_query_timeout_ms;
+        director_options.pool_size = static_cast<int>(
+            size_from_env("OLY_DIRECTOR_POOL_SIZE", 4, 1, 16));
+        director_options.pool_acquire_timeout_ms = options.store.pool_acquire_timeout_ms;
+        auto store = director_pg::PostgresDirectorStore::open(std::move(director_options));
+        if (!store) {
+            app::startup::reject("OLY_DIRECTOR_DSN",
+                                 std::string{"cannot open director store: "} +
+                                     store.error().code);
+        }
+        options.director_store =
+            std::shared_ptr<director::DirectorStore>(std::move(*store));
     }
 #endif
 

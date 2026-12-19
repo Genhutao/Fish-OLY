@@ -170,6 +170,24 @@ public:
         const api::CellTimelineCutpointReadRequest& request) override;
     Result<timeline::TimelineCutpointPage> list_timeline_cutpoints(
         const api::CellTimelineCutpointListRequest& request) override;
+    api::CellDirectorStateOutcome pause_director(
+        const api::CellDirectorPauseRequest& request) override;
+    api::CellDirectorStateOutcome resume_director(
+        const api::CellDirectorResumeRequest& request) override;
+    api::CellDirectorStateOutcome step_director(
+        const api::CellDirectorStepRequest& request) override;
+    api::CellDirectorStateOutcome set_director_rate(
+        const api::CellDirectorRateRequest& request) override;
+    api::CellDirectorInjectionOutcome inject_director(
+        const api::CellDirectorInjectRequest& request) override;
+    api::CellDirectorRecallOutcome recall_director(
+        const api::CellDirectorRecallRequest& request) override;
+    Result<director::DirectorState> get_director_state(
+        const api::CellDirectorStateReadRequest& request) override;
+    Result<director::DirectorInjectionPage> list_director_injections(
+        const api::CellDirectorInjectionsRequest& request) override;
+    Result<director::DirectorRecallPage> list_director_recalls(
+        const api::CellDirectorRecallsRequest& request) override;
 
 private:
     std::shared_ptr<cell_svc::CellService> service_;

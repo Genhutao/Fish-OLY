@@ -82,14 +82,15 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=22', sql)
-        self.assertIn("candidate='0022_budget_transfer'", sql)
-        self.assertIn('role provisioning requires migration 22', sql)
+        self.assertIn('version=23', sql)
+        self.assertIn("candidate='0023_director'", sql)
+        self.assertIn('role provisioning requires migration 23', sql)
+        self.assertNotIn('migration 22', sql)
         self.assertNotIn('migration 21', sql)
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-22 OLY cell schema', r.__doc__)
+        self.assertIn('migration-23 OLY cell schema', r.__doc__)
         self.assertIn('rebuildable memory projection tables', r.__doc__)
         self.assertIn('memory scope and head rows remain', r.__doc__)
         self.assertIn('F4 budget entries, command receipts, and role policies', r.__doc__)
@@ -141,6 +142,20 @@ class UnitTests(unittest.TestCase):
         for table in r.TIMELINE_APPEND_ONLY_TABLES:
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        director_revoke = sql.index(
+            'oly_cell."director_injections", oly_cell."director_recalls", '
+            'oly_cell."director_commands"')
+        self.assertLess(timeline_revoke, director_revoke)
+        self.assertLess(director_revoke, owner_grant)
+        for table in r.DIRECTOR_APPEND_ONLY_TABLES:
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        for table in ('director_states',):
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'oly_cell."{table}"', sql)
+        self.assertIn('injections, recalls and command receipts are append-only',
+                      r.__doc__)
+        self.assertIn('all four director tables never receive DELETE', r.__doc__)
         # Mutable F5 lineage session/cut-pin rows keep the default
         # SELECT/INSERT/UPDATE grants and are never named in a destructive or
         # append-only clause.
@@ -320,6 +335,16 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'INSERT') THEN
         RAISE EXCEPTION 'missing F5 timeline table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.director_states', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_states', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_states', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_injections', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_injections', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'INSERT') THEN
+        RAISE EXCEPTION 'missing persistent director table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.schema_migrations', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.partitions', 'INSERT') OR
@@ -371,6 +396,14 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.lineage_commands', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.lineage_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected timeline destructive privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.director_states', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_injections', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_injections', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_recalls', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_recalls', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_commands', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected director destructive privilege'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
         RAISE EXCEPTION 'missing function execute'; END IF;
 END $check$;
@@ -464,6 +497,15 @@ INSERT INTO oly_cell.lineage_cutpoints SELECT * FROM oly_cell.lineage_cutpoints 
 INSERT INTO oly_cell.lineage_commands SELECT * FROM oly_cell.lineage_commands WHERE false;
 UPDATE oly_cell.lineage_sessions SET updated_at_ms = updated_at_ms WHERE false;
 UPDATE oly_cell.lineage_cut_pins SET released_at_ms = released_at_ms WHERE false;
+SELECT count(*) FROM oly_cell.director_states;
+SELECT count(*) FROM oly_cell.director_injections;
+SELECT count(*) FROM oly_cell.director_recalls;
+SELECT count(*) FROM oly_cell.director_commands;
+INSERT INTO oly_cell.director_states SELECT * FROM oly_cell.director_states WHERE false;
+INSERT INTO oly_cell.director_injections SELECT * FROM oly_cell.director_injections WHERE false;
+INSERT INTO oly_cell.director_recalls SELECT * FROM oly_cell.director_recalls WHERE false;
+INSERT INTO oly_cell.director_commands SELECT * FROM oly_cell.director_commands WHERE false;
+UPDATE oly_cell.director_states SET revision = revision WHERE false;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -512,6 +554,15 @@ UPDATE oly_cell.lineage_cut_pins SET released_at_ms = released_at_ms WHERE false
                 "UPDATE oly_cell.lineage_commands SET action = action WHERE false;",
                 "TRUNCATE oly_cell.lineage_sessions;",
                 "TRUNCATE oly_cell.receipts;",
+                "DELETE FROM oly_cell.director_states WHERE false;",
+                "UPDATE oly_cell.director_injections SET body = body WHERE false;",
+                "DELETE FROM oly_cell.director_injections WHERE false;",
+                "UPDATE oly_cell.director_recalls SET reason = reason WHERE false;",
+                "DELETE FROM oly_cell.director_recalls WHERE false;",
+                "UPDATE oly_cell.director_commands SET action = action WHERE false;",
+                "DELETE FROM oly_cell.director_commands WHERE false;",
+                "TRUNCATE oly_cell.director_states;",
+                "TRUNCATE oly_cell.director_commands;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
                 "DROP TABLE oly_cell.receipts;",
@@ -726,6 +777,16 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'INSERT') THEN
         RAISE EXCEPTION 'missing inherited F5 timeline table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.director_states', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_states', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_states', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_injections', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_injections', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'INSERT') THEN
+        RAISE EXCEPTION 'missing inherited persistent director table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scenes', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_participants', 'DELETE') OR
@@ -762,6 +823,14 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.lineage_commands', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.lineage_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected inherited timeline destructive privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.director_states', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_injections', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_injections', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_recalls', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_recalls', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_commands', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected inherited director destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -822,6 +891,15 @@ END $login_grants$;
                 "WHERE false;",
                 "UPDATE oly_cell.lineage_cut_pins SET released_at_ms = released_at_ms "
                 "WHERE false;",
+                "INSERT INTO oly_cell.director_states SELECT * FROM "
+                "oly_cell.director_states WHERE false;",
+                "UPDATE oly_cell.director_states SET revision = revision WHERE false;",
+                "INSERT INTO oly_cell.director_injections SELECT * FROM "
+                "oly_cell.director_injections WHERE false;",
+                "INSERT INTO oly_cell.director_recalls SELECT * FROM "
+                "oly_cell.director_recalls WHERE false;",
+                "INSERT INTO oly_cell.director_commands SELECT * FROM "
+                "oly_cell.director_commands WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -866,6 +944,14 @@ END $login_grants$;
                 "UPDATE oly_cell.lineage_cutpoints SET cut_seq = cut_seq WHERE false;",
                 "UPDATE oly_cell.lineage_commands SET action = action WHERE false;",
                 "TRUNCATE oly_cell.lineage_cutpoints;",
+                "DELETE FROM oly_cell.director_states WHERE false;",
+                "UPDATE oly_cell.director_injections SET body = body WHERE false;",
+                "DELETE FROM oly_cell.director_injections WHERE false;",
+                "UPDATE oly_cell.director_recalls SET reason = reason WHERE false;",
+                "DELETE FROM oly_cell.director_recalls WHERE false;",
+                "UPDATE oly_cell.director_commands SET action = action WHERE false;",
+                "DELETE FROM oly_cell.director_commands WHERE false;",
+                "TRUNCATE oly_cell.director_commands;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

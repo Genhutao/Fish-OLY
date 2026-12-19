@@ -58,6 +58,10 @@ add_subdirectory(src/budget_pg)
 # cell_svc composes the timeline port and memory ancestor recall on top of it.
 add_subdirectory(src/timeline)
 add_subdirectory(src/timeline_pg)
+# Persistent director control plane over F5 timeline sessions: pure domain, then its
+# PostgreSQL adapter; cell_svc composes the port with world permission checks.
+add_subdirectory(src/director)
+add_subdirectory(src/director_pg)
 add_subdirectory(src/cell_svc)
 add_subdirectory(src/logdb)
 add_subdirectory(src/schedule)

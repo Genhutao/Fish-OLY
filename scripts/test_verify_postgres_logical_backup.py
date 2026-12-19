@@ -41,6 +41,7 @@ EXPECTED_MIGRATIONS = [
     [20, '0020_budget'],
     [21, '0021_timeline'],
     [22, '0022_budget_transfer'],
+    [23, '0023_director'],
 ]
 
 
@@ -124,7 +125,7 @@ class SafetyTests(unittest.TestCase):
             reader.query.side_effect = [tables, [json.dumps(row) for row in migrations if row != missing]]
             with self.subTest(missing=missing), self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(reader, migrations)
-        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[22, 'tampered']]))]
+        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[23, 'tampered']]))]
         with self.assertRaisesRegex(b.DrillError, 'migration'):
             b.manifest(reader, migrations)
 
@@ -690,7 +691,9 @@ class RealDrillTests(unittest.TestCase):
                               'budget_reservations', 'budget_commands', 'budget_owners',
                               'budget_roles', 'budget_role_grants',
                               'lineage_sessions', 'lineage_cut_pins',
-                              'lineage_cutpoints', 'lineage_commands')
+                              'lineage_cutpoints', 'lineage_commands',
+                              'director_states', 'director_injections',
+                              'director_recalls', 'director_commands')
                 else 6)
             self.assertEqual(report['verified']['tables']['oly_cell.' + name]['rows'], expected_rows)
         self.assertEqual(report['verified']['sequences']['public.n4_sequence'], [104, True])
@@ -1171,7 +1174,7 @@ class RealDrillTests(unittest.TestCase):
         self.assertNotEqual(altered['schema_sha256'], report['verified']['schema_sha256'])
         with self.assertRaisesRegex(b.DrillError, 'tables, sequences, schema_sha256'):
             b.compare(report['verified'], altered)
-        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=22;")
+        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=23;")
         with b.Snapshot(tools, target_env) as changed:
             with self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(changed, report['verified']['migrations'])

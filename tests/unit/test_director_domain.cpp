@@ -1,0 +1,685 @@
+// OLY · director: pure-domain tests for the persistent director control plane.
+//
+// Everything here runs without a database, clock or network: vocabulary, bounds,
+// deterministic identities, canonical digests, request/row validation and the pure state
+// transition algebra. Tagged [director] so the regular CTest shards pick it up without
+// OLY_PG_DSN.
+#include <oly/director/director.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+using namespace oly;
+using namespace oly::director;
+
+namespace {
+
+// ── Fixtures ───────────────────────────────────────────────────────────────
+
+template <typename Id>
+Id make_id(std::uint32_t n) {
+    Ulid::Bytes bytes{};
+    for (std::size_t i = 0; i != 4; ++i) {
+        bytes[15 - i] = static_cast<std::byte>(n & 0xffu);
+        n >>= 8;
+    }
+    return Id::from_bytes(bytes);
+}
+
+ContentId content_fill(unsigned char fill) {
+    std::array<std::byte, 32> bytes{};
+    bytes.fill(static_cast<std::byte>(fill));
+    return ContentId::from_bytes(bytes);
+}
+
+cell::TenantId tenant_a() { return make_id<cell::TenantId>(0x101); }
+cell::TenantId tenant_b() { return make_id<cell::TenantId>(0x102); }
+cell::StreamId director_stream() { return make_id<cell::StreamId>(0x201); }
+cell::StreamId other_stream() { return make_id<cell::StreamId>(0x202); }
+world::WorldId world_a() { return make_id<world::WorldId>(0x301); }
+world::WorldId world_b() { return make_id<world::WorldId>(0x302); }
+PrincipalId principal_a() { return make_id<PrincipalId>(0x401); }
+PrincipalId principal_b() { return make_id<PrincipalId>(0x402); }
+CommandId command_a() { return make_id<CommandId>(0x501); }
+CommandId command_b() { return make_id<CommandId>(0x502); }
+SessionId session_a() { return make_id<SessionId>(0x601); }
+SessionId session_b() { return make_id<SessionId>(0x602); }
+DirectorInjectionId injection_a() { return make_id<DirectorInjectionId>(0x701); }
+DirectorRecallId recall_a() { return make_id<DirectorRecallId>(0x702); }
+
+DirectorScope scope_a() { return DirectorScope{tenant_a(), world_a()}; }
+DirectorScope scope_b() { return DirectorScope{tenant_b(), world_b()}; }
+
+cell::CommandKey command_key(std::string_view action, cell::TenantId tenant = tenant_a(),
+                             PrincipalId principal = principal_a(),
+                             CommandId command = command_a(),
+                             cell::StreamId stream = director_stream()) {
+    return cell::CommandKey{cell::StreamKey{tenant, stream}, principal, std::string(action),
+                            command};
+}
+
+cell::CommandIdentity identity_for(std::string_view action,
+                                   cell::TenantId tenant = tenant_a(),
+                                   PrincipalId principal = principal_a(),
+                                   CommandId command = command_a()) {
+    cell::CommandIdentity identity;
+    identity.format = cell::command_identity_version;
+    identity.key = command_key(action, tenant, principal, command);
+    identity.issuer_generation = cell::Generation{3};
+    identity.issued_at = cell::UnixMillis{1'000};
+    identity.admission_until = cell::UnixMillis{2'000};
+    identity.authentication = content_fill(0xa5u);
+    return identity;
+}
+
+template <typename T>
+void check_error(const Result<T>& result, const char* code) {
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code == code);
+}
+
+cell::RequestDigest require_digest(Result<cell::RequestDigest> computed) {
+    REQUIRE(computed.has_value());
+    return *computed;
+}
+
+DirectorState valid_state() {
+    DirectorState state;
+    state.scope = scope_a();
+    state.session = session_a();
+    state.initialized = true;
+    state.revision = 1;
+    state.created_at_ms = 100;
+    state.updated_at_ms = 100;
+    return state;
+}
+
+PauseDirectorRequest pause_request() {
+    PauseDirectorRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.mode = DirectorMode::paused_autonomy;
+    request.identity = identity_for(director_action_pause);
+    request.digest = require_digest(digest_pause_director(request));
+    return request;
+}
+
+ResumeDirectorRequest resume_request() {
+    ResumeDirectorRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.identity = identity_for(director_action_resume);
+    request.digest = require_digest(digest_resume_director(request));
+    return request;
+}
+
+StepDirectorRequest step_request() {
+    StepDirectorRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.count = 3;
+    request.identity = identity_for(director_action_step);
+    request.digest = require_digest(digest_step_director(request));
+    return request;
+}
+
+SetDirectorRateRequest rate_request() {
+    SetDirectorRateRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.rate_q16 = 32768;
+    request.identity = identity_for(director_action_set_rate);
+    request.digest = require_digest(digest_set_director_rate(request));
+    return request;
+}
+
+InjectDirectorRequest inject_request() {
+    InjectDirectorRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.kind = DirectorInjectionKind::narration;
+    request.text = "A storm gathers over the harbor.";
+    request.identity = identity_for(director_action_inject);
+    request.digest = require_digest(digest_inject_director(request));
+    return request;
+}
+
+RecallDirectorRequest recall_request() {
+    RecallDirectorRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.target_seq = 7;
+    request.reason = "out-of-character";
+    request.identity = identity_for(director_action_recall);
+    request.digest = require_digest(digest_recall_director(request));
+    return request;
+}
+
+// ── 1. Vocabulary and bounds ───────────────────────────────────────────────
+
+} // namespace
+
+TEST_CASE("Director vocabulary maps modes and injection kinds round trip", "[director]") {
+    CHECK(std::string_view{director_mode_name(DirectorMode::running)} == "running");
+    CHECK(std::string_view{director_mode_name(DirectorMode::paused_autonomy)} ==
+          "paused_autonomy");
+    CHECK(std::string_view{director_mode_name(DirectorMode::paused_full)} == "paused_full");
+    CHECK(director_mode_from_name("running") == DirectorMode::running);
+    CHECK(director_mode_from_name("paused_autonomy") == DirectorMode::paused_autonomy);
+    CHECK(director_mode_from_name("paused_full") == DirectorMode::paused_full);
+    CHECK_FALSE(director_mode_from_name("paused").has_value());
+    CHECK_FALSE(director_mode_from_name("full").has_value());
+    CHECK_FALSE(director_mode_from_name("").has_value());
+    CHECK(legal_director_pause_target(DirectorMode::paused_autonomy));
+    CHECK(legal_director_pause_target(DirectorMode::paused_full));
+    CHECK_FALSE(legal_director_pause_target(DirectorMode::running));
+
+    CHECK(std::string_view{director_injection_kind_name(DirectorInjectionKind::narration)} ==
+          "narration");
+    CHECK(std::string_view{director_injection_kind_name(DirectorInjectionKind::ambient)} ==
+          "ambient");
+    CHECK(director_injection_kind_from_name("narration") ==
+          DirectorInjectionKind::narration);
+    CHECK(director_injection_kind_from_name("ambient") == DirectorInjectionKind::ambient);
+    CHECK_FALSE(director_injection_kind_from_name("scene_event").has_value());
+    CHECK_FALSE(director_injection_kind_from_name("").has_value());
+
+    CHECK(director_min_rate_q16 == 16384u);
+    CHECK(director_default_rate_q16 == 65536u);
+    CHECK(director_max_rate_q16 == 1048576u);
+    CHECK(valid_director_rate_q16(16384u));
+    CHECK(valid_director_rate_q16(65536u));
+    CHECK(valid_director_rate_q16(1048576u));
+    CHECK_FALSE(valid_director_rate_q16(0u));
+    CHECK_FALSE(valid_director_rate_q16(16383u));
+    CHECK_FALSE(valid_director_rate_q16(1048577u));
+
+    CHECK(valid_director_step_count(1u));
+    CHECK(valid_director_step_count(16u));
+    CHECK_FALSE(valid_director_step_count(0u));
+    CHECK_FALSE(valid_director_step_count(17u));
+    CHECK(max_director_counter ==
+          static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+}
+
+TEST_CASE("Director injection text and recall reason enforce bounded safe encodings",
+          "[director]") {
+    CHECK(valid_director_injection_text("hello"));
+    CHECK(valid_director_injection_text("line one\nline two\r\n\ttabbed"));
+    CHECK(valid_director_injection_text("雷雨将至，港口起雾。"));
+    CHECK_FALSE(valid_director_injection_text(""));
+    CHECK_FALSE(valid_director_injection_text(std::string(16385, 'a')));
+    CHECK(valid_director_injection_text(std::string(16 * 1024, 'a')));
+
+    const std::string with_nul{"a\0b", 3};
+    CHECK_FALSE(valid_director_injection_text(with_nul));
+    CHECK_FALSE(valid_director_injection_text(std::string{"bad\x01" "byte"}));
+    CHECK_FALSE(valid_director_injection_text(std::string{"bad\x7f" "del"}));
+    CHECK_FALSE(valid_director_injection_text("\x80"));
+    CHECK_FALSE(valid_director_injection_text("\xc0\x80"));     // overlong NUL
+    CHECK_FALSE(valid_director_injection_text("\xed\xa0\x80")); // surrogate
+    CHECK_FALSE(valid_director_injection_text("\xf4\x90\x80\x80")); // above U+10FFFF
+    CHECK_FALSE(valid_director_injection_text("\xe4\xb8"));     // truncated CJK
+
+    CHECK(valid_director_reason(""));
+    CHECK(valid_director_reason("out-of-character"));
+    CHECK(valid_director_reason("retconned by director"));
+    CHECK_FALSE(valid_director_reason("bad\nreason"));
+    CHECK_FALSE(valid_director_reason("bad\x7f" "reason"));
+    CHECK_FALSE(valid_director_reason("非ASCII"));
+    CHECK_FALSE(valid_director_reason(std::string(257, 'a')));
+}
+
+// ── 2. Deterministic identities and canonical digests ──────────────────────
+
+TEST_CASE("Director identities and request digests bind every semantic field",
+          "[director]") {
+    const auto key = command_key(director_action_inject);
+    const auto injection_identifier = director_injection_id_for(key);
+    const auto recall_identifier = director_recall_id_for(key);
+    CHECK_FALSE(injection_identifier.is_nil());
+    CHECK_FALSE(recall_identifier.is_nil());
+    CHECK(injection_identifier.bytes() != recall_identifier.bytes());
+    CHECK(director_injection_id_for(key) == injection_identifier);
+    CHECK(director_recall_id_for(key) == recall_identifier);
+    // The same key under a different action/principal/command/stream/tenant derives a
+    // different identity.
+    for (const auto& changed : {
+             command_key(director_action_recall),
+             command_key(director_action_inject, tenant_a(), principal_b()),
+             command_key(director_action_inject, tenant_a(), principal_a(), command_b()),
+             command_key(director_action_inject, tenant_b()),
+             command_key(director_action_inject, tenant_a(), principal_a(), command_a(),
+                         other_stream()),
+         }) {
+        CHECK(director_injection_id_for(changed) != injection_identifier);
+        CHECK(director_recall_id_for(changed) != recall_identifier);
+    }
+
+    const auto pause_digest = require_digest(digest_pause_director(pause_request()));
+    const auto resume_digest = require_digest(digest_resume_director(resume_request()));
+    const auto step_digest = require_digest(digest_step_director(step_request()));
+    const auto rate_digest = require_digest(digest_set_director_rate(rate_request()));
+    const auto inject_digest = require_digest(digest_inject_director(inject_request()));
+    const auto recall_digest = require_digest(digest_recall_director(recall_request()));
+    CHECK(pause_digest != resume_digest);
+    CHECK(step_digest != rate_digest);
+    CHECK(inject_digest != recall_digest);
+    CHECK(pause_digest != inject_digest);
+
+    // Every semantic field changes its digest.
+    auto pause = pause_request();
+    pause.mode = DirectorMode::paused_full;
+    CHECK(require_digest(digest_pause_director(pause)) != pause_digest);
+    pause = pause_request();
+    pause.session = session_b();
+    CHECK(require_digest(digest_pause_director(pause)) != pause_digest);
+    pause = pause_request();
+    pause.scope.world = world_b();
+    CHECK(require_digest(digest_pause_director(pause)) != pause_digest);
+
+    auto step = step_request();
+    step.count = 4;
+    CHECK(require_digest(digest_step_director(step)) != step_digest);
+
+    auto rate = rate_request();
+    rate.rate_q16 = 65536;
+    CHECK(require_digest(digest_set_director_rate(rate)) != rate_digest);
+
+    auto inject = inject_request();
+    inject.kind = DirectorInjectionKind::ambient;
+    CHECK(require_digest(digest_inject_director(inject)) != inject_digest);
+    inject = inject_request();
+    inject.text = "A storm gathers over the harbor?";
+    CHECK(require_digest(digest_inject_director(inject)) != inject_digest);
+
+    auto recall = recall_request();
+    recall.target_seq = 8;
+    CHECK(require_digest(digest_recall_director(recall)) != recall_digest);
+    recall = recall_request();
+    recall.reason = "retconned";
+    CHECK(require_digest(digest_recall_director(recall)) != recall_digest);
+
+    // The signed command identity contributes through the complete key.
+    auto other_identity = inject_request();
+    other_identity.identity = identity_for(director_action_inject, tenant_a(), principal_b());
+    CHECK(require_digest(digest_inject_director(other_identity)) != inject_digest);
+}
+
+// ── 3. Request validation ──────────────────────────────────────────────────
+
+TEST_CASE("Director mutation requests validate shape, action identity and digest",
+          "[director]") {
+    CHECK(validate_pause_director_request(pause_request()).has_value());
+    CHECK(validate_resume_director_request(resume_request()).has_value());
+    CHECK(validate_step_director_request(step_request()).has_value());
+    CHECK(validate_set_director_rate_request(rate_request()).has_value());
+    CHECK(validate_inject_director_request(inject_request()).has_value());
+    CHECK(validate_recall_director_request(recall_request()).has_value());
+
+    auto pause = pause_request();
+    pause.digest.hash = content_fill(0x11u);
+    check_error(validate_pause_director_request(pause), "director.identity_conflict");
+
+    auto step = step_request();
+    step.digest.hash = content_fill(0x12u);
+    check_error(validate_step_director_request(step), "director.identity_conflict");
+
+    auto rate = rate_request();
+    rate.digest.hash = content_fill(0x13u);
+    check_error(validate_set_director_rate_request(rate), "director.identity_conflict");
+
+    auto inject = inject_request();
+    inject.digest.hash = content_fill(0x14u);
+    check_error(validate_inject_director_request(inject), "director.identity_conflict");
+
+    auto recall = recall_request();
+    recall.digest.hash = content_fill(0x15u);
+    check_error(validate_recall_director_request(recall), "director.identity_conflict");
+
+    // Wrong action / actor / tenant / invalid identity shape.
+    auto wrong_action = resume_request();
+    wrong_action.identity = identity_for(director_action_pause);
+    check_error(validate_resume_director_request(wrong_action), "director.invalid_identity");
+
+    auto wrong_actor = pause_request();
+    wrong_actor.identity = identity_for(director_action_pause, tenant_a(), principal_b());
+    // The complete CommandKey is bound by the digest, so replacing the principal without
+    // recomputing the digest is an identity conflict rather than an invalid shape.
+    check_error(validate_pause_director_request(wrong_actor), "director.identity_conflict");
+
+    auto wrong_tenant = pause_request();
+    wrong_tenant.identity = identity_for(director_action_pause, tenant_b());
+    check_error(validate_pause_director_request(wrong_tenant), "director.invalid_identity");
+
+    auto nil_session = pause_request();
+    nil_session.session = SessionId{};
+    check_error(validate_pause_director_request(nil_session), "director.invalid_session");
+
+    auto nil_world = pause_request();
+    nil_world.scope.world = world::WorldId{};
+    check_error(validate_pause_director_request(nil_world), "director.invalid_scope");
+
+    auto nil_tenant = pause_request();
+    nil_tenant.scope.tenant = cell::TenantId{};
+    check_error(validate_pause_director_request(nil_tenant), "director.invalid_scope");
+
+    // Command-specific bounds.
+    auto pause_running = pause_request();
+    pause_running.mode = DirectorMode::running;
+    check_error(validate_pause_director_request(pause_running), "director.invalid_mode");
+
+    auto step_zero = step_request();
+    step_zero.count = 0;
+    check_error(validate_step_director_request(step_zero), "director.invalid_step");
+    auto step_big = step_request();
+    step_big.count = 17;
+    check_error(validate_step_director_request(step_big), "director.invalid_step");
+
+    auto rate_low = rate_request();
+    rate_low.rate_q16 = 16383;
+    check_error(validate_set_director_rate_request(rate_low), "director.invalid_rate");
+    auto rate_high = rate_request();
+    rate_high.rate_q16 = 1048577;
+    check_error(validate_set_director_rate_request(rate_high), "director.invalid_rate");
+
+    auto inject_bad_kind = inject_request();
+    inject_bad_kind.kind = static_cast<DirectorInjectionKind>(99);
+    check_error(validate_inject_director_request(inject_bad_kind), "director.invalid_kind");
+    auto inject_empty = inject_request();
+    inject_empty.text.clear();
+    check_error(validate_inject_director_request(inject_empty), "director.invalid_text");
+    auto inject_nul = inject_request();
+    inject_nul.text = std::string{"a\0b", 3};
+    check_error(validate_inject_director_request(inject_nul), "director.invalid_text");
+
+    auto recall_future = recall_request();
+    recall_future.target_seq = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1;
+    check_error(validate_recall_director_request(recall_future), "director.invalid_target");
+    auto recall_bad_reason = recall_request();
+    recall_bad_reason.reason = "非ASCII";
+    check_error(validate_recall_director_request(recall_bad_reason), "director.invalid_reason");
+
+    // Read shape checks.
+    GetDirectorStateRequest get;
+    get.scope = scope_a();
+    get.session = session_a();
+    get.reader = principal_a();
+    CHECK(validate_get_director_state_request(get).has_value());
+    get.reader = PrincipalId{};
+    check_error(validate_get_director_state_request(get), "director.invalid_reader");
+
+    ListDirectorInjectionsRequest list;
+    list.scope = scope_a();
+    list.session = session_a();
+    list.reader = principal_a();
+    CHECK(validate_list_director_injections_request(list).has_value());
+    list.limit = 0;
+    check_error(validate_list_director_injections_request(list), "director.invalid_page");
+    list.limit = max_director_page_rows + 1;
+    check_error(validate_list_director_injections_request(list), "director.invalid_page");
+    list.limit = max_director_page_rows;
+    list.after_seq = 0;
+    check_error(validate_list_director_injections_request(list), "director.invalid_cursor");
+    list.after_seq = 5;
+    CHECK(validate_list_director_injections_request(list).has_value());
+
+    ListDirectorRecallsRequest recalls;
+    recalls.scope = scope_a();
+    recalls.session = session_a();
+    recalls.reader = principal_a();
+    CHECK(validate_list_director_recalls_request(recalls).has_value());
+    recalls.after_seq = 0;
+    check_error(validate_list_director_recalls_request(recalls), "director.invalid_cursor");
+    recalls.after_seq = std::nullopt;
+    recalls.reader = PrincipalId{};
+    check_error(validate_list_director_recalls_request(recalls), "director.invalid_reader");
+}
+
+// ── 4. Stored row validation ───────────────────────────────────────────────
+
+TEST_CASE("Director state and immutable row validators reject inconsistent values",
+          "[director]") {
+    const auto fresh = initial_director_state(scope_a(), session_a());
+    CHECK_FALSE(fresh.initialized);
+    CHECK(fresh.mode == DirectorMode::running);
+    CHECK(fresh.rate_q16 == director_default_rate_q16);
+    CHECK(fresh.revision == 0);
+    CHECK_FALSE(fresh.created_at_ms.has_value());
+    CHECK(validate_director_state(fresh).has_value());
+
+    auto bad = fresh;
+    bad.revision = 1;
+    check_error(validate_director_state(bad), "director.invalid_state");
+    bad = fresh;
+    bad.initialized = true;
+    check_error(validate_director_state(bad), "director.invalid_state");
+    bad = fresh;
+    bad.mode = DirectorMode::paused_full;
+    check_error(validate_director_state(bad), "director.invalid_state");
+    bad = fresh;
+    bad.rate_q16 = 1;
+    check_error(validate_director_state(bad), "director.invalid_state");
+    bad = fresh;
+    bad.session = SessionId{};
+    check_error(validate_director_state(bad), "director.invalid_session");
+    bad = fresh;
+    bad.scope.tenant = cell::TenantId{};
+    check_error(validate_director_state(bad), "director.invalid_scope");
+
+    auto state = valid_state();
+    CHECK(validate_director_state(state).has_value());
+    state.mode = static_cast<DirectorMode>(42);
+    check_error(validate_director_state(state), "director.invalid_state");
+    state = valid_state();
+    state.rate_q16 = 100;
+    check_error(validate_director_state(state), "director.invalid_state");
+    state = valid_state();
+    state.revision = 0;
+    check_error(validate_director_state(state), "director.invalid_state");
+    state = valid_state();
+    state.updated_at_ms = 99;
+    check_error(validate_director_state(state), "director.invalid_state");
+    state = valid_state();
+    state.created_at_ms = std::nullopt;
+    check_error(validate_director_state(state), "director.invalid_state");
+    state = valid_state();
+    state.steps_issued = max_director_counter + 1;
+    check_error(validate_director_state(state), "director.invalid_state");
+    state = valid_state();
+    state.mode = DirectorMode::paused_full;
+    state.rate_q16 = director_max_rate_q16;
+    state.steps_issued = 16;
+    state.injections_total = 2;
+    state.recalls_total = 1;
+    state.revision = 99;
+    state.updated_at_ms = 200;
+    CHECK(validate_director_state(state).has_value());
+
+    DirectorInjection injection;
+    injection.injection_id = injection_a();
+    injection.scope = scope_a();
+    injection.session = session_a();
+    injection.seq = 1;
+    injection.kind = DirectorInjectionKind::ambient;
+    injection.text = "mist";
+    injection.actor = principal_a();
+    injection.command = command_a();
+    injection.digest.hash = content_fill(0x21u);
+    injection.created_at_ms = 123;
+    CHECK(validate_director_injection(injection).has_value());
+    auto bad_injection = injection;
+    bad_injection.injection_id = DirectorInjectionId{};
+    check_error(validate_director_injection(bad_injection), "director.invalid_injection");
+    bad_injection = injection;
+    bad_injection.seq = 0;
+    check_error(validate_director_injection(bad_injection), "director.invalid_injection");
+    bad_injection = injection;
+    bad_injection.kind = static_cast<DirectorInjectionKind>(7);
+    check_error(validate_director_injection(bad_injection), "director.invalid_injection");
+    bad_injection = injection;
+    bad_injection.text = "bad\x01";
+    check_error(validate_director_injection(bad_injection), "director.invalid_injection");
+    bad_injection = injection;
+    bad_injection.actor = PrincipalId{};
+    check_error(validate_director_injection(bad_injection), "director.invalid_injection");
+
+    DirectorRecall recall;
+    recall.recall_id = recall_a();
+    recall.scope = scope_a();
+    recall.session = session_a();
+    recall.target_seq = 4;
+    recall.reason = "note";
+    recall.actor = principal_a();
+    recall.command = command_a();
+    recall.digest.hash = content_fill(0x22u);
+    recall.created_at_ms = 321;
+    CHECK(validate_director_recall(recall).has_value());
+    auto bad_recall = recall;
+    bad_recall.recall_id = DirectorRecallId{};
+    check_error(validate_director_recall(bad_recall), "director.invalid_recall");
+    bad_recall = recall;
+    bad_recall.reason = "bad\n";
+    check_error(validate_director_recall(bad_recall), "director.invalid_recall");
+    bad_recall = recall;
+    bad_recall.created_at_ms = -1;
+    check_error(validate_director_recall(bad_recall), "director.invalid_recall");
+}
+
+// ── 5. Pure state transitions ──────────────────────────────────────────────
+
+TEST_CASE("Director pause/resume state machine only allows monotone restriction",
+          "[director]") {
+    auto state = initial_director_state(scope_a(), session_a());
+
+    auto paused = apply_director_pause(state, DirectorMode::paused_autonomy);
+    REQUIRE(paused.has_value());
+    CHECK(paused->mode == DirectorMode::paused_autonomy);
+    CHECK(paused->initialized);
+    CHECK(paused->revision == 1);
+    CHECK(paused->scope == state.scope);
+    CHECK(paused->session == state.session);
+    CHECK(validate_director_state(*paused).has_value());
+
+    // Same mode / de-escalation from full are conflicts, not silent no-ops.
+    check_error(apply_director_pause(*paused, DirectorMode::paused_autonomy),
+                "director.state_conflict");
+    auto frozen = apply_director_pause(*paused, DirectorMode::paused_full);
+    REQUIRE(frozen.has_value());
+    CHECK(frozen->mode == DirectorMode::paused_full);
+    CHECK(frozen->revision == 2);
+    check_error(apply_director_pause(*frozen, DirectorMode::paused_full),
+                "director.state_conflict");
+    check_error(apply_director_pause(*frozen, DirectorMode::paused_autonomy),
+                "director.state_conflict");
+
+    auto running = apply_director_resume(*frozen);
+    REQUIRE(running.has_value());
+    CHECK(running->mode == DirectorMode::running);
+    CHECK(running->revision == 3);
+    check_error(apply_director_resume(*running), "director.state_conflict");
+    check_error(apply_director_resume(state), "director.state_conflict");
+    check_error(apply_director_pause(state, DirectorMode::running), "director.invalid_mode");
+    check_error(apply_director_pause(*frozen, DirectorMode::running),
+                "director.invalid_mode");
+
+    // Direct pause(full) from running is allowed, then resume restores running.
+    auto direct_full = apply_director_pause(state, DirectorMode::paused_full);
+    REQUIRE(direct_full.has_value());
+    CHECK(direct_full->mode == DirectorMode::paused_full);
+    auto resumed = apply_director_resume(*direct_full);
+    REQUIRE(resumed.has_value());
+    CHECK(resumed->mode == DirectorMode::running);
+    CHECK(resumed->revision == 2);
+}
+
+TEST_CASE("Director step, rate and counters validate state and signed 64-bit bounds",
+          "[director]") {
+    auto state = initial_director_state(scope_a(), session_a());
+    check_error(apply_director_step(state, 1), "director.not_paused");
+    check_error(apply_director_step(state, 0), "director.invalid_step");
+    check_error(apply_director_step(state, 17), "director.invalid_step");
+
+    auto paused = apply_director_pause(state, DirectorMode::paused_autonomy);
+    REQUIRE(paused.has_value());
+    auto stepped = apply_director_step(*paused, 3);
+    REQUIRE(stepped.has_value());
+    CHECK(stepped->mode == DirectorMode::paused_autonomy);
+    CHECK(stepped->steps_issued == 3);
+    CHECK(stepped->revision == 2);
+    CHECK(validate_director_state(*stepped).has_value());
+    auto stepped_again = apply_director_step(*stepped, 16);
+    REQUIRE(stepped_again.has_value());
+    CHECK(stepped_again->steps_issued == 19);
+    CHECK(stepped_again->revision == 3);
+
+    // Once full-paused, steps still remain manual (read-only freeze applies to session
+    // user commands, not to the director); missing/invalid counts are still rejected.
+    auto full = apply_director_pause(*stepped_again, DirectorMode::paused_full);
+    REQUIRE(full.has_value());
+    auto full_step = apply_director_step(*full, 1);
+    REQUIRE(full_step.has_value());
+    CHECK(full_step->steps_issued == 20);
+    CHECK(full_step->mode == DirectorMode::paused_full);
+
+    auto near_limit = *paused;
+    near_limit.steps_issued = max_director_counter - 2;
+    auto ok_step = apply_director_step(near_limit, 2);
+    REQUIRE(ok_step.has_value());
+    CHECK(ok_step->steps_issued == max_director_counter);
+    check_error(apply_director_step(*ok_step, 1), "director.amount_overflow");
+
+    // Rate can change while running or paused; same value and out-of-range fail.
+    auto rated = apply_director_set_rate(state, 32768);
+    REQUIRE(rated.has_value());
+    CHECK(rated->rate_q16 == 32768);
+    CHECK(rated->mode == DirectorMode::running);
+    CHECK(rated->initialized);
+    CHECK(rated->revision == 1);
+    CHECK(validate_director_state(*rated).has_value());
+    check_error(apply_director_set_rate(*rated, 32768), "director.state_conflict");
+    check_error(apply_director_set_rate(*rated, 16383), "director.invalid_rate");
+    check_error(apply_director_set_rate(*rated, 1048577), "director.invalid_rate");
+    auto re_rated = apply_director_set_rate(*full_step, 1048576);
+    REQUIRE(re_rated.has_value());
+    CHECK(re_rated->rate_q16 == 1048576);
+    CHECK(re_rated->mode == DirectorMode::paused_full);
+    CHECK(re_rated->steps_issued == 20);
+
+    auto injected = apply_director_inject(state);
+    REQUIRE(injected.has_value());
+    CHECK(injected->injections_total == 1);
+    CHECK(injected->revision == 1);
+    CHECK(injected->mode == DirectorMode::running);
+    auto injected_two = apply_director_inject(*injected);
+    REQUIRE(injected_two.has_value());
+    CHECK(injected_two->injections_total == 2);
+    CHECK(injected_two->revision == 2);
+    auto recalled = apply_director_recall(*injected_two);
+    REQUIRE(recalled.has_value());
+    CHECK(recalled->recalls_total == 1);
+    CHECK(recalled->injections_total == 2);
+    CHECK(recalled->revision == 3);
+
+    auto exhausted = *injected;
+    exhausted.injections_total = max_director_counter;
+    check_error(apply_director_inject(exhausted), "director.amount_overflow");
+    exhausted = *injected;
+    exhausted.recalls_total = max_director_counter;
+    check_error(apply_director_recall(exhausted), "director.amount_overflow");
+
+    // Maxed revision cannot advance further.
+    auto max_revision = valid_state();
+    max_revision.revision = max_director_counter;
+    check_error(apply_director_pause(max_revision, DirectorMode::paused_full),
+                "director.revision_exhausted");
+    check_error(apply_director_resume(valid_state()), "director.state_conflict");
+}

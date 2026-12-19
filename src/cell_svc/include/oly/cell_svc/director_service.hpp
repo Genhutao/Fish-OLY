@@ -1,0 +1,106 @@
+// OLY · cell_svc: persistent director control-plane service contract. Mutations are
+// server-signed Cell command attempts over a deterministic per-(tenant, world) director
+// control resource; the durable port owns world permission/lifecycle checks, session
+// seals, state transitions, immutable directives and idempotent receipts. This layer only
+// validates structure, issues the identity, computes the canonical digest and maps a lost
+// COMMIT to cell::UnknownCommit. The HTTP edge injects the authenticated actor.
+#pragma once
+
+#include "oly/cell/store.hpp"
+#include "oly/director/director_store.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+
+namespace oly::cell_svc {
+
+using DirectorStateOutcome = std::variant<director::DirectorStateResult,
+                                          cell::NotCommitted, cell::UnknownCommit>;
+using DirectorInjectionOutcome = std::variant<director::DirectorInjectionResult,
+                                              cell::NotCommitted, cell::UnknownCommit>;
+using DirectorRecallOutcome = std::variant<director::DirectorRecallResult,
+                                           cell::NotCommitted, cell::UnknownCommit>;
+
+// ── Commands ────────────────────────────────────────────────────────────────
+
+struct PauseDirectorCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    director::DirectorMode mode{director::DirectorMode::paused_autonomy};
+    PrincipalId actor;
+    CommandId command;
+};
+
+struct ResumeDirectorCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    PrincipalId actor;
+    CommandId command;
+};
+
+struct StepDirectorCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint32_t count{};
+    PrincipalId actor;
+    CommandId command;
+};
+
+struct SetDirectorRateCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint32_t rate_q16{director::director_default_rate_q16};
+    PrincipalId actor;
+    CommandId command;
+};
+
+struct InjectDirectorCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    director::DirectorInjectionKind kind{director::DirectorInjectionKind::narration};
+    std::string text;
+    PrincipalId actor;
+    CommandId command;
+};
+
+struct RecallDirectorCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint64_t target_seq{};
+    std::string reason;
+    PrincipalId actor;
+    CommandId command;
+};
+
+// Deterministic per-(tenant, world) director control resource. It is not a Cell stream:
+// it gives each signed director command a stable resource value independent of session.
+cell::StreamId director_control_resource(const director::DirectorScope& scope);
+
+// ── Read faces (reader is the authenticated caller; store re-checks world permission) ─
+
+struct DirectorStateQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    PrincipalId reader;
+};
+
+struct DirectorListInjectionsQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    PrincipalId reader;
+};
+
+struct DirectorListRecallsQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    PrincipalId reader;
+};
+
+} // namespace oly::cell_svc

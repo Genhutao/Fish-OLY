@@ -7,6 +7,7 @@
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
 #include "oly/budget/budget_store.hpp"
+#include "oly/director/director.hpp"
 #include "oly/memory/scoped_memory.hpp"
 #include "oly/scene/store.hpp"
 #include "oly/timeline/timeline.hpp"
@@ -751,6 +752,88 @@ using CellTimelineDiscardOutcome = std::variant<timeline::TimelineDiscardResult,
 using CellTimelineCutpointOutcome = std::variant<CellTimelineCutpointCommandResult,
                                                  cell::NotCommitted, cell::UnknownCommit>;
 
+// ── Persistent director control plane over timeline sessions ───────────────
+// Scope is fixed by the path world plus the assembled tenant; actor/reader comes from
+// the authenticated principal. Mutations name the target timeline session and their
+// domain parameters; the adapter adds the signed identity and canonical digest.
+struct CellDirectorPauseRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    director::DirectorMode mode{director::DirectorMode::paused_autonomy};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorResumeRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorStepRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t count{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorRateRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t rate_q16{director::director_default_rate_q16};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorInjectRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    director::DirectorInjectionKind kind{director::DirectorInjectionKind::narration};
+    std::string text;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorRecallRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint64_t target_seq{};
+    std::string reason;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorStateReadRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorInjectionsRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorRecallsRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    oly::PrincipalId reader;
+};
+
+using CellDirectorStateOutcome = std::variant<director::DirectorStateResult,
+                                              cell::NotCommitted, cell::UnknownCommit>;
+using CellDirectorInjectionOutcome = std::variant<director::DirectorInjectionResult,
+                                                  cell::NotCommitted, cell::UnknownCommit>;
+using CellDirectorRecallOutcome = std::variant<director::DirectorRecallResult,
+                                               cell::NotCommitted, cell::UnknownCommit>;
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -1068,6 +1151,49 @@ public:
         const CellTimelineCutpointListRequest&) {
         return unexpected(
             err("cell.unsupported", "timeline cutpoint listing is not supported"));
+    }
+    // Persistent director control plane. Optional so existing adapters keep compiling;
+    // unsupported implementations fail closed instead of pretending the director is
+    // running or accepting a no-op command.
+    virtual CellDirectorStateOutcome pause_director(const CellDirectorPauseRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director pause is not supported")};
+    }
+    virtual CellDirectorStateOutcome resume_director(const CellDirectorResumeRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director resume is not supported")};
+    }
+    virtual CellDirectorStateOutcome step_director(const CellDirectorStepRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director step is not supported")};
+    }
+    virtual CellDirectorStateOutcome set_director_rate(const CellDirectorRateRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director rate control is not supported")};
+    }
+    virtual CellDirectorInjectionOutcome inject_director(
+        const CellDirectorInjectRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director injection is not supported")};
+    }
+    virtual CellDirectorRecallOutcome recall_director(const CellDirectorRecallRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director recall is not supported")};
+    }
+    virtual Result<director::DirectorState> get_director_state(
+        const CellDirectorStateReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director state reads are not supported"));
+    }
+    virtual Result<director::DirectorInjectionPage> list_director_injections(
+        const CellDirectorInjectionsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director injection listing is not supported"));
+    }
+    virtual Result<director::DirectorRecallPage> list_director_recalls(
+        const CellDirectorRecallsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director recall listing is not supported"));
     }
 };
 

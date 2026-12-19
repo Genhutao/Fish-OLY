@@ -2,6 +2,7 @@
 #include "oly/cell_svc/cell_service.hpp"
 
 #include "budget_service_impl.hpp"
+#include "director_service_impl.hpp"
 #include "memory_service_impl.hpp"
 #include "timeline_service_impl.hpp"
 #include "world_service_impl.hpp"
@@ -1051,6 +1052,48 @@ Result<lineage::Lineage> CellService::timeline_lineage(const timeline::TimelineS
                                                        SessionId viewer,
                                                        PrincipalId reader) {
     return detail::timeline_lineage(impl_->options, scope, viewer, reader);
+}
+
+// ── Persistent director control plane ──────────────────────────────────────
+
+DirectorStateOutcome CellService::pause_director(const PauseDirectorCommand& command) {
+    return detail::execute_pause_director(impl_->options, command);
+}
+
+DirectorStateOutcome CellService::resume_director(const ResumeDirectorCommand& command) {
+    return detail::execute_resume_director(impl_->options, command);
+}
+
+DirectorStateOutcome CellService::step_director(const StepDirectorCommand& command) {
+    return detail::execute_step_director(impl_->options, command);
+}
+
+DirectorStateOutcome CellService::set_director_rate(
+    const SetDirectorRateCommand& command) {
+    return detail::execute_set_director_rate(impl_->options, command);
+}
+
+DirectorInjectionOutcome CellService::inject_director(const InjectDirectorCommand& command) {
+    return detail::execute_inject_director(impl_->options, command);
+}
+
+DirectorRecallOutcome CellService::recall_director(const RecallDirectorCommand& command) {
+    return detail::execute_recall_director(impl_->options, command);
+}
+
+Result<director::DirectorState> CellService::get_director_state(
+    const DirectorStateQuery& query) {
+    return detail::read_director_state(impl_->options, query);
+}
+
+Result<director::DirectorInjectionPage> CellService::list_director_injections(
+    const DirectorListInjectionsQuery& query) {
+    return detail::list_director_injections(impl_->options, query);
+}
+
+Result<director::DirectorRecallPage> CellService::list_director_recalls(
+    const DirectorListRecallsQuery& query) {
+    return detail::list_director_recalls(impl_->options, query);
 }
 
 } // namespace oly::cell_svc

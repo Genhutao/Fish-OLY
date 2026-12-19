@@ -43,7 +43,9 @@ REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads
     'budget_periods', 'budget_nodes', 'budget_entries', 'budget_reservations',
     'budget_commands', 'budget_owners', 'budget_roles', 'budget_role_grants',
     'lineage_sessions', 'lineage_cut_pins', 'lineage_cutpoints',
-    'lineage_commands'}
+    'lineage_commands',
+    'director_states', 'director_injections', 'director_recalls',
+    'director_commands'}
 BOUNDARY = 'logical_backup_restore_only; no HA/PITR/external keyring/role grants'
 
 
@@ -311,6 +313,7 @@ def verify(conn, tools, report):
             [20, '0020_budget'] not in expected or
             [21, '0021_timeline'] not in expected or
             [22, '0022_budget_transfer'] not in expected or
+            [23, '0023_director'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

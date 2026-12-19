@@ -39,6 +39,7 @@ add_executable(oly_tests
     unit/test_memory_scope.cpp
     unit/test_budget_domain.cpp
     unit/test_timeline_domain.cpp
+    unit/test_director_domain.cpp
     unit/test_memory_identity.cpp
     unit/test_memory_versioned_review.cpp
     unit/test_memory_temporal.cpp
@@ -154,6 +155,7 @@ target_link_libraries(oly_tests PRIVATE
     Oly::memory
     Oly::budget
     Oly::timeline
+    Oly::director
     Oly::relation
     Oly::reflection
     Oly::tier
@@ -238,6 +240,11 @@ if(TARGET Oly::timeline_pg)
     target_link_libraries(oly_tests PRIVATE Oly::timeline_pg)
 endif()
 
+if(TARGET Oly::director_pg)
+    target_sources(oly_tests PRIVATE unit/test_director_pg.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::director_pg)
+endif()
+
 if(TARGET Oly::cell_svc)
     target_sources(oly_tests PRIVATE unit/test_cell_service.cpp unit/test_cell_task_runner.cpp
         unit/test_cell_task_runner_scope.cpp unit/test_task_runner_candidates.cpp
@@ -301,6 +308,10 @@ if(TARGET Oly::api AND TARGET Oly::cell_gateway)
         golden/test_timeline_api_pg.cpp
         unit/test_cell_service_gateway.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::cell_gateway)
+    if(TARGET Oly::director_pg)
+        target_sources(oly_tests PRIVATE golden/test_director_api_pg.cpp)
+        target_link_libraries(oly_tests PRIVATE Oly::director_pg)
+    endif()
 endif()
 
 # api e2e（api 模块就绪时纳入；Boost::json 门控）

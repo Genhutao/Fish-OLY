@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-22 OLY cell schema.
+It requires the target database to contain the migration-23 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -26,7 +26,10 @@ for one-way revocation) and never receive DELETE. Escrow transfer entries live i
 the append-only budget journal and need no additional table grants. F5 lineage cutpoints and command
 receipts are append-only (SELECT/INSERT only, no UPDATE/DELETE); lineage sessions
 and cut pins stay SELECT/INSERT/UPDATE (cut pins update only for one-time release)
-and never receive DELETE. DDL, DELETE on other tables, TRUNCATE, REFERENCES, TRIGGER,
+and never receive DELETE. Persistent director states stay SELECT/INSERT/UPDATE; director
+injections, recalls and command receipts are append-only (SELECT/INSERT only, no
+UPDATE/DELETE) and all four director tables never receive DELETE. DDL, DELETE on other
+tables, TRUNCATE, REFERENCES, TRIGGER,
 role administration, and session_replication_role remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
 database isolation, not a substitute for authentication, TLS, or backup/HA.
@@ -76,6 +79,11 @@ BUDGET_APPEND_ONLY_TABLES = (
 TIMELINE_APPEND_ONLY_TABLES = (
     "lineage_cutpoints",
     "lineage_commands",
+)
+DIRECTOR_APPEND_ONLY_TABLES = (
+    "director_injections",
+    "director_recalls",
+    "director_commands",
 )
 
 
@@ -153,7 +161,7 @@ def provisioning_sql(role):
     append_only = ", ".join(
         "oly_cell." + ident(t)
         for t in MEMORY_APPEND_ONLY_TABLES + BUDGET_APPEND_ONLY_TABLES +
-        TIMELINE_APPEND_ONLY_TABLES)
+        TIMELINE_APPEND_ONLY_TABLES + DIRECTOR_APPEND_ONLY_TABLES)
     memory_delete_grants = "\n".join(
         f"GRANT DELETE ON oly_cell.{ident(t)} TO {qrole};"
         for t in MEMORY_DELETE_TABLES)
@@ -163,9 +171,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=22
-                   AND candidate='0022_budget_transfer') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 22';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=23
+                   AND candidate='0023_director') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 23';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -202,6 +210,8 @@ REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
 -- while budget periods/nodes/reservations/role grants stay mutable without DELETE.
 -- F5 lineage cutpoints and command receipts are append-only; lineage sessions and
 -- cut pins stay mutable (cut pins only update for one-time release) without DELETE.
+-- Persistent director injections/recalls/command receipts are append-only; director
+-- states stay mutable without DELETE.
 REVOKE UPDATE ON {append_only} FROM {qrole};
 GRANT DELETE ON oly_cell.world_owners TO {qrole};
 GRANT DELETE ON oly_cell.budget_owners TO {qrole};

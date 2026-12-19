@@ -6,6 +6,7 @@
 
 #include "oly/cell_pg/postgres_store.hpp"
 #include "oly/cell_svc/budget_service.hpp"
+#include "oly/cell_svc/director_service.hpp"
 #include "oly/cell_svc/memory_service.hpp"
 #include "oly/cell_svc/scene_service.hpp"
 #include "oly/cell_svc/timeline_service.hpp"
@@ -75,6 +76,9 @@ struct CellServiceOptions {
     // closed with timeline.unavailable and makes memory include_ancestors fail closed with
     // timeline.lineage_unavailable; there is no in-process lineage fallback.
     std::shared_ptr<timeline::TimelineStore> timeline_store;
+    // Persistent director control plane over timeline sessions. Null keeps every director
+    // endpoint closed with director.unavailable; no in-process control fallback exists.
+    std::shared_ptr<director::DirectorStore> director_store;
     // Trusted application composition key. The service signs fresh admissions; it never
     // re-signs an old command with a later window.
     cell::IdentitySigningKey signing_key;
@@ -366,6 +370,22 @@ public:
     // memory recall/explain uses for include_ancestors; it never mutates the timeline.
     Result<lineage::Lineage> timeline_lineage(const timeline::TimelineScope& timeline_scope,
                                               SessionId viewer, PrincipalId reader);
+
+    // Persistent director control plane over timeline sessions. Mutations issue signed
+    // command identities over the deterministic (tenant, world) director control resource;
+    // the store checks world `perm_director`, session seals, mode transitions and recall
+    // bounds inside its transaction. Reads require `perm_read_world`.
+    DirectorStateOutcome pause_director(const PauseDirectorCommand& command);
+    DirectorStateOutcome resume_director(const ResumeDirectorCommand& command);
+    DirectorStateOutcome step_director(const StepDirectorCommand& command);
+    DirectorStateOutcome set_director_rate(const SetDirectorRateCommand& command);
+    DirectorInjectionOutcome inject_director(const InjectDirectorCommand& command);
+    DirectorRecallOutcome recall_director(const RecallDirectorCommand& command);
+    Result<director::DirectorState> get_director_state(const DirectorStateQuery& query);
+    Result<director::DirectorInjectionPage> list_director_injections(
+        const DirectorListInjectionsQuery& query);
+    Result<director::DirectorRecallPage> list_director_recalls(
+        const DirectorListRecallsQuery& query);
 
 private:
     struct Impl;

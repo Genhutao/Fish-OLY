@@ -143,7 +143,7 @@ struct MigrationFile {
     const char* candidate;
 };
 
-inline constexpr std::array<MigrationFile, 21> world_migrations{{
+inline constexpr std::array<MigrationFile, 22> world_migrations{{
     {2, "0002_task_runner_dispatch_guard"},
     {3, "0003_dispatch_authorization"},
     {4, "0004_task_recovery_scan"},
@@ -165,10 +165,11 @@ inline constexpr std::array<MigrationFile, 21> world_migrations{{
     {20, "0020_budget"},
     {21, "0021_timeline"},
     {22, "0022_budget_transfer"},
+    {23, "0023_director"},
 }};
 
 // Applies 0001 when the database is empty, then every missing prerequisite migration
-// 0002..0022 in order. Safe to call from every test in the serial PostgreSQL process.
+// 0002..0023 in order. Safe to call from every test in the serial PostgreSQL process.
 // Returns false only when OLY_PG_DSN is absent (callers SKIP).
 inline bool prepare_world_database() {
     const char* dsn = std::getenv("OLY_PG_DSN");
@@ -331,6 +332,42 @@ inline std::int64_t terminal_receipt_count(PGconn* conn, const cell::StreamKey& 
     return count_rows(conn,
         "SELECT count(*) FROM oly_cell.receipts WHERE tenant_id = $1 AND stream_id = $2 "
         "AND command_id = $3 AND state = 'committed' AND terminal_at_ms IS NOT NULL", args);
+}
+
+// Seeds a fresh active world row with the control stream head and one owner, mirroring
+// the durable projection world genesis produces (without writing a fact/receipt). Used
+// by director tests whose authority checks world permissions/grants/gates on the world.
+inline void seed_world_owner(cell_pg::Fixture& pg, const world::WorldKey& key,
+                             PrincipalId owner) {
+    const cell::StreamId stream = world::world_stream_id(key.world);
+    const cell::StreamKey stream_key{key.tenant, stream};
+    (void)pg.seed(stream_key);
+    const auto partition = static_cast<std::int64_t>(cell::partition_for(stream_key).value);
+    Args head;
+    head.id(key.tenant);
+    head.id(stream);
+    head.integer(partition);
+    cell_pg::sql(pg.conn,
+        "INSERT INTO oly_cell.stream_heads (tenant_id, stream_id, partition_id) "
+        "VALUES ($1, $2, $3)", head);
+    Args world;
+    world.id(key.tenant);
+    world.id(key.world);
+    world.integer(partition);
+    world.id(owner);
+    cell_pg::sql(pg.conn,
+        "INSERT INTO oly_cell.worlds (tenant_id, world_id, partition_id, canon, "
+        "canon_schema, canon_digest, lifecycle, created_at_ms, created_by) "
+        "VALUES ($1, $2, $3, ''::bytea, 1, decode(repeat('00', 32), 'hex'), 'active', "
+        "oly_cell.wall_ms(), $4)", world);
+    Args owner_row;
+    owner_row.id(key.tenant);
+    owner_row.id(key.world);
+    owner_row.id(owner);
+    owner_row.id(owner);
+    cell_pg::sql(pg.conn,
+        "INSERT INTO oly_cell.world_owners (tenant_id, world_id, principal_id, granted_by, "
+        "created_at_ms) VALUES ($1, $2, $3, $4, oly_cell.wall_ms())", owner_row);
 }
 
 } // namespace oly::test::world_pg

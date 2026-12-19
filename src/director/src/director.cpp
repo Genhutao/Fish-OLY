@@ -1,0 +1,665 @@
+// OLY · director: pure-domain implementation of the persistent director control plane.
+//
+// Every function here is deterministic and side-effect free: vocabulary mapping, state
+// transition algebra, request/stored-row validation, canonical request digests and
+// deterministic injection/recall identities. Storage adapters own locks, database time,
+// world permission checks, receipts and the ambiguous-COMMIT mapping.
+#include "oly/director/director.hpp"
+
+#include "oly/core/hash.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace oly::director {
+namespace {
+
+using Bytes = std::vector<std::byte>;
+
+constexpr std::string_view director_injection_id_domain =
+    "oly.director.injection-id.v1";
+constexpr std::string_view director_recall_id_domain = "oly.director.recall-id.v1";
+
+// ── Canonical byte helpers (length-framed, matching timeline/budget/world) ──
+
+void append_u64(Bytes& out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        out.push_back(static_cast<std::byte>((value >> shift) & 0xffu));
+    }
+}
+
+void append_bytes(Bytes& out, std::span<const std::byte> bytes) {
+    append_u64(out, static_cast<std::uint64_t>(bytes.size()));
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+void append_text(Bytes& out, std::string_view text) {
+    append_bytes(out, std::as_bytes(std::span{text.data(), text.size()}));
+}
+
+Ulid::Bytes first_16(const ContentId& digest) {
+    Ulid::Bytes id{};
+    std::copy_n(digest.bytes.begin(), id.size(), id.begin());
+    return id;
+}
+
+template <typename Id>
+Id derive_director_id(const cell::CommandKey& key, std::string_view domain) {
+    Bytes bytes;
+    append_text(bytes, domain);
+    append_bytes(bytes, key.resource.tenant.bytes());
+    append_bytes(bytes, key.resource.stream.bytes());
+    append_bytes(bytes, key.principal.bytes());
+    append_text(bytes, key.action);
+    append_bytes(bytes, key.command.bytes());
+    return Id::from_bytes(first_16(sha256(bytes)));
+}
+
+// ── Canonical request field helpers ─────────────────────────────────────────
+
+Bytes text_bytes(std::string_view text) {
+    Bytes out;
+    out.reserve(text.size());
+    for (const char raw : text) {
+        out.push_back(static_cast<std::byte>(static_cast<unsigned char>(raw)));
+    }
+    return out;
+}
+
+Bytes u64_bytes(std::uint64_t value) {
+    Bytes out(8);
+    for (std::size_t i = 0; i != 8; ++i) {
+        out[i] = static_cast<std::byte>((value >> (56 - i * 8)) & 0xffu);
+    }
+    return out;
+}
+
+template <typename Tag>
+Bytes id_bytes(const UlidId<Tag>& id) {
+    const auto& raw = id.bytes();
+    return Bytes(raw.begin(), raw.end());
+}
+
+void add_field(cell::CanonicalRequest& canonical, std::string name, Bytes value) {
+    canonical.fields.push_back(cell::RequestField{std::move(name), std::move(value)});
+}
+
+void add_text(cell::CanonicalRequest& canonical, std::string name, std::string_view text) {
+    add_field(canonical, std::move(name), text_bytes(text));
+}
+
+void add_u64(cell::CanonicalRequest& canonical, std::string name, std::uint64_t value) {
+    add_field(canonical, std::move(name), u64_bytes(value));
+}
+
+template <typename Tag>
+void add_id(cell::CanonicalRequest& canonical, std::string name, const UlidId<Tag>& id) {
+    add_field(canonical, std::move(name), id_bytes(id));
+}
+
+// Canonical requests are assembled by the small helper below to keep every digest field
+// order explicit.
+void start_canonical(cell::CanonicalRequest& canonical, const DirectorScope& scope,
+                     SessionId session) {
+    add_u64(canonical, "schema", director_request_schema_version);
+    add_id(canonical, "tenant", scope.tenant);
+    add_id(canonical, "world", scope.world);
+    add_id(canonical, "session", session);
+}
+
+Result<void> require_digest(const cell::RequestDigest& provided,
+                            Result<cell::RequestDigest> computed) {
+    if (!computed.has_value()) return unexpected(computed.error());
+    if (!(provided == *computed)) {
+        return unexpected(err("director.identity_conflict",
+                              "request digest does not match the canonical request"));
+    }
+    return {};
+}
+
+bool valid_kind(DirectorInjectionKind kind) noexcept {
+    switch (kind) {
+        case DirectorInjectionKind::narration:
+        case DirectorInjectionKind::ambient:
+            return true;
+    }
+    return false;
+}
+
+Result<void> validate_mutation(const cell::CommandIdentity& identity, std::string_view action,
+                               cell::TenantId tenant) {
+    return validate_director_command_identity(identity, action, tenant,
+                                              identity.key.principal);
+}
+
+Result<void> validate_reader(PrincipalId reader) {
+    if (reader.is_nil()) {
+        return unexpected(err("director.invalid_reader", "authenticated reader is required"));
+    }
+    return {};
+}
+
+Result<void> validate_page_limit(std::uint32_t limit) {
+    if (limit == 0 || limit > max_director_page_rows) {
+        return unexpected(err("director.invalid_page",
+                              "page limit is outside 1..maximum"));
+    }
+    return {};
+}
+
+Result<void> validate_cursor(std::optional<std::uint64_t> after_seq) {
+    if (after_seq.has_value() && *after_seq == 0) {
+        return unexpected(err("director.invalid_cursor",
+                              "cursor must be a positive sequence number"));
+    }
+    return {};
+}
+
+Result<std::uint64_t> next_revision(const DirectorState& current) {
+    if (current.revision >= max_director_counter) {
+        return unexpected(err("director.revision_exhausted",
+                              "director state revision is exhausted"));
+    }
+    return current.revision + 1;
+}
+
+// Pure transitions have no clock: absent timestamps become zero placeholders so the
+// returned state is structurally valid and chains cleanly. Adapters replace them with
+// database wall time before persisting (keeping the original created_at).
+void stamp_placeholder_timestamps(DirectorState& next) {
+    if (!next.created_at_ms) next.created_at_ms = 0;
+    if (!next.updated_at_ms) next.updated_at_ms = *next.created_at_ms;
+}
+
+} // namespace
+
+// ── Vocabulary ───────────────────────────────────────────────────────────────
+
+const char* director_mode_name(DirectorMode mode) noexcept {
+    switch (mode) {
+        case DirectorMode::running: return "running";
+        case DirectorMode::paused_autonomy: return "paused_autonomy";
+        case DirectorMode::paused_full: return "paused_full";
+    }
+    return "";
+}
+
+std::optional<DirectorMode> director_mode_from_name(std::string_view name) noexcept {
+    if (name == "running") return DirectorMode::running;
+    if (name == "paused_autonomy") return DirectorMode::paused_autonomy;
+    if (name == "paused_full") return DirectorMode::paused_full;
+    return std::nullopt;
+}
+
+const char* director_injection_kind_name(DirectorInjectionKind kind) noexcept {
+    switch (kind) {
+        case DirectorInjectionKind::narration: return "narration";
+        case DirectorInjectionKind::ambient: return "ambient";
+    }
+    return "";
+}
+
+std::optional<DirectorInjectionKind> director_injection_kind_from_name(
+    std::string_view name) noexcept {
+    if (name == "narration") return DirectorInjectionKind::narration;
+    if (name == "ambient") return DirectorInjectionKind::ambient;
+    return std::nullopt;
+}
+
+bool legal_director_pause_target(DirectorMode mode) noexcept {
+    return mode == DirectorMode::paused_autonomy || mode == DirectorMode::paused_full;
+}
+
+// ── Scope / identity validation ─────────────────────────────────────────────
+
+Result<void> validate_director_scope(const DirectorScope& scope) {
+    if (scope.tenant.is_nil()) {
+        return unexpected(err("director.invalid_scope", "tenant is required"));
+    }
+    if (scope.world.is_nil()) {
+        return unexpected(err("director.invalid_scope", "world is required"));
+    }
+    return {};
+}
+
+Result<void> validate_director_session(SessionId session) {
+    if (session.is_nil()) {
+        return unexpected(err("director.invalid_session", "session is required"));
+    }
+    return {};
+}
+
+Result<void> validate_director_command_identity(const cell::CommandIdentity& identity,
+                                                std::string_view expected_action,
+                                                cell::TenantId tenant,
+                                                PrincipalId expected_actor) {
+    const auto& key = identity.key;
+    if (identity.format != cell::command_identity_version ||
+        key.resource.tenant.is_nil() || key.resource.tenant != tenant ||
+        key.resource.stream.is_nil() || key.principal.is_nil() ||
+        key.principal != expected_actor || key.command.is_nil() ||
+        std::string_view(key.action) != expected_action ||
+        identity.issuer_generation.value <= 0 || identity.issued_at.value < 0 ||
+        identity.admission_until.value <= identity.issued_at.value ||
+        identity.authentication.is_nil()) {
+        return unexpected(err("director.invalid_identity",
+                              "command identity does not match tenant, action or actor"));
+    }
+    return {};
+}
+
+// ── State / row validation ──────────────────────────────────────────────────
+
+Result<void> validate_director_state(const DirectorState& state) {
+    if (auto valid = validate_director_scope(state.scope); !valid) return valid;
+    if (auto valid = validate_director_session(state.session); !valid) return valid;
+    if (director_mode_name(state.mode)[0] == '\0') {
+        return unexpected(err("director.invalid_state", "unknown director mode"));
+    }
+    if (!valid_director_rate_q16(state.rate_q16)) {
+        return unexpected(err("director.invalid_state", "rate is outside 0.25..16"));
+    }
+    if (state.steps_issued > max_director_counter ||
+        state.injections_total > max_director_counter ||
+        state.recalls_total > max_director_counter ||
+        state.revision > max_director_counter) {
+        return unexpected(err("director.invalid_state",
+                              "director counters exceed the signed 64-bit bound"));
+    }
+    if (state.initialized) {
+        if (state.revision == 0) {
+            return unexpected(err("director.invalid_state",
+                                  "initialized state needs a positive revision"));
+        }
+        if (!state.created_at_ms.has_value() || !state.updated_at_ms.has_value()) {
+            return unexpected(err("director.invalid_state",
+                                  "initialized state needs created/updated timestamps"));
+        }
+        if (*state.created_at_ms < 0 || *state.updated_at_ms < 0 ||
+            *state.updated_at_ms < *state.created_at_ms) {
+            return unexpected(err("director.invalid_state",
+                                  "state timestamps are inconsistent"));
+        }
+    } else {
+        if (state.revision != 0 || state.created_at_ms.has_value() ||
+            state.updated_at_ms.has_value() || state.mode != DirectorMode::running ||
+            state.rate_q16 != director_default_rate_q16 || state.steps_issued != 0 ||
+            state.injections_total != 0 || state.recalls_total != 0) {
+            return unexpected(err("director.invalid_state",
+                                  "uninitialized state must carry canonical defaults"));
+        }
+    }
+    return {};
+}
+
+Result<void> validate_director_injection(const DirectorInjection& injection) {
+    if (auto valid = validate_director_scope(injection.scope); !valid) return valid;
+    if (auto valid = validate_director_session(injection.session); !valid) return valid;
+    if (injection.injection_id.is_nil()) {
+        return unexpected(err("director.invalid_injection", "injection id is required"));
+    }
+    if (injection.seq == 0) {
+        return unexpected(err("director.invalid_injection",
+                              "injection sequence must be positive"));
+    }
+    if (!valid_kind(injection.kind)) {
+        return unexpected(err("director.invalid_injection", "unknown injection kind"));
+    }
+    if (!valid_director_injection_text(injection.text)) {
+        return unexpected(err("director.invalid_injection",
+                              "injection text is outside the bounded UTF-8 form"));
+    }
+    if (injection.actor.is_nil() || injection.command.is_nil()) {
+        return unexpected(err("director.invalid_injection",
+                              "injection actor and command are required"));
+    }
+    if (injection.created_at_ms < 0) {
+        return unexpected(err("director.invalid_injection",
+                              "injection timestamp must be non-negative"));
+    }
+    return {};
+}
+
+Result<void> validate_director_recall(const DirectorRecall& recall) {
+    if (auto valid = validate_director_scope(recall.scope); !valid) return valid;
+    if (auto valid = validate_director_session(recall.session); !valid) return valid;
+    if (recall.recall_id.is_nil()) {
+        return unexpected(err("director.invalid_recall", "recall id is required"));
+    }
+    if (recall.target_seq > max_director_counter) {
+        return unexpected(err("director.invalid_recall",
+                              "recall target exceeds the signed 64-bit bound"));
+    }
+    if (!valid_director_reason(recall.reason)) {
+        return unexpected(err("director.invalid_recall",
+                              "recall reason must be bounded printable ASCII"));
+    }
+    if (recall.actor.is_nil() || recall.command.is_nil()) {
+        return unexpected(err("director.invalid_recall",
+                              "recall actor and command are required"));
+    }
+    if (recall.created_at_ms < 0) {
+        return unexpected(err("director.invalid_recall",
+                              "recall timestamp must be non-negative"));
+    }
+    return {};
+}
+
+// ── Deterministic identities and canonical digests ──────────────────────────
+
+DirectorInjectionId director_injection_id_for(const cell::CommandKey& key) {
+    return derive_director_id<DirectorInjectionId>(key, director_injection_id_domain);
+}
+
+DirectorRecallId director_recall_id_for(const cell::CommandKey& key) {
+    return derive_director_id<DirectorRecallId>(key, director_recall_id_domain);
+}
+
+Result<cell::RequestDigest> digest_pause_director(const PauseDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    add_text(canonical, "mode", director_mode_name(request.mode));
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_resume_director(const ResumeDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_step_director(const StepDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    add_u64(canonical, "n", request.count);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_set_director_rate(const SetDirectorRateRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    add_u64(canonical, "rate_q16", request.rate_q16);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_inject_director(const InjectDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    add_text(canonical, "kind", director_injection_kind_name(request.kind));
+    add_text(canonical, "text", request.text);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_recall_director(const RecallDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    add_u64(canonical, "target_seq", request.target_seq);
+    add_text(canonical, "reason", request.reason);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+// ── Request validation ──────────────────────────────────────────────────────
+
+Result<void> validate_pause_director_request(const PauseDirectorRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (!legal_director_pause_target(request.mode)) {
+        return unexpected(err("director.invalid_mode",
+                              "pause target must be paused_autonomy or paused_full"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_pause,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_pause_director(request));
+}
+
+Result<void> validate_resume_director_request(const ResumeDirectorRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (auto valid = validate_mutation(request.identity, director_action_resume,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_resume_director(request));
+}
+
+Result<void> validate_step_director_request(const StepDirectorRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (!valid_director_step_count(request.count)) {
+        return unexpected(err("director.invalid_step",
+                              "step count must be in 1..16"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_step,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_step_director(request));
+}
+
+Result<void> validate_set_director_rate_request(const SetDirectorRateRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (!valid_director_rate_q16(request.rate_q16)) {
+        return unexpected(err("director.invalid_rate",
+                              "rate must be within 0.25..16"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_set_rate,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_set_director_rate(request));
+}
+
+Result<void> validate_inject_director_request(const InjectDirectorRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (!valid_kind(request.kind)) {
+        return unexpected(err("director.invalid_kind", "unknown injection kind"));
+    }
+    if (!valid_director_injection_text(request.text)) {
+        return unexpected(err("director.invalid_text",
+                              "injection text must be bounded non-empty UTF-8 without control bytes"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_inject,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_inject_director(request));
+}
+
+Result<void> validate_recall_director_request(const RecallDirectorRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (request.target_seq > max_director_counter) {
+        return unexpected(err("director.invalid_target",
+                              "recall target exceeds the signed 64-bit bound"));
+    }
+    if (!valid_director_reason(request.reason)) {
+        return unexpected(err("director.invalid_reason",
+                              "recall reason must be bounded printable ASCII"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_recall,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_recall_director(request));
+}
+
+Result<void> validate_get_director_state_request(const GetDirectorStateRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    return validate_reader(request.reader);
+}
+
+Result<void> validate_list_director_injections_request(
+    const ListDirectorInjectionsRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (auto valid = validate_reader(request.reader); !valid) return valid;
+    if (auto valid = validate_page_limit(request.limit); !valid) return valid;
+    return validate_cursor(request.after_seq);
+}
+
+Result<void> validate_list_director_recalls_request(
+    const ListDirectorRecallsRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (auto valid = validate_reader(request.reader); !valid) return valid;
+    if (auto valid = validate_page_limit(request.limit); !valid) return valid;
+    return validate_cursor(request.after_seq);
+}
+
+// ── Pure state algebra ──────────────────────────────────────────────────────
+
+DirectorState initial_director_state(const DirectorScope& scope, SessionId session) {
+    DirectorState state;
+    state.scope = scope;
+    state.session = session;
+    return state;
+}
+
+Result<DirectorState> apply_director_pause(const DirectorState& current,
+                                           DirectorMode target) {
+    if (auto valid = validate_director_state(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (!legal_director_pause_target(target)) {
+        return unexpected(err("director.invalid_mode",
+                              "pause target must be paused_autonomy or paused_full"));
+    }
+    const bool allowed =
+        current.mode == DirectorMode::running
+            ? true
+            : (current.mode == DirectorMode::paused_autonomy &&
+               target == DirectorMode::paused_full);
+    if (!allowed) {
+        return unexpected(err("director.state_conflict",
+                              "director cannot enter that paused mode from the current mode"));
+    }
+    auto revision = next_revision(current);
+    if (!revision) return unexpected(revision.error());
+    DirectorState next = current;
+    next.mode = target;
+    next.revision = *revision;
+    next.initialized = true;
+    stamp_placeholder_timestamps(next);
+    return next;
+}
+
+Result<DirectorState> apply_director_resume(const DirectorState& current) {
+    if (auto valid = validate_director_state(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (current.mode == DirectorMode::running) {
+        return unexpected(err("director.state_conflict",
+                              "director is already running"));
+    }
+    auto revision = next_revision(current);
+    if (!revision) return unexpected(revision.error());
+    DirectorState next = current;
+    next.mode = DirectorMode::running;
+    next.revision = *revision;
+    next.initialized = true;
+    stamp_placeholder_timestamps(next);
+    return next;
+}
+
+Result<DirectorState> apply_director_step(const DirectorState& current,
+                                          std::uint32_t count) {
+    if (auto valid = validate_director_state(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (!valid_director_step_count(count)) {
+        return unexpected(err("director.invalid_step", "step count must be in 1..16"));
+    }
+    if (current.mode == DirectorMode::running) {
+        return unexpected(err("director.not_paused",
+                              "manual steps require a paused director"));
+    }
+    if (current.steps_issued > max_director_counter - count) {
+        return unexpected(err("director.amount_overflow",
+                              "manual step counter would overflow signed 64-bit"));
+    }
+    auto revision = next_revision(current);
+    if (!revision) return unexpected(revision.error());
+    DirectorState next = current;
+    next.steps_issued += count;
+    next.revision = *revision;
+    next.initialized = true;
+    stamp_placeholder_timestamps(next);
+    return next;
+}
+
+Result<DirectorState> apply_director_set_rate(const DirectorState& current,
+                                              std::uint32_t rate_q16) {
+    if (auto valid = validate_director_state(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (!valid_director_rate_q16(rate_q16)) {
+        return unexpected(err("director.invalid_rate", "rate must be within 0.25..16"));
+    }
+    if (rate_q16 == current.rate_q16) {
+        return unexpected(err("director.state_conflict", "rate is already set to that value"));
+    }
+    auto revision = next_revision(current);
+    if (!revision) return unexpected(revision.error());
+    DirectorState next = current;
+    next.rate_q16 = rate_q16;
+    next.revision = *revision;
+    next.initialized = true;
+    stamp_placeholder_timestamps(next);
+    return next;
+}
+
+Result<DirectorState> apply_director_inject(const DirectorState& current) {
+    if (auto valid = validate_director_state(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (current.injections_total >= max_director_counter) {
+        return unexpected(err("director.amount_overflow",
+                              "injection counter is exhausted"));
+    }
+    auto revision = next_revision(current);
+    if (!revision) return unexpected(revision.error());
+    DirectorState next = current;
+    next.injections_total += 1;
+    next.revision = *revision;
+    next.initialized = true;
+    stamp_placeholder_timestamps(next);
+    return next;
+}
+
+Result<DirectorState> apply_director_recall(const DirectorState& current) {
+    if (auto valid = validate_director_state(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (current.recalls_total >= max_director_counter) {
+        return unexpected(err("director.amount_overflow", "recall counter is exhausted"));
+    }
+    auto revision = next_revision(current);
+    if (!revision) return unexpected(revision.error());
+    DirectorState next = current;
+    next.recalls_total += 1;
+    next.revision = *revision;
+    next.initialized = true;
+    stamp_placeholder_timestamps(next);
+    return next;
+}
+
+} // namespace oly::director

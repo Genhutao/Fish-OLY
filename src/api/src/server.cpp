@@ -5256,6 +5256,35 @@ unsigned status_for(const Error& e) {
         e.code == "timeline.timeout" || e.code == "timeline.serialization_failure") {
         return 503;
     }
+    // ── Persistent director control plane ──────────────────────────────────
+    if (e.code.starts_with("director.invalid")) return 400;
+    if (e.code == "director.permission_denied") return 403;
+    if (e.code == "director.world_not_found" || e.code == "director.session_not_found") {
+        return 404;
+    }
+    if (e.code == "director.identity_conflict" || e.code == "director.state_conflict" ||
+        e.code == "director.not_paused" || e.code == "director.session_sealed" ||
+        e.code == "director.lifecycle_denied" || e.code == "director.already_recalled" ||
+        e.code == "director.target_not_committed" || e.code == "director.amount_overflow" ||
+        e.code == "director.revision_exhausted" ||
+        e.code == "director.injection_immutable" || e.code == "director.recall_immutable" ||
+        e.code == "director.command_immutable" ||
+        e.code == "director.state_delete_denied" || e.code == "director.state_immutable" ||
+        e.code == "director.state_transition_invalid" ||
+        e.code == "director.state_revision_invalid" ||
+        e.code == "director.state_timestamp_invalid" ||
+        e.code == "director.state_counter_invalid" || e.code == "director.truncate_denied" ||
+        e.code == "director.replay_unavailable" || e.code == "director.policy_rejected" ||
+        e.code == "director.constraint_violation") {
+        return 409;
+    }
+    if (e.code == "director.unavailable" || e.code == "director.unsupported" ||
+        e.code == "director.schema_upgrade_required" ||
+        e.code == "director.storage_unavailable" || e.code == "director.storage_error" ||
+        e.code == "director.commit_unknown" || e.code == "director.pool_exhausted" ||
+        e.code == "director.timeout" || e.code == "director.serialization_failure") {
+        return 503;
+    }
     return 503;
 }
 
@@ -6246,6 +6275,132 @@ http::response<http::string_body> timeline_state_response(cell::TenantId tenant,
     body["tenant"] = tenant.str();
     body["world"] = world.str();
     return json_res(200, std::move(body));
+}
+
+// ── Persistent director request/response helpers ────────────────────────────
+Result<director::DirectorMode> director_pause_mode_field(const bj::object& body) {
+    const auto mode = string_field(body, "mode");
+    if (!mode) {
+        return unexpected(err("director.invalid_mode",
+                              "mode must be autonomy or full"));
+    }
+    if (*mode == "autonomy") return director::DirectorMode::paused_autonomy;
+    if (*mode == "full") return director::DirectorMode::paused_full;
+    return unexpected(err("director.invalid_mode", "mode must be autonomy or full"));
+}
+
+Result<std::optional<director::DirectorInjectionKind>> director_kind_field(
+    const bj::object& body) {
+    const auto* value = field(body, "kind");
+    if (value == nullptr || value->is_null()) {
+        return std::optional<director::DirectorInjectionKind>{};
+    }
+    const auto text = string_field(body, "kind");
+    if (!text) {
+        return unexpected(err("director.invalid_kind",
+                              "kind must be narration or ambient"));
+    }
+    const auto kind = director::director_injection_kind_from_name(*text);
+    if (!kind) {
+        return unexpected(err("director.invalid_kind",
+                              "kind must be narration or ambient"));
+    }
+    return std::optional<director::DirectorInjectionKind>{*kind};
+}
+
+Result<std::uint64_t> director_u64_field(const bj::object& body, const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) {
+        return unexpected(err("director.invalid_request",
+                              std::string{key} + " is required"));
+    }
+    const auto parsed = i64_field(body, key);
+    if (!parsed || *parsed < 0) {
+        return unexpected(err("director.invalid_request",
+                              std::string{key} + " must be a non-negative integer"));
+    }
+    return static_cast<std::uint64_t>(*parsed);
+}
+
+// JSON `rate` is a decimal number in 0.25..16; the persisted/digested value is exact
+// Q16.16. Integer JSON values are converted without going through a double first.
+Result<std::uint32_t> director_rate_q16_field(const bj::object& body, const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) {
+        return unexpected(err("director.invalid_rate", "rate is required"));
+    }
+    long double scaled = 0.0L;
+    if (value->is_int64()) {
+        const auto raw = value->as_int64();
+        if (raw < 0 || raw > 16) {
+            return unexpected(err("director.invalid_rate",
+                                  "rate must be within 0.25..16"));
+        }
+        scaled = static_cast<long double>(raw) * 65536.0L;
+    } else if (value->is_uint64()) {
+        const auto raw = value->as_uint64();
+        if (raw > 16) {
+            return unexpected(err("director.invalid_rate",
+                                  "rate must be within 0.25..16"));
+        }
+        scaled = static_cast<long double>(raw) * 65536.0L;
+    } else if (value->is_double()) {
+        const double raw = value->as_double();
+        if (!std::isfinite(raw) || raw < 0.25 || raw > 16.0) {
+            return unexpected(err("director.invalid_rate",
+                                  "rate must be within 0.25..16"));
+        }
+        scaled = static_cast<long double>(raw) * 65536.0L;
+    } else {
+        return unexpected(err("director.invalid_rate", "rate must be a number"));
+    }
+    const auto rounded = std::llround(scaled);
+    if (rounded < static_cast<long long>(director::director_min_rate_q16) ||
+        rounded > static_cast<long long>(director::director_max_rate_q16)) {
+        return unexpected(err("director.invalid_rate", "rate must be within 0.25..16"));
+    }
+    return static_cast<std::uint32_t>(rounded);
+}
+
+bj::object director_state_json(const director::DirectorState& state) {
+    bj::object out;
+    out["session"] = state.session.str();
+    out["mode"] = director::director_mode_name(state.mode);
+    out["rate"] = static_cast<double>(state.rate_q16) / 65536.0;
+    out["rate_q16"] = static_cast<std::uint64_t>(state.rate_q16);
+    out["steps_issued"] = state.steps_issued;
+    out["injections_total"] = state.injections_total;
+    out["recalls_total"] = state.recalls_total;
+    out["revision"] = state.revision;
+    out["initialized"] = state.initialized;
+    if (state.created_at_ms) out["created_at_ms"] = *state.created_at_ms;
+    else out["created_at_ms"] = nullptr;
+    if (state.updated_at_ms) out["updated_at_ms"] = *state.updated_at_ms;
+    else out["updated_at_ms"] = nullptr;
+    return out;
+}
+
+bj::object director_injection_json(const director::DirectorInjection& injection) {
+    bj::object out;
+    out["injection_id"] = injection.injection_id.str();
+    out["seq"] = injection.seq;
+    out["kind"] = director::director_injection_kind_name(injection.kind);
+    out["text"] = injection.text;
+    out["actor"] = injection.actor.str();
+    out["command"] = injection.command.str();
+    out["created_at_ms"] = injection.created_at_ms;
+    return out;
+}
+
+bj::object director_recall_json(const director::DirectorRecall& recall) {
+    bj::object out;
+    out["recall_id"] = recall.recall_id.str();
+    out["target_seq"] = recall.target_seq;
+    out["reason"] = recall.reason;
+    out["actor"] = recall.actor.str();
+    out["command"] = recall.command.str();
+    out["created_at_ms"] = recall.created_at_ms;
+    return out;
 }
 
 } // namespace cell_http
@@ -10118,6 +10273,352 @@ awaitable<http::response<http::string_body>> handle_cell(
                 co_return cell_http::timeline_command_response(
                     "released", cutpoint->result.replayed, *tenant, timeline_world,
                     std::move(effect));
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // ══ Persistent director control plane ═══════════════════════════════
+        // Prefix .../timeline/sessions/{session}/director. Tenant comes from the
+        // assembly, world/session from the path and actor/reader from the token; none is
+        // read from a body/query. Every mutation is admin-scope and re-checks the world
+        // perm_director permission inside the store; reads need read scope + perm_read_world.
+        const director::DirectorScope director_scope{*tenant, timeline_world};
+
+        // GET .../sessions/{session}/director (read)
+        if (req.method() == http::verb::get && seg.size() == 8 && seg[5] == "sessions" &&
+            seg[7] == "director") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            CellDirectorStateReadRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.reader = cred->principal;
+            auto state = co_await impl.cell_offload<Result<director::DirectorState>>(
+                [gateway, request]() { return gateway->get_director_state(request); });
+            if (!state) {
+                co_return err_res(503, state.error().code, state.error().message);
+            }
+            if (!state->has_value()) {
+                co_return err_res(cell_http::status_for(state->error()),
+                                  state->error().code, state->error().message);
+            }
+            bj::object payload;
+            payload["director"] = cell_http::director_state_json(**state);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET .../sessions/{session}/director/injections|recalls (read, bounded keyset)
+        if (req.method() == http::verb::get && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" &&
+            (seg[8] == "injections" || seg[8] == "recalls")) {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const bool injections = seg[8] == "injections";
+            std::uint32_t limit = director::default_director_page_rows;
+            if (const auto parsed = cell_http::query_u64_checked(query, "limit");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0 ||
+                    parsed.value > director::max_director_page_rows) {
+                    co_return err_res(400, "validation_failed", "limit must be 1..256");
+                }
+                limit = static_cast<std::uint32_t>(parsed.value);
+            }
+            std::optional<std::uint64_t> after_seq;
+            if (const auto parsed = cell_http::query_u64_checked(query, "after_seq");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_seq must be a positive integer");
+                }
+                after_seq = parsed.value;
+            }
+            if (injections) {
+                CellDirectorInjectionsRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.limit = limit;
+                request.after_seq = after_seq;
+                request.reader = cred->principal;
+                auto page = co_await impl.cell_offload<
+                    Result<director::DirectorInjectionPage>>(
+                    [gateway, request]() { return gateway->list_director_injections(request); });
+                if (!page) {
+                    co_return err_res(503, page.error().code, page.error().message);
+                }
+                if (!page->has_value()) {
+                    co_return err_res(cell_http::status_for(page->error()),
+                                      page->error().code, page->error().message);
+                }
+                bj::array items;
+                for (const auto& injection : (**page).injections) {
+                    items.push_back(cell_http::director_injection_json(injection));
+                }
+                bj::object payload;
+                payload["injections"] = std::move(items);
+                payload["truncated"] = (**page).truncated;
+                co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                             std::move(payload));
+            }
+            CellDirectorRecallsRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.limit = limit;
+            request.after_seq = after_seq;
+            request.reader = cred->principal;
+            auto page = co_await impl.cell_offload<Result<director::DirectorRecallPage>>(
+                [gateway, request]() { return gateway->list_director_recalls(request); });
+            if (!page) {
+                co_return err_res(503, page.error().code, page.error().message);
+            }
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array items;
+            for (const auto& recall : (**page).recalls) {
+                items.push_back(cell_http::director_recall_json(recall));
+            }
+            bj::object payload;
+            payload["recalls"] = std::move(items);
+            payload["truncated"] = (**page).truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // POST .../sessions/{session}/director/pause|resume|step|rate|inject|recall
+        // (admin + world perm_director)
+        if (req.method() == http::verb::post && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" &&
+            (seg[8] == "pause" || seg[8] == "resume" || seg[8] == "step" ||
+             seg[8] == "rate" || seg[8] == "inject" || seg[8] == "recall")) {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            const std::string_view op = seg[8];
+            if (op == "pause") {
+                const auto mode = cell_http::director_pause_mode_field(*body);
+                if (!mode) {
+                    co_return err_res(400, "validation_failed", mode.error().message);
+                }
+                CellDirectorPauseRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.mode = *mode;
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellDirectorStateOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->pause_director(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* result = std::get_if<director::DirectorStateResult>(&*outcome)) {
+                    bj::object effect = cell_http::director_state_json(result->state);
+                    co_return cell_http::timeline_command_response(
+                        "paused", result->replayed, *tenant, timeline_world,
+                        std::move(effect));
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+            }
+            if (op == "resume") {
+                CellDirectorResumeRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellDirectorStateOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->resume_director(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* result = std::get_if<director::DirectorStateResult>(&*outcome)) {
+                    bj::object effect = cell_http::director_state_json(result->state);
+                    co_return cell_http::timeline_command_response(
+                        "resumed", result->replayed, *tenant, timeline_world,
+                        std::move(effect));
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+            }
+            if (op == "step") {
+                const auto n = cell_http::director_u64_field(*body, "n");
+                if (!n) {
+                    co_return err_res(400, "validation_failed", n.error().message);
+                }
+                if (*n > static_cast<std::uint64_t>(
+                             std::numeric_limits<std::uint32_t>::max())) {
+                    co_return err_res(400, "validation_failed",
+                                      "n must be an integer in 1..16");
+                }
+                CellDirectorStepRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.count = static_cast<std::uint32_t>(*n);
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellDirectorStateOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->step_director(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* result = std::get_if<director::DirectorStateResult>(&*outcome)) {
+                    bj::object effect = cell_http::director_state_json(result->state);
+                    co_return cell_http::timeline_command_response(
+                        "stepped", result->replayed, *tenant, timeline_world,
+                        std::move(effect));
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+            }
+            if (op == "rate") {
+                const auto rate = cell_http::director_rate_q16_field(*body, "rate");
+                if (!rate) {
+                    co_return err_res(400, "validation_failed", rate.error().message);
+                }
+                CellDirectorRateRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.rate_q16 = *rate;
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellDirectorStateOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->set_director_rate(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* result = std::get_if<director::DirectorStateResult>(&*outcome)) {
+                    bj::object effect = cell_http::director_state_json(result->state);
+                    co_return cell_http::timeline_command_response(
+                        "rate_set", result->replayed, *tenant, timeline_world,
+                        std::move(effect));
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+            }
+            if (op == "inject") {
+                const auto kind = cell_http::director_kind_field(*body);
+                if (!kind) {
+                    co_return err_res(400, "validation_failed", kind.error().message);
+                }
+                const auto text = cell_http::string_field(*body, "text");
+                if (!text) {
+                    co_return err_res(400, "validation_failed", "text must be a string");
+                }
+                CellDirectorInjectRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.kind = kind->value_or(director::DirectorInjectionKind::narration);
+                request.text = *text;
+                request.actor = cred->principal;
+                request.command = *command;
+                auto outcome = co_await impl.cell_offload<CellDirectorInjectionOutcome>(
+                    [gateway, request = std::move(request)]() mutable {
+                        return gateway->inject_director(request);
+                    });
+                if (!outcome) {
+                    co_return err_res(503, outcome.error().code, outcome.error().message);
+                }
+                if (auto* result = std::get_if<director::DirectorInjectionResult>(&*outcome)) {
+                    bj::object effect;
+                    effect["director"] = cell_http::director_state_json(result->state);
+                    effect["injection"] =
+                        cell_http::director_injection_json(result->injection);
+                    co_return cell_http::timeline_command_response(
+                        "injected", result->replayed, *tenant, timeline_world,
+                        std::move(effect), result->replayed ? 200 : 201);
+                }
+                if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                    co_return err_res(cell_http::status_for(rejected->reason),
+                                      rejected->reason.code, rejected->reason.message);
+                }
+                const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+                co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+            }
+            // op == "recall"
+            const auto target_seq = cell_http::director_u64_field(*body, "target_seq");
+            if (!target_seq) {
+                co_return err_res(400, "validation_failed", target_seq.error().message);
+            }
+            std::string reason;
+            if (const auto* reason_value = cell_http::field(*body, "reason");
+                reason_value != nullptr && !reason_value->is_null()) {
+                const auto parsed = cell_http::string_field(*body, "reason");
+                if (!parsed) {
+                    co_return err_res(400, "validation_failed",
+                                      "reason must be a string");
+                }
+                reason = *parsed;
+            }
+            CellDirectorRecallRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.target_seq = *target_seq;
+            request.reason = std::move(reason);
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellDirectorRecallOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->recall_director(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* result = std::get_if<director::DirectorRecallResult>(&*outcome)) {
+                bj::object effect;
+                effect["director"] = cell_http::director_state_json(result->state);
+                effect["recall"] = cell_http::director_recall_json(result->recall);
+                co_return cell_http::timeline_command_response(
+                    "recalled", result->replayed, *tenant, timeline_world,
+                    std::move(effect), result->replayed ? 200 : 201);
             }
             if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                 co_return err_res(cell_http::status_for(rejected->reason),

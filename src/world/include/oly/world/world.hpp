@@ -46,10 +46,13 @@ inline constexpr PermissionMask perm_manage_lifecycle = 1ull << 10;
 inline constexpr PermissionMask perm_manage_owners = 1ull << 11;
 inline constexpr PermissionMask perm_create_scene = 1ull << 12;
 inline constexpr PermissionMask perm_enter_scene = 1ull << 13;
+// World-level director control over persistent timeline sessions (pause/resume/step/
+// rate/inject/recall). Owners hold it implicitly; it can be delegated through a role.
+inline constexpr PermissionMask perm_director = 1ull << 14;
 inline constexpr PermissionMask all_world_permissions =
     perm_read_world | perm_manage_members | perm_manage_roles |
     perm_manage_lifecycle | perm_manage_owners | perm_create_scene |
-    perm_enter_scene;
+    perm_enter_scene | perm_director;
 inline constexpr PermissionMask known_world_permissions = all_world_permissions;
 
 // 只判断是否仅含已定义位；零掩码在此视为合法（用于 extra_permissions）。

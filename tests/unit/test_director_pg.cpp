@@ -1,0 +1,1134 @@
+// Real PostgreSQL tests for the persistent director control-plane adapter: schema gate,
+// uninitialized default reads, pause/resume/step/rate state machine with replay and
+// identity conflicts, immutable injections and recalls with bounded keyset pages, world
+// permission/lifecycle/Grant enforcement, sealed-session writes and restart replay,
+// concurrent writes serialized on the session head, and direct-SQL tamper rejection.
+//
+// OLY_PG_DSN is an explicit opt-in to a dedicated test database; without it every case
+// SKIPs. Shared tables are never cleared: each case allocates a fresh random
+// (tenant, world) scope, so retained rows from earlier runs never collide.
+#include "support/world_pg_fixture.hpp"
+
+#include <oly/cell/command_identity.hpp>
+#include <oly/cell_svc/director_service.hpp>
+#include <oly/cell_svc/timeline_service.hpp>
+#include <oly/director/director.hpp>
+#include <oly/director_pg/postgres_director_store.hpp>
+#include <oly/timeline/timeline.hpp>
+#include <oly/timeline_pg/postgres_timeline_store.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <barrier>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace oly;
+using namespace oly::director;
+using namespace oly::test;
+namespace cell = oly::cell;
+namespace w = oly::world;
+namespace dp = oly::director_pg;
+namespace tp = oly::timeline_pg;
+
+namespace {
+
+using PgFixture = oly::test::cell_pg::Fixture;
+
+struct DirectorScopeFixture {
+    DirectorScope scope;
+    PrincipalId owner;
+};
+
+struct DirectorHarness {
+    explicit DirectorHarness(PgFixture& fixture)
+        : pg(fixture), now(world_pg::wall_now(fixture.conn)), store(open_store(fixture.dsn)),
+          timeline(open_timeline_store(fixture.dsn)) {
+        signing.generation = cell::Generation{1};
+        signing.secret.fill(std::byte{0x6b});
+        signing.issue_from = cell::UnixMillis{now - 2 * 86400000};
+        signing.issue_until = cell::UnixMillis{now + 2 * 86400000};
+        signing.max_window_ms = 4 * 86400000;
+    }
+
+    template <typename Id>
+    Id new_id() {
+        return pg.next_id<Id>();
+    }
+
+    static std::shared_ptr<dp::PostgresDirectorStore> open_store(const std::string& dsn,
+                                                                 int pool_size = 2) {
+        dp::PostgresDirectorStoreOptions options;
+        options.connection_string = dsn;
+        options.connect_timeout_seconds = 10;
+        options.statement_timeout_ms = 30000;
+        options.lock_timeout_ms = 5000;
+        options.client_query_timeout_ms = 30000;
+        options.pool_size = pool_size;
+        options.pool_acquire_timeout_ms = 5000;
+        auto opened = dp::PostgresDirectorStore::open(std::move(options));
+        REQUIRE(opened);
+        return std::shared_ptr<dp::PostgresDirectorStore>(std::move(*opened));
+    }
+
+    static std::shared_ptr<tp::PostgresTimelineStore> open_timeline_store(
+        const std::string& dsn) {
+        tp::PostgresTimelineStoreOptions options;
+        options.connection_string = dsn;
+        options.connect_timeout_seconds = 10;
+        options.statement_timeout_ms = 30000;
+        options.lock_timeout_ms = 5000;
+        options.client_query_timeout_ms = 30000;
+        options.pool_size = 2;
+        options.pool_acquire_timeout_ms = 5000;
+        auto opened = tp::PostgresTimelineStore::open(std::move(options));
+        REQUIRE(opened);
+        return std::shared_ptr<tp::PostgresTimelineStore>(std::move(*opened));
+    }
+
+    cell::CommandIdentity issue_identity(const cell::StreamKey& stream, PrincipalId actor,
+                                         std::string_view action, CommandId command) {
+        const cell::CommandKey key{stream, actor, std::string{action}, command};
+        auto issued = cell::issue_identity(key, cell::UnixMillis{now - 4000},
+                                           cell::UnixMillis{now + 86400000}, signing);
+        REQUIRE(issued);
+        return *issued;
+    }
+
+    DirectorScopeFixture new_scope() {
+        DirectorScopeFixture fixture;
+        fixture.scope = DirectorScope{new_id<cell::TenantId>(), new_id<w::WorldId>()};
+        fixture.owner = new_id<PrincipalId>();
+        world_pg::seed_world_owner(pg, w::WorldKey{fixture.scope.tenant, fixture.scope.world},
+                                   fixture.owner);
+        return fixture;
+    }
+
+    cell::StreamId director_stream(const DirectorScope& scope) const {
+        return cell_svc::director_control_resource(scope);
+    }
+
+    CommandId new_command() { return new_id<CommandId>(); }
+
+    // ── Requests (digest filled from the canonical encoding) ────────────────
+
+    PauseDirectorRequest pause_request(const DirectorScope& scope, SessionId session,
+                                       PrincipalId actor, DirectorMode mode,
+                                       std::optional<CommandId> command = std::nullopt) {
+        PauseDirectorRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.mode = mode;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_pause, command.value_or(new_command()));
+        request.digest = digest_pause_director(request).value();
+        return request;
+    }
+
+    ResumeDirectorRequest resume_request(const DirectorScope& scope, SessionId session,
+                                         PrincipalId actor) {
+        ResumeDirectorRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_resume, new_command());
+        request.digest = digest_resume_director(request).value();
+        return request;
+    }
+
+    StepDirectorRequest step_request(const DirectorScope& scope, SessionId session,
+                                     PrincipalId actor, std::uint32_t count) {
+        StepDirectorRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.count = count;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_step, new_command());
+        request.digest = digest_step_director(request).value();
+        return request;
+    }
+
+    SetDirectorRateRequest rate_request(const DirectorScope& scope, SessionId session,
+                                        PrincipalId actor, std::uint32_t rate_q16) {
+        SetDirectorRateRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.rate_q16 = rate_q16;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_set_rate, new_command());
+        request.digest = digest_set_director_rate(request).value();
+        return request;
+    }
+
+    InjectDirectorRequest inject_request(const DirectorScope& scope, SessionId session,
+                                         PrincipalId actor, DirectorInjectionKind kind,
+                                         std::string text) {
+        InjectDirectorRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.kind = kind;
+        request.text = std::move(text);
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_inject, new_command());
+        request.digest = digest_inject_director(request).value();
+        return request;
+    }
+
+    RecallDirectorRequest recall_request(const DirectorScope& scope, SessionId session,
+                                         PrincipalId actor, std::uint64_t target_seq,
+                                         std::string reason) {
+        RecallDirectorRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.target_seq = target_seq;
+        request.reason = std::move(reason);
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_recall, new_command());
+        request.digest = digest_recall_director(request).value();
+        return request;
+    }
+
+    GetDirectorStateRequest state_request(const DirectorScope& scope, SessionId session,
+                                          PrincipalId reader) const {
+        GetDirectorStateRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.reader = reader;
+        return request;
+    }
+
+    ListDirectorInjectionsRequest injections_request(const DirectorScope& scope,
+                                                     SessionId session, PrincipalId reader,
+                                                     std::uint32_t limit = 64,
+                                                     std::optional<std::uint64_t> after =
+                                                         std::nullopt) const {
+        ListDirectorInjectionsRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.reader = reader;
+        request.limit = limit;
+        request.after_seq = after;
+        return request;
+    }
+
+    ListDirectorRecallsRequest recalls_request(const DirectorScope& scope, SessionId session,
+                                               PrincipalId reader,
+                                               std::uint32_t limit = 64,
+                                               std::optional<std::uint64_t> after =
+                                                   std::nullopt) const {
+        ListDirectorRecallsRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.reader = reader;
+        request.limit = limit;
+        request.after_seq = after;
+        return request;
+    }
+
+    // ── Real timeline sessions via the F5 authority ─────────────────────────
+
+    SessionId register_root(const DirectorScope& scope, PrincipalId actor,
+                            std::uint64_t committed_seq = 0) {
+        const timeline::TimelineScope ts{scope.tenant, scope.world};
+        const cell::StreamKey stream{scope.tenant,
+                                     cell_svc::timeline_control_resource(ts)};
+        const SessionId session = new_id<SessionId>();
+        timeline::RegisterTimelineRootRequest request;
+        request.scope = ts;
+        request.session = session;
+        request.canon = new_id<SessionId>();
+        request.identity = issue_identity(stream, actor,
+                                          timeline::timeline_action_register_root,
+                                          new_command());
+        request.digest = timeline::digest_register_timeline_root(request).value();
+        auto registered = timeline->register_root(request);
+        REQUIRE(registered);
+        if (committed_seq > 0) advance_session(scope, actor, session, committed_seq);
+        return session;
+    }
+
+    void advance_session(const DirectorScope& scope, PrincipalId actor, SessionId session,
+                         std::uint64_t committed_seq) {
+        const timeline::TimelineScope ts{scope.tenant, scope.world};
+        const cell::StreamKey stream{scope.tenant,
+                                     cell_svc::timeline_control_resource(ts)};
+        timeline::AdvanceTimelineRequest request;
+        request.scope = ts;
+        request.session = session;
+        request.committed_seq = committed_seq;
+        request.identity = issue_identity(stream, actor,
+                                          timeline::timeline_action_advance,
+                                          new_command());
+        request.digest = timeline::digest_advance_timeline(request).value();
+        auto advanced = timeline->advance(request);
+        REQUIRE(advanced);
+    }
+
+    // Forks a branch at offset 0 and discards it, returning the sealed branch session.
+    SessionId fork_and_discard(const DirectorScope& scope, PrincipalId actor,
+                               SessionId parent) {
+        const timeline::TimelineScope ts{scope.tenant, scope.world};
+        const cell::StreamKey stream{scope.tenant,
+                                     cell_svc::timeline_control_resource(ts)};
+        const SessionId branch = new_id<SessionId>();
+        timeline::ForkTimelineRequest fork;
+        fork.scope = ts;
+        fork.parent = parent;
+        fork.fork_offset = 0;
+        fork.new_session = branch;
+        fork.canon = std::nullopt;
+        fork.sandbox = true;
+        fork.identity = issue_identity(stream, actor, timeline::timeline_action_fork,
+                                       new_command());
+        fork.digest = timeline::digest_fork_timeline(fork).value();
+        auto forked = timeline->fork(fork);
+        REQUIRE(forked);
+        // A root with committed_seq 0 has fork_offset 0 valid; a parent with committed 0
+        // forks at 0. If the caller already advanced past 0 the branch still at 0.
+        timeline::DiscardTimelineRequest discard;
+        discard.scope = ts;
+        discard.branch = branch;
+        discard.identity = issue_identity(stream, actor, timeline::timeline_action_discard,
+                                          new_command());
+        discard.digest = timeline::digest_discard_timeline(discard).value();
+        auto discarded = timeline->discard(discard);
+        REQUIRE(discarded);
+        return branch;
+    }
+
+    // ── World role/grant fixtures for permission tests ──────────────────────
+
+    w::GrantId grant_role(const DirectorScope& scope, PrincipalId owner, PrincipalId grantee,
+                          std::string_view role_name, w::PermissionMask permissions,
+                          std::int64_t issued_at,
+                          std::optional<std::int64_t> expires_at = std::nullopt) {
+        cell_pg::Args role;
+        role.id(scope.tenant);
+        role.id(scope.world);
+        role.add(std::string{role_name});
+        role.integer(static_cast<std::int64_t>(permissions));
+        role.id(owner);
+        cell_pg::sql(pg.conn,
+            "INSERT INTO oly_cell.world_roles (tenant_id, world_id, role_name, revision, "
+            "permissions, max_delegation_depth, created_at_ms, created_by) "
+            "VALUES ($1, $2, $3, 1, $4, 0, oly_cell.wall_ms(), $5)", role);
+        const auto grant_id = new_id<w::GrantId>();
+        cell_pg::Args grant;
+        grant.id(scope.tenant);
+        grant.id(scope.world);
+        grant.id(grant_id);
+        grant.id(grantee);
+        grant.add(std::string{role_name});
+        grant.id(owner);
+        grant.integer(issued_at);
+        grant.integer(expires_at.value_or(-1));
+        cell_pg::sql(pg.conn,
+            "INSERT INTO oly_cell.world_grants (tenant_id, world_id, grant_id, "
+            "principal_id, role_name, role_revision, extra_permissions, parent_grant_id, "
+            "delegation_depth, remaining_delegation, granted_by, issued_at_ms, "
+            "expires_at_ms) VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, 0, 0, $6, $7, "
+            "NULLIF($8::bigint, -1))", grant);
+        return grant_id;
+    }
+
+    void revoke_grant(const DirectorScope& scope, w::GrantId grant_id) {
+        cell_pg::Args args;
+        args.id(scope.tenant);
+        args.id(scope.world);
+        args.id(grant_id);
+        cell_pg::sql(pg.conn,
+            "UPDATE oly_cell.world_grants SET revoked_at_ms = oly_cell.wall_ms() "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3", args);
+    }
+
+    void set_world_lifecycle(const DirectorScope& scope, const char* lifecycle) {
+        cell_pg::Args args;
+        args.id(scope.tenant);
+        args.id(scope.world);
+        args.add(std::string{lifecycle});
+        cell_pg::sql(pg.conn,
+            "UPDATE oly_cell.worlds SET lifecycle = $3::oly_cell.lifecycle "
+            "WHERE tenant_id = $1 AND world_id = $2", args);
+    }
+
+    PgFixture& pg;
+    std::int64_t now;
+    cell::IdentitySigningKey signing;
+    std::shared_ptr<dp::PostgresDirectorStore> store;
+    std::shared_ptr<tp::PostgresTimelineStore> timeline;
+};
+
+template <typename T>
+void check_error(const Result<T>& result, const char* code) {
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code == code);
+}
+
+std::int64_t count_director_rows(PgFixture& pg, const DirectorScope& scope,
+                                 const char* table) {
+    cell_pg::Args args;
+    args.id(scope.tenant);
+    args.id(scope.world);
+    return world_pg::count_rows(pg.conn,
+        ("SELECT count(*) FROM oly_cell." + std::string{table} +
+         " WHERE tenant_id = $1 AND world_id = $2").c_str(), args);
+}
+
+} // namespace
+
+TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+
+    CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 23 "
+        "AND candidate = '0023_director'") == 1);
+    CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'oly_cell' AND c.relname IN ('director_states',"
+        "'director_injections','director_recalls','director_commands')") == 4);
+    CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'oly_cell' "
+        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 10);
+
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 4);
+    const auto outsider = h.new_id<PrincipalId>();
+
+    auto state = h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
+    REQUIRE(state.has_value());
+    CHECK_FALSE(state->initialized);
+    CHECK(state->mode == DirectorMode::running);
+    CHECK(state->rate_q16 == director_default_rate_q16);
+    CHECK(state->steps_issued == 0);
+    CHECK(state->injections_total == 0);
+    CHECK(state->recalls_total == 0);
+    CHECK(state->revision == 0);
+    CHECK_FALSE(state->created_at_ms.has_value());
+    CHECK_FALSE(state->updated_at_ms.has_value());
+    CHECK(state->scope == fixture.scope);
+    CHECK(state->session == session);
+    // A read must never materialize a state row.
+    CHECK(count_director_rows(*pg, fixture.scope, "director_states") == 0);
+
+    check_error(h.store->get_state(h.state_request(fixture.scope, h.new_id<SessionId>(),
+                                                   fixture.owner)),
+                "director.session_not_found");
+    const DirectorScope missing_scope{h.new_id<cell::TenantId>(), h.new_id<w::WorldId>()};
+    check_error(h.store->get_state(h.state_request(missing_scope, session, fixture.owner)),
+                "director.world_not_found");
+    check_error(h.store->get_state(h.state_request(fixture.scope, session, outsider)),
+                "director.permission_denied");
+
+    auto injections =
+        h.store->list_injections(h.injections_request(fixture.scope, session, fixture.owner));
+    REQUIRE(injections.has_value());
+    CHECK(injections->injections.empty());
+    CHECK_FALSE(injections->truncated);
+    auto recalls =
+        h.store->list_recalls(h.recalls_request(fixture.scope, session, fixture.owner));
+    REQUIRE(recalls.has_value());
+    CHECK(recalls->recalls.empty());
+    CHECK_FALSE(recalls->truncated);
+
+    // Public shape validation is shared by all callers.
+    auto bad_limit = h.injections_request(fixture.scope, session, fixture.owner, 0);
+    check_error(h.store->list_injections(bad_limit), "director.invalid_page");
+    bad_limit.limit = max_director_page_rows + 1;
+    check_error(h.store->list_injections(bad_limit), "director.invalid_page");
+    auto bad_cursor =
+        h.recalls_request(fixture.scope, session, fixture.owner, 10, 0);
+    check_error(h.store->list_recalls(bad_cursor), "director.invalid_cursor");
+    auto bad_reader = h.state_request(fixture.scope, session, PrincipalId{});
+    check_error(h.store->get_state(bad_reader), "director.invalid_reader");
+    auto bad_step = h.step_request(fixture.scope, session, fixture.owner, 0);
+    check_error(h.store->step(bad_step), "director.invalid_step");
+    auto bad_rate = h.rate_request(fixture.scope, session, fixture.owner, 100);
+    check_error(h.store->set_rate(bad_rate), "director.invalid_rate");
+    auto bad_pause = h.pause_request(fixture.scope, session, fixture.owner,
+                                     DirectorMode::running);
+    check_error(h.store->pause(bad_pause), "director.invalid_mode");
+    auto bad_inject = h.inject_request(fixture.scope, session, fixture.owner,
+                                       DirectorInjectionKind::narration, "");
+    check_error(h.store->inject(bad_inject), "director.invalid_text");
+    auto bad_recall = h.recall_request(fixture.scope, session, fixture.owner, 1, "非ASCII");
+    check_error(h.store->recall(bad_recall), "director.invalid_reason");
+}
+
+TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 2);
+    const auto other_session = h.register_root(fixture.scope, fixture.owner, 0);
+
+    const auto pause = h.pause_request(fixture.scope, session, fixture.owner,
+                                       DirectorMode::paused_autonomy);
+    auto paused = h.store->pause(pause);
+    REQUIRE(paused.has_value());
+    CHECK_FALSE(paused->replayed);
+    CHECK(paused->state.mode == DirectorMode::paused_autonomy);
+    CHECK(paused->state.revision == 1);
+    CHECK(paused->state.initialized);
+    REQUIRE(paused->state.created_at_ms.has_value());
+    REQUIRE(paused->state.updated_at_ms.has_value());
+    CHECK(*paused->state.created_at_ms >= h.now);
+    CHECK(*paused->state.updated_at_ms >= *paused->state.created_at_ms);
+    const auto first_state = paused->state;
+
+    auto replay = h.store->pause(pause);
+    REQUIRE(replay.has_value());
+    CHECK(replay->replayed);
+    CHECK(replay->state == first_state);
+
+    // A fresh command targeting the same mode is a conflict; row count stays one.
+    check_error(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
+                                               DirectorMode::paused_autonomy)),
+                "director.state_conflict");
+
+    const auto step = h.step_request(fixture.scope, session, fixture.owner, 2);
+    auto stepped = h.store->step(step);
+    REQUIRE(stepped.has_value());
+    CHECK_FALSE(stepped->replayed);
+    CHECK(stepped->state.steps_issued == 2);
+    CHECK(stepped->state.mode == DirectorMode::paused_autonomy);
+    CHECK(stepped->state.revision == 2);
+    check_error(h.store->step(h.step_request(fixture.scope, session, fixture.owner, 17)),
+                "director.invalid_step");
+    check_error(h.store->step(h.step_request(fixture.scope, session, fixture.owner, 0)),
+                "director.invalid_step");
+
+    auto escalated = h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
+                                                    DirectorMode::paused_full));
+    REQUIRE(escalated.has_value());
+    CHECK(escalated->state.mode == DirectorMode::paused_full);
+    CHECK(escalated->state.revision == 3);
+    check_error(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
+                                               DirectorMode::paused_full)),
+                "director.state_conflict");
+    check_error(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
+                                               DirectorMode::paused_autonomy)),
+                "director.state_conflict");
+
+    // Old step replay after the head moved returns the current head without re-adding steps.
+    auto late_step_replay = h.store->step(step);
+    REQUIRE(late_step_replay.has_value());
+    CHECK(late_step_replay->replayed);
+    CHECK(late_step_replay->state.steps_issued == 2);
+    CHECK(late_step_replay->state.revision == 3);
+    CHECK(late_step_replay->state.mode == DirectorMode::paused_full);
+
+    const auto resume = h.resume_request(fixture.scope, session, fixture.owner);
+    auto resumed = h.store->resume(resume);
+    REQUIRE(resumed.has_value());
+    CHECK(resumed->state.mode == DirectorMode::running);
+    CHECK(resumed->state.revision == 4);
+    check_error(h.store->resume(h.resume_request(fixture.scope, session, fixture.owner)),
+                "director.state_conflict");
+    check_error(h.store->step(h.step_request(fixture.scope, session, fixture.owner, 1)),
+                "director.not_paused");
+
+    auto rated = h.store->set_rate(
+        h.rate_request(fixture.scope, session, fixture.owner, 32768));
+    REQUIRE(rated.has_value());
+    CHECK(rated->state.rate_q16 == 32768);
+    CHECK(rated->state.mode == DirectorMode::running);
+    CHECK(rated->state.revision == 5);
+    check_error(h.store->set_rate(
+                    h.rate_request(fixture.scope, session, fixture.owner, 32768)),
+                "director.state_conflict");
+    auto rated_again = h.store->set_rate(
+        h.rate_request(fixture.scope, session, fixture.owner, 1048576));
+    REQUIRE(rated_again.has_value());
+    CHECK(rated_again->state.rate_q16 == 1048576);
+    CHECK(rated_again->state.revision == 6);
+    CHECK(rated_again->state.steps_issued == 2);
+
+    // Same command id with a different canonical request is an identity conflict.
+    auto conflict = resume;
+    conflict.session = other_session;
+    conflict.digest = digest_resume_director(conflict).value();
+    check_error(h.store->resume(conflict), "director.identity_conflict");
+    // Same command id reused for another action is also a conflict.
+    auto cross_action = h.pause_request(fixture.scope, session, fixture.owner,
+                                        DirectorMode::paused_full, resume.identity.key.command);
+    check_error(h.store->pause(cross_action), "director.identity_conflict");
+
+    // A failed/conflicting command never creates a receipt or a state row elsewhere.
+    CHECK(count_director_rows(*pg, fixture.scope, "director_states") == 1);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_commands") == 6);
+
+    // A fresh session starts from canonical defaults and can pause directly to full.
+    auto direct_full = h.store->pause(h.pause_request(fixture.scope, other_session,
+                                                      fixture.owner,
+                                                      DirectorMode::paused_full));
+    REQUIRE(direct_full.has_value());
+    CHECK(direct_full->state.mode == DirectorMode::paused_full);
+    CHECK(direct_full->state.revision == 1);
+    CHECK(direct_full->state.rate_q16 == director_default_rate_q16);
+}
+
+TEST_CASE("Director PG injections and recalls are immutable, bounded and replayable",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 5);
+    const auto other = h.new_id<PrincipalId>();
+
+    const auto inject_one = h.inject_request(fixture.scope, session, fixture.owner,
+                                             DirectorInjectionKind::narration,
+                                             "初雪\n落在港口。");
+    auto first = h.store->inject(inject_one);
+    REQUIRE(first.has_value());
+    CHECK_FALSE(first->replayed);
+    CHECK(first->injection.seq == 1);
+    CHECK(first->injection.kind == DirectorInjectionKind::narration);
+    CHECK(first->injection.text == "初雪\n落在港口。");
+    CHECK(first->injection.scope == fixture.scope);
+    CHECK(first->injection.session == session);
+    CHECK(first->injection.actor == fixture.owner);
+    CHECK(first->injection.command == inject_one.identity.key.command);
+    CHECK(first->injection.digest == inject_one.digest);
+    CHECK_FALSE(first->injection.injection_id.is_nil());
+    CHECK(first->state.injections_total == 1);
+    CHECK(first->state.revision == 1);
+    CHECK(first->injection.created_at_ms >= h.now);
+
+    check_error(h.store->inject(h.inject_request(fixture.scope, session, other,
+                                                 DirectorInjectionKind::ambient, "wind")),
+                "director.permission_denied");
+
+    auto second = h.store->inject(h.inject_request(fixture.scope, session, fixture.owner,
+                                                   DirectorInjectionKind::ambient, "wind"));
+    REQUIRE(second.has_value());
+    CHECK(second->injection.seq == 2);
+    CHECK(second->state.injections_total == 2);
+    CHECK(second->state.revision == 2);
+    CHECK(second->injection.injection_id != first->injection.injection_id);
+
+    // Same command + same request replays the original row and current head.
+    auto replay_first = h.store->inject(inject_one);
+    REQUIRE(replay_first.has_value());
+    CHECK(replay_first->replayed);
+    CHECK(replay_first->injection == first->injection);
+    CHECK(replay_first->state.revision == 2);
+    CHECK(replay_first->state.injections_total == 2);
+
+    // Same command with different text (digest recomputed) conflicts.
+    auto conflicting_inject = inject_one;
+    conflicting_inject.text = "different";
+    conflicting_inject.digest = digest_inject_director(conflicting_inject).value();
+    check_error(h.store->inject(conflicting_inject), "director.identity_conflict");
+
+    // Different command with the same text appends a new directive.
+    auto third = h.store->inject(h.inject_request(fixture.scope, session, fixture.owner,
+                                                  DirectorInjectionKind::narration, "wind"));
+    REQUIRE(third.has_value());
+    CHECK(third->injection.seq == 3);
+    CHECK(third->injection.injection_id != second->injection.injection_id);
+
+    // Recall marks only an already committed target; the target is unique.
+    auto recall_one = h.recall_request(fixture.scope, session, fixture.owner, 3,
+                                       "out-of-character");
+    auto recalled = h.store->recall(recall_one);
+    REQUIRE(recalled.has_value());
+    CHECK_FALSE(recalled->replayed);
+    CHECK(recalled->recall.target_seq == 3);
+    CHECK(recalled->recall.reason == "out-of-character");
+    CHECK(recalled->recall.scope == fixture.scope);
+    CHECK(recalled->recall.session == session);
+    CHECK_FALSE(recalled->recall.recall_id.is_nil());
+    CHECK(recalled->state.recalls_total == 1);
+    CHECK(recalled->state.revision == 4);
+
+    auto replay_recall = h.store->recall(recall_one);
+    REQUIRE(replay_recall.has_value());
+    CHECK(replay_recall->replayed);
+    CHECK(replay_recall->recall == recalled->recall);
+    CHECK(replay_recall->state.recalls_total == 1);
+    check_error(h.store->recall(h.recall_request(fixture.scope, session, fixture.owner, 3,
+                                                 "again")),
+                "director.already_recalled");
+    check_error(h.store->recall(h.recall_request(fixture.scope, session, fixture.owner, 6,
+                                                 "future")),
+                "director.target_not_committed");
+    auto recalled_five = h.store->recall(
+        h.recall_request(fixture.scope, session, fixture.owner, 5, ""));
+    REQUIRE(recalled_five.has_value());
+    CHECK(recalled_five->recall.reason.empty());
+    CHECK(recalled_five->state.recalls_total == 2);
+
+    // Bounded keyset pages over both immutable tables.
+    auto page_one =
+        h.store->list_injections(h.injections_request(fixture.scope, session, fixture.owner, 2));
+    REQUIRE(page_one.has_value());
+    REQUIRE(page_one->injections.size() == 2);
+    CHECK(page_one->injections[0].seq == 1);
+    CHECK(page_one->injections[1].seq == 2);
+    CHECK(page_one->truncated);
+    auto page_two = h.store->list_injections(
+        h.injections_request(fixture.scope, session, fixture.owner, 2, 2));
+    REQUIRE(page_two.has_value());
+    REQUIRE(page_two->injections.size() == 1);
+    CHECK(page_two->injections[0].seq == 3);
+    CHECK(page_two->injections[0].injection_id == third->injection.injection_id);
+    CHECK_FALSE(page_two->truncated);
+
+    auto recall_page_one =
+        h.store->list_recalls(h.recalls_request(fixture.scope, session, fixture.owner, 1));
+    REQUIRE(recall_page_one.has_value());
+    REQUIRE(recall_page_one->recalls.size() == 1);
+    CHECK(recall_page_one->recalls[0].target_seq == 3);
+    CHECK(recall_page_one->truncated);
+    auto recall_page_two = h.store->list_recalls(
+        h.recalls_request(fixture.scope, session, fixture.owner, 1, 3));
+    REQUIRE(recall_page_two.has_value());
+    REQUIRE(recall_page_two->recalls.size() == 1);
+    CHECK(recall_page_two->recalls[0].target_seq == 5);
+    CHECK_FALSE(recall_page_two->truncated);
+    check_error(h.store->list_injections(
+                    h.injections_request(fixture.scope, session, fixture.owner, 10, 0)),
+                "director.invalid_cursor");
+
+    CHECK(count_director_rows(*pg, fixture.scope, "director_injections") == 3);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_recalls") == 2);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_states") == 1);
+}
+
+TEST_CASE("Director PG enforces world grants and lifecycle while staying auditable",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 1);
+    const auto reader = h.new_id<PrincipalId>();
+    const auto writer = h.new_id<PrincipalId>();
+    const auto expired = h.new_id<PrincipalId>();
+
+    const auto now = world_pg::wall_now(pg->conn);
+    const auto read_grant =
+        h.grant_role(fixture.scope, fixture.owner, reader, "director_reader",
+                     w::perm_read_world, now - 1000, std::nullopt);
+    h.grant_role(fixture.scope, fixture.owner, writer, "director_ctrl",
+                 w::perm_read_world | w::perm_director, now - 1000, std::nullopt);
+    h.grant_role(fixture.scope, fixture.owner, expired, "director_expired",
+                 w::perm_read_world | w::perm_director, now - 10000, now - 5000);
+
+    // Reader can read but cannot mutate.
+    REQUIRE(h.store->get_state(h.state_request(fixture.scope, session, reader)).has_value());
+    REQUIRE(h.store->list_injections(
+                h.injections_request(fixture.scope, session, reader))
+                .has_value());
+    check_error(h.store->pause(h.pause_request(fixture.scope, session, reader,
+                                               DirectorMode::paused_autonomy)),
+                "director.permission_denied");
+
+    // Writer with perm_director can mutate and read; expired grant is already denied.
+    auto paused = h.store->pause(h.pause_request(fixture.scope, session, writer,
+                                                 DirectorMode::paused_full));
+    REQUIRE(paused.has_value());
+    CHECK(paused->state.mode == DirectorMode::paused_full);
+    check_error(h.store->get_state(h.state_request(fixture.scope, session, expired)),
+                "director.permission_denied");
+    check_error(h.store->pause(h.pause_request(fixture.scope, session, expired,
+                                               DirectorMode::paused_autonomy)),
+                "director.permission_denied");
+
+    // Revocation takes effect immediately in the same transaction check.
+    h.revoke_grant(fixture.scope, read_grant);
+    check_error(h.store->get_state(h.state_request(fixture.scope, session, reader)),
+                "director.permission_denied");
+    check_error(h.store->list_recalls(h.recalls_request(fixture.scope, session, reader)),
+                "director.permission_denied");
+
+    // Owner remains implicit all-permission.
+    REQUIRE(h.store->resume(h.resume_request(fixture.scope, session, fixture.owner))
+                .has_value());
+
+    // Frozen/archived world rejects writes but remains readable for audit.
+    h.set_world_lifecycle(fixture.scope, "frozen");
+    check_error(h.store->pause(h.pause_request(fixture.scope, session, writer,
+                                               DirectorMode::paused_autonomy)),
+                "director.lifecycle_denied");
+    check_error(h.store->inject(h.inject_request(fixture.scope, session, fixture.owner,
+                                                 DirectorInjectionKind::narration, "held")),
+                "director.lifecycle_denied");
+    REQUIRE(h.store->get_state(h.state_request(fixture.scope, session, fixture.owner))
+                .has_value());
+    h.set_world_lifecycle(fixture.scope, "archived");
+    check_error(h.store->resume(h.resume_request(fixture.scope, session, fixture.owner)),
+                "director.lifecycle_denied");
+    REQUIRE(h.store->get_state(h.state_request(fixture.scope, session, fixture.owner))
+                .has_value());
+    CHECK(count_director_rows(*pg, fixture.scope, "director_injections") == 0);
+}
+
+TEST_CASE("Director PG rejects writes on sealed branches but keeps audit and replay",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto root = h.register_root(fixture.scope, fixture.owner, 3);
+    const auto branch = h.fork_and_discard(fixture.scope, fixture.owner, root);
+
+    // The discarded branch is sealed: writes fail closed.
+    check_error(h.store->pause(h.pause_request(fixture.scope, branch, fixture.owner,
+                                               DirectorMode::paused_autonomy)),
+                "director.session_sealed");
+    check_error(h.store->inject(h.inject_request(fixture.scope, branch, fixture.owner,
+                                                 DirectorInjectionKind::narration, "late")),
+                "director.session_sealed");
+    check_error(h.store->recall(h.recall_request(fixture.scope, branch, fixture.owner, 0, "")),
+                "director.session_sealed");
+    auto sealed_state = h.store->get_state(h.state_request(fixture.scope, branch,
+                                                           fixture.owner));
+    REQUIRE(sealed_state.has_value());
+    CHECK_FALSE(sealed_state->initialized);
+    CHECK(sealed_state->mode == DirectorMode::running);
+
+    // A branch that had director state before sealing keeps its readable audit head and
+    // a previously committed command still replays without repeating effects.
+    const auto fixture2 = h.new_scope();
+    const auto root2 = h.register_root(fixture2.scope, fixture2.owner, 2);
+    const auto branch2 = h.new_id<SessionId>();
+    {
+        const timeline::TimelineScope ts{fixture2.scope.tenant, fixture2.scope.world};
+        const cell::StreamKey stream{fixture2.scope.tenant,
+                                     cell_svc::timeline_control_resource(ts)};
+        timeline::ForkTimelineRequest fork;
+        fork.scope = ts;
+        fork.parent = root2;
+        fork.fork_offset = 0;
+        fork.new_session = branch2;
+        fork.canon = std::nullopt;
+        fork.sandbox = false;
+        fork.identity = h.issue_identity(stream, fixture2.owner, timeline::timeline_action_fork,
+                                         h.new_command());
+        fork.digest = timeline::digest_fork_timeline(fork).value();
+        REQUIRE(h.timeline->fork(fork).has_value());
+    }
+    const auto pause_branch = h.pause_request(fixture2.scope, branch2, fixture2.owner,
+                                              DirectorMode::paused_autonomy);
+    auto branch_paused = h.store->pause(pause_branch);
+    REQUIRE(branch_paused.has_value());
+    const auto inject_branch = h.inject_request(fixture2.scope, branch2, fixture2.owner,
+                                                DirectorInjectionKind::ambient, "mist");
+    REQUIRE(h.store->inject(inject_branch).has_value());
+    {
+        const timeline::TimelineScope ts{fixture2.scope.tenant, fixture2.scope.world};
+        const cell::StreamKey stream{fixture2.scope.tenant,
+                                     cell_svc::timeline_control_resource(ts)};
+        timeline::DiscardTimelineRequest discard;
+        discard.scope = ts;
+        discard.branch = branch2;
+        discard.identity = h.issue_identity(stream, fixture2.owner,
+                                            timeline::timeline_action_discard, h.new_command());
+        discard.digest = timeline::digest_discard_timeline(discard).value();
+        REQUIRE(h.timeline->discard(discard).has_value());
+    }
+    check_error(h.store->resume(h.resume_request(fixture2.scope, branch2, fixture2.owner)),
+                "director.session_sealed");
+    auto audit_state = h.store->get_state(
+        h.state_request(fixture2.scope, branch2, fixture2.owner));
+    REQUIRE(audit_state.has_value());
+    CHECK(audit_state->initialized);
+    CHECK(audit_state->mode == DirectorMode::paused_autonomy);
+    CHECK(audit_state->injections_total == 1);
+    CHECK(audit_state->revision == 2);
+    auto audit_injections = h.store->list_injections(
+        h.injections_request(fixture2.scope, branch2, fixture2.owner));
+    REQUIRE(audit_injections.has_value());
+    REQUIRE(audit_injections->injections.size() == 1);
+    CHECK(audit_injections->injections[0].text == "mist");
+    auto replayed = h.store->inject(inject_branch);
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->replayed);
+    CHECK(replayed->injection.text == "mist");
+    CHECK(replayed->state.revision == 2);
+}
+
+TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 4);
+
+    const auto pause = h.pause_request(fixture.scope, session, fixture.owner,
+                                       DirectorMode::paused_autonomy);
+    REQUIRE(h.store->pause(pause).has_value());
+    const auto inject = h.inject_request(fixture.scope, session, fixture.owner,
+                                         DirectorInjectionKind::narration, "persisted");
+    auto injected = h.store->inject(inject);
+    REQUIRE(injected.has_value());
+    const auto recall = h.recall_request(fixture.scope, session, fixture.owner, 2, "note");
+    REQUIRE(h.store->recall(recall).has_value());
+
+    // Restart: a fresh pool/store over the same database replays original evidence.
+    h.store = DirectorHarness::open_store(pg->dsn);
+    auto state = h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
+    REQUIRE(state.has_value());
+    CHECK(state->initialized);
+    CHECK(state->mode == DirectorMode::paused_autonomy);
+    CHECK(state->injections_total == 1);
+    CHECK(state->recalls_total == 1);
+    CHECK(state->revision == 3);
+    auto replayed_inject = h.store->inject(inject);
+    REQUIRE(replayed_inject.has_value());
+    CHECK(replayed_inject->replayed);
+    CHECK(replayed_inject->injection == injected->injection);
+    auto replayed_recall = h.store->recall(recall);
+    REQUIRE(replayed_recall.has_value());
+    CHECK(replayed_recall->replayed);
+    CHECK(replayed_recall->recall.target_seq == 2);
+    auto replayed_pause = h.store->pause(pause);
+    REQUIRE(replayed_pause.has_value());
+    CHECK(replayed_pause->replayed);
+    CHECK(replayed_pause->state.revision == 3);
+
+    // Direct SQL tampering is rejected by triggers.
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_injections SET body = 'tampered'", "director.injection_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_injections", "director.injection_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_recalls SET reason = 'tampered'", "director.recall_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_recalls", "director.recall_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_commands SET action = 'tampered'", "director.command_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_commands", "director.command_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_states", "director.state_delete_denied");
+    for (const char* table : {"director_states", "director_injections", "director_recalls",
+                              "director_commands"}) {
+        world_pg::expect_sql_error(pg->conn,
+            ("TRUNCATE oly_cell." + std::string{table}).c_str(), "director.truncate_denied");
+    }
+
+    // Illegal de-escalation paused_full -> paused_autonomy is rejected even with a valid
+    // revision/timestamp step; use a dedicated full-paused session so the audit session
+    // above stays at paused_autonomy.
+    const auto full_session = h.register_root(fixture.scope, fixture.owner, 0);
+    REQUIRE(h.store->pause(h.pause_request(fixture.scope, full_session, fixture.owner,
+                                           DirectorMode::paused_full))
+                .has_value());
+    {
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        args.id(full_session);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.director_states SET mode = 'paused_autonomy', "
+            "revision = revision + 1, updated_at_ms = updated_at_ms + 1 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3", args,
+            "director.state_transition_invalid");
+    }
+    // Revision jump is rejected.
+    {
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        args.id(session);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.director_states SET revision = revision + 2, "
+            "updated_at_ms = updated_at_ms + 1 WHERE tenant_id = $1 AND world_id = $2 "
+            "AND session_id = $3", args, "director.state_revision_invalid");
+    }
+    // Counter decrease is rejected.
+    {
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        args.id(session);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.director_states SET recalls_total = recalls_total - 1, "
+            "revision = revision + 1, updated_at_ms = updated_at_ms + 1 "
+            "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3", args,
+            "director.state_counter_invalid");
+    }
+    // Timestamp regression is rejected.
+    {
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        args.id(session);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.director_states SET revision = revision + 1, "
+            "updated_at_ms = updated_at_ms - 1 WHERE tenant_id = $1 AND world_id = $2 "
+            "AND session_id = $3", args, "director.state_timestamp_invalid");
+    }
+    // Recall beyond the committed watermark is rejected by the insert guard.
+    {
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        args.id(session);
+        args.id(h.new_id<DirectorRecallId>());
+        args.id(h.new_id<PrincipalId>());
+        args.id(h.new_id<CommandId>());
+        world_pg::expect_sql_error(pg->conn,
+            "INSERT INTO oly_cell.director_recalls (tenant_id, world_id, session_id, "
+            "target_seq, recall_id, reason, actor_id, command_id, request_digest, "
+            "created_at_ms) VALUES ($1, $2, $3, 5, $4, '', $5, $6, "
+            "decode(repeat('11', 32), 'hex'), oly_cell.wall_ms())", args,
+            "director.target_not_committed");
+    }
+    // Injection/state inserts for a nonexistent session are rejected.
+    {
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        const auto ghost = h.new_id<SessionId>();
+        args.id(ghost);
+        args.id(h.new_id<DirectorInjectionId>());
+        args.id(h.new_id<PrincipalId>());
+        args.id(h.new_id<CommandId>());
+        world_pg::expect_sql_error(pg->conn,
+            "INSERT INTO oly_cell.director_injections (tenant_id, world_id, session_id, "
+            "injection_seq, injection_id, kind, body, actor_id, command_id, "
+            "request_digest, created_at_ms) VALUES ($1, $2, $3, 1, $4, 'narration', "
+            "'x', $5, $6, decode(repeat('22', 32), 'hex'), oly_cell.wall_ms())", args,
+            "director.session_not_found");
+    }
+    // State rows never insert below sealed sessions or with non-opening revision.
+    {
+        const auto sealed = h.fork_and_discard(fixture.scope, fixture.owner, session);
+        cell_pg::Args args;
+        args.id(fixture.scope.tenant);
+        args.id(fixture.scope.world);
+        args.id(sealed);
+        world_pg::expect_sql_error(pg->conn,
+            "INSERT INTO oly_cell.director_states (tenant_id, world_id, session_id, mode, "
+            "rate_q16, steps_issued, injections_total, recalls_total, revision, "
+            "created_at_ms, updated_at_ms) VALUES ($1, $2, $3, 'running', 65536, 0, 0, 0, "
+            "1, oly_cell.wall_ms(), oly_cell.wall_ms())", args,
+            "director.session_sealed");
+        cell_pg::Args other;
+        other.id(fixture.scope.tenant);
+        other.id(fixture.scope.world);
+        other.id(h.new_id<SessionId>());
+        world_pg::expect_sql_error(pg->conn,
+            "INSERT INTO oly_cell.director_states (tenant_id, world_id, session_id, mode, "
+            "rate_q16, steps_issued, injections_total, recalls_total, revision, "
+            "created_at_ms, updated_at_ms) VALUES ($1, $2, $3, 'running', 65536, 0, 0, 0, "
+            "1, oly_cell.wall_ms(), oly_cell.wall_ms())", other,
+            "director.session_not_found");
+    }
+    // Original evidence stayed intact after every rejected tamper.
+    auto final_state =
+        h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
+    REQUIRE(final_state.has_value());
+    CHECK(final_state->revision == 3);
+    CHECK(h.store->list_injections(h.injections_request(fixture.scope, session,
+                                                        fixture.owner))
+              .value()
+              .injections.size() == 1);
+}
+
+TEST_CASE("Director PG serializes concurrent writes on the session head",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 1);
+
+    auto inject_a = h.inject_request(fixture.scope, session, fixture.owner,
+                                     DirectorInjectionKind::narration, "from connection A");
+    auto inject_b = h.inject_request(fixture.scope, session, fixture.owner,
+                                     DirectorInjectionKind::narration, "from connection B");
+    std::optional<Result<DirectorInjectionResult>> result_a;
+    std::optional<Result<DirectorInjectionResult>> result_b;
+    {
+        std::barrier start{2};
+        std::thread a([&] {
+            start.arrive_and_wait();
+            result_a.emplace(h.store->inject(inject_a));
+        });
+        std::thread b([&] {
+            start.arrive_and_wait();
+            result_b.emplace(h.store->inject(inject_b));
+        });
+        a.join();
+        b.join();
+    }
+    REQUIRE(result_a.has_value());
+    REQUIRE(result_b.has_value());
+    REQUIRE(result_a->has_value());
+    REQUIRE(result_b->has_value());
+    CHECK_FALSE((*result_a)->replayed);
+    CHECK_FALSE((*result_b)->replayed);
+    const auto seq_a = (*result_a)->injection.seq;
+    const auto seq_b = (*result_b)->injection.seq;
+    CHECK(seq_a != seq_b);
+    CHECK(((seq_a == 1 && seq_b == 2) || (seq_a == 2 && seq_b == 1)));
+    auto state = h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
+    REQUIRE(state.has_value());
+    CHECK(state->injections_total == 2);
+    CHECK(state->revision == 2);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_injections") == 2);
+    auto page = h.store->list_injections(
+        h.injections_request(fixture.scope, session, fixture.owner, 10));
+    REQUIRE(page.has_value());
+    REQUIRE(page->injections.size() == 2);
+    CHECK(page->injections[0].seq == 1);
+    CHECK(page->injections[1].seq == 2);
+
+    // Two concurrent steps on a paused head both apply; no lost increment or revision.
+    REQUIRE(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
+                                           DirectorMode::paused_autonomy))
+                .has_value());
+    auto step_a = h.step_request(fixture.scope, session, fixture.owner, 1);
+    auto step_b = h.step_request(fixture.scope, session, fixture.owner, 2);
+    std::optional<Result<DirectorStateResult>> step_result_a;
+    std::optional<Result<DirectorStateResult>> step_result_b;
+    {
+        std::barrier start{2};
+        std::thread a([&] {
+            start.arrive_and_wait();
+            step_result_a.emplace(h.store->step(step_a));
+        });
+        std::thread b([&] {
+            start.arrive_and_wait();
+            step_result_b.emplace(h.store->step(step_b));
+        });
+        a.join();
+        b.join();
+    }
+    REQUIRE(step_result_a.has_value());
+    REQUIRE(step_result_b.has_value());
+    REQUIRE(step_result_a->has_value());
+    REQUIRE(step_result_b->has_value());
+    auto final_state =
+        h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
+    REQUIRE(final_state.has_value());
+    CHECK(final_state->steps_issued == 3);
+    // pause (1) + inject A + inject B (2,3) + two steps (4,5)
+    CHECK(final_state->revision == 5);
+}

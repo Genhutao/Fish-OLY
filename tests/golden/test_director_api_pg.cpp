@@ -1,0 +1,869 @@
+// Persistent director HTTP e2e: real in-process server -> CellServiceGateway ->
+// CellService -> PostgreSQL director authority over seeded F5 timeline sessions.
+// OLY_PG_DSN is required for this suite (otherwise SKIP).
+//
+// Exercises pause/resume/step/rate/inject/recall over HTTP, idempotent replay and
+// identity conflicts, bounded injection/recall keyset pages, world permission grants
+// (director/read), revocation and frozen/archived lifecycle, sealed branches, restart
+// read-back/replay, the admin/read/reply service-token scope gates and explicit
+// fail-closed behaviour when no director store is assembled.
+#include "support/world_pg_fixture.hpp"
+
+#include <oly/api/server.hpp>
+#include <oly/app/cell_service_gateway.hpp>
+#include <oly/cell_svc/cell_service.hpp>
+#include <oly/director_pg/postgres_director_store.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/json.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+using namespace oly;
+using namespace oly::test;
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+namespace bj = boost::json;
+namespace w = oly::world;
+namespace dp = oly::director_pg;
+using tcp = net::ip::tcp;
+using PgFixture = oly::test::cell_pg::Fixture;
+
+namespace {
+
+http::response<http::string_body> http_call(std::uint16_t port, http::verb method,
+                                            const std::string& target,
+                                            const std::string& body,
+                                            const std::string& token) {
+    net::io_context ioc;
+    tcp::socket socket{ioc};
+    socket.connect({net::ip::make_address("127.0.0.1"), port});
+    http::request<http::string_body> request{method, target, 11};
+    request.set(http::field::host, "127.0.0.1");
+    request.set(http::field::authorization, "Bearer " + token);
+    if (!body.empty()) {
+        request.set(http::field::content_type, "application/json");
+        request.body() = body;
+        request.prepare_payload();
+    }
+    http::write(socket, request);
+    beast::flat_buffer buffer;
+    http::response<http::string_body> response;
+    http::read(socket, buffer, response);
+    boost::system::error_code ec;
+    socket.close(ec);
+    return response;
+}
+
+std::string jstr(const bj::value& value) {
+    const auto& text = value.as_string();
+    return {text.c_str(), text.size()};
+}
+
+std::int64_t number(const bj::value& value) { return value.to_number<std::int64_t>(); }
+double real(const bj::value& value) { return value.to_number<double>(); }
+
+bj::object body_at(const http::response<http::string_body>& response, unsigned expected) {
+    INFO("HTTP " << response.result_int() << ": " << response.body());
+    REQUIRE(response.result_int() == expected);
+    return bj::parse(response.body()).as_object();
+}
+
+void require_error(const http::response<http::string_body>& response, unsigned status,
+                   std::string_view needle) {
+    INFO("HTTP " << response.result_int() << ": " << response.body());
+    REQUIRE(response.result_int() == status);
+    CHECK(std::string_view{response.body()}.find(needle) != std::string_view::npos);
+}
+
+const bj::object& effect_of(const bj::object& body) {
+    return body.at("effect").as_object();
+}
+
+const bj::object& director_of(const bj::object& body, const char* key = "director") {
+    return body.at(key).as_object();
+}
+
+struct DirectorApiFixture {
+    DirectorApiFixture(PgFixture& fixture, bool with_director)
+        : pg(fixture), director_enabled(with_director),
+          tenant(pg.next_id<cell::TenantId>()), owner(pg.next_id<PrincipalId>()),
+          other(pg.next_id<PrincipalId>()), world(pg.next_id<w::WorldId>()),
+          dir(std::filesystem::temp_directory_path() /
+              ("oly-director-api-pg-" + pg.next_id<CommandId>().str())),
+          director(with_director ? open_store() : nullptr) {
+        world_pg::seed_world_owner(pg, w::WorldKey{tenant, world}, owner);
+        start();
+    }
+
+    ~DirectorApiFixture() {
+        stop();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    std::shared_ptr<dp::PostgresDirectorStore> open_store() {
+        dp::PostgresDirectorStoreOptions options;
+        options.connection_string = pg.dsn;
+        options.pool_size = 4;
+        options.connect_timeout_seconds = 10;
+        options.statement_timeout_ms = 30000;
+        options.lock_timeout_ms = 5000;
+        auto opened = dp::PostgresDirectorStore::open(std::move(options));
+        if (!opened) FAIL("director store open: " << opened.error().code);
+        return std::shared_ptr<dp::PostgresDirectorStore>{std::move(*opened)};
+    }
+
+    std::shared_ptr<cell_svc::CellService> make_service() {
+        cell_svc::CellServiceOptions options;
+        options.store.connection_string = pg.dsn;
+        options.store.connect_timeout_seconds = 10;
+        options.store.statement_timeout_ms = 30000;
+        options.store.lock_timeout_ms = 5000;
+        options.store.verify_schema = true;
+        options.signing_key.generation = cell::Generation{1};
+        options.signing_key.secret.fill(std::byte{0x57});
+        options.signing_key.issue_from = cell::UnixMillis{pg.now - 86400000};
+        options.signing_key.issue_until = cell::UnixMillis{pg.now + 86400000};
+        options.signing_key.max_window_ms = 172800000;
+        options.max_append_attempts = 3;
+        options.identity_window_ms = 60000;
+        options.receipt_retention_ms = 86400000;
+        options.director_store = director;
+        auto opened = cell_svc::CellService::open(std::move(options));
+        if (!opened) FAIL("cell service open: " << opened.error().code);
+        return std::shared_ptr<cell_svc::CellService>{std::move(*opened)};
+    }
+
+    void start() {
+        api::ServerConfig config;
+        config.port = 0;
+        config.store_root = dir / "seg";
+        config.snapshot_root = dir / "snap";
+        config.session_loops = 1;
+        config.cell.tenant = tenant.str();
+        config.cell.owner_cell = pg.next_id<cell::CellId>().str();
+        config.cell.owner_epoch = 1;
+        config.cell.io_threads = 1;
+        config.cell.gateway = std::make_shared<app::CellServiceGateway>(make_service());
+        auto opened = api::Server::create(std::move(config));
+        if (!opened) FAIL("Server::create: " << opened.error().code);
+        server = std::move(*opened);
+        server->auth().register_service_token("da-admin", owner, api::kScopeAdmin);
+        server->auth().register_service_token("da-read", owner, api::kScopeRead);
+        server->auth().register_service_token("da-reply", owner, api::kScopeReply);
+        server->auth().register_service_token("db-admin", other, api::kScopeAdmin);
+        server->auth().register_service_token("db-read", other, api::kScopeRead);
+        const auto listening = server->start();
+        REQUIRE(listening.has_value());
+        port = *listening;
+    }
+
+    void stop() {
+        if (server) server->stop();
+        server.reset();
+    }
+
+    void restart() {
+        stop();
+        director.reset();
+        if (director_enabled) director = open_store();
+        start();
+    }
+
+    // Seeds an F5 timeline session row directly. This suite exercises the director
+    // control plane; the F5 timeline lifecycle itself is covered by its own PG/HTTP
+    // suites. Root shape and canonical scope are still validated by migration triggers.
+    SessionId seed_session(std::uint64_t committed_seq, bool sealed = false) {
+        const SessionId session = pg.next_id<SessionId>();
+        const SessionId canon = pg.next_id<SessionId>();
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(world);
+        args.id(session);
+        args.id(canon);
+        args.integer(static_cast<std::int64_t>(committed_seq));
+        args.integer(sealed ? world_pg::wall_now(pg.conn) : -1);
+        cell_pg::sql(pg.conn,
+            "INSERT INTO oly_cell.lineage_sessions (tenant_id, world_id, session_id, "
+            "parent_session_id, fork_offset, canon_session_id, committed_seq, depth, "
+            "sandbox, sealed_at_ms, revision, created_at_ms, updated_at_ms) "
+            "VALUES ($1, $2, $3, NULL, 0, $4, $5, 0, false, "
+            "NULLIF($6::bigint, -1), 1, oly_cell.wall_ms(), oly_cell.wall_ms())", args);
+        return session;
+    }
+
+    w::GrantId grant_role(PrincipalId grantee, std::string_view role_name,
+                          w::PermissionMask permissions,
+                          std::optional<std::int64_t> expires_at = std::nullopt) {
+        const auto now = world_pg::wall_now(pg.conn);
+        cell_pg::Args role;
+        role.id(tenant);
+        role.id(world);
+        role.add(std::string{role_name});
+        role.integer(static_cast<std::int64_t>(permissions));
+        role.id(owner);
+        cell_pg::sql(pg.conn,
+            "INSERT INTO oly_cell.world_roles (tenant_id, world_id, role_name, revision, "
+            "permissions, max_delegation_depth, created_at_ms, created_by) "
+            "VALUES ($1, $2, $3, 1, $4, 0, oly_cell.wall_ms(), $5)", role);
+        const auto grant_id = pg.next_id<w::GrantId>();
+        cell_pg::Args grant;
+        grant.id(tenant);
+        grant.id(world);
+        grant.id(grant_id);
+        grant.id(grantee);
+        grant.add(std::string{role_name});
+        grant.id(owner);
+        grant.integer(now - 1000);
+        grant.integer(expires_at.value_or(-1));
+        cell_pg::sql(pg.conn,
+            "INSERT INTO oly_cell.world_grants (tenant_id, world_id, grant_id, "
+            "principal_id, role_name, role_revision, extra_permissions, parent_grant_id, "
+            "delegation_depth, remaining_delegation, granted_by, issued_at_ms, "
+            "expires_at_ms) VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, 0, 0, $6, $7, "
+            "NULLIF($8::bigint, -1))", grant);
+        return grant_id;
+    }
+
+    void revoke_grant(w::GrantId grant_id) {
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(world);
+        args.id(grant_id);
+        cell_pg::sql(pg.conn,
+            "UPDATE oly_cell.world_grants SET revoked_at_ms = oly_cell.wall_ms() "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3", args);
+    }
+
+    void set_lifecycle(const char* lifecycle) {
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(world);
+        args.add(std::string{lifecycle});
+        cell_pg::sql(pg.conn,
+            "UPDATE oly_cell.worlds SET lifecycle = $3::oly_cell.lifecycle "
+            "WHERE tenant_id = $1 AND world_id = $2", args);
+    }
+
+    // ── paths & requests ───────────────────────────────────────────────────
+    std::string director_path(const SessionId& session, std::string_view op = {}) const {
+        std::string out = "/v1/cell/worlds/" + world.str() + "/timeline/sessions/" +
+                          session.str() + "/director";
+        if (!op.empty()) out += "/" + std::string{op};
+        return out;
+    }
+
+    http::response<http::string_body> get(const std::string& target,
+                                          const std::string& token) const {
+        return http_call(port, http::verb::get, target, {}, token);
+    }
+
+    http::response<http::string_body> post(const std::string& target, const bj::object& body,
+                                           const std::string& token) const {
+        return http_call(port, http::verb::post, target, bj::serialize(body), token);
+    }
+
+    static bj::object pause_body(const char* mode, const CommandId& command) {
+        return {{"mode", mode}, {"command", command.str()}};
+    }
+
+    static bj::object command_body(const CommandId& command) {
+        return {{"command", command.str()}};
+    }
+
+    static bj::object step_body(std::int64_t n, const CommandId& command) {
+        return {{"n", n}, {"command", command.str()}};
+    }
+
+    static bj::object rate_body(double rate, const CommandId& command) {
+        return {{"rate", rate}, {"command", command.str()}};
+    }
+
+    static bj::object inject_body(const std::optional<const char*>& kind,
+                                  const std::string& text, const CommandId& command) {
+        bj::object body{{"text", text}, {"command", command.str()}};
+        if (kind) body["kind"] = *kind;
+        return body;
+    }
+
+    static bj::object recall_body(std::int64_t target_seq, const std::optional<const char*>& reason,
+                                  const CommandId& command) {
+        bj::object body{{"target_seq", target_seq}, {"command", command.str()}};
+        if (reason) body["reason"] = *reason;
+        return body;
+    }
+
+    PgFixture& pg;
+    bool director_enabled{false};
+    cell::TenantId tenant;
+    PrincipalId owner;
+    PrincipalId other;
+    w::WorldId world;
+    std::filesystem::path dir;
+    std::shared_ptr<dp::PostgresDirectorStore> director;
+    std::unique_ptr<api::Server> server;
+    std::uint16_t port{};
+};
+
+} // namespace
+
+TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and errors",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId session = api.seed_session(4);
+    const SessionId other_session = api.seed_session(0);
+
+    // GET uninitialized state (read token), canonical defaults, no materialized row.
+    auto state_body = body_at(api.get(api.director_path(session), "da-read"), 200);
+    CHECK(jstr(state_body.at("state")) == "ok");
+    CHECK(jstr(state_body.at("tenant")) == api.tenant.str());
+    CHECK(jstr(state_body.at("world")) == api.world.str());
+    {
+        const auto& director = director_of(state_body);
+        CHECK(jstr(director.at("session")) == session.str());
+        CHECK(jstr(director.at("mode")) == "running");
+        CHECK(number(director.at("rate_q16")) == 65536);
+        CHECK(real(director.at("rate")) == 1.0);
+        CHECK(number(director.at("steps_issued")) == 0);
+        CHECK(number(director.at("injections_total")) == 0);
+        CHECK(number(director.at("recalls_total")) == 0);
+        CHECK(number(director.at("revision")) == 0);
+        CHECK_FALSE(director.at("initialized").as_bool());
+        CHECK(director.at("created_at_ms").is_null());
+        CHECK(director.at("updated_at_ms").is_null());
+    }
+    CHECK(world_pg::count_rows(
+              pg->conn,
+              "SELECT count(*) FROM oly_cell.director_states WHERE tenant_id = $1 "
+              "AND world_id = $2",
+              [&] {
+                  cell_pg::Args args;
+                  args.id(api.tenant);
+                  args.id(api.world);
+                  return args;
+              }()) == 0);
+
+    // Service-token scope gates and world permission denial.
+    require_error(api.get(api.director_path(session), "da-reply"), 403, "insufficient_scope");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>()),
+                           "da-read"),
+                  403, "insufficient_scope");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>()),
+                           "da-reply"),
+                  403, "insufficient_scope");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>()),
+                           "db-admin"),
+                  403, "director.permission_denied");
+    require_error(api.get(api.director_path(session), "db-read"), 403,
+                  "director.permission_denied");
+
+    // pause(autonomy) creates revision 1; replay returns replayed=true and same effect.
+    const CommandId pause_cmd = pg->next_id<CommandId>();
+    const auto pause_body = DirectorApiFixture::pause_body("autonomy", pause_cmd);
+    auto paused = body_at(api.post(api.director_path(session, "pause"), pause_body,
+                                   "da-admin"),
+                          200);
+    CHECK(jstr(paused.at("state")) == "paused");
+    CHECK_FALSE(paused.at("replayed").as_bool());
+    CHECK(jstr(effect_of(paused).at("mode")) == "paused_autonomy");
+    CHECK(number(effect_of(paused).at("revision")) == 1);
+    CHECK(effect_of(paused).at("initialized").as_bool());
+    CHECK(number(effect_of(paused).at("created_at_ms")) > 0);
+    CHECK(number(effect_of(paused).at("updated_at_ms")) >=
+          number(effect_of(paused).at("created_at_ms")));
+    const auto paused_effect = effect_of(paused);
+    auto replay_pause = body_at(api.post(api.director_path(session, "pause"), pause_body,
+                                         "da-admin"),
+                                200);
+    CHECK(replay_pause.at("replayed").as_bool());
+    CHECK(effect_of(replay_pause) == paused_effect);
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy",
+                                                          pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.state_conflict");
+
+    // step while paused advances steps and keeps mode; invalid counts are 400.
+    const CommandId step_cmd = pg->next_id<CommandId>();
+    const auto step_body = DirectorApiFixture::step_body(2, step_cmd);
+    auto stepped = body_at(api.post(api.director_path(session, "step"), step_body,
+                                    "da-admin"),
+                           200);
+    CHECK(jstr(stepped.at("state")) == "stepped");
+    CHECK(jstr(effect_of(stepped).at("mode")) == "paused_autonomy");
+    CHECK(number(effect_of(stepped).at("steps_issued")) == 2);
+    CHECK(number(effect_of(stepped).at("revision")) == 2);
+    require_error(api.post(api.director_path(session, "step"),
+                           DirectorApiFixture::step_body(0, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_step");
+    require_error(api.post(api.director_path(session, "step"),
+                           DirectorApiFixture::step_body(17, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_step");
+    require_error(api.post(api.director_path(session, "step"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "step"),
+                           DirectorApiFixture::step_body(-1, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+
+    // rate is a decimal JSON number in 0.25..16; integer conversion is exact.
+    auto rated = body_at(api.post(api.director_path(session, "rate"),
+                                  DirectorApiFixture::rate_body(0.5, pg->next_id<CommandId>()),
+                                  "da-admin"),
+                         200);
+    CHECK(jstr(rated.at("state")) == "rate_set");
+    CHECK(number(effect_of(rated).at("rate_q16")) == 32768);
+    CHECK(real(effect_of(rated).at("rate")) == 0.5);
+    CHECK(number(effect_of(rated).at("revision")) == 3);
+    auto rated_int = body_at(api.post(api.director_path(session, "rate"),
+                                      DirectorApiFixture::rate_body(2, pg->next_id<CommandId>()),
+                                      "da-admin"),
+                             200);
+    CHECK(number(effect_of(rated_int).at("rate_q16")) == 131072);
+    CHECK(real(effect_of(rated_int).at("rate")) == 2.0);
+    require_error(api.post(api.director_path(session, "rate"),
+                           DirectorApiFixture::rate_body(0.1, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "rate"),
+                           DirectorApiFixture::rate_body(17, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "rate"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+
+    // pause(full) escalates from paused_autonomy; replay of the old step returns the
+    // current head without repeating the increment.
+    auto frozen = body_at(api.post(api.director_path(session, "pause"),
+                                   DirectorApiFixture::pause_body("full",
+                                                                  pg->next_id<CommandId>()),
+                                   "da-admin"),
+                          200);
+    CHECK(jstr(effect_of(frozen).at("mode")) == "paused_full");
+    CHECK(number(effect_of(frozen).at("revision")) == 5);
+    CHECK(number(effect_of(frozen).at("steps_issued")) == 2);
+    auto late_step_replay =
+        body_at(api.post(api.director_path(session, "step"), step_body, "da-admin"), 200);
+    CHECK(late_step_replay.at("replayed").as_bool());
+    CHECK(jstr(effect_of(late_step_replay).at("mode")) == "paused_full");
+    CHECK(number(effect_of(late_step_replay).at("steps_issued")) == 2);
+    CHECK(number(effect_of(late_step_replay).at("revision")) == 5);
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("full", pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.state_conflict");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy",
+                                                          pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.state_conflict");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("running",
+                                                          pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+
+    const CommandId resume_cmd = pg->next_id<CommandId>();
+    const auto resume_body = DirectorApiFixture::command_body(resume_cmd);
+    auto resumed = body_at(api.post(api.director_path(session, "resume"), resume_body,
+                                    "da-admin"),
+                           200);
+    CHECK(jstr(resumed.at("state")) == "resumed");
+    CHECK(jstr(effect_of(resumed).at("mode")) == "running");
+    CHECK(number(effect_of(resumed).at("revision")) == 6);
+    require_error(api.post(api.director_path(session, "resume"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.state_conflict");
+    require_error(api.post(api.director_path(session, "step"),
+                           DirectorApiFixture::step_body(1, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.not_paused");
+    // Same command id on another session is an identity conflict (digest differs).
+    require_error(api.post(api.director_path(other_session, "resume"), resume_body,
+                           "da-admin"),
+                  409, "director.identity_conflict");
+    // Unknown sessions and worlds are 404.
+    require_error(api.get(api.director_path(pg->next_id<SessionId>()), "da-read"), 404,
+                  "director.session_not_found");
+    require_error(api.post(api.director_path(pg->next_id<SessionId>(), "resume"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  404, "director.session_not_found");
+    const std::string missing_world_path =
+        "/v1/cell/worlds/" + pg->next_id<w::WorldId>().str() +
+        "/timeline/sessions/" + session.str() + "/director";
+    require_error(api.get(missing_world_path, "da-read"), 404, "director.world_not_found");
+}
+
+TEST_CASE("Director HTTP injections and recalls: idempotent, bounded pages and permissions",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId session = api.seed_session(5);
+
+    const CommandId inject_one_cmd = pg->next_id<CommandId>();
+    const auto inject_one_body =
+        DirectorApiFixture::inject_body("narration", "初雪\n落在港口。", inject_one_cmd);
+    auto first = body_at(api.post(api.director_path(session, "inject"), inject_one_body,
+                                  "da-admin"),
+                         201);
+    CHECK(jstr(first.at("state")) == "injected");
+    CHECK_FALSE(first.at("replayed").as_bool());
+    CHECK(number(effect_of(first).at("director").as_object().at("injections_total")) == 1);
+    CHECK(number(effect_of(first).at("director").as_object().at("revision")) == 1);
+    const auto& first_inj = effect_of(first).at("injection").as_object();
+    CHECK(number(first_inj.at("seq")) == 1);
+    CHECK(jstr(first_inj.at("kind")) == "narration");
+    CHECK(jstr(first_inj.at("text")) == "初雪\n落在港口。");
+    CHECK(jstr(first_inj.at("actor")) == api.owner.str());
+    CHECK(jstr(first_inj.at("command")) == inject_one_cmd.str());
+    CHECK(number(first_inj.at("created_at_ms")) > 0);
+    const std::string first_id = jstr(first_inj.at("injection_id"));
+    const auto first_effect = effect_of(first);
+
+    auto replay_inject = body_at(api.post(api.director_path(session, "inject"),
+                                          inject_one_body, "da-admin"),
+                                 200);
+    CHECK(replay_inject.at("replayed").as_bool());
+    CHECK(effect_of(replay_inject) == first_effect);
+
+    // Different command with same text appends seq 2; explicit kind defaults to narration.
+    const auto inject_two_body =
+        DirectorApiFixture::inject_body(std::nullopt, "wind", pg->next_id<CommandId>());
+    auto second = body_at(api.post(api.director_path(session, "inject"), inject_two_body,
+                                   "da-admin"),
+                          201);
+    CHECK(number(effect_of(second).at("injection").as_object().at("seq")) == 2);
+    CHECK(jstr(effect_of(second).at("injection").as_object().at("kind")) == "narration");
+    const auto inject_three_body =
+        DirectorApiFixture::inject_body("ambient", "rain", pg->next_id<CommandId>());
+    auto third = body_at(api.post(api.director_path(session, "inject"), inject_three_body,
+                                  "da-admin"),
+                         201);
+    CHECK(number(effect_of(third).at("injection").as_object().at("seq")) == 3);
+    const auto inject_four_body =
+        DirectorApiFixture::inject_body("ambient", "fog", pg->next_id<CommandId>());
+    auto fourth = body_at(api.post(api.director_path(session, "inject"), inject_four_body,
+                                   "da-admin"),
+                          201);
+    CHECK(number(effect_of(fourth).at("injection").as_object().at("seq")) == 4);
+
+    // Invalid text/kind/body shapes.
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("narration", "",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_text");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("narration", "bad\x01byte",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_text");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("narration",
+                                                           std::string(16 * 1024 + 1, 'a'),
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_text");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("scene_event", "x",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("narration", "x",
+                                                           pg->next_id<CommandId>()),
+                           "da-read"),
+                  403, "insufficient_scope");
+
+    // Recalls: mark-only, committed target bound, uniqueness, replay and reasons.
+    const CommandId recall_five_cmd = pg->next_id<CommandId>();
+    const auto recall_five_body =
+        DirectorApiFixture::recall_body(5, "out-of-character", recall_five_cmd);
+    auto recalled = body_at(api.post(api.director_path(session, "recall"),
+                                     recall_five_body, "da-admin"),
+                            201);
+    CHECK(jstr(recalled.at("state")) == "recalled");
+    CHECK(number(effect_of(recalled).at("director").as_object().at("recalls_total")) == 1);
+    const auto& recalled_row = effect_of(recalled).at("recall").as_object();
+    CHECK(number(recalled_row.at("target_seq")) == 5);
+    CHECK(jstr(recalled_row.at("reason")) == "out-of-character");
+    CHECK(jstr(recalled_row.at("actor")) == api.owner.str());
+    CHECK(number(recalled_row.at("created_at_ms")) > 0);
+    const auto recalled_effect = effect_of(recalled);
+    auto replay_recall = body_at(api.post(api.director_path(session, "recall"),
+                                          recall_five_body, "da-admin"),
+                                 200);
+    CHECK(replay_recall.at("replayed").as_bool());
+    CHECK(effect_of(replay_recall) == recalled_effect);
+    require_error(api.post(api.director_path(session, "recall"),
+                           DirectorApiFixture::recall_body(5, "again",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.already_recalled");
+    require_error(api.post(api.director_path(session, "recall"),
+                           DirectorApiFixture::recall_body(6, std::nullopt,
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.target_not_committed");
+    auto recalled_three = body_at(api.post(api.director_path(session, "recall"),
+                                           DirectorApiFixture::recall_body(3, std::nullopt,
+                                                                           pg->next_id<CommandId>()),
+                                           "da-admin"),
+                                  201);
+    CHECK(number(effect_of(recalled_three).at("director").as_object().at("recalls_total")) == 2);
+    CHECK(jstr(effect_of(recalled_three).at("recall").as_object().at("reason")) == "");
+    require_error(api.post(api.director_path(session, "recall"),
+                           DirectorApiFixture::recall_body(2, "非ASCII",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_reason");
+    require_error(api.post(api.director_path(session, "recall"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "recall"),
+                           DirectorApiFixture::recall_body(1, "why", pg->next_id<CommandId>()),
+                           "da-reply"),
+                  403, "insufficient_scope");
+
+    // Bounded keyset pages over HTTP.
+    auto page_one = body_at(api.get(api.director_path(session, "injections") + "?limit=2",
+                                    "da-read"),
+                            200);
+    CHECK(jstr(page_one.at("state")) == "ok");
+    REQUIRE(page_one.at("injections").as_array().size() == 2);
+    CHECK(number(page_one.at("injections").as_array()[0].as_object().at("seq")) == 1);
+    CHECK(number(page_one.at("injections").as_array()[1].as_object().at("seq")) == 2);
+    CHECK(jstr(page_one.at("injections").as_array()[0].as_object().at("injection_id")) ==
+          first_id);
+    CHECK(page_one.at("truncated").as_bool());
+    auto page_two = body_at(api.get(api.director_path(session, "injections") +
+                                        "?limit=2&after_seq=2",
+                                    "da-read"),
+                            200);
+    REQUIRE(page_two.at("injections").as_array().size() == 2);
+    CHECK(number(page_two.at("injections").as_array()[0].as_object().at("seq")) == 3);
+    CHECK(number(page_two.at("injections").as_array()[1].as_object().at("seq")) == 4);
+    CHECK_FALSE(page_two.at("truncated").as_bool());
+    auto page_empty = body_at(api.get(api.director_path(session, "injections") +
+                                          "?after_seq=99",
+                                     "da-read"),
+                              200);
+    CHECK(page_empty.at("injections").as_array().empty());
+    CHECK_FALSE(page_empty.at("truncated").as_bool());
+
+    auto recalls_one = body_at(api.get(api.director_path(session, "recalls") + "?limit=1",
+                                       "da-read"),
+                               200);
+    REQUIRE(recalls_one.at("recalls").as_array().size() == 1);
+    CHECK(number(recalls_one.at("recalls").as_array()[0].as_object().at("target_seq")) == 3);
+    CHECK(recalls_one.at("truncated").as_bool());
+    auto recalls_two = body_at(api.get(api.director_path(session, "recalls") +
+                                           "?limit=1&after_seq=3",
+                                       "da-read"),
+                               200);
+    REQUIRE(recalls_two.at("recalls").as_array().size() == 1);
+    CHECK(number(recalls_two.at("recalls").as_array()[0].as_object().at("target_seq")) == 5);
+    CHECK_FALSE(recalls_two.at("truncated").as_bool());
+    require_error(api.get(api.director_path(session, "injections") + "?limit=0", "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "injections") + "?limit=257",
+                          "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "injections") + "?after_seq=0",
+                          "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "recalls") + "?after_seq=abc",
+                          "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "injections"), "da-reply"), 403,
+                  "insufficient_scope");
+    require_error(api.get(api.director_path(session, "injections"), "db-read"), 403,
+                  "director.permission_denied");
+
+    // A world grant with read+director lets the other principal write and read; revoking
+    // the grant denies immediately in the next request transaction.
+    const auto grant_id = api.grant_role(api.other, "http_director",
+                                         w::perm_read_world | w::perm_director);
+    auto other_inject = body_at(api.post(api.director_path(session, "inject"),
+                                         DirectorApiFixture::inject_body("narration", "by other",
+                                                                         pg->next_id<CommandId>()),
+                                         "db-admin"),
+                                201);
+    CHECK(number(effect_of(other_inject).at("injection").as_object().at("seq")) == 5);
+    CHECK(jstr(effect_of(other_inject).at("injection").as_object().at("actor")) ==
+          api.other.str());
+    REQUIRE(api.get(api.director_path(session), "db-read").result_int() == 200);
+    api.revoke_grant(grant_id);
+    require_error(api.get(api.director_path(session), "db-read"), 403,
+                  "director.permission_denied");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>()),
+                           "db-admin"),
+                  403, "director.permission_denied");
+
+    // Read-only world grant can read but never write.
+    api.grant_role(api.other, "http_reader", w::perm_read_world);
+    REQUIRE(api.get(api.director_path(session), "db-read").result_int() == 200);
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>()),
+                           "db-admin"),
+                  403, "director.permission_denied");
+}
+
+TEST_CASE("Director HTTP sealed sessions, restart replay and lifecycle gating",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId sealed = api.seed_session(2, true);
+    const SessionId session = api.seed_session(4);
+
+    // Sealed branch: auditable read, every mutation rejected.
+    auto sealed_state = body_at(api.get(api.director_path(sealed), "da-read"), 200);
+    CHECK_FALSE(director_of(sealed_state).at("initialized").as_bool());
+    for (const auto& [op, body] : std::vector<std::pair<const char*, bj::object>>{
+             {"pause", DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>())},
+             {"resume", DirectorApiFixture::command_body(pg->next_id<CommandId>())},
+             {"step", DirectorApiFixture::step_body(1, pg->next_id<CommandId>())},
+             {"rate", DirectorApiFixture::rate_body(2.0, pg->next_id<CommandId>())},
+             {"inject", DirectorApiFixture::inject_body("narration", "late",
+                                                        pg->next_id<CommandId>())},
+             {"recall", DirectorApiFixture::recall_body(1, std::nullopt,
+                                                        pg->next_id<CommandId>())},
+         }) {
+        require_error(api.post(api.director_path(sealed, op), body, "da-admin"), 409,
+                      "director.session_sealed");
+    }
+
+    // Persist state/directives, then restart the server and both authorities.
+    const CommandId pause_cmd = pg->next_id<CommandId>();
+    const auto pause_body = DirectorApiFixture::pause_body("autonomy", pause_cmd);
+    REQUIRE(api.post(api.director_path(session, "pause"), pause_body, "da-admin")
+                .result_int() == 200);
+    const CommandId inject_cmd = pg->next_id<CommandId>();
+    const auto inject_body =
+        DirectorApiFixture::inject_body("narration", "keep across restart", inject_cmd);
+    auto injected = body_at(api.post(api.director_path(session, "inject"), inject_body,
+                                     "da-admin"),
+                            201);
+    const std::string injection_id =
+        jstr(effect_of(injected).at("injection").as_object().at("injection_id"));
+    const CommandId recall_cmd = pg->next_id<CommandId>();
+    const auto recall_body = DirectorApiFixture::recall_body(3, "note", recall_cmd);
+    REQUIRE(api.post(api.director_path(session, "recall"), recall_body, "da-admin")
+                .result_int() == 201);
+
+    api.restart();
+    auto state = body_at(api.get(api.director_path(session), "da-read"), 200);
+    const auto& director = director_of(state);
+    CHECK(director.at("initialized").as_bool());
+    CHECK(jstr(director.at("mode")) == "paused_autonomy");
+    CHECK(number(director.at("injections_total")) == 1);
+    CHECK(number(director.at("recalls_total")) == 1);
+    CHECK(number(director.at("revision")) == 3);
+    auto injections = body_at(api.get(api.director_path(session, "injections"), "da-read"),
+                              200);
+    REQUIRE(injections.at("injections").as_array().size() == 1);
+    const auto& inj_row = injections.at("injections").as_array()[0].as_object();
+    CHECK(jstr(inj_row.at("injection_id")) == injection_id);
+    CHECK(jstr(inj_row.at("text")) == "keep across restart");
+    auto recalls = body_at(api.get(api.director_path(session, "recalls"), "da-read"), 200);
+    REQUIRE(recalls.at("recalls").as_array().size() == 1);
+    CHECK(number(recalls.at("recalls").as_array()[0].as_object().at("target_seq")) == 3);
+
+    auto replay_inject = body_at(api.post(api.director_path(session, "inject"), inject_body,
+                                          "da-admin"),
+                                 200);
+    CHECK(replay_inject.at("replayed").as_bool());
+    CHECK(jstr(effect_of(replay_inject).at("injection").as_object().at("injection_id")) ==
+          injection_id);
+    auto replay_pause = body_at(api.post(api.director_path(session, "pause"), pause_body,
+                                         "da-admin"),
+                                200);
+    CHECK(replay_pause.at("replayed").as_bool());
+    CHECK(number(effect_of(replay_pause).at("revision")) == 3);
+    auto replay_recall = body_at(api.post(api.director_path(session, "recall"), recall_body,
+                                          "da-admin"),
+                                 200);
+    CHECK(replay_recall.at("replayed").as_bool());
+    CHECK(number(effect_of(replay_recall).at("recall").as_object().at("target_seq")) == 3);
+
+    // Frozen world rejects writes but stays readable; archived stays readable too.
+    api.set_lifecycle("frozen");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("full", pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.lifecycle_denied");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("ambient", "held",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.lifecycle_denied");
+    REQUIRE(api.get(api.director_path(session), "da-read").result_int() == 200);
+    api.set_lifecycle("archived");
+    require_error(api.post(api.director_path(session, "resume"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.lifecycle_denied");
+    REQUIRE(api.get(api.director_path(session), "da-read").result_int() == 200);
+}
+
+TEST_CASE("Director HTTP without a store fails closed (director.unavailable)",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, false};
+    const SessionId session = api.seed_session(1);
+
+    require_error(api.get(api.director_path(session), "da-read"), 503,
+                  "director.unavailable");
+    require_error(api.get(api.director_path(session, "injections"), "da-read"), 503,
+                  "director.unavailable");
+    require_error(api.get(api.director_path(session, "recalls"), "da-read"), 503,
+                  "director.unavailable");
+    require_error(api.post(api.director_path(session, "pause"),
+                           DirectorApiFixture::pause_body("autonomy", pg->next_id<CommandId>()),
+                           "da-admin"),
+                  503, "director.unavailable");
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("narration", "x",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  503, "director.unavailable");
+    require_error(api.post(api.director_path(session, "recall"),
+                           DirectorApiFixture::recall_body(1, std::nullopt,
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  503, "director.unavailable");
+    // Scope gates stay ahead of store availability.
+    require_error(api.get(api.director_path(session), "da-reply"), 403, "insufficient_scope");
+}
