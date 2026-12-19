@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-20。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.8 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-20。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.9 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -87,6 +87,22 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **回归与脚本**：完整 Release CTest 18/18（320.56 s，仅保留既有 1 个 OS 符号链接权限跳过）通过；运行角色脚本 7/7（真实 PG，要求迁移 23）通过；逻辑恢复 9/9（真实演练迁移 1–23、4 张导演表空表、全行/schema/sequence 对比与负例）通过。
 - 尚未覆盖：导演状态的运行时消费/执行器、世界级/多会话批量暂停、注入转记忆、召回对模型输出的实时影响、导演命令订阅推送与性能基准；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-20 F4++ 订阅/权益装配实施记录
+
+本切片新增租户级订阅意图账本与有序翻译对账面，把订阅生命周期幂等翻译为既有预算根授信/降级命令；预算仍是唯一额度权威，不双记账、不新建 Cell 流。决策与接口契约见 07 §8.1.9（`D-ENT-1..4`），路线见 08。
+
+- 新增 `src/entitlement` 纯领域（`Oly::core`+`Oly::cell`+`Oly::budget`）与 `src/entitlement_pg` PostgreSQL 适配器；新增迁移 `schema/0024_entitlement.sql`（3 张权威表 + 6 个触发器，要求迁移 23），只新增不改写历史迁移。
+- 订阅按 `(tenant, unit, subscriber)` 唯一，`subscription_id` 由首次 `subscribe` 的完整 `CommandKey` 域分离派生；`subscribe` 创建 active rev1，已取消订阅复用同一 `subscription_id` 重新激活并替换 plan/amount/period；`upgrade`/`downgrade` 仅 active 且额度严格增/减（≥1），分别生成差额 grant/downgrade 翻译；`cancel` 为 active→cancelled 终态并生成全额 downgrade 翻译；每次变更 `revision+1`，`applied_revision` 仅按连续已应用翻译推进。
+- 每次订阅变更同事务写订阅头、一条 pending 不可变翻译（动作/金额/账期/操作者/原命令 ID 与摘要/确定性 `budget_command`）与幂等回执；同命令同摘要重放返回当前头 + 原翻译并 `replayed=true`，异摘要/动作/操作者 `entitlement.identity_conflict`，COMMIT 无确定回复 `entitlement.commit_unknown` → `cell::UnknownCommit`；数据库触发器拒绝身份列改写、跳修订、非法迁移、无证据/跳序进度推进、翻译终态改写与删除/截断。
+- 确定性预算命令：`budget_command` 高 6 字节时间戳沿用原订阅命令（保持签发窗口），后 10 字节由 `oly.entitlement.budget-command.v1` 对翻译 ID、动作与原命令哈希派生；预算 resource 用 `budget_control_stream_id(tenant)`、action 为 `budget.grant`/`budget.downgrade`、principal 为原订阅命令操作者；grant 的 `source_ref` 为 `entitlement:<subscription-ulid>:<revision>`。
+- 对账 `apply` 不是 `CommandKey` 命令，按翻译逐条幂等：`prepare` 每订阅只选最早未应用的一条（按 `translation_id` 升序，`limit` 1..32，`retry_blocked` 把 blocked 重置为 pending 并清错误码），服务层逐条签发预算命令调用 `BudgetStore::grant_budget`/`downgrade_budget`；成功记录 `budget_entry_id` 并推进 `applied_revision`；确定拒绝把翻译记 blocked + 机器错误码（如 `budget.permission_denied`、`budget.insufficient_available`、`budget.period_state_conflict`）；预算 `budget.commit_unknown` 保持 pending 并报告 `unknown`；预算成功但记录完成失败/不确定同样可重试，下次以同一预算命令重放不重复入账。锁序为订阅行 `FOR UPDATE` → 翻译行 `FOR UPDATE` → 插入。
+- 权限不另建角色表：通过公开 `BudgetStore::effective_permissions` 复用租户预算治理（读需预算 `read`，订阅写与 apply 需预算 `manage_periods`，owner 隐式）；翻译执行时预算事务再按记录的操作者校验当前权限，撤销后翻译 blocked 为 `budget.permission_denied`，恢复后 `retry_blocked` 可入账。
+- 接入 `CellService`（`entitlement_store` 选项）、`api::CellGateway`（可选虚函数默认 fail closed）、`CellServiceGateway`、`server.cpp` REST 路由与 `server_main` 的 `OLY_ENTITLEMENT_DSN`/`OLY_ENTITLEMENT_POOL_SIZE`（1..16，默认 4，需同时配置 `OLY_BUDGET_DSN`）显式 opt-in；未配置任一时 fail closed 为 `entitlement.unavailable`。路由：`POST|GET /v1/cell/entitlement/subscriptions`、`GET .../subscriptions/{subscription}`、`POST .../subscriptions/{subscription}/upgrade|downgrade|cancel`、`GET .../subscriptions/{subscription}/translations`、`GET /v1/cell/entitlement/translations?status=&limit=&after_translation=`、`POST /v1/cell/entitlement/translations/apply`；写/apply 用 admin scope、读用 read scope；命令响应 201 新建/200 重放，apply 返回 `applied/blocked/unknown/truncated/items`。
+- 脚本兼容：`provision_postgres_runtime_role.py` 门禁提升到迁移 24（`0024_entitlement`），订阅/翻译表 SELECT/INSERT/UPDATE 且无 DELETE，命令回执仅 SELECT/INSERT，三表均拒绝 DELETE/TRUNCATE；`verify_postgres_logical_backup.py` 预期迁移 1–24 与 3 张权益表空表核对；对应单元与真实 PG 脚本测试同步更新。
+- **定向验证**：纯领域 `[entitlement]` 8 个用例/329 条断言通过（词汇/边界、确定性 ID 与预算命令、摘要字段敏感性、四类请求与行形状校验、生命周期迁移表）；真实 PostgreSQL `[integration][cell_pg][entitlement]` 5 个用例/1101 条断言通过（迁移 0024 门禁与 3 表/6 触发器、完整订阅生命周期与重放/冲突/重激活、翻译有序应用/blocked/retry_blocked/分页、并发完成与并发升级/降级串行化、直接 SQL 篡改与截断拒绝）；真实 HTTP+PG `[integration][api][cell][entitlement]` 3 个用例/647 条断言通过（grant→upgrade→downgrade→cancel→reactivate 根 limit 与 usage `reconciled` 对账、重放/冲突、预算治理授权/撤销后 blocked/恢复后 retry_blocked、scope 门禁、输入校验/错误映射、分页、未装配 fail closed）。
+- **回归与脚本**：完整 Release CTest 18/18（325.26 s）通过（首轮发现测试以 ULID 字符串比较分页游标，而仓库 Crockford 编码非字节序保序，改为解析后比较 ULID 字节序并复验通过）；运行角色脚本 7/7（真实 PG，要求迁移 24）通过；逻辑恢复 9/9（真实演练迁移 1–24、3 张权益表空表核对、全行/schema/sequence 对比与负例）通过。
+- 尚未覆盖：角色授予随订阅自动翻译、支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度与订阅实时推送；本切片不改变 N2–N5 未完成状态。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -100,6 +116,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | F4+ · 跨子树划拨/预留审计/报表 | schema 0022、`transfer`/`list_reservations`/`period_report`、HTTP `transfers`/`reservations`/`report` 与 `budget_reclaimable` 修正已落地并验收：`[budget]` 19/973、真实 PG 13/3105、HTTP 3/823；完整 CTest 18/18（316.90 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–22） | 跨 Cell 搬迁/导入导出协议、订阅/权益装配、预留到期后台收束、预算容量/性能基准；不影响 N2–N5 未完成状态 |
 | F5 · 时间线/谱系分支/切点 | `src/timeline`、schema 0021、`src/timeline_pg`、CellService/HTTP 与 F3 记忆 `include_ancestors` 已落地并定向验收：`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956；完整 CTest 18/18（174.14 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–21） | 内容级 checkpoint/跨分区 fork、切点 GC/保留到期、实时订阅与性能基准；不影响 N2–N5 未完成状态 |
 | F5+ · 持久导演控制面 | `src/director`、schema 0023（4 表/10 触发器）、`src/director_pg`、CellService/Gateway/HTTP 与 `OLY_DIRECTOR_DSN` opt-in 已落地并定向验收：`[director]` 9/419、真实 PG 7/1811、HTTP 4/987；完整 CTest 18/18（320.56 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–23） | 导演运行时消费/执行器、世界级/多会话批量暂停、注入转记忆、召回实时影响、命令订阅推送与性能基准；不影响 N2–N5 未完成状态 |
+| F4++ · 订阅/权益装配 | `src/entitlement`、schema 0024（3 表/6 触发器）、`src/entitlement_pg`、CellService/Gateway/HTTP 与 `OLY_ENTITLEMENT_DSN` opt-in 已落地并定向验收：`[entitlement]` 8/329、真实 PG 5/1101、HTTP 3/647；完整 CTest 18/18（325.26 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–24） | 角色授予翻译、支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度与订阅实时推送；不影响 N2–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
@@ -139,6 +156,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `8c8232b` | F4++ 订阅/权益装配：schema 0024（3 表/6 触发器）、`src/entitlement` 纯领域、`src/entitlement_pg`、确定性预算命令派生与有序翻译对账 `apply`、预算治理权限复用、CellService/CellGateway/CellServiceGateway/HTTP `/v1/cell/entitlement/...`、`OLY_ENTITLEMENT_DSN`/`OLY_ENTITLEMENT_POOL_SIZE` opt-in；`[entitlement]` 8/329、真实 PG 5/1101、HTTP 3/647、Release CTest 18/18（325.26 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–24）。角色授予翻译、支付/发票/按量计价、后台自动对账与订阅实时推送仍缺 |
 | `029b1d3` | F5+ 持久导演控制面：schema 0023（4 表/10 触发器）、`src/director` 纯领域、`src/director_pg`、CellService/CellGateway/CellServiceGateway/HTTP 导演读写路由、世界 `perm_director` 权限位、`OLY_DIRECTOR_DSN`/`OLY_DIRECTOR_POOL_SIZE` opt-in；`[director]` 9/419、真实 PG 7/1811、HTTP 4/987、Release CTest 18/18（320.56 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–23）。导演运行时消费/执行器、批量暂停、注入转记忆、订阅推送与性能基准仍缺 |
 | `c80849d` | F4 边界增量：schema 0022（扩宽分录 kind 约束 + 预留审计索引）、`budget.transfer` 不相交非根子树划拨（`transfer_out`/`transfer_in`、同父净零/跨父双父行移动）、预留键集审计列表、账期对账报表（总账 + 逐节点增量/最新快照核对）、`budget_reclaimable` 修正为节点可用余额、CellService/Gateway/HTTP `transfers|reservations|report`；`[budget]` 19/973、真实 PG 13/3105、HTTP 3/823、Release CTest 18/18（316.90 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–22）。跨 Cell 搬迁/导入导出、订阅/权益装配、预留到期收束与性能基准仍缺 |
 | `5af6884` | F5 持久时间线/谱系分支/切点：schema 0021（4 表/9 触发器）、`src/timeline` 纯领域、`src/timeline_pg`、CellService/HTTP、F3 记忆 `include_ancestors` 祖先可见性；`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956、Release CTest 18/18（174.14 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–21）。内容级 checkpoint/跨分区 fork、持久导演暂停/调速/注入/撤回、切点 GC/保留到期与性能基准仍缺 |
