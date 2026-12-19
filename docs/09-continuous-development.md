@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-20。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1/§8.1.2/§8.1.3 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-20。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.8 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -72,6 +72,21 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **回归与脚本**：完整 Release CTest 18/18（316.90 s）通过，保留既有 1 个 OS 符号链接权限跳过（`test_task_handoff_spool`）；运行角色脚本 7/7（真实 PG，要求迁移 22）通过；逻辑恢复 9/9（真实演练迁移 1–22、8 张预算表空表、全行/schema/sequence 对比与负例，46.155 s）通过。首轮全量中新增 PG 用例把两条并发预留 ID 的期望顺序写死为调用顺序，实际按 `reservation_id` 键序返回，已改为按 ULID 排序期望值后复验通过。
 - 尚未覆盖：跨 Cell 搬迁/导入导出协议、订阅/权益到根授信与角色授予的正式装配、预留到期后台收束、预算容量/性能基准；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-20 持久导演控制面实施记录
+
+本切片为持久会话谱系增加权威导演控制面，补齐 F5 之后的“导演暂停/恢复/单步/调速/注入/召回”持久命令与读面；不新建 Cell 流、不改写会话事实流和时间线协议、不引入外部效果执行器。决策与接口契约见 07 §8.1.8（`D-DIR-1..4`），路线见 08。
+
+- 新增 `src/director` 纯领域（`Oly::core`+`Oly::cell`+`Oly::world`+`Oly::timeline`）与 `src/director_pg` PostgreSQL 适配器；新增迁移 `schema/0023_director.sql`（4 张权威表 + 10 个触发器，要求迁移 22），仅新增版本不改写历史迁移。
+- 导演作用域固定为 `(tenant, world, session)` 并绑定既有 `lineage_sessions`：状态 `running`/`paused_autonomy`/`paused_full`（仅暂停态可 `step` 1..16、`paused_autonomy→paused_full` 单向升级、`paused_full→paused_autonomy` 非法、`resume` 回 `running`），Q16.16 倍率 `0.25..16`（默认 1.0）；未初始化会话读面返回规范默认视图（`initialized=false`、`revision=0`、`running`、65536、时间戳 null）且不物化行，首次写才建行（`revision=1`）；修订/计数有 signed int64 上界，溢出返回 `director.revision_exhausted`/`director.amount_overflow`。
+- 注入按每会话 `injection_seq` 从 1 追加（UTF-8 ≤16 KiB、拒绝 NUL/C0 控制字符（TAB/LF/CR 除外）与 DEL、`narration`/`ambient`）；召回按 `(scope, session, target_seq)` 唯一标记已提交前缀（`target_seq ≤ committed_seq`，未来目标 `director.target_not_committed`，重复 `director.already_recalled`，`reason` 可空 printable ASCII ≤256），二者不可变追加、不删事实、不改水位；读面按键集分页（`limit` 1..256、默认 64、`after_seq` 独占游标、`truncated`）。
+- 世界权限模型新增 `perm_director = bit14`：导演写要求 `perm_director`、读要求 `perm_read_world`（owner 隐式全权，非 owner 按未撤销未过期授权联合固定角色 revision 计算，撤销即时生效）；世界 `frozen`/`archived` 拒写（`director.lifecycle_denied`）但保留读取；封存（sealed）时间线会话拒绝全部导演写（`director.session_sealed`）但状态/注入/召回与命令重放可审计读取。
+- 六类命令 `director.pause/resume/step/set_rate/inject/recall` 复用 `CommandKey` + 规范摘要 + 幂等回执 + `UnknownCommit`：resource 位使用按 `(tenant, world)` 域分离派生的 `director_control_resource`（非 Cell 流，不写流头/事实/ACL 镜像）；注入/召回 ID 由完整 `CommandKey` 域分离 SHA-256 前 16 字节派生；同命令同摘要重放返回当前 head + 原证据并 `replayed=true`，异摘要 `director.identity_conflict`，COMMIT 无确定回复 `director.commit_unknown` 由服务层映射 `cell::UnknownCommit`；事务锁序世界 `FOR SHARE` → 回执 → 会话 `FOR UPDATE` → 状态/注入/召回/回执。
+- 接入 `CellService`（`director_store` 选项）、`api::CellGateway`（可选虚函数默认 fail closed）、`CellServiceGateway`、`server.cpp` REST 路由与 `server_main` 的 `OLY_DIRECTOR_DSN`/`OLY_DIRECTOR_POOL_SIZE`（1..16，默认 4）显式 opt-in；路由为 `GET .../timeline/sessions/{session}/director[/injections|/recalls]`（read scope）与 `POST .../director/pause|resume|step|rate|inject|recall`（admin scope，事务内再校验世界权限），首次 201、重放 200，未配置时 fail closed 为 `director.unavailable`/`cell.unsupported`；新区块由 `status_for` 映射 400/403/404/409/503。
+- 脚本兼容：`provision_postgres_runtime_role.py` 门禁提升到迁移 23（`0023_director`），4 张导演表默认仅 SELECT/INSERT/UPDATE 且无 DELETE，注入/召回/命令三张追加表撤销 UPDATE 并拒绝全部 DELETE/TRUNCATE；`verify_postgres_logical_backup.py` 预期迁移 1–23 与 4 张导演表空表核对；对应单元与真实 PG 脚本测试同步更新。
+- **定向验证**：纯领域 `[director]` 9 个用例/419 条断言通过（边界与 Q16.16、注入文本 UTF-8 安全编码/召回 reason、确定性 ID 与六类规范摘要敏感性、请求/结构校验含 digest 不符 `director.identity_conflict`、模式状态机、step/rate/计数与 int64 上界溢出）；真实 PostgreSQL `[integration][cell_pg][director]` 7 个用例/1811 条断言通过（迁移 0023 门禁与 4 表/10 触发器、未初始化默认读不物化、缺会话/世界/无权限、完整生命周期与重放/冲突/跨会话 identity conflict、注入/召回不可变与重复/未来目标/分页截断、动态授权与撤销、冻结/归档拒写可读、封存拒写可读可重放、重启读回、直接 SQL 篡改拒绝、双连接并发在会话行锁上串行化且计数/修订单调）；真实 HTTP+PG `[integration][api][cell][director]` 4 个用例/987 条断言通过（默认读、scope 与权限拒绝、参数/错误映射、分页、动态授权撤销、封存六种写全 409、重启读回与重放、冻结/归档、未装配 503 且 scope 检查先于可用性）。
+- **回归与脚本**：完整 Release CTest 18/18（320.56 s，仅保留既有 1 个 OS 符号链接权限跳过）通过；运行角色脚本 7/7（真实 PG，要求迁移 23）通过；逻辑恢复 9/9（真实演练迁移 1–23、4 张导演表空表、全行/schema/sequence 对比与负例）通过。
+- 尚未覆盖：导演状态的运行时消费/执行器、世界级/多会话批量暂停、注入转记忆、召回对模型输出的实时影响、导演命令订阅推送与性能基准；本切片不改变 N2–N5 未完成状态。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -83,7 +98,8 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
 | F4 · 预算会计与治理 | `src/budget` 纯领域、schema 0020、`src/budget_pg`、CellService/HTTP 已落地并定向验收：`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538；脚本 7/7 + 逻辑恢复 9/9（迁移 1–20） | 跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束、性能基准；不影响 N2–N5 未完成状态 |
 | F4+ · 跨子树划拨/预留审计/报表 | schema 0022、`transfer`/`list_reservations`/`period_report`、HTTP `transfers`/`reservations`/`report` 与 `budget_reclaimable` 修正已落地并验收：`[budget]` 19/973、真实 PG 13/3105、HTTP 3/823；完整 CTest 18/18（316.90 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–22） | 跨 Cell 搬迁/导入导出协议、订阅/权益装配、预留到期后台收束、预算容量/性能基准；不影响 N2–N5 未完成状态 |
-| F5 · 时间线/谱系分支/切点 | `src/timeline`、schema 0021、`src/timeline_pg`、CellService/HTTP 与 F3 记忆 `include_ancestors` 已落地并定向验收：`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956；完整 CTest 18/18（174.14 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–21） | 内容级 checkpoint/跨分区 fork、持久导演暂停/调速/注入/撤回、切点 GC/保留到期、实时订阅与性能基准；不影响 N2–N5 未完成状态 |
+| F5 · 时间线/谱系分支/切点 | `src/timeline`、schema 0021、`src/timeline_pg`、CellService/HTTP 与 F3 记忆 `include_ancestors` 已落地并定向验收：`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956；完整 CTest 18/18（174.14 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–21） | 内容级 checkpoint/跨分区 fork、切点 GC/保留到期、实时订阅与性能基准；不影响 N2–N5 未完成状态 |
+| F5+ · 持久导演控制面 | `src/director`、schema 0023（4 表/10 触发器）、`src/director_pg`、CellService/Gateway/HTTP 与 `OLY_DIRECTOR_DSN` opt-in 已落地并定向验收：`[director]` 9/419、真实 PG 7/1811、HTTP 4/987；完整 CTest 18/18（320.56 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–23） | 导演运行时消费/执行器、世界级/多会话批量暂停、注入转记忆、召回实时影响、命令订阅推送与性能基准；不影响 N2–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |
@@ -123,6 +139,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `029b1d3` | F5+ 持久导演控制面：schema 0023（4 表/10 触发器）、`src/director` 纯领域、`src/director_pg`、CellService/CellGateway/CellServiceGateway/HTTP 导演读写路由、世界 `perm_director` 权限位、`OLY_DIRECTOR_DSN`/`OLY_DIRECTOR_POOL_SIZE` opt-in；`[director]` 9/419、真实 PG 7/1811、HTTP 4/987、Release CTest 18/18（320.56 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–23）。导演运行时消费/执行器、批量暂停、注入转记忆、订阅推送与性能基准仍缺 |
 | `c80849d` | F4 边界增量：schema 0022（扩宽分录 kind 约束 + 预留审计索引）、`budget.transfer` 不相交非根子树划拨（`transfer_out`/`transfer_in`、同父净零/跨父双父行移动）、预留键集审计列表、账期对账报表（总账 + 逐节点增量/最新快照核对）、`budget_reclaimable` 修正为节点可用余额、CellService/Gateway/HTTP `transfers|reservations|report`；`[budget]` 19/973、真实 PG 13/3105、HTTP 3/823、Release CTest 18/18（316.90 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–22）。跨 Cell 搬迁/导入导出、订阅/权益装配、预留到期收束与性能基准仍缺 |
 | `5af6884` | F5 持久时间线/谱系分支/切点：schema 0021（4 表/9 触发器）、`src/timeline` 纯领域、`src/timeline_pg`、CellService/HTTP、F3 记忆 `include_ancestors` 祖先可见性；`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956、Release CTest 18/18（174.14 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–21）。内容级 checkpoint/跨分区 fork、持久导演暂停/调速/注入/撤回、切点 GC/保留到期与性能基准仍缺 |
 | `a41a57f` | F4 预算会计与治理：schema 0020（8 表/21 触发器）、`src/budget` 纯领域、`src/budget_pg`、CellService/HTTP、账期关闭结转/预算树/预留结算/不可变分录与用量对账/租户预算治理；`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538、Release CTest 18/18（162.79 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–20）。跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束与性能基准仍缺 |
