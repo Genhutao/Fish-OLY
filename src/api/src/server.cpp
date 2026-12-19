@@ -5223,6 +5223,39 @@ unsigned status_for(const Error& e) {
         e.code == "budget.serialization_failure") {
         return 503;
     }
+    // ── F5 persistent timeline / lineage ───────────────────────────────────
+    if (e.code.starts_with("timeline.invalid") || e.code == "timeline.chain_invalid") {
+        return 400;
+    }
+    if (e.code == "timeline.permission_denied" || e.code == "timeline.delegation_denied" ||
+        e.code == "timeline.reader_denied") {
+        return 403;
+    }
+    if (e.code == "timeline.not_found" || e.code == "timeline.session_not_found" ||
+        e.code == "timeline.parent_not_found" || e.code == "timeline.source_not_found" ||
+        e.code == "timeline.cutpoint_not_found" || e.code == "timeline.pin_not_found") {
+        return 404;
+    }
+    if (e.code == "timeline.identity_conflict" || e.code == "timeline.watermark_invalid" ||
+        e.code == "timeline.fork_offset_invalid" || e.code == "timeline.node_deep" ||
+        e.code == "timeline.session_sealed" || e.code == "timeline.root_immutable" ||
+        e.code == "timeline.session_exists" || e.code == "timeline.cutpoint_exists" ||
+        e.code == "timeline.cutpoint_not_committed" ||
+        e.code == "timeline.cutpoint_canon_mismatch" || e.code == "timeline.pin_exists" ||
+        e.code == "timeline.pin_released" || e.code == "timeline.pin_immutable" ||
+        e.code == "timeline.cutpoint_immutable" || e.code == "timeline.command_immutable" ||
+        e.code == "timeline.replay_unavailable" || e.code == "timeline.truncate_denied" ||
+        e.code.starts_with("timeline.node_")) {
+        return 409;
+    }
+    if (e.code == "timeline.unavailable" || e.code == "timeline.unsupported" ||
+        e.code == "timeline.lineage_unavailable" ||
+        e.code == "timeline.schema_upgrade_required" ||
+        e.code == "timeline.storage_unavailable" || e.code == "timeline.storage_error" ||
+        e.code == "timeline.commit_unknown" || e.code == "timeline.pool_exhausted" ||
+        e.code == "timeline.timeout" || e.code == "timeline.serialization_failure") {
+        return 503;
+    }
     return 503;
 }
 
@@ -6075,6 +6108,118 @@ http::response<http::string_body> budget_command_response(const char* state,
     body["tenant"] = tenant.str();
     body["effect"] = std::move(effect);
     return json_res(status, std::move(body));
+}
+
+// ── F5 persistent timeline request helpers ─────────────────────────────────
+// The world comes from the path and the tenant from the assembly; neither is ever read
+// from a body/query. Session/cutpoint/pin segments are ULIDs; no percent-decoding applies.
+Result<SessionId> timeline_session_path(const std::string_view text) {
+    return parse_path_id<SessionId>(text, "session");
+}
+
+Result<timeline::TimelineCutId> timeline_cut_path(const std::string_view text) {
+    return parse_path_id<timeline::TimelineCutId>(text, "cutpoint");
+}
+
+Result<timeline::TimelinePinId> timeline_pin_path(const std::string_view text) {
+    return parse_path_id<timeline::TimelinePinId>(text, "retention pin");
+}
+
+// Explicit timestamps/watermarks are non-negative integers. Absence stays distinguishable
+// from an invalid value so a malformed body is a 400, never a silent default.
+Result<std::uint64_t> timeline_u64_field(const bj::object& body, const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) {
+        return unexpected(err("timeline.invalid_request",
+                              std::string{key} + " is required"));
+    }
+    const auto parsed = i64_field(body, key);
+    if (!parsed || *parsed < 0) {
+        return unexpected(err("timeline.invalid_request",
+                              std::string{key} + " must be a non-negative integer"));
+    }
+    return static_cast<std::uint64_t>(*parsed);
+}
+
+Result<std::optional<bool>> timeline_bool_field(const bj::object& body, const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) return std::optional<bool>{};
+    if (!value->is_bool()) {
+        return unexpected(err("timeline.invalid_request",
+                              std::string{key} + " must be a boolean"));
+    }
+    return std::optional<bool>{value->as_bool()};
+}
+
+Result<std::optional<SessionId>> timeline_session_field(const bj::object& body,
+                                                        const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) return std::optional<SessionId>{};
+    const auto parsed = id_field<SessionId>(body, key);
+    if (!parsed || parsed->is_nil()) {
+        return unexpected(err("timeline.invalid_session",
+                              std::string{key} + " must be a non-nil ULID"));
+    }
+    return std::optional<SessionId>{*parsed};
+}
+
+// ── F5 persistent timeline response helpers ────────────────────────────────
+bj::object timeline_node_json(const timeline::TimelineNode& node) {
+    bj::object out;
+    out["session"] = node.session.str();
+    if (node.parent) out["parent"] = node.parent->str();
+    else out["parent"] = nullptr;
+    out["fork_offset"] = node.fork_offset;
+    out["canon"] = node.canon.str();
+    out["committed_seq"] = node.committed_seq;
+    out["depth"] = static_cast<std::uint64_t>(node.depth);
+    out["sandbox"] = node.sandbox;
+    out["sealed"] = node.sealed;
+    out["state"] = timeline::timeline_node_state_name(timeline::timeline_node_state(node));
+    out["revision"] = node.revision;
+    out["created_at_ms"] = node.created_at_ms;
+    out["updated_at_ms"] = node.updated_at_ms;
+    return out;
+}
+
+bj::object timeline_cutpoint_json(const timeline::TimelineCutpoint& cutpoint) {
+    bj::object out;
+    out["cut_id"] = cutpoint.cut_id.str();
+    out["session"] = cutpoint.session.str();
+    out["cut_seq"] = cutpoint.cut_seq;
+    out["canon"] = cutpoint.canon.str();
+    out["schema_version"] = static_cast<std::uint64_t>(cutpoint.schema_version);
+    out["digest"] = cell_hex(cutpoint.digest.bytes);
+    out["pin_count"] = cutpoint.pin_count;
+    out["created_at_ms"] = cutpoint.created_at_ms;
+    return out;
+}
+
+http::response<http::string_body> timeline_command_response(const char* state,
+                                                            const bool replayed,
+                                                            cell::TenantId tenant,
+                                                            world::WorldId world,
+                                                            bj::object effect,
+                                                            const unsigned status = 200) {
+    bj::object body;
+    body["state"] = state;
+    body["replayed"] = replayed;
+    body["tenant"] = tenant.str();
+    body["world"] = world.str();
+    body["effect"] = std::move(effect);
+    return json_res(status, std::move(body));
+}
+
+// GET responses share the same state/tenant/world envelope; the payload key differs by
+// resource so a list is never confused with a single view.
+http::response<http::string_body> timeline_state_response(cell::TenantId tenant,
+                                                          world::WorldId world,
+                                                          bj::object payload) {
+    bj::object body = std::move(payload);
+    body["state"] = "ok";
+    body["tenant"] = tenant.str();
+    body["world"] = world.str();
+    return json_res(200, std::move(body));
 }
 
 } // namespace cell_http
@@ -7961,6 +8106,16 @@ awaitable<http::response<http::string_body>> handle_cell(
         request.subject = cell_http::query_text(query, "subject");
         request.predicate = cell_http::query_text(query, "predicate");
         request.object = cell_http::query_text(query, "object");
+        // F5 ancestor visibility is an explicit server-resolved switch: only 1/true are
+        // accepted, anything else is a validation error rather than a silent fallback.
+        if (const auto ancestors = cell_http::query_text(query, "include_ancestors");
+            ancestors) {
+            if (*ancestors != "1" && *ancestors != "true") {
+                co_return err_res(400, "validation_failed",
+                                  "include_ancestors must be 1 or true");
+            }
+            request.include_ancestors = true;
+        }
         const auto valid_at = cell_http::query_u64_checked(query, "valid_at_ms");
         if (valid_at.present && !valid_at.valid)
             co_return err_res(400, "validation_failed", "valid_at_ms is invalid");
@@ -9164,6 +9319,639 @@ awaitable<http::response<http::string_body>> handle_cell(
         response["permissions"] = static_cast<std::uint64_t>(effective.permissions);
         response["grants"] = std::move(grants);
         co_return json_res(200, std::move(response));
+    }
+
+    // ══ F5 persistent timeline / lineage ═══════════════════════════════════
+    // Prefix /v1/cell/worlds/{world}/timeline. tenant comes from the assembly, world from
+    // the path and actor/reader from the authenticated principal; none of those three is
+    // ever read from a body/query. Governance mutations (register root, discard, cutpoint
+    // create/pin/release) need admin scope, branch writes need reply and every read needs
+    // read; the timeline authority keeps no resource-level ACL of its own.
+    if (seg.size() >= 6 && seg[2] == "worlds" && seg[4] == "timeline") {
+        const auto timeline_world_id =
+            cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!timeline_world_id) {
+            co_return err_res(400, "validation_failed", timeline_world_id.error().message);
+        }
+        const world::WorldId timeline_world = *timeline_world_id;
+        const timeline::TimelineScope timeline_scope{*tenant, timeline_world};
+
+        // POST /v1/cell/worlds/{world}/timeline/sessions (register root; admin)
+        if (req.method() == http::verb::post && seg.size() == 6 && seg[5] == "sessions") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto session = cell_http::timeline_session_field(*body, "session");
+            if (!session || !session->has_value()) {
+                co_return err_res(400, "validation_failed",
+                                  "session must be a non-nil ULID");
+            }
+            const auto canon = cell_http::timeline_session_field(*body, "canon");
+            if (!canon || !canon->has_value()) {
+                co_return err_res(400, "validation_failed", "canon must be a non-nil ULID");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineRegisterRootRequest request;
+            request.scope = timeline_scope;
+            request.session = **session;
+            request.canon = **canon;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineNodeOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->register_timeline_root(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* node = std::get_if<timeline::TimelineNodeResult>(&*outcome)) {
+                bj::object effect = cell_http::timeline_node_json(node->node);
+                co_return cell_http::timeline_command_response(
+                    "committed", node->replayed, *tenant, timeline_world, std::move(effect),
+                    node->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/sessions (bounded node list; read)
+        if (req.method() == http::verb::get && seg.size() == 6 && seg[5] == "sessions") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            CellTimelineNodeListRequest request;
+            request.scope = timeline_scope;
+            request.reader = cred->principal;
+            if (const auto parent = cell_http::query_text(query, "parent"); parent) {
+                const auto parsed = SessionId::from_string(*parent);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "parent must be a non-nil ULID");
+                }
+                request.parent = *parsed;
+            }
+            if (const auto state = cell_http::query_text(query, "state"); state) {
+                const auto parsed = timeline::timeline_node_state_from_name(*state);
+                if (!parsed) {
+                    co_return err_res(400, "validation_failed",
+                                      "state must be active, sandbox or sealed");
+                }
+                request.state = *parsed;
+            }
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > timeline::max_timeline_node_page)) {
+                co_return err_res(400, "validation_failed", "limit must be 1..256");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            if (const auto after = cell_http::query_text(query, "after_session"); after) {
+                const auto parsed = SessionId::from_string(*after);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_session must be a non-nil ULID");
+                }
+                request.after_session = *parsed;
+            }
+            auto page = co_await impl.cell_offload<Result<timeline::TimelineNodePage>>(
+                [gateway, request]() { return gateway->list_timeline_nodes(request); });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                                  page->error().message);
+            }
+            bj::array nodes;
+            for (const auto& node : (**page).nodes) {
+                nodes.push_back(cell_http::timeline_node_json(node));
+            }
+            bj::object payload;
+            payload["nodes"] = std::move(nodes);
+            payload["truncated"] = (**page).truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/sessions/{session} (read)
+        if (req.method() == http::verb::get && seg.size() == 7 && seg[5] == "sessions") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            CellTimelineNodeReadRequest request;
+            request.scope = timeline_scope;
+            request.session = *session;
+            request.reader = cred->principal;
+            auto node = co_await impl.cell_offload<Result<timeline::TimelineNode>>(
+                [gateway, request]() { return gateway->get_timeline_node(request); });
+            if (!node) co_return err_res(503, node.error().code, node.error().message);
+            if (!node->has_value()) {
+                co_return err_res(cell_http::status_for(node->error()), node->error().code,
+                                  node->error().message);
+            }
+            bj::object payload;
+            payload["node"] = cell_http::timeline_node_json(**node);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/sessions/{session}/chain (read)
+        if (req.method() == http::verb::get && seg.size() == 8 && seg[5] == "sessions" &&
+            seg[7] == "chain") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            CellTimelineChainReadRequest request;
+            request.scope = timeline_scope;
+            request.viewer = *session;
+            request.reader = cred->principal;
+            auto chain = co_await impl.cell_offload<Result<timeline::TimelineChain>>(
+                [gateway, request]() { return gateway->get_timeline_chain(request); });
+            if (!chain) co_return err_res(503, chain.error().code, chain.error().message);
+            if (!chain->has_value()) {
+                co_return err_res(cell_http::status_for(chain->error()),
+                                  chain->error().code, chain->error().message);
+            }
+            bj::array nodes;
+            for (const auto& node : (**chain).nodes) {
+                nodes.push_back(cell_http::timeline_node_json(node));
+            }
+            bj::object payload;
+            payload["viewer"] = (**chain).viewer.str();
+            payload["nodes"] = std::move(nodes);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // POST .../sessions/{session}/advance (reply)
+        if (req.method() == http::verb::post && seg.size() == 8 && seg[5] == "sessions" &&
+            seg[7] == "advance") {
+            if (!cred->allows(api::kScopeReply))
+                co_return err_res(403, "insufficient_scope", "scope reply required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto committed_seq = cell_http::timeline_u64_field(*body, "committed_seq");
+            if (!committed_seq) {
+                co_return err_res(400, "validation_failed",
+                                  committed_seq.error().message);
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineAdvanceRequest request;
+            request.scope = timeline_scope;
+            request.session = *session;
+            request.committed_seq = *committed_seq;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineNodeOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->advance_timeline(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* node = std::get_if<timeline::TimelineNodeResult>(&*outcome)) {
+                bj::object effect = cell_http::timeline_node_json(node->node);
+                co_return cell_http::timeline_command_response(
+                    "committed", node->replayed, *tenant, timeline_world, std::move(effect));
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST .../sessions/{session}/forks and .../sandbox (reply)
+        if (req.method() == http::verb::post && seg.size() == 8 && seg[5] == "sessions" &&
+            (seg[7] == "forks" || seg[7] == "sandbox")) {
+            if (!cred->allows(api::kScopeReply))
+                co_return err_res(403, "insufficient_scope", "scope reply required");
+            const bool sandbox_route = seg[7] == "sandbox";
+            const auto parent = cell_http::timeline_session_path(seg[6]);
+            if (!parent) {
+                co_return err_res(400, "validation_failed", parent.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto fork_offset = cell_http::timeline_u64_field(*body, "fork_offset");
+            if (!fork_offset) {
+                co_return err_res(400, "validation_failed", fork_offset.error().message);
+            }
+            const auto new_session =
+                cell_http::timeline_session_field(*body, "new_session");
+            if (!new_session || !new_session->has_value()) {
+                co_return err_res(400, "validation_failed",
+                                  "new_session must be an explicit non-nil ULID");
+            }
+            const auto canon = cell_http::timeline_session_field(*body, "canon");
+            if (!canon) {
+                co_return err_res(400, "validation_failed", canon.error().message);
+            }
+            const auto sandbox_flag = cell_http::timeline_bool_field(*body, "sandbox");
+            if (!sandbox_flag) {
+                co_return err_res(400, "validation_failed", sandbox_flag.error().message);
+            }
+            if (sandbox_route && sandbox_flag->has_value() && !**sandbox_flag) {
+                co_return err_res(400, "validation_failed",
+                                  "sandbox must be true on the sandbox route");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineForkRequest request;
+            request.scope = timeline_scope;
+            request.parent = *parent;
+            request.fork_offset = *fork_offset;
+            request.new_session = **new_session;
+            request.canon = *canon;
+            request.sandbox = sandbox_route || (sandbox_flag->has_value() && **sandbox_flag);
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineNodeOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->fork_timeline(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* node = std::get_if<timeline::TimelineNodeResult>(&*outcome)) {
+                bj::object effect = cell_http::timeline_node_json(node->node);
+                co_return cell_http::timeline_command_response(
+                    sandbox_route ? "sandboxed" : "committed", node->replayed, *tenant,
+                    timeline_world, std::move(effect), node->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST .../sessions/{session}/rollback (reply)
+        if (req.method() == http::verb::post && seg.size() == 8 && seg[5] == "sessions" &&
+            seg[7] == "rollback") {
+            if (!cred->allows(api::kScopeReply))
+                co_return err_res(403, "insufficient_scope", "scope reply required");
+            const auto source = cell_http::timeline_session_path(seg[6]);
+            if (!source) {
+                co_return err_res(400, "validation_failed", source.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto to_seq = cell_http::timeline_u64_field(*body, "to_seq");
+            if (!to_seq) {
+                co_return err_res(400, "validation_failed", to_seq.error().message);
+            }
+            const auto new_session =
+                cell_http::timeline_session_field(*body, "new_session");
+            if (!new_session || !new_session->has_value()) {
+                co_return err_res(400, "validation_failed",
+                                  "new_session must be an explicit non-nil ULID");
+            }
+            const auto canon = cell_http::timeline_session_field(*body, "canon");
+            if (!canon) {
+                co_return err_res(400, "validation_failed", canon.error().message);
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineRollbackRequest request;
+            request.scope = timeline_scope;
+            request.source = *source;
+            request.to_seq = *to_seq;
+            request.new_session = **new_session;
+            request.canon = *canon;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineNodeOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->rollback_timeline(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* node = std::get_if<timeline::TimelineNodeResult>(&*outcome)) {
+                bj::object effect = cell_http::timeline_node_json(node->node);
+                co_return cell_http::timeline_command_response(
+                    "committed", node->replayed, *tenant, timeline_world, std::move(effect),
+                    node->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST .../sessions/{session}/discard (admin)
+        if (req.method() == http::verb::post && seg.size() == 8 && seg[5] == "sessions" &&
+            seg[7] == "discard") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto branch = cell_http::timeline_session_path(seg[6]);
+            if (!branch) {
+                co_return err_res(400, "validation_failed", branch.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineDiscardRequest request;
+            request.scope = timeline_scope;
+            request.branch = *branch;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineDiscardOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->discard_timeline(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* discarded = std::get_if<timeline::TimelineDiscardResult>(&*outcome)) {
+                bj::object effect;
+                effect["sealed_nodes"] = discarded->sealed_nodes;
+                co_return cell_http::timeline_command_response(
+                    "discarded", discarded->replayed, *tenant, timeline_world,
+                    std::move(effect));
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST /v1/cell/worlds/{world}/timeline/cutpoints (admin)
+        if (req.method() == http::verb::post && seg.size() == 6 && seg[5] == "cutpoints") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto session = cell_http::timeline_session_field(*body, "session");
+            if (!session || !session->has_value()) {
+                co_return err_res(400, "validation_failed",
+                                  "session must be a non-nil ULID");
+            }
+            const auto cut_seq = cell_http::timeline_u64_field(*body, "cut_seq");
+            if (!cut_seq) {
+                co_return err_res(400, "validation_failed", cut_seq.error().message);
+            }
+            const auto canon = cell_http::timeline_session_field(*body, "canon");
+            if (!canon || !canon->has_value()) {
+                co_return err_res(400, "validation_failed", "canon must be a non-nil ULID");
+            }
+            CellTimelineCutpointCreateRequest request;
+            request.scope = timeline_scope;
+            request.session = **session;
+            request.cut_seq = *cut_seq;
+            request.canon = **canon;
+            request.reason = cell_http::string_field(*body, "reason").value_or("");
+            if (const auto* version = cell_http::field(*body, "schema_version");
+                version != nullptr && !version->is_null()) {
+                const auto parsed = cell_http::i64_field(*body, "schema_version");
+                if (!parsed || *parsed <= 0 ||
+                    *parsed > static_cast<std::int64_t>(
+                                 timeline::max_timeline_cut_schema_version)) {
+                    co_return err_res(400, "validation_failed",
+                                      "schema_version is outside the supported range");
+                }
+                request.schema_version = static_cast<std::uint32_t>(*parsed);
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineCutpointOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->create_timeline_cutpoint(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* cutpoint = std::get_if<CellTimelineCutpointCommandResult>(&*outcome)) {
+                bj::object effect =
+                    cell_http::timeline_cutpoint_json(cutpoint->result.cutpoint);
+                if (!cutpoint->pin.is_nil()) effect["pin"] = cutpoint->pin.str();
+                co_return cell_http::timeline_command_response(
+                    "checkpointed", cutpoint->result.replayed, *tenant, timeline_world,
+                    std::move(effect), cutpoint->result.replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/cutpoints (read)
+        if (req.method() == http::verb::get && seg.size() == 6 && seg[5] == "cutpoints") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            CellTimelineCutpointListRequest request;
+            request.scope = timeline_scope;
+            request.reader = cred->principal;
+            if (const auto session = cell_http::query_text(query, "session"); session) {
+                const auto parsed = SessionId::from_string(*session);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "session must be a non-nil ULID");
+                }
+                request.session = *parsed;
+            }
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > timeline::max_timeline_cutpoint_page)) {
+                co_return err_res(400, "validation_failed", "limit must be 1..128");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            if (const auto after = cell_http::query_text(query, "after_cut"); after) {
+                const auto parsed = timeline::TimelineCutId::from_string(*after);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_cut must be a non-nil ULID");
+                }
+                request.after_cut = *parsed;
+            }
+            auto page =
+                co_await impl.cell_offload<Result<timeline::TimelineCutpointPage>>(
+                    [gateway, request]() {
+                        return gateway->list_timeline_cutpoints(request);
+                    });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                                  page->error().message);
+            }
+            bj::array cutpoints;
+            for (const auto& cutpoint : (**page).cutpoints) {
+                cutpoints.push_back(cell_http::timeline_cutpoint_json(cutpoint));
+            }
+            bj::object payload;
+            payload["cutpoints"] = std::move(cutpoints);
+            payload["truncated"] = (**page).truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/cutpoints/{cut} (read)
+        if (req.method() == http::verb::get && seg.size() == 7 && seg[5] == "cutpoints") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto cut = cell_http::timeline_cut_path(seg[6]);
+            if (!cut) co_return err_res(400, "validation_failed", cut.error().message);
+            CellTimelineCutpointReadRequest request;
+            request.scope = timeline_scope;
+            request.cut = *cut;
+            request.reader = cred->principal;
+            auto cutpoint = co_await impl.cell_offload<Result<timeline::TimelineCutpoint>>(
+                [gateway, request]() { return gateway->get_timeline_cutpoint(request); });
+            if (!cutpoint) {
+                co_return err_res(503, cutpoint.error().code, cutpoint.error().message);
+            }
+            if (!cutpoint->has_value()) {
+                co_return err_res(cell_http::status_for(cutpoint->error()),
+                                  cutpoint->error().code, cutpoint->error().message);
+            }
+            bj::object payload;
+            payload["cutpoint"] = cell_http::timeline_cutpoint_json(**cutpoint);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // POST .../cutpoints/{cut}/pins (admin)
+        if (req.method() == http::verb::post && seg.size() == 8 && seg[5] == "cutpoints" &&
+            seg[7] == "pins") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto cut = cell_http::timeline_cut_path(seg[6]);
+            if (!cut) co_return err_res(400, "validation_failed", cut.error().message);
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineCutpointPinRequest request;
+            request.scope = timeline_scope;
+            request.cut = *cut;
+            request.reason = cell_http::string_field(*body, "reason").value_or("");
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineCutpointOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->pin_timeline_cutpoint(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* cutpoint = std::get_if<CellTimelineCutpointCommandResult>(&*outcome)) {
+                bj::object effect =
+                    cell_http::timeline_cutpoint_json(cutpoint->result.cutpoint);
+                if (!cutpoint->pin.is_nil()) effect["pin"] = cutpoint->pin.str();
+                co_return cell_http::timeline_command_response(
+                    "pinned", cutpoint->result.replayed, *tenant, timeline_world,
+                    std::move(effect));
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST .../cutpoints/{cut}/pins/{pin}/release (admin)
+        if (req.method() == http::verb::post && seg.size() == 10 && seg[5] == "cutpoints" &&
+            seg[7] == "pins" && seg[9] == "release") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto cut = cell_http::timeline_cut_path(seg[6]);
+            if (!cut) co_return err_res(400, "validation_failed", cut.error().message);
+            const auto pin = cell_http::timeline_pin_path(seg[8]);
+            if (!pin) co_return err_res(400, "validation_failed", pin.error().message);
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineCutpointReleaseRequest request;
+            request.scope = timeline_scope;
+            request.cut = *cut;
+            request.pin = *pin;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineCutpointOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->release_timeline_cutpoint(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* cutpoint = std::get_if<CellTimelineCutpointCommandResult>(&*outcome)) {
+                bj::object effect =
+                    cell_http::timeline_cutpoint_json(cutpoint->result.cutpoint);
+                if (!cutpoint->pin.is_nil()) effect["pin"] = cutpoint->pin.str();
+                co_return cell_http::timeline_command_response(
+                    "released", cutpoint->result.replayed, *tenant, timeline_world,
+                    std::move(effect));
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        co_return err_res(404, "not_found", "unknown timeline path");
     }
 
     co_return err_res(404, "not_found", "unknown cell path");

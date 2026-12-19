@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-20 OLY cell schema.
+It requires the target database to contain the migration-21 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -22,9 +22,11 @@ revisions, overlays, legacy bindings, and command receipts are append-only
 SELECT/INSERT/UPDATE. F4 budget entries, command receipts, and role policies are
 append-only (SELECT/INSERT only, no UPDATE/DELETE); budget periods, nodes,
 reservations, and role grants stay SELECT/INSERT/UPDATE (role grants only update
-for one-way revocation) and never receive DELETE. DDL, DELETE on other tables,
-TRUNCATE, REFERENCES, TRIGGER, role administration, and session_replication_role
-remain unavailable.
+for one-way revocation) and never receive DELETE. F5 lineage cutpoints and command
+receipts are append-only (SELECT/INSERT only, no UPDATE/DELETE); lineage sessions
+and cut pins stay SELECT/INSERT/UPDATE (cut pins update only for one-time release)
+and never receive DELETE. DDL, DELETE on other tables, TRUNCATE, REFERENCES, TRIGGER,
+role administration, and session_replication_role remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
 database isolation, not a substitute for authentication, TLS, or backup/HA.
 """
@@ -69,6 +71,10 @@ BUDGET_APPEND_ONLY_TABLES = (
     "budget_entries",
     "budget_commands",
     "budget_roles",
+)
+TIMELINE_APPEND_ONLY_TABLES = (
+    "lineage_cutpoints",
+    "lineage_commands",
 )
 
 
@@ -145,7 +151,8 @@ def provisioning_sql(role):
     admin = ", ".join("oly_cell." + ident(t) for t in ADMIN_READ_TABLES)
     append_only = ", ".join(
         "oly_cell." + ident(t)
-        for t in MEMORY_APPEND_ONLY_TABLES + BUDGET_APPEND_ONLY_TABLES)
+        for t in MEMORY_APPEND_ONLY_TABLES + BUDGET_APPEND_ONLY_TABLES +
+        TIMELINE_APPEND_ONLY_TABLES)
     memory_delete_grants = "\n".join(
         f"GRANT DELETE ON oly_cell.{ident(t)} TO {qrole};"
         for t in MEMORY_DELETE_TABLES)
@@ -155,9 +162,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=20
-                   AND candidate='0020_budget') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 20';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=21
+                   AND candidate='0021_timeline') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 21';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -192,6 +199,8 @@ REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
 -- SELECT/INSERT only, never UPDATE/DELETE. Scope/head rows stay mutable. F4
 -- budget entries, command receipts, and role policy rows are likewise append-only,
 -- while budget periods/nodes/reservations/role grants stay mutable without DELETE.
+-- F5 lineage cutpoints and command receipts are append-only; lineage sessions and
+-- cut pins stay mutable (cut pins only update for one-time release) without DELETE.
 REVOKE UPDATE ON {append_only} FROM {qrole};
 GRANT DELETE ON oly_cell.world_owners TO {qrole};
 GRANT DELETE ON oly_cell.budget_owners TO {qrole};

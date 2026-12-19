@@ -82,15 +82,18 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=20', sql)
-        self.assertIn("candidate='0020_budget'", sql)
-        self.assertIn('role provisioning requires migration 20', sql)
+        self.assertIn('version=21', sql)
+        self.assertIn("candidate='0021_timeline'", sql)
+        self.assertIn('role provisioning requires migration 21', sql)
+        self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-20 OLY cell schema', r.__doc__)
+        self.assertIn('migration-21 OLY cell schema', r.__doc__)
         self.assertIn('rebuildable memory projection tables', r.__doc__)
         self.assertIn('memory scope and head rows remain', r.__doc__)
         self.assertIn('F4 budget entries, command receipts, and role policies', r.__doc__)
+        self.assertIn('F5 lineage cutpoints and command', r.__doc__)
+        self.assertIn('cut pins update only for one-time release', r.__doc__)
         self.assertIn('never receive DELETE', r.__doc__)
         revoke = sql.index('REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER\n'
                            '  ON ALL TABLES IN SCHEMA oly_cell')
@@ -101,6 +104,8 @@ class UnitTests(unittest.TestCase):
         budget_revoke = sql.index('oly_cell."budget_entries", '
                                   'oly_cell."budget_commands", '
                                   'oly_cell."budget_roles"')
+        timeline_revoke = sql.index('oly_cell."lineage_cutpoints", '
+                                    'oly_cell."lineage_commands"')
         owner_grant = sql.index('GRANT DELETE ON oly_cell.world_owners TO "oly_runtime";')
         budget_owner_grant = sql.index(
             'GRANT DELETE ON oly_cell.budget_owners TO "oly_runtime";')
@@ -111,6 +116,8 @@ class UnitTests(unittest.TestCase):
         self.assertLess(memory_revoke, owner_grant)
         self.assertLess(memory_revoke, budget_revoke)
         self.assertLess(budget_revoke, owner_grant)
+        self.assertLess(budget_revoke, timeline_revoke)
+        self.assertLess(timeline_revoke, owner_grant)
         self.assertLess(owner_grant, budget_owner_grant)
         self.assertLess(budget_revoke, budget_owner_grant)
         for table in r.MEMORY_DELETE_TABLES:
@@ -128,6 +135,15 @@ class UnitTests(unittest.TestCase):
         # grants and are never named in a destructive or append-only clause.
         for table in ('budget_periods', 'budget_nodes', 'budget_reservations',
                       'budget_role_grants'):
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'oly_cell."{table}"', sql)
+        for table in r.TIMELINE_APPEND_ONLY_TABLES:
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        # Mutable F5 lineage session/cut-pin rows keep the default
+        # SELECT/INSERT/UPDATE grants and are never named in a destructive or
+        # append-only clause.
+        for table in ('lineage_sessions', 'lineage_cut_pins'):
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'oly_cell."{table}"', sql)
         with self.assertRaises(r.RoleError):
@@ -292,6 +308,17 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'UPDATE') OR
        NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'DELETE') THEN
         RAISE EXCEPTION 'missing budget table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'INSERT') THEN
+        RAISE EXCEPTION 'missing F5 timeline table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.schema_migrations', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.partitions', 'INSERT') OR
@@ -336,6 +363,13 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.budget_roles', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.budget_roles', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected budget destructive privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_commands', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected timeline destructive privilege'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
         RAISE EXCEPTION 'missing function execute'; END IF;
 END $check$;
@@ -419,6 +453,16 @@ UPDATE oly_cell.budget_nodes SET revision = revision WHERE false;
 UPDATE oly_cell.budget_reservations SET updated_at_ms = updated_at_ms WHERE false;
 UPDATE oly_cell.budget_role_grants SET revoked_at_ms = revoked_at_ms WHERE false;
 DELETE FROM oly_cell.budget_owners WHERE false;
+SELECT count(*) FROM oly_cell.lineage_sessions;
+SELECT count(*) FROM oly_cell.lineage_cut_pins;
+SELECT count(*) FROM oly_cell.lineage_cutpoints;
+SELECT count(*) FROM oly_cell.lineage_commands;
+INSERT INTO oly_cell.lineage_sessions SELECT * FROM oly_cell.lineage_sessions WHERE false;
+INSERT INTO oly_cell.lineage_cut_pins SELECT * FROM oly_cell.lineage_cut_pins WHERE false;
+INSERT INTO oly_cell.lineage_cutpoints SELECT * FROM oly_cell.lineage_cutpoints WHERE false;
+INSERT INTO oly_cell.lineage_commands SELECT * FROM oly_cell.lineage_commands WHERE false;
+UPDATE oly_cell.lineage_sessions SET updated_at_ms = updated_at_ms WHERE false;
+UPDATE oly_cell.lineage_cut_pins SET released_at_ms = released_at_ms WHERE false;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -459,6 +503,13 @@ DELETE FROM oly_cell.budget_owners WHERE false;
                 "UPDATE oly_cell.budget_entries SET entry_id = entry_id WHERE false;",
                 "UPDATE oly_cell.budget_commands SET action = action WHERE false;",
                 "UPDATE oly_cell.budget_roles SET revision = revision WHERE false;",
+                "DELETE FROM oly_cell.lineage_sessions WHERE false;",
+                "DELETE FROM oly_cell.lineage_cut_pins WHERE false;",
+                "DELETE FROM oly_cell.lineage_cutpoints WHERE false;",
+                "DELETE FROM oly_cell.lineage_commands WHERE false;",
+                "UPDATE oly_cell.lineage_cutpoints SET cut_seq = cut_seq WHERE false;",
+                "UPDATE oly_cell.lineage_commands SET action = action WHERE false;",
+                "TRUNCATE oly_cell.lineage_sessions;",
                 "TRUNCATE oly_cell.receipts;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
@@ -663,6 +714,17 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'UPDATE') OR
        NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'DELETE') THEN
         RAISE EXCEPTION 'missing inherited budget table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.lineage_commands', 'INSERT') THEN
+        RAISE EXCEPTION 'missing inherited F5 timeline table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scenes', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_participants', 'DELETE') OR
@@ -692,6 +754,13 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.budget_roles', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.budget_roles', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected inherited budget destructive privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.lineage_sessions', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_cut_pins', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_cutpoints', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.lineage_commands', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected inherited timeline destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -740,6 +809,18 @@ END $login_grants$;
                 "INSERT INTO oly_cell.budget_roles SELECT * FROM oly_cell.budget_roles "
                 "WHERE false;",
                 "DELETE FROM oly_cell.budget_owners WHERE false;",
+                "INSERT INTO oly_cell.lineage_sessions SELECT * FROM "
+                "oly_cell.lineage_sessions WHERE false;",
+                "INSERT INTO oly_cell.lineage_cut_pins SELECT * FROM "
+                "oly_cell.lineage_cut_pins WHERE false;",
+                "INSERT INTO oly_cell.lineage_cutpoints SELECT * FROM "
+                "oly_cell.lineage_cutpoints WHERE false;",
+                "INSERT INTO oly_cell.lineage_commands SELECT * FROM "
+                "oly_cell.lineage_commands WHERE false;",
+                "UPDATE oly_cell.lineage_sessions SET updated_at_ms = updated_at_ms "
+                "WHERE false;",
+                "UPDATE oly_cell.lineage_cut_pins SET released_at_ms = released_at_ms "
+                "WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -777,6 +858,13 @@ END $login_grants$;
                 "UPDATE oly_cell.budget_entries SET entry_id = entry_id WHERE false;",
                 "UPDATE oly_cell.budget_commands SET action = action WHERE false;",
                 "UPDATE oly_cell.budget_roles SET revision = revision WHERE false;",
+                "DELETE FROM oly_cell.lineage_sessions WHERE false;",
+                "DELETE FROM oly_cell.lineage_cut_pins WHERE false;",
+                "DELETE FROM oly_cell.lineage_cutpoints WHERE false;",
+                "DELETE FROM oly_cell.lineage_commands WHERE false;",
+                "UPDATE oly_cell.lineage_cutpoints SET cut_seq = cut_seq WHERE false;",
+                "UPDATE oly_cell.lineage_commands SET action = action WHERE false;",
+                "TRUNCATE oly_cell.lineage_cutpoints;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

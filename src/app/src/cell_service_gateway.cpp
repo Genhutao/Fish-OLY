@@ -1043,4 +1043,217 @@ Result<budget::BudgetEffectivePermissions> CellServiceGateway::budget_effective_
     return service_->budget_effective_permissions(query);
 }
 
+// ── F5 persistent timeline / lineage ───────────────────────────────────────
+
+api::CellTimelineNodeOutcome CellServiceGateway::register_timeline_root(
+    const api::CellTimelineRegisterRootRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RegisterTimelineRootCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.canon = request.canon;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->register_timeline_root(converted);
+}
+
+api::CellTimelineNodeOutcome CellServiceGateway::advance_timeline(
+    const api::CellTimelineAdvanceRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::AdvanceTimelineCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.committed_seq = request.committed_seq;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->advance_timeline(converted);
+}
+
+api::CellTimelineNodeOutcome CellServiceGateway::fork_timeline(
+    const api::CellTimelineForkRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ForkTimelineCommand converted;
+    converted.scope = request.scope;
+    converted.parent = request.parent;
+    converted.fork_offset = request.fork_offset;
+    converted.new_session = request.new_session;
+    converted.canon = request.canon;
+    converted.sandbox = request.sandbox;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->fork_timeline(converted);
+}
+
+api::CellTimelineDiscardOutcome CellServiceGateway::discard_timeline(
+    const api::CellTimelineDiscardRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::DiscardTimelineCommand converted;
+    converted.scope = request.scope;
+    converted.branch = request.branch;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->discard_timeline(converted);
+}
+
+api::CellTimelineNodeOutcome CellServiceGateway::rollback_timeline(
+    const api::CellTimelineRollbackRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RollbackTimelineCommand converted;
+    converted.scope = request.scope;
+    converted.source = request.source;
+    converted.to_seq = request.to_seq;
+    converted.new_session = request.new_session;
+    converted.canon = request.canon;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->rollback_timeline(converted);
+}
+
+api::CellTimelineCutpointOutcome CellServiceGateway::create_timeline_cutpoint(
+    const api::CellTimelineCutpointCreateRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::CreateTimelineCutpointCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.cut_seq = request.cut_seq;
+    converted.canon = request.canon;
+    converted.schema_version = request.schema_version;
+    converted.reason = request.reason;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->create_timeline_cutpoint(converted);
+    if (auto* result = std::get_if<timeline::TimelineCutpointResult>(&outcome)) {
+        api::CellTimelineCutpointCommandResult out;
+        out.result = *result;
+        // Creating a cutpoint also appends its first retention pin under the same command.
+        out.pin = cell_svc::timeline_pin_id(converted.scope, converted.actor,
+                                            timeline::timeline_action_checkpoint,
+                                            converted.command);
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellTimelineCutpointOutcome CellServiceGateway::pin_timeline_cutpoint(
+    const api::CellTimelineCutpointPinRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::PinTimelineCutpointCommand converted;
+    converted.scope = request.scope;
+    converted.cut = request.cut;
+    converted.reason = request.reason;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->pin_timeline_cutpoint(converted);
+    if (auto* result = std::get_if<timeline::TimelineCutpointResult>(&outcome)) {
+        api::CellTimelineCutpointCommandResult out;
+        out.result = *result;
+        out.pin = cell_svc::timeline_pin_id(converted.scope, converted.actor,
+                                            timeline::timeline_action_pin,
+                                            converted.command);
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellTimelineCutpointOutcome CellServiceGateway::release_timeline_cutpoint(
+    const api::CellTimelineCutpointReleaseRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ReleaseTimelineCutpointCommand converted;
+    converted.scope = request.scope;
+    converted.cut = request.cut;
+    converted.pin = request.pin;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->release_timeline_cutpoint(converted);
+    if (auto* result = std::get_if<timeline::TimelineCutpointResult>(&outcome)) {
+        api::CellTimelineCutpointCommandResult out;
+        out.result = *result;
+        out.pin = converted.pin;
+        return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+Result<timeline::TimelineNode> CellServiceGateway::get_timeline_node(
+    const api::CellTimelineNodeReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::TimelineGetNodeQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.reader = request.reader;
+    return service_->get_timeline_node(query);
+}
+
+Result<timeline::TimelineNodePage> CellServiceGateway::list_timeline_nodes(
+    const api::CellTimelineNodeListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::TimelineListNodesQuery query;
+    query.scope = request.scope;
+    query.parent = request.parent;
+    query.state = request.state;
+    query.limit = request.limit;
+    query.after_session = request.after_session;
+    query.reader = request.reader;
+    return service_->list_timeline_nodes(query);
+}
+
+Result<timeline::TimelineChain> CellServiceGateway::get_timeline_chain(
+    const api::CellTimelineChainReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::TimelineChainQuery query;
+    query.scope = request.scope;
+    query.viewer = request.viewer;
+    query.reader = request.reader;
+    return service_->get_timeline_chain(query);
+}
+
+Result<timeline::TimelineCutpoint> CellServiceGateway::get_timeline_cutpoint(
+    const api::CellTimelineCutpointReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::TimelineGetCutpointQuery query;
+    query.scope = request.scope;
+    query.cut = request.cut;
+    query.reader = request.reader;
+    return service_->get_timeline_cutpoint(query);
+}
+
+Result<timeline::TimelineCutpointPage> CellServiceGateway::list_timeline_cutpoints(
+    const api::CellTimelineCutpointListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::TimelineListCutpointsQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.limit = request.limit;
+    query.after_cut = request.after_cut;
+    query.reader = request.reader;
+    return service_->list_timeline_cutpoints(query);
+}
+
 } // namespace oly::app

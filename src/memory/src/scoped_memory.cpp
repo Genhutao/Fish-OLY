@@ -643,6 +643,10 @@ Result<void> validate_memory_legacy_bind_request(const MemoryLegacyBindRequest& 
 Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) {
     auto scope = validate_memory_scope(request.scope);
     if (!scope) return scope;
+    // include_ancestors is an accepted F5 transport switch. It never grants visibility by
+    // itself: only a resolved `lineage` graph widens memory_visibility_segments, so this
+    // validator stays independent of the timeline domain/storage.
+    (void)request.include_ancestors;
     if (request.query.size() > max_scoped_memory_query || !valid_utf8(request.query)) {
         return unexpected(err("memory.invalid_query", "query must be <=4096 bytes of valid UTF-8"));
     }

@@ -11,6 +11,7 @@
   - **F2 已切片验收（2026-12-19）**：场景/共处/在场租约/访客能力/场景消息，共置世界分区 + schema 0018 + 世界控制面 v2 编解码 + 数据面场景行。
   - **F3 已切片验收（2026-12-19）**：显式 `MemoryScope(tenant/world/owner/persona/session)`、稳定 `MemoryId`+不可变 candidate revision、独立 overlay revision、旧 32 字节指纹精确绑定、谱系切点召回、结构化时态/衰减、确定性 Q16.16 recall/explain 同源与按 scope 增量投影；schema 0019 + `src/memory_pg` + CellService/HTTP。定向 7/251 + 6/850 + 1/186，完整 CTest 18/18，脚本 7/7 与逻辑恢复 9/9。
   - **F4 已切片验收（2026-12-19）**：租户账期（open→closing→closed、零在途预留关闭与根余额结转）、自顶向下预算树（tenant/world/principal/partition、`limit = allocated_out + consumed + reserved + available`）、事务预留与一次结算、根授信/降级、不可变分录 + 用量对账、租户预算 owner/版本化角色/授权委托与级联撤销；schema 0020 + `src/budget`/`src/budget_pg` + CellService/HTTP。定向 19/884 + 11/2421 + 2/538，完整 CTest 18/18（162.79 s），脚本 7/7 与逻辑恢复 9/9（迁移 1–20）。下一功能主线为 F5 持久导演/时间线/分叉（详见 07 §8.1.4/§8.1.5、08）。
+  - **F5 已切片验收（2026-12-19）**：持久会话谱系图 `(tenant, world, session)`、fork/advance/sandbox/discard（递归封存整棵子树）/rollback（从更早切点追加分支、不改写原线）、不可变切点与保留 pin、深度 ≤8 与严格前进水位；F3 记忆 `include_ancestors` 祖先可见性接入；schema 0021 + `src/timeline`/`src/timeline_pg` + CellService/HTTP。定向 36/599 + 8/1657 + 5/956，完整 CTest 18/18（174.14 s），脚本 7/7 与逻辑恢复 9/9（迁移 1–21）。下一阶段回到 N 系生产装配与 F4/F5 边界增量（订阅/权益装配、跨 Cell 划拨与搬迁、持久导演命令，详见 07 §8.1.5/§8.1.6、08）。
   - 冻结：不再扩展 `0009–0011` 后继提案/激活/恢复索引/文件退役；不扩展 handoff spool/fail-stop 边角；不启动控制命令预留容量 schema；不继续自研 HA/quorum/fencing/DR/逻辑恢复。
 - 必须保留的底座语义：完整强类型 ULID 身份、`CommandKey` + 请求摘要、幂等回执重放、分区 `ACTIVE(epoch)`/所有权、提交点 ACL/lifecycle 检查、有界查询/IO/连接池、`local_flush` 证据、`UnknownCommit` 语义。
 - `UnknownCommit`：COMMIT 发出后超时/断连/未知回复只能保留原命令身份核对；不能把它当失败，不能因后来的 `NotCommitted` 推定先前未提交，不能盲目重派外部效果。不得降低现有 ACL/issuer/epoch/lifecycle/状态机检查。
@@ -42,6 +43,7 @@
   ```
 - UTF-8 纪律：源码路径含中文；配置与编译必须保持同一 UTF-8 控制台（`chcp 65001`, `VSLANG=1033`）。否则 MSVC `/showIncludes` 依赖前缀编码不一致，可能造成 Ninja 重复全量编译或漏依赖。
 - 并发构建注意：多个 agent 不要同时向同一个 `build/win-release` 目录执行全量 ninja 构建（会争用 Ninja 状态/文件锁）；优先由主会话串行构建，或只构建各自独立 target 并避免同时链接 `oly_tests`。`ninja -n`（在 `build/win-release`，已初始化环境）可用于检查是否还有意外重编译。
+- 若 vcpkg 在 configure 阶段尝试下载其内部 CMake/PowerShell 工具而失败（离线/代理不稳），可先执行 `cmake --preset win-release -DVCPKG_MANIFEST_INSTALL=OFF` 复用已有 `vcpkg_installed`；不要修改 `vcpkg.json` 依赖清单来绕过。
 - `CMakePresets.json` 定义 `win-debug/win-release/linux-debug/linux-release`；默认 `OLY_WARNINGS_AS_ERRORS=ON`、`OLY_BUILD_TESTS=ON`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`。Boost 与 Catch2 是硬依赖；PostgreSQL/libpq 可选（找不到则 `cell_pg` 跳过）。
 
 ## 3. 测试运行
@@ -56,7 +58,7 @@
   `postgresql://postgres@127.0.0.1:55432/oly_continuous_test`
   （仅本机回环专用测试库；不得指向业务库或带真实密码的库）。故障注入测试还需要分别设置 `OLY_PG_DEADLINE_DSN`、`OLY_PG_POOL_DSN`，且只接受专用 `oly_continuous_test` 回环库；只设置 `OLY_PG_DSN` 不代表故障用例执行。
 - 测试定位 schema 依赖环境变量：`OLY_SOURCE_ROOT=<repo>`、`OLY_PG_SCHEMA_FILE=<repo>/schema/0001_cell_kernel_v1.sql`（CTest 已配置；直接跑用例时可显式 export）。新迁移按序追加应用，测试内需自行检查 `oly_cell.schema_migrations` 候选名再应用缺失迁移；不要清空共享测试库既有表，使用随机 tenant/world/principal/partition 避免碰撞。
-- PG 服务位置：端口 `55432`，本机集群数据目录历史上位于 `C:/Users/Administrator/AppData/Local/Temp/oly-pg18-43f470c1ea1e4c1fbee74388ff2383d0/data`（临时路径可能变化）。先用：
+- PG 服务位置：端口 `55432`。本机专用回环测试集群当前位于 `D:/oly-test-pg/data`（此前 `%TEMP%/oly-pg18-*/data` 会被宿主清理并导致集群损坏，故迁出临时目录；日志 `D:/oly-test-pg/server.log`）。先用：
   ```bash
   'C:/Program Files/PostgreSQL/18/bin/pg_isready.exe' -h 127.0.0.1 -p 55432 -d oly_continuous_test
   ```
@@ -68,10 +70,11 @@
 - 门禁自扫按标识符边界匹配令牌（`world_commit(` 不算 CRT `_commit(`）；新增锁/线程/`sleep_for` 必须登记 `tests/gate/gate_scan.hpp`。共享测试库会遗留 sealed 分区，PG 夹具只分配未分配分区（`next_unassigned_stream`/`cell_pg::Fixture::seed` 模式），不要复用旧运行的分区生命周期。
 - 世界/权限切片测试（F1）：纯领域 `tests/unit/test_world_domain.cpp`（`[world]`）；真实 PG `tests/unit/test_world_pg.cpp`（`[integration][cell_pg][world]`）；HTTP `tests/golden/test_world_api_pg.cpp`（`[integration][api][cell][world]`）。需要迁移 `schema/0017_world_roles.sql`（依赖 0001–0016 迁移行）。
 - 场景/共处/在场切片测试（F2）：纯领域 `tests/unit/test_scene_domain.cpp`（`[scene]`）；真实 PG `tests/unit/test_scene_pg.cpp`（`[integration][cell_pg][scene]`）；HTTP `tests/golden/test_scene_api_pg.cpp`（`[integration][api][cell][scene]`）。需要迁移 `schema/0018_scenes.sql`（依赖 0001–0017 迁移行）；共享夹具 `tests/support/world_pg_fixture.hpp` 会按序补齐 0002–0018 缺失迁移。
-- 记忆作用域/检索切片测试（F3）：纯领域 `tests/unit/test_memory_scope.cpp`（`[memory_scope]`）；真实 PG `tests/unit/test_memory_pg.cpp`（`[integration][cell_pg][memory]`）；HTTP `tests/golden/test_memory_api_pg.cpp`（`[integration][api][cell][memory]`）。需要迁移 `schema/0019_memory_scopes.sql`（依赖 0001–0018）；共享夹具 `world_pg_fixture.hpp` 已补齐到 0020。
-- 预算会计/治理切片测试（F4）：纯领域 `tests/unit/test_budget_domain.cpp`（`[budget]`）；真实 PG `tests/unit/test_budget_pg.cpp`（`[integration][cell_pg][budget]`）；HTTP `tests/golden/test_budget_api_pg.cpp`（`[integration][api][cell][budget]`）。需要迁移 `schema/0020_budget.sql`（依赖 0001–0019）；共享夹具 `world_pg_fixture.hpp` 已补齐到 0020。
+- 记忆作用域/检索切片测试（F3）：纯领域 `tests/unit/test_memory_scope.cpp`（`[memory_scope]`）；真实 PG `tests/unit/test_memory_pg.cpp`（`[integration][cell_pg][memory]`）；HTTP `tests/golden/test_memory_api_pg.cpp`（`[integration][api][cell][memory]`）。需要迁移 `schema/0019_memory_scopes.sql`（依赖 0001–0018）；共享夹具 `world_pg_fixture.hpp` 已补齐到 0021。
+- 预算会计/治理切片测试（F4）：纯领域 `tests/unit/test_budget_domain.cpp`（`[budget]`）；真实 PG `tests/unit/test_budget_pg.cpp`（`[integration][cell_pg][budget]`）；HTTP `tests/golden/test_budget_api_pg.cpp`（`[integration][api][cell][budget]`）。需要迁移 `schema/0020_budget.sql`（依赖 0001–0019）；共享夹具 `world_pg_fixture.hpp` 已补齐到 0021。
+- 时间线/谱系/切点切片测试（F5）：纯领域 `tests/unit/test_timeline_domain.cpp`（`[timeline]`）；真实 PG `tests/unit/test_timeline_pg.cpp`（`[integration][cell_pg][timeline]`）；HTTP `tests/golden/test_timeline_api_pg.cpp`（`[integration][api][cell][timeline]`，含记忆 `include_ancestors` 端到端）。需要迁移 `schema/0021_timeline.sql`（依赖 0001–0020）；共享夹具 `world_pg_fixture.hpp` 已补齐到 0021。
 
-## 4. 关键模块与当前 F1–F4 设计摘要
+## 4. 关键模块与当前 F1–F5 设计摘要
 
 - `src/world/`（纯领域，依赖 `Oly::core` + `Oly::cell`）：
   - `world.hpp`：类型与权限代数；`WorldId`、`GrantId` 强类型 ULID；世界控制流与 `WorldId` 共享 16 字节（`world_stream_id`）。
@@ -95,7 +98,11 @@
 - `schema/0020_budget.sql`：8 张权威表 `budget_periods`、`budget_nodes`、不可变 `budget_entries`、`budget_reservations`、幂等 `budget_commands`、`budget_owners`、不可变 `budget_roles`、`budget_role_grants`；触发器保护账期状态机/revision 单调、树父子矩阵与总量不变量、分录快照一致与不可变、预留一次终态与不可删、回执/角色/owner 不可变、授权单向撤销与延迟级联守卫、最后 owner、全表截断守卫。
 - `src/budget_pg/`：`PostgresBudgetStore` 实现 `BudgetStore`，有界连接池 1..16、migration 0020 门禁、确定性锁序 period → nodes（node_id 升序）→ reservations（reservation_id 升序）、幂等 `budget_commands` 回执（同命令同摘要重放返回当前 head + 原分录并 `replayed=true`）、`budget.commit_unknown`、业务时间统一 DB `wall_ms()`、有界 keyset 读面与 usage 对账（Σdelta 与最新快照均等于 head 才 `reconciled=true`）。
 - F4 语义要点：账期 `open` 才允许授信/分配/预留，`closing` 停新预留但允许结算/释放，`close` 要求零在途预留并按策略只结转根节点未用余额到已存在的下一账期；树恒有 `limit = allocated_out + consumed + reserved + available`、`Σ子≤父`，分配/回收/根降级只移动未用额度，绝不回退已消费或在途预留；`reserve→settle(actual≤reserved)/release` 一次结清，异摘要 `budget.identity_conflict`；首 owner 由首个 `open_period` 引导，租户预算角色/授权固定 role revision、委托深度 ≤8、撤父级联后代、最后 owner 不可移除，撤权/到期即时失权（无预算≠无限）；治理写 admin、预留/结算/释放 reply、读 read，`OLY_BUDGET_DSN` 显式 opt-in 且未配置 fail closed 为 `budget.unavailable`；与固定费用/受理额度/authority provision 各自权威、不双记。
-- `scripts/` 兼容：迁移 20 后 `provision_postgres_runtime_role.py` 要求 0020 迁移行；权威 `memory_revisions/overlays/legacy_bindings/commands` 与 `budget_entries/budget_commands/budget_roles` 只授 SELECT/INSERT，`memory_scopes/heads` 与 `budget_periods/nodes/reservations/role_grants` 授 SELECT/INSERT/UPDATE，可重建投影表授 SELECT/INSERT/UPDATE/DELETE；DELETE 例外仅 `world_owners`、`scene_presence`、5 张记忆投影表与 `budget_owners`。`verify_postgres_logical_backup.py` 预期迁移 1–20 与 5 张场景 + 11 张记忆 + 8 张预算表（fixture 验证空表）；运行脚本单元/真实 PG 测试记录见 09。
+- `src/timeline/`（F5 纯领域，依赖 `Oly::core`+`Oly::cell`+`Oly::world`+`Oly::lineage`）：`id.hpp` 定义 `TimelineCutId`/`TimelinePinId`、深度上限 8、切点 schema 版本与分页边界；`timeline.hpp` 定义 `TimelineScope(tenant, world)`、`TimelineNode`（session/parent/fork_offset/canon/committed_seq/depth/sandbox/sealed/revision）、`TimelineCutpoint`（cut_seq/canon/schema_version/digest/pin_count）、`TimelineChain`、8 个 mutation 请求与结果、5 个读查询、8 个规范摘要、切点/pin 确定性 ID、严格前进水位与 `cut_seq ≤ committed` 校验、`build_timeline_chain`（根→叶、父链/offset/深度/作用域一致、≤9）与 `build_lineage_from_chain`（转换为纯 `lineage::Lineage`）；`timeline_store.hpp` 定义 13 个方法的持久端口。
+- `schema/0021_timeline.sql`：可变 `lineage_sessions`（根/子形状、深度、父链、`fork_offset ≤ parent.committed_seq`、水位严格前进、封存单向、身份列不可变）与不可变 `lineage_cutpoints`、追加式 `lineage_cut_pins`（一次性 release）、幂等 `lineage_commands`；触发器/截断守卫保护切点与 pin 不可变、封存不可复活、根不可丢弃。
+- `src/timeline_pg/`：`PostgresTimelineStore`（有界池、migration 0021 门禁、锁序 sessions→cutpoints→pins→回执、递归子树封存、切点/pin 并发、keyset 读面、DB 时钟、`timeline.commit_unknown`；重放返回当前 head + 原证据 `replayed=true`）。
+- F5 语义要点：谱系为 `(tenant, world)` 内会话图，fork 只引用父已提交前缀，`advance` 严格前进（重复当前值的新命令 `timeline.watermark_invalid`）；`sandbox` 为草稿分支，`discard` 递归封存分支与后代且根不可丢弃，`rollback(source, to_seq)` 从更早切点追加新分支、原线不改写；切点固化已提交前缀且不可变，pin/release 为追加式保留证据；记忆 `recall/explain?include_ancestors=1` 从持久谱系重建 `lineage::Lineage`，切点前祖先可见，切点后父新增、旁支、跨 owner/persona 均零泄露，未配置时 fail closed 为 `timeline.lineage_unavailable`；`OLY_TIMELINE_DSN` 显式 opt-in。
+- `scripts/` 兼容：迁移 21 后 `provision_postgres_runtime_role.py` 要求 0021 迁移行；权威 `memory_revisions/overlays/legacy_bindings/commands`、`budget_entries/budget_commands/budget_roles` 与 `lineage_cutpoints/lineage_commands` 只授 SELECT/INSERT，`memory_scopes/heads`、`budget_periods/nodes/reservations/role_grants` 与 `lineage_sessions/lineage_cut_pins` 授 SELECT/INSERT/UPDATE，可重建投影表授 SELECT/INSERT/UPDATE/DELETE；DELETE 例外仅 `world_owners`、`scene_presence`、5 张记忆投影表与 `budget_owners`。`verify_postgres_logical_backup.py` 预期迁移 1–21 与 5 张场景 + 11 张记忆 + 8 张预算 + 4 张时间线表（fixture 验证空表）；运行脚本单元/真实 PG 测试记录见 09。
 - 旧路径与兼容：旧会话/身份/记忆/配额/计费模块仍独立存在；不要用世界/场景切片破坏旧接口。所有新模块遵循 `Result<T>`/`err(...)`/`unexpected(...)` 风格，C++20 零新依赖，`/W4 /WX` 无警告。
 
 ## 5. 协作与提交纪律

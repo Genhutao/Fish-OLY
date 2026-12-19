@@ -1,6 +1,12 @@
 // OLY · cell_svc: F3 scoped memory service contract. Mutations are server-signed Cell
 // command attempts over the session's deterministic stream identity; storage owns the
 // durable command receipts and never returns a negative answer for an unknown COMMIT.
+//
+// Recall/explain take the domain `memory::MemoryRecallRequest` directly. Its explicit
+// `include_ancestors` switch is resolved here (F5 seam): with a configured timeline store
+// the persisted root -> viewer chain is converted into a `lineage::Lineage` and attached
+// for the duration of the store call; without one the request fails closed with
+// `timeline.lineage_unavailable` and never silently degrades to exact-session visibility.
 #pragma once
 
 #include "oly/cell/store.hpp"

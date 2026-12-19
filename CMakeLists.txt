@@ -54,6 +54,10 @@ add_subdirectory(src/memory_pg)
 # (optional like cell_pg); cell_svc composes both ports and follows them.
 add_subdirectory(src/budget)
 add_subdirectory(src/budget_pg)
+# F5 persistent timeline/lineage branches: pure domain, then its PostgreSQL adapter;
+# cell_svc composes the timeline port and memory ancestor recall on top of it.
+add_subdirectory(src/timeline)
+add_subdirectory(src/timeline_pg)
 add_subdirectory(src/cell_svc)
 add_subdirectory(src/logdb)
 add_subdirectory(src/schedule)

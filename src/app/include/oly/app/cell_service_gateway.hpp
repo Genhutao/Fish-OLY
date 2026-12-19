@@ -138,6 +138,32 @@ public:
         const api::CellBudgetListOwnersRequest& request) override;
     Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
         const api::CellBudgetPermissionsRequest& request) override;
+    api::CellTimelineNodeOutcome register_timeline_root(
+        const api::CellTimelineRegisterRootRequest& request) override;
+    api::CellTimelineNodeOutcome advance_timeline(
+        const api::CellTimelineAdvanceRequest& request) override;
+    api::CellTimelineNodeOutcome fork_timeline(
+        const api::CellTimelineForkRequest& request) override;
+    api::CellTimelineDiscardOutcome discard_timeline(
+        const api::CellTimelineDiscardRequest& request) override;
+    api::CellTimelineNodeOutcome rollback_timeline(
+        const api::CellTimelineRollbackRequest& request) override;
+    api::CellTimelineCutpointOutcome create_timeline_cutpoint(
+        const api::CellTimelineCutpointCreateRequest& request) override;
+    api::CellTimelineCutpointOutcome pin_timeline_cutpoint(
+        const api::CellTimelineCutpointPinRequest& request) override;
+    api::CellTimelineCutpointOutcome release_timeline_cutpoint(
+        const api::CellTimelineCutpointReleaseRequest& request) override;
+    Result<timeline::TimelineNode> get_timeline_node(
+        const api::CellTimelineNodeReadRequest& request) override;
+    Result<timeline::TimelineNodePage> list_timeline_nodes(
+        const api::CellTimelineNodeListRequest& request) override;
+    Result<timeline::TimelineChain> get_timeline_chain(
+        const api::CellTimelineChainReadRequest& request) override;
+    Result<timeline::TimelineCutpoint> get_timeline_cutpoint(
+        const api::CellTimelineCutpointReadRequest& request) override;
+    Result<timeline::TimelineCutpointPage> list_timeline_cutpoints(
+        const api::CellTimelineCutpointListRequest& request) override;
 
 private:
     std::shared_ptr<cell_svc::CellService> service_;

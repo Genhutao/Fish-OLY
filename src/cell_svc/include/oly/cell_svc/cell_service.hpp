@@ -8,6 +8,7 @@
 #include "oly/cell_svc/budget_service.hpp"
 #include "oly/cell_svc/memory_service.hpp"
 #include "oly/cell_svc/scene_service.hpp"
+#include "oly/cell_svc/timeline_service.hpp"
 #include "oly/cell_svc/world_service.hpp"
 
 #include <cstdint>
@@ -70,6 +71,10 @@ struct CellServiceOptions {
     // F4 tenant budget authority port. Null keeps every budget endpoint closed with
     // budget.unavailable; no in-process ledger or "unlimited" fallback exists.
     std::shared_ptr<budget::BudgetStore> budget_store;
+    // F5 persistent timeline/lineage authority port. Null keeps every timeline endpoint
+    // closed with timeline.unavailable and makes memory include_ancestors fail closed with
+    // timeline.lineage_unavailable; there is no in-process lineage fallback.
+    std::shared_ptr<timeline::TimelineStore> timeline_store;
     // Trusted application composition key. The service signs fresh admissions; it never
     // re-signs an old command with a later window.
     cell::IdentitySigningKey signing_key;
@@ -329,6 +334,33 @@ public:
     Result<budget::BudgetOwnerPage> list_budget_owners(const ListBudgetOwnersQuery& query);
     Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
         const BudgetEffectivePermissionsQuery& query);
+
+    // F5 persistent timeline/lineage branches. Mutations issue signed command identities
+    // over the deterministic (tenant, world) timeline control resource and keep durable
+    // receipts; reads require the caller's current timeline read permission. Sealed,
+    // depth, watermark and cutpoint decisions stay inside the store transaction.
+    TimelineNodeOutcome register_timeline_root(const RegisterTimelineRootCommand& command);
+    TimelineNodeOutcome advance_timeline(const AdvanceTimelineCommand& command);
+    TimelineNodeOutcome fork_timeline(const ForkTimelineCommand& command);
+    TimelineDiscardOutcome discard_timeline(const DiscardTimelineCommand& command);
+    TimelineNodeOutcome rollback_timeline(const RollbackTimelineCommand& command);
+    TimelineCutpointOutcome create_timeline_cutpoint(
+        const CreateTimelineCutpointCommand& command);
+    TimelineCutpointOutcome pin_timeline_cutpoint(const PinTimelineCutpointCommand& command);
+    TimelineCutpointOutcome release_timeline_cutpoint(
+        const ReleaseTimelineCutpointCommand& command);
+    Result<timeline::TimelineNode> get_timeline_node(const TimelineGetNodeQuery& query);
+    Result<timeline::TimelineNodePage> list_timeline_nodes(
+        const TimelineListNodesQuery& query);
+    Result<timeline::TimelineChain> get_timeline_chain(const TimelineChainQuery& query);
+    Result<timeline::TimelineCutpoint> get_timeline_cutpoint(
+        const TimelineGetCutpointQuery& query);
+    Result<timeline::TimelineCutpointPage> list_timeline_cutpoints(
+        const TimelineListCutpointsQuery& query);
+    // Root -> viewer chain converted into the pure lineage graph. This is the seam F3
+    // memory recall/explain uses for include_ancestors; it never mutates the timeline.
+    Result<lineage::Lineage> timeline_lineage(const timeline::TimelineScope& timeline_scope,
+                                              SessionId viewer, PrincipalId reader);
 
 private:
     struct Impl;

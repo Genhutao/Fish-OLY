@@ -3,6 +3,7 @@
 
 #include "budget_service_impl.hpp"
 #include "memory_service_impl.hpp"
+#include "timeline_service_impl.hpp"
 #include "world_service_impl.hpp"
 
 #include "oly/cell_svc/text_task.hpp"
@@ -967,6 +968,75 @@ Result<budget::BudgetOwnerPage> CellService::list_budget_owners(
 Result<budget::BudgetEffectivePermissions> CellService::budget_effective_permissions(
     const BudgetEffectivePermissionsQuery& query) {
     return detail::read_budget_effective_permissions(impl_->options, query);
+}
+
+// ── F5 persistent timeline / lineage ───────────────────────────────────────
+
+TimelineNodeOutcome CellService::register_timeline_root(
+    const RegisterTimelineRootCommand& command) {
+    return detail::execute_register_timeline_root(impl_->options, command);
+}
+
+TimelineNodeOutcome CellService::advance_timeline(const AdvanceTimelineCommand& command) {
+    return detail::execute_advance_timeline(impl_->options, command);
+}
+
+TimelineNodeOutcome CellService::fork_timeline(const ForkTimelineCommand& command) {
+    return detail::execute_fork_timeline(impl_->options, command);
+}
+
+TimelineDiscardOutcome CellService::discard_timeline(const DiscardTimelineCommand& command) {
+    return detail::execute_discard_timeline(impl_->options, command);
+}
+
+TimelineNodeOutcome CellService::rollback_timeline(const RollbackTimelineCommand& command) {
+    return detail::execute_rollback_timeline(impl_->options, command);
+}
+
+TimelineCutpointOutcome CellService::create_timeline_cutpoint(
+    const CreateTimelineCutpointCommand& command) {
+    return detail::execute_create_timeline_cutpoint(impl_->options, command);
+}
+
+TimelineCutpointOutcome CellService::pin_timeline_cutpoint(
+    const PinTimelineCutpointCommand& command) {
+    return detail::execute_pin_timeline_cutpoint(impl_->options, command);
+}
+
+TimelineCutpointOutcome CellService::release_timeline_cutpoint(
+    const ReleaseTimelineCutpointCommand& command) {
+    return detail::execute_release_timeline_cutpoint(impl_->options, command);
+}
+
+Result<timeline::TimelineNode> CellService::get_timeline_node(
+    const TimelineGetNodeQuery& query) {
+    return detail::read_timeline_node(impl_->options, query);
+}
+
+Result<timeline::TimelineNodePage> CellService::list_timeline_nodes(
+    const TimelineListNodesQuery& query) {
+    return detail::list_timeline_nodes(impl_->options, query);
+}
+
+Result<timeline::TimelineChain> CellService::get_timeline_chain(
+    const TimelineChainQuery& query) {
+    return detail::read_timeline_chain(impl_->options, query);
+}
+
+Result<timeline::TimelineCutpoint> CellService::get_timeline_cutpoint(
+    const TimelineGetCutpointQuery& query) {
+    return detail::read_timeline_cutpoint(impl_->options, query);
+}
+
+Result<timeline::TimelineCutpointPage> CellService::list_timeline_cutpoints(
+    const TimelineListCutpointsQuery& query) {
+    return detail::list_timeline_cutpoints(impl_->options, query);
+}
+
+Result<lineage::Lineage> CellService::timeline_lineage(const timeline::TimelineScope& scope,
+                                                       SessionId viewer,
+                                                       PrincipalId reader) {
+    return detail::timeline_lineage(impl_->options, scope, viewer, reader);
 }
 
 } // namespace oly::cell_svc

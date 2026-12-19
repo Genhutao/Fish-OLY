@@ -241,6 +241,10 @@ struct MemoryRecallRequest {
     std::int64_t recency_window_ms{default_scoped_memory_recency_window_ms};
     std::uint32_t limit{10};
     std::uint32_t candidate_limit{256};
+    // Explicit F5 ancestor-visibility switch. It is only satisfied by a resolved
+    // `lineage` graph for this scope's session; the domain never dereferences storage and
+    // a request that sets it without a lineage keeps F3's exact-session visibility.
+    bool include_ancestors{false};
     const lineage::Lineage* lineage{nullptr};
 };
 

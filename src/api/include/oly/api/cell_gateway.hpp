@@ -9,6 +9,7 @@
 #include "oly/budget/budget_store.hpp"
 #include "oly/memory/scoped_memory.hpp"
 #include "oly/scene/store.hpp"
+#include "oly/timeline/timeline.hpp"
 #include "oly/world/codec.hpp"
 #include "oly/world/world.hpp"
 
@@ -592,6 +593,133 @@ using CellBudgetGrantRevokeOutcome =
 using CellBudgetOwnerOutcome =
     std::variant<budget::BudgetOwnerResult, cell::NotCommitted, cell::UnknownCommit>;
 
+// ── F5 persistent timeline / lineage slice ───────────────────────────────
+// The timeline scope is fixed by the path world plus the assembled tenant; actor/reader
+// is the authenticated principal injected by the HTTP edge, never a client body field.
+// Mutations carry the complete domain request fields so the adapter only adds the signed
+// identity and digest. Reads are answered with the domain views unchanged.
+struct CellTimelineRegisterRootRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId session;
+    oly::SessionId canon;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineAdvanceRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId session;
+    std::uint64_t committed_seq{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineForkRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId parent;
+    std::uint64_t fork_offset{};
+    oly::SessionId new_session;
+    std::optional<oly::SessionId> canon;
+    bool sandbox{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineDiscardRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId branch;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineRollbackRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId source;
+    std::uint64_t to_seq{};
+    oly::SessionId new_session;
+    std::optional<oly::SessionId> canon;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineCutpointCreateRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId session;
+    std::uint64_t cut_seq{};
+    oly::SessionId canon;
+    std::uint32_t schema_version{timeline::timeline_cut_digest_version};
+    std::string reason;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineCutpointPinRequest {
+    timeline::TimelineScope scope;
+    timeline::TimelineCutId cut;
+    std::string reason;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineCutpointReleaseRequest {
+    timeline::TimelineScope scope;
+    timeline::TimelineCutId cut;
+    timeline::TimelinePinId pin;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellTimelineNodeReadRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId session;
+    oly::PrincipalId reader;
+};
+
+struct CellTimelineNodeListRequest {
+    timeline::TimelineScope scope;
+    std::optional<oly::SessionId> parent;
+    std::optional<timeline::TimelineNodeState> state;
+    std::uint32_t limit{timeline::max_timeline_node_page};
+    std::optional<oly::SessionId> after_session;
+    oly::PrincipalId reader;
+};
+
+struct CellTimelineChainReadRequest {
+    timeline::TimelineScope scope;
+    oly::SessionId viewer;
+    oly::PrincipalId reader;
+};
+
+struct CellTimelineCutpointReadRequest {
+    timeline::TimelineScope scope;
+    timeline::TimelineCutId cut;
+    oly::PrincipalId reader;
+};
+
+struct CellTimelineCutpointListRequest {
+    timeline::TimelineScope scope;
+    std::optional<oly::SessionId> session;
+    std::uint32_t limit{timeline::max_timeline_cutpoint_page};
+    std::optional<timeline::TimelineCutId> after_cut;
+    oly::PrincipalId reader;
+};
+
+// A cutpoint mutation always names the retention pin it created (create/pin) or released
+// (release). The pin identity is derived, never client-supplied, so it is returned to the
+// caller that must later address it; the cutpoint view itself stays the domain struct.
+struct CellTimelineCutpointCommandResult {
+    timeline::TimelineCutpointResult result;
+    // Nil only when the implementation cannot derive the pin (must fail closed instead).
+    timeline::TimelinePinId pin;
+};
+
+using CellTimelineNodeOutcome = std::variant<timeline::TimelineNodeResult,
+                                             cell::NotCommitted, cell::UnknownCommit>;
+using CellTimelineDiscardOutcome = std::variant<timeline::TimelineDiscardResult,
+                                                cell::NotCommitted, cell::UnknownCommit>;
+using CellTimelineCutpointOutcome = std::variant<CellTimelineCutpointCommandResult,
+                                                 cell::NotCommitted, cell::UnknownCommit>;
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -833,6 +961,66 @@ public:
     virtual Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
         const CellBudgetPermissionsRequest&) {
         return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    // Optional F5 persistent timeline/lineage port (appended after the F4 surface). Every
+    // method is optional so existing adapters keep their vtable slots and compile; an
+    // unsupported implementation fails closed with cell.unsupported instead of pretending
+    // the session graph is empty.
+    virtual CellTimelineNodeOutcome register_timeline_root(
+        const CellTimelineRegisterRootRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline root registration is not supported")};
+    }
+    virtual CellTimelineNodeOutcome advance_timeline(const CellTimelineAdvanceRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline advancement is not supported")};
+    }
+    virtual CellTimelineNodeOutcome fork_timeline(const CellTimelineForkRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "timeline forks are not supported")};
+    }
+    virtual CellTimelineDiscardOutcome discard_timeline(const CellTimelineDiscardRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline discards are not supported")};
+    }
+    virtual CellTimelineNodeOutcome rollback_timeline(const CellTimelineRollbackRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline rollbacks are not supported")};
+    }
+    virtual CellTimelineCutpointOutcome create_timeline_cutpoint(
+        const CellTimelineCutpointCreateRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline cutpoints are not supported")};
+    }
+    virtual CellTimelineCutpointOutcome pin_timeline_cutpoint(
+        const CellTimelineCutpointPinRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline cutpoint pins are not supported")};
+    }
+    virtual CellTimelineCutpointOutcome release_timeline_cutpoint(
+        const CellTimelineCutpointReleaseRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline cutpoint releases are not supported")};
+    }
+    virtual Result<timeline::TimelineNode> get_timeline_node(
+        const CellTimelineNodeReadRequest&) {
+        return unexpected(err("cell.unsupported", "timeline node reads are not supported"));
+    }
+    virtual Result<timeline::TimelineNodePage> list_timeline_nodes(
+        const CellTimelineNodeListRequest&) {
+        return unexpected(err("cell.unsupported", "timeline node listing is not supported"));
+    }
+    virtual Result<timeline::TimelineChain> get_timeline_chain(
+        const CellTimelineChainReadRequest&) {
+        return unexpected(err("cell.unsupported", "timeline chain reads are not supported"));
+    }
+    virtual Result<timeline::TimelineCutpoint> get_timeline_cutpoint(
+        const CellTimelineCutpointReadRequest&) {
+        return unexpected(err("cell.unsupported", "timeline cutpoint reads are not supported"));
+    }
+    virtual Result<timeline::TimelineCutpointPage> list_timeline_cutpoints(
+        const CellTimelineCutpointListRequest&) {
+        return unexpected(
+            err("cell.unsupported", "timeline cutpoint listing is not supported"));
     }
 };
 

@@ -47,6 +47,18 @@ F4 已实现纯领域 `src/budget`（强类型 ID/权限位/账期状态机/树�
 - 尚未覆盖：跨 Cell 划拨协议与搬迁、订阅/权益到根授信的正式装配、预算用量周期报表/导出、预留到期后台收束（过期不自动释放以免抹掉上游已发生效果）、端到端性能基准；本切片不改变 N2–N5 未完成状态。
 - **定向验证**：纯领域 `[budget]` 19 个用例/884 条断言通过（单位/角色名/权限位/账期状态机/整数溢出/树总量/可回收与结转/15 个规范摘要/6 类确定性 ID）；真实 PostgreSQL `[integration][cell_pg][budget]` 11 个用例/2421 条断言通过，覆盖迁移 0020、开账期与 owner 引导、授信/分配/回收/降级不变量、双连接并发预留不超支、结算一次与重放、关闭前置条件与跨期结转、撤权/委托/级联撤销/最后 owner、重启读回、用量与分录对账、直接 SQL 篡改被触发器/对账拒绝；HTTP + PG `[integration][api][cell][budget]` 2 个用例/538 条断言通过，覆盖生命周期/树/预留/治理/结转全流程、scope 独立门禁、未装配时 fail closed 503。验收同时修正测试侧两处断言（预算 head 单调时重放返回当前 head + 原分录证据；直接 SQL 撤销使用 DB 时钟）与 API 错误映射（`budget.period_state_conflict` → 409）。
 
+## 2026-12-19 F5 持久时间线、谱系分支与切点实施记录
+
+F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与切点摘要、节点/链校验、`TimelineChain → lineage::Lineage` 纯转换）、schema `0021_timeline`、PostgreSQL 适配器 `src/timeline_pg`、`CellService` 时间线命令/读面、`CellGateway`/应用网关与 REST 路由，并把 F3 记忆 `recall/explain` 的 `include_ancestors` 祖先可见性接到持久谱系上；含纯领域/真实 PostgreSQL/HTTP 测试。决策见 07 §8.1.6，路线见 08。
+
+- 谱系以 `(tenant, world, session)` 持久化：根节点无父、`fork_offset=0`、`depth=0`，分支记录父会话、分叉位点、canon、已提交水位 `committed_seq`、深度与 `sandbox/sealed`；深度上限 8，分叉位点不得越过父已提交水位；`advance` 严格前进（重复当前值的新命令 `timeline.watermark_invalid`，只有同命令同摘要重放幂等）。
+- `fork` / `sandbox` 追加新分支；`discard` 递归封存分支及全部后代（`sealed_at` 一次性写入、行永不删除、封存后不可再写/再分叉/复活），根不可丢弃；`rollback(source, to_seq)` 从更早的已提交位点追加新分支、不改写或删除原线，原线可继续审计。封存/水位/身份列全部由触发器保护，直接 SQL 篡改被拒绝。
+- 切点 `TimelineCutpoint` 固化一条已提交前缀 `(scope, session, cut_seq, canon, schema_version, digest)`，digest 由完整元组确定性 SHA-256 派生、切点 ID 由完整 `CommandKey` 域分离派生；切点不可变不可删除且 `cut_seq ≤ committed_seq`、canon 必须与当前会话一致。保留 pin 追加式记录、一次性 release，pin_count 由未释放 pin 计数；双连接并发 pin/release 与重复释放冲突已实测。
+- 命令复用 `CommandKey` + 规范摘要 + 幂等回执 + `UnknownCommit`：resource 位由 `(tenant, world)` 确定性派生的 timeline 控制资源构造（不是 Cell 流），同命令同摘要重放返回当前权威 head 与原证据、异摘要 `timeline.identity_conflict`，COMMIT 无确定回复返回 `timeline.commit_unknown`；锁序固定为会话行（session 字节序）→ 切点 → pin → 回执。
+- 记忆祖先可见性：`GET .../memories/recall|explain` 的 `include_ancestors` 由服务端从持久谱系取根→叶链并转换成纯 `lineage::Lineage` 后交给 F3 同源召回；切点前共享祖先可见，切点后父新增、兄弟/旁支、父看不到子与跨 owner/persona 零泄露；未启用该开关或未配置时间线存储时保持 F3 精确 session 隔离（后者 fail closed 为 `timeline.lineage_unavailable`）。
+- 尚未覆盖：会话内容事实的 checkpoint 复制与跨分区/跨 Cell fork 共置协议、持久导演暂停/冻结/单步/调速/注入/撤回命令、切点 GC 与保留到期执行、时间线实时订阅与端到端性能基准；本切片不改变 N2–N5 未完成状态。
+- **定向验证**：纯领域 `[timeline]` 36 个用例/599 条断言通过（节点/链/摘要/ID/水位/链→lineage 复现 `replay_chain`/`memory_visible`）；真实 PostgreSQL `[integration][cell_pg][timeline]` 8 个用例/1657 条断言通过（迁移 0021、register/advance/fork/discard/rollback、切点/pin 双连接并发、重启读回、重放与异摘要冲突、直接 SQL 篡改拒绝）；HTTP + PG `[integration][api][cell][timeline]` 5 个用例/956 条断言通过（完整图操作、切点与保留、scope 门禁、`include_ancestors` 记忆祖先/旁支/跨 owner 隔离、未配置存储 fail closed）；完整 Release CTest 18/18（174.14 s，无 SKIP）通过；运行角色脚本 7/7 与逻辑恢复 9/9（迁移 1–21、4 张时间线表空表核对）通过。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -57,6 +69,7 @@ F4 已实现纯领域 `src/budget`（强类型 ID/权限位/账期状态机/树�
 | F2 · 场景/共处/在场 | schema 0018 与 `src/scene` 已落地；真实 PG/HTTP 覆盖控制面、心跳/TTL/并发/重放、访客隔离、消息序号/分页与事实流不变性；`[scene]` 13/2,709、`[world]` 19/5,050 通过 | 场景消息实时广播/WS 订阅扇出、跨 Cell/分区搬迁、审核与历史清理、端到端性能基准；不改变 F3–F5、N4–N5 未完成状态 |
 | F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
 | F4 · 预算会计与治理 | `src/budget` 纯领域、schema 0020、`src/budget_pg`、CellService/HTTP 已落地并定向验收：`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538；脚本 7/7 + 逻辑恢复 9/9（迁移 1–20） | 跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束、性能基准；不影响 N2–N5 未完成状态 |
+| F5 · 时间线/谱系分支/切点 | `src/timeline`、schema 0021、`src/timeline_pg`、CellService/HTTP 与 F3 记忆 `include_ancestors` 已落地并定向验收：`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956；完整 CTest 18/18（174.14 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–21） | 内容级 checkpoint/跨分区 fork、持久导演暂停/调速/注入/撤回、切点 GC/保留到期、实时订阅与性能基准；不影响 N2–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |

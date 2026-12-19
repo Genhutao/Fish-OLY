@@ -392,6 +392,24 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-19）：** schema 0020 已在真实回环测试库应用（8 张权威表、21 个触发器）；纯领域 `[budget]` 19 个用例/884 条断言、真实 PostgreSQL 11 个用例/2421 条断言、真实 HTTP+PG 2 个用例/538 条断言通过，覆盖并发双连接不超支、结算一次与重放、关闭前置条件与跨期结转、撤权立即失权、委托级联撤销、最后 owner、重启读回、用量与分录对账、直接 SQL 篡改被触发器/对账拒绝；运行角色脚本 7/7 与逻辑恢复 9/9（迁移 1–20、8 张预算表空表核对）通过。验收中明确重放语义：预算 head 单调，重放返回原命令不可变分录证据 + 当前 head 且 `replayed=true`。跨 Cell 划拨协议、订阅/权益正式装配、周期报表与性能基准仍属后续工作，本切片不改变 N2–N5 未完成状态。
 
+### 8.1.6 F5 持久时间线与谱系分支架构决策（2026-12-19）
+
+**D-TIME-1：谱系是持久图，作用域为 `(tenant, world)`。** F5 持久化原 `lineage` 纯图的会话节点：`SessionId` 是完整强类型 ULID，节点固定 `(tenant, world, session)`；根节点无父、`fork_offset=0`、`depth=0`，其余节点记录父会话、分叉位点、canon 指针、已提交水位 `committed_seq`、深度与 `sandbox/sealed` 标记。深度上限与纯 `lineage::kMaxDepth` 一致（8）；同一父同一 `(offset)` 可分出多条互不可见分支。分叉位点不得写父的未来：`fork_offset <= parent.committed_seq` 在提交事务内校验；`advance` 只能严格前进——重复当前值的新命令被拒绝（`timeline.watermark_invalid`），只有同命令同摘要重放才幂等，禁止以回滚为名把水位调低。
+
+**D-TIME-2：沙盒、丢弃与回滚是追加式状态转换。** 沙盒分支以 `sandbox=true` 建立，可继续 `advance` 供演练；`discard` 封存该分支及其全部后代（`sealed_at` 一次性写入，行永不删除，封存节点不可再分叉、不可复活、不可继续写入），根节点不可丢弃。回滚不是改写历史：`rollback(source, to_seq)` 从更早的已提交位点追加一条新分支（新 `SessionId`），原线保持原样可审计，需要退役时由调用方显式 `discard`；任何回滚都不复用 seq、不删除事实、不声称撤销已发生的外部效果。封存节点仍可被审计读取（链查询包含封存段），但普通写入与分叉被拒绝。
+
+**D-TIME-3：不可变切点与保留 pin。** `TimelineCutpoint` 固化一条已提交前缀 `[0, cut_seq]`：`(scope, session, cut_seq, canon, schema_version, digest)`，`digest` 由完整元组确定性 SHA-256 派生，切点 ID 由完整 `CommandKey` 域分离派生；切点不可变、不可删除，`cut_seq` 必须 ≤ 当时已提交水位。保留 pin 是追加式证据：`pin` 增加一条未释放 pin，`release` 一次性置 `released_at_ms`，同一命令幂等、异摘要冲突，重复 release 显式冲突；pin 只证明“该前缀仍被保留声明引用”，不删除任何数据，也不替代备份/HA。pin/release 并发必须在真实双连接下验证计数正确且不超发。
+
+**D-TIME-4：分支 checkpoint 与有界重建。** 切点即分支 checkpoint 的元数据锚：分叉引用父切点（`fork_offset` 对应已提交前缀）与 canon，回溯只走祖先链且受深度 8 与有界查询约束，不做全史物化。F5 只持久谱系图、分叉/切点与 canon 指针；会话内容事实仍由既有会话引擎/事件流承载，内容级 checkpoint（把父前缀字节复制进子分支）与跨分区 fork 共置协议属于后续增量，不在本切片伪造。
+
+**D-TIME-5：schema 0021 与命令接入。** 新增权威表 `lineage_sessions`（可变水位/封存 head，fork 来源与身份列不可变）、不可变 `lineage_cutpoints`、`lineage_cut_pins`（单向释放）、幂等 `lineage_commands`；触发器保护根形状、深度/父链/`fork_offset ≤ parent.committed_seq`、水位单调、封存单向与不可复活、切点/pin/回执不可变与截断守卫。命令 `timeline.session.register|advance|fork|discard|rollback`、`timeline.cutpoint.create|pin|release` 均使用 `CommandKey` + 规范摘要 + 幂等回执 + `UnknownCommit` 语义；resource 位使用按 `(tenant, world)` 确定性派生的 timeline 控制资源，不新建 Cell 流。锁序固定为会话行（按 `session` 字节序）→ 切点 → pin → 回执，避免分叉与封存互相死锁。
+
+**D-TIME-6：记忆祖先可见性接入。** `GET .../memories/recall|explain` 增加显式 `include_ancestors`：服务端按 `(tenant, world, session)` 从持久谱系取根→叶祖先链，转换成纯 `lineage::Lineage` 后交给 F3 同源召回/explain。因此分叉切点前共享的祖先记忆可见，切点后父会话新增的记忆、兄弟/旁支与父看不到子保持零泄露；未启用 `include_ancestors` 或未配置时间线存储时行为保持 F3 的精确 session 隔离。谱系读取与召回在同一读取事务/快照内完成，不采用客户端可控的可见 session 列表。
+
+**验证要求：** 纯领域覆盖节点/切点校验、确定性 ID 与切点摘要、根/子形状与深度上限、水位单调、链构造（父链/offset/深度/作用域一致）与 `TimelineSnapshot → lineage::Lineage` 复现 `replay_chain`/`memory_visible`；真实 PostgreSQL 覆盖迁移 0021、注册/fork/advance、越界 offset、深度 8 拒绝、沙盒/丢弃封存整棵子树且根不可丢弃、回滚追加分支且原线不变、重启读回、切点不可变与双连接 pin/release 并发/重复释放冲突、命令重放/异摘要冲突、直接 SQL 篡改被触发器拒绝；HTTP 覆盖 register/advance/fork/sandbox/discard/rollback/checkpoint/pin/release/chain 与 scope 门禁，以及 `include_ancestors` 下“切点前祖先可见、切点后父新增/旁支不可见、无开关时保持精确 session”的记忆端到端用例；脚本与逻辑恢复兼容迁移 21。
+
+**验收记录（2026-12-19）：** schema 0021 在真实回环测试库应用（4 张权威表、9 个触发器）；纯领域 `[timeline]` 36 个用例/599 条断言、真实 PostgreSQL 8 个用例/1657 条断言、真实 HTTP+PG 5 个用例/956 条断言通过，覆盖 fork/advance/sandbox/discard 封存整棵子树、rollback 追加分支且原线不变、切点不可变与双连接 pin/release 并发、重启读回、命令重放/异摘要冲突、直接 SQL 篡改拒绝，以及 `include_ancestors` 下切点前祖先可见、切点后父新增/旁支/跨 owner 零泄露、未配置存储时 fail closed；完整 Release CTest 18/18（174.14 s，无 SKIP）通过；运行角色脚本 7/7 与逻辑恢复 9/9（迁移 1–21、4 张时间线表）通过。验收中把 `advance` 收紧为严格前进（重复当前值的新命令返回 `timeline.watermark_invalid`，只有同命令同摘要重放幂等）。内容级 checkpoint 复制、跨分区 fork 共置协议、持久导演暂停/调速/注入等仍属后续工作，本切片不改变 N2–N5 未完成状态。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。

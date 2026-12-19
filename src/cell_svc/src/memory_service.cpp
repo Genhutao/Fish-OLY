@@ -1,6 +1,8 @@
 // OLY · cell_svc: scoped-memory command issuance and read surface.
 #include "memory_service_impl.hpp"
 
+#include "timeline_service_impl.hpp"
+
 #include "oly/core/ulid.hpp"
 
 #include <cstdint>
@@ -119,7 +121,19 @@ Result<memory::MemoryRecallResult> recall_memory(
     if (!options.memory_store) {
         return unexpected(err("memory.unavailable", "memory service is not configured"));
     }
-    return options.memory_store->recall(request);
+    // include_ancestors is an explicit server-resolved switch: the client never supplies a
+    // visible-session list. Without a timeline authority this fails closed instead of
+    // silently falling back to exact-session isolation.
+    if (!request.include_ancestors) return options.memory_store->recall(request);
+    auto graph = timeline_lineage(
+        options, timeline::TimelineScope{request.scope.tenant, request.scope.world},
+        request.scope.session, request.scope.owner);
+    if (!graph) return unexpected(graph.error());
+    // The persisted root -> viewer chain becomes the same pure lineage graph F3 used, so
+    // fork cutoffs and sibling isolation apply identically after a restart.
+    memory::MemoryRecallRequest resolved = request;
+    resolved.lineage = &*graph;
+    return options.memory_store->recall(resolved);
 }
 
 Result<memory::MemoryExplainResult> explain_memory(
@@ -127,7 +141,14 @@ Result<memory::MemoryExplainResult> explain_memory(
     if (!options.memory_store) {
         return unexpected(err("memory.unavailable", "memory service is not configured"));
     }
-    return options.memory_store->explain(request);
+    if (!request.include_ancestors) return options.memory_store->explain(request);
+    auto graph = timeline_lineage(
+        options, timeline::TimelineScope{request.scope.tenant, request.scope.world},
+        request.scope.session, request.scope.owner);
+    if (!graph) return unexpected(graph.error());
+    memory::MemoryRecallRequest resolved = request;
+    resolved.lineage = &*graph;
+    return options.memory_store->explain(resolved);
 }
 
 } // namespace oly::cell_svc::detail
