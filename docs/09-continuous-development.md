@@ -109,6 +109,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `5af6884` | F5 持久时间线/谱系分支/切点：schema 0021（4 表/9 触发器）、`src/timeline` 纯领域、`src/timeline_pg`、CellService/HTTP、F3 记忆 `include_ancestors` 祖先可见性；`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956、Release CTest 18/18（174.14 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–21）。内容级 checkpoint/跨分区 fork、持久导演暂停/调速/注入/撤回、切点 GC/保留到期与性能基准仍缺 |
 | `a41a57f` | F4 预算会计与治理：schema 0020（8 表/21 触发器）、`src/budget` 纯领域、`src/budget_pg`、CellService/HTTP、账期关闭结转/预算树/预留结算/不可变分录与用量对账/租户预算治理；`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538、Release CTest 18/18（162.79 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–20）。跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束与性能基准仍缺 |
 | `9e4330a` | schema10 显式唯一 activation、事务内 exact 安装与正向确认；59/2918633、Release 18/18、六状态 fixture/source 恢复通过；runner adoption 与 fixed pending 退出未接入 |
 | `21a564e` | 真实 retain COMMIT 丢回复的 UNKNOWN、重试前可见性与同请求核对；定向 12/400614、Release 18/18，不代替三个新安装边界的故障实测 |
