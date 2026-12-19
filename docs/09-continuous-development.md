@@ -32,6 +32,21 @@ F3 已实现纯领域 scoped memory 引擎 `src/memory/{scoped_memory,scoped_mem
 - **回归与脚本复验**：完整 Release CTest 18/18 通过、159.07 s（16 个普通分片 + `oly.pg` 84.24 s + 独立 fail-stop 0.05 s），三项专用 PG DSN 显式启用、无 SKIP；运行角色脚本 7/7（真实 PG，4.158 s，要求迁移 19，记忆权威表只授 SELECT/INSERT、5 张可重建投影表允许 DELETE、其余拒绝）；逻辑恢复 9/9（真实演练 19.016 s，迁移 1–19、11 张记忆表为空表，全行/完整键/schema/sequence 对比与负例通过，恢复库保留）。
 - **验收中修复的旧测试基础设施缺口**：门禁自扫此前只做子串匹配，`world_commit(` 会被误判为 CRT `_commit(`，且 F1/F2 的世界/场景服务 ID 工厂锁与任务 worker 停机轮询未登记。现改为标识符边界匹配（新增反向用例），并补齐登记。`test_cell_service` 的 authority 夹具会复用共享测试库上一轮遗留的 sealed 分区；现只分配未分配分区，不再依赖旧运行的生命周期阶段。
 
+## 2026-12-19 F4 预算会计与治理实施记录
+
+F4 已实现纯领域 `src/budget`（强类型 ID/权限位/账期状态机/树与总量整数代数/规范摘要/确定性 ID）、schema `0020_budget`、PostgreSQL 适配器 `src/budget_pg`、`CellService` 预算命令与读面、`CellGateway`/应用网关与 REST 路由，以及纯领域/真实 PostgreSQL/HTTP 测试。决策与契约见 07 §8.1.5（`D-BUD-1..2a..6`），路线见 08。
+
+- 账期以 `(tenant, unit, period_no)` 定址、半开时间窗 `[starts_at_ms, ends_at_ms)`；状态只允许 `open → closing → closed`：`closing` 停止新授信/分配/预留但允许结算/释放，`close` 要求零在途预留（否则 `budget.reservations_outstanding`），按策略把根节点自身未分配未用余额结转至已存在的下一账期根节点（`carry_out`/`carry_in` 两条不可变分录），下一账期缺失显式失败；关闭/降级/撤权不重置消耗、不追溯已结算分录、重启不重置。
+- 预算树恒有 `limit = allocated_out + consumed + reserved + available` 且四项非负、`allocated_out+consumed+reserved <= limit`，由数据库 CHECK、entries 快照触发器、提交事务与纯领域校验共同保证；分配只从父可用余额划拨，回收只移动子节点未消费未预留部分，根降级 `budget.downgrade` 只回收根自身可用额度（`budget.insufficient_available` 超限），因此 `Σ 子 limit <= 父 limit` 是构造不变量。
+- 消费采用 `reserve → settle | release`：预留要求账期 open、当前有效 `spend` 权限与节点可用额，节点行锁内原子增加 `reserved`；结算要求 `0 <= actual <= reserved` 且一次结清，释放归还全部预留；预留行记录命令/摘要/操作者/过期时间，重复结算不同命令显式冲突，同命令同摘要重放。并发预留由叶子行锁串行化，父行只在低频分配/回收/关闭时更新。
+- 每次 head 变化写一条不可变 `budget_entries`：节点、种类（grant/allocate/reclaim/reserve/release/settle/carry_out/carry_in/downgrade/forfeit）、金额、四个显式增量与四项变化后快照、命令/摘要/操作者/时间；分录 ID 由完整 `CommandKey` 域分离 SHA-256 前 16 字节加序号确定性派生；权威表拒绝 `UPDATE`/`DELETE`/`TRUNCATE`。用量读面按节点自身聚合分录增量与最新快照，只有全部等于可变 head 时 `reconciled=true`。
+- 预算命令身份复用 `CommandKey`/规范摘要/幂等回执，resource 位为按租户确定性派生的 `budget_control_stream_id`（不是 Cell 流，不写 `stream_heads/facts`，不要求分区 epoch）；同命令同摘要重放、异摘要 `budget.identity_conflict`，COMMIT 无确定回复保留 `budget.commit_unknown` 交原命令核对。schema `budget_commands` 与业务变更同事务写入。
+- 租户预算治理：`budget_owners`（首 owner 由 open_period 建立，最后 owner 不可移除）、不可变 `budget_roles` revision、固定引用角色 revision 的 `budget_role_grants`（显式额外权限、父授权、深度/剩余深度 ≤8、到期、单向撤销并同事务递归撤销后代）；权限位 `read/allocate/spend/manage_periods/manage_grants/manage_owners`，未知 bit 拒绝，owner 隐式全部；读写均在提交事务内按 DB 时间重算有效权限，撤权/到期立即失权，不存在“无预算=无限放行”。
+- 与既有账务边界：F4 是期间/树/分区划拨层新权威，不写入、不改写、不借用 `charge_reservations`、`quota_accounts`、`admission_accounts`、`authority_provisions`，命令级固定费用与受理额度保持各自权威且不双记；分区节点是显式托管/划拨额度，不是跨分区共享总额行。
+- HTTP 面：`POST|GET /v1/cell/budget/periods`、`GET /v1/cell/budget/periods/{unit}/{period}`、`POST .../begin-close|close|grants|downgrade|allocations|reserve`、`POST .../nodes/{node}/reclaim`、`POST .../reservations/{reservation}/settle|release`、`GET .../nodes|entries|usage`、`GET|POST /v1/cell/budget/roles|role-grants|owners`、`POST .../role-grants/{grant}/revoke`、`POST .../owners/{principal}/remove`、`GET /v1/cell/budget/permissions`；治理写 admin、预留/结算/释放 reply、读 read，tenant 来自服务装配、actor 来自认证 principal，`OLY_BUDGET_DSN` 显式 opt-in 且未配置时 fail closed 为 `budget.unavailable`。
+- 尚未覆盖：跨 Cell 划拨协议与搬迁、订阅/权益到根授信的正式装配、预算用量周期报表/导出、预留到期后台收束（过期不自动释放以免抹掉上游已发生效果）、端到端性能基准；本切片不改变 N2–N5 未完成状态。
+- **定向验证**：纯领域 `[budget]` 19 个用例/884 条断言通过（单位/角色名/权限位/账期状态机/整数溢出/树总量/可回收与结转/15 个规范摘要/6 类确定性 ID）；真实 PostgreSQL `[integration][cell_pg][budget]` 11 个用例/2421 条断言通过，覆盖迁移 0020、开账期与 owner 引导、授信/分配/回收/降级不变量、双连接并发预留不超支、结算一次与重放、关闭前置条件与跨期结转、撤权/委托/级联撤销/最后 owner、重启读回、用量与分录对账、直接 SQL 篡改被触发器/对账拒绝；HTTP + PG `[integration][api][cell][budget]` 2 个用例/538 条断言通过，覆盖生命周期/树/预留/治理/结转全流程、scope 独立门禁、未装配时 fail closed 503。验收同时修正测试侧两处断言（预算 head 单调时重放返回当前 head + 原分录证据；直接 SQL 撤销使用 DB 时钟）与 API 错误映射（`budget.period_state_conflict` → 409）。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -41,6 +56,7 @@ F3 已实现纯领域 scoped memory 引擎 `src/memory/{scoped_memory,scoped_mem
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；窗口可选 `text_task` 固定费支持纯文本任务受理预留、fresh 安装一次结算/释放及无证据取消/到期释放；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过定向真实 PG 验收；genesis 不收费，不构成 admission quota、可变 usage 计费、外部未知效果对账或跨分区总额度保证 |
 | F2 · 场景/共处/在场 | schema 0018 与 `src/scene` 已落地；真实 PG/HTTP 覆盖控制面、心跳/TTL/并发/重放、访客隔离、消息序号/分页与事实流不变性；`[scene]` 13/2,709、`[world]` 19/5,050 通过 | 场景消息实时广播/WS 订阅扇出、跨 Cell/分区搬迁、审核与历史清理、端到端性能基准；不改变 F3–F5、N4–N5 未完成状态 |
 | F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
+| F4 · 预算会计与治理 | `src/budget` 纯领域、schema 0020、`src/budget_pg`、CellService/HTTP 已落地并定向验收：`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538；脚本 7/7 + 逻辑恢复 9/9（迁移 1–20） | 跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束、性能基准；不影响 N2–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
 | N2 · 持久 dispatch / runner / 恢复 | `9bc3b62`、`8cc9398`、`f98744d` 已提交 dispatch、恢复预留与 0002–0004 epoch recovery；`e569a84` 已提交独立 TaskStorageWorker 与 owned handoff；`0bf7db9` 已提交并验收 0006 known-result journal、完整 codec 与重启业务再验证 | 生产模型任务未接线、无通用 business revalidator；外部效果完成至 retain 前崩溃仍可能 unknown；其余业务接线、费用/unknown 对账、冷热执行、公平性仍缺，N2 未完成 |

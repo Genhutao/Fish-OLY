@@ -115,6 +115,13 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/memory_pg/src/postgres_memory_store.cpp", "std::unique_lock", "记忆连接槽位借用截止等待"},
         {"src/memory_pg/src/postgres_memory_store.cpp", "std::lock_guard", "记忆连接槽位归还短临界区"},
         {"src/memory_pg/src/postgres_memory_store.cpp", "std::scoped_lock", "记忆连接槽位短临界区"},
+        // F4 budget PostgreSQL adapter: bounded connection pool slots; the lock only
+        // protects slot borrow/return and never spans SQL/network work.
+        {"src/budget_pg/src/postgres_budget_store.cpp", "std::mutex", "libpq 预算连接池槽位所有权"},
+        {"src/budget_pg/src/postgres_budget_store.cpp", "std::condition_variable", "有界预算连接池借用唤醒"},
+        {"src/budget_pg/src/postgres_budget_store.cpp", "std::unique_lock", "预算连接槽位借用截止等待"},
+        {"src/budget_pg/src/postgres_budget_store.cpp", "std::lock_guard", "预算连接槽位归还短临界区"},
+        {"src/budget_pg/src/postgres_budget_store.cpp", "std::scoped_lock", "预算连接槽位短临界区"},
         {"src/cell_svc/src/cell_service.cpp", "std::mutex", "命令/事件 ID 工厂的短串行化"},
         {"src/cell_svc/src/cell_service.cpp", "std::lock_guard", "ID 分配短临界区"},
         // F1/F2 世界/场景服务沿用同一 ID 工厂串行化模式：锁只包住命令身份分配，

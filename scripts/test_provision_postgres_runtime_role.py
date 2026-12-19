@@ -82,33 +82,54 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=19', sql)
-        self.assertIn("candidate='0019_memory_scopes'", sql)
-        self.assertIn('role provisioning requires migration 19', sql)
+        self.assertIn('version=20', sql)
+        self.assertIn("candidate='0020_budget'", sql)
+        self.assertIn('role provisioning requires migration 20', sql)
+        self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-19 OLY cell schema', r.__doc__)
+        self.assertIn('migration-20 OLY cell schema', r.__doc__)
         self.assertIn('rebuildable memory projection tables', r.__doc__)
         self.assertIn('memory scope and head rows remain', r.__doc__)
+        self.assertIn('F4 budget entries, command receipts, and role policies', r.__doc__)
+        self.assertIn('never receive DELETE', r.__doc__)
         revoke = sql.index('REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER\n'
                            '  ON ALL TABLES IN SCHEMA oly_cell')
         memory_revoke = sql.index('REVOKE UPDATE ON oly_cell."memory_revisions", '
                                   'oly_cell."memory_overlays", '
                                   'oly_cell."memory_legacy_bindings", '
                                   'oly_cell."memory_commands"')
+        budget_revoke = sql.index('oly_cell."budget_entries", '
+                                  'oly_cell."budget_commands", '
+                                  'oly_cell."budget_roles"')
         owner_grant = sql.index('GRANT DELETE ON oly_cell.world_owners TO "oly_runtime";')
+        budget_owner_grant = sql.index(
+            'GRANT DELETE ON oly_cell.budget_owners TO "oly_runtime";')
         presence_grant = sql.index('GRANT DELETE ON oly_cell.scene_presence TO "oly_runtime";')
         self.assertLess(revoke, owner_grant)
         self.assertLess(revoke, presence_grant)
         self.assertLess(revoke, memory_revoke)
         self.assertLess(memory_revoke, owner_grant)
+        self.assertLess(memory_revoke, budget_revoke)
+        self.assertLess(budget_revoke, owner_grant)
+        self.assertLess(owner_grant, budget_owner_grant)
+        self.assertLess(budget_revoke, budget_owner_grant)
         for table in r.MEMORY_DELETE_TABLES:
             grant = sql.index(f'GRANT DELETE ON oly_cell."{table}" TO "oly_runtime";')
             self.assertLess(revoke, grant)
             self.assertLess(memory_revoke, grant)
-        self.assertEqual(sql.count('GRANT DELETE'), 7)
+        self.assertEqual(sql.count('GRANT DELETE'), 8)
         for table in r.MEMORY_APPEND_ONLY_TABLES:
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        for table in r.BUDGET_APPEND_ONLY_TABLES:
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        # Mutable budget authority/head rows keep the default SELECT/INSERT/UPDATE
+        # grants and are never named in a destructive or append-only clause.
+        for table in ('budget_periods', 'budget_nodes', 'budget_reservations',
+                      'budget_role_grants'):
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'oly_cell."{table}"', sql)
         with self.assertRaises(r.RoleError):
             r.provisioning_sql('bad;role')
 
@@ -248,6 +269,29 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'UPDATE') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') THEN
         RAISE EXCEPTION 'missing memory table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_nodes', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_nodes', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_nodes', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_reservations', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_reservations', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_reservations', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_entries', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_entries', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_roles', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_roles', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'DELETE') THEN
+        RAISE EXCEPTION 'missing budget table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.schema_migrations', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.partitions', 'INSERT') OR
@@ -281,6 +325,17 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.memory_revisions', 'TRUNCATE') OR
        has_table_privilege(current_user, 'oly_cell.memory_heads', 'TRUNCATE') THEN
         RAISE EXCEPTION 'unexpected destructive or grant privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.budget_periods', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_nodes', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_reservations', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_entries', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_entries', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_commands', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_roles', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_roles', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected budget destructive privilege'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
         RAISE EXCEPTION 'missing function execute'; END IF;
 END $check$;
@@ -343,6 +398,27 @@ DELETE FROM oly_cell.memory_predicates WHERE false;
 UPDATE oly_cell.memory_index_meta SET watermark = watermark WHERE false;
 INSERT INTO oly_cell.memory_index_meta SELECT * FROM oly_cell.memory_index_meta WHERE false;
 DELETE FROM oly_cell.memory_index_meta WHERE false;
+SELECT count(*) FROM oly_cell.budget_periods;
+SELECT count(*) FROM oly_cell.budget_nodes;
+SELECT count(*) FROM oly_cell.budget_entries;
+SELECT count(*) FROM oly_cell.budget_reservations;
+SELECT count(*) FROM oly_cell.budget_commands;
+SELECT count(*) FROM oly_cell.budget_owners;
+SELECT count(*) FROM oly_cell.budget_roles;
+SELECT count(*) FROM oly_cell.budget_role_grants;
+INSERT INTO oly_cell.budget_periods SELECT * FROM oly_cell.budget_periods WHERE false;
+INSERT INTO oly_cell.budget_nodes SELECT * FROM oly_cell.budget_nodes WHERE false;
+INSERT INTO oly_cell.budget_entries SELECT * FROM oly_cell.budget_entries WHERE false;
+INSERT INTO oly_cell.budget_reservations SELECT * FROM oly_cell.budget_reservations WHERE false;
+INSERT INTO oly_cell.budget_commands SELECT * FROM oly_cell.budget_commands WHERE false;
+INSERT INTO oly_cell.budget_owners SELECT * FROM oly_cell.budget_owners WHERE false;
+INSERT INTO oly_cell.budget_roles SELECT * FROM oly_cell.budget_roles WHERE false;
+INSERT INTO oly_cell.budget_role_grants SELECT * FROM oly_cell.budget_role_grants WHERE false;
+UPDATE oly_cell.budget_periods SET revision = revision WHERE false;
+UPDATE oly_cell.budget_nodes SET revision = revision WHERE false;
+UPDATE oly_cell.budget_reservations SET updated_at_ms = updated_at_ms WHERE false;
+UPDATE oly_cell.budget_role_grants SET revoked_at_ms = revoked_at_ms WHERE false;
+DELETE FROM oly_cell.budget_owners WHERE false;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -373,6 +449,16 @@ DELETE FROM oly_cell.memory_index_meta WHERE false;
                 "DELETE FROM oly_cell.memory_commands WHERE false;",
                 "UPDATE oly_cell.memory_commands SET action = action WHERE false;",
                 "TRUNCATE oly_cell.memory_commands;",
+                "DELETE FROM oly_cell.budget_periods WHERE false;",
+                "DELETE FROM oly_cell.budget_nodes WHERE false;",
+                "DELETE FROM oly_cell.budget_entries WHERE false;",
+                "DELETE FROM oly_cell.budget_reservations WHERE false;",
+                "DELETE FROM oly_cell.budget_commands WHERE false;",
+                "DELETE FROM oly_cell.budget_roles WHERE false;",
+                "DELETE FROM oly_cell.budget_role_grants WHERE false;",
+                "UPDATE oly_cell.budget_entries SET entry_id = entry_id WHERE false;",
+                "UPDATE oly_cell.budget_commands SET action = action WHERE false;",
+                "UPDATE oly_cell.budget_roles SET revision = revision WHERE false;",
                 "TRUNCATE oly_cell.receipts;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
@@ -554,6 +640,29 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'UPDATE') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') THEN
         RAISE EXCEPTION 'missing inherited memory table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_nodes', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_nodes', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_nodes', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_reservations', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_reservations', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_reservations', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_entries', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_entries', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_roles', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_roles', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.budget_owners', 'DELETE') THEN
+        RAISE EXCEPTION 'missing inherited budget table DML'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.worlds', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scenes', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_participants', 'DELETE') OR
@@ -572,6 +681,17 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.memory_commands', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.memory_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected inherited world/scene/memory delete'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.budget_periods', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_nodes', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_reservations', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_role_grants', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_entries', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_entries', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_commands', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_roles', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.budget_roles', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected inherited budget destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -607,6 +727,19 @@ END $login_grants$;
                 "DELETE FROM oly_cell.memory_entities WHERE false;",
                 "DELETE FROM oly_cell.memory_predicates WHERE false;",
                 "DELETE FROM oly_cell.memory_index_meta WHERE false;",
+                "UPDATE oly_cell.budget_periods SET revision = revision WHERE false;",
+                "UPDATE oly_cell.budget_nodes SET revision = revision WHERE false;",
+                "UPDATE oly_cell.budget_reservations SET updated_at_ms = updated_at_ms "
+                "WHERE false;",
+                "UPDATE oly_cell.budget_role_grants SET revoked_at_ms = revoked_at_ms "
+                "WHERE false;",
+                "INSERT INTO oly_cell.budget_entries SELECT * FROM oly_cell.budget_entries "
+                "WHERE false;",
+                "INSERT INTO oly_cell.budget_commands SELECT * FROM oly_cell.budget_commands "
+                "WHERE false;",
+                "INSERT INTO oly_cell.budget_roles SELECT * FROM oly_cell.budget_roles "
+                "WHERE false;",
+                "DELETE FROM oly_cell.budget_owners WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -634,6 +767,16 @@ END $login_grants$;
                 "DELETE FROM oly_cell.memory_legacy_bindings WHERE false;",
                 "DELETE FROM oly_cell.memory_commands WHERE false;",
                 "UPDATE oly_cell.memory_commands SET action = action WHERE false;",
+                "DELETE FROM oly_cell.budget_periods WHERE false;",
+                "DELETE FROM oly_cell.budget_nodes WHERE false;",
+                "DELETE FROM oly_cell.budget_entries WHERE false;",
+                "DELETE FROM oly_cell.budget_reservations WHERE false;",
+                "DELETE FROM oly_cell.budget_commands WHERE false;",
+                "DELETE FROM oly_cell.budget_roles WHERE false;",
+                "DELETE FROM oly_cell.budget_role_grants WHERE false;",
+                "UPDATE oly_cell.budget_entries SET entry_id = entry_id WHERE false;",
+                "UPDATE oly_cell.budget_commands SET action = action WHERE false;",
+                "UPDATE oly_cell.budget_roles SET revision = revision WHERE false;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

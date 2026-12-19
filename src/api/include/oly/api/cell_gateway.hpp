@@ -6,6 +6,7 @@
 
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
+#include "oly/budget/budget_store.hpp"
 #include "oly/memory/scoped_memory.hpp"
 #include "oly/scene/store.hpp"
 #include "oly/world/codec.hpp"
@@ -346,6 +347,251 @@ using CellMemoryPutOutcome = std::variant<memory::MemoryRevisionResult,
 using CellMemoryReviewOutcome = std::variant<memory::MemoryReviewResult,
                                              cell::NotCommitted, cell::UnknownCommit>;
 
+// ── F4 tenant budget slice ───────────────────────────────────────────────
+// The tenant is fixed by the server assembly. actor/reader is the authenticated
+// principal injected by the HTTP edge, never a client-supplied body or query field.
+struct CellBudgetOpenPeriodRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::int64_t starts_at_ms{};
+    std::int64_t ends_at_ms{};
+    budget::BudgetCarryoverPolicy carryover_policy{budget::BudgetCarryoverPolicy::none};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetBeginClosePeriodRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetClosePeriodRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetGrantRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::int64_t amount{};
+    std::string source_ref;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetDowngradeRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::int64_t amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetAllocateRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetNodeId parent_node;
+    budget::BudgetNodeRef child;
+    std::int64_t amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetReclaimRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetNodeId node;
+    std::int64_t amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetReserveRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetNodeId node;
+    std::int64_t amount{};
+    std::optional<std::int64_t> expires_at_ms;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetSettleRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetReservationId reservation;
+    std::int64_t actual_amount{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetReleaseRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetReservationId reservation;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetPublishRoleRequest {
+    cell::TenantId tenant;
+    std::string role_name;
+    budget::BudgetPermissionMask permissions{};
+    std::uint32_t max_delegation_depth{};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetIssueGrantRequest {
+    cell::TenantId tenant;
+    oly::PrincipalId principal;
+    std::string role_name;
+    std::uint64_t role_revision{};
+    budget::BudgetPermissionMask extra_permissions{};
+    std::optional<budget::BudgetGrantId> parent_grant;
+    std::optional<std::int64_t> expires_at_ms;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetRevokeGrantRequest {
+    cell::TenantId tenant;
+    budget::BudgetGrantId grant;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetAddOwnerRequest {
+    cell::TenantId tenant;
+    oly::PrincipalId principal;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetRemoveOwnerRequest {
+    cell::TenantId tenant;
+    oly::PrincipalId principal;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetGetPeriodRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListPeriodsRequest {
+    cell::TenantId tenant;
+    std::optional<std::string> unit;
+    std::uint32_t limit{budget::max_budget_period_page};
+    std::optional<std::uint64_t> after_period_no;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetGetNodeRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetNodeId node;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListNodesRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::optional<budget::BudgetNodeKind> kind;
+    std::optional<budget::BudgetNodeId> parent_node;
+    std::uint32_t limit{budget::max_budget_node_page};
+    std::optional<budget::BudgetNodeId> after_node;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListEntriesRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::optional<budget::BudgetNodeId> node;
+    std::uint32_t limit{budget::max_budget_entry_page};
+    std::optional<std::int64_t> after_at_ms;
+    std::optional<budget::BudgetEntryId> after_entry;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetUsageRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    std::optional<budget::BudgetNodeId> node;
+    std::optional<budget::BudgetEntryKind> kind;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListRolesRequest {
+    cell::TenantId tenant;
+    std::uint32_t limit{budget::max_budget_role_page};
+    std::optional<std::string> after_role_name;
+    std::optional<std::uint64_t> after_revision;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListGrantsRequest {
+    cell::TenantId tenant;
+    std::optional<oly::PrincipalId> principal;
+    std::uint32_t limit{budget::max_budget_grant_page};
+    std::optional<budget::BudgetGrantId> after_grant;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListOwnersRequest {
+    cell::TenantId tenant;
+    std::uint32_t limit{budget::max_budget_owner_page};
+    std::optional<oly::PrincipalId> after_principal;
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetPermissionsRequest {
+    cell::TenantId tenant;
+    oly::PrincipalId principal;
+    std::optional<std::int64_t> at_ms;
+    oly::PrincipalId reader;
+};
+
+using CellBudgetPeriodOpenOutcome =
+    std::variant<budget::BudgetPeriodOpenResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetPeriodStateOutcome =
+    std::variant<budget::BudgetPeriodStateResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetGrantOutcome =
+    std::variant<budget::BudgetGrantResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetAllocationOutcome =
+    std::variant<budget::BudgetAllocationResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetReservationOutcome =
+    std::variant<budget::BudgetReservationResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetRoleOutcome =
+    std::variant<budget::BudgetRoleResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetGrantIssueOutcome =
+    std::variant<budget::BudgetGrantIssueResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetGrantRevokeOutcome =
+    std::variant<budget::BudgetGrantRevokeResult, cell::NotCommitted, cell::UnknownCommit>;
+using CellBudgetOwnerOutcome =
+    std::variant<budget::BudgetOwnerResult, cell::NotCommitted, cell::UnknownCommit>;
+
 // Authority is expressed with the portable contract types only; the api layer never
 // includes the PostgreSQL adapter header.
 struct CellAuthority {
@@ -490,6 +736,103 @@ public:
     virtual Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest&) {
         return unexpected(err("cell.unsupported", "memory explain is not supported"));
+    }
+    // Optional F4 tenant budget port (appended after the F3 surface). Every method is
+    // optional so existing adapters keep compiling; unsupported implementations fail
+    // closed with budget.unsupported instead of pretending the ledger is unlimited.
+    virtual CellBudgetPeriodOpenOutcome open_budget_period(const CellBudgetOpenPeriodRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget periods are not supported")};
+    }
+    virtual CellBudgetPeriodStateOutcome begin_close_budget_period(
+        const CellBudgetBeginClosePeriodRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget period close is not supported")};
+    }
+    virtual CellBudgetPeriodStateOutcome close_budget_period(
+        const CellBudgetClosePeriodRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget period close is not supported")};
+    }
+    virtual CellBudgetGrantOutcome grant_budget(const CellBudgetGrantRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget grants are not supported")};
+    }
+    virtual CellBudgetGrantOutcome downgrade_budget(const CellBudgetDowngradeRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget downgrades are not supported")};
+    }
+    virtual CellBudgetAllocationOutcome allocate_budget(const CellBudgetAllocateRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget allocation is not supported")};
+    }
+    virtual CellBudgetAllocationOutcome reclaim_budget(const CellBudgetReclaimRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget reclaim is not supported")};
+    }
+    virtual CellBudgetReservationOutcome reserve_budget(const CellBudgetReserveRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget reserve is not supported")};
+    }
+    virtual CellBudgetReservationOutcome settle_budget(const CellBudgetSettleRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget settle is not supported")};
+    }
+    virtual CellBudgetReservationOutcome release_budget(const CellBudgetReleaseRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget release is not supported")};
+    }
+    virtual CellBudgetRoleOutcome publish_budget_role(const CellBudgetPublishRoleRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget roles are not supported")};
+    }
+    virtual CellBudgetGrantIssueOutcome issue_budget_grant(
+        const CellBudgetIssueGrantRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget grant issuance is not supported")};
+    }
+    virtual CellBudgetGrantRevokeOutcome revoke_budget_grant(
+        const CellBudgetRevokeGrantRequest&) {
+        return cell::NotCommitted{
+            err("budget.unsupported", "budget grant revocation is not supported")};
+    }
+    virtual CellBudgetOwnerOutcome add_budget_owner(const CellBudgetAddOwnerRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget owners are not supported")};
+    }
+    virtual CellBudgetOwnerOutcome remove_budget_owner(const CellBudgetRemoveOwnerRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget owners are not supported")};
+    }
+    virtual Result<budget::BudgetPeriodView> get_budget_period(
+        const CellBudgetGetPeriodRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetPeriodPage> list_budget_periods(
+        const CellBudgetListPeriodsRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetNodeView> get_budget_node(
+        const CellBudgetGetNodeRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetNodePage> list_budget_nodes(
+        const CellBudgetListNodesRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetEntryPage> list_budget_entries(
+        const CellBudgetListEntriesRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetUsageView> budget_usage(const CellBudgetUsageRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetRolePage> list_budget_roles(
+        const CellBudgetListRolesRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetGrantPage> list_budget_grants(
+        const CellBudgetListGrantsRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetOwnerPage> list_budget_owners(
+        const CellBudgetListOwnersRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
+        const CellBudgetPermissionsRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
     }
 };
 

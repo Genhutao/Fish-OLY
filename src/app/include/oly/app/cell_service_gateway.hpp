@@ -88,6 +88,56 @@ public:
         const memory::MemoryRecallRequest& request) override;
     Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest& request) override;
+    api::CellBudgetPeriodOpenOutcome open_budget_period(
+        const api::CellBudgetOpenPeriodRequest& request) override;
+    api::CellBudgetPeriodStateOutcome begin_close_budget_period(
+        const api::CellBudgetBeginClosePeriodRequest& request) override;
+    api::CellBudgetPeriodStateOutcome close_budget_period(
+        const api::CellBudgetClosePeriodRequest& request) override;
+    api::CellBudgetGrantOutcome grant_budget(
+        const api::CellBudgetGrantRequest& request) override;
+    api::CellBudgetGrantOutcome downgrade_budget(
+        const api::CellBudgetDowngradeRequest& request) override;
+    api::CellBudgetAllocationOutcome allocate_budget(
+        const api::CellBudgetAllocateRequest& request) override;
+    api::CellBudgetAllocationOutcome reclaim_budget(
+        const api::CellBudgetReclaimRequest& request) override;
+    api::CellBudgetReservationOutcome reserve_budget(
+        const api::CellBudgetReserveRequest& request) override;
+    api::CellBudgetReservationOutcome settle_budget(
+        const api::CellBudgetSettleRequest& request) override;
+    api::CellBudgetReservationOutcome release_budget(
+        const api::CellBudgetReleaseRequest& request) override;
+    api::CellBudgetRoleOutcome publish_budget_role(
+        const api::CellBudgetPublishRoleRequest& request) override;
+    api::CellBudgetGrantIssueOutcome issue_budget_grant(
+        const api::CellBudgetIssueGrantRequest& request) override;
+    api::CellBudgetGrantRevokeOutcome revoke_budget_grant(
+        const api::CellBudgetRevokeGrantRequest& request) override;
+    api::CellBudgetOwnerOutcome add_budget_owner(
+        const api::CellBudgetAddOwnerRequest& request) override;
+    api::CellBudgetOwnerOutcome remove_budget_owner(
+        const api::CellBudgetRemoveOwnerRequest& request) override;
+    Result<budget::BudgetPeriodView> get_budget_period(
+        const api::CellBudgetGetPeriodRequest& request) override;
+    Result<budget::BudgetPeriodPage> list_budget_periods(
+        const api::CellBudgetListPeriodsRequest& request) override;
+    Result<budget::BudgetNodeView> get_budget_node(
+        const api::CellBudgetGetNodeRequest& request) override;
+    Result<budget::BudgetNodePage> list_budget_nodes(
+        const api::CellBudgetListNodesRequest& request) override;
+    Result<budget::BudgetEntryPage> list_budget_entries(
+        const api::CellBudgetListEntriesRequest& request) override;
+    Result<budget::BudgetUsageView> budget_usage(
+        const api::CellBudgetUsageRequest& request) override;
+    Result<budget::BudgetRolePage> list_budget_roles(
+        const api::CellBudgetListRolesRequest& request) override;
+    Result<budget::BudgetGrantPage> list_budget_grants(
+        const api::CellBudgetListGrantsRequest& request) override;
+    Result<budget::BudgetOwnerPage> list_budget_owners(
+        const api::CellBudgetListOwnersRequest& request) override;
+    Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
+        const api::CellBudgetPermissionsRequest& request) override;
 
 private:
     std::shared_ptr<cell_svc::CellService> service_;

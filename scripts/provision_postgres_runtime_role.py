@@ -8,18 +8,23 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-19 OLY cell schema.
+It requires the target database to contain the migration-20 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
 oly_cell.world_owners (owner removal is guarded by its last-owner trigger),
-oly_cell.scene_presence (scene leave removes the presence row), and the
+oly_cell.budget_owners (budget owner removal is guarded by its last-owner
+trigger), oly_cell.scene_presence (scene leave removes the presence row), and the
 rebuildable memory projection tables (memory_search_docs, memory_search_terms,
 memory_entities, memory_predicates, memory_index_meta). Memory candidate
 revisions, overlays, legacy bindings, and command receipts are append-only
 (SELECT/INSERT only, no UPDATE/DELETE); memory scope and head rows remain
-SELECT/INSERT/UPDATE. DDL, DELETE on other tables, TRUNCATE, REFERENCES, TRIGGER,
-role administration, and session_replication_role remain unavailable.
+SELECT/INSERT/UPDATE. F4 budget entries, command receipts, and role policies are
+append-only (SELECT/INSERT only, no UPDATE/DELETE); budget periods, nodes,
+reservations, and role grants stay SELECT/INSERT/UPDATE (role grants only update
+for one-way revocation) and never receive DELETE. DDL, DELETE on other tables,
+TRUNCATE, REFERENCES, TRIGGER, role administration, and session_replication_role
+remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
 database isolation, not a substitute for authentication, TLS, or backup/HA.
 """
@@ -59,6 +64,11 @@ MEMORY_DELETE_TABLES = (
     "memory_entities",
     "memory_predicates",
     "memory_index_meta",
+)
+BUDGET_APPEND_ONLY_TABLES = (
+    "budget_entries",
+    "budget_commands",
+    "budget_roles",
 )
 
 
@@ -133,7 +143,9 @@ def provisioning_sql(role):
     validate_role(role)
     qrole = ident(role)
     admin = ", ".join("oly_cell." + ident(t) for t in ADMIN_READ_TABLES)
-    append_only = ", ".join("oly_cell." + ident(t) for t in MEMORY_APPEND_ONLY_TABLES)
+    append_only = ", ".join(
+        "oly_cell." + ident(t)
+        for t in MEMORY_APPEND_ONLY_TABLES + BUDGET_APPEND_ONLY_TABLES)
     memory_delete_grants = "\n".join(
         f"GRANT DELETE ON oly_cell.{ident(t)} TO {qrole};"
         for t in MEMORY_DELETE_TABLES)
@@ -143,9 +155,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=19
-                   AND candidate='0019_memory_scopes') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 19';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=20
+                   AND candidate='0020_budget') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 20';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -173,12 +185,16 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON {admin} FROM {qr
 REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
   ON ALL TABLES IN SCHEMA oly_cell FROM {qrole};
 -- Owner memberships are insert/delete-only for the store; the world_owners guard
--- trigger still rejects removing the last owner. Scene presence leave deletes its
--- presence row; memory derived projection tables are rebuildable. Memory authority
--- evidence (revisions/overlays/legacy bindings/command receipts) is append-only:
--- SELECT/INSERT only, never UPDATE/DELETE. Scope/head rows stay mutable.
+-- trigger still rejects removing the last owner. Budget owner removal uses the
+-- same guarded pattern. Scene presence leave deletes its presence row; memory
+-- derived projection tables are rebuildable. Memory authority evidence
+-- (revisions/overlays/legacy bindings/command receipts) is append-only:
+-- SELECT/INSERT only, never UPDATE/DELETE. Scope/head rows stay mutable. F4
+-- budget entries, command receipts, and role policy rows are likewise append-only,
+-- while budget periods/nodes/reservations/role grants stay mutable without DELETE.
 REVOKE UPDATE ON {append_only} FROM {qrole};
 GRANT DELETE ON oly_cell.world_owners TO {qrole};
+GRANT DELETE ON oly_cell.budget_owners TO {qrole};
 GRANT DELETE ON oly_cell.scene_presence TO {qrole};
 {memory_delete_grants}
 REVOKE CREATE ON SCHEMA oly_cell FROM {qrole};

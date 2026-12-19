@@ -5,6 +5,7 @@
 #pragma once
 
 #include "oly/cell_pg/postgres_store.hpp"
+#include "oly/cell_svc/budget_service.hpp"
 #include "oly/cell_svc/memory_service.hpp"
 #include "oly/cell_svc/scene_service.hpp"
 #include "oly/cell_svc/world_service.hpp"
@@ -66,6 +67,9 @@ struct CellServiceOptions {
     // F3 scoped memory authority/projection port. Null keeps memory endpoints closed
     // with memory.unavailable; it never falls back to a legacy in-process ledger.
     std::shared_ptr<memory::ScopedMemoryStore> memory_store;
+    // F4 tenant budget authority port. Null keeps every budget endpoint closed with
+    // budget.unavailable; no in-process ledger or "unlimited" fallback exists.
+    std::shared_ptr<budget::BudgetStore> budget_store;
     // Trusted application composition key. The service signs fresh admissions; it never
     // re-signs an old command with a later window.
     cell::IdentitySigningKey signing_key;
@@ -294,6 +298,37 @@ public:
     Result<memory::MemoryRebuildResult> rebuild_memory_scope(
         const memory::MemoryScope& scope);
     Result<memory::MemoryIndexStats> memory_index_stats(const memory::MemoryScope& scope);
+
+    // F4 tenant budget accounting and governance. Mutations issue signed command
+    // identities over the tenant budget control resource and keep durable receipts;
+    // reads require the caller's effective tenant budget permission.
+    BudgetPeriodOpenOutcome open_budget_period(const OpenBudgetPeriodRequest& request);
+    BudgetPeriodStateOutcome begin_close_budget_period(
+        const BeginCloseBudgetPeriodRequest& request);
+    BudgetPeriodStateOutcome close_budget_period(const CloseBudgetPeriodRequest& request);
+    BudgetGrantOutcome grant_budget(const GrantBudgetRequest& request);
+    BudgetGrantOutcome downgrade_budget(const DowngradeBudgetRequest& request);
+    BudgetAllocationOutcome allocate_budget(const AllocateBudgetRequest& request);
+    BudgetAllocationOutcome reclaim_budget(const ReclaimBudgetRequest& request);
+    BudgetReservationOutcome reserve_budget(const ReserveBudgetRequest& request);
+    BudgetReservationOutcome settle_budget(const SettleBudgetRequest& request);
+    BudgetReservationOutcome release_budget(const ReleaseBudgetRequest& request);
+    BudgetRoleOutcome publish_budget_role(const PublishBudgetRoleRequest& request);
+    BudgetGrantIssueOutcome issue_budget_grant(const IssueBudgetGrantRequest& request);
+    BudgetGrantRevokeOutcome revoke_budget_grant(const RevokeBudgetGrantRequest& request);
+    BudgetOwnerOutcome add_budget_owner(const AddBudgetOwnerRequest& request);
+    BudgetOwnerOutcome remove_budget_owner(const RemoveBudgetOwnerRequest& request);
+    Result<budget::BudgetPeriodView> get_budget_period(const GetBudgetPeriodQuery& query);
+    Result<budget::BudgetPeriodPage> list_budget_periods(const ListBudgetPeriodsQuery& query);
+    Result<budget::BudgetNodeView> get_budget_node(const GetBudgetNodeQuery& query);
+    Result<budget::BudgetNodePage> list_budget_nodes(const ListBudgetNodesQuery& query);
+    Result<budget::BudgetEntryPage> list_budget_entries(const ListBudgetEntriesQuery& query);
+    Result<budget::BudgetUsageView> budget_usage(const BudgetUsageQuery& query);
+    Result<budget::BudgetRolePage> list_budget_roles(const ListBudgetRolesQuery& query);
+    Result<budget::BudgetGrantPage> list_budget_grants(const ListBudgetGrantsQuery& query);
+    Result<budget::BudgetOwnerPage> list_budget_owners(const ListBudgetOwnersQuery& query);
+    Result<budget::BudgetEffectivePermissions> budget_effective_permissions(
+        const BudgetEffectivePermissionsQuery& query);
 
 private:
     struct Impl;

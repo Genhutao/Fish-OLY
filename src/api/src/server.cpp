@@ -5175,6 +5175,54 @@ unsigned status_for(const Error& e) {
         e.code == "memory.storage_error" || e.code == "memory.constraint_violation") {
         return 503;
     }
+    // ── F4 tenant budget ────────────────────────────────────────────────────
+    if (e.code.starts_with("budget.invalid") || e.code == "budget.unknown_permission") {
+        return 400;
+    }
+    if (e.code == "budget.permission_denied" || e.code == "budget.delegation_denied" ||
+        e.code == "budget.no_delegation_authority" || e.code == "budget.owner_required") {
+        return 403;
+    }
+    if (e.code == "budget.not_found" || e.code == "budget.period_not_found" ||
+        e.code == "budget.node_not_found" || e.code == "budget.reservation_not_found" ||
+        e.code == "budget.role_not_found" || e.code == "budget.grant_not_found" ||
+        e.code == "budget.owner_not_found" || e.code == "budget.principal_not_found") {
+        return 404;
+    }
+    if (e.code == "budget.identity_conflict" || e.code == "budget.stale_revision" ||
+        e.code == "budget.revision_conflict" || e.code == "budget.insufficient_available" ||
+        e.code == "budget.available_insufficient" || e.code == "budget.reservations_outstanding" ||
+        e.code == "budget.next_period_missing" || e.code == "budget.amount_overflow" ||
+        e.code == "budget.downgrade_exceeds_available" || e.code == "budget.node_overcommitted" ||
+        e.code == "budget.period_exists" || e.code == "budget.period_closed" ||
+        e.code == "budget.period_state_conflict" ||
+        e.code == "budget.period_state_invalid" || e.code == "budget.period_revision_invalid" ||
+        e.code == "budget.period_transition_denied" || e.code == "budget.period_immutable" ||
+        e.code == "budget.node_immutable" || e.code == "budget.node_revision_invalid" ||
+        e.code == "budget.node_parent_missing" || e.code == "budget.node_parent_invalid" ||
+        e.code == "budget.entry_immutable" || e.code == "budget.entry_totals_invalid" ||
+        e.code == "budget.entry_snapshot_mismatch" || e.code == "budget.entry_node_missing" ||
+        e.code == "budget.reservation_conflict" || e.code == "budget.reservation_final" ||
+        e.code == "budget.reservation_immutable" ||
+        e.code == "budget.reservation_transition_denied" ||
+        e.code == "budget.command_immutable" || e.code == "budget.owner_immutable" ||
+        e.code == "budget.last_owner" || e.code == "budget.owner_exists" ||
+        e.code == "budget.owner_missing" || e.code == "budget.role_immutable" ||
+        e.code == "budget.role_revision_invalid" || e.code == "budget.role_exists" ||
+        e.code == "budget.grant_immutable" || e.code == "budget.grant_parent_invalid" ||
+        e.code == "budget.grant_cascade_required" || e.code == "budget.grant_conflict" ||
+        e.code == "budget.grant_exists" || e.code == "budget.grant_already_revoked" ||
+        e.code == "budget.truncate_denied" || e.code == "budget.replay_unavailable" ||
+        e.code == "budget.policy_rejected" || e.code == "budget.constraint_violation") {
+        return 409;
+    }
+    if (e.code == "budget.unavailable" || e.code == "budget.unsupported" ||
+        e.code == "budget.schema_upgrade_required" || e.code == "budget.storage_unavailable" ||
+        e.code == "budget.storage_error" || e.code == "budget.commit_unknown" ||
+        e.code == "budget.pool_exhausted" || e.code == "budget.timeout" ||
+        e.code == "budget.serialization_failure") {
+        return 503;
+    }
     return 503;
 }
 
@@ -5760,6 +5808,273 @@ std::optional<std::string> query_text(const std::string_view query, const std::s
         return std::string{text};
     }
     return std::nullopt;
+}
+
+// ── F4 tenant budget request helpers ───────────────────────────────────────
+// Unit and period are path/query scalars, never JSON-encoded, so no decoding applies.
+Result<std::string> budget_unit_path(const std::string_view text) {
+    if (!budget::valid_budget_unit(text)) {
+        return unexpected(err("budget.invalid_unit",
+                              "unit must be 1..64 bytes of [a-z0-9_.-] starting alphanumeric"));
+    }
+    return std::string{text};
+}
+
+Result<std::uint64_t> budget_period_path(const std::string_view text) {
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || parsed.ec != std::errc{} ||
+        parsed.ptr != text.data() + text.size() || value == 0 ||
+        value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("budget.invalid_period_no",
+                              "period must be a positive integer"));
+    }
+    return value;
+}
+
+Result<std::uint64_t> budget_period_field(const bj::object& body) {
+    const auto value = i64_field(body, "period_no");
+    if (!value || *value <= 0) {
+        return unexpected(err("budget.invalid_period_no",
+                              "period_no must be a positive integer"));
+    }
+    return static_cast<std::uint64_t>(*value);
+}
+
+Result<std::int64_t> budget_integer_field(const bj::object& body, const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) {
+        return unexpected(err("budget.invalid_input", std::string{key} + " is required"));
+    }
+    const auto parsed = i64_field(body, key);
+    if (!parsed) {
+        return unexpected(err("budget.invalid_input",
+                              std::string{key} + " must be an integer"));
+    }
+    return *parsed;
+}
+
+Result<budget::BudgetNodeRef> budget_child_field(const bj::object& body) {
+    const auto* value = field(body, "child");
+    if (value == nullptr || !value->is_object()) {
+        return unexpected(err("budget.invalid_node_ref", "child must be an object"));
+    }
+    const auto& child = value->as_object();
+    const auto kind_text = string_field(child, "kind");
+    if (!kind_text) {
+        return unexpected(err("budget.invalid_node_ref", "child.kind is required"));
+    }
+    const auto kind = budget::budget_node_kind_from_name(*kind_text);
+    if (!kind) {
+        return unexpected(err("budget.invalid_node_ref",
+                              "child.kind must be tenant, world, principal or partition"));
+    }
+    budget::BudgetNodeRef ref;
+    ref.kind = *kind;
+    switch (*kind) {
+    case budget::BudgetNodeKind::tenant:
+        return ref;
+    case budget::BudgetNodeKind::world: {
+        const auto world = id_field<world::WorldId>(child, "world");
+        if (!world || world->is_nil()) {
+            return unexpected(err("budget.invalid_node_ref",
+                                  "child.world must be a non-nil ULID"));
+        }
+        ref.world = *world;
+        return ref;
+    }
+    case budget::BudgetNodeKind::principal: {
+        const auto principal = id_field<PrincipalId>(child, "principal");
+        if (!principal || principal->is_nil()) {
+            return unexpected(err("budget.invalid_node_ref",
+                                  "child.principal must be a non-nil ULID"));
+        }
+        ref.principal = *principal;
+        return ref;
+    }
+    case budget::BudgetNodeKind::partition: {
+        const auto partition = i64_field(child, "partition");
+        if (!partition || *partition < 0 ||
+            *partition >= static_cast<std::int64_t>(cell::virtual_partition_count)) {
+            return unexpected(err("budget.invalid_node_ref",
+                                  "child.partition must be an in-range partition id"));
+        }
+        ref.partition_id = static_cast<std::int32_t>(*partition);
+        return ref;
+    }
+    }
+    return unexpected(err("budget.invalid_node_ref", "child.kind is unknown"));
+}
+
+Result<std::string> budget_role_name_field(const bj::object& body) {
+    const auto role = string_field(body, "role_name");
+    if (!role || !budget::valid_budget_role_name(*role)) {
+        return unexpected(err("budget.invalid_role_name",
+                              "role_name must be a valid lowercase name (1..64 bytes, not owner)"));
+    }
+    return *role;
+}
+
+Result<budget::BudgetCarryoverPolicy> budget_carryover_field(const bj::object& body) {
+    const auto text = string_field(body, "carryover_policy");
+    if (!text) return budget::BudgetCarryoverPolicy::none;
+    if (const auto policy = budget::budget_carryover_policy_from_name(*text)) return *policy;
+    return unexpected(err("budget.invalid_carryover_policy",
+                          "carryover_policy must be none or carry"));
+}
+
+// ── F4 tenant budget response helpers ──────────────────────────────────────
+bj::object budget_period_json(const budget::BudgetPeriodView& period) {
+    bj::object out;
+    out["unit"] = period.unit;
+    out["period_no"] = period.period_no;
+    out["period"] = period.period_id.str();
+    out["state"] = budget::budget_period_state_name(period.state);
+    out["carryover_policy"] = budget::budget_carryover_policy_name(period.carryover_policy);
+    out["starts_at_ms"] = period.starts_at_ms;
+    out["ends_at_ms"] = period.ends_at_ms;
+    out["carry_in_amount"] = period.carry_in_amount;
+    out["revision"] = period.revision;
+    out["created_at_ms"] = period.created_at_ms;
+    if (period.closed_at_ms) out["closed_at_ms"] = *period.closed_at_ms;
+    return out;
+}
+
+bj::object budget_node_json(const budget::BudgetNodeView& node) {
+    bj::object out;
+    out["node_id"] = node.node_id.str();
+    out["tenant"] = node.tenant.str();
+    out["unit"] = node.unit;
+    out["period_no"] = node.period_no;
+    out["kind"] = budget::budget_node_kind_name(node.kind);
+    if (node.parent_node) out["parent"] = node.parent_node->str();
+    if (node.world) out["world"] = node.world->str();
+    if (node.principal) out["principal"] = node.principal->str();
+    if (node.partition_id) out["partition"] = *node.partition_id;
+    out["limit"] = node.limit_amount;
+    out["allocated"] = node.allocated_out;
+    out["consumed"] = node.consumed;
+    out["reserved"] = node.reserved;
+    out["available"] = budget::budget_node_available(node);
+    out["revision"] = node.revision;
+    out["created_at_ms"] = node.created_at_ms;
+    out["updated_at_ms"] = node.updated_at_ms;
+    return out;
+}
+
+bj::object budget_entry_json(const budget::BudgetEntry& entry) {
+    bj::object out;
+    out["entry_id"] = entry.entry_id.str();
+    out["node_id"] = entry.node_id.str();
+    out["kind"] = budget::budget_entry_kind_name(entry.kind);
+    out["amount"] = entry.amount;
+    out["limit_delta"] = entry.limit_delta;
+    out["allocated_delta"] = entry.allocated_out_delta;
+    out["consumed_delta"] = entry.consumed_delta;
+    out["reserved_delta"] = entry.reserved_delta;
+    out["limit_after"] = entry.limit_after;
+    out["allocated_after"] = entry.allocated_after;
+    out["consumed_after"] = entry.consumed_after;
+    out["reserved_after"] = entry.reserved_after;
+    out["command"] = entry.command.str();
+    out["actor"] = entry.actor.str();
+    out["at_ms"] = entry.at_ms;
+    return out;
+}
+
+bj::object budget_reservation_json(const budget::BudgetReservation& reservation) {
+    bj::object out;
+    out["reservation_id"] = reservation.reservation_id.str();
+    out["node_id"] = reservation.node_id.str();
+    out["amount"] = reservation.amount;
+    if (reservation.settled_amount) out["settled_amount"] = *reservation.settled_amount;
+    else out["settled_amount"] = nullptr;
+    out["state"] = budget::budget_reservation_state_name(reservation.state);
+    out["command"] = reservation.command.str();
+    out["actor"] = reservation.actor.str();
+    out["created_at_ms"] = reservation.created_at_ms;
+    out["updated_at_ms"] = reservation.updated_at_ms;
+    if (reservation.expires_at_ms) out["expires_at_ms"] = *reservation.expires_at_ms;
+    else out["expires_at_ms"] = nullptr;
+    return out;
+}
+
+bj::object budget_role_json(const budget::BudgetRoleView& role) {
+    bj::object out;
+    out["role_name"] = role.role_name;
+    out["revision"] = role.revision;
+    out["permissions"] = static_cast<std::uint64_t>(role.permissions);
+    out["max_delegation_depth"] = static_cast<std::uint64_t>(role.max_delegation_depth);
+    out["created_at_ms"] = role.created_at_ms;
+    return out;
+}
+
+bj::object budget_grant_json(const budget::BudgetGrantView& grant) {
+    bj::object out;
+    out["grant_id"] = grant.grant_id.str();
+    out["principal"] = grant.principal.str();
+    out["role_name"] = grant.role_name;
+    out["role_revision"] = grant.role_revision;
+    out["extra_permissions"] = static_cast<std::uint64_t>(grant.extra_permissions);
+    out["effective_permissions"] = static_cast<std::uint64_t>(grant.effective_permissions);
+    if (grant.parent_grant) out["parent_grant"] = grant.parent_grant->str();
+    else out["parent_grant"] = nullptr;
+    out["depth"] = static_cast<std::uint64_t>(grant.depth);
+    out["remaining_depth"] = static_cast<std::uint64_t>(grant.remaining_depth);
+    out["issuer"] = grant.issuer.str();
+    out["command"] = grant.command.str();
+    out["issued_at_ms"] = grant.issued_at_ms;
+    if (grant.expires_at_ms) out["expires_at_ms"] = *grant.expires_at_ms;
+    else out["expires_at_ms"] = nullptr;
+    if (grant.revoked_at_ms) out["revoked_at_ms"] = *grant.revoked_at_ms;
+    else out["revoked_at_ms"] = nullptr;
+    return out;
+}
+
+bj::object budget_owner_json(const budget::BudgetOwnerView& owner) {
+    bj::object out;
+    out["principal"] = owner.principal.str();
+    out["added_by"] = owner.added_by.str();
+    out["added_at_ms"] = owner.added_at_ms;
+    return out;
+}
+
+bj::object budget_usage_json(const budget::BudgetUsageView& usage) {
+    bj::object out;
+    out["period"] = budget_period_json(usage.period);
+    out["node"] = budget_node_json(usage.node);
+    bj::array totals;
+    for (const auto& total : usage.entry_totals) {
+        bj::object item;
+        item["kind"] = budget::budget_entry_kind_name(total.kind);
+        item["count"] = total.count;
+        item["amount"] = total.amount;
+        totals.push_back(std::move(item));
+    }
+    out["entry_totals"] = std::move(totals);
+    out["entries_scanned"] = usage.entries_scanned;
+    out["reconciled"] = usage.reconciled;
+    return out;
+}
+
+bj::object budget_effect_json(const budget::BudgetPeriodView& period,
+                             const budget::BudgetNodeView* root) {
+    bj::object out = budget_period_json(period);
+    if (root != nullptr) out["root"] = budget_node_json(*root);
+    return out;
+}
+
+http::response<http::string_body> budget_command_response(const char* state,
+                                                          const bool replayed,
+                                                          cell::TenantId tenant,
+                                                          bj::object effect,
+                                                          const unsigned status = 200) {
+    bj::object body;
+    body["state"] = state;
+    body["replayed"] = replayed;
+    body["tenant"] = tenant.str();
+    body["effect"] = std::move(effect);
+    return json_res(status, std::move(body));
 }
 
 } // namespace cell_http
@@ -7717,6 +8032,1137 @@ awaitable<http::response<http::string_body>> handle_cell(
         response["visibility"] = std::move(visibility);
         response["candidate_limit"] = (**explained).candidate_limit;
         response["recall"] = cell_http::memory_recall_json(*scope, (**explained).recall);
+        co_return json_res(200, std::move(response));
+    }
+
+    // ══ F4 tenant budget ═══════════════════════════════════════════════════
+    // Governance writes need admin scope, hot-path reserve/settle/release need reply
+    // scope and every read needs read scope. tenant is fixed by the assembly; actor and
+    // reader are always the authenticated principal.
+
+    // POST /v1/cell/budget/periods
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[3] == "periods") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto unit = cell_http::string_field(*body, "unit");
+        if (!unit) co_return err_res(400, "validation_failed", "unit is required");
+        if (!budget::valid_budget_unit(*unit)) {
+            co_return err_res(400, "validation_failed",
+                              "unit must be 1..64 bytes of [a-z0-9_.-] starting alphanumeric");
+        }
+        const auto period_no = cell_http::budget_period_field(*body);
+        if (!period_no) co_return err_res(400, "validation_failed", period_no.error().message);
+        const auto starts_at = cell_http::budget_integer_field(*body, "starts_at_ms");
+        if (!starts_at) co_return err_res(400, "validation_failed", starts_at.error().message);
+        const auto ends_at = cell_http::budget_integer_field(*body, "ends_at_ms");
+        if (!ends_at) co_return err_res(400, "validation_failed", ends_at.error().message);
+        const auto carryover = cell_http::budget_carryover_field(*body);
+        if (!carryover) {
+            co_return err_res(400, "validation_failed", carryover.error().message);
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetOpenPeriodRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.starts_at_ms = *starts_at;
+        request.ends_at_ms = *ends_at;
+        request.carryover_policy = *carryover;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetPeriodOpenOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->open_budget_period(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* opened = std::get_if<budget::BudgetPeriodOpenResult>(&*outcome)) {
+            bj::object effect = cell_http::budget_effect_json(opened->period, &opened->root);
+            co_return cell_http::budget_command_response(
+                "opened", opened->replayed, *tenant, std::move(effect),
+                opened->replayed ? 200 : 201);
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/budget/periods
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "periods") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        CellBudgetListPeriodsRequest request;
+        request.tenant = *tenant;
+        request.reader = cred->principal;
+        if (const auto unit = cell_http::query_text(query, "unit"); unit) {
+            if (!budget::valid_budget_unit(*unit)) {
+                co_return err_res(400, "validation_failed", "unit is invalid");
+            }
+            request.unit = *unit;
+        }
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 || limit.value > budget::max_budget_period_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after = cell_http::query_u64_checked(query, "after_period");
+        if (after.present && (!after.valid || after.value == 0)) {
+            co_return err_res(400, "validation_failed", "after_period is invalid");
+        }
+        if (after.present) request.after_period_no = after.value;
+
+        auto page = co_await impl.cell_offload<Result<budget::BudgetPeriodPage>>(
+            [gateway, request]() { return gateway->list_budget_periods(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array periods;
+        for (const auto& period : (**page).periods) {
+            periods.push_back(cell_http::budget_period_json(period));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["periods"] = std::move(periods);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}
+    if (req.method() == http::verb::get && seg.size() == 6 && seg[3] == "periods") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        CellBudgetGetPeriodRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reader = cred->principal;
+        auto view = co_await impl.cell_offload<Result<budget::BudgetPeriodView>>(
+            [gateway, request]() { return gateway->get_budget_period(request); });
+        if (!view) co_return err_res(503, view.error().code, view.error().message);
+        if (!view->has_value()) {
+            co_return err_res(cell_http::status_for(view->error()), view->error().code,
+                              view->error().message);
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["state"] = "ok";
+        response["period"] = cell_http::budget_period_json(**view);
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/begin-close
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "begin-close") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetBeginClosePeriodRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetPeriodStateOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->begin_close_budget_period(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* changed = std::get_if<budget::BudgetPeriodStateResult>(&*outcome)) {
+            bj::object effect = cell_http::budget_period_json(changed->period);
+            co_return cell_http::budget_command_response("closing", changed->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/close
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "close") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetClosePeriodRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetPeriodStateOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->close_budget_period(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* changed = std::get_if<budget::BudgetPeriodStateResult>(&*outcome)) {
+            bj::object effect = cell_http::budget_period_json(changed->period);
+            co_return cell_http::budget_command_response("closed", changed->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/grants
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "grants") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto amount = cell_http::budget_integer_field(*body, "amount");
+        if (!amount) co_return err_res(400, "validation_failed", amount.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetGrantRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.amount = *amount;
+        request.source_ref = cell_http::string_field(*body, "source_ref").value_or("");
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetGrantOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->grant_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* granted = std::get_if<budget::BudgetGrantResult>(&*outcome)) {
+            bj::object effect =
+                cell_http::budget_effect_json(granted->period, &granted->root);
+            effect["entry"] = cell_http::budget_entry_json(granted->entry);
+            co_return cell_http::budget_command_response("granted", granted->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/downgrade
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "downgrade") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto amount = cell_http::budget_integer_field(*body, "amount");
+        if (!amount) co_return err_res(400, "validation_failed", amount.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetDowngradeRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.amount = *amount;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetGrantOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->downgrade_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* downgraded = std::get_if<budget::BudgetGrantResult>(&*outcome)) {
+            bj::object effect =
+                cell_http::budget_effect_json(downgraded->period, &downgraded->root);
+            effect["entry"] = cell_http::budget_entry_json(downgraded->entry);
+            co_return cell_http::budget_command_response(
+                "downgraded", downgraded->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/allocations
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "allocations") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto parent_node = cell_http::id_field<budget::BudgetNodeId>(*body, "parent_node");
+        if (!parent_node || parent_node->is_nil()) {
+            co_return err_res(400, "validation_failed", "parent_node must be a non-nil ULID");
+        }
+        const auto child = cell_http::budget_child_field(*body);
+        if (!child) co_return err_res(400, "validation_failed", child.error().message);
+        const auto amount = cell_http::budget_integer_field(*body, "amount");
+        if (!amount) co_return err_res(400, "validation_failed", amount.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetAllocateRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.parent_node = *parent_node;
+        request.child = *child;
+        request.amount = *amount;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetAllocationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->allocate_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* allocated = std::get_if<budget::BudgetAllocationResult>(&*outcome)) {
+            bj::object effect;
+            effect["parent"] = cell_http::budget_node_json(allocated->parent);
+            effect["child"] = cell_http::budget_node_json(allocated->child);
+            bj::array entries;
+            for (const auto& entry : allocated->entries) {
+                entries.push_back(cell_http::budget_entry_json(entry));
+            }
+            effect["entries"] = std::move(entries);
+            co_return cell_http::budget_command_response(
+                "allocated", allocated->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/nodes/{node}/reclaim
+    if (req.method() == http::verb::post && seg.size() == 9 && seg[3] == "periods" &&
+        seg[6] == "nodes" && seg[8] == "reclaim") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto node = cell_http::parse_path_id<budget::BudgetNodeId>(seg[7], "node");
+        if (!node) co_return err_res(400, "validation_failed", node.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto amount = cell_http::budget_integer_field(*body, "amount");
+        if (!amount) co_return err_res(400, "validation_failed", amount.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetReclaimRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.node = *node;
+        request.amount = *amount;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetAllocationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->reclaim_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* reclaimed = std::get_if<budget::BudgetAllocationResult>(&*outcome)) {
+            bj::object effect;
+            effect["parent"] = cell_http::budget_node_json(reclaimed->parent);
+            effect["child"] = cell_http::budget_node_json(reclaimed->child);
+            bj::array entries;
+            for (const auto& entry : reclaimed->entries) {
+                entries.push_back(cell_http::budget_entry_json(entry));
+            }
+            effect["entries"] = std::move(entries);
+            co_return cell_http::budget_command_response(
+                "reclaimed", reclaimed->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/reserve
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "reserve") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto node = cell_http::id_field<budget::BudgetNodeId>(*body, "node");
+        if (!node || node->is_nil()) {
+            co_return err_res(400, "validation_failed", "node must be a non-nil ULID");
+        }
+        const auto amount = cell_http::budget_integer_field(*body, "amount");
+        if (!amount) co_return err_res(400, "validation_failed", amount.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetReserveRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.node = *node;
+        request.amount = *amount;
+        if (cell_http::field(*body, "expires_at_ms") != nullptr) {
+            const auto expires = cell_http::i64_field(*body, "expires_at_ms");
+            if (!expires || *expires < 0) {
+                co_return err_res(400, "validation_failed", "expires_at_ms is invalid");
+            }
+            request.expires_at_ms = *expires;
+        }
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetReservationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->reserve_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* reserved = std::get_if<budget::BudgetReservationResult>(&*outcome)) {
+            bj::object effect;
+            effect["reservation"] =
+                cell_http::budget_reservation_json(reserved->reservation);
+            effect["node"] = cell_http::budget_node_json(reserved->node);
+            effect["entry"] = cell_http::budget_entry_json(reserved->entry);
+            co_return cell_http::budget_command_response(
+                "reserved", reserved->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/reservations/{reservation}/settle
+    if (req.method() == http::verb::post && seg.size() == 9 && seg[3] == "periods" &&
+        seg[6] == "reservations" && seg[8] == "settle") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto reservation =
+            cell_http::parse_path_id<budget::BudgetReservationId>(seg[7], "reservation");
+        if (!reservation) co_return err_res(400, "validation_failed", reservation.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto actual = cell_http::budget_integer_field(*body, "actual_amount");
+        if (!actual) co_return err_res(400, "validation_failed", actual.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetSettleRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reservation = *reservation;
+        request.actual_amount = *actual;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetReservationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->settle_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* settled = std::get_if<budget::BudgetReservationResult>(&*outcome)) {
+            bj::object effect;
+            effect["reservation"] =
+                cell_http::budget_reservation_json(settled->reservation);
+            effect["node"] = cell_http::budget_node_json(settled->node);
+            effect["entry"] = cell_http::budget_entry_json(settled->entry);
+            co_return cell_http::budget_command_response("settled", settled->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/reservations/{reservation}/release
+    if (req.method() == http::verb::post && seg.size() == 9 && seg[3] == "periods" &&
+        seg[6] == "reservations" && seg[8] == "release") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto reservation =
+            cell_http::parse_path_id<budget::BudgetReservationId>(seg[7], "reservation");
+        if (!reservation) co_return err_res(400, "validation_failed", reservation.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetReleaseRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reservation = *reservation;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetReservationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->release_budget(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* released = std::get_if<budget::BudgetReservationResult>(&*outcome)) {
+            bj::object effect;
+            effect["reservation"] =
+                cell_http::budget_reservation_json(released->reservation);
+            effect["node"] = cell_http::budget_node_json(released->node);
+            effect["entry"] = cell_http::budget_entry_json(released->entry);
+            co_return cell_http::budget_command_response("released", released->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}/nodes
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "nodes") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        CellBudgetListNodesRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reader = cred->principal;
+        if (const auto kind = cell_http::query_text(query, "kind"); kind) {
+            request.kind = budget::budget_node_kind_from_name(*kind);
+            if (!request.kind) {
+                co_return err_res(400, "validation_failed", "kind is unknown");
+            }
+        }
+        if (const auto parent = cell_http::query_text(query, "parent"); parent) {
+            const auto parsed = budget::BudgetNodeId::from_string(*parent);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "parent is invalid");
+            }
+            request.parent_node = *parsed;
+        }
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 || limit.value > budget::max_budget_node_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_node"); after) {
+            const auto parsed = budget::BudgetNodeId::from_string(*after);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "after_node is invalid");
+            }
+            request.after_node = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<budget::BudgetNodePage>>(
+            [gateway, request]() { return gateway->list_budget_nodes(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array nodes;
+        for (const auto& node : (**page).nodes) {
+            nodes.push_back(cell_http::budget_node_json(node));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["period_no"] = *period_no;
+        response["nodes"] = std::move(nodes);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}/nodes/{node}
+    if (req.method() == http::verb::get && seg.size() == 8 && seg[3] == "periods" &&
+        seg[6] == "nodes") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto node = cell_http::parse_path_id<budget::BudgetNodeId>(seg[7], "node");
+        if (!node) co_return err_res(400, "validation_failed", node.error().message);
+        CellBudgetGetNodeRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.node = *node;
+        request.reader = cred->principal;
+        auto view = co_await impl.cell_offload<Result<budget::BudgetNodeView>>(
+            [gateway, request]() { return gateway->get_budget_node(request); });
+        if (!view) co_return err_res(503, view.error().code, view.error().message);
+        if (!view->has_value()) {
+            co_return err_res(cell_http::status_for(view->error()), view->error().code,
+                              view->error().message);
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["period_no"] = *period_no;
+        response["node"] = cell_http::budget_node_json(**view);
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}/entries
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "entries") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        CellBudgetListEntriesRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reader = cred->principal;
+        if (const auto node = cell_http::query_text(query, "node"); node) {
+            const auto parsed = budget::BudgetNodeId::from_string(*node);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "node is invalid");
+            }
+            request.node = *parsed;
+        }
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 || limit.value > budget::max_budget_entry_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_at = cell_http::query_u64_checked(query, "after_at_ms");
+        if (after_at.present &&
+            (!after_at.valid ||
+             after_at.value >
+                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
+            co_return err_res(400, "validation_failed", "after_at_ms is invalid");
+        }
+        if (after_at.present) request.after_at_ms = static_cast<std::int64_t>(after_at.value);
+        if (const auto after_entry = cell_http::query_text(query, "after_entry"); after_entry) {
+            const auto parsed = budget::BudgetEntryId::from_string(*after_entry);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "after_entry is invalid");
+            }
+            request.after_entry = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<budget::BudgetEntryPage>>(
+            [gateway, request]() { return gateway->list_budget_entries(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array entries;
+        for (const auto& entry : (**page).entries) {
+            entries.push_back(cell_http::budget_entry_json(entry));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["period_no"] = *period_no;
+        response["entries"] = std::move(entries);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/periods/{unit}/{period}/usage
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[3] == "periods" &&
+        seg[6] == "usage") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        CellBudgetUsageRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reader = cred->principal;
+        if (const auto node = cell_http::query_text(query, "node"); node) {
+            const auto parsed = budget::BudgetNodeId::from_string(*node);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "node is invalid");
+            }
+            request.node = *parsed;
+        }
+        if (const auto kind = cell_http::query_text(query, "kind"); kind) {
+            request.kind = budget::budget_entry_kind_from_name(*kind);
+            if (!request.kind) {
+                co_return err_res(400, "validation_failed", "kind is unknown");
+            }
+        }
+        auto usage = co_await impl.cell_offload<Result<budget::BudgetUsageView>>(
+            [gateway, request]() { return gateway->budget_usage(request); });
+        if (!usage) co_return err_res(503, usage.error().code, usage.error().message);
+        if (!usage->has_value()) {
+            co_return err_res(cell_http::status_for(usage->error()), usage->error().code,
+                              usage->error().message);
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["period_no"] = *period_no;
+        response["usage"] = cell_http::budget_usage_json(**usage);
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/roles
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "roles") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        CellBudgetListRolesRequest request;
+        request.tenant = *tenant;
+        request.reader = cred->principal;
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 || limit.value > budget::max_budget_role_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_role"); after) {
+            request.after_role_name = *after;
+        }
+        const auto after_revision = cell_http::query_u64_checked(query, "after_revision");
+        if (after_revision.present && !after_revision.valid) {
+            co_return err_res(400, "validation_failed", "after_revision is invalid");
+        }
+        if (after_revision.present) request.after_revision = after_revision.value;
+        auto page = co_await impl.cell_offload<Result<budget::BudgetRolePage>>(
+            [gateway, request]() { return gateway->list_budget_roles(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array roles;
+        for (const auto& role : (**page).roles) {
+            roles.push_back(cell_http::budget_role_json(role));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["roles"] = std::move(roles);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/budget/roles
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[3] == "roles") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto role_name = cell_http::budget_role_name_field(*body);
+        if (!role_name) co_return err_res(400, "validation_failed", role_name.error().message);
+        const auto permissions = cell_http::permission_mask_field(*body, "permissions", true);
+        if (!permissions) {
+            co_return err_res(400, "validation_failed", permissions.error().message);
+        }
+        std::uint32_t max_depth = 0;
+        if (const auto depth = cell_http::i64_field(*body, "max_delegation_depth"); depth) {
+            if (*depth < 0 ||
+                static_cast<std::uint64_t>(*depth) > budget::max_budget_delegation_depth) {
+                co_return err_res(400, "validation_failed",
+                                  "max_delegation_depth is out of range");
+            }
+            max_depth = static_cast<std::uint32_t>(*depth);
+        }
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetPublishRoleRequest request;
+        request.tenant = *tenant;
+        request.role_name = *role_name;
+        request.permissions = *permissions;
+        request.max_delegation_depth = max_depth;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetRoleOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->publish_budget_role(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* published = std::get_if<budget::BudgetRoleResult>(&*outcome)) {
+            bj::object effect;
+            effect["role"] = cell_http::budget_role_json(published->role);
+            co_return cell_http::budget_command_response(
+                "role_published", published->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/budget/role-grants
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "role-grants") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        CellBudgetListGrantsRequest request;
+        request.tenant = *tenant;
+        request.reader = cred->principal;
+        if (const auto principal = cell_http::query_text(query, "principal"); principal) {
+            const auto parsed = PrincipalId::from_string(*principal);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "principal is invalid");
+            }
+            request.principal = *parsed;
+        }
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 || limit.value > budget::max_budget_grant_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_grant"); after) {
+            const auto parsed = budget::BudgetGrantId::from_string(*after);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "after_grant is invalid");
+            }
+            request.after_grant = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<budget::BudgetGrantPage>>(
+            [gateway, request]() { return gateway->list_budget_grants(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array grants;
+        for (const auto& grant : (**page).grants) {
+            grants.push_back(cell_http::budget_grant_json(grant));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["grants"] = std::move(grants);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/budget/role-grants
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[3] == "role-grants") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto principal = cell_http::principal_field(*body, "principal");
+        if (!principal) co_return err_res(400, "validation_failed", principal.error().message);
+        const auto role_name = cell_http::budget_role_name_field(*body);
+        if (!role_name) co_return err_res(400, "validation_failed", role_name.error().message);
+        std::uint64_t role_revision = 0;
+        if (const auto revision = cell_http::i64_field(*body, "role_revision"); revision) {
+            if (*revision < 0) {
+                co_return err_res(400, "validation_failed",
+                                  "role_revision must be non-negative");
+            }
+            role_revision = static_cast<std::uint64_t>(*revision);
+        }
+        const auto extra = cell_http::permission_mask_field(*body, "extra_permissions", false);
+        if (!extra) co_return err_res(400, "validation_failed", extra.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetIssueGrantRequest request;
+        request.tenant = *tenant;
+        request.principal = *principal;
+        request.role_name = *role_name;
+        request.role_revision = role_revision;
+        request.extra_permissions = *extra;
+        if (const auto* value = cell_http::field(*body, "parent_grant");
+            value != nullptr && !value->is_null()) {
+            const auto parsed = cell_http::id_field<budget::BudgetGrantId>(*body, "parent_grant");
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "parent_grant is invalid");
+            }
+            request.parent_grant = *parsed;
+        }
+        if (cell_http::field(*body, "expires_at_ms") != nullptr) {
+            const auto expires = cell_http::i64_field(*body, "expires_at_ms");
+            if (!expires || *expires < 0) {
+                co_return err_res(400, "validation_failed", "expires_at_ms is invalid");
+            }
+            request.expires_at_ms = *expires;
+        }
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetGrantIssueOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->issue_budget_grant(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* issued = std::get_if<budget::BudgetGrantIssueResult>(&*outcome)) {
+            bj::object effect;
+            effect["grant"] = cell_http::budget_grant_json(issued->grant);
+            co_return cell_http::budget_command_response("grant_issued", issued->replayed,
+                                                         *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/role-grants/{grant}/revoke
+    if (req.method() == http::verb::post && seg.size() == 6 && seg[3] == "role-grants" &&
+        seg[5] == "revoke") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto grant = cell_http::parse_path_id<budget::BudgetGrantId>(seg[4], "grant");
+        if (!grant) co_return err_res(400, "validation_failed", grant.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetRevokeGrantRequest request;
+        request.tenant = *tenant;
+        request.grant = *grant;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetGrantRevokeOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->revoke_budget_grant(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* revoked = std::get_if<budget::BudgetGrantRevokeResult>(&*outcome)) {
+            bj::object effect;
+            effect["grant"] = cell_http::budget_grant_json(revoked->grant);
+            effect["revoked_descendants"] = revoked->revoked_descendants;
+            co_return cell_http::budget_command_response(
+                "grant_revoked", revoked->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/budget/owners
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "owners") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        CellBudgetListOwnersRequest request;
+        request.tenant = *tenant;
+        request.reader = cred->principal;
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 || limit.value > budget::max_budget_owner_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_principal"); after) {
+            const auto parsed = PrincipalId::from_string(*after);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "after_principal is invalid");
+            }
+            request.after_principal = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<budget::BudgetOwnerPage>>(
+            [gateway, request]() { return gateway->list_budget_owners(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array owners;
+        for (const auto& owner : (**page).owners) {
+            owners.push_back(cell_http::budget_owner_json(owner));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["owners"] = std::move(owners);
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/budget/owners
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[3] == "owners") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto principal = cell_http::principal_field(*body, "principal");
+        if (!principal) co_return err_res(400, "validation_failed", principal.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetAddOwnerRequest request;
+        request.tenant = *tenant;
+        request.principal = *principal;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetOwnerOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->add_budget_owner(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* added = std::get_if<budget::BudgetOwnerResult>(&*outcome)) {
+            bj::object effect;
+            effect["owner"] = cell_http::budget_owner_json(added->owner);
+            effect["owners_remaining"] = added->owners_remaining;
+            co_return cell_http::budget_command_response("owner_added", added->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/owners/{principal}/remove
+    if (req.method() == http::verb::post && seg.size() == 6 && seg[3] == "owners" &&
+        seg[5] == "remove") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto principal = cell_http::parse_path_id<PrincipalId>(seg[4], "principal");
+        if (!principal) co_return err_res(400, "validation_failed", principal.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetRemoveOwnerRequest request;
+        request.tenant = *tenant;
+        request.principal = *principal;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetOwnerOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->remove_budget_owner(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* removed = std::get_if<budget::BudgetOwnerResult>(&*outcome)) {
+            bj::object effect;
+            effect["owner"] = cell_http::budget_owner_json(removed->owner);
+            effect["owners_remaining"] = removed->owners_remaining;
+            co_return cell_http::budget_command_response(
+                "owner_removed", removed->replayed, *tenant, std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/budget/permissions
+    if (req.method() == http::verb::get && seg.size() == 4 && seg[3] == "permissions") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        CellBudgetPermissionsRequest request;
+        request.tenant = *tenant;
+        request.reader = cred->principal;
+        request.principal = cred->principal;
+        if (const auto principal = cell_http::query_text(query, "principal"); principal) {
+            const auto parsed = PrincipalId::from_string(*principal);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed", "principal is invalid");
+            }
+            request.principal = *parsed;
+        }
+        auto permissions = co_await impl.cell_offload<Result<budget::BudgetEffectivePermissions>>(
+            [gateway, request]() { return gateway->budget_effective_permissions(request); });
+        if (!permissions) {
+            co_return err_res(503, permissions.error().code, permissions.error().message);
+        }
+        if (!permissions->has_value()) {
+            co_return err_res(cell_http::status_for(permissions->error()),
+                              permissions->error().code, permissions->error().message);
+        }
+        const auto& effective = **permissions;
+        bj::array grants;
+        for (const auto& grant : effective.grants) {
+            grants.push_back(cell_http::budget_grant_json(grant));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["principal"] = effective.principal.str();
+        response["owner"] = effective.owner;
+        response["permissions"] = static_cast<std::uint64_t>(effective.permissions);
+        response["grants"] = std::move(grants);
         co_return json_res(200, std::move(response));
     }
 

@@ -618,4 +618,429 @@ Result<memory::MemoryExplainResult> CellServiceGateway::explain_memory(
     return service_->explain_memory(request);
 }
 
+// ── F4 tenant budget ───────────────────────────────────────────────────────
+
+api::CellBudgetPeriodOpenOutcome CellServiceGateway::open_budget_period(
+    const api::CellBudgetOpenPeriodRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::OpenBudgetPeriodRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.starts_at_ms = request.starts_at_ms;
+    converted.ends_at_ms = request.ends_at_ms;
+    converted.carryover_policy = request.carryover_policy;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->open_budget_period(converted);
+    if (auto* opened = std::get_if<budget::BudgetPeriodOpenResult>(&outcome)) return *opened;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetPeriodStateOutcome CellServiceGateway::begin_close_budget_period(
+    const api::CellBudgetBeginClosePeriodRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::BeginCloseBudgetPeriodRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->begin_close_budget_period(converted);
+    if (auto* changed = std::get_if<budget::BudgetPeriodStateResult>(&outcome)) return *changed;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetPeriodStateOutcome CellServiceGateway::close_budget_period(
+    const api::CellBudgetClosePeriodRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::CloseBudgetPeriodRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->close_budget_period(converted);
+    if (auto* changed = std::get_if<budget::BudgetPeriodStateResult>(&outcome)) return *changed;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetGrantOutcome CellServiceGateway::grant_budget(
+    const api::CellBudgetGrantRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::GrantBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.amount = request.amount;
+    converted.source_ref = request.source_ref;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->grant_budget(converted);
+    if (auto* granted = std::get_if<budget::BudgetGrantResult>(&outcome)) return *granted;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetGrantOutcome CellServiceGateway::downgrade_budget(
+    const api::CellBudgetDowngradeRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::DowngradeBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.amount = request.amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->downgrade_budget(converted);
+    if (auto* downgraded = std::get_if<budget::BudgetGrantResult>(&outcome)) return *downgraded;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetAllocationOutcome CellServiceGateway::allocate_budget(
+    const api::CellBudgetAllocateRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::AllocateBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.parent_node = request.parent_node;
+    converted.child = request.child;
+    converted.amount = request.amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->allocate_budget(converted);
+    if (auto* allocated = std::get_if<budget::BudgetAllocationResult>(&outcome)) {
+        return *allocated;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetAllocationOutcome CellServiceGateway::reclaim_budget(
+    const api::CellBudgetReclaimRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ReclaimBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.node = request.node;
+    converted.amount = request.amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->reclaim_budget(converted);
+    if (auto* reclaimed = std::get_if<budget::BudgetAllocationResult>(&outcome)) {
+        return *reclaimed;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetReservationOutcome CellServiceGateway::reserve_budget(
+    const api::CellBudgetReserveRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ReserveBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.node = request.node;
+    converted.amount = request.amount;
+    converted.expires_at_ms = request.expires_at_ms;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->reserve_budget(converted);
+    if (auto* reserved = std::get_if<budget::BudgetReservationResult>(&outcome)) {
+        return *reserved;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetReservationOutcome CellServiceGateway::settle_budget(
+    const api::CellBudgetSettleRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::SettleBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.reservation = request.reservation;
+    converted.actual_amount = request.actual_amount;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->settle_budget(converted);
+    if (auto* settled = std::get_if<budget::BudgetReservationResult>(&outcome)) {
+        return *settled;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetReservationOutcome CellServiceGateway::release_budget(
+    const api::CellBudgetReleaseRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ReleaseBudgetRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.reservation = request.reservation;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->release_budget(converted);
+    if (auto* released = std::get_if<budget::BudgetReservationResult>(&outcome)) {
+        return *released;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetRoleOutcome CellServiceGateway::publish_budget_role(
+    const api::CellBudgetPublishRoleRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::PublishBudgetRoleRequest converted;
+    converted.tenant = request.tenant;
+    converted.role_name = request.role_name;
+    converted.permissions = request.permissions;
+    converted.max_delegation_depth = request.max_delegation_depth;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->publish_budget_role(converted);
+    if (auto* published = std::get_if<budget::BudgetRoleResult>(&outcome)) return *published;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetGrantIssueOutcome CellServiceGateway::issue_budget_grant(
+    const api::CellBudgetIssueGrantRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::IssueBudgetGrantRequest converted;
+    converted.tenant = request.tenant;
+    converted.principal = request.principal;
+    converted.role_name = request.role_name;
+    converted.role_revision = request.role_revision;
+    converted.extra_permissions = request.extra_permissions;
+    converted.parent_grant = request.parent_grant;
+    converted.expires_at_ms = request.expires_at_ms;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->issue_budget_grant(converted);
+    if (auto* issued = std::get_if<budget::BudgetGrantIssueResult>(&outcome)) return *issued;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetGrantRevokeOutcome CellServiceGateway::revoke_budget_grant(
+    const api::CellBudgetRevokeGrantRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RevokeBudgetGrantRequest converted;
+    converted.tenant = request.tenant;
+    converted.grant = request.grant;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->revoke_budget_grant(converted);
+    if (auto* revoked = std::get_if<budget::BudgetGrantRevokeResult>(&outcome)) return *revoked;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetOwnerOutcome CellServiceGateway::add_budget_owner(
+    const api::CellBudgetAddOwnerRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::AddBudgetOwnerRequest converted;
+    converted.tenant = request.tenant;
+    converted.principal = request.principal;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->add_budget_owner(converted);
+    if (auto* added = std::get_if<budget::BudgetOwnerResult>(&outcome)) return *added;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetOwnerOutcome CellServiceGateway::remove_budget_owner(
+    const api::CellBudgetRemoveOwnerRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RemoveBudgetOwnerRequest converted;
+    converted.tenant = request.tenant;
+    converted.principal = request.principal;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->remove_budget_owner(converted);
+    if (auto* removed = std::get_if<budget::BudgetOwnerResult>(&outcome)) return *removed;
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+Result<budget::BudgetPeriodView> CellServiceGateway::get_budget_period(
+    const api::CellBudgetGetPeriodRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::GetBudgetPeriodQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.reader = request.reader;
+    return service_->get_budget_period(query);
+}
+
+Result<budget::BudgetPeriodPage> CellServiceGateway::list_budget_periods(
+    const api::CellBudgetListPeriodsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetPeriodsQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.limit = request.limit;
+    query.after_period_no = request.after_period_no;
+    query.reader = request.reader;
+    return service_->list_budget_periods(query);
+}
+
+Result<budget::BudgetNodeView> CellServiceGateway::get_budget_node(
+    const api::CellBudgetGetNodeRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::GetBudgetNodeQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.node = request.node;
+    query.reader = request.reader;
+    return service_->get_budget_node(query);
+}
+
+Result<budget::BudgetNodePage> CellServiceGateway::list_budget_nodes(
+    const api::CellBudgetListNodesRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetNodesQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.kind = request.kind;
+    query.parent_node = request.parent_node;
+    query.limit = request.limit;
+    query.after_node = request.after_node;
+    query.reader = request.reader;
+    return service_->list_budget_nodes(query);
+}
+
+Result<budget::BudgetEntryPage> CellServiceGateway::list_budget_entries(
+    const api::CellBudgetListEntriesRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetEntriesQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.node = request.node;
+    query.limit = request.limit;
+    query.after_at_ms = request.after_at_ms;
+    query.after_entry = request.after_entry;
+    query.reader = request.reader;
+    return service_->list_budget_entries(query);
+}
+
+Result<budget::BudgetUsageView> CellServiceGateway::budget_usage(
+    const api::CellBudgetUsageRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::BudgetUsageQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.period_no = request.period_no;
+    query.node = request.node;
+    query.kind = request.kind;
+    query.reader = request.reader;
+    return service_->budget_usage(query);
+}
+
+Result<budget::BudgetRolePage> CellServiceGateway::list_budget_roles(
+    const api::CellBudgetListRolesRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetRolesQuery query;
+    query.tenant = request.tenant;
+    query.limit = request.limit;
+    query.after_role_name = request.after_role_name;
+    query.after_revision = request.after_revision;
+    query.reader = request.reader;
+    return service_->list_budget_roles(query);
+}
+
+Result<budget::BudgetGrantPage> CellServiceGateway::list_budget_grants(
+    const api::CellBudgetListGrantsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetGrantsQuery query;
+    query.tenant = request.tenant;
+    query.principal = request.principal;
+    query.limit = request.limit;
+    query.after_grant = request.after_grant;
+    query.reader = request.reader;
+    return service_->list_budget_grants(query);
+}
+
+Result<budget::BudgetOwnerPage> CellServiceGateway::list_budget_owners(
+    const api::CellBudgetListOwnersRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListBudgetOwnersQuery query;
+    query.tenant = request.tenant;
+    query.limit = request.limit;
+    query.after_principal = request.after_principal;
+    query.reader = request.reader;
+    return service_->list_budget_owners(query);
+}
+
+Result<budget::BudgetEffectivePermissions> CellServiceGateway::budget_effective_permissions(
+    const api::CellBudgetPermissionsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::BudgetEffectivePermissionsQuery query;
+    query.tenant = request.tenant;
+    query.principal = request.principal;
+    query.at_ms = request.at_ms;
+    query.reader = request.reader;
+    return service_->budget_effective_permissions(query);
+}
+
 } // namespace oly::app

@@ -50,6 +50,10 @@ add_subdirectory(src/events)
 # cell_pg; cell_svc composes the pure memory port and therefore follows both.
 add_subdirectory(src/memory)
 add_subdirectory(src/memory_pg)
+# F4 tenant budget accounting: pure domain first, then its PostgreSQL adapter
+# (optional like cell_pg); cell_svc composes both ports and follows them.
+add_subdirectory(src/budget)
+add_subdirectory(src/budget_pg)
 add_subdirectory(src/cell_svc)
 add_subdirectory(src/logdb)
 add_subdirectory(src/schedule)

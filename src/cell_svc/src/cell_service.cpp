@@ -1,6 +1,7 @@
 // OLY · cell_svc: N1 vertical slice over the real PostgreSQL CellStore candidate.
 #include "oly/cell_svc/cell_service.hpp"
 
+#include "budget_service_impl.hpp"
 #include "memory_service_impl.hpp"
 #include "world_service_impl.hpp"
 
@@ -850,6 +851,122 @@ Result<memory::MemoryIndexStats> CellService::memory_index_stats(
         return unexpected(err("memory.unavailable", "memory service is not configured"));
     }
     return impl_->options.memory_store->index_stats(scope);
+}
+
+// ── F4 tenant budget ───────────────────────────────────────────────────────
+
+BudgetPeriodOpenOutcome CellService::open_budget_period(
+    const OpenBudgetPeriodRequest& request) {
+    return detail::execute_open_budget_period(impl_->options, request);
+}
+
+BudgetPeriodStateOutcome CellService::begin_close_budget_period(
+    const BeginCloseBudgetPeriodRequest& request) {
+    return detail::execute_begin_close_budget_period(impl_->options, request);
+}
+
+BudgetPeriodStateOutcome CellService::close_budget_period(
+    const CloseBudgetPeriodRequest& request) {
+    return detail::execute_close_budget_period(impl_->options, request);
+}
+
+BudgetGrantOutcome CellService::grant_budget(const GrantBudgetRequest& request) {
+    return detail::execute_grant_budget(impl_->options, request);
+}
+
+BudgetGrantOutcome CellService::downgrade_budget(const DowngradeBudgetRequest& request) {
+    return detail::execute_downgrade_budget(impl_->options, request);
+}
+
+BudgetAllocationOutcome CellService::allocate_budget(const AllocateBudgetRequest& request) {
+    return detail::execute_allocate_budget(impl_->options, request);
+}
+
+BudgetAllocationOutcome CellService::reclaim_budget(const ReclaimBudgetRequest& request) {
+    return detail::execute_reclaim_budget(impl_->options, request);
+}
+
+BudgetReservationOutcome CellService::reserve_budget(const ReserveBudgetRequest& request) {
+    return detail::execute_reserve_budget(impl_->options, request);
+}
+
+BudgetReservationOutcome CellService::settle_budget(const SettleBudgetRequest& request) {
+    return detail::execute_settle_budget(impl_->options, request);
+}
+
+BudgetReservationOutcome CellService::release_budget(const ReleaseBudgetRequest& request) {
+    return detail::execute_release_budget(impl_->options, request);
+}
+
+BudgetRoleOutcome CellService::publish_budget_role(const PublishBudgetRoleRequest& request) {
+    return detail::execute_publish_budget_role(impl_->options, request);
+}
+
+BudgetGrantIssueOutcome CellService::issue_budget_grant(
+    const IssueBudgetGrantRequest& request) {
+    return detail::execute_issue_budget_grant(impl_->options, request);
+}
+
+BudgetGrantRevokeOutcome CellService::revoke_budget_grant(
+    const RevokeBudgetGrantRequest& request) {
+    return detail::execute_revoke_budget_grant(impl_->options, request);
+}
+
+BudgetOwnerOutcome CellService::add_budget_owner(const AddBudgetOwnerRequest& request) {
+    return detail::execute_add_budget_owner(impl_->options, request);
+}
+
+BudgetOwnerOutcome CellService::remove_budget_owner(const RemoveBudgetOwnerRequest& request) {
+    return detail::execute_remove_budget_owner(impl_->options, request);
+}
+
+Result<budget::BudgetPeriodView> CellService::get_budget_period(
+    const GetBudgetPeriodQuery& query) {
+    return detail::read_budget_period(impl_->options, query);
+}
+
+Result<budget::BudgetPeriodPage> CellService::list_budget_periods(
+    const ListBudgetPeriodsQuery& query) {
+    return detail::list_budget_periods(impl_->options, query);
+}
+
+Result<budget::BudgetNodeView> CellService::get_budget_node(
+    const GetBudgetNodeQuery& query) {
+    return detail::read_budget_node(impl_->options, query);
+}
+
+Result<budget::BudgetNodePage> CellService::list_budget_nodes(
+    const ListBudgetNodesQuery& query) {
+    return detail::list_budget_nodes(impl_->options, query);
+}
+
+Result<budget::BudgetEntryPage> CellService::list_budget_entries(
+    const ListBudgetEntriesQuery& query) {
+    return detail::list_budget_entries(impl_->options, query);
+}
+
+Result<budget::BudgetUsageView> CellService::budget_usage(const BudgetUsageQuery& query) {
+    return detail::read_budget_usage(impl_->options, query);
+}
+
+Result<budget::BudgetRolePage> CellService::list_budget_roles(
+    const ListBudgetRolesQuery& query) {
+    return detail::list_budget_roles(impl_->options, query);
+}
+
+Result<budget::BudgetGrantPage> CellService::list_budget_grants(
+    const ListBudgetGrantsQuery& query) {
+    return detail::list_budget_grants(impl_->options, query);
+}
+
+Result<budget::BudgetOwnerPage> CellService::list_budget_owners(
+    const ListBudgetOwnersQuery& query) {
+    return detail::list_budget_owners(impl_->options, query);
+}
+
+Result<budget::BudgetEffectivePermissions> CellService::budget_effective_permissions(
+    const BudgetEffectivePermissionsQuery& query) {
+    return detail::read_budget_effective_permissions(impl_->options, query);
 }
 
 } // namespace oly::cell_svc

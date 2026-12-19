@@ -6,7 +6,7 @@ if(NOT TARGET Boost::json)
     return()
 endif()
 
-oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::events Oly::logdb Oly::session Oly::process Oly::billing Oly::tier Oly::replica Oly::rpc Oly::log Oly::cell Oly::world Oly::scene Boost::json)
+oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::events Oly::logdb Oly::session Oly::process Oly::billing Oly::tier Oly::replica Oly::rpc Oly::log Oly::cell Oly::world Oly::scene Oly::budget Boost::json)
 target_sources(oly_api PRIVATE
     src/server.cpp
     src/api_guard.cpp)
