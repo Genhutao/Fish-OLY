@@ -33,8 +33,10 @@ build directory. This script prints no secrets.
 
 Visual Studio is located from OLY_VS_INSTALL, else from the configured build
 directory (CMAKE_CXX_COMPILER), else through vswhere (prerelease instances
-included). Set VCPKG_ROOT before the first configure. Exit codes: 0 converged,
-1 configure/build failure or usage error, 2 build tree not converged.
+included). Its CMake and Ninja directories are put first on PATH so that a
+fresh configure finds the build program. Set VCPKG_ROOT before the first
+configure. Exit codes: 0 converged, 1 configure/build failure or usage error,
+2 build tree not converged.
 """
 import argparse
 import os
@@ -84,11 +86,21 @@ def tool_paths(vs):
             str(ninja) if ninja.is_file() else 'ninja')
 
 
-def pinned_command_line(script, vs, comspec):
-    """cmd.exe command line: MSVC environment, then code page 65001 and VSLANG, then script."""
+def tool_path_prefix(ninja, cmake):
+    """Directories of the located tools, to put first on PATH for a fresh configure."""
+    dirs = []
+    for tool in (ninja, cmake):
+        if os.path.isabs(tool) and os.path.dirname(tool) not in dirs:
+            dirs.append(os.path.dirname(tool))
+    return ';'.join(dirs)
+
+
+def pinned_command_line(script, vs, comspec, path_prefix=''):
+    """cmd.exe command line: MSVC environment, code page 65001, VSLANG, tools, then script."""
     environment = 'call "{}" >nul && '.format(vs / VCVARS) if vs is not None else ''
-    return '{} /d /s /c "{}chcp 65001 >nul && set "VSLANG=1033" && {}"'.format(
-        comspec, environment, script)
+    tools = 'set "PATH={};%PATH%" && '.format(path_prefix) if path_prefix else ''
+    return '{} /d /s /c "{}chcp 65001 >nul && set "VSLANG=1033" && {}{}"'.format(
+        comspec, environment, tools, script)
 
 
 def pending_steps(output):
@@ -151,14 +163,16 @@ def main():
     vs = vs_install_dir(os.environ, cache)
     cmake, ninja = tool_paths(vs)
     comspec = os.environ.get('ComSpec', 'cmd.exe')
+    path_prefix = tool_path_prefix(ninja, cmake)
     suffix = ' ' + ' '.join(args.targets) if args.targets else ''
 
     def run_live(script):
-        return subprocess.run(pinned_command_line(script, vs, comspec), cwd=str(root)).returncode
+        line = pinned_command_line(script, vs, comspec, path_prefix)
+        return subprocess.run(line, cwd=str(root)).returncode
 
     def run_captured(script):
-        done = subprocess.run(pinned_command_line(script, vs, comspec), cwd=str(root),
-                              capture_output=True)
+        line = pinned_command_line(script, vs, comspec, path_prefix)
+        done = subprocess.run(line, cwd=str(root), capture_output=True)
         return done.stdout.decode('utf-8', errors='replace'), done.returncode
 
     def objects_without_deps():

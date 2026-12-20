@@ -73,13 +73,24 @@ class ToolPaths(unittest.TestCase):
         self.assertEqual(build.tool_paths(None), ('cmake', 'ninja'))
 
 
+class ToolPathPrefix(unittest.TestCase):
+    def test_directories_of_absolute_tools_once_in_order(self):
+        self.assertEqual(build.tool_path_prefix('D:/VS/Ninja/ninja.exe', 'D:/VS/CMake/bin/cmake.exe'),
+                         'D:/VS/Ninja;D:/VS/CMake/bin')
+        self.assertEqual(build.tool_path_prefix('D:/VS/bin/ninja.exe', 'D:/VS/bin/cmake.exe'),
+                         'D:/VS/bin')
+
+    def test_bare_names_need_no_prefix(self):
+        self.assertEqual(build.tool_path_prefix('ninja', 'cmake'), '')
+
+
 class PinnedCommandLine(unittest.TestCase):
-    def test_pins_console_after_the_msvc_environment(self):
+    def test_pins_console_then_exposes_the_tools(self):
         vs = Path('D:/VS')
-        line = build.pinned_command_line('cmake --build', vs, 'cmd.exe')
         call = 'call "{}" >nul && '.format(vs / build.VCVARS)
-        self.assertTrue(line.startswith('cmd.exe /d /s /c "' + call))
-        self.assertIn('chcp 65001 >nul && set "VSLANG=1033" && cmake --build"', line)
+        line = build.pinned_command_line('cmake --build', vs, 'cmd.exe', 'D:/VS/Ninja')
+        self.assertEqual(line, 'cmd.exe /d /s /c "' + call + 'chcp 65001 >nul && '
+                         'set "VSLANG=1033" && set "PATH=D:/VS/Ninja;%PATH%" && cmake --build"')
 
     def test_without_visual_studio_keeps_the_pin(self):
         line = build.pinned_command_line('ninja -n', None, 'cmd.exe')
