@@ -64,18 +64,27 @@ oly-engine/
 
 ## 构建与测试
 
-依赖走 vcpkg 清单（`catch2`、`boost-asio/beast/json`、`spdlog`）。在 VS x64 Native Tools 命令行中：
+依赖走 vcpkg 清单（`catch2`、`boost-asio/beast/json`、`spdlog`）。Windows 的规范入口是 `python scripts\build.py`（见下文），它执行的手工序列如下，仅供排错时对照：
 
 ```bat
 chcp 65001
 set VSLANG=1033
 set VCPKG_ROOT=D:\Player\VS\vcpkg
-cmake --preset win-debug
-cmake --build --preset win-debug
-ctest --preset win-debug
+cmake --preset win-release
+cmake --build --preset win-release
+ctest --preset win-release
 ```
 
-配置和编译应使用同一 UTF-8 控制台，特别是源码路径含中文时；否则 MSVC `/showIncludes` 的依赖前缀与路径编码可能不一致，导致 Ninja 重复全量编译或漏记依赖。旧构建目录切换编码后先重新配置，再完成一次构建；随后用 `ninja -n` 确认没有意外重编译。
+源码路径含中文时，配置与编译所在的控制台代码页决定 MSVC `/showIncludes` 依赖行的编码，进而决定 Ninja 能否记录依赖；在 GBK 控制台下配置或构建会造成零依赖的假收敛（改头文件不再触发重编译）或每次重编。Windows 下统一使用规范入口，它把 configure、构建与校验固定在同一 UTF-8 环境（代码页 65001、`VSLANG=1033`），自动定位 Visual Studio，并要求干跑无待做且没有零依赖对象，否则以退出码 2 结束：
+
+```bat
+set VCPKG_ROOT=D:\Player\VS\vcpkg
+python scripts\build.py
+python scripts\build.py oly_tests --jobs 8
+python scripts/build.py --check
+```
+
+不要绕过该入口直接运行 `cmake`/`ninja`，也不要使用临时构建脚本。构建产物只放在 `build/<preset>/`，日志与临时输出写入 `build/logs/`。Linux/macOS 不受代码页影响，仍按预设命令构建；上面的手工序列仅供排错时对照。
 
 Linux：`cmake --preset linux-debug && cmake --build --preset linux-debug && ctest --preset linux-debug`。
 

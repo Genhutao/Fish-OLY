@@ -131,6 +131,16 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **回归与脚本**：完整 Release CTest 17/18（334.36 s）——唯一失败分片 `oly.shard.0` 为并行 flaky（`test_api_e2e` 期望 202 得 409），单独按 shard 参数重跑 60 用例/1800 断言全部通过，与本次改动无关；运行角色脚本 7/7（真实 PG，要求迁移 25）通过；逻辑恢复 9/9（真实演练迁移 1–25、4 张权益表空表核对、全行/schema/sequence 对比与负例）通过。
 - 尚未覆盖：支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度、订阅实时推送、世界角色翻译的到期/委托链展开；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-20 构建收敛、规范入口与仓库清理记录
+
+**问题。** 12-20 05:15 的 configure 在 GBK 控制台下运行，CMake 把本地化 `/showIncludes` 前缀按 GBK 写入 `CMakeFiles/rules.ninja`。此后 `build/win-release` 无法再增量收敛：CP936 控制台下构建，依赖被记成不可解析的 GBK 路径，每次构建重编约 200 个对象（15:38–15:44 实测 202 个）；CP65001 控制台下构建，前缀与编译器的 UTF-8 输出不匹配，Ninja 回显全部依赖行并把 206 个对象记成 `#deps 0`，`ninja -n` 报 no work 但改头文件不再触发重编译（漏依赖）。本机 `VSLANG=1033` 不改变 `cl` 的前缀语言，起决定作用的是 configure 与构建各自所在控制台的代码页。
+
+**修复与规范入口。** 新增 `scripts/build.py`：所有 configure / 构建 / 查询固定在同一环境（`vcvars64` → `chcp 65001` → `VSLANG=1033`），VS 按 `OLY_VS_INSTALL` → 构建缓存 → `vswhere -prerelease` 定位；`rules.ninja` 前缀非 UTF-8 时自动在固定环境下重配置；构建后要求干跑无待做且 `ninja -t deps` 中没有零依赖对象，否则删除零依赖对象重建一次，仍不收敛则退出码 2。`--check` 只校验，`--configure [--define NAME=VALUE]` 重配置，`--preset` / `--jobs` 选预设与并行度。构建方式、产物位置与清理纪律写入 AGENTS.md §2/§3/§5 与 README，08 中“完整构建后 `ninja -n` 为 no work”的表述同步更正。入口单测 20 例通过（`python -I -B -m unittest discover -s scripts -p test_build.py`，不调用编译器，含真实控制台代码页固定用例）。
+
+**收敛验证（2026-12-20）。** 固定环境下重配置后 `rules.ninja` 前缀为 UTF-8。`python scripts/build.py --jobs 6` 检出 222 个零依赖对象（206 个来自旧前缀下的构建，其余 16 个为本次之前已存在）并删除重建：222 次编译、17 次链接，16:46:33–16:51:48（约 5 分钟）；随后 `--check` 连续两次 converged。依赖跟踪实证：`touch src/world/include/oly/world/world.hpp` 后 `--check` 报 105 步待做，恢复原时间戳后回到无待做；全依赖日志 310 条记录中零依赖 0 个、含 `oly-engine` 的 GBK 畸形路径 0 个，新编的 `server.cpp.obj` 记录 1606 条依赖。完整 Release CTest 18/18（223.60 s，`OLY_PG_DSN` / `OLY_PG_DEADLINE_DSN` / `OLY_PG_POOL_DSN` 三项显式启用）。日志见 `build/logs/converge-20261220-build.log` 与 `build/logs/ctest-20261220.log`。
+
+**仓库清理（均为未跟踪且已忽略的文件，不涉及已跟踪内容与业务数据）。** 删除：仓库根目录 8 个 `.obj` / `.pdb`；`scripts/__pycache__/`；`build/` 顶层 244 个临时脚本、日志、输出与源码备份（`.py` 66、`.log` 93、`.txt` 41、`.bak` 15、`.bat` 14 等）；`build/win-release/` 顶层 89 个会话脚本/记录与 `tests/` 下 15 个测试日志；`build/agent-{a,b,c}-archive/`（12-12 源码备份）；`build/win-debug/`（3.1G，12-18 后未用）与 `build/rel-sym/`（1.1G，12-09 符号构建树）。`build/` 由 5.7G 降到 1.5G。保留待定：`archive/`（1.1M，11-29 / 12-05 改动前快照）与 `build/` 顶层 25 个 12-06/07 的旧 JSON 探针/回执输出；`.workbuddy/` 为工具数据未动。仓库外的测试集群 `D:/oly-test-pg` 未清理，本轮结束后已正常关停。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |

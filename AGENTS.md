@@ -22,37 +22,35 @@
 - `UnknownCommit`：COMMIT 发出后超时/断连/未知回复只能保留原命令身份核对；不能把它当失败，不能因后来的 `NotCommitted` 推定先前未提交，不能盲目重派外部效果。不得降低现有 ACL/issuer/epoch/lifecycle/状态机检查。
 - 安全/操作：禁止输出真实密钥、凭据、带密码 DSN、签名材料或原始适配器异常细节；不推送、不部署、不删除/覆盖既有业务数据；数据库测试仅使用专用回环测试库或测试创建的新 UUID 库；schema 迁移只新增版本，不修改已提交历史迁移。
 
-## 2. 编译与构建（本机实际路径）
+## 2. 编译与构建（规范入口、产物位置与清理纪律）
 
-已有构建目录：`build/win-release`（Ninja + MSVC Release，缓存已配置，vcpkg 依赖在 `build/win-release/vcpkg_installed/x64-windows`）。
+- **唯一构建入口**：`python scripts/build.py [目标...] [--preset win-release] [--jobs N] [--check] [--configure] [--define NAME=VALUE]`（Git Bash 与 cmd 写法相同）。脚本把每条 configure / 构建 / 查询都放进同一固定环境（`vcvars64` → `chcp 65001` → `VSLANG=1033`；VS 自动定位顺序：`OLY_VS_INSTALL` → 构建缓存 `CMAKE_CXX_COMPILER` → `vswhere -prerelease`），结束时校验“干跑无待做且没有零依赖对象”，否则退出码 2。**禁止**裸调 `cmake`/`ninja` 构建，禁止再写临时 bat/py/ps1 构建脚本。
+  - 默认目标 `all`（整棵树收敛）；常用目标 `oly_tests`、`oly-server`、`oly-task-worker`、`oly-provision`、`oly-cell-bench`；只改库时可先 `python scripts/build.py oly_cell_pg` 等再 `oly_tests`。其他预设用 `--preset <name>`，产物在 `build/<name>/`。
+  - `--check` 只校验不改树；跑测试与提交前必须 `--check` 为 converged。首次配置先设 `VCPKG_ROOT=D:/Player/VS/vcpkg`。
+  - 脚本单测：`python -I -B -m unittest discover -s scripts -p test_build.py`（20 例，不调用编译器）。
+- **为什么必须固定环境（2026-12-20 实测）**：CMake 每次 configure 都重新探测本地化的 `/showIncludes` 前缀，并按**当时控制台代码页**写入 `CMakeFiles/rules.ninja`；MSVC 按构建时控制台代码页输出依赖行；Ninja 逐字节比较前缀并按 UTF-8 解析路径。在 GBK 控制台下 configure 或构建会落入两种坏状态：前缀不匹配 → 对象被记成**零依赖**，`ninja -n` 报 no work 但改头文件不再触发重编译（漏依赖，比重复编译更危险）；或依赖被记成不可解析的 GBK 路径 → 每次构建重编约 200 个对象。本机 `VSLANG=1033` 不会让 `cl` 改说英文，真正起作用的是代码页 65001。脚本发现非 UTF-8 前缀会自动在固定环境下重配置，发现零依赖对象会删除并重建。
+- **产物位置（唯一允许的落盘位置）**：
 
-- 工具链位置：
-  - VS 2026：`D:/Player/VS/VS2026`；环境脚本 `D:/Player/VS/VS2026/VC/Auxiliary/Build/vcvars64.bat`
-  - CMake：`D:/Player/VS/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe`
-  - Ninja：`D:/Player/VS/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe`
-  - vcpkg 根：`D:/Player/VS/vcpkg`
-  - PostgreSQL 18：`C:/Program Files/PostgreSQL/18/bin`（libpq / pg_ctl / pg_isready）
-- **Git Bash 中不要直接调用裸 `cmake`/`ninja`**（通常不在 PATH）。先初始化 MSVC 环境再构建，例如：
-  ```bash
-  cmd //d //s //c "call D:\Player\VS\VS2026\VC\Auxiliary\Build\vcvars64.bat >nul && D:\Player\VS\VS2026\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe --build build\win-release --target oly_tests -j 4"
-  ```
-  常用目标：`oly_tests`、`oly-server`、`oly-task-worker`、`oly-provision`、`oly-cell-bench`；只改库时可先构建对应 `Oly::*` target（如 `oly_cell_pg`、`oly_cell_svc`、`oly_world`、`oly_memory_pg`）再构建 `oly_tests`。
-- **VS x64 Native Tools / cmd 中重新配置或构建**：
-  ```bat
-  chcp 65001
-  set VSLANG=1033
-  set VCPKG_ROOT=D:\Player\VS\vcpkg
-  cmake --preset win-release
-  cmake --build --preset win-release
-  ctest --preset win-release
-  ```
-- UTF-8 纪律：源码路径含中文；配置与编译必须保持同一 UTF-8 控制台（`chcp 65001`, `VSLANG=1033`）。否则 MSVC `/showIncludes` 依赖前缀编码不一致，可能造成 Ninja 重复全量编译或漏依赖。
-- 并发构建注意：多个 agent 不要同时向同一个 `build/win-release` 目录执行全量 ninja 构建（会争用 Ninja 状态/文件锁）；优先由主会话串行构建，或只构建各自独立 target 并避免同时链接 `oly_tests`。`ninja -n`（在 `build/win-release`，已初始化环境）可用于检查是否还有意外重编译。
-- 若 vcpkg 在 configure 阶段尝试下载其内部 CMake/PowerShell 工具而失败（离线/代理不稳），可先执行 `cmake --preset win-release -DVCPKG_MANIFEST_INSTALL=OFF` 复用已有 `vcpkg_installed`；不要修改 `vcpkg.json` 依赖清单来绕过。
-- `CMakePresets.json` 定义 `win-debug/win-release/linux-debug/linux-release`；默认 `OLY_WARNINGS_AS_ERRORS=ON`、`OLY_BUILD_TESTS=ON`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`。Boost 与 Catch2 是硬依赖；PostgreSQL/libpq 可选（找不到则 `cell_pg` 跳过）。
+  | 内容 | 位置 |
+  |---|---|
+  | 构建树 | `build/<preset>/`（在用：`build/win-release`，vcpkg 依赖在其 `vcpkg_installed/x64-windows`） |
+  | 测试二进制 | `build/win-release/tests/oly_tests.exe` |
+  | 服务/工具可执行 | `build/win-release/src/app/{oly-server,oly-task-worker,oly-provision,oly}.exe` |
+  | 基准可执行 | `build/win-release/bench/*.exe` |
+  | CTest 工作目录 | `build/win-release/test-work/{shard-N,pg}` |
+  | 构建/测试日志与临时输出 | `build/logs/`（文件名带日期，可随时清空） |
+  | 基准结果 | `bench/results/` |
+  | 测试 PG 集群 | 仓库外 `D:/oly-test-pg/` |
+
+  禁止：仓库根目录出现 `.obj/.pdb/.exe/.log`；`build/` 顶层或构建目录顶层出现日志、脚本、备份、探针输出；任何临时 `*.bat/*.ps1/*.py`。一次性脚本用完即删，确需留存的日志写 `build/logs/`。
+- 工具链位置（脚本自动定位，仅供手工排错）：VS 2026 `D:/Player/VS/VS2026`（`VC/Auxiliary/Build/vcvars64.bat`）；CMake `D:/Player/VS/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe`；Ninja `.../CommonExtensions/Microsoft/CMake/Ninja/ninja.exe`（1.13.2）；vcpkg 根 `D:/Player/VS/vcpkg`；PostgreSQL 18 `C:/Program Files/PostgreSQL/18/bin`（libpq / pg_ctl / pg_isready）。
+- 并发构建注意：多个 agent 不要同时向同一个构建目录构建（争用 Ninja 状态/文件锁）；只由主会话通过 `scripts/build.py` 构建，子 agent 不构建、不调用 cmake/ninja。
+- 若 vcpkg 在 configure 阶段尝试下载其内部 CMake/PowerShell 工具而失败（离线/代理不稳），用 `python scripts/build.py --configure --define VCPKG_MANIFEST_INSTALL=OFF` 复用已有 `vcpkg_installed`；不要修改 `vcpkg.json` 依赖清单来绕过。
+- `CMakePresets.json` 定义 `win-debug/win-release/linux-debug/linux-release`；默认 `OLY_WARNINGS_AS_ERRORS=ON`、`OLY_BUILD_TESTS=ON`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`。Boost 与 Catch2 是硬依赖；PostgreSQL/libpq 可选（找不到则 `cell_pg` 跳过）。Linux/macOS 不受代码页影响，直接 `cmake --build --preset linux-release`。
 
 ## 3. 测试运行
 
+- 运行输出需落盘时写 `build/logs/<日期>-<主题>.log`，不要写到仓库根、`build/` 顶层或构建目录顶层。CTest 直接用 `ctest --test-dir build/win-release --output-on-failure`（不触发 configure，任何控制台均可）；完整回归需启动测试集群并设置三项 PG DSN。
 - 测试可执行文件：`build/win-release/tests/oly_tests.exe`（Catch2）。运行前需让 DLL 可被加载：
   ```bash
   export PATH="$PWD/build/win-release/tests:$PWD/build/win-release/vcpkg_installed/x64-windows/bin:/c/Program Files/PostgreSQL/18/bin:$PATH"
@@ -65,12 +63,13 @@
 - 测试定位 schema 依赖环境变量：`OLY_SOURCE_ROOT=<repo>`、`OLY_PG_SCHEMA_FILE=<repo>/schema/0001_cell_kernel_v1.sql`（CTest 已配置；直接跑用例时可显式 export）。新迁移按序追加应用，测试内需自行检查 `oly_cell.schema_migrations` 候选名再应用缺失迁移；不要清空共享测试库既有表，使用随机 tenant/world/principal/partition 避免碰撞。
 - PG 服务位置：端口 `55432`。本机专用回环测试集群当前位于 `D:/oly-test-pg/data`（此前 `%TEMP%/oly-pg18-*/data` 会被宿主清理并导致集群损坏，故迁出临时目录；日志 `D:/oly-test-pg/server.log`）。先用：
   ```bash
-  'C:/Program Files/PostgreSQL/18/bin/pg_isready.exe' -h 127.0.0.1 -p 55432 -d oly_continuous_test
+  'C:/Program Files/PostgreSQL/18/bin/pg_isready.exe' -h 127.0.0.1 -p 55432 -d oly_continuous_test -U postgres
   ```
-  若不可用，仅启动该专用临时集群，不修改系统服务或既有业务库：
+  若不可用，仅启动该专用临时集群，不修改系统服务或既有业务库。Git Bash 下要把 `pg_ctl` 的输出重定向到文件、不要接管道：postgres 会继承管道句柄，管道末端的命令等不到 EOF 而一直挂起。
   ```bash
-  'C:/Program Files/PostgreSQL/18/bin/pg_ctl.exe' -D '<专用临时data目录>' -l '<server.log>' -o '-p 55432 -h 127.0.0.1' -w -t 60 start
+  'C:/Program Files/PostgreSQL/18/bin/pg_ctl.exe' -D 'D:/oly-test-pg/data' -l 'D:/oly-test-pg/server.log' -o '-p 55432 -h 127.0.0.1' -w -t 60 start > build/logs/pg-start.log 2>&1 < /dev/null
   ```
+  关停用同一 `-D` 执行 `pg_ctl ... stop -m fast -w -t 60`；不要直接结束进程（会留下 `postmaster.pid`，下次启动需崩溃恢复）。
 - 测试节奏：日常用定向 tag/单个用例；阶段收口再跑 `[integration]`/相关分片或 CTest。不要每改一行就做完整回归。当前 CTest 为 16 个普通分片 + `oly.pg` + 独立 fail-stop 进程；默认串行。既有全量断言数很大，避免无意义的重复全量运行；但与本次切片直接相关的真实 PG/HTTP 用例必须实跑并记录结果。
 - 门禁自扫按标识符边界匹配令牌（`world_commit(` 不算 CRT `_commit(`）；新增锁/线程/`sleep_for` 必须登记 `tests/gate/gate_scan.hpp`。共享测试库会遗留 sealed 分区，PG 夹具只分配未分配分区（`next_unassigned_stream`/`cell_pg::Fixture::seed` 模式），不要复用旧运行的分区生命周期。
 - 世界/权限切片测试（F1）：纯领域 `tests/unit/test_world_domain.cpp`（`[world]`）；真实 PG `tests/unit/test_world_pg.cpp`（`[integration][cell_pg][world]`）；HTTP `tests/golden/test_world_api_pg.cpp`（`[integration][api][cell][world]`）。需要迁移 `schema/0017_world_roles.sql`（依赖 0001–0016 迁移行）。
@@ -126,5 +125,6 @@
 
 - 用户要求：按项目实际需求与最初哲学决策；不合理旧实现可优化但必须显式、兼容、有测试；实现不因量降质；充分并行子 agent；**及时本地提交但不推送**；保持统一性与完整性。主会话可只派发任务，负责接口协调、审查、构建、测试、文档、提交。
 - 并行子 agent 必须明确文件所有权，避免同时改同一文件/构建目录；完成后报告改动、接口、验证结果和偏差。主会话统一编译、修复集成、提交。
+- 构建与清理纪律：只通过 `python scripts/build.py` 构建；每个切片在跑测试与提交之前 `python scripts/build.py --check` 必须为 converged。不在规定位置之外产生脚本、日志、备份或构建产物，一次性脚本用完即删；`build/logs/` 可随时清空，不再使用的 `build/<preset>/` 构建树及时删除。
 - 提交前检查 `git status --short`/`git diff`，只暂存本批相关文件；提交信息沿用 `feat(scope): ...`/`docs: ...`。测试/文档更新要与实现一并提交；验证记录写入 `docs/09-continuous-development.md`，设计决策写入 `docs/07`/`08`。
 - 不把组件测试通过写成阶段完成；不宣称未运行/跳过（SKIP）/未注入的故障通过；未实测性能不写具体加速数字；不向外推送、部署、发布。
