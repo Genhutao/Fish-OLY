@@ -454,6 +454,16 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-20）：** schema 0024 在真实回环测试库应用（3 张权威表、6 个触发器、迁移行 24）；纯领域 `[entitlement]` 8 个用例/329 条断言、真实 PostgreSQL `[integration][cell_pg][entitlement]` 5 个用例/1101 条断言、真实 HTTP+PG `[integration][api][cell][entitlement]` 3 个用例/647 条断言通过；运行角色脚本 7/7（真实 PG，要求迁移 24，订阅/翻译表 SELECT/INSERT/UPDATE 无 DELETE，命令回执仅 SELECT/INSERT，三表均无 DELETE/TRUNCATE）与逻辑恢复 9/9（迁移 1–24、3 张权益表空表核对）通过；完整 Release CTest 18/18（325.26 s）通过。尚未覆盖：角色授予随订阅自动翻译、支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度与订阅实时推送；本切片不改变 N2–N5 未完成状态。
 
+### 8.1.10 F4+++ 订阅角色授予自动翻译：双账本对账（2026-12-20）
+
+**背景与边界。** F4++ 已把订阅生命周期幂等翻译为预算根授信/降级，但订阅携带的世界角色绑定仍无持久翻译证据，取消/重新激活时世界授权无法随订阅意图自动授予与撤销。本切片增加第二条不可变角色翻译账本，把订阅变更翻译为既有世界 `grant.issue`/`grant.revoke` 命令；`WorldStore` 仍是唯一角色权威，不新建第二套授权写协议、不双记账、不新建 Cell 流。预算翻译与角色翻译在同一 `apply` 中逐条对账并分别报告，不合并账、不共享顺序；不实现支付/开票/按量计价、跨租户合并订阅、角色翻译到期或委托链展开。
+
+**D-ENT-5：角色绑定、角色翻译账本与确定性世界授权。** 订阅头可选携带 `EntitlementRoleBinding{world:WorldId, role_name}`（两列同时非空或同时为空），首次 `subscribe` 携带绑定产生 `grant_role` 翻译，`upgrade`/`downgrade` 绑定不变则不追加，`cancel` 追加引用原 grant ID 的 `revoke_role`，取消后重新激活携带新绑定产生新的 `grant_role`。角色翻译 ID 由 `(subscription, revision, action)` 域分离 SHA-256 派生；世界 `GrantId` 由 `oly.entitlement.role-grant-id.v1` 对角色翻译 ID 哈希取前 16 字节得到，保证同一意图重放/重试收敛到同一世界授权。`schema/0025_entitlement_roles.sql` 只新增（要求迁移 24），在订阅表加两列、新增 `entitlement_role_translations`（唯一 grant ID、状态/证据 CHECK、状态与修订索引）与 2 个触发器（身份列不可变、状态单向、进度按序、拒绝 DELETE/TRUNCATE）；至此权益体系 4 表/8 触发器。角色翻译与预算翻译共用订阅修订号，各自独立推进已应用前缀。
+
+**D-ENT-6：双账本对账、世界命令收敛与 HTTP 装配。** `apply` 在预算账本之后追加角色账本：`prepare_role_translations` 每订阅只选最早未应用的一条（按 ID 升序、`limit` 1..32、`retry_blocked` 重置 blocked，且要求同订阅更早修订均已 applied）；服务层用确定性 `grant_id` 签发世界 `grant.issue`/`grant.revoke`，每次重试新铸命令身份、效果靠确定性 grant ID 收敛，不依赖陈旧命令键；成功记 applied，确定拒绝记 blocked 并保存机器错误码（`world.no_delegation_authority`、`world.role_not_found`、`cell.permission_denied` 等），世界 COMMIT 不确定保持 pending 报 `unknown`，`grant_exists`/`grant_already_revoked` 幂等收敛为 applied。应用角色命令的 actor 是订阅记录的原操作者，世界事务内按该操作者校验当前世界权限；以委托方式签发 grant 要求角色 `max_delegation_depth>=1`（世界测试同构模式）。`IssueWorldGrantRequest` 增加可选显式 `grant_id`。HTTP 新增 `GET .../subscriptions/{subscription}/role-translations` 与 `GET /v1/cell/entitlement/role-translations`（read scope，键集分页），`apply` 响应新增 `role_items`（`kind=role`、动作/world/角色/grant ID/状态/错误码）；复用 `OLY_ENTITLEMENT_DSN`，无新增 DSN。
+
+**验收记录（2026-12-20）：** schema 0025 在真实回环测试库应用（订阅加 2 列、1 张新表、2 个触发器、迁移行 25）；纯领域 `[entitlement]` 10 个用例/472 条断言、真实 PostgreSQL 8 个用例/1836 条断言、真实 HTTP+PG 4 个用例/1071 条断言通过；gate 自扫 7 个用例/4118 条断言通过（apply 的 `id_mutex` 按登记制补登为世界/场景服务同构的 ID 工厂短串行化）；运行角色脚本 7/7（要求迁移 25）与逻辑恢复 9/9（迁移 1–25、4 张权益表空表核对）通过；完整 Release CTest 17/18（334.36 s，唯一失败分片 `oly.shard.0` 单独重跑 60 用例/1800 断言全通过，为并行 flaky）。尚未覆盖：支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度、角色翻译到期/委托链展开与订阅实时推送；本切片不改变 N2–N5 未完成状态。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
