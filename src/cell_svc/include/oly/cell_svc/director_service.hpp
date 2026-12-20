@@ -23,6 +23,8 @@ using DirectorInjectionOutcome = std::variant<director::DirectorInjectionResult,
                                               cell::NotCommitted, cell::UnknownCommit>;
 using DirectorRecallOutcome = std::variant<director::DirectorRecallResult,
                                            cell::NotCommitted, cell::UnknownCommit>;
+using DirectorTurnOutcome = std::variant<director::DirectorTurnResult,
+                                         cell::NotCommitted, cell::UnknownCommit>;
 
 // ── Commands ────────────────────────────────────────────────────────────────
 
@@ -75,6 +77,17 @@ struct RecallDirectorCommand {
     CommandId command;
 };
 
+// Runtime ledger tick: `ticks` is the quantized beat count observed by the caller's beat
+// pump (1..max_director_ticks). The service signs a director.tick command over the same
+// deterministic control resource and the store decides the bounded autonomous grant.
+struct TickDirectorCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint32_t ticks{1};
+    PrincipalId actor;
+    CommandId command;
+};
+
 // Deterministic per-(tenant, world) director control resource. It is not a Cell stream:
 // it gives each signed director command a stable resource value independent of session.
 cell::StreamId director_control_resource(const director::DirectorScope& scope);
@@ -96,6 +109,20 @@ struct DirectorListInjectionsQuery {
 };
 
 struct DirectorListRecallsQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    PrincipalId reader;
+};
+
+struct DirectorGetTurnQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    PrincipalId reader;
+};
+
+struct DirectorListTurnsQuery {
     director::DirectorScope scope;
     SessionId session;
     std::uint32_t limit{director::default_director_page_rows};

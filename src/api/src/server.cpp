@@ -5259,7 +5259,8 @@ unsigned status_for(const Error& e) {
     // ── Persistent director control plane ──────────────────────────────────
     if (e.code.starts_with("director.invalid")) return 400;
     if (e.code == "director.permission_denied") return 403;
-    if (e.code == "director.world_not_found" || e.code == "director.session_not_found") {
+    if (e.code == "director.world_not_found" || e.code == "director.session_not_found" ||
+        e.code == "director.turn_not_found") {
         return 404;
     }
     if (e.code == "director.identity_conflict" || e.code == "director.state_conflict" ||
@@ -6451,6 +6452,38 @@ bj::object director_recall_json(const director::DirectorRecall& recall) {
     out["actor"] = recall.actor.str();
     out["command"] = recall.command.str();
     out["created_at_ms"] = recall.created_at_ms;
+    return out;
+}
+
+// F5++ runtime ledger: `ticks` is the quantized beat count observed by the caller's beat
+// pump (1..max_director_ticks), never a wall-clock delta. The store decides the bounded
+// autonomous turn grant and carries the Q16.16 remainder into the next tick.
+Result<std::uint32_t> director_ticks_field(const bj::object& body) {
+    const auto parsed = director_u64_field(body, "ticks");
+    if (!parsed) return unexpected(parsed.error());
+    if (*parsed == 0 || *parsed > director::max_director_ticks) {
+        return unexpected(err("director.invalid_ticks", "ticks must be an integer in 1..16"));
+    }
+    return static_cast<std::uint32_t>(*parsed);
+}
+
+bj::object director_turn_json(const director::DirectorTurn& turn) {
+    bj::object out;
+    out["turn_id"] = turn.turn_id.str();
+    out["session"] = turn.ledger_scope.session.str();
+    out["seq"] = turn.seq;
+    out["mode"] = director::director_mode_name(turn.mode);
+    out["rate"] = static_cast<double>(turn.rate_q16) / 65536.0;
+    out["rate_q16"] = static_cast<std::uint64_t>(turn.rate_q16);
+    out["ticks"] = static_cast<std::uint64_t>(turn.ticks);
+    out["turns"] = static_cast<std::uint64_t>(turn.turns);
+    out["accumulator"] = turn.accumulator;
+    out["injection_watermark"] = turn.injection_watermark;
+    out["recall_watermark"] = turn.recall_watermark;
+    out["actor"] = turn.actor.str();
+    out["command"] = turn.command.str();
+    out["digest"] = cell_hex(turn.digest.hash.bytes);
+    out["created_at_ms"] = turn.created_at_ms;
     return out;
 }
 
@@ -11178,6 +11211,78 @@ awaitable<http::response<http::string_body>> handle_cell(
                                                          std::move(payload));
         }
 
+        // GET .../sessions/{session}/director/turn|turns (read, bounded keyset)
+        if (req.method() == http::verb::get && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && (seg[8] == "turn" || seg[8] == "turns")) {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            if (seg[8] == "turn") {
+                CellDirectorTurnReadRequest request;
+                request.scope = director_scope;
+                request.session = *session;
+                request.reader = cred->principal;
+                auto turn = co_await impl.cell_offload<Result<director::DirectorTurn>>(
+                    [gateway, request]() { return gateway->get_director_turn(request); });
+                if (!turn) {
+                    co_return err_res(503, turn.error().code, turn.error().message);
+                }
+                if (!turn->has_value()) {
+                    co_return err_res(cell_http::status_for(turn->error()),
+                                      turn->error().code, turn->error().message);
+                }
+                bj::object payload;
+                payload["turn"] = cell_http::director_turn_json(**turn);
+                co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                             std::move(payload));
+            }
+            std::uint32_t limit = director::default_director_page_rows;
+            if (const auto parsed = cell_http::query_u64_checked(query, "limit");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0 ||
+                    parsed.value > director::max_director_page_rows) {
+                    co_return err_res(400, "validation_failed", "limit must be 1..256");
+                }
+                limit = static_cast<std::uint32_t>(parsed.value);
+            }
+            std::optional<std::uint64_t> after_seq;
+            if (const auto parsed = cell_http::query_u64_checked(query, "after_seq");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_seq must be a positive integer");
+                }
+                after_seq = parsed.value;
+            }
+            CellDirectorTurnsRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.limit = limit;
+            request.after_seq = after_seq;
+            request.reader = cred->principal;
+            auto page = co_await impl.cell_offload<Result<director::DirectorTurnPage>>(
+                [gateway, request]() { return gateway->list_director_turns(request); });
+            if (!page) {
+                co_return err_res(503, page.error().code, page.error().message);
+            }
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array items;
+            for (const auto& turn : (**page).turns) {
+                items.push_back(cell_http::director_turn_json(turn));
+            }
+            bj::object payload;
+            payload["turns"] = std::move(items);
+            payload["truncated"] = (**page).truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
         // POST .../sessions/{session}/director/pause|resume|step|rate|inject|recall
         // (admin + world perm_director)
         if (req.method() == http::verb::post && seg.size() == 9 && seg[5] == "sessions" &&
@@ -11397,6 +11502,57 @@ awaitable<http::response<http::string_body>> handle_cell(
                 effect["recall"] = cell_http::director_recall_json(result->recall);
                 co_return cell_http::timeline_command_response(
                     "recalled", result->replayed, *tenant, timeline_world,
+                    std::move(effect), result->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST .../sessions/{session}/director/tick (admin + world perm_director).
+        // Appends one immutable turn intent; the store decides the bounded autonomous
+        // grant and never advances the timeline's committed_seq.
+        if (req.method() == http::verb::post && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "tick") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            const auto ticks = cell_http::director_ticks_field(*body);
+            if (!ticks) {
+                co_return err_res(400, "validation_failed", ticks.error().message);
+            }
+            CellDirectorTickRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.ticks = *ticks;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellDirectorTurnOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->tick_director(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* result = std::get_if<director::DirectorTurnResult>(&*outcome)) {
+                bj::object effect;
+                effect["turn"] = cell_http::director_turn_json(result->turn);
+                co_return cell_http::timeline_command_response(
+                    "ticked", result->replayed, *tenant, timeline_world,
                     std::move(effect), result->replayed ? 200 : 201);
             }
             if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {

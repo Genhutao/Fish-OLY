@@ -239,6 +239,38 @@ struct DirectorHarness {
         return request;
     }
 
+    TickDirectorRequest tick_request(const DirectorScope& scope, SessionId session,
+                                     PrincipalId actor, std::uint32_t ticks) {
+        TickDirectorRequest request;
+        request.ledger_scope = DirectorTurnScope{scope, session};
+        request.ticks = ticks;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_tick, new_command());
+        request.digest = digest_tick_director(request).value();
+        return request;
+    }
+
+    GetDirectorTurnRequest get_turn_request(const DirectorScope& scope, SessionId session,
+                                            PrincipalId reader) const {
+        GetDirectorTurnRequest request;
+        request.ledger_scope = DirectorTurnScope{scope, session};
+        request.reader = reader;
+        return request;
+    }
+
+    ListDirectorTurnsRequest turns_request(const DirectorScope& scope, SessionId session,
+                                            PrincipalId reader, std::uint32_t limit = 64,
+                                            std::optional<std::uint64_t> after =
+                                                std::nullopt) const {
+        ListDirectorTurnsRequest request;
+        request.ledger_scope = DirectorTurnScope{scope, session};
+        request.reader = reader;
+        request.limit = limit;
+        request.after_seq = after;
+        return request;
+    }
+
     // ── Real timeline sessions via the F5 authority ─────────────────────────
 
     SessionId register_root(const DirectorScope& scope, PrincipalId actor,
@@ -406,7 +438,7 @@ TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'oly_cell' "
-        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 10);
+        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 15);
 
     const auto fixture = h.new_scope();
     const auto session = h.register_root(fixture.scope, fixture.owner, 4);
@@ -1131,4 +1163,107 @@ TEST_CASE("Director PG serializes concurrent writes on the session head",
     CHECK(final_state->steps_issued == 3);
     // pause (1) + inject A + inject B (2,3) + two steps (4,5)
     CHECK(final_state->revision == 5);
+}
+
+// ── F5++ runtime turn ledger ───────────────────────────────────────────────
+
+TEST_CASE("Director PG appends bounded turn intents with replay, conflict and paging",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 5);
+
+    // Schema 26 gate: both new tables exist.
+    CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM (VALUES ('oly_cell.director_turns'), "
+        "('oly_cell.director_turn_commands')) AS expected(name) "
+        "WHERE to_regclass(expected.name) IS NOT NULL") == 2);
+
+    // Running director at default 1.0 rate, one beat -> one autonomous turn, zero fraction.
+    auto first_request = h.tick_request(fixture.scope, session, fixture.owner, 1);
+    auto first = h.store->tick(first_request);
+    REQUIRE(first.has_value());
+    CHECK_FALSE(first->replayed);
+    CHECK(first->turn.mode == DirectorMode::running);
+    CHECK(first->turn.rate_q16 == director_default_rate_q16);
+    CHECK(first->turn.turns == 1);
+    CHECK(first->turn.accumulator == 0);
+    CHECK(first->turn.injection_watermark == 0);
+    CHECK(first->turn.recall_watermark == 0);
+    CHECK(first->turn.seq == 1);
+    CHECK_FALSE(first->turn.turn_id.is_nil());
+
+    // Same command replays the identical turn without appending a second row.
+    auto replay = h.store->tick(first_request);
+    REQUIRE(replay.has_value());
+    CHECK(replay->replayed);
+    CHECK(replay->turn == first->turn);
+    {
+        world_pg::Args tenant_args;
+        tenant_args.id(fixture.scope.tenant);
+        CHECK(world_pg::count_rows(pg->conn,
+            "SELECT count(*) FROM oly_cell.director_turns WHERE tenant_id = $1",
+            tenant_args) == 1);
+    }
+
+    // Same command id with a divergent digest is an identity conflict.
+    auto conflict = first_request;
+    conflict.ticks = 4;
+    conflict.digest = digest_tick_director(conflict).value();
+    check_error(h.store->tick(conflict), "director.identity_conflict");
+
+    // Half rate: each tick is an independent decision (no cross-tick carry), so a single
+    // beat grants zero whole turns and records the 0.5 remainder; two beats grant one.
+    REQUIRE(h.store->set_rate(h.rate_request(fixture.scope, session, fixture.owner, 32768))
+                .has_value());
+    auto half_a = h.store->tick(h.tick_request(fixture.scope, session, fixture.owner, 1));
+    REQUIRE(half_a.has_value());
+    CHECK(half_a->turn.turns == 0);
+    CHECK(half_a->turn.accumulator == 32768);
+    auto half_b = h.store->tick(h.tick_request(fixture.scope, session, fixture.owner, 2));
+    REQUIRE(half_b.has_value());
+    CHECK(half_b->turn.turns == 1);
+    CHECK(half_b->turn.accumulator == 0);
+    CHECK(half_b->turn.seq == 3);
+
+    // Paused director grants no autonomous turns and holds the fraction.
+    REQUIRE(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
+                                           DirectorMode::paused_autonomy))
+                .has_value());
+    auto paused = h.store->tick(h.tick_request(fixture.scope, session, fixture.owner, 4));
+    REQUIRE(paused.has_value());
+    CHECK(paused->turn.mode == DirectorMode::paused_autonomy);
+    CHECK(paused->turn.turns == 0);
+
+    // Latest-turn read and keyset page.
+    auto latest = h.store->get_turn(h.get_turn_request(fixture.scope, session, fixture.owner));
+    REQUIRE(latest.has_value());
+    CHECK(*latest == paused->turn);
+    auto page = h.store->list_turns(h.turns_request(fixture.scope, session, fixture.owner, 2));
+    REQUIRE(page.has_value());
+    CHECK(page->turns.size() == 2);
+    CHECK(page->truncated);
+    CHECK(page->turns[0].seq == 1);
+    auto next = h.store->list_turns(
+        h.turns_request(fixture.scope, session, fixture.owner, 2, page->turns[1].seq));
+    REQUIRE(next.has_value());
+    CHECK(next->turns[0].seq == 3);
+
+    // Outsider cannot read the ledger; world read permission is checked in transaction.
+    const auto outsider = h.new_id<PrincipalId>();
+    check_error(h.store->list_turns(h.turns_request(fixture.scope, session, outsider)),
+                "director.permission_denied");
+
+    // Direct SQL tampering is rejected by triggers.
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_turns SET turns = 16", "director.turn_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_turns", "director.turn_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_turn_commands SET action = 'tampered'",
+        "director.turn_command_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "TRUNCATE oly_cell.director_turns", "director.turn_truncate_denied");
 }

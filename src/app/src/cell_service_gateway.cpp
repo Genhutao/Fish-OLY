@@ -1432,6 +1432,43 @@ Result<director::DirectorRecallPage> CellServiceGateway::list_director_recalls(
     return service_->list_director_recalls(query);
 }
 
+api::CellDirectorTurnOutcome CellServiceGateway::tick_director(
+    const api::CellDirectorTickRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::TickDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.ticks = request.ticks;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->tick_director(converted);
+}
+
+Result<director::DirectorTurn> CellServiceGateway::get_director_turn(
+    const api::CellDirectorTurnReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorGetTurnQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.reader = request.reader;
+    return service_->get_director_turn(query);
+}
+
+Result<director::DirectorTurnPage> CellServiceGateway::list_director_turns(
+    const api::CellDirectorTurnsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorListTurnsQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.limit = request.limit;
+    query.after_seq = request.after_seq;
+    query.reader = request.reader;
+    return service_->list_director_turns(query);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 api::CellEntitlementSubscriptionOutcome CellServiceGateway::subscribe_entitlement(

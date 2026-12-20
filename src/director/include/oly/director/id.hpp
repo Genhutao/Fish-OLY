@@ -14,9 +14,11 @@ namespace oly::director {
 
 struct TagDirectorInjection {};
 struct TagDirectorRecall {};
+struct TagDirectorTurn {};
 
 using DirectorInjectionId = UlidId<TagDirectorInjection>;
 using DirectorRecallId = UlidId<TagDirectorRecall>;
+using DirectorTurnId = UlidId<TagDirectorTurn>;
 
 // Speed is a fixed-point Q16.16 ratio applied to the session clock: 0.25 -> 16384,
 // 1.0 -> 65536 (the default), 16.0 -> 1048576. Integers keep digests, storage and
@@ -41,6 +43,21 @@ inline constexpr std::uint32_t max_director_page_rows = 256;
 inline constexpr std::uint32_t default_director_page_rows = 64;
 
 inline constexpr std::uint32_t director_request_schema_version = 1;
+
+// ── Runtime turn ledger bounds (F5++) ──────────────────────────────────────
+// A tick is a bounded quantized beat count (1..16 autonomous beats since the last turn),
+// never a wall-clock delta: the caller's beat pump owns time, the ledger owns deterministic
+// accumulation. `rate_q16` is Q16.16 turns-per-beat; the fractional remainder is carried
+// across ticks in [0, 65536). A tick whose raw turn count exceeds the burst cap is clamped
+// to the cap with the accumulator saturated — turns are bounded intent snapshots, not
+// committed work, so shedding surplus autonomous progress is safe and lossless for state.
+inline constexpr std::uint32_t max_director_ticks = 16;                 // beats per tick
+inline constexpr std::uint32_t max_director_turns_per_tick = 16;        // hard burst cap
+inline constexpr std::uint64_t director_accumulator_scale = 1ull << 16; // Q16.16 divisor
+inline constexpr std::uint64_t max_director_accumulator =
+    director_accumulator_scale - 1; // remainder is always < one whole turn
+inline constexpr std::uint64_t max_director_turn_seq =
+    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
 
 inline constexpr bool valid_director_rate_q16(std::uint32_t rate_q16) noexcept {
     return rate_q16 >= director_min_rate_q16 && rate_q16 <= director_max_rate_q16;

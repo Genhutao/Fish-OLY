@@ -264,4 +264,100 @@ Result<DirectorState> apply_director_recall(const DirectorState& current);
 // True only when the target mode is one of the paused states.
 bool legal_director_pause_target(DirectorMode mode) noexcept;
 
+// ── Runtime turn ledger (F5++) ──────────────────────────────────────────────
+//
+// A director turn is a deterministic, immutable *intent snapshot*: it records how many
+// autonomous beats an execution runtime should advance for a session at a given director
+// state, and which injection/recall watermarks were visible when it was produced. It never
+// mutates the timeline's committed_seq or any fact — the runtime executor consumes turns
+// and drives the model separately. Turns are additive evidence and carry a signed command
+// identity and canonical digest so replays are idempotent and divergent payloads conflict.
+
+inline constexpr const char* director_action_tick = "director.tick";
+
+struct DirectorTurnScope {
+    DirectorScope scope;
+    SessionId session;
+
+    friend bool operator==(const DirectorTurnScope&, const DirectorTurnScope&) = default;
+};
+
+// Immutable ledger row. `seq` is the per-(tenant,world,session) monotone turn ordinal;
+// `turns` is the bounded number of autonomous beats granted by this tick; `accumulator`
+// is the carried Q16.16 fraction in [0, 65536); `ticks` is the quantized beats observed;
+// `injection_watermark`/`recall_watermark` are the last consumed per-session seq values
+// (0 = none consumed). mode/rate are snapshots taken at decision time.
+struct DirectorTurn {
+    DirectorTurnId turn_id;
+    DirectorTurnScope ledger_scope;
+    std::uint64_t seq{};
+    DirectorMode mode{DirectorMode::running};
+    std::uint32_t rate_q16{director_default_rate_q16};
+    std::uint32_t ticks{};
+    std::uint32_t turns{};
+    std::uint64_t accumulator{};
+    std::uint64_t injection_watermark{};
+    std::uint64_t recall_watermark{};
+    PrincipalId actor;
+    CommandId command;
+    cell::RequestDigest digest;
+    std::int64_t created_at_ms{};
+
+    friend bool operator==(const DirectorTurn&, const DirectorTurn&) = default;
+};
+
+struct DirectorTurnPage {
+    std::vector<DirectorTurn> turns;
+    bool truncated{};
+};
+
+// The tick command is the only runtime-ledger mutation. `ticks` is the quantized beat
+// count observed by the caller (1..max_director_ticks); identity/digest are service-filled.
+struct TickDirectorRequest {
+    DirectorTurnScope ledger_scope;
+    std::uint32_t ticks{1};
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+struct DirectorTurnResult {
+    DirectorTurn turn;
+    bool replayed{};
+};
+
+struct GetDirectorTurnRequest {
+    DirectorTurnScope ledger_scope;
+    PrincipalId reader;
+};
+
+struct ListDirectorTurnsRequest {
+    DirectorTurnScope ledger_scope;
+    std::uint32_t limit{default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    PrincipalId reader;
+};
+
+// Pure decision algebra: given a director state snapshot, the previous accumulator and
+// the observed beat count, compute the bounded turn grant and the carried remainder.
+// running -> turns>0 per rate; paused_autonomy/paused_full -> zero turns (accumulator held).
+// The burst cap clamps `turns` and saturates `accumulator`, keeping both bounded.
+struct DirectorTurnDecision {
+    std::uint32_t turns{};
+    std::uint64_t accumulator{};
+};
+
+Result<DirectorTurnDecision> decide_director_turn(DirectorMode mode,
+                                                   std::uint32_t rate_q16,
+                                                   std::uint64_t previous_accumulator,
+                                                   std::uint32_t ticks);
+
+DirectorTurnId director_turn_id_for(const cell::CommandKey& key);
+Result<cell::RequestDigest> digest_tick_director(const TickDirectorRequest& request);
+
+Result<void> validate_director_turn_scope(const DirectorTurnScope& ledger_scope);
+Result<void> validate_director_turn(const DirectorTurn& turn);
+Result<void> validate_tick_director_request(const TickDirectorRequest& request);
+Result<void> validate_get_director_turn_request(const GetDirectorTurnRequest& request);
+Result<void> validate_list_director_turns_request(const ListDirectorTurnsRequest& request);
+
 } // namespace oly::director

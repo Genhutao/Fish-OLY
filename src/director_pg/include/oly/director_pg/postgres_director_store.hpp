@@ -61,6 +61,14 @@ public:
     Result<director::DirectorRecallPage> list_recalls(
         const director::ListDirectorRecallsRequest& request) override;
 
+    // ── Runtime turn ledger (F5++) ───────────────────────────────────────────
+    Result<director::DirectorTurnResult> tick(
+        const director::TickDirectorRequest& request) override;
+    Result<director::DirectorTurn> get_turn(
+        const director::GetDirectorTurnRequest& request) override;
+    Result<director::DirectorTurnPage> list_turns(
+        const director::ListDirectorTurnsRequest& request) override;
+
 private:
     struct Impl;
     explicit PostgresDirectorStore(std::unique_ptr<Impl> impl);

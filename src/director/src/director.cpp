@@ -662,4 +662,127 @@ Result<DirectorState> apply_director_recall(const DirectorState& current) {
     return next;
 }
 
+// ── Runtime turn ledger (F5++) ──────────────────────────────────────────────
+
+constexpr std::string_view director_turn_id_domain = "oly.director.turn-id.v1";
+
+Result<DirectorTurnDecision> decide_director_turn(DirectorMode mode,
+                                                   std::uint32_t rate_q16,
+                                                   std::uint64_t previous_accumulator,
+                                                   std::uint32_t ticks) {
+    if (director_mode_name(mode)[0] == '\0') {
+        return unexpected(err("director.invalid_state", "unknown director mode"));
+    }
+    if (!valid_director_rate_q16(rate_q16)) {
+        return unexpected(err("director.invalid_rate", "rate is outside 0.25..16"));
+    }
+    if (ticks == 0 || ticks > max_director_ticks) {
+        return unexpected(err("director.invalid_ticks", "ticks must be in 1..maximum"));
+    }
+    if (previous_accumulator > max_director_accumulator) {
+        return unexpected(err("director.invalid_accumulator",
+                              "carried accumulator is out of Q16.16 range"));
+    }
+
+    // Paused modes never advance autonomously and hold the fraction unchanged: manual
+    // steps are a separate control command, not an autonomous runtime tick.
+    if (mode != DirectorMode::running) {
+        return DirectorTurnDecision{0, previous_accumulator};
+    }
+
+    // rate_q16 <= 2^20, ticks <= 16 => product <= 2^24; plus a fraction < 2^16 cannot
+    // overflow u64. Divide by the Q16.16 scale to obtain whole turns; the remainder is
+    // carried to the next tick so fractional progress is exact across restart/platforms.
+    const std::uint64_t total =
+        previous_accumulator + static_cast<std::uint64_t>(rate_q16) * ticks;
+    const std::uint64_t whole = total / director_accumulator_scale;
+    const std::uint64_t fraction = total % director_accumulator_scale;
+    if (whole > max_director_turns_per_tick) {
+        // Saturate: the burst cap keeps a single stall from minting unbounded intent.
+        return DirectorTurnDecision{max_director_turns_per_tick, max_director_accumulator};
+    }
+    return DirectorTurnDecision{static_cast<std::uint32_t>(whole), fraction};
+}
+
+DirectorTurnId director_turn_id_for(const cell::CommandKey& key) {
+    return derive_director_id<DirectorTurnId>(key, director_turn_id_domain);
+}
+
+Result<cell::RequestDigest> digest_tick_director(const TickDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    add_u64(canonical, "schema", director_request_schema_version);
+    add_id(canonical, "tenant", request.ledger_scope.scope.tenant);
+    add_id(canonical, "world", request.ledger_scope.scope.world);
+    add_id(canonical, "session", request.ledger_scope.session);
+    add_u64(canonical, "ticks", request.ticks);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<void> validate_director_turn_scope(const DirectorTurnScope& ledger_scope) {
+    if (auto valid = validate_director_scope(ledger_scope.scope); !valid) return valid;
+    return validate_director_session(ledger_scope.session);
+}
+
+Result<void> validate_director_turn(const DirectorTurn& turn) {
+    if (auto valid = validate_director_turn_scope(turn.ledger_scope); !valid) return valid;
+    if (turn.seq == 0 || turn.seq > max_director_turn_seq) {
+        return unexpected(err("director.invalid_turn", "turn seq is out of range"));
+    }
+    if (director_mode_name(turn.mode)[0] == '\0') {
+        return unexpected(err("director.invalid_turn", "unknown turn mode snapshot"));
+    }
+    if (!valid_director_rate_q16(turn.rate_q16)) {
+        return unexpected(err("director.invalid_turn", "turn rate snapshot is out of range"));
+    }
+    if (turn.ticks == 0 || turn.ticks > max_director_ticks) {
+        return unexpected(err("director.invalid_turn", "turn ticks is out of range"));
+    }
+    if (turn.turns > max_director_turns_per_tick) {
+        return unexpected(err("director.invalid_turn", "turn grant exceeds burst cap"));
+    }
+    if (turn.accumulator > max_director_accumulator) {
+        return unexpected(err("director.invalid_turn", "turn accumulator is out of range"));
+    }
+    if (turn.actor.is_nil() || turn.command.is_nil() || turn.turn_id.is_nil()) {
+        return unexpected(err("director.invalid_turn", "turn identity fields are required"));
+    }
+    if (turn.digest.hash.is_nil()) {
+        return unexpected(err("director.invalid_turn", "turn digest is required"));
+    }
+    if (turn.created_at_ms < 0) {
+        return unexpected(err("director.invalid_turn", "turn timestamp must be non-negative"));
+    }
+    // A paused decision must never grant autonomous turns.
+    if (turn.mode != DirectorMode::running && turn.turns != 0) {
+        return unexpected(err("director.invalid_turn",
+                              "paused turn snapshot cannot grant autonomous turns"));
+    }
+    return {};
+}
+
+Result<void> validate_tick_director_request(const TickDirectorRequest& request) {
+    if (auto valid = validate_director_turn_scope(request.ledger_scope); !valid) return valid;
+    if (request.ticks == 0 || request.ticks > max_director_ticks) {
+        return unexpected(err("director.invalid_ticks", "ticks must be in 1..maximum"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_tick,
+                                       request.ledger_scope.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_tick_director(request));
+}
+
+Result<void> validate_get_director_turn_request(const GetDirectorTurnRequest& request) {
+    if (auto valid = validate_director_turn_scope(request.ledger_scope); !valid) return valid;
+    return validate_reader(request.reader);
+}
+
+Result<void> validate_list_director_turns_request(const ListDirectorTurnsRequest& request) {
+    if (auto valid = validate_director_turn_scope(request.ledger_scope); !valid) return valid;
+    if (auto valid = validate_reader(request.reader); !valid) return valid;
+    if (auto valid = validate_page_limit(request.limit); !valid) return valid;
+    return validate_cursor(request.after_seq);
+}
+
 } // namespace oly::director

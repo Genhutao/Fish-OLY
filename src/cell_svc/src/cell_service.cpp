@@ -1097,6 +1097,20 @@ Result<director::DirectorRecallPage> CellService::list_director_recalls(
     return detail::list_director_recalls(impl_->options, query);
 }
 
+DirectorTurnOutcome CellService::tick_director(const TickDirectorCommand& command) {
+    return detail::execute_tick_director(impl_->options, command);
+}
+
+Result<director::DirectorTurn> CellService::get_director_turn(
+    const DirectorGetTurnQuery& query) {
+    return detail::read_director_turn(impl_->options, query);
+}
+
+Result<director::DirectorTurnPage> CellService::list_director_turns(
+    const DirectorListTurnsQuery& query) {
+    return detail::list_director_turns(impl_->options, query);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 EntitlementSubscriptionOutcome CellService::subscribe_entitlement(

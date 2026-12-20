@@ -321,6 +321,35 @@ DirectorRecallOutcome execute_recall_director(const CellServiceOptions& options,
     return cell::NotCommitted{error};
 }
 
+DirectorTurnOutcome execute_tick_director(const CellServiceOptions& options,
+                                          const TickDirectorCommand& command) {
+    Error rejected{};
+    if (mutation_rejected(options.director_store, command.scope, command.actor,
+                          command.command, rejected)) {
+        return cell::NotCommitted{std::move(rejected)};
+    }
+    auto identity = issue_director_identity(options, command.scope, command.actor,
+                                            director::director_action_tick,
+                                            command.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+    director::TickDirectorRequest store_request;
+    store_request.ledger_scope = director::DirectorTurnScope{command.scope, command.session};
+    store_request.ticks = command.ticks;
+    store_request.identity = std::move(*identity);
+    auto digest = director::digest_tick_director(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    if (auto valid = director::validate_tick_director_request(store_request); !valid) {
+        return cell::NotCommitted{valid.error()};
+    }
+    auto result = options.director_store->tick(store_request);
+    if (result) return std::move(*result);
+    std::optional<cell::UnknownCommit> unknown;
+    const auto error = store_error_for(store_request.identity, result.error(), unknown);
+    if (unknown) return std::move(*unknown);
+    return cell::NotCommitted{error};
+}
+
 // ── Read faces ─────────────────────────────────────────────────────────────
 
 Result<director::DirectorState> read_director_state(const CellServiceOptions& options,
@@ -376,6 +405,38 @@ Result<director::DirectorRecallPage> list_director_recalls(
         return unexpected(valid.error());
     }
     return options.director_store->list_recalls(request);
+}
+
+Result<director::DirectorTurn> read_director_turn(const CellServiceOptions& options,
+                                                  const DirectorGetTurnQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.director_store, query.scope, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::GetDirectorTurnRequest request;
+    request.ledger_scope = director::DirectorTurnScope{query.scope, query.session};
+    request.reader = query.reader;
+    if (auto valid = director::validate_get_director_turn_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->get_turn(request);
+}
+
+Result<director::DirectorTurnPage> list_director_turns(
+    const CellServiceOptions& options, const DirectorListTurnsQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.director_store, query.scope, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::ListDirectorTurnsRequest request;
+    request.ledger_scope = director::DirectorTurnScope{query.scope, query.session};
+    request.limit = query.limit;
+    request.after_seq = query.after_seq;
+    request.reader = query.reader;
+    if (auto valid = director::validate_list_director_turns_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->list_turns(request);
 }
 
 } // namespace oly::cell_svc::detail

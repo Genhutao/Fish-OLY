@@ -867,3 +867,96 @@ TEST_CASE("Director HTTP without a store fails closed (director.unavailable)",
     // Scope gates stay ahead of store availability.
     require_error(api.get(api.director_path(session), "da-reply"), 403, "insufficient_scope");
 }
+
+TEST_CASE("Director HTTP runtime turns: tick, replay, paging and scope gates",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId session = api.seed_session(4);
+    const auto tick_body = [](std::int64_t ticks, const CommandId& command) {
+        return bj::object{{"ticks", ticks}, {"command", command.str()}};
+    };
+
+    // Uninitialized ledger reads empty; no director state row is materialized by reads.
+    {
+        auto empty = body_at(api.get(api.director_path(session, "turns"), "da-read"), 200);
+        CHECK(empty.at("turns").as_array().empty());
+        CHECK_FALSE(empty.at("truncated").as_bool());
+        require_error(api.get(api.director_path(session, "turn"), "da-read"), 404,
+                      "director.turn_not_found");
+    }
+
+    // Scope gates precede store availability.
+    require_error(api.get(api.director_path(session, "turns"), "da-reply"), 403,
+                  "insufficient_scope");
+    require_error(api.post(api.director_path(session, "tick"),
+                           tick_body(1, pg->next_id<CommandId>()), "da-read"),
+                  403, "insufficient_scope");
+
+    // Running director at default 1.0 rate: one beat grants one autonomous turn.
+    const auto command = pg->next_id<CommandId>();
+    auto ticked = body_at(api.post(api.director_path(session, "tick"),
+                                   tick_body(1, command), "da-admin"), 201);
+    CHECK(jstr(ticked.at("state")) == "ticked");
+    CHECK_FALSE(ticked.at("replayed").as_bool());
+    const auto& effect = ticked.at("effect").as_object();
+    const auto& turn = effect.at("turn").as_object();
+    CHECK(jstr(turn.at("session")) == session.str());
+    CHECK(number(turn.at("seq")) == 1);
+    CHECK(jstr(turn.at("mode")) == "running");
+    CHECK(real(turn.at("rate")) == 1.0);
+    CHECK(number(turn.at("ticks")) == 1);
+    CHECK(number(turn.at("turns")) == 1);
+    CHECK(number(turn.at("accumulator")) == 0);
+    CHECK(jstr(turn.at("command")) == command.str());
+    CHECK(jstr(turn.at("actor")) == api.owner.str());
+
+    // Same command replays the identical turn with 200 and no new row.
+    auto replay = body_at(api.post(api.director_path(session, "tick"),
+                                   tick_body(1, command), "da-admin"), 200);
+    CHECK(replay.at("replayed").as_bool());
+    CHECK(replay.at("effect").at("turn") == ticked.at("effect").at("turn"));
+
+    // Out-of-range ticks are rejected before storage.
+    require_error(api.post(api.director_path(session, "tick"),
+                           tick_body(0, pg->next_id<CommandId>()), "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "tick"),
+                           tick_body(17, pg->next_id<CommandId>()), "da-admin"),
+                  400, "validation_failed");
+
+    // Paused director grants no autonomous turns.
+    auto paused = body_at(api.post(api.director_path(session, "pause"),
+                                   DirectorApiFixture::pause_body("autonomy",
+                                                                  pg->next_id<CommandId>()),
+                                   "da-admin"), 200);
+    CHECK(jstr(effect_of(paused).at("mode")) == "paused_autonomy");
+    auto paused_tick = body_at(api.post(api.director_path(session, "tick"),
+                                        tick_body(4, pg->next_id<CommandId>()), "da-admin"),
+                               201);
+    const auto& paused_turn = paused_tick.at("effect").at("turn").as_object();
+    CHECK(jstr(paused_turn.at("mode")) == "paused_autonomy");
+    CHECK(number(paused_turn.at("turns")) == 0);
+
+    // Latest turn and keyset page read faces.
+    auto latest = body_at(api.get(api.director_path(session, "turn"), "da-read"), 200);
+    CHECK(latest.at("turn") == paused_turn);
+    auto page = body_at(api.get(api.director_path(session, "turns") + "?limit=1", "da-read"),
+                        200);
+    REQUIRE(page.at("turns").as_array().size() == 1);
+    CHECK(page.at("truncated").as_bool());
+    const auto cursor = jstr(page.at("turns").as_array()[0].as_object().at("turn_id"));
+    auto next = body_at(api.get(api.director_path(session, "turns") +
+                                    "?limit=1&after_seq=" +
+                                    std::to_string(number(
+                                        page.at("turns").as_array()[0].as_object().at("seq"))),
+                                "da-read"),
+                        200);
+    CHECK_FALSE(next.at("turns").as_array().empty());
+    CHECK(next.at("turns").as_array()[0].as_object().at("turn_id").as_string() != cursor);
+    require_error(api.get(api.director_path(session, "turns") + "?limit=0", "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "turns") + "?after_seq=0", "da-read"),
+                  400, "validation_failed");
+}

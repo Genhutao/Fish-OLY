@@ -40,6 +40,12 @@ ContentId content_fill(unsigned char fill) {
     return ContentId::from_bytes(bytes);
 }
 
+cell::RequestDigest digest_fill(unsigned char fill) {
+    cell::RequestDigest result;
+    result.hash = content_fill(fill);
+    return result;
+}
+
 cell::TenantId tenant_a() { return make_id<cell::TenantId>(0x101); }
 cell::TenantId tenant_b() { return make_id<cell::TenantId>(0x102); }
 cell::StreamId director_stream() { return make_id<cell::StreamId>(0x201); }
@@ -54,8 +60,10 @@ SessionId session_a() { return make_id<SessionId>(0x601); }
 SessionId session_b() { return make_id<SessionId>(0x602); }
 DirectorInjectionId injection_a() { return make_id<DirectorInjectionId>(0x701); }
 DirectorRecallId recall_a() { return make_id<DirectorRecallId>(0x702); }
+DirectorTurnId turn_a() { return make_id<DirectorTurnId>(0x703); }
 
 DirectorScope scope_a() { return DirectorScope{tenant_a(), world_a()}; }
+DirectorTurnScope turn_scope_a() { return DirectorTurnScope{scope_a(), session_a()}; }
 DirectorScope scope_b() { return DirectorScope{tenant_b(), world_b()}; }
 
 cell::CommandKey command_key(std::string_view action, cell::TenantId tenant = tenant_a(),
@@ -161,6 +169,34 @@ RecallDirectorRequest recall_request() {
     request.identity = identity_for(director_action_recall);
     request.digest = require_digest(digest_recall_director(request));
     return request;
+}
+
+TickDirectorRequest tick_request(std::uint32_t ticks = 1) {
+    TickDirectorRequest request;
+    request.ledger_scope = turn_scope_a();
+    request.ticks = ticks;
+    request.identity = identity_for(director_action_tick);
+    request.digest = require_digest(digest_tick_director(request));
+    return request;
+}
+
+DirectorTurn valid_turn() {
+    DirectorTurn turn;
+    turn.turn_id = turn_a();
+    turn.ledger_scope = turn_scope_a();
+    turn.seq = 1;
+    turn.mode = DirectorMode::running;
+    turn.rate_q16 = director_default_rate_q16;
+    turn.ticks = 1;
+    turn.turns = 1;
+    turn.accumulator = 0;
+    turn.injection_watermark = 0;
+    turn.recall_watermark = 0;
+    turn.actor = principal_a();
+    turn.command = command_a();
+    turn.digest = digest_fill(0xccu);
+    turn.created_at_ms = 100;
+    return turn;
 }
 
 // ── 1. Vocabulary and bounds ───────────────────────────────────────────────
@@ -682,4 +718,137 @@ TEST_CASE("Director step, rate and counters validate state and signed 64-bit bou
     check_error(apply_director_pause(max_revision, DirectorMode::paused_full),
                 "director.revision_exhausted");
     check_error(apply_director_resume(valid_state()), "director.state_conflict");
+}
+
+// ── 7. Runtime turn decision algebra ───────────────────────────────────────
+
+TEST_CASE("Director turn decision applies Q16.16 rate with bounded burst", "[director]") {
+    // 1.0 rate, one beat, no carried fraction -> exactly one turn, zero remainder.
+    auto one = decide_director_turn(DirectorMode::running, director_default_rate_q16, 0, 1);
+    REQUIRE(one.has_value());
+    CHECK(one->turns == 1);
+    CHECK(one->accumulator == 0);
+
+    // 0.5 rate accumulates a half turn: no turn on beat 1, one turn with remainder on beat 2.
+    const std::uint32_t half = director_default_rate_q16 / 2; // 32768
+    auto h1 = decide_director_turn(DirectorMode::running, half, 0, 1);
+    REQUIRE(h1.has_value());
+    CHECK(h1->turns == 0);
+    CHECK(h1->accumulator == half);
+    auto h2 = decide_director_turn(DirectorMode::running, half, h1->accumulator, 1);
+    REQUIRE(h2.has_value());
+    CHECK(h2->turns == 1);
+    CHECK(h2->accumulator == 0);
+
+    // Fraction is carried exactly across ticks (two beats at 0.5 == one whole turn).
+    auto two_beats = decide_director_turn(DirectorMode::running, half, 0, 2);
+    REQUIRE(two_beats.has_value());
+    CHECK(two_beats->turns == 1);
+    CHECK(two_beats->accumulator == 0);
+
+    // Paused modes never grant autonomous turns and hold the fraction unchanged.
+    auto pa = decide_director_turn(DirectorMode::paused_autonomy, director_default_rate_q16,
+                                   half, 4);
+    REQUIRE(pa.has_value());
+    CHECK(pa->turns == 0);
+    CHECK(pa->accumulator == half);
+    auto pf = decide_director_turn(DirectorMode::paused_full, director_default_rate_q16, 0, 4);
+    REQUIRE(pf.has_value());
+    CHECK(pf->turns == 0);
+    CHECK(pf->accumulator == 0);
+
+    // Burst cap: 16.0 rate over 16 beats would be 256 turns; clamped to 16 with saturated
+    // fraction so one stall cannot mint an unbounded grant.
+    auto burst = decide_director_turn(DirectorMode::running, director_max_rate_q16,
+                                      0, max_director_ticks);
+    REQUIRE(burst.has_value());
+    CHECK(burst->turns == max_director_turns_per_tick);
+    CHECK(burst->accumulator == max_director_accumulator);
+}
+
+TEST_CASE("Director turn decision rejects out-of-range inputs", "[director]") {
+    check_error(decide_director_turn(DirectorMode::running, director_default_rate_q16, 0, 0),
+                "director.invalid_ticks");
+    check_error(decide_director_turn(DirectorMode::running, director_default_rate_q16, 0,
+                                     max_director_ticks + 1),
+                "director.invalid_ticks");
+    check_error(decide_director_turn(DirectorMode::running, 0, 0, 1),
+                "director.invalid_rate");
+    check_error(decide_director_turn(DirectorMode::running, director_default_rate_q16,
+                                     max_director_accumulator + 1, 1),
+                "director.invalid_accumulator");
+    check_error(decide_director_turn(static_cast<DirectorMode>(99),
+                                     director_default_rate_q16, 0, 1),
+                "director.invalid_state");
+}
+
+TEST_CASE("Director turn identities and tick digests bind every semantic field",
+          "[director]") {
+    const auto id = director_turn_id_for(command_key(director_action_tick));
+    CHECK_FALSE(id.is_nil());
+    const auto id_two = director_turn_id_for(
+        command_key(director_action_tick, tenant_a(), principal_a(), command_b()));
+    CHECK(id != id_two);
+
+    auto request = tick_request(4);
+    const auto digest = require_digest(digest_tick_director(request));
+    auto changed = request;
+    changed.ticks = 5;
+    CHECK_FALSE(digest == require_digest(digest_tick_director(changed)));
+    auto other_session = request;
+    other_session.ledger_scope.session = session_b();
+    CHECK_FALSE(digest == require_digest(digest_tick_director(other_session)));
+}
+
+TEST_CASE("Director turn row and request validators enforce shape and identity",
+          "[director]") {
+    auto turn = valid_turn();
+    REQUIRE(validate_director_turn(turn).has_value());
+
+    // A paused snapshot cannot claim autonomous turns.
+    auto paused = turn;
+    paused.mode = DirectorMode::paused_full;
+    check_error(validate_director_turn(paused), "director.invalid_turn");
+    paused.turns = 0;
+    REQUIRE(validate_director_turn(paused).has_value());
+
+    auto bad_seq = turn;
+    bad_seq.seq = 0;
+    check_error(validate_director_turn(bad_seq), "director.invalid_turn");
+    auto bad_acc = turn;
+    bad_acc.accumulator = max_director_accumulator + 1;
+    check_error(validate_director_turn(bad_acc), "director.invalid_turn");
+    auto bad_ticks = turn;
+    bad_ticks.ticks = max_director_ticks + 1;
+    check_error(validate_director_turn(bad_ticks), "director.invalid_turn");
+    auto bad_actor = turn;
+    bad_actor.actor = PrincipalId{};
+    check_error(validate_director_turn(bad_actor), "director.invalid_turn");
+
+    auto request = tick_request(3);
+    REQUIRE(validate_tick_director_request(request).has_value());
+    auto bad_tick = request;
+    bad_tick.digest = digest_fill(0x11u);
+    check_error(validate_tick_director_request(bad_tick), "director.identity_conflict");
+    auto zero_tick = tick_request(0);
+    check_error(validate_tick_director_request(zero_tick), "director.invalid_ticks");
+
+    GetDirectorTurnRequest get;
+    get.ledger_scope = turn_scope_a();
+    get.reader = principal_a();
+    REQUIRE(validate_get_director_turn_request(get).has_value());
+    get.reader = PrincipalId{};
+    check_error(validate_get_director_turn_request(get), "director.invalid_reader");
+
+    ListDirectorTurnsRequest list;
+    list.ledger_scope = turn_scope_a();
+    list.reader = principal_a();
+    REQUIRE(validate_list_director_turns_request(list).has_value());
+    list.limit = 0;
+    check_error(validate_list_director_turns_request(list), "director.invalid_page");
+    list = ListDirectorTurnsRequest{};
+    list.ledger_scope = turn_scope_a();
+    list.reader = principal_a();
+    list.after_seq = 0;
+    check_error(validate_list_director_turns_request(list), "director.invalid_cursor");
 }

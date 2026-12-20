@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=25', sql)
-        self.assertIn("candidate='0025_entitlement_roles'", sql)
-        self.assertIn('role provisioning requires migration 25', sql)
+        self.assertIn('version=26', sql)
+        self.assertIn("candidate='0026_director_runtime'", sql)
+        self.assertIn('role provisioning requires migration 26', sql)
+        self.assertNotIn('requires migration 25', sql)
         self.assertNotIn('requires migration 24', sql)
         self.assertNotIn('requires migration 23', sql)
         self.assertNotIn('migration 22', sql)
@@ -92,7 +93,7 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-25 OLY cell schema', r.__doc__)
+        self.assertIn('migration-26 OLY cell schema', r.__doc__)
         self.assertIn('rebuildable memory projection tables', r.__doc__)
         self.assertIn('memory scope and head rows remain', r.__doc__)
         self.assertIn('F4 budget entries, command receipts, and role policies', r.__doc__)
@@ -146,9 +147,12 @@ class UnitTests(unittest.TestCase):
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
         director_revoke = sql.index(
             'oly_cell."director_injections", oly_cell."director_recalls", '
-            'oly_cell."director_commands"')
+            'oly_cell."director_commands", oly_cell."director_turns", '
+            'oly_cell."director_turn_commands"')
         self.assertLess(timeline_revoke, director_revoke)
         self.assertLess(director_revoke, owner_grant)
+        self.assertIn('director_turns', r.DIRECTOR_APPEND_ONLY_TABLES)
+        self.assertIn('director_turn_commands', r.DIRECTOR_APPEND_ONLY_TABLES)
         for table in r.DIRECTOR_APPEND_ONLY_TABLES:
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
@@ -167,7 +171,9 @@ class UnitTests(unittest.TestCase):
             self.assertNotIn(f'oly_cell."{table}"', sql)
         self.assertIn('injections, recalls and command receipts are append-only',
                       r.__doc__)
-        self.assertIn('all four director tables never receive DELETE', r.__doc__)
+        self.assertIn('all six director tables never receive DELETE', r.__doc__)
+        self.assertIn('ledger and tick receipts are append-only as well', r.__doc__)
+        self.assertIn('neither new director table ever receives DELETE', r.__doc__)
         self.assertIn('entitlement command receipts are append-only', r.__doc__)
         self.assertIn('role translation rows stay SELECT/INSERT/UPDATE', r.__doc__)
         # Mutable F5 lineage session/cut-pin rows keep the default
@@ -357,7 +363,11 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'SELECT') OR
-       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'INSERT') THEN
+       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turns', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turns', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'INSERT') THEN
         RAISE EXCEPTION 'missing persistent director table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'INSERT') OR
@@ -428,7 +438,11 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.director_recalls', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.director_recalls', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.director_commands', 'UPDATE') OR
-       has_table_privilege(current_user, 'oly_cell.director_commands', 'DELETE') THEN
+       has_table_privilege(current_user, 'oly_cell.director_commands', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turns', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turns', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected director destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.entitlement_translations', 'DELETE') OR
@@ -533,10 +547,14 @@ SELECT count(*) FROM oly_cell.director_states;
 SELECT count(*) FROM oly_cell.director_injections;
 SELECT count(*) FROM oly_cell.director_recalls;
 SELECT count(*) FROM oly_cell.director_commands;
+SELECT count(*) FROM oly_cell.director_turns;
+SELECT count(*) FROM oly_cell.director_turn_commands;
 INSERT INTO oly_cell.director_states SELECT * FROM oly_cell.director_states WHERE false;
 INSERT INTO oly_cell.director_injections SELECT * FROM oly_cell.director_injections WHERE false;
 INSERT INTO oly_cell.director_recalls SELECT * FROM oly_cell.director_recalls WHERE false;
 INSERT INTO oly_cell.director_commands SELECT * FROM oly_cell.director_commands WHERE false;
+INSERT INTO oly_cell.director_turns SELECT * FROM oly_cell.director_turns WHERE false;
+INSERT INTO oly_cell.director_turn_commands SELECT * FROM oly_cell.director_turn_commands WHERE false;
 UPDATE oly_cell.director_states SET revision = revision WHERE false;
 SELECT count(*) FROM oly_cell.entitlement_subscriptions;
 SELECT count(*) FROM oly_cell.entitlement_translations;
@@ -604,8 +622,14 @@ UPDATE oly_cell.entitlement_role_translations SET status = status WHERE false;
                 "DELETE FROM oly_cell.director_recalls WHERE false;",
                 "UPDATE oly_cell.director_commands SET action = action WHERE false;",
                 "DELETE FROM oly_cell.director_commands WHERE false;",
+                "UPDATE oly_cell.director_turns SET turns = turns WHERE false;",
+                "DELETE FROM oly_cell.director_turns WHERE false;",
+                "UPDATE oly_cell.director_turn_commands SET action = action WHERE false;",
+                "DELETE FROM oly_cell.director_turn_commands WHERE false;",
                 "TRUNCATE oly_cell.director_states;",
                 "TRUNCATE oly_cell.director_commands;",
+                "TRUNCATE oly_cell.director_turns;",
+                "TRUNCATE oly_cell.director_turn_commands;",
                 "DELETE FROM oly_cell.entitlement_subscriptions WHERE false;",
                 "DELETE FROM oly_cell.entitlement_translations WHERE false;",
                 "DELETE FROM oly_cell.entitlement_role_translations WHERE false;",
@@ -836,7 +860,11 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.director_recalls', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'SELECT') OR
-       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'INSERT') THEN
+       NOT has_table_privilege(current_user, 'oly_cell.director_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turns', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turns', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'INSERT') THEN
         RAISE EXCEPTION 'missing inherited persistent director table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'INSERT') OR
@@ -892,7 +920,11 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.director_recalls', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.director_recalls', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.director_commands', 'UPDATE') OR
-       has_table_privilege(current_user, 'oly_cell.director_commands', 'DELETE') THEN
+       has_table_privilege(current_user, 'oly_cell.director_commands', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turns', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turns', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.director_turn_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected inherited director destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.entitlement_translations', 'DELETE') OR
@@ -969,6 +1001,10 @@ END $login_grants$;
                 "oly_cell.director_recalls WHERE false;",
                 "INSERT INTO oly_cell.director_commands SELECT * FROM "
                 "oly_cell.director_commands WHERE false;",
+                "INSERT INTO oly_cell.director_turns SELECT * FROM "
+                "oly_cell.director_turns WHERE false;",
+                "INSERT INTO oly_cell.director_turn_commands SELECT * FROM "
+                "oly_cell.director_turn_commands WHERE false;",
                 "INSERT INTO oly_cell.entitlement_subscriptions SELECT * FROM "
                 "oly_cell.entitlement_subscriptions WHERE false;",
                 "UPDATE oly_cell.entitlement_subscriptions SET applied_revision = "
@@ -1034,7 +1070,13 @@ END $login_grants$;
                 "DELETE FROM oly_cell.director_recalls WHERE false;",
                 "UPDATE oly_cell.director_commands SET action = action WHERE false;",
                 "DELETE FROM oly_cell.director_commands WHERE false;",
+                "UPDATE oly_cell.director_turns SET turns = turns WHERE false;",
+                "DELETE FROM oly_cell.director_turns WHERE false;",
+                "UPDATE oly_cell.director_turn_commands SET action = action WHERE false;",
+                "DELETE FROM oly_cell.director_turn_commands WHERE false;",
                 "TRUNCATE oly_cell.director_commands;",
+                "TRUNCATE oly_cell.director_turns;",
+                "TRUNCATE oly_cell.director_turn_commands;",
                 "DELETE FROM oly_cell.entitlement_subscriptions WHERE false;",
                 "DELETE FROM oly_cell.entitlement_translations WHERE false;",
                 "DELETE FROM oly_cell.entitlement_role_translations WHERE false;",

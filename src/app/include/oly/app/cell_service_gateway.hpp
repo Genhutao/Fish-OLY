@@ -188,6 +188,12 @@ public:
         const api::CellDirectorInjectionsRequest& request) override;
     Result<director::DirectorRecallPage> list_director_recalls(
         const api::CellDirectorRecallsRequest& request) override;
+    api::CellDirectorTurnOutcome tick_director(
+        const api::CellDirectorTickRequest& request) override;
+    Result<director::DirectorTurn> get_director_turn(
+        const api::CellDirectorTurnReadRequest& request) override;
+    Result<director::DirectorTurnPage> list_director_turns(
+        const api::CellDirectorTurnsRequest& request) override;
     api::CellEntitlementSubscriptionOutcome subscribe_entitlement(
         const api::CellEntitlementSubscribeRequest& request) override;
     api::CellEntitlementSubscriptionOutcome upgrade_entitlement(

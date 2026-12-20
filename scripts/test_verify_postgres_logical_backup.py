@@ -44,6 +44,7 @@ EXPECTED_MIGRATIONS = [
     [23, '0023_director'],
     [24, '0024_entitlement'],
     [25, '0025_entitlement_roles'],
+    [26, '0026_director_runtime'],
 ]
 
 
@@ -127,7 +128,7 @@ class SafetyTests(unittest.TestCase):
             reader.query.side_effect = [tables, [json.dumps(row) for row in migrations if row != missing]]
             with self.subTest(missing=missing), self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(reader, migrations)
-        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[25, 'tampered']]))]
+        reader.query.side_effect = [tables, list(map(json.dumps, migrations[:-1] + [[26, 'tampered']]))]
         with self.assertRaisesRegex(b.DrillError, 'migration'):
             b.manifest(reader, migrations)
 
@@ -696,6 +697,7 @@ class RealDrillTests(unittest.TestCase):
                               'lineage_cutpoints', 'lineage_commands',
                               'director_states', 'director_injections',
                               'director_recalls', 'director_commands',
+                              'director_turns', 'director_turn_commands',
                               'entitlement_subscriptions', 'entitlement_translations',
                               'entitlement_role_translations', 'entitlement_commands')
                 else 6)
@@ -1178,7 +1180,7 @@ class RealDrillTests(unittest.TestCase):
         self.assertNotEqual(altered['schema_sha256'], report['verified']['schema_sha256'])
         with self.assertRaisesRegex(b.DrillError, 'tables, sequences, schema_sha256'):
             b.compare(report['verified'], altered)
-        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=25;")
+        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=26;")
         with b.Snapshot(tools, target_env) as changed:
             with self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(changed, report['verified']['migrations'])

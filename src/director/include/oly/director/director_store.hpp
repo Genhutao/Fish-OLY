@@ -31,6 +31,17 @@ public:
         const ListDirectorInjectionsRequest& request) = 0;
     virtual Result<DirectorRecallPage> list_recalls(
         const ListDirectorRecallsRequest& request) = 0;
+
+    // ── Runtime turn ledger ────────────────────────────────────────────────────
+    // `tick` observes the current director state and appends one immutable turn intent:
+    // it reads the state's mode/rate/counters, decides the bounded autonomous grant and
+    // watermarks, inserts the turn row and its idempotent receipt in one transaction. The
+    // timeline committed_seq and facts are never touched. Watermarks are visible evidence,
+    // not consumption claims — the executor owns real consumption out of band.
+    virtual Result<DirectorTurnResult> tick(const TickDirectorRequest& request) = 0;
+    virtual Result<DirectorTurn> get_turn(const GetDirectorTurnRequest& request) = 0;
+    virtual Result<DirectorTurnPage> list_turns(
+        const ListDirectorTurnsRequest& request) = 0;
 };
 
 } // namespace oly::director

@@ -392,6 +392,14 @@ public:
     Result<director::DirectorRecallPage> list_director_recalls(
         const DirectorListRecallsQuery& query);
 
+    // F5++ runtime turn ledger. `tick` appends one immutable autonomous-intent turn over
+    // the same director control resource; it never mutates timeline committed_seq. Reads
+    // require `perm_read_world` and are checked inside the store transaction.
+    DirectorTurnOutcome tick_director(const TickDirectorCommand& command);
+    Result<director::DirectorTurn> get_director_turn(const DirectorGetTurnQuery& query);
+    Result<director::DirectorTurnPage> list_director_turns(
+        const DirectorListTurnsQuery& query);
+
     // F4+ subscription/entitlement ledger. Mutations issue signed command identities over
     // the deterministic per-tenant entitlement control resource; the store owns
     // subscription lifecycle, translation ordering and receipts. Permission checks reuse

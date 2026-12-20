@@ -828,12 +828,38 @@ struct CellDirectorRecallsRequest {
     oly::PrincipalId reader;
 };
 
+// F5++ runtime turn ledger. The tick records bounded autonomous intent evidence; it
+// never mutates the timeline committed_seq or any fact.
+struct CellDirectorTickRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t ticks{1};
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorTurnReadRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorTurnsRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_seq;
+    oly::PrincipalId reader;
+};
+
 using CellDirectorStateOutcome = std::variant<director::DirectorStateResult,
                                               cell::NotCommitted, cell::UnknownCommit>;
 using CellDirectorInjectionOutcome = std::variant<director::DirectorInjectionResult,
                                                   cell::NotCommitted, cell::UnknownCommit>;
 using CellDirectorRecallOutcome = std::variant<director::DirectorRecallResult,
                                                cell::NotCommitted, cell::UnknownCommit>;
+using CellDirectorTurnOutcome = std::variant<director::DirectorTurnResult,
+                                             cell::NotCommitted, cell::UnknownCommit>;
 
 struct CellEntitlementSubscribeRequest {
     cell::TenantId tenant;
@@ -1330,6 +1356,22 @@ public:
         const CellDirectorRecallsRequest&) {
         return unexpected(
             err("cell.unsupported", "director recall listing is not supported"));
+    }
+    // F5++ runtime turn ledger. Optional so existing adapters keep compiling; unsupported
+    // implementations fail closed instead of pretending the ledger is empty or ticking.
+    virtual CellDirectorTurnOutcome tick_director(const CellDirectorTickRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director tick is not supported")};
+    }
+    virtual Result<director::DirectorTurn> get_director_turn(
+        const CellDirectorTurnReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director turn reads are not supported"));
+    }
+    virtual Result<director::DirectorTurnPage> list_director_turns(
+        const CellDirectorTurnsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director turn listing is not supported"));
     }
 
     virtual CellEntitlementSubscriptionOutcome subscribe_entitlement(

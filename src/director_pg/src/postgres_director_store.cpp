@@ -10,9 +10,11 @@
 // Row-lock order (fixed, deadlock avoidance):
 //   1. worlds             (FOR SHARE on mutations: serializes against lifecycle changes)
 //   2. lineage_sessions    (FOR UPDATE on the one target session: serializes director
-//                           writes with advance/fork/discard sealing and with each other)
+//                           writes with advance/fork/discard sealing and with each other;
+//                           FOR SHARE for the additive turn ledger tick)
 //   3. director_states     (FOR UPDATE: one head per session)
-//   4. inserts of director_injections / director_recalls / director_commands
+//   4. inserts of director_injections / director_recalls / director_commands, or of
+//      director_turns / director_turn_commands for a tick
 #include "oly/director_pg/postgres_director_store.hpp"
 
 #include <libpq-fe.h>
@@ -391,6 +393,14 @@ constexpr const char* kStateColumns =
     "mode, rate_q16, steps_issued, injections_total, recalls_total, revision, "
     "created_at_ms, updated_at_ms";
 
+// Director turn columns in schema 0026 order (tenant/world/session are supplied by the
+// scope parameter, not selected). Kept in one place so the load, get and list faces and
+// the replay loader all agree on the projection.
+constexpr const char* kTurnColumns =
+    "turn_seq, turn_id, mode, rate_q16, ticks, turns, accumulator, "
+    "injection_watermark, recall_watermark, actor_id, command_id, "
+    "request_digest, created_at_ms";
+
 Result<DirectorState> parse_state_row(PGresult* rows, int row, const DirectorScope& scope,
                                       SessionId session) {
     const auto mode = director_mode_from_name(text_at(rows, row, 0));
@@ -445,15 +455,20 @@ struct SessionLock {
     bool sealed{};
 };
 
-Result<SessionLock> lock_session(Sql& sql, const DirectorScope& scope, SessionId session) {
+// Mutations take FOR UPDATE on the session to serialize with each other and with
+// sealing. The additive turn ledger tick only needs FOR SHARE: it appends immutable
+// rows and never advances the timeline head, so it must not block other ticks.
+Result<SessionLock> lock_session(Sql& sql, const DirectorScope& scope, SessionId session,
+                                 bool for_update = true) {
     Params params;
     params.add_id(scope.tenant);
     params.add_id(scope.world);
     params.add_id(session);
-    auto rows = sql.run(
+    std::string statement =
         "SELECT committed_seq, sealed_at_ms FROM oly_cell.lineage_sessions "
-        "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3 FOR UPDATE",
-        params, "director.session.lock");
+        "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3";
+    statement += for_update ? " FOR UPDATE" : " FOR SHARE";
+    auto rows = sql.run(statement, params, "director.session.lock");
     if (!rows) return unexpected(rows.error());
     if (PQntuples(rows->get()) == 0) {
         return unexpected(err("director.session_not_found",
@@ -926,6 +941,194 @@ Result<LockedCurrent> lock_session_and_state(Sql& sql, const DirectorScope& scop
     out.existing = std::move(*stored);
     out.committed_seq = locked->committed_seq;
     return out;
+}
+
+// ── Runtime turn ledger (F5++): parse / load / insert ─────────────────────────
+
+Result<DirectorTurn> parse_turn_row(PGresult* rows, int row, const DirectorScope& scope,
+                                    SessionId session) {
+    const auto mode = director_mode_from_name(text_at(rows, row, 2));
+    if (!mode) return unexpected(storage_corruption("unknown director turn mode"));
+    const auto rate = i64_at(rows, row, 3);
+    const auto ticks = i64_at(rows, row, 4);
+    const auto turns = i64_at(rows, row, 5);
+    // Widen before narrowing to u32: validate_director_turn enforces the tighter
+    // domain bounds once the row has been materialized.
+    if (rate < 0 || rate > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()) ||
+        ticks < 0 || ticks > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()) ||
+        turns < 0 || turns > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        return unexpected(storage_corruption("director turn bounded field out of range"));
+    }
+    const auto id = id_at<DirectorTurnId>(rows, row, 1);
+    const auto actor = id_at<PrincipalId>(rows, row, 9);
+    const auto command = id_at<CommandId>(rows, row, 10);
+    const auto digest = digest_at(rows, row, 11);
+    if (!id || !actor || !command || !digest) {
+        return unexpected(storage_corruption("director turn identifiers"));
+    }
+    DirectorTurn turn;
+    turn.turn_id = *id;
+    turn.ledger_scope.scope = scope;
+    turn.ledger_scope.session = session;
+    turn.seq = u64_at(rows, row, 0);
+    turn.mode = *mode;
+    turn.rate_q16 = static_cast<std::uint32_t>(rate);
+    turn.ticks = static_cast<std::uint32_t>(ticks);
+    turn.turns = static_cast<std::uint32_t>(turns);
+    turn.accumulator = u64_at(rows, row, 6);
+    turn.injection_watermark = u64_at(rows, row, 7);
+    turn.recall_watermark = u64_at(rows, row, 8);
+    turn.actor = *actor;
+    turn.command = *command;
+    turn.digest = *digest;
+    turn.created_at_ms = i64_at(rows, row, 12);
+    if (auto valid = validate_director_turn(turn); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return turn;
+}
+
+// Replay loader: a receipted tick must still have its immutable turn row.
+Result<DirectorTurn> load_turn_by_seq(Sql& sql, const DirectorScope& scope, SessionId session,
+                                      std::uint64_t seq) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(scope.world);
+    params.add_id(session);
+    params.add_u64(seq);
+    auto rows = sql.run(
+        std::string{"SELECT "} + kTurnColumns +
+            " FROM oly_cell.director_turns WHERE tenant_id = $1 AND world_id = $2 "
+            "AND session_id = $3 AND turn_seq = $4",
+        params, "director.turn.load");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return unexpected(replay_unavailable());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("duplicate director turn"));
+    }
+    return parse_turn_row(rows->get(), 0, scope, session);
+}
+
+Result<void> insert_turn(Sql& sql, const DirectorTurn& turn) {
+    Params params;
+    params.add_id(turn.ledger_scope.scope.tenant);
+    params.add_id(turn.ledger_scope.scope.world);
+    params.add_id(turn.ledger_scope.session);
+    params.add_u64(turn.seq);
+    params.add_id(turn.turn_id);
+    params.add(std::string{director_mode_name(turn.mode)});
+    params.add_i64(static_cast<std::int64_t>(turn.rate_q16));
+    params.add_i64(static_cast<std::int64_t>(turn.ticks));
+    params.add_i64(static_cast<std::int64_t>(turn.turns));
+    params.add_u64(turn.accumulator);
+    params.add_u64(turn.injection_watermark);
+    params.add_u64(turn.recall_watermark);
+    params.add_id(turn.actor);
+    params.add_id(turn.command);
+    params.add_request_digest(turn.digest);
+    params.add_i64(turn.created_at_ms);
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_turns "
+        "(tenant_id, world_id, session_id, turn_seq, turn_id, mode, rate_q16, ticks, "
+        " turns, accumulator, injection_watermark, recall_watermark, actor_id, "
+        " command_id, request_digest, created_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+        params, "director.turn.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+// Monotone per-session ordinal. The session FOR SHARE lock keeps the head from being
+// sealed underneath the probe; concurrent ticks rely on the PK as the final arbiter.
+Result<std::uint64_t> next_turn_seq(Sql& sql, const DirectorScope& scope, SessionId session) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(scope.world);
+    params.add_id(session);
+    auto rows = sql.run(
+        "SELECT COALESCE(MAX(turn_seq), 0) + 1 FROM oly_cell.director_turns "
+        "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3",
+        params, "director.turn.next_seq");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("director turn seq probe"));
+    }
+    const std::int64_t value = i64_at(rows->get(), 0, 0);
+    if (value <= 0) return unexpected(storage_corruption("director turn seq overflow"));
+    return static_cast<std::uint64_t>(value);
+}
+
+// ── Tick receipts (separate table from director_commands / 0023) ──────────────
+
+struct StoredTurnReceipt {
+    world::WorldId world;
+    SessionId session;
+    PrincipalId actor;
+    std::string action;
+    cell::RequestDigest digest;
+    std::uint64_t turn_seq{};
+};
+
+Result<std::optional<StoredTurnReceipt>> lookup_turn_receipt(
+    Sql& sql, const DirectorScope& scope, SessionId session, PrincipalId actor,
+    const CommandId& command, const cell::RequestDigest& expected) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(command);
+    auto rows = sql.run(
+        "SELECT world_id, session_id, actor_id, action, request_digest, turn_seq "
+        "FROM oly_cell.director_turn_commands WHERE tenant_id = $1 AND command_id = $2",
+        params, "director.turn_receipt.lookup");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<StoredTurnReceipt>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("duplicate director turn command receipt"));
+    }
+    const auto stored_world = id_at<world::WorldId>(rows->get(), 0, 0);
+    const auto stored_session = id_at<SessionId>(rows->get(), 0, 1);
+    const auto stored_actor = id_at<PrincipalId>(rows->get(), 0, 2);
+    const auto digest = digest_at(rows->get(), 0, 4);
+    if (!stored_world || !stored_session || !stored_actor || !digest) {
+        return unexpected(storage_corruption("director turn receipt identifiers"));
+    }
+    StoredTurnReceipt receipt;
+    receipt.world = *stored_world;
+    receipt.session = *stored_session;
+    receipt.actor = *stored_actor;
+    receipt.action = text_at(rows->get(), 0, 3);
+    receipt.digest = *digest;
+    receipt.turn_seq = u64_at(rows->get(), 0, 5);
+    if (receipt.action != director_action_tick || !(receipt.digest == expected) ||
+        receipt.world != scope.world || receipt.session != session || receipt.actor != actor) {
+        return unexpected(err("director.identity_conflict",
+                              "same command id with a different tick action, request or digest"));
+    }
+    return std::optional<StoredTurnReceipt>{std::move(receipt)};
+}
+
+Result<void> write_turn_receipt(Sql& sql, const DirectorScope& scope, SessionId session,
+                                PrincipalId actor, const CommandId& command,
+                                const cell::RequestDigest& digest, const DirectorTurnId& turn_id,
+                                std::uint64_t turn_seq, std::int64_t created_at_ms) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(command);
+    params.add_id(scope.world);
+    params.add_id(session);
+    params.add_id(actor);
+    params.add(std::string{director_action_tick});
+    params.add_request_digest(digest);
+    params.add_id(turn_id);
+    params.add_u64(turn_seq);
+    params.add_i64(created_at_ms);
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_turn_commands "
+        "(tenant_id, command_id, world_id, session_id, actor_id, action, "
+        " request_digest, turn_id, turn_seq, created_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        params, "director.turn_receipt.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
 }
 
 } // namespace
@@ -1491,6 +1694,187 @@ struct PostgresDirectorStore::Impl {
             return page;
         });
     }
+
+    // ── Runtime turn ledger (F5++) ─────────────────────────────────────────
+
+    Result<DirectorTurnResult> tick(const TickDirectorRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorTurnResult> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId session_id = request.ledger_scope.session;
+            const PrincipalId actor = request.identity.key.principal;
+            const CommandId& command = request.identity.key.command;
+
+            // Same mutation prelude as inject/recall: world lock + lifecycle, world
+            // permission and the idempotency receipt check (here the tick-specific
+            // director_turn_commands table). COMMIT ambiguity is owned by run_transaction.
+            if (auto world_ok = require_world(sql, scope, true); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, actor, world::perm_director, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            auto receipt = lookup_turn_receipt(sql, scope, session_id, actor, command,
+                                               request.digest);
+            if (!receipt) return unexpected(receipt.error());
+            if (receipt->has_value()) {
+                auto turn = load_turn_by_seq(sql, scope, session_id, (*receipt)->turn_seq);
+                if (!turn) return unexpected(turn.error());
+                DirectorTurnResult result;
+                result.turn = std::move(*turn);
+                result.replayed = true;
+                return result;
+            }
+
+            // Fixed lock order: session FOR SHARE (additive ledger, no head advance), then
+            // director state FOR UPDATE for a consistent mode/rate/counter snapshot.
+            auto locked = lock_session(sql, scope, session_id, false);
+            if (!locked) return unexpected(locked.error());
+            if (locked->sealed) {
+                return unexpected(err("director.session_sealed",
+                                      "sealed timeline sessions reject director writes"));
+            }
+            auto stored = load_state(sql, scope, session_id, true);
+            if (!stored) return unexpected(stored.error());
+            // A tick never materializes director_states: the canonical uninitialized view
+            // (running / default rate / zero counters) is used when no row exists.
+            const DirectorState state =
+                *stored ? **stored : initial_director_state(scope, session_id);
+
+            // Intentional simplification: the ledger has no cross-tick accumulator column,
+            // so each tick is an independent decision with previous accumulator = 0. The
+            // remainder is still recorded on the turn row for audit, but is never carried
+            // into the next tick.
+            auto decision = decide_director_turn(state.mode, state.rate_q16, std::uint64_t{0},
+                                                  request.ticks);
+            if (!decision) return unexpected(decision.error());
+
+            auto seq = next_turn_seq(sql, scope, session_id);
+            if (!seq) return unexpected(seq.error());
+
+            DirectorTurn turn;
+            turn.turn_id = director_turn_id_for(request.identity.key);
+            turn.ledger_scope = request.ledger_scope;
+            turn.seq = *seq;
+            turn.mode = state.mode;
+            turn.rate_q16 = state.rate_q16;
+            turn.ticks = request.ticks;
+            turn.turns = decision->turns;
+            turn.accumulator = decision->accumulator;
+            // Visible evidence watermarks only, not consumption claims: the executor owns
+            // real injection/recall consumption out of band.
+            turn.injection_watermark = state.injections_total;
+            turn.recall_watermark = state.recalls_total;
+            turn.actor = actor;
+            turn.command = command;
+            turn.digest = request.digest;
+            turn.created_at_ms = now;
+            if (auto valid = validate_director_turn(turn); !valid) {
+                return unexpected(valid.error());
+            }
+            if (auto inserted = insert_turn(sql, turn); !inserted) {
+                return unexpected(inserted.error());
+            }
+            if (auto written = write_turn_receipt(sql, scope, session_id, actor, command,
+                                                  request.digest, turn.turn_id, turn.seq, now);
+                !written) {
+                return unexpected(written.error());
+            }
+            DirectorTurnResult result;
+            result.turn = std::move(turn);
+            result.replayed = false;
+            return result;
+        });
+    }
+
+    Result<DirectorTurn> get_turn(const GetDirectorTurnRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorTurn> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId session_id = request.ledger_scope.session;
+            if (auto world_ok = require_world(sql, scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            if (auto present = require_session_exists(sql, scope, session_id); !present) {
+                return unexpected(present.error());
+            }
+            // GetDirectorTurnRequest has no turn id: the latest turn (MAX turn_seq) is
+            // the read face. Missing ledger rows surface as director.turn_not_found.
+            Params params;
+            params.add_id(scope.tenant);
+            params.add_id(scope.world);
+            params.add_id(session_id);
+            auto rows = sql.run(
+                std::string{"SELECT "} + kTurnColumns +
+                    " FROM oly_cell.director_turns WHERE tenant_id = $1 AND world_id = $2 "
+                    "AND session_id = $3 ORDER BY turn_seq DESC LIMIT 1",
+                params, "director.turn.get");
+            if (!rows) return unexpected(rows.error());
+            if (PQntuples(rows->get()) == 0) {
+                return unexpected(err("director.turn_not_found",
+                                      "no director turn exists for this session"));
+            }
+            return parse_turn_row(rows->get(), 0, scope, session_id);
+        });
+    }
+
+    Result<DirectorTurnPage> list_turns(const ListDirectorTurnsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorTurnPage> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId session_id = request.ledger_scope.session;
+            if (auto world_ok = require_world(sql, scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            if (auto present = require_session_exists(sql, scope, session_id); !present) {
+                return unexpected(present.error());
+            }
+            std::string statement = std::string{"SELECT "} + kTurnColumns +
+                                    " FROM oly_cell.director_turns WHERE tenant_id = $1 "
+                                    "AND world_id = $2 AND session_id = $3";
+            Params params;
+            params.add_id(scope.tenant);
+            params.add_id(scope.world);
+            params.add_id(session_id);
+            int index = 4;
+            if (request.after_seq.has_value()) {
+                params.add_u64(*request.after_seq);
+                statement += " AND turn_seq > $" + std::to_string(index++);
+            }
+            statement += " ORDER BY turn_seq LIMIT $" + std::to_string(index);
+            params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+            auto rows = sql.run(statement, params, "director.turn.list");
+            if (!rows) return unexpected(rows.error());
+            const int available = PQntuples(rows->get());
+            const int take = std::min<int>(available, static_cast<int>(request.limit));
+            DirectorTurnPage page;
+            page.turns.reserve(static_cast<std::size_t>(take));
+            for (int row = 0; row < take; ++row) {
+                auto turn = parse_turn_row(rows->get(), row, scope, session_id);
+                if (!turn) return unexpected(turn.error());
+                page.turns.push_back(std::move(*turn));
+            }
+            page.truncated = available > take;
+            return page;
+        });
+    }
 };
 
 // ── Public surface ──────────────────────────────────────────────────────────
@@ -1518,26 +1902,27 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 23");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 26");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0023_director";
+                          text_at(migration->get(), 0, 0) == "0026_director_runtime";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "migration 0023_director is required"));
+                              "migration 0026_director_runtime is required"));
     }
     auto tables = execute_simple(
         first,
         "SELECT count(*) FROM (VALUES "
         "('oly_cell.director_states'), ('oly_cell.director_injections'), "
-        "('oly_cell.director_recalls'), ('oly_cell.director_commands')) "
+        "('oly_cell.director_recalls'), ('oly_cell.director_commands'), "
+        "('oly_cell.director_turns'), ('oly_cell.director_turn_commands')) "
         "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL");
     const bool complete = tables && PQntuples(tables->get()) == 1 &&
-                          i64_at(tables->get(), 0, 0) == 4;
+                          i64_at(tables->get(), 0, 0) == 6;
     if (!complete) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "the director tables from migration 0023 are incomplete"));
+                              "the director tables from migration 0026 are incomplete"));
     }
     return std::unique_ptr<PostgresDirectorStore>(
         new PostgresDirectorStore(std::move(impl)));
@@ -1604,6 +1989,25 @@ Result<DirectorRecallPage> PostgresDirectorStore::list_recalls(
     auto valid = validate_list_director_recalls_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_recalls(request);
+}
+
+Result<DirectorTurnResult> PostgresDirectorStore::tick(const TickDirectorRequest& request) {
+    auto valid = validate_tick_director_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->tick(request);
+}
+
+Result<DirectorTurn> PostgresDirectorStore::get_turn(const GetDirectorTurnRequest& request) {
+    auto valid = validate_get_director_turn_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->get_turn(request);
+}
+
+Result<DirectorTurnPage> PostgresDirectorStore::list_turns(
+    const ListDirectorTurnsRequest& request) {
+    auto valid = validate_list_director_turns_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_turns(request);
 }
 
 } // namespace oly::director_pg
