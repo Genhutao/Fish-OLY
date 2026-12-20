@@ -27,7 +27,7 @@
 - **唯一构建入口**：`python scripts/build.py [目标...] [--preset win-release] [--jobs N] [--check] [--configure] [--define NAME=VALUE]`（Git Bash 与 cmd 写法相同）。脚本把每条 configure / 构建 / 查询都放进同一固定环境（`vcvars64` → `chcp 65001` → `VSLANG=1033`；VS 自动定位顺序：`OLY_VS_INSTALL` → 构建缓存 `CMAKE_CXX_COMPILER` → `vswhere -prerelease`），结束时校验“干跑无待做且没有零依赖对象”，否则退出码 2。**禁止**裸调 `cmake`/`ninja` 构建，禁止再写临时 bat/py/ps1 构建脚本。
   - 默认目标 `all`（整棵树收敛）；常用目标 `oly_tests`、`oly-server`、`oly-task-worker`、`oly-provision`、`oly-cell-bench`；只改库时可先 `python scripts/build.py oly_cell_pg` 等再 `oly_tests`。其他预设用 `--preset <name>`，产物在 `build/<name>/`。
   - `--check` 只校验不改树；跑测试与提交前必须 `--check` 为 converged。首次配置先设 `VCPKG_ROOT=D:/Player/VS/vcpkg`。
-  - 脚本单测：`python -I -B -m unittest discover -s scripts -p test_build.py`（20 例，不调用编译器）。
+  - 脚本单测：`python -I -B -m unittest discover -s scripts -p test_build.py`（22 例，不调用编译器）。
 - **为什么必须固定环境（2026-12-20 实测）**：CMake 每次 configure 都重新探测本地化的 `/showIncludes` 前缀，并按**当时控制台代码页**写入 `CMakeFiles/rules.ninja`；MSVC 按构建时控制台代码页输出依赖行；Ninja 逐字节比较前缀并按 UTF-8 解析路径。在 GBK 控制台下 configure 或构建会落入两种坏状态：前缀不匹配 → 对象被记成**零依赖**，`ninja -n` 报 no work 但改头文件不再触发重编译（漏依赖，比重复编译更危险）；或依赖被记成不可解析的 GBK 路径 → 每次构建重编约 200 个对象。本机 `VSLANG=1033` 不会让 `cl` 改说英文，真正起作用的是代码页 65001。脚本发现非 UTF-8 前缀会自动在固定环境下重配置，发现零依赖对象会删除并重建。
 - **产物位置（唯一允许的落盘位置）**：
 
@@ -44,7 +44,7 @@
 
   禁止：仓库根目录出现 `.obj/.pdb/.exe/.log`；`build/` 顶层或构建目录顶层出现日志、脚本、备份、探针输出；任何临时 `*.bat/*.ps1/*.py`。一次性脚本用完即删，确需留存的日志写 `build/logs/`。
 - 工具链位置（脚本自动定位，仅供手工排错）：VS 2026 `D:/Player/VS/VS2026`（`VC/Auxiliary/Build/vcvars64.bat`）；CMake `D:/Player/VS/VS2026/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe`；Ninja `.../CommonExtensions/Microsoft/CMake/Ninja/ninja.exe`（1.13.2）；vcpkg 根 `D:/Player/VS/vcpkg`；PostgreSQL 18 `C:/Program Files/PostgreSQL/18/bin`（libpq / pg_ctl / pg_isready）。
-- 并发构建注意：多个 agent 不要同时向同一个构建目录构建（争用 Ninja 状态/文件锁）；只由主会话通过 `scripts/build.py` 构建，子 agent 不构建、不调用 cmake/ninja。
+- 并发构建注意：同一个构建目录同一时刻只能有一个构建者（争用 Ninja 状态/文件锁）。并行切片各自在独立 git worktree 中实现（见 §5），只在自己的 worktree 内通过 `scripts/build.py` 构建与测试；主会话只在主检出中构建，合并后做全量回归。任何子 agent 都不得在主检出 `build/` 中构建。
 - 若 vcpkg 在 configure 阶段尝试下载其内部 CMake/PowerShell 工具而失败（离线/代理不稳），用 `python scripts/build.py --configure --define VCPKG_MANIFEST_INSTALL=OFF` 复用已有 `vcpkg_installed`；不要修改 `vcpkg.json` 依赖清单来绕过。
 - `CMakePresets.json` 定义 `win-debug/win-release/linux-debug/linux-release`；默认 `OLY_WARNINGS_AS_ERRORS=ON`、`OLY_BUILD_TESTS=ON`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`。Boost 与 Catch2 是硬依赖；PostgreSQL/libpq 可选（找不到则 `cell_pg` 跳过）。Linux/macOS 不受代码页影响，直接 `cmake --build --preset linux-release`。
 
@@ -125,6 +125,7 @@
 
 - 用户要求：按项目实际需求与最初哲学决策；不合理旧实现可优化但必须显式、兼容、有测试；实现不因量降质；充分并行子 agent；**及时本地提交但不推送**；保持统一性与完整性。主会话可只派发任务，负责接口协调、审查、构建、测试、文档、提交。
 - 并行子 agent 必须明确文件所有权，避免同时改同一文件/构建目录；完成后报告改动、接口、验证结果和偏差。主会话统一编译、修复集成、提交。
+- 并行切片协议：每条并行线一个独立 git worktree（`git worktree add -b slice/<名称> D:/Administrator/桌面/OLY/oly-engine-wt/<名称> HEAD`），把主检出的 `build/win-release/vcpkg_installed` 复制过去，再在 worktree 内 `python scripts/build.py --configure`（需 `VCPKG_ROOT`）与 `python scripts/build.py` 建基线。实现 agent 只在自己的 worktree 内工作，自行构建与跑定向测试，在分支上提交，并在最终报告里给出验证数字和待粘贴的文档段落；不修改顶层文档（07/08/09/AGENTS/README）。主会话负责设计契约、审查分支、合并进 `oly-engine`、主树构建与完整 CTest、写文档并提交，随后 `git worktree remove` 并删除分支。测试集群由主会话启停，实现 agent 只使用不启停；新增迁移的切片在迁移定稿前只对自己的临时库（`oly_slice_<名称>_dev`）跑测试，定稿后才对共享库做最终验证。
 - 构建与清理纪律：只通过 `python scripts/build.py` 构建；每个切片在跑测试与提交之前 `python scripts/build.py --check` 必须为 converged。不在规定位置之外产生脚本、日志、备份或构建产物，一次性脚本用完即删；`build/logs/` 可随时清空，不再使用的 `build/<preset>/` 构建树及时删除。
 - 提交前检查 `git status --short`/`git diff`，只暂存本批相关文件；提交信息沿用 `feat(scope): ...`/`docs: ...`。测试/文档更新要与实现一并提交；验证记录写入 `docs/09-continuous-development.md`，设计决策写入 `docs/07`/`08`。
 - 不把组件测试通过写成阶段完成；不宣称未运行/跳过（SKIP）/未注入的故障通过；未实测性能不写具体加速数字；不向外推送、部署、发布。
