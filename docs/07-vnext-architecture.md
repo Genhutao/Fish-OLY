@@ -464,6 +464,16 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-20）：** schema 0025 在真实回环测试库应用（订阅加 2 列、1 张新表、2 个触发器、迁移行 25）；纯领域 `[entitlement]` 10 个用例/472 条断言、真实 PostgreSQL 8 个用例/1836 条断言、真实 HTTP+PG 4 个用例/1071 条断言通过；gate 自扫 7 个用例/4118 条断言通过（apply 的 `id_mutex` 按登记制补登为世界/场景服务同构的 ID 工厂短串行化）；运行角色脚本 7/7（要求迁移 25）与逻辑恢复 9/9（迁移 1–25、4 张权益表空表核对）通过；完整 Release CTest 17/18（334.36 s，唯一失败分片 `oly.shard.0` 单独重跑 60 用例/1800 断言全通过，为并行 flaky）。尚未覆盖：支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度、角色翻译到期/委托链展开与订阅实时推送；本切片不改变 N2–N5 未完成状态。
 
+### 8.1.11 F5++ 导演运行时推进账本：控制面到运行时消费（2026-12-20）
+
+**背景与边界。** F5+ 已持久化导演控制面（状态、注入、召回与幂等命令），但导演状态尚未转化为任何可供运行时消费的确定性输出——暂停/单步/倍率/注入/召回只停留在权威记录层。本切片为持久会话增加不可变的推进意图账本（turn ledger）：每次有界 tick 把当前导演状态折叠成一条推进意图记录（自治推进量、Q16.16 累加余数、注入/召回可见水位），由后续运行时执行器消费并驱动模型。turn 只追加证据：**不修改时间线 committed_seq、不删除事实、不消费注入/召回**（水位是可见证据快照，真实消费仍由执行器在带外完成）。复用 `OLY_DIRECTOR_DSN`，无新增 DSN；不实现外部模型调用或多会话批量暂停。
+
+**D-DIR-5：确定性推进决策与不可变账本。** tick 的量化输入是 1..16 个拍（由调用方拍泵持有时间，账本只持有确定性累加），`rate_q16` 是 Q16.16 每拍推进倍率（0.25..16）；纯决策函数 `decide_director_turn(mode, rate, accumulator, ticks)` 在 running 模式按 `(accumulator + rate*ticks) / 65536` 得整步、余数 [0,65536) 跨 tick 精确携带，单 tick 整步硬上限 16（超限饱和裁剪，避免一次停顿铸造无界意图）；paused_autonomy/paused_full 不产生自治推进且保持余数不变（手动 step 是独立控制命令，不混入自治账本）。账本适配器有意采用每 tick 独立决策（前序余数固定 0，余数仅作审计快照、不跨 tick 携带），保持无状态可重放。turn 行含确定性 `DirectorTurnId`（域分离 SHA-256）、签名命令身份与规范摘要、模式/倍率快照、ticks/turns/累加器、注入/召回水位、actor 与数据库权威时间；状态守卫禁止 paused 快照授予自治推进，身份列/不可变与截断触发器保护追加语义。
+
+**D-DIR-6：幂等回执、读面与 HTTP 装配。** 独立的 `director_turn_commands` 回执表（不改写 0023 的 result_kind 约束）保证同命令同摘要重放返回原 turn 并 `replayed=true`，异摘要 `director.identity_conflict`，COMMIT 无确定回复映射 `cell::UnknownCommit`。锁序固定为世界 `FOR SHARE` → 世界 `perm_director` → 回执查重 → 会话 `FOR SHARE` → 导演状态 `FOR UPDATE` → turn 与回执插入；封存会话拒写，冻结/归档世界拒写可读，读需 `perm_read_world` 且 `get_turn` 返回会话最新 turn（无 turn 时 `director.turn_not_found`）。schema `0026_director_runtime` 只新增（要求迁移 25）：`director_turns` 与 `director_turn_commands` 两表、状态守卫/不可变/截断触发器。HTTP 在 `.../timeline/sessions/{session}/director` 下新增 `POST tick`（admin，body `ticks` 1..16 与 `command`，201 新建/200 重放，`effect.turn`）、`GET turn`（最新）、`GET turns?limit=&after_seq=`（read scope 键集分页）；turn JSON 暴露 `rate`/`rate_q16`/`ticks`/`turns`/`accumulator`/水位与证据字段。
+
+**验收记录（2026-12-20）：** schema 0026 在真实回环测试库应用（2 张新表、5 个触发器、迁移行 26）；纯领域 `[director]` 13 个用例/485 条断言、真实 PostgreSQL 8 个用例/2184 条断言、真实 HTTP+PG 5 个用例/1278 条断言通过，覆盖 Q16.16 半数累加/倍率饱和/paused 零推进、tick 幂等重放/异摘要冲突/键集分页、直接 SQL 篡改与截断拒绝、权限门禁与 scope 校验；gate 自扫 7 个用例/4118 条断言通过；运行角色脚本 7/7（要求迁移 26）与逻辑恢复 9/9（迁移 1–26、2 张新表空表核对）通过；完整 Release CTest 18/18（300.75 s）通过。尚未覆盖：运行时执行器真正消费 turn 并驱动模型、注入转记忆、召回对模型输出的实时影响、多会话批量暂停、turn 消费水位推进与性能基准；本切片不改变 N2–N5 未完成状态。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
