@@ -190,6 +190,10 @@ Result<WorldCommandResult> world_command_result_from(cell::Receipt receipt,
 
 } // namespace
 
+CommandId next_command_id(UlidFactory& ids, std::mutex& id_mutex) {
+    return next_id<CommandId>(ids, id_mutex);
+}
+
 WorldCommandOutcome execute_world_command(const CellServiceOptions& options,
                                           cell::PostgresCellStore& store,
                                           UlidFactory& ids, std::mutex& id_mutex,
@@ -449,15 +453,21 @@ WorldCommandOutcome execute_issue_world_grant(const CellServiceOptions& options,
 
     const CommandKey key = world_command_key(request.world, request.actor,
                                              world_grant_issue_action, request.command);
-    auto grant_id = world::grant_id_for(key);
-    if (!grant_id) return cell::NotCommitted{grant_id.error()};
-    if (grant_id->is_nil()) {
-        return cell::NotCommitted{err("world.grant_id_nil")};
+    world::GrantId grant_id{};
+    if (!request.grant_id.is_nil()) {
+        grant_id = request.grant_id;
+    } else {
+        auto derived = world::grant_id_for(key);
+        if (!derived) return cell::NotCommitted{derived.error()};
+        if (derived->is_nil()) {
+            return cell::NotCommitted{err("world.grant_id_nil")};
+        }
+        grant_id = *derived;
     }
 
     cell::CanonicalRequest canonical{1, {}};
     canonical.fields.push_back({"operation", bytes_of("grant")});
-    canonical.fields.push_back({"grant_id", id_bytes(*grant_id)});
+    canonical.fields.push_back({"grant_id", id_bytes(grant_id)});
     canonical.fields.push_back({"principal", id_bytes(request.principal)});
     canonical.fields.push_back({"role", bytes_of(request.role_name)});
     canonical.fields.push_back({"role_revision",
@@ -469,7 +479,7 @@ WorldCommandOutcome execute_issue_world_grant(const CellServiceOptions& options,
         {"expires_at_ms",
          request.expires_at ? decimal_bytes(request.expires_at->value) : bytes_of("none")});
 
-    world::IssueGrantMutation mutation{*grant_id, request.principal, request.role_name,
+    world::IssueGrantMutation mutation{grant_id, request.principal, request.role_name,
                                        request.role_revision, request.extra_permissions,
                                        request.expires_at};
     return execute_world_command(options, store, ids, id_mutex, key, std::move(canonical),

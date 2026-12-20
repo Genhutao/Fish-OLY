@@ -5289,7 +5289,8 @@ unsigned status_for(const Error& e) {
     if (e.code.starts_with("entitlement.invalid")) return 400;
     if (e.code == "entitlement.permission_denied") return 403;
     if (e.code == "entitlement.subscription_not_found" ||
-        e.code == "entitlement.translation_not_found") {
+        e.code == "entitlement.translation_not_found" ||
+        e.code == "entitlement.role_translation_not_found") {
         return 404;
     }
     if (e.code == "entitlement.identity_conflict" ||
@@ -5313,6 +5314,13 @@ unsigned status_for(const Error& e) {
         e.code == "entitlement.translation_state_conflict" ||
         e.code == "entitlement.translation_timestamp_invalid" ||
         e.code == "entitlement.translation_delete_denied" ||
+        e.code == "entitlement.role_translation_immutable" ||
+        e.code == "entitlement.role_translation_initial_invalid" ||
+        e.code == "entitlement.role_translation_transition_invalid" ||
+        e.code == "entitlement.role_translation_order_invalid" ||
+        e.code == "entitlement.role_translation_state_conflict" ||
+        e.code == "entitlement.role_translation_timestamp_invalid" ||
+        e.code == "entitlement.role_translation_delete_denied" ||
         e.code == "entitlement.command_immutable" ||
         e.code == "entitlement.truncate_denied" ||
         e.code == "entitlement.replay_unavailable" ||
@@ -6470,6 +6478,41 @@ Result<std::int64_t> entitlement_amount_field(const bj::object& body) {
     return *amount;
 }
 
+// Optional world-role binding: absent or null means none; otherwise an object with a
+// non-nil world ULID and a valid lower-case world role name (not the reserved owner).
+Result<std::optional<entitlement::EntitlementRoleBinding>> entitlement_role_binding_field(
+    const bj::object& body) {
+    const auto* field = cell_http::field(body, "role");
+    if (field == nullptr || field->is_null()) {
+        return std::optional<entitlement::EntitlementRoleBinding>{};
+    }
+    if (!field->is_object()) {
+        return unexpected(err(
+            "entitlement.invalid_role",
+            "role must be an object with world and role_name, or null"));
+    }
+    const auto& obj = field->as_object();
+    const auto world_text = string_field(obj, "world");
+    if (!world_text) {
+        return unexpected(err("entitlement.invalid_world", "role.world is required"));
+    }
+    const auto world_id = world::WorldId::from_string(*world_text);
+    if (!world_id || world_id->is_nil()) {
+        return unexpected(
+            err("entitlement.invalid_world", "role.world must be a non-nil ULID"));
+    }
+    const auto role_name = string_field(obj, "role_name");
+    if (!role_name) {
+        return unexpected(
+            err("entitlement.invalid_role", "role.role_name is required"));
+    }
+    entitlement::EntitlementRoleBinding binding{*world_id, *role_name};
+    if (auto valid = entitlement::validate_entitlement_role_binding(binding); !valid) {
+        return unexpected(valid.error());
+    }
+    return std::optional<entitlement::EntitlementRoleBinding>{std::move(binding)};
+}
+
 Result<entitlement::EntitlementTranslationStatus> entitlement_status_query(
     const std::string_view query) {
     const auto text = query_text(query, "status");
@@ -6494,6 +6537,14 @@ bj::object entitlement_subscription_json(const entitlement::EntitlementSubscript
     out["state"] = entitlement::entitlement_state_name(sub.state);
     out["revision"] = sub.revision;
     out["applied_revision"] = sub.applied_revision;
+    if (sub.role) {
+        bj::object role;
+        role["world"] = sub.role->world.str();
+        role["role_name"] = sub.role->role_name;
+        out["role"] = std::move(role);
+    } else {
+        out["role"] = nullptr;
+    }
     out["created_at_ms"] = sub.created_at_ms;
     out["updated_at_ms"] = sub.updated_at_ms;
     return out;
@@ -6523,13 +6574,42 @@ bj::object entitlement_translation_json(const entitlement::EntitlementTranslatio
     return out;
 }
 
+bj::object entitlement_role_translation_json(
+    const entitlement::EntitlementRoleTranslation& tr) {
+    bj::object out;
+    out["role_translation_id"] = tr.role_translation_id.str();
+    out["tenant"] = tr.tenant.str();
+    out["unit"] = tr.unit;
+    out["subscription"] = tr.subscription.str();
+    out["revision"] = tr.revision;
+    out["action"] = entitlement::entitlement_role_translation_action_name(tr.action);
+    out["world"] = tr.world.str();
+    out["role_name"] = tr.role_name;
+    out["principal"] = tr.principal.str();
+    out["grant_id"] = tr.grant_id.str();
+    out["actor"] = tr.actor.str();
+    out["command"] = tr.command.str();
+    out["status"] = entitlement::entitlement_translation_status_name(tr.status);
+    out["error_code"] = tr.error_code;
+    out["created_at_ms"] = tr.created_at_ms;
+    out["updated_at_ms"] = tr.updated_at_ms;
+    if (tr.applied_at_ms) out["applied_at_ms"] = *tr.applied_at_ms;
+    else out["applied_at_ms"] = nullptr;
+    return out;
+}
+
 http::response<http::string_body> entitlement_command_response(
     const char* state, const bool replayed, cell::TenantId tenant,
     const entitlement::EntitlementSubscription& subscription,
-    const entitlement::EntitlementTranslation& translation, const unsigned status = 200) {
+    const entitlement::EntitlementTranslation& translation,
+    const std::optional<entitlement::EntitlementRoleTranslation>& role_translation,
+    const unsigned status = 200) {
     bj::object effect;
     effect["subscription"] = entitlement_subscription_json(subscription);
     effect["translation"] = entitlement_translation_json(translation);
+    if (role_translation) {
+        effect["role_translation"] = entitlement_role_translation_json(*role_translation);
+    }
     bj::object body;
     body["state"] = state;
     body["replayed"] = replayed;
@@ -6540,6 +6620,7 @@ http::response<http::string_body> entitlement_command_response(
 
 bj::object entitlement_apply_item_json(const CellEntitlementApplyItem& item) {
     bj::object out;
+    out["kind"] = "budget";
     out["translation"] = item.translation.str();
     out["subscription"] = item.subscription.str();
     out["revision"] = item.revision;
@@ -6552,6 +6633,23 @@ bj::object entitlement_apply_item_json(const CellEntitlementApplyItem& item) {
     else out["budget_entry"] = nullptr;
     out["error_code"] = item.error_code;
     out["budget_replayed"] = item.budget_replayed;
+    out["unknown"] = item.unknown;
+    return out;
+}
+
+bj::object entitlement_role_apply_item_json(const CellEntitlementRoleApplyItem& item) {
+    bj::object out;
+    out["kind"] = "role";
+    out["role_translation"] = item.role_translation.str();
+    out["subscription"] = item.subscription.str();
+    out["revision"] = item.revision;
+    out["action"] = entitlement::entitlement_role_translation_action_name(item.action);
+    out["world"] = item.world.str();
+    out["role_name"] = item.role_name;
+    out["principal"] = item.principal.str();
+    out["grant_id"] = item.grant_id.str();
+    out["status"] = entitlement::entitlement_translation_status_name(item.status);
+    out["error_code"] = item.error_code;
     out["unknown"] = item.unknown;
     return out;
 }
@@ -9841,6 +9939,10 @@ awaitable<http::response<http::string_body>> handle_cell(
             if (!period) {
                 co_return err_res(400, "validation_failed", period.error().message);
             }
+            const auto role_binding = cell_http::entitlement_role_binding_field(*body);
+            if (!role_binding) {
+                co_return err_res(400, "validation_failed", role_binding.error().message);
+            }
             const auto command = cell_http::require_command(*body);
             if (!command) {
                 co_return err_res(400, "validation_failed", command.error().message);
@@ -9852,6 +9954,7 @@ awaitable<http::response<http::string_body>> handle_cell(
             request.plan_id = *plan;
             request.grant_amount = *amount;
             request.period_no = *period;
+            request.role_binding = *role_binding;
             request.actor = cred->principal;
             request.command = *command;
             auto outcome = co_await impl.cell_offload<CellEntitlementSubscriptionOutcome>(
@@ -9864,7 +9967,7 @@ awaitable<http::response<http::string_body>> handle_cell(
             if (auto* ok = std::get_if<entitlement::EntitlementSubscriptionResult>(&*outcome)) {
                 co_return cell_http::entitlement_command_response(
                     "subscribed", ok->replayed, *tenant, ok->subscription, ok->translation,
-                    ok->replayed ? 200 : 201);
+                    ok->role_translation, ok->replayed ? 200 : 201);
             }
             if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                 co_return err_res(cell_http::status_for(rejected->reason),
@@ -9999,7 +10102,8 @@ awaitable<http::response<http::string_body>> handle_cell(
                             &*outcome)) {
                         co_return cell_http::entitlement_command_response(
                             "upgraded", ok->replayed, *tenant, ok->subscription,
-                            ok->translation, ok->replayed ? 200 : 201);
+                            ok->translation, ok->role_translation,
+                            ok->replayed ? 200 : 201);
                     }
                     if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                         co_return err_res(cell_http::status_for(rejected->reason),
@@ -10027,7 +10131,8 @@ awaitable<http::response<http::string_body>> handle_cell(
                         &*outcome)) {
                     co_return cell_http::entitlement_command_response(
                         "downgraded", ok->replayed, *tenant, ok->subscription,
-                        ok->translation, ok->replayed ? 200 : 201);
+                        ok->translation, ok->role_translation,
+                        ok->replayed ? 200 : 201);
                 }
                 if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                     co_return err_res(cell_http::status_for(rejected->reason),
@@ -10054,7 +10159,8 @@ awaitable<http::response<http::string_body>> handle_cell(
                         &*outcome)) {
                     co_return cell_http::entitlement_command_response(
                         "cancelled", ok->replayed, *tenant, ok->subscription,
-                        ok->translation, ok->replayed ? 200 : 201);
+                        ok->translation, ok->role_translation,
+                        ok->replayed ? 200 : 201);
                 }
                 if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                     co_return err_res(cell_http::status_for(rejected->reason),
@@ -10114,6 +10220,55 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return json_res(200, std::move(response));
         }
 
+        // GET .../subscriptions/{subscription}/role-translations
+        if (req.method() == http::verb::get && seg.size() == 6 &&
+            seg[3] == "subscriptions" && seg[5] == "role-translations") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto subscription =
+                cell_http::entitlement_subscription_path(seg[4]);
+            if (!subscription) {
+                co_return err_res(400, "validation_failed", subscription.error().message);
+            }
+            CellEntitlementSubscriptionRoleTranslationsRequest request;
+            request.tenant = *tenant;
+            request.subscription = *subscription;
+            request.reader = cred->principal;
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > entitlement::max_entitlement_translation_page)) {
+                co_return err_res(400, "validation_failed", "limit is out of range");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            const auto after = cell_http::query_u64_checked(query, "after_revision");
+            if (after.present && (!after.valid || after.value == 0)) {
+                co_return err_res(400, "validation_failed", "after_revision is invalid");
+            }
+            if (after.present) request.after_revision = after.value;
+            auto page = co_await impl.cell_offload<
+                Result<entitlement::EntitlementRoleTranslationPage>>(
+                [gateway, request]() {
+                    return gateway->list_entitlement_subscription_role_translations(request);
+                });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array role_translations;
+            for (const auto& tr : (**page).translations) {
+                role_translations.push_back(
+                    cell_http::entitlement_role_translation_json(tr));
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["subscription"] = subscription->str();
+            response["role_translations"] = std::move(role_translations);
+            response["truncated"] = (**page).truncated;
+            co_return json_res(200, std::move(response));
+        }
+
         // GET /v1/cell/entitlement/translations
         if (req.method() == http::verb::get && seg.size() == 4 &&
             seg[3] == "translations") {
@@ -10165,6 +10320,61 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return json_res(200, std::move(response));
         }
 
+        // GET /v1/cell/entitlement/role-translations
+        if (req.method() == http::verb::get && seg.size() == 4 &&
+            seg[3] == "role-translations") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            CellEntitlementRoleTranslationsRequest request;
+            request.tenant = *tenant;
+            request.reader = cred->principal;
+            if (cell_http::query_text(query, "status").has_value()) {
+                const auto status = cell_http::entitlement_status_query(query);
+                if (!status) {
+                    co_return err_res(400, "validation_failed", status.error().message);
+                }
+                request.status = *status;
+            }
+            const auto limit = cell_http::query_u64_checked(query, "limit");
+            if (limit.present &&
+                (!limit.valid || limit.value == 0 ||
+                 limit.value > entitlement::max_entitlement_translation_page)) {
+                co_return err_res(400, "validation_failed", "limit is out of range");
+            }
+            if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+            if (const auto after =
+                    cell_http::query_text(query, "after_role_translation");
+                after) {
+                const auto parsed =
+                    entitlement::EntitlementRoleTranslationId::from_string(*after);
+                if (!parsed || parsed->is_nil()) {
+                    co_return err_res(400, "validation_failed",
+                                      "after_role_translation is invalid");
+                }
+                request.after_translation = *parsed;
+            }
+            auto page = co_await impl.cell_offload<
+                Result<entitlement::EntitlementRoleTranslationPage>>(
+                [gateway, request]() {
+                    return gateway->list_entitlement_role_translations(request);
+                });
+            if (!page) co_return err_res(503, page.error().code, page.error().message);
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array role_translations;
+            for (const auto& tr : (**page).translations) {
+                role_translations.push_back(
+                    cell_http::entitlement_role_translation_json(tr));
+            }
+            bj::object response;
+            response["tenant"] = tenant->str();
+            response["role_translations"] = std::move(role_translations);
+            response["truncated"] = (**page).truncated;
+            co_return json_res(200, std::move(response));
+        }
+
         // POST /v1/cell/entitlement/translations/apply
         if (req.method() == http::verb::post && seg.size() == 5 &&
             seg[3] == "translations" && seg[4] == "apply") {
@@ -10205,6 +10415,9 @@ awaitable<http::response<http::string_body>> handle_cell(
             bj::array items;
             for (const auto& item : (**result).items) {
                 items.push_back(cell_http::entitlement_apply_item_json(item));
+            }
+            for (const auto& item : (**result).role_items) {
+                items.push_back(cell_http::entitlement_role_apply_item_json(item));
             }
             bj::object response;
             response["tenant"] = tenant->str();

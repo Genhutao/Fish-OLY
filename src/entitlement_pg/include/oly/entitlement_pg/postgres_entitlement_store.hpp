@@ -58,10 +58,21 @@ public:
     Result<entitlement::EntitlementTranslationPage> list_translations(
         const entitlement::ListEntitlementTranslationsRequest& request) override;
 
+    Result<entitlement::EntitlementRoleTranslationPage> list_subscription_role_translations(
+        const entitlement::ListEntitlementSubscriptionRoleTranslationsRequest& request)
+        override;
+    Result<entitlement::EntitlementRoleTranslationPage> list_role_translations(
+        const entitlement::ListEntitlementRoleTranslationsRequest& request) override;
+
     Result<entitlement::EntitlementTranslationBatch> prepare_translations(
         const entitlement::PrepareEntitlementTranslationsRequest& request) override;
     Result<entitlement::EntitlementTranslationCompletion> complete_translation(
         const entitlement::CompleteEntitlementTranslationRequest& request) override;
+
+    Result<entitlement::EntitlementRoleTranslationBatch> prepare_role_translations(
+        const entitlement::PrepareEntitlementRoleTranslationsRequest& request) override;
+    Result<entitlement::EntitlementRoleTranslationCompletion> complete_role_translation(
+        const entitlement::CompleteEntitlementRoleTranslationRequest& request) override;
 
 private:
     struct Impl;

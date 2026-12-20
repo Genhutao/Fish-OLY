@@ -8,6 +8,7 @@
 // budget root grant/downgrade and records applied/blocked evidence. Budget state, seals,
 // receipts and ordering stay inside the respective store transactions.
 #include "entitlement_service_impl.hpp"
+#include "world_service_impl.hpp"
 
 #include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
@@ -182,6 +183,7 @@ EntitlementSubscriptionOutcome execute_subscribe_entitlement(
     request.plan_id = command.plan_id;
     request.grant_amount = command.grant_amount;
     request.period_no = command.period_no;
+    request.role_binding = command.role_binding;
     request.identity = std::move(*identity);
     auto digest = entitlement::digest_subscribe_entitlement(request);
     if (!digest) return cell::NotCommitted{digest.error()};
@@ -307,7 +309,8 @@ EntitlementSubscriptionOutcome execute_cancel_entitlement(
 // ── Translation reconciliation ──────────────────────────────────────────────
 
 Result<EntitlementApplyResult> apply_entitlement_translations(
-    const CellServiceOptions& options, const ApplyEntitlementTranslationsCommand& command) {
+    const CellServiceOptions& options, cell::PostgresCellStore& store, UlidFactory& ids,
+    std::mutex& id_mutex, const ApplyEntitlementTranslationsCommand& command) {
     if (!options.entitlement_store || !options.budget_store) {
         return unexpected(entitlement_unavailable_error());
     }
@@ -453,6 +456,133 @@ Result<EntitlementApplyResult> apply_entitlement_translations(
         ++out.blocked;
         out.items.push_back(std::move(item));
     }
+
+    // ── Role projection reconciliation ──────────────────────────────────────
+    entitlement::PrepareEntitlementRoleTranslationsRequest role_prepare;
+    role_prepare.tenant = command.tenant;
+    role_prepare.limit = command.limit;
+    role_prepare.retry_blocked = command.retry_blocked;
+    role_prepare.actor = command.actor;
+    if (auto valid = entitlement::validate_prepare_entitlement_role_translations_request(
+            role_prepare);
+        !valid) {
+        return unexpected(valid.error());
+    }
+    auto role_batch = options.entitlement_store->prepare_role_translations(role_prepare);
+    if (!role_batch) return unexpected(role_batch.error());
+    out.truncated = out.truncated || role_batch->truncated;
+
+    for (const auto& tr : role_batch->translations) {
+        EntitlementRoleApplyItem item;
+        item.role_translation = tr.role_translation_id;
+        item.subscription = tr.subscription;
+        item.revision = tr.revision;
+        item.action = tr.action;
+        item.world = tr.world;
+        item.role_name = tr.role_name;
+        item.principal = tr.principal;
+        item.grant_id = tr.grant_id;
+        item.status = tr.status;
+
+        // Each reconciliation attempt mints a fresh in-window world command key; effect
+        // idempotency comes from the deterministic grant id, never from a stale key.
+        const CommandId world_command = next_command_id(ids, id_mutex);
+        const world::WorldKey target_world{tr.tenant, tr.world};
+        WorldCommandOutcome outcome = cell::NotCommitted{
+            err("entitlement.translation_failed", "unsupported role translation action")};
+        if (tr.action == entitlement::EntitlementRoleTranslationAction::grant_role) {
+            IssueWorldGrantRequest request;
+            request.world = target_world;
+            request.actor = tr.actor;
+            request.command = world_command;
+            request.principal = tr.principal;
+            request.role_name = tr.role_name;
+            request.role_revision = 0;
+            request.extra_permissions = 0;
+            request.expires_at = std::nullopt;
+            request.grant_id = tr.grant_id;
+            outcome = execute_issue_world_grant(options, store, ids, id_mutex, request);
+        } else if (tr.action ==
+                   entitlement::EntitlementRoleTranslationAction::revoke_role) {
+            RevokeWorldGrantRequest request;
+            request.world = target_world;
+            request.actor = tr.actor;
+            request.command = world_command;
+            request.grant = tr.grant_id;
+            outcome = execute_revoke_world_grant(options, store, ids, id_mutex, request);
+        }
+
+        bool applied = false;
+        bool ambiguous = false;
+        std::string code;
+        if (std::holds_alternative<WorldCommandResult>(outcome)) {
+            applied = true;
+        } else if (const auto* not_committed = std::get_if<cell::NotCommitted>(&outcome)) {
+            const std::string& rejected_code = not_committed->reason.code;
+            // Idempotent convergence after a previous ambiguous world COMMIT (or an
+            // earlier external revoke): the desired world state already holds.
+            if ((tr.action == entitlement::EntitlementRoleTranslationAction::grant_role &&
+                 rejected_code == "world.grant_exists") ||
+                (tr.action == entitlement::EntitlementRoleTranslationAction::revoke_role &&
+                 rejected_code == "world.grant_already_revoked")) {
+                applied = true;
+            } else {
+                code = entitlement::valid_entitlement_error_code(rejected_code)
+                           ? rejected_code
+                           : std::string{"entitlement.translation_failed"};
+            }
+        } else {
+            ambiguous = true;
+            code = "world.commit_unknown";
+        }
+
+        if (applied) {
+            entitlement::CompleteEntitlementRoleTranslationRequest complete;
+            complete.tenant = tr.tenant;
+            complete.translation = tr.role_translation_id;
+            complete.applied = true;
+            auto completion =
+                options.entitlement_store->complete_role_translation(complete);
+            if (!completion) {
+                // The world effect holds but recording applied failed or is ambiguous:
+                // leave the translation retryable; convergence keeps the effect at-most-once.
+                item.unknown = true;
+                item.error_code = completion.error().code;
+                ++out.unknown;
+                out.role_items.push_back(std::move(item));
+                continue;
+            }
+            item.status = entitlement::EntitlementTranslationStatus::applied;
+            item.error_code.clear();
+            ++out.applied;
+            out.role_items.push_back(std::move(item));
+            continue;
+        }
+        if (ambiguous) {
+            item.unknown = true;
+            item.error_code = std::move(code);
+            ++out.unknown;
+            out.role_items.push_back(std::move(item));
+            continue;
+        }
+        entitlement::CompleteEntitlementRoleTranslationRequest complete;
+        complete.tenant = tr.tenant;
+        complete.translation = tr.role_translation_id;
+        complete.applied = false;
+        complete.error_code = code;
+        auto completion = options.entitlement_store->complete_role_translation(complete);
+        if (!completion) {
+            item.unknown = true;
+            item.error_code = completion.error().code;
+            ++out.unknown;
+            out.role_items.push_back(std::move(item));
+            continue;
+        }
+        item.status = entitlement::EntitlementTranslationStatus::blocked;
+        item.error_code = std::move(code);
+        ++out.blocked;
+        out.role_items.push_back(std::move(item));
+    }
     return out;
 }
 
@@ -530,6 +660,46 @@ Result<entitlement::EntitlementTranslationPage> list_entitlement_translations(
     request.after_translation = query.after_translation;
     request.actor = query.reader;
     return options.entitlement_store->list_translations(request);
+}
+
+Result<entitlement::EntitlementRoleTranslationPage>
+list_entitlement_subscription_role_translations(
+    const CellServiceOptions& options,
+    const EntitlementSubscriptionRoleTranslationsQuery& query) {
+    Error rejected{};
+    if (read_rejected(options, query.tenant, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    if (budget_permission_denied(options, query.tenant, query.reader,
+                                 budget::budget_perm_read, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    entitlement::ListEntitlementSubscriptionRoleTranslationsRequest request;
+    request.tenant = query.tenant;
+    request.subscription = query.subscription;
+    request.limit = query.limit;
+    request.after_revision = query.after_revision;
+    request.actor = query.reader;
+    return options.entitlement_store->list_subscription_role_translations(request);
+}
+
+Result<entitlement::EntitlementRoleTranslationPage> list_entitlement_role_translations(
+    const CellServiceOptions& options, const EntitlementListRoleTranslationsQuery& query) {
+    Error rejected{};
+    if (read_rejected(options, query.tenant, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    if (budget_permission_denied(options, query.tenant, query.reader,
+                                 budget::budget_perm_read, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    entitlement::ListEntitlementRoleTranslationsRequest request;
+    request.tenant = query.tenant;
+    request.status = query.status;
+    request.limit = query.limit;
+    request.after_translation = query.after_translation;
+    request.actor = query.reader;
+    return options.entitlement_store->list_role_translations(request);
 }
 
 } // namespace oly::cell_svc::detail

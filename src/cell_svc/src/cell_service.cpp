@@ -1121,7 +1121,8 @@ EntitlementSubscriptionOutcome CellService::cancel_entitlement(
 
 Result<EntitlementApplyResult> CellService::apply_entitlement_translations(
     const ApplyEntitlementTranslationsCommand& command) {
-    return detail::apply_entitlement_translations(impl_->options, command);
+    return detail::apply_entitlement_translations(impl_->options, *impl_->store,
+                                                   impl_->ids, impl_->id_mutex, command);
 }
 
 Result<entitlement::EntitlementSubscription> CellService::get_entitlement_subscription(
@@ -1143,6 +1144,18 @@ CellService::list_entitlement_subscription_translations(
 Result<entitlement::EntitlementTranslationPage> CellService::list_entitlement_translations(
     const EntitlementListTranslationsQuery& query) {
     return detail::list_entitlement_translations(impl_->options, query);
+}
+
+Result<entitlement::EntitlementRoleTranslationPage>
+CellService::list_entitlement_subscription_role_translations(
+    const EntitlementSubscriptionRoleTranslationsQuery& query) {
+    return detail::list_entitlement_subscription_role_translations(impl_->options, query);
+}
+
+Result<entitlement::EntitlementRoleTranslationPage>
+CellService::list_entitlement_role_translations(
+    const EntitlementListRoleTranslationsQuery& query) {
+    return detail::list_entitlement_role_translations(impl_->options, query);
 }
 
 } // namespace oly::cell_svc

@@ -927,3 +927,340 @@ TEST_CASE("entitlement lifecycle transition table", "[entitlement]") {
     CHECK_FALSE(entitlement_subscription_transition_allowed(EntitlementState::cancelled,
                                                             EntitlementState::cancelled));
 }
+
+namespace {
+
+world::WorldId world_a() { return make_id<world::WorldId>(0x901); }
+world::WorldId world_b() { return make_id<world::WorldId>(0x902); }
+world::GrantId grant_a() { return make_id<world::GrantId>(0x9a1); }
+world::GrantId grant_b() { return make_id<world::GrantId>(0x9a2); }
+EntitlementRoleTranslationId role_translation_a() {
+    return make_id<EntitlementRoleTranslationId>(0x9b1);
+}
+EntitlementRoleTranslationId role_translation_b() {
+    return make_id<EntitlementRoleTranslationId>(0x9b2);
+}
+
+EntitlementRoleBinding binding_a() {
+    return EntitlementRoleBinding{world_a(), "pro_member"};
+}
+
+EntitlementRoleTranslation valid_role_translation() {
+    EntitlementRoleTranslation tr;
+    tr.role_translation_id = role_translation_a();
+    tr.tenant = tenant_a();
+    tr.unit = "credit";
+    tr.subscription = subscription_a();
+    tr.revision = 1;
+    tr.action = EntitlementRoleTranslationAction::grant_role;
+    tr.world = world_a();
+    tr.role_name = "pro_member";
+    tr.principal = principal_a();
+    tr.grant_id = grant_a();
+    tr.actor = principal_b();
+    tr.command = command_a();
+    tr.request_digest = cell::RequestDigest{cell::request_digest_version, content_fill(0x44u)};
+    tr.status = EntitlementTranslationStatus::pending;
+    tr.created_at_ms = 1000;
+    tr.updated_at_ms = 1000;
+    return tr;
+}
+
+} // namespace
+
+TEST_CASE("entitlement role bindings and deterministic role identities", "[entitlement]") {
+    CHECK(std::string_view{entitlement_role_translation_action_name(
+              EntitlementRoleTranslationAction::grant_role)} == "grant_role");
+    CHECK(std::string_view{entitlement_role_translation_action_name(
+              EntitlementRoleTranslationAction::revoke_role)} == "revoke_role");
+    CHECK(entitlement_role_translation_action_from_name("grant_role") ==
+          EntitlementRoleTranslationAction::grant_role);
+    CHECK(entitlement_role_translation_action_from_name("revoke_role") ==
+          EntitlementRoleTranslationAction::revoke_role);
+    CHECK_FALSE(entitlement_role_translation_action_from_name("grant").has_value());
+    CHECK_FALSE(entitlement_role_translation_action_from_name("").has_value());
+
+    // Role binding vocabulary: non-nil world; valid world role name, never reserved owner.
+    CHECK(validate_entitlement_role_binding(binding_a()).has_value());
+    CHECK(validate_entitlement_role_binding(
+              EntitlementRoleBinding{world_a(), "team-lead.v2"}).has_value());
+    check_error(validate_entitlement_role_binding(
+                    EntitlementRoleBinding{world::WorldId{}, "pro_member"}),
+                "entitlement.invalid_world");
+    check_error(validate_entitlement_role_binding(EntitlementRoleBinding{world_a(), "owner"}),
+                "entitlement.invalid_role");
+    check_error(validate_entitlement_role_binding(EntitlementRoleBinding{world_a(), ""}),
+                "entitlement.invalid_role");
+    check_error(validate_entitlement_role_binding(EntitlementRoleBinding{world_a(), "Pro"}),
+                "entitlement.invalid_role");
+    check_error(validate_entitlement_role_binding(EntitlementRoleBinding{world_a(), "1role"}),
+                "entitlement.invalid_role");
+    check_error(validate_entitlement_role_binding(
+                    EntitlementRoleBinding{world_a(), std::string(65, 'a')}),
+                "entitlement.invalid_role");
+    check_error(validate_entitlement_role_binding(EntitlementRoleBinding{world_a(), "has space"}),
+                "entitlement.invalid_role");
+
+    // Deterministic role translation / grant ids: stable, domain-separated and sensitive
+    // to subscription, revision and action.
+    const auto id_a = entitlement_role_translation_id_for(
+        subscription_a(), 1, EntitlementRoleTranslationAction::grant_role);
+    CHECK_FALSE(id_a.is_nil());
+    CHECK(id_a == entitlement_role_translation_id_for(
+                       subscription_a(), 1, EntitlementRoleTranslationAction::grant_role));
+    CHECK(id_a != entitlement_role_translation_id_for(
+                       subscription_b(), 1, EntitlementRoleTranslationAction::grant_role));
+    CHECK(id_a != entitlement_role_translation_id_for(
+                       subscription_a(), 2, EntitlementRoleTranslationAction::grant_role));
+    CHECK(id_a != entitlement_role_translation_id_for(
+                       subscription_a(), 1, EntitlementRoleTranslationAction::revoke_role));
+    const auto grant = entitlement_role_grant_id_for(id_a);
+    CHECK_FALSE(grant.is_nil());
+    CHECK(grant == entitlement_role_grant_id_for(id_a));
+    CHECK(grant != entitlement_role_grant_id_for(entitlement_role_translation_id_for(
+                         subscription_a(), 2, EntitlementRoleTranslationAction::grant_role)));
+    CHECK(grant != entitlement_role_grant_id_for(entitlement_role_translation_id_for(
+                         subscription_a(), 1, EntitlementRoleTranslationAction::revoke_role)));
+    CHECK(grant != grant_a());
+    CHECK(grant != grant_b());
+
+    // Subscribe digest binds the optional role binding; absent binding keeps the legacy
+    // canonical fields (round-tripping to the same digest).
+    const auto plain = subscribe_request();
+    {
+        auto bound = plain;
+        bound.role_binding = binding_a();
+        const auto bound_digest = require_digest(digest_subscribe_entitlement(bound));
+        CHECK(bound_digest != plain.digest);
+        bound.digest = bound_digest;
+        CHECK(validate_subscribe_entitlement_request(bound).has_value());
+
+        auto other_world = bound;
+        other_world.role_binding = EntitlementRoleBinding{world_b(), "pro_member"};
+        const auto other_world_digest =
+            require_digest(digest_subscribe_entitlement(other_world));
+        CHECK(other_world_digest != bound_digest);
+
+        auto other_role = bound;
+        other_role.role_binding = EntitlementRoleBinding{world_a(), "scale_member"};
+        const auto other_role_digest =
+            require_digest(digest_subscribe_entitlement(other_role));
+        CHECK(other_role_digest != bound_digest);
+        CHECK(other_role_digest != other_world_digest);
+
+        auto cleared = bound;
+        cleared.role_binding.reset();
+        cleared.digest = require_digest(digest_subscribe_entitlement(cleared));
+        CHECK(cleared.digest == plain.digest);
+
+        auto stale = bound;
+        stale.digest = plain.digest;
+        check_error(validate_subscribe_entitlement_request(stale),
+                    "entitlement.identity_conflict");
+
+        auto bad_role = bound;
+        bad_role.role_binding = EntitlementRoleBinding{world_a(), "owner"};
+        bad_role.digest = require_digest(digest_subscribe_entitlement(bad_role));
+        check_error(validate_subscribe_entitlement_request(bad_role),
+                    "entitlement.invalid_role");
+
+        auto nil_world = bound;
+        nil_world.role_binding = EntitlementRoleBinding{world::WorldId{}, "pro_member"};
+        nil_world.digest = require_digest(digest_subscribe_entitlement(nil_world));
+        check_error(validate_subscribe_entitlement_request(nil_world),
+                    "entitlement.invalid_world");
+    }
+}
+
+TEST_CASE("entitlement role translation row and request validation", "[entitlement]") {
+    const auto valid = valid_role_translation();
+    CHECK(validate_entitlement_role_translation_row(valid).has_value());
+
+    // Pending shape.
+    {
+        auto tr = valid;
+        tr.status = EntitlementTranslationStatus::pending;
+        CHECK(validate_entitlement_role_translation_row(tr).has_value());
+        tr.error_code = "world.permission_denied";
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.error_code.clear();
+        tr.applied_at_ms = 1000;
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+    }
+    // Applied shape: evidence required, error code absent, timestamps within row bounds.
+    {
+        auto tr = valid;
+        tr.status = EntitlementTranslationStatus::applied;
+        tr.applied_at_ms = 1000;
+        CHECK(validate_entitlement_role_translation_row(tr).has_value());
+        tr.applied_at_ms.reset();
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.applied_at_ms = 1000;
+        tr.error_code = "world.role_not_found";
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.error_code.clear();
+        tr.applied_at_ms = 999;
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.applied_at_ms = 1001;
+        tr.updated_at_ms = 1000;
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+    }
+    // Blocked shape.
+    {
+        auto tr = valid;
+        tr.status = EntitlementTranslationStatus::blocked;
+        tr.error_code = "world.role_not_found";
+        CHECK(validate_entitlement_role_translation_row(tr).has_value());
+        tr.error_code.clear();
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.error_code = "Bad Code";
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.error_code = "world.role_not_found";
+        tr.applied_at_ms = 1000;
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr.applied_at_ms.reset();
+        tr.updated_at_ms = 999;
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+    }
+    // Identity, vocabulary and bounded fields.
+    {
+        auto tr = valid;
+        tr.role_translation_id = EntitlementRoleTranslationId{};
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.world = world::WorldId{};
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.grant_id = world::GrantId{};
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.principal = PrincipalId{};
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.role_name = "owner";
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.action = static_cast<EntitlementRoleTranslationAction>(9);
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.unit.clear();
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.revision = 0;
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.request_digest = cell::RequestDigest{};
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+        tr = valid;
+        tr.status = static_cast<EntitlementTranslationStatus>(9);
+        check_error(validate_entitlement_role_translation_row(tr), "entitlement.invalid_row");
+    }
+    // A subscription row carrying a role binding validates like its components.
+    {
+        auto sub = valid_subscription();
+        CHECK(validate_entitlement_subscription_row(sub).has_value());
+        sub.role = binding_a();
+        CHECK(validate_entitlement_subscription_row(sub).has_value());
+        sub.role = EntitlementRoleBinding{world_a(), "owner"};
+        check_error(validate_entitlement_subscription_row(sub), "entitlement.invalid_role");
+        sub.role = EntitlementRoleBinding{world::WorldId{}, "pro_member"};
+        check_error(validate_entitlement_subscription_row(sub), "entitlement.invalid_world");
+    }
+
+    // Role read requests.
+    {
+        ListEntitlementSubscriptionRoleTranslationsRequest request;
+        request.tenant = tenant_a();
+        request.subscription = subscription_a();
+        request.actor = principal_a();
+        CHECK(validate_list_entitlement_subscription_role_translations_request(request)
+                  .has_value());
+        request.subscription = EntitlementSubscriptionId{};
+        check_error(validate_list_entitlement_subscription_role_translations_request(request),
+                    "entitlement.invalid_subscription");
+        request.subscription = subscription_a();
+        request.limit = 0;
+        check_error(validate_list_entitlement_subscription_role_translations_request(request),
+                    "entitlement.invalid_page");
+        request.limit = max_entitlement_translation_page + 1;
+        check_error(validate_list_entitlement_subscription_role_translations_request(request),
+                    "entitlement.invalid_page");
+        request.limit = 10;
+        request.after_revision = 0;
+        check_error(validate_list_entitlement_subscription_role_translations_request(request),
+                    "entitlement.invalid_cursor");
+        request.after_revision = 3;
+        request.actor = PrincipalId{};
+        check_error(validate_list_entitlement_subscription_role_translations_request(request),
+                    "entitlement.invalid_actor");
+        request.actor = principal_a();
+        request.tenant = cell::TenantId{};
+        check_error(validate_list_entitlement_subscription_role_translations_request(request),
+                    "entitlement.invalid_tenant");
+    }
+    {
+        ListEntitlementRoleTranslationsRequest request;
+        request.tenant = tenant_a();
+        request.status = EntitlementTranslationStatus::blocked;
+        request.actor = principal_a();
+        CHECK(validate_list_entitlement_role_translations_request(request).has_value());
+        request.status = static_cast<EntitlementTranslationStatus>(9);
+        check_error(validate_list_entitlement_role_translations_request(request),
+                    "entitlement.invalid_status");
+        request.status.reset();
+        request.limit = 0;
+        check_error(validate_list_entitlement_role_translations_request(request),
+                    "entitlement.invalid_page");
+        request.limit = max_entitlement_translation_page + 1;
+        check_error(validate_list_entitlement_role_translations_request(request),
+                    "entitlement.invalid_page");
+        request.limit = 10;
+        request.after_translation = EntitlementRoleTranslationId{};
+        check_error(validate_list_entitlement_role_translations_request(request),
+                    "entitlement.invalid_cursor");
+        request.after_translation.reset();
+        request.actor = PrincipalId{};
+        check_error(validate_list_entitlement_role_translations_request(request),
+                    "entitlement.invalid_actor");
+    }
+    // Role prepare / complete requests.
+    {
+        PrepareEntitlementRoleTranslationsRequest request;
+        request.tenant = tenant_a();
+        request.actor = principal_a();
+        CHECK(validate_prepare_entitlement_role_translations_request(request).has_value());
+        request.limit = 0;
+        check_error(validate_prepare_entitlement_role_translations_request(request),
+                    "entitlement.invalid_page");
+        request.limit = max_entitlement_translation_batch + 1;
+        check_error(validate_prepare_entitlement_role_translations_request(request),
+                    "entitlement.invalid_page");
+        request.limit = 4;
+        request.actor = PrincipalId{};
+        check_error(validate_prepare_entitlement_role_translations_request(request),
+                    "entitlement.invalid_actor");
+    }
+    {
+        CompleteEntitlementRoleTranslationRequest request;
+        request.tenant = tenant_a();
+        request.translation = role_translation_a();
+        request.applied = true;
+        CHECK(validate_complete_entitlement_role_translation_request(request).has_value());
+        request.error_code = "world.permission_denied";
+        check_error(validate_complete_entitlement_role_translation_request(request),
+                    "entitlement.invalid_completion");
+        request.applied = false;
+        request.error_code = "world.permission_denied";
+        CHECK(validate_complete_entitlement_role_translation_request(request).has_value());
+        request.error_code.clear();
+        check_error(validate_complete_entitlement_role_translation_request(request),
+                    "entitlement.invalid_completion");
+        request.error_code = "Bad Code";
+        check_error(validate_complete_entitlement_role_translation_request(request),
+                    "entitlement.invalid_completion");
+        request.error_code = "world.role_not_found";
+        request.translation = EntitlementRoleTranslationId{};
+        check_error(validate_complete_entitlement_role_translation_request(request),
+                    "entitlement.invalid_translation");
+    }
+}

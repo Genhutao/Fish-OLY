@@ -207,6 +207,12 @@ public:
         const api::CellEntitlementSubscriptionTranslationsRequest& request) override;
     Result<entitlement::EntitlementTranslationPage> list_entitlement_translations(
         const api::CellEntitlementTranslationsRequest& request) override;
+    Result<entitlement::EntitlementRoleTranslationPage>
+    list_entitlement_subscription_role_translations(
+        const api::CellEntitlementSubscriptionRoleTranslationsRequest& request) override;
+    Result<entitlement::EntitlementRoleTranslationPage>
+    list_entitlement_role_translations(
+        const api::CellEntitlementRoleTranslationsRequest& request) override;
 
 private:
     std::shared_ptr<cell_svc::CellService> service_;

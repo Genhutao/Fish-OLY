@@ -1447,6 +1447,7 @@ api::CellEntitlementSubscriptionOutcome CellServiceGateway::subscribe_entitlemen
     converted.plan_id = request.plan_id;
     converted.grant_amount = request.grant_amount;
     converted.period_no = request.period_no;
+    converted.role_binding = request.role_binding;
     converted.actor = request.actor;
     converted.command = request.command;
     return service_->subscribe_entitlement(converted);
@@ -1530,6 +1531,22 @@ Result<api::CellEntitlementApplyResult> CellServiceGateway::apply_entitlement_tr
         converted_item.unknown = item.unknown;
         out.items.push_back(std::move(converted_item));
     }
+    out.role_items.reserve(applied->role_items.size());
+    for (const auto& item : applied->role_items) {
+        api::CellEntitlementRoleApplyItem converted_item;
+        converted_item.role_translation = item.role_translation;
+        converted_item.subscription = item.subscription;
+        converted_item.revision = item.revision;
+        converted_item.action = item.action;
+        converted_item.world = item.world;
+        converted_item.role_name = item.role_name;
+        converted_item.principal = item.principal;
+        converted_item.grant_id = item.grant_id;
+        converted_item.status = item.status;
+        converted_item.error_code = item.error_code;
+        converted_item.unknown = item.unknown;
+        out.role_items.push_back(std::move(converted_item));
+    }
     return out;
 }
 
@@ -1581,6 +1598,32 @@ CellServiceGateway::list_entitlement_translations(
     query.after_translation = request.after_translation;
     query.reader = request.reader;
     return service_->list_entitlement_translations(query);
+}
+
+Result<entitlement::EntitlementRoleTranslationPage>
+CellServiceGateway::list_entitlement_subscription_role_translations(
+    const api::CellEntitlementSubscriptionRoleTranslationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::EntitlementSubscriptionRoleTranslationsQuery query;
+    query.tenant = request.tenant;
+    query.subscription = request.subscription;
+    query.limit = request.limit;
+    query.after_revision = request.after_revision;
+    query.reader = request.reader;
+    return service_->list_entitlement_subscription_role_translations(query);
+}
+
+Result<entitlement::EntitlementRoleTranslationPage>
+CellServiceGateway::list_entitlement_role_translations(
+    const api::CellEntitlementRoleTranslationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::EntitlementListRoleTranslationsQuery query;
+    query.tenant = request.tenant;
+    query.status = request.status;
+    query.limit = request.limit;
+    query.after_translation = request.after_translation;
+    query.reader = request.reader;
+    return service_->list_entitlement_role_translations(query);
 }
 
 } // namespace oly::app

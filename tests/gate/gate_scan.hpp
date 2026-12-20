@@ -147,6 +147,10 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/cell_svc/src/world_service.cpp", "std::lock_guard", "ID 分配短临界区"},
         {"src/cell_svc/src/world_service_impl.hpp", "std::mutex", "世界服务 ID 工厂参数声明"},
         {"src/cell_svc/src/scene_service.cpp", "std::mutex", "场景命令 ID 工厂短串行化（参数传递）"},
+        // F4++ 权益对账沿用同一 ID 工厂串行化模式：apply 用调用方传入的 id_mutex
+        // 为预算/世界翻译命令分配身份，锁只包住短分配，不持有 SQL/事务。
+        {"src/cell_svc/src/entitlement_service.cpp", "std::mutex", "权益对账命令 ID 工厂短串行化（参数传递）"},
+        {"src/cell_svc/src/entitlement_service_impl.hpp", "std::mutex", "权益服务 ID 工厂参数声明"},
         {"src/exec/include/oly/exec/session_router.hpp", "std::mutex", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         {"src/exec/src/session_router.cpp", "std::scoped_lock", "路由表写侧 COW 串行化（读侧 RCU 无锁）"},
         // Wave 1 计算池：固定 M 线程（预算表 compute_pool_size），有界队列 + 内联回退。

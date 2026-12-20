@@ -32,6 +32,10 @@ WorldCommandOutcome execute_world_command(const CellServiceOptions& options,
                                           cell::CanonicalRequest canonical,
                                           world::WorldMutation mutation);
 
+// Allocates one fresh command ULID under the service id mutex. Used by durable
+// translators that must mint a fresh, in-window command key per reconciliation attempt.
+CommandId next_command_id(UlidFactory& ids, std::mutex& id_mutex);
+
 WorldCreateOutcome execute_create_world(const CellServiceOptions& options,
                                         cell::PostgresCellStore& store,
                                         UlidFactory& ids,

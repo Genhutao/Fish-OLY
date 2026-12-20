@@ -214,13 +214,55 @@ struct EntitlementApiFixture {
 
     bj::object subscribe_body(std::string unit, PrincipalId subscriber, std::string plan,
                               std::int64_t amount, std::uint64_t period,
-                              const CommandId& command) const {
-        return bj::object{{"unit", std::move(unit)},
-                          {"subscriber", subscriber.str()},
-                          {"plan", std::move(plan)},
-                          {"grant_amount", amount},
-                          {"period_no", period},
-                          {"command", command.str()}};
+                              const CommandId& command,
+                              std::optional<world::WorldId> role_world = std::nullopt,
+                              std::string role_name = {}) const {
+        bj::object body{{"unit", std::move(unit)},
+                        {"subscriber", subscriber.str()},
+                        {"plan", std::move(plan)},
+                        {"grant_amount", amount},
+                        {"period_no", period},
+                        {"command", command.str()}};
+        if (role_world) {
+            body["role"] = bj::object{{"world", role_world->str()},
+                                      {"role_name", std::move(role_name)}};
+        }
+        return body;
+    }
+
+    std::string world_path(const world::WorldId& world_id,
+                           std::string_view suffix = {}) const {
+        return "/v1/cell/worlds/" + world_id.str() + std::string{suffix};
+    }
+
+    world::WorldId seed_world() {
+        const auto id = pg.next_id<world::WorldId>();
+        world_pg::seed_world_owner(pg, world::WorldKey{tenant, id}, owner);
+        return id;
+    }
+
+    void publish_world_role(const world::WorldId& world_id, const std::string& role_name,
+                            std::uint64_t permissions, int max_delegation_depth = 0) {
+        auto body = bj::object{{"role", role_name},
+                               {"permissions", permissions},
+                               {"max_delegation_depth", max_delegation_depth},
+                               {"command", pg.next_id<CommandId>().str()}};
+        body_at(post(world_path(world_id, "/roles"), body, "entitlement-owner-admin"), 200);
+    }
+
+    void grant_world_role(const world::WorldId& world_id, PrincipalId principal,
+                          const std::string& role_name) {
+        auto body = bj::object{{"principal", principal.str()},
+                               {"role", role_name},
+                               {"extra_permissions", 0},
+                               {"command", pg.next_id<CommandId>().str()}};
+        body_at(post(world_path(world_id, "/grants"), body, "entitlement-owner-admin"), 200);
+    }
+
+    bj::array world_grants(const world::WorldId& world_id) const {
+        auto body =
+            body_at(get(world_path(world_id, "/grants"), "entitlement-owner-read"), 200);
+        return body.at("grants").as_array();
     }
 
     static bj::object change_body(std::string plan, std::int64_t amount,
@@ -815,6 +857,13 @@ TEST_CASE("F4+ entitlement HTTP fail closed without entitlement store",
                   503, "entitlement.unavailable");
     require_error(api.get("/v1/cell/entitlement/translations", "entitlement-owner-read"),
                   503, "entitlement.unavailable");
+    require_error(api.get("/v1/cell/entitlement/role-translations",
+                          "entitlement-owner-read"),
+                  503, "entitlement.unavailable");
+    require_error(api.get("/v1/cell/entitlement/subscriptions/" +
+                              pg->next_id<CommandId>().str() + "/role-translations",
+                          "entitlement-owner-read"),
+                  503, "entitlement.unavailable");
     require_error(api.get("/v1/cell/entitlement/subscriptions/" +
                               pg->next_id<CommandId>().str(),
                           "entitlement-owner-read"),
@@ -833,4 +882,495 @@ TEST_CASE("F4+ entitlement HTTP fail closed without entitlement store",
                                               pg->next_id<CommandId>()),
                            "entitlement-owner-read"),
                   403, "insufficient_scope");
+}
+
+TEST_CASE("F4+ entitlement HTTP role binding translates to world role grants",
+          "[integration][api][cell][entitlement]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL entitlement HTTP e2e skipped");
+    EntitlementApiFixture api{*pg, true};
+    const std::string unit = "credit";
+    api.open_budget_period(unit, 1);
+
+    const auto world_a = api.seed_world();
+    const std::uint64_t read_world = 1; // world perm_read_world
+    const std::uint64_t world_manager = 1 | (1ull << 8); // read world + manage members
+    api.publish_world_role(world_a, "pro_member", read_world);
+    api.publish_world_role(world_a, "team_lead", read_world);
+
+    // ── subscribe with a role binding ───────────────────────────────────────
+    const auto subscriber = pg->next_id<PrincipalId>();
+    const auto sub_command = pg->next_id<CommandId>();
+    const auto subscribe_body = api.subscribe_body(unit, subscriber, "pro", 1000, 1,
+                                                    sub_command, world_a, "pro_member");
+    auto subscribed = body_at(
+        api.post("/v1/cell/entitlement/subscriptions", subscribe_body,
+                 "entitlement-owner-admin"),
+        201);
+    CHECK_FALSE(subscribed.at("replayed").as_bool());
+    const auto& sub_effect = effect_of(subscribed);
+    const auto& sub_json = sub_effect.at("subscription").as_object();
+    const auto subscription_id =
+        en::EntitlementSubscriptionId::from_string(jstr(sub_json.at("subscription_id")));
+    REQUIRE(subscription_id.has_value());
+    CHECK(number(sub_json.at("revision")) == 1);
+    REQUIRE(sub_json.at("role").is_object());
+    CHECK(jstr(sub_json.at("role").as_object().at("world")) == world_a.str());
+    CHECK(jstr(sub_json.at("role").as_object().at("role_name")) == "pro_member");
+    REQUIRE(sub_effect.at("role_translation").is_object());
+    const auto& role_tr = sub_effect.at("role_translation").as_object();
+    const auto expected_role_id = en::entitlement_role_translation_id_for(
+        *subscription_id, 1, en::EntitlementRoleTranslationAction::grant_role);
+    const auto expected_grant_id = en::entitlement_role_grant_id_for(expected_role_id);
+    CHECK(jstr(role_tr.at("role_translation_id")) == expected_role_id.str());
+    CHECK(number(role_tr.at("revision")) == 1);
+    CHECK(jstr(role_tr.at("action")) == "grant_role");
+    CHECK(jstr(role_tr.at("world")) == world_a.str());
+    CHECK(jstr(role_tr.at("role_name")) == "pro_member");
+    CHECK(jstr(role_tr.at("principal")) == subscriber.str());
+    CHECK(jstr(role_tr.at("grant_id")) == expected_grant_id.str());
+    CHECK(jstr(role_tr.at("status")) == "pending");
+    CHECK(api.world_grants(world_a).empty());
+    CHECK(number(api.budget_root(unit, 1).at("limit")) == 0);
+
+    // Replay returns the same committed effect, including the original role translation.
+    {
+        auto replayed = body_at(
+            api.post("/v1/cell/entitlement/subscriptions", subscribe_body,
+                     "entitlement-owner-admin"),
+            200);
+        CHECK(replayed.at("replayed").as_bool());
+        CHECK(effect_of(replayed).at("role_translation") == sub_effect.at("role_translation"));
+    }
+    // Invalid role binding shapes are rejected before any storage access.
+    {
+        auto bad = api.subscribe_body(unit, pg->next_id<PrincipalId>(), "pro", 100, 1,
+                                      pg->next_id<CommandId>());
+        bad["role"] = bj::object{{"world", world_a.str()}, {"role_name", "owner"}};
+        require_error(api.post("/v1/cell/entitlement/subscriptions", bad,
+                               "entitlement-owner-admin"),
+                      400, "validation_failed");
+        bad["role"] = bj::object{{"world", "not-a-ulid"}, {"role_name", "pro_member"}};
+        require_error(api.post("/v1/cell/entitlement/subscriptions", bad,
+                               "entitlement-owner-admin"),
+                      400, "validation_failed");
+        bad["role"] = bj::object{{"world", world_a.str()}};
+        require_error(api.post("/v1/cell/entitlement/subscriptions", bad,
+                               "entitlement-owner-admin"),
+                      400, "validation_failed");
+        bad["role"] = "pro_member";
+        require_error(api.post("/v1/cell/entitlement/subscriptions", bad,
+                               "entitlement-owner-admin"),
+                      400, "validation_failed");
+    }
+
+    // Pre-apply role translation page: one pending grant row, scope gated.
+    const std::string sub_roles_path = "/v1/cell/entitlement/subscriptions/" +
+                                       subscription_id->str() + "/role-translations";
+    {
+        require_error(api.get(sub_roles_path, "entitlement-owner-admin"), 403,
+                      "insufficient_scope");
+        auto page = body_at(api.get(sub_roles_path, "entitlement-owner-read"), 200);
+        REQUIRE(page.at("role_translations").as_array().size() == 1);
+        CHECK(jstr(page.at("role_translations").as_array()[0].as_object().at("status")) ==
+              "pending");
+        CHECK_FALSE(page.at("truncated").as_bool());
+        require_error(api.get(sub_roles_path + "?limit=0", "entitlement-owner-read"), 400,
+                      "validation_failed");
+        require_error(api.get(sub_roles_path + "?after_revision=0",
+                              "entitlement-owner-read"),
+                      400, "validation_failed");
+        require_error(
+            api.get("/v1/cell/entitlement/subscriptions/" +
+                        pg->next_id<en::EntitlementSubscriptionId>().str() +
+                        "/role-translations",
+                    "entitlement-owner-read"),
+            404, "entitlement.subscription_not_found");
+    }
+
+    // ── apply reconciles budget grant + world grant atomically per ledger ──
+    auto applied = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                    EntitlementApiFixture::apply_body(),
+                                    "entitlement-owner-admin"),
+                           200);
+    CHECK(number(applied.at("applied")) == 2);
+    CHECK(number(applied.at("blocked")) == 0);
+    CHECK(number(applied.at("unknown")) == 0);
+    {
+        const auto items = applied.at("items").as_array();
+        REQUIRE(items.size() == 2);
+        bool saw_budget = false;
+        bool saw_role = false;
+        for (const auto& raw : items) {
+            const auto& item = raw.as_object();
+            if (jstr(item.at("kind")) == "budget") {
+                saw_budget = true;
+                CHECK(jstr(item.at("action")) == "grant");
+                CHECK(jstr(item.at("status")) == "applied");
+                CHECK(item.at("budget_entry").is_string());
+            } else {
+                CHECK(jstr(item.at("kind")) == "role");
+                saw_role = true;
+                CHECK(jstr(item.at("role_translation")) == expected_role_id.str());
+                CHECK(jstr(item.at("action")) == "grant_role");
+                CHECK(jstr(item.at("world")) == world_a.str());
+                CHECK(jstr(item.at("role_name")) == "pro_member");
+                CHECK(jstr(item.at("principal")) == subscriber.str());
+                CHECK(jstr(item.at("grant_id")) == expected_grant_id.str());
+                CHECK(jstr(item.at("status")) == "applied");
+                CHECK_FALSE(item.at("unknown").as_bool());
+            }
+        }
+        CHECK(saw_budget);
+        CHECK(saw_role);
+    }
+    CHECK(number(api.budget_root(unit, 1).at("limit")) == 1000);
+    {
+        const auto grants = api.world_grants(world_a);
+        REQUIRE(grants.size() == 1);
+        const auto& grant = grants[0].as_object();
+        CHECK(jstr(grant.at("grant")) == expected_grant_id.str());
+        CHECK(jstr(grant.at("principal")) == subscriber.str());
+        CHECK(jstr(grant.at("role")) == "pro_member");
+        CHECK(jstr(grant.at("granted_by")) == api.owner.str());
+        CHECK_FALSE(grant.contains("revoked_at_ms"));
+    }
+    {
+        auto page = body_at(api.get(sub_roles_path, "entitlement-owner-read"), 200);
+        REQUIRE(page.at("role_translations").as_array().size() == 1);
+        const auto& row = page.at("role_translations").as_array()[0].as_object();
+        CHECK(jstr(row.at("status")) == "applied");
+        CHECK(row.at("applied_at_ms").is_number());
+        CHECK(jstr(row.at("error_code")).empty());
+    }
+    // A second apply has no work left.
+    {
+        auto noop = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                     EntitlementApiFixture::apply_body(),
+                                     "entitlement-owner-admin"),
+                            200);
+        CHECK(number(noop.at("applied")) == 0);
+        CHECK(noop.at("items").as_array().empty());
+    }
+
+    // ── upgrade keeps role; cancel revokes the grant ───────────────────────
+    {
+        auto upgraded = body_at(
+            api.post("/v1/cell/entitlement/subscriptions/" + subscription_id->str() +
+                         "/upgrade",
+                     EntitlementApiFixture::change_body("scale", 1500,
+                                                        pg->next_id<CommandId>()),
+                     "entitlement-owner-admin"),
+            201);
+        CHECK_FALSE(effect_of(upgraded).contains("role_translation"));
+        CHECK(jstr(effect_of(upgraded).at("subscription").as_object().at("role")
+                       .as_object().at("role_name")) == "pro_member");
+        auto delta = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                      EntitlementApiFixture::apply_body(),
+                                      "entitlement-owner-admin"),
+                             200);
+        CHECK(number(delta.at("applied")) == 1);
+        REQUIRE(delta.at("items").as_array().size() == 1);
+        CHECK(jstr(delta.at("items").as_array()[0].as_object().at("kind")) == "budget");
+        CHECK(number(api.budget_root(unit, 1).at("limit")) == 1500);
+        CHECK(api.world_grants(world_a).size() == 1);
+    }
+    // A downgrade keeps the binding and advances the revision to 3.
+    {
+        auto downgraded = body_at(
+            api.post("/v1/cell/entitlement/subscriptions/" + subscription_id->str() +
+                         "/downgrade",
+                     EntitlementApiFixture::change_body("starter", 900,
+                                                        pg->next_id<CommandId>()),
+                     "entitlement-owner-admin"),
+            201);
+        CHECK_FALSE(effect_of(downgraded).contains("role_translation"));
+        auto delta2 = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                       EntitlementApiFixture::apply_body(),
+                                       "entitlement-owner-admin"),
+                              200);
+        CHECK(number(delta2.at("applied")) == 1);
+        CHECK(number(api.budget_root(unit, 1).at("limit")) == 900);
+        CHECK(api.world_grants(world_a).size() == 1);
+    }
+    const auto cancel_command = pg->next_id<CommandId>();
+    auto cancelled = body_at(
+        api.post("/v1/cell/entitlement/subscriptions/" + subscription_id->str() + "/cancel",
+                 EntitlementApiFixture::command_body(cancel_command),
+                 "entitlement-owner-admin"),
+        201);
+    {
+        const auto& cancel_effect = effect_of(cancelled);
+        CHECK(jstr(cancel_effect.at("translation").as_object().at("action")) == "downgrade");
+        REQUIRE(cancel_effect.at("role_translation").is_object());
+        const auto& revoke = cancel_effect.at("role_translation").as_object();
+        CHECK(jstr(revoke.at("action")) == "revoke_role");
+        CHECK(jstr(revoke.at("grant_id")) == expected_grant_id.str());
+        CHECK(jstr(revoke.at("world")) == world_a.str());
+        CHECK(jstr(revoke.at("status")) == "pending");
+        // Replay returns the same revoke row.
+        auto replay = body_at(
+            api.post("/v1/cell/entitlement/subscriptions/" + subscription_id->str() +
+                         "/cancel",
+                     EntitlementApiFixture::command_body(cancel_command),
+                     "entitlement-owner-admin"),
+            200);
+        CHECK(replay.at("replayed").as_bool());
+        CHECK(effect_of(replay).at("role_translation") ==
+              cancel_effect.at("role_translation"));
+    }
+    auto applied_cancel = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                           EntitlementApiFixture::apply_body(),
+                                           "entitlement-owner-admin"),
+                                  200);
+    CHECK(number(applied_cancel.at("applied")) == 2);
+    CHECK(number(applied_cancel.at("blocked")) == 0);
+    CHECK(number(api.budget_root(unit, 1).at("limit")) == 0);
+    // The revoked grant leaves the active grant listing; the stored row keeps its
+    // one-way revocation timestamp.
+    CHECK(api.world_grants(world_a).empty());
+    {
+        world_pg::Args args;
+        args.id(api.tenant);
+        args.id(world_a);
+        args.id(expected_grant_id);
+        auto row = cell_pg::sql(pg->conn,
+            "SELECT count(*) FROM oly_cell.world_grants WHERE tenant_id = $1 "
+            "AND world_id = $2 AND grant_id = $3 AND revoked_at_ms IS NOT NULL", args);
+        CHECK(cell_pg::integer(row, 0, 0) == 1);
+    }
+
+    // ── reactivation under a new binding issues a fresh deterministic grant ─
+    const auto reactivated = body_at(
+        api.post("/v1/cell/entitlement/subscriptions",
+                 api.subscribe_body(unit, subscriber, "pro", 800, 1,
+                                    pg->next_id<CommandId>(), world_a, "team_lead"),
+                 "entitlement-owner-admin"),
+        201);
+    const auto& react_effect = effect_of(reactivated);
+    CHECK(jstr(react_effect.at("subscription").as_object().at("subscription_id")) ==
+          subscription_id->str());
+    CHECK(number(react_effect.at("subscription").as_object().at("revision")) == 5);
+    REQUIRE(react_effect.at("role_translation").is_object());
+    const auto new_role_id = en::entitlement_role_translation_id_for(
+        *subscription_id, 5, en::EntitlementRoleTranslationAction::grant_role);
+    const auto new_grant_id = en::entitlement_role_grant_id_for(new_role_id);
+    CHECK(new_grant_id != expected_grant_id);
+    CHECK(jstr(react_effect.at("role_translation").as_object().at("grant_id")) ==
+          new_grant_id.str());
+    CHECK(jstr(react_effect.at("role_translation").as_object().at("world")) ==
+          world_a.str());
+    auto applied_reactivate = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                               EntitlementApiFixture::apply_body(),
+                                               "entitlement-owner-admin"),
+                                      200);
+    CHECK(number(applied_reactivate.at("applied")) == 2);
+    CHECK(number(api.budget_root(unit, 1).at("limit")) == 800);
+    {
+        bool saw_reactivated_grant = false;
+        for (const auto& raw : api.world_grants(world_a)) {
+            const auto& grant = raw.as_object();
+            if (jstr(grant.at("grant")) == new_grant_id.str()) {
+                saw_reactivated_grant = true;
+                CHECK(jstr(grant.at("principal")) == subscriber.str());
+                CHECK(jstr(grant.at("role")) == "team_lead");
+                CHECK_FALSE(grant.contains("revoked_at_ms"));
+            }
+        }
+        CHECK(saw_reactivated_grant);
+    }
+
+    // Per-subscription role history now has three rows (grant, revoke, grant).
+    {
+        auto page = body_at(api.get(sub_roles_path, "entitlement-owner-read"), 200);
+        REQUIRE(page.at("role_translations").as_array().size() == 3);
+        CHECK(number(page.at("role_translations").as_array()[0].as_object().at(
+                  "revision")) == 1);
+        auto first = body_at(api.get(sub_roles_path + "?limit=1&after_revision=1",
+                                     "entitlement-owner-read"),
+                             200);
+        REQUIRE(first.at("role_translations").as_array().size() == 1);
+        CHECK(number(first.at("role_translations").as_array()[0].as_object().at("revision")) ==
+              4);
+    }
+
+    // ── blocked on a missing role, retried after the role is published ─────
+    const auto late_subscriber = pg->next_id<PrincipalId>();
+    {
+        auto created = body_at(
+            api.post("/v1/cell/entitlement/subscriptions",
+                     api.subscribe_body(unit, late_subscriber, "pro", 300, 1,
+                                        pg->next_id<CommandId>(), world_a, "late_role"),
+                     "entitlement-owner-admin"),
+            201);
+        CHECK(jstr(effect_of(created).at("role_translation").as_object().at("status")) ==
+              "pending");
+    }
+    {
+        auto blocked_apply = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                              EntitlementApiFixture::apply_body(),
+                                              "entitlement-owner-admin"),
+                                     200);
+        CHECK(number(blocked_apply.at("applied")) == 1);
+        CHECK(number(blocked_apply.at("blocked")) == 1);
+        CHECK(number(blocked_apply.at("unknown")) == 0);
+        REQUIRE(blocked_apply.at("items").as_array().size() == 2);
+        bool saw_blocked_role = false;
+        for (const auto& raw : blocked_apply.at("items").as_array()) {
+            const auto& item = raw.as_object();
+            if (jstr(item.at("kind")) == "role") {
+                saw_blocked_role = true;
+                CHECK(jstr(item.at("status")) == "blocked");
+                CHECK(jstr(item.at("error_code")) == "world.role_not_found");
+                CHECK(jstr(item.at("action")) == "grant_role");
+            }
+        }
+        CHECK(saw_blocked_role);
+        // The missing role produced no world grant for the late subscriber.
+        for (const auto& raw : api.world_grants(world_a)) {
+            CHECK(jstr(raw.as_object().at("principal")) != late_subscriber.str());
+        }
+    }
+    api.publish_world_role(world_a, "late_role", read_world);
+    {
+        // Normal apply skips blocked rows; retry_blocked resets and applies.
+        auto skipped = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                        EntitlementApiFixture::apply_body(),
+                                        "entitlement-owner-admin"),
+                               200);
+        CHECK(number(skipped.at("applied")) == 0);
+        CHECK(number(skipped.at("blocked")) == 0);
+        CHECK(skipped.at("items").as_array().empty());
+        auto retried = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                        EntitlementApiFixture::apply_body(8, true),
+                                        "entitlement-owner-admin"),
+                               200);
+        CHECK(number(retried.at("applied")) == 1);
+        CHECK(number(retried.at("blocked")) == 0);
+        REQUIRE(retried.at("items").as_array().size() == 1);
+        const auto& item = retried.at("items").as_array()[0].as_object();
+        CHECK(jstr(item.at("kind")) == "role");
+        CHECK(jstr(item.at("action")) == "grant_role");
+        CHECK(jstr(item.at("role_name")) == "late_role");
+        CHECK(jstr(item.at("status")) == "applied");
+        bool saw_late_grant = false;
+        for (const auto& raw : api.world_grants(world_a)) {
+            const auto& grant = raw.as_object();
+            if (jstr(grant.at("principal")) == late_subscriber.str()) {
+                saw_late_grant = true;
+                CHECK(jstr(grant.at("grant")) == jstr(item.at("grant_id")));
+                CHECK(jstr(grant.at("role")) == "late_role");
+            }
+        }
+        CHECK(saw_late_grant);
+    }
+
+    // ── blocked on missing world permission, retried after a world grant ───
+    api.grant_role(api.restricted, "operator");
+    const auto restricted_subscriber = pg->next_id<PrincipalId>();
+    const auto restricted_sub_id = [&]() {
+        auto created = body_at(
+            api.post("/v1/cell/entitlement/subscriptions",
+                     api.subscribe_body(unit, restricted_subscriber, "pro", 200, 1,
+                                        pg->next_id<CommandId>(), world_a, "pro_member"),
+                     "entitlement-limited-admin"),
+            201);
+        const auto id = en::EntitlementSubscriptionId::from_string(
+            jstr(effect_of(created).at("subscription").as_object().at("subscription_id")));
+        REQUIRE(id.has_value());
+        return *id;
+    }();
+    {
+        auto blocked_apply = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                              EntitlementApiFixture::apply_body(),
+                                              "entitlement-owner-admin"),
+                                     200);
+        CHECK(number(blocked_apply.at("applied")) == 1);
+        CHECK(number(blocked_apply.at("blocked")) == 1);
+        bool saw_permission_denied = false;
+        for (const auto& raw : blocked_apply.at("items").as_array()) {
+            const auto& item = raw.as_object();
+            if (jstr(item.at("kind")) == "role") {
+                saw_permission_denied = true;
+                CHECK(jstr(item.at("status")) == "blocked");
+                CHECK(jstr(item.at("error_code")) == "cell.permission_denied");
+                CHECK(jstr(item.at("subscription")) == restricted_sub_id.str());
+            }
+        }
+        CHECK(saw_permission_denied);
+    }
+    // The restricted actor must be able to issue a grant on behalf of the subscription,
+    // so its role needs delegation depth >= 1 (remaining_delegation after the owner grant).
+    api.publish_world_role(world_a, "world_manager", world_manager, 1);
+    api.grant_world_role(world_a, api.restricted, "world_manager");
+    {
+        auto retried = body_at(api.post("/v1/cell/entitlement/translations/apply",
+                                        EntitlementApiFixture::apply_body(8, true),
+                                        "entitlement-owner-admin"),
+                               200);
+        CHECK(number(retried.at("applied")) == 1);
+        CHECK(number(retried.at("blocked")) == 0);
+        REQUIRE(retried.at("items").as_array().size() == 1);
+        const auto& item = retried.at("items").as_array()[0].as_object();
+        CHECK(jstr(item.at("kind")) == "role");
+        CHECK(jstr(item.at("status")) == "applied");
+        bool saw_restricted_grant = false;
+        for (const auto& raw : api.world_grants(world_a)) {
+            const auto& grant = raw.as_object();
+            if (jstr(grant.at("grant")) == jstr(item.at("grant_id"))) {
+                saw_restricted_grant = true;
+                CHECK(jstr(grant.at("principal")) == restricted_subscriber.str());
+                CHECK(jstr(grant.at("role")) == "pro_member");
+                CHECK(jstr(grant.at("granted_by")) == api.restricted.str());
+            }
+        }
+        CHECK(saw_restricted_grant);
+    }
+
+    // ── global role translation page: filters, cursor and scope gates ──────
+    {
+        require_error(api.get("/v1/cell/entitlement/role-translations",
+                              "entitlement-owner-admin"),
+                      403, "insufficient_scope");
+        auto all = body_at(api.get("/v1/cell/entitlement/role-translations?limit=256",
+                                   "entitlement-owner-read"),
+                           200);
+        // Five subscription changes produced role translations: initial grant (rev1),
+        // cancel revoke (rev4), reactivation grant (rev5), late-role grant and the
+        // restricted-subscriber grant.
+        CHECK(all.at("role_translations").as_array().size() == 5);
+        CHECK_FALSE(all.at("truncated").as_bool());
+        auto applied_page = body_at(
+            api.get("/v1/cell/entitlement/role-translations?status=applied&limit=1",
+                    "entitlement-owner-read"),
+            200);
+        REQUIRE(applied_page.at("role_translations").as_array().size() == 1);
+        CHECK(applied_page.at("truncated").as_bool());
+        const auto cursor_text =
+            jstr(applied_page.at("role_translations").as_array()[0].as_object().at(
+                "role_translation_id"));
+        const auto cursor = en::EntitlementRoleTranslationId::from_string(cursor_text);
+        REQUIRE(cursor.has_value());
+        auto next = body_at(
+            api.get("/v1/cell/entitlement/role-translations?status=applied&limit=1&"
+                    "after_role_translation=" +
+                        cursor_text,
+                    "entitlement-owner-read"),
+            200);
+        REQUIRE(next.at("role_translations").as_array().size() == 1);
+        const auto next_id = en::EntitlementRoleTranslationId::from_string(
+            jstr(next.at("role_translations").as_array()[0].as_object().at(
+                "role_translation_id")));
+        REQUIRE(next_id.has_value());
+        CHECK(*next_id > *cursor);
+        require_error(api.get("/v1/cell/entitlement/role-translations?status=bogus",
+                              "entitlement-owner-read"),
+                      400, "validation_failed");
+        require_error(api.get("/v1/cell/entitlement/role-translations?limit=0",
+                              "entitlement-owner-read"),
+                      400, "validation_failed");
+        require_error(api.get("/v1/cell/entitlement/role-translations?after_role_translation=x",
+                              "entitlement-owner-read"),
+                      400, "validation_failed");
+    }
 }

@@ -35,6 +35,13 @@ public:
     virtual Result<EntitlementTranslationPage> list_translations(
         const ListEntitlementTranslationsRequest& request) = 0;
 
+    // Role projection ledger: one grant_role/revoke_role row per activating/cancelling
+    // commercial revision of a role-bound subscription.
+    virtual Result<EntitlementRoleTranslationPage> list_subscription_role_translations(
+        const ListEntitlementSubscriptionRoleTranslationsRequest& request) = 0;
+    virtual Result<EntitlementRoleTranslationPage> list_role_translations(
+        const ListEntitlementRoleTranslationsRequest& request) = 0;
+
     // Translation reconciliation: prepare selects/resets the earliest non-applied
     // translation per subscription; complete records applied evidence or a definite
     // blocked error code. Both are idempotent and safe under concurrent callers.
@@ -42,6 +49,13 @@ public:
         const PrepareEntitlementTranslationsRequest& request) = 0;
     virtual Result<EntitlementTranslationCompletion> complete_translation(
         const CompleteEntitlementTranslationRequest& request) = 0;
+
+    // Role projection reconciliation: same prepare/complete contract over the role
+    // ledger, plus world grant issue/revoke orchestration in the service layer.
+    virtual Result<EntitlementRoleTranslationBatch> prepare_role_translations(
+        const PrepareEntitlementRoleTranslationsRequest& request) = 0;
+    virtual Result<EntitlementRoleTranslationCompletion> complete_role_translation(
+        const CompleteEntitlementRoleTranslationRequest& request) = 0;
 };
 
 } // namespace oly::entitlement

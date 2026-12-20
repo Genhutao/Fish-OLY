@@ -416,6 +416,11 @@ public:
         const EntitlementSubscriptionTranslationsQuery& query);
     Result<entitlement::EntitlementTranslationPage> list_entitlement_translations(
         const EntitlementListTranslationsQuery& query);
+    Result<entitlement::EntitlementRoleTranslationPage>
+    list_entitlement_subscription_role_translations(
+        const EntitlementSubscriptionRoleTranslationsQuery& query);
+    Result<entitlement::EntitlementRoleTranslationPage> list_entitlement_role_translations(
+        const EntitlementListRoleTranslationsQuery& query);
 
 private:
     struct Impl;

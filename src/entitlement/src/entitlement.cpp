@@ -188,6 +188,22 @@ std::optional<EntitlementTranslationAction> entitlement_translation_action_from_
     return std::nullopt;
 }
 
+const char* entitlement_role_translation_action_name(
+    EntitlementRoleTranslationAction action) noexcept {
+    switch (action) {
+        case EntitlementRoleTranslationAction::grant_role: return "grant_role";
+        case EntitlementRoleTranslationAction::revoke_role: return "revoke_role";
+    }
+    return "";
+}
+
+std::optional<EntitlementRoleTranslationAction> entitlement_role_translation_action_from_name(
+    std::string_view name) noexcept {
+    if (name == "grant_role") return EntitlementRoleTranslationAction::grant_role;
+    if (name == "revoke_role") return EntitlementRoleTranslationAction::revoke_role;
+    return std::nullopt;
+}
+
 const char* entitlement_translation_status_name(EntitlementTranslationStatus status) noexcept {
     switch (status) {
         case EntitlementTranslationStatus::pending: return "pending";
@@ -236,6 +252,24 @@ std::string entitlement_source_ref(const EntitlementSubscriptionId& subscription
     return "entitlement:" + subscription.str() + ":" + std::to_string(revision);
 }
 
+EntitlementRoleTranslationId entitlement_role_translation_id_for(
+    const EntitlementSubscriptionId& subscription, std::uint64_t revision,
+    EntitlementRoleTranslationAction action) {
+    Bytes material;
+    append_text(material, "oly.entitlement.role-translation-id.v1");
+    append_bytes(material, subscription.bytes());
+    append_u64(material, revision);
+    append_text(material, entitlement_role_translation_action_name(action));
+    return EntitlementRoleTranslationId::from_bytes(first_16(sha256(material)));
+}
+
+world::GrantId entitlement_role_grant_id_for(const EntitlementRoleTranslationId& translation) {
+    Bytes material;
+    append_text(material, "oly.entitlement.role-grant-id.v1");
+    append_bytes(material, translation.bytes());
+    return world::GrantId::from_bytes(first_16(sha256(material)));
+}
+
 // ── Canonical digests ──────────────────────────────────────────────────────
 
 Result<cell::RequestDigest> digest_subscribe_entitlement(
@@ -248,6 +282,12 @@ Result<cell::RequestDigest> digest_subscribe_entitlement(
     add_text(canonical, "plan_id", request.plan_id);
     add_i64(canonical, "grant_amount", request.grant_amount);
     add_u64(canonical, "period_no", request.period_no);
+    // Only a present role binding adds canonical fields, so digests of legacy
+    // budget-only subscribe commands remain byte-identical across upgrades.
+    if (request.role_binding) {
+        add_id(canonical, "role_world", request.role_binding->world);
+        add_text(canonical, "role_name", request.role_binding->role_name);
+    }
     return cell::digest_request(request.identity.key, canonical);
 }
 
@@ -333,6 +373,11 @@ Result<void> validate_subscribe_entitlement_request(
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
         return unexpected(err("entitlement.invalid_period", "period_no must be a positive bigint"));
     }
+    if (request.role_binding) {
+        if (auto valid = validate_entitlement_role_binding(*request.role_binding); !valid) {
+            return valid;
+        }
+    }
     if (auto valid = validate_mutation(request.identity, entitlement_action_subscribe,
                                        request.tenant);
         !valid) {
@@ -416,6 +461,9 @@ Result<void> validate_entitlement_subscription_row(const EntitlementSubscription
     }
     if (sub.created_at_ms < 0 || sub.updated_at_ms < sub.created_at_ms) {
         return unexpected(err("entitlement.invalid_row", "subscription timestamps are invalid"));
+    }
+    if (sub.role) {
+        if (auto valid = validate_entitlement_role_binding(*sub.role); !valid) return valid;
     }
     return {};
 }
@@ -573,6 +621,150 @@ Result<void> validate_complete_entitlement_translation_request(
                 err("entitlement.invalid_completion",
                     "blocked completion requires a valid machine error code and no entry"));
         }
+    }
+    return {};
+}
+
+Result<void> validate_entitlement_role_binding(const EntitlementRoleBinding& binding) {
+    if (binding.world.is_nil()) {
+        return unexpected(err("entitlement.invalid_world",
+                              "role binding world must be a non-nil ULID"));
+    }
+    if (!world::valid_role_name(binding.role_name)) {
+        return unexpected(err(
+            "entitlement.invalid_role",
+            "role_name must be a lower-case world role name (not the reserved owner role)"));
+    }
+    return {};
+}
+
+Result<void> validate_entitlement_role_translation_row(
+    const EntitlementRoleTranslation& tr) {
+    if (tr.role_translation_id.is_nil() || tr.tenant.is_nil() || tr.subscription.is_nil() ||
+        tr.world.is_nil() || tr.principal.is_nil() || tr.grant_id.is_nil() ||
+        tr.actor.is_nil() || tr.command.is_nil()) {
+        return unexpected(err("entitlement.invalid_row", "role translation identity is incomplete"));
+    }
+    if (!budget::valid_budget_unit(tr.unit)) {
+        return unexpected(err("entitlement.invalid_row", "role translation unit is invalid"));
+    }
+    if (tr.revision == 0 ||
+        tr.revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("entitlement.invalid_row", "role translation revision is invalid"));
+    }
+    switch (tr.action) {
+        case EntitlementRoleTranslationAction::grant_role:
+        case EntitlementRoleTranslationAction::revoke_role:
+            break;
+        default:
+            return unexpected(
+                err("entitlement.invalid_row", "role translation action is invalid"));
+    }
+    if (!world::valid_role_name(tr.role_name)) {
+        return unexpected(err("entitlement.invalid_row", "role translation role_name is invalid"));
+    }
+    if (tr.request_digest.version != cell::request_digest_version ||
+        tr.request_digest.hash.is_nil()) {
+        return unexpected(err("entitlement.invalid_row", "role translation digest is invalid"));
+    }
+    if (tr.created_at_ms < 0 || tr.updated_at_ms < tr.created_at_ms) {
+        return unexpected(
+            err("entitlement.invalid_row", "role translation timestamps are invalid"));
+    }
+    switch (tr.status) {
+        case EntitlementTranslationStatus::pending:
+            if (!tr.error_code.empty() || tr.applied_at_ms.has_value()) {
+                return unexpected(
+                    err("entitlement.invalid_row", "pending role translation carries a result"));
+            }
+            break;
+        case EntitlementTranslationStatus::applied:
+            if (!tr.error_code.empty() || !tr.applied_at_ms.has_value() ||
+                *tr.applied_at_ms < tr.created_at_ms || *tr.applied_at_ms > tr.updated_at_ms) {
+                return unexpected(
+                    err("entitlement.invalid_row", "applied role translation lacks evidence"));
+            }
+            break;
+        case EntitlementTranslationStatus::blocked:
+            if (!valid_entitlement_error_code(tr.error_code) ||
+                tr.applied_at_ms.has_value()) {
+                return unexpected(
+                    err("entitlement.invalid_row", "blocked role translation lacks a valid code"));
+            }
+            break;
+        default:
+            return unexpected(
+                err("entitlement.invalid_row", "role translation status is invalid"));
+    }
+    return {};
+}
+
+Result<void> validate_list_entitlement_subscription_role_translations_request(
+    const ListEntitlementSubscriptionRoleTranslationsRequest& request) {
+    if (auto valid = validate_entitlement_tenant(request.tenant); !valid) return valid;
+    if (request.subscription.is_nil()) {
+        return unexpected(err("entitlement.invalid_subscription", "subscription is required"));
+    }
+    if (auto valid = validate_page(request.limit, max_entitlement_translation_page); !valid) {
+        return valid;
+    }
+    if (request.after_revision.has_value() && *request.after_revision == 0) {
+        return unexpected(err("entitlement.invalid_cursor", "after_revision must be positive"));
+    }
+    return validate_actor(request.actor);
+}
+
+Result<void> validate_list_entitlement_role_translations_request(
+    const ListEntitlementRoleTranslationsRequest& request) {
+    if (auto valid = validate_entitlement_tenant(request.tenant); !valid) return valid;
+    if (request.status.has_value()) {
+        switch (*request.status) {
+            case EntitlementTranslationStatus::pending:
+            case EntitlementTranslationStatus::applied:
+            case EntitlementTranslationStatus::blocked:
+                break;
+            default:
+                return unexpected(err("entitlement.invalid_status",
+                                      "role translation status filter is invalid"));
+        }
+    }
+    if (auto valid = validate_page(request.limit, max_entitlement_translation_page); !valid) {
+        return valid;
+    }
+    if (request.after_translation.has_value() && request.after_translation->is_nil()) {
+        return unexpected(
+            err("entitlement.invalid_cursor", "after_role_translation must be non-nil"));
+    }
+    return validate_actor(request.actor);
+}
+
+Result<void> validate_prepare_entitlement_role_translations_request(
+    const PrepareEntitlementRoleTranslationsRequest& request) {
+    if (auto valid = validate_entitlement_tenant(request.tenant); !valid) return valid;
+    if (!valid_entitlement_batch_limit(request.limit)) {
+        return unexpected(err("entitlement.invalid_page",
+                              "role translation batch limit is outside 1..32"));
+    }
+    return validate_actor(request.actor);
+}
+
+Result<void> validate_complete_entitlement_role_translation_request(
+    const CompleteEntitlementRoleTranslationRequest& request) {
+    if (auto valid = validate_entitlement_tenant(request.tenant); !valid) return valid;
+    if (request.translation.is_nil()) {
+        return unexpected(
+            err("entitlement.invalid_translation", "role translation is required"));
+    }
+    if (request.applied) {
+        if (!request.error_code.empty()) {
+            return unexpected(
+                err("entitlement.invalid_completion",
+                    "applied role completion must not carry an error code"));
+        }
+    } else if (!valid_entitlement_error_code(request.error_code)) {
+        return unexpected(
+            err("entitlement.invalid_completion",
+                "blocked role completion requires a valid machine error code"));
     }
     return {};
 }

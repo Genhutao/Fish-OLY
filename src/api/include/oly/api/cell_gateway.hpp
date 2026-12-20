@@ -842,6 +842,7 @@ struct CellEntitlementSubscribeRequest {
     std::string plan_id;
     std::int64_t grant_amount{};
     std::uint64_t period_no{};
+    std::optional<entitlement::EntitlementRoleBinding> role_binding;
     oly::PrincipalId actor;
     oly::CommandId command;
 };
@@ -908,6 +909,22 @@ struct CellEntitlementTranslationsRequest {
     oly::PrincipalId reader;
 };
 
+struct CellEntitlementSubscriptionRoleTranslationsRequest {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::uint32_t limit{entitlement::default_entitlement_translation_page};
+    std::optional<std::uint64_t> after_revision;
+    oly::PrincipalId reader;
+};
+
+struct CellEntitlementRoleTranslationsRequest {
+    cell::TenantId tenant;
+    std::optional<entitlement::EntitlementTranslationStatus> status;
+    std::uint32_t limit{entitlement::default_entitlement_translation_page};
+    std::optional<entitlement::EntitlementRoleTranslationId> after_translation;
+    oly::PrincipalId reader;
+};
+
 using CellEntitlementSubscriptionOutcome = std::variant<
     entitlement::EntitlementSubscriptionResult, cell::NotCommitted, cell::UnknownCommit>;
 
@@ -928,8 +945,25 @@ struct CellEntitlementApplyItem {
     bool unknown{};
 };
 
+struct CellEntitlementRoleApplyItem {
+    entitlement::EntitlementRoleTranslationId role_translation;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::uint64_t revision{};
+    entitlement::EntitlementRoleTranslationAction action{
+        entitlement::EntitlementRoleTranslationAction::grant_role};
+    world::WorldId world;
+    std::string role_name;
+    oly::PrincipalId principal;
+    world::GrantId grant_id;
+    entitlement::EntitlementTranslationStatus status{
+        entitlement::EntitlementTranslationStatus::pending};
+    std::string error_code;
+    bool unknown{};
+};
+
 struct CellEntitlementApplyResult {
     std::vector<CellEntitlementApplyItem> items;
+    std::vector<CellEntitlementRoleApplyItem> role_items;
     std::size_t applied{};
     std::size_t blocked{};
     std::size_t unknown{};
@@ -1343,6 +1377,17 @@ public:
         const CellEntitlementTranslationsRequest&) {
         return unexpected(
             err("cell.unsupported", "entitlement translation listing is not supported"));
+    }
+    virtual Result<entitlement::EntitlementRoleTranslationPage>
+    list_entitlement_subscription_role_translations(
+        const CellEntitlementSubscriptionRoleTranslationsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement role translation listing is not supported"));
+    }
+    virtual Result<entitlement::EntitlementRoleTranslationPage> list_entitlement_role_translations(
+        const CellEntitlementRoleTranslationsRequest&) {
+        return unexpected(
+            err("cell.unsupported", "entitlement role translation listing is not supported"));
     }
 };
 

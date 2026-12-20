@@ -81,10 +81,10 @@ struct EntitlementHarness {
         return *issued;
     }
 
-    SubscribeEntitlementRequest subscribe_request(cell::TenantId tenant,
-                                                  PrincipalId subscriber, std::string plan,
-                                                  std::int64_t amount, std::uint64_t period,
-                                                  PrincipalId actor) {
+    SubscribeEntitlementRequest subscribe_request(
+        cell::TenantId tenant, PrincipalId subscriber, std::string plan,
+        std::int64_t amount, std::uint64_t period, PrincipalId actor,
+        std::optional<EntitlementRoleBinding> role_binding = std::nullopt) {
         SubscribeEntitlementRequest request;
         request.tenant = tenant;
         request.unit = kUnit;
@@ -92,6 +92,7 @@ struct EntitlementHarness {
         request.plan_id = std::move(plan);
         request.grant_amount = amount;
         request.period_no = period;
+        request.role_binding = std::move(role_binding);
         request.identity = issue_identity(tenant, actor, entitlement_action_subscribe,
                                           new_command());
         request.digest = digest_subscribe_entitlement(request).value();
@@ -211,6 +212,58 @@ struct EntitlementHarness {
         return request;
     }
 
+    PrepareEntitlementRoleTranslationsRequest prepare_role_request(
+        cell::TenantId tenant, PrincipalId actor, std::uint32_t limit = 8,
+        bool retry_blocked = false) {
+        PrepareEntitlementRoleTranslationsRequest request;
+        request.tenant = tenant;
+        request.limit = limit;
+        request.retry_blocked = retry_blocked;
+        request.actor = actor;
+        return request;
+    }
+
+    CompleteEntitlementRoleTranslationRequest apply_role_request(
+        cell::TenantId tenant, EntitlementRoleTranslationId translation) {
+        CompleteEntitlementRoleTranslationRequest request;
+        request.tenant = tenant;
+        request.translation = translation;
+        request.applied = true;
+        return request;
+    }
+
+    CompleteEntitlementRoleTranslationRequest block_role_request(
+        cell::TenantId tenant, EntitlementRoleTranslationId translation, std::string code) {
+        CompleteEntitlementRoleTranslationRequest request;
+        request.tenant = tenant;
+        request.translation = translation;
+        request.applied = false;
+        request.error_code = std::move(code);
+        return request;
+    }
+
+    ListEntitlementSubscriptionRoleTranslationsRequest
+    list_subscription_role_translations_request(cell::TenantId tenant,
+                                                EntitlementSubscriptionId subscription,
+                                                PrincipalId actor,
+                                                std::uint32_t limit = 10) {
+        ListEntitlementSubscriptionRoleTranslationsRequest request;
+        request.tenant = tenant;
+        request.subscription = subscription;
+        request.limit = limit;
+        request.actor = actor;
+        return request;
+    }
+
+    ListEntitlementRoleTranslationsRequest list_role_translations_request(
+        cell::TenantId tenant, PrincipalId actor, std::uint32_t limit = 10) {
+        ListEntitlementRoleTranslationsRequest request;
+        request.tenant = tenant;
+        request.limit = limit;
+        request.actor = actor;
+        return request;
+    }
+
     cell::RequestDigest digest_of(const SubscribeEntitlementRequest& request) {
         return digest_subscribe_entitlement(request).value();
     }
@@ -241,18 +294,24 @@ TEST_CASE("entitlement schema gate and subscription lifecycle", "[integration][c
     if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL entitlement integration skipped");
     EntitlementHarness h(*pg);
 
-    // Migration 24 gate: row, 3 tables and 6 triggers are present.
-    auto migration = cell_pg::sql(
+    // Migration 25 gate: migration 24 row intact, role projection table + 4 tables and
+    // 8 entitlement triggers present.
+    auto migration24 = cell_pg::sql(
         pg->conn, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 24");
+    REQUIRE(PQntuples(migration24) == 1);
+    CHECK(cell_pg::text(migration24, 0, 0) == "0024_entitlement");
+    auto migration = cell_pg::sql(
+        pg->conn, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 25");
     REQUIRE(PQntuples(migration) == 1);
-    CHECK(cell_pg::text(migration, 0, 0) == "0024_entitlement");
+    CHECK(cell_pg::text(migration, 0, 0) == "0025_entitlement_roles");
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM (VALUES ('oly_cell.entitlement_subscriptions'), "
-        "('oly_cell.entitlement_translations'), ('oly_cell.entitlement_commands')) "
-        "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL") == 3);
+        "('oly_cell.entitlement_translations'), ('oly_cell.entitlement_commands'), "
+        "('oly_cell.entitlement_role_translations')) "
+        "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL") == 4);
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'entitlement_%' "
-        "AND NOT tgisinternal") == 6);
+        "AND NOT tgisinternal") == 8);
 
     const auto tenant = h.new_id<cell::TenantId>();
     const auto subscriber = h.new_id<PrincipalId>();
@@ -949,4 +1008,545 @@ TEST_CASE("entitlement direct SQL tamper rejection", "[integration][cell_pg][ent
     world_pg::expect_sql_error(
         pg->conn, "TRUNCATE oly_cell.entitlement_commands",
         "entitlement.truncate_denied");
+}
+
+TEST_CASE("entitlement role binding and translation lifecycle",
+          "[integration][cell_pg][entitlement]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL entitlement integration skipped");
+    EntitlementHarness h(*pg);
+    const auto tenant = h.new_id<cell::TenantId>();
+    const auto subscriber = h.new_id<PrincipalId>();
+    const auto actor = h.new_id<PrincipalId>();
+    const auto world_a = h.new_id<world::WorldId>();
+    const auto world_b = h.new_id<world::WorldId>();
+    const EntitlementRoleBinding binding_a{world_a, "pro_member"};
+    const EntitlementRoleBinding binding_b{world_b, "team_lead"};
+
+    auto subscribe =
+        h.subscribe_request(tenant, subscriber, "pro", 1000, 7, actor, binding_a);
+    auto created = h.store->subscribe(subscribe);
+    REQUIRE(created.has_value());
+    CHECK_FALSE(created->replayed);
+    const auto sub = created->subscription;
+    CHECK(sub.revision == 1);
+    REQUIRE(sub.role.has_value());
+    CHECK(sub.role->world == world_a);
+    CHECK(sub.role->role_name == "pro_member");
+    REQUIRE(created->role_translation.has_value());
+    const auto grant_tr = *created->role_translation;
+    CHECK(grant_tr.role_translation_id ==
+          entitlement_role_translation_id_for(sub.subscription_id, 1,
+                                              EntitlementRoleTranslationAction::grant_role));
+    CHECK(grant_tr.tenant == tenant);
+    CHECK(grant_tr.unit == kUnit);
+    CHECK(grant_tr.subscription == sub.subscription_id);
+    CHECK(grant_tr.revision == 1);
+    CHECK(grant_tr.action == EntitlementRoleTranslationAction::grant_role);
+    CHECK(grant_tr.world == world_a);
+    CHECK(grant_tr.role_name == "pro_member");
+    CHECK(grant_tr.principal == subscriber);
+    CHECK(grant_tr.grant_id == entitlement_role_grant_id_for(grant_tr.role_translation_id));
+    CHECK(grant_tr.actor == actor);
+    CHECK(grant_tr.command == subscribe.identity.key.command);
+    CHECK(grant_tr.request_digest == subscribe.digest);
+    CHECK(grant_tr.status == EntitlementTranslationStatus::pending);
+    CHECK(grant_tr.error_code.empty());
+    CHECK_FALSE(grant_tr.applied_at_ms.has_value());
+    CHECK(grant_tr.created_at_ms == sub.updated_at_ms);
+    CHECK(count_entitlement_rows(*pg, sub, "entitlement_role_translations") == 1);
+    CHECK(count_entitlement_rows(*pg, sub, "entitlement_translations") == 1);
+
+    // Replay returns the same head and original role translation.
+    {
+        auto replay = h.store->subscribe(subscribe);
+        REQUIRE(replay.has_value());
+        CHECK(replay->replayed);
+        CHECK(replay->subscription.subscription_id == sub.subscription_id);
+        REQUIRE(replay->role_translation.has_value());
+        CHECK(*replay->role_translation == grant_tr);
+    }
+    // Same command with a different role binding conflicts on the request digest.
+    {
+        auto changed = subscribe;
+        changed.role_binding = EntitlementRoleBinding{world_a, "other_role"};
+        changed.digest = h.digest_of(changed);
+        auto conflict = h.store->subscribe(changed);
+        REQUIRE_FALSE(conflict.has_value());
+        CHECK(conflict.error().code == "entitlement.identity_conflict");
+    }
+    auto got = h.store->get_subscription(h.get_request(tenant, sub.subscription_id, actor));
+    REQUIRE(got.has_value());
+    REQUIRE(got->role.has_value());
+    CHECK(got->role->world == world_a);
+    CHECK(got->role->role_name == "pro_member");
+
+    // Upgrade and downgrade keep the binding and append no role translation.
+    auto upgraded = h.store->upgrade(
+        h.upgrade_request(tenant, sub.subscription_id, "scale", 1500, actor));
+    REQUIRE(upgraded.has_value());
+    CHECK(upgraded->subscription.revision == 2);
+    CHECK_FALSE(upgraded->role_translation.has_value());
+    CHECK(upgraded->subscription.role == binding_a);
+    auto downgraded = h.store->downgrade(
+        h.downgrade_request(tenant, sub.subscription_id, "starter", 900, actor));
+    REQUIRE(downgraded.has_value());
+    CHECK(downgraded->subscription.revision == 3);
+    CHECK_FALSE(downgraded->role_translation.has_value());
+    CHECK(downgraded->subscription.role == binding_a);
+
+    // Cancellation appends a revoke translation referencing the latest grant's id.
+    auto cancel = h.cancel_request(tenant, sub.subscription_id, actor);
+    auto cancelled = h.store->cancel(cancel);
+    REQUIRE(cancelled.has_value());
+    CHECK_FALSE(cancelled->replayed);
+    CHECK(cancelled->subscription.state == EntitlementState::cancelled);
+    CHECK(cancelled->subscription.revision == 4);
+    CHECK(cancelled->subscription.role == binding_a);
+    REQUIRE(cancelled->role_translation.has_value());
+    const auto revoke_tr = *cancelled->role_translation;
+    CHECK(revoke_tr.role_translation_id ==
+          entitlement_role_translation_id_for(
+              sub.subscription_id, 4, EntitlementRoleTranslationAction::revoke_role));
+    CHECK(revoke_tr.action == EntitlementRoleTranslationAction::revoke_role);
+    CHECK(revoke_tr.revision == 4);
+    CHECK(revoke_tr.world == world_a);
+    CHECK(revoke_tr.role_name == "pro_member");
+    CHECK(revoke_tr.principal == subscriber);
+    CHECK(revoke_tr.grant_id == grant_tr.grant_id);
+    CHECK(revoke_tr.status == EntitlementTranslationStatus::pending);
+    CHECK(revoke_tr.created_at_ms == cancelled->subscription.updated_at_ms);
+    {
+        auto replay = h.store->cancel(cancel);
+        REQUIRE(replay.has_value());
+        CHECK(replay->replayed);
+        REQUIRE(replay->role_translation.has_value());
+        CHECK(*replay->role_translation == revoke_tr);
+    }
+
+    // Per-subscription role translation page is ordered by revision with keyset cursor.
+    auto sub_roles = h.store->list_subscription_role_translations(
+        h.list_subscription_role_translations_request(tenant, sub.subscription_id, actor, 10));
+    REQUIRE(sub_roles.has_value());
+    REQUIRE(sub_roles->translations.size() == 2);
+    CHECK(sub_roles->translations[0].role_translation_id == grant_tr.role_translation_id);
+    CHECK(sub_roles->translations[1].role_translation_id == revoke_tr.role_translation_id);
+    CHECK_FALSE(sub_roles->truncated);
+    auto first_page = h.store->list_subscription_role_translations(
+        h.list_subscription_role_translations_request(tenant, sub.subscription_id, actor, 1));
+    REQUIRE(first_page.has_value());
+    REQUIRE(first_page->translations.size() == 1);
+    CHECK(first_page->translations[0].revision == 1);
+    CHECK(first_page->truncated);
+    auto page_cursor =
+        h.list_subscription_role_translations_request(tenant, sub.subscription_id, actor, 1);
+    page_cursor.after_revision = 1;
+    auto second_page = h.store->list_subscription_role_translations(page_cursor);
+    REQUIRE(second_page.has_value());
+    REQUIRE(second_page->translations.size() == 1);
+    CHECK(second_page->translations[0].revision == 4);
+    CHECK_FALSE(second_page->truncated);
+
+    // Reactivation under a new binding appends a new grant translation with a fresh
+    // deterministic grant id; revisions continue monotonically.
+    auto resubscribe =
+        h.subscribe_request(tenant, subscriber, "pro", 1200, 8, actor, binding_b);
+    auto reactivated = h.store->subscribe(resubscribe);
+    REQUIRE(reactivated.has_value());
+    CHECK_FALSE(reactivated->replayed);
+    CHECK(reactivated->subscription.subscription_id == sub.subscription_id);
+    CHECK(reactivated->subscription.state == EntitlementState::active);
+    CHECK(reactivated->subscription.revision == 5);
+    REQUIRE(reactivated->subscription.role.has_value());
+    CHECK(*reactivated->subscription.role == binding_b);
+    REQUIRE(reactivated->role_translation.has_value());
+    const auto grant_tr_b = *reactivated->role_translation;
+    CHECK(grant_tr_b.action == EntitlementRoleTranslationAction::grant_role);
+    CHECK(grant_tr_b.revision == 5);
+    CHECK(grant_tr_b.world == world_b);
+    CHECK(grant_tr_b.role_name == "team_lead");
+    CHECK(grant_tr_b.grant_id ==
+          entitlement_role_grant_id_for(grant_tr_b.role_translation_id));
+    CHECK(grant_tr_b.grant_id != grant_tr.grant_id);
+
+    auto cancel_again = h.cancel_request(tenant, sub.subscription_id, actor);
+    auto cancelled_again = h.store->cancel(cancel_again);
+    REQUIRE(cancelled_again.has_value());
+    REQUIRE(cancelled_again->role_translation.has_value());
+    CHECK(cancelled_again->role_translation->action ==
+          EntitlementRoleTranslationAction::revoke_role);
+    CHECK(cancelled_again->role_translation->revision == 6);
+    CHECK(cancelled_again->role_translation->grant_id == grant_tr_b.grant_id);
+    CHECK(cancelled_again->role_translation->world == world_b);
+
+    // Reactivation without a binding clears the binding and appends no role translation.
+    auto plain_resubscribe =
+        h.subscribe_request(tenant, subscriber, "pro", 1300, 9, actor);
+    auto plain_reactivated = h.store->subscribe(plain_resubscribe);
+    REQUIRE(plain_reactivated.has_value());
+    CHECK(plain_reactivated->subscription.revision == 7);
+    CHECK_FALSE(plain_reactivated->subscription.role.has_value());
+    CHECK_FALSE(plain_reactivated->role_translation.has_value());
+    auto roles_after = h.store->list_subscription_role_translations(
+        h.list_subscription_role_translations_request(tenant, sub.subscription_id, actor, 10));
+    REQUIRE(roles_after.has_value());
+    REQUIRE(roles_after->translations.size() == 4);
+    CHECK(roles_after->translations[0].revision == 1);
+    CHECK(roles_after->translations[1].revision == 4);
+    CHECK(roles_after->translations[2].revision == 5);
+    CHECK(roles_after->translations[3].revision == 6);
+
+    // Global role translation page: tenant-scoped, status filter and identity cursor.
+    auto all_roles = h.store->list_role_translations(
+        h.list_role_translations_request(tenant, actor, 10));
+    REQUIRE(all_roles.has_value());
+    REQUIRE(all_roles->translations.size() == 4);
+    CHECK_FALSE(all_roles->truncated);
+    auto pending_only = h.list_role_translations_request(tenant, actor, 10);
+    pending_only.status = EntitlementTranslationStatus::pending;
+    auto pending = h.store->list_role_translations(pending_only);
+    REQUIRE(pending.has_value());
+    CHECK(pending->translations.size() == 4);
+    {
+        auto applied_only = h.list_role_translations_request(tenant, actor, 10);
+        applied_only.status = EntitlementTranslationStatus::applied;
+        auto applied = h.store->list_role_translations(applied_only);
+        REQUIRE(applied.has_value());
+        CHECK(applied->translations.empty());
+    }
+    auto global_first = h.store->list_role_translations(
+        h.list_role_translations_request(tenant, actor, 2));
+    REQUIRE(global_first.has_value());
+    REQUIRE(global_first->translations.size() == 2);
+    CHECK(global_first->truncated);
+    auto global_next_cursor = h.list_role_translations_request(tenant, actor, 2);
+    global_next_cursor.after_translation =
+        global_first->translations.back().role_translation_id;
+    auto global_next = h.store->list_role_translations(global_next_cursor);
+    REQUIRE(global_next.has_value());
+    REQUIRE(global_next->translations.size() == 2);
+    CHECK_FALSE(global_next->truncated);
+    CHECK(global_next->translations[0].role_translation_id >
+          global_first->translations.back().role_translation_id);
+
+    // Unknown subscription listing fails closed; invalid bindings are rejected at request
+    // validation before touching storage.
+    {
+        auto missing = h.store->list_subscription_role_translations(
+            h.list_subscription_role_translations_request(
+                tenant, h.new_id<EntitlementSubscriptionId>(), actor, 10));
+        REQUIRE_FALSE(missing.has_value());
+        CHECK(missing.error().code == "entitlement.subscription_not_found");
+    }
+    {
+        auto bad = h.subscribe_request(tenant, h.new_id<PrincipalId>(), "pro", 100, 1,
+                                       actor, EntitlementRoleBinding{world_a, "owner"});
+        auto refused = h.store->subscribe(bad);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().code == "entitlement.invalid_role");
+    }
+    {
+        auto bad = h.subscribe_request(tenant, h.new_id<PrincipalId>(), "pro", 100, 1,
+                                       actor,
+                                       EntitlementRoleBinding{world::WorldId{}, "pro_member"});
+        auto refused = h.store->subscribe(bad);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().code == "entitlement.invalid_world");
+    }
+}
+
+TEST_CASE("entitlement role translation ordering, blocking and concurrency",
+          "[integration][cell_pg][entitlement]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL entitlement integration skipped");
+    EntitlementHarness h(*pg);
+    const auto tenant = h.new_id<cell::TenantId>();
+    const auto subscriber = h.new_id<PrincipalId>();
+    const auto actor = h.new_id<PrincipalId>();
+    const auto world_id = h.new_id<world::WorldId>();
+    const EntitlementRoleBinding binding{world_id, "pro_member"};
+
+    auto created = h.store->subscribe(
+        h.subscribe_request(tenant, subscriber, "pro", 1000, 1, actor, binding));
+    REQUIRE(created.has_value());
+    const auto id = created->subscription.subscription_id;
+    REQUIRE(created->role_translation.has_value());
+    const auto grant_tr = *created->role_translation;
+    auto cancelled = h.store->cancel(h.cancel_request(tenant, id, actor));
+    REQUIRE(cancelled.has_value());
+    REQUIRE(cancelled->role_translation.has_value());
+    const auto revoke_tr = *cancelled->role_translation;
+
+    // Prepare selects only the earliest non-applied role translation per subscription.
+    auto batch = h.store->prepare_role_translations(h.prepare_role_request(tenant, actor));
+    REQUIRE(batch.has_value());
+    REQUIRE(batch->translations.size() == 1);
+    CHECK(batch->translations[0].role_translation_id == grant_tr.role_translation_id);
+    CHECK_FALSE(batch->truncated);
+
+    // Applying the revoke before its grant is rejected without touching the row.
+    {
+        auto early = h.store->complete_role_translation(
+            h.apply_role_request(tenant, revoke_tr.role_translation_id));
+        REQUIRE_FALSE(early.has_value());
+        CHECK(early.error().code == "entitlement.state_conflict");
+    }
+    {
+        auto missing = h.store->complete_role_translation(
+            h.apply_role_request(tenant, h.new_id<EntitlementRoleTranslationId>()));
+        REQUIRE_FALSE(missing.has_value());
+        CHECK(missing.error().code == "entitlement.role_translation_not_found");
+    }
+
+    // Concurrent applied completions serialize on the subscription row: exactly one
+    // applies and the other observes a faithful replay of the terminal row.
+    std::optional<Result<EntitlementRoleTranslationCompletion>> result_a;
+    std::optional<Result<EntitlementRoleTranslationCompletion>> result_b;
+    {
+        std::barrier start{2};
+        std::thread a([&] {
+            start.arrive_and_wait();
+            result_a.emplace(h.store->complete_role_translation(
+                h.apply_role_request(tenant, grant_tr.role_translation_id)));
+        });
+        std::thread b([&] {
+            start.arrive_and_wait();
+            result_b.emplace(h.store->complete_role_translation(
+                h.apply_role_request(tenant, grant_tr.role_translation_id)));
+        });
+        a.join();
+        b.join();
+    }
+    REQUIRE(result_a.has_value());
+    REQUIRE(result_b.has_value());
+    REQUIRE(result_a->has_value());
+    REQUIRE(result_b->has_value());
+    CHECK(((*result_a)->replayed != (*result_b)->replayed));
+    CHECK((*result_a)->translation.status == EntitlementTranslationStatus::applied);
+    CHECK((*result_b)->translation.status == EntitlementTranslationStatus::applied);
+    CHECK((*result_a)->translation.applied_at_ms.has_value());
+    CHECK((*result_b)->translation.applied_at_ms.has_value());
+    CHECK((*result_a)->translation.error_code.empty());
+
+    // Applied is terminal and idempotent only for applied completion.
+    {
+        auto replay = h.store->complete_role_translation(
+            h.apply_role_request(tenant, grant_tr.role_translation_id));
+        REQUIRE(replay.has_value());
+        CHECK(replay->replayed);
+        auto terminal = h.store->complete_role_translation(h.block_role_request(
+            tenant, grant_tr.role_translation_id, "world.permission_denied"));
+        REQUIRE_FALSE(terminal.has_value());
+        CHECK(terminal.error().code == "entitlement.state_conflict");
+    }
+
+    // After the grant applies, prepare advances to the matching revoke.
+    auto next = h.store->prepare_role_translations(h.prepare_role_request(tenant, actor));
+    REQUIRE(next.has_value());
+    REQUIRE(next->translations.size() == 1);
+    CHECK(next->translations[0].role_translation_id == revoke_tr.role_translation_id);
+    // A definite world rejection blocks the translation and records its machine code.
+    auto blocked = h.store->complete_role_translation(h.block_role_request(
+        tenant, revoke_tr.role_translation_id, "world.role_not_found"));
+    REQUIRE(blocked.has_value());
+    CHECK_FALSE(blocked->replayed);
+    CHECK(blocked->translation.status == EntitlementTranslationStatus::blocked);
+    CHECK(blocked->translation.error_code == "world.role_not_found");
+    CHECK_FALSE(blocked->translation.applied_at_ms.has_value());
+    {
+        auto skipped = h.store->prepare_role_translations(
+            h.prepare_role_request(tenant, actor, 8, false));
+        REQUIRE(skipped.has_value());
+        CHECK(skipped->translations.empty());
+    }
+    // retry_blocked resets blocked rows back to pending for another attempt.
+    auto retried = h.store->prepare_role_translations(
+        h.prepare_role_request(tenant, actor, 8, true));
+    REQUIRE(retried.has_value());
+    REQUIRE(retried->translations.size() == 1);
+    CHECK(retried->translations[0].role_translation_id == revoke_tr.role_translation_id);
+    CHECK(retried->translations[0].status == EntitlementTranslationStatus::pending);
+    CHECK(retried->translations[0].error_code.empty());
+    auto applied = h.store->complete_role_translation(
+        h.apply_role_request(tenant, revoke_tr.role_translation_id));
+    REQUIRE(applied.has_value());
+    CHECK_FALSE(applied->replayed);
+    CHECK(applied->translation.status == EntitlementTranslationStatus::applied);
+    {
+        auto empty = h.store->prepare_role_translations(
+            h.prepare_role_request(tenant, actor, 8, true));
+        REQUIRE(empty.has_value());
+        CHECK(empty->translations.empty());
+        CHECK_FALSE(empty->truncated);
+    }
+
+    // A blocked row that becomes the next revision may also complete directly.
+    const auto subscriber_b = h.new_id<PrincipalId>();
+    auto created_b = h.store->subscribe(h.subscribe_request(tenant, subscriber_b, "pro", 500,
+                                                            1, actor, binding));
+    REQUIRE(created_b.has_value());
+    REQUIRE(created_b->role_translation.has_value());
+    const auto tr_b = *created_b->role_translation;
+    auto blocked_b = h.store->complete_role_translation(
+        h.block_role_request(tenant, tr_b.role_translation_id, "world.permission_denied"));
+    REQUIRE(blocked_b.has_value());
+    CHECK(blocked_b->translation.status == EntitlementTranslationStatus::blocked);
+    auto applied_b = h.store->complete_role_translation(
+        h.apply_role_request(tenant, tr_b.role_translation_id));
+    REQUIRE(applied_b.has_value());
+    CHECK(applied_b->translation.status == EntitlementTranslationStatus::applied);
+    CHECK(applied_b->translation.error_code.empty());
+    CHECK(applied_b->translation.applied_at_ms.has_value());
+}
+
+TEST_CASE("entitlement role direct SQL tamper rejection",
+          "[integration][cell_pg][entitlement]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL entitlement integration skipped");
+    EntitlementHarness h(*pg);
+    const auto tenant = h.new_id<cell::TenantId>();
+    const auto subscriber = h.new_id<PrincipalId>();
+    const auto actor = h.new_id<PrincipalId>();
+    const auto world_id = h.new_id<world::WorldId>();
+    const EntitlementRoleBinding binding{world_id, "pro_member"};
+    auto subscribe = h.subscribe_request(tenant, subscriber, "pro", 1000, 1, actor, binding);
+    auto created = h.store->subscribe(subscribe);
+    REQUIRE(created.has_value());
+    const auto sub = created->subscription;
+    REQUIRE(created->role_translation.has_value());
+    const auto grant_tr = *created->role_translation;
+    auto cancelled = h.store->cancel(h.cancel_request(tenant, sub.subscription_id, actor));
+    REQUIRE(cancelled.has_value());
+    REQUIRE(cancelled->role_translation.has_value());
+    const auto revoke_tr = *cancelled->role_translation;
+
+    // DELETE and TRUNCATE are rejected by the table guards.
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(grant_tr.role_translation_id);
+        world_pg::expect_sql_error(pg->conn,
+            "DELETE FROM oly_cell.entitlement_role_translations "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_delete_denied");
+    }
+    world_pg::expect_sql_error(pg->conn,
+        "TRUNCATE oly_cell.entitlement_role_translations",
+        "entitlement.truncate_denied");
+
+    // Identity columns are immutable.
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(grant_tr.role_translation_id);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.entitlement_role_translations SET role_name = 'other_role' "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_immutable");
+    }
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(grant_tr.role_translation_id);
+        args.id(h.new_id<world::GrantId>());
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.entitlement_role_translations SET grant_id = $3 "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_immutable");
+    }
+
+    // Marking the later revoke applied while the earlier grant is still pending is
+    // rejected by the ordering guard; an applied row becomes immutable.
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(revoke_tr.role_translation_id);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.entitlement_role_translations SET status = 'applied', "
+            "error_code = NULL, applied_at_ms = created_at_ms, updated_at_ms = created_at_ms "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_order_invalid");
+    }
+    auto applied_grant = h.store->complete_role_translation(
+        h.apply_role_request(tenant, grant_tr.role_translation_id));
+    REQUIRE(applied_grant.has_value());
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(grant_tr.role_translation_id);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.entitlement_role_translations "
+            "SET error_code = 'world.role_not_found' "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_immutable");
+    }
+    // Blocked shape violations are rejected by the table CHECK constraint.
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(revoke_tr.role_translation_id);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.entitlement_role_translations SET status = 'blocked', "
+            "error_code = 'Bad Code' "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "check constraint");
+    }
+
+    // Subscription binding columns stay immutable across upgrade/progress updates.
+    {
+        Args args;
+        args.id(sub.tenant);
+        args.id(sub.subscription_id);
+        world_pg::expect_sql_error(pg->conn,
+            "UPDATE oly_cell.entitlement_subscriptions SET role_name = 'other_role' "
+            "WHERE tenant_id = $1 AND subscription_id = $2",
+            args, "entitlement.subscription_immutable");
+    }
+
+    // Inserting a grant_role row whose revision is not the head revision (cancelled head)
+    // is rejected by the role trigger.
+    {
+        Args args;
+        args.id(tenant);
+        args.id(grant_tr.role_translation_id);
+        args.id(h.new_id<EntitlementRoleTranslationId>());
+        args.integer(static_cast<std::int64_t>(sub.revision) + 1);
+        world_pg::expect_sql_error(pg->conn,
+            "INSERT INTO oly_cell.entitlement_role_translations "
+            "(tenant_id, role_translation_id, unit, subscription_id, revision, action, "
+            "world_id, role_name, principal_id, grant_id, actor_id, command_id, "
+            "request_digest, status, error_code, created_at_ms, updated_at_ms, applied_at_ms) "
+            "SELECT tenant_id, $3, unit, subscription_id, $4, 'grant_role', world_id, "
+            "role_name, principal_id, grant_id, actor_id, command_id, request_digest, "
+            "'pending', NULL, created_at_ms, updated_at_ms, NULL "
+            "FROM oly_cell.entitlement_role_translations "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_state_conflict");
+    }
+    // A revoke_role row must reference the latest grant of the subscription.
+    {
+        auto sub2_created = h.store->subscribe(h.subscribe_request(
+            tenant, h.new_id<PrincipalId>(), "pro", 600, 1, actor, binding));
+        REQUIRE(sub2_created.has_value());
+        auto sub2_cancel = h.store->cancel(
+            h.cancel_request(tenant, sub2_created->subscription.subscription_id, actor));
+        REQUIRE(sub2_cancel.has_value());
+        REQUIRE(sub2_cancel->role_translation.has_value());
+        Args args;
+        args.id(tenant);
+        args.id(sub2_cancel->role_translation->role_translation_id);
+        args.id(h.new_id<EntitlementRoleTranslationId>());
+        args.id(h.new_id<world::GrantId>());
+        world_pg::expect_sql_error(pg->conn,
+            "INSERT INTO oly_cell.entitlement_role_translations "
+            "(tenant_id, role_translation_id, unit, subscription_id, revision, action, "
+            "world_id, role_name, principal_id, grant_id, actor_id, command_id, "
+            "request_digest, status, error_code, created_at_ms, updated_at_ms, applied_at_ms) "
+            "SELECT tenant_id, $3, unit, subscription_id, revision, 'revoke_role', world_id, "
+            "role_name, principal_id, $4, actor_id, command_id, request_digest, 'pending', "
+            "NULL, created_at_ms, updated_at_ms, NULL "
+            "FROM oly_cell.entitlement_role_translations "
+            "WHERE tenant_id = $1 AND role_translation_id = $2",
+            args, "entitlement.role_translation_state_conflict");
+    }
 }

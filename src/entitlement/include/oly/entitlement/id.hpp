@@ -14,9 +14,11 @@ namespace oly::entitlement {
 
 struct TagEntitlementSubscription {};
 struct TagEntitlementTranslation {};
+struct TagEntitlementRoleTranslation {};
 
 using EntitlementSubscriptionId = UlidId<TagEntitlementSubscription>;
 using EntitlementTranslationId = UlidId<TagEntitlementTranslation>;
+using EntitlementRoleTranslationId = UlidId<TagEntitlementRoleTranslation>;
 
 // A subscription is a tenant-scoped commercial entitlement denominated in one budget
 // ledger unit. Plans are descriptive lowercase slugs carried for audit and views; they

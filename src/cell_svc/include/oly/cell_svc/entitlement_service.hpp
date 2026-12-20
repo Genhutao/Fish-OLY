@@ -36,6 +36,8 @@ struct SubscribeEntitlementCommand {
     std::string plan_id;
     std::int64_t grant_amount{};
     std::uint64_t period_no{};
+    // Optional world-role entitlement bound to the subscription activation.
+    std::optional<entitlement::EntitlementRoleBinding> role_binding;
     PrincipalId actor;
     CommandId command;
 };
@@ -106,6 +108,22 @@ struct EntitlementListTranslationsQuery {
     PrincipalId reader;
 };
 
+struct EntitlementSubscriptionRoleTranslationsQuery {
+    cell::TenantId tenant;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::uint32_t limit{entitlement::default_entitlement_translation_page};
+    std::optional<std::uint64_t> after_revision;
+    PrincipalId reader;
+};
+
+struct EntitlementListRoleTranslationsQuery {
+    cell::TenantId tenant;
+    std::optional<entitlement::EntitlementTranslationStatus> status;
+    std::uint32_t limit{entitlement::default_entitlement_translation_page};
+    std::optional<entitlement::EntitlementRoleTranslationId> after_translation;
+    PrincipalId reader;
+};
+
 // ── Apply result ────────────────────────────────────────────────────────────
 
 struct EntitlementApplyItem {
@@ -125,8 +143,31 @@ struct EntitlementApplyItem {
     bool unknown{};
 };
 
+// Role projection reconciliation item: each prepared role translation reconciles through
+// one world grant issue/revoke command with a fresh command key; success or idempotent
+// convergence (grant already exists / grant already revoked) records applied, a definite
+// rejection records blocked with the machine error code, an ambiguous world COMMIT stays
+// pending and is reported unknown.
+struct EntitlementRoleApplyItem {
+    entitlement::EntitlementRoleTranslationId role_translation;
+    entitlement::EntitlementSubscriptionId subscription;
+    std::uint64_t revision{};
+    entitlement::EntitlementRoleTranslationAction action{
+        entitlement::EntitlementRoleTranslationAction::grant_role};
+    world::WorldId world;
+    std::string role_name;
+    PrincipalId principal;
+    world::GrantId grant_id;
+    entitlement::EntitlementTranslationStatus status{
+        entitlement::EntitlementTranslationStatus::pending};
+    std::string error_code;
+    bool unknown{};
+};
+
 struct EntitlementApplyResult {
     std::vector<EntitlementApplyItem> items;
+    // Role projection items reconciled in the same call; counts below cover both ledgers.
+    std::vector<EntitlementRoleApplyItem> role_items;
     std::size_t applied{};
     std::size_t blocked{};
     std::size_t unknown{};

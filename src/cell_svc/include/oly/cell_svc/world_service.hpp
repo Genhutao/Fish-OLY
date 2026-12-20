@@ -56,6 +56,10 @@ struct IssueWorldGrantRequest {
     std::uint32_t role_revision{}; // 0 = current revision at commit time.
     world::PermissionMask extra_permissions{};
     std::optional<cell::UnixMillis> expires_at;
+    // Optional caller-chosen grant id used by durable translators that need a
+    // deterministic grant identity across independent retry command keys. Nil derives
+    // the grant id from the complete command key (the default HTTP/command path).
+    world::GrantId grant_id{};
 };
 
 struct RevokeWorldGrantRequest {

@@ -366,7 +366,12 @@ bool valid_options(const PostgresEntitlementStoreOptions& options) {
 
 constexpr const char* kSubscriptionColumns =
     "subscription_id, unit, subscriber_id, plan_id, grant_amount, period_no, state, "
-    "revision, applied_revision, created_at_ms, updated_at_ms";
+    "revision, applied_revision, created_at_ms, updated_at_ms, role_world_id, role_name";
+
+constexpr const char* kRoleTranslationColumns =
+    "role_translation_id, unit, subscription_id, revision, action, world_id, role_name, "
+    "principal_id, grant_id, actor_id, command_id, request_digest, status, error_code, "
+    "created_at_ms, updated_at_ms, applied_at_ms";
 
 constexpr const char* kTranslationColumns =
     "translation_id, unit, subscription_id, revision, action, amount, period_no, actor_id, "
@@ -393,10 +398,59 @@ Result<EntitlementSubscription> parse_subscription_row(PGresult* rows, int row,
     sub.applied_revision = u64_at(rows, row, 8);
     sub.created_at_ms = i64_at(rows, row, 9);
     sub.updated_at_ms = i64_at(rows, row, 10);
+    const auto role_world = id_at<world::WorldId>(rows, row, 11);
+    const bool role_name_null = null_at(rows, row, 12);
+    if (role_world.has_value() == role_name_null) {
+        return unexpected(storage_corruption("subscription role binding"));
+    }
+    if (role_world) {
+        sub.role = EntitlementRoleBinding{*role_world, text_at(rows, row, 12)};
+    }
     if (auto valid = validate_entitlement_subscription_row(sub); !valid) {
         return unexpected(storage_corruption(valid.error().message));
     }
     return sub;
+}
+
+Result<EntitlementRoleTranslation> parse_role_translation_row(PGresult* rows, int row,
+                                                              cell::TenantId tenant) {
+    const auto id = id_at<EntitlementRoleTranslationId>(rows, row, 0);
+    const auto subscription = id_at<EntitlementSubscriptionId>(rows, row, 2);
+    const auto action = entitlement_role_translation_action_from_name(text_at(rows, row, 4));
+    const auto world_id = id_at<world::WorldId>(rows, row, 5);
+    const auto principal = id_at<PrincipalId>(rows, row, 7);
+    const auto grant = id_at<world::GrantId>(rows, row, 8);
+    const auto actor = id_at<PrincipalId>(rows, row, 9);
+    const auto command = id_at<CommandId>(rows, row, 10);
+    const auto digest = digest_at(rows, row, 11);
+    const auto status = entitlement_translation_status_from_name(text_at(rows, row, 12));
+    if (!id || !subscription || !action || !world_id || !principal || !grant || !actor ||
+        !command || !digest || !status) {
+        return unexpected(storage_corruption("role translation identity"));
+    }
+    EntitlementRoleTranslation tr;
+    tr.role_translation_id = *id;
+    tr.tenant = tenant;
+    tr.unit = text_at(rows, row, 1);
+    tr.subscription = *subscription;
+    tr.revision = u64_at(rows, row, 3);
+    tr.action = *action;
+    tr.world = *world_id;
+    tr.role_name = text_at(rows, row, 6);
+    tr.principal = *principal;
+    tr.grant_id = *grant;
+    tr.actor = *actor;
+    tr.command = *command;
+    tr.request_digest = *digest;
+    tr.status = *status;
+    tr.error_code = null_at(rows, row, 13) ? std::string{} : text_at(rows, row, 13);
+    tr.created_at_ms = i64_at(rows, row, 14);
+    tr.updated_at_ms = i64_at(rows, row, 15);
+    tr.applied_at_ms = optional_i64_at(rows, row, 16);
+    if (auto valid = validate_entitlement_role_translation_row(tr); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return tr;
 }
 
 Result<EntitlementTranslation> parse_translation_row(PGresult* rows, int row,
@@ -528,11 +582,19 @@ Result<void> insert_subscription_row(Sql& sql, const EntitlementSubscription& su
     params.add_u64(sub.applied_revision);
     params.add_i64(sub.created_at_ms);
     params.add_i64(sub.updated_at_ms);
+    if (sub.role) {
+        params.add_id(sub.role->world);
+        params.add(sub.role->role_name);
+    } else {
+        params.add_null();
+        params.add_null();
+    }
     auto result = sql.run(
         "INSERT INTO oly_cell.entitlement_subscriptions "
         "(tenant_id, subscription_id, unit, subscriber_id, plan_id, grant_amount, period_no, "
-        "state, revision, applied_revision, created_at_ms, updated_at_ms) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "state, revision, applied_revision, created_at_ms, updated_at_ms, role_world_id, "
+        "role_name) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         params, "entitlement.subscription.insert");
     if (!result) return unexpected(result.error());
     return {};
@@ -548,10 +610,17 @@ Result<void> update_subscription_lifecycle(Sql& sql, const EntitlementSubscripti
     params.add(entitlement_state_name(sub.state));
     params.add_u64(sub.revision);
     params.add_i64(sub.updated_at_ms);
+    if (sub.role) {
+        params.add_id(sub.role->world);
+        params.add(sub.role->role_name);
+    } else {
+        params.add_null();
+        params.add_null();
+    }
     auto result = sql.run(
         "UPDATE oly_cell.entitlement_subscriptions SET plan_id = $3, grant_amount = $4, "
-        "period_no = $5, state = $6, revision = $7, updated_at_ms = $8 "
-        "WHERE tenant_id = $1 AND subscription_id = $2",
+        "period_no = $5, state = $6, revision = $7, updated_at_ms = $8, role_world_id = $9, "
+        "role_name = $10 WHERE tenant_id = $1 AND subscription_id = $2",
         params, "entitlement.subscription.update");
     if (!result) return unexpected(result.error());
     if (affected_rows(result->get()) != 1) {
@@ -618,6 +687,141 @@ Result<void> insert_translation_row(Sql& sql, const EntitlementTranslation& tr) 
     return {};
 }
 
+EntitlementRoleTranslation make_role_translation(const EntitlementSubscription& sub,
+                                                 const EntitlementRoleBinding& binding,
+                                                 EntitlementRoleTranslationAction action,
+                                                 std::uint64_t revision,
+                                                 const world::GrantId& grant,
+                                                 const cell::CommandIdentity& identity,
+                                                 const cell::RequestDigest& digest,
+                                                 std::int64_t now) {
+    EntitlementRoleTranslation tr;
+    tr.role_translation_id =
+        entitlement_role_translation_id_for(sub.subscription_id, revision, action);
+    tr.tenant = sub.tenant;
+    tr.unit = sub.unit;
+    tr.subscription = sub.subscription_id;
+    tr.revision = revision;
+    tr.action = action;
+    tr.world = binding.world;
+    tr.role_name = binding.role_name;
+    tr.principal = sub.subscriber;
+    tr.grant_id = grant;
+    tr.actor = identity.key.principal;
+    tr.command = identity.key.command;
+    tr.request_digest = digest;
+    tr.status = EntitlementTranslationStatus::pending;
+    tr.created_at_ms = now;
+    tr.updated_at_ms = now;
+    return tr;
+}
+
+Result<void> insert_role_translation_row(Sql& sql, const EntitlementRoleTranslation& tr) {
+    Params params;
+    params.add_id(tr.tenant);
+    params.add_id(tr.role_translation_id);
+    params.add(tr.unit);
+    params.add_id(tr.subscription);
+    params.add_u64(tr.revision);
+    params.add(entitlement_role_translation_action_name(tr.action));
+    params.add_id(tr.world);
+    params.add(tr.role_name);
+    params.add_id(tr.principal);
+    params.add_id(tr.grant_id);
+    params.add_id(tr.actor);
+    params.add_id(tr.command);
+    params.add_request_digest(tr.request_digest);
+    params.add(entitlement_translation_status_name(tr.status));
+    params.add_null();
+    params.add_i64(tr.created_at_ms);
+    params.add_i64(tr.updated_at_ms);
+    params.add_null();
+    auto result = sql.run(
+        "INSERT INTO oly_cell.entitlement_role_translations "
+        "(tenant_id, role_translation_id, unit, subscription_id, revision, action, "
+        "world_id, role_name, principal_id, grant_id, actor_id, command_id, request_digest, "
+        "status, error_code, created_at_ms, updated_at_ms, applied_at_ms) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, "
+        "$17, $18)",
+        params, "entitlement.role_translation.insert");
+    if (!result) return unexpected(result.error());
+    return {};
+}
+
+Result<std::optional<EntitlementRoleTranslation>> load_role_translation(
+    Sql& sql, cell::TenantId tenant, EntitlementRoleTranslationId id, bool lock) {
+    Params params;
+    params.add_id(tenant);
+    params.add_id(id);
+    const std::string statement =
+        std::string{"SELECT "} + kRoleTranslationColumns +
+        " FROM oly_cell.entitlement_role_translations WHERE tenant_id = $1 "
+        "AND role_translation_id = $2" +
+        (lock ? " FOR UPDATE" : "");
+    auto rows = sql.run(statement, params, "entitlement.role_translation.load");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<EntitlementRoleTranslation>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("role translation row count"));
+    }
+    auto parsed = parse_role_translation_row(rows->get(), 0, tenant);
+    if (!parsed) return unexpected(parsed.error());
+    return std::optional<EntitlementRoleTranslation>{std::move(*parsed)};
+}
+
+Result<std::optional<EntitlementRoleTranslation>> load_role_translation_by_revision(
+    Sql& sql, cell::TenantId tenant, EntitlementSubscriptionId subscription,
+    std::uint64_t revision) {
+    Params params;
+    params.add_id(tenant);
+    params.add_id(subscription);
+    params.add_u64(revision);
+    const std::string statement =
+        std::string{"SELECT "} + kRoleTranslationColumns +
+        " FROM oly_cell.entitlement_role_translations WHERE tenant_id = $1 "
+        "AND subscription_id = $2 AND revision = $3";
+    auto rows = sql.run(statement, params, "entitlement.role_translation.by_revision");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<EntitlementRoleTranslation>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("role translation revision row count"));
+    }
+    auto parsed = parse_role_translation_row(rows->get(), 0, tenant);
+    if (!parsed) return unexpected(parsed.error());
+    return std::optional<EntitlementRoleTranslation>{std::move(*parsed)};
+}
+
+struct LatestRoleGrant {
+    world::GrantId grant;
+    world::WorldId world;
+    std::string role_name;
+};
+
+Result<std::optional<LatestRoleGrant>> latest_role_grant(
+    Sql& sql, cell::TenantId tenant, EntitlementSubscriptionId subscription) {
+    Params params;
+    params.add_id(tenant);
+    params.add_id(subscription);
+    auto rows = sql.run(
+        "SELECT grant_id, world_id, role_name FROM oly_cell.entitlement_role_translations "
+        "WHERE tenant_id = $1 AND subscription_id = $2 AND action = 'grant_role' "
+        "ORDER BY revision DESC LIMIT 1",
+        params, "entitlement.role_translation.latest_grant");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<LatestRoleGrant>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("latest role grant row count"));
+    }
+    const auto grant = id_at<world::GrantId>(rows->get(), 0, 0);
+    const auto world_id = id_at<world::WorldId>(rows->get(), 0, 1);
+    if (!grant || !world_id) return unexpected(storage_corruption("latest role grant"));
+    LatestRoleGrant out;
+    out.grant = *grant;
+    out.world = *world_id;
+    out.role_name = text_at(rows->get(), 0, 2);
+    return std::optional<LatestRoleGrant>{std::move(out)};
+}
+
 Result<std::optional<Receipt>> lookup_receipt(Sql& sql, cell::TenantId tenant,
                                               const cell::CommandIdentity& identity,
                                               const cell::RequestDigest& digest,
@@ -682,9 +886,13 @@ Result<EntitlementSubscriptionResult> replay_result(Sql& sql, cell::TenantId ten
     auto tr = load_translation(sql, tenant, receipt.translation, false);
     if (!tr) return unexpected(tr.error());
     if (!*tr) return unexpected(replay_unavailable());
+    auto role_tr = load_role_translation_by_revision(
+        sql, tenant, receipt.subscription, (**tr).revision);
+    if (!role_tr) return unexpected(role_tr.error());
     EntitlementSubscriptionResult out;
     out.subscription = std::move(**sub);
     out.translation = std::move(**tr);
+    if (*role_tr) out.role_translation = std::move(**role_tr);
     out.replayed = true;
     return out;
 }
@@ -886,6 +1094,7 @@ struct PostgresEntitlementStore::Impl {
                     sub.grant_amount = request.grant_amount;
                     sub.period_no = request.period_no;
                     sub.state = EntitlementState::active;
+                    sub.role = request.role_binding;
                     sub.revision += 1;
                     sub.updated_at_ms = std::max(now, sub.updated_at_ms);
                     if (auto valid = validate_entitlement_subscription_row(sub); !valid) {
@@ -905,6 +1114,7 @@ struct PostgresEntitlementStore::Impl {
                     sub.state = EntitlementState::active;
                     sub.revision = 1;
                     sub.applied_revision = 0;
+                    sub.role = request.role_binding;
                     sub.created_at_ms = now;
                     sub.updated_at_ms = now;
                     if (auto valid = validate_entitlement_subscription_row(sub); !valid) {
@@ -922,12 +1132,31 @@ struct PostgresEntitlementStore::Impl {
                 }
                 auto inserted_tr = insert_translation_row(sql, tr);
                 if (!inserted_tr) return unexpected(inserted_tr.error());
+                std::optional<EntitlementRoleTranslation> role_tr;
+                if (sub.role) {
+                    const auto role_id = entitlement_role_translation_id_for(
+                        sub.subscription_id, sub.revision,
+                        EntitlementRoleTranslationAction::grant_role);
+                    const auto grant = entitlement_role_grant_id_for(role_id);
+                    auto rtr = make_role_translation(
+                        sub, *sub.role, EntitlementRoleTranslationAction::grant_role,
+                        sub.revision, grant, request.identity, request.digest,
+                        sub.updated_at_ms);
+                    if (auto valid = validate_entitlement_role_translation_row(rtr);
+                        !valid) {
+                        return unexpected(valid.error());
+                    }
+                    auto inserted_role = insert_role_translation_row(sql, rtr);
+                    if (!inserted_role) return unexpected(inserted_role.error());
+                    role_tr = std::move(rtr);
+                }
                 auto receipt_written = insert_receipt(
                     sql, tr, entitlement_action_subscribe, sub.updated_at_ms);
                 if (!receipt_written) return unexpected(receipt_written.error());
                 EntitlementSubscriptionResult result;
                 result.subscription = std::move(sub);
                 result.translation = std::move(tr);
+                result.role_translation = std::move(role_tr);
                 result.replayed = false;
                 return result;
             });
@@ -1080,12 +1309,35 @@ struct PostgresEntitlementStore::Impl {
                 }
                 auto inserted_tr = insert_translation_row(sql, tr);
                 if (!inserted_tr) return unexpected(inserted_tr.error());
+                std::optional<EntitlementRoleTranslation> role_tr;
+                if (sub.role) {
+                    auto latest = latest_role_grant(sql, sub.tenant, sub.subscription_id);
+                    if (!latest) return unexpected(latest.error());
+                    if (!*latest) {
+                        return unexpected(storage_corruption(
+                            "role-bound subscription has no grant_role translation"));
+                    }
+                    const EntitlementRoleBinding binding{(*latest)->world,
+                                                         (*latest)->role_name};
+                    auto rtr = make_role_translation(
+                        sub, binding, EntitlementRoleTranslationAction::revoke_role,
+                        sub.revision, (*latest)->grant, request.identity, request.digest,
+                        sub.updated_at_ms);
+                    if (auto valid = validate_entitlement_role_translation_row(rtr);
+                        !valid) {
+                        return unexpected(valid.error());
+                    }
+                    auto inserted_role = insert_role_translation_row(sql, rtr);
+                    if (!inserted_role) return unexpected(inserted_role.error());
+                    role_tr = std::move(rtr);
+                }
                 auto receipt_written =
                     insert_receipt(sql, tr, entitlement_action_cancel, sub.updated_at_ms);
                 if (!receipt_written) return unexpected(receipt_written.error());
                 EntitlementSubscriptionResult result;
                 result.subscription = std::move(sub);
                 result.translation = std::move(tr);
+                result.role_translation = std::move(role_tr);
                 result.replayed = false;
                 return result;
             });
@@ -1228,6 +1480,92 @@ struct PostgresEntitlementStore::Impl {
                 page.translations.reserve(static_cast<std::size_t>(take));
                 for (std::uint64_t i = 0; i < take; ++i) {
                     auto parsed = parse_translation_row(
+                        rows->get(), static_cast<int>(i), request.tenant);
+                    if (!parsed) return unexpected(parsed.error());
+                    page.translations.push_back(std::move(*parsed));
+                }
+                page.truncated = available > take;
+                return page;
+            });
+    }
+
+    // ── Role projection reads ────────────────────────────────────────────────
+
+    Result<EntitlementRoleTranslationPage> list_subscription_role_translations(
+        const ListEntitlementSubscriptionRoleTranslationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t) -> Result<EntitlementRoleTranslationPage> {
+                auto sub = load_subscription(sql, request.tenant, request.subscription, false);
+                if (!sub) return unexpected(sub.error());
+                if (!*sub) {
+                    return unexpected(err("entitlement.subscription_not_found",
+                                          "subscription does not exist"));
+                }
+                std::string statement =
+                    std::string{"SELECT "} + kRoleTranslationColumns +
+                    " FROM oly_cell.entitlement_role_translations WHERE tenant_id = $1 "
+                    "AND subscription_id = $2";
+                Params params;
+                params.add_id(request.tenant);
+                params.add_id(request.subscription);
+                int next = 3;
+                if (request.after_revision) {
+                    statement += " AND revision > $" + std::to_string(next++);
+                    params.add_u64(*request.after_revision);
+                }
+                statement += " ORDER BY revision LIMIT $" + std::to_string(next++);
+                params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+                auto rows = sql.run(statement, params, "entitlement.role_translation.list.sub");
+                if (!rows) return unexpected(rows.error());
+                const auto available = static_cast<std::uint64_t>(PQntuples(rows->get()));
+                const auto take = std::min<std::uint64_t>(available, request.limit);
+                EntitlementRoleTranslationPage page;
+                page.translations.reserve(static_cast<std::size_t>(take));
+                for (std::uint64_t i = 0; i < take; ++i) {
+                    auto parsed = parse_role_translation_row(
+                        rows->get(), static_cast<int>(i), request.tenant);
+                    if (!parsed) return unexpected(parsed.error());
+                    page.translations.push_back(std::move(*parsed));
+                }
+                page.truncated = available > take;
+                return page;
+            });
+    }
+
+    Result<EntitlementRoleTranslationPage> list_role_translations(
+        const ListEntitlementRoleTranslationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t) -> Result<EntitlementRoleTranslationPage> {
+                std::string statement =
+                    std::string{"SELECT "} + kRoleTranslationColumns +
+                    " FROM oly_cell.entitlement_role_translations WHERE tenant_id = $1";
+                Params params;
+                params.add_id(request.tenant);
+                int next = 2;
+                if (request.status) {
+                    statement += " AND status = $" + std::to_string(next++);
+                    params.add(entitlement_translation_status_name(*request.status));
+                }
+                if (request.after_translation) {
+                    statement += " AND role_translation_id > $" + std::to_string(next++);
+                    params.add_id(*request.after_translation);
+                }
+                statement += " ORDER BY role_translation_id LIMIT $" + std::to_string(next++);
+                params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+                auto rows = sql.run(statement, params, "entitlement.role_translation.list");
+                if (!rows) return unexpected(rows.error());
+                const auto available = static_cast<std::uint64_t>(PQntuples(rows->get()));
+                const auto take = std::min<std::uint64_t>(available, request.limit);
+                EntitlementRoleTranslationPage page;
+                page.translations.reserve(static_cast<std::size_t>(take));
+                for (std::uint64_t i = 0; i < take; ++i) {
+                    auto parsed = parse_role_translation_row(
                         rows->get(), static_cast<int>(i), request.tenant);
                     if (!parsed) return unexpected(parsed.error());
                     page.translations.push_back(std::move(*parsed));
@@ -1431,6 +1769,194 @@ struct PostgresEntitlementStore::Impl {
                 return completion;
             });
     }
+
+    // ── Role projection reconciliation ──────────────────────────────────────
+
+    Result<EntitlementRoleTranslationBatch> prepare_role_translations(
+        const PrepareEntitlementRoleTranslationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<EntitlementRoleTranslationBatch> {
+                Params params;
+                params.add_id(request.tenant);
+                params.add_bool(request.retry_blocked);
+                params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+                const std::string statement =
+                    std::string{"SELECT "} + kRoleTranslationColumns +
+                    " FROM oly_cell.entitlement_role_translations t WHERE t.tenant_id = $1 "
+                    "AND (t.status = 'pending' OR (t.status = 'blocked' AND $2::boolean)) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM oly_cell.entitlement_role_translations p "
+                    "WHERE p.tenant_id = t.tenant_id "
+                    "AND p.subscription_id = t.subscription_id "
+                    "AND p.revision < t.revision AND p.status <> 'applied') "
+                    "ORDER BY t.role_translation_id LIMIT $3 FOR UPDATE OF t";
+                auto rows = sql.run(statement, params,
+                                    "entitlement.role_translation.prepare");
+                if (!rows) return unexpected(rows.error());
+                const auto available = static_cast<std::uint64_t>(PQntuples(rows->get()));
+                const auto take = std::min<std::uint64_t>(available, request.limit);
+                EntitlementRoleTranslationBatch batch;
+                batch.translations.reserve(static_cast<std::size_t>(take));
+                for (std::uint64_t i = 0; i < take; ++i) {
+                    auto parsed = parse_role_translation_row(
+                        rows->get(), static_cast<int>(i), request.tenant);
+                    if (!parsed) return unexpected(parsed.error());
+                    auto tr = std::move(*parsed);
+                    if (tr.status == EntitlementTranslationStatus::blocked) {
+                        const auto updated = std::max(now, tr.updated_at_ms);
+                        Params reset;
+                        reset.add_id(tr.tenant);
+                        reset.add_id(tr.role_translation_id);
+                        reset.add_i64(updated);
+                        auto changed = sql.run(
+                            "UPDATE oly_cell.entitlement_role_translations "
+                            "SET status = 'pending', error_code = NULL, updated_at_ms = $3 "
+                            "WHERE tenant_id = $1 AND role_translation_id = $2 "
+                            "AND status = 'blocked'",
+                            reset, "entitlement.role_translation.reset");
+                        if (!changed) return unexpected(changed.error());
+                        if (affected_rows(changed->get()) != 1) {
+                            return unexpected(storage_corruption(
+                                "blocked role translation reset touched no row"));
+                        }
+                        tr.status = EntitlementTranslationStatus::pending;
+                        tr.error_code.clear();
+                        tr.updated_at_ms = updated;
+                    }
+                    batch.translations.push_back(std::move(tr));
+                }
+                batch.truncated = available > take;
+                return batch;
+            });
+    }
+
+    Result<EntitlementRoleTranslationCompletion> complete_role_translation(
+        const CompleteEntitlementRoleTranslationRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<EntitlementRoleTranslationCompletion> {
+                Params owner_params;
+                owner_params.add_id(request.tenant);
+                owner_params.add_id(request.translation);
+                auto owner_rows = sql.run(
+                    "SELECT subscription_id FROM oly_cell.entitlement_role_translations "
+                    "WHERE tenant_id = $1 AND role_translation_id = $2",
+                    owner_params, "entitlement.role_translation.owner");
+                if (!owner_rows) return unexpected(owner_rows.error());
+                if (PQntuples(owner_rows->get()) == 0) {
+                    return unexpected(err("entitlement.role_translation_not_found",
+                                          "role translation does not exist"));
+                }
+                const auto sub_id =
+                    id_at<EntitlementSubscriptionId>(owner_rows->get(), 0, 0);
+                if (!sub_id) {
+                    return unexpected(storage_corruption("role translation owner"));
+                }
+                auto loaded_sub = load_subscription(sql, request.tenant, *sub_id, true);
+                if (!loaded_sub) return unexpected(loaded_sub.error());
+                if (!*loaded_sub) {
+                    return unexpected(storage_corruption(
+                        "role translation subscription missing"));
+                }
+                auto loaded_tr =
+                    load_role_translation(sql, request.tenant, request.translation, true);
+                if (!loaded_tr) return unexpected(loaded_tr.error());
+                if (!*loaded_tr) return unexpected(replay_unavailable());
+                auto tr = std::move(**loaded_tr);
+
+                if (tr.status == EntitlementTranslationStatus::applied) {
+                    if (request.applied) {
+                        EntitlementRoleTranslationCompletion completion;
+                        completion.translation = std::move(tr);
+                        completion.replayed = true;
+                        return completion;
+                    }
+                    return unexpected(err("entitlement.state_conflict",
+                                          "applied role translation is terminal"));
+                }
+                if (request.applied) {
+                    Params earlier;
+                    earlier.add_id(tr.tenant);
+                    earlier.add_id(tr.subscription);
+                    earlier.add_u64(tr.revision);
+                    auto pending = sql.run(
+                        "SELECT 1 FROM oly_cell.entitlement_role_translations "
+                        "WHERE tenant_id = $1 AND subscription_id = $2 AND revision < $3 "
+                        "AND status <> 'applied' LIMIT 1",
+                        earlier, "entitlement.role_translation.ordering");
+                    if (!pending) return unexpected(pending.error());
+                    if (PQntuples(pending->get()) != 0) {
+                        return unexpected(err(
+                            "entitlement.state_conflict",
+                            "role translation is not the next applied revision"));
+                    }
+                    const std::int64_t applied_now = std::max(now, tr.created_at_ms);
+                    const std::int64_t updated_now =
+                        std::max({now, tr.updated_at_ms, applied_now});
+                    Params params;
+                    params.add_id(tr.tenant);
+                    params.add_id(tr.role_translation_id);
+                    params.add_i64(applied_now);
+                    params.add_i64(updated_now);
+                    auto changed = sql.run(
+                        "UPDATE oly_cell.entitlement_role_translations SET status = 'applied', "
+                        "error_code = NULL, applied_at_ms = $3, updated_at_ms = $4 "
+                        "WHERE tenant_id = $1 AND role_translation_id = $2 "
+                        "AND status <> 'applied'",
+                        params, "entitlement.role_translation.apply");
+                    if (!changed) return unexpected(changed.error());
+                    if (affected_rows(changed->get()) != 1) {
+                        return unexpected(storage_corruption(
+                            "role translation apply update touched no row"));
+                    }
+                    tr.status = EntitlementTranslationStatus::applied;
+                    tr.error_code.clear();
+                    tr.applied_at_ms = applied_now;
+                    tr.updated_at_ms = updated_now;
+                    if (auto valid = validate_entitlement_role_translation_row(tr);
+                        !valid) {
+                        return unexpected(storage_corruption(valid.error().message));
+                    }
+                    EntitlementRoleTranslationCompletion completion;
+                    completion.translation = std::move(tr);
+                    completion.replayed = false;
+                    return completion;
+                }
+                const std::int64_t updated_now = std::max(now, tr.updated_at_ms);
+                Params params;
+                params.add_id(tr.tenant);
+                params.add_id(tr.role_translation_id);
+                params.add(request.error_code);
+                params.add_i64(updated_now);
+                auto changed = sql.run(
+                    "UPDATE oly_cell.entitlement_role_translations SET status = 'blocked', "
+                    "error_code = $3, applied_at_ms = NULL, updated_at_ms = $4 "
+                    "WHERE tenant_id = $1 AND role_translation_id = $2 "
+                    "AND status <> 'applied'",
+                    params, "entitlement.role_translation.block");
+                if (!changed) return unexpected(changed.error());
+                if (affected_rows(changed->get()) != 1) {
+                    return unexpected(storage_corruption(
+                        "role translation block update touched no row"));
+                }
+                tr.status = EntitlementTranslationStatus::blocked;
+                tr.error_code = request.error_code;
+                tr.applied_at_ms.reset();
+                tr.updated_at_ms = updated_now;
+                if (auto valid = validate_entitlement_role_translation_row(tr); !valid) {
+                    return unexpected(storage_corruption(valid.error().message));
+                }
+                EntitlementRoleTranslationCompletion completion;
+                completion.translation = std::move(tr);
+                completion.replayed = false;
+                return completion;
+            });
+    }
 };
 
 // ── Public surface ──────────────────────────────────────────────────────────
@@ -1458,27 +1984,28 @@ Result<std::unique_ptr<PostgresEntitlementStore>> PostgresEntitlementStore::open
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 24");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 25");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0024_entitlement";
+                          text_at(migration->get(), 0, 0) == "0025_entitlement_roles";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("entitlement.schema_upgrade_required",
-                              "migration 0024_entitlement is required"));
+                              "migration 0025_entitlement_roles is required"));
     }
     auto tables = execute_simple(
         first,
         "SELECT count(*) FROM (VALUES "
         "('oly_cell.entitlement_subscriptions'), "
         "('oly_cell.entitlement_translations'), "
-        "('oly_cell.entitlement_commands')) "
+        "('oly_cell.entitlement_commands'), "
+        "('oly_cell.entitlement_role_translations')) "
         "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL");
     const bool complete = tables && PQntuples(tables->get()) == 1 &&
-                          i64_at(tables->get(), 0, 0) == 3;
+                          i64_at(tables->get(), 0, 0) == 4;
     if (!complete) {
         impl->close_all();
         return unexpected(err("entitlement.schema_upgrade_required",
-                              "the entitlement tables from migration 0024 are incomplete"));
+                              "the entitlement tables from migration 0025 are incomplete"));
     }
     return std::unique_ptr<PostgresEntitlementStore>(
         new PostgresEntitlementStore(std::move(impl)));
@@ -1552,6 +2079,38 @@ Result<EntitlementTranslationCompletion> PostgresEntitlementStore::complete_tran
     auto valid = validate_complete_entitlement_translation_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->complete_translation(request);
+}
+
+Result<EntitlementRoleTranslationPage>
+PostgresEntitlementStore::list_subscription_role_translations(
+    const ListEntitlementSubscriptionRoleTranslationsRequest& request) {
+    auto valid = validate_list_entitlement_subscription_role_translations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_subscription_role_translations(request);
+}
+
+Result<EntitlementRoleTranslationPage>
+PostgresEntitlementStore::list_role_translations(
+    const ListEntitlementRoleTranslationsRequest& request) {
+    auto valid = validate_list_entitlement_role_translations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_role_translations(request);
+}
+
+Result<EntitlementRoleTranslationBatch>
+PostgresEntitlementStore::prepare_role_translations(
+    const PrepareEntitlementRoleTranslationsRequest& request) {
+    auto valid = validate_prepare_entitlement_role_translations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->prepare_role_translations(request);
+}
+
+Result<EntitlementRoleTranslationCompletion>
+PostgresEntitlementStore::complete_role_translation(
+    const CompleteEntitlementRoleTranslationRequest& request) {
+    auto valid = validate_complete_entitlement_role_translation_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->complete_role_translation(request);
 }
 
 } // namespace oly::entitlement_pg
