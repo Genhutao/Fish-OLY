@@ -96,11 +96,15 @@ def tool_path_prefix(ninja, cmake):
 
 
 def pinned_command_line(script, vs, comspec, path_prefix=''):
-    """cmd.exe command line: MSVC environment, code page 65001, VSLANG, tools, then script."""
-    environment = 'call "{}" >nul && '.format(vs / VCVARS) if vs is not None else ''
+    """cmd.exe command line: tool directories on PATH, MSVC environment, code page 65001, VSLANG, script.
+
+    The PATH prefix must come before vcvars64: cmd expands %PATH% when it parses the
+    whole line, so a prefix applied afterwards would drop the directories vcvars adds.
+    """
     tools = 'set "PATH={};%PATH%" && '.format(path_prefix) if path_prefix else ''
-    return '{} /d /s /c "{}chcp 65001 >nul && set "VSLANG=1033" && {}{}"'.format(
-        comspec, environment, tools, script)
+    environment = 'call "{}" >nul && '.format(vs / VCVARS) if vs is not None else ''
+    return '{} /d /s /c "{}{}chcp 65001 >nul && set "VSLANG=1033" && {}"'.format(
+        comspec, tools, environment, script)
 
 
 def pending_steps(output):

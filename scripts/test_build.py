@@ -85,12 +85,12 @@ class ToolPathPrefix(unittest.TestCase):
 
 
 class PinnedCommandLine(unittest.TestCase):
-    def test_pins_console_then_exposes_the_tools(self):
+    def test_tools_precede_the_msvc_environment_and_the_console_pin(self):
         vs = Path('D:/VS')
         call = 'call "{}" >nul && '.format(vs / build.VCVARS)
         line = build.pinned_command_line('cmake --build', vs, 'cmd.exe', 'D:/VS/Ninja')
-        self.assertEqual(line, 'cmd.exe /d /s /c "' + call + 'chcp 65001 >nul && '
-                         'set "VSLANG=1033" && set "PATH=D:/VS/Ninja;%PATH%" && cmake --build"')
+        self.assertEqual(line, 'cmd.exe /d /s /c "set "PATH=D:/VS/Ninja;%PATH%" && ' + call
+                         + 'chcp 65001 >nul && set "VSLANG=1033" && cmake --build"')
 
     def test_without_visual_studio_keeps_the_pin(self):
         line = build.pinned_command_line('ninja -n', None, 'cmd.exe')
