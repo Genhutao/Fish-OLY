@@ -202,6 +202,10 @@ public:
         const api::CellDirectorPendingRequest& request) override;
     api::CellDirectorInjectionRecallOutcome recall_director_injection(
         const api::CellDirectorRecallInjectionRequest& request) override;
+    Result<api::CellDirectorMemoryApplyResult> apply_director_memory_translations(
+        const api::CellDirectorMemoryApplyRequest& request) override;
+    Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
+        const api::CellDirectorMemoryTranslationsRequest& request) override;
     api::CellEntitlementSubscriptionOutcome subscribe_entitlement(
         const api::CellEntitlementSubscribeRequest& request) override;
     api::CellEntitlementSubscriptionOutcome upgrade_entitlement(

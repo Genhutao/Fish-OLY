@@ -1132,6 +1132,16 @@ DirectorInjectionRecallOutcome CellService::recall_director_injection(
     return detail::execute_recall_director_injection(impl_->options, command);
 }
 
+Result<DirectorMemoryApplyResult> CellService::apply_director_memory_translations(
+    const ApplyDirectorMemoryTranslationsCommand& command) {
+    return detail::apply_director_memory_translations(impl_->options, command);
+}
+
+Result<director::DirectorMemoryTranslationPage>
+CellService::list_director_memory_translations(const DirectorMemoryTranslationsQuery& query) {
+    return detail::list_director_memory_translations(impl_->options, query);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 EntitlementSubscriptionOutcome CellService::subscribe_entitlement(

@@ -27,6 +27,11 @@ using Bytes = std::vector<std::byte>;
 constexpr std::string_view director_injection_id_domain =
     "oly.director.injection-id.v1";
 constexpr std::string_view director_recall_id_domain = "oly.director.recall-id.v1";
+constexpr std::string_view director_memory_translation_id_domain =
+    "oly.director.memory-translation-id.v1";
+constexpr std::string_view director_memory_id_domain = "oly.director.memory-id.v1";
+constexpr std::string_view director_memory_command_id_domain =
+    "oly.director.memory-command-id.v1";
 
 // ── Canonical byte helpers (length-framed, matching timeline/budget/world) ──
 
@@ -211,6 +216,24 @@ std::optional<DirectorInjectionKind> director_injection_kind_from_name(
     std::string_view name) noexcept {
     if (name == "narration") return DirectorInjectionKind::narration;
     if (name == "ambient") return DirectorInjectionKind::ambient;
+    return std::nullopt;
+}
+
+const char* director_memory_translation_status_name(
+    DirectorMemoryTranslationStatus status) noexcept {
+    switch (status) {
+        case DirectorMemoryTranslationStatus::pending: return "pending";
+        case DirectorMemoryTranslationStatus::applied: return "applied";
+        case DirectorMemoryTranslationStatus::blocked: return "blocked";
+    }
+    return "";
+}
+
+std::optional<DirectorMemoryTranslationStatus>
+director_memory_translation_status_from_name(std::string_view name) noexcept {
+    if (name == "pending") return DirectorMemoryTranslationStatus::pending;
+    if (name == "applied") return DirectorMemoryTranslationStatus::applied;
+    if (name == "blocked") return DirectorMemoryTranslationStatus::blocked;
     return std::nullopt;
 }
 
@@ -992,6 +1015,170 @@ Result<void> validate_list_director_pending_request(const ListDirectorPendingReq
     if (auto valid = validate_page_limit(request.limit); !valid) return valid;
     if (auto valid = validate_cursor(request.after_turn_seq); !valid) return valid;
     return validate_cursor(request.after_injection_seq);
+}
+
+// ── Injection -> memory translation (F5++++) ────────────────────────────────
+
+namespace {
+
+bool valid_director_memory_error_code(std::string_view code) {
+    if (code.empty() || code.size() > max_director_memory_error_code) return false;
+    for (const char c : code) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+DirectorMemoryTranslationId director_memory_translation_id_for(
+    const DirectorInjectionId& injection_id) {
+    Bytes material;
+    append_text(material, director_memory_translation_id_domain);
+    append_bytes(material, injection_id.bytes());
+    return DirectorMemoryTranslationId::from_bytes(first_16(sha256(material)));
+}
+
+MemoryId director_memory_id_for(const DirectorMemoryTranslationId& translation_id) {
+    Bytes material;
+    append_text(material, director_memory_id_domain);
+    append_bytes(material, translation_id.bytes());
+    return MemoryId::from_bytes(first_16(sha256(material)));
+}
+
+CommandId director_memory_command_id_for(const DirectorMemoryTranslationId& translation_id,
+                                         const CommandId& injection_command) {
+    Ulid::Bytes bytes{};
+    const auto& command_bytes = injection_command.bytes();
+    std::copy_n(command_bytes.begin(), 6, bytes.begin());
+    Bytes material;
+    append_text(material, director_memory_command_id_domain);
+    append_bytes(material, translation_id.bytes());
+    append_bytes(material, command_bytes);
+    const auto hash = sha256(material);
+    std::copy_n(hash.bytes.begin(), 10, bytes.begin() + 6);
+    return CommandId::from_bytes(bytes);
+}
+
+Result<void> validate_director_memory_translation(
+    const DirectorMemoryTranslation& translation) {
+    auto invalid = [](std::string_view message) {
+        return unexpected(err("director.invalid_memory_translation",
+                              std::string{message}));
+    };
+    if (auto valid = validate_director_scope(translation.scope); !valid) {
+        return invalid(valid.error().message);
+    }
+    if (auto valid = validate_director_session(translation.session); !valid) {
+        return invalid(valid.error().message);
+    }
+    if (translation.translation_id.is_nil() || translation.injection_id.is_nil() ||
+        translation.memory.is_nil() || translation.owner.is_nil() ||
+        translation.command.is_nil() || translation.memory_command.is_nil()) {
+        return invalid("translation identifiers are required");
+    }
+    if (translation.injection_seq == 0 ||
+        translation.injection_seq > max_director_counter) {
+        return invalid("injection sequence is out of range");
+    }
+    if (!valid_kind(translation.kind)) return invalid("unsupported injection kind");
+    if (translation.translation_id !=
+            director_memory_translation_id_for(translation.injection_id) ||
+        translation.memory != director_memory_id_for(translation.translation_id) ||
+        translation.memory_command !=
+            director_memory_command_id_for(translation.translation_id, translation.command)) {
+        return invalid("deterministic translation identities do not match");
+    }
+    if (translation.created_at_ms < 0 ||
+        translation.updated_at_ms < translation.created_at_ms) {
+        return invalid("translation timestamps are invalid");
+    }
+    switch (translation.status) {
+        case DirectorMemoryTranslationStatus::pending:
+            if (!translation.error_code.empty() || translation.candidate_revision.has_value() ||
+                translation.applied_at_ms.has_value()) {
+                return invalid("pending translation carries terminal evidence");
+            }
+            break;
+        case DirectorMemoryTranslationStatus::blocked:
+            if (!valid_director_memory_error_code(translation.error_code) ||
+                translation.candidate_revision.has_value() ||
+                translation.applied_at_ms.has_value()) {
+                return invalid("blocked translation requires only a bounded error code");
+            }
+            break;
+        case DirectorMemoryTranslationStatus::applied:
+            if (!translation.error_code.empty() ||
+                !translation.candidate_revision.has_value() ||
+                *translation.candidate_revision == 0 ||
+                *translation.candidate_revision > max_director_counter ||
+                !translation.applied_at_ms.has_value() ||
+                *translation.applied_at_ms < translation.created_at_ms ||
+                *translation.applied_at_ms > translation.updated_at_ms) {
+                return invalid("applied translation requires candidate revision evidence");
+            }
+            break;
+        default:
+            return invalid("unknown translation status");
+    }
+    return {};
+}
+
+Result<void> validate_list_director_memory_translations_request(
+    const ListDirectorMemoryTranslationsRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (auto valid = validate_reader(request.reader); !valid) return valid;
+    if (request.limit == 0 || request.limit > max_director_page_rows) {
+        return unexpected(err("director.invalid_page", "page limit is outside 1..maximum"));
+    }
+    if (request.after_translation.has_value() && request.after_translation->is_nil()) {
+        return unexpected(err("director.invalid_cursor",
+                              "cursor must be a non-nil translation id"));
+    }
+    return {};
+}
+
+Result<void> validate_prepare_director_memory_translations_request(
+    const PrepareDirectorMemoryTranslationsRequest& request) {
+    if (request.tenant.is_nil()) {
+        return unexpected(err("director.invalid_scope", "tenant is required"));
+    }
+    if (request.actor.is_nil()) {
+        return unexpected(err("director.invalid_actor", "authenticated actor is required"));
+    }
+    if (request.limit == 0 || request.limit > max_director_memory_translation_batch) {
+        return unexpected(err("director.invalid_page",
+                              "batch limit is outside 1..maximum"));
+    }
+    return {};
+}
+
+Result<void> validate_complete_director_memory_translation_request(
+    const CompleteDirectorMemoryTranslationRequest& request) {
+    if (request.tenant.is_nil()) {
+        return unexpected(err("director.invalid_scope", "tenant is required"));
+    }
+    if (request.translation.is_nil()) {
+        return unexpected(err("director.invalid_translation",
+                              "translation id is required"));
+    }
+    if (request.applied) {
+        if (!request.candidate_revision.has_value() ||
+            *request.candidate_revision == 0 ||
+            *request.candidate_revision > max_director_counter ||
+            !request.error_code.empty()) {
+            return unexpected(err("director.invalid_completion",
+                                  "applied completion requires only a candidate revision"));
+        }
+    } else if (request.candidate_revision.has_value() ||
+               !valid_director_memory_error_code(request.error_code)) {
+        return unexpected(err("director.invalid_completion",
+                              "blocked completion requires only a bounded error code"));
+    }
+    return {};
 }
 
 } // namespace oly::director

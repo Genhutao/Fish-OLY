@@ -1240,3 +1240,251 @@ TEST_CASE("Director injection recall binds one injection, apart from timeline re
     bad_row.created_at_ms = -1;
     check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
 }
+
+namespace {
+
+DirectorMemoryTranslation memory_translation() {
+    DirectorMemoryTranslation translation;
+    translation.injection_id = injection_a();
+    translation.translation_id = director_memory_translation_id_for(translation.injection_id);
+    translation.scope = scope_a();
+    translation.session = session_a();
+    translation.injection_seq = 3;
+    translation.kind = DirectorInjectionKind::narration;
+    translation.owner = principal_a();
+    translation.memory = director_memory_id_for(translation.translation_id);
+    translation.command = command_a();
+    translation.digest = digest_fill(0xcdu);
+    translation.memory_command =
+        director_memory_command_id_for(translation.translation_id, translation.command);
+    translation.status = DirectorMemoryTranslationStatus::pending;
+    translation.created_at_ms = 100;
+    translation.updated_at_ms = 100;
+    return translation;
+}
+
+} // namespace
+
+TEST_CASE("Director memory translations derive deterministic ids and validate rows",
+          "[director]") {
+    CHECK(std::string_view{director_memory_translation_status_name(
+              DirectorMemoryTranslationStatus::pending)} == "pending");
+    CHECK(director_memory_translation_status_from_name("applied") ==
+          DirectorMemoryTranslationStatus::applied);
+    CHECK(director_memory_translation_status_from_name("blocked") ==
+          DirectorMemoryTranslationStatus::blocked);
+    CHECK_FALSE(director_memory_translation_status_from_name("other").has_value());
+
+    const auto injection = injection_a();
+    const auto translation = director_memory_translation_id_for(injection);
+    const auto memory = director_memory_id_for(translation);
+    CHECK_FALSE(translation.is_nil());
+    CHECK_FALSE(memory.is_nil());
+    CHECK(translation == director_memory_translation_id_for(injection));
+    CHECK(memory == director_memory_id_for(translation));
+    CHECK(translation != director_memory_translation_id_for(
+                            make_id<DirectorInjectionId>(0x799)));
+    CHECK(memory != director_memory_id_for(director_memory_translation_id_for(
+                            make_id<DirectorInjectionId>(0x799))));
+    // Deterministic memory command keeps the injected command timestamp prefix (first
+    // six bytes) and derives the remaining ten bytes from the translation and command.
+    const auto memory_command = director_memory_command_id_for(translation, command_a());
+    CHECK(memory_command == director_memory_command_id_for(translation, command_a()));
+    for (std::size_t i = 0; i < 6; ++i) {
+        CHECK(memory_command.bytes()[i] == command_a().bytes()[i]);
+    }
+    CHECK(memory_command != director_memory_command_id_for(translation, command_b()));
+    CHECK(memory_command != director_memory_command_id_for(
+                                director_memory_translation_id_for(
+                                    make_id<DirectorInjectionId>(0x798)),
+                                command_a()));
+
+    const auto valid = memory_translation();
+    REQUIRE(validate_director_memory_translation(valid).has_value());
+
+    auto applied = valid;
+    applied.status = DirectorMemoryTranslationStatus::applied;
+    applied.candidate_revision = 2;
+    applied.applied_at_ms = 150;
+    applied.updated_at_ms = 200;
+    REQUIRE(validate_director_memory_translation(applied).has_value());
+
+    auto blocked = valid;
+    blocked.status = DirectorMemoryTranslationStatus::blocked;
+    blocked.error_code = "memory.invalid_content";
+    blocked.updated_at_ms = 120;
+    REQUIRE(validate_director_memory_translation(blocked).has_value());
+
+    auto bad = valid;
+    bad.translation_id = DirectorMemoryTranslationId{};
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.injection_id = make_id<DirectorInjectionId>(0x799);
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.memory = make_id<MemoryId>(0x799);
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.memory_command = command_b();
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.owner = PrincipalId{};
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.injection_seq = 0;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.created_at_ms = -1;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.updated_at_ms = 50;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.status = DirectorMemoryTranslationStatus::applied;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = valid;
+    bad.error_code = "memory.invalid_content";
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = blocked;
+    bad.error_code = "Memory.Invalid";
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = blocked;
+    bad.error_code = std::string(97, 'a');
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = applied;
+    bad.error_code = "memory.failed";
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = applied;
+    bad.candidate_revision = 0;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = applied;
+    bad.applied_at_ms = 250;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+    bad = applied;
+    bad.applied_at_ms = 50;
+    check_error(validate_director_memory_translation(bad),
+                "director.invalid_memory_translation");
+}
+
+TEST_CASE("Director memory translation requests validate shape and bounds", "[director]") {
+    ListDirectorMemoryTranslationsRequest list;
+    list.scope = scope_a();
+    list.session = session_a();
+    list.reader = principal_a();
+    REQUIRE(validate_list_director_memory_translations_request(list).has_value());
+    CHECK(list.limit == default_director_memory_translation_page);
+    list.status = DirectorMemoryTranslationStatus::blocked;
+    list.limit = max_director_page_rows;
+    list.after_translation = director_memory_translation_id_for(injection_a());
+    REQUIRE(validate_list_director_memory_translations_request(list).has_value());
+    auto bad_list = list;
+    bad_list.limit = 0;
+    check_error(validate_list_director_memory_translations_request(bad_list),
+                "director.invalid_page");
+    bad_list = list;
+    bad_list.limit = max_director_page_rows + 1;
+    check_error(validate_list_director_memory_translations_request(bad_list),
+                "director.invalid_page");
+    bad_list = list;
+    bad_list.after_translation = DirectorMemoryTranslationId{};
+    check_error(validate_list_director_memory_translations_request(bad_list),
+                "director.invalid_cursor");
+    bad_list = list;
+    bad_list.reader = PrincipalId{};
+    check_error(validate_list_director_memory_translations_request(bad_list),
+                "director.invalid_reader");
+    bad_list = list;
+    bad_list.session = SessionId{};
+    check_error(validate_list_director_memory_translations_request(bad_list),
+                "director.invalid_session");
+    bad_list = list;
+    bad_list.scope.world = world::WorldId{};
+    check_error(validate_list_director_memory_translations_request(bad_list),
+                "director.invalid_scope");
+
+    PrepareDirectorMemoryTranslationsRequest prepare;
+    prepare.tenant = tenant_a();
+    prepare.actor = principal_a();
+    REQUIRE(validate_prepare_director_memory_translations_request(prepare).has_value());
+    CHECK(prepare.limit == max_director_memory_translation_batch);
+    prepare.limit = max_director_memory_translation_batch;
+    prepare.retry_blocked = true;
+    REQUIRE(validate_prepare_director_memory_translations_request(prepare).has_value());
+    auto bad_prepare = prepare;
+    bad_prepare.limit = 0;
+    check_error(validate_prepare_director_memory_translations_request(bad_prepare),
+                "director.invalid_page");
+    bad_prepare = prepare;
+    bad_prepare.limit = max_director_memory_translation_batch + 1;
+    check_error(validate_prepare_director_memory_translations_request(bad_prepare),
+                "director.invalid_page");
+    bad_prepare = prepare;
+    bad_prepare.tenant = cell::TenantId{};
+    check_error(validate_prepare_director_memory_translations_request(bad_prepare),
+                "director.invalid_scope");
+    bad_prepare = prepare;
+    bad_prepare.actor = PrincipalId{};
+    check_error(validate_prepare_director_memory_translations_request(bad_prepare),
+                "director.invalid_actor");
+
+    CompleteDirectorMemoryTranslationRequest complete;
+    complete.tenant = tenant_a();
+    complete.translation = director_memory_translation_id_for(injection_a());
+    complete.applied = true;
+    complete.candidate_revision = 1;
+    REQUIRE(validate_complete_director_memory_translation_request(complete).has_value());
+    complete.applied = false;
+    complete.candidate_revision.reset();
+    complete.error_code = "memory.invalid_content";
+    REQUIRE(validate_complete_director_memory_translation_request(complete).has_value());
+    auto bad_complete = complete;
+    bad_complete.error_code.clear();
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_completion");
+    bad_complete = complete;
+    bad_complete.error_code = "Bad.Code";
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_completion");
+    bad_complete = complete;
+    bad_complete.candidate_revision = 2;
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_completion");
+    bad_complete = complete;
+    bad_complete.translation = DirectorMemoryTranslationId{};
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_translation");
+    bad_complete = complete;
+    bad_complete.tenant = cell::TenantId{};
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_scope");
+    bad_complete = complete;
+    bad_complete.applied = true;
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_completion");
+    bad_complete = complete;
+    bad_complete.applied = true;
+    bad_complete.candidate_revision = 0;
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_completion");
+    bad_complete = complete;
+    bad_complete.applied = true;
+    bad_complete.candidate_revision = 3;
+    bad_complete.error_code = "memory.failed";
+    check_error(validate_complete_director_memory_translation_request(bad_complete),
+                "director.invalid_completion");
+}

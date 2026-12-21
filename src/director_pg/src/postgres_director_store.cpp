@@ -147,6 +147,7 @@ public:
     }
     void add_i64(std::int64_t value) { add(std::to_string(value)); }
     void add_u64(std::uint64_t value) { add(std::to_string(value)); }
+    void add_bool(bool value) { add(value ? "true" : "false"); }
     void add_null() { values_.push_back(nullptr); }
     template <typename Id>
     void add_id(const Id& id) {
@@ -761,6 +762,98 @@ Result<void> insert_injection(Sql& sql, const DirectorInjection& injection) {
         " actor_id, command_id, request_digest, created_at_ms) "
         "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         params, "director.injection.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+constexpr const char* kMemoryTranslationColumns =
+    "tenant_id, world_id, session_id, injection_seq, translation_id, injection_id, "
+    "memory_id, owner_id, kind, command_id, request_digest, memory_command_id, status, "
+    "candidate_revision, error_code, created_at_ms, updated_at_ms, applied_at_ms";
+// Same projection qualified for the tenant-wide prepare join (t + immutable injection).
+constexpr const char* kMemoryTranslationColumnsT =
+    "t.tenant_id, t.world_id, t.session_id, t.injection_seq, t.translation_id, "
+    "t.injection_id, t.memory_id, t.owner_id, t.kind, t.command_id, t.request_digest, "
+    "t.memory_command_id, t.status, t.candidate_revision, t.error_code, "
+    "t.created_at_ms, t.updated_at_ms, t.applied_at_ms";
+
+Result<DirectorMemoryTranslation> parse_memory_translation_row(PGresult* rows, int row) {
+    const auto tenant = id_at<cell::TenantId>(rows, row, 0);
+    const auto world = id_at<world::WorldId>(rows, row, 1);
+    const auto session = id_at<SessionId>(rows, row, 2);
+    const auto translation_id = id_at<DirectorMemoryTranslationId>(rows, row, 4);
+    const auto injection_id = id_at<DirectorInjectionId>(rows, row, 5);
+    const auto memory = id_at<MemoryId>(rows, row, 6);
+    const auto owner = id_at<PrincipalId>(rows, row, 7);
+    const auto kind = director_injection_kind_from_name(text_at(rows, row, 8));
+    const auto command = id_at<CommandId>(rows, row, 9);
+    const auto digest = digest_at(rows, row, 10);
+    const auto memory_command = id_at<CommandId>(rows, row, 11);
+    const auto status =
+        director_memory_translation_status_from_name(text_at(rows, row, 12));
+    if (!tenant || !world || !session || !translation_id || !injection_id || !memory ||
+        !owner || !kind || !command || !digest || !memory_command || !status) {
+        return unexpected(
+            storage_corruption("director memory translation identifiers"));
+    }
+    DirectorMemoryTranslation translation;
+    translation.scope = DirectorScope{*tenant, *world};
+    translation.session = *session;
+    translation.injection_seq = u64_at(rows, row, 3);
+    translation.translation_id = *translation_id;
+    translation.injection_id = *injection_id;
+    translation.memory = *memory;
+    translation.owner = *owner;
+    translation.kind = *kind;
+    translation.command = *command;
+    translation.digest = *digest;
+    translation.memory_command = *memory_command;
+    translation.status = *status;
+    if (!null_at(rows, row, 13)) {
+        const auto revision = i64_at(rows, row, 13);
+        if (revision <= 0) {
+            return unexpected(storage_corruption("memory translation revision"));
+        }
+        translation.candidate_revision = static_cast<std::uint64_t>(revision);
+    }
+    translation.error_code =
+        null_at(rows, row, 14) ? std::string{} : text_at(rows, row, 14);
+    translation.created_at_ms = i64_at(rows, row, 15);
+    translation.updated_at_ms = i64_at(rows, row, 16);
+    translation.applied_at_ms = optional_i64_at(rows, row, 17);
+    if (auto valid = validate_director_memory_translation(translation); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return translation;
+}
+
+Result<void> insert_memory_translation(Sql& sql,
+                                       const DirectorMemoryTranslation& translation) {
+    Params params;
+    params.add_id(translation.scope.tenant);
+    params.add_id(translation.scope.world);
+    params.add_id(translation.session);
+    params.add_u64(translation.injection_seq);
+    params.add_id(translation.translation_id);
+    params.add_id(translation.injection_id);
+    params.add_id(translation.memory);
+    params.add_id(translation.owner);
+    params.add(std::string{director_injection_kind_name(translation.kind)});
+    params.add_id(translation.command);
+    params.add_request_digest(translation.digest);
+    params.add_id(translation.memory_command);
+    params.add(std::string{
+        director_memory_translation_status_name(translation.status)});
+    params.add_i64(translation.created_at_ms);
+    params.add_i64(translation.updated_at_ms);
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_memory_translations "
+        "(tenant_id, world_id, session_id, injection_seq, translation_id, injection_id, "
+        " memory_id, owner_id, kind, command_id, request_digest, memory_command_id, "
+        " status, candidate_revision, error_code, created_at_ms, updated_at_ms, "
+        " applied_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL,NULL,$14,$15,NULL)",
+        params, "director.memory_translation.insert");
     if (!inserted) return unexpected(inserted.error());
     return {};
 }
@@ -1793,6 +1886,33 @@ struct PostgresDirectorStore::Impl {
             if (auto inserted = insert_injection(sql, injection); !inserted) {
                 return unexpected(inserted.error());
             }
+            // Every committed injection is also one pending memory translation in the
+            // same transaction: no orphan row and no lost materialization intent.
+            DirectorMemoryTranslation translation;
+            translation.translation_id =
+                director_memory_translation_id_for(injection.injection_id);
+            translation.injection_id = injection.injection_id;
+            translation.scope = injection.scope;
+            translation.session = injection.session;
+            translation.injection_seq = injection.seq;
+            translation.kind = injection.kind;
+            translation.owner = injection.actor;
+            translation.memory = director_memory_id_for(translation.translation_id);
+            translation.command = injection.command;
+            translation.digest = injection.digest;
+            translation.memory_command = director_memory_command_id_for(
+                translation.translation_id, injection.command);
+            translation.status = DirectorMemoryTranslationStatus::pending;
+            translation.created_at_ms = now;
+            translation.updated_at_ms = now;
+            if (auto valid = validate_director_memory_translation(translation);
+                !valid) {
+                return unexpected(valid.error());
+            }
+            if (auto inserted_translation = insert_memory_translation(sql, translation);
+                !inserted_translation) {
+                return unexpected(inserted_translation.error());
+            }
             if (auto receipt = write_receipt(
                     sql, request.scope, request.session, request.identity.key.principal,
                     request.identity.key.command, director_action_inject, request.digest,
@@ -2524,6 +2644,278 @@ struct PostgresDirectorStore::Impl {
                 return result;
             });
     }
+
+    // ── Injection -> memory translation (F5++++) ─────────────────────────────
+
+    Result<DirectorMemoryTranslationPage> list_memory_translations(
+        const ListDirectorMemoryTranslationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<DirectorMemoryTranslationPage> {
+                if (auto world_ok = require_world(sql, request.scope, false); !world_ok) {
+                    return unexpected(world_ok.error());
+                }
+                if (auto allowed = require_permission(sql, request.scope, request.reader,
+                                                      world::perm_read_world, now);
+                    !allowed) {
+                    return unexpected(allowed.error());
+                }
+                if (auto present =
+                        require_session_exists(sql, request.scope, request.session);
+                    !present) {
+                    return unexpected(present.error());
+                }
+                std::string statement =
+                    std::string{"SELECT "} + kMemoryTranslationColumns +
+                    " FROM oly_cell.director_memory_translations "
+                    "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3";
+                Params params;
+                params.add_id(request.scope.tenant);
+                params.add_id(request.scope.world);
+                params.add_id(request.session);
+                int index = 4;
+                if (request.status.has_value()) {
+                    params.add(std::string{
+                        director_memory_translation_status_name(*request.status)});
+                    statement += " AND status = $" + std::to_string(index++);
+                }
+                if (request.after_translation.has_value()) {
+                    params.add_id(*request.after_translation);
+                    statement += " AND translation_id > $" + std::to_string(index++);
+                }
+                statement += " ORDER BY translation_id LIMIT $" + std::to_string(index);
+                params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+                auto rows =
+                    sql.run(statement, params, "director.memory_translation.list");
+                if (!rows) return unexpected(rows.error());
+                const int available = PQntuples(rows->get());
+                const int take =
+                    std::min<int>(available, static_cast<int>(request.limit));
+                DirectorMemoryTranslationPage page;
+                page.translations.reserve(static_cast<std::size_t>(take));
+                for (int row = 0; row < take; ++row) {
+                    auto parsed = parse_memory_translation_row(rows->get(), row);
+                    if (!parsed) return unexpected(parsed.error());
+                    page.translations.push_back(std::move(*parsed));
+                }
+                page.truncated = available > take;
+                return page;
+            });
+    }
+
+    Result<DirectorMemoryTranslationBatch> prepare_memory_translations(
+        const PrepareDirectorMemoryTranslationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<DirectorMemoryTranslationBatch> {
+                Params params;
+                params.add_id(request.tenant);
+                params.add_bool(request.retry_blocked);
+                params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+                params.add_id(request.actor);
+                params.add_i64(now);
+                params.add_i64(static_cast<std::int64_t>(world::perm_director));
+                const std::string statement =
+                    std::string{"SELECT "} + kMemoryTranslationColumnsT + ", i.body "
+                    "FROM oly_cell.director_memory_translations t "
+                    "JOIN oly_cell.director_injections i "
+                    "  ON i.tenant_id = t.tenant_id AND i.world_id = t.world_id "
+                    " AND i.session_id = t.session_id "
+                    " AND i.injection_seq = t.injection_seq "
+                    "WHERE t.tenant_id = $1 "
+                    "AND (t.status = 'pending' OR (t.status = 'blocked' AND $2::boolean)) "
+                    "AND EXISTS (SELECT 1 FROM oly_cell.worlds w "
+                    " WHERE w.tenant_id = t.tenant_id AND w.world_id = t.world_id "
+                    " AND w.lifecycle = 'active') "
+                    "AND (EXISTS (SELECT 1 FROM oly_cell.world_owners o "
+                    " WHERE o.tenant_id = t.tenant_id AND o.world_id = t.world_id "
+                    " AND o.principal_id = $4) "
+                    " OR EXISTS (SELECT 1 FROM oly_cell.world_grants g "
+                    "  JOIN oly_cell.world_roles r ON r.tenant_id = g.tenant_id "
+                    "   AND r.world_id = g.world_id AND r.role_name = g.role_name "
+                    "   AND r.revision = g.role_revision "
+                    "  WHERE g.tenant_id = t.tenant_id AND g.world_id = t.world_id "
+                    "   AND g.principal_id = $4 AND g.revoked_at_ms IS NULL "
+                    "   AND (g.expires_at_ms IS NULL OR g.expires_at_ms > $5) "
+                    "   AND (((r.permissions | g.extra_permissions) & $6::bigint) "
+                    "        = $6::bigint))) "
+                    "ORDER BY t.translation_id LIMIT $3 FOR UPDATE OF t";
+                auto rows = sql.run(statement, params,
+                                    "director.memory_translation.prepare");
+                if (!rows) return unexpected(rows.error());
+                const auto available = static_cast<std::uint64_t>(PQntuples(rows->get()));
+                const auto take = std::min<std::uint64_t>(available, request.limit);
+                DirectorMemoryTranslationBatch batch;
+                batch.items.reserve(static_cast<std::size_t>(take));
+                for (std::uint64_t i = 0; i < take; ++i) {
+                    const int row = static_cast<int>(i);
+                    auto parsed = parse_memory_translation_row(rows->get(), row);
+                    if (!parsed) return unexpected(parsed.error());
+                    DirectorMemoryTranslationWork work;
+                    work.translation = std::move(*parsed);
+                    work.text = text_at(rows->get(), row, 18);
+                    if (work.translation.status ==
+                        DirectorMemoryTranslationStatus::blocked) {
+                        const auto updated =
+                            std::max(now, work.translation.updated_at_ms);
+                        Params reset;
+                        reset.add_id(work.translation.scope.tenant);
+                        reset.add_id(work.translation.translation_id);
+                        reset.add_i64(updated);
+                        auto changed = sql.run(
+                            "UPDATE oly_cell.director_memory_translations "
+                            "SET status = 'pending', error_code = NULL, "
+                            "candidate_revision = NULL, applied_at_ms = NULL, "
+                            "updated_at_ms = $3 WHERE tenant_id = $1 "
+                            "AND translation_id = $2 AND status = 'blocked'",
+                            reset, "director.memory_translation.reset");
+                        if (!changed) return unexpected(changed.error());
+                        if (std::string_view{PQcmdTuples(changed->get())} != "1") {
+                            return unexpected(storage_corruption(
+                                "blocked memory translation reset touched no row"));
+                        }
+                        work.translation.status =
+                            DirectorMemoryTranslationStatus::pending;
+                        work.translation.error_code.clear();
+                        work.translation.updated_at_ms = updated;
+                    }
+                    batch.items.push_back(std::move(work));
+                }
+                batch.truncated = available > take;
+                return batch;
+            });
+    }
+
+    Result<DirectorMemoryTranslationCompletion> complete_memory_translation(
+        const CompleteDirectorMemoryTranslationRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<DirectorMemoryTranslationCompletion> {
+                Params params;
+                params.add_id(request.tenant);
+                params.add_id(request.translation);
+                auto rows = sql.run(
+                    std::string{"SELECT "} + kMemoryTranslationColumns +
+                        " FROM oly_cell.director_memory_translations "
+                        "WHERE tenant_id = $1 AND translation_id = $2 FOR UPDATE",
+                    params, "director.memory_translation.lock");
+                if (!rows) return unexpected(rows.error());
+                if (PQntuples(rows->get()) == 0) {
+                    return unexpected(err("director.memory_translation_not_found",
+                                          "memory translation does not exist"));
+                }
+                if (PQntuples(rows->get()) != 1) {
+                    return unexpected(
+                        storage_corruption("duplicate memory translation"));
+                }
+                auto loaded = parse_memory_translation_row(rows->get(), 0);
+                if (!loaded) return unexpected(loaded.error());
+                auto translation = std::move(*loaded);
+                if (translation.status == DirectorMemoryTranslationStatus::applied) {
+                    if (request.applied && request.candidate_revision.has_value() &&
+                        translation.candidate_revision.has_value() &&
+                        *request.candidate_revision ==
+                            *translation.candidate_revision) {
+                        DirectorMemoryTranslationCompletion completion;
+                        completion.translation = std::move(translation);
+                        completion.replayed = true;
+                        return completion;
+                    }
+                    return unexpected(err("director.state_conflict",
+                                          "applied memory translation is terminal"));
+                }
+                if (!request.applied &&
+                    translation.status == DirectorMemoryTranslationStatus::blocked) {
+                    if (translation.error_code == request.error_code) {
+                        DirectorMemoryTranslationCompletion completion;
+                        completion.translation = std::move(translation);
+                        completion.replayed = true;
+                        return completion;
+                    }
+                    return unexpected(
+                        err("director.state_conflict",
+                            "blocked memory translation has a different error"));
+                }
+                if (request.applied) {
+                    const std::int64_t applied_now =
+                        std::max(now, translation.created_at_ms);
+                    const std::int64_t updated_now =
+                        std::max({now, translation.updated_at_ms, applied_now});
+                    Params update;
+                    update.add_id(translation.scope.tenant);
+                    update.add_id(translation.translation_id);
+                    update.add_i64(
+                        static_cast<std::int64_t>(*request.candidate_revision));
+                    update.add_i64(applied_now);
+                    update.add_i64(updated_now);
+                    auto changed = sql.run(
+                        "UPDATE oly_cell.director_memory_translations "
+                        "SET status = 'applied', candidate_revision = $3, "
+                        "error_code = NULL, applied_at_ms = $4, updated_at_ms = $5 "
+                        "WHERE tenant_id = $1 AND translation_id = $2 "
+                        "AND status <> 'applied'",
+                        update, "director.memory_translation.apply");
+                    if (!changed) return unexpected(changed.error());
+                    if (std::string_view{PQcmdTuples(changed->get())} != "1") {
+                        return unexpected(storage_corruption(
+                            "memory translation apply update touched no row"));
+                    }
+                    translation.status = DirectorMemoryTranslationStatus::applied;
+                    translation.candidate_revision = *request.candidate_revision;
+                    translation.error_code.clear();
+                    translation.applied_at_ms = applied_now;
+                    translation.updated_at_ms = updated_now;
+                    if (auto valid =
+                            validate_director_memory_translation(translation);
+                        !valid) {
+                        return unexpected(
+                            storage_corruption(valid.error().message));
+                    }
+                    DirectorMemoryTranslationCompletion completion;
+                    completion.translation = std::move(translation);
+                    completion.replayed = false;
+                    return completion;
+                }
+                const std::int64_t updated_now =
+                    std::max(now, translation.updated_at_ms);
+                Params update;
+                update.add_id(translation.scope.tenant);
+                update.add_id(translation.translation_id);
+                update.add(request.error_code);
+                update.add_i64(updated_now);
+                auto changed = sql.run(
+                    "UPDATE oly_cell.director_memory_translations "
+                    "SET status = 'blocked', error_code = $3, "
+                    "candidate_revision = NULL, applied_at_ms = NULL, "
+                    "updated_at_ms = $4 WHERE tenant_id = $1 "
+                    "AND translation_id = $2 AND status <> 'applied'",
+                    update, "director.memory_translation.block");
+                if (!changed) return unexpected(changed.error());
+                if (std::string_view{PQcmdTuples(changed->get())} != "1") {
+                    return unexpected(storage_corruption(
+                        "memory translation block update touched no row"));
+                }
+                translation.status = DirectorMemoryTranslationStatus::blocked;
+                translation.error_code = request.error_code;
+                translation.candidate_revision.reset();
+                translation.applied_at_ms.reset();
+                translation.updated_at_ms = updated_now;
+                if (auto valid = validate_director_memory_translation(translation);
+                    !valid) {
+                    return unexpected(storage_corruption(valid.error().message));
+                }
+                DirectorMemoryTranslationCompletion completion;
+                completion.translation = std::move(translation);
+                completion.replayed = false;
+                return completion;
+            });
+    }
 };
 
 // ── Public surface ──────────────────────────────────────────────────────────
@@ -2551,13 +2943,13 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 27");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 28");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0027_director_consumption";
+                          text_at(migration->get(), 0, 0) == "0028_director_memory";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "migration 0027_director_consumption is required"));
+                              "migration 0028_director_memory is required"));
     }
     auto tables = execute_simple(
         first,
@@ -2566,14 +2958,15 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
         "('oly_cell.director_recalls'), ('oly_cell.director_commands'), "
         "('oly_cell.director_turns'), ('oly_cell.director_turn_commands'), "
         "('oly_cell.director_cursors'), ('oly_cell.director_cursor_commands'), "
-        "('oly_cell.director_injection_recalls')) "
+        "('oly_cell.director_injection_recalls'), "
+        "('oly_cell.director_memory_translations')) "
         "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL");
     const bool complete = tables && PQntuples(tables->get()) == 1 &&
-                          i64_at(tables->get(), 0, 0) == 9;
+                          i64_at(tables->get(), 0, 0) == 10;
     if (!complete) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "the director tables from migration 0027 are incomplete"));
+                              "the director tables from migration 0028 are incomplete"));
     }
     return std::unique_ptr<PostgresDirectorStore>(
         new PostgresDirectorStore(std::move(impl)));
@@ -2687,6 +3080,28 @@ Result<DirectorInjectionRecallResult> PostgresDirectorStore::recall_injection(
     auto valid = validate_recall_director_injection_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->recall_injection(request);
+}
+
+Result<DirectorMemoryTranslationPage> PostgresDirectorStore::list_memory_translations(
+    const ListDirectorMemoryTranslationsRequest& request) {
+    auto valid = validate_list_director_memory_translations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_memory_translations(request);
+}
+
+Result<DirectorMemoryTranslationBatch> PostgresDirectorStore::prepare_memory_translations(
+    const PrepareDirectorMemoryTranslationsRequest& request) {
+    auto valid = validate_prepare_director_memory_translations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->prepare_memory_translations(request);
+}
+
+Result<DirectorMemoryTranslationCompletion>
+PostgresDirectorStore::complete_memory_translation(
+    const CompleteDirectorMemoryTranslationRequest& request) {
+    auto valid = validate_complete_director_memory_translation_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->complete_memory_translation(request);
 }
 
 } // namespace oly::director_pg

@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=27', sql)
-        self.assertIn("candidate='0027_director_consumption'", sql)
-        self.assertIn('role provisioning requires migration 27', sql)
+        self.assertIn('version=28', sql)
+        self.assertIn("candidate='0028_director_memory'", sql)
+        self.assertIn('role provisioning requires migration 28', sql)
+        self.assertNotIn('requires migration 27', sql)
         self.assertNotIn('requires migration 26', sql)
         self.assertNotIn('requires migration 25', sql)
         self.assertNotIn('requires migration 24', sql)
@@ -94,7 +95,7 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-27 OLY cell schema', r.__doc__)
+        self.assertIn('migration-28 OLY cell schema', r.__doc__)
         self.assertIn('rebuildable memory projection tables', r.__doc__)
         self.assertIn('memory scope and head rows remain', r.__doc__)
         self.assertIn('F4 budget entries, command receipts, and role policies', r.__doc__)
@@ -162,7 +163,8 @@ class UnitTests(unittest.TestCase):
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
         # Mutable director head rows (state and consumption cursor) keep the default
         # SELECT/INSERT/UPDATE grants and are never named in a destructive clause.
-        for table in ('director_states', 'director_cursors'):
+        for table in ('director_states', 'director_cursors',
+                      'director_memory_translations'):
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'oly_cell."{table}"', sql)
         entitlement_revoke = sql.index('oly_cell."entitlement_commands"')

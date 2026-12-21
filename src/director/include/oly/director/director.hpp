@@ -520,4 +520,118 @@ Result<void> validate_recall_director_injection_request(
 Result<void> validate_get_director_cursor_request(const GetDirectorCursorRequest& request);
 Result<void> validate_list_director_pending_request(const ListDirectorPendingRequest& request);
 
+// ── Injection -> memory translation (F5++++) ───────────────────────────────
+//
+// Every committed director injection is also an immutable episode for the injecting
+// principal. The inject transaction appends one translation row in the same transaction
+// as the injection (no orphan or lost intent): `translation_id` derives from the
+// injection id, `memory` derives from the translation id, and `memory_command` is a
+// deterministic memory command id that keeps the original inject command timestamp.
+// Reconciliation (`apply`) is idempotent per translation: it issues the existing F3
+// memory command to put a candidate revision in scope {tenant, world, owner, persona,
+// session} where owner and persona both name the injecting principal, records the
+// resulting `candidate_revision` on success, blocks deterministic rejections
+// (retryable) and leaves ambiguous COMMITs pending for the next attempt. It never
+// mutates the injection, the timeline committed_seq or any fact.
+
+enum class DirectorMemoryTranslationStatus : std::uint8_t {
+    pending = 1,
+    applied = 2,
+    blocked = 3,
+};
+const char* director_memory_translation_status_name(
+    DirectorMemoryTranslationStatus status) noexcept;
+std::optional<DirectorMemoryTranslationStatus> director_memory_translation_status_from_name(
+    std::string_view name) noexcept;
+
+struct DirectorMemoryTranslation {
+    DirectorMemoryTranslationId translation_id;
+    DirectorInjectionId injection_id;
+    DirectorScope scope;
+    SessionId session;
+    std::uint64_t injection_seq{};
+    DirectorInjectionKind kind{DirectorInjectionKind::narration};
+    // Memory scope owner and persona: both are the injection's authenticated actor.
+    PrincipalId owner;
+    MemoryId memory;
+    // Original inject command and digest (immutable provenance).
+    CommandId command;
+    cell::RequestDigest digest;
+    // Deterministic memory.revision.put command id for this translation.
+    CommandId memory_command;
+    DirectorMemoryTranslationStatus status{DirectorMemoryTranslationStatus::pending};
+    std::string error_code;
+    std::optional<std::uint64_t> candidate_revision;
+    std::int64_t created_at_ms{};
+    std::int64_t updated_at_ms{};
+    std::optional<std::int64_t> applied_at_ms;
+
+    friend bool operator==(const DirectorMemoryTranslation&,
+                           const DirectorMemoryTranslation&) = default;
+};
+
+struct ListDirectorMemoryTranslationsRequest {
+    DirectorScope scope;
+    SessionId session;
+    std::optional<DirectorMemoryTranslationStatus> status;
+    std::uint32_t limit{default_director_memory_translation_page};
+    std::optional<DirectorMemoryTranslationId> after_translation;
+    PrincipalId reader;
+};
+
+struct DirectorMemoryTranslationPage {
+    std::vector<DirectorMemoryTranslation> translations;
+    bool truncated{};
+};
+
+// Tenant-wide reconciliation batch request. Only translations whose world is active and
+// where the actor currently holds `perm_director` are eligible; other pending rows are
+// left untouched for an authorized operator.
+struct PrepareDirectorMemoryTranslationsRequest {
+    cell::TenantId tenant;
+    std::uint32_t limit{max_director_memory_translation_batch};
+    bool retry_blocked{false};
+    PrincipalId actor;
+};
+
+struct DirectorMemoryTranslationWork {
+    DirectorMemoryTranslation translation;
+    // Body of the referenced immutable injection, joined under the same snapshot.
+    std::string text;
+};
+
+struct DirectorMemoryTranslationBatch {
+    std::vector<DirectorMemoryTranslationWork> items;
+    bool truncated{};
+};
+
+struct CompleteDirectorMemoryTranslationRequest {
+    cell::TenantId tenant;
+    DirectorMemoryTranslationId translation;
+    bool applied{false};
+    std::optional<std::uint64_t> candidate_revision;
+    // Required machine error code when `applied` is false.
+    std::string error_code;
+};
+
+struct DirectorMemoryTranslationCompletion {
+    DirectorMemoryTranslation translation;
+    bool replayed{};
+};
+
+DirectorMemoryTranslationId director_memory_translation_id_for(
+    const DirectorInjectionId& injection_id);
+MemoryId director_memory_id_for(const DirectorMemoryTranslationId& translation_id);
+CommandId director_memory_command_id_for(const DirectorMemoryTranslationId& translation_id,
+                                         const CommandId& injection_command);
+
+Result<void> validate_director_memory_translation(
+    const DirectorMemoryTranslation& translation);
+Result<void> validate_list_director_memory_translations_request(
+    const ListDirectorMemoryTranslationsRequest& request);
+Result<void> validate_prepare_director_memory_translations_request(
+    const PrepareDirectorMemoryTranslationsRequest& request);
+Result<void> validate_complete_director_memory_translation_request(
+    const CompleteDirectorMemoryTranslationRequest& request);
+
 } // namespace oly::director

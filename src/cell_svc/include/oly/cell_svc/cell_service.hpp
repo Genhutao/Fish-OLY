@@ -410,6 +410,14 @@ public:
     DirectorInjectionRecallOutcome recall_director_injection(
         const RecallDirectorInjectionCommand& command);
 
+    // F5++++ director injection -> memory translation. `apply` reconciles pending
+    // translations through the F3 memory authority using deterministic memory commands;
+    // `list_director_memory_translations` is the bounded per-session evidence read.
+    Result<DirectorMemoryApplyResult> apply_director_memory_translations(
+        const ApplyDirectorMemoryTranslationsCommand& command);
+    Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
+        const DirectorMemoryTranslationsQuery& query);
+
     // F4+ subscription/entitlement ledger. Mutations issue signed command identities over
     // the deterministic per-tenant entitlement control resource; the store owns
     // subscription lifecycle, translation ordering and receipts. Permission checks reuse

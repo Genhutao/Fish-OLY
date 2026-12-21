@@ -901,6 +901,47 @@ using CellDirectorInjectionRecallOutcome =
     std::variant<director::DirectorInjectionRecallResult, cell::NotCommitted,
                  cell::UnknownCommit>;
 
+// F5++++ injection -> memory translation. Apply reconciles a bounded tenant-wide batch
+// through deterministic memory commands; reads list one session's translation evidence.
+struct CellDirectorMemoryTranslationsRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::optional<director::DirectorMemoryTranslationStatus> status;
+    std::uint32_t limit{director::default_director_memory_translation_page};
+    std::optional<director::DirectorMemoryTranslationId> after_translation;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorMemoryApplyRequest {
+    cell::TenantId tenant;
+    std::uint32_t limit{director::max_director_memory_translation_batch};
+    bool retry_blocked{};
+    oly::PrincipalId actor;
+};
+
+struct CellDirectorMemoryApplyItem {
+    director::DirectorMemoryTranslationId translation;
+    director::DirectorInjectionId injection;
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint64_t injection_seq{};
+    oly::MemoryId memory;
+    director::DirectorMemoryTranslationStatus status{
+        director::DirectorMemoryTranslationStatus::pending};
+    std::uint64_t candidate_revision{};
+    std::string error_code;
+    bool memory_replayed{};
+    bool unknown{};
+};
+
+struct CellDirectorMemoryApplyResult {
+    std::vector<CellDirectorMemoryApplyItem> items;
+    std::size_t applied{};
+    std::size_t blocked{};
+    std::size_t unknown{};
+    bool truncated{};
+};
+
 struct CellEntitlementSubscribeRequest {
     cell::TenantId tenant;
     std::string unit;
@@ -1434,6 +1475,19 @@ public:
         const CellDirectorRecallInjectionRequest&) {
         return cell::NotCommitted{
             err("cell.unsupported", "director injection recall is not supported")};
+    }
+    // F5++++ injection -> memory translation. Optional so existing adapters keep
+    // compiling; unsupported implementations fail closed instead of reporting an
+    // empty batch or an applied reconciliation.
+    virtual Result<CellDirectorMemoryApplyResult> apply_director_memory_translations(
+        const CellDirectorMemoryApplyRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director memory reconciliation is not supported"));
+    }
+    virtual Result<director::DirectorMemoryTranslationPage>
+    list_director_memory_translations(const CellDirectorMemoryTranslationsRequest&) {
+        return unexpected(err("cell.unsupported",
+                              "director memory translation listing is not supported"));
     }
 
     virtual CellEntitlementSubscriptionOutcome subscribe_entitlement(

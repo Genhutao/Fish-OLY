@@ -80,6 +80,14 @@ public:
     Result<director::DirectorInjectionRecallResult> recall_injection(
         const director::RecallDirectorInjectionRequest& request) override;
 
+    // ── Injection -> memory translation (F5++++) ─────────────────────────────
+    Result<director::DirectorMemoryTranslationPage> list_memory_translations(
+        const director::ListDirectorMemoryTranslationsRequest& request) override;
+    Result<director::DirectorMemoryTranslationBatch> prepare_memory_translations(
+        const director::PrepareDirectorMemoryTranslationsRequest& request) override;
+    Result<director::DirectorMemoryTranslationCompletion> complete_memory_translation(
+        const director::CompleteDirectorMemoryTranslationRequest& request) override;
+
 private:
     struct Impl;
     explicit PostgresDirectorStore(std::unique_ptr<Impl> impl);

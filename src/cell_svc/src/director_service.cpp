@@ -9,6 +9,7 @@
 
 #include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
+#include "oly/memory/scoped_memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -134,6 +135,23 @@ Error store_error_for(const cell::CommandIdentity& identity, const Error& error,
         unknown = cell::UnknownCommit{identity.key, error};
     }
     return error;
+}
+
+// Stable machine error code stored on a blocked memory translation (column CHECK:
+// ^[a-z0-9_.]{1,96}$). Unknown shapes collapse to one bounded code.
+std::string memory_translation_error_code(const std::string& code) {
+    if (!code.empty() && code.size() <= director::max_director_memory_error_code) {
+        bool valid = true;
+        for (const char c : code) {
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+                  c == '.')) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid) return code;
+    }
+    return "director.memory_failed";
 }
 
 } // namespace
@@ -532,6 +550,172 @@ Result<director::DirectorPending> list_director_pending(
         return unexpected(valid.error());
     }
     return options.director_store->list_pending(request);
+}
+
+// ── Injection -> memory translation (F5++++) ─────────────────────────────────
+
+Result<DirectorMemoryApplyResult> apply_director_memory_translations(
+    const CellServiceOptions& options,
+    const ApplyDirectorMemoryTranslationsCommand& command) {
+    if (!options.director_store) return unexpected(director_unavailable_error());
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    director::PrepareDirectorMemoryTranslationsRequest prepare;
+    prepare.tenant = command.tenant;
+    prepare.limit = command.limit;
+    prepare.retry_blocked = command.retry_blocked;
+    prepare.actor = command.actor;
+    if (auto valid =
+            director::validate_prepare_director_memory_translations_request(prepare);
+        !valid) {
+        return unexpected(valid.error());
+    }
+    auto batch = options.director_store->prepare_memory_translations(prepare);
+    if (!batch) return unexpected(batch.error());
+
+    DirectorMemoryApplyResult out;
+    out.truncated = batch->truncated;
+    for (const auto& work : batch->items) {
+        const auto& translation = work.translation;
+        DirectorMemoryApplyItem item;
+        item.translation = translation.translation_id;
+        item.injection = translation.injection_id;
+        item.scope = translation.scope;
+        item.session = translation.session;
+        item.injection_seq = translation.injection_seq;
+        item.memory = translation.memory;
+        item.status = translation.status;
+
+        // The injection becomes an episode memory of the injecting principal in the
+        // injection's session: owner = persona = actor, target session = source session.
+        memory::MemoryScope scope{translation.scope.tenant, translation.scope.world,
+                                  translation.owner, translation.owner,
+                                  translation.session};
+        memory::MemoryRevisionInput input;
+        input.kind = memory::MemoryKind::episode;
+        input.content = work.text;
+        input.valid_from_ms = translation.created_at_ms;
+        input.observed_at_ms = translation.created_at_ms;
+        input.confidence = director::director_memory_confidence;
+        input.importance = director::director_memory_importance;
+        input.decay_half_life_ms = 0;
+        input.source_seq = translation.injection_seq;
+        input.inducer_version =
+            std::string{director::director_memory_inducer_version};
+
+        auto apply_memory = [&]() -> Result<memory::MemoryRevisionResult> {
+            const cell::StreamKey stream{
+                scope.tenant, cell::StreamId::from_bytes(scope.session.bytes())};
+            const cell::CommandKey key{stream, scope.owner,
+                                       memory::memory_revision_put_action,
+                                       translation.memory_command};
+            const auto issued_at = command_issued_at(translation.memory_command);
+            if (issued_at < 0 ||
+                issued_at >
+                    std::numeric_limits<std::int64_t>::max() - options.identity_window_ms) {
+                return unexpected(err("director.invalid_command",
+                                      "memory command timestamp out of range"));
+            }
+            const cell::UnixMillis admission_until{issued_at + options.identity_window_ms};
+            auto identity = cell::issue_identity(key, cell::UnixMillis{issued_at},
+                                                 admission_until, options.signing_key);
+            if (!identity) return unexpected(identity.error());
+            memory::MemoryPutRevisionRequest request;
+            request.scope = scope;
+            request.memory = translation.memory;
+            request.expected_revision = 0;
+            request.input = input;
+            request.identity = std::move(*identity);
+            auto digest = memory::digest_memory_put_revision(request);
+            if (!digest) return unexpected(digest.error());
+            request.digest = *digest;
+            if (auto valid = memory::validate_memory_put_revision_request(request);
+                !valid) {
+                return unexpected(valid.error());
+            }
+            return options.memory_store->put_revision(request);
+        };
+
+        auto result = apply_memory();
+        if (result) {
+            const auto revision = result->revision;
+            item.candidate_revision = revision;
+            item.memory_replayed = result->replayed;
+            director::CompleteDirectorMemoryTranslationRequest complete;
+            complete.tenant = translation.scope.tenant;
+            complete.translation = translation.translation_id;
+            complete.applied = true;
+            complete.candidate_revision = revision;
+            auto completion =
+                options.director_store->complete_memory_translation(complete);
+            if (!completion) {
+                // Memory evidence holds but recording applied failed or is ambiguous;
+                // leave the translation pending, the same memory command replays.
+                item.unknown = true;
+                item.error_code = completion.error().code;
+                ++out.unknown;
+                out.items.push_back(std::move(item));
+                continue;
+            }
+            item.status = director::DirectorMemoryTranslationStatus::applied;
+            if (completion->translation.candidate_revision) {
+                item.candidate_revision = *completion->translation.candidate_revision;
+            }
+            item.error_code.clear();
+            ++out.applied;
+            out.items.push_back(std::move(item));
+            continue;
+        }
+        const Error error = result.error();
+        if (error.code == "memory.commit_unknown") {
+            item.unknown = true;
+            item.error_code = error.code;
+            ++out.unknown;
+            out.items.push_back(std::move(item));
+            continue;
+        }
+        const auto code = memory_translation_error_code(error.code);
+        director::CompleteDirectorMemoryTranslationRequest complete;
+        complete.tenant = translation.scope.tenant;
+        complete.translation = translation.translation_id;
+        complete.applied = false;
+        complete.error_code = code;
+        auto completion = options.director_store->complete_memory_translation(complete);
+        if (!completion) {
+            item.unknown = true;
+            item.error_code = completion.error().code;
+            ++out.unknown;
+            out.items.push_back(std::move(item));
+            continue;
+        }
+        item.status = director::DirectorMemoryTranslationStatus::blocked;
+        item.error_code = code;
+        ++out.blocked;
+        out.items.push_back(std::move(item));
+    }
+    return out;
+}
+
+Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
+    const CellServiceOptions& options, const DirectorMemoryTranslationsQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.director_store, query.scope, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::ListDirectorMemoryTranslationsRequest request;
+    request.scope = query.scope;
+    request.session = query.session;
+    request.status = query.status;
+    request.limit = query.limit;
+    request.after_translation = query.after_translation;
+    request.reader = query.reader;
+    if (auto valid =
+            director::validate_list_director_memory_translations_request(request);
+        !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->list_memory_translations(request);
 }
 
 } // namespace oly::cell_svc::detail

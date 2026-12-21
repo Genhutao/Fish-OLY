@@ -492,7 +492,7 @@ std::int64_t count_director_rows(PgFixture& pg, const DirectorScope& scope,
 
 } // namespace
 
-TEST_CASE("Director PG gates schema 0027 and serves canonical default state",
+TEST_CASE("Director PG gates schema 0028 and serves canonical default state",
           "[integration][cell_pg][director]") {
     auto pg = world_pg::open_world_fixture();
     if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
@@ -505,19 +505,24 @@ TEST_CASE("Director PG gates schema 0027 and serves canonical default state",
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 27 "
         "AND candidate = '0027_director_consumption'") == 1);
     CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 28 "
+        "AND candidate = '0028_director_memory'") == 1);
+    CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('director_states',"
         "'director_injections','director_recalls','director_commands')") == 4);
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM (VALUES ('oly_cell.director_cursors'), "
         "('oly_cell.director_cursor_commands'), "
-        "('oly_cell.director_injection_recalls')) AS expected(name) "
-        "WHERE to_regclass(expected.name) IS NOT NULL") == 3);
-    // 10 from 0023, 5 from 0026 and 7 from 0027; foreign-key triggers are internal.
+        "('oly_cell.director_injection_recalls'), "
+        "('oly_cell.director_memory_translations')) AS expected(name) "
+        "WHERE to_regclass(expected.name) IS NOT NULL") == 4);
+    // 10 from 0023, 5 from 0026, 7 from 0027 and 2 from 0028; foreign-key triggers are
+    // internal.
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'oly_cell' "
-        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 22);
+        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 24);
 
     const auto fixture = h.new_scope();
     const auto session = h.register_root(fixture.scope, fixture.owner, 4);
@@ -1100,11 +1105,15 @@ TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
         "DELETE FROM oly_cell.director_commands", "director.command_immutable");
     world_pg::expect_sql_error(pg->conn,
         "DELETE FROM oly_cell.director_states", "director.state_delete_denied");
-    for (const char* table : {"director_states", "director_injections", "director_recalls",
-                              "director_commands"}) {
+    for (const char* table : {"director_states", "director_recalls", "director_commands"}) {
         world_pg::expect_sql_error(pg->conn,
             ("TRUNCATE oly_cell." + std::string{table}).c_str(), "director.truncate_denied");
     }
+    // The 0028 translation ledger references injections with ON DELETE RESTRICT, so a
+    // single-table TRUNCATE of injections is rejected by the foreign key before the
+    // per-table guard can fire.
+    world_pg::expect_sql_error(pg->conn, "TRUNCATE oly_cell.director_injections",
+                               "foreign key constraint");
 
     // Illegal de-escalation paused_full -> paused_autonomy is rejected even with a valid
     // revision/timestamp step; use a dedicated full-paused session so the audit session
@@ -1409,4 +1418,252 @@ TEST_CASE("Director PG appends bounded turn intents with replay, conflict and pa
         "director.turn_command_immutable");
     world_pg::expect_sql_error(pg->conn,
         "TRUNCATE oly_cell.director_turns", "director.turn_truncate_denied");
+}
+
+TEST_CASE("Director PG injects one memory translation and reconciles with evidence",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session = h.register_root(fixture.scope, fixture.owner, 0);
+
+    // The first injection commits together with exactly one pending translation.
+    auto first_request = h.inject_request(fixture.scope, session, fixture.owner,
+                                          DirectorInjectionKind::narration,
+                                          "A storm gathers over the harbor.");
+    auto first = h.store->inject(first_request);
+    REQUIRE(first.has_value());
+    CHECK_FALSE(first->replayed);
+    const auto first_translation =
+        director_memory_translation_id_for(first->injection.injection_id);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_memory_translations") == 1);
+
+    ListDirectorMemoryTranslationsRequest list_request;
+    list_request.scope = fixture.scope;
+    list_request.session = session;
+    list_request.reader = fixture.owner;
+    auto page = h.store->list_memory_translations(list_request);
+    REQUIRE(page.has_value());
+    REQUIRE(page->translations.size() == 1);
+    CHECK_FALSE(page->truncated);
+    const auto& first_row = page->translations[0];
+    CHECK(first_row.translation_id == first_translation);
+    CHECK(first_row.injection_id == first->injection.injection_id);
+    CHECK(first_row.injection_seq == first->injection.seq);
+    CHECK(first_row.kind == DirectorInjectionKind::narration);
+    CHECK(first_row.owner == fixture.owner);
+    CHECK(first_row.memory == director_memory_id_for(first_translation));
+    CHECK(first_row.command == first_request.identity.key.command);
+    CHECK(first_row.digest == first_request.digest);
+    CHECK(first_row.memory_command ==
+          director_memory_command_id_for(first_translation,
+                                         first_request.identity.key.command));
+    CHECK(first_row.status == DirectorMemoryTranslationStatus::pending);
+    CHECK(first_row.error_code.empty());
+    CHECK_FALSE(first_row.candidate_revision.has_value());
+    CHECK(first_row.created_at_ms == first->injection.created_at_ms);
+    CHECK(first_row.updated_at_ms == first_row.created_at_ms);
+    CHECK_FALSE(first_row.applied_at_ms.has_value());
+
+    // Replaying the inject command never appends a second translation.
+    auto replayed = h.store->inject(first_request);
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->replayed);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_memory_translations") == 1);
+
+    // Status filter, outsider read permission and shape request validation.
+    auto applied_page = list_request;
+    applied_page.status = DirectorMemoryTranslationStatus::applied;
+    auto none = h.store->list_memory_translations(applied_page);
+    REQUIRE(none.has_value());
+    CHECK(none->translations.empty());
+    const auto outsider = h.new_id<PrincipalId>();
+    auto forbidden = list_request;
+    forbidden.reader = outsider;
+    check_error(h.store->list_memory_translations(forbidden),
+                "director.permission_denied");
+    auto bad_list = list_request;
+    bad_list.limit = 0;
+    check_error(h.store->list_memory_translations(bad_list), "director.invalid_page");
+    auto bad_after = list_request;
+    bad_after.after_translation = DirectorMemoryTranslationId{};
+    check_error(h.store->list_memory_translations(bad_after),
+                "director.invalid_cursor");
+
+    // Tenant-wide prepare selects nothing for an actor without perm_director, then the
+    // owner receives the pending work item with the immutable injection body joined.
+    PrepareDirectorMemoryTranslationsRequest prepare;
+    prepare.tenant = fixture.scope.tenant;
+    prepare.limit = max_director_memory_translation_batch;
+    prepare.actor = outsider;
+    auto denied_batch = h.store->prepare_memory_translations(prepare);
+    REQUIRE(denied_batch.has_value());
+    CHECK(denied_batch->items.empty());
+    CHECK_FALSE(denied_batch->truncated);
+    prepare.actor = fixture.owner;
+    auto batch = h.store->prepare_memory_translations(prepare);
+    REQUIRE(batch.has_value());
+    REQUIRE(batch->items.size() == 1);
+    CHECK_FALSE(batch->truncated);
+    CHECK(batch->items[0].translation.translation_id == first_translation);
+    CHECK(batch->items[0].translation.status ==
+          DirectorMemoryTranslationStatus::pending);
+    CHECK(batch->items[0].text == "A storm gathers over the harbor.");
+
+    // Applied completion records the candidate revision and replays idempotently.
+    CompleteDirectorMemoryTranslationRequest complete;
+    complete.tenant = fixture.scope.tenant;
+    complete.translation = first_translation;
+    complete.applied = true;
+    complete.candidate_revision = 1;
+    auto completed = h.store->complete_memory_translation(complete);
+    REQUIRE(completed.has_value());
+    CHECK_FALSE(completed->replayed);
+    CHECK(completed->translation.status ==
+          DirectorMemoryTranslationStatus::applied);
+    CHECK(completed->translation.candidate_revision == 1);
+    CHECK(completed->translation.error_code.empty());
+    REQUIRE(completed->translation.applied_at_ms.has_value());
+    CHECK(*completed->translation.applied_at_ms >=
+          completed->translation.created_at_ms);
+    CHECK(*completed->translation.applied_at_ms <=
+          completed->translation.updated_at_ms);
+    auto replay_complete = h.store->complete_memory_translation(complete);
+    REQUIRE(replay_complete.has_value());
+    CHECK(replay_complete->replayed);
+    CHECK(replay_complete->translation == completed->translation);
+    auto conflicting = complete;
+    conflicting.candidate_revision = 2;
+    check_error(h.store->complete_memory_translation(conflicting),
+                "director.state_conflict");
+    auto blocked_after = complete;
+    blocked_after.applied = false;
+    blocked_after.candidate_revision.reset();
+    blocked_after.error_code = "memory.failed";
+    check_error(h.store->complete_memory_translation(blocked_after),
+                "director.state_conflict");
+
+    // A second injection gets its own deterministic translation.
+    auto second_request = h.inject_request(fixture.scope, session, fixture.owner,
+                                           DirectorInjectionKind::ambient,
+                                           "Rain begins to fall.");
+    auto second = h.store->inject(second_request);
+    REQUIRE(second.has_value());
+    const auto second_translation =
+        director_memory_translation_id_for(second->injection.injection_id);
+    CHECK(second_translation != first_translation);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_memory_translations") == 2);
+
+    // Block a deterministic rejection; retry_blocked resets only blocked rows.
+    CompleteDirectorMemoryTranslationRequest block;
+    block.tenant = fixture.scope.tenant;
+    block.translation = second_translation;
+    block.applied = false;
+    block.error_code = "memory.invalid_content";
+    auto blocked = h.store->complete_memory_translation(block);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->translation.status == DirectorMemoryTranslationStatus::blocked);
+    CHECK(blocked->translation.error_code == "memory.invalid_content");
+    CHECK_FALSE(blocked->translation.candidate_revision.has_value());
+    CHECK_FALSE(blocked->translation.applied_at_ms.has_value());
+    auto blocked_replay = h.store->complete_memory_translation(block);
+    REQUIRE(blocked_replay.has_value());
+    CHECK(blocked_replay->replayed);
+    auto different_block = block;
+    different_block.error_code = "memory.failed";
+    check_error(h.store->complete_memory_translation(different_block),
+                "director.state_conflict");
+
+    prepare.retry_blocked = false;
+    auto none_pending = h.store->prepare_memory_translations(prepare);
+    REQUIRE(none_pending.has_value());
+    CHECK(none_pending->items.empty());
+    prepare.retry_blocked = true;
+    auto retried = h.store->prepare_memory_translations(prepare);
+    REQUIRE(retried.has_value());
+    REQUIRE(retried->items.size() == 1);
+    CHECK(retried->items[0].translation.translation_id == second_translation);
+    CHECK(retried->items[0].translation.status ==
+          DirectorMemoryTranslationStatus::pending);
+    CHECK(retried->items[0].translation.error_code.empty());
+    CHECK(retried->items[0].translation.updated_at_ms >=
+          blocked->translation.updated_at_ms);
+    CHECK(retried->items[0].text == "Rain begins to fall.");
+
+    // Keyset paging over the per-session evidence.
+    auto first_page = list_request;
+    first_page.limit = 1;
+    auto p1 = h.store->list_memory_translations(first_page);
+    REQUIRE(p1.has_value());
+    CHECK(p1->translations.size() == 1);
+    CHECK(p1->truncated);
+    auto second_page = first_page;
+    second_page.after_translation = p1->translations[0].translation_id;
+    auto p2 = h.store->list_memory_translations(second_page);
+    REQUIRE(p2.has_value());
+    CHECK(p2->translations.size() == 1);
+    CHECK_FALSE(p2->truncated);
+    CHECK(p2->translations[0].translation_id !=
+          p1->translations[0].translation_id);
+
+    // Frozen worlds refuse reconciliation writes while evidence stays readable.
+    h.set_world_lifecycle(fixture.scope, "frozen");
+    auto frozen_batch = h.store->prepare_memory_translations(prepare);
+    REQUIRE(frozen_batch.has_value());
+    CHECK(frozen_batch->items.empty());
+    auto frozen_list = h.store->list_memory_translations(list_request);
+    REQUIRE(frozen_list.has_value());
+    CHECK(frozen_list->translations.size() == 2);
+    h.set_world_lifecycle(fixture.scope, "active");
+
+    // The retried translation can now be applied; unknown translations are explicit.
+    auto second_done = h.store->complete_memory_translation(
+        CompleteDirectorMemoryTranslationRequest{fixture.scope.tenant, second_translation,
+                                                 true, 1, {}});
+    REQUIRE(second_done.has_value());
+    CHECK(second_done->translation.status ==
+          DirectorMemoryTranslationStatus::applied);
+    CHECK(second_done->translation.candidate_revision == 1);
+    auto missing = complete;
+    missing.translation = h.new_id<DirectorMemoryTranslationId>();
+    check_error(h.store->complete_memory_translation(missing),
+                "director.memory_translation_not_found");
+
+    // Request validation is shared by every caller.
+    auto bad_prepare = prepare;
+    bad_prepare.limit = 0;
+    check_error(h.store->prepare_memory_translations(bad_prepare),
+                "director.invalid_page");
+    bad_prepare.limit = max_director_memory_translation_batch + 1;
+    check_error(h.store->prepare_memory_translations(bad_prepare),
+                "director.invalid_page");
+    auto bad_complete = complete;
+    bad_complete.candidate_revision.reset();
+    check_error(h.store->complete_memory_translation(bad_complete),
+                "director.invalid_completion");
+
+    // Direct SQL tampering is rejected by the schema guards and constraints.
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_memory_translations SET created_at_ms = "
+        "created_at_ms + 1", "director.memory_translation_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_memory_translations SET status = 'pending', "
+        "candidate_revision = NULL, error_code = NULL, applied_at_ms = NULL, "
+        "updated_at_ms = updated_at_ms + 1 WHERE status = 'applied'",
+        "director.memory_translation_applied_terminal");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_memory_translations",
+        "director.memory_translation_delete_denied");
+    world_pg::expect_sql_error(pg->conn,
+        "TRUNCATE oly_cell.director_memory_translations",
+        "director.memory_translation_truncate_denied");
+    // A blocked row with an invalid error code violates the table CHECK constraint.
+    auto third_request = h.inject_request(fixture.scope, session, fixture.owner,
+                                          DirectorInjectionKind::narration, "Third.");
+    auto third = h.store->inject(third_request);
+    REQUIRE(third.has_value());
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_memory_translations SET status = 'blocked', "
+        "error_code = 'Bad.Code' WHERE status = 'pending'", "constraint");
 }

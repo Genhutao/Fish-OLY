@@ -58,6 +58,21 @@ public:
     virtual Result<DirectorPending> list_pending(const ListDirectorPendingRequest& request) = 0;
     virtual Result<DirectorInjectionRecallResult> recall_injection(
         const RecallDirectorInjectionRequest& request) = 0;
+
+    // ── Injection -> memory translation (F5++++) ──────────────────────────────
+    // Every committed injection appends one pending translation inside the inject
+    // transaction. `prepare_memory_translations` selects the earliest eligible pending
+    // rows for one tenant (optionally resetting blocked rows for retry), locking them
+    // for the reconciliation pass; `complete_memory_translation` records the applied
+    // candidate revision or a bounded machine error code with terminal-state handling;
+    // `list_memory_translations` is the bounded per-session read face. None of these
+    // mutate injections, timeline heads or facts.
+    virtual Result<DirectorMemoryTranslationPage> list_memory_translations(
+        const ListDirectorMemoryTranslationsRequest& request) = 0;
+    virtual Result<DirectorMemoryTranslationBatch> prepare_memory_translations(
+        const PrepareDirectorMemoryTranslationsRequest& request) = 0;
+    virtual Result<DirectorMemoryTranslationCompletion> complete_memory_translation(
+        const CompleteDirectorMemoryTranslationRequest& request) = 0;
 };
 
 } // namespace oly::director

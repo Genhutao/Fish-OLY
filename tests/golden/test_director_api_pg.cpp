@@ -12,7 +12,10 @@
 #include <oly/api/server.hpp>
 #include <oly/app/cell_service_gateway.hpp>
 #include <oly/cell_svc/cell_service.hpp>
+#include <oly/cell_svc/director_service.hpp>
+#include <oly/director/director.hpp>
 #include <oly/director_pg/postgres_director_store.hpp>
+#include <oly/memory_pg/postgres_memory_store.hpp>
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -35,6 +38,7 @@ namespace net = boost::asio;
 namespace bj = boost::json;
 namespace w = oly::world;
 namespace dp = oly::director_pg;
+namespace mp = oly::memory_pg;
 using tcp = net::ip::tcp;
 using PgFixture = oly::test::cell_pg::Fixture;
 
@@ -94,12 +98,13 @@ const bj::object& director_of(const bj::object& body, const char* key = "directo
 }
 
 struct DirectorApiFixture {
-    DirectorApiFixture(PgFixture& fixture, bool with_director)
+    DirectorApiFixture(PgFixture& fixture, bool with_director, bool with_memory = true)
         : pg(fixture), director_enabled(with_director), owner(pg.next_id<PrincipalId>()),
           other(pg.next_id<PrincipalId>()),
           dir(std::filesystem::temp_directory_path() /
               ("oly-director-api-pg-" + pg.next_id<CommandId>().str())),
-          director(with_director ? open_store() : nullptr) {
+          director(with_director ? open_store() : nullptr),
+          memory(with_memory ? open_memory_store() : nullptr) {
         world = world_pg::next_unassigned_world_with_tenant(pg, tenant);
         world_pg::seed_world_owner(pg, w::WorldKey{tenant, world}, owner);
         start();
@@ -123,6 +128,15 @@ struct DirectorApiFixture {
         return std::shared_ptr<dp::PostgresDirectorStore>{std::move(*opened)};
     }
 
+    std::shared_ptr<mp::PostgresMemoryStore> open_memory_store() {
+        mp::PostgresMemoryStoreOptions options;
+        options.connection_string = pg.dsn;
+        options.pool_size = 2;
+        auto opened = mp::PostgresMemoryStore::open(std::move(options));
+        if (!opened) FAIL("memory store open: " << opened.error().code);
+        return std::shared_ptr<mp::PostgresMemoryStore>{std::move(*opened)};
+    }
+
     std::shared_ptr<cell_svc::CellService> make_service() {
         cell_svc::CellServiceOptions options;
         options.store.connection_string = pg.dsn;
@@ -139,6 +153,7 @@ struct DirectorApiFixture {
         options.identity_window_ms = 60000;
         options.receipt_retention_ms = 86400000;
         options.director_store = director;
+        options.memory_store = memory;
         auto opened = cell_svc::CellService::open(std::move(options));
         if (!opened) FAIL("cell service open: " << opened.error().code);
         return std::shared_ptr<cell_svc::CellService>{std::move(*opened)};
@@ -296,6 +311,15 @@ struct DirectorApiFixture {
         return body;
     }
 
+    std::string memory_apply_path() const {
+        return "/v1/cell/director/memory-translations/apply";
+    }
+
+    std::string recall_path(const SessionId& session, const std::string& q) const {
+        return "/v1/cell/worlds/" + world.str() + "/memories/recall?persona=" + owner.str() +
+               "&session=" + session.str() + "&q=" + q;
+    }
+
     static bj::object recall_body(std::int64_t target_seq, const std::optional<const char*>& reason,
                                   const CommandId& command) {
         bj::object body{{"target_seq", target_seq}, {"command", command.str()}};
@@ -311,6 +335,7 @@ struct DirectorApiFixture {
     w::WorldId world;
     std::filesystem::path dir;
     std::shared_ptr<dp::PostgresDirectorStore> director;
+    std::shared_ptr<mp::PostgresMemoryStore> memory;
     std::unique_ptr<api::Server> server;
     std::uint16_t port{};
 };
@@ -1248,4 +1273,308 @@ TEST_CASE("Director HTTP consumption cursor: ack, pending, injection recalls and
                   409, "director.lifecycle_denied");
     REQUIRE(api.get(api.director_path(session, "cursor"), "da-read").result_int() == 200);
     REQUIRE(api.get(api.director_path(session, "pending"), "da-read").result_int() == 200);
+}
+
+TEST_CASE("Director HTTP injection memory translations reconcile into F3 memory",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId session = api.seed_session(5);
+
+    const auto list_path = [&](const std::string& suffix = {}) {
+        return api.director_path(session, "memory-translations") + suffix;
+    };
+    const auto memory_path = [&](const std::string& memory) {
+        return "/v1/cell/worlds/" + api.world.str() + "/memories/" + memory +
+               "?persona=" + api.owner.str() + "&session=" + session.str();
+    };
+    const bj::object apply_default{{"limit", 8}};
+
+    // Scope and permission gates stay ahead of any translation work. The actor without
+    // perm_director sees an empty reconciliation rather than another world's rows.
+    require_error(api.get(list_path(), "da-reply"), 403, "insufficient_scope");
+    require_error(api.get(list_path(), "db-read"), 403, "director.permission_denied");
+    require_error(api.post(api.memory_apply_path(), apply_default, "da-read"), 403,
+                  "insufficient_scope");
+    require_error(api.post(api.memory_apply_path(), apply_default, "da-reply"), 403,
+                  "insufficient_scope");
+    auto foreign_apply =
+        body_at(api.post(api.memory_apply_path(), apply_default, "db-admin"), 200);
+    CHECK(jstr(foreign_apply.at("state")) == "reconciled");
+    CHECK(number(foreign_apply.at("applied")) == 0);
+    CHECK(number(foreign_apply.at("blocked")) == 0);
+    CHECK(number(foreign_apply.at("unknown")) == 0);
+    CHECK_FALSE(foreign_apply.at("truncated").as_bool());
+    CHECK(foreign_apply.at("items").as_array().empty());
+    auto empty_list = body_at(api.get(list_path(), "da-read"), 200);
+    CHECK(jstr(empty_list.at("tenant")) == api.tenant.str());
+    CHECK(jstr(empty_list.at("world")) == api.world.str());
+    CHECK(empty_list.at("translations").as_array().empty());
+    CHECK_FALSE(empty_list.at("truncated").as_bool());
+
+    // Request validation for both routes.
+    require_error(api.post(api.memory_apply_path(), bj::object{{"limit", 0}}, "da-admin"),
+                  400, "validation_failed");
+    require_error(
+        api.post(api.memory_apply_path(),
+                 bj::object{{"limit",
+                             static_cast<std::int64_t>(
+                                 director::max_director_memory_translation_batch) +
+                                 1}},
+                 "da-admin"),
+        400, "validation_failed");
+    require_error(
+        api.post(api.memory_apply_path(), bj::object{{"retry_blocked", "yes"}},
+                 "da-admin"),
+        400, "validation_failed");
+    require_error(api.get(list_path("?limit=0"), "da-read"), 400, "validation_failed");
+    require_error(api.get(list_path("?status=bogus"), "da-read"), 400,
+                  "validation_failed");
+    require_error(api.get(list_path("?after_translation=bogus"), "da-read"), 400,
+                  "validation_failed");
+
+    // One committed injection appends one pending translation in the same transaction.
+    const CommandId inject_cmd = pg->next_id<CommandId>();
+    const std::string inject_text =
+        "A quiet lighthouse beam crosses the harbor at dusk.";
+    auto injected = body_at(
+        api.post(api.director_path(session, "inject"),
+                 DirectorApiFixture::inject_body("narration", inject_text, inject_cmd),
+                 "da-admin"),
+        201);
+    const auto& injection = effect_of(injected).at("injection").as_object();
+    const std::string injection_id = jstr(injection.at("injection_id"));
+    const auto parsed_injection =
+        director::DirectorInjectionId::from_string(injection_id);
+    REQUIRE(parsed_injection.has_value());
+    const auto expected_translation =
+        director::director_memory_translation_id_for(*parsed_injection);
+    const auto expected_memory = director::director_memory_id_for(expected_translation);
+    const auto expected_memory_command =
+        director::director_memory_command_id_for(expected_translation, inject_cmd);
+
+    auto pending_list = body_at(api.get(list_path(), "da-read"), 200);
+    REQUIRE(pending_list.at("translations").as_array().size() == 1);
+    CHECK_FALSE(pending_list.at("truncated").as_bool());
+    const auto& pending = pending_list.at("translations").as_array()[0].as_object();
+    CHECK(jstr(pending.at("translation_id")) == expected_translation.str());
+    CHECK(jstr(pending.at("injection_id")) == injection_id);
+    CHECK(jstr(pending.at("tenant")) == api.tenant.str());
+    CHECK(jstr(pending.at("world")) == api.world.str());
+    CHECK(jstr(pending.at("session")) == session.str());
+    CHECK(number(pending.at("injection_seq")) == 1);
+    CHECK(jstr(pending.at("kind")) == "narration");
+    CHECK(jstr(pending.at("owner")) == api.owner.str());
+    CHECK(jstr(pending.at("memory_id")) == expected_memory.str());
+    CHECK(jstr(pending.at("command")) == inject_cmd.str());
+    CHECK(jstr(pending.at("memory_command")) == expected_memory_command.str());
+    CHECK(jstr(pending.at("status")) == "pending");
+    CHECK(pending.at("candidate_revision").is_null());
+    CHECK(jstr(pending.at("error_code")).empty());
+    CHECK(number(pending.at("created_at_ms")) > 0);
+    CHECK(pending.at("applied_at_ms").is_null());
+    CHECK(number(pending.at("updated_at_ms")) == number(pending.at("created_at_ms")));
+    auto pending_filtered = body_at(api.get(list_path("?status=pending"), "da-read"), 200);
+    CHECK(pending_filtered.at("translations").as_array().size() == 1);
+    auto applied_filtered = body_at(api.get(list_path("?status=applied"), "da-read"), 200);
+    CHECK(applied_filtered.at("translations").as_array().empty());
+
+    // Reconciliation materializes the episode memory through the F3 authority.
+    auto reconciled =
+        body_at(api.post(api.memory_apply_path(), apply_default, "da-admin"), 200);
+    CHECK(jstr(reconciled.at("state")) == "reconciled");
+    CHECK(jstr(reconciled.at("tenant")) == api.tenant.str());
+    CHECK(number(reconciled.at("applied")) == 1);
+    CHECK(number(reconciled.at("blocked")) == 0);
+    CHECK(number(reconciled.at("unknown")) == 0);
+    CHECK_FALSE(reconciled.at("truncated").as_bool());
+    REQUIRE(reconciled.at("items").as_array().size() == 1);
+    const auto& applied_item = reconciled.at("items").as_array()[0].as_object();
+    CHECK(jstr(applied_item.at("translation")) == expected_translation.str());
+    CHECK(jstr(applied_item.at("injection")) == injection_id);
+    CHECK(jstr(applied_item.at("tenant")) == api.tenant.str());
+    CHECK(jstr(applied_item.at("world")) == api.world.str());
+    CHECK(jstr(applied_item.at("session")) == session.str());
+    CHECK(number(applied_item.at("injection_seq")) == 1);
+    CHECK(jstr(applied_item.at("memory_id")) == expected_memory.str());
+    CHECK(jstr(applied_item.at("status")) == "applied");
+    CHECK(number(applied_item.at("candidate_revision")) == 1);
+    CHECK(jstr(applied_item.at("error_code")).empty());
+    CHECK_FALSE(applied_item.at("memory_replayed").as_bool());
+    CHECK_FALSE(applied_item.at("unknown").as_bool());
+
+    auto applied_list =
+        body_at(api.get(list_path("?status=applied"), "da-read"), 200);
+    REQUIRE(applied_list.at("translations").as_array().size() == 1);
+    const auto& applied_row = applied_list.at("translations").as_array()[0].as_object();
+    CHECK(jstr(applied_row.at("status")) == "applied");
+    CHECK(number(applied_row.at("candidate_revision")) == 1);
+    CHECK(jstr(applied_row.at("error_code")).empty());
+    CHECK(number(applied_row.at("applied_at_ms")) >=
+          number(applied_row.at("created_at_ms")));
+    CHECK(number(applied_row.at("updated_at_ms")) ==
+          number(applied_row.at("applied_at_ms")));
+
+    // Applied translations are terminal for reconciliation: replaying the apply does
+    // not rewrite the memory or pick the row up again, even with retry_blocked.
+    auto replay_apply =
+        body_at(api.post(api.memory_apply_path(), apply_default, "da-admin"), 200);
+    CHECK(number(replay_apply.at("applied")) == 0);
+    CHECK(number(replay_apply.at("blocked")) == 0);
+    CHECK(number(replay_apply.at("unknown")) == 0);
+    CHECK(replay_apply.at("items").as_array().empty());
+    auto retry_apply = body_at(
+        api.post(api.memory_apply_path(),
+                 bj::object{{"limit", 8}, {"retry_blocked", true}}, "da-admin"),
+        200);
+    CHECK(number(retry_apply.at("applied")) == 0);
+    CHECK(retry_apply.at("items").as_array().empty());
+
+    // The memory is owned by the injecting principal in its session (owner=persona=actor).
+    auto stored = body_at(api.get(memory_path(expected_memory.str()), "da-read"), 200);
+    CHECK(jstr(stored.at("state")) == "ok");
+    CHECK(jstr(stored.at("tenant")) == api.tenant.str());
+    CHECK(jstr(stored.at("world")) == api.world.str());
+    CHECK(jstr(stored.at("owner")) == api.owner.str());
+    CHECK(jstr(stored.at("persona")) == api.owner.str());
+    CHECK(jstr(stored.at("session")) == session.str());
+    CHECK(jstr(stored.at("memory")) == expected_memory.str());
+    CHECK(number(stored.at("candidate_revision")) == 1);
+    CHECK(number(stored.at("overlay_revision")) == 0);
+    CHECK(jstr(stored.at("effective_state")) == "active");
+    CHECK(jstr(stored.at("effective_content")) == inject_text);
+    const auto& stored_revision = stored.at("revision").as_object();
+    CHECK(number(stored_revision.at("kind")) == 3);
+    CHECK(jstr(stored_revision.at("content")) == inject_text);
+    CHECK(number(stored_revision.at("source_seq")) == 1);
+    CHECK(jstr(stored_revision.at("inducer_version")) == "director.inject.v1");
+    CHECK(real(stored_revision.at("confidence")) == 1.0);
+    CHECK(real(stored_revision.at("importance")) == 0.5);
+    CHECK(number(stored_revision.at("decay_half_life_ms")) == 0);
+    CHECK(number(stored_revision.at("valid_from_ms")) ==
+          number(pending.at("created_at_ms")));
+    CHECK(number(stored_revision.at("observed_at_ms")) ==
+          number(pending.at("created_at_ms")));
+
+    auto recalled = body_at(api.get(api.recall_path(session, "harbor"), "da-read"), 200);
+    REQUIRE(recalled.at("hits").as_array().size() == 1);
+    const auto& hit = recalled.at("hits").as_array()[0].as_object();
+    CHECK(jstr(hit.at("memory")) == expected_memory.str());
+    CHECK(jstr(hit.at("content")) == inject_text);
+    CHECK(jstr(hit.at("session")) == session.str());
+    CHECK(number(hit.at("candidate_revision")) == 1);
+    // Another owner's scope never exposes this memory.
+    require_error(api.get(memory_path(expected_memory.str()), "db-read"), 404,
+                  "memory.not_found");
+
+    // A second injection appends a second pending translation; bounded pages resume
+    // strictly after the cursor and reconciliation picks it up independently.
+    const CommandId second_cmd = pg->next_id<CommandId>();
+    const std::string second_text = "Mist drifts over the empty docks.";
+    auto second_injected = body_at(
+        api.post(api.director_path(session, "inject"),
+                 DirectorApiFixture::inject_body("ambient", second_text, second_cmd),
+                 "da-admin"),
+        201);
+    const auto& second_injection = effect_of(second_injected).at("injection").as_object();
+    CHECK(number(second_injection.at("seq")) == 2);
+    const auto parsed_second = director::DirectorInjectionId::from_string(
+        jstr(second_injection.at("injection_id")));
+    REQUIRE(parsed_second.has_value());
+    const auto second_translation =
+        director::director_memory_translation_id_for(*parsed_second);
+    const auto second_memory = director::director_memory_id_for(second_translation);
+
+    // Evidence pages order by translation_id (a domain-separated hash), not by
+    // injection sequence, so identify rows by their deterministic ids.
+    auto page_one = body_at(api.get(list_path("?limit=1"), "da-read"), 200);
+    REQUIRE(page_one.at("translations").as_array().size() == 1);
+    CHECK(page_one.at("truncated").as_bool());
+    const auto& first_page_row =
+        page_one.at("translations").as_array()[0].as_object();
+    const std::string first_page_id = jstr(first_page_row.at("translation_id"));
+    REQUIRE((first_page_id == expected_translation.str() ||
+             first_page_id == second_translation.str()));
+    auto page_two = body_at(
+        api.get(list_path("?limit=1&after_translation=" + first_page_id), "da-read"),
+        200);
+    REQUIRE(page_two.at("translations").as_array().size() == 1);
+    CHECK_FALSE(page_two.at("truncated").as_bool());
+    const auto& second_row = page_two.at("translations").as_array()[0].as_object();
+    const bool second_is_later_injection =
+        jstr(second_row.at("translation_id")) == second_translation.str();
+    CHECK(jstr(second_row.at("translation_id")) ==
+          (first_page_id == expected_translation.str() ? second_translation.str()
+                                                       : expected_translation.str()));
+    CHECK(number(second_row.at("injection_seq")) ==
+          (second_is_later_injection ? 2 : 1));
+    CHECK(jstr(second_row.at("kind")) ==
+          (second_is_later_injection ? "ambient" : "narration"));
+    CHECK(jstr(second_row.at("memory_id")) ==
+          (second_is_later_injection ? second_memory.str() : expected_memory.str()));
+    CHECK(jstr(second_row.at("status")) ==
+          (second_is_later_injection ? "pending" : "applied"));
+    if (second_is_later_injection) {
+        CHECK(second_row.at("candidate_revision").is_null());
+        CHECK(jstr(second_row.at("error_code")).empty());
+    } else {
+        CHECK(number(second_row.at("candidate_revision")) == 1);
+    }
+
+    auto second_apply =
+        body_at(api.post(api.memory_apply_path(), bj::object{{"limit", 1}}, "da-admin"),
+                200);
+    CHECK(number(second_apply.at("applied")) == 1);
+    REQUIRE(second_apply.at("items").as_array().size() == 1);
+    const auto& second_item = second_apply.at("items").as_array()[0].as_object();
+    CHECK(jstr(second_item.at("translation")) == second_translation.str());
+    CHECK(jstr(second_item.at("memory_id")) == second_memory.str());
+    CHECK(jstr(second_item.at("status")) == "applied");
+    CHECK(number(second_item.at("candidate_revision")) == 1);
+    CHECK(number(second_item.at("injection_seq")) == 2);
+    auto second_stored = body_at(api.get(memory_path(second_memory.str()), "da-read"), 200);
+    CHECK(jstr(second_stored.at("effective_content")) == second_text);
+    const auto& second_revision = second_stored.at("revision").as_object();
+    CHECK(number(second_revision.at("kind")) == 3);
+    CHECK(number(second_revision.at("source_seq")) == 2);
+
+    // Frozen worlds stay readable for evidence but refuse reconciliation and injection.
+    api.set_lifecycle("frozen");
+    auto frozen_list = body_at(api.get(list_path(), "da-read"), 200);
+    CHECK(frozen_list.at("translations").as_array().size() == 2);
+    auto frozen_apply =
+        body_at(api.post(api.memory_apply_path(), apply_default, "da-admin"), 200);
+    CHECK(number(frozen_apply.at("applied")) == 0);
+    CHECK(frozen_apply.at("items").as_array().empty());
+    require_error(api.post(api.director_path(session, "inject"),
+                           DirectorApiFixture::inject_body("narration", "frozen",
+                                                           pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.lifecycle_denied");
+}
+
+TEST_CASE("Director HTTP memory translations fail closed without a memory store",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true, false};
+    const SessionId session = api.seed_session(1);
+
+    auto injected = body_at(
+        api.post(api.director_path(session, "inject"),
+                 DirectorApiFixture::inject_body(
+                     "narration", "No memory authority is assembled.",
+                     pg->next_id<CommandId>()),
+                 "da-admin"),
+        201);
+    CHECK(jstr(injected.at("state")) == "injected");
+    // The pending translation is still recorded and readable through the director store.
+    auto pending = body_at(
+        api.get(api.director_path(session, "memory-translations"), "da-read"), 200);
+    REQUIRE(pending.at("translations").as_array().size() == 1);
+    CHECK(jstr(pending.at("translations").as_array()[0].as_object().at("status")) ==
+          "pending");
+    require_error(api.post(api.memory_apply_path(), bj::object{{"limit", 8}}, "da-admin"),
+                  503, "memory.unavailable");
 }

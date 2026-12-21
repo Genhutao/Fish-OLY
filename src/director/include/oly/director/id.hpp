@@ -15,10 +15,12 @@ namespace oly::director {
 struct TagDirectorInjection {};
 struct TagDirectorRecall {};
 struct TagDirectorTurn {};
+struct TagDirectorMemoryTranslation {};
 
 using DirectorInjectionId = UlidId<TagDirectorInjection>;
 using DirectorRecallId = UlidId<TagDirectorRecall>;
 using DirectorTurnId = UlidId<TagDirectorTurn>;
+using DirectorMemoryTranslationId = UlidId<TagDirectorMemoryTranslation>;
 
 // Speed is a fixed-point Q16.16 ratio applied to the session clock: 0.25 -> 16384,
 // 1.0 -> 65536 (the default), 16.0 -> 1048576. Integers keep digests, storage and
@@ -43,6 +45,17 @@ inline constexpr std::uint32_t max_director_page_rows = 256;
 inline constexpr std::uint32_t default_director_page_rows = 64;
 
 inline constexpr std::uint32_t director_request_schema_version = 1;
+
+// ── Injection -> memory translation bounds (F5++++) ───────────────────────
+// One committed injection becomes one pending translation; reconciliation applies at
+// most a bounded batch per call. The target memory candidate revision is a fixed
+// episode of the injecting principal in the injection's session (owner=persona=actor).
+inline constexpr std::uint32_t max_director_memory_translation_batch = 32;
+inline constexpr std::uint32_t default_director_memory_translation_page = 64;
+inline constexpr std::size_t max_director_memory_error_code = 96;
+inline constexpr double director_memory_confidence = 1.0;
+inline constexpr double director_memory_importance = 0.5;
+inline constexpr std::string_view director_memory_inducer_version = "director.inject.v1";
 
 // ── Runtime turn ledger bounds (F5++) ──────────────────────────────────────
 // A tick is a bounded quantized beat count (1..16 autonomous beats since the last turn),

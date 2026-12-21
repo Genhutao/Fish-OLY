@@ -5622,7 +5622,8 @@ unsigned status_for(const Error& e) {
     if (e.code == "director.permission_denied") return 403;
     if (e.code == "director.world_not_found" || e.code == "director.session_not_found" ||
         e.code == "director.turn_not_found" ||
-        e.code == "director.injection_not_found") {
+        e.code == "director.injection_not_found" ||
+        e.code == "director.memory_translation_not_found") {
         return 404;
     }
     if (e.code == "director.identity_conflict" || e.code == "director.state_conflict" ||
@@ -5652,7 +5653,14 @@ unsigned status_for(const Error& e) {
         e.code == "director.cursor_command_immutable" ||
         e.code == "director.cursor_truncate_denied" ||
         e.code == "director.injection_already_recalled" ||
-        e.code == "director.injection_recall_immutable") {
+        e.code == "director.injection_recall_immutable" ||
+        e.code == "director.memory_translation_immutable" ||
+        e.code == "director.memory_translation_initial_invalid" ||
+        e.code == "director.memory_translation_transition_invalid" ||
+        e.code == "director.memory_translation_timestamp_invalid" ||
+        e.code == "director.memory_translation_applied_terminal" ||
+        e.code == "director.memory_translation_delete_denied" ||
+        e.code == "director.memory_translation_truncate_denied") {
         return 409;
     }
     if (e.code == "director.unavailable" || e.code == "director.unsupported" ||
@@ -7128,6 +7136,68 @@ bj::object entitlement_role_apply_item_json(const CellEntitlementRoleApplyItem& 
     out["error_code"] = item.error_code;
     out["unknown"] = item.unknown;
     return out;
+}
+
+// ── Injection -> memory translation helpers (F5++++) ─────────────────────────
+bj::object director_memory_translation_json(
+    const director::DirectorMemoryTranslation& translation) {
+    bj::object out;
+    out["translation_id"] = translation.translation_id.str();
+    out["injection_id"] = translation.injection_id.str();
+    out["tenant"] = translation.scope.tenant.str();
+    out["world"] = translation.scope.world.str();
+    out["session"] = translation.session.str();
+    out["injection_seq"] = translation.injection_seq;
+    out["kind"] = director::director_injection_kind_name(translation.kind);
+    out["owner"] = translation.owner.str();
+    out["memory_id"] = translation.memory.str();
+    out["command"] = translation.command.str();
+    out["memory_command"] = translation.memory_command.str();
+    out["status"] =
+        director::director_memory_translation_status_name(translation.status);
+    if (translation.candidate_revision) {
+        out["candidate_revision"] = *translation.candidate_revision;
+    } else {
+        out["candidate_revision"] = nullptr;
+    }
+    out["error_code"] = translation.error_code;
+    out["created_at_ms"] = translation.created_at_ms;
+    out["updated_at_ms"] = translation.updated_at_ms;
+    if (translation.applied_at_ms) {
+        out["applied_at_ms"] = *translation.applied_at_ms;
+    } else {
+        out["applied_at_ms"] = nullptr;
+    }
+    return out;
+}
+
+bj::object director_memory_apply_item_json(const CellDirectorMemoryApplyItem& item) {
+    bj::object out;
+    out["translation"] = item.translation.str();
+    out["injection"] = item.injection.str();
+    out["tenant"] = item.scope.tenant.str();
+    out["world"] = item.scope.world.str();
+    out["session"] = item.session.str();
+    out["injection_seq"] = item.injection_seq;
+    out["memory_id"] = item.memory.str();
+    out["status"] = director::director_memory_translation_status_name(item.status);
+    out["candidate_revision"] = item.candidate_revision;
+    out["error_code"] = item.error_code;
+    out["memory_replayed"] = item.memory_replayed;
+    out["unknown"] = item.unknown;
+    return out;
+}
+
+Result<director::DirectorMemoryTranslationStatus> director_memory_status_query(
+    const std::string_view query) {
+    const auto text = query_text(query, "status");
+    if (!text) return unexpected(err("director.invalid_status", "status is required"));
+    const auto status = director::director_memory_translation_status_from_name(*text);
+    if (!status) {
+        return unexpected(err("director.invalid_status",
+                              "status must be pending, applied or blocked"));
+    }
+    return *status;
 }
 
 } // namespace cell_http
@@ -10919,6 +10989,65 @@ awaitable<http::response<http::string_body>> handle_cell(
         }
     }
 
+    // ══ F5++++ director injection -> memory translation reconciliation ═════
+    // POST /v1/cell/director/memory-translations/apply (admin scope). Each eligible
+    // translation (active world where the authenticated actor holds perm_director) is
+    // materialized through the existing F3 memory authority with its deterministic
+    // memory command; deterministic rejections block, ambiguous COMMITs stay pending.
+    if (req.method() == http::verb::post && seg.size() == 5 &&
+        seg[2] == "director" && seg[3] == "memory-translations" &&
+        seg[4] == "apply") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto body = body_object(req);
+        if (!body)
+            co_return err_res(400, "validation_failed", "body must be a JSON object");
+        CellDirectorMemoryApplyRequest request;
+        request.tenant = *tenant;
+        request.actor = cred->principal;
+        if (const auto* limit_value = cell_http::field(*body, "limit");
+            limit_value != nullptr && !limit_value->is_null()) {
+            const auto limit = cell_http::i64_field(*body, "limit");
+            if (!limit || *limit <= 0 ||
+                *limit > static_cast<std::int64_t>(
+                             director::max_director_memory_translation_batch)) {
+                co_return err_res(400, "validation_failed", "limit is out of range");
+            }
+            request.limit = static_cast<std::uint32_t>(*limit);
+        }
+        if (const auto* retry = cell_http::field(*body, "retry_blocked");
+            retry != nullptr && !retry->is_null()) {
+            if (!retry->is_bool()) {
+                co_return err_res(400, "validation_failed",
+                                  "retry_blocked must be a boolean");
+            }
+            request.retry_blocked = retry->as_bool();
+        }
+        auto result =
+            co_await impl.cell_offload<Result<api::CellDirectorMemoryApplyResult>>(
+                [gateway, request]() {
+                    return gateway->apply_director_memory_translations(request);
+                });
+        if (!result) co_return err_res(503, result.error().code, result.error().message);
+        if (!result->has_value()) {
+            co_return err_res(cell_http::status_for(result->error()),
+                              result->error().code, result->error().message);
+        }
+        bj::array items;
+        for (const auto& item : (**result).items) {
+            items.push_back(cell_http::director_memory_apply_item_json(item));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["state"] = "reconciled";
+        response["applied"] = static_cast<std::uint64_t>((**result).applied);
+        response["blocked"] = static_cast<std::uint64_t>((**result).blocked);
+        response["unknown"] = static_cast<std::uint64_t>((**result).unknown);
+        response["truncated"] = (**result).truncated;
+        response["items"] = std::move(items);
+        co_return json_res(200, std::move(response));
+    }
+
     // ══ F5 persistent timeline / lineage ═══════════════════════════════════
     // Prefix /v1/cell/worlds/{world}/timeline. tenant comes from the assembly, world from
     // the path and actor/reader from the authenticated principal; none of those three is
@@ -12240,6 +12369,68 @@ awaitable<http::response<http::string_body>> handle_cell(
             }
             const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
             co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // ══ F5++++ injection -> memory translation evidence read ════════════
+        // GET .../sessions/{session}/director/memory-translations?status=&limit=&after_translation=
+        // (read scope + world perm_read_world inside the store).
+        if (req.method() == http::verb::get && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "memory-translations") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            CellDirectorMemoryTranslationsRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.reader = cred->principal;
+            if (const auto parsed = cell_http::query_u64_checked(query, "limit");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0 ||
+                    parsed.value > director::max_director_page_rows) {
+                    co_return err_res(400, "validation_failed", "limit must be 1..256");
+                }
+                request.limit = static_cast<std::uint32_t>(parsed.value);
+            }
+            if (cell_http::query_text(query, "status")) {
+                const auto status = cell_http::director_memory_status_query(query);
+                if (!status) {
+                    co_return err_res(400, "validation_failed", status.error().message);
+                }
+                request.status = *status;
+            }
+            if (const auto after = cell_http::query_text(query, "after_translation")) {
+                const auto parsed = cell_http::parse_path_id<
+                    director::DirectorMemoryTranslationId>(*after, "after_translation");
+                if (!parsed) {
+                    co_return err_res(400, "validation_failed", parsed.error().message);
+                }
+                request.after_translation = *parsed;
+            }
+            auto page = co_await impl.cell_offload<
+                Result<director::DirectorMemoryTranslationPage>>(
+                [gateway, request]() {
+                    return gateway->list_director_memory_translations(request);
+                });
+            if (!page) {
+                co_return err_res(503, page.error().code, page.error().message);
+            }
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array items;
+            for (const auto& translation : (**page).translations) {
+                items.push_back(
+                    cell_http::director_memory_translation_json(translation));
+            }
+            bj::object payload;
+            payload["translations"] = std::move(items);
+            payload["truncated"] = (**page).truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
         }
 
         co_return err_res(404, "not_found", "unknown timeline path");

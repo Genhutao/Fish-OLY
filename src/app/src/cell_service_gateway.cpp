@@ -1526,6 +1526,57 @@ api::CellDirectorInjectionRecallOutcome CellServiceGateway::recall_director_inje
     return service_->recall_director_injection(converted);
 }
 
+// ── Injection -> memory translation (F5++++) ────────────────────────────────
+
+Result<api::CellDirectorMemoryApplyResult>
+CellServiceGateway::apply_director_memory_translations(
+    const api::CellDirectorMemoryApplyRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ApplyDirectorMemoryTranslationsCommand converted;
+    converted.tenant = request.tenant;
+    converted.limit = request.limit;
+    converted.retry_blocked = request.retry_blocked;
+    converted.actor = request.actor;
+    auto applied = service_->apply_director_memory_translations(converted);
+    if (!applied) return unexpected(applied.error());
+    api::CellDirectorMemoryApplyResult out;
+    out.applied = applied->applied;
+    out.blocked = applied->blocked;
+    out.unknown = applied->unknown;
+    out.truncated = applied->truncated;
+    out.items.reserve(applied->items.size());
+    for (const auto& item : applied->items) {
+        api::CellDirectorMemoryApplyItem converted_item;
+        converted_item.translation = item.translation;
+        converted_item.injection = item.injection;
+        converted_item.scope = item.scope;
+        converted_item.session = item.session;
+        converted_item.injection_seq = item.injection_seq;
+        converted_item.memory = item.memory;
+        converted_item.status = item.status;
+        converted_item.candidate_revision = item.candidate_revision;
+        converted_item.error_code = item.error_code;
+        converted_item.memory_replayed = item.memory_replayed;
+        converted_item.unknown = item.unknown;
+        out.items.push_back(std::move(converted_item));
+    }
+    return out;
+}
+
+Result<director::DirectorMemoryTranslationPage>
+CellServiceGateway::list_director_memory_translations(
+    const api::CellDirectorMemoryTranslationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorMemoryTranslationsQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.status = request.status;
+    query.limit = request.limit;
+    query.after_translation = request.after_translation;
+    query.reader = request.reader;
+    return service_->list_director_memory_translations(query);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 api::CellEntitlementSubscriptionOutcome CellServiceGateway::subscribe_entitlement(

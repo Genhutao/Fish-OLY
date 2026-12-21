@@ -175,4 +175,49 @@ struct DirectorPendingQuery {
     PrincipalId reader;
 };
 
+// ── F5++++ injection -> memory translation ─────────────────────────────────
+// Reconciliation is not a CommandKey command: each translation is applied
+// idempotently through the deterministic memory.revision.put command derived at
+// injection time. A successful memory write is recorded as the applied candidate
+// revision; deterministic rejections are recorded as blocked (retryable) and an
+// ambiguous memory COMMIT leaves the translation pending and reports unknown.
+struct ApplyDirectorMemoryTranslationsCommand {
+    cell::TenantId tenant;
+    std::uint32_t limit{director::max_director_memory_translation_batch};
+    bool retry_blocked{};
+    PrincipalId actor;
+};
+
+struct DirectorMemoryTranslationsQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    std::optional<director::DirectorMemoryTranslationStatus> status;
+    std::uint32_t limit{director::default_director_memory_translation_page};
+    std::optional<director::DirectorMemoryTranslationId> after_translation;
+    PrincipalId reader;
+};
+
+struct DirectorMemoryApplyItem {
+    director::DirectorMemoryTranslationId translation;
+    director::DirectorInjectionId injection;
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint64_t injection_seq{};
+    oly::MemoryId memory;
+    director::DirectorMemoryTranslationStatus status{
+        director::DirectorMemoryTranslationStatus::pending};
+    std::uint64_t candidate_revision{};
+    std::string error_code;
+    bool memory_replayed{};
+    bool unknown{};
+};
+
+struct DirectorMemoryApplyResult {
+    std::vector<DirectorMemoryApplyItem> items;
+    std::size_t applied{};
+    std::size_t blocked{};
+    std::size_t unknown{};
+    bool truncated{};
+};
+
 } // namespace oly::cell_svc

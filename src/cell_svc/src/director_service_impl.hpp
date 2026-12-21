@@ -40,4 +40,10 @@ Result<director::DirectorCursor> read_director_cursor(const CellServiceOptions& 
 Result<director::DirectorPending> list_director_pending(
     const CellServiceOptions& options, const DirectorPendingQuery& query);
 
+Result<DirectorMemoryApplyResult> apply_director_memory_translations(
+    const CellServiceOptions& options,
+    const ApplyDirectorMemoryTranslationsCommand& command);
+Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
+    const CellServiceOptions& options, const DirectorMemoryTranslationsQuery& query);
+
 } // namespace oly::cell_svc::detail
