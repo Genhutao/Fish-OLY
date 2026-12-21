@@ -105,7 +105,9 @@ struct DirectorHarness {
 
     DirectorScopeFixture new_scope() {
         DirectorScopeFixture fixture;
-        fixture.scope = DirectorScope{new_id<cell::TenantId>(), new_id<w::WorldId>()};
+        cell::TenantId tenant{};
+        const auto world = world_pg::next_unassigned_world_with_tenant(pg, tenant);
+        fixture.scope = DirectorScope{tenant, world};
         fixture.owner = new_id<PrincipalId>();
         world_pg::seed_world_owner(pg, w::WorldKey{fixture.scope.tenant, fixture.scope.world},
                                    fixture.owner);

@@ -338,9 +338,65 @@ inline std::int64_t terminal_receipt_count(PGconn* conn, const cell::StreamKey& 
         "AND command_id = $3 AND state = 'committed' AND terminal_at_ms IS NOT NULL", args);
 }
 
+// Partitions already assigned in the shared test database, including the sealed ones
+// left behind by earlier runs. A fresh world must avoid all of them: seeding an
+// existing sealed partition would reuse another run's lifecycle.
+inline std::vector<bool> occupied_partitions(cell_pg::Fixture& pg) {
+    auto rows = cell_pg::sql(pg.conn, "SELECT partition_id FROM oly_cell.partitions");
+    std::vector<bool> occupied(cell::virtual_partition_count, false);
+    bool out_of_range = false;
+    for (int row = 0; row < PQntuples(rows); ++row) {
+        const char* const raw = PQgetvalue(rows, row, 0);
+        const auto length = static_cast<std::size_t>(PQgetlength(rows, row, 0));
+        std::int64_t partition{};
+        const auto parsed = std::from_chars(raw, raw + length, partition);
+        if (parsed.ec != std::errc{} || parsed.ptr != raw + length || partition < 0 ||
+            partition >= cell::virtual_partition_count) {
+            out_of_range = true;
+        } else {
+            occupied[static_cast<std::size_t>(partition)] = true;
+        }
+    }
+    REQUIRE_FALSE(out_of_range);
+    REQUIRE(PQntuples(rows) < static_cast<int>(cell::virtual_partition_count));
+    return occupied;
+}
+
+// A fresh world whose control-stream partition has never been assigned. Callers that
+// need a given tenant (cross-tenant isolation tests) keep it fixed and only draw the
+// world; other fixtures draw both a tenant and a world.
+inline world::WorldId next_unassigned_world(cell_pg::Fixture& pg, const cell::TenantId& tenant) {
+    const auto occupied = occupied_partitions(pg);
+    for (unsigned attempt = 0; attempt < 100000; ++attempt) {
+        const auto world = pg.next_id<world::WorldId>();
+        const cell::StreamKey control{tenant, world::world_stream_id(world)};
+        if (!occupied[cell::partition_for(control).value]) return world;
+    }
+    FAIL("cannot allocate an unassigned world control partition");
+    return world::WorldId{};
+}
+
+inline world::WorldId next_unassigned_world_with_tenant(cell_pg::Fixture& pg,
+                                                      cell::TenantId& tenant_out) {
+    const auto occupied = occupied_partitions(pg);
+    for (unsigned attempt = 0; attempt < 100000; ++attempt) {
+        const auto tenant = pg.next_id<cell::TenantId>();
+        const auto world = pg.next_id<world::WorldId>();
+        const cell::StreamKey control{tenant, world::world_stream_id(world)};
+        if (!occupied[cell::partition_for(control).value]) {
+            tenant_out = tenant;
+            return world;
+        }
+    }
+    FAIL("cannot allocate an unassigned world control partition");
+    return world::WorldId{};
+}
+
 // Seeds a fresh active world row with the control stream head and one owner, mirroring
 // the durable projection world genesis produces (without writing a fact/receipt). Used
 // by director tests whose authority checks world permissions/grants/gates on the world.
+// `key` must use a world from next_unassigned_world: seeding must never adopt an
+// existing (possibly sealed) partition from an earlier run.
 inline void seed_world_owner(cell_pg::Fixture& pg, const world::WorldKey& key,
                              PrincipalId owner) {
     const cell::StreamId stream = world::world_stream_id(key.world);

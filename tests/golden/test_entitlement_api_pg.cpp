@@ -236,7 +236,7 @@ struct EntitlementApiFixture {
     }
 
     world::WorldId seed_world() {
-        const auto id = pg.next_id<world::WorldId>();
+        const auto id = world_pg::next_unassigned_world(pg, tenant);
         world_pg::seed_world_owner(pg, world::WorldKey{tenant, id}, owner);
         return id;
     }

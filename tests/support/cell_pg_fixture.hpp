@@ -117,12 +117,22 @@ struct Fixture {
     cell::StreamKey next_unassigned_stream() {
         auto rows = sql(conn, "SELECT partition_id FROM oly_cell.partitions");
         std::vector<bool> occupied(cell::virtual_partition_count, false);
+        // Building the table is fixture bookkeeping, not a scored assertion per row:
+        // the shared database accumulates thousands of partitions across runs.
+        bool out_of_range = false;
         for (int row = 0; row < PQntuples(rows); ++row) {
-            const auto partition = integer(rows, row, 0);
-            REQUIRE(partition >= 0);
-            REQUIRE(partition < cell::virtual_partition_count);
-            occupied[static_cast<std::size_t>(partition)] = true;
+            const char* const raw = PQgetvalue(rows, row, 0);
+            const auto length = static_cast<std::size_t>(PQgetlength(rows, row, 0));
+            std::int64_t partition{};
+            const auto parsed = std::from_chars(raw, raw + length, partition);
+            if (parsed.ec != std::errc{} || parsed.ptr != raw + length || partition < 0 ||
+                partition >= cell::virtual_partition_count) {
+                out_of_range = true;
+            } else {
+                occupied[static_cast<std::size_t>(partition)] = true;
+            }
         }
+        REQUIRE_FALSE(out_of_range);
         REQUIRE(PQntuples(rows) < static_cast<int>(cell::virtual_partition_count));
         for (unsigned attempt = 0; attempt < 100000; ++attempt) {
             cell::StreamKey stream{next_id<cell::TenantId>(), next_id<cell::StreamId>()};

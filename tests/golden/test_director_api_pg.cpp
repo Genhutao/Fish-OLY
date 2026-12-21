@@ -95,12 +95,12 @@ const bj::object& director_of(const bj::object& body, const char* key = "directo
 
 struct DirectorApiFixture {
     DirectorApiFixture(PgFixture& fixture, bool with_director)
-        : pg(fixture), director_enabled(with_director),
-          tenant(pg.next_id<cell::TenantId>()), owner(pg.next_id<PrincipalId>()),
-          other(pg.next_id<PrincipalId>()), world(pg.next_id<w::WorldId>()),
+        : pg(fixture), director_enabled(with_director), owner(pg.next_id<PrincipalId>()),
+          other(pg.next_id<PrincipalId>()),
           dir(std::filesystem::temp_directory_path() /
               ("oly-director-api-pg-" + pg.next_id<CommandId>().str())),
           director(with_director ? open_store() : nullptr) {
+        world = world_pg::next_unassigned_world_with_tenant(pg, tenant);
         world_pg::seed_world_owner(pg, w::WorldKey{tenant, world}, owner);
         start();
     }
