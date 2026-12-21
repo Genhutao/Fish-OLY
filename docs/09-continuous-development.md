@@ -152,6 +152,14 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **本机测试注意事项（2026-12-21）。** 沙箱下 `reg.exe` 被拦截时 `vcvars64` 只给出 MSVC 目录，`scripts/build.py` 已通过文件系统 SDK 回退修复（见上节）。专用 PG 集群 `D:/oly-test-pg` 在 autovacuum 开启时曾出现子进程 `error code 487`（共享内存保留失败）导致 reinit 卡死；以 `-c autovacuum=off` 启动并在同一命令内完成启动→测试→`pg_ctl stop -m fast` 可稳定复跑；完整 CTest 约 275 s。
 - **尚未覆盖。** 真正的运行时执行器消费 turn 驱动模型、注入转记忆、召回对模型输出的实时影响、世界级批量暂停/步进、消费水位性能基准；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-22 F2+ 场景消息实时订阅实施记录
+
+- **范围。** 在既有 `/v1/stream` WS 上新增 `subscribe_scene` / `unsubscribe_scene`（与 `subscribe_cell` 同一请求约定）：read scope → 场景键（tenant/world/scene）→ 租户配置 → `since_seq` → 每连接 64 个订阅上限 → 先挂扇出再读授权页 → 补发 → `sync` → 实时。新增纯领域 `src/scene/include/oly/scene/subscription.hpp` + `src/scene/src/subscription.cpp` 的 `SceneMessageFeed`：授权游标、已交付水位、缓冲 + 在途未写帧合计 ≤ 一页 REST 上界（256 条 / 256 KiB）、页必须严格接续游标（`invalid`）或越界（`overflow` 不接收本页任何一条），`observe_written` 按连接单调帧号释放配额；`max_scene_subscriptions_per_connection = 64`。无 schema 迁移、无新增 DSN、无脚本门禁变化。
+- **服务端装配。** `src/api/src/server.cpp`：`SceneSub`（每订阅串行 drain，`wait_scene_progress` 在上一页未写完或队列触顶时让出 io 线程）、`try_enqueue_scene` 不触发 `drop_slow`、终态 `resync`（`slow_consumer`/`buffer_exceeded`）保留已入队帧、`publish_scene` 仅置 `pending` 由 drain 重读授权页、世界授权/角色/访客变更触发 `publish_scene_world` 让订阅在下一条投递前重检；`scene_fan_` 复用 `FanIndex` 弱引用索引，取消订阅与连接关闭释放。慢消费者停滞预算改为 `steady_clock` 500ms（原 1ms tick × 500 在 Windows 约 15ms 定时器粒度下会被拉长到数秒，导致慢消费者无法在预期窗口内收到 `resync`）。
+- **测试修正。** 复核用例时修正两处测试自身问题：授权到期用例只发布了 5 条消息却按 6 条断言；慢消费者用例在 96 条 32 KiB 消息发布（约 0.44 s）后立即开始读取，尚未越过停滞预算，现于发布后停留 800ms 不读再从上次 seq 续订。修正后 9 个 WS HTTP 用例全部通过。
+- **验证。** Release 构建收敛（`python scripts/build.py oly_tests --jobs 4`）；纯领域 `[scene]` 10 个用例/597 条断言、真实 PostgreSQL 5 个用例/1312 条断言、真实 HTTP+PG 9 个用例/3321 条断言（含 6 个 WS 订阅端到端用例）通过；gate 自扫 7 个用例/4148 条断言通过；完整 Release CTest **18/18**（290.72 s，`oly.pg` 195.34 s）通过。脚本门禁未变（无迁移）。
+- **尚未覆盖。** 跨 Cell/跨分区扇出、消息审核与保留清理、订阅/慢消费者指标、容量与性能基准；本切片不改变 N2–N5 未完成状态。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -159,6 +167,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
 | N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本（含真实 LOGIN 继承验证）、只读积压/计数审计（CLI schema 3）、期限收束端口/独立 worker 入口（0016）及 Cell PG 同语义基准入口已验收 | `oly-server`/统一编排集成与默认启用/告警待接、历史积压排空（只读核对已提供）、控制命令保留容量、正式双角色服务部署与连接冒烟、生产入口装配、跨 Cell 路由与同语义容量对比基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；窗口可选 `text_task` 固定费支持纯文本任务受理预留、fresh 安装一次结算/释放及无证据取消/到期释放；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过定向真实 PG 验收；genesis 不收费，不构成 admission quota、可变 usage 计费、外部未知效果对账或跨分区总额度保证 |
+| F2+ · 场景消息实时订阅 | `src/scene` 的 `SceneMessageFeed` + `/v1/stream` WS `subscribe_scene`/`unsubscribe_scene`：授权页补发→`sync`→实时、每投递重检访问、每连接 64 上限与重订阅替换、有界缓冲（256 条/256 KiB）与墙钟 500ms 慢消费者 `resync`、`unsubscribe`/断连释放 已落地并定向验收：`[scene]` 10/597、真实 PG 5/1312、HTTP+WS 9/3321、gate 7/4148；完整 CTest 18/18（290.72 s） | 跨 Cell 扇出、审核与保留清理、订阅指标与性能基准；不影响 N2–N5 未完成状态 |
 | F2 · 场景/共处/在场 | schema 0018 与 `src/scene` 已落地；真实 PG/HTTP 覆盖控制面、心跳/TTL/并发/重放、访客隔离、消息序号/分页与事实流不变性；`[scene]` 13/2,709、`[world]` 19/5,050 通过 | 场景消息实时广播/WS 订阅扇出、跨 Cell/分区搬迁、审核与历史清理、端到端性能基准；不改变 F3–F5、N4–N5 未完成状态 |
 | F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
 | F4 · 预算会计与治理 | `src/budget` 纯领域、schema 0020、`src/budget_pg`、CellService/HTTP 已落地并定向验收：`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538；脚本 7/7 + 逻辑恢复 9/9（迁移 1–20） | 跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束、性能基准；不影响 N2–N5 未完成状态 |

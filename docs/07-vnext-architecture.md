@@ -484,6 +484,16 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-21）：** schema 0027 在真实回环测试库应用（3 张新表、7 个触发器、迁移行 27）；纯领域 `[director]` 17 个用例/725 条断言、真实 PostgreSQL 8 个用例/2349 条断言、真实 HTTP+PG 6 个用例/1692 条断言通过，覆盖游标默认读不物化、严格前进/越界/回退拒绝、ack 重放与异摘要冲突、轮询快照分页与锚点下界、召回即时隐藏与重复召回、封存/冻结/权限/scope 门禁；gate 自扫 7 个用例/4118 条断言通过；脚本侧 `provision_postgres_runtime_role`/`verify_postgres_logical_backup`/`build` 单元测试 44 例（4 例需真实 PG 跳过）；完整 Release CTest 18/18（274.30 s，`oly.pg` 181.49 s）通过。同时修复测试夹具：世界夹具此前随机 WorldId 可能撞上共享库里历史 sealed 分区（`cell_pg_fixture.hpp` 断言 `"sealed" == "active"`）；现统一抽取未分配分区，并去掉分区表逐行计分断言（共享库已累积数千分区）。尚未覆盖：真正执行 turn 驱动模型、注入转记忆、多会话批量控制与消费水位性能基准；不改变 N2–N5 未完成状态。
 
+### 8.1.13 F2+ 场景消息实时订阅（2026-12-22）
+
+**背景与边界。** F2 已有场景控制面与数据面、每场景递增 `seq` 的消息日志与有界 REST 消息页；WS 只有 `subscribe_cell` 与旧会话流。本切片在既有 `/v1/stream` WS 上新增 `subscribe_scene` / `unsubscribe_scene`：与 REST 消息页共用同一授权读函数（`list_scene_messages`，同一 reader 校验、排序与 256 条 / 256 KiB 上界），先补发（`since_seq` 之后按 seq 升序）→ `sync` → 实时；每次投递都重新授权，访客能力/世界授权的撤销或按数据库时间到期在下一条消息投递时即以流内 `error`（`scene.permission_denied` 等）终结订阅，不等待显式通知。不新增迁移、不新增 DSN；跨 Cell 扇出、消息审核与清理、端到端性能基准不在本切片范围。
+
+**D-SCENE-4：纯投递状态与有界背压。** `src/scene/subscription.hpp` 的 `SceneMessageFeed` 是纯状态机：保存授权游标 `cursor`、已交付连接的最新 `released_seq`、已交给连接但尚未写出 socket 的帧记账（`released`/`observe_written(connection frames_written)`），缓冲中的消息 + 在途未写帧合计不得超过一页 REST 上界（256 条 / 256 KiB）。`offer(page)` 要求页严格接续游标、seq 严格递增、同场景键、消息身份/时间/正文边界合法且 `upper_seq` 一致，否则终态 `invalid`；越界终态 `overflow` 且不接收本页任何一条（游标与已交付水位保持不变，客户端从 `released_seq` 续订无损重取）。不静默丢弃任何已入队帧。帧号以连接出站队列的单调入队计数对齐，FIFO 写出保证 `observe_written` 只释放真正离开队列的配额。
+
+**D-SCENE-5：WS 协议、授权重检与慢消费者终态。** `subscribe_scene` 首查 read scope（`insufficient_scope`），再校验与 `subscribe_cell` 同形的场景键（`bad_stream`）、租户必须等于已配置 Cell 租户（`cell_unavailable`）、`since_seq` 为 0..int64 上界（`bad_cursor`）；单连接最多 `max_scene_subscriptions_per_connection = 64` 个场景订阅（超出 `scene.subscription_limit`），同场景重订阅替换旧订阅。先挂扇出再读第一页：提交期间的场景消息置 `pending`，sync 后补读，不在快照与实时之间漏消息。首条未命中/无权限返回带 `stream` 的流内 `error`（`scene.not_found`/`world.not_found`/`scene.permission_denied`）且无 catch-up/sync，与 REST 页一致。每订阅一个串行 drain 协程：上一页全部写出前不读下一页；出站队列触顶时等待队列空间；自上次帧写出起超过 500ms 墙钟预算（按 `steady_clock` 度量，不按 1ms tick 计数——Windows 定时器粒度约 15ms 会把 tick 预算拉长数倍）则以终态 `resync`（`{op:"resync", stream, to_seq, reason:"slow_consumer"}`）结束并解除订阅；缓冲越界 `reason:"buffer_exceeded"`；存储 `cell_busy` 有界重试，其余错误以流内 `error` 结束。`sync` 帧为 `{op:"sync", stream, from_seq: since_seq+1, to_seq: cursor}`。`unsubscribe_scene` 与连接关闭释放订阅与扇出索引，不依赖在场租约。
+
+**验收记录（2026-12-22）：** 无 schema 迁移；纯领域 `[scene]` 10 个用例/597 条断言、真实 PostgreSQL `[integration][cell_pg][scene]` 5 个用例/1312 条断言、真实 HTTP+PG `[integration][api][cell][scene]` 9 个用例/3321 条断言通过，覆盖补发/实时顺序与同帧字段、同命令重放去重、续传游标与 head 对齐、访客/世界授权撤销与按数据库时间到期在下一条投递终结、每场景扇出与每连接 64 上限、重订阅替换、慢消费者停滞 `resync` 与从最后 seq 续订、缓冲越界、取消订阅与连接关闭释放、订阅不依赖在场租约；gate 自扫 7 个用例/4148 条断言通过；完整 Release CTest 18/18（290.72 s，`oly.pg` 195.34 s）通过。尚未覆盖：跨 Cell 扇出、消息审核/清理、订阅指标与容量基准；不改变 N2–N5 未完成状态。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
