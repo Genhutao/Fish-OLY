@@ -97,6 +97,67 @@ class PinnedCommandLine(unittest.TestCase):
         self.assertEqual(line, 'cmd.exe /d /s /c "chcp 65001 >nul && set "VSLANG=1033" && ninja -n"')
 
 
+class WindowsSdkFallback(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.kits = self.root / 'Windows Kits' / '10'
+        self.env = {'ProgramFiles(x86)': str(self.root)}
+        self.add_sdk('10.0.1.0')
+        self.add_sdk('10.0.2.0')
+
+    def add_sdk(self, version):
+        include = self.kits / 'Include' / version
+        (include / 'um').mkdir(parents=True)
+        (include / 'um' / 'windows.h').write_text('', encoding='utf-8')
+        (include / 'ucrt').mkdir()
+        (include / 'shared').mkdir()
+        lib = self.kits / 'Lib' / version
+        (lib / 'ucrt' / 'x64').mkdir(parents=True)
+        (lib / 'um' / 'x64').mkdir(parents=True)
+        (self.kits / 'bin' / version / 'x64').mkdir(parents=True)
+
+    def test_newest_complete_sdk_is_selected(self):
+        (self.kits / 'Include' / '10.0.3.0' / 'um').mkdir(parents=True)
+        (self.kits / 'Include' / '10.0.3.0' / 'um' / 'windows.h').write_text('', encoding='utf-8')
+        include, lib, _ = build.windows_sdk_dirs(self.env)
+        self.assertTrue(all('10.0.2.0' in path for path in include + lib))
+        self.assertEqual(include, [str(self.kits / 'Include' / '10.0.2.0' / name)
+                                   for name in ('ucrt', 'shared', 'um')])
+        self.assertEqual(lib, [str(self.kits / 'Lib' / '10.0.2.0' / 'ucrt' / 'x64'),
+                               str(self.kits / 'Lib' / '10.0.2.0' / 'um' / 'x64')])
+
+    def test_incomplete_version_is_skipped(self):
+        (self.kits / 'Include' / '10.0.3.0' / 'um').mkdir(parents=True)
+        (self.kits / 'Include' / '10.0.3.0' / 'um' / 'windows.h').write_text('', encoding='utf-8')
+        include, _, _ = build.windows_sdk_dirs(self.env)
+        self.assertTrue(include and all('10.0.2.0' in path for path in include))
+
+    def test_missing_kits_returns_none(self):
+        self.assertIsNone(build.windows_sdk_dirs({'ProgramFiles(x86)': str(self.root / 'none')}))
+
+    def test_includes_sdk_when_vcvars_left_it_out(self):
+        env = {'INCLUDE': r'D:\VC\include', 'LIB': r'D:\VC\lib', 'Path': r'C:\Windows'}
+        merged = build.with_windows_sdk(dict(env, **self.env))
+        self.assertTrue(merged['INCLUDE'].startswith(r'D:\VC\include;'))
+        self.assertIn(str(self.kits / 'Include' / '10.0.2.0' / 'ucrt'), merged['INCLUDE'])
+        self.assertTrue(merged['LIB'].startswith(r'D:\VC\lib;'))
+        self.assertIn(str(self.kits / 'Lib' / '10.0.2.0' / 'ucrt' / 'x64'), merged['LIB'])
+        self.assertTrue(merged['Path'].startswith(r'C:\Windows;'))
+
+    def test_existing_sdk_is_not_duplicated(self):
+        include = str(self.kits / 'Include' / '10.0.2.0' / 'ucrt')
+        lib = str(self.kits / 'Lib' / '10.0.2.0' / 'ucrt' / 'x64')
+        env = dict(self.env, INCLUDE=include, LIB=lib, PATH=str(self.kits / 'bin' / '10.0.2.0' / 'x64'))
+        merged = build.with_windows_sdk(env)
+        self.assertEqual(merged['INCLUDE'], include)
+        self.assertEqual(merged['LIB'], lib)
+
+    def test_no_visual_studio_inherits_environment(self):
+        self.assertIsNone(build.vcvars_environment(None, 'cmd.exe', os.environ))
+
+
 class PendingSteps(unittest.TestCase):
     def test_no_work(self):
         self.assertEqual(build.pending_steps("ninja: Entering directory `b'\nninja: no work to do.\n"), 0)

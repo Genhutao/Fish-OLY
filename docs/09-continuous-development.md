@@ -141,6 +141,8 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 
 **仓库清理（均为未跟踪且已忽略的文件，不涉及已跟踪内容与业务数据）。** 删除：仓库根目录 8 个 `.obj` / `.pdb`；`scripts/__pycache__/`；`build/` 顶层 244 个临时脚本、日志、输出与源码备份（`.py` 66、`.log` 93、`.txt` 41、`.bak` 15、`.bat` 14 等）；`build/win-release/` 顶层 89 个会话脚本/记录与 `tests/` 下 15 个测试日志；`build/agent-{a,b,c}-archive/`（12-12 源码备份）；`build/win-debug/`（3.1G，12-18 后未用）与 `build/rel-sym/`（1.1G，12-09 符号构建树）。`build/` 由 5.7G 降到 1.5G。保留待定：`archive/`（1.1M，11-29 / 12-05 改动前快照）与 `build/` 顶层 25 个 12-06/07 的旧 JSON 探针/回执输出；`.workbuddy/` 为工具数据未动。仓库外的测试集群 `D:/oly-test-pg` 未清理，本轮结束后已正常关停。
 
+**构建入口 SDK 回退（2026-12-21）。** `scripts/build.py` 先在一个 `cmd.exe` 中运行 `vcvars64` 并捕获其环境（每个 configure / 构建 / 查询复用同一份环境，不再每条命令重启 vcvars）；当 `vcvars64` 无法通过 `reg.exe` 读取 Windows SDK（受限沙箱 / 精简镜像）时，回退为枚举 `%ProgramFiles(x86)%\Windows Kits\10` 中最新的完整版本，向 `INCLUDE`/`LIB`/`PATH` 追加 `ucrt`、`shared`、`um`（及 `winrt`）目录。已捕获环境的 SDK 不重复追加，无 Visual Studio 时仍沿用调用方环境。此前沙箱实测 `vcvars64` 只给出 MSVC 目录，编译报 `crtdbg.h` 不存在；回退后 `scripts/build.py` 在 `--jobs 4` 下正常增量编译并收敛。`test_build.py` 增至 28 例（新增 SDK 枚举、不完整版本跳过、已有 SDK 不重复、无 VS 继承环境）。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |

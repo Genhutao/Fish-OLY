@@ -29,6 +29,7 @@
   - `--check` 只校验不改树；跑测试与提交前必须 `--check` 为 converged。首次配置先设 `VCPKG_ROOT=D:/Player/VS/vcpkg`。
   - 脚本单测：`python -I -B -m unittest discover -s scripts -p test_build.py`（22 例，不调用编译器）。
 - **为什么必须固定环境（2026-12-20 实测）**：CMake 每次 configure 都重新探测本地化的 `/showIncludes` 前缀，并按**当时控制台代码页**写入 `CMakeFiles/rules.ninja`；MSVC 按构建时控制台代码页输出依赖行；Ninja 逐字节比较前缀并按 UTF-8 解析路径。在 GBK 控制台下 configure 或构建会落入两种坏状态：前缀不匹配 → 对象被记成**零依赖**，`ninja -n` 报 no work 但改头文件不再触发重编译（漏依赖，比重复编译更危险）；或依赖被记成不可解析的 GBK 路径 → 每次构建重编约 200 个对象。本机 `VSLANG=1033` 不会让 `cl` 改说英文，真正起作用的是代码页 65001。脚本发现非 UTF-8 前缀会自动在固定环境下重配置，发现零依赖对象会删除并重建。
+- **SDK 回退（2026-12-21）**：脚本先用一个 `cmd.exe` 运行 `vcvars64` 并捕获其环境，之后每个 configure / 构建 / 查询复用同一份环境与 `chcp 65001`/`VSLANG=1033` 固定项。若 `vcvars64` 因 `reg.exe` 不可用（受限沙箱）读不到 Windows SDK，脚本改为枚举 `%ProgramFiles(x86)%\Windows Kits\10` 的最新完整版本并追加 `INCLUDE`/`LIB`/`PATH` 的 `ucrt`/`shared`/`um`/`winrt` 与 `ucrt\x64`/`um\x64`/`bin\x64`；已有 SDK 的环境不重复追加。仍须通过 `scripts/build.py` 构建。
 - **产物位置（唯一允许的落盘位置）**：
 
   | 内容 | 位置 |

@@ -39,6 +39,7 @@ configure. Exit codes: 0 converged, 1 configure/build failure or usage error,
 2 build tree not converged.
 """
 import argparse
+import locale
 import os
 from pathlib import Path
 import re
@@ -93,6 +94,98 @@ def tool_path_prefix(ninja, cmake):
         if os.path.isabs(tool) and os.path.dirname(tool) not in dirs:
             dirs.append(os.path.dirname(tool))
     return ';'.join(dirs)
+
+
+def windows_sdk_dirs(env):
+    """(include, lib, bin) suffixes of the newest installed Windows 10/11 SDK, or None.
+
+    vcvars64 discovers the SDK through reg.exe. Where registry access is unavailable
+    (locked-down sandboxes, stripped images) the files are still on disk, so fall back
+    to enumerating `Windows Kits/10` and use the newest complete version.
+    """
+    root = Path(env.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'Windows Kits' / '10'
+    versions = []
+    for version_dir in (root / 'Include').glob('10.*'):
+        version = version_dir.name
+        lib_root = root / 'Lib' / version
+        if not (version_dir / 'um' / 'windows.h').is_file():
+            continue
+        if not (version_dir / 'ucrt').is_dir() or not (lib_root / 'ucrt' / 'x64').is_dir():
+            continue
+        if not (lib_root / 'um' / 'x64').is_dir():
+            continue
+        parts = version.split('.')
+        if all(part.isdigit() for part in parts):
+            versions.append((tuple(int(part) for part in parts), version))
+    if not versions:
+        return None
+    version = max(versions)[1]
+    base = root / 'Include' / version
+    include = [str(base / name) for name in ('ucrt', 'shared', 'um', 'winrt')
+               if (base / name).is_dir()]
+    lib_base = root / 'Lib' / version
+    lib = [str(lib_base / 'ucrt' / 'x64'), str(lib_base / 'um' / 'x64')]
+    bin_dir = root / 'bin' / version / 'x64'
+    return include, lib, str(bin_dir) if bin_dir.is_dir() else None
+
+
+def with_windows_sdk(env):
+    """Append the on-disk Windows SDK to INCLUDE/LIB/PATH when vcvars could not.
+
+    A captured environment that already carries the SDK is left untouched. Paths are
+    matched case-insensitively because cmd.exe variable names are case-insensitive.
+    """
+    sdk = windows_sdk_dirs(env)
+    if sdk is None:
+        return env
+    include, lib, bin_dir = sdk
+    out = dict(env)
+    names = {key.upper(): key for key in out}
+
+    def append(name, values):
+        key = names.get(name)
+        if key is None:
+            out[name] = ';'.join(values)
+            names[name] = name
+            return
+        current = out[key]
+        out[key] = current + ';' + ';'.join(values) if current else ';'.join(values)
+
+    if not any('\\ucrt' in part.lower() for part in (out.get(names.get('INCLUDE', 'INCLUDE'), '')
+                                                     or '').split(';')):
+        append('INCLUDE', include)
+    if not any(part.rstrip('\\').lower().endswith('\\ucrt\\x64')
+               for part in (out.get(names.get('LIB', 'LIB'), '') or '').split(';')):
+        append('LIB', lib)
+    if bin_dir and bin_dir.lower() not in (out.get(names.get('PATH', 'PATH'), '') or '').lower():
+        append('PATH', [bin_dir])
+    return out
+
+
+def vcvars_environment(vs, comspec, env):
+    """Capture the environment vcvars64 produces, with the on-disk SDK appended.
+
+    Running vcvars64 once and passing the resulting environment to each configure,
+    build and query keeps the pin identical for every step and avoids a cmd.exe +
+    vcvars start per command. Returns None when no Visual Studio was located, so the
+    caller inherits its own environment.
+    """
+    if vs is None:
+        return None
+    line = 'call "{}" >nul && set'.format(vs / VCVARS)
+    done = subprocess.run('{} /d /s /c "{}"'.format(comspec, line),
+                          capture_output=True, env=env, timeout=120)
+    text = done.stdout.decode(locale.getpreferredencoding(False) or 'mbcs', errors='replace')
+    captured = {}
+    for row in text.splitlines():
+        if '=' not in row or row.startswith('='):
+            continue
+        key, value = row.split('=', 1)
+        if key:
+            captured[key] = value
+    if not captured:
+        return None
+    return with_windows_sdk(captured)
 
 
 def pinned_command_line(script, vs, comspec, path_prefix=''):
@@ -169,14 +262,15 @@ def main():
     comspec = os.environ.get('ComSpec', 'cmd.exe')
     path_prefix = tool_path_prefix(ninja, cmake)
     suffix = ' ' + ' '.join(args.targets) if args.targets else ''
+    build_env = vcvars_environment(vs, comspec, dict(os.environ))
 
     def run_live(script):
-        line = pinned_command_line(script, vs, comspec, path_prefix)
-        return subprocess.run(line, cwd=str(root)).returncode
+        line = pinned_command_line(script, None, comspec, path_prefix)
+        return subprocess.run(line, cwd=str(root), env=build_env).returncode
 
     def run_captured(script):
-        line = pinned_command_line(script, vs, comspec, path_prefix)
-        done = subprocess.run(line, cwd=str(root), capture_output=True)
+        line = pinned_command_line(script, None, comspec, path_prefix)
+        done = subprocess.run(line, cwd=str(root), capture_output=True, env=build_env)
         return done.stdout.decode('utf-8', errors='replace'), done.returncode
 
     def objects_without_deps():
