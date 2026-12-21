@@ -8,13 +8,16 @@
 #include <oly/app/cell_service_gateway.hpp>
 #include <oly/scene/id.hpp>
 #include <oly/scene/scene.hpp>
+#include <oly/scene/subscription.hpp>
 #include <oly/world/world.hpp>
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
@@ -23,7 +26,9 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 using namespace oly;
 using namespace oly::test;
@@ -388,6 +393,198 @@ struct SceneApiFixture {
     std::filesystem::path dir;
     std::unique_ptr<api::Server> server;
     std::uint16_t port{};
+};
+
+// ── F2+ WS 客户端（与 test_cell_api_pg.cpp 同一回环 Beast 形态）──────────────────
+// read() 断言在超时内收到一帧；quiet() 等满一段静默窗口并交回期间到达的帧，用于
+// “恰好 N 次 / 零次”断言。quiet() 只探测内核接收缓冲、不取消在途读，连接保持可用；
+// 只有 read() 超时（用例已失败）才会取消在途读。
+constexpr auto kWsTimeout = std::chrono::seconds(5);
+constexpr auto kWsQuiet = std::chrono::milliseconds(300);
+
+struct WsClient {
+    net::io_context ioc;
+    std::optional<beast::websocket::stream<tcp::socket>> ws;
+    bj::object last;
+    ~WsClient() { disconnect(); }
+
+    // receive_buffer: 把内核接收缓冲钉小，慢消费者用例才能确定性地让服务端写泵停滞。
+    void connect(std::uint16_t port, const std::string& token,
+                 std::optional<int> receive_buffer = std::nullopt) {
+        tcp::socket socket{ioc};
+        if (receive_buffer) {
+            socket.open(tcp::v4());
+            socket.set_option(net::socket_base::receive_buffer_size(*receive_buffer));
+        }
+        socket.connect({net::ip::make_address("127.0.0.1"), port});
+        ws.emplace(std::move(socket));
+        ws->set_option(beast::websocket::stream_base::decorator(
+            [&token](http::request<http::empty_body>& request) {
+                request.set(http::field::authorization, "Bearer " + token);
+            }));
+        ws->handshake("127.0.0.1", "/v1/stream");
+    }
+
+    void disconnect() {
+        if (!ws) return;
+        boost::system::error_code ec;
+        ws->next_layer().close(ec);
+        ws.reset();
+    }
+
+    void send(const bj::object& frame) { ws->write(net::buffer(bj::serialize(frame))); }
+
+    static bj::object scene_frame(const char* op, const sc::SceneKey& key) {
+        bj::object frame;
+        frame["op"] = op;
+        frame["tenant"] = key.tenant.str();
+        frame["world"] = key.world.str();
+        frame["scene"] = key.scene.str();
+        return frame;
+    }
+
+    void subscribe(const sc::SceneKey& key, std::int64_t since_seq) {
+        auto frame = scene_frame("subscribe_scene", key);
+        frame["since_seq"] = since_seq;
+        send(frame);
+    }
+
+    void unsubscribe(const sc::SceneKey& key) { send(scene_frame("unsubscribe_scene", key)); }
+
+    void ping() {
+        bj::object frame;
+        frame["op"] = "ping";
+        send(frame);
+    }
+
+    bool read_frame(std::chrono::milliseconds timeout) {
+        std::optional<std::string> frame;
+        auto buffer = std::make_shared<beast::flat_buffer>();
+        net::steady_timer timer{ioc};
+        timer.expires_after(timeout);
+        ws->async_read(*buffer, [&](boost::system::error_code ec, std::size_t) {
+            if (!ec) frame = beast::buffers_to_string(buffer->data());
+            timer.cancel();
+        });
+        timer.async_wait([&](boost::system::error_code ec) {
+            if (!ec) {
+                boost::system::error_code ignored;
+                ws->next_layer().cancel(ignored);
+            }
+        });
+        ioc.run();
+        ioc.restart();
+        if (!frame) return false;
+        INFO("WS frame: " << *frame);
+        last = bj::parse(*frame).as_object();
+        return true;
+    }
+
+    bj::object read() {
+        REQUIRE(read_frame(kWsTimeout));
+        return last;
+    }
+
+    std::size_t pending_bytes() const {
+        boost::system::error_code ec;
+        const auto available = ws->next_layer().available(ec);
+        return ec ? 0 : available;
+    }
+
+    // 静默窗口内到达的帧照常读出并返回；窗口内一帧未到才算静默。
+    std::vector<bj::object> quiet(std::chrono::milliseconds window) {
+        std::vector<bj::object> frames;
+        const auto deadline = std::chrono::steady_clock::now() + window;
+        for (;;) {
+            if (pending_bytes() > 0) {
+                frames.push_back(read());
+                continue;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return frames;
+    }
+};
+
+std::string scene_stream(const sc::SceneKey& key) {
+    return "scene:" + key.tenant.str() + ":" + key.world.str() + ":" + key.scene.str();
+}
+
+std::int64_t scene_message_count(const std::vector<bj::object>& frames) {
+    std::int64_t count = 0;
+    for (const auto& frame : frames) {
+        if (jstr(frame.at("op")) == "scene.message") ++count;
+    }
+    return count;
+}
+
+void require_scene_message(const bj::object& frame, const std::string& stream,
+                           std::int64_t seq, const std::string& sender,
+                           const std::string& body_hex) {
+    CHECK(jstr(frame.at("op")) == "scene.message");
+    CHECK(jstr(frame.at("stream")) == stream);
+    CHECK(number(frame.at("seq")) == seq);
+    CHECK(jstr(frame.at("sender")) == sender);
+    CHECK(jstr(frame.at("body_hex")) == body_hex);
+    CHECK(jstr(frame.at("id")).size() == 26);
+    CHECK(number(frame.at("created_at_ms")) > 0);
+}
+
+void require_scene_sync(const bj::object& frame, const std::string& stream,
+                        std::int64_t from_seq, std::int64_t to_seq) {
+    CHECK(jstr(frame.at("op")) == "sync");
+    CHECK(jstr(frame.at("stream")) == stream);
+    CHECK(number(frame.at("from_seq")) == from_seq);
+    CHECK(number(frame.at("to_seq")) == to_seq);
+}
+
+void require_scene_error(const bj::object& frame, const std::optional<std::string>& stream,
+                         const std::string& code) {
+    INFO("WS frame: " << bj::serialize(frame));
+    CHECK(jstr(frame.at("op")) == "error");
+    CHECK(jstr(frame.at("code")) == code);
+    if (stream) {
+        CHECK(frame.contains("stream"));
+        if (frame.contains("stream")) CHECK(jstr(frame.at("stream")) == *stream);
+    }
+}
+
+// 先建世界 + 场景，并让 owner 进入（发言需要有效在场租约）。
+struct SceneWsRig {
+    explicit SceneWsRig(SceneApiFixture& api, PgFixture& pg, std::string title = "WS Hall")
+        : fixture(api), database(pg) {
+        body_at(fixture.post("/v1/cell/worlds", fixture.create_world_body(database.next_id<CommandId>())), 201);
+        scene = database.next_id<sc::SceneId>();
+        key = sc::SceneKey{fixture.tenant, fixture.world_id, scene};
+        stream = scene_stream(key);
+        messages_path = fixture.scene_path(scene, "/messages");
+        body_at(fixture.post(fixture.world_path("/scenes"),
+                             fixture.scene_create_body(scene, std::move(title), 16,
+                                                       database.next_id<CommandId>())),
+                201);
+        body_at(fixture.post(fixture.scene_path(scene, "/enter"),
+                             fixture.enter_body(database.next_id<CommandId>(), 300000),
+                             "scene-owner-reply"),
+                200);
+    }
+
+    // owner 以 reply scope 发一条场景消息，返回响应体。
+    bj::object post(std::string_view text, const std::string& token = "scene-owner-reply",
+                    const std::optional<CommandId>& command = std::nullopt) const {
+        return body_at(fixture.post(messages_path,
+                                    fixture.message_body(command ? *command : database.next_id<CommandId>(),
+                                                          text),
+                                    token),
+                       200);
+    }
+
+    SceneApiFixture& fixture;
+    PgFixture& database;
+    sc::SceneId scene;
+    sc::SceneKey key;
+    std::string stream;
+    std::string messages_path;
 };
 
 } // namespace
@@ -861,4 +1058,474 @@ TEST_CASE("Scene PG HTTP hides expired presence and rejects heartbeat until re-e
     REQUIRE(presence_again.at("presence").as_array().size() == 1);
     CHECK(jstr(presence_again.at("presence").as_array()[0].as_object().at("principal")) ==
           api.owner.str());
+}
+
+// ── F2+ 场景消息实时订阅（WS 扇出）────────────────────────────────────────────
+
+TEST_CASE("Scene PG WS subscribes catches up then delivers live messages in order",
+          "[integration][api][cell][scene][ws]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene WS e2e skipped");
+    SceneApiFixture api{*pg};
+    SceneWsRig rig{api, *pg, "Live Hall"};
+
+    // Messages that already exist are caught up in seq order with the REST page fields.
+    std::vector<std::string> sent_ids;
+    for (const std::string_view text : {"one", "two"}) {
+        const auto recorded = rig.post(text);
+        sent_ids.push_back(jstr(recorded.at("message").as_object().at("id")));
+    }
+    WsClient subscriber;   // Destroyed before the owning server stops, including on REQUIRE failure.
+    subscriber.connect(api.port, "scene-owner-read");
+    subscriber.subscribe(rig.key, 0);
+    const auto rest_page = body_at(
+        api.get(rig.messages_path + "?after=0&limit=256&max_bytes=262144"), 200);
+    REQUIRE(rest_page.at("messages").as_array().size() == 2);
+    for (std::size_t index = 0; index < 2; ++index) {
+        const auto frame = subscriber.read();
+        CHECK(jstr(frame.at("op")) == "scene.message");
+        CHECK(jstr(frame.at("stream")) == rig.stream);
+        const auto& rest_message = rest_page.at("messages").as_array()[index].as_object();
+        for (const char* field : {"id", "seq", "sender", "body_hex", "created_at_ms"}) {
+            INFO("field: " << field);
+            CHECK(frame.at(field) == rest_message.at(field));
+        }
+        CHECK(jstr(frame.at("id")) == sent_ids[index]);
+        CHECK(number(frame.at("seq")) == static_cast<std::int64_t>(index + 1));
+    }
+    require_scene_sync(subscriber.read(), rig.stream, 1, 2);
+    CHECK(subscriber.quiet(kWsQuiet).empty());
+
+    // A message posted through REST reaches the subscriber next, exactly once.
+    const CommandId live_command = pg->next_id<CommandId>();
+    const auto live = rig.post("live", "scene-owner-reply", live_command);
+    require_scene_message(subscriber.read(), rig.stream, 3, api.owner.str(), text_hex("live"));
+    CHECK(subscriber.last.at("id") == live.at("message").as_object().at("id"));
+    CHECK(subscriber.quiet(kWsQuiet).empty());
+    // An idempotent replay notifies too; the cursor deduplicates it, so no second frame.
+    const auto replayed = rig.post("live", "scene-owner-reply", live_command);
+    CHECK(replayed.at("replayed").as_bool() == true);
+    CHECK(subscriber.quiet(kWsQuiet).empty());
+
+    // Resume from the last received seq: only newer messages are replayed, then sync.
+    WsClient resumed;
+    resumed.connect(api.port, "scene-owner-read");
+    resumed.subscribe(rig.key, 2);
+    require_scene_message(resumed.read(), rig.stream, 3, api.owner.str(), text_hex("live"));
+    require_scene_sync(resumed.read(), rig.stream, 3, 3);
+    CHECK(resumed.quiet(kWsQuiet).empty());
+
+    // A cursor at the head yields sync only (from_seq may exceed to_seq: nothing replayed).
+    WsClient at_head;
+    at_head.connect(api.port, "scene-owner-read");
+    at_head.subscribe(rig.key, 3);
+    require_scene_sync(at_head.read(), rig.stream, 4, 3);
+    CHECK(at_head.quiet(kWsQuiet).empty());
+
+    // Fan-out: every subscriber receives the next message exactly once.
+    rig.post("four");
+    for (WsClient* client : {&subscriber, &resumed, &at_head}) {
+        require_scene_message(client->read(), rig.stream, 4, api.owner.str(), text_hex("four"));
+        CHECK(client->quiet(kWsQuiet).empty());
+    }
+
+    // A visitor holding the view bit reads the same log through its own authorized cursor.
+    body_at(api.post(api.scene_path(rig.scene, "/visitors"),
+                     api.visitor_grant_body(api.visitor, 1, pg->next_id<CommandId>())),
+            200);
+    WsClient visitor;
+    visitor.connect(api.port, "scene-visitor-read");
+    visitor.subscribe(rig.key, 0);
+    for (std::int64_t seq = 1; seq <= 4; ++seq) {
+        const auto frame = visitor.read();
+        CHECK(jstr(frame.at("op")) == "scene.message");
+        CHECK(jstr(frame.at("stream")) == rig.stream);
+        CHECK(number(frame.at("seq")) == seq);
+    }
+    require_scene_sync(visitor.read(), rig.stream, 1, 4);
+    rig.post("five");
+    require_scene_message(visitor.read(), rig.stream, 5, api.owner.str(), text_hex("five"));
+    CHECK(visitor.quiet(kWsQuiet).empty());
+}
+
+TEST_CASE("Scene PG WS rechecks scene read access on every delivery",
+          "[integration][api][cell][scene][ws]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene WS e2e skipped");
+    SceneApiFixture api{*pg};
+    SceneWsRig rig{api, *pg, "Guarded Hall"};
+    rig.post("before");
+
+    // Request conventions follow subscribe_cell: credential scope, key and cursor first.
+    {
+        WsClient scoped;   // reply scope only: the read face needs the read scope
+        scoped.connect(api.port, "scene-owner-reply");
+        scoped.subscribe(rig.key, 0);
+        require_scene_error(scoped.read(), std::nullopt, "insufficient_scope");
+    }
+    {
+        WsClient anonymous;
+        anonymous.connect(api.port, "not-a-registered-token");
+        anonymous.subscribe(rig.key, 0);
+        require_scene_error(anonymous.read(), std::nullopt, "insufficient_scope");
+    }
+    {
+        WsClient bad;
+        bad.connect(api.port, "scene-owner-read");
+        auto nil_scene = WsClient::scene_frame("subscribe_scene", rig.key);
+        nil_scene["scene"] = sc::SceneId{}.str();
+        bad.send(nil_scene);
+        require_scene_error(bad.read(), std::nullopt, "bad_stream");
+
+        auto text_cursor = WsClient::scene_frame("subscribe_scene", rig.key);
+        text_cursor["since_seq"] = "3";
+        bad.send(text_cursor);
+        require_scene_error(bad.read(), rig.stream, "bad_cursor");
+
+        bad.subscribe(rig.key, -1);
+        require_scene_error(bad.read(), rig.stream, "bad_cursor");
+
+        auto beyond = WsClient::scene_frame("subscribe_scene", rig.key);
+        beyond["since_seq"] = std::uint64_t{1} << 63;
+        bad.send(beyond);
+        require_scene_error(bad.read(), rig.stream, "bad_cursor");
+
+        const auto other_tenant = pg->next_id<cell::TenantId>();
+        auto wrong_tenant = WsClient::scene_frame("subscribe_scene", rig.key);
+        wrong_tenant["tenant"] = other_tenant.str();
+        bad.send(wrong_tenant);
+        require_scene_error(bad.read(),
+                            scene_stream(sc::SceneKey{other_tenant, rig.key.world, rig.key.scene}),
+                            "cell_unavailable");
+
+        const auto missing_scene = pg->next_id<sc::SceneId>();
+        const sc::SceneKey missing_key{api.tenant, api.world_id, missing_scene};
+        bad.subscribe(missing_key, 0);
+        require_scene_error(bad.read(), scene_stream(missing_key), "scene.not_found");
+
+        const auto missing_world =
+            w::WorldId::from_bytes(pg->next_id<CommandId>().bytes());
+        const sc::SceneKey orphan_key{api.tenant, missing_world, rig.key.scene};
+        bad.subscribe(orphan_key, 0);
+        require_scene_error(bad.read(), scene_stream(orphan_key), "world.not_found");
+    }
+    // No world permission and no visitor capability: refused exactly like the REST page.
+    {
+        WsClient outsider;
+        outsider.connect(api.port, "scene-outsider-read");
+        outsider.subscribe(rig.key, 0);
+        require_scene_error(outsider.read(), rig.stream, "scene.permission_denied");
+        CHECK(outsider.quiet(kWsQuiet).empty());   // terminal: no catch-up and no sync
+    }
+
+    // A revoked visitor capability ends the subscription without waiting for a message.
+    const auto granted = body_at(
+        api.post(api.scene_path(rig.scene, "/visitors"),
+                 api.visitor_grant_body(api.visitor, 1, pg->next_id<CommandId>())),
+        200);
+    const auto grant_id = effect_string(effect_at(granted, "scene_visitor_granted"),
+                                        {"grant", "grant_id", "scene_grant"});
+    WsClient visitor;
+    visitor.connect(api.port, "scene-visitor-read");
+    visitor.subscribe(rig.key, 0);
+    require_scene_message(visitor.read(), rig.stream, 1, api.owner.str(), text_hex("before"));
+    require_scene_sync(visitor.read(), rig.stream, 1, 1);
+    rig.post("visible");
+    require_scene_message(visitor.read(), rig.stream, 2, api.owner.str(), text_hex("visible"));
+    CHECK(visitor.quiet(kWsQuiet).empty());
+    body_at(api.post(api.scene_path(rig.scene, "/visitors/" + grant_id + "/revoke"),
+                     api.command_body(pg->next_id<CommandId>())),
+            200);
+    require_scene_error(visitor.read(), rig.stream, "scene.permission_denied");
+    rig.post("hidden");
+    CHECK(visitor.quiet(kWsQuiet).empty());
+
+    // World-level access rides the same rule: a revoked world grant ends the subscription.
+    const auto enterer_command = pg->next_id<CommandId>();
+    body_at(api.post(api.world_path("/roles"),
+                     {{"role", "enterer"},
+                      {"permissions", static_cast<std::int64_t>(w::perm_enter_scene)},
+                      {"command", enterer_command.str()}}),
+            200);
+    const auto member_command = pg->next_id<CommandId>();
+    const auto member_grant = body_at(
+        api.post(api.world_path("/grants"),
+                 {{"principal", api.guest.str()},
+                  {"role", "enterer"},
+                  {"extra_permissions", std::int64_t{0}},
+                  {"command", member_command.str()}}),
+        200);
+    const auto member_grant_id =
+        effect_string(effect_at(member_grant, "grant_issued"), {"grant", "grant_id"});
+    WsClient member;
+    member.connect(api.port, "scene-guest-read");
+    member.subscribe(rig.key, 0);
+    for (std::int64_t seq = 1; seq <= 3; ++seq) {
+        const auto frame = member.read();
+        CHECK(jstr(frame.at("op")) == "scene.message");
+        CHECK(number(frame.at("seq")) == seq);
+    }
+    require_scene_sync(member.read(), rig.stream, 1, 3);
+    rig.post("member-visible");
+    require_scene_message(member.read(), rig.stream, 4, api.owner.str(),
+                          text_hex("member-visible"));
+    CHECK(member.quiet(kWsQuiet).empty());
+    body_at(api.post(api.world_path("/grants/" + member_grant_id + "/revoke"),
+                     api.command_body(pg->next_id<CommandId>())),
+            200);
+    require_scene_error(member.read(), rig.stream, "scene.permission_denied");
+    rig.post("member-hidden");
+    CHECK(member.quiet(kWsQuiet).empty());
+
+    // Time-based expiry has no notification: the next delivery re-authorizes and ends the
+    // subscription instead of leaking the new message.
+    body_at(api.post(api.scene_path(rig.scene, "/visitors"),
+                     api.visitor_grant_body(api.outsider, 3, pg->next_id<CommandId>(),
+                                            world_pg::wall_now(pg->conn) + 400)),
+            200);
+    WsClient expiring;
+    expiring.connect(api.port, "scene-outsider-read");
+    expiring.subscribe(rig.key, 0);
+    for (std::int64_t seq = 1; seq <= 5; ++seq) {
+        const auto frame = expiring.read();
+        CHECK(jstr(frame.at("op")) == "scene.message");
+        CHECK(number(frame.at("seq")) == seq);
+    }
+    require_scene_sync(expiring.read(), rig.stream, 1, 5);
+    CHECK(expiring.quiet(kWsQuiet).empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    rig.post("after-expiry");
+    require_scene_error(expiring.read(), rig.stream, "scene.permission_denied");
+    CHECK(expiring.quiet(kWsQuiet).empty());
+}
+
+TEST_CASE("Scene PG WS fan-out is per scene bounded per connection and replaced on resubscribe",
+          "[integration][api][cell][scene][ws]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene WS e2e skipped");
+    SceneApiFixture api{*pg};
+    SceneWsRig rig{api, *pg, "Fan Hall"};
+    const auto other = pg->next_id<sc::SceneId>();
+    body_at(api.post(api.world_path("/scenes"),
+                     api.scene_create_body(other, "Other Hall", 4, pg->next_id<CommandId>())),
+            201);
+    const sc::SceneKey other_key{api.tenant, api.world_id, other};
+    const auto other_stream = scene_stream(other_key);
+    body_at(api.post(api.scene_path(other, "/enter"),
+                     api.enter_body(pg->next_id<CommandId>(), 300000), "scene-owner-reply"),
+            200);
+
+    // Two subscribers of one scene; the second also follows a second scene on the same link.
+    WsClient one;
+    one.connect(api.port, "scene-owner-read");
+    one.subscribe(rig.key, 0);
+    require_scene_sync(one.read(), rig.stream, 1, 0);
+    WsClient two;
+    two.connect(api.port, "scene-owner-read");
+    two.subscribe(rig.key, 0);
+    two.subscribe(other_key, 0);
+    const auto first = two.read();
+    const auto second = two.read();
+    const auto first_stream = jstr(first.at("stream"));
+    const auto second_stream = jstr(second.at("stream"));
+    CHECK(((first_stream == rig.stream && second_stream == other_stream) ||
+           (first_stream == other_stream && second_stream == rig.stream)));
+    for (const auto* frame : {&first, &second}) {
+        CHECK(jstr(frame->at("op")) == "sync");
+        CHECK(number(frame->at("from_seq")) == 1);
+        CHECK(number(frame->at("to_seq")) == 0);
+    }
+
+    rig.post("to-rig");
+    require_scene_message(one.read(), rig.stream, 1, api.owner.str(), text_hex("to-rig"));
+    require_scene_message(two.read(), rig.stream, 1, api.owner.str(), text_hex("to-rig"));
+    CHECK(scene_message_count(one.quiet(kWsQuiet)) == 0);
+    CHECK(scene_message_count(two.quiet(kWsQuiet)) == 0);
+    body_at(api.post(api.scene_path(other, "/messages"),
+                     api.message_body(pg->next_id<CommandId>(), "to-other"), "scene-owner-reply"),
+            200);
+    require_scene_message(two.read(), other_stream, 1, api.owner.str(), text_hex("to-other"));
+    CHECK(scene_message_count(two.quiet(kWsQuiet)) == 0);
+    CHECK(scene_message_count(one.quiet(kWsQuiet)) == 0);   // per scene: `one` never sees it
+
+    // Re-subscribing a scene on a connection replaces its previous subscription.
+    one.subscribe(rig.key, 1);
+    require_scene_sync(one.read(), rig.stream, 2, 1);
+    rig.post("once");
+    require_scene_message(one.read(), rig.stream, 2, api.owner.str(), text_hex("once"));
+    CHECK(scene_message_count(one.quiet(kWsQuiet)) == 0);   // exactly one copy, not two
+
+    // Per-connection bound: at most max_scene_subscriptions_per_connection scenes, then refused.
+    std::vector<sc::SceneKey> many;
+    for (std::size_t index = 0; index <= sc::max_scene_subscriptions_per_connection; ++index) {
+        const auto id = pg->next_id<sc::SceneId>();
+        body_at(api.post(api.world_path("/scenes"),
+                         api.scene_create_body(id, "Crowded " + std::to_string(index), 1,
+                                               pg->next_id<CommandId>())),
+                201);
+        many.push_back(sc::SceneKey{api.tenant, api.world_id, id});
+    }
+    const auto refused_key = many.back();
+    WsClient crowded;
+    crowded.connect(api.port, "scene-owner-read");
+    for (std::size_t index = 0; index < sc::max_scene_subscriptions_per_connection; ++index) {
+        crowded.subscribe(many[index], 0);
+    }
+    crowded.subscribe(refused_key, 0);
+    std::size_t syncs = 0;
+    bool refused = false;
+    while (!refused) {
+        const auto frame = crowded.read();
+        if (jstr(frame.at("op")) == "sync") {
+            CHECK(number(frame.at("from_seq")) == 1);
+            CHECK(number(frame.at("to_seq")) == 0);
+            ++syncs;
+        } else {
+            require_scene_error(frame, scene_stream(refused_key), "scene.subscription_limit");
+            refused = true;
+        }
+    }
+    while (syncs < sc::max_scene_subscriptions_per_connection) {
+        const auto frame = crowded.read();
+        CHECK(jstr(frame.at("op")) == "sync");
+        ++syncs;
+    }
+    CHECK(scene_message_count(crowded.quiet(kWsQuiet)) == 0);
+}
+
+TEST_CASE("Scene PG WS lagging subscriber receives resync and resumes from its last seq",
+          "[integration][api][cell][scene][ws]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene WS e2e skipped");
+    SceneApiFixture api{*pg};
+    SceneWsRig rig{api, *pg, "Slow Hall"};
+    // Maximal messages: one REST page is sixteen of them, each a 32 KiB hex frame.
+    const std::string big(sc::max_scene_message_body_bytes, 'x');
+    constexpr std::int64_t posted = 96;
+    WsClient slow;   // Small kernel receive buffer and it never reads while the log grows.
+    slow.connect(api.port, "scene-owner-read", 8192);
+    slow.subscribe(rig.key, 0);
+    require_scene_sync(slow.read(), rig.stream, 1, 0);
+    for (std::int64_t index = 0; index < posted; ++index) rig.post(big);
+    // Stay unread past the stall budget so the server deterministically observes a
+    // slow consumer before we start draining the socket; otherwise the posts finish
+    // inside the budget and the client is no longer slow when it begins reading.
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+
+    // The stalled writer is reported as a terminal resync after the frames already queued.
+    std::int64_t last_seq = 0;
+    bool resynced = false;
+    for (std::size_t guard = 0; guard < static_cast<std::size_t>(posted) + 8; ++guard) {
+        const auto frame = slow.read();
+        const auto op = jstr(frame.at("op"));
+        if (op == "resync") {
+            CHECK(jstr(frame.at("stream")) == rig.stream);
+            CHECK(jstr(frame.at("reason")) == "slow_consumer");
+            CHECK(number(frame.at("to_seq")) == last_seq);
+            resynced = true;
+            break;
+        }
+        REQUIRE(op == "scene.message");
+        CHECK(number(frame.at("seq")) == last_seq + 1);
+        CHECK(jstr(frame.at("body_hex")).size() == 2 * sc::max_scene_message_body_bytes);
+        last_seq = number(frame.at("seq"));
+    }
+    REQUIRE(resynced);
+    CHECK(last_seq >= 1);
+    CHECK(last_seq < posted);
+
+    // Terminal: the released subscription delivers nothing although the log keeps growing.
+    rig.post(big);
+    slow.ping();
+    for (bj::object frame = slow.read(); jstr(frame.at("op")) != "pong"; frame = slow.read()) {
+        FAIL("frame after terminal resync: " << bj::serialize(frame));
+    }
+
+    // Re-subscribe with the last received seq: the remainder arrives in order, then sync.
+    slow.subscribe(rig.key, last_seq);
+    for (std::int64_t seq = last_seq + 1; seq <= posted + 1; ++seq) {
+        const auto frame = slow.read();
+        CHECK(jstr(frame.at("op")) == "scene.message");
+        CHECK(number(frame.at("seq")) == seq);
+    }
+    require_scene_sync(slow.read(), rig.stream, last_seq + 1, posted + 1);
+    CHECK(scene_message_count(slow.quiet(kWsQuiet)) == 0);
+    const auto rest_page = body_at(
+        api.get(rig.messages_path + "?after=0&limit=1&max_bytes=65536"), 200);
+    CHECK(number(rest_page.at("upper_seq")) >= 1);
+}
+
+TEST_CASE("Scene PG WS unsubscribe and connection close release scene subscriptions",
+          "[integration][api][cell][scene][ws]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene WS e2e skipped");
+    SceneApiFixture api{*pg};
+    SceneWsRig rig{api, *pg, "Release Hall"};
+    WsClient client;
+    client.connect(api.port, "scene-owner-read");
+    client.subscribe(rig.key, 0);
+    require_scene_sync(client.read(), rig.stream, 1, 0);
+
+    // unsubscribe_scene releases the subscription; the connection itself stays usable.
+    client.unsubscribe(rig.key);
+    client.ping();
+    CHECK(jstr(client.read().at("op")) == "pong");
+    rig.post("after-unsubscribe");
+    client.ping();
+    CHECK(jstr(client.read().at("op")) == "pong");
+    CHECK(scene_message_count(client.quiet(kWsQuiet)) == 0);
+
+    // Connection close releases it too: nothing is queued for the dead socket, and a fresh
+    // subscription sees every message exactly once.
+    client.disconnect();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    rig.post("after-close");
+    WsClient fresh;
+    fresh.connect(api.port, "scene-owner-read");
+    fresh.subscribe(rig.key, 0);
+    require_scene_message(fresh.read(), rig.stream, 1, api.owner.str(),
+                          text_hex("after-unsubscribe"));
+    require_scene_message(fresh.read(), rig.stream, 2, api.owner.str(), text_hex("after-close"));
+    require_scene_sync(fresh.read(), rig.stream, 1, 2);
+    CHECK(scene_message_count(fresh.quiet(kWsQuiet)) == 0);
+}
+
+TEST_CASE("Scene PG WS subscription does not depend on the subscriber's presence lease",
+          "[integration][api][cell][scene][ws]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene WS e2e skipped");
+    SceneApiFixture api{*pg};
+    body_at(api.post("/v1/cell/worlds", api.create_world_body(pg->next_id<CommandId>())), 201);
+    const auto scene = pg->next_id<sc::SceneId>();
+    body_at(api.post(api.world_path("/scenes"),
+                     api.scene_create_body(scene, "Lease Hall", 4, pg->next_id<CommandId>())),
+            201);
+    const sc::SceneKey key{api.tenant, api.world_id, scene};
+    const auto stream = scene_stream(key);
+    const auto messages_path = api.scene_path(scene, "/messages");
+    body_at(api.post(api.scene_path(scene, "/enter"),
+                     api.enter_body(pg->next_id<CommandId>(), 150), "scene-owner-reply"),
+            200);
+    body_at(api.post(messages_path, api.message_body(pg->next_id<CommandId>(), "one"),
+                     "scene-owner-reply"),
+            200);
+    WsClient subscriber;
+    subscriber.connect(api.port, "scene-owner-read");
+    subscriber.subscribe(key, 0);
+    require_scene_message(subscriber.read(), stream, 1, api.owner.str(), text_hex("one"));
+    require_scene_sync(subscriber.read(), stream, 1, 1);
+
+    // The lease expires; read access (REST parity) never depended on it. The owner re-enters
+    // to speak again and the same subscription keeps delivering.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto expired = body_at(api.get(api.scene_path(scene, "/presence")), 200);
+    CHECK(expired.at("presence").as_array().empty());
+    body_at(api.post(api.scene_path(scene, "/enter"),
+                     api.enter_body(pg->next_id<CommandId>(), 300000), "scene-owner-reply"),
+            200);
+    body_at(api.post(messages_path, api.message_body(pg->next_id<CommandId>(), "two"),
+                     "scene-owner-reply"),
+            200);
+    require_scene_message(subscriber.read(), stream, 2, api.owner.str(), text_hex("two"));
+    CHECK(subscriber.quiet(kWsQuiet).empty());
 }

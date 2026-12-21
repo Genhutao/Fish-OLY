@@ -1,13 +1,16 @@
 #include <oly/scene/id.hpp>
 #include <oly/scene/scene.hpp>
+#include <oly/scene/subscription.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace oly;
@@ -282,4 +285,388 @@ TEST_CASE("Scene visitor grant and message ids are deterministic and field-sensi
     CHECK(*grant_other != *base_grant);
     CHECK(*message_other != *base_message);
     CHECK(grant_other->bytes() != message_other->bytes());
+}
+
+// ── F2+ 场景消息实时订阅：游标 / 有界缓冲 / resync 决策（纯逻辑，无 IO 无时钟）──────
+
+namespace {
+
+const SceneKey feed_key{make_id<cell::TenantId>(1), make_id<world::WorldId>(2),
+                        make_id<SceneId>(7)};
+
+SceneMessageView feed_message(std::uint64_t seq, std::size_t body_bytes) {
+    SceneMessageView message;
+    message.id = make_id<SceneMessageId>(static_cast<std::uint32_t>(seq));
+    message.key = feed_key;
+    message.seq = seq;
+    message.sender = make_id<PrincipalId>(3);
+    message.body.assign(body_bytes, std::byte{0x41});
+    message.created_at = cell::UnixMillis{static_cast<std::int64_t>(1000 + seq)};
+    return message;
+}
+
+// after = 读页时的游标；空页的 upper_seq 等于它（与存储读面一致）。
+SceneMessagePage feed_page(std::uint64_t after, std::size_t count, std::size_t body_bytes,
+                           bool more) {
+    SceneMessagePage page;
+    page.upper_seq = after;
+    for (std::size_t i = 0; i < count; ++i) {
+        page.messages.push_back(feed_message(after + 1 + i, body_bytes));
+    }
+    if (count != 0) page.upper_seq = after + count;
+    page.more = more;
+    return page;
+}
+
+// 把缓冲全部交给连接（帧号从 first_frame 起连续），返回下一帧号。
+std::uint64_t release_all(SceneMessageFeed& feed, std::uint64_t first_frame) {
+    while (feed.release(first_frame).has_value()) ++first_frame;
+    return first_frame;
+}
+
+} // namespace
+
+TEST_CASE("Scene subscription bounds mirror the REST message page and validate the cursor",
+          "[scene][subscription]") {
+    CHECK(max_scene_subscription_events == 256);
+    CHECK(max_scene_subscription_events == max_scene_message_page_rows);
+    CHECK(max_scene_subscription_bytes == 256 * 1024);
+    CHECK(max_scene_subscription_bytes == max_scene_message_page_bytes);
+    CHECK(max_scene_subscription_bytes >= max_scene_message_body_bytes);
+    CHECK(max_scene_subscriptions_per_connection == 64);
+
+    const auto int64_max =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    CHECK(valid_scene_since_seq(0));
+    CHECK(valid_scene_since_seq(1));
+    CHECK(valid_scene_since_seq(int64_max));
+    CHECK_FALSE(valid_scene_since_seq(int64_max + 1));
+    CHECK_FALSE(valid_scene_since_seq(std::numeric_limits<std::uint64_t>::max()));
+}
+
+TEST_CASE("Scene message feed tracks an authorized cursor across pages and write progress",
+          "[scene][subscription]") {
+    SceneMessageFeed feed(feed_key, 0);
+    CHECK(feed.key() == feed_key);
+    CHECK(feed.since_seq() == 0);
+    CHECK(feed.cursor() == 0);
+    CHECK(feed.released_seq() == 0);
+    CHECK_FALSE(feed.terminal());
+    CHECK_FALSE(feed.synced());
+    CHECK_FALSE(feed.more());
+    CHECK(feed.buffered_events() == 0);
+    CHECK(feed.buffered_bytes() == 0);
+    CHECK(feed.queued_events() == 0);
+    CHECK(feed.queued_bytes() == 0);
+    CHECK(feed.all_written());
+
+    // Catch-up page: accepted wholesale; nothing is released to the connection yet.
+    REQUIRE(feed.offer(feed_page(0, 3, 10, false)) == SceneFeedOffer::accepted);
+    CHECK(feed.cursor() == 3);
+    CHECK(feed.released_seq() == 0);
+    CHECK(feed.buffered_events() == 3);
+    CHECK(feed.buffered_bytes() == 30);
+    CHECK(feed.queued_events() == 0);
+    CHECK_FALSE(feed.more());
+    CHECK(feed.all_written());
+    CHECK_FALSE(feed.synced());   // sync stays an explicit caller step
+
+    // Frames are released in seq order; other producers' frames interleave in the same
+    // connection queue (frame numbers 1-4 and 6-8 below are theirs).
+    std::vector<std::uint64_t> released;
+    for (const std::uint64_t frame : {0ull, 5ull, 9ull}) {
+        const auto message = feed.release(frame);
+        REQUIRE(message.has_value());
+        CHECK(message->key == feed_key);
+        released.push_back(message->seq);
+    }
+    CHECK(released == std::vector<std::uint64_t>{1, 2, 3});
+    CHECK(feed.buffered_events() == 0);
+    CHECK(feed.buffered_bytes() == 0);
+    CHECK(feed.queued_events() == 3);
+    CHECK(feed.queued_bytes() == 30);
+    CHECK_FALSE(feed.all_written());
+    CHECK(feed.released_seq() == 3);
+    CHECK(feed.cursor() == 3);
+    CHECK_FALSE(feed.release(12).has_value());   // buffer empty
+    CHECK(feed.queued_events() == 3);
+
+    // `written` is a queue position: only frames strictly before it have left the queue.
+    feed.observe_written(1);      // frame 0 (seq 1)
+    CHECK(feed.queued_events() == 2);
+    CHECK(feed.queued_bytes() == 20);
+    CHECK(feed.released_seq() == 3);   // released watermark never regresses
+    feed.observe_written(1);      // repeated progress is idempotent
+    CHECK(feed.queued_events() == 2);
+    feed.observe_written(9);      // frame 5 (seq 2); frame 9 still queued
+    CHECK(feed.queued_events() == 1);
+    CHECK(feed.queued_bytes() == 10);
+    CHECK_FALSE(feed.all_written());
+    feed.observe_written(10);
+    CHECK(feed.queued_events() == 0);
+    CHECK(feed.queued_bytes() == 0);
+    CHECK(feed.all_written());
+    feed.observe_written(1000);   // late progress on foreign frames changes nothing
+    CHECK(feed.queued_events() == 0);
+    CHECK(feed.all_written());
+
+    feed.mark_synced();
+    CHECK(feed.synced());
+    CHECK_FALSE(feed.terminal());
+
+    // An empty page (client already at the head) keeps the cursor and reports no backlog.
+    REQUIRE(feed.offer(feed_page(3, 0, 0, false)) == SceneFeedOffer::accepted);
+    CHECK(feed.cursor() == 3);
+    CHECK(feed.buffered_events() == 0);
+    CHECK_FALSE(feed.more());
+
+    // more=true pages chain the catch-up; the cursor only ever moves forward.
+    REQUIRE(feed.offer(feed_page(3, 2, 4, true)) == SceneFeedOffer::accepted);
+    CHECK(feed.cursor() == 5);
+    CHECK(feed.more());
+    REQUIRE(feed.offer(feed_page(5, 1, 4, false)) == SceneFeedOffer::accepted);
+    CHECK(feed.cursor() == 6);
+    CHECK_FALSE(feed.more());
+    CHECK(feed.synced());         // sync is latched: live pages never re-sync
+
+    // Resume from a client cursor: only seq > since_seq is accepted.
+    SceneMessageFeed resumed(feed_key, 7);
+    CHECK(resumed.since_seq() == 7);
+    CHECK(resumed.cursor() == 7);
+    CHECK(resumed.released_seq() == 7);
+    REQUIRE(resumed.offer(feed_page(7, 2, 1, false)) == SceneFeedOffer::accepted);
+    CHECK(resumed.cursor() == 9);
+    const auto first = resumed.release(40);
+    REQUIRE(first.has_value());
+    CHECK(first->seq == 8);
+    CHECK(resumed.released_seq() == 8);
+
+    // A cursor beyond the log head yields an empty catch-up and the next live seq.
+    SceneMessageFeed ahead(feed_key, 900);
+    REQUIRE(ahead.offer(feed_page(900, 0, 0, false)) == SceneFeedOffer::accepted);
+    CHECK(ahead.cursor() == 900);
+    REQUIRE(ahead.offer(feed_page(900, 1, 1, false)) == SceneFeedOffer::accepted);
+    CHECK(ahead.cursor() == 901);
+}
+
+TEST_CASE("Scene message feed rejects pages that do not continue its cursor",
+          "[scene][subscription]") {
+    const auto fresh = [] { return SceneMessageFeed(feed_key, 4); };
+    const auto invalid_page = [&](SceneMessagePage page) {
+        auto feed = fresh();
+        CHECK(feed.offer(page) == SceneFeedOffer::invalid);
+        CHECK(feed.terminal());
+        CHECK(feed.cursor() == 4);
+        CHECK(feed.released_seq() == 4);
+        CHECK(feed.buffered_events() == 0);
+    };
+
+    auto stale = feed_page(4, 1, 1, false);
+    stale.messages[0].seq = 4;                  // seq must be strictly above the cursor
+    invalid_page(stale);
+    auto duplicate = feed_page(4, 2, 1, false);
+    duplicate.messages[1].seq = duplicate.messages[0].seq;
+    invalid_page(duplicate);
+    auto backwards = feed_page(4, 2, 1, false);
+    std::swap(backwards.messages[0], backwards.messages[1]);
+    invalid_page(backwards);
+    auto upper_mismatch = feed_page(4, 2, 1, false);
+    upper_mismatch.upper_seq = 99;
+    invalid_page(upper_mismatch);
+    invalid_page(feed_page(4, 0, 1, true));     // an empty page cannot report a backlog
+    auto other_scene = feed_page(4, 1, 1, false);
+    other_scene.messages[0].key.scene = make_id<SceneId>(8);
+    invalid_page(other_scene);
+    auto other_world = feed_page(4, 1, 1, false);
+    other_world.messages[0].key.world = make_id<world::WorldId>(9);
+    invalid_page(other_world);
+    auto other_tenant = feed_page(4, 1, 1, false);
+    other_tenant.messages[0].key.tenant = make_id<cell::TenantId>(9);
+    invalid_page(other_tenant);
+    auto nil_id = feed_page(4, 1, 1, false);
+    nil_id.messages[0].id = SceneMessageId{};
+    invalid_page(nil_id);
+    auto nil_sender = feed_page(4, 1, 1, false);
+    nil_sender.messages[0].sender = PrincipalId{};
+    invalid_page(nil_sender);
+    auto negative_time = feed_page(4, 1, 1, false);
+    negative_time.messages[0].created_at = cell::UnixMillis{-1};
+    invalid_page(negative_time);
+    auto oversized = feed_page(4, 1, 1, false);
+    oversized.messages[0].body.assign(max_scene_message_body_bytes + 1, std::byte{0x00});
+    invalid_page(oversized);
+
+    // A gap above the cursor is left to the authorized read (same rule as the REST page):
+    // the feed validates ordering, not log completeness.
+    {
+        auto feed = fresh();
+        CHECK(feed.offer(feed_page(6, 1, 1, false)) == SceneFeedOffer::accepted);
+        CHECK(feed.cursor() == 7);
+    }
+
+    // Terminal feeds accept nothing and release nothing further.
+    {
+        auto feed = fresh();
+        REQUIRE(feed.offer(feed_page(4, 1, 1, false)) == SceneFeedOffer::accepted);
+        REQUIRE(feed.release(0).has_value());
+        REQUIRE(feed.offer(feed_page(4, 1, 1, false)) == SceneFeedOffer::invalid);
+        CHECK(feed.terminal());
+        CHECK(feed.offer(feed_page(5, 1, 1, false)) == SceneFeedOffer::invalid);
+        CHECK(feed.release(1).has_value() == false);
+        CHECK(feed.released_seq() == 5);
+        CHECK(feed.queued_events() == 1);
+        feed.observe_written(1);   // write progress still reconciles the queued frame
+        CHECK(feed.all_written());
+    }
+}
+
+TEST_CASE("Scene message feed bounds buffered plus queued frames to one REST page",
+          "[scene][subscription]") {
+    constexpr std::size_t bound_events = max_scene_subscription_events;
+    constexpr std::size_t bound_bytes = max_scene_subscription_bytes;
+    constexpr std::size_t big = max_scene_message_body_bytes;
+    static_assert(bound_events == 256);
+    static_assert(bound_bytes == 256 * 1024);
+
+    // Event count: a full page fits exactly; one more event while it is queued overflows.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, bound_events, 0, false)) == SceneFeedOffer::accepted);
+        CHECK(feed.buffered_events() == bound_events);
+        CHECK(release_all(feed, 0) == bound_events);
+        CHECK(feed.queued_events() == bound_events);
+        CHECK(feed.buffered_events() == 0);
+        CHECK(feed.offer(feed_page(bound_events, 1, 0, false)) == SceneFeedOffer::overflow);
+        CHECK(feed.terminal());
+        CHECK(feed.released_seq() == bound_events);
+        CHECK(feed.cursor() == bound_events);   // the overflowing page is not accepted
+    }
+    // The same page fits once the queued page has been written.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, bound_events, 0, true)) == SceneFeedOffer::accepted);
+        release_all(feed, 0);
+        feed.observe_written(bound_events);
+        CHECK(feed.all_written());
+        CHECK(feed.offer(feed_page(bound_events, 1, 0, false)) == SceneFeedOffer::accepted);
+        CHECK_FALSE(feed.terminal());
+        CHECK(feed.cursor() == bound_events + 1);
+    }
+    // Queued + buffered + page: the count bound spans both halves of the buffer.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, 200, 1, true)) == SceneFeedOffer::accepted);
+        release_all(feed, 0);
+        REQUIRE(feed.offer(feed_page(200, 40, 1, true)) == SceneFeedOffer::accepted);
+        CHECK(feed.queued_events() == 200);
+        CHECK(feed.buffered_events() == 40);
+        // 200 queued + 40 buffered + 17 new = 257 > 256.
+        CHECK(feed.offer(feed_page(240, 17, 1, false)) == SceneFeedOffer::overflow);
+        CHECK(feed.terminal());
+        CHECK(feed.buffered_events() == 40);    // overflow never keeps part of a page
+        CHECK(feed.released_seq() == 200);
+        CHECK(feed.cursor() == 240);
+    }
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, 200, 1, true)) == SceneFeedOffer::accepted);
+        release_all(feed, 0);
+        REQUIRE(feed.offer(feed_page(200, 56, 1, false)) == SceneFeedOffer::accepted);
+        CHECK(feed.queued_events() + feed.buffered_events() == bound_events);
+        CHECK(feed.offer(feed_page(256, 1, 0, false)) == SceneFeedOffer::overflow);
+    }
+    // Write progress frees room for exactly as many events as left the queue.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, bound_events, 0, true)) == SceneFeedOffer::accepted);
+        release_all(feed, 0);
+        CHECK(feed.offer(feed_page(bound_events, 1, 0, false)) == SceneFeedOffer::overflow);
+        CHECK(feed.terminal());
+    }
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, bound_events, 0, true)) == SceneFeedOffer::accepted);
+        release_all(feed, 0);
+        feed.observe_written(16);
+        CHECK(feed.queued_events() == bound_events - 16);
+        REQUIRE(feed.offer(feed_page(bound_events, 16, 0, false)) == SceneFeedOffer::accepted);
+        CHECK(feed.queued_events() + feed.buffered_events() == bound_events);
+        CHECK(feed.offer(feed_page(bound_events + 16, 1, 0, false)) == SceneFeedOffer::overflow);
+    }
+
+    // Bytes: sixteen maximal messages are exactly the bound.
+    REQUIRE(bound_bytes / big == 16);
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, 16, big, false)) == SceneFeedOffer::accepted);
+        CHECK(feed.buffered_bytes() == bound_bytes);
+        CHECK(feed.buffered_events() == 16);
+        for (std::uint64_t frame = 0; frame < 8; ++frame) {
+            REQUIRE(feed.release(frame).has_value());
+        }
+        CHECK(feed.queued_bytes() == 8 * big);
+        CHECK(feed.buffered_bytes() == 8 * big);
+        CHECK_FALSE(feed.all_written());
+    }
+    // Queued 128 KiB + buffered 128 KiB leaves no room for even one more byte.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, 16, big, true)) == SceneFeedOffer::accepted);
+        for (std::uint64_t frame = 0; frame < 8; ++frame) feed.release(frame);
+        CHECK(feed.offer(feed_page(16, 1, 1, false)) == SceneFeedOffer::overflow);
+        CHECK(feed.terminal());
+        CHECK(feed.released_seq() == 8);
+        CHECK(feed.cursor() == 16);
+    }
+    // Queued 128 KiB + a 128 KiB page lands exactly on the bound.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        REQUIRE(feed.offer(feed_page(0, 8, big, true)) == SceneFeedOffer::accepted);
+        release_all(feed, 0);
+        CHECK(feed.queued_bytes() == 8 * big);
+        REQUIRE(feed.offer(feed_page(8, 8, big, false)) == SceneFeedOffer::accepted);
+        CHECK(feed.queued_bytes() + feed.buffered_bytes() == bound_bytes);
+        CHECK_FALSE(feed.terminal());
+        CHECK(feed.offer(feed_page(16, 1, 1, false)) == SceneFeedOffer::overflow);
+    }
+    // One byte over the bound inside a single page (seventeen valid messages) overflows.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        SceneMessagePage page = feed_page(0, 16, big, false);
+        page.messages.push_back(feed_message(17, 1));
+        page.upper_seq = 17;
+        CHECK(feed.offer(page) == SceneFeedOffer::overflow);
+        CHECK(feed.terminal());
+        CHECK(feed.buffered_events() == 0);
+        CHECK(feed.cursor() == 0);
+    }
+    // Row validity is checked before the bound: an oversized message is invalid, not overflow.
+    {
+        SceneMessageFeed feed(feed_key, 0);
+        SceneMessagePage page = feed_page(0, 16, big, false);
+        page.messages[15].body.push_back(std::byte{0x00});
+        CHECK(feed.offer(page) == SceneFeedOffer::invalid);
+        CHECK(feed.terminal());
+    }
+}
+
+TEST_CASE("Scene message feed resync cursor is the last sequence handed to the connection",
+          "[scene][subscription]") {
+    SceneMessageFeed feed(feed_key, 10);
+    REQUIRE(feed.offer(feed_page(10, 4, 8, true)) == SceneFeedOffer::accepted);
+    CHECK(feed.cursor() == 14);
+    CHECK(feed.released_seq() == 10);   // nothing handed off: resume point is since_seq
+    REQUIRE(feed.release(0).has_value());
+    REQUIRE(feed.release(1).has_value());
+    CHECK(feed.released_seq() == 12);
+    // The next page cannot be buffered while the first is still queued beyond the bound.
+    CHECK(feed.offer(feed_page(14, 300, 8, false)) == SceneFeedOffer::overflow);
+    CHECK(feed.terminal());
+    // to_seq reported to the client: everything up to it was queued on the same ordered
+    // connection, so re-subscribing with since_seq = released_seq() loses nothing.
+    CHECK(feed.released_seq() == 12);
+    CHECK(feed.cursor() == 14);
+    CHECK(feed.queued_events() == 2);
+    feed.observe_written(2);
+    CHECK(feed.all_written());
 }

@@ -23,6 +23,7 @@
 #include "oly/session/explain.hpp"
 #include "oly/session/replay.hpp"
 #include "oly/scene/scene.hpp"
+#include "oly/scene/subscription.hpp"
 #include "oly/world/codec.hpp"
 #include "oly/world/world.hpp"
 
@@ -81,6 +82,12 @@ constexpr std::size_t kMsgTailCap = 512;
 // 不设上限时"读过一次的会话"会把句柄永久留在 API 侧（总量会话数 × 句柄）。
 // 满了按 FIFO 淘汰；淘汰只释放缓存引用，在途读仍由 shared_ptr 保活。
 constexpr std::size_t kReplayStoreCacheCap = 256;
+// F2+：场景订阅的背压等待——上一页尚未写完或出站队列触顶时让出 io 线程；写泵每写出一帧
+// 即重置停滞预算，连续 kSceneStallBudget 无任何一帧写出 = 慢消费者，订阅以终态 resync
+// 收尾（不断连、不丢弃已入队帧）。按墙钟而非 1ms tick 计数：Windows 定时器粒度约 15ms，
+// tick 计数会把预算拉长数倍。kSceneStallTicks 只用于有限重试次数（storage 饱和）。
+constexpr auto kSceneStallBudget = std::chrono::milliseconds(500);
+constexpr std::size_t kSceneStallTicks = 500;
 
 // ── 复制 ↔ rpc 适配（唯一把传输与复制语义接起来的代码）──────────────────
 // 端点：replica.append / replica.cursor，流键挂在 method 尾（"replica.append:1:<hex>"）。
@@ -396,6 +403,43 @@ bool parse_cell_stream_name(const std::string_view name, cell::StreamKey& out) {
     return true;
 }
 
+// F2+ 场景订阅流名：与 cell: 同构，精确定位 tenant + world + scene（绝不用哈希）。
+std::string scene_stream_name(const scene::SceneKey& key) {
+    return "scene:" + key.tenant.str() + ":" + key.world.str() + ":" + key.scene.str();
+}
+
+// subscribe_scene / unsubscribe_scene 的请求体 → 场景键；任一字段缺失、非 ULID 或为 nil 均失败。
+std::optional<scene::SceneKey> scene_key_fields(const bj::object& msg) {
+    const auto text_of = [&](const char* name) -> std::optional<std::string> {
+        const auto* value = msg.if_contains(name);
+        if (value == nullptr || !value->is_string()) return std::nullopt;
+        const auto& text = value->as_string();
+        return std::string{text.c_str(), text.size()};
+    };
+    const auto tenant_text = text_of("tenant");
+    const auto world_text = text_of("world");
+    const auto scene_text = text_of("scene");
+    if (!tenant_text || !world_text || !scene_text) return std::nullopt;
+    const auto tenant = cell::TenantId::from_string(*tenant_text);
+    const auto world = world::WorldId::from_string(*world_text);
+    const auto scene = scene::SceneId::from_string(*scene_text);
+    if (!tenant || !world || !scene || tenant->is_nil() || world->is_nil() || scene->is_nil()) {
+        return std::nullopt;
+    }
+    return scene::SceneKey{*tenant, *world, *scene};
+}
+
+// 场景消息帧与 REST 消息对象同字段（id/seq/sender/body_hex/created_at_ms），seq 同时提到
+// 顶层以便客户端推进游标（与 cell 事件帧同构）。
+bj::object scene_message_frame(const std::string& stream, const scene::SceneMessageView& message) {
+    return bj::object{
+        {"op", "scene.message"}, {"stream", stream}, {"seq", message.seq},
+        {"id", message.id.str()}, {"sender", message.sender.str()},
+        {"body_hex", hex_bytes(std::span<const std::byte>{message.body.data(),
+                                                          message.body.size()})},
+        {"created_at_ms", message.created_at.value}};
+}
+
 // 定宽 hex → 字节（记忆审阅用）：ContentId = 64 hex（32B），MemoryId = 32 hex（16B）。
 // 不用 ULID 文本形式：这两个 id 是**内容指纹**，不是时间序 id，ULID 编解码会丢掉首字符约束。
 template <std::size_t N>
@@ -485,6 +529,23 @@ struct CellSub {
     bool pending = false;
 };
 
+// F2+ scene WS subscription: exact tenant+world+scene identity with one authorized cursor
+// over the scene message log. Notifications only mark pending; every message frame comes
+// from an authorized page read (same store function, ordering and bounds as the REST page),
+// so access is re-checked on each delivery. The feed bounds what this subscription may
+// hold (buffered plus queued-but-unwritten frames) to one REST page.
+struct SceneSub {
+    SceneSub(scene::SceneKey k, std::uint64_t since_seq)
+        : key(k), feed(k, since_seq) {}
+    scene::SceneKey key;
+    scene::SceneMessageFeed feed;
+    std::atomic<bool> attached{true};
+    std::atomic<bool> notification_queued{false};
+    // Only the connection executor touches these flags.
+    bool draining = false;
+    bool pending = false;
+};
+
 struct WsConn : std::enable_shared_from_this<WsConn> {
     explicit WsConn(tcp::socket s, const std::size_t cap) : ws(std::move(s)), cap_(cap) {}
 
@@ -497,10 +558,14 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
     // 稳定访问——指针稳定即可无锁推进 next_seq。
     std::vector<std::shared_ptr<Sub>> subs;
     std::vector<std::shared_ptr<CellSub>> cell_subs;
+    std::vector<std::shared_ptr<SceneSub>> scene_subs;
     std::deque<std::string> out;      // io 线程独占
     bool sending = false;
     bool alive = true;
     const std::size_t cap_;
+    // 出站队列的单调帧号（io 线程独占）：场景订阅据此判定自己入队的帧何时真正写出。
+    std::uint64_t frames_pushed = 0;
+    std::uint64_t frames_written = 0;
 
     // 任意线程 → io 入队（慢消费者超界断开，01 §4）
     void post_text(std::string s) {
@@ -552,7 +617,17 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
         return true;
     }
 
+    // F2+：场景消息帧走订阅自己的有界缓冲，绝不触发 drop_slow。返回 false = 实时水位
+    // 已满或连接已断；调用协程按背压等待或以终态 resync 收尾，而不是静默丢弃。
+    bool try_enqueue_scene(std::string s) {
+        if (!alive) return false;
+        if (out.size() >= cap_) return false;
+        push(std::move(s));
+        return true;
+    }
+
     void push(std::string s) {
+        ++frames_pushed;
         out.push_back(std::move(s));
         if (!sending) do_write();
     }
@@ -573,7 +648,10 @@ struct WsConn : std::enable_shared_from_this<WsConn> {
         ws.async_write(net::buffer(out.front()),
                        [self](boost::system::error_code, std::size_t) {
                            self->sending = false;
-                           if (!self->out.empty()) self->out.pop_front();
+                           if (!self->out.empty()) {
+                               self->out.pop_front();
+                               ++self->frames_written;
+                           }
                            if (self->alive && !self->out.empty()) self->do_write();
                        });
     }
@@ -990,8 +1068,291 @@ struct Server::Impl {
         }
     }
 
+    // ── F2+ scene fan (exact tenant/world/scene identity) ───────────────────
+    // The scene index shares the cell fan lock: both are exact-key indexes taking the
+    // same short attach/detach/snapshot critical sections, with no IO or serialization
+    // while held. Entries are weak: the run_ws coroutine frame owns the connection.
+    template <class Key>
+    using FanIndex = std::map<Key, std::vector<std::weak_ptr<WsConn>>>;
+
+    template <class Key>
+    static void fan_index_attach(FanIndex<Key>& index, const Key& key,
+                                 const std::shared_ptr<WsConn>& c) {
+        auto& v = index[key];
+        std::erase_if(v, [](const std::weak_ptr<WsConn>& w) { return w.expired(); });
+        const bool already = std::any_of(v.begin(), v.end(), [&](const std::weak_ptr<WsConn>& w) {
+            const auto p = w.lock();
+            return p != nullptr && p.get() == c.get();
+        });
+        if (!already) v.push_back(c);
+    }
+
+    template <class Key>
+    static void fan_index_detach(FanIndex<Key>& index, const Key& key,
+                                 const std::shared_ptr<WsConn>& c) {
+        const auto it = index.find(key);
+        if (it == index.end()) return;
+        std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+            const auto p = w.lock();
+            return p == nullptr || p.get() == c.get();
+        });
+        if (it->second.empty()) index.erase(it);
+    }
+
+    void scene_fan_attach(const scene::SceneKey& key, const std::shared_ptr<WsConn>& c) {
+        const std::lock_guard lock(cell_fan_mu_);
+        fan_index_attach(scene_fan_, key, c);
+    }
+
+    void scene_fan_detach(const scene::SceneKey& key, const std::shared_ptr<WsConn>& c) {
+        const std::lock_guard lock(cell_fan_mu_);
+        fan_index_detach(scene_fan_, key, c);
+    }
+
+    void scene_fan_detach_all(const std::shared_ptr<WsConn>& c) {
+        const std::lock_guard lock(cell_fan_mu_);
+        for (auto it = scene_fan_.begin(); it != scene_fan_.end();) {
+            std::erase_if(it->second, [&](const std::weak_ptr<WsConn>& w) {
+                const auto p = w.lock();
+                return p == nullptr || p.get() == c.get();
+            });
+            it = it->second.empty() ? scene_fan_.erase(it) : std::next(it);
+        }
+    }
+
+    std::vector<std::shared_ptr<WsConn>> scene_fan_targets(const scene::SceneKey& key) {
+        const std::lock_guard lock(cell_fan_mu_);
+        const auto it = scene_fan_.find(key);
+        if (it == scene_fan_.end()) return {};
+        std::vector<std::shared_ptr<WsConn>> out;
+        out.reserve(it->second.size());
+        for (const auto& w : it->second) {
+            if (auto p = w.lock()) out.push_back(std::move(p));
+        }
+        return out;
+    }
+
+    // Scenes of one world that currently have subscribers (an ordered range of the index).
+    std::vector<scene::SceneKey> scene_fan_keys(const world::WorldKey& world) {
+        const std::lock_guard lock(cell_fan_mu_);
+        std::vector<scene::SceneKey> keys;
+        const scene::SceneKey low{world.tenant, world.world, scene::SceneId{}};
+        for (auto it = scene_fan_.lower_bound(low);
+             it != scene_fan_.end() && it->first.tenant == world.tenant &&
+             it->first.world == world.world;
+             ++it) {
+            keys.push_back(it->first);
+        }
+        return keys;
+    }
+
+    // A scene notification carries no payload. Commits only mark the subscription pending;
+    // the drain coroutine re-reads an authorized page, so the write path never buffers
+    // per-subscriber frames and messages whose HTTP completions arrive out of sequence
+    // are still delivered in seq order. Like publish_cell, notifications coalesce while
+    // one drain is outstanding or queued.
+    void publish_scene(const scene::SceneKey& key) {
+        for (auto& conn : scene_fan_targets(key)) {
+            std::shared_ptr<SceneSub> sub;
+            {
+                const std::scoped_lock lock(conn->mu);
+                for (const auto& candidate : conn->scene_subs) {
+                    if (candidate->key == key) { sub = candidate; break; }
+                }
+            }
+            if (!sub || !sub->attached.load(std::memory_order_acquire) ||
+                sub->notification_queued.exchange(true, std::memory_order_acq_rel)) continue;
+            net::post(conn->ws.get_executor(), [this, conn, sub] {
+                sub->notification_queued.store(false, std::memory_order_release);
+                if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) return;
+                sub->pending = true;
+                if (sub->draining) return;
+                sub->draining = true;
+                net::co_spawn(conn->ws.get_executor(), drain_scene(conn, sub), net::detached);
+            });
+        }
+    }
+
+    // World-level access changes (a revoked world grant, a removed owner) re-validate every
+    // scene subscriber of that world instead of waiting for the next message.
+    void publish_scene_world(const world::WorldKey& world) {
+        for (const auto& key : scene_fan_keys(world)) publish_scene(key);
+    }
+
+    enum class SceneWait : std::uint8_t { ready, stalled, closed };
+    enum class SceneWaitFor : std::uint8_t { written, queue_room };
+
+    // Bounded backpressure wait on the connection executor. `written`: every frame this
+    // subscription queued has left the outbound queue. `queue_room`: the queue is below the
+    // connection's realtime watermark. Any frame written by the pump re-arms the stall
+    // budget; a full budget without progress reports a slow consumer (stalled). The
+    // budget is wall-clock rather than a count of 1 ms timer ticks: timers fire at the
+    // system granularity (~15 ms on Windows), which would stretch a tick budget several
+    // times beyond what the name promises.
+    awaitable<SceneWait> wait_scene_progress(std::shared_ptr<WsConn> conn,
+                                             std::shared_ptr<SceneSub> sub,
+                                             const SceneWaitFor what) {
+        const auto ready = [&] {
+            sub->feed.observe_written(conn->frames_written);
+            return what == SceneWaitFor::written ? sub->feed.all_written()
+                                                 : conn->out.size() < conn->cap_;
+        };
+        if (ready()) co_return SceneWait::ready;
+        net::steady_timer wait(conn->ws.get_executor());
+        std::uint64_t last_written = conn->frames_written;
+        auto last_progress = std::chrono::steady_clock::now();
+        for (;;) {
+            if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) {
+                co_return SceneWait::closed;
+            }
+            wait.expires_after(std::chrono::milliseconds(1));
+            boost::system::error_code ec;
+            co_await wait.async_wait(net::redirect_error(use_awaitable, ec));
+            if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) {
+                co_return SceneWait::closed;
+            }
+            if (ready()) co_return SceneWait::ready;
+            const auto now = std::chrono::steady_clock::now();
+            if (conn->frames_written != last_written) {
+                last_written = conn->frames_written;
+                last_progress = now;
+            } else if (now - last_progress >= kSceneStallBudget) {
+                co_return SceneWait::stalled;
+            }
+        }
+    }
+
+    // One authorized page read after the subscription cursor: the REST message page
+    // function with the REST page bounds. A saturated storage domain is transient, so the
+    // same read at the same cursor is retried with a bounded backoff instead of ending
+    // the subscription.
+    awaitable<Result<scene::SceneMessagePage>> read_scene_page(
+        std::shared_ptr<WsConn> conn, std::shared_ptr<SceneSub> sub) {
+        const auto gateway = cfg().cell.gateway;
+        CellSceneMessageReadRequest request;
+        request.key = sub->key;
+        request.reader = conn->credential->principal;
+        request.after_seq = sub->feed.cursor();
+        request.limit = scene::max_scene_message_page_rows;
+        request.max_bytes = scene::max_scene_message_page_bytes;
+        for (std::size_t attempt = 0;; ++attempt) {
+            // Outer Result = storage-domain transport; inner Result = the gateway call.
+            auto read = co_await cell_offload<Result<scene::SceneMessagePage>>(
+                [gateway, request] { return gateway->list_scene_messages(request); });
+            if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) {
+                co_return unexpected(err("scene_unavailable", "scene subscription closed"));
+            }
+            if (read && read->has_value()) co_return std::move(*read);
+            const Error failure = read ? read->error() : read.error();
+            if (failure.code == "cell_busy" && attempt < kSceneStallTicks) {
+                net::steady_timer backoff(conn->ws.get_executor());
+                backoff.expires_after(std::chrono::milliseconds(1));
+                boost::system::error_code ec;
+                co_await backoff.async_wait(net::redirect_error(use_awaitable, ec));
+                continue;
+            }
+            co_return unexpected(std::move(failure));
+        }
+    }
+
+    // One serialized drain per scene subscription. Every message frame comes from an
+    // authorized page read after the subscription cursor (the REST message page function:
+    // same reader check, ordering and bounds). The next page is read only once the previous
+    // page has been written, so a subscription never holds more than one page (buffered plus
+    // queued frames). A page that cannot be written within the stall budget ends the
+    // subscription with a terminal resync carrying the last released seq.
+    awaitable<void> drain_scene(std::shared_ptr<WsConn> conn, std::shared_ptr<SceneSub> sub) {
+        const auto stream = scene_stream_name(sub->key);
+        const auto release_subscription = [&] {
+            sub->attached.store(false, std::memory_order_release);
+            {
+                const std::scoped_lock lock(conn->mu);
+                std::erase(conn->scene_subs, sub);
+            }
+            scene_fan_detach(sub->key, conn);
+        };
+        const auto fail = [&](const std::string& code) {
+            release_subscription();
+            OLY_LOG_WARN_RATE(52, 2, api, "api ws scene subscription ended code={}", code);
+            conn->enqueue_replay(bj::serialize(bj::object{
+                {"op", "error"}, {"code", code}, {"stream", stream}}));
+        };
+        const auto resync = [&](const char* reason) {
+            release_subscription();
+            OLY_LOG_WARN_RATE(53, 2, api, "api ws scene resync reason={} through={}", reason,
+                              sub->feed.released_seq());
+            conn->enqueue_replay(bj::serialize(bj::object{
+                {"op", "resync"}, {"stream", stream}, {"to_seq", sub->feed.released_seq()},
+                {"reason", reason}}));
+        };
+        try {
+            for (;;) {
+                if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) co_return;
+                        // Backpressure: the previous page must have left the outbound queue before
+                // the next authorized read.
+                switch (co_await wait_scene_progress(conn, sub, SceneWaitFor::written)) {
+                case SceneWait::closed: co_return;
+                case SceneWait::stalled: resync("slow_consumer"); co_return;
+                case SceneWait::ready: break;
+                }
+                auto page = co_await read_scene_page(conn, sub);
+                if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) co_return;
+                if (!page.has_value()) {
+                    fail(page.error().code);
+                    co_return;
+                }
+                const auto& messages = *page;
+                switch (sub->feed.offer(messages)) {
+                case scene::SceneFeedOffer::invalid: fail("bad_cursor"); co_return;
+                case scene::SceneFeedOffer::overflow: resync("buffer_exceeded"); co_return;
+                case scene::SceneFeedOffer::accepted: break;
+                }
+                // Hand the page to the connection in seq order. Room is awaited before the
+                // message leaves the feed, so the recorded frame index is the frame's own.
+                for (;;) {
+                    if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) co_return;
+                    if (conn->out.size() >= conn->cap_) {
+                        switch (co_await wait_scene_progress(conn, sub,
+                                                             SceneWaitFor::queue_room)) {
+                        case SceneWait::closed: co_return;
+                        case SceneWait::stalled: resync("slow_consumer"); co_return;
+                        case SceneWait::ready: break;
+                        }
+                        if (!conn->alive || !sub->attached.load(std::memory_order_acquire)) {
+                            co_return;
+                        }
+                    }
+                    const auto frame_index = conn->frames_pushed;
+                    auto message = sub->feed.release(frame_index);
+                    if (!message) break;
+                    if (!conn->try_enqueue_scene(
+                            bj::serialize(bj::value{scene_message_frame(stream, *message)}))) {
+                        co_return;   // Connection closed: nothing more can be delivered.
+                    }
+                }
+                if (sub->feed.more()) continue;
+                if (!sub->feed.synced()) {
+                    sub->feed.mark_synced();
+                    conn->enqueue_replay(bj::serialize(bj::object{
+                        {"op", "sync"}, {"stream", stream},
+                        {"from_seq", sub->feed.since_seq() + 1},
+                        {"to_seq", sub->feed.cursor()}}));
+                }
+                if (!sub->pending) {
+                    sub->draining = false;
+                    co_return;
+                }
+                sub->pending = false;
+            }
+        } catch (...) {
+            fail("scene_unavailable");
+        }
+    }
+
     mutable std::mutex cell_fan_mu_;
     std::map<cell::StreamKey, std::vector<std::weak_ptr<WsConn>>> cell_fan_;
+    // F2+ 场景精确键扇出索引：与 cell_fan_ 同锁同纪律（短临界区、值是弱引用）。
+    FanIndex<scene::SceneKey> scene_fan_;
     // 会话 ACL：绝大多数会话只有一个 owner。内联首个 key，只有多授权才分配
     // 溢出 vector；旧的每会话 unordered_set 桶数组在 100k 会话时约占 31MB。
     struct Grant {
@@ -7630,6 +7991,9 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
             impl.publish_cell(
                 StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            // A revoked world grant can remove scene read access: re-validate the world's
+            // scene subscribers without waiting for the next scene message.
+            impl.publish_scene_world(world_key);
             co_return cell_http::world_command_response(*confirmed, world_key);
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
@@ -7712,6 +8076,9 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
             impl.publish_cell(
                 StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            // Owner removal drops the implicit world permissions: re-validate the world's
+            // scene subscribers without waiting for the next scene message.
+            impl.publish_scene_world(world_key);
             co_return cell_http::world_command_response(*confirmed, world_key);
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
@@ -8091,6 +8458,9 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (auto* confirmed = std::get_if<CellWorldCommandResult>(&*outcome)) {
             impl.publish_cell(
                 StreamKey{world_key.tenant, world::world_stream_id(world_key.world)});
+            // Revoking the visitor capability removes scene read access: re-validate the
+            // scene's subscribers now instead of waiting for the next message.
+            impl.publish_scene(scene::SceneKey{world_key.tenant, world_key.world, *scene_id});
             co_return cell_http::world_command_response(*confirmed, world_key);
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
@@ -8260,6 +8630,9 @@ awaitable<http::response<http::string_body>> handle_cell(
             });
         if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
         if (auto* recorded = std::get_if<scene::SceneMessageResult>(&*outcome)) {
+            // Notifications carry no payload and replayed sends are deduplicated by each
+            // subscriber cursor, so a confirmed result (fresh or replayed) always notifies.
+            impl.publish_scene(scene_key);
             co_return cell_http::scene_message_response(*recorded);
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
@@ -12275,6 +12648,86 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
                 }
                 impl.cell_fan_detach(key, conn);
             }
+        } else if (op == "subscribe_scene") {
+            // F2+ 场景消息实时订阅：与 subscribe_cell 同一套请求/响应约定（scope 门槛 →
+            // 键校验 → 游标校验 → 授权补发 → sync → 实时）。
+            OLY_LOG_DEBUG(api, "api ws subscribe_scene begin");
+            const auto scene_error = [&](const char* code, const char* stream) {
+                bj::object errf{{"op", "error"}, {"code", code}};
+                if (stream != nullptr) errf["stream"] = stream;
+                conn->post_text(bj::serialize(bj::value{std::move(errf)}));
+            };
+            if (!conn->credential || !conn->credential->allows(api::kScopeRead)) {
+                scene_error("insufficient_scope", nullptr);
+                continue;
+            }
+            const auto scene_key = scene_key_fields(msg);
+            if (!scene_key) {
+                scene_error("bad_stream", nullptr);
+                continue;
+            }
+            const auto stream_name = scene_stream_name(*scene_key);
+            std::uint64_t since_seq = 0;
+            if (msg.contains("since_seq")) {
+                const auto& since_value = msg["since_seq"];
+                if (since_value.is_uint64()) since_seq = since_value.as_uint64();
+                else if (since_value.is_int64() && since_value.as_int64() >= 0)
+                    since_seq = static_cast<std::uint64_t>(since_value.as_int64());
+                else {
+                    scene_error("bad_cursor", stream_name.c_str());
+                    continue;
+                }
+            }
+            const auto configured_tenant = cell::TenantId::from_string(impl.cfg().cell.tenant);
+            if (!impl.cfg().cell.enabled() || !configured_tenant ||
+                *configured_tenant != scene_key->tenant) {
+                scene_error("cell_unavailable", stream_name.c_str());
+                continue;
+            }
+            if (!scene::valid_scene_since_seq(since_seq)) {
+                scene_error("bad_cursor", stream_name.c_str());
+                continue;
+            }
+            std::shared_ptr<SceneSub> scene_sub;
+            bool limit_reached = false;
+            {
+                const std::scoped_lock lk(conn->mu);
+                // Re-subscribing the same scene replaces the previous subscription; other
+                // scenes on this connection are untouched (per-scene, like subscribe_cell).
+                std::erase_if(conn->scene_subs, [&](const auto& previous) {
+                    if (previous->key != *scene_key) return false;
+                    previous->attached.store(false, std::memory_order_release);
+                    return true;
+                });
+                if (conn->scene_subs.size() >= scene::max_scene_subscriptions_per_connection) {
+                    limit_reached = true;
+                } else {
+                    scene_sub = std::make_shared<SceneSub>(*scene_key, since_seq);
+                    scene_sub->draining = true;
+                    conn->scene_subs.push_back(scene_sub);
+                }
+            }
+            if (limit_reached) {
+                scene_error("scene.subscription_limit", stream_name.c_str());
+                continue;
+            }
+            // Attach before the first authorized snapshot. Commits during the catch-up mark
+            // pending and are read after sync, so no message can fall between the two.
+            impl.scene_fan_attach(*scene_key, conn);
+            net::co_spawn(conn->ws.get_executor(), impl.drain_scene(conn, scene_sub),
+                          net::detached);
+        } else if (op == "unsubscribe_scene") {
+            const auto scene_key = scene_key_fields(msg);
+            if (!scene_key) continue;
+            {
+                const std::scoped_lock lk(conn->mu);
+                std::erase_if(conn->scene_subs, [&](const auto& sub) {
+                    if (sub->key != *scene_key) return false;
+                    sub->attached.store(false, std::memory_order_release);
+                    return true;
+                });
+            }
+            impl.scene_fan_detach(*scene_key, conn);
         } else if (op == "signal" && msg.contains("stream")) {
             // 瞬态信令（01 §4.1）：零持久化、不占 seq、不重放
             bj::object f{{"op", "signal"},
@@ -12318,6 +12771,16 @@ awaitable<void> run_ws(std::shared_ptr<WsConn> conn, Server::Impl& impl) {
 
     impl.fan_detach_all(conn);   // E3.5：从所有流的扇出索引摘除
     impl.cell_fan_detach_all(conn);
+    // F2+：连接关闭即释放全部场景订阅——在途 drain 协程在下一个 await 点看到 attached=false
+    // 自行退出，不再为已关闭的连接读页或入队帧。
+    {
+        const std::scoped_lock lock(conn->mu);
+        for (const auto& sub : conn->scene_subs) {
+            sub->attached.store(false, std::memory_order_release);
+        }
+        conn->scene_subs.clear();
+    }
+    impl.scene_fan_detach_all(conn);
 }
 awaitable<void> run_conn(Server::Impl& impl, tcp::socket sock) {
     beast::flat_buffer buf;
