@@ -1111,6 +1111,27 @@ Result<director::DirectorTurnPage> CellService::list_director_turns(
     return detail::list_director_turns(impl_->options, query);
 }
 
+// ── Consumption cursor (F5+++) ─────────────────────────────────────────────
+
+DirectorAckOutcome CellService::ack_director_cursor(const AckDirectorCommand& command) {
+    return detail::execute_ack_director(impl_->options, command);
+}
+
+Result<director::DirectorCursor> CellService::get_director_cursor(
+    const DirectorCursorQuery& query) {
+    return detail::read_director_cursor(impl_->options, query);
+}
+
+Result<director::DirectorPending> CellService::list_director_pending(
+    const DirectorPendingQuery& query) {
+    return detail::list_director_pending(impl_->options, query);
+}
+
+DirectorInjectionRecallOutcome CellService::recall_director_injection(
+    const RecallDirectorInjectionCommand& command) {
+    return detail::execute_recall_director_injection(impl_->options, command);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 EntitlementSubscriptionOutcome CellService::subscribe_entitlement(

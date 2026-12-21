@@ -852,3 +852,391 @@ TEST_CASE("Director turn row and request validators enforce shape and identity",
     list.after_seq = 0;
     check_error(validate_list_director_turns_request(list), "director.invalid_cursor");
 }
+
+// ── 8. Consumption cursor (F5+++) ───────────────────────────────────────────
+
+namespace {
+
+AckDirectorRequest ack_request(std::optional<std::uint64_t> turn_seq,
+                               std::optional<std::uint64_t> injection_seq) {
+    AckDirectorRequest request;
+    request.ledger_scope = turn_scope_a();
+    request.turn_seq = turn_seq;
+    request.injection_seq = injection_seq;
+    request.identity = identity_for(director_action_ack);
+    request.digest = require_digest(digest_ack_director(request));
+    return request;
+}
+
+RecallDirectorInjectionRequest recall_injection_request(std::uint64_t injection_seq,
+                                                        std::string reason) {
+    RecallDirectorInjectionRequest request;
+    request.scope = scope_a();
+    request.session = session_a();
+    request.injection_seq = injection_seq;
+    request.reason = std::move(reason);
+    request.identity = identity_for(director_action_recall_injection);
+    request.digest = require_digest(digest_recall_director_injection(request));
+    return request;
+}
+
+DirectorCursorAck valid_cursor_ack() {
+    DirectorCursorAck ack;
+    ack.ledger_scope = turn_scope_a();
+    ack.turn_seq = 2;
+    ack.injection_seq = 1;
+    ack.cursor_revision = 1;
+    ack.actor = principal_a();
+    ack.command = command_a();
+    ack.digest = digest_fill(0x41u);
+    ack.created_at_ms = 100;
+    return ack;
+}
+
+} // namespace
+
+TEST_CASE("Director cursor advances strictly forward inside the ledgers", "[director]") {
+    const auto fresh = initial_director_cursor(turn_scope_a());
+    CHECK_FALSE(fresh.initialized);
+    CHECK(fresh.turn_seq == 0);
+    CHECK(fresh.injection_seq == 0);
+    CHECK(fresh.revision == 0);
+    CHECK_FALSE(fresh.created_at_ms.has_value());
+    CHECK_FALSE(fresh.updated_at_ms.has_value());
+    CHECK(fresh.ledger_scope == turn_scope_a());
+    REQUIRE(validate_director_cursor(fresh).has_value());
+
+    // The canonical default rejects every non-default field.
+    auto bad = fresh;
+    bad.revision = 1;
+    check_error(validate_director_cursor(bad), "director.invalid_cursor");
+    bad = fresh;
+    bad.turn_seq = 1;
+    check_error(validate_director_cursor(bad), "director.invalid_cursor");
+    bad = fresh;
+    bad.injection_seq = 1;
+    check_error(validate_director_cursor(bad), "director.invalid_cursor");
+    bad = fresh;
+    bad.initialized = true;
+    check_error(validate_director_cursor(bad), "director.invalid_cursor");
+    bad = fresh;
+    bad.created_at_ms = 5;
+    check_error(validate_director_cursor(bad), "director.invalid_cursor");
+    bad = fresh;
+    bad.ledger_scope.session = SessionId{};
+    check_error(validate_director_cursor(bad), "director.invalid_session");
+    bad = fresh;
+    bad.ledger_scope.scope.world = world::WorldId{};
+    check_error(validate_director_cursor(bad), "director.invalid_scope");
+    bad = fresh;
+    bad.ledger_scope.scope.tenant = cell::TenantId{};
+    check_error(validate_director_cursor(bad), "director.invalid_scope");
+
+    // Naming no watermark is not an ack.
+    check_error(advance_director_cursor(fresh, std::nullopt, std::nullopt, 3, 2),
+                "director.invalid_ack");
+
+    // Turn only: the first ack materializes revision 1 with placeholder timestamps.
+    auto turn_one = advance_director_cursor(fresh, std::uint64_t{2}, std::nullopt, 3, 2);
+    REQUIRE(turn_one.has_value());
+    CHECK(turn_one->turn_seq == 2);
+    CHECK(turn_one->injection_seq == 0);
+    CHECK(turn_one->revision == 1);
+    CHECK(turn_one->initialized);
+    CHECK(turn_one->ledger_scope == turn_scope_a());
+    REQUIRE(turn_one->created_at_ms.has_value());
+    CHECK(turn_one->updated_at_ms == turn_one->created_at_ms);
+    REQUIRE(validate_director_cursor(*turn_one).has_value());
+
+    // Injection only: the turn watermark is untouched and the creation time survives.
+    auto injection_one =
+        advance_director_cursor(*turn_one, std::nullopt, std::uint64_t{1}, 3, 2);
+    REQUIRE(injection_one.has_value());
+    CHECK(injection_one->turn_seq == 2);
+    CHECK(injection_one->injection_seq == 1);
+    CHECK(injection_one->revision == 2);
+    CHECK(injection_one->created_at_ms == turn_one->created_at_ms);
+
+    // Both at once; holding one watermark while the other moves is a valid ack.
+    auto both =
+        advance_director_cursor(*injection_one, std::uint64_t{2}, std::uint64_t{2}, 3, 2);
+    REQUIRE(both.has_value());
+    CHECK(both->turn_seq == 2);
+    CHECK(both->injection_seq == 2);
+    CHECK(both->revision == 3);
+    REQUIRE(validate_director_cursor(*both).has_value());
+
+    // An initialized cursor needs a positive revision and consistent timestamps.
+    auto row = *both;
+    row.revision = 0;
+    check_error(validate_director_cursor(row), "director.invalid_cursor");
+    row = *both;
+    row.created_at_ms = std::nullopt;
+    check_error(validate_director_cursor(row), "director.invalid_cursor");
+    row = *both;
+    row.updated_at_ms = *row.created_at_ms - 1;
+    check_error(validate_director_cursor(row), "director.invalid_cursor");
+    row = *both;
+    row.turn_seq = max_director_turn_seq + 1;
+    check_error(validate_director_cursor(row), "director.invalid_cursor");
+    row = *both;
+    row.injection_seq = max_director_counter + 1;
+    check_error(validate_director_cursor(row), "director.invalid_cursor");
+
+    // Holding both watermarks moves nothing.
+    check_error(advance_director_cursor(*both, std::uint64_t{2}, std::uint64_t{2}, 3, 2),
+                "director.cursor_not_advanced");
+    // Rewinding either watermark is rejected, alone and alongside a valid move.
+    check_error(advance_director_cursor(*both, std::uint64_t{1}, std::nullopt, 3, 2),
+                "director.cursor_behind");
+    check_error(advance_director_cursor(*both, std::nullopt, std::uint64_t{1}, 3, 2),
+                "director.cursor_behind");
+    check_error(advance_director_cursor(*both, std::uint64_t{1}, std::uint64_t{2}, 3, 2),
+                "director.cursor_behind");
+    // Acknowledging material the ledgers do not hold yet is rejected.
+    check_error(advance_director_cursor(*both, std::uint64_t{4}, std::nullopt, 3, 2),
+                "director.cursor_beyond_ledger");
+    check_error(advance_director_cursor(*both, std::nullopt, std::uint64_t{3}, 3, 2),
+                "director.cursor_beyond_ledger");
+    check_error(advance_director_cursor(*both, std::uint64_t{3}, std::uint64_t{3}, 3, 2),
+                "director.cursor_beyond_ledger");
+    // An empty ledger allows nothing.
+    check_error(advance_director_cursor(fresh, std::uint64_t{1}, std::nullopt, 0, 0),
+                "director.cursor_beyond_ledger");
+    check_error(advance_director_cursor(fresh, std::nullopt, std::uint64_t{1}, 0, 0),
+                "director.cursor_beyond_ledger");
+    // The exact top of each ledger is reachable.
+    REQUIRE(advance_director_cursor(*both, std::uint64_t{3}, std::nullopt, 3, 2).has_value());
+
+    // A revision at the signed 64-bit bound cannot advance.
+    auto exhausted = *both;
+    exhausted.revision = max_director_counter;
+    check_error(advance_director_cursor(exhausted, std::uint64_t{3}, std::nullopt, 3, 2),
+                "director.revision_exhausted");
+    // An inconsistent current cursor is never advanced.
+    auto broken = *both;
+    broken.initialized = false;
+    check_error(advance_director_cursor(broken, std::uint64_t{3}, std::nullopt, 3, 2),
+                "director.invalid_cursor");
+}
+
+TEST_CASE("Director ack digests bind each named watermark and its presence", "[director]") {
+    const auto digest = require_digest(digest_ack_director(ack_request(2, 1)));
+    CHECK_FALSE(digest.hash.is_nil());
+    CHECK(require_digest(digest_ack_director(ack_request(2, 1))) == digest);
+    CHECK_FALSE(digest == require_digest(digest_ack_director(ack_request(3, 1))));
+    CHECK_FALSE(digest == require_digest(digest_ack_director(ack_request(2, 2))));
+    // Presence is part of the request: naming a watermark differs from leaving it out,
+    // even when the named value would be 0.
+    CHECK_FALSE(digest == require_digest(digest_ack_director(ack_request(2, std::nullopt))));
+    CHECK_FALSE(digest == require_digest(digest_ack_director(ack_request(std::nullopt, 1))));
+    CHECK_FALSE(require_digest(digest_ack_director(ack_request(0, 0))) ==
+                require_digest(digest_ack_director(ack_request(std::nullopt, std::nullopt))));
+    CHECK_FALSE(require_digest(digest_ack_director(ack_request(0, std::nullopt))) ==
+                require_digest(digest_ack_director(ack_request(std::nullopt, std::nullopt))));
+    // Scope, session and the signed identity contribute through the complete key. The
+    // command nonce is excluded by design: it is the idempotency key, not request content.
+    auto other = ack_request(2, 1);
+    other.ledger_scope.session = session_b();
+    CHECK_FALSE(digest == require_digest(digest_ack_director(other)));
+    other = ack_request(2, 1);
+    other.ledger_scope.scope = scope_b();
+    CHECK_FALSE(digest == require_digest(digest_ack_director(other)));
+    other = ack_request(2, 1);
+    other.identity = identity_for(director_action_ack, tenant_a(), principal_b());
+    CHECK_FALSE(digest == require_digest(digest_ack_director(other)));
+    other = ack_request(2, 1);
+    other.identity = identity_for(director_action_ack, tenant_a(), principal_a(), command_b());
+    other.digest = require_digest(digest_ack_director(other));
+    REQUIRE(validate_ack_director_request(other).has_value());
+    CHECK(require_digest(digest_ack_director(other)) == digest);
+
+    REQUIRE(validate_ack_director_request(ack_request(2, 1)).has_value());
+    REQUIRE(validate_ack_director_request(ack_request(std::nullopt, 4)).has_value());
+    REQUIRE(validate_ack_director_request(ack_request(4, std::nullopt)).has_value());
+    auto bad = ack_request(2, 1);
+    bad.digest.hash = content_fill(0x31u);
+    check_error(validate_ack_director_request(bad), "director.identity_conflict");
+    check_error(validate_ack_director_request(ack_request(std::nullopt, std::nullopt)),
+                "director.invalid_ack");
+    check_error(validate_ack_director_request(
+                    ack_request(max_director_counter + 1, std::nullopt)),
+                "director.invalid_ack");
+    check_error(validate_ack_director_request(
+                    ack_request(std::nullopt, max_director_counter + 1)),
+                "director.invalid_ack");
+    auto wrong_action = ack_request(2, 1);
+    wrong_action.identity = identity_for(director_action_tick);
+    check_error(validate_ack_director_request(wrong_action), "director.invalid_identity");
+    auto wrong_tenant = ack_request(2, 1);
+    wrong_tenant.identity = identity_for(director_action_ack, tenant_b());
+    check_error(validate_ack_director_request(wrong_tenant), "director.invalid_identity");
+    auto nil_session = ack_request(2, 1);
+    nil_session.ledger_scope.session = SessionId{};
+    check_error(validate_ack_director_request(nil_session), "director.invalid_session");
+    auto nil_world = ack_request(2, 1);
+    nil_world.ledger_scope.scope.world = world::WorldId{};
+    check_error(validate_ack_director_request(nil_world), "director.invalid_scope");
+
+    // The receipted effect has its own shape.
+    REQUIRE(validate_director_cursor_ack(valid_cursor_ack()).has_value());
+    auto bad_ack = valid_cursor_ack();
+    bad_ack.cursor_revision = 0;
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.cursor_revision = max_director_counter + 1;
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.turn_seq = max_director_turn_seq + 1;
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.actor = PrincipalId{};
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.command = CommandId{};
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.digest.hash = ContentId{};
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.created_at_ms = -1;
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_ack");
+    bad_ack = valid_cursor_ack();
+    bad_ack.ledger_scope.session = SessionId{};
+    check_error(validate_director_cursor_ack(bad_ack), "director.invalid_session");
+}
+
+TEST_CASE("Director cursor and pending read requests validate shape", "[director]") {
+    GetDirectorCursorRequest get;
+    get.ledger_scope = turn_scope_a();
+    get.reader = principal_a();
+    REQUIRE(validate_get_director_cursor_request(get).has_value());
+    get.reader = PrincipalId{};
+    check_error(validate_get_director_cursor_request(get), "director.invalid_reader");
+    get.reader = principal_a();
+    get.ledger_scope.session = SessionId{};
+    check_error(validate_get_director_cursor_request(get), "director.invalid_session");
+    get.ledger_scope = turn_scope_a();
+    get.ledger_scope.scope.tenant = cell::TenantId{};
+    check_error(validate_get_director_cursor_request(get), "director.invalid_scope");
+
+    ListDirectorPendingRequest list;
+    list.ledger_scope = turn_scope_a();
+    list.reader = principal_a();
+    REQUIRE(validate_list_director_pending_request(list).has_value());
+    CHECK(list.limit == default_director_page_rows);
+    list.limit = max_director_page_rows;
+    list.after_turn_seq = 5;
+    list.after_injection_seq = 1;
+    REQUIRE(validate_list_director_pending_request(list).has_value());
+    list.limit = 0;
+    check_error(validate_list_director_pending_request(list), "director.invalid_page");
+    list.limit = max_director_page_rows + 1;
+    check_error(validate_list_director_pending_request(list), "director.invalid_page");
+    list.limit = default_director_page_rows;
+    list.after_turn_seq = 0;
+    check_error(validate_list_director_pending_request(list), "director.invalid_cursor");
+    list.after_turn_seq = 5;
+    list.after_injection_seq = 0;
+    check_error(validate_list_director_pending_request(list), "director.invalid_cursor");
+    list.after_injection_seq = std::nullopt;
+    list.reader = PrincipalId{};
+    check_error(validate_list_director_pending_request(list), "director.invalid_reader");
+}
+
+TEST_CASE("Director injection recall binds one injection, apart from timeline recalls",
+          "[director]") {
+    const auto request = recall_injection_request(3, "out-of-character");
+    REQUIRE(validate_recall_director_injection_request(request).has_value());
+    const auto digest = require_digest(digest_recall_director_injection(request));
+    CHECK_FALSE(digest.hash.is_nil());
+    CHECK(require_digest(digest_recall_director_injection(recall_injection_request(
+              3, "out-of-character"))) == digest);
+
+    // A timeline recall of the same number is a different command: different action,
+    // different digest and a different deterministic recall id for the same key.
+    auto position = recall_request();
+    position.target_seq = 3;
+    position.reason = "out-of-character";
+    position.digest = require_digest(digest_recall_director(position));
+    CHECK_FALSE(digest == require_digest(digest_recall_director(position)));
+    CHECK(std::string_view{director_action_recall} != director_action_recall_injection);
+    CHECK(director_recall_id_for(command_key(director_action_recall)) !=
+          director_recall_id_for(command_key(director_action_recall_injection)));
+
+    // Every semantic field changes the digest.
+    auto changed = request;
+    changed.injection_seq = 4;
+    changed.digest = require_digest(digest_recall_director_injection(changed));
+    CHECK_FALSE(digest == changed.digest);
+    changed = request;
+    changed.reason = "retconned";
+    changed.digest = require_digest(digest_recall_director_injection(changed));
+    CHECK_FALSE(digest == changed.digest);
+    changed = request;
+    changed.session = session_b();
+    changed.digest = require_digest(digest_recall_director_injection(changed));
+    CHECK_FALSE(digest == changed.digest);
+    changed = request;
+    changed.scope.world = world_b();
+    changed.digest = require_digest(digest_recall_director_injection(changed));
+    CHECK_FALSE(digest == changed.digest);
+
+    // Request validation.
+    auto bad = request;
+    bad.digest.hash = content_fill(0x51u);
+    check_error(validate_recall_director_injection_request(bad), "director.identity_conflict");
+    check_error(validate_recall_director_injection_request(recall_injection_request(0, "")),
+                "director.invalid_target");
+    check_error(validate_recall_director_injection_request(
+                    recall_injection_request(max_director_counter + 1, "")),
+                "director.invalid_target");
+    check_error(validate_recall_director_injection_request(
+                    recall_injection_request(3, "非ASCII")),
+                "director.invalid_reason");
+    auto wrong_action = request;
+    wrong_action.identity = identity_for(director_action_recall);
+    check_error(validate_recall_director_injection_request(wrong_action),
+                "director.invalid_identity");
+    auto nil_session = request;
+    nil_session.session = SessionId{};
+    check_error(validate_recall_director_injection_request(nil_session),
+                "director.invalid_session");
+    auto nil_world = request;
+    nil_world.scope.world = world::WorldId{};
+    check_error(validate_recall_director_injection_request(nil_world), "director.invalid_scope");
+
+    // Stored row validation.
+    DirectorInjectionRecall recall;
+    recall.recall_id = recall_a();
+    recall.scope = scope_a();
+    recall.session = session_a();
+    recall.injection_seq = 3;
+    recall.reason = "note";
+    recall.actor = principal_a();
+    recall.command = command_a();
+    recall.digest.hash = content_fill(0x52u);
+    recall.created_at_ms = 100;
+    REQUIRE(validate_director_injection_recall(recall).has_value());
+    auto bad_row = recall;
+    bad_row.recall_id = DirectorRecallId{};
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+    bad_row = recall;
+    bad_row.injection_seq = 0;
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+    bad_row = recall;
+    bad_row.injection_seq = max_director_counter + 1;
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+    bad_row = recall;
+    bad_row.reason = "bad\n";
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+    bad_row = recall;
+    bad_row.actor = PrincipalId{};
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+    bad_row = recall;
+    bad_row.command = CommandId{};
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+    bad_row = recall;
+    bad_row.created_at_ms = -1;
+    check_error(validate_director_injection_recall(bad_row), "director.invalid_recall");
+}

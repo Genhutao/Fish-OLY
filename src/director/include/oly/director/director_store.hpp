@@ -42,6 +42,22 @@ public:
     virtual Result<DirectorTurn> get_turn(const GetDirectorTurnRequest& request) = 0;
     virtual Result<DirectorTurnPage> list_turns(
         const ListDirectorTurnsRequest& request) = 0;
+
+    // ── Consumption cursor (F5+++) ─────────────────────────────────────────────
+    // `ack_cursor` moves the per-session consumption watermarks strictly forward inside
+    // one transaction: world lock/lifecycle + perm_director, receipt replay, session
+    // FOR UPDATE, cursor row FOR UPDATE, then the cursor write and its receipt. The
+    // timeline committed_seq and both ledgers are never touched. An uninitialized
+    // cursor starts from the canonical default (0, 0) and is not materialized before the
+    // first accepted ack. `get_cursor` returns that default without inserting a row.
+    // `list_pending` is one bounded snapshot: turns and unrecalled injections strictly
+    // after the cursor, ascending. `recall_injection` binds a recall to one existing
+    // injection so a pending read stops returning it immediately.
+    virtual Result<AckDirectorResult> ack_cursor(const AckDirectorRequest& request) = 0;
+    virtual Result<DirectorCursor> get_cursor(const GetDirectorCursorRequest& request) = 0;
+    virtual Result<DirectorPending> list_pending(const ListDirectorPendingRequest& request) = 0;
+    virtual Result<DirectorInjectionRecallResult> recall_injection(
+        const RecallDirectorInjectionRequest& request) = 0;
 };
 
 } // namespace oly::director

@@ -1469,6 +1469,63 @@ Result<director::DirectorTurnPage> CellServiceGateway::list_director_turns(
     return service_->list_director_turns(query);
 }
 
+// ── Consumption cursor (F5+++) ─────────────────────────────────────────────
+
+api::CellDirectorAckOutcome CellServiceGateway::ack_director_cursor(
+    const api::CellDirectorAckRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::AckDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.turn_seq = request.turn_seq;
+    converted.injection_seq = request.injection_seq;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->ack_director_cursor(converted);
+}
+
+Result<director::DirectorCursor> CellServiceGateway::get_director_cursor(
+    const api::CellDirectorCursorReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorCursorQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.reader = request.reader;
+    return service_->get_director_cursor(query);
+}
+
+Result<director::DirectorPending> CellServiceGateway::list_director_pending(
+    const api::CellDirectorPendingRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorPendingQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.limit = request.limit;
+    query.after_turn_seq = request.after_turn_seq;
+    query.after_injection_seq = request.after_injection_seq;
+    query.reader = request.reader;
+    return service_->list_director_pending(query);
+}
+
+api::CellDirectorInjectionRecallOutcome CellServiceGateway::recall_director_injection(
+    const api::CellDirectorRecallInjectionRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RecallDirectorInjectionCommand converted;
+    converted.scope = request.scope;
+    converted.session = request.session;
+    converted.injection_seq = request.injection_seq;
+    converted.reason = request.reason;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->recall_director_injection(converted);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 api::CellEntitlementSubscriptionOutcome CellServiceGateway::subscribe_entitlement(

@@ -1,8 +1,9 @@
 // OLY · director_pg: PostgreSQL authority adapter for the persistent director control
 // plane over F5 timeline sessions.
 //
-// The adapter owns the mutable per-session director head, immutable injections/recalls
-// and idempotent command receipts. Every operation leases one slot from a fixed-size
+// The adapter owns the mutable per-session director head, immutable injections/recalls,
+// the runtime turn ledger, the consumption cursor with its receipts and the idempotent
+// command receipts. Every operation leases one slot from a fixed-size
 // libpq pool, runs one short transaction with an absolute per-query deadline, re-checks
 // the world lifecycle/permission and session seal state under row locks, and never
 // reports an ambiguous COMMIT as a definite failure. A COMMIT with no definite reply is
@@ -68,6 +69,16 @@ public:
         const director::GetDirectorTurnRequest& request) override;
     Result<director::DirectorTurnPage> list_turns(
         const director::ListDirectorTurnsRequest& request) override;
+
+    // ── Consumption cursor (F5+++) ───────────────────────────────────────────
+    Result<director::AckDirectorResult> ack_cursor(
+        const director::AckDirectorRequest& request) override;
+    Result<director::DirectorCursor> get_cursor(
+        const director::GetDirectorCursorRequest& request) override;
+    Result<director::DirectorPending> list_pending(
+        const director::ListDirectorPendingRequest& request) override;
+    Result<director::DirectorInjectionRecallResult> recall_injection(
+        const director::RecallDirectorInjectionRequest& request) override;
 
 private:
     struct Impl;

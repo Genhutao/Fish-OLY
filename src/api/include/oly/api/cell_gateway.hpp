@@ -852,6 +852,41 @@ struct CellDirectorTurnsRequest {
     oly::PrincipalId reader;
 };
 
+// F5+++ consumption cursor. The ack names the exact turn/injection watermarks it
+// consumed (absent = untouched); reads are bounded and never return recalled injections.
+struct CellDirectorAckRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::optional<std::uint64_t> turn_seq;
+    std::optional<std::uint64_t> injection_seq;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorRecallInjectionRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint64_t injection_seq{};
+    std::string reason;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorCursorReadRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorPendingRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint32_t limit{director::default_director_page_rows};
+    std::optional<std::uint64_t> after_turn_seq;
+    std::optional<std::uint64_t> after_injection_seq;
+    oly::PrincipalId reader;
+};
+
 using CellDirectorStateOutcome = std::variant<director::DirectorStateResult,
                                               cell::NotCommitted, cell::UnknownCommit>;
 using CellDirectorInjectionOutcome = std::variant<director::DirectorInjectionResult,
@@ -860,6 +895,11 @@ using CellDirectorRecallOutcome = std::variant<director::DirectorRecallResult,
                                                cell::NotCommitted, cell::UnknownCommit>;
 using CellDirectorTurnOutcome = std::variant<director::DirectorTurnResult,
                                              cell::NotCommitted, cell::UnknownCommit>;
+using CellDirectorAckOutcome = std::variant<director::AckDirectorResult,
+                                            cell::NotCommitted, cell::UnknownCommit>;
+using CellDirectorInjectionRecallOutcome =
+    std::variant<director::DirectorInjectionRecallResult, cell::NotCommitted,
+                 cell::UnknownCommit>;
 
 struct CellEntitlementSubscribeRequest {
     cell::TenantId tenant;
@@ -1372,6 +1412,28 @@ public:
         const CellDirectorTurnsRequest&) {
         return unexpected(
             err("cell.unsupported", "director turn listing is not supported"));
+    }
+    // F5+++ consumption cursor. Optional so existing adapters keep compiling; unsupported
+    // implementations fail closed instead of pretending nothing is pending or that an
+    // ack was recorded.
+    virtual CellDirectorAckOutcome ack_director_cursor(const CellDirectorAckRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director cursor ack is not supported")};
+    }
+    virtual Result<director::DirectorCursor> get_director_cursor(
+        const CellDirectorCursorReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director cursor reads are not supported"));
+    }
+    virtual Result<director::DirectorPending> list_director_pending(
+        const CellDirectorPendingRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director pending reads are not supported"));
+    }
+    virtual CellDirectorInjectionRecallOutcome recall_director_injection(
+        const CellDirectorRecallInjectionRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director injection recall is not supported")};
     }
 
     virtual CellEntitlementSubscriptionOutcome subscribe_entitlement(

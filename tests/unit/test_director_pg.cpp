@@ -271,6 +271,62 @@ struct DirectorHarness {
         return request;
     }
 
+    // ── Consumption cursor requests (F5+++) ─────────────────────────────────
+
+    AckDirectorRequest ack_request(const DirectorScope& scope, SessionId session,
+                                   PrincipalId actor,
+                                   std::optional<std::uint64_t> turn_seq,
+                                   std::optional<std::uint64_t> injection_seq,
+                                   std::optional<CommandId> command = std::nullopt) {
+        AckDirectorRequest request;
+        request.ledger_scope = DirectorTurnScope{scope, session};
+        request.turn_seq = turn_seq;
+        request.injection_seq = injection_seq;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_ack, command.value_or(new_command()));
+        request.digest = digest_ack_director(request).value();
+        return request;
+    }
+
+    GetDirectorCursorRequest cursor_request(const DirectorScope& scope, SessionId session,
+                                            PrincipalId reader) const {
+        GetDirectorCursorRequest request;
+        request.ledger_scope = DirectorTurnScope{scope, session};
+        request.reader = reader;
+        return request;
+    }
+
+    ListDirectorPendingRequest pending_request(
+        const DirectorScope& scope, SessionId session, PrincipalId reader,
+        std::uint32_t limit = 64, std::optional<std::uint64_t> after_turn = std::nullopt,
+        std::optional<std::uint64_t> after_injection = std::nullopt) const {
+        ListDirectorPendingRequest request;
+        request.ledger_scope = DirectorTurnScope{scope, session};
+        request.reader = reader;
+        request.limit = limit;
+        request.after_turn_seq = after_turn;
+        request.after_injection_seq = after_injection;
+        return request;
+    }
+
+    RecallDirectorInjectionRequest recall_injection_request(const DirectorScope& scope,
+                                                             SessionId session,
+                                                             PrincipalId actor,
+                                                             std::uint64_t injection_seq,
+                                                             std::string reason) {
+        RecallDirectorInjectionRequest request;
+        request.scope = scope;
+        request.session = session;
+        request.injection_seq = injection_seq;
+        request.reason = std::move(reason);
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor,
+            director_action_recall_injection, new_command());
+        request.digest = digest_recall_director_injection(request).value();
+        return request;
+    }
+
     // ── Real timeline sessions via the F5 authority ─────────────────────────
 
     SessionId register_root(const DirectorScope& scope, PrincipalId actor,
@@ -313,24 +369,37 @@ struct DirectorHarness {
     // Forks a branch at offset 0 and discards it, returning the sealed branch session.
     SessionId fork_and_discard(const DirectorScope& scope, PrincipalId actor,
                                SessionId parent) {
+        const SessionId branch = fork_branch(scope, actor, parent, new_id<SessionId>(), true);
+        discard_branch(scope, actor, branch);
+        return branch;
+    }
+
+    // Forks `branch` from `parent` at offset 0 (valid for any parent watermark).
+    SessionId fork_branch(const DirectorScope& scope, PrincipalId actor, SessionId parent,
+                          SessionId branch, bool sandbox) {
         const timeline::TimelineScope ts{scope.tenant, scope.world};
         const cell::StreamKey stream{scope.tenant,
                                      cell_svc::timeline_control_resource(ts)};
-        const SessionId branch = new_id<SessionId>();
         timeline::ForkTimelineRequest fork;
         fork.scope = ts;
         fork.parent = parent;
         fork.fork_offset = 0;
         fork.new_session = branch;
         fork.canon = std::nullopt;
-        fork.sandbox = true;
+        fork.sandbox = sandbox;
         fork.identity = issue_identity(stream, actor, timeline::timeline_action_fork,
                                        new_command());
         fork.digest = timeline::digest_fork_timeline(fork).value();
         auto forked = timeline->fork(fork);
         REQUIRE(forked);
-        // A root with committed_seq 0 has fork_offset 0 valid; a parent with committed 0
-        // forks at 0. If the caller already advanced past 0 the branch still at 0.
+        return branch;
+    }
+
+    // Recursively seals the branch and all of its descendants.
+    void discard_branch(const DirectorScope& scope, PrincipalId actor, SessionId branch) {
+        const timeline::TimelineScope ts{scope.tenant, scope.world};
+        const cell::StreamKey stream{scope.tenant,
+                                     cell_svc::timeline_control_resource(ts)};
         timeline::DiscardTimelineRequest discard;
         discard.scope = ts;
         discard.branch = branch;
@@ -339,7 +408,6 @@ struct DirectorHarness {
         discard.digest = timeline::digest_discard_timeline(discard).value();
         auto discarded = timeline->discard(discard);
         REQUIRE(discarded);
-        return branch;
     }
 
     // ── World role/grant fixtures for permission tests ──────────────────────
@@ -422,7 +490,7 @@ std::int64_t count_director_rows(PgFixture& pg, const DirectorScope& scope,
 
 } // namespace
 
-TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
+TEST_CASE("Director PG gates schema 0027 and serves canonical default state",
           "[integration][cell_pg][director]") {
     auto pg = world_pg::open_world_fixture();
     if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
@@ -432,13 +500,22 @@ TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 23 "
         "AND candidate = '0023_director'") == 1);
     CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 27 "
+        "AND candidate = '0027_director_consumption'") == 1);
+    CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('director_states',"
         "'director_injections','director_recalls','director_commands')") == 4);
     CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM (VALUES ('oly_cell.director_cursors'), "
+        "('oly_cell.director_cursor_commands'), "
+        "('oly_cell.director_injection_recalls')) AS expected(name) "
+        "WHERE to_regclass(expected.name) IS NOT NULL") == 3);
+    // 10 from 0023, 5 from 0026 and 7 from 0027; foreign-key triggers are internal.
+    CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'oly_cell' "
-        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 15);
+        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 22);
 
     const auto fixture = h.new_scope();
     const auto session = h.register_root(fixture.scope, fixture.owner, 4);
@@ -460,6 +537,27 @@ TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
     // A read must never materialize a state row.
     CHECK(count_director_rows(*pg, fixture.scope, "director_states") == 0);
 
+    // The consumption cursor mirrors that shape: canonical default, never materialized.
+    auto cursor = h.store->get_cursor(h.cursor_request(fixture.scope, session, fixture.owner));
+    REQUIRE(cursor.has_value());
+    CHECK_FALSE(cursor->initialized);
+    CHECK(cursor->turn_seq == 0);
+    CHECK(cursor->injection_seq == 0);
+    CHECK(cursor->revision == 0);
+    CHECK_FALSE(cursor->created_at_ms.has_value());
+    CHECK_FALSE(cursor->updated_at_ms.has_value());
+    CHECK(cursor->ledger_scope.scope == fixture.scope);
+    CHECK(cursor->ledger_scope.session == session);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_cursors") == 0);
+    auto pending = h.store->list_pending(h.pending_request(fixture.scope, session,
+                                                           fixture.owner));
+    REQUIRE(pending.has_value());
+    CHECK(pending->cursor == *cursor);
+    CHECK(pending->turns.turns.empty());
+    CHECK_FALSE(pending->turns.truncated);
+    CHECK(pending->injections.injections.empty());
+    CHECK_FALSE(pending->injections.truncated);
+
     check_error(h.store->get_state(h.state_request(fixture.scope, h.new_id<SessionId>(),
                                                    fixture.owner)),
                 "director.session_not_found");
@@ -467,6 +565,15 @@ TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
     check_error(h.store->get_state(h.state_request(missing_scope, session, fixture.owner)),
                 "director.world_not_found");
     check_error(h.store->get_state(h.state_request(fixture.scope, session, outsider)),
+                "director.permission_denied");
+    check_error(h.store->get_cursor(h.cursor_request(fixture.scope, h.new_id<SessionId>(),
+                                                     fixture.owner)),
+                "director.session_not_found");
+    check_error(h.store->get_cursor(h.cursor_request(missing_scope, session, fixture.owner)),
+                "director.world_not_found");
+    check_error(h.store->get_cursor(h.cursor_request(fixture.scope, session, outsider)),
+                "director.permission_denied");
+    check_error(h.store->list_pending(h.pending_request(fixture.scope, session, outsider)),
                 "director.permission_denied");
 
     auto injections =
@@ -502,6 +609,40 @@ TEST_CASE("Director PG gates schema 0023 and serves canonical default state",
     check_error(h.store->inject(bad_inject), "director.invalid_text");
     auto bad_recall = h.recall_request(fixture.scope, session, fixture.owner, 1, "非ASCII");
     check_error(h.store->recall(bad_recall), "director.invalid_reason");
+
+    // ...and by the consumption faces.
+    auto bad_pending = h.pending_request(fixture.scope, session, fixture.owner, 0);
+    check_error(h.store->list_pending(bad_pending), "director.invalid_page");
+    bad_pending.limit = max_director_page_rows + 1;
+    check_error(h.store->list_pending(bad_pending), "director.invalid_page");
+    bad_pending.limit = 8;
+    bad_pending.after_turn_seq = 0;
+    check_error(h.store->list_pending(bad_pending), "director.invalid_cursor");
+    bad_pending.after_turn_seq = std::nullopt;
+    bad_pending.after_injection_seq = 0;
+    check_error(h.store->list_pending(bad_pending), "director.invalid_cursor");
+    check_error(h.store->list_pending(h.pending_request(fixture.scope, session,
+                                                        PrincipalId{})),
+                "director.invalid_reader");
+    check_error(h.store->get_cursor(h.cursor_request(fixture.scope, session, PrincipalId{})),
+                "director.invalid_reader");
+    check_error(h.store->ack_cursor(h.ack_request(fixture.scope, session, fixture.owner,
+                                                  std::nullopt, std::nullopt)),
+                "director.invalid_ack");
+    check_error(h.store->ack_cursor(h.ack_request(fixture.scope, session, fixture.owner,
+                                                  max_director_counter + 1, std::nullopt)),
+                "director.invalid_ack");
+    check_error(h.store->recall_injection(
+                    h.recall_injection_request(fixture.scope, session, fixture.owner, 0, "")),
+                "director.invalid_target");
+    check_error(h.store->recall_injection(
+                    h.recall_injection_request(fixture.scope, session, fixture.owner, 1,
+                                               "非ASCII")),
+                "director.invalid_reason");
+    // Rejected commands never leave a cursor, receipt or recall behind.
+    CHECK(count_director_rows(*pg, fixture.scope, "director_cursors") == 0);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_cursor_commands") == 0);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_injection_recalls") == 0);
 }
 
 TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",

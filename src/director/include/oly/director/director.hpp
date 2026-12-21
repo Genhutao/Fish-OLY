@@ -9,6 +9,11 @@
 // `perm_director` permission, reads require `perm_read_world`, and a frozen/archived
 // world rejects writes while remaining readable for audit.
 //
+// The runtime turn ledger (F5++) appends immutable autonomous-intent turns, and the
+// consumption cursor (F5+++) is the executor's per-session watermark over the turn and
+// injection ledgers: it only moves forward through idempotent acks, and a pending read
+// never returns a consumed turn or a recalled injection.
+//
 // This module is pure domain: vocabulary, state algebra, shape validation, canonical
 // digests and deterministic identities. Storage adapters own locks, transaction
 // boundaries, world permission/wall-clock checks and the receipt replay test.
@@ -359,5 +364,160 @@ Result<void> validate_director_turn(const DirectorTurn& turn);
 Result<void> validate_tick_director_request(const TickDirectorRequest& request);
 Result<void> validate_get_director_turn_request(const GetDirectorTurnRequest& request);
 Result<void> validate_list_director_turns_request(const ListDirectorTurnsRequest& request);
+
+// ── Consumption cursor (F5+++) ──────────────────────────────────────────────
+//
+// The runtime executor consumes the two append-only ledgers of a session (turns from
+// 0026, injections from 0023) and records how far it got in one mutable cursor:
+// `turn_seq` is the last consumed turn sequence and `injection_seq` the last delivered
+// injection sequence (0 = nothing consumed). The cursor only moves forward, never past
+// the ledgers, and every accepted ack writes an immutable receipt holding the effect
+// that command established, so a retry of the same command replays instead of
+// advancing the cursor twice. Nothing here mutates the timeline committed_seq or
+// consumes an injection as a side effect of reading.
+//
+// A pending read returns what sits strictly after the cursor, ascending and bounded.
+// Recalled injections are excluded whether or not they were consumed: F5+ recalls mark
+// committed timeline prefix positions, and an injection is not a timeline position, so
+// `RecallDirectorInjectionRequest` is the explicit binding that makes "a recalled
+// injection" addressable. Once bound it takes effect immediately on delivery.
+
+inline constexpr const char* director_action_ack = "director.ack";
+inline constexpr const char* director_action_recall_injection = "director.recall_injection";
+
+// Mutable per-session head. No row exists until the first successful ack: `initialized=
+// false`, revision 0 and both watermarks 0 is the canonical pre-ack view and is never
+// materialized by a read.
+struct DirectorCursor {
+    DirectorTurnScope ledger_scope;
+    std::uint64_t turn_seq{};
+    std::uint64_t injection_seq{};
+    std::uint64_t revision{};
+    std::optional<std::int64_t> created_at_ms;
+    std::optional<std::int64_t> updated_at_ms;
+    bool initialized{};
+
+    friend bool operator==(const DirectorCursor&, const DirectorCursor&) = default;
+};
+
+// Immutable receipted effect of one ack: the watermarks the command left behind and
+// the cursor revision immediately after it. The cursor head keeps moving; this does not.
+struct DirectorCursorAck {
+    DirectorTurnScope ledger_scope;
+    std::uint64_t turn_seq{};
+    std::uint64_t injection_seq{};
+    std::uint64_t cursor_revision{};
+    PrincipalId actor;
+    CommandId command;
+    cell::RequestDigest digest;
+    std::int64_t created_at_ms{};
+
+    friend bool operator==(const DirectorCursorAck&, const DirectorCursorAck&) = default;
+};
+
+// The ack command. Each watermark is optional: absent leaves that watermark untouched,
+// and at least one must strictly advance. `turn_seq`/`injection_seq` are exact targets,
+// never deltas. Identity/digest are service-filled.
+struct AckDirectorRequest {
+    DirectorTurnScope ledger_scope;
+    std::optional<std::uint64_t> turn_seq;
+    std::optional<std::uint64_t> injection_seq;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+// `cursor` is the current head (also on replay); `ack` is the effect this command
+// established, replayed from its receipt when `replayed` is true.
+struct AckDirectorResult {
+    DirectorCursor cursor;
+    DirectorCursorAck ack;
+    bool replayed{};
+};
+
+// One consistent pending snapshot: both lists hold only rows strictly after the cursor
+// watermarks, ascending, each bounded by the same page limit with its own truncation
+// flag. Recalled injections never appear.
+struct DirectorPending {
+    DirectorCursor cursor;
+    DirectorTurnPage turns;
+    DirectorInjectionPage injections;
+};
+
+// Recall bound to exactly one existing injection. A recalled injection is excluded
+// from pending delivery whether or not it was already consumed.
+struct DirectorInjectionRecall {
+    DirectorRecallId recall_id;
+    DirectorScope scope;
+    SessionId session;
+    std::uint64_t injection_seq{};
+    std::string reason;
+    PrincipalId actor;
+    CommandId command;
+    cell::RequestDigest digest;
+    std::int64_t created_at_ms{};
+
+    friend bool operator==(const DirectorInjectionRecall&, const DirectorInjectionRecall&) = default;
+};
+
+struct RecallDirectorInjectionRequest {
+    DirectorScope scope;
+    SessionId session;
+    std::uint64_t injection_seq{};
+    std::string reason;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+// Additive ledger write, like a tick: the director head is not revised.
+struct DirectorInjectionRecallResult {
+    DirectorInjectionRecall recall;
+    bool replayed{};
+};
+
+struct GetDirectorCursorRequest {
+    DirectorTurnScope ledger_scope;
+    PrincipalId reader;
+};
+
+// Bounded pending read. `after_turn_seq`/`after_injection_seq` are optional exclusive
+// keyset anchors for paging through a large pending window without acking; they default
+// to the cursor watermarks and may never point below them (consumed rows are not
+// pending).
+struct ListDirectorPendingRequest {
+    DirectorTurnScope ledger_scope;
+    std::uint32_t limit{default_director_page_rows};
+    std::optional<std::uint64_t> after_turn_seq;
+    std::optional<std::uint64_t> after_injection_seq;
+    PrincipalId reader;
+};
+
+// Canonical pre-ack cursor (watermarks 0, revision 0, no timestamps).
+DirectorCursor initial_director_cursor(const DirectorTurnScope& ledger_scope);
+
+// Pure transition: validate the current cursor, reject an ack that names no watermark,
+// would rewind (`director.cursor_behind`), moves nothing (`director.cursor_not_advanced`)
+// or targets a sequence the ledgers do not hold yet (`director.cursor_beyond_ledger`).
+// `latest_turn_seq`/`latest_injection_seq` are the ledgers' highest sequences (0 when
+// empty). It increments `revision`, sets `initialized=true` and preserves the scope;
+// adapters stamp created_at_ms/updated_at_ms and persist.
+Result<DirectorCursor> advance_director_cursor(const DirectorCursor& current,
+                                               const std::optional<std::uint64_t>& turn_seq,
+                                               const std::optional<std::uint64_t>& injection_seq,
+                                               std::uint64_t latest_turn_seq,
+                                               std::uint64_t latest_injection_seq);
+
+Result<cell::RequestDigest> digest_ack_director(const AckDirectorRequest& request);
+Result<cell::RequestDigest> digest_recall_director_injection(
+    const RecallDirectorInjectionRequest& request);
+
+Result<void> validate_director_cursor(const DirectorCursor& cursor);
+Result<void> validate_director_cursor_ack(const DirectorCursorAck& ack);
+Result<void> validate_director_injection_recall(const DirectorInjectionRecall& recall);
+
+Result<void> validate_ack_director_request(const AckDirectorRequest& request);
+Result<void> validate_recall_director_injection_request(
+    const RecallDirectorInjectionRequest& request);
+Result<void> validate_get_director_cursor_request(const GetDirectorCursorRequest& request);
+Result<void> validate_list_director_pending_request(const ListDirectorPendingRequest& request);
 
 } // namespace oly::director

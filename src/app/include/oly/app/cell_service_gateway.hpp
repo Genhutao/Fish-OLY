@@ -194,6 +194,14 @@ public:
         const api::CellDirectorTurnReadRequest& request) override;
     Result<director::DirectorTurnPage> list_director_turns(
         const api::CellDirectorTurnsRequest& request) override;
+    api::CellDirectorAckOutcome ack_director_cursor(
+        const api::CellDirectorAckRequest& request) override;
+    Result<director::DirectorCursor> get_director_cursor(
+        const api::CellDirectorCursorReadRequest& request) override;
+    Result<director::DirectorPending> list_director_pending(
+        const api::CellDirectorPendingRequest& request) override;
+    api::CellDirectorInjectionRecallOutcome recall_director_injection(
+        const api::CellDirectorRecallInjectionRequest& request) override;
     api::CellEntitlementSubscriptionOutcome subscribe_entitlement(
         const api::CellEntitlementSubscribeRequest& request) override;
     api::CellEntitlementSubscriptionOutcome upgrade_entitlement(

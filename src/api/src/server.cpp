@@ -5260,7 +5260,8 @@ unsigned status_for(const Error& e) {
     if (e.code.starts_with("director.invalid")) return 400;
     if (e.code == "director.permission_denied") return 403;
     if (e.code == "director.world_not_found" || e.code == "director.session_not_found" ||
-        e.code == "director.turn_not_found") {
+        e.code == "director.turn_not_found" ||
+        e.code == "director.injection_not_found") {
         return 404;
     }
     if (e.code == "director.identity_conflict" || e.code == "director.state_conflict" ||
@@ -5276,7 +5277,21 @@ unsigned status_for(const Error& e) {
         e.code == "director.state_timestamp_invalid" ||
         e.code == "director.state_counter_invalid" || e.code == "director.truncate_denied" ||
         e.code == "director.replay_unavailable" || e.code == "director.policy_rejected" ||
-        e.code == "director.constraint_violation") {
+        e.code == "director.constraint_violation" ||
+        // F5+++ consumption cursor and injection recalls: forward-motion, seal and
+        // append-only guard codes are conflicts, like the 0023 guard codes above.
+        e.code == "director.cursor_behind" ||
+        e.code == "director.cursor_not_advanced" ||
+        e.code == "director.cursor_beyond_ledger" ||
+        e.code == "director.cursor_rewind" ||
+        e.code == "director.cursor_revision_invalid" ||
+        e.code == "director.cursor_timestamp_invalid" ||
+        e.code == "director.cursor_immutable" ||
+        e.code == "director.cursor_delete_denied" ||
+        e.code == "director.cursor_command_immutable" ||
+        e.code == "director.cursor_truncate_denied" ||
+        e.code == "director.injection_already_recalled" ||
+        e.code == "director.injection_recall_immutable") {
         return 409;
     }
     if (e.code == "director.unavailable" || e.code == "director.unsupported" ||
@@ -6485,6 +6500,73 @@ bj::object director_turn_json(const director::DirectorTurn& turn) {
     out["digest"] = cell_hex(turn.digest.hash.bytes);
     out["created_at_ms"] = turn.created_at_ms;
     return out;
+}
+
+// ── F5+++ consumption cursor request/response helpers ───────────────────────
+
+bj::object director_cursor_json(const director::DirectorCursor& cursor) {
+    bj::object out;
+    out["session"] = cursor.ledger_scope.session.str();
+    out["turn_seq"] = cursor.turn_seq;
+    out["injection_seq"] = cursor.injection_seq;
+    out["revision"] = cursor.revision;
+    out["initialized"] = cursor.initialized;
+    if (cursor.created_at_ms) out["created_at_ms"] = *cursor.created_at_ms;
+    else out["created_at_ms"] = nullptr;
+    if (cursor.updated_at_ms) out["updated_at_ms"] = *cursor.updated_at_ms;
+    else out["updated_at_ms"] = nullptr;
+    return out;
+}
+
+// The receipted effect of one ack: what that command left behind, not the current head.
+bj::object director_cursor_ack_json(const director::DirectorCursorAck& ack) {
+    bj::object out;
+    out["session"] = ack.ledger_scope.session.str();
+    out["turn_seq"] = ack.turn_seq;
+    out["injection_seq"] = ack.injection_seq;
+    out["cursor_revision"] = ack.cursor_revision;
+    out["actor"] = ack.actor.str();
+    out["command"] = ack.command.str();
+    out["created_at_ms"] = ack.created_at_ms;
+    return out;
+}
+
+bj::object director_injection_recall_json(const director::DirectorInjectionRecall& recall) {
+    bj::object out;
+    out["recall_id"] = recall.recall_id.str();
+    out["injection_seq"] = recall.injection_seq;
+    out["reason"] = recall.reason;
+    out["actor"] = recall.actor.str();
+    out["command"] = recall.command.str();
+    out["created_at_ms"] = recall.created_at_ms;
+    return out;
+}
+
+// An optional exact watermark: absent or null leaves that watermark untouched; anything
+// else must be a non-negative integer inside the signed 64-bit storage bound.
+Result<std::optional<std::uint64_t>> director_optional_u64_field(const bj::object& body,
+                                                                 const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) return std::optional<std::uint64_t>{};
+    const auto parsed = i64_field(body, key);
+    if (!parsed || *parsed < 0) {
+        return unexpected(err("director.invalid_request",
+                              std::string{key} + " must be a non-negative integer"));
+    }
+    return std::optional<std::uint64_t>{static_cast<std::uint64_t>(*parsed)};
+}
+
+// `.../director/injections/{injection_seq}/recall`: a positive decimal sequence.
+Result<std::uint64_t> director_injection_seq_path(const std::string_view text) {
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || parsed.ec != std::errc{} ||
+        parsed.ptr != text.data() + text.size() || value == 0 ||
+        value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("director.invalid_target",
+                              "injection_seq must be a positive integer"));
+    }
+    return value;
 }
 
 // ── Subscription / entitlement request/response helpers ────────────────────
@@ -11554,6 +11636,230 @@ awaitable<http::response<http::string_body>> handle_cell(
                 co_return cell_http::timeline_command_response(
                     "ticked", result->replayed, *tenant, timeline_world,
                     std::move(effect), result->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // ══ F5+++ consumption cursor ═════════════════════════════════════════
+        // Same prefix, scopes and world permissions as the director control plane: reads
+        // need read scope + perm_read_world, writes admin scope + perm_director.
+
+        // GET .../sessions/{session}/director/cursor (read; canonical default when
+        // nothing was acknowledged yet, never materialized by the read)
+        if (req.method() == http::verb::get && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "cursor") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            CellDirectorCursorReadRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.reader = cred->principal;
+            auto cursor = co_await impl.cell_offload<Result<director::DirectorCursor>>(
+                [gateway, request]() { return gateway->get_director_cursor(request); });
+            if (!cursor) {
+                co_return err_res(503, cursor.error().code, cursor.error().message);
+            }
+            if (!cursor->has_value()) {
+                co_return err_res(cell_http::status_for(cursor->error()),
+                                  cursor->error().code, cursor->error().message);
+            }
+            bj::object payload;
+            payload["cursor"] = cell_http::director_cursor_json(**cursor);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET .../sessions/{session}/director/pending?limit=&after_turn_seq=&after_injection_seq=
+        // (read; unconsumed turns and unrecalled injections strictly after the cursor)
+        if (req.method() == http::verb::get && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "pending") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            std::uint32_t limit = director::default_director_page_rows;
+            if (const auto parsed = cell_http::query_u64_checked(query, "limit");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0 ||
+                    parsed.value > director::max_director_page_rows) {
+                    co_return err_res(400, "validation_failed", "limit must be 1..256");
+                }
+                limit = static_cast<std::uint32_t>(parsed.value);
+            }
+            std::optional<std::uint64_t> after_turn_seq;
+            std::optional<std::uint64_t> after_injection_seq;
+            for (const auto& [key, anchor] :
+                 std::array<std::pair<const char*, std::optional<std::uint64_t>*>, 2>{{
+                     {"after_turn_seq", &after_turn_seq},
+                     {"after_injection_seq", &after_injection_seq},
+                 }}) {
+                if (const auto parsed = cell_http::query_u64_checked(query, key);
+                    parsed.present) {
+                    if (!parsed.valid || parsed.value == 0) {
+                        co_return err_res(400, "validation_failed",
+                                          std::string{key} + " must be a positive integer");
+                    }
+                    *anchor = parsed.value;
+                }
+            }
+            CellDirectorPendingRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.limit = limit;
+            request.after_turn_seq = after_turn_seq;
+            request.after_injection_seq = after_injection_seq;
+            request.reader = cred->principal;
+            auto pending = co_await impl.cell_offload<Result<director::DirectorPending>>(
+                [gateway, request]() { return gateway->list_director_pending(request); });
+            if (!pending) {
+                co_return err_res(503, pending.error().code, pending.error().message);
+            }
+            if (!pending->has_value()) {
+                co_return err_res(cell_http::status_for(pending->error()),
+                                  pending->error().code, pending->error().message);
+            }
+            bj::array turns;
+            for (const auto& turn : (**pending).turns.turns) {
+                turns.push_back(cell_http::director_turn_json(turn));
+            }
+            bj::array injections;
+            for (const auto& injection : (**pending).injections.injections) {
+                injections.push_back(cell_http::director_injection_json(injection));
+            }
+            bj::object payload;
+            payload["cursor"] = cell_http::director_cursor_json((**pending).cursor);
+            payload["turns"] = std::move(turns);
+            payload["turns_truncated"] = (**pending).turns.truncated;
+            payload["injections"] = std::move(injections);
+            payload["injections_truncated"] = (**pending).injections.truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // POST .../sessions/{session}/director/ack (admin + world perm_director).
+        // Body names the exact watermarks consumed; absent leaves one untouched and at
+        // least one must move forward. Same command + body replays the original effect.
+        if (req.method() == http::verb::post && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "ack") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            const auto turn_seq = cell_http::director_optional_u64_field(*body, "turn_seq");
+            if (!turn_seq) {
+                co_return err_res(400, "validation_failed", turn_seq.error().message);
+            }
+            const auto injection_seq =
+                cell_http::director_optional_u64_field(*body, "injection_seq");
+            if (!injection_seq) {
+                co_return err_res(400, "validation_failed", injection_seq.error().message);
+            }
+            CellDirectorAckRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.turn_seq = *turn_seq;
+            request.injection_seq = *injection_seq;
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellDirectorAckOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->ack_director_cursor(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* result = std::get_if<director::AckDirectorResult>(&*outcome)) {
+                bj::object effect;
+                effect["cursor"] = cell_http::director_cursor_json(result->cursor);
+                effect["ack"] = cell_http::director_cursor_ack_json(result->ack);
+                co_return cell_http::timeline_command_response(
+                    "acked", result->replayed, *tenant, timeline_world, std::move(effect),
+                    result->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST .../sessions/{session}/director/injections/{injection_seq}/recall
+        // (admin + world perm_director). Binds a recall to one injection so a pending
+        // read stops returning it immediately; `.../director/recall` keeps addressing
+        // committed timeline positions and is unchanged.
+        if (req.method() == http::verb::post && seg.size() == 11 &&
+            seg[5] == "sessions" && seg[7] == "director" && seg[8] == "injections" &&
+            seg[10] == "recall") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const auto injection_seq = cell_http::director_injection_seq_path(seg[9]);
+            if (!injection_seq) {
+                co_return err_res(400, "validation_failed", injection_seq.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            std::string reason;
+            if (const auto* reason_value = cell_http::field(*body, "reason");
+                reason_value != nullptr && !reason_value->is_null()) {
+                const auto parsed = cell_http::string_field(*body, "reason");
+                if (!parsed) {
+                    co_return err_res(400, "validation_failed", "reason must be a string");
+                }
+                reason = *parsed;
+            }
+            CellDirectorRecallInjectionRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.injection_seq = *injection_seq;
+            request.reason = std::move(reason);
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellDirectorInjectionRecallOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->recall_director_injection(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* result =
+                    std::get_if<director::DirectorInjectionRecallResult>(&*outcome)) {
+                bj::object effect;
+                effect["recall"] = cell_http::director_injection_recall_json(result->recall);
+                co_return cell_http::timeline_command_response(
+                    "recalled", result->replayed, *tenant, timeline_world, std::move(effect),
+                    result->replayed ? 200 : 201);
             }
             if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                 co_return err_res(cell_http::status_for(rejected->reason),

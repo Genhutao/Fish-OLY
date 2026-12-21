@@ -11,10 +11,13 @@
 //   1. worlds             (FOR SHARE on mutations: serializes against lifecycle changes)
 //   2. lineage_sessions    (FOR UPDATE on the one target session: serializes director
 //                           writes with advance/fork/discard sealing and with each other;
-//                           FOR SHARE for the additive turn ledger tick)
+//                           FOR SHARE for the additive turn ledger tick and for the
+//                           pending read, whose cursor and lists form one snapshot)
 //   3. director_states     (FOR UPDATE: one head per session)
-//   4. inserts of director_injections / director_recalls / director_commands, or of
-//      director_turns / director_turn_commands for a tick
+//   4. director_cursors    (FOR UPDATE: one consumption head per session)
+//   5. inserts of director_injections / director_recalls / director_commands, of
+//      director_turns / director_turn_commands for a tick, or of director_cursors /
+//      director_cursor_commands / director_injection_recalls for consumption
 #include "oly/director_pg/postgres_director_store.hpp"
 
 #include <libpq-fe.h>
@@ -642,6 +645,41 @@ Result<void> write_receipt(Sql& sql, const DirectorScope& scope, SessionId sessi
 
 // ── Immutable rows: parse / load / insert ─────────────────────────────────────
 
+// Injection columns in schema 0023 order (tenant/world/session are supplied by the
+// scope parameter, not selected). Shared by the replay loader, the list face and the
+// pending read so every projection agrees on the column order.
+constexpr const char* kInjectionColumns =
+    "injection_seq, injection_id, kind, body, actor_id, command_id, "
+    "request_digest, created_at_ms";
+
+Result<DirectorInjection> parse_injection_row(PGresult* rows, int row,
+                                              const DirectorScope& scope,
+                                              SessionId session) {
+    const auto id = id_at<DirectorInjectionId>(rows, row, 1);
+    const auto kind = director_injection_kind_from_name(text_at(rows, row, 2));
+    const auto actor = id_at<PrincipalId>(rows, row, 4);
+    const auto command = id_at<CommandId>(rows, row, 5);
+    const auto digest = digest_at(rows, row, 6);
+    if (!id || !kind || !actor || !command || !digest) {
+        return unexpected(storage_corruption("director injection identifiers"));
+    }
+    DirectorInjection injection;
+    injection.injection_id = *id;
+    injection.scope = scope;
+    injection.session = session;
+    injection.seq = u64_at(rows, row, 0);
+    injection.kind = *kind;
+    injection.text = text_at(rows, row, 3);
+    injection.actor = *actor;
+    injection.command = *command;
+    injection.digest = *digest;
+    injection.created_at_ms = i64_at(rows, row, 7);
+    if (auto valid = validate_director_injection(injection); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return injection;
+}
+
 Result<DirectorInjection> load_injection_by_id(Sql& sql, const DirectorScope& scope,
                                                SessionId session,
                                                const IdBytes& injection_id) {
@@ -651,38 +689,17 @@ Result<DirectorInjection> load_injection_by_id(Sql& sql, const DirectorScope& sc
     params.add_id(session);
     params.add_raw16(injection_id);
     auto rows = sql.run(
-        "SELECT injection_seq, injection_id, kind, body, actor_id, command_id, "
-        "request_digest, created_at_ms FROM oly_cell.director_injections "
-        "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3 "
-        "AND injection_id = $4", params, "director.injection.load");
+        std::string{"SELECT "} + kInjectionColumns +
+            " FROM oly_cell.director_injections "
+            "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3 "
+            "AND injection_id = $4",
+        params, "director.injection.load");
     if (!rows) return unexpected(rows.error());
     if (PQntuples(rows->get()) == 0) return unexpected(replay_unavailable());
     if (PQntuples(rows->get()) != 1) {
         return unexpected(storage_corruption("duplicate director injection"));
     }
-    const auto id = id_at<DirectorInjectionId>(rows->get(), 0, 1);
-    const auto kind = director_injection_kind_from_name(text_at(rows->get(), 0, 2));
-    const auto actor = id_at<PrincipalId>(rows->get(), 0, 4);
-    const auto command = id_at<CommandId>(rows->get(), 0, 5);
-    const auto digest = digest_at(rows->get(), 0, 6);
-    if (!id || !kind || !actor || !command || !digest) {
-        return unexpected(storage_corruption("director injection identifiers"));
-    }
-    DirectorInjection injection;
-    injection.injection_id = *id;
-    injection.scope = scope;
-    injection.session = session;
-    injection.seq = u64_at(rows->get(), 0, 0);
-    injection.kind = *kind;
-    injection.text = text_at(rows->get(), 0, 3);
-    injection.actor = *actor;
-    injection.command = *command;
-    injection.digest = *digest;
-    injection.created_at_ms = i64_at(rows->get(), 0, 7);
-    if (auto valid = validate_director_injection(injection); !valid) {
-        return unexpected(storage_corruption(valid.error().message));
-    }
-    return injection;
+    return parse_injection_row(rows->get(), 0, scope, session);
 }
 
 Result<DirectorRecall> load_recall_by_id(Sql& sql, const DirectorScope& scope,
@@ -919,6 +936,98 @@ Result<DirectorRecallResult> replay_recall_mutation(Sql& sql, const DirectorScop
     return result;
 }
 
+// ── Injection recalls (F5+++): parse / load / insert ──────────────────────────
+//
+// A recall bound to one injection. Its receipt lives in director_commands (0023) under
+// the director.recall_injection action with result_kind 'recall' and the recall id, so
+// neither the 0023 nor the 0026 constraints are touched.
+
+constexpr const char* kInjectionRecallColumns =
+    "injection_seq, recall_id, reason, actor_id, command_id, request_digest, "
+    "created_at_ms";
+
+Result<DirectorInjectionRecall> parse_injection_recall_row(
+    PGresult* rows, int row, const DirectorScope& scope, SessionId session) {
+    const auto id = id_at<DirectorRecallId>(rows, row, 1);
+    const auto actor = id_at<PrincipalId>(rows, row, 3);
+    const auto command = id_at<CommandId>(rows, row, 4);
+    const auto digest = digest_at(rows, row, 5);
+    if (!id || !actor || !command || !digest) {
+        return unexpected(storage_corruption("director injection recall identifiers"));
+    }
+    DirectorInjectionRecall recall;
+    recall.recall_id = *id;
+    recall.scope = scope;
+    recall.session = session;
+    recall.injection_seq = u64_at(rows, row, 0);
+    recall.reason = text_at(rows, row, 2);
+    recall.actor = *actor;
+    recall.command = *command;
+    recall.digest = *digest;
+    recall.created_at_ms = i64_at(rows, row, 6);
+    if (auto valid = validate_director_injection_recall(recall); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return recall;
+}
+
+// Replay loader: a receipted injection recall must still have its immutable row.
+Result<DirectorInjectionRecall> load_injection_recall_by_id(
+    Sql& sql, const DirectorScope& scope, SessionId session, const IdBytes& recall_id) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(scope.world);
+    params.add_id(session);
+    params.add_raw16(recall_id);
+    auto rows = sql.run(
+        std::string{"SELECT "} + kInjectionRecallColumns +
+            " FROM oly_cell.director_injection_recalls WHERE tenant_id = $1 "
+            "AND world_id = $2 AND session_id = $3 AND recall_id = $4",
+        params, "director.injection_recall.load");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return unexpected(replay_unavailable());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("duplicate director injection recall"));
+    }
+    return parse_injection_recall_row(rows->get(), 0, scope, session);
+}
+
+Result<void> insert_injection_recall(Sql& sql, const DirectorInjectionRecall& recall) {
+    Params params;
+    params.add_id(recall.scope.tenant);
+    params.add_id(recall.scope.world);
+    params.add_id(recall.session);
+    params.add_u64(recall.injection_seq);
+    params.add_id(recall.recall_id);
+    params.add(recall.reason);
+    params.add_id(recall.actor);
+    params.add_id(recall.command);
+    params.add_request_digest(recall.digest);
+    params.add_i64(recall.created_at_ms);
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_injection_recalls "
+        "(tenant_id, world_id, session_id, injection_seq, recall_id, reason, actor_id, "
+        " command_id, request_digest, created_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        params, "director.injection_recall.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+Result<DirectorInjectionRecallResult> replay_injection_recall_mutation(
+    Sql& sql, const DirectorScope& scope, SessionId session,
+    const StoredReceipt& receipt) {
+    if (receipt.result_kind != "recall" || !receipt.result_id.has_value()) {
+        return unexpected(storage_corruption("injection recall action receipt shape"));
+    }
+    auto recall = load_injection_recall_by_id(sql, scope, session, *receipt.result_id);
+    if (!recall) return unexpected(recall.error());
+    DirectorInjectionRecallResult result;
+    result.recall = std::move(*recall);
+    result.replayed = true;
+    return result;
+}
+
 // Existing session head with canonical uninitialized default when no row exists.
 struct LockedCurrent {
     DirectorState current;
@@ -1129,6 +1238,261 @@ Result<void> write_turn_receipt(Sql& sql, const DirectorScope& scope, SessionId 
         params, "director.turn_receipt.insert");
     if (!inserted) return unexpected(inserted.error());
     return {};
+}
+
+// ── Consumption cursor (F5+++): parse / load / persist / receipts ─────────────
+
+constexpr const char* kCursorColumns =
+    "turn_seq, injection_seq, revision, created_at_ms, updated_at_ms";
+
+Result<DirectorCursor> parse_cursor_row(PGresult* rows, int row,
+                                        const DirectorScope& scope, SessionId session) {
+    DirectorCursor cursor;
+    cursor.ledger_scope = DirectorTurnScope{scope, session};
+    cursor.turn_seq = u64_at(rows, row, 0);
+    cursor.injection_seq = u64_at(rows, row, 1);
+    cursor.revision = u64_at(rows, row, 2);
+    cursor.created_at_ms = i64_at(rows, row, 3);
+    cursor.updated_at_ms = i64_at(rows, row, 4);
+    cursor.initialized = true;
+    if (auto valid = validate_director_cursor(cursor); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return cursor;
+}
+
+// A missing row is the canonical uninitialized cursor, never an error. `for_update`
+// is taken only by an ack, after the session row has been locked FOR UPDATE.
+Result<std::optional<DirectorCursor>> load_cursor(Sql& sql, const DirectorScope& scope,
+                                                  SessionId session, bool for_update) {
+    std::string statement = std::string{"SELECT "} + kCursorColumns +
+                            " FROM oly_cell.director_cursors WHERE tenant_id = $1 "
+                            "AND world_id = $2 AND session_id = $3";
+    if (for_update) statement += " FOR UPDATE";
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(scope.world);
+    params.add_id(session);
+    auto rows = sql.run(statement, params, "director.cursor.load");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<DirectorCursor>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("duplicate director cursor row"));
+    }
+    auto cursor = parse_cursor_row(rows->get(), 0, scope, session);
+    if (!cursor) return unexpected(cursor.error());
+    return std::optional<DirectorCursor>{std::move(*cursor)};
+}
+
+// Highest sequence each append-only ledger holds for the session (0 when empty). An
+// ack may not target anything above these: it would consume material that does not
+// exist yet. Both writers that append to the ledgers (tick, inject) hold the session
+// row, so the probe is stable for the rest of an ack transaction.
+struct LedgerWatermarks {
+    std::uint64_t turn_seq{};
+    std::uint64_t injection_seq{};
+};
+
+Result<LedgerWatermarks> ledger_watermarks(Sql& sql, const DirectorScope& scope,
+                                           SessionId session) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(scope.world);
+    params.add_id(session);
+    auto rows = sql.run(
+        "SELECT COALESCE((SELECT MAX(t.turn_seq) FROM oly_cell.director_turns t "
+        " WHERE t.tenant_id = $1 AND t.world_id = $2 AND t.session_id = $3), 0), "
+        "COALESCE((SELECT MAX(i.injection_seq) FROM oly_cell.director_injections i "
+        " WHERE i.tenant_id = $1 AND i.world_id = $2 AND i.session_id = $3), 0)",
+        params, "director.consumption.latest");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("director ledger watermark probe"));
+    }
+    return LedgerWatermarks{u64_at(rows->get(), 0, 0), u64_at(rows->get(), 0, 1)};
+}
+
+Result<void> insert_cursor(Sql& sql, const DirectorCursor& cursor) {
+    Params params;
+    params.add_id(cursor.ledger_scope.scope.tenant);
+    params.add_id(cursor.ledger_scope.scope.world);
+    params.add_id(cursor.ledger_scope.session);
+    params.add_u64(cursor.turn_seq);
+    params.add_u64(cursor.injection_seq);
+    params.add_u64(cursor.revision);
+    params.add_i64(cursor.created_at_ms.value_or(0));
+    params.add_i64(cursor.updated_at_ms.value_or(0));
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_cursors "
+        "(tenant_id, world_id, session_id, turn_seq, injection_seq, revision, "
+        " created_at_ms, updated_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        params, "director.cursor.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+Result<void> update_cursor(Sql& sql, const DirectorCursor& cursor) {
+    Params params;
+    params.add_u64(cursor.turn_seq);
+    params.add_u64(cursor.injection_seq);
+    params.add_u64(cursor.revision);
+    params.add_i64(cursor.updated_at_ms.value_or(0));
+    params.add_id(cursor.ledger_scope.scope.tenant);
+    params.add_id(cursor.ledger_scope.scope.world);
+    params.add_id(cursor.ledger_scope.session);
+    auto updated = sql.run(
+        "UPDATE oly_cell.director_cursors SET turn_seq = $1, injection_seq = $2, "
+        " revision = $3, updated_at_ms = $4 WHERE tenant_id = $5 AND world_id = $6 "
+        "AND session_id = $7",
+        params, "director.cursor.update");
+    if (!updated) return unexpected(updated.error());
+    if (std::string_view{PQcmdTuples(updated->get())} != "1") {
+        return unexpected(storage_corruption("director cursor update affected no row"));
+    }
+    return {};
+}
+
+// Stamps a purely computed next cursor with database wall time and persists it. Clock
+// regression is clamped to the previous updated_at so the monotone guard never turns a
+// host clock adjustment into a spurious ack failure.
+Result<DirectorCursor> persist_next_cursor(Sql& sql, const DirectorCursor& current,
+                                           std::optional<DirectorCursor> existing,
+                                           DirectorCursor next, std::int64_t now) {
+    const std::int64_t created =
+        current.created_at_ms.has_value() ? *current.created_at_ms : now;
+    std::int64_t updated = now;
+    if (current.updated_at_ms.has_value() && *current.updated_at_ms > updated) {
+        updated = *current.updated_at_ms;
+    }
+    next.initialized = true;
+    next.created_at_ms = created;
+    next.updated_at_ms = updated;
+    if (auto valid = validate_director_cursor(next); !valid) {
+        return unexpected(valid.error());
+    }
+    if (existing) {
+        if (auto saved = update_cursor(sql, next); !saved) return unexpected(saved.error());
+    } else {
+        if (auto saved = insert_cursor(sql, next); !saved) return unexpected(saved.error());
+    }
+    return next;
+}
+
+// Ack receipts live in their own table (not director_commands / director_turn_commands)
+// so the historical result_kind constraints are never rewritten. The row is the effect:
+// the watermarks and cursor revision this ack left behind.
+struct StoredCursorReceipt {
+    cell::RequestDigest digest;
+    std::uint64_t turn_seq{};
+    std::uint64_t injection_seq{};
+    std::uint64_t cursor_revision{};
+    std::int64_t created_at_ms{};
+};
+
+Result<std::optional<StoredCursorReceipt>> lookup_cursor_receipt(
+    Sql& sql, const DirectorScope& scope, SessionId session, PrincipalId actor,
+    const CommandId& command, const cell::RequestDigest& expected) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(command);
+    auto rows = sql.run(
+        "SELECT world_id, session_id, actor_id, request_digest, turn_seq, "
+        "injection_seq, cursor_revision, created_at_ms "
+        "FROM oly_cell.director_cursor_commands WHERE tenant_id = $1 AND command_id = $2",
+        params, "director.cursor_receipt.lookup");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<StoredCursorReceipt>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("duplicate director cursor command receipt"));
+    }
+    const auto stored_world = id_at<world::WorldId>(rows->get(), 0, 0);
+    const auto stored_session = id_at<SessionId>(rows->get(), 0, 1);
+    const auto stored_actor = id_at<PrincipalId>(rows->get(), 0, 2);
+    const auto digest = digest_at(rows->get(), 0, 3);
+    if (!stored_world || !stored_session || !stored_actor || !digest) {
+        return unexpected(storage_corruption("director cursor receipt identifiers"));
+    }
+    // The table CHECK pins the action to director.ack, so a row that disagrees on
+    // world/session/actor/digest is the same command id reused for a different request.
+    if (*stored_world != scope.world || *stored_session != session ||
+        *stored_actor != actor || !(*digest == expected)) {
+        return unexpected(err("director.identity_conflict",
+                              "same command id with a different ack request or digest"));
+    }
+    StoredCursorReceipt receipt;
+    receipt.digest = *digest;
+    receipt.turn_seq = u64_at(rows->get(), 0, 4);
+    receipt.injection_seq = u64_at(rows->get(), 0, 5);
+    receipt.cursor_revision = u64_at(rows->get(), 0, 6);
+    receipt.created_at_ms = i64_at(rows->get(), 0, 7);
+    return std::optional<StoredCursorReceipt>{std::move(receipt)};
+}
+
+Result<void> write_cursor_receipt(Sql& sql, const DirectorScope& scope, SessionId session,
+                                  PrincipalId actor, const CommandId& command,
+                                  const cell::RequestDigest& digest,
+                                  const DirectorCursor& committed,
+                                  std::int64_t created_at_ms) {
+    Params params;
+    params.add_id(scope.tenant);
+    params.add_id(command);
+    params.add_id(scope.world);
+    params.add_id(session);
+    params.add_id(actor);
+    params.add(std::string{director_action_ack});
+    params.add_request_digest(digest);
+    params.add_u64(committed.turn_seq);
+    params.add_u64(committed.injection_seq);
+    params.add_u64(committed.revision);
+    params.add_i64(created_at_ms);
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_cursor_commands "
+        "(tenant_id, command_id, world_id, session_id, actor_id, action, "
+        " request_digest, turn_seq, injection_seq, cursor_revision, created_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        params, "director.cursor_receipt.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+// The receipted effect of one ack, shared by the fresh and the replayed path so both
+// return byte-identical evidence for the same command.
+Result<DirectorCursorAck> ack_effect(const DirectorTurnScope& ledger_scope,
+                                     PrincipalId actor, const CommandId& command,
+                                     const cell::RequestDigest& digest,
+                                     const StoredCursorReceipt& receipt) {
+    DirectorCursorAck ack;
+    ack.ledger_scope = ledger_scope;
+    ack.turn_seq = receipt.turn_seq;
+    ack.injection_seq = receipt.injection_seq;
+    ack.cursor_revision = receipt.cursor_revision;
+    ack.actor = actor;
+    ack.command = command;
+    ack.digest = digest;
+    ack.created_at_ms = receipt.created_at_ms;
+    if (auto valid = validate_director_cursor_ack(ack); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return ack;
+}
+
+// Replay: the current head plus the effect this command established. The cursor row a
+// receipted ack created must still be there; its absence is corruption, not a default.
+Result<AckDirectorResult> replay_cursor_ack(Sql& sql, const DirectorTurnScope& ledger_scope,
+                                            PrincipalId actor, const CommandId& command,
+                                            const cell::RequestDigest& digest,
+                                            const StoredCursorReceipt& receipt) {
+    const DirectorScope& scope = ledger_scope.scope;
+    auto stored = load_cursor(sql, scope, ledger_scope.session, false);
+    if (!stored) return unexpected(stored.error());
+    if (!*stored) return unexpected(replay_unavailable());
+    AckDirectorResult result;
+    result.cursor = std::move(**stored);
+    auto ack = ack_effect(ledger_scope, actor, command, digest, receipt);
+    if (!ack) return unexpected(ack.error());
+    result.ack = std::move(*ack);
+    result.replayed = true;
+    return result;
 }
 
 } // namespace
@@ -1577,10 +1941,10 @@ struct PostgresDirectorStore::Impl {
                 !present) {
                 return unexpected(present.error());
             }
-            std::string statement =
-                "SELECT injection_seq, injection_id, kind, body, actor_id, command_id, "
-                "request_digest, created_at_ms FROM oly_cell.director_injections "
-                "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3";
+            std::string statement = std::string{"SELECT "} + kInjectionColumns +
+                                    " FROM oly_cell.director_injections "
+                                    "WHERE tenant_id = $1 AND world_id = $2 "
+                                    "AND session_id = $3";
             Params params;
             params.add_id(request.scope.tenant);
             params.add_id(request.scope.world);
@@ -1599,30 +1963,10 @@ struct PostgresDirectorStore::Impl {
             DirectorInjectionPage page;
             page.injections.reserve(static_cast<std::size_t>(take));
             for (int row = 0; row < take; ++row) {
-                const auto id = id_at<DirectorInjectionId>(rows->get(), row, 1);
-                const auto kind =
-                    director_injection_kind_from_name(text_at(rows->get(), row, 2));
-                const auto actor = id_at<PrincipalId>(rows->get(), row, 4);
-                const auto command = id_at<CommandId>(rows->get(), row, 5);
-                const auto digest = digest_at(rows->get(), row, 6);
-                if (!id || !kind || !actor || !command || !digest) {
-                    return unexpected(storage_corruption("director injection row"));
-                }
-                DirectorInjection injection;
-                injection.injection_id = *id;
-                injection.scope = request.scope;
-                injection.session = request.session;
-                injection.seq = u64_at(rows->get(), row, 0);
-                injection.kind = *kind;
-                injection.text = text_at(rows->get(), row, 3);
-                injection.actor = *actor;
-                injection.command = *command;
-                injection.digest = *digest;
-                injection.created_at_ms = i64_at(rows->get(), row, 7);
-                if (auto valid = validate_director_injection(injection); !valid) {
-                    return unexpected(storage_corruption(valid.error().message));
-                }
-                page.injections.push_back(std::move(injection));
+                auto injection =
+                    parse_injection_row(rows->get(), row, request.scope, request.session);
+                if (!injection) return unexpected(injection.error());
+                page.injections.push_back(std::move(*injection));
             }
             page.truncated = available > take;
             return page;
@@ -1875,6 +2219,311 @@ struct PostgresDirectorStore::Impl {
             return page;
         });
     }
+
+    // ── Consumption cursor (F5+++) ─────────────────────────────────────────
+
+    Result<AckDirectorResult> ack_cursor(const AckDirectorRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<AckDirectorResult> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId session_id = request.ledger_scope.session;
+            const PrincipalId actor = request.identity.key.principal;
+            const CommandId& command = request.identity.key.command;
+
+            // Same mutation prelude as tick: world lock + lifecycle, world permission and
+            // the idempotency receipt check (here the ack-specific director_cursor_commands
+            // table, consulted before the seal check so a retry on a sealed session still
+            // replays). COMMIT ambiguity is owned by run_transaction.
+            if (auto world_ok = require_world(sql, scope, true); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, actor, world::perm_director, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            auto receipt = lookup_cursor_receipt(sql, scope, session_id, actor, command,
+                                                 request.digest);
+            if (!receipt) return unexpected(receipt.error());
+            if (*receipt) {
+                return replay_cursor_ack(sql, request.ledger_scope, actor, command,
+                                         request.digest, **receipt);
+            }
+
+            // Fixed lock order: session FOR UPDATE serializes the ack with every other
+            // director write and with sealing; the cursor row locks beneath it.
+            auto locked = lock_session(sql, scope, session_id);
+            if (!locked) return unexpected(locked.error());
+            if (locked->sealed) {
+                return unexpected(err("director.session_sealed",
+                                      "sealed timeline sessions reject director writes"));
+            }
+            // A duplicate of this command may have committed while this transaction
+            // waited for the session lock; its receipt only becomes visible now, so the
+            // receipt is checked again under the lock before this ack is treated as fresh.
+            receipt = lookup_cursor_receipt(sql, scope, session_id, actor, command,
+                                            request.digest);
+            if (!receipt) return unexpected(receipt.error());
+            if (*receipt) {
+                return replay_cursor_ack(sql, request.ledger_scope, actor, command,
+                                         request.digest, **receipt);
+            }
+            auto stored = load_cursor(sql, scope, session_id, true);
+            if (!stored) return unexpected(stored.error());
+            std::optional<DirectorCursor> existing = std::move(*stored);
+            // An uninitialized cursor starts from the canonical default (0, 0) and is not
+            // materialized until this ack commits.
+            const DirectorCursor current =
+                existing ? *existing : initial_director_cursor(request.ledger_scope);
+            auto latest = ledger_watermarks(sql, scope, session_id);
+            if (!latest) return unexpected(latest.error());
+            auto next = advance_director_cursor(current, request.turn_seq,
+                                                request.injection_seq, latest->turn_seq,
+                                                latest->injection_seq);
+            if (!next) return unexpected(next.error());
+            auto saved = persist_next_cursor(sql, current, std::move(existing),
+                                             std::move(*next), now);
+            if (!saved) return unexpected(saved.error());
+            if (auto written = write_cursor_receipt(sql, scope, session_id, actor, command,
+                                                    request.digest, *saved, now);
+                !written) {
+                return unexpected(written.error());
+            }
+            StoredCursorReceipt committed;
+            committed.digest = request.digest;
+            committed.turn_seq = saved->turn_seq;
+            committed.injection_seq = saved->injection_seq;
+            committed.cursor_revision = saved->revision;
+            committed.created_at_ms = now;
+            AckDirectorResult result;
+            auto ack = ack_effect(request.ledger_scope, actor, command, request.digest,
+                                  committed);
+            if (!ack) return unexpected(ack.error());
+            result.cursor = std::move(*saved);
+            result.ack = std::move(*ack);
+            result.replayed = false;
+            return result;
+        });
+    }
+
+    Result<DirectorCursor> get_cursor(const GetDirectorCursorRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorCursor> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId session_id = request.ledger_scope.session;
+            if (auto world_ok = require_world(sql, scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            if (auto present = require_session_exists(sql, scope, session_id); !present) {
+                return unexpected(present.error());
+            }
+            // Reads never materialize a cursor row: a missing row is the canonical default.
+            auto stored = load_cursor(sql, scope, session_id, false);
+            if (!stored) return unexpected(stored.error());
+            if (*stored) return std::move(**stored);
+            return initial_director_cursor(request.ledger_scope);
+        });
+    }
+
+    Result<DirectorPending> list_pending(const ListDirectorPendingRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorPending> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId session_id = request.ledger_scope.session;
+            if (auto world_ok = require_world(sql, scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            // The cursor and both lists are one snapshot: FOR SHARE on the session keeps
+            // an ack (FOR UPDATE) from moving the cursor between the three reads while
+            // staying compatible with the additive tick.
+            if (auto locked = lock_session(sql, scope, session_id, false); !locked) {
+                return unexpected(locked.error());
+            }
+            auto stored = load_cursor(sql, scope, session_id, false);
+            if (!stored) return unexpected(stored.error());
+            DirectorPending pending;
+            pending.cursor =
+                *stored ? **stored : initial_director_cursor(request.ledger_scope);
+            // Keyset anchors default to the cursor watermarks; a caller may page through
+            // the pending window but may never reach back below what was consumed.
+            const std::uint64_t turn_from =
+                request.after_turn_seq.value_or(pending.cursor.turn_seq);
+            const std::uint64_t injection_from =
+                request.after_injection_seq.value_or(pending.cursor.injection_seq);
+            if (turn_from < pending.cursor.turn_seq ||
+                injection_from < pending.cursor.injection_seq) {
+                return unexpected(err("director.invalid_cursor",
+                                      "pending anchors may not point below the consumption cursor"));
+            }
+
+            Params turn_params;
+            turn_params.add_id(scope.tenant);
+            turn_params.add_id(scope.world);
+            turn_params.add_id(session_id);
+            turn_params.add_u64(turn_from);
+            turn_params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+            auto turns = sql.run(
+                std::string{"SELECT "} + kTurnColumns +
+                    " FROM oly_cell.director_turns WHERE tenant_id = $1 "
+                    "AND world_id = $2 AND session_id = $3 AND turn_seq > $4 "
+                    "ORDER BY turn_seq LIMIT $5",
+                turn_params, "director.consumption.pending_turns");
+            if (!turns) return unexpected(turns.error());
+            {
+                const int available = PQntuples(turns->get());
+                const int take = std::min<int>(available, static_cast<int>(request.limit));
+                pending.turns.turns.reserve(static_cast<std::size_t>(take));
+                for (int row = 0; row < take; ++row) {
+                    auto turn = parse_turn_row(turns->get(), row, scope, session_id);
+                    if (!turn) return unexpected(turn.error());
+                    pending.turns.turns.push_back(std::move(*turn));
+                }
+                pending.turns.truncated = available > take;
+            }
+
+            Params injection_params;
+            injection_params.add_id(scope.tenant);
+            injection_params.add_id(scope.world);
+            injection_params.add_id(session_id);
+            injection_params.add_u64(injection_from);
+            injection_params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+            // A recalled injection is never pending, whether or not it was consumed.
+            auto injections = sql.run(
+                std::string{"SELECT "} + kInjectionColumns +
+                    " FROM oly_cell.director_injections i WHERE i.tenant_id = $1 "
+                    "AND i.world_id = $2 AND i.session_id = $3 AND i.injection_seq > $4 "
+                    "AND NOT EXISTS (SELECT 1 FROM oly_cell.director_injection_recalls r "
+                    " WHERE r.tenant_id = i.tenant_id AND r.world_id = i.world_id "
+                    " AND r.session_id = i.session_id "
+                    " AND r.injection_seq = i.injection_seq) "
+                    "ORDER BY i.injection_seq LIMIT $5",
+                injection_params, "director.consumption.pending_injections");
+            if (!injections) return unexpected(injections.error());
+            {
+                const int available = PQntuples(injections->get());
+                const int take = std::min<int>(available, static_cast<int>(request.limit));
+                pending.injections.injections.reserve(static_cast<std::size_t>(take));
+                for (int row = 0; row < take; ++row) {
+                    auto injection =
+                        parse_injection_row(injections->get(), row, scope, session_id);
+                    if (!injection) return unexpected(injection.error());
+                    pending.injections.injections.push_back(std::move(*injection));
+                }
+                pending.injections.truncated = available > take;
+            }
+            return pending;
+        });
+    }
+
+    Result<DirectorInjectionRecallResult> recall_injection(
+        const RecallDirectorInjectionRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<DirectorInjectionRecallResult> {
+                auto prelude = mutation_prelude(sql, now, request.scope, request.session,
+                                                request.identity, request.digest,
+                                                director_action_recall_injection);
+                if (!prelude) return unexpected(prelude.error());
+                if (prelude->receipt) {
+                    return replay_injection_recall_mutation(sql, request.scope,
+                                                            request.session,
+                                                            *prelude->receipt);
+                }
+                // Additive ledger write: like a tick it never revises the director head,
+                // so only the session row is locked (sealed sessions reject the write).
+                auto locked = lock_session(sql, request.scope, request.session);
+                if (!locked) return unexpected(locked.error());
+                if (locked->sealed) {
+                    return unexpected(err("director.session_sealed",
+                                          "sealed timeline sessions reject director writes"));
+                }
+                // Same under-lock receipt re-check as ack: a duplicate of this command
+                // may have committed while this transaction waited for the session row.
+                auto again = lookup_receipt(sql, request.scope, request.session,
+                                            request.identity.key.principal,
+                                            request.identity.key.command,
+                                            director_action_recall_injection, request.digest);
+                if (!again) return unexpected(again.error());
+                if (*again) {
+                    return replay_injection_recall_mutation(sql, request.scope,
+                                                            request.session, **again);
+                }
+                Params injection_probe;
+                injection_probe.add_id(request.scope.tenant);
+                injection_probe.add_id(request.scope.world);
+                injection_probe.add_id(request.session);
+                injection_probe.add_u64(request.injection_seq);
+                auto injection = sql.run(
+                    "SELECT 1 FROM oly_cell.director_injections WHERE tenant_id = $1 "
+                    "AND world_id = $2 AND session_id = $3 AND injection_seq = $4 LIMIT 1",
+                    injection_probe, "director.injection_recall.target");
+                if (!injection) return unexpected(injection.error());
+                if (PQntuples(injection->get()) == 0) {
+                    return unexpected(err("director.injection_not_found",
+                                          "the recalled injection does not exist"));
+                }
+                Params recall_probe;
+                recall_probe.add_id(request.scope.tenant);
+                recall_probe.add_id(request.scope.world);
+                recall_probe.add_id(request.session);
+                recall_probe.add_u64(request.injection_seq);
+                auto existing = sql.run(
+                    "SELECT 1 FROM oly_cell.director_injection_recalls WHERE tenant_id = $1 "
+                    "AND world_id = $2 AND session_id = $3 AND injection_seq = $4 LIMIT 1",
+                    recall_probe, "director.injection_recall.probe");
+                if (!existing) return unexpected(existing.error());
+                if (PQntuples(existing->get()) != 0) {
+                    return unexpected(err("director.injection_already_recalled",
+                                          "the injection was already recalled"));
+                }
+                DirectorInjectionRecall recall;
+                recall.recall_id = director_recall_id_for(request.identity.key);
+                recall.scope = request.scope;
+                recall.session = request.session;
+                recall.injection_seq = request.injection_seq;
+                recall.reason = request.reason;
+                recall.actor = request.identity.key.principal;
+                recall.command = request.identity.key.command;
+                recall.digest = request.digest;
+                recall.created_at_ms = now;
+                if (auto valid = validate_director_injection_recall(recall); !valid) {
+                    return unexpected(valid.error());
+                }
+                if (auto inserted = insert_injection_recall(sql, recall); !inserted) {
+                    return unexpected(inserted.error());
+                }
+                // The receipt reuses director_commands: action director.recall_injection
+                // with result_kind 'recall' and the recall id fits the 0023 constraint.
+                if (auto receipt = write_receipt(
+                        sql, request.scope, request.session, request.identity.key.principal,
+                        request.identity.key.command, director_action_recall_injection,
+                        request.digest, "recall", id_bytes_of(recall.recall_id), now);
+                    !receipt) {
+                    return unexpected(receipt.error());
+                }
+                DirectorInjectionRecallResult result;
+                result.recall = std::move(recall);
+                result.replayed = false;
+                return result;
+            });
+    }
 };
 
 // ── Public surface ──────────────────────────────────────────────────────────
@@ -1902,27 +2551,29 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 26");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 27");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0026_director_runtime";
+                          text_at(migration->get(), 0, 0) == "0027_director_consumption";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "migration 0026_director_runtime is required"));
+                              "migration 0027_director_consumption is required"));
     }
     auto tables = execute_simple(
         first,
         "SELECT count(*) FROM (VALUES "
         "('oly_cell.director_states'), ('oly_cell.director_injections'), "
         "('oly_cell.director_recalls'), ('oly_cell.director_commands'), "
-        "('oly_cell.director_turns'), ('oly_cell.director_turn_commands')) "
+        "('oly_cell.director_turns'), ('oly_cell.director_turn_commands'), "
+        "('oly_cell.director_cursors'), ('oly_cell.director_cursor_commands'), "
+        "('oly_cell.director_injection_recalls')) "
         "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL");
     const bool complete = tables && PQntuples(tables->get()) == 1 &&
-                          i64_at(tables->get(), 0, 0) == 6;
+                          i64_at(tables->get(), 0, 0) == 9;
     if (!complete) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "the director tables from migration 0026 are incomplete"));
+                              "the director tables from migration 0027 are incomplete"));
     }
     return std::unique_ptr<PostgresDirectorStore>(
         new PostgresDirectorStore(std::move(impl)));
@@ -2008,6 +2659,34 @@ Result<DirectorTurnPage> PostgresDirectorStore::list_turns(
     auto valid = validate_list_director_turns_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_turns(request);
+}
+
+Result<AckDirectorResult> PostgresDirectorStore::ack_cursor(
+    const AckDirectorRequest& request) {
+    auto valid = validate_ack_director_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->ack_cursor(request);
+}
+
+Result<DirectorCursor> PostgresDirectorStore::get_cursor(
+    const GetDirectorCursorRequest& request) {
+    auto valid = validate_get_director_cursor_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->get_cursor(request);
+}
+
+Result<DirectorPending> PostgresDirectorStore::list_pending(
+    const ListDirectorPendingRequest& request) {
+    auto valid = validate_list_director_pending_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_pending(request);
+}
+
+Result<DirectorInjectionRecallResult> PostgresDirectorStore::recall_injection(
+    const RecallDirectorInjectionRequest& request) {
+    auto valid = validate_recall_director_injection_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->recall_injection(request);
 }
 
 } // namespace oly::director_pg

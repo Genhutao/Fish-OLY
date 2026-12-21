@@ -46,6 +46,7 @@ REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads
     'lineage_commands',
     'director_states', 'director_injections', 'director_recalls',
     'director_commands', 'director_turns', 'director_turn_commands',
+    'director_cursors', 'director_cursor_commands', 'director_injection_recalls',
     'entitlement_subscriptions', 'entitlement_translations',
     'entitlement_role_translations', 'entitlement_commands'}
 BOUNDARY = 'logical_backup_restore_only; no HA/PITR/external keyring/role grants'
@@ -319,6 +320,7 @@ def verify(conn, tools, report):
             [24, '0024_entitlement'] not in expected or
             [25, '0025_entitlement_roles'] not in expected or
             [26, '0026_director_runtime'] not in expected or
+            [27, '0027_director_consumption'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

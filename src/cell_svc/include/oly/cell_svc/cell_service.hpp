@@ -400,6 +400,16 @@ public:
     Result<director::DirectorTurnPage> list_director_turns(
         const DirectorListTurnsQuery& query);
 
+    // F5+++ consumption cursor. `ack` moves the session's turn/injection watermarks
+    // strictly forward as a signed director.ack command with a durable receipt; reads
+    // require `perm_read_world` and are checked inside the store transaction. A pending
+    // read never returns a consumed turn or a recalled injection.
+    DirectorAckOutcome ack_director_cursor(const AckDirectorCommand& command);
+    Result<director::DirectorCursor> get_director_cursor(const DirectorCursorQuery& query);
+    Result<director::DirectorPending> list_director_pending(const DirectorPendingQuery& query);
+    DirectorInjectionRecallOutcome recall_director_injection(
+        const RecallDirectorInjectionCommand& command);
+
     // F4+ subscription/entitlement ledger. Mutations issue signed command identities over
     // the deterministic per-tenant entitlement control resource; the store owns
     // subscription lifecycle, translation ordering and receipts. Permission checks reuse

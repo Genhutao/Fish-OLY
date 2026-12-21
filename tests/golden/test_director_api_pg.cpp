@@ -960,3 +960,292 @@ TEST_CASE("Director HTTP runtime turns: tick, replay, paging and scope gates",
     require_error(api.get(api.director_path(session, "turns") + "?after_seq=0", "da-read"),
                   400, "validation_failed");
 }
+
+TEST_CASE("Director HTTP consumption cursor: ack, pending, injection recalls and gates",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId session = api.seed_session(4);
+    const SessionId sealed = api.seed_session(2, true);
+
+    const auto tick_body = [](std::int64_t ticks, const CommandId& command) {
+        return bj::object{{"ticks", ticks}, {"command", command.str()}};
+    };
+    const auto ack_body = [](std::optional<std::int64_t> turn_seq,
+                             std::optional<std::int64_t> injection_seq,
+                             const CommandId& command) {
+        bj::object body{{"command", command.str()}};
+        if (turn_seq) body["turn_seq"] = *turn_seq;
+        if (injection_seq) body["injection_seq"] = *injection_seq;
+        return body;
+    };
+
+    // A session without a cursor row reads the canonical default and never materializes.
+    auto cursor_view =
+        body_at(api.get(api.director_path(session, "cursor"), "da-read"), 200);
+    CHECK(jstr(cursor_view.at("state")) == "ok");
+    {
+        const auto& cursor = cursor_view.at("cursor").as_object();
+        CHECK(jstr(cursor.at("session")) == session.str());
+        CHECK(number(cursor.at("turn_seq")) == 0);
+        CHECK(number(cursor.at("injection_seq")) == 0);
+        CHECK(number(cursor.at("revision")) == 0);
+        CHECK_FALSE(cursor.at("initialized").as_bool());
+        CHECK(cursor.at("created_at_ms").is_null());
+        CHECK(cursor.at("updated_at_ms").is_null());
+    }
+    auto empty_pending =
+        body_at(api.get(api.director_path(session, "pending"), "da-read"), 200);
+    CHECK(jstr(empty_pending.at("state")) == "ok");
+    CHECK(empty_pending.at("turns").as_array().empty());
+    CHECK(empty_pending.at("injections").as_array().empty());
+    CHECK_FALSE(empty_pending.at("turns_truncated").as_bool());
+    CHECK_FALSE(empty_pending.at("injections_truncated").as_bool());
+    CHECK(world_pg::count_rows(
+              pg->conn,
+              "SELECT count(*) FROM oly_cell.director_cursors WHERE tenant_id = $1 "
+              "AND world_id = $2",
+              [&] {
+                  cell_pg::Args args;
+                  args.id(api.tenant);
+                  args.id(api.world);
+                  return args;
+              }()) == 0);
+
+    // Scope gates, world permission denial and unknown sessions.
+    require_error(api.get(api.director_path(session, "cursor"), "da-reply"), 403,
+                  "insufficient_scope");
+    require_error(api.get(api.director_path(session, "pending"), "da-reply"), 403,
+                  "insufficient_scope");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(1, std::nullopt, pg->next_id<CommandId>()), "da-read"),
+                  403, "insufficient_scope");
+    require_error(api.post(api.director_path(session, "injections/1/recall"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-reply"),
+                  403, "insufficient_scope");
+    require_error(api.get(api.director_path(session, "cursor"), "db-read"), 403,
+                  "director.permission_denied");
+    require_error(api.get(api.director_path(session, "pending"), "db-read"), 403,
+                  "director.permission_denied");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(1, std::nullopt, pg->next_id<CommandId>()), "db-admin"),
+                  403, "director.permission_denied");
+    require_error(api.post(api.director_path(session, "injections/1/recall"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "db-admin"),
+                  403, "director.permission_denied");
+    require_error(api.get(api.director_path(pg->next_id<SessionId>(), "cursor"), "da-read"),
+                  404, "director.session_not_found");
+    require_error(api.get(api.director_path(pg->next_id<SessionId>(), "pending"), "da-read"),
+                  404, "director.session_not_found");
+
+    // Validation and ledger bounds before any turn or injection exists.
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(std::nullopt, std::nullopt, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "director.invalid_ack");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(-1, std::nullopt, pg->next_id<CommandId>()), "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(1, std::nullopt, pg->next_id<CommandId>()), "da-admin"),
+                  409, "director.cursor_beyond_ledger");
+    require_error(api.get(api.director_path(session, "pending") + "?limit=0", "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "pending") + "?limit=257", "da-read"),
+                  400, "validation_failed");
+    require_error(api.get(api.director_path(session, "pending") + "?after_turn_seq=0",
+                          "da-read"),
+                  400, "validation_failed");
+
+    // Build ledgers: two turns and two injections.
+    REQUIRE(api.post(api.director_path(session, "tick"),
+                     tick_body(1, pg->next_id<CommandId>()), "da-admin")
+                .result_int() == 201);
+    REQUIRE(api.post(api.director_path(session, "tick"),
+                     tick_body(1, pg->next_id<CommandId>()), "da-admin")
+                .result_int() == 201);
+    for (const char* text : {"first", "second"}) {
+        REQUIRE(api
+                    .post(api.director_path(session, "inject"),
+                          DirectorApiFixture::inject_body("narration", text,
+                                                          pg->next_id<CommandId>()),
+                          "da-admin")
+                    .result_int() == 201);
+    }
+
+    // Pending shows both ledgers strictly after the cursor, bounded by limit; reads do
+    // not move the cursor or materialize it.
+    auto pending = body_at(api.get(api.director_path(session, "pending"), "da-read"), 200);
+    REQUIRE(pending.at("turns").as_array().size() == 2);
+    REQUIRE(pending.at("injections").as_array().size() == 2);
+    CHECK(number(pending.at("turns").as_array()[0].as_object().at("seq")) == 1);
+    CHECK(number(pending.at("turns").as_array()[1].as_object().at("seq")) == 2);
+    CHECK(jstr(pending.at("injections").as_array()[0].as_object().at("text")) == "first");
+    CHECK(jstr(pending.at("injections").as_array()[1].as_object().at("text")) == "second");
+    CHECK_FALSE(pending.at("turns_truncated").as_bool());
+    CHECK_FALSE(pending.at("injections_truncated").as_bool());
+    CHECK(number(pending.at("cursor").at("revision")) == 0);
+    CHECK_FALSE(pending.at("cursor").at("initialized").as_bool());
+
+    auto first_page =
+        body_at(api.get(api.director_path(session, "pending") + "?limit=1", "da-read"), 200);
+    REQUIRE(first_page.at("turns").as_array().size() == 1);
+    REQUIRE(first_page.at("injections").as_array().size() == 1);
+    CHECK(first_page.at("turns_truncated").as_bool());
+    CHECK(first_page.at("injections_truncated").as_bool());
+    CHECK(number(first_page.at("turns").as_array()[0].as_object().at("seq")) == 1);
+    CHECK(number(first_page.at("injections").as_array()[0].as_object().at("seq")) == 1);
+
+    auto next_page =
+        body_at(api.get(api.director_path(session, "pending") +
+                            "?limit=1&after_turn_seq=1&after_injection_seq=1",
+                        "da-read"),
+                200);
+    REQUIRE(next_page.at("turns").as_array().size() == 1);
+    REQUIRE(next_page.at("injections").as_array().size() == 1);
+    CHECK(number(next_page.at("turns").as_array()[0].as_object().at("seq")) == 2);
+    CHECK(number(next_page.at("injections").as_array()[0].as_object().at("seq")) == 2);
+    CHECK_FALSE(next_page.at("turns_truncated").as_bool());
+    CHECK_FALSE(next_page.at("injections_truncated").as_bool());
+
+    // Injection recall binds to the exact injection; a replay returns the same recall,
+    // a different command on the same injection conflicts, and pending drops it at once.
+    const CommandId recall_cmd = pg->next_id<CommandId>();
+    const auto recall_body = bj::object{{"reason", "obsolete"}, {"command", recall_cmd.str()}};
+    auto recalled = body_at(api.post(api.director_path(session, "injections/1/recall"),
+                                     recall_body, "da-admin"),
+                            201);
+    CHECK(jstr(recalled.at("state")) == "recalled");
+    CHECK_FALSE(recalled.at("replayed").as_bool());
+    const auto& recall = effect_of(recalled).at("recall").as_object();
+    CHECK(number(recall.at("injection_seq")) == 1);
+    CHECK(jstr(recall.at("reason")) == "obsolete");
+    CHECK(jstr(recall.at("actor")) == api.owner.str());
+    CHECK(jstr(recall.at("command")) == recall_cmd.str());
+    CHECK_FALSE(jstr(recall.at("recall_id")).empty());
+    auto recall_replay = body_at(api.post(api.director_path(session, "injections/1/recall"),
+                                          recall_body, "da-admin"),
+                                 200);
+    CHECK(recall_replay.at("replayed").as_bool());
+    CHECK(recall_replay.at("effect") == recalled.at("effect"));
+    require_error(api.post(api.director_path(session, "injections/1/recall"),
+                           bj::object{{"command", pg->next_id<CommandId>().str()}}, "da-admin"),
+                  409, "director.injection_already_recalled");
+    require_error(api.post(api.director_path(session, "injections/7/recall"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  404, "director.injection_not_found");
+    require_error(api.post(api.director_path(session, "injections/0/recall"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  400, "validation_failed");
+    auto pending_after_recall =
+        body_at(api.get(api.director_path(session, "pending"), "da-read"), 200);
+    REQUIRE(pending_after_recall.at("injections").as_array().size() == 1);
+    CHECK(number(pending_after_recall.at("injections")
+                     .as_array()[0]
+                     .as_object()
+                     .at("seq")) == 2);
+
+    // Ack turn/injection watermarks: creates revision 1 and an immutable receipt.
+    const CommandId ack_cmd = pg->next_id<CommandId>();
+    const auto ack_payload = ack_body(1, 2, ack_cmd);
+    auto acked = body_at(api.post(api.director_path(session, "ack"), ack_payload,
+                                  "da-admin"),
+                         201);
+    CHECK(jstr(acked.at("state")) == "acked");
+    CHECK_FALSE(acked.at("replayed").as_bool());
+    const auto& ack_effect = acked.at("effect").as_object();
+    CHECK(jstr(ack_effect.at("cursor").at("session")) == session.str());
+    CHECK(number(ack_effect.at("cursor").at("turn_seq")) == 1);
+    CHECK(number(ack_effect.at("cursor").at("injection_seq")) == 2);
+    CHECK(number(ack_effect.at("cursor").at("revision")) == 1);
+    CHECK(ack_effect.at("cursor").at("initialized").as_bool());
+    CHECK(number(ack_effect.at("cursor").at("created_at_ms")) > 0);
+    CHECK(jstr(ack_effect.at("ack").at("session")) == session.str());
+    CHECK(number(ack_effect.at("ack").at("turn_seq")) == 1);
+    CHECK(number(ack_effect.at("ack").at("injection_seq")) == 2);
+    CHECK(number(ack_effect.at("ack").at("cursor_revision")) == 1);
+    CHECK(jstr(ack_effect.at("ack").at("actor")) == api.owner.str());
+    CHECK(jstr(ack_effect.at("ack").at("command")) == ack_cmd.str());
+    CHECK(world_pg::count_rows(
+              pg->conn,
+              "SELECT count(*) FROM oly_cell.director_cursors WHERE tenant_id = $1 "
+              "AND world_id = $2",
+              [&] {
+                  cell_pg::Args args;
+                  args.id(api.tenant);
+                  args.id(api.world);
+                  return args;
+              }()) == 1);
+
+    auto ack_replay = body_at(api.post(api.director_path(session, "ack"), ack_payload,
+                                       "da-admin"),
+                              200);
+    CHECK(ack_replay.at("replayed").as_bool());
+    CHECK(ack_replay.at("effect") == acked.at("effect"));
+    // Same command with a different body is an identity conflict.
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(1, 1, ack_cmd), "da-admin"),
+                  409, "director.identity_conflict");
+    // A new command that moves nothing or rewinds the cursor is rejected.
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(1, 2, pg->next_id<CommandId>()), "da-admin"),
+                  409, "director.cursor_not_advanced");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(1, 1, pg->next_id<CommandId>()), "da-admin"),
+                  409, "director.cursor_behind");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(3, std::nullopt, pg->next_id<CommandId>()), "da-admin"),
+                  409, "director.cursor_beyond_ledger");
+
+    // The cursor head moved; pending resumes strictly after it and never goes back below.
+    auto moved = body_at(api.get(api.director_path(session, "cursor"), "da-read"), 200);
+    CHECK(number(moved.at("cursor").at("turn_seq")) == 1);
+    CHECK(number(moved.at("cursor").at("injection_seq")) == 2);
+    CHECK(number(moved.at("cursor").at("revision")) == 1);
+    auto after_ack = body_at(api.get(api.director_path(session, "pending"), "da-read"), 200);
+    REQUIRE(after_ack.at("turns").as_array().size() == 1);
+    CHECK(number(after_ack.at("turns").as_array()[0].as_object().at("seq")) == 2);
+    CHECK(after_ack.at("injections").as_array().empty());
+    require_error(api.get(api.director_path(session, "pending") + "?after_turn_seq=0",
+                          "da-read"),
+                  400, "validation_failed");
+    require_error(
+        api.get(api.director_path(session, "pending") + "?after_injection_seq=1", "da-read"),
+        400, "director.invalid_cursor");
+
+    // Advancing the remaining turn alone leaves the injection watermark untouched.
+    const CommandId turn_only_cmd = pg->next_id<CommandId>();
+    auto turn_only = body_at(api.post(api.director_path(session, "ack"),
+                                      ack_body(2, std::nullopt, turn_only_cmd), "da-admin"),
+                             201);
+    CHECK(number(turn_only.at("effect").at("cursor").at("turn_seq")) == 2);
+    CHECK(number(turn_only.at("effect").at("cursor").at("injection_seq")) == 2);
+    CHECK(number(turn_only.at("effect").at("cursor").at("revision")) == 2);
+    CHECK(number(turn_only.at("effect").at("ack").at("turn_seq")) == 2);
+    CHECK(number(turn_only.at("effect").at("ack").at("injection_seq")) == 2);
+
+    // Sealed sessions stay readable but reject ack and injection recall.
+    auto sealed_cursor =
+        body_at(api.get(api.director_path(sealed, "cursor"), "da-read"), 200);
+    CHECK_FALSE(sealed_cursor.at("cursor").at("initialized").as_bool());
+    require_error(api.post(api.director_path(sealed, "ack"),
+                           ack_body(1, std::nullopt, pg->next_id<CommandId>()), "da-admin"),
+                  409, "director.session_sealed");
+    require_error(api.post(api.director_path(sealed, "injections/1/recall"),
+                           DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.session_sealed");
+
+    // A frozen world rejects cursor writes while reads keep working.
+    api.set_lifecycle("frozen");
+    require_error(api.post(api.director_path(session, "ack"),
+                           ack_body(2, 2, pg->next_id<CommandId>()), "da-admin"),
+                  409, "director.lifecycle_denied");
+    REQUIRE(api.get(api.director_path(session, "cursor"), "da-read").result_int() == 200);
+    REQUIRE(api.get(api.director_path(session, "pending"), "da-read").result_int() == 200);
+}

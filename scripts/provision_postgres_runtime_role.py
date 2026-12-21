@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-26 OLY cell schema.
+It requires the target database to contain the migration-27 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -30,7 +30,10 @@ and never receive DELETE. Persistent director states stay SELECT/INSERT/UPDATE; 
 injections, recalls and command receipts are append-only (SELECT/INSERT only, no
 UPDATE/DELETE) and all six director tables never receive DELETE. F5++ runtime turn
 ledger and tick receipts are append-only as well (SELECT/INSERT only, no UPDATE/DELETE);
-neither new director table ever receives DELETE. Entitlement
+neither new director table ever receives DELETE. F5+++ consumption cursors stay
+SELECT/INSERT/UPDATE without DELETE; director cursor command receipts and injection
+recalls are append-only as well (SELECT/INSERT only, no UPDATE/DELETE); no director
+table ever receives DELETE. Entitlement
 subscription, translation and role translation rows stay SELECT/INSERT/UPDATE (no
 DELETE, guarded by state/order triggers); entitlement command receipts are append-only
 (SELECT/INSERT only, and no entitlement table ever receives DELETE). DDL, DELETE on other
@@ -91,6 +94,8 @@ DIRECTOR_APPEND_ONLY_TABLES = (
     "director_commands",
     "director_turns",
     "director_turn_commands",
+    "director_cursor_commands",
+    "director_injection_recalls",
 )
 ENTITLEMENT_APPEND_ONLY_TABLES = (
     "entitlement_commands",
@@ -182,9 +187,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=26
-                   AND candidate='0026_director_runtime') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 26';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=27
+                   AND candidate='0027_director_consumption') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 27';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -223,6 +228,8 @@ REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
 -- cut pins stay mutable (cut pins only update for one-time release) without DELETE.
 -- Persistent director injections/recalls/command receipts and the F5++ runtime turn
 -- ledger/tick receipts are append-only; director states stay mutable without DELETE.
+-- F5+++ cursor command receipts and injection recalls are append-only as well;
+-- director consumption cursors stay mutable without DELETE.
 -- Entitlement subscriptions/translations/role
 -- translations stay SELECT/INSERT/UPDATE without DELETE; entitlement command receipts
 -- are append-only.

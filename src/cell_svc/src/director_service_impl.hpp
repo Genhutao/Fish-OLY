@@ -20,6 +20,10 @@ DirectorRecallOutcome execute_recall_director(const CellServiceOptions& options,
                                               const RecallDirectorCommand& command);
 DirectorTurnOutcome execute_tick_director(const CellServiceOptions& options,
                                           const TickDirectorCommand& command);
+DirectorAckOutcome execute_ack_director(const CellServiceOptions& options,
+                                        const AckDirectorCommand& command);
+DirectorInjectionRecallOutcome execute_recall_director_injection(
+    const CellServiceOptions& options, const RecallDirectorInjectionCommand& command);
 
 Result<director::DirectorState> read_director_state(const CellServiceOptions& options,
                                                     const DirectorStateQuery& query);
@@ -31,5 +35,9 @@ Result<director::DirectorTurn> read_director_turn(const CellServiceOptions& opti
                                                   const DirectorGetTurnQuery& query);
 Result<director::DirectorTurnPage> list_director_turns(
     const CellServiceOptions& options, const DirectorListTurnsQuery& query);
+Result<director::DirectorCursor> read_director_cursor(const CellServiceOptions& options,
+                                                      const DirectorCursorQuery& query);
+Result<director::DirectorPending> list_director_pending(
+    const CellServiceOptions& options, const DirectorPendingQuery& query);
 
 } // namespace oly::cell_svc::detail

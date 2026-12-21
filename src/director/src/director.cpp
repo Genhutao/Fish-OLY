@@ -785,4 +785,213 @@ Result<void> validate_list_director_turns_request(const ListDirectorTurnsRequest
     return validate_cursor(request.after_seq);
 }
 
+// ── Consumption cursor (F5+++) ──────────────────────────────────────────────
+
+DirectorCursor initial_director_cursor(const DirectorTurnScope& ledger_scope) {
+    DirectorCursor cursor;
+    cursor.ledger_scope = ledger_scope;
+    return cursor;
+}
+
+Result<void> validate_director_cursor(const DirectorCursor& cursor) {
+    if (auto valid = validate_director_turn_scope(cursor.ledger_scope); !valid) return valid;
+    if (cursor.turn_seq > max_director_turn_seq || cursor.injection_seq > max_director_counter ||
+        cursor.revision > max_director_counter) {
+        return unexpected(err("director.invalid_cursor",
+                              "cursor watermarks exceed the signed 64-bit bound"));
+    }
+    if (cursor.initialized) {
+        if (cursor.revision == 0) {
+            return unexpected(err("director.invalid_cursor",
+                                  "initialized cursor needs a positive revision"));
+        }
+        if (!cursor.created_at_ms.has_value() || !cursor.updated_at_ms.has_value()) {
+            return unexpected(err("director.invalid_cursor",
+                                  "initialized cursor needs created/updated timestamps"));
+        }
+        if (*cursor.created_at_ms < 0 || *cursor.updated_at_ms < 0 ||
+            *cursor.updated_at_ms < *cursor.created_at_ms) {
+            return unexpected(err("director.invalid_cursor",
+                                  "cursor timestamps are inconsistent"));
+        }
+    } else {
+        if (cursor.revision != 0 || cursor.turn_seq != 0 || cursor.injection_seq != 0 ||
+            cursor.created_at_ms.has_value() || cursor.updated_at_ms.has_value()) {
+            return unexpected(err("director.invalid_cursor",
+                                  "uninitialized cursor must carry canonical defaults"));
+        }
+    }
+    return {};
+}
+
+Result<DirectorCursor> advance_director_cursor(const DirectorCursor& current,
+                                               const std::optional<std::uint64_t>& turn_seq,
+                                               const std::optional<std::uint64_t>& injection_seq,
+                                               std::uint64_t latest_turn_seq,
+                                               std::uint64_t latest_injection_seq) {
+    if (auto valid = validate_director_cursor(current); !valid) {
+        return unexpected(valid.error());
+    }
+    if (!turn_seq.has_value() && !injection_seq.has_value()) {
+        return unexpected(err("director.invalid_ack",
+                              "an ack must name at least one watermark"));
+    }
+    // An absent watermark keeps its value; an explicit one may hold or raise it, never
+    // lower it. Recalled injections are skipped by the watermark, so any existing
+    // injection sequence is a valid target.
+    const bool rewind = (turn_seq.has_value() && *turn_seq < current.turn_seq) ||
+                        (injection_seq.has_value() && *injection_seq < current.injection_seq);
+    if (rewind) {
+        return unexpected(err("director.cursor_behind",
+                              "an ack may not move a watermark backwards"));
+    }
+    const bool turn_moves = turn_seq.has_value() && *turn_seq > current.turn_seq;
+    const bool injection_moves =
+        injection_seq.has_value() && *injection_seq > current.injection_seq;
+    if (!turn_moves && !injection_moves) {
+        return unexpected(err("director.cursor_not_advanced",
+                              "an ack must move at least one watermark forward"));
+    }
+    // Acknowledging a turn or injection that does not exist yet would silently consume
+    // future material, so the target must already be in a ledger.
+    if ((turn_seq.has_value() && *turn_seq > latest_turn_seq) ||
+        (injection_seq.has_value() && *injection_seq > latest_injection_seq)) {
+        return unexpected(err("director.cursor_beyond_ledger",
+                              "an ack may not pass the latest ledger sequence"));
+    }
+    if (current.revision >= max_director_counter) {
+        return unexpected(err("director.revision_exhausted",
+                              "consumption cursor revision is exhausted"));
+    }
+    DirectorCursor next = current;
+    if (turn_seq.has_value()) next.turn_seq = *turn_seq;
+    if (injection_seq.has_value()) next.injection_seq = *injection_seq;
+    next.revision = current.revision + 1;
+    next.initialized = true;
+    if (!next.created_at_ms) next.created_at_ms = 0;
+    if (!next.updated_at_ms) next.updated_at_ms = *next.created_at_ms;
+    return next;
+}
+
+Result<cell::RequestDigest> digest_ack_director(const AckDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.ledger_scope.scope, request.ledger_scope.session);
+    // An absent watermark is not part of the request: naming it (even with the value the
+    // cursor already holds) is a different command and must digest differently.
+    if (request.turn_seq.has_value()) add_u64(canonical, "turn_seq", *request.turn_seq);
+    if (request.injection_seq.has_value()) {
+        add_u64(canonical, "injection_seq", *request.injection_seq);
+    }
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_recall_director_injection(
+    const RecallDirectorInjectionRequest& request) {
+    cell::CanonicalRequest canonical{};
+    start_canonical(canonical, request.scope, request.session);
+    add_u64(canonical, "injection_seq", request.injection_seq);
+    add_text(canonical, "reason", request.reason);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<void> validate_director_cursor_ack(const DirectorCursorAck& ack) {
+    if (auto valid = validate_director_turn_scope(ack.ledger_scope); !valid) return valid;
+    if (ack.cursor_revision == 0 || ack.cursor_revision > max_director_counter ||
+        ack.turn_seq > max_director_turn_seq || ack.injection_seq > max_director_counter) {
+        return unexpected(err("director.invalid_ack",
+                              "ack effect is outside the signed 64-bit bound"));
+    }
+    if (ack.actor.is_nil() || ack.command.is_nil()) {
+        return unexpected(err("director.invalid_ack",
+                              "ack actor and command are required"));
+    }
+    if (ack.digest.hash.is_nil()) {
+        return unexpected(err("director.invalid_ack", "ack digest is required"));
+    }
+    if (ack.created_at_ms < 0) {
+        return unexpected(err("director.invalid_ack",
+                              "ack timestamp must be non-negative"));
+    }
+    return {};
+}
+
+Result<void> validate_director_injection_recall(const DirectorInjectionRecall& recall) {
+    if (auto valid = validate_director_scope(recall.scope); !valid) return valid;
+    if (auto valid = validate_director_session(recall.session); !valid) return valid;
+    if (recall.recall_id.is_nil()) {
+        return unexpected(err("director.invalid_recall", "recall id is required"));
+    }
+    if (recall.injection_seq == 0 || recall.injection_seq > max_director_counter) {
+        return unexpected(err("director.invalid_recall",
+                              "recalled injection sequence is out of range"));
+    }
+    if (!valid_director_reason(recall.reason)) {
+        return unexpected(err("director.invalid_recall",
+                              "recall reason must be bounded printable ASCII"));
+    }
+    if (recall.actor.is_nil() || recall.command.is_nil()) {
+        return unexpected(err("director.invalid_recall",
+                              "recall actor and command are required"));
+    }
+    if (recall.created_at_ms < 0) {
+        return unexpected(err("director.invalid_recall",
+                              "recall timestamp must be non-negative"));
+    }
+    return {};
+}
+
+Result<void> validate_ack_director_request(const AckDirectorRequest& request) {
+    if (auto valid = validate_director_turn_scope(request.ledger_scope); !valid) return valid;
+    const auto bounded = [](const std::optional<std::uint64_t>& value) {
+        return !value.has_value() || *value <= max_director_counter;
+    };
+    if (!bounded(request.turn_seq) || !bounded(request.injection_seq)) {
+        return unexpected(err("director.invalid_ack",
+                              "ack watermarks exceed the signed 64-bit bound"));
+    }
+    if (!request.turn_seq.has_value() && !request.injection_seq.has_value()) {
+        return unexpected(err("director.invalid_ack",
+                              "an ack must name at least one watermark"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_ack,
+                                       request.ledger_scope.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_ack_director(request));
+}
+
+Result<void> validate_recall_director_injection_request(
+    const RecallDirectorInjectionRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_director_session(request.session); !valid) return valid;
+    if (request.injection_seq == 0 || request.injection_seq > max_director_counter) {
+        return unexpected(err("director.invalid_target",
+                              "recalled injection sequence is out of range"));
+    }
+    if (!valid_director_reason(request.reason)) {
+        return unexpected(err("director.invalid_reason",
+                              "recall reason must be bounded printable ASCII"));
+    }
+    if (auto valid = validate_mutation(request.identity, director_action_recall_injection,
+                                       request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_recall_director_injection(request));
+}
+
+Result<void> validate_get_director_cursor_request(const GetDirectorCursorRequest& request) {
+    if (auto valid = validate_director_turn_scope(request.ledger_scope); !valid) return valid;
+    return validate_reader(request.reader);
+}
+
+Result<void> validate_list_director_pending_request(const ListDirectorPendingRequest& request) {
+    if (auto valid = validate_director_turn_scope(request.ledger_scope); !valid) return valid;
+    if (auto valid = validate_reader(request.reader); !valid) return valid;
+    if (auto valid = validate_page_limit(request.limit); !valid) return valid;
+    if (auto valid = validate_cursor(request.after_turn_seq); !valid) return valid;
+    return validate_cursor(request.after_injection_seq);
+}
+
 } // namespace oly::director
