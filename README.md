@@ -48,6 +48,7 @@ oly-engine/
 │   ├── gateway/          模型网关：优先级车道、预留结算、熔断
 │   ├── api/              REST + WS：鉴权、命令受理、流订阅
 │   ├── cell/             Cell 契约：完整身份、命令摘要、提交批次与状态代数
+│   ├── pg/               共享 libpq 管道：结果/参数/期限/连接池（各 *_pg 适配器复用）
 │   ├── cell_pg/          PostgreSQL Cell 存储适配器
 │   ├── cell_svc/         CellService 事务业务编排与有界重试
 │   ├── world/            世界聚合领域：权限位、角色策略、授权委托与确定性编解码
@@ -127,6 +128,8 @@ F4++ 权益后台自动对账调度不新增 schema 或 HTTP 路由：`app::Enti
 F2++ 场景消息治理（迁移 0031）为场景消息增加不删改事实的授权隐藏与保留期限：`POST /v1/cell/worlds/{world}/scenes/{scene}/messages/{seq}/moderation`（admin scope，body `{command, action: "hide"|"restore", reason?}`，201/200，`state:"moderated"`）追加不可变审核事件（每 `(scene, seq, revision)` 唯一、`(scene, command_id)` 唯一，同命令同摘要重放原事件、异摘要 409、与当前状态相同的重复动作 409 `scene.moderation_conflict`）；`POST .../scenes/{scene}/retention`（admin scope，body `{command, retention_ms}`，0 关闭或 100..315360000000 毫秒，201/200，`state:"retention_set"`）追加不可变保留策略修订，`GET .../scenes/{scene}/governance`（read scope）读取当前策略（未配置返回 revision 0 且不物化行）。消息有效状态读时按最新审核与最新保留策略/数据库时间计算为 `visible`/`hidden`/`expired`（审核隐藏优先于过期）；普通 `GET .../messages` 只返回可见消息，`include_hidden=1` 额外要求世界权限 `perm_moderate_scenes`（bit15）并在每条消息返回 `state`；`GET .../messages/{seq}/moderation?limit=&after_revision=`（read scope）分页读取该消息审核历史。写要求世界 `perm_moderate_scenes`、active 世界分区与未冻结/归档场景；隐藏/过期消息行与审核证据永不删除或改写（schema 0031 两张表由触发器拒绝 UPDATE/DELETE/TRUNCATE）。验收数字见 [09](docs/09-continuous-development.md)。
 
 F5+ 切点与保留 pin 到期（迁移 0032）为不可变切点与保留 pin 增加可选 `retention_ms` 窗口（0 永久或 100 ms..10 年）：`POST .../timeline/cutpoints` 与 `POST .../cutpoints/{cut}/pins` 接受可选 `retention_ms`，切点创建自动追加的首个 pin 共享切点窗口；切点读面返回 `retention_ms`、`expires_at_ms`（无到期为 null）、活跃 `pin_count`（仅未释放且未过期 pin）与派生 `state`（`active`/`pinned`/`expired`，存在活跃 pin 为 `pinned`，否则按数据库当前时间判断是否过期）。默认 `GET .../timeline/cutpoints` 隐藏 `expired` 切点，`include_expired=1` 返回全部用于审计；按 id 读取仍返回过期切点状态。过期切点不能通过新 pin 复活（`timeline.cutpoint_expired` 409），切点永不删除或改写。`POST .../timeline/cutpoints/reap`（admin scope，body `{command, limit? 1..256}`，201/200，`state:"reaped"`，`effect:{released_pins, expired_cutpoints}`）按 `(expires_at_ms, pin_id)` 有界释放已到期未释放 pin（写一次性 `released_at_ms`，pin 行保留），回收这些 pin 在派生部分索引中的条目并统计已过期切点；同命令同摘要重放原计数。保留窗口为 0（缺省）完全保持旧行为与旧摘要/回执兼容。验收数字见 [09](docs/09-continuous-development.md)。
+
+R1 共享 libpq 管道（无 schema/路由变化）：新增 `src/pg`（`Oly::pg`），为 PostgreSQL 适配器集中提供 `PgResult`、`Params`、固定脱敏错误分类 `ErrorProfile`/`sanitized_error`、绝对查询期限 `Deadline`/`Sql`、事务辅助、行访问器与有界 `ConnectionPool`（保留 lazy 与 closeable 两套历史设置/回滚/关闭/错误语义）。`budget_pg`/`director_pg`/`entitlement_pg`/`memory_pg`/`timeline_pg` 复用全部管道，`cell_pg` 复用结果与参数并保留专属非阻塞握手/能力探测/槽池，`memory_pg` 保留原错误映射与无期限 execute 通路；全部既有错误码、脱敏文案、摘要与池行为按原测试零变更通过。验收数字见 [09](docs/09-continuous-development.md)。
 
 Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默认 1），`pool_acquire_timeout_ms` 为正数（默认 5000 ms），`client_query_timeout_ms` 为正数（默认 30000 ms）。打开时先连接并验证一个槽，其余槽懒连接；每笔事务独占一个槽，超时或协议异常后的坏连接回收。等槽采用独立预算，耗尽时在事务开始前报告 `cell.pool_exhausted`（写操作为 `NotCommitted`）。客户端 query 预算是每条查询（包括 COMMIT 与协议清理）的单调时钟绝对期限，不因响应字节到达续期，也不构成整笔事务预算；等槽和 connect 有各自预算。libpq 的 DNS/connect-start 仍可能同步阻塞，需要规避 DNS 阻塞时使用 conninfo `hostaddr`。
 
