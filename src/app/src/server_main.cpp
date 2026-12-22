@@ -12,6 +12,9 @@
 #if defined(OLY_HAS_BUDGET_WORKER)
 #include <oly/app/budget_expiry_worker.hpp>
 #endif
+#if defined(OLY_HAS_ENTITLEMENT_WORKER)
+#include <oly/app/entitlement_reconcile_worker.hpp>
+#endif
 #include <oly/cell_svc/cell_service.hpp>
 #include <oly/budget/budget_store.hpp>
 #include <oly/entitlement/entitlement_store.hpp>
@@ -107,7 +110,10 @@ const char* configured_cell_dsn() {
              "OLY_DIRECTOR_DSN", "OLY_DIRECTOR_POOL_SIZE",
              "OLY_ENTITLEMENT_DSN", "OLY_ENTITLEMENT_POOL_SIZE",
              "OLY_BUDGET_EXPIRY_ACTOR", "OLY_BUDGET_EXPIRY_UNIT",
-             "OLY_BUDGET_EXPIRY_LIMIT", "OLY_BUDGET_EXPIRY_INTERVAL_MS"}) {
+             "OLY_BUDGET_EXPIRY_LIMIT", "OLY_BUDGET_EXPIRY_INTERVAL_MS",
+             "OLY_ENTITLEMENT_RECONCILE_ACTOR", "OLY_ENTITLEMENT_RECONCILE_LIMIT",
+             "OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS",
+             "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -888,6 +894,70 @@ int run_server(const int argc, char** argv) {
     }
 #endif
 
+    // Optional subscription/entitlement reconciliation worker. It periodically runs a
+    // bounded apply of pending budget and world-role translations; without an explicit
+    // actor it stays off rather than guessing authority.
+    std::size_t entitlement_worker_threads = 0;
+#if defined(OLY_HAS_ENTITLEMENT_WORKER)
+    std::unique_ptr<app::EntitlementReconcileWorker> entitlement_reconcile_worker;
+    if (cell_service != nullptr) {
+        const char* actor_text = std::getenv("OLY_ENTITLEMENT_RECONCILE_ACTOR");
+        const bool any_worker_env =
+            actor_text != nullptr ||
+            std::getenv("OLY_ENTITLEMENT_RECONCILE_LIMIT") != nullptr ||
+            std::getenv("OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS") != nullptr ||
+            std::getenv("OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED") != nullptr;
+        if (any_worker_env) {
+            if (std::getenv("OLY_ENTITLEMENT_DSN") == nullptr ||
+                std::getenv("OLY_BUDGET_DSN") == nullptr) {
+                app::startup::reject("OLY_ENTITLEMENT_RECONCILE_ACTOR",
+                                     "requires OLY_ENTITLEMENT_DSN and OLY_BUDGET_DSN");
+            }
+            if (actor_text == nullptr || *actor_text == '\0') {
+                app::startup::reject("OLY_ENTITLEMENT_RECONCILE_ACTOR", "is required");
+            }
+            const auto actor = PrincipalId::from_string(actor_text);
+            if (!actor || actor->is_nil()) {
+                app::startup::reject("OLY_ENTITLEMENT_RECONCILE_ACTOR",
+                                     "must be a non-nil ULID");
+            }
+            const auto tenant = cell::TenantId::from_string(cfg.cell.tenant);
+            if (!tenant || tenant->is_nil()) {
+                app::startup::reject("OLY_CELL_TENANT", "must be a non-nil ULID");
+            }
+            app::EntitlementReconcileWorkerOptions worker_options;
+            worker_options.tenant = *tenant;
+            worker_options.actor = *actor;
+            worker_options.batch_limit = static_cast<std::uint32_t>(size_from_env(
+                "OLY_ENTITLEMENT_RECONCILE_LIMIT",
+                entitlement::default_entitlement_translation_batch, 1,
+                entitlement::max_entitlement_translation_batch));
+            worker_options.interval = std::chrono::milliseconds{
+                size_from_env("OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS", 1000, 1, 3600000)};
+            worker_options.retry_blocked = app::startup::bool_or_default(
+                "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED",
+                std::getenv("OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED"), false);
+            auto worker = std::make_unique<app::EntitlementReconcileWorker>(
+                cell_service, std::move(worker_options));
+            auto started = worker->start();
+            if (!started) {
+                app::startup::reject("OLY_ENTITLEMENT_RECONCILE_ACTOR",
+                                     started.error().code);
+            }
+            entitlement_reconcile_worker = std::move(worker);
+            entitlement_worker_threads = entitlement_reconcile_worker ? 1 : 0;
+        }
+    }
+#else
+    if (std::getenv("OLY_ENTITLEMENT_RECONCILE_ACTOR") != nullptr ||
+        std::getenv("OLY_ENTITLEMENT_RECONCILE_LIMIT") != nullptr ||
+        std::getenv("OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS") != nullptr ||
+        std::getenv("OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED") != nullptr) {
+        app::startup::reject("OLY_ENTITLEMENT_RECONCILE_ACTOR",
+                             "is set but this build has no entitlement reconcile worker");
+    }
+#endif
+
     // CPU offload 池：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
     // 生产必须注入该池，否则 offload 能力不生效。
@@ -1118,14 +1188,16 @@ int run_server(const int argc, char** argv) {
                                                        replica_threads,
                                                        cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
                                                        cfg.durable_message_receipts ? 1 : 0,
-                                                       budget_worker_threads);
+                                                       budget_worker_threads,
+                                                       entitlement_worker_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
                                      replica_threads,
                                      cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
                                      cfg.durable_message_receipts ? 1 : 0,
-                                     budget_worker_threads);
+                                     budget_worker_threads,
+                                     entitlement_worker_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -1172,6 +1244,9 @@ int run_server(const int argc, char** argv) {
     OLY_LOG_INFO(app, "app stop requested -> graceful shutdown");
 #if defined(OLY_HAS_BUDGET_WORKER)
     if (budget_expiry_worker) budget_expiry_worker->stop();
+#endif
+#if defined(OLY_HAS_ENTITLEMENT_WORKER)
+    if (entitlement_reconcile_worker) entitlement_reconcile_worker->stop();
 #endif
     s.stop();
     gw_domain.stop();
