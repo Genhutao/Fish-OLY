@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-22。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.15 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-22。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.16 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -180,6 +180,16 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **验收中修正的假设/现象。** 规范摘要不允许重复字段名，故会话集合编码为单一 `sessions` 字段（按规范顺序拼接 16 字节 ID）；`director_batches` 单表 TRUNCATE 先被条目外键拒绝（测试断言外键拒绝，条目表截断守卫单独实测）；批次按规范排序逐目标执行且整体回滚，错误码取决于首个失败目标（测试用单目标构造未知/封存错误）；`seed_session(sealed)` 保持既有夹具语义。`director_memory_translations` 的 migrated fixture 继续作为迁移链前缀保留。
 - **尚未覆盖。** 世界全部会话自动选择/游标、跨世界或跨 Cell 批次、批次撤销/后台重试、批量指令实时推送与性能基准；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-22 F4+ 预留到期收束实施记录
+
+- **范围。** 在 F4 预算会计与边界增量之上为预留增加显式 TTL 租约语义与有界到期收束：`expiry_policy=manual|lease`（默认 manual）；只有 lease 预留（必须 `expires_at_ms`）在数据库时间达到截止点后可通过显式 `budget.expire` 命令终结为 `expired` 并释放在途 `reserved`，写不可变 `expire` 分录与幂等回执。manual 预留的既有 `expires_at_ms` 仍只是信息字段，永不被自动回收；expiry 不证明上游外部效果未发生，不替代 settle/release，不做支付/发票/按量计价、跨 Cell 租约或外部时钟协调；不改变 N2–N5 未完成状态。
+- **schema 0030 与触发器。** `budget_reservations` 加 `expiry_policy`（CHECK manual/lease 且 lease 必有截止点）；状态约束扩为 `reserved|settled|released|expired`；替换 `guard_budget_reservation` 使 policy 不可变且只允许 reserved→settled/released/expired；`budget_entries.kind` 扩为含 `expire`；新增 `budget_reservations_lease_due` 部分索引；`0030_budget_reservation_expiry.sql` 只新增（要求迁移 29，`PostgresBudgetStore::open` 门禁 30，预算 8 表不变）。
+- **领域与存储。** 新动作 `budget.expire` 与 `digest_expire_budget`/`validate_expire_budget_request`；reserve 摘要保持 manual 向后兼容（默认不加字段），显式 lease 才把 `expiry_policy` 计入摘要。`PostgresBudgetStore::expire` 在 spend 权限、period open 不设限（closing 仍可收束）、node→reservation 锁序下校验 reserved/lease/`expires_at_ms <= DB now`，释放 reserved、保持 consumed/limit/allocated_out，写 `expire` 分录与回执；重放/冲突/`budget.commit_unknown`→`cell::UnknownCommit` 与既有命令一致。`list_due_reservations` 以 DB 当前时间按 `(expires_at_ms, reservation_id)` 返回有界到达期租约（limit 1..256，`truncated`）。
+- **服务/HTTP/worker。** CellService/CellGateway/CellServiceGateway 新增 expire 与 due 查询；HTTP 新增 `POST /v1/cell/budget/periods/{unit}/{period}/reservations/{reservation}/expire`（admin scope，201/200，`state:"expired"`，`effect:(reservation,node,entry)`）与 `GET /v1/cell/budget/due-reservations?unit=&limit=`（read scope）；`reserve` body 可选 `expiry_policy`、预留 JSON 增加 `expiry_policy`。`app::BudgetExpiryWorker` 是固定线程有界收束组件（batch 1..256、interval 1..3600000ms、显式 tenant/unit/actor），`run_once` 逐条经 CellService 签发新 `budget.expire` 命令并区分 expired/replayed/skipped/unknown/failed，`stop()` join；`oly-server` 在 `OLY_BUDGET_EXPIRY_ACTOR`+`OLY_BUDGET_EXPIRY_UNIT` 显式设置时启用（要求 `OLY_BUDGET_DSN`，可选 LIMIT 默认 32/INTERVAL 默认 1000），线程预算登记 `budget_worker`，停止时先停 worker；无配置保持关闭。
+- **验证。** Release 构建收敛（`python scripts/build.py oly_tests --jobs 4`）；纯领域 `[budget]` 20 个用例/1043 条断言（新增到期策略/状态/分录词表、expire 摘要与校验、due 页校验）、真实 PostgreSQL `[integration][cell_pg][budget]` 15 个用例/4121 条断言（覆盖真实 PG 到期、manual 拒绝、未到期/越权、重放/冲突、closing 可到期、usage 对账、直接 SQL 篡改拒绝及 worker run_once/后台线程）、真实 HTTP+PG `[integration][api][cell][budget]` 4 个用例/1171 条断言通过；gate 自扫 7 个用例/4178 条断言通过（登记 worker 固定线程/短临界区锁）；运行角色脚本 7/7（要求迁移 30，无新表沿用预算授权）与逻辑恢复 9/9（迁移 1–30）通过；完整 Release CTest **18/18**（160.08 s，`oly.pg` 128.50 s）通过。
+- **验收中修正的假设/现象。** 为兼容既有 F4 回执，reserve 摘要只在显式 `lease` 时加入 `expiry_policy` 字段（默认 manual 原摘要不变）；lease 创建要求截止点严格晚于 DB 当前时间，到期测试使用新鲜 DB 时钟 + ≥500ms 截止点与 650ms 等待（避免夹具启动时钟陈旧导致 `invalid_expiry`）；到期守卫拒绝改写 `expiry_policy` 或重写终态行，直接 SQL 探针断言 `reservation_immutable`/`reservation_final`；`expire` 在 period closing 仍允许（与 settle/release 一样），只在既无 reserved 时才可 close 的既有规则不变。
+- **尚未覆盖。** manual 预约过期语义、上游外部效果与租约到期的显式对账、跨 Cell/分区租约、多 worker 协调/租约抢占和外部时钟；本切片不改变 N2–N5 未完成状态。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -192,6 +202,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | F3 · 记忆作用域与检索 | `src/memory` scoped 引擎、schema 0019、`src/memory_pg`、CellService/HTTP 已落地并定向验收：`[memory_scope]` 7/251、真实 PG 6/850、HTTP 1/186；完整 Release CTest 18/18（159.07 s）；运行角色脚本 7/7、逻辑恢复 9/9（迁移 1–19） | 持久谱系/F5 分叉、物理擦除/保留/遗忘、旧事件批量迁移工具、跨 Cell 搬迁与生产容量/SLA；不影响 N4–N5 未完成状态 |
 | F4 · 预算会计与治理 | `src/budget` 纯领域、schema 0020、`src/budget_pg`、CellService/HTTP 已落地并定向验收：`[budget]` 19/884、真实 PG 11/2421、HTTP 2/538；脚本 7/7 + 逻辑恢复 9/9（迁移 1–20） | 跨 Cell 划拨、订阅/权益正式装配、周期报表、预留到期收束、性能基准；不影响 N2–N5 未完成状态 |
 | F4+ · 跨子树划拨/预留审计/报表 | schema 0022、`transfer`/`list_reservations`/`period_report`、HTTP `transfers`/`reservations`/`report` 与 `budget_reclaimable` 修正已落地并验收：`[budget]` 19/973、真实 PG 13/3105、HTTP 3/823；完整 CTest 18/18（316.90 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–22） | 跨 Cell 搬迁/导入导出协议、订阅/权益装配、预留到期后台收束、预算容量/性能基准；不影响 N2–N5 未完成状态 |
+| F4+ · 预留到期收束 | `9406bd3` 已提交：schema 0030（无新表，迁移 30，门禁 30）、`expiry_policy=manual|lease`、到期终态 `expired` 释放 `reserved`、不可变 `expire` 分录与回执、`list_due_reservations`/HTTP expire/due、`app::BudgetExpiryWorker` 与 `oly-server` 显式装配；`[budget]` 20/1043、真实 PG 15/4121、HTTP 4/1171、gate 7/4178；完整 CTest 18/18（160.08 s，`oly.pg` 128.50 s）；运行角色 7/7 与逻辑恢复 9/9（迁移 1–30） | manual 过期、上游效果对账、跨 Cell/分区租约、多 worker 协调/外部时钟与性能基准；不影响 N2–N5 未完成状态 |
 | F5 · 时间线/谱系分支/切点 | `src/timeline`、schema 0021、`src/timeline_pg`、CellService/HTTP 与 F3 记忆 `include_ancestors` 已落地并定向验收：`[timeline]` 36/599、真实 PG 8/1657、HTTP 5/956；完整 CTest 18/18（174.14 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–21） | 内容级 checkpoint/跨分区 fork、切点 GC/保留到期、实时订阅与性能基准；不影响 N2–N5 未完成状态 |
 | F5+ · 持久导演控制面 | `src/director`、schema 0023（4 表/10 触发器）、`src/director_pg`、CellService/Gateway/HTTP 与 `OLY_DIRECTOR_DSN` opt-in 已落地并定向验收：`[director]` 9/419、真实 PG 7/1811、HTTP 4/987；完整 CTest 18/18（320.56 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–23） | 世界级/多会话批量暂停、注入转记忆、召回实时影响、命令订阅推送与性能基准；不影响 N2–N5 未完成状态 |
 | F5++ · 运行时推进账本 | schema 0026（2 表/5 触发器）、确定性 turn 意图与 Q16.16 推进决策、幂等 tick 回执、`.../director/tick|turn|turns` HTTP 路由，复用 `OLY_DIRECTOR_DSN` 已落地并定向验收：`[director]` 13/485、真实 PG 8/2184、HTTP 5/1278、gate 7/4118；完整 CTest 18/18（300.75 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–26） | 执行器真正消费 turn 驱动模型、注入转记忆、召回实时影响、多会话批量暂停、turn 消费水位推进与性能基准；不影响 N2–N5 未完成状态 |
@@ -239,6 +250,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `9406bd3` | F4+ 预留到期收束：schema 0030（无新表，`expiry_policy` 列/state 扩宽/`expire` kind/部分 due 索引/替换守卫，迁移 30 门禁）、`budget.expire` 到期终态释放、`list_due_reservations`、HTTP `.../reservations/{reservation}/expire` 与 `/v1/cell/budget/due-reservations`、`app::BudgetExpiryWorker` 与 `oly-server` 显式 `OLY_BUDGET_EXPIRY_ACTOR/UNIT` 装配；`[budget]` 20/1043、真实 PG 15/4121、HTTP 4/1171、gate 7/4178、完整 CTest 18/18（160.08 s，`oly.pg` 128.50 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–30）。manual 过期、上游对外部效果对账、跨 Cell 租约与多 worker 协调仍缺 |
 | `f42118f` | F5+++++ 世界级批量导演控制：schema 0029（2 表/6 触发器）、`director_batches`/`director_batch_items` 不可变回执与逐会话状态快照、1..32 会话原子 pause/resume/step、规范排序摘要与确定性逐会话命令、HTTP admin batch 与 read audit 列表/详情、延迟完整性守卫、角色/备份脚本迁移 29 门禁；`[director]` 21/942、真实 PG 10/3255、HTTP 9/2693、gate 7/4148、完整 CTest 18/18（233.52 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–29）。世界全部会话选择器、跨 Cell 批次、批次撤销/重试与性能基准仍缺 |
 | `b89f512` | F5++++ 导演注入转记忆：schema 0028（1 表/2 触发器）、注入同事务 pending 翻译账本、确定性 translation/memory/memory-command ID、`list/prepare/complete` 有序对账、`CellService` 经既有 F3 `memory.revision.put` 权威幂等物化 episode 候选 revision（applied 终态、blocked 重试、UnknownCommit 留 pending）、HTTP admin `apply` 与 read 证据页、角色/备份脚本迁移 28 门禁与测试；`[director]` 19/823、真实 PG 9/2748、HTTP 8/2287、gate 7/4148、完整 CTest 18/18（179.51 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–28）。后台自动对账调度、模型消费导演记忆、注入编辑/撤回与性能基准仍缺 |
 | `888d132` | F5++ 导演运行时推进账本：schema 0026（2 表/5 触发器）、确定性 Q16.16 推进决策与不可变 turn 意图、独立 tick 回执表（不改写 0023 约束）、`.../director/tick|turn|turns` HTTP 读面、复用 `OLY_DIRECTOR_DSN`；`[director]` 13/485、真实 PG 8/2184、HTTP 5/1278、gate 7/4118、Release CTest 18/18（300.75 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–26）。执行器真正消费 turn 驱动模型、注入转记忆、召回实时影响与多会话批量暂停仍缺 |
