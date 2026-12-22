@@ -79,7 +79,8 @@ struct MemoryHarness {
     }
 
     cell::CommandIdentity identity(const MemoryScope& scope, const char* action,
-                                   const CommandId& command) const {
+                                   const CommandId& command,
+                                   std::int64_t issued_at = 1000) const {
         cell::CommandIdentity value;
         value.format = cell::command_identity_version;
         value.key.resource =
@@ -88,8 +89,8 @@ struct MemoryHarness {
         value.key.action = action;
         value.key.command = command;
         value.issuer_generation = cell::Generation{1};
-        value.issued_at = cell::UnixMillis{1000};
-        value.admission_until = cell::UnixMillis{2000};
+        value.issued_at = cell::UnixMillis{issued_at};
+        value.admission_until = cell::UnixMillis{issued_at + 1000};
         value.authentication.bytes.fill(std::byte{0xa5});
         return value;
     }
@@ -97,7 +98,8 @@ struct MemoryHarness {
     MemoryPutRevisionRequest put(const MemoryScope& scope, MemoryId memory,
                                   std::uint64_t expected, std::string content,
                                   std::uint64_t source_seq = 1,
-                                  std::int64_t observed_at = 1000) {
+                                  std::int64_t observed_at = 1000,
+                                  std::int64_t issued_at = 1000) {
         MemoryPutRevisionRequest request;
         request.scope = scope;
         request.memory = memory;
@@ -105,7 +107,8 @@ struct MemoryHarness {
         request.input.content = std::move(content);
         request.input.source_seq = source_seq;
         request.input.observed_at_ms = observed_at;
-        request.identity = identity(scope, memory::memory_revision_put_action, new_command());
+        request.identity = identity(scope, memory::memory_revision_put_action, new_command(),
+                                    issued_at);
         request.digest = memory::digest_memory_put_revision(request).value();
         return request;
     }
@@ -600,4 +603,249 @@ TEST_CASE("F3 PostgreSQL recall and explain share one index and rebuild recovers
     CHECK(stats->watermark == rebuilt->watermark);
     INFO("PostgreSQL scoped memory rebuild elapsed_us="
          << std::chrono::duration_cast<std::chrono::microseconds>(rebuild_elapsed).count());
+}
+
+
+TEST_CASE("F3 PostgreSQL retention policies expire reads and forget is terminal",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    MemoryHarness harness{*fixture};
+    MemoryHarness& h = harness;
+    const MemoryScope scope = h.scope();
+    const auto plain = h.new_memory();
+    const auto old = h.new_memory();
+    const auto missing = h.new_memory();
+    const auto base = world_pg::wall_now(fixture->conn);
+    require_ok(h.store->put_revision(
+                   h.put(scope, plain, 0, "shared copper fact", 1, base, base)),
+               "put plain");
+    require_ok(h.store->put_revision(
+                   h.put(scope, old, 0, "shared copper legacy", 1, base, base - 120000)),
+               "put old");
+
+    auto make_set = [&](std::int64_t retention_ms) {
+        memory::MemorySetRetentionRequest request;
+        request.scope = scope;
+        request.retention_ms = retention_ms;
+        request.identity = h.identity(scope, memory::memory_retention_set_action,
+                                      h.new_command(), base);
+        request.digest = memory::digest_memory_set_retention(request).value();
+        return request;
+    };
+    auto make_forget = [&](MemoryId memory, std::string reason) {
+        memory::MemoryForgetRequest request;
+        request.scope = scope;
+        request.memory = memory;
+        request.reason = std::move(reason);
+        request.identity = h.identity(scope, memory::memory_forget_action, h.new_command(),
+                                      base);
+        request.digest = memory::digest_memory_forget(request).value();
+        return request;
+    };
+
+    auto default_policy = h.store->get_retention(scope);
+    require_ok(default_policy, "default retention policy");
+    CHECK(default_policy->revision == 0);
+    CHECK(default_policy->retention_ms == 0);
+    CHECK(default_policy->updated_by.is_nil());
+    CHECK(default_policy->command.is_nil());
+    CHECK(default_policy->updated_at_ms == 0);
+
+    auto display = h.store->get(memory::MemoryGetRequest{scope, plain});
+    require_ok(display, "get plain");
+    CHECK(display->retention_state == memory::MemoryRetentionState::retained);
+
+    const auto retention_request = make_set(60000);
+    auto applied = h.store->set_retention(retention_request);
+    require_ok(applied, "set retention 60s");
+    CHECK_FALSE(applied->replayed);
+    CHECK(applied->policy.revision == 1);
+    CHECK(applied->policy.retention_ms == 60000);
+    CHECK(applied->policy.updated_by == scope.owner);
+    CHECK(applied->policy.command == retention_request.identity.key.command);
+    CHECK(applied->policy.updated_at_ms == base);
+    auto replayed = h.store->set_retention(retention_request);
+    require_ok(replayed, "replay retention");
+    CHECK(replayed->replayed);
+    CHECK(replayed->policy == applied->policy);
+    // Reuse the exact command id with a different policy must conflict.
+    {
+        auto same_command = make_set(0);
+        same_command.identity = retention_request.identity;
+        same_command.digest = memory::digest_memory_set_retention(same_command).value();
+        auto rejected = h.store->set_retention(same_command);
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code == "memory.identity_conflict");
+    }
+    auto fetched_policy = h.store->get_retention(scope);
+    require_ok(fetched_policy, "get retention policy");
+    CHECK(*fetched_policy == applied->policy);
+
+    auto plain_view = h.store->get(memory::MemoryGetRequest{scope, plain});
+    require_ok(plain_view, "get retained plain");
+    CHECK(plain_view->retention_state == memory::MemoryRetentionState::retained);
+    auto old_view = h.store->get(memory::MemoryGetRequest{scope, old});
+    require_ok(old_view, "get expired old");
+    CHECK(old_view->retention_state == memory::MemoryRetentionState::expired);
+    auto filtered = h.store->recall(h.query(scope, "shared"));
+    require_ok(filtered, "recall after expiry");
+    REQUIRE(filtered->hits.size() == 1);
+    CHECK(filtered->hits.front().memory == plain);
+    auto explained = h.store->explain(h.query(scope, "shared"));
+    require_ok(explained, "explain after expiry");
+    CHECK(explained->recall == *filtered);
+
+    auto disabled = h.store->set_retention(make_set(0));
+    require_ok(disabled, "disable retention");
+    CHECK(disabled->policy.revision == 2);
+    CHECK(disabled->policy.retention_ms == 0);
+    auto restored = h.store->recall(h.query(scope, "shared"));
+    require_ok(restored, "recall after disabling retention");
+    CHECK(restored->hits.size() == 2);
+
+    auto forget_request = make_forget(old, "erase personal data");
+    auto forgotten = h.store->forget(forget_request);
+    require_ok(forgotten, "forget old");
+    CHECK_FALSE(forgotten->replayed);
+    CHECK(forgotten->forget.scope == scope);
+    CHECK(forgotten->forget.memory == old);
+    CHECK(forgotten->forget.reason == "erase personal data");
+    CHECK(forgotten->forget.actor == scope.owner);
+    CHECK(forgotten->forget.command == forget_request.identity.key.command);
+    CHECK(forgotten->forget.forgotten_at_ms == base);
+    auto evidence = h.store->get_forget(scope, old);
+    require_ok(evidence, "get forget evidence");
+    CHECK(*evidence == forgotten->forget);
+    auto replay_forget = h.store->forget(forget_request);
+    require_ok(replay_forget, "replay forget");
+    CHECK(replay_forget->replayed);
+    CHECK(replay_forget->forget == forgotten->forget);
+    {
+        auto same_command = make_forget(old, "different reason");
+        same_command.identity = forget_request.identity;
+        same_command.digest = memory::digest_memory_forget(same_command).value();
+        auto rejected = h.store->forget(same_command);
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code == "memory.identity_conflict");
+    }
+    auto again = h.store->forget(make_forget(old, "again"));
+    REQUIRE_FALSE(again);
+    CHECK(again.error().code == "memory.forget_conflict");
+    auto absent = h.store->forget(make_forget(missing, "missing"));
+    REQUIRE_FALSE(absent);
+    CHECK(absent.error().code == "memory.not_found");
+    auto no_evidence = h.store->get_forget(scope, plain);
+    REQUIRE_FALSE(no_evidence);
+    CHECK(no_evidence.error().code == "memory.forget_not_found");
+
+    auto forgotten_view = h.store->get(memory::MemoryGetRequest{scope, old});
+    require_ok(forgotten_view, "get forgotten evidence");
+    CHECK(forgotten_view->retention_state == memory::MemoryRetentionState::forgotten);
+    CHECK(forgotten_view->effective_content == "shared copper legacy");
+    auto after_forget = h.store->recall(h.query(scope, "shared"));
+    require_ok(after_forget, "recall after forget");
+    REQUIRE(after_forget->hits.size() == 1);
+    CHECK(after_forget->hits.front().memory == plain);
+    auto legacy_hits = h.store->recall(h.query(scope, "legacy"));
+    require_ok(legacy_hits, "recall forgotten term");
+    CHECK(legacy_hits->hits.empty());
+
+    auto revived = h.store->put_revision(
+        h.put(scope, old, 1, "revived content", 1, base, base));
+    REQUIRE_FALSE(revived);
+    CHECK(revived.error().code == "memory.forgotten_terminal");
+    auto restore_review = h.store->review(h.review(scope, old, 1, 0,
+                                                   MemoryOverlayOp::Restore, "", 0.0));
+    REQUIRE_FALSE(restore_review);
+    CHECK(restore_review.error().code == "memory.forgotten_terminal");
+    auto legacy_bind =
+        h.store->bind_legacy(h.bind(scope, fingerprint(0x91), old, 1));
+    REQUIRE_FALSE(legacy_bind);
+    CHECK(legacy_bind.error().code == "memory.forgotten_terminal");
+    auto merge_into = h.store->review(
+        h.review(scope, plain, 1, 0, MemoryOverlayOp::Merge, "", 0.0, old));
+    REQUIRE_FALSE(merge_into);
+    CHECK(merge_into.error().code == "memory.forgotten_terminal");
+
+    auto rebuilt = h.store->rebuild_scope(scope);
+    require_ok(rebuilt, "rebuild scoped memory");
+    CHECK(rebuilt->rebuilt_records == 2);
+    CHECK(rebuilt->active_docs == 1);
+    auto after_rebuild = h.store->recall(h.query(scope, "shared"));
+    require_ok(after_rebuild, "recall after rebuild");
+    REQUIRE(after_rebuild->hits.size() == 1);
+    CHECK(after_rebuild->hits.front().memory == plain);
+
+    // Direct SQL cannot rewrite or delete policy/forget evidence, nor revive a
+    // forgotten memory through authority inserts or head updates.
+    world_pg::Args policy_args;
+    policy_args.id(scope.tenant);
+    policy_args.id(scope.world);
+    policy_args.id(scope.owner);
+    policy_args.id(scope.persona);
+    policy_args.id(scope.session);
+    world_pg::Args forget_args = policy_args;
+    forget_args.id(old);
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "UPDATE oly_cell.memory_scope_retention_policies SET retention_ms = 0 "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5",
+        policy_args, "memory.retention_policy_immutable");
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "DELETE FROM oly_cell.memory_scope_retention_policies "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5",
+        policy_args, "memory.retention_policy_immutable");
+    world_pg::expect_sql_error(fixture->conn,
+                               "TRUNCATE oly_cell.memory_scope_retention_policies",
+                               "memory.truncate_denied");
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "UPDATE oly_cell.memory_forgets SET reason = 'x' "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6",
+        forget_args, "memory.forget_immutable");
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "DELETE FROM oly_cell.memory_forgets "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6",
+        forget_args, "memory.forget_immutable");
+    world_pg::expect_sql_error(fixture->conn, "TRUNCATE oly_cell.memory_forgets",
+                               "memory.truncate_denied");
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "INSERT INTO oly_cell.memory_revisions (tenant_id, world_id, owner_id, "
+        "persona_id, session_id, memory_id, revision, kind, content, content_digest, "
+        "structure_schema, lexicon_version, subject, predicate, object_value, "
+        "object_type, valid_from_ms, valid_to_ms, observed_at_ms, confidence, "
+        "importance, decay_half_life_ms, source_seq, inducer_version, recorded_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,2,1,'revived',decode(repeat('00',32),'hex'),0,'',"
+        "'','','',0,0,NULL,1000,1,0,0,1,'v1',1000)",
+        forget_args, "memory.forgotten_terminal");
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "UPDATE oly_cell.memory_heads SET updated_at_ms = updated_at_ms "
+        "WHERE tenant_id=$1 AND world_id=$2 AND owner_id=$3 AND persona_id=$4 "
+        "AND session_id=$5 AND memory_id=$6",
+        forget_args, "memory.forgotten_terminal");
+    world_pg::Args overlay_args = forget_args;
+    overlay_args.id(scope.owner);
+    overlay_args.id(h.new_command());
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "INSERT INTO oly_cell.memory_overlays (tenant_id, world_id, owner_id, "
+        "persona_id, session_id, memory_id, overlay_revision, base_candidate_revision, "
+        "op, operator_id, command_id, content, importance, merge_target, recorded_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,1,1,'restore',$7,$8,'',0,NULL,1000)",
+        overlay_args, "memory.forgotten_terminal");
+    world_pg::expect_sql_error(
+        fixture->conn,
+        "INSERT INTO oly_cell.memory_legacy_bindings (tenant_id, world_id, owner_id, "
+        "persona_id, session_id, legacy_fingerprint, memory_id, candidate_revision, "
+        "bound_at_ms) VALUES ($1,$2,$3,$4,$5,decode(repeat('77',32),'hex'),$6,1,1000)",
+        forget_args, "memory.forgotten_terminal");
 }

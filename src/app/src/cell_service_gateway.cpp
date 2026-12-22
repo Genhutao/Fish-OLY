@@ -674,6 +674,50 @@ Result<memory::MemoryExplainResult> CellServiceGateway::explain_memory(
     return service_->explain_memory(request);
 }
 
+api::CellMemoryRetentionOutcome CellServiceGateway::set_memory_retention(
+    const api::CellMemoryRetentionRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::SetMemoryRetentionRequest converted;
+    converted.scope = request.scope;
+    converted.retention_ms = request.retention_ms;
+    converted.command = request.command;
+    return service_->set_memory_retention(converted);
+}
+
+Result<memory::MemoryRetentionPolicyView> CellServiceGateway::get_memory_retention(
+    const memory::MemoryScope& scope) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::GetMemoryRetentionRequest converted;
+    converted.scope = scope;
+    return service_->get_memory_retention(converted);
+}
+
+api::CellMemoryForgetOutcome CellServiceGateway::forget_memory(
+    const api::CellMemoryForgetRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ForgetMemoryRequest converted;
+    converted.scope = request.scope;
+    converted.memory = request.memory;
+    converted.reason = request.reason;
+    converted.command = request.command;
+    return service_->forget_memory(converted);
+}
+
+Result<memory::MemoryForgetView> CellServiceGateway::get_memory_forget(
+    const memory::MemoryScope& scope, oly::MemoryId memory) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::GetMemoryForgetRequest converted;
+    converted.scope = scope;
+    converted.memory = memory;
+    return service_->get_memory_forget(converted);
+}
+
 // ── F4 tenant budget ───────────────────────────────────────────────────────
 
 api::CellBudgetPeriodOpenOutcome CellServiceGateway::open_budget_period(

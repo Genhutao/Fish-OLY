@@ -695,3 +695,236 @@ TEST_CASE("F3 incremental index updates one memory and rebuild is equivalent",
     CHECK(store.recall(query_for(scope, "delta"))->hits.size() == 1);
     CHECK(store.index_stats(scope)->active_docs == 3);
 }
+
+
+TEST_CASE("F3 retention policies and irreversible forget override read paths",
+          "[memory_scope]") {
+    CHECK(valid_memory_retention_ms(0));
+    CHECK_FALSE(valid_memory_retention_ms(-1));
+    CHECK_FALSE(valid_memory_retention_ms(99));
+    CHECK(valid_memory_retention_ms(100));
+    CHECK(valid_memory_retention_ms(max_scoped_memory_retention_ms));
+    CHECK_FALSE(valid_memory_retention_ms(max_scoped_memory_retention_ms + 1));
+    CHECK(validate_memory_retention_reason("").has_value());
+    CHECK(validate_memory_retention_reason(std::string(200, 'a')).has_value());
+    CHECK_FALSE(validate_memory_retention_reason(std::string(201, 'a')).has_value());
+    CHECK_FALSE(validate_memory_retention_reason("bad\nreason").has_value());
+    CHECK_FALSE(validate_memory_retention_reason(std::string("\xff", 1)).has_value());
+    CHECK(std::string{memory_retention_state_name(MemoryRetentionState::retained)} ==
+          "retained");
+    CHECK(std::string{memory_retention_state_name(MemoryRetentionState::expired)} ==
+          "expired");
+    CHECK(std::string{memory_retention_state_name(MemoryRetentionState::forgotten)} ==
+          "forgotten");
+    CHECK(compute_memory_retention_state(true, 100, 0, 0) ==
+          MemoryRetentionState::forgotten);
+    CHECK(compute_memory_retention_state(false, 0, 0, 999999) ==
+          MemoryRetentionState::retained);
+    CHECK(compute_memory_retention_state(false, 100, 1000, 1099) ==
+          MemoryRetentionState::retained);
+    CHECK(compute_memory_retention_state(false, 100, 1000, 1100) ==
+          MemoryRetentionState::expired);
+    CHECK(compute_memory_retention_state(false, 100, 1000, 900) ==
+          MemoryRetentionState::retained);
+
+    const MemoryScope scope = make_scope(41, 42, 43);
+    const auto make_set = [&](std::int64_t retention_ms, unsigned char nonce) {
+        MemorySetRetentionRequest request;
+        request.scope = scope;
+        request.retention_ms = retention_ms;
+        request.identity = command_identity(scope, memory_retention_set_action, nonce);
+        request.digest = digest_memory_set_retention(request).value();
+        return request;
+    };
+    const auto make_forget = [&](MemoryId memory, std::string reason,
+                                 unsigned char nonce) {
+        MemoryForgetRequest request;
+        request.scope = scope;
+        request.memory = memory;
+        request.reason = std::move(reason);
+        request.identity = command_identity(scope, memory_forget_action, nonce);
+        request.digest = digest_memory_forget(request).value();
+        return request;
+    };
+
+    auto set_request = make_set(100, 40);
+    CHECK(set_request.digest == make_set(100, 40).digest);
+    CHECK_FALSE(make_set(101, 40).digest == set_request.digest);
+    CHECK(validate_memory_set_retention_request(set_request).has_value());
+    auto bad_retention = make_set(50, 41);
+    CHECK_FALSE(validate_memory_set_retention_request(bad_retention).has_value());
+    CHECK(validate_memory_set_retention_request(bad_retention).error().code ==
+          "memory.invalid_retention");
+    auto wrong_action = set_request;
+    wrong_action.identity.key.action = memory_forget_action;
+    CHECK_FALSE(validate_memory_set_retention_request(wrong_action).has_value());
+    auto wrong_digest = set_request;
+    wrong_digest.digest.hash.bytes[0] ^= std::byte{1};
+    CHECK_FALSE(validate_memory_set_retention_request(wrong_digest).has_value());
+    CHECK(validate_memory_set_retention_request(wrong_digest).error().code ==
+          "memory.identity_conflict");
+
+    auto forget_request = make_forget(test_id<MemoryId>(0, 51), "user request", 50);
+    CHECK(validate_memory_forget_request(forget_request).has_value());
+    auto bad_reason = make_forget(test_id<MemoryId>(0, 51), "bad\nline", 51);
+    CHECK(validate_memory_forget_request(bad_reason).error().code ==
+          "memory.invalid_reason");
+    auto nil_memory = make_forget(MemoryId{}, "", 52);
+    CHECK(validate_memory_forget_request(nil_memory).error().code ==
+          "memory.invalid_memory");
+    auto second_forget = make_forget(test_id<MemoryId>(0, 52), "", 53);
+    CHECK(second_forget.digest == make_forget(test_id<MemoryId>(0, 52), "", 53).digest);
+    CHECK_FALSE(make_forget(test_id<MemoryId>(0, 53), "", 53).digest ==
+                second_forget.digest);
+
+    std::int64_t now = 1000;
+    InMemoryScopedMemoryStore store([&now]() { return now; });
+    const MemoryId m1 = test_id<MemoryId>(0, 61);
+    const MemoryId m2 = test_id<MemoryId>(0, 62);
+    const MemoryId m3 = test_id<MemoryId>(0, 63);
+    REQUIRE(store.put_revision(put_request(scope, m1, 0, "alpha copper", 61)));
+    REQUIRE(store.put_revision(put_request(scope, m2, 0, "beta copper", 62)));
+    REQUIRE(store.put_revision(put_request(scope, m3, 0, "gamma copper", 63)));
+
+    auto default_policy = store.get_retention(scope);
+    REQUIRE(default_policy);
+    CHECK(default_policy->revision == 0);
+    CHECK(default_policy->retention_ms == 0);
+    CHECK(default_policy->updated_by.is_nil());
+    CHECK(default_policy->command.is_nil());
+    CHECK(default_policy->updated_at_ms == 0);
+    auto initial = store.get({scope, m1});
+    REQUIRE(initial);
+    CHECK(initial->retention_state == MemoryRetentionState::retained);
+
+    auto applied = store.set_retention(set_request);
+    REQUIRE(applied);
+    CHECK_FALSE(applied->replayed);
+    CHECK(applied->policy.revision == 1);
+    CHECK(applied->policy.retention_ms == 100);
+    CHECK(applied->policy.updated_by == scope.owner);
+    CHECK(applied->policy.command == set_request.identity.key.command);
+    CHECK(applied->policy.updated_at_ms == 1000);
+    auto replayed = store.set_retention(set_request);
+    REQUIRE(replayed);
+    CHECK(replayed->replayed);
+    CHECK(replayed->policy == applied->policy);
+    auto same_command_conflict = store.set_retention(make_set(0, 40));
+    REQUIRE_FALSE(same_command_conflict);
+    CHECK(same_command_conflict.error().code == "memory.identity_conflict");
+    auto current_policy = store.get_retention(scope);
+    REQUIRE(current_policy);
+    CHECK(*current_policy == applied->policy);
+
+    now = 1099;
+    auto boundary = store.get({scope, m1});
+    REQUIRE(boundary);
+    CHECK(boundary->retention_state == MemoryRetentionState::retained);
+    auto before_expiry = store.recall(query_for(scope, "copper"));
+    REQUIRE(before_expiry);
+    CHECK(before_expiry->hits.size() == 3);
+
+    now = 1100;
+    auto expired = store.get({scope, m1});
+    REQUIRE(expired);
+    CHECK(expired->retention_state == MemoryRetentionState::expired);
+    auto filtered = store.recall(query_for(scope, "copper"));
+    REQUIRE(filtered);
+    CHECK(filtered->hits.empty());
+    CHECK(filtered->stats.rejected_retention == 3);
+    auto explained = store.explain(query_for(scope, "copper"));
+    REQUIRE(explained);
+    CHECK(explained->recall == *filtered);
+
+    now = 1200;
+    auto cleared = store.set_retention(make_set(0, 41));
+    REQUIRE(cleared);
+    CHECK(cleared->policy.revision == 2);
+    CHECK(cleared->policy.retention_ms == 0);
+    auto visible_again = store.get({scope, m1});
+    REQUIRE(visible_again);
+    CHECK(visible_again->retention_state == MemoryRetentionState::retained);
+    auto restored = store.recall(query_for(scope, "copper"));
+    REQUIRE(restored);
+    CHECK(restored->hits.size() == 3);
+
+    auto forget_one = make_forget(m1, "user asked to forget", 70);
+    auto forgotten = store.forget(forget_one);
+    REQUIRE(forgotten);
+    CHECK_FALSE(forgotten->replayed);
+    CHECK(forgotten->forget.scope == scope);
+    CHECK(forgotten->forget.memory == m1);
+    CHECK(forgotten->forget.reason == "user asked to forget");
+    CHECK(forgotten->forget.actor == scope.owner);
+    CHECK(forgotten->forget.command == forget_one.identity.key.command);
+    CHECK(forgotten->forget.forgotten_at_ms == 1200);
+    auto evidence = store.get_forget(scope, m1);
+    REQUIRE(evidence);
+    CHECK(*evidence == forgotten->forget);
+    auto replayed_forget = store.forget(forget_one);
+    REQUIRE(replayed_forget);
+    CHECK(replayed_forget->replayed);
+    CHECK(replayed_forget->forget == forgotten->forget);
+    auto same_command = store.forget(make_forget(m1, "other reason", 70));
+    REQUIRE_FALSE(same_command);
+    CHECK(same_command.error().code == "memory.identity_conflict");
+    auto again = store.forget(make_forget(m1, "again", 71));
+    REQUIRE_FALSE(again);
+    CHECK(again.error().code == "memory.forget_conflict");
+    auto missing = store.forget(make_forget(test_id<MemoryId>(0, 99), "missing", 72));
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error().code == "memory.not_found");
+    auto no_evidence = store.get_forget(scope, m2);
+    REQUIRE_FALSE(no_evidence);
+    CHECK(no_evidence.error().code == "memory.forget_not_found");
+
+    auto kept = store.get({scope, m1});
+    REQUIRE(kept);
+    CHECK(kept->retention_state == MemoryRetentionState::forgotten);
+    CHECK(kept->effective_content == "alpha copper");
+    auto without_forgotten = store.recall(query_for(scope, "copper"));
+    REQUIRE(without_forgotten);
+    CHECK(without_forgotten->hits.size() == 2);
+    auto alpha = store.recall(query_for(scope, "alpha"));
+    REQUIRE(alpha);
+    CHECK(alpha->hits.empty());
+
+    auto revived = store.put_revision(put_request(scope, m1, 1, "revived", 73));
+    REQUIRE_FALSE(revived);
+    CHECK(revived.error().code == "memory.forgotten_terminal");
+    auto restore_review =
+        store.review(review_request(scope, m1, 1, 0, MemoryOverlayOp::Restore, "",
+                                    0.0, MemoryId{}, 74));
+    REQUIRE_FALSE(restore_review);
+    CHECK(restore_review.error().code == "memory.forgotten_terminal");
+    auto legacy = store.bind_legacy(bind_request(scope, fingerprint(0x91), m1, 1, 75));
+    REQUIRE_FALSE(legacy);
+    CHECK(legacy.error().code == "memory.forgotten_terminal");
+    auto merge_into =
+        store.review(review_request(scope, m2, 1, 0, MemoryOverlayOp::Merge, "", 0.0,
+                                    m1, 76));
+    REQUIRE_FALSE(merge_into);
+    CHECK(merge_into.error().code == "memory.forgotten_terminal");
+
+    auto rebuilt = store.rebuild_scope(scope);
+    REQUIRE(rebuilt);
+    CHECK(rebuilt->rebuilt_records == 3);
+    CHECK(rebuilt->active_docs == 2);
+    auto after_rebuild = store.recall(query_for(scope, "copper"));
+    REQUIRE(after_rebuild);
+    CHECK(after_rebuild->hits.size() == 2);
+
+    auto restricted = store.set_retention(make_set(100, 42));
+    REQUIRE(restricted);
+    CHECK(restricted->policy.revision == 3);
+    now = 1300;
+    auto expired_again = store.get({scope, m2});
+    REQUIRE(expired_again);
+    CHECK(expired_again->retention_state == MemoryRetentionState::expired);
+    auto forget_expired = store.forget(make_forget(m2, "", 77));
+    REQUIRE(forget_expired);
+    CHECK(forget_expired->forget.reason.empty());
+    auto forgotten_again = store.get({scope, m2});
+    REQUIRE(forgotten_again);
+    CHECK(forgotten_again->retention_state == MemoryRetentionState::forgotten);
+}

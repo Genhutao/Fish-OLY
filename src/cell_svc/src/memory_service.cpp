@@ -42,6 +42,14 @@ MemoryReviewOutcome memory_unavailable_review() {
     return cell::NotCommitted{err("memory.unavailable", "memory service is not configured")};
 }
 
+MemoryRetentionOutcome memory_unavailable_retention() {
+    return cell::NotCommitted{err("memory.unavailable", "memory service is not configured")};
+}
+
+MemoryForgetOutcome memory_unavailable_forget() {
+    return cell::NotCommitted{err("memory.unavailable", "memory service is not configured")};
+}
+
 } // namespace
 
 MemoryPutOutcome execute_put_memory(const CellServiceOptions& options,
@@ -102,6 +110,79 @@ MemoryReviewOutcome execute_review_memory(const CellServiceOptions& options,
         return cell::UnknownCommit{store_request.identity.key, result.error()};
     }
     return cell::NotCommitted{result.error()};
+}
+
+MemoryRetentionOutcome execute_set_memory_retention(
+    const CellServiceOptions& options, const SetMemoryRetentionRequest& request) {
+    if (!options.memory_store) return memory_unavailable_retention();
+    if (!memory::validate_memory_scope(request.scope) || request.command.is_nil()) {
+        return cell::NotCommitted{err("memory.invalid_command",
+                                      "invalid scope or command identity")};
+    }
+    auto identity = issue_memory_identity(options, request.scope,
+                                          memory::memory_retention_set_action,
+                                          request.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+    memory::MemorySetRetentionRequest store_request;
+    store_request.scope = request.scope;
+    store_request.retention_ms = request.retention_ms;
+    store_request.identity = *identity;
+    auto digest = memory::digest_memory_set_retention(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    auto result = options.memory_store->set_retention(store_request);
+    if (result) return std::move(*result);
+    if (result.error().code == "memory.commit_unknown") {
+        return cell::UnknownCommit{store_request.identity.key, result.error()};
+    }
+    return cell::NotCommitted{result.error()};
+}
+
+MemoryForgetOutcome execute_forget_memory(const CellServiceOptions& options,
+                                          const ForgetMemoryRequest& request) {
+    if (!options.memory_store) return memory_unavailable_forget();
+    if (!memory::validate_memory_scope(request.scope) || request.memory.is_nil() ||
+        request.command.is_nil()) {
+        return cell::NotCommitted{err("memory.invalid_command",
+                                      "invalid scope, memory or command identity")};
+    }
+    auto identity = issue_memory_identity(options, request.scope,
+                                          memory::memory_forget_action, request.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+    memory::MemoryForgetRequest store_request;
+    store_request.scope = request.scope;
+    store_request.memory = request.memory;
+    store_request.reason = request.reason;
+    store_request.identity = *identity;
+    auto digest = memory::digest_memory_forget(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    auto result = options.memory_store->forget(store_request);
+    if (result) return std::move(*result);
+    if (result.error().code == "memory.commit_unknown") {
+        return cell::UnknownCommit{store_request.identity.key, result.error()};
+    }
+    return cell::NotCommitted{result.error()};
+}
+
+Result<memory::MemoryRetentionPolicyView> read_memory_retention(
+    const CellServiceOptions& options, const memory::MemoryScope& scope) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    return options.memory_store->get_retention(scope);
+}
+
+Result<memory::MemoryForgetView> read_memory_forget(
+    const CellServiceOptions& options, const memory::MemoryScope& scope,
+    memory::MemoryId memory) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    if (!memory::validate_memory_scope(scope) || memory.is_nil()) {
+        return unexpected(err("memory.invalid_memory", "invalid scope or memory identity"));
+    }
+    return options.memory_store->get_forget(scope, memory);
 }
 
 Result<memory::MemoryRecordView> read_memory(const CellServiceOptions& options,

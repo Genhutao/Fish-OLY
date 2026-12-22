@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=32', sql)
-        self.assertIn("candidate='0032_timeline_retention'", sql)
-        self.assertIn('role provisioning requires migration 32', sql)
+        self.assertIn('version=33', sql)
+        self.assertIn("candidate='0033_memory_forget'", sql)
+        self.assertIn('role provisioning requires migration 33', sql)
+        self.assertNotIn('requires migration 32', sql)
         self.assertNotIn('requires migration 31', sql)
         self.assertNotIn('requires migration 28', sql)
         self.assertNotIn('requires migration 27', sql)
@@ -97,7 +98,8 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-32 OLY cell schema', r.__doc__)
+        self.assertIn('migration-33 OLY cell schema', r.__doc__)
+        self.assertIn('Memory retention policy revisions and forget markers are', r.__doc__)
         self.assertIn('world batch receipts and per-session outcome rows are append-only',
                       r.__doc__)
         self.assertIn('neither new batch table receives DELETE', r.__doc__)
@@ -199,6 +201,8 @@ class UnitTests(unittest.TestCase):
             self.assertNotIn(f'oly_cell."{table}"', sql)
         self.assertIn('Scene message', r.__doc__)
         self.assertIn('moderation events and retention policies are append-only', r.__doc__)
+        self.assertIn('memory_scope_retention_policies', r.MEMORY_APPEND_ONLY_TABLES)
+        self.assertIn('memory_forgets', r.MEMORY_APPEND_ONLY_TABLES)
         self.assertIn('injections, recalls and command receipts are append-only',
                       r.__doc__)
         self.assertIn('all six director tables never receive DELETE', r.__doc__)
@@ -338,6 +342,10 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scope_retention_policies', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scope_retention_policies', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_forgets', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_forgets', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'UPDATE') OR
@@ -460,6 +468,10 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.memory_commands', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.memory_commands', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_scope_retention_policies', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_scope_retention_policies', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_forgets', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_forgets', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.memory_revisions', 'TRUNCATE') OR
        has_table_privilege(current_user, 'oly_cell.memory_heads', 'TRUNCATE') THEN
         RAISE EXCEPTION 'unexpected destructive or grant privilege'; END IF;
@@ -552,6 +564,8 @@ SELECT count(*) FROM oly_cell.memory_revisions;
 SELECT count(*) FROM oly_cell.memory_overlays;
 SELECT count(*) FROM oly_cell.memory_legacy_bindings;
 SELECT count(*) FROM oly_cell.memory_commands;
+SELECT count(*) FROM oly_cell.memory_scope_retention_policies;
+SELECT count(*) FROM oly_cell.memory_forgets;
 SELECT count(*) FROM oly_cell.memory_search_docs;
 SELECT count(*) FROM oly_cell.memory_search_terms;
 SELECT count(*) FROM oly_cell.memory_entities;
@@ -565,6 +579,8 @@ INSERT INTO oly_cell.memory_revisions SELECT * FROM oly_cell.memory_revisions WH
 INSERT INTO oly_cell.memory_overlays SELECT * FROM oly_cell.memory_overlays WHERE false;
 INSERT INTO oly_cell.memory_legacy_bindings SELECT * FROM oly_cell.memory_legacy_bindings WHERE false;
 INSERT INTO oly_cell.memory_commands SELECT * FROM oly_cell.memory_commands WHERE false;
+INSERT INTO oly_cell.memory_scope_retention_policies SELECT * FROM oly_cell.memory_scope_retention_policies WHERE false;
+INSERT INTO oly_cell.memory_forgets SELECT * FROM oly_cell.memory_forgets WHERE false;
 UPDATE oly_cell.memory_search_docs SET updated_at_ms = updated_at_ms WHERE false;
 INSERT INTO oly_cell.memory_search_docs SELECT * FROM oly_cell.memory_search_docs WHERE false;
 DELETE FROM oly_cell.memory_search_docs WHERE false;
@@ -676,6 +692,12 @@ UPDATE oly_cell.entitlement_role_translations SET status = status WHERE false;
                 "DELETE FROM oly_cell.memory_commands WHERE false;",
                 "UPDATE oly_cell.memory_commands SET action = action WHERE false;",
                 "TRUNCATE oly_cell.memory_commands;",
+                "DELETE FROM oly_cell.memory_scope_retention_policies WHERE false;",
+                "UPDATE oly_cell.memory_scope_retention_policies SET retention_ms = retention_ms WHERE false;",
+                "TRUNCATE oly_cell.memory_scope_retention_policies;",
+                "DELETE FROM oly_cell.memory_forgets WHERE false;",
+                "UPDATE oly_cell.memory_forgets SET reason = reason WHERE false;",
+                "TRUNCATE oly_cell.memory_forgets;",
                 "DELETE FROM oly_cell.budget_periods WHERE false;",
                 "DELETE FROM oly_cell.budget_nodes WHERE false;",
                 "DELETE FROM oly_cell.budget_entries WHERE false;",
@@ -901,6 +923,10 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.memory_legacy_bindings', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_commands', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scope_retention_policies', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_scope_retention_policies', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_forgets', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_forgets', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_search_docs', 'UPDATE') OR

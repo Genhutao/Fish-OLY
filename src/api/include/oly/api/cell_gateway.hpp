@@ -376,9 +376,24 @@ struct CellMemoryGetRequest {
     memory::MemoryScope scope;
     oly::MemoryId memory;
 };
+struct CellMemoryRetentionRequest {
+    memory::MemoryScope scope;
+    std::int64_t retention_ms{0};
+    oly::CommandId command;
+};
+struct CellMemoryForgetRequest {
+    memory::MemoryScope scope;
+    oly::MemoryId memory;
+    std::string reason;
+    oly::CommandId command;
+};
 using CellMemoryPutOutcome = std::variant<memory::MemoryRevisionResult,
                                           cell::NotCommitted, cell::UnknownCommit>;
 using CellMemoryReviewOutcome = std::variant<memory::MemoryReviewResult,
+                                             cell::NotCommitted, cell::UnknownCommit>;
+using CellMemoryRetentionOutcome = std::variant<memory::MemoryRetentionResult,
+                                                cell::NotCommitted, cell::UnknownCommit>;
+using CellMemoryForgetOutcome = std::variant<memory::MemoryForgetResult,
                                              cell::NotCommitted, cell::UnknownCommit>;
 
 // ── F4 tenant budget slice ───────────────────────────────────────────────
@@ -1328,6 +1343,24 @@ public:
     virtual Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest&) {
         return unexpected(err("cell.unsupported", "memory explain is not supported"));
+    }
+    virtual CellMemoryRetentionOutcome set_memory_retention(
+        const CellMemoryRetentionRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "memory retention policy writes are not supported")};
+    }
+    virtual Result<memory::MemoryRetentionPolicyView> get_memory_retention(
+        const memory::MemoryScope&) {
+        return unexpected(
+            err("cell.unsupported", "memory retention policy reads are not supported"));
+    }
+    virtual CellMemoryForgetOutcome forget_memory(const CellMemoryForgetRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "memory forget is not supported")};
+    }
+    virtual Result<memory::MemoryForgetView> get_memory_forget(const memory::MemoryScope&,
+                                                                oly::MemoryId) {
+        return unexpected(
+            err("cell.unsupported", "memory forget evidence reads are not supported"));
     }
     // Optional F4 tenant budget port (appended after the F3 surface). Every method is
     // optional so existing adapters keep compiling; unsupported implementations fail

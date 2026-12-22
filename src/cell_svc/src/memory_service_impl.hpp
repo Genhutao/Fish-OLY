@@ -16,5 +16,14 @@ Result<memory::MemoryRecallResult> recall_memory(
     const CellServiceOptions& options, const memory::MemoryRecallRequest& request);
 Result<memory::MemoryExplainResult> explain_memory(
     const CellServiceOptions& options, const memory::MemoryRecallRequest& request);
+MemoryRetentionOutcome execute_set_memory_retention(
+    const CellServiceOptions& options, const SetMemoryRetentionRequest& request);
+MemoryForgetOutcome execute_forget_memory(const CellServiceOptions& options,
+                                          const ForgetMemoryRequest& request);
+Result<memory::MemoryRetentionPolicyView> read_memory_retention(
+    const CellServiceOptions& options, const memory::MemoryScope& scope);
+Result<memory::MemoryForgetView> read_memory_forget(
+    const CellServiceOptions& options, const memory::MemoryScope& scope,
+    memory::MemoryId memory);
 
 } // namespace oly::cell_svc::detail

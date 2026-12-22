@@ -6,6 +6,7 @@
 
 #include "oly/memory/scoped_memory.hpp"
 
+#include <functional>
 #include <memory>
 
 namespace oly::memory {
@@ -22,6 +23,18 @@ public:
     virtual Result<MemoryReviewResult> review(const MemoryReviewRequest& request) = 0;
     virtual Result<MemoryLegacyBindingResult> bind_legacy(
         const MemoryLegacyBindRequest& request) = 0;
+
+    // Append-only scope retention policy and irreversible terminal forget.
+    // set_retention/get_retention are idempotent per command; forget rejects any
+    // later write or re-forget with a conflicting command. Same command + digest
+    // replays the original result with replayed=true.
+    virtual Result<MemoryRetentionResult> set_retention(
+        const MemorySetRetentionRequest& request) = 0;
+    virtual Result<MemoryRetentionPolicyView> get_retention(
+        const MemoryScope& scope) = 0;
+    virtual Result<MemoryForgetResult> forget(const MemoryForgetRequest& request) = 0;
+    virtual Result<MemoryForgetView> get_forget(const MemoryScope& scope,
+                                                MemoryId memory) = 0;
 
     // Exact full 32-byte fingerprint resolution only; never prefix matching.
     virtual Result<MemoryLegacyBindingResult> resolve_legacy(
@@ -42,6 +55,9 @@ public:
 class InMemoryScopedMemoryStore final : public ScopedMemoryStore {
 public:
     InMemoryScopedMemoryStore();
+    // Reference stores use the injected millisecond clock for policy expiry and
+    // retention/forget timestamps; default follows system_clock.
+    explicit InMemoryScopedMemoryStore(std::function<std::int64_t()> clock_ms);
     ~InMemoryScopedMemoryStore() override;
 
     InMemoryScopedMemoryStore(const InMemoryScopedMemoryStore&) = delete;
@@ -52,6 +68,12 @@ public:
     Result<MemoryReviewResult> review(const MemoryReviewRequest& request) override;
     Result<MemoryLegacyBindingResult> bind_legacy(
         const MemoryLegacyBindRequest& request) override;
+    Result<MemoryRetentionResult> set_retention(
+        const MemorySetRetentionRequest& request) override;
+    Result<MemoryRetentionPolicyView> get_retention(const MemoryScope& scope) override;
+    Result<MemoryForgetResult> forget(const MemoryForgetRequest& request) override;
+    Result<MemoryForgetView> get_forget(const MemoryScope& scope,
+                                        MemoryId memory) override;
     Result<MemoryLegacyBindingResult> resolve_legacy(
         const MemoryLegacyResolveRequest& request) override;
     Result<MemoryRecordView> get(const MemoryGetRequest& request) override;

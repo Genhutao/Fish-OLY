@@ -12,6 +12,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 
 using namespace oly;
 using namespace oly::test;
@@ -375,4 +377,202 @@ TEST_CASE("F3 memory HTTP scopes, revisions, overlays and explain share authorit
     const auto other_session = api.memories_path("/" + memory) +
                                api.scoped_query(persona, api.session_b.str());
     require_error(api.get(other_session, "mem-a-read"), 404, "memory.not_found");
+}
+
+
+TEST_CASE("F3 memory HTTP retention policies expire recall and forget is terminal",
+          "[integration][api][cell][memory]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL memory HTTP e2e skipped");
+    MemoryApiFixture api{*pg};
+    const auto persona = api.persona_a.str();
+    const auto session = api.session_a.str();
+    const auto m1 = api.memory;
+    const auto m2 = pg->next_id<MemoryId>();
+    const auto missing = pg->next_id<MemoryId>();
+    const auto governance_path = api.memories_path("/governance") +
+                                 api.scoped_query(persona, session);
+    const auto retention_path = api.memories_path("/governance/retention");
+    const auto scoped = api.scoped_query(persona, session);
+
+    require_error(api.get(governance_path, "mem-a-reply"), 403, "insufficient_scope");
+    const auto default_policy = body_at(api.get(governance_path, "mem-a-read"), 200);
+    CHECK(jstr(default_policy.at("state")) == "ok");
+    CHECK(number(default_policy.at("revision")) == 0);
+    CHECK(number(default_policy.at("retention_ms")) == 0);
+    CHECK(default_policy.at("updated_by").is_null());
+    CHECK(default_policy.at("command").is_null());
+    CHECK(number(default_policy.at("updated_at_ms")) == 0);
+
+    body_at(api.post(api.memories_path(),
+                     api.put_body(m1, pg->next_id<CommandId>(), "copper alpha secret"),
+                     "mem-a-reply"),
+            201);
+    body_at(api.post(api.memories_path(),
+                     api.put_body(m2, pg->next_id<CommandId>(), "copper beta secret"),
+                     "mem-a-reply"),
+            201);
+    const auto initial_view = body_at(api.get(api.memories_path("/" + m1.str()) + scoped,
+                                              "mem-a-read"),
+                                      200);
+    CHECK(jstr(initial_view.at("retention_state")) == "retained");
+
+    bj::object missing_retention{{"persona", persona}, {"session", session},
+                                 {"command", pg->next_id<CommandId>().str()}};
+    require_error(api.post(retention_path, missing_retention, "mem-a-reply"), 400,
+                  "validation_failed");
+    bj::object bad_retention{{"persona", persona}, {"session", session},
+                             {"command", pg->next_id<CommandId>().str()},
+                             {"retention_ms", 99}};
+    require_error(api.post(retention_path, bad_retention, "mem-a-reply"), 400,
+                  "validation_failed");
+    const auto retention_cmd = pg->next_id<CommandId>();
+    bj::object retention_body{{"persona", persona}, {"session", session},
+                              {"command", retention_cmd.str()},
+                              {"retention_ms", 60000}};
+    require_error(api.post(retention_path, retention_body, "mem-a-read"), 403,
+                  "insufficient_scope");
+    const auto set_policy = body_at(api.post(retention_path, retention_body, "mem-a-reply"),
+                                    201);
+    CHECK(jstr(set_policy.at("state")) == "retention_set");
+    CHECK_FALSE(set_policy.at("replayed").as_bool());
+    CHECK(number(set_policy.at("revision")) == 1);
+    CHECK(number(set_policy.at("retention_ms")) == 60000);
+    CHECK(jstr(set_policy.at("updated_by")) == api.owner_a.str());
+    CHECK(jstr(set_policy.at("command")) == retention_cmd.str());
+    CHECK(number(set_policy.at("updated_at_ms")) > 0);
+    const auto replay_policy =
+        body_at(api.post(retention_path, retention_body, "mem-a-reply"), 200);
+    CHECK(replay_policy.at("replayed").as_bool());
+    CHECK(number(replay_policy.at("revision")) == 1);
+    auto changed_policy = retention_body;
+    changed_policy["retention_ms"] = 0;
+    require_error(api.post(retention_path, changed_policy, "mem-a-reply"), 409,
+                  "memory.identity_conflict");
+    const auto fetched_policy = body_at(api.get(governance_path, "mem-a-read"), 200);
+    CHECK(number(fetched_policy.at("revision")) == 1);
+    CHECK(number(fetched_policy.at("retention_ms")) == 60000);
+
+    // Set a short window, let the recorded revision age past it, and verify ordinary
+    // read paths hide it while exact get still reports the expired audit state.
+    const auto short_cmd = pg->next_id<CommandId>();
+    bj::object short_policy{{"persona", persona}, {"session", session},
+                            {"command", short_cmd.str()}, {"retention_ms", 150}};
+    const auto short_set =
+        body_at(api.post(retention_path, short_policy, "mem-a-reply"), 201);
+    CHECK(number(short_set.at("revision")) == 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    const auto expired_view =
+        body_at(api.get(api.memories_path("/" + m1.str()) + scoped, "mem-a-read"), 200);
+    CHECK(jstr(expired_view.at("retention_state")) == "expired");
+    const auto expired_recall = body_at(
+        api.get(api.memories_path("/recall") + api.scoped_query(persona, session,
+                                                                "q=copper"),
+                "mem-a-read"),
+        200);
+    CHECK(expired_recall.at("hits").as_array().empty());
+    const auto expired_explain = body_at(
+        api.get(api.memories_path("/explain") + api.scoped_query(persona, session,
+                                                                 "q=copper"),
+                "mem-a-read"),
+        200);
+    CHECK(expired_explain.at("recall").as_object().at("hits").as_array().empty());
+
+    const auto clear_policy_cmd = pg->next_id<CommandId>();
+    bj::object clear_policy{{"persona", persona}, {"session", session},
+                            {"command", clear_policy_cmd.str()}, {"retention_ms", 0}};
+    const auto cleared =
+        body_at(api.post(retention_path, clear_policy, "mem-a-reply"), 201);
+    CHECK(number(cleared.at("revision")) == 3);
+    const auto restored_recall = body_at(
+        api.get(api.memories_path("/recall") + api.scoped_query(persona, session,
+                                                                "q=copper"),
+                "mem-a-read"),
+        200);
+    REQUIRE(restored_recall.at("hits").as_array().size() == 2);
+
+    const auto forget_path = api.memories_path("/" + m1.str() + "/forget");
+    const auto forget_cmd = pg->next_id<CommandId>();
+    bj::object forget_body{{"persona", persona}, {"session", session},
+                           {"command", forget_cmd.str()},
+                           {"reason", "user requested erasure"}};
+    require_error(api.post(forget_path, forget_body, "mem-a-read"), 403,
+                  "insufficient_scope");
+    require_error(api.post(forget_path, bj::object{{"persona", persona},
+                                                   {"session", session},
+                                                   {"reason", "missing command"}},
+                           "mem-a-reply"),
+                  400, "validation_failed");
+    const auto forgotten =
+        body_at(api.post(forget_path, forget_body, "mem-a-reply"), 201);
+    CHECK(jstr(forgotten.at("state")) == "forgotten");
+    CHECK_FALSE(forgotten.at("replayed").as_bool());
+    CHECK(jstr(forgotten.at("memory")) == m1.str());
+    CHECK(jstr(forgotten.at("reason")) == "user requested erasure");
+    CHECK(jstr(forgotten.at("actor")) == api.owner_a.str());
+    CHECK(jstr(forgotten.at("command")) == forget_cmd.str());
+    CHECK(number(forgotten.at("forgotten_at_ms")) > 0);
+    const auto replay_forget =
+        body_at(api.post(forget_path, forget_body, "mem-a-reply"), 200);
+    CHECK(replay_forget.at("replayed").as_bool());
+    CHECK(replay_forget.at("forgotten_at_ms") == forgotten.at("forgotten_at_ms"));
+    const auto evidence =
+        body_at(api.get(forget_path + scoped, "mem-a-read"), 200);
+    CHECK(jstr(evidence.at("state")) == "ok");
+    CHECK(jstr(evidence.at("reason")) == "user requested erasure");
+    require_error(api.get(api.memories_path("/" + m2.str() + "/forget") + scoped,
+                          "mem-a-read"),
+                  404, "memory.forget_not_found");
+    auto changed_forget = forget_body;
+    changed_forget["reason"] = "changed reason";
+    require_error(api.post(forget_path, changed_forget, "mem-a-reply"), 409,
+                  "memory.identity_conflict");
+    bj::object second_forget{{"persona", persona}, {"session", session},
+                             {"command", pg->next_id<CommandId>().str()}};
+    require_error(api.post(forget_path, second_forget, "mem-a-reply"), 409,
+                  "memory.forget_conflict");
+    require_error(api.post(api.memories_path("/" + missing.str() + "/forget"), second_forget,
+                           "mem-a-reply"),
+                  404, "memory.not_found");
+
+    const auto forgotten_view =
+        body_at(api.get(api.memories_path("/" + m1.str()) + scoped, "mem-a-read"), 200);
+    CHECK(jstr(forgotten_view.at("retention_state")) == "forgotten");
+    CHECK(jstr(forgotten_view.at("effective_content")) == "copper alpha secret");
+    const auto one_hit = body_at(
+        api.get(api.memories_path("/recall") + api.scoped_query(persona, session,
+                                                                "q=copper"),
+                "mem-a-read"),
+        200);
+    REQUIRE(one_hit.at("hits").as_array().size() == 1);
+    CHECK(jstr(one_hit.at("hits").as_array()[0].as_object().at("memory")) == m2.str());
+    const auto no_hit = body_at(
+        api.get(api.memories_path("/recall") + api.scoped_query(persona, session,
+                                                                "q=alpha"),
+                "mem-a-read"),
+        200);
+    CHECK(no_hit.at("hits").as_array().empty());
+
+    auto revive_body = api.put_body(m1, pg->next_id<CommandId>(), "revived content", 1);
+    require_error(api.post(api.memories_path(), revive_body, "mem-a-reply"), 409,
+                  "memory.forgotten_terminal");
+    const auto restore_body =
+        api.review_body(m1, pg->next_id<CommandId>(), "restore", 1, 0);
+    require_error(api.post(api.memories_path("/" + m1.str() + "/reviews"), restore_body,
+                           "mem-a-reply"),
+                  409, "memory.forgotten_terminal");
+    bj::object invalid_reason{{"persona", persona}, {"session", session},
+                              {"command", pg->next_id<CommandId>().str()},
+                              {"reason", "bad\nreason"}};
+    require_error(api.post(api.memories_path("/" + m2.str() + "/forget"), invalid_reason,
+                           "mem-a-reply"),
+                  400, "memory.invalid_reason");
+    const auto survivor_recall = body_at(
+        api.get(api.memories_path("/recall") + api.scoped_query(persona, session,
+                                                                "q=copper"),
+                "mem-a-read"),
+        200);
+    REQUIRE(survivor_recall.at("hits").as_array().size() == 1);
+    CHECK(jstr(survivor_recall.at("hits").as_array()[0].as_object().at("memory")) ==
+          m2.str());
 }

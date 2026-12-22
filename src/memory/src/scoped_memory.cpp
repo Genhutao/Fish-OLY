@@ -406,6 +406,15 @@ const char* memory_effective_state_name(MemoryEffectiveState state) noexcept {
     return "";
 }
 
+const char* memory_retention_state_name(MemoryRetentionState state) noexcept {
+    switch (state) {
+        case MemoryRetentionState::retained: return "retained";
+        case MemoryRetentionState::expired: return "expired";
+        case MemoryRetentionState::forgotten: return "forgotten";
+    }
+    return "";
+}
+
 MemoryEffectiveState effective_memory_state(const MemoryOverlayState& overlay) noexcept {
     if (overlay.merge_target.has_value()) return MemoryEffectiveState::merged;
     if (overlay.deleted) return MemoryEffectiveState::deleted;
@@ -489,6 +498,22 @@ Result<cell::RequestDigest> digest_memory_legacy_bind(
     add(canonical, "legacy_fingerprint", content_bytes(request.legacy_fingerprint));
     add(canonical, "memory", id_bytes(request.memory));
     add_u64(canonical, "candidate_revision", request.candidate_revision);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_memory_set_retention(
+    const MemorySetRetentionRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add_scope(canonical, request.scope);
+    add_u64(canonical, "retention_ms", static_cast<std::uint64_t>(request.retention_ms));
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_memory_forget(const MemoryForgetRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add_scope(canonical, request.scope);
+    add(canonical, "memory", id_bytes(request.memory));
+    add_text(canonical, "reason", request.reason);
     return cell::digest_request(request.identity.key, canonical);
 }
 
@@ -638,6 +663,79 @@ Result<void> validate_memory_legacy_bind_request(const MemoryLegacyBindRequest& 
         return unexpected(err("memory.identity_conflict", "digest mismatch"));
     }
     return {};
+}
+
+bool valid_memory_retention_ms(std::int64_t retention_ms) noexcept {
+    return retention_ms == 0 ||
+           (retention_ms >= min_scoped_memory_retention_ms &&
+            retention_ms <= max_scoped_memory_retention_ms);
+}
+
+Result<void> validate_memory_retention_reason(std::string_view reason) {
+    if (reason.size() > max_scoped_memory_forget_reason_bytes || !valid_utf8(reason)) {
+        return unexpected(err("memory.invalid_reason",
+                              "reason must be <=200 bytes of valid UTF-8"));
+    }
+    for (const char ch : reason) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7f) {
+            return unexpected(err("memory.invalid_reason",
+                                  "reason must not contain control characters"));
+        }
+    }
+    return {};
+}
+
+Result<void> validate_memory_set_retention_request(
+    const MemorySetRetentionRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (!valid_memory_retention_ms(request.retention_ms)) {
+        return unexpected(err("memory.invalid_retention",
+                              "retention_ms must be 0 or 100..315360000000"));
+    }
+    auto identity = validate_memory_mutation_identity(request.scope, request.identity,
+                                                       memory_retention_set_action);
+    if (!identity) return identity;
+    auto digest = digest_memory_set_retention(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "digest mismatch"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_forget_request(const MemoryForgetRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (request.memory.is_nil()) {
+        return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
+    }
+    auto reason = validate_memory_retention_reason(request.reason);
+    if (!reason) return reason;
+    auto identity = validate_memory_mutation_identity(request.scope, request.identity,
+                                                       memory_forget_action);
+    if (!identity) return identity;
+    auto digest = digest_memory_forget(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "digest mismatch"));
+    }
+    return {};
+}
+
+MemoryRetentionState compute_memory_retention_state(bool forgotten,
+                                                    std::int64_t retention_ms,
+                                                    std::int64_t recorded_at_ms,
+                                                    std::int64_t now_ms) noexcept {
+    if (forgotten) return MemoryRetentionState::forgotten;
+    if (retention_ms <= 0 || now_ms < recorded_at_ms) {
+        return MemoryRetentionState::retained;
+    }
+    if (now_ms - recorded_at_ms >= retention_ms) {
+        return MemoryRetentionState::expired;
+    }
+    return MemoryRetentionState::retained;
 }
 
 Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) {

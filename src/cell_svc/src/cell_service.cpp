@@ -846,6 +846,25 @@ MemoryReviewOutcome CellService::review_memory(const ReviewMemoryRequest& reques
     return detail::execute_review_memory(impl_->options, request);
 }
 
+MemoryRetentionOutcome CellService::set_memory_retention(
+    const SetMemoryRetentionRequest& request) {
+    return detail::execute_set_memory_retention(impl_->options, request);
+}
+
+MemoryForgetOutcome CellService::forget_memory(const ForgetMemoryRequest& request) {
+    return detail::execute_forget_memory(impl_->options, request);
+}
+
+Result<memory::MemoryRetentionPolicyView> CellService::get_memory_retention(
+    const GetMemoryRetentionRequest& request) {
+    return detail::read_memory_retention(impl_->options, request.scope);
+}
+
+Result<memory::MemoryForgetView> CellService::get_memory_forget(
+    const GetMemoryForgetRequest& request) {
+    return detail::read_memory_forget(impl_->options, request.scope, request.memory);
+}
+
 Result<memory::MemoryRecordView> CellService::get_memory(const GetMemoryRequest& request) {
     return detail::read_memory(impl_->options, request);
 }

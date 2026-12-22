@@ -311,6 +311,12 @@ public:
     // candidate/overlay revisions. Reads enforce the complete owner/privacy scope.
     MemoryPutOutcome put_memory_revision(const PutMemoryRevisionRequest& request);
     MemoryReviewOutcome review_memory(const ReviewMemoryRequest& request);
+    MemoryRetentionOutcome set_memory_retention(const SetMemoryRetentionRequest& request);
+    MemoryForgetOutcome forget_memory(const ForgetMemoryRequest& request);
+    Result<memory::MemoryRetentionPolicyView> get_memory_retention(
+        const GetMemoryRetentionRequest& request);
+    Result<memory::MemoryForgetView> get_memory_forget(
+        const GetMemoryForgetRequest& request);
     Result<memory::MemoryRecordView> get_memory(const GetMemoryRequest& request);
     Result<memory::MemoryRecallResult> recall_memory(
         const memory::MemoryRecallRequest& request);

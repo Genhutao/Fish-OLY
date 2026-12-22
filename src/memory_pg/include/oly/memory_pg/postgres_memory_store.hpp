@@ -40,6 +40,14 @@ public:
         const memory::MemoryReviewRequest& request) override;
     Result<memory::MemoryLegacyBindingResult> bind_legacy(
         const memory::MemoryLegacyBindRequest& request) override;
+    Result<memory::MemoryRetentionResult> set_retention(
+        const memory::MemorySetRetentionRequest& request) override;
+    Result<memory::MemoryRetentionPolicyView> get_retention(
+        const memory::MemoryScope& scope) override;
+    Result<memory::MemoryForgetResult> forget(
+        const memory::MemoryForgetRequest& request) override;
+    Result<memory::MemoryForgetView> get_forget(const memory::MemoryScope& scope,
+                                                oly::MemoryId memory) override;
     Result<memory::MemoryLegacyBindingResult> resolve_legacy(
         const memory::MemoryLegacyResolveRequest& request) override;
     Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest& request) override;

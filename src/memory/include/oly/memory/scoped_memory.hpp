@@ -31,6 +31,13 @@ using oly::MemoryId;
 inline constexpr const char* memory_revision_put_action = "memory.revision.put";
 inline constexpr const char* memory_review_action = "memory.review";
 inline constexpr const char* memory_legacy_bind_action = "memory.legacy.bind";
+inline constexpr const char* memory_retention_set_action = "memory.retention.set";
+inline constexpr const char* memory_forget_action = "memory.forget";
+
+inline constexpr std::int64_t min_scoped_memory_retention_ms = 100;
+inline constexpr std::int64_t max_scoped_memory_retention_ms =
+    10ll * 365 * 24 * 3600 * 1000;
+inline constexpr std::size_t max_scoped_memory_forget_reason_bytes = 200;
 
 inline constexpr std::uint32_t memory_index_version = 1;
 inline constexpr std::size_t max_scoped_memory_content = 65536;
@@ -103,6 +110,15 @@ std::optional<MemoryOverlayOp> memory_overlay_op_from_name(std::string_view name
 
 enum class MemoryEffectiveState : std::uint8_t { active = 1, deleted = 2, merged = 3 };
 const char* memory_effective_state_name(MemoryEffectiveState state) noexcept;
+
+// Read-time retention classification computed from the authoritative forget
+// marker and the latest scope retention policy. It never mutates folded state.
+enum class MemoryRetentionState : std::uint8_t {
+    retained = 1,
+    expired = 2,
+    forgotten = 3,
+};
+const char* memory_retention_state_name(MemoryRetentionState state) noexcept;
 
 // Folded overlay state at a head; every overlay op appends a new revision history
 // row and records the candidate revision it was based on.
@@ -214,6 +230,63 @@ struct MemoryGetRequest {
     MemoryId memory;
 };
 
+// Append-only scope retention policy revision. A zero revision is the implicit
+// default (retention_ms = 0, expiry disabled) and is never materialized.
+struct MemorySetRetentionRequest {
+    MemoryScope scope;
+    std::int64_t retention_ms{0};
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+struct MemoryRetentionPolicyView {
+    MemoryScope scope;
+    std::uint64_t revision{};
+    std::int64_t retention_ms{0};
+    PrincipalId updated_by;
+    CommandId command;
+    std::int64_t updated_at_ms{};
+
+    friend bool operator==(const MemoryRetentionPolicyView&,
+                           const MemoryRetentionPolicyView&) = default;
+};
+
+struct MemoryRetentionResult {
+    MemoryRetentionPolicyView policy;
+    bool replayed{false};
+
+    friend bool operator==(const MemoryRetentionResult&, const MemoryRetentionResult&) = default;
+};
+
+// Irreversible terminal forget marker for one memory. The authority rows stay as
+// audit evidence without disclosure through ordinary recall; no later write or
+// restore can revive the memory.
+struct MemoryForgetRequest {
+    MemoryScope scope;
+    MemoryId memory;
+    std::string reason;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+struct MemoryForgetView {
+    MemoryScope scope;
+    MemoryId memory;
+    std::string reason;
+    PrincipalId actor;
+    CommandId command;
+    std::int64_t forgotten_at_ms{};
+
+    friend bool operator==(const MemoryForgetView&, const MemoryForgetView&) = default;
+};
+
+struct MemoryForgetResult {
+    MemoryForgetView forget;
+    bool replayed{false};
+
+    friend bool operator==(const MemoryForgetResult&, const MemoryForgetResult&) = default;
+};
+
 struct MemoryRecordView {
     MemoryScope scope;
     MemoryId memory;
@@ -225,6 +298,8 @@ struct MemoryRecordView {
     // Overlay importance if pinned, otherwise candidate importance (pre-decay).
     double effective_importance{};
     bool reviewed{false};
+    // Forget wins over expiry; policy expiry is evaluated against database time.
+    MemoryRetentionState retention_state{MemoryRetentionState::retained};
 
     friend bool operator==(const MemoryRecordView&, const MemoryRecordView&) = default;
 };
@@ -295,6 +370,7 @@ struct MemoryQueryStats {
     std::uint64_t rejected_hidden{};
     std::uint64_t rejected_temporal{};
     std::uint64_t rejected_structure{};
+    std::uint64_t rejected_retention{};
     bool truncated{false};
 
     friend bool operator==(const MemoryQueryStats&, const MemoryQueryStats&) = default;
@@ -348,11 +424,28 @@ Result<cell::RequestDigest> digest_memory_put_revision(const MemoryPutRevisionRe
 Result<cell::RequestDigest> digest_memory_review(const MemoryReviewRequest& request);
 Result<cell::RequestDigest> digest_memory_legacy_bind(
     const MemoryLegacyBindRequest& request);
+Result<cell::RequestDigest> digest_memory_set_retention(
+    const MemorySetRetentionRequest& request);
+Result<cell::RequestDigest> digest_memory_forget(const MemoryForgetRequest& request);
 
 Result<void> validate_memory_put_revision_request(const MemoryPutRevisionRequest& request);
 Result<void> validate_memory_review_request(const MemoryReviewRequest& request);
 Result<void> validate_memory_legacy_bind_request(const MemoryLegacyBindRequest& request);
+Result<void> validate_memory_set_retention_request(
+    const MemorySetRetentionRequest& request);
+Result<void> validate_memory_forget_request(const MemoryForgetRequest& request);
 Result<void> validate_memory_recall_request(const MemoryRecallRequest& request);
+Result<void> validate_memory_retention_reason(std::string_view reason);
+bool valid_memory_retention_ms(std::int64_t retention_ms) noexcept;
+
+// Deterministic read-time retention classification shared by the in-memory
+// reference store and PostgreSQL. Forgotten always wins; otherwise a positive
+// retention window expires a record once database/clock time has advanced by at
+// least retention_ms past its latest candidate recorded_at_ms.
+MemoryRetentionState compute_memory_retention_state(bool forgotten,
+                                                    std::int64_t retention_ms,
+                                                    std::int64_t recorded_at_ms,
+                                                    std::int64_t now_ms) noexcept;
 
 // Applies one validated overlay operation to the previous folded state.
 Result<MemoryOverlayState> fold_memory_overlay(const MemoryOverlayState& current,

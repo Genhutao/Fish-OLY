@@ -5,6 +5,7 @@
 #include "oly/memory/scoped_memory_store.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -50,7 +51,24 @@ struct LegacyTargetKey {
 struct AuthorityRecord {
     std::map<std::uint64_t, MemoryRevisionInput> revisions;
     std::uint64_t latest_revision{};
+    std::int64_t recorded_at_ms{};
     MemoryOverlayState overlay;
+};
+
+struct PolicyRecord {
+    std::uint64_t revision{};
+    std::int64_t retention_ms{};
+    PrincipalId actor;
+    CommandId command;
+    std::uint32_t digest_version{};
+    ContentId digest_hash;
+    std::int64_t created_at_ms{};
+};
+
+struct ForgetRecord {
+    MemoryForgetView view;
+    std::uint32_t digest_version{};
+    ContentId digest_hash;
 };
 
 struct Receipt {
@@ -146,12 +164,78 @@ bool structure_filter_present(const MemoryRecallRequest& request) {
 } // namespace
 
 struct InMemoryScopedMemoryStore::Impl {
+    explicit Impl(std::function<std::int64_t()> clock_ms)
+        : clock(std::move(clock_ms)) {}
+
+    bool forgotten(const MemoryScope& scope, MemoryId memory) const {
+        return forgets.contains(RecordKey{scope, memory});
+    }
+
+    std::int64_t latest_retention_ms(const MemoryScope& scope) const {
+        const auto it = policies.find(scope);
+        if (it == policies.end() || it->second.empty()) return 0;
+        return it->second.back().retention_ms;
+    }
+
+    MemoryRetentionState retention_state(const MemoryScope& scope, MemoryId memory) const {
+        if (forgotten(scope, memory)) return MemoryRetentionState::forgotten;
+        const auto record_it = records.find(RecordKey{scope, memory});
+        if (record_it == records.end()) return MemoryRetentionState::retained;
+        return compute_memory_retention_state(false, latest_retention_ms(scope),
+                                              record_it->second.recorded_at_ms, clock());
+    }
+
+    MemoryRetentionPolicyView policy_view(const MemoryScope& scope,
+                                          const PolicyRecord* record) const {
+        MemoryRetentionPolicyView view;
+        view.scope = scope;
+        if (record != nullptr) {
+            view.revision = record->revision;
+            view.retention_ms = record->retention_ms;
+            view.updated_by = record->actor;
+            view.command = record->command;
+            view.updated_at_ms = record->created_at_ms;
+        }
+        return view;
+    }
+
+    static bool valid_policy_digest(const PolicyRecord& record,
+                                    const cell::RequestDigest& digest) {
+        return record.digest_version == digest.version &&
+               record.digest_hash == digest.hash;
+    }
+
+    static bool valid_forget_digest(const ForgetRecord& record,
+                                    const cell::RequestDigest& digest) {
+        return record.digest_version == digest.version &&
+               record.digest_hash == digest.hash;
+    }
+
+    void remove_index_doc(const MemoryScope& scope, MemoryId memory, ScopeMeta& meta) {
+        ScopeIndex& index = indexes[scope];
+        std::uint64_t removed_terms = 0;
+        auto old = index.docs.find(memory);
+        if (old != index.docs.end()) {
+            removed_terms = old->second.terms.size();
+            erase_postings(index, old->second);
+            index.docs.erase(old);
+        }
+        meta.active_docs = static_cast<std::uint64_t>(index.docs.size());
+        meta.last_update_changed_records = 1;
+        meta.last_update_terms_added = 0;
+        meta.last_update_terms_removed = removed_terms;
+    }
+
     std::map<RecordKey, AuthorityRecord> records;
     std::map<ReceiptKey, Receipt> receipts;
     std::map<LegacyKey, std::pair<MemoryId, std::uint64_t>> legacy_by_fingerprint;
     std::map<LegacyTargetKey, ContentId> legacy_by_target;
+    std::map<MemoryScope, std::vector<PolicyRecord>> policies;
+    std::map<RecordKey, ForgetRecord> forgets;
+    std::map<std::pair<MemoryScope, CommandId>, RecordKey> forget_by_command;
     std::map<MemoryScope, ScopeMeta> metas;
     std::map<MemoryScope, ScopeIndex> indexes;
+    std::function<std::int64_t()> clock;
 
     void index_memory(const MemoryScope& scope, const MemoryId& memory, ScopeMeta& meta) {
         ScopeIndex& index = indexes[scope];
@@ -167,7 +251,8 @@ struct InMemoryScopedMemoryStore::Impl {
         const auto record_it = records.find(key);
         if (record_it != records.end()) {
             MemoryRecordView view = view_of(key, record_it->second);
-            if (view.effective_state == MemoryEffectiveState::active) {
+            if (retention_state(scope, memory) == MemoryRetentionState::retained &&
+                view.effective_state == MemoryEffectiveState::active) {
                 auto parsed = memory_document_terms(view.effective_content);
                 if (parsed) {
                     IndexedDoc doc;
@@ -196,6 +281,10 @@ struct InMemoryScopedMemoryStore::Impl {
     Result<MemoryRevisionResult> put_revision(const MemoryPutRevisionRequest& request) {
         auto valid = validate_memory_put_revision_request(request);
         if (!valid) return unexpected(valid.error());
+        if (forgotten(request.scope, request.memory)) {
+            return unexpected(err("memory.forgotten_terminal",
+                                  "forgotten memory rejects further writes"));
+        }
         const ReceiptKey receipt_key{request.scope, memory_revision_put_action,
                                      request.identity.key.command};
         if (const auto existing = receipts.find(receipt_key); existing != receipts.end()) {
@@ -221,6 +310,7 @@ struct InMemoryScopedMemoryStore::Impl {
         AuthorityRecord& record = records[key];
         record.revisions.emplace(revision, request.input);
         record.latest_revision = revision;
+        record.recorded_at_ms = request.identity.issued_at.value;
         ScopeMeta& meta = metas[request.scope];
         meta.watermark += 1;
         index_memory(request.scope, request.memory, meta);
@@ -241,6 +331,15 @@ struct InMemoryScopedMemoryStore::Impl {
     Result<MemoryReviewResult> review(const MemoryReviewRequest& request) {
         auto valid = validate_memory_review_request(request);
         if (!valid) return unexpected(valid.error());
+        if (forgotten(request.scope, request.memory)) {
+            return unexpected(err("memory.forgotten_terminal",
+                                  "forgotten memory rejects further reviews"));
+        }
+        if (request.op == MemoryOverlayOp::Merge &&
+            forgotten(request.scope, request.merge_target)) {
+            return unexpected(err("memory.forgotten_terminal",
+                                  "forgotten merge target rejects writes"));
+        }
         const ReceiptKey receipt_key{request.scope, memory_review_action,
                                      request.identity.key.command};
         if (const auto existing = receipts.find(receipt_key); existing != receipts.end()) {
@@ -300,6 +399,10 @@ struct InMemoryScopedMemoryStore::Impl {
     Result<MemoryLegacyBindingResult> bind_legacy(const MemoryLegacyBindRequest& request) {
         auto valid = validate_memory_legacy_bind_request(request);
         if (!valid) return unexpected(valid.error());
+        if (forgotten(request.scope, request.memory)) {
+            return unexpected(err("memory.forgotten_terminal",
+                                  "forgotten memory rejects legacy bindings"));
+        }
         const ReceiptKey receipt_key{request.scope, memory_legacy_bind_action,
                                      request.identity.key.command};
         if (const auto existing = receipts.find(receipt_key); existing != receipts.end()) {
@@ -355,6 +458,107 @@ struct InMemoryScopedMemoryStore::Impl {
         return result;
     }
 
+    Result<MemoryRetentionResult> set_retention(
+        const MemorySetRetentionRequest& request) {
+        auto valid = validate_memory_set_retention_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto& history = policies[request.scope];
+        for (const auto& existing : history) {
+            if (existing.command != request.identity.key.command) continue;
+            if (!valid_policy_digest(existing, request.digest)) {
+                return unexpected(err("memory.identity_conflict",
+                                      "command key reused with different retention request"));
+            }
+            MemoryRetentionResult replayed;
+            replayed.policy = policy_view(request.scope, &existing);
+            replayed.replayed = true;
+            return replayed;
+        }
+        PolicyRecord record;
+        record.revision = history.empty() ? 1 : history.back().revision + 1;
+        record.retention_ms = request.retention_ms;
+        record.actor = request.identity.key.principal;
+        record.command = request.identity.key.command;
+        record.digest_version = request.digest.version;
+        record.digest_hash = request.digest.hash;
+        record.created_at_ms = clock();
+        history.push_back(record);
+        MemoryRetentionResult result;
+        result.policy = policy_view(request.scope, &history.back());
+        return result;
+    }
+
+    Result<MemoryRetentionPolicyView> get_retention(const MemoryScope& scope) {
+        auto valid = validate_memory_scope(scope);
+        if (!valid) return unexpected(valid.error());
+        const auto it = policies.find(scope);
+        if (it == policies.end() || it->second.empty()) {
+            return policy_view(scope, nullptr);
+        }
+        return policy_view(scope, &it->second.back());
+    }
+
+    Result<MemoryForgetResult> forget(const MemoryForgetRequest& request) {
+        auto valid = validate_memory_forget_request(request);
+        if (!valid) return unexpected(valid.error());
+        const RecordKey key{request.scope, request.memory};
+        if (const auto by_command =
+                forget_by_command.find({request.scope, request.identity.key.command});
+            by_command != forget_by_command.end()) {
+            const auto existing = forgets.find(by_command->second);
+            if (existing == forgets.end()) {
+                return unexpected(err("memory.storage_corrupt", "forget index is inconsistent"));
+            }
+            if (!valid_forget_digest(existing->second, request.digest)) {
+                return unexpected(err("memory.identity_conflict",
+                                      "command key reused with different forget request"));
+            }
+            MemoryForgetResult replayed;
+            replayed.forget = existing->second.view;
+            replayed.replayed = true;
+            return replayed;
+        }
+        if (!records.contains(key)) {
+            return unexpected(err("memory.not_found", "memory not found"));
+        }
+        if (forgets.contains(key)) {
+            return unexpected(err("memory.forget_conflict",
+                                  "memory is already permanently forgotten"));
+        }
+        ForgetRecord record;
+        record.view.scope = request.scope;
+        record.view.memory = request.memory;
+        record.view.reason = request.reason;
+        record.view.actor = request.identity.key.principal;
+        record.view.command = request.identity.key.command;
+        record.view.forgotten_at_ms = clock();
+        record.digest_version = request.digest.version;
+        record.digest_hash = request.digest.hash;
+        forgets.emplace(key, record);
+        forget_by_command.emplace(std::make_pair(request.scope, request.identity.key.command),
+                                  key);
+        ScopeMeta& meta = metas[request.scope];
+        meta.watermark += 1;
+        remove_index_doc(request.scope, request.memory, meta);
+        MemoryForgetResult result;
+        result.forget = record.view;
+        return result;
+    }
+
+    Result<MemoryForgetView> get_forget(const MemoryScope& scope, MemoryId memory) {
+        auto valid = validate_memory_scope(scope);
+        if (!valid) return unexpected(valid.error());
+        if (memory.is_nil()) {
+            return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
+        }
+        const auto it = forgets.find(RecordKey{scope, memory});
+        if (it == forgets.end()) {
+            return unexpected(err("memory.forget_not_found",
+                                  "memory has not been forgotten in this scope"));
+        }
+        return it->second.view;
+    }
+
     Result<MemoryLegacyBindingResult> resolve_legacy(
         const MemoryLegacyResolveRequest& request) {
         auto scope = validate_memory_scope(request.scope);
@@ -388,7 +592,9 @@ struct InMemoryScopedMemoryStore::Impl {
         if (it == records.end()) {
             return unexpected(err("memory.not_found", "memory not found"));
         }
-        return view_of(key, it->second);
+        MemoryRecordView view = view_of(key, it->second);
+        view.retention_state = retention_state(request.scope, request.memory);
+        return view;
     }
 
     Result<Evaluation> evaluate(const MemoryRecallRequest& request) {
@@ -458,6 +664,11 @@ struct InMemoryScopedMemoryStore::Impl {
                 const auto doc_it = index.docs.find(memory);
                 if (doc_it == index.docs.end()) continue;
                 const IndexedDoc& doc = doc_it->second;
+                const RecordKey key{scope, memory};
+                if (retention_state(scope, memory) != MemoryRetentionState::retained) {
+                    ++stats.rejected_retention;
+                    continue;
+                }
                 if (doc.view.effective_state != MemoryEffectiveState::active) {
                     ++stats.rejected_hidden;
                     continue;
@@ -487,7 +698,6 @@ struct InMemoryScopedMemoryStore::Impl {
                         continue;
                     }
                 }
-                const RecordKey key{scope, memory};
                 if (scored_keys.contains(key)) continue;
                 if (stats.candidates_considered >= request.candidate_limit) {
                     limit_hit = true;
@@ -553,6 +763,9 @@ struct InMemoryScopedMemoryStore::Impl {
         for (const auto& [key, record] : records) {
             if (!(key.scope == scope)) continue;
             ++total_records;
+            if (retention_state(scope, key.memory) != MemoryRetentionState::retained) {
+                continue;
+            }
             const MemoryRecordView view = view_of(key, record);
             if (view.effective_state != MemoryEffectiveState::active) continue;
             auto terms = memory_document_terms(view.effective_content);
@@ -606,7 +819,15 @@ struct InMemoryScopedMemoryStore::Impl {
 };
 
 InMemoryScopedMemoryStore::InMemoryScopedMemoryStore()
-    : impl_(std::make_unique<Impl>()) {}
+    : InMemoryScopedMemoryStore([]() {
+          return std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      }) {}
+
+InMemoryScopedMemoryStore::InMemoryScopedMemoryStore(
+    std::function<std::int64_t()> clock_ms)
+    : impl_(std::make_unique<Impl>(std::move(clock_ms))) {}
 InMemoryScopedMemoryStore::~InMemoryScopedMemoryStore() = default;
 
 Result<MemoryRevisionResult> InMemoryScopedMemoryStore::put_revision(
@@ -622,6 +843,26 @@ Result<MemoryReviewResult> InMemoryScopedMemoryStore::review(
 Result<MemoryLegacyBindingResult> InMemoryScopedMemoryStore::bind_legacy(
     const MemoryLegacyBindRequest& request) {
     return impl_->bind_legacy(request);
+}
+
+Result<MemoryRetentionResult> InMemoryScopedMemoryStore::set_retention(
+    const MemorySetRetentionRequest& request) {
+    return impl_->set_retention(request);
+}
+
+Result<MemoryRetentionPolicyView> InMemoryScopedMemoryStore::get_retention(
+    const MemoryScope& scope) {
+    return impl_->get_retention(scope);
+}
+
+Result<MemoryForgetResult> InMemoryScopedMemoryStore::forget(
+    const MemoryForgetRequest& request) {
+    return impl_->forget(request);
+}
+
+Result<MemoryForgetView> InMemoryScopedMemoryStore::get_forget(
+    const MemoryScope& scope, MemoryId memory) {
+    return impl_->get_forget(scope, memory);
 }
 
 Result<MemoryLegacyBindingResult> InMemoryScopedMemoryStore::resolve_legacy(

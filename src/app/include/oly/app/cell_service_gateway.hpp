@@ -96,6 +96,14 @@ public:
         const memory::MemoryRecallRequest& request) override;
     Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest& request) override;
+    api::CellMemoryRetentionOutcome set_memory_retention(
+        const api::CellMemoryRetentionRequest& request) override;
+    Result<memory::MemoryRetentionPolicyView> get_memory_retention(
+        const memory::MemoryScope& scope) override;
+    api::CellMemoryForgetOutcome forget_memory(
+        const api::CellMemoryForgetRequest& request) override;
+    Result<memory::MemoryForgetView> get_memory_forget(
+        const memory::MemoryScope& scope, oly::MemoryId memory) override;
     api::CellBudgetPeriodOpenOutcome open_budget_period(
         const api::CellBudgetOpenPeriodRequest& request) override;
     api::CellBudgetPeriodStateOutcome begin_close_budget_period(

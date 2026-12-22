@@ -22,6 +22,10 @@ using MemoryPutOutcome =
     std::variant<memory::MemoryRevisionResult, cell::NotCommitted, cell::UnknownCommit>;
 using MemoryReviewOutcome =
     std::variant<memory::MemoryReviewResult, cell::NotCommitted, cell::UnknownCommit>;
+using MemoryRetentionOutcome = std::variant<memory::MemoryRetentionResult,
+                                            cell::NotCommitted, cell::UnknownCommit>;
+using MemoryForgetOutcome = std::variant<memory::MemoryForgetResult,
+                                         cell::NotCommitted, cell::UnknownCommit>;
 
 struct PutMemoryRevisionRequest {
     memory::MemoryScope scope;
@@ -46,6 +50,28 @@ struct ReviewMemoryRequest {
 };
 
 struct GetMemoryRequest {
+    memory::MemoryScope scope;
+    oly::MemoryId memory;
+};
+
+struct SetMemoryRetentionRequest {
+    memory::MemoryScope scope;
+    std::int64_t retention_ms{0};
+    oly::CommandId command;
+};
+
+struct ForgetMemoryRequest {
+    memory::MemoryScope scope;
+    oly::MemoryId memory;
+    std::string reason;
+    oly::CommandId command;
+};
+
+struct GetMemoryRetentionRequest {
+    memory::MemoryScope scope;
+};
+
+struct GetMemoryForgetRequest {
     memory::MemoryScope scope;
     oly::MemoryId memory;
 };

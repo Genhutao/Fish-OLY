@@ -39,6 +39,7 @@ REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads
     'scene_message_retention_policies',
     'memory_scopes', 'memory_revisions', 'memory_overlays', 'memory_heads',
     'memory_legacy_bindings', 'memory_commands',
+    'memory_scope_retention_policies', 'memory_forgets',
     'memory_search_docs', 'memory_search_terms', 'memory_entities',
     'memory_predicates', 'memory_index_meta',
     'budget_periods', 'budget_nodes', 'budget_entries', 'budget_reservations',
@@ -329,6 +330,7 @@ def verify(conn, tools, report):
             [30, '0030_budget_reservation_expiry'] not in expected or
             [31, '0031_scene_message_governance'] not in expected or
             [32, '0032_timeline_retention'] not in expected or
+            [33, '0033_memory_forget'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

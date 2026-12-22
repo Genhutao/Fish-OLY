@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-32 OLY cell schema.
+It requires the target database to contain the migration-33 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -19,7 +19,8 @@ rebuildable memory projection tables (memory_search_docs, memory_search_terms,
 memory_entities, memory_predicates, memory_index_meta). Memory candidate
 revisions, overlays, legacy bindings, and command receipts are append-only
 (SELECT/INSERT only, no UPDATE/DELETE); memory scope and head rows remain
-SELECT/INSERT/UPDATE. F4 budget entries, command receipts, and role policies are
+SELECT/INSERT/UPDATE. Memory retention policy revisions and forget markers are
+append-only (SELECT/INSERT only, no UPDATE/DELETE/TRUNCATE). F4 budget entries, command receipts, and role policies are
 append-only (SELECT/INSERT only, no UPDATE/DELETE); budget periods, nodes,
 reservations, and role grants stay SELECT/INSERT/UPDATE (role grants only update
 for one-way revocation) and never receive DELETE. Escrow transfer entries live in
@@ -76,6 +77,8 @@ MEMORY_APPEND_ONLY_TABLES = (
     "memory_overlays",
     "memory_legacy_bindings",
     "memory_commands",
+    "memory_scope_retention_policies",
+    "memory_forgets",
 )
 MEMORY_DELETE_TABLES = (
     "memory_search_docs",
@@ -198,9 +201,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=32
-                   AND candidate='0032_timeline_retention') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 32';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=33
+                   AND candidate='0033_memory_forget') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 33';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -247,6 +250,8 @@ REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
 -- translations stay SELECT/INSERT/UPDATE without DELETE; entitlement command receipts
 -- are append-only. Scene message moderation events and retention policies are
 -- append-only (SELECT/INSERT only) with no DELETE grant on any scene table.
+-- Memory retention policy revisions and forget markers are append-only with
+-- no UPDATE/DELETE grant on any memory evidence table.
 REVOKE UPDATE ON {append_only} FROM {qrole};
 GRANT DELETE ON oly_cell.world_owners TO {qrole};
 GRANT DELETE ON oly_cell.budget_owners TO {qrole};

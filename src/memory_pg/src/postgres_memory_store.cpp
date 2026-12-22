@@ -406,6 +406,73 @@ Result<void> update_meta(PGconn* conn, const MemoryScope& scope, std::uint64_t w
     return {};
 }
 
+Result<void> require_not_forgotten(PGconn* conn, const MemoryScope& scope,
+                                   MemoryId memory) {
+    Params params = scope_params(scope);
+    params.add_id(memory);
+    auto rows = execute(conn,
+        "SELECT 1 FROM oly_cell.memory_forgets WHERE " + scope_clause() +
+            " AND memory_id = $6",
+        params, "forget.guard");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 1) {
+        return unexpected(err("memory.forgotten_terminal",
+                              "forgotten memory rejects further writes"));
+    }
+    return {};
+}
+
+Result<std::int64_t> latest_retention_ms(PGconn* conn, const MemoryScope& scope) {
+    Params params = scope_params(scope);
+    auto rows = execute(conn,
+        "SELECT COALESCE((SELECT retention_ms FROM "
+        "oly_cell.memory_scope_retention_policies WHERE " + scope_clause() +
+            " ORDER BY revision DESC LIMIT 1), 0)",
+        params, "retention.latest");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(err("memory.storage_corrupt", "retention policy lookup failed"));
+    }
+    return i64_at(rows->get(), 0, 0);
+}
+
+Result<std::int64_t> current_wall_ms(PGconn* conn) {
+    Params params;
+    auto rows = execute(conn, "SELECT oly_cell.wall_ms()", params, "wall.now");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(err("memory.storage_corrupt", "database clock failed"));
+    }
+    return i64_at(rows->get(), 0, 0);
+}
+
+Result<MemoryRetentionState> retention_state_at(PGconn* conn, const MemoryScope& scope,
+                                                MemoryId memory,
+                                                std::uint64_t latest_revision) {
+    Params params = scope_params(scope);
+    params.add_id(memory);
+    params.add_u64(latest_revision);
+    auto rows = execute(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.memory_forgets f WHERE f.tenant_id = $1 "
+        "AND f.world_id = $2 AND f.owner_id = $3 AND f.persona_id = $4 "
+        "AND f.session_id = $5 AND f.memory_id = $6), "
+        "COALESCE((SELECT p.retention_ms FROM oly_cell.memory_scope_retention_policies p "
+        "WHERE p.tenant_id = $1 AND p.world_id = $2 AND p.owner_id = $3 "
+        "AND p.persona_id = $4 AND p.session_id = $5 ORDER BY p.revision DESC LIMIT 1), 0), "
+        "(SELECT r.recorded_at_ms FROM oly_cell.memory_revisions r WHERE r.tenant_id = $1 "
+        "AND r.world_id = $2 AND r.owner_id = $3 AND r.persona_id = $4 "
+        "AND r.session_id = $5 AND r.memory_id = $6 AND r.revision = $7), "
+        "oly_cell.wall_ms()",
+        params, "retention.state");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(err("memory.storage_corrupt", "retention state lookup failed"));
+    }
+    PGresult* row = rows->get();
+    return compute_memory_retention_state(bool_at(row, 0, 0), i64_at(row, 0, 1),
+                                          i64_at(row, 0, 2), i64_at(row, 0, 3));
+}
+
 Result<void> insert_projection(PGconn* conn, const MemoryScope& scope,
                                const MemoryId& memory, const RevisionData& revision,
                                const MemoryOverlayState& overlay,
@@ -799,6 +866,11 @@ struct PostgresMemoryStore::Impl {
             (void)cleanup_failed(lease->conn);
             return unexpected(watermark.error());
         }
+        auto guarded = require_not_forgotten(lease->conn, request.scope, request.memory);
+        if (!guarded) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(guarded.error());
+        }
         auto existing = lookup_receipt(lease->conn, request.scope, memory_revision_put_action,
                                        request.identity.key.command, request.digest);
         if (!existing) {
@@ -965,6 +1037,11 @@ struct PostgresMemoryStore::Impl {
             (void)cleanup_failed(lease->conn);
             return unexpected(watermark.error());
         }
+        auto guarded = require_not_forgotten(lease->conn, request.scope, request.memory);
+        if (!guarded) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(guarded.error());
+        }
         auto existing = lookup_receipt(lease->conn, request.scope, memory_review_action,
                                        request.identity.key.command, request.digest);
         if (!existing) {
@@ -1022,6 +1099,12 @@ struct PostgresMemoryStore::Impl {
                 (void)cleanup_failed(lease->conn);
                 return unexpected(err("memory.review_merge_target_missing",
                                       "merge target not found in scope"));
+            }
+            auto target_guard =
+                require_not_forgotten(lease->conn, request.scope, request.merge_target);
+            if (!target_guard) {
+                (void)cleanup_failed(lease->conn);
+                return unexpected(target_guard.error());
             }
         }
         auto folded = fold_memory_overlay(head.overlay, request);
@@ -1155,6 +1238,11 @@ struct PostgresMemoryStore::Impl {
         if (!watermark) {
             (void)cleanup_failed(lease->conn);
             return unexpected(watermark.error());
+        }
+        auto guarded = require_not_forgotten(lease->conn, request.scope, request.memory);
+        if (!guarded) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(guarded.error());
         }
         auto existing = lookup_receipt(lease->conn, request.scope, memory_legacy_bind_action,
                                        request.identity.key.command, request.digest);
@@ -1330,6 +1418,310 @@ struct PostgresMemoryStore::Impl {
         return result;
     }
 
+    Result<MemoryRetentionResult> set_retention(
+        const MemorySetRetentionRequest& request) {
+        auto valid = validate_memory_set_retention_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        auto begun = begin_transaction(lease->conn);
+        if (!begun) return unexpected(begun.error());
+        const auto now = request.identity.issued_at.value;
+        auto watermark = lock_scope(lease->conn, request.scope, now);
+        if (!watermark) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(watermark.error());
+        }
+        Params existing_params = scope_params(request.scope);
+        existing_params.add_id(request.identity.key.command);
+        auto existing = execute(lease->conn,
+            "SELECT revision, retention_ms, actor_id, command_id, digest_version, "
+            "digest_hash, created_at_ms FROM "
+            "oly_cell.memory_scope_retention_policies WHERE " + scope_clause() +
+                " AND command_id = $6",
+            existing_params, "retention.replay");
+        if (!existing) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(existing.error());
+        }
+        if (PQntuples(existing->get()) > 1) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(err("memory.storage_corrupt",
+                                  "duplicate retention policy command"));
+        }
+        if (PQntuples(existing->get()) == 1) {
+            PGresult* row = existing->get();
+            const auto stored_hash = bytea_at(row, 0, 5);
+            const bool digest_match =
+                i64_at(row, 0, 4) == static_cast<std::int64_t>(request.digest.version) &&
+                stored_hash.size() == 32 &&
+                std::equal(stored_hash.begin(), stored_hash.end(),
+                           request.digest.hash.bytes.begin());
+            if (!digest_match) {
+                (void)cleanup_failed(lease->conn);
+                return unexpected(err("memory.identity_conflict",
+                                      "command key reused with different retention request"));
+            }
+            MemoryRetentionResult replayed;
+            replayed.policy.scope = request.scope;
+            replayed.policy.revision = u64_at(row, 0, 0);
+            replayed.policy.retention_ms = i64_at(row, 0, 1);
+            replayed.policy.updated_by = *id_at<PrincipalId>(row, 0, 2);
+            replayed.policy.command = *id_at<CommandId>(row, 0, 3);
+            replayed.policy.updated_at_ms = i64_at(row, 0, 6);
+            replayed.replayed = true;
+            auto committed = commit_transaction(lease->conn);
+            if (!committed) return unexpected(committed.error());
+            return replayed;
+        }
+        Params latest_params = scope_params(request.scope);
+        auto latest = execute(lease->conn,
+            "SELECT COALESCE(MAX(revision), 0) FROM "
+            "oly_cell.memory_scope_retention_policies WHERE " + scope_clause(),
+            latest_params, "retention.latest_revision");
+        if (!latest) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(latest.error());
+        }
+        if (PQntuples(latest->get()) != 1) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(err("memory.storage_corrupt",
+                                  "retention revision lookup failed"));
+        }
+        const std::uint64_t revision = u64_at(latest->get(), 0, 0) + 1;
+        if (revision >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(err("memory.revision_exhausted",
+                                  "retention policy revision overflow"));
+        }
+        Params insert = scope_params(request.scope);
+        insert.add_u64(revision);
+        insert.add_i64(request.retention_ms);
+        insert.add_id(request.identity.key.principal);
+        insert.add_id(request.identity.key.command);
+        insert.add_i64(static_cast<std::int64_t>(request.digest.version));
+        insert.add_content(request.digest.hash);
+        insert.add_i64(now);
+        auto inserted = execute(lease->conn,
+            "INSERT INTO oly_cell.memory_scope_retention_policies (tenant_id, world_id, "
+            "owner_id, persona_id, session_id, revision, retention_ms, actor_id, command_id, "
+            "digest_version, digest_hash, created_at_ms) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+            insert, "retention.insert");
+        if (!inserted) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(inserted.error());
+        }
+        auto committed = commit_transaction(lease->conn);
+        if (!committed) return unexpected(committed.error());
+        MemoryRetentionResult result;
+        result.policy.scope = request.scope;
+        result.policy.revision = revision;
+        result.policy.retention_ms = request.retention_ms;
+        result.policy.updated_by = request.identity.key.principal;
+        result.policy.command = request.identity.key.command;
+        result.policy.updated_at_ms = now;
+        return result;
+    }
+
+    Result<MemoryRetentionPolicyView> get_retention(const MemoryScope& scope) {
+        auto valid = validate_memory_scope(scope);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Params params = scope_params(scope);
+        auto rows = execute(lease->conn,
+            "SELECT revision, retention_ms, actor_id, command_id, created_at_ms FROM "
+            "oly_cell.memory_scope_retention_policies WHERE " + scope_clause() +
+                " ORDER BY revision DESC LIMIT 1",
+            params, "retention.get");
+        if (!rows) return unexpected(rows.error());
+        MemoryRetentionPolicyView view;
+        view.scope = scope;
+        if (PQntuples(rows->get()) == 1) {
+            PGresult* row = rows->get();
+            view.revision = u64_at(row, 0, 0);
+            view.retention_ms = i64_at(row, 0, 1);
+            view.updated_by = *id_at<PrincipalId>(row, 0, 2);
+            view.command = *id_at<CommandId>(row, 0, 3);
+            view.updated_at_ms = i64_at(row, 0, 4);
+        }
+        return view;
+    }
+
+    Result<MemoryForgetResult> forget(const MemoryForgetRequest& request) {
+        auto valid = validate_memory_forget_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        auto begun = begin_transaction(lease->conn);
+        if (!begun) return unexpected(begun.error());
+        const auto now = request.identity.issued_at.value;
+        auto watermark = lock_scope(lease->conn, request.scope, now);
+        if (!watermark) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(watermark.error());
+        }
+        Params command_params = scope_params(request.scope);
+        command_params.add_id(request.identity.key.command);
+        auto replayed_rows = execute(lease->conn,
+            "SELECT memory_id, reason, actor_id, command_id, digest_version, digest_hash, "
+            "forgotten_at_ms FROM oly_cell.memory_forgets WHERE " + scope_clause() +
+                " AND command_id = $6",
+            command_params, "forget.replay");
+        if (!replayed_rows) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(replayed_rows.error());
+        }
+        if (PQntuples(replayed_rows->get()) > 1) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(err("memory.storage_corrupt", "duplicate forget command"));
+        }
+        if (PQntuples(replayed_rows->get()) == 1) {
+            PGresult* row = replayed_rows->get();
+            const auto stored_hash = bytea_at(row, 0, 5);
+            const bool digest_match =
+                i64_at(row, 0, 4) == static_cast<std::int64_t>(request.digest.version) &&
+                stored_hash.size() == 32 &&
+                std::equal(stored_hash.begin(), stored_hash.end(),
+                           request.digest.hash.bytes.begin());
+            if (!digest_match) {
+                (void)cleanup_failed(lease->conn);
+                return unexpected(err("memory.identity_conflict",
+                                      "command key reused with different forget request"));
+            }
+            MemoryForgetResult replayed;
+            replayed.forget.scope = request.scope;
+            replayed.forget.memory = *id_at<MemoryId>(row, 0, 0);
+            replayed.forget.reason = text_at(row, 0, 1);
+            replayed.forget.actor = *id_at<PrincipalId>(row, 0, 2);
+            replayed.forget.command = *id_at<CommandId>(row, 0, 3);
+            replayed.forget.forgotten_at_ms = i64_at(row, 0, 6);
+            replayed.replayed = true;
+            auto committed = commit_transaction(lease->conn);
+            if (!committed) return unexpected(committed.error());
+            return replayed;
+        }
+        Params head_params = scope_params(request.scope);
+        head_params.add_id(request.memory);
+        auto head_rows = execute(lease->conn,
+            "SELECT latest_revision FROM oly_cell.memory_heads WHERE " + scope_clause() +
+                " AND memory_id = $6 FOR UPDATE",
+            head_params, "forget.head");
+        if (!head_rows) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(head_rows.error());
+        }
+        if (PQntuples(head_rows->get()) != 1) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(err("memory.not_found", "memory not found"));
+        }
+        Params existing_params = scope_params(request.scope);
+        existing_params.add_id(request.memory);
+        auto existing = execute(lease->conn,
+            "SELECT 1 FROM oly_cell.memory_forgets WHERE " + scope_clause() +
+                " AND memory_id = $6",
+            existing_params, "forget.existing");
+        if (!existing) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(existing.error());
+        }
+        if (PQntuples(existing->get()) != 0) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(err("memory.forget_conflict",
+                                  "memory is already permanently forgotten"));
+        }
+        Params insert = scope_params(request.scope);
+        insert.add_id(request.memory);
+        insert.add(request.reason);
+        insert.add_id(request.identity.key.principal);
+        insert.add_id(request.identity.key.command);
+        insert.add_i64(static_cast<std::int64_t>(request.digest.version));
+        insert.add_content(request.digest.hash);
+        insert.add_i64(now);
+        auto inserted = execute(lease->conn,
+            "INSERT INTO oly_cell.memory_forgets (tenant_id, world_id, owner_id, persona_id, "
+            "session_id, memory_id, reason, actor_id, command_id, digest_version, "
+            "digest_hash, forgotten_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+            insert, "forget.insert");
+        if (!inserted) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(inserted.error());
+        }
+        // Derived projection rows carry content copies; forgetting removes them so no
+        // searchable derived data survives while authority evidence stays intact.
+        for (const auto* table : {"memory_search_terms", "memory_entities",
+                                  "memory_predicates", "memory_search_docs"}) {
+            Params params = scope_params(request.scope);
+            params.add_id(request.memory);
+            auto removed = execute(lease->conn,
+                "DELETE FROM oly_cell." + std::string(table) + " WHERE " + scope_clause() +
+                    " AND memory_id = $6",
+                params, "forget.projection");
+            if (!removed) {
+                (void)cleanup_failed(lease->conn);
+                return unexpected(removed.error());
+            }
+        }
+        const std::uint64_t next_watermark = *watermark + 1;
+        Params bump = scope_params(request.scope);
+        bump.add_u64(next_watermark);
+        bump.add_i64(now);
+        auto bumped = execute(lease->conn,
+            "UPDATE oly_cell.memory_scopes SET next_watermark = $6, updated_at_ms = $7 "
+            "WHERE " + scope_clause(),
+            bump, "forget.watermark");
+        if (!bumped) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(bumped.error());
+        }
+        auto meta = update_meta(lease->conn, request.scope, next_watermark, now);
+        if (!meta) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(meta.error());
+        }
+        auto committed = commit_transaction(lease->conn);
+        if (!committed) return unexpected(committed.error());
+        MemoryForgetResult result;
+        result.forget.scope = request.scope;
+        result.forget.memory = request.memory;
+        result.forget.reason = request.reason;
+        result.forget.actor = request.identity.key.principal;
+        result.forget.command = request.identity.key.command;
+        result.forget.forgotten_at_ms = now;
+        return result;
+    }
+
+    Result<MemoryForgetView> get_forget(const MemoryScope& scope, MemoryId memory) {
+        auto valid = validate_memory_scope(scope);
+        if (!valid) return unexpected(valid.error());
+        if (memory.is_nil()) {
+            return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
+        }
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Params params = scope_params(scope);
+        params.add_id(memory);
+        auto rows = execute(lease->conn,
+            "SELECT memory_id, reason, actor_id, command_id, forgotten_at_ms FROM "
+            "oly_cell.memory_forgets WHERE " + scope_clause() + " AND memory_id = $6",
+            params, "forget.get");
+        if (!rows) return unexpected(rows.error());
+        if (PQntuples(rows->get()) != 1) {
+            return unexpected(err("memory.forget_not_found",
+                                  "memory has not been forgotten in this scope"));
+        }
+        PGresult* row = rows->get();
+        MemoryForgetView view;
+        view.scope = scope;
+        view.memory = *id_at<MemoryId>(row, 0, 0);
+        view.reason = text_at(row, 0, 1);
+        view.actor = *id_at<PrincipalId>(row, 0, 2);
+        view.command = *id_at<CommandId>(row, 0, 3);
+        view.forgotten_at_ms = i64_at(row, 0, 4);
+        return view;
+    }
+
     Result<MemoryRecordView> get(const MemoryGetRequest& request) {
         auto scope = validate_memory_scope(request.scope);
         if (!scope) return unexpected(scope.error());
@@ -1393,6 +1785,10 @@ struct PostgresMemoryStore::Impl {
         view.effective_importance = view.overlay.importance ? *view.overlay.importance
                                                             : view.revision.importance;
         view.reviewed = view.overlay.revision > 0;
+        auto retention = retention_state_at(lease->conn, request.scope, request.memory,
+                                            view.candidate_revision);
+        if (!retention) return unexpected(retention.error());
+        view.retention_state = *retention;
         return view;
     }
 
@@ -1438,7 +1834,8 @@ struct PostgresMemoryStore::Impl {
                               const lineage::Segment& segment,
                               const MemoryRecallRequest& request,
                               const std::vector<std::string>& terms,
-                              std::uint32_t row_limit) {
+                              std::uint32_t row_limit, std::int64_t retention_ms,
+                              std::int64_t retention_now_ms) {
         params = Params{};
         append_scope_params(params, scope);
         params.add_u64(segment.from_seq);
@@ -1461,6 +1858,19 @@ struct PostgresMemoryStore::Impl {
             "AND h.latest_revision = d.candidate_revision "
             "AND h.latest_overlay_revision = d.overlay_revision";
         const auto next = [&params]() { return params.size() + 1; };
+        sql += " AND NOT EXISTS (SELECT 1 FROM oly_cell.memory_forgets f "
+               "WHERE f.tenant_id = d.tenant_id AND f.world_id = d.world_id "
+               "AND f.owner_id = d.owner_id AND f.persona_id = d.persona_id "
+               "AND f.session_id = d.session_id AND f.memory_id = d.memory_id)";
+        if (retention_ms > 0) {
+            const int slot = next();
+            sql += " AND (SELECT r.recorded_at_ms FROM oly_cell.memory_revisions r "
+                   "WHERE r.tenant_id = h.tenant_id AND r.world_id = h.world_id "
+                   "AND r.owner_id = h.owner_id AND r.persona_id = h.persona_id "
+                   "AND r.session_id = h.session_id AND r.memory_id = h.memory_id "
+                   "AND r.revision = h.latest_revision) > $" + std::to_string(slot);
+            params.add_i64(retention_now_ms - retention_ms);
+        }
         if (request.valid_at_ms) {
             const int slot = next();
             sql += " AND d.valid_from_ms <= $" + std::to_string(slot) +
@@ -1587,6 +1997,12 @@ struct PostgresMemoryStore::Impl {
         auto begun = execute_simple(lease->conn,
                                     "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         if (!begun) return unexpected(begun.error());
+        auto wall = current_wall_ms(lease->conn);
+        if (!wall) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(wall.error());
+        }
+        const std::int64_t retention_now = *wall;
         std::vector<MemoryRecordView> candidates;
         std::uint32_t index_version = memory_index_version;
         std::uint64_t max_watermark = 0;
@@ -1601,10 +2017,16 @@ struct PostgresMemoryStore::Impl {
             }
             max_watermark = std::max(max_watermark, freshness->watermark);
             index_version = std::max(index_version, freshness->index_version);
+            auto retention_ms = latest_retention_ms(lease->conn, scope);
+            if (!retention_ms) {
+                (void)cleanup_failed(lease->conn);
+                return unexpected(retention_ms.error());
+            }
             Params params;
             const std::uint32_t row_limit = request.candidate_limit + 1;
             const std::string sql =
-                candidate_sql(params, scope, segment, request, *terms, row_limit);
+                candidate_sql(params, scope, segment, request, *terms, row_limit,
+                              *retention_ms, retention_now);
             auto rows = execute(lease->conn, sql, params);
             if (!rows) {
                 (void)cleanup_failed(lease->conn);
@@ -1723,7 +2145,8 @@ struct PostgresMemoryStore::Impl {
             "SELECT h.memory_id, " + head_columns() + ", r.kind, r.content, "
             "r.structure_schema, r.lexicon_version, r.subject, r.predicate, r.object_value, "
             "r.object_type, r.valid_from_ms, r.valid_to_ms, r.observed_at_ms, r.confidence, "
-            "r.importance, r.decay_half_life_ms, r.source_seq, r.inducer_version "
+            "r.importance, r.decay_half_life_ms, r.source_seq, r.inducer_version, "
+            "r.recorded_at_ms "
             "FROM oly_cell.memory_heads h JOIN oly_cell.memory_revisions r "
             "ON r.tenant_id = h.tenant_id AND r.world_id = h.world_id "
             "AND r.owner_id = h.owner_id AND r.persona_id = h.persona_id "
@@ -1743,6 +2166,25 @@ struct PostgresMemoryStore::Impl {
             return unexpected(wall.error());
         }
         const auto now = i64_at(wall->get(), 0, 0);
+        auto retention_ms = latest_retention_ms(lease->conn, scope);
+        if (!retention_ms) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(retention_ms.error());
+        }
+        Params forget_params = scope_params(scope);
+        auto forget_rows = execute(lease->conn,
+            "SELECT memory_id FROM oly_cell.memory_forgets WHERE " + scope_clause(),
+            forget_params, "rebuild.forgets");
+        if (!forget_rows) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(forget_rows.error());
+        }
+        std::set<MemoryId> forgotten;
+        for (int row = 0; row < PQntuples(forget_rows->get()); ++row) {
+            if (const auto id = id_at<MemoryId>(forget_rows->get(), row, 0)) {
+                forgotten.insert(*id);
+            }
+        }
         std::uint64_t rebuilt = 0;
         std::uint64_t active = 0;
         for (int row = 0; row < PQntuples(heads->get()); ++row) {
@@ -1753,6 +2195,11 @@ struct PostgresMemoryStore::Impl {
                 return unexpected(err("memory.storage_corrupt", "head identity invalid"));
             }
             ++rebuilt;
+            if (compute_memory_retention_state(forgotten.contains(*memory), *retention_ms,
+                                               i64_at(head_row, row, 26), now) !=
+                MemoryRetentionState::retained) {
+                continue;
+            }
             StoredHead head;
             head.latest_revision = u64_at(head_row, row, 1);
             head.overlay.revision = u64_at(head_row, row, 2);
@@ -1849,13 +2296,13 @@ Result<std::unique_ptr<PostgresMemoryStore>> PostgresMemoryStore::open(
     impl->connections[0] = first;
     Params version_params;
     auto migration = execute(first,
-        "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 19",
+        "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 33",
         version_params);
     if (!migration || PQntuples(migration->get()) != 1 ||
-        text_at(migration->get(), 0, 0) != "0019_memory_scopes") {
+        text_at(migration->get(), 0, 0) != "0033_memory_forget") {
         impl->close_all();
         return unexpected(err("memory.schema_upgrade_required",
-                              "migration 0019_memory_scopes is required"));
+                              "migration 0033_memory_forget is required"));
     }
     return std::unique_ptr<PostgresMemoryStore>(
         new PostgresMemoryStore(std::move(impl)));
@@ -1874,6 +2321,26 @@ Result<memory::MemoryReviewResult> PostgresMemoryStore::review(
 Result<memory::MemoryLegacyBindingResult> PostgresMemoryStore::bind_legacy(
     const memory::MemoryLegacyBindRequest& request) {
     return impl_->bind_legacy(request);
+}
+
+Result<memory::MemoryRetentionResult> PostgresMemoryStore::set_retention(
+    const memory::MemorySetRetentionRequest& request) {
+    return impl_->set_retention(request);
+}
+
+Result<memory::MemoryRetentionPolicyView> PostgresMemoryStore::get_retention(
+    const memory::MemoryScope& scope) {
+    return impl_->get_retention(scope);
+}
+
+Result<memory::MemoryForgetResult> PostgresMemoryStore::forget(
+    const memory::MemoryForgetRequest& request) {
+    return impl_->forget(request);
+}
+
+Result<memory::MemoryForgetView> PostgresMemoryStore::get_forget(
+    const memory::MemoryScope& scope, oly::MemoryId memory) {
+    return impl_->get_forget(scope, memory);
 }
 
 Result<memory::MemoryLegacyBindingResult> PostgresMemoryStore::resolve_legacy(

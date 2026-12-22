@@ -5578,11 +5578,16 @@ unsigned status_for(const Error& e) {
     if (e.code == "memory.permission_denied") return 403;
     if (e.code == "memory.not_found" || e.code == "memory.review_target_missing" ||
         e.code == "memory.legacy_fingerprint_unknown" ||
-        e.code == "memory.legacy_target_missing") return 404;
+        e.code == "memory.legacy_target_missing" ||
+        e.code == "memory.forget_not_found") return 404;
     if (e.code == "memory.identity_conflict" || e.code == "memory.revision_conflict" ||
         e.code == "memory.review_candidate_conflict" ||
         e.code == "memory.review_overlay_conflict" ||
-        e.code == "memory.legacy_binding_conflict") return 409;
+        e.code == "memory.legacy_binding_conflict" ||
+        e.code == "memory.forget_conflict" ||
+        e.code == "memory.forgotten_terminal" ||
+        e.code == "memory.forget_immutable" ||
+        e.code == "memory.retention_policy_immutable") return 409;
     if (e.code == "memory.unavailable" || e.code == "memory.schema_upgrade_required" ||
         e.code == "memory.index_stale" || e.code == "memory.pool_exhausted" ||
         e.code == "memory.storage_unavailable" || e.code == "memory.commit_unknown" ||
@@ -6075,6 +6080,7 @@ bj::object memory_record_json(const memory::MemoryRecordView& view) {
     out["effective_content"] = view.effective_content;
     out["effective_importance"] = view.effective_importance;
     out["reviewed"] = view.reviewed;
+    out["retention_state"] = memory::memory_retention_state_name(view.retention_state);
     out["revision"] = memory_revision_json(view.revision);
     out["overlay"] = memory_overlay_json(view.overlay, view.effective_state);
     return out;
@@ -6125,6 +6131,7 @@ bj::object memory_stats_json(const memory::MemoryQueryStats& stats) {
     out["rejected_hidden"] = stats.rejected_hidden;
     out["rejected_temporal"] = stats.rejected_temporal;
     out["rejected_structure"] = stats.rejected_structure;
+    out["rejected_retention"] = stats.rejected_retention;
     out["truncated"] = stats.truncated;
     return out;
 }
@@ -6137,6 +6144,28 @@ bj::object memory_recall_json(const memory::MemoryScope& scope,
     for (const auto& hit : result.hits) hits.push_back(memory_hit_json(hit));
     out["hits"] = std::move(hits);
     out["stats"] = memory_stats_json(result.stats);
+    return out;
+}
+
+bj::object memory_retention_policy_json(const memory::MemoryRetentionPolicyView& policy) {
+    bj::object out = memory_scope_json(policy.scope);
+    out["revision"] = policy.revision;
+    out["retention_ms"] = policy.retention_ms;
+    if (policy.updated_by.is_nil()) out["updated_by"] = nullptr;
+    else out["updated_by"] = policy.updated_by.str();
+    if (policy.command.is_nil()) out["command"] = nullptr;
+    else out["command"] = policy.command.str();
+    out["updated_at_ms"] = policy.updated_at_ms;
+    return out;
+}
+
+bj::object memory_forget_json(const memory::MemoryForgetView& forget) {
+    bj::object out = memory_scope_json(forget.scope);
+    out["memory"] = forget.memory.str();
+    out["reason"] = forget.reason;
+    out["actor"] = forget.actor.str();
+    out["command"] = forget.command.str();
+    out["forgotten_at_ms"] = forget.forgotten_at_ms;
     return out;
 }
 
@@ -9261,6 +9290,146 @@ awaitable<http::response<http::string_body>> handle_cell(
     }
 
     // ══ F3 scoped memory ═══════════════════════════════════════════════════
+    // GET /v1/cell/worlds/{world}/memories/governance — scope retention policy.
+    if (req.method() == http::verb::get && seg.size() == 6 && seg[2] == "worlds" &&
+        seg[4] == "memories" && seg[5] == "governance") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
+                                                              cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+        auto policy = co_await impl.cell_offload<
+            Result<memory::MemoryRetentionPolicyView>>(
+            [gateway, scope = *scope]() { return gateway->get_memory_retention(scope); });
+        if (!policy) co_return err_res(503, policy.error().code, policy.error().message);
+        if (!policy->has_value()) {
+            co_return err_res(cell_http::status_for(policy->error()), policy->error().code,
+                              policy->error().message);
+        }
+        bj::object response = cell_http::memory_retention_policy_json(**policy);
+        response["state"] = "ok";
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/worlds/{world}/memories/governance/retention — record one
+    // append-only scope retention policy revision (0 disables expiry).
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "memories" && seg[5] == "governance" && seg[6] == "retention") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto scope = cell_http::memory_scope_from_body(*body, *tenant, *world_id,
+                                                            cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        if (cell_http::field(*body, "retention_ms") == nullptr) {
+            co_return err_res(400, "validation_failed", "retention_ms is required");
+        }
+        const auto retention = cell_http::i64_field(*body, "retention_ms");
+        if (!retention) {
+            co_return err_res(400, "validation_failed", "retention_ms is invalid");
+        }
+        if (!memory::valid_memory_retention_ms(*retention)) {
+            co_return err_res(400, "validation_failed",
+                              "retention_ms must be 0 or 100..315360000000");
+        }
+        CellMemoryRetentionRequest request;
+        request.scope = *scope;
+        request.retention_ms = *retention;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellMemoryRetentionOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->set_memory_retention(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<memory::MemoryRetentionResult>(&*outcome)) {
+            bj::object response =
+                cell_http::memory_retention_policy_json(recorded->policy);
+            response["state"] = "retention_set";
+            response["replayed"] = recorded->replayed;
+            co_return json_res(recorded->replayed ? 200 : 201, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/memories/{memory}/forget — irreversible
+    // terminal forget marker; authority rows stay as non-disclosed audit evidence.
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "memories" && seg[6] == "forget") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto memory = cell_http::parse_path_id<memory::MemoryId>(seg[5], "memory");
+        if (!memory) co_return err_res(400, "validation_failed", memory.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto scope = cell_http::memory_scope_from_body(*body, *tenant, *world_id,
+                                                            cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        CellMemoryForgetRequest request;
+        request.scope = *scope;
+        request.memory = *memory;
+        request.reason = cell_http::string_field(*body, "reason").value_or(std::string{});
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellMemoryForgetOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->forget_memory(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<memory::MemoryForgetResult>(&*outcome)) {
+            bj::object response = cell_http::memory_forget_json(recorded->forget);
+            response["state"] = "forgotten";
+            response["replayed"] = recorded->replayed;
+            co_return json_res(recorded->replayed ? 200 : 201, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/memories/{memory}/forget — immutable forget evidence.
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "memories" && seg[6] == "forget") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto memory = cell_http::parse_path_id<memory::MemoryId>(seg[5], "memory");
+        if (!memory) co_return err_res(400, "validation_failed", memory.error().message);
+        const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
+                                                              cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+        auto forget = co_await impl.cell_offload<Result<memory::MemoryForgetView>>(
+            [gateway, scope = *scope, memory = *memory]() {
+                return gateway->get_memory_forget(scope, memory);
+            });
+        if (!forget) co_return err_res(503, forget.error().code, forget.error().message);
+        if (!forget->has_value()) {
+            co_return err_res(cell_http::status_for(forget->error()), forget->error().code,
+                              forget->error().message);
+        }
+        bj::object response = cell_http::memory_forget_json(**forget);
+        response["state"] = "ok";
+        co_return json_res(200, std::move(response));
+    }
+
     // POST /v1/cell/worlds/{world}/memories — append one immutable candidate revision.
     if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
         seg[4] == "memories") {
