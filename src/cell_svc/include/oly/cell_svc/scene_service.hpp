@@ -111,6 +111,44 @@ struct SceneMessageReadRequest {
     std::uint64_t after_seq{};
     std::uint32_t limit{64};
     std::uint32_t max_bytes{64 * 1024};
+    // Governance read opt-in: include hidden/expired messages with effective state.
+    // Requires world perm_moderate_scenes in addition to scene read access.
+    bool include_hidden{false};
+};
+
+// F2++ scene message governance. Writes are data-plane operations under the world
+// partition guard; both require world perm_moderate_scenes and an active scene.
+struct ModerateSceneMessageRequest {
+    scene::SceneKey key;
+    PrincipalId actor;
+    CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::uint64_t seq{};
+    scene::SceneModerationAction action{scene::SceneModerationAction::hide};
+    std::string reason;
+};
+
+struct SetSceneRetentionRequest {
+    scene::SceneKey key;
+    PrincipalId actor;
+    CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::int64_t retention_ms{};
+};
+
+struct SceneRetentionQuery {
+    scene::SceneKey key;
+    PrincipalId reader;
+};
+
+struct SceneModerationQuery {
+    scene::SceneKey key;
+    PrincipalId reader;
+    std::uint64_t seq{};
+    std::uint64_t after_revision{};
+    std::uint32_t limit{scene::default_scene_moderation_page_rows};
 };
 
 } // namespace oly::cell_svc

@@ -122,6 +122,10 @@ scene::ScenePresenceOutcome execute_heartbeat_scene(cell::PostgresCellStore& sto
                                                     const HeartbeatSceneRequest& request);
 scene::SceneMessageOutcome execute_send_scene_message(cell::PostgresCellStore& store,
                                                       const SendSceneMessageRequest& request);
+scene::SceneModerationOutcome execute_moderate_scene_message(
+    cell::PostgresCellStore& store, const ModerateSceneMessageRequest& request);
+scene::SceneRetentionOutcome execute_set_scene_retention(
+    cell::PostgresCellStore& store, const SetSceneRetentionRequest& request);
 
 Result<scene::SceneView> read_scene(cell::PostgresCellStore& store,
                                     const SceneReadRequest& request);
@@ -135,5 +139,9 @@ Result<std::vector<scene::SceneVisitorGrantView>> read_scene_visitors(
     cell::PostgresCellStore& store, const SceneReadRequest& request);
 Result<scene::SceneMessagePage> read_scene_messages(cell::PostgresCellStore& store,
                                                     const SceneMessageReadRequest& request);
+Result<scene::SceneRetentionPolicyView> read_scene_retention(
+    cell::PostgresCellStore& store, const SceneRetentionQuery& request);
+Result<scene::SceneModerationPage> read_scene_message_moderation(
+    cell::PostgresCellStore& store, const SceneModerationQuery& request);
 
 } // namespace oly::cell_svc::detail

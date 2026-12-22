@@ -209,6 +209,55 @@ cs::SendSceneMessageRequest send_scene_message_request(const SceneHarness& h, Pr
     return request;
 }
 
+cs::ModerateSceneMessageRequest moderate_scene_message_request(
+    const SceneHarness& h, PrincipalId actor, CommandId command, sc::SceneId scene,
+    std::uint64_t seq, sc::SceneModerationAction action, std::string reason = {}) {
+    cs::ModerateSceneMessageRequest request;
+    request.key = scene_key(h, scene);
+    request.actor = actor;
+    request.command = command;
+    request.owner_cell = h.authority.owner;
+    request.owner_epoch = h.authority.epoch;
+    request.seq = seq;
+    request.action = action;
+    request.reason = std::move(reason);
+    return request;
+}
+
+cs::SetSceneRetentionRequest set_scene_retention_request(
+    const SceneHarness& h, PrincipalId actor, CommandId command, sc::SceneId scene,
+    std::int64_t retention_ms) {
+    cs::SetSceneRetentionRequest request;
+    request.key = scene_key(h, scene);
+    request.actor = actor;
+    request.command = command;
+    request.owner_cell = h.authority.owner;
+    request.owner_epoch = h.authority.epoch;
+    request.retention_ms = retention_ms;
+    return request;
+}
+
+cs::SceneRetentionQuery scene_retention_query(const SceneHarness& h, PrincipalId reader,
+                                              sc::SceneId scene) {
+    cs::SceneRetentionQuery query;
+    query.key = scene_key(h, scene);
+    query.reader = reader;
+    return query;
+}
+
+cs::SceneModerationQuery scene_moderation_query(const SceneHarness& h, PrincipalId reader,
+                                                sc::SceneId scene, std::uint64_t seq,
+                                                std::uint64_t after_revision,
+                                                std::uint32_t limit) {
+    cs::SceneModerationQuery query;
+    query.key = scene_key(h, scene);
+    query.reader = reader;
+    query.seq = seq;
+    query.after_revision = after_revision;
+    query.limit = limit;
+    return query;
+}
+
 cs::SceneReadRequest scene_read_request(const SceneHarness& h, PrincipalId reader,
                                         sc::SceneId scene) {
     cs::SceneReadRequest request;
@@ -1283,4 +1332,440 @@ TEST_CASE("Scene PG messages sequence replay conflicts bounded paging and restar
     CHECK(restart_scene_replay.replayed);
     CHECK(restart_scene_replay.effect.scene_id == scene_a);
     CHECK(world_pg::fact_count(pg->conn, h.control) == facts_after_control);
+}
+
+
+TEST_CASE("Scene PG message governance hides filters and expires by retention without deleting facts",
+          "[integration][cell_pg][scene]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene integration skipped");
+    SceneHarness h{*pg};
+    create_world(h);
+    const auto scene_a = h.new_scene();
+    require_committed(
+        h.service->create_scene(
+            create_scene_request(h, h.owner, h.new_command(), scene_a, "Gov Hall", 8)),
+        "create governance scene");
+    require_variant_ok<sc::ScenePresenceResult>(
+        h.service->enter_scene(
+            enter_scene_request(h, h.owner, h.new_command(), scene_a, 300000)),
+        "enter governance scene", "presence");
+    for (const std::string_view body : {"m1", "m2", "m3"}) {
+        const auto sent = require_variant_ok<sc::SceneMessageResult>(
+            h.service->send_scene_message(send_scene_message_request(
+                h, h.owner, h.new_command(), scene_a, body)),
+            "seed governance message", "message");
+        CHECK_FALSE(sent.replayed);
+    }
+    const auto visitor = h.new_principal();
+    const auto moderator = h.new_principal();
+    const auto outsider = h.new_principal();
+    require_committed(
+        h.service->grant_scene_visitor(grant_scene_visitor_request(
+            h, h.owner, h.new_command(), scene_a, visitor, sc::scene_perm_view)),
+        "grant governance visitor view");
+    require_committed(
+        h.service->publish_world_role(publish_world_role_request(
+            h, h.owner, h.new_command(), "moderator",
+            w::perm_read_world | w::perm_moderate_scenes, 0)),
+        "publish moderator role");
+    require_committed(
+        h.service->issue_world_grant(issue_world_grant_request(
+            h, h.owner, h.new_command(), moderator, "moderator")),
+        "grant moderator role");
+    const auto facts_before_governance = world_pg::fact_count(pg->conn, h.control);
+
+    auto read_request = [&](PrincipalId reader, bool include_hidden) {
+        auto request =
+            scene_message_read_request(h, reader, scene_a, 0, 64, 64 * 1024);
+        request.include_hidden = include_hidden;
+        return request;
+    };
+
+    const auto default_policy = require_ok(
+        h.service->get_scene_retention(scene_retention_query(h, h.owner, scene_a)),
+        "default retention policy");
+    CHECK(default_policy.key == scene_key(h, scene_a));
+    CHECK(default_policy.retention_ms == 0);
+    CHECK(default_policy.revision == 0);
+    CHECK_FALSE(default_policy.updated_by.has_value());
+    CHECK_FALSE(default_policy.command.has_value());
+    CHECK_FALSE(default_policy.updated_at.has_value());
+    expect_code_contains(
+        require_read_rejected(
+            h.service->get_scene_retention(scene_retention_query(h, outsider, scene_a)),
+            "outsider default retention read"),
+        "permission_denied", "outsider reads retention");
+
+    // Non-moderators cannot hide messages or change retention.
+    expect_code_contains(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(moderate_scene_message_request(
+                h, visitor, h.new_command(), scene_a, 2,
+                sc::SceneModerationAction::hide, "spam")),
+            "visitor moderate", "moderation"),
+        "permission_denied", "visitor cannot moderate");
+    expect_code_contains(
+        require_variant_rejected<sc::SceneRetentionResult>(
+            h.service->set_scene_retention(set_scene_retention_request(
+                h, visitor, h.new_command(), scene_a, 100)),
+            "visitor retention", "retention"),
+        "permission_denied", "visitor cannot set retention");
+    expect_code_contains(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(moderate_scene_message_request(
+                h, outsider, h.new_command(), scene_a, 2,
+                sc::SceneModerationAction::hide, "spam")),
+            "outsider moderate", "moderation"),
+        "permission_denied", "outsider cannot moderate");
+
+    // Input validation happens before storage.
+    {
+        auto bad = moderate_scene_message_request(
+            h, moderator, h.new_command(), scene_a, 0, sc::SceneModerationAction::hide);
+        expect_code_contains(
+            require_variant_rejected<sc::SceneMessageModerationResult>(
+                h.service->moderate_scene_message(bad), "zero seq moderation", "moderation"),
+            "invalid_seq", "zero seq moderation");
+        bad = moderate_scene_message_request(
+            h, moderator, h.new_command(), scene_a, 2, sc::SceneModerationAction::hide,
+            "bad\nreason");
+        expect_code_contains(
+            require_variant_rejected<sc::SceneMessageModerationResult>(
+                h.service->moderate_scene_message(bad), "control reason", "moderation"),
+            "invalid_reason", "control reason");
+        auto bad_retention = set_scene_retention_request(
+            h, moderator, h.new_command(), scene_a, 99);
+        expect_code_contains(
+            require_variant_rejected<sc::SceneRetentionResult>(
+                h.service->set_scene_retention(bad_retention), "short retention", "retention"),
+            "invalid_retention", "short retention");
+        bad_retention.retention_ms = sc::max_scene_message_retention_ms + 1;
+        expect_code_contains(
+            require_variant_rejected<sc::SceneRetentionResult>(
+                h.service->set_scene_retention(bad_retention), "long retention", "retention"),
+            "invalid_retention", "long retention");
+    }
+
+    // A moderator hides seq 2 with immutable audit evidence and replay/conflict semantics.
+    const auto hide_command = h.new_command();
+    const auto hide_request = moderate_scene_message_request(
+        h, moderator, hide_command, scene_a, 2, sc::SceneModerationAction::hide, "spam");
+    const auto hidden = require_variant_ok<sc::SceneMessageModerationResult>(
+        h.service->moderate_scene_message(hide_request), "moderator hide", "moderation");
+    CHECK_FALSE(hidden.replayed);
+    CHECK(hidden.event.key == scene_key(h, scene_a));
+    CHECK(hidden.event.seq == 2);
+    CHECK(hidden.event.revision == 1);
+    CHECK(hidden.event.action == sc::SceneModerationAction::hide);
+    CHECK(hidden.event.state == sc::SceneMessageState::hidden);
+    CHECK(hidden.event.reason == "spam");
+    CHECK(hidden.event.actor == moderator);
+    CHECK(hidden.event.command == hide_command);
+    CHECK(hidden.event.created_at.value > 0);
+
+    const auto hidden_replay = require_variant_ok<sc::SceneMessageModerationResult>(
+        h.service->moderate_scene_message(hide_request), "moderator hide replay",
+        "moderation");
+    CHECK(hidden_replay.replayed);
+    CHECK(hidden_replay.event == hidden.event);
+
+    auto conflicting = hide_request;
+    conflicting.reason = "different";
+    expect_code_contains(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(conflicting), "hide conflict", "moderation"),
+        "identity_conflict", "hide same command different reason");
+
+    expect_code_contains(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(moderate_scene_message_request(
+                h, moderator, h.new_command(), scene_a, 2,
+                sc::SceneModerationAction::hide, "again")),
+            "double hide", "moderation"),
+        "moderation_conflict", "hide already hidden message");
+    expect_code_contains(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(moderate_scene_message_request(
+                h, moderator, h.new_command(), scene_a, 1,
+                sc::SceneModerationAction::restore, "not hidden")),
+            "restore visible", "moderation"),
+        "moderation_conflict", "restore already visible message");
+
+    const auto restored = require_variant_ok<sc::SceneMessageModerationResult>(
+        h.service->moderate_scene_message(moderate_scene_message_request(
+            h, moderator, h.new_command(), scene_a, 2,
+            sc::SceneModerationAction::restore, "reviewed")),
+        "moderator restore", "moderation");
+    CHECK_FALSE(restored.replayed);
+    CHECK(restored.event.revision == 2);
+    CHECK(restored.event.action == sc::SceneModerationAction::restore);
+    CHECK(restored.event.state == sc::SceneMessageState::visible);
+    CHECK(restored.event.reason == "reviewed");
+    const auto rehidden = require_variant_ok<sc::SceneMessageModerationResult>(
+        h.service->moderate_scene_message(moderate_scene_message_request(
+            h, moderator, h.new_command(), scene_a, 2,
+            sc::SceneModerationAction::hide, "again")),
+        "moderator hide again", "moderation");
+    CHECK(rehidden.event.revision == 3);
+    CHECK(rehidden.event.state == sc::SceneMessageState::hidden);
+
+    expect_code_contains(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(moderate_scene_message_request(
+                h, moderator, h.new_command(), scene_a, 99,
+                sc::SceneModerationAction::hide, "missing")),
+            "moderate missing message", "moderation"),
+        "message_not_found", "moderate missing message");
+    expect_code_contains(
+        require_read_rejected(
+            h.service->list_scene_message_moderation(
+                scene_moderation_query(h, moderator, scene_a, 99, 0, 10)),
+            "history missing message"),
+        "message_not_found", "history missing message");
+    CHECK(world_pg::fact_count(pg->conn, h.control) == facts_before_governance);
+
+    // Ordinary reads hide seq 2; authorized include_hidden reads return effective state.
+    const auto owner_visible = require_ok(
+        h.service->list_scene_messages(read_request(h.owner, false)),
+        "owner visible messages");
+    REQUIRE(owner_visible.messages.size() == 2);
+    CHECK(owner_visible.messages[0].seq == 1);
+    CHECK(owner_visible.messages[1].seq == 3);
+    CHECK(owner_visible.messages[0].state == sc::SceneMessageState::visible);
+    CHECK(owner_visible.messages[1].state == sc::SceneMessageState::visible);
+    CHECK_FALSE(owner_visible.more);
+
+    const auto owner_all = require_ok(
+        h.service->list_scene_messages(read_request(h.owner, true)), "owner all messages");
+    REQUIRE(owner_all.messages.size() == 3);
+    CHECK(owner_all.messages[0].seq == 1);
+    CHECK(owner_all.messages[0].state == sc::SceneMessageState::visible);
+    CHECK(owner_all.messages[1].seq == 2);
+    CHECK(owner_all.messages[1].state == sc::SceneMessageState::hidden);
+    CHECK(owner_all.messages[1].body == world_pg::bytes_of("m2"));
+    CHECK(owner_all.messages[2].seq == 3);
+    CHECK(owner_all.messages[2].state == sc::SceneMessageState::visible);
+
+    const auto visitor_visible = require_ok(
+        h.service->list_scene_messages(read_request(visitor, false)),
+        "visitor visible messages");
+    REQUIRE(visitor_visible.messages.size() == 2);
+    CHECK(visitor_visible.messages[0].seq == 1);
+    CHECK(visitor_visible.messages[1].seq == 3);
+    expect_code_contains(
+        require_read_rejected(
+            h.service->list_scene_messages(read_request(visitor, true)),
+            "visitor include hidden"),
+        "permission_denied", "visitor include hidden");
+    const auto moderator_all = require_ok(
+        h.service->list_scene_messages(read_request(moderator, true)),
+        "moderator all messages");
+    REQUIRE(moderator_all.messages.size() == 3);
+    CHECK(moderator_all.messages[1].state == sc::SceneMessageState::hidden);
+
+    // Moderation audit history is ordered by revision, bounded and moderator-only.
+    const auto history = require_ok(
+        h.service->list_scene_message_moderation(
+            scene_moderation_query(h, moderator, scene_a, 2, 0, 10)),
+        "moderation history");
+    REQUIRE(history.events.size() == 3);
+    CHECK(history.events[0].revision == 1);
+    CHECK(history.events[0].action == sc::SceneModerationAction::hide);
+    CHECK(history.events[0].state == sc::SceneMessageState::hidden);
+    CHECK(history.events[1].revision == 2);
+    CHECK(history.events[1].action == sc::SceneModerationAction::restore);
+    CHECK(history.events[1].state == sc::SceneMessageState::visible);
+    CHECK(history.events[2].revision == 3);
+    CHECK(history.events[2].action == sc::SceneModerationAction::hide);
+    CHECK_FALSE(history.truncated);
+    const auto history_first = require_ok(
+        h.service->list_scene_message_moderation(
+            scene_moderation_query(h, moderator, scene_a, 2, 0, 2)),
+        "moderation history first page");
+    REQUIRE(history_first.events.size() == 2);
+    CHECK(history_first.events[0].revision == 1);
+    CHECK(history_first.events[1].revision == 2);
+    CHECK(history_first.truncated);
+    const auto history_next = require_ok(
+        h.service->list_scene_message_moderation(
+            scene_moderation_query(h, moderator, scene_a, 2, 2, 2)),
+        "moderation history next page");
+    REQUIRE(history_next.events.size() == 1);
+    CHECK(history_next.events[0].revision == 3);
+    CHECK_FALSE(history_next.truncated);
+    expect_code_contains(
+        require_read_rejected(
+            h.service->list_scene_message_moderation(
+                scene_moderation_query(h, visitor, scene_a, 2, 0, 10)),
+            "visitor moderation history"),
+        "permission_denied", "visitor reads moderation history");
+    expect_code_contains(
+        require_read_rejected(
+            h.service->list_scene_message_moderation(
+                scene_moderation_query(h, moderator, scene_a, 2, 0, 0)),
+            "zero moderation page"),
+        "page_bound_invalid", "zero moderation page");
+
+    // Retention TTL hides aged messages without touching the message rows.
+    const auto retention_command = h.new_command();
+    const auto retention_request = set_scene_retention_request(
+        h, moderator, retention_command, scene_a, 100);
+    const auto retention_set = require_variant_ok<sc::SceneRetentionResult>(
+        h.service->set_scene_retention(retention_request), "set retention", "retention");
+    CHECK_FALSE(retention_set.replayed);
+    CHECK(retention_set.policy.key == scene_key(h, scene_a));
+    CHECK(retention_set.policy.retention_ms == 100);
+    CHECK(retention_set.policy.revision == 1);
+    REQUIRE(retention_set.policy.updated_by.has_value());
+    CHECK(*retention_set.policy.updated_by == moderator);
+    REQUIRE(retention_set.policy.command.has_value());
+    CHECK(*retention_set.policy.command == retention_command);
+    REQUIRE(retention_set.policy.updated_at.has_value());
+    CHECK(retention_set.policy.updated_at->value > 0);
+
+    const auto retention_replay = require_variant_ok<sc::SceneRetentionResult>(
+        h.service->set_scene_retention(retention_request), "replay retention", "retention");
+    CHECK(retention_replay.replayed);
+    CHECK(retention_replay.policy == retention_set.policy);
+    auto retention_conflict = retention_request;
+    retention_conflict.retention_ms = 0;
+    expect_code_contains(
+        require_variant_rejected<sc::SceneRetentionResult>(
+            h.service->set_scene_retention(retention_conflict), "retention conflict",
+            "retention"),
+        "identity_conflict", "retention same command different value");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    const auto expired_visible = require_ok(
+        h.service->list_scene_messages(read_request(h.owner, false)),
+        "expired hidden from ordinary read");
+    CHECK(expired_visible.messages.empty());
+    CHECK_FALSE(expired_visible.more);
+    const auto expired_all = require_ok(
+        h.service->list_scene_messages(read_request(moderator, true)),
+        "expired visible to moderator read");
+    REQUIRE(expired_all.messages.size() == 3);
+    CHECK(expired_all.messages[0].seq == 1);
+    CHECK(expired_all.messages[0].state == sc::SceneMessageState::expired);
+    CHECK(expired_all.messages[1].seq == 2);
+    CHECK(expired_all.messages[1].state == sc::SceneMessageState::hidden);
+    CHECK(expired_all.messages[2].seq == 3);
+    CHECK(expired_all.messages[2].state == sc::SceneMessageState::expired);
+
+    world_pg::Args scene_args;
+    scene_args.id(h.key.tenant);
+    scene_args.id(h.key.world);
+    scene_args.id(scene_a);
+    CHECK(world_pg::count_rows(
+              pg->conn,
+              "SELECT count(*) FROM oly_cell.scene_messages WHERE tenant_id = $1 "
+              "AND world_id = $2 AND scene_id = $3",
+              scene_args) == 3);
+    CHECK(world_pg::count_rows(
+              pg->conn,
+              "SELECT count(*) FROM oly_cell.scene_message_moderation_events "
+              "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3",
+              scene_args) == 3);
+    CHECK(world_pg::count_rows(
+              pg->conn,
+              "SELECT count(*) FROM oly_cell.scene_message_retention_policies "
+              "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3",
+              scene_args) == 1);
+
+    // Disabling retention restores visibility for retained rows; replay of the older
+    // policy command still returns its original revision.
+    const auto disabled = require_variant_ok<sc::SceneRetentionResult>(
+        h.service->set_scene_retention(set_scene_retention_request(
+            h, h.owner, h.new_command(), scene_a, 0)),
+        "disable retention", "retention");
+    CHECK_FALSE(disabled.replayed);
+    CHECK(disabled.policy.retention_ms == 0);
+    CHECK(disabled.policy.revision == 2);
+    const auto older_replay = require_variant_ok<sc::SceneRetentionResult>(
+        h.service->set_scene_retention(retention_request), "replay older retention",
+        "retention");
+    CHECK(older_replay.replayed);
+    CHECK(older_replay.policy.revision == 1);
+    CHECK(older_replay.policy.retention_ms == 100);
+    const auto current_policy = require_ok(
+        h.service->get_scene_retention(scene_retention_query(h, h.owner, scene_a)),
+        "current retention policy");
+    CHECK(current_policy.retention_ms == 0);
+    CHECK(current_policy.revision == 2);
+    REQUIRE(current_policy.updated_by.has_value());
+    CHECK(*current_policy.updated_by == h.owner);
+
+    const auto visible_again = require_ok(
+        h.service->list_scene_messages(read_request(h.owner, false)),
+        "visible after retention disabled");
+    REQUIRE(visible_again.messages.size() == 2);
+    CHECK(visible_again.messages[0].seq == 1);
+    CHECK(visible_again.messages[1].seq == 3);
+    CHECK(visible_again.messages[0].state == sc::SceneMessageState::visible);
+    const auto moderator_after_disable = require_ok(
+        h.service->list_scene_messages(read_request(moderator, true)),
+        "moderator after retention disabled");
+    REQUIRE(moderator_after_disable.messages.size() == 3);
+    CHECK(moderator_after_disable.messages[0].state == sc::SceneMessageState::visible);
+    CHECK(moderator_after_disable.messages[1].state == sc::SceneMessageState::hidden);
+    CHECK(moderator_after_disable.messages[2].state == sc::SceneMessageState::visible);
+
+    // Frozen scenes reject governance writes but keep audit reads available.
+    require_committed(
+        h.service->set_scene_lifecycle(scene_lifecycle_request(
+            h, h.owner, h.new_command(), scene_a, cell::Lifecycle::frozen)),
+        "freeze governance scene");
+    expect_lifecycle_rejected(
+        require_variant_rejected<sc::SceneMessageModerationResult>(
+            h.service->moderate_scene_message(moderate_scene_message_request(
+                h, moderator, h.new_command(), scene_a, 2,
+                sc::SceneModerationAction::restore, "frozen")),
+            "moderate frozen scene", "moderation"),
+        "moderate frozen scene");
+    expect_lifecycle_rejected(
+        require_variant_rejected<sc::SceneRetentionResult>(
+            h.service->set_scene_retention(set_scene_retention_request(
+                h, moderator, h.new_command(), scene_a, 500)),
+            "retention frozen scene", "retention"),
+        "retention frozen scene");
+    CHECK(require_ok(h.service->list_scene_messages(read_request(h.owner, false)),
+                     "read frozen scene messages")
+              .messages.size() == 2);
+    CHECK(require_ok(h.service->get_scene_retention(
+                         scene_retention_query(h, h.owner, scene_a)),
+                     "read frozen scene retention")
+              .revision == 2);
+    CHECK(require_ok(h.service->list_scene_message_moderation(
+                         scene_moderation_query(h, moderator, scene_a, 2, 0, 10)),
+                     "read frozen scene moderation history")
+              .events.size() == 3);
+
+    // Direct SQL cannot rewrite or delete governance evidence.
+    world_pg::expect_sql_error(
+        pg->conn,
+        "UPDATE oly_cell.scene_message_moderation_events SET action = 'restore' "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3",
+        scene_args, "scene.governance_immutable");
+    world_pg::expect_sql_error(
+        pg->conn,
+        "DELETE FROM oly_cell.scene_message_moderation_events "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3",
+        scene_args, "scene.governance_immutable");
+    world_pg::expect_sql_error(
+        pg->conn,
+        "UPDATE oly_cell.scene_message_retention_policies SET retention_ms = 0 "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3",
+        scene_args, "scene.governance_immutable");
+    world_pg::expect_sql_error(
+        pg->conn,
+        "DELETE FROM oly_cell.scene_message_retention_policies "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3",
+        scene_args, "scene.governance_immutable");
+    world_pg::expect_sql_error(pg->conn,
+                               "TRUNCATE oly_cell.scene_message_moderation_events",
+                               "scene.truncate_denied");
+    world_pg::expect_sql_error(pg->conn,
+                               "TRUNCATE oly_cell.scene_message_retention_policies",
+                               "scene.truncate_denied");
 }

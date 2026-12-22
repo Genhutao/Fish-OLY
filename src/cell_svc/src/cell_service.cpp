@@ -790,6 +790,16 @@ scene::SceneMessageOutcome CellService::send_scene_message(const SendSceneMessag
     return detail::execute_send_scene_message(*impl_->store, request);
 }
 
+scene::SceneModerationOutcome CellService::moderate_scene_message(
+    const ModerateSceneMessageRequest& request) {
+    return detail::execute_moderate_scene_message(*impl_->store, request);
+}
+
+scene::SceneRetentionOutcome CellService::set_scene_retention(
+    const SetSceneRetentionRequest& request) {
+    return detail::execute_set_scene_retention(*impl_->store, request);
+}
+
 Result<scene::SceneView> CellService::get_scene(const SceneReadRequest& request) {
     return detail::read_scene(*impl_->store, request);
 }
@@ -816,6 +826,16 @@ Result<std::vector<scene::SceneVisitorGrantView>> CellService::list_scene_visito
 Result<scene::SceneMessagePage> CellService::list_scene_messages(
     const SceneMessageReadRequest& request) {
     return detail::read_scene_messages(*impl_->store, request);
+}
+
+Result<scene::SceneRetentionPolicyView> CellService::get_scene_retention(
+    const SceneRetentionQuery& request) {
+    return detail::read_scene_retention(*impl_->store, request);
+}
+
+Result<scene::SceneModerationPage> CellService::list_scene_message_moderation(
+    const SceneModerationQuery& request) {
+    return detail::read_scene_message_moderation(*impl_->store, request);
 }
 
 MemoryPutOutcome CellService::put_memory_revision(const PutMemoryRevisionRequest& request) {

@@ -282,6 +282,37 @@ struct CellSceneMessageReadRequest {
     std::uint64_t after_seq{};
     std::uint32_t limit{64};
     std::uint32_t max_bytes{64 * 1024};
+    // Governance read opt-in (requires world perm_moderate_scenes): include hidden and
+    // retention-expired messages with their effective state.
+    bool include_hidden{false};
+};
+
+struct CellModerateSceneMessageRequest {
+    scene::SceneKey key;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::uint64_t seq{};
+    scene::SceneModerationAction action{scene::SceneModerationAction::hide};
+    std::string reason;
+};
+
+struct CellSetSceneRetentionRequest {
+    scene::SceneKey key;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+    cell::CellId owner_cell;
+    cell::OwnerEpoch owner_epoch;
+    std::int64_t retention_ms{};
+};
+
+struct CellSceneModerationReadRequest {
+    scene::SceneKey key;
+    oly::PrincipalId reader;
+    std::uint64_t seq{};
+    std::uint64_t after_revision{};
+    std::uint32_t limit{scene::default_scene_moderation_page_rows};
 };
 
 struct CellEnterSceneRequest {
@@ -1247,6 +1278,26 @@ public:
     virtual Result<scene::SceneMessagePage> list_scene_messages(
         const CellSceneMessageReadRequest&) {
         return unexpected(err("cell.unsupported", "scene message listing is not supported"));
+    }
+    virtual scene::SceneModerationOutcome moderate_scene_message(
+        const CellModerateSceneMessageRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "scene message moderation is not supported")};
+    }
+    virtual scene::SceneRetentionOutcome set_scene_retention(
+        const CellSetSceneRetentionRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "scene retention policy is not supported")};
+    }
+    virtual Result<scene::SceneRetentionPolicyView> get_scene_retention(
+        const CellSceneReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "scene retention policy read is not supported"));
+    }
+    virtual Result<scene::SceneModerationPage> list_scene_message_moderation(
+        const CellSceneModerationReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "scene moderation history is not supported"));
     }
     // Optional F3 scoped-memory port (appended after the F2 surface).
     virtual CellMemoryPutOutcome put_memory_revision(const CellMemoryPutRequest&) {

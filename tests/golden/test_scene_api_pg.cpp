@@ -1529,3 +1529,314 @@ TEST_CASE("Scene PG WS subscription does not depend on the subscriber's presence
     require_scene_message(subscriber.read(), stream, 2, api.owner.str(), text_hex("two"));
     CHECK(subscriber.quiet(kWsQuiet).empty());
 }
+
+
+TEST_CASE("Scene PG HTTP message governance hides filters and expires by retention",
+          "[integration][api][cell][scene]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene HTTP e2e skipped");
+    SceneApiFixture api{*pg};
+    SceneWsRig rig{api, *pg, "Governance Hall"};
+    rig.post("m1");
+    rig.post("m2");
+    rig.post("m3");
+
+    const auto moderator = pg->next_id<PrincipalId>();
+    api.server->auth().register_service_token("scene-mod-admin", moderator, api::kScopeAdmin);
+    api.server->auth().register_service_token("scene-mod-read", moderator, api::kScopeRead);
+    api.server->auth().register_service_token("scene-visitor-admin", api.visitor,
+                                              api::kScopeAdmin);
+    body_at(api.post(api.world_path("/roles"),
+                     bj::object{{"role", "moderator"},
+                                {"permissions", static_cast<std::int64_t>(
+                                                    w::perm_read_world |
+                                                    w::perm_moderate_scenes)},
+                                {"max_delegation_depth", std::int64_t{0}},
+                                {"command", pg->next_id<CommandId>().str()}}),
+            200);
+    body_at(api.post(api.world_path("/grants"),
+                     bj::object{{"principal", moderator.str()},
+                                {"role", "moderator"},
+                                {"extra_permissions", std::int64_t{0}},
+                                {"command", pg->next_id<CommandId>().str()}}),
+            200);
+    body_at(api.post(api.scene_path(rig.scene, "/visitors"),
+                     api.visitor_grant_body(api.visitor, 1, pg->next_id<CommandId>())),
+            200);
+
+    const std::string moderation_path = api.scene_path(rig.scene, "/messages/2/moderation");
+    const std::string retention_path = api.scene_path(rig.scene, "/retention");
+    const std::string governance_path = api.scene_path(rig.scene, "/governance");
+
+    // Scope, permission and input gates.
+    require_scope_rejected(api.post(
+        moderation_path,
+        bj::object{{"command", pg->next_id<CommandId>().str()}, {"action", "hide"}},
+        "scene-owner-read"));
+    require_scope_rejected(api.post(
+        retention_path,
+        bj::object{{"command", pg->next_id<CommandId>().str()}, {"retention_ms", 100}},
+        "scene-owner-read"));
+    require_permission_denied(api.post(
+        moderation_path,
+        bj::object{{"command", pg->next_id<CommandId>().str()}, {"action", "hide"}},
+        "scene-visitor-admin"));
+    require_permission_denied(api.post(
+        retention_path,
+        bj::object{{"command", pg->next_id<CommandId>().str()}, {"retention_ms", 100}},
+        "scene-visitor-admin"));
+    require_error_contains(
+        api.post(moderation_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"action", "delete"}}),
+        400, {"validation_failed"});
+    require_error_contains(
+        api.post(moderation_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"action", "hide"},
+                            {"reason", "bad\nreason"}}),
+        400, {"validation_failed"});
+    require_error_contains(
+        api.post(retention_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"retention_ms", 99}}),
+        400, {"validation_failed"});
+    require_error_contains(
+        api.post(retention_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"retention_ms", sc::max_scene_message_retention_ms + 1}}),
+        400, {"validation_failed"});
+
+    // Default retention is visible without materializing a policy row.
+    {
+        const auto governance = body_at(api.get(governance_path), 200);
+        CHECK(number(governance.at("retention_ms")) == 0);
+        CHECK(number(governance.at("revision")) == 0);
+        CHECK(jstr(governance.at("scene")) == rig.scene.str());
+    }
+
+    // Moderator hides seq 2, exact replay returns the original evidence, conflicts reject.
+    const auto hide_cmd = pg->next_id<CommandId>();
+    const auto hide_body = bj::object{{"command", hide_cmd.str()},
+                                      {"action", "hide"},
+                                      {"reason", "spam"}};
+    const auto hidden =
+        body_at(api.post(moderation_path, hide_body, "scene-mod-admin"), 201);
+    CHECK(jstr(hidden.at("state")) == "moderated");
+    CHECK_FALSE(hidden.at("replayed").as_bool());
+    CHECK(number(hidden.at("seq")) == 2);
+    const auto& hidden_event = hidden.at("moderation").as_object();
+    CHECK(number(hidden_event.at("seq")) == 2);
+    CHECK(number(hidden_event.at("revision")) == 1);
+    CHECK(jstr(hidden_event.at("action")) == "hide");
+    CHECK(jstr(hidden_event.at("state")) == "hidden");
+    CHECK(jstr(hidden_event.at("reason")) == "spam");
+    CHECK(jstr(hidden_event.at("actor")) == moderator.str());
+    CHECK(jstr(hidden_event.at("command")) == hide_cmd.str());
+    CHECK(number(hidden_event.at("created_at_ms")) > 0);
+    {
+        const auto replay =
+            body_at(api.post(moderation_path, hide_body, "scene-mod-admin"), 200);
+        CHECK(replay.at("replayed").as_bool());
+        CHECK(replay.at("moderation") == hidden.at("moderation"));
+    }
+    {
+        auto conflict = hide_body;
+        conflict["reason"] = "other";
+        require_error_contains(api.post(moderation_path, conflict, "scene-mod-admin"), 409,
+                               {"identity_conflict"});
+    }
+    require_error_contains(
+        api.post(moderation_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"action", "hide"}},
+                 "scene-mod-admin"),
+        409, {"moderation_conflict"});
+
+    const auto restore =
+        body_at(api.post(moderation_path,
+                         bj::object{{"command", pg->next_id<CommandId>().str()},
+                                    {"action", "restore"},
+                                    {"reason", "reviewed"}},
+                         "scene-mod-admin"),
+                201);
+    CHECK(number(restore.at("moderation").as_object().at("revision")) == 2);
+    CHECK(jstr(restore.at("moderation").as_object().at("action")) == "restore");
+    CHECK(jstr(restore.at("moderation").as_object().at("state")) == "visible");
+    const auto rehidden =
+        body_at(api.post(moderation_path,
+                         bj::object{{"command", pg->next_id<CommandId>().str()},
+                                    {"action", "hide"},
+                                    {"reason", "again"}},
+                         "scene-mod-admin"),
+                201);
+    CHECK(number(rehidden.at("moderation").as_object().at("revision")) == 3);
+    CHECK(jstr(rehidden.at("moderation").as_object().at("state")) == "hidden");
+
+    require_error_contains(
+        api.post(api.scene_path(rig.scene, "/messages/99/moderation"),
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"action", "hide"}},
+                 "scene-mod-admin"),
+        404, {"scene.message_not_found"});
+
+    // Read faces: ordinary reads hide seq 2; authorized include_hidden reveals states.
+    {
+        const auto page = body_at(api.get(rig.messages_path), 200);
+        const auto& messages = page.at("messages").as_array();
+        REQUIRE(messages.size() == 2);
+        CHECK(number(messages[0].as_object().at("seq")) == 1);
+        CHECK(jstr(messages[0].as_object().at("state")) == "visible");
+        CHECK(number(messages[1].as_object().at("seq")) == 3);
+        CHECK(jstr(messages[1].as_object().at("state")) == "visible");
+    }
+    {
+        const auto page =
+            body_at(api.get(rig.messages_path + "?include_hidden=1"), 200);
+        const auto& messages = page.at("messages").as_array();
+        REQUIRE(messages.size() == 3);
+        CHECK(number(messages[0].as_object().at("seq")) == 1);
+        CHECK(jstr(messages[0].as_object().at("state")) == "visible");
+        CHECK(number(messages[1].as_object().at("seq")) == 2);
+        CHECK(jstr(messages[1].as_object().at("state")) == "hidden");
+        CHECK(number(messages[2].as_object().at("seq")) == 3);
+        CHECK(jstr(messages[2].as_object().at("state")) == "visible");
+    }
+    {
+        const auto page =
+            body_at(api.get(rig.messages_path, "scene-visitor-read"), 200);
+        REQUIRE(page.at("messages").as_array().size() == 2);
+        require_permission_denied(api.get(
+            rig.messages_path + "?include_hidden=1", "scene-visitor-read"));
+        require_error_contains(
+            api.get(rig.messages_path + "?include_hidden=2", "scene-owner-read"), 400,
+            {"validation_failed"});
+    }
+    {
+        const auto page = body_at(
+            api.get(rig.messages_path + "?include_hidden=1", "scene-mod-read"), 200);
+        REQUIRE(page.at("messages").as_array().size() == 3);
+        CHECK(jstr(page.at("messages").as_array()[1].as_object().at("state")) == "hidden");
+    }
+
+    // Moderation history read: ordered revisions, keyset paging and permission gate.
+    {
+        const auto history = body_at(api.get(moderation_path, "scene-mod-read"), 200);
+        const auto& events = history.at("moderation").as_array();
+        REQUIRE(events.size() == 3);
+        CHECK(number(events[0].as_object().at("revision")) == 1);
+        CHECK(jstr(events[0].as_object().at("action")) == "hide");
+        CHECK(number(events[1].as_object().at("revision")) == 2);
+        CHECK(jstr(events[1].as_object().at("action")) == "restore");
+        CHECK(number(events[2].as_object().at("revision")) == 3);
+        CHECK(jstr(events[2].as_object().at("action")) == "hide");
+        CHECK_FALSE(history.at("truncated").as_bool());
+        const auto first =
+            body_at(api.get(moderation_path + "?limit=2", "scene-mod-read"), 200);
+        CHECK(first.at("moderation").as_array().size() == 2);
+        CHECK(first.at("truncated").as_bool());
+        const auto next = body_at(
+            api.get(moderation_path + "?after_revision=2&limit=2", "scene-mod-read"), 200);
+        REQUIRE(next.at("moderation").as_array().size() == 1);
+        CHECK(number(next.at("moderation").as_array()[0].as_object().at("revision")) == 3);
+        CHECK_FALSE(next.at("truncated").as_bool());
+        require_permission_denied(api.get(moderation_path, "scene-visitor-read"));
+        require_error_contains(api.get(moderation_path + "?limit=0", "scene-mod-read"),
+                               413, {"scene.page_bound_invalid"});
+        require_error_contains(api.get(moderation_path + "?limit=65", "scene-mod-read"),
+                               413, {"scene.page_bound_invalid"});
+        require_error_contains(
+            api.get(api.scene_path(rig.scene, "/messages/99/moderation"),
+                    "scene-mod-read"),
+            404, {"scene.message_not_found"});
+    }
+
+    // Retention policy write, replay/conflict and read-back.
+    const auto retention_cmd = pg->next_id<CommandId>();
+    const auto retention_body = bj::object{{"command", retention_cmd.str()},
+                                           {"retention_ms", std::int64_t{100}}};
+    const auto retained =
+        body_at(api.post(retention_path, retention_body, "scene-mod-admin"), 201);
+    CHECK(jstr(retained.at("state")) == "retention_set");
+    CHECK_FALSE(retained.at("replayed").as_bool());
+    CHECK(number(retained.at("retention_ms")) == 100);
+    CHECK(number(retained.at("revision")) == 1);
+    CHECK(jstr(retained.at("updated_by")) == moderator.str());
+    CHECK(jstr(retained.at("command")) == retention_cmd.str());
+    CHECK(number(retained.at("updated_at_ms")) > 0);
+    {
+        const auto replay =
+            body_at(api.post(retention_path, retention_body, "scene-mod-admin"), 200);
+        CHECK(replay.at("replayed").as_bool());
+        CHECK(number(replay.at("revision")) == 1);
+        CHECK(number(replay.at("retention_ms")) == 100);
+        auto conflict = retention_body;
+        conflict["retention_ms"] = std::int64_t{0};
+        require_error_contains(api.post(retention_path, conflict, "scene-mod-admin"),
+                               409, {"identity_conflict"});
+        const auto governance = body_at(api.get(governance_path), 200);
+        CHECK(number(governance.at("retention_ms")) == 100);
+        CHECK(number(governance.at("revision")) == 1);
+        CHECK(jstr(governance.at("updated_by")) == moderator.str());
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    {
+        const auto page = body_at(api.get(rig.messages_path), 200);
+        CHECK(page.at("messages").as_array().empty());
+        const auto all = body_at(
+            api.get(rig.messages_path + "?include_hidden=1", "scene-mod-read"), 200);
+        const auto& messages = all.at("messages").as_array();
+        REQUIRE(messages.size() == 3);
+        CHECK(jstr(messages[0].as_object().at("state")) == "expired");
+        CHECK(jstr(messages[1].as_object().at("state")) == "hidden");
+        CHECK(jstr(messages[2].as_object().at("state")) == "expired");
+    }
+
+    // Disabling retention restores visibility of retained rows without touching facts.
+    const auto disable_body = bj::object{{"command", pg->next_id<CommandId>().str()},
+                                         {"retention_ms", std::int64_t{0}}};
+    const auto disabled =
+        body_at(api.post(retention_path, disable_body, "scene-owner-admin"), 201);
+    CHECK(number(disabled.at("revision")) == 2);
+    CHECK(number(disabled.at("retention_ms")) == 0);
+    {
+        const auto page = body_at(api.get(rig.messages_path), 200);
+        REQUIRE(page.at("messages").as_array().size() == 2);
+        CHECK(number(page.at("messages").as_array()[0].as_object().at("seq")) == 1);
+        CHECK(number(page.at("messages").as_array()[1].as_object().at("seq")) == 3);
+        const auto all = body_at(
+            api.get(rig.messages_path + "?include_hidden=1", "scene-mod-read"), 200);
+        REQUIRE(all.at("messages").as_array().size() == 3);
+        CHECK(jstr(all.at("messages").as_array()[0].as_object().at("state")) == "visible");
+        CHECK(jstr(all.at("messages").as_array()[1].as_object().at("state")) == "hidden");
+        CHECK(jstr(all.at("messages").as_array()[2].as_object().at("state")) == "visible");
+        const auto governance = body_at(api.get(governance_path), 200);
+        CHECK(number(governance.at("revision")) == 2);
+        CHECK(number(governance.at("retention_ms")) == 0);
+        CHECK(jstr(governance.at("updated_by")) == api.owner.str());
+    }
+
+    // Frozen scenes reject governance writes but keep governance reads.
+    body_at(api.post(api.scene_path(rig.scene, "/lifecycle"),
+                     api.lifecycle_body("frozen", pg->next_id<CommandId>())),
+            200);
+    require_error_contains(
+        api.post(moderation_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"action", "restore"}},
+                 "scene-mod-admin"),
+        409, {"lifecycle_denied"});
+    require_error_contains(
+        api.post(retention_path,
+                 bj::object{{"command", pg->next_id<CommandId>().str()},
+                            {"retention_ms", std::int64_t{500}}},
+                 "scene-mod-admin"),
+        409, {"lifecycle_denied"});
+    CHECK(body_at(api.get(rig.messages_path), 200).at("messages").as_array().size() == 2);
+    CHECK(number(body_at(api.get(governance_path), 200).at("revision")) == 2);
+    CHECK(body_at(api.get(moderation_path, "scene-mod-read"), 200)
+              .at("moderation")
+              .as_array()
+              .size() == 3);
+}

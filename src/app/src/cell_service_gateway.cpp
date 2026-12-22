@@ -560,7 +560,63 @@ Result<scene::SceneMessagePage> CellServiceGateway::list_scene_messages(
     converted.after_seq = request.after_seq;
     converted.limit = request.limit;
     converted.max_bytes = request.max_bytes;
+    converted.include_hidden = request.include_hidden;
     return service_->list_scene_messages(converted);
+}
+
+scene::SceneModerationOutcome CellServiceGateway::moderate_scene_message(
+    const api::CellModerateSceneMessageRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ModerateSceneMessageRequest converted;
+    converted.key = request.key;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    converted.seq = request.seq;
+    converted.action = request.action;
+    converted.reason = request.reason;
+    return service_->moderate_scene_message(converted);
+}
+
+scene::SceneRetentionOutcome CellServiceGateway::set_scene_retention(
+    const api::CellSetSceneRetentionRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::SetSceneRetentionRequest converted;
+    converted.key = request.key;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    converted.owner_cell = request.owner_cell;
+    converted.owner_epoch = request.owner_epoch;
+    converted.retention_ms = request.retention_ms;
+    return service_->set_scene_retention(converted);
+}
+
+Result<scene::SceneRetentionPolicyView> CellServiceGateway::get_scene_retention(
+    const api::CellSceneReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneRetentionQuery converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    return service_->get_scene_retention(converted);
+}
+
+Result<scene::SceneModerationPage> CellServiceGateway::list_scene_message_moderation(
+    const api::CellSceneModerationReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::SceneModerationQuery converted;
+    converted.key = request.key;
+    converted.reader = request.reader;
+    converted.seq = request.seq;
+    converted.after_revision = request.after_revision;
+    converted.limit = request.limit;
+    return service_->list_scene_message_moderation(converted);
 }
 
 api::CellMemoryPutOutcome CellServiceGateway::put_memory_revision(

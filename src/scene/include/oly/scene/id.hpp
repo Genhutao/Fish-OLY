@@ -33,6 +33,18 @@ inline constexpr std::size_t max_scene_message_body_bytes = 16 * 1024;
 inline constexpr std::size_t max_scene_list_rows = 1024;
 inline constexpr std::uint32_t max_scene_message_page_rows = 256;
 inline constexpr std::uint32_t max_scene_message_page_bytes = 256 * 1024;
+// Scene message governance: 0 disables retention expiry; explicit TTL leases
+// (100 ms .. 10 years) hide aged messages from ordinary reads without deleting rows.
+inline constexpr std::int64_t min_scene_message_retention_ms = 100;
+inline constexpr std::int64_t max_scene_message_retention_ms =
+    10LL * 365 * 24 * 60 * 60 * 1000;
+inline constexpr std::uint32_t max_scene_moderation_page_rows = 64;
+inline constexpr std::uint32_t default_scene_moderation_page_rows = 64;
+inline constexpr bool valid_scene_message_retention_ms(std::int64_t retention_ms) noexcept {
+    return retention_ms == 0 ||
+           (retention_ms >= min_scene_message_retention_ms &&
+            retention_ms <= max_scene_message_retention_ms);
+}
 
 inline constexpr bool is_known_scene_permission_mask(ScenePermissionMask mask) noexcept {
     return (mask & ~scene_all_permissions) == 0;
@@ -77,6 +89,11 @@ inline bool valid_scene_title(std::string_view title) noexcept {
         i += width;
     }
     return true;
+}
+
+// Optional moderation reason: empty, or 1..200 valid UTF-8 bytes without controls.
+inline bool valid_scene_moderation_reason(std::string_view reason) noexcept {
+    return reason.empty() || valid_scene_title(reason);
 }
 
 } // namespace oly::scene

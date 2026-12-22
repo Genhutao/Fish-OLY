@@ -289,6 +289,9 @@ public:
     scene::SceneLeaveOutcome leave_scene(const LeaveSceneRequest& request);
     scene::ScenePresenceOutcome heartbeat_scene(const HeartbeatSceneRequest& request);
     scene::SceneMessageOutcome send_scene_message(const SendSceneMessageRequest& request);
+    scene::SceneModerationOutcome moderate_scene_message(
+        const ModerateSceneMessageRequest& request);
+    scene::SceneRetentionOutcome set_scene_retention(const SetSceneRetentionRequest& request);
     Result<scene::SceneView> get_scene(const SceneReadRequest& request);
     Result<std::vector<scene::SceneView>> list_scenes(const SceneListRequest& request);
     Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
@@ -298,6 +301,10 @@ public:
     Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
         const SceneReadRequest& request);
     Result<scene::SceneMessagePage> list_scene_messages(const SceneMessageReadRequest& request);
+    Result<scene::SceneRetentionPolicyView> get_scene_retention(
+        const SceneRetentionQuery& request);
+    Result<scene::SceneModerationPage> list_scene_message_moderation(
+        const SceneModerationQuery& request);
 
     // F3 scoped memories. Mutations issue signed command identities over the session's
     // deterministic Cell stream identity; storage retains idempotent receipts and full

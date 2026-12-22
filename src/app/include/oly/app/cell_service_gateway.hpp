@@ -72,6 +72,14 @@ public:
         const api::CellSceneReadRequest& request) override;
     Result<scene::SceneMessagePage> list_scene_messages(
         const api::CellSceneMessageReadRequest& request) override;
+    scene::SceneModerationOutcome moderate_scene_message(
+        const api::CellModerateSceneMessageRequest& request) override;
+    scene::SceneRetentionOutcome set_scene_retention(
+        const api::CellSetSceneRetentionRequest& request) override;
+    Result<scene::SceneRetentionPolicyView> get_scene_retention(
+        const api::CellSceneReadRequest& request) override;
+    Result<scene::SceneModerationPage> list_scene_message_moderation(
+        const api::CellSceneModerationReadRequest& request) override;
     Result<api::CellAuthority> authority(const cell::StreamKey& stream,
                                          oly::PrincipalId reader,
                                          std::uint64_t required_permissions) override;

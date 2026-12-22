@@ -56,12 +56,49 @@ struct SceneMessageSendRequest {
     std::vector<std::byte> body;
 };
 
+struct SceneMessageModerationRequest {
+    SceneKey key;
+    PrincipalId actor;
+    cell::CommandKey command;
+    cell::RequestDigest digest;
+    SceneWriteGuard guard;
+    std::uint64_t seq{};
+    SceneModerationAction action{SceneModerationAction::hide};
+    std::string reason;
+};
+
+struct SceneRetentionPolicyRequest {
+    SceneKey key;
+    PrincipalId actor;
+    cell::CommandKey command;
+    cell::RequestDigest digest;
+    SceneWriteGuard guard;
+    std::int64_t retention_ms{};
+};
+
+struct SceneModerationReadRequest {
+    SceneKey key;
+    PrincipalId reader;
+    std::uint64_t seq{};
+    std::uint64_t after_revision{};
+    std::uint32_t limit{default_scene_moderation_page_rows};
+};
+
+struct SceneRetentionReadRequest {
+    SceneKey key;
+    PrincipalId reader;
+};
+
 using ScenePresenceOutcome =
     std::variant<ScenePresenceResult, cell::NotCommitted, cell::UnknownCommit>;
 using SceneLeaveOutcome =
     std::variant<SceneLeaveResult, cell::NotCommitted, cell::UnknownCommit>;
 using SceneMessageOutcome =
     std::variant<SceneMessageResult, cell::NotCommitted, cell::UnknownCommit>;
+using SceneModerationOutcome =
+    std::variant<SceneMessageModerationResult, cell::NotCommitted, cell::UnknownCommit>;
+using SceneRetentionOutcome =
+    std::variant<SceneRetentionResult, cell::NotCommitted, cell::UnknownCommit>;
 
 // Blocking port: invoke only from the bounded Cell IO domain.
 class SceneStore {
@@ -72,6 +109,10 @@ public:
     virtual ScenePresenceOutcome heartbeat_scene(const SceneHeartbeatRequest& request) = 0;
     virtual SceneLeaveOutcome leave_scene(const SceneLeaveRequest& request) = 0;
     virtual SceneMessageOutcome send_scene_message(const SceneMessageSendRequest& request) = 0;
+    virtual SceneModerationOutcome moderate_scene_message(
+        const SceneMessageModerationRequest& request) = 0;
+    virtual SceneRetentionOutcome set_scene_message_retention(
+        const SceneRetentionPolicyRequest& request) = 0;
 
     virtual Result<SceneView> get_scene(const SceneKey& key, PrincipalId reader) = 0;
     virtual Result<std::vector<SceneView>> list_scenes(const world::WorldKey& key,
@@ -85,7 +126,12 @@ public:
     virtual Result<SceneMessagePage> list_scene_messages(const SceneKey& key, PrincipalId reader,
                                                          std::uint64_t after_seq,
                                                          std::uint32_t limit,
-                                                         std::uint32_t max_bytes) = 0;
+                                                         std::uint32_t max_bytes,
+                                                         bool include_hidden) = 0;
+    virtual Result<SceneRetentionPolicyView> get_scene_message_retention(
+        const SceneKey& key, PrincipalId reader) = 0;
+    virtual Result<SceneModerationPage> list_scene_message_moderation(
+        const SceneModerationReadRequest& request) = 0;
 };
 
 } // namespace oly::scene

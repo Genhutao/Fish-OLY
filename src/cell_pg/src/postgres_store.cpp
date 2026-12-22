@@ -8728,6 +8728,26 @@ Result<void> require_scene_schema(PgConn& conn) {
     return {};
 }
 
+constexpr const char* kSceneGovernanceSchemaCheckSql =
+    "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=31 "
+    "AND candidate='0031_scene_message_governance')";
+
+Result<void> require_scene_governance_schema(PgConn& conn) {
+    auto row = simple_query(conn, kSceneGovernanceSchemaCheckSql);
+    if (!row) return unexpected(row.error());
+    if (PQntuples(*row) != 1) {
+        return unexpected(
+            err("cell.storage_corrupt", "scene governance schema check returned no row"));
+    }
+    auto ready = bool_at(row->get(), 0, 0);
+    if (!ready) return unexpected(ready.error());
+    if (!*ready) {
+        return unexpected(err("cell.schema_upgrade_required",
+                              "scene message governance requires migration 0031"));
+    }
+    return {};
+}
+
 bool is_scene_mutation(const world::WorldMutation& mutation) {
     return std::holds_alternative<world::CreateSceneMutation>(mutation) ||
            std::holds_alternative<world::UpdateSceneMutation>(mutation) ||
@@ -8967,6 +8987,14 @@ Result<void> require_scene_read_access(PgConn& conn, const scene::SceneKey& key,
         return unexpected(err("scene.permission_denied"));
     }
     return {};
+}
+
+// Moderation authority is a world permission (owner implicit); scene visitors cannot
+// hold it. Requires the world row and active/current actor access at database time.
+Result<void> require_scene_moderator_access(PgConn& conn, const scene::SceneKey& key,
+                                           PrincipalId actor, UnixMillis now) {
+    return require_scene_world_access(conn, world::WorldKey{key.tenant, key.world}, actor,
+                                      now, world::perm_moderate_scenes);
 }
 
 struct SceneParticipantRow {
@@ -12157,9 +12185,501 @@ Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_
     return out;
 }
 
+struct SceneModerationEventRow {
+    std::uint64_t seq{};
+    std::uint64_t revision{};
+    scene::SceneModerationAction action{scene::SceneModerationAction::hide};
+    std::string reason;
+    PrincipalId actor;
+    CommandId command;
+    std::int64_t digest_version{};
+    ContentId digest_hash;
+    std::int64_t created_at_ms{};
+};
+
+Result<SceneModerationEventRow> parse_moderation_event_row(const PGresult* result, int row) {
+    auto seq = i64_at(result, row, 0);
+    auto revision = i64_at(result, row, 1);
+    std::string action_text = text_at(result, row, 2);
+    auto action = scene::scene_moderation_action_from_name(action_text);
+    std::string reason = text_at(result, row, 3);
+    auto actor = id_at<PrincipalId>(result, row, 4);
+    auto command = id_at<CommandId>(result, row, 5);
+    auto digest_version = i64_at(result, row, 6);
+    auto digest_hash = content_at(result, row, 7);
+    auto created_at = i64_at(result, row, 8);
+    if (!seq) return unexpected(seq.error());
+    if (!revision) return unexpected(revision.error());
+    if (!action) return unexpected(err("cell.storage_corrupt", "invalid moderation action row"));
+    if (!actor) return unexpected(actor.error());
+    if (!command) return unexpected(command.error());
+    if (!digest_version) return unexpected(digest_version.error());
+    if (!digest_hash) return unexpected(digest_hash.error());
+    if (!created_at) return unexpected(created_at.error());
+    if (*seq <= 0 || *revision <= 0 || !scene::valid_scene_moderation_reason(reason) ||
+        actor->is_nil() || command->is_nil() || *digest_version <= 0 ||
+        digest_hash->is_nil() || *created_at < 0) {
+        return unexpected(err("cell.storage_corrupt", "invalid scene moderation event row"));
+    }
+    SceneModerationEventRow parsed;
+    parsed.seq = static_cast<std::uint64_t>(*seq);
+    parsed.revision = static_cast<std::uint64_t>(*revision);
+    parsed.action = *action;
+    parsed.reason = std::move(reason);
+    parsed.actor = *actor;
+    parsed.command = *command;
+    parsed.digest_version = *digest_version;
+    parsed.digest_hash = *digest_hash;
+    parsed.created_at_ms = *created_at;
+    return parsed;
+}
+
+scene::SceneMessageModerationView moderation_event_view(const scene::SceneKey& key,
+                                                        const SceneModerationEventRow& row) {
+    scene::SceneMessageModerationView view;
+    view.key = key;
+    view.seq = row.seq;
+    view.revision = row.revision;
+    view.action = row.action;
+    view.state = row.action == scene::SceneModerationAction::hide
+                     ? scene::SceneMessageState::hidden
+                     : scene::SceneMessageState::visible;
+    view.reason = row.reason;
+    view.actor = row.actor;
+    view.command = row.command;
+    view.created_at = UnixMillis{row.created_at_ms};
+    return view;
+}
+
+struct SceneRetentionRow {
+    std::int64_t retention_ms{};
+    std::uint64_t revision{};
+    PrincipalId actor;
+    CommandId command;
+    std::int64_t digest_version{};
+    ContentId digest_hash;
+    std::int64_t created_at_ms{};
+};
+
+Result<SceneRetentionRow> parse_retention_row(const PGresult* result, int row) {
+    auto retention_ms = i64_at(result, row, 0);
+    auto revision = i64_at(result, row, 1);
+    auto actor = id_at<PrincipalId>(result, row, 2);
+    auto command = id_at<CommandId>(result, row, 3);
+    auto digest_version = i64_at(result, row, 4);
+    auto digest_hash = content_at(result, row, 5);
+    auto created_at = i64_at(result, row, 6);
+    if (!retention_ms) return unexpected(retention_ms.error());
+    if (!revision) return unexpected(revision.error());
+    if (!actor) return unexpected(actor.error());
+    if (!command) return unexpected(command.error());
+    if (!digest_version) return unexpected(digest_version.error());
+    if (!digest_hash) return unexpected(digest_hash.error());
+    if (!created_at) return unexpected(created_at.error());
+    if (!scene::valid_scene_message_retention_ms(*retention_ms) || *revision <= 0 ||
+        actor->is_nil() || command->is_nil() || *digest_version <= 0 ||
+        digest_hash->is_nil() || *created_at < 0) {
+        return unexpected(err("cell.storage_corrupt", "invalid scene retention policy row"));
+    }
+    SceneRetentionRow parsed;
+    parsed.retention_ms = *retention_ms;
+    parsed.revision = static_cast<std::uint64_t>(*revision);
+    parsed.actor = *actor;
+    parsed.command = *command;
+    parsed.digest_version = *digest_version;
+    parsed.digest_hash = *digest_hash;
+    parsed.created_at_ms = *created_at;
+    return parsed;
+}
+
+scene::SceneRetentionPolicyView retention_policy_view(const scene::SceneKey& key,
+                                                      const SceneRetentionRow& row) {
+    scene::SceneRetentionPolicyView view;
+    view.key = key;
+    view.retention_ms = row.retention_ms;
+    view.revision = row.revision;
+    view.updated_by = row.actor;
+    view.command = row.command;
+    view.updated_at = UnixMillis{row.created_at_ms};
+    return view;
+}
+
+scene::SceneModerationOutcome PostgresCellStore::moderate_scene_message(
+    const scene::SceneMessageModerationRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return NotCommitted{key_ok.error()};
+    auto command_ok = validate_scene_command(request.key, request.actor, request.command,
+                                             "scene.message.moderate");
+    if (!command_ok) return NotCommitted{command_ok.error()};
+    auto digest_ok = validate_scene_digest(request.digest);
+    if (!digest_ok) return NotCommitted{digest_ok.error()};
+    if (request.seq == 0 ||
+        request.seq >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return NotCommitted{err("scene.invalid_seq",
+                                "scene message seq must be a positive integer")};
+    }
+    if (request.action != scene::SceneModerationAction::hide &&
+        request.action != scene::SceneModerationAction::restore) {
+        return NotCommitted{
+            err("scene.invalid_moderation_action", "action must be hide or restore")};
+    }
+    if (!scene::valid_scene_moderation_reason(request.reason)) {
+        return NotCommitted{
+            err("scene.invalid_reason",
+                "reason must be <= 200 UTF-8 bytes without control characters")};
+    }
+    auto guard_ok = validate_scene_guard(request.key, request.guard);
+    if (!guard_ok) return NotCommitted{guard_ok.error()};
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> scene::SceneModerationOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> scene::SceneModerationOutcome {
+        return UnknownCommit{request.command, std::move(error)};
+    };
+
+    auto schema = require_scene_schema(conn);
+    if (!schema) return reject(schema.error());
+    auto governance = require_scene_governance_schema(conn);
+    if (!governance) return reject(governance.error());
+    auto partition_ok = lock_scene_partition(conn, request.guard);
+    if (!partition_ok) return reject(partition_ok.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return reject(now_value.error());
+    const std::int64_t now = *now_value;
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, request.key, expected_partition,
+                                    SceneRowLock::update);
+    if (!scene_row) return reject(scene_row.error());
+    if (scene_row->lifecycle != Lifecycle::active) {
+        return reject(err("scene.lifecycle_denied"));
+    }
+    auto moderator = require_scene_moderator_access(conn, request.key, request.actor,
+                                                    UnixMillis{now});
+    if (!moderator) return reject(moderator.error());
+
+    Params message_params;
+    message_params.add_id(request.key.tenant);
+    message_params.add_id(request.key.world);
+    message_params.add_id(request.key.scene);
+    message_params.add_i64(static_cast<std::int64_t>(request.seq));
+    auto message_row = exec_params(conn,
+        "SELECT 1 FROM oly_cell.scene_messages WHERE tenant_id = $1 AND world_id = $2 "
+        "AND scene_id = $3 AND seq = $4",
+        message_params);
+    if (!message_row) return reject(message_row.error());
+    if (PQntuples(*message_row) == 0) {
+        return reject(err("scene.message_not_found", "scene message does not exist"));
+    }
+    if (PQntuples(*message_row) != 1) {
+        return reject(err("cell.storage_corrupt", "duplicate scene message row"));
+    }
+
+    // Replay is checked by command id before state transitions so an exact retry keeps
+    // returning its original decision even after later moderation changes.
+    Params replay_params;
+    replay_params.add_id(request.key.tenant);
+    replay_params.add_id(request.key.world);
+    replay_params.add_id(request.key.scene);
+    replay_params.add_id(request.command.command);
+    auto replay_rows = exec_params(conn,
+        "SELECT seq, revision, action::text, reason, actor_id, command_id, "
+        "digest_version, digest_hash, created_at_ms "
+        "FROM oly_cell.scene_message_moderation_events "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND command_id = $4",
+        replay_params);
+    if (!replay_rows) return reject(replay_rows.error());
+    if (PQntuples(*replay_rows) > 1) {
+        return reject(err("cell.storage_corrupt", "duplicate moderation command evidence"));
+    }
+    if (PQntuples(*replay_rows) == 1) {
+        auto stored = parse_moderation_event_row(replay_rows->get(), 0);
+        if (!stored) return reject(stored.error());
+        const bool matches =
+            stored->seq == request.seq && stored->action == request.action &&
+            stored->reason == request.reason && stored->actor == request.actor &&
+            stored->command == request.command.command &&
+            stored->digest_version == static_cast<std::int64_t>(request.digest.version) &&
+            stored->digest_hash == request.digest.hash;
+        if (!matches) {
+            return reject(err("scene.identity_conflict",
+                              "same moderation command with a different request"));
+        }
+        scene::SceneMessageModerationResult result{
+            moderation_event_view(request.key, *stored), true};
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) lease->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) return result;
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+
+    Params latest_params;
+    latest_params.add_id(request.key.tenant);
+    latest_params.add_id(request.key.world);
+    latest_params.add_id(request.key.scene);
+    latest_params.add_i64(static_cast<std::int64_t>(request.seq));
+    auto latest = exec_params(conn,
+        "SELECT action::text, revision FROM oly_cell.scene_message_moderation_events "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND seq = $4 "
+        "ORDER BY revision DESC LIMIT 1",
+        latest_params);
+    if (!latest) return reject(latest.error());
+    bool currently_hidden = false;
+    std::int64_t latest_revision = 0;
+    if (PQntuples(*latest) == 1) {
+        const std::string latest_action = text_at(latest->get(), 0, 0);
+        auto parsed_action = scene::scene_moderation_action_from_name(latest_action);
+        auto revision = i64_at(latest->get(), 0, 1);
+        if (!parsed_action || !revision || *revision <= 0) {
+            return reject(err("cell.storage_corrupt", "invalid moderation latest row"));
+        }
+        currently_hidden = *parsed_action == scene::SceneModerationAction::hide;
+        latest_revision = *revision;
+    } else if (PQntuples(*latest) > 1) {
+        return reject(err("cell.storage_corrupt", "duplicate moderation latest row"));
+    }
+    if (request.action == scene::SceneModerationAction::hide && currently_hidden) {
+        return reject(err("scene.moderation_conflict", "scene message is already hidden"));
+    }
+    if (request.action == scene::SceneModerationAction::restore && !currently_hidden) {
+        return reject(err("scene.moderation_conflict", "scene message is already visible"));
+    }
+    if (latest_revision >= std::numeric_limits<std::int64_t>::max()) {
+        return reject(err("scene.revision_exhausted"));
+    }
+    const std::uint64_t next_revision =
+        static_cast<std::uint64_t>(latest_revision) + 1;
+
+    Params insert;
+    insert.add_id(request.key.tenant);
+    insert.add_id(request.key.world);
+    insert.add_id(request.key.scene);
+    insert.add_i64(static_cast<std::int64_t>(request.seq));
+    insert.add_i64(static_cast<std::int64_t>(next_revision));
+    insert.add(std::string{scene::scene_moderation_action_name(request.action)});
+    insert.add(request.reason);
+    insert.add_id(request.actor);
+    insert.add_id(request.command.command);
+    insert.add_i64(static_cast<std::int64_t>(request.digest.version));
+    insert.add_content(request.digest.hash);
+    insert.add_i64(now);
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.scene_message_moderation_events "
+        "(tenant_id, world_id, scene_id, seq, revision, action, reason, actor_id, "
+        "command_id, digest_version, digest_hash, created_at_ms) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        insert);
+    if (!inserted) return reject(inserted.error());
+
+    SceneModerationEventRow stored_row;
+    stored_row.seq = request.seq;
+    stored_row.revision = next_revision;
+    stored_row.action = request.action;
+    stored_row.reason = request.reason;
+    stored_row.actor = request.actor;
+    stored_row.command = request.command.command;
+    stored_row.digest_version = static_cast<std::int64_t>(request.digest.version);
+    stored_row.digest_hash = request.digest.hash;
+    stored_row.created_at_ms = now;
+    scene::SceneMessageModerationResult result{
+        moderation_event_view(request.key, stored_row), false};
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+    return result;
+}
+
+scene::SceneRetentionOutcome PostgresCellStore::set_scene_message_retention(
+    const scene::SceneRetentionPolicyRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return NotCommitted{key_ok.error()};
+    auto command_ok = validate_scene_command(request.key, request.actor, request.command,
+                                             "scene.retention.set");
+    if (!command_ok) return NotCommitted{command_ok.error()};
+    auto digest_ok = validate_scene_digest(request.digest);
+    if (!digest_ok) return NotCommitted{digest_ok.error()};
+    if (!scene::valid_scene_message_retention_ms(request.retention_ms)) {
+        return NotCommitted{err("scene.invalid_retention",
+                                "retention_ms must be 0 or 100..315360000000")};
+    }
+    auto guard_ok = validate_scene_guard(request.key, request.guard);
+    if (!guard_ok) return NotCommitted{guard_ok.error()};
+
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> scene::SceneRetentionOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> scene::SceneRetentionOutcome {
+        return UnknownCommit{request.command, std::move(error)};
+    };
+
+    auto schema = require_scene_schema(conn);
+    if (!schema) return reject(schema.error());
+    auto governance = require_scene_governance_schema(conn);
+    if (!governance) return reject(governance.error());
+    auto partition_ok = lock_scene_partition(conn, request.guard);
+    if (!partition_ok) return reject(partition_ok.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return reject(now_value.error());
+    const std::int64_t now = *now_value;
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, request.key, expected_partition,
+                                    SceneRowLock::update);
+    if (!scene_row) return reject(scene_row.error());
+    if (scene_row->lifecycle != Lifecycle::active) {
+        return reject(err("scene.lifecycle_denied"));
+    }
+    auto moderator = require_scene_moderator_access(conn, request.key, request.actor,
+                                                    UnixMillis{now});
+    if (!moderator) return reject(moderator.error());
+
+    Params replay_params;
+    replay_params.add_id(request.key.tenant);
+    replay_params.add_id(request.key.world);
+    replay_params.add_id(request.key.scene);
+    replay_params.add_id(request.command.command);
+    auto replay_rows = exec_params(conn,
+        "SELECT retention_ms, revision, actor_id, command_id, digest_version, "
+        "digest_hash, created_at_ms FROM oly_cell.scene_message_retention_policies "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND command_id = $4",
+        replay_params);
+    if (!replay_rows) return reject(replay_rows.error());
+    if (PQntuples(*replay_rows) > 1) {
+        return reject(err("cell.storage_corrupt", "duplicate retention command evidence"));
+    }
+    if (PQntuples(*replay_rows) == 1) {
+        auto stored = parse_retention_row(replay_rows->get(), 0);
+        if (!stored) return reject(stored.error());
+        const bool matches =
+            stored->retention_ms == request.retention_ms &&
+            stored->actor == request.actor &&
+            stored->command == request.command.command &&
+            stored->digest_version == static_cast<std::int64_t>(request.digest.version) &&
+            stored->digest_hash == request.digest.hash;
+        if (!matches) {
+            return reject(err("scene.identity_conflict",
+                              "same retention command with a different request"));
+        }
+        scene::SceneRetentionResult result{retention_policy_view(request.key, *stored),
+                                           true};
+        auto attempt = try_commit(conn);
+        if (attempt.drop_connection) lease->drop_connection();
+        if (attempt.observation == PgCommitObservation::confirmed) return result;
+        if (attempt.observation == PgCommitObservation::not_committed) {
+            return NotCommitted{std::move(attempt.error)};
+        }
+        return unknown(std::move(attempt.error));
+    }
+
+    Params latest_params;
+    latest_params.add_id(request.key.tenant);
+    latest_params.add_id(request.key.world);
+    latest_params.add_id(request.key.scene);
+    auto latest = exec_params(conn,
+        "SELECT revision FROM oly_cell.scene_message_retention_policies "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+        "ORDER BY revision DESC LIMIT 1",
+        latest_params);
+    if (!latest) return reject(latest.error());
+    std::int64_t latest_revision = 0;
+    if (PQntuples(*latest) == 1) {
+        auto revision = i64_at(latest->get(), 0, 0);
+        if (!revision || *revision <= 0) {
+            return reject(err("cell.storage_corrupt", "invalid retention revision row"));
+        }
+        latest_revision = *revision;
+    } else if (PQntuples(*latest) > 1) {
+        return reject(err("cell.storage_corrupt", "duplicate retention revision row"));
+    }
+    if (latest_revision >= std::numeric_limits<std::int64_t>::max()) {
+        return reject(err("scene.revision_exhausted"));
+    }
+    const std::uint64_t next_revision =
+        static_cast<std::uint64_t>(latest_revision) + 1;
+
+    Params insert;
+    insert.add_id(request.key.tenant);
+    insert.add_id(request.key.world);
+    insert.add_id(request.key.scene);
+    insert.add_i64(static_cast<std::int64_t>(next_revision));
+    insert.add_i64(request.retention_ms);
+    insert.add_id(request.actor);
+    insert.add_id(request.command.command);
+    insert.add_i64(static_cast<std::int64_t>(request.digest.version));
+    insert.add_content(request.digest.hash);
+    insert.add_i64(now);
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.scene_message_retention_policies "
+        "(tenant_id, world_id, scene_id, revision, retention_ms, actor_id, command_id, "
+        "digest_version, digest_hash, created_at_ms) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        insert);
+    if (!inserted) return reject(inserted.error());
+
+    SceneRetentionRow stored_row;
+    stored_row.retention_ms = request.retention_ms;
+    stored_row.revision = next_revision;
+    stored_row.actor = request.actor;
+    stored_row.command = request.command.command;
+    stored_row.digest_version = static_cast<std::int64_t>(request.digest.version);
+    stored_row.digest_hash = request.digest.hash;
+    stored_row.created_at_ms = now;
+    scene::SceneRetentionResult result{retention_policy_view(request.key, stored_row),
+                                       false};
+    auto attempt = try_commit(conn);
+    if (attempt.drop_connection) lease->drop_connection();
+    if (attempt.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(attempt.error)};
+    }
+    if (attempt.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(attempt.error));
+    }
+    return result;
+}
+
 Result<scene::SceneMessagePage> PostgresCellStore::list_scene_messages(
     const scene::SceneKey& key, PrincipalId reader, std::uint64_t after_seq,
-    std::uint32_t limit, std::uint32_t max_bytes) {
+    std::uint32_t limit, std::uint32_t max_bytes, bool include_hidden) {
     auto key_ok = validate_scene_key(key);
     if (!key_ok) return unexpected(key_ok.error());
     if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
@@ -12187,10 +12707,17 @@ Result<scene::SceneMessagePage> PostgresCellStore::list_scene_messages(
     };
     auto schema = require_scene_schema(conn);
     if (!schema) return fail(schema.error());
+    auto governance = require_scene_governance_schema(conn);
+    if (!governance) return fail(governance.error());
     auto now_value = read_db_wall_ms(conn);
     if (!now_value) return fail(now_value.error());
-    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{*now_value});
+    const std::int64_t now = *now_value;
+    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{now});
     if (!allowed) return fail(allowed.error());
+    if (include_hidden) {
+        auto moderator = require_scene_moderator_access(conn, key, reader, UnixMillis{now});
+        if (!moderator) return fail(moderator.error());
+    }
     const std::int32_t expected_partition =
         static_cast<std::int32_t>(partition_for(world_control_stream(
             world::WorldKey{key.tenant, key.world}))
@@ -12198,17 +12725,55 @@ Result<scene::SceneMessagePage> PostgresCellStore::list_scene_messages(
     auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
     if (!scene_row) return fail(scene_row.error());
 
+    Params retention_params;
+    retention_params.add_id(key.tenant);
+    retention_params.add_id(key.world);
+    retention_params.add_id(key.scene);
+    auto retention_rows = exec_params(conn,
+        "SELECT retention_ms FROM oly_cell.scene_message_retention_policies "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+        "ORDER BY revision DESC LIMIT 1",
+        retention_params);
+    if (!retention_rows) return fail(retention_rows.error());
+    std::int64_t retention_ms = 0;
+    if (PQntuples(*retention_rows) == 1) {
+        auto value = i64_at(retention_rows->get(), 0, 0);
+        if (!value || !scene::valid_scene_message_retention_ms(*value)) {
+            return fail(err("cell.storage_corrupt", "invalid scene retention policy row"));
+        }
+        retention_ms = *value;
+    } else if (PQntuples(*retention_rows) > 1) {
+        return fail(err("cell.storage_corrupt", "duplicate scene retention policy row"));
+    }
+    std::optional<std::int64_t> cutoff;
+    if (retention_ms > 0) cutoff = now - retention_ms;
+
     Params params;
     params.add_id(key.tenant);
     params.add_id(key.world);
     params.add_id(key.scene);
     params.add_i64(static_cast<std::int64_t>(after_seq));
+    std::string sql =
+        "SELECT m.seq, m.message_id, m.sender_principal_id, m.body, m.created_at_ms, "
+        "mod.action::text "
+        "FROM oly_cell.scene_messages m "
+        "LEFT JOIN LATERAL ("
+        " SELECT e.action FROM oly_cell.scene_message_moderation_events e "
+        " WHERE e.tenant_id = m.tenant_id AND e.world_id = m.world_id "
+        " AND e.scene_id = m.scene_id AND e.seq = m.seq "
+        " ORDER BY e.revision DESC LIMIT 1"
+        ") mod ON true "
+        "WHERE m.tenant_id = $1 AND m.world_id = $2 AND m.scene_id = $3 AND m.seq > $4 ";
+    if (!include_hidden) {
+        sql += "AND (mod.action IS NULL OR mod.action <> 'hide') ";
+        if (cutoff) {
+            params.add_i64(*cutoff);
+            sql += "AND m.created_at_ms > $" + std::to_string(params.size()) + " ";
+        }
+    }
+    sql += "ORDER BY m.seq LIMIT $" + std::to_string(params.size() + 1);
     params.add_i64(static_cast<std::int64_t>(limit) + 1);
-    auto rows = exec_params(conn,
-        "SELECT seq, message_id, sender_principal_id, body, created_at_ms "
-        "FROM oly_cell.scene_messages WHERE tenant_id = $1 AND world_id = $2 "
-        "AND scene_id = $3 AND seq > $4 ORDER BY seq LIMIT $5",
-        params);
+    auto rows = exec_params(conn, sql.c_str(), params);
     if (!rows) return fail(rows.error());
 
     scene::SceneMessagePage page;
@@ -12236,6 +12801,19 @@ Result<scene::SceneMessagePage> PostgresCellStore::list_scene_messages(
             *created_at < 0 || body->size() > scene::max_scene_message_body_bytes) {
             return fail(err("cell.storage_corrupt", "invalid scene message row"));
         }
+        scene::SceneMessageState state = scene::SceneMessageState::visible;
+        if (!PQgetisnull(rows->get(), i, 5)) {
+            const std::string action_text = text_at(rows->get(), i, 5);
+            if (action_text == "hide") {
+                state = scene::SceneMessageState::hidden;
+            } else if (action_text != "restore") {
+                return fail(err("cell.storage_corrupt", "invalid moderation action row"));
+            }
+        }
+        if (state != scene::SceneMessageState::hidden && cutoff &&
+            *created_at <= *cutoff) {
+            state = scene::SceneMessageState::expired;
+        }
         if (page.messages.empty() &&
             body->size() > static_cast<std::size_t>(max_bytes)) {
             return fail(err("scene.page_bound_invalid",
@@ -12255,8 +12833,174 @@ Result<scene::SceneMessagePage> PostgresCellStore::list_scene_messages(
         view.sender = *sender;
         view.body = std::move(*body);
         view.created_at = UnixMillis{*created_at};
+        view.state = state;
         page.upper_seq = view.seq;
         page.messages.push_back(std::move(view));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return page;
+}
+
+Result<scene::SceneRetentionPolicyView> PostgresCellStore::get_scene_message_retention(
+    const scene::SceneKey& key, PrincipalId reader) {
+    auto key_ok = validate_scene_key(key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<scene::SceneRetentionPolicyView> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto governance = require_scene_governance_schema(conn);
+    if (!governance) return fail(governance.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{*now_value});
+    if (!allowed) return fail(allowed.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{key.tenant, key.world}))
+                                      .value);
+    auto scene_row = load_scene_row(conn, key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+
+    Params params;
+    params.add_id(key.tenant);
+    params.add_id(key.world);
+    params.add_id(key.scene);
+    auto rows = exec_params(conn,
+        "SELECT retention_ms, revision, actor_id, command_id, digest_version, "
+        "digest_hash, created_at_ms FROM oly_cell.scene_message_retention_policies "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
+        "ORDER BY revision DESC LIMIT 1",
+        params);
+    if (!rows) return fail(rows.error());
+    scene::SceneRetentionPolicyView view;
+    view.key = key;
+    if (PQntuples(*rows) == 1) {
+        auto stored = parse_retention_row(rows->get(), 0);
+        if (!stored) return fail(stored.error());
+        view = retention_policy_view(key, *stored);
+    } else if (PQntuples(*rows) > 1) {
+        return fail(err("cell.storage_corrupt", "duplicate retention policy row"));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return view;
+}
+
+Result<scene::SceneModerationPage> PostgresCellStore::list_scene_message_moderation(
+    const scene::SceneModerationReadRequest& request) {
+    auto key_ok = validate_scene_key(request.key);
+    if (!key_ok) return unexpected(key_ok.error());
+    if (request.reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    if (request.seq == 0 ||
+        request.seq >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("scene.invalid_seq"));
+    }
+    if (request.after_revision >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("scene.invalid_after_revision"));
+    }
+    if (request.limit == 0 || request.limit > scene::max_scene_moderation_page_rows) {
+        return unexpected(err("scene.page_bound_invalid"));
+    }
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<scene::SceneModerationPage> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+    auto schema = require_scene_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto governance = require_scene_governance_schema(conn);
+    if (!governance) return fail(governance.error());
+    auto now_value = read_db_wall_ms(conn);
+    if (!now_value) return fail(now_value.error());
+    const UnixMillis now{*now_value};
+    auto allowed = require_scene_read_access(conn, request.key, request.reader, now);
+    if (!allowed) return fail(allowed.error());
+    auto moderator =
+        require_scene_moderator_access(conn, request.key, request.reader, now);
+    if (!moderator) return fail(moderator.error());
+    const std::int32_t expected_partition =
+        static_cast<std::int32_t>(partition_for(world_control_stream(
+            world::WorldKey{request.key.tenant, request.key.world}))
+                                      .value);
+    auto scene_row =
+        load_scene_row(conn, request.key, expected_partition, SceneRowLock::none);
+    if (!scene_row) return fail(scene_row.error());
+
+    Params message_params;
+    message_params.add_id(request.key.tenant);
+    message_params.add_id(request.key.world);
+    message_params.add_id(request.key.scene);
+    message_params.add_i64(static_cast<std::int64_t>(request.seq));
+    auto message_row = exec_params(conn,
+        "SELECT 1 FROM oly_cell.scene_messages WHERE tenant_id = $1 AND world_id = $2 "
+        "AND scene_id = $3 AND seq = $4",
+        message_params);
+    if (!message_row) return fail(message_row.error());
+    if (PQntuples(*message_row) == 0) {
+        return fail(err("scene.message_not_found", "scene message does not exist"));
+    }
+
+    Params params;
+    params.add_id(request.key.tenant);
+    params.add_id(request.key.world);
+    params.add_id(request.key.scene);
+    params.add_i64(static_cast<std::int64_t>(request.seq));
+    params.add_i64(static_cast<std::int64_t>(request.after_revision));
+    params.add_i64(static_cast<std::int64_t>(request.limit) + 1);
+    auto rows = exec_params(conn,
+        "SELECT seq, revision, action::text, reason, actor_id, command_id, "
+        "digest_version, digest_hash, created_at_ms "
+        "FROM oly_cell.scene_message_moderation_events "
+        "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 AND seq = $4 "
+        "AND revision > $5 ORDER BY revision ASC LIMIT $6",
+        params);
+    if (!rows) return fail(rows.error());
+
+    scene::SceneModerationPage page;
+    std::uint64_t last_revision = request.after_revision;
+    const int count = PQntuples(*rows);
+    for (int i = 0; i < count; ++i) {
+        if (page.events.size() >= static_cast<std::size_t>(request.limit)) {
+            page.truncated = true;
+            break;
+        }
+        auto stored = parse_moderation_event_row(rows->get(), i);
+        if (!stored) return fail(stored.error());
+        if (stored->seq != request.seq || stored->revision <= last_revision) {
+            return fail(err("cell.storage_corrupt", "invalid moderation page order"));
+        }
+        last_revision = stored->revision;
+        page.events.push_back(moderation_event_view(request.key, *stored));
     }
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());

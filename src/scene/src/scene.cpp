@@ -55,4 +55,28 @@ Result<SceneMessageId> scene_message_id_for(const cell::CommandKey& key) {
     return derive_scene_id<SceneMessageId>(key, "oly.scene.message-id.v1");
 }
 
+const char* scene_message_state_name(SceneMessageState state) noexcept {
+    switch (state) {
+    case SceneMessageState::visible: return "visible";
+    case SceneMessageState::hidden: return "hidden";
+    case SceneMessageState::expired: return "expired";
+    }
+    return "";
+}
+
+const char* scene_moderation_action_name(SceneModerationAction action) noexcept {
+    switch (action) {
+    case SceneModerationAction::hide: return "hide";
+    case SceneModerationAction::restore: return "restore";
+    }
+    return "";
+}
+
+std::optional<SceneModerationAction> scene_moderation_action_from_name(
+    std::string_view name) noexcept {
+    if (name == "hide") return SceneModerationAction::hide;
+    if (name == "restore") return SceneModerationAction::restore;
+    return std::nullopt;
+}
+
 } // namespace oly::scene

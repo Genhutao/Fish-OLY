@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=30', sql)
-        self.assertIn("candidate='0030_budget_reservation_expiry'", sql)
-        self.assertIn('role provisioning requires migration 30', sql)
+        self.assertIn('version=31', sql)
+        self.assertIn("candidate='0031_scene_message_governance'", sql)
+        self.assertIn('role provisioning requires migration 31', sql)
+        self.assertNotIn('requires migration 30', sql)
         self.assertNotIn('requires migration 28', sql)
         self.assertNotIn('requires migration 27', sql)
         self.assertNotIn('requires migration 26', sql)
@@ -96,7 +97,7 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-30 OLY cell schema', r.__doc__)
+        self.assertIn('migration-31 OLY cell schema', r.__doc__)
         self.assertIn('world batch receipts and per-session outcome rows are append-only',
                       r.__doc__)
         self.assertIn('neither new batch table receives DELETE', r.__doc__)
@@ -184,6 +185,20 @@ class UnitTests(unittest.TestCase):
                       'entitlement_role_translations'):
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'oly_cell."{table}"', sql)
+        scene_revoke = sql.index(
+            'oly_cell."scene_message_moderation_events", '
+            'oly_cell."scene_message_retention_policies"')
+        self.assertLess(entitlement_revoke, scene_revoke)
+        self.assertLess(scene_revoke, owner_grant)
+        for table in r.SCENE_APPEND_ONLY_TABLES:
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        for table in ('scenes', 'scene_messages', 'scene_participants',
+                      'scene_visitor_grants'):
+            self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
+            self.assertNotIn(f'oly_cell."{table}"', sql)
+        self.assertIn('Scene message', r.__doc__)
+        self.assertIn('moderation events and retention policies are append-only', r.__doc__)
         self.assertIn('injections, recalls and command receipts are append-only',
                       r.__doc__)
         self.assertIn('all six director tables never receive DELETE', r.__doc__)
@@ -303,7 +318,11 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.scene_visitor_grants', 'UPDATE') OR
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'INSERT') OR
-       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') THEN
+       NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'INSERT') THEN
         RAISE EXCEPTION 'missing scene table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'INSERT') OR
@@ -489,6 +508,12 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.entitlement_commands', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.entitlement_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected entitlement destructive privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected scene governance destructive privilege'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN
         RAISE EXCEPTION 'missing function execute'; END IF;
 END $check$;
@@ -516,6 +541,10 @@ INSERT INTO oly_cell.scene_participants SELECT * FROM oly_cell.scene_participant
 INSERT INTO oly_cell.scene_presence SELECT * FROM oly_cell.scene_presence WHERE false;
 INSERT INTO oly_cell.scene_visitor_grants SELECT * FROM oly_cell.scene_visitor_grants WHERE false;
 INSERT INTO oly_cell.scene_messages SELECT * FROM oly_cell.scene_messages WHERE false;
+SELECT count(*) FROM oly_cell.scene_message_moderation_events;
+SELECT count(*) FROM oly_cell.scene_message_retention_policies;
+INSERT INTO oly_cell.scene_message_moderation_events SELECT * FROM oly_cell.scene_message_moderation_events WHERE false;
+INSERT INTO oly_cell.scene_message_retention_policies SELECT * FROM oly_cell.scene_message_retention_policies WHERE false;
 DELETE FROM oly_cell.scene_presence WHERE false;
 SELECT count(*) FROM oly_cell.memory_scopes;
 SELECT count(*) FROM oly_cell.memory_heads;
@@ -702,6 +731,12 @@ UPDATE oly_cell.entitlement_role_translations SET status = status WHERE false;
                 "TRUNCATE oly_cell.entitlement_subscriptions;",
                 "TRUNCATE oly_cell.entitlement_role_translations;",
                 "TRUNCATE oly_cell.entitlement_commands;",
+                "DELETE FROM oly_cell.scene_message_moderation_events WHERE false;",
+                "UPDATE oly_cell.scene_message_moderation_events SET action = action WHERE false;",
+                "DELETE FROM oly_cell.scene_message_retention_policies WHERE false;",
+                "UPDATE oly_cell.scene_message_retention_policies SET retention_ms = retention_ms WHERE false;",
+                "TRUNCATE oly_cell.scene_message_moderation_events;",
+                "TRUNCATE oly_cell.scene_message_retention_policies;",
                 "ALTER TABLE oly_cell.receipts ADD COLUMN x int;",
                 "CREATE TABLE oly_cell.oly_rt_forbidden(a int);",
                 "DROP TABLE oly_cell.receipts;",
@@ -847,6 +882,11 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.scene_messages', 'UPDATE') THEN
         RAISE EXCEPTION 'missing inherited world/scene table DML'; END IF;
+    IF NOT has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'INSERT') THEN
+        RAISE EXCEPTION 'missing inherited scene governance table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_scopes', 'UPDATE') OR
@@ -1016,6 +1056,12 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.entitlement_commands', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.entitlement_commands', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected inherited entitlement destructive privilege'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_message_moderation_events', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected inherited scene governance destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
@@ -1114,6 +1160,10 @@ END $login_grants$;
                 "WHERE false;",
                 "INSERT INTO oly_cell.entitlement_commands SELECT * FROM "
                 "oly_cell.entitlement_commands WHERE false;",
+                "INSERT INTO oly_cell.scene_message_moderation_events SELECT * FROM "
+                "oly_cell.scene_message_moderation_events WHERE false;",
+                "INSERT INTO oly_cell.scene_message_retention_policies SELECT * FROM "
+                "oly_cell.scene_message_retention_policies WHERE false;",
             ]
             if has_accounts == 'true':
                 # Exercise a real row's trigger only when the table is non-empty.
@@ -1194,6 +1244,12 @@ END $login_grants$;
                 "TRUNCATE oly_cell.entitlement_subscriptions;",
                 "TRUNCATE oly_cell.entitlement_role_translations;",
                 "TRUNCATE oly_cell.entitlement_commands;",
+                "DELETE FROM oly_cell.scene_message_moderation_events WHERE false;",
+                "UPDATE oly_cell.scene_message_moderation_events SET action = action WHERE false;",
+                "DELETE FROM oly_cell.scene_message_retention_policies WHERE false;",
+                "UPDATE oly_cell.scene_message_retention_policies SET retention_ms = retention_ms WHERE false;",
+                "TRUNCATE oly_cell.scene_message_moderation_events;",
+                "TRUNCATE oly_cell.scene_message_retention_policies;",
                 "CREATE TABLE oly_cell.oly_rt_login_forbidden(a int);",
             ]
             for statement in denied:

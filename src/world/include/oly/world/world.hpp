@@ -49,10 +49,13 @@ inline constexpr PermissionMask perm_enter_scene = 1ull << 13;
 // World-level director control over persistent timeline sessions (pause/resume/step/
 // rate/inject/recall). Owners hold it implicitly; it can be delegated through a role.
 inline constexpr PermissionMask perm_director = 1ull << 14;
+// Scene message governance: hide/restore messages, set retention policy and read
+// hidden/expired evidence. Owners hold it implicitly; delegable through a world role.
+inline constexpr PermissionMask perm_moderate_scenes = 1ull << 15;
 inline constexpr PermissionMask all_world_permissions =
     perm_read_world | perm_manage_members | perm_manage_roles |
     perm_manage_lifecycle | perm_manage_owners | perm_create_scene |
-    perm_enter_scene | perm_director;
+    perm_enter_scene | perm_director | perm_moderate_scenes;
 inline constexpr PermissionMask known_world_permissions = all_world_permissions;
 
 // 只判断是否仅含已定义位；零掩码在此视为合法（用于 extra_permissions）。

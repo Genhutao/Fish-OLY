@@ -5158,6 +5158,56 @@ Result<std::uint64_t> scene_positive_u64_field(const bj::object& o, const char* 
     return static_cast<std::uint64_t>(*value);
 }
 
+Result<scene::SceneModerationAction> scene_moderation_action_field(const bj::object& o) {
+    const auto text = string_field(o, "action");
+    if (!text) {
+        return unexpected(err("cell.invalid_request", "action must be a string"));
+    }
+    auto action = scene::scene_moderation_action_from_name(*text);
+    if (!action) {
+        return unexpected(err("cell.invalid_request", "action must be hide or restore"));
+    }
+    return *action;
+}
+
+Result<std::string> scene_moderation_reason_field(const bj::object& o) {
+    const auto* value = field(o, "reason");
+    if (value == nullptr || value->is_null()) return std::string{};
+    if (!value->is_string()) {
+        return unexpected(err("cell.invalid_request", "reason must be a string"));
+    }
+    const auto& text = value->as_string();
+    std::string reason{text.c_str(), text.size()};
+    if (!scene::valid_scene_moderation_reason(reason)) {
+        return unexpected(err("cell.invalid_request",
+                              "reason must be <= 200 UTF-8 bytes without control characters"));
+    }
+    return reason;
+}
+
+Result<std::int64_t> scene_retention_field(const bj::object& o) {
+    const auto value = i64_field(o, "retention_ms");
+    if (!value || !scene::valid_scene_message_retention_ms(*value)) {
+        return unexpected(err("cell.invalid_request",
+                              "retention_ms must be 0 or an integer 100..315360000000"));
+    }
+    return *value;
+}
+
+Result<std::uint64_t> scene_seq_path(const std::string_view text) {
+    if (text.empty()) {
+        return unexpected(err("cell.invalid_request", "seq must be a positive integer"));
+    }
+    std::uint64_t value = 0;
+    const auto [ptr, ec] =
+        std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value == 0 ||
+        value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(err("cell.invalid_request", "seq must be a positive integer"));
+    }
+    return value;
+}
+
 Result<std::int64_t> scene_ttl_field(const bj::object& o) {
     const auto ttl = i64_field(o, "ttl_ms");
     if (!ttl || !scene::valid_scene_lease_ttl_ms(*ttl)) {
@@ -5474,7 +5524,8 @@ unsigned status_for(const Error& e) {
         e.code == "world.grant_not_found" || e.code == "world.owner_missing" ||
         e.code == "world.owner_not_found" ||
         e.code == "scene.not_found" || e.code == "scene.scene_not_found" ||
-        e.code == "scene.visitor_not_found" || e.code == "scene.grant_not_found") return 404;
+        e.code == "scene.visitor_not_found" || e.code == "scene.grant_not_found" ||
+        e.code == "scene.message_not_found") return 404;
     if (e.code == "cell.stream_exists" || e.code == "cell.identity_conflict" ||
         e.code == "cell.version_conflict" || e.code == "cell.lifecycle_denied" ||
         e.code == "cell.stale_owner" || e.code == "cell.claim_active" ||
@@ -5502,7 +5553,10 @@ unsigned status_for(const Error& e) {
         e.code == "scene.visitor_immutable" || e.code == "scene.truncate_denied" ||
         e.code == "scene.scene_immutable" || e.code == "scene.participant_immutable" ||
         e.code == "scene.presence_immutable" || e.code == "scene.message_immutable" ||
-        e.code == "scene.visitor_grant_immutable") {
+        e.code == "scene.visitor_grant_immutable" ||
+        e.code == "scene.moderation_conflict" ||
+        e.code == "scene.revision_exhausted" ||
+        e.code == "scene.governance_immutable") {
         return 409;
     }
     if (e.code == "world.read_limit_exceeded" || e.code == "world.output_too_large" ||
@@ -6238,6 +6292,20 @@ bj::object scene_message_json(const scene::SceneMessageView& message) {
     out["body_hex"] = cell_hex(
         std::span<const std::byte>{message.body.data(), message.body.size()});
     out["created_at_ms"] = message.created_at.value;
+    out["state"] = scene::scene_message_state_name(message.state);
+    return out;
+}
+
+bj::object scene_moderation_json(const scene::SceneMessageModerationView& event) {
+    bj::object out;
+    out["seq"] = event.seq;
+    out["revision"] = event.revision;
+    out["action"] = scene::scene_moderation_action_name(event.action);
+    out["state"] = scene::scene_message_state_name(event.state);
+    out["reason"] = event.reason;
+    out["actor"] = event.actor.str();
+    out["command"] = event.command.str();
+    out["created_at_ms"] = event.created_at.value;
     return out;
 }
 
@@ -8854,6 +8922,14 @@ awaitable<http::response<http::string_body>> handle_cell(
         request.max_bytes = max_bytes_q.present
                                 ? static_cast<std::uint32_t>(max_bytes_q.value)
                                 : static_cast<std::uint32_t>(64 * 1024);
+        if (const auto include_hidden = cell_http::query_text(query, "include_hidden");
+            include_hidden) {
+            if (*include_hidden != "0" && *include_hidden != "1") {
+                co_return err_res(400, "validation_failed",
+                                  "include_hidden must be 0 or 1");
+            }
+            request.include_hidden = *include_hidden == "1";
+        }
 
         auto page = co_await impl.cell_offload<Result<scene::SceneMessagePage>>(
             [gateway, request]() { return gateway->list_scene_messages(request); });
@@ -8872,6 +8948,219 @@ awaitable<http::response<http::string_body>> handle_cell(
         response["messages"] = std::move(messages);
         response["more"] = p.more;
         response["upper_seq"] = p.upper_seq;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/governance
+    if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "governance") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellSceneReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        auto policy = co_await impl.cell_offload<Result<scene::SceneRetentionPolicyView>>(
+            [gateway, request]() { return gateway->get_scene_retention(request); });
+        if (!policy) co_return err_res(503, policy.error().code, policy.error().message);
+        if (!policy->has_value()) {
+            co_return err_res(cell_http::status_for(policy->error()), policy->error().code,
+                              policy->error().message);
+        }
+        bj::object response;
+        response["scene"] = scene_key.scene.str();
+        response["world"] = scene_key.world.str();
+        response["tenant"] = scene_key.tenant.str();
+        response["retention_ms"] = (**policy).retention_ms;
+        response["revision"] = (**policy).revision;
+        if ((**policy).updated_at) {
+            response["updated_at_ms"] = (**policy).updated_at->value;
+        }
+        if ((**policy).updated_by) {
+            response["updated_by"] = (**policy).updated_by->str();
+        }
+        if ((**policy).command) response["command"] = (**policy).command->str();
+        co_return json_res(200, std::move(response));
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/retention
+    if (req.method() == http::verb::post && seg.size() == 7 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "retention") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto retention = cell_http::scene_retention_field(*body);
+        if (!retention) co_return err_res(400, "validation_failed", retention.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellSetSceneRetentionRequest request;
+        request.key = scene_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        request.retention_ms = *retention;
+        auto outcome = co_await impl.cell_offload<scene::SceneRetentionOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->set_scene_retention(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<scene::SceneRetentionResult>(&*outcome)) {
+            bj::object response;
+            response["state"] = "retention_set";
+            response["replayed"] = recorded->replayed;
+            response["scene"] = scene_key.scene.str();
+            response["world"] = scene_key.world.str();
+            response["tenant"] = scene_key.tenant.str();
+            response["retention_ms"] = recorded->policy.retention_ms;
+            response["revision"] = recorded->policy.revision;
+            if (recorded->policy.updated_at) {
+                response["updated_at_ms"] = recorded->policy.updated_at->value;
+            }
+            if (recorded->policy.updated_by) {
+                response["updated_by"] = recorded->policy.updated_by->str();
+            }
+            if (recorded->policy.command) {
+                response["command"] = recorded->policy.command->str();
+            }
+            co_return json_res(recorded->replayed ? 200 : 201, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/worlds/{world}/scenes/{scene}/messages/{seq}/moderation
+    if (req.method() == http::verb::post && seg.size() == 9 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "messages" && seg[8] == "moderation") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto seq = cell_http::scene_seq_path(seg[7]);
+        if (!seq) co_return err_res(400, "validation_failed", seq.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto action = cell_http::scene_moderation_action_field(*body);
+        if (!action) co_return err_res(400, "validation_failed", action.error().message);
+        const auto reason = cell_http::scene_moderation_reason_field(*body);
+        if (!reason) co_return err_res(400, "validation_failed", reason.error().message);
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellModerateSceneMessageRequest request;
+        request.key = scene_key;
+        request.actor = cred->principal;
+        request.command = *command;
+        request.owner_cell = *owner_cell;
+        request.owner_epoch = OwnerEpoch{impl.cfg().cell.owner_epoch};
+        request.seq = *seq;
+        request.action = *action;
+        request.reason = *reason;
+        auto outcome = co_await impl.cell_offload<scene::SceneModerationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->moderate_scene_message(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<scene::SceneMessageModerationResult>(&*outcome)) {
+            bj::object response;
+            response["state"] = "moderated";
+            response["replayed"] = recorded->replayed;
+            response["scene"] = scene_key.scene.str();
+            response["world"] = scene_key.world.str();
+            response["tenant"] = scene_key.tenant.str();
+            response["seq"] = recorded->event.seq;
+            response["moderation"] =
+                cell_http::scene_moderation_json(recorded->event);
+            co_return json_res(recorded->replayed ? 200 : 201, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/messages/{seq}/moderation
+    if (req.method() == http::verb::get && seg.size() == 9 && seg[2] == "worlds" &&
+        seg[4] == "scenes" && seg[6] == "messages" && seg[8] == "moderation") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scene_id = cell_http::parse_path_id<scene::SceneId>(seg[5], "scene");
+        if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
+        const auto seq = cell_http::scene_seq_path(seg[7]);
+        if (!seq) co_return err_res(400, "validation_failed", seq.error().message);
+
+        const auto limit_q = cell_http::query_u64_checked(query, "limit");
+        if (limit_q.present && !limit_q.valid) {
+            co_return err_res(400, "validation_failed",
+                              "limit must be a non-negative integer");
+        }
+        if (limit_q.present &&
+            (limit_q.value == 0 || limit_q.value > scene::max_scene_moderation_page_rows)) {
+            co_return err_res(413, "scene.page_bound_invalid",
+                              "moderation page limit is out of range");
+        }
+        const auto after_q = cell_http::query_u64_checked(query, "after_revision");
+        if (after_q.present && !after_q.valid) {
+            co_return err_res(400, "validation_failed",
+                              "after_revision must be a non-negative integer");
+        }
+        if (after_q.present &&
+            after_q.value >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            co_return err_res(400, "validation_failed",
+                              "after_revision must be a non-negative integer");
+        }
+
+        const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
+        CellSceneModerationReadRequest request;
+        request.key = scene_key;
+        request.reader = cred->principal;
+        request.seq = *seq;
+        request.after_revision = after_q.present ? after_q.value : 0;
+        request.limit = limit_q.present
+                            ? static_cast<std::uint32_t>(limit_q.value)
+                            : scene::default_scene_moderation_page_rows;
+        auto page = co_await impl.cell_offload<Result<scene::SceneModerationPage>>(
+            [gateway, request]() { return gateway->list_scene_message_moderation(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array events;
+        for (const auto& event : (**page).events) {
+            events.push_back(cell_http::scene_moderation_json(event));
+        }
+        bj::object response;
+        response["scene"] = scene_key.scene.str();
+        response["world"] = scene_key.world.str();
+        response["tenant"] = scene_key.tenant.str();
+        response["seq"] = *seq;
+        response["moderation"] = std::move(events);
+        response["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(response));
     }
 

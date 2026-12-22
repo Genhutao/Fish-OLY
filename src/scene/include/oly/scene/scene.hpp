@@ -89,6 +89,18 @@ struct SceneVisitorGrantView {
     friend bool operator==(const SceneVisitorGrantView&, const SceneVisitorGrantView&) = default;
 };
 
+// Effective visibility computed at read time from the latest moderation decision
+// and the current retention policy; never materialized onto the immutable message row.
+enum class SceneMessageState : std::uint8_t { visible = 1, hidden = 2, expired = 3 };
+const char* scene_message_state_name(SceneMessageState state) noexcept;
+
+// Moderation actions append immutable decisions: hide withholds a message from
+// ordinary reads; restore makes it visible again. Both require world perm_moderate_scenes.
+enum class SceneModerationAction : std::uint8_t { hide = 1, restore = 2 };
+const char* scene_moderation_action_name(SceneModerationAction action) noexcept;
+std::optional<SceneModerationAction> scene_moderation_action_from_name(
+    std::string_view name) noexcept;
+
 struct SceneMessageView {
     SceneMessageId id;
     SceneKey key;
@@ -96,7 +108,55 @@ struct SceneMessageView {
     PrincipalId sender;
     std::vector<std::byte> body;
     cell::UnixMillis created_at;
+    // Effective state on list reads; send results report the original visible fact.
+    SceneMessageState state{SceneMessageState::visible};
     friend bool operator==(const SceneMessageView&, const SceneMessageView&) = default;
+};
+
+struct SceneMessageModerationView {
+    SceneKey key;
+    std::uint64_t seq{};
+    std::uint64_t revision{};
+    SceneModerationAction action{SceneModerationAction::hide};
+    SceneMessageState state{SceneMessageState::hidden};
+    std::string reason;
+    PrincipalId actor;
+    CommandId command;
+    cell::UnixMillis created_at;
+    friend bool operator==(const SceneMessageModerationView&,
+                           const SceneMessageModerationView&) = default;
+};
+
+struct SceneModerationPage {
+    std::vector<SceneMessageModerationView> events;
+    bool truncated{};
+    friend bool operator==(const SceneModerationPage&, const SceneModerationPage&) = default;
+};
+
+// Current retention policy view. Default (never configured) returns revision 0,
+// retention_ms 0 and empty audit optionals without materializing a row.
+struct SceneRetentionPolicyView {
+    SceneKey key;
+    std::int64_t retention_ms{};
+    std::uint64_t revision{};
+    std::optional<PrincipalId> updated_by;
+    std::optional<CommandId> command;
+    std::optional<cell::UnixMillis> updated_at;
+    friend bool operator==(const SceneRetentionPolicyView&,
+                           const SceneRetentionPolicyView&) = default;
+};
+
+struct SceneMessageModerationResult {
+    SceneMessageModerationView event;
+    bool replayed{};
+    friend bool operator==(const SceneMessageModerationResult&,
+                           const SceneMessageModerationResult&) = default;
+};
+
+struct SceneRetentionResult {
+    SceneRetentionPolicyView policy;
+    bool replayed{};
+    friend bool operator==(const SceneRetentionResult&, const SceneRetentionResult&) = default;
 };
 
 struct SceneMessagePage {

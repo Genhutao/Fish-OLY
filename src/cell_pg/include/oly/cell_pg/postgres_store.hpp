@@ -368,6 +368,10 @@ public:
     scene::SceneLeaveOutcome leave_scene(const scene::SceneLeaveRequest& request) override;
     scene::SceneMessageOutcome send_scene_message(
         const scene::SceneMessageSendRequest& request) override;
+    scene::SceneModerationOutcome moderate_scene_message(
+        const scene::SceneMessageModerationRequest& request) override;
+    scene::SceneRetentionOutcome set_scene_message_retention(
+        const scene::SceneRetentionPolicyRequest& request) override;
     Result<scene::SceneView> get_scene(const scene::SceneKey& key,
                                        PrincipalId reader) override;
     Result<std::vector<scene::SceneView>> list_scenes(const world::WorldKey& key,
@@ -380,7 +384,11 @@ public:
         const scene::SceneKey& key, PrincipalId reader) override;
     Result<scene::SceneMessagePage> list_scene_messages(
         const scene::SceneKey& key, PrincipalId reader, std::uint64_t after_seq,
-        std::uint32_t limit, std::uint32_t max_bytes) override;
+        std::uint32_t limit, std::uint32_t max_bytes, bool include_hidden) override;
+    Result<scene::SceneRetentionPolicyView> get_scene_message_retention(
+        const scene::SceneKey& key, PrincipalId reader) override;
+    Result<scene::SceneModerationPage> list_scene_message_moderation(
+        const scene::SceneModerationReadRequest& request) override;
 
 private:
     Result<std::optional<TaskInstallCandidate>> observe_candidate(

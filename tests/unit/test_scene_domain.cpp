@@ -670,3 +670,56 @@ TEST_CASE("Scene message feed resync cursor is the last sequence handed to the c
     feed.observe_written(2);
     CHECK(feed.all_written());
 }
+
+
+TEST_CASE("Scene governance vocabulary validates states actions and retention bounds",
+          "[scene][governance]") {
+    CHECK(scene_message_state_name(SceneMessageState::visible) == std::string_view{"visible"});
+    CHECK(scene_message_state_name(SceneMessageState::hidden) == std::string_view{"hidden"});
+    CHECK(scene_message_state_name(SceneMessageState::expired) == std::string_view{"expired"});
+    CHECK(scene_moderation_action_name(SceneModerationAction::hide) ==
+          std::string_view{"hide"});
+    CHECK(scene_moderation_action_name(SceneModerationAction::restore) ==
+          std::string_view{"restore"});
+    REQUIRE(scene_moderation_action_from_name("hide") == SceneModerationAction::hide);
+    REQUIRE(scene_moderation_action_from_name("restore") == SceneModerationAction::restore);
+    CHECK_FALSE(scene_moderation_action_from_name("").has_value());
+    CHECK_FALSE(scene_moderation_action_from_name("delete").has_value());
+    CHECK_FALSE(scene_moderation_action_from_name("HIDE").has_value());
+
+    CHECK(min_scene_message_retention_ms == 100);
+    CHECK(max_scene_message_retention_ms == 10LL * 365 * 24 * 60 * 60 * 1000);
+    CHECK(max_scene_moderation_page_rows == 64);
+    CHECK(default_scene_moderation_page_rows == 64);
+    CHECK(valid_scene_message_retention_ms(0));
+    CHECK_FALSE(valid_scene_message_retention_ms(-1));
+    CHECK_FALSE(valid_scene_message_retention_ms(min_scene_message_retention_ms - 1));
+    CHECK(valid_scene_message_retention_ms(min_scene_message_retention_ms));
+    CHECK(valid_scene_message_retention_ms(max_scene_message_retention_ms));
+    CHECK_FALSE(valid_scene_message_retention_ms(max_scene_message_retention_ms + 1));
+
+    CHECK(valid_scene_moderation_reason(""));
+    CHECK(valid_scene_moderation_reason("spam"));
+    CHECK(valid_scene_moderation_reason("违规内容"));
+    CHECK(valid_scene_moderation_reason(std::string(max_scene_title_bytes, 'r')));
+    CHECK_FALSE(valid_scene_moderation_reason("line\nbreak"));
+    CHECK_FALSE(valid_scene_moderation_reason(std::string("\x01", 1)));
+    CHECK_FALSE(valid_scene_moderation_reason(std::string(max_scene_title_bytes + 1, 'r')));
+    CHECK_FALSE(valid_scene_moderation_reason(std::string_view{"\xFF", 1}));
+
+    SceneMessageView visible;
+    visible.seq = 1;
+    visible.state = SceneMessageState::visible;
+    SceneMessageView hidden = visible;
+    hidden.state = SceneMessageState::hidden;
+    CHECK_FALSE(visible == hidden);
+
+    SceneRetentionPolicyView default_policy;
+    default_policy.key = SceneKey{make_id<cell::TenantId>(1), make_id<world::WorldId>(2),
+                                  make_id<SceneId>(3)};
+    CHECK(default_policy.retention_ms == 0);
+    CHECK(default_policy.revision == 0);
+    CHECK_FALSE(default_policy.updated_by.has_value());
+    CHECK_FALSE(default_policy.command.has_value());
+    CHECK_FALSE(default_policy.updated_at.has_value());
+}

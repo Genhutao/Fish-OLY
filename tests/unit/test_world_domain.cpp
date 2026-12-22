@@ -208,11 +208,12 @@ TEST_CASE("World permissions define independent bits and reject unknown bits",
     CHECK(perm_create_scene == (1ull << 12));
     CHECK(perm_enter_scene == (1ull << 13));
     CHECK(perm_director == (1ull << 14));
+    CHECK(perm_moderate_scenes == (1ull << 15));
     CHECK(all_world_permissions == known_world_permissions);
     CHECK(all_world_permissions ==
           (perm_read_world | perm_manage_members | perm_manage_roles |
            perm_manage_lifecycle | perm_manage_owners | perm_create_scene |
-           perm_enter_scene | perm_director));
+           perm_enter_scene | perm_director | perm_moderate_scenes));
     CHECK(max_role_name_length == 64);
     CHECK(max_world_delegation_depth == 8);
     CHECK(max_world_canon_bytes == 4 * 1024 * 1024);
@@ -224,13 +225,13 @@ TEST_CASE("World permissions define independent bits and reject unknown bits",
     REQUIRE(valid_world_permission_mask(perm_manage_members));
     for (unsigned bit = 0; bit < 64; ++bit) {
         const PermissionMask mask = 1ull << bit;
-        const bool known = bit == 0 || (bit >= 8 && bit <= 14);
+        const bool known = bit == 0 || (bit >= 8 && bit <= 15);
         CHECK(is_known_world_permission_mask(mask) == known);
         CHECK(valid_world_permission_mask(mask) == known);
     }
     REQUIRE_FALSE(is_known_world_permission_mask(1ull << 1));
     REQUIRE_FALSE(is_known_world_permission_mask(1ull << 7));
-    REQUIRE_FALSE(is_known_world_permission_mask(1ull << 15));
+    REQUIRE_FALSE(is_known_world_permission_mask(1ull << 16));
     REQUIRE_FALSE(is_known_world_permission_mask(1ull << 62));
     REQUIRE_FALSE(is_known_world_permission_mask(1ull << 63));
     REQUIRE_FALSE(is_known_world_permission_mask(all_world_permissions | (1ull << 63)));

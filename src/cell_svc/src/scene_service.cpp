@@ -20,6 +20,8 @@ constexpr const char* scene_enter_action = "scene.enter";
 constexpr const char* scene_leave_action = "scene.leave";
 constexpr const char* scene_heartbeat_action = "scene.heartbeat";
 constexpr const char* scene_message_send_action = "scene.message.send";
+constexpr const char* scene_message_moderate_action = "scene.message.moderate";
+constexpr const char* scene_retention_set_action = "scene.retention.set";
 
 std::vector<std::byte> bytes_of(std::string_view text) {
     std::vector<std::byte> bytes;
@@ -427,6 +429,99 @@ scene::SceneMessageOutcome execute_send_scene_message(cell::PostgresCellStore& s
     return store.send_scene_message(store_request);
 }
 
+scene::SceneModerationOutcome execute_moderate_scene_message(
+    cell::PostgresCellStore& store, const ModerateSceneMessageRequest& request) {
+    if (!valid_scene_key(request.key)) {
+        return cell::NotCommitted{err("scene.invalid_scene", "invalid scene key")};
+    }
+    if (request.actor.is_nil() || request.command.is_nil()) {
+        return cell::NotCommitted{err("cell.invalid_command",
+                                      "scene moderation actor and command must be non-nil")};
+    }
+    if (!valid_owner(request.owner_cell, request.owner_epoch)) {
+        return cell::NotCommitted{
+            err("scene.invalid_owner", "invalid scene partition owner")};
+    }
+    if (request.seq == 0 ||
+        request.seq > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return cell::NotCommitted{
+            err("scene.invalid_seq", "scene message seq must be a positive integer")};
+    }
+    if (request.action != scene::SceneModerationAction::hide &&
+        request.action != scene::SceneModerationAction::restore) {
+        return cell::NotCommitted{err("scene.invalid_moderation_action",
+                                      "action must be hide or restore")};
+    }
+    if (!scene::valid_scene_moderation_reason(request.reason)) {
+        return cell::NotCommitted{
+            err("scene.invalid_reason",
+                "reason must be <= 200 UTF-8 bytes without control characters")};
+    }
+
+    const cell::CommandKey command_key = scene_command_key(
+        request.key, request.actor, scene_message_moderate_action, request.command);
+    cell::CanonicalRequest canonical{1, {}};
+    canonical.fields.push_back({"operation", bytes_of("scene_message_moderate")});
+    canonical.fields.push_back({"scene", id_bytes(request.key.scene)});
+    canonical.fields.push_back({"seq", decimal_bytes(request.seq)});
+    canonical.fields.push_back(
+        {"action", bytes_of(scene::scene_moderation_action_name(request.action))});
+    canonical.fields.push_back({"reason", bytes_of(request.reason)});
+    auto digest = scene_digest(command_key, canonical);
+    if (!digest) return cell::NotCommitted{digest.error()};
+
+    scene::SceneMessageModerationRequest store_request;
+    store_request.key = request.key;
+    store_request.actor = request.actor;
+    store_request.command = command_key;
+    store_request.digest = *digest;
+    store_request.guard =
+        scene_guard(request.key, request.owner_cell, request.owner_epoch);
+    store_request.seq = request.seq;
+    store_request.action = request.action;
+    store_request.reason = request.reason;
+    return store.moderate_scene_message(store_request);
+}
+
+scene::SceneRetentionOutcome execute_set_scene_retention(
+    cell::PostgresCellStore& store, const SetSceneRetentionRequest& request) {
+    if (!valid_scene_key(request.key)) {
+        return cell::NotCommitted{err("scene.invalid_scene", "invalid scene key")};
+    }
+    if (request.actor.is_nil() || request.command.is_nil()) {
+        return cell::NotCommitted{err("cell.invalid_command",
+                                      "scene retention actor and command must be non-nil")};
+    }
+    if (!valid_owner(request.owner_cell, request.owner_epoch)) {
+        return cell::NotCommitted{
+            err("scene.invalid_owner", "invalid scene partition owner")};
+    }
+    if (!scene::valid_scene_message_retention_ms(request.retention_ms)) {
+        return cell::NotCommitted{
+            err("scene.invalid_retention",
+                "retention_ms must be 0 or 100..315360000000")};
+    }
+
+    const cell::CommandKey command_key = scene_command_key(
+        request.key, request.actor, scene_retention_set_action, request.command);
+    cell::CanonicalRequest canonical{1, {}};
+    canonical.fields.push_back({"operation", bytes_of("scene_retention_set")});
+    canonical.fields.push_back({"scene", id_bytes(request.key.scene)});
+    canonical.fields.push_back({"retention_ms", decimal_bytes(request.retention_ms)});
+    auto digest = scene_digest(command_key, canonical);
+    if (!digest) return cell::NotCommitted{digest.error()};
+
+    scene::SceneRetentionPolicyRequest store_request;
+    store_request.key = request.key;
+    store_request.actor = request.actor;
+    store_request.command = command_key;
+    store_request.digest = *digest;
+    store_request.guard =
+        scene_guard(request.key, request.owner_cell, request.owner_epoch);
+    store_request.retention_ms = request.retention_ms;
+    return store.set_scene_message_retention(store_request);
+}
+
 Result<scene::SceneView> read_scene(cell::PostgresCellStore& store,
                                     const SceneReadRequest& request) {
     if (!valid_scene_key(request.key) || request.reader.is_nil()) {
@@ -485,7 +580,44 @@ Result<scene::SceneMessagePage> read_scene_messages(cell::PostgresCellStore& sto
             err("scene.page_bound_invalid", "message page byte bound is out of range"));
     }
     return store.list_scene_messages(request.key, request.reader, request.after_seq,
-                                     request.limit, request.max_bytes);
+                                     request.limit, request.max_bytes,
+                                     request.include_hidden);
+}
+
+Result<scene::SceneRetentionPolicyView> read_scene_retention(
+    cell::PostgresCellStore& store, const SceneRetentionQuery& request) {
+    if (!valid_scene_key(request.key) || request.reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid scene governance read scope"));
+    }
+    return store.get_scene_message_retention(request.key, request.reader);
+}
+
+Result<scene::SceneModerationPage> read_scene_message_moderation(
+    cell::PostgresCellStore& store, const SceneModerationQuery& request) {
+    if (!valid_scene_key(request.key) || request.reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid scene governance read scope"));
+    }
+    if (request.seq == 0 ||
+        request.seq > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(
+            err("scene.invalid_seq", "scene message seq must be a positive integer"));
+    }
+    if (request.after_revision >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return unexpected(
+            err("scene.invalid_after_revision", "after_revision is out of range"));
+    }
+    if (request.limit == 0 || request.limit > scene::max_scene_moderation_page_rows) {
+        return unexpected(
+            err("scene.page_bound_invalid", "moderation page limit is out of range"));
+    }
+    scene::SceneModerationReadRequest store_request;
+    store_request.key = request.key;
+    store_request.reader = request.reader;
+    store_request.seq = request.seq;
+    store_request.after_revision = request.after_revision;
+    store_request.limit = request.limit;
+    return store.list_scene_message_moderation(store_request);
 }
 
 } // namespace oly::cell_svc::detail

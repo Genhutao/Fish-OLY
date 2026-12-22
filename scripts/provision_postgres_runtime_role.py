@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-30 OLY cell schema.
+It requires the target database to contain the migration-31 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -39,7 +39,9 @@ without DELETE. F5+++++ world batch receipts and per-session outcome rows are ap
 Entitlement
 subscription, translation and role translation rows stay SELECT/INSERT/UPDATE (no
 DELETE, guarded by state/order triggers); entitlement command receipts are append-only
-(SELECT/INSERT only, and no entitlement table ever receives DELETE). DDL, DELETE on other
+(SELECT/INSERT only, and no entitlement table ever receives DELETE). Scene message
+moderation events and retention policies are append-only (SELECT/INSERT only, no
+UPDATE/DELETE/TRUNCATE); scene messages and scenes never receive DELETE. DDL, DELETE on other
 tables, TRUNCATE, REFERENCES, TRIGGER,
 role administration, and session_replication_role remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
@@ -104,6 +106,10 @@ DIRECTOR_APPEND_ONLY_TABLES = (
 )
 ENTITLEMENT_APPEND_ONLY_TABLES = (
     "entitlement_commands",
+)
+SCENE_APPEND_ONLY_TABLES = (
+    "scene_message_moderation_events",
+    "scene_message_retention_policies",
 )
 
 
@@ -182,7 +188,7 @@ def provisioning_sql(role):
         "oly_cell." + ident(t)
         for t in MEMORY_APPEND_ONLY_TABLES + BUDGET_APPEND_ONLY_TABLES +
         TIMELINE_APPEND_ONLY_TABLES + DIRECTOR_APPEND_ONLY_TABLES +
-        ENTITLEMENT_APPEND_ONLY_TABLES)
+        ENTITLEMENT_APPEND_ONLY_TABLES + SCENE_APPEND_ONLY_TABLES)
     memory_delete_grants = "\n".join(
         f"GRANT DELETE ON oly_cell.{ident(t)} TO {qrole};"
         for t in MEMORY_DELETE_TABLES)
@@ -192,9 +198,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=30
-                   AND candidate='0030_budget_reservation_expiry') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 30';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=31
+                   AND candidate='0031_scene_message_governance') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 31';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -239,7 +245,8 @@ REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
 -- F5+++++ director batch receipts and per-session outcome rows are append-only.
 -- Entitlement subscriptions/translations/role
 -- translations stay SELECT/INSERT/UPDATE without DELETE; entitlement command receipts
--- are append-only.
+-- are append-only. Scene message moderation events and retention policies are
+-- append-only (SELECT/INSERT only) with no DELETE grant on any scene table.
 REVOKE UPDATE ON {append_only} FROM {qrole};
 GRANT DELETE ON oly_cell.world_owners TO {qrole};
 GRANT DELETE ON oly_cell.budget_owners TO {qrole};
