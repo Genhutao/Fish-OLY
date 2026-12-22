@@ -905,6 +905,11 @@ BudgetReservationOutcome CellService::release_budget(const ReleaseBudgetRequest&
     return detail::execute_release_budget(impl_->options, request);
 }
 
+BudgetReservationOutcome CellService::expire_budget_reservation(
+    const ExpireBudgetReservationRequest& request) {
+    return detail::execute_expire_budget(impl_->options, request);
+}
+
 BudgetRoleOutcome CellService::publish_budget_role(const PublishBudgetRoleRequest& request) {
     return detail::execute_publish_budget_role(impl_->options, request);
 }
@@ -955,6 +960,11 @@ Result<budget::BudgetEntryPage> CellService::list_budget_entries(
 Result<budget::BudgetReservationPage> CellService::list_budget_reservations(
     const ListBudgetReservationsQuery& query) {
     return detail::list_budget_reservations(impl_->options, query);
+}
+
+Result<budget::BudgetReservationPage> CellService::list_due_budget_reservations(
+    const ListDueBudgetReservationsQuery& query) {
+    return detail::list_due_budget_reservations(impl_->options, query);
 }
 
 Result<budget::BudgetUsageView> CellService::budget_usage(const BudgetUsageQuery& query) {

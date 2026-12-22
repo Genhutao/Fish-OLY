@@ -438,6 +438,7 @@ struct CellBudgetReserveRequest {
     budget::BudgetNodeId node;
     std::int64_t amount{};
     std::optional<std::int64_t> expires_at_ms;
+    budget::BudgetExpiryPolicy expiry_policy{budget::BudgetExpiryPolicy::manual};
     oly::PrincipalId actor;
     oly::CommandId command;
 };
@@ -453,6 +454,15 @@ struct CellBudgetSettleRequest {
 };
 
 struct CellBudgetReleaseRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetReservationId reservation;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellBudgetExpireRequest {
     cell::TenantId tenant;
     std::string unit;
     std::uint64_t period_no{};
@@ -572,6 +582,13 @@ struct CellBudgetPeriodReportRequest {
     cell::TenantId tenant;
     std::string unit;
     std::uint64_t period_no{};
+    oly::PrincipalId reader;
+};
+
+struct CellBudgetListDueReservationsRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint32_t limit{budget::max_budget_due_reservation_page};
     oly::PrincipalId reader;
 };
 
@@ -1288,6 +1305,10 @@ public:
     virtual CellBudgetReservationOutcome release_budget(const CellBudgetReleaseRequest&) {
         return cell::NotCommitted{err("budget.unsupported", "budget release is not supported")};
     }
+    virtual CellBudgetReservationOutcome expire_budget_reservation(
+        const CellBudgetExpireRequest&) {
+        return cell::NotCommitted{err("budget.unsupported", "budget expiry is not supported")};
+    }
     virtual CellBudgetRoleOutcome publish_budget_role(const CellBudgetPublishRoleRequest&) {
         return cell::NotCommitted{err("budget.unsupported", "budget roles are not supported")};
     }
@@ -1360,6 +1381,10 @@ public:
     }
     virtual Result<budget::BudgetPeriodReport> budget_period_report(
         const CellBudgetPeriodReportRequest&) {
+        return unexpected(err("budget.unsupported", "budget reads are not supported"));
+    }
+    virtual Result<budget::BudgetReservationPage> list_due_budget_reservations(
+        const CellBudgetListDueReservationsRequest&) {
         return unexpected(err("budget.unsupported", "budget reads are not supported"));
     }
     // Optional F5 persistent timeline/lineage port (appended after the F4 surface). Every

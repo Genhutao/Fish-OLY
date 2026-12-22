@@ -237,6 +237,11 @@ if(TARGET Oly::budget_pg)
     target_link_libraries(oly_tests PRIVATE Oly::budget_pg)
 endif()
 
+if(TARGET Oly::budget_expiry_worker AND TARGET Oly::budget_pg AND TARGET Oly::cell_svc)
+    target_sources(oly_tests PRIVATE unit/test_budget_expiry_worker.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::budget_expiry_worker)
+endif()
+
 if(TARGET Oly::timeline_pg)
     target_sources(oly_tests PRIVATE unit/test_timeline_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::timeline_pg)

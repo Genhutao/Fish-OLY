@@ -38,7 +38,8 @@ struct ThreadBudget {
                                                const std::size_t replica_threads = 0,
                                                const std::size_t cell_io_threads = 0,
                                                const std::size_t strict_read_threads = 0,
-                                               const std::size_t task_storage_threads = 0) {
+                                               const std::size_t task_storage_threads = 0,
+                                               const std::size_t budget_worker_threads = 0) {
         ThreadBudget b;
         b.rows = {
             {"main", 1, "入口保活"},
@@ -56,6 +57,8 @@ struct ThreadBudget {
             {"cell_io", cell_io_threads, "有界 Cell 阻塞存储执行域"},
             {"strict_read", strict_read_threads, "持久回执历史读取专线"},
             {"task_storage", task_storage_threads, "持久任务串行存储专线"},
+            {"budget_worker", budget_worker_threads,
+             "预算租约到期收束线（显式配置 actor+unit 时 1）"},
             {"replica", replica_threads,
              "复制线（主备启用时 1；发送追平 + 备份收口，不借 loop/io/compute）"},
         };
@@ -75,7 +78,8 @@ struct ThreadBudget {
         const std::size_t replica_threads = 0,
         const std::size_t cell_io_threads = 0,
         const std::size_t strict_read_threads = 0,
-        const std::size_t task_storage_threads = 0) const {
+        const std::size_t task_storage_threads = 0,
+        const std::size_t budget_worker_threads = 0) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
@@ -88,6 +92,7 @@ struct ThreadBudget {
             {"cell_io", cell_io_threads},
             {"strict_read", strict_read_threads},
             {"task_storage", task_storage_threads},
+            {"budget_worker", budget_worker_threads},
             {"replica", replica_threads},
         };
         std::vector<Row> mismatch;

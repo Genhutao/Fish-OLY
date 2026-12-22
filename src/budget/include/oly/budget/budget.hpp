@@ -35,6 +35,7 @@ inline constexpr const char* budget_action_transfer = "budget.transfer";
 inline constexpr const char* budget_action_reserve = "budget.reserve";
 inline constexpr const char* budget_action_settle = "budget.settle";
 inline constexpr const char* budget_action_release = "budget.release";
+inline constexpr const char* budget_action_expire = "budget.expire";
 inline constexpr const char* budget_action_publish_role = "budget.role.publish";
 inline constexpr const char* budget_action_issue_grant = "budget.grant.issue";
 inline constexpr const char* budget_action_revoke_grant = "budget.grant.revoke";
@@ -45,6 +46,7 @@ inline constexpr std::uint32_t max_budget_period_page = 64;
 inline constexpr std::uint32_t max_budget_node_page = 256;
 inline constexpr std::uint32_t max_budget_entry_page = 256;
 inline constexpr std::uint32_t max_budget_reservation_page = 256;
+inline constexpr std::uint32_t max_budget_due_reservation_page = 256;
 inline constexpr std::uint32_t max_budget_role_page = 128;
 inline constexpr std::uint32_t max_budget_grant_page = 256;
 inline constexpr std::uint32_t max_budget_owner_page = 256;
@@ -55,7 +57,16 @@ inline constexpr std::size_t max_budget_source_ref_bytes = 128;
 enum class BudgetNodeKind : std::uint8_t { tenant = 1, world = 2, principal = 3, partition = 4 };
 enum class BudgetPeriodState : std::uint8_t { open = 1, closing = 2, closed = 3 };
 enum class BudgetCarryoverPolicy : std::uint8_t { none = 1, carry = 2 };
-enum class BudgetReservationState : std::uint8_t { reserved = 1, settled = 2, released = 3 };
+enum class BudgetReservationState : std::uint8_t {
+    reserved = 1,
+    settled = 2,
+    released = 3,
+    expired = 4,
+};
+// manual: expires_at_ms is informational only and is never auto-released.
+// lease: the reservation is an explicit TTL lease; once database time reaches
+// expires_at_ms a bounded expiry command may release it exactly once.
+enum class BudgetExpiryPolicy : std::uint8_t { manual = 1, lease = 2 };
 
 enum class BudgetEntryKind : std::uint8_t {
     grant = 1,
@@ -71,6 +82,8 @@ enum class BudgetEntryKind : std::uint8_t {
     // Escrow relocation between two disjoint subtrees of the same period tree.
     transfer_out = 11,
     transfer_in = 12,
+    // Explicit TTL-lease expiry: releases the remaining reserved amount once.
+    expire = 13,
 };
 
 const char* budget_node_kind_name(BudgetNodeKind kind) noexcept;
@@ -82,6 +95,9 @@ std::optional<BudgetCarryoverPolicy> budget_carryover_policy_from_name(
     std::string_view name) noexcept;
 const char* budget_reservation_state_name(BudgetReservationState state) noexcept;
 std::optional<BudgetReservationState> budget_reservation_state_from_name(
+    std::string_view name) noexcept;
+const char* budget_expiry_policy_name(BudgetExpiryPolicy policy) noexcept;
+std::optional<BudgetExpiryPolicy> budget_expiry_policy_from_name(
     std::string_view name) noexcept;
 const char* budget_entry_kind_name(BudgetEntryKind kind) noexcept;
 std::optional<BudgetEntryKind> budget_entry_kind_from_name(std::string_view name) noexcept;
@@ -195,6 +211,7 @@ struct BudgetReservation {
     std::int64_t created_at_ms{};
     std::int64_t updated_at_ms{};
     std::optional<std::int64_t> expires_at_ms;
+    BudgetExpiryPolicy expiry_policy{BudgetExpiryPolicy::manual};
 
     friend bool operator==(const BudgetReservation&, const BudgetReservation&) = default;
 };
@@ -319,6 +336,15 @@ struct ListBudgetReservationsRequest {
 struct BudgetReservationPage {
     std::vector<BudgetReservation> reservations;
     bool truncated{};
+};
+
+// Bounded due-lease scan ordered by (expires_at_ms, reservation_id) against database
+// time. Only reserved lease rows with expires_at_ms <= now are returned.
+struct ListDueBudgetReservationsRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint32_t limit{max_budget_due_reservation_page};
+    PrincipalId actor;
 };
 
 // Period report: one bounded aggregate over every node/entry of one period. Totals are
@@ -450,6 +476,7 @@ struct ReserveBudgetRequest {
     BudgetNodeId node;
     std::int64_t amount{};
     std::optional<std::int64_t> expires_at_ms;
+    BudgetExpiryPolicy expiry_policy{BudgetExpiryPolicy::manual};
     cell::CommandIdentity identity;
     cell::RequestDigest digest;
 };
@@ -465,6 +492,17 @@ struct SettleBudgetRequest {
 };
 
 struct ReleaseBudgetRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    BudgetReservationId reservation;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+// Expire one due TTL lease: only reserved rows created with expiry_policy=lease and
+// expires_at_ms <= database time can transition to expired; final rows stay frozen.
+struct ExpireBudgetReservationRequest {
     cell::TenantId tenant;
     std::string unit;
     std::uint64_t period_no{};
@@ -626,6 +664,7 @@ Result<cell::RequestDigest> digest_transfer_budget(const TransferBudgetRequest& 
 Result<cell::RequestDigest> digest_reserve_budget(const ReserveBudgetRequest& request);
 Result<cell::RequestDigest> digest_settle_budget(const SettleBudgetRequest& request);
 Result<cell::RequestDigest> digest_release_budget(const ReleaseBudgetRequest& request);
+Result<cell::RequestDigest> digest_expire_budget(const ExpireBudgetReservationRequest& request);
 Result<cell::RequestDigest> digest_publish_budget_role(const PublishBudgetRoleRequest& request);
 Result<cell::RequestDigest> digest_issue_budget_grant(const IssueBudgetGrantRequest& request);
 Result<cell::RequestDigest> digest_revoke_budget_grant(const RevokeBudgetGrantRequest& request);
@@ -652,6 +691,7 @@ Result<void> validate_transfer_budget_request(const TransferBudgetRequest& reque
 Result<void> validate_reserve_budget_request(const ReserveBudgetRequest& request);
 Result<void> validate_settle_budget_request(const SettleBudgetRequest& request);
 Result<void> validate_release_budget_request(const ReleaseBudgetRequest& request);
+Result<void> validate_expire_budget_request(const ExpireBudgetReservationRequest& request);
 Result<void> validate_publish_budget_role_request(const PublishBudgetRoleRequest& request);
 Result<void> validate_issue_budget_grant_request(const IssueBudgetGrantRequest& request);
 Result<void> validate_revoke_budget_grant_request(const RevokeBudgetGrantRequest& request);
@@ -660,6 +700,8 @@ Result<void> validate_list_budget_nodes_request(const ListBudgetNodesRequest& re
 Result<void> validate_list_budget_periods_request(const ListBudgetPeriodsRequest& request);
 Result<void> validate_list_budget_reservations_request(
     const ListBudgetReservationsRequest& request);
+Result<void> validate_list_due_budget_reservations_request(
+    const ListDueBudgetReservationsRequest& request);
 Result<void> validate_budget_period_report_request(
     const BudgetPeriodReportRequest& request);
 

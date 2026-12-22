@@ -284,6 +284,7 @@ const char* budget_reservation_state_name(BudgetReservationState state) noexcept
         case BudgetReservationState::reserved: return "reserved";
         case BudgetReservationState::settled: return "settled";
         case BudgetReservationState::released: return "released";
+        case BudgetReservationState::expired: return "expired";
     }
     return "";
 }
@@ -293,6 +294,22 @@ std::optional<BudgetReservationState> budget_reservation_state_from_name(
     if (name == "reserved") return BudgetReservationState::reserved;
     if (name == "settled") return BudgetReservationState::settled;
     if (name == "released") return BudgetReservationState::released;
+    if (name == "expired") return BudgetReservationState::expired;
+    return std::nullopt;
+}
+
+const char* budget_expiry_policy_name(BudgetExpiryPolicy policy) noexcept {
+    switch (policy) {
+        case BudgetExpiryPolicy::manual: return "manual";
+        case BudgetExpiryPolicy::lease: return "lease";
+    }
+    return "";
+}
+
+std::optional<BudgetExpiryPolicy> budget_expiry_policy_from_name(
+    std::string_view name) noexcept {
+    if (name == "manual") return BudgetExpiryPolicy::manual;
+    if (name == "lease") return BudgetExpiryPolicy::lease;
     return std::nullopt;
 }
 
@@ -310,6 +327,7 @@ const char* budget_entry_kind_name(BudgetEntryKind kind) noexcept {
         case BudgetEntryKind::forfeit: return "forfeit";
         case BudgetEntryKind::transfer_out: return "transfer_out";
         case BudgetEntryKind::transfer_in: return "transfer_in";
+        case BudgetEntryKind::expire: return "expire";
     }
     return "";
 }
@@ -327,6 +345,7 @@ std::optional<BudgetEntryKind> budget_entry_kind_from_name(std::string_view name
     if (name == "forfeit") return BudgetEntryKind::forfeit;
     if (name == "transfer_out") return BudgetEntryKind::transfer_out;
     if (name == "transfer_in") return BudgetEntryKind::transfer_in;
+    if (name == "expire") return BudgetEntryKind::expire;
     return std::nullopt;
 }
 
@@ -531,6 +550,12 @@ Result<cell::RequestDigest> digest_reserve_budget(const ReserveBudgetRequest& re
     if (request.expires_at_ms.has_value()) {
         add_i64(canonical, "expires_at_ms", *request.expires_at_ms);
     }
+    // Manual expiry is the pre-lease default and is omitted from the digest so existing
+    // reserve commands keep replaying; an explicit lease changes the intent and version.
+    if (request.expiry_policy == BudgetExpiryPolicy::lease) {
+        add_u64(canonical, "expiry_policy",
+                static_cast<std::uint64_t>(request.expiry_policy));
+    }
     return cell::digest_request(request.identity.key, canonical);
 }
 
@@ -546,6 +571,16 @@ Result<cell::RequestDigest> digest_settle_budget(const SettleBudgetRequest& requ
 }
 
 Result<cell::RequestDigest> digest_release_budget(const ReleaseBudgetRequest& request) {
+    cell::CanonicalRequest canonical{};
+    add_u64(canonical, "schema", budget_ledger_version);
+    add_id(canonical, "tenant", request.tenant);
+    add_text(canonical, "unit", request.unit);
+    add_u64(canonical, "period_no", request.period_no);
+    add_id(canonical, "reservation_id", request.reservation);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_expire_budget(const ExpireBudgetReservationRequest& request) {
     cell::CanonicalRequest canonical{};
     add_u64(canonical, "schema", budget_ledger_version);
     add_id(canonical, "tenant", request.tenant);
@@ -893,6 +928,16 @@ Result<void> validate_reserve_budget_request(const ReserveBudgetRequest& request
     }
     if (auto amount = validate_budget_amount(request.amount); !amount) return amount;
     if (auto expiry = validate_expiry(request.expires_at_ms); !expiry) return expiry;
+    if (request.expiry_policy != BudgetExpiryPolicy::manual &&
+        request.expiry_policy != BudgetExpiryPolicy::lease) {
+        return unexpected(err("budget.invalid_expiry_policy",
+                              "expiry_policy must be manual or lease"));
+    }
+    if (request.expiry_policy == BudgetExpiryPolicy::lease &&
+        !request.expires_at_ms.has_value()) {
+        return unexpected(err("budget.invalid_expiry",
+                              "lease reservations require expires_at_ms"));
+    }
     if (auto identity = validate_mutation(request.identity, budget_action_reserve,
                                           request.tenant);
         !identity) {
@@ -933,6 +978,20 @@ Result<void> validate_release_budget_request(const ReleaseBudgetRequest& request
         return identity;
     }
     return require_digest(request.digest, digest_release_budget(request));
+}
+
+Result<void> validate_expire_budget_request(const ExpireBudgetReservationRequest& request) {
+    if (auto scope = validate_ledger_scope(request.tenant, request.unit); !scope) return scope;
+    if (auto period = validate_budget_period_no(request.period_no); !period) return period;
+    if (request.reservation.is_nil()) {
+        return unexpected(err("budget.invalid_reservation", "reservation is required"));
+    }
+    if (auto identity = validate_mutation(request.identity, budget_action_expire,
+                                          request.tenant);
+        !identity) {
+        return identity;
+    }
+    return require_digest(request.digest, digest_expire_budget(request));
 }
 
 Result<void> validate_publish_budget_role_request(const PublishBudgetRoleRequest& request) {
@@ -1081,6 +1140,17 @@ Result<void> validate_list_budget_reservations_request(
     }
     if (request.after_reservation.has_value() && request.after_reservation->is_nil()) {
         return unexpected(err("budget.invalid_cursor", "reservation cursor must be non-nil"));
+    }
+    return {};
+}
+
+Result<void> validate_list_due_budget_reservations_request(
+    const ListDueBudgetReservationsRequest& request) {
+    if (auto scope = validate_ledger_scope(request.tenant, request.unit); !scope) return scope;
+    if (auto actor = validate_actor(request.actor); !actor) return actor;
+    if (auto page = validate_page_limit(request.limit, max_budget_due_reservation_page);
+        !page) {
+        return page;
     }
     return {};
 }

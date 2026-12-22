@@ -325,6 +325,7 @@ def verify(conn, tools, report):
             [27, '0027_director_consumption'] not in expected or
             [28, '0028_director_memory'] not in expected or
             [29, '0029_director_batches'] not in expected or
+            [30, '0030_budget_reservation_expiry'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

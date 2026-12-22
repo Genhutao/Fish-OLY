@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <barrier>
 #include <cstdint>
 #include <memory>
@@ -212,7 +213,9 @@ struct BudgetHarness {
                                          std::uint64_t period_no, BudgetNodeId node,
                                          std::int64_t amount,
                                          std::optional<std::int64_t> expires_at_ms =
-                                             std::nullopt) {
+                                             std::nullopt,
+                                         BudgetExpiryPolicy expiry_policy =
+                                             BudgetExpiryPolicy::manual) {
         ReserveBudgetRequest request;
         request.tenant = tenant;
         request.unit = kUnit;
@@ -220,6 +223,7 @@ struct BudgetHarness {
         request.node = node;
         request.amount = amount;
         request.expires_at_ms = expires_at_ms;
+        request.expiry_policy = expiry_policy;
         request.identity = identity(tenant, actor, budget_action_reserve);
         request.digest = digest_reserve_budget(request).value();
         return request;
@@ -250,6 +254,29 @@ struct BudgetHarness {
         request.reservation = reservation;
         request.identity = identity(tenant, actor, budget_action_release);
         request.digest = digest_release_budget(request).value();
+        return request;
+    }
+
+    ExpireBudgetReservationRequest expire_request(cell::TenantId tenant, PrincipalId actor,
+                                                 std::uint64_t period_no,
+                                                 BudgetReservationId reservation) {
+        ExpireBudgetReservationRequest request;
+        request.tenant = tenant;
+        request.unit = kUnit;
+        request.period_no = period_no;
+        request.reservation = reservation;
+        request.identity = identity(tenant, actor, budget_action_expire);
+        request.digest = digest_expire_budget(request).value();
+        return request;
+    }
+
+    ListDueBudgetReservationsRequest due_request(cell::TenantId tenant, PrincipalId actor,
+                                                 std::uint32_t limit = 16) {
+        ListDueBudgetReservationsRequest request;
+        request.tenant = tenant;
+        request.unit = kUnit;
+        request.limit = limit;
+        request.actor = actor;
         return request;
     }
 
@@ -467,8 +494,14 @@ TEST_CASE("F4 budget PostgreSQL gates schema 0020, opens a period once and repla
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 22 "
         "AND candidate = '0022_budget_transfer'") == 1);
     CHECK(world_pg::count_rows(fixture->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 30 "
+        "AND candidate = '0030_budget_reservation_expiry'") == 1);
+    CHECK(world_pg::count_rows(fixture->conn,
         "SELECT count(*) FROM pg_indexes WHERE schemaname = 'oly_cell' "
         "AND indexname = 'budget_reservations_audit'") == 1);
+    CHECK(world_pg::count_rows(fixture->conn,
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = 'oly_cell' "
+        "AND indexname = 'budget_reservations_lease_due'") == 1);
     CHECK(world_pg::count_rows(fixture->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('budget_periods','budget_nodes',"
@@ -1136,6 +1169,129 @@ TEST_CASE("F4 budget PostgreSQL settles and releases each reservation exactly on
     REQUIRE(release_total != nullptr);
     CHECK(release_total->count == 2);
     CHECK(release_total->amount == 150);
+}
+
+TEST_CASE("F4 budget PostgreSQL expires due lease reservations once and audits due scan",
+          "[integration][cell_pg][budget]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    BudgetHarness harness{*fixture};
+
+    const auto ledger = open_ledger(harness);
+    const BudgetNodeId root_id = ledger.opened.root.node_id;
+    fund(harness, ledger, 500);
+    const auto stranger = harness.new_id<PrincipalId>();
+
+    // Manual reservations keep informational expiry and can never be expired.
+    auto manual = require_ok(harness.store->reserve(harness.reserve_request(
+                                 ledger.tenant, ledger.owner, 1, root_id, 100,
+                                 harness.now + 3600000)),
+                             "reserve manual");
+    CHECK(manual.reservation.expiry_policy == BudgetExpiryPolicy::manual);
+    require_error(harness.store->expire(harness.expire_request(
+                      ledger.tenant, ledger.owner, 1,
+                      manual.reservation.reservation_id)),
+                  "budget.reservation_not_expirable", "manual reservation is not expirable");
+
+    // A lease before its deadline is not due, and unauthorized actors cannot expire it.
+    auto early_lease_req = harness.reserve_request(
+        ledger.tenant, ledger.owner, 1, root_id, 50, harness.now + 60000,
+        BudgetExpiryPolicy::lease);
+    auto early = require_ok(harness.store->reserve(early_lease_req), "reserve early lease");
+    CHECK(early.reservation.expiry_policy == BudgetExpiryPolicy::lease);
+    require_error(harness.store->expire(harness.expire_request(
+                      ledger.tenant, ledger.owner, 1, early.reservation.reservation_id)),
+                  "budget.reservation_not_due", "future lease is not due");
+    require_error(harness.store->expire(harness.expire_request(
+                      ledger.tenant, stranger, 1, early.reservation.reservation_id)),
+                  "budget.permission_denied", "stranger cannot expire leases");
+    require_error(harness.store->list_due_reservations(
+                      harness.due_request(ledger.tenant, stranger)),
+                  "budget.permission_denied", "stranger cannot scan due leases");
+
+    // A lease reaching its deadline expires exactly once and releases reserved quota.
+    auto due_req = harness.reserve_request(
+        ledger.tenant, ledger.owner, 1, root_id, 150, harness.now + 500,
+        BudgetExpiryPolicy::lease);
+    auto due = require_ok(harness.store->reserve(due_req), "reserve due lease");
+    std::this_thread::sleep_for(std::chrono::milliseconds(650));
+    auto due_page = require_ok(
+        harness.store->list_due_reservations(harness.due_request(ledger.tenant, ledger.owner)),
+        "list due leases");
+    REQUIRE(due_page.reservations.size() >= 1);
+    CHECK(due_page.reservations.front().reservation_id == due.reservation.reservation_id);
+    CHECK(due_page.reservations.front().expires_at_ms.has_value());
+
+    auto expire_request = harness.expire_request(ledger.tenant, ledger.owner, 1,
+                                                 due.reservation.reservation_id);
+    auto expired = require_ok(harness.store->expire(expire_request), "expire due lease");
+    CHECK_FALSE(expired.replayed);
+    CHECK(expired.reservation.state == BudgetReservationState::expired);
+    CHECK_FALSE(expired.reservation.settled_amount.has_value());
+    CHECK(expired.reservation.reservation_id == due.reservation.reservation_id);
+    CHECK(expired.node.reserved == 150);
+    CHECK(expired.node.consumed == 0);
+    CHECK(budget_node_available(expired.node) == 350);
+    CHECK(expired.entry.kind == BudgetEntryKind::expire);
+    CHECK(expired.entry.amount == 150);
+    CHECK(expired.entry.reserved_delta == -150);
+    CHECK(expired.entry.reserved_after == 150);
+
+    auto replayed = require_ok(harness.store->expire(expire_request), "expire replay");
+    CHECK(replayed.replayed);
+    CHECK(replayed.reservation.state == BudgetReservationState::expired);
+    CHECK(replayed.entry.entry_id == expired.entry.entry_id);
+    require_error(harness.store->expire(harness.expire_request(
+                      ledger.tenant, ledger.owner, 1, due.reservation.reservation_id)),
+                  "budget.reservation_conflict", "second expiry conflicts");
+    require_error(harness.store->release(harness.release_request(
+                      ledger.tenant, ledger.owner, 1, due.reservation.reservation_id)),
+                  "budget.reservation_conflict", "expired reservation cannot be released");
+    require_error(harness.store->settle(harness.settle_request(
+                      ledger.tenant, ledger.owner, 1, due.reservation.reservation_id, 10)),
+                  "budget.reservation_conflict", "expired reservation cannot be settled");
+
+    // Usage/journal reconcile after the immutable expire entry.
+    auto usage = require_ok(harness.store->usage(harness.usage_request(
+                                ledger.tenant, ledger.owner, 1, std::nullopt)),
+                            "usage after expiry");
+    CHECK(usage.reconciled);
+    CHECK(usage.node.reserved == 150);
+    const auto* expire_total = find_total(usage, BudgetEntryKind::expire);
+    REQUIRE(expire_total != nullptr);
+    CHECK(expire_total->count == 1);
+    CHECK(expire_total->amount == 150);
+
+    // Closing still allows expiry of due leases, and expired rows stay frozen.
+    auto closing_req = harness.reserve_request(
+        ledger.tenant, ledger.owner, 1, root_id, 25,
+        world_pg::wall_now(fixture->conn) + 500,
+        BudgetExpiryPolicy::lease);
+    auto closing_lease = require_ok(harness.store->reserve(closing_req), "reserve closing lease");
+    require_ok(harness.store->begin_close_period(
+                   harness.begin_close_request(ledger.tenant, ledger.owner, 1)),
+               "begin close");
+    std::this_thread::sleep_for(std::chrono::milliseconds(650));
+    require_ok(harness.store->expire(harness.expire_request(
+                   ledger.tenant, ledger.owner, 1,
+                   closing_lease.reservation.reservation_id)),
+               "expire while closing");
+
+    // Direct SQL cannot rewrite lease policy or delete/finalize already-final rows.
+    world_pg::Args reservation_args;
+    reservation_args.id(closing_lease.reservation.reservation_id);
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.budget_reservations SET expiry_policy = 'manual' "
+        "WHERE reservation_id = $1",
+        reservation_args, "budget.reservation_immutable");
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.budget_reservations SET state = 'released' "
+        "WHERE reservation_id = $1",
+        reservation_args, "budget.reservation_final");
+    world_pg::expect_sql_error(fixture->conn,
+        "DELETE FROM oly_cell.budget_reservations WHERE reservation_id = $1",
+        reservation_args, "budget.reservation_immutable");
 }
 
 TEST_CASE("F4 budget PostgreSQL serializes concurrent reservations below the limit",

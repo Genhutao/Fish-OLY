@@ -9,6 +9,9 @@
 #include <oly/api/cell_gateway.hpp>
 #include <oly/app/cell_service_gateway.hpp>
 #include <oly/app/cell_pricing.hpp>
+#if defined(OLY_HAS_BUDGET_WORKER)
+#include <oly/app/budget_expiry_worker.hpp>
+#endif
 #include <oly/cell_svc/cell_service.hpp>
 #include <oly/budget/budget_store.hpp>
 #include <oly/entitlement/entitlement_store.hpp>
@@ -102,7 +105,9 @@ const char* configured_cell_dsn() {
              "OLY_BUDGET_DSN", "OLY_BUDGET_POOL_SIZE",
              "OLY_TIMELINE_DSN", "OLY_TIMELINE_POOL_SIZE",
              "OLY_DIRECTOR_DSN", "OLY_DIRECTOR_POOL_SIZE",
-             "OLY_ENTITLEMENT_DSN", "OLY_ENTITLEMENT_POOL_SIZE"}) {
+             "OLY_ENTITLEMENT_DSN", "OLY_ENTITLEMENT_POOL_SIZE",
+             "OLY_BUDGET_EXPIRY_ACTOR", "OLY_BUDGET_EXPIRY_UNIT",
+             "OLY_BUDGET_EXPIRY_LIMIT", "OLY_BUDGET_EXPIRY_INTERVAL_MS"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -162,7 +167,8 @@ std::optional<std::array<std::byte, 32>> read_cell_secret() {
 
 // Opens the CellService before the API server exists; a configured but unreachable cell
 // backend must fail startup rather than serve a surface that silently refuses every write.
-void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
+void configure_cell(api::ServerConfig& cfg, const std::uint16_t port,
+                    std::shared_ptr<cell_svc::CellService>& service_out) {
     (void)port;
     const char* dsn = configured_cell_dsn();
     if (dsn == nullptr) return;
@@ -392,7 +398,8 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
                                  opened.error().message);
     }
     auto service = std::shared_ptr<cell_svc::CellService>(std::move(opened).take());
-    cfg.cell.gateway = std::make_shared<app::CellServiceGateway>(std::move(service));
+    cfg.cell.gateway = std::make_shared<app::CellServiceGateway>(service);
+    service_out = std::move(service);
     cfg.cell.tenant = tenant->str();
     cfg.cell.owner_cell = owner_cell->str();
     cfg.cell.owner_epoch = static_cast<std::int64_t>(epoch);
@@ -817,7 +824,69 @@ int run_server(const int argc, char** argv) {
     if (llm_port != nullptr) (void)app::startup::parse_port("OLY_LLM_PORT", llm_port);
 
     // Cell N1 后端：显式配置才启用；连接/验签材料失败即启动失败，不提供半可用写面。
+#if defined(OLY_HAS_CELL_SVC)
+    std::shared_ptr<cell_svc::CellService> cell_service;
+    configure_cell(cfg, port, cell_service);
+#else
     configure_cell(cfg, port);
+#endif
+
+    // Optional budget lease expiry convergence worker. It only sweeps explicit lease
+    // reservations through the signed budget.expire command; without an explicit actor
+    // and unit it stays off rather than guessing authority.
+    std::size_t budget_worker_threads = 0;
+#if defined(OLY_HAS_BUDGET_WORKER)
+    std::unique_ptr<app::BudgetExpiryWorker> budget_expiry_worker;
+    if (cell_service != nullptr) {
+        const char* actor_text = std::getenv("OLY_BUDGET_EXPIRY_ACTOR");
+        const bool any_worker_env =
+            actor_text != nullptr || std::getenv("OLY_BUDGET_EXPIRY_UNIT") != nullptr ||
+            std::getenv("OLY_BUDGET_EXPIRY_LIMIT") != nullptr ||
+            std::getenv("OLY_BUDGET_EXPIRY_INTERVAL_MS") != nullptr;
+        if (any_worker_env) {
+            if (std::getenv("OLY_BUDGET_DSN") == nullptr) {
+                app::startup::reject("OLY_BUDGET_EXPIRY_ACTOR",
+                                     "requires OLY_BUDGET_DSN");
+            }
+            if (actor_text == nullptr || *actor_text == '\0') {
+                app::startup::reject("OLY_BUDGET_EXPIRY_ACTOR", "is required");
+            }
+            const auto actor = PrincipalId::from_string(actor_text);
+            if (!actor || actor->is_nil()) {
+                app::startup::reject("OLY_BUDGET_EXPIRY_ACTOR", "must be a non-nil ULID");
+            }
+            const char* unit = std::getenv("OLY_BUDGET_EXPIRY_UNIT");
+            if (unit == nullptr || *unit == '\0' || !budget::valid_budget_unit(unit)) {
+                app::startup::reject("OLY_BUDGET_EXPIRY_UNIT", "must be a valid budget unit");
+            }
+            const auto tenant = cell::TenantId::from_string(cfg.cell.tenant);
+            if (!tenant || tenant->is_nil()) {
+                app::startup::reject("OLY_CELL_TENANT", "must be a non-nil ULID");
+            }
+            app::BudgetExpiryWorkerOptions worker_options;
+            worker_options.tenant = *tenant;
+            worker_options.unit = unit;
+            worker_options.actor = *actor;
+            worker_options.batch_limit = static_cast<std::uint32_t>(
+                size_from_env("OLY_BUDGET_EXPIRY_LIMIT", 32, 1, 256));
+            worker_options.interval = std::chrono::milliseconds{
+                size_from_env("OLY_BUDGET_EXPIRY_INTERVAL_MS", 1000, 1, 3600000)};
+            auto worker = std::make_unique<app::BudgetExpiryWorker>(
+                cell_service, std::move(worker_options));
+            auto started = worker->start();
+            if (!started) {
+                app::startup::reject("OLY_BUDGET_EXPIRY_ACTOR", started.error().code);
+            }
+            budget_expiry_worker = std::move(worker);
+            budget_worker_threads = budget_expiry_worker ? 1 : 0;
+        }
+    }
+#else
+    if (std::getenv("OLY_BUDGET_EXPIRY_ACTOR") != nullptr) {
+        app::startup::reject("OLY_BUDGET_EXPIRY_ACTOR",
+                             "is set but this build has no budget expiry worker");
+    }
+#endif
 
     // CPU offload 池：召回等纯计算在会话 loop 之外执行；池满由调用方
     // 内联回退（有界降级，绝不排队等待）。线程数装配期定容（预算表 compute_pool）。
@@ -1048,13 +1117,15 @@ int run_server(const int argc, char** argv) {
                                                        compute_threads, archive_threads,
                                                        replica_threads,
                                                        cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
-                                                       cfg.durable_message_receipts ? 1 : 0);
+                                                       cfg.durable_message_receipts ? 1 : 0,
+                                                       budget_worker_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
                                      replica_threads,
                                      cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
-                                     cfg.durable_message_receipts ? 1 : 0);
+                                     cfg.durable_message_receipts ? 1 : 0,
+                                     budget_worker_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -1099,6 +1170,9 @@ int run_server(const int argc, char** argv) {
     //   记忆册落盘）→ ③ 再停网关与计算池。网关在会话之后停：它还可能有在途往返，
     //   而会话收尾不依赖网关完成。
     OLY_LOG_INFO(app, "app stop requested -> graceful shutdown");
+#if defined(OLY_HAS_BUDGET_WORKER)
+    if (budget_expiry_worker) budget_expiry_worker->stop();
+#endif
     s.stop();
     gw_domain.stop();
     compute->shutdown();

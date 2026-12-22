@@ -248,6 +248,26 @@ ReleaseBudgetRequest release_request() {
     return request;
 }
 
+ExpireBudgetReservationRequest expire_request() {
+    ExpireBudgetReservationRequest request;
+    request.tenant = tenant_a();
+    request.unit = "credit";
+    request.period_no = 3;
+    request.reservation = reservation_b();
+    request.identity = identity_for(budget_action_expire);
+    request.digest = require_digest(digest_expire_budget(request));
+    return request;
+}
+
+ListDueBudgetReservationsRequest list_due_request() {
+    ListDueBudgetReservationsRequest request;
+    request.tenant = tenant_a();
+    request.unit = "credit";
+    request.limit = 8;
+    request.actor = principal_a();
+    return request;
+}
+
 PublishBudgetRoleRequest publish_role_request() {
     PublishBudgetRoleRequest request;
     request.tenant = tenant_a();
@@ -418,15 +438,29 @@ TEST_CASE("Budget vocabulary names round-trip and reject unknown input", "[budge
               "settled");
         CHECK(std::string_view(budget_reservation_state_name(BudgetReservationState::released)) ==
               "released");
+        CHECK(std::string_view(budget_reservation_state_name(BudgetReservationState::expired)) ==
+              "expired");
         for (const auto state : {BudgetReservationState::reserved,
                                  BudgetReservationState::settled,
-                                 BudgetReservationState::released}) {
+                                 BudgetReservationState::released,
+                                 BudgetReservationState::expired}) {
             const auto round =
                 budget_reservation_state_from_name(budget_reservation_state_name(state));
             REQUIRE(round.has_value());
             CHECK(*round == state);
         }
-        CHECK_FALSE(budget_reservation_state_from_name("expired").has_value());
+        CHECK_FALSE(budget_reservation_state_from_name("Expired").has_value());
+    }
+    SECTION("expiry policies") {
+        CHECK(std::string_view(budget_expiry_policy_name(BudgetExpiryPolicy::manual)) ==
+              "manual");
+        CHECK(std::string_view(budget_expiry_policy_name(BudgetExpiryPolicy::lease)) ==
+              "lease");
+        CHECK(budget_expiry_policy_from_name("manual") == BudgetExpiryPolicy::manual);
+        CHECK(budget_expiry_policy_from_name("lease") == BudgetExpiryPolicy::lease);
+        CHECK_FALSE(budget_expiry_policy_from_name("expires").has_value());
+        CHECK(std::string_view(budget_expiry_policy_name(static_cast<BudgetExpiryPolicy>(0)))
+                  .empty());
     }
     SECTION("entry kinds") {
         for (const auto kind :
@@ -434,7 +468,8 @@ TEST_CASE("Budget vocabulary names round-trip and reject unknown input", "[budge
               BudgetEntryKind::reserve, BudgetEntryKind::release, BudgetEntryKind::settle,
               BudgetEntryKind::carry_out, BudgetEntryKind::carry_in,
               BudgetEntryKind::downgrade, BudgetEntryKind::forfeit,
-              BudgetEntryKind::transfer_out, BudgetEntryKind::transfer_in}) {
+              BudgetEntryKind::transfer_out, BudgetEntryKind::transfer_in,
+              BudgetEntryKind::expire}) {
             const char* name = budget_entry_kind_name(kind);
             REQUIRE(name != nullptr);
             CHECK(!std::string_view(name).empty());
@@ -448,6 +483,8 @@ TEST_CASE("Budget vocabulary names round-trip and reject unknown input", "[budge
               "transfer_out");
         CHECK(std::string_view(budget_entry_kind_name(BudgetEntryKind::transfer_in)) ==
               "transfer_in");
+        CHECK(std::string_view(budget_entry_kind_name(BudgetEntryKind::expire)) ==
+              "expire");
         CHECK_FALSE(budget_entry_kind_from_name("carry").has_value());
         CHECK_FALSE(budget_entry_kind_from_name("transfer").has_value());
         CHECK_FALSE(budget_entry_kind_from_name("Grant").has_value());
@@ -1065,6 +1102,32 @@ TEST_CASE("Budget request digests are canonical, nonce-free and field sensitive"
         }
     }
 
+    SECTION("expire: reservation is semantic and independent of release") {
+        const auto base = expire_request();
+        const auto digest = require_digest(digest_expire_budget(base));
+        CHECK(require_digest(digest_expire_budget(base)) == digest);
+        {
+            auto other = base;
+            other.reservation = reservation_a();
+            CHECK_FALSE(require_digest(digest_expire_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.tenant = tenant_b();
+            CHECK_FALSE(require_digest(digest_expire_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.unit = "token";
+            CHECK_FALSE(require_digest(digest_expire_budget(other)) == digest);
+        }
+        {
+            auto other = base;
+            other.period_no = 4;
+            CHECK_FALSE(require_digest(digest_expire_budget(other)) == digest);
+        }
+    }
+
     SECTION("settle") {
         const auto base = settle_request();
         const auto digest = require_digest(digest_settle_budget(base));
@@ -1476,6 +1539,8 @@ TEST_CASE("Budget mutation request validators accept canonical requests", "[budg
     CHECK(validate_reserve_budget_request(reserve_request()).has_value());
     CHECK(validate_settle_budget_request(settle_request()).has_value());
     CHECK(validate_release_budget_request(release_request()).has_value());
+    CHECK(validate_expire_budget_request(expire_request()).has_value());
+    CHECK(validate_list_due_budget_reservations_request(list_due_request()).has_value());
     CHECK(validate_publish_budget_role_request(publish_role_request()).has_value());
     CHECK(validate_issue_budget_grant_request(issue_grant_request()).has_value());
     CHECK(validate_revoke_budget_grant_request(revoke_grant_request()).has_value());
@@ -1647,6 +1712,14 @@ TEST_CASE("Budget mutation request validators reject invalid fields", "[budget]"
         reserve.expires_at_ms = -1;
         check_error(validate_reserve_budget_request(reserve), "budget.invalid_expiry");
         reserve = reserve_request();
+        reserve.expiry_policy = BudgetExpiryPolicy::lease;
+        reserve.expires_at_ms = std::nullopt;
+        reserve.digest = require_digest(digest_reserve_budget(reserve));
+        check_error(validate_reserve_budget_request(reserve), "budget.invalid_expiry");
+        reserve = reserve_request();
+        reserve.expiry_policy = static_cast<BudgetExpiryPolicy>(9);
+        check_error(validate_reserve_budget_request(reserve), "budget.invalid_expiry_policy");
+        reserve = reserve_request();
         reserve.amount = 0;
         check_error(validate_reserve_budget_request(reserve), "budget.invalid_amount");
         reserve = reserve_request();
@@ -1669,6 +1742,43 @@ TEST_CASE("Budget mutation request validators reject invalid fields", "[budget]"
         release = release_request();
         release.digest.hash = content_fill(0x1au);
         check_error(validate_release_budget_request(release), "budget.identity_conflict");
+
+        auto expire = expire_request();
+        expire.reservation = BudgetReservationId{};
+        check_error(validate_expire_budget_request(expire), "budget.invalid_reservation");
+        expire = expire_request();
+        expire.identity = identity_for(budget_action_release);
+        check_error(validate_expire_budget_request(expire), "budget.invalid_identity");
+        expire = expire_request();
+        expire.digest.hash = content_fill(0x1bu);
+        check_error(validate_expire_budget_request(expire), "budget.identity_conflict");
+        expire = expire_request();
+        expire.unit = "Credit";
+        check_error(validate_expire_budget_request(expire), "budget.invalid_unit");
+        expire = expire_request();
+        expire.period_no = 0;
+        check_error(validate_expire_budget_request(expire), "budget.invalid_period_no");
+
+        auto due = list_due_request();
+        due.limit = 0;
+        check_error(validate_list_due_budget_reservations_request(due),
+                    "budget.invalid_page");
+        due = list_due_request();
+        due.limit = max_budget_due_reservation_page + 1;
+        check_error(validate_list_due_budget_reservations_request(due),
+                    "budget.invalid_page");
+        due = list_due_request();
+        due.actor = PrincipalId{};
+        check_error(validate_list_due_budget_reservations_request(due),
+                    "budget.invalid_actor");
+        due = list_due_request();
+        due.unit = "Bad";
+        check_error(validate_list_due_budget_reservations_request(due),
+                    "budget.invalid_unit");
+        due = list_due_request();
+        due.tenant = cell::TenantId{};
+        check_error(validate_list_due_budget_reservations_request(due),
+                    "budget.invalid_tenant");
     }
     SECTION("role and grant governance") {
         auto role = publish_role_request();

@@ -18,6 +18,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
@@ -26,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 
 using namespace oly;
 using namespace oly::test;
@@ -1224,6 +1226,148 @@ TEST_CASE("F4 budget HTTP escrow transfer, reservation audit and period report",
                    "state")) == "open");
 }
 
+TEST_CASE("F4 budget HTTP lease reservations expire due TTL once with audit scan",
+          "[integration][api][cell][budget]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL budget HTTP e2e skipped");
+    BudgetApiFixture api{*pg, true};
+    const std::string credit = "credit";
+    const std::int64_t p1_start = pg->now - 3600000;
+    const std::int64_t p1_end = pg->now + 3600000;
+    const auto sub = [&](std::string_view suffix) { return api.period_sub(credit, 1, suffix); };
+
+    auto opened = body_at(api.post("/v1/cell/budget/periods",
+                                   BudgetApiFixture::open_body(credit, 1, p1_start, p1_end,
+                                                               "none",
+                                                               pg->next_id<CommandId>()),
+                                   "budget-owner-admin"),
+                          201);
+    const auto root_node = bg::BudgetNodeId::from_string(
+        jstr(effect_of(opened).at("root").as_object().at("node_id")));
+    REQUIRE(root_node.has_value());
+    body_at(api.post(sub("/grants"),
+                     BudgetApiFixture::grant_body(500, pg->next_id<CommandId>()),
+                     "budget-owner-admin"),
+            200);
+
+    // Manual reservations keep informational expiry and cannot be expired over HTTP.
+    auto manual_body = BudgetApiFixture::reserve_body(*root_node, 100,
+                                                      pg->next_id<CommandId>());
+    manual_body["expires_at_ms"] = pg->now + 60000;
+    const auto manual = body_at(
+        api.post(sub("/reserve"), manual_body, "budget-owner-reply"), 200);
+    CHECK(jstr(effect_of(manual).at("reservation").as_object().at("expiry_policy")) == "manual");
+    const auto manual_id = bg::BudgetReservationId::from_string(jstr(
+        effect_of(manual).at("reservation").as_object().at("reservation_id")));
+    REQUIRE(manual_id.has_value());
+    require_error(api.post(sub("/reservations/" + manual_id->str() + "/expire"),
+                           BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  409, "budget.reservation_not_expirable");
+
+    // A lease before its deadline is not due.
+    auto early_body = BudgetApiFixture::reserve_body(*root_node, 50,
+                                                     pg->next_id<CommandId>());
+    early_body["expires_at_ms"] = pg->now + 60000;
+    early_body["expiry_policy"] = "lease";
+    const auto early = body_at(api.post(sub("/reserve"), early_body, "budget-owner-reply"),
+                               200);
+    CHECK(jstr(effect_of(early).at("reservation").as_object().at("expiry_policy")) == "lease");
+    const auto early_id = bg::BudgetReservationId::from_string(jstr(
+        effect_of(early).at("reservation").as_object().at("reservation_id")));
+    REQUIRE(early_id.has_value());
+    require_error(api.post(sub("/reservations/" + early_id->str() + "/expire"),
+                           BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  409, "budget.reservation_not_due");
+
+    // Validation and scope gates on the new surface.
+    auto lease_body = BudgetApiFixture::reserve_body(*root_node, 150,
+                                                     pg->next_id<CommandId>());
+    lease_body["expires_at_ms"] = pg->now + 500;
+    lease_body["expiry_policy"] = "lease";
+    auto bad_policy = lease_body;
+    bad_policy["command"] = pg->next_id<CommandId>().str();
+    bad_policy["expiry_policy"] = "forever";
+    require_error(api.post(sub("/reserve"), bad_policy, "budget-owner-reply"), 400,
+                  "validation_failed");
+    auto missing_expiry = BudgetApiFixture::reserve_body(*root_node, 10,
+                                                         pg->next_id<CommandId>());
+    missing_expiry["expiry_policy"] = "lease";
+    require_error(api.post(sub("/reserve"), missing_expiry, "budget-owner-reply"), 400,
+                  "budget.invalid_expiry");
+
+    const auto due = body_at(api.post(sub("/reserve"), lease_body, "budget-owner-reply"),
+                             200);
+    CHECK(jstr(effect_of(due).at("reservation").as_object().at("expiry_policy")) == "lease");
+    const auto due_id = bg::BudgetReservationId::from_string(jstr(
+        effect_of(due).at("reservation").as_object().at("reservation_id")));
+    REQUIRE(due_id.has_value());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(650));
+    const auto due_list = body_at(
+        api.get("/v1/cell/budget/due-reservations?unit=credit&limit=8", "budget-owner-read"),
+        200);
+    REQUIRE(due_list.at("reservations").as_array().size() >= 1);
+    CHECK(jstr(due_list.at("reservations").as_array()[0].as_object().at("reservation_id")) ==
+          due_id->str());
+    CHECK_FALSE(due_list.at("truncated").as_bool());
+    require_error(api.get("/v1/cell/budget/due-reservations", "budget-owner-read"), 400,
+                  "validation_failed");
+    require_error(api.get("/v1/cell/budget/due-reservations?unit=Bad",
+                           "budget-owner-read"),
+                  400, "budget.invalid_unit");
+    require_error(api.get("/v1/cell/budget/due-reservations?unit=credit&limit=0",
+                           "budget-owner-read"),
+                  400, "validation_failed");
+    require_error(api.get("/v1/cell/budget/due-reservations?unit=credit",
+                           "budget-owner-reply"),
+                  403, "insufficient_scope");
+
+    const auto expire_path = sub("/reservations/" + due_id->str() + "/expire");
+    require_error(api.post(expire_path, BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                           "budget-owner-reply"),
+                  403, "insufficient_scope");
+    require_error(api.post(expire_path, {}, "budget-owner-admin"), 400,
+                  "validation_failed");
+    require_error(api.post(expire_path, BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                           "budget-limited-admin"),
+                  403, "budget.permission_denied");
+
+    const auto expire_cmd = pg->next_id<CommandId>();
+    const auto expired_body = body_at(
+        api.post(expire_path, BudgetApiFixture::command_body(expire_cmd),
+                 "budget-owner-admin"),
+        200);
+    CHECK(jstr(expired_body.at("state")) == "expired");
+    CHECK_FALSE(expired_body.at("replayed").as_bool());
+    CHECK(jstr(effect_of(expired_body).at("reservation").as_object().at("state")) == "expired");
+    CHECK(effect_of(expired_body).at("reservation").as_object().at("settled_amount").is_null());
+    CHECK(number(effect_of(expired_body).at("node").as_object().at("reserved")) == 150);
+    CHECK(number(effect_of(expired_body).at("node").as_object().at("available")) == 350);
+    CHECK(jstr(effect_of(expired_body).at("entry").as_object().at("kind")) == "expire");
+    CHECK(number(effect_of(expired_body).at("entry").as_object().at("reserved_delta")) == -150);
+
+    const auto replayed = body_at(
+        api.post(expire_path, BudgetApiFixture::command_body(expire_cmd),
+                 "budget-owner-admin"),
+        200);
+    CHECK(replayed.at("replayed").as_bool());
+    CHECK(jstr(effect_of(replayed).at("reservation").as_object().at("state")) == "expired");
+    require_error(api.post(expire_path, BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
+                  409, "budget.reservation_conflict");
+
+    const auto audit = body_at(api.get(sub("/reservations") + "?state=expired",
+                                       "budget-owner-read"),
+                               200);
+    REQUIRE(audit.at("reservations").as_array().size() == 1);
+    CHECK(jstr(audit.at("reservations").as_array()[0].as_object().at("reservation_id")) ==
+          due_id->str());
+    CHECK(jstr(audit.at("reservations").as_array()[0].as_object().at("expiry_policy")) ==
+          "lease");
+}
+
 TEST_CASE("F4 budget endpoints fail closed without a budget store",
           "[integration][api][cell][budget]") {
     auto pg = world_pg::open_world_fixture();
@@ -1269,6 +1413,16 @@ TEST_CASE("F4 budget endpoints fail closed without a budget store",
                            "budget-owner-admin"),
                   503, "budget.unavailable");
     require_error(api.get(api.period_sub(unit, 1, "/reservations"), "budget-owner-read"),
+                  503, "budget.unavailable");
+    require_error(api.get("/v1/cell/budget/due-reservations?unit=credit",
+                           "budget-owner-read"),
+                  503, "budget.unavailable");
+    require_error(api.post(api.period_sub(unit, 1,
+                                          "/reservations/" +
+                                              pg->next_id<bg::BudgetReservationId>().str() +
+                                              "/expire"),
+                           BudgetApiFixture::command_body(pg->next_id<CommandId>()),
+                           "budget-owner-admin"),
                   503, "budget.unavailable");
     require_error(api.get(api.period_sub(unit, 1, "/report"), "budget-owner-read"), 503,
                   "budget.unavailable");

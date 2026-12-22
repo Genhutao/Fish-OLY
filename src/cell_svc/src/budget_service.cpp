@@ -395,6 +395,7 @@ BudgetReservationOutcome execute_reserve_budget(const CellServiceOptions& option
     store_request.node = request.node;
     store_request.amount = request.amount;
     store_request.expires_at_ms = request.expires_at_ms;
+    store_request.expiry_policy = request.expiry_policy;
     store_request.identity = std::move(*identity);
     auto digest = budget::digest_reserve_budget(store_request);
     if (!digest) return cell::NotCommitted{digest.error()};
@@ -472,6 +473,37 @@ BudgetReservationOutcome execute_release_budget(const CellServiceOptions& option
     std::optional<cell::UnknownCommit> unknown;
     const auto error = store_error_for(
         store_request.identity, result.error(), unknown);
+    if (unknown) return std::move(*unknown);
+    return cell::NotCommitted{error};
+}
+
+BudgetReservationOutcome execute_expire_budget(const CellServiceOptions& options,
+                                               const ExpireBudgetReservationRequest& request) {
+    Error rejected{};
+    if (common_mutation_rejected(options.budget_store, request.tenant, request.actor,
+                                 request.command, rejected)) {
+        return cell::NotCommitted{std::move(rejected)};
+    }
+    auto identity = issue_budget_identity(options, request.tenant, request.actor,
+                                          budget::budget_action_expire, request.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+
+    budget::ExpireBudgetReservationRequest store_request;
+    store_request.tenant = request.tenant;
+    store_request.unit = request.unit;
+    store_request.period_no = request.period_no;
+    store_request.reservation = request.reservation;
+    store_request.identity = std::move(*identity);
+    auto digest = budget::digest_expire_budget(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    if (auto valid = budget::validate_expire_budget_request(store_request); !valid) {
+        return cell::NotCommitted{valid.error()};
+    }
+    auto result = options.budget_store->expire(store_request);
+    if (result) return std::move(*result);
+    std::optional<cell::UnknownCommit> unknown;
+    const auto error = store_error_for(store_request.identity, result.error(), unknown);
     if (unknown) return std::move(*unknown);
     return cell::NotCommitted{error};
 }
@@ -745,6 +777,23 @@ Result<budget::BudgetReservationPage> list_budget_reservations(
         return unexpected(valid.error());
     }
     return options.budget_store->list_reservations(request);
+}
+
+Result<budget::BudgetReservationPage> list_due_budget_reservations(
+    const CellServiceOptions& options, const ListDueBudgetReservationsQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.budget_store, query.tenant, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    budget::ListDueBudgetReservationsRequest request;
+    request.tenant = query.tenant;
+    request.unit = query.unit;
+    request.limit = query.limit;
+    request.actor = query.reader;
+    if (auto valid = budget::validate_list_due_budget_reservations_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.budget_store->list_due_reservations(request);
 }
 
 Result<budget::BudgetUsageView> read_budget_usage(const CellServiceOptions& options,

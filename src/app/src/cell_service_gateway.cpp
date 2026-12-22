@@ -797,6 +797,7 @@ api::CellBudgetReservationOutcome CellServiceGateway::reserve_budget(
     converted.node = request.node;
     converted.amount = request.amount;
     converted.expires_at_ms = request.expires_at_ms;
+    converted.expiry_policy = request.expiry_policy;
     converted.actor = request.actor;
     converted.command = request.command;
     auto outcome = service_->reserve_budget(converted);
@@ -845,6 +846,27 @@ api::CellBudgetReservationOutcome CellServiceGateway::release_budget(
     auto outcome = service_->release_budget(converted);
     if (auto* released = std::get_if<budget::BudgetReservationResult>(&outcome)) {
         return *released;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellBudgetReservationOutcome CellServiceGateway::expire_budget_reservation(
+    const api::CellBudgetExpireRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ExpireBudgetReservationRequest converted;
+    converted.tenant = request.tenant;
+    converted.unit = request.unit;
+    converted.period_no = request.period_no;
+    converted.reservation = request.reservation;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->expire_budget_reservation(converted);
+    if (auto* expired = std::get_if<budget::BudgetReservationResult>(&outcome)) {
+        return *expired;
     }
     if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
     return std::get<cell::UnknownCommit>(std::move(outcome));
@@ -1020,6 +1042,17 @@ Result<budget::BudgetReservationPage> CellServiceGateway::list_budget_reservatio
     query.after_reservation = request.after_reservation;
     query.reader = request.reader;
     return service_->list_budget_reservations(query);
+}
+
+Result<budget::BudgetReservationPage> CellServiceGateway::list_due_budget_reservations(
+    const api::CellBudgetListDueReservationsRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListDueBudgetReservationsQuery query;
+    query.tenant = request.tenant;
+    query.unit = request.unit;
+    query.limit = request.limit;
+    query.reader = request.reader;
+    return service_->list_due_budget_reservations(query);
 }
 
 Result<budget::BudgetUsageView> CellServiceGateway::budget_usage(

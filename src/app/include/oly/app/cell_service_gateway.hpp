@@ -108,6 +108,8 @@ public:
         const api::CellBudgetSettleRequest& request) override;
     api::CellBudgetReservationOutcome release_budget(
         const api::CellBudgetReleaseRequest& request) override;
+    api::CellBudgetReservationOutcome expire_budget_reservation(
+        const api::CellBudgetExpireRequest& request) override;
     api::CellBudgetRoleOutcome publish_budget_role(
         const api::CellBudgetPublishRoleRequest& request) override;
     api::CellBudgetGrantIssueOutcome issue_budget_grant(
@@ -144,6 +146,8 @@ public:
         const api::CellBudgetListReservationsRequest& request) override;
     Result<budget::BudgetPeriodReport> budget_period_report(
         const api::CellBudgetPeriodReportRequest& request) override;
+    Result<budget::BudgetReservationPage> list_due_budget_reservations(
+        const api::CellBudgetListDueReservationsRequest& request) override;
     api::CellTimelineNodeOutcome register_timeline_root(
         const api::CellTimelineRegisterRootRequest& request) override;
     api::CellTimelineNodeOutcome advance_timeline(

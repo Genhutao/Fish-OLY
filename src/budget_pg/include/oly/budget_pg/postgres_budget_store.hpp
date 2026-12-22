@@ -67,6 +67,8 @@ public:
         const budget::SettleBudgetRequest& request) override;
     Result<budget::BudgetReservationResult> release(
         const budget::ReleaseBudgetRequest& request) override;
+    Result<budget::BudgetReservationResult> expire(
+        const budget::ExpireBudgetReservationRequest& request) override;
 
     // Resource-level role and grant governance.
     Result<budget::BudgetRoleResult> publish_role(
@@ -94,6 +96,8 @@ public:
         const budget::ListBudgetEntriesRequest& request) override;
     Result<budget::BudgetReservationPage> list_reservations(
         const budget::ListBudgetReservationsRequest& request) override;
+    Result<budget::BudgetReservationPage> list_due_reservations(
+        const budget::ListDueBudgetReservationsRequest& request) override;
     Result<budget::BudgetUsageView> usage(const budget::BudgetUsageRequest& request) override;
     Result<budget::BudgetPeriodReport> period_report(
         const budget::BudgetPeriodReportRequest& request) override;

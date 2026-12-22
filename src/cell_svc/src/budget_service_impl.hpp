@@ -28,6 +28,8 @@ BudgetReservationOutcome execute_settle_budget(const CellServiceOptions& options
                                                const SettleBudgetRequest& request);
 BudgetReservationOutcome execute_release_budget(const CellServiceOptions& options,
                                                 const ReleaseBudgetRequest& request);
+BudgetReservationOutcome execute_expire_budget(const CellServiceOptions& options,
+                                               const ExpireBudgetReservationRequest& request);
 BudgetRoleOutcome execute_publish_budget_role(const CellServiceOptions& options,
                                               const PublishBudgetRoleRequest& request);
 BudgetGrantIssueOutcome execute_issue_budget_grant(const CellServiceOptions& options,
@@ -51,6 +53,8 @@ Result<budget::BudgetEntryPage> list_budget_entries(const CellServiceOptions& op
                                                     const ListBudgetEntriesQuery& query);
 Result<budget::BudgetReservationPage> list_budget_reservations(
     const CellServiceOptions& options, const ListBudgetReservationsQuery& query);
+Result<budget::BudgetReservationPage> list_due_budget_reservations(
+    const CellServiceOptions& options, const ListDueBudgetReservationsQuery& query);
 Result<budget::BudgetUsageView> read_budget_usage(const CellServiceOptions& options,
                                                   const BudgetUsageQuery& query);
 Result<budget::BudgetPeriodReport> read_budget_period_report(

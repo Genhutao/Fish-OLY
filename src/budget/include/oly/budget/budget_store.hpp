@@ -106,6 +106,8 @@ public:
     virtual Result<BudgetReservationResult> reserve(const ReserveBudgetRequest& request) = 0;
     virtual Result<BudgetReservationResult> settle(const SettleBudgetRequest& request) = 0;
     virtual Result<BudgetReservationResult> release(const ReleaseBudgetRequest& request) = 0;
+    virtual Result<BudgetReservationResult> expire(
+        const ExpireBudgetReservationRequest& request) = 0;
 
     // Resource-level role and grant governance.
     virtual Result<BudgetRoleResult> publish_role(const PublishBudgetRoleRequest& request) = 0;
@@ -125,6 +127,8 @@ public:
     virtual Result<BudgetEntryPage> list_entries(const ListBudgetEntriesRequest& request) = 0;
     virtual Result<BudgetReservationPage> list_reservations(
         const ListBudgetReservationsRequest& request) = 0;
+    virtual Result<BudgetReservationPage> list_due_reservations(
+        const ListDueBudgetReservationsRequest& request) = 0;
     virtual Result<BudgetUsageView> usage(const BudgetUsageRequest& request) = 0;
     virtual Result<BudgetPeriodReport> period_report(
         const BudgetPeriodReportRequest& request) = 0;

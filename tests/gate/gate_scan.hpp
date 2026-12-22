@@ -97,6 +97,14 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/task_storage_worker.cpp", "std::condition_variable", "合并唤醒与状态等待"},
         {"src/app/src/task_storage_worker.cpp", "std::lock_guard", "控制队列短临界区"},
         {"src/app/src/task_storage_worker.cpp", "std::unique_lock", "停机与周期等待"},
+        // F4+ budget lease expiry convergence lane: fixed thread, bounded sweep and joined
+        // lifecycle. The mutex only serializes the short tick command-ID factory / one
+        // sweep; SQL runs through CellService and never holds this process lock.
+        {"src/app/src/budget_expiry_worker.cpp", "std::thread", "固定预算租约收束专线"},
+        {"src/app/src/budget_expiry_worker.cpp", "std::mutex", "单次收束与 ID 工厂短串行化"},
+        {"src/app/src/budget_expiry_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
+        {"src/app/src/budget_expiry_worker.cpp", "std::lock_guard", "收束/生命周期短临界区"},
+        {"src/app/src/budget_expiry_worker.cpp", "std::unique_lock", "停机与周期等待"},
         // Blocking host shutdown/recovery only; never a reactor/IO lane. The mutex
         // covers filesystem publication/capacity as one operation, not a short lock.
         {"src/app/src/task_handoff_spool.cpp", "std::mutex", "宿主本地交接文件发布与容量串行化"},

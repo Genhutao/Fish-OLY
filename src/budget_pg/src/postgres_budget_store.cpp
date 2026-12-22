@@ -391,7 +391,8 @@ constexpr const char* kEntryColumns =
 
 constexpr const char* kReservationColumns =
     "reservation_id, tenant_id, unit, period_no, node_id, amount, settled_amount, state, "
-    "command_id, request_digest, actor_id, created_at_ms, updated_at_ms, expires_at_ms";
+    "command_id, request_digest, actor_id, created_at_ms, updated_at_ms, expires_at_ms, "
+    "expiry_policy";
 
 constexpr const char* kRoleColumns =
     "tenant_id, role_name, revision, permissions, max_delegation_depth, created_at_ms";
@@ -557,6 +558,9 @@ Result<BudgetReservation> reservation_row(PGresult* rows, int row) {
     reservation.created_at_ms = i64_at(rows, row, 11);
     reservation.updated_at_ms = i64_at(rows, row, 12);
     reservation.expires_at_ms = optional_i64_at(rows, row, 13);
+    const auto policy = budget_expiry_policy_from_name(text_at(rows, row, 14));
+    if (!policy) return unexpected(storage_corruption("reservation expiry policy"));
+    reservation.expiry_policy = *policy;
     return reservation;
 }
 
@@ -1190,7 +1194,8 @@ Result<BudgetEntry> append_entry(Sql& sql, const cell::CommandKey& key,
 Result<BudgetReservation> insert_reservation(
     Sql& sql, const cell::CommandKey& key, cell::TenantId tenant, const std::string& unit,
     std::uint64_t period_no, BudgetNodeId node_id, std::int64_t amount,
-    std::optional<std::int64_t> expires_at_ms, const cell::CommandIdentity& identity,
+    std::optional<std::int64_t> expires_at_ms, BudgetExpiryPolicy expiry_policy,
+    const cell::CommandIdentity& identity,
     const cell::RequestDigest& digest, std::int64_t at_ms) {
     // Actor/digest come from the signed key and the canonical request; the identity is
     // accepted only for call-site symmetry.
@@ -1210,6 +1215,7 @@ Result<BudgetReservation> insert_reservation(
     reservation.created_at_ms = at_ms;
     reservation.updated_at_ms = at_ms;
     reservation.expires_at_ms = expires_at_ms;
+    reservation.expiry_policy = expiry_policy;
     Params params;
     params.add_id(reservation.reservation_id);
     params.add_id(tenant);
@@ -1224,11 +1230,13 @@ Result<BudgetReservation> insert_reservation(
     params.add_i64(at_ms);
     params.add_i64(at_ms);
     params.add_optional_i64(expires_at_ms);
+    params.add(std::string{budget_expiry_policy_name(expiry_policy)});
     auto inserted = sql.run(
         "INSERT INTO oly_cell.budget_reservations "
         "(reservation_id, tenant_id, unit, period_no, node_id, amount, state, "
         "command_id, request_digest, actor_id, created_at_ms, updated_at_ms, "
-        "expires_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        "expires_at_ms, expiry_policy) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
         params, "reservation.insert");
     if (!inserted) return unexpected(inserted.error());
     return reservation;
@@ -2983,6 +2991,11 @@ struct PostgresBudgetStore::Impl {
                 return unexpected(err("budget.invalid_expiry",
                                       "reservation expiry is already in the past"));
             }
+            if (request.expiry_policy == BudgetExpiryPolicy::lease &&
+                request.expires_at_ms == now) {
+                return unexpected(err("budget.invalid_expiry",
+                                      "lease reservation deadline must be in the future"));
+            }
             auto node = require_present(
                 load_node(sql, request.tenant, request.unit, request.period_no,
                           request.node, true),
@@ -3006,7 +3019,8 @@ struct PostgresBudgetStore::Impl {
                 insert_reservation(sql, request.identity.key, request.tenant,
                                    request.unit, request.period_no, node->node_id,
                                    request.amount, request.expires_at_ms,
-                                   request.identity, request.digest, now);
+                                   request.expiry_policy, request.identity,
+                                   request.digest, now);
             if (!reservation) return unexpected(reservation.error());
             auto entry = append_entry(sql, request.identity.key, 0, after,
                                       BudgetEntryKind::reserve, request.amount, 0, 0, 0,
@@ -3207,6 +3221,106 @@ struct PostgresBudgetStore::Impl {
             if (!receipt) return unexpected(receipt.error());
             BudgetReservationResult result;
             result.reservation = std::move(released);
+            result.node = std::move(after);
+            result.entry = std::move(*entry);
+            result.replayed = false;
+            return result;
+        });
+    }
+
+    Result<BudgetReservationResult> expire(
+        const ExpireBudgetReservationRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql,
+                               [&](std::int64_t now) -> Result<BudgetReservationResult> {
+            auto existing = lookup_receipt(sql, request.tenant,
+                                           request.identity.key.command,
+                                           budget_action_expire, request.digest);
+            if (!existing) return unexpected(existing.error());
+            if (*existing) {
+                if (!(*existing)->result_id) return unexpected(replay_unavailable());
+                auto replayed_reservation = require_replayed_row(load_reservation(
+                    sql, request.tenant, request.unit, request.period_no,
+                    id_from_bytes<BudgetReservationId>(*(*existing)->result_id), false));
+                if (!replayed_reservation) return unexpected(replayed_reservation.error());
+                auto replayed_node = require_replayed_row(load_node(
+                    sql, request.tenant, request.unit, request.period_no,
+                    replayed_reservation->node_id, false));
+                if (!replayed_node) return unexpected(replayed_node.error());
+                auto replayed_entry = replayed_entries(
+                    sql, request.tenant, request.identity.key.command,
+                    BudgetEntryKind::expire);
+                if (!replayed_entry) return unexpected(replayed_entry.error());
+                BudgetReservationResult replayed;
+                replayed.reservation = std::move(*replayed_reservation);
+                replayed.node = std::move(*replayed_node);
+                replayed.entry = std::move(replayed_entry->front());
+                replayed.replayed = true;
+                return replayed;
+            }
+            auto allowed = require_permission(sql, request.tenant,
+                                              request.identity.key.principal, now,
+                                              budget_perm_spend);
+            if (!allowed) return unexpected(allowed.error());
+            auto base = require_present(
+                load_reservation(sql, request.tenant, request.unit, request.period_no,
+                                 request.reservation, false),
+                err("budget.reservation_not_found", "budget reservation does not exist"));
+            if (!base) return unexpected(base.error());
+            auto node = require_present(
+                load_node(sql, request.tenant, request.unit, request.period_no,
+                          base->node_id, true),
+                storage_corruption("reservation node"));
+            if (!node) return unexpected(node.error());
+            auto reservation = require_present(
+                load_reservation(sql, request.tenant, request.unit, request.period_no,
+                                 request.reservation, true),
+                err("budget.reservation_not_found", "budget reservation does not exist"));
+            if (!reservation) return unexpected(reservation.error());
+            if (reservation->state != BudgetReservationState::reserved) {
+                return unexpected(err("budget.reservation_conflict",
+                                      "reservation is already finalized"));
+            }
+            if (reservation->expiry_policy != BudgetExpiryPolicy::lease ||
+                !reservation->expires_at_ms.has_value()) {
+                return unexpected(err("budget.reservation_not_expirable",
+                                      "reservation is not a lease with a TTL"));
+            }
+            if (*reservation->expires_at_ms > now) {
+                return unexpected(err("budget.reservation_not_due",
+                                      "lease reservation has not reached its deadline"));
+            }
+            auto reserved = budget_checked_sub(node->reserved, reservation->amount);
+            if (!reserved) return unexpected(reserved.error());
+            auto updated = update_node(sql, *node, node->limit_amount,
+                                       node->allocated_out, node->consumed, *reserved,
+                                       now);
+            if (!updated) return unexpected(updated.error());
+            BudgetNodeView after = *node;
+            after.reserved = *reserved;
+            after.revision = node->revision + 1;
+            after.updated_at_ms = now;
+            auto finished = finish_reservation(sql, *reservation,
+                                               BudgetReservationState::expired,
+                                               std::nullopt, now);
+            if (!finished) return unexpected(finished.error());
+            BudgetReservation expired = *reservation;
+            expired.state = BudgetReservationState::expired;
+            expired.updated_at_ms = now;
+            auto entry = append_entry(sql, request.identity.key, 0, after,
+                                      BudgetEntryKind::expire, reservation->amount, 0,
+                                      0, 0, -reservation->amount, request.identity,
+                                      request.digest, now);
+            if (!entry) return unexpected(entry.error());
+            auto receipt = write_receipt(
+                sql, request.tenant, request.identity.key.command, budget_action_expire,
+                request.digest, kReceiptReservation, to_id_bytes(expired.reservation_id),
+                now);
+            if (!receipt) return unexpected(receipt.error());
+            BudgetReservationResult result;
+            result.reservation = std::move(expired);
             result.node = std::move(after);
             result.entry = std::move(*entry);
             result.replayed = false;
@@ -3727,6 +3841,42 @@ struct PostgresBudgetStore::Impl {
         });
     }
 
+    Result<BudgetReservationPage> list_due_reservations(
+        const ListDueBudgetReservationsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql,
+                               [&](std::int64_t now) -> Result<BudgetReservationPage> {
+            auto allowed = require_read(sql, request.tenant, request.actor, now);
+            if (!allowed) return unexpected(allowed.error());
+            std::string statement = "SELECT ";
+            statement += kReservationColumns;
+            statement +=
+                " FROM oly_cell.budget_reservations WHERE tenant_id = $1 AND unit = $2 "
+                "AND state = 'reserved' AND expiry_policy = 'lease' "
+                "AND expires_at_ms <= $3 ORDER BY expires_at_ms, reservation_id LIMIT $4";
+            Params params;
+            params.add_id(request.tenant);
+            params.add(request.unit);
+            params.add_i64(now);
+            params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+            auto rows = sql.run(statement, params, "reservation.due_list");
+            if (!rows) return unexpected(rows.error());
+            const int available = PQntuples(rows->get());
+            const int take = std::min<int>(available, static_cast<int>(request.limit));
+            BudgetReservationPage page;
+            page.reservations.reserve(static_cast<std::size_t>(take));
+            for (int row = 0; row < take; ++row) {
+                auto parsed = reservation_row(rows->get(), row);
+                if (!parsed) return unexpected(parsed.error());
+                page.reservations.push_back(std::move(*parsed));
+            }
+            page.truncated = available > take;
+            return page;
+        });
+    }
+
     Result<BudgetUsageView> usage(const BudgetUsageRequest& request) {
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
@@ -4164,14 +4314,14 @@ Result<std::unique_ptr<PostgresBudgetStore>> PostgresBudgetStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 22");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 30");
     const bool migrated =
         migration && PQntuples(migration->get()) == 1 &&
-        text_at(migration->get(), 0, 0) == "0022_budget_transfer";
+        text_at(migration->get(), 0, 0) == "0030_budget_reservation_expiry";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("budget.schema_upgrade_required",
-                              "migration 0022_budget_transfer is required"));
+                              "migration 0030_budget_reservation_expiry is required"));
     }
     auto tables = execute_simple(
         first,
@@ -4271,6 +4421,13 @@ Result<budget::BudgetReservationResult> PostgresBudgetStore::release(
     return impl_->release(request);
 }
 
+Result<budget::BudgetReservationResult> PostgresBudgetStore::expire(
+    const budget::ExpireBudgetReservationRequest& request) {
+    auto valid = budget::validate_expire_budget_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->expire(request);
+}
+
 Result<budget::BudgetRoleResult> PostgresBudgetStore::publish_role(
     const budget::PublishBudgetRoleRequest& request) {
     auto valid = budget::validate_publish_budget_role_request(request);
@@ -4347,6 +4504,13 @@ Result<budget::BudgetReservationPage> PostgresBudgetStore::list_reservations(
     auto valid = budget::validate_list_budget_reservations_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_reservations(request);
+}
+
+Result<budget::BudgetReservationPage> PostgresBudgetStore::list_due_reservations(
+    const budget::ListDueBudgetReservationsRequest& request) {
+    auto valid = budget::validate_list_due_budget_reservations_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_due_reservations(request);
 }
 
 Result<budget::BudgetUsageView> PostgresBudgetStore::usage(

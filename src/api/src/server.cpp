@@ -5566,6 +5566,8 @@ unsigned status_for(const Error& e) {
         e.code == "budget.reservation_conflict" || e.code == "budget.reservation_final" ||
         e.code == "budget.reservation_immutable" ||
         e.code == "budget.reservation_transition_denied" ||
+        e.code == "budget.reservation_not_expirable" ||
+        e.code == "budget.reservation_not_due" ||
         e.code == "budget.command_immutable" || e.code == "budget.owner_immutable" ||
         e.code == "budget.last_owner" || e.code == "budget.owner_exists" ||
         e.code == "budget.owner_missing" || e.code == "budget.role_immutable" ||
@@ -6503,6 +6505,7 @@ bj::object budget_reservation_json(const budget::BudgetReservation& reservation)
     out["updated_at_ms"] = reservation.updated_at_ms;
     if (reservation.expires_at_ms) out["expires_at_ms"] = *reservation.expires_at_ms;
     else out["expires_at_ms"] = nullptr;
+    out["expiry_policy"] = budget::budget_expiry_policy_name(reservation.expiry_policy);
     return out;
 }
 
@@ -9757,6 +9760,18 @@ awaitable<http::response<http::string_body>> handle_cell(
             }
             request.expires_at_ms = *expires;
         }
+        if (const auto policy_text = cell_http::field(*body, "expiry_policy");
+            policy_text != nullptr) {
+            if (!policy_text->is_string()) {
+                co_return err_res(400, "validation_failed", "expiry_policy must be manual or lease");
+            }
+            const auto policy =
+                budget::budget_expiry_policy_from_name(policy_text->as_string());
+            if (!policy) {
+                co_return err_res(400, "validation_failed", "expiry_policy must be manual or lease");
+            }
+            request.expiry_policy = *policy;
+        }
         request.actor = cred->principal;
         request.command = *command;
         auto outcome = co_await impl.cell_offload<CellBudgetReservationOutcome>(
@@ -9866,6 +9881,52 @@ awaitable<http::response<http::string_body>> handle_cell(
             effect["node"] = cell_http::budget_node_json(released->node);
             effect["entry"] = cell_http::budget_entry_json(released->entry);
             co_return cell_http::budget_command_response("released", released->replayed, *tenant,
+                                                         std::move(effect));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason), rejected->reason.code,
+                              rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // POST /v1/cell/budget/periods/{unit}/{period}/reservations/{reservation}/expire
+    if (req.method() == http::verb::post && seg.size() == 9 && seg[3] == "periods" &&
+        seg[6] == "reservations" && seg[8] == "expire") {
+        if (admin_scope_denied(*cred))
+            co_return err_res(403, "insufficient_scope", "scope admin required");
+        const auto unit = cell_http::budget_unit_path(seg[4]);
+        if (!unit) co_return err_res(400, unit.error().code, unit.error().message);
+        const auto period_no = cell_http::budget_period_path(seg[5]);
+        if (!period_no) co_return err_res(400, period_no.error().code, period_no.error().message);
+        const auto reservation =
+            cell_http::parse_path_id<budget::BudgetReservationId>(seg[7], "reservation");
+        if (!reservation) co_return err_res(400, "validation_failed", reservation.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+
+        CellBudgetExpireRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.period_no = *period_no;
+        request.reservation = *reservation;
+        request.actor = cred->principal;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellBudgetReservationOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->expire_budget_reservation(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* expired = std::get_if<budget::BudgetReservationResult>(&*outcome)) {
+            bj::object effect;
+            effect["reservation"] =
+                cell_http::budget_reservation_json(expired->reservation);
+            effect["node"] = cell_http::budget_node_json(expired->node);
+            effect["entry"] = cell_http::budget_entry_json(expired->entry);
+            co_return cell_http::budget_command_response("expired", expired->replayed, *tenant,
                                                          std::move(effect));
         }
         if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
@@ -10544,6 +10605,46 @@ awaitable<http::response<http::string_body>> handle_cell(
         response["owner"] = effective.owner;
         response["permissions"] = static_cast<std::uint64_t>(effective.permissions);
         response["grants"] = std::move(grants);
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/budget/due-reservations
+    if (req.method() == http::verb::get && seg.size() == 4 &&
+        seg[3] == "due-reservations") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto unit = cell_http::query_text(query, "unit");
+        if (!unit) co_return err_res(400, "validation_failed", "unit is required");
+        if (!budget::valid_budget_unit(*unit)) {
+            co_return err_res(400, "budget.invalid_unit", "unit is invalid");
+        }
+        CellBudgetListDueReservationsRequest request;
+        request.tenant = *tenant;
+        request.unit = *unit;
+        request.reader = cred->principal;
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > budget::max_budget_due_reservation_page)) {
+            co_return err_res(400, "validation_failed", "limit is out of range");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        auto page = co_await impl.cell_offload<Result<budget::BudgetReservationPage>>(
+            [gateway, request]() { return gateway->list_due_budget_reservations(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array reservations;
+        for (const auto& reservation : (**page).reservations) {
+            reservations.push_back(cell_http::budget_reservation_json(reservation));
+        }
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["unit"] = *unit;
+        response["reservations"] = std::move(reservations);
+        response["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(response));
     }
 

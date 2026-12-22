@@ -328,6 +328,8 @@ public:
     BudgetReservationOutcome reserve_budget(const ReserveBudgetRequest& request);
     BudgetReservationOutcome settle_budget(const SettleBudgetRequest& request);
     BudgetReservationOutcome release_budget(const ReleaseBudgetRequest& request);
+    BudgetReservationOutcome expire_budget_reservation(
+        const ExpireBudgetReservationRequest& request);
     BudgetRoleOutcome publish_budget_role(const PublishBudgetRoleRequest& request);
     BudgetGrantIssueOutcome issue_budget_grant(const IssueBudgetGrantRequest& request);
     BudgetGrantRevokeOutcome revoke_budget_grant(const RevokeBudgetGrantRequest& request);
@@ -340,6 +342,8 @@ public:
     Result<budget::BudgetEntryPage> list_budget_entries(const ListBudgetEntriesQuery& query);
     Result<budget::BudgetReservationPage> list_budget_reservations(
         const ListBudgetReservationsQuery& query);
+    Result<budget::BudgetReservationPage> list_due_budget_reservations(
+        const ListDueBudgetReservationsQuery& query);
     Result<budget::BudgetUsageView> budget_usage(const BudgetUsageQuery& query);
     Result<budget::BudgetPeriodReport> budget_period_report(
         const BudgetPeriodReportQuery& query);

@@ -140,6 +140,7 @@ struct ReserveBudgetRequest {
     budget::BudgetNodeId node;
     std::int64_t amount{};
     std::optional<std::int64_t> expires_at_ms;
+    budget::BudgetExpiryPolicy expiry_policy{budget::BudgetExpiryPolicy::manual};
     PrincipalId actor;
     CommandId command;
 };
@@ -155,6 +156,16 @@ struct SettleBudgetRequest {
 };
 
 struct ReleaseBudgetRequest {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint64_t period_no{};
+    budget::BudgetReservationId reservation;
+    PrincipalId actor;
+    CommandId command;
+};
+
+// Finalize one due lease reservation as expired (releases reserved amount once).
+struct ExpireBudgetReservationRequest {
     cell::TenantId tenant;
     std::string unit;
     std::uint64_t period_no{};
@@ -262,6 +273,13 @@ struct ListBudgetReservationsQuery {
     std::optional<budget::BudgetNodeId> node;
     std::uint32_t limit{budget::max_budget_reservation_page};
     std::optional<budget::BudgetReservationId> after_reservation;
+    PrincipalId reader;
+};
+
+struct ListDueBudgetReservationsQuery {
+    cell::TenantId tenant;
+    std::string unit;
+    std::uint32_t limit{budget::max_budget_due_reservation_page};
     PrincipalId reader;
 };
 
