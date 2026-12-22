@@ -206,6 +206,12 @@ public:
         const api::CellDirectorMemoryApplyRequest& request) override;
     Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
         const api::CellDirectorMemoryTranslationsRequest& request) override;
+    api::CellDirectorBatchOutcome batch_director(
+        const api::CellDirectorBatchRequest& request) override;
+    Result<director::DirectorBatchView> get_director_batch(
+        const api::CellDirectorBatchReadRequest& request) override;
+    Result<director::DirectorBatchPage> list_director_batches(
+        const api::CellDirectorBatchesRequest& request) override;
     api::CellEntitlementSubscriptionOutcome subscribe_entitlement(
         const api::CellEntitlementSubscribeRequest& request) override;
     api::CellEntitlementSubscriptionOutcome upgrade_entitlement(

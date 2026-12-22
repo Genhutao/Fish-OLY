@@ -38,6 +38,9 @@ inline constexpr const char* director_action_step = "director.step";
 inline constexpr const char* director_action_set_rate = "director.set_rate";
 inline constexpr const char* director_action_inject = "director.inject";
 inline constexpr const char* director_action_recall = "director.recall";
+inline constexpr const char* director_action_batch_pause = "director.batch_pause";
+inline constexpr const char* director_action_batch_resume = "director.batch_resume";
+inline constexpr const char* director_action_batch_step = "director.batch_step";
 
 // ── Vocabulary ───────────────────────────────────────────────────────────────
 
@@ -633,5 +636,104 @@ Result<void> validate_prepare_director_memory_translations_request(
     const PrepareDirectorMemoryTranslationsRequest& request);
 Result<void> validate_complete_director_memory_translation_request(
     const CompleteDirectorMemoryTranslationRequest& request);
+
+// ── World-level batch director control (F5+++++) ───────────────────────────
+//
+// A batch command applies one control action (pause/resume/step) to an explicit bounded
+// set of sessions of one world in one transaction. Sessions are canonicalized by
+// ascending id for digest and lock order; duplicates are rejected. Every target keeps
+// its existing state machine, world permission/lifecycle and seal checks, and gets a
+// deterministic per-session command id. The batch receipt and its immutable per-session
+// outcome snapshots are audit evidence; replay returns the original snapshots and never
+// re-applies the transitions. The three actions are separate signed director.batch_*
+// commands over the deterministic (tenant, world) control resource.
+
+enum class DirectorBatchAction : std::uint8_t { pause = 1, resume = 2, step = 3 };
+const char* director_batch_action_name(DirectorBatchAction action) noexcept;
+std::optional<DirectorBatchAction> director_batch_action_from_name(
+    std::string_view name) noexcept;
+
+struct DirectorBatch {
+    DirectorBatchId batch_id;
+    DirectorScope scope;
+    DirectorBatchAction action{DirectorBatchAction::pause};
+    std::optional<DirectorMode> mode;
+    std::optional<std::uint32_t> step_count;
+    PrincipalId actor;
+    CommandId command;
+    cell::RequestDigest digest;
+    std::uint32_t session_count{};
+    std::int64_t created_at_ms{};
+
+    friend bool operator==(const DirectorBatch&, const DirectorBatch&) = default;
+};
+
+struct DirectorBatchItem {
+    DirectorBatchId batch_id;
+    DirectorScope scope;
+    std::uint32_t ordinal{};
+    SessionId session;
+    CommandId command;
+    DirectorState state;
+
+    friend bool operator==(const DirectorBatchItem&, const DirectorBatchItem&) = default;
+};
+
+struct BatchDirectorRequest {
+    DirectorScope scope;
+    DirectorBatchAction action{DirectorBatchAction::pause};
+    // Pause target only (must be paused_autonomy or paused_full).
+    DirectorMode mode{DirectorMode::paused_autonomy};
+    // Step count only (1..16).
+    std::uint32_t step_count{};
+    std::vector<SessionId> sessions;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+struct DirectorBatchResult {
+    DirectorBatch batch;
+    std::vector<DirectorBatchItem> items;
+    bool replayed{};
+};
+
+struct DirectorBatchView {
+    DirectorBatch batch;
+    std::vector<DirectorBatchItem> items;
+};
+
+struct GetDirectorBatchRequest {
+    DirectorScope scope;
+    DirectorBatchId batch;
+    PrincipalId reader;
+};
+
+struct ListDirectorBatchesRequest {
+    DirectorScope scope;
+    std::uint32_t limit{default_director_batch_page_rows};
+    std::optional<DirectorBatchId> after_batch;
+    PrincipalId reader;
+};
+
+struct DirectorBatchPage {
+    std::vector<DirectorBatch> batches;
+    bool truncated{};
+};
+
+DirectorBatchId director_batch_id_for(const cell::CommandKey& key);
+CommandId director_batch_item_command_id_for(const CommandId& batch_command,
+                                             const DirectorBatchId& batch_id,
+                                             SessionId session);
+// Sorts a validated (unique, non-nil) session list by ascending 16-byte id. Digest and
+// storage both use this canonical order.
+std::vector<SessionId> canonical_director_batch_sessions(
+    const std::vector<SessionId>& sessions);
+Result<cell::RequestDigest> digest_batch_director(const BatchDirectorRequest& request);
+Result<void> validate_batch_director_request(const BatchDirectorRequest& request);
+Result<void> validate_director_batch(const DirectorBatch& batch);
+Result<void> validate_director_batch_item(const DirectorBatchItem& item);
+Result<void> validate_get_director_batch_request(const GetDirectorBatchRequest& request);
+Result<void> validate_list_director_batches_request(
+    const ListDirectorBatchesRequest& request);
 
 } // namespace oly::director

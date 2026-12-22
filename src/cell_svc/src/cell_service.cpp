@@ -1142,6 +1142,20 @@ CellService::list_director_memory_translations(const DirectorMemoryTranslationsQ
     return detail::list_director_memory_translations(impl_->options, query);
 }
 
+DirectorBatchOutcome CellService::batch_director(const BatchDirectorCommand& command) {
+    return detail::execute_batch_director(impl_->options, command);
+}
+
+Result<director::DirectorBatchView> CellService::get_director_batch(
+    const DirectorBatchQuery& query) {
+    return detail::read_director_batch(impl_->options, query);
+}
+
+Result<director::DirectorBatchPage> CellService::list_director_batches(
+    const DirectorListBatchesQuery& query) {
+    return detail::list_director_batches(impl_->options, query);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 EntitlementSubscriptionOutcome CellService::subscribe_entitlement(

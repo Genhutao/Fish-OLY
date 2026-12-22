@@ -718,6 +718,87 @@ Result<director::DirectorMemoryTranslationPage> list_director_memory_translation
     return options.director_store->list_memory_translations(request);
 }
 
+// ── World-level batch director control (F5+++++) ─────────────────────────────
+
+DirectorBatchOutcome execute_batch_director(const CellServiceOptions& options,
+                                            const BatchDirectorCommand& command) {
+    Error rejected{};
+    if (mutation_rejected(options.director_store, command.scope, command.actor,
+                          command.command, rejected)) {
+        return cell::NotCommitted{std::move(rejected)};
+    }
+    const char* action = nullptr;
+    switch (command.action) {
+        case director::DirectorBatchAction::pause:
+            action = director::director_action_batch_pause;
+            break;
+        case director::DirectorBatchAction::resume:
+            action = director::director_action_batch_resume;
+            break;
+        case director::DirectorBatchAction::step:
+            action = director::director_action_batch_step;
+            break;
+        default:
+            return cell::NotCommitted{
+                err("director.invalid_action", "unsupported batch action")};
+    }
+    auto identity = issue_director_identity(options, command.scope, command.actor, action,
+                                            command.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+    director::BatchDirectorRequest store_request;
+    store_request.scope = command.scope;
+    store_request.action = command.action;
+    store_request.mode = command.mode;
+    store_request.step_count = command.step_count;
+    store_request.sessions = command.sessions;
+    store_request.identity = std::move(*identity);
+    auto digest = director::digest_batch_director(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    if (auto valid = director::validate_batch_director_request(store_request); !valid) {
+        return cell::NotCommitted{valid.error()};
+    }
+    auto result = options.director_store->batch(store_request);
+    if (result) return std::move(*result);
+    std::optional<cell::UnknownCommit> unknown;
+    const auto error = store_error_for(store_request.identity, result.error(), unknown);
+    if (unknown) return std::move(*unknown);
+    return cell::NotCommitted{error};
+}
+
+Result<director::DirectorBatchView> read_director_batch(
+    const CellServiceOptions& options, const DirectorBatchQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.director_store, query.scope, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::GetDirectorBatchRequest request;
+    request.scope = query.scope;
+    request.batch = query.batch;
+    request.reader = query.reader;
+    if (auto valid = director::validate_get_director_batch_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->get_batch(request);
+}
+
+Result<director::DirectorBatchPage> list_director_batches(
+    const CellServiceOptions& options, const DirectorListBatchesQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.director_store, query.scope, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::ListDirectorBatchesRequest request;
+    request.scope = query.scope;
+    request.limit = query.limit;
+    request.after_batch = query.after_batch;
+    request.reader = query.reader;
+    if (auto valid = director::validate_list_director_batches_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->list_batches(request);
+}
+
 } // namespace oly::cell_svc::detail
 
 namespace oly::cell_svc {

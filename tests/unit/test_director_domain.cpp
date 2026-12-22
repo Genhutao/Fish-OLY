@@ -1488,3 +1488,239 @@ TEST_CASE("Director memory translation requests validate shape and bounds", "[di
     check_error(validate_complete_director_memory_translation_request(bad_complete),
                 "director.invalid_completion");
 }
+
+namespace {
+
+BatchDirectorRequest batch_request(DirectorBatchAction action = DirectorBatchAction::pause) {
+    BatchDirectorRequest request;
+    request.scope = scope_a();
+    request.action = action;
+    if (action == DirectorBatchAction::pause) {
+        request.mode = DirectorMode::paused_autonomy;
+        request.identity = identity_for(director_action_batch_pause);
+    } else if (action == DirectorBatchAction::resume) {
+        request.identity = identity_for(director_action_batch_resume);
+    } else {
+        request.step_count = 3;
+        request.identity = identity_for(director_action_batch_step);
+    }
+    request.sessions = {session_b(), session_a()};
+    request.digest = require_digest(digest_batch_director(request));
+    return request;
+}
+
+} // namespace
+
+TEST_CASE("Director batch control derives identities and canonicalizes the action",
+          "[director]") {
+    CHECK(std::string_view{director_batch_action_name(DirectorBatchAction::pause)} ==
+          "pause");
+    CHECK(std::string_view{director_batch_action_name(DirectorBatchAction::resume)} ==
+          "resume");
+    CHECK(std::string_view{director_batch_action_name(DirectorBatchAction::step)} ==
+          "step");
+    CHECK(director_batch_action_from_name("pause") == DirectorBatchAction::pause);
+    CHECK(director_batch_action_from_name("resume") == DirectorBatchAction::resume);
+    CHECK(director_batch_action_from_name("step") == DirectorBatchAction::step);
+    CHECK_FALSE(director_batch_action_from_name("rate").has_value());
+
+    const auto key = command_key(director_action_batch_pause);
+    const auto batch_id = director_batch_id_for(key);
+    CHECK_FALSE(batch_id.is_nil());
+    CHECK(batch_id == director_batch_id_for(key));
+    CHECK(batch_id != director_batch_id_for(command_key(director_action_batch_resume)));
+    CHECK(batch_id != director_batch_id_for(
+                          command_key(director_action_batch_pause, tenant_a(), principal_a(),
+                                      command_b())));
+    CHECK(batch_id != director_batch_id_for(
+                          command_key(director_action_batch_pause, tenant_a(), principal_b())));
+    CHECK(batch_id != director_batch_id_for(
+                          command_key(director_action_batch_pause, tenant_b())));
+
+    const auto item_command =
+        director_batch_item_command_id_for(command_a(), batch_id, session_a());
+    CHECK_FALSE(item_command.is_nil());
+    CHECK(item_command ==
+          director_batch_item_command_id_for(command_a(), batch_id, session_a()));
+    for (std::size_t i = 0; i < 6; ++i) {
+        CHECK(item_command.bytes()[i] == command_a().bytes()[i]);
+    }
+    CHECK(item_command !=
+          director_batch_item_command_id_for(command_a(), batch_id, session_b()));
+    CHECK(item_command != director_batch_item_command_id_for(
+                              command_a(), director_batch_id_for(command_key(
+                                              director_action_batch_resume)),
+                              session_a()));
+
+    const auto sorted = canonical_director_batch_sessions({session_b(), session_a()});
+    REQUIRE(sorted.size() == 2);
+    CHECK(sorted[0] == session_a());
+    CHECK(sorted[1] == session_b());
+
+    auto request = batch_request();
+    REQUIRE(validate_batch_director_request(request).has_value());
+    const auto digest = require_digest(digest_batch_director(request));
+    auto reordered = request;
+    reordered.sessions = {session_a(), session_b()};
+    reordered.digest = require_digest(digest_batch_director(reordered));
+    CHECK(reordered.digest == digest);
+    require_digest(digest_batch_director(batch_request()));
+
+    auto changed = request;
+    changed.mode = DirectorMode::paused_full;
+    REQUIRE(validate_batch_director_request(changed).has_value() == false);
+    changed.digest = require_digest(digest_batch_director(changed));
+    REQUIRE(validate_batch_director_request(changed).has_value());
+    CHECK(changed.digest != digest);
+
+    changed = request;
+    changed.sessions = {session_a()};
+    changed.digest = require_digest(digest_batch_director(changed));
+    REQUIRE(validate_batch_director_request(changed).has_value());
+    CHECK(changed.digest != digest);
+
+    changed = request;
+    changed.scope.world = world_b();
+    changed.digest = require_digest(digest_batch_director(changed));
+    REQUIRE(validate_batch_director_request(changed).has_value());
+    CHECK(changed.digest != digest);
+
+    auto resume = batch_request(DirectorBatchAction::resume);
+    REQUIRE(validate_batch_director_request(resume).has_value());
+    auto step = batch_request(DirectorBatchAction::step);
+    REQUIRE(validate_batch_director_request(step).has_value());
+    CHECK(require_digest(digest_batch_director(step)) != resume.digest);
+
+    auto bad = request;
+    bad.sessions.clear();
+    check_error(validate_batch_director_request(bad), "director.invalid_batch");
+    bad = request;
+    bad.sessions.assign(max_director_batch_sessions + 1, session_a());
+    check_error(validate_batch_director_request(bad), "director.invalid_batch");
+    bad = request;
+    bad.sessions = {session_a(), session_a()};
+    check_error(validate_batch_director_request(bad), "director.invalid_batch");
+    bad = request;
+    bad.sessions = {SessionId{}};
+    check_error(validate_batch_director_request(bad), "director.invalid_session");
+    bad = request;
+    bad.action = DirectorBatchAction::resume;
+    check_error(validate_batch_director_request(bad), "director.invalid_identity");
+    bad = request;
+    bad.action = DirectorBatchAction::step;
+    bad.identity = identity_for(director_action_batch_step);
+    bad.step_count = 0;
+    bad.digest = require_digest(digest_batch_director(bad));
+    check_error(validate_batch_director_request(bad), "director.invalid_step");
+    bad.step_count = 17;
+    bad.digest = require_digest(digest_batch_director(bad));
+    check_error(validate_batch_director_request(bad), "director.invalid_step");
+    bad = request;
+    bad.mode = DirectorMode::running;
+    check_error(validate_batch_director_request(bad), "director.invalid_mode");
+    bad = request;
+    bad.digest = digest_fill(0xffu);
+    check_error(validate_batch_director_request(bad), "director.identity_conflict");
+}
+
+TEST_CASE("Director batch audit rows validate action shape and state snapshots",
+          "[director]") {
+    DirectorBatch batch;
+    batch.batch_id = director_batch_id_for(command_key(director_action_batch_pause));
+    batch.scope = scope_a();
+    batch.action = DirectorBatchAction::pause;
+    batch.mode = DirectorMode::paused_autonomy;
+    batch.actor = principal_a();
+    batch.command = command_a();
+    batch.digest = digest_fill(0x31u);
+    batch.session_count = 2;
+    batch.created_at_ms = 100;
+    REQUIRE(validate_director_batch(batch).has_value());
+
+    auto bad = batch;
+    bad.batch_id = DirectorBatchId{};
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad = batch;
+    bad.session_count = 0;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad.session_count = max_director_batch_sessions + 1;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad = batch;
+    bad.created_at_ms = -1;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad = batch;
+    bad.mode.reset();
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad = batch;
+    bad.mode = DirectorMode::running;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad = batch;
+    bad.step_count = 1;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad = batch;
+    bad.action = DirectorBatchAction::resume;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad.mode.reset();
+    bad.step_count.reset();
+    REQUIRE(validate_director_batch(bad).has_value());
+    bad.action = DirectorBatchAction::step;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad.step_count = 1;
+    REQUIRE(validate_director_batch(bad).has_value());
+    bad.step_count = 0;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+    bad.step_count = 17;
+    check_error(validate_director_batch(bad), "director.invalid_batch");
+
+    DirectorBatchItem item;
+    item.batch_id = batch.batch_id;
+    item.scope = scope_a();
+    item.ordinal = 1;
+    item.session = session_a();
+    item.command = director_batch_item_command_id_for(batch.command, batch.batch_id,
+                                                      item.session);
+    item.state = valid_state();
+    item.state.mode = DirectorMode::paused_autonomy;
+    REQUIRE(validate_director_batch_item(item).has_value());
+    auto bad_item = item;
+    bad_item.batch_id = DirectorBatchId{};
+    check_error(validate_director_batch_item(bad_item), "director.invalid_batch_item");
+    bad_item = item;
+    bad_item.command = CommandId{};
+    check_error(validate_director_batch_item(bad_item), "director.invalid_batch_item");
+    bad_item = item;
+    bad_item.ordinal = max_director_batch_sessions;
+    check_error(validate_director_batch_item(bad_item), "director.invalid_batch_item");
+    bad_item = item;
+    bad_item.session = session_b();
+    check_error(validate_director_batch_item(bad_item), "director.invalid_batch_item");
+    bad_item = item;
+    bad_item.state.scope = scope_b();
+    check_error(validate_director_batch_item(bad_item), "director.invalid_batch_item");
+    bad_item = item;
+    bad_item.state.initialized = false;
+    check_error(validate_director_batch_item(bad_item), "director.invalid_batch_item");
+
+    ListDirectorBatchesRequest list;
+    list.scope = scope_a();
+    list.reader = principal_a();
+    REQUIRE(validate_list_director_batches_request(list).has_value());
+    auto bad_list = list;
+    bad_list.limit = 0;
+    check_error(validate_list_director_batches_request(bad_list), "director.invalid_page");
+    bad_list.limit = max_director_batch_page_rows + 1;
+    check_error(validate_list_director_batches_request(bad_list), "director.invalid_page");
+    bad_list = list;
+    bad_list.after_batch = DirectorBatchId{};
+    check_error(validate_list_director_batches_request(bad_list), "director.invalid_cursor");
+    bad_list = list;
+    bad_list.reader = PrincipalId{};
+    check_error(validate_list_director_batches_request(bad_list), "director.invalid_reader");
+    GetDirectorBatchRequest get;
+    get.scope = scope_a();
+    get.batch = batch.batch_id;
+    get.reader = principal_a();
+    REQUIRE(validate_get_director_batch_request(get).has_value());
+    get.batch = DirectorBatchId{};
+    check_error(validate_get_director_batch_request(get), "director.invalid_batch");
+}

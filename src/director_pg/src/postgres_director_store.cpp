@@ -858,6 +858,199 @@ Result<void> insert_memory_translation(Sql& sql,
     return {};
 }
 
+// ── World-level batch control rows (F5+++++) ───────────────────────────────
+
+constexpr const char* kBatchColumns =
+    "tenant_id, batch_id, world_id, actor_id, action, mode, step_count, command_id, "
+    "request_digest, session_count, created_at_ms";
+constexpr const char* kBatchItemColumns =
+    "batch_id, ordinal, world_id, session_id, command_id, mode, rate_q16, "
+    "steps_issued, injections_total, recalls_total, revision, created_at_ms, "
+    "updated_at_ms";
+
+Result<DirectorBatch> parse_batch_row(PGresult* rows, int row) {
+    const auto tenant = id_at<cell::TenantId>(rows, row, 0);
+    const auto batch_id = id_at<DirectorBatchId>(rows, row, 1);
+    const auto world = id_at<world::WorldId>(rows, row, 2);
+    const auto actor = id_at<PrincipalId>(rows, row, 3);
+    const auto action = director_batch_action_from_name(text_at(rows, row, 4));
+    const auto command = id_at<CommandId>(rows, row, 7);
+    const auto digest = digest_at(rows, row, 8);
+    if (!tenant || !batch_id || !world || !actor || !action || !command || !digest) {
+        return unexpected(storage_corruption("director batch identifiers"));
+    }
+    const auto session_count = i64_at(rows, row, 9);
+    if (session_count <= 0 ||
+        session_count > static_cast<std::int64_t>(max_director_batch_sessions)) {
+        return unexpected(storage_corruption("director batch session count out of range"));
+    }
+    DirectorBatch batch;
+    batch.batch_id = *batch_id;
+    batch.scope = DirectorScope{*tenant, *world};
+    batch.action = *action;
+    batch.actor = *actor;
+    batch.command = *command;
+    batch.digest = *digest;
+    batch.session_count = static_cast<std::uint32_t>(session_count);
+    batch.created_at_ms = i64_at(rows, row, 10);
+    if (!null_at(rows, row, 5)) {
+        const auto mode = director_mode_from_name(text_at(rows, row, 5));
+        if (!mode) return unexpected(storage_corruption("director batch mode"));
+        batch.mode = *mode;
+    }
+    if (!null_at(rows, row, 6)) {
+        const auto step = i64_at(rows, row, 6);
+        if (step <= 0 ||
+            step > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+            return unexpected(storage_corruption("director batch step count out of range"));
+        }
+        batch.step_count = static_cast<std::uint32_t>(step);
+    }
+    if (auto valid = validate_director_batch(batch); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return batch;
+}
+
+Result<DirectorBatchItem> parse_batch_item_row(PGresult* rows, int row,
+                                               const DirectorBatch& batch) {
+    const auto stored_batch = id_at<DirectorBatchId>(rows, row, 0);
+    const auto world = id_at<world::WorldId>(rows, row, 2);
+    const auto session = id_at<SessionId>(rows, row, 3);
+    const auto command = id_at<CommandId>(rows, row, 4);
+    const auto mode = director_mode_from_name(text_at(rows, row, 5));
+    if (!stored_batch || !world || !session || !command || !mode) {
+        return unexpected(storage_corruption("director batch item identifiers"));
+    }
+    const auto ordinal = i64_at(rows, row, 1);
+    const auto rate = i64_at(rows, row, 6);
+    if (ordinal < 0 || ordinal >= batch.session_count || *stored_batch != batch.batch_id ||
+        *world != batch.scope.world || rate < 0 ||
+        rate > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        return unexpected(storage_corruption("director batch item shape out of range"));
+    }
+    DirectorBatchItem item;
+    item.batch_id = *stored_batch;
+    item.scope = batch.scope;
+    item.ordinal = static_cast<std::uint32_t>(ordinal);
+    item.session = *session;
+    item.command = *command;
+    item.state.scope = batch.scope;
+    item.state.session = *session;
+    item.state.mode = *mode;
+    item.state.rate_q16 = static_cast<std::uint32_t>(rate);
+    item.state.steps_issued = u64_at(rows, row, 7);
+    item.state.injections_total = u64_at(rows, row, 8);
+    item.state.recalls_total = u64_at(rows, row, 9);
+    item.state.revision = u64_at(rows, row, 10);
+    item.state.created_at_ms = i64_at(rows, row, 11);
+    item.state.updated_at_ms = i64_at(rows, row, 12);
+    item.state.initialized = true;
+    if (auto valid = validate_director_batch_item(item); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return item;
+}
+
+Result<bool> insert_batch(Sql& sql, const DirectorBatch& batch) {
+    Params params;
+    params.add_id(batch.scope.tenant);
+    params.add_id(batch.batch_id);
+    params.add_id(batch.scope.world);
+    params.add_id(batch.actor);
+    params.add(std::string{director_batch_action_name(batch.action)});
+    if (batch.mode) params.add(std::string{director_mode_name(*batch.mode)});
+    else params.add_null();
+    if (batch.step_count) {
+        params.add_i64(static_cast<std::int64_t>(*batch.step_count));
+    } else {
+        params.add_null();
+    }
+    params.add_id(batch.command);
+    params.add_request_digest(batch.digest);
+    params.add_u64(batch.session_count);
+    params.add_i64(batch.created_at_ms);
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_batches "
+        "(tenant_id, batch_id, world_id, actor_id, action, mode, step_count, "
+        " command_id, request_digest, session_count, created_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) "
+        "ON CONFLICT DO NOTHING RETURNING 1",
+        params, "director.batch.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return PQntuples(inserted->get()) == 1;
+}
+
+Result<void> insert_batch_item(Sql& sql, const DirectorBatchItem& item) {
+    Params params;
+    params.add_id(item.scope.tenant);
+    params.add_id(item.batch_id);
+    params.add_u64(item.ordinal);
+    params.add_id(item.scope.world);
+    params.add_id(item.session);
+    params.add_id(item.command);
+    params.add(std::string{director_mode_name(item.state.mode)});
+    params.add_i64(static_cast<std::int64_t>(item.state.rate_q16));
+    params.add_u64(item.state.steps_issued);
+    params.add_u64(item.state.injections_total);
+    params.add_u64(item.state.recalls_total);
+    params.add_u64(item.state.revision);
+    params.add_i64(item.state.created_at_ms.value_or(0));
+    params.add_i64(item.state.updated_at_ms.value_or(0));
+    auto inserted = sql.run(
+        "INSERT INTO oly_cell.director_batch_items "
+        "(tenant_id, batch_id, ordinal, world_id, session_id, command_id, mode, "
+        " rate_q16, steps_issued, injections_total, recalls_total, revision, "
+        " created_at_ms, updated_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+        params, "director.batch_item.insert");
+    if (!inserted) return unexpected(inserted.error());
+    return {};
+}
+
+Result<std::optional<DirectorBatch>> load_batch_by_command(Sql& sql, cell::TenantId tenant,
+                                                           const CommandId& command) {
+    Params params;
+    params.add_id(tenant);
+    params.add_id(command);
+    auto rows = sql.run(std::string{"SELECT "} + kBatchColumns +
+                            " FROM oly_cell.director_batches "
+                            "WHERE tenant_id = $1 AND command_id = $2",
+                        params, "director.batch.load.command");
+    if (!rows) return unexpected(rows.error());
+    if (PQntuples(rows->get()) == 0) return std::optional<DirectorBatch>{};
+    if (PQntuples(rows->get()) != 1) {
+        return unexpected(storage_corruption("duplicate director batch command row"));
+    }
+    auto batch = parse_batch_row(rows->get(), 0);
+    if (!batch) return unexpected(batch.error());
+    return std::optional<DirectorBatch>{std::move(*batch)};
+}
+
+Result<std::vector<DirectorBatchItem>> load_batch_items(Sql& sql,
+                                                        const DirectorBatch& batch) {
+    Params params;
+    params.add_id(batch.scope.tenant);
+    params.add_id(batch.batch_id);
+    auto rows = sql.run(std::string{"SELECT "} + kBatchItemColumns +
+                            " FROM oly_cell.director_batch_items "
+                            "WHERE tenant_id = $1 AND batch_id = $2 ORDER BY ordinal",
+                        params, "director.batch_item.list");
+    if (!rows) return unexpected(rows.error());
+    const int available = PQntuples(rows->get());
+    if (available != static_cast<int>(batch.session_count)) {
+        return unexpected(storage_corruption("director batch item count mismatch"));
+    }
+    std::vector<DirectorBatchItem> items;
+    items.reserve(static_cast<std::size_t>(available));
+    for (int row = 0; row < available; ++row) {
+        auto item = parse_batch_item_row(rows->get(), row, batch);
+        if (!item) return unexpected(item.error());
+        items.push_back(std::move(*item));
+    }
+    return items;
+}
+
 Result<void> insert_recall(Sql& sql, const DirectorRecall& recall) {
     Params params;
     params.add_id(recall.scope.tenant);
@@ -2916,6 +3109,200 @@ struct PostgresDirectorStore::Impl {
                 return completion;
             });
     }
+
+    // ── World-level batch control (F5+++++) ──────────────────────────────────
+
+    Result<DirectorBatchResult> batch(const BatchDirectorRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorBatchResult> {
+            if (auto world_ok = require_world(sql, request.scope, true); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, request.scope,
+                                                  request.identity.key.principal,
+                                                  world::perm_director, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            const auto sessions = canonical_director_batch_sessions(request.sessions);
+            DirectorBatch batch;
+            batch.batch_id = director_batch_id_for(request.identity.key);
+            batch.scope = request.scope;
+            batch.action = request.action;
+            if (request.action == DirectorBatchAction::pause) {
+                batch.mode = request.mode;
+            } else if (request.action == DirectorBatchAction::step) {
+                batch.step_count = request.step_count;
+            }
+            batch.actor = request.identity.key.principal;
+            batch.command = request.identity.key.command;
+            batch.digest = request.digest;
+            batch.session_count = static_cast<std::uint32_t>(sessions.size());
+            batch.created_at_ms = now;
+            if (auto valid = validate_director_batch(batch); !valid) {
+                return unexpected(valid.error());
+            }
+            auto inserted = insert_batch(sql, batch);
+            if (!inserted) return unexpected(inserted.error());
+            if (!*inserted) {
+                auto existing = load_batch_by_command(
+                    sql, request.scope.tenant, request.identity.key.command);
+                if (!existing) return unexpected(existing.error());
+                if (!*existing) {
+                    return unexpected(err("director.identity_conflict",
+                                          "batch command id already exists"));
+                }
+                DirectorBatch stored = std::move(**existing);
+                if (stored.batch_id != batch.batch_id || stored.scope != batch.scope ||
+                    stored.action != batch.action || stored.actor != batch.actor ||
+                    stored.command != batch.command ||
+                    !(stored.digest == batch.digest) ||
+                    stored.session_count != batch.session_count ||
+                    stored.mode != batch.mode || stored.step_count != batch.step_count) {
+                    return unexpected(err(
+                        "director.identity_conflict",
+                        "same batch command id with a different request or digest"));
+                }
+                auto items = load_batch_items(sql, stored);
+                if (!items) return unexpected(items.error());
+                DirectorBatchResult result;
+                result.batch = std::move(stored);
+                result.items = std::move(*items);
+                result.replayed = true;
+                return result;
+            }
+            std::vector<DirectorBatchItem> items;
+            items.reserve(sessions.size());
+            for (std::size_t index = 0; index < sessions.size(); ++index) {
+                const SessionId session = sessions[index];
+                auto locked = lock_session_and_state(sql, request.scope, session);
+                if (!locked) return unexpected(locked.error());
+                auto next = [&]() -> Result<DirectorState> {
+                    switch (request.action) {
+                        case DirectorBatchAction::pause:
+                            return apply_director_pause(locked->current, request.mode);
+                        case DirectorBatchAction::resume:
+                            return apply_director_resume(locked->current);
+                        case DirectorBatchAction::step:
+                            return apply_director_step(locked->current, request.step_count);
+                    }
+                    return unexpected(err("director.invalid_action",
+                                          "unsupported batch action"));
+                }();
+                if (!next) return unexpected(next.error());
+                auto saved = persist_next_state(sql, locked->current, locked->existing,
+                                                std::move(*next), now);
+                if (!saved) return unexpected(saved.error());
+                DirectorBatchItem item;
+                item.batch_id = batch.batch_id;
+                item.scope = request.scope;
+                item.ordinal = static_cast<std::uint32_t>(index);
+                item.session = session;
+                item.command = director_batch_item_command_id_for(
+                    batch.command, batch.batch_id, session);
+                item.state = std::move(*saved);
+                if (auto valid = validate_director_batch_item(item); !valid) {
+                    return unexpected(valid.error());
+                }
+                if (auto stored_item = insert_batch_item(sql, item); !stored_item) {
+                    return unexpected(stored_item.error());
+                }
+                items.push_back(std::move(item));
+            }
+            DirectorBatchResult result;
+            result.batch = std::move(batch);
+            result.items = std::move(items);
+            result.replayed = false;
+            return result;
+        });
+    }
+
+    Result<DirectorBatchView> get_batch(const GetDirectorBatchRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorBatchView> {
+            if (auto world_ok = require_world(sql, request.scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, request.scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            Params params;
+            params.add_id(request.scope.tenant);
+            params.add_id(request.batch);
+            auto rows = sql.run(std::string{"SELECT "} + kBatchColumns +
+                                    " FROM oly_cell.director_batches "
+                                    "WHERE tenant_id = $1 AND batch_id = $2",
+                                params, "director.batch.load");
+            if (!rows) return unexpected(rows.error());
+            if (PQntuples(rows->get()) == 0) {
+                return unexpected(err("director.batch_not_found",
+                                      "director batch does not exist"));
+            }
+            if (PQntuples(rows->get()) != 1) {
+                return unexpected(storage_corruption("duplicate director batch row"));
+            }
+            auto batch = parse_batch_row(rows->get(), 0);
+            if (!batch) return unexpected(batch.error());
+            if (batch->scope.world != request.scope.world) {
+                return unexpected(err("director.batch_not_found",
+                                      "director batch does not exist in this world"));
+            }
+            auto items = load_batch_items(sql, *batch);
+            if (!items) return unexpected(items.error());
+            DirectorBatchView view;
+            view.batch = std::move(*batch);
+            view.items = std::move(*items);
+            return view;
+        });
+    }
+
+    Result<DirectorBatchPage> list_batches(const ListDirectorBatchesRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorBatchPage> {
+            if (auto world_ok = require_world(sql, request.scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, request.scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            std::string statement = std::string{"SELECT "} + kBatchColumns +
+                                    " FROM oly_cell.director_batches "
+                                    "WHERE tenant_id = $1 AND world_id = $2";
+            Params params;
+            params.add_id(request.scope.tenant);
+            params.add_id(request.scope.world);
+            int index = 3;
+            if (request.after_batch.has_value()) {
+                params.add_id(*request.after_batch);
+                statement += " AND batch_id > $" + std::to_string(index++);
+            }
+            statement += " ORDER BY batch_id LIMIT $" + std::to_string(index);
+            params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+            auto rows = sql.run(statement, params, "director.batch.list");
+            if (!rows) return unexpected(rows.error());
+            const int available = PQntuples(rows->get());
+            const int take = std::min<int>(available, static_cast<int>(request.limit));
+            DirectorBatchPage page;
+            page.batches.reserve(static_cast<std::size_t>(take));
+            for (int row = 0; row < take; ++row) {
+                auto batch = parse_batch_row(rows->get(), row);
+                if (!batch) return unexpected(batch.error());
+                page.batches.push_back(std::move(*batch));
+            }
+            page.truncated = available > take;
+            return page;
+        });
+    }
 };
 
 // ── Public surface ──────────────────────────────────────────────────────────
@@ -2943,13 +3330,13 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 28");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 29");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0028_director_memory";
+                          text_at(migration->get(), 0, 0) == "0029_director_batches";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "migration 0028_director_memory is required"));
+                              "migration 0029_director_batches is required"));
     }
     auto tables = execute_simple(
         first,
@@ -2959,14 +3346,15 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
         "('oly_cell.director_turns'), ('oly_cell.director_turn_commands'), "
         "('oly_cell.director_cursors'), ('oly_cell.director_cursor_commands'), "
         "('oly_cell.director_injection_recalls'), "
-        "('oly_cell.director_memory_translations')) "
+        "('oly_cell.director_memory_translations'), "
+        "('oly_cell.director_batches'), ('oly_cell.director_batch_items')) "
         "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL");
     const bool complete = tables && PQntuples(tables->get()) == 1 &&
-                          i64_at(tables->get(), 0, 0) == 10;
+                          i64_at(tables->get(), 0, 0) == 12;
     if (!complete) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "the director tables from migration 0028 are incomplete"));
+                              "the director tables from migration 0029 are incomplete"));
     }
     return std::unique_ptr<PostgresDirectorStore>(
         new PostgresDirectorStore(std::move(impl)));
@@ -3102,6 +3490,27 @@ PostgresDirectorStore::complete_memory_translation(
     auto valid = validate_complete_director_memory_translation_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->complete_memory_translation(request);
+}
+
+Result<DirectorBatchResult> PostgresDirectorStore::batch(
+    const BatchDirectorRequest& request) {
+    auto valid = validate_batch_director_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->batch(request);
+}
+
+Result<DirectorBatchView> PostgresDirectorStore::get_batch(
+    const GetDirectorBatchRequest& request) {
+    auto valid = validate_get_director_batch_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->get_batch(request);
+}
+
+Result<DirectorBatchPage> PostgresDirectorStore::list_batches(
+    const ListDirectorBatchesRequest& request) {
+    auto valid = validate_list_director_batches_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->list_batches(request);
 }
 
 } // namespace oly::director_pg

@@ -5623,7 +5623,8 @@ unsigned status_for(const Error& e) {
     if (e.code == "director.world_not_found" || e.code == "director.session_not_found" ||
         e.code == "director.turn_not_found" ||
         e.code == "director.injection_not_found" ||
-        e.code == "director.memory_translation_not_found") {
+        e.code == "director.memory_translation_not_found" ||
+        e.code == "director.batch_not_found") {
         return 404;
     }
     if (e.code == "director.identity_conflict" || e.code == "director.state_conflict" ||
@@ -5660,7 +5661,15 @@ unsigned status_for(const Error& e) {
         e.code == "director.memory_translation_timestamp_invalid" ||
         e.code == "director.memory_translation_applied_terminal" ||
         e.code == "director.memory_translation_delete_denied" ||
-        e.code == "director.memory_translation_truncate_denied") {
+        e.code == "director.memory_translation_truncate_denied" ||
+        e.code == "director.batch_immutable" ||
+        e.code == "director.batch_delete_denied" ||
+        e.code == "director.batch_truncate_denied" ||
+        e.code == "director.batch_item_immutable" ||
+        e.code == "director.batch_item_delete_denied" ||
+        e.code == "director.batch_item_truncate_denied" ||
+        e.code == "director.batch_item_invalid" ||
+        e.code == "director.batch_incomplete") {
         return 409;
     }
     if (e.code == "director.unavailable" || e.code == "director.unsupported" ||
@@ -7198,6 +7207,83 @@ Result<director::DirectorMemoryTranslationStatus> director_memory_status_query(
                               "status must be pending, applied or blocked"));
     }
     return *status;
+}
+
+// ── F5+++++ world-level batch director helpers ──────────────────────────────
+Result<director::DirectorBatchAction> director_batch_action_field(const bj::object& body) {
+    const auto text = string_field(body, "action");
+    if (!text) {
+        return unexpected(err("director.invalid_action",
+                              "action must be pause, resume or step"));
+    }
+    const auto action = director::director_batch_action_from_name(*text);
+    if (!action) {
+        return unexpected(err("director.invalid_action",
+                              "action must be pause, resume or step"));
+    }
+    return *action;
+}
+
+Result<std::vector<SessionId>> director_batch_sessions_field(const bj::object& body) {
+    const auto* value = field(body, "sessions");
+    if (value == nullptr || !value->is_array()) {
+        return unexpected(err("director.invalid_batch",
+                              "sessions must be an array of session ids"));
+    }
+    const auto& array = value->as_array();
+    if (array.empty() || array.size() > director::max_director_batch_sessions) {
+        return unexpected(err("director.invalid_batch",
+                              "sessions must contain 1..32 session ids"));
+    }
+    std::vector<SessionId> sessions;
+    sessions.reserve(array.size());
+    for (const auto& entry : array) {
+        if (!entry.is_string()) {
+            return unexpected(err("director.invalid_session",
+                                  "session ids must be ULID strings"));
+        }
+        const auto text = entry.as_string();
+        const auto parsed =
+            SessionId::from_string(std::string_view{text.c_str(), text.size()});
+        if (!parsed || parsed->is_nil()) {
+            return unexpected(err("director.invalid_session",
+                                  "session ids must be non-nil ULIDs"));
+        }
+        sessions.push_back(*parsed);
+    }
+    const auto sorted = director::canonical_director_batch_sessions(sessions);
+    for (std::size_t i = 1; i < sorted.size(); ++i) {
+        if (sorted[i] == sorted[i - 1]) {
+            return unexpected(err("director.invalid_batch",
+                                  "session ids in a batch must be unique"));
+        }
+    }
+    return sessions;
+}
+
+bj::object director_batch_json(const director::DirectorBatch& batch) {
+    bj::object out;
+    out["batch_id"] = batch.batch_id.str();
+    out["action"] = director::director_batch_action_name(batch.action);
+    if (batch.mode) out["mode"] = director::director_mode_name(*batch.mode);
+    else out["mode"] = nullptr;
+    if (batch.step_count) out["step_count"] = *batch.step_count;
+    else out["step_count"] = nullptr;
+    out["session_count"] = batch.session_count;
+    out["actor"] = batch.actor.str();
+    out["command"] = batch.command.str();
+    out["created_at_ms"] = batch.created_at_ms;
+    return out;
+}
+
+bj::object director_batch_item_json(const director::DirectorBatchItem& item) {
+    bj::object out;
+    out["batch_id"] = item.batch_id.str();
+    out["ordinal"] = item.ordinal;
+    out["session"] = item.session.str();
+    out["command"] = item.command.str();
+    out["state"] = director_state_json(item.state);
+    return out;
 }
 
 } // namespace cell_http
@@ -11062,6 +11148,168 @@ awaitable<http::response<http::string_body>> handle_cell(
         }
         const world::WorldId timeline_world = *timeline_world_id;
         const timeline::TimelineScope timeline_scope{*tenant, timeline_world};
+
+        // ══ F5+++++ world-level batch director control ══════════════════════
+        {
+        const director::DirectorScope director_scope{*tenant, timeline_world};
+        // POST /v1/cell/worlds/{world}/timeline/director/batches (admin + perm_director)
+        if (req.method() == http::verb::post && seg.size() == 7 && seg[5] == "director" &&
+            seg[6] == "batches") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            const auto action = cell_http::director_batch_action_field(*body);
+            if (!action) {
+                co_return err_res(400, "validation_failed", action.error().message);
+            }
+            const auto sessions = cell_http::director_batch_sessions_field(*body);
+            if (!sessions) {
+                co_return err_res(400, "validation_failed", sessions.error().message);
+            }
+            CellDirectorBatchRequest request;
+            request.scope = director_scope;
+            request.action = *action;
+            request.sessions = *sessions;
+            request.actor = cred->principal;
+            request.command = *command;
+            if (*action == director::DirectorBatchAction::pause) {
+                const auto mode = cell_http::director_pause_mode_field(*body);
+                if (!mode) {
+                    co_return err_res(400, "validation_failed", mode.error().message);
+                }
+                request.mode = *mode;
+            } else if (*action == director::DirectorBatchAction::step) {
+                const auto n = cell_http::director_u64_field(*body, "n");
+                if (!n) {
+                    co_return err_res(400, "validation_failed", n.error().message);
+                }
+                if (*n > static_cast<std::uint64_t>(
+                             std::numeric_limits<std::uint32_t>::max())) {
+                    co_return err_res(400, "validation_failed",
+                                      "n must be an integer in 1..16");
+                }
+                request.step_count = static_cast<std::uint32_t>(*n);
+            }
+            auto outcome = co_await impl.cell_offload<CellDirectorBatchOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->batch_director(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* result = std::get_if<director::DirectorBatchResult>(&*outcome)) {
+                bj::object effect;
+                effect["batch"] = cell_http::director_batch_json(result->batch);
+                bj::array items;
+                for (const auto& item : result->items) {
+                    items.push_back(cell_http::director_batch_item_json(item));
+                }
+                effect["items"] = std::move(items);
+                co_return cell_http::timeline_command_response(
+                    "batched", result->replayed, *tenant, timeline_world,
+                    std::move(effect), result->replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/director/batches (read + perm_read_world)
+        if (req.method() == http::verb::get && seg.size() == 7 && seg[5] == "director" &&
+            seg[6] == "batches") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            std::uint32_t limit = director::default_director_batch_page_rows;
+            if (const auto parsed = cell_http::query_u64_checked(query, "limit");
+                parsed.present) {
+                if (!parsed.valid || parsed.value == 0 ||
+                    parsed.value > director::max_director_batch_page_rows) {
+                    co_return err_res(400, "validation_failed", "limit must be 1..64");
+                }
+                limit = static_cast<std::uint32_t>(parsed.value);
+            }
+            std::optional<director::DirectorBatchId> after_batch;
+            if (const auto after = cell_http::query_text(query, "after_batch"); after) {
+                const auto parsed = cell_http::parse_path_id<director::DirectorBatchId>(
+                    *after, "after_batch");
+                if (!parsed) {
+                    co_return err_res(400, "validation_failed", parsed.error().message);
+                }
+                after_batch = *parsed;
+            }
+            CellDirectorBatchesRequest request;
+            request.scope = director_scope;
+            request.limit = limit;
+            request.after_batch = after_batch;
+            request.reader = cred->principal;
+            auto page = co_await impl.cell_offload<
+                Result<director::DirectorBatchPage>>([gateway, request]() {
+                return gateway->list_director_batches(request);
+            });
+            if (!page) {
+                co_return err_res(503, page.error().code, page.error().message);
+            }
+            if (!page->has_value()) {
+                co_return err_res(cell_http::status_for(page->error()),
+                                  page->error().code, page->error().message);
+            }
+            bj::array batches;
+            for (const auto& batch : (**page).batches) {
+                batches.push_back(cell_http::director_batch_json(batch));
+            }
+            bj::object payload;
+            payload["batches"] = std::move(batches);
+            payload["truncated"] = (**page).truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET /v1/cell/worlds/{world}/timeline/director/batches/{batch} (read)
+        if (req.method() == http::verb::get && seg.size() == 8 && seg[5] == "director" &&
+            seg[6] == "batches") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto batch =
+                cell_http::parse_path_id<director::DirectorBatchId>(seg[7], "batch");
+            if (!batch) {
+                co_return err_res(400, "validation_failed", batch.error().message);
+            }
+            CellDirectorBatchReadRequest request;
+            request.scope = director_scope;
+            request.batch = *batch;
+            request.reader = cred->principal;
+            auto view = co_await impl.cell_offload<
+                Result<director::DirectorBatchView>>([gateway, request]() {
+                return gateway->get_director_batch(request);
+            });
+            if (!view) {
+                co_return err_res(503, view.error().code, view.error().message);
+            }
+            if (!view->has_value()) {
+                co_return err_res(cell_http::status_for(view->error()),
+                                  view->error().code, view->error().message);
+            }
+            bj::array items;
+            for (const auto& item : (**view).items) {
+                items.push_back(cell_http::director_batch_item_json(item));
+            }
+            bj::object payload;
+            payload["batch"] = cell_http::director_batch_json((**view).batch);
+            payload["items"] = std::move(items);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+        }
 
         // POST /v1/cell/worlds/{world}/timeline/sessions (register root; admin)
         if (req.method() == http::verb::post && seg.size() == 6 && seg[5] == "sessions") {

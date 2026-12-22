@@ -21,6 +21,7 @@
 
 #include <array>
 #include <barrier>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -467,6 +468,52 @@ struct DirectorHarness {
             "WHERE tenant_id = $1 AND world_id = $2", args);
     }
 
+    BatchDirectorRequest batch_request(const DirectorScope& scope,
+                                       DirectorBatchAction action,
+                                       std::vector<SessionId> sessions, PrincipalId actor,
+                                       DirectorMode mode = DirectorMode::paused_autonomy,
+                                       std::uint32_t step_count = 0,
+                                       std::optional<CommandId> command = std::nullopt) {
+        BatchDirectorRequest request;
+        request.scope = scope;
+        request.action = action;
+        request.mode = mode;
+        request.step_count = step_count;
+        request.sessions = std::move(sessions);
+        const char* action_name =
+            action == DirectorBatchAction::pause
+                ? director_action_batch_pause
+                : action == DirectorBatchAction::resume ? director_action_batch_resume
+                                                         : director_action_batch_step;
+        request.identity = issue_identity(
+            cell::StreamKey{scope.tenant, director_stream(scope)}, actor, action_name,
+            command.value_or(new_command()));
+        request.digest = digest_batch_director(request).value();
+        return request;
+    }
+
+    GetDirectorBatchRequest get_batch_request(const DirectorScope& scope,
+                                              DirectorBatchId batch,
+                                              PrincipalId reader) const {
+        GetDirectorBatchRequest request;
+        request.scope = scope;
+        request.batch = batch;
+        request.reader = reader;
+        return request;
+    }
+
+    ListDirectorBatchesRequest batches_request(const DirectorScope& scope, PrincipalId reader,
+                                               std::uint32_t limit = 64,
+                                               std::optional<DirectorBatchId> after =
+                                                   std::nullopt) const {
+        ListDirectorBatchesRequest request;
+        request.scope = scope;
+        request.reader = reader;
+        request.limit = limit;
+        request.after_batch = after;
+        return request;
+    }
+
     PgFixture& pg;
     std::int64_t now;
     cell::IdentitySigningKey signing;
@@ -492,7 +539,7 @@ std::int64_t count_director_rows(PgFixture& pg, const DirectorScope& scope,
 
 } // namespace
 
-TEST_CASE("Director PG gates schema 0028 and serves canonical default state",
+TEST_CASE("Director PG gates schema 0029 and serves canonical default state",
           "[integration][cell_pg][director]") {
     auto pg = world_pg::open_world_fixture();
     if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
@@ -508,6 +555,9 @@ TEST_CASE("Director PG gates schema 0028 and serves canonical default state",
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 28 "
         "AND candidate = '0028_director_memory'") == 1);
     CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 29 "
+        "AND candidate = '0029_director_batches'") == 1);
+    CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('director_states',"
         "'director_injections','director_recalls','director_commands')") == 4);
@@ -515,14 +565,15 @@ TEST_CASE("Director PG gates schema 0028 and serves canonical default state",
         "SELECT count(*) FROM (VALUES ('oly_cell.director_cursors'), "
         "('oly_cell.director_cursor_commands'), "
         "('oly_cell.director_injection_recalls'), "
-        "('oly_cell.director_memory_translations')) AS expected(name) "
-        "WHERE to_regclass(expected.name) IS NOT NULL") == 4);
-    // 10 from 0023, 5 from 0026, 7 from 0027 and 2 from 0028; foreign-key triggers are
-    // internal.
+        "('oly_cell.director_memory_translations'), "
+        "('oly_cell.director_batches'), ('oly_cell.director_batch_items')) "
+        "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL") == 6);
+    // 10 from 0023, 5 from 0026, 7 from 0027, 2 from 0028 and 6 from 0029;
+    // foreign-key triggers are internal.
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'oly_cell' "
-        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 24);
+        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 30);
 
     const auto fixture = h.new_scope();
     const auto session = h.register_root(fixture.scope, fixture.owner, 4);
@@ -1666,4 +1717,255 @@ TEST_CASE("Director PG injects one memory translation and reconciles with eviden
     world_pg::expect_sql_error(pg->conn,
         "UPDATE oly_cell.director_memory_translations SET status = 'blocked', "
         "error_code = 'Bad.Code' WHERE status = 'pending'", "constraint");
+}
+
+TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
+          "[integration][cell_pg][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director integration skipped");
+    DirectorHarness h(*pg);
+    const auto fixture = h.new_scope();
+    const auto session_a = h.register_root(fixture.scope, fixture.owner, 3);
+    const auto session_b = h.register_root(fixture.scope, fixture.owner, 3);
+    const auto session_c = h.register_root(fixture.scope, fixture.owner, 3);
+    const auto outsider = h.new_id<PrincipalId>();
+
+    auto pause_result = h.store->batch(h.batch_request(
+        fixture.scope, DirectorBatchAction::pause, {session_b, session_a},
+        fixture.owner, DirectorMode::paused_autonomy));
+    REQUIRE(pause_result.has_value());
+    CHECK_FALSE(pause_result->replayed);
+    const auto first_batch = *pause_result;
+    const auto ordered = canonical_director_batch_sessions({session_b, session_a});
+    CHECK_FALSE(first_batch.batch.batch_id.is_nil());
+    CHECK(first_batch.batch.scope == fixture.scope);
+    CHECK(first_batch.batch.action == DirectorBatchAction::pause);
+    CHECK(first_batch.batch.mode == DirectorMode::paused_autonomy);
+    CHECK_FALSE(first_batch.batch.step_count.has_value());
+    CHECK(first_batch.batch.actor == fixture.owner);
+    CHECK(first_batch.batch.session_count == 2);
+    CHECK(first_batch.batch.created_at_ms > 0);
+    REQUIRE(first_batch.items.size() == 2);
+    for (std::size_t i = 0; i < first_batch.items.size(); ++i) {
+        const auto& item = first_batch.items[i];
+        CHECK(item.batch_id == first_batch.batch.batch_id);
+        CHECK(item.scope == fixture.scope);
+        CHECK(item.ordinal == static_cast<std::uint32_t>(i));
+        CHECK(item.session == ordered[i]);
+        CHECK(item.command ==
+              director_batch_item_command_id_for(first_batch.batch.command,
+                                                 first_batch.batch.batch_id,
+                                                 item.session));
+        CHECK(item.state.scope == fixture.scope);
+        CHECK(item.state.session == item.session);
+        CHECK(item.state.initialized);
+        CHECK(item.state.mode == DirectorMode::paused_autonomy);
+        CHECK(item.state.revision == 1);
+        CHECK(item.state.rate_q16 == director_default_rate_q16);
+        CHECK(item.state.created_at_ms.has_value());
+        CHECK(item.state.updated_at_ms.has_value());
+        CHECK(*item.state.updated_at_ms >= *item.state.created_at_ms);
+    }
+    CHECK(count_director_rows(*pg, fixture.scope, "director_batches") == 1);
+    for (const auto session : {session_a, session_b}) {
+        auto state = h.store->get_state(h.state_request(fixture.scope, session,
+                                                        fixture.owner));
+        REQUIRE(state.has_value());
+        CHECK(state->initialized);
+        CHECK(state->mode == DirectorMode::paused_autonomy);
+        CHECK(state->revision == 1);
+    }
+    auto unbatched_c = h.store->get_state(
+        h.state_request(fixture.scope, session_c, fixture.owner));
+    REQUIRE(unbatched_c.has_value());
+    CHECK_FALSE(unbatched_c->initialized);
+
+    // Exact replay returns the original immutable evidence without repeating writes.
+    BatchDirectorRequest exact_replay;
+    exact_replay.scope = fixture.scope;
+    exact_replay.action = DirectorBatchAction::pause;
+    exact_replay.mode = DirectorMode::paused_autonomy;
+    exact_replay.sessions = {session_b, session_a};
+    exact_replay.identity = h.issue_identity(
+        cell::StreamKey{fixture.scope.tenant, h.director_stream(fixture.scope)},
+        fixture.owner, director_action_batch_pause, first_batch.batch.command);
+    exact_replay.digest = digest_batch_director(exact_replay).value();
+    auto replayed = h.store->batch(exact_replay);
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->replayed);
+    CHECK(replayed->batch == first_batch.batch);
+    CHECK(replayed->items == first_batch.items);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_batches") == 1);
+    auto conflicting = exact_replay;
+    conflicting.mode = DirectorMode::paused_full;
+    conflicting.digest = digest_batch_director(conflicting).value();
+    check_error(h.store->batch(conflicting), "director.identity_conflict");
+
+    // A failing target rejects the whole transaction: no state, batch or item writes.
+    auto fail_step = h.batch_request(fixture.scope, DirectorBatchAction::step,
+                                     {session_a, session_b, session_c}, fixture.owner,
+                                     DirectorMode::paused_autonomy, 3);
+    check_error(h.store->batch(fail_step), "director.not_paused");
+    auto after_fail_a = h.store->get_state(
+        h.state_request(fixture.scope, session_a, fixture.owner));
+    REQUIRE(after_fail_a.has_value());
+    CHECK(after_fail_a->revision == 1);
+    auto after_fail_c = h.store->get_state(
+        h.state_request(fixture.scope, session_c, fixture.owner));
+    REQUIRE(after_fail_c.has_value());
+    CHECK_FALSE(after_fail_c->initialized);
+
+    auto step_result = h.store->batch(h.batch_request(
+        fixture.scope, DirectorBatchAction::step, {session_a, session_b},
+        fixture.owner, DirectorMode::paused_autonomy, 3));
+    REQUIRE(step_result.has_value());
+    CHECK_FALSE(step_result->replayed);
+    CHECK(step_result->batch.action == DirectorBatchAction::step);
+    CHECK_FALSE(step_result->batch.mode.has_value());
+    CHECK(step_result->batch.step_count == 3);
+    for (const auto& item : step_result->items) {
+        CHECK(item.state.mode == DirectorMode::paused_autonomy);
+        CHECK(item.state.steps_issued == 3);
+        CHECK(item.state.revision == 2);
+    }
+
+    auto pause_full_result = h.store->batch(h.batch_request(
+        fixture.scope, DirectorBatchAction::pause, {session_a, session_b},
+        fixture.owner, DirectorMode::paused_full));
+    REQUIRE(pause_full_result.has_value());
+    CHECK(pause_full_result->batch.mode == DirectorMode::paused_full);
+    for (const auto& item : pause_full_result->items) {
+        CHECK(item.state.mode == DirectorMode::paused_full);
+        CHECK(item.state.revision == 3);
+        CHECK(item.state.steps_issued == 3);
+    }
+
+    auto resume_result = h.store->batch(h.batch_request(
+        fixture.scope, DirectorBatchAction::resume, {session_b}, fixture.owner));
+    REQUIRE(resume_result.has_value());
+    CHECK(resume_result->batch.action == DirectorBatchAction::resume);
+    CHECK_FALSE(resume_result->batch.mode.has_value());
+    REQUIRE(resume_result->items.size() == 1);
+    CHECK(resume_result->items[0].session == session_b);
+    CHECK(resume_result->items[0].state.mode == DirectorMode::running);
+    CHECK(resume_result->items[0].state.revision == 4);
+
+    // One running target fails the step; the paused target is not partially advanced.
+    auto step_fail_running = h.store->batch(h.batch_request(
+        fixture.scope, DirectorBatchAction::step, {session_a, session_b},
+        fixture.owner, DirectorMode::paused_autonomy, 1));
+    check_error(step_fail_running, "director.not_paused");
+    auto state_a_after = h.store->get_state(
+        h.state_request(fixture.scope, session_a, fixture.owner));
+    REQUIRE(state_a_after.has_value());
+    CHECK(state_a_after->revision == 3);
+    CHECK(state_a_after->mode == DirectorMode::paused_full);
+
+    const auto missing_session = h.new_id<SessionId>();
+    check_error(h.store->batch(h.batch_request(
+                    fixture.scope, DirectorBatchAction::resume,
+                    {session_a, missing_session}, fixture.owner)),
+                "director.session_not_found");
+    const auto sealed_session =
+        h.fork_and_discard(fixture.scope, fixture.owner, session_a);
+    check_error(h.store->batch(h.batch_request(
+                    fixture.scope, DirectorBatchAction::resume,
+                    {session_a, sealed_session}, fixture.owner)),
+                "director.session_sealed");
+    auto outsider_request = h.batch_request(
+        fixture.scope, DirectorBatchAction::resume, {session_a}, outsider);
+    check_error(h.store->batch(outsider_request), "director.permission_denied");
+    check_error(h.store->get_batch(
+                    h.get_batch_request(fixture.scope, first_batch.batch.batch_id,
+                                        outsider)),
+                "director.permission_denied");
+    check_error(h.store->list_batches(
+                    h.batches_request(fixture.scope, outsider)),
+                "director.permission_denied");
+
+    // Read faces return immutable batch snapshots and keyset pages; a frozen world
+    // refuses new batches while remaining auditable.
+    auto first_view = h.store->get_batch(h.get_batch_request(
+        fixture.scope, first_batch.batch.batch_id, fixture.owner));
+    REQUIRE(first_view.has_value());
+    CHECK(first_view->batch == first_batch.batch);
+    CHECK(first_view->items == first_batch.items);
+    auto other_fixture = h.new_scope();
+    check_error(h.store->get_batch(
+                    h.get_batch_request(other_fixture.scope,
+                                        first_batch.batch.batch_id,
+                                        other_fixture.owner)),
+                "director.batch_not_found");
+    check_error(h.store->get_batch(
+                    h.get_batch_request(fixture.scope,
+                                        h.new_id<DirectorBatchId>(), fixture.owner)),
+                "director.batch_not_found");
+    h.set_world_lifecycle(fixture.scope, "frozen");
+    check_error(h.store->batch(h.batch_request(
+                    fixture.scope, DirectorBatchAction::resume, {session_a},
+                    fixture.owner)),
+                "director.lifecycle_denied");
+    REQUIRE(h.store->get_batch(h.get_batch_request(
+                fixture.scope, first_batch.batch.batch_id, fixture.owner))
+                .has_value());
+    h.set_world_lifecycle(fixture.scope, "active");
+
+    // Four committed batch success cases preceded the frozen attempt: two pauses, one
+    // step and one resume. Page through them by batch_id without gaps or duplicates.
+    std::vector<DirectorBatchId> listed;
+    std::optional<DirectorBatchId> after_batch;
+    for (int page_index = 0; page_index < 10; ++page_index) {
+        auto page = h.store->list_batches(
+            h.batches_request(fixture.scope, fixture.owner, 1, after_batch));
+        REQUIRE(page.has_value());
+        REQUIRE(page->batches.size() == 1);
+        const auto id = page->batches[0].batch_id;
+        CHECK(std::find(listed.begin(), listed.end(), id) == listed.end());
+        listed.push_back(id);
+        after_batch = id;
+        if (!page->truncated) break;
+    }
+    CHECK(listed.size() == 4);
+    auto all = h.store->list_batches(h.batches_request(fixture.scope, fixture.owner));
+    REQUIRE(all.has_value());
+    CHECK(all->batches.size() == 4);
+    CHECK_FALSE(all->truncated);
+    auto bad_page = h.batches_request(fixture.scope, fixture.owner);
+    bad_page.limit = 0;
+    check_error(h.store->list_batches(bad_page), "director.invalid_page");
+    bad_page = h.batches_request(fixture.scope, fixture.owner);
+    bad_page.after_batch = DirectorBatchId{};
+    check_error(h.store->list_batches(bad_page), "director.invalid_cursor");
+
+    // Direct SQL tampering is rejected by the immutable guards and deferred completeness.
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_batches SET session_count = session_count",
+        "director.batch_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_batches", "director.batch_delete_denied");
+    // Items reference batches with RESTRICT, so PostgreSQL rejects the parent
+    // TRUNCATE at the foreign key before the batch truncate guard fires.
+    world_pg::expect_sql_error(pg->conn,
+        "TRUNCATE oly_cell.director_batches", "foreign key constraint");
+    world_pg::expect_sql_error(pg->conn,
+        "UPDATE oly_cell.director_batch_items SET revision = revision",
+        "director.batch_item_immutable");
+    world_pg::expect_sql_error(pg->conn,
+        "DELETE FROM oly_cell.director_batch_items", "director.batch_item_delete_denied");
+    world_pg::expect_sql_error(pg->conn,
+        "TRUNCATE oly_cell.director_batch_items",
+        "director.batch_item_truncate_denied");
+    // A resume batch with no items fails the deferred completeness check at COMMIT.
+    const std::string resume_incomplete_sql =
+        "BEGIN; INSERT INTO oly_cell.director_batches "
+        "(tenant_id, batch_id, world_id, actor_id, action, mode, step_count, command_id, "
+        " request_digest, session_count, created_at_ms) VALUES ("
+        "decode('" + world_pg::hex_of(fixture.scope.tenant.bytes()) + "','hex'), "
+        "decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), "
+        "decode('" + world_pg::hex_of(fixture.scope.world.bytes()) + "','hex'), "
+        "decode('" + world_pg::hex_of(fixture.owner.bytes()) + "','hex'), "
+        "'resume', NULL, NULL, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), "
+        "decode(repeat('cc',32),'hex'), 1, 100); COMMIT;";
+    world_pg::expect_sql_error(pg->conn, resume_incomplete_sql.c_str(),
+                               "director.batch_incomplete");
 }

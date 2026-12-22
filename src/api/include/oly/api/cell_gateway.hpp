@@ -900,6 +900,33 @@ using CellDirectorAckOutcome = std::variant<director::AckDirectorResult,
 using CellDirectorInjectionRecallOutcome =
     std::variant<director::DirectorInjectionRecallResult, cell::NotCommitted,
                  cell::UnknownCommit>;
+using CellDirectorBatchOutcome = std::variant<director::DirectorBatchResult,
+                                              cell::NotCommitted, cell::UnknownCommit>;
+
+// F5+++++ world-level batch director control. One signed batch applies pause/resume/step
+// to an explicit bounded set of sessions of one world; reads return immutable audit.
+struct CellDirectorBatchRequest {
+    director::DirectorScope scope;
+    director::DirectorBatchAction action{director::DirectorBatchAction::pause};
+    director::DirectorMode mode{director::DirectorMode::paused_autonomy};
+    std::uint32_t step_count{};
+    std::vector<oly::SessionId> sessions;
+    oly::PrincipalId actor;
+    oly::CommandId command;
+};
+
+struct CellDirectorBatchReadRequest {
+    director::DirectorScope scope;
+    director::DirectorBatchId batch;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorBatchesRequest {
+    director::DirectorScope scope;
+    std::uint32_t limit{director::default_director_batch_page_rows};
+    std::optional<director::DirectorBatchId> after_batch;
+    oly::PrincipalId reader;
+};
 
 // F5++++ injection -> memory translation. Apply reconciles a bounded tenant-wide batch
 // through deterministic memory commands; reads list one session's translation evidence.
@@ -1488,6 +1515,22 @@ public:
     list_director_memory_translations(const CellDirectorMemoryTranslationsRequest&) {
         return unexpected(err("cell.unsupported",
                               "director memory translation listing is not supported"));
+    }
+    // F5+++++ world-level batch director control. Optional so existing adapters keep
+    // compiling; unsupported implementations fail closed instead of applying a no-op.
+    virtual CellDirectorBatchOutcome batch_director(const CellDirectorBatchRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "director batch control is not supported")};
+    }
+    virtual Result<director::DirectorBatchView> get_director_batch(
+        const CellDirectorBatchReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director batch reads are not supported"));
+    }
+    virtual Result<director::DirectorBatchPage> list_director_batches(
+        const CellDirectorBatchesRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director batch listing is not supported"));
     }
 
     virtual CellEntitlementSubscriptionOutcome subscribe_entitlement(

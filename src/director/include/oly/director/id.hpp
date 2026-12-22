@@ -16,11 +16,13 @@ struct TagDirectorInjection {};
 struct TagDirectorRecall {};
 struct TagDirectorTurn {};
 struct TagDirectorMemoryTranslation {};
+struct TagDirectorBatch {};
 
 using DirectorInjectionId = UlidId<TagDirectorInjection>;
 using DirectorRecallId = UlidId<TagDirectorRecall>;
 using DirectorTurnId = UlidId<TagDirectorTurn>;
 using DirectorMemoryTranslationId = UlidId<TagDirectorMemoryTranslation>;
+using DirectorBatchId = UlidId<TagDirectorBatch>;
 
 // Speed is a fixed-point Q16.16 ratio applied to the session clock: 0.25 -> 16384,
 // 1.0 -> 65536 (the default), 16.0 -> 1048576. Integers keep digests, storage and
@@ -43,6 +45,13 @@ inline constexpr std::size_t max_director_reason_bytes = 256;
 
 inline constexpr std::uint32_t max_director_page_rows = 256;
 inline constexpr std::uint32_t default_director_page_rows = 64;
+
+// ── World-level batch director control bounds (F5+++++) ────────────────────
+// One signed batch command targets an explicit, unique, canonicalized (ascending id)
+// set of 1..32 sessions of one world; audit pages are bounded to 64 batch receipts.
+inline constexpr std::uint32_t max_director_batch_sessions = 32;
+inline constexpr std::uint32_t max_director_batch_page_rows = 64;
+inline constexpr std::uint32_t default_director_batch_page_rows = 64;
 
 inline constexpr std::uint32_t director_request_schema_version = 1;
 

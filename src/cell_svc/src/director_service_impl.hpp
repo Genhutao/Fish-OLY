@@ -45,5 +45,11 @@ Result<DirectorMemoryApplyResult> apply_director_memory_translations(
     const ApplyDirectorMemoryTranslationsCommand& command);
 Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
     const CellServiceOptions& options, const DirectorMemoryTranslationsQuery& query);
+DirectorBatchOutcome execute_batch_director(const CellServiceOptions& options,
+                                            const BatchDirectorCommand& command);
+Result<director::DirectorBatchView> read_director_batch(
+    const CellServiceOptions& options, const DirectorBatchQuery& query);
+Result<director::DirectorBatchPage> list_director_batches(
+    const CellServiceOptions& options, const DirectorListBatchesQuery& query);
 
 } // namespace oly::cell_svc::detail

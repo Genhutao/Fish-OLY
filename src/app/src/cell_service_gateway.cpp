@@ -1577,6 +1577,46 @@ CellServiceGateway::list_director_memory_translations(
     return service_->list_director_memory_translations(query);
 }
 
+// ── World-level batch director control (F5+++++) ─────────────────────────────
+
+api::CellDirectorBatchOutcome CellServiceGateway::batch_director(
+    const api::CellDirectorBatchRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::BatchDirectorCommand converted;
+    converted.scope = request.scope;
+    converted.action = request.action;
+    converted.mode = request.mode;
+    converted.step_count = request.step_count;
+    converted.sessions = request.sessions;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    return service_->batch_director(converted);
+}
+
+Result<director::DirectorBatchView> CellServiceGateway::get_director_batch(
+    const api::CellDirectorBatchReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorBatchQuery query;
+    query.scope = request.scope;
+    query.batch = request.batch;
+    query.reader = request.reader;
+    return service_->get_director_batch(query);
+}
+
+Result<director::DirectorBatchPage> CellServiceGateway::list_director_batches(
+    const api::CellDirectorBatchesRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorListBatchesQuery query;
+    query.scope = request.scope;
+    query.limit = request.limit;
+    query.after_batch = request.after_batch;
+    query.reader = request.reader;
+    return service_->list_director_batches(query);
+}
+
 // ── Subscription / entitlement ledger ──────────────────────────────────────
 
 api::CellEntitlementSubscriptionOutcome CellServiceGateway::subscribe_entitlement(

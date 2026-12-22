@@ -418,6 +418,14 @@ public:
     Result<director::DirectorMemoryTranslationPage> list_director_memory_translations(
         const DirectorMemoryTranslationsQuery& query);
 
+    // F5+++++ world-level batch director control. One signed batch command applies
+    // pause/resume/step to a bounded sorted set of sessions of one world in one
+    // transaction; reads require perm_read_world and return immutable batch evidence.
+    DirectorBatchOutcome batch_director(const BatchDirectorCommand& command);
+    Result<director::DirectorBatchView> get_director_batch(const DirectorBatchQuery& query);
+    Result<director::DirectorBatchPage> list_director_batches(
+        const DirectorListBatchesQuery& query);
+
     // F4+ subscription/entitlement ledger. Mutations issue signed command identities over
     // the deterministic per-tenant entitlement control resource; the store owns
     // subscription lifecycle, translation ordering and receipts. Permission checks reuse

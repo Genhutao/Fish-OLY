@@ -22,6 +22,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -891,6 +892,19 @@ TEST_CASE("Director HTTP without a store fails closed (director.unavailable)",
                   503, "director.unavailable");
     // Scope gates stay ahead of store availability.
     require_error(api.get(api.director_path(session), "da-reply"), 403, "insufficient_scope");
+    const std::string batch_path = "/v1/cell/worlds/" + api.world.str() +
+                                   "/timeline/director/batches";
+    bj::object batch_body{{"command", pg->next_id<CommandId>().str()}, {"action", "resume"}};
+    bj::array batch_sessions;
+    batch_sessions.push_back(bj::value{session.str()});
+    batch_body["sessions"] = std::move(batch_sessions);
+    require_error(api.post(batch_path, batch_body, "da-admin"), 503,
+                  "director.unavailable");
+    require_error(api.get(batch_path, "da-read"), 503, "director.unavailable");
+    require_error(api.get(batch_path + "/" +
+                              pg->next_id<director::DirectorBatchId>().str(),
+                          "da-read"),
+                  503, "director.unavailable");
 }
 
 TEST_CASE("Director HTTP runtime turns: tick, replay, paging and scope gates",
@@ -1577,4 +1591,247 @@ TEST_CASE("Director HTTP memory translations fail closed without a memory store"
           "pending");
     require_error(api.post(api.memory_apply_path(), bj::object{{"limit", 8}}, "da-admin"),
                   503, "memory.unavailable");
+}
+
+TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit pages",
+          "[integration][api][cell][director]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL director HTTP e2e skipped");
+    DirectorApiFixture api{*pg, true};
+    const SessionId session_a = api.seed_session(3);
+    const SessionId session_b = api.seed_session(3);
+    const SessionId session_c = api.seed_session(3);
+    const std::string batches_path = "/v1/cell/worlds/" + api.world.str() +
+                                     "/timeline/director/batches";
+    auto batch_body = [&](const char* action, const std::vector<SessionId>& sessions,
+                          const CommandId& command, const char* mode = nullptr,
+                          std::optional<std::int64_t> n = std::nullopt) {
+        bj::object body{{"action", action}, {"command", command.str()}};
+        bj::array list;
+        for (const auto& session : sessions)
+            list.push_back(bj::value{session.str()});
+        body["sessions"] = std::move(list);
+        if (mode != nullptr) body["mode"] = mode;
+        if (n.has_value()) body["n"] = *n;
+        return body;
+    };
+
+    // Scope/permission gates and request shape validation.
+    require_error(api.post(batches_path,
+                           batch_body("resume", {session_a}, pg->next_id<CommandId>()),
+                           "da-read"),
+                  403, "insufficient_scope");
+    require_error(api.post(batches_path,
+                           batch_body("resume", {session_a}, pg->next_id<CommandId>()),
+                           "da-reply"),
+                  403, "insufficient_scope");
+    require_error(api.post(batches_path,
+                           batch_body("resume", {session_a}, pg->next_id<CommandId>()),
+                           "db-admin"),
+                  403, "director.permission_denied");
+    require_error(api.get(batches_path, "da-reply"), 403, "insufficient_scope");
+    require_error(api.get(batches_path, "db-read"), 403, "director.permission_denied");
+    {
+        auto body = batch_body("resume", {session_a}, pg->next_id<CommandId>());
+        body.erase("action");
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("pause", {session_a}, pg->next_id<CommandId>());
+        body["action"] = "rate";
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("resume", {}, pg->next_id<CommandId>());
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("resume", {session_a, session_a}, pg->next_id<CommandId>());
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("resume", {}, pg->next_id<CommandId>());
+        bj::array too_many;
+        for (int i = 0; i < 33; ++i)
+            too_many.push_back(bj::value{session_a.str()});
+        body["sessions"] = std::move(too_many);
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("resume", {session_a}, pg->next_id<CommandId>());
+        body["sessions"] = bj::array{bj::value{1}};
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("resume", {}, pg->next_id<CommandId>());
+        body["sessions"] = bj::array{bj::value{std::string{"not-a-ulid"}}};
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("pause", {session_a}, pg->next_id<CommandId>());
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("pause", {session_a}, pg->next_id<CommandId>(), "running");
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("step", {session_a}, pg->next_id<CommandId>());
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+        body = batch_body("step", {session_a}, pg->next_id<CommandId>(), nullptr, 0);
+        require_error(api.post(batches_path, body, "da-admin"), 400,
+                      "director.invalid_step");
+        body = batch_body("step", {session_a}, pg->next_id<CommandId>(), nullptr, 17);
+        require_error(api.post(batches_path, body, "da-admin"), 400,
+                      "director.invalid_step");
+        body = batch_body("resume", {session_a}, pg->next_id<CommandId>());
+        body.erase("command");
+        require_error(api.post(batches_path, body, "da-admin"), 400, "validation_failed");
+    }
+    require_error(api.get(batches_path + "?limit=0", "da-read"), 400,
+                  "validation_failed");
+    require_error(api.get(batches_path + "?limit=65", "da-read"), 400,
+                  "validation_failed");
+    require_error(api.get(batches_path + "?after_batch=bogus", "da-read"), 400,
+                  "validation_failed");
+    require_error(api.get(batches_path + "/bogus", "da-read"), 400, "validation_failed");
+
+    // One batch pauses two sessions atomically in canonical order and records snapshots.
+    const CommandId pause_cmd = pg->next_id<CommandId>();
+    const auto pause_body = batch_body("pause", {session_b, session_a}, pause_cmd,
+                                       "autonomy");
+    auto first = body_at(api.post(batches_path, pause_body, "da-admin"), 201);
+    CHECK(jstr(first.at("state")) == "batched");
+    CHECK_FALSE(first.at("replayed").as_bool());
+    CHECK(jstr(first.at("tenant")) == api.tenant.str());
+    CHECK(jstr(first.at("world")) == api.world.str());
+    const auto& first_effect = first.at("effect").as_object();
+    const auto& first_batch = first_effect.at("batch").as_object();
+    const std::string first_batch_id = jstr(first_batch.at("batch_id"));
+    CHECK(jstr(first_batch.at("action")) == "pause");
+    CHECK(jstr(first_batch.at("mode")) == "paused_autonomy");
+    CHECK(first_batch.at("step_count").is_null());
+    CHECK(number(first_batch.at("session_count")) == 2);
+    CHECK(jstr(first_batch.at("actor")) == api.owner.str());
+    CHECK(jstr(first_batch.at("command")) == pause_cmd.str());
+    CHECK(number(first_batch.at("created_at_ms")) > 0);
+    const auto& first_items = first_effect.at("items").as_array();
+    REQUIRE(first_items.size() == 2);
+    for (std::size_t i = 0; i < first_items.size(); ++i) {
+        const auto& item = first_items[i].as_object();
+        CHECK(jstr(item.at("batch_id")) == first_batch_id);
+        CHECK(number(item.at("ordinal")) == static_cast<std::int64_t>(i));
+        CHECK(!jstr(item.at("command")).empty());
+        const auto& state = item.at("state").as_object();
+        CHECK(jstr(state.at("mode")) == "paused_autonomy");
+        CHECK(number(state.at("revision")) == 1);
+        CHECK(state.at("initialized").as_bool());
+        CHECK(number(state.at("steps_issued")) == 0);
+    }
+    CHECK((jstr(first_items[0].as_object().at("session")) == session_a.str() ||
+           jstr(first_items[0].as_object().at("session")) == session_b.str()));
+    CHECK(jstr(first_items[0].as_object().at("session")) !=
+          jstr(first_items[1].as_object().at("session")));
+
+    // Exact replay returns 200 and the original evidence; a different body under the
+    // same command id is an identity conflict.
+    auto replay = body_at(api.post(batches_path, pause_body, "da-admin"), 200);
+    CHECK(replay.at("replayed").as_bool());
+    CHECK(replay.at("effect") == first_effect);
+    auto conflict_body = batch_body("pause", {session_b, session_a}, pause_cmd, "full");
+    require_error(api.post(batches_path, conflict_body, "da-admin"), 409,
+                  "director.identity_conflict");
+
+    // A running target fails the whole step batch without partial state changes.
+    const CommandId bad_step_cmd = pg->next_id<CommandId>();
+    require_error(api.post(batches_path,
+                           batch_body("step", {session_a, session_b, session_c},
+                                      bad_step_cmd, nullptr, 1),
+                           "da-admin"),
+                  409, "director.not_paused");
+    auto state_a_after_fail = body_at(api.get(api.director_path(session_a), "da-read"),
+                                      200);
+    CHECK(number(director_of(state_a_after_fail).at("revision")) == 1);
+    CHECK(jstr(director_of(state_a_after_fail).at("mode")) == "paused_autonomy");
+    auto state_c = body_at(api.get(api.director_path(session_c), "da-read"), 200);
+    CHECK_FALSE(director_of(state_c).at("initialized").as_bool());
+
+    auto step = body_at(api.post(batches_path,
+                                 batch_body("step", {session_a, session_b},
+                                            pg->next_id<CommandId>(), nullptr, 2),
+                                 "da-admin"),
+                        201);
+    const auto& step_batch = effect_of(step).at("batch").as_object();
+    CHECK(jstr(step_batch.at("action")) == "step");
+    CHECK(step_batch.at("mode").is_null());
+    CHECK(number(step_batch.at("step_count")) == 2);
+    for (const auto& entry : effect_of(step).at("items").as_array()) {
+        const auto& state = entry.as_object().at("state").as_object();
+        CHECK(jstr(state.at("mode")) == "paused_autonomy");
+        CHECK(number(state.at("steps_issued")) == 2);
+        CHECK(number(state.at("revision")) == 2);
+    }
+
+    auto pause_full = body_at(api.post(batches_path,
+                                       batch_body("pause", {session_a},
+                                                  pg->next_id<CommandId>(), "full"),
+                                       "da-admin"),
+                              201);
+    CHECK(jstr(effect_of(pause_full).at("batch").as_object().at("mode")) == "paused_full");
+    auto resumed = body_at(api.post(batches_path,
+                                    batch_body("resume", {session_a},
+                                               pg->next_id<CommandId>()),
+                                    "da-admin"),
+                           201);
+    CHECK(jstr(effect_of(resumed).at("batch").as_object().at("action")) == "resume");
+    CHECK(effect_of(resumed).at("batch").as_object().at("mode").is_null());
+    CHECK(jstr(effect_of(resumed).at("items").as_array()[0].as_object().at("state")
+                   .as_object().at("mode")) == "running");
+    CHECK(number(effect_of(resumed).at("items").as_array()[0].as_object().at("state")
+                     .as_object().at("revision")) == 4);
+
+    // Running target in a mixed step batch rejects atomically; b stays paused_autonomy.
+    require_error(api.post(batches_path,
+                           batch_body("step", {session_a, session_b},
+                                      pg->next_id<CommandId>(), nullptr, 1),
+                           "da-admin"),
+                  409, "director.not_paused");
+    auto state_b = body_at(api.get(api.director_path(session_b), "da-read"), 200);
+    CHECK(jstr(director_of(state_b).at("mode")) == "paused_autonomy");
+    CHECK(number(director_of(state_b).at("steps_issued")) == 2);
+    CHECK(number(director_of(state_b).at("revision")) == 2);
+
+    const SessionId unknown_session = pg->next_id<SessionId>();
+    require_error(api.post(batches_path,
+                           batch_body("resume", {unknown_session},
+                                      pg->next_id<CommandId>()),
+                           "da-admin"),
+                  404, "director.session_not_found");
+    const SessionId sealed_session = api.seed_session(0, true);
+    require_error(api.post(batches_path,
+                           batch_body("resume", {sealed_session},
+                                      pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.session_sealed");
+
+    // Audit detail is immutable evidence and list pages by batch_id.
+    auto detail = body_at(api.get(batches_path + "/" + first_batch_id, "da-read"), 200);
+    CHECK(jstr(detail.at("state")) == "ok");
+    CHECK(detail.at("batch") == first_batch);
+    CHECK(detail.at("items") == first_effect.at("items"));
+    require_error(api.get(batches_path + "/" +
+                              pg->next_id<director::DirectorBatchId>().str(),
+                          "da-read"),
+                  404, "director.batch_not_found");
+
+    auto all = body_at(api.get(batches_path, "da-read"), 200);
+    CHECK(all.at("state").is_null() == false);
+    CHECK(jstr(all.at("state")) == "ok");
+    REQUIRE(all.at("batches").as_array().size() == 4);
+    CHECK_FALSE(all.at("truncated").as_bool());
+    std::vector<std::string> listed;
+    std::string after_batch;
+    for (int page_index = 0; page_index < 10; ++page_index) {
+        std::string target = batches_path + "?limit=1";
+        if (!after_batch.empty()) target += "&after_batch=" + after_batch;
+        auto page = body_at(api.get(target, "da-read"), 200);
+        REQUIRE(page.at("batches").as_array().size() == 1);
+        const auto id = jstr(page.at("batches").as_array()[0].as_object().at("batch_id"));
+        CHECK(std::find(listed.begin(), listed.end(), id) == listed.end());
+        listed.push_back(id);
+        after_batch = id;
+        if (!page.at("truncated").as_bool()) break;
+    }
+    CHECK(listed.size() == 4);
+
+    // Frozen world rejects new batches while read faces stay auditable.
+    api.set_lifecycle("frozen");
+    require_error(api.post(batches_path,
+                           batch_body("resume", {session_a}, pg->next_id<CommandId>()),
+                           "da-admin"),
+                  409, "director.lifecycle_denied");
+    REQUIRE(api.get(batches_path, "da-read").result_int() == 200);
+    REQUIRE(api.get(batches_path + "/" + first_batch_id, "da-read").result_int() == 200);
 }

@@ -32,6 +32,9 @@ constexpr std::string_view director_memory_translation_id_domain =
 constexpr std::string_view director_memory_id_domain = "oly.director.memory-id.v1";
 constexpr std::string_view director_memory_command_id_domain =
     "oly.director.memory-command-id.v1";
+constexpr std::string_view director_batch_id_domain = "oly.director.batch-id.v1";
+constexpr std::string_view director_batch_item_command_id_domain =
+    "oly.director.batch-item-command-id.v1";
 
 // ── Canonical byte helpers (length-framed, matching timeline/budget/world) ──
 
@@ -1177,6 +1180,211 @@ Result<void> validate_complete_director_memory_translation_request(
                !valid_director_memory_error_code(request.error_code)) {
         return unexpected(err("director.invalid_completion",
                               "blocked completion requires only a bounded error code"));
+    }
+    return {};
+}
+
+// ── World-level batch director control (F5+++++) ─────────────────────────────
+
+const char* director_batch_action_name(DirectorBatchAction action) noexcept {
+    switch (action) {
+        case DirectorBatchAction::pause: return "pause";
+        case DirectorBatchAction::resume: return "resume";
+        case DirectorBatchAction::step: return "step";
+    }
+    return "";
+}
+
+std::optional<DirectorBatchAction> director_batch_action_from_name(
+    std::string_view name) noexcept {
+    if (name == "pause") return DirectorBatchAction::pause;
+    if (name == "resume") return DirectorBatchAction::resume;
+    if (name == "step") return DirectorBatchAction::step;
+    return std::nullopt;
+}
+
+std::vector<SessionId> canonical_director_batch_sessions(
+    const std::vector<SessionId>& sessions) {
+    std::vector<SessionId> sorted = sessions;
+    std::sort(sorted.begin(), sorted.end(), [](const SessionId& a, const SessionId& b) {
+        return a.bytes() < b.bytes();
+    });
+    return sorted;
+}
+
+DirectorBatchId director_batch_id_for(const cell::CommandKey& key) {
+    return derive_director_id<DirectorBatchId>(key, director_batch_id_domain);
+}
+
+CommandId director_batch_item_command_id_for(const CommandId& batch_command,
+                                             const DirectorBatchId& batch_id,
+                                             SessionId session) {
+    Ulid::Bytes bytes{};
+    const auto& command_bytes = batch_command.bytes();
+    std::copy_n(command_bytes.begin(), 6, bytes.begin());
+    Bytes material;
+    append_text(material, director_batch_item_command_id_domain);
+    append_bytes(material, batch_id.bytes());
+    append_bytes(material, session.bytes());
+    const auto hash = sha256(material);
+    std::copy_n(hash.bytes.begin(), 10, bytes.begin() + 6);
+    return CommandId::from_bytes(bytes);
+}
+
+Result<cell::RequestDigest> digest_batch_director(const BatchDirectorRequest& request) {
+    cell::CanonicalRequest canonical{};
+    add_u64(canonical, "schema", director_request_schema_version);
+    add_id(canonical, "tenant", request.scope.tenant);
+    add_id(canonical, "world", request.scope.world);
+    add_text(canonical, "action", director_batch_action_name(request.action));
+    if (request.action == DirectorBatchAction::pause) {
+        add_text(canonical, "mode", director_mode_name(request.mode));
+    } else if (request.action == DirectorBatchAction::step) {
+        add_u64(canonical, "n", request.step_count);
+    }
+    const auto sessions = canonical_director_batch_sessions(request.sessions);
+    add_u64(canonical, "session_count", sessions.size());
+    Bytes sessions_bytes;
+    sessions_bytes.reserve(sessions.size() * 16);
+    for (const auto& session : sessions) {
+        const auto& raw = session.bytes();
+        sessions_bytes.insert(sessions_bytes.end(), raw.begin(), raw.end());
+    }
+    add_field(canonical, "sessions", std::move(sessions_bytes));
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<void> validate_batch_director_request(const BatchDirectorRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (request.sessions.empty() || request.sessions.size() > max_director_batch_sessions) {
+        return unexpected(err("director.invalid_batch",
+                              "batch sessions must contain 1..maximum unique ids"));
+    }
+    for (const auto& session : request.sessions) {
+        if (session.is_nil()) {
+            return unexpected(err("director.invalid_session",
+                                  "batch session ids must be non-nil"));
+        }
+    }
+    const auto sorted = canonical_director_batch_sessions(request.sessions);
+    for (std::size_t i = 1; i < sorted.size(); ++i) {
+        if (sorted[i] == sorted[i - 1]) {
+            return unexpected(err("director.invalid_batch",
+                                  "batch sessions must be unique"));
+        }
+    }
+    const char* action = nullptr;
+    switch (request.action) {
+        case DirectorBatchAction::pause:
+            if (!legal_director_pause_target(request.mode)) {
+                return unexpected(err("director.invalid_mode",
+                                      "batch pause mode must be paused_autonomy or "
+                                      "paused_full"));
+            }
+            action = director_action_batch_pause;
+            break;
+        case DirectorBatchAction::resume:
+            action = director_action_batch_resume;
+            break;
+        case DirectorBatchAction::step:
+            if (!valid_director_step_count(request.step_count)) {
+                return unexpected(err("director.invalid_step",
+                                      "batch step count must be in 1..16"));
+            }
+            action = director_action_batch_step;
+            break;
+        default:
+            return unexpected(err("director.invalid_action", "unsupported batch action"));
+    }
+    if (auto valid = validate_mutation(request.identity, action, request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_batch_director(request));
+}
+
+Result<void> validate_director_batch(const DirectorBatch& batch) {
+    if (auto valid = validate_director_scope(batch.scope); !valid) return valid;
+    if (batch.batch_id.is_nil() || batch.actor.is_nil() || batch.command.is_nil()) {
+        return unexpected(err("director.invalid_batch",
+                              "batch identifiers are required"));
+    }
+    if (batch.session_count == 0 || batch.session_count > max_director_batch_sessions) {
+        return unexpected(err("director.invalid_batch",
+                              "batch session count is outside 1..maximum"));
+    }
+    if (batch.created_at_ms < 0) {
+        return unexpected(err("director.invalid_batch",
+                              "batch timestamp must be non-negative"));
+    }
+    switch (batch.action) {
+        case DirectorBatchAction::pause:
+            if (!batch.mode.has_value() ||
+                !legal_director_pause_target(*batch.mode) ||
+                batch.step_count.has_value()) {
+                return unexpected(err("director.invalid_batch",
+                                      "pause batch requires a legal pause mode only"));
+            }
+            break;
+        case DirectorBatchAction::resume:
+            if (batch.mode.has_value() || batch.step_count.has_value()) {
+                return unexpected(err("director.invalid_batch",
+                                      "resume batch carries no mode or step count"));
+            }
+            break;
+        case DirectorBatchAction::step:
+            if (batch.mode.has_value() || !batch.step_count.has_value() ||
+                !valid_director_step_count(*batch.step_count)) {
+                return unexpected(err("director.invalid_batch",
+                                      "step batch requires a bounded step count only"));
+            }
+            break;
+        default:
+            return unexpected(err("director.invalid_action", "unsupported batch action"));
+    }
+    return {};
+}
+
+Result<void> validate_director_batch_item(const DirectorBatchItem& item) {
+    if (auto valid = validate_director_scope(item.scope); !valid) return valid;
+    if (item.batch_id.is_nil() || item.session.is_nil() || item.command.is_nil()) {
+        return unexpected(err("director.invalid_batch_item",
+                              "batch item identifiers are required"));
+    }
+    if (item.ordinal >= max_director_batch_sessions) {
+        return unexpected(err("director.invalid_batch_item",
+                              "batch item ordinal is out of range"));
+    }
+    if (item.state.scope != item.scope || item.state.session != item.session) {
+        return unexpected(err("director.invalid_batch_item",
+                              "batch item state does not match its scope/session"));
+    }
+    if (!item.state.initialized) {
+        return unexpected(err("director.invalid_batch_item",
+                              "batch item state must be initialized"));
+    }
+    return validate_director_state(item.state);
+}
+
+Result<void> validate_get_director_batch_request(const GetDirectorBatchRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (request.batch.is_nil()) {
+        return unexpected(err("director.invalid_batch", "batch id is required"));
+    }
+    return validate_reader(request.reader);
+}
+
+Result<void> validate_list_director_batches_request(
+    const ListDirectorBatchesRequest& request) {
+    if (auto valid = validate_director_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_reader(request.reader); !valid) return valid;
+    if (request.limit == 0 || request.limit > max_director_batch_page_rows) {
+        return unexpected(err("director.invalid_page",
+                              "batch page limit is outside 1..maximum"));
+    }
+    if (request.after_batch.has_value() && request.after_batch->is_nil()) {
+        return unexpected(err("director.invalid_cursor",
+                              "cursor must be a non-nil batch id"));
     }
     return {};
 }

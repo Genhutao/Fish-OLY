@@ -88,6 +88,14 @@ public:
     Result<director::DirectorMemoryTranslationCompletion> complete_memory_translation(
         const director::CompleteDirectorMemoryTranslationRequest& request) override;
 
+    // ── World-level batch control (F5+++++) ──────────────────────────────────
+    Result<director::DirectorBatchResult> batch(
+        const director::BatchDirectorRequest& request) override;
+    Result<director::DirectorBatchView> get_batch(
+        const director::GetDirectorBatchRequest& request) override;
+    Result<director::DirectorBatchPage> list_batches(
+        const director::ListDirectorBatchesRequest& request) override;
+
 private:
     struct Impl;
     explicit PostgresDirectorStore(std::unique_ptr<Impl> impl);

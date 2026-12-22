@@ -73,6 +73,16 @@ public:
         const PrepareDirectorMemoryTranslationsRequest& request) = 0;
     virtual Result<DirectorMemoryTranslationCompletion> complete_memory_translation(
         const CompleteDirectorMemoryTranslationRequest& request) = 0;
+
+    // ── World-level batch control (F5+++++) ──────────────────────────────────
+    // One signed batch command applies one action to an explicit bounded session set
+    // of one world in a single transaction; each target mutates its existing head and
+    // gets an immutable per-session outcome snapshot in the batch receipt. Replays
+    // return the original snapshots without re-applying. Reads require perm_read_world.
+    virtual Result<DirectorBatchResult> batch(const BatchDirectorRequest& request) = 0;
+    virtual Result<DirectorBatchView> get_batch(const GetDirectorBatchRequest& request) = 0;
+    virtual Result<DirectorBatchPage> list_batches(
+        const ListDirectorBatchesRequest& request) = 0;
 };
 
 } // namespace oly::director

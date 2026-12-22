@@ -30,6 +30,8 @@ using DirectorAckOutcome = std::variant<director::AckDirectorResult,
 using DirectorInjectionRecallOutcome = std::variant<director::DirectorInjectionRecallResult,
                                                    cell::NotCommitted,
                                                    cell::UnknownCommit>;
+using DirectorBatchOutcome = std::variant<director::DirectorBatchResult,
+                                          cell::NotCommitted, cell::UnknownCommit>;
 
 // ── Commands ────────────────────────────────────────────────────────────────
 
@@ -218,6 +220,30 @@ struct DirectorMemoryApplyResult {
     std::size_t blocked{};
     std::size_t unknown{};
     bool truncated{};
+};
+
+// ── F5+++++ world-level batch director control ─────────────────────────────
+struct BatchDirectorCommand {
+    director::DirectorScope scope;
+    director::DirectorBatchAction action{director::DirectorBatchAction::pause};
+    director::DirectorMode mode{director::DirectorMode::paused_autonomy};
+    std::uint32_t step_count{};
+    std::vector<SessionId> sessions;
+    PrincipalId actor;
+    CommandId command;
+};
+
+struct DirectorBatchQuery {
+    director::DirectorScope scope;
+    director::DirectorBatchId batch;
+    PrincipalId reader;
+};
+
+struct DirectorListBatchesQuery {
+    director::DirectorScope scope;
+    std::uint32_t limit{director::default_director_batch_page_rows};
+    std::optional<director::DirectorBatchId> after_batch;
+    PrincipalId reader;
 };
 
 } // namespace oly::cell_svc
