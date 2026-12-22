@@ -22,6 +22,8 @@ TimelineCutpointOutcome execute_pin_timeline_cutpoint(
     const CellServiceOptions& options, const PinTimelineCutpointCommand& command);
 TimelineCutpointOutcome execute_release_timeline_cutpoint(
     const CellServiceOptions& options, const ReleaseTimelineCutpointCommand& command);
+TimelineReapOutcome execute_reap_timeline_cutpoints(
+    const CellServiceOptions& options, const ReapTimelineCutpointsCommand& command);
 
 Result<timeline::TimelineNode> read_timeline_node(const CellServiceOptions& options,
                                                   const TimelineGetNodeQuery& query);

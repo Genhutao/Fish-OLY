@@ -38,6 +38,7 @@ inline constexpr const char* timeline_action_rollback = "timeline.session.rollba
 inline constexpr const char* timeline_action_checkpoint = "timeline.cutpoint.create";
 inline constexpr const char* timeline_action_pin = "timeline.cutpoint.pin";
 inline constexpr const char* timeline_action_release = "timeline.cutpoint.release";
+inline constexpr const char* timeline_action_reap = "timeline.cutpoint.reap";
 
 // ── Vocabulary ───────────────────────────────────────────────────────────────
 
@@ -46,6 +47,14 @@ inline constexpr const char* timeline_action_release = "timeline.cutpoint.releas
 enum class TimelineNodeState : std::uint8_t { active = 1, sandbox = 2, sealed = 3 };
 const char* timeline_node_state_name(TimelineNodeState state) noexcept;
 std::optional<TimelineNodeState> timeline_node_state_from_name(std::string_view name) noexcept;
+
+// Derived cutpoint retention state: pinned wins while any unreleased, unexpired pin
+// protects the cutpoint; otherwise an elapsed retention window makes it expired (hidden
+// from default listings, never deleted or rewritten).
+enum class TimelineCutpointState : std::uint8_t { active = 1, pinned = 2, expired = 3 };
+const char* timeline_cutpoint_state_name(TimelineCutpointState state) noexcept;
+std::optional<TimelineCutpointState> timeline_cutpoint_state_from_name(
+    std::string_view name) noexcept;
 
 // ── Stored rows and views ────────────────────────────────────────────────────
 
@@ -86,7 +95,11 @@ struct TimelineCutpoint {
     SessionId canon;
     std::uint32_t schema_version{timeline_cut_digest_version};
     ContentId digest;
+    // Active pins only: unreleased pins whose own expiry has not elapsed at read time.
     std::uint64_t pin_count{};
+    std::uint64_t retention_ms{};
+    std::optional<std::int64_t> expires_at_ms;
+    TimelineCutpointState state{TimelineCutpointState::active};
     std::int64_t created_at_ms{};
 
     friend bool operator==(const TimelineCutpoint&, const TimelineCutpoint&) = default;
@@ -167,6 +180,9 @@ struct CreateTimelineCutpointRequest {
     SessionId canon;
     std::uint32_t schema_version{timeline_cut_digest_version};
     std::string reason;
+    // 0 disables expiry; otherwise the cutpoint expires after this window unless an
+    // active pin still protects it. Omitted in the digest when zero (old receipts replay).
+    std::uint64_t retention_ms{};
     cell::CommandIdentity identity;
     cell::RequestDigest digest;
 };
@@ -175,6 +191,9 @@ struct PinTimelineCutpointRequest {
     TimelineScope scope;
     TimelineCutId cut;
     std::string reason;
+    // 0 disables expiry; otherwise the pin stops protecting the cutpoint after this
+    // window (one-way release still available). Omitted in the digest when zero.
+    std::uint64_t retention_ms{};
     cell::CommandIdentity identity;
     cell::RequestDigest digest;
 };
@@ -183,6 +202,16 @@ struct ReleaseTimelineCutpointRequest {
     TimelineScope scope;
     TimelineCutId cut;
     TimelinePinId pin;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+// Bounded maintenance command: releases due expired pins in the scope so the derived
+// unreleased-pin index reclaims their entries. Cutpoints are never deleted; the result
+// also reports a bounded count of currently expired unpinned cutpoints for observability.
+struct ReapTimelineCutpointsRequest {
+    TimelineScope scope;
+    std::uint32_t limit{default_timeline_reap_limit};
     cell::CommandIdentity identity;
     cell::RequestDigest digest;
 };
@@ -201,6 +230,12 @@ struct TimelineDiscardResult {
 
 struct TimelineCutpointResult {
     TimelineCutpoint cutpoint;
+    bool replayed{};
+};
+
+struct ReapTimelineCutpointsResult {
+    std::uint64_t released_pins{};
+    std::uint64_t expired_cutpoints{};
     bool replayed{};
 };
 
@@ -236,6 +271,9 @@ struct GetTimelineCutpointRequest {
 struct ListTimelineCutpointsRequest {
     TimelineScope scope;
     std::optional<SessionId> session;
+    // Default listings hide retention-expired (unpinned) cutpoints; expired rows remain
+    // readable by id and through explicit include_expired audit listings.
+    bool include_expired{false};
     std::uint32_t limit{max_timeline_cutpoint_page};
     std::optional<TimelineCutId> after_cut;
     PrincipalId reader;
@@ -264,6 +302,8 @@ Result<cell::RequestDigest> digest_pin_timeline_cutpoint(
     const PinTimelineCutpointRequest& request);
 Result<cell::RequestDigest> digest_release_timeline_cutpoint(
     const ReleaseTimelineCutpointRequest& request);
+Result<cell::RequestDigest> digest_reap_timeline_cutpoints(
+    const ReapTimelineCutpointsRequest& request);
 
 // ── Validation and pure algebra ─────────────────────────────────────────────
 
@@ -283,6 +323,9 @@ Result<void> validate_pin_timeline_cutpoint_request(
     const PinTimelineCutpointRequest& request);
 Result<void> validate_release_timeline_cutpoint_request(
     const ReleaseTimelineCutpointRequest& request);
+Result<void> validate_reap_timeline_cutpoints_request(
+    const ReapTimelineCutpointsRequest& request);
+Result<void> validate_timeline_retention_window(std::uint64_t retention_ms);
 Result<void> validate_list_timeline_nodes_request(
     const ListTimelineNodesRequest& request);
 Result<void> validate_list_timeline_cutpoints_request(
@@ -294,6 +337,12 @@ Result<void> validate_timeline_command_identity(const cell::CommandIdentity& ide
                                                std::string_view expected_action,
                                                cell::TenantId tenant,
                                                PrincipalId expected_actor);
+
+// Derived state for one cutpoint given its active (unreleased, unexpired) pin count and
+// optional expiry against the authoritative clock.
+TimelineCutpointState timeline_cutpoint_state_for(std::uint64_t active_pins,
+                                                  std::optional<std::int64_t> expires_at_ms,
+                                                  std::int64_t now_ms) noexcept;
 
 // Strictly increasing committed watermark: a new command may only advance it. Repeating
 // the current value with a new command is rejected; only same-command-same-digest replay

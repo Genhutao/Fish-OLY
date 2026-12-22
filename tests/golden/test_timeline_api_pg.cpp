@@ -21,7 +21,9 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
@@ -1080,6 +1082,168 @@ TEST_CASE("F5 memory ancestor visibility over the persisted timeline graph",
     require_error(api.get(recall_path(pg->next_id<SessionId>(), "q=secret&include_ancestors=1"),
                           "tl-read"),
                   404, "timeline.session_not_found");
+}
+
+TEST_CASE("F5 timeline HTTP retention: expired cutpoints hidden, pins reclaimed",
+          "[integration][api][cell][timeline]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL timeline HTTP e2e skipped");
+    TimelineApiFixture api{*pg, true, false};
+
+    const SessionId root = pg->next_id<SessionId>();
+    body_at(api.post(api.sessions_path(),
+                     api.register_body(root, api.canon, pg->next_id<CommandId>()), "tl-admin"),
+            201);
+    body_at(api.post(api.session_sub(root, "advance"),
+                     TimelineApiFixture::advance_body(5, pg->next_id<CommandId>()), "tl-reply"),
+            200);
+
+    auto cut_body = [&](std::uint64_t seq, const CommandId& command, std::uint64_t retention) {
+        bj::object body = api.cutpoint_body(root, seq, api.canon, command, 1u, "retention");
+        body["retention_ms"] = retention;
+        return body;
+    };
+    auto pin_body = [&](const CommandId& command, std::uint64_t retention) {
+        bj::object body = TimelineApiFixture::pin_body(command, "extend");
+        body["retention_ms"] = retention;
+        return body;
+    };
+
+    // Invalid retention windows are rejected at the HTTP edge.
+    require_error(api.post(api.cutpoints_path(),
+                           cut_body(1, pg->next_id<CommandId>(), 99), "tl-admin"),
+                  400, "timeline.invalid_retention");
+    require_error(api.post(api.cutpoints_path(),
+                           cut_body(1, pg->next_id<CommandId>(),
+                                    timeline::max_timeline_retention_ms + 1),
+                           "tl-admin"),
+                  400, "timeline.invalid_retention");
+
+    // A: 200 ms retention. Its creation pin shares the window.
+    const auto created_a =
+        body_at(api.post(api.cutpoints_path(),
+                         cut_body(1, pg->next_id<CommandId>(), 200), "tl-admin"),
+                201);
+    const auto& effect_a = effect_of(created_a);
+    CHECK(jstr(effect_a.at("state")) == "pinned");
+    CHECK(number(effect_a.at("retention_ms")) == 200);
+    CHECK(number(effect_a.at("expires_at_ms")) ==
+          number(effect_a.at("created_at_ms")) + 200);
+    const auto cut_a = timeline::TimelineCutId::from_string(jstr(effect_a.at("cut_id")));
+    REQUIRE(cut_a.has_value());
+
+    // B: 200 ms retention plus an explicit 400 ms pin keeps it pinned after expiry.
+    const auto created_b =
+        body_at(api.post(api.cutpoints_path(),
+                         cut_body(2, pg->next_id<CommandId>(), 200), "tl-admin"),
+                201);
+    const auto cut_b = timeline::TimelineCutId::from_string(
+        jstr(effect_of(created_b).at("cut_id")));
+    REQUIRE(cut_b.has_value());
+    require_error(api.post(api.cutpoint_pins_path(*cut_b),
+                           pin_body(pg->next_id<CommandId>(), 99), "tl-admin"),
+                  400, "timeline.invalid_retention");
+    const auto pinned_b =
+        body_at(api.post(api.cutpoint_pins_path(*cut_b),
+                         pin_body(pg->next_id<CommandId>(), 400), "tl-admin"),
+                200);
+    CHECK(number(effect_of(pinned_b).at("pin_count")) == 2);
+    CHECK(jstr(effect_of(pinned_b).at("state")) == "pinned");
+
+    require_error(api.get(api.cutpoints_path() + "?include_expired=2", "tl-read"), 400,
+                  "validation_failed");
+    const auto before = body_at(api.get(api.cutpoints_path(), "tl-read"), 200);
+    REQUIRE(before.at("cutpoints").as_array().size() == 2);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(320));
+
+    const auto got_a = body_at(api.get(api.cutpoint_path(*cut_a), "tl-read"), 200);
+    CHECK(jstr(got_a.at("cutpoint").as_object().at("state")) == "expired");
+    CHECK(number(got_a.at("cutpoint").as_object().at("pin_count")) == 0);
+    const auto got_b = body_at(api.get(api.cutpoint_path(*cut_b), "tl-read"), 200);
+    CHECK(jstr(got_b.at("cutpoint").as_object().at("state")) == "pinned");
+    CHECK(number(got_b.at("cutpoint").as_object().at("pin_count")) == 1);
+
+    // Default listing hides expired A; explicit audit listing returns both with state.
+    const auto visible = body_at(api.get(api.cutpoints_path(), "tl-read"), 200);
+    REQUIRE(visible.at("cutpoints").as_array().size() == 1);
+    CHECK(jstr(visible.at("cutpoints").as_array()[0].as_object().at("cut_id")) ==
+          cut_b->str());
+    const auto audit = body_at(api.get(api.cutpoints_path() + "?include_expired=1", "tl-read"),
+                               200);
+    REQUIRE(audit.at("cutpoints").as_array().size() == 2);
+    CHECK(jstr(audit.at("cutpoints").as_array()[1].as_object().at("state")) == "expired");
+
+    // Expired cutpoints cannot be revived by a new pin.
+    require_error(api.post(api.cutpoint_pins_path(*cut_a),
+                           pin_body(pg->next_id<CommandId>(), 500), "tl-admin"),
+                  409, "timeline.cutpoint_expired");
+
+    // Reap is admin-only, bounded and idempotent; it releases due pins, not cutpoints.
+    require_error(api.post(api.cutpoints_path() + "/reap",
+                           bj::object{{"command", pg->next_id<CommandId>().str()}},
+                           "tl-reply"),
+                  403, "insufficient_scope");
+    require_error(api.post(api.cutpoints_path() + "/reap",
+                           bj::object{{"command", pg->next_id<CommandId>().str()},
+                                      {"limit", 0}},
+                           "tl-admin"),
+                  400, "validation_failed");
+    require_error(api.post(api.cutpoints_path() + "/reap",
+                           bj::object{{"command", pg->next_id<CommandId>().str()},
+                                      {"limit", 257}},
+                           "tl-admin"),
+                  400, "validation_failed");
+    const CommandId reap_command = pg->next_id<CommandId>();
+    const auto reap_body =
+        bj::object{{"command", reap_command.str()}, {"limit", 8}};
+    const auto reaped =
+        body_at(api.post(api.cutpoints_path() + "/reap", reap_body, "tl-admin"), 201);
+    CHECK(jstr(reaped.at("state")) == "reaped");
+    CHECK_FALSE(reaped.at("replayed").as_bool());
+    CHECK(number(effect_of(reaped).at("released_pins")) == 2);
+    CHECK(number(effect_of(reaped).at("expired_cutpoints")) == 1);
+    const auto replayed =
+        body_at(api.post(api.cutpoints_path() + "/reap", reap_body, "tl-admin"), 200);
+    CHECK(replayed.at("replayed").as_bool());
+    CHECK(number(effect_of(replayed).at("released_pins")) == 2);
+    CHECK(number(effect_of(replayed).at("expired_cutpoints")) == 1);
+    const auto second_reap =
+        body_at(api.post(api.cutpoints_path() + "/reap",
+                         bj::object{{"command", pg->next_id<CommandId>().str()}},
+                         "tl-admin"),
+                201);
+    CHECK(number(effect_of(second_reap).at("released_pins")) == 0);
+    CHECK(number(effect_of(second_reap).at("expired_cutpoints")) == 1);
+
+    // After B's explicit pin window elapses, B expires too and the final pin is released;
+    // both cutpoint rows remain stored.
+    std::this_thread::sleep_for(std::chrono::milliseconds(420));
+    const auto got_b_expired = body_at(api.get(api.cutpoint_path(*cut_b), "tl-read"), 200);
+    CHECK(jstr(got_b_expired.at("cutpoint").as_object().at("state")) == "expired");
+    const auto final_reap =
+        body_at(api.post(api.cutpoints_path() + "/reap",
+                         bj::object{{"command", pg->next_id<CommandId>().str()}},
+                         "tl-admin"),
+                201);
+    CHECK(number(effect_of(final_reap).at("released_pins")) == 1);
+    CHECK(number(effect_of(final_reap).at("expired_cutpoints")) == 2);
+    world_pg::Args scope_args;
+    scope_args.id(api.tenant);
+    scope_args.id(api.world);
+    CHECK(world_pg::count_rows(pg->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cutpoints "
+                               "WHERE tenant_id = $1 AND world_id = $2",
+                               scope_args) == 2);
+    CHECK(world_pg::count_rows(pg->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cut_pins "
+                               "WHERE tenant_id = $1 AND world_id = $2",
+                               scope_args) == 3);
+    CHECK(world_pg::count_rows(pg->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cut_pins "
+                               "WHERE tenant_id = $1 AND world_id = $2 "
+                               "AND released_at_ms IS NOT NULL",
+                               scope_args) == 3);
 }
 
 TEST_CASE("F5 timeline HTTP without a store fails closed (timeline.unavailable)",

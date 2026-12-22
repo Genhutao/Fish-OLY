@@ -59,6 +59,8 @@ public:
         const timeline::PinTimelineCutpointRequest& request) override;
     Result<timeline::TimelineCutpointResult> release_cutpoint(
         const timeline::ReleaseTimelineCutpointRequest& request) override;
+    Result<timeline::ReapTimelineCutpointsResult> reap_cutpoints(
+        const timeline::ReapTimelineCutpointsRequest& request) override;
 
     // Bounded read faces. The reader must be authenticated (non-nil); this slice keeps
     // access control in the API service-token scope and has no resource-level ACL.

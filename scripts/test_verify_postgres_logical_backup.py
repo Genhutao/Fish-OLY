@@ -50,6 +50,7 @@ EXPECTED_MIGRATIONS = [
     [29, '0029_director_batches'],
     [30, '0030_budget_reservation_expiry'],
     [31, '0031_scene_message_governance'],
+    [32, '0032_timeline_retention'],
 ]
 
 
@@ -1191,7 +1192,7 @@ class RealDrillTests(unittest.TestCase):
         self.assertNotEqual(altered['schema_sha256'], report['verified']['schema_sha256'])
         with self.assertRaisesRegex(b.DrillError, 'tables, sequences, schema_sha256'):
             b.compare(report['verified'], altered)
-        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=31;")
+        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=32;")
         with b.Snapshot(tools, target_env) as changed:
             with self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(changed, report['verified']['migrations'])

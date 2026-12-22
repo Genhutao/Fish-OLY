@@ -405,20 +405,42 @@ constexpr const char* kNodeColumns =
     "tenant_id, world_id, session_id, parent_session_id, fork_offset, canon_session_id, "
     "committed_seq, depth, sandbox, sealed_at_ms, revision, created_at_ms, updated_at_ms";
 
-constexpr const char* kCutpointColumns =
-    "c.cut_id, c.tenant_id, c.world_id, c.session_id, c.cut_seq, c.canon_session_id, "
-    "c.schema_version, c.digest, c.created_at_ms, "
-    "(SELECT count(*) FROM oly_cell.lineage_cut_pins p WHERE p.cut_id = c.cut_id "
-    "AND p.released_at_ms IS NULL)";
+std::string cutpoint_columns(const std::string& now_ref) {
+    return "c.cut_id, c.tenant_id, c.world_id, c.session_id, c.cut_seq, c.canon_session_id, "
+           "c.schema_version, c.digest, c.created_at_ms, c.retention_ms, c.expires_at_ms, "
+           "(SELECT count(*) FROM oly_cell.lineage_cut_pins p WHERE p.cut_id = c.cut_id "
+           "AND p.released_at_ms IS NULL AND "
+           "(p.expires_at_ms IS NULL OR p.expires_at_ms > " + now_ref + "))";
+}
 
 constexpr const char* kPinColumns =
-    "pin_id, tenant_id, world_id, cut_id, created_at_ms, released_at_ms";
+    "pin_id, tenant_id, world_id, cut_id, created_at_ms, released_at_ms, retention_ms, "
+    "expires_at_ms";
 
 // Receipt result kinds. `session` carries the branch id, `cutpoint` the cut id and
 // `sealed.<n>` the sealed-node count of one discard (append-only audit outcome).
 constexpr const char* kReceiptSession = "session";
 constexpr const char* kReceiptCutpoint = "cutpoint";
 constexpr const char* kReceiptSealedPrefix = "sealed.";
+constexpr const char* kReceiptReapedPrefix = "reaped.";
+
+bool parse_u64_component(std::string_view text, std::uint64_t& value) {
+    if (text.empty()) return false;
+    value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
+bool parse_reaped_receipt(std::string_view kind, std::uint64_t& released,
+                          std::uint64_t& expired) {
+    const std::string_view prefix{kReceiptReapedPrefix};
+    if (kind.size() <= prefix.size() || kind.substr(0, prefix.size()) != prefix) return false;
+    const auto body = kind.substr(prefix.size());
+    const auto dot = body.find('.');
+    if (dot == std::string_view::npos) return false;
+    return parse_u64_component(body.substr(0, dot), released) &&
+           parse_u64_component(body.substr(dot + 1), expired);
+}
 
 std::optional<std::uint64_t> parse_receipt_suffix(std::string_view kind,
                                                   std::string_view prefix) {
@@ -461,7 +483,7 @@ Result<TimelineNode> node_row(PGresult* rows, int row) {
     return node;
 }
 
-Result<TimelineCutpoint> cutpoint_row(PGresult* rows, int row) {
+Result<TimelineCutpoint> cutpoint_row(PGresult* rows, int row, std::int64_t now_ms) {
     const auto cut_id = id_at<TimelineCutId>(rows, row, 0);
     const auto tenant = id_at<cell::TenantId>(rows, row, 1);
     const auto world = id_at<world::WorldId>(rows, row, 2);
@@ -481,7 +503,10 @@ Result<TimelineCutpoint> cutpoint_row(PGresult* rows, int row) {
     cut.schema_version = static_cast<std::uint32_t>(u64_at(rows, row, 6));
     cut.digest = *digest;
     cut.created_at_ms = i64_at(rows, row, 8);
-    cut.pin_count = u64_at(rows, row, 9);
+    cut.retention_ms = u64_at(rows, row, 9);
+    cut.expires_at_ms = optional_i64_at(rows, row, 10);
+    cut.pin_count = u64_at(rows, row, 11);
+    cut.state = timeline_cutpoint_state_for(cut.pin_count, cut.expires_at_ms, now_ms);
     return cut;
 }
 
@@ -492,6 +517,8 @@ struct StoredPin {
     TimelineCutId cut;
     std::int64_t created_at_ms{};
     std::optional<std::int64_t> released_at_ms;
+    std::uint64_t retention_ms{};
+    std::optional<std::int64_t> expires_at_ms;
 };
 
 Result<StoredPin> pin_row(PGresult* rows, int row) {
@@ -509,6 +536,8 @@ Result<StoredPin> pin_row(PGresult* rows, int row) {
     pin.cut = *cut;
     pin.created_at_ms = i64_at(rows, row, 4);
     pin.released_at_ms = optional_i64_at(rows, row, 5);
+    pin.retention_ms = u64_at(rows, row, 6);
+    pin.expires_at_ms = optional_i64_at(rows, row, 7);
     return pin;
 }
 
@@ -638,13 +667,15 @@ Result<std::optional<TimelineNode>> load_node(Sql& sql, const TimelineScope& sco
 }
 
 Result<std::optional<TimelineCutpoint>> load_cutpoint(Sql& sql, const TimelineScope& scope,
-                                                      TimelineCutId cut, bool lock) {
+                                                      TimelineCutId cut, bool lock,
+                                                      std::int64_t now_ms) {
     Params params;
     params.add_id(scope.tenant);
     params.add_id(scope.world);
     params.add_id(cut);
+    params.add_i64(now_ms);
     std::string statement = "SELECT ";
-    statement += kCutpointColumns;
+    statement += cutpoint_columns("$4");
     statement +=
         " FROM oly_cell.lineage_cutpoints c WHERE c.tenant_id = $1 AND c.world_id = $2 "
         "AND c.cut_id = $3";
@@ -654,7 +685,7 @@ Result<std::optional<TimelineCutpoint>> load_cutpoint(Sql& sql, const TimelineSc
     const int found = PQntuples(rows->get());
     if (found == 0) return std::optional<TimelineCutpoint>{};
     if (found != 1) return unexpected(storage_corruption("cutpoint identity"));
-    auto parsed = cutpoint_row(rows->get(), 0);
+    auto parsed = cutpoint_row(rows->get(), 0, now_ms);
     if (!parsed) return unexpected(parsed.error());
     return std::optional<TimelineCutpoint>{std::move(*parsed)};
 }
@@ -753,10 +784,14 @@ Result<void> insert_cutpoint_row(Sql& sql, const TimelineScope& scope,
     params.add_i64(static_cast<std::int64_t>(cut.schema_version));
     params.add_content_id(cut.digest);
     params.add_i64(cut.created_at_ms);
+    params.add_u64(cut.retention_ms);
+    if (cut.expires_at_ms) params.add_i64(*cut.expires_at_ms);
+    else params.add_null();
     auto inserted = sql.run(
         "INSERT INTO oly_cell.lineage_cutpoints "
         "(cut_id, tenant_id, world_id, session_id, cut_seq, canon_session_id, "
-        "schema_version, digest, created_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) "
+        "schema_version, digest, created_at_ms, retention_ms, expires_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) "
         "ON CONFLICT (cut_id) DO NOTHING",
         params, "cutpoint.insert");
     if (!inserted) return unexpected(inserted.error());
@@ -768,16 +803,22 @@ Result<void> insert_cutpoint_row(Sql& sql, const TimelineScope& scope,
 }
 
 Result<void> insert_pin_row(Sql& sql, const TimelineScope& scope, TimelinePinId pin,
-                            TimelineCutId cut, std::int64_t at_ms) {
+                            TimelineCutId cut, std::int64_t at_ms,
+                            std::uint64_t retention_ms,
+                            std::optional<std::int64_t> expires_at_ms) {
     Params params;
     params.add_id(pin);
     params.add_id(scope.tenant);
     params.add_id(scope.world);
     params.add_id(cut);
     params.add_i64(at_ms);
+    params.add_u64(retention_ms);
+    if (expires_at_ms) params.add_i64(*expires_at_ms);
+    else params.add_null();
     auto inserted = sql.run(
         "INSERT INTO oly_cell.lineage_cut_pins "
-        "(pin_id, tenant_id, world_id, cut_id, created_at_ms) VALUES ($1,$2,$3,$4,$5) "
+        "(pin_id, tenant_id, world_id, cut_id, created_at_ms, retention_ms, expires_at_ms) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7) "
         "ON CONFLICT (pin_id) DO NOTHING",
         params, "pin.insert");
     if (!inserted) return unexpected(inserted.error());
@@ -1296,7 +1337,7 @@ struct PostgresTimelineStore::Impl {
                 auto cut = receipt_cutpoint(**existing);
                 if (!cut) return unexpected(cut.error());
                 auto replayed_cut = require_present(
-                    load_cutpoint(sql, request.scope, *cut, false),
+                    load_cutpoint(sql, request.scope, *cut, false, now),
                     replay_unavailable());
                 if (!replayed_cut) return unexpected(replayed_cut.error());
                 TimelineCutpointResult replayed;
@@ -1330,12 +1371,24 @@ struct PostgresTimelineStore::Impl {
             cut.schema_version = request.schema_version;
             cut.digest = *digest;
             cut.created_at_ms = now;
+            cut.retention_ms = request.retention_ms;
+            if (request.retention_ms > 0) {
+                const auto window = static_cast<std::int64_t>(request.retention_ms);
+                if (now > std::numeric_limits<std::int64_t>::max() - window) {
+                    return unexpected(err("timeline.amount_overflow",
+                                          "cutpoint retention expiry overflows the clock"));
+                }
+                cut.expires_at_ms = now + window;
+            }
             auto inserted_cut = insert_cutpoint_row(sql, request.scope, cut);
             if (!inserted_cut) return unexpected(inserted_cut.error());
             const TimelinePinId pin = timeline_pin_id_for(request.identity.key);
-            auto inserted_pin = insert_pin_row(sql, request.scope, pin, cut.cut_id, now);
+            // The creation pin shares the cutpoint's retention window: it protects the
+            // cutpoint until that window elapses (or explicit release), then both expire.
+            auto inserted_pin = insert_pin_row(sql, request.scope, pin, cut.cut_id, now,
+                                               request.retention_ms, cut.expires_at_ms);
             if (!inserted_pin) return unexpected(inserted_pin.error());
-            auto saved = require_present(load_cutpoint(sql, request.scope, cut.cut_id, false),
+            auto saved = require_present(load_cutpoint(sql, request.scope, cut.cut_id, false, now),
                                          storage_corruption("cutpoint after create"));
             if (!saved) return unexpected(saved.error());
             auto receipt = write_receipt(sql, request.scope.tenant,
@@ -1364,7 +1417,7 @@ struct PostgresTimelineStore::Impl {
                 auto cut = receipt_cutpoint(**existing);
                 if (!cut) return unexpected(cut.error());
                 auto replayed_cut = require_present(
-                    load_cutpoint(sql, request.scope, *cut, false),
+                    load_cutpoint(sql, request.scope, *cut, false, now),
                     replay_unavailable());
                 if (!replayed_cut) return unexpected(replayed_cut.error());
                 TimelineCutpointResult replayed;
@@ -1372,15 +1425,29 @@ struct PostgresTimelineStore::Impl {
                 replayed.replayed = true;
                 return replayed;
             }
-            auto cut = require_present(load_cutpoint(sql, request.scope, request.cut, true),
+            auto cut = require_present(load_cutpoint(sql, request.scope, request.cut, true, now),
                                        err("timeline.cutpoint_not_found",
                                            "timeline cutpoint does not exist"));
             if (!cut) return unexpected(cut.error());
+            if (cut->state == TimelineCutpointState::expired) {
+                return unexpected(err("timeline.cutpoint_expired",
+                                      "expired cutpoints cannot be revived by a new pin"));
+            }
+            std::optional<std::int64_t> pin_expires;
+            if (request.retention_ms > 0) {
+                const auto window = static_cast<std::int64_t>(request.retention_ms);
+                if (now > std::numeric_limits<std::int64_t>::max() - window) {
+                    return unexpected(err("timeline.amount_overflow",
+                                          "pin retention expiry overflows the clock"));
+                }
+                pin_expires = now + window;
+            }
             const TimelinePinId pin = timeline_pin_id_for(request.identity.key);
-            auto inserted_pin = insert_pin_row(sql, request.scope, pin, request.cut, now);
+            auto inserted_pin = insert_pin_row(sql, request.scope, pin, request.cut, now,
+                                               request.retention_ms, pin_expires);
             if (!inserted_pin) return unexpected(inserted_pin.error());
             auto saved = require_present(
-                load_cutpoint(sql, request.scope, request.cut, false),
+                load_cutpoint(sql, request.scope, request.cut, false, now),
                 storage_corruption("cutpoint after pin"));
             if (!saved) return unexpected(saved.error());
             auto receipt = write_receipt(sql, request.scope.tenant,
@@ -1410,7 +1477,7 @@ struct PostgresTimelineStore::Impl {
                 auto cut = receipt_cutpoint(**existing);
                 if (!cut) return unexpected(cut.error());
                 auto replayed_cut = require_present(
-                    load_cutpoint(sql, request.scope, *cut, false),
+                    load_cutpoint(sql, request.scope, *cut, false, now),
                     replay_unavailable());
                 if (!replayed_cut) return unexpected(replayed_cut.error());
                 TimelineCutpointResult replayed;
@@ -1418,7 +1485,7 @@ struct PostgresTimelineStore::Impl {
                 replayed.replayed = true;
                 return replayed;
             }
-            auto cut = require_present(load_cutpoint(sql, request.scope, request.cut, true),
+            auto cut = require_present(load_cutpoint(sql, request.scope, request.cut, true, now),
                                        err("timeline.cutpoint_not_found",
                                            "timeline cutpoint does not exist"));
             if (!cut) return unexpected(cut.error());
@@ -1447,7 +1514,7 @@ struct PostgresTimelineStore::Impl {
                                       "the retention pin was already released"));
             }
             auto saved = require_present(
-                load_cutpoint(sql, request.scope, request.cut, false),
+                load_cutpoint(sql, request.scope, request.cut, false, now),
                 storage_corruption("cutpoint after release"));
             if (!saved) return unexpected(saved.error());
             auto receipt = write_receipt(sql, request.scope.tenant,
@@ -1457,6 +1524,91 @@ struct PostgresTimelineStore::Impl {
             if (!receipt) return unexpected(receipt.error());
             TimelineCutpointResult result;
             result.cutpoint = std::move(*saved);
+            result.replayed = false;
+            return result;
+        });
+    }
+
+    Result<ReapTimelineCutpointsResult> reap_cutpoints(
+        const ReapTimelineCutpointsRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(
+            sql, [&](std::int64_t now) -> Result<ReapTimelineCutpointsResult> {
+            auto existing = lookup_receipt(sql, request.scope.tenant,
+                                           request.identity.key.command,
+                                           timeline_action_reap, request.digest);
+            if (!existing) return unexpected(existing.error());
+            if (*existing) {
+                ReapTimelineCutpointsResult replayed;
+                if (!parse_reaped_receipt((*existing)->result_kind,
+                                          replayed.released_pins,
+                                          replayed.expired_cutpoints)) {
+                    return unexpected(storage_corruption("reap receipt outcome"));
+                }
+                replayed.replayed = true;
+                return replayed;
+            }
+            Params due_params;
+            due_params.add_id(request.scope.tenant);
+            due_params.add_id(request.scope.world);
+            due_params.add_i64(now);
+            due_params.add_u64(static_cast<std::uint64_t>(request.limit));
+            auto due = sql.run(
+                "SELECT pin_id FROM oly_cell.lineage_cut_pins "
+                "WHERE tenant_id = $1 AND world_id = $2 AND released_at_ms IS NULL "
+                "AND expires_at_ms IS NOT NULL AND expires_at_ms <= $3 "
+                "ORDER BY expires_at_ms, pin_id LIMIT $4 FOR UPDATE",
+                due_params, "pin.due");
+            if (!due) return unexpected(due.error());
+            ReapTimelineCutpointsResult result;
+            const int due_count = PQntuples(due->get());
+            for (int row = 0; row < due_count; ++row) {
+                auto pin = id_at<TimelinePinId>(due->get(), row, 0);
+                if (!pin) return unexpected(storage_corruption("due pin identity"));
+                Params params;
+                params.add_id(request.scope.tenant);
+                params.add_id(request.scope.world);
+                params.add_id(*pin);
+                params.add_i64(now);
+                auto released = sql.run(
+                    "UPDATE oly_cell.lineage_cut_pins SET released_at_ms = $4 "
+                    "WHERE tenant_id = $1 AND world_id = $2 AND pin_id = $3 "
+                    "AND released_at_ms IS NULL",
+                    params, "pin.reap");
+                if (!released) return unexpected(released.error());
+                if (std::string_view{PQcmdTuples(released->get())} == "1") {
+                    ++result.released_pins;
+                }
+            }
+            Params count_params;
+            count_params.add_id(request.scope.tenant);
+            count_params.add_id(request.scope.world);
+            count_params.add_i64(now);
+            count_params.add_u64(static_cast<std::uint64_t>(request.limit));
+            auto counted = sql.run(
+                "SELECT count(*) FROM (SELECT c.cut_id FROM oly_cell.lineage_cutpoints c "
+                "WHERE c.tenant_id = $1 AND c.world_id = $2 "
+                "AND c.expires_at_ms IS NOT NULL AND c.expires_at_ms <= $3 "
+                "AND NOT EXISTS (SELECT 1 FROM oly_cell.lineage_cut_pins p "
+                "WHERE p.cut_id = c.cut_id AND p.released_at_ms IS NULL "
+                "AND (p.expires_at_ms IS NULL OR p.expires_at_ms > $3)) "
+                "ORDER BY c.expires_at_ms, c.cut_id LIMIT $4) expired",
+                count_params, "cutpoint.expired_count");
+            if (!counted) return unexpected(counted.error());
+            if (PQntuples(counted->get()) != 1) {
+                return unexpected(storage_corruption("expired cutpoint count"));
+            }
+            result.expired_cutpoints = u64_at(counted->get(), 0, 0);
+            const std::string kind =
+                std::string{kReceiptReapedPrefix} + std::to_string(result.released_pins) +
+                "." + std::to_string(result.expired_cutpoints);
+            auto receipt = write_receipt(sql, request.scope.tenant,
+                                         request.identity.key.command,
+                                         timeline_action_reap, request.digest, kind,
+                                         std::nullopt, now);
+            if (!receipt) return unexpected(receipt.error());
             result.replayed = false;
             return result;
         });
@@ -1581,8 +1733,8 @@ struct PostgresTimelineStore::Impl {
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
         Sql sql = session(lease->conn);
-        return run_transaction(sql, [&](std::int64_t) -> Result<TimelineCutpoint> {
-            return require_present(load_cutpoint(sql, request.scope, request.cut, false),
+        return run_transaction(sql, [&](std::int64_t now) -> Result<TimelineCutpoint> {
+            return require_present(load_cutpoint(sql, request.scope, request.cut, false, now),
                                    err("timeline.cutpoint_not_found",
                                        "timeline cutpoint does not exist"));
         });
@@ -1593,15 +1745,23 @@ struct PostgresTimelineStore::Impl {
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
         Sql sql = session(lease->conn);
-        return run_transaction(sql, [&](std::int64_t) -> Result<TimelineCutpointPage> {
+        return run_transaction(sql, [&](std::int64_t now) -> Result<TimelineCutpointPage> {
             std::string statement = "SELECT ";
-            statement += kCutpointColumns;
+            statement += cutpoint_columns("$3");
             statement += " FROM oly_cell.lineage_cutpoints c WHERE c.tenant_id = $1 "
                          "AND c.world_id = $2";
             Params params;
             params.add_id(request.scope.tenant);
             params.add_id(request.scope.world);
-            int index = 3;
+            params.add_i64(now);
+            int index = 4;
+            if (!request.include_expired) {
+                statement +=
+                    " AND (c.expires_at_ms IS NULL OR c.expires_at_ms > $3 OR EXISTS ("
+                    "SELECT 1 FROM oly_cell.lineage_cut_pins p "
+                    "WHERE p.cut_id = c.cut_id AND p.released_at_ms IS NULL "
+                    "AND (p.expires_at_ms IS NULL OR p.expires_at_ms > $3)))";
+            }
             if (request.session.has_value()) {
                 params.add_id(*request.session);
                 statement += " AND c.session_id = $" + std::to_string(index++);
@@ -1609,7 +1769,7 @@ struct PostgresTimelineStore::Impl {
             // Keyset cursor on the same (cut_seq DESC, cut_id DESC) ordering: the cursor row
             // is immutable, so its (cut_seq, cut_id) pair is a stable resume point.
             if (request.after_cut.has_value()) {
-                auto cursor = load_cutpoint(sql, request.scope, *request.after_cut, false);
+                auto cursor = load_cutpoint(sql, request.scope, *request.after_cut, false, now);
                 if (!cursor) return unexpected(cursor.error());
                 if (!*cursor) {
                     return unexpected(err("timeline.invalid_cursor",
@@ -1632,7 +1792,7 @@ struct PostgresTimelineStore::Impl {
             TimelineCutpointPage page;
             page.cutpoints.reserve(static_cast<std::size_t>(take));
             for (int row = 0; row < take; ++row) {
-                auto parsed = cutpoint_row(rows->get(), row);
+                auto parsed = cutpoint_row(rows->get(), row, now);
                 if (!parsed) return unexpected(parsed.error());
                 page.cutpoints.push_back(std::move(*parsed));
             }
@@ -1667,13 +1827,13 @@ Result<std::unique_ptr<PostgresTimelineStore>> PostgresTimelineStore::open(
     }
     impl->connections[0] = first;
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 21");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 32");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0021_timeline";
+                          text_at(migration->get(), 0, 0) == "0032_timeline_retention";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("timeline.schema_upgrade_required",
-                              "migration 0021_timeline is required"));
+                              "migration 0032_timeline_retention is required"));
     }
     auto tables = execute_simple(
         first,
@@ -1686,7 +1846,7 @@ Result<std::unique_ptr<PostgresTimelineStore>> PostgresTimelineStore::open(
     if (!complete) {
         impl->close_all();
         return unexpected(err("timeline.schema_upgrade_required",
-                              "the timeline tables from migration 0021 are incomplete"));
+                              "the timeline authority tables are incomplete"));
     }
     return std::unique_ptr<PostgresTimelineStore>(
         new PostgresTimelineStore(std::move(impl)));
@@ -1745,6 +1905,13 @@ Result<TimelineCutpointResult> PostgresTimelineStore::release_cutpoint(
     auto valid = validate_release_timeline_cutpoint_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->release_cutpoint(request);
+}
+
+Result<ReapTimelineCutpointsResult> PostgresTimelineStore::reap_cutpoints(
+    const ReapTimelineCutpointsRequest& request) {
+    auto valid = validate_reap_timeline_cutpoints_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->reap_cutpoints(request);
 }
 
 Result<TimelineNode> PostgresTimelineStore::get_node(

@@ -31,6 +31,9 @@ public:
         const PinTimelineCutpointRequest& request) = 0;
     virtual Result<TimelineCutpointResult> release_cutpoint(
         const ReleaseTimelineCutpointRequest& request) = 0;
+    // Bounded reclamation of due expired pins in the scope; cutpoints are never deleted.
+    virtual Result<ReapTimelineCutpointsResult> reap_cutpoints(
+        const ReapTimelineCutpointsRequest& request) = 0;
 
     // Bounded read faces. Every read checks the reader's permission inside the same
     // transaction/snapshot that produced the rows.

@@ -730,6 +730,7 @@ struct CellTimelineCutpointCreateRequest {
     oly::SessionId canon;
     std::uint32_t schema_version{timeline::timeline_cut_digest_version};
     std::string reason;
+    std::uint64_t retention_ms{};
     oly::PrincipalId actor;
     oly::CommandId command;
 };
@@ -738,6 +739,7 @@ struct CellTimelineCutpointPinRequest {
     timeline::TimelineScope scope;
     timeline::TimelineCutId cut;
     std::string reason;
+    std::uint64_t retention_ms{};
     oly::PrincipalId actor;
     oly::CommandId command;
 };
@@ -780,9 +782,17 @@ struct CellTimelineCutpointReadRequest {
 struct CellTimelineCutpointListRequest {
     timeline::TimelineScope scope;
     std::optional<oly::SessionId> session;
+    bool include_expired{false};
     std::uint32_t limit{timeline::max_timeline_cutpoint_page};
     std::optional<timeline::TimelineCutId> after_cut;
     oly::PrincipalId reader;
+};
+
+struct CellTimelineCutpointReapRequest {
+    timeline::TimelineScope scope;
+    std::uint32_t limit{timeline::default_timeline_reap_limit};
+    oly::PrincipalId actor;
+    oly::CommandId command;
 };
 
 // A cutpoint mutation always names the retention pin it created (create/pin) or released
@@ -800,6 +810,8 @@ using CellTimelineDiscardOutcome = std::variant<timeline::TimelineDiscardResult,
                                                 cell::NotCommitted, cell::UnknownCommit>;
 using CellTimelineCutpointOutcome = std::variant<CellTimelineCutpointCommandResult,
                                                  cell::NotCommitted, cell::UnknownCommit>;
+using CellTimelineReapOutcome = std::variant<timeline::ReapTimelineCutpointsResult,
+                                             cell::NotCommitted, cell::UnknownCommit>;
 
 // ── Persistent director control plane over timeline sessions ───────────────
 // Scope is fixed by the path world plus the assembled tenant; actor/reader comes from
@@ -1476,6 +1488,11 @@ public:
         const CellTimelineCutpointReleaseRequest&) {
         return cell::NotCommitted{
             err("cell.unsupported", "timeline cutpoint releases are not supported")};
+    }
+    virtual CellTimelineReapOutcome reap_timeline_cutpoints(
+        const CellTimelineCutpointReapRequest&) {
+        return cell::NotCommitted{
+            err("cell.unsupported", "timeline cutpoint reaping is not supported")};
     }
     virtual Result<timeline::TimelineNode> get_timeline_node(
         const CellTimelineNodeReadRequest&) {

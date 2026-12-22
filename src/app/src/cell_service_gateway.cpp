@@ -1275,6 +1275,7 @@ api::CellTimelineCutpointOutcome CellServiceGateway::create_timeline_cutpoint(
     converted.canon = request.canon;
     converted.schema_version = request.schema_version;
     converted.reason = request.reason;
+    converted.retention_ms = request.retention_ms;
     converted.actor = request.actor;
     converted.command = request.command;
     auto outcome = service_->create_timeline_cutpoint(converted);
@@ -1301,6 +1302,7 @@ api::CellTimelineCutpointOutcome CellServiceGateway::pin_timeline_cutpoint(
     converted.scope = request.scope;
     converted.cut = request.cut;
     converted.reason = request.reason;
+    converted.retention_ms = request.retention_ms;
     converted.actor = request.actor;
     converted.command = request.command;
     auto outcome = service_->pin_timeline_cutpoint(converted);
@@ -1334,6 +1336,25 @@ api::CellTimelineCutpointOutcome CellServiceGateway::release_timeline_cutpoint(
         out.result = *result;
         out.pin = converted.pin;
         return out;
+    }
+    if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
+    return std::get<cell::UnknownCommit>(std::move(outcome));
+}
+
+api::CellTimelineReapOutcome CellServiceGateway::reap_timeline_cutpoints(
+    const api::CellTimelineCutpointReapRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::ReapTimelineCutpointsCommand converted;
+    converted.scope = request.scope;
+    converted.limit = request.limit;
+    converted.actor = request.actor;
+    converted.command = request.command;
+    auto outcome = service_->reap_timeline_cutpoints(converted);
+    if (auto* result = std::get_if<timeline::ReapTimelineCutpointsResult>(&outcome)) {
+        return *result;
     }
     if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) return *rejected;
     return std::get<cell::UnknownCommit>(std::move(outcome));
@@ -1388,6 +1409,7 @@ Result<timeline::TimelineCutpointPage> CellServiceGateway::list_timeline_cutpoin
     cell_svc::TimelineListCutpointsQuery query;
     query.scope = request.scope;
     query.session = request.session;
+    query.include_expired = request.include_expired;
     query.limit = request.limit;
     query.after_cut = request.after_cut;
     query.reader = request.reader;

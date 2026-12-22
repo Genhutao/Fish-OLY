@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -1330,4 +1331,189 @@ TEST_CASE("F5 timeline PostgreSQL bounds node pages and builds ancestor chains",
                                  "empty foreign scope");
     CHECK(empty_page.nodes.empty());
     CHECK_FALSE(empty_page.truncated);
+}
+
+TEST_CASE("F5 timeline PostgreSQL expires retained cutpoints and reclaims due pins",
+          "[integration][cell_pg][timeline]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    TimelineHarness harness{*fixture};
+
+    const TimelineScopeFixture fx = harness.new_fixture();
+    const SessionId root = harness.new_id<SessionId>();
+    const SessionId canon = harness.new_id<SessionId>();
+    register_root(harness, fx, root, canon);
+    require_ok(harness.store->advance(harness.advance_request(fx, root, 4)),
+               "advance for retention");
+
+    // Invalid retention windows are rejected by the domain before storage.
+    auto bad_create = harness.cutpoint_request(fx, root, 1, canon, "short");
+    bad_create.retention_ms = 99;
+    bad_create.digest = digest_create_timeline_cutpoint(bad_create).value();
+    require_error(harness.store->create_cutpoint(bad_create), "timeline.invalid_retention",
+                  "cutpoint retention below minimum");
+    auto too_long = harness.cutpoint_request(fx, root, 1, canon, "forever");
+    too_long.retention_ms = max_timeline_retention_ms + 1;
+    too_long.digest = digest_create_timeline_cutpoint(too_long).value();
+    require_error(harness.store->create_cutpoint(too_long), "timeline.invalid_retention",
+                  "cutpoint retention above maximum");
+
+    // Cutpoint A: 200 ms retention; its creation pin shares that expiry.
+    auto create_a = harness.cutpoint_request(fx, root, 1, canon, "short-a");
+    create_a.retention_ms = 200;
+    create_a.digest = digest_create_timeline_cutpoint(create_a).value();
+    auto cut_a = require_ok(harness.store->create_cutpoint(create_a), "create retained A");
+    CHECK(cut_a.cutpoint.retention_ms == 200u);
+    REQUIRE(cut_a.cutpoint.expires_at_ms.has_value());
+    CHECK(*cut_a.cutpoint.expires_at_ms ==
+          cut_a.cutpoint.created_at_ms + 200);
+    CHECK(cut_a.cutpoint.pin_count == 1u);
+    CHECK(cut_a.cutpoint.state == TimelineCutpointState::pinned);
+
+    // Cutpoint B: 200 ms retention plus an explicit 400 ms pin protects it later.
+    auto create_b = harness.cutpoint_request(fx, root, 2, canon, "short-b");
+    create_b.retention_ms = 200;
+    create_b.digest = digest_create_timeline_cutpoint(create_b).value();
+    auto cut_b = require_ok(harness.store->create_cutpoint(create_b), "create retained B");
+    auto pin_b = harness.pin_request(fx, cut_b.cutpoint.cut_id, "extend");
+    pin_b.retention_ms = 400;
+    pin_b.digest = digest_pin_timeline_cutpoint(pin_b).value();
+    auto pinned_b = require_ok(harness.store->pin_cutpoint(pin_b), "pin B with retention");
+    CHECK(pinned_b.cutpoint.pin_count == 2u);
+    CHECK(pinned_b.cutpoint.state == TimelineCutpointState::pinned);
+    const TimelinePinId extra_pin = timeline_pin_id_for(pin_b.identity.key);
+    const TimelinePinId pin_a = timeline_pin_id_for(create_a.identity.key);
+    const TimelinePinId pin_b_initial = timeline_pin_id_for(create_b.identity.key);
+
+    auto bad_pin = harness.pin_request(fx, cut_b.cutpoint.cut_id, "bad");
+    bad_pin.retention_ms = 50;
+    bad_pin.digest = digest_pin_timeline_cutpoint(bad_pin).value();
+    require_error(harness.store->pin_cutpoint(bad_pin), "timeline.invalid_retention",
+                  "pin retention below minimum");
+
+    auto make_reap = [&](std::uint32_t limit) {
+        ReapTimelineCutpointsRequest request;
+        request.scope = fx.scope;
+        request.limit = limit;
+        request.identity = harness.identity(fx, timeline_action_reap);
+        request.digest = digest_reap_timeline_cutpoints(request).value();
+        return request;
+    };
+    auto bad_reap = make_reap(0);
+    require_error(harness.store->reap_cutpoints(bad_reap), "timeline.invalid_page",
+                  "reap limit zero");
+    auto huge_reap = make_reap(max_timeline_reap_limit + 1);
+    require_error(harness.store->reap_cutpoints(huge_reap), "timeline.invalid_page",
+                  "reap limit above maximum");
+
+    // Wait until the 200 ms windows elapsed while B's 400 ms pin is still active.
+    std::this_thread::sleep_for(std::chrono::milliseconds(320));
+
+    auto got_a = require_ok(harness.store->get_cutpoint(
+                                harness.get_cut_request(fx, cut_a.cutpoint.cut_id)),
+                            "get expired A");
+    CHECK(got_a.pin_count == 0u);
+    CHECK(got_a.state == TimelineCutpointState::expired);
+    auto got_b = require_ok(harness.store->get_cutpoint(
+                                harness.get_cut_request(fx, cut_b.cutpoint.cut_id)),
+                            "get pinned B");
+    CHECK(got_b.pin_count == 1u);
+    CHECK(got_b.state == TimelineCutpointState::pinned);
+
+    // Ordinary listings hide expired A; explicit audit listings return both with state.
+    auto visible_page = require_ok(
+        harness.store->list_cutpoints(harness.list_cuts_request(fx)), "default list");
+    REQUIRE(visible_page.cutpoints.size() == 1u);
+    CHECK(visible_page.cutpoints.front().cut_id == cut_b.cutpoint.cut_id);
+    CHECK(visible_page.cutpoints.front().state == TimelineCutpointState::pinned);
+    auto audit_request = harness.list_cuts_request(fx);
+    audit_request.include_expired = true;
+    auto audit_page = require_ok(harness.store->list_cutpoints(audit_request),
+                                 "audit list");
+    REQUIRE(audit_page.cutpoints.size() == 2u);
+    CHECK(audit_page.cutpoints[0].cut_id == cut_b.cutpoint.cut_id);
+    CHECK(audit_page.cutpoints[1].cut_id == cut_a.cutpoint.cut_id);
+    CHECK(audit_page.cutpoints[1].state == TimelineCutpointState::expired);
+
+    // An expired cutpoint cannot be revived by a new pin.
+    require_error(harness.store->pin_cutpoint(
+                      harness.pin_request(fx, cut_a.cutpoint.cut_id, "revive")),
+                  "timeline.cutpoint_expired", "pin expired cutpoint");
+
+    // Bounded reap releases the two due (expired) pins; A stays expired, B stays pinned.
+    auto reap_request = make_reap(8);
+    auto reaped = require_ok(harness.store->reap_cutpoints(reap_request), "reap due pins");
+    CHECK_FALSE(reaped.replayed);
+    CHECK(reaped.released_pins == 2u);
+    CHECK(reaped.expired_cutpoints == 1u);
+    auto reaped_replay = require_ok(harness.store->reap_cutpoints(reap_request),
+                                    "reap replay");
+    CHECK(reaped_replay.replayed);
+    CHECK(reaped_replay.released_pins == 2u);
+    CHECK(reaped_replay.expired_cutpoints == 1u);
+    auto reaped_again = require_ok(harness.store->reap_cutpoints(make_reap(8)),
+                                   "reap again");
+    CHECK_FALSE(reaped_again.replayed);
+    CHECK(reaped_again.released_pins == 0u);
+    CHECK(reaped_again.expired_cutpoints == 1u);
+
+    // Rows remain intact: two cutpoints, three pins, two released.
+    world_pg::Args scope_args;
+    scope_args.id(fx.scope.tenant);
+    scope_args.id(fx.scope.world);
+    CHECK(world_pg::count_rows(fixture->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cutpoints "
+                               "WHERE tenant_id = $1 AND world_id = $2",
+                               scope_args) == 2);
+    CHECK(world_pg::count_rows(fixture->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cut_pins "
+                               "WHERE tenant_id = $1 AND world_id = $2",
+                               scope_args) == 3);
+    CHECK(world_pg::count_rows(fixture->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cut_pins "
+                               "WHERE tenant_id = $1 AND world_id = $2 "
+                               "AND released_at_ms IS NOT NULL",
+                               scope_args) == 2);
+
+    // Retention columns are immutable identity evidence.
+    {
+        world_pg::Args args;
+        args.id(cut_a.cutpoint.cut_id);
+        world_pg::expect_sql_error(fixture->conn,
+            "UPDATE oly_cell.lineage_cutpoints SET retention_ms = 0 WHERE cut_id = $1",
+            args, "timeline.cutpoint_immutable");
+    }
+    {
+        world_pg::Args args;
+        args.id(extra_pin);
+        world_pg::expect_sql_error(fixture->conn,
+            "UPDATE oly_cell.lineage_cut_pins SET expires_at_ms = NULL WHERE pin_id = $1",
+            args, "timeline.pin_immutable");
+    }
+
+    // Once the explicit pin window elapses too, B becomes expired and the next reap
+    // releases its last unreleased pin without deleting either cutpoint.
+    std::this_thread::sleep_for(std::chrono::milliseconds(320));
+    auto got_b_expired = require_ok(harness.store->get_cutpoint(
+                                        harness.get_cut_request(fx, cut_b.cutpoint.cut_id)),
+                                    "get expired B");
+    CHECK(got_b_expired.pin_count == 0u);
+    CHECK(got_b_expired.state == TimelineCutpointState::expired);
+    auto final_reap = require_ok(harness.store->reap_cutpoints(make_reap(8)),
+                                 "final reap");
+    CHECK(final_reap.released_pins == 1u);
+    CHECK(final_reap.expired_cutpoints == 2u);
+    CHECK(world_pg::count_rows(fixture->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cutpoints "
+                               "WHERE tenant_id = $1 AND world_id = $2",
+                               scope_args) == 2);
+    CHECK(world_pg::count_rows(fixture->conn,
+                               "SELECT count(*) FROM oly_cell.lineage_cut_pins "
+                               "WHERE tenant_id = $1 AND world_id = $2 "
+                               "AND released_at_ms IS NOT NULL",
+                               scope_args) == 3);
+    // Neither pin_id was ever deleted.
+    (void)pin_a;
+    (void)pin_b_initial;
 }

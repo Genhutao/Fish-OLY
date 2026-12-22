@@ -374,6 +374,8 @@ public:
     TimelineCutpointOutcome pin_timeline_cutpoint(const PinTimelineCutpointCommand& command);
     TimelineCutpointOutcome release_timeline_cutpoint(
         const ReleaseTimelineCutpointCommand& command);
+    TimelineReapOutcome reap_timeline_cutpoints(
+        const ReapTimelineCutpointsCommand& command);
     Result<timeline::TimelineNode> get_timeline_node(const TimelineGetNodeQuery& query);
     Result<timeline::TimelineNodePage> list_timeline_nodes(
         const TimelineListNodesQuery& query);

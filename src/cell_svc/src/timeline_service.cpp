@@ -339,6 +339,7 @@ TimelineCutpointOutcome execute_create_timeline_cutpoint(
     store_request.canon = command.canon;
     store_request.schema_version = command.schema_version;
     store_request.reason = command.reason;
+    store_request.retention_ms = command.retention_ms;
     store_request.identity = std::move(*identity);
     auto digest = timeline::digest_create_timeline_cutpoint(store_request);
     if (!digest) return cell::NotCommitted{digest.error()};
@@ -370,6 +371,7 @@ TimelineCutpointOutcome execute_pin_timeline_cutpoint(
     store_request.scope = command.scope;
     store_request.cut = command.cut;
     store_request.reason = command.reason;
+    store_request.retention_ms = command.retention_ms;
     store_request.identity = std::move(*identity);
     auto digest = timeline::digest_pin_timeline_cutpoint(store_request);
     if (!digest) return cell::NotCommitted{digest.error()};
@@ -411,6 +413,37 @@ TimelineCutpointOutcome execute_release_timeline_cutpoint(
         return cell::NotCommitted{valid.error()};
     }
     auto result = options.timeline_store->release_cutpoint(store_request);
+    if (result) return std::move(*result);
+    std::optional<cell::UnknownCommit> unknown;
+    const auto error = store_error_for(store_request.identity, result.error(), unknown);
+    if (unknown) return std::move(*unknown);
+    return cell::NotCommitted{error};
+}
+
+TimelineReapOutcome execute_reap_timeline_cutpoints(
+    const CellServiceOptions& options, const ReapTimelineCutpointsCommand& command) {
+    Error rejected{};
+    if (mutation_rejected(options.timeline_store, command.scope, command.actor,
+                          command.command, rejected)) {
+        return cell::NotCommitted{std::move(rejected)};
+    }
+    auto identity = issue_timeline_identity(options, command.scope, command.actor,
+                                            timeline::timeline_action_reap,
+                                            command.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+
+    timeline::ReapTimelineCutpointsRequest store_request;
+    store_request.scope = command.scope;
+    store_request.limit = command.limit;
+    store_request.identity = std::move(*identity);
+    auto digest = timeline::digest_reap_timeline_cutpoints(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    if (auto valid = timeline::validate_reap_timeline_cutpoints_request(store_request);
+        !valid) {
+        return cell::NotCommitted{valid.error()};
+    }
+    auto result = options.timeline_store->reap_cutpoints(store_request);
     if (result) return std::move(*result);
     std::optional<cell::UnknownCommit> unknown;
     const auto error = store_error_for(store_request.identity, result.error(), unknown);
@@ -505,6 +538,7 @@ Result<timeline::TimelineCutpointPage> list_timeline_cutpoints(
     timeline::ListTimelineCutpointsRequest request;
     request.scope = query.scope;
     request.session = query.session;
+    request.include_expired = query.include_expired;
     request.limit = query.limit;
     request.after_cut = query.after_cut;
     request.reader = query.reader;

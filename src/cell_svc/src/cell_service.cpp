@@ -1054,6 +1054,11 @@ TimelineCutpointOutcome CellService::release_timeline_cutpoint(
     return detail::execute_release_timeline_cutpoint(impl_->options, command);
 }
 
+TimelineReapOutcome CellService::reap_timeline_cutpoints(
+    const ReapTimelineCutpointsCommand& command) {
+    return detail::execute_reap_timeline_cutpoints(impl_->options, command);
+}
+
 Result<timeline::TimelineNode> CellService::get_timeline_node(
     const TimelineGetNodeQuery& query) {
     return detail::read_timeline_node(impl_->options, query);

@@ -5662,6 +5662,7 @@ unsigned status_for(const Error& e) {
         e.code == "timeline.pin_released" || e.code == "timeline.pin_immutable" ||
         e.code == "timeline.cutpoint_immutable" || e.code == "timeline.command_immutable" ||
         e.code == "timeline.replay_unavailable" || e.code == "timeline.truncate_denied" ||
+        e.code == "timeline.cutpoint_expired" || e.code == "timeline.amount_overflow" ||
         e.code.starts_with("timeline.node_")) {
         return 409;
     }
@@ -6712,6 +6713,18 @@ Result<std::uint64_t> timeline_u64_field(const bj::object& body, const char* key
     return static_cast<std::uint64_t>(*parsed);
 }
 
+Result<std::optional<std::uint64_t>> timeline_optional_u64_field(const bj::object& body,
+                                                                 const char* key) {
+    const auto* value = field(body, key);
+    if (value == nullptr || value->is_null()) return std::optional<std::uint64_t>{};
+    const auto parsed = i64_field(body, key);
+    if (!parsed || *parsed < 0) {
+        return unexpected(err("timeline.invalid_request",
+                              std::string{key} + " must be a non-negative integer"));
+    }
+    return std::optional<std::uint64_t>{static_cast<std::uint64_t>(*parsed)};
+}
+
 Result<std::optional<bool>> timeline_bool_field(const bj::object& body, const char* key) {
     const auto* value = field(body, key);
     if (value == nullptr || value->is_null()) return std::optional<bool>{};
@@ -6762,6 +6775,10 @@ bj::object timeline_cutpoint_json(const timeline::TimelineCutpoint& cutpoint) {
     out["schema_version"] = static_cast<std::uint64_t>(cutpoint.schema_version);
     out["digest"] = cell_hex(cutpoint.digest.bytes);
     out["pin_count"] = cutpoint.pin_count;
+    out["retention_ms"] = cutpoint.retention_ms;
+    if (cutpoint.expires_at_ms) out["expires_at_ms"] = *cutpoint.expires_at_ms;
+    else out["expires_at_ms"] = nullptr;
+    out["state"] = timeline::timeline_cutpoint_state_name(cutpoint.state);
     out["created_at_ms"] = cutpoint.created_at_ms;
     return out;
 }
@@ -12121,6 +12138,12 @@ awaitable<http::response<http::string_body>> handle_cell(
                 }
                 request.schema_version = static_cast<std::uint32_t>(*parsed);
             }
+            if (const auto retention = cell_http::timeline_optional_u64_field(*body, "retention_ms");
+                retention) {
+                request.retention_ms = retention->value_or(0);
+            } else {
+                co_return err_res(400, "validation_failed", retention.error().message);
+            }
             const auto command = cell_http::require_command(*body);
             if (!command) {
                 co_return err_res(400, "validation_failed", command.error().message);
@@ -12141,6 +12164,59 @@ awaitable<http::response<http::string_body>> handle_cell(
                 co_return cell_http::timeline_command_response(
                     "checkpointed", cutpoint->result.replayed, *tenant, timeline_world,
                     std::move(effect), cutpoint->result.replayed ? 200 : 201);
+            }
+            if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+                co_return err_res(cell_http::status_for(rejected->reason),
+                                  rejected->reason.code, rejected->reason.message);
+            }
+            const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+            co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+        }
+
+        // POST /v1/cell/worlds/{world}/timeline/cutpoints/reap (admin)
+        if (req.method() == http::verb::post && seg.size() == 7 && seg[5] == "cutpoints" &&
+            seg[6] == "reap") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto command = cell_http::require_command(*body);
+            if (!command) {
+                co_return err_res(400, "validation_failed", command.error().message);
+            }
+            CellTimelineCutpointReapRequest request;
+            request.scope = timeline_scope;
+            if (const auto limit = cell_http::timeline_optional_u64_field(*body, "limit");
+                limit) {
+                if (limit->has_value()) {
+                    if (**limit == 0 ||
+                        **limit > timeline::max_timeline_reap_limit) {
+                        co_return err_res(400, "validation_failed",
+                                          "limit must be 1..256");
+                    }
+                    request.limit = static_cast<std::uint32_t>(**limit);
+                }
+            } else {
+                co_return err_res(400, "validation_failed", limit.error().message);
+            }
+            request.actor = cred->principal;
+            request.command = *command;
+            auto outcome = co_await impl.cell_offload<CellTimelineReapOutcome>(
+                [gateway, request = std::move(request)]() mutable {
+                    return gateway->reap_timeline_cutpoints(request);
+                });
+            if (!outcome) {
+                co_return err_res(503, outcome.error().code, outcome.error().message);
+            }
+            if (auto* reaped = std::get_if<timeline::ReapTimelineCutpointsResult>(&*outcome)) {
+                bj::object effect;
+                effect["released_pins"] = reaped->released_pins;
+                effect["expired_cutpoints"] = reaped->expired_cutpoints;
+                co_return cell_http::timeline_command_response(
+                    "reaped", reaped->replayed, *tenant, timeline_world,
+                    std::move(effect), reaped->replayed ? 200 : 201);
             }
             if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
                 co_return err_res(cell_http::status_for(rejected->reason),
@@ -12179,6 +12255,14 @@ awaitable<http::response<http::string_body>> handle_cell(
                                       "after_cut must be a non-nil ULID");
                 }
                 request.after_cut = *parsed;
+            }
+            if (const auto include_expired = cell_http::query_text(query, "include_expired");
+                include_expired) {
+                if (*include_expired == "1") request.include_expired = true;
+                else if (*include_expired != "0") {
+                    co_return err_res(400, "validation_failed",
+                                      "include_expired must be 0 or 1");
+                }
             }
             auto page =
                 co_await impl.cell_offload<Result<timeline::TimelineCutpointPage>>(
@@ -12245,6 +12329,12 @@ awaitable<http::response<http::string_body>> handle_cell(
             request.scope = timeline_scope;
             request.cut = *cut;
             request.reason = cell_http::string_field(*body, "reason").value_or("");
+            if (const auto retention = cell_http::timeline_optional_u64_field(*body, "retention_ms");
+                retention) {
+                request.retention_ms = retention->value_or(0);
+            } else {
+                co_return err_res(400, "validation_failed", retention.error().message);
+            }
             request.actor = cred->principal;
             request.command = *command;
             auto outcome = co_await impl.cell_offload<CellTimelineCutpointOutcome>(

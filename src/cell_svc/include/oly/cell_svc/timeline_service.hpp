@@ -28,6 +28,8 @@ using TimelineDiscardOutcome = std::variant<timeline::TimelineDiscardResult,
                                             cell::NotCommitted, cell::UnknownCommit>;
 using TimelineCutpointOutcome = std::variant<timeline::TimelineCutpointResult,
                                              cell::NotCommitted, cell::UnknownCommit>;
+using TimelineReapOutcome = std::variant<timeline::ReapTimelineCutpointsResult,
+                                         cell::NotCommitted, cell::UnknownCommit>;
 
 // ── Session graph mutations ─────────────────────────────────────────────────
 
@@ -90,6 +92,7 @@ struct CreateTimelineCutpointCommand {
     SessionId canon;
     std::uint32_t schema_version{timeline::timeline_cut_digest_version};
     std::string reason;
+    std::uint64_t retention_ms{};
     PrincipalId actor;
     CommandId command;
 };
@@ -98,6 +101,7 @@ struct PinTimelineCutpointCommand {
     timeline::TimelineScope scope;
     timeline::TimelineCutId cut;
     std::string reason;
+    std::uint64_t retention_ms{};
     PrincipalId actor;
     CommandId command;
 };
@@ -106,6 +110,15 @@ struct ReleaseTimelineCutpointCommand {
     timeline::TimelineScope scope;
     timeline::TimelineCutId cut;
     timeline::TimelinePinId pin;
+    PrincipalId actor;
+    CommandId command;
+};
+
+// Bounded maintenance: releases due expired pins so the derived unreleased-pin index
+// reclaims their entries. Cutpoints themselves are never deleted.
+struct ReapTimelineCutpointsCommand {
+    timeline::TimelineScope scope;
+    std::uint32_t limit{timeline::default_timeline_reap_limit};
     PrincipalId actor;
     CommandId command;
 };
@@ -156,6 +169,7 @@ struct TimelineGetCutpointQuery {
 struct TimelineListCutpointsQuery {
     timeline::TimelineScope scope;
     std::optional<SessionId> session;
+    bool include_expired{false};
     std::uint32_t limit{timeline::max_timeline_cutpoint_page};
     std::optional<timeline::TimelineCutId> after_cut;
     PrincipalId reader;

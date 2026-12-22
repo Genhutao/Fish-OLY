@@ -172,6 +172,8 @@ public:
         const api::CellTimelineCutpointPinRequest& request) override;
     api::CellTimelineCutpointOutcome release_timeline_cutpoint(
         const api::CellTimelineCutpointReleaseRequest& request) override;
+    api::CellTimelineReapOutcome reap_timeline_cutpoints(
+        const api::CellTimelineCutpointReapRequest& request) override;
     Result<timeline::TimelineNode> get_timeline_node(
         const api::CellTimelineNodeReadRequest& request) override;
     Result<timeline::TimelineNodePage> list_timeline_nodes(

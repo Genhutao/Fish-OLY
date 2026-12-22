@@ -1357,4 +1357,95 @@ TEST_CASE("timeline list cutpoint request validation", "[timeline]") {
     request.after_cut = cut_a();
     request.session = session_root();
     CHECK(validate_list_timeline_cutpoints_request(request).has_value());
+    request.include_expired = true;
+    CHECK(validate_list_timeline_cutpoints_request(request).has_value());
+}
+
+TEST_CASE("timeline retention vocabulary windows digests and reap validation",
+          "[timeline]") {
+    CHECK(std::string{timeline_cutpoint_state_name(TimelineCutpointState::active)} ==
+          "active");
+    CHECK(std::string{timeline_cutpoint_state_name(TimelineCutpointState::pinned)} ==
+          "pinned");
+    CHECK(std::string{timeline_cutpoint_state_name(TimelineCutpointState::expired)} ==
+          "expired");
+    CHECK(timeline_cutpoint_state_from_name("active") == TimelineCutpointState::active);
+    CHECK(timeline_cutpoint_state_from_name("pinned") == TimelineCutpointState::pinned);
+    CHECK(timeline_cutpoint_state_from_name("expired") == TimelineCutpointState::expired);
+    CHECK_FALSE(timeline_cutpoint_state_from_name("gone").has_value());
+
+    CHECK(timeline_cutpoint_state_for(1, std::optional<std::int64_t>{10}, 100) ==
+          TimelineCutpointState::pinned);
+    CHECK(timeline_cutpoint_state_for(0, std::nullopt, 100) ==
+          TimelineCutpointState::active);
+    CHECK(timeline_cutpoint_state_for(0, std::optional<std::int64_t>{100}, 100) ==
+          TimelineCutpointState::expired);
+    CHECK(timeline_cutpoint_state_for(0, std::optional<std::int64_t>{101}, 100) ==
+          TimelineCutpointState::active);
+
+    CHECK(validate_timeline_retention_window(0).has_value());
+    CHECK(validate_timeline_retention_window(min_timeline_retention_ms).has_value());
+    CHECK(validate_timeline_retention_window(max_timeline_retention_ms).has_value());
+    check_error(validate_timeline_retention_window(min_timeline_retention_ms - 1),
+                "timeline.invalid_retention");
+    check_error(validate_timeline_retention_window(max_timeline_retention_ms + 1),
+                "timeline.invalid_retention");
+
+    const CreateTimelineCutpointRequest base_create = create_cutpoint_request();
+    const cell::RequestDigest create_digest =
+        require_digest(digest_create_timeline_cutpoint(base_create));
+    auto zero_create = base_create;
+    zero_create.retention_ms = 0;
+    CHECK(require_digest(digest_create_timeline_cutpoint(zero_create)) == create_digest);
+    auto retained_create = base_create;
+    retained_create.retention_ms = 5000;
+    CHECK(require_digest(digest_create_timeline_cutpoint(retained_create)) != create_digest);
+    retained_create.digest = require_digest(digest_create_timeline_cutpoint(retained_create));
+    CHECK(validate_create_timeline_cutpoint_request(retained_create).has_value());
+    auto bad_create = retained_create;
+    bad_create.retention_ms = 1;
+    bad_create.digest = require_digest(digest_create_timeline_cutpoint(bad_create));
+    check_error(validate_create_timeline_cutpoint_request(bad_create),
+                "timeline.invalid_retention");
+
+    const PinTimelineCutpointRequest base_pin = pin_request();
+    const cell::RequestDigest pin_digest = require_digest(digest_pin_timeline_cutpoint(base_pin));
+    auto zero_pin = base_pin;
+    zero_pin.retention_ms = 0;
+    CHECK(require_digest(digest_pin_timeline_cutpoint(zero_pin)) == pin_digest);
+    auto retained_pin = base_pin;
+    retained_pin.retention_ms = 5000;
+    CHECK(require_digest(digest_pin_timeline_cutpoint(retained_pin)) != pin_digest);
+    retained_pin.digest = require_digest(digest_pin_timeline_cutpoint(retained_pin));
+    CHECK(validate_pin_timeline_cutpoint_request(retained_pin).has_value());
+    auto bad_pin = retained_pin;
+    bad_pin.retention_ms = max_timeline_retention_ms + 1;
+    bad_pin.digest = require_digest(digest_pin_timeline_cutpoint(bad_pin));
+    check_error(validate_pin_timeline_cutpoint_request(bad_pin),
+                "timeline.invalid_retention");
+
+    ReapTimelineCutpointsRequest reap;
+    reap.scope = scope_a();
+    reap.limit = default_timeline_reap_limit;
+    reap.identity = identity_for(timeline_action_reap);
+    reap.digest = require_digest(digest_reap_timeline_cutpoints(reap));
+    CHECK(validate_reap_timeline_cutpoints_request(reap).has_value());
+    auto other_limit = reap;
+    other_limit.limit = default_timeline_reap_limit + 1;
+    CHECK(require_digest(digest_reap_timeline_cutpoints(other_limit)) != reap.digest);
+    auto zero_limit = reap;
+    zero_limit.limit = 0;
+    zero_limit.digest = require_digest(digest_reap_timeline_cutpoints(zero_limit));
+    check_error(validate_reap_timeline_cutpoints_request(zero_limit),
+                "timeline.invalid_page");
+    auto too_many = reap;
+    too_many.limit = max_timeline_reap_limit + 1;
+    too_many.digest = require_digest(digest_reap_timeline_cutpoints(too_many));
+    check_error(validate_reap_timeline_cutpoints_request(too_many),
+                "timeline.invalid_page");
+    auto bad_scope = reap;
+    bad_scope.scope.world = world::WorldId{};
+    bad_scope.digest = require_digest(digest_reap_timeline_cutpoints(bad_scope));
+    check_error(validate_reap_timeline_cutpoints_request(bad_scope),
+                "timeline.invalid_scope");
 }

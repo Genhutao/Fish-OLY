@@ -261,6 +261,33 @@ TimelineNodeState timeline_node_state(const TimelineNode& node) noexcept {
     return TimelineNodeState::active;
 }
 
+const char* timeline_cutpoint_state_name(TimelineCutpointState state) noexcept {
+    switch (state) {
+        case TimelineCutpointState::active: return "active";
+        case TimelineCutpointState::pinned: return "pinned";
+        case TimelineCutpointState::expired: return "expired";
+    }
+    return "";
+}
+
+std::optional<TimelineCutpointState> timeline_cutpoint_state_from_name(
+    std::string_view name) noexcept {
+    if (name == "active") return TimelineCutpointState::active;
+    if (name == "pinned") return TimelineCutpointState::pinned;
+    if (name == "expired") return TimelineCutpointState::expired;
+    return std::nullopt;
+}
+
+TimelineCutpointState timeline_cutpoint_state_for(
+    std::uint64_t active_pins, std::optional<std::int64_t> expires_at_ms,
+    std::int64_t now_ms) noexcept {
+    if (active_pins > 0) return TimelineCutpointState::pinned;
+    if (expires_at_ms.has_value() && *expires_at_ms <= now_ms) {
+        return TimelineCutpointState::expired;
+    }
+    return TimelineCutpointState::active;
+}
+
 // ── Scope and session validation ──────────────────────────────────────────
 
 Result<void> validate_timeline_scope(const TimelineScope& scope) {
@@ -294,6 +321,16 @@ Result<void> validate_timeline_retention_reason(std::string_view reason) {
             return unexpected(err("timeline.invalid_reason",
                                   "retention reason must be printable ASCII"));
         }
+    }
+    return {};
+}
+
+Result<void> validate_timeline_retention_window(std::uint64_t retention_ms) {
+    if (retention_ms == 0) return {};
+    if (retention_ms < min_timeline_retention_ms ||
+        retention_ms > max_timeline_retention_ms) {
+        return unexpected(err("timeline.invalid_retention",
+                              "retention window must be 0 or 100 ms .. 10 years"));
     }
     return {};
 }
@@ -445,6 +482,9 @@ Result<void> validate_create_timeline_cutpoint_request(
                               "cutpoint schema version is outside the supported range"));
     }
     if (auto valid = validate_timeline_retention_reason(request.reason); !valid) return valid;
+    if (auto valid = validate_timeline_retention_window(request.retention_ms); !valid) {
+        return valid;
+    }
     if (auto valid =
             validate_mutation(request.identity, timeline_action_checkpoint,
                               request.scope.tenant);
@@ -461,6 +501,9 @@ Result<void> validate_pin_timeline_cutpoint_request(
         return unexpected(err("timeline.invalid_cutpoint", "cutpoint is required"));
     }
     if (auto valid = validate_timeline_retention_reason(request.reason); !valid) return valid;
+    if (auto valid = validate_timeline_retention_window(request.retention_ms); !valid) {
+        return valid;
+    }
     if (auto valid =
             validate_mutation(request.identity, timeline_action_pin, request.scope.tenant);
         !valid) {
@@ -485,6 +528,20 @@ Result<void> validate_release_timeline_cutpoint_request(
         return valid;
     }
     return require_digest(request.digest, digest_release_timeline_cutpoint(request));
+}
+
+Result<void> validate_reap_timeline_cutpoints_request(
+    const ReapTimelineCutpointsRequest& request) {
+    if (auto valid = validate_timeline_scope(request.scope); !valid) return valid;
+    if (auto valid = validate_page_limit(request.limit, max_timeline_reap_limit); !valid) {
+        return valid;
+    }
+    if (auto valid =
+            validate_mutation(request.identity, timeline_action_reap, request.scope.tenant);
+        !valid) {
+        return valid;
+    }
+    return require_digest(request.digest, digest_reap_timeline_cutpoints(request));
 }
 
 // ── Read request validation ──────────────────────────────────────────────
@@ -639,6 +696,9 @@ Result<cell::RequestDigest> digest_create_timeline_cutpoint(
     add_id(canonical, "canon", request.canon);
     add_u64(canonical, "cut_schema_version", request.schema_version);
     add_text(canonical, "reason", request.reason);
+    if (request.retention_ms != 0) {
+        add_u64(canonical, "retention_ms", request.retention_ms);
+    }
     return cell::digest_request(request.identity.key, canonical);
 }
 
@@ -650,6 +710,9 @@ Result<cell::RequestDigest> digest_pin_timeline_cutpoint(
     add_id(canonical, "world", request.scope.world);
     add_id(canonical, "cut_id", request.cut);
     add_text(canonical, "reason", request.reason);
+    if (request.retention_ms != 0) {
+        add_u64(canonical, "retention_ms", request.retention_ms);
+    }
     return cell::digest_request(request.identity.key, canonical);
 }
 
@@ -661,6 +724,16 @@ Result<cell::RequestDigest> digest_release_timeline_cutpoint(
     add_id(canonical, "world", request.scope.world);
     add_id(canonical, "cut_id", request.cut);
     add_id(canonical, "pin_id", request.pin);
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_reap_timeline_cutpoints(
+    const ReapTimelineCutpointsRequest& request) {
+    cell::CanonicalRequest canonical{};
+    add_u64(canonical, "schema", timeline_request_schema_version);
+    add_id(canonical, "tenant", request.scope.tenant);
+    add_id(canonical, "world", request.scope.world);
+    add_u64(canonical, "limit", request.limit);
     return cell::digest_request(request.identity.key, canonical);
 }
 
