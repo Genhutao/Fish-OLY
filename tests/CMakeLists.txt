@@ -209,6 +209,12 @@ if(TARGET Oly::tool)
     target_link_libraries(oly_tests PRIVATE Oly::tool)
 endif()
 
+# Shared libpq plumbing: pure unit cases plus opt-in OLY_PG_DSN pool/error cases.
+if(TARGET Oly::pg)
+    target_sources(oly_tests PRIVATE unit/test_pg_pipeline.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::pg)
+endif()
+
 # PostgreSQL CellStore 集成测试：模块存在才编译；无 OLY_PG_DSN 时用例显式 SKIP。
 if(TARGET Oly::cell_pg)
     target_sources(oly_tests PRIVATE unit/test_cell_pg.cpp unit/test_cell_pg_deadline.cpp

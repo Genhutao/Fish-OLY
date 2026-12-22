@@ -119,6 +119,13 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/task_handoff_spool.cpp", "std::lock_guard", "宿主交接/恢复同步文件操作串行化"},
         {"src/app/src/task_handoff_spool.cpp", "fsync(", "本地交接证据文件及目录持久发布（POSIX）"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
+        // 共享 libpq 连接池为所有 *_pg 适配器提供同一槽位借还实现。
+        {"src/pg/src/pool.cpp", "std::mutex", "libpq 共享连接池槽位所有权"},
+        {"src/pg/src/pool.cpp", "std::condition_variable", "有界共享连接池借用唤醒"},
+        {"src/pg/src/pool.cpp", "std::unique_lock", "共享连接槽位借用截止等待"},
+        {"src/pg/src/pool.cpp", "std::lock_guard", "共享连接槽位归还短临界区"},
+        {"src/pg/include/oly/pg/pool.hpp", "std::mutex", "libpq 共享连接池槽位互斥声明"},
+        {"src/pg/include/oly/pg/pool.hpp", "std::condition_variable", "有界共享连接池借用唤醒声明"},
         {"src/cell_pg/src/postgres_store.cpp", "std::mutex", "libpq 连接池槽位所有权"},
         {"src/cell_pg/src/postgres_store.cpp", "std::condition_variable", "有界连接池借用唤醒"},
         {"src/cell_pg/src/postgres_store.cpp", "std::unique_lock", "连接槽位借用截止等待"},

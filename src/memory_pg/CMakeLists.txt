@@ -5,7 +5,7 @@ if(NOT TARGET Oly::cell_pg)
     return()
 endif()
 
-oly_define_module(memory_pg DEPS Oly::memory Oly::cell_pg)
+oly_define_module(memory_pg DEPS Oly::pg Oly::memory Oly::cell_pg)
 target_sources(oly_memory_pg PRIVATE src/postgres_memory_store.cpp)
 if(MSVC)
     target_compile_definitions(oly_memory_pg PRIVATE _CRT_SECURE_NO_WARNINGS)

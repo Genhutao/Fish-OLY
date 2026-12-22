@@ -24,7 +24,7 @@ if(NOT PostgreSQL_FOUND OR NOT TARGET PostgreSQL::PostgreSQL)
     return()
 endif()
 
-oly_define_module(cell_pg DEPS Oly::core Oly::cell Oly::world Oly::scene)
+oly_define_module(cell_pg DEPS Oly::core Oly::cell Oly::world Oly::scene Oly::pg)
 target_sources(oly_cell_pg PRIVATE
     src/postgres_store.cpp)
 # PUBLIC：测试/消费者需要 libpq 头（集成测试直接 seed 权威表）；同时让导入目标

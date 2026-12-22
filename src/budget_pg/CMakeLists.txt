@@ -5,7 +5,7 @@ if(NOT TARGET Oly::cell_pg)
     return()
 endif()
 
-oly_define_module(budget_pg DEPS Oly::budget Oly::cell_pg)
+oly_define_module(budget_pg DEPS Oly::pg Oly::budget Oly::cell_pg)
 target_sources(oly_budget_pg PRIVATE src/postgres_budget_store.cpp)
 if(MSVC)
     target_compile_definitions(oly_budget_pg PRIVATE _CRT_SECURE_NO_WARNINGS)

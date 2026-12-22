@@ -18,6 +18,9 @@
 // opposite orders: one of them waits for a lock the other already holds, never a cycle.
 #include "oly/timeline_pg/postgres_timeline_store.hpp"
 
+#include "oly/pg/libpq.hpp"
+#include "oly/pg/pool.hpp"
+
 #include <libpq-fe.h>
 
 #ifdef _WIN32
@@ -53,334 +56,43 @@ using namespace oly::timeline;
 
 namespace {
 
-// ── libpq result/parameter plumbing ─────────────────────────────────────────
+// ── Shared libpq plumbing bindings ─────────────────────────────────────────
 
-class PgResult {
-public:
-    explicit PgResult(PGresult* result = nullptr) noexcept : result_(result) {}
-    PgResult(PgResult&& other) noexcept : result_(other.result_) { other.result_ = nullptr; }
-    PgResult& operator=(PgResult&& other) noexcept {
-        if (this != &other) {
-            if (result_) PQclear(result_);
-            result_ = other.result_;
-            other.result_ = nullptr;
-        }
-        return *this;
-    }
-    PgResult(const PgResult&) = delete;
-    PgResult& operator=(const PgResult&) = delete;
-    ~PgResult() { if (result_) PQclear(result_); }
-    PGresult* get() const noexcept { return result_; }
-    operator PGresult*() const noexcept { return result_; }
+constexpr pg::ErrorProfile kErrorProfile{"timeline"};
 
-private:
-    PGresult* result_{};
-};
+using pg::PgResult;
+using pg::Params;
+using pg::Sql;
+using pg::Deadline;
+using pg::text_at;
+using pg::null_at;
+using pg::i64_at;
+using pg::u64_at;
+using pg::bool_at;
+using pg::optional_i64_at;
+using pg::bytea_at;
+using pg::id_at;
+using pg::IdBytes;
+using pg::id_bytes_at;
+using pg::id_from_bytes;
+using pg::id_bytes_of;
+using pg::digest_at;
+using pg::content_id_at;
 
-bool ok_status(PGresult* result) {
-    const auto status = PQresultStatus(result);
-    return status == PGRES_TUPLES_OK || status == PGRES_COMMAND_OK;
-}
-
-std::string sqlstate_of(PGresult* result) {
-    const char* state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
-    return state ? std::string{state} : std::string{};
-}
-
-// Stable, credential-free error mapping. A trigger/function that raises a bare
-// `timeline.<token>` message is surfaced as that code; everything else (including raw
-// libpq text) is collapsed to a category so no server detail or DSN reaches callers.
 Error sanitized_error(std::string_view operation, PGresult* result) {
-    const std::string state = sqlstate_of(result);
-    std::string code = "timeline.storage_error";
-    if (state == "40001" || state == "40P01") {
-        code = "timeline.serialization_failure";
-    } else if (state == "42501") {
-        code = "timeline.permission_denied";
-    } else if (state == "57014" || state == "55P03") {
-        code = "timeline.timeout";
-    } else if (state.rfind("08", 0) == 0) {
-        code = "timeline.storage_unavailable";
-    } else if (state == "23505" || state == "23503" || state == "23514") {
-        code = "timeline.constraint_violation";
-    } else if (state == "22P02" || state == "22001" || state == "22003") {
-        code = "timeline.invalid_input";
-    } else if (state == "P0001") {
-        code = "timeline.policy_rejected";
-    }
-    bool policy_code = false;
-    if (result) {
-        const char* primary = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
-        if (primary) {
-            const std::string_view text{primary};
-            if (text.size() > 9 && text.size() <= 96 && text.rfind("timeline.", 0) == 0) {
-                bool well_formed = true;
-                for (const char c : text) {
-                    if (!((c >= 'a' && c <= 'z') || c == '.' || c == '_')) {
-                        well_formed = false;
-                        break;
-                    }
-                }
-                if (well_formed) {
-                    code.assign(text);
-                    policy_code = true;
-                }
-            }
-        }
-    }
-    std::string message = policy_code ? "timeline policy rejected the operation"
-                                      : "timeline PostgreSQL operation failed";
-    if (!policy_code && !state.empty()) message += " (sqlstate " + state + ")";
-    if (!operation.empty()) message += ": " + std::string{operation};
-    return err(code, message);
+    return pg::sanitized_error(kErrorProfile, operation, result);
 }
-
-class Params {
-public:
-    void add(std::string value) {
-        owned_.push_back(std::move(value));
-        values_.push_back(owned_.back().c_str());
-    }
-    void add_i64(std::int64_t value) { add(std::to_string(value)); }
-    void add_u64(std::uint64_t value) { add(std::to_string(value)); }
-    void add_bool(bool value) { add(value ? "true" : "false"); }
-    void add_null() { values_.push_back(nullptr); }
-    template <typename Id>
-    void add_id(const Id& id) {
-        add(hex_of(id.bytes()));
-    }
-    void add_request_digest(const cell::RequestDigest& digest) {
-        add(hex_of(std::span<const std::byte>{digest.hash.bytes.data(),
-                                             digest.hash.bytes.size()}));
-    }
-    void add_content_id(const ContentId& digest) {
-        add(hex_of(std::span<const std::byte>{digest.bytes.data(), digest.bytes.size()}));
-    }
-    void add_raw16(const std::array<std::byte, 16>& bytes) { add(hex_of(bytes)); }
-    int size() const { return static_cast<int>(values_.size()); }
-    const char* const* data() const { return values_.data(); }
-
-private:
-    static std::string hex_of(std::span<const std::byte> bytes) {
-        static constexpr char digits[] = "0123456789abcdef";
-        std::string text = "\\x";
-        text.reserve(2 + bytes.size() * 2);
-        for (const std::byte byte : bytes) {
-            const auto value = std::to_integer<unsigned>(byte);
-            text.push_back(digits[value >> 4]);
-            text.push_back(digits[value & 0x0f]);
-        }
-        return text;
-    }
-    std::deque<std::string> owned_;
-    std::vector<const char*> values_;
-};
-
-// Absolute per-operation deadline. Every statement re-arms the transaction-local
-// statement_timeout to the remaining budget, so one slow query cannot outlive the
-// operation budget even when the session timeout is larger.
-struct Deadline {
-    std::chrono::steady_clock::time_point at;
-    explicit Deadline(int budget_ms)
-        : at(std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms)) {}
-    std::optional<int> remaining_ms() const {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= at) return std::nullopt;
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(at - now).count();
-        const auto bounded = std::min<std::int64_t>(
-            remaining, static_cast<std::int64_t>(std::numeric_limits<int>::max()));
-        return static_cast<int>(std::max<std::int64_t>(bounded, 1));
-    }
-};
-
-// One leased connection plus its operation budget/statement cap.
-struct Sql {
-    PGconn* conn{};
-    Deadline deadline;
-    int statement_timeout_cap_ms{0};
-
-    Sql(PGconn* connection, int client_budget_ms, int cap_ms)
-        : conn(connection), deadline(client_budget_ms), statement_timeout_cap_ms(cap_ms) {}
-
-    Result<PgResult> run(const std::string& statement, const Params& params,
-                         std::string_view operation) {
-        auto remaining = deadline.remaining_ms();
-        if (!remaining) {
-            return unexpected(err("timeline.timeout", "timeline query budget exhausted"));
-        }
-        int budget = *remaining;
-        if (statement_timeout_cap_ms > 0 && statement_timeout_cap_ms < budget) {
-            budget = statement_timeout_cap_ms;
-        }
-        const std::string set_timeout =
-            "SET LOCAL statement_timeout = " + std::to_string(budget);
-        PGresult* raw_timeout = PQexec(conn, set_timeout.c_str());
-        PgResult timeout_result{raw_timeout};
-        if (!raw_timeout || !ok_status(raw_timeout)) {
-            return unexpected(sanitized_error("set deadline", raw_timeout));
-        }
-        PGresult* raw = PQexecParams(conn, statement.c_str(), params.size(), nullptr,
-                                     params.data(), nullptr, nullptr, 0);
-        PgResult result{raw};
-        if (!raw || !ok_status(raw)) {
-            return unexpected(sanitized_error(operation, raw));
-        }
-        return result;
-    }
-};
-
 Result<PgResult> execute_simple(PGconn* conn, const char* statement) {
-    PGresult* raw = PQexec(conn, statement);
-    PgResult result{raw};
-    if (!raw || !ok_status(raw)) return unexpected(sanitized_error("statement", raw));
-    return result;
+    return pg::execute_simple(kErrorProfile, conn, statement);
 }
-
 Result<void> begin_transaction(PGconn* conn) {
-    auto begun = execute_simple(conn, "BEGIN");
-    if (!begun) return unexpected(begun.error());
-    return {};
+    return pg::begin_transaction(kErrorProfile, conn);
 }
-
 Result<void> rollback_transaction(PGconn* conn) {
-    PGresult* raw = PQexec(conn, "ROLLBACK");
-    PgResult result{raw};
-    if (!raw) {
-        return unexpected(err("timeline.storage_unavailable", "rollback lost connection"));
-    }
-    return {};
+    return pg::rollback_transaction(kErrorProfile, conn);
 }
-
-// COMMIT is the only declaration point. A missing/empty/transport failure reply is
-// unknown: the caller must reconcile the same command identity and never treat it as a
-// definite failure.
 Result<void> commit_transaction(PGconn* conn) {
-    PGresult* raw = PQexec(conn, "COMMIT");
-    PgResult result{raw};
-    if (!raw) {
-        return unexpected(err("timeline.commit_unknown",
-                              "timeline COMMIT reply was not observed"));
-    }
-    const auto status = PQresultStatus(raw);
-    if (status == PGRES_COMMAND_OK) return {};
-    if (status == PGRES_FATAL_ERROR && sqlstate_of(raw).rfind("08", 0) == 0) {
-        return unexpected(err("timeline.commit_unknown",
-                              "timeline COMMIT connection outcome unknown"));
-    }
-    const Error failure = sanitized_error("commit", raw);
-    (void)rollback_transaction(conn);
-    return unexpected(failure);
-}
-
-// ── Result column accessors ─────────────────────────────────────────────────
-
-std::string text_at(PGresult* result, int row, int column) {
-    return std::string(PQgetvalue(result, row, column),
-                       static_cast<std::size_t>(PQgetlength(result, row, column)));
-}
-
-bool null_at(PGresult* result, int row, int column) {
-    return PQgetisnull(result, row, column) != 0;
-}
-
-std::int64_t i64_at(PGresult* result, int row, int column) {
-    const auto text = text_at(result, row, column);
-    std::int64_t value{};
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{}) return 0;
-    return value;
-}
-
-std::uint64_t u64_at(PGresult* result, int row, int column) {
-    const auto text = text_at(result, row, column);
-    std::uint64_t value{};
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{}) return 0;
-    return value;
-}
-
-bool bool_at(PGresult* result, int row, int column) {
-    const auto text = text_at(result, row, column);
-    return text == "t" || text == "true" || text == "1";
-}
-
-std::optional<std::int64_t> optional_i64_at(PGresult* result, int row, int column) {
-    if (null_at(result, row, column)) return std::nullopt;
-    return i64_at(result, row, column);
-}
-
-std::vector<std::byte> bytea_at(PGresult* result, int row, int column) {
-    const auto text = text_at(result, row, column);
-    if (text.size() < 2 || text[0] != '\\' || (text[1] != 'x' && text[1] != 'X')) return {};
-    const auto hex_digit = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    std::vector<std::byte> out;
-    out.reserve((text.size() - 2) / 2);
-    for (std::size_t i = 2; i + 1 < text.size(); i += 2) {
-        const int high = hex_digit(text[i]);
-        const int low = hex_digit(text[i + 1]);
-        if (high < 0 || low < 0) return {};
-        out.push_back(static_cast<std::byte>((high << 4) | low));
-    }
-    return out;
-}
-
-using IdBytes = std::array<std::byte, 16>;
-
-template <typename Id>
-std::optional<Id> id_at(PGresult* result, int row, int column) {
-    if (null_at(result, row, column)) return std::nullopt;
-    const auto bytes = bytea_at(result, row, column);
-    if (bytes.size() != 16) return std::nullopt;
-    Ulid::Bytes id_bytes{};
-    std::copy(bytes.begin(), bytes.end(), id_bytes.begin());
-    return Id::from_bytes(id_bytes);
-}
-
-std::optional<IdBytes> id_bytes_at(PGresult* result, int row, int column) {
-    if (null_at(result, row, column)) return std::nullopt;
-    const auto bytes = bytea_at(result, row, column);
-    if (bytes.size() != 16) return std::nullopt;
-    IdBytes out{};
-    std::copy(bytes.begin(), bytes.end(), out.begin());
-    return out;
-}
-
-template <typename Id>
-Id id_from_bytes(const IdBytes& bytes) {
-    Ulid::Bytes raw{};
-    std::copy(bytes.begin(), bytes.end(), raw.begin());
-    return Id::from_bytes(raw);
-}
-
-template <typename Id>
-IdBytes id_bytes_of(const Id& id) {
-    IdBytes out{};
-    std::copy(id.bytes().begin(), id.bytes().end(), out.begin());
-    return out;
-}
-
-std::optional<cell::RequestDigest> digest_at(PGresult* result, int row, int column) {
-    if (null_at(result, row, column)) return std::nullopt;
-    const auto bytes = bytea_at(result, row, column);
-    if (bytes.size() != 32) return std::nullopt;
-    cell::RequestDigest digest;
-    std::copy(bytes.begin(), bytes.end(), digest.hash.bytes.begin());
-    return digest;
-}
-
-std::optional<ContentId> content_id_at(PGresult* result, int row, int column) {
-    if (null_at(result, row, column)) return std::nullopt;
-    const auto bytes = bytea_at(result, row, column);
-    if (bytes.size() != 32) return std::nullopt;
-    ContentId id;
-    std::copy(bytes.begin(), bytes.end(), id.bytes.begin());
-    return id;
+    return pg::commit_transaction(kErrorProfile, conn);
 }
 
 Error storage_corruption(std::string_view what) {
@@ -915,103 +627,28 @@ Result<std::uint64_t> seal_subtree(Sql& sql, const TimelineScope& scope, Session
 } // namespace
 
 struct PostgresTimelineStore::Impl {
-    explicit Impl(PostgresTimelineStoreOptions options_in) : options(std::move(options_in)) {}
+    explicit Impl(PostgresTimelineStoreOptions options_in)
+        : options(std::move(options_in)),
+          pool(pg::PoolOptions{options.connection_string, options.statement_timeout_ms,
+                               options.lock_timeout_ms, options.pool_size,
+                               options.pool_acquire_timeout_ms},
+               pg::PoolVocabulary{"timeline.unavailable",
+                                  "cannot open a PostgreSQL connection",
+                                  "timeline.pool_exhausted",
+                                  "timeline connection pool is exhausted",
+                                  "", ""},
+               pg::PoolMode::lazy) {}
 
     PostgresTimelineStoreOptions options;
-    std::mutex pool_mutex;
-    std::condition_variable pool_cv;
-    std::vector<PGconn*> connections;
-    std::vector<bool> busy;
+    pg::ConnectionPool pool;
 
-    PGconn* open_connection() const {
-        PGconn* conn = PQconnectdb(options.connection_string.c_str());
-        if (!conn || PQstatus(conn) != CONNECTION_OK) {
-            if (conn) PQfinish(conn);
-            return nullptr;
-        }
-        if (options.statement_timeout_ms > 0) {
-            const std::string statement =
-                "SET statement_timeout = " + std::to_string(options.statement_timeout_ms);
-            PGresult* set_result = PQexec(conn, statement.c_str());
-            if (set_result) PQclear(set_result);
-        }
-        if (options.lock_timeout_ms > 0) {
-            const std::string lock =
-                "SET lock_timeout = " + std::to_string(options.lock_timeout_ms);
-            PGresult* lock_result = PQexec(conn, lock.c_str());
-            if (lock_result) PQclear(lock_result);
-        }
-        PGresult* encoding = PQexec(conn, "SET client_encoding TO 'UTF8'");
-        if (encoding) PQclear(encoding);
-        return conn;
-    }
-
-    struct Lease {
-        Impl* owner{};
-        PGconn* conn{};
-        std::size_t slot{};
-        Lease(Impl* owner_in, PGconn* conn_in, std::size_t slot_in)
-            : owner(owner_in), conn(conn_in), slot(slot_in) {}
-        ~Lease() {
-            if (owner && conn) {
-                std::lock_guard<std::mutex> guard(owner->pool_mutex);
-                owner->busy[slot] = false;
-                owner->pool_cv.notify_one();
-            }
-        }
-        Lease(const Lease&) = delete;
-        Lease& operator=(const Lease&) = delete;
-        Lease(Lease&& other) noexcept
-            : owner(other.owner), conn(other.conn), slot(other.slot) {
-            other.owner = nullptr;
-            other.conn = nullptr;
-        }
-        Lease& operator=(Lease&&) = delete;
-    };
-
-    // The slot mutex protects only slot ownership (never SQL). Waiting for a slot has its
-    // own budget and never consumes the operation's query budget.
-    Result<Lease> acquire() {
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(options.pool_acquire_timeout_ms);
-        std::unique_lock<std::mutex> guard(pool_mutex);
-        for (;;) {
-            for (std::size_t i = 0; i < busy.size(); ++i) {
-                if (busy[i]) continue;
-                PGconn* conn = connections[i];
-                if (!conn || PQstatus(conn) != CONNECTION_OK) {
-                    if (conn) {
-                        PQfinish(conn);
-                        connections[i] = nullptr;
-                    }
-                    conn = open_connection();
-                    connections[i] = conn;
-                }
-                if (!conn) {
-                    return unexpected(err("timeline.unavailable",
-                                          "cannot open a PostgreSQL connection"));
-                }
-                busy[i] = true;
-                return Lease{this, conn, i};
-            }
-            if (pool_cv.wait_until(guard, deadline) == std::cv_status::timeout) {
-                return unexpected(err("timeline.pool_exhausted",
-                                      "timeline connection pool is exhausted"));
-            }
-        }
-    }
-
-    void close_all() {
-        std::lock_guard<std::mutex> guard(pool_mutex);
-        for (PGconn*& conn : connections) {
-            if (conn) PQfinish(conn);
-            conn = nullptr;
-        }
-        busy.assign(connections.size(), false);
-    }
+    PGconn* open_connection() const { return pool.open_connection(); }
+    Result<pg::ConnectionPool::Lease> acquire() { return pool.acquire(); }
+    void close_all() { pool.close_all(); }
 
     Sql session(PGconn* conn) const {
-        return Sql{conn, options.client_query_timeout_ms, options.statement_timeout_ms};
+        return Sql{conn, options.client_query_timeout_ms, options.statement_timeout_ms,
+                   kErrorProfile};
     }
 
     // ── Transaction scaffolding ─────────────────────────────────────────────
@@ -1818,14 +1455,12 @@ Result<std::unique_ptr<PostgresTimelineStore>> PostgresTimelineStore::open(
                               "invalid PostgreSQL timeline store options"));
     }
     auto impl = std::make_unique<Impl>(std::move(options));
-    impl->connections.resize(static_cast<std::size_t>(impl->options.pool_size), nullptr);
-    impl->busy.assign(impl->connections.size(), false);
     PGconn* first = impl->open_connection();
     if (!first) {
         return unexpected(err("timeline.unavailable",
                               "cannot open a PostgreSQL timeline connection"));
     }
-    impl->connections[0] = first;
+    impl->pool.adopt_first(first);
     auto migration = execute_simple(
         first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 32");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&

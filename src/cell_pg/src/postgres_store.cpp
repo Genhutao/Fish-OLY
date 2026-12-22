@@ -11,6 +11,7 @@
 
 #include "oly/cell_pg/postgres_store.hpp"
 #include "oly/cell/commit_batch_codec.hpp"
+#include "oly/pg/libpq.hpp"
 #include "oly/core/hash.hpp"
 
 #ifdef _WIN32
@@ -60,29 +61,7 @@ constexpr std::size_t history_fact_overhead = 128;
 
 // Small RAII wrapper that converts implicitly to PGresult* so row-inspection helpers
 // remain terse while ownership stays with this translation unit.
-class PgResult {
-public:
-    explicit PgResult(PGresult* result = nullptr) noexcept : result_(result) {}
-    PgResult(PgResult&& other) noexcept : result_(other.result_) { other.result_ = nullptr; }
-    PgResult& operator=(PgResult&& other) noexcept {
-        if (this != &other) {
-            if (result_) PQclear(result_);
-            result_ = other.result_;
-            other.result_ = nullptr;
-        }
-        return *this;
-    }
-    PgResult(const PgResult&) = delete;
-    PgResult& operator=(const PgResult&) = delete;
-    ~PgResult() {
-        if (result_) PQclear(result_);
-    }
-    PGresult* get() const noexcept { return result_; }
-    operator PGresult*() const noexcept { return result_; }
-
-private:
-    PGresult* result_{};
-};
+using pg::PgResult;
 
 bool tuples_or_command(PGresult* result) {
     const auto status = PQresultStatus(result);
@@ -339,50 +318,7 @@ Result<PgResult> simple_query(PgConn& conn, const char* sql) {
     return std::move(*result);
 }
 
-class Params {
-public:
-    void add(std::string value) {
-        owned_.push_back(std::move(value));
-        values_.push_back(owned_.back().c_str());
-    }
-    void add_i64(std::int64_t value) { add(std::to_string(value)); }
-    void add_i32(std::int32_t value) { add(std::to_string(value)); }
-    void add_u64(std::uint64_t value) { add(std::to_string(value)); }
-    void add_bool(bool value) { add(value ? "true" : "false"); }
-    void add_null() { values_.push_back(nullptr); }
-    void add_optional_i64(const std::optional<std::int64_t>& value) {
-        if (value) add_i64(*value);
-        else add_null();
-    }
-    void add_bytea(const std::byte* data, std::size_t size) {
-        static constexpr char digits[] = "0123456789abcdef";
-        std::string text;
-        text.reserve(2 + size * 2);
-        text += "\\x";
-        for (std::size_t i = 0; i < size; ++i) {
-            const auto value = std::to_integer<std::uint8_t>(data[i]);
-            text.push_back(digits[value >> 4]);
-            text.push_back(digits[value & 0x0f]);
-        }
-        add(std::move(text));
-    }
-    template <typename Id>
-    void add_id(const Id& id) {
-        add_bytea(id.bytes().data(), id.bytes().size());
-    }
-    void add_content(const ContentId& content) {
-        add_bytea(content.bytes.data(), content.bytes.size());
-    }
-    void add_bytes(const std::vector<std::byte>& bytes) {
-        add_bytea(bytes.data(), bytes.size());
-    }
-    int size() const { return static_cast<int>(values_.size()); }
-    const char* const* data() const { return values_.data(); }
-
-private:
-    std::deque<std::string> owned_; // deque references are stable across push_back
-    std::vector<const char*> values_;
-};
+using pg::Params;
 
 Result<PgResult> exec_params(PgConn& conn, const char* sql, const Params& params) {
     auto result = send_query(conn, [&] {
