@@ -526,6 +526,16 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-22）：** schema 0030 在真实回环测试库应用（无新表，迁移行 30；新增 partial index/约束替换/守卫触发器替换）；纯领域 `[budget]` 20 个用例/1043 条断言、真实 PostgreSQL `[integration][cell_pg][budget]` 15 个用例/4121 条断言（含到期租约/手工预留拒绝/未到期/越权/重放/冲突/关闭账期到期/使用对账/直接 SQL 篡改/worker 集成）、真实 HTTP+PG `[integration][api][cell][budget]` 4 个用例/1171 条断言通过；gate 自扫 7 个用例/4178 条断言通过（登记 `budget_expiry_worker.cpp` 的单写者收束线程与短锁）；运行角色脚本 7/7（要求迁移 30，预算表授权沿用 0020，无新表）与逻辑恢复 9/9（迁移 1–30）通过；完整 Release CTest **18/18**（160.08 s，`oly.pg` 128.50 s）通过。验收中修正的假设/现象：`manual`（默认）预留摘要不新增字段以保持既有 F4 回执可重放，只有 `lease` 显式改变意图与摘要；租约创建要求截止点在 DB 时间内严格未来，到期测试使用新鲜 DB 时钟加 ≥500ms 截止点与 650ms 等待避免夹具时钟陈旧；到期守卫拒绝改写 `expiry_policy`/终态行；到期扫描使用数据库时间而非进程时间。尚未覆盖：manual 过期、外部未知效果对账、跨 Cell/分区租约、分布式 worker 协调或外部时钟；本切片不改变 N2–N5 未完成状态。
 
+### 8.1.17 F4++ 权益后台自动对账调度：有界周期双账本对账与显式装配（2026-12-22）
+
+**背景与边界。** F4++/F4+++ 的 `apply` 是显式请求触发的对账步骤：订阅变更只追加 pending 预算/角色翻译，调用方必须主动调用 HTTP `apply` 才会推进到预算根授信/降级与世界角色授予/撤销。本切片复用既有后台 worker 模式，为 `apply` 增加固定线程、有界周期调度，使待处理翻译无需外部轮询即可收敛；不新增 schema、不新建第二套写入协议、不改变翻译状态机或权限语义，不做分布式租约/多 worker 抢占、支付/发票/按量计价或订阅实时推送。
+
+**D-ENT-7：有界周期对账 worker 与失败语义。** `app::EntitlementReconcileWorker`（header/实现固定在 app 模块）以显式 `(tenant, actor, batch_limit 1..32, interval 1..3600000ms, retry_blocked)` 配置，每个 tick 在串行临界区调用一次 `CellService::apply_entitlement_translations`：预算翻译沿用确定性预算命令与不可变分录，角色翻译沿用确定性世界 grant ID 与 `grant.issue/revoke`；结果计数直接来自 apply 结果并分别报告 `budget_items`/`role_items`/`applied`/`blocked`/`unknown`/`truncated`；批次准备失败（缺服务、非法选项、权限拒绝或存储错误）置 `failed=true` 与机器 `error_code`，不伪造成功也不绕过预算治理。默认 `retry_blocked=false`，仅处理 pending 行，避免对永久拒绝的 blocked 行每周期重试；显式 `retry_blocked=true` 才把 blocked 重置为 pending 重试。预算 COMMIT/世界 COMMIT 未知保持 pending，并由下一 tick 以同一确定性意图收敛，不在 worker 层盲重发。后台线程启动立即对账一次后按间隔唤醒，`start()` 拒绝重复启动，`stop()` 幂等并 join 在途 tick；线程预算表新增 `entitlement_worker` 行。
+
+**D-ENT-8：`oly-server` 显式 opt-in 装配。** 仅在设置 `OLY_ENTITLEMENT_RECONCILE_ACTOR`（非 nil principal ULID）时启用，要求同时配置 `OLY_ENTITLEMENT_DSN` 与 `OLY_BUDGET_DSN`（预算翻译与世界角色授予分别依赖两个权威存储）以及合法 `OLY_CELL_TENANT`；可选 `OLY_ENTITLEMENT_RECONCILE_LIMIT`（默认 8，即 `default_entitlement_translation_batch`，范围 1..32）、`OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS`（默认 1000，范围 1..3600000）与 `OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED`（0/1，默认 0）。只设置任一相关环境变量而缺少 actor、DSN 或值非法均启动失败；构建未包含 worker 的 `oly-server` 遇到这些变量也 fail closed。停机在 server 停止前先 stop worker。
+
+**验收记录（2026-12-22）：** 无 schema 变更（迁移保持 30，门禁不变）；纯领域 `[entitlement]` 11 个用例/484 条断言（新增 worker 选项边界与非法值校验）、真实 PostgreSQL `[integration][cell_pg][entitlement]` 9 个用例/2377 条断言（新增真实 worker tick：预算 1000+300 根授额、角色 grant 应用与缺失角色 blocked、`retry_blocked=false` 跳过/`true` 重试后 grant 生效且 grant ID 与确定性派生一致、取消同 tick 应用 downgrade+revoke、升级应用差额、后台线程收敛新订阅并拒绝重复 start/干净 stop）、真实 HTTP+PG `[integration][api][cell][entitlement]` 4 个用例/1175 条断言（既有路由无回归）通过；gate 自扫 7 个用例/4208 条断言通过（登记 `entitlement_reconcile_worker.cpp` 的固定线程/短锁）；运行角色脚本 7/7 与逻辑恢复 9/9（迁移 1–30）通过；完整 Release CTest **18/18**（146.00 s，`oly.pg` 124.20 s）通过。尚未覆盖：多 worker 租约/抢占、跨租户并行调度、blocked 退避与告警、翻译到期/撤销的独立周期策略、订阅实时推送；本切片不改变 N2–N5 未完成状态。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
