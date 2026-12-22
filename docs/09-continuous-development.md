@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-22。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.14 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-22。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.15 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -170,6 +170,16 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **验收中修正的测试/门禁假设。** 0028 的 applied 终态拒改探针需加 `WHERE status='applied'`（否则先命中 pending→pending 转换拒绝）；新增外键使 `director_injections` 单表 `TRUNCATE` 先被 PostgreSQL FK 检查拒绝（既有守卫测试改为断言 `foreign key constraint`，并保留新表截断守卫断言）；逻辑恢复脚本测试的空表预期清单加入 `director_memory_translations`；HTTP 分页证据按 `translation_id`（域分离哈希）排序而非注入序号，测试改为按确定性 ID 识别两侧并断言对应字段。
 - **尚未覆盖。** 后台自动对账调度、模型直接消费导演记忆、注入编辑/撤回、记忆遗忘/合并策略与性能基准；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-22 F5+++++ 世界级批量导演控制实施记录
+
+- **范围。** 在 F5+ 控制面与确定性导演命令之上增加显式有界批量控制：一条签名命令在单事务内对同一世界 1..32 个唯一会话执行 pause/resume/step，逐会话走既有状态机并生成确定性逐会话命令 ID，记录不可变批次回执与逐会话结果状态快照。批次不修改时间线 `committed_seq`/事实/注入/召回/游标/记忆翻译，不隐式选取世界全部会话，不跨世界/跨租户，不做批次撤销、自动重试或推送；复用 `OLY_DIRECTOR_DSN`，无新增 DSN。
+- **schema 0029 与触发器。** `director_batches`（主键 `(tenant_id,batch_id)`、唯一 `(tenant_id,command_id)`、world 外键、动作形状 CHECK、`session_count` 1..32）与 `director_batch_items`（主键 `(tenant_id,batch_id,ordinal)`、唯一 `(tenant_id,batch_id,session_id)` 与 `(tenant_id,command_id)`、world/session 外键、完整状态快照列与 shape CHECK）。6 个触发器：批次/条目行守卫拒绝 UPDATE/DELETE；条目插入校验父批次存在、世界一致、ordinal 范围、变更后 mode/steps 与批次动作一致；两表截断守卫；两表各一个延迟约束触发器在 COMMIT 强制恰有 `session_count` 条条目。`PostgresDirectorStore::open` 门禁提升到迁移 29（12 张导演表检查），0023–0028 结构不改写。
+- **领域与事务语义。** 动作 `pause/resume/step` 对应 `director.batch_pause/resume/step`；`batch_id` 域分离派生（完整 CommandKey 字段），逐会话 `command_id` 沿用批次命令 ULID 时间戳前 6 字节 + 域分离 SHA-256 前 10 字节（batch_id+session）。摘要把唯一条目按 16 字节 ID 升序规范化后作为单个 `sessions` 字段计入，因此请求顺序不影响摘要/锁序/存储顺序，重复/空/超 32/nil 会话被拒绝。事务锁序世界 `FOR SHARE`（active）→ actor `perm_director` → `INSERT ... ON CONFLICT DO NOTHING RETURNING 1` 批次回执；冲突则读取原批次核对 world/actor/action/mode/step_count/digest/session_count，精确一致返回原快照 `replayed=true`，否则 `director.identity_conflict`。新批次按规范序逐个锁定会话与状态行（`FOR UPDATE`）、执行既有迁移、持久化状态、写条目；任一目标失败整笔回滚。读取需世界 `perm_read_world`，`get_batch` 返回不可变批次+有序条目快照，`list_batches` 按 `batch_id` 哈希序键集分页（1..64，默认 64）。
+- **HTTP 装配。** `POST /v1/cell/worlds/{world}/timeline/director/batches`（admin scope，body `{command, action, sessions, mode?, n?}`，201 新建 / 200 重放，`state:"batched"`，`effect:{batch,items:[{batch_id,ordinal,session,command,state}]}`）、`GET .../timeline/director/batches?limit=&after_batch=`（read scope，`{batches,truncated}`）、`GET .../timeline/director/batches/{batch}`（read scope，`{batch,items}`）。错误映射沿用导演域：`director.batch_not_found` 404；批次/条目不可变、不完整、转换冲突 409；输入与 scope/permission 门禁 400/403；缺存储 503 `director.unavailable`。
+- **验证。** Release 构建收敛（`python scripts/build.py oly_tests --jobs 4`）；纯领域 `[director]` 21 个用例/942 条断言、真实 PostgreSQL `[integration][cell_pg][director]` 10 个用例/3255 条断言、真实 HTTP+PG `[integration][api][cell][director]` 9 个用例/2693 条断言通过；gate 自扫 7 个用例/4148 条断言通过；运行角色脚本 7/7（要求迁移 29，两张批次表仅 SELECT/INSERT，拒绝 UPDATE/DELETE/TRUNCATE）与逻辑恢复 9/9（迁移 1–29、两张批次表为空表）通过；完整 Release CTest **18/18**（233.52 s，`oly.pg` 133.22 s）通过。
+- **验收中修正的假设/现象。** 规范摘要不允许重复字段名，故会话集合编码为单一 `sessions` 字段（按规范顺序拼接 16 字节 ID）；`director_batches` 单表 TRUNCATE 先被条目外键拒绝（测试断言外键拒绝，条目表截断守卫单独实测）；批次按规范排序逐目标执行且整体回滚，错误码取决于首个失败目标（测试用单目标构造未知/封存错误）；`seed_session(sealed)` 保持既有夹具语义。`director_memory_translations` 的 migrated fixture 继续作为迁移链前缀保留。
+- **尚未覆盖。** 世界全部会话自动选择/游标、跨世界或跨 Cell 批次、批次撤销/后台重试、批量指令实时推送与性能基准；本切片不改变 N2–N5 未完成状态。
+
 ## 当前状态
 
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
@@ -188,6 +198,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | F4++ · 订阅/权益装配 | `src/entitlement`、schema 0024（3 表/6 触发器）、`src/entitlement_pg`、CellService/Gateway/HTTP 与 `OLY_ENTITLEMENT_DSN` opt-in 已落地并定向验收：`[entitlement]` 8/329、真实 PG 5/1101、HTTP 3/647；完整 CTest 18/18（325.26 s）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–24） | 支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度与订阅实时推送；不影响 N2–N5 未完成状态 |
 | F5+++ · 导演消费游标 | schema 0027（3 表/7 触发器）、`director_cursors`/`director_cursor_commands`/`director_injection_recalls`、确定性水位前进与幂等 ack、单快照 pending 键集分页、按注入召回与 HTTP `cursor|pending|ack|injections/{seq}/recall` 已落地并定向验收：`[director]` 17/725、真实 PG 8/2349、HTTP 6/1692、gate 7/4118；完整 CTest 18/18（274.30 s）；脚本 44 例通过 | 执行器真正消费 turn 驱动模型/注入转记忆/多会话批量控制与性能基准；不影响 N2–N5 未完成状态 |
 | F5++++ · 导演注入转记忆 | `b89f512` 已提交：schema 0028（1 表/2 触发器、门禁 28/10 表）、`director_memory_translations` 同事务 pending 翻译、确定性 translation/memory/memory-command ID、`list/prepare/complete` 有序对账、`apply` 经既有 F3 记忆权威物化 episode 候选 revision（applied 终态/blocked 重试/UnknownCommit 留 pending）、`POST /v1/cell/director/memory-translations/apply` 与 `GET .../director/memory-translations`；`[director]` 19/823、真实 PG 9/2748、HTTP 8/2287、gate 7/4148；完整 CTest 18/18（179.51 s，`oly.pg` 119.64 s）；运行角色 7/7 与逻辑恢复 9/9（迁移 1–28） | 后台自动对账调度、模型消费导演记忆、注入编辑/撤回、记忆遗忘/合并策略与性能基准；不影响 N2–N5 未完成状态 |
+| F5+++++ · 世界级批量导演控制 | `f42118f` 已提交：schema 0029（2 表/6 触发器、门禁 29/12 表）、`director_batches`/`director_batch_items` 不可变回执与逐会话完整状态快照、有界 1..32 会话原子 pause/resume/step、规范排序摘要与确定性逐会话命令、`POST .../timeline/director/batches` 与 `GET .../batches[/{batch}]`、延迟恰 N 条完整性与删改截断守卫；`[director]` 21/942、真实 PG 10/3255、HTTP 9/2693、gate 7/4148；完整 CTest 18/18（233.52 s，`oly.pg` 133.22 s）；运行角色 7/7 与逻辑恢复 9/9（迁移 1–29） | 世界全部会话选择器/游标、跨世界或跨 Cell 批次、批次撤销/后台重试、批量推送与性能基准；不影响 N2–N5 未完成状态 |
 | F4+++ · 订阅角色授予翻译 | schema 0025（订阅角色列 + 1 表/2 触发器）、角色翻译账本与确定性世界 grant ID、`apply` 双账本对账、世界 `grant.issue/revoke` 接入与 `.../role-translations` HTTP 路由已落地并定向验收：`[entitlement]` 10/472、真实 PG 8/1836、HTTP 4/1071、gate 7/4118；完整 CTest 17/18（唯一失败分片单独重跑通过，flaky）；脚本 7/7 + 逻辑恢复 9/9（迁移 1–25） | 支付/发票/退款与按量计价、跨租户合并订阅、后台自动对账调度、角色翻译到期/委托链展开与订阅实时推送；不影响 N2–N5 未完成状态 |
 | N1 · 客户端 deadline | `6c46e67` 已提交逐查询客户端绝对期限与 UnknownCommit 语义；定向 5 个用例、279 条断言通过 | 不提供整笔事务或端到端延迟保证；DNS/connect-start 仍可能同步阻塞 |
 | N1 · 事务连接池与启动配置 | `7108a75` 已提交固定容量连接池；定向 `[pool]` 14 个用例、4051 条断言通过，包含既有 writer pool 测试，不能视为 14 个新增 PG 用例；`e5143c9` 启动配置编译及 24 项实际启动检查通过 | 容量/竞争性能仍需同语义基准 |
@@ -228,6 +239,7 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 | 提交 | 已实现与剩余边界 |
 |---|---|
+| `f42118f` | F5+++++ 世界级批量导演控制：schema 0029（2 表/6 触发器）、`director_batches`/`director_batch_items` 不可变回执与逐会话状态快照、1..32 会话原子 pause/resume/step、规范排序摘要与确定性逐会话命令、HTTP admin batch 与 read audit 列表/详情、延迟完整性守卫、角色/备份脚本迁移 29 门禁；`[director]` 21/942、真实 PG 10/3255、HTTP 9/2693、gate 7/4148、完整 CTest 18/18（233.52 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–29）。世界全部会话选择器、跨 Cell 批次、批次撤销/重试与性能基准仍缺 |
 | `b89f512` | F5++++ 导演注入转记忆：schema 0028（1 表/2 触发器）、注入同事务 pending 翻译账本、确定性 translation/memory/memory-command ID、`list/prepare/complete` 有序对账、`CellService` 经既有 F3 `memory.revision.put` 权威幂等物化 episode 候选 revision（applied 终态、blocked 重试、UnknownCommit 留 pending）、HTTP admin `apply` 与 read 证据页、角色/备份脚本迁移 28 门禁与测试；`[director]` 19/823、真实 PG 9/2748、HTTP 8/2287、gate 7/4148、完整 CTest 18/18（179.51 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–28）。后台自动对账调度、模型消费导演记忆、注入编辑/撤回与性能基准仍缺 |
 | `888d132` | F5++ 导演运行时推进账本：schema 0026（2 表/5 触发器）、确定性 Q16.16 推进决策与不可变 turn 意图、独立 tick 回执表（不改写 0023 约束）、`.../director/tick|turn|turns` HTTP 读面、复用 `OLY_DIRECTOR_DSN`；`[director]` 13/485、真实 PG 8/2184、HTTP 5/1278、gate 7/4118、Release CTest 18/18（300.75 s）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–26）。执行器真正消费 turn 驱动模型、注入转记忆、召回实时影响与多会话批量暂停仍缺 |
 | `4d53485` | F4+++ 订阅角色授予自动翻译：schema 0025（订阅加 2 列 + 1 表/2 触发器）、确定性世界 grant ID 与双账本 `apply`（预算+角色分别报告）、世界 `grant.issue/revoke` 接入、`IssueWorldGrantRequest` 显式 grant ID、`.../role-translations` HTTP 读面、gate 按登记制补登 apply `id_mutex`；`[entitlement]` 10/472、真实 PG 8/1836、HTTP 4/1071、gate 7/4118、Release CTest 17/18（唯一失败分片单独重跑通过，flaky）、运行角色 7/7 与逻辑恢复 9/9（迁移 1–25）。支付/发票/按量计价、后台自动对账、角色翻译到期/委托链与订阅实时推送仍缺 |
