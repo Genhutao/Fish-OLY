@@ -648,11 +648,23 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-24）：** 代码提交 `854bea3`。全树构建收敛；`[unit][startup]` 7 个用例/90 条断言（默认生产、显式 `--production`、冲突/重复/非法选择器）；`[unit][app][server_bootstrap]` 2 个用例/48 条断言（Owner ULID 缺失/非法/有效、令牌长度边界/可见 ASCII/单个 LF/CRLF、文件缺失/不可读）；`[golden][api][lifecycle][bootstrap]` 1 个用例/19 条断言（fresh 引导 Owner、bootstrap token 只能兑换、兑换 token 访问健康/就绪、`dev-root` 401、共享日志激活后引导与重启、既有身份缺 Owner fail closed）；`[golden][api][lifecycle]` 4 个用例/178 条断言；gate 自扫 7 个用例/4358 条断言；真实 `oly-server` 进程冒烟：生产缺 `OLY_CELL_DSN`/`OLY_CELL_BOOTSTRAP=1`/缺 `OLY_LLM_HOST`/缺令牌文件均退出 2 且不创建数据根；完整生产配置默认启动后 `POST /v1/auth/tokens` 兑换 Owner token、live/ready 200、`/v1/metrics` 200、bootstrap token 与 `dev-root` 均 401、无 `world.txt`、同存储重启复用持久 Owner、日志含 `mode=production` 且无令牌/`DEMO mode`；`--demo`/`OLY_DEMO=1` 仍启动并创建 `world.txt`、`dev-root` 可访问 live；完整 Release CTest **18/18**（197.59 s，`oly.pg` 134.61 s）。无 schema/迁移（保持 34）与脚本门禁变化，未重跑逻辑恢复（沿用迁移 34 证据）；尚未覆盖：正式双角色部署与连接冒烟、统一编排/进程监督、宿主持久 handoff 消费、外部 metrics/trace/告警路由、凭据过期/撤销持久化与外部身份映射。
 
+### 8.1.28 API 凭据持久化、过期与撤销（2026-12-24）
+
+**背景与边界。** 此前 `api::Auth` 是进程内明文 token 表：`POST /v1/auth/tokens` 签发的凭据重启即失效，无 TTL、无撤销、无运维读面，生产只能反复依赖静态 bootstrap token。本切片把凭据表改为 SHA-256 摘要索引并增加可选文件快照、绝对 TTL、Owner 列表/撤销、自撤销与生命周期指标；不新增 schema/迁移（保持 34），不改变 `dev-root`、bootstrap 令牌兑换与访客令牌语义。
+
+**D-AUTH-1：摘要索引与生命周期模型。** `Auth` 以 `SHA-256(token)`（32 字节 `ContentId`）为键，内存与磁盘均不保存 Bearer 明文；`Credential` 增加 `created_at_ms`、可选 `expires_at_ms`/`revoked_at_ms` 与 `revoked()/expired(now)/active(now)`；`records()/replace_records()` 提供完整快照读/原子替换，`stats(now)` 返回 total/active/expired/revoked（撤销优先于过期）。既有 `register_token`/`register_service_token` 兼容为无到期、未撤销记录。`ServerConfig` 增加 `credentials_file`、`api_token_ttl_ms`（Server 默认 0；`server_main` 默认 24 小时、允许 0..30 天）、`api_credential_capacity`（默认 4096，上限 65536）与可注入 `wall_clock_ms`；`Server::api_epoch_ms()` 为凭据墙钟，`credential_stats()` 供指标读取。
+
+**D-AUTH-2：持久快照。** `api::load_credential_file`/`save_credential_file`（`src/api/src/credential_store.cpp`）读写 `{"version":1,"credentials":[{digest,principal,kind,scopes,created_at_ms,expires_at_ms,revoked_at_ms}]}`：摘要 64 位 hex 唯一、kind/scopes/时间戳/非 nil principal 严格校验，16 MiB 与 65536 条上限；损坏/不可读/超限 fail closed（`api.credentials_corrupt|unreadable|too_large`）。保存按摘要升序确定性输出，写临时文件→`_commit`/`fsync`→`MoveFileExW(REPLACE_EXISTING)`/POSIX rename 原子替换并清理临时文件（`api.credentials_write_failed`，失败不破坏旧文件）。`Server::create` 在 `credentials_file` 非空时加载；缺失则预写空快照（启动即发现不可写路径）；每次签发/撤销在 `credential_mu_` 下先持久提交再替换内存表，失败返回 500 `auth.credential_persist_failed` 且内存不变；达到容量先清理过期/撤销记录，活跃记录永不驱逐，仍满返回 429 `auth.credential_capacity`。`server_main` 在两种模式都把快照固定为 `<root>/credentials.v1.json` 并记录配置行。
+
+**D-AUTH-3：HTTP 生命周期。** `POST /v1/auth/tokens` 与 `/v1/auth/service-tokens` 接受可选 `ttl_ms`（0..30 天，0 表示不过期；缺省用配置 TTL；非整数/负数/越界返回 400 `validation_failed`），响应保留 `token` 并增加 `digest/kind/scopes/created_at_ms/expires_at_ms/revoked_at_ms/state`；`POST /v1/auth/revoke` 以当前 Bearer 自撤销（含低权限服务令牌）；`GET /v1/auth/tokens`（Owner 人类令牌）按摘要列元数据、永不回显明文；`POST /v1/auth/tokens/{digest}/revoke`（Owner 人类令牌）按摘要幂等撤销（`already_revoked`，坏摘要 400，未知 404 `auth.token_not_found`）。所有鉴权入口（HTTP 路由、WS 订阅、限流/审计前置判读）只接受 `active(now)` 凭据，过期/撤销统一返回 401；新增观测 gauge `oly_api_credentials`/`_active`/`_expired`/`_revoked`。
+
+**验收记录（2026-12-24）：** 代码提交 `c253ef0`。全树构建收敛；`[api][auth][credentials]` 3 个用例/88 条断言（摘要确定性、原子替换、损坏/重复拒绝、上限与父路径失败保护）；`[api][auth]` 9 个用例/257 条断言（摘要索引、生命周期统计与替换）；`[golden][api][lifecycle][auth]` 1 个用例/97 条断言（TTL 过期、列表脱敏、Owner 撤销与幂等、自撤销、非 Owner 403、重启存活、损坏快照 fail closed、容量清理与 429）；`[golden][api][lifecycle]` 5 个用例/275 条断言；gate 自扫 7 个用例/4388 条断言（登记凭据快照低频持久写）；真实 `oly-server --demo` 重启冒烟：签发 token 落盘仅含摘要不含明文、重启后 `/v1/me` 仍 200 且列表可见、指标含 `oly_api_credentials`；完整 Release CTest **18/18**（200.54 s，`oly.pg` 137.73 s）。无 schema/迁移（保持 34）与脚本门禁变化，未重跑逻辑恢复（沿用迁移 34 证据）；外部身份映射（OIDC/IdP 登录与主体绑定）仍待后续。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
 
-当前实现（§8.1.27）：`oly-server` 默认即生产模式，强制显式平台 Owner、引导令牌文件、真实模型 provider 与 Cell PostgreSQL 后端；demo 仅在 `--demo`/`OLY_DEMO=1` 时安装固定身份、示例世界与开发令牌。凭据有效期/撤销持久化与外部身份映射、正式双角色部署与连接冒烟仍待后续。
+当前实现（§8.1.27–§8.1.28）：`oly-server` 默认即生产模式，强制显式平台 Owner、引导令牌文件、真实模型 provider 与 Cell PostgreSQL 后端；demo 仅在 `--demo`/`OLY_DEMO=1` 时安装固定身份、示例世界与开发令牌。API 凭据已具备 SHA-256 摘要持久化、TTL 过期、Owner 列表/按摘要撤销与自撤销，重启后仍可解析；外部身份映射（OIDC/IdP 登录与主体绑定）、正式双角色部署与连接冒烟仍待后续。
 
 配置解析和全量校验先于发布，形成单一不可变 revision。期望修订、发布与各域 applied revision 分开；失败无部分偷偷生效。无法跨域瞬时原子切换时使用显式 prepare/activate 和生效边界，客户端可以查询进度及失败；安全规则在各权威写入点验证版本，不要求唤醒全部休眠世界。审计保留变更摘要与来源，避免泄露凭据。
 
@@ -672,7 +684,7 @@ schema 0016 为到期命令扫描建立 accepted/running partial index。`Comman
 
 服务具备 `Created → Recovering → Ready → Draining → Stopped` 及 Failed 状态。启动每一步可回滚，部分绑定成功不等于 Ready；重试检查完整状态。停机先撤 readiness、停止新受理，再在期限内收束提交/任务/通知，最后关闭执行域；返回已完成与待恢复工作，不将 writer 排空等价于业务收束。
 
-liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。当前实现（§8.1.24–§8.1.25）：`oly-server` 暴露 `GET /v1/metrics`（含后台 worker 诊断计数与降级读数、`oly_http_request_duration_seconds` 与 worker tick 耗时直方图）；`oly-task-worker` 在显式配置 `OLY_TASK_OPS_PORT` 后暴露 `/health/live`、`/health/ready` 与 `/metrics`（含 `oly_task_worker_pump_duration_seconds`）。指标/Liveness/Readiness 之外的外部抓取、追踪导出、告警路由、跨进程聚合和统一编排仍待接线。
+liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。当前实现（§8.1.24–§8.1.28）：`oly-server` 暴露 `GET /v1/metrics`（含后台 worker 诊断计数与降级读数、`oly_http_request_duration_seconds`、worker tick 耗时直方图与 `oly_api_credentials*` 凭据生命周期 gauge）；`oly-task-worker` 在显式配置 `OLY_TASK_OPS_PORT` 后暴露 `/health/live`、`/health/ready` 与 `/metrics`（含 `oly_task_worker_pump_duration_seconds`）。指标/Liveness/Readiness 之外的外部抓取、追踪导出、告警路由、跨进程聚合和统一编排仍待接线。
 
 ### 8.4 逻辑恢复边界（已验证）
 
