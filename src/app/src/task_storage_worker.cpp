@@ -351,7 +351,11 @@ struct TaskStorageWorker::Impl {
                             }
                             if (command) runner->request_cancel(command->stream, command->task,
                                                                command->generation, command->now);
+                            const auto pump_started = std::chrono::steady_clock::now();
                             const auto stats = runner->pump(tick_time ? *tick_time : now());
+                            const auto pump_elapsed =
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - pump_started);
                             const auto loop_now = Clock::now();
                             bool expire_now = false;
                             {
@@ -374,6 +378,12 @@ struct TaskStorageWorker::Impl {
                                 expire_now = options.expire_due_commands && expiry_store != nullptr &&
                                     !quiesce_requested && !stop_requested && !runner->quiesced() &&
                                     loop_now >= next_expiry;
+                            }
+                            if (options.on_pump) {
+                                try {
+                                    options.on_pump(pump_elapsed);
+                                } catch (...) {
+                                }
                             }
                             if (expire_now) {
                                 const auto outcome = expiry_store->expire_due_commands(

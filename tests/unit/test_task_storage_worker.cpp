@@ -706,6 +706,36 @@ TEST_CASE("TaskStorageWorker isolates blocking storage, bounds controls and coal
     REQUIRE_FALSE(h->lane_violation);
 }
 
+TEST_CASE("TaskStorageWorker reports pump durations and isolates observer failures",
+          "[app][task_storage_worker]") {
+    auto h = std::make_shared<Harness>();
+    h->block_claim = true;
+    auto opts = options(*h);
+    std::atomic<std::size_t> observed{0};
+    std::atomic<std::int64_t> last{-1};
+    opts.on_pump = [&](std::chrono::microseconds elapsed) {
+        last.store(elapsed.count(), std::memory_order_relaxed);
+        observed.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("pump observer failed");
+    };
+    TaskStorageWorker worker(std::move(opts), factory(h), std::make_unique<FakeExecutor>(h));
+    Unblock cleanup{h};
+    REQUIRE(worker.start());
+    REQUIRE(h->wait([&] { return h->claim_entered; }));
+    h->unblock();
+    const auto deadline = TaskStorageWorker::Clock::now() + 2s;
+    while (observed.load(std::memory_order_relaxed) == 0 &&
+           TaskStorageWorker::Clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(observed.load(std::memory_order_relaxed) >= 1);
+    CHECK(last.load(std::memory_order_relaxed) >= 0);
+    CHECK(worker.snapshot().pumps >= 1);
+    auto stopped = worker.stop(TaskStorageWorker::Clock::now() + 2s);
+    REQUIRE(stopped.wait_for(2s) == std::future_status::ready);
+    worker.join();
+}
+
 TEST_CASE("TaskStorageWorker builds a revalidator factory on the storage lane after store open",
           "[app][task_storage_worker][factory]") {
     auto h = std::make_shared<Harness>();

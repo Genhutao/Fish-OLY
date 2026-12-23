@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -213,6 +214,31 @@ TEST_CASE("F4+ budget expiry worker diagnoses degraded sweeps and classifies ale
     CHECK(unconfigured.run_once().scan_failed);
     CHECK(unconfigured.diagnostics().ticks == 2);
     CHECK(unconfigured.diagnostics().scan_failures == 2);
+
+    // Optional tick observer receives the wall duration and can never break the sweep.
+    std::size_t observed = 0;
+    std::chrono::microseconds observed_duration{-1};
+    auto observed_options = options;
+    observed_options.on_tick = [&](std::chrono::microseconds elapsed) {
+        ++observed;
+        observed_duration = elapsed;
+    };
+    app::BudgetExpiryWorker observed_worker{nullptr, std::move(observed_options)};
+    CHECK(observed_worker.run_once().scan_failed);
+    CHECK(observed == 1);
+    CHECK(observed_duration.count() >= 0);
+    CHECK(observed_worker.diagnostics().ticks == 1);
+
+    std::size_t throwing_calls = 0;
+    auto throwing_options = options;
+    throwing_options.on_tick = [&](std::chrono::microseconds) {
+        ++throwing_calls;
+        throw std::runtime_error("observer failed");
+    };
+    app::BudgetExpiryWorker throwing_worker{nullptr, std::move(throwing_options)};
+    CHECK(throwing_worker.run_once().scan_failed);
+    CHECK(throwing_calls == 1);
+    CHECK(throwing_worker.diagnostics().ticks == 1);
 }
 
 TEST_CASE("F4+ budget expiry worker sweeps due leases and stops cleanly",

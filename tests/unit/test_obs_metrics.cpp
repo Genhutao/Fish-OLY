@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -135,6 +136,107 @@ TEST_CASE("labeled counters pre-bind fixed series and enforce bounds", "[obs][me
     auto huge = registry.add_labeled_counter("oly_huge_series_total", "bad", labels, 65);
     REQUIRE_FALSE(huge.has_value());
     CHECK(huge.error().code == "obs.metric_series_limit");
+}
+
+TEST_CASE("fixed-bucket histograms render deterministic prometheus text", "[obs][metrics]") {
+    MetricRegistry registry(8);
+    const std::array<std::uint64_t, 3> bounds{1'000, 5'000, 20'000};
+    auto histogram = registry.add_histogram("oly_test_latency_seconds",
+                                            "test latency seconds", bounds);
+    REQUIRE(histogram.has_value());
+    CHECK(histogram->count() == 0);
+    // Empty handle observations are safe no-ops.
+    oly::obs::Histogram empty;
+    empty.observe_micros(500);
+    CHECK(empty.count() == 0);
+
+    histogram->observe_micros(500);
+    histogram->observe_micros(1'500);
+    histogram->observe_micros(4'000);
+    histogram->observe_micros(6'000);
+    histogram->observe_micros(30'000);
+    CHECK(histogram->count() == 5);
+    CHECK(histogram->sum_micros() == 42'000);
+
+    const auto text = registry.render_prometheus();
+    CHECK(text == "# HELP oly_test_latency_seconds test latency seconds\n"
+                   "# TYPE oly_test_latency_seconds histogram\n"
+                   "oly_test_latency_seconds_bucket{le=\"0.001\"} 1\n"
+                   "oly_test_latency_seconds_bucket{le=\"0.005\"} 3\n"
+                   "oly_test_latency_seconds_bucket{le=\"0.02\"} 4\n"
+                   "oly_test_latency_seconds_bucket{le=\"+Inf\"} 5\n"
+                   "oly_test_latency_seconds_sum 0.042\n"
+                   "oly_test_latency_seconds_count 5\n");
+
+    // Whole-second and fractional labels render without locale-dependent formatting.
+    const std::array<std::uint64_t, 2> wide_bounds{1'000'000, 1'500'000};
+    auto wide = registry.add_histogram("oly_wide_latency_seconds", "wide latency",
+                                       wide_bounds);
+    REQUIRE(wide.has_value());
+    wide->observe_micros(2'000'000);
+    const auto rendered = registry.render_prometheus();
+    CHECK(line_containing(rendered, "oly_wide_latency_seconds_bucket{le=\"1\"} ") ==
+          "oly_wide_latency_seconds_bucket{le=\"1\"} 0");
+    CHECK(line_containing(rendered, "oly_wide_latency_seconds_bucket{le=\"1.5\"} ") ==
+          "oly_wide_latency_seconds_bucket{le=\"1.5\"} 0");
+    CHECK(line_containing(rendered, "oly_wide_latency_seconds_bucket{le=\"+Inf\"} ") ==
+          "oly_wide_latency_seconds_bucket{le=\"+Inf\"} 1");
+    CHECK(line_containing(rendered, "oly_wide_latency_seconds_sum ") ==
+          "oly_wide_latency_seconds_sum 2");
+    CHECK(line_containing(rendered, "oly_wide_latency_seconds_count ") ==
+          "oly_wide_latency_seconds_count 1");
+}
+
+TEST_CASE("histogram validation bounds buckets, names and capacity", "[obs][metrics]") {
+    MetricRegistry registry(4);
+    const std::array<std::uint64_t, 2> ok_bounds{1'000, 2'000};
+    const std::array<std::uint64_t, 0> none{};
+    auto empty_bounds = registry.add_histogram("oly_bad_empty_seconds", "bad", none);
+    REQUIRE_FALSE(empty_bounds.has_value());
+    CHECK(empty_bounds.error().code == "obs.metric_buckets_invalid");
+
+    const std::array<std::uint64_t, 17> too_many{};
+    auto many = registry.add_histogram("oly_bad_many_seconds", "bad", too_many);
+    REQUIRE_FALSE(many.has_value());
+    CHECK(many.error().code == "obs.metric_buckets_invalid");
+
+    const auto require_bad_bounds = [&registry](
+                                        const std::span<const std::uint64_t> bad_bounds) {
+        auto bad = registry.add_histogram("oly_bad_bound_seconds", "bad", bad_bounds);
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error().code == "obs.metric_buckets_invalid");
+    };
+    const std::array<std::uint64_t, 1> zero_bound{0};
+    require_bad_bounds(zero_bound);
+    const std::array<std::uint64_t, 2> equal_bounds{2'000, 2'000};
+    require_bad_bounds(equal_bounds);
+    const std::array<std::uint64_t, 2> reversed_bounds{5'000, 1'000};
+    require_bad_bounds(reversed_bounds);
+    const std::array<std::uint64_t, 1> too_large_bound{
+        MetricRegistry::kMaxHistogramBoundMicros + 1};
+    require_bad_bounds(too_large_bound);
+
+    auto reserved = registry.add_histogram("oly_reserved_bucket", "bad", ok_bounds);
+    REQUIRE_FALSE(reserved.has_value());
+    CHECK(reserved.error().code == "obs.metric_name_reserved");
+    auto reserved_sum = registry.add_histogram("oly_reserved_sum", "bad", ok_bounds);
+    REQUIRE_FALSE(reserved_sum.has_value());
+    CHECK(reserved_sum.error().code == "obs.metric_name_reserved");
+    auto invalid_name = registry.add_histogram("bad-name", "bad", ok_bounds);
+    REQUIRE_FALSE(invalid_name.has_value());
+    CHECK(invalid_name.error().code == "obs.metric_name_invalid");
+
+    auto first = registry.add_histogram("oly_first_seconds", "first", ok_bounds);
+    REQUIRE(first.has_value());
+    auto duplicate = registry.add_histogram("oly_first_seconds", "again", ok_bounds);
+    REQUIRE_FALSE(duplicate.has_value());
+    CHECK(duplicate.error().code == "obs.metric_duplicate");
+    REQUIRE(registry.add_histogram("oly_second_seconds", "second", ok_bounds).has_value());
+    REQUIRE(registry.add_histogram("oly_third_seconds", "third", ok_bounds).has_value());
+    REQUIRE(registry.add_histogram("oly_fourth_seconds", "fourth", ok_bounds).has_value());
+    auto full = registry.add_histogram("oly_fifth_seconds", "full", ok_bounds);
+    REQUIRE_FALSE(full.has_value());
+    CHECK(full.error().code == "obs.metric_capacity");
 }
 
 TEST_CASE("observed gauges and counters tolerate failing observers", "[obs][metrics]") {

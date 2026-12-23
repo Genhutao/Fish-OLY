@@ -1,7 +1,11 @@
 #include "oly/obs/metrics.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace oly::obs {
@@ -77,8 +81,30 @@ void append_escaped_label_value(std::string& out, const std::string_view value) 
 }
 
 const char* kind_name(const std::uint8_t kind) noexcept {
-    // counter/observed_counter/labeled_counter -> counter；其余 -> gauge。
+    // counter/observed_counter/labeled_counter -> counter；histogram -> histogram；其余 -> gauge。
+    if (kind == 5) return "histogram";
     return kind == 0 || kind == 2 || kind == 4 ? "counter" : "gauge";
+}
+
+// 微秒整数换算为十进制秒文本：整数秒不带小数点，小数部分去尾零。
+// 纯整数运算保证渲染确定，不依赖 locale 或浮点格式。
+std::string format_seconds_from_micros(const std::uint64_t micros) {
+    const auto whole = micros / 1'000'000;
+    const auto frac = micros % 1'000'000;
+    std::string out = std::to_string(whole);
+    if (frac == 0) return out;
+    std::array<char, 7> digits{};
+    std::snprintf(digits.data(), digits.size(), "%06llu",
+                  static_cast<unsigned long long>(frac));
+    std::size_t len = 6;
+    while (len > 0 && digits[len - 1] == '0') --len;
+    out += '.';
+    out.append(digits.data(), len);
+    return out;
+}
+
+bool reserved_histogram_suffix(const std::string_view name) noexcept {
+    return name.ends_with("_bucket") || name.ends_with("_sum") || name.ends_with("_count");
 }
 
 }  // namespace
@@ -89,6 +115,36 @@ enum class FamilyKind : std::uint8_t {
     observed_counter = 2,
     observed_gauge = 3,
     labeled_counter = 4,
+    histogram = 5,
+};
+
+struct Histogram::State {
+    struct Bucket {
+        std::uint64_t upper_micros{0};
+        std::string le; // 预渲染秒文本
+    };
+
+    std::vector<Bucket> buckets;
+    // 非累计桶计数；最后一槽为 +Inf 溢出桶。原子数组在装配期定容后不再移动。
+    std::unique_ptr<std::atomic<std::uint64_t>[]> bucket_counts;
+    std::atomic<std::uint64_t> total{0};
+    std::atomic<std::uint64_t> sum_micros{0};
+
+    void observe(const std::uint64_t micros) noexcept {
+        std::size_t lo = 0;
+        std::size_t hi = buckets.size();
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (micros <= buckets[mid].upper_micros) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        bucket_counts[lo].fetch_add(1, std::memory_order_relaxed);
+        total.fetch_add(1, std::memory_order_relaxed);
+        sum_micros.fetch_add(micros, std::memory_order_relaxed);
+    }
 };
 
 struct MetricRegistry::Impl {
@@ -109,6 +165,7 @@ struct MetricRegistry::Impl {
         std::size_t max_series{0};
         std::vector<std::unique_ptr<Series>> series;
         std::size_t dropped{0};
+        std::shared_ptr<Histogram::State> histogram;
     };
 
     explicit Impl(const std::size_t families) : max_families(families) {}
@@ -235,6 +292,35 @@ struct MetricRegistry::Impl {
                 }
                 continue;
             }
+            if (family->kind == FamilyKind::histogram) {
+                const auto& state = *family->histogram;
+                const auto count = state.total.load(std::memory_order_relaxed);
+                const auto sum = state.sum_micros.load(std::memory_order_relaxed);
+                std::uint64_t cumulative = 0;
+                for (std::size_t i = 0; i < state.buckets.size(); ++i) {
+                    cumulative +=
+                        state.bucket_counts[i].load(std::memory_order_relaxed);
+                    out += family->name;
+                    out += "_bucket{le=\"";
+                    out += state.buckets[i].le;
+                    out += "\"} ";
+                    out += std::to_string(cumulative);
+                    out += '\n';
+                }
+                out += family->name;
+                out += "_bucket{le=\"+Inf\"} ";
+                out += std::to_string(count);
+                out += '\n';
+                out += family->name;
+                out += "_sum ";
+                out += format_seconds_from_micros(sum);
+                out += '\n';
+                out += family->name;
+                out += "_count ";
+                out += std::to_string(count);
+                out += '\n';
+                continue;
+            }
             std::uint64_t value = 0;
             switch (family->kind) {
                 case FamilyKind::counter: value = family->counter.value(); break;
@@ -247,7 +333,8 @@ struct MetricRegistry::Impl {
                         value = 0;
                     }
                     break;
-                case FamilyKind::labeled_counter: break;
+                case FamilyKind::labeled_counter:
+                case FamilyKind::histogram: break;
             }
             out += family->name;
             out += ' ';
@@ -332,9 +419,45 @@ Result<LabeledCounter> MetricRegistry::add_labeled_counter(
     return LabeledCounter{this, index};
 }
 
-std::string MetricRegistry::render_prometheus() const { return impl_->render(); }
+Result<Histogram> MetricRegistry::add_histogram(
+    const std::string_view name, const std::string_view help,
+    const std::span<const std::uint64_t> upper_bounds_micros) {
+    if (upper_bounds_micros.empty() ||
+        upper_bounds_micros.size() > kMaxHistogramBuckets) {
+        return unexpected(err("obs.metric_buckets_invalid",
+                              "histogram requires 1..16 bucket bounds"));
+    }
+    std::uint64_t previous = 0;
+    for (const auto bound : upper_bounds_micros) {
+        if (bound == 0 || bound > kMaxHistogramBoundMicros || bound <= previous) {
+            return unexpected(err("obs.metric_buckets_invalid",
+                                  "histogram bucket bounds must be strictly increasing "
+                                  "and within (0, 24h]"));
+        }
+        previous = bound;
+    }
+    if (valid_metric_name(name) && reserved_histogram_suffix(name)) {
+        return unexpected(err("obs.metric_name_reserved",
+                              "histogram name must not use a reserved suffix"));
+    }
+    auto family = impl_->add_family(name, help, FamilyKind::histogram);
+    if (!family) return unexpected(family.error());
+    auto state = std::make_shared<Histogram::State>();
+    state->buckets.reserve(upper_bounds_micros.size());
+    for (const auto bound : upper_bounds_micros) {
+        state->buckets.push_back(
+            Histogram::State::Bucket{bound, format_seconds_from_micros(bound)});
+    }
+    state->bucket_counts =
+        std::make_unique<std::atomic<std::uint64_t>[]>(upper_bounds_micros.size() + 1);
+    for (std::size_t i = 0; i <= upper_bounds_micros.size(); ++i) {
+        state->bucket_counts[i].store(0, std::memory_order_relaxed);
+    }
+    (*family)->histogram = state;
+    return Histogram{std::move(state)};
+}
 
-std::size_t MetricRegistry::family_count() const noexcept {
+std::string MetricRegistry::render_prometheus() const { return impl_->render(); }std::size_t MetricRegistry::family_count() const noexcept {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->families.size();
 }
@@ -354,6 +477,18 @@ std::size_t LabeledCounter::series() const noexcept {
 std::size_t LabeledCounter::dropped() const noexcept {
     if (registry_ == nullptr) return 0;
     return registry_->impl_->dropped_count(family_);
+}
+
+void Histogram::observe_micros(const std::uint64_t micros) noexcept {
+    if (state_ != nullptr) state_->observe(micros);
+}
+
+std::uint64_t Histogram::count() const noexcept {
+    return state_ != nullptr ? state_->total.load(std::memory_order_relaxed) : 0;
+}
+
+std::uint64_t Histogram::sum_micros() const noexcept {
+    return state_ != nullptr ? state_->sum_micros.load(std::memory_order_relaxed) : 0;
 }
 
 }  // namespace oly::obs

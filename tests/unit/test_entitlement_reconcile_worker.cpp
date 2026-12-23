@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -305,6 +306,31 @@ TEST_CASE("F4++ entitlement reconcile worker diagnoses degraded ticks and classi
     CHECK(diagnostics.failed == 1);
     CHECK(diagnostics.degraded());
     CHECK(diagnostics.last.error_code == "entitlement.unavailable");
+
+    // Optional tick observer receives the wall duration and can never break the tick.
+    std::size_t observed = 0;
+    std::chrono::microseconds observed_duration{-1};
+    auto observed_options = options;
+    observed_options.on_tick = [&](std::chrono::microseconds elapsed) {
+        ++observed;
+        observed_duration = elapsed;
+    };
+    app::EntitlementReconcileWorker observed_worker{nullptr, std::move(observed_options)};
+    CHECK(observed_worker.run_once().failed);
+    CHECK(observed == 1);
+    CHECK(observed_duration.count() >= 0);
+    CHECK(observed_worker.diagnostics().ticks == 1);
+
+    std::size_t throwing_calls = 0;
+    auto throwing_options = options;
+    throwing_options.on_tick = [&](std::chrono::microseconds) {
+        ++throwing_calls;
+        throw std::runtime_error("observer failed");
+    };
+    app::EntitlementReconcileWorker throwing_worker{nullptr, std::move(throwing_options)};
+    CHECK(throwing_worker.run_once().failed);
+    CHECK(throwing_calls == 1);
+    CHECK(throwing_worker.diagnostics().ticks == 1);
 }
 
 TEST_CASE("F4++ entitlement reconcile worker applies budget and role translations",

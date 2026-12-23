@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -27,6 +28,9 @@ struct BudgetExpiryWorkerOptions {
     PrincipalId actor;
     std::uint32_t batch_limit{32};
     std::chrono::milliseconds interval{1000};
+    // Optional non-blocking observer invoked after each sweep with its wall duration.
+    // Exceptions are swallowed so a faulty observer can never break the worker loop.
+    std::function<void(std::chrono::microseconds)> on_tick;
 };
 
 struct BudgetExpiryTickResult {

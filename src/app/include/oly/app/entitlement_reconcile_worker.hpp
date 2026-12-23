@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -28,6 +29,9 @@ struct EntitlementReconcileWorkerOptions {
     std::chrono::milliseconds interval{1000};
     // When true, blocked translations are reset to pending and retried each tick.
     bool retry_blocked{};
+    // Optional non-blocking observer invoked after each tick with its wall duration.
+    // Exceptions are swallowed so a faulty observer can never break the worker loop.
+    std::function<void(std::chrono::microseconds)> on_tick;
 };
 
 struct EntitlementReconcileTickResult {

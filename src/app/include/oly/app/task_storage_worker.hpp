@@ -23,6 +23,9 @@ struct TaskStorageWorkerOptions {
     bool require_result_journal{true}; // legacy fake stores must opt out explicitly
     std::size_t control_capacity{32}; // cancellation commands; tick/barriers have separate slots
     std::chrono::milliseconds pump_interval{10};
+    // Optional non-blocking observer invoked after each storage-lane pump with its wall
+    // duration (steady clock). Runs on the storage lane; exceptions are swallowed.
+    std::function<void(std::chrono::microseconds)> on_pump;
     // Optional deterministic test clock. Called exclusively on the storage lane.
     std::function<cell::UnixMillis()> clock;
     bool require_install_candidates{}; // opt-in schema-7 readiness; legacy mode remains available

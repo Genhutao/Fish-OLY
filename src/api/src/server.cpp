@@ -786,6 +786,12 @@ struct Server::Impl {
     obs::Counter* http_requests{nullptr};
     obs::LabeledCounter http_responses{};
     std::array<obs::Counter*, 6> http_response_class{};
+    // 请求处理耗时直方图（handle_impl 入口到响应返回，微秒观察、秒渲染）。
+    obs::Histogram http_request_duration{};
+
+    void observe_http_duration(const std::uint64_t micros) noexcept {
+        http_request_duration.observe_micros(micros);
+    }
 
     void count_http_response(const unsigned status) noexcept {
         const unsigned bucket = status >= 100 && status < 600 ? status / 100 : 5;
@@ -13461,9 +13467,15 @@ awaitable<http::response<http::string_body>> handle_impl_inner(Server::Impl& imp
 // exactly like routed requests; no per-path or per-entity labels are emitted.
 awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
                                                         const http::request<http::string_body>& req) {
+    const auto started = std::chrono::steady_clock::now();
     if (impl.http_requests != nullptr) impl.http_requests->increment();
     auto res = co_await handle_impl_inner(impl, req);
     impl.count_http_response(res.result_int());
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    impl.observe_http_duration(
+        elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : std::uint64_t{0});
     co_return res;
 }
 
@@ -14396,6 +14408,15 @@ void install_server_metrics(Server& server, Server::Impl& impl) {
         }
     } else {
         reject("oly_http_responses_total", response_family.error());
+    }
+
+    if (auto r = registry.add_histogram("oly_http_request_duration_seconds",
+                                        "HTTP request handling duration in seconds",
+                                        obs::kDefaultLatencyBucketsMicros);
+        r) {
+        impl.http_request_duration = *r;
+    } else {
+        reject("oly_http_request_duration_seconds", r.error());
     }
 
     const auto gauge = [&](const char* const name, const char* const help,

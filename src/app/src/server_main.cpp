@@ -843,6 +843,8 @@ int run_server(const int argc, char** argv) {
     // and unit it stays off rather than guessing authority.
     std::size_t budget_worker_threads = 0;
 #if defined(OLY_HAS_BUDGET_WORKER)
+    std::optional<obs::Histogram> budget_tick_histogram_storage;
+    std::shared_ptr<std::atomic<obs::Histogram*>> budget_tick_histogram_target;
     std::unique_ptr<app::BudgetExpiryWorker> budget_expiry_worker;
     if (cell_service != nullptr) {
         const char* actor_text = std::getenv("OLY_BUDGET_EXPIRY_ACTOR");
@@ -878,6 +880,17 @@ int run_server(const int argc, char** argv) {
                 size_from_env("OLY_BUDGET_EXPIRY_LIMIT", 32, 1, 256));
             worker_options.interval = std::chrono::milliseconds{
                 size_from_env("OLY_BUDGET_EXPIRY_INTERVAL_MS", 1000, 1, 3600000)};
+            budget_tick_histogram_target =
+                std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
+            worker_options.on_tick =
+                [target = budget_tick_histogram_target](std::chrono::microseconds elapsed) {
+                    auto* histogram = target->load(std::memory_order_acquire);
+                    if (histogram == nullptr) return;
+                    const auto micros = elapsed.count();
+                    histogram->observe_micros(micros > 0
+                                                  ? static_cast<std::uint64_t>(micros)
+                                                  : std::uint64_t{0});
+                };
             const auto worker_unit = worker_options.unit;
             const auto worker_limit = worker_options.batch_limit;
             const auto worker_interval_ms = worker_options.interval.count();
@@ -905,6 +918,8 @@ int run_server(const int argc, char** argv) {
     // actor it stays off rather than guessing authority.
     std::size_t entitlement_worker_threads = 0;
 #if defined(OLY_HAS_ENTITLEMENT_WORKER)
+    std::optional<obs::Histogram> entitlement_tick_histogram_storage;
+    std::shared_ptr<std::atomic<obs::Histogram*>> entitlement_tick_histogram_target;
     std::unique_ptr<app::EntitlementReconcileWorker> entitlement_reconcile_worker;
     if (cell_service != nullptr) {
         const char* actor_text = std::getenv("OLY_ENTITLEMENT_RECONCILE_ACTOR");
@@ -943,6 +958,17 @@ int run_server(const int argc, char** argv) {
             worker_options.retry_blocked = app::startup::bool_or_default(
                 "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED",
                 std::getenv("OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED"), false);
+            entitlement_tick_histogram_target =
+                std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
+            worker_options.on_tick =
+                [target = entitlement_tick_histogram_target](std::chrono::microseconds elapsed) {
+                    auto* histogram = target->load(std::memory_order_acquire);
+                    if (histogram == nullptr) return;
+                    const auto micros = elapsed.count();
+                    histogram->observe_micros(micros > 0
+                                                  ? static_cast<std::uint64_t>(micros)
+                                                  : std::uint64_t{0});
+                };
             const auto worker_limit = worker_options.batch_limit;
             const auto worker_interval_ms = worker_options.interval.count();
             const bool worker_retry_blocked = worker_options.retry_blocked;
@@ -1056,6 +1082,21 @@ int run_server(const int argc, char** argv) {
         add_gauge("oly_budget_expiry_worker_degraded",
                   "1 when the last budget expiry sweep failed",
                   [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+        if (auto registered = s.metrics().add_histogram(
+                "oly_budget_expiry_worker_tick_duration_seconds",
+                "Budget lease expiry sweep duration in seconds",
+                obs::kDefaultLatencyBucketsMicros);
+            registered) {
+            budget_tick_histogram_storage.emplace(*registered);
+            if (budget_tick_histogram_target) {
+                budget_tick_histogram_target->store(&*budget_tick_histogram_storage,
+                                                    std::memory_order_release);
+            }
+        } else {
+            OLY_LOG_WARN(app, "metric registration failed name={} code={}",
+                         "oly_budget_expiry_worker_tick_duration_seconds",
+                         registered.error().code);
+        }
     }
 #endif
 #if defined(OLY_HAS_ENTITLEMENT_WORKER)
@@ -1095,6 +1136,21 @@ int run_server(const int argc, char** argv) {
         add_gauge("oly_entitlement_reconcile_worker_degraded",
                   "1 when the last reconcile batch failed",
                   [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+        if (auto registered = s.metrics().add_histogram(
+                "oly_entitlement_reconcile_worker_tick_duration_seconds",
+                "Entitlement reconciliation batch duration in seconds",
+                obs::kDefaultLatencyBucketsMicros);
+            registered) {
+            entitlement_tick_histogram_storage.emplace(*registered);
+            if (entitlement_tick_histogram_target) {
+                entitlement_tick_histogram_target->store(
+                    &*entitlement_tick_histogram_storage, std::memory_order_release);
+            }
+        } else {
+            OLY_LOG_WARN(app, "metric registration failed name={} code={}",
+                         "oly_entitlement_reconcile_worker_tick_duration_seconds",
+                         registered.error().code);
+        }
     }
 #endif
 

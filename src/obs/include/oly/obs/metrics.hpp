@@ -8,6 +8,7 @@
 
 #include "oly/core/result.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace oly::obs {
 
@@ -53,7 +55,31 @@ private:
     std::atomic<std::uint64_t> value_{0};
 };
 
+// 默认延迟桶（微秒）：5ms..10s，覆盖普通 API 与后台泵。渲染为秒。
+inline constexpr std::array<std::uint64_t, 11> kDefaultLatencyBucketsMicros{
+    5'000,   10'000,   25'000,   50'000,    100'000, 250'000,
+    500'000, 1'000'000, 2'500'000, 5'000'000, 10'000'000};
+
 class MetricRegistry;
+
+// 固定边界直方图（Prometheus histogram）：观察值以微秒记录，桶上界在装配期固定，
+// 渲染时换算为秒（`le="0.005"` 等）并输出 `_bucket`/`_sum`/`_count`。
+// 热路径无锁：一次二分定位命中桶后仅对命中桶、总数与总和做原子加；抓取时按
+// 桶升序累计。句柄可复制、可为空；空句柄观察为 no-op。
+class Histogram {
+public:
+    struct State; // 不透明实现类型，定义在实现文件。
+    Histogram() noexcept = default;
+
+    void observe_micros(std::uint64_t micros) noexcept;
+    [[nodiscard]] std::uint64_t count() const noexcept;
+    [[nodiscard]] std::uint64_t sum_micros() const noexcept;
+
+private:
+    friend class MetricRegistry;
+    explicit Histogram(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
+    std::shared_ptr<State> state_;
+};
 
 // 固定标签集合的计数器家族。绑定只在装配期进行（每次 bind 返回稳定句柄，热路径
 // 零查找、零锁）；序列数达到上限或标签非法时 bind 返回 nullptr，不抛异常。
@@ -82,6 +108,8 @@ public:
     static constexpr std::size_t kMaxNameChars = 128;
     static constexpr std::size_t kMaxHelpChars = 256;
     static constexpr std::size_t kMaxLabelChars = 64;
+    static constexpr std::size_t kMaxHistogramBuckets = 16;
+    static constexpr std::uint64_t kMaxHistogramBoundMicros = 86'400'000'000; // 24h
 
     explicit MetricRegistry(std::size_t max_families = kDefaultMaxFamilies);
     ~MetricRegistry();
@@ -90,9 +118,10 @@ public:
     MetricRegistry(MetricRegistry&&) noexcept;
     MetricRegistry& operator=(MetricRegistry&&) noexcept;
 
-    // 注册期（装配线程）接口。失败码：obs.metric_name_invalid / obs.metric_help_invalid /
-    // obs.metric_duplicate / obs.metric_capacity / obs.metric_labels_invalid /
-    // obs.metric_series_limit / obs.metric_observer_missing。
+    // 注册期（装配线程）接口。失败码：obs.metric_name_invalid / obs.metric_name_reserved /
+    // obs.metric_help_invalid / obs.metric_duplicate / obs.metric_capacity /
+    // obs.metric_labels_invalid / obs.metric_series_limit / obs.metric_buckets_invalid /
+    // obs.metric_observer_missing。
     Result<Counter*> add_counter(std::string_view name, std::string_view help);
     Result<Gauge*> add_gauge(std::string_view name, std::string_view help);
     // 抓取时读取外部累积量/读数；类型仍分别是 counter/gauge。
@@ -104,6 +133,10 @@ public:
     Result<LabeledCounter> add_labeled_counter(std::string_view name, std::string_view help,
                                                std::span<const std::string_view> label_names,
                                                std::size_t max_series = kDefaultMaxSeries);
+    // 固定桶直方图：桩上界为微秒、严格递增、每桶 (0, 24h]、1..16 个；名称不得以
+    // Prometheus 保留后缀 `_bucket`/`_sum`/`_count` 结尾。
+    Result<Histogram> add_histogram(std::string_view name, std::string_view help,
+                                    std::span<const std::uint64_t> upper_bounds_micros);
 
     // Prometheus 文本格式（version 0.0.4）。按指标名排序输出，结果确定。
     [[nodiscard]] std::string render_prometheus() const;

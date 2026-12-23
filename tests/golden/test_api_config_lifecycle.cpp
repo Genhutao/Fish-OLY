@@ -336,6 +336,11 @@ TEST_CASE("API metrics export bounded prometheus text behind owner admin scope",
     CHECK(first.find("oly_config_revision 0\n") != std::string::npos);
     CHECK(first.find("oly_receipt_committed 0\n") != std::string::npos);
     CHECK(first.find("oly_test_external_total 3\n") != std::string::npos);
+    CHECK(first.find("# TYPE oly_http_request_duration_seconds histogram\n") !=
+          std::string::npos);
+    CHECK(first.find("oly_http_request_duration_seconds_bucket{le=\"+Inf\"} ") !=
+          std::string::npos);
+    CHECK(first.find("oly_http_request_duration_seconds_count 0\n") != std::string::npos);
     CHECK(first.find("explicit-test-bootstrap") == std::string::npos);
 
     // The metrics scrape itself is counted as a request; its response class is
@@ -344,6 +349,10 @@ TEST_CASE("API metrics export bounded prometheus text behind owner admin scope",
     REQUIRE(response.result_int() == 200);
     CHECK(response.body().find("oly_http_requests_total 2\n") != std::string::npos);
     CHECK(response.body().find("oly_http_responses_total{class=\"2xx\"} 1\n") !=
+          std::string::npos);
+    CHECK(response.body().find("oly_http_request_duration_seconds_count 1\n") !=
+          std::string::npos);
+    CHECK(response.body().find("oly_http_request_duration_seconds_sum ") !=
           std::string::npos);
 
     auto unknown = request(*started, http::verb::get, "/v1/does-not-exist");

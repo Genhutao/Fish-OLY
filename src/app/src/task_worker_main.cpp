@@ -114,17 +114,39 @@ struct OpsStartup {
     const char* error{nullptr};
 };
 
+// Shared between the operations listener and the storage-lane pump observer. The
+// histogram handle is owned here so the published raw target is valid for as long as
+// the worker options (and therefore the callback) can run.
+struct TaskWorkerOpsState {
+    oly::obs::MetricRegistry registry{64};
+    std::shared_ptr<oly::obs::Histogram> pump_duration;
+    std::atomic<oly::obs::Histogram*> pump_target{nullptr};
+};
+
 // Optional operations listener: /health/live, /health/ready and /metrics. The handler
 // only reads the worker's bounded snapshot and the metrics registry (no DB, no blocking
 // IO). Registered observers read the same snapshot; stop flag flips readiness first.
-OpsStartup start_ops(oly::app::TaskStorageWorker* worker, const task_worker::Config& config) {
+OpsStartup start_ops(oly::app::TaskStorageWorker* worker, const task_worker::Config& config,
+                     const std::shared_ptr<TaskWorkerOpsState>& state) {
     OpsStartup out;
     if (!config.ops_enabled()) return out;
-    auto registry = std::make_shared<oly::obs::MetricRegistry>(64);
     const auto registered = oly::app::register_task_worker_metrics(
-        *registry, [worker] { return worker->snapshot(); },
+        state->registry, [worker] { return worker->snapshot(); },
         [] { return g_stop_requested.load(std::memory_order_relaxed); });
     if (!registered) {
+        out.error = "task_worker.ops_metrics_failed";
+        return out;
+    }
+    auto pump = std::make_shared<oly::obs::Histogram>();
+    if (auto r = state->registry.add_histogram(
+            "oly_task_worker_pump_duration_seconds",
+            "Storage lane pump duration in seconds",
+            oly::obs::kDefaultLatencyBucketsMicros);
+        r) {
+        *pump = *r;
+        state->pump_duration = std::move(pump);
+        state->pump_target.store(state->pump_duration.get(), std::memory_order_release);
+    } else {
         out.error = "task_worker.ops_metrics_failed";
         return out;
     }
@@ -133,14 +155,17 @@ OpsStartup start_ops(oly::app::TaskStorageWorker* worker, const task_worker::Con
     options.port = *config.ops_port;
     options.allow_non_loopback_plaintext = config.ops_plaintext_allowed;
     auto server = std::make_unique<oly::app::TaskWorkerOpsServer>(
-        [worker, registry](const oly::app::OpsHttpRequest& request) {
+        [worker, state](const oly::app::OpsHttpRequest& request) {
             return oly::app::route_task_worker_ops(
                 request, worker->snapshot(),
-                g_stop_requested.load(std::memory_order_relaxed), *registry);
+                g_stop_requested.load(std::memory_order_relaxed), state->registry);
         },
         std::move(options));
     const auto started = server->start();
     if (!started) {
+        // Keep the histogram handle alive while the callback may still observe it;
+        // clearing the atomic target is enough to stop new observations.
+        state->pump_target.store(nullptr, std::memory_order_release);
         out.error = "task_worker.ops_bind_failed";
         return out;
     }
@@ -187,6 +212,7 @@ int run(int argc, char** argv) {
     }
 
     const auto config = task_worker::parse_config(ProcessEnvironment{});
+    auto ops_state = std::make_shared<TaskWorkerOpsState>();
 
     oly::gateway::HttpLLMProvider::Config llm_config;
     llm_config.host = config.llm_host;
@@ -250,6 +276,13 @@ int run(int argc, char** argv) {
     worker_options.max_expiries_per_pump = config.max_expiries_per_pump;
     worker_options.expiry_interval = std::chrono::milliseconds{
         static_cast<std::int64_t>(config.expiry_interval_ms)};
+    worker_options.on_pump = [ops_state](std::chrono::microseconds elapsed) {
+        auto* histogram = ops_state->pump_target.load(std::memory_order_acquire);
+        if (histogram == nullptr) return;
+        const auto micros = elapsed.count();
+        histogram->observe_micros(micros > 0 ? static_cast<std::uint64_t>(micros)
+                                             : std::uint64_t{0});
+    };
 
     auto revalidator_factory =
         [partition, owner_epoch](
@@ -299,7 +332,7 @@ int run(int argc, char** argv) {
                     oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
                 return report_failure("task_worker.start_failed", "Task worker failed to start.");
             }
-            auto ops = start_ops(slot.worker(), config);
+            auto ops = start_ops(slot.worker(), config, ops_state);
             if (ops.error != nullptr) {
                 (void)host.stop_join_publish(
                     oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
@@ -340,7 +373,7 @@ int run(int argc, char** argv) {
         (void)stop_and_join(*worker);
         return report_failure("task_worker.start_failed", "Task worker failed to start.");
     }
-    auto ops = start_ops(worker.get(), config);
+    auto ops = start_ops(worker.get(), config, ops_state);
     if (ops.error != nullptr) {
         (void)stop_and_join(*worker);
         return report_failure(ops.error, "Task worker failed to start.");

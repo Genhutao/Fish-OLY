@@ -102,9 +102,22 @@ struct EntitlementReconcileWorker::Impl {
     }
 
     EntitlementReconcileTickResult tick() {
-        std::lock_guard<std::mutex> serial{tick_mutex};
-        const auto result = sweep();
-        record_stats(result);
+        EntitlementReconcileTickResult result;
+        std::chrono::microseconds elapsed{0};
+        {
+            std::lock_guard<std::mutex> serial{tick_mutex};
+            const auto started = std::chrono::steady_clock::now();
+            result = sweep();
+            elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started);
+            record_stats(result);
+        }
+        if (options.on_tick) {
+            try {
+                options.on_tick(elapsed);
+            } catch (...) {
+            }
+        }
         return result;
     }
 
