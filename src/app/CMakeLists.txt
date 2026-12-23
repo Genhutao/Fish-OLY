@@ -50,6 +50,21 @@ if(TARGET Oly::cell_svc)
         Oly::task_storage_worker Oly::task_handoff_spool)
     target_link_libraries(oly_task_storage_host PRIVATE Oly::warnings)
 
+    # Bounded operations HTTP surface for the standalone task worker (liveness,
+    # readiness, Prometheus text metrics). Boost.Asio/Beast are header-only here.
+    find_package(Boost CONFIG QUIET)
+    if(TARGET Boost::headers)
+        add_library(oly_task_worker_ops STATIC src/task_worker_ops.cpp)
+        add_library(Oly::task_worker_ops ALIAS oly_task_worker_ops)
+        target_compile_features(oly_task_worker_ops PUBLIC cxx_std_20)
+        target_link_libraries(oly_task_worker_ops PUBLIC
+            Oly::app Oly::task_storage_worker Oly::obs Boost::headers)
+        target_link_libraries(oly_task_worker_ops PRIVATE Oly::warnings)
+        if(MSVC)
+            target_compile_definitions(oly_task_worker_ops PRIVATE _WIN32_WINNT=0x0601)
+        endif()
+    endif()
+
     if(TARGET Oly::gateway)
         add_library(oly_text_task_executor STATIC src/text_task_executor.cpp)
         add_library(Oly::text_task_executor ALIAS oly_text_task_executor)
@@ -70,8 +85,12 @@ if(TARGET Oly::cell_svc)
                     Oly::cell_pg
                     Oly::cell_svc
                     Oly::gateway
+                    Oly::obs
                     Boost::json
                     Oly::warnings)
+                if(TARGET Oly::task_worker_ops)
+                    target_link_libraries(oly-task-worker PRIVATE Oly::task_worker_ops)
+                endif()
                 if(MSVC)
                     target_compile_definitions(oly-task-worker PRIVATE
                         _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)

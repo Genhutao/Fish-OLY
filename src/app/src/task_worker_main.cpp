@@ -4,11 +4,13 @@
 #include <oly/app/task_storage_host.hpp>
 #include <oly/app/task_storage_worker.hpp>
 #include <oly/app/task_worker_config.hpp>
+#include <oly/app/task_worker_ops.hpp>
 #include <oly/app/text_task_executor.hpp>
 #include <oly/cell_pg/postgres_store.hpp>
 #include <oly/cell_svc/text_task_revalidator.hpp>
 #include <oly/core/ulid.hpp>
 #include <oly/gateway/http_provider.hpp>
+#include <oly/obs/metrics.hpp>
 
 #include <array>
 #include <atomic>
@@ -107,6 +109,45 @@ bool clean_stop(const StopOutcome& outcome, const bool handoff_published) noexce
            outcome.abandoned_controls == 0;
 }
 
+struct OpsStartup {
+    std::unique_ptr<oly::app::TaskWorkerOpsServer> server;
+    const char* error{nullptr};
+};
+
+// Optional operations listener: /health/live, /health/ready and /metrics. The handler
+// only reads the worker's bounded snapshot and the metrics registry (no DB, no blocking
+// IO). Registered observers read the same snapshot; stop flag flips readiness first.
+OpsStartup start_ops(oly::app::TaskStorageWorker* worker, const task_worker::Config& config) {
+    OpsStartup out;
+    if (!config.ops_enabled()) return out;
+    auto registry = std::make_shared<oly::obs::MetricRegistry>(64);
+    const auto registered = oly::app::register_task_worker_metrics(
+        *registry, [worker] { return worker->snapshot(); },
+        [] { return g_stop_requested.load(std::memory_order_relaxed); });
+    if (!registered) {
+        out.error = "task_worker.ops_metrics_failed";
+        return out;
+    }
+    oly::app::TaskWorkerOpsOptions options;
+    options.host = config.ops_host;
+    options.port = *config.ops_port;
+    options.allow_non_loopback_plaintext = config.ops_plaintext_allowed;
+    auto server = std::make_unique<oly::app::TaskWorkerOpsServer>(
+        [worker, registry](const oly::app::OpsHttpRequest& request) {
+            return oly::app::route_task_worker_ops(
+                request, worker->snapshot(),
+                g_stop_requested.load(std::memory_order_relaxed), *registry);
+        },
+        std::move(options));
+    const auto started = server->start();
+    if (!started) {
+        out.error = "task_worker.ops_bind_failed";
+        return out;
+    }
+    out.server = std::move(server);
+    return out;
+}
+
 int run(int argc, char** argv) {
     if (argc < 1) throw task_worker::ConfigError("task_worker.arguments");
     std::array<std::string_view, 2> args{};
@@ -138,6 +179,9 @@ int run(int argc, char** argv) {
                      "  optional durable stop report group: OLY_TASK_SPOOL_DIR +\n"
                      "    OLY_TASK_STORE_NAMESPACE (64 hex, non-zero); optional\n"
                      "    OLY_TASK_HANDOFF_ID (26-char non-nil ULID; generated when absent).\n"
+                     "  optional operations HTTP listener group: OLY_TASK_OPS_PORT (1..65535),\n"
+                     "    optional OLY_TASK_OPS_HOST (numeric address, default 127.0.0.1),\n"
+                     "    OLY_TASK_OPS_PLAINTEXT_ALLOWED (0|1; required for non-loopback).\n"
                      "Exit: 0 clean shutdown, 2 invalid arguments/configuration, 1 startup/stop failure.\n";
         return 0;
     }
@@ -255,6 +299,12 @@ int run(int argc, char** argv) {
                     oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
                 return report_failure("task_worker.start_failed", "Task worker failed to start.");
             }
+            auto ops = start_ops(slot.worker(), config);
+            if (ops.error != nullptr) {
+                (void)host.stop_join_publish(
+                    oly::app::TaskStorageWorker::Clock::now() + stop_timeout);
+                return report_failure(ops.error, "Task worker failed to start.");
+            }
             bool observed_failure = false;
             for (;;) {
                 if (g_stop_requested.load(std::memory_order_relaxed)) break;
@@ -289,6 +339,11 @@ int run(int argc, char** argv) {
     if (!started) {
         (void)stop_and_join(*worker);
         return report_failure("task_worker.start_failed", "Task worker failed to start.");
+    }
+    auto ops = start_ops(worker.get(), config);
+    if (ops.error != nullptr) {
+        (void)stop_and_join(*worker);
+        return report_failure(ops.error, "Task worker failed to start.");
     }
 
     bool observed_failure = false;

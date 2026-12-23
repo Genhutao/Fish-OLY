@@ -77,6 +77,10 @@ TEST_CASE("task worker configuration defaults are strict and production-safe",
     REQUIRE(config.receipt_retention_ms == std::int64_t{7ll * 24 * 60 * 60 * 1000});
     REQUIRE(config.expiry_interval_ms == std::uint32_t{1000});
     REQUIRE(config.max_expiries_per_pump == std::uint32_t{8});
+    REQUIRE_FALSE(config.ops_enabled());
+    REQUIRE_FALSE(config.ops_port.has_value());
+    REQUIRE(config.ops_host == "127.0.0.1");
+    REQUIRE_FALSE(config.ops_plaintext_allowed);
 }
 
 TEST_CASE("task worker configuration rejects missing or empty required keys",
@@ -313,6 +317,70 @@ TEST_CASE("task worker spool group is optional but strictly validated as a whole
         bad_env["OLY_TASK_HANDOFF_ID"] = bad;
         INFO("handoff length=" << bad.size());
         REQUIRE_THROWS_AS(parse(bad_env), tw::ConfigError);
+    }
+}
+
+TEST_CASE("task worker operations listener configuration is strict and loopback-safe",
+          "[unit][app][task_worker]") {
+    {
+        auto env = base_env();
+        env["OLY_TASK_OPS_PORT"] = "9101";
+        const auto config = parse(env);
+        REQUIRE(config.ops_enabled());
+        REQUIRE(config.ops_port == std::uint16_t{9101});
+        REQUIRE(config.ops_host == "127.0.0.1");
+        REQUIRE_FALSE(config.ops_plaintext_allowed);
+    }
+    {
+        auto env = base_env();
+        env["OLY_TASK_OPS_PORT"] = "1";
+        env["OLY_TASK_OPS_HOST"] = "::1";
+        const auto config = parse(env);
+        REQUIRE(config.ops_host == "::1");
+    }
+    {
+        auto env = base_env();
+        env["OLY_TASK_OPS_PORT"] = "9101";
+        env["OLY_TASK_OPS_HOST"] = "0.0.0.0";
+        try {
+            (void)parse(env);
+            FAIL("non-loopback bind must require explicit plaintext opt-in");
+        } catch (const tw::ConfigError& error) {
+            REQUIRE(error.code() == "task_worker.ops_plaintext_denied");
+        }
+        env["OLY_TASK_OPS_PLAINTEXT_ALLOWED"] = "1";
+        const auto allowed = parse(env);
+        REQUIRE(allowed.ops_plaintext_allowed);
+        REQUIRE(allowed.ops_host == "0.0.0.0");
+        env["OLY_TASK_OPS_PLAINTEXT_ALLOWED"] = "0";
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+        env["OLY_TASK_OPS_PLAINTEXT_ALLOWED"] = "yes";
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+    }
+    for (const char* const key : {"OLY_TASK_OPS_HOST", "OLY_TASK_OPS_PLAINTEXT_ALLOWED"}) {
+        auto env = base_env();
+        env[key] = key == std::string_view{"OLY_TASK_OPS_HOST"} ? "127.0.0.1" : "0";
+        try {
+            (void)parse(env);
+            FAIL("ops group without port must fail");
+        } catch (const tw::ConfigError& error) {
+            REQUIRE(error.code() == "task_worker.ops_incomplete");
+        }
+    }
+    for (const char* const bad_port : {"", "0", "65536", "-1", "+1", "1x", " 1"}) {
+        auto env = base_env();
+        env["OLY_TASK_OPS_PORT"] = bad_port;
+        INFO(bad_port);
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
+    }
+    for (const char* const bad_host :
+         {"", "localhost", "127.0.0.1 ", "0.0.0.0/0", "[::1]", "127.0.0.1:9", "fe80::1%lo"}) {
+        auto env = base_env();
+        env["OLY_TASK_OPS_PORT"] = "9101";
+        env["OLY_TASK_OPS_PLAINTEXT_ALLOWED"] = "1";
+        env["OLY_TASK_OPS_HOST"] = bad_host;
+        INFO(bad_host);
+        REQUIRE_THROWS_AS(parse(env), tw::ConfigError);
     }
 }
 

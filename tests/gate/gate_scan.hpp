@@ -73,6 +73,13 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // 与"禁止随请求增长线程"不冲突——数量由装配期定容，不随并发增长。
         {"src/exec/include/oly/exec/loop_pool.hpp", "std::jthread", "LoopPool reactor 线程（预算表 N）"},
         {"src/api/src/server.cpp", "std::jthread", "API asio 线程（预算表定容）"},
+        // Bounded metric registry: the mutex only serializes family registration and
+        // scrape rendering; hot-path counter/gauge updates are lock-free atomics.
+        {"src/obs/src/metrics.cpp", "std::mutex", "指标家族注册/抓取渲染短串行化（热路径无锁原子）"},
+        {"src/obs/src/metrics.cpp", "std::lock_guard", "指标家族注册/渲染短临界区"},
+        // Standalone task worker operations listener: one fixed io thread, bounded
+        // connections and joined lifecycle; request handlers only read atomic snapshots.
+        {"src/app/src/task_worker_ops.cpp", "std::thread", "任务 worker 运营监听固定单 io 线程"},
         // B9 现存锁（M2-3 RCU 家族清除计划内：server.cpp 两把为 acl/fan 快照锁，
         // 逐一把移除后逐条撤登记）
         // auth/router 已改 RCU（读侧原子快照无锁）；余下为写侧 COW 串行化

@@ -5,6 +5,7 @@ add_executable(oly_tests
     gate/test_module_status.cpp
     unit/test_ulid.cpp
     unit/test_key_order.cpp
+    unit/test_obs_metrics.cpp
     unit/test_hash.cpp
     unit/test_codec.cpp
     unit/test_logdb.cpp
@@ -140,6 +141,7 @@ add_executable(oly_tests
 target_compile_features(oly_tests PRIVATE cxx_std_20)
 target_link_libraries(oly_tests PRIVATE
     Oly::core
+    Oly::obs
     Oly::seam
     Oly::skill
     Oly::sandbox
@@ -289,6 +291,11 @@ endif()
 if(TARGET Oly::task_storage_worker)
     target_sources(oly_tests PRIVATE unit/test_task_storage_worker.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::task_storage_worker)
+endif()
+
+if(TARGET Oly::task_worker_ops)
+    target_sources(oly_tests PRIVATE unit/test_task_worker_ops.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::task_worker_ops)
 endif()
 
 if(TARGET Oly::task_handoff_spool)

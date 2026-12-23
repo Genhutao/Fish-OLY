@@ -64,10 +64,17 @@ struct Config {
     std::optional<std::filesystem::path> spool_directory;
     std::optional<oly::ContentId> store_namespace;
     std::optional<oly::CommandId> handoff_id;
+    // Optional operations HTTP listener (/health/live, /health/ready, /metrics).
+    // All keys form one group: the port enables the listener; host defaults to loopback;
+    // non-loopback plaintext bindings require explicit opt-in.
+    std::optional<std::uint16_t> ops_port;
+    std::string ops_host{"127.0.0.1"};
+    bool ops_plaintext_allowed{false};
 
     [[nodiscard]] bool spool_enabled() const noexcept {
         return spool_directory.has_value();
     }
+    [[nodiscard]] bool ops_enabled() const noexcept { return ops_port.has_value(); }
 };
 
 struct CommandLine {
@@ -174,6 +181,53 @@ template <std::unsigned_integral T>
     return *parsed;
 }
 
+// Operations listener host: numeric IPv4/IPv6 literal only (no DNS, no scope id).
+[[nodiscard]] inline bool valid_ipv4_literal(const std::string_view text) noexcept {
+    std::size_t part = 0;
+    std::size_t digits = 0;
+    std::uint32_t value = 0;
+    for (const char raw : text) {
+        if (raw == '.') {
+            if (digits == 0) return false;
+            ++part;
+            digits = 0;
+            value = 0;
+            continue;
+        }
+        if (raw < '0' || raw > '9') return false;
+        value = value * 10 + static_cast<std::uint32_t>(raw - '0');
+        ++digits;
+        if (digits > 3 || value > 255) return false;
+    }
+    return part == 3 && digits != 0;
+}
+
+[[nodiscard]] inline bool valid_ipv6_literal(const std::string_view text) noexcept {
+    if (text.size() < 2 || text.size() > 45) return false;
+    std::size_t colons = 0;
+    for (const char raw : text) {
+        const auto c = static_cast<unsigned char>(raw);
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+        if (raw == ':') {
+            ++colons;
+        } else if (!hex) {
+            return false;
+        }
+    }
+    return colons >= 2;
+}
+
+[[nodiscard]] inline std::string ops_host_value(const std::string_view code,
+                                                const std::string_view text) {
+    if (!valid_ipv4_literal(text) && !valid_ipv6_literal(text)) throw ConfigError(code);
+    return std::string{text};
+}
+
+[[nodiscard]] inline bool ops_host_is_loopback(const std::string_view host) noexcept {
+    return host == "127.0.0.1" || host == "::1";
+}
+
 } // namespace detail
 
 // Getter must be callable as optional<string_view> get(string_view) and return a view
@@ -242,6 +296,22 @@ template <typename Getter>
             "task_worker.store_namespace", *store_namespace);
         if (handoff_id) {
             out.handoff_id = detail::handoff_command_id("task_worker.handoff_id", *handoff_id);
+        }
+    }
+    const auto ops_port = get("OLY_TASK_OPS_PORT");
+    const auto ops_host = get("OLY_TASK_OPS_HOST");
+    const auto ops_plaintext = get("OLY_TASK_OPS_PLAINTEXT_ALLOWED");
+    if (ops_port || ops_host || ops_plaintext) {
+        if (!ops_port) throw ConfigError("task_worker.ops_incomplete");
+        out.ops_port = static_cast<std::uint16_t>(detail::parse_unsigned_value<std::uint32_t>(
+            "task_worker.ops_port", *ops_port, 1, 65535));
+        if (ops_host) {
+            out.ops_host = detail::ops_host_value("task_worker.ops_host", *ops_host);
+        }
+        out.ops_plaintext_allowed = detail::strict_bool(
+            "task_worker.ops_plaintext_allowed", ops_plaintext, false);
+        if (!detail::ops_host_is_loopback(out.ops_host) && !out.ops_plaintext_allowed) {
+            throw ConfigError("task_worker.ops_plaintext_denied");
         }
     }
     return out;

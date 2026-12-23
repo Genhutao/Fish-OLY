@@ -18,6 +18,7 @@
 #include "oly/gateway/gateway.hpp"
 #include "oly/memory/memory.hpp"
 #include "oly/memory/memory_writer.hpp"
+#include "oly/obs/metrics.hpp"
 #include "oly/quota/quota.hpp"
 #include "oly/relation/relation.hpp"
 #include "oly/replica/replica.hpp"
@@ -470,6 +471,11 @@ public:
     // 审计环恒在（每次请求一条，含被拒与匿名）。
     RateLimiter& rate_limiter() noexcept { return *rate_limiter_; }
     ApiAudit& api_audit() noexcept { return *api_audit_; }
+    // 有界运营指标登记表（Prometheus 文本经 GET /v1/metrics 导出，owner+admin）。
+    // 装配方可在 start 前追加自己的低基数读数（如后台 worker 诊断）；服务器自身
+    // 已登记请求/响应计数、生命周期/写租约、回执窗口、限流与归档等基础读数。
+    obs::MetricRegistry& metrics() noexcept { return metrics_; }
+    const obs::MetricRegistry& metrics() const noexcept { return metrics_; }
     uint64_t api_now_us() const noexcept;
 
     // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
@@ -649,6 +655,7 @@ private:
     std::mutex lifecycle_mu_;
     std::atomic<bool> ready_{false};
     std::atomic<bool> stopped_{false};
+    obs::MetricRegistry metrics_{};
 };
 
 }   // namespace oly::api

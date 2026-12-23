@@ -471,6 +471,18 @@ http::response<http::string_body> json_res(const unsigned status, bj::object bod
     return res;
 }
 
+http::response<http::string_body> text_res(const unsigned status,
+                                           const std::string_view content_type,
+                                           std::string body) {
+    http::response<http::string_body> res{static_cast<http::status>(status), 11};
+    res.set(http::field::server, "oly");
+    res.set(http::field::content_type, content_type);
+    res.body() = std::move(body);
+    res.prepare_payload();
+    res.keep_alive(true);
+    return res;
+}
+
 http::response<http::string_body> err_res(const unsigned status, std::string code,
                                           std::string message) {
     bj::object err;
@@ -769,6 +781,17 @@ struct Server::Impl {
     }
 
     Server* owner;
+    // 运营指标句柄：请求计数为直接递增，响应按状态类别（1xx..5xx）预绑定固定标签
+    // 序列；装配期一次绑定，请求热路径无锁、无查找、无动态基数。
+    obs::Counter* http_requests{nullptr};
+    obs::LabeledCounter http_responses{};
+    std::array<obs::Counter*, 6> http_response_class{};
+
+    void count_http_response(const unsigned status) noexcept {
+        const unsigned bucket = status >= 100 && status < 600 ? status / 100 : 5;
+        auto* counter = http_response_class[bucket >= 1 && bucket <= 5 ? bucket : 5];
+        if (counter != nullptr) counter->increment();
+    }
     // E3.3: acceptor on io0; Beast connections stay on their assigned executors.
     std::vector<std::unique_ptr<net::io_context>> io_pool;
     std::vector<net::executor_work_guard<net::io_context::executor_type>> guards_;
@@ -2372,6 +2395,14 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     const std::optional<domain::PrincipalId> actor = cred->principal;
 
     // 独立诊断路由保持 Bearer + 平台 Owner + admin scope，不开放匿名管理面。
+    if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "metrics") {
+        if (!impl.owner->is_platform_owner(*actor))
+            return err_res(403, "forbidden", "metrics are owner-only");
+        if (admin_scope_denied(*cred))
+            return err_res(403, "insufficient_scope", "scope admin required");
+        return text_res(200, "text/plain; version=0.0.4; charset=utf-8",
+                        impl.owner->metrics().render_prometheus());
+    }
     if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "health" &&
         (seg[2] == "live" || seg[2] == "ready")) {
         if (!impl.owner->is_platform_owner(*actor))
@@ -13351,8 +13382,8 @@ awaitable<http::response<http::string_body>> handle_cell(
     co_return err_res(404, "not_found", "unknown cell path");
 }
 
-awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
-                                                        const http::request<http::string_body>& req) {
+awaitable<http::response<http::string_body>> handle_impl_inner(Server::Impl& impl,
+                                                              const http::request<http::string_body>& req) {
     const std::string target{req.target()};
     // P18 ① trace_id：入口贯穿（X-Request-ID 透传，缺省生成；P19 追踪面接续消费）
     std::string trace_id{req["X-Request-ID"]};
@@ -13421,6 +13452,18 @@ awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
     }
     res.set(contract::kStageHeader, contract::header_value(stage));
     audit_request(impl, req, gate_cred, fp, decision, res.result_int());
+    co_return res;
+}
+
+// Request-counting boundary: every request that reaches HTTP routing is counted once,
+// and every produced response is counted by its status class (1xx..5xx). Early exits
+// (experimental opt-in gate, rate limit) flow through the inner handler and are counted
+// exactly like routed requests; no per-path or per-entity labels are emitted.
+awaitable<http::response<http::string_body>> handle_impl(Server::Impl& impl,
+                                                        const http::request<http::string_body>& req) {
+    if (impl.http_requests != nullptr) impl.http_requests->increment();
+    auto res = co_await handle_impl_inner(impl, req);
+    impl.count_http_response(res.result_int());
     co_return res;
 }
 
@@ -14327,6 +14370,102 @@ Result<bool> verify_session_storage(const ServerConfig& cfg) {
 }
 }   // namespace
 
+namespace {
+
+void install_server_metrics(Server& server, Server::Impl& impl) {
+    auto& registry = server.metrics();
+    const auto reject = [](const char* const name, const Error& error) {
+        OLY_LOG_WARN(api, "metrics registration failed name={} code={}", name, error.code);
+    };
+    if (auto r = registry.add_counter("oly_http_requests_total",
+                                      "HTTP requests that reached request dispatch");
+        r) {
+        impl.http_requests = *r;
+    } else {
+        reject("oly_http_requests_total", r.error());
+    }
+    const std::array<std::string_view, 1> class_label{"class"};
+    auto response_family = registry.add_labeled_counter(
+        "oly_http_responses_total", "HTTP responses by status class", class_label, 8);
+    if (response_family) {
+        impl.http_responses = *response_family;
+        for (unsigned bucket = 1; bucket <= 5; ++bucket) {
+            const std::string label = std::to_string(bucket) + "xx";
+            const std::array<std::string_view, 1> value{label};
+            impl.http_response_class[bucket] = impl.http_responses.bind(value);
+        }
+    } else {
+        reject("oly_http_responses_total", response_family.error());
+    }
+
+    const auto gauge = [&](const char* const name, const char* const help,
+                           std::function<std::uint64_t()> observe) {
+        if (auto r = registry.add_observed_gauge(name, help, std::move(observe)); !r) {
+            reject(name, r.error());
+        }
+    };
+    const auto counter = [&](const char* const name, const char* const help,
+                             std::function<std::uint64_t()> observe) {
+        if (auto r = registry.add_observed_counter(name, help, std::move(observe)); !r) {
+            reject(name, r.error());
+        }
+    };
+
+    // Lifecycle, write lease and published configuration revisions.
+    gauge("oly_server_live", "1 when the HTTP server lifecycle is live",
+          [&server] { return server.live() ? 1u : 0u; });
+    gauge("oly_server_ready", "1 when local lifecycle and write lease allow writes",
+          [&server] { return server.ready() ? 1u : 0u; });
+    gauge("oly_server_write_blocked", "1 when replica fencing/lease blocks writes",
+          [&server] { return server.replica_writes_blocked() ? 1u : 0u; });
+    gauge("oly_replica_lease_remaining_ms", "Remaining replica write lease in milliseconds",
+          [&server] { return server.replica_lease_remaining_ms(); });
+    gauge("oly_replica_quorum_need", "Votes required for write lease quorum (0 when disabled)",
+          [&server] { return static_cast<std::uint64_t>(server.replica_quorum_need()); });
+    gauge("oly_replica_ship_enabled", "1 when this node ships durable prefixes to a peer",
+          [&server] { return server.replica_ship_enabled() ? 1u : 0u; });
+    gauge("oly_config_revision", "Published API/gateway configuration revision",
+          [&server] { return server.config_revision(); });
+    gauge("oly_envelope_revision", "Published platform envelope revision",
+          [&server] { return server.envelope_revision(); });
+    gauge("oly_envelope_applied_revision", "Fully applied platform envelope revision",
+          [&server] { return server.envelope_applied_revision(); });
+
+    // HTTP rate limiting and audit ring.
+    counter("oly_rate_admitted_total", "Token-bucket admissions",
+            [&server] { return server.rate_limiter().admitted(); });
+    counter("oly_rate_limited_total", "Requests rejected by token rate limit",
+            [&server] { return server.rate_limiter().limited(); });
+    counter("oly_rate_table_full_total", "Token-bucket slot table exhaustions",
+            [&server] { return server.rate_limiter().table_full(); });
+    counter("oly_audit_recorded_total", "Requests recorded in the bounded API audit ring",
+            [&server] { return server.api_audit().recorded(); });
+
+    // Durable receipt window (P1-4).
+    gauge("oly_receipt_committed", "Replayable durable receipts currently retained",
+          [&server] { return server.receipt_stats().committed; });
+    gauge("oly_receipt_pending", "Accepted durable receipts not yet committed",
+          [&server] { return server.receipt_stats().pending; });
+    gauge("oly_receipt_tombstones", "Expired receipt tombstones currently retained",
+          [&server] { return server.receipt_stats().tombstones; });
+    counter("oly_receipt_evicted_total", "Durable receipts evicted from the replay window",
+            [&server] { return server.receipt_stats().evicted; });
+    counter("oly_receipt_tombstones_dropped_total",
+            "Receipt tombstones dropped after capacity eviction",
+            [&server] { return server.receipt_stats().tombstones_dropped; });
+    counter("oly_receipt_expired_hits_total", "Expired receipt replays rejected",
+            [&server] { return server.receipt_stats().expired_hits; });
+
+    // Archive tier progress (0 when disabled).
+    gauge("oly_tier_enabled", "1 when the archive tier is assembled",
+          [&server] { return server.tier_enabled() ? 1u : 0u; });
+    gauge("oly_tier_rows", "Rows mirrored by the archive tier", [&server] {
+        return static_cast<std::uint64_t>(server.tier_rows());
+    });
+}
+
+}  // namespace
+
 Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     // 资源硬上限必须在库边界生效，不能只靠 CLI/env：session_loops 直接决定
     // Shard 数（每个 Shard 一个 io_context、定时器与拍泵协程）。历史事故里
@@ -14512,6 +14651,7 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
                           std::memory_order_release);
         });
     s->impl_ = std::make_unique<Impl>(s.get());
+    install_server_metrics(*s, *s->impl_);
     // 进程流基础设施：装配期打开（目录 <store_root>/process，流 id 由目录哈希定）。
     // 失败即 fail-fast——进程级审计事实是必备能力，不静默降级成"没有进程流"。
     auto ps = process::ProcessStream::open(cfg.store_root / "process");

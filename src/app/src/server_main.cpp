@@ -56,6 +56,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1016,6 +1017,86 @@ int run_server(const int argc, char** argv) {
         return 1;
     }
     auto& s = **srv;
+
+    // Convergence worker metrics (GET /v1/metrics): cumulative counters plus a
+    // degradation gauge; each observer takes only the worker's short diagnostics lock.
+#if defined(OLY_HAS_BUDGET_WORKER)
+    if (budget_expiry_worker) {
+        auto* raw = budget_expiry_worker.get();
+        const auto add = [&](const char* name, const char* help,
+                             std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_counter(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        const auto add_gauge = [&](const char* name, const char* help,
+                                   std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_gauge(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        add("oly_budget_expiry_worker_ticks_total", "Budget expiry sweeps attempted",
+            [raw] { return raw->diagnostics().ticks; });
+        add("oly_budget_expiry_worker_scanned_total", "Budget lease candidates scanned",
+            [raw] { return raw->diagnostics().scanned; });
+        add("oly_budget_expiry_worker_expired_total", "Lease reservations expired",
+            [raw] { return raw->diagnostics().expired; });
+        add("oly_budget_expiry_worker_replayed_total", "Lease expiries replayed idempotently",
+            [raw] { return raw->diagnostics().replayed; });
+        add("oly_budget_expiry_worker_skipped_total", "Lease candidates skipped",
+            [raw] { return raw->diagnostics().skipped; });
+        add("oly_budget_expiry_worker_unknown_total", "Lease expiries with unknown commit",
+            [raw] { return raw->diagnostics().unknown; });
+        add("oly_budget_expiry_worker_failed_total", "Lease expiries rejected or failed",
+            [raw] { return raw->diagnostics().failed; });
+        add("oly_budget_expiry_worker_scan_failures_total", "Lease sweeps that failed",
+            [raw] { return raw->diagnostics().scan_failures; });
+        add_gauge("oly_budget_expiry_worker_degraded",
+                  "1 when the last budget expiry sweep failed",
+                  [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+    }
+#endif
+#if defined(OLY_HAS_ENTITLEMENT_WORKER)
+    if (entitlement_reconcile_worker) {
+        auto* raw = entitlement_reconcile_worker.get();
+        const auto add = [&](const char* name, const char* help,
+                             std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_counter(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        const auto add_gauge = [&](const char* name, const char* help,
+                                   std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_gauge(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        add("oly_entitlement_reconcile_worker_ticks_total", "Reconcile batches attempted",
+            [raw] { return raw->diagnostics().ticks; });
+        add("oly_entitlement_reconcile_worker_budget_items_total",
+            "Budget translations processed", [raw] { return raw->diagnostics().budget_items; });
+        add("oly_entitlement_reconcile_worker_role_items_total", "Role translations processed",
+            [raw] { return raw->diagnostics().role_items; });
+        add("oly_entitlement_reconcile_worker_applied_total", "Translations applied",
+            [raw] { return raw->diagnostics().applied; });
+        add("oly_entitlement_reconcile_worker_blocked_total", "Translations blocked",
+            [raw] { return raw->diagnostics().blocked; });
+        add("oly_entitlement_reconcile_worker_unknown_total",
+            "Translations with unknown commit", [raw] { return raw->diagnostics().unknown; });
+        add("oly_entitlement_reconcile_worker_failed_total", "Reconcile failures",
+            [raw] { return raw->diagnostics().failed; });
+        add("oly_entitlement_reconcile_worker_truncated_ticks_total",
+            "Reconcile batches that hit the batch limit",
+            [raw] { return raw->diagnostics().truncated_ticks; });
+        add_gauge("oly_entitlement_reconcile_worker_degraded",
+                  "1 when the last reconcile batch failed",
+                  [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+    }
+#endif
 
     // 供应商（07 §1）：`OLY_LLM_HOST` 存在 → 真实 HTTP（OpenAI 兼容）；
     // 否则确定性假供应商（开发种子 / 黄金场景同一座驾）。

@@ -307,3 +307,60 @@ TEST_CASE("API health readiness aggregates assembled probes", "[golden][api][lif
     CHECK(after.components[0].ok == false);
     CHECK(after.components[0].reason == "api.stopped");
 }
+
+TEST_CASE("API metrics export bounded prometheus text behind owner admin scope",
+          "[golden][api][lifecycle][metrics]") {
+    TempRoot root;
+    auto cfg = root.config();
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    server.auth().register_token("owner", *cfg.platform_owner);
+    auto extra = server.metrics().add_counter("oly_test_external_total", "test counter");
+    REQUIRE(extra.has_value());
+    (*extra)->increment(3);
+
+    const auto started = server.start();
+    REQUIRE(started.has_value());
+
+    auto response = request(*started, http::verb::get, "/v1/metrics");
+    REQUIRE(response.result_int() == 200);
+    CHECK(response[http::field::content_type].starts_with(
+        "text/plain; version=0.0.4; charset=utf-8"));
+    const std::string first = response.body();
+    CHECK(first.find("# TYPE oly_http_requests_total counter\n") != std::string::npos);
+    CHECK(first.find("oly_http_requests_total 1\n") != std::string::npos);
+    CHECK(first.find("oly_http_responses_total{class=\"2xx\"}") != std::string::npos);
+    CHECK(first.find("oly_server_live 1\n") != std::string::npos);
+    CHECK(first.find("oly_server_ready 1\n") != std::string::npos);
+    CHECK(first.find("oly_config_revision 0\n") != std::string::npos);
+    CHECK(first.find("oly_receipt_committed 0\n") != std::string::npos);
+    CHECK(first.find("oly_test_external_total 3\n") != std::string::npos);
+    CHECK(first.find("explicit-test-bootstrap") == std::string::npos);
+
+    // The metrics scrape itself is counted as a request; its response class is
+    // observable on the next scrape.
+    response = request(*started, http::verb::get, "/v1/metrics");
+    REQUIRE(response.result_int() == 200);
+    CHECK(response.body().find("oly_http_requests_total 2\n") != std::string::npos);
+    CHECK(response.body().find("oly_http_responses_total{class=\"2xx\"} 1\n") !=
+          std::string::npos);
+
+    auto unknown = request(*started, http::verb::get, "/v1/does-not-exist");
+    CHECK(unknown.result_int() == 404);
+    response = request(*started, http::verb::get, "/v1/metrics");
+    CHECK(response.body().find("oly_http_responses_total{class=\"4xx\"} 1\n") !=
+          std::string::npos);
+
+    // Owner-only + admin scope, matching the health diagnostics guard.
+    CHECK(request(*started, http::verb::get, "/v1/metrics", {}, "").result_int() == 401);
+    const auto outsider = oly::PrincipalId::from_bytes(oly::UlidFactory{}.next().bytes());
+    server.auth().register_token("outsider", outsider);
+    server.auth().register_service_token("limited-owner", *cfg.platform_owner,
+                                         oly::api::kScopeRead);
+    CHECK(request(*started, http::verb::get, "/v1/metrics", {}, "outsider").result_int() ==
+          403);
+    CHECK(request(*started, http::verb::get, "/v1/metrics", {}, "limited-owner").result_int() ==
+          403);
+    server.stop();
+}

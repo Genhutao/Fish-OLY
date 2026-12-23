@@ -36,6 +36,7 @@ endfunction()
 
 add_subdirectory(src/log)
 add_subdirectory(src/core)
+add_subdirectory(src/obs)
 add_subdirectory(src/cell)
 add_subdirectory(src/world)
 add_subdirectory(src/scene)
