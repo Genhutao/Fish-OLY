@@ -39,6 +39,26 @@ struct BudgetExpiryTickResult {
     bool scan_failed{};
 };
 
+// Stable operator alert code for a degraded sweep, or nullptr when the sweep is
+// nominal. Codes are low-cardinality and never carry identifiers or credentials.
+const char* budget_expiry_alert_code(const BudgetExpiryTickResult& result) noexcept;
+
+// Cumulative bounded convergence diagnostics. `degraded()` reflects only the last
+// sweep's storage/auth/options failure; pending work is not a failure.
+struct BudgetExpiryWorkerDiagnostics {
+    std::uint64_t ticks{};
+    std::uint64_t scanned{};
+    std::uint64_t expired{};
+    std::uint64_t replayed{};
+    std::uint64_t skipped{};
+    std::uint64_t unknown{};
+    std::uint64_t failed{};
+    std::uint64_t scan_failures{};
+    BudgetExpiryTickResult last{};
+
+    bool degraded() const noexcept { return last.scan_failed || last.failed > 0; }
+};
+
 Result<void> validate_budget_expiry_worker_options(
     const BudgetExpiryWorkerOptions& options);
 
@@ -58,6 +78,10 @@ public:
 
     // One synchronous bounded sweep. Safe to call without start(); ticks are serialized.
     BudgetExpiryTickResult run_once();
+
+    // Thread-safe cumulative counters and last-sweep snapshot for readiness probes,
+    // logs and operational diagnostics. Does not block on an in-flight sweep.
+    BudgetExpiryWorkerDiagnostics diagnostics() const;
 
 private:
     struct Impl;

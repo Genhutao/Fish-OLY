@@ -81,6 +81,31 @@ struct CellApiConfig {
 bool stream_visible(const events::EventEnvelope& e);
 boost::json::object event_to_json(const events::EventEnvelope& e, std::string_view sid_str);
 
+// 运行就绪探针（运维装配）：ok=false 时给出稳定、低基数的原因码，禁止放入凭据
+// 或高基数实体 ID。探针在健康路由调用时同步执行，必须非阻塞（原子/短锁快照），
+// 不得发起阻塞 IO；抛出异常按 `api.readiness_probe_threw` 判为未就绪。
+struct ReadinessProbeResult {
+    bool ok{true};
+    std::string reason; // ok=true 时为空
+};
+struct ReadinessProbe {
+    std::string name; // 组件名（低基数，如 budget_expiry_worker）
+    std::function<ReadinessProbeResult()> check;
+};
+struct ReadinessComponent {
+    std::string name;
+    bool ok{true};
+    std::string reason;
+};
+// 就绪诊断读数：本地生命周期、写入租约与已装配探针统一求值；与 liveness 分开，
+// 停机/写租约阻塞/后台收敛降级都表现为未就绪并附带原因码。
+struct ReadinessReport {
+    bool ready{false};
+    bool live{false};
+    std::string write_block_reason;
+    std::vector<ReadinessComponent> components;
+};
+
 struct ServerConfig {
     std::string bind = "127.0.0.1";
     uint16_t port = 0;   // 0 = 临时端口（测试）
@@ -262,6 +287,11 @@ struct ServerConfig {
     // Optional Cell N1 surface (create/append/history/receipts). Off by default so the
     // legacy session assembly and its tests remain byte-for-byte unaffected.
     CellApiConfig cell{};
+
+    // 运维装配的就绪探针：每个探针代表一个外部依赖/后台收敛组件。空 = 只按本地
+    // 生命周期与写租约判定（默认，既有行为不变）。探针回调由装配方保证生命周期
+    // 覆盖 Server，并必须非阻塞、不抛异常（异常会被兜底判未就绪）。
+    std::vector<ReadinessProbe> readiness_probes{};
 };
 
 // 持久回执窗口的运行读数（GET /v1/receipts/status）。运维要看的是"窗口还剩多少、
@@ -427,10 +457,13 @@ public:
     Result<uint16_t> start();
     void stop() noexcept;
     bool live() const noexcept { return !stopped_.load(std::memory_order_acquire); }
-    // 本地服务装配和写入租约均可用；不代表外部模型或异步配置广播已就绪。
+    // 本地服务装配和写入租约均可用；不代表已装配探针、外部模型或异步配置广播就绪。
     bool ready() const noexcept {
         return ready_.load(std::memory_order_acquire) && !replica_writes_blocked();
     }
+    // 完整就绪读数：本地生命周期 + 写租约 + 已装配探针（组件级 ok/原因码）。
+    // 探针异常被捕获并折算为未就绪；不抛异常、不输出凭据或高基数 ID。
+    ReadinessReport readiness() const;
 
     const ServerConfig& config() const noexcept { return cfg_; }
     // 限流/审计读面（运维与测试）：限流器恒在（rate=0 时 Disabled 放行），

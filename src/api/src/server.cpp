@@ -2378,11 +2378,26 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return err_res(403, "forbidden", "health status is owner-only");
         if (admin_scope_denied(*cred))
             return err_res(403, "insufficient_scope", "scope admin required");
-        const bool ok = seg[2] == "live" ? impl.owner->live() : impl.owner->ready();
-        return json_res(ok ? 200 : 503,
-                        bj::object{{"check", std::string{seg[2]}}, {"ok", ok},
-                                   {"scope", seg[2] == "live" ? "local_lifecycle"
-                                                               : "local_lifecycle_and_write_lease"}});
+        if (seg[2] == "live") {
+            const bool ok = impl.owner->live();
+            return json_res(ok ? 200 : 503,
+                            bj::object{{"check", "live"}, {"ok", ok},
+                                       {"scope", "local_lifecycle"}});
+        }
+        const auto readiness = impl.owner->readiness();
+        bj::array components;
+        for (const auto& component : readiness.components) {
+            bj::object entry{{"name", component.name}, {"ok", component.ok}};
+            if (!component.ok && !component.reason.empty()) entry["reason"] = component.reason;
+            components.push_back(std::move(entry));
+        }
+        bj::object out{{"check", "ready"}, {"ok", readiness.ready},
+                       {"scope", "local_lifecycle_and_write_lease"},
+                       {"components", std::move(components)}};
+        if (!readiness.write_block_reason.empty()) {
+            out["write_block_reason"] = readiness.write_block_reason;
+        }
+        return json_res(readiness.ready ? 200 : 503, std::move(out));
     }
 
     // GET /v1/me
@@ -15274,6 +15289,53 @@ Result<uint16_t> Server::start() {
     impl_->port = bound_port;
     ready_.store(true, std::memory_order_release);
     return bound_port;
+}
+
+ReadinessReport Server::readiness() const {
+    ReadinessReport report;
+    report.live = !stopped_.load(std::memory_order_acquire);
+    const bool local_started = ready_.load(std::memory_order_acquire);
+    report.ready = report.live && local_started;
+    report.components.push_back(
+        ReadinessComponent{"local", report.live && local_started,
+                           report.live && local_started
+                               ? std::string{}
+                               : (report.live ? std::string{"api.not_started"}
+                                              : std::string{"api.stopped"})});
+    const bool writes_blocked = replica_writes_blocked();
+    if (writes_blocked) {
+        report.write_block_reason.assign(replica_write_block_reason());
+        if (report.write_block_reason.empty()) {
+            report.write_block_reason = "api.write_lease_blocked";
+        }
+        report.ready = false;
+    }
+    report.components.push_back(
+        ReadinessComponent{"write_lease", !writes_blocked, report.write_block_reason});
+    for (const auto& probe : cfg_.readiness_probes) {
+        ReadinessComponent component;
+        component.name = probe.name.empty() ? std::string{"unnamed_probe"} : probe.name;
+        try {
+            if (!probe.check) {
+                component.ok = false;
+                component.reason = "api.readiness_probe_missing";
+            } else {
+                auto result = probe.check();
+                component.ok = result.ok;
+                if (!result.ok) {
+                    component.reason = result.reason.empty()
+                                           ? std::string{"api.readiness_probe_failed"}
+                                           : std::move(result.reason);
+                }
+            }
+        } catch (...) {
+            component.ok = false;
+            component.reason = "api.readiness_probe_threw";
+        }
+        if (!component.ok) report.ready = false;
+        report.components.push_back(std::move(component));
+    }
+    return report;
 }
 
 std::size_t Server::run_tier_once() {

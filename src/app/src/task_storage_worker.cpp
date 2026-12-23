@@ -1,5 +1,7 @@
 #include <oly/app/task_storage_worker.hpp>
 
+#include <oly/log/log.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -13,6 +15,14 @@
 #include <variant>
 
 namespace oly::app {
+
+const char* task_command_expiry_alert_code(const cell::CommandExpiryOutcome& outcome) noexcept {
+    if (std::holds_alternative<cell::CommandExpiryReport>(outcome)) return nullptr;
+    if (std::holds_alternative<cell::NotCommitted>(outcome)) {
+        return "cell.command_expiry_rejected";
+    }
+    return "cell.command_expiry_unknown";
+}
 
 TaskStoreFactory make_task_postgres_store_factory(cell::PostgresStoreOptions options) {
     options.pool_size = 1;
@@ -191,9 +201,20 @@ struct TaskStorageWorker::Impl {
 
     void record_expiry_outcome(const cell::CommandExpiryOutcome& outcome) {
         if (const auto* expiry_report = std::get_if<cell::CommandExpiryReport>(&outcome)) {
-            std::lock_guard lock(mutex);
-            view.commands_expired += expiry_report->expired;
-            view.command_expiries_marked += expiry_report->reconciliation_marked;
+            {
+                std::lock_guard lock(mutex);
+                view.commands_expired += expiry_report->expired;
+                view.command_expiries_marked += expiry_report->reconciliation_marked;
+            }
+            // Evidence-bearing due commands are parked for explicit reconciliation; an
+            // operator must see them without scraping the raw stop report.
+            if (expiry_report->reconciliation_marked > 0) {
+                OLY_LOG_WARN_RATE(62, 4, app,
+                                  "command expiry reconciliation pending marked={} expired={}",
+                                  expiry_report->reconciliation_marked, expiry_report->expired);
+            } else if (expiry_report->expired > 0) {
+                OLY_LOG_DEBUG(app, "command expiry swept expired={}", expiry_report->expired);
+            }
             return;
         }
         Error error;
@@ -206,9 +227,18 @@ struct TaskStorageWorker::Impl {
         } else {
             error.code = "cell.command_expiry_unknown";
         }
-        std::lock_guard lock(mutex);
-        ++view.command_expiry_errors;
-        copy_error(view.last_error, error);
+        std::uint64_t errors = 0;
+        {
+            std::lock_guard lock(mutex);
+            ++view.command_expiry_errors;
+            errors = view.command_expiry_errors;
+            copy_error(view.last_error, error);
+        }
+        const char* alert = task_command_expiry_alert_code(outcome);
+        OLY_LOG_WARN_RATE(63, 4, app,
+                          "command expiry degraded alert={} code={} errors={}",
+                          alert != nullptr ? alert : "cell.command_expiry_unknown",
+                          error.code, errors);
     }
 
     void run() noexcept {

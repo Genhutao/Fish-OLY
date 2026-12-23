@@ -43,6 +43,28 @@ struct EntitlementReconcileTickResult {
     std::string error_code;
 };
 
+// Stable operator alert code for a degraded tick, or nullptr when the tick is
+// nominal. Blocked translations and pending work are alerted separately from hard
+// failures but are not themselves readiness failures.
+const char* entitlement_reconcile_alert_code(
+    const EntitlementReconcileTickResult& result) noexcept;
+
+// Cumulative bounded reconciliation diagnostics. `degraded()` reflects only the
+// last tick's preparation/apply failure.
+struct EntitlementReconcileWorkerDiagnostics {
+    std::uint64_t ticks{};
+    std::uint64_t budget_items{};
+    std::uint64_t role_items{};
+    std::uint64_t applied{};
+    std::uint64_t blocked{};
+    std::uint64_t unknown{};
+    std::uint64_t failed{};
+    std::uint64_t truncated_ticks{};
+    EntitlementReconcileTickResult last{};
+
+    bool degraded() const noexcept { return last.failed; }
+};
+
 Result<void> validate_entitlement_reconcile_worker_options(
     const EntitlementReconcileWorkerOptions& options);
 
@@ -63,6 +85,10 @@ public:
     // One synchronous bounded reconciliation. Safe to call without start(); ticks are
     // serialized so the same worker never runs two batches concurrently.
     EntitlementReconcileTickResult run_once();
+
+    // Thread-safe cumulative counters and last-tick snapshot for readiness probes,
+    // logs and operational diagnostics. Does not block on an in-flight tick.
+    EntitlementReconcileWorkerDiagnostics diagnostics() const;
 
 private:
     struct Impl;

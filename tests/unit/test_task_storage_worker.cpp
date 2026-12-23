@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -873,6 +874,23 @@ TEST_CASE("TaskStorageWorker fails startup when enabled command expiry port is m
     REQUIRE(h->store_destroyed);
     REQUIRE(h->executor_destroyed);
     REQUIRE_FALSE(h->lane_violation);
+}
+
+TEST_CASE("TaskStorageWorker classifies command expiry operator alerts",
+          "[app][task_storage_worker][expiry]") {
+    CommandExpiryReport report;
+    report.expired = 1;
+    report.reconciliation_marked = 2;
+    CHECK(task_command_expiry_alert_code(report) == nullptr);
+
+    const CommandExpiryOutcome rejected =
+        NotCommitted{err("cell.rejected", "rejected")};
+    CHECK(std::string_view{task_command_expiry_alert_code(rejected)} ==
+          "cell.command_expiry_rejected");
+    const CommandExpiryOutcome unknown = CommandExpiryUnknown{
+        PartitionId{0}, OwnerEpoch{1}, err("test.unknown", "unknown")};
+    CHECK(std::string_view{task_command_expiry_alert_code(unknown)} ==
+          "cell.command_expiry_unknown");
 }
 
 TEST_CASE("TaskStorageWorker command expiry passes bounded request and counts confirmed results",

@@ -269,6 +269,44 @@ TEST_CASE("F4++ entitlement reconcile worker validates bounded options", "[entit
     CHECK(tick.error_code == "entitlement.unavailable");
 }
 
+TEST_CASE("F4++ entitlement reconcile worker diagnoses degraded ticks and classifies alerts",
+          "[entitlement][reconcile_worker]") {
+    app::EntitlementReconcileTickResult nominal;
+    nominal.budget_items = 2;
+    nominal.applied = 1;
+    CHECK(app::entitlement_reconcile_alert_code(nominal) == nullptr);
+
+    auto blocked = nominal;
+    blocked.blocked = 1;
+    CHECK(std::string_view{app::entitlement_reconcile_alert_code(blocked)} ==
+          "entitlement.reconcile_blocked");
+    auto unknown = nominal;
+    unknown.unknown = 1;
+    CHECK(std::string_view{app::entitlement_reconcile_alert_code(unknown)} ==
+          "entitlement.reconcile_unknown");
+    auto failed = nominal;
+    failed.failed = true;
+    CHECK(std::string_view{app::entitlement_reconcile_alert_code(failed)} ==
+          "entitlement.reconcile_failed");
+
+    app::EntitlementReconcileWorkerOptions options;
+    options.tenant =
+        cell::TenantId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    options.actor =
+        PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAW").value();
+    app::EntitlementReconcileWorker unconfigured{nullptr, options};
+    CHECK(unconfigured.diagnostics().ticks == 0);
+    CHECK_FALSE(unconfigured.diagnostics().degraded());
+
+    const auto tick = unconfigured.run_once();
+    CHECK(tick.failed);
+    const auto diagnostics = unconfigured.diagnostics();
+    CHECK(diagnostics.ticks == 1);
+    CHECK(diagnostics.failed == 1);
+    CHECK(diagnostics.degraded());
+    CHECK(diagnostics.last.error_code == "entitlement.unavailable");
+}
+
 TEST_CASE("F4++ entitlement reconcile worker applies budget and role translations",
           "[integration][cell_pg][entitlement]") {
     if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");

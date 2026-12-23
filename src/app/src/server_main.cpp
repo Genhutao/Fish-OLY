@@ -877,6 +877,9 @@ int run_server(const int argc, char** argv) {
                 size_from_env("OLY_BUDGET_EXPIRY_LIMIT", 32, 1, 256));
             worker_options.interval = std::chrono::milliseconds{
                 size_from_env("OLY_BUDGET_EXPIRY_INTERVAL_MS", 1000, 1, 3600000)};
+            const auto worker_unit = worker_options.unit;
+            const auto worker_limit = worker_options.batch_limit;
+            const auto worker_interval_ms = worker_options.interval.count();
             auto worker = std::make_unique<app::BudgetExpiryWorker>(
                 cell_service, std::move(worker_options));
             auto started = worker->start();
@@ -885,6 +888,8 @@ int run_server(const int argc, char** argv) {
             }
             budget_expiry_worker = std::move(worker);
             budget_worker_threads = budget_expiry_worker ? 1 : 0;
+            OLY_LOG_INFO(app, "budget expiry worker enabled unit={} limit={} interval_ms={}",
+                         worker_unit, worker_limit, worker_interval_ms);
         }
     }
 #else
@@ -937,6 +942,9 @@ int run_server(const int argc, char** argv) {
             worker_options.retry_blocked = app::startup::bool_or_default(
                 "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED",
                 std::getenv("OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED"), false);
+            const auto worker_limit = worker_options.batch_limit;
+            const auto worker_interval_ms = worker_options.interval.count();
+            const bool worker_retry_blocked = worker_options.retry_blocked;
             auto worker = std::make_unique<app::EntitlementReconcileWorker>(
                 cell_service, std::move(worker_options));
             auto started = worker->start();
@@ -946,6 +954,10 @@ int run_server(const int argc, char** argv) {
             }
             entitlement_reconcile_worker = std::move(worker);
             entitlement_worker_threads = entitlement_reconcile_worker ? 1 : 0;
+            OLY_LOG_INFO(app,
+                         "entitlement reconcile worker enabled limit={} interval_ms={} "
+                         "retry_blocked={}",
+                         worker_limit, worker_interval_ms, worker_retry_blocked ? 1 : 0);
         }
     }
 #else
@@ -955,6 +967,39 @@ int run_server(const int argc, char** argv) {
         std::getenv("OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED") != nullptr) {
         app::startup::reject("OLY_ENTITLEMENT_RECONCILE_ACTOR",
                              "is set but this build has no entitlement reconcile worker");
+    }
+#endif
+
+    // Readiness assembly: configured convergence workers participate in
+    // /v1/health/ready so a stopped lane or a failing sweep is visible as not-ready
+    // instead of only in operator logs. Probes read bounded diagnostics snapshots and
+    // never block on an in-flight sweep.
+#if defined(OLY_HAS_BUDGET_WORKER)
+    if (budget_expiry_worker) {
+        auto* raw = budget_expiry_worker.get();
+        cfg.readiness_probes.push_back(api::ReadinessProbe{
+            "budget_expiry_worker", [raw]() -> api::ReadinessProbeResult {
+                if (!raw->running()) return {false, "budget.worker_stopped"};
+                const auto diagnostics = raw->diagnostics();
+                if (diagnostics.degraded()) {
+                    return {false, diagnostics.last.scan_failed
+                                       ? "budget.expiry_scan_failed"
+                                       : "budget.expiry_item_failed"};
+                }
+                return {};
+            }});
+    }
+#endif
+#if defined(OLY_HAS_ENTITLEMENT_WORKER)
+    if (entitlement_reconcile_worker) {
+        auto* raw = entitlement_reconcile_worker.get();
+        cfg.readiness_probes.push_back(api::ReadinessProbe{
+            "entitlement_reconcile_worker", [raw]() -> api::ReadinessProbeResult {
+                if (!raw->running()) return {false, "entitlement.worker_stopped"};
+                const auto diagnostics = raw->diagnostics();
+                if (diagnostics.degraded()) return {false, "entitlement.reconcile_failed"};
+                return {};
+            }});
     }
 #endif
 

@@ -2,6 +2,7 @@
 #include "oly/app/budget_expiry_worker.hpp"
 
 #include "oly/core/ulid.hpp"
+#include "oly/log/log.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -23,6 +24,13 @@ Error invalid_expiry_option(const char* field, const char* detail) {
 }
 
 } // namespace
+
+const char* budget_expiry_alert_code(const BudgetExpiryTickResult& result) noexcept {
+    if (result.scan_failed) return "budget.expiry_scan_failed";
+    if (result.failed > 0) return "budget.expiry_item_failed";
+    if (result.unknown > 0) return "budget.expiry_unknown";
+    return nullptr;
+}
 
 Result<void> validate_budget_expiry_worker_options(
     const BudgetExpiryWorkerOptions& options) {
@@ -62,9 +70,44 @@ struct BudgetExpiryWorker::Impl {
     std::thread thread;
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> running_flag{false};
+    // Short critical section isolated from tick_mutex so readiness reads never wait
+    // for an in-flight sweep (which may own blocking store calls).
+    mutable std::mutex stats_mutex;
+    BudgetExpiryWorkerDiagnostics stats;
+
+    void record_stats(const BudgetExpiryTickResult& result) {
+        {
+            std::lock_guard<std::mutex> lock{stats_mutex};
+            ++stats.ticks;
+            stats.scanned += result.scanned;
+            stats.expired += result.expired;
+            stats.replayed += result.replayed;
+            stats.skipped += result.skipped;
+            stats.unknown += result.unknown;
+            stats.failed += result.failed;
+            if (result.scan_failed) ++stats.scan_failures;
+            stats.last = result;
+        }
+        if (const char* code = budget_expiry_alert_code(result); code != nullptr) {
+            OLY_LOG_WARN_RATE(61, 2, app,
+                              "budget expiry degraded code={} scan_failed={} failed={} unknown={}",
+                              code, result.scan_failed, result.failed, result.unknown);
+        }
+    }
+
+    BudgetExpiryWorkerDiagnostics snapshot_stats() const {
+        std::lock_guard<std::mutex> lock{stats_mutex};
+        return stats;
+    }
 
     BudgetExpiryTickResult tick() {
         std::lock_guard<std::mutex> serial{tick_mutex};
+        const auto result = sweep();
+        record_stats(result);
+        return result;
+    }
+
+    BudgetExpiryTickResult sweep() {
         BudgetExpiryTickResult result;
         if (!service || !options_valid) {
             result.scan_failed = true;
@@ -172,5 +215,9 @@ bool BudgetExpiryWorker::running() const noexcept {
 }
 
 BudgetExpiryTickResult BudgetExpiryWorker::run_once() { return impl_->tick(); }
+
+BudgetExpiryWorkerDiagnostics BudgetExpiryWorker::diagnostics() const {
+    return impl_->snapshot_stats();
+}
 
 } // namespace oly::app

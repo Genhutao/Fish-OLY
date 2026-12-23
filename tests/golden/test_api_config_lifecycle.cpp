@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -230,4 +231,79 @@ TEST_CASE("API failed listener startup rolls back and retries", "[golden][api][l
     CHECK(server.handoff_port() == 0);
     tcp::acceptor released(io, {net::ip::address_v4::loopback(), cfg.port});
     CHECK(released.is_open());
+}
+
+TEST_CASE("API health readiness aggregates assembled probes", "[golden][api][lifecycle][health]") {
+    TempRoot root;
+    auto cfg = root.config();
+    std::atomic<bool> probe_ok{true};
+    std::atomic<bool> probe_throw{false};
+    std::atomic<int> probe_calls{0};
+    cfg.readiness_probes.push_back(oly::api::ReadinessProbe{
+        "storage", [&]() -> oly::api::ReadinessProbeResult {
+            ++probe_calls;
+            if (probe_throw.load()) throw std::runtime_error("probe failure");
+            if (!probe_ok.load()) return {false, "storage.unavailable"};
+            return {};
+        }});
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    server.auth().register_token("owner", *cfg.platform_owner);
+
+    // Before start the local component is not ready and no probe is consulted.
+    const auto before = server.readiness();
+    CHECK_FALSE(before.ready);
+    CHECK(before.live);
+    REQUIRE(before.components.size() == 3);
+    CHECK(before.components[0].name == "local");
+    CHECK_FALSE(before.components[0].ok);
+    CHECK(before.components[0].reason == "api.not_started");
+    CHECK(before.components[1].name == "write_lease");
+    CHECK(before.components[1].ok);
+    CHECK(before.components[2].name == "storage");
+    CHECK(before.components[2].ok);
+    // Diagnostics consult every assembled probe even before the local server starts.
+    CHECK(probe_calls.load() == 1);
+
+    const auto started = server.start();
+    REQUIRE(started.has_value());
+    auto response = request(*started, http::verb::get, "/v1/health/ready");
+    REQUIRE(response.result_int() == 200);
+    auto body = json::parse(response.body());
+    CHECK(body.at("check").as_string() == "ready");
+    CHECK(body.at("ok").as_bool());
+    REQUIRE(body.at("components").as_array().size() == 3);
+    CHECK(body.at("components").as_array()[0].at("name").as_string() == "local");
+    CHECK(body.at("components").as_array()[1].at("name").as_string() == "write_lease");
+    CHECK(body.at("components").as_array()[2].at("name").as_string() == "storage");
+    CHECK(body.at("components").as_array()[2].at("ok").as_bool());
+
+    probe_ok.store(false);
+    response = request(*started, http::verb::get, "/v1/health/ready");
+    CHECK(response.result_int() == 503);
+    body = json::parse(response.body());
+    CHECK_FALSE(body.at("ok").as_bool());
+    CHECK_FALSE(body.at("components").as_array()[2].at("ok").as_bool());
+    CHECK(body.at("components").as_array()[2].at("reason").as_string() ==
+          "storage.unavailable");
+    // Liveness stays independent from dependency readiness.
+    CHECK(request(*started, http::verb::get, "/v1/health/live").result_int() == 200);
+
+    probe_throw.store(true);
+    response = request(*started, http::verb::get, "/v1/health/ready");
+    CHECK(response.result_int() == 503);
+    body = json::parse(response.body());
+    CHECK(body.at("components").as_array()[2].at("reason").as_string() ==
+          "api.readiness_probe_threw");
+    probe_throw.store(false);
+    probe_ok.store(true);
+    CHECK(request(*started, http::verb::get, "/v1/health/ready").result_int() == 200);
+
+    server.stop();
+    const auto after = server.readiness();
+    CHECK_FALSE(after.ready);
+    CHECK_FALSE(after.live);
+    CHECK(after.components[0].ok == false);
+    CHECK(after.components[0].reason == "api.stopped");
 }

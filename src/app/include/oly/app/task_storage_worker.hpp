@@ -41,6 +41,11 @@ struct TaskStorageWorkerOptions {
 enum class TaskStorageState { created, starting, running, quiescing, stopped, failed };
 enum class TaskStorageAdmission { accepted, coalesced, full, closed };
 
+// Stable operator alert code for a degraded command-expiry sweep outcome, or nullptr
+// when the outcome is nominal (including evidence-bearing reconciliation marks, which
+// are reported separately through CommandExpiryReport::reconciliation_marked).
+const char* task_command_expiry_alert_code(const cell::CommandExpiryOutcome& outcome) noexcept;
+
 enum class PreventedRootState { empty, queued, executing, retained, failed, closed, confirmed };
 
 namespace detail {

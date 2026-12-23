@@ -1,6 +1,8 @@
 // OLY · app: bounded subscription/entitlement translation reconciliation worker.
 #include "oly/app/entitlement_reconcile_worker.hpp"
 
+#include "oly/log/log.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -19,6 +21,14 @@ Error invalid_reconcile_option(const char* field, const char* detail) {
 }
 
 } // namespace
+
+const char* entitlement_reconcile_alert_code(
+    const EntitlementReconcileTickResult& result) noexcept {
+    if (result.failed) return "entitlement.reconcile_failed";
+    if (result.blocked > 0) return "entitlement.reconcile_blocked";
+    if (result.unknown > 0) return "entitlement.reconcile_unknown";
+    return nullptr;
+}
 
 Result<void> validate_entitlement_reconcile_worker_options(
     const EntitlementReconcileWorkerOptions& options) {
@@ -59,9 +69,46 @@ struct EntitlementReconcileWorker::Impl {
     std::thread thread;
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> running_flag{false};
+    // Short critical section isolated from tick_mutex so readiness reads never wait
+    // for an in-flight tick (which may own blocking store calls).
+    mutable std::mutex stats_mutex;
+    EntitlementReconcileWorkerDiagnostics stats;
+
+    void record_stats(const EntitlementReconcileTickResult& result) {
+        {
+            std::lock_guard<std::mutex> lock{stats_mutex};
+            ++stats.ticks;
+            stats.budget_items += result.budget_items;
+            stats.role_items += result.role_items;
+            stats.applied += result.applied;
+            stats.blocked += result.blocked;
+            stats.unknown += result.unknown;
+            if (result.failed) ++stats.failed;
+            if (result.truncated) ++stats.truncated_ticks;
+            stats.last = result;
+        }
+        if (const char* code = entitlement_reconcile_alert_code(result); code != nullptr) {
+            OLY_LOG_WARN_RATE(64, 2, app,
+                              "entitlement reconcile degraded alert={} reason={} blocked={} "
+                              "unknown={} failed={}",
+                              code, result.error_code, result.blocked, result.unknown,
+                              result.failed);
+        }
+    }
+
+    EntitlementReconcileWorkerDiagnostics snapshot_stats() const {
+        std::lock_guard<std::mutex> lock{stats_mutex};
+        return stats;
+    }
 
     EntitlementReconcileTickResult tick() {
         std::lock_guard<std::mutex> serial{tick_mutex};
+        const auto result = sweep();
+        record_stats(result);
+        return result;
+    }
+
+    EntitlementReconcileTickResult sweep() {
         EntitlementReconcileTickResult result;
         if (!service) {
             result.failed = true;
@@ -159,6 +206,10 @@ bool EntitlementReconcileWorker::running() const noexcept {
 
 EntitlementReconcileTickResult EntitlementReconcileWorker::run_once() {
     return impl_->tick();
+}
+
+EntitlementReconcileWorkerDiagnostics EntitlementReconcileWorker::diagnostics() const {
+    return impl_->snapshot_stats();
 }
 
 } // namespace oly::app

@@ -175,6 +175,46 @@ TEST_CASE("F4+ budget expiry worker validates bounded options", "[budget]") {
     CHECK_FALSE(unconfigured.running());
 }
 
+TEST_CASE("F4+ budget expiry worker diagnoses degraded sweeps and classifies alerts",
+          "[budget][expiry_worker]") {
+    app::BudgetExpiryTickResult nominal;
+    nominal.scanned = 2;
+    nominal.expired = 1;
+    CHECK(app::budget_expiry_alert_code(nominal) == nullptr);
+
+    auto failed = nominal;
+    failed.failed = 1;
+    CHECK(std::string_view{app::budget_expiry_alert_code(failed)} ==
+          "budget.expiry_item_failed");
+    auto unknown = nominal;
+    unknown.unknown = 2;
+    CHECK(std::string_view{app::budget_expiry_alert_code(unknown)} ==
+          "budget.expiry_unknown");
+    auto scan_failed = failed;
+    scan_failed.scan_failed = true;
+    CHECK(std::string_view{app::budget_expiry_alert_code(scan_failed)} ==
+          "budget.expiry_scan_failed");
+
+    app::BudgetExpiryWorkerOptions options;
+    options.tenant = cell::TenantId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    options.unit = kUnit;
+    options.actor = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAW").value();
+    app::BudgetExpiryWorker unconfigured{nullptr, options};
+    CHECK(unconfigured.diagnostics().ticks == 0);
+    CHECK_FALSE(unconfigured.diagnostics().degraded());
+
+    const auto first = unconfigured.run_once();
+    CHECK(first.scan_failed);
+    const auto diagnostics = unconfigured.diagnostics();
+    CHECK(diagnostics.ticks == 1);
+    CHECK(diagnostics.scan_failures == 1);
+    CHECK(diagnostics.degraded());
+    CHECK(diagnostics.last.scan_failed);
+    CHECK(unconfigured.run_once().scan_failed);
+    CHECK(unconfigured.diagnostics().ticks == 2);
+    CHECK(unconfigured.diagnostics().scan_failures == 2);
+}
+
 TEST_CASE("F4+ budget expiry worker sweeps due leases and stops cleanly",
           "[integration][cell_pg][budget]") {
     if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
@@ -219,6 +259,7 @@ TEST_CASE("F4+ budget expiry worker sweeps due leases and stops cleanly",
     options.batch_limit = 8;
     options.interval = std::chrono::milliseconds{20};
     app::BudgetExpiryWorker worker{fixture.service, options};
+    CHECK(worker.diagnostics().ticks == 0);
 
     const auto tick = worker.run_once();
     CHECK_FALSE(tick.scan_failed);
@@ -228,6 +269,11 @@ TEST_CASE("F4+ budget expiry worker sweeps due leases and stops cleanly",
     CHECK(tick.skipped == 0);
     CHECK(tick.unknown == 0);
     CHECK(tick.failed == 0);
+    const auto after_tick = worker.diagnostics();
+    CHECK(after_tick.ticks == 1);
+    CHECK(after_tick.scanned == 1);
+    CHECK(after_tick.expired == 1);
+    CHECK_FALSE(after_tick.degraded());
     CHECK(count_expired(fixture) == 1);
     CHECK(count_reserved(fixture) == 2);
 
@@ -268,6 +314,8 @@ TEST_CASE("F4+ budget expiry worker sweeps due leases and stops cleanly",
     const auto idle = worker.run_once();
     CHECK(idle.scanned == 0);
     CHECK(idle.expired == 0);
+    CHECK(worker.diagnostics().ticks == 2);
+    CHECK(worker.diagnostics().expired == 1);
 
     // Background thread: start once, wait for the next due lease, then stop cleanly.
     const auto later = reserve_lease(fixture, 25, world_pg::wall_now(fixture.pg.conn) + 500,
