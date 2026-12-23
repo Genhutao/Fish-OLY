@@ -614,6 +614,16 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-23）：** 全树构建收敛；`[obs][metrics]` 4 个用例/75 条断言；`[unit][app][task_worker][ops]` 3 个用例/73 条断言（readiness 矩阵、路由/指标登记、真实回环 HTTP 启动/重启/停止/重复启动拒绝/非回环明文拒绝/非法地址）；`[unit][app][task_worker]` 13 个用例/306 条断言（含新增 ops 配置严格解析与秘密不回显）；`[golden][api][lifecycle][metrics]` 1 个用例/22 条断言（文本格式、请求/响应按类计数、外部指标追加、owner+admin 门禁、不回显 bootstrap）；`[golden][api][lifecycle]` 3 个用例/154 条断言；gate 自扫 7 个用例/4328 条断言；真实 `oly-task-worker` 进程（测试库活动分区 65532）冒烟：`/health/live` 200、`/health/ready` 200、`/metrics` 200（`oly_task_worker_live 1`、`oly_task_worker_ready 1`）、未知路径 404；完整 Release CTest **18/18**（234.63 s，`oly.pg` 136.88 s）。无 schema/迁移（保持迁移 34）与脚本门禁变化，未运行逻辑恢复（沿用迁移 34 证据）。尚未覆盖：外部 metrics/trace 导出协议与告警路由、延迟直方图、跨进程聚合、统一编排/进程监督与正式双角色部署、控制命令保留容量（冻结）。
 
+### 8.1.25 延迟直方图与阶段耗时观测（2026-12-24）
+
+**背景与边界。** §8.3 要求暴露各阶段等待/延迟；上一片已有计数器与快照读数，但缺少分布信息。本切片在 `Oly::obs` 增加固定桶直方图，并把 HTTP 请求、后台收敛 tick 与任务存储泵耗时接入既有 Prometheus 端点；不新增 schema/迁移（保持迁移 34）、不改变业务写路径，不引入外部抓取/OTLP、告警路由或跨进程聚合。
+
+**D-OBS-4：固定桶直方图。** `obs::Histogram` 以微秒为内部观察单位，桶上界在装配期固定（1..16 个，严格递增，`(0, 24h]`），默认 `kDefaultLatencyBucketsMicros` 为 5ms..10s 共 11 桶。热路径无锁：二分定位命中桶后仅对命中桶、总数与总和做原子加；抓取时按桶升序累计。渲染为 Prometheus histogram：`name_bucket{le="<秒>"}`（整数秒不带小数点、小数去尾零，纯整数换算不依赖 locale）、`le="+Inf"`（总计数）、`_sum`（秒）、`_count`。空句柄观察为 no-op；名称不得以保留后缀 `_bucket`/`_sum`/`_count` 结尾（`obs.metric_name_reserved`）；边界/桶数非法返回 `obs.metric_buckets_invalid`。`Histogram` 句柄可复制并共享状态，注册/渲染仍由指标表短锁串行。
+
+**D-OBS-5：阶段耗时接入。** `api::Server` 默认登记 `oly_http_request_duration_seconds`：在 `handle_impl` 入口计时、内层（含 experimental 前置门与限流提前退出）返回后观察微秒耗时，再返回响应；因此本次抓取响应体反映此前已完成的请求，下一次抓取可见本次抓取自身耗时。`BudgetExpiryWorkerOptions`/`EntitlementReconcileWorkerOptions` 增加可选 `on_tick(std::chrono::microseconds)`：在串行 tick 完成后、释放 `tick_mutex` 后调用，回调异常被吞掉，不影响扫描/统计；`oly-server` 在既有 worker 指标块内登记 `oly_budget_expiry_worker_tick_duration_seconds`/`oly_entitlement_reconcile_worker_tick_duration_seconds` 并通过共享原子目标发布句柄，装配方未启用 worker 时无额外指标。`TaskStorageWorkerOptions` 增加可选 `on_pump(std::chrono::microseconds)`：在存储车道每次 `runner->pump` 后以 steady_clock 计时，先更新快照计数再调用回调，异常同样隔离；`oly-task-worker` 在启用运营 HTTP 面时登记 `oly_task_worker_pump_duration_seconds`，句柄由运营状态对象持有并在服务启动失败时仅清空原子目标，避免回调并发观测悬空。
+
+**验收记录（2026-12-24）：** 代码提交 `4bea6d1`。全树构建收敛；`[obs][metrics]` 6 个用例/113 条断言（直方图确定性渲染、边界/保留后缀/容量校验、空句柄与观察累计）；`[golden][api][lifecycle][metrics]` 1 个用例/27 条断言（`oly_http_request_duration_seconds` 文本与跨请求计数递增）；`[golden][api][lifecycle]` 3 个用例/159 条断言；`[budget][expiry_worker]` 1/21 与 `[entitlement][reconcile_worker]` 1/18（tick 观察者时长与异常隔离）；`[app][task_storage_worker]` 25 个用例/910 条断言（含 pump 观察者时长与异常隔离）；真实 PG worker 回归 255/361 条断言；`[unit][app][task_worker][ops]` 3/73、`[unit][app][task_worker]` 13/306；gate 自扫 7 个用例/4328 条断言；真实 `oly-task-worker` 进程（测试库活动分区 65532，`OLY_TASK_OPS_PORT`）冒烟：`/health/ready`/`/health/live`/`/metrics` 均 200，指标文本含 `oly_task_worker_pump_duration_seconds` 的 `_bucket`/`_sum`/`_count`；完整 Release CTest **18/18**（194.82 s，`oly.pg` 132.57 s）。无 schema/迁移与脚本门禁变化，未运行逻辑恢复（沿用迁移 34 证据）；尚未覆盖：外部 Prometheus 抓取/OTLP 导出与告警路由、跨进程聚合、统一编排/进程监督、正式双角色部署与连接冒烟、控制命令保留容量（冻结）。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
@@ -636,7 +646,7 @@ schema 0016 为到期命令扫描建立 accepted/running partial index。`Comman
 
 服务具备 `Created → Recovering → Ready → Draining → Stopped` 及 Failed 状态。启动每一步可回滚，部分绑定成功不等于 Ready；重试检查完整状态。停机先撤 readiness、停止新受理，再在期限内收束提交/任务/通知，最后关闭执行域；返回已完成与待恢复工作，不将 writer 排空等价于业务收束。
 
-liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。当前实现（§8.1.24）：`oly-server` 暴露 `GET /v1/metrics`（含后台 worker 诊断计数与降级读数）；`oly-task-worker` 在显式配置 `OLY_TASK_OPS_PORT` 后暴露 `/health/live`、`/health/ready` 与 `/metrics`。指标/Liveness/Readiness 之外的外部抓取、追踪导出、告警路由和统一编排仍待接线。
+liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。当前实现（§8.1.24–§8.1.25）：`oly-server` 暴露 `GET /v1/metrics`（含后台 worker 诊断计数与降级读数、`oly_http_request_duration_seconds` 与 worker tick 耗时直方图）；`oly-task-worker` 在显式配置 `OLY_TASK_OPS_PORT` 后暴露 `/health/live`、`/health/ready` 与 `/metrics`（含 `oly_task_worker_pump_duration_seconds`）。指标/Liveness/Readiness 之外的外部抓取、追踪导出、告警路由、跨进程聚合和统一编排仍待接线。
 
 ### 8.4 逻辑恢复边界（已验证）
 
