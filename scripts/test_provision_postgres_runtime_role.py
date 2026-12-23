@@ -82,10 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=33', sql)
-        self.assertIn("candidate='0033_memory_forget'", sql)
-        self.assertIn('role provisioning requires migration 33', sql)
-        self.assertNotIn('requires migration 32', sql)
+        self.assertIn('version=34', sql)
+        self.assertIn("candidate='0034_legacy_backlog_drain'", sql)
+        self.assertIn('role provisioning requires migration 34', sql)
+        self.assertNotIn('requires migration 33', sql)
         self.assertNotIn('requires migration 31', sql)
         self.assertNotIn('requires migration 28', sql)
         self.assertNotIn('requires migration 27', sql)
@@ -98,7 +98,7 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-33 OLY cell schema', r.__doc__)
+        self.assertIn('migration-34 OLY cell schema', r.__doc__)
         self.assertIn('Memory retention policy revisions and forget markers are', r.__doc__)
         self.assertIn('world batch receipts and per-session outcome rows are append-only',
                       r.__doc__)
@@ -445,7 +445,8 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.identity_issuers', 'INSERT') OR
        has_table_privilege(current_user, 'oly_cell.identity_issuers', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.authority_provisions', 'INSERT') OR
-       has_table_privilege(current_user, 'oly_cell.admission_account_commands', 'INSERT') THEN
+       has_table_privilege(current_user, 'oly_cell.admission_account_commands', 'INSERT') OR
+       has_table_privilege(current_user, 'oly_cell.admission_backlog_drain_commands', 'INSERT') THEN
         RAISE EXCEPTION 'unexpected admin-table write'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.receipts', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.receipts', 'TRUNCATE') OR
@@ -662,6 +663,7 @@ INSERT INTO oly_cell.entitlement_commands SELECT * FROM oly_cell.entitlement_com
 UPDATE oly_cell.entitlement_subscriptions SET applied_revision = applied_revision WHERE false;
 UPDATE oly_cell.entitlement_translations SET status = status WHERE false;
 UPDATE oly_cell.entitlement_role_translations SET status = status WHERE false;
+SELECT count(*) FROM oly_cell.admission_backlog_drain_commands;
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
@@ -673,6 +675,10 @@ UPDATE oly_cell.entitlement_role_translations SET status = status WHERE false;
                 "INSERT INTO oly_cell.admission_account_commands(tenant_id,partition_id,command_id,"
                 "digest_version,request_digest) VALUES (decode(repeat('00',16),'hex'),0,"
                 "decode(repeat('00',16),'hex'),1,decode(repeat('00',32),'hex'));",
+                "INSERT INTO oly_cell.admission_backlog_drain_commands(tenant_id,partition_id,"
+                "command_id,digest_version,request_digest,owner_epoch,before_ms,retention_ms,"
+                "scan_limit) VALUES (decode(repeat('00',16),'hex'),0,decode(repeat('00',16),'hex'),"
+                "1,decode(repeat('00',32),'hex'),1,0,1,1);",
                 "DELETE FROM oly_cell.receipts WHERE false;",
                 "DELETE FROM oly_cell.worlds WHERE false;",
                 "DELETE FROM oly_cell.world_roles WHERE false;",
@@ -1088,8 +1094,11 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.scene_message_retention_policies', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.scene_messages', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected inherited scene governance destructive privilege'; END IF;
-    IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') THEN
-        RAISE EXCEPTION 'unexpected schema_migrations insert'; END IF;
+    IF has_table_privilege(current_user, 'oly_cell.schema_migrations', 'INSERT') OR
+       has_table_privilege(current_user, 'oly_cell.admission_backlog_drain_commands', 'INSERT') OR
+       has_table_privilege(current_user, 'oly_cell.admission_backlog_drain_commands', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.admission_backlog_drain_commands', 'DELETE') THEN
+        RAISE EXCEPTION 'unexpected schema_migrations or drain ledger write'; END IF;
     IF has_schema_privilege(current_user, 'oly_cell', 'CREATE') THEN
         RAISE EXCEPTION 'unexpected schema create'; END IF;
     IF NOT has_function_privilege(current_user, 'oly_cell.wall_ms()', 'EXECUTE') THEN

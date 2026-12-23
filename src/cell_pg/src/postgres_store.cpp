@@ -4141,6 +4141,377 @@ WriteOutcome PostgresCellStore::cancel_command(const CancelCommandRequest& reque
     return ConfirmedReceipt{std::move(row->receipt), std::move(*evidence), false};
 }
 
+LegacyBacklogDrainOutcome PostgresCellStore::drain_legacy_backlog(
+    const LegacyBacklogDrainRequest& request) {
+    auto digest = digest_legacy_backlog_drain(request);
+    if (!digest) return NotCommitted{digest.error()};
+    auto lease = impl_->acquire();
+    if (!lease) return NotCommitted{lease.error()};
+    auto connected = lease->ensure_connected();
+    if (!connected) return NotCommitted{connected.error()};
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), false);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{begin.error()};
+    }
+    const auto reject = [&](Error error) -> LegacyBacklogDrainOutcome {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return NotCommitted{std::move(error)};
+    };
+    const auto unknown = [&](Error error) -> LegacyBacklogDrainOutcome {
+        return LegacyBacklogDrainUnknown{request.tenant, request.partition, request.command,
+                                         *digest, std::move(error)};
+    };
+
+    auto capability = simple_query(conn,
+        "SELECT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=34 "
+        "AND candidate='0034_legacy_backlog_drain') AND "
+        "to_regclass('oly_cell.admission_backlog_drain_commands') IS NOT NULL");
+    if (!capability) return reject(capability.error());
+    auto ready = bool_at(capability->get(), 0, 0);
+    if (!ready) return reject(ready.error());
+    if (!*ready) {
+        return reject(err("cell.schema_upgrade_required",
+                          "legacy backlog drain requires migration 0034"));
+    }
+
+    // Record the command claim first. Concurrent identical commands block on the
+    // primary key, then observe the completed row instead of draining twice.
+    Params claim;
+    claim.add_id(request.tenant);
+    claim.add_i32(static_cast<std::int32_t>(request.partition.value));
+    claim.add_id(request.command);
+    claim.add_i32(static_cast<std::int32_t>(digest->version));
+    claim.add_content(digest->hash);
+    claim.add_i64(request.owner_epoch.value);
+    claim.add_i64(request.before_ms);
+    claim.add_i64(request.retention_ms);
+    claim.add_i32(static_cast<std::int32_t>(request.limit));
+    auto inserted = exec_params(conn,
+        "INSERT INTO oly_cell.admission_backlog_drain_commands "
+        "(tenant_id, partition_id, command_id, digest_version, request_digest, "
+        "owner_epoch, before_ms, retention_ms, scan_limit) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) "
+        "ON CONFLICT (tenant_id, partition_id, command_id) DO NOTHING RETURNING 1", claim);
+    if (!inserted) return reject(inserted.error());
+    if (PQntuples(*inserted) == 0) {
+        Params scope;
+        scope.add_id(request.tenant);
+        scope.add_i32(static_cast<std::int32_t>(request.partition.value));
+        scope.add_id(request.command);
+        auto saved = exec_params(conn,
+            "SELECT digest_version, request_digest, owner_epoch, before_ms, retention_ms, "
+            "scan_limit, completed, scanned, drained, skipped_evidence, skipped, deferred "
+            "FROM oly_cell.admission_backlog_drain_commands "
+            "WHERE tenant_id=$1 AND partition_id=$2 AND command_id=$3 FOR UPDATE", scope);
+        if (!saved) return reject(saved.error());
+        if (PQntuples(*saved) != 1) {
+            return reject(err("cell.storage_corrupt", "legacy drain claim missing"));
+        }
+        auto version = i64_at(saved->get(), 0, 0);
+        auto saved_digest = content_at(saved->get(), 0, 1);
+        auto saved_epoch = i64_at(saved->get(), 0, 2);
+        auto saved_before = i64_at(saved->get(), 0, 3);
+        auto saved_retention = i64_at(saved->get(), 0, 4);
+        auto saved_limit = i64_at(saved->get(), 0, 5);
+        auto completed = bool_at(saved->get(), 0, 6);
+        auto scanned = i64_at(saved->get(), 0, 7);
+        auto drained = i64_at(saved->get(), 0, 8);
+        auto skipped_evidence = i64_at(saved->get(), 0, 9);
+        auto skipped = i64_at(saved->get(), 0, 10);
+        auto deferred = i64_at(saved->get(), 0, 11);
+        if (!version || !saved_digest || !saved_epoch || !saved_before || !saved_retention ||
+            !saved_limit || !completed || !scanned || !drained || !skipped_evidence ||
+            !skipped || !deferred) {
+            return reject(err("cell.storage_corrupt", "invalid legacy drain claim"));
+        }
+        if (*version != digest->version || *saved_digest != digest->hash) {
+            return reject(err("cell.identity_conflict",
+                              "legacy drain command has different parameters"));
+        }
+        if (*saved_epoch != request.owner_epoch.value || *saved_before != request.before_ms ||
+            *saved_retention != request.retention_ms || *saved_limit != request.limit) {
+            return reject(err("cell.storage_corrupt", "legacy drain claim request mismatch"));
+        }
+        if (!*completed) {
+            return reject(err("cell.storage_corrupt", "legacy drain claim is incomplete"));
+        }
+        LegacyBacklogDrainReport report;
+        report.digest = *digest;
+        report.scanned = static_cast<std::uint32_t>(*scanned);
+        report.drained = static_cast<std::uint32_t>(*drained);
+        report.skipped_evidence = static_cast<std::uint32_t>(*skipped_evidence);
+        report.skipped = static_cast<std::uint32_t>(*skipped);
+        report.deferred = static_cast<std::uint32_t>(*deferred);
+        report.replayed = true;
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return report;
+    }
+
+    Params partition;
+    partition.add_i32(static_cast<std::int32_t>(request.partition.value));
+    auto owner = exec_params(conn,
+        "SELECT phase::text, owner_epoch, oly_cell.wall_ms() FROM oly_cell.partitions "
+        "WHERE partition_id=$1 FOR UPDATE", partition);
+    if (!owner) return reject(owner.error());
+    if (PQntuples(*owner) != 1) return reject(err("cell.partition_missing"));
+    if (text_at(owner->get(), 0, 0) != "active") {
+        return reject(err("cell.stale_owner", "partition is not ACTIVE"));
+    }
+    auto active_epoch = i64_at(owner->get(), 0, 1);
+    auto db_now = i64_at(owner->get(), 0, 2);
+    if (!active_epoch) return reject(active_epoch.error());
+    if (!db_now) return reject(db_now.error());
+    if (*active_epoch != request.owner_epoch.value) {
+        return reject(err("cell.stale_owner", "partition owner epoch changed"));
+    }
+    if (request.before_ms > *db_now) {
+        return reject(err("cell.invalid_legacy_drain", "before_ms must not be in the future"));
+    }
+
+    auto journal_capable = has_result_journal(conn);
+    if (!journal_capable) return reject(journal_capable.error());
+    auto candidate_capable = has_install_candidates(conn);
+    if (!candidate_capable) return reject(candidate_capable.error());
+
+    const std::uint32_t window =
+        std::min<std::uint32_t>(max_legacy_drain_scan, request.limit * 8);
+    Params scan;
+    scan.add_id(request.tenant);
+    scan.add_i32(static_cast<std::int32_t>(request.partition.value));
+    scan.add_i64(request.before_ms);
+    scan.add_i32(static_cast<std::int32_t>(window));
+    auto rows = exec_params(conn,
+        "SELECT r.tenant_id, r.principal_id, r.stream_id, r.action, r.command_id "
+        "FROM oly_cell.receipts r "
+        "WHERE r.tenant_id=$1 AND r.partition_id=$2 AND r.state IN ('accepted','running') "
+        "AND r.execution_deadline_ms IS NULL AND r.accepted_at_ms <= $3 "
+        "AND (NOT r.admission_metered OR r.admission_bytes IS NULL) "
+        "AND NOT r.reconciliation_pending AND NOT r.audit_hold AND NOT r.recovery_hold "
+        "ORDER BY r.accepted_at_ms, r.tenant_id, r.principal_id, r.stream_id, r.action, "
+        "r.command_id LIMIT $4", scan);
+    if (!rows) return reject(rows.error());
+
+    struct DrainCandidate {
+        CommandKey key;
+        bool eligible{true};
+    };
+    std::vector<DrainCandidate> candidates;
+    candidates.reserve(static_cast<std::size_t>(PQntuples(*rows)));
+    for (int row = 0; row < PQntuples(*rows); ++row) {
+        auto tenant = id_at<TenantId>(rows->get(), row, 0);
+        auto principal = id_at<PrincipalId>(rows->get(), row, 1);
+        auto stream_id = id_at<StreamId>(rows->get(), row, 2);
+        const std::string action = text_at(rows->get(), row, 3);
+        auto command = id_at<CommandId>(rows->get(), row, 4);
+        if (!tenant) return reject(tenant.error());
+        if (!principal) return reject(principal.error());
+        if (!stream_id) return reject(stream_id.error());
+        if (!command) return reject(command.error());
+        candidates.push_back({{{*tenant, *stream_id}, *principal, action, *command}, true});
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const DrainCandidate& a, const DrainCandidate& b) {
+                  const auto& left = a.key;
+                  const auto& right = b.key;
+                  if (left.resource.tenant != right.resource.tenant)
+                      return left.resource.tenant < right.resource.tenant;
+                  if (left.resource.stream != right.resource.stream)
+                      return left.resource.stream < right.resource.stream;
+                  if (left.principal != right.principal) return left.principal < right.principal;
+                  if (left.action != right.action) return left.action < right.action;
+                  return left.command < right.command;
+              });
+
+    LegacyBacklogDrainReport report;
+    report.digest = *digest;
+    report.scanned = static_cast<std::uint32_t>(candidates.size());
+
+    // Lock streams, then receipts, in deterministic key order; same order as expiry.
+    for (auto& candidate : candidates) {
+        const auto& key = candidate.key;
+        Params stream_params;
+        stream_params.add_id(key.resource.tenant);
+        stream_params.add_id(key.resource.stream);
+        auto head = exec_params(conn, kStreamLockSql, stream_params);
+        if (!head) return reject(head.error());
+        if (PQntuples(*head) != 1) {
+            return reject(err("cell.storage_corrupt", "drain receipt stream is missing"));
+        }
+        auto lifecycle = lifecycle_from(text_at(head->get(), 0, 4));
+        if (!lifecycle) return reject(err("cell.storage_corrupt", "unknown lifecycle"));
+        if (*lifecycle != Lifecycle::active) {
+            candidate.eligible = false;
+            ++report.skipped;
+        }
+    }
+
+    for (auto& candidate : candidates) {
+        if (!candidate.eligible) continue;
+        const auto& key = candidate.key;
+        Params receipt_params;
+        receipt_params.add_id(key.resource.tenant);
+        receipt_params.add_id(key.principal);
+        receipt_params.add_id(key.resource.stream);
+        receipt_params.add(key.action);
+        receipt_params.add_id(key.command);
+        auto current = exec_params(conn,
+            "SELECT state::text, execution_deadline_ms IS NULL, accepted_at_ms, "
+            "admission_metered, admission_bytes IS NULL, reconciliation_pending, audit_hold, "
+            "recovery_hold, partition_id FROM oly_cell.receipts WHERE tenant_id=$1 "
+            "AND principal_id=$2 AND stream_id=$3 AND action=$4 AND command_id=$5 FOR UPDATE",
+            receipt_params);
+        if (!current) return reject(current.error());
+        if (PQntuples(*current) != 1) {
+            candidate.eligible = false;
+            ++report.skipped;
+            continue;
+        }
+        const std::string state = text_at(current->get(), 0, 0);
+        auto deadline_null = bool_at(current->get(), 0, 1);
+        auto accepted_at = i64_at(current->get(), 0, 2);
+        auto metered = bool_at(current->get(), 0, 3);
+        auto bytes_null = bool_at(current->get(), 0, 4);
+        auto reconciliation = bool_at(current->get(), 0, 5);
+        auto audit_hold = bool_at(current->get(), 0, 6);
+        auto recovery_hold = bool_at(current->get(), 0, 7);
+        auto row_partition = i64_at(current->get(), 0, 8);
+        if (!deadline_null || !accepted_at || !metered || !bytes_null || !reconciliation ||
+            !audit_hold || !recovery_hold || !row_partition) {
+            return reject(err("cell.storage_corrupt", "invalid legacy drain receipt row"));
+        }
+        if (*row_partition != static_cast<std::int64_t>(request.partition.value)) {
+            return reject(err("cell.storage_corrupt",
+                              "receipt partition does not match stream"));
+        }
+        const bool eligible =
+            (state == "accepted" || state == "running") && *deadline_null &&
+            *accepted_at <= request.before_ms && (!*metered || *bytes_null) &&
+            !*reconciliation && !*audit_hold && !*recovery_hold;
+        if (!eligible) {
+            candidate.eligible = false;
+            ++report.skipped;
+        }
+    }
+
+    std::map<TenantAccountKey, std::int64_t> quota_accounts;
+    for (const auto& candidate : candidates) {
+        if (!candidate.eligible) continue;
+        auto reservations = read_command_reservations(conn, candidate.key, false);
+        if (!reservations) return reject(reservations.error());
+        for (const auto& reservation : *reservations) {
+            quota_accounts.emplace(
+                TenantAccountKey{candidate.key.resource.tenant,
+                                 AccountKey{static_cast<std::int32_t>(reservation.partition),
+                                            raw_id(reservation.principal), reservation.unit}},
+                0);
+        }
+    }
+    if (!quota_accounts.empty()) {
+        auto locked = lock_quota_accounts(conn, quota_accounts);
+        if (!locked) return reject(locked.error());
+    }
+
+    for (const auto& candidate : candidates) {
+        if (!candidate.eligible) continue;
+        const auto& key = candidate.key;
+        auto inspected = inspect_pending_command(conn, key, *journal_capable, *candidate_capable);
+        if (!inspected) return reject(inspected.error());
+        if (!inspected->blocker.code.empty()) {
+            ++report.skipped_evidence;
+            continue;
+        }
+        if (report.drained >= request.limit) {
+            ++report.deferred;
+            continue;
+        }
+        auto terminalized = terminalize_pending_tasks(conn, key, inspected->tasks,
+                                                      "legacy drain task transition failed");
+        if (!terminalized) return reject(terminalized.error());
+        auto released = release_command_tickets(conn, key.resource.tenant,
+                                                inspected->release_tickets,
+                                                "legacy drain ticket release failed");
+        if (!released) return reject(released.error());
+
+        Params drain;
+        drain.add_id(key.resource.tenant);
+        drain.add_id(key.principal);
+        drain.add_id(key.resource.stream);
+        drain.add(key.action);
+        drain.add_id(key.command);
+        drain.add_i64(request.retention_ms);
+        drain.add_i64(request.before_ms);
+        auto drained = exec_params(conn,
+            "WITH stamp AS MATERIALIZED (SELECT oly_cell.wall_ms() AS now_ms) "
+            "UPDATE oly_cell.receipts r SET state='failed', result_code='legacy_drained', "
+            "terminal_at_ms=GREATEST(s.now_ms, r.accepted_at_ms), "
+            "retain_until_ms=GREATEST(s.now_ms, r.accepted_at_ms) + $6 "
+            "FROM stamp s WHERE r.tenant_id=$1 AND r.principal_id=$2 AND r.stream_id=$3 "
+            "AND r.action=$4 AND r.command_id=$5 AND r.state IN ('accepted','running') "
+            "AND r.execution_deadline_ms IS NULL AND r.accepted_at_ms <= $7 "
+            "AND (NOT r.admission_metered OR r.admission_bytes IS NULL) "
+            "AND NOT r.reconciliation_pending AND NOT r.audit_hold AND NOT r.recovery_hold "
+            "AND GREATEST(s.now_ms, r.accepted_at_ms) <= 9223372036854775807::bigint - $6 "
+            "RETURNING 1", drain);
+        if (!drained) return reject(drained.error());
+        if (PQntuples(*drained) == 0) {
+            return reject(err("cell.invalid_legacy_drain",
+                              "receipt retention horizon overflow"));
+        }
+        if (PQntuples(*drained) != 1) {
+            return reject(err("cell.storage_corrupt", "legacy drain receipt transition failed"));
+        }
+        Params inbox_params;
+        inbox_params.add_id(key.resource.tenant);
+        inbox_params.add_id(key.principal);
+        inbox_params.add_id(key.resource.stream);
+        inbox_params.add(key.action);
+        inbox_params.add_id(key.command);
+        auto inbox = exec_params(conn,
+            "UPDATE oly_cell.inbox SET state='failed', claim_until_ms=NULL "
+            "WHERE tenant_id=$1 AND principal_id=$2 AND stream_id=$3 AND action=$4 "
+            "AND command_id=$5 AND state IN ('accepted','running') RETURNING 1", inbox_params);
+        if (!inbox) return reject(inbox.error());
+        if (PQntuples(*inbox) != 1) {
+            return reject(err("cell.storage_corrupt", "legacy drain inbox transition failed"));
+        }
+        ++report.drained;
+    }
+
+    Params finish;
+    finish.add_id(request.tenant);
+    finish.add_i32(static_cast<std::int32_t>(request.partition.value));
+    finish.add_id(request.command);
+    finish.add_i32(static_cast<std::int32_t>(report.scanned));
+    finish.add_i32(static_cast<std::int32_t>(report.drained));
+    finish.add_i32(static_cast<std::int32_t>(report.skipped_evidence));
+    finish.add_i32(static_cast<std::int32_t>(report.skipped));
+    finish.add_i32(static_cast<std::int32_t>(report.deferred));
+    auto completed = exec_params(conn,
+        "UPDATE oly_cell.admission_backlog_drain_commands SET completed=true, scanned=$4, "
+        "drained=$5, skipped_evidence=$6, skipped=$7, deferred=$8 "
+        "WHERE tenant_id=$1 AND partition_id=$2 AND command_id=$3 AND NOT completed "
+        "RETURNING 1", finish);
+    if (!completed) return reject(completed.error());
+    if (PQntuples(*completed) != 1) {
+        return reject(err("cell.storage_corrupt", "legacy drain completion failed"));
+    }
+
+    auto committed = try_commit(conn);
+    if (committed.drop_connection) lease->drop_connection();
+    if (committed.observation == PgCommitObservation::unknown) {
+        return unknown(std::move(committed.error));
+    }
+    if (committed.observation == PgCommitObservation::not_committed) {
+        return NotCommitted{std::move(committed.error)};
+    }
+    return report;
+}
+
 CommandExpiryOutcome PostgresCellStore::expire_due_commands(const CommandExpiryRequest& request) {
     if (request.partition.value >= virtual_partition_count || request.owner_epoch.value <= 0 ||
         request.retention_ms <= 0 || request.limit == 0 || request.limit > 64) {
@@ -7497,6 +7868,27 @@ Result<RequestDigest> digest_admission_reconfigure(const AdmissionReconfigureReq
             provision_u64(bytes, static_cast<std::uint64_t>(*change.expected_max_pending_bytes));
         provision_u64(bytes, change.expected_retired ? 1 : 0);
     }
+    return RequestDigest{1, sha256(bytes)};
+}
+
+Result<RequestDigest> digest_legacy_backlog_drain(const LegacyBacklogDrainRequest& request) {
+    if (request.tenant.is_nil() || request.command.is_nil() ||
+        request.partition.value >= virtual_partition_count ||
+        request.owner_epoch.value <= 0 || request.before_ms < 0 ||
+        request.retention_ms <= 0 ||
+        request.retention_ms > max_legacy_drain_retention_ms ||
+        request.limit == 0 || request.limit > max_legacy_drain_limit) {
+        return unexpected(err("cell.invalid_legacy_drain", "invalid legacy backlog drain request"));
+    }
+    std::vector<std::byte> bytes;
+    provision_text(bytes, "oly.admission.legacy-drain.v1");
+    provision_id(bytes, request.tenant);
+    provision_u64(bytes, request.partition.value);
+    provision_u64(bytes, static_cast<std::uint64_t>(request.owner_epoch.value));
+    provision_id(bytes, request.command);
+    provision_u64(bytes, static_cast<std::uint64_t>(request.before_ms));
+    provision_u64(bytes, static_cast<std::uint64_t>(request.retention_ms));
+    provision_u64(bytes, request.limit);
     return RequestDigest{1, sha256(bytes)};
 }
 

@@ -43,6 +43,9 @@ int run(int argc, char** argv) {
                      "accounts refuse new admissions while existing commands still drain. It creates no credentials.\n"
                      "Schema 3 audits admission counters/backlog read-only: tenant, partition. It reports only\n"
                      "aggregates and drift counts; it never modifies state or prints principal/command identities.\n"
+                     "Schema 4 drains historical undated legacy pending commands (migration 0034): tenant, partition,\n"
+                     "command, epoch, before_ms, retention_ms, limit (1..64). It terminalizes only evidence-free\n"
+                     "requests and returns stored counts on exact replay. Requires migration 0034.\n"
                      "Use a dedicated admin DSN for writes; runtime least-privilege roles use a separate script.\n"
                      "Exit: 0 clean/confirmed/replayed, 2 input, 3 not committed/open/audit failure, 4 unknown,\n"
                      "5 audit drift.\n";
@@ -110,6 +113,38 @@ int run(int argc, char** argv) {
             std::cerr << provision::audit_error_report(
                 *scope, "provision.internal", "Admission account audit could not complete.") << '\n';
             return not_committed;
+        }
+    }
+
+    if (auto* drain = std::get_if<oly::cell::LegacyBacklogDrainRequest>(&document.request)) {
+        auto opened = oly::cell::PostgresCellStore::open(store_options);
+        if (!opened) {
+            std::cerr << provision::drain_report("error", "provision.open_failed",
+                                                 "Database open failed.", *drain) << '\n';
+            return not_committed;
+        }
+        try {
+            const auto outcome = (*opened)->drain_legacy_backlog(*drain);
+            if (const auto* done = std::get_if<oly::cell::LegacyBacklogDrainReport>(&outcome)) {
+                std::cout << provision::drain_report(
+                    done->replayed ? "replayed" : "drained", "provision.ok",
+                    done->replayed ? "Legacy backlog drain replayed."
+                                   : "Legacy backlog drain confirmed.",
+                    *drain, done) << '\n';
+                return 0;
+            }
+            if (std::holds_alternative<oly::cell::LegacyBacklogDrainUnknown>(outcome)) {
+                std::cerr << provision::drain_unknown_report(*drain) << '\n';
+                return unknown_commit;
+            }
+            const auto& rejected = std::get<oly::cell::NotCommitted>(outcome);
+            std::cerr << provision::drain_report(
+                "not_committed", provision::safe_rejection_code(rejected.reason.code),
+                "Legacy backlog drain was not committed.", *drain) << '\n';
+            return not_committed;
+        } catch (...) {
+            std::cerr << provision::drain_unknown_report(*drain) << '\n';
+            return unknown_commit;
         }
     }
 

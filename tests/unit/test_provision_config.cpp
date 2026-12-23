@@ -623,3 +623,141 @@ TEST_CASE("provision schema 3 parses audit scope and reports aggregates only",
     REQUIRE(failure.at("code") == "cell.schema_upgrade_required");
     REQUIRE(provision::safe_rejection_code("cell.invalid_audit") == "cell.invalid_audit");
 }
+
+TEST_CASE("provision schema 4 parses bounded legacy drain and reports counts only",
+          "[unit][app][provision]") {
+    const auto base = json::object{{"schema", 4},
+                                   {"tenant", "00000000000000000000000001"},
+                                   {"partition", 17},
+                                   {"command", "00000000000000000000000002"},
+                                   {"epoch", 3},
+                                   {"before_ms", 1000},
+                                   {"retention_ms", 60000},
+                                   {"limit", 8}};
+    const auto request = provision::parse_legacy_drain_config(json::serialize(base));
+    REQUIRE(request.tenant.str() == "00000000000000000000000001");
+    REQUIRE(request.partition.value == 17);
+    REQUIRE(request.command.str() == "00000000000000000000000002");
+    REQUIRE(request.owner_epoch.value == 3);
+    REQUIRE(request.before_ms == 1000);
+    REQUIRE(request.retention_ms == 60000);
+    REQUIRE(request.limit == 8);
+    REQUIRE(oly::cell::digest_legacy_backlog_drain(request).has_value());
+    {
+        Files files;
+        files.write("drain.json", json::serialize(base));
+        const auto document = provision::load_config_document(files.directory / "drain.json");
+        const auto* parsed =
+            std::get_if<oly::cell::LegacyBacklogDrainRequest>(&document.request);
+        REQUIRE(parsed != nullptr);
+        REQUIRE(parsed->tenant == request.tenant);
+        REQUIRE(parsed->command == request.command);
+        REQUIRE(parsed->owner_epoch.value == 3);
+        REQUIRE(parsed->before_ms == 1000);
+        REQUIRE(parsed->retention_ms == 60000);
+        REQUIRE(parsed->limit == 8);
+    }
+    const auto invalid = [](json::object obj) {
+        REQUIRE_THROWS_AS(provision::parse_legacy_drain_config(json::serialize(obj)),
+                          provision::ConfigError);
+    };
+    for (const auto field : {"schema", "tenant", "partition", "command", "epoch",
+                             "before_ms", "retention_ms", "limit"}) {
+        auto obj = base;
+        obj.erase(field);
+        invalid(obj);
+    }
+    for (const auto field : {"epoch", "before_ms", "retention_ms", "limit"}) {
+        for (const auto& bad : std::vector<json::value>{true, "1", 1.0, nullptr, -1}) {
+            auto obj = base;
+            obj[field] = bad;
+            invalid(obj);
+        }
+    }
+    {
+        auto obj = base;
+        obj["epoch"] = 0;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["retention_ms"] = 0;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["retention_ms"] = oly::cell::max_legacy_drain_retention_ms + 1;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["limit"] = 0;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["limit"] = 65;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["partition"] = 65536;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["tenant"] = "00000000000000000000000000";
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["extra"] = true;
+        invalid(obj);
+    }
+    {
+        auto obj = base;
+        obj["schema"] = 3;
+        invalid(obj);
+    }
+
+    oly::cell::LegacyBacklogDrainReport report;
+    report.scanned = 8;
+    report.drained = 2;
+    report.skipped_evidence = 1;
+    report.skipped = 1;
+    report.deferred = 4;
+    report.replayed = true;
+    const auto text = provision::drain_report(
+        "replayed", "provision.ok", "Legacy backlog drain replayed.", request, &report);
+    const auto parsed = json::parse(text).as_object();
+    REQUIRE(parsed.at("status") == "replayed");
+    REQUIRE(parsed.at("code") == "provision.ok");
+    REQUIRE(parsed.at("message") == "Legacy backlog drain replayed.");
+    const auto& scope = parsed.at("scope").as_object();
+    REQUIRE(std::string_view{scope.at("tenant").as_string()} == request.tenant.str());
+    REQUIRE(scope.at("partition") == 17);
+    REQUIRE(std::string_view{scope.at("command").as_string()} == request.command.str());
+    REQUIRE(scope.at("epoch") == 3);
+    REQUIRE(scope.at("before_ms") == 1000);
+    REQUIRE(scope.at("retention_ms") == 60000);
+    REQUIRE(scope.at("limit") == 8);
+    const auto& counts = parsed.at("counts").as_object();
+    REQUIRE(counts.at("scanned") == 8);
+    REQUIRE(counts.at("drained") == 2);
+    REQUIRE(counts.at("skipped_evidence") == 1);
+    REQUIRE(counts.at("skipped") == 1);
+    REQUIRE(counts.at("deferred") == 4);
+    REQUIRE(text.find("postgresql://") == std::string::npos);
+    REQUIRE(text.find("secret") == std::string::npos);
+    const auto rejected = json::parse(provision::drain_report(
+        "not_committed", provision::safe_rejection_code("cell.invalid_legacy_drain"),
+        "Legacy backlog drain was not committed.", request)).as_object();
+    REQUIRE(rejected.at("status") == "not_committed");
+    REQUIRE(rejected.at("code") == "cell.invalid_legacy_drain");
+    REQUIRE_FALSE(rejected.contains("counts"));
+    const auto unknown = json::parse(provision::drain_unknown_report(request)).as_object();
+    REQUIRE(unknown.at("status") == "unknown");
+    REQUIRE(unknown.at("code") == "cell.commit_unknown");
+    REQUIRE(provision::safe_rejection_code("cell.invalid_legacy_drain") ==
+            "cell.invalid_legacy_drain");
+}

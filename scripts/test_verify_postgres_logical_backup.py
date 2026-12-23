@@ -52,6 +52,7 @@ EXPECTED_MIGRATIONS = [
     [31, '0031_scene_message_governance'],
     [32, '0032_timeline_retention'],
     [33, '0033_memory_forget'],
+    [34, '0034_legacy_backlog_drain'],
 ]
 
 
@@ -698,6 +699,7 @@ class RealDrillTests(unittest.TestCase):
                               'memory_scopes', 'memory_revisions', 'memory_overlays',
                               'memory_heads', 'memory_legacy_bindings', 'memory_commands',
                               'memory_scope_retention_policies', 'memory_forgets',
+                              'admission_backlog_drain_commands',
                               'memory_search_docs', 'memory_search_terms', 'memory_entities',
                               'memory_predicates', 'memory_index_meta',
                               'budget_periods', 'budget_nodes', 'budget_entries',
@@ -1194,7 +1196,7 @@ class RealDrillTests(unittest.TestCase):
         self.assertNotEqual(altered['schema_sha256'], report['verified']['schema_sha256'])
         with self.assertRaisesRegex(b.DrillError, 'tables, sequences, schema_sha256'):
             b.compare(report['verified'], altered)
-        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=33;")
+        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=34;")
         with b.Snapshot(tools, target_env) as changed:
             with self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(changed, report['verified']['migrations'])

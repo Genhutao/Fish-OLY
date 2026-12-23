@@ -157,6 +157,47 @@ struct AdmissionAccountAudit {
     }
 };
 
+// Bounded, idempotent drain of historical undated pending commands (migration 0034).
+// Only accepted/running receipts that predate automatic deadline expiry
+// (execution_deadline_ms IS NULL) and predate admission metering or admission bytes
+// (NOT admission_metered OR admission_bytes IS NULL), accepted at or before before_ms,
+// are examined in one deterministic transaction. Evidence-free commands are
+// terminalized as failed/legacy_drained, releasing normal admission counters and
+// reserved tickets; commands with in-flight evidence are left untouched. A durable
+// requested command claim makes exact retries return the stored counts.
+inline constexpr std::int64_t max_legacy_drain_retention_ms = 365ll * 24 * 3600 * 1000;
+inline constexpr std::uint32_t max_legacy_drain_limit = 64;
+inline constexpr std::uint32_t max_legacy_drain_scan = 512;
+
+struct LegacyBacklogDrainRequest {
+    TenantId tenant;
+    PartitionId partition;
+    OwnerEpoch owner_epoch;
+    CommandId command;
+    std::int64_t before_ms{};
+    std::int64_t retention_ms{};
+    std::uint32_t limit{};
+};
+struct LegacyBacklogDrainReport {
+    RequestDigest digest;
+    std::uint32_t scanned{};
+    std::uint32_t drained{};
+    std::uint32_t skipped_evidence{};
+    std::uint32_t skipped{};
+    std::uint32_t deferred{};
+    bool replayed{};
+};
+struct LegacyBacklogDrainUnknown {
+    TenantId tenant;
+    PartitionId partition;
+    CommandId command;
+    RequestDigest digest;
+    Error observation_error;
+};
+using LegacyBacklogDrainOutcome =
+    std::variant<LegacyBacklogDrainReport, NotCommitted, LegacyBacklogDrainUnknown>;
+Result<RequestDigest> digest_legacy_backlog_drain(const LegacyBacklogDrainRequest& request);
+
 struct PostgresStoreOptions {
     // libpq conninfo (keyword/value or URI). Never logged; may contain a password.
     std::string connection_string;
@@ -327,6 +368,10 @@ public:
     // Exact replay of a durable command returns replayed without rechecking changed state.
     AdmissionReconfigureOutcome reconfigure_admission_accounts(
         const AdmissionReconfigureRequest& request);
+    // Drains historical undated legacy receipts in a bounded transaction (migration 0034).
+    // Only evidence-free commands are terminalized; holds and in-flight evidence are
+    // preserved. Exact retries replay the stored terminal counts under the same command.
+    LegacyBacklogDrainOutcome drain_legacy_backlog(const LegacyBacklogDrainRequest& request);
     CommandExpiryOutcome expire_due_commands(const CommandExpiryRequest& request) override;
 
     // Read-only audit of admission counters, live input bytes, and unmetered backlog.

@@ -334,9 +334,39 @@ inline AdmissionAuditScope parse_audit_config(std::string_view input) {
     return scope;
 }
 
+// Schema 4: bounded, auditable drain of historical undated legacy pending commands.
+// The operator states the accepted-at cutoff, terminal retention horizon, batch limit
+// and active partition epoch; the store rechecks every precondition under lock.
+inline cell::LegacyBacklogDrainRequest parse_legacy_drain_config(std::string_view input) {
+    using namespace detail;
+    if (input.empty() || input.size() > max_config_bytes) invalid();
+    UniqueKeys(input).check();
+    boost::system::error_code ec;
+    boost::json::parse_options options;
+    options.max_depth = 4;
+    const auto json = boost::json::parse(input, ec, {}, options);
+    if (ec) invalid();
+    const auto& root = object(json, {"schema", "tenant", "partition", "command", "epoch",
+                                     "before_ms", "retention_ms", "limit"});
+    if (integer(field(root, "schema"), 4, 4) != 4) invalid();
+    cell::LegacyBacklogDrainRequest request;
+    request.tenant = id<cell::TenantId>(field(root, "tenant"));
+    request.partition = cell::PartitionId{static_cast<std::uint32_t>(integer(
+        field(root, "partition"), 0, cell::virtual_partition_count - 1))};
+    request.command = id<CommandId>(field(root, "command"));
+    request.owner_epoch = cell::OwnerEpoch{integer(field(root, "epoch"), 1)};
+    request.before_ms = integer(field(root, "before_ms"), 0);
+    request.retention_ms = integer(field(root, "retention_ms"), 1,
+                                   cell::max_legacy_drain_retention_ms);
+    request.limit = static_cast<std::uint32_t>(integer(
+        field(root, "limit"), 1, cell::max_legacy_drain_limit));
+    if (!cell::digest_legacy_backlog_drain(request)) invalid();
+    return request;
+}
+
 struct ConfigDocument {
     std::variant<cell::AuthorityProvisionRequest, cell::AdmissionReconfigureRequest,
-                 AdmissionAuditScope> request;
+                 AdmissionAuditScope, cell::LegacyBacklogDrainRequest> request;
 };
 
 inline ConfigDocument load_config_document(const std::filesystem::path& filename) {
@@ -363,6 +393,9 @@ inline ConfigDocument load_config_document(const std::filesystem::path& filename
     }
     if (schema->as_int64() == 3) {
         return ConfigDocument{parse_audit_config(data)};
+    }
+    if (schema->as_int64() == 4) {
+        return ConfigDocument{parse_legacy_drain_config(data)};
     }
     detail::invalid();
 }
@@ -454,10 +487,39 @@ inline std::string audit_error_report(const AdmissionAuditScope& scope, std::str
     output["scope"] = {{"tenant", scope.tenant.str()}, {"partition", scope.partition.value}};
     return boost::json::serialize(output);
 }
+inline std::string drain_report(std::string_view status, std::string_view code,
+                                std::string_view message,
+                                const cell::LegacyBacklogDrainRequest& request,
+                                const cell::LegacyBacklogDrainReport* report = nullptr) {
+    boost::json::object output;
+    output["status"] = boost::json::string_view(status.data(), status.size());
+    output["code"] = boost::json::string_view(code.data(), code.size());
+    output["message"] = boost::json::string_view(message.data(), message.size());
+    output["scope"] = {{"tenant", request.tenant.str()},
+                       {"partition", request.partition.value},
+                       {"command", request.command.str()},
+                       {"epoch", request.owner_epoch.value},
+                       {"before_ms", request.before_ms},
+                       {"retention_ms", request.retention_ms},
+                       {"limit", request.limit}};
+    if (report != nullptr) {
+        output["counts"] = {{"scanned", report->scanned},
+                            {"drained", report->drained},
+                            {"skipped_evidence", report->skipped_evidence},
+                            {"skipped", report->skipped},
+                            {"deferred", report->deferred}};
+    }
+    return boost::json::serialize(output);
+}
+inline std::string drain_unknown_report(const cell::LegacyBacklogDrainRequest& request) {
+    return drain_report("unknown", "cell.commit_unknown",
+        "Commit outcome unknown. Retry the same complete configuration with the same command.",
+        request);
+}
 inline std::string_view safe_rejection_code(std::string_view code) {
     for (const auto allowed : {"cell.invalid_authority", "cell.invalid_admission_change", "cell.identity_conflict",
-             "cell.invalid_audit", "cell.issuer_conflict", "cell.issuer_unverified", "cell.stale_owner",
-             "cell.quota_conflict",
+             "cell.invalid_audit", "cell.invalid_legacy_drain", "cell.issuer_conflict",
+             "cell.issuer_unverified", "cell.stale_owner", "cell.quota_conflict",
              "cell.schema_upgrade_required", "cell.admission_quota_conflict", "cell.admission_account_missing",
              "cell.admission_limit_below_usage", "cell.partition_missing", "cell.pool_exhausted",
              "cell.storage_corrupt"})

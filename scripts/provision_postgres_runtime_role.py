@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-33 OLY cell schema.
+It requires the target database to contain the migration-34 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions. DELETE is granted only on
@@ -42,7 +42,7 @@ subscription, translation and role translation rows stay SELECT/INSERT/UPDATE (n
 DELETE, guarded by state/order triggers); entitlement command receipts are append-only
 (SELECT/INSERT only, and no entitlement table ever receives DELETE). Scene message
 moderation events and retention policies are append-only (SELECT/INSERT only, no
-UPDATE/DELETE/TRUNCATE); scene messages and scenes never receive DELETE. F5 timeline retention columns add no table grants. DDL, DELETE on other
+UPDATE/DELETE/TRUNCATE); scene messages and scenes never receive DELETE. Legacy backlog drain command claims stay admin-read-only (SELECT only, no INSERT/UPDATE/DELETE/TRUNCATE). F5 timeline retention columns add no table grants. DDL, DELETE on other
 tables, TRUNCATE, REFERENCES, TRIGGER,
 role administration, and session_replication_role remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
@@ -71,6 +71,7 @@ ADMIN_READ_TABLES = (
     "identity_issuers",
     "authority_provisions",
     "admission_account_commands",
+    "admission_backlog_drain_commands",
 )
 MEMORY_APPEND_ONLY_TABLES = (
     "memory_revisions",
@@ -201,9 +202,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=33
-                   AND candidate='0033_memory_forget') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 33';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=34
+                   AND candidate='0034_legacy_backlog_drain') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 34';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;

@@ -301,3 +301,77 @@ class ProvisionCli(unittest.TestCase):
         self.assertEqual(sql('SELECT count(*) FROM oly_cell.admission_account_commands;'), '2')
         self.assertEqual(sql('SELECT pending,pending_bytes FROM oly_cell.admission_accounts '
                              f'WHERE principal_id={max_bytes_principal};'), '1|5')
+
+        # Schema 4: bounded legacy backlog drain through the real CLI process.
+        def run_drain(config):
+            self.config.write_text(json.dumps(config), encoding='utf-8')
+            return subprocess.run([self.exe, '--config', str(self.config)], env=self.env,
+                                  capture_output=True, timeout=30)
+
+        def drain_scope(config):
+            return {k: config[k] for k in ('tenant', 'partition', 'command', 'epoch',
+                                           'before_ms', 'retention_ms', 'limit')}
+
+        before_ms = int(sql('SELECT oly_cell.wall_ms();'))
+        drain = dict(schema=4, tenant=base['tenant'], partition=partition,
+                     command='30'.zfill(26), epoch=1, before_ms=before_ms,
+                     retention_ms=60000, limit=8)
+        result = run_drain(drain)
+        expected_gate = dict(status='not_committed', code='cell.schema_upgrade_required',
+                             message='Legacy backlog drain was not committed.',
+                             scope=drain_scope(drain))
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr.splitlines(),
+                         [json.dumps(expected_gate, separators=(',', ':')).encode()])
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.schema_migrations WHERE version=34;'), '0')
+
+        migrate(16, 34)
+        drain['before_ms'] = int(sql('SELECT oly_cell.wall_ms();'))
+        # Schema 3 audit before draining: one count-only pending receipt is legacy backlog.
+        def audit_state():
+            audit = dict(schema=3, tenant=base['tenant'], partition=partition)
+            self.config.write_text(json.dumps(audit), encoding='utf-8')
+            result = subprocess.run([self.exe, '--config', str(self.config)], env=self.env,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, b'')
+            return json.loads(result.stdout)
+
+        before_drain = audit_state()
+        self.assertEqual(before_drain['receipts']['count_only_pending'], 1)
+        self.assertEqual(before_drain['receipts']['unmetered_pending'], 0)
+
+        result = run_drain(drain)
+        expected_counts = dict(scanned=1, drained=1, skipped_evidence=0, skipped=0, deferred=0)
+        expected_drained = dict(status='drained', code='provision.ok',
+                                message='Legacy backlog drain confirmed.',
+                                scope=drain_scope(drain), counts=expected_counts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(result.stdout.splitlines(),
+                         [json.dumps(expected_drained, separators=(',', ':')).encode()])
+        self.assertEqual(sql('SELECT count(*) FROM oly_cell.admission_backlog_drain_commands;'), '1')
+
+        result = run_drain(drain)
+        expected_replayed = dict(status='replayed', code='provision.ok',
+                                 message='Legacy backlog drain replayed.',
+                                 scope=drain_scope(drain), counts=expected_counts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(result.stdout.splitlines(),
+                         [json.dumps(expected_replayed, separators=(',', ':')).encode()])
+        conflict = dict(drain, limit=7)
+        result = run_drain(conflict)
+        expected_conflict = dict(status='not_committed', code='cell.identity_conflict',
+                                 message='Legacy backlog drain was not committed.',
+                                 scope=drain_scope(conflict))
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr.splitlines(),
+                         [json.dumps(expected_conflict, separators=(',', ':')).encode()])
+        after_drain = audit_state()
+        self.assertEqual(after_drain['receipts']['count_only_pending'], 0)
+        self.assertEqual(after_drain['receipts']['metered_pending'], 1)
+        self.assertEqual(after_drain['accounts']['pending'], 1)
+        self.assertEqual(after_drain['checks'], before_drain['checks'])
