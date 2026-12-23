@@ -11,6 +11,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -442,4 +444,288 @@ TEST_CASE("API metrics export bounded prometheus text behind owner admin scope",
     CHECK(request(*started, http::verb::get, "/v1/metrics", {}, "limited-owner").result_int() ==
           403);
     server.stop();
+}
+
+TEST_CASE("API credentials persist across restart with expiry and revocation",
+          "[golden][api][lifecycle][auth]") {
+    TempRoot root;
+    auto cfg = root.config();
+    cfg.credentials_file = root.path / "credentials" / "credentials.v1.json";
+    cfg.bootstrap_token = "explicit-test-bootstrap";
+    std::atomic<std::uint64_t> now_ms{1'700'000'000'000ull};
+    cfg.wall_clock_ms = [&now_ms] { return now_ms.load(); };
+    cfg.api_token_ttl_ms = 10'000;
+    cfg.api_credential_capacity = 8;
+    const auto owner = *cfg.platform_owner;
+    const auto persona_id =
+        oly::PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
+    const std::string bootstrap = cfg.bootstrap_token;
+
+    std::string owner_token;
+    std::string short_token;
+    std::string short_digest;
+    std::string service_token;
+    std::string service_digest;
+    std::string persona_token;
+    {
+        auto made = Server::create(cfg);
+        REQUIRE(made.has_value());
+        auto& server = **made;
+        oly::domain::Principal root_principal;
+        root_principal.id = owner;
+        root_principal.owner = owner;
+        root_principal.kind = oly::domain::PrincipalKind::User;
+        REQUIRE(server.registry().add_principal(root_principal).has_value());
+        oly::domain::Principal persona;
+        persona.id = persona_id;
+        persona.owner = owner;
+        persona.kind = oly::domain::PrincipalKind::Persona;
+        REQUIRE(server.registry().add_principal(persona).has_value());
+        server.identity_shard().publish_now();
+        // A fresh durable store is pre-created so an unwritable path fails at startup.
+        REQUIRE(std::filesystem::exists(cfg.credentials_file));
+        const auto port = server.start();
+        REQUIRE(port.has_value());
+
+        // Short-lived owner token via the bootstrap credential.
+        auto res = request(*port, http::verb::post, "/v1/auth/tokens",
+                           R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":1500})",
+                           bootstrap);
+        REQUIRE(res.result_int() == 200);
+        auto body = json::parse(res.body());
+        short_token = json::value_to<std::string>(body.at("token"));
+        short_digest = json::value_to<std::string>(body.at("digest"));
+        CHECK(short_token.starts_with("tok-"));
+        CHECK(short_digest.size() == 64);
+        CHECK(json::value_to<std::string>(body.at("kind")) == "user");
+        CHECK(body.at("scopes").as_array().size() == 3);
+        CHECK(body.at("created_at_ms").to_number<std::uint64_t>() == now_ms.load());
+        CHECK(body.at("expires_at_ms").to_number<std::uint64_t>() == now_ms.load() + 1500);
+        CHECK(json::value_to<std::string>(body.at("state")) == "active");
+        CHECK(body.at("revoked_at_ms").is_null());
+
+        // Default TTL from ServerConfig applies when ttl_ms is omitted.
+        res = request(*port, http::verb::post, "/v1/auth/tokens",
+                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})", bootstrap);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        owner_token = json::value_to<std::string>(body.at("token"));
+        CHECK(body.at("expires_at_ms").to_number<std::uint64_t>() == now_ms.load() + 10'000);
+
+        // Invalid ttl values are rejected before any record is stored.
+        for (const auto* bad_body :
+             {R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":-1})",
+              R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":"soon"})",
+              R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":2592000001})"}) {
+            auto bad = request(*port, http::verb::post, "/v1/auth/tokens", bad_body, bootstrap);
+            CHECK(bad.result_int() == 400);
+            CHECK(bad.body().find("validation_failed") != std::string::npos);
+        }
+
+        // Service token minted by the owner human token (read-only scope).
+        res = request(*port, http::verb::post, "/v1/auth/service-tokens",
+                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FBW","scopes":["read"],"ttl_ms":10000})",
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        service_token = json::value_to<std::string>(body.at("token"));
+        service_digest = json::value_to<std::string>(body.at("digest"));
+        CHECK(service_token.starts_with("svc-"));
+        CHECK(json::value_to<std::string>(body.at("kind")) == "service");
+        REQUIRE(body.at("scopes").as_array().size() == 1);
+        CHECK(json::value_to<std::string>(body.at("scopes").as_array()[0]) == "read");
+
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, short_token).result_int() == 200);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, service_token).result_int() == 200);
+
+        // Credential listing shows metadata only, sorted by digest, never plaintext.
+        res = request(*port, http::verb::get, "/v1/auth/tokens", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 3);
+        REQUIRE(body.at("tokens").as_array().size() == 3);
+        CHECK(res.body().find(short_token) == std::string::npos);
+        CHECK(res.body().find(owner_token) == std::string::npos);
+        CHECK(res.body().find(service_token) == std::string::npos);
+        for (const auto& row : body.at("tokens").as_array()) {
+            CHECK_FALSE(row.as_object().contains("token"));
+            CHECK(json::value_to<std::string>(row.at("state")) == "active");
+        }
+        CHECK(body.at("tokens").as_array()[0].at("digest").as_string() <
+              body.at("tokens").as_array()[1].at("digest").as_string());
+
+        // The on-disk snapshot stores SHA-256 digests and metadata only.
+        {
+            std::ifstream in(cfg.credentials_file, std::ios::binary);
+            const std::string file_text((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+            CHECK(file_text.find(short_token) == std::string::npos);
+            CHECK(file_text.find(owner_token) == std::string::npos);
+            CHECK(file_text.find(service_token) == std::string::npos);
+            CHECK(file_text.find(bootstrap) == std::string::npos);
+            CHECK(file_text.find(short_digest) != std::string::npos);
+            CHECK(file_text.find(service_digest) != std::string::npos);
+        }
+
+        // Advance the wall clock past the short token's expiry.
+        now_ms.fetch_add(1500);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, short_token).result_int() == 401);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, owner_token).result_int() == 200);
+
+        res = request(*port, http::verb::get, "/v1/auth/tokens", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        bool saw_expired = false;
+        bool saw_service_active = false;
+        for (const auto& row : body.at("tokens").as_array()) {
+            if (json::value_to<std::string>(row.at("digest")) == short_digest) {
+                CHECK(json::value_to<std::string>(row.at("state")) == "expired");
+                saw_expired = true;
+            }
+            if (json::value_to<std::string>(row.at("digest")) == service_digest) {
+                CHECK(json::value_to<std::string>(row.at("state")) == "active");
+                saw_service_active = true;
+            }
+        }
+        CHECK(saw_expired);
+        CHECK(saw_service_active);
+
+        // Metrics expose bounded credential lifecycle counts.
+        res = request(*port, http::verb::get, "/v1/metrics", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        CHECK(res.body().find("oly_api_credentials 3\n") != std::string::npos);
+        CHECK(res.body().find("oly_api_credentials_active 2\n") != std::string::npos);
+        CHECK(res.body().find("oly_api_credentials_expired 1\n") != std::string::npos);
+        CHECK(res.body().find("oly_api_credentials_revoked 0\n") != std::string::npos);
+
+        // Owner revokes the service token by digest; the call is idempotent.
+        res = request(*port, http::verb::post,
+                      "/v1/auth/tokens/" + service_digest + "/revoke", "{}", owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK_FALSE(body.at("already_revoked").as_bool());
+        CHECK(body.at("revoked_at_ms").to_number<std::uint64_t>() == now_ms.load());
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, service_token).result_int() == 401);
+        res = request(*port, http::verb::post,
+                      "/v1/auth/tokens/" + service_digest + "/revoke", "{}", owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("already_revoked").as_bool());
+        CHECK(body.at("revoked_at_ms").to_number<std::uint64_t>() == now_ms.load());
+        CHECK(request(*port, http::verb::post, "/v1/auth/tokens/not-a-digest/revoke", "{}",
+                      owner_token)
+                  .result_int() == 400);
+        CHECK(request(*port, http::verb::post, "/v1/auth/tokens/" +
+                      std::string(64, '0') + "/revoke", "{}", owner_token)
+                  .result_int() == 404);
+
+        // A non-owner human token cannot list or revoke credentials.
+        res = request(*port, http::verb::post, "/v1/auth/tokens",
+                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FBW","ttl_ms":10000})",
+                      bootstrap);
+        REQUIRE(res.result_int() == 200);
+        persona_token = json::value_to<std::string>(json::parse(res.body()).at("token"));
+        CHECK(request(*port, http::verb::get, "/v1/auth/tokens", {}, persona_token)
+                  .result_int() == 403);
+        CHECK(request(*port, http::verb::post, "/v1/auth/tokens/" + service_digest + "/revoke",
+                      "{}", persona_token)
+                  .result_int() == 403);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, persona_token).result_int() == 200);
+
+        // Self-revocation works for any active bearer and denies further requests.
+        res = request(*port, http::verb::post, "/v1/auth/revoke", "{}", persona_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("revoked").as_bool());
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, persona_token).result_int() == 401);
+        server.stop();
+    }
+
+    // Restart from the same storage: persisted active tokens keep working while
+    // expired and revoked ones stay denied; the table reflects the saved snapshot.
+    {
+        auto made = Server::create(cfg);
+        REQUIRE(made.has_value());
+        auto& server = **made;
+        const auto port = server.start();
+        REQUIRE(port.has_value());
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, owner_token).result_int() == 200);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, short_token).result_int() == 401);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, service_token).result_int() == 401);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, persona_token).result_int() == 401);
+
+        auto res = request(*port, http::verb::get, "/v1/auth/tokens", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        const auto body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 4);
+        std::size_t active = 0;
+        std::size_t expired = 0;
+        std::size_t revoked = 0;
+        for (const auto& row : body.at("tokens").as_array()) {
+            const auto state = json::value_to<std::string>(row.at("state"));
+            if (state == "active") ++active;
+            if (state == "expired") ++expired;
+            if (state == "revoked") ++revoked;
+        }
+        CHECK(active == 1);
+        CHECK(expired == 1);
+        CHECK(revoked == 2);
+        server.stop();
+    }
+
+    // A corrupt snapshot fails closed at startup instead of silently dropping
+    // revocation/expiry records.
+    {
+        TempRoot broken_root;
+        auto broken_cfg = broken_root.config();
+        broken_cfg.credentials_file = broken_root.path / "credentials.v1.json";
+        std::filesystem::create_directories(broken_root.path);
+        std::ofstream out(broken_cfg.credentials_file, std::ios::binary | std::ios::trunc);
+        out << "{not-json";
+        out.close();
+        auto made = Server::create(broken_cfg);
+        REQUIRE_FALSE(made.has_value());
+        CHECK(made.error().code == "api.credentials_corrupt");
+    }
+
+    // Capacity yields only expired/revoked rows; active rows always occupy a slot.
+    {
+        TempRoot cap_root;
+        auto cap_cfg = cap_root.config();
+        cap_cfg.credentials_file = cap_root.path / "credentials.v1.json";
+        cap_cfg.api_credential_capacity = 2;
+        std::atomic<std::uint64_t> cap_now{1'700'100'000'000ull};
+        cap_cfg.wall_clock_ms = [&cap_now] { return cap_now.load(); };
+        auto made = Server::create(cap_cfg);
+        REQUIRE(made.has_value());
+        auto& server = **made;
+        oly::domain::Principal root_principal;
+        root_principal.id = *cap_cfg.platform_owner;
+        root_principal.owner = *cap_cfg.platform_owner;
+        root_principal.kind = oly::domain::PrincipalKind::User;
+        REQUIRE(server.registry().add_principal(root_principal).has_value());
+        server.identity_shard().publish_now();
+        const auto port = server.start();
+        REQUIRE(port.has_value());
+        auto res = request(*port, http::verb::post, "/v1/auth/tokens",
+                           R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":1000})",
+                           cap_cfg.bootstrap_token);
+        REQUIRE(res.result_int() == 200);
+        res = request(*port, http::verb::post, "/v1/auth/tokens",
+                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":10000})",
+                      cap_cfg.bootstrap_token);
+        REQUIRE(res.result_int() == 200);
+        res = request(*port, http::verb::post, "/v1/auth/tokens",
+                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                      cap_cfg.bootstrap_token);
+        REQUIRE(res.result_int() == 429);
+        CHECK(res.body().find("auth.credential_capacity") != std::string::npos);
+        // Advancing past the first token's expiry lets inactive rows be pruned.
+        cap_now.fetch_add(2000);
+        res = request(*port, http::verb::post, "/v1/auth/tokens",
+                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":10000})",
+                      cap_cfg.bootstrap_token);
+        REQUIRE(res.result_int() == 200);
+        server.stop();
+    }
 }

@@ -640,6 +640,8 @@ int run_server(const int argc, char** argv) {
     cfg.port = port;
     cfg.store_root = root_dir / "seg";
     cfg.snapshot_root = root_dir / "snap";
+    // 持久 API 凭据快照：只存 SHA-256 摘要与元数据，重启后已签发 token 仍可解析。
+    cfg.credentials_file = root_dir / "credentials.v1.json";
     if (const char* identity = std::getenv("OLY_IDENTITY_DIR");
         identity != nullptr && *identity != '\0') {
         cfg.identity_dir = identity;
@@ -725,6 +727,16 @@ int run_server(const int argc, char** argv) {
     cfg.api_rate.burst = static_cast<double>(size_from_env("OLY_API_RATE_BURST", 0, 1, 1000000));
     cfg.api_rate.slots = size_from_env("OLY_API_RATE_SLOTS", 4096, 1, 1u << 20);
     cfg.api_audit_capacity = size_from_env("OLY_API_AUDIT_CAP", 512, 1, 1u << 16);
+    // API 凭据生命周期：默认 24 小时过期（0 = 不过期），容量与凭据文件记录上限一致。
+    cfg.api_token_ttl_ms = size_from_env(
+        "OLY_API_TOKEN_TTL_MS", 24ull * 3600 * 1000, 0, 30ull * 24 * 3600 * 1000);
+    cfg.api_credential_capacity =
+        size_from_env("OLY_API_CREDENTIAL_CAPACITY", 4096, 1, 65536);
+    if (!cfg.credentials_file.empty()) {
+        OLY_LOG_INFO(app, "api credentials durable file={} token_ttl_ms={} capacity={}",
+                     cfg.credentials_file.string(), cfg.api_token_ttl_ms,
+                     cfg.api_credential_capacity);
+    }
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
     // 写车道额度覆盖排队与在途，组大小另有上限。正值窗口仅用于兼容主动等待。
     cfg.writer_capacity = size_from_env("OLY_WRITER_CAPACITY", 128, 2, 8192);

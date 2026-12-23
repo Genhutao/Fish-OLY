@@ -1,6 +1,7 @@
 #include "oly/api/server.hpp"
 #include "oly/api/cell_gateway.hpp"
 #include "oly/api/contract.hpp"
+#include "oly/api/credential_store.hpp"
 #include "oly/domain/permissions.hpp"
 
 #include "identity_snapshot.hpp"
@@ -9,6 +10,7 @@
 #include "oly/log/log.hpp"
 
 #include "oly/codec/codec.hpp"
+#include "oly/core/bytes.hpp"
 #include "oly/core/hash.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/logdb/journal_domain.hpp"
@@ -805,6 +807,9 @@ struct Server::Impl {
     std::unique_ptr<tcp::acceptor> acceptor;
     uint64_t next_conn = 0;
     std::optional<uint16_t> port;
+    // Serializes credential mutations (mint/revoke/prune) with their durable
+    // snapshot commit so the in-memory table always matches the persisted file.
+    std::mutex credential_mu_;
 
     net::io_context& io0() noexcept { return *io_pool[0]; }
 
@@ -2158,11 +2163,137 @@ void audit_request(Server::Impl& impl, const http::request<http::string_body>& r
     impl.api_audit().record(std::move(e));
 }
 
+std::optional<api::Credential> active_auth_credential(Server::Impl& impl,
+                                                      const std::string_view token) {
+    const auto raw = impl.auth().credential(token);
+    if (!raw.has_value()) return std::nullopt;
+    if (!raw->active(impl.owner->api_epoch_ms())) return std::nullopt;
+    return raw;
+}
+
 std::optional<api::Credential> auth_credential(Server::Impl& impl,
                                                const http::request<http::string_body>& req) {
     const auto bearer = bearer_of(req[http::field::authorization]);
     if (!bearer.has_value()) return std::nullopt;
-    return impl.auth().credential(*bearer);
+    return active_auth_credential(impl, *bearer);
+}
+
+// Persist the complete snapshot before publishing it in memory. A failed write
+// leaves the live table unchanged and reports `auth.credential_persist_failed`
+// instead of returning a token that would disappear on restart.
+bool commit_credentials(Server::Impl& impl, std::vector<api::CredentialRecord> records) {
+    if (!impl.cfg().credentials_file.empty()) {
+        const auto saved = api::save_credential_file(impl.cfg().credentials_file, records);
+        if (!saved.has_value()) {
+            OLY_LOG_ERROR(api, "credential store write failed code={}", saved.error().code);
+            return false;
+        }
+    }
+    impl.auth().replace_records(records);
+    return true;
+}
+
+Result<void> mint_credential(Server::Impl& impl, const ContentId digest,
+                             api::Credential credential) {
+    const auto now_ms = credential.created_at_ms;
+    std::scoped_lock lk(impl.credential_mu_);
+    auto records = impl.auth().records();
+    for (const auto& existing : records) {
+        if (existing.digest == digest) {
+            return unexpected(err("auth.credential_collision",
+                                  "token digest already exists"));
+        }
+    }
+    const auto capacity = impl.cfg().api_credential_capacity;
+    if (records.size() >= capacity) {
+        // Expired/revoked audit rows yield space first; active credentials never do.
+        std::erase_if(records, [now_ms](const api::CredentialRecord& record) {
+            return !record.credential.active(now_ms);
+        });
+        if (records.size() >= capacity) {
+            return unexpected(err("auth.credential_capacity",
+                                  "credential store capacity reached"));
+        }
+    }
+    records.push_back(api::CredentialRecord{digest, credential});
+    if (!commit_credentials(impl, std::move(records))) {
+        return unexpected(err("auth.credential_persist_failed",
+                              "credential store write failed"));
+    }
+    return {};
+}
+
+constexpr std::uint64_t kMaxApiTokenTtlMs = 30ull * 24 * 3600 * 1000;
+
+bool parse_token_ttl(const bj::object& body, const std::uint64_t default_ttl,
+                     std::uint64_t& out) {
+    out = default_ttl;
+    const auto it = body.find("ttl_ms");
+    if (it == body.end()) return true;
+    const auto& value = it->value();
+    std::uint64_t ttl = 0;
+    if (value.is_uint64()) {
+        ttl = value.as_uint64();
+    } else if (value.is_int64()) {
+        if (value.as_int64() < 0) return false;
+        ttl = static_cast<std::uint64_t>(value.as_int64());
+    } else {
+        return false;
+    }
+    if (ttl > kMaxApiTokenTtlMs) return false;
+    out = ttl;
+    return true;
+}
+
+std::optional<std::uint64_t> token_expiry_ms(const std::uint64_t now_ms,
+                                             const std::uint64_t ttl_ms) {
+    if (ttl_ms == 0) return std::nullopt;
+    if (now_ms > std::numeric_limits<std::uint64_t>::max() - ttl_ms) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return now_ms + ttl_ms;
+}
+
+std::optional<ContentId> parse_token_digest(const std::string_view text) {
+    if (text.size() != 64) return std::nullopt;
+    const auto raw = from_hex(text);
+    if (!raw.has_value() || raw->size() != 32) return std::nullopt;
+    std::array<std::byte, 32> bytes{};
+    std::copy(raw->begin(), raw->end(), bytes.begin());
+    return ContentId::from_bytes(bytes);
+}
+
+bj::array scope_names_json(const std::uint32_t scopes) {
+    bj::array out;
+    if ((scopes & api::kScopeRead) != 0) out.push_back("read");
+    if ((scopes & api::kScopeReply) != 0) out.push_back("reply");
+    if ((scopes & api::kScopeAdmin) != 0) out.push_back("admin");
+    return out;
+}
+
+bj::object credential_json(const api::CredentialRecord& record, const std::uint64_t now_ms) {
+    bj::object out;
+    out["digest"] = record.digest.str();
+    out["principal_id"] = record.credential.principal.str();
+    out["kind"] = record.credential.is_service() ? "service" : "user";
+    out["scopes"] = record.credential.is_service()
+                        ? scope_names_json(record.credential.scopes)
+                        : scope_names_json(api::kScopeAll);
+    out["created_at_ms"] = record.credential.created_at_ms;
+    if (record.credential.expires_at_ms.has_value()) {
+        out["expires_at_ms"] = *record.credential.expires_at_ms;
+    } else {
+        out["expires_at_ms"] = nullptr;
+    }
+    if (record.credential.revoked_at_ms.has_value()) {
+        out["revoked_at_ms"] = *record.credential.revoked_at_ms;
+    } else {
+        out["revoked_at_ms"] = nullptr;
+    }
+    out["state"] = record.credential.revoked()
+                       ? "revoked"
+                       : (record.credential.expired(now_ms) ? "expired" : "active");
+    return out;
 }
 
 std::optional<domain::PrincipalId> auth_actor(Server::Impl& impl,
@@ -2249,13 +2380,13 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return err_res(401, "unauthorized", "bootstrap token required");
             }
             const bool bootstrap = *bearer == impl.cfg().bootstrap_token;
-            const auto issuer = impl.auth().credential(*bearer);
+            const auto issuer = active_auth_credential(impl, *bearer);
             if (!bootstrap && (!issuer.has_value() || issuer->is_service() ||
                                !impl.owner->is_platform_owner(issuer->principal))) {
                 return err_res(403, "forbidden", "bootstrap token or platform owner required");
             }
         } else if (bearer.has_value()) {
-            const auto issuer = impl.auth().credential(*bearer);
+            const auto issuer = active_auth_credential(impl, *bearer);
             if (issuer.has_value() && issuer->is_service()) {
                 return err_res(403, "forbidden", "service tokens cannot issue tokens");
             }
@@ -2268,9 +2399,70 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (!pid || impl.identity().snapshot()->principal(*pid) == nullptr) {
             return err_res(404, "not_found", "principal not found");
         }
+        std::uint64_t ttl_ms = 0;
+        if (!parse_token_ttl(*body, impl.cfg().api_token_ttl_ms, ttl_ms)) {
+            return err_res(400, "validation_failed", "ttl_ms is invalid");
+        }
+        const auto now_ms = impl.owner->api_epoch_ms();
         const auto token = "tok-" + UlidFactory{}.next().str();
-        impl.auth().register_token(token, *pid);
-        bj::object out{{"token", token}, {"principal_id", pid->str()}};
+        api::Credential credential;
+        credential.principal = *pid;
+        credential.kind = api::TokenKind::User;
+        credential.scopes = api::kScopeAll;
+        credential.created_at_ms = now_ms;
+        credential.expires_at_ms = token_expiry_ms(now_ms, ttl_ms);
+        const api::CredentialRecord record{api::Auth::digest_of(token), credential};
+        auto minted = mint_credential(impl, record.digest, credential);
+        if (!minted.has_value()) {
+            if (minted.error().code == "auth.credential_capacity") {
+                return err_res(429, "auth.credential_capacity",
+                               "credential store capacity reached");
+            }
+            return err_res(500, "auth.credential_persist_failed",
+                           "credential store write failed");
+        }
+        bj::object out = credential_json(record, now_ms);
+        out["token"] = token;
+        return json_res(200, std::move(out));
+    }
+
+    // ── POST /v1/auth/revoke（当前 Bearer 自撤销；含低权限服务令牌）──────
+    if (req.method() == http::verb::post && seg.size() == 3 && seg[1] == "auth" &&
+        seg[2] == "revoke") {
+        const auto bearer = bearer_of(req[http::field::authorization]);
+        if (!bearer.has_value() || bearer->empty()) {
+            return err_res(401, "unauthorized", "missing or unknown token");
+        }
+        const auto current = active_auth_credential(impl, *bearer);
+        if (!current.has_value()) {
+            return err_res(401, "unauthorized", "missing or unknown token");
+        }
+        const auto digest = api::Auth::digest_of(*bearer);
+        const auto now_ms = impl.owner->api_epoch_ms();
+        std::uint64_t revoked_at = now_ms;
+        {
+            std::scoped_lock lk(impl.credential_mu_);
+            auto records = impl.auth().records();
+            bool found = false;
+            for (auto& record : records) {
+                if (record.digest != digest) continue;
+                found = true;
+                if (record.credential.revoked_at_ms.has_value()) {
+                    revoked_at = *record.credential.revoked_at_ms;
+                } else {
+                    record.credential.revoked_at_ms = now_ms;
+                }
+                break;
+            }
+            if (!found) return err_res(401, "unauthorized", "missing or unknown token");
+            if (!commit_credentials(impl, std::move(records))) {
+                return err_res(500, "auth.credential_persist_failed",
+                               "credential store write failed");
+            }
+        }
+        bj::object out{{"revoked", true}, {"digest", digest.str()},
+                       {"principal_id", current->principal.str()},
+                       {"revoked_at_ms", revoked_at}};
         return json_res(200, std::move(out));
     }
 
@@ -2303,7 +2495,6 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return err_res(400, "validation_failed", "scopes must be a non-empty array");
         }
         std::uint32_t scopes = 0;
-        bj::array echo;
         for (const auto& v : arr.as_array()) {
             if (!v.is_string()) return err_res(400, "validation_failed", "scope must be a string");
             const std::string name{v.as_string()};
@@ -2312,15 +2503,31 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                 return err_res(400, "validation_failed", "unknown scope: " + name);
             }
             scopes |= *bit;
-            echo.push_back(bj::string_view{name});
         }
+        std::uint64_t ttl_ms = 0;
+        if (!parse_token_ttl(*body, impl.cfg().api_token_ttl_ms, ttl_ms)) {
+            return err_res(400, "validation_failed", "ttl_ms is invalid");
+        }
+        const auto now_ms = impl.owner->api_epoch_ms();
         const auto token = "svc-" + UlidFactory{}.next().str();
-        impl.auth().register_service_token(token, *pid, scopes);
-        bj::object out;
+        api::Credential credential;
+        credential.principal = *pid;
+        credential.kind = api::TokenKind::Service;
+        credential.scopes = scopes;
+        credential.created_at_ms = now_ms;
+        credential.expires_at_ms = token_expiry_ms(now_ms, ttl_ms);
+        const api::CredentialRecord record{api::Auth::digest_of(token), credential};
+        auto minted = mint_credential(impl, record.digest, credential);
+        if (!minted.has_value()) {
+            if (minted.error().code == "auth.credential_capacity") {
+                return err_res(429, "auth.credential_capacity",
+                               "credential store capacity reached");
+            }
+            return err_res(500, "auth.credential_persist_failed",
+                           "credential store write failed");
+        }
+        bj::object out = credential_json(record, now_ms);
         out["token"] = token;
-        out["principal_id"] = pid->str();
-        out["kind"] = "service";
-        out["scopes"] = std::move(echo);
         return json_res(200, std::move(out));
     }
 
@@ -2399,6 +2606,63 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
                        read_method ? "scope read required" : "scope reply required");
     }
     const std::optional<domain::PrincipalId> actor = cred->principal;
+
+    // GET /v1/auth/tokens —— 凭据运维读面（仅平台 Owner 人类令牌）。返回摘要与
+    // 生命周期状态，永不回显 token 明文；记录数由装配容量有界。
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "auth" &&
+        seg[2] == "tokens") {
+        if (cred->is_service() || !impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "credential listing is owner-only");
+        }
+        const auto now_ms = impl.owner->api_epoch_ms();
+        bj::array rows;
+        for (const auto& record : impl.auth().records()) {
+            rows.push_back(credential_json(record, now_ms));
+        }
+        bj::object out{{"count", static_cast<std::uint64_t>(rows.size())},
+                       {"tokens", std::move(rows)}};
+        return json_res(200, std::move(out));
+    }
+
+    // POST /v1/auth/tokens/{digest}/revoke —— Owner 按 SHA-256 摘要撤销凭据。
+    // 幂等：已撤销时返回原 revoked_at_ms；未知摘要 404。
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[1] == "auth" &&
+        seg[2] == "tokens" && seg[4] == "revoke") {
+        if (cred->is_service() || !impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "credential revocation is owner-only");
+        }
+        const auto digest = parse_token_digest(seg[3]);
+        if (!digest.has_value()) {
+            return err_res(400, "validation_failed", "bad token digest");
+        }
+        const auto now_ms = impl.owner->api_epoch_ms();
+        std::uint64_t revoked_at = now_ms;
+        bool already = false;
+        {
+            std::scoped_lock lk(impl.credential_mu_);
+            auto records = impl.auth().records();
+            bool found = false;
+            for (auto& record : records) {
+                if (record.digest != *digest) continue;
+                found = true;
+                if (record.credential.revoked_at_ms.has_value()) {
+                    revoked_at = *record.credential.revoked_at_ms;
+                    already = true;
+                } else {
+                    record.credential.revoked_at_ms = now_ms;
+                }
+                break;
+            }
+            if (!found) return err_res(404, "auth.token_not_found", "credential not found");
+            if (!already && !commit_credentials(impl, std::move(records))) {
+                return err_res(500, "auth.credential_persist_failed",
+                               "credential store write failed");
+            }
+        }
+        bj::object out{{"digest", digest->str()}, {"revoked_at_ms", revoked_at},
+                       {"already_revoked", already}};
+        return json_res(200, std::move(out));
+    }
 
     // 独立诊断路由保持 Bearer + 平台 Owner + admin scope，不开放匿名管理面。
     if (req.method() == http::verb::get && seg.size() == 2 && seg[1] == "metrics") {
@@ -13408,7 +13672,7 @@ awaitable<http::response<http::string_body>> handle_impl_inner(Server::Impl& imp
     const auto bearer = api::bearer_of(req[http::field::authorization]);
     const uint64_t fp = bearer.has_value() ? api::token_fingerprint(*bearer) : 0;
     std::optional<api::Credential> gate_cred;
-    if (bearer.has_value()) gate_cred = impl.auth().credential(*bearer);
+    if (bearer.has_value()) gate_cred = active_auth_credential(impl, *bearer);
     std::string decision = "anonymous";
     if (gate_cred.has_value()) {
         const auto verdict = impl.rate_limiter().admit(fp, impl.owner->api_now_us());
@@ -14477,6 +14741,16 @@ void install_server_metrics(Server& server, Server::Impl& impl) {
     counter("oly_receipt_expired_hits_total", "Expired receipt replays rejected",
             [&server] { return server.receipt_stats().expired_hits; });
 
+    // API credential lifecycle (durable table: SHA-256 digests only).
+    gauge("oly_api_credentials", "API credentials retained in the auth table",
+          [&server] { return static_cast<std::uint64_t>(server.credential_stats().total); });
+    gauge("oly_api_credentials_active", "API credentials currently active",
+          [&server] { return static_cast<std::uint64_t>(server.credential_stats().active); });
+    gauge("oly_api_credentials_expired", "API credentials retained but expired",
+          [&server] { return static_cast<std::uint64_t>(server.credential_stats().expired); });
+    gauge("oly_api_credentials_revoked", "API credentials revoked",
+          [&server] { return static_cast<std::uint64_t>(server.credential_stats().revoked); });
+
     // Archive tier progress (0 when disabled).
     gauge("oly_tier_enabled", "1 when the archive tier is assembled",
           [&server] { return server.tier_enabled() ? 1u : 0u; });
@@ -14531,6 +14805,17 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (cfg.max_tombstones > kMaxReceiptEntries) {
         return unexpected(err("api:invalid-config",
                               "max_tombstones must be <= " + std::to_string(kMaxReceiptEntries)));
+    }
+    if (cfg.api_credential_capacity == 0 ||
+        cfg.api_credential_capacity > api::kMaxCredentialRecords) {
+        return unexpected(err("api:invalid-config",
+                              "api_credential_capacity must be in [1," +
+                                  std::to_string(api::kMaxCredentialRecords) + "]"));
+    }
+    if (cfg.api_token_ttl_ms > kMaxApiTokenTtlMs) {
+        return unexpected(err("api:invalid-config",
+                              "api_token_ttl_ms must be <= " +
+                                  std::to_string(kMaxApiTokenTtlMs)));
     }
     if (cfg.tick_period_ms == 0) {
         return unexpected(err("api:invalid-config", "tick_period_ms must be >= 1"));
@@ -14608,6 +14893,24 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     if (!shard) return unexpected(shard.error());
     s->identity_ = std::move(shard.value());
     s->auth_ = std::make_unique<Auth>();
+    // Durable credential snapshot: fail closed on corrupt/unreadable files instead
+    // of dropping revocations; a missing file starts empty and is pre-created so an
+    // unwritable store is discovered at startup rather than on the first mint.
+    if (!cfg.credentials_file.empty()) {
+        auto loaded = api::load_credential_file(cfg.credentials_file);
+        if (!loaded.has_value()) return unexpected(loaded.error());
+        std::error_code exists_ec;
+        const bool exists = std::filesystem::exists(cfg.credentials_file, exists_ec);
+        if (exists_ec) {
+            return unexpected(err("api.credentials_unreadable",
+                                  "credential store cannot be inspected"));
+        }
+        if (!exists) {
+            auto created = api::save_credential_file(cfg.credentials_file, {});
+            if (!created.has_value()) return unexpected(created.error());
+        }
+        s->auth_->replace_records(*loaded);
+    }
     // 运行期与网关在同一不可变快照中初始化，revision 从 0 开始。
     {
         auto gw_cfg = std::make_shared<gateway::CompiledConfig>();
@@ -15569,6 +15872,22 @@ uint64_t Server::api_now_us() const noexcept {
             .count());
     const auto boot = boot_ms_ * 1000;
     return now >= boot ? now - boot : 0;
+}
+
+uint64_t Server::api_epoch_ms() const noexcept {
+    if (cfg_.wall_clock_ms) {
+        try {
+            return cfg_.wall_clock_ms();
+        } catch (...) {
+        }
+    }
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
+}
+
+CredentialStats Server::credential_stats() const {
+    return auth_ != nullptr ? auth_->stats(api_epoch_ms()) : CredentialStats{};
 }
 
 std::optional<rpc::TcpStats> Server::rpc_stats() const noexcept {

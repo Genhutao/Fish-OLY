@@ -92,3 +92,61 @@ TEST_CASE("Auth RCU：并发读与签发不互斥", "[api][auth][rcu]") {
     REQUIRE(a.resolve("tok-hot") == std::optional<PrincipalId>{p1});
     REQUIRE(a.resolve("tok-gen-199") == std::optional<PrincipalId>{p1});
 }
+
+TEST_CASE("Auth 摘要索引与生命周期统计", "[api][auth][lifecycle]") {
+    Auth a;
+    const auto p1 = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    const auto p2 = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
+    a.register_token("tok-plain", p1);
+    a.register_service_token("svc-plain", p2, oly::api::kScopeRead);
+
+    // Lookup keys are SHA-256 digests; records never carry the bearer plaintext.
+    const auto records = a.records();
+    REQUIRE(records.size() == 2);
+    const auto digest = Auth::digest_of("tok-plain");
+    CHECK((records[0].digest == digest || records[1].digest == digest));
+    REQUIRE(a.find_digest(digest).has_value());
+    CHECK(a.find_digest(digest)->principal == p1);
+    CHECK_FALSE(a.find_digest(Auth::digest_of("tok-other")).has_value());
+
+    // Replacement publishes complete lifecycle metadata atomically.
+    oly::api::Credential active;
+    active.principal = p1;
+    active.created_at_ms = 1'000;
+    active.expires_at_ms = 5'000;
+    oly::api::Credential expired = active;
+    expired.principal = p2;
+    expired.expires_at_ms = 2'000;
+    oly::api::Credential revoked = active;
+    revoked.kind = oly::api::TokenKind::Service;
+    revoked.scopes = oly::api::kScopeRead;
+    revoked.revoked_at_ms = 3'000;
+    const auto active_digest = Auth::digest_of("tok-active");
+    a.replace_records({oly::api::CredentialRecord{active_digest, active},
+                       oly::api::CredentialRecord{Auth::digest_of("tok-expired"), expired},
+                       oly::api::CredentialRecord{Auth::digest_of("tok-revoked"), revoked}});
+
+    // Old plaintext credentials are gone after replacement.
+    CHECK_FALSE(a.credential("tok-plain").has_value());
+    const auto loaded = a.credential("tok-active");
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->active(1'000));
+    CHECK_FALSE(loaded->expired(4'999));
+    CHECK(loaded->expired(5'000));
+    CHECK_FALSE(loaded->active(5'000));
+    const auto revoked_lookup = a.find_digest(Auth::digest_of("tok-revoked"));
+    REQUIRE(revoked_lookup.has_value());
+    CHECK(revoked_lookup->revoked());
+    CHECK_FALSE(revoked_lookup->active(1'000));
+
+    const auto stats = a.stats(4'000);
+    CHECK(stats.total == 3);
+    CHECK(stats.active == 1);
+    CHECK(stats.expired == 1);
+    CHECK(stats.revoked == 1);
+    // Revoked wins over expired in the state aggregation.
+    const auto later = a.stats(9'000);
+    CHECK(later.active == 0);
+    CHECK(later.expired == 2);
+    CHECK(later.revoked == 1);
+}

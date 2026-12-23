@@ -125,6 +125,10 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/task_handoff_spool.cpp", "std::mutex", "宿主本地交接文件发布与容量串行化"},
         {"src/app/src/task_handoff_spool.cpp", "std::lock_guard", "宿主交接/恢复同步文件操作串行化"},
         {"src/app/src/task_handoff_spool.cpp", "fsync(", "本地交接证据文件及目录持久发布（POSIX）"},
+        // API credential snapshot: low-frequency mint/revoke writes persist before the
+        // response so a token/revocation cannot be lost on restart; never on data hot paths.
+        {"src/api/src/credential_store.cpp", "_commit(", "凭据快照签发/撤销低频持久写（Windows flush）"},
+        {"src/api/src/credential_store.cpp", "fsync(", "凭据快照文件/目录低频持久发布（POSIX）"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
         // 共享 libpq 连接池为所有 *_pg 适配器提供同一槽位借还实现。
         {"src/pg/src/pool.cpp", "std::mutex", "libpq 共享连接池槽位所有权"},

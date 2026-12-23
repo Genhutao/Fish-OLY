@@ -185,6 +185,17 @@ struct ServerConfig {
     // slots 装配期定容、审计环容量定容——都不随请求增长。
     RateConfig api_rate{};
     std::size_t api_audit_capacity = 512;
+    // Durable API credential snapshot (SHA-256 token digests + metadata; never
+    // plaintext). Empty = in-memory credentials only (legacy/tests).
+    std::filesystem::path credentials_file;
+    // TTL for newly minted user/service tokens (milliseconds; 0 = no expiry).
+    // Per-request `ttl_ms` may override it within the same absolute bound.
+    std::uint64_t api_token_ttl_ms = 0;
+    // Maximum retained credential records (active + expired/revoked audit rows).
+    std::size_t api_credential_capacity = 4096;
+    // Injectable wall clock (Unix epoch milliseconds) for credential issuance,
+    // expiry and revocation. Empty = system_clock.
+    std::function<std::uint64_t()> wall_clock_ms{};
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
     // 每车道额度包含排队和正在收口的批。持久回执默认只合并已就绪工作；
@@ -324,6 +335,7 @@ public:
     // ── 引导期（start 前调用；单线程）─────────────────────────────
     domain::DomainRegistry& registry() noexcept { return registry_; }
     Auth& auth() noexcept { return *auth_; }
+    const Auth& auth() const noexcept { return *auth_; }
     identity::Shard& identity_shard() noexcept { return *identity_; }
     // 长期记忆册（跨会话共享；记忆是事实流的确定性派生，不单独持久化）
     memory::Store& memory() noexcept { return memory_; }
@@ -482,6 +494,11 @@ public:
     obs::MetricRegistry& metrics() noexcept { return metrics_; }
     const obs::MetricRegistry& metrics() const noexcept { return metrics_; }
     uint64_t api_now_us() const noexcept;
+    // Wall clock (Unix epoch milliseconds) used for persistent credential
+    // timestamps; defaults to system_clock unless ServerConfig::wall_clock_ms is set.
+    uint64_t api_epoch_ms() const noexcept;
+    // Credential table counts for metrics/diagnostics (no token plaintext).
+    CredentialStats credential_stats() const;
 
     // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
     // 未启用的部署：enabled=false、run_tier_once()==0、status 空表——
