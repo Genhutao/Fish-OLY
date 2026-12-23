@@ -446,8 +446,17 @@ Result<std::uint16_t> TaskWorkerOpsServer::start() {
     // before arming a new acceptor so the fresh listener thread actually polls.
     impl_->io.restart();
     impl_->accept_next();
+    try {
+        impl_->thread = std::thread([impl = impl_.get()] { impl->io.run(); });
+    } catch (...) {
+        impl_->stop_requested.store(true, std::memory_order_relaxed);
+        boost::system::error_code ignored;
+        if (impl_->acceptor) impl_->acceptor->close(ignored);
+        impl_->acceptor.reset();
+        return unexpected(err("task_worker.ops_start_failed",
+                              "operations listener thread failed to start"));
+    }
     impl_->running.store(true, std::memory_order_release);
-    impl_->thread = std::thread([impl = impl_.get()] { impl->io.run(); });
     return local.port();
 }
 
