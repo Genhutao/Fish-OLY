@@ -280,7 +280,7 @@ oly-provision --config provision.json
 
 ### 纯文本模型任务（组件已验收）
 
-库接口新增 `CellService::submit_text_task` 和 `POST /v1/cell/streams/{stream}/model-tasks`，由可信装配设置 `CellServiceOptions.text_task_provider`、`text_task_model`、`text_task_config_version` 和可选 `text_task_partition`。未装配时端点返回 `cell.text_task_unconfigured`。当前 `oly-server` 仍为 demo-only 入口，尚未开放文本任务启动配置：宿主持久消费 shutdown handoff、与统一编排接线仍待完成；可选固定 `text_task` 费用、受理预留、结果一次结算与取消/到期释放已接入服务与存储。
+库接口新增 `CellService::submit_text_task` 和 `POST /v1/cell/streams/{stream}/model-tasks`，由可信装配设置 `CellServiceOptions.text_task_provider`、`text_task_model`、`text_task_config_version`、`max_output_bytes_limit` 和可选 `text_task_partition`。未装配时端点返回 `cell.text_task_unconfigured`。`oly-server` 现可通过严格环境组 `OLY_TEXT_TASK_PROVIDER` + `OLY_TEXT_TASK_MODEL` + `OLY_TEXT_TASK_CONFIG_VERSION`（三者必须同设）及可选 `OLY_TEXT_TASK_MAX_OUTPUT_BYTES`（1..65536，默认 65536）、`OLY_TEXT_TASK_PARTITION`（0..65535；启用时 `OLY_CELL_RECEIPT_RETENTION_MS` 不得超过 30 天）启用任务受理；只设部分键、名称为空/非法、缺 `OLY_CELL_DSN` 或值越界均启动失败，成功时记录不含凭据的启用参数日志。联合部署时该分区应与 `oly-task-worker` 的 `OLY_CELL_PARTITION` 对齐。`oly-server` 整体仍为 demo-only 入口：宿主持久消费 shutdown handoff、生产启动模式、与统一编排接线仍待完成；可选固定 `text_task` 费用、受理预留、结果一次结算与取消/到期释放已接入服务与存储。
 
 提交格式：
 
