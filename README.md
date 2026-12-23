@@ -266,6 +266,16 @@ oly-provision --config provision.json
 
 输出固定结构 `scope/accounts/receipts/checks`：`accounts` 为账户数、退役数、待处理条数与字节总数；`receipts` 区分已计量待处理、旧 0014 前仅计条数的待处理、未计量积压及其实际输入字节、已超过 `execution_deadline_ms` 的待处理数；`checks` 报告账户条数、账户字节、逐回执输入字节三类漂移计数。三者全为 0 时 `status=clean` 并退出 0；存在漂移时向 stderr 输出 `status=drift` 并退出 5；数据库/schema 不可用退出 3，输入非法退出 2。该工具只核对，不取消、不排空、不自动收束积压。
 
+迁移 0034 后，同一工具接受 `schema: 4` 做一次有界、幂等、可审计的**历史遗留积压排空**（仅目标为执行期限/受理计量之前产生、无 `execution_deadline_ms` 且 `NOT admission_metered OR admission_bytes IS NULL` 的 accepted/running 回执）：
+
+```json
+{"schema": 4, "tenant": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "partition": 1, "command": "01ARZ3NDEKTSV4RRFFQ69G5FAW", "epoch": 1, "before_ms": 1790000000000, "retention_ms": 86400000, "limit": 8}
+```
+
+- `before_ms` 不得晚于数据库当前时间；`retention_ms` 为 1..31536000000，`limit` 为 1..64；`epoch` 必须匹配 ACTIVE 分区当前 owner epoch。
+- 事务按 partition→stream→receipt→quota account→reservation→task/outbox 锁序执行，扫描窗口 `min(512, limit*8)`；无效果证据（无 attempt/journal/候选/outbox/费用保留票据）的命令原子终结为 `failed`/`legacy_drained`，归还受理条数/字节并释放仅属于待处理任务的 `reserved` 票据；有证据项只计入 `skipped_evidence` 且不改写任何持有标记；`limit` 仅限制本次终结条数，其余合格项计 `deferred`。
+- 命令账本 `admission_backlog_drain_commands` 以 `(tenant, partition, command)` 幂等：首次输出 `status=drained` 与 `counts{scanned,drained,skipped_evidence,skipped,deferred}`，精确重放输出 `status=replayed` 与存储计数且不再扫描，同命令改参数返回 `cell.identity_conflict`，COMMIT 未确认退出 4 并须以同一完整配置重试。需要迁移 0034；缺迁移退出 3 `cell.schema_upgrade_required`。该命令只排空历史遗留类别，不处理带 `execution_deadline_ms` 的命令（由期限收束 worker 处理）或已有证据的命令（需显式对账）。
+
 ### 纯文本模型任务（组件已验收）
 
 库接口新增 `CellService::submit_text_task` 和 `POST /v1/cell/streams/{stream}/model-tasks`，由可信装配设置 `CellServiceOptions.text_task_provider`、`text_task_model`、`text_task_config_version` 和可选 `text_task_partition`。未装配时端点返回 `cell.text_task_unconfigured`。当前 `oly-server` 仍为 demo-only 入口，尚未开放文本任务启动配置：宿主持久消费 shutdown handoff、与统一编排接线仍待完成；可选固定 `text_task` 费用、受理预留、结果一次结算与取消/到期释放已接入服务与存储。
