@@ -602,6 +602,18 @@ PostgreSQL settlement 校验 reservation 的 stream 与 partition 归属，拒�
 
 **验收记录（2026-12-23）：** 无 schema/迁移（保持迁移 34）与脚本门禁变化；`[golden][api][lifecycle][health]` 1 个新用例/33 条断言（本地未启动、组件齐全、探针未就绪 503、探针抛异常 503、liveness 独立 200、停机后 `api.stopped`）；`[budget][expiry_worker]` 1 个新用例/14 条断言（告警优先级与未配置服务诊断计数/降级）；`[entitlement][reconcile_worker]` 1 个新用例/11 条断言；`[app][task_storage_worker][expiry]` 新增告警分类用例，整个过滤 6 个用例/127 条断言通过（真实 worker 日志出现期限待对账与降级告警）；真实 PG 两个 worker 回归用例 255/361 条断言通过；`[golden][api][lifecycle]` 2 个用例/132 条断言；gate 自扫 7 个用例/4268 条断言；完整 Release CTest **18/18**（233.01 s，`oly.pg` 135.95 s）通过，全树构建收敛。尚未覆盖：把 worker 诊断计数/告警接入外部 metrics/trace 导出、`oly-task-worker` 独立 readiness 端点与统一服务编排/进程监督、告警外部路由（Webhook/ALERT 通道）、控制命令保留容量、正式双角色部署与连接冒烟。
 
+### 8.1.24 运营观测：有界指标导出与任务入口就绪/指标面（2026-12-23）
+
+**背景与边界。** §8.3 要求 liveness、readiness 与管理诊断分开并暴露低基数运营读数；此前只有限速日志与就绪探针，独立任务 worker 也没有可供编排探活的端点。本切片新增共享指标模块 `src/obs`（`Oly::obs`）、`oly-server` 的 `GET /v1/metrics` 与独立任务入口的运营 HTTP 面（`/health/live`、`/health/ready`、`/metrics`）；不新增 schema/迁移（保持迁移 34）、不改变业务写路径，不提供 OTLP/外部告警路由或延迟直方图。
+
+**D-OBS-1：有界指标登记表。** `obs::MetricRegistry` 在装配期定容家族（默认 256），支持无标签 `Counter`/`Gauge`、抓取时求值的 observed counter/gauge（异常折算为 0，不让一次抓取打垮进程）与固定标签集合的 `LabeledCounter`。标签名/值仅允许有界可见 ASCII（值 1..64 字节），每个标签家族序列上限 1..64，装配期一次 `bind` 得到稳定句柄；热路径零锁、零查找、零动态基数。名称/帮助/标签/容量/回调缺失返回稳定错误码（`obs.metric_*`）；`render_prometheus()` 按指标名排序输出 `# HELP`/`# TYPE`/样本（Prometheus 文本 0.0.4，唯一进程内锁只串行注册与渲染，计数器/读数更新为无锁原子）。约定指标名 `oly_` 前缀、计数器 `_total` 后缀、帮助文本与标签不含实体 ID 或凭据。
+
+**D-OBS-2：`oly-server` 指标面与 worker 诊断。** `api::Server` 内建指标表并通过 `Server::metrics()` 允许装配方在 start 前追加观察者；默认登记 `oly_http_requests_total` 与 `oly_http_responses_total{class="1xx".."5xx"}`（类别预绑定，非法状态归 5xx；experimental/限流早期退出同样计数，响应类别在本次响应完成后可见于下一次抓取）、生命周期/写租约/复制（`oly_server_live|ready|write_blocked`、`oly_replica_lease_remaining_ms|quorum_need|ship_enabled`）、配置/包络修订（`oly_config_revision`、`oly_envelope_revision|applied_revision`）、限流与审计（`oly_rate_admitted_total|limited_total|table_full_total`、`oly_audit_recorded_total`）、回执窗口（committed/pending/tombstones 与 evicted/tombstones_dropped/expired_hits 计数）与归档进度（`oly_tier_enabled|rows`）。`GET /v1/metrics` 与健康诊断采用同一门禁（Bearer + 平台 Owner + admin scope），返回 `text/plain; version=0.0.4; charset=utf-8`，不回显 token/DSN。`oly-server` 为已装配的预算到期/权益对账 worker 追加累计计数与 `*_degraded` 读数，观察者只读取线程安全 `diagnostics()` 快照，不等待在途扫描。
+
+**D-OBS-3：独立任务入口运营面。** `app::TaskWorkerOpsServer`（`src/app/task_worker_ops`）固定单 io 线程、异步 Beast HTTP/1.1、每连接独立超时与最大 8 KiB 头、响应后关闭（无 keep-alive）；路由只读 worker 快照与指标表，不访问数据库。`GET /health/live` 反映本地进程存活；`GET /health/ready` 区分 `worker_lane`（failed/lane_exited → `task_worker.lane_exited`，停机中或 quiesced → `task_worker.stopping`，未运行 → `task_worker.starting`）与 `journal`（`task_worker.journal_unavailable`），二者均就绪才返回 200，否则 503，响应体含 `components`；`GET /metrics` 导出 `oly_task_worker_*` 计数/读数（live/ready/quiesced/lane_exited/journal_available/queued_controls/in_flight/pending_results/pending_recoveries/retained_outstanding 与 pumps/coalesced/controls_rejected/completed/unknown/命令期限收束/日志再验证计数），就绪读数与路由同源。配置组 `OLY_TASK_OPS_PORT`（1..65535）启用，可选 `OLY_TASK_OPS_HOST`（数值 IPv4/IPv6，缺省 `127.0.0.1`）；非回环地址必须显式 `OLY_TASK_OPS_PLAINTEXT_ALLOWED=1`，否则配置拒绝 `task_worker.ops_plaintext_denied`；无端口但设置其余项拒绝 `task_worker.ops_incomplete`。运营面在 worker 启动成功后开始服务、停机收束前因 `g_stop_requested` 立即返回 stopping，worker/slot 析构前停止监听并 join；绑定/非法地址失败退出 1（`task_worker.ops_bind_failed`/`task_worker.ops_metrics_failed`），不输出凭据。
+
+**验收记录（2026-12-23）：** 全树构建收敛；`[obs][metrics]` 4 个用例/75 条断言；`[unit][app][task_worker][ops]` 3 个用例/73 条断言（readiness 矩阵、路由/指标登记、真实回环 HTTP 启动/重启/停止/重复启动拒绝/非回环明文拒绝/非法地址）；`[unit][app][task_worker]` 13 个用例/306 条断言（含新增 ops 配置严格解析与秘密不回显）；`[golden][api][lifecycle][metrics]` 1 个用例/22 条断言（文本格式、请求/响应按类计数、外部指标追加、owner+admin 门禁、不回显 bootstrap）；`[golden][api][lifecycle]` 3 个用例/154 条断言；gate 自扫 7 个用例/4328 条断言；真实 `oly-task-worker` 进程（测试库活动分区 65532）冒烟：`/health/live` 200、`/health/ready` 200、`/metrics` 200（`oly_task_worker_live 1`、`oly_task_worker_ready 1`）、未知路径 404；完整 Release CTest **18/18**（234.63 s，`oly.pg` 136.88 s）。无 schema/迁移（保持迁移 34）与脚本门禁变化，未运行逻辑恢复（沿用迁移 34 证据）。尚未覆盖：外部 metrics/trace 导出协议与告警路由、延迟直方图、跨进程聚合、统一编排/进程监督与正式双角色部署、控制命令保留容量（冻结）。
+
 ### 8.2 生产装配与配置
 
 生产入口与 demo/test 装配分开。固定开发令牌、示例世界、假 provider 只能显式启用；凭据验证具有效期、撤销/失效和外部身份映射。需要的 provider 或隔离后端缺失时启动失败或明确关闭能力，不静默伪造成功。功能开关、预算禁用及配置来源可查询，配置非法不静默回默认值。
@@ -624,7 +636,7 @@ schema 0016 为到期命令扫描建立 accepted/running partial index。`Comman
 
 服务具备 `Created → Recovering → Ready → Draining → Stopped` 及 Failed 状态。启动每一步可回滚，部分绑定成功不等于 Ready；重试检查完整状态。停机先撤 readiness、停止新受理，再在期限内收束提交/任务/通知，最后关闭执行域；返回已完成与待恢复工作，不将 writer 排空等价于业务收束。
 
-liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。
+liveness、readiness 与管理诊断分开，暴露持久级别、写权、恢复状态和降级原因。指标至少包括 offered/admitted/terminal、各阶段等待/延迟、在途字节/额度、拒绝原因、事务/刷盘、复制与确认水位、任务滞后、配置生效、备份年龄和 drain 时长。trace 关联命令、流、任务、迁移及配置修订；不把高基数实体 ID 直接做通用指标标签。当前实现（§8.1.24）：`oly-server` 暴露 `GET /v1/metrics`（含后台 worker 诊断计数与降级读数）；`oly-task-worker` 在显式配置 `OLY_TASK_OPS_PORT` 后暴露 `/health/live`、`/health/ready` 与 `/metrics`。指标/Liveness/Readiness 之外的外部抓取、追踪导出、告警路由和统一编排仍待接线。
 
 ### 8.4 逻辑恢复边界（已验证）
 
