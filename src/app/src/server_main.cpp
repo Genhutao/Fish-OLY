@@ -9,6 +9,7 @@
 #include <oly/api/cell_gateway.hpp>
 #include <oly/app/cell_service_gateway.hpp>
 #include <oly/app/cell_pricing.hpp>
+#include <oly/app/cell_text_task_config.hpp>
 #if defined(OLY_HAS_BUDGET_WORKER)
 #include <oly/app/budget_expiry_worker.hpp>
 #endif
@@ -105,7 +106,10 @@ const char* configured_cell_dsn() {
              "OLY_CELL_CLIENT_QUERY_TIMEOUT_MS", "OLY_CELL_POOL_SIZE", "OLY_CELL_POOL_ACQUIRE_TIMEOUT_MS",
              "OLY_CELL_MAX_APPEND_ATTEMPTS", "OLY_CELL_RECEIPT_RETENTION_MS", "OLY_CELL_BOOTSTRAP",
              "OLY_CELL_REQUIRE_ADMISSION_QUOTA", "OLY_CELL_KEY_REFERENCE", "OLY_CELL_IO_THREADS",
-             "OLY_CELL_PRICING_FILE", "OLY_MEMORY_DSN", "OLY_MEMORY_POOL_SIZE",
+             "OLY_CELL_PRICING_FILE", "OLY_TEXT_TASK_PROVIDER", "OLY_TEXT_TASK_MODEL",
+             "OLY_TEXT_TASK_CONFIG_VERSION", "OLY_TEXT_TASK_MAX_OUTPUT_BYTES",
+             "OLY_TEXT_TASK_PARTITION",
+             "OLY_MEMORY_DSN", "OLY_MEMORY_POOL_SIZE",
              "OLY_BUDGET_DSN", "OLY_BUDGET_POOL_SIZE",
              "OLY_TIMELINE_DSN", "OLY_TIMELINE_POOL_SIZE",
              "OLY_DIRECTOR_DSN", "OLY_DIRECTOR_POOL_SIZE",
@@ -250,6 +254,24 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port,
     options.receipt_retention_ms = static_cast<std::int64_t>(
         size_from_env("OLY_CELL_RECEIPT_RETENTION_MS", 7ull * 24 * 3600 * 1000,
                       1, 365ull * 24 * 3600 * 1000));
+    const auto text_task = app::cell_text_task::parse_config(
+        [](const std::string_view name) -> std::optional<std::string_view> {
+            const std::string key{name};
+            const char* const value = std::getenv(key.c_str());
+            if (value == nullptr) return std::nullopt;
+            return std::string_view{value};
+        },
+        options.receipt_retention_ms);
+    if (!text_task) {
+        app::startup::reject(text_task.error().code, text_task.error().message);
+    }
+    if (text_task->enabled) {
+        options.text_task_provider = text_task->provider;
+        options.text_task_model = text_task->model;
+        options.text_task_config_version = text_task->config_version;
+        options.max_output_bytes_limit = text_task->max_output_bytes;
+        options.text_task_partition = text_task->partition;
+    }
     // Provisioning is explicit: normal production composition must not let create-stream
     // invent partition ownership or issuer material.
     options.bootstrap_authority = app::startup::bool_or_default(
@@ -412,6 +434,16 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port,
     cfg.cell.owner_epoch = static_cast<std::int64_t>(epoch);
     cfg.cell.io_threads = static_cast<std::uint32_t>(
         size_from_env("OLY_CELL_IO_THREADS", 2, 1, 64));
+    if (text_task->enabled) {
+        const auto partition = text_task->partition
+                                   ? std::to_string(text_task->partition->value)
+                                   : std::string{"any"};
+        OLY_LOG_INFO(app,
+                     "cell text task acceptance enabled provider={} model={} "
+                     "config_version={} partition={} max_output_bytes={}",
+                     text_task->provider, text_task->model, text_task->config_version,
+                     partition, text_task->max_output_bytes);
+    }
 }
 #else
 void configure_cell(api::ServerConfig& cfg, const std::uint16_t port) {
