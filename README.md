@@ -146,6 +146,8 @@ Cell 存储预算与连接池：`PostgresStoreOptions.pool_size` 为 1..64（默
 
 订阅/权益后台自动对账线程同样为显式 opt-in：`OLY_ENTITLEMENT_RECONCILE_ACTOR`（非 nil principal ULID）设置时启用（需同时配置 `OLY_ENTITLEMENT_DSN`、`OLY_BUDGET_DSN` 与合法 `OLY_CELL_TENANT`，且 `oly-server` 配置了 Cell 后端）；可选 `OLY_ENTITLEMENT_RECONCILE_LIMIT`（默认 8，1..32）、`OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS`（默认 1000，1..3600000）与 `OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED`（0/1，默认 0）控制单批上限、周期与是否重置 blocked 行重试；未显式设置时 worker 关闭，线程预算表登记 `entitlement_worker`。
 
+后台收敛告警与就绪：预算到期/权益对账 worker 提供线程安全 `diagnostics()`（累计 ticks/各类计数与 last 快照，`degraded()` 只看最后一次硬失败）与纯告警分类（`budget.expiry_scan_failed|item_failed|unknown`、`entitlement.reconcile_failed|blocked|unknown`），降级 tick 以固定原因码 WARN 输出；`TaskStorageWorker` 期限收束对 `reconciliation_marked>0` 与未知/拒绝结果同样输出固定原因码 WARN（`cell.command_expiry_rejected|unknown`），`oly-task-worker` 默认启用期限收束即生效。`api::ServerConfig::readiness_probes` 可装配非阻塞就绪探针；`GET /v1/health/ready` 返回 `{check, ok, scope, components:[{name, ok, reason?}], write_block_reason?}`，其中 `local`/`write_lease` 与 `oly-server` 装配的 `budget_expiry_worker`/`entitlement_reconcile_worker` 探针共同决定 200/503，`/v1/health/live` 保持独立。
+
 迁移 0012 后，可用下方的 `oly-provision` 按 `(tenant_id, partition_id, principal_id)` 发放 `oly_cell.admission_accounts`。已有账户即按未完成命令数计量，`OLY_CELL_REQUIRE_ADMISSION_QUOTA` 只控制是否允许无账户受理。满额返回 HTTP 429，严格模式缺账户返回 503。历史未计量的回执不追溯扣减，启用前须排空写入并检查既有积压。发放工具不提供删除操作；迁移 0015 后可通过 `schema: 2` 在线调额或将账户标记 `retired`（见下方“受控权威发放”）。
 
 迁移 0013 后重新打开连接池。同步建流在同一事务中直接写入终态回执和 inbox，数据库以受理时刻作为完成时刻。即使账户上限为零或已满，建流也不占用积压额度。普通 `admit` 即使使用同名操作仍受限。旧连接和旧版本适配器继续使用先受理再提交的路径。
