@@ -63,32 +63,36 @@ TEST_CASE("startup quota numbers reject partial values and nonfinite numbers", "
     }
 }
 
-TEST_CASE("startup defaults cannot bootstrap the demo world", "[unit][startup]") {
+TEST_CASE("startup defaults to production mode without demo bootstrap",
+          "[unit][startup]") {
     const auto options = parse_options({});
     REQUIRE_FALSE(options.demo);
     REQUIRE(options.port == 8080);
     REQUIRE(options.root_dir == "data");
-    REQUIRE_THROWS_AS(require_supported_mode(options), std::invalid_argument);
     REQUIRE_FALSE(parse_options({}, "0").demo);
-    REQUIRE_THROWS_AS(require_supported_mode(parse_options({}, "0")), std::invalid_argument);
+    const std::array explicit_production{std::string_view{"--production"}};
+    REQUIRE_FALSE(parse_options(explicit_production).demo);
+    REQUIRE_FALSE(parse_options(explicit_production, "0").demo);
     const std::array legacy{std::string_view{"8080"}, std::string_view{"old-data"}};
-    REQUIRE_THROWS_AS(require_supported_mode(parse_options(legacy)), std::invalid_argument);
+    const auto positional = parse_options(legacy);
+    REQUIRE_FALSE(positional.demo);
+    REQUIRE(positional.port == 8080);
+    REQUIRE(positional.root_dir == "old-data");
 }
 
-TEST_CASE("startup demo opt in preserves legacy positional arguments", "[unit][startup]") {
+TEST_CASE("startup demo opt in preserves legacy positional arguments",
+          "[unit][startup]") {
     const std::array args{std::string_view{"--demo"}, std::string_view{"8081"},
                           std::string_view{"demo-data"}};
     const auto options = parse_options(args);
     REQUIRE(options.demo);
     REQUIRE(options.port == 8081);
     REQUIRE(options.root_dir == "demo-data");
-    REQUIRE_NOTHROW(require_supported_mode(options));
     const std::array legacy{std::string_view{"0"}, std::string_view{"old-data"}};
     const auto from_env = parse_options(legacy, "1");
     REQUIRE(from_env.demo);
     REQUIRE(from_env.port == 0);
     REQUIRE(from_env.root_dir == "old-data");
-    REQUIRE_NOTHROW(require_supported_mode(from_env));
     const std::array trailing{std::string_view{"8080"}, std::string_view{"data"},
                               std::string_view{"--demo"}};
     REQUIRE(parse_options(trailing).demo);
@@ -96,14 +100,22 @@ TEST_CASE("startup demo opt in preserves legacy positional arguments", "[unit][s
     REQUIRE_THROWS_AS(parse_options(args, "0"), std::invalid_argument);
 }
 
-TEST_CASE("startup rejects invalid demo selectors and arguments", "[unit][startup]") {
+TEST_CASE("startup rejects invalid mode selectors and arguments", "[unit][startup]") {
     for (const auto value : {"", "true", "01", "2", "-1", "1tail", " 1", "1 "}) {
         INFO(value);
         REQUIRE_THROWS_AS(parse_options({}, value), std::invalid_argument);
     }
     const std::array duplicate{std::string_view{"--demo"}, std::string_view{"--demo"}};
     REQUIRE_THROWS_AS(parse_options(duplicate), std::invalid_argument);
-    const std::array unknown{std::string_view{"--production"}};
+    const std::array duplicate_prod{std::string_view{"--production"},
+                                    std::string_view{"--production"}};
+    REQUIRE_THROWS_AS(parse_options(duplicate_prod), std::invalid_argument);
+    const std::array both{std::string_view{"--demo"}, std::string_view{"--production"}};
+    REQUIRE_THROWS_AS(parse_options(both), std::invalid_argument);
+    const std::array production{std::string_view{"--production"}};
+    REQUIRE_THROWS_AS(parse_options(production, "1"), std::invalid_argument);
+    REQUIRE_THROWS_AS(parse_options(production, "true"), std::invalid_argument);
+    const std::array unknown{std::string_view{"--production-mode"}};
     REQUIRE_THROWS_AS(parse_options(unknown), std::invalid_argument);
     const std::array extra{std::string_view{"80"}, std::string_view{"data"}, std::string_view{"extra"}};
     REQUIRE_THROWS_AS(parse_options(extra), std::invalid_argument);

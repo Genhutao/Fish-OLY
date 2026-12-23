@@ -15424,6 +15424,49 @@ Result<uint16_t> Server::start() {
             return unexpected(active.error());
         }
     }
+
+    // Production bootstrap: an explicit platform owner must exist before the identity
+    // table freezes. Fresh storage receives a durable AddPrincipal mutation; existing
+    // storage that does not contain the configured owner fails closed rather than
+    // handing prior identities/sessions to a new owner. Run after shared journal
+    // activation so the durable identity write has a live target.
+    if (cfg_.bootstrap_platform_owner) {
+        if (!cfg_.platform_owner.has_value() || cfg_.platform_owner->is_nil()) {
+            impl_->acceptor.reset();
+            return unexpected(err("api.platform_owner_missing",
+                                  "platform_owner is required when bootstrap_platform_owner is set"));
+        }
+        const auto owner = *cfg_.platform_owner;
+        const auto* existing = registry_.principal(owner);
+        if (existing == nullptr) {
+            if (registry_.principal_count() != 0 || registry_.session_count() != 0) {
+                impl_->acceptor.reset();
+                return unexpected(err("identity.platform_owner_missing",
+                                      "configured platform owner is absent from existing identity state"));
+            }
+            domain::Principal principal;
+            principal.id = owner;
+            principal.owner = owner;
+            principal.kind = domain::PrincipalKind::User;
+            const auto encoded =
+                identity::encode_mutation(identity::AddPrincipalCmd{principal});
+            if (!persist_identity_event(encoded)) {
+                impl_->acceptor.reset();
+                return unexpected(err("identity.platform_owner_persist_failed",
+                                      "cannot persist initial platform owner"));
+            }
+            if (auto added = registry_.add_principal(std::move(principal)); !added) {
+                impl_->acceptor.reset();
+                return unexpected(added.error());
+            }
+        } else if (existing->kind != domain::PrincipalKind::User) {
+            impl_->acceptor.reset();
+            return unexpected(err("identity.platform_owner_invalid",
+                                  "configured platform owner must be a human principal"));
+        }
+        identity_->publish_now();
+    }
+
     const auto bound_port = impl_->acceptor->local_endpoint(ec).port();
     if (ec) return unexpected(err("api:bind", ec.message()));
 

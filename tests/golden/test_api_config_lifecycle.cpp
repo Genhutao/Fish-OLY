@@ -308,6 +308,76 @@ TEST_CASE("API health readiness aggregates assembled probes", "[golden][api][lif
     CHECK(after.components[0].reason == "api.stopped");
 }
 
+TEST_CASE("API bootstraps an explicit platform owner only on empty identity state",
+          "[golden][api][lifecycle][bootstrap]") {
+    TempRoot root;
+    auto cfg = root.config();
+    cfg.bootstrap_platform_owner = true;
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    CHECK(server.registry().principal(*cfg.platform_owner) == nullptr);
+    const auto port = server.start();
+    REQUIRE(port.has_value());
+    REQUIRE(server.registry().principal(*cfg.platform_owner) != nullptr);
+
+    // The pre-shared bootstrap token only mints the initial owner token; it is not a
+    // general bearer credential.
+    CHECK(request(*port, http::verb::get, "/v1/health/live", {}, cfg.bootstrap_token)
+              .result_int() == 401);
+    auto minted = request(*port, http::verb::post, "/v1/auth/tokens",
+                          R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                          cfg.bootstrap_token);
+    REQUIRE(minted.result_int() == 200);
+    const auto token = json::value_to<std::string>(json::parse(minted.body()).at("token"));
+    CHECK(request(*port, http::verb::get, "/v1/health/live", {}, token).result_int() == 200);
+    CHECK(request(*port, http::verb::get, "/v1/health/ready", {}, token).result_int() == 200);
+    CHECK(request(*port, http::verb::get, "/v1/health/ready", {}, "dev-root").result_int() == 401);
+    server.stop();
+
+    // The same bootstrap path works with the shared session journal assembled.
+    TempRoot journal_root;
+    auto journal_cfg = journal_root.config();
+    journal_cfg.shared_session_journal = true;
+    journal_cfg.durable_message_receipts = true;
+    journal_cfg.bootstrap_platform_owner = true;
+    {
+        auto journal_made = Server::create(journal_cfg);
+        REQUIRE(journal_made.has_value());
+        auto& journal_server = **journal_made;
+        const auto journal_port = journal_server.start();
+        REQUIRE(journal_port.has_value());
+        auto journal_minted = request(*journal_port, http::verb::post, "/v1/auth/tokens",
+                                      R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                                      journal_cfg.bootstrap_token);
+        CHECK(journal_minted.result_int() == 200);
+        journal_server.stop();
+    }
+    auto journal_restart = Server::create(journal_cfg);
+    REQUIRE(journal_restart.has_value());
+    auto& journal_reopened = **journal_restart;
+    const auto journal_port2 = journal_reopened.start();
+    REQUIRE(journal_port2.has_value());
+    CHECK(journal_reopened.registry().principal(*journal_cfg.platform_owner) != nullptr);
+    journal_reopened.stop();
+
+    // Existing identity state without the configured owner fails closed instead of
+    // attaching prior work to a new owner.
+    TempRoot foreign_root;
+    auto foreign_cfg = foreign_root.config();
+    foreign_cfg.bootstrap_platform_owner = true;
+    auto foreign = Server::create(foreign_cfg);
+    REQUIRE(foreign.has_value());
+    auto& foreign_server = **foreign;
+    oly::domain::Principal other;
+    other.id = other.owner =
+        oly::PrincipalId::from_bytes(oly::UlidFactory{}.next().bytes());
+    REQUIRE(foreign_server.registry().add_principal(other).has_value());
+    const auto failed = foreign_server.start();
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().code == "identity.platform_owner_missing");
+}
+
 TEST_CASE("API metrics export bounded prometheus text behind owner admin scope",
           "[golden][api][lifecycle][metrics]") {
     TempRoot root;

@@ -84,6 +84,7 @@ add_executable(oly_tests
     unit/test_values_mapping.cpp
     unit/test_event_projection.cpp
     unit/test_startup_config.cpp
+    unit/test_server_bootstrap_config.cpp
     unit/test_task_worker_config.cpp
     unit/test_cell_text_task_config.cpp
     unit/test_commit_batch_codec.cpp

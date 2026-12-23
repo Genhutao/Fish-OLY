@@ -229,6 +229,11 @@ struct ServerConfig {
     // 平台配置Owner：热调是平台级动作，不挂在任何会话上。在正式世界级授权面
     // 落地前，显式指定引导 root 为唯一持有者（不靠"随便哪个会话的 Owner"兜底）。
     std::optional<domain::PrincipalId> platform_owner{};
+    // Production bootstrap: ensure the configured platform owner exists as a human
+    // principal before the identity table freezes. Fresh storage gets one durable
+    // AddPrincipal mutation; non-empty storage must already contain that principal
+    // (mismatched owner material fails closed instead of acquiring prior state).
+    bool bootstrap_platform_owner = false;
     // 归档（M2 开放·归档层）：目录空 = 关闭。启用时装配文件 sink + 归档线
     // （预算表 archive=1），只镜像**已持久收口**的前缀（durable 游标），
     // 不在写/恢复关键路径上。PG sink 是同一接口的换型实现。

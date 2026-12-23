@@ -3,6 +3,7 @@
 // Ctrl+C 先 quiesce 再停池，保留优雅停机的快照与在途批落盘。
 #include <oly/api/server.hpp>
 #include <oly/app/budget.hpp>
+#include <oly/app/server_bootstrap_config.hpp>
 #include <oly/app/startup_config.hpp>
 
 #if defined(OLY_HAS_CELL_SVC)
@@ -124,6 +125,49 @@ const char* configured_cell_dsn() {
         }
     }
     return nullptr;
+}
+
+struct ProductionConfig {
+    PrincipalId platform_owner;
+    std::string bootstrap_token;
+};
+
+// Production prerequisites are checked before log threads, directory creation or
+// Server construction. The bootstrap token value is never echoed in errors/logs.
+ProductionConfig load_production_config() {
+    const char* dsn = std::getenv("OLY_CELL_DSN");
+    if (dsn == nullptr || *dsn == '\0') {
+        app::startup::reject("OLY_CELL_DSN",
+                             "is required in production mode (PostgreSQL cell backend)");
+    }
+    if (app::startup::bool_or_default("OLY_CELL_BOOTSTRAP",
+                                      std::getenv("OLY_CELL_BOOTSTRAP"))) {
+        app::startup::reject(
+            "OLY_CELL_BOOTSTRAP",
+            "must be 0 in production mode; provision partition owners explicitly");
+    }
+    const char* llm_host = std::getenv("OLY_LLM_HOST");
+    if (llm_host == nullptr || *llm_host == '\0') {
+        app::startup::reject(
+            "OLY_LLM_HOST",
+            "is required in production mode (FakeProvider is demo-only)");
+    }
+    const auto lookup = [](const std::string_view name) -> std::optional<std::string_view> {
+        const std::string key{name};
+        const char* const value = std::getenv(key.c_str());
+        if (value == nullptr) return std::nullopt;
+        return std::string_view{value};
+    };
+    const auto owner = app::server_bootstrap::parse_platform_owner(lookup);
+    if (!owner) app::startup::reject(owner.error().code, owner.error().message);
+    const char* token_file = std::getenv("OLY_API_BOOTSTRAP_TOKEN_FILE");
+    if (token_file == nullptr || *token_file == '\0') {
+        app::startup::reject("OLY_API_BOOTSTRAP_TOKEN_FILE",
+                             "is required in production mode");
+    }
+    auto token = app::server_bootstrap::load_bootstrap_token_file(token_file);
+    if (!token) app::startup::reject(token.error().code, token.error().message);
+    return ProductionConfig{*owner, std::move(*token)};
 }
 
 #if defined(OLY_HAS_CELL_SVC)
@@ -563,21 +607,27 @@ int run_server(const int argc, char** argv) {
     const auto options = app::startup::parse_options(args, std::getenv("OLY_DEMO"));
     if (options.help) {
         std::fputs(
-            "usage: oly-server [--demo] [port [root]]\n"
+            "usage: oly-server [--demo|--production] [port [root]]\n"
             "       OLY_DEMO=1 oly-server [port [root]]\n"
-            "Current entry supports demo only; production assembly is pending N1.\n"
+            "Production is the default: requires OLY_CELL_DSN, OLY_PLATFORM_OWNER,\n"
+            "OLY_API_BOOTSTRAP_TOKEN_FILE and OLY_LLM_HOST; installs no sample world,\n"
+            "fixed identities or development token.\n"
             "Demo enables fixed identities, token dev-root, a sample world and,\n"
             "unless OLY_LLM_HOST is set, FakeProvider. Never use demo for production.\n"
-            "OLY_DEMO accepts only 0 or 1; --demo conflicts with OLY_DEMO=0.\n"
+            "OLY_DEMO accepts only 0 or 1; --demo conflicts with OLY_DEMO=0 and\n"
+            "--production; --production conflicts with --demo/OLY_DEMO=1.\n"
             "Defaults: port=8080 (0 selects an ephemeral port), root=data.\n"
             "Upgrade: oly-server 8080 data -> oly-server --demo 8080 data.\n", stdout);
         return 0;
     }
-    app::startup::require_supported_mode(options);
+    std::optional<ProductionConfig> production;
+    if (!options.demo) production = load_production_config();
     const auto port = options.port;
     const std::filesystem::path root_dir{options.root_dir};
-    std::fputs("DEMO mode: fixed identities/token and sample world enabled; not for production.\n",
-               stderr);
+    if (options.demo) {
+        std::fputs("DEMO mode: fixed identities/token and sample world enabled; not for production.\n",
+                   stderr);
+    }
 
     // 观测面：日志级别随环境装载
     // 日志队列与限速窗（L4 剩余项）：默认值与 log.cpp 常量一致，部署期可调。
@@ -642,8 +692,15 @@ int run_server(const int argc, char** argv) {
     const bool receipt_timing = app::startup::bool_or_default(
         "OLY_RECEIPT_TIMING", std::getenv("OLY_RECEIPT_TIMING"));
     cfg.receipt_timing = cfg.durable_message_receipts && receipt_timing;
-    // R19 平台配置 Owner：引导 root（无世界级授权面前的显式持有者）
-    cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    // R19 平台配置 Owner：demo 固定引导 root；生产使用显式配置的 owner，并在
+    // Server::start() 中作为人类主体持久引导（不存在的既有身份状态 fail closed）。
+    if (options.demo) {
+        cfg.platform_owner = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    } else {
+        cfg.platform_owner = production->platform_owner;
+        cfg.bootstrap_platform_owner = true;
+        cfg.bootstrap_token = production->bootstrap_token;
+    }
     // 部署期定容（docs/04-engineering.md L4）：默认仍为 2/2/100ms，可按 CPU 与负载调优。
     cfg.session_loops = size_from_env("OLY_SESSION_LOOPS", 2, 1, 256);
     cfg.api_io_threads = size_from_env("OLY_API_IO_THREADS", 2, 1, 256);
@@ -1210,6 +1267,9 @@ int run_server(const int argc, char** argv) {
         }
         provider = std::move(*p);
         llm_io_threads = io_threads;
+    } else if (!options.demo) {
+        app::startup::reject("OLY_LLM_HOST",
+                             "is required in production mode (FakeProvider is demo-only)");
     } else {
         provider = std::make_unique<gateway::FakeProvider>(
             std::vector<std::string>{"（千鹤抬眼，桂影落在她袖口）…你来了。",
@@ -1264,119 +1324,122 @@ int run_server(const int argc, char** argv) {
     };
     s.set_autonomy_factory(make_driver);
 
-    // 引导世界：根用户 + 角色 + 单会话
-    const auto root_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
-    const auto persona_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
-    {
-        domain::Principal r;
-        r.id = r.owner = root_pid;
-        (void)s.registry().add_principal(r);
-        domain::Principal a;
-        a.id = persona_pid;
-        a.kind = domain::PrincipalKind::Persona;
-        a.owner = root_pid;
-        (void)s.registry().add_principal(a);
-        (void)s.registry().add_persona(persona_pid, root_pid, domain::CardBody{"苍月千鹤", "锚", ""});
-
-    }
-
-    auto& host = s.bootstrap_host();
-
-    // 世界标识（稳定 sid 是"能恢复"的前提）：每次启动都新生成 ULID，等于把上次的
-    // 会话变成永远找不到的孤儿——段存储里躺着历史，注册表却没有这个 id。
-    // 所以 sid 落到 <root>/world.txt：有则复用，无则生成。换世界才删这个文件。
     SessionId sid{};
-    bool sid_known = false;
-    {
-        std::ifstream in(root_dir / "world.txt");
-        std::string text;
-        if (in && std::getline(in, text) && !text.empty()) {
-            if (auto p = SessionId::from_string(text); p.has_value()) {
-                sid = *p;
-                sid_known = true;
+    if (options.demo) {
+        // Demo bootstrap only: explicit opt-in installs fixed identities, sample world and dev token.
+        const auto root_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+        const auto persona_pid = PrincipalId::from_string("01ARZ3NDEKTSV4RRFFQ69G5FBW").value();
+        {
+            domain::Principal r;
+            r.id = r.owner = root_pid;
+            (void)s.registry().add_principal(r);
+            domain::Principal a;
+            a.id = persona_pid;
+            a.kind = domain::PrincipalKind::Persona;
+            a.owner = root_pid;
+            (void)s.registry().add_principal(a);
+            (void)s.registry().add_persona(persona_pid, root_pid, domain::CardBody{"苍月千鹤", "锚", ""});
+
+        }
+
+        auto& host = s.bootstrap_host();
+
+        // 世界标识（稳定 sid 是"能恢复"的前提）：每次启动都新生成 ULID，等于把上次的
+        // 会话变成永远找不到的孤儿——段存储里躺着历史，注册表却没有这个 id。
+        // 所以 sid 落到 <root>/world.txt：有则复用，无则生成。换世界才删这个文件。
+        bool sid_known = false;
+        {
+            std::ifstream in(root_dir / "world.txt");
+            std::string text;
+            if (in && std::getline(in, text) && !text.empty()) {
+                if (auto p = SessionId::from_string(text); p.has_value()) {
+                    sid = *p;
+                    sid_known = true;
+                }
             }
         }
-    }
-    if ((cfg.shared_session_journal || cfg.grouped_session_segments) &&
-        (!sid_known || sid.is_nil())) {
-        std::error_code ec;
-        if (shared_reopen || grouped_reopen || std::filesystem::exists(root_dir / "world.txt", ec) ||
-            ec) {
-            std::fprintf(stderr, "session journal requires a valid world.txt to reopen\n");
+        if ((cfg.shared_session_journal || cfg.grouped_session_segments) &&
+            (!sid_known || sid.is_nil())) {
+            std::error_code ec;
+            if (shared_reopen || grouped_reopen || std::filesystem::exists(root_dir / "world.txt", ec) ||
+                ec) {
+                std::fprintf(stderr, "session journal requires a valid world.txt to reopen\n");
+                return 1;
+            }
+            sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+            // Choose the world ID before writing its genesis. Never replace the ID of a prior journal.
+            std::ofstream out(root_dir / "world.txt");
+            out << sid.str() << '\n';
+            out.close();
+            if (!out) {
+                std::fprintf(stderr, "cannot write session journal world.txt\n");
+                return 1;
+            }
+            sid_known = true;
+        }
+        if (!sid_known) sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+
+        // 注册表是域态唯一源：落 canon/成员必须在恢复**之前**（recover 只回放事实流，
+        // 不写注册表里的世界设定）。
+        {
+            domain::Session sess;
+            sess.id = sid;
+            sess.owner = root_pid;
+            sess.canon = "月下庭院：青石铺地，桂影婆娑。";
+            sess.members.push_back(domain::Member{root_pid, domain::SessionRole::Owner, 0});
+            sess.members.push_back(domain::Member{persona_pid, domain::SessionRole::Member, 0});
+            (void)s.registry().create_session(sess);
+        }
+        // D0：分片持有权威注册表引用，镜像灌入已移除（镜像 = 第二真相源）。
+        // 所有引导写入（主体/角色/会话）完成后发布一版快照——否则快照缺会话，
+        // 权限裁决又会退回注册表兜底。冻结由 Server::start() 在引导之后执行。
+        s.identity_shard().publish_now();
+
+        // 有历史段 → 恢复（快照 + 补重放）；否则新建。二者只能选一个：对已有段再
+        // create 会重复写 session.created，seq 与投影立刻错位。
+        const bool resumable = cfg.shared_session_journal
+                                   ? shared_reopen
+                                   : cfg.grouped_session_segments
+                                         ? grouped_reopen
+                                         : std::filesystem::exists(cfg.store_root / sid.str());
+        auto opened = cfg.grouped_session_segments
+                          ? host.open_session(sid, 0)
+                          : resumable ? host.recover_session(sid, 0)
+                          : cfg.shared_session_journal ? host.open_session(sid, 0)
+                                                       : host.create_session(sid, 0);
+        if (!opened.has_value()) {
+            std::fprintf(stderr, "session open failed (%s): %s / %s\n",
+                         resumable ? "resume" : "fresh", opened.error().code.c_str(),
+                         opened.error().message.c_str());
             return 1;
         }
-        sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
-        // Choose the world ID before writing its genesis. Never replace the ID of a prior journal.
-        std::ofstream out(root_dir / "world.txt");
-        out << sid.str() << '\n';
-        out.close();
-        if (!out) {
-            std::fprintf(stderr, "cannot write session journal world.txt\n");
-            return 1;
+        if (!sid_known) {
+            std::error_code ec;
+            std::filesystem::create_directories(root_dir, ec);
+            std::ofstream out(root_dir / "world.txt", std::ios::trunc);
+            out << sid.str() << "\n";
         }
-        sid_known = true;
-    }
-    if (!sid_known) sid = SessionId::from_bytes(UlidFactory{}.next().bytes());
+        OLY_LOG_INFO(app, "world session={} mode={}", sid.str(),
+                     resumable ? "resume" : "fresh");
+        s.allow(sid, root_pid);
+        s.auth().register_token("dev-root", root_pid);
 
-    // 注册表是域态唯一源：落 canon/成员必须在恢复**之前**（recover 只回放事实流，
-    // 不写注册表里的世界设定）。
-    {
-        domain::Session sess;
-        sess.id = sid;
-        sess.owner = root_pid;
-        sess.canon = "月下庭院：青石铺地，桂影婆娑。";
-        sess.members.push_back(domain::Member{root_pid, domain::SessionRole::Owner, 0});
-        sess.members.push_back(domain::Member{persona_pid, domain::SessionRole::Member, 0});
-        (void)s.registry().create_session(sess);
-    }
-    // D0：分片持有权威注册表引用，镜像灌入已移除（镜像 = 第二真相源）。
-    // 所有引导写入（主体/角色/会话）完成后发布一版快照——否则快照缺会话，
-    // 权限裁决又会退回注册表兜底。冻结由 Server::start() 在引导之后执行。
-    s.identity_shard().publish_now();
-
-    // 有历史段 → 恢复（快照 + 补重放）；否则新建。二者只能选一个：对已有段再
-    // create 会重复写 session.created，seq 与投影立刻错位。
-    const bool resumable = cfg.shared_session_journal
-                               ? shared_reopen
-                               : cfg.grouped_session_segments
-                                     ? grouped_reopen
-                                     : std::filesystem::exists(cfg.store_root / sid.str());
-    auto opened = cfg.grouped_session_segments
-                      ? host.open_session(sid, 0)
-                      : resumable ? host.recover_session(sid, 0)
-                      : cfg.shared_session_journal ? host.open_session(sid, 0)
-                                                   : host.create_session(sid, 0);
-    if (!opened.has_value()) {
-        std::fprintf(stderr, "session open failed (%s): %s / %s\n",
-                     resumable ? "resume" : "fresh", opened.error().code.c_str(),
-                     opened.error().message.c_str());
-        return 1;
-    }
-    if (!sid_known) {
-        std::error_code ec;
-        std::filesystem::create_directories(root_dir, ec);
-        std::ofstream out(root_dir / "world.txt", std::ios::trunc);
-        out << sid.str() << "\n";
-    }
-    OLY_LOG_INFO(app, "world session={} mode={}", sid.str(),
-                 resumable ? "resume" : "fresh");
-    s.allow(sid, root_pid);
-    s.auth().register_token("dev-root", root_pid);
-
-    // 自治装配（02-runtime.md §06）：段模式在引导期显式挂载；共享模式由
-    // Shard 在启动发现/在线建流激活时按 Persona 成员调用上面注入的工厂。
-    if (!cfg.shared_session_journal && !cfg.grouped_session_segments) {
-        if (!host.attach_autonomy(sid, persona_pid, make_driver(sid, persona_pid))) {
-            OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
+        // 自治装配（02-runtime.md §06）：段模式在引导期显式挂载；共享模式由
+        // Shard 在启动发现/在线建流激活时按 Persona 成员调用上面注入的工厂。
+        if (!cfg.shared_session_journal && !cfg.grouped_session_segments) {
+            if (!host.attach_autonomy(sid, persona_pid, make_driver(sid, persona_pid))) {
+                OLY_LOG_WARN(app, "autonomy attach skipped sid={}", sid.str());
+            }
         }
+        // 跨节点交接（目标侧）：按源侧身份表重建同构驱动。装配物工厂捕获本节点的
+        // gateway/工具宿主/计算池——这些在 Server::create 之后才可用，故装配期注入。
+        // 工厂返回 nullptr = 无法重建 → import 显式拒绝，绝不静默接受"会话活着但没人说话"。
+        s.set_handoff_rebuilder([sid, make_driver](const domain::PrincipalId persona)
+                                    -> std::unique_ptr<session::AutonomyDriver> {
+            return make_driver(sid, persona);
+        });
+
     }
-    // 跨节点交接（目标侧）：按源侧身份表重建同构驱动。装配物工厂捕获本节点的
-    // gateway/工具宿主/计算池——这些在 Server::create 之后才可用，故装配期注入。
-    // 工厂返回 nullptr = 无法重建 → import 显式拒绝，绝不静默接受"会话活着但没人说话"。
-    s.set_handoff_rebuilder([sid, make_driver](const domain::PrincipalId persona)
-                                -> std::unique_ptr<session::AutonomyDriver> {
-        return make_driver(sid, persona);
-    });
 
     // R19 热调：API 线程只投递编译快照，网关状态仍归各自 loop（单写者域不破）。
     s.set_gateway_config_sink([&gw_domain](auto cfg) {
@@ -1434,15 +1497,28 @@ int run_server(const int argc, char** argv) {
                      static_cast<unsigned>(cfg.replica_listen_port),
                      cfg.replica_root.string(), cfg.replica_interval_ms);
     }
-    OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} session={} token=dev-root "
-                       "receipt_dispatch={} timing={} tick_ms={} coalesce_ms={} session_store={}",
-                 static_cast<unsigned>(*actual), sid.str(),
-                 !cfg.durable_message_receipts ? "off" : (cfg.receipt_ready_dispatch ? "ready" : "beat"),
-                 static_cast<int>(cfg.receipt_timing), cfg.tick_period_ms,
-                 cfg.effective_writer_coalesce_ms(),
-                 cfg.shared_session_journal ? "shared"
-                 : cfg.grouped_session_segments ? "grouped"
-                                                : "segments");
+    if (options.demo) {
+        OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} mode=demo session={} token=dev-root "
+                           "receipt_dispatch={} timing={} tick_ms={} coalesce_ms={} session_store={}",
+                     static_cast<unsigned>(*actual), sid.str(),
+                     !cfg.durable_message_receipts ? "off" : (cfg.receipt_ready_dispatch ? "ready" : "beat"),
+                     static_cast<int>(cfg.receipt_timing), cfg.tick_period_ms,
+                     cfg.effective_writer_coalesce_ms(),
+                     cfg.shared_session_journal ? "shared"
+                     : cfg.grouped_session_segments ? "grouped"
+                                                    : "segments");
+    } else {
+        OLY_LOG_INFO(app, "app listening addr=127.0.0.1 port={} mode=production platform_owner={} "
+                           "auth=bootstrap-token receipt_dispatch={} timing={} tick_ms={} coalesce_ms={} "
+                           "session_store={}",
+                     static_cast<unsigned>(*actual), cfg.platform_owner->str(),
+                     !cfg.durable_message_receipts ? "off" : (cfg.receipt_ready_dispatch ? "ready" : "beat"),
+                     static_cast<int>(cfg.receipt_timing), cfg.tick_period_ms,
+                     cfg.effective_writer_coalesce_ms(),
+                     cfg.shared_session_journal ? "shared"
+                     : cfg.grouped_session_segments ? "grouped"
+                                                    : "segments");
+    }
 
     std::signal(SIGINT, on_stop_signal);
     std::signal(SIGTERM, on_stop_signal);
