@@ -82,7 +82,8 @@ struct Options {
 // --demo or OLY_DEMO=1 selects the demo bootstrap, and --production or OLY_DEMO=0
 // states production explicitly. Contradictory selectors fail instead of guessing.
 [[nodiscard]] inline Options parse_options(const std::span<const std::string_view> args,
-                                           const char* const demo_env = nullptr) {
+                                           const char* const demo_env = nullptr,
+                                           const std::string_view program = "oly-server") {
     Options out;
     out.demo = bool_or_default("OLY_DEMO", demo_env);
     bool demo_flag = false;
@@ -98,8 +99,8 @@ struct Options {
         } else if (arg == "--help" || arg == "-h") {
             out.help = true;
         } else if (arg.starts_with("--")) {
-            reject("argument",
-                   "is unknown; usage: oly-server [--demo|--production] [port [root]]");
+            reject("argument", "is unknown; usage: " + std::string{program} +
+                                   " [--demo|--production] [port [root]]");
         } else if (positional == 0) {
             out.port = parse_port("port", arg, true);
             ++positional;
@@ -108,8 +109,8 @@ struct Options {
             out.root_dir = arg;
             ++positional;
         } else {
-            reject("arguments",
-                   "exceed usage: oly-server [--demo|--production] [port [root]]");
+            reject("arguments", "exceed usage: " + std::string{program} +
+                                    " [--demo|--production] [port [root]]");
         }
     }
     if (demo_flag && production_flag) {

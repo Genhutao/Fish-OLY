@@ -303,7 +303,11 @@ int run(int argc, char** argv) {
         std::move(executor), nullptr, std::move(revalidator_factory));
 
     if (std::signal(SIGINT, on_stop_signal) == SIG_ERR ||
-        std::signal(SIGTERM, on_stop_signal) == SIG_ERR) {
+        std::signal(SIGTERM, on_stop_signal) == SIG_ERR
+#if defined(SIGBREAK)
+        || std::signal(SIGBREAK, on_stop_signal) == SIG_ERR
+#endif
+    ) {
         worker.reset();
         return report_failure("task_worker.start_failed", "Task worker failed to start.");
     }

@@ -87,6 +87,7 @@ add_executable(oly_tests
     unit/test_server_bootstrap_config.cpp
     unit/test_task_worker_config.cpp
     unit/test_cell_text_task_config.cpp
+    unit/test_process_supervisor.cpp
     unit/test_commit_batch_codec.cpp
     unit/test_cell_contract.cpp
     unit/test_command_identity.cpp

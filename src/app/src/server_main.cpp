@@ -1557,6 +1557,10 @@ int run_server(const int argc, char** argv) {
 
     std::signal(SIGINT, on_stop_signal);
     std::signal(SIGTERM, on_stop_signal);
+#if defined(SIGBREAK)
+    // Windows console CTRL_BREAK (sent by oly-supervisor to this process group).
+    std::signal(SIGBREAK, on_stop_signal);
+#endif
     for (;;) {
         if (g_stop_requested.load(std::memory_order_relaxed)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));

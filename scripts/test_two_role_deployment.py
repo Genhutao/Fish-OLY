@@ -7,8 +7,8 @@ Environment (all required for the process test):
   OLY_DEPLOY_SMOKE_DSN      admin loopback DSN ending in `_test`
                             (e.g. postgresql://postgres@127.0.0.1:55432/oly_continuous_test)
   OLY_DEPLOY_SMOKE_PG_BIN   absolute PostgreSQL client bin directory (17+)
-  OLY_DEPLOY_SMOKE_BIN_DIR  absolute directory containing oly-server, oly-task-worker
-                            and oly-provision
+  OLY_DEPLOY_SMOKE_BIN_DIR  absolute directory containing oly-server, oly-task-worker,
+                            oly-supervisor and oly-provision
 
 The test creates a fresh UUID database, applies migrations 1..35, provisions authority
 via `oly-provision`, provisions the least-privilege runtime group role via
@@ -16,8 +16,10 @@ via `oly-provision`, provisions the least-privilege runtime group role via
 membership in that group, and starts the real `oly-server` and `oly-task-worker`
 processes against a loopback OpenAI-compatible stub. It verifies readiness, metrics,
 bootstrap token exchange, signed stream creation, durable text-task closure across the
-two processes, credential/knowledge persistence across a server restart, and cleans up
-its temporary database and roles. It never prints DSNs, keys or tokens.
+two processes, credential/knowledge persistence across a server restart, then launches
+both roles under `oly-supervisor` (worker crash restart, task completion after restart,
+ordered graceful shutdown and fail-fast exit 2 on rejected child configuration), and
+cleans up its temporary database and roles. It never prints DSNs, keys or tokens.
 """
 from __future__ import annotations
 
@@ -25,7 +27,9 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -164,11 +168,13 @@ class ModelStub:
 
 
 class Child:
-    def __init__(self, argv: list[str], env: dict[str, str], cwd: Path, log_path: Path) -> None:
+    def __init__(self, argv: list[str], env: dict[str, str], cwd: Path, log_path: Path,
+                 creationflags: int = 0) -> None:
         self.log_path = log_path
         self._log = open(log_path, 'wb')
         self.proc = subprocess.Popen(argv, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL,
-                                     stdout=self._log, stderr=subprocess.STDOUT)
+                                     stdout=self._log, stderr=subprocess.STDOUT,
+                                     creationflags=creationflags)
         self.argv = argv
 
     def running(self) -> bool:
@@ -273,8 +279,9 @@ class TwoRoleDeployment(unittest.TestCase):
         ext = '.exe' if os.name == 'nt' else ''
         server_exe = str(bin_dir / ('oly-server' + ext))
         worker_exe = str(bin_dir / ('oly-task-worker' + ext))
+        supervisor_exe = str(bin_dir / ('oly-supervisor' + ext))
         provision_exe = str(bin_dir / ('oly-provision' + ext))
-        for path in (server_exe, worker_exe, provision_exe):
+        for path in (server_exe, worker_exe, supervisor_exe, provision_exe):
             self.assertTrue(Path(path).is_file(), path)
 
         conn = pg.connection(admin_dsn, 'oly_continuous_test')
@@ -559,8 +566,128 @@ class TwoRoleDeployment(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'oly_task_worker_pump_duration_seconds_count', raw)
 
+        # ── 7. Unified supervisor: both roles, crash restart, ordered stop ──
         server.stop()
         worker.stop()
+        sup_server_port = free_port()
+        sup_ops_port = free_port()
+        supervisor_env = dict(server_env)
+        supervisor_env.update({
+            'OLY_CELL_PARTITION': str(partition),
+            'OLY_TASK_OPS_PORT': str(sup_ops_port),
+            'OLY_TASK_PUMP_INTERVAL_MS': '50',
+            'OLY_TASK_MAX_IN_FLIGHT': '2',
+        })
+        new_group = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) if os.name == 'nt' else 0
+        supervisor = Child(
+            [supervisor_exe, '--production', str(sup_server_port), str(data_root)],
+            supervisor_env, workdir, workdir / 'supervisor.log', creationflags=new_group)
+        children.append(supervisor)
+        self.addCleanup(supervisor.stop)
+        wait_tcp(sup_server_port, 30, 'supervisor server listener')
+        wait_http(sup_ops_port, '/health/live', lambda s, b: s == 200, 30,
+                  'supervisor worker live')
+        wait_http(sup_ops_port, '/health/ready', lambda s, b: s == 200, 30,
+                  'supervisor worker ready')
+        wait_http(sup_server_port, '/v1/health/ready', lambda s, b: s == 200, 30,
+                  'supervisor server ready', restarted_token)
+
+        def sup_log() -> str:
+            return supervisor.log_text(65536)
+
+        def worker_pids() -> list[int]:
+            return [int(value) for value in re.findall(
+                r'\[supervisor\] started role=worker pid=(\d+)', sup_log())]
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and len(worker_pids()) < 1:
+            time.sleep(0.05)
+        first_worker_pids = worker_pids()
+        self.assertEqual(len(first_worker_pids), 1, sup_log()[-1500:])
+
+        # Crash the worker hard; the supervisor relaunches it and the task path recovers.
+        os.kill(first_worker_pids[0], signal.SIGTERM)
+        deadline = time.monotonic() + 20
+        restarted_pids: list[int] = []
+        while time.monotonic() < deadline:
+            pids = worker_pids()
+            if len(pids) >= 2 and pids[-1] != first_worker_pids[0]:
+                restarted_pids = pids
+                break
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(restarted_pids), 2, sup_log()[-2000:])
+        self.assertIn('[supervisor] exit role=worker code=', sup_log())
+        wait_http(sup_ops_port, '/health/live', lambda s, b: s == 200, 30,
+                  'restarted supervisor worker live')
+        wait_http(sup_ops_port, '/health/ready', lambda s, b: s == 200, 30,
+                  'restarted supervisor worker ready')
+
+        task2_command = random_ulid(int(time.time() * 1000))
+        status, raw = http_request(
+            sup_server_port, 'POST', f'/v1/cell/streams/{stream}/model-tasks', {
+                'command': task2_command,
+                'prompt': 'after worker restart',
+                'max_output_bytes': 32,
+            }, restarted_token)
+        self.assertEqual(status, 202, raw[:600])
+        second_receipt = json.loads(raw)['receipt']
+        deadline = time.monotonic() + 45
+        second_committed = None
+        while time.monotonic() < deadline:
+            status, raw = http_request(sup_server_port, 'POST', '/v1/cell/receipts',
+                                       second_receipt, restarted_token)
+            if status == 200:
+                probe = json.loads(raw)
+                found = probe.get('receipt', {})
+                if probe.get('state') == 'found' and found.get('state') == 'committed' \
+                        and found.get('result_code') == 'model-text-ok':
+                    second_committed = found
+                    break
+            time.sleep(0.1)
+        self.assertIsNotNone(second_committed,
+                             'task after worker restart did not commit; log tail: '
+                             + sup_log()[-1500:])
+        self.assertEqual(len(stub.requests), 2)
+        self.assertIn(b'after worker restart', stub.requests[1][1])
+
+        # Graceful stop: server is asked to stop before the worker; both drain and exit 0.
+        if os.name == 'nt':
+            supervisor.proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            supervisor.proc.terminate()
+        sup_code = supervisor.proc.wait(timeout=45)
+        sup_text = sup_log()
+        self.assertEqual(sup_code, 0, sup_text[-2000:])
+        self.assertIn('[supervisor] stop role=server', sup_text)
+        self.assertIn('[supervisor] stop role=worker', sup_text)
+        self.assertLess(sup_text.index('[supervisor] stop role=server'),
+                        sup_text.index('[supervisor] stop role=worker'))
+        self.assertIn('[supervisor] finished code=0', sup_text)
+        self.assertNotIn(bootstrap_token, sup_text)
+
+        # ── 8. Supervisor fails fast on rejected config / missing binaries ──
+        bad_root = workdir / 'bad-root'
+        bad = Child([supervisor_exe, '--production', str(free_port()), str(bad_root)],
+                    clean_env({}, pg_bin), workdir, workdir / 'bad-supervisor.log',
+                    creationflags=new_group)
+        children.append(bad)
+        self.addCleanup(bad.stop)
+        self.assertEqual(bad.proc.wait(timeout=30), 2, bad.log_text(2000))
+        bad_log = bad.log_text(65536)
+        self.assertIn('[supervisor] finished code=2', bad_log)
+        self.assertEqual(bad_log.count('[supervisor] start role=worker'), 1, bad_log[-1000:])
+        self.assertFalse(bad_root.exists())
+
+        empty_dir = workdir / 'empty-bin'
+        empty_dir.mkdir()
+        missing = Child([supervisor_exe, '--production', str(free_port()),
+                         str(workdir / 'missing-root')],
+                        clean_env({'OLY_SUPERVISOR_CHILD_DIR': str(empty_dir)}, pg_bin),
+                        workdir, workdir / 'missing-supervisor.log', creationflags=new_group)
+        children.append(missing)
+        self.addCleanup(missing.stop)
+        self.assertEqual(missing.proc.wait(timeout=20), 2, missing.log_text(2000))
+        self.assertIn('missing child executable oly-server', missing.log_text(4096))
 
 
 if __name__ == '__main__':

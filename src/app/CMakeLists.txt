@@ -105,6 +105,14 @@ target_compile_features(oly PRIVATE cxx_std_20)
 target_compile_definitions(oly PRIVATE OLY_VERSION_STRING="${PROJECT_VERSION}")
 target_link_libraries(oly PRIVATE Oly::core Oly::config Oly::warnings)
 
+# oly-supervisor：单节点双进程（任务 worker + API 服务）生命周期编排入口
+add_executable(oly-supervisor src/supervisor_main.cpp)
+target_compile_features(oly-supervisor PRIVATE cxx_std_20)
+target_link_libraries(oly-supervisor PRIVATE Oly::app Oly::warnings)
+if(MSVC)
+    target_compile_definitions(oly-supervisor PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)
+endif()
+
 # oly-server：REST + WS 入口（api 模块就绪时启用；Boost::json 由 vcpkg 提供）
 find_package(Boost CONFIG QUIET COMPONENTS json)
 if(TARGET Boost::json)
