@@ -333,6 +333,7 @@ def verify(conn, tools, report):
             [32, '0032_timeline_retention'] not in expected or
             [33, '0033_memory_forget'] not in expected or
             [34, '0034_legacy_backlog_drain'] not in expected or
+            [35, '0035_partition_share_lock'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

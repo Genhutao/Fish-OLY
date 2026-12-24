@@ -8,10 +8,11 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-34 OLY cell schema.
+It requires the target database to contain the migration-35 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
-and EXECUTE on existing schema functions. DELETE is granted only on
+and EXECUTE on existing schema functions (including the SECURITY DEFINER
+partition share-lock fence). DELETE is granted only on
 oly_cell.world_owners (owner removal is guarded by its last-owner trigger),
 oly_cell.budget_owners (budget owner removal is guarded by its last-owner
 trigger), oly_cell.scene_presence (scene leave removes the presence row), and the
@@ -202,9 +203,9 @@ DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=34
-                   AND candidate='0034_legacy_backlog_drain') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 34';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=35
+                   AND candidate='0035_partition_share_lock') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 35';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;

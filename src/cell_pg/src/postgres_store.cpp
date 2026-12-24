@@ -1265,9 +1265,11 @@ constexpr const char* kInboxInsertSql =
     "input_schema, canonical_input, generation, claim_until_ms) "
     "VALUES ($1, $2, $3, $4, $5, 'accepted', oly_cell.wall_ms(), 1, $6, 1, NULL)";
 
+// Runtime roles hold only SELECT on oly_cell.partitions, and PostgreSQL requires
+// UPDATE privilege for any row-locking clause. The SECURITY DEFINER function takes
+// the same shared row lock without granting DML on partition ownership rows.
 constexpr const char* kPartitionLockSql =
-    "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions "
-    "WHERE partition_id = $1 FOR SHARE";
+    "SELECT cell_id, owner_epoch, phase FROM oly_cell.partition_share_lock($1)";
 constexpr const char* kPartitionReadSql =
     "SELECT cell_id, owner_epoch, phase::text FROM oly_cell.partitions WHERE partition_id = $1";
 constexpr const char* kStreamLockSql =

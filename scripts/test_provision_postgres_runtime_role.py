@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=34', sql)
-        self.assertIn("candidate='0034_legacy_backlog_drain'", sql)
-        self.assertIn('role provisioning requires migration 34', sql)
+        self.assertIn('version=35', sql)
+        self.assertIn("candidate='0035_partition_share_lock'", sql)
+        self.assertIn('role provisioning requires migration 35', sql)
+        self.assertNotIn('requires migration 34', sql)
         self.assertNotIn('requires migration 33', sql)
         self.assertNotIn('requires migration 31', sql)
         self.assertNotIn('requires migration 28', sql)
@@ -98,7 +99,8 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-34 OLY cell schema', r.__doc__)
+        self.assertIn('migration-35 OLY cell schema', r.__doc__)
+        self.assertIn('partition share-lock fence', r.__doc__)
         self.assertIn('Memory retention policy revisions and forget markers are', r.__doc__)
         self.assertIn('world batch receipts and per-session outcome rows are append-only',
                       r.__doc__)
@@ -664,6 +666,7 @@ UPDATE oly_cell.entitlement_subscriptions SET applied_revision = applied_revisio
 UPDATE oly_cell.entitlement_translations SET status = status WHERE false;
 UPDATE oly_cell.entitlement_role_translations SET status = status WHERE false;
 SELECT count(*) FROM oly_cell.admission_backlog_drain_commands;
+SELECT * FROM oly_cell.partition_share_lock(0);
 """)
             denied = [
                 "INSERT INTO oly_cell.schema_migrations(version,candidate) VALUES (999999,'x');",
