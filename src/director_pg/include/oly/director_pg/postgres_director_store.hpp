@@ -96,6 +96,12 @@ public:
     Result<director::DirectorBatchPage> list_batches(
         const director::ListDirectorBatchesRequest& request) override;
 
+    // ── Autonomy executor run checkpoint (F5++++++) ──────────────────────────
+    Result<director::DirectorAutonomyRun> get_autonomy_run(
+        const director::GetAutonomyRunRequest& request) override;
+    Result<director::DirectorAutonomyRun> save_autonomy_run(
+        const director::SaveAutonomyRunRequest& request) override;
+
 private:
     struct Impl;
     explicit PostgresDirectorStore(std::unique_ptr<Impl> impl);

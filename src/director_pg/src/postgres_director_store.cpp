@@ -1505,6 +1505,61 @@ Result<AckDirectorResult> replay_cursor_ack(Sql& sql, const DirectorTurnScope& l
     return result;
 }
 
+// ── Autonomy executor run checkpoint (F5++++++) ─────────────────────────────
+
+constexpr const char* kAutonomyRunSelect =
+    "SELECT revision, active_turn_id, active_turn_seq, active_turn_created_at_ms, "
+    "active_turn_turns, active_turn_injection_watermark, active_step, step_attempts, "
+    "step_state, step_command, step_error, created_at_ms, updated_at_ms "
+    "FROM oly_cell.director_autonomy_runs "
+    "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3";
+
+Result<DirectorAutonomyRun> parse_autonomy_run_row(PGresult* rows, int row,
+                                                   const DirectorTurnScope& scope) {
+    DirectorAutonomyRun run;
+    run.ledger_scope = scope;
+    run.revision = u64_at(rows, row, 0);
+    if (!null_at(rows, row, 1)) {
+        const auto turn = id_at<DirectorTurnId>(rows, row, 1);
+        if (!turn) return unexpected(storage_corruption("director autonomy turn id"));
+        run.active_turn = *turn;
+    }
+    run.active_turn_seq = u64_at(rows, row, 2);
+    run.active_turn_created_at_ms = i64_at(rows, row, 3);
+    const auto turns = i64_at(rows, row, 4);
+    const auto step = i64_at(rows, row, 6);
+    const auto attempts = i64_at(rows, row, 7);
+    if (turns < 0 || turns > max_director_autonomy_turns || step < 0 ||
+        step > max_director_autonomy_turns || attempts < 0 ||
+        attempts > static_cast<std::int64_t>(max_director_autonomy_attempts)) {
+        return unexpected(storage_corruption("director autonomy bounds"));
+    }
+    run.active_turn_turns = static_cast<std::uint32_t>(turns);
+    run.active_turn_injection_watermark = u64_at(rows, row, 5);
+    run.active_step = static_cast<std::uint32_t>(step);
+    run.step_attempts = static_cast<std::uint32_t>(attempts);
+    const auto state = autonomy_step_state_from_name(text_at(rows, row, 8));
+    if (!state) return unexpected(storage_corruption("director autonomy step state"));
+    run.step_state = *state;
+    if (!null_at(rows, row, 9)) {
+        const auto command = id_at<CommandId>(rows, row, 9);
+        if (!command) return unexpected(storage_corruption("director autonomy step command"));
+        run.step_command = *command;
+    }
+    run.step_error = text_at(rows, row, 10);
+    const auto created = i64_at(rows, row, 11);
+    const auto updated = i64_at(rows, row, 12);
+    if (created < 0 || updated < created) {
+        return unexpected(storage_corruption("director autonomy timestamps"));
+    }
+    run.created_at_ms = created;
+    run.updated_at_ms = updated;
+    if (auto valid = validate_director_autonomy_run(run); !valid) {
+        return unexpected(storage_corruption(valid.error().message));
+    }
+    return run;
+}
+
 } // namespace
 
 // ── Connection pool + implementation ────────────────────────────────────────
@@ -2913,6 +2968,160 @@ struct PostgresDirectorStore::Impl {
             return page;
         });
     }
+
+    // ── Autonomy executor run checkpoint (F5++++++) ─────────────────────────
+
+    Result<DirectorAutonomyRun> get_autonomy_run(const GetAutonomyRunRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorAutonomyRun> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId target_session = request.ledger_scope.session;
+            if (auto world_ok = require_world(sql, scope, false); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, request.reader,
+                                                  world::perm_read_world, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            if (auto present = require_session_exists(sql, scope, target_session); !present) {
+                return unexpected(present.error());
+            }
+            Params params;
+            params.add_id(scope.tenant);
+            params.add_id(scope.world);
+            params.add_id(target_session);
+            auto rows = sql.run(kAutonomyRunSelect, params, "director.autonomy.load");
+            if (!rows) return unexpected(rows.error());
+            if (PQntuples(rows->get()) == 0) {
+                DirectorAutonomyRun idle;
+                idle.ledger_scope = request.ledger_scope;
+                return idle;
+            }
+            if (PQntuples(rows->get()) != 1) {
+                return unexpected(storage_corruption("duplicate director autonomy run"));
+            }
+            return parse_autonomy_run_row(rows->get(), 0, request.ledger_scope);
+        });
+    }
+
+    Result<DirectorAutonomyRun> save_autonomy_run(const SaveAutonomyRunRequest& request) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Sql sql = session(lease->conn);
+        return run_transaction(sql, [&](std::int64_t now) -> Result<DirectorAutonomyRun> {
+            const DirectorScope& scope = request.ledger_scope.scope;
+            const SessionId target_session = request.ledger_scope.session;
+            if (auto world_ok = require_world(sql, scope, true); !world_ok) {
+                return unexpected(world_ok.error());
+            }
+            if (auto allowed = require_permission(sql, scope, request.actor,
+                                                  world::perm_director, now);
+                !allowed) {
+                return unexpected(allowed.error());
+            }
+            // Fixed lock order: world FOR SHARE -> perm_director -> session FOR UPDATE
+            // (serializes with sealing and with every other autonomy save of this
+            // session) -> the run row itself.
+            auto locked = lock_session(sql, scope, target_session, true);
+            if (!locked) return unexpected(locked.error());
+            if (locked->sealed) {
+                return unexpected(err("director.session_sealed",
+                                      "sealed timeline sessions reject director writes"));
+            }
+
+            Params key_params;
+            key_params.add_id(scope.tenant);
+            key_params.add_id(scope.world);
+            key_params.add_id(target_session);
+            auto rows = sql.run(std::string{kAutonomyRunSelect} + " FOR UPDATE",
+                                key_params, "director.autonomy.lock");
+            if (!rows) return unexpected(rows.error());
+            if (PQntuples(rows->get()) > 1) {
+                return unexpected(storage_corruption("duplicate director autonomy run"));
+            }
+            std::optional<DirectorAutonomyRun> existing;
+            if (PQntuples(rows->get()) == 1) {
+                auto parsed = parse_autonomy_run_row(rows->get(), 0, request.ledger_scope);
+                if (!parsed) return unexpected(parsed.error());
+                existing = std::move(*parsed);
+            }
+            const std::uint64_t current_revision = existing ? existing->revision : 0;
+            if (current_revision != request.expected_revision) {
+                return unexpected(err("director.autonomy_conflict",
+                                      "autonomy run revision did not match"));
+            }
+
+            DirectorAutonomyRun next = request.next;
+            next.ledger_scope = request.ledger_scope;
+            next.revision = current_revision + 1;
+            const std::int64_t created = existing ? *existing->created_at_ms : now;
+            std::int64_t updated = existing && *existing->updated_at_ms > now
+                                       ? *existing->updated_at_ms
+                                       : now;
+            next.created_at_ms = created;
+            next.updated_at_ms = updated;
+            if (auto valid = validate_director_autonomy_run(next); !valid) {
+                return unexpected(valid.error());
+            }
+
+            Params values;
+            values.add_u64(next.revision);
+            if (next.active_turn) values.add_raw16(id_bytes_of(*next.active_turn));
+            else values.add_null();
+            values.add_u64(next.active_turn_seq);
+            values.add_i64(next.active_turn_created_at_ms);
+            values.add_i32(static_cast<std::int32_t>(next.active_turn_turns));
+            values.add_u64(next.active_turn_injection_watermark);
+            values.add_i32(static_cast<std::int32_t>(next.active_step));
+            values.add_i32(static_cast<std::int32_t>(next.step_attempts));
+            values.add(autonomy_step_state_name(next.step_state));
+            if (!next.step_command.is_nil()) values.add_raw16(id_bytes_of(next.step_command));
+            else values.add_null();
+            values.add(next.step_error);
+            values.add_i64(updated);
+            values.add_id(scope.tenant);
+            values.add_id(scope.world);
+            values.add_id(target_session);
+
+            if (existing) {
+                values.add_u64(request.expected_revision);
+                auto updated_rows = sql.run(
+                    "UPDATE oly_cell.director_autonomy_runs SET revision = $1, "
+                    "active_turn_id = $2, active_turn_seq = $3, "
+                    "active_turn_created_at_ms = $4, active_turn_turns = $5, "
+                    "active_turn_injection_watermark = $6, active_step = $7, "
+                    "step_attempts = $8, step_state = $9, step_command = $10, "
+                    "step_error = $11, updated_at_ms = $12 "
+                    "WHERE tenant_id = $13 AND world_id = $14 AND session_id = $15 "
+                    "AND revision = $16",
+                    values, "director.autonomy.update");
+                if (!updated_rows) return unexpected(updated_rows.error());
+                if (std::string_view{PQcmdTuples(updated_rows->get())} != "1") {
+                    return unexpected(storage_corruption("director autonomy update missed row"));
+                }
+            } else {
+                values.add_i64(created);
+                auto inserted = sql.run(
+                    "INSERT INTO oly_cell.director_autonomy_runs (revision, active_turn_id, "
+                    "active_turn_seq, active_turn_created_at_ms, active_turn_turns, "
+                    "active_turn_injection_watermark, active_step, step_attempts, step_state, "
+                    "step_command, step_error, updated_at_ms, tenant_id, world_id, session_id, "
+                    "created_at_ms) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) "
+                    "ON CONFLICT (tenant_id, world_id, session_id) DO NOTHING",
+                    values, "director.autonomy.insert");
+                if (!inserted) return unexpected(inserted.error());
+                if (std::string_view{PQcmdTuples(inserted->get())} != "1") {
+                    return unexpected(err("director.autonomy_conflict",
+                                          "autonomy run appeared concurrently"));
+                }
+            }
+            return next;
+        });
+    }
 };
 
 // ── Public surface ──────────────────────────────────────────────────────────
@@ -2938,13 +3147,13 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
     }
     impl->pool.adopt_first(first);
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 29");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 36");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0029_director_batches";
+                          text_at(migration->get(), 0, 0) == "0036_director_autonomy";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "migration 0029_director_batches is required"));
+                              "migration 0036_director_autonomy is required"));
     }
     auto tables = execute_simple(
         first,
@@ -2955,14 +3164,15 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
         "('oly_cell.director_cursors'), ('oly_cell.director_cursor_commands'), "
         "('oly_cell.director_injection_recalls'), "
         "('oly_cell.director_memory_translations'), "
-        "('oly_cell.director_batches'), ('oly_cell.director_batch_items')) "
+        "('oly_cell.director_batches'), ('oly_cell.director_batch_items'), "
+        "('oly_cell.director_autonomy_runs')) "
         "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL");
     const bool complete = tables && PQntuples(tables->get()) == 1 &&
-                          i64_at(tables->get(), 0, 0) == 12;
+                          i64_at(tables->get(), 0, 0) == 13;
     if (!complete) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "the director tables from migration 0029 are incomplete"));
+                              "the director tables from migration 0036 are incomplete"));
     }
     return std::unique_ptr<PostgresDirectorStore>(
         new PostgresDirectorStore(std::move(impl)));
@@ -3119,6 +3329,20 @@ Result<DirectorBatchPage> PostgresDirectorStore::list_batches(
     auto valid = validate_list_director_batches_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_batches(request);
+}
+
+Result<DirectorAutonomyRun> PostgresDirectorStore::get_autonomy_run(
+    const GetAutonomyRunRequest& request) {
+    auto valid = validate_get_autonomy_run_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->get_autonomy_run(request);
+}
+
+Result<DirectorAutonomyRun> PostgresDirectorStore::save_autonomy_run(
+    const SaveAutonomyRunRequest& request) {
+    auto valid = validate_save_autonomy_run_request(request);
+    if (!valid) return unexpected(valid.error());
+    return impl_->save_autonomy_run(request);
 }
 
 } // namespace oly::director_pg

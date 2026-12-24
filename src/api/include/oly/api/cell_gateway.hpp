@@ -7,6 +7,7 @@
 #include "oly/cell/contract.hpp"
 #include "oly/cell/store.hpp"
 #include "oly/budget/budget_store.hpp"
+#include "oly/director/autonomy.hpp"
 #include "oly/director/director.hpp"
 #include "oly/entitlement/entitlement.hpp"
 #include "oly/memory/scoped_memory.hpp"
@@ -962,6 +963,20 @@ struct CellDirectorPendingRequest {
     oly::PrincipalId reader;
 };
 
+// F5++++++ autonomy executor run checkpoint read face (canonical default when absent).
+struct CellDirectorAutonomyReadRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    oly::PrincipalId reader;
+};
+
+struct CellDirectorAutonomyRetryRequest {
+    director::DirectorScope scope;
+    oly::SessionId session;
+    std::uint64_t expected_revision{};
+    oly::PrincipalId actor;
+};
+
 using CellDirectorStateOutcome = std::variant<director::DirectorStateResult,
                                               cell::NotCommitted, cell::UnknownCommit>;
 using CellDirectorInjectionOutcome = std::variant<director::DirectorInjectionResult,
@@ -1623,6 +1638,18 @@ public:
         const CellDirectorPendingRequest&) {
         return unexpected(
             err("cell.unsupported", "director pending reads are not supported"));
+    }
+    // F5++++++ autonomy executor run checkpoint. Optional so existing adapters keep
+    // compiling; unsupported implementations fail closed instead of reporting idle.
+    virtual Result<director::DirectorAutonomyRun> get_director_autonomy_run(
+        const CellDirectorAutonomyReadRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director autonomy run reads are not supported"));
+    }
+    virtual Result<director::DirectorAutonomyRun> retry_director_autonomy_run(
+        const CellDirectorAutonomyRetryRequest&) {
+        return unexpected(
+            err("cell.unsupported", "director autonomy run retry is not supported"));
     }
     virtual CellDirectorInjectionRecallOutcome recall_director_injection(
         const CellDirectorRecallInjectionRequest&) {

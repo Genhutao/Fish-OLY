@@ -40,7 +40,8 @@ struct ThreadBudget {
                                                const std::size_t strict_read_threads = 0,
                                                const std::size_t task_storage_threads = 0,
                                                const std::size_t budget_worker_threads = 0,
-                                               const std::size_t entitlement_worker_threads = 0) {
+                                               const std::size_t entitlement_worker_threads = 0,
+                                               const std::size_t autonomy_worker_threads = 0) {
         ThreadBudget b;
         b.rows = {
             {"main", 1, "入口保活"},
@@ -62,6 +63,8 @@ struct ThreadBudget {
              "预算租约到期收束线（显式配置 actor+unit 时 1）"},
             {"entitlement_worker", entitlement_worker_threads,
              "权益翻译后台对账线（显式配置 actor 时 1）"},
+            {"autonomy_worker", autonomy_worker_threads,
+             "自治执行器线（显式配置 actor+world 时 1）"},
             {"replica", replica_threads,
              "复制线（主备启用时 1；发送追平 + 备份收口，不借 loop/io/compute）"},
         };
@@ -83,7 +86,8 @@ struct ThreadBudget {
         const std::size_t strict_read_threads = 0,
         const std::size_t task_storage_threads = 0,
         const std::size_t budget_worker_threads = 0,
-        const std::size_t entitlement_worker_threads = 0) const {
+        const std::size_t entitlement_worker_threads = 0,
+        const std::size_t autonomy_worker_threads = 0) const {
         const std::vector<std::pair<std::string_view, std::size_t>> actuals{
             {"main", main_threads},           {"api_io", api_threads},
             {"session_loop", session_loop_threads},
@@ -98,6 +102,7 @@ struct ThreadBudget {
             {"task_storage", task_storage_threads},
             {"budget_worker", budget_worker_threads},
             {"entitlement_worker", entitlement_worker_threads},
+            {"autonomy_worker", autonomy_worker_threads},
             {"replica", replica_threads},
         };
         std::vector<Row> mismatch;

@@ -6335,7 +6335,9 @@ unsigned status_for(const Error& e) {
         e.code == "director.batch_item_delete_denied" ||
         e.code == "director.batch_item_truncate_denied" ||
         e.code == "director.batch_item_invalid" ||
-        e.code == "director.batch_incomplete") {
+        e.code == "director.batch_incomplete" ||
+        e.code == "director.autonomy_conflict" ||
+        e.code == "director.autonomy_not_failed") {
         return 409;
     }
     if (e.code == "director.unavailable" || e.code == "director.unsupported" ||
@@ -7613,6 +7615,31 @@ bj::object director_cursor_json(const director::DirectorCursor& cursor) {
     if (cursor.created_at_ms) out["created_at_ms"] = *cursor.created_at_ms;
     else out["created_at_ms"] = nullptr;
     if (cursor.updated_at_ms) out["updated_at_ms"] = *cursor.updated_at_ms;
+    else out["updated_at_ms"] = nullptr;
+    return out;
+}
+
+bj::object director_autonomy_run_json(const director::DirectorAutonomyRun& run) {
+    bj::object out;
+    out["session"] = run.ledger_scope.session.str();
+    out["revision"] = run.revision;
+    out["initialized"] = run.revision > 0;
+    out["active"] = run.active_turn.has_value();
+    if (run.active_turn) out["active_turn_id"] = run.active_turn->str();
+    else out["active_turn_id"] = nullptr;
+    out["active_turn_seq"] = run.active_turn_seq;
+    out["active_turn_created_at_ms"] = run.active_turn_created_at_ms;
+    out["active_turn_turns"] = run.active_turn_turns;
+    out["active_turn_injection_watermark"] = run.active_turn_injection_watermark;
+    out["active_step"] = run.active_step;
+    out["step_attempts"] = run.step_attempts;
+    out["step_state"] = director::autonomy_step_state_name(run.step_state);
+    if (!run.step_command.is_nil()) out["step_command"] = run.step_command.str();
+    else out["step_command"] = nullptr;
+    out["step_error"] = run.step_error;
+    if (run.created_at_ms) out["created_at_ms"] = *run.created_at_ms;
+    else out["created_at_ms"] = nullptr;
+    if (run.updated_at_ms) out["updated_at_ms"] = *run.updated_at_ms;
     else out["updated_at_ms"] = nullptr;
     return out;
 }
@@ -13746,6 +13773,78 @@ awaitable<http::response<http::string_body>> handle_cell(
             payload["turns_truncated"] = (**pending).turns.truncated;
             payload["injections"] = std::move(injections);
             payload["injections_truncated"] = (**pending).injections.truncated;
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // GET .../sessions/{session}/director/autonomy (read scope + perm_read_world;
+        // canonical idle revision-0 view without materializing a row when absent).
+        if (req.method() == http::verb::get && seg.size() == 9 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "autonomy") {
+            if (!cred->allows(api::kScopeRead))
+                co_return err_res(403, "insufficient_scope", "scope read required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            CellDirectorAutonomyReadRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.reader = cred->principal;
+            auto run = co_await impl.cell_offload<Result<director::DirectorAutonomyRun>>(
+                [gateway, request]() { return gateway->get_director_autonomy_run(request); });
+            if (!run) {
+                co_return err_res(cell_http::status_for(run.error()),
+                                  run.error().code, run.error().message);
+            }
+            if (!(*run)) {
+                co_return err_res(cell_http::status_for((*run).error()),
+                                  (*run).error().code, (*run).error().message);
+            }
+            bj::object payload;
+            payload["autonomy"] = cell_http::director_autonomy_run_json(**run);
+            co_return cell_http::timeline_state_response(*tenant, timeline_world,
+                                                         std::move(payload));
+        }
+
+        // POST .../sessions/{session}/director/autonomy/retry (admin + perm_director).
+        // Explicit recovery of a parked ('failed') step under optimistic CAS; resets the
+        // step to 'none' with a fresh attempt budget without acking the cursor.
+        if (req.method() == http::verb::post && seg.size() == 10 && seg[5] == "sessions" &&
+            seg[7] == "director" && seg[8] == "autonomy" && seg[9] == "retry") {
+            if (admin_scope_denied(*cred))
+                co_return err_res(403, "insufficient_scope", "scope admin required");
+            const auto session = cell_http::timeline_session_path(seg[6]);
+            if (!session) {
+                co_return err_res(400, "validation_failed", session.error().message);
+            }
+            const auto body = body_object(req);
+            if (!body) {
+                co_return err_res(400, "validation_failed", "body must be a JSON object");
+            }
+            const auto expected_revision =
+                cell_http::director_u64_field(*body, "expected_revision");
+            if (!expected_revision || *expected_revision == 0) {
+                co_return err_res(400, "validation_failed",
+                                  "expected_revision must be a positive integer");
+            }
+            CellDirectorAutonomyRetryRequest request;
+            request.scope = director_scope;
+            request.session = *session;
+            request.expected_revision = *expected_revision;
+            request.actor = cred->principal;
+            auto run = co_await impl.cell_offload<Result<director::DirectorAutonomyRun>>(
+                [gateway, request]() { return gateway->retry_director_autonomy_run(request); });
+            if (!run) {
+                co_return err_res(cell_http::status_for(run.error()),
+                                  run.error().code, run.error().message);
+            }
+            if (!(*run)) {
+                co_return err_res(cell_http::status_for((*run).error()),
+                                  (*run).error().code, (*run).error().message);
+            }
+            bj::object payload;
+            payload["autonomy"] = cell_http::director_autonomy_run_json(**run);
             co_return cell_http::timeline_state_response(*tenant, timeline_world,
                                                          std::move(payload));
         }

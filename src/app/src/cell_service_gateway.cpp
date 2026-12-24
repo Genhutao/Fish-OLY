@@ -1665,6 +1665,27 @@ Result<director::DirectorPending> CellServiceGateway::list_director_pending(
     return service_->list_director_pending(query);
 }
 
+Result<director::DirectorAutonomyRun> CellServiceGateway::get_director_autonomy_run(
+    const api::CellDirectorAutonomyReadRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::DirectorAutonomyRunQuery query;
+    query.scope = request.scope;
+    query.session = request.session;
+    query.reader = request.reader;
+    return service_->get_director_autonomy_run(query);
+}
+
+Result<director::DirectorAutonomyRun> CellServiceGateway::retry_director_autonomy_run(
+    const api::CellDirectorAutonomyRetryRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::RetryDirectorAutonomyRunCommand command;
+    command.scope = request.scope;
+    command.session = request.session;
+    command.expected_revision = request.expected_revision;
+    command.actor = request.actor;
+    return service_->retry_director_autonomy_run(command);
+}
+
 api::CellDirectorInjectionRecallOutcome CellServiceGateway::recall_director_injection(
     const api::CellDirectorRecallInjectionRequest& request) {
     if (request.command.is_nil()) return cell::NotCommitted{missing_command()};

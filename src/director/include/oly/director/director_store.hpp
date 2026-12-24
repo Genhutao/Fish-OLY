@@ -7,6 +7,7 @@
 // ambiguous COMMIT into a definite negative answer.
 #pragma once
 
+#include "oly/director/autonomy.hpp"
 #include "oly/director/director.hpp"
 
 #include <memory>
@@ -83,6 +84,19 @@ public:
     virtual Result<DirectorBatchView> get_batch(const GetDirectorBatchRequest& request) = 0;
     virtual Result<DirectorBatchPage> list_batches(
         const ListDirectorBatchesRequest& request) = 0;
+
+    // ── Autonomy executor run checkpoint (F5++++++) ──────────────────────────
+    // One mutable head per (tenant, world, session). `get_autonomy_run` returns the
+    // canonical default (revision 0, idle) without materializing a row and requires
+    // perm_read_world. `save_autonomy_run` is an optimistic CAS over revision: 0 inserts
+    // revision 1 and conflicts if a row already exists; N > 0 updates only when the
+    // stored revision equals N and advances it to N + 1. It requires perm_director, an
+    // active world, an existing unsealed session and records database time. A losing CAS
+    // returns director.autonomy_conflict without changing the stored head.
+    virtual Result<DirectorAutonomyRun> get_autonomy_run(
+        const GetAutonomyRunRequest& request) = 0;
+    virtual Result<DirectorAutonomyRun> save_autonomy_run(
+        const SaveAutonomyRunRequest& request) = 0;
 };
 
 } // namespace oly::director

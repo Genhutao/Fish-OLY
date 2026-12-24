@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=35', sql)
-        self.assertIn("candidate='0035_partition_share_lock'", sql)
-        self.assertIn('role provisioning requires migration 35', sql)
+        self.assertIn('version=36', sql)
+        self.assertIn("candidate='0036_director_autonomy'", sql)
+        self.assertIn('role provisioning requires migration 36', sql)
+        self.assertNotIn('requires migration 35', sql)
         self.assertNotIn('requires migration 34', sql)
         self.assertNotIn('requires migration 33', sql)
         self.assertNotIn('requires migration 31', sql)
@@ -99,7 +100,8 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-35 OLY cell schema', r.__doc__)
+        self.assertIn('migration-36 OLY cell schema', r.__doc__)
+        self.assertIn('autonomy run checkpoints stay SELECT/INSERT/UPDATE without', r.__doc__)
         self.assertIn('partition share-lock fence', r.__doc__)
         self.assertIn('Memory retention policy revisions and forget markers are', r.__doc__)
         self.assertIn('world batch receipts and per-session outcome rows are append-only',
@@ -426,7 +428,10 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.director_batches', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.director_batches', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.director_batch_items', 'SELECT') OR
-       NOT has_table_privilege(current_user, 'oly_cell.director_batch_items', 'INSERT') THEN
+       NOT has_table_privilege(current_user, 'oly_cell.director_batch_items', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_autonomy_runs', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_autonomy_runs', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.director_autonomy_runs', 'UPDATE') THEN
         RAISE EXCEPTION 'missing persistent director table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'INSERT') OR
@@ -515,7 +520,8 @@ BEGIN
        has_table_privilege(current_user, 'oly_cell.director_batches', 'UPDATE') OR
        has_table_privilege(current_user, 'oly_cell.director_batches', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.director_batch_items', 'UPDATE') OR
-       has_table_privilege(current_user, 'oly_cell.director_batch_items', 'DELETE') THEN
+       has_table_privilege(current_user, 'oly_cell.director_batch_items', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.director_autonomy_runs', 'DELETE') THEN
         RAISE EXCEPTION 'unexpected director destructive privilege'; END IF;
     IF has_table_privilege(current_user, 'oly_cell.entitlement_subscriptions', 'DELETE') OR
        has_table_privilege(current_user, 'oly_cell.entitlement_translations', 'DELETE') OR
@@ -652,6 +658,9 @@ INSERT INTO oly_cell.director_batches SELECT * FROM oly_cell.director_batches WH
 INSERT INTO oly_cell.director_batch_items SELECT * FROM oly_cell.director_batch_items WHERE false;
 SELECT count(*) FROM oly_cell.director_batches;
 SELECT count(*) FROM oly_cell.director_batch_items;
+SELECT count(*) FROM oly_cell.director_autonomy_runs;
+INSERT INTO oly_cell.director_autonomy_runs SELECT * FROM oly_cell.director_autonomy_runs WHERE false;
+UPDATE oly_cell.director_autonomy_runs SET revision = revision WHERE false;
 UPDATE oly_cell.director_states SET revision = revision WHERE false;
 UPDATE oly_cell.director_cursors SET revision = revision WHERE false;
 SELECT count(*) FROM oly_cell.entitlement_subscriptions;
@@ -754,6 +763,8 @@ SELECT * FROM oly_cell.partition_share_lock(0);
                 "DELETE FROM oly_cell.director_batch_items WHERE false;",
                 "TRUNCATE oly_cell.director_batches;",
                 "TRUNCATE oly_cell.director_batch_items;",
+                "DELETE FROM oly_cell.director_autonomy_runs WHERE false;",
+                "TRUNCATE oly_cell.director_autonomy_runs;",
                 "DELETE FROM oly_cell.entitlement_subscriptions WHERE false;",
                 "DELETE FROM oly_cell.entitlement_translations WHERE false;",
                 "DELETE FROM oly_cell.entitlement_role_translations WHERE false;",
@@ -1184,6 +1195,9 @@ END $login_grants$;
                 "oly_cell.director_batches WHERE false;",
                 "INSERT INTO oly_cell.director_batch_items SELECT * FROM "
                 "oly_cell.director_batch_items WHERE false;",
+                "INSERT INTO oly_cell.director_autonomy_runs SELECT * FROM "
+                "oly_cell.director_autonomy_runs WHERE false;",
+                "UPDATE oly_cell.director_autonomy_runs SET revision = revision WHERE false;",
                 "INSERT INTO oly_cell.entitlement_subscriptions SELECT * FROM "
                 "oly_cell.entitlement_subscriptions WHERE false;",
                 "UPDATE oly_cell.entitlement_subscriptions SET applied_revision = "
@@ -1274,6 +1288,8 @@ END $login_grants$;
                 "DELETE FROM oly_cell.director_batch_items WHERE false;",
                 "TRUNCATE oly_cell.director_batches;",
                 "TRUNCATE oly_cell.director_batch_items;",
+                "DELETE FROM oly_cell.director_autonomy_runs WHERE false;",
+                "TRUNCATE oly_cell.director_autonomy_runs;",
                 "DELETE FROM oly_cell.entitlement_subscriptions WHERE false;",
                 "DELETE FROM oly_cell.entitlement_translations WHERE false;",
                 "DELETE FROM oly_cell.entitlement_role_translations WHERE false;",

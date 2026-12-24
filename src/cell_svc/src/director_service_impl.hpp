@@ -51,5 +51,11 @@ Result<director::DirectorBatchView> read_director_batch(
     const CellServiceOptions& options, const DirectorBatchQuery& query);
 Result<director::DirectorBatchPage> list_director_batches(
     const CellServiceOptions& options, const DirectorListBatchesQuery& query);
+Result<director::DirectorAutonomyRun> read_director_autonomy_run(
+    const CellServiceOptions& options, const DirectorAutonomyRunQuery& query);
+Result<director::DirectorAutonomyRun> save_director_autonomy_run(
+    const CellServiceOptions& options, const SaveDirectorAutonomyRunCommand& command);
+Result<director::DirectorAutonomyRun> retry_director_autonomy_run(
+    const CellServiceOptions& options, const RetryDirectorAutonomyRunCommand& command);
 
 } // namespace oly::cell_svc::detail

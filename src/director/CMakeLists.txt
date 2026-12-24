@@ -4,4 +4,5 @@
 oly_define_module(director DEPS Oly::core Oly::cell Oly::world Oly::timeline)
 target_sources(oly_director PRIVATE
     src/director.cpp
+    src/autonomy.cpp
 )

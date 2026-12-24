@@ -54,6 +54,7 @@ EXPECTED_MIGRATIONS = [
     [33, '0033_memory_forget'],
     [34, '0034_legacy_backlog_drain'],
     [35, '0035_partition_share_lock'],
+    [36, '0036_director_autonomy'],
 ]
 
 
@@ -715,6 +716,7 @@ class RealDrillTests(unittest.TestCase):
                               'director_injection_recalls',
                               'director_memory_translations',
                               'director_batches', 'director_batch_items',
+                              'director_autonomy_runs',
                               'entitlement_subscriptions', 'entitlement_translations',
                               'entitlement_role_translations', 'entitlement_commands')
                 else 6)
@@ -1197,7 +1199,7 @@ class RealDrillTests(unittest.TestCase):
         self.assertNotEqual(altered['schema_sha256'], report['verified']['schema_sha256'])
         with self.assertRaisesRegex(b.DrillError, 'tables, sequences, schema_sha256'):
             b.compare(report['verified'], altered)
-        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=35;")
+        tools.sql(target_env, "UPDATE oly_cell.schema_migrations SET candidate='tampered' WHERE version=36;")
         with b.Snapshot(tools, target_env) as changed:
             with self.assertRaisesRegex(b.DrillError, 'migration'):
                 b.manifest(changed, report['verified']['migrations'])

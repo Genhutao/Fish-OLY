@@ -1,0 +1,722 @@
+// Real PostgreSQL + loopback OpenAI-compatible LLM tests for the F5++++++ autonomy
+// executor closed loop:
+//   director.tick -> CAS checkpoint -> durable pure-text task -> receipt observation
+//   -> timeline committed_seq advance -> next step prompt (prior model output + pending
+//   injections) -> director.ack consumption cursor -> idle checkpoint.
+// Also covers: paused hold and resume of granted turns, missing-stream sessions skipped
+// without degrading readiness, cancellation-driven bounded step retries that park in
+// 'failed' WITHOUT consuming turns/injections, and explicit retry recovery back to a
+// single clean model execution. Requires OLY_PG_DSN (otherwise SKIP).
+#include "support/world_pg_fixture.hpp"
+
+#include <oly/app/autonomy_worker.hpp>
+#include <oly/app/task_storage_worker.hpp>
+#include <oly/app/text_task_executor.hpp>
+#include <oly/cell_pg/postgres_store.hpp>
+#include <oly/cell_svc/text_task_revalidator.hpp>
+#include <oly/director_pg/postgres_director_store.hpp>
+#include <oly/gateway/http_provider.hpp>
+#include <oly/timeline_pg/postgres_timeline_store.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/json.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+using namespace oly;
+using namespace oly::test;
+namespace app = oly::app;
+namespace cell = oly::cell;
+namespace cell_svc = oly::cell_svc;
+namespace d = oly::director;
+namespace sl = oly::timeline;
+namespace dp = oly::director_pg;
+namespace tp = oly::timeline_pg;
+namespace w = oly::world;
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+namespace bj = boost::json;
+using tcp = net::ip::tcp;
+using namespace std::chrono_literals;
+using PgFixture = cell_pg::Fixture;
+
+namespace {
+
+// Sequential loopback model: request k receives `reply-k`, and every raw request body
+// is retained so tests can verify prior model outputs and injections reached the model.
+class SequentialModel {
+public:
+    SequentialModel() : acc_(io_) {
+        const tcp::endpoint ep{net::ip::make_address("127.0.0.1"), 0};
+        acc_.open(ep.protocol());
+        acc_.set_option(net::socket_base::reuse_address(true));
+        acc_.bind(ep);
+        acc_.listen(8);
+        acc_.non_blocking(true);
+    }
+    ~SequentialModel() {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+    }
+    void start() { thread_ = std::thread([this] { serve(); }); }
+    std::uint16_t port() const { return acc_.local_endpoint().port(); }
+
+    unsigned requests() const {
+        std::lock_guard<std::mutex> lock{mutex_};
+        return static_cast<unsigned>(bodies_.size());
+    }
+    std::string body(std::size_t index) const {
+        std::lock_guard<std::mutex> lock{mutex_};
+        return index < bodies_.size() ? bodies_[index] : std::string{};
+    }
+
+private:
+    void serve() {
+        while (!stop_.load()) {
+            boost::system::error_code ec;
+            tcp::socket socket(io_);
+            acc_.accept(socket, ec);
+            if (ec) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request, ec);
+            if (ec) continue;
+            std::size_t number = 0;
+            {
+                std::lock_guard<std::mutex> lock{mutex_};
+                bodies_.push_back(request.body());
+                number = bodies_.size();
+            }
+            const std::string text = "reply-" + std::to_string(number);
+            bj::object message{{"role", "assistant"}, {"content", text}};
+            bj::object choice{{"message", std::move(message)}};
+            bj::object body{{"choices", bj::array{std::move(choice)}},
+                            {"usage", bj::object{{"prompt_tokens", 7}, {"completion_tokens", 3}}}};
+            http::response<http::string_body> response{http::status::ok, 11};
+            response.set(http::field::content_type, "application/json");
+            response.body() = bj::serialize(body);
+            response.prepare_payload();
+            http::write(socket, response, ec);
+            socket.shutdown(tcp::socket::shutdown_send, ec);
+        }
+    }
+
+    net::io_context io_;
+    tcp::acceptor acc_;
+    mutable std::mutex mutex_;
+    std::vector<std::string> bodies_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+cell::PostgresStoreOptions worker_store_options(const std::string& dsn) {
+    cell::PostgresStoreOptions options;
+    options.connection_string = dsn;
+    options.connect_timeout_seconds = 10;
+    options.statement_timeout_ms = 30000;
+    options.lock_timeout_ms = 5000;
+    options.verify_schema = true;
+    options.pool_size = 2;
+    return options;
+}
+
+struct LoopFixture {
+    PgFixture* pg;
+    cell::TenantId tenant;
+    w::WorldId world;
+    PrincipalId actor;  // world owner -> implicit perm_read_world and perm_director
+    std::shared_ptr<dp::PostgresDirectorStore> director_store;
+    std::shared_ptr<tp::PostgresTimelineStore> timeline_store;
+
+    explicit LoopFixture(PgFixture& fixture) : pg(&fixture) {
+        actor = pg->next_id<PrincipalId>();
+        const auto world_id = world_pg::next_unassigned_world_with_tenant(*pg, tenant);
+        world = world_id;
+        world_pg::seed_world_owner(*pg, w::WorldKey{tenant, world}, actor);
+
+        dp::PostgresDirectorStoreOptions dopt;
+        dopt.connection_string = pg->dsn;
+        dopt.pool_size = 4;
+        dopt.connect_timeout_seconds = 10;
+        dopt.statement_timeout_ms = 30000;
+        dopt.lock_timeout_ms = 5000;
+        auto dstore = dp::PostgresDirectorStore::open(std::move(dopt));
+        if (!dstore) FAIL("director store open: " << dstore.error().code);
+        director_store = std::shared_ptr<dp::PostgresDirectorStore>{std::move(*dstore)};
+
+        tp::PostgresTimelineStoreOptions topt;
+        topt.connection_string = pg->dsn;
+        topt.pool_size = 4;
+        topt.connect_timeout_seconds = 10;
+        topt.statement_timeout_ms = 30000;
+        topt.lock_timeout_ms = 5000;
+        auto tstore = tp::PostgresTimelineStore::open(std::move(topt));
+        if (!tstore) FAIL("timeline store open: " << tstore.error().code);
+        timeline_store = std::shared_ptr<tp::PostgresTimelineStore>{std::move(*tstore)};
+    }
+
+    struct StreamInfo {
+        cell::StreamKey stream;
+        cell::PartitionId partition;
+        cell::OwnerEpoch epoch;
+    };
+
+    // Allocates a lineage session whose matching Cell stream (StreamId = session bytes)
+    // lives on a brand-new unassigned partition, isolated from every other test's tasks.
+    StreamInfo seed_backed_session(std::uint64_t committed_seq = 0) {
+        SessionId session{};
+        StreamInfo info;
+        for (unsigned attempt = 0; attempt < 100000; ++attempt) {
+            session = pg->next_id<SessionId>();
+            cell::StreamKey key{tenant, cell::StreamId::from_bytes(session.bytes())};
+            const auto part = cell::partition_for(key);
+            cell_pg::Args parg;
+            parg.integer(static_cast<std::int64_t>(part.value));
+            if (world_pg::count_rows(pg->conn,
+                    "SELECT count(*) FROM oly_cell.partitions WHERE partition_id = $1",
+                    parg) == 0) {
+                info.stream = key;
+                info.partition = part;
+                break;
+            }
+        }
+        REQUIRE_FALSE(info.stream.stream.is_nil());
+        seed_lineage_row(session, committed_seq);
+        seed_stream_row(info, 7);
+        return info;
+    }
+
+    // Lineage session WITHOUT a Cell stream: exercises missing-stream skip semantics.
+    SessionId seed_unbacked_session(std::uint64_t committed_seq = 0) {
+        const SessionId session = pg->next_id<SessionId>();
+        seed_lineage_row(session, committed_seq);
+        return session;
+    }
+
+    void seed_lineage_row(SessionId session, std::uint64_t committed_seq) {
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(world);
+        args.id(session);
+        args.id(session);  // canon_session_id = session root identity
+        args.integer(static_cast<std::int64_t>(committed_seq));
+        cell_pg::sql(pg->conn,
+            "INSERT INTO oly_cell.lineage_sessions (tenant_id, world_id, session_id, "
+            "parent_session_id, fork_offset, canon_session_id, committed_seq, depth, "
+            "sandbox, sealed_at_ms, revision, created_at_ms, updated_at_ms) "
+            "VALUES ($1, $2, $3, NULL, 0, $4, $5, 0, false, NULL, 1, "
+            "oly_cell.wall_ms(), oly_cell.wall_ms())", args);
+    }
+
+    void seed_stream_row(StreamInfo& info, std::int64_t permissions) {
+        cell_pg::Args part;
+        part.integer(static_cast<std::int64_t>(info.partition.value));
+        part.id(pg->next_id<cell::CellId>());
+        cell_pg::sql(pg->conn,
+            "INSERT INTO oly_cell.partitions (partition_id, cell_id, owner_epoch, phase) "
+            "VALUES ($1, $2, 1, 'active') ON CONFLICT (partition_id) DO NOTHING", part);
+        cell_pg::Args plookup;
+        plookup.integer(static_cast<std::int64_t>(info.partition.value));
+        auto row = cell_pg::sql(pg->conn,
+            "SELECT owner_epoch FROM oly_cell.partitions WHERE partition_id = $1", plookup);
+        REQUIRE(PQntuples(row) == 1);
+        info.epoch = cell::OwnerEpoch{cell_pg::integer(row, 0, 0)};
+
+        cell_pg::Args issuer;
+        issuer.id(tenant);
+        issuer.integer(pg->now - 86400000);
+        issuer.integer(pg->now + 86400000);
+        cell_pg::sql(pg->conn,
+            "INSERT INTO oly_cell.identity_issuers (tenant_id, generation, key_reference, "
+            "issue_from_ms, issue_until_ms, max_window_ms, issuance_enabled) "
+            "VALUES ($1, 1, 'test-key', $2, $3, 172800000, true) "
+            "ON CONFLICT (tenant_id, generation) DO NOTHING", issuer);
+
+        cell_pg::Args head;
+        head.id(tenant);
+        head.id(info.stream.stream);
+        head.integer(static_cast<std::int64_t>(info.partition.value));
+        cell_pg::sql(pg->conn,
+            "INSERT INTO oly_cell.stream_heads (tenant_id, stream_id, partition_id, "
+            "head_seq, state_revision, policy_revision, acl_revision, lifecycle, "
+            "state_schema, current_state) VALUES ($1, $2, $3, 0, 0, 0, 1, 'active', "
+            "1, ''::bytea)", head);
+        cell_pg::Args acl;
+        acl.id(tenant);
+        acl.id(info.stream.stream);
+        acl.id(actor);
+        acl.integer(permissions);
+        cell_pg::sql(pg->conn,
+            "INSERT INTO oly_cell.acl (tenant_id, stream_id, principal_id, permissions, "
+            "revision) VALUES ($1, $2, $3, $4, 1)", acl);
+    }
+
+    std::shared_ptr<cell_svc::CellService> make_service(
+        std::optional<cell::PartitionId> task_partition = std::nullopt) {
+        cell_svc::CellServiceOptions options;
+        options.store.connection_string = pg->dsn;
+        options.store.connect_timeout_seconds = 10;
+        options.store.statement_timeout_ms = 30000;
+        options.store.lock_timeout_ms = 5000;
+        options.store.verify_schema = true;
+        options.signing_key.generation = cell::Generation{1};
+        options.signing_key.secret.fill(std::byte{0x5a});
+        options.signing_key.issue_from = cell::UnixMillis{pg->now - 86400000};
+        options.signing_key.issue_until = cell::UnixMillis{pg->now + 86400000};
+        options.signing_key.max_window_ms = 172800000;
+        options.max_append_attempts = 3;
+        options.identity_window_ms = 60000;
+        options.receipt_retention_ms = 86400000;
+        options.director_store = director_store;
+        options.timeline_store = timeline_store;
+        options.text_task_provider = "http";
+        options.text_task_model = "test-model";
+        options.text_task_config_version = "cfg-v1";
+        options.max_output_bytes_limit = 256;
+        options.text_task_partition = task_partition;
+        auto opened = cell_svc::CellService::open(std::move(options));
+        if (!opened) FAIL("CellService::open: " << opened.error().code);
+        return std::move(*opened);
+    }
+
+    std::unique_ptr<app::TaskStorageWorker> start_task_worker(
+        const StreamInfo& info, std::shared_ptr<app::TextCompletionSource> source) {
+        app::TextTaskExecutorOptions eopt;
+        eopt.max_in_flight = 2;
+        eopt.trusted_provider = "http";
+        eopt.trusted_model = "test-model";
+        eopt.trusted_config_version = "cfg-v1";
+        auto executor = std::make_unique<app::TextTaskExecutor>(std::move(source), eopt);
+
+        app::TaskStorageWorkerOptions wopt;
+        wopt.runner.partition = info.partition;
+        wopt.runner.owner_epoch = info.epoch;
+        wopt.runner.max_claims_per_pump = 1;
+        wopt.runner.max_dispatches_per_pump = 1;
+        wopt.runner.max_completions_per_pump = 4;
+        wopt.runner.max_recoveries_per_pump = 1;
+        wopt.runner.max_in_flight = 2;
+        wopt.runner.max_pending_recoveries = 4;
+        wopt.runner.journal_required = true;
+        wopt.runner.max_retained_results_per_pump = 4;
+        wopt.require_result_journal = true;
+        wopt.pump_interval = 5ms;
+
+        auto revalidator_factory =
+            [](cell::TaskStore& store, const cell_svc::TaskRunnerOptions& runner)
+                -> std::unique_ptr<cell_svc::TaskResultRevalidator> {
+                auto* postgres = dynamic_cast<cell::PostgresCellStore*>(&store);
+                if (postgres == nullptr) return nullptr;
+                return std::make_unique<cell_svc::TextTaskRevalidator>(
+                    *postgres, runner.partition, runner.owner_epoch, std::nullopt);
+            };
+        auto worker = std::make_unique<app::TaskStorageWorker>(
+            wopt, app::make_task_postgres_store_factory(worker_store_options(pg->dsn)),
+            std::move(executor), nullptr, std::move(revalidator_factory));
+        auto started = worker->start();
+        if (!started) FAIL("task worker start failed");
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto snapshot = worker->snapshot();
+            if (snapshot.state == app::TaskStorageState::running) return worker;
+            std::this_thread::sleep_for(2ms);
+        }
+        FAIL("task worker did not reach running state");
+        return worker;
+    }
+
+    static void stop_task_worker(app::TaskStorageWorker& worker) {
+        const auto stopped = worker.stop(app::TaskStorageWorker::Clock::now() + 5s);
+        if (stopped.wait_for(5s) == std::future_status::ready) (void)stopped.get();
+        worker.join();
+    }
+
+    d::DirectorScope scope() const { return {tenant, world}; }
+
+    d::DirectorAutonomyRun autonomy_of(std::shared_ptr<cell_svc::CellService> service,
+                                       SessionId session) {
+        cell_svc::DirectorAutonomyRunQuery query;
+        query.scope = scope();
+        query.session = session;
+        query.reader = actor;
+        auto run = service->get_director_autonomy_run(query);
+        REQUIRE(run);
+        return *run;
+    }
+
+    d::DirectorCursor cursor_of(std::shared_ptr<cell_svc::CellService> service,
+                                SessionId session) {
+        cell_svc::DirectorCursorQuery query;
+        query.scope = scope();
+        query.session = session;
+        query.reader = actor;
+        auto cursor = service->get_director_cursor(query);
+        REQUIRE(cursor);
+        return *cursor;
+    }
+
+    std::uint64_t committed_of(SessionId session) {
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(world);
+        args.id(session);
+        auto rows = cell_pg::sql(pg->conn,
+            "SELECT committed_seq FROM oly_cell.lineage_sessions "
+            "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3", args);
+        REQUIRE(PQntuples(rows) == 1);
+        return static_cast<std::uint64_t>(cell_pg::integer(rows, 0, 0));
+    }
+
+    std::int64_t count_facts(cell::StreamId stream, std::string_view kind) {
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(stream);
+        args.add(std::string{kind});
+        return world_pg::count_rows(pg->conn,
+            "SELECT count(*) FROM oly_cell.facts WHERE tenant_id = $1 AND stream_id = $2 "
+            "AND kind = $3", args);
+    }
+
+    std::int64_t count_tasks(cell::StreamId stream) {
+        cell_pg::Args args;
+        args.id(tenant);
+        args.id(stream);
+        return world_pg::count_rows(pg->conn,
+            "SELECT count(*) FROM oly_cell.tasks WHERE tenant_id = $1 AND stream_id = $2",
+            args);
+    }
+
+    void inject(std::shared_ptr<cell_svc::CellService> service, SessionId session,
+                std::string text) {
+        cell_svc::InjectDirectorCommand command;
+        command.scope = scope();
+        command.session = session;
+        command.text = std::move(text);
+        command.actor = actor;
+        command.command = pg->next_id<CommandId>();
+        auto outcome = service->inject_director(command);
+        REQUIRE(std::holds_alternative<d::DirectorInjectionResult>(outcome));
+    }
+
+    void pause(std::shared_ptr<cell_svc::CellService> service, SessionId session) {
+        cell_svc::PauseDirectorCommand command;
+        command.scope = scope();
+        command.session = session;
+        command.mode = d::DirectorMode::paused_autonomy;
+        command.actor = actor;
+        command.command = pg->next_id<CommandId>();
+        auto outcome = service->pause_director(command);
+        REQUIRE(std::holds_alternative<d::DirectorStateResult>(outcome));
+    }
+
+    void resume(std::shared_ptr<cell_svc::CellService> service, SessionId session) {
+        cell_svc::ResumeDirectorCommand command;
+        command.scope = scope();
+        command.session = session;
+        command.actor = actor;
+        command.command = pg->next_id<CommandId>();
+        auto outcome = service->resume_director(command);
+        REQUIRE(std::holds_alternative<d::DirectorStateResult>(outcome));
+    }
+};
+
+app::AutonomyWorkerOptions worker_options(const LoopFixture& env, std::uint32_t ticks) {
+    app::AutonomyWorkerOptions options;
+    options.tenant = env.tenant;
+    options.world = env.world;
+    options.actor = env.actor;
+    options.interval = 1h;  // manual run_once() only; never auto-sweeps
+    options.ticks_per_beat = ticks;
+    options.sessions_per_tick = 16;
+    options.pending_limit = 32;
+    options.max_output_bytes = 128;
+    options.max_step_attempts = 3;
+    return options;
+}
+
+} // namespace
+
+TEST_CASE("Autonomy executor closes tick-model-timeline-cursor loop with prior context",
+          "[integration][cell_pg][autonomy][golden]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy loop integration skipped");
+    LoopFixture env(*pg);
+    auto info = env.seed_backed_session(0);
+    const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+    auto service = env.make_service(info.partition);
+    CHECK(service->text_tasks_enabled());
+    env.inject(service, session, "directive-alpha");
+
+    SequentialModel model;
+    model.start();
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(model.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = "test-model";
+    cfg.timeout = 2000ms;
+    cfg.io_threads = 1;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+    auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+    auto task_worker = env.start_task_worker(info, source);
+
+    app::AutonomyWorker executor(service, worker_options(env, 2));  // rate 1.0 * 2 = 2 steps
+    bool turn_done = false;
+    for (int sweep = 0; sweep < 400 && !turn_done; ++sweep) {
+        const auto result = executor.run_once();
+        INFO("sweep=" << sweep << " failed=" << result.failed
+                      << " unknown=" << result.unknown << " steps_failed=" << result.steps_failed);
+        REQUIRE_FALSE(result.scan_failed);
+        REQUIRE(result.failed == 0);
+        const auto cursor = env.cursor_of(service, session);
+        turn_done = cursor.turn_seq >= 1 && cursor.injection_seq >= 1;
+        if (!turn_done) std::this_thread::sleep_for(25ms);
+    }
+    // Pause immediately after turn 1 is acked so no further beat is issued; no worker
+    // background thread exists, so state stays frozen for exact assertions.
+    env.pause(service, session);
+
+    REQUIRE(turn_done);
+    const auto cursor = env.cursor_of(service, session);
+    CHECK(cursor.turn_seq == 1);
+    CHECK(cursor.injection_seq == 1);
+    const auto run = env.autonomy_of(service, session);
+    CHECK_FALSE(run.active_turn.has_value());
+    CHECK(run.step_state == d::AutonomyStepState::none);
+    CHECK(run.revision >= 5);  // claim + step0 submit + step1 advance + ack clear (>=4 CAS)
+
+    // Two granted steps ran exactly two model calls and committed two facts, and the
+    // timeline watermark advanced to the committed stream head.
+    CHECK(model.requests() == 2);
+    CHECK(env.count_facts(info.stream.stream, "model.text.completed") == 2);
+    const auto committed = env.committed_of(session);
+    CHECK(committed >= 2);
+    cell_pg::Args head_args;
+    head_args.id(env.tenant);
+    head_args.id(info.stream.stream);
+    auto head_rows = cell_pg::sql(pg->conn,
+        "SELECT head_seq FROM oly_cell.stream_heads WHERE tenant_id = $1 AND stream_id = $2",
+        head_args);
+    CHECK(static_cast<std::int64_t>(committed) == cell_pg::integer(head_rows, 0, 0));
+
+    // Injections reached step 0; step 0's model output reached step 1's prompt context.
+    CHECK(model.body(0).find("directive-alpha") != std::string::npos);
+    CHECK(model.body(1).find("reply-1") != std::string::npos);
+
+    const auto diag = executor.diagnostics();
+    CHECK(diag.steps_committed == 2);
+    CHECK(diag.steps_failed == 0);
+    CHECK(diag.steps_retried == 0);
+    CHECK(diag.turns_acked == 1);
+    CHECK_FALSE(diag.degraded());
+
+    // A fresh worker instance (simulating restart) observes idle + paused state and
+    // never replays side effects.
+    app::AutonomyWorker restarted(service, worker_options(env, 2));
+    const auto after_restart = restarted.run_once();
+    CHECK(after_restart.skipped >= 1);
+    CHECK(model.requests() == 2);
+
+    env.stop_task_worker(*task_worker);
+}
+
+TEST_CASE("Autonomy worker holds paused turns, skips missing streams and resumes cleanly",
+          "[integration][cell_pg][autonomy][golden]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy worker integration skipped");
+    LoopFixture env(*pg);
+
+    // Paused session with a granted pending turn (manual tick then pause).
+    auto paused_info = env.seed_backed_session(0);
+    const SessionId paused_session = SessionId::from_bytes(paused_info.stream.stream.bytes());
+    auto service = env.make_service();  // no task worker needed; we inspect task rows only
+    env.inject(service, paused_session, "directive-hold");
+    {
+        cell_svc::TickDirectorCommand tick;
+        tick.scope = env.scope();
+        tick.session = paused_session;
+        tick.ticks = 1;
+        tick.actor = env.actor;
+        tick.command = pg->next_id<CommandId>();
+        auto outcome = service->tick_director(tick);
+        REQUIRE(std::holds_alternative<d::DirectorTurnResult>(outcome));
+    }
+    env.pause(service, paused_session);
+
+    // Missing-stream lineage session is running by default.
+    const SessionId unbacked_session = env.seed_unbacked_session(0);
+
+    app::AutonomyWorker executor(service, worker_options(env, 2));
+    for (int sweep = 0; sweep < 4; ++sweep) {
+        const auto result = executor.run_once();
+        REQUIRE_FALSE(result.scan_failed);
+        CHECK(result.failed == 0);
+        CHECK_FALSE(executor.diagnostics().degraded());
+    }
+    // Paused session neither executes nor acks its granted turn.
+    CHECK(env.cursor_of(service, paused_session).turn_seq == 0);
+    CHECK(env.count_tasks(paused_info.stream.stream) == 0);
+    CHECK(env.count_facts(paused_info.stream.stream, "model.text.completed") == 0);
+    // Missing-stream session never materialized a model task (and its checkpoint cannot
+    // poison readiness).
+    CHECK(env.count_tasks(cell::StreamId::from_bytes(unbacked_session.bytes())) == 0);
+
+    // Resume: the already-granted pending turn runs (submits one model task) without a
+    // fresh beat being required first.
+    env.resume(service, paused_session);
+    bool submitted = false;
+    for (int sweep = 0; sweep < 6 && !submitted; ++sweep) {
+        const auto result = executor.run_once();
+        submitted = result.steps_submitted > 0;
+    }
+    CHECK(submitted);
+    CHECK(env.count_tasks(paused_info.stream.stream) == 1);
+    const auto run = env.autonomy_of(service, paused_session);
+    CHECK(run.active_turn.has_value());
+    CHECK(run.step_state == d::AutonomyStepState::submitted);
+
+    // Background start/stop contract: duplicate start fails, stop joins cleanly and is
+    // idempotent, diagnostics remain readable.
+    app::AutonomyWorker threaded(service, worker_options(env, 2));
+    REQUIRE(threaded.start());
+    CHECK(threaded.running());
+    CHECK_FALSE(threaded.start().has_value());
+    threaded.stop();
+    CHECK_FALSE(threaded.running());
+    threaded.stop();
+}
+
+TEST_CASE("Autonomy worker retries cancelled steps, parks without consuming and recovers via retry",
+          "[integration][cell_pg][autonomy][golden]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy retry integration skipped");
+    LoopFixture env(*pg);
+    auto info = env.seed_backed_session(0);
+    const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+    auto service = env.make_service(info.partition);
+    env.inject(service, session, "hold-for-recovery");
+
+    app::AutonomyWorker executor(service, worker_options(env, 1));  // 1 turn per beat
+
+    // Reach the first submitted step without a task worker running.
+    bool submitted = false;
+    for (int sweep = 0; sweep < 10 && !submitted; ++sweep) {
+        executor.run_once();
+        submitted = env.autonomy_of(service, session).step_state ==
+                    d::AutonomyStepState::submitted;
+    }
+    REQUIRE(submitted);
+
+    CommandId first_command{};
+    for (std::uint32_t attempt = 1; attempt <= 3; ++attempt) {
+        const auto before = env.autonomy_of(service, session);
+        REQUIRE(before.step_state == d::AutonomyStepState::submitted);
+        REQUIRE_FALSE(before.step_command.is_nil());
+        if (attempt == 1) first_command = before.step_command;
+        else CHECK(before.step_command != first_command);  // fresh command per retry
+
+        // Deterministic terminal non-commit: cancel the admitted task before dispatch.
+        cell_svc::CancelTextTaskRequest cancel;
+        cancel.stream = info.stream;
+        cancel.principal = env.actor;
+        cancel.command = before.step_command;
+        auto cancelled = service->cancel_text_task(cancel);
+        auto* ok = std::get_if<cell_svc::CancelTextTaskResult>(&cancelled);
+        REQUIRE(ok != nullptr);
+        CHECK(ok->receipt.state == cell::CommandState::cancelled);
+
+        const auto result = executor.run_once();
+        CHECK(result.failed == 0);
+        const auto after = env.autonomy_of(service, session);
+        if (attempt < 3) {
+            CHECK(result.steps_retried == 1);
+            CHECK(after.step_state == d::AutonomyStepState::none);
+            CHECK(after.step_attempts == attempt);
+            // Reserve and submit the next attempt's fresh command.
+            executor.run_once();
+        } else {
+            CHECK(result.steps_failed == 1);
+            CHECK(after.step_state == d::AutonomyStepState::failed);
+            CHECK(after.step_attempts == 3);
+            CHECK(after.step_error == "cancelled");
+        }
+    }
+
+    // Parked failure must NOT consume the turn, its injections or advance the timeline.
+    const auto cursor = env.cursor_of(service, session);
+    CHECK(cursor.turn_seq == 0);
+    CHECK(cursor.injection_seq == 0);
+    CHECK(env.committed_of(session) == 0);
+    CHECK(env.count_facts(info.stream.stream, "model.text.completed") == 0);
+    CHECK(env.autonomy_of(service, session).active_turn_seq == 1);
+
+    // Parked state is stable across repeated sweeps without re-counting failures.
+    const auto parked = executor.run_once();
+    CHECK(parked.steps_failed == 0);
+    CHECK(executor.diagnostics().steps_failed == 1);
+    CHECK(env.autonomy_of(service, session).step_state == d::AutonomyStepState::failed);
+
+    // Explicit operator retry resets the parked step with a fresh attempt budget.
+    cell_svc::RetryDirectorAutonomyRunCommand retry;
+    retry.scope = env.scope();
+    retry.session = session;
+    retry.expected_revision = env.autonomy_of(service, session).revision;
+    retry.actor = env.actor;
+    auto reset = service->retry_director_autonomy_run(retry);
+    REQUIRE(reset);
+    CHECK(reset->step_state == d::AutonomyStepState::none);
+    CHECK(reset->step_attempts == 0);
+
+    // Now execute with the real task worker + loopback model: exactly ONE model request
+    // runs (all three cancelled tasks never dispatched), then turn + injection ack.
+    SequentialModel model;
+    model.start();
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(model.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = "test-model";
+    cfg.timeout = 2000ms;
+    cfg.io_threads = 1;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+    auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+    auto task_worker = env.start_task_worker(info, source);
+
+    bool done = false;
+    for (int sweep = 0; sweep < 400 && !done; ++sweep) {
+        executor.run_once();
+        const auto c = env.cursor_of(service, session);
+        done = c.turn_seq == 1 && c.injection_seq == 1;
+        if (!done) std::this_thread::sleep_for(25ms);
+    }
+    env.pause(service, session);
+    REQUIRE(done);
+    CHECK(model.requests() == 1);
+    CHECK(model.body(0).find("hold-for-recovery") != std::string::npos);
+    CHECK(env.count_facts(info.stream.stream, "model.text.completed") == 1);
+    CHECK(env.committed_of(session) >= 1);
+    CHECK_FALSE(env.autonomy_of(service, session).active_turn.has_value());
+    CHECK(executor.diagnostics().steps_committed == 1);
+
+    env.stop_task_worker(*task_worker);
+}

@@ -50,7 +50,7 @@ REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads
     'director_commands', 'director_turns', 'director_turn_commands',
     'director_cursors', 'director_cursor_commands', 'director_injection_recalls',
     'director_memory_translations',
-    'director_batches', 'director_batch_items',
+    'director_batches', 'director_batch_items', 'director_autonomy_runs',
     'entitlement_subscriptions', 'entitlement_translations',
     'entitlement_role_translations', 'entitlement_commands',
     'admission_backlog_drain_commands'}
@@ -334,6 +334,7 @@ def verify(conn, tools, report):
             [33, '0033_memory_forget'] not in expected or
             [34, '0034_legacy_backlog_drain'] not in expected or
             [35, '0035_partition_share_lock'] not in expected or
+            [36, '0036_director_autonomy'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

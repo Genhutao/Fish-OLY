@@ -246,4 +246,32 @@ struct DirectorListBatchesQuery {
     PrincipalId reader;
 };
 
+// ── F5++++++ autonomy executor run checkpoint ──────────────────────────────
+struct DirectorAutonomyRunQuery {
+    director::DirectorScope scope;
+    SessionId session;
+    PrincipalId reader;
+};
+
+// Optimistic CAS over the executor checkpoint; `next.revision` and timestamps are
+// assigned by the store. A lost CAS is director.autonomy_conflict.
+struct SaveDirectorAutonomyRunCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint64_t expected_revision{};
+    director::DirectorAutonomyRun next;
+    PrincipalId actor;
+};
+
+// Explicit operator recovery of a parked (`failed`) step: resets it to 'none' with a
+// fresh attempt budget and no command/error while keeping the active turn and step
+// position. Guarded by `expected_revision` and current `perm_director`. Never acks or
+// advances the cursor itself; the runtime worker resumes on its next sweep.
+struct RetryDirectorAutonomyRunCommand {
+    director::DirectorScope scope;
+    SessionId session;
+    std::uint64_t expected_revision{};
+    PrincipalId actor;
+};
+
 } // namespace oly::cell_svc

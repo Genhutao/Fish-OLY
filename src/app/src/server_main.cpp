@@ -17,6 +17,9 @@
 #if defined(OLY_HAS_ENTITLEMENT_WORKER)
 #include <oly/app/entitlement_reconcile_worker.hpp>
 #endif
+#if defined(OLY_HAS_AUTONOMY_WORKER)
+#include <oly/app/autonomy_worker.hpp>
+#endif
 #include <oly/cell_svc/cell_service.hpp>
 #include <oly/budget/budget_store.hpp>
 #include <oly/entitlement/entitlement_store.hpp>
@@ -119,7 +122,10 @@ const char* configured_cell_dsn() {
              "OLY_BUDGET_EXPIRY_LIMIT", "OLY_BUDGET_EXPIRY_INTERVAL_MS",
              "OLY_ENTITLEMENT_RECONCILE_ACTOR", "OLY_ENTITLEMENT_RECONCILE_LIMIT",
              "OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS",
-             "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED"}) {
+             "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED",
+             "OLY_AUTONOMY_ACTOR", "OLY_AUTONOMY_WORLD", "OLY_AUTONOMY_INTERVAL_MS",
+             "OLY_AUTONOMY_TICKS", "OLY_AUTONOMY_SESSIONS", "OLY_AUTONOMY_PENDING_LIMIT",
+             "OLY_AUTONOMY_MAX_OUTPUT_BYTES", "OLY_AUTONOMY_MAX_STEP_ATTEMPTS"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -1161,6 +1167,117 @@ int run_server(const int argc, char** argv) {
     }
 #endif
 
+    // Optional autonomy executor worker (F5++++++). It closes the loop from the
+    // persisted director turn ledger through durable pure-text model tasks back into the
+    // session timeline and cursor. Without an explicit actor and world it stays off
+    // rather than guessing authority.
+    std::size_t autonomy_worker_threads = 0;
+#if defined(OLY_HAS_AUTONOMY_WORKER)
+    std::optional<obs::Histogram> autonomy_tick_histogram_storage;
+    std::shared_ptr<std::atomic<obs::Histogram*>> autonomy_tick_histogram_target;
+    std::unique_ptr<app::AutonomyWorker> autonomy_worker;
+    {
+        const char* actor_text = std::getenv("OLY_AUTONOMY_ACTOR");
+        const bool any_worker_env =
+            actor_text != nullptr || std::getenv("OLY_AUTONOMY_WORLD") != nullptr ||
+            std::getenv("OLY_AUTONOMY_INTERVAL_MS") != nullptr ||
+            std::getenv("OLY_AUTONOMY_TICKS") != nullptr ||
+            std::getenv("OLY_AUTONOMY_SESSIONS") != nullptr ||
+            std::getenv("OLY_AUTONOMY_PENDING_LIMIT") != nullptr ||
+            std::getenv("OLY_AUTONOMY_MAX_OUTPUT_BYTES") != nullptr ||
+            std::getenv("OLY_AUTONOMY_MAX_STEP_ATTEMPTS") != nullptr;
+        if (any_worker_env) {
+            if (cell_service == nullptr) {
+                app::startup::reject("OLY_AUTONOMY_ACTOR", "requires a configured cell service");
+            }
+            if (std::getenv("OLY_DIRECTOR_DSN") == nullptr) {
+                app::startup::reject("OLY_AUTONOMY_ACTOR", "requires OLY_DIRECTOR_DSN");
+            }
+            if (std::getenv("OLY_TIMELINE_DSN") == nullptr) {
+                app::startup::reject("OLY_AUTONOMY_ACTOR", "requires OLY_TIMELINE_DSN");
+            }
+            if (!cell_service->text_tasks_enabled()) {
+                app::startup::reject("OLY_AUTONOMY_ACTOR",
+                                     "requires OLY_TEXT_TASK_PROVIDER/MODEL/CONFIG_VERSION");
+            }
+            if (actor_text == nullptr || *actor_text == '\0') {
+                app::startup::reject("OLY_AUTONOMY_ACTOR", "is required");
+            }
+            const auto actor = PrincipalId::from_string(actor_text);
+            if (!actor || actor->is_nil()) {
+                app::startup::reject("OLY_AUTONOMY_ACTOR", "must be a non-nil ULID");
+            }
+            const char* world_text = std::getenv("OLY_AUTONOMY_WORLD");
+            if (world_text == nullptr || *world_text == '\0') {
+                app::startup::reject("OLY_AUTONOMY_WORLD", "is required");
+            }
+            const auto world_id = world::WorldId::from_string(world_text);
+            if (!world_id || world_id->is_nil()) {
+                app::startup::reject("OLY_AUTONOMY_WORLD", "must be a non-nil ULID");
+            }
+            const auto tenant = cell::TenantId::from_string(cfg.cell.tenant);
+            if (!tenant || tenant->is_nil()) {
+                app::startup::reject("OLY_CELL_TENANT", "must be a non-nil ULID");
+            }
+            app::AutonomyWorkerOptions worker_options;
+            worker_options.tenant = *tenant;
+            worker_options.world = *world_id;
+            worker_options.actor = *actor;
+            worker_options.interval = std::chrono::milliseconds{
+                size_from_env("OLY_AUTONOMY_INTERVAL_MS", 5000, 1, 3600000)};
+            worker_options.ticks_per_beat = static_cast<std::uint32_t>(
+                size_from_env("OLY_AUTONOMY_TICKS", 4, 1, 16));
+            worker_options.sessions_per_tick = static_cast<std::uint32_t>(
+                size_from_env("OLY_AUTONOMY_SESSIONS", 8, 1, 64));
+            worker_options.pending_limit = static_cast<std::uint32_t>(
+                size_from_env("OLY_AUTONOMY_PENDING_LIMIT", 64, 1, 256));
+            worker_options.max_output_bytes = static_cast<std::uint32_t>(
+                size_from_env("OLY_AUTONOMY_MAX_OUTPUT_BYTES", 2048, 1, 65536));
+            worker_options.max_step_attempts = static_cast<std::uint32_t>(
+                size_from_env("OLY_AUTONOMY_MAX_STEP_ATTEMPTS", 3, 1, 8));
+            autonomy_tick_histogram_target =
+                std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
+            worker_options.on_tick =
+                [target = autonomy_tick_histogram_target](std::chrono::microseconds elapsed) {
+                    auto* histogram = target->load(std::memory_order_acquire);
+                    if (histogram == nullptr) return;
+                    const auto micros = elapsed.count();
+                    histogram->observe_micros(micros > 0
+                                                  ? static_cast<std::uint64_t>(micros)
+                                                  : std::uint64_t{0});
+                };
+            const auto worker_world = worker_options.world;
+            const auto worker_interval_ms = worker_options.interval.count();
+            const auto worker_ticks = worker_options.ticks_per_beat;
+            const auto worker_sessions = worker_options.sessions_per_tick;
+            auto worker = std::make_unique<app::AutonomyWorker>(cell_service,
+                                                                std::move(worker_options));
+            auto started = worker->start();
+            if (!started) {
+                app::startup::reject("OLY_AUTONOMY_ACTOR", started.error().code);
+            }
+            autonomy_worker = std::move(worker);
+            autonomy_worker_threads = autonomy_worker ? 1 : 0;
+            OLY_LOG_INFO(app,
+                         "autonomy worker enabled world={} interval_ms={} ticks={} sessions={}",
+                         worker_world.str(), worker_interval_ms, worker_ticks,
+                         worker_sessions);
+        }
+    }
+#else
+    if (std::getenv("OLY_AUTONOMY_ACTOR") != nullptr ||
+        std::getenv("OLY_AUTONOMY_WORLD") != nullptr ||
+        std::getenv("OLY_AUTONOMY_INTERVAL_MS") != nullptr ||
+        std::getenv("OLY_AUTONOMY_TICKS") != nullptr ||
+        std::getenv("OLY_AUTONOMY_SESSIONS") != nullptr ||
+        std::getenv("OLY_AUTONOMY_PENDING_LIMIT") != nullptr ||
+        std::getenv("OLY_AUTONOMY_MAX_OUTPUT_BYTES") != nullptr ||
+        std::getenv("OLY_AUTONOMY_MAX_STEP_ATTEMPTS") != nullptr) {
+        app::startup::reject("OLY_AUTONOMY_ACTOR",
+                             "is set but this build has no autonomy worker");
+    }
+#endif
+
     // Readiness assembly: configured convergence workers participate in
     // /v1/health/ready so a stopped lane or a failing sweep is visible as not-ready
     // instead of only in operator logs. Probes read bounded diagnostics snapshots and
@@ -1189,6 +1306,21 @@ int run_server(const int argc, char** argv) {
                 if (!raw->running()) return {false, "entitlement.worker_stopped"};
                 const auto diagnostics = raw->diagnostics();
                 if (diagnostics.degraded()) return {false, "entitlement.reconcile_failed"};
+                return {};
+            }});
+    }
+#endif
+#if defined(OLY_HAS_AUTONOMY_WORKER)
+    if (autonomy_worker) {
+        auto* raw = autonomy_worker.get();
+        cfg.readiness_probes.push_back(api::ReadinessProbe{
+            "autonomy_worker", [raw]() -> api::ReadinessProbeResult {
+                if (!raw->running()) return {false, "autonomy.worker_stopped"};
+                const auto diagnostics = raw->diagnostics();
+                if (diagnostics.degraded()) {
+                    return {false, diagnostics.last.scan_failed ? "autonomy.scan_failed"
+                                                                 : "autonomy.action_failed"};
+                }
                 return {};
             }});
     }
@@ -1313,6 +1445,69 @@ int run_server(const int argc, char** argv) {
         } else {
             OLY_LOG_WARN(app, "metric registration failed name={} code={}",
                          "oly_entitlement_reconcile_worker_tick_duration_seconds",
+                         registered.error().code);
+        }
+    }
+#endif
+#if defined(OLY_HAS_AUTONOMY_WORKER)
+    if (autonomy_worker) {
+        auto* raw = autonomy_worker.get();
+        const auto add = [&](const char* name, const char* help,
+                             std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_counter(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        const auto add_gauge = [&](const char* name, const char* help,
+                                   std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_gauge(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        add("oly_autonomy_worker_ticks_total", "Autonomy executor sweeps attempted",
+            [raw] { return raw->diagnostics().ticks; });
+        add("oly_autonomy_worker_sessions_total", "Active sessions visited",
+            [raw] { return raw->diagnostics().sessions_scanned; });
+        add("oly_autonomy_worker_beats_total", "Director beats issued",
+            [raw] { return raw->diagnostics().beats_issued; });
+        add("oly_autonomy_worker_beats_replayed_total", "Director beats replayed",
+            [raw] { return raw->diagnostics().beats_replayed; });
+        add("oly_autonomy_worker_steps_submitted_total", "Model steps submitted",
+            [raw] { return raw->diagnostics().steps_submitted; });
+        add("oly_autonomy_worker_steps_waiting_total", "Model steps awaiting a receipt",
+            [raw] { return raw->diagnostics().steps_waiting; });
+        add("oly_autonomy_worker_steps_committed_total", "Model steps committed",
+            [raw] { return raw->diagnostics().steps_committed; });
+        add("oly_autonomy_worker_steps_retried_total", "Model steps rotated after a failed attempt",
+            [raw] { return raw->diagnostics().steps_retried; });
+        add("oly_autonomy_worker_steps_failed_total", "Model steps parked as failed",
+            [raw] { return raw->diagnostics().steps_failed; });
+        add("oly_autonomy_worker_turns_acked_total", "Consumed turns acknowledged",
+            [raw] { return raw->diagnostics().turns_acked; });
+        add("oly_autonomy_worker_unknown_total", "Autonomy actions with unknown outcome",
+            [raw] { return raw->diagnostics().unknown; });
+        add("oly_autonomy_worker_failed_total", "Autonomy action failures",
+            [raw] { return raw->diagnostics().failed; });
+        add("oly_autonomy_worker_scan_failures_total", "Autonomy sweeps that failed to scan",
+            [raw] { return raw->diagnostics().scan_failures; });
+        add_gauge("oly_autonomy_worker_degraded",
+                  "1 when the last autonomy sweep failed",
+                  [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+        if (auto registered = s.metrics().add_histogram(
+                "oly_autonomy_worker_tick_duration_seconds",
+                "Autonomy executor sweep duration in seconds",
+                obs::kDefaultLatencyBucketsMicros);
+            registered) {
+            autonomy_tick_histogram_storage.emplace(*registered);
+            if (autonomy_tick_histogram_target) {
+                autonomy_tick_histogram_target->store(&*autonomy_tick_histogram_storage,
+                                                      std::memory_order_release);
+            }
+        } else {
+            OLY_LOG_WARN(app, "metric registration failed name={} code={}",
+                         "oly_autonomy_worker_tick_duration_seconds",
                          registered.error().code);
         }
     }
@@ -1540,16 +1735,20 @@ int run_server(const int argc, char** argv) {
                                                        replica_threads,
                                                        cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
                                                        cfg.durable_message_receipts ? 1 : 0,
+                                                       0 /* task_storage runs in oly-task-worker */,
                                                        budget_worker_threads,
-                                                       entitlement_worker_threads);
+                                                       entitlement_worker_threads,
+                                                       autonomy_worker_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
                                      replica_threads,
                                      cfg.cell.enabled() ? cfg.cell.effective_io_threads() : 0,
                                      cfg.durable_message_receipts ? 1 : 0,
+                                     0 /* task_storage */,
                                      budget_worker_threads,
-                                     entitlement_worker_threads);
+                                     entitlement_worker_threads,
+                                     autonomy_worker_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -1616,6 +1815,9 @@ int run_server(const int argc, char** argv) {
 #endif
 #if defined(OLY_HAS_ENTITLEMENT_WORKER)
     if (entitlement_reconcile_worker) entitlement_reconcile_worker->stop();
+#endif
+#if defined(OLY_HAS_AUTONOMY_WORKER)
+    if (autonomy_worker) autonomy_worker->stop();
 #endif
     s.stop();
     gw_domain.stop();

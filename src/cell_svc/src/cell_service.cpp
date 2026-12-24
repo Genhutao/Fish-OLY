@@ -700,6 +700,34 @@ Result<ReceiptLookup> CellService::get_receipt(const CommandIdentity& identity,
     return impl_->store->lookup(identity, reader);
 }
 
+Result<ReceiptLookup> CellService::lookup_text_task_receipt(const StreamKey& stream,
+                                                            PrincipalId principal,
+                                                            const CommandId& command,
+                                                            PrincipalId reader) {
+    if (stream.tenant.is_nil() || stream.stream.is_nil() || principal.is_nil() ||
+        command.is_nil() || reader.is_nil()) {
+        return unexpected(err("cell.invalid_command", "invalid text task receipt lookup"));
+    }
+    // The admitted identity is a deterministic function of the command key, the command
+    // timestamp and the trusted signing key, so re-issuing from the same stored command
+    // reproduces the exact identity the submit path admitted (no new randomness).
+    const std::int64_t issued_at = command_issued_at(command);
+    const CommandKey key{stream, principal, model_text_action, command};
+    auto issued = issue_for(impl_->options, key, issued_at);
+    if (!issued) return unexpected(issued.error());
+    return impl_->store->lookup(issued->identity, reader);
+}
+
+std::uint32_t CellService::text_task_max_output_bytes() const noexcept {
+    return impl_->options.max_output_bytes_limit;
+}
+
+bool CellService::text_tasks_enabled() const noexcept {
+    const auto& options = impl_->options;
+    return !options.text_task_provider.empty() && !options.text_task_model.empty() &&
+           !options.text_task_config_version.empty();
+}
+
 WorldCreateOutcome CellService::create_world(const CreateWorldRequest& request) {
     return detail::execute_create_world(impl_->options, *impl_->store, impl_->ids,
                                         impl_->id_mutex, request);
@@ -1208,6 +1236,23 @@ Result<director::DirectorBatchView> CellService::get_director_batch(
 Result<director::DirectorBatchPage> CellService::list_director_batches(
     const DirectorListBatchesQuery& query) {
     return detail::list_director_batches(impl_->options, query);
+}
+
+// ── Autonomy executor run checkpoint (F5++++++) ─────────────────────────────
+
+Result<director::DirectorAutonomyRun> CellService::get_director_autonomy_run(
+    const DirectorAutonomyRunQuery& query) {
+    return detail::read_director_autonomy_run(impl_->options, query);
+}
+
+Result<director::DirectorAutonomyRun> CellService::save_director_autonomy_run(
+    const SaveDirectorAutonomyRunCommand& command) {
+    return detail::save_director_autonomy_run(impl_->options, command);
+}
+
+Result<director::DirectorAutonomyRun> CellService::retry_director_autonomy_run(
+    const RetryDirectorAutonomyRunCommand& command) {
+    return detail::retry_director_autonomy_run(impl_->options, command);
 }
 
 // ── Subscription / entitlement ledger ──────────────────────────────────────

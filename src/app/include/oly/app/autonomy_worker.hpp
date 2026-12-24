@@ -1,0 +1,138 @@
+// OLY · app: F5++++++ bounded autonomy executor worker.
+//
+// The persisted director control plane (F5+), immutable turn ledger (F5++), consumption
+// cursor (F5+++) and the executor run checkpoint together describe what an autonomous
+// session should do next; this worker is the runtime that actually closes the loop:
+//
+//   active session -> director.tick (running only) -> pending turn intent
+//     -> submit one pure-text model task for the active step (durable command)
+//     -> observe the Cell receipt until terminal
+//     -> committed: advance the session timeline to the committed stream head
+//     -> next step or director.ack of the consumed turn + injection watermark
+//
+// Every side effect is idempotent: tick/ack/advance command ids are deterministic per
+// logical operation and the step command identity is persisted in an optimistic CAS
+// checkpoint before the task is submitted, so retries and restarts reuse the same
+// command instead of issuing a second model request. A paused session (any paused
+// director mode) never ticks and never executes pending turns until it resumes. Only
+// active timeline sessions of one configured world are visited per sweep; sealed
+// sessions are skipped by the active filter.
+//
+// Stream binding and failure semantics:
+//   * a lineage session is executed against the Cell stream whose StreamId bytes equal
+//     the session id bytes; no stream is created implicitly. Sessions whose stream is
+//     missing, not in the configured text-task partition, or not readable/writable by
+//     the actor are skipped without side effects and never flap server readiness;
+//   * a terminally non-committed model task is retried with a fresh step command up to
+//     `max_step_attempts` total attempts. Once exhausted, the checkpoint parks in
+//     `failed` and the turn is NOT acked, so pending turns/injections are never silently
+//     consumed by a failure; an operator recovers it through retry_director_autonomy_run
+//     (HTTP POST .../director/autonomy/retry) which resets it to 'none' under CAS;
+//   * each new step prompt carries up to four recent `model.text.completed` outputs from
+//     the session stream (best-effort context) plus pending injections up to the turn's
+//     injection watermark.
+//
+// The worker never uses the checkpoint as the source of truth for the task outcome (the
+// Cell receipt is the authority) and never turns an ambiguous COMMIT into a definite
+// failure: unknown observations count separately and are retried on the next sweep.
+#pragma once
+
+#include "oly/cell_svc/cell_service.hpp"
+#include "oly/core/result.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+namespace oly::app {
+
+struct AutonomyWorkerOptions {
+    cell::TenantId tenant;
+    world::WorldId world;
+    PrincipalId actor;
+    std::chrono::milliseconds interval{5000};
+    // Quantized beats handed to one director.tick call (1..16). With the minimum
+    // Q16.16 rate 0.25 four beats always grant at least one turn.
+    std::uint32_t ticks_per_beat{4};
+    // Active sessions visited per sweep (1..64); a rotating keyset cursor visits the
+    // whole world fairly across sweeps.
+    std::uint32_t sessions_per_tick{8};
+    // Pending snapshot page bound (1..256); also bounds how many pending injections
+    // feed one step prompt.
+    std::uint32_t pending_limit{64};
+    // Requested per-task output byte ceiling (1..65536); clamped to the service limit.
+    std::uint32_t max_output_bytes{2048};
+    // Total attempts (1..8, default 3) for one model step before parking in 'failed'.
+    std::uint32_t max_step_attempts{3};
+    std::function<void(std::chrono::microseconds)> on_tick;
+};
+
+struct AutonomyTickResult {
+    std::uint32_t sessions_scanned{};
+    std::uint32_t beats_issued{};
+    std::uint32_t beats_replayed{};
+    std::uint32_t steps_submitted{};
+    std::uint32_t steps_waiting{};
+    std::uint32_t steps_committed{};
+    std::uint32_t steps_retried{};
+    std::uint32_t steps_failed{};
+    std::uint32_t turns_acked{};
+    std::uint32_t skipped{};
+    std::uint32_t unknown{};
+    std::uint32_t failed{};
+    bool scan_failed{};
+};
+
+// Low-cardinality operator alert code, or nullptr when the sweep is nominal. Never
+// carries session ids, stream ids or payloads.
+const char* autonomy_alert_code(const AutonomyTickResult& result) noexcept;
+
+struct AutonomyWorkerDiagnostics {
+    std::uint64_t ticks{};
+    std::uint64_t sessions_scanned{};
+    std::uint64_t beats_issued{};
+    std::uint64_t beats_replayed{};
+    std::uint64_t steps_submitted{};
+    std::uint64_t steps_waiting{};
+    std::uint64_t steps_committed{};
+    std::uint64_t steps_retried{};
+    std::uint64_t steps_failed{};
+    std::uint64_t turns_acked{};
+    std::uint64_t skipped{};
+    std::uint64_t unknown{};
+    std::uint64_t failed{};
+    std::uint64_t scan_failures{};
+    AutonomyTickResult last;
+
+    bool degraded() const noexcept { return last.scan_failed || last.failed > 0; }
+};
+
+Result<void> validate_autonomy_worker_options(const AutonomyWorkerOptions& options);
+
+class AutonomyWorker final {
+public:
+    AutonomyWorker(std::shared_ptr<cell_svc::CellService> service,
+                   AutonomyWorkerOptions options);
+    ~AutonomyWorker();
+    AutonomyWorker(const AutonomyWorker&) = delete;
+    AutonomyWorker& operator=(const AutonomyWorker&) = delete;
+
+    // Starts one background thread that sweeps once immediately and then every interval.
+    Result<void> start();
+    void stop();
+    bool running() const noexcept;
+
+    // One synchronous bounded sweep. Safe without start(); sweeps are serialized.
+    AutonomyTickResult run_once();
+
+    // Thread-safe cumulative counters and last-sweep snapshot for readiness probes and
+    // operator diagnostics. Never blocks on an in-flight sweep.
+    AutonomyWorkerDiagnostics diagnostics() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace oly::app

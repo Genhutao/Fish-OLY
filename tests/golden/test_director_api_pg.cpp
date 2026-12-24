@@ -1835,3 +1835,184 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
     REQUIRE(api.get(batches_path, "da-read").result_int() == 200);
     REQUIRE(api.get(batches_path + "/" + first_batch_id, "da-read").result_int() == 200);
 }
+
+TEST_CASE("Director autonomy checkpoint HTTP read is permission-checked and non-materializing",
+          "[integration][api][cell][director][autonomy]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy HTTP integration skipped");
+    DirectorApiFixture api(*pg, true);
+    const auto session = api.seed_session(4);
+    const director::DirectorScope scope{api.tenant, api.world};
+    const std::string path = api.director_path(session, "autonomy");
+
+    // Canonical default read: revision 0, idle, and zero materialized rows.
+    auto idle = body_at(api.get(path, "da-read"), 200);
+    CHECK(jstr(idle.at("state")) == "ok");
+    CHECK(jstr(idle.at("world")) == api.world.str());
+    const auto& idle_run = idle.at("autonomy").as_object();
+    CHECK(idle_run.at("revision").to_number<std::int64_t>() == 0);
+    CHECK(idle_run.at("initialized").as_bool() == false);
+    CHECK(idle_run.at("active").as_bool() == false);
+    CHECK(jstr(idle_run.at("step_state")) == "none");
+    CHECK(idle_run.at("step_command").is_null());
+    cell_pg::Args scope_args;
+    scope_args.id(api.tenant);
+    scope_args.id(api.world);
+    CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.director_autonomy_runs "
+        "WHERE tenant_id = $1 AND world_id = $2", scope_args) == 0);
+
+    // Persist a failed checkpoint directly in the store for read/retry coverage.
+    director::DirectorAutonomyRun next;
+    next.ledger_scope = {scope, session};
+    next.active_turn = pg->next_id<director::DirectorTurnId>();
+    next.active_turn_seq = 2;
+    next.active_turn_created_at_ms = world_pg::wall_now(pg->conn) - 1000;
+    next.active_turn_turns = 3;
+    next.active_turn_injection_watermark = 4;
+    next.active_step = 1;
+    next.step_attempts = 3;
+    next.step_state = director::AutonomyStepState::failed;
+    next.step_command = pg->next_id<CommandId>();
+    next.step_error = "cancelled";
+    director::SaveAutonomyRunRequest save;
+    save.ledger_scope = {scope, session};
+    save.expected_revision = 0;
+    save.next = next;
+    save.actor = api.owner;
+    auto stored = api.director->save_autonomy_run(save);
+    REQUIRE(stored);
+
+    auto read = body_at(api.get(path, "da-read"), 200).at("autonomy").as_object();
+    CHECK(read.at("revision").to_number<std::int64_t>() == 1);
+    CHECK(read.at("active").as_bool() == true);
+    CHECK(jstr(read.at("active_turn_id")) == next.active_turn->str());
+    CHECK(read.at("active_turn_seq").to_number<std::int64_t>() == 2);
+    CHECK(read.at("active_step").to_number<std::int64_t>() == 1);
+    CHECK(read.at("step_attempts").to_number<std::int64_t>() == 3);
+    CHECK(jstr(read.at("step_state")) == "failed");
+    CHECK(jstr(read.at("step_error")) == "cancelled");
+    CHECK(jstr(read.at("step_command")) == next.step_command.str());
+
+    require_error(api.get(path, "da-reply"), 403, "insufficient_scope");
+    require_error(api.get(path, "db-read"), 403, "director.permission_denied");
+    const auto absent_session = pg->next_id<SessionId>();
+    require_error(api.get(api.director_path(absent_session, "autonomy"), "da-read"),
+                  404, "director.session_not_found");
+
+    // Without a configured director store the read fails closed with 503.
+    DirectorApiFixture no_store(*pg, false, false);
+    const auto ns = no_store.seed_session(0);
+    require_error(no_store.get(no_store.director_path(ns, "autonomy"), "da-read"),
+                  503, "director.unavailable");
+}
+
+TEST_CASE("Director autonomy retry HTTP resets parked steps under CAS, scope and perm_director",
+          "[integration][api][cell][director][autonomy]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy retry HTTP integration skipped");
+    DirectorApiFixture api(*pg, true);
+    const auto session = api.seed_session(5);
+    const director::DirectorScope scope{api.tenant, api.world};
+
+    director::DirectorAutonomyRun next;
+    next.ledger_scope = {scope, session};
+    next.active_turn = pg->next_id<director::DirectorTurnId>();
+    next.active_turn_seq = 1;
+    next.active_turn_created_at_ms = world_pg::wall_now(pg->conn) - 1000;
+    next.active_turn_turns = 2;
+    next.active_turn_injection_watermark = 3;
+    next.active_step = 0;
+    next.step_state = director::AutonomyStepState::none;
+    director::SaveAutonomyRunRequest save;
+    save.ledger_scope = {scope, session};
+    save.expected_revision = 0;
+    save.next = next;
+    save.actor = api.owner;
+    auto rev1 = api.director->save_autonomy_run(save);
+    REQUIRE(rev1);
+
+    // Non-failed step cannot be retried (409).
+    const std::string retry_path = api.director_path(session, "autonomy/retry");
+    require_error(api.post(retry_path, bj::object{{"expected_revision", 1}}, "da-admin"),
+                  409, "director.autonomy_not_failed");
+
+    // Park into 'failed' at revision 2.
+    next.step_state = director::AutonomyStepState::failed;
+    next.step_attempts = 3;
+    next.step_command = pg->next_id<CommandId>();
+    next.step_error = "text_task.upstream_failed";
+    save.expected_revision = 1;
+    save.next = next;
+    auto rev2 = api.director->save_autonomy_run(save);
+    REQUIRE(rev2);
+    const auto expected_rev = static_cast<std::int64_t>(rev2->revision);
+
+    require_error(api.post(retry_path, bj::object{{"expected_revision", expected_rev}}, "da-read"),
+                  403, "insufficient_scope");
+    require_error(api.post(retry_path, bj::object{{"expected_revision", expected_rev}}, "db-admin"),
+                  403, "director.permission_denied");
+    require_error(api.post(retry_path, bj::object{}, "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(retry_path, bj::object{{"expected_revision", 0}}, "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(retry_path, bj::object{{"expected_revision", -1}}, "da-admin"),
+                  400, "validation_failed");
+    require_error(api.post(retry_path, bj::object{{"expected_revision", expected_rev + 5}}, "da-admin"),
+                  409, "director.autonomy_conflict");
+
+    auto ok = body_at(api.post(retry_path, bj::object{{"expected_revision", expected_rev}},
+                               "da-admin"), 200);
+    CHECK(jstr(ok.at("state")) == "ok");
+    const auto& recovered = ok.at("autonomy").as_object();
+    CHECK(recovered.at("revision").to_number<std::int64_t>() == expected_rev + 1);
+    CHECK(jstr(recovered.at("step_state")) == "none");
+    CHECK(recovered.at("step_attempts").to_number<std::int64_t>() == 0);
+    CHECK(recovered.at("step_command").is_null());
+    CHECK(jstr(recovered.at("step_error")).empty());
+    CHECK(jstr(recovered.at("active_turn_id")) == next.active_turn->str());
+    CHECK(recovered.at("active_step").to_number<std::int64_t>() == 0);
+
+    // Immediate retry on a non-failed step with the new revision is a 409; retry never acks.
+    require_error(api.post(retry_path, bj::object{{"expected_revision", expected_rev + 1}}, "da-admin"),
+                  409, "director.autonomy_not_failed");
+    cell_pg::Args cursor_args;
+    cursor_args.id(api.tenant);
+    cursor_args.id(api.world);
+    CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.director_cursors "
+        "WHERE tenant_id = $1 AND world_id = $2", cursor_args) == 0);
+
+    // Survives an HTTP server + service restart.
+    api.restart();
+    auto reread = body_at(api.get(api.director_path(session, "autonomy"), "da-read"), 200)
+                      .at("autonomy").as_object();
+    CHECK(reread.at("revision").to_number<std::int64_t>() == expected_rev + 1);
+    CHECK(jstr(reread.at("step_state")) == "none");
+
+    // Sealed sessions reject retry even with a matching failed revision (409 session_sealed).
+    const auto sealed_session = api.seed_session(6, false);
+    director::DirectorAutonomyRun failed_next = next;
+    failed_next.ledger_scope = {scope, sealed_session};
+    failed_next.step_state = director::AutonomyStepState::failed;
+    failed_next.step_attempts = 3;
+    failed_next.step_command = pg->next_id<CommandId>();
+    failed_next.step_error = "cancelled";
+    director::SaveAutonomyRunRequest sealed_save;
+    sealed_save.ledger_scope = {scope, sealed_session};
+    sealed_save.expected_revision = 0;
+    sealed_save.next = failed_next;
+    sealed_save.actor = api.owner;
+    REQUIRE(api.director->save_autonomy_run(sealed_save));
+    cell_pg::Args seal_args;
+    seal_args.id(api.tenant);
+    seal_args.id(api.world);
+    seal_args.id(sealed_session);
+    cell_pg::sql(pg->conn,
+        "UPDATE oly_cell.lineage_sessions SET sealed_at_ms = oly_cell.wall_ms(), "
+        "updated_at_ms = oly_cell.wall_ms(), revision = revision + 1 "
+        "WHERE tenant_id = $1 AND world_id = $2 AND session_id = $3", seal_args);
+    require_error(api.post(api.director_path(sealed_session, "autonomy/retry"),
+                           bj::object{{"expected_revision", 1}}, "da-admin"),
+                  409, "director.session_sealed");
+}

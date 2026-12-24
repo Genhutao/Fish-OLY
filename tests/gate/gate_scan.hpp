@@ -120,6 +120,13 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/entitlement_reconcile_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
         {"src/app/src/entitlement_reconcile_worker.cpp", "std::lock_guard", "对账/生命周期短临界区"},
         {"src/app/src/entitlement_reconcile_worker.cpp", "std::unique_lock", "停机与周期等待"},
+        // F5++++++ autonomy executor lane: fixed thread, serialized bounded sweeps and
+        // a separate short stats lock so readiness probes never wait on SQL/HTTP calls.
+        {"src/app/src/autonomy_worker.cpp", "std::thread", "固定自治执行器扫描专线"},
+        {"src/app/src/autonomy_worker.cpp", "std::mutex", "单轮扫描/统计快照/生命周期短串行化"},
+        {"src/app/src/autonomy_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
+        {"src/app/src/autonomy_worker.cpp", "std::lock_guard", "扫描/统计/生命周期短临界区"},
+        {"src/app/src/autonomy_worker.cpp", "std::unique_lock", "停机与周期等待"},
         // Blocking host shutdown/recovery only; never a reactor/IO lane. The mutex
         // covers filesystem publication/capacity as one operation, not a short lock.
         {"src/app/src/task_handoff_spool.cpp", "std::mutex", "宿主本地交接文件发布与容量串行化"},

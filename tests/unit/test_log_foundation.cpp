@@ -111,4 +111,12 @@ TEST_CASE("P25 线程预算表：总额核对 + 失配定位", "[app][budget]") 
     REQUIRE(missing[0].name == "cell_io");
     REQUIRE(missing[1].name == "strict_read");
     REQUIRE(missing[2].name == "task_storage");
+
+    // 后台 worker 线程按各自命名行独立核对，不能串到 task_storage 行。
+    const auto workers = app::ThreadBudget::standard(2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1);
+    REQUIRE(workers.total() == b.total() + 3);
+    REQUIRE(workers.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1).empty());
+    const auto bad_autonomy = workers.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 2);
+    REQUIRE(bad_autonomy.size() == 1);
+    REQUIRE(bad_autonomy[0].name == "autonomy_worker");
 }

@@ -222,6 +222,10 @@ public:
         const api::CellDirectorCursorReadRequest& request) override;
     Result<director::DirectorPending> list_director_pending(
         const api::CellDirectorPendingRequest& request) override;
+    Result<director::DirectorAutonomyRun> get_director_autonomy_run(
+        const api::CellDirectorAutonomyReadRequest& request) override;
+    Result<director::DirectorAutonomyRun> retry_director_autonomy_run(
+        const api::CellDirectorAutonomyRetryRequest& request) override;
     api::CellDirectorInjectionRecallOutcome recall_director_injection(
         const api::CellDirectorRecallInjectionRequest& request) override;
     Result<api::CellDirectorMemoryApplyResult> apply_director_memory_translations(

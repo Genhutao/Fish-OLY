@@ -799,6 +799,78 @@ Result<director::DirectorBatchPage> list_director_batches(
     return options.director_store->list_batches(request);
 }
 
+Result<director::DirectorAutonomyRun> read_director_autonomy_run(
+    const CellServiceOptions& options, const DirectorAutonomyRunQuery& query) {
+    Error rejected{};
+    if (read_rejected(options.director_store, query.scope, query.reader, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::GetAutonomyRunRequest request;
+    request.ledger_scope = director::DirectorTurnScope{query.scope, query.session};
+    request.reader = query.reader;
+    if (auto valid = director::validate_get_autonomy_run_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->get_autonomy_run(request);
+}
+
+Result<director::DirectorAutonomyRun> save_director_autonomy_run(
+    const CellServiceOptions& options, const SaveDirectorAutonomyRunCommand& command) {
+    Error rejected{};
+    if (read_rejected(options.director_store, command.scope, command.actor, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    director::SaveAutonomyRunRequest request;
+    request.ledger_scope = director::DirectorTurnScope{command.scope, command.session};
+    request.expected_revision = command.expected_revision;
+    request.next = command.next;
+    // The command's scope/session own row identity; normalize the embedded copy so
+    // callers never have to duplicate it consistently.
+    request.next.ledger_scope = request.ledger_scope;
+    request.actor = command.actor;
+    if (auto valid = director::validate_save_autonomy_run_request(request); !valid) {
+        return unexpected(valid.error());
+    }
+    return options.director_store->save_autonomy_run(request);
+}
+
+Result<director::DirectorAutonomyRun> retry_director_autonomy_run(
+    const CellServiceOptions& options, const RetryDirectorAutonomyRunCommand& command) {
+    Error rejected{};
+    if (read_rejected(options.director_store, command.scope, command.actor, rejected)) {
+        return unexpected(std::move(rejected));
+    }
+    if (command.session.is_nil()) {
+        return unexpected(err("director.invalid_scope", "autonomy session is required"));
+    }
+    director::GetAutonomyRunRequest get;
+    get.ledger_scope = director::DirectorTurnScope{command.scope, command.session};
+    get.reader = command.actor;
+    auto current = options.director_store->get_autonomy_run(get);
+    if (!current) return unexpected(current.error());
+    if (current->revision != command.expected_revision) {
+        return unexpected(err("director.autonomy_conflict",
+                              "autonomy run revision did not match"));
+    }
+    if (current->step_state != director::AutonomyStepState::failed) {
+        return unexpected(err("director.autonomy_not_failed",
+                              "only a failed autonomy step can be retried"));
+    }
+    director::DirectorAutonomyRun next = *current;
+    next.step_state = director::AutonomyStepState::none;
+    next.step_attempts = 0;
+    next.step_command = CommandId{};
+    next.step_error.clear();
+
+    SaveDirectorAutonomyRunCommand save;
+    save.scope = command.scope;
+    save.session = command.session;
+    save.expected_revision = current->revision;
+    save.next = std::move(next);
+    save.actor = command.actor;
+    return save_director_autonomy_run(options, save);
+}
+
 } // namespace oly::cell_svc::detail
 
 namespace oly::cell_svc {

@@ -263,6 +263,25 @@ public:
     Result<cell::ReceiptLookup> get_receipt(const cell::CommandIdentity& identity,
                                             oly::PrincipalId reader);
 
+    // Reads the receipt of a previously submitted pure-text task by re-deriving the
+    // deterministic command identity from the original command ULID (same issued_at and
+    // signing key, so the same trusted composition must stay stable). The reader must
+    // hold read permission on the stream. `absent` means no receipt exists and the
+    // admission window is still open; `expired` means no receipt exists and that window
+    // passed, so the command can no longer be admitted. The returned identity is never
+    // used to resubmit with a changed digest.
+    Result<cell::ReceiptLookup> lookup_text_task_receipt(const cell::StreamKey& stream,
+                                                         oly::PrincipalId principal,
+                                                         const CommandId& command,
+                                                         oly::PrincipalId reader);
+
+    // Server-fixed per-task output byte ceiling (1..65536); exposed so runtime executors
+    // can clamp configured task output sizes instead of failing every submission.
+    std::uint32_t text_task_max_output_bytes() const noexcept;
+    // True when the trusted provider/model/config_version triple is configured, so
+    // assembly can refuse to start a model-task runtime that could never submit.
+    bool text_tasks_enabled() const noexcept;
+
     // F1 world / role / permission operations. Mutations issue signed Cell command
     // identities/digests and reuse durable receipt/epoch/UnknownCommit semantics;
     // reads require current world read permission and never mutate or activate.
@@ -444,6 +463,20 @@ public:
     Result<director::DirectorBatchView> get_director_batch(const DirectorBatchQuery& query);
     Result<director::DirectorBatchPage> list_director_batches(
         const DirectorListBatchesQuery& query);
+
+    // F5++++++ autonomy executor checkpoint. `get_director_autonomy_run` returns the
+    // canonical default (revision 0, idle) without materializing a row; the save is an
+    // optimistic revision CAS that requires current perm_director. An ambiguous save
+    // COMMIT is reported as director.commit_unknown and is safe to retry by re-reading.
+    Result<director::DirectorAutonomyRun> get_director_autonomy_run(
+        const DirectorAutonomyRunQuery& query);
+    Result<director::DirectorAutonomyRun> save_director_autonomy_run(
+        const SaveDirectorAutonomyRunCommand& command);
+    // Resets one parked ('failed') step to 'none' under optimistic CAS and current
+    // perm_director. Revision mismatch is director.autonomy_conflict; a non-failed step
+    // is director.autonomy_not_failed. Never acks the cursor or touches timeline heads.
+    Result<director::DirectorAutonomyRun> retry_director_autonomy_run(
+        const RetryDirectorAutonomyRunCommand& command);
 
     // F4+ subscription/entitlement ledger. Mutations issue signed command identities over
     // the deterministic per-tenant entitlement control resource; the store owns

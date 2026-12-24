@@ -558,6 +558,9 @@ TEST_CASE("Director PG gates schema 0029 and serves canonical default state",
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 29 "
         "AND candidate = '0029_director_batches'") == 1);
     CHECK(world_pg::count_rows(pg->conn,
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 36 "
+        "AND candidate = '0036_director_autonomy'") == 1);
+    CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('director_states',"
         "'director_injections','director_recalls','director_commands')") == 4);
@@ -566,14 +569,15 @@ TEST_CASE("Director PG gates schema 0029 and serves canonical default state",
         "('oly_cell.director_cursor_commands'), "
         "('oly_cell.director_injection_recalls'), "
         "('oly_cell.director_memory_translations'), "
-        "('oly_cell.director_batches'), ('oly_cell.director_batch_items')) "
-        "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL") == 6);
-    // 10 from 0023, 5 from 0026, 7 from 0027, 2 from 0028 and 6 from 0029;
+        "('oly_cell.director_batches'), ('oly_cell.director_batch_items'), "
+        "('oly_cell.director_autonomy_runs')) "
+        "AS expected(name) WHERE to_regclass(expected.name) IS NOT NULL") == 7);
+    // 10 from 0023, 5 from 0026, 7 from 0027, 2 from 0028, 6 from 0029 and 2 from 0036;
     // foreign-key triggers are internal.
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'oly_cell' "
-        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 30);
+        "AND c.relname LIKE 'director_%' AND NOT t.tgisinternal") == 32);
 
     const auto fixture = h.new_scope();
     const auto session = h.register_root(fixture.scope, fixture.owner, 4);

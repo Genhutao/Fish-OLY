@@ -41,6 +41,7 @@ add_executable(oly_tests
     unit/test_budget_domain.cpp
     unit/test_timeline_domain.cpp
     unit/test_director_domain.cpp
+    unit/test_autonomy.cpp
     unit/test_entitlement_domain.cpp
     unit/test_memory_identity.cpp
     unit/test_memory_versioned_review.cpp
@@ -266,8 +267,15 @@ if(TARGET Oly::timeline_pg)
 endif()
 
 if(TARGET Oly::director_pg)
-    target_sources(oly_tests PRIVATE unit/test_director_pg.cpp)
+    target_sources(oly_tests PRIVATE unit/test_director_pg.cpp unit/test_director_autonomy_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::director_pg)
+endif()
+
+if(TARGET Oly::autonomy_worker AND TARGET Oly::text_task_executor AND
+   TARGET Oly::task_storage_worker AND TARGET Oly::timeline_pg)
+    target_sources(oly_tests PRIVATE golden/test_autonomy_worker_pg.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::autonomy_worker Oly::timeline_pg
+        Oly::task_storage_worker Oly::text_task_executor)
 endif()
 
 if(TARGET Oly::entitlement_pg)
