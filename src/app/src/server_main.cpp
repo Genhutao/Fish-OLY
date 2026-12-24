@@ -624,16 +624,56 @@ int run_server(const int argc, char** argv) {
     if (!options.demo) production = load_production_config();
     // Trusted external identity issuers (optional). Parsed before log threads and
     // directory creation so malformed secret/key configuration fails closed with
-    // exit 2. The ring hot-reloads the config and any referenced JWKS files.
+    // exit 2. The ring hot-reloads the config and any referenced JWKS files, and
+    // refreshes remote OIDC discovery/JWKS on its fixed background thread.
     std::shared_ptr<api::ExternalIssuerRing> external_issuer_ring;
-    if (const char* issuers_file = std::getenv("OLY_AUTH_EXTERNAL_ISSUERS_FILE");
-        issuers_file != nullptr && *issuers_file != '\0') {
-        auto opened = api::ExternalIssuerRing::open(
-            issuers_file, std::chrono::milliseconds{1000});
-        if (!opened.has_value()) {
-            app::startup::reject(opened.error().code, opened.error().message);
+    {
+        const char* issuers_file = std::getenv("OLY_AUTH_EXTERNAL_ISSUERS_FILE");
+        const bool has_issuers_file = issuers_file != nullptr && *issuers_file != '\0';
+        const bool oidc_env_present =
+            std::getenv("OLY_AUTH_EXTERNAL_OIDC_REFRESH_MS") != nullptr ||
+            std::getenv("OLY_AUTH_EXTERNAL_OIDC_RETRY_MS") != nullptr ||
+            std::getenv("OLY_AUTH_EXTERNAL_OIDC_CA_FILE") != nullptr;
+        if (oidc_env_present && !has_issuers_file) {
+            app::startup::reject("OLY_AUTH_EXTERNAL_ISSUERS_FILE",
+                                 "is required when OIDC settings are provided");
         }
-        external_issuer_ring = std::move(*opened);
+        if (has_issuers_file) {
+            api::ExternalIssuerRingOptions ring_options;
+            ring_options.min_reload_interval = std::chrono::milliseconds{1000};
+            if (const char* raw = std::getenv("OLY_AUTH_EXTERNAL_OIDC_REFRESH_MS");
+                raw != nullptr) {
+                ring_options.oidc_refresh_interval = std::chrono::milliseconds{
+                    app::startup::parse_unsigned<std::uint64_t>(
+                        "OLY_AUTH_EXTERNAL_OIDC_REFRESH_MS", raw, 1000, 86400000)};
+            }
+            if (const char* raw = std::getenv("OLY_AUTH_EXTERNAL_OIDC_RETRY_MS");
+                raw != nullptr) {
+                ring_options.oidc_retry_interval = std::chrono::milliseconds{
+                    app::startup::parse_unsigned<std::uint64_t>(
+                        "OLY_AUTH_EXTERNAL_OIDC_RETRY_MS", raw, 100, 3600000)};
+            }
+            if (const char* raw = std::getenv("OLY_AUTH_EXTERNAL_OIDC_CA_FILE");
+                raw != nullptr && *raw != '\0') {
+                std::error_code ec;
+                const std::filesystem::path ca_path{raw};
+                if (!std::filesystem::is_regular_file(ca_path, ec) || ec) {
+                    app::startup::reject("OLY_AUTH_EXTERNAL_OIDC_CA_FILE",
+                                         "must be a readable regular file");
+                }
+                const auto ca_size = std::filesystem::file_size(ca_path, ec);
+                if (ec || ca_size == 0 || ca_size > (4u << 20)) {
+                    app::startup::reject("OLY_AUTH_EXTERNAL_OIDC_CA_FILE",
+                                         "must be a non-empty file up to 4 MiB");
+                }
+                ring_options.oidc_ca_file = ca_path;
+            }
+            auto opened = api::ExternalIssuerRing::open(issuers_file, ring_options);
+            if (!opened.has_value()) {
+                app::startup::reject(opened.error().code, opened.error().message);
+            }
+            external_issuer_ring = std::move(*opened);
+        }
     }
     const auto port = options.port;
     const std::filesystem::path root_dir{options.root_dir};

@@ -515,6 +515,8 @@ public:
     std::uint64_t exchange_rejected() const noexcept;
     std::uint64_t external_issuer_reload_generation() const noexcept;
     std::uint64_t external_issuer_reload_failures() const noexcept;
+    std::uint64_t external_oidc_refresh_successes() const noexcept;
+    std::uint64_t external_oidc_refresh_failures() const noexcept;
 
     // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
     // 未启用的部署：enabled=false、run_tier_once()==0、status 空表——

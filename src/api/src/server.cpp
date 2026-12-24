@@ -2505,7 +2505,16 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         const auto now_ms = impl.owner->api_epoch_ms();
         const auto verified = api::verify_external_assertion(assertion, issuers, now_ms);
         if (!verified.has_value()) {
-            return rejected(401, verified.error().code, verified.error().message);
+            // A rotated IdP key looks like an unknown key / bad signature on the first
+            // request after rotation: nudge the OIDC ring to refresh promptly (rate
+            // limited inside the ring). Static-secret rings ignore this as a no-op.
+            const auto& code = verified.error().code;
+            if (const auto& ring = impl.cfg().external_issuer_ring; ring != nullptr &&
+                (code == "external_assertion.key_unknown" ||
+                 code == "external_assertion.signature_invalid")) {
+                ring->request_refresh();
+            }
+            return rejected(401, code, verified.error().message);
         }
         const auto bound =
             impl.external_identities().resolve(verified->issuer, verified->subject);
@@ -15044,6 +15053,12 @@ void install_server_metrics(Server& server, Server::Impl& impl) {
     counter("oly_auth_external_issuer_reload_failures_total",
             "Trusted issuer hot reload attempts rejected (previous snapshot kept)",
             [&server] { return server.external_issuer_reload_failures(); });
+    counter("oly_auth_external_oidc_refreshes_total",
+            "Remote OIDC discovery/JWKS refreshes applied",
+            [&server] { return server.external_oidc_refresh_successes(); });
+    counter("oly_auth_external_oidc_refresh_failures_total",
+            "Remote OIDC discovery/JWKS refresh attempts failed (previous keys kept)",
+            [&server] { return server.external_oidc_refresh_failures(); });
 
     // Archive tier progress (0 when disabled).
     gauge("oly_tier_enabled", "1 when the archive tier is assembled",
@@ -16238,6 +16253,18 @@ std::uint64_t Server::external_issuer_reload_failures() const noexcept {
     if (impl_ == nullptr) return 0;
     const auto& ring = impl_->cfg().external_issuer_ring;
     return ring != nullptr ? ring->reload_failures() : 0;
+}
+
+std::uint64_t Server::external_oidc_refresh_successes() const noexcept {
+    if (impl_ == nullptr) return 0;
+    const auto& ring = impl_->cfg().external_issuer_ring;
+    return ring != nullptr ? ring->oidc_refresh_successes() : 0;
+}
+
+std::uint64_t Server::external_oidc_refresh_failures() const noexcept {
+    if (impl_ == nullptr) return 0;
+    const auto& ring = impl_->cfg().external_issuer_ring;
+    return ring != nullptr ? ring->oidc_refresh_failures() : 0;
 }
 
 std::optional<rpc::TcpStats> Server::rpc_stats() const noexcept {

@@ -1,5 +1,6 @@
 #include <oly/api/server.hpp>
 #include "support/external_jwt.hpp"
+#include "support/http_test_server.hpp"
 #include <oly/core/bytes.hpp>
 #include <oly/core/hash.hpp>
 #include <oly/core/ulid.hpp>
@@ -1187,4 +1188,134 @@ TEST_CASE("API external exchange verifies RS256 assertions from a hot-reloaded J
           std::string::npos);
     CHECK(server.external_issuer_reload_generation() == 1);
     CHECK(server.external_issuer_reload_failures() == 0);
+}
+
+TEST_CASE("API external exchange refreshes OIDC keys on rotation without restart",
+          "[golden][api][lifecycle][external_identity]") {
+    TempRoot root;
+    std::filesystem::create_directories(root.path);
+    auto rsa1 = oly::test::generate_rsa_key();
+    auto rsa2 = oly::test::generate_rsa_key();
+    std::mutex stub_mu;
+    std::string stub_jwks = json::serialize(json::object{
+        {"keys", json::array{oly::test::rsa_public_jwk(rsa1.get(), "rsa-1")}}});
+    std::string stub_base;
+    oly::test::HttpTestServer stub(
+        [&](std::string_view method, std::string_view target) {
+            oly::test::HttpTestReply reply;
+            std::lock_guard lock(stub_mu);
+            if (method != "GET") {
+                reply.status = 405;
+                reply.body = "{}";
+                return reply;
+            }
+            if (target == "/.well-known/openid-configuration") {
+                reply.body = json::serialize(json::object{
+                    {"issuer", "https://idp.example.test"},
+                    {"jwks_uri", stub_base + "/keys"},
+                    {"id_token_signing_alg_values_supported", json::array{"RS256"}}});
+                return reply;
+            }
+            if (target == "/keys") {
+                reply.body = stub_jwks;
+                return reply;
+            }
+            reply.status = 404;
+            reply.body = "{}";
+            return reply;
+        });
+    REQUIRE(stub.error().empty());
+    stub_base = stub.base_url();
+    REQUIRE(stub.start());
+
+    const auto config_file = root.path / "issuers.v3.json";
+    {
+        std::ofstream out(config_file, std::ios::binary | std::ios::trunc);
+        out << json::serialize(json::object{
+            {"version", 3},
+            {"issuers", json::array{json::object{
+                            {"issuer", "https://idp.example.test"},
+                            {"audience", "oly-engine"},
+                            {"oidc_discovery_url",
+                             stub_base + "/.well-known/openid-configuration"}}}}});
+        out.close();
+    }
+    oly::api::ExternalIssuerRingOptions ring_options;
+    ring_options.min_reload_interval = std::chrono::milliseconds{0};
+    ring_options.oidc_refresh_interval = std::chrono::milliseconds{60000};
+    ring_options.oidc_retry_interval = std::chrono::milliseconds{20};
+    ring_options.oidc_http_timeout = std::chrono::milliseconds{1000};
+    auto opened = oly::api::ExternalIssuerRing::open(config_file, ring_options);
+    REQUIRE(opened.has_value());
+    const auto ring = *opened;
+    REQUIRE(ring->issuer_count() == 1);
+
+    auto cfg = root.config();
+    cfg.bootstrap_platform_owner = true;
+    cfg.credentials_file = root.path / "credentials" / "credentials.v1.json";
+    cfg.external_identities_file = root.path / "identities" / "external_identities.v1.json";
+    cfg.api_token_ttl_ms = 60'000;
+    cfg.external_issuer_ring = ring;
+    std::atomic<std::uint64_t> now_ms{1'700'000'000'000ull};
+    cfg.wall_clock_ms = [&now_ms] { return now_ms.load(); };
+    const std::string bootstrap = cfg.bootstrap_token;
+
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    const auto port = server.start();
+    REQUIRE(port.has_value());
+    auto res = request(*port, http::verb::post, "/v1/auth/tokens",
+                       R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":0})", bootstrap);
+    REQUIRE(res.result_int() == 200);
+    const auto owner_token = json::value_to<std::string>(json::parse(res.body()).at("token"));
+
+    res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                  R"({"issuer":"https://idp.example.test","subject":"oidc-owner","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                  owner_token);
+    REQUIRE(res.result_int() == 200);
+
+    const auto exchange = [&](EVP_PKEY* key, const std::string& kid, const std::string& jti) {
+        const auto assertion = oly::test::make_jws(
+            json::object{{"alg", "RS256"}, {"typ", "JWT"}, {"kid", kid}},
+            external_claim_set("oidc-owner", now_ms.load(), jti),
+            [&](std::string_view input) { return oly::test::rsa_sign(key, input); });
+        return request(*port, http::verb::post, "/v1/auth/external/exchange",
+                       json::serialize(json::object{{"assertion", assertion}}));
+    };
+
+    res = exchange(rsa1.get(), "rsa-1", "od1");
+    REQUIRE(res.result_int() == 200);
+    CHECK(ring->oidc_refresh_successes() == 0);
+
+    // Rotate keys on the IdP; the first request fails closed and nudges the ring, the
+    // background refresh applies the new key without a restart, the next request succeeds.
+    {
+        std::lock_guard lock(stub_mu);
+        stub_jwks = json::serialize(json::object{
+            {"keys", json::array{oly::test::rsa_public_jwk(rsa2.get(), "rsa-2")}}});
+    }
+    res = exchange(rsa2.get(), "rsa-2", "od2");
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_assertion.key_unknown") != std::string::npos);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (ring->oidc_refresh_successes() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    REQUIRE(ring->oidc_refresh_successes() >= 1);
+    res = exchange(rsa2.get(), "rsa-2", "od3");
+    REQUIRE(res.result_int() == 200);
+    res = exchange(rsa1.get(), "rsa-1", "od4");
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_assertion.key_unknown") != std::string::npos);
+
+    res = request(*port, http::verb::get, "/v1/metrics", {}, owner_token);
+    REQUIRE(res.result_int() == 200);
+    CHECK(res.body().find("oly_auth_external_oidc_refreshes_total") != std::string::npos);
+    CHECK(res.body().find("oly_auth_external_oidc_refresh_failures_total 0") !=
+          std::string::npos);
+    CHECK(server.external_oidc_refresh_successes() >= 1);
+    CHECK(server.external_oidc_refresh_failures() == 0);
+
 }

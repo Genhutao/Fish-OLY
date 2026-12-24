@@ -1,6 +1,8 @@
 #include <oly/api/external_identity.hpp>
+#include <oly/api/oidc_discovery.hpp>
 
 #include "support/external_jwt.hpp"
+#include "support/http_test_server.hpp"
 #include <oly/core/bytes.hpp>
 #include <oly/core/hash.hpp>
 #include <oly/core/ulid.hpp>
@@ -10,13 +12,17 @@
 #include <boost/json.hpp>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -260,7 +266,7 @@ TEST_CASE("trusted issuer configuration is parsed strictly without echoing secre
         CHECK(result.error().code == code);
         CHECK(result.error().message.find("deadbeef") == std::string::npos);
     };
-    expect_bad(R"({"version":3,"issuers":[]})", "external_issuer.file_corrupt");
+    expect_bad(R"({"version":4,"issuers":[]})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":[],"extra":1})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":{}})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a"}]})",
@@ -890,4 +896,273 @@ TEST_CASE("issuer config v2 loads JWKS sources and the ring hot-reloads atomical
     CHECK(ring->reload_failures() == 5);
     REQUIRE(verify_with_ring(rsa_token(rsa2.get(), "rsa-2-rotated", "https://rsa.example.test"))
                 .has_value());
+}
+
+namespace {
+
+template <typename Predicate>
+bool wait_for_predicate(Predicate&& predicate,
+                        const std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return predicate();
+}
+
+}  // namespace
+
+TEST_CASE("OIDC discovery documents are validated strictly", "[api][external_identity]") {
+    const std::string iss = "https://idp.example.test";
+    auto doc = oly::api::parse_oidc_discovery(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":["RS256","ES256"],"authorization_endpoint":"https://idp.example.test/auth"})",
+        iss);
+    REQUIRE(doc.has_value());
+    CHECK(doc->issuer == iss);
+    CHECK(doc->jwks_uri == "https://idp.example.test/jwks");
+
+    auto loopback = oly::api::parse_oidc_discovery(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"http://127.0.0.1:8080/jwks"})", iss);
+    REQUIRE(loopback.has_value());
+
+    auto no_alg = oly::api::parse_oidc_discovery(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks"})",
+        iss);
+    REQUIRE(no_alg.has_value());
+
+    const auto expect_bad = [&](const std::string& body, const char* code) {
+        auto result = oly::api::parse_oidc_discovery(body, iss);
+        INFO(body);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    expect_bad(
+        R"({"issuer":"https://other.example.test","jwks_uri":"https://idp.example.test/jwks"})",
+        "external_oidc.issuer_mismatch");
+    expect_bad(R"({"issuer":"https://idp.example.test"})", "external_oidc.corrupt");
+    expect_bad(R"({"jwks_uri":"https://idp.example.test/jwks"})", "external_oidc.corrupt");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"http://idp.example.test/jwks"})",
+        "external_oidc.jwks_uri_invalid");
+    expect_bad(R"({"issuer":"https://idp.example.test","jwks_uri":"not-a-url"})",
+               "external_oidc.jwks_uri_invalid");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":["HS256","PS256"]})",
+        "external_oidc.unsupported_alg");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":"RS256"})",
+        "external_oidc.corrupt");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":[1]})",
+        "external_oidc.corrupt");
+    expect_bad("not json", "external_oidc.corrupt");
+    expect_bad("[]", "external_oidc.corrupt");
+    std::string oversized =
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks"})";
+    oversized.append(oly::api::kMaxOidcDiscoveryBytes, ' ');
+    expect_bad(oversized, "external_oidc.corrupt");
+}
+
+TEST_CASE("OIDC issuer ring resolves discovery, refreshes rotated keys and keeps last good keys",
+          "[api][external_identity]") {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path);
+    auto rsa1 = oly::test::generate_rsa_key();
+    auto rsa2 = oly::test::generate_rsa_key();
+    auto rsa3 = oly::test::generate_rsa_key();
+    const auto jwks_for = [](EVP_PKEY* key, const std::string& kid) {
+        return bj::serialize(
+            bj::object{{"keys", bj::array{oly::test::rsa_public_jwk(key, kid)}}});
+    };
+    struct StubState {
+        std::mutex mu;
+        std::string jwks;
+        int jwks_status = 200;
+        std::string discovery_issuer = "https://idp.example.test";
+        std::uint64_t discovery_hits = 0;
+        std::uint64_t jwks_hits = 0;
+    } stub;
+    stub.jwks = jwks_for(rsa1.get(), "rsa-1");
+    std::string stub_base;
+    oly::test::HttpTestServer server([&](const std::string_view method,
+                                         const std::string_view target) {
+        oly::test::HttpTestReply reply;
+        std::lock_guard lock(stub.mu);
+        if (method != "GET") {
+            reply.status = 405;
+            reply.body = "{}";
+            return reply;
+        }
+        if (target == "/.well-known/openid-configuration") {
+            ++stub.discovery_hits;
+            reply.body = bj::serialize(bj::object{
+                {"issuer", stub.discovery_issuer},
+                {"jwks_uri", stub_base + "/jwks"},
+                {"id_token_signing_alg_values_supported", bj::array{"RS256", "ES256"}}});
+            return reply;
+        }
+        if (target == "/jwks") {
+            ++stub.jwks_hits;
+            reply.status = static_cast<unsigned>(stub.jwks_status);
+            reply.body = stub.jwks;
+            return reply;
+        }
+        reply.status = 404;
+        reply.body = "{}";
+        return reply;
+    });
+    REQUIRE(server.error().empty());
+    stub_base = server.base_url();
+    REQUIRE(server.start());
+
+    const auto write_file = [&](const std::string& name, const std::string& body) {
+        const auto file = dir.path / name;
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << body;
+        out.close();
+        return file;
+    };
+    const std::string discovery_url = stub_base + "/.well-known/openid-configuration";
+    const auto config = write_file(
+        "issuers.json",
+        bj::serialize(bj::object{
+            {"version", 3},
+            {"issuers", bj::array{bj::object{{"issuer", "https://idp.example.test"},
+                                             {"audience", "oly-engine"},
+                                             {"oidc_discovery_url", discovery_url}}}}}));
+    auto loaded = oly::api::load_external_issuer_file(config);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->size() == 1);
+    CHECK((*loaded)[0].oidc_discovery_url == discovery_url);
+    CHECK((*loaded)[0].jwks == nullptr);
+    CHECK(oly::api::validate_external_issuers(*loaded).error().code ==
+          "external_issuer.key_material_invalid");
+
+    const auto expect_config_bad = [&](const std::string_view body, const char* code) {
+        const auto file = write_file("bad-" + oly::UlidFactory{}.next().str() + ".json",
+                                     std::string{body});
+        auto result = oly::api::load_external_issuer_file(file);
+        INFO(std::string{body});
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    expect_config_bad(R"({"version":4,"issuers":[]})", "external_issuer.file_corrupt");
+    expect_config_bad(
+        R"({"version":2,"issuers":[{"issuer":"https://idp","audience":"a","oidc_discovery_url":"https://idp/.well-known/openid-configuration"}]})",
+        "external_issuer.file_corrupt");
+    expect_config_bad(
+        R"({"version":3,"issuers":[{"issuer":"https://idp","audience":"a","oidc_discovery_url":"http://example.com/.well-known/openid-configuration"}]})",
+        "external_issuer.oidc_discovery_url_invalid");
+    expect_config_bad(
+        R"({"version":3,"issuers":[{"issuer":"https://idp","audience":"a","oidc_discovery_url":"not a url"}]})",
+        "external_issuer.oidc_discovery_url_invalid");
+    expect_config_bad(
+        R"({"version":3,"issuers":[{"issuer":"https://idp","audience":"a","oidc_discovery_url":5}]})",
+        "external_issuer.file_corrupt");
+    expect_config_bad(
+        R"({"version":3,"issuers":[{"issuer":"https://idp","audience":"a","oidc_discovery_url":"https://idp/d","jwks":{"keys":[]}}]})",
+        "external_issuer.file_corrupt");
+
+    oly::api::ExternalIssuerRingOptions options;
+    options.min_reload_interval = std::chrono::milliseconds{0};
+    options.oidc_refresh_interval = std::chrono::milliseconds{60000};
+    options.oidc_retry_interval = std::chrono::milliseconds{20};
+    options.oidc_http_timeout = std::chrono::milliseconds{1000};
+    auto opened = oly::api::ExternalIssuerRing::open(config, options);
+    REQUIRE(opened.has_value());
+    auto ring = *opened;
+    CHECK(ring->issuer_count() == 1);
+    CHECK(ring->reload_generation() == 0);
+    CHECK(ring->oidc_refresh_successes() == 0);
+    CHECK(ring->oidc_refresh_failures() == 0);
+    {
+        std::lock_guard lock(stub.mu);
+        CHECK(stub.discovery_hits == 1);
+        CHECK(stub.jwks_hits == 1);
+    }
+
+    const std::uint64_t now_ms = 1'700'000'000'000ull;
+    const auto claims = [&] {
+        auto out = claims_fixture(now_ms);
+        out["iss"] = "https://idp.example.test";
+        return out;
+    };
+    const auto token_for = [&](EVP_PKEY* key, const char* kid) {
+        return oly::test::make_jws(
+            bj::object{{"alg", "RS256"}, {"typ", "JWT"}, {"kid", kid}}, claims(),
+            [&](const std::string_view input) { return oly::test::rsa_sign(key, input); });
+    };
+    const auto verify = [&](const std::string& assertion) {
+        const auto snapshot = ring->current();
+        return oly::api::verify_external_assertion(assertion, *snapshot, now_ms);
+    };
+
+    REQUIRE(verify(token_for(rsa1.get(), "rsa-1")).has_value());
+    {
+        auto missing = verify(token_for(rsa2.get(), "rsa-2"));
+        REQUIRE_FALSE(missing.has_value());
+        CHECK(missing.error().code == "external_assertion.key_unknown");
+    }
+
+    // Rotate the JWKS on the stub, then nudge the ring like a failed verification would.
+    {
+        std::lock_guard lock(stub.mu);
+        stub.jwks = jwks_for(rsa2.get(), "rsa-2");
+    }
+    ring->request_refresh();
+    REQUIRE(wait_for_predicate([&] { return ring->oidc_refresh_successes() >= 1; }));
+    CHECK(ring->reload_generation() == 1);
+    REQUIRE(verify(token_for(rsa2.get(), "rsa-2")).has_value());
+    {
+        auto old = verify(token_for(rsa1.get(), "rsa-1"));
+        REQUIRE_FALSE(old.has_value());
+        CHECK(old.error().code == "external_assertion.key_unknown");
+    }
+
+    // A failed refresh keeps the last good key set and counts the failure.
+    {
+        std::lock_guard lock(stub.mu);
+        stub.jwks_status = 503;
+    }
+    ring->request_refresh();
+    REQUIRE(wait_for_predicate([&] { return ring->oidc_refresh_failures() >= 1; }));
+    CHECK(ring->issuer_count() == 1);
+    CHECK(ring->reload_generation() == 1);
+    REQUIRE(verify(token_for(rsa2.get(), "rsa-2")).has_value());
+
+    // Explicit reload fails synchronously but preserves the snapshot.
+    auto failed_reload = ring->reload();
+    REQUIRE_FALSE(failed_reload.has_value());
+    CHECK(failed_reload.error().code == "external_oidc.jwks_http_status");
+    REQUIRE(verify(token_for(rsa2.get(), "rsa-2")).has_value());
+
+    // Explicit reload recovers and rotates to a third key.
+    {
+        std::lock_guard lock(stub.mu);
+        stub.jwks_status = 200;
+        stub.jwks = jwks_for(rsa3.get(), "rsa-3");
+    }
+    const auto successes_before = ring->oidc_refresh_successes();
+    auto reloaded = ring->reload();
+    REQUIRE(reloaded.has_value());
+    CHECK(ring->reload_generation() == 2);
+    CHECK(ring->oidc_refresh_successes() == successes_before + 1);
+    REQUIRE(verify(token_for(rsa3.get(), "rsa-3")).has_value());
+    {
+        auto old = verify(token_for(rsa2.get(), "rsa-2"));
+        REQUIRE_FALSE(old.has_value());
+        CHECK(old.error().code == "external_assertion.key_unknown");
+    }
+
+    // Discovery issuer mismatch fails closed at startup.
+    {
+        std::lock_guard lock(stub.mu);
+        stub.discovery_issuer = "https://evil.example.test";
+    }
+    auto mismatch = oly::api::ExternalIssuerRing::open(config, options);
+    REQUIRE_FALSE(mismatch.has_value());
+    CHECK(mismatch.error().code == "external_oidc.issuer_mismatch");
+
+    ring.reset();
 }

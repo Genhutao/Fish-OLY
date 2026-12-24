@@ -64,12 +64,16 @@ struct ExternalJwks;
 // HS256 共享密钥（secret，32..64 字节）或非对称公钥集（jwks，RS256/ES256）。
 // 验签材料只保存在装配内存中，从不写入映射快照或日志。jwks_file 记录公钥集
 // 来源（若来自文件），供热重载监视；为空表示内联配置或共享密钥。
+// 版本 3 配置可改用远程 OIDC discovery（oidc_discovery_url）：加载时仅记录来源，
+// 由 ExternalIssuerRing 解析为公钥集后填入 jwks；运行期快照中的条目始终具备
+// secret 或 jwks 之一。
 struct ExternalIssuer {
     std::string issuer;
     std::string audience;
     std::vector<std::byte> secret;
     std::shared_ptr<const ExternalJwks> jwks;
     std::filesystem::path jwks_file;
+    std::string oidc_discovery_url;
 };
 
 struct VerifiedExternalAssertion {
@@ -121,15 +125,20 @@ Result<std::vector<ExternalIdentity>> load_external_identity_file(
 Result<void> save_external_identity_file(const std::filesystem::path& path,
                                          std::vector<ExternalIdentity> entries);
 
-// 受信任 issuer 配置文件（版本 1/2）。版本 1 只接受 HS256：
+// 受信任 issuer 配置文件（版本 1/2/3）。版本 1 只接受 HS256：
 //   {"version":1,"issuers":[{"issuer":"...","audience":"...","secret_hex":"..."}]}
 // 版本 2 的每个 issuer 可为共享密钥、内联 JWKS 或 JWKS 文件（相对配置文件目录）：
 //   {"version":2,"issuers":[
 //     {"issuer":"...","audience":"...","secret_hex":"<64..128 hex>"},
 //     {"issuer":"...","audience":"...","jwks":{"keys":[...]}},
 //     {"issuer":"...","audience":"...","jwks_file":"idp.jwks.json"}]}
+// 版本 3 在版本 2 之外允许远程 OIDC discovery（抓取 discovery 文档与 jwks_uri）：
+//   {"version":3,"issuers":[
+//     {"issuer":"https://idp.example.test","audience":"oly-engine",
+//      "oidc_discovery_url":"https://idp.example.test/.well-known/openid-configuration"}]}
 // secret_hex 为 64..128 位十六进制（32..64 字节）。严格校验所有字段、重复 issuer
-// 与验签材料二选一，错误码 external_issuer.* / external_jwks.* 且不回显密钥。
+// 与验签材料四选一（版本 3 的 discovery 条目在加载时不做网络 IO；由 Ring 解析），
+// 错误码 external_issuer.* / external_jwks.* 且不回显密钥。
 Result<std::vector<ExternalIssuer>> load_external_issuer_file(
     const std::filesystem::path& path);
 Result<void> validate_external_issuers(std::span<const ExternalIssuer> issuers);
@@ -150,23 +159,45 @@ Result<VerifiedExternalAssertion> verify_external_assertion(
     std::string_view assertion, std::span<const ExternalIssuer> issuers,
     std::uint64_t now_ms);
 
-// 受信任 issuer 文件的热重载视图：启动时完整解析校验，之后按最小间隔检查配置
-// 文件及其引用的 jwks_file 是否变化；变化后原子替换不可变快照。新文件损坏或
-// 不可读时保留上一份可用快照并累计 reload_failures，不阻断在途请求。
+// 远程 OIDC discovery 刷新参数。启动时同步解析一次（失败即 open 失败，不降级）；
+// 之后由固定单后台线程按 refresh_interval 周期刷新，失败后按 retry_interval 重试
+// 并保留上一份可用公钥集；损坏/不可达不阻断在途请求。
+struct ExternalIssuerRingOptions {
+    std::chrono::milliseconds min_reload_interval{1000};
+    std::chrono::milliseconds oidc_refresh_interval{std::chrono::minutes{5}};
+    std::chrono::milliseconds oidc_retry_interval{std::chrono::seconds{5}};
+    std::chrono::milliseconds oidc_http_timeout{std::chrono::seconds{3}};
+    // 出站 HTTPS 信任的 PEM CA 文件；空使用系统默认信任库。
+    std::filesystem::path oidc_ca_file;
+};
+
+// 受信任 issuer 文件的热重载视图：启动时完整解析校验（远程 OIDC 条目同步抓取
+// discovery/JWKS），之后按最小间隔检查配置文件及其引用的 jwks_file 是否变化；
+// 变化后原子替换不可变快照。新文件损坏或不可读时保留上一份可用快照并累计
+// reload_failures，不阻断在途请求。OIDC 条目由固定单后台线程周期刷新（仅当配置
+// 含 OIDC issuer 时启动），刷新成功替换快照并累计 reload_generation 与
+// oidc_refresh_successes；失败保留上一份公钥集并累计 oidc_refresh_failures。
 class ExternalIssuerRing {
 public:
     static Result<std::shared_ptr<ExternalIssuerRing>> open(
         const std::filesystem::path& path,
         std::chrono::milliseconds min_reload_interval = std::chrono::milliseconds{1000});
+    static Result<std::shared_ptr<ExternalIssuerRing>> open(
+        const std::filesystem::path& path, ExternalIssuerRingOptions options);
     ~ExternalIssuerRing();
     ExternalIssuerRing(const ExternalIssuerRing&) = delete;
     ExternalIssuerRing& operator=(const ExternalIssuerRing&) = delete;
 
     [[nodiscard]] std::shared_ptr<const std::vector<ExternalIssuer>> current() const;
-    // 忽略间隔立即重新读取并校验；失败保留旧快照。
+    // 忽略间隔立即重新读取并校验（含远程 OIDC 刷新）；失败保留旧快照。
     Result<void> reload();
+    // 提示验签失败可能来自密钥轮换：尽快刷新远程 OIDC 公钥集（受 retry_interval
+    // 节流；无 OIDC issuer 时无操作）。不阻塞调用线程。
+    void request_refresh() noexcept;
     [[nodiscard]] std::uint64_t reload_generation() const noexcept;
     [[nodiscard]] std::uint64_t reload_failures() const noexcept;
+    [[nodiscard]] std::uint64_t oidc_refresh_successes() const noexcept;
+    [[nodiscard]] std::uint64_t oidc_refresh_failures() const noexcept;
     [[nodiscard]] std::size_t issuer_count() const;
 
 private:

@@ -133,6 +133,11 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // persist before responding; assertion replay cache uses one short mutex.
         {"src/api/src/external_identity.cpp", "std::mutex", "断言 jti 重放台账短串行化（不跨 IO）"},
         {"src/api/src/external_identity.cpp", "std::lock_guard", "重放台账短临界区"},
+        {"src/api/src/external_identity.cpp", "std::thread",
+         "OIDC 远程 discovery/JWKS 后台刷新固定单线程（按配置含 OIDC issuer 时启动）"},
+        {"src/api/src/external_identity.cpp", "std::condition_variable",
+         "OIDC 刷新周期/停机/显式刷新唤醒"},
+        {"src/api/src/external_identity.cpp", "std::unique_lock", "OIDC 刷新等待与状态锁"},
         {"src/api/src/external_identity.cpp", "_commit(", "外部身份绑定快照低频持久写（Windows flush）"},
         {"src/api/src/external_identity.cpp", "fsync(", "外部身份绑定快照文件/目录低频持久发布（POSIX）"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。

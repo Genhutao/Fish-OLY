@@ -2,7 +2,9 @@
 
 #include "oly/core/bytes.hpp"
 #include "oly/core/hash.hpp"
+#include "oly/api/oidc_discovery.hpp"
 #include "oly/core/ulid.hpp"
+#include "oly/net/outbound_http.hpp"
 
 #include <boost/json.hpp>
 
@@ -16,6 +18,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -26,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -622,7 +626,13 @@ std::size_t ExternalIdentityDirectory::size() const noexcept {
     return impl_->entries.load(std::memory_order_acquire)->size();
 }
 
-Result<void> validate_external_issuers(const std::span<const ExternalIssuer> issuers) {
+namespace {
+
+// Runtime validation (allow_unresolved_discovery=false): every issuer has exactly one
+// usable key source (secret or JWKS), including discovery issuers after resolution.
+// Config-load validation (true): discovery entries may carry only the source URL.
+Result<void> validate_issuer_list(const std::span<const ExternalIssuer> issuers,
+                                  const bool allow_unresolved_discovery) {
     if (issuers.size() > kMaxExternalIssuers) {
         return unexpected(ext_error("external_issuer.too_many",
                                     "too many trusted external issuers"));
@@ -639,7 +649,17 @@ Result<void> validate_external_issuers(const std::span<const ExternalIssuer> iss
         }
         const bool has_secret = !issuer.secret.empty();
         const bool has_jwks = issuer.jwks != nullptr;
-        if (has_secret == has_jwks) {
+        const bool has_discovery = !issuer.oidc_discovery_url.empty();
+        if (has_discovery) {
+            if (has_secret || !issuer.jwks_file.empty()) {
+                return unexpected(ext_error("external_issuer.key_material_invalid",
+                                            "OIDC discovery issuer must not carry local keys"));
+            }
+            if (!allow_unresolved_discovery && !has_jwks) {
+                return unexpected(ext_error("external_issuer.key_material_invalid",
+                                            "discovery issuer has no resolved JWKS"));
+            }
+        } else if (has_secret == has_jwks) {
             return unexpected(ext_error("external_issuer.key_material_invalid",
                                         "issuer must configure exactly one of secret or JWKS"));
         }
@@ -660,6 +680,12 @@ Result<void> validate_external_issuers(const std::span<const ExternalIssuer> iss
         }
     }
     return {};
+}
+
+}  // namespace
+
+Result<void> validate_external_issuers(const std::span<const ExternalIssuer> issuers) {
+    return validate_issuer_list(issuers, /*allow_unresolved_discovery=*/false);
 }
 
 Result<std::vector<ExternalIdentity>> load_external_identity_file(
@@ -905,10 +931,12 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
         return corrupt("root must contain exactly version and issuers");
     }
     const auto version = json_u64(root.at("version"));
-    if (!version.has_value() || (*version != kIssuerFileVersion && *version != 2)) {
+    if (!version.has_value() || (*version != kIssuerFileVersion && *version != 2 &&
+                                 *version != 3)) {
         return corrupt("unsupported version");
     }
     const auto is_v1 = *version == kIssuerFileVersion;
+    const auto is_v3 = *version == 3;
     if (!root.at("issuers").is_array()) return corrupt("issuers must be an array");
     const auto& array = root.at("issuers").as_array();
     if (array.size() > kMaxExternalIssuers) {
@@ -926,8 +954,9 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
         const bool has_secret = object.contains("secret_hex");
         const bool has_jwks = object.contains("jwks");
         const bool has_jwks_file = object.contains("jwks_file");
+        const bool has_oidc = object.contains("oidc_discovery_url");
         const int sources = static_cast<int>(has_secret) + static_cast<int>(has_jwks) +
-                            static_cast<int>(has_jwks_file);
+                            static_cast<int>(has_jwks_file) + static_cast<int>(has_oidc);
         if (is_v1) {
             if (object.size() != 3 || !has_secret) {
                 return corrupt("issuer entry must contain exactly issuer, audience and secret_hex");
@@ -935,6 +964,8 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
         } else if (object.size() != 3 || sources != 1) {
             return corrupt(
                 "issuer entry must contain issuer, audience and exactly one key source");
+        } else if (has_oidc && !is_v3) {
+            return corrupt("oidc_discovery_url requires issuer configuration version 3");
         }
         ExternalIssuer issuer;
         issuer.issuer = std::string{object.at("issuer").as_string()};
@@ -953,7 +984,7 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
             auto parsed_jwks = parse_external_jwks_value(object.at("jwks"));
             if (!parsed_jwks.has_value()) return unexpected(parsed_jwks.error());
             issuer.jwks = std::move(*parsed_jwks);
-        } else {
+        } else if (has_jwks_file) {
             if (!object.at("jwks_file").is_string()) {
                 return corrupt("issuer jwks_file must be a string");
             }
@@ -969,10 +1000,25 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
             if (!loaded_jwks.has_value()) return unexpected(loaded_jwks.error());
             issuer.jwks = std::move(*loaded_jwks);
             issuer.jwks_file = resolved;
+        } else {
+            if (!object.at("oidc_discovery_url").is_string()) {
+                return corrupt("issuer oidc_discovery_url must be a string");
+            }
+            const std::string raw_url{object.at("oidc_discovery_url").as_string()};
+            if (raw_url.empty() || raw_url.size() > net::kMaxOutboundUrlChars) {
+                return fail("external_issuer.oidc_discovery_url_invalid",
+                            "issuer oidc_discovery_url is invalid");
+            }
+            auto parsed_url = net::parse_outbound_url(raw_url);
+            if (!parsed_url.has_value()) {
+                return fail("external_issuer.oidc_discovery_url_invalid",
+                            "issuer oidc_discovery_url is invalid");
+            }
+            issuer.oidc_discovery_url = raw_url;
         }
         out.push_back(std::move(issuer));
     }
-    auto validated = validate_external_issuers(out);
+    auto validated = validate_issuer_list(out, /*allow_unresolved_discovery=*/true);
     if (!validated.has_value()) return unexpected(validated.error());
     return out;
 }
@@ -1278,38 +1324,286 @@ std::vector<std::pair<std::filesystem::path, IssuerFileStamp>> watch_issuer_file
 }  // namespace
 
 struct ExternalIssuerRing::Impl {
+    struct OidcState {
+        std::string discovery_url;
+        std::shared_ptr<const ExternalJwks> jwks;
+        bool fresh{false};
+    };
+
+    struct RefreshOutcome {
+        std::string issuer;
+        std::string discovery_url;
+        bool ok{false};
+        std::shared_ptr<const ExternalJwks> jwks;
+        Error error;
+    };
+
     std::filesystem::path path;
-    std::chrono::milliseconds interval{1000};
+    ExternalIssuerRingOptions options;
     mutable std::mutex mu;
+    // Serializes network refresh/reload operations; lock order refresh_mu -> mu.
+    std::mutex refresh_mu;
+    std::condition_variable cv;
+    std::thread worker;
+    bool stop = false;
+    bool refresh_requested = false;
+    std::chrono::steady_clock::time_point last_attempt{};
+    std::chrono::steady_clock::time_point next_refresh{};
     std::shared_ptr<const std::vector<ExternalIssuer>> snapshot;
     std::vector<std::pair<std::filesystem::path, IssuerFileStamp>> watched;
+    std::vector<ExternalIssuer> config;
+    std::unordered_map<std::string, OidcState> oidc;
     std::chrono::steady_clock::time_point next_check{};
     std::uint64_t generation = 0;
     std::uint64_t failures = 0;
+    std::uint64_t oidc_successes = 0;
+    std::uint64_t oidc_failures = 0;
+    bool has_oidc = false;
+
+    net::OutboundHttpGetOptions http_options() const {
+        net::OutboundHttpGetOptions http;
+        http.timeout = options.oidc_http_timeout;
+        http.ca_file = options.oidc_ca_file;
+        return http;
+    }
+
+    bool has_pending_locked() const {
+        if (!has_oidc) return false;
+        for (const auto& entry : config) {
+            if (entry.oidc_discovery_url.empty()) continue;
+            const auto it = oidc.find(entry.issuer);
+            if (it == oidc.end() || !it->second.fresh) return true;
+        }
+        return false;
+    }
+
+    std::vector<ExternalIssuer> oidc_configs_locked() const {
+        std::vector<ExternalIssuer> out;
+        for (const auto& entry : config) {
+            if (!entry.oidc_discovery_url.empty()) out.push_back(entry);
+        }
+        return out;
+    }
+
+    void rebuild_snapshot_locked() {
+        std::vector<ExternalIssuer> out;
+        out.reserve(config.size());
+        for (const auto& entry : config) {
+            ExternalIssuer runtime = entry;
+            if (!entry.oidc_discovery_url.empty()) {
+                const auto it = oidc.find(entry.issuer);
+                if (it == oidc.end() || it->second.discovery_url != entry.oidc_discovery_url ||
+                    it->second.jwks == nullptr) {
+                    continue;  // fail closed: unresolved discovery issuer is not trusted
+                }
+                runtime.jwks = it->second.jwks;
+            }
+            out.push_back(std::move(runtime));
+        }
+        snapshot = std::make_shared<const std::vector<ExternalIssuer>>(std::move(out));
+    }
+
+    // Merge a freshly parsed config with cached OIDC keys; returns true when any OIDC
+    // entry still needs a fetch.
+    bool apply_config_locked(std::vector<ExternalIssuer> loaded) {
+        std::unordered_map<std::string, OidcState> next_oidc;
+        bool pending = false;
+        bool any_oidc = false;
+        for (const auto& entry : loaded) {
+            if (entry.oidc_discovery_url.empty()) continue;
+            any_oidc = true;
+            OidcState state;
+            state.discovery_url = entry.oidc_discovery_url;
+            const auto existing = oidc.find(entry.issuer);
+            if (existing != oidc.end() &&
+                existing->second.discovery_url == entry.oidc_discovery_url &&
+                existing->second.jwks != nullptr) {
+                state.jwks = existing->second.jwks;
+                state.fresh = existing->second.fresh;
+            }
+            if (!state.fresh) pending = true;
+            next_oidc.emplace(entry.issuer, std::move(state));
+        }
+        config = std::move(loaded);
+        oidc = std::move(next_oidc);
+        has_oidc = any_oidc;
+        watched = watch_issuer_files(path, config);
+        if (!any_oidc) refresh_requested = false;
+        rebuild_snapshot_locked();
+        return pending;
+    }
+
+    std::vector<RefreshOutcome> fetch_all(const std::vector<ExternalIssuer>& items) {
+        std::vector<RefreshOutcome> outcomes;
+        outcomes.reserve(items.size());
+        const auto http = http_options();
+        for (const auto& item : items) {
+            {
+                std::lock_guard lock(mu);
+                if (stop) break;
+            }
+            RefreshOutcome outcome;
+            outcome.issuer = item.issuer;
+            outcome.discovery_url = item.oidc_discovery_url;
+            try {
+                auto fetched = fetch_oidc_jwks(item, http);
+                if (fetched.has_value()) {
+                    outcome.ok = true;
+                    outcome.jwks = std::move(*fetched);
+                } else {
+                    outcome.error = fetched.error();
+                }
+            } catch (...) {
+                outcome.error = ext_error("external_oidc.fetch_failed",
+                                          "OIDC discovery/JWKS fetch failed");
+            }
+            outcomes.push_back(std::move(outcome));
+        }
+        return outcomes;
+    }
+
+    // Applies fetch outcomes under mu (caller holds mu) and schedules the next attempt.
+    void apply_refresh_locked(std::vector<RefreshOutcome>& outcomes, const bool count_stats) {
+        bool changed = false;
+        bool any_failed = false;
+        for (auto& outcome : outcomes) {
+            const auto config_it = std::find_if(
+                config.begin(), config.end(), [&](const ExternalIssuer& entry) {
+                    return entry.issuer == outcome.issuer;
+                });
+            if (config_it == config.end() ||
+                config_it->oidc_discovery_url != outcome.discovery_url) {
+                continue;  // config changed while fetching
+            }
+            auto& state = oidc[outcome.issuer];
+            state.discovery_url = outcome.discovery_url;
+            if (outcome.ok && outcome.jwks != nullptr) {
+                state.jwks = std::move(outcome.jwks);
+                state.fresh = true;
+                changed = true;
+                if (count_stats) ++oidc_successes;
+            } else {
+                any_failed = true;
+                if (count_stats) ++oidc_failures;
+            }
+        }
+        if (changed) {
+            rebuild_snapshot_locked();
+            ++generation;
+        }
+        last_attempt = std::chrono::steady_clock::now();
+        next_refresh = last_attempt + (any_failed ? options.oidc_retry_interval
+                                                  : options.oidc_refresh_interval);
+    }
+
+    void worker_loop() {
+        std::unique_lock lock(mu);
+        while (!stop) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool pending = has_pending_locked();
+            const bool due = has_oidc && now >= next_refresh;
+            const bool requested = refresh_requested && has_oidc;
+            if (!pending && !due && !requested) {
+                cv.wait(lock, [&] { return stop || refresh_requested; });
+                continue;
+            }
+            const auto earliest = last_attempt + options.oidc_retry_interval;
+            if (now < earliest) {
+                cv.wait_until(lock, earliest, [&] { return stop; });
+                continue;
+            }
+            if (!pending && !requested && now < next_refresh) {
+                cv.wait_until(lock, next_refresh, [&] { return stop || refresh_requested; });
+                continue;
+            }
+            refresh_requested = false;
+            auto items = oidc_configs_locked();
+            lock.unlock();
+            std::vector<RefreshOutcome> outcomes;
+            {
+                std::lock_guard refresh_guard(refresh_mu);
+                outcomes = fetch_all(items);
+            }
+            lock.lock();
+            if (stop) return;
+            apply_refresh_locked(outcomes, /*count_stats=*/true);
+        }
+    }
+
+    void shutdown() noexcept {
+        {
+            std::lock_guard lock(mu);
+            stop = true;
+            cv.notify_all();
+        }
+        if (worker.joinable()) worker.join();
+    }
 };
 
 ExternalIssuerRing::ExternalIssuerRing(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-ExternalIssuerRing::~ExternalIssuerRing() = default;
+ExternalIssuerRing::~ExternalIssuerRing() {
+    if (impl_ != nullptr) impl_->shutdown();
+}
 
 Result<std::shared_ptr<ExternalIssuerRing>> ExternalIssuerRing::open(
     const std::filesystem::path& path, const std::chrono::milliseconds min_reload_interval) {
+    ExternalIssuerRingOptions options;
+    options.min_reload_interval = min_reload_interval;
+    return open(path, options);
+}
+
+Result<std::shared_ptr<ExternalIssuerRing>> ExternalIssuerRing::open(
+    const std::filesystem::path& path, ExternalIssuerRingOptions options) {
+    if (options.min_reload_interval.count() < 0 ||
+        options.oidc_refresh_interval.count() < 1 ||
+        options.oidc_retry_interval.count() < 1 ||
+        options.oidc_http_timeout.count() < 1) {
+        return unexpected(ext_error("external_issuer.options_invalid",
+                                    "issuer ring refresh options are invalid"));
+    }
     auto loaded = load_external_issuer_file(path);
     if (!loaded.has_value()) return unexpected(loaded.error());
     auto impl = std::make_unique<Impl>();
     impl->path = path;
-    impl->interval =
-        min_reload_interval.count() < 0 ? std::chrono::milliseconds{0} : min_reload_interval;
-    impl->snapshot = std::make_shared<const std::vector<ExternalIssuer>>(std::move(*loaded));
-    impl->watched = watch_issuer_files(path, *impl->snapshot);
-    impl->next_check = std::chrono::steady_clock::now() + impl->interval;
-    return std::shared_ptr<ExternalIssuerRing>(new ExternalIssuerRing(std::move(impl)));
+    impl->options = options;
+    impl->next_check = std::chrono::steady_clock::now() + options.min_reload_interval;
+
+    std::vector<ExternalIssuer> initial_oidc;
+    for (const auto& entry : *loaded) {
+        if (!entry.oidc_discovery_url.empty()) {
+            impl->has_oidc = true;
+            initial_oidc.push_back(entry);
+        }
+    }
+    const auto http = impl->http_options();
+    for (const auto& item : initial_oidc) {
+        auto fetched = fetch_oidc_jwks(item, http);
+        if (!fetched.has_value()) return unexpected(fetched.error());
+        Impl::OidcState state;
+        state.discovery_url = item.oidc_discovery_url;
+        state.jwks = std::move(*fetched);
+        state.fresh = true;
+        impl->oidc.emplace(item.issuer, std::move(state));
+    }
+    impl->config = std::move(*loaded);
+    impl->watched = watch_issuer_files(path, impl->config);
+    impl->rebuild_snapshot_locked();
+    auto validated = validate_external_issuers(*impl->snapshot);
+    if (!validated.has_value()) return unexpected(validated.error());
+    impl->next_refresh =
+        std::chrono::steady_clock::now() + options.oidc_refresh_interval;
+
+    auto ring = std::shared_ptr<ExternalIssuerRing>(
+        new ExternalIssuerRing(std::move(impl)));
+    ring->impl_->worker = std::thread([raw = ring->impl_.get()] { raw->worker_loop(); });
+    return ring;
 }
 
 std::shared_ptr<const std::vector<ExternalIssuer>> ExternalIssuerRing::current() const {
     std::lock_guard lock(impl_->mu);
     const auto now = std::chrono::steady_clock::now();
     if (now < impl_->next_check) return impl_->snapshot;
-    impl_->next_check = now + impl_->interval;
+    impl_->next_check = now + impl_->options.min_reload_interval;
     bool changed = false;
     for (const auto& [file, stamp] : impl_->watched) {
         if (!(issuer_file_stamp(file) == stamp)) {
@@ -1317,33 +1611,89 @@ std::shared_ptr<const std::vector<ExternalIssuer>> ExternalIssuerRing::current()
             break;
         }
     }
-    if (changed) {
-        auto loaded = load_external_issuer_file(impl_->path);
-        if (loaded.has_value()) {
-            impl_->snapshot =
-                std::make_shared<const std::vector<ExternalIssuer>>(std::move(*loaded));
-            impl_->watched = watch_issuer_files(impl_->path, *impl_->snapshot);
-            ++impl_->generation;
-        } else {
-            // 配置文件可能正处同步中间态：保留上一份可用快照，下一间隔再重试。
-            ++impl_->failures;
+    if (!changed) return impl_->snapshot;
+    auto loaded = load_external_issuer_file(impl_->path);
+    if (loaded.has_value()) {
+        const bool pending = impl_->apply_config_locked(std::move(*loaded));
+        ++impl_->generation;
+        if (pending) {
+            // Newly added or changed discovery issuers stay untrusted until fetched.
+            impl_->refresh_requested = true;
+            impl_->cv.notify_all();
         }
+    } else {
+        // 配置文件可能正处同步中间态：保留上一份可用快照，下一间隔再重试。
+        ++impl_->failures;
     }
     return impl_->snapshot;
 }
 
 Result<void> ExternalIssuerRing::reload() {
-    std::lock_guard lock(impl_->mu);
-    auto loaded = load_external_issuer_file(impl_->path);
+    auto& im = *impl_;
+    std::lock_guard refresh_guard(im.refresh_mu);
+    auto loaded = load_external_issuer_file(im.path);
     if (!loaded.has_value()) {
-        ++impl_->failures;
+        std::lock_guard lock(im.mu);
+        ++im.failures;
         return unexpected(loaded.error());
     }
-    impl_->snapshot = std::make_shared<const std::vector<ExternalIssuer>>(std::move(*loaded));
-    impl_->watched = watch_issuer_files(impl_->path, *impl_->snapshot);
-    ++impl_->generation;
-    impl_->next_check = std::chrono::steady_clock::now() + impl_->interval;
+    std::vector<ExternalIssuer> oidc_items;
+    for (const auto& entry : *loaded) {
+        if (!entry.oidc_discovery_url.empty()) oidc_items.push_back(entry);
+    }
+    auto outcomes = im.fetch_all(oidc_items);
+    {
+        std::lock_guard lock(im.mu);
+        if (im.stop) {
+            return unexpected(ext_error("external_issuer.stopped",
+                                        "issuer ring is shutting down"));
+        }
+        bool failed = false;
+        Error first_error{"external_oidc.refresh_failed", "OIDC discovery refresh failed"};
+        for (const auto& outcome : outcomes) {
+            if (!outcome.ok) {
+                ++im.oidc_failures;
+                if (!failed) {
+                    failed = true;
+                    first_error = outcome.error;
+                }
+            }
+        }
+        if (failed) {
+            // Keep the previous snapshot/config intact; retry schedule is accelerated.
+            const auto now = std::chrono::steady_clock::now();
+            im.last_attempt = now;
+            im.next_refresh = now + im.options.oidc_retry_interval;
+            return unexpected(first_error);
+        }
+        im.config = std::move(*loaded);
+        im.oidc.clear();
+        for (auto& outcome : outcomes) {
+            Impl::OidcState state;
+            state.discovery_url = outcome.discovery_url;
+            state.jwks = std::move(outcome.jwks);
+            state.fresh = true;
+            im.oidc.emplace(outcome.issuer, std::move(state));
+        }
+        im.has_oidc = !outcomes.empty();
+        im.watched = watch_issuer_files(im.path, im.config);
+        im.rebuild_snapshot_locked();
+        const auto now = std::chrono::steady_clock::now();
+        im.last_attempt = now;
+        im.next_refresh = now + im.options.oidc_refresh_interval;
+        im.oidc_successes += outcomes.size();
+        im.refresh_requested = false;
+        im.next_check = now + im.options.min_reload_interval;
+        ++im.generation;
+    }
     return {};
+}
+
+void ExternalIssuerRing::request_refresh() noexcept {
+    std::lock_guard lock(impl_->mu);
+    if (impl_->stop || !impl_->has_oidc || !impl_->worker.joinable()) return;
+    impl_->refresh_requested = true;
+    impl_->cv.notify_all();
 }
 
 std::uint64_t ExternalIssuerRing::reload_generation() const noexcept {
@@ -1354,6 +1704,16 @@ std::uint64_t ExternalIssuerRing::reload_generation() const noexcept {
 std::uint64_t ExternalIssuerRing::reload_failures() const noexcept {
     std::lock_guard lock(impl_->mu);
     return impl_->failures;
+}
+
+std::uint64_t ExternalIssuerRing::oidc_refresh_successes() const noexcept {
+    std::lock_guard lock(impl_->mu);
+    return impl_->oidc_successes;
+}
+
+std::uint64_t ExternalIssuerRing::oidc_refresh_failures() const noexcept {
+    std::lock_guard lock(impl_->mu);
+    return impl_->oidc_failures;
 }
 
 std::size_t ExternalIssuerRing::issuer_count() const {
