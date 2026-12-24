@@ -304,7 +304,7 @@ Content-Type: application/json
 
 `PostgresCellStore::expire_due_commands`（`CommandExpiryStore` 端口）按数据库时钟对有持久 `execution_deadline_ms` 且已过期的 accepted/running 命令做有界收束（limit 1..64）：无 attempt/journal/候选/outbox 证据且无 hold 时，原子将回执与 inbox 置为 `failed`（`result_code=deadline_exceeded`）、无 attempt 的 ready/claimed 任务置为 terminal，释放属于该命令待处理任务的 `reserved` 票据，并通过触发器归还受理条数与字节；存在效果证据时只标记 `reconciliation_pending=true`，不伪造终态、不释放占用或票据。非 active 生命周期、hold 或并发状态变化跳过；终态与重放幂等，COMMIT 丢失返回 `CommandExpiryUnknown`。批次先按确定键序锁定 stream/receipt，再按全局排序的 `(tenant, partition, principal, unit)` 锁定批次内全部 quota accounts，随后逐命令按 reservation→task 顺序检查，避免跨命令锁序颠倒。schema 0016 为到期扫描增加 partial index。`TaskStorageWorkerOptions::expire_due_commands` 默认 `false`，显式启用时要求 `expiry_retention_ms>0`、`max_expiries_per_pump` 为 1..64、`expiry_interval` 为 1..3600000 ms（默认 1000 ms），仅在存储车道正常运行期间按间隔调用，quiesce/stop 时不收束；`Unknown`/`NotCommitted` 不使 worker 失败并下轮重试，Snapshot 记录 `commands_expired`、`command_expiries_marked`、`command_expiry_errors`。正式 `oly-server` 仍未默认启用该选项，阈值与告警运维尚未接线。
 
-独立正式任务入口 `oly-task-worker`（仅支持 `--help` 或无参数）提供文本任务运行时：strict 环境配置读取 `OLY_CELL_DSN`、`OLY_CELL_PARTITION`、`OLY_CELL_OWNER_EPOCH`、`OLY_TEXT_TASK_PROVIDER/MODEL/CONFIG_VERSION` 与真实 `OLY_LLM_*` 配置；不提供 FakeProvider 降级，不输出 DSN/API key/异常文本。它使用独立 Postgres 单槽存储车道、`TextTaskExecutor` 与按当前 partition/epoch 构造的 `TextTaskRevalidator`，默认要求 journal + install candidate + successor recovery 并启用期限收束（保留期来自 `OLY_CELL_RECEIPT_RETENTION_MS`，默认 7 天，须与 API 服务一致；可用 `OLY_TASK_*` 严格 `0|1`/边界参数调整批量、节拍与期限收束）。收到 SIGINT/SIGTERM 时执行有界 stop/join 并仅在所有本地工作收束、无未发布 handoff、无 journal flush 失败时返回 0；非法配置退出 2，启动/运行/停机失败退出 1。可选持久停机报告组：同时设置 `OLY_TASK_SPOOL_DIR`（预配置目录）与 `OLY_TASK_STORE_NAMESPACE`（非零 64 位十六进制 SHA-256 标识），可选 `OLY_TASK_HANDOFF_ID`（非 nil 26 字符 ULID，缺省启动时生成）；三者只允许完整出现，缺项或非法值拒绝启动。启用后通过 `TaskStorageHost`/`TaskHandoffSpool` 在停机时发布完整 stop report（含 handoff evidence）并仅在发布确认后正常退出，未确认发布保留原 worker/slot 并由 fail-stop 语义阻止静默丢弃。`OLY_CELL_RECEIPT_RETENTION_MS` 同时受 1..365 天限制。可选运营 HTTP 监听组：`OLY_TASK_OPS_PORT`（1..65535）启用，可选 `OLY_TASK_OPS_HOST`（数值 IPv4/IPv6，缺省 `127.0.0.1`），非回环地址必须显式 `OLY_TASK_OPS_PLAINTEXT_ALLOWED=1`，缺端口但设置其余项拒绝启动；提供 `/health/live`、`/health/ready` 与 `/metrics`（就绪区分存储车道与有界结果日志，停机请求后立即回报 `task_worker.stopping`），未知路径 404、非 GET 405。该入口尚未由统一编排脚本/服务发现托管，但已与 `oly-server` 在共享 PostgreSQL 与独立运行/登录角色下完成连接冒烟（见下文“正式双角色部署与连接冒烟”）。
+独立正式任务入口 `oly-task-worker`（仅支持 `--help` 或无参数）提供文本任务运行时：strict 环境配置读取 `OLY_CELL_DSN`、`OLY_CELL_PARTITION`、`OLY_CELL_OWNER_EPOCH`、`OLY_TEXT_TASK_PROVIDER/MODEL/CONFIG_VERSION` 与真实 `OLY_LLM_*` 配置；不提供 FakeProvider 降级，不输出 DSN/API key/异常文本。它使用独立 Postgres 单槽存储车道、`TextTaskExecutor` 与按当前 partition/epoch 构造的 `TextTaskRevalidator`，默认要求 journal + install candidate + successor recovery 并启用期限收束（保留期来自 `OLY_CELL_RECEIPT_RETENTION_MS`，默认 7 天，须与 API 服务一致；可用 `OLY_TASK_*` 严格 `0|1`/边界参数调整批量、节拍与期限收束）。收到 SIGINT/SIGTERM 时执行有界 stop/join 并仅在所有本地工作收束、无未发布 handoff、无 journal flush 失败时返回 0；非法配置退出 2，启动/运行/停机失败退出 1。可选持久停机报告组：同时设置 `OLY_TASK_SPOOL_DIR`（预配置目录）与 `OLY_TASK_STORE_NAMESPACE`（非零 64 位十六进制 SHA-256 标识），可选 `OLY_TASK_HANDOFF_ID`（非 nil 26 字符 ULID，缺省启动时生成）；三者只允许完整出现，缺项或非法值拒绝启动。启用后通过 `TaskStorageHost`/`TaskHandoffSpool` 在停机时发布完整 stop report（含 handoff evidence）并仅在发布确认后正常退出，未确认发布保留原 worker/slot 并由 fail-stop 语义阻止静默丢弃。`OLY_CELL_RECEIPT_RETENTION_MS` 同时受 1..365 天限制。可选运营 HTTP 监听组：`OLY_TASK_OPS_PORT`（1..65535）启用，可选 `OLY_TASK_OPS_HOST`（数值 IPv4/IPv6，缺省 `127.0.0.1`），非回环地址必须显式 `OLY_TASK_OPS_PLAINTEXT_ALLOWED=1`，缺端口但设置其余项拒绝启动；提供 `/health/live`、`/health/ready` 与 `/metrics`（就绪区分存储车道与有界结果日志，停机请求后立即回报 `task_worker.stopping`），未知路径 404、非 GET 405。该入口可由 `oly-supervisor` 与 `oly-server` 一起托管（见下文“单节点进程监督 oly-supervisor”），并已与 `oly-server` 在共享 PostgreSQL 与独立运行/登录角色下完成连接冒烟（见下文“正式双角色部署与连接冒烟”）。
 
 本地交接库现已提供 `TaskHandoffSpool`、`TaskStorageHost` 与保守核对器：独占目录、不覆盖发布、exact-ID 未知重试，发布失败保留 worker/future，恢复核对不重派发。它们尚未接入正式入口，且不提供文件 ack/退役；spool 本身不提供安装前 write-ahead，当前默认关闭的持久安装候选见下段。不能据此声明 N2 完成。此前本地交接切片 Release CTest 18/18；Catch2 879 通过/1 因 OS 符号链接权限跳过，1,779,044 条断言通过；独立子进程验证未解决 slot 的 fail-stop。ULID 解码已拒绝超过 128 bit 的首字符别名（首字符仅 `0..7`），不改变合法旧编码/字节映射，也不等于标准字节互通迁移完成。平台及故障验证边界见 [09](docs/09-continuous-development.md)。
 
@@ -324,7 +324,7 @@ python -I scripts/provision_postgres_runtime_role.py --dsn-env OLY_PROVISION_DSN
 
 ### 正式双角色部署与连接冒烟
 
-`scripts/test_two_role_deployment.py` 是可重复的生产部署冒烟：在专用回环 PostgreSQL 上用管理角色创建全新数据库并应用迁移 1..35、以 `oly-provision` 发放分区归属/签发者窗口、以 `provision_postgres_runtime_role.py` 发放运行组角色，另建两个仅继承该组的 LOGIN 角色分别给 `oly-server` 与 `oly-task-worker`；回环 OpenAI 兼容桩充当真实 HTTP provider，两个进程以生产模式/严格环境运行，验证 live/ready（健康端点按契约使用平台 Owner + admin 凭据）、bootstrap 令牌兑换 Owner 令牌、`/v1/metrics`、创建流、文本任务受理→执行→`committed` 回执（`model-text-ok`）→`model.text.completed` 事实、上游恰一次请求，以及同数据根同运行 DSN 重启后的令牌/回执/历史持久性；结束时清理临时库与角色，脚本/服务日志不输出引导令牌或签名密钥。设置以下环境后运行（需已构建 `oly-server`、`oly-task-worker`、`oly-provision`）：
+`scripts/test_two_role_deployment.py` 是可重复的生产部署冒烟：在专用回环 PostgreSQL 上用管理角色创建全新数据库并应用迁移 1..35、以 `oly-provision` 发放分区归属/签发者窗口、以 `provision_postgres_runtime_role.py` 发放运行组角色，另建两个仅继承该组的 LOGIN 角色分别给 `oly-server` 与 `oly-task-worker`；回环 OpenAI 兼容桩充当真实 HTTP provider，两个进程以生产模式/严格环境运行，验证 live/ready（健康端点按契约使用平台 Owner + admin 凭据）、bootstrap 令牌兑换 Owner 令牌、`/v1/metrics`、创建流、文本任务受理→执行→`committed` 回执（`model-text-ok`）→`model.text.completed` 事实、上游恰一次请求，以及同数据根同运行 DSN 重启后的令牌/回执/历史持久性；随后以 `oly-supervisor` 托管两进程，验证硬杀 worker 后自动重启且新任务再次完成、Ctrl-Break/SIGTERM 有序停机（server→worker）且 supervisor 退出 0、缺配置子进程退出 2 且不重启不建根、缺子进程可执行文件退出 2；结束时清理临时库与角色，脚本/服务日志不输出引导令牌或签名密钥。设置以下环境后运行（需已构建 `oly-server`、`oly-task-worker`、`oly-supervisor`、`oly-provision`）：
 
 ```bat
 set OLY_DEPLOY_SMOKE_DSN=postgresql://postgres@127.0.0.1:55432/oly_continuous_test
@@ -333,7 +333,21 @@ set OLY_DEPLOY_SMOKE_BIN_DIR=<repo>\build\win-release\src\app
 python -I -B -m unittest discover -s scripts -p "test_two_role_deployment.py" -v
 ```
 
-该路径覆盖管理/运行角色分离、两个独立 LOGIN、生产进程启动与文本任务连接；正式部署仍需运维配置登录角色口令、pg_hba/TLS、进程监督（systemd/Windows 服务）、服务发现、外部指标抓取/告警与备份。
+该路径覆盖管理/运行角色分离、两个独立 LOGIN、生产进程启动、文本任务连接与 `oly-supervisor` 托管（崩溃重启、有序停机、失败快速退出）；正式部署仍需运维配置登录角色口令、pg_hba/TLS、OS 服务封装（systemd/Windows 服务）、服务发现、外部指标抓取/告警与备份。
+
+### 单节点进程监督 `oly-supervisor`
+
+`oly-supervisor` 把 `oly-task-worker` 与 `oly-server` 作为一组托管，用法与 `oly-server` 一致（`--demo`/`--production`，缺省生产；`[port [root]]`），两个子进程继承同一份环境变量，因此先按上文配置好两入口所需环境即可：
+
+```bat
+set OLY_SUPERVISOR_CHILD_DIR=<repo>\build\win-release\src\app
+oly-supervisor --production 8080 D:\oly-data
+```
+
+- **生命周期。** 启动序固定为 worker→server；收到 Ctrl+C/Break（Windows）/ SIGTERM（Linux）时先停 server（停止新受理）再停 worker，每个子进程有独立优雅停机宽限期，超时强制终止并以非 0 退出；Windows 下可执行/控制台无法送达优雅信号时回退 `TerminateProcess` 并记失败。
+- **重启与失败策略。** 子进程异常退出（含未请求的 0 退出）按 `base * 2^(failures-1)` 退避重启并封顶；运行时长达到 `stable_after_ms` 后重置失败计数；连续失败达上限视为崩溃循环，停止另一子进程并以 1 退出；任一子进程以退出码 2（配置拒绝）退出时不重启，停止另一子进程并以 2 退出；缺任一子进程可执行文件在启动前退出 2。
+- **配置（均可选，严格校验）。** `OLY_SUPERVISOR_CHILD_DIR`（缺省为本可执行文件目录）；`OLY_SUPERVISOR_BACKOFF_BASE_MS`（10..60000，默认 250）；`OLY_SUPERVISOR_BACKOFF_MAX_MS`（≥ base，10..600000，默认 30000）；`OLY_SUPERVISOR_STABLE_MS`（100..3600000，默认 10000）；`OLY_SUPERVISOR_GRACE_MS`（100..600000，默认 30000）；`OLY_SUPERVISOR_MAX_FAILURES`（1..64，默认 8）。
+- **边界。** 只负责 OS 进程生命周期（Windows Job Object 保证 supervisor 异常退出时子进程被回收），不代理 HTTP/WS 流量、不替代两子进程各自的健康/就绪/指标面，不输出环境值/DSN/令牌/密钥；不提供按角色差异化环境注入、服务发现、滚动升级或跨节点编排。Windows 下请使用 `CREATE_NEW_PROCESS_GROUP` 或服务封装投递停止信号，两段子进程会收到定向 `CTRL_BREAK_EVENT`。
 
 ### Cell PostgreSQL 同语义基准
 
