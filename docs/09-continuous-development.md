@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-24。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.30 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-24。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.31 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -243,6 +243,15 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 - **验证。** 全树构建收敛（`python scripts/build.py --jobs 4`）；`[golden][api][lifecycle][health]` 1 个新用例/33 条断言；`[budget][expiry_worker]` 1 个新用例/14 条断言；`[entitlement][reconcile_worker]` 1 个新用例/11 条断言；`[app][task_storage_worker][expiry]` 6 个用例/127 条断言（新增告警分类用例并实际输出期限待对账/降级告警）；真实 PG 预算到期/权益对账 worker 回归 255/361 条断言；`[golden][api][lifecycle]` 2 个用例/132 条断言；gate 自扫 7 个用例/4268 条断言；完整 Release CTest **18/18**（233.01 s，`oly.pg` 135.95 s）。
 - **尚未覆盖/后续。** 外部 metrics/trace 导出与告警路由、`oly-task-worker` 独立 readiness 端点与统一服务编排/进程监督、控制命令保留容量（冻结）、正式双角色部署与连接冒烟；本切片不改变 N2–N5 未完成状态。
 
+## 2026-12-24 非对称断言校验与 JWKS 热重载实施记录
+
+本切片补齐外部身份登录面的非对称断言与密钥轮换缺口：在既有 `(issuer,subject)` 绑定、兑换路由与防重放之上，支持 RS256/ES256 JWKS 验签、配置版本 2 与配置/JWKS 文件热重载；不新增 schema/迁移（保持迁移 35）与脚本门禁，不改变 HS256 既有行为与 `ExternalReplayCache` 语义。
+
+- **JWKS 公钥集与安全边界（`api/external_identity.hpp` + `src/api/src/external_identity.cpp`）。** `ExternalJwks` 为不透明不可变解析结果，`parse_external_jwks` 解析 RFC 7517 子集：RSA 2048..4096 位（`kty=RSA`、`n`/`e`，`e` 为奇且 ≥3）映射 RS256；EC P-256（`crv=P-256`、`x`/`y` 各 32 字节且通过 `EVP_PKEY_public_check`）映射 ES256；`use` 非 `sig`、`key_ops` 不含 `verify`、`alg` 非 RS256/ES256、其他曲线与其他 `kty` 被跳过；空集、重复 `kid`、畸形/弱 RSA、非法曲线点与未知 `kty` 拒绝（`external_jwks.corrupt|key_invalid|unsupported_key|empty|duplicate_kid`）；文档 ≤256 KiB/64 键，JWKS 文件 ≤1 MiB（`external_jwks.unreadable|too_large`）。`ExternalIssuer` 增加 `jwks` 与 `jwks_file`，`validate_external_issuers` 要求 `secret` 与 `jwks` 恰好二选一（`external_issuer.key_material_invalid`）。`verify_external_assertion` 按 header `alg` 分派：共享密钥 issuer 只接受 HS256，JWKS issuer 只接受 RS256/ES256，不匹配 `external_assertion.algorithm_mismatch`；`kid` 存在时按 `(alg, kid)` 选键，缺失时尝试该算法全部公钥，无匹配 `external_assertion.key_unknown`；RS256 校验签名长度等于模长，ES256 要求 64 字节 P1363 并转 DER；验签使用 OpenSSL 3 `EVP_DigestVerify`（`Oly::api` 显式链接 `OpenSSL::Crypto`），失败 `external_assertion.signature_invalid`。原有 `malformed|issuer_unknown|expired|not_yet_valid|audience_mismatch|claims_invalid` 语义不变。
+- **配置版本 2 与热重载。** `load_external_issuer_file` 兼容版本 1（仅 HS256，字段集合精确）；版本 2 每项在 `issuer`/`audience` 外恰选 `secret_hex`、内联 `jwks` 或 `jwks_file`（相对配置文件目录解析）之一，结构错误 `external_issuer.file_corrupt`，JWKS 错误透传。`ExternalIssuerRing::open(path, min_reload_interval)` 启动时完整校验（非法仍使 `oly-server` 在日志线程/数据根前退出 2）；`current()` 按间隔节流检查配置文件及所引用 `jwks_file` 的大小/修改时间，变化时整体重读并原子替换不可变快照；新文件损坏/不可读保留上一份可用快照并累计 `reload_failures`，成功替换累计 `reload_generation`；`reload()` 提供显式立即重读。`ServerConfig` 增加 `external_issuer_ring`（优先于 `external_issuers`），`Server::create` 校验有效快照，兑换路由每次请求读取当前快照；`server_main` 将 `OLY_AUTH_EXTERNAL_ISSUERS_FILE` 装配为 1 秒检查间隔的 ring；新增指标 `oly_auth_external_issuer_reloads_total`、`oly_auth_external_issuer_reload_failures_total`，gate 无需新增登记（沿用 `external_identity.cpp` 已登记锁白名单）。
+- **验证（2026-12-24）。** 代码提交 `a0fccaf`。全树构建收敛；`[api][external_identity]` 9 个用例/393 条断言（既有目录/快照/配置/HS256/重放 + JWKS 严格解析与过滤/弱键拒绝/重复 kid、RS256/ES256 正反向与 kid 选择/无 kid 全键尝试、算法混淆拒绝、v2 三来源配置严格校验、ring 秘密与 JWKS 文件轮换/损坏保旧快照/失败计数与显式 reload）；`[golden][api][lifecycle][external_identity]` 2 个用例/112 条断言（新增 RS256 ring 兑换：未知 kid、HS256 对非对称 issuer 拒绝、运行中 JWKS 轮换免重启生效旧键失效、reload 指标）；`[golden][api][lifecycle]~[external_identity]` 5/275；gate 7/4418；真实 `oly-server --demo` 进程冒烟：非法 v2 issuer 配置退出 2 且不建数据根，合法 v2 配置启用兑换路由并对畸形断言返回 401 `external_assertion.malformed`；完整 Release CTest **18/18**（177.46 s，`oly.pg` 116.00 s）。无 schema/迁移与脚本门禁变化，未重跑逻辑恢复（沿用迁移 35 证据）。
+- **尚未覆盖/后续。** 远程 OIDC discovery/JWKS 自动抓取（出站 TLS）、授权码交换、多实例共享重放表与绑定快照并发写、外部身份审计导出/按 issuer 分页、外部 metrics/trace 与告警路由、统一编排/进程监督；不改变 N2–N5 未完成状态。
+
 ## 2026-12-24 正式双角色部署与连接冒烟实施记录
 
 本切片补齐 N1 收口的“正式双角色部署与连接冒烟”缺口：以真实 `oly-server` 与 `oly-task-worker` 进程、受限 PostgreSQL 运行角色、独立登录角色与管理角色完成一次可重复的部署冒烟，并修复运行角色在真实写路径上的权限缺口。schema 新增迁移 0035（迁移总数 35），其余行为/协议不变。
@@ -320,6 +329,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 | 阶段 / 切片 | 当前事实 | 尚未完成的边界 |
 |---|---|---|
 | N0 | 完整实体键、稳定虚拟分区、命令身份、事务/schema/端口与真实 PostgreSQL 适配器已实现并验证 | 不代表后续阶段已完成 |
+| 非对称断言校验与 JWKS 热重载 | `a0fccaf` 已提交：`api::ExternalJwks` 解析 RSA 2048..4096/P-256 验签公钥（严格解析/过滤/弱键与重复 kid 拒绝）；`verify_external_assertion` 支持 HS256/RS256/ES256，算法与 issuer 密钥类型严格绑定（`algorithm_mismatch`）、kid 选键或全键尝试（`key_unknown`），OpenSSL 3 `EVP_DigestVerify`（`Oly::api` 链接 `OpenSSL::Crypto`）；`ExternalIssuer` 增加 `jwks`/`jwks_file`，配置版本 2（`secret_hex`/内联 `jwks`/`jwks_file` 恰选其一）；`ExternalIssuerRing` 按间隔检查配置与引用 JWKS 文件变化并原子替换快照（损坏保留旧快照/累计失败），`ServerConfig::external_issuer_ring` 优先于静态列表、兑换每请求读当前快照、`server_main` 装配 1 秒间隔 ring；新增 `oly_auth_external_issuer_reloads_total`/`_reload_failures_total`；`[api][external_identity]` 9/393、`[golden][api][lifecycle][external_identity]` 2/112、`[golden][api][lifecycle]` 5/275、gate 7/4418、真实进程非法配置退出 2/合法配置启用冒烟、完整 CTest 18/18（177.46 s，`oly.pg` 116.00 s）；无迁移/脚本门禁变化 | 远程 OIDC discovery/JWKS 自动抓取与授权码交换、多实例共享重放表/绑定快照并发写、外部身份审计导出/分页、外部 metrics/trace 与告警路由、统一编排/进程监督仍待后续 |
 | N1 · CellService / API | `1450db8` 已提交真实 PostgreSQL → CellService → HTTP/WS 纵向切片；受理条数/字节额度（0012/0014）、原子发放与在线重构/退役（0015）、受控/管理代取消、最小权限运行组角色发放脚本（含真实 LOGIN 继承验证）、只读积压/计数审计（CLI schema 3）、期限收束端口/独立 worker 入口（0016）、Cell PG 同语义基准入口、**历史积压排空**（0034：`admission_backlog_drain_commands` + `PostgresCellStore::drain_legacy_backlog` + `oly-provision` schema 4，`33896f3`）、**期限收束告警/就绪装配**（worker `diagnostics()` 与固定原因码 WARN、`readiness_probes`/`Server::readiness()`、`/v1/health/ready` 组件读数与 `oly-server` worker 探针）与**生产启动模式/显式安全引导**（`854bea3`：显式平台 Owner 与引导令牌文件、Cell/真实 provider 前置校验、持久 Owner 引导、demo 显式 opt-in）及**API 凭据持久化/过期/撤销**（`c253ef0`：SHA-256 摘要快照、TTL/撤销/列表/自撤销、重启存活）与**外部身份映射/断言兑换**（`608d851`：持久绑定与自动发放人类主体、HS256 断言校验与 jti 防重放、`external/exchange` 与 Owner 管理面）已验收 | `oly-server`/统一编排集成与外部 metrics/告警路由待接、控制命令保留容量（冻结）、正式双角色服务部署与连接冒烟、宿主持久 handoff、OIDC discovery/JWKS 与非对称断言、跨 Cell 路由与同语义容量对比基线 |
 | N1 · 固定费用 | FixedPricingPolicy、费用摘要与完整命令 ticket、append/member 同 batch reserve+settle 已接入；窗口可选 `text_task` 固定费支持纯文本任务受理预留、fresh 安装一次结算/释放及无证据取消/到期释放；OLY_CELL_PRICING_FILE 启动配置已有检查 | 已提交并通过定向真实 PG 验收；genesis 不收费，不构成 admission quota、可变 usage 计费、外部未知效果对账或跨分区总额度保证 |
 | F2+ · 场景消息实时订阅 | `src/scene` 的 `SceneMessageFeed` + `/v1/stream` WS `subscribe_scene`/`unsubscribe_scene`：授权页补发→`sync`→实时、每投递重检访问、每连接 64 上限与重订阅替换、有界缓冲（256 条/256 KiB）与墙钟 500ms 慢消费者 `resync`、`unsubscribe`/断连释放 已落地并定向验收：`[scene]` 10/597、真实 PG 5/1312、HTTP+WS 9/3321、gate 7/4148；完整 CTest 18/18（290.72 s） | 跨 Cell 扇出、审核与保留清理、订阅指标与性能基准；不影响 N2–N5 未完成状态 |
@@ -654,7 +664,7 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 本批结果日志、纯文本任务组件及恢复证据已验收，最终全量证据见上方；不以切片通过推定生产接线或阶段出口完成。
 
-1. **N1 收口**：固定费用提交点、受理条数/字节额度、原子发放/CLI、在线调额/退役、受控/管理代取消、最小权限运行组角色脚本、只读积压/计数审计、期限收束端口/worker opt-in、历史积压排空、期限收束运营告警/就绪装配、运营指标/延迟直方图、模型任务受理配置、生产启动/引导、API 凭据持久化、外部身份映射与正式双角色部署连接冒烟均已验收；继续完成控制命令保留容量、统一编排/进程监督、跨 Cell 路由及同语义 Release 容量基线，不宣称跨分区总额度。
+1. **N1 收口**：固定费用提交点、受理条数/字节额度、原子发放/CLI、在线调额/退役、受控/管理代取消、最小权限运行组角色脚本、只读积压/计数审计、期限收束端口/worker opt-in、历史积压排空、期限收束运营告警/就绪装配、运营指标/延迟直方图、模型任务受理配置、生产启动/引导、API 凭据持久化、外部身份映射与非对称断言/JWKS 热重载、正式双角色部署连接冒烟均已验收；继续完成远程 OIDC discovery/JWKS 与授权码交换、控制命令保留容量、统一编排/进程监督、跨 Cell 路由及同语义 Release 容量基线，不宣称跨分区总额度。
 2. **N2 其余出口**：纯文本任务组件闭环、可选固定任务费用一次结算、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。精确候选恢复、永久安装栅栏、schema9 提案与 schema10 显式激活/安装/确认、已激活后继的显式恢复及固定原批次移交已实现并验收；继续补陈旧后继退出、未决 claims 权威收束与文件安全退役。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。继续推进 unknown 外部效果对账、可变 usage 计费、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
