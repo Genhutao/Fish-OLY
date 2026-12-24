@@ -1,4 +1,6 @@
 #include <oly/api/external_identity.hpp>
+
+#include "support/external_jwt.hpp"
 #include <oly/core/bytes.hpp>
 #include <oly/core/hash.hpp>
 #include <oly/core/ulid.hpp>
@@ -258,7 +260,7 @@ TEST_CASE("trusted issuer configuration is parsed strictly without echoing secre
         CHECK(result.error().code == code);
         CHECK(result.error().message.find("deadbeef") == std::string::npos);
     };
-    expect_bad(R"({"version":2,"issuers":[]})", "external_issuer.file_corrupt");
+    expect_bad(R"({"version":3,"issuers":[]})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":[],"extra":1})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":{}})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a"}]})",
@@ -350,12 +352,19 @@ TEST_CASE("HS256 external assertions verify signature, audience and time bounds"
         expect_fail(padded, now_ms, "external_assertion.malformed");
     }
 
-    // Header constraints: alg must be HS256; typ must be JWT; crit unsupported.
-    for (const auto* alg : {"none", "RS256", "HS512"}) {
+    // Header constraints: unsupported alg rejected; typ must be JWT; crit unsupported.
+    for (const auto* alg : {"none", "HS512", "RS384"}) {
         auto header = header_fixture();
         header["alg"] = alg;
         expect_fail(sign_jwt(header, claims_fixture(now_ms), issuer.secret), now_ms,
                     "external_assertion.malformed");
+    }
+    {
+        // Asymmetric alg against a shared-secret issuer: fail closed (no key confusion).
+        auto header = header_fixture();
+        header["alg"] = "RS256";
+        expect_fail(sign_jwt(header, claims_fixture(now_ms), issuer.secret), now_ms,
+                    "external_assertion.algorithm_mismatch");
     }
     {
         auto header = header_fixture();
@@ -472,4 +481,413 @@ TEST_CASE("external assertion replay cache rejects duplicates and evicts only ex
     CHECK(cache.size() == 2);
     cache.clear();
     CHECK(cache.size() == 0);
+}
+
+TEST_CASE("JWKS documents accept RSA and P-256 signature keys and reject malformed sets",
+          "[api][external_identity]") {
+    auto rsa = oly::test::generate_rsa_key();
+    auto ec = oly::test::generate_ec_p256_key();
+    const auto rsa_jwk = oly::test::rsa_public_jwk(rsa.get(), "rsa-1");
+    const auto ec_jwk = oly::test::ec_public_jwk(ec.get(), "ec-1");
+    bj::object jwks;
+    jwks["keys"] = bj::array{rsa_jwk, ec_jwk};
+    auto parsed = oly::api::parse_external_jwks(bj::serialize(jwks));
+    REQUIRE(parsed.has_value());
+    // The parsed set cannot be smuggled past issuer validation: exactly one key
+    // source is allowed, and a shared secret is 32..64 bytes.
+    {
+        ExternalIssuer both = issuer_fixture();
+        both.jwks = *parsed;
+        REQUIRE_FALSE(
+            oly::api::validate_external_issuers(std::span<const ExternalIssuer>(&both, 1))
+                .has_value());
+        CHECK(oly::api::validate_external_issuers(std::span<const ExternalIssuer>(&both, 1))
+                  .error().code == "external_issuer.key_material_invalid");
+        ExternalIssuer neither;
+        neither.issuer = "https://idp.example.test";
+        neither.audience = "oly-engine";
+        CHECK(oly::api::validate_external_issuers(std::span<const ExternalIssuer>(&neither, 1))
+                  .error().code == "external_issuer.key_material_invalid");
+    }
+
+    const auto expect_bad = [](const std::string_view text, const char* code) {
+        auto result = oly::api::parse_external_jwks(text);
+        INFO(std::string{text});
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    expect_bad("", "external_jwks.corrupt");
+    expect_bad("not json", "external_jwks.corrupt");
+    expect_bad(R"({"keys":{}})", "external_jwks.corrupt");
+    expect_bad(R"({"keys":[{"kty":"RSA","kid":7}]})", "external_jwks.corrupt");
+    expect_bad(R"({"keys":[]})", "external_jwks.empty");
+    expect_bad(R"({"keys":[{"kty":"oct","k":"AAAA"}]})", "external_jwks.unsupported_key");
+    expect_bad(R"({"keys":[{"kty":"RSA","kid":"k1","n":"AQAB"}]})", "external_jwks.key_invalid");
+    expect_bad(R"({"keys":[{"kty":"RSA","kid":"k1","n":"bad!","e":"AQAB"}]})",
+               "external_jwks.key_invalid");
+
+    // 1024-bit RSA is below the accepted strength floor.
+    auto weak = oly::test::generate_rsa_key(1024);
+    bj::object weak_doc;
+    weak_doc["keys"] = bj::array{oly::test::rsa_public_jwk(weak.get(), "weak")};
+    expect_bad(bj::serialize(weak_doc), "external_jwks.key_invalid");
+
+    // EC coordinate pair outside the curve is rejected (all-zero point).
+    const std::array<unsigned char, 32> zeros{};
+    bj::object bad_ec = ec_jwk;
+    bad_ec["x"] = oly::test::b64url(zeros.data(), zeros.size());
+    bj::object bad_ec_doc;
+    bad_ec_doc["keys"] = bj::array{bad_ec};
+    expect_bad(bj::serialize(bad_ec_doc), "external_jwks.key_invalid");
+
+    // Duplicate key ids are ambiguous.
+    bj::object dup;
+    dup["keys"] = bj::array{rsa_jwk, rsa_jwk};
+    expect_bad(bj::serialize(dup), "external_jwks.duplicate_kid");
+
+    // Non-signature keys are skipped while usable keys still parse.
+    bj::object enc = rsa_jwk;
+    enc["use"] = "enc";
+    enc["kid"] = "enc-1";
+    bj::object mixed;
+    mixed["keys"] = bj::array{enc, ec_jwk};
+    REQUIRE(oly::api::parse_external_jwks(bj::serialize(mixed)).has_value());
+    bj::object only_enc;
+    only_enc["keys"] = bj::array{enc};
+    expect_bad(bj::serialize(only_enc), "external_jwks.empty");
+
+    // key_ops without verify and unsupported alg are skipped as well.
+    bj::object ops = rsa_jwk;
+    ops["key_ops"] = bj::array{"encrypt"};
+    bj::object only_ops;
+    only_ops["keys"] = bj::array{ops};
+    expect_bad(bj::serialize(only_ops), "external_jwks.empty");
+    bj::object other_alg = rsa_jwk;
+    other_alg["alg"] = "RS512";
+    bj::object only_other;
+    only_other["keys"] = bj::array{other_alg};
+    expect_bad(bj::serialize(only_other), "external_jwks.empty");
+}
+
+TEST_CASE("RS256 and ES256 external assertions verify via JWKS without algorithm confusion",
+          "[api][external_identity]") {
+    const std::uint64_t now_ms = 1'700'000'000'000ull;
+    auto rsa = oly::test::generate_rsa_key();
+    auto ec = oly::test::generate_ec_p256_key();
+    bj::object jwks;
+    jwks["keys"] = bj::array{oly::test::rsa_public_jwk(rsa.get(), "rsa-1"),
+                             oly::test::ec_public_jwk(ec.get(), "ec-1")};
+    auto parsed = oly::api::parse_external_jwks(bj::serialize(jwks));
+    REQUIRE(parsed.has_value());
+    ExternalIssuer asym;
+    asym.issuer = "https://idp.example.test";
+    asym.audience = "oly-engine";
+    asym.jwks = *parsed;
+    const std::vector<ExternalIssuer> asymmetric_issuers{asym};
+    REQUIRE(oly::api::validate_external_issuers(asymmetric_issuers).has_value());
+    const auto secret = secret_bytes(32, 0x41);
+    ExternalIssuer symmetric = issuer_fixture();
+    const std::vector<ExternalIssuer> symmetric_issuers{symmetric};
+
+    const auto header = [](const char* alg, const char* kid) {
+        bj::object out{{"alg", alg}, {"typ", "JWT"}};
+        if (kid != nullptr) out["kid"] = kid;
+        return out;
+    };
+    const auto rsa_token = [&](const char* kid, const bj::object& claims) {
+        return oly::test::make_jws(header("RS256", kid), claims, [&](std::string_view input) {
+            return oly::test::rsa_sign(rsa.get(), input);
+        });
+    };
+    const auto ec_token = [&](const char* kid, const bj::object& claims) {
+        return oly::test::make_jws(header("ES256", kid), claims, [&](std::string_view input) {
+            return oly::test::ec_sign(ec.get(), input);
+        });
+    };
+
+    // kid selects the matching key; without kid each key of the algorithm is tried.
+    auto verified_rsa = oly::api::verify_external_assertion(
+        rsa_token("rsa-1", claims_fixture(now_ms)), asymmetric_issuers, now_ms);
+    REQUIRE(verified_rsa.has_value());
+    CHECK(verified_rsa->subject == "alice@example.test");
+    auto verified_ec = oly::api::verify_external_assertion(
+        ec_token("ec-1", claims_fixture(now_ms)), asymmetric_issuers, now_ms);
+    REQUIRE(verified_ec.has_value());
+    CHECK(verified_ec->subject == "alice@example.test");
+    REQUIRE(oly::api::verify_external_assertion(rsa_token(nullptr, claims_fixture(now_ms)),
+                                                asymmetric_issuers, now_ms)
+                .has_value());
+    REQUIRE(oly::api::verify_external_assertion(ec_token(nullptr, claims_fixture(now_ms)),
+                                                asymmetric_issuers, now_ms)
+                .has_value());
+
+    const auto expect_fail = [&](const std::string& token, const char* code) {
+        auto result = oly::api::verify_external_assertion(token, asymmetric_issuers, now_ms);
+        INFO(code);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    expect_fail(rsa_token("missing", claims_fixture(now_ms)), "external_assertion.key_unknown");
+    expect_fail(rsa_token("ec-1", claims_fixture(now_ms)), "external_assertion.key_unknown");
+    {
+        auto other = oly::test::generate_rsa_key();
+        auto token = oly::test::make_jws(header("RS256", "rsa-1"), claims_fixture(now_ms),
+                                         [&](std::string_view input) {
+                                             return oly::test::rsa_sign(other.get(), input);
+                                         });
+        expect_fail(token, "external_assertion.signature_invalid");
+    }
+    {
+        auto other = oly::test::generate_ec_p256_key();
+        auto token = oly::test::make_jws(header("ES256", "ec-1"), claims_fixture(now_ms),
+                                         [&](std::string_view input) {
+                                             return oly::test::ec_sign(other.get(), input);
+                                         });
+        expect_fail(token, "external_assertion.signature_invalid");
+    }
+    {
+        // Signature from a different payload over the same header/payload prefix.
+        auto original = rsa_token("rsa-1", claims_fixture(now_ms));
+        auto other_claims = claims_fixture(now_ms);
+        other_claims["jti"] = "jti-other";
+        auto other_token = rsa_token("rsa-1", other_claims);
+        auto swapped = original.substr(0, original.rfind('.') + 1) +
+                       other_token.substr(other_token.rfind('.') + 1);
+        expect_fail(swapped, "external_assertion.signature_invalid");
+    }
+    {
+        // ES256 signatures must be 64-byte P1363; truncation is rejected.
+        auto token = oly::test::make_jws(header("ES256", "ec-1"), claims_fixture(now_ms),
+                                         [&](std::string_view input) {
+                                             auto sig = oly::test::ec_sign(ec.get(), input);
+                                             sig.pop_back();
+                                             return sig;
+                                         });
+        expect_fail(token, "external_assertion.signature_invalid");
+    }
+    {
+        auto bad_kid = header("RS256", nullptr);
+        bad_kid["kid"] = 7;
+        auto token = oly::test::make_jws(bad_kid, claims_fixture(now_ms),
+                                         [&](std::string_view input) {
+                                             return oly::test::rsa_sign(rsa.get(), input);
+                                         });
+        expect_fail(token, "external_assertion.malformed");
+    }
+    {
+        // Claims checks still run after a valid asymmetric signature.
+        auto claims = claims_fixture(now_ms);
+        claims["exp"] = now_ms / 1000;
+        expect_fail(rsa_token("rsa-1", claims), "external_assertion.expired");
+        claims = claims_fixture(now_ms);
+        claims["aud"] = "someone-else";
+        expect_fail(ec_token("ec-1", claims), "external_assertion.audience_mismatch");
+    }
+
+    // Algorithm confusion: an asymmetric issuer never accepts HS256, and a
+    // shared-secret issuer never accepts RS256/ES256, regardless of key bytes.
+    {
+        auto token = sign_jwt(header_fixture(), claims_fixture(now_ms), secret);
+        auto result = oly::api::verify_external_assertion(token, asymmetric_issuers, now_ms);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == "external_assertion.algorithm_mismatch");
+    }
+    {
+        auto token = rsa_token("rsa-1", claims_fixture(now_ms));
+        auto result = oly::api::verify_external_assertion(token, symmetric_issuers, now_ms);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == "external_assertion.algorithm_mismatch");
+    }
+    {
+        auto header_obj = header("ES256", "ec-1");
+        auto token = oly::test::make_jws(header_obj, claims_fixture(now_ms),
+                                         [&](std::string_view input) {
+                                             return oly::test::ec_sign(ec.get(), input);
+                                         });
+        auto result = oly::api::verify_external_assertion(token, symmetric_issuers, now_ms);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == "external_assertion.algorithm_mismatch");
+    }
+}
+
+TEST_CASE("issuer config v2 loads JWKS sources and the ring hot-reloads atomically",
+          "[api][external_identity]") {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path);
+    const auto write_file = [&](const std::string& name, const std::string& body) {
+        const auto file = dir.path / name;
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << body;
+        out.close();
+        return file;
+    };
+    const auto hs_secret = [](const std::uint8_t seed) {
+        return secret_bytes(32, seed);
+    };
+    const std::string hex_a = oly::to_hex(hs_secret(0x41));
+    const std::string hex_b = oly::to_hex(hs_secret(0x42));
+    const std::string hex_c = oly::to_hex(hs_secret(0x43));
+
+    auto rsa1 = oly::test::generate_rsa_key();
+    auto rsa2 = oly::test::generate_rsa_key();
+    auto ec1 = oly::test::generate_ec_p256_key();
+    write_file("idp.jwks.json",
+               bj::serialize(bj::object{
+                   {"keys", bj::array{oly::test::rsa_public_jwk(rsa1.get(), "rsa-1")}}}));
+
+    // v2 config with all three key sources: shared secret, JWKS file, inline JWKS.
+    const auto write_config = [&](const std::string& hex, const std::string& padding) {
+        bj::object doc;
+        doc["version"] = 2;
+        bj::array issuers;
+        issuers.push_back(bj::object{{"issuer", "https://idp.example.test"},
+                                     {"audience", "oly-engine"},
+                                     {"secret_hex", hex}});
+        issuers.push_back(bj::object{{"issuer", "https://rsa.example.test"},
+                                     {"audience", "oly-engine"},
+                                     {"jwks_file", "idp.jwks.json"}});
+        bj::object inline_jwks{
+            {"keys", bj::array{oly::test::ec_public_jwk(ec1.get(), "ec-1")}}};
+        issuers.push_back(bj::object{{"issuer", "https://ec.example.test"},
+                                     {"audience", "oly-engine"},
+                                     {"jwks", inline_jwks}});
+        doc["issuers"] = std::move(issuers);
+        return write_file("issuers.json", bj::serialize(doc) + padding);
+    };
+    const auto config = write_config(hex_a, "");
+    auto loaded = oly::api::load_external_issuer_file(config);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->size() == 3);
+    CHECK((*loaded)[1].jwks != nullptr);
+    CHECK((*loaded)[1].jwks_file == (dir.path / "idp.jwks.json").lexically_normal());
+    CHECK((*loaded)[2].jwks != nullptr);
+    CHECK((*loaded)[2].jwks_file.empty());
+
+    // Strict v2 shape validation.
+    const auto expect_config_bad = [&](const std::string_view body, const char* code) {
+        const auto file = write_file("bad-" + oly::UlidFactory{}.next().str() + ".json",
+                                     std::string{body});
+        auto result = oly::api::load_external_issuer_file(file);
+        INFO(std::string{body});
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    expect_config_bad(
+        R"({"version":2,"issuers":[{"issuer":"https://idp","audience":"a"}]})",
+        "external_issuer.file_corrupt");
+    expect_config_bad(
+        R"({"version":2,"issuers":[{"issuer":"https://idp","audience":"a","secret_hex":")" +
+            hex_a + R"(","jwks":{"keys":[]}}]})",
+        "external_issuer.file_corrupt");
+    expect_config_bad(
+        R"({"version":2,"issuers":[{"issuer":"https://idp","audience":"a","jwks":{"keys":[]}}]})",
+        "external_jwks.empty");
+    expect_config_bad(
+        R"({"version":2,"issuers":[{"issuer":"https://idp","audience":"a","jwks_file":"missing.json"}]})",
+        "external_jwks.unreadable");
+
+    auto opened = oly::api::ExternalIssuerRing::open(config, std::chrono::milliseconds{0});
+    REQUIRE(opened.has_value());
+    const auto ring = *opened;
+    CHECK(ring->issuer_count() == 3);
+    const std::uint64_t now_ms = 1'700'000'000'000ull;
+    const auto claims_for = [&](const char* issuer) {
+        auto claims = claims_fixture(now_ms);
+        claims["iss"] = issuer;
+        return claims;
+    };
+    const auto header_for = [](const char* alg, const char* kid) {
+        bj::object out{{"alg", alg}, {"typ", "JWT"}};
+        if (kid != nullptr) out["kid"] = kid;
+        return out;
+    };
+    const auto verify_with_ring = [&](const std::string& assertion) {
+        auto snapshot = ring->current();
+        return oly::api::verify_external_assertion(assertion, *snapshot, now_ms);
+    };
+    const auto hs_token = [&](const std::vector<std::byte>& secret) {
+        return sign_jwt(header_fixture(), claims_fixture(now_ms), secret);
+    };
+    const auto rsa_token = [&](EVP_PKEY* key, const char* kid, const char* issuer) {
+        return oly::test::make_jws(header_for("RS256", kid), claims_for(issuer),
+                                   [&](std::string_view input) {
+                                       return oly::test::rsa_sign(key, input);
+                                   });
+    };
+    const auto ec_token = [&]() {
+        return oly::test::make_jws(header_for("ES256", "ec-1"),
+                                   claims_for("https://ec.example.test"),
+                                   [&](std::string_view input) {
+                                       return oly::test::ec_sign(ec1.get(), input);
+                                   });
+    };
+
+    REQUIRE(verify_with_ring(hs_token(hs_secret(0x41))).has_value());
+    REQUIRE(verify_with_ring(rsa_token(rsa1.get(), "rsa-1", "https://rsa.example.test"))
+                .has_value());
+    REQUIRE(verify_with_ring(ec_token()).has_value());
+    CHECK(ring->reload_generation() == 0);
+
+    // Rotate the shared secret; same-length content plus a length-changing pad so
+    // the file-stamp check is deterministic across filesystems.
+    write_config(hex_b, " ");
+    REQUIRE(ring->current()->size() == 3);
+    CHECK(ring->reload_generation() == 1);
+    REQUIRE(verify_with_ring(hs_token(hs_secret(0x42))).has_value());
+    {
+        auto stale = verify_with_ring(hs_token(hs_secret(0x41)));
+        REQUIRE_FALSE(stale.has_value());
+        CHECK(stale.error().code == "external_assertion.signature_invalid");
+    }
+
+    // Corrupt intermediate state keeps the previous snapshot and counts failures.
+    write_file("issuers.json", "{not-json");
+    auto kept = ring->current();
+    REQUIRE(kept->size() == 3);
+    CHECK(ring->reload_generation() == 1);
+    CHECK(ring->reload_failures() == 1);
+    REQUIRE(verify_with_ring(hs_token(hs_secret(0x42))).has_value());
+    auto forced = ring->reload();
+    REQUIRE_FALSE(forced.has_value());
+    CHECK(forced.error().code == "external_issuer.file_corrupt");
+    // With a zero reload interval every `current()` call retries the broken file,
+    // so the verify above already added one failed attempt before the forced reload.
+    CHECK(ring->reload_failures() == 3);
+    REQUIRE(verify_with_ring(hs_token(hs_secret(0x42))).has_value());
+
+    // Repair with a third secret and pad once more.
+    write_config(hex_c, "  ");
+    REQUIRE(ring->current()->size() == 3);
+    CHECK(ring->reload_generation() == 2);
+    REQUIRE(verify_with_ring(hs_token(hs_secret(0x43))).has_value());
+    {
+        auto stale = verify_with_ring(hs_token(hs_secret(0x42)));
+        REQUIRE_FALSE(stale.has_value());
+        CHECK(stale.error().code == "external_assertion.signature_invalid");
+    }
+
+    // Rotate the referenced JWKS file (no config rewrite): watcher reloads it too.
+    write_file("idp.jwks.json",
+               bj::serialize(bj::object{{"keys", bj::array{
+                                            oly::test::rsa_public_jwk(rsa2.get(), "rsa-2-rotated")}}}));
+    REQUIRE(ring->current()->size() == 3);
+    CHECK(ring->reload_generation() == 3);
+    REQUIRE(verify_with_ring(rsa_token(rsa2.get(), "rsa-2-rotated", "https://rsa.example.test"))
+                .has_value());
+    {
+        auto stale = verify_with_ring(rsa_token(rsa1.get(), "rsa-1", "https://rsa.example.test"));
+        REQUIRE_FALSE(stale.has_value());
+        CHECK(stale.error().code == "external_assertion.key_unknown");
+    }
+
+    // Corrupt JWKS file changes are also rejected while keeping the last good set.
+    write_file("idp.jwks.json", "{\"keys\":[]}");
+    auto still = ring->current();
+    REQUIRE(still->size() == 3);
+    CHECK(ring->reload_generation() == 3);
+    // Four failed attempts accrued while the config file was corrupt (each zero-interval
+    // `current()` retried); this rejected JWKS change is the fifth.
+    CHECK(ring->reload_failures() == 5);
+    REQUIRE(verify_with_ring(rsa_token(rsa2.get(), "rsa-2-rotated", "https://rsa.example.test"))
+                .has_value());
 }

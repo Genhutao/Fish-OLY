@@ -200,9 +200,12 @@ struct ServerConfig {
     // Durable `(issuer, subject) -> principal` binding snapshot. Empty = in-memory
     // bindings only (tests/legacy). Never stores issuer secrets or assertions.
     std::filesystem::path external_identities_file;
-    // Trusted external issuers for POST /v1/auth/external/exchange (JWT HS256).
-    // Empty disables the exchange route; bindings remain manageable by the Owner.
+    // Trusted external issuers for POST /v1/auth/external/exchange (HS256, or
+    // RS256/ES256 via JWKS). Empty disables the exchange route; bindings remain
+    // manageable by the Owner. `external_issuer_ring` (optional) takes precedence
+    // and hot-reloads the configured file plus any referenced JWKS files.
     std::vector<api::ExternalIssuer> external_issuers{};
+    std::shared_ptr<api::ExternalIssuerRing> external_issuer_ring{};
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
     // 每车道额度包含排队和正在收口的批。持久回执默认只合并已就绪工作；
@@ -510,6 +513,8 @@ public:
     std::size_t external_identity_count() const noexcept;
     std::uint64_t exchange_succeeded() const noexcept;
     std::uint64_t exchange_rejected() const noexcept;
+    std::uint64_t external_issuer_reload_generation() const noexcept;
+    std::uint64_t external_issuer_reload_failures() const noexcept;
 
     // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
     // 未启用的部署：enabled=false、run_tier_once()==0、status 空表——

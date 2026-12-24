@@ -623,15 +623,17 @@ int run_server(const int argc, char** argv) {
     std::optional<ProductionConfig> production;
     if (!options.demo) production = load_production_config();
     // Trusted external identity issuers (optional). Parsed before log threads and
-    // directory creation so malformed secret configuration fails closed with exit 2.
-    std::vector<api::ExternalIssuer> external_issuers;
+    // directory creation so malformed secret/key configuration fails closed with
+    // exit 2. The ring hot-reloads the config and any referenced JWKS files.
+    std::shared_ptr<api::ExternalIssuerRing> external_issuer_ring;
     if (const char* issuers_file = std::getenv("OLY_AUTH_EXTERNAL_ISSUERS_FILE");
         issuers_file != nullptr && *issuers_file != '\0') {
-        auto parsed = api::load_external_issuer_file(issuers_file);
-        if (!parsed.has_value()) {
-            app::startup::reject(parsed.error().code, parsed.error().message);
+        auto opened = api::ExternalIssuerRing::open(
+            issuers_file, std::chrono::milliseconds{1000});
+        if (!opened.has_value()) {
+            app::startup::reject(opened.error().code, opened.error().message);
         }
-        external_issuers = std::move(*parsed);
+        external_issuer_ring = std::move(*opened);
     }
     const auto port = options.port;
     const std::filesystem::path root_dir{options.root_dir};
@@ -655,7 +657,7 @@ int run_server(const int argc, char** argv) {
     cfg.credentials_file = root_dir / "credentials.v1.json";
     // 外部身份绑定快照（issuer/subject → principal）与可选受信任 issuer 配置。
     cfg.external_identities_file = root_dir / "external_identities.v1.json";
-    cfg.external_issuers = std::move(external_issuers);
+    cfg.external_issuer_ring = std::move(external_issuer_ring);
     if (const char* identity = std::getenv("OLY_IDENTITY_DIR");
         identity != nullptr && *identity != '\0') {
         cfg.identity_dir = identity;
@@ -751,10 +753,12 @@ int run_server(const int argc, char** argv) {
                      cfg.credentials_file.string(), cfg.api_token_ttl_ms,
                      cfg.api_credential_capacity);
     }
-    if (!cfg.external_identities_file.empty() || !cfg.external_issuers.empty()) {
+    if (!cfg.external_identities_file.empty() || cfg.external_issuer_ring != nullptr) {
+        const std::size_t trusted_issuers =
+            cfg.external_issuer_ring != nullptr ? cfg.external_issuer_ring->issuer_count() : 0;
         OLY_LOG_INFO(app, "external identity bindings file={} trusted_issuers={} exchange={}",
-                     cfg.external_identities_file.string(), cfg.external_issuers.size(),
-                     cfg.external_issuers.empty() ? "disabled" : "enabled");
+                     cfg.external_identities_file.string(), trusted_issuers,
+                     trusted_issuers == 0 ? "disabled" : "enabled");
     }
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
     // 写车道额度覆盖排队与在途，组大小另有上限。正值窗口仅用于兼容主动等待。

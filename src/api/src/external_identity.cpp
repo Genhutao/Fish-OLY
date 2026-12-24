@@ -6,14 +6,22 @@
 
 #include <boost/json.hpp>
 
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/param_build.h>
+#include <openssl/params.h>
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -132,6 +140,331 @@ bool valid_external_issuer(const std::string_view value) noexcept {
 bool valid_external_subject(const std::string_view value) noexcept {
     return visible_ascii(value, kMaxExternalSubjectChars);
 }
+
+// ── 非对称断言：JWKS 公钥集（RS256/ES256）──────────────────────────────────
+// 只解析验签所需的最小 JWK 子集，并直接用 OpenSSL 3 EVP 公钥存储；解析结果
+// 不可变，可在多个请求线程间共享读取。任何格式偏差都 fail closed。
+namespace {
+
+struct PkeyDeleter {
+    void operator()(EVP_PKEY* key) const noexcept {
+        if (key != nullptr) EVP_PKEY_free(key);
+    }
+};
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+
+struct ExternalJwkKey {
+    std::string alg;   // "RS256" 或 "ES256"
+    std::string kid;
+    bool has_kid = false;
+    PkeyPtr pkey;
+};
+
+constexpr std::size_t kRsaExponentMaxBytes = 8;
+constexpr std::size_t kEcCoordinateBytes = 32;
+constexpr std::size_t kEs256SignatureBytes = 64;
+
+PkeyPtr make_rsa_public_key(const BIGNUM* n, const BIGNUM* e) {
+    OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+    if (bld == nullptr) return {};
+    bool ok = OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n) == 1 &&
+              OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e) == 1;
+    OSSL_PARAM* params = ok ? OSSL_PARAM_BLD_to_param(bld) : nullptr;
+    OSSL_PARAM_BLD_free(bld);
+    if (params == nullptr) return {};
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
+    EVP_PKEY* key = nullptr;
+    ok = ctx != nullptr && EVP_PKEY_fromdata_init(ctx) > 0 &&
+         EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, params) > 0;
+    if (ctx != nullptr) EVP_PKEY_CTX_free(ctx);
+    OSSL_PARAM_free(params);
+    if (!ok) {
+        if (key != nullptr) EVP_PKEY_free(key);
+        return {};
+    }
+    return PkeyPtr(key);
+}
+
+PkeyPtr make_ec_p256_public_key(const std::array<unsigned char, 1 + 64>& point) {
+    static constexpr char kGroup[] = "prime256v1";
+    OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+    if (bld == nullptr) return {};
+    bool ok = OSSL_PARAM_BLD_push_utf8_string(
+                  bld, OSSL_PKEY_PARAM_GROUP_NAME, kGroup, sizeof(kGroup) - 1) == 1 &&
+              OSSL_PARAM_BLD_push_octet_string(
+                  bld, OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) == 1;
+    OSSL_PARAM* params = ok ? OSSL_PARAM_BLD_to_param(bld) : nullptr;
+    OSSL_PARAM_BLD_free(bld);
+    if (params == nullptr) return {};
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+    EVP_PKEY* key = nullptr;
+    ok = ctx != nullptr && EVP_PKEY_fromdata_init(ctx) > 0 &&
+         EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, params) > 0;
+    if (ctx != nullptr) EVP_PKEY_CTX_free(ctx);
+    OSSL_PARAM_free(params);
+    if (ok) {
+        EVP_PKEY_CTX* check = EVP_PKEY_CTX_new_from_pkey(nullptr, key, nullptr);
+        ok = check != nullptr && EVP_PKEY_public_check(check) == 1;
+        if (check != nullptr) EVP_PKEY_CTX_free(check);
+    }
+    if (!ok) {
+        if (key != nullptr) EVP_PKEY_free(key);
+        return {};
+    }
+    return PkeyPtr(key);
+}
+
+// JWS ES256 签名是 64 字节 P1363（r||s），OpenSSL 需要 DER 编码的 ECDSA-Sig-Value。
+void append_der_uint(std::vector<unsigned char>& out, const unsigned char* bytes,
+                     std::size_t size) {
+    while (size > 0 && *bytes == 0) {
+        ++bytes;
+        --size;
+    }
+    if (size == 0) {
+        out.push_back(0x02);
+        out.push_back(0x01);
+        out.push_back(0x00);
+        return;
+    }
+    const bool pad = (bytes[0] & 0x80u) != 0;
+    out.push_back(0x02);
+    out.push_back(static_cast<unsigned char>(size + (pad ? 1 : 0)));
+    if (pad) out.push_back(0x00);
+    out.insert(out.end(), bytes, bytes + size);
+}
+
+bool p1363_to_der(const unsigned char* raw, std::vector<unsigned char>& der) {
+    std::vector<unsigned char> body;
+    body.reserve(70);
+    append_der_uint(body, raw, 32);
+    append_der_uint(body, raw + 32, 32);
+    if (body.size() >= 0x80) return false;
+    der.clear();
+    der.reserve(body.size() + 2);
+    der.push_back(0x30);
+    der.push_back(static_cast<unsigned char>(body.size()));
+    der.insert(der.end(), body.begin(), body.end());
+    return true;
+}
+
+bool verify_jwk_signature(const ExternalJwkKey& key, const std::string_view signing_input,
+                          const std::span<const std::byte> signature) {
+    const unsigned char* sig_ptr = reinterpret_cast<const unsigned char*>(signature.data());
+    std::size_t sig_len = signature.size();
+    std::vector<unsigned char> der;
+    if (key.alg == "ES256") {
+        if (signature.size() != kEs256SignatureBytes) return false;
+        if (!p1363_to_der(sig_ptr, der)) return false;
+        sig_ptr = der.data();
+        sig_len = der.size();
+    } else {
+        if (key.alg != "RS256") return false;
+        const int expected = EVP_PKEY_get_size(key.pkey.get());
+        if (expected <= 0 || sig_len != static_cast<std::size_t>(expected)) return false;
+    }
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr) return false;
+    bool ok = false;
+    if (EVP_DigestVerifyInit(ctx, nullptr, EVP_sha256(), nullptr, key.pkey.get()) == 1) {
+        ok = EVP_DigestVerify(
+                 ctx, sig_ptr, sig_len,
+                 reinterpret_cast<const unsigned char*>(signing_input.data()),
+                 signing_input.size()) == 1;
+    }
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
+}  // namespace
+
+struct ExternalJwks {
+    std::vector<ExternalJwkKey> keys;
+};
+
+namespace {
+
+Result<std::shared_ptr<const ExternalJwks>> parse_external_jwks_value(const bj::value& value) {
+    const auto corrupt = [](const char* detail) {
+        return unexpected(ext_error("external_jwks.corrupt",
+                                    std::string{"JWKS is invalid: "} + detail));
+    };
+    const auto key_invalid = [](const char* detail) {
+        return unexpected(ext_error("external_jwks.key_invalid",
+                                    std::string{"JWKS key is invalid: "} + detail));
+    };
+    if (!value.is_object()) return corrupt("root must be an object");
+    const auto& root = value.as_object();
+    const auto keys_it = root.find("keys");
+    if (keys_it == root.end() || !keys_it->value().is_array()) {
+        return corrupt("keys array missing");
+    }
+    const auto& array = keys_it->value().as_array();
+    if (array.size() > kMaxExternalJwksKeys) return corrupt("too many keys");
+    auto parsed = std::make_shared<ExternalJwks>();
+    for (const auto& item : array) {
+        if (!item.is_object()) return corrupt("key entry must be an object");
+        const auto& object = item.as_object();
+        std::string kid;
+        bool has_kid = false;
+        if (const auto kid_it = object.find("kid"); kid_it != object.end()) {
+            if (!kid_it->value().is_string()) return corrupt("kid must be a string");
+            kid = std::string{kid_it->value().as_string()};
+            if (!visible_ascii(kid, kMaxExternalKidChars)) return corrupt("kid is invalid");
+            has_kid = true;
+        }
+        if (const auto use_it = object.find("use"); use_it != object.end()) {
+            if (!use_it->value().is_string()) return corrupt("use must be a string");
+            if (std::string_view{use_it->value().as_string()} != "sig") continue;
+        }
+        if (const auto ops_it = object.find("key_ops"); ops_it != object.end()) {
+            if (!ops_it->value().is_array()) return corrupt("key_ops must be an array");
+            bool can_verify = false;
+            for (const auto& op : ops_it->value().as_array()) {
+                if (!op.is_string()) return corrupt("key_ops entries must be strings");
+                if (std::string_view{op.as_string()} == "verify") can_verify = true;
+            }
+            if (!can_verify) continue;
+        }
+        std::string claimed_alg;
+        if (const auto alg_it = object.find("alg"); alg_it != object.end()) {
+            if (!alg_it->value().is_string()) return corrupt("alg must be a string");
+            claimed_alg = std::string{alg_it->value().as_string()};
+            if (claimed_alg != "RS256" && claimed_alg != "ES256") continue;
+        }
+        const auto kty_it = object.find("kty");
+        if (kty_it == object.end() || !kty_it->value().is_string()) {
+            return corrupt("kty missing");
+        }
+        const std::string_view kty{kty_it->value().as_string()};
+        ExternalJwkKey key;
+        if (kty == "RSA") {
+            if (!claimed_alg.empty() && claimed_alg != "RS256") continue;
+            const auto n_it = object.find("n");
+            const auto e_it = object.find("e");
+            if (n_it == object.end() || !n_it->value().is_string() || e_it == object.end() ||
+                !e_it->value().is_string()) {
+                return key_invalid("RSA key requires n and e");
+            }
+            const auto n_raw = from_base64url(std::string_view{n_it->value().as_string()});
+            const auto e_raw = from_base64url(std::string_view{e_it->value().as_string()});
+            if (!n_raw.has_value() || !e_raw.has_value() || n_raw->empty() ||
+                n_raw->size() > 513 || e_raw->empty() ||
+                e_raw->size() > kRsaExponentMaxBytes) {
+                return key_invalid("RSA parameters are malformed");
+            }
+            BIGNUM* n = BN_bin2bn(reinterpret_cast<const unsigned char*>(n_raw->data()),
+                                  static_cast<int>(n_raw->size()), nullptr);
+            BIGNUM* e = BN_bin2bn(reinterpret_cast<const unsigned char*>(e_raw->data()),
+                                  static_cast<int>(e_raw->size()), nullptr);
+            if (n == nullptr || e == nullptr) {
+                if (n != nullptr) BN_free(n);
+                if (e != nullptr) BN_free(e);
+                return key_invalid("RSA parameters are malformed");
+            }
+            const int bits = BN_num_bits(n);
+            const bool e_ok = BN_is_odd(e) && BN_num_bits(e) >= 2;
+            if (bits < static_cast<int>(kMinExternalRsaBits) ||
+                bits > static_cast<int>(kMaxExternalRsaBits) || !e_ok) {
+                BN_free(n);
+                BN_free(e);
+                return key_invalid("RSA modulus or exponent is outside the accepted range");
+            }
+            key.pkey = make_rsa_public_key(n, e);
+            BN_free(n);
+            BN_free(e);
+            if (!key.pkey) return key_invalid("RSA public key could not be constructed");
+            key.alg = "RS256";
+        } else if (kty == "EC") {
+            const auto crv_it = object.find("crv");
+            if (crv_it == object.end() || !crv_it->value().is_string()) {
+                return key_invalid("EC key requires crv");
+            }
+            if (std::string_view{crv_it->value().as_string()} != "P-256") continue;
+            if (!claimed_alg.empty() && claimed_alg != "ES256") continue;
+            const auto x_it = object.find("x");
+            const auto y_it = object.find("y");
+            if (x_it == object.end() || !x_it->value().is_string() || y_it == object.end() ||
+                !y_it->value().is_string()) {
+                return key_invalid("EC key requires x and y");
+            }
+            const auto x_raw = from_base64url(std::string_view{x_it->value().as_string()});
+            const auto y_raw = from_base64url(std::string_view{y_it->value().as_string()});
+            if (!x_raw.has_value() || !y_raw.has_value() ||
+                x_raw->size() != kEcCoordinateBytes || y_raw->size() != kEcCoordinateBytes) {
+                return key_invalid("EC coordinates are malformed");
+            }
+            std::array<unsigned char, 1 + 64> point{};
+            point[0] = 0x04;
+            std::memcpy(point.data() + 1, x_raw->data(), kEcCoordinateBytes);
+            std::memcpy(point.data() + 1 + kEcCoordinateBytes, y_raw->data(),
+                        kEcCoordinateBytes);
+            key.pkey = make_ec_p256_public_key(point);
+            if (!key.pkey) return key_invalid("EC public key is not a valid P-256 point");
+            key.alg = "ES256";
+        } else {
+            return unexpected(ext_error("external_jwks.unsupported_key",
+                                        "JWKS contains an unsupported key type"));
+        }
+        if (has_kid) {
+            for (const auto& existing : parsed->keys) {
+                if (existing.has_kid && existing.kid == kid) {
+                    return unexpected(ext_error("external_jwks.duplicate_kid",
+                                                "JWKS contains duplicate key ids"));
+                }
+            }
+        }
+        key.kid = std::move(kid);
+        key.has_kid = has_kid;
+        parsed->keys.push_back(std::move(key));
+    }
+    if (parsed->keys.empty()) {
+        return unexpected(ext_error("external_jwks.empty",
+                                    "JWKS contains no usable signature keys"));
+    }
+    return std::shared_ptr<const ExternalJwks>(std::move(parsed));
+}
+
+}  // namespace
+
+Result<std::shared_ptr<const ExternalJwks>> parse_external_jwks(const std::string_view json_text) {
+    if (json_text.empty() || json_text.size() > kMaxExternalJwksBytes) {
+        return unexpected(ext_error("external_jwks.corrupt", "JWKS size out of bounds"));
+    }
+    bj::value parsed;
+    try {
+        std::string text{json_text};
+        parsed = bj::parse(text);
+    } catch (...) {
+        return unexpected(ext_error("external_jwks.corrupt", "JWKS is not valid JSON"));
+    }
+    return parse_external_jwks_value(parsed);
+}
+
+namespace {
+
+Result<std::shared_ptr<const ExternalJwks>> load_external_jwks_file(
+    const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return unexpected(ext_error("external_jwks.unreadable",
+                                    "JWKS file is not a readable regular file"));
+    }
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return unexpected(ext_error("external_jwks.unreadable", "JWKS file size unreadable"));
+    }
+    if (size > kMaxExternalJwksFileBytes) {
+        return unexpected(ext_error("external_jwks.too_large", "JWKS file exceeds size limit"));
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return unexpected(ext_error("external_jwks.unreadable", "JWKS file unreadable"));
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad()) return unexpected(ext_error("external_jwks.unreadable", "JWKS file unreadable"));
+    return parse_external_jwks(text);
+}
+
+}  // namespace
 
 struct ExternalIdentityDirectory::Impl {
     std::atomic<std::shared_ptr<const std::vector<ExternalIdentity>>> entries{
@@ -304,10 +637,20 @@ Result<void> validate_external_issuers(const std::span<const ExternalIssuer> iss
             return unexpected(ext_error("external_issuer.audience_invalid",
                                         "audience must be 1..256 visible ASCII characters"));
         }
-        if (issuer.secret.size() < kMinExternalSecretBytes ||
-            issuer.secret.size() > kMaxExternalSecretBytes) {
+        const bool has_secret = !issuer.secret.empty();
+        const bool has_jwks = issuer.jwks != nullptr;
+        if (has_secret == has_jwks) {
+            return unexpected(ext_error("external_issuer.key_material_invalid",
+                                        "issuer must configure exactly one of secret or JWKS"));
+        }
+        if (has_secret && (issuer.secret.size() < kMinExternalSecretBytes ||
+                           issuer.secret.size() > kMaxExternalSecretBytes)) {
             return unexpected(ext_error("external_issuer.secret_invalid",
                                         "issuer secret must be 32..64 bytes"));
+        }
+        if (has_jwks && issuer.jwks->keys.empty()) {
+            return unexpected(ext_error("external_issuer.key_material_invalid",
+                                        "issuer JWKS must contain at least one key"));
         }
         for (std::size_t j = 0; j < i; ++j) {
             if (issuers[j].issuer == issuer.issuer) {
@@ -562,9 +905,10 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
         return corrupt("root must contain exactly version and issuers");
     }
     const auto version = json_u64(root.at("version"));
-    if (!version.has_value() || *version != kIssuerFileVersion) {
+    if (!version.has_value() || (*version != kIssuerFileVersion && *version != 2)) {
         return corrupt("unsupported version");
     }
+    const auto is_v1 = *version == kIssuerFileVersion;
     if (!root.at("issuers").is_array()) return corrupt("issuers must be an array");
     const auto& array = root.at("issuers").as_array();
     if (array.size() > kMaxExternalIssuers) {
@@ -575,22 +919,57 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
     for (const auto& item : array) {
         if (!item.is_object()) return corrupt("issuer entry must be an object");
         const auto& object = item.as_object();
-        if (object.size() != 3 || !object.contains("issuer") || !object.contains("audience") ||
-            !object.contains("secret_hex")) {
-            return corrupt("issuer entry must contain exactly issuer, audience and secret_hex");
+        if (!object.contains("issuer") || !object.contains("audience") ||
+            !object.at("issuer").is_string() || !object.at("audience").is_string()) {
+            return corrupt("issuer entry must contain string issuer and audience");
         }
-        if (!object.at("issuer").is_string() || !object.at("audience").is_string() ||
-            !object.at("secret_hex").is_string()) {
-            return corrupt("issuer entry fields must be strings");
+        const bool has_secret = object.contains("secret_hex");
+        const bool has_jwks = object.contains("jwks");
+        const bool has_jwks_file = object.contains("jwks_file");
+        const int sources = static_cast<int>(has_secret) + static_cast<int>(has_jwks) +
+                            static_cast<int>(has_jwks_file);
+        if (is_v1) {
+            if (object.size() != 3 || !has_secret) {
+                return corrupt("issuer entry must contain exactly issuer, audience and secret_hex");
+            }
+        } else if (object.size() != 3 || sources != 1) {
+            return corrupt(
+                "issuer entry must contain issuer, audience and exactly one key source");
         }
         ExternalIssuer issuer;
         issuer.issuer = std::string{object.at("issuer").as_string()};
         issuer.audience = std::string{object.at("audience").as_string()};
-        const auto raw = from_hex(object.at("secret_hex").as_string());
-        if (!raw.has_value()) {
-            return corrupt("issuer secret_hex is not valid hexadecimal");
+        if (has_secret) {
+            if (!object.at("secret_hex").is_string()) {
+                return corrupt("issuer secret_hex must be a string");
+            }
+            const auto raw = from_hex(object.at("secret_hex").as_string());
+            if (!raw.has_value()) {
+                return corrupt("issuer secret_hex is not valid hexadecimal");
+            }
+            issuer.secret = *raw;
+        } else if (has_jwks) {
+            if (!object.at("jwks").is_object()) return corrupt("issuer jwks must be an object");
+            auto parsed_jwks = parse_external_jwks_value(object.at("jwks"));
+            if (!parsed_jwks.has_value()) return unexpected(parsed_jwks.error());
+            issuer.jwks = std::move(*parsed_jwks);
+        } else {
+            if (!object.at("jwks_file").is_string()) {
+                return corrupt("issuer jwks_file must be a string");
+            }
+            const std::string raw_path{object.at("jwks_file").as_string()};
+            if (raw_path.empty() || raw_path.size() > 4096 ||
+                raw_path.find('\0') != std::string::npos) {
+                return corrupt("issuer jwks_file path is invalid");
+            }
+            std::filesystem::path resolved{raw_path};
+            if (resolved.is_relative()) resolved = path.parent_path() / resolved;
+            resolved = resolved.lexically_normal();
+            auto loaded_jwks = load_external_jwks_file(resolved);
+            if (!loaded_jwks.has_value()) return unexpected(loaded_jwks.error());
+            issuer.jwks = std::move(*loaded_jwks);
+            issuer.jwks_file = resolved;
         }
-        issuer.secret = *raw;
         out.push_back(std::move(issuer));
     }
     auto validated = validate_external_issuers(out);
@@ -621,7 +1000,7 @@ Result<VerifiedExternalAssertion> verify_external_assertion(
     const auto payload_seg = assertion.substr(dot1 + 1, dot2 - dot1 - 1);
     const auto signature_seg = assertion.substr(dot2 + 1);
     if (header_seg.empty() || payload_seg.empty() || signature_seg.empty() ||
-        header_seg.size() > 1024 || payload_seg.size() > 6144 || signature_seg.size() > 512) {
+        header_seg.size() > 1024 || payload_seg.size() > 6144 || signature_seg.size() > 2048) {
         return malformed("assertion segment missing or too large");
     }
     const auto header_raw = decode_segment(header_seg);
@@ -644,9 +1023,12 @@ Result<VerifiedExternalAssertion> verify_external_assertion(
     auto header = parse_json(*header_raw);
     if (!header.has_value()) return malformed("header is not a JSON object");
     const auto alg_it = header->find("alg");
-    if (alg_it == header->end() || !alg_it->value().is_string() ||
-        alg_it->value().as_string() != "HS256") {
-        return malformed("assertion alg must be HS256");
+    if (alg_it == header->end() || !alg_it->value().is_string()) {
+        return malformed("assertion alg missing");
+    }
+    const std::string_view alg{alg_it->value().as_string()};
+    if (alg != "HS256" && alg != "RS256" && alg != "ES256") {
+        return malformed("assertion alg is not supported");
     }
     if (const auto typ_it = header->find("typ"); typ_it != header->end()) {
         if (!typ_it->value().is_string() ||
@@ -656,6 +1038,16 @@ Result<VerifiedExternalAssertion> verify_external_assertion(
     }
     if (header->contains("crit")) {
         return malformed("critical header extensions are not supported");
+    }
+    std::string kid;
+    bool has_kid = false;
+    if (const auto kid_it = header->find("kid"); kid_it != header->end()) {
+        if (!kid_it->value().is_string()) return malformed("assertion kid must be a string");
+        kid = std::string{kid_it->value().as_string()};
+        if (!visible_ascii(kid, kMaxExternalKidChars)) {
+            return malformed("assertion kid is invalid");
+        }
+        has_kid = true;
     }
 
     auto payload = parse_json(*payload_raw);
@@ -680,15 +1072,47 @@ Result<VerifiedExternalAssertion> verify_external_assertion(
     signing_input.append(header_seg);
     signing_input.push_back('.');
     signing_input.append(payload_seg);
-    const auto expected = hmac_sha256(
-        trusted->secret,
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(signing_input.data()),
-                                   signing_input.size()));
-    if (signature_raw->size() != expected.size() ||
-        !constant_time_equal(*signature_raw,
-                             std::span<const std::byte>(expected.data(), expected.size()))) {
-        return unexpected(ext_error("external_assertion.signature_invalid",
-                                    "assertion signature verification failed"));
+    if (alg == "HS256") {
+        if (trusted->secret.empty()) {
+            return unexpected(ext_error("external_assertion.algorithm_mismatch",
+                                        "assertion algorithm does not match the issuer key"));
+        }
+        const auto expected = hmac_sha256(
+            trusted->secret,
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(signing_input.data()),
+                                       signing_input.size()));
+        if (signature_raw->size() != expected.size() ||
+            !constant_time_equal(*signature_raw,
+                                 std::span<const std::byte>(expected.data(), expected.size()))) {
+            return unexpected(ext_error("external_assertion.signature_invalid",
+                                        "assertion signature verification failed"));
+        }
+    } else {
+        if (trusted->jwks == nullptr) {
+            return unexpected(ext_error("external_assertion.algorithm_mismatch",
+                                        "assertion algorithm does not match the issuer key"));
+        }
+        bool matched_key = false;
+        bool verified = false;
+        for (const auto& key : trusted->jwks->keys) {
+            if (key.alg != alg) continue;
+            if (has_kid && (!key.has_kid || key.kid != kid)) continue;
+            matched_key = true;
+            if (verify_jwk_signature(key, signing_input,
+                                     std::span<const std::byte>(signature_raw->data(),
+                                                                signature_raw->size()))) {
+                verified = true;
+                break;
+            }
+        }
+        if (!matched_key) {
+            return unexpected(ext_error("external_assertion.key_unknown",
+                                        "assertion signing key is not trusted"));
+        }
+        if (!verified) {
+            return unexpected(ext_error("external_assertion.signature_invalid",
+                                        "assertion signature verification failed"));
+        }
     }
 
     const auto subject_claim = claim_string(*payload, "sub");
@@ -807,6 +1231,134 @@ void ExternalReplayCache::clear() {
 std::size_t ExternalReplayCache::size() const {
     std::lock_guard lock(impl_->mu);
     return impl_->entries.size();
+}
+
+namespace {
+
+struct IssuerFileStamp {
+    bool exists = false;
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type mtime{};
+    bool operator==(const IssuerFileStamp&) const = default;
+};
+
+IssuerFileStamp issuer_file_stamp(const std::filesystem::path& path) {
+    std::error_code ec;
+    const bool exists = std::filesystem::is_regular_file(path, ec);
+    if (ec || !exists) return {};
+    IssuerFileStamp stamp;
+    stamp.exists = true;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) return {};
+    stamp.size = size;
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) return {};
+    stamp.mtime = mtime;
+    return stamp;
+}
+
+std::vector<std::pair<std::filesystem::path, IssuerFileStamp>> watch_issuer_files(
+    const std::filesystem::path& config, const std::vector<ExternalIssuer>& issuers) {
+    std::vector<std::pair<std::filesystem::path, IssuerFileStamp>> watched;
+    watched.emplace_back(config, issuer_file_stamp(config));
+    for (const auto& issuer : issuers) {
+        if (issuer.jwks_file.empty()) continue;
+        bool known = false;
+        for (const auto& entry : watched) {
+            if (entry.first == issuer.jwks_file) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) watched.emplace_back(issuer.jwks_file, issuer_file_stamp(issuer.jwks_file));
+    }
+    return watched;
+}
+
+}  // namespace
+
+struct ExternalIssuerRing::Impl {
+    std::filesystem::path path;
+    std::chrono::milliseconds interval{1000};
+    mutable std::mutex mu;
+    std::shared_ptr<const std::vector<ExternalIssuer>> snapshot;
+    std::vector<std::pair<std::filesystem::path, IssuerFileStamp>> watched;
+    std::chrono::steady_clock::time_point next_check{};
+    std::uint64_t generation = 0;
+    std::uint64_t failures = 0;
+};
+
+ExternalIssuerRing::ExternalIssuerRing(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ExternalIssuerRing::~ExternalIssuerRing() = default;
+
+Result<std::shared_ptr<ExternalIssuerRing>> ExternalIssuerRing::open(
+    const std::filesystem::path& path, const std::chrono::milliseconds min_reload_interval) {
+    auto loaded = load_external_issuer_file(path);
+    if (!loaded.has_value()) return unexpected(loaded.error());
+    auto impl = std::make_unique<Impl>();
+    impl->path = path;
+    impl->interval =
+        min_reload_interval.count() < 0 ? std::chrono::milliseconds{0} : min_reload_interval;
+    impl->snapshot = std::make_shared<const std::vector<ExternalIssuer>>(std::move(*loaded));
+    impl->watched = watch_issuer_files(path, *impl->snapshot);
+    impl->next_check = std::chrono::steady_clock::now() + impl->interval;
+    return std::shared_ptr<ExternalIssuerRing>(new ExternalIssuerRing(std::move(impl)));
+}
+
+std::shared_ptr<const std::vector<ExternalIssuer>> ExternalIssuerRing::current() const {
+    std::lock_guard lock(impl_->mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < impl_->next_check) return impl_->snapshot;
+    impl_->next_check = now + impl_->interval;
+    bool changed = false;
+    for (const auto& [file, stamp] : impl_->watched) {
+        if (!(issuer_file_stamp(file) == stamp)) {
+            changed = true;
+            break;
+        }
+    }
+    if (changed) {
+        auto loaded = load_external_issuer_file(impl_->path);
+        if (loaded.has_value()) {
+            impl_->snapshot =
+                std::make_shared<const std::vector<ExternalIssuer>>(std::move(*loaded));
+            impl_->watched = watch_issuer_files(impl_->path, *impl_->snapshot);
+            ++impl_->generation;
+        } else {
+            // 配置文件可能正处同步中间态：保留上一份可用快照，下一间隔再重试。
+            ++impl_->failures;
+        }
+    }
+    return impl_->snapshot;
+}
+
+Result<void> ExternalIssuerRing::reload() {
+    std::lock_guard lock(impl_->mu);
+    auto loaded = load_external_issuer_file(impl_->path);
+    if (!loaded.has_value()) {
+        ++impl_->failures;
+        return unexpected(loaded.error());
+    }
+    impl_->snapshot = std::make_shared<const std::vector<ExternalIssuer>>(std::move(*loaded));
+    impl_->watched = watch_issuer_files(impl_->path, *impl_->snapshot);
+    ++impl_->generation;
+    impl_->next_check = std::chrono::steady_clock::now() + impl_->interval;
+    return {};
+}
+
+std::uint64_t ExternalIssuerRing::reload_generation() const noexcept {
+    std::lock_guard lock(impl_->mu);
+    return impl_->generation;
+}
+
+std::uint64_t ExternalIssuerRing::reload_failures() const noexcept {
+    std::lock_guard lock(impl_->mu);
+    return impl_->failures;
+}
+
+std::size_t ExternalIssuerRing::issuer_count() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->snapshot->size();
 }
 
 }   // namespace oly::api

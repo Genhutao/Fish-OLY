@@ -2481,7 +2481,15 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             impl.external_exchange_rejected_.fetch_add(1, std::memory_order_relaxed);
             return err_res(status, code, message);
         };
-        if (impl.cfg().external_issuers.empty()) {
+        std::shared_ptr<const std::vector<api::ExternalIssuer>> issuer_snapshot;
+        std::span<const api::ExternalIssuer> issuers;
+        if (const auto& ring = impl.cfg().external_issuer_ring; ring != nullptr) {
+            issuer_snapshot = ring->current();
+            issuers = *issuer_snapshot;
+        } else {
+            issuers = impl.cfg().external_issuers;
+        }
+        if (issuers.empty()) {
             return rejected(503, "auth.external_unconfigured",
                             "external identity exchange is not configured");
         }
@@ -2495,8 +2503,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return rejected(400, "validation_failed", "ttl_ms is invalid");
         }
         const auto now_ms = impl.owner->api_epoch_ms();
-        const auto verified = api::verify_external_assertion(
-            assertion, impl.cfg().external_issuers, now_ms);
+        const auto verified = api::verify_external_assertion(assertion, issuers, now_ms);
         if (!verified.has_value()) {
             return rejected(401, verified.error().code, verified.error().message);
         }
@@ -15031,6 +15038,12 @@ void install_server_metrics(Server& server, Server::Impl& impl) {
     counter("oly_auth_external_exchange_rejected_total",
             "External assertion exchanges rejected",
             [&server] { return server.exchange_rejected(); });
+    counter("oly_auth_external_issuer_reloads_total",
+            "Trusted issuer configuration hot reloads applied",
+            [&server] { return server.external_issuer_reload_generation(); });
+    counter("oly_auth_external_issuer_reload_failures_total",
+            "Trusted issuer hot reload attempts rejected (previous snapshot kept)",
+            [&server] { return server.external_issuer_reload_failures(); });
 
     // Archive tier progress (0 when disabled).
     gauge("oly_tier_enabled", "1 when the archive tier is assembled",
@@ -15195,7 +15208,12 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
     // External identity bindings: trusted issuer config is validated at the library
     // boundary; a corrupt or unwritable binding snapshot fails closed at startup.
     {
-        const auto checked = api::validate_external_issuers(cfg.external_issuers);
+        const auto effective_issuers = cfg.external_issuer_ring != nullptr
+                                           ? cfg.external_issuer_ring->current()
+                                           : nullptr;
+        const auto checked = effective_issuers != nullptr
+                                 ? api::validate_external_issuers(*effective_issuers)
+                                 : api::validate_external_issuers(cfg.external_issuers);
         if (!checked.has_value()) return unexpected(checked.error());
         s->external_identities_ = std::make_unique<api::ExternalIdentityDirectory>();
         s->external_replay_ = std::make_unique<api::ExternalReplayCache>();
@@ -16208,6 +16226,18 @@ std::uint64_t Server::exchange_succeeded() const noexcept {
 std::uint64_t Server::exchange_rejected() const noexcept {
     return impl_ != nullptr ? impl_->external_exchange_rejected_.load(std::memory_order_relaxed)
                             : 0;
+}
+
+std::uint64_t Server::external_issuer_reload_generation() const noexcept {
+    if (impl_ == nullptr) return 0;
+    const auto& ring = impl_->cfg().external_issuer_ring;
+    return ring != nullptr ? ring->reload_generation() : 0;
+}
+
+std::uint64_t Server::external_issuer_reload_failures() const noexcept {
+    if (impl_ == nullptr) return 0;
+    const auto& ring = impl_->cfg().external_issuer_ring;
+    return ring != nullptr ? ring->reload_failures() : 0;
 }
 
 std::optional<rpc::TcpStats> Server::rpc_stats() const noexcept {

@@ -1,4 +1,5 @@
 #include <oly/api/server.hpp>
+#include "support/external_jwt.hpp"
 #include <oly/core/bytes.hpp>
 #include <oly/core/hash.hpp>
 #include <oly/core/ulid.hpp>
@@ -1084,4 +1085,106 @@ TEST_CASE("API external identities bind, exchange signed assertions and persist"
         REQUIRE_FALSE(made.has_value());
         CHECK(made.error().code == "external_issuer.duplicate");
     }
+}
+
+#include "support/external_jwt.hpp"
+
+TEST_CASE("API external exchange verifies RS256 assertions from a hot-reloaded JWKS ring",
+          "[golden][api][lifecycle][external_identity]") {
+    TempRoot root;
+    std::filesystem::create_directories(root.path);
+    auto cfg = root.config();
+    cfg.bootstrap_platform_owner = true;
+    cfg.credentials_file = root.path / "credentials" / "credentials.v1.json";
+    cfg.external_identities_file = root.path / "identities" / "external_identities.v1.json";
+    cfg.api_token_ttl_ms = 60'000;
+    std::atomic<std::uint64_t> now_ms{1'700'000'000'000ull};
+    cfg.wall_clock_ms = [&now_ms] { return now_ms.load(); };
+
+    auto rsa = oly::test::generate_rsa_key();
+    auto rsa_next = oly::test::generate_rsa_key();
+    const auto jwks_file = root.path / "idp.jwks.json";
+    const auto write_jwks = [&](EVP_PKEY* key, const std::string& kid) {
+        std::ofstream out(jwks_file, std::ios::binary | std::ios::trunc);
+        out << json::serialize(json::object{
+            {"keys", json::array{oly::test::rsa_public_jwk(key, kid)}}});
+        out.close();
+    };
+    write_jwks(rsa.get(), "rsa-1");
+    const auto config_file = root.path / "issuers.v2.json";
+    {
+        std::ofstream out(config_file, std::ios::binary | std::ios::trunc);
+        out << R"({"version":2,"issuers":[{"issuer":"https://idp.example.test","audience":"oly-engine","jwks_file":"idp.jwks.json"}]})";
+        out.close();
+    }
+    auto opened = oly::api::ExternalIssuerRing::open(config_file, std::chrono::milliseconds{0});
+    REQUIRE(opened.has_value());
+    cfg.external_issuer_ring = *opened;
+    const auto owner = *cfg.platform_owner;
+    const std::string bootstrap = cfg.bootstrap_token;
+
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    const auto port = server.start();
+    REQUIRE(port.has_value());
+    auto res = request(*port, http::verb::post, "/v1/auth/tokens",
+                       R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":0})", bootstrap);
+    REQUIRE(res.result_int() == 200);
+    const auto owner_token = json::value_to<std::string>(json::parse(res.body()).at("token"));
+
+    // Bind the platform owner as a human principal for the asymmetric issuer.
+    res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                  R"({"issuer":"https://idp.example.test","subject":"rsa-owner","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                  owner_token);
+    REQUIRE(res.result_int() == 200);
+
+    const auto rsa_header = [](const std::string& kid) {
+        return json::object{{"alg", "RS256"}, {"typ", "JWT"}, {"kid", kid}};
+    };
+    const auto exchange_rsa = [&](EVP_PKEY* key, const std::string& kid, const std::string& jti) {
+        const auto assertion = oly::test::make_jws(
+            rsa_header(kid), external_claim_set("rsa-owner", now_ms.load(), jti),
+            [&](std::string_view input) { return oly::test::rsa_sign(key, input); });
+        return request(*port, http::verb::post, "/v1/auth/external/exchange",
+                       json::serialize(json::object{{"assertion", assertion}}));
+    };
+    res = exchange_rsa(rsa.get(), "rsa-1", "r1");
+    REQUIRE(res.result_int() == 200);
+    auto body = json::parse(res.body());
+    CHECK(json::value_to<std::string>(body.at("principal_id")) == owner.str());
+    CHECK(json::value_to<std::string>(body.at("issuer")) == "https://idp.example.test");
+    const std::string token = json::value_to<std::string>(body.at("token"));
+    CHECK(request(*port, http::verb::get, "/v1/me", {}, token).result_int() == 200);
+
+    // Unknown kid and HS256 against an asymmetric issuer fail closed.
+    res = exchange_rsa(rsa.get(), "missing", "r2");
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_assertion.key_unknown") != std::string::npos);
+    {
+        const auto hs_assertion = sign_external_assertion(
+            hs256_header(), external_claim_set("rsa-owner", now_ms.load(), "r3"), test_secret());
+        res = request(*port, http::verb::post, "/v1/auth/external/exchange",
+                      json::serialize(json::object{{"assertion", hs_assertion}}));
+        CHECK(res.result_int() == 401);
+        CHECK(res.body().find("external_assertion.algorithm_mismatch") != std::string::npos);
+    }
+
+    // Rotate the JWKS file on the running server: the new key works without a
+    // restart and the old key stops working.
+    write_jwks(rsa_next.get(), "rsa-2-rotated");
+    res = exchange_rsa(rsa_next.get(), "rsa-2-rotated", "r4");
+    REQUIRE(res.result_int() == 200);
+    res = exchange_rsa(rsa.get(), "rsa-1", "r5");
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_assertion.key_unknown") != std::string::npos);
+
+    // Metrics expose applied reloads and failures (no secrets/key material).
+    res = request(*port, http::verb::get, "/v1/metrics", {}, owner_token);
+    REQUIRE(res.result_int() == 200);
+    CHECK(res.body().find("oly_auth_external_issuer_reloads_total 1") != std::string::npos);
+    CHECK(res.body().find("oly_auth_external_issuer_reload_failures_total 0") !=
+          std::string::npos);
+    CHECK(server.external_issuer_reload_generation() == 1);
+    CHECK(server.external_issuer_reload_failures() == 0);
 }

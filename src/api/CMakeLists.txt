@@ -1,12 +1,13 @@
 # api 模块：REST + WS（10）。依赖 Boost.Beast（头文件库）与 Boost.JSON（编译库）；
 # Boost::json 就绪时启用，否则跳过（主构建不受影响）。
 find_package(Boost CONFIG QUIET COMPONENTS json)
+find_package(OpenSSL REQUIRED)
 if(NOT TARGET Boost::json)
     message(STATUS "Boost::json not found - api module disabled (vcpkg provides boost-json)")
     return()
 endif()
 
-oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::events Oly::logdb Oly::session Oly::process Oly::billing Oly::tier Oly::replica Oly::rpc Oly::log Oly::obs Oly::cell Oly::world Oly::scene Oly::budget Oly::timeline Oly::director Oly::entitlement Boost::json)
+oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::events Oly::logdb Oly::session Oly::process Oly::billing Oly::tier Oly::replica Oly::rpc Oly::log Oly::obs Oly::cell Oly::world Oly::scene Oly::budget Oly::timeline Oly::director Oly::entitlement Boost::json OpenSSL::Crypto)
 target_sources(oly_api PRIVATE
     src/server.cpp
     src/api_guard.cpp

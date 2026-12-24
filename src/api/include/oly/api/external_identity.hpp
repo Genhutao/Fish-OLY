@@ -2,15 +2,17 @@
 //
 // 外部身份用 `(issuer, subject)` 定位，映射到本服务的唯一人类主体（User
 // principal）。绑定表有界、持久、读侧无锁（RCU 快照），磁盘不保存 IdP 密钥或
-// 断言明文。断言是 RFC 7519 紧凑 JWS（HS256），由部署显式配置受信任 issuer
-// 的共享密钥、audience 与最大条数；校验严格（算法/签名/受众/时间/必填 claim/
-// 一次性 jti），错误码稳定且不回显令牌或密钥内容。
+// 断言明文。断言是 RFC 7519 紧凑 JWS：支持共享密钥 HS256，以及基于 JWKS 公钥
+// 的 RS256/ES256（非对称 issuer 绝不接受 HS256，防止算法混淆）。校验严格
+// （算法/密钥/签名/受众/时间/必填 claim/一次性 jti），错误码稳定且不回显令牌
+// 或密钥内容。
 #pragma once
 
 #include "oly/core/id.hpp"
 #include "oly/core/result.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -26,12 +28,18 @@ namespace oly::api {
 inline constexpr std::size_t kMaxExternalIssuerChars = 256;
 inline constexpr std::size_t kMaxExternalSubjectChars = 255;
 inline constexpr std::size_t kMaxExternalJtiChars = 128;
+inline constexpr std::size_t kMaxExternalKidChars = 128;
 inline constexpr std::size_t kMaxExternalIdentities = 65536;
 inline constexpr std::size_t kMaxExternalIdentityFileBytes = 16u << 20;
 inline constexpr std::size_t kMaxExternalIssuers = 32;
 inline constexpr std::size_t kMaxExternalIssuerFileBytes = 1u << 20;
 inline constexpr std::size_t kMinExternalSecretBytes = 32;
 inline constexpr std::size_t kMaxExternalSecretBytes = 64;
+inline constexpr std::size_t kMaxExternalJwksKeys = 64;
+inline constexpr std::size_t kMaxExternalJwksBytes = 256u << 10;
+inline constexpr std::size_t kMaxExternalJwksFileBytes = 1u << 20;
+inline constexpr std::uint32_t kMinExternalRsaBits = 2048;
+inline constexpr std::uint32_t kMaxExternalRsaBits = 4096;
 inline constexpr std::size_t kMaxAssertionBytes = 8192;
 inline constexpr std::uint64_t kExternalAssertionMaxTtlMs = 24ull * 3600 * 1000;
 inline constexpr std::uint64_t kExternalAssertionFutureSkewMs = 60ull * 1000;
@@ -49,12 +57,19 @@ struct ExternalIdentity {
     std::uint64_t bound_at_ms = 0;
 };
 
-// 受信任外部 issuer：一个 issuer 对应一个共享密钥与期望 audience。
-// secret 只保存在装配内存中，从不写入映射快照或日志。
+// 解析后的不可变公钥集合（RS256/ES256），定义在实现文件，头文件只前向声明。
+struct ExternalJwks;
+
+// 受信任外部 issuer：一个 issuer 对应期望 audience，以及恰好一种验签材料——
+// HS256 共享密钥（secret，32..64 字节）或非对称公钥集（jwks，RS256/ES256）。
+// 验签材料只保存在装配内存中，从不写入映射快照或日志。jwks_file 记录公钥集
+// 来源（若来自文件），供热重载监视；为空表示内联配置或共享密钥。
 struct ExternalIssuer {
     std::string issuer;
     std::string audience;
     std::vector<std::byte> secret;
+    std::shared_ptr<const ExternalJwks> jwks;
+    std::filesystem::path jwks_file;
 };
 
 struct VerifiedExternalAssertion {
@@ -106,20 +121,59 @@ Result<std::vector<ExternalIdentity>> load_external_identity_file(
 Result<void> save_external_identity_file(const std::filesystem::path& path,
                                          std::vector<ExternalIdentity> entries);
 
-// 受信任 issuer 配置文件（版本 1）：
+// 受信任 issuer 配置文件（版本 1/2）。版本 1 只接受 HS256：
 //   {"version":1,"issuers":[{"issuer":"...","audience":"...","secret_hex":"..."}]}
-// secret_hex 为 64..128 位十六进制（32..64 字节）。严格校验所有字段与重复 issuer，
-// 错误码 external_issuer.* 且不回显密钥。
+// 版本 2 的每个 issuer 可为共享密钥、内联 JWKS 或 JWKS 文件（相对配置文件目录）：
+//   {"version":2,"issuers":[
+//     {"issuer":"...","audience":"...","secret_hex":"<64..128 hex>"},
+//     {"issuer":"...","audience":"...","jwks":{"keys":[...]}},
+//     {"issuer":"...","audience":"...","jwks_file":"idp.jwks.json"}]}
+// secret_hex 为 64..128 位十六进制（32..64 字节）。严格校验所有字段、重复 issuer
+// 与验签材料二选一，错误码 external_issuer.* / external_jwks.* 且不回显密钥。
 Result<std::vector<ExternalIssuer>> load_external_issuer_file(
     const std::filesystem::path& path);
 Result<void> validate_external_issuers(std::span<const ExternalIssuer> issuers);
 
-// 校验紧凑 JWS（HS256）。成功返回 issuer/subject/jti/expires_at_ms；失败错误码：
-// external_assertion.malformed / issuer_unknown / signature_invalid / expired /
-// not_yet_valid / audience_mismatch / claims_invalid（不泄露细节值）。
+// 解析 JWKS 文档（RFC 7517 子集）：只接受 RSA 2048..4096 位（RS256）与 P-256
+// （ES256）验签公钥；`use` 明确为非 sig 或 `key_ops` 不含 verify 的密钥被跳过。
+// 至少需要一个可用密钥。错误码 external_jwks.*（corrupt / key_invalid /
+// unsupported_key / empty / duplicate_kid）。
+Result<std::shared_ptr<const ExternalJwks>> parse_external_jwks(std::string_view json_text);
+
+// 校验紧凑 JWS（HS256/RS256/ES256）。非对称 issuer 只接受 RS256/ES256，共享
+// 密钥 issuer 只接受 HS256，算法与 issuer 能力不匹配返回 algorithm_mismatch。
+// 成功返回 issuer/subject/jti/expires_at_ms；失败错误码：
+// external_assertion.malformed / issuer_unknown / algorithm_mismatch /
+// key_unknown / signature_invalid / expired / not_yet_valid / audience_mismatch /
+// claims_invalid（不泄露细节值）。
 Result<VerifiedExternalAssertion> verify_external_assertion(
     std::string_view assertion, std::span<const ExternalIssuer> issuers,
     std::uint64_t now_ms);
+
+// 受信任 issuer 文件的热重载视图：启动时完整解析校验，之后按最小间隔检查配置
+// 文件及其引用的 jwks_file 是否变化；变化后原子替换不可变快照。新文件损坏或
+// 不可读时保留上一份可用快照并累计 reload_failures，不阻断在途请求。
+class ExternalIssuerRing {
+public:
+    static Result<std::shared_ptr<ExternalIssuerRing>> open(
+        const std::filesystem::path& path,
+        std::chrono::milliseconds min_reload_interval = std::chrono::milliseconds{1000});
+    ~ExternalIssuerRing();
+    ExternalIssuerRing(const ExternalIssuerRing&) = delete;
+    ExternalIssuerRing& operator=(const ExternalIssuerRing&) = delete;
+
+    [[nodiscard]] std::shared_ptr<const std::vector<ExternalIssuer>> current() const;
+    // 忽略间隔立即重新读取并校验；失败保留旧快照。
+    Result<void> reload();
+    [[nodiscard]] std::uint64_t reload_generation() const noexcept;
+    [[nodiscard]] std::uint64_t reload_failures() const noexcept;
+    [[nodiscard]] std::size_t issuer_count() const;
+
+private:
+    struct Impl;
+    explicit ExternalIssuerRing(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
 
 // 一次性 jti 台账：已消费的 `(issuer, jti)` 保留至断言过期；容量满时先清理过期项，
 // 仍满则拒绝新断言（external_assertion.replay_capacity），不驱逐未过期记录。
