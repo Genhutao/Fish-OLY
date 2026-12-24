@@ -622,6 +622,17 @@ int run_server(const int argc, char** argv) {
     }
     std::optional<ProductionConfig> production;
     if (!options.demo) production = load_production_config();
+    // Trusted external identity issuers (optional). Parsed before log threads and
+    // directory creation so malformed secret configuration fails closed with exit 2.
+    std::vector<api::ExternalIssuer> external_issuers;
+    if (const char* issuers_file = std::getenv("OLY_AUTH_EXTERNAL_ISSUERS_FILE");
+        issuers_file != nullptr && *issuers_file != '\0') {
+        auto parsed = api::load_external_issuer_file(issuers_file);
+        if (!parsed.has_value()) {
+            app::startup::reject(parsed.error().code, parsed.error().message);
+        }
+        external_issuers = std::move(*parsed);
+    }
     const auto port = options.port;
     const std::filesystem::path root_dir{options.root_dir};
     if (options.demo) {
@@ -642,6 +653,9 @@ int run_server(const int argc, char** argv) {
     cfg.snapshot_root = root_dir / "snap";
     // 持久 API 凭据快照：只存 SHA-256 摘要与元数据，重启后已签发 token 仍可解析。
     cfg.credentials_file = root_dir / "credentials.v1.json";
+    // 外部身份绑定快照（issuer/subject → principal）与可选受信任 issuer 配置。
+    cfg.external_identities_file = root_dir / "external_identities.v1.json";
+    cfg.external_issuers = std::move(external_issuers);
     if (const char* identity = std::getenv("OLY_IDENTITY_DIR");
         identity != nullptr && *identity != '\0') {
         cfg.identity_dir = identity;
@@ -736,6 +750,11 @@ int run_server(const int argc, char** argv) {
         OLY_LOG_INFO(app, "api credentials durable file={} token_ttl_ms={} capacity={}",
                      cfg.credentials_file.string(), cfg.api_token_ttl_ms,
                      cfg.api_credential_capacity);
+    }
+    if (!cfg.external_identities_file.empty() || !cfg.external_issuers.empty()) {
+        OLY_LOG_INFO(app, "external identity bindings file={} trusted_issuers={} exchange={}",
+                     cfg.external_identities_file.string(), cfg.external_issuers.size(),
+                     cfg.external_issuers.empty() ? "disabled" : "enabled");
     }
     cfg.tick_period_ms = size_from_env("OLY_TICK_MS", 100, 1, 60000);
     // 写车道额度覆盖排队与在途，组大小另有上限。正值窗口仅用于兼容主动等待。

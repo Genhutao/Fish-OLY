@@ -10,7 +10,8 @@ oly_define_module(api DEPS Oly::core Oly::exec Oly::domain Oly::identity Oly::ev
 target_sources(oly_api PRIVATE
     src/server.cpp
     src/api_guard.cpp
-    src/credential_store.cpp)
+    src/credential_store.cpp
+    src/external_identity.cpp)
 if(MSVC)
     target_compile_definitions(oly_api PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)
     # server.cpp 是单编译单元的整条装配链（REST 全路由 + 宿主装配 + 记忆/工具面），

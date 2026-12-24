@@ -129,6 +129,12 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         // response so a token/revocation cannot be lost on restart; never on data hot paths.
         {"src/api/src/credential_store.cpp", "_commit(", "凭据快照签发/撤销低频持久写（Windows flush）"},
         {"src/api/src/credential_store.cpp", "fsync(", "凭据快照文件/目录低频持久发布（POSIX）"},
+        // External identity binding snapshot: low-frequency Owner bind/revoke writes
+        // persist before responding; assertion replay cache uses one short mutex.
+        {"src/api/src/external_identity.cpp", "std::mutex", "断言 jti 重放台账短串行化（不跨 IO）"},
+        {"src/api/src/external_identity.cpp", "std::lock_guard", "重放台账短临界区"},
+        {"src/api/src/external_identity.cpp", "_commit(", "外部身份绑定快照低频持久写（Windows flush）"},
+        {"src/api/src/external_identity.cpp", "fsync(", "外部身份绑定快照文件/目录低频持久发布（POSIX）"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
         // 共享 libpq 连接池为所有 *_pg 适配器提供同一槽位借还实现。
         {"src/pg/src/pool.cpp", "std::mutex", "libpq 共享连接池槽位所有权"},

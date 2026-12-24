@@ -8,6 +8,7 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -168,4 +169,89 @@ TEST_CASE("chain_hash frozen concatenation vectors", "[core][hash]") {
         REQUIRE(oly::to_hex(oly::chain_hash(prev, canonical).bytes) == test.digest);
     }
     REQUIRE(oly::to_hex(oly::chain_hash(prev, {}).bytes) == cases[0].digest);
+}
+
+TEST_CASE("HMAC-SHA256 RFC 4231 vectors", "[core][hash]") {
+    const auto bytes_of = [](const std::string_view text) {
+        return std::span<const std::byte>(reinterpret_cast<const std::byte*>(text.data()),
+                                          text.size());
+    };
+    const auto repeat = [](const uint8_t value, const std::size_t count) {
+        return std::vector<std::byte>(count, std::byte{value});
+    };
+    const auto as_span = [](const std::vector<std::byte>& v) {
+        return std::span<const std::byte>(v.data(), v.size());
+    };
+    {
+        const auto key = repeat(0x0b, 20);
+        REQUIRE(oly::to_hex(oly::hmac_sha256(as_span(key), bytes_of("Hi There"))) ==
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    }
+    REQUIRE(oly::to_hex(
+                oly::hmac_sha256(bytes_of("Jefe"), bytes_of("what do ya want for nothing?"))) ==
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    {
+        const auto key = repeat(0xaa, 20);
+        const auto data = repeat(0xdd, 50);
+        REQUIRE(oly::to_hex(oly::hmac_sha256(as_span(key), as_span(data))) ==
+                "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe");
+    }
+    {
+        const std::array<uint8_t, 25> key_bytes{
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19};
+        std::vector<std::byte> key;
+        for (const auto b : key_bytes) key.push_back(std::byte{b});
+        const auto data = repeat(0xcd, 50);
+        REQUIRE(oly::to_hex(oly::hmac_sha256(as_span(key), as_span(data))) ==
+                "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b");
+    }
+    {
+        const auto key = repeat(0xaa, 131);
+        REQUIRE(oly::to_hex(oly::hmac_sha256(
+                    as_span(key),
+                    bytes_of("Test Using Larger Than Block-Size Key - Hash Key First"))) ==
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+        REQUIRE(oly::to_hex(oly::hmac_sha256(
+                    as_span(key),
+                    bytes_of("This is a test using a larger than block-size key and a larger than "
+                             "block-size data. The key needs to be hashed before being used by "
+                             "the HMAC algorithm."))) ==
+                "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2");
+    }
+    // Empty key/data boundary still hashes both pads.
+    REQUIRE(oly::to_hex(oly::hmac_sha256({}, {})) ==
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad");
+}
+
+TEST_CASE("base64url encoding is unpadded and decoding rejects non-canonical text",
+          "[core][bytes]") {
+    const auto encode_text = [](const std::string_view text) {
+        return oly::to_base64url(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(text.data()), text.size()));
+    };
+    const auto decode_text = [](const std::string_view text) {
+        const auto raw = oly::from_base64url(text);
+        if (!raw.has_value()) return std::optional<std::string>{};
+        return std::optional<std::string>{
+            std::string{reinterpret_cast<const char*>(raw->data()), raw->size()}};
+    };
+    REQUIRE(encode_text("") == "");
+    REQUIRE(encode_text("f") == "Zg");
+    REQUIRE(encode_text("fo") == "Zm8");
+    REQUIRE(encode_text("foo") == "Zm9v");
+    REQUIRE(encode_text("foob") == "Zm9vYg");
+    REQUIRE(encode_text("foobar") == "Zm9vYmFy");
+    const std::array<std::byte, 2> high{std::byte{0xfb}, std::byte{0xff}};
+    REQUIRE(oly::to_base64url(high) == "-_8");
+    REQUIRE(decode_text("") == std::optional<std::string>{std::string{}});
+    REQUIRE(decode_text("Zg") == std::optional<std::string>{"f"});
+    REQUIRE(decode_text("Zm8") == std::optional<std::string>{"fo"});
+    REQUIRE(decode_text("Zm9v") == std::optional<std::string>{"foo"});
+    REQUIRE(decode_text("-_8") == std::optional<std::string>{"\xfb\xff"});
+    for (const auto* bad : {"A", "Zg==", "Zg=", "Zm8=", "Z+g", "Z/g", "Z g", "Zh", "Zm9",
+                            "Zm9v!", "Zm9v\n"}) {
+        INFO(bad);
+        CHECK_FALSE(decode_text(bad).has_value());
+    }
 }

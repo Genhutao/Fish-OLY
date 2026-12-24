@@ -126,6 +126,33 @@ ContentId chain_hash(const ContentId& prev, const std::span<const std::byte> can
     return sha256_concat(prev.bytes, canonical);
 }
 
+std::array<std::byte, 32> hmac_sha256(const std::span<const std::byte> key,
+                                      const std::span<const std::byte> data) {
+    std::array<std::byte, 64> block{};
+    if (key.size() > block.size()) {
+        const auto hashed = sha256(key);
+        std::copy(hashed.bytes.begin(), hashed.bytes.end(), block.begin());
+    } else {
+        std::copy(key.begin(), key.end(), block.begin());
+    }
+    std::array<std::byte, 64> inner_pad{};
+    std::array<std::byte, 64> outer_pad{};
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        const auto byte = std::to_integer<uint8_t>(block[i]);
+        inner_pad[i] = std::byte{static_cast<uint8_t>(byte ^ 0x36u)};
+        outer_pad[i] = std::byte{static_cast<uint8_t>(byte ^ 0x5cu)};
+    }
+    Sha256State inner;
+    inner.update(inner_pad);
+    inner.update(data);
+    const auto inner_digest = inner.finish();
+    Sha256State outer;
+    outer.update(outer_pad);
+    outer.update(inner_digest.bytes);
+    const auto digest = outer.finish();
+    return digest.bytes;
+}
+
 uint32_t crc32c(const std::span<const std::byte> data, uint32_t crc) {
     static constexpr uint32_t kPoly = 0x82F63B78u;   // 反射 Castagnoli
     static const std::array<uint32_t, 256> kTable = [] {

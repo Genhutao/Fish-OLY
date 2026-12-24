@@ -1,4 +1,6 @@
 #include <oly/api/server.hpp>
+#include <oly/core/bytes.hpp>
+#include <oly/core/hash.hpp>
 #include <oly/core/ulid.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -10,12 +12,15 @@
 #include <boost/json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 namespace net = boost::asio;
@@ -66,6 +71,46 @@ json::value get(uint16_t port, const std::string& path) {
     REQUIRE(response.result_int() == 200);
     return json::parse(response.body());
 }
+
+std::vector<std::byte> test_secret() {
+    std::vector<std::byte> out(32);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = std::byte{static_cast<std::uint8_t>(0x40 + i)};
+    }
+    return out;
+}
+
+std::string b64url(const std::string_view text) {
+    return oly::to_base64url(std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(text.data()), text.size()));
+}
+
+std::string sign_external_assertion(const json::object& header, const json::object& payload,
+                                    const std::vector<std::byte>& secret) {
+    const std::string head = b64url(json::serialize(header));
+    const std::string body = b64url(json::serialize(payload));
+    const std::string signing = head + "." + body;
+    const auto mac = oly::hmac_sha256(
+        secret, std::span<const std::byte>(
+                    reinterpret_cast<const std::byte*>(signing.data()), signing.size()));
+    return signing + "." + oly::to_base64url(mac);
+}
+
+json::object external_claim_set(const std::string& subject, const std::uint64_t now_ms,
+                                const std::string& jti, const std::uint64_t ttl_s = 300) {
+    const auto now_s = now_ms / 1000;
+    return json::object{{"iss", "https://idp.example.test"},
+                        {"sub", subject},
+                        {"aud", "oly-engine"},
+                        {"iat", now_s},
+                        {"exp", now_s + ttl_s},
+                        {"jti", jti}};
+}
+
+json::object hs256_header() {
+    return json::object{{"alg", "HS256"}, {"typ", "JWT"}};
+}
+
 } // namespace
 
 TEST_CASE("API config mixed invalid patches publish nothing", "[golden][api][config][regression]") {
@@ -727,5 +772,316 @@ TEST_CASE("API credentials persist across restart with expiry and revocation",
                       cap_cfg.bootstrap_token);
         REQUIRE(res.result_int() == 200);
         server.stop();
+    }
+}
+
+TEST_CASE("API external identities bind, exchange signed assertions and persist",
+          "[golden][api][lifecycle][external_identity]") {
+    TempRoot root;
+    auto cfg = root.config();
+    cfg.bootstrap_platform_owner = true;
+    cfg.credentials_file = root.path / "credentials" / "credentials.v1.json";
+    cfg.external_identities_file = root.path / "identities" / "external_identities.v1.json";
+    cfg.external_issuers.push_back(
+        oly::api::ExternalIssuer{"https://idp.example.test", "oly-engine", test_secret()});
+    cfg.api_token_ttl_ms = 60'000;
+    std::atomic<std::uint64_t> now_ms{1'700'000'000'000ull};
+    cfg.wall_clock_ms = [&now_ms] { return now_ms.load(); };
+    const auto owner = *cfg.platform_owner;
+    const std::string bootstrap = cfg.bootstrap_token;
+
+    std::string owner_token;
+    std::string external_token;
+    std::string auto_principal_text;
+    {
+        auto made = Server::create(cfg);
+        REQUIRE(made.has_value());
+        auto& server = **made;
+        // A fresh durable store is pre-created before start.
+        REQUIRE(std::filesystem::exists(cfg.external_identities_file));
+        const auto port = server.start();
+        REQUIRE(port.has_value());
+        REQUIRE(server.registry().principal(owner) != nullptr);
+
+        auto res = request(*port, http::verb::post, "/v1/auth/tokens",
+                           R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":0})",
+                           bootstrap);
+        REQUIRE(res.result_int() == 200);
+        owner_token = json::value_to<std::string>(json::parse(res.body()).at("token"));
+
+        // Management routes require a human platform-owner token.
+        CHECK(request(*port, http::verb::get, "/v1/auth/external/identities", {}, "")
+                  .result_int() == 401);
+        res = request(*port, http::verb::get, "/v1/auth/external/identities", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::parse(res.body()).at("count").to_number<std::uint64_t>() == 0);
+
+        // Validation errors are stable and echo no inputs.
+        for (const auto& entry :
+             {std::pair<const char*, const char*>{
+                  R"({"issuer":"bad issuer","subject":"a"})",
+                  "external_identity.issuer_invalid"},
+              std::pair<const char*, const char*>{
+                  R"({"issuer":"https://idp.example.test","subject":""})",
+                  "external_identity.subject_invalid"},
+              std::pair<const char*, const char*>{
+                  R"({"issuer":"https://idp.example.test","subject":"a","principal_id":"nope"})",
+                  "validation_failed"},
+              std::pair<const char*, const char*>{
+                  R"({"issuer":"https://idp.example.test","subject":"a","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FBW"})",
+                  "not_found"}}) {
+            res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                          entry.first, owner_token);
+            INFO(entry.first);
+            CHECK(res.result_int() / 100 == 4);
+            CHECK(res.body().find(entry.second) != std::string::npos);
+        }
+
+        // Bind the platform owner as an existing human principal (idempotent).
+        res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                      R"({"issuer":"https://idp.example.test","subject":"owner-ext","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        auto body = json::parse(res.body());
+        CHECK(body.at("created").as_bool());
+        CHECK_FALSE(body.at("principal_created").as_bool());
+        CHECK(json::value_to<std::string>(body.at("state")) == "bound");
+        res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                      R"({"issuer":"https://idp.example.test","subject":"owner-ext"})",
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK_FALSE(body.at("created").as_bool());
+        CHECK(json::value_to<std::string>(body.at("principal_id")) == owner.str());
+        // Conflict: same pair bound to another principal (checked before existence).
+        res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                      R"({"issuer":"https://idp.example.test","subject":"owner-ext","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FBW"})",
+                      owner_token);
+        CHECK(res.result_int() == 409);
+        CHECK(res.body().find("external_identity.conflict") != std::string::npos);
+
+        // Auto-provision a fresh human principal; provisioning is asynchronous
+        // (202 provisioning) and the binding must not mint while it is pending.
+        res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                      R"({"issuer":"https://idp.example.test","subject":"alice"})",
+                      owner_token);
+        REQUIRE(res.result_int() == 202);
+        body = json::parse(res.body());
+        CHECK(body.at("created").as_bool());
+        CHECK(body.at("principal_created").as_bool());
+        CHECK(json::value_to<std::string>(body.at("state")) == "provisioning");
+        auto_principal_text = json::value_to<std::string>(body.at("principal_id"));
+        const auto auto_principal =
+            oly::PrincipalId::from_string(auto_principal_text).value();
+        for (int i = 0; i < 400 && server.identity_shard().snapshot()->principal(auto_principal) == nullptr;
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(server.identity_shard().snapshot()->principal(auto_principal) != nullptr);
+        CHECK(server.identity_shard().snapshot()->principal(auto_principal)->kind ==
+              oly::domain::PrincipalKind::User);
+        // Service tokens (even read-scoped, bound to a human principal) cannot manage mappings.
+        res = request(*port, http::verb::post, "/v1/auth/service-tokens",
+                      json::serialize(json::object{{"principal_id", auto_principal_text},
+                                                   {"scopes", json::array{"read"}}}),
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        const auto read_service =
+            json::value_to<std::string>(json::parse(res.body()).at("token"));
+        CHECK(request(*port, http::verb::get, "/v1/auth/external/identities", {},
+                      read_service)
+                  .result_int() == 403);
+
+        // Exchange requires verification before mapping: unknown/unmapped and bad
+        // assertions are rejected with stable codes.
+        const auto secret = test_secret();
+        const auto assertion_for = [&](json::object claims, const std::vector<std::byte>& key) {
+            return sign_external_assertion(hs256_header(), claims, key);
+        };
+        auto exchange = [&](const std::string& assertion) {
+            return request(*port, http::verb::post, "/v1/auth/external/exchange",
+                           json::serialize(json::object{{"assertion", assertion}}));
+        };
+        res = exchange(assertion_for(external_claim_set("nobody", now_ms.load(), "j0"), secret));
+        CHECK(res.result_int() == 403);
+        CHECK(res.body().find("auth.external_identity_unmapped") != std::string::npos);
+        res = exchange(assertion_for(external_claim_set("alice", now_ms.load(), "j1"),
+                                     std::vector<std::byte>(32, std::byte{0x7f})));
+        CHECK(res.result_int() == 401);
+        CHECK(res.body().find("external_assertion.signature_invalid") != std::string::npos);
+        auto bad_claims = external_claim_set("alice", now_ms.load(), "j2");
+        bad_claims["aud"] = "another-service";
+        res = exchange(assertion_for(bad_claims, secret));
+        CHECK(res.result_int() == 401);
+        CHECK(res.body().find("external_assertion.audience_mismatch") != std::string::npos);
+        res = exchange(assertion_for(external_claim_set("alice", now_ms.load(), "j3", 0), secret));
+        CHECK(res.result_int() == 401);
+        CHECK(res.body().find("external_assertion.expired") != std::string::npos);
+
+        // Valid exchange minted for the auto-provisioned principal.
+        res = exchange(assertion_for(external_claim_set("alice", now_ms.load(), "j4"), secret));
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        external_token = json::value_to<std::string>(body.at("token"));
+        CHECK(external_token.starts_with("tok-"));
+        CHECK(json::value_to<std::string>(body.at("principal_id")) == auto_principal_text);
+        CHECK(json::value_to<std::string>(body.at("issuer")) == "https://idp.example.test");
+        CHECK(json::value_to<std::string>(body.at("subject")) == "alice");
+        CHECK(body.at("expires_at_ms").to_number<std::uint64_t>() == now_ms.load() + 60'000);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, external_token).result_int() == 200);
+        // Same jti replay is rejected even with a fresh valid signature.
+        res = exchange(assertion_for(external_claim_set("alice", now_ms.load(), "j4"), secret));
+        CHECK(res.result_int() == 401);
+        CHECK(res.body().find("external_assertion.replay") != std::string::npos);
+        // An explicit-token refusal: step the clock past the minted token TTL.
+        now_ms.fetch_add(60'000);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, external_token).result_int() == 401);
+        res = exchange(assertion_for(external_claim_set("alice", now_ms.load(), "j5"), secret));
+        REQUIRE(res.result_int() == 200);
+        external_token = json::value_to<std::string>(json::parse(res.body()).at("token"));
+
+        // Owner-bound identity also exchanges; ttl_ms in the body overrides default.
+        const std::string owner_exchange = json::serialize(json::object{
+            {"assertion", assertion_for(external_claim_set("owner-ext", now_ms.load(), "o1"),
+                                        secret)},
+            {"ttl_ms", 5'000}});
+        res = request(*port, http::verb::post, "/v1/auth/external/exchange", owner_exchange);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(json::value_to<std::string>(body.at("principal_id")) == owner.str());
+        CHECK(body.at("expires_at_ms").to_number<std::uint64_t>() == now_ms.load() + 5'000);
+
+        // Listing is sorted and contains no secrets or assertion/token text.
+        res = request(*port, http::verb::get, "/v1/auth/external/identities", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 2);
+        REQUIRE(body.at("identities").as_array().size() == 2);
+        CHECK(json::value_to<std::string>(body.at("identities").as_array()[0].at("subject")) ==
+              "alice");
+        CHECK(json::value_to<std::string>(body.at("identities").as_array()[1].at("subject")) ==
+              "owner-ext");
+        CHECK(res.body().find(oly::to_hex(secret)) == std::string::npos);
+
+        // On-disk binding snapshot holds metadata only.
+        {
+            std::ifstream in(cfg.external_identities_file, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            CHECK(text.find(auto_principal_text) != std::string::npos);
+            CHECK(text.find("owner-ext") != std::string::npos);
+            CHECK(text.find(oly::to_hex(secret)) == std::string::npos);
+            CHECK(text.find(external_token) == std::string::npos);
+        }
+        // Metrics count bindings and exchange outcomes.
+        res = request(*port, http::verb::get, "/v1/metrics", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        CHECK(res.body().find("oly_api_external_identities 2\n") != std::string::npos);
+        CHECK(res.body().find("oly_auth_external_exchange_succeeded_total 3\n") !=
+              std::string::npos);
+        CHECK(res.body().find("oly_auth_external_exchange_rejected_total ") !=
+              std::string::npos);
+        server.stop();
+    }
+
+    // Restart on the same storage: bindings, recovered auto-provisioned principal and
+    // persisted credentials all keep working; exchange continues with fresh jti.
+    {
+        auto made = Server::create(cfg);
+        REQUIRE(made.has_value());
+        auto& server = **made;
+        const auto port = server.start();
+        REQUIRE(port.has_value());
+        const auto auto_principal = oly::PrincipalId::from_string(auto_principal_text).value();
+        // Identity recovery is synchronous before start returns.
+        CHECK(server.identity_shard().snapshot()->principal(auto_principal) != nullptr);
+        CHECK(request(*port, http::verb::get, "/v1/me", {}, external_token).result_int() == 200);
+        const auto secret = test_secret();
+        auto res = request(
+            *port, http::verb::post, "/v1/auth/external/exchange",
+            json::serialize(json::object{
+                {"assertion", sign_external_assertion(
+                                  hs256_header(),
+                                  external_claim_set("alice", now_ms.load(), "j6"), secret)}}));
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::value_to<std::string>(json::parse(res.body()).at("principal_id")) ==
+              auto_principal_text);
+
+        // Revoke removes the binding; future exchanges are unmapped.
+        res = request(*port, http::verb::post, "/v1/auth/external/identities/revoke",
+                      R"({"issuer":"https://idp.example.test","subject":"alice"})",
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::value_to<std::string>(json::parse(res.body()).at("principal_id")) ==
+              auto_principal_text);
+        res = request(
+            *port, http::verb::post, "/v1/auth/external/exchange",
+            json::serialize(json::object{
+                {"assertion", sign_external_assertion(
+                                  hs256_header(),
+                                  external_claim_set("alice", now_ms.load(), "j7"), secret)}}));
+        CHECK(res.result_int() == 403);
+        CHECK(res.body().find("auth.external_identity_unmapped") != std::string::npos);
+        res = request(*port, http::verb::post, "/v1/auth/external/identities/revoke",
+                      R"({"issuer":"https://idp.example.test","subject":"alice"})",
+                      owner_token);
+        CHECK(res.result_int() == 404);
+        CHECK(res.body().find("external_identity.not_found") != std::string::npos);
+        server.stop();
+    }
+
+    // Exchange is explicitly unavailable without trusted issuers; management still works.
+    {
+        TempRoot plain_root;
+        auto plain_cfg = plain_root.config();
+        plain_cfg.bootstrap_platform_owner = true;
+        plain_cfg.external_identities_file = plain_root.path / "external_identities.v1.json";
+        auto made = Server::create(plain_cfg);
+        REQUIRE(made.has_value());
+        auto& server = **made;
+        const auto port = server.start();
+        REQUIRE(port.has_value());
+        auto res = request(*port, http::verb::post, "/v1/auth/external/exchange",
+                           R"({"assertion":"a.b.c"})");
+        CHECK(res.result_int() == 503);
+        CHECK(res.body().find("auth.external_unconfigured") != std::string::npos);
+        auto minted = request(*port, http::verb::post, "/v1/auth/tokens",
+                              R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                              plain_cfg.bootstrap_token);
+        REQUIRE(minted.result_int() == 200);
+        const auto token =
+            json::value_to<std::string>(json::parse(minted.body()).at("token"));
+        res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                      R"({"issuer":"https://idp.example.test","subject":"solo","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                      token);
+        CHECK(res.result_int() == 200);
+        server.stop();
+    }
+
+    // A corrupt binding snapshot fails closed at startup.
+    {
+        TempRoot broken_root;
+        auto broken_cfg = broken_root.config();
+        broken_cfg.external_identities_file = broken_root.path / "external_identities.v1.json";
+        std::filesystem::create_directories(broken_root.path);
+        std::ofstream out(broken_cfg.external_identities_file, std::ios::binary | std::ios::trunc);
+        out << "{not-json";
+        out.close();
+        auto made = Server::create(broken_cfg);
+        REQUIRE_FALSE(made.has_value());
+        CHECK(made.error().code == "external_identity.corrupt");
+    }
+
+    // Invalid trusted issuer configuration is rejected at Server::create.
+    {
+        TempRoot issuer_root;
+        auto issuer_cfg = issuer_root.config();
+        issuer_cfg.external_issuers.push_back(
+            oly::api::ExternalIssuer{"https://idp.example.test", "oly-engine", test_secret()});
+        issuer_cfg.external_issuers.push_back(
+            oly::api::ExternalIssuer{"https://idp.example.test", "other", test_secret()});
+        auto made = Server::create(issuer_cfg);
+        REQUIRE_FALSE(made.has_value());
+        CHECK(made.error().code == "external_issuer.duplicate");
     }
 }

@@ -1,0 +1,475 @@
+#include <oly/api/external_identity.hpp>
+#include <oly/core/bytes.hpp>
+#include <oly/core/hash.hpp>
+#include <oly/core/ulid.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <boost/json.hpp>
+
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace bj = boost::json;
+using oly::api::ExternalIdentity;
+using oly::api::ExternalIdentityDirectory;
+using oly::api::ExternalIssuer;
+using oly::api::ExternalReplayCache;
+using oly::ContentId;
+using oly::PrincipalId;
+
+PrincipalId pid(const char* text) { return PrincipalId::from_string(text).value(); }
+
+std::vector<std::byte> secret_bytes(const std::size_t n, const std::uint8_t seed) {
+    std::vector<std::byte> out(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = std::byte{static_cast<std::uint8_t>(seed + i)};
+    }
+    return out;
+}
+
+std::span<const std::byte> text_bytes(const std::string_view text) {
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
+}
+
+std::string b64(const std::string_view text) {
+    return oly::to_base64url(text_bytes(text));
+}
+
+std::string sign_jwt(const bj::object& header, const bj::object& payload,
+                     const std::vector<std::byte>& secret) {
+    const auto head = b64(bj::serialize(header));
+    const auto body = b64(bj::serialize(payload));
+    const std::string signing = head + "." + body;
+    const auto mac = oly::hmac_sha256(secret, text_bytes(signing));
+    return signing + "." + oly::to_base64url(mac);
+}
+
+ExternalIssuer issuer_fixture() {
+    return ExternalIssuer{
+        "https://idp.example.test", "oly-engine", secret_bytes(32, 0x41)};
+}
+
+bj::object header_fixture() {
+    return bj::object{{"alg", "HS256"}, {"typ", "JWT"}};
+}
+
+bj::object claims_fixture(const std::uint64_t now_ms, const std::uint64_t ttl_s = 300) {
+    const auto now_s = now_ms / 1000;
+    return bj::object{{"iss", "https://idp.example.test"},
+                      {"sub", "alice@example.test"},
+                      {"aud", "oly-engine"},
+                      {"iat", now_s},
+                      {"exp", now_s + ttl_s},
+                      {"jti", "jti-0001"}};
+}
+
+std::filesystem::path temp_dir() {
+    return std::filesystem::temp_directory_path() /
+           ("oly-external-identity-" + oly::UlidFactory{}.next().str());
+}
+
+struct TempDir {
+    std::filesystem::path path = temp_dir();
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("external identity bindings are unique, idempotent and revocable",
+          "[api][external_identity]") {
+    ExternalIdentityDirectory directory;
+    const auto alice = pid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto bob = pid("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+
+    auto first = directory.bind("https://idp.example.test", "alice", alice, 1'700'000'000'000ull);
+    REQUIRE(first.has_value());
+    CHECK(first->created);
+    CHECK(first->identity.principal == alice);
+    CHECK(first->identity.bound_at_ms == 1'700'000'000'000ull);
+    CHECK(directory.size() == 1);
+    CHECK(directory.resolve("https://idp.example.test", "alice") == std::optional<PrincipalId>{alice});
+    CHECK_FALSE(directory.resolve("https://idp.example.test", "Alice").has_value());
+
+    // Same pair and principal is an idempotent confirmation, preserving first bound_at.
+    auto repeat = directory.bind("https://idp.example.test", "alice", alice, 1'700'000'001'000ull);
+    REQUIRE(repeat.has_value());
+    CHECK_FALSE(repeat->created);
+    CHECK(repeat->identity.bound_at_ms == 1'700'000'000'000ull);
+
+    // Same pair bound to another principal is a conflict.
+    auto conflict = directory.bind("https://idp.example.test", "alice", bob, 1'700'000'002'000ull);
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().code == "external_identity.conflict");
+    CHECK(directory.resolve("https://idp.example.test", "alice") == std::optional<PrincipalId>{alice});
+
+    // One principal may be linked from multiple issuers; entries sort deterministically.
+    REQUIRE(directory.bind("https://idp2.example.test", "alice-2", alice, 1'700'000'003'000ull)
+                .has_value());
+    REQUIRE(directory.bind("https://idp.example.test", "alice2", bob, 1'700'000'004'000ull)
+                .has_value());
+    const auto entries = directory.entries();
+    REQUIRE(entries.size() == 3);
+    CHECK(entries[0].issuer == "https://idp.example.test");
+    CHECK(entries[0].subject == "alice");
+    CHECK(entries[1].issuer == "https://idp.example.test");
+    CHECK(entries[1].subject == "alice2");
+    CHECK(entries[2].issuer == "https://idp2.example.test");
+
+    const std::vector<std::string> bad_issuers{
+        "", "has space", "tab\tinside", "line\nbreak", std::string(257, 'i')};
+    for (const auto& bad : bad_issuers) {
+        auto result = directory.bind(bad, "alice", alice, 1);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == "external_identity.issuer_invalid");
+    }
+    const std::vector<std::string> bad_subjects{
+        "", "has space", "utf8-\xc3\xa9", std::string(256, 's')};
+    for (const auto& bad : bad_subjects) {
+        auto result = directory.bind("https://idp.example.test", bad, alice, 1);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == "external_identity.subject_invalid");
+    }
+    auto nil = directory.bind("https://idp.example.test", "nobody", PrincipalId{}, 1);
+    REQUIRE_FALSE(nil.has_value());
+    CHECK(nil.error().code == "external_identity.principal_invalid");
+
+    auto removed = directory.revoke("https://idp.example.test", "alice");
+    REQUIRE(removed.has_value());
+    CHECK(removed->principal == alice);
+    CHECK_FALSE(directory.resolve("https://idp.example.test", "alice").has_value());
+    CHECK(directory.size() == 2);
+    auto missing = directory.revoke("https://idp.example.test", "alice");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == "external_identity.not_found");
+}
+
+TEST_CASE("external identity snapshot persists deterministically and fails closed",
+          "[api][external_identity]") {
+    TempDir dir;
+    const auto file = dir.path / "nested" / "external_identities.v1.json";
+    CHECK(oly::api::load_external_identity_file(file).value().empty());
+
+    const auto alice = pid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const auto bob = pid("01ARZ3NDEKTSV4RRFFQ69G5FBW");
+    const std::vector<ExternalIdentity> input{
+        ExternalIdentity{"https://idp2.example.test", "bob", bob, 20},
+        ExternalIdentity{"https://idp.example.test", "alice", alice, 10},
+    };
+    REQUIRE(oly::api::save_external_identity_file(file, input).has_value());
+    const auto loaded = oly::api::load_external_identity_file(file);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->size() == 2);
+    CHECK((*loaded)[0].issuer == "https://idp.example.test");
+    CHECK((*loaded)[0].subject == "alice");
+    CHECK((*loaded)[0].principal == alice);
+    CHECK((*loaded)[0].bound_at_ms == 10);
+    CHECK((*loaded)[1].issuer == "https://idp2.example.test");
+    CHECK((*loaded)[1].bound_at_ms == 20);
+
+    ExternalIdentityDirectory directory;
+    REQUIRE(directory.replace_entries(*loaded).has_value());
+    CHECK(directory.resolve("https://idp2.example.test", "bob") == std::optional<PrincipalId>{bob});
+
+    const auto corrupt_case = [&](const std::string_view text, const char* code) {
+        const auto broken = dir.path / ("broken-" + oly::UlidFactory{}.next().str() + ".json");
+        std::ofstream out(broken, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.close();
+        auto result = oly::api::load_external_identity_file(broken);
+        INFO(text);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    corrupt_case("{not-json", "external_identity.corrupt");
+    corrupt_case(R"({"version":2,"identities":[]})", "external_identity.corrupt");
+    corrupt_case(R"({"version":1,"identities":{}})", "external_identity.corrupt");
+    corrupt_case(R"({"version":1,"identities":[{"issuer":"https://idp","subject":"a","principal":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}]})",
+                 "external_identity.corrupt");
+    corrupt_case(R"({"version":1,"identities":[{"issuer":"https://idp","subject":"a","principal":"bad","bound_at_ms":1}]})",
+                 "external_identity.corrupt");
+    corrupt_case(R"({"version":1,"identities":[{"issuer":"bad issuer","subject":"a","principal":"01ARZ3NDEKTSV4RRFFQ69G5FAV","bound_at_ms":1}]})",
+                 "external_identity.corrupt");
+    corrupt_case(R"({"version":1,"identities":[{"issuer":"https://idp","subject":"a","principal":"01ARZ3NDEKTSV4RRFFQ69G5FAV","bound_at_ms":1},{"issuer":"https://idp","subject":"a","principal":"01ARZ3NDEKTSV4RRFFQ69G5FBW","bound_at_ms":2}]})",
+                 "external_identity.corrupt");
+
+    // Capacity bound is enforced before any persistence or partial publish.
+    std::vector<ExternalIdentity> oversized;
+    oversized.reserve(oly::api::kMaxExternalIdentities + 1);
+    for (std::size_t i = 0; i <= oly::api::kMaxExternalIdentities; ++i) {
+        oversized.push_back(ExternalIdentity{"https://idp.example.test",
+                                             "s-" + std::to_string(i), alice, 1});
+    }
+    auto too_many = directory.replace_entries(std::move(oversized));
+    REQUIRE_FALSE(too_many.has_value());
+    CHECK(too_many.error().code == "external_identity.capacity");
+    CHECK(directory.size() == 2);
+
+    // Duplicate entries in replace_entries are corrupt rather than silently merged.
+    auto duplicate = directory.replace_entries(
+        {ExternalIdentity{"https://idp.example.test", "alice", alice, 1},
+         ExternalIdentity{"https://idp.example.test", "alice", bob, 2}});
+    REQUIRE_FALSE(duplicate.has_value());
+    CHECK(duplicate.error().code == "external_identity.corrupt");
+}
+
+TEST_CASE("trusted issuer configuration is parsed strictly without echoing secrets",
+          "[api][external_identity]") {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path);
+    const std::string secret_hex =
+        "4100000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    const auto write = [&](const std::string_view body) {
+        const auto file = dir.path / ("issuers-" + oly::UlidFactory{}.next().str() + ".json");
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << body;
+        out.close();
+        return file;
+    };
+    const auto good = write(
+        R"({"version":1,"issuers":[{"issuer":"https://idp.example.test","audience":"oly-engine","secret_hex":")" +
+        secret_hex.substr(0, 64) + R"("}]})");
+    auto loaded = oly::api::load_external_issuer_file(good);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->size() == 1);
+    CHECK((*loaded)[0].issuer == "https://idp.example.test");
+    CHECK((*loaded)[0].audience == "oly-engine");
+    CHECK((*loaded)[0].secret.size() == 32);
+    REQUIRE(oly::api::validate_external_issuers(*loaded).has_value());
+
+    const auto expect_bad = [&](const std::string_view body, const char* code) {
+        const auto file = write(body);
+        auto result = oly::api::load_external_issuer_file(file);
+        INFO(body);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+        CHECK(result.error().message.find("deadbeef") == std::string::npos);
+    };
+    expect_bad(R"({"version":2,"issuers":[]})", "external_issuer.file_corrupt");
+    expect_bad(R"({"version":1,"issuers":[],"extra":1})", "external_issuer.file_corrupt");
+    expect_bad(R"({"version":1,"issuers":{}})", "external_issuer.file_corrupt");
+    expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a"}]})",
+               "external_issuer.file_corrupt");
+    expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a","secret_hex":"zz"}]})",
+               "external_issuer.file_corrupt");
+    expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a","secret_hex":"deadbeef"}]})",
+               "external_issuer.secret_invalid");
+    expect_bad(R"({"version":1,"issuers":[{"issuer":"bad issuer","audience":"a","secret_hex":")" +
+                   secret_hex.substr(0, 64) + R"("}]})",
+               "external_issuer.issuer_invalid");
+    expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"bad aud","secret_hex":")" +
+                   secret_hex.substr(0, 64) + R"("}]})",
+               "external_issuer.audience_invalid");
+    expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a","secret_hex":")" +
+                   secret_hex.substr(0, 64) + R"("},{"issuer":"https://idp","audience":"b","secret_hex":")" +
+                   secret_hex.substr(0, 64) + R"("}]})",
+               "external_issuer.duplicate");
+
+    // Library-boundary validation: secret bounds, duplicate issuer, count limit.
+    auto short_secret = issuer_fixture();
+    short_secret.secret.resize(31);
+    CHECK(oly::api::validate_external_issuers(std::span<const ExternalIssuer>(&short_secret, 1))
+              .error().code == "external_issuer.secret_invalid");
+    auto long_secret = issuer_fixture();
+    long_secret.secret.resize(65);
+    CHECK(oly::api::validate_external_issuers(std::span<const ExternalIssuer>(&long_secret, 1))
+              .error().code == "external_issuer.secret_invalid");
+    const ExternalIssuer first = issuer_fixture();
+    const ExternalIssuer second = issuer_fixture();
+    const std::array<ExternalIssuer, 2> duplicate_pair{first, second};
+    CHECK(oly::api::validate_external_issuers(duplicate_pair).error().code ==
+          "external_issuer.duplicate");
+    std::vector<ExternalIssuer> many;
+    for (std::size_t i = 0; i <= oly::api::kMaxExternalIssuers; ++i) {
+        ExternalIssuer item = issuer_fixture();
+        item.issuer = "https://idp" + std::to_string(i) + ".example.test";
+        many.push_back(std::move(item));
+    }
+    CHECK(oly::api::validate_external_issuers(many).error().code == "external_issuer.too_many");
+}
+
+TEST_CASE("HS256 external assertions verify signature, audience and time bounds",
+          "[api][external_identity]") {
+    const std::uint64_t now_ms = 1'700'000'000'000ull;
+    const auto issuer = issuer_fixture();
+    const std::vector<ExternalIssuer> issuers{issuer};
+
+    auto ok_token = sign_jwt(header_fixture(), claims_fixture(now_ms), issuer.secret);
+    auto verified = oly::api::verify_external_assertion(ok_token, issuers, now_ms);
+    REQUIRE(verified.has_value());
+    CHECK(verified->issuer == "https://idp.example.test");
+    CHECK(verified->subject == "alice@example.test");
+    CHECK(verified->jti == "jti-0001");
+    CHECK(verified->expires_at_ms == (now_ms / 1000 + 300) * 1000);
+
+    // aud may be an array containing the configured audience.
+    auto array_aud = claims_fixture(now_ms);
+    array_aud["aud"] = bj::array{"other-service", "oly-engine"};
+    REQUIRE(oly::api::verify_external_assertion(
+                sign_jwt(header_fixture(), array_aud, issuer.secret), issuers, now_ms)
+                .has_value());
+
+    const auto expect_fail = [&](const std::string& token, const std::uint64_t at_ms,
+                                 const char* code) {
+        auto result = oly::api::verify_external_assertion(token, issuers, at_ms);
+        INFO(code);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == code);
+    };
+    // Signature: wrong secret, tampered payload, malformed/empty/padded segments.
+    expect_fail(sign_jwt(header_fixture(), claims_fixture(now_ms), secret_bytes(32, 0x99)),
+                now_ms, "external_assertion.signature_invalid");
+    expect_fail(ok_token + "x", now_ms, "external_assertion.signature_invalid");
+    expect_fail("", now_ms, "external_assertion.malformed");
+    expect_fail("a.b", now_ms, "external_assertion.malformed");
+    {
+        const std::string head = b64(bj::serialize(header_fixture()));
+        const std::string body = b64(bj::serialize(claims_fixture(now_ms)));
+        expect_fail(head + "." + body + ".AAAA", now_ms,
+                    "external_assertion.signature_invalid");
+    }
+    expect_fail(std::string(oly::api::kMaxAssertionBytes + 1, 'a'), now_ms,
+                "external_assertion.malformed");
+    {
+        auto padded = ok_token;
+        const auto last = padded.rfind('.');
+        padded.insert(last, "=");
+        expect_fail(padded, now_ms, "external_assertion.malformed");
+    }
+
+    // Header constraints: alg must be HS256; typ must be JWT; crit unsupported.
+    for (const auto* alg : {"none", "RS256", "HS512"}) {
+        auto header = header_fixture();
+        header["alg"] = alg;
+        expect_fail(sign_jwt(header, claims_fixture(now_ms), issuer.secret), now_ms,
+                    "external_assertion.malformed");
+    }
+    {
+        auto header = header_fixture();
+        header["typ"] = "at+jwt";
+        expect_fail(sign_jwt(header, claims_fixture(now_ms), issuer.secret), now_ms,
+                    "external_assertion.malformed");
+        header["typ"] = "jwt";
+        REQUIRE(oly::api::verify_external_assertion(
+                    sign_jwt(header, claims_fixture(now_ms), issuer.secret), issuers, now_ms)
+                    .has_value());
+    }
+    {
+        auto header = header_fixture();
+        header["crit"] = bj::array{"exp"};
+        expect_fail(sign_jwt(header, claims_fixture(now_ms), issuer.secret), now_ms,
+                    "external_assertion.malformed");
+    }
+
+    // Claims: unknown issuer, audience mismatch, invalid/missing claims.
+    {
+        auto claims = claims_fixture(now_ms);
+        claims["iss"] = "https://evil.example.test";
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.issuer_unknown");
+    }
+    {
+        auto claims = claims_fixture(now_ms);
+        claims["aud"] = "someone-else";
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.audience_mismatch");
+        claims["aud"] = bj::array{"other"};
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.audience_mismatch");
+        claims.erase("aud");
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims["aud"] = 7;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+    }
+    {
+        auto claims = claims_fixture(now_ms);
+        claims.erase("sub");
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims = claims_fixture(now_ms);
+        claims.erase("jti");
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims = claims_fixture(now_ms);
+        claims["jti"] = "has space";
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims = claims_fixture(now_ms);
+        claims.erase("exp");
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+    }
+
+    // Time bounds: expiry, horizon, not-before leeway, iat future and ordering.
+    {
+        auto claims = claims_fixture(now_ms);
+        claims["exp"] = now_ms / 1000;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.expired");
+        claims = claims_fixture(now_ms);
+        claims["exp"] = now_ms / 1000 + 86'401;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims = claims_fixture(now_ms);
+        claims["nbf"] = now_ms / 1000 + 6;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.not_yet_valid");
+        // Within the 5s leeway, nbf is accepted.
+        claims["nbf"] = now_ms / 1000 + 5;
+        REQUIRE(oly::api::verify_external_assertion(
+                    sign_jwt(header_fixture(), claims, issuer.secret), issuers, now_ms)
+                    .has_value());
+        claims = claims_fixture(now_ms);
+        claims["iat"] = now_ms / 1000 + 61;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims = claims_fixture(now_ms);
+        claims["iat"] = now_ms / 1000 + 10;
+        claims["exp"] = now_ms / 1000 + 5;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+        claims = claims_fixture(now_ms);
+        claims["iat"] = now_ms / 1000 - 90'000;
+        claims["exp"] = now_ms / 1000 + 100;
+        expect_fail(sign_jwt(header_fixture(), claims, issuer.secret), now_ms,
+                    "external_assertion.claims_invalid");
+    }
+}
+
+TEST_CASE("external assertion replay cache rejects duplicates and evicts only expired entries",
+          "[api][external_identity]") {
+    ExternalReplayCache cache(2);
+    const std::uint64_t now_ms = 1'700'000'000'000ull;
+    REQUIRE(cache.consume("https://idp.example.test", "jti-1", now_ms + 1000, now_ms).has_value());
+    CHECK(cache.size() == 1);
+    auto duplicate = cache.consume("https://idp.example.test", "jti-1", now_ms + 1000, now_ms);
+    REQUIRE_FALSE(duplicate.has_value());
+    CHECK(duplicate.error().code == "external_assertion.replay");
+    REQUIRE(cache.consume("https://idp.example.test", "jti-2", now_ms + 2000, now_ms).has_value());
+    CHECK(cache.size() == 2);
+
+    // Capacity full with live entries rejects; expired entries are pruned first.
+    auto full = cache.consume("https://idp.example.test", "jti-3", now_ms + 3000, now_ms);
+    REQUIRE_FALSE(full.has_value());
+    CHECK(full.error().code == "external_assertion.replay_capacity");
+    REQUIRE(cache.consume("https://idp.example.test", "jti-3", now_ms + 4000, now_ms + 1500)
+                .has_value());
+    CHECK(cache.size() == 2);
+    cache.clear();
+    CHECK(cache.size() == 0);
+}

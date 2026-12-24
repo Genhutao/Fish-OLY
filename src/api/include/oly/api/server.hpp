@@ -10,6 +10,7 @@
 
 #include "oly/api/auth.hpp"
 #include "oly/api/api_guard.hpp"
+#include "oly/api/external_identity.hpp"
 #include "oly/billing/billing.hpp"
 #include "oly/config/config.hpp"
 #include "oly/domain/domain.hpp"
@@ -196,6 +197,12 @@ struct ServerConfig {
     // Injectable wall clock (Unix epoch milliseconds) for credential issuance,
     // expiry and revocation. Empty = system_clock.
     std::function<std::uint64_t()> wall_clock_ms{};
+    // Durable `(issuer, subject) -> principal` binding snapshot. Empty = in-memory
+    // bindings only (tests/legacy). Never stores issuer secrets or assertions.
+    std::filesystem::path external_identities_file;
+    // Trusted external issuers for POST /v1/auth/external/exchange (JWT HS256).
+    // Empty disables the exchange route; bindings remain manageable by the Owner.
+    std::vector<api::ExternalIssuer> external_issuers{};
     uint64_t tick_period_ms = 100;
     std::size_t ws_outbound_capacity = 256;   // 每订阅者有界缓冲（01 §4 背压）
     // 每车道额度包含排队和正在收口的批。持久回执默认只合并已就绪工作；
@@ -499,6 +506,10 @@ public:
     uint64_t api_epoch_ms() const noexcept;
     // Credential table counts for metrics/diagnostics (no token plaintext).
     CredentialStats credential_stats() const;
+    // External identity bindings and exchange outcome counts (no secret material).
+    std::size_t external_identity_count() const noexcept;
+    std::uint64_t exchange_succeeded() const noexcept;
+    std::uint64_t exchange_rejected() const noexcept;
 
     // ── 归档读面 / 手动追平（运维与测试）────────────────────────────
     // 未启用的部署：enabled=false、run_tier_once()==0、status 空表——
@@ -646,6 +657,8 @@ private:
     std::optional<domain::PrincipalId> platform_owner_;
     memory::MemoryWriter memory_writer_{memory_};
     std::unique_ptr<Auth> auth_;
+    std::unique_ptr<ExternalIdentityDirectory> external_identities_;
+    std::unique_ptr<ExternalReplayCache> external_replay_;
     std::unique_ptr<RateLimiter> rate_limiter_;
     std::unique_ptr<ApiAudit> api_audit_;
     // 归档（声明序：sink 先于服务 → 析构时服务先停，sink 后走）。

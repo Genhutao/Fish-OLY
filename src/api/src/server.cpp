@@ -810,11 +810,20 @@ struct Server::Impl {
     // Serializes credential mutations (mint/revoke/prune) with their durable
     // snapshot commit so the in-memory table always matches the persisted file.
     std::mutex credential_mu_;
+    // Serializes external identity binding mutations with their durable snapshot
+    // commit; the directory itself publishes lock-free RCU snapshots for reads.
+    std::mutex external_mu_;
+    std::atomic<std::uint64_t> external_exchange_ok_{0};
+    std::atomic<std::uint64_t> external_exchange_rejected_{0};
 
     net::io_context& io0() noexcept { return *io_pool[0]; }
 
     // 私有成员桥（嵌套类可访问 Server 私有面；自由函数经由这些访问器）
     Auth& auth() noexcept { return *owner->auth_; }
+    ExternalIdentityDirectory& external_identities() noexcept {
+        return *owner->external_identities_;
+    }
+    ExternalReplayCache& external_replay() noexcept { return *owner->external_replay_; }
     identity::Shard& identity() noexcept { return *owner->identity_; }
     session::Host* host() noexcept { return owner->host_.has_value() ? &*owner->host_ : nullptr; }
     const ServerConfig& cfg() const noexcept { return owner->cfg_; }
@@ -2193,6 +2202,41 @@ bool commit_credentials(Server::Impl& impl, std::vector<api::CredentialRecord> r
     return true;
 }
 
+// Persist the external binding snapshot before publishing it in memory, mirroring
+// the credential store's write-ahead ordering.
+bool commit_external_identities(Server::Impl& impl,
+                                std::vector<api::ExternalIdentity> entries) {
+    if (!impl.cfg().external_identities_file.empty()) {
+        const auto saved = api::save_external_identity_file(
+            impl.cfg().external_identities_file, entries);
+        if (!saved.has_value()) {
+            OLY_LOG_ERROR(api, "external identity store write failed code={}",
+                          saved.error().code);
+            return false;
+        }
+    }
+    const auto replaced = impl.external_identities().replace_entries(std::move(entries));
+    if (!replaced.has_value()) {
+        OLY_LOG_ERROR(api, "external identity store replace failed code={}",
+                      replaced.error().code);
+        return false;
+    }
+    return true;
+}
+
+std::optional<api::ExternalIdentity> find_external_identity(
+    const api::ExternalIdentityDirectory& directory, const std::string_view issuer,
+    const std::string_view subject) {
+    return directory.find(issuer, subject);
+}
+
+bj::object external_identity_json(const api::ExternalIdentity& entry) {
+    return bj::object{{"issuer", entry.issuer},
+                      {"subject", entry.subject},
+                      {"principal_id", entry.principal.str()},
+                      {"bound_at_ms", entry.bound_at_ms}};
+}
+
 Result<void> mint_credential(Server::Impl& impl, const ContentId digest,
                              api::Credential credential) {
     const auto now_ms = credential.created_at_ms;
@@ -2423,6 +2467,83 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         }
         bj::object out = credential_json(record, now_ms);
         out["token"] = token;
+        return json_res(200, std::move(out));
+    }
+
+    // ── POST /v1/auth/external/exchange（外部身份断言兑换 API 令牌）──────────
+    // 断言为紧凑 JWS（HS256），由部署配置的受信任 issuer 共享密钥签名；不要求
+    // Bearer。校验通过后按 (issuer, subject) 绑定查找本服务主体并签发普通用户
+    // 令牌（与 /v1/auth/tokens 同一持久提交与容量语义），jti 一次性防重放。
+    if (req.method() == http::verb::post && seg.size() == 4 && seg[1] == "auth" &&
+        seg[2] == "external" && seg[3] == "exchange") {
+        const auto rejected = [&impl](const unsigned status, const std::string& code,
+                                      const std::string& message) {
+            impl.external_exchange_rejected_.fetch_add(1, std::memory_order_relaxed);
+            return err_res(status, code, message);
+        };
+        if (impl.cfg().external_issuers.empty()) {
+            return rejected(503, "auth.external_unconfigured",
+                            "external identity exchange is not configured");
+        }
+        auto body = body_object(req);
+        if (!body || !body->contains("assertion") || !(*body)["assertion"].is_string()) {
+            return rejected(400, "validation_failed", "assertion required");
+        }
+        const std::string assertion{(*body)["assertion"].as_string()};
+        std::uint64_t ttl_ms = 0;
+        if (!parse_token_ttl(*body, impl.cfg().api_token_ttl_ms, ttl_ms)) {
+            return rejected(400, "validation_failed", "ttl_ms is invalid");
+        }
+        const auto now_ms = impl.owner->api_epoch_ms();
+        const auto verified = api::verify_external_assertion(
+            assertion, impl.cfg().external_issuers, now_ms);
+        if (!verified.has_value()) {
+            return rejected(401, verified.error().code, verified.error().message);
+        }
+        const auto bound =
+            impl.external_identities().resolve(verified->issuer, verified->subject);
+        if (!bound.has_value()) {
+            return rejected(403, "auth.external_identity_unmapped",
+                            "external identity is not bound to a principal");
+        }
+        const auto* principal = impl.identity().snapshot()->principal(*bound);
+        if (principal == nullptr) {
+            return rejected(409, "auth.external_identity_pending",
+                            "bound principal is not provisioned yet");
+        }
+        if (principal->kind != domain::PrincipalKind::User) {
+            return rejected(403, "auth.external_identity_invalid",
+                            "bound principal is not a user");
+        }
+        const auto consumed = impl.external_replay().consume(
+            verified->issuer, verified->jti, verified->expires_at_ms, now_ms);
+        if (!consumed.has_value()) {
+            const unsigned status =
+                consumed.error().code == "external_assertion.replay_capacity" ? 429u : 401u;
+            return rejected(status, consumed.error().code, consumed.error().message);
+        }
+        const auto token = "tok-" + UlidFactory{}.next().str();
+        api::Credential credential;
+        credential.principal = *bound;
+        credential.kind = api::TokenKind::User;
+        credential.scopes = api::kScopeAll;
+        credential.created_at_ms = now_ms;
+        credential.expires_at_ms = token_expiry_ms(now_ms, ttl_ms);
+        const api::CredentialRecord record{api::Auth::digest_of(token), credential};
+        auto minted = mint_credential(impl, record.digest, credential);
+        if (!minted.has_value()) {
+            if (minted.error().code == "auth.credential_capacity") {
+                return rejected(429, "auth.credential_capacity",
+                                "credential store capacity reached");
+            }
+            return rejected(500, "auth.credential_persist_failed",
+                            "credential store write failed");
+        }
+        impl.external_exchange_ok_.fetch_add(1, std::memory_order_relaxed);
+        bj::object out = credential_json(record, now_ms);
+        out["token"] = token;
+        out["issuer"] = verified->issuer;
+        out["subject"] = verified->subject;
         return json_res(200, std::move(out));
     }
 
@@ -2662,6 +2783,157 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         bj::object out{{"digest", digest->str()}, {"revoked_at_ms", revoked_at},
                        {"already_revoked", already}};
         return json_res(200, std::move(out));
+    }
+
+    // ── 外部身份绑定管理（仅平台 Owner 人类令牌；不泄露 issuer 密钥）────────
+    if (seg.size() >= 4 && seg[1] == "auth" && seg[2] == "external" &&
+        seg[3] == "identities") {
+        if (cred->is_service() || !impl.owner->is_platform_owner(*actor)) {
+            return err_res(403, "forbidden", "external identity management is owner-only");
+        }
+        // GET /v1/auth/external/identities —— 有界绑定列表（按 issuer/subject 排序）。
+        if (req.method() == http::verb::get && seg.size() == 4) {
+            const auto entries = impl.external_identities().entries();
+            bj::array rows;
+            for (const auto& entry : entries) rows.push_back(external_identity_json(entry));
+            bj::object out{{"count", static_cast<std::uint64_t>(rows.size())},
+                           {"identities", std::move(rows)}};
+            return json_res(200, std::move(out));
+        }
+        // POST /v1/auth/external/identities —— 绑定既有主体或自动发放新人类主体。
+        if (req.method() == http::verb::post && seg.size() == 4) {
+            auto body = body_object(req);
+            if (!body || !body->contains("issuer") || !body->contains("subject") ||
+                !(*body)["issuer"].is_string() || !(*body)["subject"].is_string()) {
+                return err_res(400, "validation_failed",
+                               "issuer and subject strings required");
+            }
+            const std::string issuer{(*body)["issuer"].as_string()};
+            const std::string subject{(*body)["subject"].as_string()};
+            if (!api::valid_external_issuer(issuer)) {
+                return err_res(400, "external_identity.issuer_invalid",
+                               "issuer must be 1..256 visible ASCII characters");
+            }
+            if (!api::valid_external_subject(subject)) {
+                return err_res(400, "external_identity.subject_invalid",
+                               "subject must be 1..255 visible ASCII characters");
+            }
+            bool explicit_principal = false;
+            domain::PrincipalId pid{};
+            if (body->contains("principal_id")) {
+                if (!(*body)["principal_id"].is_string()) {
+                    return err_res(400, "validation_failed",
+                                   "principal_id must be a string");
+                }
+                const auto parsed =
+                    parse_pid(std::string{(*body)["principal_id"].as_string()});
+                if (!parsed || parsed->is_nil()) {
+                    return err_res(400, "validation_failed", "bad principal id");
+                }
+                pid = *parsed;
+                explicit_principal = true;
+            }
+            std::scoped_lock lk(impl.external_mu_);
+            if (const auto existing =
+                    find_external_identity(impl.external_identities(), issuer, subject);
+                existing.has_value()) {
+                if (explicit_principal && existing->principal != pid) {
+                    return err_res(409, "external_identity.conflict",
+                                   "external identity is bound to another principal");
+                }
+                bj::object out = external_identity_json(*existing);
+                out["created"] = false;
+                out["principal_created"] = false;
+                out["state"] = "bound";
+                return json_res(200, std::move(out));
+            }
+            bool principal_created = false;
+            if (explicit_principal) {
+                const auto* existing_principal = impl.identity().snapshot()->principal(pid);
+                if (existing_principal == nullptr) {
+                    return err_res(404, "not_found", "principal not found");
+                }
+                if (existing_principal->kind != domain::PrincipalKind::User) {
+                    return err_res(400, "external_identity.principal_invalid",
+                                   "bound principal must be a user");
+                }
+            } else {
+                if (impl.external_identities().size() >= api::kMaxExternalIdentities) {
+                    return err_res(429, "external_identity.capacity",
+                                   "external identity directory is full");
+                }
+                pid = PrincipalId::from_bytes(UlidFactory{}.next().bytes());
+                domain::Principal principal;
+                principal.id = pid;
+                principal.kind = domain::PrincipalKind::User;
+                principal.owner = *actor;
+                if (!impl.identity().post(identity::AddPrincipalCmd{principal})) {
+                    return err_res(429, "rate_limited", "identity shard busy");
+                }
+                principal_created = true;
+            }
+            const auto bound_at = impl.owner->api_epoch_ms();
+            auto entries = impl.external_identities().entries();
+            if (entries.size() >= api::kMaxExternalIdentities) {
+                return err_res(429, "external_identity.capacity",
+                               "external identity directory is full");
+            }
+            entries.push_back(api::ExternalIdentity{issuer, subject, pid, bound_at});
+            if (!commit_external_identities(impl, std::move(entries))) {
+                return err_res(500, "external_identity.persist_failed",
+                               "external identity store write failed");
+            }
+            bj::object out{{"issuer", issuer},
+                           {"subject", subject},
+                           {"principal_id", pid.str()},
+                           {"bound_at_ms", bound_at},
+                           {"created", true},
+                           {"principal_created", principal_created},
+                           {"state", principal_created ? "provisioning" : "bound"}};
+            return json_res(principal_created ? 202 : 200, std::move(out));
+        }
+        // POST /v1/auth/external/identities/revoke —— 解除绑定（既有令牌按 TTL/撤销）。
+        if (req.method() == http::verb::post && seg.size() == 5 && seg[4] == "revoke") {
+            auto body = body_object(req);
+            if (!body || !body->contains("issuer") || !body->contains("subject") ||
+                !(*body)["issuer"].is_string() || !(*body)["subject"].is_string()) {
+                return err_res(400, "validation_failed",
+                               "issuer and subject strings required");
+            }
+            const std::string issuer{(*body)["issuer"].as_string()};
+            const std::string subject{(*body)["subject"].as_string()};
+            if (!api::valid_external_issuer(issuer)) {
+                return err_res(400, "external_identity.issuer_invalid",
+                               "issuer must be 1..256 visible ASCII characters");
+            }
+            if (!api::valid_external_subject(subject)) {
+                return err_res(400, "external_identity.subject_invalid",
+                               "subject must be 1..255 visible ASCII characters");
+            }
+            std::scoped_lock lk(impl.external_mu_);
+            auto entries = impl.external_identities().entries();
+            const auto it = std::find_if(entries.begin(), entries.end(),
+                                         [&](const api::ExternalIdentity& entry) {
+                                             return entry.issuer == issuer &&
+                                                    entry.subject == subject;
+                                         });
+            if (it == entries.end()) {
+                return err_res(404, "external_identity.not_found",
+                               "external identity is not bound");
+            }
+            const api::ExternalIdentity removed = *it;
+            entries.erase(it);
+            if (!commit_external_identities(impl, std::move(entries))) {
+                return err_res(500, "external_identity.persist_failed",
+                               "external identity store write failed");
+            }
+            bj::object out{{"issuer", removed.issuer},
+                           {"subject", removed.subject},
+                           {"principal_id", removed.principal.str()},
+                           {"revoked", true}};
+            return json_res(200, std::move(out));
+        }
+        return err_res(404, "not_found", "unknown path");
     }
 
     // 独立诊断路由保持 Bearer + 平台 Owner + admin scope，不开放匿名管理面。
@@ -14750,6 +15022,15 @@ void install_server_metrics(Server& server, Server::Impl& impl) {
           [&server] { return static_cast<std::uint64_t>(server.credential_stats().expired); });
     gauge("oly_api_credentials_revoked", "API credentials revoked",
           [&server] { return static_cast<std::uint64_t>(server.credential_stats().revoked); });
+    // External identity federation (bindings and assertion exchange outcomes).
+    gauge("oly_api_external_identities", "External identity bindings registered",
+          [&server] { return static_cast<std::uint64_t>(server.external_identity_count()); });
+    counter("oly_auth_external_exchange_succeeded_total",
+            "External assertions exchanged for user tokens",
+            [&server] { return server.exchange_succeeded(); });
+    counter("oly_auth_external_exchange_rejected_total",
+            "External assertion exchanges rejected",
+            [&server] { return server.exchange_rejected(); });
 
     // Archive tier progress (0 when disabled).
     gauge("oly_tier_enabled", "1 when the archive tier is assembled",
@@ -14910,6 +15191,32 @@ Result<std::unique_ptr<Server>> Server::create(const ServerConfig cfg) {
             if (!created.has_value()) return unexpected(created.error());
         }
         s->auth_->replace_records(*loaded);
+    }
+    // External identity bindings: trusted issuer config is validated at the library
+    // boundary; a corrupt or unwritable binding snapshot fails closed at startup.
+    {
+        const auto checked = api::validate_external_issuers(cfg.external_issuers);
+        if (!checked.has_value()) return unexpected(checked.error());
+        s->external_identities_ = std::make_unique<api::ExternalIdentityDirectory>();
+        s->external_replay_ = std::make_unique<api::ExternalReplayCache>();
+        if (!cfg.external_identities_file.empty()) {
+            auto loaded = api::load_external_identity_file(cfg.external_identities_file);
+            if (!loaded.has_value()) return unexpected(loaded.error());
+            std::error_code exists_ec;
+            const bool exists = std::filesystem::exists(cfg.external_identities_file, exists_ec);
+            if (exists_ec) {
+                return unexpected(err("external_identity.unreadable",
+                                      "identity store cannot be inspected"));
+            }
+            if (!exists) {
+                auto created = api::save_external_identity_file(
+                    cfg.external_identities_file, {});
+                if (!created.has_value()) return unexpected(created.error());
+            }
+            auto replaced =
+                s->external_identities_->replace_entries(std::move(*loaded));
+            if (!replaced.has_value()) return unexpected(replaced.error());
+        }
     }
     // 运行期与网关在同一不可变快照中初始化，revision 从 0 开始。
     {
@@ -15888,6 +16195,19 @@ uint64_t Server::api_epoch_ms() const noexcept {
 
 CredentialStats Server::credential_stats() const {
     return auth_ != nullptr ? auth_->stats(api_epoch_ms()) : CredentialStats{};
+}
+
+std::size_t Server::external_identity_count() const noexcept {
+    return external_identities_ != nullptr ? external_identities_->size() : 0;
+}
+
+std::uint64_t Server::exchange_succeeded() const noexcept {
+    return impl_ != nullptr ? impl_->external_exchange_ok_.load(std::memory_order_relaxed) : 0;
+}
+
+std::uint64_t Server::exchange_rejected() const noexcept {
+    return impl_ != nullptr ? impl_->external_exchange_rejected_.load(std::memory_order_relaxed)
+                            : 0;
 }
 
 std::optional<rpc::TcpStats> Server::rpc_stats() const noexcept {
