@@ -463,6 +463,7 @@ TEST_CASE("Autonomy executor closes tick-model-timeline-cursor loop with prior c
     const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
     auto service = env.make_service(info.partition);
     CHECK(service->text_tasks_enabled());
+    env.resume(service, session);  // model execution requires explicit opt-in
     env.inject(service, session, "directive-alpha");
 
     SequentialModel model;
@@ -545,11 +546,12 @@ TEST_CASE("Autonomy worker holds paused turns, skips missing streams and resumes
     if (!pg) SKIP("OLY_PG_DSN is not set; autonomy worker integration skipped");
     LoopFixture env(*pg);
 
-    // Paused session with a granted pending turn (manual tick then pause).
+    // Paused session with a granted pending turn (explicit resume, tick, then pause).
     auto paused_info = env.seed_backed_session(0);
     const SessionId paused_session = SessionId::from_bytes(paused_info.stream.stream.bytes());
     auto service = env.make_service();  // no task worker needed; we inspect task rows only
     env.inject(service, paused_session, "directive-hold");
+    env.resume(service, paused_session);
     {
         cell_svc::TickDirectorCommand tick;
         tick.scope = env.scope();
@@ -562,8 +564,9 @@ TEST_CASE("Autonomy worker holds paused turns, skips missing streams and resumes
     }
     env.pause(service, paused_session);
 
-    // Missing-stream lineage session is running by default.
+    // Even an explicitly enabled session with no matching Cell stream is skipped safely.
     const SessionId unbacked_session = env.seed_unbacked_session(0);
+    env.resume(service, unbacked_session);
 
     app::AutonomyWorker executor(service, worker_options(env, 2));
     for (int sweep = 0; sweep < 4; ++sweep) {
@@ -613,6 +616,7 @@ TEST_CASE("Autonomy worker retries cancelled steps, parks without consuming and 
     auto info = env.seed_backed_session(0);
     const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
     auto service = env.make_service(info.partition);
+    env.resume(service, session);  // explicitly enable autonomous model work
     env.inject(service, session, "hold-for-recovery");
 
     app::AutonomyWorker executor(service, worker_options(env, 1));  // 1 turn per beat

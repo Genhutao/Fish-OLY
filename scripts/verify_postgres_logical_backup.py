@@ -335,6 +335,7 @@ def verify(conn, tools, report):
             [34, '0034_legacy_backlog_drain'] not in expected or
             [35, '0035_partition_share_lock'] not in expected or
             [36, '0036_director_autonomy'] not in expected or
+            [37, '0037_director_autonomy_default_pause'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

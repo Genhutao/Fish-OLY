@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-25。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.34 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-26。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.35 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -77,7 +77,7 @@ F5 已实现纯领域 `src/timeline`（强类型切点/pin ID、确定性 ID 与
 本切片为持久会话谱系增加权威导演控制面，补齐 F5 之后的“导演暂停/恢复/单步/调速/注入/召回”持久命令与读面；不新建 Cell 流、不改写会话事实流和时间线协议、不引入外部效果执行器。决策与接口契约见 07 §8.1.8（`D-DIR-1..4`），路线见 08。
 
 - 新增 `src/director` 纯领域（`Oly::core`+`Oly::cell`+`Oly::world`+`Oly::timeline`）与 `src/director_pg` PostgreSQL 适配器；新增迁移 `schema/0023_director.sql`（4 张权威表 + 10 个触发器，要求迁移 22），仅新增版本不改写历史迁移。
-- 导演作用域固定为 `(tenant, world, session)` 并绑定既有 `lineage_sessions`：状态 `running`/`paused_autonomy`/`paused_full`（仅暂停态可 `step` 1..16、`paused_autonomy→paused_full` 单向升级、`paused_full→paused_autonomy` 非法、`resume` 回 `running`），Q16.16 倍率 `0.25..16`（默认 1.0）；未初始化会话读面返回规范默认视图（`initialized=false`、`revision=0`、`running`、65536、时间戳 null）且不物化行，首次写才建行（`revision=1`）；修订/计数有 signed int64 上界，溢出返回 `director.revision_exhausted`/`director.amount_overflow`。
+- 导演作用域固定为 `(tenant, world, session)` 并绑定既有 `lineage_sessions`：状态 `running`/`paused_autonomy`/`paused_full`（仅暂停态可 `step` 1..16、`paused_autonomy→paused_full` 单向升级、`paused_full→paused_autonomy` 非法、`resume` 回 `running`），Q16.16 倍率 `0.25..16`（默认 1.0）；未初始化会话读面返回规范默认视图（`initialized=false`、`revision=0`、`paused_autonomy`、65536、时间戳 null）且不物化行；只有显式授权 `resume` 才使新会话进入 running，既有持久 running 行不改写；修订/计数有 signed int64 上界，溢出返回 `director.revision_exhausted`/`director.amount_overflow`。
 - 注入按每会话 `injection_seq` 从 1 追加（UTF-8 ≤16 KiB、拒绝 NUL/C0 控制字符（TAB/LF/CR 除外）与 DEL、`narration`/`ambient`）；召回按 `(scope, session, target_seq)` 唯一标记已提交前缀（`target_seq ≤ committed_seq`，未来目标 `director.target_not_committed`，重复 `director.already_recalled`，`reason` 可空 printable ASCII ≤256），二者不可变追加、不删事实、不改水位；读面按键集分页（`limit` 1..256、默认 64、`after_seq` 独占游标、`truncated`）。
 - 世界权限模型新增 `perm_director = bit14`：导演写要求 `perm_director`、读要求 `perm_read_world`（owner 隐式全权，非 owner 按未撤销未过期授权联合固定角色 revision 计算，撤销即时生效）；世界 `frozen`/`archived` 拒写（`director.lifecycle_denied`）但保留读取；封存（sealed）时间线会话拒绝全部导演写（`director.session_sealed`）但状态/注入/召回与命令重放可审计读取。
 - 六类命令 `director.pause/resume/step/set_rate/inject/recall` 复用 `CommandKey` + 规范摘要 + 幂等回执 + `UnknownCommit`：resource 位使用按 `(tenant, world)` 域分离派生的 `director_control_resource`（非 Cell 流，不写流头/事实/ACL 镜像）；注入/召回 ID 由完整 `CommandKey` 域分离 SHA-256 前 16 字节派生；同命令同摘要重放返回当前 head + 原证据并 `replayed=true`，异摘要 `director.identity_conflict`，COMMIT 无确定回复 `director.commit_unknown` 由服务层映射 `cell::UnknownCommit`；事务锁序世界 `FOR SHARE` → 回执 → 会话 `FOR UPDATE` → 状态/注入/召回/回执。
@@ -596,7 +596,17 @@ schema10 新增唯一 activation、独立显式 activate/lookup/install/confirm 
 
 候选扫描复用一次 OLYB 编码得到引用和字节数。OLYC v2 的前驱与后继 ID、摘要均须分别不同。准备阶段拒绝新任务只安装其自身的结果，避免同一轮额外重试其他待确认项。没有新增吞吐量或延迟基准。首次编译发现 fake 返回值默认构造失败（MSVC C2512），改为显式构造未提交结果。
 
+## 2026-12-26 F5+ 新会话自治默认暂停
+
+F5++++++ 的执行器已经把纯文本任务接成模型执行闭环，但旧的 director 未初始化默认值是 `running`：配置一个世界级自治 worker 后，新建的 active session 可在管理员尚未显式启用时产生模型请求与费用。沿用现有 DirectorState 与 `director.resume|pause` 单一控制权威收敛该产品默认，而不是新增 activation API/第二状态表或跨库 saga。
+
+- **产品语义。** 未初始化 director state 统一默认 `paused_autonomy`（`initialized=false`/revision 0/默认 rate/零计数/无时间戳，读取不物化）；仅现有、授权且持久提交的 `resume` 使 session 成为 `running` 并供 `AutonomyWorker` 消费。注入、调速、读取、部署 worker 均不自动启动自治。对已提交 running 的行不作改写，旧实例升级不改变已有授权；pause 仍阻止后续 tick/步骤，不取消已受理任务，worker 按原回执继续核对。
+- **数据一致性。** schema `0037_director_autonomy_default_pause` 只把 PostgreSQL `director_states.mode` 列 default 改为 `paused_autonomy`，无 UPDATE/backfill、无新表/触发器；领域构造、canonical state validation、缺行读面与缺行 tick 计算同步改为同一默认。`PostgresDirectorStore::open`、最小权限运行角色与逻辑备份校验提升到迁移 37；Director 表数和权限集合不变；所有 fixture/CLI/双角色迁移计数同步。
+- **测试覆盖。** 真实 PG 默认列 default 检查、未初始化读不物化、tick 返回 paused/零 turns、resume 后 tick 正常、HTTP pause/resume 与显式启用、批量 pause/step 从显式运行态开始；自治真实模型闭环测试在受控预配后显式 resume，未 resume 时无 task/模型调用，缺流的显式运行 session 仍按既有规则 skip。完整 Release CTest **18/18**（199.47 s，`oly.pg` 124.79 s；三项 PG DSN 显式指向专用 loopback 库）；运行角色真实 PG 7/7，逻辑备份恢复 9/9（含迁移 1–37 与 schema/全表行/sequence 比对，归档 495,283 字节），`test_provision_cli.py` 1/1，真实双角色 production deployment 3/3（迁移 1..37 + `oly-server`/`oly-task-worker`/`oly-supervisor` 与 loopback model），全树 Release build 收敛。
+
 ## 最新验证
+
+- **F5+ 新会话自治默认暂停（schema 0037）。** 迁移 0037 仅改变 `director_states.mode` 默认值，既有记录不改写；领域缺行状态与 PG 缺行 tick/查询默认均为 `paused_autonomy`，worker 未经显式 resume 不产生模型受理。定向 `[director]~[integration]` + 真实 PG Director/HTTP + `[integration][cell_pg][autonomy]` 合计 54 个用例/10318 条断言通过（包含显式 resume 后真实 TaskStorageWorker + 回环模型闭环、pause/恢复、批量原子控制、回执/权限与重启证据）；运行角色真实 PG 7/7，逻辑备份恢复 9/9（迁移 1–37，包含归档/全表/schema/sequence 对比），`test_provision_cli.py` 1/1，双角色 production deployment 3/3；完整 Release CTest 18/18（199.47 s，`oly.pg` 124.79 s），全树 Release build 收敛。
 
 - **F5++++++ 导演自治执行闭环（迁移 0036）。** 纯领域离线部分 6/73；真实 PG 存储/服务与 HTTP `[integration][autonomy]` 合计 8 个用例/2495 条断言全部通过（含真实 `TaskStorageWorker` + 回环 OpenAI HTTP 模型的双步模型上下文回灌闭环、暂停保持与恢复、缺流会话跳过不降级、三次取消重试驻留不消费游标/注入后显式 retry 单次恢复）；既有 `[integration][director]` 24/8124 与 `[gate]` 7/4583 通过；运行角色 7/7、发放 CLI 1/1、逻辑恢复 9/9（迁移 1–36）、双角色部署 3/3（迁移 1..36）；真实 `oly-server` 自治严格配置拒绝（5 例退出 2）与启用后 live/ready 200、指标导出、无预算失配、无密钥泄露及优雅停机 0 验证通过。完整 Release CTest **18/18**（总耗时 156.97 s，`oly.pg` 134.20 s，0 失败）。N2–N5 仍未完成，工具调用循环、多实例分片租约与跨 Cell 搬迁不在本切片范围。
 

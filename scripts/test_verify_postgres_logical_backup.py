@@ -55,6 +55,7 @@ EXPECTED_MIGRATIONS = [
     [34, '0034_legacy_backlog_drain'],
     [35, '0035_partition_share_lock'],
     [36, '0036_director_autonomy'],
+    [37, '0037_director_autonomy_default_pause'],
 ]
 
 

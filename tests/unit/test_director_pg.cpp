@@ -558,8 +558,12 @@ TEST_CASE("Director PG gates schema 0029 and serves canonical default state",
         "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 29 "
         "AND candidate = '0029_director_batches'") == 1);
     CHECK(world_pg::count_rows(pg->conn,
-        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 36 "
-        "AND candidate = '0036_director_autonomy'") == 1);
+        "SELECT count(*) FROM oly_cell.schema_migrations WHERE version = 37 "
+        "AND candidate = '0037_director_autonomy_default_pause'") == 1);
+    CHECK(cell_pg::text(cell_pg::sql(pg->conn,
+        "SELECT column_default FROM information_schema.columns "
+        "WHERE table_schema='oly_cell' AND table_name='director_states' "
+        "AND column_name='mode'"), 0, 0) == "'paused_autonomy'::text");
     CHECK(world_pg::count_rows(pg->conn,
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'oly_cell' AND c.relname IN ('director_states',"
@@ -586,7 +590,7 @@ TEST_CASE("Director PG gates schema 0029 and serves canonical default state",
     auto state = h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
     REQUIRE(state.has_value());
     CHECK_FALSE(state->initialized);
-    CHECK(state->mode == DirectorMode::running);
+    CHECK(state->mode == DirectorMode::paused_autonomy);
     CHECK(state->rate_q16 == director_default_rate_q16);
     CHECK(state->steps_issued == 0);
     CHECK(state->injections_total == 0);
@@ -718,11 +722,13 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
 
     const auto pause = h.pause_request(fixture.scope, session, fixture.owner,
                                        DirectorMode::paused_autonomy);
+    REQUIRE(h.store->resume(h.resume_request(fixture.scope, session, fixture.owner))
+                .has_value());
     auto paused = h.store->pause(pause);
     REQUIRE(paused.has_value());
     CHECK_FALSE(paused->replayed);
     CHECK(paused->state.mode == DirectorMode::paused_autonomy);
-    CHECK(paused->state.revision == 1);
+    CHECK(paused->state.revision == 2);
     CHECK(paused->state.initialized);
     REQUIRE(paused->state.created_at_ms.has_value());
     REQUIRE(paused->state.updated_at_ms.has_value());
@@ -746,7 +752,7 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
     CHECK_FALSE(stepped->replayed);
     CHECK(stepped->state.steps_issued == 2);
     CHECK(stepped->state.mode == DirectorMode::paused_autonomy);
-    CHECK(stepped->state.revision == 2);
+    CHECK(stepped->state.revision == 3);
     check_error(h.store->step(h.step_request(fixture.scope, session, fixture.owner, 17)),
                 "director.invalid_step");
     check_error(h.store->step(h.step_request(fixture.scope, session, fixture.owner, 0)),
@@ -756,7 +762,7 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
                                                     DirectorMode::paused_full));
     REQUIRE(escalated.has_value());
     CHECK(escalated->state.mode == DirectorMode::paused_full);
-    CHECK(escalated->state.revision == 3);
+    CHECK(escalated->state.revision == 4);
     check_error(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
                                                DirectorMode::paused_full)),
                 "director.state_conflict");
@@ -769,14 +775,14 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
     REQUIRE(late_step_replay.has_value());
     CHECK(late_step_replay->replayed);
     CHECK(late_step_replay->state.steps_issued == 2);
-    CHECK(late_step_replay->state.revision == 3);
+    CHECK(late_step_replay->state.revision == 4);
     CHECK(late_step_replay->state.mode == DirectorMode::paused_full);
 
     const auto resume = h.resume_request(fixture.scope, session, fixture.owner);
     auto resumed = h.store->resume(resume);
     REQUIRE(resumed.has_value());
     CHECK(resumed->state.mode == DirectorMode::running);
-    CHECK(resumed->state.revision == 4);
+    CHECK(resumed->state.revision == 5);
     check_error(h.store->resume(h.resume_request(fixture.scope, session, fixture.owner)),
                 "director.state_conflict");
     check_error(h.store->step(h.step_request(fixture.scope, session, fixture.owner, 1)),
@@ -787,7 +793,7 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
     REQUIRE(rated.has_value());
     CHECK(rated->state.rate_q16 == 32768);
     CHECK(rated->state.mode == DirectorMode::running);
-    CHECK(rated->state.revision == 5);
+    CHECK(rated->state.revision == 6);
     check_error(h.store->set_rate(
                     h.rate_request(fixture.scope, session, fixture.owner, 32768)),
                 "director.state_conflict");
@@ -795,7 +801,7 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
         h.rate_request(fixture.scope, session, fixture.owner, 1048576));
     REQUIRE(rated_again.has_value());
     CHECK(rated_again->state.rate_q16 == 1048576);
-    CHECK(rated_again->state.revision == 6);
+    CHECK(rated_again->state.revision == 7);
     CHECK(rated_again->state.steps_issued == 2);
 
     // Same command id with a different canonical request is an identity conflict.
@@ -810,7 +816,7 @@ TEST_CASE("Director PG pause/resume/step/rate lifecycle replays and conflicts",
 
     // A failed/conflicting command never creates a receipt or a state row elsewhere.
     CHECK(count_director_rows(*pg, fixture.scope, "director_states") == 1);
-    CHECK(count_director_rows(*pg, fixture.scope, "director_commands") == 6);
+    CHECK(count_director_rows(*pg, fixture.scope, "director_commands") == 7);
 
     // A fresh session starts from canonical defaults and can pause directly to full.
     auto direct_full = h.store->pause(h.pause_request(fixture.scope, other_session,
@@ -1042,7 +1048,7 @@ TEST_CASE("Director PG rejects writes on sealed branches but keeps audit and rep
                                                            fixture.owner));
     REQUIRE(sealed_state.has_value());
     CHECK_FALSE(sealed_state->initialized);
-    CHECK(sealed_state->mode == DirectorMode::running);
+    CHECK(sealed_state->mode == DirectorMode::paused_autonomy);
 
     // A branch that had director state before sealing keeps its readable audit head and
     // a previously committed command still replays without repeating effects.
@@ -1067,6 +1073,8 @@ TEST_CASE("Director PG rejects writes on sealed branches but keeps audit and rep
     }
     const auto pause_branch = h.pause_request(fixture2.scope, branch2, fixture2.owner,
                                               DirectorMode::paused_autonomy);
+    REQUIRE(h.store->resume(h.resume_request(fixture2.scope, branch2, fixture2.owner))
+                .has_value());
     auto branch_paused = h.store->pause(pause_branch);
     REQUIRE(branch_paused.has_value());
     const auto inject_branch = h.inject_request(fixture2.scope, branch2, fixture2.owner,
@@ -1092,7 +1100,7 @@ TEST_CASE("Director PG rejects writes on sealed branches but keeps audit and rep
     CHECK(audit_state->initialized);
     CHECK(audit_state->mode == DirectorMode::paused_autonomy);
     CHECK(audit_state->injections_total == 1);
-    CHECK(audit_state->revision == 2);
+    CHECK(audit_state->revision == 3);
     auto audit_injections = h.store->list_injections(
         h.injections_request(fixture2.scope, branch2, fixture2.owner));
     REQUIRE(audit_injections.has_value());
@@ -1102,7 +1110,7 @@ TEST_CASE("Director PG rejects writes on sealed branches but keeps audit and rep
     REQUIRE(replayed.has_value());
     CHECK(replayed->replayed);
     CHECK(replayed->injection.text == "mist");
-    CHECK(replayed->state.revision == 2);
+    CHECK(replayed->state.revision == 3);
 }
 
 TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
@@ -1115,6 +1123,8 @@ TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
 
     const auto pause = h.pause_request(fixture.scope, session, fixture.owner,
                                        DirectorMode::paused_autonomy);
+    REQUIRE(h.store->resume(h.resume_request(fixture.scope, session, fixture.owner))
+                .has_value());
     REQUIRE(h.store->pause(pause).has_value());
     const auto inject = h.inject_request(fixture.scope, session, fixture.owner,
                                          DirectorInjectionKind::narration, "persisted");
@@ -1131,7 +1141,7 @@ TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
     CHECK(state->mode == DirectorMode::paused_autonomy);
     CHECK(state->injections_total == 1);
     CHECK(state->recalls_total == 1);
-    CHECK(state->revision == 3);
+    CHECK(state->revision == 4);
     auto replayed_inject = h.store->inject(inject);
     REQUIRE(replayed_inject.has_value());
     CHECK(replayed_inject->replayed);
@@ -1143,7 +1153,7 @@ TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
     auto replayed_pause = h.store->pause(pause);
     REQUIRE(replayed_pause.has_value());
     CHECK(replayed_pause->replayed);
-    CHECK(replayed_pause->state.revision == 3);
+    CHECK(replayed_pause->state.revision == 4);
 
     // Direct SQL tampering is rejected by triggers.
     world_pg::expect_sql_error(pg->conn,
@@ -1283,7 +1293,7 @@ TEST_CASE("Director PG replays across restart and rejects direct SQL tampering",
     auto final_state =
         h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
     REQUIRE(final_state.has_value());
-    CHECK(final_state->revision == 3);
+    CHECK(final_state->revision == 4);
     CHECK(h.store->list_injections(h.injections_request(fixture.scope, session,
                                                         fixture.owner))
               .value()
@@ -1341,7 +1351,7 @@ TEST_CASE("Director PG serializes concurrent writes on the session head",
 
     // Two concurrent steps on a paused head both apply; no lost increment or revision.
     REQUIRE(h.store->pause(h.pause_request(fixture.scope, session, fixture.owner,
-                                           DirectorMode::paused_autonomy))
+                                           DirectorMode::paused_full))
                 .has_value());
     auto step_a = h.step_request(fixture.scope, session, fixture.owner, 1);
     auto step_b = h.step_request(fixture.scope, session, fixture.owner, 2);
@@ -1368,7 +1378,7 @@ TEST_CASE("Director PG serializes concurrent writes on the session head",
         h.store->get_state(h.state_request(fixture.scope, session, fixture.owner));
     REQUIRE(final_state.has_value());
     CHECK(final_state->steps_issued == 3);
-    // pause (1) + inject A + inject B (2,3) + two steps (4,5)
+    // inject A + inject B + pause + two steps
     CHECK(final_state->revision == 5);
 }
 
@@ -1387,6 +1397,12 @@ TEST_CASE("Director PG appends bounded turn intents with replay, conflict and pa
         "SELECT count(*) FROM (VALUES ('oly_cell.director_turns'), "
         "('oly_cell.director_turn_commands')) AS expected(name) "
         "WHERE to_regclass(expected.name) IS NOT NULL") == 2);
+
+    // A fresh session is safely paused. Explicit resume is required before a tick can
+    // grant autonomous work.
+    auto resumed = h.store->resume(h.resume_request(fixture.scope, session, fixture.owner));
+    REQUIRE(resumed.has_value());
+    CHECK(resumed->state.mode == DirectorMode::running);
 
     // Running director at default 1.0 rate, one beat -> one autonomous turn, zero fraction.
     auto first_request = h.tick_request(fixture.scope, session, fixture.owner, 1);
@@ -1734,6 +1750,12 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
     const auto session_c = h.register_root(fixture.scope, fixture.owner, 3);
     const auto outsider = h.new_id<PrincipalId>();
 
+    REQUIRE(h.store->resume(h.resume_request(fixture.scope, session_a, fixture.owner))
+                .has_value());
+    REQUIRE(h.store->resume(h.resume_request(fixture.scope, session_b, fixture.owner))
+                .has_value());
+    REQUIRE(h.store->resume(h.resume_request(fixture.scope, session_c, fixture.owner))
+                .has_value());
     auto pause_result = h.store->batch(h.batch_request(
         fixture.scope, DirectorBatchAction::pause, {session_b, session_a},
         fixture.owner, DirectorMode::paused_autonomy));
@@ -1764,7 +1786,7 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
         CHECK(item.state.session == item.session);
         CHECK(item.state.initialized);
         CHECK(item.state.mode == DirectorMode::paused_autonomy);
-        CHECK(item.state.revision == 1);
+        CHECK(item.state.revision == 2);
         CHECK(item.state.rate_q16 == director_default_rate_q16);
         CHECK(item.state.created_at_ms.has_value());
         CHECK(item.state.updated_at_ms.has_value());
@@ -1777,12 +1799,13 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
         REQUIRE(state.has_value());
         CHECK(state->initialized);
         CHECK(state->mode == DirectorMode::paused_autonomy);
-        CHECK(state->revision == 1);
+        CHECK(state->revision == 2);
     }
     auto unbatched_c = h.store->get_state(
         h.state_request(fixture.scope, session_c, fixture.owner));
     REQUIRE(unbatched_c.has_value());
-    CHECK_FALSE(unbatched_c->initialized);
+    CHECK(unbatched_c->initialized);
+    CHECK(unbatched_c->mode == DirectorMode::running);
 
     // Exact replay returns the original immutable evidence without repeating writes.
     BatchDirectorRequest exact_replay;
@@ -1813,11 +1836,12 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
     auto after_fail_a = h.store->get_state(
         h.state_request(fixture.scope, session_a, fixture.owner));
     REQUIRE(after_fail_a.has_value());
-    CHECK(after_fail_a->revision == 1);
+    CHECK(after_fail_a->revision == 2);
     auto after_fail_c = h.store->get_state(
         h.state_request(fixture.scope, session_c, fixture.owner));
     REQUIRE(after_fail_c.has_value());
-    CHECK_FALSE(after_fail_c->initialized);
+    CHECK(after_fail_c->initialized);
+    CHECK(after_fail_c->mode == DirectorMode::running);
 
     auto step_result = h.store->batch(h.batch_request(
         fixture.scope, DirectorBatchAction::step, {session_a, session_b},
@@ -1830,7 +1854,7 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
     for (const auto& item : step_result->items) {
         CHECK(item.state.mode == DirectorMode::paused_autonomy);
         CHECK(item.state.steps_issued == 3);
-        CHECK(item.state.revision == 2);
+        CHECK(item.state.revision == 3);
     }
 
     auto pause_full_result = h.store->batch(h.batch_request(
@@ -1840,7 +1864,7 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
     CHECK(pause_full_result->batch.mode == DirectorMode::paused_full);
     for (const auto& item : pause_full_result->items) {
         CHECK(item.state.mode == DirectorMode::paused_full);
-        CHECK(item.state.revision == 3);
+        CHECK(item.state.revision == 4);
         CHECK(item.state.steps_issued == 3);
     }
 
@@ -1852,7 +1876,7 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
     REQUIRE(resume_result->items.size() == 1);
     CHECK(resume_result->items[0].session == session_b);
     CHECK(resume_result->items[0].state.mode == DirectorMode::running);
-    CHECK(resume_result->items[0].state.revision == 4);
+    CHECK(resume_result->items[0].state.revision == 5);
 
     // One running target fails the step; the paused target is not partially advanced.
     auto step_fail_running = h.store->batch(h.batch_request(
@@ -1862,7 +1886,7 @@ TEST_CASE("Director PG runs atomic bounded batch control and audits snapshots",
     auto state_a_after = h.store->get_state(
         h.state_request(fixture.scope, session_a, fixture.owner));
     REQUIRE(state_a_after.has_value());
-    CHECK(state_a_after->revision == 3);
+    CHECK(state_a_after->revision == 4);
     CHECK(state_a_after->mode == DirectorMode::paused_full);
 
     const auto missing_session = h.new_id<SessionId>();

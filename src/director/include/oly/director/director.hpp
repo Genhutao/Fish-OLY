@@ -63,12 +63,13 @@ struct DirectorScope {
 };
 
 // No row exists until the first successful mutation: `initialized=false` with revision
-// 0, running mode, default rate, zero counters and absent timestamps is the canonical
-// pre-command view and is never materialized by a read.
+// 0, paused_autonomy mode, default rate, zero counters and absent timestamps is the
+// canonical pre-command view and is never materialized by a read. Autonomous execution
+// is opt-in: a session must receive an explicit resume command before a worker may act.
 struct DirectorState {
     DirectorScope scope;
     SessionId session;
-    DirectorMode mode{DirectorMode::running};
+    DirectorMode mode{DirectorMode::paused_autonomy};
     std::uint32_t rate_q16{director_default_rate_q16};
     std::uint64_t steps_issued{};
     std::uint64_t injections_total{};

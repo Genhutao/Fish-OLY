@@ -359,7 +359,7 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
     {
         const auto& director = director_of(state_body);
         CHECK(jstr(director.at("session")) == session.str());
-        CHECK(jstr(director.at("mode")) == "running");
+        CHECK(jstr(director.at("mode")) == "paused_autonomy");
         CHECK(number(director.at("rate_q16")) == 65536);
         CHECK(real(director.at("rate")) == 1.0);
         CHECK(number(director.at("steps_issued")) == 0);
@@ -398,7 +398,15 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
     require_error(api.get(api.director_path(session), "db-read"), 403,
                   "director.permission_denied");
 
-    // pause(autonomy) creates revision 1; replay returns replayed=true and same effect.
+    // Explicitly resume before allowing autonomous execution; pause then disables it.
+    const auto initial_resume_body =
+        DirectorApiFixture::command_body(pg->next_id<CommandId>());
+    auto initial_resume = body_at(api.post(api.director_path(session, "resume"),
+                                           initial_resume_body, "da-admin"), 200);
+    CHECK(jstr(effect_of(initial_resume).at("mode")) == "running");
+    CHECK(number(effect_of(initial_resume).at("revision")) == 1);
+
+    // pause(autonomy) creates revision 2; replay returns replayed=true and same effect.
     const CommandId pause_cmd = pg->next_id<CommandId>();
     const auto pause_body = DirectorApiFixture::pause_body("autonomy", pause_cmd);
     auto paused = body_at(api.post(api.director_path(session, "pause"), pause_body,
@@ -407,7 +415,7 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
     CHECK(jstr(paused.at("state")) == "paused");
     CHECK_FALSE(paused.at("replayed").as_bool());
     CHECK(jstr(effect_of(paused).at("mode")) == "paused_autonomy");
-    CHECK(number(effect_of(paused).at("revision")) == 1);
+    CHECK(number(effect_of(paused).at("revision")) == 2);
     CHECK(effect_of(paused).at("initialized").as_bool());
     CHECK(number(effect_of(paused).at("created_at_ms")) > 0);
     CHECK(number(effect_of(paused).at("updated_at_ms")) >=
@@ -433,7 +441,7 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
     CHECK(jstr(stepped.at("state")) == "stepped");
     CHECK(jstr(effect_of(stepped).at("mode")) == "paused_autonomy");
     CHECK(number(effect_of(stepped).at("steps_issued")) == 2);
-    CHECK(number(effect_of(stepped).at("revision")) == 2);
+    CHECK(number(effect_of(stepped).at("revision")) == 3);
     require_error(api.post(api.director_path(session, "step"),
                            DirectorApiFixture::step_body(0, pg->next_id<CommandId>()),
                            "da-admin"),
@@ -459,7 +467,7 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
     CHECK(jstr(rated.at("state")) == "rate_set");
     CHECK(number(effect_of(rated).at("rate_q16")) == 32768);
     CHECK(real(effect_of(rated).at("rate")) == 0.5);
-    CHECK(number(effect_of(rated).at("revision")) == 3);
+    CHECK(number(effect_of(rated).at("revision")) == 4);
     auto rated_int = body_at(api.post(api.director_path(session, "rate"),
                                       DirectorApiFixture::rate_body(2, pg->next_id<CommandId>()),
                                       "da-admin"),
@@ -487,14 +495,14 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
                                    "da-admin"),
                           200);
     CHECK(jstr(effect_of(frozen).at("mode")) == "paused_full");
-    CHECK(number(effect_of(frozen).at("revision")) == 5);
+    CHECK(number(effect_of(frozen).at("revision")) == 6);
     CHECK(number(effect_of(frozen).at("steps_issued")) == 2);
     auto late_step_replay =
         body_at(api.post(api.director_path(session, "step"), step_body, "da-admin"), 200);
     CHECK(late_step_replay.at("replayed").as_bool());
     CHECK(jstr(effect_of(late_step_replay).at("mode")) == "paused_full");
     CHECK(number(effect_of(late_step_replay).at("steps_issued")) == 2);
-    CHECK(number(effect_of(late_step_replay).at("revision")) == 5);
+    CHECK(number(effect_of(late_step_replay).at("revision")) == 6);
     require_error(api.post(api.director_path(session, "pause"),
                            DirectorApiFixture::pause_body("full", pg->next_id<CommandId>()),
                            "da-admin"),
@@ -517,7 +525,7 @@ TEST_CASE("Director HTTP control flow: pause, step, rate, resume, replay and err
                            200);
     CHECK(jstr(resumed.at("state")) == "resumed");
     CHECK(jstr(effect_of(resumed).at("mode")) == "running");
-    CHECK(number(effect_of(resumed).at("revision")) == 6);
+    CHECK(number(effect_of(resumed).at("revision")) == 7);
     require_error(api.post(api.director_path(session, "resume"),
                            DirectorApiFixture::command_body(pg->next_id<CommandId>()),
                            "da-admin"),
@@ -791,6 +799,9 @@ TEST_CASE("Director HTTP sealed sessions, restart replay and lifecycle gating",
     }
 
     // Persist state/directives, then restart the server and both authorities.
+    REQUIRE(api.post(api.director_path(session, "resume"),
+                     DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                     "da-admin").result_int() == 200);
     const CommandId pause_cmd = pg->next_id<CommandId>();
     const auto pause_body = DirectorApiFixture::pause_body("autonomy", pause_cmd);
     REQUIRE(api.post(api.director_path(session, "pause"), pause_body, "da-admin")
@@ -815,7 +826,7 @@ TEST_CASE("Director HTTP sealed sessions, restart replay and lifecycle gating",
     CHECK(jstr(director.at("mode")) == "paused_autonomy");
     CHECK(number(director.at("injections_total")) == 1);
     CHECK(number(director.at("recalls_total")) == 1);
-    CHECK(number(director.at("revision")) == 3);
+    CHECK(number(director.at("revision")) == 4);
     auto injections = body_at(api.get(api.director_path(session, "injections"), "da-read"),
                               200);
     REQUIRE(injections.at("injections").as_array().size() == 1);
@@ -836,7 +847,7 @@ TEST_CASE("Director HTTP sealed sessions, restart replay and lifecycle gating",
                                          "da-admin"),
                                 200);
     CHECK(replay_pause.at("replayed").as_bool());
-    CHECK(number(effect_of(replay_pause).at("revision")) == 3);
+    CHECK(number(effect_of(replay_pause).at("revision")) == 4);
     auto replay_recall = body_at(api.post(api.director_path(session, "recall"), recall_body,
                                           "da-admin"),
                                  200);
@@ -933,7 +944,11 @@ TEST_CASE("Director HTTP runtime turns: tick, replay, paging and scope gates",
                            tick_body(1, pg->next_id<CommandId>()), "da-read"),
                   403, "insufficient_scope");
 
-    // Running director at default 1.0 rate: one beat grants one autonomous turn.
+    // Explicit resume at default 1.0 rate: one beat grants one autonomous turn.
+    auto started = body_at(api.post(api.director_path(session, "resume"),
+                                    DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                                    "da-admin"), 200);
+    CHECK(jstr(effect_of(started).at("mode")) == "running");
     const auto command = pg->next_id<CommandId>();
     auto ticked = body_at(api.post(api.director_path(session, "tick"),
                                    tick_body(1, command), "da-admin"), 201);
@@ -1616,6 +1631,13 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
         return body;
     };
 
+    // New sessions are paused until the administrator explicitly opts them in.
+    for (const auto session : {session_a, session_b, session_c}) {
+        REQUIRE(api.post(api.director_path(session, "resume"),
+                         DirectorApiFixture::command_body(pg->next_id<CommandId>()),
+                         "da-admin").result_int() == 200);
+    }
+
     // Scope/permission gates and request shape validation.
     require_error(api.post(batches_path,
                            batch_body("resume", {session_a}, pg->next_id<CommandId>()),
@@ -1706,7 +1728,7 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
         CHECK(!jstr(item.at("command")).empty());
         const auto& state = item.at("state").as_object();
         CHECK(jstr(state.at("mode")) == "paused_autonomy");
-        CHECK(number(state.at("revision")) == 1);
+        CHECK(number(state.at("revision")) == 2);
         CHECK(state.at("initialized").as_bool());
         CHECK(number(state.at("steps_issued")) == 0);
     }
@@ -1733,10 +1755,11 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
                   409, "director.not_paused");
     auto state_a_after_fail = body_at(api.get(api.director_path(session_a), "da-read"),
                                       200);
-    CHECK(number(director_of(state_a_after_fail).at("revision")) == 1);
+    CHECK(number(director_of(state_a_after_fail).at("revision")) == 2);
     CHECK(jstr(director_of(state_a_after_fail).at("mode")) == "paused_autonomy");
     auto state_c = body_at(api.get(api.director_path(session_c), "da-read"), 200);
-    CHECK_FALSE(director_of(state_c).at("initialized").as_bool());
+    CHECK(director_of(state_c).at("initialized").as_bool());
+    CHECK(jstr(director_of(state_c).at("mode")) == "running");
 
     auto step = body_at(api.post(batches_path,
                                  batch_body("step", {session_a, session_b},
@@ -1751,7 +1774,7 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
         const auto& state = entry.as_object().at("state").as_object();
         CHECK(jstr(state.at("mode")) == "paused_autonomy");
         CHECK(number(state.at("steps_issued")) == 2);
-        CHECK(number(state.at("revision")) == 2);
+        CHECK(number(state.at("revision")) == 3);
     }
 
     auto pause_full = body_at(api.post(batches_path,
@@ -1770,7 +1793,7 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
     CHECK(jstr(effect_of(resumed).at("items").as_array()[0].as_object().at("state")
                    .as_object().at("mode")) == "running");
     CHECK(number(effect_of(resumed).at("items").as_array()[0].as_object().at("state")
-                     .as_object().at("revision")) == 4);
+                      .as_object().at("revision")) == 5);
 
     // Running target in a mixed step batch rejects atomically; b stays paused_autonomy.
     require_error(api.post(batches_path,
@@ -1781,7 +1804,7 @@ TEST_CASE("Director HTTP world batch control: atomic actions, replay and audit p
     auto state_b = body_at(api.get(api.director_path(session_b), "da-read"), 200);
     CHECK(jstr(director_of(state_b).at("mode")) == "paused_autonomy");
     CHECK(number(director_of(state_b).at("steps_issued")) == 2);
-    CHECK(number(director_of(state_b).at("revision")) == 2);
+    CHECK(number(director_of(state_b).at("revision")) == 3);
 
     const SessionId unknown_session = pg->next_id<SessionId>();
     require_error(api.post(batches_path,

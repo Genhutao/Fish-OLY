@@ -316,7 +316,7 @@ Result<void> validate_director_state(const DirectorState& state) {
         }
     } else {
         if (state.revision != 0 || state.created_at_ms.has_value() ||
-            state.updated_at_ms.has_value() || state.mode != DirectorMode::running ||
+            state.updated_at_ms.has_value() || state.mode != DirectorMode::paused_autonomy ||
             state.rate_q16 != director_default_rate_q16 || state.steps_issued != 0 ||
             state.injections_total != 0 || state.recalls_total != 0) {
             return unexpected(err("director.invalid_state",

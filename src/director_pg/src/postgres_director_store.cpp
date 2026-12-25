@@ -2062,7 +2062,7 @@ struct PostgresDirectorStore::Impl {
             auto stored = load_state(sql, scope, session_id, true);
             if (!stored) return unexpected(stored.error());
             // A tick never materializes director_states: the canonical uninitialized view
-            // (running / default rate / zero counters) is used when no row exists.
+            // (paused_autonomy / default rate / zero counters) is used when no row exists.
             const DirectorState state =
                 *stored ? **stored : initial_director_state(scope, session_id);
 
@@ -3147,13 +3147,14 @@ Result<std::unique_ptr<PostgresDirectorStore>> PostgresDirectorStore::open(
     }
     impl->pool.adopt_first(first);
     auto migration = execute_simple(
-        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 36");
+        first, "SELECT candidate FROM oly_cell.schema_migrations WHERE version = 37");
     const bool migrated = migration && PQntuples(migration->get()) == 1 &&
-                          text_at(migration->get(), 0, 0) == "0036_director_autonomy";
+                          text_at(migration->get(), 0, 0) ==
+                              "0037_director_autonomy_default_pause";
     if (!migrated) {
         impl->close_all();
         return unexpected(err("director.schema_upgrade_required",
-                              "migration 0036_director_autonomy is required"));
+                              "migration 0037_director_autonomy_default_pause is required"));
     }
     auto tables = execute_simple(
         first,

@@ -1,5 +1,5 @@
 // Real PostgreSQL tests for the F5++++++ autonomy run checkpoint store and the
-// CellService retry command: schema 0036 gate, canonical non-materializing default,
+// CellService retry command: schema 0037 gate, canonical non-materializing default,
 // optimistic revision CAS across updates, permission/world lifecycle/session seal
 // gates, direct-SQL guard rejection and explicit failed-step recovery.
 #include "support/world_pg_fixture.hpp"

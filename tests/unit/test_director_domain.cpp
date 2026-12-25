@@ -104,6 +104,7 @@ DirectorState valid_state() {
     state.scope = scope_a();
     state.session = session_a();
     state.initialized = true;
+    state.mode = DirectorMode::running;
     state.revision = 1;
     state.created_at_ms = 100;
     state.updated_at_ms = 100;
@@ -486,7 +487,7 @@ TEST_CASE("Director state and immutable row validators reject inconsistent value
           "[director]") {
     const auto fresh = initial_director_state(scope_a(), session_a());
     CHECK_FALSE(fresh.initialized);
-    CHECK(fresh.mode == DirectorMode::running);
+    CHECK(fresh.mode == DirectorMode::paused_autonomy);
     CHECK(fresh.rate_q16 == director_default_rate_q16);
     CHECK(fresh.revision == 0);
     CHECK_FALSE(fresh.created_at_ms.has_value());
@@ -497,6 +498,9 @@ TEST_CASE("Director state and immutable row validators reject inconsistent value
     check_error(validate_director_state(bad), "director.invalid_state");
     bad = fresh;
     bad.initialized = true;
+    check_error(validate_director_state(bad), "director.invalid_state");
+    bad = fresh;
+    bad.mode = DirectorMode::running;
     check_error(validate_director_state(bad), "director.invalid_state");
     bad = fresh;
     bad.mode = DirectorMode::paused_full;
@@ -595,12 +599,20 @@ TEST_CASE("Director state and immutable row validators reject inconsistent value
 TEST_CASE("Director pause/resume state machine only allows monotone restriction",
           "[director]") {
     auto state = initial_director_state(scope_a(), session_a());
+    CHECK(state.mode == DirectorMode::paused_autonomy);
+    check_error(apply_director_pause(state, DirectorMode::paused_autonomy),
+                "director.state_conflict");
 
-    auto paused = apply_director_pause(state, DirectorMode::paused_autonomy);
+    auto running = apply_director_resume(state);
+    REQUIRE(running.has_value());
+    CHECK(running->mode == DirectorMode::running);
+    CHECK(running->revision == 1);
+
+    auto paused = apply_director_pause(*running, DirectorMode::paused_autonomy);
     REQUIRE(paused.has_value());
     CHECK(paused->mode == DirectorMode::paused_autonomy);
     CHECK(paused->initialized);
-    CHECK(paused->revision == 1);
+    CHECK(paused->revision == 2);
     CHECK(paused->scope == state.scope);
     CHECK(paused->session == state.session);
     CHECK(validate_director_state(*paused).has_value());
@@ -611,18 +623,18 @@ TEST_CASE("Director pause/resume state machine only allows monotone restriction"
     auto frozen = apply_director_pause(*paused, DirectorMode::paused_full);
     REQUIRE(frozen.has_value());
     CHECK(frozen->mode == DirectorMode::paused_full);
-    CHECK(frozen->revision == 2);
+    CHECK(frozen->revision == 3);
     check_error(apply_director_pause(*frozen, DirectorMode::paused_full),
                 "director.state_conflict");
     check_error(apply_director_pause(*frozen, DirectorMode::paused_autonomy),
                 "director.state_conflict");
 
-    auto running = apply_director_resume(*frozen);
-    REQUIRE(running.has_value());
-    CHECK(running->mode == DirectorMode::running);
-    CHECK(running->revision == 3);
-    check_error(apply_director_resume(*running), "director.state_conflict");
-    check_error(apply_director_resume(state), "director.state_conflict");
+    auto resumed = apply_director_resume(*frozen);
+    REQUIRE(resumed.has_value());
+    CHECK(resumed->mode == DirectorMode::running);
+    CHECK(resumed->revision == 4);
+    check_error(apply_director_resume(*resumed), "director.state_conflict");
+    CHECK(apply_director_resume(state).has_value());
     check_error(apply_director_pause(state, DirectorMode::running), "director.invalid_mode");
     check_error(apply_director_pause(*frozen, DirectorMode::running),
                 "director.invalid_mode");
@@ -631,31 +643,33 @@ TEST_CASE("Director pause/resume state machine only allows monotone restriction"
     auto direct_full = apply_director_pause(state, DirectorMode::paused_full);
     REQUIRE(direct_full.has_value());
     CHECK(direct_full->mode == DirectorMode::paused_full);
-    auto resumed = apply_director_resume(*direct_full);
-    REQUIRE(resumed.has_value());
-    CHECK(resumed->mode == DirectorMode::running);
-    CHECK(resumed->revision == 2);
+    auto direct_resumed = apply_director_resume(*direct_full);
+    REQUIRE(direct_resumed.has_value());
+    CHECK(direct_resumed->mode == DirectorMode::running);
+    CHECK(direct_resumed->revision == 2);
 }
 
 TEST_CASE("Director step, rate and counters validate state and signed 64-bit bounds",
           "[director]") {
     auto state = initial_director_state(scope_a(), session_a());
-    check_error(apply_director_step(state, 1), "director.not_paused");
     check_error(apply_director_step(state, 0), "director.invalid_step");
     check_error(apply_director_step(state, 17), "director.invalid_step");
 
-    auto paused = apply_director_pause(state, DirectorMode::paused_autonomy);
+    auto running = apply_director_resume(state);
+    REQUIRE(running.has_value());
+    check_error(apply_director_step(*running, 1), "director.not_paused");
+    auto paused = apply_director_pause(*running, DirectorMode::paused_autonomy);
     REQUIRE(paused.has_value());
     auto stepped = apply_director_step(*paused, 3);
     REQUIRE(stepped.has_value());
     CHECK(stepped->mode == DirectorMode::paused_autonomy);
     CHECK(stepped->steps_issued == 3);
-    CHECK(stepped->revision == 2);
+    CHECK(stepped->revision == 3);
     CHECK(validate_director_state(*stepped).has_value());
     auto stepped_again = apply_director_step(*stepped, 16);
     REQUIRE(stepped_again.has_value());
     CHECK(stepped_again->steps_issued == 19);
-    CHECK(stepped_again->revision == 3);
+    CHECK(stepped_again->revision == 4);
 
     // Once full-paused, steps still remain manual (read-only freeze applies to session
     // user commands, not to the director); missing/invalid counts are still rejected.
@@ -677,7 +691,7 @@ TEST_CASE("Director step, rate and counters validate state and signed 64-bit bou
     auto rated = apply_director_set_rate(state, 32768);
     REQUIRE(rated.has_value());
     CHECK(rated->rate_q16 == 32768);
-    CHECK(rated->mode == DirectorMode::running);
+    CHECK(rated->mode == DirectorMode::paused_autonomy);
     CHECK(rated->initialized);
     CHECK(rated->revision == 1);
     CHECK(validate_director_state(*rated).has_value());
@@ -694,7 +708,7 @@ TEST_CASE("Director step, rate and counters validate state and signed 64-bit bou
     REQUIRE(injected.has_value());
     CHECK(injected->injections_total == 1);
     CHECK(injected->revision == 1);
-    CHECK(injected->mode == DirectorMode::running);
+    CHECK(injected->mode == DirectorMode::paused_autonomy);
     auto injected_two = apply_director_inject(*injected);
     REQUIRE(injected_two.has_value());
     CHECK(injected_two->injections_total == 2);
