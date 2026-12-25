@@ -13,6 +13,7 @@ target_sources(oly_api PRIVATE
     src/api_guard.cpp
     src/credential_store.cpp
     src/external_identity.cpp
+    src/external_login.cpp
     src/oidc_discovery.cpp)
 if(MSVC)
     target_compile_definitions(oly_api PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601)

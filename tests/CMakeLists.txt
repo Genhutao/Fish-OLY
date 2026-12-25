@@ -363,7 +363,7 @@ endif()
 
 # api e2e（api 模块就绪时纳入；Boost::json 门控）
 if(TARGET Oly::api)
-    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp golden/test_api_config_lifecycle.cpp golden/test_cell_api.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp unit/test_credential_store.cpp unit/test_external_identity.cpp)
+    target_sources(oly_tests PRIVATE golden/test_api_e2e.cpp golden/test_api_config_lifecycle.cpp golden/test_cell_api.cpp unit/test_auth.cpp unit/test_api_guard.cpp unit/test_tool_wiring.cpp unit/test_credential_store.cpp unit/test_external_identity.cpp unit/test_external_login.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::api)
     if(MSVC)
         target_compile_definitions(oly_tests PRIVATE _WIN32_WINNT=0x0601)

@@ -1,4 +1,5 @@
 #include <oly/api/server.hpp>
+#include <oly/api/external_login.hpp>
 #include "support/external_jwt.hpp"
 #include "support/http_test_server.hpp"
 #include <oly/core/bytes.hpp>
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1213,6 +1215,10 @@ TEST_CASE("API external exchange refreshes OIDC keys on rotation without restart
                 reply.body = json::serialize(json::object{
                     {"issuer", "https://idp.example.test"},
                     {"jwks_uri", stub_base + "/keys"},
+                    {"authorization_endpoint", stub_base + "/authorize"},
+                    {"token_endpoint", stub_base + "/token"},
+                    {"response_types_supported", json::array{"code"}},
+                    {"code_challenge_methods_supported", json::array{"S256"}},
                     {"id_token_signing_alg_values_supported", json::array{"RS256"}}});
                 return reply;
             }
@@ -1318,4 +1324,433 @@ TEST_CASE("API external exchange refreshes OIDC keys on rotation without restart
     CHECK(server.external_oidc_refresh_successes() >= 1);
     CHECK(server.external_oidc_refresh_failures() == 0);
 
+}
+
+namespace {
+
+std::string login_standard_b64(const std::string_view text) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    std::size_t i = 0;
+    while (i + 3 <= text.size()) {
+        const auto n = (static_cast<std::uint32_t>(static_cast<unsigned char>(text[i])) << 16) |
+                       (static_cast<std::uint32_t>(static_cast<unsigned char>(text[i + 1])) << 8) |
+                       static_cast<std::uint32_t>(static_cast<unsigned char>(text[i + 2]));
+        out.push_back(kAlphabet[(n >> 18) & 0x3f]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3f]);
+        out.push_back(kAlphabet[(n >> 6) & 0x3f]);
+        out.push_back(kAlphabet[n & 0x3f]);
+        i += 3;
+    }
+    if (i + 1 == text.size()) {
+        const auto n = static_cast<std::uint32_t>(static_cast<unsigned char>(text[i])) << 16;
+        out.push_back(kAlphabet[(n >> 18) & 0x3f]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3f]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (i + 2 == text.size()) {
+        const auto n = (static_cast<std::uint32_t>(static_cast<unsigned char>(text[i])) << 16) |
+                       (static_cast<std::uint32_t>(static_cast<unsigned char>(text[i + 1])) << 8);
+        out.push_back(kAlphabet[(n >> 18) & 0x3f]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3f]);
+        out.push_back(kAlphabet[(n >> 6) & 0x3f]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::string login_pct_encode(const std::string_view text) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char raw : text) {
+        const auto c = static_cast<unsigned char>(raw);
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+                                c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0f]);
+        }
+    }
+    return out;
+}
+
+std::string login_pct_decode(const std::string_view text) {
+    std::string out;
+    const auto hex = [](const char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size()) {
+            const int hi = hex(text[i + 1]);
+            const int lo = hex(text[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+std::map<std::string, std::string> login_parse_pairs(const std::string_view text) {
+    std::map<std::string, std::string> out;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const auto amp = text.find('&', pos);
+        const auto part = text.substr(
+            pos, amp == std::string_view::npos ? std::string_view::npos : amp - pos);
+        if (!part.empty()) {
+            const auto eq = part.find('=');
+            const auto key = login_pct_decode(part.substr(0, eq));
+            const auto value = eq == std::string_view::npos
+                                   ? std::string{}
+                                   : login_pct_decode(part.substr(eq + 1));
+            out[key] = value;
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return out;
+}
+
+std::map<std::string, std::string> login_query_of(const std::string& url) {
+    const auto q = url.find('?');
+    if (q == std::string::npos) return {};
+    const auto fragment = url.find('#', q);
+    return login_parse_pairs(std::string_view{url}.substr(
+        q + 1, fragment == std::string::npos ? std::string::npos : fragment - q - 1));
+}
+
+}  // namespace
+
+TEST_CASE("API OIDC authorization-code login issues tokens, consumes state and refreshes rotated keys",
+          "[golden][api][lifecycle][external_identity]") {
+    TempRoot root;
+    std::filesystem::create_directories(root.path);
+    auto rsa1 = oly::test::generate_rsa_key();
+    auto rsa2 = oly::test::generate_rsa_key();
+
+    const std::string client_id = "oly-web";
+    const std::string client_secret = "0123456789abcdef-client-secret";
+    const std::string redirect_uri = "http://127.0.0.1:9/auth/callback";
+    const std::string idp_issuer = "https://idp.example.test";
+    std::atomic<std::uint64_t> now_ms{1'700'000'000'000ull};
+
+    struct StubState {
+        struct Pending {
+            std::string nonce;
+            std::string challenge;
+            std::string subject;
+        };
+        std::mutex mu;
+        std::string base;
+        std::string jwks;
+        std::string kid{"rsa-1"};
+        EVP_PKEY* signing_key{nullptr};
+        std::map<std::string, Pending> codes;
+        int discovery_requests{0};
+        int token_requests{0};
+    } stub;
+    stub.signing_key = rsa1.get();
+    stub.jwks = json::serialize(json::object{
+        {"keys", json::array{oly::test::rsa_public_jwk(rsa1.get(), "rsa-1")}}});
+
+    oly::test::HttpTestServer idp(oly::test::HttpTestServer::FullHandler(
+        [&](const oly::test::HttpTestRequest& req) {
+            oly::test::HttpTestReply reply;
+            std::lock_guard lock(stub.mu);
+            if (req.method == "GET" && req.target == "/.well-known/openid-configuration") {
+                ++stub.discovery_requests;
+                reply.body = json::serialize(json::object{
+                    {"issuer", idp_issuer},
+                    {"jwks_uri", stub.base + "/keys"},
+                    {"authorization_endpoint", stub.base + "/authorize"},
+                    {"token_endpoint", stub.base + "/token"},
+                    {"response_types_supported", json::array{"code"}},
+                    {"grant_types_supported", json::array{"authorization_code"}},
+                    {"code_challenge_methods_supported", json::array{"S256"}},
+                    {"token_endpoint_auth_methods_supported",
+                     json::array{"client_secret_basic"}},
+                    {"id_token_signing_alg_values_supported", json::array{"RS256"}}});
+                return reply;
+            }
+            if (req.method == "GET" && req.target == "/keys") {
+                reply.body = stub.jwks;
+                return reply;
+            }
+            if (req.method == "POST" && req.target == "/token") {
+                ++stub.token_requests;
+                const std::string expected_auth =
+                    "Basic " + login_standard_b64(login_pct_encode(client_id) + ":" +
+                                                  login_pct_encode(client_secret));
+                if (req.header("authorization") != expected_auth ||
+                    req.header("content-type") != "application/x-www-form-urlencoded") {
+                    reply.status = 400;
+                    reply.body = R"({"error":"invalid_client"})";
+                    return reply;
+                }
+                const auto form = login_parse_pairs(req.body);
+                const auto code_it = form.find("code");
+                if (code_it == form.end() || !stub.codes.contains(code_it->second)) {
+                    reply.status = 400;
+                    reply.body = R"({"error":"invalid_grant"})";
+                    return reply;
+                }
+                const auto entry = stub.codes.at(code_it->second);
+                const auto verifier_it = form.find("code_verifier");
+                const std::string verifier =
+                    verifier_it == form.end() ? std::string{} : verifier_it->second;
+                const auto digest = oly::sha256(std::span<const std::byte>(
+                    reinterpret_cast<const std::byte*>(verifier.data()), verifier.size()));
+                const auto grant_it = form.find("grant_type");
+                const auto redirect_it = form.find("redirect_uri");
+                const auto client_it = form.find("client_id");
+                if (grant_it == form.end() || grant_it->second != "authorization_code" ||
+                    redirect_it == form.end() || redirect_it->second != redirect_uri ||
+                    client_it == form.end() || client_it->second != client_id ||
+                    oly::to_base64url(digest.bytes) != entry.challenge) {
+                    reply.status = 400;
+                    reply.body = R"({"error":"invalid_request"})";
+                    return reply;
+                }
+                const auto now_s = static_cast<std::int64_t>(now_ms.load() / 1000);
+                const json::object claims{{"iss", idp_issuer},
+                                          {"sub", entry.subject},
+                                          {"aud", client_id},
+                                          {"iat", now_s},
+                                          {"exp", now_s + 300},
+                                          {"nonce", entry.nonce}};
+                const std::string id_token = oly::test::make_jws(
+                    json::object{{"alg", "RS256"}, {"typ", "JWT"}, {"kid", stub.kid}}, claims,
+                    [&](const std::string_view input) {
+                        return oly::test::rsa_sign(stub.signing_key, input);
+                    });
+                reply.body = json::serialize(json::object{{"token_type", "Bearer"},
+                                                          {"access_token", "at-1"},
+                                                          {"expires_in", 300},
+                                                          {"id_token", id_token}});
+                return reply;
+            }
+            reply.status = 404;
+            reply.body = "{}";
+            return reply;
+        }));
+    REQUIRE(idp.error().empty());
+    stub.base = idp.base_url();
+    REQUIRE(idp.start());
+
+    std::vector<std::byte> secret_bytes;
+    secret_bytes.reserve(client_secret.size());
+    for (const char ch : client_secret) {
+        secret_bytes.push_back(std::byte{static_cast<unsigned char>(ch)});
+    }
+    const auto config_file = root.path / "issuers.v4.json";
+    {
+        std::ofstream out(config_file, std::ios::binary | std::ios::trunc);
+        out << json::serialize(json::object{
+            {"version", 4},
+            {"issuers", json::array{json::object{
+                            {"issuer", idp_issuer},
+                            {"audience", "oly-engine"},
+                            {"oidc_discovery_url",
+                             stub.base + "/.well-known/openid-configuration"},
+                            {"oidc_client",
+                             json::object{{"client_id", client_id},
+                                          {"auth_method", "client_secret_basic"},
+                                          {"client_secret_hex", oly::to_hex(secret_bytes)},
+                                          {"redirect_uri", redirect_uri}}}}}}});
+        out.close();
+    }
+    oly::api::ExternalIssuerRingOptions ring_options;
+    ring_options.min_reload_interval = std::chrono::milliseconds{0};
+    ring_options.oidc_refresh_interval = std::chrono::milliseconds{60000};
+    ring_options.oidc_retry_interval = std::chrono::milliseconds{20};
+    ring_options.oidc_http_timeout = std::chrono::milliseconds{1000};
+    auto opened = oly::api::ExternalIssuerRing::open(config_file, ring_options);
+    REQUIRE(opened.has_value());
+    const auto ring = *opened;
+    REQUIRE(ring->issuer_count() == 1);
+
+    auto cfg = root.config();
+    cfg.bootstrap_platform_owner = true;
+    cfg.credentials_file = root.path / "credentials" / "credentials.v1.json";
+    cfg.external_identities_file = root.path / "identities" / "external_identities.v1.json";
+    cfg.api_token_ttl_ms = 60'000;
+    cfg.external_issuer_ring = ring;
+    cfg.wall_clock_ms = [&now_ms] { return now_ms.load(); };
+    const std::string bootstrap = cfg.bootstrap_token;
+
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    const auto port = server.start();
+    REQUIRE(port.has_value());
+    auto res = request(*port, http::verb::post, "/v1/auth/tokens",
+                       R"({"principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ttl_ms":0})", bootstrap);
+    REQUIRE(res.result_int() == 200);
+    const auto owner_token = json::value_to<std::string>(json::parse(res.body()).at("token"));
+    res = request(*port, http::verb::post, "/v1/auth/external/identities",
+                  R"({"issuer":"https://idp.example.test","subject":"alice","principal_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"})",
+                  owner_token);
+    REQUIRE(res.result_int() == 200);
+
+    int code_seq = 0;
+    const auto authorize = [&]() -> std::pair<std::string, std::string> {
+        auto response = request(*port, http::verb::post, "/v1/auth/external/authorize", "", "");
+        REQUIRE(response.result_int() == 200);
+        const auto object = json::parse(response.body()).as_object();
+        const std::string url{object.at("authorization_url").as_string()};
+        const std::string state{object.at("state").as_string()};
+        CHECK(object.at("issuer").as_string() == idp_issuer);
+        CHECK(static_cast<std::uint64_t>(object.at("expires_at_ms").as_int64()) ==
+              now_ms.load() + oly::api::kExternalLoginTtlMs);
+        CHECK(url.starts_with(stub.base + "/authorize?"));
+        const auto query = login_query_of(url);
+        CHECK(query.at("response_type") == "code");
+        CHECK(query.at("client_id") == client_id);
+        CHECK(query.at("redirect_uri") == redirect_uri);
+        CHECK(query.at("scope") == "openid");
+        CHECK(query.at("state") == state);
+        CHECK(query.at("code_challenge_method") == "S256");
+        CHECK(query.at("nonce").size() == 43);
+        CHECK(query.at("code_challenge").size() == 43);
+        const std::string code = "code-" + std::to_string(++code_seq);
+        {
+            std::lock_guard lock(stub.mu);
+            stub.codes[code] = StubState::Pending{query.at("nonce"), query.at("code_challenge"),
+                                                  "alice"};
+        }
+        return {code, state};
+    };
+    const auto complete = [&](const std::string& code, const std::string& state) {
+        return request(*port, http::verb::post, "/v1/auth/external/authorize/complete",
+                       json::serialize(json::object{{"code", code}, {"state", state}}), "");
+    };
+
+    // Full login: authorize → IdP token exchange (PKCE + nonce + Basic auth) → user token.
+    const auto [code1, state1] = authorize();
+    res = complete(code1, state1);
+    REQUIRE(res.result_int() == 200);
+    {
+        const auto object = json::parse(res.body()).as_object();
+        CHECK(object.at("issuer").as_string() == idp_issuer);
+        CHECK(object.at("subject").as_string() == "alice");
+        CHECK(object.at("principal_id").as_string() == "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        CHECK(object.at("kind").as_string() == "user");
+        CHECK(object.at("state").as_string() == "active");
+        CHECK(object.at("token").as_string().starts_with("tok-"));
+        const std::string login_token{object.at("token").as_string()};
+        // The issued token is a normal credential usable on authenticated endpoints.
+        auto authenticated = request(*port, http::verb::get, "/v1/auth/external/identities", {},
+                                     login_token);
+        CHECK(authenticated.result_int() == 200);
+    }
+    {
+        std::lock_guard lock(stub.mu);
+        CHECK(stub.token_requests == 1);
+    }
+
+    // Single-use state: a replayed callback never reaches the IdP again.
+    res = complete(code1, state1);
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_oidc.state_invalid") != std::string::npos);
+    {
+        std::lock_guard lock(stub.mu);
+        CHECK(stub.token_requests == 1);
+    }
+
+    // IdP rejection of an unknown/used code → 401 token_http_status; state stays consumed.
+    const auto [code2, state2] = authorize();
+    CHECK(code2 != code1);
+    res = complete("code-not-issued", state2);
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_oidc.token_http_status") != std::string::npos);
+    res = complete(code2, state2);
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_oidc.state_invalid") != std::string::npos);
+
+    // ID Token nonce mismatch is rejected (and the state was already consumed).
+    const auto [code3, state3] = authorize();
+    {
+        std::lock_guard lock(stub.mu);
+        stub.codes.at(code3).nonce = "tampered-nonce";
+    }
+    res = complete(code3, state3);
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_oidc.nonce_mismatch") != std::string::npos);
+
+    // Explicit unknown issuer and malformed authorize bodies are rejected without
+    // creating pending state.
+    res = request(*port, http::verb::post, "/v1/auth/external/authorize",
+                  R"({"issuer":"https://unknown.example.test"})", "");
+    CHECK(res.result_int() == 400);
+    CHECK(res.body().find("external_oidc.issuer_unknown") != std::string::npos);
+    res = request(*port, http::verb::post, "/v1/auth/external/authorize", "{not json", "");
+    CHECK(res.result_int() == 400);
+    CHECK(res.body().find("validation_failed") != std::string::npos);
+
+    // Rotate the IdP signing key: the first login gets key_unknown, nudges the ring, then
+    // the next authorize/complete succeeds with the refreshed JWKS and a fresh role.
+    const auto [code4, state4] = authorize();
+    {
+        std::lock_guard lock(stub.mu);
+        stub.kid = "rsa-2";
+        stub.signing_key = rsa2.get();
+        stub.jwks = json::serialize(json::object{
+            {"keys", json::array{oly::test::rsa_public_jwk(rsa2.get(), "rsa-2")}}});
+    }
+    res = complete(code4, state4);
+    CHECK(res.result_int() == 401);
+    CHECK(res.body().find("external_oidc.key_unknown") != std::string::npos);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (ring->oidc_refresh_successes() == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        REQUIRE(ring->oidc_refresh_successes() >= 1);
+    }
+    const auto [code5, state5] = authorize();
+    res = complete(code5, state5);
+    REQUIRE(res.result_int() == 200);
+    CHECK(json::parse(res.body()).at("subject").as_string() == "alice");
+
+    // Outcome counters are exported with bounded cardinality.
+    res = request(*port, http::verb::get, "/v1/metrics", {}, owner_token);
+    REQUIRE(res.result_int() == 200);
+    CHECK(res.body().find("oly_auth_external_login_started_total 5\n") != std::string::npos);
+    CHECK(res.body().find("oly_auth_external_login_succeeded_total 2\n") != std::string::npos);
+    CHECK(res.body().find("oly_auth_external_login_rejected_total 5\n") != std::string::npos);
+    CHECK(server.external_login_started() == 5);
+    CHECK(server.external_login_succeeded() == 2);
+    CHECK(server.external_login_rejected() == 5);
+}
+
+TEST_CASE("API OIDC login fails closed when no login client is configured",
+          "[golden][api][lifecycle][external_identity]") {
+    TempRoot root;
+    std::filesystem::create_directories(root.path);
+    auto cfg = root.config();
+    auto made = Server::create(cfg);
+    REQUIRE(made.has_value());
+    auto& server = **made;
+    const auto port = server.start();
+    REQUIRE(port.has_value());
+    auto res = request(*port, http::verb::post, "/v1/auth/external/authorize", "", "");
+    CHECK(res.result_int() == 503);
+    CHECK(res.body().find("auth.external_unconfigured") != std::string::npos);
+    res = request(*port, http::verb::post, "/v1/auth/external/authorize/complete",
+                  R"({"code":"c","state":"s"})", "");
+    CHECK(res.result_int() == 503);
+    CHECK(res.body().find("auth.external_unconfigured") != std::string::npos);
 }

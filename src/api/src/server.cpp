@@ -2,6 +2,7 @@
 #include "oly/api/cell_gateway.hpp"
 #include "oly/api/contract.hpp"
 #include "oly/api/credential_store.hpp"
+#include "oly/api/external_login.hpp"
 #include "oly/domain/permissions.hpp"
 
 #include "identity_snapshot.hpp"
@@ -780,6 +781,11 @@ struct Server::Impl {
         if (cfg().cell.enabled()) {
             cell_io_pool_ = std::make_unique<net::thread_pool>(cfg().cell.effective_io_threads());
         }
+        // OIDC back-channel token exchanges run on one fixed budgeted thread only when
+        // trusted external issuers are assembled (config or ring), never on API reactors.
+        if (cfg().external_issuer_ring != nullptr || !cfg().external_issuers.empty()) {
+            oidc_io_pool_ = std::make_unique<net::thread_pool>(1);
+        }
     }
 
     Server* owner;
@@ -815,6 +821,12 @@ struct Server::Impl {
     std::mutex external_mu_;
     std::atomic<std::uint64_t> external_exchange_ok_{0};
     std::atomic<std::uint64_t> external_exchange_rejected_{0};
+    std::atomic<std::uint64_t> external_login_started_{0};
+    std::atomic<std::uint64_t> external_login_ok_{0};
+    std::atomic<std::uint64_t> external_login_rejected_{0};
+    // 待完成 OIDC 授权码登录（state/nonce/PKCE verifier）内存台账：有界容量/TTL、
+    // 一次性消费；只在 API 线程上短暂取锁，不落盘、不跨网络等待。
+    api::ExternalLoginLedger external_logins_;
 
     net::io_context& io0() noexcept { return *io_pool[0]; }
 
@@ -1469,6 +1481,12 @@ struct Server::Impl {
     static constexpr std::size_t kCellIoCapacity = 64;
     std::unique_ptr<net::thread_pool> cell_io_pool_;
     std::atomic<std::size_t> cell_ios_{0};
+    // OIDC token-endpoint back-channel lane: synchronous outbound POSTs run only on this
+    // dedicated fixed thread (budget row oidc_io), never on a Beast reactor. In-flight
+    // admission is bounded so overload is reported instead of growing a queue.
+    static constexpr std::size_t kOidcIoCapacity = 8;
+    std::unique_ptr<net::thread_pool> oidc_io_pool_;
+    std::atomic<std::size_t> oidc_ios_{0};
     // REST 消息尾窗镜像（E2.2 派生缓存：由提交事实流单源推导，N2 可删可重建；
     // 深史/审计走段存储 replay）。api 线独占，无锁。
     // D2：尾窗由 api io0 的 record_on_api_ 写、任意 api io 线程的 GET /messages 读。
@@ -1815,6 +1833,52 @@ struct Server::Impl {
         auto result = co_await done->async_receive(net::redirect_error(use_awaitable, ec));
         if (ec || !result)
             co_return unexpected(err("cell_cancelled", "cell storage wait cancelled; write outcome may require reconciliation"));
+        co_return std::move(*result);
+    }
+
+    // OIDC 授权码换 token 的阻塞出站调用专线：函数体在固定单线程池执行，等待方协程
+    // 在 channel 上挂起（不阻塞 API reactor）；在途上限 kOidcIoCapacity，超限显式
+    // external_oidc.busy，不堆积无界队列。任务一旦提交即运行到完成（结果只回投给
+    // 仍存活的等待者），无提交点写副作用，取消不会丢失已提交业务状态。
+    template <class T>
+    awaitable<Result<T>> oidc_offload(std::function<Result<T>()> fn) {
+        if (!oidc_io_pool_ || owner->stopped_.load(std::memory_order_acquire))
+            co_return unexpected(err("external_oidc.unavailable",
+                                     "OIDC token exchange lane is not assembled"));
+        const auto executor = co_await net::this_coro::executor;
+        using Channel = net::experimental::concurrent_channel<
+            void(boost::system::error_code, std::optional<Result<T>>)>;
+        auto done = std::make_shared<Channel>(executor, 1);
+        auto used = oidc_ios_.load(std::memory_order_relaxed);
+        do {
+            if (used >= kOidcIoCapacity)
+                co_return unexpected(err("external_oidc.busy",
+                                         "OIDC token exchange lane is saturated"));
+        } while (!oidc_ios_.compare_exchange_weak(used, used + 1, std::memory_order_relaxed));
+        try {
+            net::post(*oidc_io_pool_, [this, done, fn = std::move(fn)] {
+                auto result = [&]() -> Result<T> {
+                    try {
+                        return fn();
+                    } catch (...) {
+                        return unexpected(err("external_oidc.token_request_failed",
+                                              "OIDC token endpoint request failed"));
+                    }
+                }();
+                oidc_ios_.fetch_sub(1, std::memory_order_relaxed);
+                done->try_send(boost::system::error_code{},
+                               std::optional<Result<T>>{std::move(result)});
+            });
+        } catch (...) {
+            oidc_ios_.fetch_sub(1, std::memory_order_relaxed);
+            co_return unexpected(err("external_oidc.unavailable",
+                                     "OIDC token exchange submission failed"));
+        }
+        boost::system::error_code ec;
+        auto result = co_await done->async_receive(net::redirect_error(use_awaitable, ec));
+        if (ec || !result)
+            co_return unexpected(err("external_oidc.unavailable",
+                                     "OIDC token exchange wait cancelled"));
         co_return std::move(*result);
     }
 
@@ -14039,6 +14103,225 @@ awaitable<http::response<http::string_body>> handle_cell(
     co_return err_res(404, "not_found", "unknown cell path");
 }
 
+namespace {
+
+struct IssuerSnapshotView {
+    std::shared_ptr<const std::vector<api::ExternalIssuer>> owned;
+    std::span<const api::ExternalIssuer> items;
+};
+
+IssuerSnapshotView current_external_issuers(const Server::Impl& impl) {
+    if (const auto& ring = impl.cfg().external_issuer_ring; ring != nullptr) {
+        auto snapshot = ring->current();
+        if (snapshot == nullptr) return IssuerSnapshotView{nullptr, {}};
+        const std::span<const api::ExternalIssuer> items(*snapshot);
+        return IssuerSnapshotView{std::move(snapshot), items};
+    }
+    return IssuerSnapshotView{nullptr,
+                              std::span<const api::ExternalIssuer>(impl.cfg().external_issuers)};
+}
+
+}  // namespace
+
+// POST /v1/auth/external/authorize           —— 生成 PKCE/nonce/state 与授权 URL
+// POST /v1/auth/external/authorize/complete  —— 授权码换 token、校验 ID Token 并签发用户令牌
+// 两条路由匿名可用（登录前没有凭据），均不入持久身份状态：待完成请求只存在于进程内
+// 有界台账（重启丢弃在途登录，用户重新发起即可），授权码/令牌不回显、不落盘。
+awaitable<http::response<http::string_body>> handle_external_login(
+    Server::Impl& impl, const http::request<http::string_body>& req) {
+    const std::string target{req.target()};
+    const auto qpos = target.find('?');
+    const std::string_view path{target.data(),
+                                qpos == std::string::npos ? target.size() : qpos};
+    const bool start_route = path == "/v1/auth/external/authorize";
+    auto issuers = current_external_issuers(impl);
+
+    if (start_route) {
+        std::optional<std::string> wanted_issuer;
+        if (!req.body().empty()) {
+            auto body = body_object(req);
+            if (!body.has_value()) {
+                co_return err_res(400, "validation_failed",
+                                  "request body must be a JSON object");
+            }
+            if (const auto it = body->find("issuer"); it != body->end()) {
+                if (!it->value().is_string()) {
+                    co_return err_res(400, "validation_failed", "issuer must be a string");
+                }
+                wanted_issuer = std::string{it->value().as_string()};
+            }
+        }
+        std::size_t login_capable = 0;
+        const api::ExternalIssuer* chosen = nullptr;
+        for (const auto& issuer : issuers.items) {
+            if (!issuer.oidc_client.has_value()) continue;
+            ++login_capable;
+            if (wanted_issuer.has_value() && issuer.issuer == *wanted_issuer) chosen = &issuer;
+        }
+        if (login_capable == 0) {
+            co_return err_res(503, "auth.external_unconfigured",
+                              "OIDC authorization-code login is not configured");
+        }
+        if (wanted_issuer.has_value()) {
+            if (chosen == nullptr) {
+                co_return err_res(
+                    400, "external_oidc.issuer_unknown",
+                    "requested issuer has no OIDC login client configured");
+            }
+        } else if (login_capable > 1) {
+            co_return err_res(
+                400, "validation_failed",
+                "issuer is required when multiple OIDC login issuers are configured");
+        } else {
+            for (const auto& issuer : issuers.items) {
+                if (issuer.oidc_client.has_value()) {
+                    chosen = &issuer;
+                    break;
+                }
+            }
+        }
+        const auto now_ms = impl.owner->api_epoch_ms();
+        auto started = impl.external_logins_.begin(*chosen, now_ms);
+        if (!started.has_value()) {
+            const auto& code = started.error().code;
+            unsigned status = 500;
+            if (code == "external_oidc.state_capacity") {
+                status = 429;
+            } else if (code == "external_oidc.client_unconfigured" ||
+                       code == "external_oidc.endpoints_unavailable" ||
+                       code == "external_oidc.jwks_unavailable") {
+                status = 503;
+            }
+            co_return err_res(status, code, started.error().message);
+        }
+        impl.external_login_started_.fetch_add(1, std::memory_order_relaxed);
+        bj::object out;
+        out["issuer"] = started->issuer;
+        out["authorization_url"] = started->authorization_url;
+        out["state"] = started->state;
+        out["expires_at_ms"] = started->expires_at_ms;
+        co_return json_res(200, std::move(out));
+    }
+
+    const auto rejected = [&impl](const unsigned status, const std::string& code,
+                                  const std::string& message) {
+        impl.external_login_rejected_.fetch_add(1, std::memory_order_relaxed);
+        return err_res(status, code, message);
+    };
+    if (issuers.items.empty()) {
+        co_return rejected(503, "auth.external_unconfigured",
+                           "external identity exchange is not configured");
+    }
+    auto body = body_object(req);
+    if (!body.has_value()) {
+        co_return rejected(400, "validation_failed", "request body must be a JSON object");
+    }
+    const auto code_it = body->find("code");
+    const auto state_it = body->find("state");
+    if (code_it == body->end() || !code_it->value().is_string() ||
+        state_it == body->end() || !state_it->value().is_string()) {
+        co_return rejected(400, "validation_failed", "code and state are required strings");
+    }
+    std::uint64_t ttl_ms = 0;
+    if (!parse_token_ttl(*body, impl.cfg().api_token_ttl_ms, ttl_ms)) {
+        co_return rejected(400, "validation_failed", "ttl_ms is invalid");
+    }
+    const auto now_ms = impl.owner->api_epoch_ms();
+    auto pending = impl.external_logins_.consume(
+        std::string_view{state_it->value().as_string()}, now_ms);
+    if (!pending.has_value()) {
+        co_return rejected(401, pending.error().code, pending.error().message);
+    }
+    const api::ExternalIssuer* config = nullptr;
+    for (const auto& issuer : issuers.items) {
+        if (issuer.issuer == pending->issuer && issuer.oidc_client.has_value()) {
+            config = &issuer;
+            break;
+        }
+    }
+    if (config == nullptr) {
+        co_return rejected(401, "external_oidc.state_invalid",
+                           "pending OIDC login issuer is no longer configured");
+    }
+    api::ExternalLoginHttpOptions post_options;
+    if (const auto& ring = impl.cfg().external_issuer_ring; ring != nullptr) {
+        const auto ring_options = ring->options();
+        post_options.timeout = ring_options.oidc_http_timeout;
+        post_options.ca_file = ring_options.oidc_ca_file;
+    }
+    const api::ExternalIssuer issuer_copy = *config;
+    const api::ExternalLoginPending pending_copy = *pending;
+    const std::string code{code_it->value().as_string()};
+    auto completed = co_await impl.oidc_offload<api::VerifiedOidcIdToken>(
+        [issuer_copy, pending_copy, code, now_ms, post_options]() {
+            return api::complete_oidc_authorization(issuer_copy, pending_copy, code, now_ms,
+                                                    post_options);
+        });
+    if (!completed.has_value()) {
+        const auto& code_error = completed.error().code;
+        if (const auto& ring = impl.cfg().external_issuer_ring; ring != nullptr &&
+            (code_error == "external_oidc.key_unknown" ||
+             code_error == "external_oidc.signature_invalid")) {
+            // Rotated IdP keys look like unknown-key/bad-signature: nudge a refresh.
+            ring->request_refresh();
+        }
+        unsigned status = 401;
+        if (code_error == "external_oidc.code_invalid") {
+            status = 400;
+        } else if (code_error == "external_oidc.token_request_failed" ||
+                   code_error == "external_oidc.token_response_invalid" ||
+                   code_error == "external_oidc.id_token_malformed") {
+            status = 502;
+        } else if (code_error == "external_oidc.unavailable" ||
+                   code_error == "external_oidc.busy" ||
+                   code_error == "external_oidc.jwks_unavailable" ||
+                   code_error == "external_oidc.endpoints_unavailable" ||
+                   code_error == "external_oidc.client_unconfigured") {
+            status = 503;
+        } else if (code_error == "external_issuer.client_auth_method_invalid") {
+            status = 500;
+        }
+        co_return rejected(status, code_error, completed.error().message);
+    }
+    const auto bound = impl.external_identities().resolve(completed->issuer, completed->subject);
+    if (!bound.has_value()) {
+        co_return rejected(403, "auth.external_identity_unmapped",
+                           "external identity is not bound to a principal");
+    }
+    const auto* principal = impl.identity().snapshot()->principal(*bound);
+    if (principal == nullptr) {
+        co_return rejected(409, "auth.external_identity_pending",
+                           "bound principal is not provisioned yet");
+    }
+    if (principal->kind != domain::PrincipalKind::User) {
+        co_return rejected(403, "auth.external_identity_invalid",
+                           "bound principal is not a user");
+    }
+    const auto token = "tok-" + UlidFactory{}.next().str();
+    api::Credential credential;
+    credential.principal = *bound;
+    credential.kind = api::TokenKind::User;
+    credential.scopes = api::kScopeAll;
+    credential.created_at_ms = now_ms;
+    credential.expires_at_ms = token_expiry_ms(now_ms, ttl_ms);
+    const api::CredentialRecord record{api::Auth::digest_of(token), credential};
+    auto minted = mint_credential(impl, record.digest, credential);
+    if (!minted.has_value()) {
+        if (minted.error().code == "auth.credential_capacity") {
+            co_return rejected(429, "auth.credential_capacity",
+                               "credential store capacity reached");
+        }
+        co_return rejected(500, "auth.credential_persist_failed",
+                           "credential store write failed");
+    }
+    impl.external_login_ok_.fetch_add(1, std::memory_order_relaxed);
+    bj::object out = credential_json(record, now_ms);
+    out["token"] = token;
+    out["issuer"] = completed->issuer;
+    out["subject"] = completed->subject;
+    co_return json_res(200, std::move(out));
+}
+
 awaitable<http::response<http::string_body>> handle_impl_inner(Server::Impl& impl,
                                                               const http::request<http::string_body>& req) {
     const std::string target{req.target()};
@@ -14084,8 +14367,12 @@ awaitable<http::response<http::string_body>> handle_impl_inner(Server::Impl& imp
     try {
         const auto qpos = target.find('?');
         const std::string_view path{target.data(), qpos == std::string::npos ? target.size() : qpos};
-        if (impl.cfg().cell.enabled() &&
-            (path == "/v1/cell" || path.starts_with("/v1/cell/"))) {
+        if (req.method() == http::verb::post &&
+            (path == "/v1/auth/external/authorize" ||
+             path == "/v1/auth/external/authorize/complete")) {
+            res = co_await handle_external_login(impl, req);
+        } else if (impl.cfg().cell.enabled() &&
+                   (path == "/v1/cell" || path.starts_with("/v1/cell/"))) {
             res = co_await handle_cell(impl, req);
         } else if (impl.cfg().durable_message_receipts && req.method() == http::verb::get) {
             const auto parts = split_path(path);
@@ -15158,6 +15445,15 @@ void install_server_metrics(Server& server, Server::Impl& impl) {
     counter("oly_auth_external_oidc_refresh_failures_total",
             "Remote OIDC discovery/JWKS refresh attempts failed (previous keys kept)",
             [&server] { return server.external_oidc_refresh_failures(); });
+    counter("oly_auth_external_login_started_total",
+            "OIDC authorization-code login requests started",
+            [&server] { return server.external_login_started(); });
+    counter("oly_auth_external_login_succeeded_total",
+            "OIDC authorization-code logins completed and user tokens issued",
+            [&server] { return server.external_login_succeeded(); });
+    counter("oly_auth_external_login_rejected_total",
+            "OIDC authorization-code login completions rejected",
+            [&server] { return server.external_login_rejected(); });
 
     // Archive tier progress (0 when disabled).
     gauge("oly_tier_enabled", "1 when the archive tier is assembled",
@@ -16342,6 +16638,20 @@ std::uint64_t Server::exchange_rejected() const noexcept {
                             : 0;
 }
 
+std::uint64_t Server::external_login_started() const noexcept {
+    return impl_ != nullptr ? impl_->external_login_started_.load(std::memory_order_relaxed)
+                            : 0;
+}
+
+std::uint64_t Server::external_login_succeeded() const noexcept {
+    return impl_ != nullptr ? impl_->external_login_ok_.load(std::memory_order_relaxed) : 0;
+}
+
+std::uint64_t Server::external_login_rejected() const noexcept {
+    return impl_ != nullptr ? impl_->external_login_rejected_.load(std::memory_order_relaxed)
+                            : 0;
+}
+
 std::uint64_t Server::external_issuer_reload_generation() const noexcept {
     if (impl_ == nullptr) return 0;
     const auto& ring = impl_->cfg().external_issuer_ring;
@@ -16459,6 +16769,9 @@ void Server::stop_locked() noexcept {
     if (impl_->strict_read_pool_) impl_->strict_read_pool_->join();
     // No new cell submissions after API executors stop; join the bounded storage domain.
     if (impl_->cell_io_pool_) impl_->cell_io_pool_->join();
+    // In-flight OIDC token exchanges finish (bounded by the outbound timeout) before the
+    // dedicated lane is destroyed; no waiter is needed to complete the upstream call.
+    if (impl_->oidc_io_pool_) impl_->oidc_io_pool_->join();
     impl_->guards_.clear();
     if (impl_->acceptor) {
         boost::system::error_code ignored;

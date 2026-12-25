@@ -145,6 +145,18 @@ bool valid_external_subject(const std::string_view value) noexcept {
     return visible_ascii(value, kMaxExternalSubjectChars);
 }
 
+const char* oidc_client_auth_method_name(const OidcClientAuthMethod method) noexcept {
+    switch (method) {
+        case OidcClientAuthMethod::client_secret_basic:
+            return "client_secret_basic";
+        case OidcClientAuthMethod::client_secret_post:
+            return "client_secret_post";
+        case OidcClientAuthMethod::none:
+            return "none";
+    }
+    return nullptr;
+}
+
 // ── 非对称断言：JWKS 公钥集（RS256/ES256）──────────────────────────────────
 // 只解析验签所需的最小 JWK 子集，并直接用 OpenSSL 3 EVP 公钥存储；解析结果
 // 不可变，可在多个请求线程间共享读取。任何格式偏差都 fail closed。
@@ -628,6 +640,16 @@ std::size_t ExternalIdentityDirectory::size() const noexcept {
 
 namespace {
 
+bool valid_oidc_runtime_url(const std::string_view text, const std::size_t max_chars) {
+    if (text.empty() || text.size() > max_chars) return false;
+    if (text.find('#') != std::string_view::npos) return false;
+    for (const char raw : text) {
+        const auto c = static_cast<unsigned char>(raw);
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    return net::parse_outbound_url(text).has_value();
+}
+
 // Runtime validation (allow_unresolved_discovery=false): every issuer has exactly one
 // usable key source (secret or JWKS), including discovery issuers after resolution.
 // Config-load validation (true): discovery entries may carry only the source URL.
@@ -671,6 +693,46 @@ Result<void> validate_issuer_list(const std::span<const ExternalIssuer> issuers,
         if (has_jwks && issuer.jwks->keys.empty()) {
             return unexpected(ext_error("external_issuer.key_material_invalid",
                                         "issuer JWKS must contain at least one key"));
+        }
+        if (issuer.oidc_client.has_value()) {
+            const auto& client = *issuer.oidc_client;
+            if (!has_discovery) {
+                return unexpected(ext_error("external_issuer.oidc_client_invalid",
+                                            "oidc_client requires oidc_discovery_url"));
+            }
+            if (!visible_ascii(client.client_id, kMaxOidcClientIdChars)) {
+                return unexpected(ext_error(
+                    "external_issuer.client_id_invalid",
+                    "OIDC client_id must be 1..256 visible ASCII characters"));
+            }
+            if (!valid_oidc_runtime_url(client.redirect_uri, net::kMaxOutboundUrlChars)) {
+                return unexpected(ext_error("external_issuer.redirect_uri_invalid",
+                                            "OIDC redirect_uri is invalid"));
+            }
+            if (oidc_client_auth_method_name(client.auth_method) == nullptr) {
+                return unexpected(ext_error("external_issuer.client_auth_method_invalid",
+                                            "OIDC client auth method is invalid"));
+            }
+            if (client.auth_method == OidcClientAuthMethod::none) {
+                if (!client.client_secret.empty()) {
+                    return unexpected(ext_error(
+                        "external_issuer.client_secret_invalid",
+                        "public OIDC client (auth_method none) must not carry a secret"));
+                }
+            } else if (client.client_secret.size() < kMinOidcClientSecretBytes ||
+                       client.client_secret.size() > kMaxOidcClientSecretBytes) {
+                return unexpected(ext_error("external_issuer.client_secret_invalid",
+                                            "OIDC client secret must be 16..128 bytes"));
+            }
+            if (!allow_unresolved_discovery &&
+                (!valid_oidc_runtime_url(issuer.authorization_endpoint,
+                                         net::kMaxOutboundUrlChars) ||
+                 !valid_oidc_runtime_url(issuer.token_endpoint,
+                                         net::kMaxOutboundUrlChars))) {
+                return unexpected(ext_error(
+                    "external_issuer.oidc_endpoints_unavailable",
+                    "OIDC login issuer has no resolved authorization/token endpoints"));
+            }
         }
         for (std::size_t j = 0; j < i; ++j) {
             if (issuers[j].issuer == issuer.issuer) {
@@ -931,12 +993,12 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
         return corrupt("root must contain exactly version and issuers");
     }
     const auto version = json_u64(root.at("version"));
-    if (!version.has_value() || (*version != kIssuerFileVersion && *version != 2 &&
-                                 *version != 3)) {
+    if (!version.has_value() || *version < kIssuerFileVersion || *version > 4) {
         return corrupt("unsupported version");
     }
     const auto is_v1 = *version == kIssuerFileVersion;
     const auto is_v3 = *version == 3;
+    const auto is_v4 = *version == 4;
     if (!root.at("issuers").is_array()) return corrupt("issuers must be an array");
     const auto& array = root.at("issuers").as_array();
     if (array.size() > kMaxExternalIssuers) {
@@ -955,17 +1017,30 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
         const bool has_jwks = object.contains("jwks");
         const bool has_jwks_file = object.contains("jwks_file");
         const bool has_oidc = object.contains("oidc_discovery_url");
+        const bool has_client = object.contains("oidc_client");
         const int sources = static_cast<int>(has_secret) + static_cast<int>(has_jwks) +
                             static_cast<int>(has_jwks_file) + static_cast<int>(has_oidc);
         if (is_v1) {
-            if (object.size() != 3 || !has_secret) {
+            if (object.size() != 3 || !has_secret || has_client) {
                 return corrupt("issuer entry must contain exactly issuer, audience and secret_hex");
             }
-        } else if (object.size() != 3 || sources != 1) {
-            return corrupt(
-                "issuer entry must contain issuer, audience and exactly one key source");
-        } else if (has_oidc && !is_v3) {
-            return corrupt("oidc_discovery_url requires issuer configuration version 3");
+        } else if (!is_v4) {
+            if (object.size() != 3 || sources != 1 || has_client) {
+                return corrupt(
+                    "issuer entry must contain issuer, audience and exactly one key source");
+            }
+            if (has_oidc && !is_v3) {
+                return corrupt("oidc_discovery_url requires issuer configuration version 3");
+            }
+        } else {
+            const std::size_t expected = has_client ? 4u : 3u;
+            if (object.size() != expected || sources != 1) {
+                return corrupt(
+                    "issuer entry must contain issuer, audience, exactly one key source and optional oidc_client");
+            }
+            if (has_client && !has_oidc) {
+                return corrupt("oidc_client requires oidc_discovery_url");
+            }
         }
         ExternalIssuer issuer;
         issuer.issuer = std::string{object.at("issuer").as_string()};
@@ -1015,6 +1090,64 @@ Result<std::vector<ExternalIssuer>> load_external_issuer_file(
                             "issuer oidc_discovery_url is invalid");
             }
             issuer.oidc_discovery_url = raw_url;
+        }
+        if (has_client) {
+            if (!object.at("oidc_client").is_object()) {
+                return fail("external_issuer.oidc_client_invalid",
+                            "issuer oidc_client must be an object");
+            }
+            const auto& client = object.at("oidc_client").as_object();
+            for (const auto& field : client) {
+                const std::string_view key{field.key()};
+                if (key != "client_id" && key != "auth_method" &&
+                    key != "client_secret_hex" && key != "redirect_uri") {
+                    return fail("external_issuer.oidc_client_invalid",
+                                "issuer oidc_client contains an unknown field");
+                }
+            }
+            if (!client.contains("client_id") || !client.contains("auth_method") ||
+                !client.contains("redirect_uri") || !client.at("client_id").is_string() ||
+                !client.at("auth_method").is_string() ||
+                !client.at("redirect_uri").is_string()) {
+                return fail(
+                    "external_issuer.oidc_client_invalid",
+                    "issuer oidc_client requires string client_id, auth_method and redirect_uri");
+            }
+            ExternalOidcClient parsed_client;
+            parsed_client.client_id = std::string{client.at("client_id").as_string()};
+            parsed_client.redirect_uri = std::string{client.at("redirect_uri").as_string()};
+            const std::string_view auth_method{client.at("auth_method").as_string()};
+            if (auth_method == "client_secret_basic") {
+                parsed_client.auth_method = OidcClientAuthMethod::client_secret_basic;
+            } else if (auth_method == "client_secret_post") {
+                parsed_client.auth_method = OidcClientAuthMethod::client_secret_post;
+            } else if (auth_method == "none") {
+                parsed_client.auth_method = OidcClientAuthMethod::none;
+            } else {
+                return fail("external_issuer.client_auth_method_invalid",
+                            "issuer oidc_client auth_method must be client_secret_basic, "
+                            "client_secret_post or none");
+            }
+            const bool has_client_secret = client.contains("client_secret_hex");
+            if (parsed_client.auth_method == OidcClientAuthMethod::none) {
+                if (has_client_secret) {
+                    return fail("external_issuer.client_secret_invalid",
+                                "issuer oidc_client auth_method none must omit client_secret_hex");
+                }
+            } else {
+                if (!has_client_secret || !client.at("client_secret_hex").is_string()) {
+                    return fail(
+                        "external_issuer.client_secret_invalid",
+                        "issuer oidc_client requires client_secret_hex for confidential clients");
+                }
+                const auto raw = from_hex(client.at("client_secret_hex").as_string());
+                if (!raw.has_value()) {
+                    return fail("external_issuer.client_secret_invalid",
+                                "issuer oidc_client client_secret_hex is not valid hexadecimal");
+                }
+                parsed_client.client_secret = *raw;
+            }
+            issuer.oidc_client = std::move(parsed_client);
         }
         out.push_back(std::move(issuer));
     }
@@ -1232,6 +1365,197 @@ Result<VerifiedExternalAssertion> verify_external_assertion(
     return out;
 }
 
+Result<VerifiedOidcIdToken> verify_oidc_id_token(const std::string_view id_token,
+                                                  const ExternalIssuer& issuer,
+                                                  const std::string_view expected_nonce,
+                                                  const std::uint64_t now_ms) {
+    const auto malformed = [](const char* detail) {
+        return unexpected(ext_error("external_oidc.id_token_malformed", detail));
+    };
+    const auto claims_invalid = [](const char* detail) {
+        return unexpected(ext_error("external_oidc.claims_invalid", detail));
+    };
+    if (!issuer.oidc_client.has_value()) {
+        return unexpected(ext_error("external_oidc.client_unconfigured",
+                                    "OIDC client is not configured"));
+    }
+    if (issuer.jwks == nullptr) {
+        return unexpected(ext_error("external_oidc.jwks_unavailable",
+                                    "OIDC issuer has no resolved JWKS"));
+    }
+    if (id_token.empty() || id_token.size() > kMaxOidcIdTokenBytes) {
+        return malformed("id_token size out of bounds");
+    }
+    const auto dot1 = id_token.find('.');
+    const auto dot2 = dot1 == std::string_view::npos
+                          ? std::string_view::npos
+                          : id_token.find('.', dot1 + 1);
+    if (dot1 == std::string_view::npos || dot2 == std::string_view::npos ||
+        id_token.find('.', dot2 + 1) != std::string_view::npos) {
+        return malformed("id_token must have three compact segments");
+    }
+    const auto header_seg = id_token.substr(0, dot1);
+    const auto payload_seg = id_token.substr(dot1 + 1, dot2 - dot1 - 1);
+    const auto signature_seg = id_token.substr(dot2 + 1);
+    if (header_seg.empty() || payload_seg.empty() || signature_seg.empty() ||
+        header_seg.size() > 1024 || payload_seg.size() > 8192 || signature_seg.size() > 2048) {
+        return malformed("id_token segment missing or too large");
+    }
+    auto header_raw = from_base64url(header_seg);
+    if (!header_raw.has_value()) return malformed("id_token header is not valid base64url");
+    auto payload_raw = from_base64url(payload_seg);
+    if (!payload_raw.has_value()) return malformed("id_token payload is not valid base64url");
+    auto signature_raw = from_base64url(signature_seg);
+    if (!signature_raw.has_value()) return malformed("id_token signature is not valid base64url");
+
+    const auto parse_object = [](const std::vector<std::byte>& raw) -> std::optional<bj::object> {
+        try {
+            const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+            auto value = bj::parse(text);
+            if (!value.is_object()) return std::nullopt;
+            return std::move(value.as_object());
+        } catch (...) {
+            return std::nullopt;
+        }
+    };
+    auto header = parse_object(*header_raw);
+    if (!header.has_value()) return malformed("id_token header is not a JSON object");
+    const auto alg_it = header->find("alg");
+    if (alg_it == header->end() || !alg_it->value().is_string()) {
+        return malformed("id_token alg header is missing");
+    }
+    const std::string_view alg{alg_it->value().as_string()};
+    if (alg != "RS256" && alg != "ES256") {
+        return unexpected(ext_error("external_oidc.algorithm_unsupported",
+                                    "id_token algorithm is not asymmetric RS256/ES256"));
+    }
+    if (const auto typ_it = header->find("typ"); typ_it != header->end()) {
+        if (!typ_it->value().is_string() ||
+            !ascii_iequals(typ_it->value().as_string(), "JWT")) {
+            return malformed("id_token typ must be JWT");
+        }
+    }
+    if (header->contains("crit")) {
+        return malformed("critical header extensions are not supported");
+    }
+    std::string kid;
+    bool has_kid = false;
+    if (const auto kid_it = header->find("kid"); kid_it != header->end()) {
+        if (!kid_it->value().is_string()) return malformed("id_token kid must be a string");
+        kid = std::string{kid_it->value().as_string()};
+        if (!visible_ascii(kid, kMaxExternalKidChars)) return malformed("id_token kid is invalid");
+        has_kid = true;
+    }
+    const std::string_view signing_input = id_token.substr(0, dot2);
+    bool matched_key = false;
+    bool verified = false;
+    for (const auto& key : issuer.jwks->keys) {
+        if (key.alg != alg) continue;
+        if (has_kid && (!key.has_kid || key.kid != kid)) continue;
+        matched_key = true;
+        if (verify_jwk_signature(key, signing_input, *signature_raw)) {
+            verified = true;
+            break;
+        }
+    }
+    if (!matched_key) {
+        return unexpected(ext_error("external_oidc.key_unknown",
+                                    "id_token signing key is not trusted"));
+    }
+    if (!verified) {
+        return unexpected(ext_error("external_oidc.signature_invalid",
+                                    "id_token signature verification failed"));
+    }
+
+    auto payload = parse_object(*payload_raw);
+    if (!payload.has_value()) return malformed("id_token payload is not a JSON object");
+    const auto issuer_claim = claim_string(*payload, "iss");
+    if (!issuer_claim.has_value() || !valid_external_issuer(*issuer_claim)) {
+        return claims_invalid("iss claim missing or invalid");
+    }
+    if (*issuer_claim != issuer.issuer) {
+        return unexpected(ext_error("external_oidc.issuer_mismatch",
+                                    "id_token issuer does not match the configured issuer"));
+    }
+    const auto subject_claim = claim_string(*payload, "sub");
+    if (!subject_claim.has_value() || !valid_external_subject(*subject_claim)) {
+        return claims_invalid("sub claim missing or invalid");
+    }
+    const std::string& client_id = issuer.oidc_client->client_id;
+    const auto aud_it = payload->find("aud");
+    if (aud_it == payload->end()) return claims_invalid("aud claim missing");
+    bool audience_ok = false;
+    bool multiple_audiences = false;
+    if (aud_it->value().is_string()) {
+        audience_ok = aud_it->value().as_string() == client_id;
+    } else if (aud_it->value().is_array()) {
+        const auto& array = aud_it->value().as_array();
+        if (array.empty()) return claims_invalid("aud claim must not be empty");
+        multiple_audiences = array.size() > 1;
+        for (const auto& element : array) {
+            if (!element.is_string()) return claims_invalid("aud array must contain strings");
+            if (element.as_string() == client_id) audience_ok = true;
+        }
+    } else {
+        return claims_invalid("aud claim has invalid type");
+    }
+    if (!audience_ok) {
+        return unexpected(ext_error("external_oidc.audience_mismatch",
+                                    "id_token audience does not include the OIDC client"));
+    }
+    const auto azp_it = payload->find("azp");
+    if (azp_it != payload->end()) {
+        if (!azp_it->value().is_string() || azp_it->value().as_string() != client_id) {
+            return claims_invalid("azp claim does not match the OIDC client");
+        }
+    } else if (multiple_audiences) {
+        return claims_invalid("azp claim is required for multiple audiences");
+    }
+    const auto nonce_claim = claim_string(*payload, "nonce");
+    if (!nonce_claim.has_value()) return claims_invalid("nonce claim missing or invalid");
+    const std::span<const std::byte> expected_nonce_bytes(
+        reinterpret_cast<const std::byte*>(expected_nonce.data()), expected_nonce.size());
+    const std::span<const std::byte> actual_nonce_bytes(
+        reinterpret_cast<const std::byte*>(nonce_claim->data()), nonce_claim->size());
+    if (!constant_time_equal(expected_nonce_bytes, actual_nonce_bytes)) {
+        return unexpected(ext_error("external_oidc.nonce_mismatch",
+                                    "id_token nonce does not match the login request"));
+    }
+    const auto exp_it = payload->find("exp");
+    if (exp_it == payload->end()) return claims_invalid("exp claim missing");
+    const auto exp_s = json_u64(exp_it->value());
+    if (!exp_s.has_value() || *exp_s > std::numeric_limits<std::uint64_t>::max() / 1000) {
+        return claims_invalid("exp claim invalid");
+    }
+    const auto exp_ms = *exp_s * 1000;
+    if (now_ms >= exp_ms) {
+        return unexpected(ext_error("external_oidc.expired", "id_token has expired"));
+    }
+    const auto iat_s = claim_time_seconds(*payload, "iat");
+    if (!iat_s.has_value() || *iat_s > std::numeric_limits<std::uint64_t>::max() / 1000) {
+        return claims_invalid("iat claim missing or invalid");
+    }
+    const auto iat_ms = *iat_s * 1000;
+    if (iat_ms > now_ms + kExternalAssertionFutureSkewMs) {
+        return claims_invalid("iat claim is in the future");
+    }
+    if (exp_ms <= iat_ms) return claims_invalid("exp must be after iat");
+    if (payload->contains("nbf")) {
+        const auto nbf_s = claim_time_seconds(*payload, "nbf");
+        if (!nbf_s.has_value() || *nbf_s > std::numeric_limits<std::uint64_t>::max() / 1000) {
+            return claims_invalid("nbf claim invalid");
+        }
+        if (now_ms + kExternalAssertionNbfLeewayMs < *nbf_s * 1000) {
+            return unexpected(ext_error("external_oidc.not_yet_valid",
+                                        "id_token is not valid yet"));
+        }
+    }
+    VerifiedOidcIdToken out;
+    out.issuer = std::move(*issuer_claim);
+    out.subject = std::move(*subject_claim);
+    return out;
+}
+
 struct ExternalReplayCache::Impl {
     explicit Impl(const std::size_t max_entries) : capacity(max_entries) {}
 
@@ -1327,6 +1651,8 @@ struct ExternalIssuerRing::Impl {
     struct OidcState {
         std::string discovery_url;
         std::shared_ptr<const ExternalJwks> jwks;
+        std::string authorization_endpoint;
+        std::string token_endpoint;
         bool fresh{false};
     };
 
@@ -1335,6 +1661,7 @@ struct ExternalIssuerRing::Impl {
         std::string discovery_url;
         bool ok{false};
         std::shared_ptr<const ExternalJwks> jwks;
+        OidcDiscoveryDocument document;
         Error error;
     };
 
@@ -1397,6 +1724,8 @@ struct ExternalIssuerRing::Impl {
                     continue;  // fail closed: unresolved discovery issuer is not trusted
                 }
                 runtime.jwks = it->second.jwks;
+                runtime.authorization_endpoint = it->second.authorization_endpoint;
+                runtime.token_endpoint = it->second.token_endpoint;
             }
             out.push_back(std::move(runtime));
         }
@@ -1419,6 +1748,8 @@ struct ExternalIssuerRing::Impl {
                 existing->second.discovery_url == entry.oidc_discovery_url &&
                 existing->second.jwks != nullptr) {
                 state.jwks = existing->second.jwks;
+                state.authorization_endpoint = existing->second.authorization_endpoint;
+                state.token_endpoint = existing->second.token_endpoint;
                 state.fresh = existing->second.fresh;
             }
             if (!state.fresh) pending = true;
@@ -1446,10 +1777,11 @@ struct ExternalIssuerRing::Impl {
             outcome.issuer = item.issuer;
             outcome.discovery_url = item.oidc_discovery_url;
             try {
-                auto fetched = fetch_oidc_jwks(item, http);
+                auto fetched = fetch_oidc_discovery(item, http);
                 if (fetched.has_value()) {
                     outcome.ok = true;
-                    outcome.jwks = std::move(*fetched);
+                    outcome.jwks = std::move(fetched->jwks);
+                    outcome.document = std::move(fetched->document);
                 } else {
                     outcome.error = fetched.error();
                 }
@@ -1479,6 +1811,8 @@ struct ExternalIssuerRing::Impl {
             state.discovery_url = outcome.discovery_url;
             if (outcome.ok && outcome.jwks != nullptr) {
                 state.jwks = std::move(outcome.jwks);
+                state.authorization_endpoint = std::move(outcome.document.authorization_endpoint);
+                state.token_endpoint = std::move(outcome.document.token_endpoint);
                 state.fresh = true;
                 changed = true;
                 if (count_stats) ++oidc_successes;
@@ -1577,11 +1911,13 @@ Result<std::shared_ptr<ExternalIssuerRing>> ExternalIssuerRing::open(
     }
     const auto http = impl->http_options();
     for (const auto& item : initial_oidc) {
-        auto fetched = fetch_oidc_jwks(item, http);
+        auto fetched = fetch_oidc_discovery(item, http);
         if (!fetched.has_value()) return unexpected(fetched.error());
         Impl::OidcState state;
         state.discovery_url = item.oidc_discovery_url;
-        state.jwks = std::move(*fetched);
+        state.jwks = std::move(fetched->jwks);
+        state.authorization_endpoint = std::move(fetched->document.authorization_endpoint);
+        state.token_endpoint = std::move(fetched->document.token_endpoint);
         state.fresh = true;
         impl->oidc.emplace(item.issuer, std::move(state));
     }
@@ -1672,6 +2008,8 @@ Result<void> ExternalIssuerRing::reload() {
             Impl::OidcState state;
             state.discovery_url = outcome.discovery_url;
             state.jwks = std::move(outcome.jwks);
+            state.authorization_endpoint = std::move(outcome.document.authorization_endpoint);
+            state.token_endpoint = std::move(outcome.document.token_endpoint);
             state.fresh = true;
             im.oidc.emplace(outcome.issuer, std::move(state));
         }
@@ -1694,6 +2032,11 @@ void ExternalIssuerRing::request_refresh() noexcept {
     if (impl_->stop || !impl_->has_oidc || !impl_->worker.joinable()) return;
     impl_->refresh_requested = true;
     impl_->cv.notify_all();
+}
+
+ExternalIssuerRingOptions ExternalIssuerRing::options() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->options;
 }
 
 std::uint64_t ExternalIssuerRing::reload_generation() const noexcept {

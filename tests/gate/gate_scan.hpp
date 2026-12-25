@@ -147,6 +147,10 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/api/src/external_identity.cpp", "std::unique_lock", "OIDC 刷新等待与状态锁"},
         {"src/api/src/external_identity.cpp", "_commit(", "外部身份绑定快照低频持久写（Windows flush）"},
         {"src/api/src/external_identity.cpp", "fsync(", "外部身份绑定快照文件/目录低频持久发布（POSIX）"},
+        // OIDC authorization-code login ledger: one short mutex protects the bounded
+        // pending state map only (never held across outbound HTTP or token exchange).
+        {"src/api/src/external_login.cpp", "std::mutex", "待完成 OIDC 登录台账短串行化（不跨网络/IO）"},
+        {"src/api/src/external_login.cpp", "std::lock_guard", "登录台账增删/过期清理短临界区"},
         // PostgreSQL 事务独占连接；池锁只保护槽位借还，网络等待不持池锁。
         // 共享 libpq 连接池为所有 *_pg 适配器提供同一槽位借还实现。
         {"src/pg/src/pool.cpp", "std::mutex", "libpq 共享连接池槽位所有权"},

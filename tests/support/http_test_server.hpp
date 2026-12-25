@@ -37,6 +37,26 @@ struct HttpTestReply {
     std::chrono::milliseconds delay{0};  // test-only: delay before writing response
 };
 
+// Full request snapshot for handlers that must inspect headers/body (e.g. OIDC token
+// endpoint form validation and Basic client authentication). Header names are lowercase.
+struct HttpTestRequest {
+    std::string method;
+    std::string target;
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+
+    [[nodiscard]] std::string header(std::string_view name) const {
+        std::string key{name};
+        for (char& ch : key) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        for (const auto& [header_name, value] : headers) {
+            if (header_name == key) return value;
+        }
+        return {};
+    }
+};
+
 struct HttpTestServerOptions {
     bool tls{false};
     std::filesystem::path cert_file;
@@ -47,9 +67,71 @@ class HttpTestServer final {
 public:
     using Handler =
         std::function<HttpTestReply(std::string_view method, std::string_view target)>;
+    using FullHandler = std::function<HttpTestReply(const HttpTestRequest& request)>;
 
     HttpTestServer(Handler handler, HttpTestServerOptions options = {})
         : handler_(std::move(handler)), options_(std::move(options)), acceptor_(io_) {
+        initialize();
+    }
+
+    HttpTestServer(FullHandler handler, HttpTestServerOptions options = {})
+        : full_handler_(std::move(handler)), options_(std::move(options)), acceptor_(io_) {
+        initialize();
+    }
+
+    ~HttpTestServer() { stop(); }
+
+    HttpTestServer(const HttpTestServer&) = delete;
+    HttpTestServer& operator=(const HttpTestServer&) = delete;
+
+    bool start() {
+        if (!error_.empty() || started_) return error_.empty();
+        started_ = true;
+        thread_ = std::thread([this] { serve(); });
+        return true;
+    }
+
+    [[nodiscard]] const std::string& error() const { return error_; }
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+    [[nodiscard]] std::uint64_t requests() const noexcept {
+        return requests_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::string base_url() const {
+        return std::string{options_.tls ? "https://localhost:" : "http://127.0.0.1:"} +
+               std::to_string(port_);
+    }
+
+    void set_handler(Handler handler) {
+        std::lock_guard lock(handler_mu_);
+        handler_ = std::move(handler);
+    }
+
+    void set_full_handler(FullHandler handler) {
+        std::lock_guard lock(handler_mu_);
+        full_handler_ = std::move(handler);
+    }
+
+    void stop() {
+        if (!started_) {
+            boost::system::error_code ignored;
+            acceptor_.close(ignored);
+            return;
+        }
+        stop_.store(true, std::memory_order_release);
+        // Wake the blocking accept with a loopback connection.
+        boost::system::error_code ec;
+        boost::asio::ip::tcp::socket wake(acceptor_.get_executor());
+        wake.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"),
+                                                    port_),
+                     ec);
+        if (thread_.joinable()) thread_.join();
+        boost::system::error_code ignored;
+        acceptor_.close(ignored);
+        started_ = false;
+    }
+
+private:
+    void initialize() {
         namespace asio = boost::asio;
         using tcp = asio::ip::tcp;
         boost::system::error_code ec;
@@ -83,53 +165,6 @@ public:
         }
     }
 
-    ~HttpTestServer() { stop(); }
-
-    HttpTestServer(const HttpTestServer&) = delete;
-    HttpTestServer& operator=(const HttpTestServer&) = delete;
-
-    bool start() {
-        if (!error_.empty() || started_) return error_.empty();
-        started_ = true;
-        thread_ = std::thread([this] { serve(); });
-        return true;
-    }
-
-    [[nodiscard]] const std::string& error() const { return error_; }
-    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
-    [[nodiscard]] std::uint64_t requests() const noexcept {
-        return requests_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::string base_url() const {
-        return std::string{options_.tls ? "https://localhost:" : "http://127.0.0.1:"} +
-               std::to_string(port_);
-    }
-
-    void set_handler(Handler handler) {
-        std::lock_guard lock(handler_mu_);
-        handler_ = std::move(handler);
-    }
-
-    void stop() {
-        if (!started_) {
-            boost::system::error_code ignored;
-            acceptor_.close(ignored);
-            return;
-        }
-        stop_.store(true, std::memory_order_release);
-        // Wake the blocking accept with a loopback connection.
-        boost::system::error_code ec;
-        boost::asio::ip::tcp::socket wake(acceptor_.get_executor());
-        wake.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"),
-                                                    port_),
-                     ec);
-        if (thread_.joinable()) thread_.join();
-        boost::system::error_code ignored;
-        acceptor_.close(ignored);
-        started_ = false;
-    }
-
-private:
     template <typename Stream>
     void handle_connection(Stream& stream) {
         namespace beast = boost::beast;
@@ -140,15 +175,29 @@ private:
         http::read(stream, buffer, request, ec);
         if (ec) return;
         requests_.fetch_add(1, std::memory_order_relaxed);
+        HttpTestRequest info;
+        info.method = std::string{request.method_string()};
+        info.target = std::string{request.target()};
+        info.body = request.body();
+        for (const auto& field : request) {
+            std::string name{field.name_string()};
+            for (char& ch : name) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            info.headers.emplace_back(std::move(name), std::string{field.value()});
+        }
         Handler handler;
+        FullHandler full_handler;
         {
             std::lock_guard lock(handler_mu_);
             handler = handler_;
+            full_handler = full_handler_;
         }
         HttpTestReply reply;
-        if (handler) {
-            reply = handler(std::string_view{request.method_string()},
-                            std::string_view{request.target()});
+        if (full_handler) {
+            reply = full_handler(info);
+        } else if (handler) {
+            reply = handler(info.method, info.target);
         } else {
             reply.status = 500;
             reply.body = "no handler";
@@ -199,6 +248,7 @@ private:
     }
 
     Handler handler_;
+    FullHandler full_handler_;
     HttpTestServerOptions options_;
     std::mutex handler_mu_;
     boost::asio::io_context io_;

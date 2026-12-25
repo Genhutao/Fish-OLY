@@ -33,6 +33,15 @@ Error net_error(const char* code, const char* message) {
     return Error{code, message};
 }
 
+// One outbound request shape: GET (empty) or a bounded POST form payload. Redirects are
+// resolved only by the GET driver; POST performs exactly one hop.
+struct RequestSpec {
+    bool post{false};
+    std::string_view body;
+    std::string_view content_type;
+    std::string_view authorization;
+};
+
 bool is_digit(const char c) noexcept {
     return c >= '0' && c <= '9';
 }
@@ -166,11 +175,12 @@ struct Hop {
     Stream& stream;
     const OutboundUrl& url;
     const OutboundHttpGetOptions& options;
+    const RequestSpec& spec;
     tcp::resolver resolver;
     asio::steady_timer timer;
     beast::flat_buffer buffer;
     http::response_parser<http::string_body> parser;
-    http::request<http::empty_body> request;
+    http::request<http::string_body> request;
 
     bool tls;
     bool done{false};
@@ -182,11 +192,12 @@ struct Hop {
     std::string body;
 
     Hop(asio::io_context& io, Stream& stream_ref, const OutboundUrl& parsed_url,
-        const OutboundHttpGetOptions& opts, const bool use_tls)
+        const OutboundHttpGetOptions& opts, const bool use_tls, const RequestSpec& request_spec)
         : ioc(io),
           stream(stream_ref),
           url(parsed_url),
           options(opts),
+          spec(request_spec),
           resolver(io),
           timer(io),
           tls(use_tls) {
@@ -274,13 +285,21 @@ struct Hop {
     }
 
     void send() {
-        request.method(http::verb::get);
+        request.method(spec.post ? http::verb::post : http::verb::get);
         request.target(url.target);
         request.version(11);
         request.set(http::field::host, url.host_header);
         request.set(http::field::user_agent, "oly-net/1");
         request.set(http::field::accept, "application/json");
         request.set(http::field::connection, "close");
+        if (spec.post) {
+            request.set(http::field::content_type, spec.content_type);
+            if (!spec.authorization.empty()) {
+                request.set(http::field::authorization, spec.authorization);
+            }
+            request.body() = std::string{spec.body};
+            request.prepare_payload();
+        }
         http::async_write(stream, request,
                           [this](const boost::system::error_code ec, const std::size_t) {
                               if (done) return;
@@ -325,12 +344,15 @@ struct Hop {
 
 template <typename Stream>
 Result<RawResponse> run_hop(asio::io_context& ioc, Stream& stream, const OutboundUrl& url,
-                            const OutboundHttpGetOptions& options, const bool tls) {
-    Hop<Stream> hop(ioc, stream, url, options, tls);
+                            const OutboundHttpGetOptions& options, const bool tls,
+                            const RequestSpec& spec) {
+    Hop<Stream> hop(ioc, stream, url, options, tls, spec);
     hop.start();
     ioc.run();
     if (hop.failure != nullptr) {
-        return unexpected(net_error(hop.failure, "outbound HTTP GET failed"));
+        return unexpected(net_error(hop.failure, spec.post
+                                                  ? "outbound HTTP POST failed"
+                                                  : "outbound HTTP GET failed"));
     }
     RawResponse out;
     out.status = hop.status;
@@ -340,7 +362,8 @@ Result<RawResponse> run_hop(asio::io_context& ioc, Stream& stream, const Outboun
     return out;
 }
 
-Result<RawResponse> perform_hop(const OutboundUrl& url, const OutboundHttpGetOptions& options) {
+Result<RawResponse> perform_hop(const OutboundUrl& url, const OutboundHttpGetOptions& options,
+                                const RequestSpec& spec) {
     asio::io_context ioc;
     if (url.scheme == "https") {
         rpc::TlsClientOptions tls_options;
@@ -353,14 +376,14 @@ Result<RawResponse> perform_hop(const OutboundUrl& url, const OutboundHttpGetOpt
                                         "outbound TLS trust configuration is invalid"));
         }
         asio::ssl::stream<beast::tcp_stream> stream(ioc, **ctx);
-        auto result = run_hop(ioc, stream, url, options, /*tls=*/true);
+        auto result = run_hop(ioc, stream, url, options, /*tls=*/true, spec);
         if (!result.has_value()) return result;
         boost::system::error_code ignored;
         stream.next_layer().socket().close(ignored);
         return result;
     }
     beast::tcp_stream stream(ioc);
-    auto result = run_hop(ioc, stream, url, options, /*tls=*/false);
+    auto result = run_hop(ioc, stream, url, options, /*tls=*/false, spec);
     if (!result.has_value()) return result;
     boost::system::error_code ignored;
     stream.socket().close(ignored);
@@ -494,7 +517,7 @@ Result<OutboundHttpResponse> outbound_http_get(const std::string_view url,
         }
         Result<RawResponse> raw = [&]() -> Result<RawResponse> {
             try {
-                return perform_hop(*parsed, options);
+                return perform_hop(*parsed, options, RequestSpec{});
             } catch (...) {
                 return unexpected(net_error("net.http.internal_error",
                                             "outbound HTTP GET failed"));
@@ -528,6 +551,67 @@ Result<OutboundHttpResponse> outbound_http_get(const std::string_view url,
         return response;
     }
     return unexpected(net_error("net.http.redirect_limit", "outbound redirect limit exceeded"));
+}
+
+Result<OutboundHttpResponse> outbound_http_post(const std::string_view url,
+                                                const std::string_view body,
+                                                const OutboundHttpPostOptions& options) {
+    constexpr std::size_t kMaxRequestBytes = 16u << 20;
+    const auto options_invalid = [] {
+        return unexpected(net_error("net.http.options_invalid",
+                                    "outbound POST options are invalid"));
+    };
+    if (options.timeout.count() <= 0 || options.max_response_bytes == 0 ||
+        options.max_header_bytes == 0 || options.max_header_bytes > (16u << 20) ||
+        options.max_request_bytes == 0 || options.max_request_bytes > kMaxRequestBytes) {
+        return options_invalid();
+    }
+    if (options.content_type.empty() || options.content_type.size() > 128) {
+        return options_invalid();
+    }
+    for (const char ch : options.content_type) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c > 0x7e) return options_invalid();
+    }
+    if (options.authorization.size() > 4096) return options_invalid();
+    for (const char ch : options.authorization) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c > 0x7e) return options_invalid();
+    }
+    if (body.size() > options.max_request_bytes) {
+        return unexpected(net_error("net.http.request_too_large",
+                                    "outbound POST body exceeds the request limit"));
+    }
+    auto parsed = parse_outbound_url(url);
+    if (!parsed.has_value()) return unexpected(parsed.error());
+
+    OutboundHttpGetOptions hop_options;
+    hop_options.max_response_bytes = options.max_response_bytes;
+    hop_options.max_header_bytes = options.max_header_bytes;
+    hop_options.timeout = options.timeout;
+    hop_options.ca_file = options.ca_file;
+
+    RequestSpec spec;
+    spec.post = true;
+    spec.body = body;
+    spec.content_type = options.content_type;
+    spec.authorization = options.authorization;
+    Result<RawResponse> raw = [&]() -> Result<RawResponse> {
+        try {
+            return perform_hop(*parsed, hop_options, spec);
+        } catch (...) {
+            return unexpected(net_error("net.http.internal_error",
+                                        "outbound HTTP POST failed"));
+        }
+    }();
+    if (!raw.has_value()) return unexpected(raw.error());
+    // Redirects are never followed for POST: a 3xx is returned to the caller as-is.
+    OutboundHttpResponse response;
+    response.status = raw->status;
+    response.body = std::move(raw->body);
+    response.final_url = std::string{url};
+    response.redirected = false;
+    return response;
 }
 
 }  // namespace oly::net

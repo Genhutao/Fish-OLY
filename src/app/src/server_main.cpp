@@ -1729,6 +1729,9 @@ int run_server(const int argc, char** argv) {
         // 复制线：任一角色启用即有 1 条（备份也需要它推进收口）。
         const std::size_t replica_threads =
             (cfg.replica_listen || !cfg.replica_peer_node.empty()) ? 1 : 0;
+        // OIDC 授权码换 token 专线：装配了受信任外部 issuer 配置（静态列表或热重载环）时 1 条。
+        const std::size_t oidc_io_threads =
+            (cfg.external_issuer_ring != nullptr || !cfg.external_issuers.empty()) ? 1 : 0;
         const auto budget = app::ThreadBudget::standard(cfg.session_loops, cfg.api_io_threads,
                                                        gdeps.loop_count, llm_io_threads,
                                                        compute_threads, archive_threads,
@@ -1738,7 +1741,8 @@ int run_server(const int argc, char** argv) {
                                                        0 /* task_storage runs in oly-task-worker */,
                                                        budget_worker_threads,
                                                        entitlement_worker_threads,
-                                                       autonomy_worker_threads);
+                                                       autonomy_worker_threads,
+                                                       oidc_io_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
@@ -1748,7 +1752,8 @@ int run_server(const int argc, char** argv) {
                                      0 /* task_storage */,
                                      budget_worker_threads,
                                      entitlement_worker_threads,
-                                     autonomy_worker_threads);
+                                     autonomy_worker_threads,
+                                     oidc_io_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }

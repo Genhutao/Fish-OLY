@@ -266,7 +266,7 @@ TEST_CASE("trusted issuer configuration is parsed strictly without echoing secre
         CHECK(result.error().code == code);
         CHECK(result.error().message.find("deadbeef") == std::string::npos);
     };
-    expect_bad(R"({"version":4,"issuers":[]})", "external_issuer.file_corrupt");
+    expect_bad(R"({"version":5,"issuers":[]})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":[],"extra":1})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":{}})", "external_issuer.file_corrupt");
     expect_bad(R"({"version":1,"issuers":[{"issuer":"https://idp","audience":"a"}]})",
@@ -915,20 +915,35 @@ bool wait_for_predicate(Predicate&& predicate,
 
 TEST_CASE("OIDC discovery documents are validated strictly", "[api][external_identity]") {
     const std::string iss = "https://idp.example.test";
+    const std::string required =
+        R"("issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks",)"
+        R"("authorization_endpoint":"https://idp.example.test/auth",)"
+        R"("token_endpoint":"https://idp.example.test/token",)"
+        R"("response_types_supported":["code"])";
     auto doc = oly::api::parse_oidc_discovery(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":["RS256","ES256"],"authorization_endpoint":"https://idp.example.test/auth"})",
+        "{" + required +
+            R"(,"grant_types_supported":["authorization_code"],)"
+            R"("code_challenge_methods_supported":["S256"],)"
+            R"("token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],)"
+            R"("id_token_signing_alg_values_supported":["RS256","ES256"]})",
         iss);
     REQUIRE(doc.has_value());
     CHECK(doc->issuer == iss);
     CHECK(doc->jwks_uri == "https://idp.example.test/jwks");
+    CHECK(doc->authorization_endpoint == "https://idp.example.test/auth");
+    CHECK(doc->token_endpoint == "https://idp.example.test/token");
+    REQUIRE(doc->token_auth_methods_declared);
+    REQUIRE(doc->token_auth_methods.size() == 2);
+    CHECK(doc->token_auth_methods[0] == "client_secret_basic");
+    CHECK(doc->token_auth_methods[1] == "client_secret_post");
 
+    // Minimal document: optional metadata omitted; loopback http endpoints are allowed.
     auto loopback = oly::api::parse_oidc_discovery(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"http://127.0.0.1:8080/jwks"})", iss);
-    REQUIRE(loopback.has_value());
-
-    auto no_alg = oly::api::parse_oidc_discovery(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks"})",
+        R"({"issuer":"https://idp.example.test","jwks_uri":"http://127.0.0.1:8080/jwks","authorization_endpoint":"http://127.0.0.1:8080/auth","token_endpoint":"http://127.0.0.1:8080/token","response_types_supported":["code"]})",
         iss);
+    REQUIRE(loopback.has_value());
+    CHECK_FALSE(loopback->token_auth_methods_declared);
+    auto no_alg = oly::api::parse_oidc_discovery("{" + required + "}", iss);
     REQUIRE(no_alg.has_value());
 
     const auto expect_bad = [&](const std::string& body, const char* code) {
@@ -938,28 +953,56 @@ TEST_CASE("OIDC discovery documents are validated strictly", "[api][external_ide
         CHECK(result.error().code == code);
     };
     expect_bad(
-        R"({"issuer":"https://other.example.test","jwks_uri":"https://idp.example.test/jwks"})",
+        "{\"issuer\":\"https://other.example.test\",\"jwks_uri\":\"https://idp.example.test/jwks\","
+        "\"authorization_endpoint\":\"https://idp.example.test/auth\","
+        "\"token_endpoint\":\"https://idp.example.test/token\",\"response_types_supported\":[\"code\"]}",
         "external_oidc.issuer_mismatch");
     expect_bad(R"({"issuer":"https://idp.example.test"})", "external_oidc.corrupt");
     expect_bad(R"({"jwks_uri":"https://idp.example.test/jwks"})", "external_oidc.corrupt");
     expect_bad(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"http://idp.example.test/jwks"})",
+        R"({"issuer":"https://idp.example.test","jwks_uri":"http://idp.example.test/jwks","authorization_endpoint":"https://idp.example.test/auth","token_endpoint":"https://idp.example.test/token","response_types_supported":["code"]})",
         "external_oidc.jwks_uri_invalid");
-    expect_bad(R"({"issuer":"https://idp.example.test","jwks_uri":"not-a-url"})",
-               "external_oidc.jwks_uri_invalid");
     expect_bad(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":["HS256","PS256"]})",
+        R"({"issuer":"https://idp.example.test","jwks_uri":"not-a-url","authorization_endpoint":"https://idp.example.test/auth","token_endpoint":"https://idp.example.test/token","response_types_supported":["code"]})",
+        "external_oidc.jwks_uri_invalid");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","authorization_endpoint":"http://idp.example.test/auth","token_endpoint":"https://idp.example.test/token","response_types_supported":["code"]})",
+        "external_oidc.authorization_endpoint_invalid");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","authorization_endpoint":"https://idp.example.test/auth#frag","token_endpoint":"https://idp.example.test/token","response_types_supported":["code"]})",
+        "external_oidc.authorization_endpoint_invalid");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","authorization_endpoint":"https://idp.example.test/auth","token_endpoint":"http://idp.example.test/token","response_types_supported":["code"]})",
+        "external_oidc.token_endpoint_invalid");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","authorization_endpoint":"https://idp.example.test/auth","token_endpoint":"https://idp.example.test/token"})",
+        "external_oidc.corrupt");
+    expect_bad(
+        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","authorization_endpoint":"https://idp.example.test/auth","token_endpoint":"https://idp.example.test/token","response_types_supported":["id_token"]})",
+        "external_oidc.unsupported_response_type");
+    expect_bad(
+        "{" + required + R"(,"grant_types_supported":["client_credentials"]})",
+        "external_oidc.unsupported_grant");
+    expect_bad(
+        "{" + required + R"(,"code_challenge_methods_supported":["plain"]})",
+        "external_oidc.unsupported_pkce");
+    expect_bad(
+        "{" + required +
+            R"(,"id_token_signing_alg_values_supported":["HS256","PS256"]})",
         "external_oidc.unsupported_alg");
     expect_bad(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":"RS256"})",
+        "{" + required +
+            R"(,"id_token_signing_alg_values_supported":"RS256"})",
         "external_oidc.corrupt");
-    expect_bad(
-        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks","id_token_signing_alg_values_supported":[1]})",
-        "external_oidc.corrupt");
+    expect_bad("{" + required + R"(,"id_token_signing_alg_values_supported":[1]})",
+               "external_oidc.corrupt");
+    expect_bad("{" + required + R"(,"token_endpoint_auth_methods_supported":"none"})",
+               "external_oidc.corrupt");
+    expect_bad("{" + required + R"(,"response_types_supported":"code"})",
+               "external_oidc.corrupt");
     expect_bad("not json", "external_oidc.corrupt");
     expect_bad("[]", "external_oidc.corrupt");
-    std::string oversized =
-        R"({"issuer":"https://idp.example.test","jwks_uri":"https://idp.example.test/jwks"})";
+    std::string oversized = "{" + required + "}";
     oversized.append(oly::api::kMaxOidcDiscoveryBytes, ' ');
     expect_bad(oversized, "external_oidc.corrupt");
 }
@@ -999,6 +1042,10 @@ TEST_CASE("OIDC issuer ring resolves discovery, refreshes rotated keys and keeps
             reply.body = bj::serialize(bj::object{
                 {"issuer", stub.discovery_issuer},
                 {"jwks_uri", stub_base + "/jwks"},
+                {"authorization_endpoint", stub_base + "/authorize"},
+                {"token_endpoint", stub_base + "/token"},
+                {"response_types_supported", bj::array{"code"}},
+                {"code_challenge_methods_supported", bj::array{"S256"}},
                 {"id_token_signing_alg_values_supported", bj::array{"RS256", "ES256"}}});
             return reply;
         }
@@ -1047,7 +1094,7 @@ TEST_CASE("OIDC issuer ring resolves discovery, refreshes rotated keys and keeps
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().code == code);
     };
-    expect_config_bad(R"({"version":4,"issuers":[]})", "external_issuer.file_corrupt");
+    expect_config_bad(R"({"version":5,"issuers":[]})", "external_issuer.file_corrupt");
     expect_config_bad(
         R"({"version":2,"issuers":[{"issuer":"https://idp","audience":"a","oidc_discovery_url":"https://idp/.well-known/openid-configuration"}]})",
         "external_issuer.file_corrupt");

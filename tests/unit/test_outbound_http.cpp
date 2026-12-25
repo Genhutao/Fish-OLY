@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <string>
 
 using namespace oly;
@@ -242,6 +243,125 @@ TEST_CASE("outbound HTTPS verifies trust and rejects TLS to plaintext redirect",
     auto downgrade = net::outbound_http_get(server.base_url() + "/downgrade", trusted);
     REQUIRE_FALSE(downgrade.has_value());
     CHECK(downgrade.error().code == "net.http.redirect_invalid");
+}
+
+TEST_CASE("outbound HTTP POST sends bounded form payloads and never follows redirects",
+          "[net][http]") {
+    std::mutex mu;
+    std::string last_method;
+    std::string last_target;
+    std::string last_body;
+    std::string last_content_type;
+    std::string last_authorization;
+    std::string last_accept;
+    std::uint64_t hits = 0;
+    test::HttpTestServer server(test::HttpTestServer::FullHandler(
+        [&](const test::HttpTestRequest& request) {
+            test::HttpTestReply reply;
+            std::lock_guard lock(mu);
+            ++hits;
+            last_method = request.method;
+            last_target = request.target;
+            last_body = request.body;
+            last_content_type = request.header("content-type");
+            last_authorization = request.header("authorization");
+            last_accept = request.header("accept");
+            if (request.target == "/token") {
+                reply.status = 200;
+                reply.body = R"({"ok":true})";
+            } else if (request.target == "/redirect") {
+                reply.status = 302;
+                reply.headers.emplace_back("Location", "/token");
+                reply.body = "moved";
+            } else if (request.target == "/huge") {
+                reply.status = 200;
+                reply.body = std::string(64, 'x');
+            } else {
+                reply.status = 400;
+                reply.body = "bad";
+            }
+            return reply;
+        }));
+    REQUIRE(server.error().empty());
+    REQUIRE(server.start());
+    const std::string base = server.base_url();
+
+    net::OutboundHttpPostOptions options;
+    options.authorization = "Basic dXNlcjpwYXNz";
+    auto ok = net::outbound_http_post(base + "/token", "grant_type=authorization_code&code=a%2Bb",
+                                      options);
+    REQUIRE(ok.has_value());
+    CHECK(ok->status == 200);
+    CHECK(ok->body == R"({"ok":true})");
+    CHECK_FALSE(ok->redirected);
+    CHECK(ok->final_url == base + "/token");
+    {
+        std::lock_guard lock(mu);
+        CHECK(last_method == "POST");
+        CHECK(last_target == "/token");
+        CHECK(last_body == "grant_type=authorization_code&code=a%2Bb");
+        CHECK(last_content_type == "application/x-www-form-urlencoded");
+        CHECK(last_authorization == "Basic dXNlcjpwYXNz");
+        CHECK(last_accept == "application/json");
+        CHECK(hits == 1);
+    }
+
+    // 302 is returned to the caller as-is: POST never follows redirects.
+    auto redirect = net::outbound_http_post(base + "/redirect", "a=1");
+    REQUIRE(redirect.has_value());
+    CHECK(redirect->status == 302);
+    CHECK(redirect->body == "moved");
+    CHECK_FALSE(redirect->redirected);
+    CHECK(server.requests() == 2);
+
+    // Custom content type and no Authorization header.
+    net::OutboundHttpPostOptions text_options;
+    text_options.content_type = "text/plain";
+    auto plain = net::outbound_http_post(base + "/token", "hello", text_options);
+    REQUIRE(plain.has_value());
+    {
+        std::lock_guard lock(mu);
+        CHECK(last_content_type == "text/plain");
+        CHECK(last_authorization.empty());
+    }
+
+    // Request size limit is enforced before any network IO.
+    net::OutboundHttpPostOptions small_request;
+    small_request.max_request_bytes = 8;
+    const auto before = server.requests();
+    auto too_large = net::outbound_http_post(base + "/token", "0123456789", small_request);
+    REQUIRE_FALSE(too_large.has_value());
+    CHECK(too_large.error().code == "net.http.request_too_large");
+    CHECK(server.requests() == before);
+
+    // Header/option validation rejects injection and invalid limits.
+    net::OutboundHttpPostOptions bad_auth;
+    bad_auth.authorization = "Basic x\r\nInjected: 1";
+    auto injected = net::outbound_http_post(base + "/token", "a=1", bad_auth);
+    REQUIRE_FALSE(injected.has_value());
+    CHECK(injected.error().code == "net.http.options_invalid");
+    net::OutboundHttpPostOptions bad_content_type;
+    bad_content_type.content_type.clear();
+    auto no_ct = net::outbound_http_post(base + "/token", "a=1", bad_content_type);
+    REQUIRE_FALSE(no_ct.has_value());
+    CHECK(no_ct.error().code == "net.http.options_invalid");
+    net::OutboundHttpPostOptions bad_timeout;
+    bad_timeout.timeout = std::chrono::milliseconds{0};
+    auto timeout = net::outbound_http_post(base + "/token", "a=1", bad_timeout);
+    REQUIRE_FALSE(timeout.has_value());
+    CHECK(timeout.error().code == "net.http.options_invalid");
+
+    // Response size limit applies to POST too.
+    net::OutboundHttpPostOptions small_response;
+    small_response.max_response_bytes = 8;
+    auto huge = net::outbound_http_post(base + "/huge", "a=1", small_response);
+    REQUIRE_FALSE(huge.has_value());
+    CHECK(huge.error().code == "net.http.response_too_large");
+
+    // Non-loopback plaintext targets are rejected exactly like GET.
+    auto plaintext = net::outbound_http_post("http://example.com/token", "a=1");
+    REQUIRE_FALSE(plaintext.has_value());
+    CHECK(plaintext.error().code == "net.http.plaintext_forbidden");
 }
 
 TEST_CASE("outbound HTTP GET enforces a total timeout", "[net][http]") {

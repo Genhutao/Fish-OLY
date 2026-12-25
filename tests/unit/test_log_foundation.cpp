@@ -119,4 +119,12 @@ TEST_CASE("P25 线程预算表：总额核对 + 失配定位", "[app][budget]") 
     const auto bad_autonomy = workers.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 2);
     REQUIRE(bad_autonomy.size() == 1);
     REQUIRE(bad_autonomy[0].name == "autonomy_worker");
+
+    // OIDC 授权码换 token 专线：仅在装配受信任 issuer 配置时为 1，可独立定位到行。
+    const auto oidc = app::ThreadBudget::standard(2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+    REQUIRE(oidc.total() == b.total() + 1);
+    REQUIRE(oidc.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1).empty());
+    const auto bad_oidc = oidc.check(1, 2, 2, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2);
+    REQUIRE(bad_oidc.size() == 1);
+    REQUIRE(bad_oidc[0].name == "oidc_io");
 }

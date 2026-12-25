@@ -41,6 +41,10 @@ inline constexpr std::size_t kMaxExternalJwksFileBytes = 1u << 20;
 inline constexpr std::uint32_t kMinExternalRsaBits = 2048;
 inline constexpr std::uint32_t kMaxExternalRsaBits = 4096;
 inline constexpr std::size_t kMaxAssertionBytes = 8192;
+inline constexpr std::size_t kMaxOidcIdTokenBytes = 16384;
+inline constexpr std::size_t kMinOidcClientSecretBytes = 16;
+inline constexpr std::size_t kMaxOidcClientSecretBytes = 128;
+inline constexpr std::size_t kMaxOidcClientIdChars = 256;
 inline constexpr std::uint64_t kExternalAssertionMaxTtlMs = 24ull * 3600 * 1000;
 inline constexpr std::uint64_t kExternalAssertionFutureSkewMs = 60ull * 1000;
 inline constexpr std::uint64_t kExternalAssertionNbfLeewayMs = 5000;
@@ -60,13 +64,32 @@ struct ExternalIdentity {
 // 解析后的不可变公钥集合（RS256/ES256），定义在实现文件，头文件只前向声明。
 struct ExternalJwks;
 
+// OIDC 授权码流程的客户端认证方式（OAuth 2.0 token endpoint 认证）。
+enum class OidcClientAuthMethod : std::uint8_t {
+    client_secret_basic,  // Authorization: Basic base64(form(id):form(secret))
+    client_secret_post,   // 表单字段 client_id / client_secret
+    none,                 // 公开客户端（仅 PKCE S256，无 client secret）
+};
+// 枚举对应的规范名称；非法枚举值返回 nullptr。
+[[nodiscard]] const char* oidc_client_auth_method_name(OidcClientAuthMethod method) noexcept;
+
+// 受信任 issuer 的登录客户端配置（配置文件版本 4 的 oidc_client）。
+struct ExternalOidcClient {
+    std::string client_id;
+    std::vector<std::byte> client_secret;  // auth_method == none 时必须为空
+    OidcClientAuthMethod auth_method{OidcClientAuthMethod::client_secret_basic};
+    std::string redirect_uri;
+};
+
 // 受信任外部 issuer：一个 issuer 对应期望 audience，以及恰好一种验签材料——
 // HS256 共享密钥（secret，32..64 字节）或非对称公钥集（jwks，RS256/ES256）。
 // 验签材料只保存在装配内存中，从不写入映射快照或日志。jwks_file 记录公钥集
 // 来源（若来自文件），供热重载监视；为空表示内联配置或共享密钥。
 // 版本 3 配置可改用远程 OIDC discovery（oidc_discovery_url）：加载时仅记录来源，
 // 由 ExternalIssuerRing 解析为公钥集后填入 jwks；运行期快照中的条目始终具备
-// secret 或 jwks 之一。
+// secret 或 jwks 之一。版本 4 可在 discovery 条目上附带 oidc_client（OAuth 授权码
+// 登录客户端）：运行期由 discovery 填充 authorization_endpoint/token_endpoint；
+// 配置文件从不直接携带端点（端点只来自受信任的 discovery 文档）。
 struct ExternalIssuer {
     std::string issuer;
     std::string audience;
@@ -74,7 +97,26 @@ struct ExternalIssuer {
     std::shared_ptr<const ExternalJwks> jwks;
     std::filesystem::path jwks_file;
     std::string oidc_discovery_url;
+    std::optional<ExternalOidcClient> oidc_client;
+    std::string authorization_endpoint;  // 运行期：discovery 的 authorization_endpoint
+    std::string token_endpoint;          // 运行期：discovery 的 token_endpoint
 };
+
+struct VerifiedOidcIdToken {
+    std::string issuer;
+    std::string subject;
+};
+
+// 校验 OIDC ID Token（授权码换 token 的返回）：只接受该 issuer JWKS 公钥的
+// RS256/ES256（共享密钥 issuer 或 HS256/none 一律拒绝），并校验 iss/sub/aud(+azp)/
+// iat/exp/nbf 与必需的一次性 nonce。错误码：external_oidc.client_unconfigured /
+// jwks_unavailable / id_token_malformed / algorithm_unsupported / key_unknown /
+// signature_invalid / issuer_mismatch / audience_mismatch / claims_invalid /
+// nonce_mismatch / expired / not_yet_valid（不回显令牌或密钥）。
+Result<VerifiedOidcIdToken> verify_oidc_id_token(std::string_view id_token,
+                                                  const ExternalIssuer& issuer,
+                                                  std::string_view expected_nonce,
+                                                  std::uint64_t now_ms);
 
 struct VerifiedExternalAssertion {
     std::string issuer;
@@ -136,8 +178,18 @@ Result<void> save_external_identity_file(const std::filesystem::path& path,
 //   {"version":3,"issuers":[
 //     {"issuer":"https://idp.example.test","audience":"oly-engine",
 //      "oidc_discovery_url":"https://idp.example.test/.well-known/openid-configuration"}]}
+// 版本 4 在版本 3 之外允许在 discovery 条目上附加授权码登录客户端：
+//   {"version":4,"issuers":[
+//     {"issuer":"https://idp.example.test","audience":"oly-engine",
+//      "oidc_discovery_url":"https://idp.example.test/.well-known/openid-configuration",
+//      "oidc_client":{"client_id":"oly-web","auth_method":"client_secret_basic",
+//                     "client_secret_hex":"<32..256 hex>",
+//                     "redirect_uri":"https://app.example.test/auth/callback"}}]}
+// auth_method 为 client_secret_basic / client_secret_post / none；none 必须省略
+// client_secret_hex，其余两种必须提供（16..128 字节）。oidc_client 只在 discovery
+// 条目上允许；端点不在配置文件中声明，只由运行期 discovery 文档解析填充。
 // secret_hex 为 64..128 位十六进制（32..64 字节）。严格校验所有字段、重复 issuer
-// 与验签材料四选一（版本 3 的 discovery 条目在加载时不做网络 IO；由 Ring 解析），
+// 与验签材料四选一（版本 3/4 的 discovery 条目在加载时不做网络 IO；由 Ring 解析），
 // 错误码 external_issuer.* / external_jwks.* 且不回显密钥。
 Result<std::vector<ExternalIssuer>> load_external_issuer_file(
     const std::filesystem::path& path);
@@ -194,6 +246,8 @@ public:
     // 提示验签失败可能来自密钥轮换：尽快刷新远程 OIDC 公钥集（受 retry_interval
     // 节流；无 OIDC issuer 时无操作）。不阻塞调用线程。
     void request_refresh() noexcept;
+    // 返回当前生效的抓取/刷新配置副本（供授权码换 token 复用同一 CA 信任与总超时）。
+    [[nodiscard]] ExternalIssuerRingOptions options() const;
     [[nodiscard]] std::uint64_t reload_generation() const noexcept;
     [[nodiscard]] std::uint64_t reload_failures() const noexcept;
     [[nodiscard]] std::uint64_t oidc_refresh_successes() const noexcept;

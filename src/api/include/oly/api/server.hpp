@@ -513,6 +513,9 @@ public:
     std::size_t external_identity_count() const noexcept;
     std::uint64_t exchange_succeeded() const noexcept;
     std::uint64_t exchange_rejected() const noexcept;
+    std::uint64_t external_login_started() const noexcept;
+    std::uint64_t external_login_succeeded() const noexcept;
+    std::uint64_t external_login_rejected() const noexcept;
     std::uint64_t external_issuer_reload_generation() const noexcept;
     std::uint64_t external_issuer_reload_failures() const noexcept;
     std::uint64_t external_oidc_refresh_successes() const noexcept;
