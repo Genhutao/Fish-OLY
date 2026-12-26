@@ -87,6 +87,20 @@ bool valid_role_name(std::string_view name) noexcept {
     return true;
 }
 
+bool valid_role_name_prefix(const std::string_view name) noexcept {
+    if (name.empty() || name.size() > max_role_name_length) return false;
+    const auto first = static_cast<unsigned char>(name.front());
+    if (first < 'a' || first > 'z') return false;
+    for (const char c : name) {
+        const auto value = static_cast<unsigned char>(c);
+        const bool allowed = (value >= 'a' && value <= 'z') ||
+                             (value >= '0' && value <= '9') ||
+                             value == '_' || value == '.' || value == '-';
+        if (!allowed) return false;
+    }
+    return true;
+}
+
 Result<void> validate_role_policy(const RolePolicy& policy) {
     if (!valid_role_name(policy.name)) {
         return unexpected(err("world.invalid_role_name"));

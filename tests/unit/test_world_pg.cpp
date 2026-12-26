@@ -1431,6 +1431,19 @@ TEST_CASE("World PG pages roles and grants with keyset cursors and filters",
           (w::perm_read_world | w::perm_manage_members));
     CHECK(roles_page.roles[2].created_by == h.owner);
 
+    cs::ListWorldRolesRequest prefix_request;
+    prefix_request.world = h.key;
+    prefix_request.reader = h.owner;
+    prefix_request.name_prefix = "ga";
+    const auto ga_page =
+        require_ok(h.service->list_world_roles(prefix_request), "roles prefix ga");
+    REQUIRE(ga_page.roles.size() == 1);
+    CHECK(ga_page.roles[0].policy.name == "gamma");
+    CHECK_FALSE(ga_page.truncated);
+    prefix_request.name_prefix = "r";
+    CHECK(require_ok(h.service->list_world_roles(prefix_request), "roles prefix r")
+              .roles.empty());
+
     roles_request.limit = 2;
     roles_page = require_ok(h.service->list_world_roles(roles_request), "roles page one");
     REQUIRE(roles_page.roles.size() == 2);
@@ -1578,6 +1591,17 @@ TEST_CASE("World PG pages roles and grants with keyset cursors and filters",
     bad_roles.after_role = "owner";
     CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles owner after") ==
           "world.invalid_command");
+    bad_roles.after_role.reset();
+    bad_roles.name_prefix = "";
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles empty prefix") ==
+          "world.invalid_command");
+    bad_roles.name_prefix = "Bad";
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles bad prefix") ==
+          "world.invalid_command");
+    bad_roles.name_prefix = "1a";
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles digit prefix") ==
+          "world.invalid_command");
+    bad_roles.name_prefix.reset();
     bad_roles.after_role.reset();
     bad_roles.reader = PrincipalId{};
     CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles nil reader") ==

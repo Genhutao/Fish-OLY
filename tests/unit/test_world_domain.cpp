@@ -263,6 +263,17 @@ TEST_CASE("World role names and policies are bounded and reserve owner", "[world
     REQUIRE_FALSE(valid_role_name("-role"));
     REQUIRE_FALSE(valid_role_name(".role"));
     REQUIRE_FALSE(valid_role_name("role name"));
+    REQUIRE(valid_role_name_prefix("o"));
+    REQUIRE(valid_role_name_prefix("own"));
+    REQUIRE(valid_role_name_prefix("owner"));
+    REQUIRE(valid_role_name_prefix("a.b-c_"));
+    REQUIRE(valid_role_name_prefix(max_name));
+    REQUIRE_FALSE(valid_role_name_prefix(""));
+    REQUIRE_FALSE(valid_role_name_prefix("1a"));
+    REQUIRE_FALSE(valid_role_name_prefix("_a"));
+    REQUIRE_FALSE(valid_role_name_prefix("A"));
+    REQUIRE_FALSE(valid_role_name_prefix("a b"));
+    REQUIRE_FALSE(valid_role_name_prefix(std::string(max_role_name_length + 1, 'a')));
     REQUIRE_FALSE(valid_role_name("role\n"));
     REQUIRE_FALSE(valid_role_name(std::string{"role\0name", 9}));
     REQUIRE_FALSE(valid_role_name(std::string(max_role_name_length + 1, 'a')));

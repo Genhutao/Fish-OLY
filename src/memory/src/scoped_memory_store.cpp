@@ -601,15 +601,36 @@ struct InMemoryScopedMemoryStore::Impl {
         auto valid = validate_memory_list_request(request);
         if (!valid) return unexpected(valid.error());
         MemoryListPage page;
-        // records is ordered by (scope..., memory): start strictly after the keyset
-        // cursor (or at the first memory of the scope when there is none).
-        const RecordKey cursor{request.scope, request.after_memory.value_or(MemoryId{})};
-        auto it = request.after_memory ? records.upper_bound(cursor)
-                                       : records.lower_bound(cursor);
-        for (; it != records.end() && it->first.scope == request.scope; ++it) {
+        // records is ordered by (tenant, world, owner, persona, session, memory), which
+        // matches the (persona_id, session_id, memory_id) order used by the PG store.
+        auto it = [&] {
+            const cell::TenantId t = request.scope.tenant;
+            const world::WorldId w = request.scope.world;
+            const PrincipalId o = request.scope.owner;
+            if (request.after_persona && request.after_session && request.after_memory) {
+                return records.upper_bound(RecordKey{
+                    MemoryScope{t, w, o, *request.after_persona, *request.after_session},
+                    *request.after_memory});
+            }
+            if (request.after_memory && request.scope.persona && request.scope.session) {
+                return records.upper_bound(RecordKey{
+                    MemoryScope{t, w, o, *request.scope.persona, *request.scope.session},
+                    *request.after_memory});
+            }
+            return records.lower_bound(RecordKey{
+                MemoryScope{t, w, o, PrincipalId{}, SessionId{}}, MemoryId{}});
+        }();
+        for (; it != records.end(); ++it) {
             const auto& key = it->first;
+            if (key.scope.tenant != request.scope.tenant ||
+                key.scope.world != request.scope.world ||
+                key.scope.owner != request.scope.owner) {
+                break;
+            }
+            if (request.scope.persona && key.scope.persona != *request.scope.persona) continue;
+            if (request.scope.session && key.scope.session != *request.scope.session) continue;
             MemoryRecordView view = view_of(key, it->second);
-            view.retention_state = retention_state(request.scope, key.memory);
+            view.retention_state = retention_state(key.scope, key.memory);
             if (request.kind && view.revision.kind != *request.kind) continue;
             if (request.effective_state &&
                 view.effective_state != *request.effective_state) {

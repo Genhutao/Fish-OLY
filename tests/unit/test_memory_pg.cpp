@@ -1098,3 +1098,105 @@ TEST_CASE("F3 PostgreSQL memory listing filters states and paginates within a sc
         CHECK(rejected.error().code == "memory.invalid_scope");
     }
 }
+
+TEST_CASE("Memory PG merges caller-owned scopes with composite keyset cursors",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    MemoryHarness h{*fixture};
+
+    const MemoryScope root_scope = h.scope();
+    const auto tenant = root_scope.tenant;
+    const auto world = root_scope.world;
+    const auto owner = root_scope.owner;
+    const PrincipalId p1 = h.new_principal();
+    const PrincipalId p2 = h.new_principal();
+    const SessionId s1 = h.new_session();
+    const SessionId s2 = h.new_session();
+
+    // Four scopes under the same owner plus a foreign owner's scope.
+    const MemoryScope scope_a{tenant, world, owner, p1, s1};
+    const MemoryScope scope_b{tenant, world, owner, p1, s2};
+    const MemoryScope scope_c{tenant, world, owner, p2, s1};
+    const MemoryScope scope_d{tenant, world, owner, p2, s2};
+    const MemoryScope foreign{tenant, world, h.new_principal(), p1, s1};
+
+    std::vector<std::pair<MemoryScope, MemoryId>> seeded;
+    for (const auto& target : {scope_a, scope_b, scope_c, scope_d}) {
+        for (int i = 0; i < 2; ++i) {
+            const auto memory = h.new_memory();
+            require_ok(h.store->put_revision(h.put(target, memory, 0,
+                                                  "cross scope memory " +
+                                                      std::to_string(seeded.size()))),
+                       "seed cross-scope memory");
+            seeded.emplace_back(target, memory);
+        }
+    }
+    const auto foreign_memory = h.new_memory();
+    require_ok(h.store->put_revision(h.put(foreign, foreign_memory, 0, "foreign secret")),
+               "seed foreign owner memory");
+
+    std::sort(seeded.begin(), seeded.end(), [](const auto& a, const auto& b) {
+        if (a.first.persona != b.first.persona) return a.first.persona < b.first.persona;
+        if (a.first.session != b.first.session) return a.first.session < b.first.session;
+        return a.second < b.second;
+    });
+
+    const auto expected_keys = [&] {
+        std::vector<MemoryId> out;
+        for (const auto& item : seeded) out.push_back(item.second);
+        return out;
+    }();
+
+    // Fully merged list across all caller-owned personas/sessions.
+    memory::MemoryListRequest base;
+    base.scope = memory::MemoryListScope{tenant, world, owner};
+    const auto full = h.store->list(base);
+    require_ok(full, "full merged memory list");
+    REQUIRE(full->memories.size() == seeded.size());
+    for (std::size_t i = 0; i < full->memories.size(); ++i) {
+        CHECK(full->memories[i].memory == expected_keys[i]);
+        CHECK(full->memories[i].scope.owner == owner);
+    }
+
+    // Keyset walk with limit=3 over composite (persona, session, memory) cursor.
+    memory::MemoryListRequest walk = base;
+    walk.limit = 3;
+    std::vector<MemoryId> walked;
+    while (true) {
+        auto page = h.store->list(walk);
+        require_ok(page, "cross-scope walk page");
+        for (const auto& v : page->memories) walked.push_back(v.memory);
+        if (!page->truncated) break;
+        const auto& last = page->memories.back();
+        walk.after_persona = last.scope.persona;
+        walk.after_session = last.scope.session;
+        walk.after_memory = last.memory;
+    }
+    CHECK(walked == expected_keys);
+
+    // Single-dimension filters narrow without merging foreign scopes.
+    {
+        memory::MemoryListRequest by_persona = base;
+        by_persona.scope.persona = p1;
+        const auto page = h.store->list(by_persona);
+        require_ok(page, "persona-only filter");
+        CHECK(page->memories.size() == 4);
+        for (const auto& v : page->memories) CHECK(v.scope.persona == p1);
+
+        memory::MemoryListRequest by_session = base;
+        by_session.scope.session = s2;
+        const auto by_s = h.store->list(by_session);
+        require_ok(by_s, "session-only filter");
+        CHECK(by_s->memories.size() == 4);
+        for (const auto& v : by_s->memories) CHECK(v.scope.session == s2);
+    }
+
+    // Partial/ambiguous cursors are rejected by both store entry and domain validator.
+    auto bad = walk;
+    bad.after_persona.reset();
+    bad.after_session.reset();
+    auto rejected = h.store->list(bad);
+    CHECK_FALSE(rejected.has_value());
+    CHECK(rejected.error().code == "memory.invalid_query");
+}

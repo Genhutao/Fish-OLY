@@ -594,6 +594,22 @@ TEST_CASE("World PG HTTP runs role grant delegation revoke and lifecycle flow",
                       "validation_failed");
         require_error(api.get(api.world_path("/roles?after_role=")), 400,
                       "validation_failed");
+        const auto editor_only = body_at(
+            api.get(api.world_path("/roles?name_prefix=ed")), 200);
+        REQUIRE(editor_only.at("roles").as_array().size() == 1);
+        CHECK(jstr(editor_only.at("roles").as_array()[0].as_object().at("role")) ==
+              "editor");
+        const auto reader_only = body_at(
+            api.get(api.world_path("/roles?name_prefix=re")), 200);
+        REQUIRE(reader_only.at("roles").as_array().size() == 1);
+        CHECK(jstr(reader_only.at("roles").as_array()[0].as_object().at("role")) ==
+              "reader");
+        require_error(api.get(api.world_path("/roles?name_prefix=")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path("/roles?name_prefix=Bad")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path("/roles?name_prefix=1ed")), 400,
+                      "validation_failed");
     }
     const auto roles_before_restart = body_at(api.get(api.world_path("/roles")), 200);
     const auto grants_before_restart = body_at(api.get(api.world_path("/grants")), 200);

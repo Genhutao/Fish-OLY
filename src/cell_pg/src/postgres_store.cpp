@@ -11320,7 +11320,8 @@ Result<world::RolePage> PostgresCellStore::list_world_roles(
     if (request.key.tenant.is_nil() || request.key.world.is_nil() ||
         request.reader.is_nil() || request.limit == 0 ||
         request.limit > world::max_world_role_list_limit ||
-        (request.after_role && !world::valid_role_name(*request.after_role))) {
+        (request.after_role && !world::valid_role_name(*request.after_role)) ||
+        (request.name_prefix && !world::valid_role_name_prefix(*request.name_prefix))) {
         return unexpected(err("world.invalid_command", "invalid world role list request"));
     }
 
@@ -11354,13 +11355,16 @@ Result<world::RolePage> PostgresCellStore::list_world_roles(
     params.add_id(request.key.world);
     if (request.after_role) params.add(std::string{*request.after_role});
     else params.add_null();
+    if (request.name_prefix) params.add(std::string{*request.name_prefix});
+    else params.add_null();
     params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT DISTINCT ON (role_name) role_name, revision, permissions, "
         "max_delegation_depth, created_at_ms, created_by FROM oly_cell.world_roles "
         "WHERE tenant_id = $1 AND world_id = $2 "
         "AND ($3::text IS NULL OR role_name > $3::text) "
-        "ORDER BY role_name, revision DESC LIMIT $4", params);
+        "AND ($4::text IS NULL OR starts_with(role_name, $4::text)) "
+        "ORDER BY role_name, revision DESC LIMIT $5", params);
     if (!rows) return fail(rows.error());
 
     const int count = PQntuples(*rows);
@@ -12429,7 +12433,11 @@ Result<scene::ScenePage> PostgresCellStore::list_scenes(
     const PrincipalId reader = request.reader;
     if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil() ||
         request.limit == 0 || request.limit > scene::max_scene_list_limit ||
-        (request.after_scene && request.after_scene->is_nil())) {
+        (request.after_scene && request.after_scene->is_nil()) ||
+        (request.lifecycle &&
+         (static_cast<int>(*request.lifecycle) < static_cast<int>(cell::Lifecycle::active) ||
+          static_cast<int>(*request.lifecycle) > static_cast<int>(cell::Lifecycle::archived))) ||
+        (request.title_prefix && !scene::valid_scene_title(*request.title_prefix))) {
         return unexpected(err("scene.invalid_scene"));
     }
     auto lease = impl_->acquire();
@@ -12464,6 +12472,8 @@ Result<scene::ScenePage> PostgresCellStore::list_scenes(
     else params.add_null();
     if (request.lifecycle) params.add(std::string{text_of(*request.lifecycle)});
     else params.add_null();
+    if (request.title_prefix) params.add(std::string{*request.title_prefix});
+    else params.add_null();
     params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT scene_id, partition_id, title, capacity, lifecycle::text, revision, "
@@ -12471,7 +12481,8 @@ Result<scene::ScenePage> PostgresCellStore::list_scenes(
         "FROM oly_cell.scenes WHERE tenant_id = $1 AND world_id = $2 "
         "AND ($3::bytea IS NULL OR scene_id > $3::bytea) "
         "AND ($4::text IS NULL OR lifecycle::text = $4) "
-        "ORDER BY scene_id LIMIT $5",
+        "AND ($5::text IS NULL OR starts_with(title, $5::text)) "
+        "ORDER BY scene_id LIMIT $6",
         params);
     if (!rows) return fail(rows.error());
     const int count = PQntuples(*rows);

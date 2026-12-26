@@ -2014,6 +2014,37 @@ TEST_CASE("Scene PG HTTP lists scenes with bounded keyset pages and lifecycle fi
     CHECK(ids_of(listed) == expected({2}));
     CHECK_FALSE(listed.at("truncated").as_bool());
 
+    // Title prefix filter: literal ASCII/percent-decoded UTF-8 and strict validation.
+    listed = body_at(api.get(scenes_path + "?title_prefix=Listed%20Hall%201"), 200);
+    CHECK(ids_of(listed) == expected({1}));
+    listed = body_at(api.get(scenes_path + "?title_prefix=Listed&lifecycle=active"), 200);
+    CHECK(ids_of(listed) == expected({0, 2}));
+    listed = body_at(api.get(scenes_path + "?title_prefix=Listed&limit=3"), 200);
+    CHECK(ids_of(listed) == expected({0, 1, 2}));
+    CHECK(listed.at("truncated").as_bool());
+
+    const auto star_scene = pg->next_id<sc::SceneId>();
+    body_at(api.post(scenes_path,
+                     api.scene_create_body(star_scene, "星海前哨", 4,
+                                           pg->next_id<CommandId>())),
+            201);
+    listed = body_at(api.get(scenes_path + "?title_prefix=%E6%98%9F%E6%B5%B7"), 200);
+    REQUIRE(listed.at("scenes").as_array().size() == 1);
+    CHECK(ids_of(listed) == std::vector<std::string>{star_scene.str()});
+    listed = body_at(
+        api.get(scenes_path + "?title_prefix=%E6%98%9F%E6%B5%B7%E5%89%8D"), 200);
+    REQUIRE(listed.at("scenes").as_array().size() == 1);
+    listed = body_at(api.get(scenes_path + "?title_prefix=Missing"), 200);
+    CHECK(listed.at("scenes").as_array().empty());
+    for (const char* bad_title : {
+             "title_prefix=", "title_prefix=%ZZ", "title_prefix=%E6", "title_prefix=%00"}) {
+        require_error_contains(api.get(scenes_path + "?" + bad_title), 400,
+                               {"validation_failed"});
+    }
+    // Decoded literal space is a valid title prefix (0 matches here).
+    listed = body_at(api.get(scenes_path + "?title_prefix=%20"), 200);
+    CHECK(listed.at("scenes").as_array().empty());
+
     // Non-read scope still cannot list scenes and outsiders receive no page.
     require_scope_rejected(api.get(scenes_path, "scene-owner-reply"));
     require_permission_denied(api.get(scenes_path, "scene-visitor-read"));

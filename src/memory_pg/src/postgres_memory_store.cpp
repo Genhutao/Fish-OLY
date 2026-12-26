@@ -32,6 +32,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1520,7 +1521,20 @@ struct PostgresMemoryStore::Impl {
         if (!valid) return unexpected(valid.error());
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
-        Params params = scope_params(request.scope);
+        Params params;
+        params.add_id(request.scope.tenant);
+        params.add_id(request.scope.world);
+        params.add_id(request.scope.owner);
+        if (request.scope.persona) params.add_id(*request.scope.persona);
+        else params.add_null();
+        if (request.scope.session) params.add_id(*request.scope.session);
+        else params.add_null();
+        const bool composite_cursor = request.after_persona.has_value();
+        if (composite_cursor) {
+            params.add_id(*request.after_persona);
+            params.add_id(*request.after_session);
+            params.add_id(*request.after_memory);
+        }
         const auto slot = [&params]() { return params.size(); };
         // One statement/one snapshot: clock CTE reads wall_ms() once so the SQL retention
         // filter and the shared C++ classifier below see the exact same now_ms.
@@ -1541,7 +1555,7 @@ struct PostgresMemoryStore::Impl {
             "AND p.owner_id = h.owner_id AND p.persona_id = h.persona_id "
             "AND p.session_id = h.session_id ORDER BY p.revision DESC LIMIT 1), 0) "
             "AS retention_ms, "
-            "r.recorded_at_ms, c.now_ms "
+            "r.recorded_at_ms, c.now_ms, h.persona_id, h.session_id "
             "FROM oly_cell.memory_heads h "
             "JOIN oly_cell.memory_revisions r ON r.tenant_id = h.tenant_id "
             "AND r.world_id = h.world_id AND r.owner_id = h.owner_id "
@@ -1549,10 +1563,14 @@ struct PostgresMemoryStore::Impl {
             "AND r.memory_id = h.memory_id AND r.revision = h.latest_revision "
             "CROSS JOIN clock c "
             "WHERE h.tenant_id = $1 AND h.world_id = $2 AND h.owner_id = $3 "
-            "AND h.persona_id = $4 AND h.session_id = $5";
-        if (request.after_memory) {
+            "AND ($4::bytea IS NULL OR h.persona_id = $4::bytea) "
+            "AND ($5::bytea IS NULL OR h.session_id = $5::bytea)";
+        if (composite_cursor) {
+            inner += " AND (h.persona_id, h.session_id, h.memory_id) > "
+                     "($6::bytea, $7::bytea, $8::bytea)";
+        } else if (request.after_memory) {
             params.add_id(*request.after_memory);
-            inner += " AND h.memory_id > $" + std::to_string(slot());
+            inner += " AND h.memory_id > $" + std::to_string(slot()) + "::bytea";
         }
         std::string sql = "WITH clock AS (SELECT oly_cell.wall_ms() AS now_ms), listed AS (" +
                           inner + ") SELECT * FROM listed WHERE true";
@@ -1581,7 +1599,7 @@ struct PostgresMemoryStore::Impl {
                     break;
             }
         }
-        sql += " ORDER BY memory_id ASC LIMIT $";
+        sql += " ORDER BY persona_id ASC, session_id ASC, memory_id ASC LIMIT $";
         params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
         sql += std::to_string(slot());
         auto rows = execute(lease->conn, sql, params, "memory.list");
@@ -1599,8 +1617,16 @@ struct PostgresMemoryStore::Impl {
                 return unexpected(err("memory.storage_corrupt",
                                       "listed memory identity is invalid"));
             }
+            const auto row_persona = id_at<PrincipalId>(row, i, 30);
+            const auto row_session = id_at<SessionId>(row, i, 31);
+            if (!row_persona || !row_session || row_persona->is_nil() ||
+                row_session->is_nil()) {
+                return unexpected(err("memory.storage_corrupt",
+                                      "listed memory scope identifiers are invalid"));
+            }
             MemoryRecordView view;
-            view.scope = request.scope;
+            view.scope = MemoryScope{request.scope.tenant, request.scope.world,
+                                     request.scope.owner, *row_persona, *row_session};
             view.memory = *memory;
             view.candidate_revision = u64_at(row, i, 1);
             view.overlay.revision = u64_at(row, i, 2);
@@ -1645,9 +1671,22 @@ struct PostgresMemoryStore::Impl {
                 (request.effective_state &&
                  view.effective_state != *request.effective_state) ||
                 (request.retention_state &&
-                 view.retention_state != *request.retention_state)) {
+                 view.retention_state != *request.retention_state) ||
+                (request.scope.persona && view.scope.persona != *request.scope.persona) ||
+                (request.scope.session && view.scope.session != *request.scope.session)) {
                 return unexpected(err("memory.storage_corrupt",
                                       "listed memory disagrees with its filter"));
+            }
+            if (!page.memories.empty()) {
+                const auto& prev = page.memories.back();
+                const auto prev_key = std::tie(prev.scope.persona, prev.scope.session,
+                                               prev.memory);
+                const auto cur_key = std::tie(view.scope.persona, view.scope.session,
+                                              view.memory);
+                if (!(prev_key < cur_key)) {
+                    return unexpected(err("memory.storage_corrupt",
+                                          "listed memory page order violated"));
+                }
             }
             page.memories.push_back(std::move(view));
         }

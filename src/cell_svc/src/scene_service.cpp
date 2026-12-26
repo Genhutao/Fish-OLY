@@ -535,7 +535,9 @@ Result<scene::ScenePage> read_scenes(cell::PostgresCellStore& store,
     if (request.world.tenant.is_nil() || request.world.world.is_nil() ||
         request.reader.is_nil() || request.limit == 0 ||
         request.limit > scene::max_scene_list_limit ||
-        (request.after_scene && request.after_scene->is_nil())) {
+        (request.after_scene && request.after_scene->is_nil()) ||
+        (request.lifecycle && !valid_lifecycle(*request.lifecycle)) ||
+        (request.title_prefix && !scene::valid_scene_title(*request.title_prefix))) {
         return unexpected(err("cell.invalid_command", "invalid scene list request"));
     }
     scene::SceneListRequest store_request;
@@ -544,6 +546,7 @@ Result<scene::ScenePage> read_scenes(cell::PostgresCellStore& store,
     store_request.limit = request.limit;
     store_request.after_scene = request.after_scene;
     store_request.lifecycle = request.lifecycle;
+    store_request.title_prefix = request.title_prefix;
     return store.list_scenes(store_request);
 }
 

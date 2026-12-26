@@ -95,6 +95,9 @@ inline constexpr bool valid_grant_state(GrantState state) noexcept {
 
 // 小写 ASCII 字母开头，其余为 [a-z0-9_.-]，长度 1..64；"owner" 保留（owner 隐式全权）。
 bool valid_role_name(std::string_view name) noexcept;
+// Non-empty literal prefix of a lowercase role name ([a-z][a-z0-9_.-]*, max length);
+// does not reject the reserved word "owner" so callers may filter around it.
+bool valid_role_name_prefix(std::string_view name) noexcept;
 
 struct RolePolicy {
     std::string name;

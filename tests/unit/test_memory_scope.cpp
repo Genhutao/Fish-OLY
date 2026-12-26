@@ -1212,3 +1212,139 @@ TEST_CASE("F3 scope memory listing filters states and paginates by memory id",
         CHECK_FALSE(page->truncated);
     }
 }
+
+TEST_CASE("Memory list merges caller-owned scopes with composite keyset cursors",
+          "[memory_scope]") {
+    InMemoryScopedMemoryStore store;
+    const MemoryScope scope_a1{make_scope(1, 10, 5)};
+    const MemoryScope scope_a2{make_scope(1, 10, 6)};
+    const MemoryScope scope_b1{make_scope(1, 20, 5)};
+    const MemoryScope foreign = make_scope(2, 10, 5);   // another owner entirely
+
+    const MemoryId m1 = test_id<MemoryId>(7, 1);
+    const MemoryId m2 = test_id<MemoryId>(7, 2);
+    const MemoryId m3 = test_id<MemoryId>(7, 3);
+    const MemoryId m4 = test_id<MemoryId>(7, 4);
+    const MemoryId m5 = test_id<MemoryId>(7, 5);
+    const MemoryId mf = test_id<MemoryId>(7, 6);
+
+    unsigned char nonce = 10;
+    for (const auto& item : {std::pair{scope_a1, m1}, std::pair{scope_a1, m2},
+                             std::pair{scope_a2, m3}, std::pair{scope_b1, m4},
+                             std::pair{scope_b1, m5}, std::pair{foreign, mf}}) {
+        REQUIRE(store.put_revision(put_request(item.first, item.second, 0,
+                                               "merged scope content", nonce++)));
+    }
+
+    const auto scope_of = [](const MemoryScope& s) {
+        return MemoryListScope{s.tenant, s.world, s.owner};
+    };
+    const auto check_order = [](const MemoryListPage& page) {
+        for (std::size_t i = 1; i < page.memories.size(); ++i) {
+            const auto& a = page.memories[i - 1].scope;
+            const auto& b = page.memories[i].scope;
+            const bool ordered =
+                (a < b) || (a == b && page.memories[i - 1].memory < page.memories[i].memory);
+            CHECK(ordered);
+        }
+    };
+
+    // Persona filter alone merges sessions of that persona only, ordered by session id.
+    {
+        MemoryListRequest req;
+        req.scope = scope_of(scope_a1);
+        req.scope.persona = scope_a1.persona;
+        const auto page = store.list(req);
+        REQUIRE(page.has_value());
+        CHECK(page->memories.size() == 3);
+        CHECK_FALSE(page->truncated);
+        check_order(*page);
+        for (const auto& v : page->memories) CHECK(v.scope.persona == scope_a1.persona);
+        CHECK(page->memories[2].scope.session == scope_a2.session);
+        CHECK(page->memories[2].memory == m3);
+    }
+
+    // Session filter alone merges personas sharing session suffix 5 (scope_a1 + scope_b1).
+    {
+        MemoryListRequest req;
+        req.scope = scope_of(scope_a1);
+        req.scope.session = scope_a1.session;
+        const auto page = store.list(req);
+        REQUIRE(page.has_value());
+        REQUIRE(page->memories.size() == 4);
+        for (const auto& v : page->memories) CHECK(v.scope.session == scope_a1.session);
+        CHECK(page->memories[0].scope.persona == scope_a1.persona);
+        CHECK(page->memories[1].scope.persona == scope_a1.persona);
+        CHECK(page->memories[2].scope.persona == scope_b1.persona);
+        CHECK(page->memories[3].scope.persona == scope_b1.persona);
+    }
+
+    // Fully merged owner listing: all 5 own memories, zero foreign-owner leakage.
+    MemoryListRequest merged;
+    merged.scope = scope_of(scope_a1);
+    merged.limit = 2;
+    const auto full = store.list([&] {
+        auto r = merged;
+        r.limit = 64;
+        return r;
+    }());
+    REQUIRE(full.has_value());
+    REQUIRE(full->memories.size() == 5);
+    check_order(*full);
+    for (const auto& v : full->memories) CHECK(v.scope.owner == scope_a1.owner);
+
+    std::vector<MemoryId> walked;
+    MemoryListRequest cursor_req = merged;
+    while (true) {
+        const auto page = store.list(cursor_req);
+        REQUIRE(page.has_value());
+        for (const auto& v : page->memories) walked.push_back(v.memory);
+        if (!page->truncated) break;
+        REQUIRE(!page->memories.empty());
+        const auto& last = page->memories.back().scope;
+        cursor_req.after_persona = last.persona;
+        cursor_req.after_session = last.session;
+        cursor_req.after_memory = page->memories.back().memory;
+    }
+    std::vector<MemoryId> expected;
+    for (const auto& v : full->memories) expected.push_back(v.memory);
+    CHECK(walked == expected);
+
+    // Cursor after the last item yields an empty non-truncated page.
+    const auto& last_scope = full->memories.back().scope;
+    cursor_req.after_persona = last_scope.persona;
+    cursor_req.after_session = last_scope.session;
+    cursor_req.after_memory = full->memories.back().memory;
+    const auto tail = store.list(cursor_req);
+    REQUIRE(tail.has_value());
+    CHECK(tail->memories.empty());
+    CHECK_FALSE(tail->truncated);
+
+    // Invalid/ambiguous cursors and nil filter ids are rejected before row access.
+    auto bad = merged;
+    bad.after_persona.reset();
+    bad.after_session.reset();
+    bad.after_memory = m1;
+    auto r = store.list(bad);
+    CHECK_FALSE(r.has_value());
+    CHECK(r.error().code == "memory.invalid_query");
+
+    bad = merged;
+    bad.after_persona = scope_a1.persona;
+    r = store.list(bad);
+    CHECK_FALSE(r.has_value());
+    CHECK(r.error().code == "memory.invalid_query");
+
+    bad = merged;
+    bad.after_persona = scope_a1.persona;
+    bad.after_session = scope_a1.session;
+    r = store.list(bad);
+    CHECK_FALSE(r.has_value());
+    CHECK(r.error().code == "memory.invalid_query");
+
+    bad = merged;
+    bad.scope.persona = PrincipalId{};
+    r = store.list(bad);
+    CHECK_FALSE(r.has_value());
+    CHECK(r.error().code == "memory.invalid_scope");
+}

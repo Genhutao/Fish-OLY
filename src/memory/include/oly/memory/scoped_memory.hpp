@@ -309,17 +309,51 @@ struct MemoryRecordView {
     friend bool operator==(const MemoryRecordView&, const MemoryRecordView&) = default;
 };
 
-// Bounded per-scope enumeration for operator/review read faces. The complete
-// owner/privacy scope is explicit; owner is the authenticated reader. Filters default to
-// the live recallable set (active overlay state + retained) and can be widened to any
-// overlay state or retention class; a nullopt filter means "any". Rows are ordered by
-// stable MemoryId ascending with keyset pagination (`after_memory` is exclusive).
+// Scope selector for memory listing. tenant/world/owner are mandatory and owner is
+// always the authenticated caller; optional persona/session narrow the listing, while
+// nullopt widens it to every caller-owned scope in that world. Constructing from an
+// exact MemoryScope preserves the legacy exact-scope listing semantics.
+struct MemoryListScope {
+    cell::TenantId tenant;
+    world::WorldId world;
+    PrincipalId owner;
+    std::optional<PrincipalId> persona;
+    std::optional<SessionId> session;
+
+    MemoryListScope() = default;
+    MemoryListScope(cell::TenantId t, world::WorldId w, PrincipalId o)
+        : tenant(t), world(w), owner(o) {}
+    MemoryListScope(const MemoryScope& exact)
+        : tenant(exact.tenant), world(exact.world), owner(exact.owner),
+          persona(exact.persona), session(exact.session) {}
+    friend bool operator==(const MemoryListScope&, const MemoryListScope&) = default;
+};
+
+inline bool operator==(const MemoryScope& lhs, const MemoryListScope& rhs) {
+    return lhs.tenant == rhs.tenant && lhs.world == rhs.world &&
+           lhs.owner == rhs.owner &&
+           (!rhs.persona || lhs.persona == *rhs.persona) &&
+           (!rhs.session || lhs.session == *rhs.session);
+}
+inline bool operator==(const MemoryListScope& lhs, const MemoryScope& rhs) {
+    return rhs == lhs;
+}
+
+// Bounded memory enumeration for operator/review read faces within one owner's
+// (tenant, world, owner) boundary. Optional persona/session filters narrow scope;
+// rows are ordered by (persona_id, session_id, memory_id) ascending. Keyset cursor is
+// (after_persona, after_session, after_memory) all together; after_memory alone remains
+// valid only when both persona and session filters are exact. Filters default to the
+// live recallable set (active overlay state + retained) and can be widened to any
+// overlay state or retention class; a nullopt filter means "any".
 struct MemoryListRequest {
-    MemoryScope scope;
+    MemoryListScope scope;
     std::optional<MemoryKind> kind;
     std::optional<MemoryEffectiveState> effective_state{MemoryEffectiveState::active};
     std::optional<MemoryRetentionState> retention_state{MemoryRetentionState::retained};
     std::uint32_t limit{default_scoped_memory_list_limit};
+    std::optional<PrincipalId> after_persona;
+    std::optional<SessionId> after_session;
     std::optional<MemoryId> after_memory;
 };
 

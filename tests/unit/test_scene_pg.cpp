@@ -1911,6 +1911,27 @@ TEST_CASE("Scene PG lists scenes with bounded keyset pages and lifecycle filters
         CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[3]});
     }
 
+    // Literal title prefix filter composes with lifecycle and keyset pagination.
+    {
+        cs::SceneListRequest titled = base;
+        titled.title_prefix = "Page Hall 2";
+        const auto exact = page_of(titled);
+        CHECK(ids_in_page(exact) == std::vector<sc::SceneId>{ids[2]});
+        titled.title_prefix = "Page Hall";
+        titled.limit = 2;
+        const auto first = page_of(titled);
+        CHECK(ids_in_page(first) == std::vector<sc::SceneId>{ids[0], ids[1]});
+        CHECK(first.truncated);
+        titled.after_scene = ids[1];
+        const auto second = page_of(titled);
+        CHECK(ids_in_page(second) == std::vector<sc::SceneId>{ids[2], ids[3]});
+        CHECK_FALSE(second.truncated);
+        titled.lifecycle = cell::Lifecycle::active;
+        titled.after_scene.reset();
+        titled.limit = 64;
+        CHECK(ids_in_page(page_of(titled)) == std::vector<sc::SceneId>{ids[0], ids[2]});
+    }
+
     // Permissions still gate listing before store pagination runs.
     const auto outsider = h.new_principal();
     cs::SceneListRequest outsider_request = base;
@@ -1938,6 +1959,14 @@ TEST_CASE("Scene PG lists scenes with bounded keyset pages and lifecycle filters
         invalid.reader = h.owner;
         invalid.world.tenant = cell::TenantId{};
         CHECK(rejected(invalid, "list nil tenant") == "cell.invalid_command");
+        invalid = base;
+        invalid.title_prefix = "";
+        CHECK(rejected(invalid, "list empty title prefix") == "cell.invalid_command");
+        invalid.title_prefix = std::string(sc::max_scene_title_bytes + 1, 'a');
+        CHECK(rejected(invalid, "list long title prefix") == "cell.invalid_command");
+        invalid = base;
+        invalid.lifecycle = static_cast<cell::Lifecycle>(99);
+        CHECK(rejected(invalid, "list invalid lifecycle enum") == "cell.invalid_command");
     }
 }
 

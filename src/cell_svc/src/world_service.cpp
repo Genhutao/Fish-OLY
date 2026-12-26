@@ -612,7 +612,8 @@ Result<world::RolePage> read_world_roles(cell::PostgresCellStore& store,
                                          const ListWorldRolesRequest& request) {
     if (!valid_world_key(request.world) || request.reader.is_nil() ||
         request.limit == 0 || request.limit > world::max_world_role_list_limit ||
-        (request.after_role && !world::valid_role_name(*request.after_role))) {
+        (request.after_role && !world::valid_role_name(*request.after_role)) ||
+        (request.name_prefix && !world::valid_role_name_prefix(*request.name_prefix))) {
         return unexpected(err("world.invalid_command", "invalid world role list request"));
     }
     world::RoleListRequest store_request;
@@ -620,6 +621,7 @@ Result<world::RolePage> read_world_roles(cell::PostgresCellStore& store,
     store_request.reader = request.reader;
     store_request.limit = request.limit;
     store_request.after_role = request.after_role;
+    store_request.name_prefix = request.name_prefix;
     return store.list_world_roles(store_request);
 }
 

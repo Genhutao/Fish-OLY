@@ -658,7 +658,24 @@ TEST_CASE("F3 memory HTTP lists exact scope memories with filters and pagination
     require_error(api.get(list_path + api.scoped_query(persona, session, ""),
                           "mem-a-reply"),
                   403, "insufficient_scope");
-    require_error(api.get(list_path, "mem-a-read"), 400, "validation_failed");
+    // Bare path now merges caller-owned scopes within the world (owner stays caller).
+    {
+        const auto merged_live = body_at(api.get(list_path, "mem-a-read"), 200);
+        CHECK(jstr(merged_live.at("owner")) == api.owner_a.str());
+        CHECK(merged_live.at("persona").is_null());
+        CHECK(merged_live.at("session").is_null());
+        CHECK(number(merged_live.at("count")) == 3);
+        const auto expected_live = sorted_ids(
+            {fact_live, episode_live, other_session_memory});
+        CHECK(ids_of(merged_live) == expected_live);
+    }
+    for (const char* bare_suffix : {
+             "?persona=", "?session=", "?kind=", "?state=", "?retention=",
+             "?limit=", "?after_memory=",
+             "?after_persona=00000000000000000000000000&after_session=00000000000000000000000000"}) {
+        require_error(api.get(list_path + bare_suffix, "mem-a-read"), 400,
+                      "validation_failed");
+    }
     require_error(api.get(list_path + api.scoped_query(std::string(26, '0'),
                                                        session),
                           "mem-a-read"),
@@ -796,6 +813,68 @@ TEST_CASE("F3 memory HTTP lists exact scope memories with filters and pagination
         CHECK(jstr(foreign_owner.at("owner")) == api.owner_b.str());
         CHECK(number(foreign_owner.at("count")) == 0);
         CHECK(foreign_owner.at("memories").as_array().empty());
+
+        // Bare cross-scope listing for another owner never leaks this owner's rows.
+        const auto bare_foreign = body_at(api.get(list_path, "mem-b-read"), 200);
+        CHECK(jstr(bare_foreign.at("owner")) == api.owner_b.str());
+        CHECK(number(bare_foreign.at("count")) == 0);
+        CHECK(bare_foreign.at("memories").as_array().empty());
+    }
+
+    // Cross-scope merged listing: optional single filters and composite keyset cursor.
+    {
+        const auto persona_only = body_at(
+            api.get(list_path + "?persona=" + persona, "mem-a-read"), 200);
+        CHECK(number(persona_only.at("count")) == 3);
+        CHECK(jstr(persona_only.at("persona")) == persona);
+        CHECK(persona_only.at("session").is_null());
+
+        const auto session_only = body_at(
+            api.get(list_path + "?session=" + other_session, "mem-a-read"), 200);
+        CHECK(number(session_only.at("count")) == 1);
+        CHECK(session_only.at("persona").is_null());
+        CHECK(jstr(session_only.at("session")) == other_session);
+
+        const auto p1 = body_at(api.get(list_path + "?limit=2", "mem-a-read"), 200);
+        REQUIRE(p1.at("memories").as_array().size() == 2);
+        CHECK(p1.at("truncated").as_bool());
+        const auto& last1 = p1.at("memories").as_array()[1].as_object();
+        const auto next_url = list_path + "?limit=2&after_persona=" +
+                              jstr(last1.at("persona")) + "&after_session=" +
+                              jstr(last1.at("session")) + "&after_memory=" +
+                              jstr(last1.at("memory"));
+        const auto p2 = body_at(api.get(next_url, "mem-a-read"), 200);
+        REQUIRE(p2.at("memories").as_array().size() == 1);
+        CHECK_FALSE(p2.at("truncated").as_bool());
+        std::vector<std::string> combined = ids_of(p1);
+        for (const auto& id : ids_of(p2)) combined.push_back(id);
+        REQUIRE(combined.size() == 3);
+        CHECK(std::count(combined.begin(), combined.end(), fact_live.str()) == 1);
+        CHECK(std::count(combined.begin(), combined.end(), episode_live.str()) == 1);
+        CHECK(std::count(combined.begin(), combined.end(), other_session_memory.str()) == 1);
+        for (const auto& item : p1.at("memories").as_array()) {
+            const auto s = jstr(item.as_object().at("session"));
+            const bool session_ok = (s == session || s == other_session);
+            CHECK(session_ok);
+        }
+        for (const auto& item : p2.at("memories").as_array()) {
+            const auto s = jstr(item.as_object().at("session"));
+            const bool session_ok = (s == session || s == other_session);
+            CHECK(session_ok);
+        }
+
+        // Ambiguous or partial cross-scope cursors fail closed with 400.
+        require_error(api.get(list_path + "?after_memory=" + fact_live.str(),
+                              "mem-a-read"),
+                      400, "validation_failed");
+        require_error(api.get(list_path + "?session=" + session +
+                                  "&after_memory=" + fact_live.str(),
+                              "mem-a-read"),
+                      400, "validation_failed");
+        require_error(api.get(list_path + "?after_persona=" + persona +
+                                  "&after_memory=" + fact_live.str(),
+                              "mem-a-read"),
+                      400, "validation_failed");
     }
 
     // A review edit is projected into the listing as effective content.

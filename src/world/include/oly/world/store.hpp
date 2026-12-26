@@ -176,6 +176,7 @@ struct RoleListRequest {
     PrincipalId reader;
     std::uint32_t limit{default_world_role_list_limit};
     std::optional<std::string> after_role;
+    std::optional<std::string> name_prefix;
 };
 
 struct OwnerListRequest {

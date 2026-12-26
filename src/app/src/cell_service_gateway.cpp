@@ -375,6 +375,7 @@ Result<world::RolePage> CellServiceGateway::list_world_roles(
     converted.reader = request.reader;
     converted.limit = request.limit;
     converted.after_role = request.after_role;
+    converted.name_prefix = request.name_prefix;
     return service_->list_world_roles(converted);
 }
 
@@ -555,6 +556,7 @@ Result<scene::ScenePage> CellServiceGateway::list_scenes(
     converted.limit = request.limit;
     converted.after_scene = request.after_scene;
     converted.lifecycle = request.lifecycle;
+    converted.title_prefix = request.title_prefix;
     return service_->list_scenes(converted);
 }
 

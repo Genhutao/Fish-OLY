@@ -238,6 +238,7 @@ struct CellWorldRoleListRequest {
     oly::PrincipalId reader;
     std::uint32_t limit{world::default_world_role_list_limit};
     std::optional<std::string> after_role;
+    std::optional<std::string> name_prefix;
 };
 
 struct CellWorldGrantListRequest {
@@ -311,6 +312,7 @@ struct CellSceneListRequest {
     std::uint32_t limit{scene::default_scene_list_limit};
     std::optional<scene::SceneId> after_scene;
     std::optional<cell::Lifecycle> lifecycle;
+    std::optional<std::string> title_prefix;
 };
 
 struct CellSceneParticipantListRequest {

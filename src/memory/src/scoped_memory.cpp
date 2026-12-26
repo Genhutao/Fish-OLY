@@ -803,8 +803,12 @@ Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) 
 }
 
 Result<void> validate_memory_list_request(const MemoryListRequest& request) {
-    auto scope = validate_memory_scope(request.scope);
-    if (!scope) return scope;
+    if (request.scope.tenant.is_nil() || request.scope.world.is_nil() ||
+        request.scope.owner.is_nil() ||
+        (request.scope.persona && request.scope.persona->is_nil()) ||
+        (request.scope.session && request.scope.session->is_nil())) {
+        return unexpected(err("memory.invalid_scope", "invalid memory list scope"));
+    }
     if (request.kind) {
         if (!valid_kind(*request.kind)) {
             return unexpected(err("memory.invalid_kind", "unsupported memory kind"));
@@ -835,6 +839,18 @@ Result<void> validate_memory_list_request(const MemoryListRequest& request) {
     }
     if (request.after_memory && request.after_memory->is_nil()) {
         return unexpected(err("memory.invalid_memory", "after_memory must be non-nil"));
+    }
+    // Composite (persona, session, memory_id) keyset is required when either filter is open;
+    // exact-scope callers may keep using after_memory alone.
+    if (request.after_persona.has_value() != request.after_session.has_value() ||
+        (request.after_persona && !request.after_memory) ||
+        (!request.after_persona && request.after_memory &&
+         !(request.scope.persona && request.scope.session))) {
+        return unexpected(err("memory.invalid_query", "incomplete or ambiguous memory list cursor"));
+    }
+    if ((request.after_persona && request.after_persona->is_nil()) ||
+        (request.after_session && request.after_session->is_nil())) {
+        return unexpected(err("memory.invalid_query", "cursor persona/session must be non-nil"));
     }
     return {};
 }

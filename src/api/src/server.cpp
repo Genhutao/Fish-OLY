@@ -2407,6 +2407,40 @@ RawQueryParam raw_query_param(const std::string_view query, const std::string_vi
     return RawQueryParam{};
 }
 
+// Extract and strictly percent-decode a query component (%HH only; raw characters must
+// be visible ASCII 0x21..0x7E). Decoded NUL is rejected; callers validate text/UTF-8 shape.
+RawQueryParam decoded_query_param(const std::string_view query, const std::string_view key,
+                                  const std::size_t max_raw_len) {
+    RawQueryParam out = raw_query_param(query, key, max_raw_len);
+    if (!out.present || !out.valid) return out;
+    const std::string raw = out.value;
+    out.value.clear();
+    out.value.reserve(raw.size());
+    out.valid = false;
+    const auto hex_value = [](const char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != '%') {
+            out.value.push_back(raw[i]);
+            continue;
+        }
+        if (i + 2 >= raw.size()) return out;
+        const int hi = hex_value(raw[i + 1]);
+        const int lo = hex_value(raw[i + 2]);
+        if (hi < 0 || lo < 0) return out;
+        const char decoded = static_cast<char>((hi << 4) | lo);
+        if (decoded == '\0') return out;
+        out.value.push_back(decoded);
+        i += 2;
+    }
+    out.valid = !out.value.empty();
+    return out;
+}
+
 std::optional<std::uint64_t> parse_u64_text(const std::string_view text) {
     std::uint64_t value = 0;
     const auto res = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -9114,6 +9148,15 @@ awaitable<http::response<http::string_body>> handle_cell(
             }
             request.after_role = after_q.value;
         }
+        const auto prefix_q = raw_query_param(query, "name_prefix",
+                                              world::max_role_name_length);
+        if (prefix_q.present) {
+            if (!prefix_q.valid || !world::valid_role_name_prefix(prefix_q.value)) {
+                co_return err_res(400, "validation_failed",
+                                  "name_prefix must be a valid role name prefix");
+            }
+            request.name_prefix = prefix_q.value;
+        }
         auto page = co_await impl.cell_offload<Result<world::RolePage>>(
             [gateway, request]() { return gateway->list_world_roles(request); });
         if (!page) co_return err_res(503, page.error().code, page.error().message);
@@ -9558,6 +9601,14 @@ awaitable<http::response<http::string_body>> handle_cell(
                                   "lifecycle must be active|frozen|archived");
             }
             request.lifecycle = *parsed;
+        }
+        const auto title_q = decoded_query_param(query, "title_prefix", 800);
+        if (title_q.present) {
+            if (!title_q.valid || !scene::valid_scene_title(title_q.value)) {
+                co_return err_res(400, "validation_failed",
+                                  "title_prefix must be a non-empty valid title prefix of at most 200 bytes");
+            }
+            request.title_prefix = title_q.value;
         }
         auto scenes = co_await impl.cell_offload<Result<scene::ScenePage>>(
             [gateway, request]() { return gateway->list_scenes(request); });
@@ -10781,74 +10832,133 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
-    // GET /v1/cell/worlds/{world}/memories — bounded scope memory listing.
-    // Defaults to the live recallable set (active overlay state + retained); explicit
-    // kind/state/retention filters widen it for review and audit within the same exact
-    // scope where owner is always the authenticated caller. Keyset pagination is ordered
-    // by stable memory id ascending.
+    // GET /v1/cell/worlds/{world}/memories — bounded owner memory listing.
+    // owner is always the authenticated caller. Optional persona/session narrow to an
+    // exact or single-dimension scope; omitting either merges caller-owned scopes ordered
+    // by (persona_id, session_id, memory_id). Defaults to active + retained rows.
     if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
         seg[4] == "memories") {
         if (!cred->allows(api::kScopeRead))
             co_return err_res(403, "insufficient_scope", "scope read required");
         const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
         if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
-        const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
-                                                              cred->principal);
-        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
 
         memory::MemoryListRequest request;
-        request.scope = *scope;
-        if (const auto kind = cell_http::query_text(query, "kind"); kind) {
-            if (*kind == "fact") request.kind = memory::MemoryKind::fact;
-            else if (*kind == "summary") request.kind = memory::MemoryKind::summary;
-            else if (*kind == "episode") request.kind = memory::MemoryKind::episode;
+        request.scope = memory::MemoryListScope{*tenant, *world_id, cred->principal};
+        const auto persona_q = raw_query_param(query, "persona", 26);
+        if (persona_q.present) {
+            const auto parsed = persona_q.valid ? PrincipalId::from_string(persona_q.value)
+                                                : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "persona must be a non-nil ULID");
+            }
+            request.scope.persona = *parsed;
+        }
+        const auto session_q = raw_query_param(query, "session", 26);
+        if (session_q.present) {
+            const auto parsed = session_q.valid ? SessionId::from_string(session_q.value)
+                                                : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "session must be a non-nil ULID");
+            }
+            request.scope.session = *parsed;
+        }
+        const auto kind_q = raw_query_param(query, "kind", 16);
+        if (kind_q.present) {
+            if (!kind_q.valid) {
+                co_return err_res(400, "validation_failed",
+                                  "kind must be fact, summary or episode");
+            }
+            if (kind_q.value == "fact") request.kind = memory::MemoryKind::fact;
+            else if (kind_q.value == "summary") request.kind = memory::MemoryKind::summary;
+            else if (kind_q.value == "episode") request.kind = memory::MemoryKind::episode;
             else {
                 co_return err_res(400, "validation_failed",
                                   "kind must be fact, summary or episode");
             }
         }
-        if (const auto state = cell_http::query_text(query, "state"); state) {
-            if (*state == "active") {
+        const auto state_q = raw_query_param(query, "state", 16);
+        if (state_q.present) {
+            if (!state_q.valid) {
+                co_return err_res(400, "validation_failed",
+                                  "state must be active, deleted, merged or all");
+            }
+            if (state_q.value == "active") {
                 request.effective_state = memory::MemoryEffectiveState::active;
-            } else if (*state == "deleted") {
+            } else if (state_q.value == "deleted") {
                 request.effective_state = memory::MemoryEffectiveState::deleted;
-            } else if (*state == "merged") {
+            } else if (state_q.value == "merged") {
                 request.effective_state = memory::MemoryEffectiveState::merged;
-            } else if (*state == "all") {
+            } else if (state_q.value == "all") {
                 request.effective_state.reset();
             } else {
                 co_return err_res(400, "validation_failed",
                                   "state must be active, deleted, merged or all");
             }
         }
-        if (const auto retention = cell_http::query_text(query, "retention"); retention) {
-            if (*retention == "retained") {
+        const auto retention_q = raw_query_param(query, "retention", 16);
+        if (retention_q.present) {
+            if (!retention_q.valid) {
+                co_return err_res(400, "validation_failed",
+                                  "retention must be retained, expired, forgotten or all");
+            }
+            if (retention_q.value == "retained") {
                 request.retention_state = memory::MemoryRetentionState::retained;
-            } else if (*retention == "expired") {
+            } else if (retention_q.value == "expired") {
                 request.retention_state = memory::MemoryRetentionState::expired;
-            } else if (*retention == "forgotten") {
+            } else if (retention_q.value == "forgotten") {
                 request.retention_state = memory::MemoryRetentionState::forgotten;
-            } else if (*retention == "all") {
+            } else if (retention_q.value == "all") {
                 request.retention_state.reset();
             } else {
                 co_return err_res(400, "validation_failed",
                                   "retention must be retained, expired, forgotten or all");
             }
         }
-        const auto limit = cell_http::query_u64_checked(query, "limit");
-        if (limit.present &&
-            (!limit.valid || limit.value == 0 ||
-             limit.value > memory::max_scoped_memory_list_limit)) {
-            co_return err_res(400, "validation_failed", "limit must be 1..64");
+        const auto limit_q = raw_query_param(query, "limit", 20);
+        if (limit_q.present) {
+            const auto parsed = limit_q.valid ? parse_u64_text(limit_q.value) : std::nullopt;
+            if (!parsed || *parsed == 0 ||
+                *parsed > memory::max_scoped_memory_list_limit) {
+                co_return err_res(400, "validation_failed", "limit must be 1..64");
+            }
+            request.limit = static_cast<std::uint32_t>(*parsed);
         }
-        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
-        if (const auto after = cell_http::query_text(query, "after_memory"); after) {
-            const auto parsed =
-                cell_http::parse_path_id<memory::MemoryId>(*after, "after_memory");
-            if (!parsed) {
-                co_return err_res(400, "validation_failed", parsed.error().message);
+        const auto after_memory_q = raw_query_param(query, "after_memory", 26);
+        const auto after_persona_q = raw_query_param(query, "after_persona", 26);
+        const auto after_session_q = raw_query_param(query, "after_session", 26);
+        if (after_persona_q.present != after_session_q.present ||
+            (after_persona_q.present && !after_memory_q.present) ||
+            (!after_persona_q.present && after_memory_q.present &&
+             !(request.scope.persona && request.scope.session))) {
+            co_return err_res(400, "validation_failed",
+                              "memory cursor requires matching after_persona/after_session/after_memory");
+        }
+        if (after_memory_q.present) {
+            const auto parsed = after_memory_q.valid
+                                    ? memory::MemoryId::from_string(after_memory_q.value)
+                                    : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_memory must be a non-nil ULID");
             }
             request.after_memory = *parsed;
+        }
+        if (after_persona_q.present) {
+            const auto parsed_p = after_persona_q.valid
+                                      ? PrincipalId::from_string(after_persona_q.value)
+                                      : std::nullopt;
+            const auto parsed_s = after_session_q.valid
+                                      ? SessionId::from_string(after_session_q.value)
+                                      : std::nullopt;
+            if (!parsed_p || parsed_p->is_nil() || !parsed_s || parsed_s->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_persona and after_session must be non-nil ULIDs");
+            }
+            request.after_persona = *parsed_p;
+            request.after_session = *parsed_s;
         }
         auto page = co_await impl.cell_offload<Result<memory::MemoryListPage>>(
             [gateway, request]() { return gateway->list_memories(request); });
@@ -10857,11 +10967,22 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return err_res(cell_http::status_for(page->error()), page->error().code,
                               page->error().message);
         }
-        bj::object response = cell_http::memory_scope_json(*scope);
+        bj::object response;
+        response["tenant"] = tenant->str();
+        response["world"] = world_id->str();
+        response["owner"] = cred->principal.str();
+        response["persona"] = request.scope.persona
+                                  ? bj::value(request.scope.persona->str())
+                                  : bj::value(nullptr);
+        response["session"] = request.scope.session
+                                  ? bj::value(request.scope.session->str())
+                                  : bj::value(nullptr);
         response["state"] = "ok";
         bj::array items;
         for (const auto& view : (**page).memories) {
             bj::object item;
+            item["persona"] = view.scope.persona.str();
+            item["session"] = view.scope.session.str();
             item["memory"] = view.memory.str();
             item["kind"] = memory::memory_kind_name(view.revision.kind);
             item["candidate_revision"] = view.candidate_revision;
