@@ -1266,6 +1266,60 @@ TEST_CASE("World PG lists readable worlds with bounded keyset pagination",
     CHECK(page.worlds.empty());
     CHECK_FALSE(page.truncated);
 
+    // Server-side lifecycle/created_by filters compose before keyset pagination.
+    {
+        cs::ListWorldsRequest archived_only = list;
+        archived_only.lifecycle = cell::Lifecycle::archived;
+        const auto archived_page =
+            require_ok(h.service->list_worlds(archived_only), "list archived worlds");
+        REQUIRE(archived_page.worlds.size() == 1);
+        CHECK(archived_page.worlds[0].key.world == sorted[2]);
+        CHECK(archived_page.worlds[0].lifecycle == cell::Lifecycle::archived);
+        CHECK_FALSE(archived_page.truncated);
+
+        cs::ListWorldsRequest active_only = list;
+        active_only.lifecycle = cell::Lifecycle::active;
+        const auto active_page =
+            require_ok(h.service->list_worlds(active_only), "list active worlds");
+        REQUIRE(active_page.worlds.size() == 2);
+        CHECK(active_page.worlds[0].key.world == sorted[0]);
+        CHECK(active_page.worlds[1].key.world == sorted[1]);
+        CHECK_FALSE(active_page.truncated);
+
+        cs::ListWorldsRequest frozen_only = list;
+        frozen_only.lifecycle = cell::Lifecycle::frozen;
+        CHECK(require_ok(h.service->list_worlds(frozen_only), "list frozen worlds")
+                  .worlds.empty());
+
+        cs::ListWorldsRequest by_creator = list;
+        by_creator.created_by = h.owner;
+        const auto creator_page =
+            require_ok(h.service->list_worlds(by_creator), "list created by owner");
+        REQUIRE(creator_page.worlds.size() == 3);
+        CHECK_FALSE(creator_page.truncated);
+
+        cs::ListWorldsRequest by_other_creator = list;
+        by_other_creator.created_by = h.new_principal();
+        CHECK(require_ok(h.service->list_worlds(by_other_creator), "list other creator")
+                  .worlds.empty());
+
+        cs::ListWorldsRequest filtered_page = list;
+        filtered_page.lifecycle = cell::Lifecycle::active;
+        filtered_page.created_by = h.owner;
+        filtered_page.limit = 1;
+        auto filtered = require_ok(h.service->list_worlds(filtered_page),
+                                   "filtered page one");
+        REQUIRE(filtered.worlds.size() == 1);
+        CHECK(filtered.worlds[0].key.world == sorted[0]);
+        CHECK(filtered.truncated);
+        filtered_page.after_world = sorted[0];
+        filtered = require_ok(h.service->list_worlds(filtered_page),
+                              "filtered page two");
+        REQUIRE(filtered.worlds.size() == 1);
+        CHECK(filtered.worlds[0].key.world == sorted[1]);
+        CHECK_FALSE(filtered.truncated);
+    }
+
     // Outsiders see nothing; a read grant reveals only the granted world and its
     // effective permissions, and revoking the grant hides it again.
     const auto member = h.new_principal();
@@ -1334,5 +1388,9 @@ TEST_CASE("World PG lists readable worlds with bounded keyset pagination",
     invalid.tenant = h.key.tenant;
     invalid.after_world = w::WorldId{};
     CHECK(require_read_rejected(h.service->list_worlds(invalid), "list nil after") ==
+          "world.invalid_command");
+    invalid.after_world.reset();
+    invalid.created_by = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_worlds(invalid), "list nil creator") ==
           "world.invalid_command");
 }

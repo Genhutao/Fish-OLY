@@ -131,8 +131,8 @@ scene::SceneRetentionOutcome execute_set_scene_retention(
 
 Result<scene::SceneView> read_scene(cell::PostgresCellStore& store,
                                     const SceneReadRequest& request);
-Result<std::vector<scene::SceneView>> read_scenes(cell::PostgresCellStore& store,
-                                                  const SceneListRequest& request);
+Result<scene::ScenePage> read_scenes(cell::PostgresCellStore& store,
+                                     const SceneListRequest& request);
 Result<std::vector<scene::SceneParticipantView>> read_scene_participants(
     cell::PostgresCellStore& store, const SceneReadRequest& request);
 Result<std::vector<scene::ScenePresenceView>> read_scene_presence(

@@ -530,13 +530,21 @@ Result<scene::SceneView> read_scene(cell::PostgresCellStore& store,
     return store.get_scene(request.key, request.reader);
 }
 
-Result<std::vector<scene::SceneView>> read_scenes(cell::PostgresCellStore& store,
-                                                  const SceneListRequest& request) {
+Result<scene::ScenePage> read_scenes(cell::PostgresCellStore& store,
+                                     const SceneListRequest& request) {
     if (request.world.tenant.is_nil() || request.world.world.is_nil() ||
-        request.reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid scene list scope"));
+        request.reader.is_nil() || request.limit == 0 ||
+        request.limit > scene::max_scene_list_limit ||
+        (request.after_scene && request.after_scene->is_nil())) {
+        return unexpected(err("cell.invalid_command", "invalid scene list request"));
     }
-    return store.list_scenes(request.world, request.reader);
+    scene::SceneListRequest store_request;
+    store_request.world = request.world;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_scene = request.after_scene;
+    store_request.lifecycle = request.lifecycle;
+    return store.list_scenes(store_request);
 }
 
 Result<std::vector<scene::SceneParticipantView>> read_scene_participants(

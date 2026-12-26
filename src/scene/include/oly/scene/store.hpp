@@ -76,6 +76,14 @@ struct SceneRetentionPolicyRequest {
     std::int64_t retention_ms{};
 };
 
+struct SceneListRequest {
+    world::WorldKey world;
+    PrincipalId reader;
+    std::uint32_t limit{default_scene_list_limit};
+    std::optional<SceneId> after_scene;
+    std::optional<cell::Lifecycle> lifecycle;
+};
+
 struct SceneModerationReadRequest {
     SceneKey key;
     PrincipalId reader;
@@ -115,8 +123,7 @@ public:
         const SceneRetentionPolicyRequest& request) = 0;
 
     virtual Result<SceneView> get_scene(const SceneKey& key, PrincipalId reader) = 0;
-    virtual Result<std::vector<SceneView>> list_scenes(const world::WorldKey& key,
-                                                       PrincipalId reader) = 0;
+    virtual Result<ScenePage> list_scenes(const SceneListRequest& request) = 0;
     virtual Result<std::vector<SceneParticipantView>> list_scene_participants(
         const SceneKey& key, PrincipalId reader) = 0;
     virtual Result<std::vector<ScenePresenceView>> list_scene_presence(const SceneKey& key,

@@ -420,8 +420,7 @@ public:
         const scene::SceneRetentionPolicyRequest& request) override;
     Result<scene::SceneView> get_scene(const scene::SceneKey& key,
                                        PrincipalId reader) override;
-    Result<std::vector<scene::SceneView>> list_scenes(const world::WorldKey& key,
-                                                      PrincipalId reader) override;
+    Result<scene::ScenePage> list_scenes(const scene::SceneListRequest& request) override;
     Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
         const scene::SceneKey& key, PrincipalId reader) override;
     Result<std::vector<scene::ScenePresenceView>> list_scene_presence(

@@ -110,6 +110,8 @@ struct ListWorldsRequest {
     oly::PrincipalId reader;
     std::uint32_t limit{world::default_world_list_limit};
     std::optional<world::WorldId> after_world;
+    std::optional<cell::Lifecycle> lifecycle;
+    std::optional<oly::PrincipalId> created_by;
 };
 
 } // namespace oly::cell_svc

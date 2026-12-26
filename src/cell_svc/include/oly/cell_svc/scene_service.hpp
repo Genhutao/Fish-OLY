@@ -103,6 +103,9 @@ struct SceneReadRequest {
 struct SceneListRequest {
     world::WorldKey world;
     PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_list_limit};
+    std::optional<scene::SceneId> after_scene;
+    std::optional<cell::Lifecycle> lifecycle;
 };
 
 struct SceneMessageReadRequest {

@@ -58,6 +58,12 @@ struct SceneView {
     friend bool operator==(const SceneView&, const SceneView&) = default;
 };
 
+struct ScenePage {
+    std::vector<SceneView> scenes;
+    bool truncated{};
+    friend bool operator==(const ScenePage&, const ScenePage&) = default;
+};
+
 struct ScenePresenceView {
     SceneKey key;
     PrincipalId principal;

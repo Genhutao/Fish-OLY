@@ -600,6 +600,13 @@ TEST_CASE("World PG HTTP lists readable worlds with bounded pages and permission
                   "validation_failed");
     require_error(api.get("/v1/cell/worlds?after_world=00000000000000000000000000"),
                   400, "validation_failed");
+    require_error(api.get("/v1/cell/worlds?lifecycle=unknown"), 400,
+                  "validation_failed");
+    require_error(api.get("/v1/cell/worlds?lifecycle="), 400, "validation_failed");
+    require_error(api.get("/v1/cell/worlds?created_by=not-a-ulid"), 400,
+                  "validation_failed");
+    require_error(api.get("/v1/cell/worlds?created_by=00000000000000000000000000"),
+                  400, "validation_failed");
 
     const auto created = body_at(
         api.post("/v1/cell/worlds", api.create_world_body(pg->next_id<CommandId>(),
@@ -628,6 +635,29 @@ TEST_CASE("World PG HTTP lists readable worlds with bounded pages and permission
     // Valid cursor at/after the only world yields an empty, non-truncated page.
     listed = body_at(api.get("/v1/cell/worlds?after_world=" + api.world_id.str()), 200);
     CHECK(listed.at("worlds").as_array().empty());
+    CHECK_FALSE(listed.at("truncated").as_bool());
+
+    // Server-side filters narrow by lifecycle and creator without changing permission rules.
+    listed = body_at(api.get("/v1/cell/worlds?lifecycle=active"), 200);
+    worlds = listed.at("worlds").as_array();
+    REQUIRE(worlds.size() == 1);
+    CHECK(jstr(worlds[0].as_object().at("world")) == api.world_id.str());
+    CHECK_FALSE(listed.at("truncated").as_bool());
+    listed = body_at(api.get("/v1/cell/worlds?lifecycle=frozen"), 200);
+    CHECK(listed.at("worlds").as_array().empty());
+    listed = body_at(api.get("/v1/cell/worlds?lifecycle=archived"), 200);
+    CHECK(listed.at("worlds").as_array().empty());
+    listed = body_at(api.get("/v1/cell/worlds?created_by=" + api.owner.str()), 200);
+    worlds = listed.at("worlds").as_array();
+    REQUIRE(worlds.size() == 1);
+    CHECK(jstr(worlds[0].as_object().at("created_by")) == api.owner.str());
+    listed = body_at(api.get("/v1/cell/worlds?created_by=" + api.member.str()), 200);
+    CHECK(listed.at("worlds").as_array().empty());
+    listed = body_at(api.get("/v1/cell/worlds?lifecycle=active&created_by=" +
+                                 api.owner.str() + "&limit=1"),
+                     200);
+    worlds = listed.at("worlds").as_array();
+    REQUIRE(worlds.size() == 1);
     CHECK_FALSE(listed.at("truncated").as_bool());
 
     // Outsiders and members without a read grant see an empty list, not an error.

@@ -2371,6 +2371,56 @@ std::optional<ContentId> parse_token_digest(const std::string_view text) {
     return ContentId::from_bytes(bytes);
 }
 
+struct RawQueryParam {
+    bool present{};
+    bool valid{};
+    std::string value;
+};
+
+// Extract a raw query parameter without percent-decoding for strictly visible-ASCII
+// list filters/cursors. An empty, overlong, or non-visible value is reported as
+// present-but-invalid so routes fail closed instead of silently ignoring it.
+RawQueryParam raw_query_param(const std::string_view query, const std::string_view key,
+                              const std::size_t max_len) {
+    const std::string needle = std::string{key} + "=";
+    std::size_t pos = 0;
+    while ((pos = query.find(needle, pos)) != std::string_view::npos) {
+        const bool clean_head = pos == 0 || query[pos - 1] == '&';
+        const std::size_t begin = pos + needle.size();
+        pos = begin;
+        if (!clean_head) continue;
+        const std::size_t end = query.find('&', begin);
+        const auto text = query.substr(begin, end == std::string_view::npos
+                                                  ? std::string_view::npos
+                                                  : end - begin);
+        RawQueryParam out;
+        out.present = true;
+        if (text.empty() || text.size() > max_len) return out;
+        for (const char raw : text) {
+            const auto c = static_cast<unsigned char>(raw);
+            if (c < 0x21u || c > 0x7eu) return out;
+        }
+        out.valid = true;
+        out.value.assign(text);
+        return out;
+    }
+    return RawQueryParam{};
+}
+
+std::optional<std::uint64_t> parse_u64_text(const std::string_view text) {
+    std::uint64_t value = 0;
+    const auto res = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (res.ec != std::errc{} || res.ptr != text.data() + text.size()) return std::nullopt;
+    return value;
+}
+
+std::optional<cell::Lifecycle> parse_lifecycle_param_text(const std::string_view text) {
+    if (text == "active") return cell::Lifecycle::active;
+    if (text == "frozen") return cell::Lifecycle::frozen;
+    if (text == "archived") return cell::Lifecycle::archived;
+    return std::nullopt;
+}
+
 bj::array scope_names_json(const std::uint32_t scopes) {
     bj::array out;
     if ((scopes & api::kScopeRead) != 0) out.push_back("read");
@@ -2809,19 +2859,74 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
     const std::optional<domain::PrincipalId> actor = cred->principal;
 
     // GET /v1/auth/tokens —— 凭据运维读面（仅平台 Owner 人类令牌）。返回摘要与
-    // 生命周期状态，永不回显 token 明文；记录数由装配容量有界。
+    // 生命周期状态，永不回显 token 明文；按摘要升序 keyset 分页，记录数由装配容量有界。
     if (req.method() == http::verb::get && seg.size() == 3 && seg[1] == "auth" &&
         seg[2] == "tokens") {
         if (cred->is_service() || !impl.owner->is_platform_owner(*actor)) {
             return err_res(403, "forbidden", "credential listing is owner-only");
         }
+        std::uint32_t limit = api::default_credential_list_limit;
+        const auto limit_q = raw_query_param(query, "limit", 20);
+        if (limit_q.present) {
+            const auto parsed = limit_q.valid ? parse_u64_text(limit_q.value) : std::nullopt;
+            if (!parsed || *parsed == 0 || *parsed > api::max_credential_list_limit) {
+                return err_res(400, "validation_failed", "limit must be 1..256");
+            }
+            limit = static_cast<std::uint32_t>(*parsed);
+        }
+        enum class CredentialListState { all, active, expired, revoked };
+        CredentialListState state_filter = CredentialListState::all;
+        const auto state_q = raw_query_param(query, "state", 16);
+        if (state_q.present) {
+            if (state_q.valid && state_q.value == "all") {
+                state_filter = CredentialListState::all;
+            } else if (state_q.valid && state_q.value == "active") {
+                state_filter = CredentialListState::active;
+            } else if (state_q.valid && state_q.value == "expired") {
+                state_filter = CredentialListState::expired;
+            } else if (state_q.valid && state_q.value == "revoked") {
+                state_filter = CredentialListState::revoked;
+            } else {
+                return err_res(400, "validation_failed",
+                               "state must be active|expired|revoked|all");
+            }
+        }
+        std::optional<ContentId> after_digest;
+        const auto after_q = raw_query_param(query, "after_digest", 64);
+        if (after_q.present) {
+            if (!after_q.valid) {
+                return err_res(400, "validation_failed",
+                               "after_digest must be a 64-hex digest");
+            }
+            after_digest = parse_token_digest(after_q.value);
+            if (!after_digest || after_digest->is_nil()) {
+                return err_res(400, "validation_failed",
+                               "after_digest must be a 64-hex digest");
+            }
+        }
         const auto now_ms = impl.owner->api_epoch_ms();
+        const auto state_of = [&](const api::Credential& value) {
+            if (value.revoked()) return CredentialListState::revoked;
+            return value.expired(now_ms) ? CredentialListState::expired
+                                         : CredentialListState::active;
+        };
         bj::array rows;
+        bool truncated = false;
         for (const auto& record : impl.auth().records()) {
+            if (state_filter != CredentialListState::all &&
+                state_of(record.credential) != state_filter) {
+                continue;
+            }
+            if (after_digest && !(*after_digest < record.digest)) continue;
+            if (rows.size() == limit) {
+                truncated = true;
+                break;
+            }
             rows.push_back(credential_json(record, now_ms));
         }
         bj::object out{{"count", static_cast<std::uint64_t>(rows.size())},
-                       {"tokens", std::move(rows)}};
+                       {"tokens", std::move(rows)},
+                       {"truncated", truncated}};
         return json_res(200, std::move(out));
     }
 
@@ -2871,13 +2976,66 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         if (cred->is_service() || !impl.owner->is_platform_owner(*actor)) {
             return err_res(403, "forbidden", "external identity management is owner-only");
         }
-        // GET /v1/auth/external/identities —— 有界绑定列表（按 issuer/subject 排序）。
+        // GET /v1/auth/external/identities —— 有界绑定列表（按 issuer/subject 排序，
+        // 支持 issuer 精确过滤与 (after_issuer, after_subject) 键集分页）。
         if (req.method() == http::verb::get && seg.size() == 4) {
+            std::uint32_t limit = api::default_external_identity_list_limit;
+            const auto limit_q = raw_query_param(query, "limit", 20);
+            if (limit_q.present) {
+                const auto parsed =
+                    limit_q.valid ? parse_u64_text(limit_q.value) : std::nullopt;
+                if (!parsed || *parsed == 0 || *parsed > api::max_external_identity_list_limit) {
+                    return err_res(400, "validation_failed", "limit must be 1..256");
+                }
+                limit = static_cast<std::uint32_t>(*parsed);
+            }
+            std::optional<std::string> issuer_filter;
+            const auto issuer_q =
+                raw_query_param(query, "issuer", api::kMaxExternalIssuerChars);
+            if (issuer_q.present) {
+                if (!issuer_q.valid || !api::valid_external_issuer(issuer_q.value)) {
+                    return err_res(400, "validation_failed", "issuer is invalid");
+                }
+                issuer_filter = issuer_q.value;
+            }
+            std::optional<std::pair<std::string, std::string>> after;
+            const auto after_issuer_q =
+                raw_query_param(query, "after_issuer", api::kMaxExternalIssuerChars);
+            const auto after_subject_q =
+                raw_query_param(query, "after_subject", api::kMaxExternalSubjectChars);
+            if (after_issuer_q.present != after_subject_q.present) {
+                return err_res(400, "validation_failed",
+                               "after_issuer and after_subject are required together");
+            }
+            if (after_issuer_q.present) {
+                if (!after_issuer_q.valid ||
+                    !api::valid_external_issuer(after_issuer_q.value) ||
+                    !after_subject_q.valid ||
+                    !api::valid_external_subject(after_subject_q.value)) {
+                    return err_res(400, "validation_failed", "invalid identity cursor");
+                }
+                after = std::pair{after_issuer_q.value, after_subject_q.value};
+            }
             const auto entries = impl.external_identities().entries();
             bj::array rows;
-            for (const auto& entry : entries) rows.push_back(external_identity_json(entry));
+            bool truncated = false;
+            for (const auto& entry : entries) {
+                if (issuer_filter && entry.issuer != *issuer_filter) continue;
+                if (after) {
+                    const bool not_after =
+                        entry.issuer < after->first ||
+                        (entry.issuer == after->first && entry.subject <= after->second);
+                    if (not_after) continue;
+                }
+                if (rows.size() == limit) {
+                    truncated = true;
+                    break;
+                }
+                rows.push_back(external_identity_json(entry));
+            }
             bj::object out{{"count", static_cast<std::uint64_t>(rows.size())},
-                           {"identities", std::move(rows)}};
+                           {"identities", std::move(rows)},
+                           {"truncated", truncated}};
             return json_res(200, std::move(out));
         }
         // POST /v1/auth/external/identities —— 绑定既有主体或自动发放新人类主体。
@@ -8643,6 +8801,28 @@ awaitable<http::response<http::string_body>> handle_cell(
             }
             request.after_world = *parsed;
         }
+        const auto lifecycle_q = raw_query_param(query, "lifecycle", 16);
+        if (lifecycle_q.present) {
+            const auto parsed = lifecycle_q.valid
+                                    ? parse_lifecycle_param_text(lifecycle_q.value)
+                                    : std::nullopt;
+            if (!parsed) {
+                co_return err_res(400, "validation_failed",
+                                  "lifecycle must be active|frozen|archived");
+            }
+            request.lifecycle = *parsed;
+        }
+        const auto created_by_q = raw_query_param(query, "created_by", 26);
+        if (created_by_q.present) {
+            const auto parsed = created_by_q.valid
+                                    ? parse_pid(created_by_q.value)
+                                    : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "created_by must be a non-nil ULID");
+            }
+            request.created_by = *parsed;
+        }
         auto page = co_await impl.cell_offload<Result<world::WorldPage>>(
             [gateway, request]() { return gateway->list_worlds(request); });
         if (!page) co_return err_res(503, page.error().code, page.error().message);
@@ -9207,7 +9387,35 @@ awaitable<http::response<http::string_body>> handle_cell(
         CellSceneListRequest request;
         request.world = world_key;
         request.reader = cred->principal;
-        auto scenes = co_await impl.cell_offload<Result<std::vector<scene::SceneView>>>(
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > scene::max_scene_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..1024");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_q = raw_query_param(query, "after_scene", 26);
+        if (after_q.present) {
+            const auto parsed =
+                after_q.valid ? scene::SceneId::from_string(after_q.value) : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_scene must be a non-nil ULID");
+            }
+            request.after_scene = *parsed;
+        }
+        const auto lifecycle_q = raw_query_param(query, "lifecycle", 16);
+        if (lifecycle_q.present) {
+            const auto parsed = lifecycle_q.valid
+                                    ? parse_lifecycle_param_text(lifecycle_q.value)
+                                    : std::nullopt;
+            if (!parsed) {
+                co_return err_res(400, "validation_failed",
+                                  "lifecycle must be active|frozen|archived");
+            }
+            request.lifecycle = *parsed;
+        }
+        auto scenes = co_await impl.cell_offload<Result<scene::ScenePage>>(
             [gateway, request]() { return gateway->list_scenes(request); });
         if (!scenes) co_return err_res(503, scenes.error().code, scenes.error().message);
         if (!scenes->has_value()) {
@@ -9215,10 +9423,11 @@ awaitable<http::response<http::string_body>> handle_cell(
                               scenes->error().message);
         }
         bj::array items;
-        for (const auto& view : **scenes) items.push_back(cell_http::scene_json(view));
+        for (const auto& view : (**scenes).scenes) items.push_back(cell_http::scene_json(view));
         bj::object response;
         response["world"] = world_key.world.str();
         response["scenes"] = std::move(items);
+        response["truncated"] = (**scenes).truncated;
         co_return json_res(200, std::move(response));
     }
 

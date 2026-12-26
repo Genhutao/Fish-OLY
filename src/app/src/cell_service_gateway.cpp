@@ -362,6 +362,8 @@ Result<world::WorldPage> CellServiceGateway::list_worlds(
     converted.reader = request.reader;
     converted.limit = request.limit;
     converted.after_world = request.after_world;
+    converted.lifecycle = request.lifecycle;
+    converted.created_by = request.created_by;
     return service_->list_worlds(converted);
 }
 
@@ -526,12 +528,15 @@ Result<scene::SceneView> CellServiceGateway::get_scene(const api::CellSceneReadR
     return service_->get_scene(converted);
 }
 
-Result<std::vector<scene::SceneView>> CellServiceGateway::list_scenes(
+Result<scene::ScenePage> CellServiceGateway::list_scenes(
     const api::CellSceneListRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
     cell_svc::SceneListRequest converted;
     converted.world = request.world;
     converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_scene = request.after_scene;
+    converted.lifecycle = request.lifecycle;
     return service_->list_scenes(converted);
 }
 

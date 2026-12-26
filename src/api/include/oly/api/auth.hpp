@@ -52,6 +52,10 @@ inline constexpr std::uint32_t kScopeReply = 1u << 1;   // 写会话内容（消
 inline constexpr std::uint32_t kScopeAdmin = 1u << 2;   // 平台运维（迁移/恢复等）
 inline constexpr std::uint32_t kScopeAll = kScopeRead | kScopeReply | kScopeAdmin;
 
+// Bounded admin listing (`GET /v1/auth/tokens`): keyset by digest ascending.
+inline constexpr std::uint32_t default_credential_list_limit = 64;
+inline constexpr std::uint32_t max_credential_list_limit = 256;
+
 // scope 名称 ↔ 位（部署/签发两侧共用同一张表；未知名称一律拒绝，不静默忽略）
 inline std::optional<std::uint32_t> scope_from_name(const std::string_view name) {
     if (name == "read") return kScopeRead;

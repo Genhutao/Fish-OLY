@@ -11166,7 +11166,8 @@ Result<world::WorldPage> PostgresCellStore::list_worlds(
     const world::WorldListRequest& request) {
     if (request.tenant.is_nil() || request.reader.is_nil() || request.limit == 0 ||
         request.limit > world::max_world_list_limit ||
-        (request.after_world && request.after_world->is_nil())) {
+        (request.after_world && request.after_world->is_nil()) ||
+        (request.created_by && request.created_by->is_nil())) {
         return unexpected(err("world.invalid_command", "invalid world list request"));
     }
 
@@ -11205,6 +11206,13 @@ Result<world::WorldPage> PostgresCellStore::list_worlds(
     params.add_i64(*now);
     params.add_i64(static_cast<std::int64_t>(world::perm_read_world));
     params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+    if (request.lifecycle) {
+        params.add(std::string{text_of(*request.lifecycle)});
+    } else {
+        params.add_null();
+    }
+    if (request.created_by) params.add_id(*request.created_by);
+    else params.add_null();
     auto rows = exec_params(conn,
         "SELECT listed.world_id, listed.canon_schema, listed.canon_digest, "
         "listed.lifecycle, listed.created_at_ms, listed.created_by, listed.head_seq, "
@@ -11232,6 +11240,8 @@ Result<world::WorldPage> PostgresCellStore::list_worlds(
         "   AND (gr.expires_at_ms IS NULL OR gr.expires_at_ms > $5)"
         " ) g ON TRUE "
         " WHERE w.tenant_id = $1 AND ($2::bytea IS NULL OR w.world_id > $2::bytea)"
+        "  AND ($8::text IS NULL OR w.lifecycle::text = $8)"
+        "  AND ($9::bytea IS NULL OR w.created_by = $9::bytea)"
         ") listed WHERE (listed.effective_permissions & $6::bigint) = $6::bigint "
         "ORDER BY listed.world_id LIMIT $7",
         params);
@@ -12298,9 +12308,13 @@ Result<scene::SceneView> PostgresCellStore::get_scene(const scene::SceneKey& key
     return std::move(*scene_row);
 }
 
-Result<std::vector<scene::SceneView>> PostgresCellStore::list_scenes(
-    const world::WorldKey& key, PrincipalId reader) {
-    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
+Result<scene::ScenePage> PostgresCellStore::list_scenes(
+    const scene::SceneListRequest& request) {
+    const world::WorldKey& key = request.world;
+    const PrincipalId reader = request.reader;
+    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil() ||
+        request.limit == 0 || request.limit > scene::max_scene_list_limit ||
+        (request.after_scene && request.after_scene->is_nil())) {
         return unexpected(err("scene.invalid_scene"));
     }
     auto lease = impl_->acquire();
@@ -12314,7 +12328,7 @@ Result<std::vector<scene::SceneView>> PostgresCellStore::list_scenes(
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
-    const auto fail = [&](Error error) -> Result<std::vector<scene::SceneView>> {
+    const auto fail = [&](Error error) -> Result<scene::ScenePage> {
         abort_transaction(conn);
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
@@ -12331,35 +12345,49 @@ Result<std::vector<scene::SceneView>> PostgresCellStore::list_scenes(
     Params params;
     params.add_id(key.tenant);
     params.add_id(key.world);
+    if (request.after_scene) params.add_id(*request.after_scene);
+    else params.add_null();
+    if (request.lifecycle) params.add(std::string{text_of(*request.lifecycle)});
+    else params.add_null();
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT scene_id, partition_id, title, capacity, lifecycle::text, revision, "
         "next_message_seq, created_at_ms, created_by, updated_at_ms, updated_by "
         "FROM oly_cell.scenes WHERE tenant_id = $1 AND world_id = $2 "
-        "ORDER BY scene_id LIMIT 1025",
+        "AND ($3::bytea IS NULL OR scene_id > $3::bytea) "
+        "AND ($4::text IS NULL OR lifecycle::text = $4) "
+        "ORDER BY scene_id LIMIT $5",
         params);
     if (!rows) return fail(rows.error());
     const int count = PQntuples(*rows);
-    if (count > static_cast<int>(scene::max_scene_list_rows)) {
-        return fail(err("scene.read_limit_exceeded", "scene list exceeds read bound"));
+    if (static_cast<std::uint64_t>(count) >
+        static_cast<std::uint64_t>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "scene list row count exceeds limit"));
     }
     const std::int32_t expected_partition =
         static_cast<std::int32_t>(partition_for(world_control_stream(key)).value);
-    std::vector<scene::SceneView> out;
-    out.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    scene::ScenePage page;
+    page.truncated = static_cast<std::uint64_t>(count) > request.limit;
+    const int take = static_cast<int>(
+        std::min<std::uint64_t>(static_cast<std::uint64_t>(count), request.limit));
+    page.scenes.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
         auto scene_id = id_at<scene::SceneId>(rows->get(), i, 0);
         if (!scene_id) return fail(scene_id.error());
         if (scene_id->is_nil()) {
             return fail(err("cell.storage_corrupt", "nil scene identifier"));
         }
+        if (request.after_scene && !(*request.after_scene < *scene_id)) {
+            return fail(err("cell.storage_corrupt", "scene list cursor order violated"));
+        }
         const scene::SceneKey row_key{key.tenant, key.world, *scene_id};
         auto view = parse_scene_view_row(rows->get(), i, row_key, expected_partition);
         if (!view) return fail(view.error());
-        out.push_back(std::move(*view));
+        page.scenes.push_back(std::move(*view));
     }
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
-    return out;
+    return page;
 }
 
 Result<std::vector<scene::SceneParticipantView>>

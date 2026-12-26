@@ -313,7 +313,7 @@ public:
         const ModerateSceneMessageRequest& request);
     scene::SceneRetentionOutcome set_scene_retention(const SetSceneRetentionRequest& request);
     Result<scene::SceneView> get_scene(const SceneReadRequest& request);
-    Result<std::vector<scene::SceneView>> list_scenes(const SceneListRequest& request);
+    Result<scene::ScenePage> list_scenes(const SceneListRequest& request);
     Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
         const SceneReadRequest& request);
     Result<std::vector<scene::ScenePresenceView>> list_scene_presence(

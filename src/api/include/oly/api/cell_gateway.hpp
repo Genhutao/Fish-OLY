@@ -222,6 +222,8 @@ struct CellWorldListRequest {
     oly::PrincipalId reader;
     std::uint32_t limit{world::default_world_list_limit};
     std::optional<world::WorldId> after_world;
+    std::optional<cell::Lifecycle> lifecycle;
+    std::optional<oly::PrincipalId> created_by;
 };
 
 // ── F2 scene / co-presence slice ─────────────────────────────────────────
@@ -282,6 +284,9 @@ struct CellSceneReadRequest {
 struct CellSceneListRequest {
     world::WorldKey world;
     oly::PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_list_limit};
+    std::optional<scene::SceneId> after_scene;
+    std::optional<cell::Lifecycle> lifecycle;
 };
 
 struct CellSceneMessageReadRequest {
@@ -1312,7 +1317,7 @@ public:
     virtual Result<scene::SceneView> get_scene(const CellSceneReadRequest&) {
         return unexpected(err("cell.unsupported", "scene reads are not supported"));
     }
-    virtual Result<std::vector<scene::SceneView>> list_scenes(const CellSceneListRequest&) {
+    virtual Result<scene::ScenePage> list_scenes(const CellSceneListRequest&) {
         return unexpected(err("cell.unsupported", "scene listing is not supported"));
     }
     virtual Result<std::vector<scene::SceneParticipantView>> list_scene_participants(

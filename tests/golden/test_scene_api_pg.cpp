@@ -17,6 +17,7 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -1839,4 +1840,85 @@ TEST_CASE("Scene PG HTTP message governance hides filters and expires by retenti
               .at("moderation")
               .as_array()
               .size() == 3);
+}
+
+TEST_CASE("Scene PG HTTP lists scenes with bounded keyset pages and lifecycle filters",
+          "[integration][api][cell][scene]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene HTTP e2e skipped");
+    SceneApiFixture api{*pg};
+    body_at(api.post("/v1/cell/worlds", api.create_world_body(pg->next_id<CommandId>())), 201);
+
+    const std::string scenes_path = api.world_path("/scenes");
+    require_error_contains(api.get(scenes_path + "?limit=0"), 400, {"validation_failed"});
+    require_error_contains(api.get(scenes_path + "?limit=1025"), 400, {"validation_failed"});
+    require_error_contains(api.get(scenes_path + "?limit=abc"), 400, {"validation_failed"});
+    require_error_contains(api.get(scenes_path + "?after_scene=not-a-ulid"), 400, {"validation_failed"});
+    require_error_contains(api.get(scenes_path + "?after_scene=00000000000000000000000000"), 400, {"validation_failed"});
+    require_error_contains(api.get(scenes_path + "?lifecycle=unknown"), 400, {"validation_failed"});
+    require_error_contains(api.get(scenes_path + "?lifecycle="), 400, {"validation_failed"});
+
+    std::vector<sc::SceneId> ids{pg->next_id<sc::SceneId>(), pg->next_id<sc::SceneId>(),
+                                 pg->next_id<sc::SceneId>(), pg->next_id<sc::SceneId>()};
+    std::sort(ids.begin(), ids.end());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        body_at(api.post(scenes_path,
+                         api.scene_create_body(ids[i], "Listed Hall " + std::to_string(i), 4,
+                                               pg->next_id<CommandId>())),
+                201);
+    }
+    body_at(api.post(api.scene_path(ids[1], "/lifecycle"),
+                     api.lifecycle_body("frozen", pg->next_id<CommandId>())),
+            200);
+    body_at(api.post(api.scene_path(ids[3], "/lifecycle"),
+                     api.lifecycle_body("archived", pg->next_id<CommandId>())),
+            200);
+
+    const auto ids_of = [](const bj::object& body) {
+        std::vector<std::string> out;
+        for (const auto& item : body.at("scenes").as_array()) {
+            out.push_back(jstr(item.as_object().at("scene")));
+        }
+        return out;
+    };
+    const auto expected = [&](std::initializer_list<std::size_t> indexes) {
+        std::vector<std::string> out;
+        for (const auto index : indexes) out.push_back(ids[index].str());
+        return out;
+    };
+
+    auto listed = body_at(api.get(scenes_path), 200);
+    CHECK(jstr(listed.at("world")) == api.world_id.str());
+    CHECK(ids_of(listed) == expected({0, 1, 2, 3}));
+    CHECK_FALSE(listed.at("truncated").as_bool());
+
+    listed = body_at(api.get(scenes_path + "?limit=2"), 200);
+    CHECK(ids_of(listed) == expected({0, 1}));
+    CHECK(listed.at("truncated").as_bool());
+    listed = body_at(api.get(scenes_path + "?limit=2&after_scene=" + ids[1].str()), 200);
+    CHECK(ids_of(listed) == expected({2, 3}));
+    CHECK_FALSE(listed.at("truncated").as_bool());
+    listed = body_at(api.get(scenes_path + "?after_scene=" + ids[3].str()), 200);
+    CHECK(listed.at("scenes").as_array().empty());
+    CHECK_FALSE(listed.at("truncated").as_bool());
+
+    listed = body_at(api.get(scenes_path + "?lifecycle=active"), 200);
+    CHECK(ids_of(listed) == expected({0, 2}));
+    CHECK_FALSE(listed.at("truncated").as_bool());
+    listed = body_at(api.get(scenes_path + "?lifecycle=frozen"), 200);
+    CHECK(ids_of(listed) == expected({1}));
+    listed = body_at(api.get(scenes_path + "?lifecycle=archived"), 200);
+    CHECK(ids_of(listed) == expected({3}));
+    listed = body_at(api.get(scenes_path + "?lifecycle=active&limit=1"), 200);
+    CHECK(ids_of(listed) == expected({0}));
+    CHECK(listed.at("truncated").as_bool());
+    listed = body_at(api.get(scenes_path + "?lifecycle=active&limit=1&after_scene=" +
+                             ids[0].str()),
+                     200);
+    CHECK(ids_of(listed) == expected({2}));
+    CHECK_FALSE(listed.at("truncated").as_bool());
+
+    // Non-read scope still cannot list scenes and outsiders receive no page.
+    require_scope_rejected(api.get(scenes_path, "scene-owner-reply"));
+    require_permission_denied(api.get(scenes_path, "scene-visitor-read"));
 }

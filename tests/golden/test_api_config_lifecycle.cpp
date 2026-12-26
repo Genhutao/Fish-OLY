@@ -602,6 +602,60 @@ TEST_CASE("API credentials persist across restart with expiry and revocation",
         }
         CHECK(body.at("tokens").as_array()[0].at("digest").as_string() <
               body.at("tokens").as_array()[1].at("digest").as_string());
+        CHECK_FALSE(body.at("truncated").as_bool());
+
+        // Bounded keyset pagination by digest and lifecycle-state filtering.
+        const std::string digest0 =
+            json::value_to<std::string>(body.at("tokens").as_array()[0].at("digest"));
+        const std::string digest1 =
+            json::value_to<std::string>(body.at("tokens").as_array()[1].at("digest"));
+        const std::string digest2 =
+            json::value_to<std::string>(body.at("tokens").as_array()[2].at("digest"));
+        auto page_res = request(*port, http::verb::get, "/v1/auth/tokens?limit=2", {},
+                                owner_token);
+        REQUIRE(page_res.result_int() == 200);
+        auto page_body = json::parse(page_res.body());
+        CHECK(page_body.at("count").to_number<std::uint64_t>() == 2);
+        REQUIRE(page_body.at("tokens").as_array().size() == 2);
+        CHECK(page_body.at("truncated").as_bool());
+        CHECK(json::value_to<std::string>(page_body.at("tokens").as_array()[0].at("digest")) ==
+              digest0);
+        CHECK(json::value_to<std::string>(page_body.at("tokens").as_array()[1].at("digest")) ==
+              digest1);
+        page_res = request(*port, http::verb::get,
+                           "/v1/auth/tokens?limit=2&after_digest=" + digest1, {}, owner_token);
+        REQUIRE(page_res.result_int() == 200);
+        page_body = json::parse(page_res.body());
+        CHECK(page_body.at("count").to_number<std::uint64_t>() == 1);
+        CHECK_FALSE(page_body.at("truncated").as_bool());
+        CHECK(json::value_to<std::string>(page_body.at("tokens").as_array()[0].at("digest")) ==
+              digest2);
+        page_res = request(*port, http::verb::get,
+                           "/v1/auth/tokens?limit=1&after_digest=" + digest2, {},
+                           owner_token);
+        REQUIRE(page_res.result_int() == 200);
+        page_body = json::parse(page_res.body());
+        CHECK(page_body.at("count").to_number<std::uint64_t>() == 0);
+        CHECK_FALSE(page_body.at("truncated").as_bool());
+        page_res = request(*port, http::verb::get, "/v1/auth/tokens?state=active", {},
+                           owner_token);
+        REQUIRE(page_res.result_int() == 200);
+        page_body = json::parse(page_res.body());
+        CHECK(page_body.at("count").to_number<std::uint64_t>() == 3);
+        CHECK_FALSE(page_body.at("truncated").as_bool());
+        for (const auto* bad_target :
+             {"/v1/auth/tokens?limit=0",
+              "/v1/auth/tokens?limit=257",
+              "/v1/auth/tokens?limit=abc",
+              "/v1/auth/tokens?state=unknown",
+              "/v1/auth/tokens?state=",
+              "/v1/auth/tokens?after_digest=xyz",
+              "/v1/auth/tokens?after_digest=",
+              "/v1/auth/tokens?after_digest=0000000000000000000000000000000000000000000000000000000000000000"}) {
+            page_res = request(*port, http::verb::get, bad_target, {}, owner_token);
+            CHECK(page_res.result_int() == 400);
+            CHECK(page_res.body().find("validation_failed") != std::string::npos);
+        }
 
         // The on-disk snapshot stores SHA-256 digests and metadata only.
         {
@@ -638,6 +692,26 @@ TEST_CASE("API credentials persist across restart with expiry and revocation",
         }
         CHECK(saw_expired);
         CHECK(saw_service_active);
+        CHECK_FALSE(body.at("truncated").as_bool());
+        res = request(*port, http::verb::get, "/v1/auth/tokens?state=expired", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 1);
+        CHECK(json::value_to<std::string>(body.at("tokens").as_array()[0].at("digest")) ==
+              short_digest);
+        CHECK_FALSE(body.at("truncated").as_bool());
+        res = request(*port, http::verb::get, "/v1/auth/tokens?state=active", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 2);
+        res = request(*port, http::verb::get, "/v1/auth/tokens?state=revoked", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 0);
+        res = request(*port, http::verb::get, "/v1/auth/tokens?state=all", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 3);
 
         // Metrics expose bounded credential lifecycle counts.
         res = request(*port, http::verb::get, "/v1/metrics", {}, owner_token);
@@ -661,6 +735,18 @@ TEST_CASE("API credentials persist across restart with expiry and revocation",
         body = json::parse(res.body());
         CHECK(body.at("already_revoked").as_bool());
         CHECK(body.at("revoked_at_ms").to_number<std::uint64_t>() == now_ms.load());
+        res = request(*port, http::verb::get, "/v1/auth/tokens?state=revoked", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 1);
+        CHECK(json::value_to<std::string>(body.at("tokens").as_array()[0].at("digest")) ==
+              service_digest);
+        res = request(*port, http::verb::get, "/v1/auth/tokens?state=active", {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 1);
+        CHECK(json::value_to<std::string>(body.at("tokens").as_array()[0].at("digest")) !=
+              service_digest);
         CHECK(request(*port, http::verb::post, "/v1/auth/tokens/not-a-digest/revoke", "{}",
                       owner_token)
                   .result_int() == 400);
@@ -965,7 +1051,63 @@ TEST_CASE("API external identities bind, exchange signed assertions and persist"
               "alice");
         CHECK(json::value_to<std::string>(body.at("identities").as_array()[1].at("subject")) ==
               "owner-ext");
+        CHECK_FALSE(body.at("truncated").as_bool());
         CHECK(res.body().find(oly::to_hex(secret)) == std::string::npos);
+
+        // Bounded keyset pagination over (issuer, subject) with exact issuer filter.
+        const std::string issuer_text = "https://idp.example.test";
+        res = request(*port, http::verb::get, "/v1/auth/external/identities?limit=1", {},
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 1);
+        CHECK(body.at("truncated").as_bool());
+        CHECK(json::value_to<std::string>(body.at("identities").as_array()[0].at("subject")) ==
+              "alice");
+        res = request(*port, http::verb::get,
+                      "/v1/auth/external/identities?limit=1&after_issuer=" + issuer_text +
+                          "&after_subject=alice",
+                      {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 1);
+        CHECK_FALSE(body.at("truncated").as_bool());
+        CHECK(json::value_to<std::string>(body.at("identities").as_array()[0].at("subject")) ==
+              "owner-ext");
+        res = request(*port, http::verb::get,
+                      "/v1/auth/external/identities?after_issuer=" + issuer_text +
+                          "&after_subject=owner-ext",
+                      {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 0);
+        CHECK_FALSE(body.at("truncated").as_bool());
+        res = request(*port, http::verb::get,
+                      "/v1/auth/external/identities?issuer=" + issuer_text, {}, owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 2);
+        CHECK_FALSE(body.at("truncated").as_bool());
+        res = request(*port, http::verb::get,
+                      "/v1/auth/external/identities?issuer=https://other.example.test", {},
+                      owner_token);
+        REQUIRE(res.result_int() == 200);
+        body = json::parse(res.body());
+        CHECK(body.at("count").to_number<std::uint64_t>() == 0);
+        CHECK_FALSE(body.at("truncated").as_bool());
+        for (const auto* bad_target :
+             {"/v1/auth/external/identities?limit=0",
+              "/v1/auth/external/identities?limit=257",
+              "/v1/auth/external/identities?limit=abc",
+              "/v1/auth/external/identities?issuer=",
+              "/v1/auth/external/identities?after_issuer=https://idp.example.test",
+              "/v1/auth/external/identities?after_subject=alice",
+              "/v1/auth/external/identities?after_issuer=&after_subject=alice",
+              "/v1/auth/external/identities?after_issuer=https://idp.example.test&after_subject="}) {
+            res = request(*port, http::verb::get, bad_target, {}, owner_token);
+            CHECK(res.result_int() == 400);
+            CHECK(res.body().find("validation_failed") != std::string::npos);
+        }
 
         // On-disk binding snapshot holds metadata only.
         {

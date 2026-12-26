@@ -30,6 +30,9 @@ inline constexpr std::size_t kMaxExternalSubjectChars = 255;
 inline constexpr std::size_t kMaxExternalJtiChars = 128;
 inline constexpr std::size_t kMaxExternalKidChars = 128;
 inline constexpr std::size_t kMaxExternalIdentities = 65536;
+// Bounded admin listing (`GET /v1/auth/external/identities`): keyset by (issuer, subject).
+inline constexpr std::uint32_t default_external_identity_list_limit = 64;
+inline constexpr std::uint32_t max_external_identity_list_limit = 256;
 inline constexpr std::size_t kMaxExternalIdentityFileBytes = 16u << 20;
 inline constexpr std::size_t kMaxExternalIssuers = 32;
 inline constexpr std::size_t kMaxExternalIssuerFileBytes = 1u << 20;

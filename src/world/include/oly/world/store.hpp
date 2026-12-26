@@ -166,6 +166,9 @@ struct WorldListRequest {
     PrincipalId reader;
     std::uint32_t limit{default_world_list_limit};
     std::optional<WorldId> after_world;
+    // Optional exact-match filters applied before keyset pagination.
+    std::optional<cell::Lifecycle> lifecycle;
+    std::optional<PrincipalId> created_by;
 };
 
 // Blocking port: invoke from the bounded Cell IO domain, never on a reactor loop.

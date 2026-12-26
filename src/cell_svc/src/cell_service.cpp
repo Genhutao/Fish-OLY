@@ -836,7 +836,7 @@ Result<scene::SceneView> CellService::get_scene(const SceneReadRequest& request)
     return detail::read_scene(*impl_->store, request);
 }
 
-Result<std::vector<scene::SceneView>> CellService::list_scenes(const SceneListRequest& request) {
+Result<scene::ScenePage> CellService::list_scenes(const SceneListRequest& request) {
     return detail::read_scenes(*impl_->store, request);
 }
 

@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -510,8 +511,9 @@ TEST_CASE("Scene PG control plane creates replays updates and enforces lifecycle
 
     const auto listed = require_ok(
         h.service->list_scenes(cs::SceneListRequest{h.key, h.owner}), "list scenes");
-    REQUIRE(listed.size() == 1);
-    CHECK(listed[0] == view);
+    REQUIRE(listed.scenes.size() == 1);
+    CHECK(listed.scenes[0] == view);
+    CHECK_FALSE(listed.truncated);
 
     const auto outsider = h.new_principal();
     expect_code_contains(
@@ -670,8 +672,9 @@ TEST_CASE("Scene PG control plane creates replays updates and enforces lifecycle
     const auto restarted_scenes = require_ok(
         restarted->list_scenes(cs::SceneListRequest{h.key, h.owner}),
         "restarted list scenes");
-    REQUIRE(restarted_scenes.size() == 1);
-    CHECK(restarted_scenes[0] == archived_view);
+    REQUIRE(restarted_scenes.scenes.size() == 1);
+    CHECK(restarted_scenes.scenes[0] == archived_view);
+    CHECK_FALSE(restarted_scenes.truncated);
 }
 
 TEST_CASE("Scene PG presence leases enforce capacity heartbeat generations and concurrency",
@@ -1768,4 +1771,149 @@ TEST_CASE("Scene PG message governance hides filters and expires by retention wi
     world_pg::expect_sql_error(pg->conn,
                                "TRUNCATE oly_cell.scene_message_retention_policies",
                                "scene.truncate_denied");
+}
+
+TEST_CASE("Scene PG lists scenes with bounded keyset pages and lifecycle filters",
+          "[integration][cell_pg][scene]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene integration skipped");
+    SceneHarness h{*pg};
+    (void)create_world(h);
+
+    // Create scenes in ascending id order so pagination expectations are deterministic.
+    std::vector<sc::SceneId> ids{h.new_scene(), h.new_scene(), h.new_scene(), h.new_scene()};
+    std::sort(ids.begin(), ids.end());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto req = create_scene_request(h, h.owner, h.new_command(), ids[i],
+                                              "Page Hall " + std::to_string(i), 8);
+        require_committed(h.service->create_scene(req), "create scene for listing");
+    }
+    require_committed(
+        h.service->set_scene_lifecycle(scene_lifecycle_request(
+            h, h.owner, h.new_command(), ids[1], cell::Lifecycle::frozen)),
+        "freeze second scene");
+    require_committed(
+        h.service->set_scene_lifecycle(scene_lifecycle_request(
+            h, h.owner, h.new_command(), ids[3], cell::Lifecycle::archived)),
+        "archive fourth scene");
+
+    const auto ids_of = [](const auto& page) {
+        std::vector<sc::SceneId> out;
+        for (const auto& view : page.scenes) out.push_back(view.key.scene);
+        return out;
+    };
+
+    cs::SceneListRequest base;
+    base.world = h.key;
+    base.reader = h.owner;
+
+    const auto page_of = [&](cs::SceneListRequest request) {
+        return require_ok(h.service->list_scenes(request), "list scenes page");
+    };
+    const auto ids_in_page = [](const sc::ScenePage& page) {
+        std::vector<sc::SceneId> out;
+        for (const auto& view : page.scenes) out.push_back(view.key.scene);
+        return out;
+    };
+
+    // Default listing returns all readable scenes sorted by scene id.
+    const auto all = page_of(base);
+    CHECK(ids_in_page(all) == ids);
+    CHECK_FALSE(all.truncated);
+    CHECK(all.scenes[0].key == scene_key(h, ids[0]));
+    CHECK(all.scenes[0].title == "Page Hall 0");
+    CHECK(all.scenes[1].lifecycle == cell::Lifecycle::frozen);
+    CHECK(all.scenes[3].lifecycle == cell::Lifecycle::archived);
+
+    // Keyset pagination: one lookahead row marks truncation; cursor is a scene id.
+    {
+        cs::SceneListRequest request = base;
+        request.limit = 1;
+        auto page = page_of(request);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[0]});
+        CHECK(page.truncated);
+        request.after_scene = ids[0];
+        page = page_of(request);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[1]});
+        CHECK(page.truncated);
+        request.after_scene = ids[1];
+        page = page_of(request);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[2]});
+        CHECK(page.truncated);
+        request.after_scene = ids[2];
+        page = page_of(request);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[3]});
+        CHECK_FALSE(page.truncated);
+        request.after_scene = ids[3];
+        page = page_of(request);
+        CHECK(page.scenes.empty());
+        CHECK_FALSE(page.truncated);
+    }
+    {
+        cs::SceneListRequest request = base;
+        request.limit = 2;
+        auto page = page_of(request);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[0], ids[1]});
+        CHECK(page.truncated);
+        request.after_scene = ids[1];
+        page = page_of(request);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[2], ids[3]});
+        CHECK_FALSE(page.truncated);
+    }
+
+    // Lifecycle filter composes before pagination.
+    {
+        cs::SceneListRequest active = base;
+        active.lifecycle = cell::Lifecycle::active;
+        auto page = page_of(active);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[0], ids[2]});
+        CHECK_FALSE(page.truncated);
+        active.limit = 1;
+        page = page_of(active);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[0]});
+        CHECK(page.truncated);
+        active.after_scene = ids[0];
+        page = page_of(active);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[2]});
+        CHECK_FALSE(page.truncated);
+
+        cs::SceneListRequest frozen = base;
+        frozen.lifecycle = cell::Lifecycle::frozen;
+        page = page_of(frozen);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[1]});
+
+        cs::SceneListRequest archived = base;
+        archived.lifecycle = cell::Lifecycle::archived;
+        page = page_of(archived);
+        CHECK(ids_in_page(page) == std::vector<sc::SceneId>{ids[3]});
+    }
+
+    // Permissions still gate listing before store pagination runs.
+    const auto outsider = h.new_principal();
+    cs::SceneListRequest outsider_request = base;
+    outsider_request.reader = outsider;
+    expect_code_contains(
+        require_read_rejected(h.service->list_scenes(outsider_request), "outsider list"),
+        "permission_denied", "outsider list scenes");
+
+    // Request validation fails closed in the service before reaching the store.
+    auto rejected = [&](cs::SceneListRequest request, const char* label) {
+        return require_read_rejected(h.service->list_scenes(request), label);
+    };
+    {
+        cs::SceneListRequest invalid = base;
+        invalid.limit = 0;
+        CHECK(rejected(invalid, "list limit zero") == "cell.invalid_command");
+        invalid.limit = sc::max_scene_list_limit + 1;
+        CHECK(rejected(invalid, "list limit too large") == "cell.invalid_command");
+        invalid.limit = sc::default_scene_list_limit;
+        invalid.after_scene = sc::SceneId{};
+        CHECK(rejected(invalid, "list nil after") == "cell.invalid_command");
+        invalid.after_scene.reset();
+        invalid.reader = PrincipalId{};
+        CHECK(rejected(invalid, "list nil reader") == "cell.invalid_command");
+        invalid.reader = h.owner;
+        invalid.world.tenant = cell::TenantId{};
+        CHECK(rejected(invalid, "list nil tenant") == "cell.invalid_command");
+    }
 }

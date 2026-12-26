@@ -63,7 +63,7 @@ public:
     scene::SceneMessageOutcome send_scene_message(
         const api::CellSendSceneMessageRequest& request) override;
     Result<scene::SceneView> get_scene(const api::CellSceneReadRequest& request) override;
-    Result<std::vector<scene::SceneView>> list_scenes(
+    Result<scene::ScenePage> list_scenes(
         const api::CellSceneListRequest& request) override;
     Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
         const api::CellSceneReadRequest& request) override;
