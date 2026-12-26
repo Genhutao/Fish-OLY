@@ -10,7 +10,7 @@ Environment (all required for the process test):
   OLY_DEPLOY_SMOKE_BIN_DIR  absolute directory containing oly-server, oly-task-worker,
                             oly-supervisor and oly-provision
 
-The test creates a fresh UUID database, applies migrations 1..37, provisions authority
+The test creates a fresh UUID database, applies migrations 1..40, provisions authority
 via `oly-provision`, provisions the least-privilege runtime group role via
 `provision_postgres_runtime_role.py`, creates two separate LOGIN roles that only hold
 membership in that group, and starts the real `oly-server` and `oly-task-worker`
@@ -321,7 +321,7 @@ class TwoRoleDeployment(unittest.TestCase):
 
         # ── 1. Apply the full schema chain as the admin role ────────────────
         migrations = sorted((root / 'schema').glob('[0-9][0-9][0-9][0-9]_*.sql'))
-        self.assertEqual(len(migrations), 37)
+        self.assertEqual(len(migrations), 40)
         for migration in migrations:
             tools.sql(db_env, migration.read_text(encoding='utf-8'))
 

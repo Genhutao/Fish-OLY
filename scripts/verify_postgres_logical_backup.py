@@ -41,7 +41,8 @@ REQUIRED = {'schema_migrations', 'partitions', 'identity_issuers', 'stream_heads
     'memory_legacy_bindings', 'memory_commands',
     'memory_scope_retention_policies', 'memory_forgets',
     'memory_search_docs', 'memory_search_terms', 'memory_entities',
-    'memory_predicates', 'memory_index_meta',
+    'memory_predicates', 'memory_index_meta', 'memory_shares',
+    'memory_embedding_records', 'memory_contexts', 'memory_context_items',
     'budget_periods', 'budget_nodes', 'budget_entries', 'budget_reservations',
     'budget_commands', 'budget_owners', 'budget_roles', 'budget_role_grants',
     'lineage_sessions', 'lineage_cut_pins', 'lineage_cutpoints',
@@ -336,6 +337,9 @@ def verify(conn, tools, report):
             [35, '0035_partition_share_lock'] not in expected or
             [36, '0036_director_autonomy'] not in expected or
             [37, '0037_director_autonomy_default_pause'] not in expected or
+            [38, '0038_memory_shares'] not in expected or
+            [39, '0039_memory_embeddings'] not in expected or
+            [40, '0040_memory_contexts'] not in expected or
             [version for version, _ in expected] != list(range(1, len(expected) + 1))):
         raise DrillError('repository schema migration chain missing or incomplete')
     source_env = environment(conn)

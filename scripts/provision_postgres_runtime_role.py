@@ -8,7 +8,7 @@ Example (DSN is read from one environment variable, never passed to child argv):
 The role is a NOLOGIN group: an operator must create/authenticate a separate
 login role and grant membership in this group. The script creates no passwords,
 does not create databases, and never prints DSNs, SQL errors, or row contents.
-It requires the target database to contain the migration-37 OLY cell schema.
+It requires the target database to contain the migration-40 OLY cell schema.
 Runtime sessions receive SELECT/INSERT/UPDATE on operational tables, SELECT-only
 access to schema_migrations and authority/provisioning tables, USAGE on the schema,
 and EXECUTE on existing schema functions (including the SECURITY DEFINER
@@ -44,7 +44,7 @@ subscription, translation and role translation rows stay SELECT/INSERT/UPDATE (n
 DELETE, guarded by state/order triggers); entitlement command receipts are append-only
 (SELECT/INSERT only, and no entitlement table ever receives DELETE). Scene message
 moderation events and retention policies are append-only (SELECT/INSERT only, no
-UPDATE/DELETE/TRUNCATE); scene messages and scenes never receive DELETE. Legacy backlog drain command claims stay admin-read-only (SELECT only, no INSERT/UPDATE/DELETE/TRUNCATE). F5 timeline retention columns add no table grants. DDL, DELETE on other
+UPDATE/DELETE/TRUNCATE); scene messages and scenes never receive DELETE. Legacy backlog drain command claims stay admin-read-only (SELECT only, no INSERT/UPDATE/DELETE/TRUNCATE). F5 timeline retention columns add no table grants. Cross-owner memory shares stay SELECT/INSERT/UPDATE without DELETE; dense memory embedding model-output records are append-only (SELECT/INSERT only); pinned memory context headers and items stay SELECT/INSERT plus expired-only GC DELETE without UPDATE (triggers enforce expiry and immutability). DDL, DELETE on other
 tables, TRUNCATE, REFERENCES, TRIGGER,
 role administration, and session_replication_role remain unavailable.
 Re-run after future schema migrations add tables/functions. This is one layer of
@@ -82,6 +82,7 @@ MEMORY_APPEND_ONLY_TABLES = (
     "memory_commands",
     "memory_scope_retention_policies",
     "memory_forgets",
+    "memory_embedding_records",
 )
 MEMORY_DELETE_TABLES = (
     "memory_search_docs",
@@ -89,6 +90,10 @@ MEMORY_DELETE_TABLES = (
     "memory_entities",
     "memory_predicates",
     "memory_index_meta",
+)
+MEMORY_GC_DELETE_TABLES = (
+    "memory_contexts",
+    "memory_context_items",
 )
 BUDGET_APPEND_ONLY_TABLES = (
     "budget_entries",
@@ -198,15 +203,19 @@ def provisioning_sql(role):
     memory_delete_grants = "\n".join(
         f"GRANT DELETE ON oly_cell.{ident(t)} TO {qrole};"
         for t in MEMORY_DELETE_TABLES)
+    memory_gc_grants = "\n".join(
+        f"GRANT DELETE ON oly_cell.{ident(t)} TO {qrole};\n"
+        f"REVOKE UPDATE ON oly_cell.{ident(t)} FROM {qrole};"
+        for t in MEMORY_GC_DELETE_TABLES)
     return f"""BEGIN;
 DO $oly_role$
 DECLARE
     target text := {role!r};
     existing record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=37
-                   AND candidate='0037_director_autonomy_default_pause') THEN
-        RAISE EXCEPTION 'role provisioning requires migration 37';
+    IF NOT EXISTS (SELECT 1 FROM oly_cell.schema_migrations WHERE version=40
+                   AND candidate='0040_memory_contexts') THEN
+        RAISE EXCEPTION 'role provisioning requires migration 40';
     END IF;
     SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolreplication, rolbypassrls
       INTO existing FROM pg_roles WHERE rolname = target;
@@ -261,6 +270,7 @@ GRANT DELETE ON oly_cell.world_owners TO {qrole};
 GRANT DELETE ON oly_cell.budget_owners TO {qrole};
 GRANT DELETE ON oly_cell.scene_presence TO {qrole};
 {memory_delete_grants}
+{memory_gc_grants}
 REVOKE CREATE ON SCHEMA oly_cell FROM {qrole};
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell TO {qrole};
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA oly_cell TO {qrole};

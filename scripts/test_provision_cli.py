@@ -326,7 +326,7 @@ class ProvisionCli(unittest.TestCase):
                          [json.dumps(expected_gate, separators=(',', ':')).encode()])
         self.assertEqual(sql('SELECT count(*) FROM oly_cell.schema_migrations WHERE version=34;'), '0')
 
-        migrate(16, 37)
+        migrate(16, 40)
         drain['before_ms'] = int(sql('SELECT oly_cell.wall_ms();'))
         # Schema 3 audit before draining: one count-only pending receipt is legacy backlog.
         def audit_state():

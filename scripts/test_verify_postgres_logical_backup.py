@@ -56,6 +56,9 @@ EXPECTED_MIGRATIONS = [
     [35, '0035_partition_share_lock'],
     [36, '0036_director_autonomy'],
     [37, '0037_director_autonomy_default_pause'],
+    [38, '0038_memory_shares'],
+    [39, '0039_memory_embeddings'],
+    [40, '0040_memory_contexts'],
 ]
 
 
@@ -719,7 +722,9 @@ class RealDrillTests(unittest.TestCase):
                               'director_batches', 'director_batch_items',
                               'director_autonomy_runs',
                               'entitlement_subscriptions', 'entitlement_translations',
-                              'entitlement_role_translations', 'entitlement_commands')
+                              'entitlement_role_translations', 'entitlement_commands',
+                              'memory_shares', 'memory_embedding_records',
+                              'memory_contexts', 'memory_context_items')
                 else 6)
             self.assertEqual(report['verified']['tables']['oly_cell.' + name]['rows'], expected_rows)
         self.assertEqual(report['verified']['sequences']['public.n4_sequence'], [104, True])

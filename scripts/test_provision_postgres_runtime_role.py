@@ -82,9 +82,10 @@ class UnitTests(unittest.TestCase):
                       'oly_cell."schema_migrations", oly_cell."partitions"', sql)
         self.assertIn('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA oly_cell', sql)
         self.assertIn('REVOKE CREATE ON SCHEMA oly_cell', sql)
-        self.assertIn('version=37', sql)
-        self.assertIn("candidate='0037_director_autonomy_default_pause'", sql)
-        self.assertIn('role provisioning requires migration 37', sql)
+        self.assertIn('version=40', sql)
+        self.assertIn("candidate='0040_memory_contexts'", sql)
+        self.assertIn('role provisioning requires migration 40', sql)
+        self.assertNotIn('requires migration 37', sql)
         self.assertNotIn('requires migration 35', sql)
         self.assertNotIn('requires migration 34', sql)
         self.assertNotIn('requires migration 33', sql)
@@ -100,7 +101,7 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn('migration 20', sql)
         self.assertNotIn('migration 19', sql)
         self.assertNotIn('migration 18', sql)
-        self.assertIn('migration-37 OLY cell schema', r.__doc__)
+        self.assertIn('migration-40 OLY cell schema', r.__doc__)
         self.assertIn('autonomy run checkpoints stay SELECT/INSERT/UPDATE without', r.__doc__)
         self.assertIn('partition share-lock fence', r.__doc__)
         self.assertIn('Memory retention policy revisions and forget markers are', r.__doc__)
@@ -142,10 +143,18 @@ class UnitTests(unittest.TestCase):
             grant = sql.index(f'GRANT DELETE ON oly_cell."{table}" TO "oly_runtime";')
             self.assertLess(revoke, grant)
             self.assertLess(memory_revoke, grant)
-        self.assertEqual(sql.count('GRANT DELETE'), 8)
+        self.assertEqual(sql.count('GRANT DELETE'), 8 + len(r.MEMORY_GC_DELETE_TABLES))
         for table in r.MEMORY_APPEND_ONLY_TABLES:
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
+        self.assertIn('memory_embedding_records', r.MEMORY_APPEND_ONLY_TABLES)
+        for table in r.MEMORY_GC_DELETE_TABLES:
+            self.assertIn(f'GRANT DELETE ON oly_cell."{table}" TO "oly_runtime";', sql)
+            self.assertIn(f'REVOKE UPDATE ON oly_cell."{table}" FROM "oly_runtime";', sql)
+            self.assertNotIn(table, r.MEMORY_APPEND_ONLY_TABLES)
+            self.assertNotIn(table, r.MEMORY_DELETE_TABLES)
+        self.assertNotIn('GRANT DELETE ON oly_cell."memory_shares"', sql)
+        self.assertNotIn('oly_cell."memory_shares"', sql)
         for table in r.BUDGET_APPEND_ONLY_TABLES:
             self.assertNotIn(f'GRANT DELETE ON oly_cell."{table}"', sql)
             self.assertNotIn(f'GRANT UPDATE ON oly_cell."{table}"', sql)
@@ -369,7 +378,23 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'UPDATE') OR
-       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') THEN
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_shares', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_shares', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_shares', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_shares', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'INSERT') OR
+       has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_contexts', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_contexts', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_contexts', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_contexts', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_context_items', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_context_items', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_context_items', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_context_items', 'UPDATE') THEN
         RAISE EXCEPTION 'missing memory table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'INSERT') OR
@@ -605,6 +630,17 @@ DELETE FROM oly_cell.memory_predicates WHERE false;
 UPDATE oly_cell.memory_index_meta SET watermark = watermark WHERE false;
 INSERT INTO oly_cell.memory_index_meta SELECT * FROM oly_cell.memory_index_meta WHERE false;
 DELETE FROM oly_cell.memory_index_meta WHERE false;
+SELECT count(*) FROM oly_cell.memory_shares;
+SELECT count(*) FROM oly_cell.memory_embedding_records;
+SELECT count(*) FROM oly_cell.memory_contexts;
+SELECT count(*) FROM oly_cell.memory_context_items;
+UPDATE oly_cell.memory_shares SET permissions = permissions WHERE false;
+INSERT INTO oly_cell.memory_shares SELECT * FROM oly_cell.memory_shares WHERE false;
+INSERT INTO oly_cell.memory_embedding_records SELECT * FROM oly_cell.memory_embedding_records WHERE false;
+INSERT INTO oly_cell.memory_contexts SELECT * FROM oly_cell.memory_contexts WHERE false;
+INSERT INTO oly_cell.memory_context_items SELECT * FROM oly_cell.memory_context_items WHERE false;
+DELETE FROM oly_cell.memory_contexts WHERE false;
+DELETE FROM oly_cell.memory_context_items WHERE false;
 SELECT count(*) FROM oly_cell.budget_periods;
 SELECT count(*) FROM oly_cell.budget_nodes;
 SELECT count(*) FROM oly_cell.budget_entries;
@@ -714,6 +750,12 @@ SELECT * FROM oly_cell.partition_share_lock(0);
                 "UPDATE oly_cell.memory_scope_retention_policies SET retention_ms = retention_ms WHERE false;",
                 "TRUNCATE oly_cell.memory_scope_retention_policies;",
                 "DELETE FROM oly_cell.memory_forgets WHERE false;",
+                "DELETE FROM oly_cell.memory_shares WHERE false;",
+                "UPDATE oly_cell.memory_embedding_records SET model_id = model_id WHERE false;",
+                "DELETE FROM oly_cell.memory_embedding_records WHERE false;",
+                "UPDATE oly_cell.memory_contexts SET query_text = query_text WHERE false;",
+                "UPDATE oly_cell.memory_context_items SET content = content WHERE false;",
+                "TRUNCATE oly_cell.memory_contexts;",
                 "UPDATE oly_cell.memory_forgets SET reason = reason WHERE false;",
                 "TRUNCATE oly_cell.memory_forgets;",
                 "DELETE FROM oly_cell.budget_periods WHERE false;",
@@ -966,7 +1008,23 @@ BEGIN
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'INSERT') OR
        NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'UPDATE') OR
-       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') THEN
+       NOT has_table_privilege(current_user, 'oly_cell.memory_index_meta', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_shares', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_shares', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_shares', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_shares', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'INSERT') OR
+       has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'UPDATE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_embedding_records', 'DELETE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_contexts', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_contexts', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_contexts', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_contexts', 'UPDATE') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_context_items', 'SELECT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_context_items', 'INSERT') OR
+       NOT has_table_privilege(current_user, 'oly_cell.memory_context_items', 'DELETE') OR
+       has_table_privilege(current_user, 'oly_cell.memory_context_items', 'UPDATE') THEN
         RAISE EXCEPTION 'missing inherited memory table DML'; END IF;
     IF NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'SELECT') OR
        NOT has_table_privilege(current_user, 'oly_cell.budget_periods', 'INSERT') OR
@@ -1146,6 +1204,17 @@ END $login_grants$;
                 "DELETE FROM oly_cell.memory_entities WHERE false;",
                 "DELETE FROM oly_cell.memory_predicates WHERE false;",
                 "DELETE FROM oly_cell.memory_index_meta WHERE false;",
+                "SELECT count(*) FROM oly_cell.memory_shares;",
+                "SELECT count(*) FROM oly_cell.memory_embedding_records;",
+                "SELECT count(*) FROM oly_cell.memory_contexts;",
+                "SELECT count(*) FROM oly_cell.memory_context_items;",
+                "UPDATE oly_cell.memory_shares SET permissions = permissions WHERE false;",
+                "INSERT INTO oly_cell.memory_shares SELECT * FROM oly_cell.memory_shares WHERE false;",
+                "INSERT INTO oly_cell.memory_embedding_records SELECT * FROM oly_cell.memory_embedding_records WHERE false;",
+                "INSERT INTO oly_cell.memory_contexts SELECT * FROM oly_cell.memory_contexts WHERE false;",
+                "INSERT INTO oly_cell.memory_context_items SELECT * FROM oly_cell.memory_context_items WHERE false;",
+                "DELETE FROM oly_cell.memory_contexts WHERE false;",
+                "DELETE FROM oly_cell.memory_context_items WHERE false;",
                 "UPDATE oly_cell.budget_periods SET revision = revision WHERE false;",
                 "UPDATE oly_cell.budget_nodes SET revision = revision WHERE false;",
                 "UPDATE oly_cell.budget_reservations SET updated_at_ms = updated_at_ms "
@@ -1226,6 +1295,12 @@ END $login_grants$;
                        "BEGIN;\n" + "\n".join(runtime) + "\nROLLBACK;")
 
             denied = [
+                "DELETE FROM oly_cell.memory_shares WHERE false;",
+                "UPDATE oly_cell.memory_embedding_records SET model_id = model_id WHERE false;",
+                "DELETE FROM oly_cell.memory_embedding_records WHERE false;",
+                "UPDATE oly_cell.memory_contexts SET query_text = query_text WHERE false;",
+                "UPDATE oly_cell.memory_context_items SET content = content WHERE false;",
+                "TRUNCATE oly_cell.memory_contexts;",
                 "INSERT INTO oly_cell.schema_migrations(version, candidate) "
                 "VALUES (999999, 'x');",
                 "DELETE FROM oly_cell.receipts WHERE false;",
