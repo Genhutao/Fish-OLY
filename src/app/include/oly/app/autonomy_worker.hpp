@@ -32,7 +32,14 @@
 //     the session stream (best-effort context) plus pending injections up to the turn's
 //     injection watermark, and up to `memory_recall_limit` recalled F3 memories from the
 //     exact scope (tenant, world, owner=actor, persona=actor, session) (best-effort
-//     context: recall errors never block a step and never burn a model attempt).
+//     context: recall errors never block a step and never burn a model attempt);
+//   * when a step's model receipt commits, its output is written back as an F3 episode
+//     memory in the same exact scope BEFORE the step is finished or the turn is acked
+//     (`memory_writeback`, default on). The memory id and command derive deterministically
+//     from (tenant, world, session, actor, turn_seq, step_index), so a retry replays the
+//     same memory command exactly once. A transient memory error leaves the step
+//     `submitted` (no ack, no lost output); an unconfigured memory store skips silently;
+//     deterministic rejections count separately and never stall the turn.
 //
 // The worker never uses the checkpoint as the source of truth for the task outcome (the
 // Cell receipt is the authority) and never turns an ambiguous COMMIT into a definite
@@ -70,6 +77,10 @@ struct AutonomyWorkerOptions {
     // Recalled F3 memory blocks per step prompt (0..8, default 4). 0 disables memory
     // context; an unconfigured memory store is skipped without counting a failure.
     std::uint32_t memory_recall_limit{4};
+    // Write each committed step output back into the exact-scope F3 memory as an episode
+    // before the step completes (default on). With no memory store configured the write
+    // is skipped silently; transient write errors keep the step pending for retry.
+    bool memory_writeback{true};
     std::function<void(std::chrono::microseconds)> on_tick;
 };
 
@@ -81,6 +92,7 @@ struct AutonomyTickResult {
     std::uint32_t steps_with_memory{};
     std::uint32_t steps_waiting{};
     std::uint32_t steps_committed{};
+    std::uint32_t steps_remembered{};
     std::uint32_t steps_retried{};
     std::uint32_t steps_failed{};
     std::uint32_t turns_acked{};
@@ -88,6 +100,8 @@ struct AutonomyTickResult {
     std::uint32_t unknown{};
     std::uint32_t failed{};
     std::uint32_t recall_failures{};
+    std::uint32_t memory_write_failures{};
+    std::uint32_t memory_write_rejections{};
     bool scan_failed{};
 };
 
@@ -104,6 +118,7 @@ struct AutonomyWorkerDiagnostics {
     std::uint64_t steps_with_memory{};
     std::uint64_t steps_waiting{};
     std::uint64_t steps_committed{};
+    std::uint64_t steps_remembered{};
     std::uint64_t steps_retried{};
     std::uint64_t steps_failed{};
     std::uint64_t turns_acked{};
@@ -111,6 +126,8 @@ struct AutonomyWorkerDiagnostics {
     std::uint64_t unknown{};
     std::uint64_t failed{};
     std::uint64_t recall_failures{};
+    std::uint64_t memory_write_failures{};
+    std::uint64_t memory_write_rejections{};
     std::uint64_t scan_failures{};
     AutonomyTickResult last;
 

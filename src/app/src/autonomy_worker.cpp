@@ -80,6 +80,23 @@ std::string sanitize_machine_code(std::string_view raw) {
 }
 
 enum class CasStatus { saved, conflict, unknown, failed };
+enum class MemoryWriteStatus { remembered, skipped, rejected, failed };
+
+// Deterministic memory write rejections are request/terminal-state answers that cannot
+// change on retry; every other non-unavailable error stays retryable so a step output is
+// never acknowledged and dropped because of a transient memory failure.
+bool deterministic_memory_write_rejection(std::string_view code) {
+    return code == "memory.invalid_command" || code == "memory.invalid_scope" ||
+           code == "memory.invalid_identity" || code == "memory.invalid_memory" ||
+           code == "memory.invalid_revision" || code == "memory.invalid_kind" ||
+           code == "memory.invalid_content" || code == "memory.invalid_text" ||
+           code == "memory.invalid_structure" || code == "memory.invalid_time" ||
+           code == "memory.invalid_confidence" || code == "memory.invalid_importance" ||
+           code == "memory.invalid_decay" || code == "memory.invalid_source_seq" ||
+           code == "memory.invalid_inducer" || code == "memory.invalid_options" ||
+           code == "memory.forgotten_terminal" || code == "memory.revision_conflict" ||
+           code == "memory.revision_exhausted" || code == "memory.identity_conflict";
+}
 
 void count_cas_failure(CasStatus status, AutonomyTickResult& result) {
     if (status == CasStatus::conflict) {
@@ -192,6 +209,7 @@ struct AutonomyWorker::Impl {
             stats.steps_with_memory += result.steps_with_memory;
             stats.steps_waiting += result.steps_waiting;
             stats.steps_committed += result.steps_committed;
+            stats.steps_remembered += result.steps_remembered;
             stats.steps_retried += result.steps_retried;
             stats.steps_failed += result.steps_failed;
             stats.turns_acked += result.turns_acked;
@@ -199,6 +217,8 @@ struct AutonomyWorker::Impl {
             stats.unknown += result.unknown;
             stats.failed += result.failed;
             stats.recall_failures += result.recall_failures;
+            stats.memory_write_failures += result.memory_write_failures;
+            stats.memory_write_rejections += result.memory_write_rejections;
             if (result.scan_failed) ++stats.scan_failures;
             stats.last = result;
         }
@@ -211,6 +231,11 @@ struct AutonomyWorker::Impl {
             OLY_LOG_WARN_RATE(67, 2, app,
                               "autonomy memory recall degraded failures={}",
                               result.recall_failures);
+        }
+        if (result.memory_write_failures > 0) {
+            OLY_LOG_WARN_RATE(68, 2, app,
+                              "autonomy memory write-back degraded failures={}",
+                              result.memory_write_failures);
         }
     }
 
@@ -468,6 +493,16 @@ struct AutonomyWorker::Impl {
                         return;
                     }
                     const auto seq = static_cast<std::uint64_t>(receipt.result_version->head.value);
+                    // The committed step output becomes an episode memory in the exact
+                    // acting scope before the step is finished or the turn is acked. A
+                    // transient write failure leaves the step `submitted` (same durable
+                    // command) so the next sweep retries; the memory id/command derive
+                    // from the turn/step, so a crash between write and finish replays
+                    // exactly one memory instead of creating a second one.
+                    if (remember_step_output(session, run, receipt.result, result) ==
+                        MemoryWriteStatus::failed) {
+                        return;
+                    }
                     if (!advance_timeline(scope, session, seq, node, run, result)) return;
                     if (finish_step(ledger, run, pending, result)) ++result.steps_committed;
                     return;
@@ -587,6 +622,70 @@ struct AutonomyWorker::Impl {
             return;
         }
         ++result.skipped;
+    }
+
+    // Step output -> F3 memory write-back (D-AUTO-9): the committed model output is
+    // stored as an episode memory in the same exact scope recall reads (tenant, world,
+    // owner=actor, persona=actor, session) with a deterministic id/command derived from
+    // (tenant, world, session, actor, turn_seq, step_index). `memory.unavailable` (no
+    // memory store configured) is skipped silently; deterministic rejections (empty or
+    // undecodable output, content outside the memory bounds, terminal forget, digest or
+    // revision conflict) count separately and never stall the turn; every other error
+    // (including UnknownCommit) is retryable and keeps the step pending without losing
+    // the committed output.
+    MemoryWriteStatus remember_step_output(SessionId session, const d::DirectorAutonomyRun& run,
+                                           const std::vector<std::byte>& payload,
+                                           AutonomyTickResult& result) {
+        if (!options.memory_writeback) return MemoryWriteStatus::skipped;
+        auto decoded = cell_svc::decode_text_task_result(payload);
+        if (!decoded || decoded->output.empty()) {
+            ++result.memory_write_rejections;
+            return MemoryWriteStatus::rejected;
+        }
+        const d::DirectorScope scope{options.tenant, options.world};
+        const auto memory = d::director_autonomy_step_memory_id(
+            scope, session, options.actor, run.active_turn_seq, run.active_step);
+        const auto command = d::director_autonomy_step_memory_command(
+            scope, session, options.actor, run.active_turn_seq, run.active_step,
+            run.active_turn_created_at_ms);
+        if (memory.is_nil() || command.is_nil()) {
+            ++result.memory_write_rejections;
+            return MemoryWriteStatus::rejected;
+        }
+        cell_svc::PutMemoryRevisionRequest request;
+        request.scope = memory::MemoryScope{options.tenant, options.world, options.actor,
+                                            options.actor, session};
+        request.memory = memory;
+        request.expected_revision = 0;
+        request.input.kind = memory::MemoryKind::episode;
+        request.input.content = std::move(decoded->output);
+        request.input.valid_from_ms = run.active_turn_created_at_ms;
+        request.input.observed_at_ms = run.active_turn_created_at_ms;
+        request.input.confidence = d::director_autonomy_memory_confidence;
+        request.input.importance = d::director_autonomy_memory_importance;
+        request.input.decay_half_life_ms = 0;
+        request.input.source_seq = run.active_turn_seq;
+        request.input.inducer_version =
+            std::string{d::director_autonomy_memory_inducer_version};
+        request.command = command;
+        auto outcome = service->put_memory_revision(request);
+        if (auto* stored = std::get_if<memory::MemoryRevisionResult>(&outcome)) {
+            // A replayed receipt confirms an already-written memory; count only the
+            // first successful write so restarts do not inflate the remembered metric.
+            if (!stored->replayed) ++result.steps_remembered;
+            return MemoryWriteStatus::remembered;
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&outcome)) {
+            if (rejected->reason.code == "memory.unavailable") {
+                return MemoryWriteStatus::skipped;
+            }
+            if (deterministic_memory_write_rejection(rejected->reason.code)) {
+                ++result.memory_write_rejections;
+                return MemoryWriteStatus::rejected;
+            }
+        }
+        ++result.memory_write_failures;
+        return MemoryWriteStatus::failed;
     }
 
     // Best-effort context enrichment: the last few committed model.text.completed

@@ -14,6 +14,7 @@
 #include <oly/app/text_task_executor.hpp>
 #include <oly/cell_pg/postgres_store.hpp>
 #include <oly/cell_svc/text_task_revalidator.hpp>
+#include <oly/director/autonomy.hpp>
 #include <oly/director_pg/postgres_director_store.hpp>
 #include <oly/gateway/http_provider.hpp>
 #include <oly/memory/scoped_memory_store.hpp>
@@ -849,6 +850,88 @@ Id option_id(std::uint8_t low) {
     return Id::from_bytes(bytes);
 }
 
+enum class WriteFaultMode { unavailable_once, commit_unknown_once, reject_invalid_content };
+
+// Delegating store wrapper that scripts one write-back fault against a real PostgreSQL
+// memory store: proves a transient failure keeps the step pending for retry, an
+// ambiguous commit converges through deterministic command replay without a second
+// memory, and a deterministic rejection never stalls the turn.
+class ScriptedWriteStore final : public memory::ScopedMemoryStore {
+public:
+    ScriptedWriteStore(std::shared_ptr<memory::ScopedMemoryStore> inner, WriteFaultMode mode)
+        : inner_(std::move(inner)), mode_(mode) {}
+
+    Result<memory::MemoryRevisionResult> put_revision(
+        const memory::MemoryPutRevisionRequest& request) override {
+        if (armed_.exchange(false)) {
+            if (mode_ == WriteFaultMode::reject_invalid_content) {
+                return unexpected(err("memory.invalid_content", "simulated rejection"));
+            }
+            if (mode_ == WriteFaultMode::unavailable_once) {
+                return unexpected(
+                    err("memory.storage_unavailable", "simulated transient failure"));
+            }
+            // commit_unknown_once: the store really commits, then the response is lost.
+            auto committed = inner_->put_revision(request);
+            if (committed) {
+                return unexpected(err("memory.commit_unknown", "simulated ambiguous commit"));
+            }
+            return committed;
+        }
+        return inner_->put_revision(request);
+    }
+    Result<memory::MemoryReviewResult> review(
+        const memory::MemoryReviewRequest& request) override {
+        return inner_->review(request);
+    }
+    Result<memory::MemoryLegacyBindingResult> bind_legacy(
+        const memory::MemoryLegacyBindRequest& request) override {
+        return inner_->bind_legacy(request);
+    }
+    Result<memory::MemoryRetentionResult> set_retention(
+        const memory::MemorySetRetentionRequest& request) override {
+        return inner_->set_retention(request);
+    }
+    Result<memory::MemoryRetentionPolicyView> get_retention(
+        const memory::MemoryScope& scope) override {
+        return inner_->get_retention(scope);
+    }
+    Result<memory::MemoryForgetResult> forget(const memory::MemoryForgetRequest& request) override {
+        return inner_->forget(request);
+    }
+    Result<memory::MemoryForgetView> get_forget(const memory::MemoryScope& scope,
+                                                MemoryId memory) override {
+        return inner_->get_forget(scope, memory);
+    }
+    Result<memory::MemoryLegacyBindingResult> resolve_legacy(
+        const memory::MemoryLegacyResolveRequest& request) override {
+        return inner_->resolve_legacy(request);
+    }
+    Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest& request) override {
+        return inner_->get(request);
+    }
+    Result<memory::MemoryRecallResult> recall(
+        const memory::MemoryRecallRequest& request) override {
+        return inner_->recall(request);
+    }
+    Result<memory::MemoryExplainResult> explain(
+        const memory::MemoryRecallRequest& request) override {
+        return inner_->explain(request);
+    }
+    Result<memory::MemoryRebuildResult> rebuild_scope(
+        const memory::MemoryScope& scope) override {
+        return inner_->rebuild_scope(scope);
+    }
+    Result<memory::MemoryIndexStats> index_stats(const memory::MemoryScope& scope) override {
+        return inner_->index_stats(scope);
+    }
+
+private:
+    std::shared_ptr<memory::ScopedMemoryStore> inner_;
+    WriteFaultMode mode_;
+    std::atomic<bool> armed_{true};
+};
+
 } // namespace
 
 TEST_CASE("Autonomy worker options bound the memory recall limit", "[autonomy][worker]") {
@@ -976,6 +1059,303 @@ TEST_CASE("Autonomy step prompt recalls scoped memories and degrades visibly on 
     CHECK(failing.diagnostics().recall_failures == 1);
     CHECK(failing.diagnostics().steps_committed == 1);
     CHECK_FALSE(failing.diagnostics().degraded());
+
+    env.stop_task_worker(*task_worker);
+}
+
+TEST_CASE("Autonomy committed step outputs are written back as scoped episode memories",
+          "[integration][cell_pg][autonomy][golden]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy memory write-back integration skipped");
+    LoopFixture env(*pg);
+    auto info = env.seed_backed_session(0);
+    const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+    std::shared_ptr<memory::ScopedMemoryStore> memory_store;
+    auto service = env.make_service(info.partition, nullptr, &memory_store);
+    REQUIRE(memory_store != nullptr);
+    env.resume(service, session);
+    env.inject(service, session, "directive-writeback reply being processed");
+
+    SequentialModel model;
+    model.start();
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(model.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = "test-model";
+    cfg.timeout = 2000ms;
+    cfg.io_threads = 1;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+    auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+    auto task_worker = env.start_task_worker(info, source);
+
+    const memory::MemoryScope exact{env.tenant, env.world, env.actor, env.actor, session};
+
+    // Phase A: write-back on (default) across a two-step turn. Step 0's committed
+    // output lands in F3 before step 1's prompt is built, so step 1 recalls it.
+    app::AutonomyWorker executor(service, worker_options(env, 2));
+    bool turn_one = false;
+    for (int sweep = 0; sweep < 400 && !turn_one; ++sweep) {
+        const auto result = executor.run_once();
+        REQUIRE_FALSE(result.scan_failed);
+        REQUIRE(result.failed == 0);
+        REQUIRE(result.memory_write_failures == 0);
+        REQUIRE(result.memory_write_rejections == 0);
+        turn_one = env.cursor_of(service, session).turn_seq >= 1;
+        if (!turn_one) std::this_thread::sleep_for(25ms);
+    }
+    REQUIRE(turn_one);
+    env.pause(service, session);
+    REQUIRE(model.requests() == 2);
+    CHECK(model.body(1).find("[memory] reply-1") != std::string::npos);
+    CHECK(model.body(1).find("[previous-output] reply-1") != std::string::npos);
+
+    const auto first_memory =
+        d::director_autonomy_step_memory_id(env.scope(), session, env.actor, 1, 0);
+    const auto second_memory =
+        d::director_autonomy_step_memory_id(env.scope(), session, env.actor, 1, 1);
+    REQUIRE_FALSE(first_memory.is_nil());
+    REQUIRE_FALSE(second_memory.is_nil());
+    CHECK(first_memory != second_memory);
+
+    auto first = service->get_memory(cell_svc::GetMemoryRequest{exact, first_memory});
+    REQUIRE(first);
+    CHECK(first->effective_content == "reply-1");
+    CHECK(first->candidate_revision == 1);
+    CHECK(first->overlay.revision == 0);
+    CHECK(first->revision.kind == memory::MemoryKind::episode);
+    CHECK(first->revision.source_seq == 1);
+    CHECK(first->revision.inducer_version == "director.autonomy.step.v1");
+    CHECK(first->revision.confidence == 1.0);
+    CHECK(first->revision.importance == 0.5);
+    CHECK(first->revision.valid_from_ms == first->revision.observed_at_ms);
+    CHECK(first->revision.valid_from_ms > 0);
+    auto second = service->get_memory(cell_svc::GetMemoryRequest{exact, second_memory});
+    REQUIRE(second);
+    CHECK(second->effective_content == "reply-2");
+    CHECK(second->candidate_revision == 1);
+    CHECK(second->revision.source_seq == 1);
+
+    // The write-back is scoped: the same memory identity is invisible from another
+    // session branch even for the same owner/persona pair.
+    const memory::MemoryScope foreign_scope{env.tenant, env.world, env.actor, env.actor,
+                                            pg->next_id<SessionId>()};
+    auto foreign = service->get_memory(cell_svc::GetMemoryRequest{foreign_scope, first_memory});
+    REQUIRE_FALSE(foreign);
+    CHECK(foreign.error().code == "memory.not_found");
+
+    const auto diag = executor.diagnostics();
+    CHECK(diag.steps_submitted == 2);
+    CHECK(diag.steps_committed == 2);
+    CHECK(diag.steps_remembered == 2);
+    CHECK(diag.memory_write_failures == 0);
+    CHECK(diag.memory_write_rejections == 0);
+    CHECK(diag.steps_with_memory == 1);
+    CHECK(diag.turns_acked == 1);
+    CHECK_FALSE(diag.degraded());
+
+    // A paused sweep neither rewrites the memory nor inflates any write-back counter.
+    const auto idle_sweep = executor.run_once();
+    CHECK(idle_sweep.steps_remembered == 0);
+    CHECK(idle_sweep.memory_write_failures == 0);
+    CHECK(idle_sweep.memory_write_rejections == 0);
+    auto again = service->get_memory(cell_svc::GetMemoryRequest{exact, first_memory});
+    REQUIRE(again);
+    CHECK(again->candidate_revision == 1);
+
+    // Phase B: write-back disabled -> the step still commits and acks, no memory appears.
+    env.resume(service, session);
+    env.inject(service, session, "directive-writeback-off");
+    auto disabled_options = worker_options(env, 1);
+    disabled_options.memory_writeback = false;
+    app::AutonomyWorker disabled(service, disabled_options);
+    bool turn_two = false;
+    for (int sweep = 0; sweep < 400 && !turn_two; ++sweep) {
+        const auto result = disabled.run_once();
+        REQUIRE_FALSE(result.scan_failed);
+        REQUIRE(result.failed == 0);
+        REQUIRE(result.steps_remembered == 0);
+        turn_two = env.cursor_of(service, session).turn_seq >= 2;
+        if (!turn_two) std::this_thread::sleep_for(25ms);
+    }
+    REQUIRE(turn_two);
+    env.pause(service, session);
+    REQUIRE(model.requests() == 3);
+    const auto absent_memory =
+        d::director_autonomy_step_memory_id(env.scope(), session, env.actor, 2, 0);
+    auto absent = service->get_memory(cell_svc::GetMemoryRequest{exact, absent_memory});
+    REQUIRE_FALSE(absent);
+    CHECK(absent.error().code == "memory.not_found");
+    const auto disabled_diag = disabled.diagnostics();
+    CHECK(disabled_diag.steps_committed == 1);
+    CHECK(disabled_diag.steps_remembered == 0);
+    CHECK(disabled_diag.memory_write_failures == 0);
+    CHECK(disabled_diag.memory_write_rejections == 0);
+    CHECK(disabled_diag.turns_acked == 1);
+
+    env.stop_task_worker(*task_worker);
+}
+
+TEST_CASE("Autonomy memory write-back faults hold the step or reject without stalling",
+          "[integration][cell_pg][autonomy][golden]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy memory write-back fault tests skipped");
+    LoopFixture env(*pg);
+    auto info = env.seed_backed_session(0);
+    const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+    std::shared_ptr<memory::ScopedMemoryStore> memory_store;
+    auto base_service = env.make_service(info.partition, nullptr, &memory_store);
+    REQUIRE(memory_store != nullptr);
+    const memory::MemoryScope exact{env.tenant, env.world, env.actor, env.actor, session};
+
+    SequentialModel model;
+    model.start();
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(model.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = "test-model";
+    cfg.timeout = 2000ms;
+    cfg.io_threads = 1;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+    auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+    auto task_worker = env.start_task_worker(info, source);
+
+    // Phase A: a transient memory failure leaves the step submitted (no ack, timeline
+    // not advanced); the next sweep retries the same committed output and writes once.
+    {
+        auto faulty = std::make_shared<ScriptedWriteStore>(
+            memory_store, WriteFaultMode::unavailable_once);
+        auto service = env.make_service(info.partition, faulty);
+        env.resume(service, session);
+        env.inject(service, session, "directive-writeback-transient");
+        app::AutonomyWorker worker(service, worker_options(env, 1));
+        bool saw_failure = false;
+        bool turn_one = false;
+        for (int sweep = 0; sweep < 400 && !turn_one; ++sweep) {
+            const auto result = worker.run_once();
+            REQUIRE_FALSE(result.scan_failed);
+            REQUIRE(result.failed == 0);
+            if (result.memory_write_failures > 0) {
+                saw_failure = true;
+                CHECK(result.memory_write_failures == 1);
+                CHECK(result.steps_committed == 0);
+                CHECK(env.cursor_of(service, session).turn_seq == 0);
+                const auto held = env.autonomy_of(service, session);
+                CHECK(held.active_turn_seq == 1);
+                CHECK(held.step_state == d::AutonomyStepState::submitted);
+            }
+            turn_one = env.cursor_of(service, session).turn_seq >= 1;
+            if (!turn_one) std::this_thread::sleep_for(25ms);
+        }
+        REQUIRE(saw_failure);
+        REQUIRE(turn_one);
+        env.pause(service, session);
+        REQUIRE(model.requests() == 1);
+        const auto diag = worker.diagnostics();
+        CHECK(diag.memory_write_failures == 1);
+        CHECK(diag.steps_remembered == 1);
+        CHECK(diag.steps_committed == 1);
+        CHECK(diag.turns_acked == 1);
+        CHECK_FALSE(diag.degraded());
+        const auto memory =
+            d::director_autonomy_step_memory_id(env.scope(), session, env.actor, 1, 0);
+        auto stored = base_service->get_memory(cell_svc::GetMemoryRequest{exact, memory});
+        REQUIRE(stored);
+        CHECK(stored->effective_content == "reply-1");
+        CHECK(stored->candidate_revision == 1);
+    }
+
+    // Phase B: an ambiguous commit (store committed, response lost) keeps the step
+    // pending; the deterministic memory command then replays and confirms ONE memory.
+    {
+        auto faulty = std::make_shared<ScriptedWriteStore>(
+            memory_store, WriteFaultMode::commit_unknown_once);
+        auto service = env.make_service(info.partition, faulty);
+        env.resume(service, session);
+        env.inject(service, session, "directive-writeback-replay");
+        app::AutonomyWorker worker(service, worker_options(env, 1));
+        bool saw_failure = false;
+        bool turn_two = false;
+        for (int sweep = 0; sweep < 400 && !turn_two; ++sweep) {
+            const auto result = worker.run_once();
+            REQUIRE_FALSE(result.scan_failed);
+            REQUIRE(result.failed == 0);
+            if (result.memory_write_failures > 0) {
+                saw_failure = true;
+                CHECK(result.memory_write_failures == 1);
+                CHECK(result.memory_write_rejections == 0);
+                CHECK(result.steps_committed == 0);
+                CHECK(env.cursor_of(service, session).turn_seq == 1);
+                const auto held = env.autonomy_of(service, session);
+                CHECK(held.step_state == d::AutonomyStepState::submitted);
+                CHECK(held.active_step == 0);
+            }
+            turn_two = env.cursor_of(service, session).turn_seq >= 2;
+            if (!turn_two) std::this_thread::sleep_for(25ms);
+        }
+        REQUIRE(saw_failure);
+        REQUIRE(turn_two);
+        env.pause(service, session);
+        REQUIRE(model.requests() == 2);  // the committed step was never re-executed
+        const auto diag = worker.diagnostics();
+        CHECK(diag.memory_write_failures == 1);
+        CHECK(diag.steps_remembered == 0);  // the replay confirmed the existing memory
+        CHECK(diag.steps_committed == 1);
+        CHECK(diag.turns_acked == 1);
+        CHECK_FALSE(diag.degraded());
+        const auto memory =
+            d::director_autonomy_step_memory_id(env.scope(), session, env.actor, 2, 0);
+        auto stored = base_service->get_memory(cell_svc::GetMemoryRequest{exact, memory});
+        REQUIRE(stored);
+        CHECK(stored->effective_content == "reply-2");
+        CHECK(stored->candidate_revision == 1);
+        CHECK(stored->overlay.revision == 0);
+    }
+
+    // Phase C: a deterministic rejection is counted separately and the step still
+    // commits, acks and advances the timeline with no memory written.
+    {
+        auto faulty = std::make_shared<ScriptedWriteStore>(
+            memory_store, WriteFaultMode::reject_invalid_content);
+        auto service = env.make_service(info.partition, faulty);
+        env.resume(service, session);
+        env.inject(service, session, "directive-writeback-reject");
+        app::AutonomyWorker worker(service, worker_options(env, 1));
+        bool saw_rejection = false;
+        bool turn_three = false;
+        for (int sweep = 0; sweep < 400 && !turn_three; ++sweep) {
+            const auto result = worker.run_once();
+            REQUIRE_FALSE(result.scan_failed);
+            REQUIRE(result.failed == 0);
+            if (result.memory_write_rejections > 0) {
+                saw_rejection = true;
+                CHECK(result.memory_write_rejections == 1);
+                CHECK(result.memory_write_failures == 0);
+                CHECK(result.steps_committed == 1);
+            }
+            turn_three = env.cursor_of(service, session).turn_seq >= 3;
+            if (!turn_three) std::this_thread::sleep_for(25ms);
+        }
+        REQUIRE(saw_rejection);
+        REQUIRE(turn_three);
+        env.pause(service, session);
+        REQUIRE(model.requests() == 3);
+        const auto diag = worker.diagnostics();
+        CHECK(diag.memory_write_rejections == 1);
+        CHECK(diag.memory_write_failures == 0);
+        CHECK(diag.steps_remembered == 0);
+        CHECK(diag.steps_committed == 1);
+        CHECK(diag.turns_acked == 1);
+        CHECK_FALSE(diag.degraded());
+        const auto memory =
+            d::director_autonomy_step_memory_id(env.scope(), session, env.actor, 3, 0);
+        auto absent = base_service->get_memory(cell_svc::GetMemoryRequest{exact, memory});
+        REQUIRE_FALSE(absent);
+        CHECK(absent.error().code == "memory.not_found");
+    }
 
     env.stop_task_worker(*task_worker);
 }

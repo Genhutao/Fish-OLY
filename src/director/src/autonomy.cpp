@@ -18,6 +18,9 @@ using Bytes = std::vector<std::byte>;
 constexpr std::string_view tick_command_domain = "oly.director.autonomy.tick-command.v1";
 constexpr std::string_view ack_command_domain = "oly.director.autonomy.ack-command.v1";
 constexpr std::string_view advance_command_domain = "oly.director.autonomy.advance-command.v1";
+constexpr std::string_view step_memory_id_domain = "oly.director.autonomy.memory-id.v1";
+constexpr std::string_view step_memory_command_domain =
+    "oly.director.autonomy.memory-command.v1";
 constexpr std::uint64_t max_ulid_timestamp_ms = 0xFFFFFFFFFFFFull;
 constexpr std::size_t max_injection_text_bytes = 16 * 1024;
 
@@ -66,6 +69,25 @@ CommandId derive_command(std::string_view domain, const DirectorScope& scope,
     }
     std::copy_n(digest.bytes.begin(), 10, bytes.begin() + 6);
     return CommandId::from_bytes(bytes);
+}
+
+bool valid_step_memory_subject(const DirectorScope& scope, SessionId session,
+                               PrincipalId actor, std::uint64_t turn_seq,
+                               std::uint32_t step_index) {
+    return !scope.tenant.is_nil() && !scope.world.is_nil() && !session.is_nil() &&
+           !actor.is_nil() && turn_seq > 0 && turn_seq <= max_director_counter &&
+           step_index < max_director_autonomy_turns;
+}
+
+void append_step_memory_subject(Bytes& material, const DirectorScope& scope,
+                                SessionId session, PrincipalId actor,
+                                std::uint64_t turn_seq, std::uint32_t step_index) {
+    append_bytes(material, scope.tenant.bytes());
+    append_bytes(material, scope.world.bytes());
+    append_bytes(material, session.bytes());
+    append_bytes(material, actor.bytes());
+    append_u64(material, turn_seq);
+    append_u64(material, static_cast<std::uint64_t>(step_index));
 }
 
 // Shape validation shared by stored rows and proposed saves; revision and timestamps
@@ -204,6 +226,41 @@ CommandId director_autonomy_advance_command(const DirectorScope& scope, SessionI
                                             std::int64_t timestamp_ms) {
     const std::array<std::uint64_t, 1> arguments{target_seq};
     return derive_command(advance_command_domain, scope, session, arguments, timestamp_ms);
+}
+
+MemoryId director_autonomy_step_memory_id(const DirectorScope& scope, SessionId session,
+                                          PrincipalId actor, std::uint64_t turn_seq,
+                                          std::uint32_t step_index) {
+    if (!valid_step_memory_subject(scope, session, actor, turn_seq, step_index)) return {};
+    Bytes material;
+    append_text(material, step_memory_id_domain);
+    append_step_memory_subject(material, scope, session, actor, turn_seq, step_index);
+    const auto digest = sha256(material);
+    Ulid::Bytes bytes{};
+    std::copy_n(digest.bytes.begin(), bytes.size(), bytes.begin());
+    return MemoryId::from_bytes(bytes);
+}
+
+CommandId director_autonomy_step_memory_command(const DirectorScope& scope, SessionId session,
+                                                PrincipalId actor, std::uint64_t turn_seq,
+                                                std::uint32_t step_index,
+                                                std::int64_t timestamp_ms) {
+    if (!valid_step_memory_subject(scope, session, actor, turn_seq, step_index)) return {};
+    if (timestamp_ms < 0 ||
+        static_cast<std::uint64_t>(timestamp_ms) > max_ulid_timestamp_ms) {
+        return {};
+    }
+    Bytes material;
+    append_text(material, step_memory_command_domain);
+    append_step_memory_subject(material, scope, session, actor, turn_seq, step_index);
+    const auto digest = sha256(material);
+    Ulid::Bytes bytes{};
+    const auto stamp = static_cast<std::uint64_t>(timestamp_ms);
+    for (int i = 0; i < 6; ++i) {
+        bytes[i] = static_cast<std::byte>((stamp >> (40 - 8 * i)) & 0xffu);
+    }
+    std::copy_n(digest.bytes.begin(), 10, bytes.begin() + 6);
+    return CommandId::from_bytes(bytes);
 }
 
 Result<AutonomyPrompt> build_director_autonomy_prompt(

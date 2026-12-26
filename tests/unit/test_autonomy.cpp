@@ -193,6 +193,64 @@ TEST_CASE("Autonomy deterministic commands separate domains and bind arguments a
     CHECK(director_autonomy_tick_command(scope, session, 3, 0x1000000000000LL).is_nil());
 }
 
+TEST_CASE("Autonomy step memory identities separate subjects, domains and time",
+          "[director][autonomy]") {
+    const auto scope = scope_a();
+    const auto session = ledger_a().session;
+    const auto actor = make_id<PrincipalId>(0x21);
+    const auto memory = director_autonomy_step_memory_id(scope, session, actor, 4, 1);
+    REQUIRE_FALSE(memory.is_nil());
+    CHECK(memory == director_autonomy_step_memory_id(scope, session, actor, 4, 1));
+    CHECK(memory != director_autonomy_step_memory_id(scope, session, actor, 5, 1));
+    CHECK(memory != director_autonomy_step_memory_id(scope, session, actor, 4, 0));
+    CHECK(memory !=
+          director_autonomy_step_memory_id(scope, session, make_id<PrincipalId>(0x22), 4, 1));
+    CHECK(memory !=
+          director_autonomy_step_memory_id(scope, make_id<SessionId>(0x555), actor, 4, 1));
+    auto other_scope = scope;
+    other_scope.tenant = make_id<cell::TenantId>(0x99);
+    CHECK(memory != director_autonomy_step_memory_id(other_scope, session, actor, 4, 1));
+    // Out-of-domain subjects yield nil instead of a reusable identity.
+    CHECK(director_autonomy_step_memory_id(scope, session, actor, 0, 0).is_nil());
+    CHECK(director_autonomy_step_memory_id(scope, session, actor, 4,
+                                           max_director_autonomy_turns).is_nil());
+    CHECK(director_autonomy_step_memory_id(scope, session, {}, 4, 1).is_nil());
+    CHECK(director_autonomy_step_memory_id(scope, {}, actor, 4, 1).is_nil());
+
+    const auto command =
+        director_autonomy_step_memory_command(scope, session, actor, 4, 1, 1700000123456);
+    REQUIRE_FALSE(command.is_nil());
+    CHECK(command == director_autonomy_step_memory_command(scope, session, actor, 4, 1,
+                                                           1700000123456));
+    CHECK(command_time_ms(command) == 1700000123456);
+    CHECK(command != director_autonomy_step_memory_command(scope, session, actor, 4, 1,
+                                                           1700000123457));
+    CHECK(command != director_autonomy_step_memory_command(scope, session, actor, 4, 0,
+                                                           1700000123456));
+    CHECK(command != director_autonomy_step_memory_command(scope, session, actor, 5, 1,
+                                                           1700000123456));
+    // The memory command domain never collides with the turn-ledger commands.
+    CHECK(command != director_autonomy_tick_command(scope, session, 4, 1700000123456));
+    CHECK(command != director_autonomy_ack_command(scope, session, 4, 1, 1700000123456));
+    CHECK(command != director_autonomy_advance_command(scope, session, 4, 1700000123456));
+    CHECK(director_autonomy_step_memory_command(scope, session, actor, 0, 1,
+                                                1700000123456).is_nil());
+    CHECK(director_autonomy_step_memory_command(scope, session, actor, 4,
+                                                max_director_autonomy_turns,
+                                                1700000123456).is_nil());
+    CHECK(director_autonomy_step_memory_command(scope, session, actor, 4, 1, -1).is_nil());
+    CHECK(director_autonomy_step_memory_command(scope, session, actor, 4, 1,
+                                                0x1000000000000LL).is_nil());
+
+    // The episode write-back constants are within the F3 memory input bounds.
+    CHECK(std::string_view{director_autonomy_memory_inducer_version} ==
+          "director.autonomy.step.v1");
+    CHECK(director_autonomy_memory_confidence >= 0.0);
+    CHECK(director_autonomy_memory_confidence <= 1.0);
+    CHECK(director_autonomy_memory_importance >= 0.0);
+    CHECK(director_autonomy_memory_importance <= 1.0);
+}
+
 TEST_CASE("Autonomy prompt filters the injection window and carries prior model outputs",
           "[director][autonomy]") {
     std::vector<DirectorInjection> pending{

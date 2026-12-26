@@ -126,7 +126,7 @@ const char* configured_cell_dsn() {
              "OLY_AUTONOMY_ACTOR", "OLY_AUTONOMY_WORLD", "OLY_AUTONOMY_INTERVAL_MS",
              "OLY_AUTONOMY_TICKS", "OLY_AUTONOMY_SESSIONS", "OLY_AUTONOMY_PENDING_LIMIT",
              "OLY_AUTONOMY_MAX_OUTPUT_BYTES", "OLY_AUTONOMY_MAX_STEP_ATTEMPTS",
-             "OLY_AUTONOMY_RECALL_LIMIT"}) {
+             "OLY_AUTONOMY_RECALL_LIMIT", "OLY_AUTONOMY_MEMORY_WRITEBACK"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -1187,7 +1187,8 @@ int run_server(const int argc, char** argv) {
             std::getenv("OLY_AUTONOMY_PENDING_LIMIT") != nullptr ||
             std::getenv("OLY_AUTONOMY_MAX_OUTPUT_BYTES") != nullptr ||
             std::getenv("OLY_AUTONOMY_MAX_STEP_ATTEMPTS") != nullptr ||
-            std::getenv("OLY_AUTONOMY_RECALL_LIMIT") != nullptr;
+            std::getenv("OLY_AUTONOMY_RECALL_LIMIT") != nullptr ||
+            std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK") != nullptr;
         if (any_worker_env) {
             if (cell_service == nullptr) {
                 app::startup::reject("OLY_AUTONOMY_ACTOR", "requires a configured cell service");
@@ -1239,6 +1240,9 @@ int run_server(const int argc, char** argv) {
                 size_from_env("OLY_AUTONOMY_MAX_STEP_ATTEMPTS", 3, 1, 8));
             worker_options.memory_recall_limit = static_cast<std::uint32_t>(
                 size_from_env("OLY_AUTONOMY_RECALL_LIMIT", 4, 0, 8));
+            worker_options.memory_writeback = app::startup::bool_or_default(
+                "OLY_AUTONOMY_MEMORY_WRITEBACK",
+                std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK"), true);
             autonomy_tick_histogram_target =
                 std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
             worker_options.on_tick =
@@ -1255,6 +1259,7 @@ int run_server(const int argc, char** argv) {
             const auto worker_ticks = worker_options.ticks_per_beat;
             const auto worker_sessions = worker_options.sessions_per_tick;
             const auto worker_recall = worker_options.memory_recall_limit;
+            const auto worker_writeback = worker_options.memory_writeback;
             auto worker = std::make_unique<app::AutonomyWorker>(cell_service,
                                                                 std::move(worker_options));
             auto started = worker->start();
@@ -1265,9 +1270,9 @@ int run_server(const int argc, char** argv) {
             autonomy_worker_threads = autonomy_worker ? 1 : 0;
             OLY_LOG_INFO(app,
                          "autonomy worker enabled world={} interval_ms={} ticks={} sessions={} "
-                         "recall_limit={}",
+                         "recall_limit={} memory_writeback={}",
                          worker_world.str(), worker_interval_ms, worker_ticks,
-                         worker_sessions, worker_recall);
+                         worker_sessions, worker_recall, worker_writeback);
         }
     }
 #else
@@ -1279,7 +1284,8 @@ int run_server(const int argc, char** argv) {
         std::getenv("OLY_AUTONOMY_PENDING_LIMIT") != nullptr ||
         std::getenv("OLY_AUTONOMY_MAX_OUTPUT_BYTES") != nullptr ||
         std::getenv("OLY_AUTONOMY_MAX_STEP_ATTEMPTS") != nullptr ||
-        std::getenv("OLY_AUTONOMY_RECALL_LIMIT") != nullptr) {
+        std::getenv("OLY_AUTONOMY_RECALL_LIMIT") != nullptr ||
+        std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK") != nullptr) {
         app::startup::reject("OLY_AUTONOMY_ACTOR",
                              "is set but this build has no autonomy worker");
     }
@@ -1489,6 +1495,15 @@ int run_server(const int argc, char** argv) {
         add("oly_autonomy_worker_recall_failures_total",
             "Memory recall reads that failed while a model step continued without them",
             [raw] { return raw->diagnostics().recall_failures; });
+        add("oly_autonomy_worker_steps_remembered_total",
+            "Committed model step outputs written back as new scoped episode memories",
+            [raw] { return raw->diagnostics().steps_remembered; });
+        add("oly_autonomy_worker_memory_write_failures_total",
+            "Step memory write-backs left pending for retry (step not acknowledged)",
+            [raw] { return raw->diagnostics().memory_write_failures; });
+        add("oly_autonomy_worker_memory_write_rejections_total",
+            "Step memory write-backs deterministically rejected (step still completed)",
+            [raw] { return raw->diagnostics().memory_write_rejections; });
         add("oly_autonomy_worker_steps_waiting_total", "Model steps awaiting a receipt",
             [raw] { return raw->diagnostics().steps_waiting; });
         add("oly_autonomy_worker_steps_committed_total", "Model steps committed",

@@ -31,6 +31,13 @@ inline constexpr std::size_t max_director_autonomy_prior_outputs = 4;
 inline constexpr std::size_t max_director_autonomy_memories = 8;
 inline constexpr std::size_t max_director_autonomy_prompt_bytes = 64 * 1024;
 inline constexpr std::size_t max_director_autonomy_error_chars = 64;
+// Step output -> F3 memory write-back constants (D-AUTO-9): committed step outputs become
+// episode candidates with the same confidence/importance as director injections and an
+// inducer version distinct from `director.inject.v1`, so provenance stays attributable.
+inline constexpr double director_autonomy_memory_confidence = 1.0;
+inline constexpr double director_autonomy_memory_importance = 0.5;
+inline constexpr std::string_view director_autonomy_memory_inducer_version =
+    "director.autonomy.step.v1";
 
 // `none` = the active step has no reserved command yet (`step_attempts` carries the
 // failed attempts already spent on this step); `submitted` = a fresh command was
@@ -98,6 +105,21 @@ CommandId director_autonomy_ack_command(const DirectorScope& scope, SessionId se
 CommandId director_autonomy_advance_command(const DirectorScope& scope, SessionId session,
                                             std::uint64_t target_seq,
                                             std::int64_t timestamp_ms);
+
+// Deterministic F3 memory identities for one autonomy step output. The memory id derives
+// from (tenant, world, session, actor, turn_seq, step_index) under a dedicated domain so
+// one logical step maps to exactly one episode memory; the memory command keeps
+// `timestamp_ms` (the active turn creation time) as its ULID time prefix and appends the
+// same tuple under its own domain. None of the executor's own command domains collide.
+// Nil scope/session/actor, turn_seq 0/out of range, step_index >= 16 or an out-of-range
+// timestamp yield a nil id/command respectively.
+MemoryId director_autonomy_step_memory_id(const DirectorScope& scope, SessionId session,
+                                          PrincipalId actor, std::uint64_t turn_seq,
+                                          std::uint32_t step_index);
+CommandId director_autonomy_step_memory_command(const DirectorScope& scope, SessionId session,
+                                                PrincipalId actor, std::uint64_t turn_seq,
+                                                std::uint32_t step_index,
+                                                std::int64_t timestamp_ms);
 
 struct AutonomyPrompt {
     std::string text;
