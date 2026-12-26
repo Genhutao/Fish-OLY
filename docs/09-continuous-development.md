@@ -1,6 +1,6 @@
 # 09 · 持续开发状态与关键历史证据
 
-修订：2026-12-26。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.42 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
+修订：2026-12-26。执行依据为 [07 目标契约](07-vnext-architecture.md)（含 §8.1.1–§8.1.43 功能架构决策）和 [08 阶段路线](08-development-roadmap.md)。本文区分已提交、切片已验收与阶段完成；源码存在或定向测试通过不代表生产装配、容量或 HA 已完成。
 
 ## 2026-12-18 方向重排与 F1 实施记录
 
@@ -680,7 +680,20 @@ F3 此前只有按 `memoryId` 的单条读、带 `q` 的 `recall|explain` 与治
 - 尚未覆盖：世界角色/授权的有界分页、场景参与者/在场/访客列表分页、世界列表 owner 成员过滤与名称搜索、跨 scope 合并列表与性能基准；不改变 N1–N5 未完成状态。
 - **定向验证。** 世界 PG 8/2803（lifecycle/created_by 过滤组合、过滤后分页、nil creator 校验）、世界 HTTP 3/1154（非法/空参数 400 与过滤结果）、场景 PG 7/2253（新分页/过滤/校验用例并适配既有列表断言）、场景 HTTP 11/4451（非法参数、分页过滤组合、scope/outsider 拒绝）、`[golden][api][lifecycle]` 10/601（凭据分页/state 与外部身份 issuer/游标/非法参数）、`[gate]` 7/4643；完整 Release CTest 18/18（213.21 s，`oly.pg` 139.58 s，三项 PG DSN 显式指向专用回环库）；全树 Release build 收敛（`--check` 通过）；最终构建上脚本门禁：运行角色 7/7（12.91 s）、逻辑恢复 9/9（22.29 s，迁移 1–37）、`test_provision_cli.py` 1/1（10.35 s）、双角色部署冒烟 3/3（10.04 s）、`test_build.py` 28/28（0.35 s）。无 schema/迁移、无新 DSN/同步原语。
 
+## 2026-12-26 列表读面第二批（世界角色/授权与场景成员/在场/访客）
+
+上一批收口四个列表后，世界角色/授权与场景参与者/在场/访客列表仍一次性返回完整向量并以 1024 行上界硬失败；世界授权列表静默排除已撤销行，场景访客列表缺少状态/主体过滤。本批一次收口五个读面，继续沿用领域/store/service/gateway/HTTP 分层与既有权限判定，只增加稳定键集分页、过滤与严格参数校验；不新增 schema/迁移（保持 37）、DSN、权限位或同步原语。决策见 07 §8.1.43（D-LIST-6..9），路线见 08 队列表第 30 行。代码提交 `6561dba`。
+
+- **世界角色列表分页（D-LIST-6）。** 新增 `default_world_role_list_limit=64`/`max_world_role_list_limit=256` 与 `RoleListRequest`/`RolePage`，store/service/gateway 统一改为请求/页对象；PG 以 `DISTINCT ON (role_name)` 取最新 revision 并按角色名严格升序追加 `role_name > after_role` 与 `LIMIT limit+1` lookahead；非法请求返回 `world.invalid_command`；HTTP `GET .../roles` 支持 `limit`/`after_role`，响应 `{world,roles,truncated}`，非法/空值 400。
+- **世界授权列表分页与过滤（D-LIST-7）。** 新增 `GrantState{active,expired,revoked,all}` 与 `GrantListRequest`/`GrantPage`；默认 `all` 包含已撤销行且对已撤销/已到期授权统一令 `effective_permissions=0`，支持 `state`（按数据库时钟）、精确 `principal` 与 `role_name` 过滤先于 `grant_id` 键集分页；HTTP `GET .../grants` 支持 `limit`/`after_grant`/`state`/`principal`/`role` 并返回 `truncated`；既有撤销后列表断言与权益取消断言相应更新为可见已撤销行。
+- **场景成员/在场分页（D-LIST-8）。** 新增 `default_scene_member_list_limit=64`/`max_scene_member_list_limit=1024` 与三组请求/页类型；参与者与在场分别按 `principal_id` 键集分页（参与者保持实时租约计算 `present`，在场只返回有效租约），返回 `SceneParticipantPage`/`ScenePresencePage` 与 `truncated`；HTTP `GET .../participants|presence` 支持 `limit`/`after_principal`，非法/空值 400。
+- **场景访客能力分页与过滤（D-LIST-9）。** 新增 `SceneVisitorState{active,expired,revoked,all}` 与 `SceneVisitorListRequest`/`SceneVisitorPage`，按 `grant_id` 键集分页并支持 `state`（缺省 all）与精确 `principal` 过滤；HTTP `GET .../visitors` 支持 `limit`/`after_grant`/`state`/`principal`，非法/空值 400，响应含 `truncated`。
+- 尚未覆盖：世界 owner 成员列表分页、跨 scope 合并列表、按名称/内容搜索、凭据/身份审计导出与性能基准；不改变 N1–N5 未完成状态。
+- **定向验证。** 世界 PG 9/3113（新角色/授权分页过滤与非法校验用例；既有撤销后列表断言改为已撤销行可见）、场景 PG 8/2562（新成员/在场/访客分页过滤用例）、世界 HTTP 3/1242、场景 HTTP 11/4511（新增查询分页、过滤、400 与 `truncated` 断言）、`[integration][api][entitlement]` 4/1319（撤销后授权可见断言适配）、`[world]` 22/6431、`[scene]` 30/7703、`[gate]` 7/4643；完整 Release CTest 18/18（207.86 s，`oly.pg` 135.36 s，三项 PG DSN 显式指向专用回环库）；全树 Release build 收敛（`--check` 通过）；最终构建上脚本门禁：运行角色 7/7（12.14 s）、逻辑恢复 9/9（23.49 s，迁移 1–37）、`test_provision_cli.py` 1/1（9.34 s）、双角色部署冒烟 3/3（10.51 s）、`test_build.py` 28/28（0.39 s）。无 schema/迁移、无新 DSN/同步原语。
+
 ## 最新验证
+
+- **世界角色/授权与场景成员/在场/访客列表分页过滤（无迁移）。** 世界 PG 9/3113、场景 PG 8/2562、世界 HTTP 3/1242、场景 HTTP 11/4511、`[integration][api][entitlement]` 4/1319、`[world]` 22/6431、`[scene]` 30/7703、`[gate]` 7/4643；完整 Release CTest 18/18（207.86 s，`oly.pg` 135.36 s；三项 PG DSN 显式指向专用回环库）；全树 Release build 收敛（`--check` 通过）；最终构建上重跑脚本门禁：运行角色 7/7（12.14 s）、逻辑恢复 9/9（23.49 s，迁移 1–37）、`test_provision_cli.py` 1/1（9.34 s）、双角色部署冒烟 3/3（10.51 s）、`test_build.py` 28/28（0.39 s）；无 schema/迁移（保持迁移 37）。
 
 - **列表读面过滤与分页批处理（无迁移）。** 世界 PG 8/2803、世界 HTTP 3/1154、场景 PG 7/2253、场景 HTTP 11/4451、`[golden][api][lifecycle]` 10/601、`[gate]` 7/4643；完整 Release CTest 18/18（213.21 s，`oly.pg` 139.58 s；三项 PG DSN 显式指向专用回环库）；全树 Release build 收敛（`--check` 通过）；最终构建上重跑脚本门禁：运行角色 7/7（12.91 s）、逻辑恢复 9/9（22.29 s，迁移 1–37）、`test_provision_cli.py` 1/1（10.35 s）、双角色部署冒烟 3/3（10.04 s）、`test_build.py` 28/28（0.35 s）；无 schema/迁移（保持迁移 37）。
 
@@ -810,7 +823,7 @@ F3 此前只有按 `memoryId` 的单条读、带 `q` 的 `recall|explain` 与治
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
 5. **F3/F5 记忆消费**：自治步骤提示词已只读接入同作用域 F3 记忆召回（§8.1.37，`OLY_AUTONOMY_RECALL_LIMIT` 默认 4/0..8，召回失败只计数不阻塞步骤），已提交步骤输出已在推进时间线/ack 前以确定性身份回写为同作用域 episode 记忆（§8.1.38，`OLY_AUTONOMY_MEMORY_WRITEBACK` 默认开，瞬时失败保持步骤 pending 不丢输出、确定性拒绝不阻塞、重放幂等收敛一条）；作用域记忆读面已补齐精确 scope 的 `GET /v1/cell/worlds/{world}/memories` 有界键集列表（§8.1.41，默认 live 集、kind/state/retention 正交过滤、PG 单语句单时钟与共享保留分类一致校验）；继续推进语义重排/向量召回、跨 scope 检索与合并列表、步骤输出的语义摘要/抽取为其他记忆种类、批量导出/列表级审计、多实例共享召回上下文与写回去重合并，不改变 F3 作用域私有权威与现有失败/降级边界。导演注入转记忆已可由 §8.1.39 的 `app::DirectorMemoryReconcileWorker` 按显式 actor 在后台周期自动对账（`OLY_DIRECTOR_MEMORY_RECONCILE_*`，默认关闭；blocked/unknown 不置就绪失败、下轮同命令收敛），后续可继续补跨租户/多 actor 分工与后台策略优先级。
-6. **列表读面与认证运维读面**：世界列表已支持 `lifecycle`/`created_by` 服务端过滤，场景列表已改为 `limit` 1..1024/`after_scene`/`lifecycle` 的有界键集分页并返回 `truncated`，`GET /v1/auth/tokens` 已支持 `limit`/`after_digest`/`state` 分页过滤，`GET /v1/auth/external/identities` 已支持 `limit`/`issuer`/`(after_issuer,after_subject)` 分页过滤（§8.1.42，无新 schema）。继续推进世界角色/授权列表分页、场景参与者/在场/访客列表分页、凭据/身份审计导出、跨 scope 合并列表与性能基准，不改变现有权限、认证与吊销语义。
+6. **列表读面与认证运维读面**：世界列表已支持 `lifecycle`/`created_by` 服务端过滤，场景列表已改为 `limit` 1..1024/`after_scene`/`lifecycle` 的有界键集分页并返回 `truncated`，`GET /v1/auth/tokens` 已支持 `limit`/`after_digest`/`state` 分页过滤，`GET /v1/auth/external/identities` 已支持 `limit`/`issuer`/`(after_issuer,after_subject)` 分页过滤（§8.1.42，无新 schema）。世界角色/授权列表已支持按名/按 `grant_id` 键集分页（授权默认 `all` 含已撤销行、有效权限 0，支持 `state`/`principal`/`role` 过滤），场景参与者/在场已按 `principal_id` 分页、访客已支持 `limit`/`after_grant`/`state`/`principal` 过滤（§8.1.43，无新 schema）。继续推进世界 owner 成员列表分页、凭据/身份审计导出、跨 scope 合并列表与性能基准，不改变现有权限、认证与吊销语义。
 
 当前未记录外部阻塞。已解决的构建编码、writer 通知收尾、客户端 deadline、连接池与启动配置、记忆异常原子性、持久恢复扫描、epoch recovery 及 known-result journal 不再列作待实施项。旧路径的回执 claim 终生上限、全史恢复和拓扑耦合仍按 08 的边界推进。
 
