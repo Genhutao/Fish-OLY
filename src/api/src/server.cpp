@@ -6459,6 +6459,7 @@ unsigned status_for(const Error& e) {
     if (e.code.starts_with("memory.invalid") || e.code == "memory.review_invalid" ||
         e.code == "memory.invalid_command" || e.code == "memory.invalid_query" ||
         e.code == "memory.invalid_limit" || e.code == "memory.invalid_candidate_limit" ||
+        e.code == "memory.visibility_limit_exceeded" ||
         e.code == "memory.lineage_unknown") return 400;
     if (e.code == "memory.permission_denied") return 403;
     if (e.code == "memory.not_found" || e.code == "memory.review_target_missing" ||
@@ -7002,6 +7003,7 @@ bj::object memory_hit_json(const memory::MemoryHit& hit) {
     out["state"] = memory::memory_effective_state_name(hit.state);
     out["reviewed"] = hit.reviewed;
     out["score"] = memory_score_json(hit.score);
+    out["kind"] = memory::memory_kind_name(hit.kind);
     return out;
 }
 
@@ -7020,6 +7022,7 @@ bj::object memory_stats_json(const memory::MemoryQueryStats& stats) {
     out["rejected_structure"] = stats.rejected_structure;
     out["rejected_retention"] = stats.rejected_retention;
     out["truncated"] = stats.truncated;
+    out["rejected_kind"] = stats.rejected_kind;
     return out;
 }
 
@@ -7077,19 +7080,21 @@ Result<memory::MemoryScope> memory_scope_from_query(std::string_view query,
                                                      cell::TenantId tenant,
                                                      world::WorldId world,
                                                      PrincipalId owner) {
-    const auto persona_text = query_text(query, "persona");
-    if (!persona_text) {
+    const auto persona_q = raw_query_param(query, "persona", 32);
+    if (!persona_q.present) {
         return unexpected(err("memory.invalid_scope", "persona query parameter is required"));
     }
-    const auto persona = PrincipalId::from_string(*persona_text);
+    const auto persona = persona_q.valid ? PrincipalId::from_string(persona_q.value)
+                                         : std::optional<PrincipalId>{};
     if (!persona || persona->is_nil()) {
         return unexpected(err("memory.invalid_scope", "persona must be a non-nil ULID"));
     }
-    const auto session_text = query_text(query, "session");
-    if (!session_text) {
+    const auto session_q = raw_query_param(query, "session", 32);
+    if (!session_q.present) {
         return unexpected(err("memory.invalid_scope", "session query parameter is required"));
     }
-    const auto session = SessionId::from_string(*session_text);
+    const auto session = session_q.valid ? SessionId::from_string(session_q.value)
+                                         : std::optional<SessionId>{};
     if (!session || session->is_nil()) {
         return unexpected(err("memory.invalid_scope", "session must be a non-nil ULID"));
     }
@@ -11046,39 +11051,117 @@ awaitable<http::response<http::string_body>> handle_cell(
 
         memory::MemoryRecallRequest request;
         request.scope = *scope;
-        request.query = cell_http::query_text(query, "q").value_or(std::string{});
-        request.subject = cell_http::query_text(query, "subject");
-        request.predicate = cell_http::query_text(query, "predicate");
-        request.object = cell_http::query_text(query, "object");
-        // F5 ancestor visibility is an explicit server-resolved switch: only 1/true are
-        // accepted, anything else is a validation error rather than a silent fallback.
-        if (const auto ancestors = cell_http::query_text(query, "include_ancestors");
-            ancestors) {
-            if (*ancestors != "1" && *ancestors != "true") {
+        // q/subject/object accept RFC 3986 percent-encoded UTF-8 so long natural-language
+        // queries (>128 bytes) and CJK entity filters are never silently dropped.
+        const auto q = decoded_query_param(query, "q", memory::max_scoped_memory_query * 3);
+        if (q.present) {
+            if (!q.valid) {
+                co_return err_res(400, "validation_failed",
+                                  "q must be non-empty percent-encoded text");
+            }
+            request.query = q.value;
+        }
+        if (const auto subject = decoded_query_param(query, "subject",
+                                                     memory::max_scoped_memory_subject * 3);
+            subject.present) {
+            if (!subject.valid) {
+                co_return err_res(400, "validation_failed", "subject is invalid");
+            }
+            request.subject = subject.value;
+        }
+        if (const auto predicate = raw_query_param(query, "predicate",
+                                                   memory::max_scoped_memory_predicate);
+            predicate.present) {
+            if (!predicate.valid) {
+                co_return err_res(400, "validation_failed", "predicate is invalid");
+            }
+            request.predicate = predicate.value;
+        }
+        if (const auto object = decoded_query_param(query, "object",
+                                                    memory::max_scoped_memory_object * 3);
+            object.present) {
+            if (!object.valid) {
+                co_return err_res(400, "validation_failed", "object is invalid");
+            }
+            request.object = object.value;
+        }
+        if (const auto kind = raw_query_param(query, "kind", 16); kind.present) {
+            if (!kind.valid) {
+                co_return err_res(400, "validation_failed", "kind must be fact, summary or episode");
+            }
+            if (kind.value == "fact") request.kind = memory::MemoryKind::fact;
+            else if (kind.value == "summary") request.kind = memory::MemoryKind::summary;
+            else if (kind.value == "episode") request.kind = memory::MemoryKind::episode;
+            else {
+                co_return err_res(400, "validation_failed", "kind must be fact, summary or episode");
+            }
+        }
+        // Visibility selector: session_scope=exact|lineage|persona is mutually exclusive
+        // with the legacy include_ancestors switch so modes cannot conflict.
+        const auto session_scope_q = raw_query_param(query, "session_scope", 16);
+        const auto ancestors_q = raw_query_param(query, "include_ancestors", 8);
+        if (session_scope_q.present && ancestors_q.present) {
+            co_return err_res(400, "validation_failed",
+                              "session_scope cannot be combined with include_ancestors");
+        }
+        if (session_scope_q.present) {
+            if (!session_scope_q.valid) {
+                co_return err_res(400, "validation_failed",
+                                  "session_scope must be exact, lineage or persona");
+            }
+            if (session_scope_q.value == "exact") {
+                // default exact-session visibility
+            } else if (session_scope_q.value == "lineage") {
+                request.include_ancestors = true;
+            } else if (session_scope_q.value == "persona") {
+                request.include_persona_sessions = true;
+            } else {
+                co_return err_res(400, "validation_failed",
+                                  "session_scope must be exact, lineage or persona");
+            }
+        } else if (ancestors_q.present) {
+            if (!ancestors_q.valid ||
+                (ancestors_q.value != "1" && ancestors_q.value != "true")) {
                 co_return err_res(400, "validation_failed",
                                   "include_ancestors must be 1 or true");
             }
             request.include_ancestors = true;
         }
         const auto valid_at = cell_http::query_u64_checked(query, "valid_at_ms");
-        if (valid_at.present && !valid_at.valid)
+        if (valid_at.present &&
+            (!valid_at.valid ||
+             valid_at.value > static_cast<std::uint64_t>(
+                                  std::numeric_limits<std::int64_t>::max()))) {
             co_return err_res(400, "validation_failed", "valid_at_ms is invalid");
+        }
         if (valid_at.present) request.valid_at_ms = static_cast<std::int64_t>(valid_at.value);
         const auto as_of = cell_http::query_u64_checked(query, "as_of_ms");
-        if (as_of.present && !as_of.valid)
+        if (as_of.present &&
+            (!as_of.valid ||
+             as_of.value > static_cast<std::uint64_t>(
+                               std::numeric_limits<std::int64_t>::max()))) {
             co_return err_res(400, "validation_failed", "as_of_ms is invalid");
+        }
         if (as_of.present) request.as_of_ms = static_cast<std::int64_t>(as_of.value);
         const auto reference = cell_http::query_u64_checked(query, "reference_time_ms");
-        if (reference.present && !reference.valid)
+        if (reference.present &&
+            (!reference.valid ||
+             reference.value > static_cast<std::uint64_t>(
+                                   std::numeric_limits<std::int64_t>::max()))) {
             co_return err_res(400, "validation_failed", "reference_time_ms is invalid");
+        }
         request.reference_time_ms =
             reference.present
                 ? static_cast<std::int64_t>(reference.value)
                 : std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::system_clock::now().time_since_epoch()).count();
         const auto window = cell_http::query_u64_checked(query, "recency_window_ms");
-        if (window.present && !window.valid)
+        if (window.present &&
+            (!window.valid ||
+             window.value > static_cast<std::uint64_t>(
+                                std::numeric_limits<std::int64_t>::max()))) {
             co_return err_res(400, "validation_failed", "recency_window_ms is invalid");
+        }
         if (window.present) request.recency_window_ms = static_cast<std::int64_t>(window.value);
         const auto limit = cell_http::query_u64_checked(query, "limit");
         if (limit.present && (!limit.valid || limit.value == 0 ||
@@ -11095,6 +11178,9 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (candidate_limit.present) {
             request.candidate_limit = static_cast<std::uint32_t>(candidate_limit.value);
         }
+        const char* session_scope_name = request.include_persona_sessions
+                                             ? "persona"
+                                             : (request.include_ancestors ? "lineage" : "exact");
 
         if (seg[5] == "recall") {
             auto result = co_await impl.cell_offload<Result<memory::MemoryRecallResult>>(
@@ -11104,7 +11190,11 @@ awaitable<http::response<http::string_body>> handle_cell(
                 co_return err_res(cell_http::status_for(result->error()),
                                   result->error().code, result->error().message);
             }
-            co_return json_res(200, cell_http::memory_recall_json(*scope, **result));
+            bj::object response = cell_http::memory_recall_json(*scope, **result);
+            if (request.kind) response["kind"] = memory::memory_kind_name(*request.kind);
+            else response["kind"] = nullptr;
+            response["session_scope"] = session_scope_name;
+            co_return json_res(200, std::move(response));
         }
         auto explained = co_await impl.cell_offload<Result<memory::MemoryExplainResult>>(
             [gateway, request]() { return gateway->explain_memory(request); });
@@ -11115,6 +11205,9 @@ awaitable<http::response<http::string_body>> handle_cell(
         }
         bj::object response = cell_http::memory_scope_json(*scope);
         response["state"] = "ok";
+        if (request.kind) response["kind"] = memory::memory_kind_name(*request.kind);
+        else response["kind"] = nullptr;
+        response["session_scope"] = session_scope_name;
         bj::array terms;
         for (const auto& term : (**explained).query_terms) {
             terms.push_back(bj::value{term});

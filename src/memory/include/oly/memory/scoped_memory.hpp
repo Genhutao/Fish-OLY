@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,6 +54,10 @@ inline constexpr std::int64_t default_scoped_memory_recency_window_ms =
     30ll * 24 * 3600 * 1000;
 inline constexpr std::uint32_t max_scoped_memory_result_limit = 64;
 inline constexpr std::uint32_t max_scoped_memory_candidate_limit = 1024;
+// Maximum distinct sessions a single include_persona_sessions recall may span; beyond
+// this the query fails closed with memory.visibility_limit_exceeded rather than
+// silently returning a partial persona pool.
+inline constexpr std::uint32_t max_scoped_memory_persona_sessions = 64;
 // Bounded scope enumeration page sizes (same 64-row ceiling as recall so a page can
 // never carry more content than one recall response).
 inline constexpr std::uint32_t default_scoped_memory_list_limit = 32;
@@ -379,6 +384,13 @@ struct MemoryRecallRequest {
     // a request that sets it without a lineage keeps F3's exact-session visibility.
     bool include_ancestors{false};
     const lineage::Lineage* lineage{nullptr};
+    // Optional hard kind filter applied before scoring and candidate_limit.
+    std::optional<MemoryKind> kind;
+    // Explicit opt-in recall across every session of the same (tenant, world, owner,
+    // persona) privacy boundary. Never crosses owner/persona; mutually exclusive with
+    // include_ancestors/lineage so fork-cutoff segments and flat session pools are never
+    // mixed. Scope.session still names a valid non-nil session for scope identity.
+    bool include_persona_sessions{false};
 };
 
 struct MemoryTermFrequency {
@@ -412,6 +424,7 @@ struct MemoryHit {
     MemoryEffectiveState state{MemoryEffectiveState::active};
     bool reviewed{false};
     MemoryScoreBreakdown score;
+    MemoryKind kind{MemoryKind::fact};
 
     friend bool operator==(const MemoryHit&, const MemoryHit&) = default;
 };
@@ -430,6 +443,7 @@ struct MemoryQueryStats {
     std::uint64_t rejected_structure{};
     std::uint64_t rejected_retention{};
     bool truncated{false};
+    std::uint64_t rejected_kind{};
 
     friend bool operator==(const MemoryQueryStats&, const MemoryQueryStats&) = default;
 };
@@ -518,11 +532,15 @@ ContentId memory_content_digest(std::string_view content);
 Result<std::vector<MemoryTermFrequency>> memory_document_terms(std::string_view text);
 Result<std::vector<std::string>> memory_query_terms(std::string_view text);
 
-// Hard visibility segments. With lineage==nullptr the viewer sees only its exact
-// session (source_seq 1..max). With lineage, viewer must be registered and the
-// result is replay_chain(viewer.session): fork cutoffs and sibling isolation apply.
+// Hard visibility segments. With lineage==nullptr (and include_persona_sessions=false)
+// the viewer sees only its exact session (source_seq 1..max). With lineage, viewer must
+// be registered and the result is replay_chain(viewer.session): fork cutoffs and sibling
+// isolation apply. With include_persona_sessions=true, the caller supplies store-enumerated
+// session ids sorted strictly ascending within (tenant, world, owner, persona); pure
+// validation may pass an empty span.
 Result<std::vector<lineage::Segment>> memory_visibility_segments(
-    const MemoryRecallRequest& request);
+    const MemoryRecallRequest& request,
+    std::span<const SessionId> enumerated_sessions = {});
 
 // Deterministic Q16.16 five-signal scoring for one candidate. Callers apply hard
 // scope/lineage/state/temporal/structure filters before invoking it.

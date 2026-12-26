@@ -654,12 +654,35 @@ struct InMemoryScopedMemoryStore::Impl {
         if (!valid) return unexpected(valid.error());
         auto terms = memory_query_terms(request.query);
         if (!terms) return unexpected(terms.error());
-        auto segments = memory_visibility_segments(request);
-        if (!segments) return unexpected(segments.error());
+        std::vector<lineage::Segment> segments;
+        if (request.include_persona_sessions) {
+            std::set<SessionId> session_set;
+            for (const auto& [meta_scope, ignored] : metas) {
+                (void)ignored;
+                if (meta_scope.tenant == request.scope.tenant &&
+                    meta_scope.world == request.scope.world &&
+                    meta_scope.owner == request.scope.owner &&
+                    meta_scope.persona == request.scope.persona) {
+                    session_set.insert(meta_scope.session);
+                }
+            }
+            if (session_set.size() > max_scoped_memory_persona_sessions) {
+                return unexpected(err("memory.visibility_limit_exceeded",
+                                      "persona session count exceeds recall visibility bound"));
+            }
+            const std::vector<SessionId> ordered(session_set.begin(), session_set.end());
+            auto segs = memory_visibility_segments(request, ordered);
+            if (!segs) return unexpected(segs.error());
+            segments = std::move(*segs);
+        } else {
+            auto segs = memory_visibility_segments(request);
+            if (!segs) return unexpected(segs.error());
+            segments = std::move(*segs);
+        }
 
         Evaluation eval;
         eval.query_terms = *terms;
-        eval.segments = *segments;
+        eval.segments = std::move(segments);
         auto& stats = eval.recall.stats;
         stats.index_version = memory_index_version;
         stats.visible_scopes = static_cast<std::uint32_t>(eval.segments.size());
@@ -676,8 +699,13 @@ struct InMemoryScopedMemoryStore::Impl {
             }
         }
 
-        std::set<RecordKey> scored_keys;
-        bool limit_hit = false;
+        struct PassingCandidate {
+            MemoryScope scope;
+            MemoryId memory;
+            const IndexedDoc* doc;
+        };
+        std::set<RecordKey> seen_keys;
+        std::vector<PassingCandidate> passing;
         for (const auto& segment : eval.segments) {
             MemoryScope scope = request.scope;
             scope.session = segment.session;
@@ -717,12 +745,17 @@ struct InMemoryScopedMemoryStore::Impl {
                 if (doc_it == index.docs.end()) continue;
                 const IndexedDoc& doc = doc_it->second;
                 const RecordKey key{scope, memory};
+                if (!seen_keys.insert(key).second) continue;
                 if (retention_state(scope, memory) != MemoryRetentionState::retained) {
                     ++stats.rejected_retention;
                     continue;
                 }
                 if (doc.view.effective_state != MemoryEffectiveState::active) {
                     ++stats.rejected_hidden;
+                    continue;
+                }
+                if (request.kind && doc.view.revision.kind != *request.kind) {
+                    ++stats.rejected_kind;
                     continue;
                 }
                 const std::uint64_t seq = doc.view.revision.source_seq;
@@ -750,31 +783,45 @@ struct InMemoryScopedMemoryStore::Impl {
                         continue;
                     }
                 }
-                if (scored_keys.contains(key)) continue;
-                if (stats.candidates_considered >= request.candidate_limit) {
-                    limit_hit = true;
-                    break;
-                }
-                ++stats.candidates_considered;
-                scored_keys.insert(key);
-                auto score = score_memory_record(doc.view, request, eval.query_terms);
-                if (!score) return unexpected(score.error());
-                MemoryHit hit;
-                hit.scope = scope;
-                hit.memory = memory;
-                hit.candidate_revision = doc.view.candidate_revision;
-                hit.overlay_revision = doc.view.overlay.revision;
-                hit.overlay_base_revision = doc.view.overlay.base_candidate_revision;
-                hit.content = doc.view.effective_content;
-                hit.effective_importance = doc.view.effective_importance;
-                hit.state = doc.view.effective_state;
-                hit.reviewed = doc.view.reviewed;
-                hit.score = *score;
-                eval.recall.hits.push_back(std::move(hit));
+                passing.push_back(PassingCandidate{scope, memory, &doc});
             }
-            if (limit_hit) break;
         }
-        stats.truncated = limit_hit;
+        // Match the PostgreSQL pre-limit ordering (observed_at_ms DESC, memory_id ASC,
+        // session_id ASC) before applying candidate_limit so reference and PG recall
+        // select the same candidate set under truncation pressure.
+        std::sort(passing.begin(), passing.end(),
+                  [](const PassingCandidate& a, const PassingCandidate& b) {
+                      if (a.doc->view.revision.observed_at_ms !=
+                          b.doc->view.revision.observed_at_ms) {
+                          return a.doc->view.revision.observed_at_ms >
+                                 b.doc->view.revision.observed_at_ms;
+                      }
+                      if (a.memory != b.memory) return a.memory < b.memory;
+                      return a.scope.session < b.scope.session;
+                  });
+        stats.truncated = passing.size() > request.candidate_limit;
+        if (passing.size() > request.candidate_limit) {
+            passing.resize(request.candidate_limit);
+        }
+        stats.candidates_considered = passing.size();
+        for (const auto& item : passing) {
+            const MemoryRecordView& view = item.doc->view;
+            auto score = score_memory_record(view, request, eval.query_terms);
+            if (!score) return unexpected(score.error());
+            MemoryHit hit;
+            hit.scope = item.scope;
+            hit.memory = item.memory;
+            hit.candidate_revision = view.candidate_revision;
+            hit.overlay_revision = view.overlay.revision;
+            hit.overlay_base_revision = view.overlay.base_candidate_revision;
+            hit.content = view.effective_content;
+            hit.effective_importance = view.effective_importance;
+            hit.state = view.effective_state;
+            hit.reviewed = view.reviewed;
+            hit.score = *score;
+            hit.kind = view.revision.kind;
+            eval.recall.hits.push_back(std::move(hit));
+        }
         std::sort(eval.recall.hits.begin(), eval.recall.hits.end(),
                   [](const MemoryHit& a, const MemoryHit& b) {
                       if (a.score.total_q16 != b.score.total_q16) {

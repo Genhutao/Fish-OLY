@@ -893,3 +893,165 @@ TEST_CASE("F3 memory HTTP lists exact scope memories with filters and pagination
         CHECK(jstr(item.at("effective_state")) == "active");
     }
 }
+
+
+namespace {
+std::string pct_encode(std::string_view text) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const unsigned char c : text) {
+        if (((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+             (c >= '0' && c <= '9')) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("F3 memory HTTP recall filters kind, merges persona sessions and decodes UTF-8",
+          "[integration][api][cell][memory]") {
+    auto pg = PgFixture::open();
+    REQUIRE(pg != nullptr);
+    MemoryApiFixture api{*pg};
+
+    const std::string base_q = api.scoped_query(api.persona_a.str(), api.session_a.str());
+
+    const MemoryId m_fact = pg->next_id<MemoryId>();
+    auto b1 = api.put_body(m_fact, pg->next_id<CommandId>(), "阿瓦把铜锁藏在灯塔下",
+                           0, api.session_a.str());
+    b1["kind"] = "fact";
+    b1["importance"] = 0.9;
+    b1["structure"] = bj::object{{"lexicon_version", "v1"},
+                                 {"subject", "阿瓦"},
+                                 {"predicate", "hides"},
+                                 {"object", "铜锁"},
+                                 {"object_type", "entity"}};
+    body_at(api.post(api.memories_path(), b1, "mem-a-reply"), 201);
+
+    const MemoryId m_episode = pg->next_id<MemoryId>();
+    auto b2 = api.put_body(m_episode, pg->next_id<CommandId>(), "铜锁的备用钥匙在钟楼",
+                           0, api.session_b.str());
+    b2["kind"] = "episode";
+    b2["importance"] = 0.7;
+    body_at(api.post(api.memories_path(), b2, "mem-a-reply"), 201);
+
+    const MemoryId m_summary = pg->next_id<MemoryId>();
+    auto b3 = api.put_body(m_summary, pg->next_id<CommandId>(),
+                           "rareword alpha beta summary", 0, api.session_a.str());
+    b3["kind"] = "summary";
+    b3["importance"] = 0.5;
+    body_at(api.post(api.memories_path(), b3, "mem-a-reply"), 201);
+
+    const auto recall_path = api.memories_path("/recall");
+    const auto explain_path = api.memories_path("/explain");
+
+    // Percent-encoded CJK query works and response echoes hit kind + session_scope.
+    const auto cjk = body_at(
+        api.get(recall_path + base_q + "&q=" + pct_encode("铜锁") +
+                    "&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(cjk.at("kind").is_null());
+    CHECK(jstr(cjk.at("session_scope")) == "exact");
+    REQUIRE(cjk.at("hits").as_array().size() == 1);
+    CHECK(jstr(cjk.at("hits").as_array()[0].as_object().at("memory")) == m_fact.str());
+    CHECK(jstr(cjk.at("hits").as_array()[0].as_object().at("kind")) == "fact");
+
+    // A query longer than 128 bytes is never silently truncated to empty.
+    std::string long_q;
+    for (int i = 0; i < 40; ++i) long_q += "rareword%20";
+    long_q += "alpha";
+    REQUIRE(long_q.size() > 128);
+    const auto long_recall = body_at(
+        api.get(recall_path + base_q + "&q=" + long_q + "&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    REQUIRE(long_recall.at("hits").as_array().size() == 1);
+    const auto& long_hit = long_recall.at("hits").as_array()[0].as_object();
+    CHECK(jstr(long_hit.at("memory")) == m_summary.str());
+    CHECK(jstr(long_hit.at("kind")) == "summary");
+    CHECK(long_hit.at("score").as_object().at("lexical_q16").to_number<std::uint64_t>() > 0);
+    const auto long_explain = body_at(
+        api.get(explain_path + base_q + "&q=" + long_q + "&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(jstr(long_explain.at("session_scope")) == "exact");
+    CHECK(long_explain.at("query_terms").as_array().size() == 2);
+    const auto& rejected_kind_json =
+        long_explain.at("recall").at("stats").at("rejected_kind");
+    CHECK(rejected_kind_json.is_number());
+
+    // CJK structured filters via percent-encoding match subject and object.
+    const auto structured = body_at(
+        api.get(recall_path + base_q + "&subject=" + pct_encode("阿瓦") + "&object=" +
+                    pct_encode("铜锁") + "&predicate=hides&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    REQUIRE(structured.at("hits").as_array().size() == 1);
+    CHECK(jstr(structured.at("hits").as_array()[0].as_object().at("memory")) ==
+          m_fact.str());
+
+    // Default exact-session mode excludes session_b even with overlapping terms.
+    const auto default_cross_check = body_at(
+        api.get(recall_path + base_q + "&reference_time_ms=100000", "mem-a-read"), 200);
+    CHECK(default_cross_check.at("hits").as_array().size() == 2);
+
+    // session_scope=persona merges both sessions of the caller-owned persona and can
+    // combine with kind=episode.
+    const auto persona_pool = body_at(
+        api.get(recall_path + base_q + "&session_scope=persona&q=" + pct_encode("铜锁") +
+                    "&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(jstr(persona_pool.at("session_scope")) == "persona");
+    REQUIRE(persona_pool.at("hits").as_array().size() == 2);
+    const auto persona_facts = body_at(
+        api.get(explain_path + base_q +
+                    "&session_scope=persona&kind=episode&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(jstr(persona_facts.at("session_scope")) == "persona");
+    CHECK(jstr(persona_facts.at("kind")) == "episode");
+    const auto& persona_fact_recall = persona_facts.at("recall").as_object();
+    REQUIRE(persona_fact_recall.at("hits").as_array().size() == 1);
+    CHECK(jstr(persona_fact_recall.at("hits").as_array()[0].as_object().at("memory")) ==
+          m_episode.str());
+    CHECK(jstr(persona_fact_recall.at("hits").as_array()[0].as_object().at("session")) ==
+          api.session_b.str());
+
+    // Another owner cannot read owner_a's merged persona pool.
+    const auto foreign_pool = body_at(
+        api.get(recall_path +
+                    api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                     "session_scope=persona") +
+                    "&reference_time_ms=100000",
+                "mem-b-read"),
+        200);
+    CHECK(foreign_pool.at("hits").as_array().empty());
+
+    // session_scope=lineage fails closed when timeline authority is not configured.
+    require_error(api.get(recall_path + base_q + "&session_scope=lineage", "mem-a-read"),
+                  503, "timeline.lineage_unavailable");
+
+    for (const std::string bad : {
+             "kind=", "kind=bogus", "kind=FACT",
+             "session_scope=", "session_scope=all", "session_scope=pool",
+             "session_scope=exact&include_ancestors=1",
+             "include_ancestors=", "include_ancestors=0",
+             "q=", "q=%ZZ", "q=%00",
+             "subject=", "object=", "predicate="}) {
+        require_error(api.get(recall_path + base_q + "&" + bad, "mem-a-read"), 400,
+                      "validation_failed");
+    }
+    // Valid percent-decoding of invalid UTF-8 is rejected by domain validation (400).
+    CHECK(api.get(recall_path + base_q + "&q=%E9%93", "mem-a-read").result_int() == 400);
+    // Empty persona= rejected as 400.
+    require_error(api.get(recall_path + "?persona=&session=" + api.session_a.str(),
+                          "mem-a-read"),
+                  400, "validation_failed");
+}

@@ -1699,37 +1699,12 @@ struct PostgresMemoryStore::Impl {
         std::vector<lineage::Segment> segments;
     };
 
-    struct ScopeFreshness {
-        std::uint64_t watermark{};
+    struct ScopeFreshnessRow {
+        std::uint64_t scope_watermark{};
+        bool has_meta{false};
+        std::uint64_t meta_watermark{};
         std::uint32_t index_version{memory_index_version};
     };
-
-    Result<ScopeFreshness> check_freshness(PGconn* conn, const MemoryScope& scope) {
-        ScopeFreshness freshness;
-        Params params = scope_params(scope);
-        auto rows = execute(conn,
-            "SELECT next_watermark FROM oly_cell.memory_scopes WHERE " + scope_clause(),
-            params);
-        if (!rows) return unexpected(rows.error());
-        if (PQntuples(rows->get()) == 0) {
-            return freshness;
-        }
-        freshness.watermark = u64_at(rows->get(), 0, 0);
-        Params meta_params = scope_params(scope);
-        auto meta = execute(conn,
-            "SELECT index_version, watermark FROM oly_cell.memory_index_meta WHERE " +
-                scope_clause(),
-            meta_params);
-        if (!meta) return unexpected(meta.error());
-        if (PQntuples(meta->get()) != 1) {
-            return unexpected(err("memory.index_stale", "projection metadata is missing"));
-        }
-        freshness.index_version = static_cast<std::uint32_t>(i64_at(meta->get(), 0, 0));
-        if (u64_at(meta->get(), 0, 1) != freshness.watermark) {
-            return unexpected(err("memory.index_stale", "projection watermark is stale"));
-        }
-        return freshness;
-    }
 
     std::string candidate_sql(Params& params, const MemoryScope& scope,
                               const lineage::Segment& segment,
@@ -1783,6 +1758,11 @@ struct PostgresMemoryStore::Impl {
             const int slot = next();
             sql += " AND d.observed_at_ms <= $" + std::to_string(slot);
             params.add_i64(*request.as_of_ms);
+        }
+        if (request.kind) {
+            const int slot = next();
+            sql += " AND d.kind = $" + std::to_string(slot);
+            params.add_i64(static_cast<std::int64_t>(*request.kind));
         }
         if (request.subject) {
             const int slot = next();
@@ -1885,14 +1865,17 @@ struct PostgresMemoryStore::Impl {
         if (!valid) return unexpected(valid.error());
         auto terms = memory_query_terms(request.query);
         if (!terms) return unexpected(terms.error());
-        auto segments = memory_visibility_segments(request);
-        if (!segments) return unexpected(segments.error());
         Evaluation eval;
         eval.terms = *terms;
-        eval.segments = *segments;
-        eval.recall.stats.visible_scopes = static_cast<std::uint32_t>(segments->size());
         eval.recall.stats.query_terms = static_cast<std::uint32_t>(terms->size());
-        if (segments->empty()) return eval;
+        if (!request.include_persona_sessions) {
+            auto segments = memory_visibility_segments(request);
+            if (!segments) return unexpected(segments.error());
+            eval.segments = std::move(*segments);
+            eval.recall.stats.visible_scopes =
+                static_cast<std::uint32_t>(eval.segments.size());
+            if (eval.segments.empty()) return eval;
+        }
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
         auto begun = execute_simple(lease->conn,
@@ -1904,43 +1887,158 @@ struct PostgresMemoryStore::Impl {
             return unexpected(wall.error());
         }
         const std::int64_t retention_now = *wall;
+        const auto fail_tx = [&lease](const oly::Error& e) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(e);
+        };
+
+        // Enumerate persona sessions inside the same snapshot when the explicit
+        // cross-session pool is requested. Bound sessions to fail closed rather than
+        // silently dropping older sessions.
+        if (request.include_persona_sessions) {
+            Params session_params;
+            session_params.add_id(request.scope.tenant);
+            session_params.add_id(request.scope.world);
+            session_params.add_id(request.scope.owner);
+            session_params.add_id(request.scope.persona);
+            session_params.add_u64(
+                static_cast<std::uint64_t>(max_scoped_memory_persona_sessions) + 1);
+            auto session_rows = execute(lease->conn,
+                "SELECT session_id FROM oly_cell.memory_scopes WHERE tenant_id = $1 "
+                "AND world_id = $2 AND owner_id = $3 AND persona_id = $4 "
+                "ORDER BY session_id ASC LIMIT $5",
+                session_params);
+            if (!session_rows) return fail_tx(session_rows.error());
+            const int session_count = PQntuples(session_rows->get());
+            if (session_count >
+                static_cast<int>(max_scoped_memory_persona_sessions)) {
+                return fail_tx(err("memory.visibility_limit_exceeded",
+                                   "persona session count exceeds recall visibility bound"));
+            }
+            std::vector<SessionId> ordered;
+            ordered.reserve(static_cast<std::size_t>(session_count));
+            for (int i = 0; i < session_count; ++i) {
+                auto sid = id_at<SessionId>(session_rows->get(), i, 0);
+                if (!sid) return fail_tx(err("memory.storage_corrupt",
+                                             "enumerated session id is invalid"));
+                ordered.push_back(*sid);
+            }
+            auto segs = memory_visibility_segments(request, ordered);
+            if (!segs) return fail_tx(segs.error());
+            eval.segments = std::move(*segs);
+            eval.recall.stats.visible_scopes =
+                static_cast<std::uint32_t>(eval.segments.size());
+            if (eval.segments.empty()) {
+                auto empty_end = execute_simple(lease->conn, "COMMIT");
+                if (!empty_end) return unexpected(empty_end.error());
+                return eval;
+            }
+        }
+
+        // Batched scope freshness and latest retention policy lookups for all sessions
+        // of (tenant, world, owner, persona): two queries total instead of three per
+        // visible segment. Only segments actually evaluated apply freshness checks so
+        // an unrelated sibling scope's projection never blocks exact/lineage recall.
+        std::map<SessionId, ScopeFreshnessRow> freshness_map;
+        {
+            Params fresh_params;
+            fresh_params.add_id(request.scope.tenant);
+            fresh_params.add_id(request.scope.world);
+            fresh_params.add_id(request.scope.owner);
+            fresh_params.add_id(request.scope.persona);
+            auto fresh_rows = execute(lease->conn,
+                "SELECT s.session_id, s.next_watermark, m.watermark, m.index_version "
+                "FROM oly_cell.memory_scopes s LEFT JOIN oly_cell.memory_index_meta m "
+                "ON m.tenant_id = s.tenant_id AND m.world_id = s.world_id "
+                "AND m.owner_id = s.owner_id AND m.persona_id = s.persona_id "
+                "AND m.session_id = s.session_id "
+                "WHERE s.tenant_id = $1 AND s.world_id = $2 AND s.owner_id = $3 "
+                "AND s.persona_id = $4",
+                fresh_params);
+            if (!fresh_rows) return fail_tx(fresh_rows.error());
+            const int n = PQntuples(fresh_rows->get());
+            for (int i = 0; i < n; ++i) {
+                auto sid = id_at<SessionId>(fresh_rows->get(), i, 0);
+                if (!sid) return fail_tx(err("memory.storage_corrupt",
+                                             "freshness session id is invalid"));
+                ScopeFreshnessRow row;
+                row.scope_watermark = u64_at(fresh_rows->get(), i, 1);
+                row.has_meta = !null_at(fresh_rows->get(), i, 2);
+                if (row.has_meta) {
+                    row.meta_watermark = u64_at(fresh_rows->get(), i, 2);
+                    row.index_version =
+                        static_cast<std::uint32_t>(i64_at(fresh_rows->get(), i, 3));
+                }
+                freshness_map.insert_or_assign(*sid, row);
+            }
+        }
+        std::map<SessionId, std::int64_t> retention_map;
+        {
+            Params ret_params;
+            ret_params.add_id(request.scope.tenant);
+            ret_params.add_id(request.scope.world);
+            ret_params.add_id(request.scope.owner);
+            ret_params.add_id(request.scope.persona);
+            auto ret_rows = execute(lease->conn,
+                "SELECT DISTINCT ON (session_id) session_id, retention_ms "
+                "FROM oly_cell.memory_scope_retention_policies "
+                "WHERE tenant_id = $1 AND world_id = $2 AND owner_id = $3 "
+                "AND persona_id = $4 ORDER BY session_id ASC, revision DESC",
+                ret_params);
+            if (!ret_rows) return fail_tx(ret_rows.error());
+            const int n = PQntuples(ret_rows->get());
+            for (int i = 0; i < n; ++i) {
+                auto sid = id_at<SessionId>(ret_rows->get(), i, 0);
+                if (!sid) return fail_tx(err("memory.storage_corrupt",
+                                             "retention policy session id is invalid"));
+                retention_map.insert_or_assign(*sid, i64_at(ret_rows->get(), i, 1));
+            }
+        }
+
         std::vector<MemoryRecordView> candidates;
         std::uint32_t index_version = memory_index_version;
         std::uint64_t max_watermark = 0;
         bool truncated = false;
-        for (const auto& segment : *segments) {
+        for (const auto& segment : eval.segments) {
             MemoryScope scope = request.scope;
             scope.session = segment.session;
-            auto freshness = check_freshness(lease->conn, scope);
-            if (!freshness) {
-                (void)cleanup_failed(lease->conn);
-                return unexpected(freshness.error());
+            std::uint64_t segment_watermark = 0;
+            std::uint32_t segment_index_version = memory_index_version;
+            const auto fresh_it = freshness_map.find(segment.session);
+            if (fresh_it != freshness_map.end()) {
+                const ScopeFreshnessRow& row = fresh_it->second;
+                if (!row.has_meta) {
+                    return fail_tx(err("memory.index_stale",
+                                       "projection metadata is missing"));
+                }
+                if (row.meta_watermark != row.scope_watermark) {
+                    return fail_tx(err("memory.index_stale",
+                                       "projection watermark is stale"));
+                }
+                segment_watermark = row.scope_watermark;
+                segment_index_version = row.index_version;
             }
-            max_watermark = std::max(max_watermark, freshness->watermark);
-            index_version = std::max(index_version, freshness->index_version);
-            auto retention_ms = latest_retention_ms(lease->conn, scope);
-            if (!retention_ms) {
-                (void)cleanup_failed(lease->conn);
-                return unexpected(retention_ms.error());
-            }
+            max_watermark = std::max(max_watermark, segment_watermark);
+            index_version = std::max(index_version, segment_index_version);
+            std::int64_t retention_ms = 0;
+            const auto ret_it = retention_map.find(segment.session);
+            if (ret_it != retention_map.end()) retention_ms = ret_it->second;
             Params params;
             const std::uint32_t row_limit = request.candidate_limit + 1;
             const std::string sql =
-                candidate_sql(params, scope, segment, request, *terms, row_limit,
-                              *retention_ms, retention_now);
+                candidate_sql(params, scope, segment, request, eval.terms, row_limit,
+                              retention_ms, retention_now);
             auto rows = execute(lease->conn, sql, params);
-            if (!rows) {
-                (void)cleanup_failed(lease->conn);
-                return unexpected(rows.error());
-            }
+            if (!rows) return fail_tx(rows.error());
             const int count = PQntuples(rows->get());
             const int used = std::min<int>(count, static_cast<int>(request.candidate_limit));
             if (count > used) truncated = true;
             for (int row = 0; row < used; ++row) {
                 auto view = candidate_view(rows->get(), row, request.scope);
-                if (!view) {
-                    (void)cleanup_failed(lease->conn);
-                    return unexpected(view.error());
+                if (!view) return fail_tx(view.error());
+                if (request.kind && view->revision.kind != *request.kind) {
+                    return fail_tx(err("memory.storage_corrupt",
+                                       "candidate kind disagrees with filter"));
                 }
                 candidates.push_back(std::move(*view));
             }
@@ -1974,6 +2072,7 @@ struct PostgresMemoryStore::Impl {
             hit.state = candidate.effective_state;
             hit.reviewed = candidate.reviewed;
             hit.score = *score;
+            hit.kind = candidate.revision.kind;
             hits.push_back(std::move(hit));
         }
         std::sort(hits.begin(), hits.end(), [](const MemoryHit& a, const MemoryHit& b) {

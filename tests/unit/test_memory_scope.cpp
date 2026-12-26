@@ -1348,3 +1348,141 @@ TEST_CASE("Memory list merges caller-owned scopes with composite keyset cursors"
     CHECK_FALSE(r.has_value());
     CHECK(r.error().code == "memory.invalid_scope");
 }
+
+
+TEST_CASE("F3 recall filters kind, merges persona sessions and caps candidates by recency",
+          "[memory_scope]") {
+    InMemoryScopedMemoryStore store;
+    const MemoryScope s1 = make_scope(1, 2, 10, 4, 5);
+    MemoryScope s2 = s1;
+    s2.session = test_id<SessionId>(3, 11);
+    MemoryScope other_persona = s1;
+    other_persona.persona = test_id<PrincipalId>(2, 99);
+    other_persona.session = test_id<SessionId>(3, 12);
+    MemoryScope other_owner = s1;
+    other_owner.owner = test_id<PrincipalId>(1, 77);
+    other_owner.session = test_id<SessionId>(3, 13);
+
+    const MemoryId m_low = test_id<MemoryId>(40, 1);
+    const MemoryId m_high = test_id<MemoryId>(40, 9);
+    const MemoryId m_s2 = test_id<MemoryId>(40, 5);
+    const MemoryId m_op = test_id<MemoryId>(40, 20);
+    const MemoryId m_oo = test_id<MemoryId>(40, 21);
+
+    struct Seed {
+        MemoryScope scope;
+        MemoryId memory;
+        MemoryKind kind;
+        std::int64_t observed;
+        double importance;
+        unsigned char nonce;
+        std::string content;
+    };
+    const std::vector<Seed> seeds = {
+        {s1, m_low, MemoryKind::fact, 1000, 0.4, 1, "copper lock low"},
+        {s1, m_high, MemoryKind::episode, 2000, 0.8, 2, "copper lock high"},
+        {s2, m_s2, MemoryKind::fact, 1500, 0.6, 3, "copper lock other session"},
+        {other_persona, m_op, MemoryKind::fact, 3000, 0.5, 4, "copper lock foreign persona"},
+        {other_owner, m_oo, MemoryKind::fact, 3000, 0.5, 5, "copper lock foreign owner"},
+    };
+    for (const auto& seed : seeds) {
+        auto req = put_request(seed.scope, seed.memory, 0, seed.content, seed.nonce, 1,
+                               seed.observed);
+        req.input.kind = seed.kind;
+        req.input.importance = seed.importance;
+        req.digest = digest_memory_put_revision(req).value();
+        REQUIRE(store.put_revision(req).has_value());
+    }
+
+    MemoryRecallRequest q;
+    q.scope = s1;
+    q.query = "copper lock";
+    q.reference_time_ms = 10000;
+    const auto exact = store.recall(q);
+    REQUIRE(exact.has_value());
+    REQUIRE(exact->hits.size() == 2);
+    CHECK(exact->hits[0].memory == m_high);
+    CHECK(exact->hits[1].memory == m_low);
+    CHECK(exact->hits[0].kind == MemoryKind::episode);
+    CHECK(exact->hits[1].kind == MemoryKind::fact);
+    CHECK(exact->stats.visible_scopes == 1);
+
+    auto kind_q = q;
+    kind_q.kind = MemoryKind::fact;
+    const auto facts = store.recall(kind_q);
+    REQUIRE(facts.has_value());
+    REQUIRE(facts->hits.size() == 1);
+    CHECK(facts->hits[0].memory == m_low);
+    const auto facts_explain = store.explain(kind_q);
+    REQUIRE(facts_explain.has_value());
+    CHECK(facts_explain->recall == *facts);
+    CHECK(facts_explain->recall.stats.rejected_kind == 1);
+    CHECK(facts_explain->recall.stats.candidates_considered == 1);
+
+    auto merged = q;
+    merged.include_persona_sessions = true;
+    const auto cross = store.recall(merged);
+    REQUIRE(cross.has_value());
+    REQUIRE(cross->hits.size() == 3);
+    CHECK(cross->hits[0].memory == m_high);
+    CHECK(cross->hits[1].memory == m_s2);
+    CHECK(cross->hits[2].memory == m_low);
+    CHECK(cross->stats.visible_scopes == 2);
+    for (const auto& hit : cross->hits) {
+        CHECK(hit.scope.owner == s1.owner);
+        CHECK(hit.scope.persona == s1.persona);
+        CHECK(hit.memory != m_op);
+        CHECK(hit.memory != m_oo);
+    }
+    const auto cross_explain = store.explain(merged);
+    REQUIRE(cross_explain.has_value());
+    REQUIRE(cross_explain->visibility.size() == 2);
+    CHECK(cross_explain->visibility[0].session == s1.session);
+    CHECK(cross_explain->visibility[1].session == s2.session);
+
+    merged.kind = MemoryKind::fact;
+    const auto cross_facts = store.recall(merged);
+    REQUIRE(cross_facts.has_value());
+    REQUIRE(cross_facts->hits.size() == 2);
+    CHECK(cross_facts->hits[0].memory == m_s2);
+    CHECK(cross_facts->hits[1].memory == m_low);
+
+    // Pre-limit candidate ordering is observed_at_ms DESC, not MemoryId ASC: m_low has
+    // the smaller MemoryId but m_high is more recent and must win candidate_limit=1.
+    auto capped = q;
+    capped.include_persona_sessions = true;
+    capped.candidate_limit = 1;
+    capped.limit = 1;
+    const auto cap_result = store.recall(capped);
+    REQUIRE(cap_result.has_value());
+    REQUIRE(cap_result->hits.size() == 1);
+    CHECK(cap_result->hits[0].memory == m_high);
+    CHECK(cap_result->stats.candidates_considered == 1);
+    CHECK(cap_result->stats.truncated);
+
+    // Invalid enum kind and mutually exclusive visibility modes fail closed.
+    auto bad_kind = q;
+    bad_kind.kind = static_cast<MemoryKind>(99);
+    CHECK(validate_memory_recall_request(bad_kind).error().code == "memory.invalid_kind");
+    auto conflict = merged;
+    conflict.kind.reset();
+    conflict.include_ancestors = true;
+    auto rejected = store.recall(conflict);
+    REQUIRE_FALSE(rejected.has_value());
+    CHECK(rejected.error().code == "memory.invalid_query");
+
+    // Visibility bound: 65 distinct sessions of the same owner/persona exceed 64.
+    InMemoryScopedMemoryStore bounded;
+    for (unsigned char i = 1; i <= max_scoped_memory_persona_sessions + 1; ++i) {
+        MemoryScope s = make_scope(5, 6, i, 4, 9);
+        auto req = put_request(s, test_id<MemoryId>(41, i), 0, "copper", i, 1, 1000);
+        REQUIRE(bounded.put_revision(req).has_value());
+    }
+    MemoryRecallRequest wide;
+    wide.scope = make_scope(5, 6, 1, 4, 9);
+    wide.query = "copper";
+    wide.include_persona_sessions = true;
+    const auto overflow = bounded.recall(wide);
+    REQUIRE_FALSE(overflow.has_value());
+    CHECK(overflow.error().code == "memory.visibility_limit_exceeded");
+}

@@ -1200,3 +1200,130 @@ TEST_CASE("Memory PG merges caller-owned scopes with composite keyset cursors",
     CHECK_FALSE(rejected.has_value());
     CHECK(rejected.error().code == "memory.invalid_query");
 }
+
+
+TEST_CASE("F3 PostgreSQL recall kind filter, persona session pool and reference parity",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+    memory::InMemoryScopedMemoryStore reference{[]() { return std::int64_t{1000}; }};
+
+    const MemoryScope base = harness.scope();
+    MemoryScope s2 = base;
+    s2.session = harness.new_session();
+    MemoryScope other_persona = base;
+    other_persona.persona = harness.new_principal();
+    other_persona.session = harness.new_session();
+    MemoryScope other_owner = base;
+    other_owner.owner = harness.new_principal();
+    other_owner.session = harness.new_session();
+
+    struct Item {
+        MemoryScope scope;
+        memory::MemoryKind kind;
+        std::int64_t observed;
+        double importance;
+        std::string content;
+    };
+    const std::vector<Item> items = {
+        {base, memory::MemoryKind::fact, 1000, 0.6, "copper lock alpha"},
+        {base, memory::MemoryKind::episode, 2000, 0.6, "copper lock beta"},
+        {base, memory::MemoryKind::summary, 1500, 0.7, "copper lock gamma"},
+        {s2, memory::MemoryKind::fact, 1800, 0.6, "copper lock delta"},
+        {s2, memory::MemoryKind::fact, 500, 0.9, "older copper lock epsilon"},
+        {other_persona, memory::MemoryKind::fact, 3000, 1.0, "copper lock foreign persona"},
+        {other_owner, memory::MemoryKind::fact, 3500, 1.0, "copper lock foreign owner"},
+    };
+    for (const auto& item : items) {
+        auto req = harness.put(item.scope, harness.new_memory(), 0, item.content, 1,
+                               item.observed);
+        req.input.kind = item.kind;
+        req.input.importance = item.importance;
+        req.digest = memory::digest_memory_put_revision(req).value();
+        require_ok(harness.store->put_revision(req), "pg seed");
+        require_ok(reference.put_revision(req), "reference seed");
+    }
+
+    auto compare_recall = [&](memory::MemoryRecallRequest request,
+                              std::size_t expected_hits) {
+        auto pg = harness.store->recall(request);
+        auto ref = reference.recall(request);
+        require_ok(pg, "pg recall");
+        require_ok(ref, "ref recall");
+        CHECK(pg->hits == ref->hits);
+        CHECK(pg->stats.truncated == ref->stats.truncated);
+        CHECK(pg->stats.candidates_considered == ref->stats.candidates_considered);
+        CHECK(pg->stats.visible_scopes == ref->stats.visible_scopes);
+        CHECK(pg->hits.size() == expected_hits);
+        auto explained = harness.store->explain(request);
+        require_ok(explained, "pg explain");
+        CHECK(explained->recall == *pg);
+        auto ref_explained = reference.explain(request);
+        require_ok(ref_explained, "ref explain");
+        REQUIRE(explained->visibility.size() == ref_explained->visibility.size());
+        for (std::size_t i = 0; i < explained->visibility.size(); ++i) {
+            CHECK(explained->visibility[i].session ==
+                  ref_explained->visibility[i].session);
+            CHECK(explained->visibility[i].from_seq ==
+                  ref_explained->visibility[i].from_seq);
+            CHECK(explained->visibility[i].to_seq ==
+                  ref_explained->visibility[i].to_seq);
+        }
+        return pg->hits;
+    };
+
+    MemoryRecallRequest q = harness.query(base, "copper lock");
+    q.reference_time_ms = 10000;
+    compare_recall(q, 3);
+
+    q.kind = memory::MemoryKind::fact;
+    auto fact_hits = compare_recall(q, 1);
+    CHECK(fact_hits[0].kind == memory::MemoryKind::fact);
+    q.kind.reset();
+
+    q.include_persona_sessions = true;
+    auto cross_hits = compare_recall(q, 5);
+    for (const auto& hit : cross_hits) {
+        CHECK(hit.scope.owner == base.owner);
+        CHECK(hit.scope.persona == base.persona);
+        CHECK((hit.scope.session == base.session || hit.scope.session == s2.session));
+    }
+
+    // Small candidate_limit under cross-session pool: reference and PG must select the
+    // exact same top observed_at candidates before scoring.
+    q.candidate_limit = 2;
+    q.limit = 2;
+    auto capped_hits = compare_recall(q, 2);
+    REQUIRE(capped_hits.size() == 2);
+    bool found_beta = false;
+    for (const auto& hit : capped_hits) {
+        if (hit.content == "copper lock beta") found_beta = true;
+    }
+    CHECK(found_beta);
+
+    // Other persona with persona pool never sees base's sessions.
+    auto foreign_q = harness.query(other_persona, "copper lock");
+    foreign_q.reference_time_ms = 10000;
+    foreign_q.include_persona_sessions = true;
+    auto foreign = harness.store->recall(foreign_q);
+    require_ok(foreign, "foreign persona pool");
+    REQUIRE(foreign->hits.size() == 1);
+    CHECK(foreign->hits[0].scope.owner == other_persona.owner);
+    CHECK(foreign->hits[0].scope.persona == other_persona.persona);
+
+    // Session pool bound fails closed on PG above 64 sessions.
+    const MemoryScope overflow_base = harness.scope();
+    for (unsigned int i = 0; i <= memory::max_scoped_memory_persona_sessions; ++i) {
+        MemoryScope s = overflow_base;
+        s.session = harness.new_session();
+        auto req = harness.put(s, harness.new_memory(), 0, "bounded token", 1, 1000);
+        require_ok(harness.store->put_revision(req), "overflow seed");
+    }
+    auto overflow_q = harness.query(overflow_base, "bounded");
+    overflow_q.include_persona_sessions = true;
+    const auto overflow = harness.store->recall(overflow_q);
+    REQUIRE_FALSE(overflow.has_value());
+    CHECK(overflow.error().code == "memory.visibility_limit_exceeded");
+}

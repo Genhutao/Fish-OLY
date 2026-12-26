@@ -212,6 +212,11 @@ Result<memory::MemoryRecallResult> recall_memory(
     if (!options.memory_store) {
         return unexpected(err("memory.unavailable", "memory service is not configured"));
     }
+    // Validate before resolving lineage so an illegal visibility combination
+    // (include_ancestors + include_persona_sessions) fails with memory.invalid_query
+    // rather than depending on timeline configuration.
+    auto valid = memory::validate_memory_recall_request(request);
+    if (!valid) return unexpected(valid.error());
     // include_ancestors is an explicit server-resolved switch: the client never supplies a
     // visible-session list. Without a timeline authority this fails closed instead of
     // silently falling back to exact-session isolation.
@@ -232,6 +237,8 @@ Result<memory::MemoryExplainResult> explain_memory(
     if (!options.memory_store) {
         return unexpected(err("memory.unavailable", "memory service is not configured"));
     }
+    auto valid = memory::validate_memory_recall_request(request);
+    if (!valid) return unexpected(valid.error());
     if (!request.include_ancestors) return options.memory_store->explain(request);
     auto graph = timeline_lineage(
         options, timeline::TimelineScope{request.scope.tenant, request.scope.world},

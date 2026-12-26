@@ -787,6 +787,14 @@ Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) 
         request.recency_window_ms > max_scoped_memory_decay_half_life_ms) {
         return unexpected(err("memory.invalid_query", "recency_window_ms out of range"));
     }
+    if (request.kind && !valid_kind(*request.kind)) {
+        return unexpected(err("memory.invalid_kind", "unsupported memory kind filter"));
+    }
+    if (request.include_persona_sessions &&
+        (request.include_ancestors || request.lineage != nullptr)) {
+        return unexpected(err("memory.invalid_query",
+                              "include_persona_sessions cannot combine with include_ancestors"));
+    }
     if (request.limit == 0 || request.limit > max_scoped_memory_result_limit) {
         return unexpected(err("memory.invalid_limit", "limit must be 1..64"));
     }
@@ -943,9 +951,30 @@ Result<std::vector<std::string>> memory_query_terms(std::string_view text) {
 }
 
 Result<std::vector<lineage::Segment>> memory_visibility_segments(
-    const MemoryRecallRequest& request) {
+    const MemoryRecallRequest& request, std::span<const SessionId> enumerated_sessions) {
     auto scope = validate_memory_scope(request.scope);
     if (!scope) return unexpected(scope.error());
+    if (request.include_persona_sessions) {
+        if (request.include_ancestors || request.lineage != nullptr) {
+            return unexpected(err("memory.invalid_query",
+                                  "persona session visibility cannot use lineage"));
+        }
+        std::vector<lineage::Segment> out;
+        out.reserve(enumerated_sessions.size());
+        std::optional<SessionId> previous;
+        for (const auto session : enumerated_sessions) {
+            if (session.is_nil() || (previous && !(previous.value() < session))) {
+                return unexpected(err("memory.invalid_query",
+                                      "enumerated sessions must be non-nil, sorted and unique"));
+            }
+            previous = session;
+            out.push_back(lineage::Segment{
+                session, std::uint64_t{1},
+                static_cast<std::uint64_t>(
+                    std::numeric_limits<std::int64_t>::max())});
+        }
+        return out;
+    }
     if (request.lineage == nullptr) {
         // The PostgreSQL projection stores source positions in bigint. Use the largest
         // representable signed value so a default exact-session visibility segment is
