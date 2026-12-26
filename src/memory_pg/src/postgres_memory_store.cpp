@@ -2452,6 +2452,439 @@ struct PostgresMemoryStore::Impl {
         return result;
     }
 
+    static constexpr const char* context_columns =
+        "tenant_id, world_id, context_id, binding_key, policy_digest, context_digest, "
+        "session_id, turn_seq, requester_id, recall_mode, origin, policy_label, "
+        "query_text, item_count, created_at_ms, expires_at_ms";
+    static constexpr const char* context_item_columns =
+        "ordinal, owner_id, persona_id, session_id, memory_id, candidate_revision, "
+        "overlay_revision, share_grant_id, content, score_total_q16, "
+        "score_base_total_q16, score_vector_q16, score_rrf_q16";
+
+    static std::optional<ContentId> context_digest_at(PGresult* r, int row, int col) {
+        const auto b = bytea_at(r, row, col);
+        if (b.size() != 32) return std::nullopt;
+        ContentId out{};
+        std::copy(b.begin(), b.end(), out.bytes.begin());
+        return out;
+    }
+
+    Result<MemoryContextHeader> context_header_from_row(PGresult* r, int row) {
+        MemoryContextHeader h;
+        const auto tid = id_at<cell::TenantId>(r, row, 0);
+        const auto wid = id_at<world::WorldId>(r, row, 1);
+        const auto cid = id_at<MemoryContextId>(r, row, 2);
+        const auto sid = id_at<SessionId>(r, row, 6);
+        const auto req = id_at<PrincipalId>(r, row, 8);
+        const auto bk = context_digest_at(r, row, 3);
+        const auto pd = context_digest_at(r, row, 4);
+        const auto cd = context_digest_at(r, row, 5);
+        if (!tid || !wid || !cid || !sid || !req || !bk || !pd || !cd || tid->is_nil() ||
+            wid->is_nil() || cid->is_nil() || sid->is_nil() || req->is_nil()) {
+            return unexpected(err("memory.storage_corrupt", "context header ids invalid"));
+        }
+        h.tenant = *tid;
+        h.world = *wid;
+        h.context_id = *cid;
+        h.binding_key = *bk;
+        h.policy_digest = *pd;
+        h.context_digest = *cd;
+        h.session = *sid;
+        h.turn_seq = u64_at(r, row, 7);
+        h.requester = *req;
+        const auto mode = i64_at(r, row, 9);
+        if (mode == 1) h.mode = MemoryRecallMode::lexical;
+        else if (mode == 2) h.mode = MemoryRecallMode::hybrid;
+        else if (mode == 3) h.mode = MemoryRecallMode::vector;
+        else return unexpected(err("memory.storage_corrupt", "context recall_mode invalid"));
+        const auto origin = i64_at(r, row, 10);
+        if (origin == 1) h.origin = MemoryContextOrigin::explicit_request;
+        else if (origin == 2) h.origin = MemoryContextOrigin::autonomy;
+        else return unexpected(err("memory.storage_corrupt", "context origin invalid"));
+        h.policy_label = text_at(r, row, 11);
+        h.query = text_at(r, row, 12);
+        h.item_count = static_cast<std::uint32_t>(u64_at(r, row, 13));
+        h.created_at_ms = i64_at(r, row, 14);
+        h.expires_at_ms = i64_at(r, row, 15);
+        if (h.item_count > max_memory_context_items || h.expires_at_ms <= h.created_at_ms) {
+            return unexpected(err("memory.storage_corrupt", "context bounds invalid"));
+        }
+        return h;
+    }
+
+    Result<std::vector<MemoryContextItem>> context_items_from_db(
+        PGconn* conn, const MemoryContextHeader& header) {
+        Params params;
+        params.add_id(header.tenant);
+        params.add_id(header.world);
+        params.add_id(header.context_id);
+        auto rows = execute(conn,
+            std::string{"SELECT "} + context_item_columns +
+            " FROM oly_cell.memory_context_items WHERE tenant_id = $1 AND world_id = $2 "
+            "AND context_id = $3 ORDER BY ordinal ASC",
+            params, "context.items");
+        if (!rows) return unexpected(rows.error());
+        PGresult* r = rows->get();
+        const int n = PQntuples(r);
+        if (n != static_cast<int>(header.item_count)) {
+            return unexpected(err("memory.storage_corrupt",
+                                  "context item count mismatch with header"));
+        }
+        std::vector<MemoryContextItem> items;
+        items.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            if (i64_at(r, i, 0) != i) {
+                return unexpected(err("memory.storage_corrupt",
+                                      "context ordinal sequence corrupt"));
+            }
+            const auto owner = id_at<PrincipalId>(r, i, 1);
+            const auto persona = id_at<PrincipalId>(r, i, 2);
+            const auto session = id_at<SessionId>(r, i, 3);
+            const auto mid = id_at<MemoryId>(r, i, 4);
+            if (!owner || !persona || !session || !mid || owner->is_nil() ||
+                persona->is_nil() || session->is_nil() || mid->is_nil()) {
+                return unexpected(err("memory.storage_corrupt", "context item id invalid"));
+            }
+            MemoryContextItem item;
+            item.ordinal = static_cast<std::uint32_t>(i);
+            item.scope = MemoryScope{header.tenant, header.world, *owner, *persona, *session};
+            item.memory = *mid;
+            item.candidate_revision = u64_at(r, i, 5);
+            item.overlay_revision = u64_at(r, i, 6);
+            if (!null_at(r, i, 7)) {
+                auto sg = id_at<MemoryShareId>(r, i, 7);
+                if (!sg || sg->is_nil()) {
+                    return unexpected(err("memory.storage_corrupt", "item share id invalid"));
+                }
+                item.share_grant = *sg;
+            }
+            item.content = text_at(r, i, 8);
+            if (item.content.empty()) {
+                return unexpected(err("memory.storage_corrupt", "context content empty"));
+            }
+            item.score.total_q16 = static_cast<std::uint32_t>(u64_at(r, i, 9));
+            item.score.base_total_q16 = static_cast<std::uint32_t>(u64_at(r, i, 10));
+            item.score.vector_q16 = static_cast<std::uint32_t>(u64_at(r, i, 11));
+            item.score.rrf_q16 = static_cast<std::uint32_t>(u64_at(r, i, 12));
+            items.push_back(std::move(item));
+        }
+        return items;
+    }
+
+    Result<MemoryContextView> context_view_in_snapshot(PGconn* conn,
+                                                       MemoryContextHeader header,
+                                                       std::int64_t now_ms,
+                                                       PrincipalId requester,
+                                                       bool replayed) {
+        if (requester.is_nil() || requester != header.requester) {
+            return unexpected(err("memory.permission_denied",
+                                  "context belongs to a different requester"));
+        }
+        if (now_ms >= header.expires_at_ms) {
+            return unexpected(err("memory.context_expired",
+                                  "pinned memory context has expired"));
+        }
+        auto items = context_items_from_db(conn, header);
+        if (!items) return unexpected(items.error());
+        MemoryContextView out;
+        out.header = header;
+        out.pinned_item_count = header.item_count;
+        out.wall_ms = now_ms;
+        out.replayed = replayed;
+        out.items.reserve(items->size());
+        for (const auto& item : *items) {
+            // AuthorizedNow: cross-owner items must still pass the exact capability.
+            if (item.scope.owner != requester) {
+                if (!item.share_grant) {
+                    return unexpected(err("memory.permission_denied",
+                                          "cross-owner context item lacks share grant"));
+                }
+                auto share = load_active_share(conn, header.tenant, header.world,
+                                               item.scope.owner, requester,
+                                               *item.share_grant,
+                                               memory_share_perm_recall, now_ms);
+                if (!share ||
+                    !memory_share_covers_scope(*share, item.scope,
+                                               memory_share_perm_recall, now_ms)) {
+                    return unexpected(err("memory.permission_denied",
+                                          "cross-owner share grant no longer authorizes replay"));
+                }
+            }
+            // VisibleNow: forgotten, retention-expired, deleted or non-active items are
+            // suppressed and counted rather than served from the pinned bytes.
+            Params lp;
+            lp.add_id(item.scope.tenant);
+            lp.add_id(item.scope.world);
+            lp.add_id(item.scope.owner);
+            lp.add_id(item.scope.persona);
+            lp.add_id(item.scope.session);
+            lp.add_id(item.memory);
+            lp.add_u64(item.candidate_revision);
+            lp.add_i64(now_ms);
+            auto alive = execute(conn,
+                "SELECT (h.effective_state = 'active' AND NOT h.overlay_deleted "
+                "AND NOT EXISTS (SELECT 1 FROM oly_cell.memory_forgets f "
+                "WHERE f.tenant_id=h.tenant_id AND f.world_id=h.world_id "
+                "AND f.owner_id=h.owner_id AND f.persona_id=h.persona_id "
+                "AND f.session_id=h.session_id AND f.memory_id=h.memory_id) "
+                "AND EXISTS (SELECT 1 FROM oly_cell.memory_revisions r WHERE "
+                "r.tenant_id=h.tenant_id AND r.world_id=h.world_id "
+                "AND r.owner_id=h.owner_id AND r.persona_id=h.persona_id "
+                "AND r.session_id=h.session_id AND r.memory_id=h.memory_id "
+                "AND r.revision=$7 AND (COALESCE((SELECT p.retention_ms FROM "
+                "oly_cell.memory_scope_retention_policies p WHERE "
+                "p.tenant_id=r.tenant_id AND p.world_id=r.world_id "
+                "AND p.owner_id=r.owner_id AND p.persona_id=r.persona_id "
+                "AND p.session_id=r.session_id ORDER BY p.revision DESC LIMIT 1),0)=0 "
+                "OR r.recorded_at_ms + COALESCE((SELECT p.retention_ms FROM "
+                "oly_cell.memory_scope_retention_policies p WHERE "
+                "p.tenant_id=r.tenant_id AND p.world_id=r.world_id "
+                "AND p.owner_id=r.owner_id AND p.persona_id=r.persona_id "
+                "AND p.session_id=r.session_id ORDER BY p.revision DESC LIMIT 1),0) > $8))) "
+                "AS alive FROM oly_cell.memory_heads h WHERE h.tenant_id=$1 "
+                "AND h.world_id=$2 AND h.owner_id=$3 AND h.persona_id=$4 "
+                "AND h.session_id=$5 AND h.memory_id=$6",
+                lp, "context.liveness");
+            if (!alive) return unexpected(alive.error());
+            if (PQntuples(alive->get()) != 1 || !bool_at(alive->get(), 0, 0)) {
+                ++out.redacted_count;
+                continue;
+            }
+            out.items.push_back(item);
+        }
+        return out;
+    }
+
+    Result<MemoryContextView> read_context_after_pin(
+        const cell::TenantId& tenant, const world::WorldId& world,
+        const MemoryContextId& context_id, PrincipalId requester, bool replayed) {
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        ReadTxGuard read_tx{lease->conn, false};
+        auto b = execute_simple(lease->conn, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        if (!b) return unexpected(b.error());
+        read_tx.active = true;
+        auto wall = current_wall_ms(lease->conn);
+        if (!wall) return unexpected(wall.error());
+        Params params;
+        params.add_id(tenant);
+        params.add_id(world);
+        params.add_id(context_id);
+        auto rows = execute(lease->conn,
+            std::string{"SELECT "} + context_columns +
+            " FROM oly_cell.memory_contexts WHERE tenant_id = $1 AND world_id = $2 "
+            "AND context_id = $3",
+            params, "context.get");
+        if (!rows) return unexpected(rows.error());
+        if (PQntuples(rows->get()) != 1) {
+            return unexpected(err("memory.context_not_found", "pinned memory context not found"));
+        }
+        auto header = context_header_from_row(rows->get(), 0);
+        if (!header) return unexpected(header.error());
+        auto view = context_view_in_snapshot(lease->conn, std::move(*header), *wall,
+                                             requester, replayed);
+        if (!view) return unexpected(view.error());
+        auto ended = read_tx.commit();
+        if (!ended) return unexpected(ended.error());
+        return std::move(*view);
+    }
+
+    Result<MemoryContextView> materialize_memory_context(
+        const MemoryContextPinRequest& request) {
+        auto valid = validate_memory_context_pin_request(request);
+        if (!valid) return unexpected(valid.error());
+        const auto& r = request.recall;
+        const PrincipalId requester = r.requester.is_nil() ? r.scope.owner : r.requester;
+        const auto policy_digest = memory_context_policy_digest(request);
+        const auto binding_key = memory_context_binding_key(
+            r.scope.tenant, r.scope.world, r.scope.session, request.turn_seq, policy_digest);
+        const auto context_id = memory_context_derive_id(
+            r.scope.tenant, r.scope.world, binding_key);
+
+        // Check fast-path existing context first without running recall/model at all.
+        {
+            auto existing = read_context_after_pin(r.scope.tenant, r.scope.world, context_id,
+                                                   requester, true);
+            if (existing) return existing;
+            if (existing.error().code != "memory.context_not_found") {
+                return unexpected(existing.error());
+            }
+        }
+
+        // Compute recall outside any insert transaction (and before acquiring the
+        // write lease so pool_size=1 never self-deadlocks).
+        auto recalled = recall(r);
+        if (!recalled) return unexpected(recalled.error());
+        std::vector<MemoryContextItem> items;
+        for (const auto& hit : recalled->hits) {
+            if (items.size() >= r.limit) break;
+            MemoryContextItem item;
+            item.ordinal = static_cast<std::uint32_t>(items.size());
+            item.scope = hit.scope;
+            item.memory = hit.memory;
+            item.candidate_revision = hit.candidate_revision;
+            item.overlay_revision = hit.overlay_revision;
+            if (hit.scope.owner != requester) {
+                if (!r.share_grant) {
+                    return unexpected(err("memory.permission_denied",
+                                          "cross-owner hit without share grant"));
+                }
+                item.share_grant = r.share_grant;
+            }
+            item.content = hit.content;
+            item.score = hit.score;
+            items.push_back(std::move(item));
+        }
+        const auto context_digest = memory_context_items_digest(items);
+
+        {
+            auto lease = acquire();
+            if (!lease) return unexpected(lease.error());
+            if (auto b = begin_transaction(lease->conn); !b) return unexpected(b.error());
+            const auto fail_tx = [&lease](const oly::Error& e) {
+                (void)cleanup_failed(lease->conn);
+                return unexpected(e);
+            };
+            auto wall = current_wall_ms(lease->conn);
+            if (!wall) return fail_tx(wall.error());
+            const auto expires_at = *wall + request.ttl_ms;
+            Params hp;
+            hp.add_id(r.scope.tenant);
+            hp.add_id(r.scope.world);
+            hp.add_id(context_id);
+            hp.add_content(binding_key);
+            hp.add_content(policy_digest);
+            hp.add_content(context_digest);
+            hp.add_id(r.scope.session);
+            hp.add_u64(request.turn_seq);
+            hp.add_id(requester);
+            hp.add_i64(static_cast<std::int64_t>(r.mode));
+            hp.add_i64(static_cast<std::int64_t>(request.origin));
+            hp.add(request.policy_label);
+            hp.add(r.query);
+            hp.add_u64(static_cast<std::uint64_t>(items.size()));
+            hp.add_i64(*wall);
+            hp.add_i64(expires_at);
+            auto ins_h = execute_share(lease->conn,
+                "INSERT INTO oly_cell.memory_contexts (tenant_id, world_id, context_id, "
+                "binding_key, policy_digest, context_digest, session_id, turn_seq, "
+                "requester_id, recall_mode, origin, policy_label, query_text, item_count, "
+                "created_at_ms, expires_at_ms) VALUES ($1::oly_cell.id16,$2::oly_cell.id16,"
+                "$3::oly_cell.id16,$4::bytea,$5::bytea,$6::bytea,$7::oly_cell.id16,"
+                "$8::bigint,$9::oly_cell.id16,$10::smallint,$11::smallint,$12::text,"
+                "$13::text,$14::integer,$15::bigint,$16::bigint) "
+                "ON CONFLICT (tenant_id, world_id, binding_key) DO NOTHING",
+                hp, "context.insert_header");
+            if (!ins_h) return fail_tx(ins_h.error());
+            const char* tuples = PQcmdTuples(ins_h->get());
+            if (tuples != nullptr && std::string_view{tuples} == "1") {
+                for (const auto& item : items) {
+                    Params ip;
+                    ip.add_id(item.scope.tenant);
+                    ip.add_id(item.scope.world);
+                    ip.add_id(context_id);
+                    ip.add_u64(item.ordinal);
+                    ip.add_id(item.scope.owner);
+                    ip.add_id(item.scope.persona);
+                    ip.add_id(item.scope.session);
+                    ip.add_id(item.memory);
+                    ip.add_u64(item.candidate_revision);
+                    ip.add_u64(item.overlay_revision);
+                    if (item.share_grant) ip.add_id(*item.share_grant);
+                    else ip.add_null();
+                    ip.add(item.content);
+                    ip.add_u64(item.score.total_q16);
+                    ip.add_u64(item.score.base_total_q16);
+                    ip.add_u64(item.score.vector_q16);
+                    ip.add_u64(item.score.rrf_q16);
+                    ip.add_i64(expires_at);
+                    auto ins_i = execute_share(lease->conn,
+                        "INSERT INTO oly_cell.memory_context_items (tenant_id, world_id, "
+                        "context_id, ordinal, owner_id, persona_id, session_id, memory_id, "
+                        "candidate_revision, overlay_revision, share_grant_id, content, "
+                        "score_total_q16, score_base_total_q16, score_vector_q16, "
+                        "score_rrf_q16, expires_at_ms) VALUES ($1::oly_cell.id16,"
+                        "$2::oly_cell.id16,$3::oly_cell.id16,$4::integer,$5::oly_cell.id16,"
+                        "$6::oly_cell.id16,$7::oly_cell.id16,$8::oly_cell.id16,$9::bigint,"
+                        "$10::bigint,$11::oly_cell.id16,$12::text,$13::bigint,$14::bigint,"
+                        "$15::bigint,$16::bigint,$17::bigint)",
+                        ip, "context.insert_item");
+                    if (!ins_i) return fail_tx(ins_i.error());
+                }
+            }
+            auto committed = commit_transaction(lease->conn);
+            if (!committed) return unexpected(committed.error());
+        }
+        return read_context_after_pin(r.scope.tenant, r.scope.world, context_id,
+                                      requester, false);
+    }
+
+    Result<MemoryContextView> get_memory_context(const GetMemoryContextRequest& request) {
+        auto valid = validate_get_memory_context_request(request);
+        if (!valid) return unexpected(valid.error());
+        MemoryContextId context_id{};
+        if (request.context_id) {
+            context_id = *request.context_id;
+        } else {
+            const auto binding_key = memory_context_binding_key(
+                request.tenant, request.world, *request.session, request.turn_seq,
+                *request.policy_digest);
+            context_id = memory_context_derive_id(request.tenant, request.world, binding_key);
+        }
+        return read_context_after_pin(request.tenant, request.world, context_id,
+                                      request.requester, true);
+    }
+
+    Result<std::uint32_t> gc_expired_memory_contexts(const cell::TenantId& tenant,
+                                                     std::uint32_t limit) {
+        if (tenant.is_nil() || limit == 0 || limit > 256) {
+            return unexpected(err("memory.invalid_limit", "context gc limit must be 1..256"));
+        }
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        if (auto b = begin_transaction(lease->conn); !b) return unexpected(b.error());
+        const auto fail_tx = [&lease](const oly::Error& e) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(e);
+        };
+        Params sp;
+        sp.add_id(tenant);
+        sp.add_u64(limit);
+        auto expired = execute(lease->conn,
+            "SELECT context_id FROM oly_cell.memory_contexts WHERE tenant_id = $1 "
+            "AND expires_at_ms <= oly_cell.wall_ms() ORDER BY expires_at_ms ASC "
+            "LIMIT $2 FOR UPDATE SKIP LOCKED",
+            sp, "context.gc_scan");
+        if (!expired) return fail_tx(expired.error());
+        std::vector<MemoryContextId> ids;
+        for (int i = 0; i < PQntuples(expired->get()); ++i) {
+            auto cid = id_at<MemoryContextId>(expired->get(), i, 0);
+            if (!cid) return fail_tx(err("memory.storage_corrupt", "gc context id invalid"));
+            ids.push_back(*cid);
+        }
+        std::uint32_t removed{};
+        for (const auto& cid : ids) {
+            Params dp;
+            dp.add_id(tenant);
+            dp.add_id(cid);
+            auto di = execute_share(lease->conn,
+                "DELETE FROM oly_cell.memory_context_items WHERE tenant_id = $1 "
+                "AND context_id = $2",
+                dp, "context.gc_items");
+            if (!di) return fail_tx(di.error());
+            auto dh = execute_share(lease->conn,
+                "DELETE FROM oly_cell.memory_contexts WHERE tenant_id = $1 "
+                "AND context_id = $2",
+                dp, "context.gc_header");
+            if (!dh) return fail_tx(dh.error());
+            const char* tuples = PQcmdTuples(dh->get());
+            if (tuples != nullptr && std::string_view{tuples} == "1") ++removed;
+        }
+        auto committed = commit_transaction(lease->conn);
+        if (!committed) return unexpected(committed.error());
+        return removed;
+    }
+
     Result<Evaluation> evaluate(const MemoryRecallRequest& request) {
         auto valid = validate_memory_recall_request(request);
         if (!valid) return unexpected(valid.error());
@@ -3181,6 +3614,21 @@ Result<memory::MemoryEmbeddingRecordResult> PostgresMemoryStore::record_embeddin
 void PostgresMemoryStore::set_embedding_provider(
     std::shared_ptr<const memory::MemoryEmbeddingProvider> provider) {
     impl_->set_embedding_provider(std::move(provider));
+}
+
+Result<memory::MemoryContextView> PostgresMemoryStore::materialize_memory_context(
+    const memory::MemoryContextPinRequest& request) {
+    return impl_->materialize_memory_context(request);
+}
+
+Result<memory::MemoryContextView> PostgresMemoryStore::get_memory_context(
+    const memory::GetMemoryContextRequest& request) {
+    return impl_->get_memory_context(request);
+}
+
+Result<std::uint32_t> PostgresMemoryStore::gc_expired_memory_contexts(
+    const cell::TenantId& tenant, std::uint32_t limit) {
+    return impl_->gc_expired_memory_contexts(tenant, limit);
 }
 
 } // namespace oly::memory_pg

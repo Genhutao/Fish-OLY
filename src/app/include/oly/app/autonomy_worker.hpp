@@ -53,8 +53,29 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace oly::app {
+
+enum class AutonomyMemoryVisibility : std::uint8_t {
+    exact_session = 1,
+    lineage_chain = 2,
+    persona_sessions = 3,
+};
+
+enum class AutonomyMemoryContextMode : std::uint8_t {
+    ephemeral = 1,
+    pinned_turn = 2,
+};
+
+const char* autonomy_memory_visibility_name(AutonomyMemoryVisibility v) noexcept;
+std::optional<AutonomyMemoryVisibility> autonomy_memory_visibility_from_name(
+    std::string_view name) noexcept;
+const char* autonomy_memory_context_mode_name(AutonomyMemoryContextMode m) noexcept;
+std::optional<AutonomyMemoryContextMode> autonomy_memory_context_mode_from_name(
+    std::string_view name) noexcept;
 
 struct AutonomyWorkerOptions {
     cell::TenantId tenant;
@@ -81,6 +102,18 @@ struct AutonomyWorkerOptions {
     // before the step completes (default on). With no memory store configured the write
     // is skipped silently; transient write errors keep the step pending for retry.
     bool memory_writeback{true};
+    // Cross-session / cross-turn recall strategy switches (defaults reproduce the
+    // original exact-session lexical ephemeral prompt byte-for-byte).
+    AutonomyMemoryVisibility memory_visibility{AutonomyMemoryVisibility::exact_session};
+    memory::MemoryRecallMode memory_recall_mode{memory::MemoryRecallMode::lexical};
+    memory::MemoryVectorConsistency memory_vector_consistency{
+        memory::MemoryVectorConsistency::best_effort};
+    // ephemeral: query the live corpus on every step; pinned_turn: materialize/reuse an
+    // immutable RMContext ledger snapshot keyed by (session, turn, policy) so retries
+    // and fail-over instances on other processes replay the exact same recalled items
+    // subject to current forget/expiry/share redaction.
+    AutonomyMemoryContextMode memory_context_mode{AutonomyMemoryContextMode::ephemeral};
+    std::int64_t memory_context_ttl_ms{15 * 60 * 1000};
     std::function<void(std::chrono::microseconds)> on_tick;
 };
 

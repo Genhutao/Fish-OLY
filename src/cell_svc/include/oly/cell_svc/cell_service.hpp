@@ -344,6 +344,10 @@ public:
         const memory::MemoryRecallRequest& request);
     Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest& request);
+    Result<memory::MemoryContextView> pin_memory_context(
+        const memory::MemoryContextPinRequest& request);
+    Result<memory::MemoryContextView> get_memory_context(
+        const memory::GetMemoryContextRequest& request);
     MemoryShareOutcome issue_memory_share(const IssueMemoryShareRequest& request);
     MemoryShareOutcome revoke_memory_share(const RevokeMemoryShareRequest& request);
     Result<memory::MemoryShareGrant> get_memory_share(

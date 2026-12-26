@@ -18,6 +18,10 @@ Result<memory::MemoryRecallResult> recall_memory(
     const CellServiceOptions& options, const memory::MemoryRecallRequest& request);
 Result<memory::MemoryExplainResult> explain_memory(
     const CellServiceOptions& options, const memory::MemoryRecallRequest& request);
+Result<memory::MemoryContextView> pin_memory_context(
+    const CellServiceOptions& options, const memory::MemoryContextPinRequest& request);
+Result<memory::MemoryContextView> get_memory_context(
+    const CellServiceOptions& options, const memory::GetMemoryContextRequest& request);
 MemoryRetentionOutcome execute_set_memory_retention(
     const CellServiceOptions& options, const SetMemoryRetentionRequest& request);
 MemoryForgetOutcome execute_forget_memory(const CellServiceOptions& options,

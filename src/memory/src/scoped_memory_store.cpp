@@ -190,6 +190,11 @@ bool structure_filter_present(const MemoryRecallRequest& request) {
 
 } // namespace
 
+struct StoredMemoryContext {
+    MemoryContextHeader header;
+    std::vector<MemoryContextItem> pinned;
+};
+
 struct InMemoryScopedMemoryStore::Impl {
     explicit Impl(std::function<std::int64_t()> clock_ms)
         : clock(std::move(clock_ms)) {}
@@ -268,6 +273,157 @@ struct InMemoryScopedMemoryStore::Impl {
     std::map<MemoryScope, ScopeMeta> metas;
     std::map<MemoryScope, ScopeIndex> indexes;
     std::function<std::int64_t()> clock;
+    std::map<std::tuple<cell::TenantId, world::WorldId, MemoryContextId>, StoredMemoryContext>
+        contexts;
+
+    Result<MemoryContextView> context_view_of(const StoredMemoryContext& stored,
+                                              PrincipalId requester,
+                                              bool replayed) const {
+        if (requester.is_nil() || requester != stored.header.requester) {
+            return unexpected(err("memory.permission_denied",
+                                  "context belongs to a different requester"));
+        }
+        const auto now = clock();
+        if (now >= stored.header.expires_at_ms) {
+            return unexpected(err("memory.context_expired",
+                                  "pinned memory context has expired"));
+        }
+        MemoryContextView out;
+        out.header = stored.header;
+        out.pinned_item_count = stored.header.item_count;
+        out.wall_ms = now;
+        out.replayed = replayed;
+        out.items.reserve(stored.pinned.size());
+        for (const auto& item : stored.pinned) {
+            if (item.scope.owner != requester) {
+                if (!item.share_grant) {
+                    return unexpected(err("memory.permission_denied",
+                                          "cross-owner context item lacks share grant"));
+                }
+                const auto sit = shares.find(
+                    ShareKey{item.scope.tenant, item.scope.world, *item.share_grant});
+                if (sit == shares.end() ||
+                    !memory_share_covers_scope(sit->second, item.scope,
+                                               memory_share_perm_recall, now)) {
+                    return unexpected(err("memory.permission_denied",
+                                          "cross-owner share grant no longer authorizes replay"));
+                }
+            }
+            const auto rit = records.find(RecordKey{item.scope, item.memory});
+            if (rit == records.end()) {
+                ++out.redacted_count;
+                continue;
+            }
+            const auto& rec = rit->second;
+            if (forgotten(item.scope, item.memory) ||
+                retention_state(item.scope, item.memory) != MemoryRetentionState::retained ||
+                rec.overlay.deleted ||
+                effective_memory_state(rec.overlay) != MemoryEffectiveState::active) {
+                ++out.redacted_count;
+                continue;
+            }
+            out.items.push_back(item);
+        }
+        return out;
+    }
+
+    Result<MemoryContextView> materialize_memory_context(
+        const MemoryContextPinRequest& request) {
+        auto valid = validate_memory_context_pin_request(request);
+        if (!valid) return unexpected(valid.error());
+        const auto& r = request.recall;
+        const PrincipalId requester = r.requester.is_nil() ? r.scope.owner : r.requester;
+        const auto policy_digest = memory_context_policy_digest(request);
+        const auto binding_key = memory_context_binding_key(
+            r.scope.tenant, r.scope.world, r.scope.session, request.turn_seq, policy_digest);
+        const auto context_id = memory_context_derive_id(
+            r.scope.tenant, r.scope.world, binding_key);
+        const auto key = std::make_tuple(r.scope.tenant, r.scope.world, context_id);
+        if (auto it = contexts.find(key); it != contexts.end()) {
+            return context_view_of(it->second, requester, true);
+        }
+        auto recalled = recall(r);
+        if (!recalled) return unexpected(recalled.error());
+        MemoryContextHeader header;
+        header.tenant = r.scope.tenant;
+        header.world = r.scope.world;
+        header.context_id = context_id;
+        header.binding_key = binding_key;
+        header.policy_digest = policy_digest;
+        header.session = r.scope.session;
+        header.turn_seq = request.turn_seq;
+        header.requester = requester;
+        header.mode = r.mode;
+        header.origin = request.origin;
+        header.policy_label = request.policy_label;
+        header.query = r.query;
+        header.created_at_ms = clock();
+        header.expires_at_ms = header.created_at_ms + request.ttl_ms;
+        std::vector<MemoryContextItem> items;
+        for (const auto& hit : recalled->hits) {
+            if (items.size() >= request.recall.limit) break;
+            MemoryContextItem item;
+            item.ordinal = static_cast<std::uint32_t>(items.size());
+            item.scope = hit.scope;
+            item.memory = hit.memory;
+            item.candidate_revision = hit.candidate_revision;
+            item.overlay_revision = hit.overlay_revision;
+            if (hit.scope.owner != requester) {
+                if (!r.share_grant) {
+                    return unexpected(err("memory.permission_denied",
+                                          "cross-owner hit without share grant"));
+                }
+                item.share_grant = r.share_grant;
+            }
+            item.content = hit.content;
+            item.score = hit.score;
+            items.push_back(std::move(item));
+        }
+        header.item_count = static_cast<std::uint32_t>(items.size());
+        header.context_digest = memory_context_items_digest(items);
+        StoredMemoryContext stored{header, std::move(items)};
+        auto inserted = contexts.emplace(key, std::move(stored));
+        return context_view_of(inserted.first->second, requester, false);
+    }
+
+    Result<MemoryContextView> get_memory_context(const GetMemoryContextRequest& request) {
+        auto valid = validate_get_memory_context_request(request);
+        if (!valid) return unexpected(valid.error());
+        for (const auto& [key, stored] : contexts) {
+            if (std::get<0>(key) != request.tenant || std::get<1>(key) != request.world) continue;
+            if (request.context_id) {
+                if (stored.header.context_id == *request.context_id) {
+                    return context_view_of(stored, request.requester, true);
+                }
+            } else {
+                if (stored.header.session == *request.session &&
+                    stored.header.turn_seq == request.turn_seq &&
+                    stored.header.policy_digest == *request.policy_digest) {
+                    return context_view_of(stored, request.requester, true);
+                }
+            }
+        }
+        return unexpected(err("memory.context_not_found", "pinned memory context not found"));
+    }
+
+    Result<std::uint32_t> gc_expired_memory_contexts(const cell::TenantId& tenant,
+                                                     std::uint32_t limit) {
+        if (tenant.is_nil() || limit == 0 || limit > 256) {
+            return unexpected(err("memory.invalid_limit", "context gc limit must be 1..256"));
+        }
+        const auto now = clock();
+        std::uint32_t removed{};
+        for (auto it = contexts.begin(); it != contexts.end() && removed < limit;) {
+            if (std::get<0>(it->first) == tenant &&
+                it->second.header.expires_at_ms <= now) {
+                it = contexts.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
 
     void index_memory(const MemoryScope& scope, const MemoryId& memory, ScopeMeta& meta) {
         ScopeIndex& index = indexes[scope];
@@ -1506,6 +1662,21 @@ Result<MemoryEmbeddingRecordResult> InMemoryScopedMemoryStore::record_embeddings
 void InMemoryScopedMemoryStore::set_embedding_provider(
     std::shared_ptr<const MemoryEmbeddingProvider> provider) {
     impl_->set_embedding_provider(std::move(provider));
+}
+
+Result<MemoryContextView> InMemoryScopedMemoryStore::materialize_memory_context(
+    const MemoryContextPinRequest& request) {
+    return impl_->materialize_memory_context(request);
+}
+
+Result<MemoryContextView> InMemoryScopedMemoryStore::get_memory_context(
+    const GetMemoryContextRequest& request) {
+    return impl_->get_memory_context(request);
+}
+
+Result<std::uint32_t> InMemoryScopedMemoryStore::gc_expired_memory_contexts(
+    const cell::TenantId& tenant, std::uint32_t limit) {
+    return impl_->gc_expired_memory_contexts(tenant, limit);
 }
 
 } // namespace oly::memory

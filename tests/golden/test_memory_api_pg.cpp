@@ -1357,3 +1357,84 @@ TEST_CASE("F3 memory HTTP hybrid and vector recall with real provider and journa
     api.store->set_embedding_provider(nullptr);
     server.stop();
 }
+
+
+TEST_CASE("F3 memory HTTP pinned contexts pin content apply redaction and enforce principal",
+          "[integration][api][cell][memory][memory_context]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; memory context HTTP integration skipped");
+    MemoryApiFixture api{*pg};
+    const auto path = "/v1/cell/worlds/" + api.world.str() + "/memory-contexts";
+    const auto m1 = pg->next_id<MemoryId>();
+    const auto m2 = pg->next_id<MemoryId>();
+    body_at(api.post(api.memories_path(),
+                     api.put_body(m1, pg->next_id<CommandId>(), "nebula lens prime"),
+                     "mem-a-reply"), 201);
+    body_at(api.post(api.memories_path(),
+                     api.put_body(m2, pg->next_id<CommandId>(), "nebula lens backup"),
+                     "mem-a-reply"), 201);
+
+    bj::object pin_body{{"session", api.session_a.str()},
+                        {"persona", api.persona_a.str()},
+                        {"q", "nebula"},
+                        {"limit", 5},
+                        {"turn_seq", 5},
+                        {"ttl_ms", 60000}};
+    // Missing read scope on reply token / insufficient scope on context read.
+    const auto pinned = body_at(api.post(path, pin_body, "mem-a-reply"), 201);
+    CHECK(jstr(pinned.at("mode")) == "lexical");
+    CHECK_FALSE(pinned.at("replayed").as_bool());
+    CHECK(number(pinned.at("item_count")) == 2);
+    CHECK(pinned.at("items").as_array().size() == 2);
+    const auto context_id = jstr(pinned.at("context_id"));
+    const auto policy_digest = jstr(pinned.at("policy_digest"));
+
+    // Same logical pin replays idempotently with 200.
+    const auto replayed = body_at(api.post(path, pin_body, "mem-a-reply"), 200);
+    CHECK(replayed.at("replayed").as_bool());
+    CHECK(jstr(replayed.at("context_id")) == context_id);
+
+    // Read by context_id and by binding tuple with read scope.
+    const auto by_id = body_at(api.get(path + "/" + context_id, "mem-a-read"), 200);
+    CHECK(jstr(by_id.at("context_id")) == context_id);
+    CHECK(by_id.at("items").as_array().size() == 2);
+    const auto by_binding = body_at(
+        api.get(path + "?session=" + api.session_a.str() + "&turn_seq=5&policy_digest=" +
+                    policy_digest, "mem-a-read"), 200);
+    CHECK(jstr(by_binding.at("context_id")) == context_id);
+
+    // Context belongs to owner_a: owner_b principal gets 403 even with read scope.
+    require_error(api.get(path + "/" + context_id, "mem-b-read"), 403,
+                  "memory.permission_denied");
+
+    // Live redaction: forgetting one pinned memory removes it on next replay.
+    body_at(api.post(api.memories_path("/" + m2.str() + "/forget"),
+                     bj::object{{"persona", api.persona_a.str()},
+                                {"session", api.session_a.str()},
+                                {"command", pg->next_id<CommandId>().str()},
+                                {"reason", "http redaction"}},
+                     "mem-a-reply"), 201);
+    const auto after_forget = body_at(api.get(path + "/" + context_id, "mem-a-read"), 200);
+    CHECK(after_forget.at("items").as_array().size() == 1);
+    CHECK(number(after_forget.at("redacted_count")) == 1);
+    CHECK(jstr(after_forget.at("items").as_array()[0].as_object().at("content")) ==
+          "nebula lens prime");
+
+    // Invalid parameters fail 400 and unknown context returns 404.
+    bj::object bad_session = pin_body;
+    bad_session["session"] = "not-a-ulid";
+    require_error(api.post(path, bad_session, "mem-a-reply"), 400, "validation_failed");
+    bj::object bad_mode = pin_body;
+    bad_mode["mode"] = "bogus";
+    require_error(api.post(path, bad_mode, "mem-a-reply"), 400, "validation_failed");
+    bj::object bad_limit = pin_body;
+    bad_limit["limit"] = 65;
+    require_error(api.post(path, bad_limit, "mem-a-reply"), 400, "validation_failed");
+    bj::object bad_ttl = pin_body;
+    bad_ttl["ttl_ms"] = 1;
+    require_error(api.post(path, bad_ttl, "mem-a-reply"), 400, "validation_failed");
+    require_error(api.get(path + "?session=" + api.session_a.str() + "&turn_seq=5&policy_digest=zz",
+                          "mem-a-read"), 400, "validation_failed");
+    require_error(api.get(path + "/" + pg->next_id<CommandId>().str(), "mem-a-read"), 404,
+                  "memory.context_not_found");
+}

@@ -182,6 +182,9 @@ const char* configured_cell_dsn() {
              "OLY_AUTONOMY_TICKS", "OLY_AUTONOMY_SESSIONS", "OLY_AUTONOMY_PENDING_LIMIT",
              "OLY_AUTONOMY_MAX_OUTPUT_BYTES", "OLY_AUTONOMY_MAX_STEP_ATTEMPTS",
              "OLY_AUTONOMY_RECALL_LIMIT", "OLY_AUTONOMY_MEMORY_WRITEBACK",
+             "OLY_AUTONOMY_MEMORY_VISIBILITY", "OLY_AUTONOMY_RECALL_MODE",
+             "OLY_AUTONOMY_RECALL_VECTOR_CONSISTENCY", "OLY_AUTONOMY_MEMORY_CONTEXT",
+             "OLY_AUTONOMY_MEMORY_CONTEXT_TTL_MS",
              "OLY_MEMORY_EMBEDDING_URL", "OLY_MEMORY_EMBEDDING_MODEL",
              "OLY_MEMORY_EMBEDDING_MODEL_VERSION", "OLY_MEMORY_EMBEDDING_DIMENSIONS",
              "OLY_MEMORY_EMBEDDING_API_KEY", "OLY_MEMORY_EMBEDDING_BATCH",
@@ -1402,7 +1405,11 @@ int run_server(const int argc, char** argv) {
             std::getenv("OLY_AUTONOMY_MAX_OUTPUT_BYTES") != nullptr ||
             std::getenv("OLY_AUTONOMY_MAX_STEP_ATTEMPTS") != nullptr ||
             std::getenv("OLY_AUTONOMY_RECALL_LIMIT") != nullptr ||
-            std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK") != nullptr;
+            std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK") != nullptr ||
+            std::getenv("OLY_AUTONOMY_MEMORY_VISIBILITY") != nullptr ||
+            std::getenv("OLY_AUTONOMY_RECALL_MODE") != nullptr ||
+            std::getenv("OLY_AUTONOMY_RECALL_VECTOR_CONSISTENCY") != nullptr ||
+            std::getenv("OLY_AUTONOMY_MEMORY_CONTEXT") != nullptr;
         if (any_worker_env) {
             if (cell_service == nullptr) {
                 app::startup::reject("OLY_AUTONOMY_ACTOR", "requires a configured cell service");
@@ -1457,6 +1464,41 @@ int run_server(const int argc, char** argv) {
             worker_options.memory_writeback = app::startup::bool_or_default(
                 "OLY_AUTONOMY_MEMORY_WRITEBACK",
                 std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK"), true);
+            const auto enum_env = [](const char* name, const char* def,
+                                     std::initializer_list<const char*> allowed) {
+                std::string value = def;
+                if (const char* raw = std::getenv(name)) {
+                    value = raw;
+                    bool found = false;
+                    for (const char* option : allowed) {
+                        if (value == option) { found = true; break; }
+                    }
+                    if (!found) app::startup::reject(name, "has unsupported value");
+                }
+                return value;
+            };
+            const auto visibility_text = enum_env(
+                "OLY_AUTONOMY_MEMORY_VISIBILITY", "exact_session",
+                {"exact_session", "lineage_chain", "persona_sessions"});
+            worker_options.memory_visibility =
+                *app::autonomy_memory_visibility_from_name(visibility_text);
+            const auto recall_mode_text = enum_env(
+                "OLY_AUTONOMY_RECALL_MODE", "lexical", {"lexical", "hybrid", "vector"});
+            worker_options.memory_recall_mode =
+                *memory::memory_recall_mode_from_name(recall_mode_text);
+            const auto vc_text = enum_env(
+                "OLY_AUTONOMY_RECALL_VECTOR_CONSISTENCY", "best_effort",
+                {"best_effort", "strict"});
+            worker_options.memory_vector_consistency =
+                *memory::memory_vector_consistency_from_name(vc_text);
+            const auto context_text = enum_env(
+                "OLY_AUTONOMY_MEMORY_CONTEXT", "ephemeral", {"ephemeral", "pinned_turn"});
+            worker_options.memory_context_mode =
+                *app::autonomy_memory_context_mode_from_name(context_text);
+            worker_options.memory_context_ttl_ms = static_cast<std::int64_t>(
+                size_from_env("OLY_AUTONOMY_MEMORY_CONTEXT_TTL_MS", 900000,
+                              memory::min_memory_context_ttl_ms,
+                              memory::max_memory_context_ttl_ms));
             autonomy_tick_histogram_target =
                 std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
             worker_options.on_tick =
@@ -1484,9 +1526,16 @@ int run_server(const int argc, char** argv) {
             autonomy_worker_threads = autonomy_worker ? 1 : 0;
             OLY_LOG_INFO(app,
                          "autonomy worker enabled world={} interval_ms={} ticks={} sessions={} "
-                         "recall_limit={} memory_writeback={}",
+                         "recall_limit={} memory_writeback={} visibility={} mode={} "
+                         "vector_consistency={} context={}",
                          worker_world.str(), worker_interval_ms, worker_ticks,
-                         worker_sessions, worker_recall, worker_writeback);
+                         worker_sessions, worker_recall, worker_writeback,
+                         app::autonomy_memory_visibility_name(worker_options.memory_visibility),
+                         memory::memory_recall_mode_name(worker_options.memory_recall_mode),
+                         memory::memory_vector_consistency_name(
+                             worker_options.memory_vector_consistency),
+                         app::autonomy_memory_context_mode_name(
+                             worker_options.memory_context_mode));
         }
     }
 #else
@@ -1499,7 +1548,12 @@ int run_server(const int argc, char** argv) {
         std::getenv("OLY_AUTONOMY_MAX_OUTPUT_BYTES") != nullptr ||
         std::getenv("OLY_AUTONOMY_MAX_STEP_ATTEMPTS") != nullptr ||
         std::getenv("OLY_AUTONOMY_RECALL_LIMIT") != nullptr ||
-        std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK") != nullptr) {
+        std::getenv("OLY_AUTONOMY_MEMORY_WRITEBACK") != nullptr ||
+        std::getenv("OLY_AUTONOMY_MEMORY_VISIBILITY") != nullptr ||
+        std::getenv("OLY_AUTONOMY_RECALL_MODE") != nullptr ||
+        std::getenv("OLY_AUTONOMY_RECALL_VECTOR_CONSISTENCY") != nullptr ||
+        std::getenv("OLY_AUTONOMY_MEMORY_CONTEXT") != nullptr ||
+        std::getenv("OLY_AUTONOMY_MEMORY_CONTEXT_TTL_MS") != nullptr) {
         app::startup::reject("OLY_AUTONOMY_ACTOR",
                              "is set but this build has no autonomy worker");
     }

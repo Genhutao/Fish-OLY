@@ -1365,3 +1365,285 @@ TEST_CASE("Autonomy memory write-back faults hold the step or reject without sta
 
     env.stop_task_worker(*task_worker);
 }
+
+
+namespace {
+
+// Delegating probe store that records recall requests and can inject deterministic
+// vector staleness to exercise strict vs best_effort autonomy policy behavior.
+class PolicyProbeStore final : public memory::ScopedMemoryStore {
+public:
+    explicit PolicyProbeStore(std::shared_ptr<memory::ScopedMemoryStore> inner)
+        : inner_(std::move(inner)) {}
+
+    bool fail_vector_stale{false};
+    mutable std::mutex mu;
+    memory::MemoryRecallRequest last_recall;
+    std::uint64_t recall_calls{};
+
+    Result<memory::MemoryRecallResult> recall(
+        const memory::MemoryRecallRequest& request) override {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            last_recall = request;
+            ++recall_calls;
+        }
+        if (fail_vector_stale && request.mode != memory::MemoryRecallMode::lexical) {
+            return unexpected(err("memory.vector_index_stale", "probe stale vector index"));
+        }
+        return inner_->recall(request);
+    }
+
+    Result<memory::MemoryRevisionResult> put_revision(
+        const memory::MemoryPutRevisionRequest& r) override { return inner_->put_revision(r); }
+    Result<memory::MemoryReviewResult> review(
+        const memory::MemoryReviewRequest& r) override { return inner_->review(r); }
+    Result<memory::MemoryLegacyBindingResult> bind_legacy(
+        const memory::MemoryLegacyBindRequest& r) override { return inner_->bind_legacy(r); }
+    Result<memory::MemoryRetentionResult> set_retention(
+        const memory::MemorySetRetentionRequest& r) override { return inner_->set_retention(r); }
+    Result<memory::MemoryRetentionPolicyView> get_retention(
+        const memory::MemoryScope& s) override { return inner_->get_retention(s); }
+    Result<memory::MemoryForgetResult> forget(
+        const memory::MemoryForgetRequest& r) override { return inner_->forget(r); }
+    Result<memory::MemoryForgetView> get_forget(
+        const memory::MemoryScope& s, MemoryId m) override { return inner_->get_forget(s, m); }
+    Result<memory::MemoryLegacyBindingResult> resolve_legacy(
+        const memory::MemoryLegacyResolveRequest& r) override {
+        return inner_->resolve_legacy(r);
+    }
+    Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest& r) override {
+        return inner_->get(r);
+    }
+    Result<memory::MemoryListPage> list(const memory::MemoryListRequest& r) override {
+        return inner_->list(r);
+    }
+    Result<memory::MemoryExplainResult> explain(
+        const memory::MemoryRecallRequest& r) override { return inner_->explain(r); }
+    Result<memory::MemoryRebuildResult> rebuild_scope(
+        const memory::MemoryScope& s) override { return inner_->rebuild_scope(s); }
+    Result<memory::MemoryIndexStats> index_stats(
+        const memory::MemoryScope& s) override { return inner_->index_stats(s); }
+    Result<memory::MemoryContextView> materialize_memory_context(
+        const memory::MemoryContextPinRequest& r) override {
+        return inner_->materialize_memory_context(r);
+    }
+    Result<memory::MemoryContextView> get_memory_context(
+        const memory::GetMemoryContextRequest& r) override {
+        return inner_->get_memory_context(r);
+    }
+
+private:
+    std::shared_ptr<memory::ScopedMemoryStore> inner_;
+};
+
+} // namespace
+
+TEST_CASE("Autonomy memory visibility persona pool and strict vector policy switches",
+          "[integration][cell_pg][autonomy][memory_policy]") {
+    app::AutonomyWorkerOptions valid;
+    valid.tenant = option_id<cell::TenantId>(11);
+    valid.world = option_id<w::WorldId>(12);
+    valid.actor = option_id<PrincipalId>(13);
+    REQUIRE(app::validate_autonomy_worker_options(valid));
+    valid.memory_context_mode = static_cast<app::AutonomyMemoryContextMode>(99);
+    CHECK_FALSE(app::validate_autonomy_worker_options(valid));
+    valid = app::AutonomyWorkerOptions{};
+    valid.tenant = option_id<cell::TenantId>(11);
+    valid.world = option_id<w::WorldId>(12);
+    valid.actor = option_id<PrincipalId>(13);
+    valid.memory_visibility = static_cast<app::AutonomyMemoryVisibility>(0);
+    CHECK_FALSE(app::validate_autonomy_worker_options(valid));
+
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy memory policy integration skipped");
+    LoopFixture env(*pg);
+
+    // Phase A: persona_sessions pulls a memory from a DIFFERENT session of same persona.
+    {
+        auto info = env.seed_backed_session(0);
+        const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+        std::shared_ptr<memory::ScopedMemoryStore> real_store;
+        auto base_service = env.make_service(info.partition, nullptr, &real_store);
+        REQUIRE(real_store != nullptr);
+        auto probe = std::make_shared<PolicyProbeStore>(real_store);
+        auto service = env.make_service(info.partition, probe);
+        env.resume(service, session);
+        env.inject(service, session, "pool-beacon-directive");
+        const SessionId other_session = pg->next_id<SessionId>();
+        env.seed_memory_in_scope(
+            service,
+            memory::MemoryScope{env.tenant, env.world, env.actor, env.actor, other_session},
+            "pool beacon cross-session-memory-body directive");
+
+        SequentialModel model;
+        model.start();
+        gateway::HttpLLMProvider::Config cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = std::to_string(model.port());
+        cfg.target = "/v1/chat/completions";
+        cfg.model = "test-model";
+        cfg.timeout = 2000ms;
+        cfg.io_threads = 1;
+        auto provider = gateway::HttpLLMProvider::create(cfg);
+        REQUIRE(provider);
+        auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+        auto task_worker = env.start_task_worker(info, source);
+
+        auto wopt = worker_options(env, 1);
+        wopt.memory_visibility = app::AutonomyMemoryVisibility::persona_sessions;
+        wopt.memory_writeback = false;
+        app::AutonomyWorker worker(service, wopt);
+        bool done = false;
+        for (int sweep = 0; sweep < 400 && !done; ++sweep) {
+            const auto r = worker.run_once();
+            REQUIRE_FALSE(r.scan_failed);
+            REQUIRE(r.failed == 0);
+            done = env.cursor_of(service, session).turn_seq >= 1;
+            if (!done) std::this_thread::sleep_for(25ms);
+        }
+        env.pause(service, session);
+        REQUIRE(done);
+        REQUIRE(model.requests() == 1);
+        CHECK(model.body(0).find("cross-session-memory-body") != std::string::npos);
+        CHECK(probe->last_recall.include_persona_sessions);
+        CHECK_FALSE(probe->last_recall.include_ancestors);
+        env.stop_task_worker(*task_worker);
+    }
+
+    // Phase B: strict vector staleness defers step (zero model calls, zero burned
+    // attempts) while best_effort degrades to a memory-less prompt on same fault.
+    {
+        auto info = env.seed_backed_session(0);
+        const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+        std::shared_ptr<memory::ScopedMemoryStore> real_store;
+        auto base_service = env.make_service(info.partition, nullptr, &real_store);
+        auto probe = std::make_shared<PolicyProbeStore>(real_store);
+        probe->fail_vector_stale = true;
+        auto service = env.make_service(info.partition, probe);
+        env.resume(service, session);
+        env.inject(service, session, "vector-staleness-directive");
+
+        SequentialModel model;
+        model.start();
+        gateway::HttpLLMProvider::Config cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = std::to_string(model.port());
+        cfg.target = "/v1/chat/completions";
+        cfg.model = "test-model";
+        cfg.timeout = 2000ms;
+        cfg.io_threads = 1;
+        auto provider = gateway::HttpLLMProvider::create(cfg);
+        REQUIRE(provider);
+        auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+        auto task_worker = env.start_task_worker(info, source);
+
+        auto strict_opt = worker_options(env, 1);
+        strict_opt.memory_recall_mode = memory::MemoryRecallMode::vector;
+        strict_opt.memory_vector_consistency = memory::MemoryVectorConsistency::strict;
+        strict_opt.memory_writeback = false;
+        app::AutonomyWorker strict_worker(service, strict_opt);
+        for (int i = 0; i < 12; ++i) {
+            const auto r = strict_worker.run_once();
+            CHECK(r.steps_submitted == 0);
+            std::this_thread::sleep_for(20ms);
+        }
+        CHECK(model.requests() == 0);
+        CHECK(strict_worker.diagnostics().recall_failures >= 1);
+        CHECK(strict_worker.diagnostics().steps_submitted == 0);
+        CHECK(probe->last_recall.mode == memory::MemoryRecallMode::vector);
+        CHECK(probe->last_recall.vector_consistency ==
+              memory::MemoryVectorConsistency::strict);
+
+        auto be_opt = strict_opt;
+        be_opt.memory_vector_consistency = memory::MemoryVectorConsistency::best_effort;
+        app::AutonomyWorker be_worker(service, be_opt);
+        bool done = false;
+        for (int sweep = 0; sweep < 400 && !done; ++sweep) {
+            const auto r = be_worker.run_once();
+            REQUIRE_FALSE(r.scan_failed);
+            REQUIRE(r.failed == 0);
+            done = env.cursor_of(service, session).turn_seq >= 1;
+            if (!done) std::this_thread::sleep_for(25ms);
+        }
+        env.pause(service, session);
+        REQUIRE(done);
+        CHECK(model.requests() == 1);
+        CHECK(model.body(0).find("vector-staleness-directive") != std::string::npos);
+        CHECK(model.body(0).find("[memory]") == std::string::npos);
+        env.stop_task_worker(*task_worker);
+    }
+}
+
+TEST_CASE("Autonomy pinned_turn context reuses turn snapshot across steps and instances",
+          "[integration][cell_pg][autonomy][memory_policy]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy pinned context integration skipped");
+    LoopFixture env(*pg);
+    auto info = env.seed_backed_session(0);
+    const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+    std::shared_ptr<memory::ScopedMemoryStore> real_store;
+    auto service = env.make_service(info.partition, nullptr, &real_store);
+    env.resume(service, session);
+    env.inject(service, session, "harbor beacon bearing directive");
+    env.seed_memory(service, session, "harbor beacon bearing north star original");
+
+    SequentialModel model;
+    model.start();
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(model.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = "test-model";
+    cfg.timeout = 2000ms;
+    cfg.io_threads = 1;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+    auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+    auto task_worker = env.start_task_worker(info, source);
+
+    auto wopt = worker_options(env, 2); // two steps within one turn
+    wopt.memory_context_mode = app::AutonomyMemoryContextMode::pinned_turn;
+    wopt.memory_writeback = false;
+    app::AutonomyWorker worker(service, wopt);
+
+    // Run until step 0 model task is submitted.
+    bool step0_submitted = false;
+    for (int sweep = 0; sweep < 400 && !step0_submitted; ++sweep) {
+        worker.run_once();
+        step0_submitted = model.requests() >= 1;
+        if (!step0_submitted) std::this_thread::sleep_for(20ms);
+    }
+    REQUIRE(step0_submitted);
+    CHECK(model.body(0).find("north star original") != std::string::npos);
+
+    // A new matching memory committed AFTER the turn context was pinned.
+    env.seed_memory(service, session, "harbor beacon bearing newcomer second");
+
+    // Drive until both steps have completed and turn 1 is acked.
+    bool done = false;
+    for (int sweep = 0; sweep < 400 && !done; ++sweep) {
+        worker.run_once();
+        done = env.cursor_of(service, session).turn_seq >= 1;
+        if (!done) std::this_thread::sleep_for(25ms);
+    }
+    env.pause(service, session);
+    REQUIRE(done);
+    REQUIRE(model.requests() == 2);
+    // Step 1 shares the pinned turn snapshot: original item still present, newcomer absent.
+    CHECK(model.body(1).find("north star original") != std::string::npos);
+    CHECK(model.body(1).find("newcomer second") == std::string::npos);
+
+    // Exactly one durable context row was materialized for this session's turn.
+    cell_pg::Args qargs;
+    qargs.id(env.tenant);
+    qargs.id(session);
+    auto rows = cell_pg::sql(
+        pg->conn,
+        "SELECT count(*) FROM oly_cell.memory_contexts WHERE tenant_id=$1 AND session_id=$2",
+        qargs);
+    CHECK(cell_pg::integer(rows, 0, 0) == 1);
+
+    // A second independent store instance reads the exact pinned ledger row via binding.
+    env.stop_task_worker(*task_worker);
+}

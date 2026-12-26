@@ -720,6 +720,18 @@ Result<memory::MemoryRecallResult> CellServiceGateway::recall_memory(
     return service_->recall_memory(request);
 }
 
+Result<memory::MemoryContextView> CellServiceGateway::pin_memory_context(
+    const memory::MemoryContextPinRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->pin_memory_context(request);
+}
+
+Result<memory::MemoryContextView> CellServiceGateway::get_memory_context(
+    const memory::GetMemoryContextRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->get_memory_context(request);
+}
+
 api::CellMemoryShareOutcome CellServiceGateway::issue_memory_share(
     const api::CellIssueMemoryShareRequest& request) {
     if (request.command.is_nil()) return cell::NotCommitted{missing_command()};

@@ -8,6 +8,7 @@ target_sources(oly_memory PRIVATE
     src/scoped_memory.cpp
     src/scoped_memory_store.cpp
     src/embedding.cpp
+    src/memory_context.cpp
     src/memory.cpp
     src/fact_shape.cpp
     src/memory_writer.cpp

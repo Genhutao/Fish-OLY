@@ -101,6 +101,10 @@ public:
         const memory::MemoryRecallRequest& request) override;
     Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest& request) override;
+    Result<memory::MemoryContextView> pin_memory_context(
+        const memory::MemoryContextPinRequest& request) override;
+    Result<memory::MemoryContextView> get_memory_context(
+        const memory::GetMemoryContextRequest& request) override;
     api::CellMemoryShareOutcome issue_memory_share(
         const api::CellIssueMemoryShareRequest& request) override;
     api::CellMemoryShareOutcome revoke_memory_share(

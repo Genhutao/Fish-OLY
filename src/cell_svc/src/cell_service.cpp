@@ -921,6 +921,16 @@ Result<memory::MemoryExplainResult> CellService::explain_memory(
     return detail::explain_memory(impl_->options, request);
 }
 
+Result<memory::MemoryContextView> CellService::pin_memory_context(
+    const memory::MemoryContextPinRequest& request) {
+    return detail::pin_memory_context(impl_->options, request);
+}
+
+Result<memory::MemoryContextView> CellService::get_memory_context(
+    const memory::GetMemoryContextRequest& request) {
+    return detail::get_memory_context(impl_->options, request);
+}
+
 MemoryShareOutcome CellService::issue_memory_share(const IssueMemoryShareRequest& request) {
     return detail::execute_issue_memory_share(impl_->options, request);
 }

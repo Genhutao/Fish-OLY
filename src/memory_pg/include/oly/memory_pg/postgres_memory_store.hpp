@@ -76,6 +76,12 @@ public:
         const std::vector<memory::MemoryEmbeddingRecord>& records) override;
     void set_embedding_provider(
         std::shared_ptr<const memory::MemoryEmbeddingProvider> provider) override;
+    Result<memory::MemoryContextView> materialize_memory_context(
+        const memory::MemoryContextPinRequest& request) override;
+    Result<memory::MemoryContextView> get_memory_context(
+        const memory::GetMemoryContextRequest& request) override;
+    Result<std::uint32_t> gc_expired_memory_contexts(const cell::TenantId& tenant,
+                                                     std::uint32_t limit) override;
 
 private:
     struct Impl;

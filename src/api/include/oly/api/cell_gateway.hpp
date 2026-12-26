@@ -11,6 +11,7 @@
 #include "oly/director/director.hpp"
 #include "oly/entitlement/entitlement.hpp"
 #include "oly/memory/scoped_memory.hpp"
+#include "oly/memory/memory_context.hpp"
 #include "oly/scene/store.hpp"
 #include "oly/timeline/timeline.hpp"
 #include "oly/world/codec.hpp"
@@ -1451,6 +1452,14 @@ public:
     virtual Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest&) {
         return unexpected(err("cell.unsupported", "memory explain is not supported"));
+    }
+    virtual Result<memory::MemoryContextView> pin_memory_context(
+        const memory::MemoryContextPinRequest&) {
+        return unexpected(err("cell.unsupported", "memory contexts are not supported"));
+    }
+    virtual Result<memory::MemoryContextView> get_memory_context(
+        const memory::GetMemoryContextRequest&) {
+        return unexpected(err("cell.unsupported", "memory contexts are not supported"));
     }
     virtual CellMemoryShareOutcome issue_memory_share(const CellIssueMemoryShareRequest&) {
         return cell::NotCommitted{err("cell.unsupported", "memory shares are not supported")};

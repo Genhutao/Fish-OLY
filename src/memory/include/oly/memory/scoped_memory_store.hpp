@@ -6,6 +6,7 @@
 
 #include "oly/memory/scoped_memory.hpp"
 #include "oly/memory/embedding.hpp"
+#include "oly/memory/memory_context.hpp"
 
 #include <functional>
 #include <memory>
@@ -79,6 +80,20 @@ public:
         return unexpected(err("memory.unsupported", "memory embeddings are not supported"));
     }
     virtual void set_embedding_provider(std::shared_ptr<const MemoryEmbeddingProvider>) {}
+
+    // RMContext immutable pinned recall context ledger with current-state redaction.
+    // Non-pure defaults keep custom test doubles source-compatible.
+    virtual Result<MemoryContextView> materialize_memory_context(
+        const MemoryContextPinRequest&) {
+        return unexpected(err("memory.unsupported", "memory contexts are not supported"));
+    }
+    virtual Result<MemoryContextView> get_memory_context(const GetMemoryContextRequest&) {
+        return unexpected(err("memory.unsupported", "memory contexts are not supported"));
+    }
+    virtual Result<std::uint32_t> gc_expired_memory_contexts(const cell::TenantId&,
+                                                             std::uint32_t) {
+        return unexpected(err("memory.unsupported", "memory contexts are not supported"));
+    }
 };
 
 // Reference single-process implementation. Not thread-safe; callers serialize it.
@@ -124,6 +139,12 @@ public:
     Result<MemoryEmbeddingRecordResult> record_embeddings(
         const std::vector<MemoryEmbeddingRecord>& records) override;
     void set_embedding_provider(std::shared_ptr<const MemoryEmbeddingProvider> provider) override;
+    Result<MemoryContextView> materialize_memory_context(
+        const MemoryContextPinRequest& request) override;
+    Result<MemoryContextView> get_memory_context(
+        const GetMemoryContextRequest& request) override;
+    Result<std::uint32_t> gc_expired_memory_contexts(const cell::TenantId& tenant,
+                                                     std::uint32_t limit) override;
 
 private:
     struct Impl;

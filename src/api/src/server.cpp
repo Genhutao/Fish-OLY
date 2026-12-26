@@ -6462,6 +6462,9 @@ unsigned status_for(const Error& e) {
         e.code == "memory.visibility_limit_exceeded" ||
         e.code == "memory.lineage_unknown") return 400;
     if (e.code == "memory.permission_denied") return 403;
+    if (e.code == "memory.context_expired") return 410;
+    if (e.code == "memory.context_not_found") return 404;
+    if (e.code == "memory.context_immutable") return 409;
     if (e.code == "memory.not_found" || e.code == "memory.review_target_missing" ||
         e.code == "memory.legacy_fingerprint_unknown" ||
         e.code == "memory.legacy_target_missing" ||
@@ -7144,6 +7147,52 @@ Result<CrossOwnerQuery> cross_owner_query(std::string_view query, PrincipalId ca
         share = *parsed;
     }
     return CrossOwnerQuery{owner, caller, share};
+}
+
+bj::object memory_context_json(const memory::MemoryContextView& v) {
+    bj::object out;
+    const auto& h = v.header;
+    out["context_id"] = h.context_id.str();
+    out["binding_key"] = hex_bytes(h.binding_key.bytes);
+    out["policy_digest"] = hex_bytes(h.policy_digest.bytes);
+    out["context_digest"] = hex_bytes(h.context_digest.bytes);
+    out["session"] = h.session.str();
+    out["turn_seq"] = h.turn_seq;
+    out["requester"] = h.requester.str();
+    out["mode"] = memory::memory_recall_mode_name(h.mode);
+    out["origin"] = memory::memory_context_origin_name(h.origin);
+    out["policy_label"] = h.policy_label;
+    out["query"] = h.query;
+    out["item_count"] = h.item_count;
+    out["pinned_item_count"] = v.pinned_item_count;
+    out["redacted_count"] = v.redacted_count;
+    out["created_at_ms"] = h.created_at_ms;
+    out["expires_at_ms"] = h.expires_at_ms;
+    out["wall_ms"] = v.wall_ms;
+    out["replayed"] = v.replayed;
+    bj::array items;
+    for (const auto& item : v.items) {
+        bj::object o;
+        o["ordinal"] = item.ordinal;
+        o["owner"] = item.scope.owner.str();
+        o["persona"] = item.scope.persona.str();
+        o["session"] = item.scope.session.str();
+        o["memory"] = item.memory.str();
+        o["candidate_revision"] = item.candidate_revision;
+        o["overlay_revision"] = item.overlay_revision;
+        o["share_grant"] = item.share_grant ? bj::value(item.share_grant->str())
+                                            : bj::value(nullptr);
+        o["content"] = item.content;
+        bj::object score;
+        score["total_q16"] = item.score.total_q16;
+        score["base_total_q16"] = item.score.base_total_q16;
+        score["vector_q16"] = item.score.vector_q16;
+        score["rrf_q16"] = item.score.rrf_q16;
+        o["score"] = std::move(score);
+        items.push_back(std::move(o));
+    }
+    out["items"] = std::move(items);
+    return out;
 }
 
 bj::object memory_share_json(const memory::MemoryShareGrant& g) {
@@ -10898,6 +10947,194 @@ awaitable<http::response<http::string_body>> handle_cell(
         }
         const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // ══ RMContext pinned recall context ledger ═════════════════════════════
+    // POST /v1/cell/worlds/{world}/memory-contexts — materialize (idempotent by binding).
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "memory-contexts") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto cross_q = cell_http::cross_owner_query(query, cred->principal);
+        if (!cross_q) co_return err_res(400, "validation_failed", cross_q.error().message);
+
+        memory::MemoryContextPinRequest pin;
+        pin.recall.scope = memory::MemoryScope{*tenant, *world_id, cross_q->owner,
+                                               cred->principal, SessionId{}};
+        pin.recall.requester = cross_q->requester;
+        pin.recall.share_grant = cross_q->share;
+        if (const auto* pv = cell_http::field(*body, "persona"); pv && !pv->is_null()) {
+            const auto persona = cell_http::id_field<PrincipalId>(*body, "persona");
+            if (!persona || persona->is_nil())
+                co_return err_res(400, "validation_failed", "persona must be a non-nil ULID");
+            pin.recall.scope.persona = *persona;
+        } else {
+            pin.recall.scope.persona = cross_q->owner;
+        }
+        const auto session = cell_http::id_field<SessionId>(*body, "session");
+        if (!session || session->is_nil())
+            co_return err_res(400, "validation_failed", "session must be a non-nil ULID");
+        pin.recall.scope.session = *session;
+        if (const auto* qv = cell_http::field(*body, "q"); qv && !qv->is_null()) {
+            if (!qv->is_string())
+                co_return err_res(400, "validation_failed", "q must be a string");
+            const auto& sv = qv->as_string();
+            pin.recall.query.assign(sv.data(), sv.size());
+            if (pin.recall.query.size() > memory::max_scoped_memory_query)
+                co_return err_res(400, "validation_failed", "q exceeds maximum length");
+        }
+        const auto int_field = [&](const char* name, std::int64_t lo, std::int64_t hi,
+                                   std::int64_t def, std::int64_t& out) -> bool {
+            const auto* v = cell_http::field(*body, name);
+            if (v == nullptr || v->is_null()) { out = def; return true; }
+            if (!v->is_int64() || v->as_int64() < lo || v->as_int64() > hi) return false;
+            out = v->as_int64();
+            return true;
+        };
+        std::int64_t turn_seq{}, ttl_ms{}, limit{};
+        if (!int_field("turn_seq", 0, std::numeric_limits<std::int64_t>::max(), 0, turn_seq) ||
+            !int_field("ttl_ms", memory::min_memory_context_ttl_ms,
+                       memory::max_memory_context_ttl_ms, 60000, ttl_ms) ||
+            !int_field("limit", 1, static_cast<std::int64_t>(memory::max_memory_context_items),
+                       10, limit)) {
+            co_return err_res(400, "validation_failed", "turn_seq, ttl_ms or limit out of range");
+        }
+        pin.turn_seq = static_cast<std::uint64_t>(turn_seq);
+        pin.ttl_ms = ttl_ms;
+        pin.recall.limit = static_cast<std::uint32_t>(limit);
+        if (const auto* vv = cell_http::field(*body, "mode"); vv && !vv->is_null()) {
+            if (!vv->is_string()) co_return err_res(400, "validation_failed", "mode invalid");
+            const auto& sv = vv->as_string();
+            const auto m = memory::memory_recall_mode_from_name(
+                std::string_view{sv.data(), sv.size()});
+            if (!m) co_return err_res(400, "validation_failed", "mode must be lexical, hybrid or vector");
+            pin.recall.mode = *m;
+        }
+        if (const auto* vv = cell_http::field(*body, "vector_consistency"); vv && !vv->is_null()) {
+            if (!vv->is_string())
+                co_return err_res(400, "validation_failed", "vector_consistency invalid");
+            const auto& sv = vv->as_string();
+            const auto vc = memory::memory_vector_consistency_from_name(
+                std::string_view{sv.data(), sv.size()});
+            if (!vc)
+                co_return err_res(400, "validation_failed",
+                                  "vector_consistency must be best_effort or strict");
+            pin.recall.vector_consistency = *vc;
+        }
+        if (const auto* sv = cell_http::field(*body, "session_scope"); sv && !sv->is_null()) {
+            if (!sv->is_string())
+                co_return err_res(400, "validation_failed", "session_scope invalid");
+            const auto& bs = sv->as_string();
+            const std::string scope_name{bs.data(), bs.size()};
+            if (scope_name == "exact") {}
+            else if (scope_name == "lineage") pin.recall.include_ancestors = true;
+            else if (scope_name == "persona") pin.recall.include_persona_sessions = true;
+            else co_return err_res(400, "validation_failed",
+                                   "session_scope must be exact, lineage or persona");
+        }
+        if (const auto* ov = cell_http::field(*body, "origin"); ov && !ov->is_null()) {
+            if (!ov->is_string()) co_return err_res(400, "validation_failed", "origin invalid");
+            const auto& bs = ov->as_string();
+            const auto o = memory::memory_context_origin_from_name(
+                std::string_view{bs.data(), bs.size()});
+            if (!o) co_return err_res(400, "validation_failed", "origin must be explicit or autonomy");
+            pin.origin = *o;
+        }
+        if (const auto* lv = cell_http::field(*body, "policy_label"); lv && !lv->is_null()) {
+            if (!lv->is_string())
+                co_return err_res(400, "validation_failed", "policy_label must be a string");
+            const auto& bs = lv->as_string();
+            pin.policy_label.assign(bs.data(), bs.size());
+        }
+        auto outcome = co_await impl.cell_offload<Result<memory::MemoryContextView>>(
+            [gateway, pin = std::move(pin)]() mutable {
+                return gateway->pin_memory_context(pin);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (!outcome->has_value())
+            co_return err_res(cell_http::status_for(outcome->error()), outcome->error().code,
+                              outcome->error().message);
+        co_return json_res((**outcome).replayed ? 200 : 201,
+                           cell_http::memory_context_json(**outcome));
+    }
+
+    // GET /v1/cell/worlds/{world}/memory-contexts?session=&turn_seq=&policy_digest=
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "memory-contexts") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto sid_q = raw_query_param(query, "session", 32);
+        const auto pd_q = raw_query_param(query, "policy_digest", 64);
+        if (!sid_q.present || !sid_q.valid || !pd_q.present || !pd_q.valid)
+            co_return err_res(400, "validation_failed",
+                              "session and policy_digest query params are required");
+        const auto sid = SessionId::from_string(sid_q.value);
+        if (!sid || sid->is_nil())
+            co_return err_res(400, "validation_failed", "session must be a non-nil ULID");
+        if (pd_q.value.size() != 64)
+            co_return err_res(400, "validation_failed", "policy_digest must be 64 hex chars");
+        ContentId pd{};
+        for (std::size_t i = 0; i < 32; ++i) {
+            unsigned byte = 0;
+            const auto r = std::from_chars(pd_q.value.data() + i * 2,
+                                           pd_q.value.data() + i * 2 + 2, byte, 16);
+            if (r.ec != std::errc{} || r.ptr != pd_q.value.data() + i * 2 + 2)
+                co_return err_res(400, "validation_failed", "policy_digest must be hex");
+            pd.bytes[i] = static_cast<std::byte>(byte);
+        }
+        const auto ts_q = cell_http::query_u64_checked(query, "turn_seq");
+        if (ts_q.present && (!ts_q.valid ||
+                             ts_q.value > static_cast<std::uint64_t>(
+                                              std::numeric_limits<std::int64_t>::max())))
+            co_return err_res(400, "validation_failed", "turn_seq invalid");
+        memory::GetMemoryContextRequest request;
+        request.tenant = *tenant;
+        request.world = *world_id;
+        request.requester = cred->principal;
+        request.session = *sid;
+        request.turn_seq = ts_q.present ? ts_q.value : 0;
+        request.policy_digest = pd;
+        auto outcome = co_await impl.cell_offload<Result<memory::MemoryContextView>>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->get_memory_context(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (!outcome->has_value())
+            co_return err_res(cell_http::status_for(outcome->error()), outcome->error().code,
+                              outcome->error().message);
+        co_return json_res(200, cell_http::memory_context_json(**outcome));
+    }
+
+    // GET /v1/cell/worlds/{world}/memory-contexts/{context_id}
+    if (req.method() == http::verb::get && seg.size() == 6 && seg[2] == "worlds" &&
+        seg[4] == "memory-contexts") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto cid = memory::MemoryContextId::from_string(seg[5]);
+        if (!cid || cid->is_nil())
+            co_return err_res(400, "validation_failed", "context_id must be a non-nil ULID");
+        memory::GetMemoryContextRequest request;
+        request.tenant = *tenant;
+        request.world = *world_id;
+        request.requester = cred->principal;
+        request.context_id = *cid;
+        auto outcome = co_await impl.cell_offload<Result<memory::MemoryContextView>>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->get_memory_context(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (!outcome->has_value())
+            co_return err_res(cell_http::status_for(outcome->error()), outcome->error().code,
+                              outcome->error().message);
+        co_return json_res(200, cell_http::memory_context_json(**outcome));
     }
 
     // ══ F3 cross-owner read capability shares ══════════════════════════════

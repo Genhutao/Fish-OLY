@@ -5,6 +5,7 @@
 #include "oly/core/ulid.hpp"
 #include "oly/log/log.hpp"
 #include "oly/memory/scoped_memory.hpp"
+#include "oly/memory/memory_context.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -138,6 +139,38 @@ const char* autonomy_alert_code(const AutonomyTickResult& result) noexcept {
     return nullptr;
 }
 
+const char* autonomy_memory_visibility_name(AutonomyMemoryVisibility v) noexcept {
+    switch (v) {
+    case AutonomyMemoryVisibility::exact_session: return "exact_session";
+    case AutonomyMemoryVisibility::lineage_chain: return "lineage_chain";
+    case AutonomyMemoryVisibility::persona_sessions: return "persona_sessions";
+    }
+    return "exact_session";
+}
+
+std::optional<AutonomyMemoryVisibility> autonomy_memory_visibility_from_name(
+    std::string_view name) noexcept {
+    if (name == "exact_session") return AutonomyMemoryVisibility::exact_session;
+    if (name == "lineage_chain") return AutonomyMemoryVisibility::lineage_chain;
+    if (name == "persona_sessions") return AutonomyMemoryVisibility::persona_sessions;
+    return std::nullopt;
+}
+
+const char* autonomy_memory_context_mode_name(AutonomyMemoryContextMode m) noexcept {
+    switch (m) {
+    case AutonomyMemoryContextMode::ephemeral: return "ephemeral";
+    case AutonomyMemoryContextMode::pinned_turn: return "pinned_turn";
+    }
+    return "ephemeral";
+}
+
+std::optional<AutonomyMemoryContextMode> autonomy_memory_context_mode_from_name(
+    std::string_view name) noexcept {
+    if (name == "ephemeral") return AutonomyMemoryContextMode::ephemeral;
+    if (name == "pinned_turn") return AutonomyMemoryContextMode::pinned_turn;
+    return std::nullopt;
+}
+
 Result<void> validate_autonomy_worker_options(const AutonomyWorkerOptions& options) {
     if (options.tenant.is_nil()) {
         return unexpected(invalid_option("tenant", "must be a non-nil ULID"));
@@ -172,6 +205,34 @@ Result<void> validate_autonomy_worker_options(const AutonomyWorkerOptions& optio
     }
     if (options.memory_recall_limit > d::max_director_autonomy_memories) {
         return unexpected(invalid_option("memory_recall_limit", "must be 0..8"));
+    }
+    switch (options.memory_visibility) {
+    case AutonomyMemoryVisibility::exact_session:
+    case AutonomyMemoryVisibility::lineage_chain:
+    case AutonomyMemoryVisibility::persona_sessions: break;
+    default: return unexpected(invalid_option("memory_visibility", "is not supported"));
+    }
+    switch (options.memory_recall_mode) {
+    case memory::MemoryRecallMode::lexical:
+    case memory::MemoryRecallMode::hybrid:
+    case memory::MemoryRecallMode::vector: break;
+    default: return unexpected(invalid_option("memory_recall_mode", "is not supported"));
+    }
+    switch (options.memory_vector_consistency) {
+    case memory::MemoryVectorConsistency::best_effort:
+    case memory::MemoryVectorConsistency::strict: break;
+    default:
+        return unexpected(invalid_option("memory_vector_consistency", "is not supported"));
+    }
+    switch (options.memory_context_mode) {
+    case AutonomyMemoryContextMode::ephemeral:
+    case AutonomyMemoryContextMode::pinned_turn: break;
+    default:
+        return unexpected(invalid_option("memory_context_mode", "is not supported"));
+    }
+    if (options.memory_context_ttl_ms < memory::min_memory_context_ttl_ms ||
+        options.memory_context_ttl_ms > memory::max_memory_context_ttl_ms) {
+        return unexpected(invalid_option("memory_context_ttl_ms", "must be 100..2592000000 ms"));
     }
     return {};
 }
@@ -562,7 +623,16 @@ struct AutonomyWorker::Impl {
             std::vector<std::string_view> output_views;
             output_views.reserve(outputs.size());
             for (const auto& output : outputs) output_views.push_back(output);
-            const auto memories = recall_memory_context(session, run, pending, outputs, result);
+            bool defer_for_context = false;
+            const auto memories = recall_memory_context(session, run, pending, outputs,
+                                                        result, defer_for_context);
+            if (defer_for_context) {
+                // Strict vector freshness could not be satisfied: never silently run
+                // the model without the demanded memory context and never burn a
+                // model attempt; retry on a later sweep.
+                ++result.skipped;
+                return;
+            }
             std::vector<std::string_view> memory_views;
             memory_views.reserve(memories.size());
             for (const auto& memory : memories) memory_views.push_back(memory);
@@ -774,18 +844,66 @@ struct AutonomyWorker::Impl {
                                                    const d::DirectorAutonomyRun& run,
                                                    const d::DirectorPending& pending,
                                                    const std::vector<std::string>& outputs,
-                                                   AutonomyTickResult& result) {
+                                                   AutonomyTickResult& result,
+                                                   bool& defer_step) {
+        defer_step = false;
         std::vector<std::string> memories;
         if (options.memory_recall_limit == 0) return memories;
         memory::MemoryRecallRequest request;
         request.scope = memory::MemoryScope{options.tenant, options.world, options.actor,
                                             options.actor, session};
+        request.requester = options.actor;
         request.query = memory_recall_query(pending, run, outputs);
         request.reference_time_ms = run.active_turn_created_at_ms;
         request.limit = options.memory_recall_limit;
+        request.mode = options.memory_recall_mode;
+        request.vector_consistency = options.memory_vector_consistency;
+        switch (options.memory_visibility) {
+        case AutonomyMemoryVisibility::exact_session: break;
+        case AutonomyMemoryVisibility::lineage_chain:
+            request.include_ancestors = true;
+            break;
+        case AutonomyMemoryVisibility::persona_sessions:
+            request.include_persona_sessions = true;
+            break;
+        }
+
+        const auto collect_error = [&](const oly::Error& e) {
+            if (e.code != "memory.unavailable") ++result.recall_failures;
+            if (options.memory_vector_consistency == memory::MemoryVectorConsistency::strict &&
+                options.memory_recall_mode != memory::MemoryRecallMode::lexical &&
+                (e.code == "memory.vector_index_stale" ||
+                 e.code == "memory.embedding_unavailable" ||
+                 e.code == "memory.embedding_provider_rejected" ||
+                 e.code == "memory.embedding_invalid_response")) {
+                defer_step = true;
+            }
+        };
+
+        if (options.memory_context_mode == AutonomyMemoryContextMode::pinned_turn) {
+            memory::MemoryContextPinRequest pin;
+            pin.recall = request;
+            pin.turn_seq = run.active_turn_seq;
+            pin.ttl_ms = options.memory_context_ttl_ms;
+            pin.origin = memory::MemoryContextOrigin::autonomy;
+            pin.policy_label = std::string{"autonomy."} +
+                               autonomy_memory_visibility_name(options.memory_visibility) +
+                               "." + memory::memory_recall_mode_name(options.memory_recall_mode);
+            auto pinned = service->pin_memory_context(pin);
+            if (!pinned) {
+                collect_error(pinned.error());
+                return memories;
+            }
+            memories.reserve(pinned->items.size());
+            for (const auto& item : pinned->items) {
+                if (!item.content.empty()) memories.push_back(item.content);
+            }
+            return memories;
+        }
+
         auto recalled = service->recall_memory(request);
         if (!recalled) {
-            if (recalled.error().code != "memory.unavailable") ++result.recall_failures;
+            collect_error(recalled.error());
             return memories;
         }
         memories.reserve(recalled->hits.size());

@@ -253,6 +253,35 @@ Result<memory::MemoryExplainResult> explain_memory(
     return options.memory_store->explain(resolved);
 }
 
+Result<memory::MemoryContextView> pin_memory_context(
+    const CellServiceOptions& options, const memory::MemoryContextPinRequest& request) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    auto valid = memory::validate_memory_context_pin_request(request);
+    if (!valid) return unexpected(valid.error());
+    memory::MemoryContextPinRequest resolved = request;
+    if (request.recall.include_ancestors) {
+        auto graph = timeline_lineage(
+            options, timeline::TimelineScope{request.recall.scope.tenant,
+                                             request.recall.scope.world},
+            request.recall.scope.session, request.recall.scope.owner);
+        if (!graph) return unexpected(graph.error());
+        resolved.recall.lineage = &*graph;
+    }
+    return options.memory_store->materialize_memory_context(resolved);
+}
+
+Result<memory::MemoryContextView> get_memory_context(
+    const CellServiceOptions& options, const memory::GetMemoryContextRequest& request) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    auto valid = memory::validate_get_memory_context_request(request);
+    if (!valid) return unexpected(valid.error());
+    return options.memory_store->get_memory_context(request);
+}
+
 MemoryShareOutcome execute_issue_memory_share(const CellServiceOptions& options,
                                                const IssueMemoryShareRequest& request) {
     if (!options.memory_store) {

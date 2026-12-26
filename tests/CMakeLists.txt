@@ -271,6 +271,11 @@ if(TARGET Oly::memory_embedding_worker AND TARGET Oly::memory_pg)
 endif()
 endif()
 
+if(TARGET Oly::memory_pg)
+    target_sources(oly_tests PRIVATE unit/test_memory_context.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::memory_pg)
+endif()
+
 if(TARGET Oly::timeline_pg)
     target_sources(oly_tests PRIVATE unit/test_timeline_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::timeline_pg)
