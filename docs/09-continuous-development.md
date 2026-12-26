@@ -616,7 +616,19 @@ F5++++++ 的执行器已经把纯文本任务接成模型执行闭环，但旧�
 - 尚未覆盖：refresh_token/offline_access 与登录会话撤销、`at_hash`/`c_hash` 校验、`private_key_jwt`/mTLS、自定义 scope/claim 映射、多实例共享待完成台账、授权码登录实时审计分页。不改变 N2–N5 未完成状态。
 - **定向验证**：完整 Release 全树构建收敛；`[net][http]` 6 个用例/143 条断言（含 POST 表单/头/重定向不跟随/请求与响应上限/选项拒绝/明文非回环拒绝）；`[api][external_login]` 6/272（PKCE RFC 7636 向量、v4 配置成功/拒绝矩阵、discovery 认证方式/默认 basic、台账单次消费/过期/容量/并发、ID Token 全量 claims/算法/密钥矩阵、三种客户端认证 stub 换 token 与错误路径）；`[api][external_identity]` 15/645（含新增 golden HTTP 授权码登录、state 重放、IdP 拒绝、nonce 篡改、密钥轮换触发刷新、指标、未配置 503）；`[app][budget]` 1/24；gate 7/4613；完整 Release CTest **18/18**（203.87 s，`oly.pg` 134.00 s；三项 PG DSN 显式指向专用回环库）。无 schema/迁移与脚本门禁变更（保持迁移 37）；最终构建上补跑运维脚本：运行角色真实 PG 7/7（13.54 s）、逻辑恢复 9/9（21.53 s，迁移 1–37、37 张表与 sequence 核对）、`test_provision_cli.py` 1/1（10.90 s）、双角色部署冒烟 3/3（9.39 s，真实 `oly-server`/`oly-task-worker`/`oly-supervisor` 生产进程）、`test_build.py` 28/28（0.35 s）。
 
+## 2026-12-26 F3→F5 自治步骤记忆召回上下文
+
+F5++++++ 的自治步骤提示词已携带前序模型输出与未召回注入，但没有消费 F3 作用域记忆：F5++++ 已把导演注入物化为 episode，手动记忆与历史交互也可按作用域召回，自治角色却只能看到固定指令和注入窗口，跨步骤/跨回合的角色经历无法延续。本切片把 `CellService::recall_memory` 以只读方式接入 `AutonomyWorker` 的新步骤提交路径，形成“注入 → 记忆 → 召回上下文 → 下一步提示词”的闭环；不新建第二套记忆权威，不写回记忆/时间线，不新增 schema/迁移/DSN/HTTP 路由或锁（保持迁移 37）。决策见 07 §8.1.37（D-AUTO-6..8），路线见 08 队列表第 24 行。代码提交 `fb1c7b8`。
+
+- **提示词与有界截断。** `build_director_autonomy_prompt` 新增可选 `recalled_memories` 参数：在固定指令行后、前序输出与 pending 注入前按召回顺序追加 `\n[memory] <content>`，最多 `max_director_autonomy_memories=8` 条且总长 ≤64 KiB；`AutonomyPrompt` 新增 `memories_included`/`memories_truncated`。空 body 或单条 >64 KiB 拒绝为 `director.invalid_autonomy_prompt`；条数/字节预算溢出只截断记忆段（不切 UTF-8 字符，不影响后续前序输出/注入段），无记忆时提示词与旧形式逐字节一致。
+- **召回输入与作用域。** 仅准备提交新 `step_command` 时（观察/重放既有回执不重算 prompt）调用一次，`MemoryScope{tenant,world,owner=actor,persona=actor,session}`（actor 为 `OLY_AUTONOMY_ACTOR`，session 为精确分支点，`include_ancestors=false`），`query` 由本步注入窗口内的 pending 注入正文换行拼接并按 UTF-8 整字符截到 4096 字节（无注入则回退最新前序输出前缀，无输出为空 query），`reference_time_ms=active_turn_created_at_ms`，`limit=memory_recall_limit`；不直接读记忆表、不写记忆/时间线、不改变注入消费与游标/检查点语义。
+- **失败隔离与观测。** `AutonomyWorkerOptions::memory_recall_limit`（0..8，默认 4，0 关闭；>8 为 `autonomy.invalid_options`）；`OLY_AUTONOMY_RECALL_LIMIT`（0..8，默认 4）经 `size_from_env` 解析并加入 `configured_cell_dsn()` 关联键清单与无 worker 构建拒绝分支，启用日志输出 `recall_limit`。`memory.unavailable`（未配置记忆存储）静默跳过且不计数；其他召回失败只累加 `recall_failures` 并限频告警（67），步骤以无记忆 prompt 继续、不消耗 `step_attempts`、不触发驻留或 `degraded()`。新增计数 `steps_with_memory`（仅首次非重放提交且 prompt 含 ≥1 记忆块）与 `recall_failures`，`/v1/metrics` 导出 `oly_autonomy_worker_steps_with_memory_total`、`oly_autonomy_worker_recall_failures_total`。
+- 尚未覆盖：语义重排/向量召回、跨 scope 检索、召回结果回写或 `include_ancestors` 谱系扩展、按角色设定/人格写入自动记忆、多实例共享召回缓存。不改变 N2–N5 未完成状态。
+- **定向验证**：纯领域 prompt 记忆布局用例（顺序、无记忆逐字节兼容、空/超大拒绝、8 条上限、18 KiB UTF-8 三条整块第四条不切字）；真实 PG + 回环模型 golden 三阶段（`memory_recall_limit=0` 无 `[memory]`/`steps_with_memory=0`；启用 4 含本 scope 记忆且不含其他 session 跨分支记忆、`steps_with_memory=1`；召回持续失败时 `recall_failures=1`、无 `[memory]`、步骤仍 committed 且不降级），`[autonomy][worker]` 覆盖选项边界 0..8；定向 `[director][autonomy]` 12/1632、`[autonomy][worker]` 1/5、`[integration][cell_pg][autonomy][golden]` 4/1350、`[gate]` 7/4613；完整 Release CTest **18/18**（227.35 s，`oly.pg` 121.27 s，三项 PG DSN 显式指向专用回环库）；全树 Release build 收敛；最终构建上重跑脚本门禁：运行角色真实 PG 7/7（11.71 s）、逻辑恢复 9/9（21.37 s，迁移 1–37）、`test_provision_cli.py` 1/1（10.74 s）、双角色部署冒烟 3/3（11.65 s）、`test_build.py` 28/28（0.43 s）。无 schema/迁移与脚本门禁变更。
+
 ## 最新验证
+
+- **F3→F5 自治步骤记忆召回上下文（无迁移）。** `[director][autonomy]` 12/1632、`[autonomy][worker]` 1/5、`[integration][cell_pg][autonomy][golden]` 4/1350、gate 7/4613；完整 Release CTest 18/18（227.35 s，`oly.pg` 121.27 s；三项 PG DSN 显式指向专用回环库）；全树 Release build 收敛；最终构建上重跑脚本门禁：运行角色 7/7（11.71 s）、逻辑恢复 9/9（21.37 s，迁移 1–37）、`test_provision_cli.py` 1/1（10.74 s）、双角色部署冒烟 3/3（11.65 s）、`test_build.py` 28/28（0.43 s）；无 schema/迁移与脚本门禁变更（保持迁移 37）。
 
 - **OIDC 授权码登录（配置版本 4，无迁移）。** `[net][http]` 6/143、`[api][external_login]` 6/272、`[api][external_identity]`（含 golden 登录 e2e）15/645、`[app][budget]` 1/24、gate 7/4613；完整 Release CTest 18/18（203.87 s，`oly.pg` 134.00 s）；全树构建收敛；脚本门禁无变化（迁移保持 37）；真实 PG 运行角色 7/7、逻辑恢复 9/9（迁移 1–37）、`test_provision_cli.py` 1/1、双角色部署冒烟 3/3、`test_build.py` 28/28 已在最终构建上重跑通过。
 
@@ -733,6 +745,7 @@ F5++++++ 的执行器已经把纯文本任务接成模型执行闭环，但旧�
 2. **N2 其余出口**：纯文本任务组件闭环、可选固定任务费用一次结算、OLYC/OLYH 恢复基础、本地 spool/保守核对/外置 shutdown slot 均已有组件验收；尚未接入正式入口。精确候选恢复、永久安装栅栏、schema9 提案与 schema10 显式激活/安装/确认、已激活后继的显式恢复及固定原批次移交已实现并验收；继续补陈旧后继退出、未决 claims 权威收束与文件安全退役。Unknown 后的某次 NotCommitted 不能证明前次未提交，替换必须经过明确权威协议，不能仅重新调用 revalidator。不能拿 shutdown spool 代替安装前持久化，亦不能拿候选切片代替全部停机/崩溃出口。继续推进 unknown 外部效果对账、可变 usage 计费、冷热执行、驱逐不丢唤醒、端到端 credit 与公平性。N2 整体仍未完成。
 3. **N3 接线**：应用层权限/事务接线、旧 Store/View/runtime 按域迁入，补完整版本化结构、增量派生和预算重建；导演/分叉/配置/费用按依赖推进，N3 整体未完成。另将现有 ULID 文本位序兼容列入版本化迁移：当前 formatter 从 bytes[15] 低位遍历，字符串不保完整 raw ID 数值序，也不能未经转换当作标准 ULID byte 映射；本轮只修 spool 以完整 ID 排序，不静默改动旧 encode/decode 或既有持久身份。标准互通须有显式版本/转换与歧义回归。
 4. **N4/N5**：非空逻辑恢复已验证；在外部 HA 环境具备后单独验收故障切换、持久证据及完整灾备，再按域转换与退出旧路径。逻辑恢复局部通过不完成 N4/N5，当前 `local_flush` 不扩张为生产 HA 承诺。
+5. **F3/F5 记忆消费**：自治步骤提示词已只读接入同作用域 F3 记忆召回（§8.1.37，`OLY_AUTONOMY_RECALL_LIMIT` 默认 4/0..8，召回失败只计数不阻塞步骤）；继续推进语义重排/向量召回、跨 scope 检索、召回结果回写与多实例共享召回上下文，不改变 F3 作用域私有权威与现有失败/降级边界。
 
 当前未记录外部阻塞。已解决的构建编码、writer 通知收尾、客户端 deadline、连接池与启动配置、记忆异常原子性、持久恢复扫描、epoch recovery 及 known-result journal 不再列作待实施项。旧路径的回执 claim 终生上限、全史恢复和拓扑耦合仍按 08 的边界推进。
 
