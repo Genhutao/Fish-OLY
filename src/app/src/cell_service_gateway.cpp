@@ -354,6 +354,17 @@ Result<world::WorldView> CellServiceGateway::get_world(const api::CellWorldReadR
     return service_->get_world(converted);
 }
 
+Result<world::WorldPage> CellServiceGateway::list_worlds(
+    const api::CellWorldListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListWorldsRequest converted;
+    converted.tenant = request.tenant;
+    converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_world = request.after_world;
+    return service_->list_worlds(converted);
+}
+
 Result<std::vector<world::RoleView>> CellServiceGateway::list_world_roles(
     const api::CellWorldReadRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));

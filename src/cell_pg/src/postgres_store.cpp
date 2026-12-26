@@ -11162,6 +11162,149 @@ Result<world::WorldView> PostgresCellStore::read_world(const world::WorldKey& ke
     return view;
 }
 
+Result<world::WorldPage> PostgresCellStore::list_worlds(
+    const world::WorldListRequest& request) {
+    if (request.tenant.is_nil() || request.reader.is_nil() || request.limit == 0 ||
+        request.limit > world::max_world_list_limit ||
+        (request.after_world && request.after_world->is_nil())) {
+        return unexpected(err("world.invalid_command", "invalid world list request"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<world::WorldPage> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now = read_db_wall_ms(conn);
+    if (!now) return fail(now.error());
+
+    // Owner rows carry implicit all-world permissions; otherwise active grants
+    // (role revision pinned, revoked_at null, expires_at strictly after DB now) are
+    // OR-combined exactly like read_world_actor_access. The outer predicate filters
+    // to perm_read_world so unreadable worlds are invisible rather than errors.
+    Params params;
+    params.add_id(request.tenant);
+    if (request.after_world) params.add_id(*request.after_world);
+    else params.add_null();
+    params.add_id(request.reader);
+    params.add_i64(static_cast<std::int64_t>(world::all_world_permissions));
+    params.add_i64(*now);
+    params.add_i64(static_cast<std::int64_t>(world::perm_read_world));
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+    auto rows = exec_params(conn,
+        "SELECT listed.world_id, listed.canon_schema, listed.canon_digest, "
+        "listed.lifecycle, listed.created_at_ms, listed.created_by, listed.head_seq, "
+        "listed.state_revision, listed.policy_revision, listed.acl_revision, "
+        "listed.effective_permissions, listed.partition_id FROM ("
+        " SELECT w.world_id, w.canon_schema, w.canon_digest, w.lifecycle::text AS lifecycle, "
+        "  w.created_at_ms, w.created_by, h.head_seq, h.state_revision, "
+        "  h.policy_revision, h.acl_revision, "
+        "  CASE WHEN EXISTS (SELECT 1 FROM oly_cell.world_owners o "
+        "    WHERE o.tenant_id = w.tenant_id AND o.world_id = w.world_id "
+        "      AND o.principal_id = $3) THEN $4::bigint "
+        "   ELSE COALESCE(g.eff, 0::bigint) END AS effective_permissions, "
+        "  w.partition_id "
+        " FROM oly_cell.worlds w "
+        " JOIN oly_cell.stream_heads h ON h.tenant_id = w.tenant_id "
+        "  AND h.stream_id = w.world_id "
+        " LEFT JOIN LATERAL ("
+        "  SELECT bit_or((r.permissions | gr.extra_permissions))::bigint AS eff "
+        "  FROM oly_cell.world_grants gr "
+        "  JOIN oly_cell.world_roles r ON r.tenant_id = gr.tenant_id "
+        "   AND r.world_id = gr.world_id AND r.role_name = gr.role_name "
+        "   AND r.revision = gr.role_revision "
+        "  WHERE gr.tenant_id = w.tenant_id AND gr.world_id = w.world_id "
+        "   AND gr.principal_id = $3 AND gr.revoked_at_ms IS NULL "
+        "   AND (gr.expires_at_ms IS NULL OR gr.expires_at_ms > $5)"
+        " ) g ON TRUE "
+        " WHERE w.tenant_id = $1 AND ($2::bytea IS NULL OR w.world_id > $2::bytea)"
+        ") listed WHERE (listed.effective_permissions & $6::bigint) = $6::bigint "
+        "ORDER BY listed.world_id LIMIT $7",
+        params);
+    if (!rows) return fail(rows.error());
+
+    const auto available = static_cast<std::uint64_t>(PQntuples(rows->get()));
+    const auto take = static_cast<int>(std::min<std::uint64_t>(available, request.limit));
+    world::WorldPage page;
+    page.truncated = available > static_cast<std::uint64_t>(take);
+    page.worlds.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
+        auto world_id = id_at<world::WorldId>(rows->get(), i, 0);
+        auto canon_schema = i64_at(rows->get(), i, 1);
+        auto canon_digest = content_at(rows->get(), i, 2);
+        auto lifecycle = lifecycle_from(text_at(rows->get(), i, 3));
+        auto created_at = i64_at(rows->get(), i, 4);
+        auto created_by = id_at<PrincipalId>(rows->get(), i, 5);
+        auto head_seq = i64_at(rows->get(), i, 6);
+        auto state_rev = i64_at(rows->get(), i, 7);
+        auto policy_rev = i64_at(rows->get(), i, 8);
+        auto acl_rev = i64_at(rows->get(), i, 9);
+        auto effective = i64_at(rows->get(), i, 10);
+        auto partition = i64_at(rows->get(), i, 11);
+        if (!world_id) return fail(world_id.error());
+        if (!canon_schema) return fail(canon_schema.error());
+        if (!canon_digest) return fail(canon_digest.error());
+        if (!lifecycle) {
+            return fail(err("cell.storage_corrupt", "unknown world lifecycle"));
+        }
+        if (!created_at) return fail(created_at.error());
+        if (!created_by) return fail(created_by.error());
+        if (!head_seq) return fail(head_seq.error());
+        if (!state_rev) return fail(state_rev.error());
+        if (!policy_rev) return fail(policy_rev.error());
+        if (!acl_rev) return fail(acl_rev.error());
+        if (!effective) return fail(effective.error());
+        if (!partition) return fail(partition.error());
+        const auto key = world::WorldKey{request.tenant, *world_id};
+        const auto expected_partition =
+            static_cast<std::int64_t>(partition_for(world_control_stream(key)).value);
+        if (world_id->is_nil() ||
+            (request.after_world && !(*request.after_world < *world_id)) ||
+            *canon_schema <= 0 ||
+            *canon_schema > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) ||
+            canon_digest->is_nil() || *created_at < 0 || created_by->is_nil() ||
+            *head_seq < 0 || *state_rev < 0 || *policy_rev < 0 || *acl_rev < 0 ||
+            *effective < 0 ||
+            !world::is_known_world_permission_mask(
+                static_cast<world::PermissionMask>(*effective)) ||
+            !world::has_world_permission(
+                static_cast<world::PermissionMask>(*effective), world::perm_read_world) ||
+            *partition != expected_partition) {
+            return fail(err("cell.storage_corrupt",
+                            "world list row failed integrity validation"));
+        }
+        world::WorldSummary summary;
+        summary.key = key;
+        summary.canon_schema = static_cast<std::uint32_t>(*canon_schema);
+        summary.canon_digest = *canon_digest;
+        summary.lifecycle = *lifecycle;
+        summary.created_at = UnixMillis{*created_at};
+        summary.created_by = *created_by;
+        summary.version = StreamVersion{Sequence{*head_seq}, Revision{*state_rev},
+                                        Revision{*policy_rev}, Revision{*acl_rev}};
+        summary.reader_permissions =
+            static_cast<world::PermissionMask>(*effective);
+        page.worlds.push_back(std::move(summary));
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return page;
+}
+
 Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
     const world::WorldKey& key, PrincipalId reader) {
     if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {

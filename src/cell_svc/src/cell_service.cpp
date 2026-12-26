@@ -767,6 +767,10 @@ Result<world::WorldView> CellService::get_world(const WorldReadRequest& request)
     return detail::read_world(*impl_->store, request);
 }
 
+Result<world::WorldPage> CellService::list_worlds(const ListWorldsRequest& request) {
+    return detail::list_worlds(*impl_->store, request);
+}
+
 Result<std::vector<world::RoleView>> CellService::list_world_roles(
     const WorldReadRequest& request) {
     return detail::read_world_roles(*impl_->store, request);

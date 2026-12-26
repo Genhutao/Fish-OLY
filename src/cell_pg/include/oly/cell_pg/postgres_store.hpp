@@ -399,6 +399,7 @@ public:
     world::WorldCommandOutcome world_commit(const world::WorldCommitRequest& request) override;
     Result<world::WorldView> read_world(const world::WorldKey& key,
                                         PrincipalId reader) override;
+    Result<world::WorldPage> list_worlds(const world::WorldListRequest& request) override;
     Result<std::vector<world::RoleView>> list_world_roles(const world::WorldKey& key,
                                                           PrincipalId reader) override;
     Result<std::vector<world::GrantView>> list_world_grants(const world::WorldKey& key,

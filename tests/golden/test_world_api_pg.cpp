@@ -584,3 +584,89 @@ TEST_CASE("World PG HTTP runs role grant delegation revoke and lifecycle flow",
     const auto archived_read = body_at(api.get(api.world_path()), 200);
     CHECK(jstr(archived_read.at("lifecycle")) == "archived");
 }
+
+TEST_CASE("World PG HTTP lists readable worlds with bounded pages and permission filters",
+          "[integration][api][cell][world]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL world HTTP e2e skipped");
+    WorldApiFixture api{*pg};
+
+    require_error(api.get("/v1/cell/worlds", "world-owner-admin"), 403,
+                  "insufficient_scope");
+    require_error(api.get("/v1/cell/worlds?limit=0"), 400, "validation_failed");
+    require_error(api.get("/v1/cell/worlds?limit=257"), 400, "validation_failed");
+    require_error(api.get("/v1/cell/worlds?limit=abc"), 400, "validation_failed");
+    require_error(api.get("/v1/cell/worlds?after_world=not-a-ulid"), 400,
+                  "validation_failed");
+    require_error(api.get("/v1/cell/worlds?after_world=00000000000000000000000000"),
+                  400, "validation_failed");
+
+    const auto created = body_at(
+        api.post("/v1/cell/worlds", api.create_world_body(pg->next_id<CommandId>(),
+                                                          "canon-list-v1")),
+        201);
+    const auto detail = body_at(api.get(api.world_path()), 200);
+
+    auto listed = body_at(api.get("/v1/cell/worlds"), 200);
+    CHECK(jstr(listed.at("tenant")) == api.tenant.str());
+    CHECK_FALSE(listed.at("truncated").as_bool());
+    auto worlds = listed.at("worlds").as_array();
+    REQUIRE(worlds.size() == 1);
+    const auto& item = worlds[0].as_object();
+    CHECK(jstr(item.at("world")) == api.world_id.str());
+    CHECK(number(item.at("canon_schema")) == 1);
+    CHECK(jstr(item.at("canon_digest")) == jstr(detail.at("canon_digest")));
+    CHECK(jstr(item.at("lifecycle")) == "active");
+    CHECK(number(item.at("created_at_ms")) == number(detail.at("created_at_ms")));
+    CHECK(jstr(item.at("created_by")) == jstr(detail.at("created_by")));
+    CHECK(item.at("version") == detail.at("version"));
+    CHECK(number(item.at("permissions")) ==
+          static_cast<std::int64_t>(w::all_world_permissions));
+    CHECK_FALSE(item.contains("canon_hex"));
+    CHECK_FALSE(item.contains("owners"));
+
+    // Valid cursor at/after the only world yields an empty, non-truncated page.
+    listed = body_at(api.get("/v1/cell/worlds?after_world=" + api.world_id.str()), 200);
+    CHECK(listed.at("worlds").as_array().empty());
+    CHECK_FALSE(listed.at("truncated").as_bool());
+
+    // Outsiders and members without a read grant see an empty list, not an error.
+    for (const char* token : {"world-member-read", "world-outsider-read"}) {
+        listed = body_at(api.get("/v1/cell/worlds", token), 200);
+        CHECK(listed.at("worlds").as_array().empty());
+        CHECK_FALSE(listed.at("truncated").as_bool());
+    }
+
+    // Granting member a read-only world role exposes only that world with its
+    // effective permissions; revoking hides it again.
+    const auto role_command = pg->next_id<CommandId>();
+    const auto published = body_at(
+        api.post(api.world_path("/roles"),
+                 api.role_body("viewer", w::perm_read_world, 0, role_command)),
+        200);
+    require_committed_body(published, api.tenant.str(), api.world_id.str(), 2);
+    const auto grant_command = pg->next_id<CommandId>();
+    const auto granted = body_at(
+        api.post(api.world_path("/grants"),
+                 api.grant_body(api.member, "viewer", grant_command)),
+        200);
+    const auto grant_id = effect_string(effect_at(granted, "grant_issued"),
+                                        {"grant", "grant_id"});
+    listed = body_at(api.get("/v1/cell/worlds", "world-member-read"), 200);
+    worlds = listed.at("worlds").as_array();
+    REQUIRE(worlds.size() == 1);
+    CHECK(jstr(worlds[0].as_object().at("world")) == api.world_id.str());
+    CHECK(number(worlds[0].as_object().at("permissions")) ==
+          static_cast<std::int64_t>(w::perm_read_world));
+    require_error(api.get("/v1/cell/worlds?limit=257", "world-member-read"), 400,
+                  "validation_failed");
+
+    const auto revoke = body_at(
+        api.post(api.world_path("/grants/" + grant_id + "/revoke"),
+                 bj::object{{"command", pg->next_id<CommandId>().str()}}),
+        200);
+    require_committed_body(revoke, api.tenant.str(), api.world_id.str(), 4);
+    listed = body_at(api.get("/v1/cell/worlds", "world-member-read"), 200);
+    CHECK(listed.at("worlds").as_array().empty());
+    CHECK_FALSE(listed.at("truncated").as_bool());
+}

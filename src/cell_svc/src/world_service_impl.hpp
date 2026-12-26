@@ -80,6 +80,8 @@ WorldCommandOutcome execute_set_world_lifecycle(const CellServiceOptions& option
 
 Result<world::WorldView> read_world(cell::PostgresCellStore& store,
                                     const WorldReadRequest& request);
+Result<world::WorldPage> list_worlds(cell::PostgresCellStore& store,
+                                     const ListWorldsRequest& request);
 Result<std::vector<world::RoleView>> read_world_roles(cell::PostgresCellStore& store,
                                                       const WorldReadRequest& request);
 Result<std::vector<world::GrantView>> read_world_grants(cell::PostgresCellStore& store,

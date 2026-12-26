@@ -105,4 +105,11 @@ struct WorldReadRequest {
     oly::PrincipalId reader;
 };
 
+struct ListWorldsRequest {
+    cell::TenantId tenant;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_list_limit};
+    std::optional<world::WorldId> after_world;
+};
+
 } // namespace oly::cell_svc

@@ -161,6 +161,13 @@ struct WorldCommandConfirmed {
 using WorldCommandOutcome =
     std::variant<WorldCommandConfirmed, cell::NotCommitted, cell::UnknownCommit>;
 
+struct WorldListRequest {
+    cell::TenantId tenant;
+    PrincipalId reader;
+    std::uint32_t limit{default_world_list_limit};
+    std::optional<WorldId> after_world;
+};
+
 // Blocking port: invoke from the bounded Cell IO domain, never on a reactor loop.
 class WorldStore {
 public:
@@ -179,6 +186,9 @@ public:
     // Read surfaces require current world read permission (owner implicit). Reads
     // use a consistent snapshot and never write or activate an actor.
     virtual Result<WorldView> read_world(const WorldKey& key, PrincipalId reader) = 0;
+    // Permission-filtered keyset list: only worlds where reader currently has
+    // perm_read_world are returned (unreadable worlds are omitted, never errored).
+    virtual Result<WorldPage> list_worlds(const WorldListRequest& request) = 0;
     virtual Result<std::vector<RoleView>> list_world_roles(const WorldKey& key,
                                                             PrincipalId reader) = 0;
     virtual Result<std::vector<GrantView>> list_world_grants(const WorldKey& key,

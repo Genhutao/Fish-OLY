@@ -590,6 +590,21 @@ Result<world::WorldView> read_world(cell::PostgresCellStore& store,
     return store.read_world(request.world, request.reader);
 }
 
+Result<world::WorldPage> list_worlds(cell::PostgresCellStore& store,
+                                     const ListWorldsRequest& request) {
+    if (request.tenant.is_nil() || request.reader.is_nil() || request.limit == 0 ||
+        request.limit > world::max_world_list_limit ||
+        (request.after_world && request.after_world->is_nil())) {
+        return unexpected(err("world.invalid_command", "invalid world list request"));
+    }
+    world::WorldListRequest store_request;
+    store_request.tenant = request.tenant;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_world = request.after_world;
+    return store.list_worlds(store_request);
+}
+
 Result<std::vector<world::RoleView>> read_world_roles(cell::PostgresCellStore& store,
                                                       const WorldReadRequest& request) {
     if (!valid_world_key(request.world) || request.reader.is_nil()) {

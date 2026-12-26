@@ -217,6 +217,13 @@ struct CellWorldReadRequest {
     oly::PrincipalId reader;
 };
 
+struct CellWorldListRequest {
+    cell::TenantId tenant;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_list_limit};
+    std::optional<world::WorldId> after_world;
+};
+
 // ── F2 scene / co-presence slice ─────────────────────────────────────────
 // Scene control-plane commands ride the world control stream and reuse the world
 // command result/receipt/UnknownCommit envelope. Data-plane writes return scene/store
@@ -1249,6 +1256,9 @@ public:
     }
     virtual Result<world::WorldView> get_world(const CellWorldReadRequest&) {
         return unexpected(err("cell.unsupported", "world reads are not supported"));
+    }
+    virtual Result<world::WorldPage> list_worlds(const CellWorldListRequest&) {
+        return unexpected(err("cell.unsupported", "world listing is not supported"));
     }
     virtual Result<std::vector<world::RoleView>> list_world_roles(const CellWorldReadRequest&) {
         return unexpected(err("cell.unsupported", "world role listing is not supported"));

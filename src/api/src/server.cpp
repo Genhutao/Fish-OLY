@@ -8621,6 +8621,55 @@ awaitable<http::response<http::string_body>> handle_cell(
     }
 
     // ── F1 world / role / permission routes ───────────────────────────────
+    // GET /v1/cell/worlds (bounded permission-filtered keyset list; no canon blob)
+    if (req.method() == http::verb::get && seg.size() == 3 && seg[2] == "worlds") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        CellWorldListRequest request;
+        request.tenant = *tenant;
+        request.reader = cred->principal;
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > world::max_world_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..256");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_world"); after) {
+            const auto parsed = world::WorldId::from_string(*after);
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_world must be a non-nil ULID");
+            }
+            request.after_world = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<world::WorldPage>>(
+            [gateway, request]() { return gateway->list_worlds(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array items;
+        for (const auto& summary : (**page).worlds) {
+            bj::object item;
+            item["world"] = summary.key.world.str();
+            item["canon_schema"] = summary.canon_schema;
+            item["canon_digest"] = summary.canon_digest.str();
+            item["lifecycle"] = cell_http::lifecycle_text(summary.lifecycle);
+            item["created_at_ms"] = summary.created_at.value;
+            item["created_by"] = summary.created_by.str();
+            item["version"] = cell_http::version_json(summary.version);
+            item["permissions"] = summary.reader_permissions;
+            items.push_back(std::move(item));
+        }
+        bj::object body;
+        body["tenant"] = tenant->str();
+        body["worlds"] = std::move(items);
+        body["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(body));
+    }
+
     // POST /v1/cell/worlds
     if (req.method() == http::verb::post && seg.size() == 3 && seg[2] == "worlds") {
         if (admin_scope_denied(*cred))

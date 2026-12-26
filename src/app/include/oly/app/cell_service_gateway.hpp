@@ -40,6 +40,7 @@ public:
     api::CellWorldCommandOutcome set_world_lifecycle(
         const api::CellSetWorldLifecycleRequest& request) override;
     Result<world::WorldView> get_world(const api::CellWorldReadRequest& request) override;
+    Result<world::WorldPage> list_worlds(const api::CellWorldListRequest& request) override;
     Result<std::vector<world::RoleView>> list_world_roles(
         const api::CellWorldReadRequest& request) override;
     Result<std::vector<world::GrantView>> list_world_grants(

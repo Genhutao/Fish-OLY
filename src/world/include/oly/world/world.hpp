@@ -68,6 +68,11 @@ bool has_world_permission(PermissionMask effective, PermissionMask required) noe
 inline constexpr std::size_t max_role_name_length = 64;
 inline constexpr std::uint8_t max_world_delegation_depth = 8;
 inline constexpr std::size_t max_world_canon_bytes = 4 * 1024 * 1024;
+// Bounded keyset page for GET /v1/cell/worlds. List items intentionally omit the
+// canon blob and owner list so repeated pages cannot amplify reads; callers fetch the
+// full WorldView by id when they need those fields.
+inline constexpr std::uint32_t default_world_list_limit = 64;
+inline constexpr std::uint32_t max_world_list_limit = 256;
 
 // 小写 ASCII 字母开头，其余为 [a-z0-9_.-]，长度 1..64；"owner" 保留（owner 隐式全权）。
 bool valid_role_name(std::string_view name) noexcept;
@@ -177,6 +182,24 @@ struct WorldView {
     cell::StreamVersion version;
     PermissionMask reader_permissions{};
     friend bool operator==(const WorldView&, const WorldView&) = default;
+};
+
+struct WorldSummary {
+    WorldKey key;
+    std::uint32_t canon_schema{1};
+    ContentId canon_digest{};
+    cell::Lifecycle lifecycle{cell::Lifecycle::active};
+    cell::UnixMillis created_at{};
+    PrincipalId created_by{};
+    cell::StreamVersion version;
+    PermissionMask reader_permissions{};
+    friend bool operator==(const WorldSummary&, const WorldSummary&) = default;
+};
+
+struct WorldPage {
+    std::vector<WorldSummary> worlds;
+    bool truncated{};
+    friend bool operator==(const WorldPage&, const WorldPage&) = default;
 };
 
 struct RoleView {

@@ -293,6 +293,7 @@ public:
     WorldCommandOutcome remove_world_owner(const RemoveWorldOwnerRequest& request);
     WorldCommandOutcome set_world_lifecycle(const SetWorldLifecycleRequest& request);
     Result<world::WorldView> get_world(const WorldReadRequest& request);
+    Result<world::WorldPage> list_worlds(const ListWorldsRequest& request);
     Result<std::vector<world::RoleView>> list_world_roles(const WorldReadRequest& request);
     Result<std::vector<world::GrantView>> list_world_grants(const WorldReadRequest& request);
 

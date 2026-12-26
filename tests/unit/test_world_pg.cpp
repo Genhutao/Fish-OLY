@@ -9,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -1137,6 +1138,15 @@ TEST_CASE("World PG expired grants lose Cell ACL access promptly",
 
     CHECK(require_ok(h.service->get_world(cs::WorldReadRequest{h.key, reader}),
                      "get_world before expiry").reader_permissions == w::perm_read_world);
+    cs::ListWorldsRequest list_before;
+    list_before.tenant = h.key.tenant;
+    list_before.reader = reader;
+    list_before.limit = w::default_world_list_limit;
+    const auto listed_before = require_ok(h.service->list_worlds(list_before),
+                                          "list worlds before expiry");
+    REQUIRE(listed_before.worlds.size() == 1);
+    CHECK(listed_before.worlds[0].key == h.key);
+    CHECK(listed_before.worlds[0].reader_permissions == w::perm_read_world);
     const auto authority_before = h.service->authority(h.control, reader, cs::read_permission);
     REQUIRE(authority_before.has_value());
     const auto lookup_before = h.service->get_receipt(created.receipt.identity, reader);
@@ -1145,10 +1155,184 @@ TEST_CASE("World PG expired grants lose Cell ACL access promptly",
     cell_pg::sql(pg->conn, "SELECT pg_sleep(1.7)");
     CHECK(require_read_rejected(h.service->get_world(cs::WorldReadRequest{h.key, reader}),
                                 "get_world after expiry") == "world.permission_denied");
+    CHECK(require_ok(h.service->list_worlds(list_before), "list worlds after expiry")
+              .worlds.empty());
     const auto authority_after = h.service->authority(h.control, reader, cs::read_permission);
     REQUIRE_FALSE(authority_after.has_value());
     CHECK(authority_after.error().code == "cell.permission_denied");
     const auto lookup_after = h.service->get_receipt(created.receipt.identity, reader);
     REQUIRE_FALSE(lookup_after.has_value());
     CHECK(lookup_after.error().code == "cell.permission_denied");
+}
+
+TEST_CASE("World PG lists readable worlds with bounded keyset pagination",
+          "[integration][cell_pg][world]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL world integration skipped");
+    WorldHarness h{*pg};
+    create_world(h, h.new_command(), "canon-w1");
+
+    const auto create_other = [&](std::string_view canon) {
+        const auto world_id = world_pg::next_unassigned_world(*pg, h.key.tenant);
+        const cell::StreamKey control{h.key.tenant, w::world_stream_id(world_id)};
+        const auto cell_id = pg->next_id<cell::CellId>();
+        cell_pg::Args partition;
+        partition.integer(cell::partition_for(control).value);
+        partition.id(cell_id);
+        cell_pg::sql(pg->conn,
+                     "INSERT INTO oly_cell.partitions (partition_id, cell_id, owner_epoch, "
+                     "phase) VALUES ($1, $2, 1, 'active')", partition);
+        const cell_pg::Authority authority{cell_id, cell::OwnerEpoch{1}};
+        cs::CreateWorldRequest request;
+        request.key = w::WorldKey{h.key.tenant, world_id};
+        request.creator = h.owner;
+        request.owner_cell = authority.owner;
+        request.owner_epoch = authority.epoch;
+        request.canon = world_pg::bytes_of(canon);
+        request.canon_schema = 1;
+        request.lifecycle = cell::Lifecycle::active;
+        request.command = h.new_command();
+        (void)require_world_created(h.service->create_world(request));
+        return world_id;
+    };
+    const auto w2 = create_other("canon-w2");
+    const auto w3 = create_other("canon-w3");
+
+    // Archive the last sorted candidate to prove list still exposes archived rows
+    // that remain readable by permission.
+    std::vector<w::WorldId> sorted{h.key.world, w2, w3};
+    std::sort(sorted.begin(), sorted.end());
+    {
+        const w::WorldId archived_world = sorted[2];
+        cs::SetWorldLifecycleRequest lifecycle;
+        lifecycle.world = w::WorldKey{h.key.tenant, archived_world};
+        lifecycle.actor = h.owner;
+        lifecycle.command = h.new_command();
+        lifecycle.lifecycle = cell::Lifecycle::archived;
+        require_committed(h.service->set_world_lifecycle(lifecycle), "archive prepared world");
+    }
+
+    cs::ListWorldsRequest list;
+    list.tenant = h.key.tenant;
+    list.reader = h.owner;
+    list.limit = w::max_world_list_limit;
+    const auto all = require_ok(h.service->list_worlds(list), "list worlds owner");
+    REQUIRE(all.worlds.size() == 3);
+    CHECK_FALSE(all.truncated);
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+        CHECK(all.worlds[i].key == w::WorldKey{h.key.tenant, sorted[i]});
+    }
+    const auto& archived_view = require_ok(
+        h.service->get_world(cs::WorldReadRequest{{h.key.tenant, sorted[2]}, h.owner}),
+        "detail archived world");
+    CHECK(all.worlds[2].lifecycle == cell::Lifecycle::archived);
+    CHECK(all.worlds[2].canon_digest == archived_view.world.canon_digest);
+    CHECK(all.worlds[2].version == archived_view.version);
+    CHECK(all.worlds[2].created_at == archived_view.world.created_at);
+    CHECK(all.worlds[2].created_by == archived_view.world.created_by);
+    CHECK(all.worlds[2].reader_permissions == w::all_world_permissions);
+    const auto& middle_view = require_ok(
+        h.service->get_world(cs::WorldReadRequest{{h.key.tenant, sorted[1]}, h.owner}),
+        "detail middle world");
+    CHECK(all.worlds[1].canon_schema == middle_view.world.canon_schema);
+    CHECK(all.worlds[1].canon_digest == middle_view.world.canon_digest);
+    CHECK(all.worlds[1].lifecycle == cell::Lifecycle::active);
+    CHECK(all.worlds[1].version == middle_view.version);
+
+    // Keyset pagination: strict ascending world_id, one lookahead row marks truncation.
+    cs::ListWorldsRequest first_page = list;
+    first_page.limit = 1;
+    auto page = require_ok(h.service->list_worlds(first_page), "list page one");
+    REQUIRE(page.worlds.size() == 1);
+    CHECK(page.worlds[0].key.world == sorted[0]);
+    CHECK(page.truncated);
+    cs::ListWorldsRequest second_page = list;
+    second_page.limit = 1;
+    second_page.after_world = sorted[0];
+    page = require_ok(h.service->list_worlds(second_page), "list page two");
+    REQUIRE(page.worlds.size() == 1);
+    CHECK(page.worlds[0].key.world == sorted[1]);
+    CHECK(page.truncated);
+    cs::ListWorldsRequest last_page = list;
+    last_page.limit = 2;
+    last_page.after_world = sorted[1];
+    page = require_ok(h.service->list_worlds(last_page), "list last page");
+    REQUIRE(page.worlds.size() == 1);
+    CHECK(page.worlds[0].key.world == sorted[2]);
+    CHECK_FALSE(page.truncated);
+    cs::ListWorldsRequest after_end = list;
+    after_end.after_world = sorted[2];
+    page = require_ok(h.service->list_worlds(after_end), "list after end");
+    CHECK(page.worlds.empty());
+    CHECK_FALSE(page.truncated);
+
+    // Outsiders see nothing; a read grant reveals only the granted world and its
+    // effective permissions, and revoking the grant hides it again.
+    const auto member = h.new_principal();
+    const auto outsider = h.new_principal();
+    cs::ListWorldsRequest member_list = list;
+    member_list.reader = member;
+    CHECK(require_ok(h.service->list_worlds(member_list), "list member none").worlds.empty());
+    cs::ListWorldsRequest outsider_list = list;
+    outsider_list.reader = outsider;
+    CHECK(require_ok(h.service->list_worlds(outsider_list), "list outsider none")
+              .worlds.empty());
+
+    const w::WorldKey granted_world{h.key.tenant, sorted[1]};
+    cs::PublishWorldRoleRequest role;
+    role.world = granted_world;
+    role.actor = h.owner;
+    role.command = h.new_command();
+    role.role_name = "reader";
+    role.permissions = w::perm_read_world;
+    role.max_delegation_depth = 0;
+    require_committed(h.service->publish_world_role(role), "publish reader on granted world");
+    cs::IssueWorldGrantRequest grant;
+    grant.world = granted_world;
+    grant.actor = h.owner;
+    grant.command = h.new_command();
+    grant.principal = member;
+    grant.role_name = "reader";
+    const auto granted = require_committed(h.service->issue_world_grant(grant), "grant reader");
+    auto grant_id = granted.effect.grant_id;
+
+    auto visible = require_ok(h.service->list_worlds(member_list), "list member granted");
+    REQUIRE(visible.worlds.size() == 1);
+    CHECK(visible.worlds[0].key == granted_world);
+    CHECK(visible.worlds[0].reader_permissions == w::perm_read_world);
+    CHECK_FALSE(visible.truncated);
+    CHECK(require_ok(h.service->list_worlds(outsider_list), "list outsider still none")
+              .worlds.empty());
+
+    cs::RevokeWorldGrantRequest revoke;
+    revoke.world = granted_world;
+    revoke.actor = h.owner;
+    revoke.command = h.new_command();
+    revoke.grant = grant_id;
+    require_committed(h.service->revoke_world_grant(revoke), "revoke reader");
+    CHECK(require_ok(h.service->list_worlds(member_list), "list member after revoke")
+              .worlds.empty());
+
+    // Request validation fails closed in the service before reaching the store.
+    cs::ListWorldsRequest invalid;
+    invalid.tenant = h.key.tenant;
+    invalid.reader = h.owner;
+    invalid.limit = 0;
+    CHECK(require_read_rejected(h.service->list_worlds(invalid), "list limit zero") ==
+          "world.invalid_command");
+    invalid.limit = w::max_world_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_worlds(invalid), "list limit too large") ==
+          "world.invalid_command");
+    invalid.limit = w::default_world_list_limit;
+    invalid.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_worlds(invalid), "list nil reader") ==
+          "world.invalid_command");
+    invalid.reader = h.owner;
+    invalid.tenant = cell::TenantId{};
+    CHECK(require_read_rejected(h.service->list_worlds(invalid), "list nil tenant") ==
+          "world.invalid_command");
+    invalid.tenant = h.key.tenant;
+    invalid.after_world = w::WorldId{};
+    CHECK(require_read_rejected(h.service->list_worlds(invalid), "list nil after") ==
+          "world.invalid_command");
 }
