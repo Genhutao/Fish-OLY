@@ -40,6 +40,9 @@ public:
     virtual Result<MemoryLegacyBindingResult> resolve_legacy(
         const MemoryLegacyResolveRequest& request) = 0;
     virtual Result<MemoryRecordView> get(const MemoryGetRequest& request) = 0;
+    // Bounded exact-scope enumeration ordered by MemoryId with explicit overlay-state
+    // and retention-class filters; never crosses the owner/privacy scope boundary.
+    virtual Result<MemoryListPage> list(const MemoryListRequest& request) = 0;
 
     // Recall and explain must share one evaluation path/index version/watermark.
     virtual Result<MemoryRecallResult> recall(const MemoryRecallRequest& request) = 0;
@@ -77,6 +80,7 @@ public:
     Result<MemoryLegacyBindingResult> resolve_legacy(
         const MemoryLegacyResolveRequest& request) override;
     Result<MemoryRecordView> get(const MemoryGetRequest& request) override;
+    Result<MemoryListPage> list(const MemoryListRequest& request) override;
     Result<MemoryRecallResult> recall(const MemoryRecallRequest& request) override;
     Result<MemoryExplainResult> explain(const MemoryRecallRequest& request) override;
     Result<MemoryRebuildResult> rebuild_scope(const MemoryScope& scope) override;

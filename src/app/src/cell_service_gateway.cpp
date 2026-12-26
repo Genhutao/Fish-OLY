@@ -673,6 +673,12 @@ Result<memory::MemoryRecordView> CellServiceGateway::get_memory(
     return service_->get_memory(converted);
 }
 
+Result<memory::MemoryListPage> CellServiceGateway::list_memories(
+    const memory::MemoryListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->list_memories(request);
+}
+
 Result<memory::MemoryRecallResult> CellServiceGateway::recall_memory(
     const memory::MemoryRecallRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));

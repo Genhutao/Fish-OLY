@@ -597,6 +597,37 @@ struct InMemoryScopedMemoryStore::Impl {
         return view;
     }
 
+    Result<MemoryListPage> list(const MemoryListRequest& request) {
+        auto valid = validate_memory_list_request(request);
+        if (!valid) return unexpected(valid.error());
+        MemoryListPage page;
+        // records is ordered by (scope..., memory): start strictly after the keyset
+        // cursor (or at the first memory of the scope when there is none).
+        const RecordKey cursor{request.scope, request.after_memory.value_or(MemoryId{})};
+        auto it = request.after_memory ? records.upper_bound(cursor)
+                                       : records.lower_bound(cursor);
+        for (; it != records.end() && it->first.scope == request.scope; ++it) {
+            const auto& key = it->first;
+            MemoryRecordView view = view_of(key, it->second);
+            view.retention_state = retention_state(request.scope, key.memory);
+            if (request.kind && view.revision.kind != *request.kind) continue;
+            if (request.effective_state &&
+                view.effective_state != *request.effective_state) {
+                continue;
+            }
+            if (request.retention_state &&
+                view.retention_state != *request.retention_state) {
+                continue;
+            }
+            if (page.memories.size() == request.limit) {
+                page.truncated = true;
+                break;
+            }
+            page.memories.push_back(std::move(view));
+        }
+        return page;
+    }
+
     Result<Evaluation> evaluate(const MemoryRecallRequest& request) {
         auto valid = validate_memory_recall_request(request);
         if (!valid) return unexpected(valid.error());
@@ -872,6 +903,10 @@ Result<MemoryLegacyBindingResult> InMemoryScopedMemoryStore::resolve_legacy(
 
 Result<MemoryRecordView> InMemoryScopedMemoryStore::get(const MemoryGetRequest& request) {
     return impl_->get(request);
+}
+
+Result<MemoryListPage> InMemoryScopedMemoryStore::list(const MemoryListRequest& request) {
+    return impl_->list(request);
 }
 
 Result<MemoryRecallResult> InMemoryScopedMemoryStore::recall(

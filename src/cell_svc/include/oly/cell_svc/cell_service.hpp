@@ -338,6 +338,7 @@ public:
     Result<memory::MemoryForgetView> get_memory_forget(
         const GetMemoryForgetRequest& request);
     Result<memory::MemoryRecordView> get_memory(const GetMemoryRequest& request);
+    Result<memory::MemoryListPage> list_memories(const memory::MemoryListRequest& request);
     Result<memory::MemoryRecallResult> recall_memory(
         const memory::MemoryRecallRequest& request);
     Result<memory::MemoryExplainResult> explain_memory(

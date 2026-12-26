@@ -1361,6 +1361,10 @@ public:
     virtual Result<memory::MemoryRecordView> get_memory(const CellMemoryGetRequest&) {
         return unexpected(err("cell.unsupported", "memory reads are not supported"));
     }
+    virtual Result<memory::MemoryListPage> list_memories(
+        const memory::MemoryListRequest&) {
+        return unexpected(err("cell.unsupported", "memory listing is not supported"));
+    }
     virtual Result<memory::MemoryRecallResult> recall_memory(
         const memory::MemoryRecallRequest&) {
         return unexpected(err("cell.unsupported", "memory recall is not supported"));

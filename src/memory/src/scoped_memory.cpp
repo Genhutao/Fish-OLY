@@ -397,6 +397,15 @@ std::optional<MemoryOverlayOp> memory_overlay_op_from_name(std::string_view name
     return std::nullopt;
 }
 
+const char* memory_kind_name(MemoryKind kind) noexcept {
+    switch (kind) {
+        case MemoryKind::fact: return "fact";
+        case MemoryKind::summary: return "summary";
+        case MemoryKind::episode: return "episode";
+    }
+    return "";
+}
+
 const char* memory_effective_state_name(MemoryEffectiveState state) noexcept {
     switch (state) {
         case MemoryEffectiveState::active: return "active";
@@ -790,6 +799,43 @@ Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) 
     if (!terms) return unexpected(terms.error());
     auto segments = memory_visibility_segments(request);
     if (!segments) return unexpected(segments.error());
+    return {};
+}
+
+Result<void> validate_memory_list_request(const MemoryListRequest& request) {
+    auto scope = validate_memory_scope(request.scope);
+    if (!scope) return scope;
+    if (request.kind) {
+        if (!valid_kind(*request.kind)) {
+            return unexpected(err("memory.invalid_kind", "unsupported memory kind"));
+        }
+    }
+    if (request.effective_state) {
+        switch (*request.effective_state) {
+            case MemoryEffectiveState::active:
+            case MemoryEffectiveState::deleted:
+            case MemoryEffectiveState::merged: break;
+            default:
+                return unexpected(err("memory.invalid_query",
+                                      "unsupported effective state filter"));
+        }
+    }
+    if (request.retention_state) {
+        switch (*request.retention_state) {
+            case MemoryRetentionState::retained:
+            case MemoryRetentionState::expired:
+            case MemoryRetentionState::forgotten: break;
+            default:
+                return unexpected(err("memory.invalid_query",
+                                      "unsupported retention state filter"));
+        }
+    }
+    if (request.limit == 0 || request.limit > max_scoped_memory_list_limit) {
+        return unexpected(err("memory.invalid_limit", "limit must be 1..64"));
+    }
+    if (request.after_memory && request.after_memory->is_nil()) {
+        return unexpected(err("memory.invalid_memory", "after_memory must be non-nil"));
+    }
     return {};
 }
 

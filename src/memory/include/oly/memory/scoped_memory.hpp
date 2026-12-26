@@ -53,6 +53,10 @@ inline constexpr std::int64_t default_scoped_memory_recency_window_ms =
     30ll * 24 * 3600 * 1000;
 inline constexpr std::uint32_t max_scoped_memory_result_limit = 64;
 inline constexpr std::uint32_t max_scoped_memory_candidate_limit = 1024;
+// Bounded scope enumeration page sizes (same 64-row ceiling as recall so a page can
+// never carry more content than one recall response).
+inline constexpr std::uint32_t default_scoped_memory_list_limit = 32;
+inline constexpr std::uint32_t max_scoped_memory_list_limit = 64;
 
 inline constexpr std::uint32_t memory_weight_lexical_q16 = 19661;
 inline constexpr std::uint32_t memory_weight_importance_q16 = 26214;
@@ -82,6 +86,7 @@ struct MemoryScopeHash {
 };
 
 enum class MemoryKind : std::uint8_t { fact = 1, summary = 2, episode = 3 };
+const char* memory_kind_name(MemoryKind kind) noexcept;
 enum class MemoryObjectType : std::uint8_t { entity = 1, literal = 2, time = 3 };
 
 // Versioned structured payload. lexicon_version binds the predicate vocabulary;
@@ -304,6 +309,25 @@ struct MemoryRecordView {
     friend bool operator==(const MemoryRecordView&, const MemoryRecordView&) = default;
 };
 
+// Bounded per-scope enumeration for operator/review read faces. The complete
+// owner/privacy scope is explicit; owner is the authenticated reader. Filters default to
+// the live recallable set (active overlay state + retained) and can be widened to any
+// overlay state or retention class; a nullopt filter means "any". Rows are ordered by
+// stable MemoryId ascending with keyset pagination (`after_memory` is exclusive).
+struct MemoryListRequest {
+    MemoryScope scope;
+    std::optional<MemoryKind> kind;
+    std::optional<MemoryEffectiveState> effective_state{MemoryEffectiveState::active};
+    std::optional<MemoryRetentionState> retention_state{MemoryRetentionState::retained};
+    std::uint32_t limit{default_scoped_memory_list_limit};
+    std::optional<MemoryId> after_memory;
+};
+
+struct MemoryListPage {
+    std::vector<MemoryRecordView> memories;
+    bool truncated{false};
+};
+
 struct MemoryRecallRequest {
     MemoryScope scope;
     std::string query;
@@ -435,6 +459,7 @@ Result<void> validate_memory_set_retention_request(
     const MemorySetRetentionRequest& request);
 Result<void> validate_memory_forget_request(const MemoryForgetRequest& request);
 Result<void> validate_memory_recall_request(const MemoryRecallRequest& request);
+Result<void> validate_memory_list_request(const MemoryListRequest& request);
 Result<void> validate_memory_retention_reason(std::string_view reason);
 bool valid_memory_retention_ms(std::int64_t retention_ms) noexcept;
 

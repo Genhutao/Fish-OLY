@@ -928,3 +928,287 @@ TEST_CASE("F3 retention policies and irreversible forget override read paths",
     REQUIRE(forgotten_again);
     CHECK(forgotten_again->retention_state == MemoryRetentionState::forgotten);
 }
+
+TEST_CASE("F3 scope memory listing filters states and paginates by memory id",
+          "[memory_scope]") {
+    CHECK(std::string{memory_kind_name(MemoryKind::fact)} == "fact");
+    CHECK(std::string{memory_kind_name(MemoryKind::summary)} == "summary");
+    CHECK(std::string{memory_kind_name(MemoryKind::episode)} == "episode");
+    CHECK(default_scoped_memory_list_limit == 32);
+    CHECK(max_scoped_memory_list_limit == 64);
+
+    std::int64_t now = 1000;
+    InMemoryScopedMemoryStore store([&now]() { return now; });
+    const MemoryScope scope = make_scope(51, 52, 53);
+    const MemoryScope other_scope = make_scope(51, 52, 54);
+    const MemoryId m1 = test_id<MemoryId>(0, 101);
+    const MemoryId m2 = test_id<MemoryId>(0, 102);
+    const MemoryId m3 = test_id<MemoryId>(0, 103);
+    const MemoryId m4 = test_id<MemoryId>(0, 104);
+    const MemoryId m5 = test_id<MemoryId>(0, 105);
+    const MemoryId m6 = test_id<MemoryId>(0, 106);
+    const MemoryId m7 = test_id<MemoryId>(0, 107);
+
+    const auto put_kind = [&](const MemoryScope& target, MemoryId memory,
+                              MemoryKind kind, std::string content,
+                              unsigned char nonce) {
+        auto request = put_request(target, memory, 0, std::move(content), nonce);
+        request.input.kind = kind;
+        request.digest = digest_memory_put_revision(request).value();
+        return store.put_revision(request);
+    };
+    const auto make_forget = [&](const MemoryScope& target, MemoryId memory,
+                                 unsigned char nonce) {
+        MemoryForgetRequest request;
+        request.scope = target;
+        request.memory = memory;
+        request.reason = "retired";
+        request.identity = command_identity(target, memory_forget_action, nonce);
+        request.digest = digest_memory_forget(request).value();
+        return request;
+    };
+
+    // m7 is recorded (command issue time 500) before the retention window starts;
+    // m1..m6 are recorded at 1000, so at now=1200 only m7 is expired under a 600 ms
+    // window while the rest stay retained.
+    now = 1000;
+    {
+        auto old_request = put_request(scope, m7, 0, "eta shared", 110);
+        old_request.identity.issued_at = cell::UnixMillis{500};
+        old_request.digest = digest_memory_put_revision(old_request).value();
+        REQUIRE(store.put_revision(old_request));
+    }
+    {
+        MemorySetRetentionRequest policy;
+        policy.scope = scope;
+        policy.retention_ms = 600;
+        policy.identity = command_identity(scope, memory_retention_set_action, 111);
+        policy.digest = digest_memory_set_retention(policy).value();
+        REQUIRE(store.set_retention(policy));
+    }
+    now = 1000;
+    REQUIRE(put_kind(scope, m1, MemoryKind::fact, "alpha shared", 101));
+    REQUIRE(put_kind(scope, m2, MemoryKind::summary, "beta shared", 102));
+    REQUIRE(put_kind(scope, m3, MemoryKind::episode, "gamma shared", 103));
+    REQUIRE(put_kind(scope, m4, MemoryKind::fact, "delta shared", 104));
+    REQUIRE(put_kind(scope, m5, MemoryKind::fact, "epsilon shared", 105));
+    REQUIRE(put_kind(scope, m6, MemoryKind::fact, "zeta shared", 106));
+    REQUIRE(store.review(review_request(scope, m4, 1, 0, MemoryOverlayOp::Delete, "",
+                                        0.0, MemoryId{}, 120)));
+    REQUIRE(store.review(review_request(scope, m5, 1, 0, MemoryOverlayOp::Merge, "",
+                                        0.0, m1, 121)));
+    REQUIRE(store.forget(make_forget(scope, m6, 122)));
+    REQUIRE(put_kind(other_scope, m1, MemoryKind::fact, "other scope shared", 130));
+    now = 1200;
+
+    const auto list = [&](MemoryListRequest request) { return store.list(request); };
+    const auto page_ids = [](const MemoryListPage& page) {
+        std::vector<MemoryId> ids;
+        for (const auto& view : page.memories) ids.push_back(view.memory);
+        return ids;
+    };
+
+    // Validation fails closed before any store row is touched.
+    {
+        MemoryListRequest invalid;
+        invalid.scope = MemoryScope{};
+        auto rejected = list(invalid);
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code == "memory.invalid_scope");
+        invalid.scope = scope;
+        invalid.limit = 0;
+        rejected = list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_limit");
+        invalid.limit = max_scoped_memory_list_limit + 1;
+        rejected = list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_limit");
+        invalid.limit = default_scoped_memory_list_limit;
+        invalid.after_memory = MemoryId{};
+        rejected = list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_memory");
+        invalid.after_memory.reset();
+        invalid.kind = static_cast<MemoryKind>(9);
+        rejected = list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_kind");
+        invalid.kind.reset();
+        invalid.effective_state = static_cast<MemoryEffectiveState>(9);
+        rejected = list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_query");
+        invalid.effective_state = MemoryEffectiveState::active;
+        invalid.retention_state = static_cast<MemoryRetentionState>(9);
+        rejected = list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_query");
+    }
+
+    // Default listing is the live recallable set: active + retained, no forgotten or
+    // expired rows, sorted by stable memory id.
+    MemoryListRequest base;
+    base.scope = scope;
+    auto live = list(base);
+    REQUIRE(live);
+    CHECK(page_ids(*live) == std::vector<MemoryId>{m1, m2, m3});
+    CHECK_FALSE(live->truncated);
+    CHECK(live->memories[0].scope == scope);
+    CHECK(live->memories[0].effective_content == "alpha shared");
+    CHECK(live->memories[0].revision.kind == MemoryKind::fact);
+    CHECK(live->memories[0].retention_state == MemoryRetentionState::retained);
+    CHECK(live->memories[0].effective_state == MemoryEffectiveState::active);
+    CHECK_FALSE(live->memories[0].reviewed);
+    CHECK(live->memories[1].revision.kind == MemoryKind::summary);
+    CHECK(live->memories[2].revision.kind == MemoryKind::episode);
+
+    // The same memory id in another scope never leaks into this scope page.
+    MemoryListRequest other;
+    other.scope = other_scope;
+    auto other_page = list(other);
+    REQUIRE(other_page);
+    REQUIRE(other_page->memories.size() == 1);
+    CHECK(other_page->memories[0].memory == m1);
+    CHECK(other_page->memories[0].effective_content == "other scope shared");
+
+    // Explicit kind/state/retention filters compose orthogonally.
+    {
+        MemoryListRequest request = base;
+        request.kind = MemoryKind::episode;
+        auto page = list(request);
+        REQUIRE(page);
+        CHECK(page_ids(*page) == std::vector<MemoryId>{m3});
+    }
+    {
+        MemoryListRequest request = base;
+        request.effective_state = MemoryEffectiveState::deleted;
+        auto page = list(request);
+        REQUIRE(page);
+        REQUIRE(page->memories.size() == 1);
+        CHECK(page->memories[0].memory == m4);
+        CHECK(page->memories[0].effective_state == MemoryEffectiveState::deleted);
+        CHECK(page->memories[0].effective_content == "delta shared");
+    }
+    {
+        MemoryListRequest request = base;
+        request.effective_state = MemoryEffectiveState::merged;
+        auto page = list(request);
+        REQUIRE(page);
+        REQUIRE(page->memories.size() == 1);
+        CHECK(page->memories[0].memory == m5);
+        CHECK(page->memories[0].overlay.merge_target == m1);
+    }
+    {
+        MemoryListRequest request = base;
+        request.retention_state = MemoryRetentionState::expired;
+        auto page = list(request);
+        REQUIRE(page);
+        REQUIRE(page->memories.size() == 1);
+        CHECK(page->memories[0].memory == m7);
+        CHECK(page->memories[0].retention_state == MemoryRetentionState::expired);
+        CHECK(page->memories[0].effective_content == "eta shared");
+    }
+    {
+        MemoryListRequest request = base;
+        request.retention_state = MemoryRetentionState::forgotten;
+        auto page = list(request);
+        REQUIRE(page);
+        REQUIRE(page->memories.size() == 1);
+        CHECK(page->memories[0].memory == m6);
+        CHECK(page->memories[0].retention_state == MemoryRetentionState::forgotten);
+        CHECK(page->memories[0].effective_content == "zeta shared");
+    }
+    {
+        MemoryListRequest request = base;
+        request.effective_state.reset();
+        auto page = list(request);
+        REQUIRE(page);
+        CHECK(page_ids(*page) == std::vector<MemoryId>{m1, m2, m3, m4, m5});
+    }
+    {
+        MemoryListRequest request = base;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        auto page = list(request);
+        REQUIRE(page);
+        CHECK(page_ids(*page) == std::vector<MemoryId>{m1, m2, m3, m4, m5, m6, m7});
+    }
+    {
+        // A kind filter still applies to the widened audit view.
+        MemoryListRequest request = base;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        request.kind = MemoryKind::fact;
+        auto page = list(request);
+        REQUIRE(page);
+        CHECK(page_ids(*page) == std::vector<MemoryId>{m1, m4, m5, m6, m7});
+    }
+
+    // Keyset pagination: strict ascending order, one lookahead row marks truncation and
+    // the cursor is an id boundary (not a page index).
+    {
+        MemoryListRequest request = base;
+        request.limit = 1;
+        auto first = list(request);
+        REQUIRE(first);
+        CHECK(page_ids(*first) == std::vector<MemoryId>{m1});
+        CHECK(first->truncated);
+        request.after_memory = m1;
+        auto second = list(request);
+        REQUIRE(second);
+        CHECK(page_ids(*second) == std::vector<MemoryId>{m2});
+        CHECK(second->truncated);
+        request.after_memory = m2;
+        auto last = list(request);
+        REQUIRE(last);
+        CHECK(page_ids(*last) == std::vector<MemoryId>{m3});
+        CHECK_FALSE(last->truncated);
+        request.after_memory = m3;
+        auto done = list(request);
+        REQUIRE(done);
+        CHECK(done->memories.empty());
+        CHECK_FALSE(done->truncated);
+        // An after_memory cursor below the live set first id starts from the beginning.
+        request.after_memory = test_id<MemoryId>(0, 100);
+        auto restarted = list(request);
+        REQUIRE(restarted);
+        CHECK(page_ids(*restarted) == std::vector<MemoryId>{m1});
+        CHECK(restarted->truncated);
+    }
+    {
+        MemoryListRequest request = base;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        request.limit = 2;
+        auto first = list(request);
+        REQUIRE(first);
+        CHECK(page_ids(*first) == std::vector<MemoryId>{m1, m2});
+        CHECK(first->truncated);
+        request.after_memory = m2;
+        auto second = list(request);
+        REQUIRE(second);
+        CHECK(page_ids(*second) == std::vector<MemoryId>{m3, m4});
+        CHECK(second->truncated);
+        request.after_memory = m4;
+        auto third = list(request);
+        REQUIRE(third);
+        CHECK(page_ids(*third) == std::vector<MemoryId>{m5, m6});
+        CHECK(third->truncated);
+        request.after_memory = m6;
+        auto last = list(request);
+        REQUIRE(last);
+        CHECK(page_ids(*last) == std::vector<MemoryId>{m7});
+        CHECK_FALSE(last->truncated);
+        request.after_memory = m7;
+        auto done = list(request);
+        REQUIRE(done);
+        CHECK(done->memories.empty());
+        CHECK_FALSE(done->truncated);
+    }
+    {
+        // A deleted memory as cursor boundary skips exactly up to it.
+        MemoryListRequest request = base;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        request.after_memory = m4;
+        auto page = list(request);
+        REQUIRE(page);
+        CHECK(page_ids(*page) == std::vector<MemoryId>{m5, m6, m7});
+        CHECK_FALSE(page->truncated);
+    }
+}

@@ -901,6 +901,11 @@ Result<memory::MemoryRecordView> CellService::get_memory(const GetMemoryRequest&
     return detail::read_memory(impl_->options, request);
 }
 
+Result<memory::MemoryListPage> CellService::list_memories(
+    const memory::MemoryListRequest& request) {
+    return detail::list_memories(impl_->options, request);
+}
+
 Result<memory::MemoryRecallResult> CellService::recall_memory(
     const memory::MemoryRecallRequest& request) {
     return detail::recall_memory(impl_->options, request);

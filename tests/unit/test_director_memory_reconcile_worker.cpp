@@ -100,6 +100,9 @@ public:
     Result<mem::MemoryRecordView> get(const mem::MemoryGetRequest& request) override {
         return inner_->get(request);
     }
+    Result<mem::MemoryListPage> list(const mem::MemoryListRequest& request) override {
+        return inner_->list(request);
+    }
     Result<mem::MemoryRecallResult> recall(
         const mem::MemoryRecallRequest& request) override {
         return inner_->recall(request);

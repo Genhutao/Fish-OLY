@@ -197,6 +197,16 @@ Result<memory::MemoryRecordView> read_memory(const CellServiceOptions& options,
         memory::MemoryGetRequest{request.scope, request.memory});
 }
 
+Result<memory::MemoryListPage> list_memories(const CellServiceOptions& options,
+                                             const memory::MemoryListRequest& request) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    auto valid = memory::validate_memory_list_request(request);
+    if (!valid) return unexpected(valid.error());
+    return options.memory_store->list(request);
+}
+
 Result<memory::MemoryRecallResult> recall_memory(
     const CellServiceOptions& options, const memory::MemoryRecallRequest& request) {
     if (!options.memory_store) {

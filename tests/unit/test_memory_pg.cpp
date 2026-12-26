@@ -25,6 +25,7 @@ namespace w = oly::world;
 namespace mp = oly::memory_pg;
 using memory::MemoryEffectiveState;
 using oly::MemoryId;
+using memory::MemoryKind;
 using memory::MemoryLegacyBindRequest;
 using memory::MemoryLegacyResolveRequest;
 using memory::MemoryObjectType;
@@ -848,4 +849,252 @@ TEST_CASE("F3 PostgreSQL retention policies expire reads and forget is terminal"
         "persona_id, session_id, legacy_fingerprint, memory_id, candidate_revision, "
         "bound_at_ms) VALUES ($1,$2,$3,$4,$5,decode(repeat('77',32),'hex'),$6,1,1000)",
         forget_args, "memory.forgotten_terminal");
+}
+
+TEST_CASE("F3 PostgreSQL memory listing filters states and paginates within a scope",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    MemoryHarness harness{*fixture};
+    MemoryHarness& h = harness;
+    const MemoryScope scope = h.scope();
+    const MemoryScope other_scope = h.scope();
+    const auto base = world_pg::wall_now(fixture->conn);
+
+    const auto put_with_kind = [&](const MemoryScope& target, MemoryId memory,
+                                   MemoryKind kind, std::string content,
+                                   std::int64_t issued_at) {
+        auto request = h.put(target, memory, 0, std::move(content), 1, issued_at,
+                             issued_at);
+        request.input.kind = kind;
+        request.digest = memory::digest_memory_put_revision(request).value();
+        return h.store->put_revision(request);
+    };
+    const auto make_forget = [&](const MemoryScope& target, MemoryId memory) {
+        memory::MemoryForgetRequest request;
+        request.scope = target;
+        request.memory = memory;
+        request.reason = "retired";
+        request.identity = h.identity(target, memory::memory_forget_action, h.new_command(),
+                                      base);
+        request.digest = memory::digest_memory_forget(request).value();
+        return request;
+    };
+
+    const auto live_fact = h.new_memory();
+    const auto live_episode = h.new_memory();
+    const auto deleted = h.new_memory();
+    const auto merged = h.new_memory();
+    const auto forgotten = h.new_memory();
+    const auto expired = h.new_memory();
+    const auto other_memory = h.new_memory();
+
+    require_ok(put_with_kind(scope, live_fact, MemoryKind::fact, "live fact one", base),
+               "put live fact");
+    require_ok(put_with_kind(scope, live_episode, MemoryKind::episode, "episode live",
+                             base),
+               "put episode");
+    require_ok(put_with_kind(scope, deleted, MemoryKind::fact, "deleted fact", base),
+               "put deleted");
+    require_ok(put_with_kind(scope, merged, MemoryKind::summary, "merged summary", base),
+               "put merged");
+    require_ok(put_with_kind(scope, forgotten, MemoryKind::fact, "forgotten fact", base),
+               "put forgotten");
+    require_ok(put_with_kind(scope, expired, MemoryKind::fact, "expired fact",
+                             base - 120000),
+               "put expired");
+    require_ok(put_with_kind(other_scope, other_memory, MemoryKind::fact, "other fact",
+                             base),
+               "put other scope");
+    require_ok(h.store->review(h.review(scope, deleted, 1, 0, MemoryOverlayOp::Delete, "",
+                                        0.0)),
+               "delete");
+    require_ok(h.store->review(h.review(scope, merged, 1, 0, MemoryOverlayOp::Merge, "",
+                                        0.0, live_fact)),
+               "merge");
+    require_ok(h.store->forget(make_forget(scope, forgotten)), "forget");
+    {
+        memory::MemorySetRetentionRequest policy;
+        policy.scope = scope;
+        policy.retention_ms = 60000;
+        policy.identity = h.identity(scope, memory::memory_retention_set_action,
+                                     h.new_command(), base);
+        policy.digest = memory::digest_memory_set_retention(policy).value();
+        require_ok(h.store->set_retention(policy), "set retention");
+    }
+
+    const auto ids_of = [](const memory::MemoryListPage& page) {
+        std::vector<MemoryId> ids;
+        for (const auto& view : page.memories) ids.push_back(view.memory);
+        return ids;
+    };
+    const auto sorted = [](std::vector<MemoryId> ids) {
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+
+    const auto expect_page = [&](memory::MemoryListRequest request,
+                                 std::vector<MemoryId> expected, bool truncated,
+                                 const char* label) {
+        auto page = h.store->list(request);
+        require_ok(page, label);
+        const auto expected_sorted = sorted(std::move(expected));
+        INFO(label << ": page size " << page->memories.size());
+        CHECK(ids_of(*page) == expected_sorted);
+        CHECK(page->truncated == truncated);
+        for (const auto& view : page->memories) {
+            CHECK(view.scope == request.scope);
+            CHECK(view.scope.owner == request.scope.owner);
+        }
+        return *page;
+    };
+
+    memory::MemoryListRequest base_request;
+    base_request.scope = scope;
+
+    // Default listing: active + retained only, ordered by memory id.
+    const auto live = expect_page(base_request, {live_fact, live_episode}, false, "live");
+    for (const auto& view : live.memories) {
+        CHECK(view.effective_state == MemoryEffectiveState::active);
+        CHECK(view.retention_state == memory::MemoryRetentionState::retained);
+        CHECK(view.retention_state != memory::MemoryRetentionState::expired);
+    }
+    for (std::size_t i = 0; i < live.memories.size(); ++i) {
+        if (live.memories[i].memory == live_fact) {
+            CHECK(live.memories[i].revision.kind == MemoryKind::fact);
+            CHECK(live.memories[i].effective_content == "live fact one");
+        } else {
+            CHECK(live.memories[i].memory == live_episode);
+            CHECK(live.memories[i].revision.kind == MemoryKind::episode);
+            CHECK(live.memories[i].effective_content == "episode live");
+        }
+    }
+
+    // Exact-scope isolation: another scope with the same harness never appears.
+    {
+        memory::MemoryListRequest other;
+        other.scope = other_scope;
+        const auto page = expect_page(other, {other_memory}, false, "other scope");
+        CHECK(page.memories[0].effective_content == "other fact");
+    }
+
+    // Orthogonal filters over kind, overlay state and retention class.
+    {
+        memory::MemoryListRequest request = base_request;
+        request.kind = MemoryKind::episode;
+        (void)expect_page(request, {live_episode}, false, "kind episode");
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.effective_state = MemoryEffectiveState::deleted;
+        const auto page =
+            expect_page(request, {deleted}, false, "state deleted");
+        CHECK(page.memories[0].effective_content == "deleted fact");
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.effective_state = MemoryEffectiveState::merged;
+        const auto page = expect_page(request, {merged}, false, "state merged");
+        CHECK(page.memories[0].revision.kind == MemoryKind::summary);
+        CHECK(page.memories[0].overlay.merge_target == live_fact);
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.retention_state = memory::MemoryRetentionState::expired;
+        const auto page = expect_page(request, {expired}, false, "retention expired");
+        CHECK(page.memories[0].effective_content == "expired fact");
+        CHECK(page.memories[0].effective_state == MemoryEffectiveState::active);
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.retention_state = memory::MemoryRetentionState::forgotten;
+        const auto page = expect_page(request, {forgotten}, false, "retention forgotten");
+        CHECK(page.memories[0].effective_content == "forgotten fact");
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.effective_state.reset();
+        (void)expect_page(request, {live_fact, live_episode, deleted, merged},
+                          false, "state any");
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        const auto page = expect_page(
+            request, {live_fact, live_episode, deleted, merged, forgotten, expired},
+            false, "all rows");
+        CHECK(page.memories.size() == 6);
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        request.kind = MemoryKind::fact;
+        (void)expect_page(request,
+                          {live_fact, deleted, forgotten, expired}, false,
+                          "all facts");
+    }
+
+    // Keyset pagination: strict ascending id order, lookahead marks truncation.
+    {
+        memory::MemoryListRequest request = base_request;
+        request.limit = 1;
+        const auto first = expect_page(request, {live_fact < live_episode ? live_fact
+                                                                           : live_episode},
+                                       true, "live page one");
+        request.after_memory = first.memories[0].memory;
+        (void)expect_page(request, {live_fact < live_episode ? live_episode : live_fact},
+                          false, "live page two");
+    }
+    {
+        memory::MemoryListRequest request = base_request;
+        request.effective_state.reset();
+        request.retention_state.reset();
+        request.limit = 2;
+        std::vector<MemoryId> all_ids{live_fact, live_episode, deleted,
+                                      merged,    forgotten,   expired};
+        std::sort(all_ids.begin(), all_ids.end());
+        std::vector<MemoryId> walked;
+        for (std::size_t offset = 0; offset < all_ids.size(); offset += 2) {
+            const std::size_t remaining = all_ids.size() - offset;
+            const std::size_t take = remaining > 2 ? 2 : remaining;
+            const bool truncated = remaining > 2;
+            std::vector<MemoryId> expected(all_ids.begin() +
+                                               static_cast<std::ptrdiff_t>(offset),
+                                           all_ids.begin() +
+                                               static_cast<std::ptrdiff_t>(offset + take));
+            auto page = h.store->list(request);
+            require_ok(page, "walk page");
+            CHECK(ids_of(*page) == expected);
+            CHECK(page->truncated == truncated);
+            for (const auto& id : ids_of(*page)) walked.push_back(id);
+            request.after_memory = expected.back();
+        }
+        CHECK(walked == all_ids);
+        auto done = h.store->list(request);
+        require_ok(done, "after last");
+        CHECK(done->memories.empty());
+        CHECK_FALSE(done->truncated);
+    }
+
+    // Validation fails closed in the service-facing store.
+    {
+        memory::MemoryListRequest invalid = base_request;
+        invalid.limit = 0;
+        auto rejected = h.store->list(invalid);
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().code == "memory.invalid_limit");
+        invalid.limit = memory::max_scoped_memory_list_limit + 1;
+        rejected = h.store->list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_limit");
+        invalid.limit = memory::default_scoped_memory_list_limit;
+        invalid.after_memory = MemoryId{};
+        rejected = h.store->list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_memory");
+        invalid.after_memory.reset();
+        invalid.scope = MemoryScope{};
+        rejected = h.store->list(invalid);
+        CHECK(rejected.error().code == "memory.invalid_scope");
+    }
 }

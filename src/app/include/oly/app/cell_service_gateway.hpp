@@ -93,6 +93,8 @@ public:
         const api::CellMemoryReviewRequest& request) override;
     Result<memory::MemoryRecordView> get_memory(
         const api::CellMemoryGetRequest& request) override;
+    Result<memory::MemoryListPage> list_memories(
+        const memory::MemoryListRequest& request) override;
     Result<memory::MemoryRecallResult> recall_memory(
         const memory::MemoryRecallRequest& request) override;
     Result<memory::MemoryExplainResult> explain_memory(

@@ -10359,6 +10359,109 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
+    // GET /v1/cell/worlds/{world}/memories — bounded scope memory listing.
+    // Defaults to the live recallable set (active overlay state + retained); explicit
+    // kind/state/retention filters widen it for review and audit within the same exact
+    // scope where owner is always the authenticated caller. Keyset pagination is ordered
+    // by stable memory id ascending.
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "memories") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
+                                                              cred->principal);
+        if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
+
+        memory::MemoryListRequest request;
+        request.scope = *scope;
+        if (const auto kind = cell_http::query_text(query, "kind"); kind) {
+            if (*kind == "fact") request.kind = memory::MemoryKind::fact;
+            else if (*kind == "summary") request.kind = memory::MemoryKind::summary;
+            else if (*kind == "episode") request.kind = memory::MemoryKind::episode;
+            else {
+                co_return err_res(400, "validation_failed",
+                                  "kind must be fact, summary or episode");
+            }
+        }
+        if (const auto state = cell_http::query_text(query, "state"); state) {
+            if (*state == "active") {
+                request.effective_state = memory::MemoryEffectiveState::active;
+            } else if (*state == "deleted") {
+                request.effective_state = memory::MemoryEffectiveState::deleted;
+            } else if (*state == "merged") {
+                request.effective_state = memory::MemoryEffectiveState::merged;
+            } else if (*state == "all") {
+                request.effective_state.reset();
+            } else {
+                co_return err_res(400, "validation_failed",
+                                  "state must be active, deleted, merged or all");
+            }
+        }
+        if (const auto retention = cell_http::query_text(query, "retention"); retention) {
+            if (*retention == "retained") {
+                request.retention_state = memory::MemoryRetentionState::retained;
+            } else if (*retention == "expired") {
+                request.retention_state = memory::MemoryRetentionState::expired;
+            } else if (*retention == "forgotten") {
+                request.retention_state = memory::MemoryRetentionState::forgotten;
+            } else if (*retention == "all") {
+                request.retention_state.reset();
+            } else {
+                co_return err_res(400, "validation_failed",
+                                  "retention must be retained, expired, forgotten or all");
+            }
+        }
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > memory::max_scoped_memory_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..64");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        if (const auto after = cell_http::query_text(query, "after_memory"); after) {
+            const auto parsed =
+                cell_http::parse_path_id<memory::MemoryId>(*after, "after_memory");
+            if (!parsed) {
+                co_return err_res(400, "validation_failed", parsed.error().message);
+            }
+            request.after_memory = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<memory::MemoryListPage>>(
+            [gateway, request]() { return gateway->list_memories(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::object response = cell_http::memory_scope_json(*scope);
+        response["state"] = "ok";
+        bj::array items;
+        for (const auto& view : (**page).memories) {
+            bj::object item;
+            item["memory"] = view.memory.str();
+            item["kind"] = memory::memory_kind_name(view.revision.kind);
+            item["candidate_revision"] = view.candidate_revision;
+            item["overlay_revision"] = view.overlay.revision;
+            item["effective_state"] =
+                memory::memory_effective_state_name(view.effective_state);
+            item["retention_state"] =
+                memory::memory_retention_state_name(view.retention_state);
+            item["content"] = view.effective_content;
+            item["effective_importance"] = view.effective_importance;
+            item["reviewed"] = view.reviewed;
+            item["observed_at_ms"] = view.revision.observed_at_ms;
+            item["source_seq"] = view.revision.source_seq;
+            item["inducer_version"] = view.revision.inducer_version;
+            items.push_back(std::move(item));
+        }
+        response["memories"] = std::move(items);
+        response["count"] = (**page).memories.size();
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
     // GET /v1/cell/worlds/{world}/memories/{memory}
     if (req.method() == http::verb::get && seg.size() == 6 && seg[2] == "worlds" &&
         seg[4] == "memories" && seg[5] != "recall" && seg[5] != "explain") {

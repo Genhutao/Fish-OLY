@@ -819,6 +819,9 @@ public:
     Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest&) override {
         return unused<memory::MemoryRecordView>();
     }
+    Result<memory::MemoryListPage> list(const memory::MemoryListRequest&) override {
+        return unused<memory::MemoryListPage>();
+    }
     Result<memory::MemoryRecallResult> recall(
         const memory::MemoryRecallRequest&) override {
         return unexpected(err("memory.index_stale", "simulated recall projection failure"));
@@ -909,6 +912,9 @@ public:
     }
     Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest& request) override {
         return inner_->get(request);
+    }
+    Result<memory::MemoryListPage> list(const memory::MemoryListRequest& request) override {
+        return inner_->list(request);
     }
     Result<memory::MemoryRecallResult> recall(
         const memory::MemoryRecallRequest& request) override {

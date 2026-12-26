@@ -1515,6 +1515,145 @@ struct PostgresMemoryStore::Impl {
         return view;
     }
 
+    Result<MemoryListPage> list(const MemoryListRequest& request) {
+        auto valid = validate_memory_list_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Params params = scope_params(request.scope);
+        const auto slot = [&params]() { return params.size(); };
+        // One statement/one snapshot: clock CTE reads wall_ms() once so the SQL retention
+        // filter and the shared C++ classifier below see the exact same now_ms.
+        std::string inner =
+            "SELECT h.memory_id, h.latest_revision, h.latest_overlay_revision, "
+            "h.overlay_base_revision, h.overlay_op, h.overlay_deleted, h.overlay_content, "
+            "h.overlay_merge_target, h.overlay_importance, h.effective_state, r.kind, "
+            "r.content, r.structure_schema, r.lexicon_version, r.subject, r.predicate, "
+            "r.object_value, r.object_type, r.valid_from_ms, r.valid_to_ms, "
+            "r.observed_at_ms, r.confidence, r.importance, r.decay_half_life_ms, "
+            "r.source_seq, r.inducer_version, "
+            "EXISTS (SELECT 1 FROM oly_cell.memory_forgets f "
+            "WHERE f.tenant_id = h.tenant_id AND f.world_id = h.world_id "
+            "AND f.owner_id = h.owner_id AND f.persona_id = h.persona_id "
+            "AND f.session_id = h.session_id AND f.memory_id = h.memory_id) AS forgotten, "
+            "COALESCE((SELECT p.retention_ms FROM oly_cell.memory_scope_retention_policies p "
+            "WHERE p.tenant_id = h.tenant_id AND p.world_id = h.world_id "
+            "AND p.owner_id = h.owner_id AND p.persona_id = h.persona_id "
+            "AND p.session_id = h.session_id ORDER BY p.revision DESC LIMIT 1), 0) "
+            "AS retention_ms, "
+            "r.recorded_at_ms, c.now_ms "
+            "FROM oly_cell.memory_heads h "
+            "JOIN oly_cell.memory_revisions r ON r.tenant_id = h.tenant_id "
+            "AND r.world_id = h.world_id AND r.owner_id = h.owner_id "
+            "AND r.persona_id = h.persona_id AND r.session_id = h.session_id "
+            "AND r.memory_id = h.memory_id AND r.revision = h.latest_revision "
+            "CROSS JOIN clock c "
+            "WHERE h.tenant_id = $1 AND h.world_id = $2 AND h.owner_id = $3 "
+            "AND h.persona_id = $4 AND h.session_id = $5";
+        if (request.after_memory) {
+            params.add_id(*request.after_memory);
+            inner += " AND h.memory_id > $" + std::to_string(slot());
+        }
+        std::string sql = "WITH clock AS (SELECT oly_cell.wall_ms() AS now_ms), listed AS (" +
+                          inner + ") SELECT * FROM listed WHERE true";
+        if (request.kind) {
+            params.add_i64(static_cast<std::int64_t>(*request.kind));
+            sql += " AND kind = $" + std::to_string(slot());
+        }
+        if (request.effective_state) {
+            params.add(std::string{memory_effective_state_name(*request.effective_state)});
+            sql += " AND effective_state = $" + std::to_string(slot());
+        }
+        if (request.retention_state) {
+            switch (*request.retention_state) {
+                case MemoryRetentionState::forgotten:
+                    sql += " AND forgotten";
+                    break;
+                case MemoryRetentionState::expired:
+                    sql += " AND NOT forgotten AND retention_ms > 0 "
+                           "AND now_ms >= recorded_at_ms "
+                           "AND now_ms - recorded_at_ms >= retention_ms";
+                    break;
+                case MemoryRetentionState::retained:
+                    sql += " AND NOT forgotten AND (retention_ms <= 0 "
+                           "OR now_ms < recorded_at_ms "
+                           "OR now_ms - recorded_at_ms < retention_ms)";
+                    break;
+            }
+        }
+        sql += " ORDER BY memory_id ASC LIMIT $";
+        params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+        sql += std::to_string(slot());
+        auto rows = execute(lease->conn, sql, params, "memory.list");
+        if (!rows) return unexpected(rows.error());
+        PGresult* row = rows->get();
+        const int total = PQntuples(row);
+        MemoryListPage page;
+        for (int i = 0; i < total; ++i) {
+            if (page.memories.size() == request.limit) {
+                page.truncated = true;
+                break;
+            }
+            const auto memory = id_at<MemoryId>(row, i, 0);
+            if (!memory || memory->is_nil()) {
+                return unexpected(err("memory.storage_corrupt",
+                                      "listed memory identity is invalid"));
+            }
+            MemoryRecordView view;
+            view.scope = request.scope;
+            view.memory = *memory;
+            view.candidate_revision = u64_at(row, i, 1);
+            view.overlay.revision = u64_at(row, i, 2);
+            view.overlay.base_candidate_revision = u64_at(row, i, 3);
+            if (const auto op = optional_text_at(row, i, 4)) {
+                if (const auto parsed = memory_overlay_op_from_name(*op)) {
+                    view.overlay.last_op = *parsed;
+                }
+            }
+            view.overlay.deleted = bool_at(row, i, 5);
+            view.overlay.edited_content = optional_text_at(row, i, 6);
+            view.overlay.merge_target = id_at<MemoryId>(row, i, 7);
+            if (!null_at(row, i, 8)) view.overlay.importance = double_at(row, i, 8);
+            const auto state = text_at(row, i, 9);
+            if (state == "deleted") view.effective_state = MemoryEffectiveState::deleted;
+            else if (state == "merged") view.effective_state = MemoryEffectiveState::merged;
+            const std::int64_t kind = i64_at(row, i, 10);
+            view.revision.kind = kind == 2 ? MemoryKind::summary
+                                           : (kind == 3 ? MemoryKind::episode
+                                                        : MemoryKind::fact);
+            view.revision.content = text_at(row, i, 11);
+            view.revision.structure = structure_from(row, i, 12);
+            view.revision.valid_from_ms = i64_at(row, i, 18);
+            if (!null_at(row, i, 19)) view.revision.valid_to_ms = i64_at(row, i, 19);
+            view.revision.observed_at_ms = i64_at(row, i, 20);
+            view.revision.confidence = double_at(row, i, 21);
+            view.revision.importance = double_at(row, i, 22);
+            view.revision.decay_half_life_ms = i64_at(row, i, 23);
+            view.revision.source_seq = u64_at(row, i, 24);
+            view.revision.inducer_version = text_at(row, i, 25);
+            view.effective_content = view.overlay.edited_content
+                                         ? *view.overlay.edited_content
+                                         : view.revision.content;
+            view.effective_importance = view.overlay.importance
+                                            ? *view.overlay.importance
+                                            : view.revision.importance;
+            view.reviewed = view.overlay.revision > 0;
+            view.retention_state = compute_memory_retention_state(
+                bool_at(row, i, 26), i64_at(row, i, 27), i64_at(row, i, 28),
+                i64_at(row, i, 29));
+            if ((request.kind && view.revision.kind != *request.kind) ||
+                (request.effective_state &&
+                 view.effective_state != *request.effective_state) ||
+                (request.retention_state &&
+                 view.retention_state != *request.retention_state)) {
+                return unexpected(err("memory.storage_corrupt",
+                                      "listed memory disagrees with its filter"));
+            }
+            page.memories.push_back(std::move(view));
+        }
+        return page;
+    }
+
     struct Evaluation {
         MemoryRecallResult recall;
         std::vector<std::string> terms;
@@ -2072,6 +2211,11 @@ Result<memory::MemoryLegacyBindingResult> PostgresMemoryStore::resolve_legacy(
 Result<memory::MemoryRecordView> PostgresMemoryStore::get(
     const memory::MemoryGetRequest& request) {
     return impl_->get(request);
+}
+
+Result<memory::MemoryListPage> PostgresMemoryStore::list(
+    const memory::MemoryListRequest& request) {
+    return impl_->list(request);
 }
 
 Result<memory::MemoryRecallResult> PostgresMemoryStore::recall(

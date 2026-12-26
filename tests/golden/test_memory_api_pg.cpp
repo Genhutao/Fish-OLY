@@ -12,6 +12,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -21,6 +22,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 using namespace oly;
 using namespace oly::test;
@@ -575,4 +577,240 @@ TEST_CASE("F3 memory HTTP retention policies expire recall and forget is termina
     REQUIRE(survivor_recall.at("hits").as_array().size() == 1);
     CHECK(jstr(survivor_recall.at("hits").as_array()[0].as_object().at("memory")) ==
           m2.str());
+}
+
+TEST_CASE("F3 memory HTTP lists exact scope memories with filters and pagination",
+          "[integration][api][cell][memory]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL memory HTTP e2e skipped");
+    MemoryApiFixture api{*pg};
+    const auto persona = api.persona_a.str();
+    const auto session = api.session_a.str();
+    const auto other_session = api.session_b.str();
+    const auto list_path = api.memories_path();
+    const auto fact_live = api.memory;
+    const auto episode_live = pg->next_id<MemoryId>();
+    const auto deleted_memory = pg->next_id<MemoryId>();
+    const auto forgotten_memory = pg->next_id<MemoryId>();
+    const auto other_session_memory = pg->next_id<MemoryId>();
+
+    const auto put_memory = [&](MemoryId id, std::string kind, std::string content,
+                                std::string session_id) {
+        auto body = api.put_body(id, pg->next_id<CommandId>(), std::move(content), 0,
+                                 std::move(session_id));
+        body["kind"] = std::move(kind);
+        const auto recorded = body_at(api.post(list_path, body, "mem-a-reply"), 201);
+        CHECK(jstr(recorded.at("state")) == "recorded");
+    };
+    put_memory(fact_live, "fact", "copper alpha fact", session);
+    put_memory(episode_live, "episode", "copper beta episode", session);
+    put_memory(deleted_memory, "summary", "copper gamma summary", session);
+    put_memory(forgotten_memory, "fact", "copper delta forgotten", session);
+    put_memory(other_session_memory, "fact", "copper epsilon other", other_session);
+
+    body_at(api.post(api.memories_path("/" + deleted_memory.str() + "/reviews"),
+                     api.review_body(deleted_memory, pg->next_id<CommandId>(), "delete",
+                                     1, 0),
+                     "mem-a-reply"),
+            200);
+    {
+        bj::object forget_body{{"persona", persona}, {"session", session},
+                               {"command", pg->next_id<CommandId>().str()},
+                               {"reason", "retired"}};
+        body_at(api.post(api.memories_path("/" + forgotten_memory.str() + "/forget"),
+                         forget_body, "mem-a-reply"),
+                201);
+    }
+
+    const auto ids_of = [](const bj::object& page) {
+        std::vector<std::string> ids;
+        for (const auto& item : page.at("memories").as_array()) {
+            ids.push_back(jstr(item.as_object().at("memory")));
+        }
+        return ids;
+    };
+    const auto sorted_ids = [](std::vector<MemoryId> ids) {
+        std::sort(ids.begin(), ids.end());
+        std::vector<std::string> out;
+        out.reserve(ids.size());
+        for (const auto& id : ids) out.push_back(id.str());
+        return out;
+    };
+    const auto sorted_pair = [&sorted_ids](const MemoryId& left, const MemoryId& right) {
+        return sorted_ids({left, right});
+    };
+    const auto expect_page = [&](const std::string& query, std::uint16_t expected_count,
+                                 const std::string& token) {
+        const auto page = body_at(
+            api.get(list_path + api.scoped_query(persona, session, query), token), 200);
+        CHECK(jstr(page.at("state")) == "ok");
+        CHECK(jstr(page.at("tenant")) == api.tenant.str());
+        CHECK(jstr(page.at("world")) == api.world.str());
+        CHECK(jstr(page.at("owner")) == api.owner_a.str());
+        CHECK(jstr(page.at("persona")) == persona);
+        CHECK(jstr(page.at("session")) == session);
+        CHECK(number(page.at("count")) == expected_count);
+        CHECK(page.at("memories").as_array().size() == expected_count);
+        return page;
+    };
+
+    // Access scope and parameter validation fail closed at the HTTP edge.
+    require_error(api.get(list_path + api.scoped_query(persona, session, ""),
+                          "mem-a-reply"),
+                  403, "insufficient_scope");
+    require_error(api.get(list_path, "mem-a-read"), 400, "validation_failed");
+    require_error(api.get(list_path + api.scoped_query(std::string(26, '0'),
+                                                       session),
+                          "mem-a-read"),
+                  400, "validation_failed");
+    require_error(api.get(list_path + api.scoped_query(persona, session, "kind=bogus"),
+                          "mem-a-read"),
+                  400, "validation_failed");
+    require_error(api.get(list_path + api.scoped_query(persona, session, "state=bogus"),
+                          "mem-a-read"),
+                  400, "validation_failed");
+    require_error(
+        api.get(list_path + api.scoped_query(persona, session, "retention=bogus"),
+                "mem-a-read"),
+        400, "validation_failed");
+    require_error(api.get(list_path + api.scoped_query(persona, session, "limit=0"),
+                          "mem-a-read"),
+                  400, "validation_failed");
+    require_error(api.get(list_path + api.scoped_query(persona, session, "limit=65"),
+                          "mem-a-read"),
+                  400, "validation_failed");
+    require_error(
+        api.get(list_path + api.scoped_query(persona, session, "after_memory=not-ulid"),
+                "mem-a-read"),
+        400, "validation_failed");
+    require_error(
+        api.get(list_path + api.scoped_query(persona, session,
+                                             "after_memory=" + std::string(26, '0')),
+                "mem-a-read"),
+        400, "validation_failed");
+
+    // Default listing is the live recallable set of the exact scope.
+    const auto live = expect_page("", 2, "mem-a-read");
+    CHECK(ids_of(live) == sorted_pair(fact_live, episode_live));
+    CHECK(live.at("truncated").as_bool() == false);
+    const auto check_live_item = [&](const bj::object& item) {
+        const auto id = jstr(item.at("memory"));
+        if (id == fact_live.str()) {
+            CHECK(jstr(item.at("kind")) == "fact");
+            CHECK(jstr(item.at("content")) == "copper alpha fact");
+            CHECK(number(item.at("effective_importance")) == 0);
+        } else {
+            CHECK(id == episode_live.str());
+            CHECK(jstr(item.at("kind")) == "episode");
+            CHECK(jstr(item.at("content")) == "copper beta episode");
+        }
+        CHECK(number(item.at("candidate_revision")) == 1);
+        CHECK(number(item.at("overlay_revision")) == 0);
+        CHECK(jstr(item.at("effective_state")) == "active");
+        CHECK(jstr(item.at("retention_state")) == "retained");
+        CHECK(item.at("reviewed").as_bool() == false);
+        CHECK(number(item.at("observed_at_ms")) == 1000);
+        CHECK(number(item.at("source_seq")) == 1);
+        CHECK(jstr(item.at("inducer_version")) == "v1");
+    };
+    for (const auto& item : live.at("memories").as_array()) {
+        check_live_item(item.as_object());
+    }
+
+    // Explicit filters: kind, overlay state and retention class compose.
+    {
+        const auto page = expect_page("kind=episode", 1, "mem-a-read");
+        CHECK(jstr(page.at("memories").as_array()[0].as_object().at("memory")) ==
+              episode_live.str());
+    }
+    {
+        const auto page = expect_page("state=deleted", 1, "mem-a-read");
+        const auto& item = page.at("memories").as_array()[0].as_object();
+        CHECK(jstr(item.at("memory")) == deleted_memory.str());
+        CHECK(jstr(item.at("effective_state")) == "deleted");
+        CHECK(jstr(item.at("kind")) == "summary");
+    }
+    {
+        const auto page = expect_page("state=all&retention=forgotten", 1, "mem-a-read");
+        const auto& item = page.at("memories").as_array()[0].as_object();
+        CHECK(jstr(item.at("memory")) == forgotten_memory.str());
+        CHECK(jstr(item.at("retention_state")) == "forgotten");
+        CHECK(jstr(item.at("content")) == "copper delta forgotten");
+    }
+    {
+        const auto page = expect_page("state=all&retention=all", 4, "mem-a-read");
+        const auto expected = sorted_ids(
+            {fact_live, episode_live, deleted_memory, forgotten_memory});
+        CHECK(ids_of(page) == expected);
+        CHECK(page.at("truncated").as_bool() == false);
+    }
+    {
+        const auto page =
+            expect_page("state=all&retention=all&kind=fact", 2, "mem-a-read");
+        const auto expected = sorted_ids({fact_live, forgotten_memory});
+        CHECK(ids_of(page) == expected);
+    }
+
+    // Keyset pagination by memory id with one lookahead row.
+    {
+        const auto page = expect_page("limit=1", 1, "mem-a-read");
+        CHECK(page.at("truncated").as_bool());
+        const auto first_id = ids_of(page)[0];
+        const auto next = expect_page("limit=1&after_memory=" + first_id, 1, "mem-a-read");
+        CHECK_FALSE(next.at("truncated").as_bool());
+        const auto second_id = ids_of(next)[0];
+        CHECK(second_id == sorted_pair(fact_live, episode_live)[1]);
+        const auto done =
+            expect_page("limit=1&after_memory=" + second_id, 0, "mem-a-read");
+        CHECK_FALSE(done.at("truncated").as_bool());
+    }
+    {
+        const auto expected = sorted_ids(
+            {fact_live, episode_live, deleted_memory, forgotten_memory});
+        std::vector<std::string> walked;
+        std::string after;
+        for (std::size_t offset = 0; offset < expected.size(); offset += 3) {
+            std::string query = "state=all&retention=all&limit=3";
+            if (!after.empty()) query += "&after_memory=" + after;
+            const std::size_t remaining = expected.size() - offset;
+            const auto page = expect_page(
+                query, static_cast<std::uint16_t>(remaining > 3 ? 3 : remaining),
+                "mem-a-read");
+            CHECK(page.at("truncated").as_bool() == (remaining > 3));
+            for (const auto& id : ids_of(page)) walked.push_back(id);
+            after = ids_of(page).back();
+        }
+        CHECK(walked == expected);
+    }
+
+    // Exact-scope isolation: another session and another owner never see these rows.
+    {
+        const auto other = body_at(
+            api.get(list_path + api.scoped_query(persona, other_session), "mem-a-read"),
+            200);
+        CHECK(number(other.at("count")) == 1);
+        CHECK(jstr(other.at("memories").as_array()[0].as_object().at("memory")) ==
+              other_session_memory.str());
+        const auto foreign_owner = body_at(
+            api.get(list_path + api.scoped_query(persona, session), "mem-b-read"), 200);
+        CHECK(jstr(foreign_owner.at("owner")) == api.owner_b.str());
+        CHECK(number(foreign_owner.at("count")) == 0);
+        CHECK(foreign_owner.at("memories").as_array().empty());
+    }
+
+    // A review edit is projected into the listing as effective content.
+    {
+        const auto edit_body = api.review_body(fact_live, pg->next_id<CommandId>(),
+                                               "edit", 1, 0, "copper alpha edited");
+        body_at(api.post(api.memories_path("/" + fact_live.str() + "/reviews"),
+                         edit_body, "mem-a-reply"),
+                200);
+        const auto page = expect_page("kind=fact", 1, "mem-a-read");
+        const auto& item = page.at("memories").as_array()[0].as_object();
+        CHECK(jstr(item.at("memory")) == fact_live.str());
+        CHECK(jstr(item.at("content")) == "copper alpha edited");
+        CHECK(number(item.at("overlay_revision")) == 1);
+        CHECK(item.at("reviewed").as_bool());
+        CHECK(jstr(item.at("effective_state")) == "active");
+    }
 }

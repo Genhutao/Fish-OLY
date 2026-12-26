@@ -51,6 +51,7 @@ public:
     Result<memory::MemoryLegacyBindingResult> resolve_legacy(
         const memory::MemoryLegacyResolveRequest& request) override;
     Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest& request) override;
+    Result<memory::MemoryListPage> list(const memory::MemoryListRequest& request) override;
     Result<memory::MemoryRecallResult> recall(
         const memory::MemoryRecallRequest& request) override;
     Result<memory::MemoryExplainResult> explain(

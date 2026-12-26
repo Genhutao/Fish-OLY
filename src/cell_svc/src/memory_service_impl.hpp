@@ -12,6 +12,8 @@ MemoryReviewOutcome execute_review_memory(const CellServiceOptions& options,
                                           const ReviewMemoryRequest& request);
 Result<memory::MemoryRecordView> read_memory(const CellServiceOptions& options,
                                              const GetMemoryRequest& request);
+Result<memory::MemoryListPage> list_memories(const CellServiceOptions& options,
+                                             const memory::MemoryListRequest& request);
 Result<memory::MemoryRecallResult> recall_memory(
     const CellServiceOptions& options, const memory::MemoryRecallRequest& request);
 Result<memory::MemoryExplainResult> explain_memory(
