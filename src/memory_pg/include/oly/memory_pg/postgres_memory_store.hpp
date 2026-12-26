@@ -59,6 +59,14 @@ public:
     Result<memory::MemoryRebuildResult> rebuild_scope(
         const memory::MemoryScope& scope) override;
     Result<memory::MemoryIndexStats> index_stats(const memory::MemoryScope& scope) override;
+    Result<memory::MemoryShareResult> issue_share(
+        const memory::MemoryShareIssueRequest& request) override;
+    Result<memory::MemoryShareResult> revoke_share(
+        const memory::MemoryShareRevokeRequest& request) override;
+    Result<memory::MemoryShareGrant> get_share(
+        const memory::MemoryShareGetRequest& request) override;
+    Result<memory::MemorySharePage> list_shares(
+        const memory::MemoryShareListRequest& request) override;
 
 private:
     struct Impl;

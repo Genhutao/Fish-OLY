@@ -15,6 +15,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -1326,4 +1328,177 @@ TEST_CASE("F3 PostgreSQL recall kind filter, persona session pool and reference 
     const auto overflow = harness.store->recall(overflow_q);
     REQUIRE_FALSE(overflow.has_value());
     CHECK(overflow.error().code == "memory.visibility_limit_exceeded");
+}
+
+
+namespace {
+
+oly::memory::MemoryShareIssueRequest pg_share_issue(MemoryHarness& h,
+                                                    const MemoryScope& scope,
+                                                    PrincipalId grantee,
+                                                    std::uint64_t perms,
+                                                    std::optional<SessionId> session,
+                                                    std::optional<std::int64_t> expires) {
+    oly::memory::MemoryShareIssueRequest r;
+    r.tenant = scope.tenant;
+    r.world = scope.world;
+    r.grantor = scope.owner;
+    r.grantee = grantee;
+    r.persona = scope.persona;
+    r.session = session;
+    r.permissions = perms;
+    r.expires_at_ms = expires;
+    const auto cmd = h.new_command();
+    r.grant_id = memory::memory_share_derive_id(r.tenant, r.world, r.grantor, cmd);
+    r.identity = h.identity(scope, memory::memory_share_issue_action, cmd);
+    r.identity.key.resource.stream = cell::StreamId::from_bytes(
+        memory::memory_share_control_session(r.tenant, r.world, r.grantor).bytes());
+    r.digest = memory::digest_memory_share_issue(r).value();
+    return r;
+}
+
+oly::memory::MemoryShareRevokeRequest pg_share_revoke(MemoryHarness& h,
+                                                      const MemoryScope& scope,
+                                                      memory::MemoryShareId gid,
+                                                      PrincipalId actor) {
+    oly::memory::MemoryShareRevokeRequest r;
+    r.tenant = scope.tenant;
+    r.world = scope.world;
+    r.grant = gid;
+    r.grantor = actor;
+    const auto cmd = h.new_command();
+    r.identity = h.identity(scope, memory::memory_share_revoke_action, cmd);
+    r.identity.key.principal = actor;
+    r.identity.key.resource.stream = cell::StreamId::from_bytes(
+        memory::memory_share_control_session(r.tenant, r.world, actor).bytes());
+    r.digest = memory::digest_memory_share_revoke(r).value();
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("F3 PostgreSQL memory shares persist dual grants narrow reads and reject SQL tamper",
+          "[integration][cell_pg][memory]") {
+    if (!world_pg::prepare_world_database()) SKIP("OLY_PG_DSN not set");
+    auto fixture = cell_pg::Fixture::open();
+    REQUIRE(fixture != nullptr);
+    MemoryHarness harness{*fixture};
+
+    const MemoryScope s1 = harness.scope();
+    MemoryScope s2 = s1;
+    s2.session = harness.new_session();
+    const PrincipalId reader = harness.new_principal();
+    const auto m1 = harness.new_memory();
+    const auto m2 = harness.new_memory();
+    require_ok(harness.store->put_revision(harness.put(s1, m1, 0, "copper shared one", 1, 1000)),
+               "seed s1");
+    require_ok(harness.store->put_revision(harness.put(s2, m2, 0, "copper shared two", 1, 1000)),
+               "seed s2");
+
+    // read-only persona-wide share.
+    auto issue = pg_share_issue(harness, s1, reader, memory::memory_share_perm_read,
+                                std::nullopt, std::nullopt);
+    auto granted = harness.store->issue_share(issue);
+    require_ok(granted, "issue share");
+    CHECK_FALSE(granted->replayed);
+    const auto gid = granted->grant.grant;
+    CHECK(granted->grant.issued_at_ms > 0);
+    require_ok(harness.store->issue_share(issue), "replay issue");
+    CHECK(harness.store->issue_share(issue)->replayed);
+
+    // Restart durability: a brand new PostgresMemoryStore over the same DSN sees the grant.
+    auto reopened = MemoryHarness::open_store(fixture->dsn);
+    memory::MemoryShareGetRequest get_g{s1.tenant, s1.world, gid, reader};
+    require_ok(reopened->get_share(get_g), "share visible to fresh store instance");
+
+    // Cross-owner recall denied with only read permission, get/list allowed.
+    memory::MemoryGetRequest gm1{s1, m1, reader, gid};
+    require_ok(harness.store->get(gm1), "cross-owner get with read bit");
+    memory::MemoryRecallRequest rq;
+    rq.scope = s1;
+    rq.query = "copper";
+    rq.reference_time_ms = 5000;
+    rq.requester = reader;
+    rq.share_grant = gid;
+    const auto no_recall = harness.store->recall(rq);
+    REQUIRE_FALSE(no_recall.has_value());
+    CHECK(no_recall.error().code == "memory.permission_denied");
+
+    // Session-scoped recall share narrows recall to session 1 only.
+    auto issue_r = pg_share_issue(harness, s1, reader, memory::memory_share_perm_recall,
+                                  s1.session, std::nullopt);
+    auto granted_r = harness.store->issue_share(issue_r);
+    require_ok(granted_r, "issue recall share");
+    auto gid_r = granted_r->grant.grant;
+    rq.share_grant = gid_r;
+    auto rec1 = harness.store->recall(rq);
+    require_ok(rec1, "session-scoped recall");
+    REQUIRE(rec1->hits.size() == 1);
+    CHECK(rec1->hits[0].memory == m1);
+    rq.include_persona_sessions = true;
+    auto rec_pool = harness.store->recall(rq);
+    require_ok(rec_pool, "pool narrowed to session share");
+    REQUIRE(rec_pool->hits.size() == 1);
+    CHECK(rec_pool->hits[0].memory == m1);
+
+    // Direct SQL tamper backstops (superuser still subject to triggers).
+    world_pg::Args targs;
+    targs.id(s1.tenant);
+    targs.id(s1.world);
+    targs.id(gid);
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.memory_shares SET permissions = 3 WHERE tenant_id=$1 AND world_id=$2 AND grant_id=$3", targs,
+        "memory.share_immutable");
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.memory_shares SET session_id = NULL WHERE tenant_id=$1 AND world_id=$2 AND grant_id=$3", targs,
+        "memory.share_immutable");
+    world_pg::expect_sql_error(fixture->conn,
+        "DELETE FROM oly_cell.memory_shares WHERE tenant_id=$1 AND world_id=$2 AND grant_id=$3", targs, "memory.share_immutable");
+    world_pg::expect_sql_error(fixture->conn,
+        std::string{"TRUNCATE oly_cell.memory_shares"}, "memory.truncate_denied");
+
+    // Revoke: non-grantor denied; owner revokes once; replay idempotent.
+    const auto foreign_revoke = harness.store->revoke_share(pg_share_revoke(harness, s1, gid, reader));
+    REQUIRE_FALSE(foreign_revoke.has_value());
+    CHECK(foreign_revoke.error().code == "memory.permission_denied");
+    const auto rv_req = pg_share_revoke(harness, s1, gid, s1.owner);
+    const auto rv = harness.store->revoke_share(rv_req);
+    require_ok(rv, "owner revoke");
+    CHECK(rv->grant.revoked_at_ms.has_value());
+    CHECK(harness.store->revoke_share(rv_req)->replayed);
+    const auto rv2 = harness.store->revoke_share(pg_share_revoke(harness, s1, gid, s1.owner));
+    REQUIRE_FALSE(rv2.has_value());
+    CHECK(rv2.error().code == "memory.share_already_revoked");
+
+    // Revoked grant can never be un-revoked by SQL and no longer authorizes reads.
+    world_pg::expect_sql_error(fixture->conn,
+        "UPDATE oly_cell.memory_shares SET revoked_at_ms = NULL WHERE tenant_id=$1 "
+        "AND world_id=$2 AND grant_id=$3",
+        targs, "memory.share_immutable");
+    const auto after_rv = harness.store->get(gm1);
+    REQUIRE_FALSE(after_rv.has_value());
+    CHECK(after_rv.error().code == "memory.permission_denied");
+
+    // Expiry evaluated on database wall clock: short-lived share expires without revoke.
+    const auto wall = world_pg::wall_now(fixture->conn);
+    auto short_share = pg_share_issue(harness, s1, reader, memory::memory_share_all_permissions,
+                                      std::nullopt, wall + 300);
+    auto short_g = harness.store->issue_share(short_share);
+    require_ok(short_g, "short share issue");
+    memory::MemoryGetRequest gm_short{s1, m1, reader, short_g->grant.grant};
+    require_ok(harness.store->get(gm_short), "short share valid before expiry");
+    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    const auto expired = harness.store->get(gm_short);
+    REQUIRE_FALSE(expired.has_value());
+    CHECK(expired.error().code == "memory.permission_denied");
+
+    memory::MemoryShareListRequest lq{s1.tenant, s1.world, s1.owner};
+    lq.state = memory::MemoryShareState::expired;
+    const auto expired_page = harness.store->list_shares(lq);
+    require_ok(expired_page, "expired list");
+    bool found_expired = false;
+    for (const auto& g : expired_page->grants) {
+        if (g.grant == short_g->grant.grant) found_expired = true;
+    }
+    CHECK(found_expired);
 }

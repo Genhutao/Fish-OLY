@@ -1055,3 +1055,173 @@ TEST_CASE("F3 memory HTTP recall filters kind, merges persona sessions and decod
                           "mem-a-read"),
                   400, "validation_failed");
 }
+
+
+TEST_CASE("F3 memory HTTP cross-owner shares enforce dual bits narrowing and revocation",
+          "[integration][api][cell][memory]") {
+    auto pg = PgFixture::open();
+    REQUIRE(pg != nullptr);
+    MemoryApiFixture api{*pg};
+
+    const auto put_mem = [&](SessionId sess, std::string content) {
+        const MemoryId m = pg->next_id<MemoryId>();
+        auto body = api.put_body(m, pg->next_id<CommandId>(), std::move(content), 0, sess.str());
+        body_at(api.post(api.memories_path(), body, "mem-a-reply"), 201);
+        return m;
+    };
+    const MemoryId ma = put_mem(api.session_a, "copper alpha shared");
+    const MemoryId mb = put_mem(api.session_b, "copper beta shared");
+
+    const std::string share_base = "/v1/cell/worlds/" + api.world.str() + "/memory-shares";
+
+    // Cross-owner access without grant handle or with unknown handle fails closed.
+    require_error(api.get(api.memories_path("/" + ma.str()) +
+                              api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                               "owner=" + api.owner_a.str()),
+                          "mem-b-read"),
+                  400, "memory.invalid_query");
+    require_error(api.get(api.memories_path("/" + ma.str()) +
+                              api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                               "owner=" + api.owner_a.str() + "&share=" +
+                                                   pg->next_id<CommandId>().str()),
+                          "mem-b-read"),
+                  403, "memory.permission_denied");
+
+    // Issue persona-wide full share. Body grantor spoof attempt is ignored.
+    const auto issue_body = [&](PrincipalId grantee, PrincipalId persona,
+                                std::optional<SessionId> sess, std::int64_t perms,
+                                std::optional<std::int64_t> expires) {
+        bj::object b{{"command", pg->next_id<CommandId>().str()},
+                     {"grantee", grantee.str()},
+                     {"persona", persona.str()},
+                     {"permissions", perms},
+                     {"grantor", api.owner_b.str()}};
+        if (sess) b["session"] = sess->str();
+        if (expires) b["expires_at_ms"] = *expires;
+        return b;
+    };
+
+    const auto b1 = issue_body(api.owner_b, api.persona_a, std::nullopt, 3, std::nullopt);
+    const auto g1 = body_at(api.post(share_base, b1, "mem-a-reply"), 201);
+    CHECK(jstr(g1.at("grantor")) == api.owner_a.str()); // grantor is authenticated caller, never body
+    CHECK(jstr(g1.at("grantee")) == api.owner_b.str());
+    const std::string gid1 = jstr(g1.at("grant_id"));
+    const auto g1_replay = body_at(api.post(share_base, b1, "mem-a-reply"), 200);
+    CHECK(g1_replay.at("replayed").as_bool());
+    CHECK(jstr(g1_replay.at("grant_id")) == gid1);
+
+    const std::string cross = "&owner=" + api.owner_a.str() + "&share=" + gid1;
+
+    // Cross-owner get/list/recall all work with full permissions=3.
+    const auto cross_get = body_at(
+        api.get(api.memories_path("/" + ma.str()) +
+                    api.scoped_query(api.persona_a.str(), api.session_a.str(), cross.substr(1)),
+                "mem-b-read"),
+        200);
+    CHECK(jstr(cross_get.at("owner")) == api.owner_a.str());
+    CHECK(jstr(cross_get.at("effective_content")) == "copper alpha shared");
+
+    const auto cross_list = body_at(
+        api.get(api.memories_path() + api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                                       cross.substr(1)),
+                "mem-b-read"),
+        200);
+    CHECK(jstr(cross_list.at("owner")) == api.owner_a.str());
+    CHECK(number(cross_list.at("count")) >= 1);
+
+    const auto cross_recall = body_at(
+        api.get(api.memories_path("/recall") +
+                    api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                     cross.substr(1) + "&q=copper"),
+                "mem-b-read"),
+        200);
+    CHECK(!cross_recall.at("hits").as_array().empty());
+
+    // Owner_b's own self read remains scoped to owner_b (no cross leakage).
+    const auto self_b = body_at(
+        api.get(api.memories_path() + api.scoped_query(api.persona_a.str(), api.session_a.str()),
+                "mem-b-read"),
+        200);
+    CHECK(number(self_b.at("count")) == 0);
+
+    // direction=received and direction=issued list views; outsider get_share is 403.
+    const auto issued_list = body_at(api.get(share_base + "?direction=issued", "mem-a-read"), 200);
+    CHECK(number(issued_list.at("count")) == 1);
+    const auto recv_list = body_at(
+        api.get(share_base + "?direction=received&state=all", "mem-b-read"), 200);
+    CHECK(number(recv_list.at("count")) == 1);
+    require_error(api.get(share_base + "/" + gid1, "mem-b-read"), 200, "grant_id"); // grantee can view
+
+    // Recall-only share (permissions=2): recall OK, get/list denied.
+    const auto g_rec = body_at(
+        api.post(share_base, issue_body(api.owner_b, api.persona_a, std::nullopt, 2, std::nullopt),
+                 "mem-a-reply"),
+        201);
+    const std::string gid_rec = jstr(g_rec.at("grant_id"));
+    const auto rec_ok = body_at(
+        api.get(api.memories_path("/recall") +
+                    api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                     "owner=" + api.owner_a.str() + "&share=" + gid_rec +
+                                         "&q=copper"),
+                "mem-b-read"),
+        200);
+    CHECK(!rec_ok.at("hits").as_array().empty());
+    require_error(api.get(api.memories_path("/" + ma.str()) +
+                              api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                               "owner=" + api.owner_a.str() + "&share=" + gid_rec),
+                          "mem-b-read"),
+                  403, "memory.permission_denied");
+
+    // Session-scoped share with persona pool narrows strictly to session_a.
+    const auto g_sess = body_at(
+        api.post(share_base,
+                 issue_body(api.owner_b, api.persona_a, api.session_a, 3, std::nullopt),
+                 "mem-a-reply"),
+        201);
+    const std::string gid_sess = jstr(g_sess.at("grant_id"));
+    const auto pool = body_at(
+        api.get(api.memories_path("/recall") +
+                    api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                     "owner=" + api.owner_a.str() + "&share=" + gid_sess +
+                                         "&session_scope=persona&reference_time_ms=100000"),
+                "mem-b-read"),
+        200);
+    REQUIRE(!pool.at("hits").as_array().empty());
+    for (const auto& h : pool.at("hits").as_array()) {
+        CHECK(jstr(h.as_object().at("session")) == api.session_a.str());
+        CHECK(jstr(h.as_object().at("memory")) != mb.str());
+    }
+
+    // Revoke by non-grantor is 403; owner revokes -> cross-owner reads immediately 403.
+    const bj::object rv_body{{"command", pg->next_id<CommandId>().str()}};
+    require_error(api.post(share_base + "/" + gid1 + "/revoke", rv_body, "mem-b-reply"), 403,
+                  "memory.permission_denied");
+    const auto rv = body_at(api.post(share_base + "/" + gid1 + "/revoke", rv_body, "mem-a-reply"),
+                            200);
+    CHECK_FALSE(rv.at("replayed").as_bool());
+    require_error(api.get(api.memories_path("/" + ma.str()) +
+                              api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                               cross.substr(1)),
+                          "mem-b-read"),
+                  403, "memory.permission_denied");
+    require_error(api.get(api.memories_path("/recall") +
+                              api.scoped_query(api.persona_a.str(), api.session_a.str(),
+                                               cross.substr(1)),
+                          "mem-b-read"),
+                  403, "memory.permission_denied");
+    const bj::object rv_body2{{"command", pg->next_id<CommandId>().str()}};
+    require_error(api.post(share_base + "/" + gid1 + "/revoke", rv_body2, "mem-a-reply"), 409,
+                  "memory.share_already_revoked");
+
+    for (const std::string bad : {
+             "limit=0", "limit=", "state=bogus", "state=", "direction=bogus",
+             "after_grant=nope", "counterparty="}) {
+        require_error(api.get(share_base + "?" + bad, "mem-a-read"), 400, "validation_failed");
+    }
+    bj::object bad_perm = issue_body(api.owner_b, api.persona_a, std::nullopt, 4, std::nullopt);
+    require_error(api.post(share_base, bad_perm, "mem-a-reply"), 400, "validation_failed");
+    require_error(api.post(share_base, issue_body(api.owner_a, api.persona_a, std::nullopt, 1,
+                                                  std::nullopt),
+                           "mem-a-read"),
+                  403, "insufficient_scope");
+}

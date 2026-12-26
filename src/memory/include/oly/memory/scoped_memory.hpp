@@ -34,6 +34,20 @@ inline constexpr const char* memory_review_action = "memory.review";
 inline constexpr const char* memory_legacy_bind_action = "memory.legacy.bind";
 inline constexpr const char* memory_retention_set_action = "memory.retention.set";
 inline constexpr const char* memory_forget_action = "memory.forget";
+inline constexpr const char* memory_share_issue_action = "memory.share.issue";
+inline constexpr const char* memory_share_revoke_action = "memory.share.revoke";
+
+// Cross-owner read capability bits (never world permissions, never write):
+// bit0 read = get/list; bit1 recall = recall/explain.
+inline constexpr std::uint64_t memory_share_perm_read = 1ull;
+inline constexpr std::uint64_t memory_share_perm_recall = 2ull;
+inline constexpr std::uint64_t memory_share_all_permissions =
+    memory_share_perm_read | memory_share_perm_recall;
+inline constexpr std::uint32_t default_memory_share_list_limit = 64;
+inline constexpr std::uint32_t max_memory_share_list_limit = 256;
+
+struct TagMemoryShare {};
+using MemoryShareId = UlidId<TagMemoryShare>;
 
 inline constexpr std::int64_t min_scoped_memory_retention_ms = 100;
 inline constexpr std::int64_t max_scoped_memory_retention_ms =
@@ -235,9 +249,15 @@ struct MemoryLegacyBindingResult {
                            const MemoryLegacyBindingResult&) = default;
 };
 
+// Cross-owner read access on domain read requests: requester is the authenticated
+// caller (nil keeps legacy store callers as scope.owner); scope.owner is the data
+// owner being addressed. When requester != scope.owner an explicit share_grant handle
+// is required and verified inside the same database snapshot against live clock.
 struct MemoryGetRequest {
     MemoryScope scope;
     MemoryId memory;
+    PrincipalId requester{};
+    std::optional<MemoryShareId> share_grant;
 };
 
 // Append-only scope retention policy revision. A zero revision is the implicit
@@ -295,6 +315,86 @@ struct MemoryForgetResult {
     bool replayed{false};
 
     friend bool operator==(const MemoryForgetResult&, const MemoryForgetResult&) = default;
+};
+
+// Dedicated cross-owner read capability model. grantor is always the authenticated
+// issuing principal; grantee is the only principal that may use the grant; grants are
+// non-delegable and read-only. session == nullopt covers every session of persona.
+enum class MemoryShareState : std::uint8_t { active = 1, expired = 2, revoked = 3, all = 4 };
+const char* memory_share_state_name(MemoryShareState state) noexcept;
+std::optional<MemoryShareState> memory_share_state_from_name(std::string_view name) noexcept;
+
+enum class MemoryShareDirection : std::uint8_t { issued = 1, received = 2 };
+
+struct MemoryShareGrant {
+    cell::TenantId tenant;
+    world::WorldId world;
+    MemoryShareId grant;
+    PrincipalId grantor;
+    PrincipalId grantee;
+    PrincipalId persona;
+    std::optional<SessionId> session;
+    std::uint64_t permissions{memory_share_perm_read};
+    std::int64_t issued_at_ms{};
+    std::optional<std::int64_t> expires_at_ms;
+    std::optional<std::int64_t> revoked_at_ms;
+    CommandId issue_command;
+    std::optional<CommandId> revoke_command;
+
+    friend bool operator==(const MemoryShareGrant&, const MemoryShareGrant&) = default;
+};
+
+struct MemoryShareIssueRequest {
+    cell::TenantId tenant;
+    world::WorldId world;
+    PrincipalId grantor;
+    PrincipalId grantee;
+    PrincipalId persona;
+    std::optional<SessionId> session;
+    std::uint64_t permissions{memory_share_perm_read};
+    std::optional<std::int64_t> expires_at_ms;
+    MemoryShareId grant_id;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+struct MemoryShareRevokeRequest {
+    cell::TenantId tenant;
+    world::WorldId world;
+    MemoryShareId grant;
+    PrincipalId grantor;
+    cell::CommandIdentity identity;
+    cell::RequestDigest digest;
+};
+
+struct MemoryShareResult {
+    MemoryShareGrant grant;
+    bool replayed{false};
+
+    friend bool operator==(const MemoryShareResult&, const MemoryShareResult&) = default;
+};
+
+struct MemoryShareGetRequest {
+    cell::TenantId tenant;
+    world::WorldId world;
+    MemoryShareId grant;
+    PrincipalId requester;
+};
+
+struct MemoryShareListRequest {
+    cell::TenantId tenant;
+    world::WorldId world;
+    PrincipalId requester;
+    MemoryShareDirection direction{MemoryShareDirection::issued};
+    MemoryShareState state{MemoryShareState::active};
+    std::uint32_t limit{default_memory_share_list_limit};
+    std::optional<MemoryShareId> after_grant;
+    std::optional<PrincipalId> counterparty;
+};
+
+struct MemorySharePage {
+    std::vector<MemoryShareGrant> grants;
+    bool truncated{false};
 };
 
 struct MemoryRecordView {
@@ -360,6 +460,8 @@ struct MemoryListRequest {
     std::optional<PrincipalId> after_persona;
     std::optional<SessionId> after_session;
     std::optional<MemoryId> after_memory;
+    PrincipalId requester{};
+    std::optional<MemoryShareId> share_grant;
 };
 
 struct MemoryListPage {
@@ -391,6 +493,10 @@ struct MemoryRecallRequest {
     // include_ancestors/lineage so fork-cutoff segments and flat session pools are never
     // mixed. Scope.session still names a valid non-nil session for scope identity.
     bool include_persona_sessions{false};
+    // Authenticated requester for cross-owner reads (nil defaults to scope.owner).
+    // scope.owner is always the data owner being queried.
+    PrincipalId requester{};
+    std::optional<MemoryShareId> share_grant;
 };
 
 struct MemoryTermFrequency {
@@ -506,6 +612,34 @@ Result<void> validate_memory_legacy_bind_request(const MemoryLegacyBindRequest& 
 Result<void> validate_memory_set_retention_request(
     const MemorySetRetentionRequest& request);
 Result<void> validate_memory_forget_request(const MemoryForgetRequest& request);
+
+// Deterministic control session used as the command resource stream for share
+// issue/revoke commands of (tenant, world, grantor). Never an ordinary timeline
+// session; domain-separated from all other derived stream IDs.
+SessionId memory_share_control_session(cell::TenantId tenant, world::WorldId world,
+                                       PrincipalId grantor);
+MemoryShareId memory_share_derive_id(cell::TenantId tenant, world::WorldId world,
+                                     PrincipalId grantor, CommandId command);
+bool valid_memory_share_permissions(std::uint64_t permissions) noexcept;
+// Returns effective requester (nil requester -> scope.owner) or error if cross-owner
+// without an explicit non-nil share handle, or if any supplied ID is nil.
+Result<PrincipalId> resolve_memory_requester(const MemoryScope& scope,
+                                             PrincipalId requester,
+                                             const std::optional<MemoryShareId>& share_grant);
+
+Result<cell::RequestDigest> digest_memory_share_issue(
+    const MemoryShareIssueRequest& request);
+Result<cell::RequestDigest> digest_memory_share_revoke(
+    const MemoryShareRevokeRequest& request);
+Result<void> validate_memory_share_issue_request(
+    const MemoryShareIssueRequest& request);
+Result<void> validate_memory_share_revoke_request(
+    const MemoryShareRevokeRequest& request);
+Result<void> validate_memory_share_get_request(const MemoryShareGetRequest& request);
+Result<void> validate_memory_share_list_request(const MemoryShareListRequest& request);
+// Pure scope containment check of an active grant against a single memory's scope.
+bool memory_share_covers_scope(const MemoryShareGrant& grant, const MemoryScope& scope,
+                               std::uint64_t required_permission, std::int64_t now_ms) noexcept;
 Result<void> validate_memory_recall_request(const MemoryRecallRequest& request);
 Result<void> validate_memory_list_request(const MemoryListRequest& request);
 Result<void> validate_memory_retention_reason(std::string_view reason);

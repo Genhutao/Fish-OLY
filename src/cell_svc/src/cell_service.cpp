@@ -921,6 +921,24 @@ Result<memory::MemoryExplainResult> CellService::explain_memory(
     return detail::explain_memory(impl_->options, request);
 }
 
+MemoryShareOutcome CellService::issue_memory_share(const IssueMemoryShareRequest& request) {
+    return detail::execute_issue_memory_share(impl_->options, request);
+}
+
+MemoryShareOutcome CellService::revoke_memory_share(const RevokeMemoryShareRequest& request) {
+    return detail::execute_revoke_memory_share(impl_->options, request);
+}
+
+Result<memory::MemoryShareGrant> CellService::get_memory_share(
+    const memory::MemoryShareGetRequest& request) {
+    return detail::read_memory_share(impl_->options, request);
+}
+
+Result<memory::MemorySharePage> CellService::list_memory_shares(
+    const memory::MemoryShareListRequest& request) {
+    return detail::list_memory_shares(impl_->options, request);
+}
+
 Result<memory::MemoryRebuildResult> CellService::rebuild_memory_scope(
     const memory::MemoryScope& scope) {
     if (!impl_->options.memory_store) {

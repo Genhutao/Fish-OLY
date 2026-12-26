@@ -703,6 +703,8 @@ Result<memory::MemoryRecordView> CellServiceGateway::get_memory(
     cell_svc::GetMemoryRequest converted;
     converted.scope = request.scope;
     converted.memory = request.memory;
+    converted.requester = request.requester;
+    converted.share_grant = request.share_grant;
     return service_->get_memory(converted);
 }
 
@@ -716,6 +718,52 @@ Result<memory::MemoryRecallResult> CellServiceGateway::recall_memory(
     const memory::MemoryRecallRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
     return service_->recall_memory(request);
+}
+
+api::CellMemoryShareOutcome CellServiceGateway::issue_memory_share(
+    const api::CellIssueMemoryShareRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::IssueMemoryShareRequest converted;
+    converted.tenant = request.tenant;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.grantee = request.grantee;
+    converted.persona = request.persona;
+    converted.session = request.session;
+    converted.permissions = request.permissions;
+    converted.expires_at_ms = request.expires_at_ms;
+    converted.command = request.command;
+    return service_->issue_memory_share(converted);
+}
+
+api::CellMemoryShareOutcome CellServiceGateway::revoke_memory_share(
+    const api::CellRevokeMemoryShareRequest& request) {
+    if (request.command.is_nil()) return cell::NotCommitted{missing_command()};
+    if (!service_) {
+        return cell::NotCommitted{err("cell.unavailable", "cell service is not configured")};
+    }
+    cell_svc::RevokeMemoryShareRequest converted;
+    converted.tenant = request.tenant;
+    converted.world = request.world;
+    converted.actor = request.actor;
+    converted.grant = request.grant;
+    converted.command = request.command;
+    return service_->revoke_memory_share(converted);
+}
+
+Result<memory::MemoryShareGrant> CellServiceGateway::get_memory_share(
+    const memory::MemoryShareGetRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->get_memory_share(request);
+}
+
+Result<memory::MemorySharePage> CellServiceGateway::list_memory_shares(
+    const memory::MemoryShareListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    return service_->list_memory_shares(request);
 }
 
 Result<memory::MemoryExplainResult> CellServiceGateway::explain_memory(

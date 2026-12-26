@@ -101,6 +101,14 @@ public:
         const memory::MemoryRecallRequest& request) override;
     Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest& request) override;
+    api::CellMemoryShareOutcome issue_memory_share(
+        const api::CellIssueMemoryShareRequest& request) override;
+    api::CellMemoryShareOutcome revoke_memory_share(
+        const api::CellRevokeMemoryShareRequest& request) override;
+    Result<memory::MemoryShareGrant> get_memory_share(
+        const memory::MemoryShareGetRequest& request) override;
+    Result<memory::MemorySharePage> list_memory_shares(
+        const memory::MemoryShareListRequest& request) override;
     api::CellMemoryRetentionOutcome set_memory_retention(
         const api::CellMemoryRetentionRequest& request) override;
     Result<memory::MemoryRetentionPolicyView> get_memory_retention(

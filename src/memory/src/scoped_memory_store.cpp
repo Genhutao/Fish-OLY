@@ -25,6 +25,22 @@ struct RecordKey {
     friend auto operator<=>(const RecordKey&, const RecordKey&) = default;
 };
 
+struct ShareKey {
+    cell::TenantId tenant;
+    world::WorldId world;
+    MemoryShareId grant;
+    friend bool operator==(const ShareKey&, const ShareKey&) = default;
+    friend auto operator<=>(const ShareKey&, const ShareKey&) = default;
+};
+
+using ShareCommandKey = std::tuple<cell::TenantId, world::WorldId, CommandId>;
+
+struct ShareReceipt {
+    std::uint32_t digest_version{};
+    ContentId digest_hash;
+    MemoryShareId grant;
+};
+
 struct ReceiptKey {
     MemoryScope scope;
     std::string action;
@@ -233,6 +249,9 @@ struct InMemoryScopedMemoryStore::Impl {
     std::map<MemoryScope, std::vector<PolicyRecord>> policies;
     std::map<RecordKey, ForgetRecord> forgets;
     std::map<std::pair<MemoryScope, CommandId>, RecordKey> forget_by_command;
+    std::map<ShareKey, MemoryShareGrant> shares;
+    std::map<ShareCommandKey, ShareReceipt> share_issue_receipts;
+    std::map<ShareCommandKey, ShareReceipt> share_revoke_receipts;
     std::map<MemoryScope, ScopeMeta> metas;
     std::map<MemoryScope, ScopeIndex> indexes;
     std::function<std::int64_t()> clock;
@@ -587,6 +606,15 @@ struct InMemoryScopedMemoryStore::Impl {
         if (request.memory.is_nil()) {
             return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
         }
+        auto cross = cross_owner_grant(request.scope.tenant, request.scope.world,
+                                       request.scope.owner, request.requester,
+                                       request.share_grant, memory_share_perm_read);
+        if (!cross) return unexpected(cross.error());
+        if (*cross && !memory_share_covers_scope(**cross, request.scope,
+                                                 memory_share_perm_read, clock())) {
+            return unexpected(err("memory.permission_denied",
+                                  "share grant does not cover this memory scope"));
+        }
         const RecordKey key{request.scope, request.memory};
         const auto it = records.find(key);
         if (it == records.end()) {
@@ -597,9 +625,201 @@ struct InMemoryScopedMemoryStore::Impl {
         return view;
     }
 
+    bool share_active(const MemoryShareGrant& grant, std::int64_t now) const noexcept {
+        if (grant.revoked_at_ms.has_value()) return false;
+        return !(grant.expires_at_ms && now >= *grant.expires_at_ms);
+    }
+
+    // Resolves cross-owner grant for read surfaces. For self-access returns nullopt.
+    Result<std::optional<MemoryShareGrant>> cross_owner_grant(
+        cell::TenantId tenant, world::WorldId world, PrincipalId owner,
+        PrincipalId requester, const std::optional<MemoryShareId>& share_id,
+        std::uint64_t required_permission) {
+        const PrincipalId effective = requester.is_nil() ? owner : requester;
+        if (effective.is_nil()) {
+            return unexpected(err("memory.invalid_query", "requester must be non-nil"));
+        }
+        if (share_id && share_id->is_nil()) {
+            return unexpected(err("memory.invalid_query", "share id must be non-nil"));
+        }
+        if (effective == owner && !share_id) return std::optional<MemoryShareGrant>{};
+        if (effective == owner && share_id) return std::optional<MemoryShareGrant>{};
+        if (!share_id) {
+            return unexpected(err("memory.invalid_query",
+                                  "cross-owner read requires explicit share grant"));
+        }
+        const auto it = shares.find(ShareKey{tenant, world, *share_id});
+        if (it == shares.end()) {
+            return unexpected(err("memory.permission_denied",
+                                  "share grant does not exist or is not valid"));
+        }
+        const MemoryShareGrant& g = it->second;
+        if (g.grantor != owner || g.grantee != effective ||
+            (g.permissions & required_permission) != required_permission ||
+            !share_active(g, clock())) {
+            return unexpected(err("memory.permission_denied",
+                                  "share grant does not authorize this read"));
+        }
+        return std::optional<MemoryShareGrant>{g};
+    }
+
+    Result<MemoryShareResult> issue_share(const MemoryShareIssueRequest& request) {
+        auto valid = validate_memory_share_issue_request(request);
+        if (!valid) return unexpected(valid.error());
+        const auto cmd_key = ShareCommandKey{request.tenant, request.world,
+                                             request.identity.key.command};
+        const auto now = clock();
+        if (request.expires_at_ms && *request.expires_at_ms <= now) {
+            return unexpected(err("memory.invalid_share",
+                                  "share expiry must be after current clock"));
+        }
+        const auto existing_cmd = share_issue_receipts.find(cmd_key);
+        if (existing_cmd != share_issue_receipts.end()) {
+            const auto& rc = existing_cmd->second;
+            if (rc.digest_version != request.digest.version ||
+                rc.digest_hash != request.digest.hash) {
+                return unexpected(err("memory.identity_conflict",
+                                      "share issue command reused with different digest"));
+            }
+            const auto git = shares.find(ShareKey{request.tenant, request.world, rc.grant});
+            if (git == shares.end()) {
+                return unexpected(err("memory.storage_corrupt", "share receipt target missing"));
+            }
+            return MemoryShareResult{git->second, true};
+        }
+        const ShareKey key{request.tenant, request.world, request.grant_id};
+        if (shares.contains(key)) {
+            return unexpected(err("memory.identity_conflict", "share grant id already exists"));
+        }
+        MemoryShareGrant grant;
+        grant.tenant = request.tenant;
+        grant.world = request.world;
+        grant.grant = request.grant_id;
+        grant.grantor = request.grantor;
+        grant.grantee = request.grantee;
+        grant.persona = request.persona;
+        grant.session = request.session;
+        grant.permissions = request.permissions;
+        grant.issued_at_ms = now;
+        grant.expires_at_ms = request.expires_at_ms;
+        grant.issue_command = request.identity.key.command;
+        shares.emplace(key, grant);
+        share_issue_receipts.emplace(cmd_key, ShareReceipt{request.digest.version,
+                                                          request.digest.hash, grant.grant});
+        return MemoryShareResult{grant, false};
+    }
+
+    Result<MemoryShareResult> revoke_share(const MemoryShareRevokeRequest& request) {
+        auto valid = validate_memory_share_revoke_request(request);
+        if (!valid) return unexpected(valid.error());
+        const auto cmd_key = ShareCommandKey{request.tenant, request.world,
+                                             request.identity.key.command};
+        const auto existing_cmd = share_revoke_receipts.find(cmd_key);
+        if (existing_cmd != share_revoke_receipts.end()) {
+            const auto& rc = existing_cmd->second;
+            if (rc.digest_version != request.digest.version ||
+                rc.digest_hash != request.digest.hash) {
+                return unexpected(err("memory.identity_conflict",
+                                      "share revoke command reused with different digest"));
+            }
+            const auto git = shares.find(ShareKey{request.tenant, request.world, rc.grant});
+            if (git == shares.end()) {
+                return unexpected(err("memory.storage_corrupt", "share receipt target missing"));
+            }
+            return MemoryShareResult{git->second, true};
+        }
+        const ShareKey key{request.tenant, request.world, request.grant};
+        auto it = shares.find(key);
+        if (it == shares.end()) {
+            return unexpected(err("memory.share_not_found", "share grant not found"));
+        }
+        if (it->second.grantor != request.grantor) {
+            return unexpected(err("memory.permission_denied",
+                                  "only grantor may revoke a memory share"));
+        }
+        if (it->second.revoked_at_ms.has_value()) {
+            return unexpected(err("memory.share_already_revoked",
+                                  "share grant is already revoked"));
+        }
+        const auto now = clock();
+        it->second.revoked_at_ms = now < it->second.issued_at_ms ? it->second.issued_at_ms : now;
+        it->second.revoke_command = request.identity.key.command;
+        share_revoke_receipts.emplace(cmd_key, ShareReceipt{request.digest.version,
+                                                           request.digest.hash, request.grant});
+        return MemoryShareResult{it->second, false};
+    }
+
+    Result<MemoryShareGrant> get_share(const MemoryShareGetRequest& request) {
+        auto valid = validate_memory_share_get_request(request);
+        if (!valid) return unexpected(valid.error());
+        const auto it = shares.find(ShareKey{request.tenant, request.world, request.grant});
+        if (it == shares.end()) {
+            return unexpected(err("memory.share_not_found", "share grant not found"));
+        }
+        const auto& g = it->second;
+        if (g.grantor != request.requester && g.grantee != request.requester) {
+            return unexpected(err("memory.permission_denied",
+                                  "requester is not a party to this share grant"));
+        }
+        return g;
+    }
+
+    Result<MemorySharePage> list_shares(const MemoryShareListRequest& request) {
+        auto valid = validate_memory_share_list_request(request);
+        if (!valid) return unexpected(valid.error());
+        const auto now = clock();
+        MemorySharePage page;
+        const auto start = request.after_grant
+                               ? shares.upper_bound(ShareKey{request.tenant, request.world,
+                                                            *request.after_grant})
+                               : shares.lower_bound(ShareKey{request.tenant, request.world,
+                                                            MemoryShareId{}});
+        for (auto it = start; it != shares.end(); ++it) {
+            const auto& g = it->second;
+            if (g.tenant != request.tenant || g.world != request.world) break;
+            if (request.direction == MemoryShareDirection::issued) {
+                if (g.grantor != request.requester) continue;
+                if (request.counterparty && g.grantee != *request.counterparty) continue;
+            } else {
+                if (g.grantee != request.requester) continue;
+                if (request.counterparty && g.grantor != *request.counterparty) continue;
+            }
+            if (request.state != MemoryShareState::all) {
+                const auto state = g.revoked_at_ms.has_value()
+                                       ? MemoryShareState::revoked
+                                       : (g.expires_at_ms && now >= *g.expires_at_ms
+                                              ? MemoryShareState::expired
+                                              : MemoryShareState::active);
+                if (state != request.state) continue;
+            }
+            if (page.grants.size() == request.limit) {
+                page.truncated = true;
+                break;
+            }
+            page.grants.push_back(g);
+        }
+        return page;
+    }
+
     Result<MemoryListPage> list(const MemoryListRequest& request) {
         auto valid = validate_memory_list_request(request);
         if (!valid) return unexpected(valid.error());
+        auto cross = cross_owner_grant(request.scope.tenant, request.scope.world,
+                                       request.scope.owner, request.requester,
+                                       request.share_grant, memory_share_perm_read);
+        if (!cross) return unexpected(cross.error());
+        if (*cross) {
+            const auto& g = **cross;
+            if (request.scope.persona && *request.scope.persona != g.persona) {
+                return unexpected(err("memory.permission_denied",
+                                      "persona filter outside share grant boundary"));
+            }
+            if (g.session && request.scope.session &&
+                *request.scope.session != *g.session) {
+                return unexpected(err("memory.permission_denied",
+                                      "session filter outside share grant boundary"));
+            }
+        }
         MemoryListPage page;
         // records is ordered by (tenant, world, owner, persona, session, memory), which
         // matches the (persona_id, session_id, memory_id) order used by the PG store.
@@ -629,6 +849,11 @@ struct InMemoryScopedMemoryStore::Impl {
             }
             if (request.scope.persona && key.scope.persona != *request.scope.persona) continue;
             if (request.scope.session && key.scope.session != *request.scope.session) continue;
+            if (*cross) {
+                const auto& g = **cross;
+                if (key.scope.persona != g.persona ||
+                    (g.session && key.scope.session != *g.session)) continue;
+            }
             MemoryRecordView view = view_of(key, it->second);
             view.retention_state = retention_state(key.scope, key.memory);
             if (request.kind && view.revision.kind != *request.kind) continue;
@@ -654,6 +879,18 @@ struct InMemoryScopedMemoryStore::Impl {
         if (!valid) return unexpected(valid.error());
         auto terms = memory_query_terms(request.query);
         if (!terms) return unexpected(terms.error());
+        auto cross = cross_owner_grant(request.scope.tenant, request.scope.world,
+                                       request.scope.owner, request.requester,
+                                       request.share_grant, memory_share_perm_recall);
+        if (!cross) return unexpected(cross.error());
+        std::optional<MemoryShareGrant> cross_grant;
+        if (*cross) {
+            if ((*cross)->persona != request.scope.persona) {
+                return unexpected(err("memory.permission_denied",
+                                      "persona outside share grant boundary"));
+            }
+            cross_grant = **cross;
+        }
         std::vector<lineage::Segment> segments;
         if (request.include_persona_sessions) {
             std::set<SessionId> session_set;
@@ -680,6 +917,13 @@ struct InMemoryScopedMemoryStore::Impl {
             segments = std::move(*segs);
         }
 
+        if (cross_grant && cross_grant->session) {
+            std::vector<lineage::Segment> narrowed;
+            for (const auto& seg : segments) {
+                if (seg.session == *cross_grant->session) narrowed.push_back(seg);
+            }
+            segments = std::move(narrowed);
+        }
         Evaluation eval;
         eval.query_terms = *terms;
         eval.segments = std::move(segments);
@@ -746,6 +990,12 @@ struct InMemoryScopedMemoryStore::Impl {
                 const IndexedDoc& doc = doc_it->second;
                 const RecordKey key{scope, memory};
                 if (!seen_keys.insert(key).second) continue;
+                if (cross_grant &&
+                    !memory_share_covers_scope(*cross_grant, scope,
+                                               memory_share_perm_recall, clock())) {
+                    ++stats.rejected_scope;
+                    continue;
+                }
                 if (retention_state(scope, memory) != MemoryRetentionState::retained) {
                     ++stats.rejected_retention;
                     continue;
@@ -994,6 +1244,26 @@ Result<MemoryRebuildResult> InMemoryScopedMemoryStore::rebuild_scope(
 
 Result<MemoryIndexStats> InMemoryScopedMemoryStore::index_stats(const MemoryScope& scope) {
     return impl_->index_stats(scope);
+}
+
+Result<MemoryShareResult> InMemoryScopedMemoryStore::issue_share(
+    const MemoryShareIssueRequest& request) {
+    return impl_->issue_share(request);
+}
+
+Result<MemoryShareResult> InMemoryScopedMemoryStore::revoke_share(
+    const MemoryShareRevokeRequest& request) {
+    return impl_->revoke_share(request);
+}
+
+Result<MemoryShareGrant> InMemoryScopedMemoryStore::get_share(
+    const MemoryShareGetRequest& request) {
+    return impl_->get_share(request);
+}
+
+Result<MemorySharePage> InMemoryScopedMemoryStore::list_shares(
+    const MemoryShareListRequest& request) {
+    return impl_->list_shares(request);
 }
 
 } // namespace oly::memory

@@ -1486,3 +1486,210 @@ TEST_CASE("F3 recall filters kind, merges persona sessions and caps candidates b
     REQUIRE_FALSE(overflow.has_value());
     CHECK(overflow.error().code == "memory.visibility_limit_exceeded");
 }
+
+
+namespace {
+oly::memory::MemoryShareIssueRequest share_issue_req(const MemoryScope& s,
+                                                     PrincipalId grantee,
+                                                     std::uint64_t perms,
+                                                     std::optional<SessionId> session,
+                                                     std::optional<std::int64_t> expires,
+                                                     unsigned char nonce) {
+    oly::memory::MemoryShareIssueRequest r;
+    r.tenant = s.tenant;
+    r.world = s.world;
+    r.grantor = s.owner;
+    r.grantee = grantee;
+    r.persona = s.persona;
+    r.session = session;
+    r.permissions = perms;
+    r.expires_at_ms = expires;
+    r.grant_id = memory_share_derive_id(s.tenant, s.world, s.owner, test_id<CommandId>(7, nonce));
+    r.identity = command_identity(s, memory_share_issue_action, nonce);
+    r.identity.key.resource.stream = cell::StreamId::from_bytes(
+        memory_share_control_session(s.tenant, s.world, s.owner).bytes());
+    r.digest = digest_memory_share_issue(r).value();
+    return r;
+}
+
+oly::memory::MemoryShareRevokeRequest RevokeReqForTest(const MemoryScope& s, MemoryShareId gid,
+                                                       unsigned char nonce,
+                                                       PrincipalId grantor_actor) {
+    oly::memory::MemoryShareRevokeRequest r;
+    r.tenant = s.tenant;
+    r.world = s.world;
+    r.grant = gid;
+    r.grantor = grantor_actor;
+    r.identity = command_identity(s, memory_share_revoke_action, nonce);
+    r.identity.key.principal = grantor_actor;
+    r.identity.key.resource.stream = cell::StreamId::from_bytes(
+        memory_share_control_session(s.tenant, s.world, grantor_actor).bytes());
+    r.digest = digest_memory_share_revoke(r).value();
+    return r;
+}
+
+oly::memory::MemoryGetRequest get_ma_with_share(MemoryShareId gid, PrincipalId reader) {
+    oly::memory::MemoryGetRequest g;
+    g.scope = make_scope(1, 2, 10, 4, 5);
+    g.memory = test_id<MemoryId>(50, 1);
+    g.share_grant = gid;
+    g.requester = reader;
+    return g;
+}
+} // namespace
+
+
+
+TEST_CASE("F3 cross-owner memory shares enforce dual capabilities expiry and revocation",
+          "[memory_scope]") {
+    std::int64_t now = 100000;
+    InMemoryScopedMemoryStore store([&now]() { return now; });
+    const MemoryScope a = make_scope(1, 2, 10, 4, 5);
+    MemoryScope b = a;
+    b.session = test_id<SessionId>(3, 11);
+    MemoryScope c = a;
+    c.persona = test_id<PrincipalId>(2, 88);
+    c.session = test_id<SessionId>(3, 12);
+
+    const MemoryId ma = test_id<MemoryId>(50, 1);
+    const MemoryId mb = test_id<MemoryId>(50, 2);
+    const MemoryId mc = test_id<MemoryId>(50, 3);
+    for (const auto& item : std::vector<std::pair<MemoryScope, MemoryId>>{{a, ma}, {b, mb}, {c, mc}}) {
+        auto req = put_request(item.first, item.second, 0, "copper lock shared", 1, 1, 90000);
+        REQUIRE(store.put_revision(req).has_value());
+    }
+
+    const PrincipalId reader = test_id<PrincipalId>(1, 42);
+    // Cross-owner without share handle is rejected at validation.
+    MemoryGetRequest get_b{a, mb};
+    get_b.requester = reader;
+    REQUIRE_FALSE(store.get(get_b).has_value());
+
+    auto iss = share_issue_req(a, reader, memory_share_perm_read, std::nullopt,
+                               std::int64_t{now + 5000}, 20);
+    const auto issued = store.issue_share(iss);
+    REQUIRE(issued.has_value());
+    CHECK_FALSE(issued->replayed);
+    const MemoryShareId gid = issued->grant.grant;
+    const auto replay = store.issue_share(iss);
+    REQUIRE(replay.has_value());
+    CHECK(replay->replayed);
+    CHECK(replay->grant == issued->grant);
+
+    // Same command identity with changed terms must conflict.
+    auto tampered = iss;
+    tampered.permissions = memory_share_all_permissions;
+    tampered.digest = digest_memory_share_issue(tampered).value();
+    const auto conflict = store.issue_share(tampered);
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().code == "memory.identity_conflict");
+
+    // read bit allows get/list but NOT recall/explain.
+    MemoryGetRequest get_ma{a, ma};
+    get_ma.requester = reader;
+    get_ma.share_grant = gid;
+    CHECK(store.get(get_ma).has_value());
+    // Persona-wide grant covers session b of the same persona too.
+    get_b.scope = b;
+    get_b.share_grant = gid;
+    CHECK(store.get(get_b).has_value());
+    // But persona c is outside the grant's persona boundary -> 403 permission_denied.
+    MemoryGetRequest get_mc{c, mc};
+    get_mc.requester = reader;
+    get_mc.share_grant = gid;
+    const auto denied_c = store.get(get_mc);
+    REQUIRE_FALSE(denied_c.has_value());
+    CHECK(denied_c.error().code == "memory.permission_denied");
+
+    // List with omitted persona narrows to granted persona (only persona a items).
+    MemoryListRequest list_req;
+    list_req.scope = MemoryListScope{a.tenant, a.world, a.owner};
+    list_req.requester = reader;
+    list_req.share_grant = gid;
+    const auto listed = store.list(list_req);
+    REQUIRE(listed.has_value());
+    CHECK(listed->memories.size() == 2); // ma, mb only, never mc
+
+    // recall bit missing -> recall denied.
+    MemoryRecallRequest rq;
+    rq.scope = a;
+    rq.query = "copper";
+    rq.requester = reader;
+    rq.share_grant = gid;
+    const auto rec_denied = store.recall(rq);
+    REQUIRE_FALSE(rec_denied.has_value());
+    CHECK(rec_denied.error().code == "memory.permission_denied");
+
+    // Issue a second session-scoped recall-only share (permissions = recall bit).
+    auto iss2 = share_issue_req(a, reader, memory_share_perm_recall, a.session,
+                                std::nullopt, 21);
+    const auto issued2 = store.issue_share(iss2);
+    REQUIRE(issued2.has_value());
+    const MemoryShareId gid2 = issued2->grant.grant;
+
+    MemoryRecallRequest rq2;
+    rq2.scope = a;
+    rq2.query = "copper";
+    rq2.requester = reader;
+    rq2.share_grant = gid2;
+    const auto r2 = store.recall(rq2);
+    REQUIRE(r2.has_value());
+    REQUIRE(r2->hits.size() == 1);
+    CHECK(r2->hits[0].memory == ma);
+    // recall bit alone does not grant get/list.
+    CHECK_FALSE(store.get(get_ma_with_share(gid2, reader)).has_value());
+
+    // Cross-session pool request under session-scoped grant narrows to session a only.
+    auto rq_pool = rq2;
+    rq_pool.include_persona_sessions = true;
+    const auto pool_res = store.recall(rq_pool);
+    REQUIRE(pool_res.has_value());
+    REQUIRE(pool_res->hits.size() == 1);
+    CHECK(pool_res->hits[0].memory == ma);
+
+    // get_share access rules and list_shares pagination / directions.
+    MemoryShareGetRequest sg{ a.tenant, a.world, gid, reader };
+    CHECK(store.get_share(sg).has_value());
+    MemoryShareGetRequest sg_third{ a.tenant, a.world, gid, test_id<PrincipalId>(1, 77) };
+    CHECK(store.get_share(sg_third).error().code == "memory.permission_denied");
+
+    MemoryShareListRequest l_issued{a.tenant, a.world, a.owner, MemoryShareDirection::issued};
+    l_issued.limit = 1;
+    const auto page1 = store.list_shares(l_issued);
+    REQUIRE(page1.has_value());
+    CHECK(page1->grants.size() == 1);
+    CHECK(page1->truncated);
+    l_issued.after_grant = page1->grants[0].grant;
+    const auto page2 = store.list_shares(l_issued);
+    REQUIRE(page2.has_value());
+    CHECK(page2->grants.size() == 1);
+    CHECK(page2->grants[0].grant != page1->grants[0].grant);
+    CHECK_FALSE(page2->truncated);
+
+    MemoryShareListRequest l_recv{a.tenant, a.world, reader, MemoryShareDirection::received};
+    l_recv.state = MemoryShareState::all;
+    CHECK(store.list_shares(l_recv)->grants.size() == 2);
+
+    // Non-grantor cannot revoke; owner revokes and cross-owner read stops immediately.
+    auto bad_revoke = RevokeReqForTest(a, gid2, 30, reader);
+    CHECK(store.revoke_share(bad_revoke).error().code == "memory.permission_denied");
+    auto revoke1 = RevokeReqForTest(a, gid, 31, a.owner);
+    const auto rv = store.revoke_share(revoke1);
+    REQUIRE(rv.has_value());
+    CHECK_FALSE(rv->replayed);
+    CHECK(rv->grant.revoked_at_ms.has_value());
+    CHECK(store.revoke_share(revoke1)->replayed);
+    CHECK(store.revoke_share(RevokeReqForTest(a, gid, 32, a.owner)).error().code ==
+          "memory.share_already_revoked");
+    const auto after_revoke_get = store.get(get_ma);
+    REQUIRE_FALSE(after_revoke_get.has_value());
+    CHECK(after_revoke_get.error().code == "memory.permission_denied");
+
+    // Expiry uses clock and cuts off both read and recall without deletion.
+    now = 105000;
+    const auto expired_get = store.get(get_b);
+    REQUIRE_FALSE(expired_get.has_value());
+    CHECK(expired_get.error().code == "memory.permission_denied");
+    // Session-scoped recall share (no expiry) still valid until revoked.
+    CHECK(store.recall(rq2).has_value());
+}

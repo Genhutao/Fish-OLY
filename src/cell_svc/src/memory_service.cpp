@@ -193,8 +193,12 @@ Result<memory::MemoryRecordView> read_memory(const CellServiceOptions& options,
     if (!memory::validate_memory_scope(request.scope) || request.memory.is_nil()) {
         return unexpected(err("memory.invalid_memory", "invalid scope or memory identity"));
     }
+    auto req = memory::resolve_memory_requester(request.scope, request.requester,
+                                                request.share_grant);
+    if (!req) return unexpected(req.error());
     return options.memory_store->get(
-        memory::MemoryGetRequest{request.scope, request.memory});
+        memory::MemoryGetRequest{request.scope, request.memory, request.requester,
+                                 request.share_grant});
 }
 
 Result<memory::MemoryListPage> list_memories(const CellServiceOptions& options,
@@ -247,6 +251,100 @@ Result<memory::MemoryExplainResult> explain_memory(
     memory::MemoryRecallRequest resolved = request;
     resolved.lineage = &*graph;
     return options.memory_store->explain(resolved);
+}
+
+MemoryShareOutcome execute_issue_memory_share(const CellServiceOptions& options,
+                                               const IssueMemoryShareRequest& request) {
+    if (!options.memory_store) {
+        return cell::NotCommitted{err("memory.unavailable", "memory service is not configured")};
+    }
+    if (request.tenant.is_nil() || request.world.is_nil() || request.actor.is_nil() ||
+        request.command.is_nil()) {
+        return cell::NotCommitted{err("memory.invalid_command", "invalid share command scope")};
+    }
+    memory::MemoryShareIssueRequest store_request;
+    store_request.tenant = request.tenant;
+    store_request.world = request.world;
+    store_request.grantor = request.actor;
+    store_request.grantee = request.grantee;
+    store_request.persona = request.persona;
+    store_request.session = request.session;
+    store_request.permissions = request.permissions;
+    store_request.expires_at_ms = request.expires_at_ms;
+    store_request.grant_id = memory::memory_share_derive_id(
+        request.tenant, request.world, request.actor, request.command);
+    memory::MemoryScope identity_scope{
+        request.tenant, request.world, request.actor, request.actor,
+        memory::memory_share_control_session(request.tenant, request.world, request.actor)};
+    auto identity = issue_memory_identity(options, identity_scope,
+                                          memory::memory_share_issue_action, request.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+    store_request.identity = *identity;
+    auto digest = memory::digest_memory_share_issue(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    auto valid = memory::validate_memory_share_issue_request(store_request);
+    if (!valid) return cell::NotCommitted{valid.error()};
+    auto result = options.memory_store->issue_share(store_request);
+    if (result) return std::move(*result);
+    if (result.error().code == "memory.commit_unknown") {
+        return cell::UnknownCommit{store_request.identity.key, result.error()};
+    }
+    return cell::NotCommitted{result.error()};
+}
+
+MemoryShareOutcome execute_revoke_memory_share(const CellServiceOptions& options,
+                                               const RevokeMemoryShareRequest& request) {
+    if (!options.memory_store) {
+        return cell::NotCommitted{err("memory.unavailable", "memory service is not configured")};
+    }
+    if (request.tenant.is_nil() || request.world.is_nil() || request.actor.is_nil() ||
+        request.grant.is_nil() || request.command.is_nil()) {
+        return cell::NotCommitted{err("memory.invalid_command", "invalid share revoke command")};
+    }
+    memory::MemoryShareRevokeRequest store_request;
+    store_request.tenant = request.tenant;
+    store_request.world = request.world;
+    store_request.grant = request.grant;
+    store_request.grantor = request.actor;
+    memory::MemoryScope identity_scope{
+        request.tenant, request.world, request.actor, request.actor,
+        memory::memory_share_control_session(request.tenant, request.world, request.actor)};
+    auto identity = issue_memory_identity(options, identity_scope,
+                                          memory::memory_share_revoke_action, request.command);
+    if (!identity) return cell::NotCommitted{identity.error()};
+    store_request.identity = *identity;
+    auto digest = memory::digest_memory_share_revoke(store_request);
+    if (!digest) return cell::NotCommitted{digest.error()};
+    store_request.digest = *digest;
+    auto valid = memory::validate_memory_share_revoke_request(store_request);
+    if (!valid) return cell::NotCommitted{valid.error()};
+    auto result = options.memory_store->revoke_share(store_request);
+    if (result) return std::move(*result);
+    if (result.error().code == "memory.commit_unknown") {
+        return cell::UnknownCommit{store_request.identity.key, result.error()};
+    }
+    return cell::NotCommitted{result.error()};
+}
+
+Result<memory::MemoryShareGrant> read_memory_share(
+    const CellServiceOptions& options, const memory::MemoryShareGetRequest& request) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    auto valid = memory::validate_memory_share_get_request(request);
+    if (!valid) return unexpected(valid.error());
+    return options.memory_store->get_share(request);
+}
+
+Result<memory::MemorySharePage> list_memory_shares(
+    const CellServiceOptions& options, const memory::MemoryShareListRequest& request) {
+    if (!options.memory_store) {
+        return unexpected(err("memory.unavailable", "memory service is not configured"));
+    }
+    auto valid = memory::validate_memory_share_list_request(request);
+    if (!valid) return unexpected(valid.error());
+    return options.memory_store->list_shares(request);
 }
 
 } // namespace oly::cell_svc::detail

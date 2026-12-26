@@ -28,4 +28,13 @@ Result<memory::MemoryForgetView> read_memory_forget(
     const CellServiceOptions& options, const memory::MemoryScope& scope,
     memory::MemoryId memory);
 
+MemoryShareOutcome execute_issue_memory_share(const CellServiceOptions& options,
+                                               const IssueMemoryShareRequest& request);
+MemoryShareOutcome execute_revoke_memory_share(const CellServiceOptions& options,
+                                               const RevokeMemoryShareRequest& request);
+Result<memory::MemoryShareGrant> read_memory_share(
+    const CellServiceOptions& options, const memory::MemoryShareGetRequest& request);
+Result<memory::MemorySharePage> list_memory_shares(
+    const CellServiceOptions& options, const memory::MemoryShareListRequest& request);
+
 } // namespace oly::cell_svc::detail

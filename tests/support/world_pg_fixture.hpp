@@ -143,7 +143,7 @@ struct MigrationFile {
     const char* candidate;
 };
 
-inline constexpr std::array<MigrationFile, 36> world_migrations{{
+inline constexpr std::array<MigrationFile, 37> world_migrations{{
     {2, "0002_task_runner_dispatch_guard"},
     {3, "0003_dispatch_authorization"},
     {4, "0004_task_recovery_scan"},
@@ -180,6 +180,7 @@ inline constexpr std::array<MigrationFile, 36> world_migrations{{
     {35, "0035_partition_share_lock"},
     {36, "0036_director_autonomy"},
     {37, "0037_director_autonomy_default_pause"},
+    {38, "0038_memory_shares"},
 }};
 
 // Applies 0001 when the database is empty, then every missing prerequisite migration

@@ -437,6 +437,26 @@ struct CellMemoryReviewRequest {
 struct CellMemoryGetRequest {
     memory::MemoryScope scope;
     oly::MemoryId memory;
+    PrincipalId requester{};
+    std::optional<memory::MemoryShareId> share_grant;
+};
+struct CellIssueMemoryShareRequest {
+    cell::TenantId tenant;
+    world::WorldId world;
+    PrincipalId actor;
+    PrincipalId grantee;
+    PrincipalId persona;
+    std::optional<SessionId> session;
+    std::uint64_t permissions{memory::memory_share_perm_read};
+    std::optional<std::int64_t> expires_at_ms;
+    oly::CommandId command;
+};
+struct CellRevokeMemoryShareRequest {
+    cell::TenantId tenant;
+    world::WorldId world;
+    PrincipalId actor;
+    memory::MemoryShareId grant;
+    oly::CommandId command;
 };
 struct CellMemoryRetentionRequest {
     memory::MemoryScope scope;
@@ -457,6 +477,8 @@ using CellMemoryRetentionOutcome = std::variant<memory::MemoryRetentionResult,
                                                 cell::NotCommitted, cell::UnknownCommit>;
 using CellMemoryForgetOutcome = std::variant<memory::MemoryForgetResult,
                                              cell::NotCommitted, cell::UnknownCommit>;
+using CellMemoryShareOutcome = std::variant<memory::MemoryShareResult,
+                                            cell::NotCommitted, cell::UnknownCommit>;
 
 // ── F4 tenant budget slice ───────────────────────────────────────────────
 // The tenant is fixed by the server assembly. actor/reader is the authenticated
@@ -1429,6 +1451,20 @@ public:
     virtual Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest&) {
         return unexpected(err("cell.unsupported", "memory explain is not supported"));
+    }
+    virtual CellMemoryShareOutcome issue_memory_share(const CellIssueMemoryShareRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "memory shares are not supported")};
+    }
+    virtual CellMemoryShareOutcome revoke_memory_share(const CellRevokeMemoryShareRequest&) {
+        return cell::NotCommitted{err("cell.unsupported", "memory shares are not supported")};
+    }
+    virtual Result<memory::MemoryShareGrant> get_memory_share(
+        const memory::MemoryShareGetRequest&) {
+        return unexpected(err("cell.unsupported", "memory shares are not supported"));
+    }
+    virtual Result<memory::MemorySharePage> list_memory_shares(
+        const memory::MemoryShareListRequest&) {
+        return unexpected(err("cell.unsupported", "memory shares are not supported"));
     }
     virtual CellMemoryRetentionOutcome set_memory_retention(
         const CellMemoryRetentionRequest&) {

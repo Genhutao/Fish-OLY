@@ -52,6 +52,21 @@ public:
     // from authority rows; it never invokes models, tools or external effects.
     virtual Result<MemoryRebuildResult> rebuild_scope(const MemoryScope& scope) = 0;
     virtual Result<MemoryIndexStats> index_stats(const MemoryScope& scope) = 0;
+
+    // Cross-owner read capability grants. Non-pure defaults keep existing test doubles
+    // source-compatible and fail closed with memory.unsupported.
+    virtual Result<MemoryShareResult> issue_share(const MemoryShareIssueRequest&) {
+        return unexpected(err("memory.unsupported", "memory shares are not supported"));
+    }
+    virtual Result<MemoryShareResult> revoke_share(const MemoryShareRevokeRequest&) {
+        return unexpected(err("memory.unsupported", "memory shares are not supported"));
+    }
+    virtual Result<MemoryShareGrant> get_share(const MemoryShareGetRequest&) {
+        return unexpected(err("memory.unsupported", "memory shares are not supported"));
+    }
+    virtual Result<MemorySharePage> list_shares(const MemoryShareListRequest&) {
+        return unexpected(err("memory.unsupported", "memory shares are not supported"));
+    }
 };
 
 // Reference single-process implementation. Not thread-safe; callers serialize it.
@@ -85,6 +100,13 @@ public:
     Result<MemoryExplainResult> explain(const MemoryRecallRequest& request) override;
     Result<MemoryRebuildResult> rebuild_scope(const MemoryScope& scope) override;
     Result<MemoryIndexStats> index_stats(const MemoryScope& scope) override;
+    Result<MemoryShareResult> issue_share(
+        const MemoryShareIssueRequest& request) override;
+    Result<MemoryShareResult> revoke_share(
+        const MemoryShareRevokeRequest& request) override;
+    Result<MemoryShareGrant> get_share(const MemoryShareGetRequest& request) override;
+    Result<MemorySharePage> list_shares(
+        const MemoryShareListRequest& request) override;
 
 private:
     struct Impl;

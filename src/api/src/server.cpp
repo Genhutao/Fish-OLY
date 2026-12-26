@@ -6465,6 +6465,7 @@ unsigned status_for(const Error& e) {
     if (e.code == "memory.not_found" || e.code == "memory.review_target_missing" ||
         e.code == "memory.legacy_fingerprint_unknown" ||
         e.code == "memory.legacy_target_missing" ||
+        e.code == "memory.share_not_found" ||
         e.code == "memory.forget_not_found") return 404;
     if (e.code == "memory.identity_conflict" || e.code == "memory.revision_conflict" ||
         e.code == "memory.review_candidate_conflict" ||
@@ -6473,6 +6474,8 @@ unsigned status_for(const Error& e) {
         e.code == "memory.forget_conflict" ||
         e.code == "memory.forgotten_terminal" ||
         e.code == "memory.forget_immutable" ||
+        e.code == "memory.share_already_revoked" ||
+        e.code == "memory.share_immutable" ||
         e.code == "memory.retention_policy_immutable") return 409;
     if (e.code == "memory.unavailable" || e.code == "memory.schema_upgrade_required" ||
         e.code == "memory.index_stale" || e.code == "memory.pool_exhausted" ||
@@ -7099,6 +7102,55 @@ Result<memory::MemoryScope> memory_scope_from_query(std::string_view query,
         return unexpected(err("memory.invalid_scope", "session must be a non-nil ULID"));
     }
     return memory::MemoryScope{tenant, world, owner, *persona, *session};
+}
+
+struct CrossOwnerQuery {
+    PrincipalId owner;
+    PrincipalId requester;
+    std::optional<memory::MemoryShareId> share;
+};
+
+Result<CrossOwnerQuery> cross_owner_query(std::string_view query, PrincipalId caller) {
+    PrincipalId owner = caller;
+    const auto owner_q = raw_query_param(query, "owner", 32);
+    if (owner_q.present) {
+        const auto parsed = owner_q.valid ? PrincipalId::from_string(owner_q.value)
+                                          : std::optional<PrincipalId>{};
+        if (!parsed || parsed->is_nil()) {
+            return unexpected(err("validation_failed", "owner must be a non-nil ULID"));
+        }
+        owner = *parsed;
+    }
+    std::optional<memory::MemoryShareId> share;
+    const auto share_q = raw_query_param(query, "share", 32);
+    if (share_q.present) {
+        const auto parsed = share_q.valid
+                                ? memory::MemoryShareId::from_string(share_q.value)
+                                : std::optional<memory::MemoryShareId>{};
+        if (!parsed || parsed->is_nil()) {
+            return unexpected(err("validation_failed", "share must be a non-nil ULID"));
+        }
+        share = *parsed;
+    }
+    return CrossOwnerQuery{owner, caller, share};
+}
+
+bj::object memory_share_json(const memory::MemoryShareGrant& g) {
+    bj::object out;
+    out["grant_id"] = g.grant.str();
+    out["tenant"] = g.tenant.str();
+    out["world"] = g.world.str();
+    out["grantor"] = g.grantor.str();
+    out["grantee"] = g.grantee.str();
+    out["persona"] = g.persona.str();
+    out["session"] = g.session ? bj::value(g.session->str()) : bj::value(nullptr);
+    out["permissions"] = g.permissions;
+    out["issued_at_ms"] = g.issued_at_ms;
+    if (g.expires_at_ms) out["expires_at_ms"] = *g.expires_at_ms;
+    else out["expires_at_ms"] = nullptr;
+    if (g.revoked_at_ms) out["revoked_at_ms"] = *g.revoked_at_ms;
+    else out["revoked_at_ms"] = nullptr;
+    return out;
 }
 
 Result<memory::MemoryKind> memory_kind_field(const bj::object& body) {
@@ -10837,6 +10889,195 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
+    // ══ F3 cross-owner read capability shares ══════════════════════════════
+    // POST /v1/cell/worlds/{world}/memory-shares (reply scope; grantor = caller)
+    if (req.method() == http::verb::post && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "memory-shares") {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        const auto grantee = cell_http::id_field<PrincipalId>(*body, "grantee");
+        if (!grantee || grantee->is_nil())
+            co_return err_res(400, "validation_failed", "grantee must be a non-nil ULID");
+        const auto persona = cell_http::id_field<PrincipalId>(*body, "persona");
+        if (!persona || persona->is_nil())
+            co_return err_res(400, "validation_failed", "persona must be a non-nil ULID");
+
+        CellIssueMemoryShareRequest request;
+        request.tenant = *tenant;
+        request.world = *world_id;
+        request.actor = cred->principal;
+        request.grantee = *grantee;
+        request.persona = *persona;
+        request.command = *command;
+        if (const auto* v = cell_http::field(*body, "session"); v && !v->is_null()) {
+            const auto sid = cell_http::id_field<SessionId>(*body, "session");
+            if (!sid || sid->is_nil())
+                co_return err_res(400, "validation_failed", "session must be a non-nil ULID");
+            request.session = *sid;
+        }
+        if (const auto* v = cell_http::field(*body, "permissions"); v && !v->is_null()) {
+            if (!v->is_int64() ||
+                (v->as_int64() != 1 && v->as_int64() != 2 && v->as_int64() != 3)) {
+                co_return err_res(400, "validation_failed",
+                                  "permissions must be 1 (read), 2 (recall) or 3 (both)");
+            }
+            request.permissions = static_cast<std::uint64_t>(v->as_int64());
+        }
+        if (const auto* v = cell_http::field(*body, "expires_at_ms"); v && !v->is_null()) {
+            if (!v->is_int64() || v->as_int64() <= 0)
+                co_return err_res(400, "validation_failed", "expires_at_ms must be positive");
+            request.expires_at_ms = v->as_int64();
+        }
+        auto outcome = co_await impl.cell_offload<CellMemoryShareOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->issue_memory_share(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<memory::MemoryShareResult>(&*outcome)) {
+            bj::object response = cell_http::memory_share_json(recorded->grant);
+            response["state"] = "recorded";
+            response["replayed"] = recorded->replayed;
+            co_return json_res(recorded->replayed ? 200 : 201, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
+    // GET /v1/cell/worlds/{world}/memory-shares (read scope; issued or received page)
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "memory-shares") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        memory::MemoryShareListRequest request;
+        request.tenant = *tenant;
+        request.world = *world_id;
+        request.requester = cred->principal;
+        if (const auto dir_q = raw_query_param(query, "direction", 16); dir_q.present) {
+            if (!dir_q.valid || (dir_q.value != "issued" && dir_q.value != "received"))
+                co_return err_res(400, "validation_failed", "direction must be issued or received");
+            request.direction = dir_q.value == "issued" ? memory::MemoryShareDirection::issued
+                                                        : memory::MemoryShareDirection::received;
+        }
+        if (const auto st_q = raw_query_param(query, "state", 16); st_q.present) {
+            const auto st = st_q.valid ? memory::memory_share_state_from_name(st_q.value)
+                                       : std::nullopt;
+            if (!st)
+                co_return err_res(400, "validation_failed",
+                                  "state must be active, expired, revoked or all");
+            request.state = *st;
+        }
+        const auto limit_q = raw_query_param(query, "limit", 20);
+        if (limit_q.present) {
+            const auto v = limit_q.valid ? parse_u64_text(limit_q.value) : std::nullopt;
+            if (!v || *v == 0 || *v > memory::max_memory_share_list_limit)
+                co_return err_res(400, "validation_failed", "limit must be 1..256");
+            request.limit = static_cast<std::uint32_t>(*v);
+        }
+        if (const auto after_q = raw_query_param(query, "after_grant", 32); after_q.present) {
+            const auto gid = after_q.valid ? memory::MemoryShareId::from_string(after_q.value)
+                                           : std::optional<memory::MemoryShareId>{};
+            if (!gid || gid->is_nil())
+                co_return err_res(400, "validation_failed", "after_grant must be a non-nil ULID");
+            request.after_grant = *gid;
+        }
+        if (const auto cp_q = raw_query_param(query, "counterparty", 32); cp_q.present) {
+            const auto cid = cp_q.valid ? PrincipalId::from_string(cp_q.value) : std::nullopt;
+            if (!cid || cid->is_nil())
+                co_return err_res(400, "validation_failed", "counterparty must be a non-nil ULID");
+            request.counterparty = *cid;
+        }
+        auto page = co_await impl.cell_offload<Result<memory::MemorySharePage>>(
+            [gateway, request]() { return gateway->list_memory_shares(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value())
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        bj::object response;
+        response["state"] = "ok";
+        response["direction"] = request.direction == memory::MemoryShareDirection::issued
+                                    ? "issued" : "received";
+        bj::array items;
+        for (const auto& g : (**page).grants) items.push_back(cell_http::memory_share_json(g));
+        response["grants"] = std::move(items);
+        response["count"] = (**page).grants.size();
+        response["truncated"] = (**page).truncated;
+        co_return json_res(200, std::move(response));
+    }
+
+    // GET /v1/cell/worlds/{world}/memory-shares/{grant} and POST .../{grant}/revoke
+    if (seg.size() == 6 && seg[2] == "worlds" && seg[4] == "memory-shares" &&
+        req.method() == http::verb::get) {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto gid = memory::MemoryShareId::from_string(seg[5]);
+        if (!gid || gid->is_nil())
+            co_return err_res(400, "validation_failed", "grant must be a non-nil ULID");
+        auto grant = co_await impl.cell_offload<Result<memory::MemoryShareGrant>>(
+            [gateway, request = memory::MemoryShareGetRequest{*tenant, *world_id, *gid,
+                                                              cred->principal}]() {
+                return gateway->get_memory_share(request);
+            });
+        if (!grant) co_return err_res(503, grant.error().code, grant.error().message);
+        if (!grant->has_value())
+            co_return err_res(cell_http::status_for(grant->error()), grant->error().code,
+                              grant->error().message);
+        bj::object response = cell_http::memory_share_json(**grant);
+        response["state"] = "ok";
+        co_return json_res(200, std::move(response));
+    }
+
+    if (seg.size() == 7 && seg[2] == "worlds" && seg[4] == "memory-shares" &&
+        seg[6] == "revoke" && req.method() == http::verb::post) {
+        if (!cred->allows(api::kScopeReply))
+            co_return err_res(403, "insufficient_scope", "scope reply required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto gid = memory::MemoryShareId::from_string(seg[5]);
+        if (!gid || gid->is_nil())
+            co_return err_res(400, "validation_failed", "grant must be a non-nil ULID");
+        const auto body = body_object(req);
+        if (!body) co_return err_res(400, "validation_failed", "body must be a JSON object");
+        const auto command = cell_http::require_command(*body);
+        if (!command) co_return err_res(400, "validation_failed", command.error().message);
+        CellRevokeMemoryShareRequest request;
+        request.tenant = *tenant;
+        request.world = *world_id;
+        request.actor = cred->principal;
+        request.grant = *gid;
+        request.command = *command;
+        auto outcome = co_await impl.cell_offload<CellMemoryShareOutcome>(
+            [gateway, request = std::move(request)]() mutable {
+                return gateway->revoke_memory_share(request);
+            });
+        if (!outcome) co_return err_res(503, outcome.error().code, outcome.error().message);
+        if (auto* recorded = std::get_if<memory::MemoryShareResult>(&*outcome)) {
+            bj::object response = cell_http::memory_share_json(recorded->grant);
+            response["state"] = "recorded";
+            response["replayed"] = recorded->replayed;
+            co_return json_res(200, std::move(response));
+        }
+        if (auto* rejected = std::get_if<cell::NotCommitted>(&*outcome)) {
+            co_return err_res(cell_http::status_for(rejected->reason),
+                              rejected->reason.code, rejected->reason.message);
+        }
+        const auto& unknown = std::get<cell::UnknownCommit>(*outcome);
+        co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
+    }
+
     // GET /v1/cell/worlds/{world}/memories — bounded owner memory listing.
     // owner is always the authenticated caller. Optional persona/session narrow to an
     // exact or single-dimension scope; omitting either merges caller-owned scopes ordered
@@ -10848,8 +11089,12 @@ awaitable<http::response<http::string_body>> handle_cell(
         const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
         if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
 
+        const auto cross_q = cell_http::cross_owner_query(query, cred->principal);
+        if (!cross_q) co_return err_res(400, "validation_failed", cross_q.error().message);
         memory::MemoryListRequest request;
-        request.scope = memory::MemoryListScope{*tenant, *world_id, cred->principal};
+        request.scope = memory::MemoryListScope{*tenant, *world_id, cross_q->owner};
+        request.requester = cross_q->requester;
+        request.share_grant = cross_q->share;
         const auto persona_q = raw_query_param(query, "persona", 26);
         if (persona_q.present) {
             const auto parsed = persona_q.valid ? PrincipalId::from_string(persona_q.value)
@@ -10975,7 +11220,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         bj::object response;
         response["tenant"] = tenant->str();
         response["world"] = world_id->str();
-        response["owner"] = cred->principal.str();
+        response["owner"] = request.scope.owner.str();
         response["persona"] = request.scope.persona
                                   ? bj::value(request.scope.persona->str())
                                   : bj::value(nullptr);
@@ -11019,13 +11264,17 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
         const auto memory = cell_http::parse_path_id<memory::MemoryId>(seg[5], "memory");
         if (!memory) co_return err_res(400, "validation_failed", memory.error().message);
+        const auto cross_q = cell_http::cross_owner_query(query, cred->principal);
+        if (!cross_q) co_return err_res(400, "validation_failed", cross_q.error().message);
         const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
-                                                              cred->principal);
+                                                              cross_q->owner);
         if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
 
         CellMemoryGetRequest request;
         request.scope = *scope;
         request.memory = *memory;
+        request.requester = cross_q->requester;
+        request.share_grant = cross_q->share;
         auto view = co_await impl.cell_offload<Result<memory::MemoryRecordView>>(
             [gateway, request]() { return gateway->get_memory(request); });
         if (!view) co_return err_res(503, view.error().code, view.error().message);
@@ -11045,12 +11294,16 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return err_res(403, "insufficient_scope", "scope read required");
         const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
         if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const auto cross_q = cell_http::cross_owner_query(query, cred->principal);
+        if (!cross_q) co_return err_res(400, "validation_failed", cross_q.error().message);
         const auto scope = cell_http::memory_scope_from_query(query, *tenant, *world_id,
-                                                              cred->principal);
+                                                              cross_q->owner);
         if (!scope) co_return err_res(400, "validation_failed", scope.error().message);
 
         memory::MemoryRecallRequest request;
         request.scope = *scope;
+        request.requester = cross_q->requester;
+        request.share_grant = cross_q->share;
         // q/subject/object accept RFC 3986 percent-encoded UTF-8 so long natural-language
         // queries (>128 bytes) and CJK entity filters are never silently dropped.
         const auto q = decoded_query_param(query, "q", memory::max_scoped_memory_query * 3);

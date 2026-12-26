@@ -47,6 +47,9 @@ namespace {
 // Memory keeps its original mapping: no policy-code extraction, 55P03 stays a
 // generic storage error and 22003 is not classified as invalid input.
 constexpr pg::ErrorProfile kErrorProfile{"memory", false, false, false};
+// Policy-code extraction enabled so trigger RAISE 'memory.share_*' surfaces its exact
+// stable machine code without leaking row data or SQL text.
+constexpr pg::ErrorProfile kShareErrorProfile{"memory", true, false, false};
 
 using pg::PgResult;
 using pg::Params;
@@ -77,6 +80,88 @@ Result<void> rollback(PGconn* conn) {
 Result<void> commit_transaction(PGconn* conn) {
     return pg::commit_transaction(kErrorProfile, conn);
 }
+
+constexpr const char* kShareColumns =
+    "grant_id, grantor_id, grantee_id, persona_id, session_id, permissions, "
+    "issued_at_ms, expires_at_ms, revoked_at_ms, issue_command_id, digest_version, "
+    "digest_hash, revoke_command_id, revoke_digest_version, revoke_digest_hash";
+
+Result<PgResult> execute_share(PGconn* conn, const std::string& sql, const Params& params,
+                               std::string_view operation = "share.query") {
+    return pg::execute_params(kShareErrorProfile, conn, sql, params, operation);
+}
+
+Result<MemoryShareGrant> share_from_row(PGresult* res, int row, const cell::TenantId& tenant,
+                                        const world::WorldId& world) {
+    MemoryShareGrant g;
+    g.tenant = tenant;
+    g.world = world;
+    const auto grant = id_at<MemoryShareId>(res, row, 0);
+    const auto grantor = id_at<PrincipalId>(res, row, 1);
+    const auto grantee = id_at<PrincipalId>(res, row, 2);
+    const auto persona = id_at<PrincipalId>(res, row, 3);
+    if (!grant || !grantor || !grantee || !persona || grant->is_nil() || grantor->is_nil() ||
+        grantee->is_nil() || persona->is_nil() || grantor->is_nil() || *grantor == *grantee) {
+        return unexpected(err("memory.storage_corrupt", "share row identifiers are invalid"));
+    }
+    g.grant = *grant;
+    g.grantor = *grantor;
+    g.grantee = *grantee;
+    g.persona = *persona;
+    if (!null_at(res, row, 4)) {
+        const auto sid = id_at<SessionId>(res, row, 4);
+        if (!sid || sid->is_nil()) {
+            return unexpected(err("memory.storage_corrupt", "share session id is invalid"));
+        }
+        g.session = *sid;
+    }
+    const auto perm = u64_at(res, row, 5);
+    if (!valid_memory_share_permissions(perm)) {
+        return unexpected(err("memory.storage_corrupt", "share permissions invalid"));
+    }
+    g.permissions = perm;
+    g.issued_at_ms = i64_at(res, row, 6);
+    if (!null_at(res, row, 7)) g.expires_at_ms = i64_at(res, row, 7);
+    if (!null_at(res, row, 8)) g.revoked_at_ms = i64_at(res, row, 8);
+    const auto icmd = id_at<CommandId>(res, row, 9);
+    if (!icmd || icmd->is_nil()) {
+        return unexpected(err("memory.storage_corrupt", "share issue command invalid"));
+    }
+    g.issue_command = *icmd;
+    if (!null_at(res, row, 12)) {
+        const auto rcmd = id_at<CommandId>(res, row, 12);
+        if (!rcmd || rcmd->is_nil() || !g.revoked_at_ms.has_value() ||
+            null_at(res, row, 13) || null_at(res, row, 14)) {
+            return unexpected(err("memory.storage_corrupt", "share revoke fields incomplete"));
+        }
+        g.revoke_command = *rcmd;
+    } else if (g.revoked_at_ms.has_value() || !null_at(res, row, 13) ||
+               !null_at(res, row, 14)) {
+        return unexpected(err("memory.storage_corrupt", "share revoke columns inconsistent"));
+    }
+    if (g.expires_at_ms && *g.expires_at_ms <= g.issued_at_ms) {
+        return unexpected(err("memory.storage_corrupt", "share expiry not after issue time"));
+    }
+    return g;
+}
+
+struct ReadTxGuard {
+    PGconn* conn{nullptr};
+    bool active{false};
+    ~ReadTxGuard() {
+        if (active && conn) {
+            PgResult ignored{PQexec(conn, "ROLLBACK")};
+            (void)ignored;
+        }
+    }
+    Result<void> commit() {
+        if (!active) return {};
+        auto ended = execute_simple(conn, "COMMIT");
+        active = false;
+        if (!ended) return unexpected(ended.error());
+        return {};
+    }
+};
 
 bool valid_options(const PostgresMemoryStoreOptions& options) {
     return !options.connection_string.empty() && options.connect_timeout_seconds >= 1 &&
@@ -1446,14 +1531,328 @@ struct PostgresMemoryStore::Impl {
         return view;
     }
 
+    Result<MemoryShareGrant> load_active_share(PGconn* conn, const cell::TenantId& tenant,
+                                               const world::WorldId& world,
+                                               const PrincipalId& owner,
+                                               const PrincipalId& requester,
+                                               const MemoryShareId& share_id,
+                                               std::uint64_t required_permission,
+                                               std::int64_t now_ms) {
+        Params params;
+        params.add_id(tenant);
+        params.add_id(world);
+        params.add_id(share_id);
+        auto rows = execute_share(conn,
+            std::string{"SELECT "} + kShareColumns + " FROM oly_cell.memory_shares "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3",
+            params, "share.authorize");
+        if (!rows) return unexpected(rows.error());
+        if (PQntuples(rows->get()) != 1) {
+            return unexpected(err("memory.permission_denied",
+                                  "share grant does not exist or is not valid"));
+        }
+        auto g = share_from_row(rows->get(), 0, tenant, world);
+        if (!g) return unexpected(g.error());
+        const auto& v = *g;
+        if (v.grantor != owner || v.grantee != requester || v.revoked_at_ms.has_value() ||
+            (v.expires_at_ms && now_ms >= *v.expires_at_ms) ||
+            (v.permissions & required_permission) != required_permission) {
+            return unexpected(err("memory.permission_denied",
+                                  "share grant does not authorize this read"));
+        }
+        return v;
+    }
+
+    Result<MemoryShareResult> issue_share(const MemoryShareIssueRequest& request) {
+        auto valid = validate_memory_share_issue_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        if (auto b = begin_transaction(lease->conn); !b) return unexpected(b.error());
+        const auto fail_tx = [&lease](const oly::Error& e) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(e);
+        };
+        auto wall = current_wall_ms(lease->conn);
+        if (!wall) return fail_tx(wall.error());
+        const std::int64_t now = *wall;
+        if (request.expires_at_ms && *request.expires_at_ms <= now) {
+            return fail_tx(err("memory.invalid_share", "share expiry must be in the future"));
+        }
+
+        auto replay_cmd = [&]() -> Result<std::optional<MemoryShareResult>> {
+            Params q;
+            q.add_id(request.tenant);
+            q.add_id(request.world);
+            q.add_id(request.identity.key.command);
+            auto rows = execute_share(lease->conn,
+                std::string{"SELECT "} + kShareColumns + " FROM oly_cell.memory_shares "
+                "WHERE tenant_id = $1 AND world_id = $2 AND issue_command_id = $3",
+                q, "share.issue_replay");
+            if (!rows) return unexpected(rows.error());
+            if (PQntuples(rows->get()) == 0) return std::optional<MemoryShareResult>{};
+            if (PQntuples(rows->get()) != 1) {
+                return unexpected(err("memory.storage_corrupt", "duplicate share issue command"));
+            }
+            PGresult* r = rows->get();
+            const auto stored_hash = bytea_at(r, 0, 11);
+            if (i64_at(r, 0, 10) != static_cast<std::int64_t>(request.digest.version) ||
+                stored_hash.size() != 32 ||
+                !std::equal(stored_hash.begin(), stored_hash.end(),
+                            request.digest.hash.bytes.begin())) {
+                return unexpected(err("memory.identity_conflict",
+                                      "share issue command reused with different digest"));
+            }
+            auto g = share_from_row(r, 0, request.tenant, request.world);
+            if (!g) return unexpected(g.error());
+            if (!(g->grant == request.grant_id)) {
+                return unexpected(err("memory.identity_conflict",
+                                      "share command maps to different grant id"));
+            }
+            return std::optional<MemoryShareResult>{MemoryShareResult{*g, true}};
+        };
+        auto rep = replay_cmd();
+        if (!rep) return fail_tx(rep.error());
+        if (*rep) {
+            auto c = commit_transaction(lease->conn);
+            if (!c) return unexpected(c.error());
+            return **rep;
+        }
+
+        Params ins;
+        ins.add_id(request.tenant);
+        ins.add_id(request.world);
+        ins.add_id(request.grant_id);
+        ins.add_id(request.grantor);
+        ins.add_id(request.grantee);
+        ins.add_id(request.persona);
+        if (request.session) ins.add_id(*request.session);
+        else ins.add_null();
+        ins.add_u64(request.permissions);
+        ins.add_i64(now);
+        if (request.expires_at_ms) ins.add_i64(*request.expires_at_ms);
+        else ins.add_null();
+        ins.add_id(request.identity.key.command);
+        ins.add_i64(static_cast<std::int64_t>(request.digest.version));
+        ins.add_content(request.digest.hash);
+        auto inserted = execute_share(lease->conn,
+            "INSERT INTO oly_cell.memory_shares (tenant_id, world_id, grant_id, grantor_id, "
+            "grantee_id, persona_id, session_id, permissions, issued_at_ms, expires_at_ms, "
+            "issue_command_id, digest_version, digest_hash) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            ins, "share.insert");
+        if (!inserted) return fail_tx(inserted.error());
+        auto committed = commit_transaction(lease->conn);
+        if (!committed) return unexpected(committed.error());
+        MemoryShareGrant g;
+        g.tenant = request.tenant;
+        g.world = request.world;
+        g.grant = request.grant_id;
+        g.grantor = request.grantor;
+        g.grantee = request.grantee;
+        g.persona = request.persona;
+        g.session = request.session;
+        g.permissions = request.permissions;
+        g.issued_at_ms = now;
+        g.expires_at_ms = request.expires_at_ms;
+        g.issue_command = request.identity.key.command;
+        return MemoryShareResult{g, false};
+    }
+
+    Result<MemoryShareResult> revoke_share(const MemoryShareRevokeRequest& request) {
+        auto valid = validate_memory_share_revoke_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        if (auto b = begin_transaction(lease->conn); !b) return unexpected(b.error());
+        const auto fail_tx = [&lease](const oly::Error& e) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(e);
+        };
+        // Receipt-first replay by revoke_command_id (survives state changes).
+        {
+            Params rq;
+            rq.add_id(request.tenant);
+            rq.add_id(request.world);
+            rq.add_id(request.identity.key.command);
+            auto replay = execute_share(lease->conn,
+                std::string{"SELECT "} + kShareColumns + " FROM oly_cell.memory_shares "
+                "WHERE tenant_id = $1 AND world_id = $2 AND revoke_command_id = $3",
+                rq, "share.revoke_replay");
+            if (!replay) return fail_tx(replay.error());
+            if (PQntuples(replay->get()) == 1) {
+                PGresult* r = replay->get();
+                const auto stored_hash = bytea_at(r, 0, 14);
+                auto row_grant = id_at<MemoryShareId>(r, 0, 0);
+                if (!row_grant || *row_grant != request.grant ||
+                    i64_at(r, 0, 13) != static_cast<std::int64_t>(request.digest.version) ||
+                    stored_hash.size() != 32 ||
+                    !std::equal(stored_hash.begin(), stored_hash.end(),
+                                request.digest.hash.bytes.begin())) {
+                    return fail_tx(err("memory.identity_conflict",
+                                       "share revoke command reused with different digest"));
+                }
+                auto g = share_from_row(r, 0, request.tenant, request.world);
+                if (!g) return fail_tx(g.error());
+                auto c = commit_transaction(lease->conn);
+                if (!c) return unexpected(c.error());
+                return MemoryShareResult{*g, true};
+            }
+            if (PQntuples(replay->get()) > 1) {
+                return fail_tx(err("memory.storage_corrupt", "duplicate revoke command"));
+            }
+        }
+
+        Params q;
+        q.add_id(request.tenant);
+        q.add_id(request.world);
+        q.add_id(request.grant);
+        auto rows = execute_share(lease->conn,
+            std::string{"SELECT "} + kShareColumns + " FROM oly_cell.memory_shares "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 FOR UPDATE",
+            q, "share.revoke_lock");
+        if (!rows) return fail_tx(rows.error());
+        if (PQntuples(rows->get()) != 1) {
+            return fail_tx(err("memory.share_not_found", "share grant not found"));
+        }
+        auto existing = share_from_row(rows->get(), 0, request.tenant, request.world);
+        if (!existing) return fail_tx(existing.error());
+        if (existing->grantor != request.grantor) {
+            return fail_tx(err("memory.permission_denied",
+                               "only grantor may revoke a memory share"));
+        }
+        if (existing->revoked_at_ms.has_value()) {
+            return fail_tx(err("memory.share_already_revoked",
+                               "share grant is already revoked"));
+        }
+        auto wall = current_wall_ms(lease->conn);
+        if (!wall) return fail_tx(wall.error());
+        const std::int64_t now = std::max(*wall, existing->issued_at_ms);
+        Params upd;
+        upd.add_id(request.tenant);
+        upd.add_id(request.world);
+        upd.add_id(request.grant);
+        upd.add_i64(now);
+        upd.add_id(request.identity.key.command);
+        upd.add_i64(static_cast<std::int64_t>(request.digest.version));
+        upd.add_content(request.digest.hash);
+        auto updated = execute_share(lease->conn,
+            "UPDATE oly_cell.memory_shares SET revoked_at_ms = $4, revoke_command_id = $5, "
+            "revoke_digest_version = $6, revoke_digest_hash = $7 WHERE tenant_id = $1 "
+            "AND world_id = $2 AND grant_id = $3",
+            upd, "share.revoke_update");
+        if (!updated) return fail_tx(updated.error());
+        existing->revoked_at_ms = now;
+        existing->revoke_command = request.identity.key.command;
+        auto committed = commit_transaction(lease->conn);
+        if (!committed) return unexpected(committed.error());
+        return MemoryShareResult{*existing, false};
+    }
+
+    Result<MemoryShareGrant> get_share(const MemoryShareGetRequest& request) {
+        auto valid = validate_memory_share_get_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Params q;
+        q.add_id(request.tenant);
+        q.add_id(request.world);
+        q.add_id(request.grant);
+        auto rows = execute_share(lease->conn,
+            std::string{"SELECT "} + kShareColumns + " FROM oly_cell.memory_shares "
+            "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3",
+            q, "share.get");
+        if (!rows) return unexpected(rows.error());
+        if (PQntuples(rows->get()) != 1) {
+            return unexpected(err("memory.share_not_found", "share grant not found"));
+        }
+        auto g = share_from_row(rows->get(), 0, request.tenant, request.world);
+        if (!g) return unexpected(g.error());
+        if (g->grantor != request.requester && g->grantee != request.requester) {
+            return unexpected(err("memory.permission_denied",
+                                  "requester is not a party to this share grant"));
+        }
+        return *g;
+    }
+
+    Result<MemorySharePage> list_shares(const MemoryShareListRequest& request) {
+        auto valid = validate_memory_share_list_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Params q;
+        q.add_id(request.tenant);
+        q.add_id(request.world);
+        q.add_id(request.requester);
+        if (request.counterparty) q.add_id(*request.counterparty);
+        else q.add_null();
+        if (request.after_grant) q.add_id(*request.after_grant);
+        else q.add_null();
+        q.add(std::string{memory_share_state_name(request.state)});
+        q.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+        const std::string party_col = request.direction == MemoryShareDirection::issued
+                                          ? "grantor_id" : "grantee_id";
+        const std::string other_col = request.direction == MemoryShareDirection::issued
+                                          ? "grantee_id" : "grantor_id";
+        std::string sql =
+            "WITH clock AS (SELECT oly_cell.wall_ms() AS now_ms) "
+            "SELECT " + std::string{kShareColumns} + " FROM oly_cell.memory_shares s "
+            "CROSS JOIN clock c WHERE s.tenant_id = $1 AND s.world_id = $2 "
+            "AND s." + party_col + " = $3 AND ($4::bytea IS NULL OR s." + other_col +
+            " = $4::bytea) AND ($5::bytea IS NULL OR s.grant_id > $5::bytea)";
+        sql += " AND (CASE $6::text WHEN 'active' THEN (s.revoked_at_ms IS NULL AND "
+               "(s.expires_at_ms IS NULL OR s.expires_at_ms > c.now_ms)) WHEN 'expired' THEN "
+               "(s.revoked_at_ms IS NULL AND s.expires_at_ms IS NOT NULL AND "
+               "s.expires_at_ms <= c.now_ms) WHEN 'revoked' THEN (s.revoked_at_ms IS NOT NULL) "
+               "ELSE TRUE END)";
+        sql += " ORDER BY s.grant_id ASC LIMIT $7";
+        auto rows = execute_share(lease->conn, sql, q, "share.list");
+        if (!rows) return unexpected(rows.error());
+        PGresult* r = rows->get();
+        const int n = PQntuples(r);
+        MemorySharePage page;
+        for (int i = 0; i < n; ++i) {
+            if (page.grants.size() == request.limit) {
+                page.truncated = true;
+                break;
+            }
+            auto g = share_from_row(r, i, request.tenant, request.world);
+            if (!g) return unexpected(g.error());
+            page.grants.push_back(std::move(*g));
+        }
+        return page;
+    }
+
     Result<MemoryRecordView> get(const MemoryGetRequest& request) {
         auto scope = validate_memory_scope(request.scope);
         if (!scope) return unexpected(scope.error());
         if (request.memory.is_nil()) {
             return unexpected(err("memory.invalid_memory", "memory id must be non-nil"));
         }
+        auto requester = resolve_memory_requester(request.scope, request.requester,
+                                                  request.share_grant);
+        if (!requester) return unexpected(requester.error());
         auto lease = acquire();
         if (!lease) return unexpected(lease.error());
+        ReadTxGuard read_tx{lease->conn, false};
+        if (*requester != request.scope.owner) {
+            auto b = execute_simple(lease->conn,
+                                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+            if (!b) return unexpected(b.error());
+            read_tx.active = true;
+            auto wall = current_wall_ms(lease->conn);
+            if (!wall) return unexpected(wall.error());
+            auto share = load_active_share(lease->conn, request.scope.tenant,
+                                           request.scope.world, request.scope.owner,
+                                           *requester, *request.share_grant,
+                                           memory_share_perm_read, *wall);
+            if (!share) return unexpected(share.error());
+            if (!memory_share_covers_scope(*share, request.scope, memory_share_perm_read,
+                                           *wall)) {
+                return unexpected(err("memory.permission_denied",
+                                      "share grant does not cover this memory scope"));
+            }
+        }
         Params params = scope_params(request.scope);
         params.add_id(request.memory);
         auto rows = execute(lease->conn,
@@ -1513,14 +1912,11 @@ struct PostgresMemoryStore::Impl {
                                             view.candidate_revision);
         if (!retention) return unexpected(retention.error());
         view.retention_state = *retention;
+        if (auto c = read_tx.commit(); !c) return unexpected(c.error());
         return view;
     }
 
-    Result<MemoryListPage> list(const MemoryListRequest& request) {
-        auto valid = validate_memory_list_request(request);
-        if (!valid) return unexpected(valid.error());
-        auto lease = acquire();
-        if (!lease) return unexpected(lease.error());
+    Result<MemoryListPage> list_rows(PGconn* conn, const MemoryListRequest& request) {
         Params params;
         params.add_id(request.scope.tenant);
         params.add_id(request.scope.world);
@@ -1602,7 +1998,7 @@ struct PostgresMemoryStore::Impl {
         sql += " ORDER BY persona_id ASC, session_id ASC, memory_id ASC LIMIT $";
         params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
         sql += std::to_string(slot());
-        auto rows = execute(lease->conn, sql, params, "memory.list");
+        auto rows = execute(conn, sql, params, "memory.list");
         if (!rows) return unexpected(rows.error());
         PGresult* row = rows->get();
         const int total = PQntuples(row);
@@ -1691,6 +2087,45 @@ struct PostgresMemoryStore::Impl {
             page.memories.push_back(std::move(view));
         }
         return page;
+    }
+
+    Result<MemoryListPage> list(const MemoryListRequest& request) {
+        auto valid = validate_memory_list_request(request);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        MemoryListRequest effective = request;
+        ReadTxGuard read_tx{lease->conn, false};
+        const PrincipalId req = request.requester.is_nil() ? request.scope.owner
+                                                           : request.requester;
+        if (req != request.scope.owner) {
+            auto b = execute_simple(lease->conn,
+                                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+            if (!b) return unexpected(b.error());
+            read_tx.active = true;
+            auto wall = current_wall_ms(lease->conn);
+            if (!wall) return unexpected(wall.error());
+            auto share = load_active_share(lease->conn, request.scope.tenant,
+                                           request.scope.world, request.scope.owner,
+                                           req, *request.share_grant,
+                                           memory_share_perm_read, *wall);
+            if (!share) return unexpected(share.error());
+            if (request.scope.persona && *request.scope.persona != share->persona) {
+                return unexpected(err("memory.permission_denied",
+                                      "persona filter outside share grant boundary"));
+            }
+            if (share->session && request.scope.session &&
+                *request.scope.session != *share->session) {
+                return unexpected(err("memory.permission_denied",
+                                      "session filter outside share grant boundary"));
+            }
+            effective.scope.persona = share->persona;
+            if (share->session) effective.scope.session = share->session;
+        }
+        auto page = list_rows(lease->conn, effective);
+        if (!page) return unexpected(page.error());
+        if (auto c = read_tx.commit(); !c) return unexpected(c.error());
+        return *page;
     }
 
     struct Evaluation {
@@ -1892,6 +2327,24 @@ struct PostgresMemoryStore::Impl {
             return unexpected(e);
         };
 
+        std::optional<MemoryShareGrant> cross_share;
+        {
+            const PrincipalId req = request.requester.is_nil() ? request.scope.owner
+                                                               : request.requester;
+            if (req != request.scope.owner) {
+                auto share = load_active_share(lease->conn, request.scope.tenant,
+                                               request.scope.world, request.scope.owner,
+                                               req, *request.share_grant,
+                                               memory_share_perm_recall, retention_now);
+                if (!share) return fail_tx(share.error());
+                if (share->persona != request.scope.persona) {
+                    return fail_tx(err("memory.permission_denied",
+                                       "persona outside share grant boundary"));
+                }
+                cross_share = *share;
+            }
+        }
+
         // Enumerate persona sessions inside the same snapshot when the explicit
         // cross-session pool is requested. Bound sessions to fail closed rather than
         // silently dropping older sessions.
@@ -1926,6 +2379,21 @@ struct PostgresMemoryStore::Impl {
             auto segs = memory_visibility_segments(request, ordered);
             if (!segs) return fail_tx(segs.error());
             eval.segments = std::move(*segs);
+            eval.recall.stats.visible_scopes =
+                static_cast<std::uint32_t>(eval.segments.size());
+            if (eval.segments.empty()) {
+                auto empty_end = execute_simple(lease->conn, "COMMIT");
+                if (!empty_end) return unexpected(empty_end.error());
+                return eval;
+            }
+        }
+
+        if (cross_share && cross_share->session) {
+            std::vector<lineage::Segment> narrowed;
+            for (const auto& seg : eval.segments) {
+                if (seg.session == *cross_share->session) narrowed.push_back(seg);
+            }
+            eval.segments = std::move(narrowed);
             eval.recall.stats.visible_scopes =
                 static_cast<std::uint32_t>(eval.segments.size());
             if (eval.segments.empty()) {
@@ -2374,6 +2842,26 @@ Result<memory::MemoryRebuildResult> PostgresMemoryStore::rebuild_scope(
 Result<memory::MemoryIndexStats> PostgresMemoryStore::index_stats(
     const memory::MemoryScope& scope) {
     return impl_->index_stats(scope);
+}
+
+Result<memory::MemoryShareResult> PostgresMemoryStore::issue_share(
+    const memory::MemoryShareIssueRequest& request) {
+    return impl_->issue_share(request);
+}
+
+Result<memory::MemoryShareResult> PostgresMemoryStore::revoke_share(
+    const memory::MemoryShareRevokeRequest& request) {
+    return impl_->revoke_share(request);
+}
+
+Result<memory::MemoryShareGrant> PostgresMemoryStore::get_share(
+    const memory::MemoryShareGetRequest& request) {
+    return impl_->get_share(request);
+}
+
+Result<memory::MemorySharePage> PostgresMemoryStore::list_shares(
+    const memory::MemoryShareListRequest& request) {
+    return impl_->list_shares(request);
 }
 
 } // namespace oly::memory_pg

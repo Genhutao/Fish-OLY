@@ -803,6 +803,9 @@ Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) 
         return unexpected(err("memory.invalid_candidate_limit",
                               "candidate_limit must be 1..1024"));
     }
+    auto requester_ok = resolve_memory_requester(request.scope, request.requester,
+                                                 request.share_grant);
+    if (!requester_ok) return unexpected(requester_ok.error());
     auto terms = memory_query_terms(request.query);
     if (!terms) return unexpected(terms.error());
     auto segments = memory_visibility_segments(request);
@@ -859,6 +862,233 @@ Result<void> validate_memory_list_request(const MemoryListRequest& request) {
     if ((request.after_persona && request.after_persona->is_nil()) ||
         (request.after_session && request.after_session->is_nil())) {
         return unexpected(err("memory.invalid_query", "cursor persona/session must be non-nil"));
+    }
+    const PrincipalId effective_requester = request.requester.is_nil()
+                                                ? request.scope.owner
+                                                : request.requester;
+    if (effective_requester.is_nil()) {
+        return unexpected(err("memory.invalid_query", "requester must be non-nil"));
+    }
+    if ((request.share_grant && request.share_grant->is_nil()) ||
+        (effective_requester != request.scope.owner && !request.share_grant)) {
+        return unexpected(err("memory.invalid_query",
+                              "cross-owner list requires explicit non-nil share grant"));
+    }
+    return {};
+}
+
+bool valid_memory_share_permissions(std::uint64_t permissions) noexcept {
+    return permissions == memory_share_perm_read ||
+           permissions == memory_share_perm_recall ||
+           permissions == memory_share_all_permissions;
+}
+
+namespace {
+
+MemoryScope share_identity_scope(cell::TenantId tenant, world::WorldId world,
+                                 PrincipalId grantor) {
+    return MemoryScope{tenant, world, grantor, grantor,
+                       memory_share_control_session(tenant, world, grantor)};
+}
+
+Result<void> validate_share_issue_identity(const MemoryShareIssueRequest& request) {
+    return validate_memory_mutation_identity(
+        share_identity_scope(request.tenant, request.world, request.grantor),
+        request.identity, memory_share_issue_action);
+}
+
+Result<void> validate_share_revoke_identity(const MemoryShareRevokeRequest& request) {
+    return validate_memory_mutation_identity(
+        share_identity_scope(request.tenant, request.world, request.grantor),
+        request.identity, memory_share_revoke_action);
+}
+
+} // namespace
+
+const char* memory_share_state_name(MemoryShareState state) noexcept {
+    switch (state) {
+    case MemoryShareState::active: return "active";
+    case MemoryShareState::expired: return "expired";
+    case MemoryShareState::revoked: return "revoked";
+    case MemoryShareState::all: return "all";
+    }
+    return "active";
+}
+
+std::optional<MemoryShareState> memory_share_state_from_name(std::string_view name) noexcept {
+    if (name == "active") return MemoryShareState::active;
+    if (name == "expired") return MemoryShareState::expired;
+    if (name == "revoked") return MemoryShareState::revoked;
+    if (name == "all") return MemoryShareState::all;
+    return std::nullopt;
+}
+
+SessionId memory_share_control_session(cell::TenantId tenant, world::WorldId world,
+                                       PrincipalId grantor) {
+    auto bytes = bytes_of("oly.memory.share-control-session.v1");
+    const auto t = id_bytes(tenant);
+    const auto w = id_bytes(world);
+    const auto g = id_bytes(grantor);
+    bytes.insert(bytes.end(), t.begin(), t.end());
+    bytes.insert(bytes.end(), w.begin(), w.end());
+    bytes.insert(bytes.end(), g.begin(), g.end());
+    const auto digest = sha256(bytes);
+    Ulid::Bytes out{};
+    std::copy_n(digest.bytes.begin(), 16, out.begin());
+    if (out == Ulid::Bytes{}) out.back() = std::byte{1};
+    return SessionId::from_bytes(out);
+}
+
+MemoryShareId memory_share_derive_id(cell::TenantId tenant, world::WorldId world,
+                                     PrincipalId grantor, CommandId command) {
+    auto bytes = bytes_of("oly.memory.share-grant-id.v1");
+    const auto t = id_bytes(tenant);
+    const auto w = id_bytes(world);
+    const auto g = id_bytes(grantor);
+    const auto c = id_bytes(command);
+    bytes.insert(bytes.end(), t.begin(), t.end());
+    bytes.insert(bytes.end(), w.begin(), w.end());
+    bytes.insert(bytes.end(), g.begin(), g.end());
+    bytes.insert(bytes.end(), c.begin(), c.end());
+    const auto digest = sha256(bytes);
+    Ulid::Bytes out{};
+    std::copy_n(digest.bytes.begin(), 16, out.begin());
+    if (out == Ulid::Bytes{}) out.back() = std::byte{1};
+    return MemoryShareId::from_bytes(out);
+}
+
+Result<PrincipalId> resolve_memory_requester(const MemoryScope& scope,
+                                             PrincipalId requester,
+                                             const std::optional<MemoryShareId>& share_grant) {
+    if (scope.owner.is_nil()) {
+        return unexpected(err("memory.invalid_scope", "scope owner must be non-nil"));
+    }
+    const PrincipalId effective = requester.is_nil() ? scope.owner : requester;
+    if (effective.is_nil()) {
+        return unexpected(err("memory.invalid_query", "requester must be non-nil"));
+    }
+    if (share_grant && share_grant->is_nil()) {
+        return unexpected(err("memory.invalid_query", "share grant id must be non-nil"));
+    }
+    if (effective != scope.owner && !share_grant) {
+        return unexpected(err("memory.invalid_query",
+                              "cross-owner read requires explicit share grant"));
+    }
+    return effective;
+}
+
+bool memory_share_covers_scope(const MemoryShareGrant& grant, const MemoryScope& scope,
+                               std::uint64_t required_permission,
+                               std::int64_t now_ms) noexcept {
+    if (grant.tenant != scope.tenant || grant.world != scope.world ||
+        grant.grantor != scope.owner || grant.grantee.is_nil() ||
+        grant.persona != scope.persona || grant.revoked_at_ms.has_value()) {
+        return false;
+    }
+    if ((grant.permissions & required_permission) != required_permission) return false;
+    if (grant.expires_at_ms && now_ms >= *grant.expires_at_ms) return false;
+    if (grant.session && *grant.session != scope.session) return false;
+    return true;
+}
+
+Result<cell::RequestDigest> digest_memory_share_issue(
+    const MemoryShareIssueRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add(canonical, "tenant", id_bytes(request.tenant));
+    add(canonical, "world", id_bytes(request.world));
+    add(canonical, "grantor", id_bytes(request.grantor));
+    add(canonical, "grantee", id_bytes(request.grantee));
+    add(canonical, "persona", id_bytes(request.persona));
+    add_u64(canonical, "has_session", request.session ? 1u : 0u);
+    if (request.session) add(canonical, "session", id_bytes(*request.session));
+    add_u64(canonical, "permissions", request.permissions);
+    add_u64(canonical, "has_expiry", request.expires_at_ms ? 1u : 0u);
+    if (request.expires_at_ms) add_i64(canonical, "expires_at_ms", *request.expires_at_ms);
+    add(canonical, "grant_id", id_bytes(request.grant_id));
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<cell::RequestDigest> digest_memory_share_revoke(
+    const MemoryShareRevokeRequest& request) {
+    cell::CanonicalRequest canonical{1, {}};
+    add(canonical, "tenant", id_bytes(request.tenant));
+    add(canonical, "world", id_bytes(request.world));
+    add(canonical, "grant_id", id_bytes(request.grant));
+    add(canonical, "grantor", id_bytes(request.grantor));
+    return cell::digest_request(request.identity.key, canonical);
+}
+
+Result<void> validate_memory_share_issue_request(
+    const MemoryShareIssueRequest& request) {
+    if (request.tenant.is_nil() || request.world.is_nil() || request.grantor.is_nil() ||
+        request.grantee.is_nil() || request.persona.is_nil() || request.grant_id.is_nil() ||
+        (request.session && request.session->is_nil()) ||
+        request.grantor == request.grantee) {
+        return unexpected(err("memory.invalid_share",
+                              "share tenant/world/grantor/grantee/persona/grant must be valid and distinct"));
+    }
+    if (!valid_memory_share_permissions(request.permissions)) {
+        return unexpected(err("memory.invalid_share", "share permissions must be read, recall or both"));
+    }
+    if (request.expires_at_ms && *request.expires_at_ms < 0) {
+        return unexpected(err("memory.invalid_share", "expires_at_ms must be non-negative"));
+    }
+    auto identity = validate_share_issue_identity(request);
+    if (!identity) return identity;
+    auto digest = digest_memory_share_issue(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "share issue digest mismatch"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_share_revoke_request(
+    const MemoryShareRevokeRequest& request) {
+    if (request.tenant.is_nil() || request.world.is_nil() || request.grant.is_nil() ||
+        request.grantor.is_nil()) {
+        return unexpected(err("memory.invalid_share", "invalid share revoke identifiers"));
+    }
+    auto identity = validate_share_revoke_identity(request);
+    if (!identity) return identity;
+    auto digest = digest_memory_share_revoke(request);
+    if (!digest) return unexpected(digest.error());
+    if (!(request.digest == *digest)) {
+        return unexpected(err("memory.identity_conflict", "share revoke digest mismatch"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_share_get_request(const MemoryShareGetRequest& request) {
+    if (request.tenant.is_nil() || request.world.is_nil() || request.grant.is_nil() ||
+        request.requester.is_nil()) {
+        return unexpected(err("memory.invalid_share", "invalid share get identifiers"));
+    }
+    return {};
+}
+
+Result<void> validate_memory_share_list_request(const MemoryShareListRequest& request) {
+    if (request.tenant.is_nil() || request.world.is_nil() || request.requester.is_nil()) {
+        return unexpected(err("memory.invalid_share", "invalid share list scope"));
+    }
+    if (request.direction != MemoryShareDirection::issued &&
+        request.direction != MemoryShareDirection::received) {
+        return unexpected(err("memory.invalid_share", "invalid share direction"));
+    }
+    switch (request.state) {
+    case MemoryShareState::active:
+    case MemoryShareState::expired:
+    case MemoryShareState::revoked:
+    case MemoryShareState::all: break;
+    default:
+        return unexpected(err("memory.invalid_share", "invalid share state filter"));
+    }
+    if (request.limit == 0 || request.limit > max_memory_share_list_limit) {
+        return unexpected(err("memory.invalid_limit", "share list limit must be 1..256"));
+    }
+    if ((request.after_grant && request.after_grant->is_nil()) ||
+        (request.counterparty && request.counterparty->is_nil())) {
+        return unexpected(err("memory.invalid_share", "share cursor or counterparty is nil"));
     }
     return {};
 }

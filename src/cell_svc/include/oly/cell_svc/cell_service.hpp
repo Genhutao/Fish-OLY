@@ -344,6 +344,12 @@ public:
         const memory::MemoryRecallRequest& request);
     Result<memory::MemoryExplainResult> explain_memory(
         const memory::MemoryRecallRequest& request);
+    MemoryShareOutcome issue_memory_share(const IssueMemoryShareRequest& request);
+    MemoryShareOutcome revoke_memory_share(const RevokeMemoryShareRequest& request);
+    Result<memory::MemoryShareGrant> get_memory_share(
+        const memory::MemoryShareGetRequest& request);
+    Result<memory::MemorySharePage> list_memory_shares(
+        const memory::MemoryShareListRequest& request);
     Result<memory::MemoryRebuildResult> rebuild_memory_scope(
         const memory::MemoryScope& scope);
     Result<memory::MemoryIndexStats> memory_index_stats(const memory::MemoryScope& scope);
